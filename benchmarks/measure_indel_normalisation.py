@@ -629,7 +629,10 @@ def analyse_sorted(source: Source, fasta_path: Path, work: Path) -> dict[str, An
         _unordered(first[n][0], *normal[n]) != _unordered(second[k][0], *other[k])
         for k, n in enumerate(both)
     )
-    tally.counts["orientation"] |= {"both_fit_rows": len(both), "readings_disagree": disagree}
+    # Assigned, not merged with `|=`: a Counter union drops a zero, and a zero here is
+    # the finding.
+    tally.counts["orientation"]["both_fit_rows"] = len(both)
+    tally.counts["orientation"]["readings_disagree"] = disagree
     groups: dict[str, set[str]] = defaultdict(set)
     classes: dict[str, str] = {}
     for (indel, _seen), row, (pos, ref, alt) in zip(eligible, first, normal, strict=True):
