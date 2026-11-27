@@ -1,14 +1,13 @@
 # Indel ALIDs are trimmed and left-aligned against the release assembly
 
-**Status: Proposed** (27 Nov 2026). Nothing here is built. The owner rules on each
-decision below. The build follows in epic #367's run with a new `format_version`,
-after #300's routing work in `opengwasdb.variants` has landed (the owner's decision of
-27 Nov on #479).
+**Status: Accepted** (27 Nov 2026). The owner ruled on each decision on 27 Nov
+(Rulings, below). Nothing here is built yet: the build follows in epic #367's run as
+`format_version` 0.3.1, after #300's routing work in `opengwasdb.variants` has landed.
 
 Issue [#479](https://github.com/opengwas/opengwasdb/issues/479), under epic #367. It
-would amend [ADR 0079](0079-indel-alids-spell-the-reference-allele-first.md) (§1 the
-ALID, §3 after a lift, §6 panels), supersede
-[ADR 0089](0089-variant-identity.md)'s "the engine does neither", and give
+amends [ADR 0079](0079-indel-alids-spell-the-reference-allele-first.md) (§1 the
+ALID, §3 after a lift, §6 panels), supersedes
+[ADR 0089](0089-variant-identity.md)'s "the engine does neither", and gives
 [ADR 0017](0017-long-allele-normalisation-and-hashing.md)'s first sentence the meaning
 its clarification of 27 Nov withdrew. LD Stores follow it (#462), and so does ogquery
 (#450). The numbers are measured by `benchmarks/measure_indel_normalisation.py`; its
@@ -133,14 +132,19 @@ collapsing onto one: 7,893 groups.
   none; the GWAS-VCF reader refuses an indel under a lift, ADR 0044), but `lifted_rows`
   itself has no guard.
 
-## Decision (proposed)
+## Decision
+
+The owner ruled on each question on 27 Nov 2026. The rulings are listed at the end
+(Rulings); each section below states what was ruled and why.
 
 ### 1. The normal form: VCF's left shift (question 2)
 
 An indel's ALID is **trimmed and left-aligned** against the release's Reference
 Assembly, as `bcftools norm -f` does it. Shared trailing bases are dropped, then shared
 leading bases down to one anchor base, then the indel shifts left while the base before
-it equals its moved sequence's last base. A1 stays the declared reference (ADR 0079).
+it equals its moved sequence's last base. VCF's padding base is kept. A1 stays the
+declared reference (ADR 0079). An SNV keeps its alphabetical sort (ADR 0079 §1) and
+needs no reference.
 
 Compared on one row set, the 23,557,748 REF-matching observed indels of the
 reference-first Stores:
@@ -156,15 +160,14 @@ widened ones (here over the Stores' observed and no-source rows), the median wid
 shifted by either form; bcftools re-anchors them, and they are listed in the artifact.
 Left-shifted VCF is what nearly every source on the host already writes, so an ALID
 read off a VCF stays the ALID. A fully justified ALID would not be a VCF record.
-**Recommended: left shift.**
+**Ruled: left shift.**
 
 ### 2. The reference, and a lift (question 3)
 
-**The sequence is the release assembly's.** A build reads one FASTA, named by its
-sha256 in the release's provenance. Every indel ALID is normalised against it, and an
-indel whose declared reference the FASTA does not carry is **dropped and counted**
-(`indel_reference_mismatch`): 17 of 23.6 M declared indels on GRCh38 sources. It is
-never kept unnormalised and never respelt to fit.
+**The sequence is the release assembly's.** A build reads one FASTA. Every indel ALID
+is normalised against it, and an indel whose declared reference the FASTA does not
+carry is **dropped and counted** (`indel_reference_mismatch`): 17 of 23.6 M declared
+indels on GRCh38 sources. It is never kept unnormalised and never respelt to fit.
 
 **A lift projects an indel's span, not its first base.** Today `lifted_rows` maps one
 base and, on a reverse-strand block, complements the alleles without reversing them.
@@ -181,7 +184,7 @@ The projection must instead:
 
 REF agreement shows only that the REF matches; the end-and-block check is what ties
 the projection to the source's variant. So the reference in an ALID is always
-GRCh38's.
+GRCh38's. **Ruled as stated.**
 
 **Identity stays (Reference Assembly, ALID).** An indel's ALID is bound to its
 assembly. Moving to T2T or a pangenome is a lift plus re-normalisation, and it may turn
@@ -218,7 +221,7 @@ would misread: 26.1% on the UKB panel's settled indels, and 38.8% to 45.3% Store
 Store. Of the panels' unsettled indels, the genome would orient 240 of UKB's 56,372, and
 none of HGDP+1kGP's 2,675,816.
 
-**Recommended: keep dropping an undeclared indel (ADR 0079 §2).** Considered: recover
+**Ruled: keep dropping an undeclared indel (ADR 0079 §2).** Considered: recover
 the 6.1% to 14.0% of dropped keys (by Store) the genome orients, recorded as
 `indel_reference_from_genome`. Each would be right whenever the source's coordinates
 and alleles are, but those sources say least about their alleles. A recovery that
@@ -231,120 +234,270 @@ allele says which state is older, not which allele the source called the referen
 Neither identifier is stored. **SPDI** can be computed from a left-shifted ALID; its
 canonical (fully justified) form also needs the indel's right roll. **VRS 2.0** Alleles
 (`ga4gh:VA.…`) need the fully justified state and the chromosome's refget digest, a
-table of 25 constants per assembly. Both are computed in ogquery (#450), behind an
-optional extra that reads a FASTA, when an interoperability consumer asks for them.
-Considered: **store the roll** (a `uint16` per indel row; none measured above 1,999), so
-that export needs no FASTA. Deferred until there is a consumer.
+table of 25 constants per assembly. **Ruled: both are computed on demand in ogquery
+(#450), behind an optional extra that reads a FASTA**, when an interoperability consumer
+asks for them. The roll (a `uint16` per indel row; none measured above 1,999) is not
+stored.
 
 ### 5. One owner (question 7)
 
 `opengwasdb.variants` owns it, in a new module `opengwasdb/variants/left_align.py`
-(layer 0): a `ReferenceSequence` protocol (`fetch(chrom, start, end) -> str`) with a
-pysam `FastaFile` implementation, and `normalise_indel(seq, chrom, pos, ref, alt) ->
-(pos, ref, alt)`, memoised per distinct indel. `orient_to_canonical` and `canonical_alid`
-take the sequence as a required keyword, as `other_is_reference` was made required, so
-a caller that forgets it fails at type-check and at run time. **Store ALIDs and panel
-ALIDs go through the same function**: completion's `canonical_panel_alid`/`indel_key`,
-the LD build (`ld/build/variant_set.py`, `ld/build/importing/lift.py`), and Variant
-Reference extraction. Completion then unions normalised ALIDs, so it no longer imputes a
-variant observed under another spelling (the 121 groups above). `sorted_spelling`
-retires with #462. The import lift's own FASTA reader (`_reference`) gives way to the
-protocol.
+(layer 0): a `ReferenceSequence` protocol (`fetch(chrom, start, end) -> str`,
+`digest() -> str`) with a pysam `FastaFile` implementation, and
+`normalise_indel(seq, chrom, pos, ref, alt) -> (pos, ref, alt)`, memoised per distinct
+indel. `orient_to_canonical` and `canonical_alid` take the sequence as a required
+keyword, as `other_is_reference` was made required, so a caller that forgets it fails
+at type-check and at run time. **Store ALIDs and panel ALIDs go through the same
+function**: completion's `canonical_panel_alid`/`indel_key`, the LD build
+(`ld/build/variant_set.py`, `ld/build/importing/lift.py`), and Variant Reference
+extraction. Completion then unions normalised ALIDs, so it no longer imputes a variant
+observed under another spelling (the 121 groups above). `sorted_spelling` retires with
+#462. The import lift's own FASTA reader (`_reference`) gives way to the protocol.
 
-### 6. Format and rebuild (question 8)
+The span projection of Decision 2 has its own owner beside it,
+`opengwasdb/variants/span_lift.py` (layer 0): `project_indel_span(blocks, seq, chrom,
+pos, ref, alt)`, over a chain-block lookup that returns the block holding a position, so
+both ends can be required to share one. `build/liftover.py`'s `lifted_rows` and the LD
+import's `lift.py` both call it; neither keeps its own indel projection.
 
-**`format_version` 0.4.0, a new series.** A 0.3 reader that meets a 0.3.1 release
-logs ogquery's generic newer-remainder warning (`check_format_version`) and reads it as
-0.3.0. It then exact-matches ALIDs, so a join between a normalised Store and a 0.3.0
-Store, or a lookup by a source's un-normalised spelling, misses the shifted keys in
-silence. That is ADR 0105 §2's case: a reader that would miss lookups while treating
-the release as fully understood is an incompatible change under spec §21.1, so the
-series moves. A package without 0.4 refuses a 0.4.0 release by name. The 0.2.2
-precedent (reference-first indels as a patch) is not followed. No compatibility
-mechanism within 0.3 makes the miss loud: a manifest field an old reader ignores
-changes nothing for that reader.
+### 6. Format 0.3.1 (question 8)
+
+**Ruled: `format_version` 0.3.1, the compatible remainder,** against the recommendation
+of 0.4.0, by 0.2.2's precedent (reference-first indels as a patch). A Store reaches it
+only by a rebuild:
 
 - **Rebuild, never rewrite.** A normalised ALID can move a row, and a merge makes two
-  rows one, which ADR 0072's D5 must judge per Analysis from the source rows. So a 0.3
-  Store reaches 0.4.0 only by a rebuild from its sources. `rewrite-release` and the
-  converter keep writing 0.3.0. Epic #367 rebuilds every Store after its fixes, so this
-  costs nothing extra if it lands first.
-- **Completion refuses a source older than 0.4.0.** Otherwise it would place normalised
-  panel indels beside un-normalised observed ones.
-- **New Validation Rules** (spec §20.0): `variant_table.indel_trimmed`, reference-free,
-  judged on every 0.4.0 release; and `variant_table.indel_left_aligned`, judged when
-  `validate --reference-fasta` names a FASTA whose sha256 is the release's.
+  rows one, which ADR 0072's D5 must judge per Analysis from the source rows. So a 0.3.0
+  Store reaches 0.3.1 only by a rebuild from its sources. `rewrite-release` and the
+  converter keep writing 0.3.0 and 0.2.0. Epic #367 rebuilds every Store after its
+  fixes, so this costs nothing extra.
+- **Completion refuses a source older than 0.3.1.** Otherwise it would place normalised
+  panel indels beside un-normalised observed ones. A package that predates 0.3.1 already
+  refuses to complete a 0.3.1 source, as newer than it writes (spec §21.3).
+- **The stamp.** `format_version_for` gains the left-aligned feature: a release whose
+  indel ALIDs are normalised is 0.3.1, and one stamped 0.3.1 without the
+  `alid_normal_form` entry (§7) disagrees with itself, which `manifest.format_stamp`
+  fails.
+- **New Validation Rules** (spec §20.0): `manifest.alid_normal_form`, the entry present
+  and in its vocabulary on every 0.3.1 release; `variant_table.indel_trimmed`,
+  reference-free, judged on every 0.3.1 release; and `variant_table.indel_left_aligned`,
+  judged when `validate --reference-fasta` names a FASTA whose sequence digest is the
+  release's.
 - **Admission** gains `indel_reference_mismatch` and `lift_reference_mismatch`, and the
   rule set's version moves.
-- The release records `provenance.reference_sequence` (path, sha256, assembly).
+- The release records `provenance.reference_sequence` (path, file sha256, assembly).
+
+ADR 0105 §2's rule asks whether a reader that does not know the change would miss
+lookups while treating the release as understood. One that predates 0.3.1 would, for a
+join across the two formats. Under 0.3.1 that is paid for by §7: a package that knows
+0.3.1 makes every such join loud, and one that predates it is warned only generically.
+That is the cost the owner accepted.
+
+### 7. A mixed-version join is loud
+
+A 0.3.0 Store joined with a 0.3.1 one must never silently miss a shifted indel. The
+Store Reader is single-release: it never sees a join, which happens in completion, in
+clumping against an LD Store, or in a user's own code over two releases' answers. What
+every join has in common is that it opens two releases in one process, or carries ALIDs
+from one release to a lookup in another. The mechanism is built on those two points.
+
+**The fact: a manifest entry, `alid_normal_form`, required from 0.3.1.**
+
+```json
+"alid_normal_form": {
+  "indels": "left_aligned",
+  "sequence": {"assembly": "GRCh38", "digest": "<sha256 of the primary contigs' sequences>"}
+}
+```
+
+- `indels` is a controlled vocabulary. 0.3.1 writes `left_aligned`. A release without
+  the entry has its form derived from its stamp: `reference_first` from 0.2.2 to 0.3.0,
+  `sorted` before 0.2.2, and `sorted` too for a converted release whose
+  `provenance.converted_from.deviations` lists `variant_table.indel_order`
+  (OGS-00009, OGS-00012 to -17). The derivation is one function of the Store Reader's,
+  so no caller reads the stamp for it.
+- `sequence.digest` is a digest of the primary contigs' upper-cased sequences, not of
+  the FASTA file, so one sequence recompressed or re-wrapped gives one digest.
+  Left alignment is relative to a sequence, so two left-aligned releases normalised
+  against different sequences are different forms. The file's sha256 stays in
+  `provenance.reference_sequence`.
+- A field and not the stamp alone, because LD Stores have their own format series and
+  #462 gives them the same entry, so one comparison serves a Store Release against an
+  LD Store; because the sequence is not in the stamp; and because spec §21.2 requires
+  manifest-based feature discovery.
+- A 0.3.1 release without the entry, or with a value outside the vocabulary, is
+  refused at open (§21.2's unknown-vocabulary rule) and fails `validate`.
+
+**The owners, all in ogquery's Store Reader, because every reader opens through it.**
+
+1. `ogquery.format.AlidNormalForm` and `alid_normal_form(manifest)`: the form of a
+   release or an LD Store, from the entry or the stamp. `StoreRelease.alid_normal_form`
+   and the LD Store reader expose it.
+2. `ogquery.format.require_joinable(a, b)`: raises `AlidNormalFormMismatch` when two
+   forms differ, naming both releases, both forms, and the remedy (rebuild the older
+   Store). There is no override. **Every join the package makes calls it before
+   comparing a key**: completion against its panel and indel-reference tables,
+   clumping (`opengwasdb.clumps.open_ld_stores`), the source-fidelity check, and any
+   ogquery query that takes two releases.
+3. **At open**, `open_release` and the LD Store's open record each opened release's
+   form in a process-wide registry. Opening a release whose form differs from one
+   already open in the process issues `MixedAlidNormalForms`, a `UserWarning`
+   subclass, through `warnings.warn` and the log, naming both releases and both forms,
+   once per pair of forms. It warns rather than refuses because opening two releases is
+   not a join: `validate` over many Stores, the catalogue generators in
+   `opengwasdb-stores`. A caller that joins makes it an error with
+   `warnings.simplefilter("error", MixedAlidNormalForms)`. `ogdb`'s commands that
+   open more than one release do so.
+4. **An indel miss is never bare.** A lookup by an ALID string carries no form, so a
+   join through a file, with one release open per process, is caught here. On a 0.3.1
+   release, an untrimmed indel ALID is refused, naming the trimmed one (reference-free).
+   On any release, an indel ALID that is absent is reported absent with a diagnostic
+   naming the release's form: "indel ALIDs here are left-aligned against GRCh38
+   (`<digest>`); an ALID from a release of another form may be spelt otherwise", or,
+   on a 0.3.0 release, "indel ALIDs here are spelt as their source gave them".
+   Answers (`Associations`) carry their release's form, so a tool joining two answers
+   can call `require_joinable` on them.
+
+The same check catches a join that is silent today: a converted Store that sorts its
+indels against a reference-first one, where every deletion misses. Opening OGS-00013
+beside OGS-00011 warns once this lands, before either is rebuilt.
+
+**What an older package does.** A package that reads the 0.3 series but predates 0.3.1
+(opengwasdb from the release epic #450 merged as, and every ogquery release that holds
+the Store Reader to date) opens a 0.3.1 release with its generic newer-remainder
+warning, logged at WARNING: "declares format_version=0.3.1, a newer compatible version
+than this build knows (0.3.0). Reading it as that: anything added after it is not
+visible here". It ignores `alid_normal_form`, as it ignores any manifest entry it does
+not know (ADR 0034's superset rule), and exact-matches ALIDs. So it never opens a 0.3.1
+Store unwarned, but the warning names no cause and stops no join: such a package
+joining a 0.3.0 Store with a 0.3.1 one misses the shifted indels. It cannot damage a
+Store: its completion refuses a 0.3.1 source as newer than it writes, and its `validate`
+warns that the package must be upgraded. A package before the 0.3 series refuses both
+Stores by series.
+
+**Nothing in a 0.3.1 release can make that package louder.** Its warning's text is in
+its own code. The only stronger lever is a manifest value outside its vocabulary, which
+makes it refuse the release outright (§21.2): that is a series move under another name,
+and §21.0 keeps that lever for vocabulary changes. It is not used. What a release can
+do:
+
+- the opengwasdb and ogquery releases that ship 0.3.1 raise their floors together
+  (opengwasdb's `ogquery` pin, and `opengwasdb-stores`' requirement), so an environment
+  upgraded for one gets both;
+- `opengwasdb-stores`' catalogue and query walkthrough say that joining a 0.3.1 Store
+  with an older one needs the package that knows 0.3.1;
+- epic #367 rebuilds the published Stores together, so a 0.3.0 Store stays published
+  beside a 0.3.1 one only for the length of the rebuild, or where a Store is not rebuilt.
+
+**This is the cost of 0.3.1, and the precedent accepted it.** A package that reads the
+0.2 series to 0.2.1 joins a 0.2.0 Store, which sorts its indels, with a 0.2.2 one,
+reference-first, behind the same generic warning (spec §21.2), and misses every
+deletion. Here the miss is smaller: 16,369 of 23.6 M observed indels in the
+reference-first Stores respell (0.069%), and 2,070 joins over 55 Store/panel pairs
+change.
+
+### 8. The completion error is cleared by the rebuild
+
+**Ruled: no repair and no erratum.** The seven Stores whose completion imputed an indel
+a source observed under another spelling (121 groups, 70,256 Analysis-variant pairs
+holding both an observed and an imputed cell; Findings) keep them until epic #367's
+rebuild. The rebuild normalises panel and Store ALIDs through one function (§5), so
+completion unions one spelling of each indel and imputes no observed one. Re-running
+`benchmarks/measure_indel_normalisation.py` on the rebuilt Stores must find no merge
+group holding an observed and a completion-added row. §7's check does not catch this
+error, which is inside one release.
 
 ## Implementation sketch
 
-1. `opengwasdb/variants/left_align.py`: `ReferenceSequence`, `FastaSequence`,
-   `normalise_indel`. Tested against `bcftools norm -f` on a FASTA built in the test, at
-   the repeats `CA:CAA`, `C:CA`, `ACA:AA`, `TCA:TGA`, an unanchored delins, and the
-   examples above.
-2. Wire it into `orient_to_canonical` and `canonical_alid` (normalise.py), and into the
-   two hot paths a contract test holds to them, `oriented_alid` and `alid_allele_arrays`
-   (the second maps indel rows through the memo).
-3. The 27 files of the #479 survey that form an ALID pass the sequence through: readers
-   (`gwas_vcf`, `gwas_ssf`, `finngen`, `tabular`, `association_tsv`, `besd`, `fake`),
-   routing (`extract`, `keys`, `lift`), `build/liftover.py`, `build/eaf_orientation.py`,
-   `build/phenotype_sd_pipeline.py`, `layouts/hybrid/key_table.py`,
-   `layouts/dense/indexed_subsets.py`, `layouts/ragged/build_besd.py`,
-   `variants/reference.py`, `validation/validate.py`, `completion/ld_panel.py`, the LD
-   build and store validation, and `scripts/ld/*`.
-4. The span-aware projection of Decision 2 in `build/liftover.py`, shared with the LD
-   import, with a guard in `lifted_rows` until it lands.
-5. `--reference-fasta` on every build that can form an indel ALID, and on
-   `complete-*`. A build without it fails before reading a source, and the FASTA's
-   sha256 goes into the release's provenance.
-6. ogquery: the 0.4 series in `SUPPORTED_FORMAT_VERSIONS` and `WRITTEN_FORMAT_VERSIONS`.
-   A lookup of an untrimmed indel ALID is refused, naming the trimmed one, which needs
-   no reference. ogquery cannot left-shift without a FASTA, so a trimmed indel ALID the
-   release does not hold is reported absent with a diagnostic, not as a bare absence:
-   "indel ALIDs are left-aligned from format 0.4.0; `ogdb normalise-alid
-   --reference-fasta` gives the normal form".
-7. LD Stores (#462) take reference-first and normalised indels together, in one LD
-   Store format step. The panels respell 0 to 3 indels each; the Pan-UKB import respells
-   2,654 and must take the span-aware lift.
-8. Spec §4, §20.0 and §21, CONTEXT.md (ALID), `docs/store-format-compatibility.md`,
-   ADR 0079 (amended), ADR 0089 (superseded on this point), and the sibling repository's
-   query walkthrough, which shows indel ALIDs.
+1. **The sequence.** A GRCh38 FASTA of the 25 primary contigs installed under
+   `/data/opengwasdb/reference` with its file sha256 and sequence digest recorded.
+2. **`opengwasdb/variants/left_align.py`**: `ReferenceSequence` (with `digest()`),
+   `FastaSequence`, `normalise_indel`. Tested against `bcftools norm -f` on a FASTA
+   built in the test, at the repeats `CA:CAA`, `C:CA`, `ACA:AA`, `TCA:TGA`, an unanchored
+   delins, and the examples above.
+3. **ogquery's Store Reader** (§7), in an ogquery release before any 0.3.1 Store is
+   written: `AlidNormalForm`, `alid_normal_form`, `require_joinable`,
+   `AlidNormalFormMismatch`, `MixedAlidNormalForms` and the registry in `open_release`
+   and the LD Store's open; 0.3.1 in `SUPPORTED_FORMAT_VERSIONS` and
+   `WRITTEN_FORMAT_VERSIONS`, and `format_version_for`'s left-aligned feature; the
+   untrimmed-indel refusal and the indel-miss diagnostic; `Associations` carrying the
+   form. opengwasdb's `ogquery` floor moves to it.
+4. **`opengwasdb/variants/span_lift.py`**: the span projection of Decision 2, called by
+   `lifted_rows` and the LD import's `lift.py`. Until it lands, `lifted_rows` refuses an
+   indel.
+5. **Wire the normaliser** into `orient_to_canonical` and `canonical_alid`
+   (normalise.py), and into the two hot paths a contract test holds to them,
+   `oriented_alid` and `alid_allele_arrays` (the second maps indel rows through the
+   memo). The 27 files of the #479 survey that form an ALID pass the sequence through:
+   readers (`gwas_vcf`, `gwas_ssf`, `finngen`, `tabular`, `association_tsv`, `besd`,
+   `fake`), routing (`extract`, `keys`, `lift`), `build/liftover.py`,
+   `build/eaf_orientation.py`, `build/phenotype_sd_pipeline.py`,
+   `layouts/hybrid/key_table.py`, `layouts/dense/indexed_subsets.py`,
+   `layouts/ragged/build_besd.py`, `variants/reference.py`, `validation/validate.py`,
+   `completion/ld_panel.py`, the LD build and store validation, and `scripts/ld/*`.
+6. **Builds and completion write 0.3.1.** `--reference-fasta` on every build that can
+   form an indel ALID, and on `complete-*`; a build without it fails before reading a
+   source. The release records `alid_normal_form` and `provenance.reference_sequence`.
+   Completion's panel keys go through the same normaliser and completion refuses a
+   source older than 0.3.1. Admission gains `indel_reference_mismatch` and
+   `lift_reference_mismatch`; `validate` gains §6's three rules.
+7. **The package's joins call `require_joinable`**: completion, `clumps.open_ld_stores`,
+   the source-fidelity check; `ogdb` commands that open more than one release make
+   `MixedAlidNormalForms` an error.
+8. **LD Stores (#462)** take reference-first and normalised indels together, in one LD
+   Store format step, with the `alid_normal_form` entry. The panels respell 0 to 3
+   indels each; the Pan-UKB import respells 2,654 and takes the span lift.
+9. **Docs**: spec §2 (the entry), §4, §20.0 and §21 (0.3.1 in §21.1's table as a patch,
+   with §7's cost), CONTEXT.md (ALID), `docs/store-format-compatibility.md` (the row
+   lands with the build that writes 0.3.1, not with this ADR), ADR 0079 (amended),
+   ADR 0089 (superseded on this point), and the sibling repository's catalogue and query
+   walkthrough.
+10. **Rebuild** every Store in epic #367's run, and re-run the measurement on the
+    rebuilt Stores: no respelling, and no mixed observed/completion-added group.
 
-## Decisions needed
+## Rulings (27 Nov 2026)
 
-1. Normal form: VCF left shift (recommended) or SPDI/VRS full justification.
-2. A declared reference GRCh38 does not carry: drop it (recommended), at build and after
-   a lift. The lift projects an indel's span as Decision 2 lists.
-3. Undeclared indels: keep dropping them (recommended), or recover the 6.1% to 14.0%
-   of dropped keys (by Store) the genome orients.
-4. SPDI/VRS: computed in ogquery on demand (recommended), with or without a stored roll.
-5. Format: 0.4.0 (recommended), rebuilt only; completion refuses older sources.
-6. The completion error above: repair or erratum for the seven published Stores, beside
-   the rebuild.
+1. Normal form: **VCF left shift** (trim, then left-shift against GRCh38, keeping VCF's
+   padding base). SNVs keep the alphabetical sort, with no reference needed.
+2. Lifts and REF: an indel whose declared reference GRCh38 does not carry is **dropped
+   and counted**. Indels lift by their **span**: both ends in one chain block,
+   reverse-complemented on reverse-strand blocks, re-anchored, REF-checked against
+   GRCh38, then normalised.
+3. Undeclared indels: **keep dropping them**.
+4. SPDI/VRS: **computed on demand in ogquery**, behind a FASTA-reading extra; the roll is
+   not stored.
+5. Format: **0.3.1**, against the recommendation of 0.4.0, with §7's mechanism making a
+   mixed-version join loud in every package that knows 0.3.1, and its stated cost in one
+   that does not.
+6. The completion error: **no repair or erratum**; the rebuild, with one normaliser for
+   panel and Store ALIDs, clears it (§8).
+7. The further proposals below **stay outside this decision**.
 
-## Further proposals (outside the main decision)
+## Further proposals (outside this decision)
 
-These are separate from normalising indels, and each needs its own ruling.
+These are separate from normalising indels; neither is ruled here.
 
 - **Trim equal-length substitutions.** A substitution whose alleles share a first or
   last base is an SNV in disguise and never joins it: `1:1948942:CC:TC` is
   `1:1948942:C:T`. Trimming needs no reference. The first stage of #479 counted 6,416
   such rows, 6,367 of them in OGS-00011, at `ef123316`; the current artifact does not
   measure them.
-- **Require a FASTA for an SNV-only build too.** Decision 5 requires one only where an
-  indel ALID can be formed. Requiring it everywhere would make every release record its
+- **Require a FASTA for an SNV-only build too.** §6 requires one only where an indel
+  ALID can be formed. Requiring it everywhere would make every release record its
   sequence; it costs a 3 GB file on every builder.
 
-## Consequences (if accepted)
+## Consequences
 
 - Every indel-forming build reads a GRCh38 FASTA. The host has none under
   `/data/opengwasdb/reference`, so one is installed there with its checksum first.
 - About 0.07% of a reference-first Store's indel ALIDs change in a rebuild, more after a
   lift, and a few thousand merge per GWAS-SSF Hybrid. Their D5 outcomes are counted in
   the Admission Record.
-- A lookup by an off-position indel ALID still finds nothing, now with a diagnostic.
-- Completion stops imputing an indel a source observed under another spelling.
-- A 0.3 package refuses 0.4.0 Stores by name; mixed 0.3/0.4 joins are impossible
-  without an upgrade.
+- A lookup by an off-position indel ALID still finds nothing, now with a diagnostic
+  naming the release's form.
+- Completion stops imputing an indel a source observed under another spelling, once the
+  seven affected Stores are rebuilt; until then they hold the 70,256 pairs.
+- A package that knows 0.3.1 refuses a join across normal forms in its own code, and
+  warns by name when a process opens releases of two forms, sorted converted Stores
+  included. A package that predates 0.3.1 reads a 0.3.1 Store behind its generic
+  warning, and misses shifted indels in a mixed join (§7).

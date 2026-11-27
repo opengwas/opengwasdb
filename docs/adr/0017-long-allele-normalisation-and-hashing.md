@@ -7,8 +7,9 @@
 > A, C, G or T (CONTEXT.md, ADR 0075), and after a lift projected onto the
 > release assembly (ADR 0079 §3), but never trimmed or left-aligned (spec §4,
 > ADR 0089). No Store holds a hashed ALID either. Whether and how to normalise
-> indels is decided under #479 (ADR 0108, proposed); until a format says
-> otherwise, read "normalised" below as only that.
+> indels is decided under #479: ADR 0108 (accepted 27 Nov 2026) trims and
+> left-aligns indel ALIDs from format 0.3.1. Until a Store is that format, read
+> "normalised" below as only that.
 
 Canonical variants are trimmed and left-aligned before identity is assigned. Long alleles may be represented compactly by a deterministic hashed ALID, but the Store retains the complete normalised alleles once per variant.
 
