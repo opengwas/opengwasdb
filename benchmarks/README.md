@@ -1780,29 +1780,37 @@ its timing does not establish a whole-release speed-up.
 
 ## Indel normalisation: how many ALIDs would change (#479)
 
-`measure_indel_normalisation.py` counts, for every Store Release named with
-`--store LABEL=PATH`, every LD panel indel-reference table named with
-`--panel-table`, and a GRCh37 variant index lifted by the engine's own
-`lifted_rows` (`--lift-source`), the indel ALIDs that trimming and left
-alignment against GRCh38 would respell, the ALIDs that would merge into
-another of the same source, and the joins between sources it would gain. It
-runs `bcftools norm -f <GRCh38> -m-any -c w` over each source's indels, and also
-reads each indel against the FASTA itself: whether the genome allows A1, A2 or
-both as the reference, and how far SPDI/VRS full justification would widen it.
-It reads Stores only, and writes its scratch (a derived primary-contig,
-upper-cased copy of the FASTA, and one VCF per source, deleted after use) under
-`--work`.
+`measure_indel_normalisation.py` measures, against GRCh38, the indel ALIDs that
+trimming and left alignment would respell, the distinct ALIDs that would merge
+into another of the same source, and the joins between sources it would gain. It
+reads four kinds of source through the package's owners: Store Releases
+(`--store`, rows classed as observed, completion-added or no-source by what each
+Store records; `--observed-predecessor` names an archived observed-only release
+for a Store whose `source_alid` a conversion lost), LD panel indel-reference
+tables (`--panel-table`, through completion's provenance-checked opener), a
+GRCh37 Hail export lifted by the engine's own `lifted_rows` (`--lift-source`),
+and the indels an Admission Record dropped for an undeclared reference
+(`--dropped-indels`). It runs `bcftools norm -f <GRCh38> -m-any -c e` over each
+source's REF-matching indels, checks bcftools against its own left shift,
+compares VCF's left shift with SPDI/VRS full justification on the same rows,
+and, for a merge of an observed row with a completion-added one, counts through
+the Store Reader the Analyses that hold both an observed and an imputed cell.
+Stores that still sort their indels are normalised under the readings GRCh38
+allows and reported apart. It reads Stores only, and writes its scratch (a
+derived primary-contig, upper-cased FASTA, and VCFs deleted after use) under
+`--work`. `--workers` is at most 7, so the parent, its workers and one
+`bcftools` each stay within 16 processes.
 
     pixi run -e dev python benchmarks/measure_indel_normalisation.py \
         --source-fasta /data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz \
         --work /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479 \
         --store OGS-00011=/data/opengwasdb/stores/OGS-00011/store.opengwasdb ... \
+        --observed-predecessor OGS-00009=/data/opengwasdb/stores/OGS-00009/replaced/20261023T190459Z/store.opengwasdb \
         --panel-table ukb-eur=/data/opengwasdb/reference/ld/ukb/indel_reference.tsv.gz ... \
         --lift-source panukb-hg19=/data/opengwasdb/work/ogld/scratch/10/variants-autosomes.tsv.bgz \
-        --workers 8
+        --dropped-indels dropped-OGS-00006=/data/opengwasdb/stores/OGS-00006/store.opengwasdb.admission ... \
+        --workers 7
 
-The 27 Nov 2026 run (20 Stores, five panel tables, Pan-UKB; 5 min 10 s, 14 GiB
-peak) is [`opengwasdb_479_indel_normalisation.json`](../docs/benchmark-output/opengwasdb_479_indel_normalisation.json),
-and ADR 0108 reads it: 17,664 of 31,382,742 source-observed indels respell
-(0.056%), 8,059 ALIDs merge, and of 1,456 Pan-UKB indels on reverse-strand chain
-blocks GRCh38 contradicts the projected reference at 729.
+The run of 27 Nov 2026 (20 Stores, five panel tables, Pan-UKB, nine Admission
+Records) is [`opengwasdb_479_indel_normalisation.json`](../docs/benchmark-output/opengwasdb_479_indel_normalisation.json),
+and ADR 0108 reads it. Its `argv` names every source.
