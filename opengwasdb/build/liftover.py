@@ -48,6 +48,19 @@ class LiftoverFailureError(RuntimeError):
     """Raised when the liftover failure rate exceeds the configured threshold."""
 
 
+class IndelLiftRefused(ValueError):
+    """An indel reached `lifted_rows`, which places an allele pair by its first base.
+
+    That is right for an SNV and wrong for an indel: on a reverse-strand block the
+    first base is the last of the span, and the alleles are complemented without
+    being reversed, so the lifted ALID names a variant GRCh38 does not carry (729 of
+    1,456 such Pan-UKB indels, ADR 0108); on a forward block nothing checks that the
+    span stays in one block. Until ADR 0108 §2's span projection is built, every
+    caller refuses the batch, as the GWAS-VCF reader refuses an indel under a lift
+    (ADR 0044). No published Store holds a lifted indel.
+    """
+
+
 class LiftedAlleleMismatchError(ValueError):
     """A lifted variant's alleles disagree with the reference at its hg38 position.
 
@@ -247,6 +260,9 @@ def lifted_rows(
     one window per worker aggregates the counts across workers and enforces the
     threshold once, before writing any artifact (issue #197).
 
+    An indel is never placed: the batch is refused with `IndelLiftRefused`, naming
+    how many indels it held (#479, ADR 0108 §2).
+
     Where a position maps under more than one chain block the highest-scoring
     mapping is taken, which is this lift's long-standing behaviour. The
     resolver's `oriented_variant` refuses such a row instead (ADR 0044); that
@@ -257,7 +273,11 @@ def lifted_rows(
     result: dict[SourceVariantKey, LiftedRow] = {}
     attempts = 0
     failures = 0
+    indels: list[SourceVariantKey] = []
     for chrom, pos, ref, alt in variants:
+        if len(ref) != len(alt):
+            indels.append((chrom, pos, ref, alt))
+            continue
         attempts += 1
         placed = _place(engine, chrom, pos)
         if placed is None:
@@ -266,7 +286,20 @@ def lifted_rows(
         new_bare, new_pos, strand = placed
         effect, other = project_lifted_alleles(strand, ref, alt)
         result[(chrom, pos, ref, alt)] = LiftedRow(new_bare, new_pos, effect, other, strand)
+    if indels:
+        raise _refusal(indels, from_build, to_build)
     return result, attempts, failures
+
+
+def _refusal(indels: list[SourceVariantKey], from_build: str, to_build: str) -> IndelLiftRefused:
+    named = ", ".join(":".join(map(str, key)) for key in indels[:3])
+    return IndelLiftRefused(
+        f"{len(indels)} indel(s) reached the {from_build}->{to_build} lift (e.g. {named}), "
+        "which places a variant by its first base and would store an indel at a spelling "
+        "the target assembly does not carry. Lifting an indel needs ADR 0108 §2's span "
+        "projection, which is not built: lift the source to the release assembly by its "
+        "spans, or leave its indels out of the source"
+    )
 
 
 def _place(engine: Any, chrom: str, pos: int) -> tuple[str, int, str] | None:

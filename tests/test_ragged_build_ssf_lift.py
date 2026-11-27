@@ -24,7 +24,7 @@ from liftover_fixtures import (
 from stored_rows import stored_rows
 
 from opengwasdb.admission import admission_record_for
-from opengwasdb.build.liftover import LiftoverFailureError
+from opengwasdb.build.liftover import IndelLiftRefused, LiftoverFailureError
 from opengwasdb.query import query_store
 from opengwasdb.variants.axis import VariantAxis
 from tests.ssf_builds import build_ragged_from_ssf, declare_scale
@@ -66,10 +66,12 @@ _GRCH38_ROWS = [
 
 
 def _write_source(path: Path, rows: list[dict]) -> None:
+    """`_HEADER`, then any further column a row names (a harmoniser's `hm_code`)."""
+    header = _HEADER + sorted({column for row in rows for column in row} - set(_HEADER))
     with gzip.open(path, "wt", encoding="utf-8") as fh:
-        fh.write("\t".join(_HEADER) + "\n")
+        fh.write("\t".join(header) + "\n")
         for row in rows:
-            fh.write("\t".join(str(row.get(col, "")) for col in _HEADER) + "\n")
+            fh.write("\t".join(str(row.get(col, "")) for col in header) + "\n")
 
 
 def _inputs(
@@ -191,6 +193,41 @@ def test_more_unmapped_sites_than_the_threshold_allows_fail_the_build(tmp_path, 
             manifest, source_dir, tmp_path / "out.opengwasdb", store_id="t", release_id="v1",
             association_coverage="cis_and_signals", chain_file=chain,
         )
+
+
+#: An insertion at hg19 chr2:3000, which the two-strand chain mirrors to 2:997001,
+#: in a harmonised layout whose `hm_code` 10 declares `other_allele` the reference
+#: (ADR 0079), so the build keeps it as far as the lift.
+_INSERTION = {
+    "chromosome": "2",
+    "base_pair_location": 3_000,
+    "effect_allele": "AG",
+    "other_allele": "A",
+    "beta": 0.2,
+    "standard_error": 0.1,
+    "effect_allele_frequency": 0.2,
+    "rsid": "rs_insertion",
+}
+#: What a one-base lift would store it as: the anchor's image, complemented and not
+#: reversed. On the reverse strand the inserted `C` precedes that image, so its VCF
+#: spelling is anchored at 2:997000; no position lift can say so (ADR 0108 §2).
+_MIS_SPELT = f"2:{STRAND_CHAIN_SIZE - 3_000 + 1}:T:TC"
+
+
+def _harmonised(rows: list[dict]) -> list[dict]:
+    return [{**row, "hm_code": 10} for row in rows]
+
+
+def test_a_lifted_indel_is_refused_not_stored_at_its_first_bases_image(tmp_path, chain):
+    # The fixture is meaningful: unlifted, the declared insertion is stored.
+    direct = _build(tmp_path, [("a", "GRCh38", _harmonised([_INSERTION]))], "direct")
+    assert sorted(_cells(direct, 0)) == ["2:3000:A:AG"]
+
+    rows = _harmonised([*_GRCH37_ROWS, _INSERTION])
+    with pytest.raises(IndelLiftRefused, match="2:3000:A:AG"):
+        _build(tmp_path, [("a", "GRCh37", rows)], "lifted", chain_file=chain)
+    assert not (tmp_path / "lifted.opengwasdb").exists()
+    assert _MIS_SPELT.endswith(":T:TC")  # what the unguarded lift stored
 
 
 def test_a_site_both_builds_declare_is_ambiguous_and_dropped_from_both(tmp_path, chain, caplog):

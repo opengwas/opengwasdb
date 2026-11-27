@@ -17,7 +17,6 @@ import numpy as np
 import pytest
 from admission_helpers import record_analyses
 from extraction_fixtures import extract_from_manifest
-from liftover_fixtures import write_two_strand_chain
 from pass2_fixtures import _manifest
 
 from opengwasdb.layouts.hybrid import build as hybrid_build
@@ -59,8 +58,10 @@ def test_two_pass_sends_every_indel_to_the_overflow_and_nothing_off_reference(bu
 
 def test_single_pass_leaves_the_second_analyses_own_sites_off_reference(builds):
     store, spills = builds["single_pass"]
-    assert [_length(spills, "off_reference", col) for col in (0, 1)] == [1, 3]
-    # Its deletion's key is hashed, so it carries a raw string; its two SNVs pack.
+    # alpha's every site is on its own reference; beta's 3:12000 SNV and 3:13000 deletion
+    # are not (#479's GRCh38 sources leave no chr5 row unlifted, which had added one each).
+    assert [_length(spills, "off_reference", col) for col in (0, 1)] == [0, 2]
+    # Its deletion's key is hashed, so it carries a raw string; its SNV packs.
     assert spills["off_reference"][1]["hashed_raw"].tolist() == ["3:13000:AT:A"]
     assert {"3:12000:C:T", "3:13000:AT:A"} <= set(fixtures.axis(store))
     # The fold put two of its off-reference rows onto the axis; the rest left it.
@@ -112,10 +113,9 @@ def test_a_reference_sending_one_routing_key_two_ways_refuses_the_hybrid_build(t
     """Two spellings of one site are one Routing Key (ADR 0075), so a Variant
     Reference sending them to different variants is refused, and no Store is
     left."""
-    chain = write_two_strand_chain(tmp_path / "strands.chain")
     manifest = _manifest(tmp_path, ["alpha"])
     reference = tmp_path / "ambiguous.variant-ref.tsv.gz"
-    extract_from_manifest(manifest, reference, chain_file=chain, liftover_failure_threshold=0.5)
+    extract_from_manifest(manifest, reference)
     ambiguous = tmp_path / "ambiguous-spelling.variant-ref.tsv.gz"
     write_variant_reference(
         ambiguous,
@@ -128,7 +128,6 @@ def test_a_reference_sending_one_routing_key_two_ways_refuses_the_hybrid_build(t
     with pytest.raises(ValueError, match="conflicting variants after case folding") as refused:
         hybrid_build.build_hybrid_from_vcf_manifest(
             manifest, store, variant_reference=ambiguous, store_id="s", release_id="r",
-            chain_file=chain, liftover_failure_threshold=0.5,
         )
     assert "'3:1000:A:G'" in str(refused.value) or "3:1000:" in str(refused.value)
     assert not store.exists()

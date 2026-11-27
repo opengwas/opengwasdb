@@ -6,10 +6,12 @@ import pytest
 from liftover_fixtures import STRAND_CHAIN_SIZE, write_two_strand_chain
 
 from opengwasdb.build.liftover import (
+    IndelLiftRefused,
     LiftedAlleleMismatchError,
     LiftedRow,
     LiftoverFailureError,
     build_liftover_lookup,
+    lifted_rows,
     read_reference_alleles,
     require_lifted_alleles_match_reference,
 )
@@ -116,6 +118,35 @@ def test_build_liftover_lookup_complements_alleles_on_a_reverse_strand_mapping(t
     # canonical pair is C:T. The bug this test pins kept A:G here.
     reversed_alid = result[("2", 1_000, "A", "G")]
     assert reversed_alid == f"2:{STRAND_CHAIN_SIZE - 1_000 + 1}:C:T"
+
+
+# ── An indel is refused, never placed by its first base (#479, ADR 0108 §2) ──
+#
+# `write_two_strand_chain` mirrors chr2: hg19 2:1000 is hg38 2:999001. The insertion
+# A>AG there is, on the reverse strand, the insertion of C *before* the image of its
+# anchor, so its VCF spelling is anchored at 2:999000. A one-base lift gives
+# 2:999001:T:TC instead: the anchor's image, complemented and not reversed.
+
+
+def test_an_indel_on_a_reverse_strand_block_is_refused_not_spelt_by_its_first_base(tmp_path):
+    chain = write_two_strand_chain(tmp_path / "hg19ToHg38.chain")
+    snv = ("2", 1_000, "A", "G")
+    rows, attempts, failures = lifted_rows([snv], chain_file=chain)
+    assert (attempts, failures) == (1, 0)
+    assert rows[snv].position == STRAND_CHAIN_SIZE - 1_000 + 1  # the fixture lifts here
+
+    with pytest.raises(IndelLiftRefused, match=r"2:1000:A:AG") as refused:
+        lifted_rows([snv, ("2", 1_000, "A", "AG")], chain_file=chain)
+    assert "2:999001:T:TC" not in str(refused.value)
+
+
+@pytest.mark.parametrize("indel", [("3", 1_000, "A", "AG"), ("3", 1_000, "AG", "A")])
+def test_an_indel_on_a_forward_strand_block_is_refused_too(tmp_path, indel):
+    """A forward block's one-base lift is right only when the span stays in the block,
+    which this lift never checks; both directions of indel are refused."""
+    chain = write_two_strand_chain(tmp_path / "hg19ToHg38.chain")
+    with pytest.raises(IndelLiftRefused, match="1 indel"):
+        build_liftover_lookup([indel], chain_file=chain)
 
 
 # ── Checking the lift against reference alleles (issue #284) ─────────────────
