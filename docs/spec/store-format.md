@@ -304,10 +304,15 @@ where:
 - chromosome labels use canonical `X`, `Y`, and `MT`; source labels `23`, `24`,
   and `25`/`26`/`M` respectively MUST be normalised to those labels before
   identity assignment (ADR 0052);
-- alleles are upper-cased, trimmed and left-aligned before identity
-  assignment. VCF and GWAS-SSF bases are case-insensitive, so a lower-case
-  base is the same base: a source spelling `a`/`g` and one spelling `A`/`G`
-  name one variant, on every build path and in extraction (issue #360);
+- alleles are upper-cased before identity assignment. VCF and GWAS-SSF bases
+  are case-insensitive, so a lower-case base is the same base: a source
+  spelling `a`/`g` and one spelling `A`/`G` name one variant, on every build
+  path and in extraction (issue #360);
+- alleles are **not** trimmed or left-aligned (issue #479): an indel's ALID
+  spells its alleles at the position its source gives. The same indel spelt
+  at another position in a repeat, or with extra shared bases (`CA`/`CAA`
+  for `C`/`CA`), is another ALID, in one Store and across Stores, and nothing
+  reports it. This section said otherwise until #479; no format has done so;
 - where the two alleles are one length — an SNV, or a substitution of several
   bases — `A1` is alphabetically first and `A2` the other allele;
 - where their lengths differ — an indel — `A1` is the **reference allele** and
