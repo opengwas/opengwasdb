@@ -1,0 +1,6395 @@
+{
+  "tool": "benchmarks/measure_indel_normalisation.py",
+  "argv": [
+    "benchmarks/measure_indel_normalisation.py",
+    "--source-fasta",
+    "/data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz",
+    "--work",
+    "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479",
+    "--store",
+    "OGS-00001=/data/opengwasdb/stores/OGS-00001/store.opengwasdb",
+    "--store",
+    "OGS-00003=/data/opengwasdb/stores/OGS-00003/store.opengwasdb",
+    "--store",
+    "OGS-00004=/data/opengwasdb/stores/OGS-00004/store.opengwasdb",
+    "--store",
+    "OGS-00005=/data/opengwasdb/stores/OGS-00005/store.opengwasdb",
+    "--store",
+    "OGS-00006=/data/opengwasdb/stores/OGS-00006/store.opengwasdb",
+    "--store",
+    "OGS-00007=/data/opengwasdb/stores/OGS-00007/store.opengwasdb",
+    "--store",
+    "OGS-00009=/data/opengwasdb/stores/OGS-00009/store.opengwasdb",
+    "--store",
+    "OGS-00011=/data/opengwasdb/stores/OGS-00011/store.opengwasdb",
+    "--store",
+    "OGS-00012=/data/opengwasdb/stores/OGS-00012/store.opengwasdb",
+    "--store",
+    "OGS-00013=/data/opengwasdb/stores/OGS-00013/store.opengwasdb",
+    "--store",
+    "OGS-00014=/data/opengwasdb/stores/OGS-00014/store.opengwasdb",
+    "--store",
+    "OGS-00015=/data/opengwasdb/stores/OGS-00015/store.opengwasdb",
+    "--store",
+    "OGS-00016=/data/opengwasdb/stores/OGS-00016/store.opengwasdb",
+    "--store",
+    "OGS-00017=/data/opengwasdb/stores/OGS-00017/store.opengwasdb",
+    "--store",
+    "OGS-00024=/data/opengwasdb/stores/OGS-00024/store.opengwasdb",
+    "--store",
+    "OGS-00025=/data/opengwasdb/stores/OGS-00025/store.opengwasdb",
+    "--store",
+    "OGS-00026=/data/opengwasdb/stores/OGS-00026/store.opengwasdb",
+    "--store",
+    "OGS-00027=/data/opengwasdb/stores/OGS-00027/store.opengwasdb",
+    "--store",
+    "OGS-00032=/data/opengwasdb/stores/OGS-00032/store.opengwasdb",
+    "--store",
+    "OGS-00033=/data/opengwasdb/stores/OGS-00033/store.opengwasdb",
+    "--panel-table",
+    "ukb-eur=/data/opengwasdb/reference/ld/ukb/indel_reference.tsv.gz",
+    "--panel-table",
+    "hgdp1kgp-AFR=/data/opengwasdb/reference/hgdp1kgp-hg38/panel/AFR/indel_reference.tsv.gz",
+    "--panel-table",
+    "hgdp1kgp-EAS=/data/opengwasdb/reference/hgdp1kgp-hg38/panel/EAS/indel_reference.tsv.gz",
+    "--panel-table",
+    "hgdp1kgp-EUR=/data/opengwasdb/reference/hgdp1kgp-hg38/panel/EUR/indel_reference.tsv.gz",
+    "--panel-table",
+    "hgdp1kgp-SAS=/data/opengwasdb/reference/hgdp1kgp-hg38/panel/SAS/indel_reference.tsv.gz",
+    "--lift-source",
+    "panukb-hg19=/data/opengwasdb/work/ogld/scratch/10/variants-autosomes.tsv.bgz",
+    "--workers",
+    "8",
+    "--output",
+    "docs/benchmark-output/opengwasdb_479_indel_normalisation.json"
+  ],
+  "host_load_start": {
+    "load_1m": 107.08,
+    "load_5m": 110.63,
+    "load_15m": 102.41,
+    "cpus": 224
+  },
+  "worktree_clean": true,
+  "commit": "ef123316",
+  "measured_at": "2026-11-27T18:23:08.812380+00:00",
+  "opengwasdb_path": "/data/opengwasdb/work/orchestrate/opengwasdb-367/worktrees/479/opengwasdb",
+  "opengwasdb_fingerprint": "58865e92365085fade275f123fc10648a46e796f7cbcbb054bdeec056082b41f",
+  "bcftools": [
+    "bcftools 1.24",
+    "Using htslib 1.24"
+  ],
+  "command": "bcftools norm -f <derived> -m-any -c w",
+  "reference": {
+    "source": "/data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz",
+    "source_sha256": "c1dd87068c254eb53d944f71e51d1311964fce8de24d6fc0effc9c61c01527d4",
+    "derived": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa",
+    "derived_sha256": "a586c5360dfdf6ebd74001ba2334319b47bc5a6801d5046581118e8ad29dfca9",
+    "derivation": "chr1-22, chrX, chrY, chrM renamed 1-22, X, Y, MT; upper-cased",
+    "contigs": [
+      "1",
+      "10",
+      "11",
+      "12",
+      "13",
+      "14",
+      "15",
+      "16",
+      "17",
+      "18",
+      "19",
+      "2",
+      "20",
+      "21",
+      "22",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9",
+      "MT",
+      "X",
+      "Y"
+    ]
+  },
+  "load": [
+    {
+      "seconds": 0.0,
+      "load_1m": 102.51,
+      "load_5m": 109.63,
+      "load_15m": 102.13,
+      "cpus": 224
+    },
+    {
+      "seconds": 30.0,
+      "load_1m": 116.62,
+      "load_5m": 111.78,
+      "load_15m": 103.05,
+      "cpus": 224
+    },
+    {
+      "seconds": 60.0,
+      "load_1m": 104.18,
+      "load_5m": 109.32,
+      "load_15m": 102.51,
+      "cpus": 224
+    },
+    {
+      "seconds": 90.0,
+      "load_1m": 128.63,
+      "load_5m": 115.1,
+      "load_15m": 104.67,
+      "cpus": 224
+    },
+    {
+      "seconds": 120.0,
+      "load_1m": 143.45,
+      "load_5m": 120.03,
+      "load_15m": 106.65,
+      "cpus": 224
+    },
+    {
+      "seconds": 150.0,
+      "load_1m": 128.19,
+      "load_5m": 118.43,
+      "load_15m": 106.53,
+      "cpus": 224
+    },
+    {
+      "seconds": 180.2,
+      "load_1m": 125.85,
+      "load_5m": 118.8,
+      "load_15m": 107.04,
+      "cpus": 224
+    },
+    {
+      "seconds": 210.2,
+      "load_1m": 113.19,
+      "load_5m": 116.51,
+      "load_15m": 106.66,
+      "cpus": 224
+    },
+    {
+      "seconds": 217.0,
+      "load_1m": 122.62,
+      "load_5m": 118.39,
+      "load_15m": 107.37,
+      "cpus": 224
+    }
+  ],
+  "sources": [
+    {
+      "label": "OGS-00001",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00001/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "ragged",
+        "builder": "opengwasdb.v0.1_ragged_observed_besd",
+        "chain_file": null,
+        "completion_state": "reference_completed",
+        "ld_panel_id": "eur-hg38-gpm",
+        "variants_tsv_sha256": "66434655e67ab25b9dfc341af4eecff0d1e383af5bb1c7fcecf7b0f5be7a8a6d",
+        "indel_spelling": "reference_first",
+        "converted_deviations": []
+      },
+      "n_variants": 118103,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "panel": {
+          "change_deletion_unchanged": 7632,
+          "change_insertion_unchanged": 8470,
+          "change_unchanged": 16102,
+          "genome_a1_only": 2894,
+          "genome_both": 13208,
+          "genome_deletion_both": 7632,
+          "genome_insertion_a1_only": 2894,
+          "genome_insertion_both": 5576,
+          "indels": 16102,
+          "shape_deletion": 7632,
+          "shape_insertion": 8470
+        }
+      },
+      "right_roll": {
+        "panel": {
+          "insertion <=50": 1368,
+          "deletion <=20": 1532,
+          "insertion <=5": 936,
+          "deletion <=1": 1050,
+          "deletion <=50": 780,
+          "deletion <=0": 1632,
+          "deletion <=2": 663,
+          "deletion <=100": 43,
+          "insertion <=10": 1181,
+          "insertion <=20": 2157,
+          "insertion <=1": 850,
+          "deletion <=10": 932,
+          "insertion <=0": 1508,
+          "deletion <=5": 1000,
+          "insertion <=2": 447,
+          "insertion <=500": 1,
+          "insertion <=100": 22
+        }
+      },
+      "merges": {},
+      "examples": {
+        "panel_genome_insertion_both": [
+          "1:108354473:T:TAC",
+          "1:108355577:T:TA",
+          "1:108355789:T:TC",
+          "1:108371849:T:TAA",
+          "1:108374883:G:GTA",
+          "1:108374885:A:ATATATATATATATATATG",
+          "1:108374943:G:GTATA",
+          "1:108378483:G:GTA"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 16102,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00001.norm.log"
+      },
+      "seconds": 0.3
+    },
+    {
+      "label": "OGS-00003",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00003/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "builder": "opengwasdb.v0.1_dense_vcf_two_pass",
+        "chain_file": "pyliftover_builtin_hg19_hg38",
+        "completion_state": "observed_only",
+        "ld_panel_id": null,
+        "variants_tsv_sha256": "ccd977e7d7ebfdadd12dff320febc9182001e3a34b486d1ee5de742c698b90a0",
+        "indel_spelling": "reference_first",
+        "converted_deviations": []
+      },
+      "n_variants": 21327043,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "observed": {
+          "change_deletion_unchanged": 1071568,
+          "change_insertion_unchanged": 872730,
+          "change_unchanged": 1944298,
+          "genome_a1_only": 166649,
+          "genome_both": 1777649,
+          "genome_deletion_both": 1071568,
+          "genome_insertion_a1_only": 166649,
+          "genome_insertion_both": 706081,
+          "indels": 1944298,
+          "shape_deletion": 1071568,
+          "shape_insertion": 872730
+        }
+      },
+      "right_roll": {
+        "observed": {
+          "deletion <=2": 132631,
+          "insertion <=2": 48231,
+          "deletion <=5": 215544,
+          "insertion <=100": 3913,
+          "insertion <=1": 84869,
+          "deletion <=0": 202438,
+          "deletion <=10": 170392,
+          "insertion <=10": 238003,
+          "insertion <=20": 172662,
+          "deletion <=1": 136921,
+          "insertion <=0": 95770,
+          "insertion <=5": 106921,
+          "deletion <=20": 126798,
+          "insertion <=50": 122327,
+          "deletion <=50": 85293,
+          "deletion <=100": 1516,
+          "deletion <=500": 35,
+          "insertion <=500": 34
+        }
+      },
+      "merges": {},
+      "examples": {
+        "observed_genome_insertion_both": [
+          "1:136145:T:TGC",
+          "1:708414:T:TA",
+          "1:770950:A:AG",
+          "1:775324:A:AAGAG",
+          "1:777135:T:TC",
+          "1:788804:A:ATGGAG",
+          "1:796754:T:TA",
+          "1:827587:G:GGGGCC"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 1944298,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00003.norm.log"
+      },
+      "seconds": 27.2
+    },
+    {
+      "label": "OGS-00004",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00004/store.opengwasdb",
+        "format_version": "0.2.2",
+        "primary_layout": "hybrid",
+        "builder": "opengwasdb.v0.1_hybrid_single_pass",
+        "chain_file": "pyliftover_builtin_hg19_hg38",
+        "completion_state": "observed_only",
+        "ld_panel_id": null,
+        "variants_tsv_sha256": "8d45b4b3f89dcf3002c219f5d601471a1a7f9a4e850a1e16cd5469babd37824b",
+        "indel_spelling": "reference_first",
+        "converted_deviations": []
+      },
+      "n_variants": 23726262,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 1,
+      "trimmable_substitution_examples": [
+        "21:36676347:CA:CG"
+      ],
+      "by_origin": {
+        "observed": {
+          "change_complex_shifted": 3,
+          "change_complex_trimmed": 2,
+          "change_deletion_shifted": 71,
+          "change_deletion_trimmed": 70,
+          "change_deletion_unchanged": 1646214,
+          "change_insertion_shifted": 779,
+          "change_insertion_trimmed": 149,
+          "change_insertion_unchanged": 1725776,
+          "change_shifted": 853,
+          "change_trimmed": 221,
+          "change_unchanged": 3371990,
+          "genome_a1_only": 362962,
+          "genome_both": 3010102,
+          "genome_complex_a1_only": 5,
+          "genome_deletion_both": 1646355,
+          "genome_insertion_a1_only": 362957,
+          "genome_insertion_both": 1363747,
+          "indels": 3373064,
+          "shape_complex": 5,
+          "shape_deletion": 1646355,
+          "shape_insertion": 1726704
+        }
+      },
+      "right_roll": {
+        "observed": {
+          "deletion <=5": 173940,
+          "insertion <=5": 129502,
+          "deletion <=2": 99068,
+          "insertion <=2": 59641,
+          "deletion <=0": 210917,
+          "deletion <=1": 139217,
+          "insertion <=50": 460736,
+          "deletion <=50": 325890,
+          "deletion <=10": 192923,
+          "insertion <=1": 133213,
+          "insertion <=10": 225740,
+          "deletion <=20": 487547,
+          "insertion <=20": 538008,
+          "insertion <=0": 156299,
+          "insertion <=100": 23542,
+          "deletion <=100": 16819,
+          "deletion <=500": 34,
+          "insertion <=500": 23,
+          "complex <=0": 1,
+          "complex <=50": 1,
+          "complex <=100": 2,
+          "complex <=1": 1
+        }
+      },
+      "merges": {
+        "alids": 1150,
+        "alids_lost": 575,
+        "alids_observed": 1150,
+        "groups": 575,
+        "groups_observed": 575
+      },
+      "examples": {
+        "merge_observed": [
+          "1:7392870:G:GATCA + 1:7392894:A:AATCA -> 1:7392870:G:GATCA",
+          "1:8235797:C:CAAAT + 1:8235819:A:AATAA -> 1:8235797:C:CAAAT",
+          "1:8333020:G:GACACTTCACTCGGCCGCAGACGC + 1:8333035:C:CGCAGACGCACACTTCACTCGGCC -> 1:8333020:G:GACACTTCACTCGGCCGCAGACGC",
+          "1:11650722:C:CGCG + 1:11650722:CGCG:CGCGGCG -> 1:11650722:C:CGCG",
+          "1:32765303:G:GCTCTTTCCCCAGGGAATTA + 1:32765323:C:CTCTTTCCCCAGGGAATTAC -> 1:32765303:G:GCTCTTTCCCCAGGGAATTA",
+          "1:35020471:T:TA + 1:35020471:TA:TAA -> 1:35020471:T:TA",
+          "1:40302811:T:TGGAG + 1:40302811:TGGAGGGAG:TGGAGGGAGGGAG -> 1:40302811:T:TGGAG",
+          "1:41292943:C:CAACAAACA + 1:41292967:A:AAACAAACA -> 1:41292943:C:CAACAAACA"
+        ],
+        "observed_genome_complex_a1_only": [
+          "4:678106:CG:CAAG",
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G",
+          "5:2454278:CGACACACACAGACACAGATACACACAGACACACTTAGACACAAATGCAAAAGCACACACAAACACACACAGACACAGACACAGGCAGACACAGACACACACAGACCCAGACACACAGAGACACACACACAAACACACACAGGCACAGACACACACAGACACACACAGGCACACAGACACAGGCAGACATACACACAAATACATACACAGACACAGACACACACGGAT:T",
+          "5:181237759:CAAG:CAG",
+          "17:83047462:AAAGAAATTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAATTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATCAATCCTTATCAAAGAACAAGAAATTTAAGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATCAATCCTTATCAAAGAAC:C"
+        ],
+        "observed_genome_insertion_both": [
+          "1:13417:C:CGAGA",
+          "1:15903:G:GC",
+          "1:50481:G:GGT",
+          "1:59445:T:TAAAC",
+          "1:61871:C:CT",
+          "1:72297:G:GTAT",
+          "1:84030:G:GA",
+          "1:92663:T:TAA"
+        ],
+        "observed_shifted": [
+          "1:4243449:A:ATCA -> 1:4243448:G:GATC",
+          "1:7392894:A:AATCA -> 1:7392870:G:GATCA",
+          "1:8220163:A:AAAAAAAAAAAAA -> 1:8220156:T:TAAAAAAAAAAAA",
+          "1:8235819:A:AATAA -> 1:8235797:C:CAAAT",
+          "1:8333035:C:CGCAGACGCACACTTCACTCGGCC -> 1:8333020:G:GACACTTCACTCGGCCGCAGACGC",
+          "1:10851903:C:CCTCTC -> 1:10851899:A:ATCTCC",
+          "1:11071604:T:TCCCCCCCT -> 1:11071603:T:TTCCCCCCC",
+          "1:15234970:A:AAAACA -> 1:15234969:A:AAAAAC"
+        ],
+        "observed_trimmed": [
+          "1:11650722:CGCG:CGCGGCG -> 1:11650722:C:CGCG",
+          "1:35020471:TA:TAA -> 1:35020471:T:TA",
+          "1:40302811:TGGAGGGAG:TGGAGGGAGGGAG -> 1:40302811:T:TGGAG",
+          "1:43198648:TA:TAA -> 1:43198648:T:TA",
+          "1:45700203:GA:GAA -> 1:45700203:G:GA",
+          "1:47115467:GAA:GA -> 1:47115467:GA:G",
+          "1:66959811:AT:ATT -> 1:66959811:A:AT",
+          "1:93119313:CTT:CT -> 1:93119313:CT:C"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 3373064,
+          "split": 0,
+          "joined": 0,
+          "realigned": 1074,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00004.norm.log"
+      },
+      "seconds": 45.6
+    },
+    {
+      "label": "OGS-00005",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00005/store.opengwasdb",
+        "format_version": "0.2.2",
+        "primary_layout": "hybrid",
+        "builder": "opengwasdb.v0.1_hybrid_single_pass",
+        "chain_file": "pyliftover_builtin_hg19_hg38",
+        "completion_state": "observed_only",
+        "ld_panel_id": null,
+        "variants_tsv_sha256": "2150f089dbe475a0a38645598dcb33a1283003101d39c4d5d8767a69963f77db",
+        "indel_spelling": "reference_first",
+        "converted_deviations": []
+      },
+      "n_variants": 18483436,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "observed": {
+          "change_complex_shifted": 3,
+          "change_complex_trimmed": 3,
+          "change_deletion_unchanged": 1704649,
+          "change_insertion_unchanged": 1781387,
+          "change_shifted": 3,
+          "change_trimmed": 3,
+          "change_unchanged": 3486036,
+          "genome_a1_only": 395136,
+          "genome_a2_only": 1,
+          "genome_both": 3090905,
+          "genome_complex_a1_only": 6,
+          "genome_deletion_a2_only": 1,
+          "genome_deletion_both": 1704648,
+          "genome_insertion_a1_only": 395130,
+          "genome_insertion_both": 1386257,
+          "indels": 3486042,
+          "shape_complex": 6,
+          "shape_deletion": 1704649,
+          "shape_insertion": 1781387
+        }
+      },
+      "right_roll": {
+        "observed": {
+          "insertion <=5": 140077,
+          "deletion <=2": 103284,
+          "deletion <=0": 249021,
+          "deletion <=5": 177100,
+          "deletion <=1": 155578,
+          "insertion <=50": 459510,
+          "deletion <=50": 325439,
+          "insertion <=1": 147445,
+          "insertion <=10": 228202,
+          "deletion <=10": 192721,
+          "deletion <=20": 484669,
+          "insertion <=20": 536365,
+          "insertion <=0": 178648,
+          "insertion <=2": 67599,
+          "insertion <=100": 23518,
+          "deletion <=100": 16802,
+          "deletion <=500": 34,
+          "insertion <=500": 23,
+          "complex complex": 3,
+          "complex <=50": 1,
+          "complex <=100": 2
+        }
+      },
+      "merges": {},
+      "examples": {
+        "observed_genome_complex_a1_only": [
+          "4:107053172:GTGTCACATAGTGGGAGGAAATATTTGGAAACGAAATCTCCAGGCACTCTTTGAATTGTATCACGTAAGAGATCTCAAATCCTAAGATTCTTATTGGATAAATAATTTTTGAATTAGTGGATGCCATTTGAAAGACAATGCACTATCAGTGCATGAGAA:GC",
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G",
+          "5:2454278:CGACACACACAGACACAGATACACACAGACACACTTAGACACAAATGCAAAAGCACACACAAACACACACAGACACAGACACAGGCAGACACAGACACACACAGACCCAGACACACAGAGACACACACACAAACACACACAGGCACAGACACACACAGACACACACAGGCACACAGACACAGGCAGACATACACACAAATACATACACAGACACAGACACACACGGAT:T",
+          "15:73871864:AGCCTCCATGTGGTTGCTATGGGGCTTTTGTAATATGACTAAACTGTATTGGCTCATTTGGGGAAGGGTTATCACCTACAATTCACAGATAGGATGCCAGAGGTTAAAAGAAGTTCAGTAGTTGATCTATGTTCACCATGTTCGTTTTAGAAGCCAGGTTGAATTGAGCCCTCAGATGTTTCC:ATT",
+          "15:79552557:AACAGTACATCTACTAGACTTATTTCAAATCTTGTAATGCAAAAATATGGATTACTTTTTCTTTTAAAGTATATGTAGTCGGTCTGTAAGCAAAAAATCATCATATGCTAAATCATAAAGAAAACACTGGTGAGTACCTT:ATAG",
+          "17:83047462:AAAGAAATTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAATTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATCAATCCTTATCAAAGAACAAGAAATTTAAGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATCAATCCTTATCAAAGAAC:C"
+        ],
+        "observed_genome_deletion_a2_only": [
+          "19:54219157:ACGT:A"
+        ],
+        "observed_genome_insertion_both": [
+          "1:13417:C:CGAGA",
+          "1:50481:G:GGT",
+          "1:59445:T:TAAAC",
+          "1:61871:C:CT",
+          "1:84030:G:GA",
+          "1:92663:T:TAA",
+          "1:94996:A:AT",
+          "1:98999:T:TTTTA"
+        ],
+        "observed_shifted": [
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G -> 5:1842757:AACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGG:A",
+          "5:2454278:CGACACACACAGACACAGATACACACAGACACACTTAGACACAAATGCAAAAGCACACACAAACACACACAGACACAGACACAGGCAGACACAGACACACACAGACCCAGACACACAGAGACACACACACAAACACACACAGGCACAGACACACACAGACACACACAGGCACACAGACACAGGCAGACATACACACAAATACATACACAGACACAGACACACACGGAT:T -> 5:2454193:ACACAGACACACACAGACACACACAGGCACACAGACACAGGCAGACATACACACAAATACATACACAGACACAGACACACACGGACGACACACACAGACACAGATACACACAGACACACTTAGACACAAATGCAAAAGCACACACAAACACACACAGACACAGACACAGGCAGACACAGACACACACAGACCCAGACACACAGAGACACACACACAAACACACACAGG:A",
+          "17:83047462:AAAGAAATTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAATTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATCAATCCTTATCAAAGAACAAGAAATTTAAGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATCAATCCTTATCAAAGAAC:C -> 17:83047402:GTAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATCAATCCTTATCAAAGAAAAAGAAATTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAATTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATCAATCCTTATCAAAGAACAAGAAATTTAAGTCTA:G"
+        ],
+        "observed_trimmed": [
+          "4:107053172:GTGTCACATAGTGGGAGGAAATATTTGGAAACGAAATCTCCAGGCACTCTTTGAATTGTATCACGTAAGAGATCTCAAATCCTAAGATTCTTATTGGATAAATAATTTTTGAATTAGTGGATGCCATTTGAAAGACAATGCACTATCAGTGCATGAGAA:GC -> 4:107053173:TGTCACATAGTGGGAGGAAATATTTGGAAACGAAATCTCCAGGCACTCTTTGAATTGTATCACGTAAGAGATCTCAAATCCTAAGATTCTTATTGGATAAATAATTTTTGAATTAGTGGATGCCATTTGAAAGACAATGCACTATCAGTGCATGAGAA:C",
+          "15:73871864:AGCCTCCATGTGGTTGCTATGGGGCTTTTGTAATATGACTAAACTGTATTGGCTCATTTGGGGAAGGGTTATCACCTACAATTCACAGATAGGATGCCAGAGGTTAAAAGAAGTTCAGTAGTTGATCTATGTTCACCATGTTCGTTTTAGAAGCCAGGTTGAATTGAGCCCTCAGATGTTTCC:ATT -> 15:73871865:GCCTCCATGTGGTTGCTATGGGGCTTTTGTAATATGACTAAACTGTATTGGCTCATTTGGGGAAGGGTTATCACCTACAATTCACAGATAGGATGCCAGAGGTTAAAAGAAGTTCAGTAGTTGATCTATGTTCACCATGTTCGTTTTAGAAGCCAGGTTGAATTGAGCCCTCAGATGTTTCC:TT",
+          "15:79552557:AACAGTACATCTACTAGACTTATTTCAAATCTTGTAATGCAAAAATATGGATTACTTTTTCTTTTAAAGTATATGTAGTCGGTCTGTAAGCAAAAAATCATCATATGCTAAATCATAAAGAAAACACTGGTGAGTACCTT:ATAG -> 15:79552558:ACAGTACATCTACTAGACTTATTTCAAATCTTGTAATGCAAAAATATGGATTACTTTTTCTTTTAAAGTATATGTAGTCGGTCTGTAAGCAAAAAATCATCATATGCTAAATCATAAAGAAAACACTGGTGAGTACCTT:TAG"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 3486042,
+          "split": 0,
+          "joined": 0,
+          "realigned": 6,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 1,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00005.norm.log"
+      },
+      "seconds": 50.4
+    },
+    {
+      "label": "OGS-00006",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00006/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "ragged",
+        "builder": "opengwasdb.v0.1_ragged_observed_ssf",
+        "chain_file": null,
+        "completion_state": "reference_completed",
+        "ld_panel_id": "eur-hg38-gpm",
+        "variants_tsv_sha256": "1e49325b706a9cabb6771980187b9defc4096402c65f37188d9e2fed847ad516",
+        "indel_spelling": "reference_first",
+        "converted_deviations": []
+      },
+      "n_variants": 12058872,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "panel": {
+          "change_deletion_unchanged": 325947,
+          "change_insertion_unchanged": 145276,
+          "change_unchanged": 471223,
+          "genome_a1_only": 30291,
+          "genome_both": 440932,
+          "genome_deletion_both": 325947,
+          "genome_insertion_a1_only": 30291,
+          "genome_insertion_both": 114985,
+          "indels": 471223,
+          "shape_deletion": 325947,
+          "shape_insertion": 145276
+        }
+      },
+      "right_roll": {
+        "panel": {
+          "deletion <=10": 63208,
+          "deletion <=0": 61564,
+          "deletion <=1": 49472,
+          "deletion <=5": 82090,
+          "insertion <=1": 25887,
+          "insertion <=10": 46170,
+          "insertion <=5": 31962,
+          "deletion <=2": 49048,
+          "deletion <=20": 18468,
+          "insertion <=2": 16692,
+          "insertion <=20": 4952,
+          "insertion <=0": 18935,
+          "deletion <=50": 2095,
+          "insertion <=50": 676,
+          "deletion <=100": 2,
+          "insertion <=100": 2
+        }
+      },
+      "merges": {},
+      "examples": {
+        "panel_genome_insertion_both": [
+          "1:899193:A:AT",
+          "1:902949:G:GC",
+          "1:933548:A:AG",
+          "1:935662:C:CA",
+          "1:986925:G:GC",
+          "1:991349:A:AT",
+          "1:1005429:C:CA",
+          "1:1005772:G:GC"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 471223,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00006.norm.log"
+      },
+      "seconds": 6.5
+    },
+    {
+      "label": "OGS-00007",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00007/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "ragged",
+        "builder": "opengwasdb.v0.1_ragged_observed_ssf",
+        "chain_file": null,
+        "completion_state": "observed_only",
+        "ld_panel_id": null,
+        "variants_tsv_sha256": "f7254b8f65b02ccf2a65928e3d47c1cee5bbccefa4e7e4a4ce0e39ccd86575f5",
+        "indel_spelling": "reference_first",
+        "converted_deviations": []
+      },
+      "n_variants": 159816,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {},
+      "right_roll": {},
+      "merges": {},
+      "examples": {},
+      "bcftools": {
+        "summary": {
+          "total": 0,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00007.norm.log"
+      },
+      "seconds": 0.0
+    },
+    {
+      "label": "OGS-00009",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00009/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "builder": "opengwasdb.v0.1_dense_vcf_two_pass",
+        "chain_file": "pyliftover_builtin_hg19_hg38",
+        "completion_state": "reference_completed",
+        "ld_panel_id": "eur-hg38-gpm",
+        "variants_tsv_sha256": "696abc4bd5fd58024abf31bae1e3ea462b03fd80aa56d93bcc7413b8daf8b8b0",
+        "indel_spelling": "sorted",
+        "converted_deviations": [
+          "variant_table.indel_order",
+          "variant_table.source_alid",
+          "side_tables.se_exceptions_rounded",
+          "variant_table.lifted_contig"
+        ]
+      },
+      "n_variants": 11191070,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "panel": {
+          "change_insertion_unchanged": 648392,
+          "change_unchanged": 648392,
+          "genome_a1_only": 38253,
+          "genome_both": 610139,
+          "genome_insertion_a1_only": 38253,
+          "genome_insertion_both": 610139,
+          "indels": 648392,
+          "shape_insertion": 648392
+        }
+      },
+      "right_roll": {
+        "panel": {
+          "insertion <=10": 220566,
+          "insertion <=2": 69431,
+          "insertion <=5": 145509,
+          "insertion <=20": 81318,
+          "insertion <=1": 84802,
+          "insertion <=50": 22751,
+          "insertion <=0": 23785,
+          "insertion <=100": 230
+        }
+      },
+      "merges": {},
+      "examples": {
+        "panel_genome_insertion_both": [
+          "1:824220:A:AGT",
+          "1:833758:C:CAT",
+          "1:854133:G:GA",
+          "1:855378:G:GTA",
+          "1:869598:T:TA",
+          "1:885945:A:ACAGT",
+          "1:896917:C:CTG",
+          "1:897580:A:AT"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 648392,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00009.norm.log"
+      },
+      "seconds": 10.8
+    },
+    {
+      "label": "OGS-00011",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00011/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "hybrid",
+        "builder": "opengwasdb.v0.1_hybrid_single_pass",
+        "chain_file": "pyliftover_builtin_hg19_hg38",
+        "completion_state": "reference_completed",
+        "ld_panel_id": "eur-hg38-gpm",
+        "variants_tsv_sha256": "b9a95b23d03e921321daff3cae9e172f543d7220b998964c0e7f4d10534b6049",
+        "indel_spelling": "reference_first",
+        "converted_deviations": []
+      },
+      "n_variants": 47920732,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 6367,
+      "trimmable_substitution_examples": [
+        "1:1875912:AAGTTA:TAGTTA",
+        "1:1875917:AAGTTA:TAGTTA",
+        "1:1948942:CC:TC",
+        "1:1948943:CC:TC",
+        "1:2915741:CACATGCACAC:TACATGCACAC",
+        "1:2915751:CACATGCACAC:TACATGCACAC",
+        "1:2950102:AG:CG",
+        "1:2950103:AG:CG"
+      ],
+      "by_origin": {
+        "observed": {
+          "change_complex_shifted": 3,
+          "change_complex_trimmed": 2050,
+          "change_deletion_shifted": 180,
+          "change_deletion_trimmed": 101,
+          "change_deletion_unchanged": 3501720,
+          "change_insertion_shifted": 5152,
+          "change_insertion_trimmed": 284,
+          "change_insertion_unchanged": 2962236,
+          "change_shifted": 5335,
+          "change_trimmed": 2435,
+          "change_unchanged": 6463956,
+          "genome_a1_only": 746190,
+          "genome_a2_only": 10,
+          "genome_both": 5725526,
+          "genome_complex_a1_only": 2053,
+          "genome_deletion_a2_only": 10,
+          "genome_deletion_both": 3501991,
+          "genome_insertion_a1_only": 744137,
+          "genome_insertion_both": 2223535,
+          "indels": 6471726,
+          "shape_complex": 2053,
+          "shape_deletion": 3502001,
+          "shape_insertion": 2967672
+        },
+        "panel": {
+          "change_deletion_unchanged": 228,
+          "change_insertion_unchanged": 384,
+          "change_unchanged": 612,
+          "genome_a1_only": 5,
+          "genome_both": 607,
+          "genome_deletion_both": 228,
+          "genome_insertion_a1_only": 5,
+          "genome_insertion_both": 379,
+          "indels": 612,
+          "shape_deletion": 228,
+          "shape_insertion": 384
+        }
+      },
+      "right_roll": {
+        "observed": {
+          "insertion <=5": 327265,
+          "deletion <=1": 419374,
+          "insertion <=2": 146610,
+          "deletion <=5": 523549,
+          "insertion <=1": 340505,
+          "insertion <=0": 357360,
+          "deletion <=0": 659241,
+          "deletion <=2": 314572,
+          "insertion <=50": 536944,
+          "deletion <=50": 421567,
+          "deletion <=10": 462999,
+          "insertion <=100": 25035,
+          "insertion <=10": 510363,
+          "deletion <=20": 680712,
+          "insertion <=20": 723518,
+          "deletion <=100": 19853,
+          "complex complex": 2041,
+          "deletion <=500": 123,
+          "complex <=1": 3,
+          "insertion <=500": 72,
+          "complex <=0": 4,
+          "complex <=50": 1,
+          "complex <=100": 2,
+          "deletion <2000": 1,
+          "complex <=2": 2
+        },
+        "panel": {
+          "deletion <=20": 43,
+          "deletion <=10": 123,
+          "insertion <=20": 161,
+          "insertion <=50": 37,
+          "insertion <=10": 179,
+          "insertion <=2": 1,
+          "deletion <=50": 8,
+          "deletion <=5": 21,
+          "deletion <=1": 14,
+          "insertion <=0": 1,
+          "deletion <=2": 4,
+          "deletion <=0": 15,
+          "insertion <=1": 3,
+          "insertion <=5": 2
+        }
+      },
+      "merges": {
+        "alids": 5897,
+        "alids_lost": 2974,
+        "alids_observed": 5895,
+        "alids_observed+panel": 2,
+        "groups": 2923,
+        "groups_observed": 2922,
+        "groups_observed+panel": 1
+      },
+      "examples": {
+        "merge_observed": [
+          "1:2260535:C:CTTT + 1:2260544:T:TTTT -> 1:2260535:C:CTTT",
+          "1:3225573:T:TGCGC + 1:3225579:C:CGCGC -> 1:3225573:T:TGCGC",
+          "1:7392870:G:GATCA + 1:7392894:A:AATCA -> 1:7392870:G:GATCA",
+          "1:7932734:T:TAC + 1:7932735:A:ACA -> 1:7932734:T:TAC",
+          "1:8220156:T:TAAAAAAAAAAAA + 1:8220163:A:AAAAAAAAAAAAA -> 1:8220156:T:TAAAAAAAAAAAA",
+          "1:8235797:C:CAAAT + 1:8235819:A:AATAA -> 1:8235797:C:CAAAT",
+          "1:8289646:C:CTTTCTTTCTTTCT + 1:8289649:T:TCTTTCTTTCTTTT -> 1:8289646:C:CTTTCTTTCTTTCT",
+          "1:8333020:G:GACACTTCACTCGGCCGCAGACGC + 1:8333035:C:CGCAGACGCACACTTCACTCGGCC -> 1:8333020:G:GACACTTCACTCGGCCGCAGACGC"
+        ],
+        "merge_observed+panel": [
+          "1:151693086:G:GT + 1:151693086:GT:GTT -> 1:151693086:G:GT"
+        ],
+        "observed_genome_complex_a1_only": [
+          "1:2922900:GAGAAC:GGAGT",
+          "1:3428784:CGG:CC",
+          "1:3954473:TCTGGTCCCTTTCTCTGGACCCTATTTCTC:TT",
+          "1:4065928:ACTTATTCAC:AT",
+          "1:4353534:GTGTGTGT:GG",
+          "1:4553635:CGG:CA",
+          "1:6403986:ATTCTTTTGATTTTTATAGAG:ACAT",
+          "1:11223330:TATTA:TTAT"
+        ],
+        "observed_genome_deletion_a2_only": [
+          "1:145895411:GTCTC:G",
+          "1:148965464:AC:A",
+          "1:206099604:CAGT:C",
+          "10:45972189:CG:C",
+          "11:65945725:CCCCGTCGGTGT:C",
+          "19:37886751:TCCTCCTCCTCCTCCCTTA:T",
+          "19:54219157:ACGT:A",
+          "21:10567813:TAA:T"
+        ],
+        "observed_genome_insertion_both": [
+          "1:10128:A:AC",
+          "1:10177:A:AC",
+          "1:10194:A:AC",
+          "1:10212:A:AC",
+          "1:10352:T:TA",
+          "1:10815:T:TC",
+          "1:13417:C:CGAGA",
+          "1:15903:G:GC"
+        ],
+        "observed_shifted": [
+          "1:2260544:T:TTTT -> 1:2260535:C:CTTT",
+          "1:3026038:G:GTGG -> 1:3026035:A:ATGG",
+          "1:3225579:C:CGCGC -> 1:3225573:T:TGCGC",
+          "1:4243449:A:ATCA -> 1:4243448:G:GATC",
+          "1:4243449:A:ATCACA -> 1:4243448:G:GATCAC",
+          "1:4243449:A:ATCTCA -> 1:4243448:G:GATCTC",
+          "1:5501179:A:ATA -> 1:5501177:T:TTA",
+          "1:6942089:A:ATA -> 1:6942087:T:TTA"
+        ],
+        "observed_trimmed": [
+          "1:1629572:TG:TGG -> 1:1629572:T:TG",
+          "1:2922900:GAGAAC:GGAGT -> 1:2922901:AGAAC:GAGT",
+          "1:3428784:CGG:CC -> 1:3428785:GG:C",
+          "1:3954473:TCTGGTCCCTTTCTCTGGACCCTATTTCTC:TT -> 1:3954474:CTGGTCCCTTTCTCTGGACCCTATTTCTC:T",
+          "1:4065928:ACTTATTCAC:AT -> 1:4065929:CTTATTCAC:T",
+          "1:4353534:GTGTGTGT:GG -> 1:4353535:TGTGTGT:G",
+          "1:4553635:CGG:CA -> 1:4553636:GG:A",
+          "1:6403986:ATTCTTTTGATTTTTATAGAG:ACAT -> 1:6403987:TTCTTTTGATTTTTATAGAG:CAT"
+        ],
+        "panel_genome_insertion_both": [
+          "1:40321846:G:GTA",
+          "1:72731841:A:AT",
+          "1:75149482:T:TTTG",
+          "1:77477658:C:CT",
+          "1:87477335:G:GTA",
+          "1:92900881:G:GT",
+          "1:96889969:A:AT",
+          "1:99225209:T:TTG"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 6472338,
+          "split": 0,
+          "joined": 0,
+          "realigned": 7770,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 10,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00011.norm.log"
+      },
+      "seconds": 87.1
+    },
+    {
+      "label": "OGS-00012",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00012/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "builder": "opengwasdb.v0.1_dense_vcf_two_pass",
+        "chain_file": "pyliftover_builtin_hg19_hg38",
+        "completion_state": "reference_completed",
+        "ld_panel_id": "eur-hg38-gpm",
+        "variants_tsv_sha256": "6d8170b916e82d5854b4ce8f39c565b7fcdd0ddf53973e40af2f32b7c917ec93",
+        "indel_spelling": "sorted",
+        "converted_deviations": [
+          "variant_table.indel_order",
+          "side_tables.se_exceptions_rounded"
+        ]
+      },
+      "n_variants": 20548967,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "observed": {
+          "change_insertion_shifted": 213,
+          "change_insertion_unchanged": 1035177,
+          "change_shifted": 213,
+          "change_unchanged": 1035177,
+          "genome_a1_only": 73699,
+          "genome_both": 961679,
+          "genome_insertion_a1_only": 73699,
+          "genome_insertion_both": 961679,
+          "genome_insertion_neither": 12,
+          "genome_neither": 12,
+          "indels": 1035390,
+          "shape_insertion": 1035390
+        },
+        "panel": {
+          "change_insertion_unchanged": 258962,
+          "change_unchanged": 258962,
+          "genome_a1_only": 15795,
+          "genome_both": 243167,
+          "genome_insertion_a1_only": 15795,
+          "genome_insertion_both": 243167,
+          "indels": 258962,
+          "shape_insertion": 258962
+        }
+      },
+      "right_roll": {
+        "observed": {
+          "insertion <=2": 124314,
+          "insertion <=20": 167050,
+          "insertion <=10": 289341,
+          "insertion <=5": 196486,
+          "insertion <=1": 169264,
+          "insertion <=0": 67923,
+          "insertion <=50": 20699,
+          "insertion <=100": 295,
+          "insertion <=500": 6
+        },
+        "panel": {
+          "insertion <=5": 55296,
+          "insertion <=20": 56486,
+          "insertion <=10": 100863,
+          "insertion <=1": 11875,
+          "insertion <=50": 20841,
+          "insertion <=2": 10660,
+          "insertion <=100": 216,
+          "insertion <=0": 2725
+        }
+      },
+      "merges": {
+        "alids": 6,
+        "alids_lost": 3,
+        "alids_observed+panel": 6,
+        "groups": 3,
+        "groups_observed+panel": 3
+      },
+      "examples": {
+        "merge_observed+panel": [
+          "7:21867834:G:GT + 7:21867839:T:TT -> 7:21867834:G:GT",
+          "9:134382268:G:GGTGT + 9:134382292:T:TGTGT -> 9:134382268:G:GGTGT",
+          "17:7990923:A:AAAAC + 17:7990947:C:CAAAC -> 17:7990923:A:AAAAC"
+        ],
+        "observed_genome_insertion_both": [
+          "1:689868:C:CA",
+          "1:757414:C:CA",
+          "1:811448:A:AGGATTGCTGAC",
+          "1:816108:G:GA",
+          "1:824220:A:AGT",
+          "1:825677:T:TCTGCTAGTACCTGCTGA",
+          "1:828881:T:TCA",
+          "1:833758:C:CAT"
+        ],
+        "observed_genome_insertion_neither": [
+          "7:73374436:C:CA",
+          "7:100958528:A:ATC",
+          "7:142427952:A:AAT",
+          "8:116205117:A:ATTC",
+          "9:133325713:C:CA",
+          "13:100973572:A:ATAAT",
+          "14:22556693:T:TC",
+          "15:22986147:T:TTA"
+        ],
+        "observed_shifted": [
+          "1:8289649:T:TCTTTCTTTCTTTT -> 1:8289646:C:CTTTCTTTCTTTCT",
+          "1:11071604:T:TCCCCCCCT -> 1:11071603:T:TTCCCCCCC",
+          "1:44130323:G:GCCCCCG -> 1:44130322:G:GGCCCCC",
+          "1:45312968:C:CTTTTTTTC -> 1:45312967:C:CCTTTTTTT",
+          "1:50713250:T:TAAGAAATAATGAAACAGT -> 1:50713232:A:AAAGAAATAATGAAACAGT",
+          "1:53132738:T:TGT -> 1:53132737:T:TTG",
+          "1:54666607:A:ATTTTTTTTTTA -> 1:54666605:C:CTATTTTTTTTT",
+          "1:78351895:A:ATTA -> 1:78351894:G:GATT"
+        ],
+        "panel_genome_insertion_both": [
+          "1:855378:G:GTA",
+          "1:869598:T:TA",
+          "1:885945:A:ACAGT",
+          "1:902173:G:GGTGT",
+          "1:916631:A:AGAGCCGGCCCT",
+          "1:932613:G:GTTTC",
+          "1:939779:A:AGCCAGTGGACGCCGACCT",
+          "1:940259:C:CCG"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 1294352,
+          "split": 0,
+          "joined": 0,
+          "realigned": 213,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 12,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00012.norm.log"
+      },
+      "seconds": 18.6
+    },
+    {
+      "label": "OGS-00013",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00013/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "builder": "opengwasdb.v0.1_dense_vcf_two_pass",
+        "chain_file": "pyliftover_builtin_hg19_hg38",
+        "completion_state": "reference_completed",
+        "ld_panel_id": "eur-hg38-gpm",
+        "variants_tsv_sha256": "e5b18038cb8e54e84fbef1f974786d94a1451b50fc38ce1b8bb027ecbb75f0f9",
+        "indel_spelling": "sorted",
+        "converted_deviations": [
+          "variant_table.indel_order",
+          "side_tables.se_exceptions_rounded"
+        ]
+      },
+      "n_variants": 40200979,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "observed": {
+          "change_insertion_shifted": 359,
+          "change_insertion_unchanged": 1555951,
+          "change_shifted": 359,
+          "change_unchanged": 1555951,
+          "genome_a1_only": 102354,
+          "genome_both": 1453935,
+          "genome_insertion_a1_only": 102354,
+          "genome_insertion_both": 1453935,
+          "genome_insertion_neither": 21,
+          "genome_neither": 21,
+          "indels": 1556310,
+          "shape_insertion": 1556310
+        },
+        "panel": {
+          "change_complex_shifted": 1,
+          "change_complex_unchanged": 1,
+          "change_insertion_unchanged": 2459694,
+          "change_shifted": 1,
+          "change_unchanged": 2459695,
+          "genome_a1_only": 292193,
+          "genome_a2_only": 1,
+          "genome_both": 2167502,
+          "genome_complex_a1_only": 1,
+          "genome_complex_a2_only": 1,
+          "genome_insertion_a1_only": 292192,
+          "genome_insertion_both": 2167502,
+          "indels": 2459696,
+          "shape_complex": 2,
+          "shape_insertion": 2459694
+        }
+      },
+      "right_roll": {
+        "observed": {
+          "insertion <=20": 187086,
+          "insertion <=2": 203885,
+          "insertion <=5": 324427,
+          "insertion <=10": 434316,
+          "insertion <=1": 286584,
+          "insertion <=0": 94299,
+          "insertion <=50": 25324,
+          "insertion <=100": 360,
+          "insertion <=500": 8
+        },
+        "panel": {
+          "insertion <=5": 201972,
+          "insertion <=10": 286670,
+          "insertion <=2": 62992,
+          "insertion <=1": 129520,
+          "insertion <=0": 107365,
+          "insertion <=20": 778450,
+          "insertion <=50": 817025,
+          "insertion <=100": 70147,
+          "insertion <=500": 5553,
+          "complex <=50": 1
+        }
+      },
+      "merges": {
+        "alids": 58,
+        "alids_lost": 29,
+        "alids_observed+panel": 58,
+        "groups": 29,
+        "groups_observed+panel": 29
+      },
+      "examples": {
+        "merge_observed+panel": [
+          "1:5499526:A:AAGAT + 1:5499546:T:TAGAT -> 1:5499526:A:AAGAT",
+          "1:8289646:C:CTTTCTTTCTTTCT + 1:8289649:T:TCTTTCTTTCTTTT -> 1:8289646:C:CTTTCTTTCTTTCT",
+          "1:50713232:A:AAAGAAATAATGAAACAGT + 1:50713250:T:TAAGAAATAATGAAACAGT -> 1:50713232:A:AAAGAAATAATGAAACAGT",
+          "2:105008213:A:ACTCTCTCTCT + 2:105008234:C:CTCTCTCTCTC -> 2:105008213:A:ACTCTCTCTCT",
+          "3:31637826:G:GTTTTTGT + 3:31637832:G:GTTTTTTG -> 3:31637826:G:GTTTTTGT",
+          "3:34916038:C:CATTTATTTATTTATTT + 3:34916055:A:ATTTATTTATTTATTTA -> 3:34916038:C:CATTTATTTATTTATTT",
+          "3:34916038:C:CATTTATTTATTTATTTATTT + 3:34916055:A:ATTTATTTATTTATTTATTTA -> 3:34916038:C:CATTTATTTATTTATTTATTT",
+          "3:104309002:A:AAAAC + 3:104309022:C:CAAAC -> 3:104309002:A:AAAAC"
+        ],
+        "observed_genome_insertion_both": [
+          "1:66381:T:TATATA",
+          "1:66435:A:ATT",
+          "1:74003:A:AC",
+          "1:129971:G:GA",
+          "1:174799:C:CA",
+          "1:288758:T:TC",
+          "1:588115:A:AC",
+          "1:589268:G:GT"
+        ],
+        "observed_genome_insertion_neither": [
+          "1:206412644:C:CT",
+          "7:73374436:C:CA",
+          "7:100958528:A:ATC",
+          "7:142357420:C:CTA",
+          "7:142383280:A:AATAT",
+          "7:142410597:G:GAT",
+          "7:142427952:A:AAT",
+          "7:142519402:T:TTA"
+        ],
+        "observed_shifted": [
+          "1:5499546:T:TAGAT -> 1:5499526:A:AAGAT",
+          "1:8289649:T:TCTTTCTTTCTTTT -> 1:8289646:C:CTTTCTTTCTTTCT",
+          "1:11071604:T:TCCCCCCCT -> 1:11071603:T:TTCCCCCCC",
+          "1:14300268:A:ATTTA -> 1:14300259:A:AATTT",
+          "1:45312968:C:CTTTTTTTC -> 1:45312967:C:CCTTTTTTT",
+          "1:50713250:T:TAAGAAATAATGAAACAGT -> 1:50713232:A:AAAGAAATAATGAAACAGT",
+          "1:53132738:T:TGT -> 1:53132737:T:TTG",
+          "1:54666607:A:ATTTTTTTTTTA -> 1:54666605:C:CTATTTTTTTTT"
+        ],
+        "panel_genome_complex_a1_only": [
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G"
+        ],
+        "panel_genome_complex_a2_only": [
+          "10:121584395:G:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG"
+        ],
+        "panel_genome_insertion_both": [
+          "1:19190:G:GC",
+          "1:20094:T:TAA",
+          "1:20098:C:CAG",
+          "1:20316:G:GA",
+          "1:20485:C:CA",
+          "1:28884:T:TC",
+          "1:33449:T:TA",
+          "1:39024:T:TC"
+        ],
+        "panel_shifted": [
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G -> 5:1842757:AACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGG:A"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 4016006,
+          "split": 0,
+          "joined": 0,
+          "realigned": 360,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 22,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00013.norm.log"
+      },
+      "seconds": 59.2
+    },
+    {
+      "label": "OGS-00014",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00014/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "builder": "opengwasdb.v0.1_dense_vcf_two_pass",
+        "chain_file": "pyliftover_builtin_hg19_hg38",
+        "completion_state": "reference_completed",
+        "ld_panel_id": "eur-hg38-gpm",
+        "variants_tsv_sha256": "8ec060c80a8d3ce0c9314eb6a996f7719afbceaf7e79922ac10d7560085a9dd1",
+        "indel_spelling": "sorted",
+        "converted_deviations": [
+          "variant_table.indel_order",
+          "side_tables.se_exceptions_rounded"
+        ]
+      },
+      "n_variants": 30380465,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "observed": {
+          "change_insertion_shifted": 313,
+          "change_insertion_unchanged": 1379839,
+          "change_shifted": 313,
+          "change_unchanged": 1379839,
+          "genome_a1_only": 93552,
+          "genome_both": 1286581,
+          "genome_insertion_a1_only": 93552,
+          "genome_insertion_both": 1286581,
+          "genome_insertion_neither": 19,
+          "genome_neither": 19,
+          "indels": 1380152,
+          "shape_insertion": 1380152
+        },
+        "panel": {
+          "change_insertion_unchanged": 1982980,
+          "change_unchanged": 1982980,
+          "genome_a1_only": 247658,
+          "genome_both": 1735322,
+          "genome_insertion_a1_only": 247658,
+          "genome_insertion_both": 1735322,
+          "indels": 1982980,
+          "shape_insertion": 1982980
+        }
+      },
+      "right_roll": {
+        "observed": {
+          "insertion <=10": 386802,
+          "insertion <=20": 180779,
+          "insertion <=5": 280078,
+          "insertion <=2": 176032,
+          "insertion <=1": 245954,
+          "insertion <=0": 86246,
+          "insertion <=50": 23887,
+          "insertion <=100": 348,
+          "insertion <=500": 7
+        },
+        "panel": {
+          "insertion <=5": 155279,
+          "insertion <=10": 232090,
+          "insertion <=20": 637706,
+          "insertion <=1": 110692,
+          "insertion <=2": 46617,
+          "insertion <=50": 657287,
+          "insertion <=0": 78095,
+          "insertion <=100": 61340,
+          "insertion <=500": 3874
+        }
+      },
+      "merges": {
+        "alids": 52,
+        "alids_lost": 26,
+        "alids_observed+panel": 52,
+        "groups": 26,
+        "groups_observed+panel": 26
+      },
+      "examples": {
+        "merge_observed+panel": [
+          "1:50713232:A:AAAGAAATAATGAAACAGT + 1:50713250:T:TAAGAAATAATGAAACAGT -> 1:50713232:A:AAAGAAATAATGAAACAGT",
+          "2:105008213:A:ACTCTCTCTCT + 2:105008234:C:CTCTCTCTCTC -> 2:105008213:A:ACTCTCTCTCT",
+          "3:31637826:G:GTTTTTGT + 3:31637832:G:GTTTTTTG -> 3:31637826:G:GTTTTTGT",
+          "3:34916038:C:CATTTATTTATTTATTT + 3:34916055:A:ATTTATTTATTTATTTA -> 3:34916038:C:CATTTATTTATTTATTT",
+          "3:34916038:C:CATTTATTTATTTATTTATTT + 3:34916055:A:ATTTATTTATTTATTTATTTA -> 3:34916038:C:CATTTATTTATTTATTTATTT",
+          "3:104309002:A:AAAAC + 3:104309022:C:CAAAC -> 3:104309002:A:AAAAC",
+          "3:166210134:A:ATCTG + 3:166210154:G:GTCTG -> 3:166210134:A:ATCTG",
+          "4:19717453:G:GTATACACATATATATGTGTGTATATATA + 4:19717473:G:GTATATATATATACACATATATATGTGTG -> 4:19717453:G:GTATACACATATATATGTGTGTATATATA"
+        ],
+        "observed_genome_insertion_both": [
+          "1:129971:G:GA",
+          "1:717447:G:GA",
+          "1:757414:C:CA",
+          "1:788358:A:ACT",
+          "1:810657:T:TAC",
+          "1:811448:A:AGGATTGCTGAC",
+          "1:816108:G:GA",
+          "1:822796:C:CCT"
+        ],
+        "observed_genome_insertion_neither": [
+          "1:206412644:C:CT",
+          "7:73374436:C:CA",
+          "7:142383280:A:AATAT",
+          "7:142410597:G:GAT",
+          "7:142427952:A:AAT",
+          "7:142519402:T:TTA",
+          "8:2353835:C:CTATA",
+          "8:116205117:A:ATTC"
+        ],
+        "observed_shifted": [
+          "1:5499546:T:TAGAT -> 1:5499526:A:AAGAT",
+          "1:8289649:T:TCTTTCTTTCTTTT -> 1:8289646:C:CTTTCTTTCTTTCT",
+          "1:11071604:T:TCCCCCCCT -> 1:11071603:T:TTCCCCCCC",
+          "1:45312968:C:CTTTTTTTC -> 1:45312967:C:CCTTTTTTT",
+          "1:50713250:T:TAAGAAATAATGAAACAGT -> 1:50713232:A:AAAGAAATAATGAAACAGT",
+          "1:53132738:T:TGT -> 1:53132737:T:TTG",
+          "1:54666607:A:ATTTTTTTTTTA -> 1:54666605:C:CTATTTTTTTTT",
+          "1:69949982:A:ATTTA -> 1:69949978:C:CTTTA"
+        ],
+        "panel_genome_insertion_both": [
+          "1:47190:G:GA",
+          "1:51972:G:GGAC",
+          "1:52185:T:TTAA",
+          "1:53138:T:TAA",
+          "1:59445:T:TAAAC",
+          "1:61361:A:AT",
+          "1:63735:C:CCTA",
+          "1:66435:A:ATT"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 3363132,
+          "split": 0,
+          "joined": 0,
+          "realigned": 313,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 19,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00014.norm.log"
+      },
+      "seconds": 45.1
+    },
+    {
+      "label": "OGS-00015",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00015/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "builder": "opengwasdb.v0.1_dense_vcf_two_pass",
+        "chain_file": "pyliftover_builtin_hg19_hg38",
+        "completion_state": "reference_completed",
+        "ld_panel_id": "eur-hg38-gpm",
+        "variants_tsv_sha256": "a442f83407a1cc68b67456bab33a9405e299d63fe3d02f60c55607da6a81eb48",
+        "indel_spelling": "sorted",
+        "converted_deviations": [
+          "variant_table.indel_order",
+          "side_tables.se_exceptions_rounded"
+        ]
+      },
+      "n_variants": 11650615,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "observed": {
+          "change_insertion_shifted": 92,
+          "change_insertion_unchanged": 612939,
+          "change_shifted": 92,
+          "change_unchanged": 612939,
+          "genome_a1_only": 49164,
+          "genome_both": 563859,
+          "genome_insertion_a1_only": 49164,
+          "genome_insertion_both": 563859,
+          "genome_insertion_neither": 8,
+          "genome_neither": 8,
+          "indels": 613031,
+          "shape_insertion": 613031
+        },
+        "panel": {
+          "change_complex_shifted": 1,
+          "change_complex_unchanged": 2,
+          "change_insertion_unchanged": 1619605,
+          "change_shifted": 1,
+          "change_unchanged": 1619607,
+          "genome_a1_only": 205424,
+          "genome_a2_only": 2,
+          "genome_both": 1414182,
+          "genome_complex_a1_only": 1,
+          "genome_complex_a2_only": 2,
+          "genome_insertion_a1_only": 205423,
+          "genome_insertion_both": 1414182,
+          "indels": 1619608,
+          "shape_complex": 3,
+          "shape_insertion": 1619605
+        }
+      },
+      "right_roll": {
+        "observed": {
+          "insertion <=20": 140189,
+          "insertion <=5": 98530,
+          "insertion <=10": 167798,
+          "insertion <=2": 62910,
+          "insertion <=0": 45310,
+          "insertion <=1": 82651,
+          "insertion <=50": 15417,
+          "insertion <=100": 212,
+          "insertion <=500": 6
+        },
+        "panel": {
+          "insertion <=5": 129507,
+          "insertion <=10": 169117,
+          "insertion <=1": 90116,
+          "insertion <=50": 577057,
+          "insertion <=20": 476916,
+          "insertion <=0": 72298,
+          "insertion <=100": 55366,
+          "insertion <=2": 45133,
+          "insertion <=500": 4095,
+          "complex <=50": 1
+        }
+      },
+      "merges": {
+        "alids": 30,
+        "alids_lost": 15,
+        "alids_observed+panel": 30,
+        "groups": 15,
+        "groups_observed+panel": 15
+      },
+      "examples": {
+        "merge_observed+panel": [
+          "1:50713232:A:AAAGAAATAATGAAACAGT + 1:50713250:T:TAAGAAATAATGAAACAGT -> 1:50713232:A:AAAGAAATAATGAAACAGT",
+          "3:34916038:C:CATTTATTTATTTATTT + 3:34916055:A:ATTTATTTATTTATTTA -> 3:34916038:C:CATTTATTTATTTATTT",
+          "3:34916038:C:CATTTATTTATTTATTTATTT + 3:34916055:A:ATTTATTTATTTATTTATTTA -> 3:34916038:C:CATTTATTTATTTATTTATTT",
+          "3:104309002:A:AAAAC + 3:104309022:C:CAAAC -> 3:104309002:A:AAAAC",
+          "3:166210134:A:ATCTG + 3:166210154:G:GTCTG -> 3:166210134:A:ATCTG",
+          "4:31223872:T:TAC + 4:31223896:C:CAC -> 4:31223872:T:TAC",
+          "4:96795408:T:TTTTA + 4:96795432:A:ATTTA -> 4:96795408:T:TTTTA",
+          "5:79753587:A:AAAC + 5:79753602:C:CAAC -> 5:79753587:A:AAAC"
+        ],
+        "observed_genome_insertion_both": [
+          "1:757414:C:CA",
+          "1:786344:A:AT",
+          "1:793978:G:GA",
+          "1:816108:G:GA",
+          "1:828881:T:TCA",
+          "1:833758:C:CAT",
+          "1:843930:T:TGA",
+          "1:851689:C:CAG"
+        ],
+        "observed_genome_insertion_neither": [
+          "7:73374436:C:CA",
+          "7:142427952:A:AAT",
+          "9:133325713:C:CA",
+          "13:100973572:A:ATAAT",
+          "14:22556693:T:TC",
+          "15:22986147:T:TTA",
+          "17:36779983:A:ATTTCTT",
+          "22:27688775:C:CT"
+        ],
+        "observed_shifted": [
+          "1:11071604:T:TCCCCCCCT -> 1:11071603:T:TTCCCCCCC",
+          "1:45312968:C:CTTTTTTTC -> 1:45312967:C:CCTTTTTTT",
+          "1:50713250:T:TAAGAAATAATGAAACAGT -> 1:50713232:A:AAAGAAATAATGAAACAGT",
+          "1:78351895:A:ATTA -> 1:78351894:G:GATT",
+          "1:105008145:C:CTTC -> 1:105008142:T:TTTC",
+          "1:109632406:T:TGT -> 1:109632405:C:CTG",
+          "1:156562327:G:GCCCCCCCGG -> 1:156562326:T:TGCCCCCCCG",
+          "1:164854945:C:CTC -> 1:164854930:C:CCT"
+        ],
+        "panel_genome_complex_a1_only": [
+          "10:735488:ACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAGGAGGCTCCAGACCCGGGACAGAGTGAGGCT:T"
+        ],
+        "panel_genome_complex_a2_only": [
+          "8:144021716:C:GCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTATCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAC",
+          "10:121584395:G:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG"
+        ],
+        "panel_genome_insertion_both": [
+          "1:18869:A:ACC",
+          "1:19190:G:GC",
+          "1:19432:A:ATGG",
+          "1:20094:T:TAA",
+          "1:20098:C:CAG",
+          "1:20316:G:GA",
+          "1:30912:C:CTCTCTCTCTCGCTATCTCATTTT",
+          "1:33449:T:TA"
+        ],
+        "panel_shifted": [
+          "10:735488:ACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAGGAGGCTCCAGACCCGGGACAGAGTGAGGCT:T -> 10:735458:TGAGGCTCCAGACCCGGGACAGAGTGAGGCACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAG:T"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 2232639,
+          "split": 0,
+          "joined": 0,
+          "realigned": 93,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 10,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00015.norm.log"
+      },
+      "seconds": 32.5
+    },
+    {
+      "label": "OGS-00016",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00016/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "builder": "opengwasdb.v0.1_dense_vcf_two_pass",
+        "chain_file": "pyliftover_builtin_hg19_hg38",
+        "completion_state": "observed_only",
+        "ld_panel_id": null,
+        "variants_tsv_sha256": "ae93eced8cf529a7e075d485e5f53ee27014c1164a4f6f8bb09da5a08239029f",
+        "indel_spelling": "sorted",
+        "converted_deviations": [
+          "variant_table.indel_order",
+          "side_tables.se_exceptions_rounded"
+        ]
+      },
+      "n_variants": 27929380,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "observed": {
+          "change_insertion_shifted": 318,
+          "change_insertion_unchanged": 1391906,
+          "change_shifted": 318,
+          "change_unchanged": 1391906,
+          "genome_a1_only": 94286,
+          "genome_both": 1297918,
+          "genome_insertion_a1_only": 94286,
+          "genome_insertion_both": 1297918,
+          "genome_insertion_neither": 20,
+          "genome_neither": 20,
+          "indels": 1392224,
+          "shape_insertion": 1392224
+        }
+      },
+      "right_roll": {
+        "observed": {
+          "insertion <=10": 391208,
+          "insertion <=20": 181473,
+          "insertion <=5": 282214,
+          "insertion <=2": 177576,
+          "insertion <=1": 248318,
+          "insertion <=0": 86922,
+          "insertion <=50": 24136,
+          "insertion <=100": 350,
+          "insertion <=500": 7
+        }
+      },
+      "merges": {},
+      "examples": {
+        "observed_genome_insertion_both": [
+          "1:129971:G:GA",
+          "1:717447:G:GA",
+          "1:757414:C:CA",
+          "1:788358:A:ACT",
+          "1:810657:T:TAC",
+          "1:811448:A:AGGATTGCTGAC",
+          "1:816108:G:GA",
+          "1:822796:C:CCT"
+        ],
+        "observed_genome_insertion_neither": [
+          "1:206412644:C:CT",
+          "7:73374436:C:CA",
+          "7:100958528:A:ATC",
+          "7:142383280:A:AATAT",
+          "7:142410597:G:GAT",
+          "7:142427952:A:AAT",
+          "7:142519402:T:TTA",
+          "8:2353835:C:CTATA"
+        ],
+        "observed_shifted": [
+          "1:5499546:T:TAGAT -> 1:5499526:A:AAGAT",
+          "1:8289649:T:TCTTTCTTTCTTTT -> 1:8289646:C:CTTTCTTTCTTTCT",
+          "1:11071604:T:TCCCCCCCT -> 1:11071603:T:TTCCCCCCC",
+          "1:45312968:C:CTTTTTTTC -> 1:45312967:C:CCTTTTTTT",
+          "1:50713250:T:TAAGAAATAATGAAACAGT -> 1:50713232:A:AAAGAAATAATGAAACAGT",
+          "1:53132738:T:TGT -> 1:53132737:T:TTG",
+          "1:54666607:A:ATTTTTTTTTTA -> 1:54666605:C:CTATTTTTTTTT",
+          "1:69949982:A:ATTTA -> 1:69949978:C:CTTTA"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 1392224,
+          "split": 0,
+          "joined": 0,
+          "realigned": 318,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 20,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00016.norm.log"
+      },
+      "seconds": 22.1
+    },
+    {
+      "label": "OGS-00017",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00017/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "builder": "opengwasdb.v0.1_dense_vcf_two_pass",
+        "chain_file": "pyliftover_builtin_hg19_hg38",
+        "completion_state": "reference_completed",
+        "ld_panel_id": "eur-hg38-gpm",
+        "variants_tsv_sha256": "dcd01c26c3ef7a7ae5d998035aafbbd66f37e82cc852ba8d5026adb1433739d3",
+        "indel_spelling": "sorted",
+        "converted_deviations": [
+          "variant_table.indel_order",
+          "side_tables.se_exceptions_rounded"
+        ]
+      },
+      "n_variants": 21549493,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "observed": {
+          "change_insertion_unchanged": 1847870,
+          "change_unchanged": 1847870,
+          "genome_a1_only": 166649,
+          "genome_both": 1681221,
+          "genome_insertion_a1_only": 166649,
+          "genome_insertion_both": 1681221,
+          "indels": 1847870,
+          "shape_insertion": 1847870
+        },
+        "panel": {
+          "change_insertion_unchanged": 81098,
+          "change_unchanged": 81098,
+          "genome_a1_only": 1836,
+          "genome_both": 79262,
+          "genome_insertion_a1_only": 1836,
+          "genome_insertion_both": 79262,
+          "indels": 81098,
+          "shape_insertion": 81098
+        }
+      },
+      "right_roll": {
+        "observed": {
+          "insertion <=5": 336660,
+          "insertion <=2": 152714,
+          "insertion <=10": 521829,
+          "insertion <=100": 14376,
+          "insertion <=1": 207447,
+          "insertion <=20": 311205,
+          "insertion <=0": 95770,
+          "insertion <=50": 205910,
+          "insertion <=500": 1959
+        },
+        "panel": {
+          "insertion <=10": 30251,
+          "insertion <=5": 6095,
+          "insertion <=20": 32106,
+          "insertion <=1": 2993,
+          "insertion <=50": 6001,
+          "insertion <=2": 2335,
+          "insertion <=0": 1242,
+          "insertion <=100": 75
+        }
+      },
+      "merges": {},
+      "examples": {
+        "observed_genome_insertion_both": [
+          "1:108395:C:CCTT",
+          "1:136145:T:TGC",
+          "1:280182:C:CTTTT",
+          "1:708414:T:TA",
+          "1:712576:T:TAA",
+          "1:713463:T:TATTA",
+          "1:736544:T:TG",
+          "1:758213:A:AT"
+        ],
+        "panel_genome_insertion_both": [
+          "1:824220:A:AGT",
+          "1:899193:A:AT",
+          "1:940259:C:CCG",
+          "1:969663:C:CAT",
+          "1:1005772:G:GC",
+          "1:1091404:G:GGAAGGGCCCACC",
+          "1:1149095:A:AG",
+          "1:1177318:C:CT"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 1928968,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00017.norm.log"
+      },
+      "seconds": 25.6
+    },
+    {
+      "label": "OGS-00024",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00024/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "ragged",
+        "builder": "opengwasdb.v0.1_ragged_observed_ssf",
+        "chain_file": null,
+        "completion_state": "reference_completed",
+        "ld_panel_id": "eur-hg38-gpm",
+        "variants_tsv_sha256": "5645c3d624ecfc177269b4f3807d1097c3af2c90ffb5cb124d4cd3e06cfb9cb8",
+        "indel_spelling": "reference_first",
+        "converted_deviations": []
+      },
+      "n_variants": 12703501,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "panel": {
+          "change_complex_shifted": 2,
+          "change_deletion_unchanged": 1083468,
+          "change_insertion_unchanged": 1126719,
+          "change_shifted": 2,
+          "change_unchanged": 2210187,
+          "genome_a1_only": 321868,
+          "genome_both": 1888321,
+          "genome_complex_a1_only": 2,
+          "genome_deletion_both": 1083468,
+          "genome_insertion_a1_only": 321866,
+          "genome_insertion_both": 804853,
+          "indels": 2210189,
+          "shape_complex": 2,
+          "shape_deletion": 1083468,
+          "shape_insertion": 1126719
+        }
+      },
+      "right_roll": {
+        "panel": {
+          "deletion <=5": 162730,
+          "deletion <=1": 134641,
+          "insertion <=1": 112946,
+          "insertion <=0": 146536,
+          "insertion <=5": 115762,
+          "insertion <=20": 310288,
+          "deletion <=0": 191060,
+          "deletion <=50": 133037,
+          "insertion <=10": 188493,
+          "deletion <=10": 145571,
+          "deletion <=2": 91181,
+          "deletion <=20": 219576,
+          "insertion <=2": 55347,
+          "insertion <=50": 192624,
+          "insertion <=100": 4580,
+          "deletion <=100": 5628,
+          "insertion <=500": 143,
+          "deletion <=500": 44,
+          "complex <=50": 2
+        }
+      },
+      "merges": {},
+      "examples": {
+        "panel_genome_complex_a1_only": [
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G"
+        ],
+        "panel_genome_insertion_both": [
+          "1:28884:T:TC",
+          "1:33449:T:TA",
+          "1:39487:A:AC",
+          "1:47190:G:GA",
+          "1:52188:A:ATAAT",
+          "1:54710:A:ATTTTT",
+          "1:59445:T:TAAAC",
+          "1:61871:C:CT"
+        ],
+        "panel_shifted": [
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G -> 5:1842757:AACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGG:A",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 2210189,
+          "split": 0,
+          "joined": 0,
+          "realigned": 2,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00024.norm.log"
+      },
+      "seconds": 31.0
+    },
+    {
+      "label": "OGS-00025",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00025/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "ragged",
+        "builder": "opengwasdb.v0.1_ragged_observed_ssf",
+        "chain_file": null,
+        "completion_state": "reference_completed",
+        "ld_panel_id": "eur-hg38-gpm",
+        "variants_tsv_sha256": "c3e76042a52a97bd228b8f0686023c4a58a597ce43c19b21b5ce9f1fe562dab8",
+        "indel_spelling": "reference_first",
+        "converted_deviations": []
+      },
+      "n_variants": 2293885,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "panel": {
+          "change_complex_shifted": 3,
+          "change_deletion_unchanged": 197417,
+          "change_insertion_unchanged": 218161,
+          "change_shifted": 3,
+          "change_unchanged": 415578,
+          "genome_a1_only": 68196,
+          "genome_both": 347385,
+          "genome_complex_a1_only": 3,
+          "genome_deletion_both": 197417,
+          "genome_insertion_a1_only": 68193,
+          "genome_insertion_both": 149968,
+          "indels": 415581,
+          "shape_complex": 3,
+          "shape_deletion": 197417,
+          "shape_insertion": 218161
+        }
+      },
+      "right_roll": {
+        "panel": {
+          "deletion <=5": 28552,
+          "insertion <=5": 23240,
+          "insertion <=0": 29761,
+          "deletion <=2": 15884,
+          "insertion <=20": 56137,
+          "insertion <=10": 33793,
+          "insertion <=50": 39844,
+          "deletion <=50": 25669,
+          "deletion <=0": 34707,
+          "deletion <=10": 26798,
+          "deletion <=20": 40191,
+          "insertion <=1": 23038,
+          "deletion <=100": 1471,
+          "insertion <=2": 11139,
+          "insertion <=100": 1173,
+          "deletion <=1": 24139,
+          "insertion <=500": 36,
+          "deletion <=500": 6,
+          "complex <=50": 3
+        }
+      },
+      "merges": {},
+      "examples": {
+        "panel_genome_complex_a1_only": [
+          "8:144021716:GCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTATCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAC:C",
+          "10:735488:ACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAGGAGGCTCCAGACCCGGGACAGAGTGAGGCT:T",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G"
+        ],
+        "panel_genome_insertion_both": [
+          "1:1081644:C:CG",
+          "1:1097584:A:AT",
+          "1:1097584:A:ATT",
+          "1:1099474:C:CAG",
+          "1:1102071:C:CAA",
+          "1:1113913:C:CT",
+          "1:1115274:C:CA",
+          "1:1118447:T:TG"
+        ],
+        "panel_shifted": [
+          "8:144021716:GCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTATCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAC:C -> 8:144021675:CTCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAGCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTA:C",
+          "10:735488:ACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAGGAGGCTCCAGACCCGGGACAGAGTGAGGCT:T -> 10:735458:TGAGGCTCCAGACCCGGGACAGAGTGAGGCACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAG:T",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 415581,
+          "split": 0,
+          "joined": 0,
+          "realigned": 3,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00025.norm.log"
+      },
+      "seconds": 6.4
+    },
+    {
+      "label": "OGS-00026",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00026/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "ragged",
+        "builder": "opengwasdb.v0.1_ragged_observed_ssf",
+        "chain_file": null,
+        "completion_state": "reference_completed",
+        "ld_panel_id": "eur-hg38-gpm",
+        "variants_tsv_sha256": "f856c36406e9e3d4b4070a493d816b8acc007101f7866536d347bb2b9ff7e78a",
+        "indel_spelling": "reference_first",
+        "converted_deviations": []
+      },
+      "n_variants": 2746673,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "panel": {
+          "change_complex_shifted": 1,
+          "change_deletion_unchanged": 232840,
+          "change_insertion_unchanged": 253643,
+          "change_shifted": 1,
+          "change_unchanged": 486483,
+          "genome_a1_only": 76920,
+          "genome_both": 409564,
+          "genome_complex_a1_only": 1,
+          "genome_deletion_both": 232840,
+          "genome_insertion_a1_only": 76919,
+          "genome_insertion_both": 176724,
+          "indels": 486484,
+          "shape_complex": 1,
+          "shape_deletion": 232840,
+          "shape_insertion": 253643
+        }
+      },
+      "right_roll": {
+        "panel": {
+          "deletion <=5": 33879,
+          "deletion <=1": 29280,
+          "insertion <=1": 26091,
+          "deletion <=10": 31705,
+          "insertion <=20": 65785,
+          "deletion <=0": 40649,
+          "insertion <=5": 26851,
+          "deletion <=2": 18865,
+          "insertion <=0": 34351,
+          "insertion <=10": 40635,
+          "deletion <=50": 30094,
+          "insertion <=2": 13126,
+          "deletion <=20": 46786,
+          "insertion <=50": 45601,
+          "insertion <=100": 1177,
+          "deletion <=100": 1570,
+          "deletion <=500": 12,
+          "insertion <=500": 26,
+          "complex <=50": 1
+        }
+      },
+      "merges": {},
+      "examples": {
+        "panel_genome_complex_a1_only": [
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G"
+        ],
+        "panel_genome_insertion_both": [
+          "1:33449:T:TA",
+          "1:39487:A:AC",
+          "1:49515:G:GA",
+          "1:52188:A:ATAAT",
+          "1:54710:A:ATTTTT",
+          "1:61871:C:CT",
+          "1:62297:T:TCTTC",
+          "1:66521:T:TATATA"
+        ],
+        "panel_shifted": [
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 486484,
+          "split": 0,
+          "joined": 0,
+          "realigned": 1,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00026.norm.log"
+      },
+      "seconds": 9.3
+    },
+    {
+      "label": "OGS-00027",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00027/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "ragged",
+        "builder": "opengwasdb.v0.1_ragged_observed_besd",
+        "chain_file": null,
+        "completion_state": "observed_only",
+        "ld_panel_id": null,
+        "variants_tsv_sha256": "8b82fe3dc805887636e4ffa4dfa90f73bcd6bb2843be5adbfd788f7787c0897c",
+        "indel_spelling": "reference_first",
+        "converted_deviations": []
+      },
+      "n_variants": 8925496,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {},
+      "right_roll": {},
+      "merges": {},
+      "examples": {},
+      "bcftools": {
+        "summary": {
+          "total": 0,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00027.norm.log"
+      },
+      "seconds": 0.0
+    },
+    {
+      "label": "OGS-00032",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00032/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "hybrid",
+        "builder": "opengwasdb.v0.1_hybrid_single_pass",
+        "chain_file": "pyliftover_builtin_hg19_hg38",
+        "completion_state": "reference_completed",
+        "ld_panel_id": "eur-hg38-gpm",
+        "variants_tsv_sha256": "f6bd3066f92b5c12359b7b1cd2d2cf5da1ba9adacc2212c4decf0accedcdc781",
+        "indel_spelling": "reference_first",
+        "converted_deviations": []
+      },
+      "n_variants": 18286586,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 47,
+      "trimmable_substitution_examples": [
+        "1:115619002:AA:TA",
+        "1:115699256:AAAAT:GAAAT",
+        "1:115766946:AA:TA",
+        "1:117043547:AA:GA",
+        "1:117682659:CG:TG",
+        "1:118636568:CC:TC",
+        "1:119292826:CG:TG",
+        "2:28192395:CG:TG"
+      ],
+      "by_origin": {
+        "observed": {
+          "change_complex_shifted": 1,
+          "change_complex_trimmed": 26,
+          "change_deletion_shifted": 842,
+          "change_deletion_trimmed": 266,
+          "change_deletion_unchanged": 1639204,
+          "change_insertion_shifted": 2308,
+          "change_insertion_trimmed": 480,
+          "change_insertion_unchanged": 1550656,
+          "change_shifted": 3151,
+          "change_trimmed": 772,
+          "change_unchanged": 3189860,
+          "genome_a1_only": 364670,
+          "genome_a2_only": 1,
+          "genome_both": 2829112,
+          "genome_complex_a1_only": 27,
+          "genome_deletion_a2_only": 1,
+          "genome_deletion_both": 1640311,
+          "genome_insertion_a1_only": 364643,
+          "genome_insertion_both": 1188801,
+          "indels": 3193783,
+          "shape_complex": 27,
+          "shape_deletion": 1640312,
+          "shape_insertion": 1553444
+        },
+        "panel": {
+          "change_complex_shifted": 3,
+          "change_deletion_unchanged": 88840,
+          "change_insertion_unchanged": 119147,
+          "change_shifted": 3,
+          "change_unchanged": 207987,
+          "genome_a1_only": 41391,
+          "genome_both": 166599,
+          "genome_complex_a1_only": 3,
+          "genome_deletion_both": 88840,
+          "genome_insertion_a1_only": 41388,
+          "genome_insertion_both": 77759,
+          "indels": 207990,
+          "shape_complex": 3,
+          "shape_deletion": 88840,
+          "shape_insertion": 119147
+        }
+      },
+      "right_roll": {
+        "observed": {
+          "insertion <=2": 63469,
+          "insertion <=1": 139074,
+          "deletion <=5": 208847,
+          "insertion <=5": 137267,
+          "deletion <=1": 175691,
+          "deletion <=0": 256229,
+          "insertion <=50": 348565,
+          "insertion <=100": 19882,
+          "deletion <=100": 14187,
+          "deletion <=50": 257641,
+          "deletion <=10": 207829,
+          "insertion <=10": 220344,
+          "deletion <=20": 401117,
+          "insertion <=20": 461670,
+          "deletion <=2": 118723,
+          "insertion <=0": 163137,
+          "complex <=1": 7,
+          "insertion <=500": 36,
+          "complex <=20": 1,
+          "complex <=0": 15,
+          "deletion <=500": 46,
+          "complex <=50": 1,
+          "complex <=2": 3,
+          "deletion <2000": 1
+        },
+        "panel": {
+          "deletion <=2": 3657,
+          "deletion <=5": 7145,
+          "insertion <=5": 6963,
+          "insertion <=1": 10160,
+          "deletion <=10": 5015,
+          "insertion <=20": 20841,
+          "insertion <=0": 15807,
+          "deletion <=20": 11730,
+          "deletion <=1": 11527,
+          "insertion <=10": 5891,
+          "insertion <=2": 3508,
+          "insertion <=50": 54182,
+          "deletion <=50": 30871,
+          "deletion <=0": 17104,
+          "insertion <=100": 1694,
+          "deletion <=100": 1776,
+          "insertion <=500": 101,
+          "deletion <=500": 15,
+          "complex <=50": 3
+        }
+      },
+      "merges": {
+        "alids": 4588,
+        "alids_lost": 2303,
+        "alids_observed": 4518,
+        "alids_observed+panel": 70,
+        "groups": 2285,
+        "groups_observed": 2250,
+        "groups_observed+panel": 35
+      },
+      "examples": {
+        "merge_observed": [
+          "1:4309553:GA:G + 1:4309554:AA:A -> 1:4309553:GA:G",
+          "1:4329942:TG:T + 1:4329946:GG:G -> 1:4329942:TG:T",
+          "1:6231858:T:TA + 1:6231858:TA:TAA -> 1:6231858:T:TA",
+          "1:6276630:G:GGCACATCTGGAGGGACGGAAC + 1:6276651:C:CGCACATCTGGAGGGACGGAAC -> 1:6276630:G:GGCACATCTGGAGGGACGGAAC",
+          "1:7392870:G:GATCA + 1:7392894:A:AATCA -> 1:7392870:G:GATCA",
+          "1:7929156:TC:T + 1:7929157:CC:C -> 1:7929156:TC:T",
+          "1:7932734:T:TAC + 1:7932735:A:ACA -> 1:7932734:T:TAC",
+          "1:8805006:TG:T + 1:8805007:GG:G -> 1:8805006:TG:T"
+        ],
+        "merge_observed+panel": [
+          "1:1212596:A:AC + 1:1212596:AC:ACC -> 1:1212596:A:AC",
+          "1:18982110:GA:G + 1:18982113:AA:A -> 1:18982110:GA:G",
+          "1:36213996:AG:A + 1:36213997:GG:G -> 1:36213996:AG:A",
+          "1:96026406:CA:C + 1:96026412:AA:A -> 1:96026406:CA:C",
+          "1:179488633:TC:T + 1:179488634:CC:C -> 1:179488633:TC:T",
+          "2:10291575:G:GTA + 2:10291578:T:TAT -> 2:10291575:G:GTA",
+          "2:23365255:GA:G + 2:23365257:AA:A -> 2:23365255:GA:G",
+          "2:111674650:C:CA + 2:111674651:A:AA -> 2:111674650:C:CA"
+        ],
+        "observed_genome_complex_a1_only": [
+          "1:51463832:TAAGAG:TAGAG",
+          "1:111414879:CTCACAGACTGATGACTCACAGGGGTCACAGACTGATGACCCACAGGGGTCAGGGTCTTTTCCCCAGGGG:CTCACAGACTGATGACCCACAGGGGTCAGGGTCTTTTCCCCAGGGG",
+          "1:224967408:TATTA:TTTA",
+          "2:72514599:TAAATAA:TATAA",
+          "2:166456827:TATAG:TAGATAG",
+          "3:125905500:TATACACACAC:TAC",
+          "4:678106:CG:CAAG",
+          "4:76756405:TTCTC:TCTCTCTC"
+        ],
+        "observed_genome_deletion_a2_only": [
+          "19:37886751:TCCTCCTCCTCCTCCCTTA:T"
+        ],
+        "observed_genome_insertion_both": [
+          "1:10177:A:AC",
+          "1:10352:T:TA",
+          "1:13417:C:CGAGA",
+          "1:15903:G:GC",
+          "1:50481:G:GGT",
+          "1:52188:A:ATAAT",
+          "1:54710:A:ATTTTT",
+          "1:54712:T:TTTTC"
+        ],
+        "observed_shifted": [
+          "1:2974763:CC:C -> 1:2974762:GC:G",
+          "1:2981051:GG:G -> 1:2981050:TG:T",
+          "1:3225579:C:CGCGC -> 1:3225573:T:TGCGC",
+          "1:3825144:GG:G -> 1:3825142:AG:A",
+          "1:4243449:A:ATCA -> 1:4243448:G:GATC",
+          "1:4309554:AA:A -> 1:4309553:GA:G",
+          "1:4329946:GG:G -> 1:4329942:TG:T",
+          "1:6276651:C:CGCACATCTGGAGGGACGGAAC -> 1:6276630:G:GGCACATCTGGAGGGACGGAAC"
+        ],
+        "observed_trimmed": [
+          "1:1212596:AC:ACC -> 1:1212596:A:AC",
+          "1:6231858:TA:TAA -> 1:6231858:T:TA",
+          "1:9024947:GGCCCACCTTGT:GGCCCACCTTGTGCCCACCTTGT -> 1:9024947:G:GGCCCACCTTGT",
+          "1:10463671:CTTT:CTT -> 1:10463671:CT:C",
+          "1:11650722:CGCG:CGCGGCG -> 1:11650722:C:CGCG",
+          "1:15328241:CTT:CT -> 1:15328241:CT:C",
+          "1:15684510:GGGC:GGGCGGC -> 1:15684510:G:GGGC",
+          "1:15738773:ACCC:ACC -> 1:15738773:AC:A"
+        ],
+        "panel_genome_complex_a1_only": [
+          "8:144021716:GCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTATCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAC:C",
+          "10:735488:ACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAGGAGGCTCCAGACCCGGGACAGAGTGAGGCT:T",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G"
+        ],
+        "panel_genome_insertion_both": [
+          "1:33449:T:TA",
+          "1:39487:A:AC",
+          "1:49515:G:GA",
+          "1:83786:T:TAAA",
+          "1:99046:C:CT",
+          "1:109107:G:GT",
+          "1:120995:A:ATAT",
+          "1:134065:C:CT"
+        ],
+        "panel_shifted": [
+          "8:144021716:GCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTATCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAC:C -> 8:144021675:CTCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAGCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTA:C",
+          "10:735488:ACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAGGAGGCTCCAGACCCGGGACAGAGTGAGGCT:T -> 10:735458:TGAGGCTCCAGACCCGGGACAGAGTGAGGCACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAG:T",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 3401773,
+          "split": 0,
+          "joined": 0,
+          "realigned": 3926,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 1,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00032.norm.log"
+      },
+      "seconds": 53.7
+    },
+    {
+      "label": "OGS-00033",
+      "kind": "store",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00033/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "hybrid",
+        "builder": "opengwasdb.v0.1_hybrid_single_pass",
+        "chain_file": "pyliftover_builtin_hg19_hg38",
+        "completion_state": "reference_completed",
+        "ld_panel_id": "eur-hg38-gpm",
+        "variants_tsv_sha256": "0c1f0070dcf5276e29176a3175dd02c38260471b48822c93590ac85214b9fe34",
+        "indel_spelling": "reference_first",
+        "converted_deviations": []
+      },
+      "n_variants": 35073658,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 1,
+      "trimmable_substitution_examples": [
+        "12:76193930:AA:AT"
+      ],
+      "by_origin": {
+        "observed": {
+          "change_complex_shifted": 2,
+          "change_complex_trimmed": 8,
+          "change_deletion_shifted": 132,
+          "change_deletion_trimmed": 80,
+          "change_deletion_unchanged": 2599924,
+          "change_insertion_shifted": 3159,
+          "change_insertion_trimmed": 215,
+          "change_insertion_unchanged": 2485332,
+          "change_shifted": 3293,
+          "change_trimmed": 303,
+          "change_unchanged": 5085256,
+          "genome_a1_only": 516233,
+          "genome_a2_only": 5,
+          "genome_both": 4572614,
+          "genome_complex_a1_only": 10,
+          "genome_deletion_a2_only": 5,
+          "genome_deletion_both": 2600131,
+          "genome_insertion_a1_only": 516223,
+          "genome_insertion_both": 1972483,
+          "indels": 5088852,
+          "shape_complex": 10,
+          "shape_deletion": 2600136,
+          "shape_insertion": 2488706
+        },
+        "panel": {
+          "change_complex_shifted": 1,
+          "change_deletion_unchanged": 178221,
+          "change_insertion_unchanged": 178205,
+          "change_shifted": 1,
+          "change_unchanged": 356426,
+          "genome_a1_only": 64052,
+          "genome_both": 292375,
+          "genome_complex_a1_only": 1,
+          "genome_deletion_both": 178221,
+          "genome_insertion_a1_only": 64051,
+          "genome_insertion_both": 114154,
+          "indels": 356427,
+          "shape_complex": 1,
+          "shape_deletion": 178221,
+          "shape_insertion": 178205
+        }
+      },
+      "right_roll": {
+        "observed": {
+          "insertion <=2": 98790,
+          "insertion <=1": 232171,
+          "deletion <=5": 355224,
+          "insertion <=5": 225308,
+          "deletion <=2": 208083,
+          "deletion <=1": 263030,
+          "deletion <=0": 390884,
+          "insertion <=100": 21654,
+          "deletion <=100": 14969,
+          "deletion <=50": 370531,
+          "insertion <=10": 415385,
+          "deletion <=10": 356741,
+          "deletion <=20": 640613,
+          "insertion <=50": 496815,
+          "insertion <=20": 767027,
+          "insertion <=0": 231537,
+          "deletion <=500": 55,
+          "complex <=1": 3,
+          "insertion <=500": 19,
+          "complex <=0": 3,
+          "complex <=50": 1,
+          "deletion <2000": 1,
+          "complex <=2": 2,
+          "complex <=100": 1
+        },
+        "panel": {
+          "insertion <=1": 16229,
+          "insertion <=0": 27111,
+          "insertion <=5": 12107,
+          "insertion <=20": 35993,
+          "deletion <=0": 31502,
+          "deletion <=1": 23740,
+          "deletion <=50": 54220,
+          "insertion <=10": 10231,
+          "deletion <=2": 7736,
+          "deletion <=20": 32913,
+          "deletion <=5": 15120,
+          "insertion <=50": 68154,
+          "insertion <=100": 1990,
+          "insertion <=2": 6243,
+          "deletion <=10": 10636,
+          "deletion <=100": 2333,
+          "insertion <=500": 147,
+          "deletion <=500": 21,
+          "complex <=50": 1
+        }
+      },
+      "merges": {
+        "alids": 4244,
+        "alids_lost": 2134,
+        "alids_observed": 4220,
+        "alids_observed+panel": 24,
+        "groups": 2110,
+        "groups_observed": 2098,
+        "groups_observed+panel": 12
+      },
+      "examples": {
+        "merge_observed": [
+          "1:1629572:T:TG + 1:1629572:TG:TGG -> 1:1629572:T:TG",
+          "1:3225573:T:TGCGC + 1:3225579:C:CGCGC -> 1:3225573:T:TGCGC",
+          "1:7392870:G:GATCA + 1:7392894:A:AATCA -> 1:7392870:G:GATCA",
+          "1:7667741:A:ATGGCAGCC + 1:7667764:C:CCTGGCAGC -> 1:7667741:A:ATGGCAGCC",
+          "1:7932734:T:TAC + 1:7932735:A:ACA -> 1:7932734:T:TAC",
+          "1:7969450:G:GAA + 1:7969450:GA:GAAA -> 1:7969450:G:GAA",
+          "1:8235797:C:CAAAT + 1:8235819:A:AATAA -> 1:8235797:C:CAAAT",
+          "1:8289646:C:CTTTCTTTCTTTCT + 1:8289649:T:TCTTTCTTTCTTTT -> 1:8289646:C:CTTTCTTTCTTTCT"
+        ],
+        "merge_observed+panel": [
+          "3:150037768:A:AGGAG + 3:150037784:G:GGGAG -> 3:150037768:A:AGGAG",
+          "4:47032073:C:CA + 4:47032078:A:AA -> 4:47032073:C:CA",
+          "4:185385905:A:AG + 4:185385912:G:GG -> 4:185385905:A:AG",
+          "6:17436123:C:CTCCT + 6:17436139:T:TTCCT -> 6:17436123:C:CTCCT",
+          "8:100866634:T:TTGATTGGTCAAAGAGTGCAGGG + 8:100866655:G:GGTGATTGGTCAAAGAGTGCAGG -> 8:100866634:T:TTGATTGGTCAAAGAGTGCAGGG",
+          "8:133441500:C:CCCTTCTTTCCTTCCTTCCTTTCTT + 8:133441521:T:TCTTCCTTCTTTCCTTCCTTCCTTT -> 8:133441500:C:CCCTTCTTTCCTTCCTTCCTTTCTT",
+          "10:548442:T:TGGAGGGAG + 10:548464:G:GAGGGAGGG -> 10:548442:T:TGGAGGGAG",
+          "11:69377214:T:TGTGAACGCACACACCCACCC + 11:69377235:G:GTGAACGCACACACCCACCCG -> 11:69377214:T:TGTGAACGCACACACCCACCC"
+        ],
+        "observed_genome_complex_a1_only": [
+          "1:51463832:TAAGAG:TAGAG",
+          "1:183135176:CAG:CG",
+          "4:678106:CG:CAAG",
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G",
+          "5:181237759:CAAG:CAG",
+          "7:85391934:GAT:GT",
+          "7:103476765:CATTT:CAAATTT",
+          "12:70534811:TAAGTC:TAAATGAAGTC"
+        ],
+        "observed_genome_deletion_a2_only": [
+          "11:65945725:CCCCGTCGGTGT:C",
+          "14:22163780:GTCT:G",
+          "19:37886751:TCCTCCTCCTCCTCCCTTA:T",
+          "X:663852:AG:A",
+          "X:1737079:AG:A"
+        ],
+        "observed_genome_insertion_both": [
+          "1:10177:A:AC",
+          "1:10352:T:TA",
+          "1:13417:C:CGAGA",
+          "1:15903:G:GC",
+          "1:47190:G:GA",
+          "1:52188:A:ATAAT",
+          "1:54712:T:TTTTC",
+          "1:56987:C:CA"
+        ],
+        "observed_shifted": [
+          "1:3225579:C:CGCGC -> 1:3225573:T:TGCGC",
+          "1:4243449:A:ATCA -> 1:4243448:G:GATC",
+          "1:4243449:A:ATCACA -> 1:4243448:G:GATCAC",
+          "1:4243449:A:ATCTCA -> 1:4243448:G:GATCTC",
+          "1:5499546:T:TAGAT -> 1:5499526:A:AAGAT",
+          "1:7392894:A:AATCA -> 1:7392870:G:GATCA",
+          "1:7667764:C:CCTGGCAGC -> 1:7667741:A:ATGGCAGCC",
+          "1:7742132:C:CATATATATATAC -> 1:7742123:G:GTATATATACATA"
+        ],
+        "observed_trimmed": [
+          "1:1629572:TG:TGG -> 1:1629572:T:TG",
+          "1:7969450:GA:GAAA -> 1:7969450:G:GAA",
+          "1:11650722:CGCG:CGCGGCG -> 1:11650722:C:CGCG",
+          "1:16029082:TGGG:TGGGG -> 1:16029082:T:TG",
+          "1:40302811:TGGAGGGAG:TGGAGGGAGGGAG -> 1:40302811:T:TGGAG",
+          "1:43198648:TA:TAA -> 1:43198648:T:TA",
+          "1:45700203:GA:GAA -> 1:45700203:G:GA",
+          "1:47115467:GAA:GA -> 1:47115467:GA:G"
+        ],
+        "panel_genome_complex_a1_only": [
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G"
+        ],
+        "panel_genome_insertion_both": [
+          "1:28884:T:TC",
+          "1:33449:T:TA",
+          "1:39487:A:AC",
+          "1:54710:A:ATTTTT",
+          "1:66521:T:TATATA",
+          "1:83786:T:TAAA",
+          "1:101335:C:CAA",
+          "1:104160:A:AAC"
+        ],
+        "panel_shifted": [
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 5445279,
+          "split": 0,
+          "joined": 0,
+          "realigned": 3597,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 5,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/OGS-00033.norm.log"
+      },
+      "seconds": 71.0
+    },
+    {
+      "label": "ukb-eur",
+      "kind": "panel_table",
+      "meta": {
+        "path": "/data/opengwasdb/reference/ld/ukb/indel_reference.tsv.gz",
+        "sha256": "4abcfdc510fa0f4318e113d3cc8ae410b23e4cc8e5f04e394bf39fb22ccdd4cd",
+        "outcomes": {
+          "both_ways": 51096,
+          "disagree": 1568,
+          "no_evidence": 3708,
+          "settled_agree": 525950,
+          "settled_finngen": 11959,
+          "settled_pvar": 54111
+        }
+      },
+      "n_variants": 648392,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "settled": {
+          "change_deletion_unchanged": 409287,
+          "change_insertion_unchanged": 182733,
+          "change_unchanged": 592020,
+          "genome_a1_only": 38013,
+          "genome_both": 554007,
+          "genome_deletion_both": 409287,
+          "genome_insertion_a1_only": 38013,
+          "genome_insertion_both": 144720,
+          "indels": 592020,
+          "shape_deletion": 409287,
+          "shape_insertion": 182733
+        },
+        "unsettled": {
+          "change_insertion_unchanged": 56372,
+          "change_unchanged": 56372,
+          "genome_a1_only": 240,
+          "genome_both": 56132,
+          "genome_insertion_a1_only": 240,
+          "genome_insertion_both": 56132,
+          "indels": 56372,
+          "shape_insertion": 56372
+        }
+      },
+      "right_roll": {
+        "settled": {
+          "deletion <=10": 79790,
+          "deletion <=0": 77391,
+          "deletion <=1": 62088,
+          "deletion <=5": 103053,
+          "insertion <=1": 32423,
+          "insertion <=10": 58626,
+          "insertion <=5": 40284,
+          "deletion <=2": 61486,
+          "deletion <=20": 22872,
+          "insertion <=2": 20740,
+          "insertion <=20": 6193,
+          "insertion <=0": 23643,
+          "deletion <=50": 2605,
+          "insertion <=50": 822,
+          "deletion <=100": 2,
+          "insertion <=100": 2
+        },
+        "unsettled": {
+          "insertion <=20": 24806,
+          "insertion <=5": 1126,
+          "insertion <=50": 8141,
+          "insertion <=10": 21378,
+          "insertion <=1": 326,
+          "insertion <=2": 362,
+          "insertion <=0": 142,
+          "insertion <=100": 91
+        }
+      },
+      "merges": {},
+      "examples": {
+        "settled_genome_insertion_both": [
+          "1:899193:A:AT",
+          "1:902949:G:GC",
+          "1:933548:A:AG",
+          "1:935662:C:CA",
+          "1:986925:G:GC",
+          "1:991349:A:AT",
+          "1:1005429:C:CA",
+          "1:1005772:G:GC"
+        ],
+        "unsettled_genome_insertion_both": [
+          "1:869598:T:TA",
+          "1:940259:C:CCG",
+          "1:1091404:G:GGAAGGGCCCACC",
+          "1:1125126:G:GC",
+          "1:1281168:T:TCTG",
+          "1:1308178:G:GGGGCGCGGGGA",
+          "1:1364099:C:CCATGTT",
+          "1:1403240:C:CCTTT"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 648392,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/ukb-eur.norm.log"
+      },
+      "seconds": 9.6
+    },
+    {
+      "label": "hgdp1kgp-AFR",
+      "kind": "panel_table",
+      "meta": {
+        "path": "/data/opengwasdb/reference/hgdp1kgp-hg38/panel/AFR/indel_reference.tsv.gz",
+        "sha256": "a5d09992b99fdb197b19d3fcb0496a436c4a27adc0e2e3e3b7fd17fd6d88d2bc",
+        "outcomes": {
+          "both_ways": 798406,
+          "disagree": 9021,
+          "settled_agree": 620486,
+          "settled_pvar": 1767823
+        }
+      },
+      "n_variants": 3195736,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "settled": {
+          "change_complex_shifted": 2,
+          "change_deletion_unchanged": 1171010,
+          "change_insertion_unchanged": 1217297,
+          "change_shifted": 2,
+          "change_unchanged": 2388307,
+          "genome_a1_only": 346526,
+          "genome_both": 2041783,
+          "genome_complex_a1_only": 2,
+          "genome_deletion_both": 1171010,
+          "genome_insertion_a1_only": 346524,
+          "genome_insertion_both": 870773,
+          "indels": 2388309,
+          "shape_complex": 2,
+          "shape_deletion": 1171010,
+          "shape_insertion": 1217297
+        },
+        "unsettled": {
+          "change_insertion_unchanged": 807427,
+          "change_unchanged": 807427,
+          "genome_both": 807427,
+          "genome_insertion_both": 807427,
+          "indels": 807427,
+          "shape_insertion": 807427
+        }
+      },
+      "right_roll": {
+        "settled": {
+          "deletion <=5": 175776,
+          "deletion <=1": 145381,
+          "insertion <=1": 121837,
+          "insertion <=0": 158070,
+          "insertion <=5": 124788,
+          "insertion <=20": 335777,
+          "deletion <=0": 206326,
+          "deletion <=50": 144185,
+          "insertion <=10": 203243,
+          "deletion <=10": 157414,
+          "deletion <=2": 98597,
+          "deletion <=20": 237186,
+          "insertion <=2": 59544,
+          "insertion <=50": 208993,
+          "insertion <=100": 4892,
+          "deletion <=100": 6099,
+          "insertion <=500": 153,
+          "deletion <=500": 46,
+          "complex <=50": 2
+        },
+        "unsettled": {
+          "insertion <=50": 381527,
+          "insertion <=100": 27145,
+          "insertion <=20": 347198,
+          "insertion <=10": 49041,
+          "insertion <=5": 1719,
+          "insertion <=500": 251,
+          "insertion <=1": 295,
+          "insertion <=2": 251
+        }
+      },
+      "merges": {},
+      "examples": {
+        "settled_genome_complex_a1_only": [
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G"
+        ],
+        "settled_genome_insertion_both": [
+          "1:28884:T:TC",
+          "1:33449:T:TA",
+          "1:39487:A:AC",
+          "1:47190:G:GA",
+          "1:52188:A:ATAAT",
+          "1:54710:A:ATTTTT",
+          "1:59445:T:TAAAC",
+          "1:61871:C:CT"
+        ],
+        "settled_shifted": [
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G -> 5:1842757:AACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGG:A",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ],
+        "unsettled_genome_insertion_both": [
+          "1:50481:G:GGT",
+          "1:54712:T:TTTTC",
+          "1:54712:T:TTTTCTTTC",
+          "1:61350:T:TA",
+          "1:62239:T:TAC",
+          "1:71846:C:CT",
+          "1:73842:C:CT",
+          "1:77174:C:CA"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 3195736,
+          "split": 0,
+          "joined": 0,
+          "realigned": 2,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/hgdp1kgp-AFR.norm.log"
+      },
+      "seconds": 41.8
+    },
+    {
+      "label": "hgdp1kgp-EAS",
+      "kind": "panel_table",
+      "meta": {
+        "path": "/data/opengwasdb/reference/hgdp1kgp-hg38/panel/EAS/indel_reference.tsv.gz",
+        "sha256": "1edc5aad5a3d757620f413a750b0d711d5969a7e8c94817a7cda955677306871",
+        "outcomes": {
+          "both_ways": 589674,
+          "disagree": 5402,
+          "settled_agree": 532775,
+          "settled_pvar": 960676
+        }
+      },
+      "n_variants": 2088527,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "settled": {
+          "change_complex_shifted": 3,
+          "change_deletion_unchanged": 705340,
+          "change_insertion_unchanged": 788108,
+          "change_shifted": 3,
+          "change_unchanged": 1493448,
+          "genome_a1_only": 242110,
+          "genome_both": 1251341,
+          "genome_complex_a1_only": 3,
+          "genome_deletion_both": 705340,
+          "genome_insertion_a1_only": 242107,
+          "genome_insertion_both": 546001,
+          "indels": 1493451,
+          "shape_complex": 3,
+          "shape_deletion": 705340,
+          "shape_insertion": 788108
+        },
+        "unsettled": {
+          "change_insertion_unchanged": 595076,
+          "change_unchanged": 595076,
+          "genome_both": 595076,
+          "genome_insertion_both": 595076,
+          "indels": 595076,
+          "shape_insertion": 595076
+        }
+      },
+      "right_roll": {
+        "settled": {
+          "deletion <=2": 56464,
+          "deletion <=5": 101764,
+          "deletion <=1": 87210,
+          "insertion <=5": 82489,
+          "insertion <=1": 82252,
+          "deletion <=10": 96309,
+          "insertion <=20": 202485,
+          "insertion <=0": 106564,
+          "deletion <=0": 123911,
+          "deletion <=50": 91594,
+          "insertion <=10": 122903,
+          "deletion <=20": 142888,
+          "insertion <=2": 40281,
+          "insertion <=50": 147050,
+          "insertion <=100": 3974,
+          "deletion <=100": 5163,
+          "insertion <=500": 110,
+          "deletion <=500": 37,
+          "complex <=50": 3
+        },
+        "unsettled": {
+          "insertion <=50": 295145,
+          "insertion <=100": 24955,
+          "insertion <=20": 242730,
+          "insertion <=10": 30481,
+          "insertion <=5": 1162,
+          "insertion <=500": 209,
+          "insertion <=2": 191,
+          "insertion <=1": 203
+        }
+      },
+      "merges": {},
+      "examples": {
+        "settled_genome_complex_a1_only": [
+          "8:144021716:GCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTATCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAC:C",
+          "10:735488:ACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAGGAGGCTCCAGACCCGGGACAGAGTGAGGCT:T",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G"
+        ],
+        "settled_genome_insertion_both": [
+          "1:33449:T:TA",
+          "1:39487:A:AC",
+          "1:49515:G:GA",
+          "1:52188:A:ATAAT",
+          "1:54710:A:ATTTTT",
+          "1:61871:C:CT",
+          "1:62297:T:TCTTC",
+          "1:66372:T:TATA"
+        ],
+        "settled_shifted": [
+          "8:144021716:GCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTATCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAC:C -> 8:144021675:CTCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAGCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTA:C",
+          "10:735488:ACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAGGAGGCTCCAGACCCGGGACAGAGTGAGGCT:T -> 10:735458:TGAGGCTCCAGACCCGGGACAGAGTGAGGCACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAG:T",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ],
+        "unsettled_genome_insertion_both": [
+          "1:50481:G:GGT",
+          "1:54712:T:TTTTC",
+          "1:54712:T:TTTTCTTTC",
+          "1:61350:T:TA",
+          "1:62239:T:TAC",
+          "1:71846:C:CT",
+          "1:73842:C:CT",
+          "1:77174:C:CA"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 2088527,
+          "split": 0,
+          "joined": 0,
+          "realigned": 3,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/hgdp1kgp-EAS.norm.log"
+      },
+      "seconds": 29.7
+    },
+    {
+      "label": "hgdp1kgp-EUR",
+      "kind": "panel_table",
+      "meta": {
+        "path": "/data/opengwasdb/reference/hgdp1kgp-hg38/panel/EUR/indel_reference.tsv.gz",
+        "sha256": "82a7075521ce2a1a847faf8a7a92c6e71d9e59f16061b35de5267bdbba4f4cb1",
+        "outcomes": {
+          "both_ways": 630342,
+          "disagree": 5620,
+          "settled_agree": 608021,
+          "settled_pvar": 1021948
+        }
+      },
+      "n_variants": 2265931,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "settled": {
+          "change_complex_shifted": 2,
+          "change_deletion_shifted": 1,
+          "change_deletion_unchanged": 779491,
+          "change_insertion_unchanged": 850475,
+          "change_shifted": 3,
+          "change_unchanged": 1629966,
+          "genome_a1_only": 259714,
+          "genome_both": 1370255,
+          "genome_complex_a1_only": 2,
+          "genome_deletion_both": 779492,
+          "genome_insertion_a1_only": 259712,
+          "genome_insertion_both": 590763,
+          "indels": 1629969,
+          "shape_complex": 2,
+          "shape_deletion": 779492,
+          "shape_insertion": 850475
+        },
+        "unsettled": {
+          "change_insertion_unchanged": 635962,
+          "change_unchanged": 635962,
+          "genome_both": 635962,
+          "genome_insertion_both": 635962,
+          "indels": 635962,
+          "shape_insertion": 635962
+        }
+      },
+      "right_roll": {
+        "settled": {
+          "deletion <=5": 113890,
+          "deletion <=1": 96672,
+          "insertion <=1": 88491,
+          "deletion <=10": 106533,
+          "insertion <=20": 219657,
+          "insertion <=0": 116154,
+          "deletion <=0": 137508,
+          "insertion <=5": 89602,
+          "deletion <=2": 63306,
+          "insertion <=10": 135508,
+          "deletion <=50": 99902,
+          "insertion <=2": 44042,
+          "deletion <=20": 156182,
+          "insertion <=50": 152818,
+          "insertion <=100": 4082,
+          "deletion <=100": 5461,
+          "deletion <=500": 38,
+          "insertion <=500": 121,
+          "complex <=50": 2
+        },
+        "unsettled": {
+          "insertion <=50": 313230,
+          "insertion <=100": 26413,
+          "insertion <=20": 260991,
+          "insertion <=5": 1239,
+          "insertion <=10": 33469,
+          "insertion <=500": 208,
+          "insertion <=2": 196,
+          "insertion <=1": 216
+        }
+      },
+      "merges": {},
+      "examples": {
+        "settled_genome_complex_a1_only": [
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G"
+        ],
+        "settled_genome_insertion_both": [
+          "1:33449:T:TA",
+          "1:39487:A:AC",
+          "1:52188:A:ATAAT",
+          "1:54710:A:ATTTTT",
+          "1:59445:T:TAAAC",
+          "1:61871:C:CT",
+          "1:62297:T:TCTTC",
+          "1:66521:T:TATATA"
+        ],
+        "settled_shifted": [
+          "4:61847634:TTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATACAAAATATATTATATATAATACAAAATATATATATAATACAAAATATATTATATATATAATATAAAATATATTATATATATATAATATAAAATATATATATAATATAAAATATATTATATATAATATAAAATATATTATATATAATATAAAATATAT:T -> 4:61847613:ATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATACAAAATATATTATATATAATACAAAATATATATATAATACAAAATATATTATATATATAATATAAAATATATTATATATATATAATATAAAATATATATATAATATAAAATATATTATATATAATATAAAATATAT:A",
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G -> 5:1842757:AACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGG:A",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ],
+        "unsettled_genome_insertion_both": [
+          "1:50481:G:GGT",
+          "1:54712:T:TTTTC",
+          "1:54712:T:TTTTCTTTC",
+          "1:61350:T:TA",
+          "1:62239:T:TAC",
+          "1:71846:C:CT",
+          "1:73842:C:CT",
+          "1:77174:C:CA"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 2265931,
+          "split": 0,
+          "joined": 0,
+          "realigned": 3,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/hgdp1kgp-EUR.norm.log"
+      },
+      "seconds": 34.5
+    },
+    {
+      "label": "hgdp1kgp-SAS",
+      "kind": "panel_table",
+      "meta": {
+        "path": "/data/opengwasdb/reference/hgdp1kgp-hg38/panel/SAS/indel_reference.tsv.gz",
+        "sha256": "ac430e7bed784ae90b21e4e444a0464262563f834002307d5340f579fb19200c",
+        "outcomes": {
+          "both_ways": 631677,
+          "disagree": 5674,
+          "settled_agree": 608971,
+          "settled_pvar": 1018703
+        }
+      },
+      "n_variants": 2265025,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "settled": {
+          "change_complex_shifted": 2,
+          "change_deletion_shifted": 1,
+          "change_deletion_unchanged": 776108,
+          "change_insertion_unchanged": 851563,
+          "change_shifted": 3,
+          "change_unchanged": 1627671,
+          "genome_a1_only": 256346,
+          "genome_both": 1371328,
+          "genome_complex_a1_only": 2,
+          "genome_deletion_both": 776109,
+          "genome_insertion_a1_only": 256344,
+          "genome_insertion_both": 595219,
+          "indels": 1627674,
+          "shape_complex": 2,
+          "shape_deletion": 776109,
+          "shape_insertion": 851563
+        },
+        "unsettled": {
+          "change_insertion_unchanged": 637351,
+          "change_unchanged": 637351,
+          "genome_both": 637351,
+          "genome_insertion_both": 637351,
+          "indels": 637351,
+          "shape_insertion": 637351
+        }
+      },
+      "right_roll": {
+        "settled": {
+          "deletion <=5": 113187,
+          "deletion <=1": 95896,
+          "insertion <=1": 87571,
+          "deletion <=10": 106520,
+          "insertion <=20": 222023,
+          "deletion <=0": 134823,
+          "insertion <=5": 89209,
+          "deletion <=2": 62671,
+          "insertion <=0": 114201,
+          "insertion <=10": 135662,
+          "deletion <=50": 100496,
+          "insertion <=2": 43678,
+          "deletion <=20": 157104,
+          "insertion <=50": 155148,
+          "insertion <=100": 3954,
+          "deletion <=100": 5383,
+          "deletion <=500": 29,
+          "insertion <=500": 117,
+          "complex <=50": 2
+        },
+        "unsettled": {
+          "insertion <=50": 313676,
+          "insertion <=100": 25849,
+          "insertion <=20": 262416,
+          "insertion <=10": 33594,
+          "insertion <=5": 1215,
+          "insertion <=500": 199,
+          "insertion <=2": 204,
+          "insertion <=1": 198
+        }
+      },
+      "merges": {},
+      "examples": {
+        "settled_genome_complex_a1_only": [
+          "10:735488:ACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAGGAGGCTCCAGACCCGGGACAGAGTGAGGCT:T",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G"
+        ],
+        "settled_genome_insertion_both": [
+          "1:33449:T:TA",
+          "1:39487:A:AC",
+          "1:49515:G:GA",
+          "1:52188:A:ATAAT",
+          "1:54710:A:ATTTTT",
+          "1:61871:C:CT",
+          "1:62297:T:TCTTC",
+          "1:66521:T:TATATA"
+        ],
+        "settled_shifted": [
+          "4:61847634:TTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATACAAAATATATTATATATAATACAAAATATATATATAATACAAAATATATTATATATATAATATAAAATATATTATATATATATAATATAAAATATATATATAATATAAAATATATTATATATAATATAAAATATATTATATATAATATAAAATATAT:T -> 4:61847613:ATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATACAAAATATATTATATATAATACAAAATATATATATAATACAAAATATATTATATATATAATATAAAATATATTATATATATATAATATAAAATATATATATAATATAAAATATATTATATATAATATAAAATATAT:A",
+          "10:735488:ACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAGGAGGCTCCAGACCCGGGACAGAGTGAGGCT:T -> 10:735458:TGAGGCTCCAGACCCGGGACAGAGTGAGGCACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAG:T",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ],
+        "unsettled_genome_insertion_both": [
+          "1:50481:G:GGT",
+          "1:54712:T:TTTTC",
+          "1:54712:T:TTTTCTTTC",
+          "1:61350:T:TA",
+          "1:62239:T:TAC",
+          "1:71846:C:CT",
+          "1:73842:C:CT",
+          "1:77174:C:CA"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 2265025,
+          "split": 0,
+          "joined": 0,
+          "realigned": 3,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 0,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/hgdp1kgp-SAS.norm.log"
+      },
+      "seconds": 35.1
+    },
+    {
+      "label": "panukb-hg19",
+      "kind": "lift",
+      "meta": {
+        "path": "/data/opengwasdb/work/ogld/scratch/10/variants-autosomes.tsv.bgz",
+        "sha256": "11b72c8b46ee3f5cb00b881acd8b25eb75f42b6b28f91d1c3028374e0e8ac1ad",
+        "chain": "pyliftover built-in hg19->hg38",
+        "lift_attempts": 1745902,
+        "lift_failures": 285,
+        "lift_off_primary": 203
+      },
+      "n_variants": 23169104,
+      "n_indels_off_primary": {},
+      "n_trimmable_substitutions": 0,
+      "trimmable_substitution_examples": [],
+      "by_origin": {
+        "lift_minus": {
+          "change_deletion_unchanged": 910,
+          "change_insertion_shifted": 5,
+          "change_insertion_unchanged": 541,
+          "change_shifted": 5,
+          "change_unchanged": 1451,
+          "genome_a1_only": 420,
+          "genome_a2_only": 729,
+          "genome_both": 307,
+          "genome_deletion_a2_only": 729,
+          "genome_deletion_both": 181,
+          "genome_insertion_a1_only": 420,
+          "genome_insertion_both": 126,
+          "indels": 1456,
+          "lifted": 1456,
+          "lifted_change_shifted": 5,
+          "lifted_change_unchanged": 1451,
+          "lifted_genome_a1_only": 420,
+          "lifted_genome_a2_only": 729,
+          "lifted_genome_both": 307,
+          "shape_deletion": 910,
+          "shape_insertion": 546
+        },
+        "lift_plus": {
+          "change_complex_trimmed": 100,
+          "change_complex_trimmed_and_shifted": 1,
+          "change_deletion_trimmed": 368,
+          "change_deletion_unchanged": 1072202,
+          "change_insertion_shifted": 1902,
+          "change_insertion_trimmed": 280,
+          "change_insertion_trimmed_and_shifted": 3,
+          "change_insertion_unchanged": 669102,
+          "change_shifted": 1902,
+          "change_trimmed": 748,
+          "change_trimmed_and_shifted": 4,
+          "change_unchanged": 1741304,
+          "genome_a1_only": 134974,
+          "genome_a2_only": 375,
+          "genome_both": 1608605,
+          "genome_complex_a1_only": 101,
+          "genome_deletion_a2_only": 375,
+          "genome_deletion_both": 1072192,
+          "genome_deletion_neither": 3,
+          "genome_insertion_a1_only": 134873,
+          "genome_insertion_both": 536413,
+          "genome_insertion_neither": 1,
+          "genome_neither": 4,
+          "indels": 1743958,
+          "lifted": 1743958,
+          "lifted_change_shifted": 1902,
+          "lifted_change_trimmed": 748,
+          "lifted_change_trimmed_and_shifted": 4,
+          "lifted_change_unchanged": 1741304,
+          "lifted_genome_a1_only": 134974,
+          "lifted_genome_a2_only": 375,
+          "lifted_genome_both": 1608605,
+          "lifted_genome_neither": 4,
+          "shape_complex": 101,
+          "shape_deletion": 1072570,
+          "shape_insertion": 671287
+        }
+      },
+      "right_roll": {
+        "lift_minus": {
+          "insertion <=5": 38,
+          "deletion <=0": 101,
+          "deletion <=2": 22,
+          "deletion <=1": 34,
+          "insertion <=0": 350,
+          "insertion <=1": 118,
+          "deletion <=5": 19,
+          "insertion <=2": 35,
+          "deletion <=10": 4,
+          "deletion <=20": 1,
+          "insertion <=10": 4,
+          "insertion <=20": 1
+        },
+        "lift_plus": {
+          "deletion <=1": 147334,
+          "insertion <=0": 72789,
+          "deletion <=20": 153487,
+          "insertion <=10": 190233,
+          "insertion <=20": 124652,
+          "deletion <=0": 205452,
+          "deletion <=10": 166098,
+          "deletion <=5": 229414,
+          "deletion <=2": 141945,
+          "insertion <=50": 33204,
+          "insertion <=1": 83735,
+          "insertion <=2": 52050,
+          "insertion <=5": 114107,
+          "deletion <=50": 27923,
+          "insertion <=100": 516,
+          "deletion <=100": 539,
+          "complex <=0": 62,
+          "complex <=1": 15,
+          "complex <=5": 9,
+          "complex <=2": 10,
+          "complex <=10": 5
+        }
+      },
+      "merges": {
+        "alids": 2227,
+        "alids_lift_plus": 2227,
+        "alids_lost": 1119,
+        "groups": 1108,
+        "groups_lift_plus": 1108
+      },
+      "examples": {
+        "lift_minus_genome_deletion_a2_only": [
+          "1:143895947:ATAATT:A",
+          "1:143884427:AT:A",
+          "21:8806031:GT:G",
+          "1:149095920:GA:G",
+          "1:149010510:GA:G",
+          "1:148960652:ATCCTTCTTTGCCGT:A",
+          "1:146153591:TTAA:T",
+          "1:146059130:GAA:G"
+        ],
+        "lift_minus_genome_insertion_both": [
+          "1:143988670:C:CT",
+          "1:146033825:G:GT",
+          "1:146009777:T:TA",
+          "1:145909424:A:ATT",
+          "1:145869510:C:CT",
+          "1:145865770:A:AT",
+          "1:145860055:C:CA",
+          "1:145830811:G:GA"
+        ],
+        "lift_minus_shifted": [
+          "10:41804580:T:TAAT -> 10:41804579:T:TTAA",
+          "11:54885562:T:TACT -> 11:54885561:A:ATAC",
+          "11:54800391:A:ATTA -> 11:54800390:A:AATT",
+          "15:23005942:A:ATCA -> 15:23005941:A:AATC",
+          "15:22868364:A:AATA -> 15:22868363:A:AAAT"
+        ],
+        "lift_plus_genome_complex_a1_only": [
+          "1:13693916:CGGT:CAGGGT",
+          "1:19266915:CCTGT:CGT",
+          "1:51463832:TAAGAG:TAGAG",
+          "1:200250668:TAAGCACAGTTTA:TAGAAAGCACAGTTTA",
+          "1:211646759:CTTTCT:CTTTATTTCT",
+          "1:226696335:GTGTGTA:GTATGTGTA",
+          "1:235556742:CTGTTAT:CTAT",
+          "2:29005927:GGAGT:GGT"
+        ],
+        "lift_plus_genome_deletion_a2_only": [
+          "1:12536705:ACAGT:A",
+          "1:12582873:CCAT:C",
+          "1:12711515:TC:T",
+          "1:12738079:TA:T",
+          "1:13504235:CA:C",
+          "1:27435302:CTG:C",
+          "1:37611748:CTTATCCCCATACTAGTTATTATCGAAACCATCAGCCTACTCATTCAACCAATAGCCCTGGCCGTACGCCTA:C",
+          "1:64074084:TTTC:T"
+        ],
+        "lift_plus_genome_deletion_neither": [
+          "19:39903308:AG:A",
+          "22:22285944:TTCA:T",
+          "22:27688775:CT:C"
+        ],
+        "lift_plus_genome_insertion_both": [
+          "1:814583:T:TAA",
+          "1:816108:G:GA",
+          "1:832736:A:AGTTTT",
+          "1:844417:G:GCTCC",
+          "1:869598:T:TA",
+          "1:880877:G:GT",
+          "1:881765:T:TA",
+          "1:883741:C:CAT"
+        ],
+        "lift_plus_genome_insertion_neither": [
+          "1:150245184:C:CT"
+        ],
+        "lift_plus_shifted": [
+          "1:3225579:C:CGCGC -> 1:3225573:T:TGCGC",
+          "1:7932735:A:ACA -> 1:7932734:T:TAC",
+          "1:9951484:G:GTTTG -> 1:9951477:G:GTTGT",
+          "1:11897313:A:ACA -> 1:11897312:G:GAC",
+          "1:11921083:G:GGG -> 1:11921082:C:CGG",
+          "1:14150966:A:ACA -> 1:14150965:T:TAC",
+          "1:16964140:T:TTT -> 1:16964137:A:ATT",
+          "1:17081797:C:CAAAC -> 1:17081793:A:AAAAC"
+        ],
+        "lift_plus_trimmed": [
+          "1:3712929:GCCCCTGCC:GC -> 1:3712929:GCCCCTGC:G",
+          "1:10774557:GCC:GC -> 1:10774557:GC:G",
+          "1:13630868:ACTC:AC -> 1:13630868:ACT:A",
+          "1:13693916:CGGT:CAGGGT -> 1:13693916:C:CAG",
+          "1:17320268:TAA:TA -> 1:17320268:TA:T",
+          "1:17465699:GC:GCTACGGGAC -> 1:17465699:G:GCTACGGGA",
+          "1:18706649:ATT:AT -> 1:18706649:AT:A",
+          "1:19266915:CCTGT:CGT -> 1:19266915:CCT:C"
+        ],
+        "lift_plus_trimmed_and_shifted": [
+          "2:85520633:CAAA:CACAAA -> 2:85520631:A:AAC",
+          "3:154307811:TA:TAATA -> 3:154307808:A:AAAT",
+          "13:45344257:AT:ATTTTAT -> 13:45344247:T:TTTTTA",
+          "15:53928116:AC:ACAC -> 15:53928115:G:GAC"
+        ],
+        "merge_lift_plus": [
+          "1:3712929:GCCCCTGC:G + 1:3712929:GCCCCTGCC:GC -> 1:3712929:GCCCCTGC:G",
+          "1:9951477:G:GTTGT + 1:9951484:G:GTTTG -> 1:9951477:G:GTTGT",
+          "1:11897312:G:GAC + 1:11897313:A:ACA -> 1:11897312:G:GAC",
+          "1:13630868:ACT:A + 1:13630868:ACTC:AC -> 1:13630868:ACT:A",
+          "1:13693916:C:CAG + 1:13693916:CGGT:CAGGGT -> 1:13693916:C:CAG",
+          "1:14150965:T:TAC + 1:14150966:A:ACA -> 1:14150965:T:TAC",
+          "1:17081793:A:AAAAC + 1:17081797:C:CAAAC -> 1:17081793:A:AAAAC",
+          "1:17320268:TA:T + 1:17320268:TAA:TA -> 1:17320268:TA:T"
+        ]
+      },
+      "bcftools": {
+        "summary": {
+          "total": 1745414,
+          "split": 0,
+          "joined": 0,
+          "realigned": 2659,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        },
+        "ref_mismatch_warnings": 1108,
+        "log": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/panukb-hg19.norm.log"
+      },
+      "seconds": 22.2
+    }
+  ],
+  "cross_joins": [
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00003"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00004"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00005"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00006"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00007"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00009"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00011"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00012"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00013"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00014"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00015"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00016"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00017"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00024"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00025"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00032"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "OGS-00033"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "panukb-hg19"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00001",
+        "ukb-eur"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00004"
+      ],
+      "joined_before": 1108412,
+      "joined_after": 1108438,
+      "gained": 26
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00005"
+      ],
+      "joined_before": 1083168,
+      "joined_after": 1083168,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00006"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00007"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00009"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00011"
+      ],
+      "joined_before": 1380148,
+      "joined_after": 1380237,
+      "gained": 89
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00012"
+      ],
+      "joined_before": 547607,
+      "joined_after": 547619,
+      "gained": 12
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00013"
+      ],
+      "joined_before": 550836,
+      "joined_after": 550850,
+      "gained": 14
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00014"
+      ],
+      "joined_before": 554420,
+      "joined_after": 554435,
+      "gained": 15
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00015"
+      ],
+      "joined_before": 373884,
+      "joined_after": 373891,
+      "gained": 7
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00016"
+      ],
+      "joined_before": 559166,
+      "joined_after": 559181,
+      "gained": 15
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00017"
+      ],
+      "joined_before": 1847870,
+      "joined_after": 1847870,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00024"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00025"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00032"
+      ],
+      "joined_before": 887506,
+      "joined_after": 887650,
+      "gained": 144
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00033"
+      ],
+      "joined_before": 1080857,
+      "joined_after": 1080898,
+      "gained": 41
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 620509,
+      "joined_after": 620509,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 532778,
+      "joined_after": 532778,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 608022,
+      "joined_after": 608022,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 608973,
+      "joined_after": 608973,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "panukb-hg19"
+      ],
+      "joined_before": 813706,
+      "joined_after": 814185,
+      "gained": 479
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "ukb-eur"
+      ],
+      "joined_before": 537910,
+      "joined_after": 537910,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00005"
+      ],
+      "joined_before": 2986448,
+      "joined_after": 2986449,
+      "gained": 1
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00006"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00007"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00009"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00011"
+      ],
+      "joined_before": 3068337,
+      "joined_after": 3068337,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00012"
+      ],
+      "joined_before": 702778,
+      "joined_after": 702784,
+      "gained": 6
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00013"
+      ],
+      "joined_before": 708117,
+      "joined_after": 708128,
+      "gained": 11
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00014"
+      ],
+      "joined_before": 708490,
+      "joined_after": 708496,
+      "gained": 6
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00015"
+      ],
+      "joined_before": 550262,
+      "joined_after": 550263,
+      "gained": 1
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00016"
+      ],
+      "joined_before": 711505,
+      "joined_after": 711512,
+      "gained": 7
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00017"
+      ],
+      "joined_before": 1108412,
+      "joined_after": 1108438,
+      "gained": 26
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00024"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00025"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00032"
+      ],
+      "joined_before": 2139025,
+      "joined_after": 2139236,
+      "gained": 211
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00033"
+      ],
+      "joined_before": 2440266,
+      "joined_after": 2440292,
+      "gained": 26
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 1344391,
+      "joined_after": 1344414,
+      "gained": 23
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 1202616,
+      "joined_after": 1202627,
+      "gained": 11
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 1433191,
+      "joined_after": 1433192,
+      "gained": 1
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1387421,
+      "joined_after": 1387429,
+      "gained": 8
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "panukb-hg19"
+      ],
+      "joined_before": 1092308,
+      "joined_after": 1093131,
+      "gained": 823
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "ukb-eur"
+      ],
+      "joined_before": 562345,
+      "joined_after": 562346,
+      "gained": 1
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00006"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00007"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00009"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00011"
+      ],
+      "joined_before": 3182137,
+      "joined_after": 3182137,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00012"
+      ],
+      "joined_before": 665560,
+      "joined_after": 665585,
+      "gained": 25
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00013"
+      ],
+      "joined_before": 672414,
+      "joined_after": 672440,
+      "gained": 26
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00014"
+      ],
+      "joined_before": 671947,
+      "joined_after": 671971,
+      "gained": 24
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00015"
+      ],
+      "joined_before": 531123,
+      "joined_after": 531139,
+      "gained": 16
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00016"
+      ],
+      "joined_before": 674558,
+      "joined_after": 674583,
+      "gained": 25
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00017"
+      ],
+      "joined_before": 1083168,
+      "joined_after": 1083168,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00024"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00025"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00032"
+      ],
+      "joined_before": 2114006,
+      "joined_after": 2114287,
+      "gained": 281
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00033"
+      ],
+      "joined_before": 2416438,
+      "joined_after": 2416508,
+      "gained": 70
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 1345935,
+      "joined_after": 1345935,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 1197397,
+      "joined_after": 1197397,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 1432952,
+      "joined_after": 1432952,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1380857,
+      "joined_after": 1380857,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "panukb-hg19"
+      ],
+      "joined_before": 1051271,
+      "joined_after": 1052125,
+      "gained": 854
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "ukb-eur"
+      ],
+      "joined_before": 543903,
+      "joined_after": 543903,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "OGS-00007"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "OGS-00009"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "OGS-00011"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "OGS-00012"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "OGS-00013"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "OGS-00014"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "OGS-00015"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "OGS-00016"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "OGS-00017"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "OGS-00024"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "OGS-00025"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "OGS-00032"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "OGS-00033"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "panukb-hg19"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00006",
+        "ukb-eur"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "OGS-00009"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "OGS-00011"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "OGS-00012"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "OGS-00013"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "OGS-00014"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "OGS-00015"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "OGS-00016"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "OGS-00017"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "OGS-00024"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "OGS-00025"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "OGS-00032"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "OGS-00033"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "panukb-hg19"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00007",
+        "ukb-eur"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "OGS-00011"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "OGS-00012"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "OGS-00013"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "OGS-00014"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "OGS-00015"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "OGS-00016"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "OGS-00017"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "OGS-00024"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "OGS-00025"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "OGS-00032"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "OGS-00033"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "panukb-hg19"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00009",
+        "ukb-eur"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "OGS-00012"
+      ],
+      "joined_before": 975880,
+      "joined_after": 975885,
+      "gained": 5
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "OGS-00013"
+      ],
+      "joined_before": 1331099,
+      "joined_after": 1331110,
+      "gained": 11
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "OGS-00014"
+      ],
+      "joined_before": 1283080,
+      "joined_after": 1283085,
+      "gained": 5
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "OGS-00015"
+      ],
+      "joined_before": 608401,
+      "joined_after": 608401,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "OGS-00016"
+      ],
+      "joined_before": 1292306,
+      "joined_after": 1292312,
+      "gained": 6
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "OGS-00017"
+      ],
+      "joined_before": 1380148,
+      "joined_after": 1380237,
+      "gained": 89
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "OGS-00024"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "OGS-00025"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "OGS-00032"
+      ],
+      "joined_before": 2669570,
+      "joined_after": 2669715,
+      "gained": 145
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "OGS-00033"
+      ],
+      "joined_before": 3828882,
+      "joined_after": 3828917,
+      "gained": 35
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 1947323,
+      "joined_after": 1947433,
+      "gained": 110
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 1345991,
+      "joined_after": 1346015,
+      "gained": 24
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 1504386,
+      "joined_after": 1504394,
+      "gained": 8
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1491758,
+      "joined_after": 1491779,
+      "gained": 21
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "panukb-hg19"
+      ],
+      "joined_before": 1620021,
+      "joined_after": 1620463,
+      "gained": 442
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "ukb-eur"
+      ],
+      "joined_before": 591784,
+      "joined_after": 591784,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "OGS-00013"
+      ],
+      "joined_before": 990856,
+      "joined_after": 990856,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "OGS-00014"
+      ],
+      "joined_before": 1004481,
+      "joined_after": 1004481,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "OGS-00015"
+      ],
+      "joined_before": 577706,
+      "joined_after": 577706,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "OGS-00016"
+      ],
+      "joined_before": 1019001,
+      "joined_after": 1019001,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "OGS-00017"
+      ],
+      "joined_before": 547607,
+      "joined_after": 547619,
+      "gained": 12
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "OGS-00024"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "OGS-00025"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "OGS-00032"
+      ],
+      "joined_before": 606525,
+      "joined_after": 606558,
+      "gained": 33
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "OGS-00033"
+      ],
+      "joined_before": 861035,
+      "joined_after": 861041,
+      "gained": 6
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 541234,
+      "joined_after": 541254,
+      "gained": 20
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 377189,
+      "joined_after": 377204,
+      "gained": 15
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 432079,
+      "joined_after": 432095,
+      "gained": 16
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 431810,
+      "joined_after": 431826,
+      "gained": 16
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "panukb-hg19"
+      ],
+      "joined_before": 825298,
+      "joined_after": 825347,
+      "gained": 49
+    },
+    {
+      "pair": [
+        "OGS-00012",
+        "ukb-eur"
+      ],
+      "joined_before": 365352,
+      "joined_after": 365354,
+      "gained": 2
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "OGS-00014"
+      ],
+      "joined_before": 1339967,
+      "joined_after": 1339967,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "OGS-00015"
+      ],
+      "joined_before": 595800,
+      "joined_after": 595800,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "OGS-00016"
+      ],
+      "joined_before": 1359751,
+      "joined_after": 1359751,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "OGS-00017"
+      ],
+      "joined_before": 550836,
+      "joined_after": 550850,
+      "gained": 14
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "OGS-00024"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "OGS-00025"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "OGS-00032"
+      ],
+      "joined_before": 639574,
+      "joined_after": 639621,
+      "gained": 47
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "OGS-00033"
+      ],
+      "joined_before": 1232383,
+      "joined_after": 1232393,
+      "gained": 10
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 626822,
+      "joined_after": 626845,
+      "gained": 23
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 386257,
+      "joined_after": 386273,
+      "gained": 16
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 434418,
+      "joined_after": 434434,
+      "gained": 16
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 437441,
+      "joined_after": 437458,
+      "gained": 17
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "panukb-hg19"
+      ],
+      "joined_before": 931783,
+      "joined_after": 931839,
+      "gained": 56
+    },
+    {
+      "pair": [
+        "OGS-00013",
+        "ukb-eur"
+      ],
+      "joined_before": 361949,
+      "joined_after": 361950,
+      "gained": 1
+    },
+    {
+      "pair": [
+        "OGS-00014",
+        "OGS-00015"
+      ],
+      "joined_before": 595812,
+      "joined_after": 595812,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00014",
+        "OGS-00016"
+      ],
+      "joined_before": 1370806,
+      "joined_after": 1370806,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00014",
+        "OGS-00017"
+      ],
+      "joined_before": 554420,
+      "joined_after": 554435,
+      "gained": 15
+    },
+    {
+      "pair": [
+        "OGS-00014",
+        "OGS-00024"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00014",
+        "OGS-00025"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00014",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00014",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00014",
+        "OGS-00032"
+      ],
+      "joined_before": 634483,
+      "joined_after": 634522,
+      "gained": 39
+    },
+    {
+      "pair": [
+        "OGS-00014",
+        "OGS-00033"
+      ],
+      "joined_before": 1174744,
+      "joined_after": 1174749,
+      "gained": 5
+    },
+    {
+      "pair": [
+        "OGS-00014",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 618893,
+      "joined_after": 618915,
+      "gained": 22
+    },
+    {
+      "pair": [
+        "OGS-00014",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 386877,
+      "joined_after": 386893,
+      "gained": 16
+    },
+    {
+      "pair": [
+        "OGS-00014",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 433546,
+      "joined_after": 433562,
+      "gained": 16
+    },
+    {
+      "pair": [
+        "OGS-00014",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 436857,
+      "joined_after": 436874,
+      "gained": 17
+    },
+    {
+      "pair": [
+        "OGS-00014",
+        "panukb-hg19"
+      ],
+      "joined_before": 929006,
+      "joined_after": 929060,
+      "gained": 54
+    },
+    {
+      "pair": [
+        "OGS-00014",
+        "ukb-eur"
+      ],
+      "joined_before": 363909,
+      "joined_after": 363910,
+      "gained": 1
+    },
+    {
+      "pair": [
+        "OGS-00015",
+        "OGS-00016"
+      ],
+      "joined_before": 605007,
+      "joined_after": 605007,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00015",
+        "OGS-00017"
+      ],
+      "joined_before": 373884,
+      "joined_after": 373891,
+      "gained": 7
+    },
+    {
+      "pair": [
+        "OGS-00015",
+        "OGS-00024"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00015",
+        "OGS-00025"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00015",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00015",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00015",
+        "OGS-00032"
+      ],
+      "joined_before": 574420,
+      "joined_after": 574439,
+      "gained": 19
+    },
+    {
+      "pair": [
+        "OGS-00015",
+        "OGS-00033"
+      ],
+      "joined_before": 578636,
+      "joined_after": 578636,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00015",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 384345,
+      "joined_after": 384358,
+      "gained": 13
+    },
+    {
+      "pair": [
+        "OGS-00015",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 381635,
+      "joined_after": 381648,
+      "gained": 13
+    },
+    {
+      "pair": [
+        "OGS-00015",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 385852,
+      "joined_after": 385864,
+      "gained": 12
+    },
+    {
+      "pair": [
+        "OGS-00015",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 403841,
+      "joined_after": 403854,
+      "gained": 13
+    },
+    {
+      "pair": [
+        "OGS-00015",
+        "panukb-hg19"
+      ],
+      "joined_before": 530770,
+      "joined_after": 530808,
+      "gained": 38
+    },
+    {
+      "pair": [
+        "OGS-00015",
+        "ukb-eur"
+      ],
+      "joined_before": 259398,
+      "joined_after": 259399,
+      "gained": 1
+    },
+    {
+      "pair": [
+        "OGS-00016",
+        "OGS-00017"
+      ],
+      "joined_before": 559166,
+      "joined_after": 559181,
+      "gained": 15
+    },
+    {
+      "pair": [
+        "OGS-00016",
+        "OGS-00024"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00016",
+        "OGS-00025"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00016",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00016",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00016",
+        "OGS-00032"
+      ],
+      "joined_before": 641243,
+      "joined_after": 641282,
+      "gained": 39
+    },
+    {
+      "pair": [
+        "OGS-00016",
+        "OGS-00033"
+      ],
+      "joined_before": 1177182,
+      "joined_after": 1177187,
+      "gained": 5
+    },
+    {
+      "pair": [
+        "OGS-00016",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 619360,
+      "joined_after": 619382,
+      "gained": 22
+    },
+    {
+      "pair": [
+        "OGS-00016",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 388661,
+      "joined_after": 388677,
+      "gained": 16
+    },
+    {
+      "pair": [
+        "OGS-00016",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 433763,
+      "joined_after": 433779,
+      "gained": 16
+    },
+    {
+      "pair": [
+        "OGS-00016",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 437568,
+      "joined_after": 437585,
+      "gained": 17
+    },
+    {
+      "pair": [
+        "OGS-00016",
+        "panukb-hg19"
+      ],
+      "joined_before": 932311,
+      "joined_after": 932365,
+      "gained": 54
+    },
+    {
+      "pair": [
+        "OGS-00016",
+        "ukb-eur"
+      ],
+      "joined_before": 365087,
+      "joined_after": 365088,
+      "gained": 1
+    },
+    {
+      "pair": [
+        "OGS-00017",
+        "OGS-00024"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00017",
+        "OGS-00025"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00017",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00017",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00017",
+        "OGS-00032"
+      ],
+      "joined_before": 887506,
+      "joined_after": 887650,
+      "gained": 144
+    },
+    {
+      "pair": [
+        "OGS-00017",
+        "OGS-00033"
+      ],
+      "joined_before": 1080857,
+      "joined_after": 1080898,
+      "gained": 41
+    },
+    {
+      "pair": [
+        "OGS-00017",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 620509,
+      "joined_after": 620509,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00017",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 532778,
+      "joined_after": 532778,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00017",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 608022,
+      "joined_after": 608022,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00017",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 608973,
+      "joined_after": 608973,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00017",
+        "panukb-hg19"
+      ],
+      "joined_before": 813706,
+      "joined_after": 814185,
+      "gained": 479
+    },
+    {
+      "pair": [
+        "OGS-00017",
+        "ukb-eur"
+      ],
+      "joined_before": 537910,
+      "joined_after": 537910,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00024",
+        "OGS-00025"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00024",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00024",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00024",
+        "OGS-00032"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00024",
+        "OGS-00033"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00024",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00024",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00024",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00024",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00024",
+        "panukb-hg19"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00024",
+        "ukb-eur"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00025",
+        "OGS-00026"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00025",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00025",
+        "OGS-00032"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00025",
+        "OGS-00033"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00025",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00025",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00025",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00025",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00025",
+        "panukb-hg19"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00025",
+        "ukb-eur"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00026",
+        "OGS-00027"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00026",
+        "OGS-00032"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00026",
+        "OGS-00033"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00026",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00026",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00026",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00026",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00026",
+        "panukb-hg19"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00026",
+        "ukb-eur"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00027",
+        "OGS-00032"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00027",
+        "OGS-00033"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00027",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00027",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00027",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00027",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00027",
+        "panukb-hg19"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00027",
+        "ukb-eur"
+      ],
+      "joined_before": 0,
+      "joined_after": 0,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "OGS-00032",
+        "OGS-00033"
+      ],
+      "joined_before": 2204825,
+      "joined_after": 2204936,
+      "gained": 111
+    },
+    {
+      "pair": [
+        "OGS-00032",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 1258299,
+      "joined_after": 1258451,
+      "gained": 152
+    },
+    {
+      "pair": [
+        "OGS-00032",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 1285858,
+      "joined_after": 1285896,
+      "gained": 38
+    },
+    {
+      "pair": [
+        "OGS-00032",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 1239118,
+      "joined_after": 1239243,
+      "gained": 125
+    },
+    {
+      "pair": [
+        "OGS-00032",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1284431,
+      "joined_after": 1284528,
+      "gained": 97
+    },
+    {
+      "pair": [
+        "OGS-00032",
+        "panukb-hg19"
+      ],
+      "joined_before": 993353,
+      "joined_after": 993674,
+      "gained": 321
+    },
+    {
+      "pair": [
+        "OGS-00032",
+        "ukb-eur"
+      ],
+      "joined_before": 428179,
+      "joined_after": 428189,
+      "gained": 10
+    },
+    {
+      "pair": [
+        "OGS-00033",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 2032656,
+      "joined_after": 2032669,
+      "gained": 13
+    },
+    {
+      "pair": [
+        "OGS-00033",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 1156798,
+      "joined_after": 1156827,
+      "gained": 29
+    },
+    {
+      "pair": [
+        "OGS-00033",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 1328854,
+      "joined_after": 1328878,
+      "gained": 24
+    },
+    {
+      "pair": [
+        "OGS-00033",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1315760,
+      "joined_after": 1315783,
+      "gained": 23
+    },
+    {
+      "pair": [
+        "OGS-00033",
+        "panukb-hg19"
+      ],
+      "joined_before": 1495199,
+      "joined_after": 1495580,
+      "gained": 381
+    },
+    {
+      "pair": [
+        "OGS-00033",
+        "ukb-eur"
+      ],
+      "joined_before": 502523,
+      "joined_after": 502523,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "hgdp1kgp-AFR",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 1134141,
+      "joined_after": 1134141,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "hgdp1kgp-AFR",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 1222986,
+      "joined_after": 1222986,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "hgdp1kgp-AFR",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1261804,
+      "joined_after": 1261804,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "hgdp1kgp-AFR",
+        "panukb-hg19"
+      ],
+      "joined_before": 915238,
+      "joined_after": 915654,
+      "gained": 416
+    },
+    {
+      "pair": [
+        "hgdp1kgp-AFR",
+        "ukb-eur"
+      ],
+      "joined_before": 355615,
+      "joined_after": 355615,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "hgdp1kgp-EAS",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 1170583,
+      "joined_after": 1170583,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "hgdp1kgp-EAS",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1256328,
+      "joined_after": 1256328,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "hgdp1kgp-EAS",
+        "panukb-hg19"
+      ],
+      "joined_before": 614867,
+      "joined_after": 615208,
+      "gained": 341
+    },
+    {
+      "pair": [
+        "hgdp1kgp-EAS",
+        "ukb-eur"
+      ],
+      "joined_before": 324493,
+      "joined_after": 324493,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "hgdp1kgp-EUR",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1389088,
+      "joined_after": 1389088,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "hgdp1kgp-EUR",
+        "panukb-hg19"
+      ],
+      "joined_before": 702268,
+      "joined_after": 702683,
+      "gained": 415
+    },
+    {
+      "pair": [
+        "hgdp1kgp-EUR",
+        "ukb-eur"
+      ],
+      "joined_before": 404315,
+      "joined_after": 404315,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "hgdp1kgp-SAS",
+        "panukb-hg19"
+      ],
+      "joined_before": 703344,
+      "joined_after": 703749,
+      "gained": 405
+    },
+    {
+      "pair": [
+        "hgdp1kgp-SAS",
+        "ukb-eur"
+      ],
+      "joined_before": 391439,
+      "joined_after": 391439,
+      "gained": 0
+    },
+    {
+      "pair": [
+        "panukb-hg19",
+        "ukb-eur"
+      ],
+      "joined_before": 528558,
+      "joined_after": 528658,
+      "gained": 100
+    }
+  ]
+}

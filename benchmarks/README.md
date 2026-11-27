@@ -1777,3 +1777,32 @@ Both real checkpoints are byte-identical, each with 9,833,613 fills. The
 finds identical decoded bytes in all 41 arrays and identical 13,570 quality
 rows. This ten-Analysis pilot takes about 13 minutes on either revision;
 its timing does not establish a whole-release speed-up.
+
+## Indel normalisation: how many ALIDs would change (#479)
+
+`measure_indel_normalisation.py` counts, for every Store Release named with
+`--store LABEL=PATH`, every LD panel indel-reference table named with
+`--panel-table`, and a GRCh37 variant index lifted by the engine's own
+`lifted_rows` (`--lift-source`), the indel ALIDs that trimming and left
+alignment against GRCh38 would respell, the ALIDs that would merge into
+another of the same source, and the joins between sources it would gain. It
+runs `bcftools norm -f <GRCh38> -m-any -c w` over each source's indels, and also
+reads each indel against the FASTA itself: whether the genome allows A1, A2 or
+both as the reference, and how far SPDI/VRS full justification would widen it.
+It reads Stores only, and writes its scratch (a derived primary-contig,
+upper-cased copy of the FASTA, and one VCF per source, deleted after use) under
+`--work`.
+
+    pixi run -e dev python benchmarks/measure_indel_normalisation.py \
+        --source-fasta /data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz \
+        --work /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479 \
+        --store OGS-00011=/data/opengwasdb/stores/OGS-00011/store.opengwasdb ... \
+        --panel-table ukb-eur=/data/opengwasdb/reference/ld/ukb/indel_reference.tsv.gz ... \
+        --lift-source panukb-hg19=/data/opengwasdb/work/ogld/scratch/10/variants-autosomes.tsv.bgz \
+        --workers 8
+
+The 27 Nov 2026 run (20 Stores, five panel tables, Pan-UKB; 5 min 10 s, 14 GiB
+peak) is [`opengwasdb_479_indel_normalisation.json`](../docs/benchmark-output/opengwasdb_479_indel_normalisation.json),
+and ADR 0108 reads it: 17,664 of 31,382,742 source-observed indels respell
+(0.056%), 8,059 ALIDs merge, and of 1,456 Pan-UKB indels on reverse-strand chain
+blocks GRCh38 contradicts the projected reference at 729.
