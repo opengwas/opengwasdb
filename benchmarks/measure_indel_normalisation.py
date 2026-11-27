@@ -1,60 +1,75 @@
 #!/usr/bin/env python3
 """Count the indel ALIDs that trimming and left alignment against GRCh38 would respell or merge.
 
-Issue #479, question 1. No format trims or left-aligns an ALID's alleles (spec §4),
-so the same indel spelt at two positions in a repeat, or with extra shared bases,
-is two ALIDs and never joins. This script measures how often that happens on
-published Store Releases and on the LD panels' indel-reference tables. It changes
-nothing it reads.
+Issue #479, question 1, and the evidence ADR 0108 weighs for questions 2 to 5. No
+format trims or left-aligns an ALID's alleles (spec §4), so one indel spelt at two
+positions in a repeat, or with extra shared bases, is two ALIDs and never joins.
+The script reads Stores, panel tables and Admission Records and writes nothing
+into them.
 
-For each Store it streams `variants.tsv.gz`, keeps the indels (alleles of unequal
-length; from format 0.2.2 their ALID spells the reference allele first, ADR 0079),
-writes them as a VCF whose REF is A1, and runs
+Four kinds of source, each read through the package's own owner:
 
-    bcftools norm -f <GRCh38> -m-any -c w
+- a **Store Release** (`--store`): its Store Variant Table through
+  `opengwasdb.variants.legacy_table.iter_variant_records`, its format through
+  `store_reader.format`. Each indel is put in one provenance class by what the
+  Store records (ADR 0105 §8), never by a blank `source_alid` alone: `observed`
+  (a source spelt it); `completion_added` (blank, in a Store whose blank rows
+  number exactly `provenance.completion.n_variants_new`, or which its archived
+  observed-only predecessor, `--observed-predecessor`, does not hold); `no_source`
+  (blank in a Hybrid, whose completion fills cells but adds no rows: a Variant
+  Reference row no source observed, a sample of which is read through the Store
+  Reader to hold no observed cell). A Store it cannot classify is refused.
+- an **LD panel indel-reference table** (`--panel-table`), opened through
+  `completion.ld_panel._open_indel_reference`, so ADR 0079 §6's provenance check
+  runs; each settled key's ALID is `canonical_panel_alid`'s, its key `indel_key`'s.
+- a **lift** (`--lift-source`): a GRCh37 Hail variant export read by
+  `ld.build.importing.lift.variant_chromosomes`, its indels projected by the
+  engine's own `build.liftover.lifted_rows`, as a build projects them (ADR 0079 §3).
+- **dropped indels** (`--dropped-indels`): the distinct keys an Admission Record
+  logged as dropped for an undeclared reference, the rows question 4 would recover.
 
-over it. A normalised record whose `chr:pos:REF:ALT` differs from the ALID is a
-respelling; two ALIDs of one Store that normalise to one are a merge. Rows whose
-`source_alid` is `.` were added by Reference Completion (or blanked by a lift
-collision, spec §4), so each count is split by origin: `observed` (a source
-reported it) and `panel` (completion added it).
+Every reference-first ALID is formed by `variants.normalise.canonical_alid` (ADR
+0079), every sorted one by `sorted_alid_alleles`.
 
-Beside bcftools, every indel is read against the FASTA directly: whether A1 (the
-declared reference) matches the genome, and whether A2 would. That is the evidence
-for questions 3-5: a REF mismatch is a declared reference the genome disagrees
-with, and an indel both readings fit is one the genome cannot orient.
+**Reference-first sources.** Each indel is read against the FASTA. A row whose A1
+GRCh38 does not carry is a REF mismatch: counted, listed and excluded. The rest are
+normalised by `bcftools norm -f <GRCh38> -m-any -c e` (a mismatch would abort it)
+and, as an independent check and for question 2, by this script's own `core` and
+`rolls`: an indel's minimal form, how far it shifts left (VCF's left shift) and
+right (SPDI/VRS full justification spans both). On the one row set, each normal
+form's respelt and widened rows are counted. Merges count the distinct
+pre-normalisation ALIDs that collapse onto one normal form.
 
-For question 2 each normalised indel is rolled right along the genome: the number
-of bases it can move is how far SPDI/VRS full justification would widen it.
+**Sorted Stores** (converted from 0.2.0, deviation `variant_table.indel_order`)
+are reported apart. A1 is not the reference there, so each indel is normalised
+under a reading GRCh38 allows, and where both readings fit, under both, to show
+the pair's normal form does not depend on the reading.
 
-Seven published Stores were converted from 0.2.0 and still sort their indels (the
-deviation `variant_table.indel_order` in their provenance); each Store's
-`indel_spelling` says which. Respelling and merging do not depend on which allele
-is first; the genome's reading of a sorted Store's A1 says nothing about a
-declaration.
+**Joins.** Across reference-first sources only, on reference-first ALIDs: an
+insertion and the deletion of one sequence stay two variants (ADR 0079 §1).
+Joined-before counts each shared variant once, by its normal form; a sample of the
+gained joins is written.
 
-A lift source (`--lift-source`) is a GRCh37 variant index whose indels are lifted
-by the engine's own `opengwasdb.build.liftover.lifted_rows`, as a build projects
-them (ADR 0079 §3), split by the chain block's strand: whether GRCh38 still
-carries the projected reference, and how many respell after the lift.
+**Completion's second row.** For a merge of an observed row with a
+completion-added or no-source row, the Store Reader reads both rows' cells: the
+Analyses with an observed cell on one spelling and an imputed cell on the other.
 
-Across sources, the indels each holds (a Store's observed ones, a panel table's
-settled ones, a lift's) are intersected before and after normalisation, as
-variants on a key blind to which allele is first: the gain is the joins
-normalisation creates.
+`core` and `rolls` are measurement-only helpers: nothing in `opengwasdb/` trims or
+left-aligns (ADR 0108 proposes the owner).
 
-The FASTA is UCSC hg38 (`chr1`..., soft-masked). The script writes a derived copy
-holding only 1-22, X, Y and MT (renamed to the Store's labels, `chrM` as `MT`),
-upper-cased, and records both files' sha256.
+The process cap: the parent, at most 7 pool workers and one `bcftools` per worker
+make at most 15 processes; no other child runs while the pool does.
 
 Usage:
 
     pixi run -e dev python benchmarks/measure_indel_normalisation.py \\
         --source-fasta /data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz \\
         --work /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479 \\
-        --store OGS-00009=/data/opengwasdb/stores/OGS-00009/store.opengwasdb ... \\
+        --store OGS-00011=/data/opengwasdb/stores/OGS-00011/store.opengwasdb ... \\
+        --observed-predecessor OGS-00009=.../replaced/20261023T190459Z/store.opengwasdb \\
         --panel-table ukb-eur=/data/opengwasdb/reference/ld/ukb/indel_reference.tsv.gz ... \\
         --lift-source panukb-hg19=.../ogld/scratch/10/variants-autosomes.tsv.bgz \\
+        --dropped-indels OGS-00006=.../OGS-00006/store.opengwasdb.admission ... \\
         --output docs/benchmark-output/opengwasdb_479_indel_normalisation.json
 """
 
@@ -62,14 +77,14 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import hashlib
 import json
+import random
 import re
 import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from itertools import combinations
@@ -79,23 +94,31 @@ from typing import Any
 import pysam
 
 from benchmarks._artifact import LoadSampler, artifact_header, labelled_stores, write_artifact
+from opengwasdb.build.liftover import lifted_rows
+from opengwasdb.completion.ld_panel import _open_indel_reference, canonical_panel_alid, indel_key
+from opengwasdb.ld.build.importing.lift import variant_chromosomes
+from opengwasdb.ld.build.record import sha256
+from opengwasdb.store_reader.format import REFERENCE_FIRST_INDELS_SINCE, parse_format_version
+from opengwasdb.variants.legacy_table import iter_variant_records
+from opengwasdb.variants.normalise import canonical_alid, sorted_alid_alleles
 
 DEFAULT_OUTPUT = Path("docs/benchmark-output/opengwasdb_479_indel_normalisation.json")
 PRIMARY = {f"chr{c}": str(c) for c in range(1, 23)} | {"chrX": "X", "chrY": "Y", "chrM": "MT"}
 EXAMPLES = 8
 ROLL_CAP = 2000
-MIN_FORMAT = (0, 2, 2)
+MAX_WORKERS = 7  # parent + 7 workers + one bcftools each = 15 processes
+SAMPLE_NO_SOURCE = 1000
+UNDECLARED_REASONS = {
+    "indel_reference_undeclared",
+    "indel_ssf_unharmonised",
+    "indel_ssf_hm_columns",
+    "indel_ssf_hm_code",
+}
+NORM_SUMMARY = re.compile(r"Lines\s+(\S+):\s+(\S+)")
+JOINED_CLASSES = {"observed", "settled", "lift_plus", "lift_minus"}
 
 
 # --- the reference -----------------------------------------------------------
-
-
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 24), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def prepare_reference(source: Path, work: Path) -> dict[str, Any]:
@@ -111,10 +134,8 @@ def prepare_reference(source: Path, work: Path) -> dict[str, Any]:
             return recorded
     _write_primary(source, derived)
     pysam.faidx(str(derived))
-    contigs = [
-        line.split("\t")[0]
-        for line in (derived.parent / (derived.name + ".fai")).read_text().splitlines()
-    ]
+    fai = derived.parent / (derived.name + ".fai")
+    contigs = [line.split("\t")[0] for line in fai.read_text().splitlines()]
     if sorted(contigs) != sorted(PRIMARY.values()):
         raise SystemExit(f"{derived}: contigs {contigs} are not the 25 primary ones")
     info = {
@@ -131,12 +152,8 @@ def prepare_reference(source: Path, work: Path) -> dict[str, Any]:
 
 def _write_primary(source: Path, derived: Path) -> None:
     keep = False
-    with (
-        subprocess.Popen(["zcat", str(source)], stdout=subprocess.PIPE, text=True) as zcat,
-        derived.open("w") as out,
-    ):
-        assert zcat.stdout is not None
-        for line in zcat.stdout:
+    with gzip.open(source, "rt") as stream, derived.open("w") as out:
+        for line in stream:
             if line.startswith(">"):
                 name = line[1:].split()[0]
                 keep = name in PRIMARY
@@ -144,496 +161,678 @@ def _write_primary(source: Path, derived: Path) -> None:
                     out.write(f">{PRIMARY[name]}\n")
             elif keep:
                 out.write(line.upper())
-    if zcat.returncode != 0:
-        raise SystemExit(f"zcat {source} exited {zcat.returncode}")
 
 
-# --- reading indels ------------------------------------------------------------
+# --- sources -------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class Indel:
     chrom: str
     pos: int
-    a1: str  # the reference allele the ALID spells first
+    a1: str  # the reference in a reference-first source; the sorted-first allele otherwise
     a2: str
-    origin: str  # observed | panel | settled | unsettled
-    lifted: bool = False
-
-    @property
-    def alid(self) -> str:
-        return f"{self.chrom}:{self.pos}:{self.a1}:{self.a2}"
+    cls: str
+    blank: bool = False
 
 
 @dataclass
 class Source:
     label: str
     kind: str
+    sorted_spelling: bool = False
     n_variants: int = 0
-    n_trimmable_substitutions: int = 0
-    trimmable_substitution_examples: list[str] = field(default_factory=list)
     indels: list[Indel] = field(default_factory=list)
     meta: dict[str, Any] = field(default_factory=dict)
+    path: Path | None = None
 
 
-def _format_tuple(text: str) -> tuple[int, ...]:
-    return tuple(int(part) for part in text.split("."))
-
-
-def read_store(label: str, store: Path) -> Source:
+def read_store(label: str, store: Path, predecessor: Path | None) -> Source:
     manifest = json.loads((store / "manifest.json").read_text())
-    version = manifest["format_version"]
-    if _format_tuple(version) < MIN_FORMAT:
-        raise SystemExit(
-            f"{label}: format {version} sorts its indels; 0.2.2 on spell the reference first"
-        )
+    if parse_format_version(manifest["format_version"]) < REFERENCE_FIRST_INDELS_SINCE:
+        raise SystemExit(f"{label}: format {manifest['format_version']} sorts every indel")
     provenance = manifest.get("provenance", {})
-    completion = (
-        provenance.get("completion") if isinstance(provenance.get("completion"), dict) else {}
-    )
     converted = provenance.get("converted_from")
     deviations = converted.get("deviations", []) if isinstance(converted, dict) else []
+    completion = provenance.get("completion")
     source = Source(
         label,
         "store",
+        sorted_spelling="variant_table.indel_order" in deviations,
+        path=store,
         meta={
             "path": str(store),
-            "format_version": version,
+            "format_version": manifest["format_version"],
             "primary_layout": manifest.get("primary_layout"),
-            "builder": provenance.get("builder"),
-            "chain_file": provenance.get("chain_file"),
             "completion_state": manifest.get("completion_state"),
-            "ld_panel_id": (completion or {}).get("ld_panel_id"),
-            "variants_tsv_sha256": sha256(store / "variants.tsv.gz"),
-            # A release converted from 0.2.0 keeps its sorted indels and records it
-            # as a deviation (`rewrite-release --convert-legacy`): A1 is then not
-            # the reference, so its genome readings say nothing about a declaration.
-            "indel_spelling": "sorted"
-            if "variant_table.indel_order" in deviations
-            else "reference_first",
+            "completion_n_variants_new": (completion or {}).get("n_variants_new"),
             "converted_deviations": deviations,
+            "variants_tsv_sha256": sha256(store / "variants.tsv.gz"),
         },
     )
-    for row in _table_rows(store / "variants.tsv.gz"):
-        _take(source, *row)
+    blank_rows = 0
+    for record in iter_variant_records(store / "variants.tsv.gz"):
+        source.n_variants += 1
+        blank = record.source_alid is None
+        blank_rows += blank
+        if len(record.effect_allele) != len(record.other_allele):
+            source.indels.append(
+                Indel(
+                    record.chromosome,
+                    record.position,
+                    record.effect_allele,
+                    record.other_allele,
+                    "observed",
+                    blank,
+                )
+            )
+    source.meta["blank_source_alid_rows"] = blank_rows
+    source.meta["indel_spelling"] = "sorted" if source.sorted_spelling else "reference_first"
+    _classify_blank(source, blank_rows, predecessor)
     return source
 
 
-def _table_rows(path: Path) -> Iterator[tuple[str, str]]:
-    """Each row's (alid, source_alid)."""
-    with subprocess.Popen(["zcat", str(path)], stdout=subprocess.PIPE, text=True) as zcat:
-        assert zcat.stdout is not None
-        header = zcat.stdout.readline().lstrip("#").rstrip("\n").split("\t")
-        for name in ("alid", "source_alid"):
-            if name not in header:
-                raise SystemExit(f"{path}: no {name} column in {header}")
-        alid, source_alid, width = header.index("alid"), header.index("source_alid"), len(header)
-        for line in zcat.stdout:
-            cells = line.rstrip("\n").split("\t")
-            if len(cells) != width:
-                raise SystemExit(f"{path}: row of {len(cells)} cells, header has {width}: {line!r}")
-            yield cells[alid], cells[source_alid]
-    if zcat.returncode != 0:
-        raise SystemExit(f"zcat {path} exited {zcat.returncode}")
+def _classify_blank(source: Source, blank_rows: int, predecessor: Path | None) -> None:
+    """Put each blank-`source_alid` indel in the class the Store's own record proves."""
+    added = source.meta["completion_n_variants_new"]
+    if blank_rows == 0:
+        source.meta["blank_rows_are"] = "none"
+    elif added is not None and blank_rows == added:
+        source.meta["blank_rows_are"] = (
+            "completion_added: the blank rows number provenance.completion.n_variants_new"
+        )
+        _relabel(source, lambda _indel: "completion_added")
+    elif predecessor is not None:
+        held = {_pair_key(i) for i in read_store_indels(predecessor)}
+        source.meta["blank_rows_are"] = (
+            f"observed where the observed-only predecessor {predecessor} holds them "
+            f"({len(held):,} indels), else completion_added"
+        )
+        _relabel(source, lambda i: "observed" if _pair_key(i) in held else "completion_added")
+    elif source.meta["primary_layout"] == "hybrid" and added is None:
+        source.meta["blank_rows_are"] = "no_source: a Hybrid's completion adds no rows"
+        _relabel(source, lambda _indel: "no_source")
+        source.meta["no_source_check"] = _check_no_source(source)
+    else:
+        raise SystemExit(
+            f"{source.label}: {blank_rows} blank source_alid rows, completion records "
+            f"{added} new variants, and no predecessor is given: they cannot be classified"
+        )
 
 
-def _take(source: Source, alid: str, source_alid: str) -> None:
-    chrom, pos, a1, a2 = alid.split(":")
-    source.n_variants += 1
-    if len(a1) == len(a2):
-        if len(a1) > 1 and (a1[0] == a2[0] or a1[-1] == a2[-1]):
-            source.n_trimmable_substitutions += 1
-            if len(source.trimmable_substitution_examples) < EXAMPLES:
-                source.trimmable_substitution_examples.append(alid)
-        return
-    origin = "panel" if source_alid == "." else "observed"
-    source.indels.append(
-        Indel(chrom, int(pos), a1, a2, origin, lifted=source_alid not in (".", alid))
-    )
+def _relabel(source: Source, cls: Callable[[Indel], str]) -> None:
+    source.indels = [
+        Indel(i.chrom, i.pos, i.a1, i.a2, cls(i), True) if i.blank else i for i in source.indels
+    ]
+
+
+def _pair_key(indel: Indel) -> tuple[str, int, str, str]:
+    first, second = sorted_alid_alleles(indel.a1, indel.a2)
+    return indel.chrom, indel.pos, first, second
+
+
+def read_store_indels(store: Path) -> Iterator[Indel]:
+    for record in iter_variant_records(store / "variants.tsv.gz"):
+        if len(record.effect_allele) != len(record.other_allele):
+            yield Indel(
+                record.chromosome,
+                record.position,
+                record.effect_allele,
+                record.other_allele,
+                "observed",
+            )
+
+
+def _check_no_source(source: Source) -> dict[str, Any]:
+    """A sample of no-source rows, read through the Store Reader: none may hold an
+    observed cell."""
+    from opengwasdb.store.open import open_store
+
+    assert source.path is not None
+    query = open_store(source.path).query()
+    rows = [i for i in source.indels if i.cls == "no_source"]
+    sample = random.Random(479).sample(rows, min(SAMPLE_NO_SOURCE, len(rows)))
+    statuses: Counter[str] = Counter()
+    for indel in sample:
+        cells = query.phewas(_alid(indel, source.sorted_spelling))["association_status"]
+        statuses.update(set(cells.tolist()))
+    if statuses.get("observed"):
+        raise SystemExit(f"{source.label}: a sampled no-source row holds an observed cell")
+    return {"rows": len(rows), "sampled": len(sample), "sampled_rows_with_status": dict(statuses)}
 
 
 def read_panel_table(label: str, table: Path) -> Source:
-    """An indel-reference table (ADR 0079 §6): settled keys reference first, the rest sorted."""
-    source = Source(label, "panel_table", meta={"path": str(table), "sha256": sha256(table)})
-    with gzip.open(table, "rt") as handle:
-        header = handle.readline().lstrip("#").rstrip("\n").split("\t")
-        for line in handle:
-            row = dict(zip(header, line.rstrip("\n").split("\t"), strict=True))
+    """An indel-reference table (ADR 0079 §6), opened by completion's own provenance check."""
+    opened = _open_indel_reference(str(table))
+    source = Source(label, "panel_table", meta={"path": str(table), "sha256": opened.sha256})
+    outcomes: Counter[str] = Counter()
+    for contig in opened.tabix.contigs:
+        for line in opened.tabix.fetch(contig):
+            chromosome, pos, allele1, allele2, reference, outcome = line.split("\t")
             source.n_variants += 1
-            first, second = row["allele1"], row["allele2"]
-            settled = row["outcome"].startswith("settled")
-            if settled:
-                if row["reference"] not in (first, second):
-                    raise SystemExit(
-                        f"{table}: reference {row['reference']!r} is neither allele of {row}"
-                    )
-                second = first if row["reference"] == second else second
-                first = row["reference"]
-            origin = "settled" if settled else "unsettled"
-            source.indels.append(
-                Indel(row["chromosome"], int(row["position"]), first, second, origin)
-            )
-            source.meta.setdefault("outcomes", Counter())[row["outcome"]] += 1
+            outcomes[outcome] += 1
+            key = indel_key(chromosome, pos, allele1, allele2)
+            if key is None:
+                raise SystemExit(f"{table}: {line!r} names no indel key")
+            chrom, position, first, second = key
+            alid = canonical_panel_alid(f"{chrom}:{position}:{first}:{second}", reference)
+            if alid is None:
+                source.indels.append(Indel(chrom, position, first, second, "unsettled"))
+            else:
+                _chrom, _pos, a1, a2 = alid.split(":")
+                source.indels.append(Indel(chrom, position, a1, a2, "settled"))
+    source.meta["outcomes"] = dict(sorted(outcomes.items()))
     return source
 
 
 def read_lift_source(label: str, path: Path) -> Source:
-    """A GRCh37 variant index's indels, lifted by the engine's own `lifted_rows`.
-
-    The index is Pan-UKB's (`locus` `chr:pos`, `alleles` a JSON pair, reference
-    first, as Hail writes it). Each indel is projected as a build projects it
-    (ADR 0079 §3): the chain places its first base, and on a reverse-strand block
-    its alleles are complemented. Origin `lift_plus` or `lift_minus` is the block's
-    strand, so the genome's reading of each says whether the projection still
-    spells GRCh38's reference first.
-    """
-    from opengwasdb.build.liftover import lifted_rows
-
+    """A GRCh37 Hail export's indels, projected by the engine's own `lifted_rows`."""
     source = Source(label, "lift", meta={"path": str(path), "sha256": sha256(path)})
     keys: list[tuple[str, int, str, str]] = []
-    with gzip.open(path, "rt") as handle:
-        header = handle.readline().rstrip("\n").split("\t")
-        locus, alleles = header.index("locus"), header.index("alleles")
-        for line in handle:
-            cells = line.rstrip("\n").split("\t")
-            source.n_variants += 1
-            ref, alt = json.loads(cells[alleles])
-            if len(ref) != len(alt):
-                chrom, pos = cells[locus].split(":")
-                keys.append((chrom, int(pos), ref, alt))
-    rows, attempts, failures = lifted_rows(keys, chain_file=None)
-    source.meta |= {"chain": "pyliftover built-in hg19->hg38", "lift_attempts": attempts}
-    source.meta["lift_failures"] = failures
-    source.meta["lift_off_primary"] = 0
+    for _chrom, rows in variant_chromosomes(path):
+        source.n_variants += len(rows)
+        keys += [(r.chrom, r.position, r.ref, r.alt) for r in rows if len(r.ref) != len(r.alt)]
+    lifted, attempts, failures = lifted_rows(keys, chain_file=None)
+    off_primary = 0
     for key in keys:
-        row = rows.get(key)
+        row = lifted.get(key)
         if row is None:
             continue
         if row.chromosome not in PRIMARY.values():
-            source.meta["lift_off_primary"] += 1
+            off_primary += 1
             continue
-        origin = "lift_plus" if row.strand == "+" else "lift_minus"
+        cls = "lift_plus" if row.strand == "+" else "lift_minus"
         source.indels.append(
-            Indel(row.chromosome, row.position, row.effect_allele, row.other_allele, origin, True)
+            Indel(row.chromosome, row.position, row.effect_allele, row.other_allele, cls)
         )
+    projected = Counter(_alid(i, False) for i in source.indels)
+    source.meta |= {
+        "chain": "pyliftover built-in hg19->hg38",
+        "lift_attempts": attempts,
+        "lift_failures": failures,
+        "lift_off_primary": off_primary,
+        "projection_collisions": sum(n - 1 for n in projected.values() if n > 1),
+    }
     return source
 
 
-# --- the genome's view of each indel ------------------------------------------
+def read_dropped(label: str, admission: Path) -> Source:
+    """The distinct keys an Admission Record logged as indels dropped for no declared
+    reference. A key's allele order is the source's, so it is kept sorted."""
+    source = Source(label, "dropped", meta={"path": str(admission)})
+    seen: dict[tuple[str, int, str, str], str] = {}
+    reasons: Counter[str] = Counter()
+    for part in sorted((admission / "dropped").glob("*.tsv.gz")):
+        with gzip.open(part, "rt") as handle:
+            next(handle)
+            for line in handle:
+                key_text, reason = line.rstrip("\n").split("\t")
+                if reason not in UNDECLARED_REASONS:
+                    continue
+                reasons[reason] += 1
+                chrom, pos, first, second = key_text.split(":")
+                key = (chrom, int(pos), *sorted_alid_alleles(first, second))
+                seen.setdefault(key, reason)
+    source.meta["dropped_rows_by_reason"] = dict(sorted(reasons.items()))
+    source.indels = [Indel(c, p, a, b, reason) for (c, p, a, b), reason in seen.items()]
+    source.n_variants = len(source.indels)
+    source.sorted_spelling = True
+    return source
 
 
-def fits(fasta: pysam.FastaFile, indel: Indel, allele: str) -> bool:
-    return fasta.fetch(indel.chrom, indel.pos - 1, indel.pos - 1 + len(allele)) == allele
+# --- the genome's view -----------------------------------------------------------
 
 
-def genome_reading(fasta: pysam.FastaFile, indel: Indel) -> str:
-    """Which spellings the genome allows: A1 as the reference, A2 as it, both, or neither."""
-    first, second = fits(fasta, indel, indel.a1), fits(fasta, indel, indel.a2)
-    return {(True, False): "a1_only", (False, True): "a2_only", (True, True): "both"}.get(
+def _alid(indel: Indel, sorted_spelling: bool) -> str:
+    if sorted_spelling:
+        return _unordered(indel.chrom, indel.pos, indel.a1, indel.a2)
+    return canonical_alid(indel.chrom, indel.pos, indel.a1, indel.a2)
+
+
+def _unordered(chrom: str, pos: int, ref: str, alt: str) -> str:
+    first, second = sorted_alid_alleles(ref, alt)
+    return f"{chrom}:{pos}:{first}:{second}"
+
+
+def fits(fasta: pysam.FastaFile, chrom: str, pos: int, allele: str) -> bool:
+    return fasta.fetch(chrom, pos - 1, pos - 1 + len(allele)) == allele
+
+
+def shape(a1: str, a2: str) -> str:
+    longer, shorter = (a1, a2) if len(a1) > len(a2) else (a2, a1)
+    if not longer.startswith(shorter):
+        return "unanchored"
+    return "deletion" if longer == a1 else "insertion"
+
+
+def reading(fasta: pysam.FastaFile, indel: Indel) -> str:
+    """Which spellings GRCh38 allows: A1 as the reference, A2, both, or neither."""
+    if indel.chrom not in fasta.references:
+        return "off_primary"
+    first = fits(fasta, indel.chrom, indel.pos, indel.a1)
+    second = fits(fasta, indel.chrom, indel.pos, indel.a2)
+    return {(True, False): "a1", (False, True): "a2", (True, True): "both"}.get(
         (first, second), "neither"
     )
 
 
-def right_roll(fasta: pysam.FastaFile, chrom: str, pos: int, ref: str, alt: str) -> int:
-    """How many bases a left-aligned indel can move right: SPDI/VRS widen it by this much."""
-    shorter, longer = sorted((ref, alt), key=len)
-    if not longer.startswith(shorter):
-        return -1
-    moved = longer[len(shorter) :]
-    start = pos - 1 + len(ref)  # 0-based first genome base after the reference allele
-    window = fasta.fetch(chrom, start, start + ROLL_CAP)
-    shift = 0
-    while shift < len(window) and window[shift] == moved[shift % len(moved)]:
-        shift += 1
-    return shift
+def core(pos: int, ref: str, alt: str) -> tuple[int, str, str]:
+    """Measurement-only (no owner in opengwasdb/): the 0-based start and the deleted
+    and inserted bases, every shared base stripped, suffix first."""
+    while ref and alt and ref[-1] == alt[-1]:
+        ref, alt = ref[:-1], alt[:-1]
+    while ref and alt and ref[0] == alt[0]:
+        ref, alt, pos = ref[1:], alt[1:], pos + 1
+    return pos - 1, ref, alt
 
 
-# --- bcftools norm --------------------------------------------------------------
+@dataclass(frozen=True)
+class Justified:
+    vcf: tuple[int, str, str]  # VCF's left-shifted, anchored form
+    left: int
+    right: int
+    capped: bool
 
 
-NORM_SUMMARY = re.compile(r"Lines\s+(\S+):\s+(\S+)")
+def rolls(fasta: pysam.FastaFile, chrom: str, start: int, moved: str, deletion: bool) -> Justified:
+    """Measurement-only (no owner in opengwasdb/): how far a simple indel's moved
+    bases shift left and right along GRCh38, and its VCF left-shifted form."""
+    left_window = fasta.fetch(chrom, max(0, start - ROLL_CAP), start)
+    cur, left = moved, 0
+    while left < len(left_window) and left_window[-1 - left] == cur[-1]:
+        cur, left = cur[-1] + cur[:-1], left + 1
+    end = start + (len(moved) if deletion else 0)
+    right_window = fasta.fetch(chrom, end, end + ROLL_CAP)
+    rcur, right = moved, 0
+    while right < len(right_window) and right_window[right] == rcur[0]:
+        rcur, right = rcur[1:] + rcur[0], right + 1
+    s_left = start - left
+    anchor = fasta.fetch(chrom, s_left - 1, s_left)
+    ref, alt = (anchor + cur, anchor) if deletion else (anchor, anchor + cur)
+    return Justified((s_left, ref, alt), left, right, left >= ROLL_CAP or right >= ROLL_CAP)
+
+
+def justify(fasta: pysam.FastaFile, chrom: str, pos: int, ref: str, alt: str) -> Justified | None:
+    """None for an unanchored delins: both alleles keep bases once trimmed, and neither
+    VCF nor VRS shifts it."""
+    start, deleted, inserted = core(pos, ref, alt)
+    if deleted and inserted:
+        return None
+    return rolls(fasta, chrom, start, deleted or inserted, bool(deleted))
+
+
+def _bin(width: int) -> str:
+    for edge in (0, 1, 2, 5, 10, 20, 50, 100, 500, 1999):
+        if width <= edge:
+            return f"<={edge}"
+    return ">1999"
+
+
+# --- bcftools norm ---------------------------------------------------------------
 
 
 def bcftools_norm(
-    indels: list[Indel], fasta: Path, work: Path, label: str
+    rows: list[tuple[str, int, str, str]], fasta: Path, work: Path, tag: str
 ) -> tuple[list[tuple[int, str, str]], dict[str, Any]]:
-    """Each indel's normalised (pos, ref, alt), in input order, and bcftools' own account."""
-    vcf_in, vcf_out, log = (
-        work / f"{label}.{suffix}" for suffix in ("in.vcf", "norm.vcf", "norm.log")
-    )
+    """Each (chrom, pos, REF, ALT)'s normalised (pos, ref, alt), in order. Every REF
+    must fit GRCh38: `-c e` aborts on one that does not."""
+    vcf_in, vcf_out, log = (work / f"{tag}.{s}" for s in ("in.vcf", "norm.vcf", "norm.log"))
     contigs = [line.split("\t") for line in Path(str(fasta) + ".fai").read_text().splitlines()]
     with vcf_in.open("w") as out:
         out.write("##fileformat=VCFv4.2\n")
         out.writelines(f"##contig=<ID={name},length={length}>\n" for name, length, *_ in contigs)
         out.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
-        out.writelines(
-            f"{i.chrom}\t{i.pos}\t{n}\t{i.a1}\t{i.a2}\t.\t.\t.\n" for n, i in enumerate(indels)
-        )
+        out.writelines(f"{c}\t{p}\t{n}\t{r}\t{a}\t.\t.\t.\n" for n, (c, p, r, a) in enumerate(rows))
+    command = ["bcftools", "norm", "-f", str(fasta), "-m-any", "-c", "e"]
     with log.open("w") as err:
-        subprocess.run(
-            [
-                "bcftools",
-                "norm",
-                "-f",
-                str(fasta),
-                "-m-any",
-                "-c",
-                "w",
-                "-Ov",
-                "-o",
-                str(vcf_out),
-                str(vcf_in),
-            ],
-            stderr=err,
-            check=True,
-        )
-    normalised: list[tuple[int, str, str] | None] = [None] * len(indels)
+        subprocess.run([*command, "-Ov", "-o", str(vcf_out), str(vcf_in)], stderr=err, check=True)
+    normalised: list[tuple[int, str, str] | None] = [None] * len(rows)
     with vcf_out.open() as handle:
         for line in handle:
             if line.startswith("#"):
                 continue
             _chrom, pos, ident, ref, alt = line.split("\t", 5)[:5]
             if normalised[int(ident)] is not None or "," in alt:
-                raise SystemExit(f"{label}: bcftools wrote record {ident} twice or multi-allelic")
+                raise SystemExit(f"{tag}: bcftools wrote record {ident} twice or multi-allelic")
             normalised[int(ident)] = (int(pos), ref, alt)
-    missing = [n for n, value in enumerate(normalised) if value is None]
-    if missing:
-        raise SystemExit(
-            f"{label}: bcftools dropped {len(missing)} records, first {indels[missing[0]].alid}"
-        )
-    text = log.read_text()
-    summary = NORM_SUMMARY.search(text)
+    if any(value is None for value in normalised):
+        raise SystemExit(f"{tag}: bcftools dropped records")
+    summary = NORM_SUMMARY.search(log.read_text())
     account = {
+        "command": " ".join(command),
         "summary": dict(
             zip(summary.group(1).split("/"), map(int, summary.group(2).split("/")), strict=True)
         )
         if summary
         else None,
-        "ref_mismatch_warnings": sum(
-            1
-            for line in text.splitlines()
-            if "mismatch" in line.lower() and "lines" not in line.lower()
-        ),
-        "log": str(log),
     }
     vcf_in.unlink()
     vcf_out.unlink()
     return [value for value in normalised if value is not None], account
 
 
-# --- per-source analysis --------------------------------------------------------
+# --- analysis --------------------------------------------------------------------
 
 
-def trim(pos: int, ref: str, alt: str) -> tuple[int, str, str]:
-    """Drop shared trailing bases, then shared leading ones down to one anchor base."""
-    while len(ref) > 1 and len(alt) > 1 and ref[-1] == alt[-1]:
-        ref, alt = ref[:-1], alt[:-1]
-    while len(ref) > 1 and len(alt) > 1 and ref[0] == alt[0]:
-        ref, alt, pos = ref[1:], alt[1:], pos + 1
-    return pos, ref, alt
+@dataclass
+class Tally:
+    counts: dict[str, Counter[str]] = field(default_factory=lambda: defaultdict(Counter))
+    examples: dict[str, list[Any]] = field(default_factory=lambda: defaultdict(list))
+    widths: Counter[str] = field(default_factory=Counter)
+
+    def example(self, key: str, value: Any) -> None:
+        if len(self.examples[key]) < EXAMPLES:
+            self.examples[key].append(value)
 
 
-def _change_class(indel: Indel, pos: int, ref: str, alt: str) -> str:
-    """How bcftools' answer differs: not at all, by trimming alone, by a shift alone, or both."""
-    if (pos, ref, alt) == (indel.pos, indel.a1, indel.a2):
-        return "unchanged"
-    if (pos, ref, alt) == trim(indel.pos, indel.a1, indel.a2):
-        return "trimmed"
-    if (len(ref), len(alt)) == (len(indel.a1), len(indel.a2)):
-        return "shifted"
-    return "trimmed_and_shifted"
+def readings(fasta: pysam.FastaFile, source: Source, tally: Tally) -> list[tuple[Indel, str]]:
+    """Each indel with its reading. A declared reference GRCh38 does not carry, or an
+    indel neither reading fits, is a REF mismatch: counted, listed and excluded."""
+    eligible = []
+    for indel in source.indels:
+        seen = reading(fasta, indel)
+        declared = not source.sorted_spelling and indel.cls != "unsettled"
+        tally.counts[indel.cls]["indels"] += 1
+        tally.counts[indel.cls][f"reading_{shape(indel.a1, indel.a2)}_{seen}"] += 1
+        if seen in ("neither", "off_primary") or (seen == "a2" and declared):
+            tally.counts[indel.cls]["ref_mismatch_excluded"] += 1
+            tally.example(f"{indel.cls}_ref_mismatch", _alid(indel, not declared))
+            continue
+        eligible.append((indel, seen))
+    return eligible
 
 
-def _shape(indel: Indel) -> str:
-    longer, shorter = (
-        (indel.a1, indel.a2) if len(indel.a1) > len(indel.a2) else (indel.a2, indel.a1)
-    )
-    if not longer.startswith(shorter):
-        return "complex"
-    return "deletion" if longer == indel.a1 else "insertion"
+def compare_forms(
+    tally: Tally, cls: str, old: str, new: str, mine: str | None, just: Justified | None
+) -> None:
+    """VCF's left shift (bcftools, checked against `rolls`) beside full justification,
+    on one row."""
+    counts = tally.counts[cls]
+    respelt = new != old
+    counts["normalised"] += 1
+    counts["vcf_respelt"] += respelt
+    if just is None:
+        counts["unanchored_delins"] += 1
+        counts["unanchored_delins_vcf_respelt"] += respelt
+        counts["full_respelt"] += respelt
+        tally.example(f"{cls}_unanchored_delins", f"{old} -> {new}")
+        return
+    counts["vcf_agrees_with_rolls" if mine == new else "vcf_differs_from_rolls"] += 1
+    if mine != new:
+        tally.example(f"{cls}_vcf_differs_from_rolls", f"{old}: bcftools {new}, rolls {mine}")
+    width = just.left + just.right
+    counts["full_widened"] += width > 0
+    counts["full_respelt"] += respelt or width > 0
+    counts["roll_capped"] += just.capped
+    tally.widths[_bin(width)] += 1
+    if respelt:
+        moved = "shifted" if new.split(":")[1] != old.split(":")[1] else "trimmed"
+        counts[f"vcf_{moved}"] += 1
+        tally.example(f"{cls}_vcf_{moved}", f"{old} -> {new}")
 
 
-def _example(store: dict[str, list[str]], key: str, value: str) -> None:
-    if len(store[key]) < EXAMPLES:
-        store[key].append(value)
+def merges(groups: dict[str, set[str]], classes: dict[str, str], tally: Tally) -> list[list[str]]:
+    """Distinct pre-normalisation ALIDs that collapse onto one normal form."""
+    mixed = []
+    for new, olds in sorted(groups.items()):
+        if len(olds) < 2:
+            continue
+        mix = "+".join(sorted({classes[o] for o in olds}))
+        tally.counts["merges"][f"groups_{mix}"] += 1
+        tally.counts["merges"][f"alids_{mix}"] += len(olds)
+        tally.counts["merges"]["groups"] += 1
+        tally.counts["merges"]["alids_collapsing"] += len(olds) - 1
+        tally.example(f"merge_{mix}", f"{' + '.join(sorted(olds))} -> {new}")
+        if "observed" in mix and ("completion_added" in mix or "no_source" in mix):
+            mixed.append(sorted(olds))
+    return mixed
 
 
-def analyse(source: Source, fasta_path: Path, work: Path) -> dict[str, Any]:
-    started = time.monotonic()
+def analyse_reference_first(source: Source, fasta_path: Path, work: Path) -> dict[str, Any]:
     fasta = pysam.FastaFile(str(fasta_path))
-    primary = set(fasta.references)
-    off_primary = Counter(i.origin for i in source.indels if i.chrom not in primary)
-    source.indels = [i for i in source.indels if i.chrom in primary]
-    normalised, account = bcftools_norm(source.indels, fasta_path, work, source.label)
-    counts: dict[str, Counter[str]] = defaultdict(Counter)
-    examples: dict[str, list[str]] = defaultdict(list)
-    groups: dict[str, list[Indel]] = defaultdict(list)
-    rolls: dict[str, Counter[str]] = defaultdict(Counter)
-    new_keys: dict[str, set[str]] = defaultdict(set)
-    old_keys: dict[str, set[str]] = defaultdict(set)
-    renamed: dict[str, str] = {}
-    for indel, (pos, ref, alt) in zip(source.indels, normalised, strict=True):
-        origin = indel.origin
-        reading = genome_reading(fasta, indel)
-        change = _change_class(indel, pos, ref, alt)
-        shape = _shape(indel)
-        new = f"{indel.chrom}:{pos}:{ref}:{alt}"
-        counts[origin]["indels"] += 1
-        counts[origin][f"shape_{shape}"] += 1
-        counts[origin][f"genome_{reading}"] += 1
-        counts[origin][f"genome_{shape}_{reading}"] += 1
-        counts[origin][f"change_{change}"] += 1
-        counts[origin][f"change_{shape}_{change}"] += 1
-        if indel.lifted:
-            counts[origin]["lifted"] += 1
-            counts[origin][f"lifted_genome_{reading}"] += 1
-            counts[origin][f"lifted_change_{change}"] += 1
-        if (shape, reading) not in (("insertion", "a1_only"), ("deletion", "both")):
-            _example(examples, f"{origin}_genome_{shape}_{reading}", indel.alid)
-        if change != "unchanged":
-            _example(examples, f"{origin}_{change}", f"{indel.alid} -> {new}")
-        if reading in ("a1_only", "both"):
-            rolls[origin][
-                f"{shape} {_roll_bin(right_roll(fasta, indel.chrom, pos, ref, alt))}"
-            ] += 1
-        groups[new].append(indel)
-        old_key, new_key = (
-            join_key(indel.chrom, indel.pos, indel.a1, indel.a2),
-            join_key(indel.chrom, pos, ref, alt),
-        )
-        old_keys[origin].add(old_key)
-        new_keys[origin].add(new_key)
-        if old_key != new_key:
-            renamed[old_key] = new_key
-    merges = _merges(groups, examples)
+    tally = Tally()
+    eligible = [i for i, _seen in readings(fasta, source, tally) if i.cls != "unsettled"]
+    rows = [(i.chrom, i.pos, i.a1, i.a2) for i in eligible]
+    normal, account = bcftools_norm(rows, fasta_path, work, source.label)
+    groups: dict[str, set[str]] = defaultdict(set)
+    classes: dict[str, str] = {}
+    olds: set[str] = set()
+    changed: dict[str, str] = {}
+    for indel, (pos, ref, alt) in zip(eligible, normal, strict=True):
+        old = canonical_alid(indel.chrom, indel.pos, indel.a1, indel.a2)
+        new = canonical_alid(indel.chrom, pos, ref, alt)
+        just = justify(fasta, indel.chrom, indel.pos, indel.a1, indel.a2)
+        mine = None if just is None else canonical_alid(indel.chrom, *just.vcf)
+        compare_forms(tally, indel.cls, old, new, mine, just)
+        groups[new].add(old)
+        classes[old] = indel.cls
+        if indel.cls in JOINED_CLASSES:
+            olds.add(old)
+            if new != old:
+                changed[old] = new
+    mixed = merges(groups, classes, tally)
+    return _result(source, tally, account, mixed, (olds, changed) if olds else None)
+
+
+def analyse_sorted(source: Source, fasta_path: Path, work: Path) -> dict[str, Any]:
+    """A Store that sorts its indels: each normalised under a reading GRCh38 allows, and
+    under both where both fit, the two answers compared as unordered pairs."""
+    fasta = pysam.FastaFile(str(fasta_path))
+    tally = Tally()
+    eligible = readings(fasta, source, tally)
+    first = [_oriented(i, seen, prefer_long=True) for i, seen in eligible]
+    both = [n for n, (_i, seen) in enumerate(eligible) if seen == "both"]
+    second = [_oriented(eligible[n][0], "both", prefer_long=False) for n in both]
+    normal, account = bcftools_norm(first, fasta_path, work, source.label)
+    other, _ = bcftools_norm(second, fasta_path, work, f"{source.label}.other")
+    disagree = sum(
+        _unordered(first[n][0], *normal[n]) != _unordered(second[k][0], *other[k])
+        for k, n in enumerate(both)
+    )
+    tally.counts["orientation"] |= {"both_fit_rows": len(both), "readings_disagree": disagree}
+    groups: dict[str, set[str]] = defaultdict(set)
+    classes: dict[str, str] = {}
+    for (indel, _seen), row, (pos, ref, alt) in zip(eligible, first, normal, strict=True):
+        old, new = _alid(indel, True), _unordered(indel.chrom, pos, ref, alt)
+        just = justify(fasta, *row)
+        mine = None if just is None else _unordered(indel.chrom, *just.vcf)
+        compare_forms(tally, indel.cls, old, new, mine, just)
+        groups[new].add(old)
+        classes[old] = indel.cls
+    mixed = merges(groups, classes, tally)
+    return _result(source, tally, account, mixed, None)
+
+
+def _oriented(indel: Indel, seen: str, *, prefer_long: bool) -> tuple[str, int, str, str]:
+    """The indel with a reference GRCh38 carries: the one that fits, or where both do,
+    the longer (a deletion) or the shorter (an insertion)."""
+    longer, shorter = sorted((indel.a1, indel.a2), key=len, reverse=True)
+    if seen == "both":
+        ref = longer if prefer_long else shorter
+    else:
+        ref = indel.a1 if seen == "a1" else indel.a2
+    alt = indel.a2 if ref == indel.a1 else indel.a1
+    return indel.chrom, indel.pos, ref, alt
+
+
+def analyse_dropped(source: Source, fasta_path: Path, _work: Path) -> dict[str, Any]:
+    """Question 4 on the rows actually dropped: which readings GRCh38 allows each key."""
+    fasta = pysam.FastaFile(str(fasta_path))
+    tally = Tally()
+    for indel in source.indels:
+        seen = reading(fasta, indel)
+        verdict = "genome_orients" if seen in ("a1", "a2") else f"genome_{seen}"
+        if verdict == "genome_orients":
+            verdict += "_" + shape(*_oriented(indel, seen, prefer_long=True)[2:])
+        for cls in (indel.cls, "all"):
+            tally.counts[cls]["keys"] += 1
+            tally.counts[cls][verdict] += 1
+        tally.example(f"{indel.cls}_{verdict}", _alid(indel, True))
+    return _result(source, tally, None, [], None)
+
+
+def doubled_cells(source: Source, mixed: list[list[str]]) -> dict[str, Any]:
+    """Analyses with an observed cell on one spelling and an imputed cell on another,
+    read through the Store Reader."""
+    if not mixed or source.path is None:
+        return {"groups": 0}
+    from opengwasdb.store.open import open_store
+
+    query = open_store(source.path).query()
+    total = 0
+    per_group: list[dict[str, Any]] = []
+    for olds in mixed:
+        status: dict[int, set[str]] = defaultdict(set)
+        rows = []
+        for alid in olds:
+            cells = query.phewas(alid)
+            rows.append(int(cells["variant_index"][0]) if len(cells["variant_index"]) else None)
+            for analysis, cell in zip(
+                cells["analysis_index"].tolist(), cells["association_status"].tolist(), strict=True
+            ):
+                status[analysis].add(cell)
+        both = sum({"observed", "imputed"} <= kinds for kinds in status.values())
+        total += both
+        if len(per_group) < EXAMPLES:
+            per_group.append({"alids": olds, "rows": rows, "analyses_observed_and_imputed": both})
+    return {"groups": len(mixed), "analyses_observed_and_imputed": total, "examples": per_group}
+
+
+def _result(
+    source: Source,
+    tally: Tally,
+    account: dict[str, Any] | None,
+    mixed: list[list[str]],
+    joinable: tuple[set[str], dict[str, str]] | None,
+) -> dict[str, Any]:
     return {
         "label": source.label,
         "kind": source.kind,
-        "meta": _plain(source.meta),
+        "indel_spelling": "sorted" if source.sorted_spelling else "reference_first",
+        "meta": source.meta,
         "n_variants": source.n_variants,
-        "n_indels_off_primary": dict(off_primary),
-        "n_trimmable_substitutions": source.n_trimmable_substitutions,
-        "trimmable_substitution_examples": source.trimmable_substitution_examples,
-        "by_origin": {origin: dict(sorted(c.items())) for origin, c in sorted(counts.items())},
-        "right_roll": {origin: dict(c) for origin, c in sorted(rolls.items())},
-        "merges": merges,
-        "examples": dict(sorted(examples.items())),
+        "counts": {k: dict(sorted(c.items())) for k, c in sorted(tally.counts.items())},
+        "full_justification_widening": dict(tally.widths),
+        "examples": dict(sorted(tally.examples.items())),
         "bcftools": account,
-        "seconds": round(time.monotonic() - started, 1),
-        "_sets": {origin: (old_keys[origin], new_keys[origin]) for origin in old_keys},
-        "_renamed": renamed,
+        "completion_second_row": doubled_cells(source, mixed),
+        "_joinable": joinable,
     }
 
 
-def _roll_bin(shift: int) -> str:
-    if shift < 0:
-        return "complex"
-    if shift >= ROLL_CAP:
-        return f">={ROLL_CAP}"
-    for edge in (0, 1, 2, 5, 10, 20, 50, 100, 500):
-        if shift <= edge:
-            return f"<={edge}"
-    return f"<{ROLL_CAP}"
+def run_one(
+    kind: str, label: str, path: Path, extra: Path | None, fasta: Path, work: Path
+) -> dict[str, Any]:
+    started = time.monotonic()
+    readers: dict[str, Callable[[], Source]] = {
+        "store": lambda: read_store(label, path, extra),
+        "panel_table": lambda: read_panel_table(label, path),
+        "lift": lambda: read_lift_source(label, path),
+        "dropped": lambda: read_dropped(label, path),
+    }
+    source = readers[kind]()
+    print(f"{label}: {source.n_variants:,} rows, {len(source.indels):,} indels", flush=True)
+    if kind == "dropped":
+        result = analyse_dropped(source, fasta, work)
+    elif source.sorted_spelling:
+        result = analyse_sorted(source, fasta, work)
+    else:
+        result = analyse_reference_first(source, fasta, work)
+    result["seconds"] = round(time.monotonic() - started, 1)
+    return result
 
 
-def _merges(groups: dict[str, list[Indel]], examples: dict[str, list[str]]) -> dict[str, Any]:
-    """ALIDs that normalise onto one: groups, the rows they hold, and which origins meet."""
-    merged = Counter[str]()
-    for new, members in groups.items():
-        if len(members) < 2:
-            continue
-        mix = "+".join(sorted({m.origin for m in members}))
-        merged[f"groups_{mix}"] += 1
-        merged[f"alids_{mix}"] += len(members)
-        merged["groups"] += 1
-        merged["alids"] += len(members)
-        merged["alids_lost"] += len(members) - 1
-        _example(examples, f"merge_{mix}", " + ".join(m.alid for m in members) + f" -> {new}")
-    return dict(sorted(merged.items()))
-
-
-def _plain(value: Any) -> Any:
-    if isinstance(value, Counter):
-        return dict(sorted(value.items()))
-    if isinstance(value, dict):
-        return {key: _plain(item) for key, item in value.items()}
-    return value
-
-
-def run_one(kind: str, label: str, path: Path, fasta: Path, work: Path) -> dict[str, Any]:
-    readers = {"store": read_store, "panel_table": read_panel_table, "lift": read_lift_source}
-    source = readers[kind](label, path)
-    print(f"{label}: {source.n_variants:,} variants, {len(source.indels):,} indels", flush=True)
-    return analyse(source, fasta, work)
-
-
-# --- across sources -------------------------------------------------------------
-
-
-JOINED_ORIGINS = {
-    "store": ("observed",),
-    "panel_table": ("settled",),
-    "lift": ("lift_plus", "lift_minus"),
-}
-
-
-def join_key(chrom: str, pos: int, first: str, second: str) -> str:
-    """An indel's site and alleles, sorted: blind to which allele is the reference.
-
-    Seven published Stores still sort their indels (converted from 0.2.0), so an
-    ALID-level join would count that known deviation, not normalisation. Sorted,
-    an insertion and the deletion of one sequence share a key in every source
-    alike, so the difference before and after is normalisation's alone.
-    """
-    a, b = sorted((first, second))
-    return f"{chrom}:{pos}:{a}:{b}"
-
-
-def _joined(result: dict[str, Any]) -> tuple[set[str], set[str]]:
-    old: set[str] = set()
-    new: set[str] = set()
-    for origin in JOINED_ORIGINS[result["kind"]]:
-        before, after = result["_sets"].get(origin, (set(), set()))
-        old |= before
-        new |= after
-    return old, new
+# --- across sources --------------------------------------------------------------
 
 
 def cross_joins(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Per pair of sources, the indels both hold, as variants, before and after normalisation.
+    """Per pair of reference-first sources, the indel variants both hold, before and after.
 
-    Before counts each variant once however many spellings of it the two share
-    (each shared key mapped to its normal form), so a merge never reads as a lost join.
+    Joined-before counts each shared variant once, by its normal form, so a merge never
+    reads as a lost join. Normalisation is a function of the ALID and the genome, so a
+    shared ALID has one normal form in both sources; a disagreement is refused.
     """
-    renamed: dict[str, str] = {}
-    for result in results:
-        renamed |= result["_renamed"]
-    sets = {r["label"]: _joined(r) for r in results}
+    joinable = {r["label"]: r["_joinable"] for r in results if r["_joinable"]}
+    news = {
+        label: (olds - changed.keys()) | set(changed.values())
+        for label, (olds, changed) in joinable.items()
+    }
+    inverse = {label: _inverse(changed) for label, (_olds, changed) in joinable.items()}
     rows = []
-    for left, right in combinations(sorted(sets), 2):
-        before = len({renamed.get(key, key) for key in sets[left][0] & sets[right][0]})
-        after = len(sets[left][1] & sets[right][1])
+    for left, right in combinations(sorted(joinable), 2):
+        (lolds, lmap), (rolds, rmap) = joinable[left], joinable[right]
+        before: set[str] = set()
+        for alid in lolds & rolds:
+            normal = lmap.get(alid, alid)
+            if normal != rmap.get(alid, alid):
+                raise SystemExit(f"{alid} normalises differently in {left} and {right}")
+            before.add(normal)
+        after = news[left] & news[right]
+        if not before <= after:
+            raise SystemExit(f"{left} and {right}: a join was lost")
+        gained = sorted(after - before)
         rows.append(
             {
                 "pair": [left, right],
-                "joined_before": before,
-                "joined_after": after,
-                "gained": after - before,
+                "joined_before": len(before),
+                "joined_after": len(after),
+                "gained": len(gained),
+                "gained_examples": [
+                    {
+                        "normal": alid,
+                        left: _spellings(alid, lolds, inverse[left]),
+                        right: _spellings(alid, rolds, inverse[right]),
+                    }
+                    for alid in gained[:3]
+                ],
             }
         )
     return rows
 
 
+def _inverse(changed: dict[str, str]) -> dict[str, list[str]]:
+    inverse: dict[str, list[str]] = defaultdict(list)
+    for old, new in changed.items():
+        inverse[new].append(old)
+    return inverse
+
+
+def _spellings(alid: str, olds: set[str], inverse: dict[str, list[str]]) -> list[str]:
+    return sorted(inverse.get(alid, []) + ([alid] if alid in olds else []))
+
+
+def _jobs(args: argparse.Namespace) -> list[tuple[str, str, Path, Path | None]]:
+    predecessors = dict(labelled_stores(args.observed_predecessor))
+    jobs: list[tuple[str, str, Path, Path | None]] = [
+        ("store", label, path, predecessors.get(label))
+        for label, path in labelled_stores(args.store)
+    ]
+    for kind, entries in (
+        ("panel_table", args.panel_table),
+        ("lift", args.lift_source),
+        ("dropped", args.dropped_indels),
+    ):
+        jobs += [(kind, label, path, None) for label, path in labelled_stores(entries)]
+    return jobs
+
+
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--source-fasta", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
-    parser.add_argument("--store", action="append", default=[], metavar="LABEL=PATH")
-    parser.add_argument("--panel-table", action="append", default=[], metavar="LABEL=PATH")
-    parser.add_argument("--lift-source", action="append", default=[], metavar="LABEL=PATH")
-    parser.add_argument("--workers", type=int, default=8)
+    for option in (
+        "--store",
+        "--observed-predecessor",
+        "--panel-table",
+        "--lift-source",
+        "--dropped-indels",
+    ):
+        parser.add_argument(option, action="append", default=[], metavar="LABEL=PATH")
+    parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args(argv)
+    if not 1 <= args.workers <= MAX_WORKERS:
+        raise SystemExit(f"--workers must be 1 to {MAX_WORKERS}: the process cap is 16")
     header = artifact_header("benchmarks/measure_indel_normalisation.py", sys.argv)
     args.work.mkdir(parents=True, exist_ok=True)
     bcftools = subprocess.run(
@@ -641,24 +840,22 @@ def main(argv: list[str] | None = None) -> None:
     ).stdout.splitlines()[:2]
     reference = prepare_reference(args.source_fasta, args.work)
     fasta = Path(reference["derived"])
-    jobs = [("store", *entry) for entry in labelled_stores(args.store)]
-    jobs += [("panel_table", *entry) for entry in labelled_stores(args.panel_table)]
-    jobs += [("lift", *entry) for entry in labelled_stores(args.lift_source)]
-    with LoadSampler() as load, ProcessPoolExecutor(max_workers=min(args.workers, 16)) as pool:
+    with LoadSampler() as load, ProcessPoolExecutor(max_workers=args.workers) as pool:
         futures = [
-            pool.submit(run_one, kind, label, path, fasta, args.work) for kind, label, path in jobs
+            pool.submit(run_one, kind, label, path, extra, fasta, args.work)
+            for kind, label, path, extra in _jobs(args)
         ]
         results = [future.result() for future in futures]
     joins = cross_joins(results)
     for result in results:
-        del result["_sets"], result["_renamed"]
+        del result["_joinable"]
     write_artifact(
         args.output,
         {
             **header,
             "bcftools": bcftools,
-            "command": "bcftools norm -f <derived> -m-any -c w",
             "reference": reference,
+            "workers": args.workers,
             "load": load.samples,
             "sources": results,
             "cross_joins": joins,
