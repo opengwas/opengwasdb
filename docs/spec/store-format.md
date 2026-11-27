@@ -309,10 +309,13 @@ where:
   spelling `a`/`g` and one spelling `A`/`G` name one variant, on every build
   path and in extraction (issue #360);
 - alleles are **not** trimmed or left-aligned (issue #479): an indel's ALID
-  spells its alleles at the position its source gives. The same indel spelt
-  at another position in a repeat, or with extra shared bases (`CA`/`CAA`
-  for `C`/`CA`), is another ALID, in one Store and across Stores, and nothing
-  reports it. This section said otherwise until #479; no format has done so;
+  spells its alleles as its source gives them, at the source's position, or,
+  for a lifted source, at the position and on the strand the lift projects
+  them to (ADR 0079 §3, below), and nothing else moves them. The same indel
+  spelt at another position in a repeat, or with extra shared bases
+  (`CA`/`CAA` for `C`/`CA`), is another ALID, in one Store and across Stores,
+  and nothing reports it. This section said otherwise until #479; no format
+  has trimmed or left-aligned;
 - where the two alleles are one length — an SNV, or a substitution of several
   bases — `A1` is alphabetically first and `A2` the other allele;
 - where their lengths differ — an indel — `A1` is the **reference allele** and
