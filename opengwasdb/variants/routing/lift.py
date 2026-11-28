@@ -265,6 +265,7 @@ def _lift_hg19(
     # The collision rule holds the lifted group to itself: a GRCh38 source's variant
     # is no lifted locus, and a lifted site onto it is one variant seen from two builds.
     placement.collisions.update(_drop_collisions(alid, reoriented))
+    require_one_locus_per_alid(alid, where="place_sites")
     placement.alid.update(alid)
     placement.reoriented.update(reoriented)
     log.info("Liftover complete: %d variants mapped", len(lifted))
@@ -324,8 +325,9 @@ def require_one_locus_per_alid(lookup: Mapping[SourceKey, str], *, where: str) -
     The guard a caller that places sites itself calls: a map that reached a write
     with a colliding ALID would store one source's statistics under another's
     identity and rsid, and nothing downstream could tell. ``where`` names the
-    caller in the refusal. `place_sites` drops collisions by the same scan, so the
-    map it returns passes by construction."""
+    caller in the refusal. `place_sites` drops collisions by the same scan and then
+    holds its lifted group to this guard, so a placement that still put two loci on
+    one ALID is refused rather than returned."""
     collisions = find_lift_collisions(lookup)
     if collisions:
         alid, sites = next(iter(collisions.items()))
