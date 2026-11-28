@@ -29,10 +29,16 @@ from opengwasdb.admission.duplicates import record_duplicates
 from opengwasdb.build.eaf_orientation import (
     DEFAULT_SAMPLE_SITES,
     EafOrientationReport,
-    apply_orientation_evidence,
     sample_column_rows,
     site_hashes,
     verify_eaf_orientation,
+)
+from opengwasdb.build.effect_consistency import (
+    ConsistencySource,
+    EffectConsistencyReport,
+    apply_build_evidence,
+    declared_p_value_tests,
+    verify_effect_consistency,
 )
 from opengwasdb.build.liftover import BUILTIN_CHAIN_LABEL, LiftoverFailureError
 from opengwasdb.build.ordered_pool import fork_each, ordered_map
@@ -102,7 +108,7 @@ from opengwasdb.variants.routing import (
     route_variants,
 )
 from opengwasdb.variants.routing.keys import routing_key
-from opengwasdb.variants.routing.lift import lifted_off_primary
+from opengwasdb.variants.routing.lift import LiftDrops, lifted_off_primary
 
 log = logging.getLogger(__name__)
 
@@ -212,6 +218,7 @@ def build_dense_from_vcf_manifest(
     manifest_rows, rules = _manifest_and_rules(
         manifest_path, source_reader_capability, source_assembly, column_map
     )
+    consistency = _verify_effect_consistency(manifest_path, manifest_rows, rules, n_workers)
 
     out = Path(output_path)
     with OpenGWASDBStore.staging(out, overwrite=overwrite) as staged:
@@ -228,8 +235,8 @@ def build_dense_from_vcf_manifest(
         )
         # Phase 8: top-hit indexes, manifest and analyses.tsv metadata.
         _finalize_store(
-            staged, prepared, encoded, eaf_report, store_id, release_id, chain_file,
-            chunk_shape, dtype, allow_unverified_eaf, n_workers, coverage,
+            staged, prepared, encoded, (eaf_report, consistency), store_id, release_id,
+            chain_file, chunk_shape, dtype, allow_unverified_eaf, n_workers, coverage,
         )
         log.info(
             "Build complete: %d variants × %d analyses",
@@ -309,6 +316,9 @@ class _PreparedBuild:
     rules: Mapping[str, AnalysisRules] = field(default_factory=dict)
     #: The routing keys of the sites a lift placed off the primary assembly (#376).
     off_primary: frozenset[str] = frozenset()
+    #: The sites a lift collision dropped (#325): their keys count their rows, and
+    #: the Admission record names each.
+    lift_drops: LiftDrops = LiftDrops()
     #: The chain a single-pass build lifts its hg19 Analyses' unmatched rows by, to
     #: tell a lift's off-primary drops from `off_axis` ones; None for a two-pass
     #: build, whose union has lifted every site already (#376).
@@ -366,7 +376,6 @@ def _write_axis(
 
 
 def _routing_authority(
-    manifest_rows: Sequence[ManifestRow],
     chain_file: str | Path | None,
     liftover_failure_threshold: float,
     variant_reference: str | Path | None,
@@ -375,43 +384,26 @@ def _routing_authority(
     if variant_reference is None:
         return LiftedUnion(chain_file, liftover_failure_threshold)
     return FromReference(
-        _load_variant_reference(variant_reference, manifest_rows),
+        _load_variant_reference(variant_reference),
         chain_file,
         liftover_failure_threshold,
     )
 
 
-def _load_variant_reference(
-    variant_reference: str | Path, manifest_rows: Sequence[ManifestRow]
-) -> VariantReference:
-    """Read the reference and note when it cannot resolve the manifest's assembly.
+def _load_variant_reference(variant_reference: str | Path) -> VariantReference:
+    """Read the reference that is this build's axis.
 
     An identity reference (a plain ALID list or a store ``variants.tsv.gz``)
-    carries no source-key mapping, so it resolves only rows already on hg38.
-    The reference is the axis authority and no liftover runs in Pass 2, so a
-    manifest declaring hg19 against one keeps only coordinates that happen to
-    coincide; that is the documented off-reference behaviour, but it is worth
-    saying so rather than letting the shortfall pass unremarked.
+    carries no source-key mapping, so it routes only a GRCh38 row; with an hg19
+    source in the manifest the routing lifts every site as Pass 1 does and the
+    reference stays the axis (issue #260, `route_variants`).
     """
     reference = read_variant_reference(variant_reference)
     log.info(
-        "Single-pass build: variant axis loaded from %s (%d variants); "
-        "Pass 1 variant union and liftover bypassed",
+        "Single-pass build: variant axis loaded from %s (%d variants)",
         variant_reference,
         len(reference.alids),
     )
-    if not reference.explicit_source_keys:
-        non_hg38 = sorted(
-            {row.source_assembly for row in manifest_rows if row.source_assembly != "hg38"}
-        )
-        if non_hg38:
-            log.warning(
-                "Variant reference %s carries no source-key mapping and resolves only hg38 "
-                "coordinates, but the manifest declares %s; variants whose source coordinate "
-                "differs from the reference will be dropped",
-                variant_reference,
-                ", ".join(non_hg38),
-            )
     return reference
 
 
@@ -434,9 +426,7 @@ def _prepare_axis(
     it was written from, and the route table is built -- consuming the
     routing's site map before any worker forks (issue 043).
     """
-    authority = _routing_authority(
-        manifest_rows, chain_file, liftover_failure_threshold, variant_reference
-    )
+    authority = _routing_authority(chain_file, liftover_failure_threshold, variant_reference)
     routing = route_variants(
         [row.source for row in manifest_rows], authority, n_workers=n_workers
     )
@@ -463,13 +453,15 @@ def _prepare_axis(
         column_map=column_map_provenance(manifest_rows),
         rules=rules,
         off_primary=routing.off_primary,
+        lift_drops=routing.lift_drops,
+        # A routing that placed every site knows its off-primary lifts already.
         unmatched_lift=(
-            UnmatchedLift(
+            None
+            if routing.placed_every_site
+            else UnmatchedLift(
                 chain_file,
                 tuple(row.source for row in manifest_rows if row.source_assembly == "hg38"),
             )
-            if variant_reference is not None
-            else None
         ),
     )
 
@@ -486,6 +478,7 @@ class _Pass2Context:
     rules: Mapping[str, AnalysisRules]
     off_primary: frozenset[str] = frozenset()
     unmatched_lift: UnmatchedLift | None = None
+    lift_collided: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -550,17 +543,18 @@ def _unmatched_off_primary(
 
 def _route_and_spill(
     context: _Pass2Context, task: tuple[int, ManifestRow]
-) -> tuple[int, int]:
+) -> tuple[int, int, frozenset[str]]:
     """Route one Analysis's column through the shared table and spill it.
 
-    Returns the column index and how many of its associations `storable` left
-    out (issue #338): the compact result stays on disk, never in a pipe. An
+    Returns the column index, how many of its associations `storable` left
+    out (issue #338) and the keys of its rows dropped as a lift collision
+    (#325, a handful at most): the compact result stays on disk, never in a pipe. An
     earlier design returned each column over IPC, and at genome-wide scale
     (~9.85M rows per file, thousands of files) that pipe traffic deadlocked the
     pool.
     """
     col_idx, row = task
-    rules = context.rules[row.trait_id]
+    rules = context.rules[row.trait_id].judging_positions_on(row.source_assembly)
     reader = open_source(
         row.source, imputation_score_declaration=rules.info.imputation_score_declaration
     )
@@ -572,9 +566,13 @@ def _route_and_spill(
         gate.streamed(tally)
         placed = routed.placed[0]
         record_duplicates(gate, placed, context.alids)
-        gate.unplaced_off_axis(
-            routed.unmatched.keys, _unmatched_off_primary(routed.unmatched.keys, row, context)
+        gate.unplaced_unmatched(
+            routed.unmatched,
+            _unmatched_off_primary(routed.unmatched.keys, row, context),
+            context.lift_collided,
+            lifted=row.source_assembly == "hg19",
         )
+        collided = gate.lift_collided_rows
         where = f"build-dense-vcf, Analysis {row.trait_id}"
         kept = storable(
             CellValues(placed.z, placed.se, placed.eaf), 0, 1, where=where,
@@ -582,7 +580,7 @@ def _route_and_spill(
         )
         log_se_out_of_range(kept.se_out_of_range, where=where)
         _spill_stored(context.spill_dir, col_idx, placed.index, kept)
-    return col_idx, int(kept.se_out_of_range.sum())
+    return col_idx, int(kept.se_out_of_range.sum()), collided
 
 
 def _spill_stored(spill_dir: Path, col_idx: int, rows: np.ndarray, kept: Storable) -> None:
@@ -633,12 +631,14 @@ def _spill_columns(
     )
     context = _Pass2Context(
         prepared.table, spill_dir, record, prepared.axis.alids, prepared.rules,
-        prepared.off_primary, prepared.unmatched_lift,
+        prepared.off_primary, prepared.unmatched_lift, prepared.lift_drops.keys,
     )
     left_out = np.zeros(len(prepared.axis.analyses), dtype=np.int64)
     columns = fork_each(_route_and_spill, context, tasks, n_workers)
-    for i, (col_idx, n_left_out) in enumerate(columns):
+    seen: set[str] = set()
+    for i, (col_idx, n_left_out, collided) in enumerate(columns):
         left_out[col_idx] = n_left_out
+        seen |= collided
         log_progress(
             "Pass 2",
             i + 1,
@@ -647,8 +647,34 @@ def _spill_columns(
             f"last: {id_by_col[col_idx]}",
             every=25,
         )
+    # Named by what Pass 2 really dropped, not by what the harvest found to collide.
+    record.write_lift_collisions(prepared.lift_drops.among(seen))
     record.finish()
     return left_out
+
+
+def _verify_effect_consistency(
+    manifest_path: str | Path,
+    manifest_rows: Sequence[ManifestRow],
+    rules: Mapping[str, AnalysisRules],
+    n_workers: int,
+) -> EffectConsistencyReport:
+    """Check each Analysis's stored z against its source's own p-value (#510, ADR 0069).
+
+    The first phase that reads a source: each one's first rows, through the
+    resolver's projection and the Analysis's declared INFO and MAF rules, before
+    Pass 1 or the axis, so a build that refuses does so before its hours of
+    routing. A GWAS-VCF's p-value is its `LP`; one whose header declares none is
+    stamped `skipped: no_source_p_value`, unread.
+    """
+    declared = declared_p_value_tests(manifest_path)
+    return verify_effect_consistency(
+        [
+            ConsistencySource(row.source, rules[row.trait_id], declared.get(row.trait_id))
+            for row in manifest_rows
+        ],
+        n_workers=n_workers,
+    )
 
 
 def _survey_and_verify_eaf(
@@ -798,7 +824,7 @@ def _finalize_store(
     staged: StagedRelease,
     prepared: _PreparedBuild,
     encoded: _EncodedBands,
-    eaf_report: EafOrientationReport,
+    reports: tuple[EafOrientationReport, EffectConsistencyReport],
     store_id: str,
     release_id: str,
     chain_file: str | Path | None,
@@ -814,8 +840,9 @@ def _finalize_store(
     top-hit indexes are written from the band-write's stored-value harvest
     (issue 046); analyses.tsv is written last, with each Analysis's
     ``eaf_scope`` stamped from what was actually stored (ADR 0036) and the
-    orientation evidence applied (issue #115).
+    orientation and effect-consistency evidence applied (issue #115, #510).
     """
+    eaf_report, consistency = reports
     axis = prepared.axis
     _write_manifest(
         staged,
@@ -836,8 +863,8 @@ def _finalize_store(
         staged.path, encoded.hits.rows, encoded.hits.cols, encoded.hits.z, encoded.hits.se,
         encoded.encoding, n_workers=n_workers,
     )
-    analyses = apply_orientation_evidence(
-        apply_eaf_scope(axis.analyses, encoded.column_has_eaf), eaf_report
+    analyses = apply_build_evidence(
+        apply_eaf_scope(axis.analyses, encoded.column_has_eaf), eaf_report, consistency
     )
     write_analyses_tsv(
         staged.path,

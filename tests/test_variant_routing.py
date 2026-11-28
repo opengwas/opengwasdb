@@ -8,11 +8,17 @@ and every lift goes through a chain whose strands are known by construction
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
-from liftover_fixtures import write_collision_chain, write_two_strand_chain
+from liftover_fixtures import (
+    write_collision_chain,
+    write_identity_collision_chain,
+    write_reverse_collision_chain,
+    write_two_strand_chain,
+)
 
 from opengwasdb.model.enums import StoredEffectScale
 from opengwasdb.readers.fake import FakeReader
@@ -30,6 +36,11 @@ from opengwasdb.variants.routing import (
     route_variants,
 )
 from opengwasdb.variants.routing import table as route_table
+from opengwasdb.variants.routing.lift import (
+    DroppedSource,
+    LiftDrops,
+    require_one_locus_per_alid,
+)
 from opengwasdb.variants.rsid import RsidConflictPolicy
 
 #: The fake sources of the running test, by path. Forked Pass 1 workers
@@ -352,17 +363,17 @@ def test_swapping_the_sources_changes_no_name(authority, policy):
     assert outcomes == [expected, expected]
 
 
-def test_source_alids_blank_an_ambiguous_liftover_collision(tmp_path):
-    """A stored variant several source loci lift onto has an ambiguous origin,
-    left blank rather than guessed -- unless the sources are one locus, its
-    alleles reported either way round (issue #85)."""
+def test_a_liftover_collision_leaves_no_source_alid_for_its_alid(tmp_path):
+    """Source loci that lift onto one ALID are all dropped (#325), so the ALID has no
+    provenance to blank -- unless the sources are one locus, its alleles reported
+    either way round."""
     chain = write_collision_chain(tmp_path / "collision.chain")
     source = _source(
         "a",
         "hg19",
         [
             ("1", 501, "A", "G", ""),  # lifts to 1:5501
-            ("1", 1_001, "A", "G", ""),  # also lifts to 1:5501: ambiguous
+            ("1", 1_001, "A", "G", ""),  # also lifts to 1:5501: both dropped
             ("1", 1_501, "C", "T", ""),  # lifts to 1:6001
             ("1", 1_501, "T", "C", ""),  # the same locus, reported flipped
         ],
@@ -370,7 +381,274 @@ def test_source_alids_blank_an_ambiguous_liftover_collision(tmp_path):
 
     routing = _route([source], LiftedUnion(chain))
 
-    assert routing.source_alids() == {"1:5501:A:G": None, "1:6001:C:T": "1:1501:C:T"}
+    assert routing.source_alids() == {"1:6001:C:T": "1:1501:C:T"}
+    assert [d.source_key for d in routing.lift_drops.sources] == ["1:501:A:G", "1:1001:A:G"]
+
+
+COLLIDED = "1:5501:A:G"
+CLEAN = "1:6001:C:T"
+#: (chrom, pos, ref, alt, rsid): hg19 501 and 1001 both lift to 1:5501:A:G, as the
+#: forward duplicate at 4:74450339 does; 1501's two spellings are one locus.
+FORWARD_COLLISION = [
+    ("1", 501, "A", "G", "rs_first"),
+    ("1", 1_001, "A", "G", "rs_second"),
+    ("1", 1_501, "C", "T", "rs_clean"),
+    ("1", 1_501, "T", "C", "rs_clean"),
+]
+
+
+def test_a_forward_duplicate_drops_both_sources_and_records_each(tmp_path):
+    chain = write_collision_chain(tmp_path / "forward.chain")
+    # Fixture first: each colliding source reaches the ALID on its own.
+    for site in (("1", 501, "A", "G"), ("1", 1_001, "A", "G")):
+        alone = place_sites({"hg19": [site]}, chain_file=chain, failure_threshold=1.0)
+        assert alone.alid == {site: COLLIDED}
+
+    routing = _route([_source("a", "hg19", FORWARD_COLLISION)], LiftedUnion(chain))
+
+    assert routing.alids == [CLEAN], "the collided ALID is on no axis"
+    assert routing.source_alids() == {CLEAN: "1:1501:C:T"}
+    assert routing.lift_drops.sources == (
+        DroppedSource(COLLIDED, "1:501:A:G", "rs_first"),
+        DroppedSource(COLLIDED, "1:1001:A:G", "rs_second"),
+    )
+    assert routing.lift_drops.keys == {"1:501:A:G", "1:1001:A:G"}
+    # Neither source's rsid names anything: the ALID is not stored.
+    assert routing.names.rsid_by_alid == {CLEAN: "rs_clean"}
+
+
+def test_a_reverse_strand_block_onto_another_sources_alid_drops_both(tmp_path):
+    chain = write_reverse_collision_chain(tmp_path / "reverse.chain")
+    forward, reverse = ("1", 501, "A", "G"), ("1", 1_001, "T", "C")
+    for site in (forward, reverse):
+        alone = place_sites({"hg19": [site]}, chain_file=chain, failure_threshold=1.0)
+        assert alone.alid == {site: COLLIDED}
+    assert alone.reoriented == {reverse}, "fixture: the second source is the reverse-strand one"
+
+    routing = _route(
+        [_source("a", "hg19", [("1", 501, "A", "G", "rs_fwd"), ("1", 1_001, "T", "C", "rs_rev")])],
+        LiftedUnion(chain),
+    )
+
+    assert routing.alids == []
+    assert [tuple(d) for d in routing.lift_drops.sources] == [
+        (COLLIDED, "1:501:A:G", "rs_fwd"),
+        (COLLIDED, "1:1001:T:C", "rs_rev"),
+    ]
+    table = routing.table([[COLLIDED]], keep_unmatched=True)
+    stream = [
+        _association(("1", 501, "A", "G"), 3.0, eaf=0.2),
+        _association(("1", 1_001, "T", "C"), -7.0, eaf=0.2),
+    ]
+    routed = table.route_column(stream)
+    assert routed.placed[0].index.tolist() == [], "no row of either source takes the ALID"
+    assert sorted(routed.unmatched.keys) == ["1:1001:T:C", "1:501:A:G"]
+
+
+def test_a_folds_collisions_are_named_as_the_harvest_named_them():
+    """A Hybrid fold's spill keeps a site upper-cased (#360), so its drops take the
+    harvest's spelling and hg19 rsid for the same Routing Key at the same ALID: a named
+    spelling first, else the one there is. A site the harvest's lift never met there is
+    refused, not recorded under the fold's spelling."""
+    harvest = LiftDrops(
+        (
+            DroppedSource(COLLIDED, "1:501:a:g", ""),
+            DroppedSource(COLLIDED, "1:501:A:G", "rs_first"),
+            DroppedSource(COLLIDED, "1:1001:a:g", ""),
+        )
+    )
+    found = harvest.found_by({COLLIDED: (("1", 501, "A", "G"), ("1", 1_001, "A", "G"))})
+    assert found.sources == (
+        DroppedSource(COLLIDED, "1:501:A:G", "rs_first"),
+        DroppedSource(COLLIDED, "1:1001:a:g", ""),
+    )
+    assert found.spelled == ("1:501:A:G", "1:1001:A:G"), "rows are found by the fold's keys"
+    with pytest.raises(ValueError, match="1:2001:A:G .* harvest's own lift did not"):
+        harvest.found_by({COLLIDED: (("1", 2_001, "A", "G"),)})
+    with pytest.raises(ValueError, match="1:501:A:G as a lift collision at 1:9:A:G"):
+        harvest.found_by({"1:9:A:G": (("1", 501, "A", "G"),)})
+
+
+def test_one_locus_in_both_allele_orders_is_not_a_collision(tmp_path):
+    chain = write_collision_chain(tmp_path / "forward.chain")
+    source = _source("a", "hg19", [("1", 1_501, "C", "T", "rs_a"), ("1", 1_501, "T", "C", "")])
+    routing = _route([source], LiftedUnion(chain))
+    assert routing.alids == [CLEAN]
+    assert not routing.lift_drops.sources
+    assert routing.source_alids() == {CLEAN: "1:1501:C:T"}
+
+
+def test_the_guard_refuses_two_loci_on_one_alid():
+    with pytest.raises(ValueError, match=r"1:9:A:G by 1:1:A:G, 1:2:A:G"):
+        require_one_locus_per_alid(
+            {("1", 1, "A", "G"): "1:9:A:G", ("1", 2, "A", "G"): "1:9:A:G"}, where="test"
+        )
+    # One locus under both allele orders, and under two spellings of its chromosome, pass.
+    require_one_locus_per_alid(
+        {("1", 1, "A", "G"): "1:9:A:G", ("1", 1, "G", "A"): "1:9:A:G"}, where="test"
+    )
+    require_one_locus_per_alid(
+        {("chr1", 1, "A", "G"): "1:9:A:G", ("1", 1, "G", "A"): "1:9:A:G"}, where="test"
+    )
+    with pytest.raises(ValueError, match="reached by two or more source loci"):
+        require_one_locus_per_alid(
+            {("chr1", 1, "A", "G"): "1:9:A:G", ("1", 2, "A", "G"): "1:9:A:G"}, where="test"
+        )
+
+
+def test_a_grch38_variant_on_the_collided_alid_keeps_it_with_its_own_name(tmp_path):
+    """The rule holds the lifted group to itself: a source already on GRCh38 that names
+    the ALID is one variant seen from another build, and neither lifted source may
+    give it their statistics or rsid."""
+    chain = write_collision_chain(tmp_path / "forward.chain")
+    sources = [
+        _source("a", "hg19", FORWARD_COLLISION[:2]),
+        _source("b", "hg38", [("1", 5_501, "A", "G", "rs_native")]),
+    ]
+
+    routing = _route(sources, LiftedUnion(chain))
+
+    assert routing.alids == [COLLIDED]
+    assert routing.source_alids() == {COLLIDED: COLLIDED}, "only the GRCh38 source's own origin"
+    assert routing.names.rsid_by_alid == {COLLIDED: "rs_native"}
+    assert [d.source_key for d in routing.lift_drops.sources] == ["1:501:A:G", "1:1001:A:G"]
+
+
+def test_a_collided_source_never_routes_by_its_raw_key_onto_a_native_row(tmp_path):
+    """hg19 501 and 1001 collide at 1:5501, and GRCh38 declares 1:501:A:G. The dropped
+    hg19 501 spells the native row's key, so (as any key both assemblies declare) neither
+    owns it: the hg19 row's statistics must not land on the native variant."""
+    chain = write_collision_chain(tmp_path / "forward.chain")
+    sources = [
+        _source("a", "hg19", FORWARD_COLLISION[:2]),
+        _source("b", "hg38", [("1", 501, "A", "G", "rs_native")]),
+    ]
+
+    routing = _route(sources, LiftedUnion(chain))
+
+    assert routing.alids == []
+    placed = routing.table([["1:501:A:G"]], keep_unmatched=True).route_column(
+        [_association(("1", 501, "A", "G"), 9.0)]
+    )
+    assert placed.placed[0].index.tolist() == []
+    assert placed.unmatched.keys == ["1:501:A:G"]
+
+
+def test_a_source_the_reference_routes_under_another_case_is_not_recorded_as_dropped(tmp_path):
+    """hg19 501 and 1001 collide at 1:5501. The reference routes 501 under a lower-case
+    spelling, which Pass 2 matches case-folded, so only 1001 is a drop of the build."""
+    chain = write_collision_chain(tmp_path / "forward.chain")
+    reference = _reference({("1", 501, "a", "g"): "1:501:A:G", ("1", 1_501, "C", "T"): CLEAN})
+    source = _source("a", "hg19", FORWARD_COLLISION[:2])
+
+    routing = _route([source], FromReference(reference, chain))
+
+    assert [d.source_key for d in routing.lift_drops.sources] == ["1:1001:A:G"]
+    assert routing.lift_drops.keys == {"1:1001:A:G"}
+
+
+def _identity_reference(alids: list[str], rsid_by_alid: dict[str, str]) -> VariantReference:
+    """A reference with no source keys, as a Store Variant Table reads (#260)."""
+    lookup = {(c, int(p), a, b): alid for alid in alids for c, p, a, b in [alid.split(":")]}
+    lookup |= {(c, int(p), b, a): alid for alid in alids for c, p, a, b in [alid.split(":")]}
+    return VariantReference(alids, lookup, rsid_by_alid, False, frozenset())
+
+
+def test_a_reference_with_no_source_keys_lifts_an_hg19_source_and_keeps_its_names(tmp_path):
+    """hg19 2:1000 G>A lifts onto the reverse strand to 2:999001:C:T. A Store Variant
+    Table that names its rsids and also lists 2:1000:A:G routes the row by the lift, not
+    by its own coordinate, re-oriented; the names are the reference's, as given (#260)."""
+    chain = write_two_strand_chain(tmp_path / "strands.chain")
+    source = _source("a", "hg19", [("2", 1_000, "G", "A", "rsSOURCE")])
+    reference = _identity_reference(["2:1000:A:G", "2:999001:C:T"], {"2:999001:C:T": "rsREF"})
+    assert reference.source_lookup[("2", 1_000, "G", "A")] == "2:1000:A:G", "fixture: the trap"
+
+    routing = _route([source], FromReference(reference, chain))
+
+    assert routing.placed_every_site
+    assert routing.alids == ["2:1000:A:G", "2:999001:C:T"]
+    assert routing.names.reference_named
+    assert routing.names.rsid_by_alid == {"2:999001:C:T": "rsREF"}
+    column = routing.table([routing.alids]).route_column(
+        [_association(("2", 1_000, "G", "A"), 1.0)]
+    )
+    assert column.placed[0].index.tolist() == [1]
+    assert column.placed[0].z.tolist() == [-1.0], "re-oriented by the reverse strand"
+
+
+def test_a_reference_with_no_source_keys_routes_grch38_sources_by_identity():
+    """With no hg19 source nothing is lifted, and no source is read for the axis."""
+    reference = _identity_reference(["1:100:A:G"], {"1:100:A:G": "rsREF"})
+
+    def _no_read(_spec: SourceSpec) -> FakeReader:
+        raise AssertionError("an all-GRCh38 build against a named reference read a source")
+
+    spec = SourceSpec("a", "a", "fake", "hg38", StoredEffectScale.SD)
+    routing = route_variants([spec], FromReference(reference), readers=_no_read)
+
+    assert not routing.placed_every_site
+    assert routing.names.rsid_by_alid == {"1:100:A:G": "rsREF"}
+
+
+def test_a_reference_with_no_source_keys_refuses_a_source_of_another_assembly():
+    """Neither identity nor the hg19 lift places a source declared hg18 (#260)."""
+    reference = _identity_reference(["1:100:A:G"], {})
+    source = _source("a", "hg18", [("1", 100, "A", "G", "")])
+    with pytest.raises(ValueError, match="'hg18'"):
+        _route([source], FromReference(reference))
+
+
+def test_an_artifact_routing_two_lifted_loci_to_one_alid_routes_neither(tmp_path):
+    """An artifact frozen before #325 routes hg19 501 and 1001 to 1:5501:A:G; a GRCh38
+    source's own key at an ALID is one variant from two builds, and is kept (#85). The
+    reference names its rsids, so Pass 1 reads nothing: the artifact says what collided,
+    and the chain only that 1:6001 is not an hg19 coordinate it leaves in place."""
+    lookup = {
+        ("1", 501, "A", "G"): "1:5501:A:G",
+        ("1", 1_001, "A", "G"): "1:5501:A:G",
+        ("1", 6_001, "C", "T"): CLEAN,
+        ("1", 1_501, "C", "T"): CLEAN,
+    }
+    reference = replace(_reference(lookup), rsid_by_alid={CLEAN: "rsC"})
+    hg19 = _source("b", "hg19", [("1", 501, "A", "G", ""), ("1", 1_001, "A", "G", "")])
+    hg38 = _source("a", "hg38", [("1", 6_001, "C", "T", "")])
+
+    routing = _route([hg38, hg19], FromReference(reference))
+
+    assert routing.alids == ["1:5501:A:G", CLEAN], "the reference keeps its ALIDs"
+    assert sorted(routing.lift_drops.keys) == ["1:1001:A:G", "1:501:A:G"]
+    assert {d.alid for d in routing.lift_drops.sources} == {"1:5501:A:G"}
+    assert routing.source_alids() == {CLEAN: None}
+
+
+@pytest.mark.parametrize(
+    ("write_chain", "dropped"),
+    [
+        pytest.param(write_identity_collision_chain, ["1:501:A:G", "1:5501:A:G"], id="kept"),
+        pytest.param(write_collision_chain, [], id="moved"),
+    ],
+)
+def test_an_artifact_key_at_its_own_locus_is_lifted_where_the_chain_keeps_it(
+    tmp_path, write_chain, dropped
+):
+    """A mixed manifest's artifact routes hg19 501 (lifted to 5501) and 1:5501:A:G to
+    1:5501:A:G. The artifact cannot say which assembly spelled the second key. Where the
+    chain leaves hg19 5501 at 5501, it is a second lifted locus and both are dropped;
+    where the chain places hg19 5501 elsewhere, it is a GRCh38 key and both route."""
+    lookup = {
+        ("1", 501, "A", "G"): "1:5501:A:G",
+        ("1", 5_501, "A", "G"): "1:5501:A:G",
+        ("1", 9_001, "A", "C"): "1:9001:A:C",
+    }
+    reference = replace(_reference(lookup), rsid_by_alid={"1:9001:A:C": "rs9001"})
+    hg19 = _source("b", "hg19", [("1", 501, "A", "G", ""), ("1", 5_501, "A", "G", "")])
+    hg38 = _source("a", "hg38", [("1", 9_001, "A", "C", "")])
+
+    routing = _route([hg38, hg19], FromReference(reference, write_chain(tmp_path / "c")))
+
+    assert sorted(routing.lift_drops.keys) == dropped
+    routed = {"1:9001:A:C"} | (set() if dropped else {"1:5501:A:G"})
+    assert set(routing.source_alids()) == routed
 
 
 # ── RouteTable ───────────────────────────────────────────────────────────────
