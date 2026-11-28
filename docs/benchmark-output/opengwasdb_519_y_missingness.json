@@ -1,0 +1,582 @@
+{
+ "commit": "ec9909be",
+ "script": "benchmarks/benchmark_519_y_missingness.py",
+ "load_average_1_5_15": [
+  67.42,
+  105.31,
+  108.36
+ ],
+ "inputs": {
+  "chrY_vcf": {
+   "path": "/data/opengwasdb/reference/hgdp1kgp-hg38/source/gnomad.genomes.v3.1.2.hgdp_tgp.chrY.vcf.bgz",
+   "sha256": "c12f77c711410dde1b08179fb70aab1c431d758adff215e0c1f2d1aad9069880"
+  },
+  "chrY_tbi": {
+   "path": "/data/opengwasdb/reference/hgdp1kgp-hg38/source/gnomad.genomes.v3.1.2.hgdp_tgp.chrY.vcf.bgz.tbi",
+   "sha256": "ef52556228d1d3af6417eb4166e25239320da8c509b353ee97401cc7b96b3495"
+  },
+  "sample_meta": {
+   "path": "/data/opengwasdb/reference/hgdp1kgp-hg38/source/gnomad.genomes.v3.1.2.hgdp_1kg_subset_sample_meta.tsv.bgz",
+   "sha256": "d5c212dd6534fbaf6deb1110cc70a6e9fd0322b97f27d6f0acde2a3fa6cb52a9",
+   "provenance": "none on disk; sha256 computed"
+  },
+  "sex_tsv": {
+   "path": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/519/sex.tsv",
+   "sha256": "442d007b2c147084f806812558c9dd928c5c60c3fadd2f72a0088755ce405243"
+  },
+  "keep_files": {
+   "AFR": {
+    "path": "/data/opengwasdb/work/ogld/keep/AFR.keep",
+    "sha256": "4afb12da8baca7b0307f799a48b50a3865711d38a862c62d573116d3c44a4f47"
+   },
+   "AMR": {
+    "path": "/data/opengwasdb/work/ogld/keep/AMR.keep",
+    "sha256": "d217a751277325779361e8edf2910912b33e0a1804f7545d3e3e2cc9b7a2d040"
+   },
+   "EAS": {
+    "path": "/data/opengwasdb/work/ogld/keep/EAS.keep",
+    "sha256": "0a8b105404b3f027b859b0da0c3ce5dc9a8f611e7adbf354b0e3cf4a1a13e11c"
+   },
+   "EUR": {
+    "path": "/data/opengwasdb/work/ogld/keep/EUR.keep",
+    "sha256": "b783d4f1b50d7f26af402e695a236d1699a91e89be7b45f436da53e62649c07a"
+   },
+   "SAS": {
+    "path": "/data/opengwasdb/work/ogld/keep/SAS.keep",
+    "sha256": "b57faafca0200a2b28d9df8048d61f7c200ccb81b6e59fedadf3c7038205bd74"
+   }
+  }
+ },
+ "rules": "PASS, biallelic; unrelated males (XY); het or '.' = missing; MAC = plink2 minor allele count (min of haploid REF, ALT) over males kept >= 10; complete = no missing call among males kept",
+ "pass_records": 174509,
+ "stage3_reproduction": {
+  "expected": {
+   "males": 333,
+   "pass": 174509,
+   "mac10": 5708,
+   "complete": 183
+  },
+  "got": {
+   "males": 333,
+   "pass": 174509,
+   "mac10": 5708,
+   "complete": 183
+  }
+ },
+ "ancestries": {
+  "AFR": {
+   "males": 335,
+   "pass_mac10_sites": 4871,
+   "complete_with_all_males": 485,
+   "male_missingness": {
+    "min": 0.077807,
+    "q25": 0.100801,
+    "median": 0.105728,
+    "q75": 0.118354,
+    "q90": 0.274605,
+    "q95": 0.283474,
+    "max": 0.319031
+   },
+   "males_above": {
+    "1%": 335,
+    "2%": 335,
+    "5%": 335,
+    "10%": 259,
+    "20%": 60
+   },
+   "thresholds": [
+    {
+     "max_male_missingness": null,
+     "males_kept": 335,
+     "males_excluded": 0,
+     "complete_variants_mac10": 485,
+     "variants_with_mac10_among_kept": 4871
+    },
+    {
+     "max_male_missingness": 0.2,
+     "males_kept": 275,
+     "males_excluded": 60,
+     "complete_variants_mac10": 945,
+     "variants_with_mac10_among_kept": 3870
+    },
+    {
+     "max_male_missingness": 0.1,
+     "males_kept": 76,
+     "males_excluded": 259,
+     "complete_variants_mac10": 559,
+     "variants_with_mac10_among_kept": 1218
+    },
+    {
+     "max_male_missingness": 0.05,
+     "males_kept": 0,
+     "males_excluded": 335,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.02,
+     "males_kept": 0,
+     "males_excluded": 335,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.01,
+     "males_kept": 0,
+     "males_excluded": 335,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.0,
+     "males_kept": 0,
+     "males_excluded": 335,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    }
+   ],
+   "concentration": {
+    "sites": 4871,
+    "missing_calls": 223856,
+    "share_of_missing_calls_in_worst_10pct_of_males": 0.2059,
+    "sites_with_any_missing": 4386,
+    "site_missingness": {
+     "min": 0.0,
+     "q25": 0.00597,
+     "median": 0.029851,
+     "q75": 0.18209,
+     "q90": 0.453731,
+     "q95": 0.656716,
+     "max": 0.937313
+    },
+    "sites_missing_in_over_half_of_males": 431,
+    "by_project": {
+     "1000 Genomes": {
+      "males": 258,
+      "mean_missingness": 0.103699,
+      "median_missingness": 0.10347,
+      "share_of_missing_calls": 0.5822
+     },
+     "HGDP": {
+      "males": 77,
+      "mean_missingness": 0.249385,
+      "median_missingness": 0.272429,
+      "share_of_missing_calls": 0.4178
+     }
+    },
+    "spearman_missingness_vs_chrY_mean_dp": -0.1264,
+    "spearman_missingness_vs_mean_coverage": -0.2549
+   }
+  },
+  "AMR": {
+   "males": 169,
+   "pass_mac10_sites": 3019,
+   "complete_with_all_males": 661,
+   "male_missingness": {
+    "min": 0.080821,
+    "q25": 0.101689,
+    "median": 0.110633,
+    "q75": 0.120238,
+    "q90": 0.126929,
+    "q95": 0.132825,
+    "max": 0.254389
+   },
+   "males_above": {
+    "1%": 169,
+    "2%": 169,
+    "5%": 169,
+    "10%": 135,
+    "20%": 1
+   },
+   "thresholds": [
+    {
+     "max_male_missingness": null,
+     "males_kept": 169,
+     "males_excluded": 0,
+     "complete_variants_mac10": 661,
+     "variants_with_mac10_among_kept": 3019
+    },
+    {
+     "max_male_missingness": 0.2,
+     "males_kept": 168,
+     "males_excluded": 1,
+     "complete_variants_mac10": 848,
+     "variants_with_mac10_among_kept": 3015
+    },
+    {
+     "max_male_missingness": 0.1,
+     "males_kept": 34,
+     "males_excluded": 135,
+     "complete_variants_mac10": 842,
+     "variants_with_mac10_among_kept": 1223
+    },
+    {
+     "max_male_missingness": 0.05,
+     "males_kept": 0,
+     "males_excluded": 169,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.02,
+     "males_kept": 0,
+     "males_excluded": 169,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.01,
+     "males_kept": 0,
+     "males_excluded": 169,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.0,
+     "males_kept": 0,
+     "males_excluded": 169,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    }
+   ],
+   "concentration": {
+    "sites": 3019,
+    "missing_calls": 57158,
+    "share_of_missing_calls_in_worst_10pct_of_males": 0.1187,
+    "sites_with_any_missing": 2358,
+    "site_missingness": {
+     "min": 0.0,
+     "q25": 0.005917,
+     "median": 0.017751,
+     "q75": 0.147929,
+     "q90": 0.39645,
+     "q95": 0.508876,
+     "max": 0.852071
+    },
+    "sites_missing_in_over_half_of_males": 167,
+    "by_project": {
+     "1000 Genomes": {
+      "males": 169,
+      "mean_missingness": 0.112028,
+      "median_missingness": 0.110633,
+      "share_of_missing_calls": 1.0
+     }
+    },
+    "spearman_missingness_vs_chrY_mean_dp": -0.1882,
+    "spearman_missingness_vs_mean_coverage": -0.1745
+   }
+  },
+  "EAS": {
+   "males": 399,
+   "pass_mac10_sites": 8073,
+   "complete_with_all_males": 60,
+   "male_missingness": {
+    "min": 0.074693,
+    "q25": 0.097609,
+    "median": 0.105041,
+    "q75": 0.167967,
+    "q90": 0.201263,
+    "q95": 0.260919,
+    "max": 0.320451
+   },
+   "males_above": {
+    "1%": 399,
+    "2%": 399,
+    "5%": 399,
+    "10%": 251,
+    "20%": 41
+   },
+   "thresholds": [
+    {
+     "max_male_missingness": null,
+     "males_kept": 399,
+     "males_excluded": 0,
+     "complete_variants_mac10": 60,
+     "variants_with_mac10_among_kept": 8073
+    },
+    {
+     "max_male_missingness": 0.2,
+     "males_kept": 358,
+     "males_excluded": 41,
+     "complete_variants_mac10": 177,
+     "variants_with_mac10_among_kept": 7622
+    },
+    {
+     "max_male_missingness": 0.1,
+     "males_kept": 148,
+     "males_excluded": 251,
+     "complete_variants_mac10": 1859,
+     "variants_with_mac10_among_kept": 4542
+    },
+    {
+     "max_male_missingness": 0.05,
+     "males_kept": 0,
+     "males_excluded": 399,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.02,
+     "males_kept": 0,
+     "males_excluded": 399,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.01,
+     "males_kept": 0,
+     "males_excluded": 399,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.0,
+     "males_kept": 0,
+     "males_excluded": 399,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    }
+   ],
+   "concentration": {
+    "sites": 8073,
+    "missing_calls": 432567,
+    "share_of_missing_calls_in_worst_10pct_of_males": 0.1849,
+    "sites_with_any_missing": 8013,
+    "site_missingness": {
+     "min": 0.0,
+     "q25": 0.012531,
+     "median": 0.030075,
+     "q75": 0.170426,
+     "q90": 0.453634,
+     "q95": 0.621554,
+     "max": 0.947368
+    },
+    "sites_missing_in_over_half_of_males": 660,
+    "by_project": {
+     "1000 Genomes": {
+      "males": 242,
+      "mean_missingness": 0.098285,
+      "median_missingness": 0.0986,
+      "share_of_missing_calls": 0.4439
+     },
+     "HGDP": {
+      "males": 157,
+      "mean_missingness": 0.189789,
+      "median_missingness": 0.177381,
+      "share_of_missing_calls": 0.5561
+     }
+    },
+    "spearman_missingness_vs_chrY_mean_dp": -0.3021,
+    "spearman_missingness_vs_mean_coverage": -0.3885
+   }
+  },
+  "EUR": {
+   "males": 333,
+   "pass_mac10_sites": 5708,
+   "complete_with_all_males": 183,
+   "male_missingness": {
+    "min": 0.070778,
+    "q25": 0.10021,
+    "median": 0.111072,
+    "q75": 0.127715,
+    "q90": 0.1822,
+    "q95": 0.197933,
+    "max": 0.435004
+   },
+   "males_above": {
+    "1%": 333,
+    "2%": 333,
+    "5%": 333,
+    "10%": 253,
+    "20%": 16
+   },
+   "thresholds": [
+    {
+     "max_male_missingness": null,
+     "males_kept": 333,
+     "males_excluded": 0,
+     "complete_variants_mac10": 183,
+     "variants_with_mac10_among_kept": 5708
+    },
+    {
+     "max_male_missingness": 0.2,
+     "males_kept": 317,
+     "males_excluded": 16,
+     "complete_variants_mac10": 438,
+     "variants_with_mac10_among_kept": 5627
+    },
+    {
+     "max_male_missingness": 0.1,
+     "males_kept": 80,
+     "males_excluded": 253,
+     "complete_variants_mac10": 732,
+     "variants_with_mac10_among_kept": 1733
+    },
+    {
+     "max_male_missingness": 0.05,
+     "males_kept": 0,
+     "males_excluded": 333,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.02,
+     "males_kept": 0,
+     "males_excluded": 333,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.01,
+     "males_kept": 0,
+     "males_excluded": 333,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.0,
+     "males_kept": 0,
+     "males_excluded": 333,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    }
+   ],
+   "concentration": {
+    "sites": 5708,
+    "missing_calls": 237931,
+    "share_of_missing_calls_in_worst_10pct_of_males": 0.1737,
+    "sites_with_any_missing": 5525,
+    "site_missingness": {
+     "min": 0.0,
+     "q25": 0.009009,
+     "median": 0.021021,
+     "q75": 0.162162,
+     "q90": 0.438438,
+     "q95": 0.597598,
+     "max": 0.936937
+    },
+    "sites_missing_in_over_half_of_males": 447,
+    "by_project": {
+     "1000 Genomes": {
+      "males": 249,
+      "mean_missingness": 0.107112,
+      "median_missingness": 0.105641,
+      "share_of_missing_calls": 0.6398
+     },
+     "HGDP": {
+      "males": 84,
+      "mean_missingness": 0.178726,
+      "median_missingness": 0.174842,
+      "share_of_missing_calls": 0.3602
+     }
+    },
+    "spearman_missingness_vs_chrY_mean_dp": -0.0827,
+    "spearman_missingness_vs_mean_coverage": -0.0831
+   }
+  },
+  "SAS": {
+   "males": 422,
+   "pass_mac10_sites": 7307,
+   "complete_with_all_males": 16,
+   "male_missingness": {
+    "min": 0.082934,
+    "q25": 0.104694,
+    "median": 0.112563,
+    "q75": 0.176817,
+    "q90": 0.20583,
+    "q95": 0.281326,
+    "max": 0.504174
+   },
+   "males_above": {
+    "1%": 422,
+    "2%": 422,
+    "5%": 422,
+    "10%": 371,
+    "20%": 53
+   },
+   "thresholds": [
+    {
+     "max_male_missingness": null,
+     "males_kept": 422,
+     "males_excluded": 0,
+     "complete_variants_mac10": 16,
+     "variants_with_mac10_among_kept": 7307
+    },
+    {
+     "max_male_missingness": 0.2,
+     "males_kept": 369,
+     "males_excluded": 53,
+     "complete_variants_mac10": 167,
+     "variants_with_mac10_among_kept": 6984
+    },
+    {
+     "max_male_missingness": 0.1,
+     "males_kept": 51,
+     "males_excluded": 371,
+     "complete_variants_mac10": 884,
+     "variants_with_mac10_among_kept": 1590
+    },
+    {
+     "max_male_missingness": 0.05,
+     "males_kept": 0,
+     "males_excluded": 422,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.02,
+     "males_kept": 0,
+     "males_excluded": 422,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.01,
+     "males_kept": 0,
+     "males_excluded": 422,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.0,
+     "males_kept": 0,
+     "males_excluded": 422,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    }
+   ],
+   "concentration": {
+    "sites": 7307,
+    "missing_calls": 439203,
+    "share_of_missing_calls_in_worst_10pct_of_males": 0.1883,
+    "sites_with_any_missing": 7291,
+    "site_missingness": {
+     "min": 0.0,
+     "q25": 0.014218,
+     "median": 0.033175,
+     "q75": 0.191943,
+     "q90": 0.463033,
+     "q95": 0.625592,
+     "max": 0.940758
+    },
+    "sites_missing_in_over_half_of_males": 649,
+    "by_project": {
+     "1000 Genomes": {
+      "males": 267,
+      "mean_missingness": 0.107557,
+      "median_missingness": 0.107021,
+      "share_of_missing_calls": 0.4778
+     },
+     "HGDP": {
+      "males": 155,
+      "mean_missingness": 0.202513,
+      "median_missingness": 0.189271,
+      "share_of_missing_calls": 0.5222
+     }
+    },
+    "spearman_missingness_vs_chrY_mean_dp": -0.2576,
+    "spearman_missingness_vs_mean_coverage": -0.377
+   }
+  }
+ }
+}
