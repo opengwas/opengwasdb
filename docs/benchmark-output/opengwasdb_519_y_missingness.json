@@ -1,0 +1,2653 @@
+{
+ "tool": "benchmarks/benchmark_519_y_missingness.py",
+ "argv": [
+  "--output",
+  "docs/benchmark-output/opengwasdb_519_y_missingness.json"
+ ],
+ "host_load_start": {
+  "load_1m": 148.26,
+  "load_5m": 212.15,
+  "load_15m": 143.8,
+  "cpus": 224
+ },
+ "worktree_clean": true,
+ "commit": "3ffdb012",
+ "measured_at": "2026-11-28T13:41:38.603997+00:00",
+ "opengwasdb_path": "/data/opengwasdb/work/orchestrate/opengwasdb-526/worktrees/519-ymiss/opengwasdb",
+ "opengwasdb_fingerprint": "58865e92365085fade275f123fc10648a46e796f7cbcbb054bdeec056082b41f",
+ "cache_used": false,
+ "grid_rule": "Percentages are over the PASS biallelic sites with MAC >= 10 (plink2 minor allele count) across all of the ancestry's unrelated males. Order: (1) drop sites whose bad calls exceed s of those males; (2) drop males whose bad calls exceed m of the REMAINING sites; (3) --geno 0 (no missing call of any cause) and MAC >= 10 over the males kept. 'bad' is any missing call (grid_any_missing) or a heterozygous call only (grid_heterozygous_only).",
+ "inputs": {
+  "chrY_vcf": {
+   "path": "/data/opengwasdb/reference/hgdp1kgp-hg38/source/gnomad.genomes.v3.1.2.hgdp_tgp.chrY.vcf.bgz",
+   "sha256": "c12f77c711410dde1b08179fb70aab1c431d758adff215e0c1f2d1aad9069880"
+  },
+  "chrY_tbi": {
+   "path": "/data/opengwasdb/reference/hgdp1kgp-hg38/source/gnomad.genomes.v3.1.2.hgdp_tgp.chrY.vcf.bgz.tbi",
+   "sha256": "ef52556228d1d3af6417eb4166e25239320da8c509b353ee97401cc7b96b3495"
+  },
+  "sample_meta": {
+   "path": "/data/opengwasdb/reference/hgdp1kgp-hg38/source/gnomad.genomes.v3.1.2.hgdp_1kg_subset_sample_meta.tsv.bgz",
+   "sha256": "d5c212dd6534fbaf6deb1110cc70a6e9fd0322b97f27d6f0acde2a3fa6cb52a9",
+   "provenance": "none on disk; sha256 computed"
+  },
+  "sex_tsv": {
+   "path": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/519/sex.tsv",
+   "sha256": "442d007b2c147084f806812558c9dd928c5c60c3fadd2f72a0088755ce405243"
+  },
+  "keep_files": {
+   "AFR": {
+    "path": "/data/opengwasdb/work/ogld/keep/AFR.keep",
+    "sha256": "4afb12da8baca7b0307f799a48b50a3865711d38a862c62d573116d3c44a4f47"
+   },
+   "AMR": {
+    "path": "/data/opengwasdb/work/ogld/keep/AMR.keep",
+    "sha256": "d217a751277325779361e8edf2910912b33e0a1804f7545d3e3e2cc9b7a2d040"
+   },
+   "EAS": {
+    "path": "/data/opengwasdb/work/ogld/keep/EAS.keep",
+    "sha256": "0a8b105404b3f027b859b0da0c3ce5dc9a8f611e7adbf354b0e3cf4a1a13e11c"
+   },
+   "EUR": {
+    "path": "/data/opengwasdb/work/ogld/keep/EUR.keep",
+    "sha256": "b783d4f1b50d7f26af402e695a236d1699a91e89be7b45f436da53e62649c07a"
+   },
+   "SAS": {
+    "path": "/data/opengwasdb/work/ogld/keep/SAS.keep",
+    "sha256": "b57faafca0200a2b28d9df8048d61f7c200ccb81b6e59fedadf3c7038205bd74"
+   }
+  }
+ },
+ "rules": "PASS, biallelic; unrelated males (XY); het or '.' = missing (split by cause); MAC = plink2 minor allele count (min of haploid REF, ALT) over males kept >= 10; complete = no missing call among males kept; grid: drop sites missing in > s of males, then males missing > m of the remaining sites, then --geno 0 and MAC",
+ "pass_records": 174509,
+ "stage3_reproduction": {
+  "expected": {
+   "males": 333,
+   "pass": 174509,
+   "mac10": 5708,
+   "complete": 183
+  },
+  "got": {
+   "males": 333,
+   "pass": 174509,
+   "mac10": 5708,
+   "complete": 183
+  }
+ },
+ "ancestries": {
+  "AFR": {
+   "males": 335,
+   "pass_mac10_sites": 4871,
+   "complete_with_all_males": 485,
+   "male_missingness": {
+    "min": 0.077807,
+    "q25": 0.100801,
+    "median": 0.105728,
+    "q75": 0.118354,
+    "q90": 0.274605,
+    "q95": 0.283474,
+    "max": 0.319031
+   },
+   "males_above": {
+    "1%": 335,
+    "2%": 335,
+    "5%": 335,
+    "10%": 259,
+    "20%": 60
+   },
+   "thresholds": [
+    {
+     "max_male_missingness": null,
+     "males_kept": 335,
+     "males_excluded": 0,
+     "complete_variants_mac10": 485,
+     "variants_with_mac10_among_kept": 4871
+    },
+    {
+     "max_male_missingness": 0.2,
+     "males_kept": 275,
+     "males_excluded": 60,
+     "complete_variants_mac10": 945,
+     "variants_with_mac10_among_kept": 3870
+    },
+    {
+     "max_male_missingness": 0.1,
+     "males_kept": 76,
+     "males_excluded": 259,
+     "complete_variants_mac10": 559,
+     "variants_with_mac10_among_kept": 1218
+    },
+    {
+     "max_male_missingness": 0.05,
+     "males_kept": 0,
+     "males_excluded": 335,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.02,
+     "males_kept": 0,
+     "males_excluded": 335,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.01,
+     "males_kept": 0,
+     "males_excluded": 335,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.0,
+     "males_kept": 0,
+     "males_excluded": 335,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    }
+   ],
+   "concentration": {
+    "sites": 4871,
+    "missing_calls": 223856,
+    "share_of_missing_calls_in_worst_10pct_of_males": 0.2059,
+    "sites_with_any_missing": 4386,
+    "site_missingness": {
+     "min": 0.0,
+     "q25": 0.00597,
+     "median": 0.029851,
+     "q75": 0.18209,
+     "q90": 0.453731,
+     "q95": 0.656716,
+     "max": 0.937313
+    },
+    "sites_missing_in_over_half_of_males": 431,
+    "by_project": {
+     "1000 Genomes": {
+      "males": 258,
+      "mean_missingness": 0.103699,
+      "median_missingness": 0.10347,
+      "share_of_missing_calls": 0.5822
+     },
+     "HGDP": {
+      "males": 77,
+      "mean_missingness": 0.249385,
+      "median_missingness": 0.272429,
+      "share_of_missing_calls": 0.4178
+     }
+    },
+    "spearman_missingness_vs_chrY_mean_dp": -0.1264,
+    "spearman_missingness_vs_mean_coverage": -0.2549
+   },
+   "causes": {
+    "missing_calls": 223856,
+    "calls": 1631785,
+    "counts": {
+     "dot": 223856,
+     "heterozygous": 0,
+     "other": 0
+    },
+    "shares": {
+     "dot": 1.0,
+     "heterozygous": 0.0,
+     "other": 0.0
+    },
+    "x_transposed_mb": [
+     2.9,
+     6.6
+    ],
+    "by_zone": {
+     "x_transposed": {
+      "sites": 951,
+      "heterozygous_calls": 0,
+      "heterozygous_per_call": 0.0,
+      "missing_per_call": 0.1204
+     },
+     "elsewhere": {
+      "sites": 3920,
+      "heterozygous_calls": 0,
+      "heterozygous_per_call": 0.0,
+      "missing_per_call": 0.1412
+     }
+    },
+    "per_mb": [
+     {
+      "start_mb": 2,
+      "sites": 68,
+      "missing_per_call": 0.1204,
+      "dot_per_call": 0.1204,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 3,
+      "sites": 265,
+      "missing_per_call": 0.1057,
+      "dot_per_call": 0.1057,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 4,
+      "sites": 268,
+      "missing_per_call": 0.1038,
+      "dot_per_call": 0.1038,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 5,
+      "sites": 248,
+      "missing_per_call": 0.1246,
+      "dot_per_call": 0.1246,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 6,
+      "sites": 222,
+      "missing_per_call": 0.1315,
+      "dot_per_call": 0.1315,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 7,
+      "sites": 335,
+      "missing_per_call": 0.1227,
+      "dot_per_call": 0.1227,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 8,
+      "sites": 292,
+      "missing_per_call": 0.0844,
+      "dot_per_call": 0.0844,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 9,
+      "sites": 176,
+      "missing_per_call": 0.1652,
+      "dot_per_call": 0.1652,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 10,
+      "sites": 316,
+      "missing_per_call": 0.2054,
+      "dot_per_call": 0.2054,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 11,
+      "sites": 363,
+      "missing_per_call": 0.1987,
+      "dot_per_call": 0.1987,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 12,
+      "sites": 314,
+      "missing_per_call": 0.0775,
+      "dot_per_call": 0.0775,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 13,
+      "sites": 301,
+      "missing_per_call": 0.1074,
+      "dot_per_call": 0.1074,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 14,
+      "sites": 342,
+      "missing_per_call": 0.1072,
+      "dot_per_call": 0.1072,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 15,
+      "sites": 264,
+      "missing_per_call": 0.0813,
+      "dot_per_call": 0.0813,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 16,
+      "sites": 303,
+      "missing_per_call": 0.1151,
+      "dot_per_call": 0.1151,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 17,
+      "sites": 184,
+      "missing_per_call": 0.1832,
+      "dot_per_call": 0.1832,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 18,
+      "sites": 86,
+      "missing_per_call": 0.2338,
+      "dot_per_call": 0.2338,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 19,
+      "sites": 278,
+      "missing_per_call": 0.0862,
+      "dot_per_call": 0.0862,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 20,
+      "sites": 82,
+      "missing_per_call": 0.0765,
+      "dot_per_call": 0.0765,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 22,
+      "sites": 43,
+      "missing_per_call": 0.1327,
+      "dot_per_call": 0.1327,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 23,
+      "sites": 19,
+      "missing_per_call": 0.5007,
+      "dot_per_call": 0.5007,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 24,
+      "sites": 28,
+      "missing_per_call": 0.555,
+      "dot_per_call": 0.555,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 25,
+      "sites": 35,
+      "missing_per_call": 0.5748,
+      "dot_per_call": 0.5748,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 26,
+      "sites": 3,
+      "missing_per_call": 0.6896,
+      "dot_per_call": 0.6896,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 56,
+      "sites": 36,
+      "missing_per_call": 0.7115,
+      "dot_per_call": 0.7115,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     }
+    ]
+   },
+   "grid_any_missing": {
+    "rule": "Percentages are over the PASS biallelic sites with MAC >= 10 (plink2 minor allele count) across all of the ancestry's unrelated males. Order: (1) drop sites whose bad calls exceed s of those males; (2) drop males whose bad calls exceed m of the REMAINING sites; (3) --geno 0 (no missing call of any cause) and MAC >= 10 over the males kept. 'bad' is any missing call (grid_any_missing) or a heterozygous call only (grid_heterozygous_only).",
+    "rows": [
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 1801,
+      "males_kept": 328,
+      "complete_variants_mac10": 612
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 1801,
+      "males_kept": 334,
+      "complete_variants_mac10": 528
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 1801,
+      "males_kept": 335,
+      "complete_variants_mac10": 485
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 2224,
+      "males_kept": 311,
+      "complete_variants_mac10": 732
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 2224,
+      "males_kept": 334,
+      "complete_variants_mac10": 528
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 2224,
+      "males_kept": 335,
+      "complete_variants_mac10": 485
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 2712,
+      "males_kept": 274,
+      "complete_variants_mac10": 981
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 2712,
+      "males_kept": 331,
+      "complete_variants_mac10": 575
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 2712,
+      "males_kept": 335,
+      "complete_variants_mac10": 485
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 3154,
+      "males_kept": 255,
+      "complete_variants_mac10": 754
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 3154,
+      "males_kept": 288,
+      "complete_variants_mac10": 855
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 3154,
+      "males_kept": 334,
+      "complete_variants_mac10": 528
+     }
+    ]
+   },
+   "grid_heterozygous_only": {
+    "rule": "Percentages are over the PASS biallelic sites with MAC >= 10 (plink2 minor allele count) across all of the ancestry's unrelated males. Order: (1) drop sites whose bad calls exceed s of those males; (2) drop males whose bad calls exceed m of the REMAINING sites; (3) --geno 0 (no missing call of any cause) and MAC >= 10 over the males kept. 'bad' is any missing call (grid_any_missing) or a heterozygous call only (grid_heterozygous_only).",
+    "rows": [
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 4871,
+      "males_kept": 335,
+      "complete_variants_mac10": 485
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 4871,
+      "males_kept": 335,
+      "complete_variants_mac10": 485
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 4871,
+      "males_kept": 335,
+      "complete_variants_mac10": 485
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 4871,
+      "males_kept": 335,
+      "complete_variants_mac10": 485
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 4871,
+      "males_kept": 335,
+      "complete_variants_mac10": 485
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 4871,
+      "males_kept": 335,
+      "complete_variants_mac10": 485
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 4871,
+      "males_kept": 335,
+      "complete_variants_mac10": 485
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 4871,
+      "males_kept": 335,
+      "complete_variants_mac10": 485
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 4871,
+      "males_kept": 335,
+      "complete_variants_mac10": 485
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 4871,
+      "males_kept": 335,
+      "complete_variants_mac10": 485
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 4871,
+      "males_kept": 335,
+      "complete_variants_mac10": 485
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 4871,
+      "males_kept": 335,
+      "complete_variants_mac10": 485
+     }
+    ]
+   }
+  },
+  "AMR": {
+   "males": 169,
+   "pass_mac10_sites": 3019,
+   "complete_with_all_males": 661,
+   "male_missingness": {
+    "min": 0.080821,
+    "q25": 0.101689,
+    "median": 0.110633,
+    "q75": 0.120238,
+    "q90": 0.126929,
+    "q95": 0.132825,
+    "max": 0.254389
+   },
+   "males_above": {
+    "1%": 169,
+    "2%": 169,
+    "5%": 169,
+    "10%": 135,
+    "20%": 1
+   },
+   "thresholds": [
+    {
+     "max_male_missingness": null,
+     "males_kept": 169,
+     "males_excluded": 0,
+     "complete_variants_mac10": 661,
+     "variants_with_mac10_among_kept": 3019
+    },
+    {
+     "max_male_missingness": 0.2,
+     "males_kept": 168,
+     "males_excluded": 1,
+     "complete_variants_mac10": 848,
+     "variants_with_mac10_among_kept": 3015
+    },
+    {
+     "max_male_missingness": 0.1,
+     "males_kept": 34,
+     "males_excluded": 135,
+     "complete_variants_mac10": 842,
+     "variants_with_mac10_among_kept": 1223
+    },
+    {
+     "max_male_missingness": 0.05,
+     "males_kept": 0,
+     "males_excluded": 169,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.02,
+     "males_kept": 0,
+     "males_excluded": 169,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.01,
+     "males_kept": 0,
+     "males_excluded": 169,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.0,
+     "males_kept": 0,
+     "males_excluded": 169,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    }
+   ],
+   "concentration": {
+    "sites": 3019,
+    "missing_calls": 57158,
+    "share_of_missing_calls_in_worst_10pct_of_males": 0.1187,
+    "sites_with_any_missing": 2358,
+    "site_missingness": {
+     "min": 0.0,
+     "q25": 0.005917,
+     "median": 0.017751,
+     "q75": 0.147929,
+     "q90": 0.39645,
+     "q95": 0.508876,
+     "max": 0.852071
+    },
+    "sites_missing_in_over_half_of_males": 167,
+    "by_project": {
+     "1000 Genomes": {
+      "males": 169,
+      "mean_missingness": 0.112028,
+      "median_missingness": 0.110633,
+      "share_of_missing_calls": 1.0
+     }
+    },
+    "spearman_missingness_vs_chrY_mean_dp": -0.1882,
+    "spearman_missingness_vs_mean_coverage": -0.1745
+   },
+   "causes": {
+    "missing_calls": 57158,
+    "calls": 510211,
+    "counts": {
+     "dot": 57158,
+     "heterozygous": 0,
+     "other": 0
+    },
+    "shares": {
+     "dot": 1.0,
+     "heterozygous": 0.0,
+     "other": 0.0
+    },
+    "x_transposed_mb": [
+     2.9,
+     6.6
+    ],
+    "by_zone": {
+     "x_transposed": {
+      "sites": 540,
+      "heterozygous_calls": 0,
+      "heterozygous_per_call": 0.0,
+      "missing_per_call": 0.1019
+     },
+     "elsewhere": {
+      "sites": 2479,
+      "heterozygous_calls": 0,
+      "heterozygous_per_call": 0.0,
+      "missing_per_call": 0.1142
+     }
+    },
+    "per_mb": [
+     {
+      "start_mb": 2,
+      "sites": 41,
+      "missing_per_call": 0.1069,
+      "dot_per_call": 0.1069,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 3,
+      "sites": 147,
+      "missing_per_call": 0.0903,
+      "dot_per_call": 0.0903,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 4,
+      "sites": 131,
+      "missing_per_call": 0.0742,
+      "dot_per_call": 0.0742,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 5,
+      "sites": 150,
+      "missing_per_call": 0.1057,
+      "dot_per_call": 0.1057,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 6,
+      "sites": 136,
+      "missing_per_call": 0.1288,
+      "dot_per_call": 0.1288,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 7,
+      "sites": 205,
+      "missing_per_call": 0.0886,
+      "dot_per_call": 0.0886,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 8,
+      "sites": 183,
+      "missing_per_call": 0.0719,
+      "dot_per_call": 0.0719,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 9,
+      "sites": 107,
+      "missing_per_call": 0.0802,
+      "dot_per_call": 0.0802,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 10,
+      "sites": 186,
+      "missing_per_call": 0.2312,
+      "dot_per_call": 0.2312,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 11,
+      "sites": 210,
+      "missing_per_call": 0.2132,
+      "dot_per_call": 0.2132,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 12,
+      "sites": 196,
+      "missing_per_call": 0.0568,
+      "dot_per_call": 0.0568,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 13,
+      "sites": 175,
+      "missing_per_call": 0.0603,
+      "dot_per_call": 0.0603,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 14,
+      "sites": 220,
+      "missing_per_call": 0.0915,
+      "dot_per_call": 0.0915,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 15,
+      "sites": 202,
+      "missing_per_call": 0.081,
+      "dot_per_call": 0.081,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 16,
+      "sites": 211,
+      "missing_per_call": 0.089,
+      "dot_per_call": 0.089,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 17,
+      "sites": 125,
+      "missing_per_call": 0.1164,
+      "dot_per_call": 0.1164,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 18,
+      "sites": 61,
+      "missing_per_call": 0.1204,
+      "dot_per_call": 0.1204,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 19,
+      "sites": 187,
+      "missing_per_call": 0.0678,
+      "dot_per_call": 0.0678,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 20,
+      "sites": 43,
+      "missing_per_call": 0.067,
+      "dot_per_call": 0.067,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 22,
+      "sites": 29,
+      "missing_per_call": 0.2324,
+      "dot_per_call": 0.2324,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 23,
+      "sites": 19,
+      "missing_per_call": 0.3731,
+      "dot_per_call": 0.3731,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 24,
+      "sites": 17,
+      "missing_per_call": 0.4104,
+      "dot_per_call": 0.4104,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 25,
+      "sites": 23,
+      "missing_per_call": 0.3504,
+      "dot_per_call": 0.3504,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 26,
+      "sites": 5,
+      "missing_per_call": 0.3456,
+      "dot_per_call": 0.3456,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 56,
+      "sites": 10,
+      "missing_per_call": 0.4787,
+      "dot_per_call": 0.4787,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     }
+    ]
+   },
+   "grid_any_missing": {
+    "rule": "Percentages are over the PASS biallelic sites with MAC >= 10 (plink2 minor allele count) across all of the ancestry's unrelated males. Order: (1) drop sites whose bad calls exceed s of those males; (2) drop males whose bad calls exceed m of the REMAINING sites; (3) --geno 0 (no missing call of any cause) and MAC >= 10 over the males kept. 'bad' is any missing call (grid_any_missing) or a heterozygous call only (grid_heterozygous_only).",
+    "rows": [
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 1212,
+      "males_kept": 167,
+      "complete_variants_mac10": 889
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 1212,
+      "males_kept": 168,
+      "complete_variants_mac10": 848
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 1212,
+      "males_kept": 168,
+      "complete_variants_mac10": 848
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 1533,
+      "males_kept": 167,
+      "complete_variants_mac10": 889
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 1533,
+      "males_kept": 168,
+      "complete_variants_mac10": 848
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 1533,
+      "males_kept": 168,
+      "complete_variants_mac10": 848
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 1826,
+      "males_kept": 166,
+      "complete_variants_mac10": 894
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 1826,
+      "males_kept": 168,
+      "complete_variants_mac10": 848
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 1826,
+      "males_kept": 168,
+      "complete_variants_mac10": 848
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 2087,
+      "males_kept": 132,
+      "complete_variants_mac10": 1022
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 2087,
+      "males_kept": 168,
+      "complete_variants_mac10": 848
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 2087,
+      "males_kept": 168,
+      "complete_variants_mac10": 848
+     }
+    ]
+   },
+   "grid_heterozygous_only": {
+    "rule": "Percentages are over the PASS biallelic sites with MAC >= 10 (plink2 minor allele count) across all of the ancestry's unrelated males. Order: (1) drop sites whose bad calls exceed s of those males; (2) drop males whose bad calls exceed m of the REMAINING sites; (3) --geno 0 (no missing call of any cause) and MAC >= 10 over the males kept. 'bad' is any missing call (grid_any_missing) or a heterozygous call only (grid_heterozygous_only).",
+    "rows": [
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 3019,
+      "males_kept": 169,
+      "complete_variants_mac10": 661
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 3019,
+      "males_kept": 169,
+      "complete_variants_mac10": 661
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 3019,
+      "males_kept": 169,
+      "complete_variants_mac10": 661
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 3019,
+      "males_kept": 169,
+      "complete_variants_mac10": 661
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 3019,
+      "males_kept": 169,
+      "complete_variants_mac10": 661
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 3019,
+      "males_kept": 169,
+      "complete_variants_mac10": 661
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 3019,
+      "males_kept": 169,
+      "complete_variants_mac10": 661
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 3019,
+      "males_kept": 169,
+      "complete_variants_mac10": 661
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 3019,
+      "males_kept": 169,
+      "complete_variants_mac10": 661
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 3019,
+      "males_kept": 169,
+      "complete_variants_mac10": 661
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 3019,
+      "males_kept": 169,
+      "complete_variants_mac10": 661
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 3019,
+      "males_kept": 169,
+      "complete_variants_mac10": 661
+     }
+    ]
+   }
+  },
+  "EAS": {
+   "males": 399,
+   "pass_mac10_sites": 8073,
+   "complete_with_all_males": 60,
+   "male_missingness": {
+    "min": 0.074693,
+    "q25": 0.097609,
+    "median": 0.105041,
+    "q75": 0.167967,
+    "q90": 0.201263,
+    "q95": 0.260919,
+    "max": 0.320451
+   },
+   "males_above": {
+    "1%": 399,
+    "2%": 399,
+    "5%": 399,
+    "10%": 251,
+    "20%": 41
+   },
+   "thresholds": [
+    {
+     "max_male_missingness": null,
+     "males_kept": 399,
+     "males_excluded": 0,
+     "complete_variants_mac10": 60,
+     "variants_with_mac10_among_kept": 8073
+    },
+    {
+     "max_male_missingness": 0.2,
+     "males_kept": 358,
+     "males_excluded": 41,
+     "complete_variants_mac10": 177,
+     "variants_with_mac10_among_kept": 7622
+    },
+    {
+     "max_male_missingness": 0.1,
+     "males_kept": 148,
+     "males_excluded": 251,
+     "complete_variants_mac10": 1859,
+     "variants_with_mac10_among_kept": 4542
+    },
+    {
+     "max_male_missingness": 0.05,
+     "males_kept": 0,
+     "males_excluded": 399,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.02,
+     "males_kept": 0,
+     "males_excluded": 399,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.01,
+     "males_kept": 0,
+     "males_excluded": 399,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.0,
+     "males_kept": 0,
+     "males_excluded": 399,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    }
+   ],
+   "concentration": {
+    "sites": 8073,
+    "missing_calls": 432567,
+    "share_of_missing_calls_in_worst_10pct_of_males": 0.1849,
+    "sites_with_any_missing": 8013,
+    "site_missingness": {
+     "min": 0.0,
+     "q25": 0.012531,
+     "median": 0.030075,
+     "q75": 0.170426,
+     "q90": 0.453634,
+     "q95": 0.621554,
+     "max": 0.947368
+    },
+    "sites_missing_in_over_half_of_males": 660,
+    "by_project": {
+     "1000 Genomes": {
+      "males": 242,
+      "mean_missingness": 0.098285,
+      "median_missingness": 0.0986,
+      "share_of_missing_calls": 0.4439
+     },
+     "HGDP": {
+      "males": 157,
+      "mean_missingness": 0.189789,
+      "median_missingness": 0.177381,
+      "share_of_missing_calls": 0.5561
+     }
+    },
+    "spearman_missingness_vs_chrY_mean_dp": -0.3021,
+    "spearman_missingness_vs_mean_coverage": -0.3885
+   },
+   "causes": {
+    "missing_calls": 432567,
+    "calls": 3221127,
+    "counts": {
+     "dot": 432567,
+     "heterozygous": 0,
+     "other": 0
+    },
+    "shares": {
+     "dot": 1.0,
+     "heterozygous": 0.0,
+     "other": 0.0
+    },
+    "x_transposed_mb": [
+     2.9,
+     6.6
+    ],
+    "by_zone": {
+     "x_transposed": {
+      "sites": 1580,
+      "heterozygous_calls": 0,
+      "heterozygous_per_call": 0.0,
+      "missing_per_call": 0.1172
+     },
+     "elsewhere": {
+      "sites": 6493,
+      "heterozygous_calls": 0,
+      "heterozygous_per_call": 0.0,
+      "missing_per_call": 0.1384
+     }
+    },
+    "per_mb": [
+     {
+      "start_mb": 2,
+      "sites": 119,
+      "missing_per_call": 0.0914,
+      "dot_per_call": 0.0914,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 3,
+      "sites": 432,
+      "missing_per_call": 0.1046,
+      "dot_per_call": 0.1046,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 4,
+      "sites": 414,
+      "missing_per_call": 0.1004,
+      "dot_per_call": 0.1004,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 5,
+      "sites": 424,
+      "missing_per_call": 0.1275,
+      "dot_per_call": 0.1275,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 6,
+      "sites": 372,
+      "missing_per_call": 0.1309,
+      "dot_per_call": 0.1309,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 7,
+      "sites": 523,
+      "missing_per_call": 0.1046,
+      "dot_per_call": 0.1046,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 8,
+      "sites": 477,
+      "missing_per_call": 0.0775,
+      "dot_per_call": 0.0775,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 9,
+      "sites": 288,
+      "missing_per_call": 0.1251,
+      "dot_per_call": 0.1251,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 10,
+      "sites": 497,
+      "missing_per_call": 0.233,
+      "dot_per_call": 0.233,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 11,
+      "sites": 564,
+      "missing_per_call": 0.229,
+      "dot_per_call": 0.229,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 12,
+      "sites": 504,
+      "missing_per_call": 0.0857,
+      "dot_per_call": 0.0857,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 13,
+      "sites": 491,
+      "missing_per_call": 0.0924,
+      "dot_per_call": 0.0924,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 14,
+      "sites": 583,
+      "missing_per_call": 0.116,
+      "dot_per_call": 0.116,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 15,
+      "sites": 524,
+      "missing_per_call": 0.1072,
+      "dot_per_call": 0.1072,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 16,
+      "sites": 542,
+      "missing_per_call": 0.1145,
+      "dot_per_call": 0.1145,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 17,
+      "sites": 322,
+      "missing_per_call": 0.1415,
+      "dot_per_call": 0.1415,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 18,
+      "sites": 131,
+      "missing_per_call": 0.1946,
+      "dot_per_call": 0.1946,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 19,
+      "sites": 458,
+      "missing_per_call": 0.0999,
+      "dot_per_call": 0.0999,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 20,
+      "sites": 153,
+      "missing_per_call": 0.0741,
+      "dot_per_call": 0.0741,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 22,
+      "sites": 88,
+      "missing_per_call": 0.2199,
+      "dot_per_call": 0.2199,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 23,
+      "sites": 45,
+      "missing_per_call": 0.4545,
+      "dot_per_call": 0.4545,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 24,
+      "sites": 40,
+      "missing_per_call": 0.5466,
+      "dot_per_call": 0.5466,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 25,
+      "sites": 44,
+      "missing_per_call": 0.5077,
+      "dot_per_call": 0.5077,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 26,
+      "sites": 9,
+      "missing_per_call": 0.5241,
+      "dot_per_call": 0.5241,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 56,
+      "sites": 29,
+      "missing_per_call": 0.6814,
+      "dot_per_call": 0.6814,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     }
+    ]
+   },
+   "grid_any_missing": {
+    "rule": "Percentages are over the PASS biallelic sites with MAC >= 10 (plink2 minor allele count) across all of the ancestry's unrelated males. Order: (1) drop sites whose bad calls exceed s of those males; (2) drop males whose bad calls exceed m of the REMAINING sites; (3) --geno 0 (no missing call of any cause) and MAC >= 10 over the males kept. 'bad' is any missing call (grid_any_missing) or a heterozygous call only (grid_heterozygous_only).",
+    "rows": [
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 1141,
+      "males_kept": 377,
+      "complete_variants_mac10": 147
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 1141,
+      "males_kept": 399,
+      "complete_variants_mac10": 60
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 1141,
+      "males_kept": 399,
+      "complete_variants_mac10": 60
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 3169,
+      "males_kept": 311,
+      "complete_variants_mac10": 710
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 3169,
+      "males_kept": 391,
+      "complete_variants_mac10": 83
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 3169,
+      "males_kept": 399,
+      "complete_variants_mac10": 60
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 4662,
+      "males_kept": 266,
+      "complete_variants_mac10": 1515
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 4662,
+      "males_kept": 371,
+      "complete_variants_mac10": 157
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 4662,
+      "males_kept": 398,
+      "complete_variants_mac10": 62
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 5408,
+      "males_kept": 253,
+      "complete_variants_mac10": 1513
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 5408,
+      "males_kept": 339,
+      "complete_variants_mac10": 307
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 5408,
+      "males_kept": 393,
+      "complete_variants_mac10": 68
+     }
+    ]
+   },
+   "grid_heterozygous_only": {
+    "rule": "Percentages are over the PASS biallelic sites with MAC >= 10 (plink2 minor allele count) across all of the ancestry's unrelated males. Order: (1) drop sites whose bad calls exceed s of those males; (2) drop males whose bad calls exceed m of the REMAINING sites; (3) --geno 0 (no missing call of any cause) and MAC >= 10 over the males kept. 'bad' is any missing call (grid_any_missing) or a heterozygous call only (grid_heterozygous_only).",
+    "rows": [
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 8073,
+      "males_kept": 399,
+      "complete_variants_mac10": 60
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 8073,
+      "males_kept": 399,
+      "complete_variants_mac10": 60
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 8073,
+      "males_kept": 399,
+      "complete_variants_mac10": 60
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 8073,
+      "males_kept": 399,
+      "complete_variants_mac10": 60
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 8073,
+      "males_kept": 399,
+      "complete_variants_mac10": 60
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 8073,
+      "males_kept": 399,
+      "complete_variants_mac10": 60
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 8073,
+      "males_kept": 399,
+      "complete_variants_mac10": 60
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 8073,
+      "males_kept": 399,
+      "complete_variants_mac10": 60
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 8073,
+      "males_kept": 399,
+      "complete_variants_mac10": 60
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 8073,
+      "males_kept": 399,
+      "complete_variants_mac10": 60
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 8073,
+      "males_kept": 399,
+      "complete_variants_mac10": 60
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 8073,
+      "males_kept": 399,
+      "complete_variants_mac10": 60
+     }
+    ]
+   }
+  },
+  "EUR": {
+   "males": 333,
+   "pass_mac10_sites": 5708,
+   "complete_with_all_males": 183,
+   "male_missingness": {
+    "min": 0.070778,
+    "q25": 0.10021,
+    "median": 0.111072,
+    "q75": 0.127715,
+    "q90": 0.1822,
+    "q95": 0.197933,
+    "max": 0.435004
+   },
+   "males_above": {
+    "1%": 333,
+    "2%": 333,
+    "5%": 333,
+    "10%": 253,
+    "20%": 16
+   },
+   "thresholds": [
+    {
+     "max_male_missingness": null,
+     "males_kept": 333,
+     "males_excluded": 0,
+     "complete_variants_mac10": 183,
+     "variants_with_mac10_among_kept": 5708
+    },
+    {
+     "max_male_missingness": 0.2,
+     "males_kept": 317,
+     "males_excluded": 16,
+     "complete_variants_mac10": 438,
+     "variants_with_mac10_among_kept": 5627
+    },
+    {
+     "max_male_missingness": 0.1,
+     "males_kept": 80,
+     "males_excluded": 253,
+     "complete_variants_mac10": 732,
+     "variants_with_mac10_among_kept": 1733
+    },
+    {
+     "max_male_missingness": 0.05,
+     "males_kept": 0,
+     "males_excluded": 333,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.02,
+     "males_kept": 0,
+     "males_excluded": 333,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.01,
+     "males_kept": 0,
+     "males_excluded": 333,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.0,
+     "males_kept": 0,
+     "males_excluded": 333,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    }
+   ],
+   "concentration": {
+    "sites": 5708,
+    "missing_calls": 237931,
+    "share_of_missing_calls_in_worst_10pct_of_males": 0.1737,
+    "sites_with_any_missing": 5525,
+    "site_missingness": {
+     "min": 0.0,
+     "q25": 0.009009,
+     "median": 0.021021,
+     "q75": 0.162162,
+     "q90": 0.438438,
+     "q95": 0.597598,
+     "max": 0.936937
+    },
+    "sites_missing_in_over_half_of_males": 447,
+    "by_project": {
+     "1000 Genomes": {
+      "males": 249,
+      "mean_missingness": 0.107112,
+      "median_missingness": 0.105641,
+      "share_of_missing_calls": 0.6398
+     },
+     "HGDP": {
+      "males": 84,
+      "mean_missingness": 0.178726,
+      "median_missingness": 0.174842,
+      "share_of_missing_calls": 0.3602
+     }
+    },
+    "spearman_missingness_vs_chrY_mean_dp": -0.0827,
+    "spearman_missingness_vs_mean_coverage": -0.0831
+   },
+   "causes": {
+    "missing_calls": 237931,
+    "calls": 1900764,
+    "counts": {
+     "dot": 237931,
+     "heterozygous": 0,
+     "other": 0
+    },
+    "shares": {
+     "dot": 1.0,
+     "heterozygous": 0.0,
+     "other": 0.0
+    },
+    "x_transposed_mb": [
+     2.9,
+     6.6
+    ],
+    "by_zone": {
+     "x_transposed": {
+      "sites": 1043,
+      "heterozygous_calls": 0,
+      "heterozygous_per_call": 0.0,
+      "missing_per_call": 0.1056
+     },
+     "elsewhere": {
+      "sites": 4665,
+      "heterozygous_calls": 0,
+      "heterozygous_per_call": 0.0,
+      "missing_per_call": 0.1296
+     }
+    },
+    "per_mb": [
+     {
+      "start_mb": 2,
+      "sites": 84,
+      "missing_per_call": 0.0743,
+      "dot_per_call": 0.0743,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 3,
+      "sites": 294,
+      "missing_per_call": 0.0938,
+      "dot_per_call": 0.0938,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 4,
+      "sites": 264,
+      "missing_per_call": 0.0863,
+      "dot_per_call": 0.0863,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 5,
+      "sites": 305,
+      "missing_per_call": 0.1103,
+      "dot_per_call": 0.1103,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 6,
+      "sites": 243,
+      "missing_per_call": 0.1162,
+      "dot_per_call": 0.1162,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 7,
+      "sites": 392,
+      "missing_per_call": 0.0935,
+      "dot_per_call": 0.0935,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 8,
+      "sites": 363,
+      "missing_per_call": 0.0719,
+      "dot_per_call": 0.0719,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 9,
+      "sites": 204,
+      "missing_per_call": 0.1051,
+      "dot_per_call": 0.1051,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 10,
+      "sites": 325,
+      "missing_per_call": 0.271,
+      "dot_per_call": 0.271,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 11,
+      "sites": 386,
+      "missing_per_call": 0.2443,
+      "dot_per_call": 0.2443,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 12,
+      "sites": 363,
+      "missing_per_call": 0.066,
+      "dot_per_call": 0.066,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 13,
+      "sites": 341,
+      "missing_per_call": 0.0763,
+      "dot_per_call": 0.0763,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 14,
+      "sites": 422,
+      "missing_per_call": 0.1073,
+      "dot_per_call": 0.1073,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 15,
+      "sites": 349,
+      "missing_per_call": 0.1013,
+      "dot_per_call": 0.1013,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 16,
+      "sites": 392,
+      "missing_per_call": 0.0999,
+      "dot_per_call": 0.0999,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 17,
+      "sites": 239,
+      "missing_per_call": 0.1367,
+      "dot_per_call": 0.1367,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 18,
+      "sites": 105,
+      "missing_per_call": 0.15,
+      "dot_per_call": 0.15,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 19,
+      "sites": 362,
+      "missing_per_call": 0.0843,
+      "dot_per_call": 0.0843,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 20,
+      "sites": 88,
+      "missing_per_call": 0.1251,
+      "dot_per_call": 0.1251,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 22,
+      "sites": 58,
+      "missing_per_call": 0.1896,
+      "dot_per_call": 0.1896,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 23,
+      "sites": 33,
+      "missing_per_call": 0.406,
+      "dot_per_call": 0.406,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 24,
+      "sites": 32,
+      "missing_per_call": 0.4161,
+      "dot_per_call": 0.4161,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 25,
+      "sites": 39,
+      "missing_per_call": 0.4794,
+      "dot_per_call": 0.4794,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 26,
+      "sites": 9,
+      "missing_per_call": 0.3834,
+      "dot_per_call": 0.3834,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 56,
+      "sites": 16,
+      "missing_per_call": 0.6152,
+      "dot_per_call": 0.6152,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     }
+    ]
+   },
+   "grid_any_missing": {
+    "rule": "Percentages are over the PASS biallelic sites with MAC >= 10 (plink2 minor allele count) across all of the ancestry's unrelated males. Order: (1) drop sites whose bad calls exceed s of those males; (2) drop males whose bad calls exceed m of the REMAINING sites; (3) --geno 0 (no missing call of any cause) and MAC >= 10 over the males kept. 'bad' is any missing call (grid_any_missing) or a heterozygous call only (grid_heterozygous_only).",
+    "rows": [
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 1852,
+      "males_kept": 319,
+      "complete_variants_mac10": 469
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 1852,
+      "males_kept": 330,
+      "complete_variants_mac10": 328
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 1852,
+      "males_kept": 332,
+      "complete_variants_mac10": 268
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 2811,
+      "males_kept": 294,
+      "complete_variants_mac10": 586
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 2811,
+      "males_kept": 329,
+      "complete_variants_mac10": 343
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 2811,
+      "males_kept": 331,
+      "complete_variants_mac10": 305
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 3500,
+      "males_kept": 264,
+      "complete_variants_mac10": 905
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 3500,
+      "males_kept": 324,
+      "complete_variants_mac10": 392
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 3500,
+      "males_kept": 331,
+      "complete_variants_mac10": 305
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 3920,
+      "males_kept": 250,
+      "complete_variants_mac10": 881
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 3920,
+      "males_kept": 311,
+      "complete_variants_mac10": 510
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 3920,
+      "males_kept": 328,
+      "complete_variants_mac10": 345
+     }
+    ]
+   },
+   "grid_heterozygous_only": {
+    "rule": "Percentages are over the PASS biallelic sites with MAC >= 10 (plink2 minor allele count) across all of the ancestry's unrelated males. Order: (1) drop sites whose bad calls exceed s of those males; (2) drop males whose bad calls exceed m of the REMAINING sites; (3) --geno 0 (no missing call of any cause) and MAC >= 10 over the males kept. 'bad' is any missing call (grid_any_missing) or a heterozygous call only (grid_heterozygous_only).",
+    "rows": [
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 5708,
+      "males_kept": 333,
+      "complete_variants_mac10": 183
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 5708,
+      "males_kept": 333,
+      "complete_variants_mac10": 183
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 5708,
+      "males_kept": 333,
+      "complete_variants_mac10": 183
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 5708,
+      "males_kept": 333,
+      "complete_variants_mac10": 183
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 5708,
+      "males_kept": 333,
+      "complete_variants_mac10": 183
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 5708,
+      "males_kept": 333,
+      "complete_variants_mac10": 183
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 5708,
+      "males_kept": 333,
+      "complete_variants_mac10": 183
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 5708,
+      "males_kept": 333,
+      "complete_variants_mac10": 183
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 5708,
+      "males_kept": 333,
+      "complete_variants_mac10": 183
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 5708,
+      "males_kept": 333,
+      "complete_variants_mac10": 183
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 5708,
+      "males_kept": 333,
+      "complete_variants_mac10": 183
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 5708,
+      "males_kept": 333,
+      "complete_variants_mac10": 183
+     }
+    ]
+   }
+  },
+  "SAS": {
+   "males": 422,
+   "pass_mac10_sites": 7307,
+   "complete_with_all_males": 16,
+   "male_missingness": {
+    "min": 0.082934,
+    "q25": 0.104694,
+    "median": 0.112563,
+    "q75": 0.176817,
+    "q90": 0.20583,
+    "q95": 0.281326,
+    "max": 0.504174
+   },
+   "males_above": {
+    "1%": 422,
+    "2%": 422,
+    "5%": 422,
+    "10%": 371,
+    "20%": 53
+   },
+   "thresholds": [
+    {
+     "max_male_missingness": null,
+     "males_kept": 422,
+     "males_excluded": 0,
+     "complete_variants_mac10": 16,
+     "variants_with_mac10_among_kept": 7307
+    },
+    {
+     "max_male_missingness": 0.2,
+     "males_kept": 369,
+     "males_excluded": 53,
+     "complete_variants_mac10": 167,
+     "variants_with_mac10_among_kept": 6984
+    },
+    {
+     "max_male_missingness": 0.1,
+     "males_kept": 51,
+     "males_excluded": 371,
+     "complete_variants_mac10": 884,
+     "variants_with_mac10_among_kept": 1590
+    },
+    {
+     "max_male_missingness": 0.05,
+     "males_kept": 0,
+     "males_excluded": 422,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.02,
+     "males_kept": 0,
+     "males_excluded": 422,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.01,
+     "males_kept": 0,
+     "males_excluded": 422,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    },
+    {
+     "max_male_missingness": 0.0,
+     "males_kept": 0,
+     "males_excluded": 422,
+     "complete_variants_mac10": 0,
+     "variants_with_mac10_among_kept": 0
+    }
+   ],
+   "concentration": {
+    "sites": 7307,
+    "missing_calls": 439203,
+    "share_of_missing_calls_in_worst_10pct_of_males": 0.1883,
+    "sites_with_any_missing": 7291,
+    "site_missingness": {
+     "min": 0.0,
+     "q25": 0.014218,
+     "median": 0.033175,
+     "q75": 0.191943,
+     "q90": 0.463033,
+     "q95": 0.625592,
+     "max": 0.940758
+    },
+    "sites_missing_in_over_half_of_males": 649,
+    "by_project": {
+     "1000 Genomes": {
+      "males": 267,
+      "mean_missingness": 0.107557,
+      "median_missingness": 0.107021,
+      "share_of_missing_calls": 0.4778
+     },
+     "HGDP": {
+      "males": 155,
+      "mean_missingness": 0.202513,
+      "median_missingness": 0.189271,
+      "share_of_missing_calls": 0.5222
+     }
+    },
+    "spearman_missingness_vs_chrY_mean_dp": -0.2576,
+    "spearman_missingness_vs_mean_coverage": -0.377
+   },
+   "causes": {
+    "missing_calls": 439203,
+    "calls": 3083554,
+    "counts": {
+     "dot": 439203,
+     "heterozygous": 0,
+     "other": 0
+    },
+    "shares": {
+     "dot": 1.0,
+     "heterozygous": 0.0,
+     "other": 0.0
+    },
+    "x_transposed_mb": [
+     2.9,
+     6.6
+    ],
+    "by_zone": {
+     "x_transposed": {
+      "sites": 1375,
+      "heterozygous_calls": 0,
+      "heterozygous_per_call": 0.0,
+      "missing_per_call": 0.1237
+     },
+     "elsewhere": {
+      "sites": 5932,
+      "heterozygous_calls": 0,
+      "heterozygous_per_call": 0.0,
+      "missing_per_call": 0.1468
+     }
+    },
+    "per_mb": [
+     {
+      "start_mb": 2,
+      "sites": 96,
+      "missing_per_call": 0.0838,
+      "dot_per_call": 0.0838,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 3,
+      "sites": 378,
+      "missing_per_call": 0.1027,
+      "dot_per_call": 0.1027,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 4,
+      "sites": 364,
+      "missing_per_call": 0.1104,
+      "dot_per_call": 0.1104,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 5,
+      "sites": 399,
+      "missing_per_call": 0.1316,
+      "dot_per_call": 0.1316,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 6,
+      "sites": 331,
+      "missing_per_call": 0.1404,
+      "dot_per_call": 0.1404,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 7,
+      "sites": 458,
+      "missing_per_call": 0.1292,
+      "dot_per_call": 0.1292,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 8,
+      "sites": 472,
+      "missing_per_call": 0.0748,
+      "dot_per_call": 0.0748,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 9,
+      "sites": 255,
+      "missing_per_call": 0.1379,
+      "dot_per_call": 0.1379,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 10,
+      "sites": 393,
+      "missing_per_call": 0.2656,
+      "dot_per_call": 0.2656,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 11,
+      "sites": 544,
+      "missing_per_call": 0.2346,
+      "dot_per_call": 0.2346,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 12,
+      "sites": 458,
+      "missing_per_call": 0.0845,
+      "dot_per_call": 0.0845,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 13,
+      "sites": 423,
+      "missing_per_call": 0.1035,
+      "dot_per_call": 0.1035,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 14,
+      "sites": 526,
+      "missing_per_call": 0.1264,
+      "dot_per_call": 0.1264,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 15,
+      "sites": 439,
+      "missing_per_call": 0.1109,
+      "dot_per_call": 0.1109,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 16,
+      "sites": 496,
+      "missing_per_call": 0.1219,
+      "dot_per_call": 0.1219,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 17,
+      "sites": 285,
+      "missing_per_call": 0.1517,
+      "dot_per_call": 0.1517,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 18,
+      "sites": 132,
+      "missing_per_call": 0.2191,
+      "dot_per_call": 0.2191,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 19,
+      "sites": 470,
+      "missing_per_call": 0.1051,
+      "dot_per_call": 0.1051,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 20,
+      "sites": 140,
+      "missing_per_call": 0.0854,
+      "dot_per_call": 0.0854,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 22,
+      "sites": 67,
+      "missing_per_call": 0.1956,
+      "dot_per_call": 0.1956,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 23,
+      "sites": 43,
+      "missing_per_call": 0.4848,
+      "dot_per_call": 0.4848,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 24,
+      "sites": 47,
+      "missing_per_call": 0.4662,
+      "dot_per_call": 0.4662,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 25,
+      "sites": 50,
+      "missing_per_call": 0.4491,
+      "dot_per_call": 0.4491,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 26,
+      "sites": 8,
+      "missing_per_call": 0.4633,
+      "dot_per_call": 0.4633,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     },
+     {
+      "start_mb": 56,
+      "sites": 33,
+      "missing_per_call": 0.5891,
+      "dot_per_call": 0.5891,
+      "heterozygous_per_call": 0.0,
+      "other_per_call": 0.0
+     }
+    ]
+   },
+   "grid_any_missing": {
+    "rule": "Percentages are over the PASS biallelic sites with MAC >= 10 (plink2 minor allele count) across all of the ancestry's unrelated males. Order: (1) drop sites whose bad calls exceed s of those males; (2) drop males whose bad calls exceed m of the REMAINING sites; (3) --geno 0 (no missing call of any cause) and MAC >= 10 over the males kept. 'bad' is any missing call (grid_any_missing) or a heterozygous call only (grid_heterozygous_only).",
+    "rows": [
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 1047,
+      "males_kept": 390,
+      "complete_variants_mac10": 121
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 1047,
+      "males_kept": 419,
+      "complete_variants_mac10": 40
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 1047,
+      "males_kept": 419,
+      "complete_variants_mac10": 40
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 2758,
+      "males_kept": 320,
+      "complete_variants_mac10": 638
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 2758,
+      "males_kept": 416,
+      "complete_variants_mac10": 49
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 2758,
+      "males_kept": 419,
+      "complete_variants_mac10": 40
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 4103,
+      "males_kept": 284,
+      "complete_variants_mac10": 1157
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 4103,
+      "males_kept": 399,
+      "complete_variants_mac10": 85
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 4103,
+      "males_kept": 419,
+      "complete_variants_mac10": 40
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 4726,
+      "males_kept": 267,
+      "complete_variants_mac10": 1426
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 4726,
+      "males_kept": 358,
+      "complete_variants_mac10": 255
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 4726,
+      "males_kept": 414,
+      "complete_variants_mac10": 44
+     }
+    ]
+   },
+   "grid_heterozygous_only": {
+    "rule": "Percentages are over the PASS biallelic sites with MAC >= 10 (plink2 minor allele count) across all of the ancestry's unrelated males. Order: (1) drop sites whose bad calls exceed s of those males; (2) drop males whose bad calls exceed m of the REMAINING sites; (3) --geno 0 (no missing call of any cause) and MAC >= 10 over the males kept. 'bad' is any missing call (grid_any_missing) or a heterozygous call only (grid_heterozygous_only).",
+    "rows": [
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 7307,
+      "males_kept": 422,
+      "complete_variants_mac10": 16
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 7307,
+      "males_kept": 422,
+      "complete_variants_mac10": 16
+     },
+     {
+      "max_site_missingness": 0.01,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 7307,
+      "males_kept": 422,
+      "complete_variants_mac10": 16
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 7307,
+      "males_kept": 422,
+      "complete_variants_mac10": 16
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 7307,
+      "males_kept": 422,
+      "complete_variants_mac10": 16
+     },
+     {
+      "max_site_missingness": 0.02,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 7307,
+      "males_kept": 422,
+      "complete_variants_mac10": 16
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 7307,
+      "males_kept": 422,
+      "complete_variants_mac10": 16
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 7307,
+      "males_kept": 422,
+      "complete_variants_mac10": 16
+     },
+     {
+      "max_site_missingness": 0.05,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 7307,
+      "males_kept": 422,
+      "complete_variants_mac10": 16
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.02,
+      "sites_remaining": 7307,
+      "males_kept": 422,
+      "complete_variants_mac10": 16
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.05,
+      "sites_remaining": 7307,
+      "males_kept": 422,
+      "complete_variants_mac10": 16
+     },
+     {
+      "max_site_missingness": 0.1,
+      "max_male_missingness": 0.1,
+      "sites_remaining": 7307,
+      "males_kept": 422,
+      "complete_variants_mac10": 16
+     }
+    ]
+   }
+  }
+ }
+}
