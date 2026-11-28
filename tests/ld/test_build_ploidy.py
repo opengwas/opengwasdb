@@ -371,8 +371,8 @@ def test_each_zone_s_allele_total_is_its_copies() -> None:
 def test_the_pc_check_scans_the_autosomes_only(tmp_path: Path) -> None:
     pgen = write(tmp_path / "x", "X", x_calls())
     plan = passes.plan((pgen,), testdata.panel().keep, None, fx.PANEL_ID)
-    settings = variant_set.Settings(fx.PANEL_ID, 20, None, scan=True, sexes=plan.sexes)
-    found = variant_set.variant_set(plan.filesets, settings, N)
+    settings = variant_set.Settings(fx.PANEL_ID, 20, None, scan=True)
+    found = variant_set.variant_set(plan.filesets, settings, plan.sexes)
     assert [c.name for c in found.chromosomes] == ["X"]
     assert found.windows == {}, "PCs stay autosomal (ruling D5): X is never scanned"
     assert isinstance(plan.sexes, alleles.Sexes)

@@ -76,9 +76,6 @@ class Settings:
     threads: int = 1
     #: The MAC floor on Y and MT, where every sample carries one copy (ADR 0109, D6).
     mac_min_haploid: int = 10
-    #: The kept samples, by IID in the sample order, with their sex (`alleles.Sexes`): X outside
-    #: the PARs and Y need the sex, and a refusal names the sample by its IID.
-    sexes: alleles.Sexes = field(kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -149,22 +146,20 @@ class Pass:
     pending: _Pending | None = None
     #: The fileset being read, open: the PC Check re-reads its windows' genotypes from it.
     reader: Genotypes | None = None
+    #: The kept samples by IID, in the sample order, with their sex.
+    sexes: alleles.Sexes = field(kw_only=True)
 
     @property
     def panel(self) -> str:
         return self.settings.panel
 
 
-def variant_set(filesets: list[Fileset], settings: Settings, samples: int) -> Pass:
+def variant_set(filesets: list[Fileset], settings: Settings, samples: alleles.Sexes) -> Pass:
     """Judge every record of `filesets` and return the Variant Set, chromosome by chromosome
-    in the engine's order, with the counts of what was dropped. Refuses a missing call, after
-    counting them all."""
-    if len(settings.sexes.iids) != samples:
-        raise InputError(
-            f"panel {settings.panel}: the pass reads {samples} kept samples, but is given the sex "
-            f"of {len(settings.sexes.iids)}"
-        )
-    state = Pass(settings, samples)
+    in the engine's order, with the counts of what was dropped. `samples` are the kept samples
+    by IID, in the sample order, with their sex: X outside the PARs and Y count copies by it,
+    and a refusal names a sample by its IID. Refuses a missing call, after counting them all."""
+    state = Pass(settings, len(samples.iids), sexes=samples)
     for index, fileset in enumerate(filesets):
         with Genotypes(fileset) as genotypes:
             state.reader = genotypes
@@ -266,7 +261,7 @@ def _enter(state: Pass, name: str) -> _Pending:
         )
     _close_pending(state)
     if name == "Y":
-        alleles.require_males(state.settings.sexes, state.panel)
+        alleles.require_males(state.sexes, state.panel)
     state.seen.add(name)
     state.pending = _Pending(name, -1)
     return state.pending
@@ -324,7 +319,7 @@ def _zones(state: Pass, block: Records, start: int, stop: int, name: str) -> npt
     except PloidyError as refused:
         raise InputError(f"panel {state.panel}: record {block.ids[start]}…: {refused}") from refused
     if (found == Zone.X_HEMIZYGOUS).any():
-        alleles.require_known(state.settings.sexes, name, state.panel)
+        alleles.require_known(state.sexes, name, state.panel)
     return found
 
 
@@ -335,7 +330,7 @@ def _filters(
     each record's ALT allele count and allele total (`alleles.counts`)."""
     s = state.settings
     zone = _zones(state, block, start, stop, name)
-    alt, total = alleles.counts(zone, g, s.sexes, block.ids[start:stop], s.panel)
+    alt, total = alleles.counts(zone, g, state.sexes, block.ids[start:stop], s.panel)
     floor = np.where(np.isin(zone, _HAPLOID), s.mac_min_haploid, s.mac_min)
     tests: list[tuple[str, Callable[[], npt.NDArray[np.bool_]]]] = [
         ("filter", lambda: _filter_column(block, start, stop, s.panel)),

@@ -73,8 +73,8 @@ def test_the_script_forms_the_committed_variant_set() -> None:
 def test_the_build_s_pass_forms_the_committed_variant_set() -> None:
     panel = testdata.panel()
     plan = passes.plan((panel.pgen,), panel.keep, panel.pcs, "test-panel")
-    settings = Settings("test-panel", 20, None, False, sexes=plan.sexes)
-    found = variant_set(plan.filesets, settings, plan.samples.n)
+    settings = Settings("test-panel", 20, None, False)
+    found = variant_set(plan.filesets, settings, plan.sexes)
     oriented = [o for c in found.chromosomes for o in c.oriented]
     assert [o.alid for o in oriented] == committed()["alid"].tolist()
     assert [o.a1 for o in oriented] == committed()["a1"].tolist()

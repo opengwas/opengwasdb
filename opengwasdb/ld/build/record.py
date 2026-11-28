@@ -92,22 +92,20 @@ def source(description: str, files: list[Path]) -> Source:
     }
 
 
-def variant_filters(mac_min: int, info_min: float | None) -> VariantFilters:
-    return {
+def variant_filters(
+    mac_min: int, info_min: float | None, ploidy: dict[str, object] | None
+) -> VariantFilters:
+    """The filters a build applied; for a build holding X, Y or MT (`ploidy` from
+    `ploidy_record`), not `autosomes_only`, and how it counted their copies (ld-store §7)."""
+    filters: VariantFilters = {
         "filter": list(PASSING_FILTERS),
         "mac_min": mac_min,
         "info_min": info_min,
-        "autosomes_only": True,
+        "autosomes_only": ploidy is None,
     }
-
-
-def with_ploidy(filters: VariantFilters, ploidy: dict[str, object] | None) -> VariantFilters:
-    """`filters` for a build holding X, Y or MT (`ploidy` from `ploidy_record`): not
-    `autosomes_only`, and how it counted their copies under `ploidy` (ld-store §7, ADR 0109).
-    Unchanged for an autosome build (`ploidy` None)."""
     if ploidy is None:
         return filters
-    return cast(VariantFilters, {**filters, "autosomes_only": False, "ploidy": ploidy})
+    return cast(VariantFilters, {**filters, "ploidy": ploidy})
 
 
 def ploidy_record(

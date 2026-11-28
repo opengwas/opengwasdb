@@ -171,9 +171,8 @@ def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
         bool(inputs.k),
         threads,
         mac_min_haploid=inputs.mac_min_haploid,
-        sexes=plan.sexes,
     )
-    found = variant_set(plan.filesets, settings, plan.samples.n)
+    found = variant_set(plan.filesets, settings, plan.sexes)
     chosen = passes.choose(plan, found, inputs.k, inputs.k_min)
     chromosomes = passes.drop_flat(plan, found, chosen.covariates)
     return _Prepared(plan, found, chosen, chromosomes)
@@ -247,7 +246,7 @@ def _head(inputs: BuildInputs, plan: passes.Plan, chromosomes: list[Chromosome])
             "n": plan.samples.n,
             "samples_sha256": plan.samples.sha256(),
         },
-        record.with_ploidy(record.variant_filters(inputs.mac_min, inputs.info_min), ploidy),
+        record.variant_filters(inputs.mac_min, inputs.info_min, ploidy),
     )
 
 
