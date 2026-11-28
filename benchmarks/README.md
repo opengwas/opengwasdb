@@ -1841,3 +1841,9 @@ suite cannot run it: it needs the 3 GB FASTA. One process and one `bcftools`.
         --work /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479 \
         --store OGS-00011=/data/opengwasdb/stores/OGS-00011/store.opengwasdb \
         --store OGS-00004=/data/opengwasdb/stores/OGS-00004/store.opengwasdb
+
+The run of 28 Nov 2026 at `5cbeea54` (OGS-00011 and OGS-00004: 9,845,392
+REF-matching indels, 8,844 of which bcftools respells) is
+[`opengwasdb_479_left_align_verification.json`](../docs/benchmark-output/opengwasdb_479_left_align_verification.json):
+all 8,844 respelt rows and 1,156 sampled unchanged ones agree, the 10 REF
+mismatches are refused, and the two digests agree.

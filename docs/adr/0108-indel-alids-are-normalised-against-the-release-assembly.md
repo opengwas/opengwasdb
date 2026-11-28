@@ -128,9 +128,11 @@ collapsing onto one: 7,893 groups.
   span, and complements its alleles without reversing them. For example, an hg19
   deletion projects to `1:143895947:ATAATT:A`, which GRCh38 does not carry. The other
   727 only carry a REF GRCh38 agrees with; that does not show they are the source's
-  variant. No published Store holds a lifted indel (the ukb-b source of OGS-00009 has
-  none; the GWAS-VCF reader refuses an indel under a lift, ADR 0044), but `lifted_rows`
-  itself has no guard.
+  variant. No published Store holds a lifted indel: the ukb-b source of OGS-00009 has
+  none. The GWAS-VCF reader's one-row path refuses an indel under a lift (ADR 0044),
+  but a two-pass build routes one through `lifted_rows`, which has no guard, and three
+  test files pin such lifts, one of them the reverse-strand spelling
+  `2:999001:T:TA` for hg19 `2:1000:A:AT` (found by #479's first build round).
 
 ## Decision
 
@@ -326,7 +328,11 @@ from one release to a lookup in another. The mechanism is built on those two poi
   order (1-22, X, Y, MT): the contig's ALID chromosome label (spec §4), a tab, its
   length in bases, a tab, the lower-case hex SHA-256 of its upper-cased sequence, and
   a newline. Line wrapping, compression, case, contig naming (`chr1` or `1`) and
-  contigs off the primary assembly do not enter it. Left alignment is relative to a sequence, so two left-aligned releases normalised
+  contigs off the primary assembly do not enter it. For the LD import's UCSC hg38
+  (sha256 `c1dd8706…527d4`) it is `263979d2…789e258`, computed both through
+  `FastaSequence` and from the gzip source
+  (`docs/benchmark-output/opengwasdb_479_left_align_verification.json`, where
+  `normalise_indel` also agrees with bcftools on 10,000 Store indels). Left alignment is relative to a sequence, so two left-aligned releases normalised
   against different sequences are different forms. The file's sha256 stays in
   `provenance.reference_sequence`.
 - A field and not the stamp alone, because LD Stores have their own format series and
