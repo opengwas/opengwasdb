@@ -9,9 +9,10 @@ by spec §4.0's table: `to_cpra`'s status, the site's shape, and whether it was 
 
 The genome is a required keyword (ADR 0108 §7), so a caller that forgets it fails at
 type-check and at run time. `settle_sites` is the bulk form a build calls on its union:
-every SNV's REF is read by one vectorised `ByteGenome.bases` gather per contig, once per
-distinct position, and each distinct indel is normalised once; `to_cpra` still decides
-every site, reading those bases.
+its SNVs go to ogquery's `to_cpra_snvs` (`settle_snvs`), one call per primary contig,
+which reads each distinct position once and gives `to_cpra`'s answer row for row; each
+distinct substitution and indel is settled by `to_cpra` once. ogquery spells every
+CPRA: nothing here forms one.
 
 In the 0.3 series a key was the ALID (`opengwasdb.variants.normalise`), which this
 replaces for a 0.4.0 build; the readers' ALID orientation stays an intermediate until
@@ -20,14 +21,14 @@ the panels and LD Stores are CPRA too (#517's later slices, #462).
 
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Literal, Protocol, assert_never
 
 import numpy as np
-from ogquery.cpra import CpraStatus, ReferenceSequence, to_cpra
+import numpy.typing as npt
+from ogquery.cpra import DECLARED_REF_CODES, CpraStatus, ReferenceSequence, to_cpra, to_cpra_snvs
 from ogquery.identity import is_primary_contig, normalise_allele, normalise_chromosome
 
 from opengwasdb.store_reader.identity import VariantNormalisationError
@@ -67,7 +68,7 @@ class CpraGenome(ReferenceSequence, Protocol):
 
     def length(self, chrom: str) -> int: ...
 
-    def bases(self, chrom: str, positions: np.ndarray) -> np.ndarray: ...
+    def bases(self, chrom: str, positions: npt.ArrayLike) -> npt.NDArray[np.uint8]: ...
 
 
 class GenomeLacksContig(ValueError):
@@ -147,18 +148,16 @@ def canonical_cpra(
 def settle_sites(
     sites: Iterable[SourceSite], *, genome: CpraGenome
 ) -> dict[SourceSite, CpraVerdict]:
-    """`canonical_cpra` of every distinct site in ``sites``, each settled once.
-
-    The SNVs' bases are read first, one `ByteGenome.bases` gather per contig over its
-    distinct positions, and `to_cpra` reads them from there; a substitution's or an
-    indel's span is read from ``genome`` itself, once per distinct site. An SNV's
-    verdict depends only on the genome's base, its two alleles, which one is declared
-    and whether it was lifted, so `to_cpra` is asked once per such combination and its
-    answer is placed at each site's own position (`_Settler`)."""
+    """`canonical_cpra` of every distinct site in ``sites``, each settled once: the SNVs
+    in bulk (`settle_snvs`), every other site by `to_cpra` against ``genome``."""
     distinct = list(dict.fromkeys(sites))
-    settler = _Settler(genome)
-    settler.prefetch(distinct)
-    return {site: settler.settle(site) for site in distinct}
+    snvs = [site for site in distinct if _is_snv(site)]
+    settled = dict(zip(snvs, settle_snvs(SnvSites.of(snvs), genome=genome).verdicts(),
+                       strict=True))
+    for site in distinct:
+        if site not in settled:
+            settled[site] = _settle(site, genome)
+    return {site: settled[site] for site in distinct}
 
 
 def _settle(
@@ -201,44 +200,12 @@ def held_label(
     return label
 
 
-#: The one-base alleles an SNV's fast path takes, in either case.
+#: The one-base alleles an SNV's bulk path takes, in either case.
 _ONE_BASE = frozenset("ACGTacgt")
 
 
-class _Settler:
-    """`settle_sites`' state: each chromosome spelling's label, the SNV bases, and
-    `to_cpra`'s SNV verdicts by what decides them."""
-
-    def __init__(self, genome: CpraGenome) -> None:
-        self._genome = genome
-        self._held = frozenset(genome.contigs)
-        self._labels: dict[str, str | None] = {}
-        self._sequence: _SnvBases = _SnvBases(genome, {})
-        self._snv: dict[tuple[str, str, str, Declared, bool], CpraVerdict] = {}
-
-    def label(self, chromosome: str) -> str | None:
-        if chromosome not in self._labels:
-            self._labels[chromosome] = held_label(chromosome, self._genome, self._held)
-        return self._labels[chromosome]
-
-    def prefetch(self, sites: Iterable[SourceSite]) -> None:
-        self._sequence = _SnvBases.prefetched(sites, self._genome, self.label)
-
-    def settle(self, site: SourceSite) -> CpraVerdict:
-        label = self.label(site.chromosome)
-        base = None
-        if label is not None and site.effect in _ONE_BASE and site.other in _ONE_BASE:
-            base = self._sequence.base(label, site.position)
-        if base is None:
-            return _decided(site, label, self._sequence)
-        key = (base, site.effect.upper(), site.other.upper(), site.declared, site.lifted)
-        decided = self._snv.get(key)
-        if decided is None:
-            decided = self._snv[key] = _decided(site, label, self._sequence)
-        if decided.cpra is None:
-            return decided
-        cpra = f"{label}:{site.position}:{decided.ref}:{decided.alt}"
-        return CpraVerdict(cpra, decided.ref, decided.alt, decided.effect_is_alt, None)
+def _is_snv(site: SourceSite) -> bool:
+    return site.effect in _ONE_BASE and site.other in _ONE_BASE
 
 
 class FormedIsNoDrop(ValueError):
@@ -269,53 +236,94 @@ def _reason(status: CpraStatus, site: SourceSite, *, indel: bool) -> CpraDrop:
     return drop_reason(status, lifted=site.lifted, indel=indel)
 
 
-def _snv_positions(
-    sites: Iterable[SourceSite], label_of: Callable[[str], str | None]
-) -> dict[str, set[int]]:
-    """The distinct positions of the one-base sites on each primary contig."""
-    wanted: defaultdict[str, set[int]] = defaultdict(set)
-    for site in sites:
-        if site.effect in _ONE_BASE and site.other in _ONE_BASE:
-            label = label_of(site.chromosome)
-            if label is not None:
-                wanted[label].add(site.position)
-    return wanted
+# -- SNVs in bulk ------------------------------------------------------------------------
+
+#: ogquery's declaration code for each `Declared`: the effect allele is `to_cpra`'s
+#: ``a1`` and the other ``a2``.
+_DECLARED_CODE = {declared: DECLARED_REF_CODES[name] for declared, name in _DECLARED_REF.items()}
 
 
-class _SnvBases:
-    """A `ReferenceSequence` answering one-base reads from bases gathered in bulk, and
-    every other read from the genome."""
+@dataclass(frozen=True)
+class SnvSites:
+    """SNV sites as parallel arrays: each one's chromosome (as spelt), 1-based position,
+    effect and other alleles (one ASCII byte each, any case), its declaration
+    (`DECLARED_REF_CODES`' code for `to_cpra`'s ``a1``, the effect allele, and ``a2``,
+    the other), and whether a lift placed it."""
 
-    def __init__(self, genome: CpraGenome, bases: Mapping[tuple[str, int], str]) -> None:
-        self._genome = genome
-        self._bases = bases
+    chromosome: npt.NDArray[np.object_]
+    position: npt.NDArray[np.int64]
+    effect: npt.NDArray[np.uint8]
+    other: npt.NDArray[np.uint8]
+    declared: npt.NDArray[np.uint8]
+    lifted: npt.NDArray[np.bool_]
 
     @classmethod
-    def prefetched(
-        cls,
-        sites: Iterable[SourceSite],
-        genome: CpraGenome,
-        label_of: Callable[[str], str | None],
-    ) -> _SnvBases:
-        bases: dict[tuple[str, int], str] = {}
-        for label, positions in _snv_positions(sites, label_of).items():
-            length = genome.length(label)
-            inside = sorted(p for p in positions if 1 <= p <= length)
-            where = np.fromiter(inside, dtype=np.int64, count=len(inside))
-            read = genome.bases(label, where).tobytes().decode("ascii")
-            bases.update(zip(((label, p) for p in inside), read, strict=True))
-        return cls(genome, bases)
+    def of(cls, sites: Sequence[SourceSite]) -> SnvSites:
+        """``sites``, each an SNV, as columns."""
+        return cls(
+            np.asarray([s.chromosome for s in sites], dtype=object),
+            np.asarray([s.position for s in sites], dtype=np.int64),
+            np.frombuffer("".join(s.effect for s in sites).encode("ascii"), dtype=np.uint8),
+            np.frombuffer("".join(s.other for s in sites).encode("ascii"), dtype=np.uint8),
+            np.asarray([_DECLARED_CODE[s.declared] for s in sites], dtype=np.uint8),
+            np.asarray([s.lifted for s in sites], dtype=bool),
+        )
 
-    def base(self, label: str, position: int) -> str | None:
-        """The prefetched base at ``position`` of ``label``, or None (off the contig)."""
-        return self._bases.get((label, position))
 
-    def fetch(self, chrom: str, start: int, end: int) -> str:
-        if end == start + 1:
-            base = self._bases.get((chrom, end))
-            if base is not None:
-                return base
-        return self._genome.fetch(chrom, start, end)
+@dataclass(frozen=True)
+class SnvVerdicts:
+    """Each SNV's verdict: ``cpra`` (as ogquery spelt it; None where none is formed),
+    ``effect_is_alt`` (False where none is formed) and ``reason``, the `CpraDrop` of a
+    site that forms none (None where one is formed)."""
 
-    def digest(self) -> str:
-        return self._genome.digest()
+    cpra: npt.NDArray[np.object_]
+    effect_is_alt: npt.NDArray[np.bool_]
+    reason: npt.NDArray[np.object_]
+
+    def verdicts(self) -> list[CpraVerdict]:
+        """Each row as `canonical_cpra` gives it."""
+        out = []
+        for cpra, is_alt, reason in zip(
+            self.cpra.tolist(), self.effect_is_alt.tolist(), self.reason.tolist(), strict=True
+        ):
+            if cpra is None:
+                out.append(_dropped(reason))
+                continue
+            _chrom, _pos, ref, alt = cpra.split(":")
+            out.append(CpraVerdict(cpra, ref, alt, is_alt, None))
+        return out
+
+
+def settle_snvs(sites: SnvSites, *, genome: CpraGenome) -> SnvVerdicts:
+    """`canonical_cpra` of every SNV in ``sites``, in bulk, site for site the same.
+
+    Each chromosome spelling is judged once (`held_label`), so `chr1` and `1` are one
+    contig, and ogquery's `to_cpra_snvs` is asked once per primary contig: it reads each
+    distinct position of the contig once and decides every row as `to_cpra` does. A
+    status is mapped to its Admission reason by `drop_reason`, as for any site."""
+    n = len(sites.position)
+    cpra = np.full(n, None, dtype=object)
+    effect_is_alt = np.zeros(n, dtype=bool)
+    reason = np.full(n, None, dtype=object)
+    held = frozenset(genome.contigs)
+    spellings, spelling = np.unique(sites.chromosome.astype(str), return_inverse=True)
+    labels = [held_label(str(spelt), genome, held) for spelt in spellings]
+    label_of_row = np.asarray(labels, dtype=object)[spelling.reshape(-1)]
+    off = np.asarray([label is None for label in labels], dtype=bool)[spelling.reshape(-1)]
+    reason[off & ~sites.lifted] = CpraDrop.CONTIG_NOT_PRIMARY
+    reason[off & sites.lifted] = CpraDrop.LIFT_OFF_PRIMARY
+    for label in sorted({label for label in labels if label is not None}):
+        at = np.flatnonzero(label_of_row == label)
+        answer = to_cpra_snvs(
+            label, sites.position[at], sites.effect[at], sites.other[at], sites.declared[at],
+            genome=genome,
+        )
+        cpra[at] = answer.cpra
+        effect_is_alt[at] = answer.a1_is_alt
+        for status in set(answer.status.tolist()) - {CpraStatus.OK}:
+            dropped = answer.status == status
+            lifted = sites.lifted[at]
+            for was_lifted in (False, True):
+                rows = at[dropped & (lifted == was_lifted)]
+                reason[rows] = drop_reason(status, lifted=was_lifted, indel=False)
+    return SnvVerdicts(cpra, effect_is_alt, reason)

@@ -242,10 +242,10 @@ def test_snv_bases_are_gathered_once_per_distinct_position(genome: ByteGenome) -
     assert settled[_site("chr1", 9, "G", "A")] == ok("1:9:G:A", False)
 
 
-def test_a_remembered_snv_verdict_is_placed_at_each_sites_own_position(
+def test_one_answer_is_placed_at_each_sites_own_position(
     genome: ByteGenome,
 ) -> None:
-    """Positions 9 and 17 both carry G: one verdict, decided once, two CPRAs."""
+    """Positions 9 and 17 both carry G: two CPRAs, each at its own position."""
     settled = settle_sites(
         [_site("1", 9, "T", "G"), _site("1", 17, "T", "G"),
          _site("1", 18, "t", "g", declared="other")],
@@ -273,7 +273,7 @@ def _planted_snvs() -> list[SourceSite]:
 
 
 def test_bulk_snv_settlement_agrees_with_the_per_site_one(genome: ByteGenome) -> None:
-    from opengwasdb.variants.cpra_bulk import SnvSites, settle_snvs
+    from opengwasdb.variants.cpra import SnvSites, settle_snvs
 
     sites = _planted_snvs()
     assert {genome.fetch("1", p - 1, p) for p in (2, 4, 9, 3)} == set("ACGT")
@@ -283,24 +283,29 @@ def test_bulk_snv_settlement_agrees_with_the_per_site_one(genome: ByteGenome) ->
         None, "ref_mismatch", "lift_reference_mismatch", "allele_not_reference",
         "contig_not_primary", "lift_off_primary",
     }  # the planted set reaches every SNV outcome
-    bulk = settle_snvs(
-        SnvSites(
-            np.asarray([s.chromosome for s in sites], dtype=object),
-            np.asarray([s.position for s in sites], dtype=np.int64),
-            np.frombuffer("".join(s.effect for s in sites).encode(), dtype=np.uint8),
-            np.frombuffer("".join(s.other for s in sites).encode(), dtype=np.uint8),
-            np.asarray([s.declared == "other" for s in sites]),
-            np.asarray([s.lifted for s in sites]),
-        ),
-        genome=genome,
-    )
-    got = [
-        dropped(reason) if reason is not None else ok(
-            f"{label}:{site.position}:{chr(ref)}:{chr(alt)}", bool(is_alt)
-        )
-        for site, label, ref, alt, is_alt, reason in zip(
-            sites, bulk.label, bulk.ref, bulk.alt, bulk.effect_is_alt, bulk.reason, strict=True
-        )
+    assert {v.effect_is_alt for v in expected if v.formed} == {True, False}
+    assert settle_snvs(SnvSites.of(sites), genome=genome).verdicts() == expected
+
+
+def test_aliases_are_one_contig_and_each_position_is_gathered_once(genome: ByteGenome) -> None:
+    """Fix round 1 (#517, item 12): labels are canonicalised before anything is read, so
+    `1` and `chr1` are one contig, asked once, and two allele pairs at one position read
+    it once."""
+    counting = _CountingGenome(genome)
+    sites = [
+        _site("1", 9, "G", "A"),
+        _site("1", 9, "T", "G"),
+        _site("chr1", 9, "C", "G"),
+        _site("chr1", 4, "T", "C", declared="other"),
+        _site("CHR1", 4, "A", "C"),
     ]
-    assert got == expected
-    assert bulk.formed.tolist() == [v.formed for v in expected]
+    from opengwasdb.variants.cpra import SnvSites, settle_snvs
+
+    expected = ["1:9:G:A", "1:9:G:T", "1:9:G:C", "1:4:C:T", "1:4:C:A"]
+    bulk = settle_snvs(SnvSites.of(sites), genome=counting)  # the routing's path
+    assert counting.gathered == [("1", [4, 9])]
+    assert bulk.cpra.tolist() == expected
+    counting.gathered.clear()
+    settled = settle_sites(sites, genome=counting)
+    assert counting.gathered == [("1", [4, 9])]
+    assert [v.cpra for v in settled.values()] == expected

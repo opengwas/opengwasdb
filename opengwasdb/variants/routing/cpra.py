@@ -30,10 +30,18 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 
 import numpy as np
+from ogquery.cpra import DECLARED_REF_CODES
 
 from opengwasdb.readers.orientation import routed_swap
-from opengwasdb.variants.cpra import CpraDrop, CpraGenome, SourceSite, settle_sites
-from opengwasdb.variants.cpra_bulk import SnvSites, SnvVerdicts, settle_snvs
+from opengwasdb.variants.cpra import (
+    CpraDrop,
+    CpraGenome,
+    SnvSites,
+    SnvVerdicts,
+    SourceSite,
+    settle_sites,
+    settle_snvs,
+)
 from opengwasdb.variants.normalise import ref_is_a1
 from opengwasdb.variants.routing.keys import SourceKey, raw_site_key, routing_key
 
@@ -214,7 +222,7 @@ class _SnvColumns:
         self._pos: list[int] = []
         self._effect: list[str] = []
         self._other: list[str] = []
-        self._declared: list[bool] = []
+        self._declared: list[int] = []
         self._lifted: list[bool] = []
 
     def add(
@@ -226,7 +234,8 @@ class _SnvColumns:
         self._pos.append(pos)
         self._effect.append(effect)
         self._other.append(other)
-        self._declared.append(declared)
+        # `to_cpra`'s a1 is the effect allele and a2 the other, which a source declares.
+        self._declared.append(DECLARED_REF_CODES["a2" if declared else None])
         self._lifted.append(lifted)
 
     def settle(self, genome: CpraGenome, into: _Verdicts) -> None:
@@ -239,26 +248,22 @@ class _SnvColumns:
                 np.asarray(self._pos, dtype=np.int64),
                 np.frombuffer("".join(self._effect).encode("ascii"), dtype=np.uint8),
                 np.frombuffer("".join(self._other).encode("ascii"), dtype=np.uint8),
-                np.asarray(self._declared, dtype=bool),
+                np.asarray(self._declared, dtype=np.uint8),
                 np.asarray(self._lifted, dtype=bool),
             ),
             genome=genome,
         )
-        _collect_snvs(self.keys, self._pos, verdicts, into)
+        _collect_snvs(self.keys, verdicts, into)
 
 
-def _collect_snvs(
-    keys: list[SourceKey], positions: list[int], verdicts: SnvVerdicts, into: _Verdicts
-) -> None:
-    """Write the SNVs' verdicts into ``into``."""
-    ref = verdicts.ref.tobytes().decode("ascii")
-    alt = verdicts.alt.tobytes().decode("ascii")
+def _collect_snvs(keys: list[SourceKey], verdicts: SnvVerdicts, into: _Verdicts) -> None:
+    """Write the SNVs' verdicts, each CPRA as ogquery spelt it, into ``into``."""
     rows = zip(
-        keys, verdicts.label.tolist(), positions, ref, alt,
-        verdicts.effect_is_alt.tolist(), verdicts.reason.tolist(), strict=True,
+        keys, verdicts.cpra.tolist(), verdicts.effect_is_alt.tolist(), verdicts.reason.tolist(),
+        strict=True,
     )
-    for key, label, pos, r, a, is_alt, reason in rows:
-        if reason is not None:
+    for key, cpra, is_alt, reason in rows:
+        if cpra is None:
             into.dropped(key, reason)
             continue
-        into.formed(key, f"{label}:{pos}:{r}:{a}", is_alt)
+        into.formed(key, cpra, is_alt)
