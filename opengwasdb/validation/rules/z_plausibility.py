@@ -52,9 +52,9 @@ import numpy as np
 from opengwasdb.store_reader.associations.record import State, states
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
 from opengwasdb.store_reader.stats import z_critical
-from opengwasdb.validation.rule import Finding, Fold, Kind, Rule, Target
+from opengwasdb.validation.rule import Kind, Rule, Target
 from opengwasdb.validation.rules.associations import VALUES_AFTER
-from opengwasdb.validation.rules.release import severity_owed
+from opengwasdb.validation.rules.release import FoldByFormat
 from opengwasdb.validation.scans import ASSOCIATIONS, Block
 
 __all__ = [
@@ -203,19 +203,10 @@ def _genome_wide(target: Target) -> bool:
     return target.store.manifest.association_coverage is AssociationCoverage.GWAS
 
 
-@dataclass(frozen=True, kw_only=True)
-class _FoldByFormat(Fold[Block, np.ndarray]):
-    """A fold whose severity is the one the release's format owes (`severity_owed`)."""
-
-    def judged(self, target: Target, total: np.ndarray) -> Iterator[Finding]:
-        owed = severity_owed(target, self.severity)
-        for message in self.judge(target, total):
-            yield self.finding(target, message, None if owed is self.severity else owed)
-
-
 RULES: tuple[Rule, ...] = (
-    _FoldByFormat(
+    FoldByFormat(
         name=RULE,
+        deviation_lowers=True,
         kinds=Kind.GRID | Kind.CSR,
         after=VALUES_AFTER,
         when=_genome_wide,
