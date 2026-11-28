@@ -1893,8 +1893,11 @@ class TestVariantReference:
         )
 
         assert result.n_panel == 2
-        assert result.n_off_panel == 1, "both raw keys resolve to one variant"
         assert result.n_overflow == 0, "neither of two disagreeing rows is stored"
+        # Both raw keys resolve to one variant, which then holds no association, so
+        # it leaves the axis (#257).
+        assert result.n_off_panel_without_association == 1
+        assert result.n_off_panel == 0
 
         validation = validate_store(store)
         assert validation.ok, validation.errors
@@ -2254,12 +2257,10 @@ class TestVariantReferenceRsids:
         assert_hybrid_stores_match(two_pass, single_pass)
 
     def test_named_off_reference_row_without_an_association_is_not_stored(self, tmp_path):
-        """The axis-composition difference, pinned (issue #255, round 2). A named
-        off-reference row with no usable association is on the two-pass axis
-        (Pass 1 sees the variant stream) and off the single-pass one (an
-        off-reference variant's ALID is discovered from the associations the
-        build stores). The variant is absent, never present under a wrong name,
-        and every query both axes can answer alike is answered alike."""
+        """The reproduction of issue #255 round 2, which #257 settled: a named
+        off-reference row with no usable association is on neither axis. The
+        two-pass build sees it in Pass 1's union and drops it after Pass 2; the
+        single-pass build never discovers it (owner's ruling, 27 Nov 2026)."""
         vcf = make_vcf(
             tmp_path,
             "unusable_off",
@@ -2276,13 +2277,9 @@ class TestVariantReferenceRsids:
         panel.write_text(f"{HG38_ALID_1}\n", encoding="utf-8")
         two_pass, single_pass = _build_two_and_single(tmp_path, manifest, panel)
 
-        assert _hybrid_axis_rsids(two_pass) == {
-            HG38_ALID_1: "rsPANEL",
-            HG38_ALID_4: "rsDROPPED_OFF",
-        }
+        assert _hybrid_axis_rsids(two_pass) == {HG38_ALID_1: "rsPANEL"}
         assert _hybrid_axis_rsids(single_pass) == {HG38_ALID_1: "rsPANEL"}
-        assert validate_store(two_pass).ok
-        assert validate_store(single_pass).ok
+        assert_hybrid_stores_match(two_pass, single_pass)
 
     def test_lowercase_on_reference_row_keeps_its_name(self, tmp_path):
         """Issue #255, round 3: the Hybrid routing case-folds, so a lowercase

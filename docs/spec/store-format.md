@@ -438,7 +438,8 @@ through `place_union` (below), so the rule reaches it as it reaches a two-pass b
 logged by source key and counted, per Analysis, as `lift_collision` (or, for a row of a source already on the Store's assembly that spells a dropped site's key, `lift_ambiguous`) (Admission rules
 `admission/15`; the Hybrid fold's, in its `fold` stage, which since #258 is a guard only:
 every Variant Reference is harvested, so Pass 2 drops each collided row by its key and no
-build is known to reach the fold's own collision check; `build-ragged-ssf`'s, in its own gate,
+build is known to reach the fold's own collision check, which #257 kept, since a fold
+without it would place a collided row's statistics where Pass 2 had missed it; `build-ragged-ssf`'s, in its own gate,
 and counted by neither `n_unmapped` nor a manifest field). There is no `validate` rule: a Store
 holds only the ALIDs that survived, and cannot say which source loci were dropped, so the
 guarantee is the build's. A release built before #325 may hold such an ALID, with its
@@ -790,16 +791,37 @@ is part of the contract (issue #255):
   left unnamed with no rsid, even where a source named it.
 - Whatever its reference names, the resulting names are identical to the
   two-pass build's **for every variant both axes carry**, save that a variant
-  the reference names carries the reference's name. The axes
-  themselves need not be identical, and one difference is expected: the
-  single-pass axis is the reference plus the off-reference variants its sources
-  actually observe, while a two-pass `--reference-panel` axis also keeps a
-  source variant that has no usable association anywhere. Such a variant is
-  absent from the single-pass release rather than present under a wrong name,
-  and both releases answer alike every query the two axes share. A Hybrid build
-  whose reference has no source keys and whose manifest has an hg19 source
-  routes as the two-pass build does (#260, above), so its axis is the
-  `--reference-panel` axis, that variant included.
+  the reference names carries the reference's name.
+- **A Hybrid release's Ragged Overflow holds only variants with a stored
+  association (#257).** A variant off the Dense Component's axis that no
+  Analysis holds an association of — every source row of it unusable (`SE=0`,
+  a blank effect or SE), or every row dropped as a conflicting duplicate — is
+  on no Hybrid build's shared axis, and its rsid is not stored, because the
+  variant is not in the Store (owner's ruling, 27 Nov 2026). The two-pass build
+  (`--reference-panel`) finds such a variant in Pass 1's union, which reads
+  every source row before Association Admission judges it, and so does a
+  single-pass build that routes as the two-pass build does (a reference with no
+  source keys and an hg19 source, #260, above); a single-pass build finds one
+  only where its fold meets two spellings of a variant that disagree, or where
+  a `--reference-panel` narrows its reference. Each drops it once Pass 2 and
+  the fold have placed every association, and remaps the Overflow onto the axis
+  without it. The two build modes therefore write the same variant table and
+  arrays from the same sources and panel. A variant on the Dense Component's
+  axis is never dropped: an Analysis that does not observe it holds the
+  missing marker there (§15). Each dropped variant's ALID is listed, one a
+  line under the header `alid`, in `unassociated_variants.tsv` beside the
+  Admission record's `admission.json`, written only when there is one, and the
+  build's JSON summary counts them as `n_off_panel_without_association`;
+  `validate` warns of a release that holds one (`hybrid.overflow_associated`,
+  §20.0). No
+  Analysis's counts change: each of the variant's rows was dropped, and
+  counted, for its own reason. A single-pass build reports only the variants it
+  routed, so the count is not comparable across build modes; the Store is.
+  `rsid_conflicts.n_variants` counts only stored variants, so a disputed key
+  that reaches only a dropped variant is counted in `n_keys` and not in
+  `n_variants`. A release built before #257 by a two-pass build, or by a
+  single-pass build whose fold dropped every row of a variant, may hold such a
+  variant on its axis, with its rsid and no association.
 - A build that harvests (every single-pass build, and a two-pass build) MUST
   fail rather than publish a variant table that disagrees with the rsids the
   sources and its reference named. Two checks run before
@@ -3362,6 +3384,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `csr.shared_rows` | sequence | fold | an Overflow's `variant_index` addresses rows of the shared variant table |
 | `hybrid.partition` | sequence | fold | no Overflow association is at a Dense Component variant |
 | `by_variant.counts` | sequence | fold | each variant holds as many index rows as the sequence holds cells |
+| `hybrid.overflow_associated` | sequence | check, warning | every shared row off the Dense Component holds a Ragged Overflow association: a Hybrid release's Ragged Overflow holds only variants with a stored association (§4, #257). Read from the variant-centric index's runs, after `by_variant.counts` holds them to the sequence; names the count and the first such shared row. A **warning**, since `format_version` did not move with #257 and a two-pass release built before it may hold such variants, with their rsids and no association |
 | `associations.decodable` | grid, sequence | fold | every block's SE decodes under the declared plan |
 | `associations.se_infinite` | grid, sequence | fold, warning | names the cells of a `float16` `se` plane holding `+inf`, in a release before `format_version` 0.2.3 |
 | `associations.se_out_of_range` | grid, sequence | fold | from `format_version` 0.2.3, no decoded `se` is above 65,504, `+inf` included (§15) |
