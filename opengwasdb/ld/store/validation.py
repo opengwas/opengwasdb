@@ -59,7 +59,7 @@ from opengwasdb.ld.format.provenance import VALIDATION_RULES
 from opengwasdb.ld.store import layout
 from opengwasdb.store_reader.identity import VariantNormalisationError
 from opengwasdb.variants.normalise import chromosome_rank
-from opengwasdb.variants.ploidy import MALE_X_CODING, X_PARS
+from opengwasdb.variants.ploidy import MALE_X_CODING, NON_AUTOSOMES, X_PARS
 from opengwasdb.variants.sorted_spelling import sorted_alid_locus, sorted_identity
 
 #: Elements of a Near Band a rule reads at once: 8 Mi codes are 16 MiB.
@@ -834,7 +834,7 @@ def _provenance_ploidy(store: _Store) -> _Problems:
     filters = store.value("variant_filters")
     if not isinstance(filters, dict):
         raise _Unchecked("variant_filters", "provenance variant_filters is not an object")
-    held = [name for name, _, _ in store.chromosomes() if name in ("X", "Y", "MT")]
+    held = [name for name, _, _ in store.chromosomes() if name in NON_AUTOSOMES]
     ploidy = filters.get("ploidy", _MISSING)
     if not held:
         yield from _autosome_problems(filters.get("autosomes_only"), ploidy)

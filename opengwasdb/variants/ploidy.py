@@ -25,7 +25,18 @@ from typing import Final
 import numpy as np
 import numpy.typing as npt
 
-__all__ = ["MALE_X_CODING", "X_PARS", "Y_PARS", "PloidyError", "Zone", "span_zone", "zones"]
+from opengwasdb.store_reader.identity import AUTOSOMES
+
+__all__ = [
+    "MALE_X_CODING",
+    "NON_AUTOSOMES",
+    "X_PARS",
+    "Y_PARS",
+    "PloidyError",
+    "Zone",
+    "span_zone",
+    "zones",
+]
 
 
 class Zone(IntEnum):
@@ -46,7 +57,11 @@ Y_PARS: Final = ((10_001, 2_781_479), (56_887_903, 57_217_415))
 #: homozygote, 0 or 2 (owner ruling D1, 28 November 2026; ADR 0109).
 MALE_X_CODING: Final = "0/2"
 
-_AUTOSOMES: Final = frozenset(str(n) for n in range(1, 23))
+#: The canonical labels off the autosomes, each with a ploidy of its own: what a build holds
+#: beyond 1-22, what `variant_filters.ploidy` names, and where a panel block must keep one zone.
+NON_AUTOSOMES: Final = ("X", "Y", "MT")
+
+_AUTOSOMES: Final = frozenset(AUTOSOMES)
 
 
 class PloidyError(ValueError):

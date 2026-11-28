@@ -209,7 +209,7 @@ def test_the_build_s_pass_reads_windows_and_finds_the_whole_scan(
         return real(self, rows)
 
     monkeypatch.setattr(Genotypes, "rows", spy)
-    settings = Settings("test-panel", 20, None, True, threads=3)
+    settings = Settings("test-panel", 20, None, True, threads=3, sexes=plan.sexes)
     found = variant_set(plan.filesets, settings, plan.samples.n)
     assert asked, "the pass read no window"
     assert max(asked) <= thin

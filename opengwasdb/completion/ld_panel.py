@@ -21,7 +21,6 @@ no ALID. A variant whose ALID's `A1` is not its `EA` is re-signed for its `A1`
 when its block is read (`LDBlock.flipped`); a row with no `EA`, or whose `EA`
 is neither of its alleles, names none.
 """
-
 from __future__ import annotations
 
 import csv
@@ -55,23 +54,23 @@ from opengwasdb.store_reader.identity import (
     normalise_chromosome,
 )
 from opengwasdb.variants import CanonicalVariant, orient_to_canonical
-from opengwasdb.variants.ploidy import PloidyError, span_zone
+from opengwasdb.variants.ploidy import NON_AUTOSOMES, PloidyError, span_zone
 
 log = logging.getLogger(__name__)
 
 
 @dataclass
 class LDBlock:
-    block_id: str  # "{chr}/{block_name}"
+    block_id: str       # "{chr}/{block_name}"
     chrom: str
     start_bp: int
     end_bp: int
     tsv_path: Path
-    ld_path: Path | None  # None when the panel stores no LD matrix
+    ld_path: Path | None      # None when the panel stores no LD matrix
     ldeig_npz_path: Path | None
     n_ld_snps: int
     snp_ids: list[str]  # panel-native ids; see canonical_panel_alid
-    eaf: np.ndarray  # float64, length n_ld_snps, for the row's EA; NaN where absent
+    eaf: np.ndarray     # float64, length n_ld_snps, for the row's EA; NaN where absent
     #: Each row's canonical ALID, or None where it names none: an unparseable
     #: id, an indel the panel declares no reference for, or a row whose `EA`
     #: is not one of its alleles.
@@ -142,8 +141,7 @@ def canonical_panel_alid(snp_id: str, reference: str | None = None) -> str | Non
     chrom, pos_s, first, second = parts
     if len(first) != len(second):
         if reference is None or identity_allele(reference) not in {
-            identity_allele(first),
-            identity_allele(second),
+            identity_allele(first), identity_allele(second)
         }:
             return None
         alt = second if identity_allele(reference) == identity_allele(first) else first
@@ -263,7 +261,9 @@ def _open_indel_reference(path: str) -> _IndelReference:
 os.register_at_fork(after_in_child=_open_indel_reference.cache_clear)
 
 
-def _table_references(table: Path, chrom: str, start_bp: int, end_bp: int) -> dict[IndelKey, str]:
+def _table_references(
+    table: Path, chrom: str, start_bp: int, end_bp: int
+) -> dict[IndelKey, str]:
     """``key -> reference`` for the settled indels the table holds in one
     block's extent."""
     tabix = _open_indel_reference(str(table)).tabix
@@ -301,10 +301,8 @@ class BlockPlacement:
         named = "\n".join("" if alid is None else alid for alid in block.alids)
         digest = hashlib.sha256(named.encode() + block.flipped.tobytes()).hexdigest()
         return cls(
-            len(block.alids),
-            sum(alid is not None for alid in block.alids),
-            block.n_indels_placed,
-            digest,
+            len(block.alids), sum(alid is not None for alid in block.alids),
+            block.n_indels_placed, digest,
         )
 
     def require(self, block: LDBlock) -> None:
@@ -361,10 +359,8 @@ class PanelPlacement:
         provenance), the indels read and placed, and, per reason, those not
         placed, which sum to the difference. ``panel_snvs_unplaced``: per
         reason, the SNVs and substitutions not placed."""
-        source = (
-            next(iter(self.sources))
-            if len(self.sources) == 1
-            else ("mixed" if self.sources else "none")
+        source = next(iter(self.sources)) if len(self.sources) == 1 else (
+            "mixed" if self.sources else "none"
         )
         return {
             "panel_indels": {
@@ -382,29 +378,19 @@ class PanelPlacement:
             log.warning(
                 "LD panel %s/%s names no indel's reference (no REF column, no %s): "
                 "its %d indels are neither matched nor filled",
-                ld_dir,
-                ancestry,
-                INDEL_REFERENCE_TABLE,
-                self.n_indels,
+                ld_dir, ancestry, INDEL_REFERENCE_TABLE, self.n_indels,
             )
         elif self.n_indels:
             log.info(
                 "LD panel %s/%s: %d of %d indels placed by %s",
-                ld_dir,
-                ancestry,
-                self.n_placed,
-                self.n_indels,
-                ", ".join(sorted(self.sources)),
+                ld_dir, ancestry, self.n_placed, self.n_indels, ", ".join(sorted(self.sources)),
             )
         unplaced_snvs = sum(self.unplaced_snvs.values())
         if unplaced_snvs:
             log.warning(
                 "LD panel %s/%s: %d SNV rows are not placed (%s): they record no EA, "
                 "one that is neither of their alleles, or an id no ALID can spell",
-                ld_dir,
-                ancestry,
-                unplaced_snvs,
-                dict(self.unplaced_snvs),
+                ld_dir, ancestry, unplaced_snvs, dict(self.unplaced_snvs),
             )
 
 
@@ -488,10 +474,7 @@ def _read_block_tsv(tsv_path: Path) -> _BlockTable:
 #: no ALID can spell (an allele outside the alphabet, say), once any
 #: reference it needs is found.
 INDEL_UNPLACED_REASONS = (
-    "no_reference",
-    "no_effect_allele",
-    "effect_allele_not_an_allele",
-    "identity_invalid",
+    "no_reference", "no_effect_allele", "effect_allele_not_an_allele", "identity_invalid",
 )
 SNV_UNPLACED_REASONS = ("no_effect_allele", "effect_allele_not_an_allele", "identity_invalid")
 
@@ -518,7 +501,9 @@ class _Row:
     unplaced: str | None
 
 
-def _block_alleles(table: _BlockTable, chrom: str, indel_table: Path | None) -> _BlockAlleles:
+def _block_alleles(
+    table: _BlockTable, chrom: str, indel_table: Path | None
+) -> _BlockAlleles:
     """Each row's ALID and whether its A1 is not its EA (`_place_row`).
 
     An indel's reference is the row's `REF`, where the block has the column,
@@ -698,7 +683,7 @@ def _one_ploidy_zone(tsv_path: Path, chrom: str, table: _BlockTable) -> None:
         name = normalise_chromosome(chrom)
     except VariantNormalisationError:
         return  # not a chromosome label: the block's ALIDs already name nothing it could hold
-    if name not in ("X", "Y", "MT"):
+    if name not in NON_AUTOSOMES:
         return
     try:
         span_zone(name, table.min_bp, table.max_bp)
@@ -829,9 +814,7 @@ _HASH_WORKERS = 16
 
 
 def _hash_from(
-    paths: Sequence[Path],
-    pending: queue.SimpleQueue[int],
-    digests: list[str | None],
+    paths: Sequence[Path], pending: queue.SimpleQueue[int], digests: list[str | None],
     errors: list[Exception],
 ) -> None:
     """One hashing thread: `_sha256` of each path whose index it takes from ``pending``."""
@@ -882,9 +865,7 @@ def panel_digest(ld_dir: str | Path, ancestry: str) -> str:
     files = panel_input_files(ld_dir, ancestry)
     outer = hashlib.sha256()
     for path, digest in zip(files, _sha256_each(files), strict=True):
-        outer.update(
-            f"{path.relative_to(root).as_posix()}\n{path.stat().st_size}\n{digest}\n".encode()
-        )
+        outer.update(f"{path.relative_to(root).as_posix()}\n{path.stat().st_size}\n{digest}\n".encode())
     return outer.hexdigest()
 
 
@@ -918,7 +899,9 @@ class PanelIdentity:
         path of the same directory (a resumed run's). The caller has checked it has
         chromosomes (`check_panel_has_chromosomes`)."""
         digest = panel_digest(read_from or source.path, source.ancestry)
-        return cls(str(source.path), digest, str(Path(source.path) / source.ancestry), source.name)
+        return cls(
+            str(source.path), digest, str(Path(source.path) / source.ancestry), source.name
+        )
 
     @property
     def panel_id(self) -> str:
@@ -1008,18 +991,14 @@ def load_ld_eigenvectors(
                     "Block %s stores %d eigenvectors but %d are needed for %.3f "
                     "variance; using %.4f — panel is under-resolved for this "
                     "truncation",
-                    block.block_id,
-                    vecs.shape[1],
-                    k_wanted,
-                    thresh,
+                    block.block_id, vecs.shape[1], k_wanted, thresh,
                     float(cumvar[k - 1]) if k else 0.0,
                 )
             return vals[:k], vecs[:, :k]
         except Exception as exc:  # noqa: BLE001
             log.warning(
                 "Could not load %s: %s — falling back to LD matrix",
-                block.ldeig_npz_path,
-                exc,
+                block.ldeig_npz_path, exc,
             )
 
     return _load_from_ld_matrix(block, thresh)
@@ -1032,9 +1011,10 @@ def _load_from_ld_matrix(block: LDBlock, thresh: float) -> tuple[np.ndarray, np.
             f"an LD matrix to derive one from"
         )
     import pandas as pd
-
     try:
-        full = pd.read_csv(block.ld_path, header=None, delimiter="\t").values.astype(np.float64)
+        full = pd.read_csv(
+            block.ld_path, header=None, delimiter="\t"
+        ).values.astype(np.float64)
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"Cannot load LD matrix {block.ld_path}: {exc}") from exc
     return ld_pca(full, thresh)

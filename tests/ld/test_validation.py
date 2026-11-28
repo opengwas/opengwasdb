@@ -498,7 +498,7 @@ WAYS: dict[str, tuple[str, Callable[[Path], None], str]] = {
         edit_ld_store(lambda p: p.update(t_partner=p["t_far"] + 0.001)),
         "is above t_far",
     ),
-    "an autosome store that records a ploidy": (
+    "an autosome store that says autosomes_only false": (
         "provenance.ploidy",
         edit_ld_store(lambda p: p["variant_filters"].update(autosomes_only=False)),
         "holds the autosomes only, so autosomes_only is true",

@@ -26,6 +26,7 @@ from ogquery.ld.store import StoreReader, Variants
 
 import opengwasdb.ld
 from opengwasdb.ld.build import alleles, passes
+from opengwasdb.variants.ploidy import Zone
 
 variant_set = importlib.import_module("opengwasdb.ld.build.variant_set")
 
@@ -241,6 +242,39 @@ def test_an_mt_heterozygous_call_is_refused(tmp_path: Path) -> None:
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
 
 
+def test_mt_s_minor_allele_is_counted_over_one_copy_each(tmp_path: Path) -> None:
+    """Only haploid arithmetic drops this record: 765 of 771 samples carry ALT, so REF is the
+    minor allele on 6 MT copies (below the floor 10). Counted as diploid, REF would be 12 of 1,542
+    alleles (kept); with ALT halved but the total left at 1,542, the minor count would be 765."""
+    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
+    calls[0] = 2
+    calls[0, :6] = 0
+    calls[1] = 2
+    calls[1, :10] = 0  # REF on 10 copies: at the floor, kept
+    positions = mt_positions()
+    pgen = write(tmp_path / "mt", "MT", calls, positions=positions)
+    provenance = opengwasdb.ld.build(fx.inputs(pgen, mac_min_haploid=10), tmp_path / "store")
+    alids = table(tmp_path / "store").alid.tolist()
+    first, _ = first_record("MT", positions)
+    assert not any(a.startswith(first) for a in alids)
+    assert provenance["variants_dropped"]["mac"] >= 1
+    record = fx.pvar_lines()[1 + int(chr22()[1])].split("\t")
+    second = f"MT:{int(positions[1])}:{record[3]}:{record[4]}"
+    assert alt_frequency(tmp_path / "store", second) == pytest.approx(761 / 771, abs=1e-7)
+
+
+def test_a_missing_mt_call_is_refused_naming_its_record(tmp_path: Path) -> None:
+    """A heteroplasmic call is missing in the conversion; the builder never counts it as REF."""
+    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
+    calls[4, 9] = -9
+    positions = mt_positions()
+    pgen = write(tmp_path / "mt", "MT", calls, positions=positions)
+    record = fx.pvar_lines()[1 + int(chr22()[4])].split("\t")
+    with pytest.raises(opengwasdb.ld.InputError, match="missing genotype") as refused:
+        opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
+    assert f"MT:{int(positions[4])}:{record[3]}:{record[4]}" in str(refused.value)
+
+
 def males_keep(tmp_path: Path) -> Path:
     iids = [line.split()[0] for line in testdata.panel().psam.read_text().splitlines()[1:]]
     keep = tmp_path / "males.keep"
@@ -259,6 +293,27 @@ def test_y_is_built_from_males_alone_and_is_haploid(tmp_path: Path) -> None:
     assert alt_frequency(tmp_path / "s", prefix) == pytest.approx(30 / 386, abs=1e-7)
 
 
+def test_y_s_minor_allele_is_counted_over_the_males_copies(tmp_path: Path) -> None:
+    """380 of 386 males carry ALT: REF is on 6 Y copies, below the haploid floor 10, so the
+    record is dropped. Diploid arithmetic would count 12 REF alleles of 772 and keep it."""
+    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
+    calls[0] = 2
+    calls[0, np.flatnonzero(MALES)[:6]] = 0
+    pgen = write(tmp_path / "y", "Y", calls)
+    keep = males_keep(tmp_path)
+    opengwasdb.ld.build(fx.inputs(pgen, keep=keep, mac_min_haploid=10), tmp_path / "s")
+    prefix, _ = first_record("Y")
+    assert not any(a.startswith(prefix) for a in table(tmp_path / "s").alid.tolist())
+
+
+def test_y_with_a_missing_call_is_refused(tmp_path: Path) -> None:
+    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
+    calls[2, int(np.flatnonzero(MALES)[5])] = -9
+    pgen = write(tmp_path / "y", "Y", calls)
+    with pytest.raises(opengwasdb.ld.InputError, match="missing genotype"):
+        opengwasdb.ld.build(fx.inputs(pgen, keep=males_keep(tmp_path)), tmp_path / "s")
+
+
 def test_y_with_a_female_kept_is_refused(tmp_path: Path) -> None:
     calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
     pgen = write(tmp_path / "y", "Y", calls)
@@ -272,6 +327,19 @@ def test_a_y_record_in_a_y_par_is_refused(tmp_path: Path) -> None:
     pgen = write(tmp_path / "y", "Y", calls, positions=positions)
     with pytest.raises(opengwasdb.ld.InputError, match="kept on X"):
         opengwasdb.ld.build(fx.inputs(pgen, keep=males_keep(tmp_path)), tmp_path / "store")
+
+
+def test_each_zone_s_allele_total_is_its_copies() -> None:
+    """Worked by hand for 2 males and 3 females, one record per zone, the same calls in each:
+    the total is 2 x 5 = 10 alleles on an autosome, 1 + 1 + 2 + 2 + 2 = 8 on non-PAR X, and 5
+    copies on Y and MT (which diploid arithmetic would count as 10)."""
+    male = np.array([True, True, False, False, False])
+    sexes = alleles.Sexes(("m1", "m2", "f1", "f2", "f3"), male, np.ones(5, dtype=np.bool_))
+    g = np.tile(np.array([2.0, 0.0, 2.0, 0.0, 0.0]), (4, 1))
+    zone = np.array([Zone.DIPLOID, Zone.X_HEMIZYGOUS, Zone.Y_MALE, Zone.MT], dtype=np.int8)
+    alt, total = alleles.counts(zone, g, sexes, ["a", "x", "y", "mt"], fx.PANEL_ID)
+    assert total.tolist() == [10.0, 8.0, 5.0, 5.0]
+    assert alt.tolist() == [4.0, 3.0, 2.0, 2.0]
 
 
 # ------------------------------------------------------------------------------ the PC Check

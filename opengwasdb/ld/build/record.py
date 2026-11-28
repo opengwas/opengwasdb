@@ -32,7 +32,7 @@ from ogquery.ld.format import (
 from opengwasdb.ld.build.alleles import Sexes
 from opengwasdb.ld.build.variant_set import PASSING_FILTERS
 from opengwasdb.ld.format import Sourced
-from opengwasdb.variants.ploidy import MALE_X_CODING, X_PARS
+from opengwasdb.variants.ploidy import MALE_X_CODING, NON_AUTOSOMES, X_PARS
 from opengwasdb.version import __version__
 
 _STATUS: Final = Path("/proc/self/status")
@@ -115,7 +115,7 @@ def ploidy_record(
 ) -> dict[str, object] | None:
     """`variant_filters.ploidy` for a build whose Variant Set holds X, Y or MT, else None: the
     non-autosomes built, the sexes counted, the male X coding, the PARs and the haploid floor."""
-    others = [c for c in chromosomes if c in ("X", "Y", "MT")]
+    others = [c for c in chromosomes if c in NON_AUTOSOMES]
     if not others:
         return None
     return {

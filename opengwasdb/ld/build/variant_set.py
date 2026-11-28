@@ -43,7 +43,7 @@ from opengwasdb.store_reader.identity import (
 )
 from opengwasdb.variants.axis import alid_sort_key
 from opengwasdb.variants.normalise import chromosome_rank
-from opengwasdb.variants.ploidy import PloidyError, Zone, zones
+from opengwasdb.variants.ploidy import NON_AUTOSOMES, PloidyError, Zone, zones
 from opengwasdb.variants.sorted_spelling import (
     SortedIdentity,
     resolve_sorted_reversed_indels,
@@ -57,7 +57,7 @@ _ALLELE = re.compile(r"[ACGTacgt]+")
 _ALLELES = re.compile(r"[ACGTacgt]+(?:\t[ACGTacgt]+)*")
 _INFO_KEYS: Final = ("R2", "INFO")
 #: The chromosomes a build holds (ADR 0109): the autosomes, X, Y and MT.
-BUILT: Final = frozenset(AUTOSOMES) | {"X", "Y", "MT"}
+BUILT: Final = frozenset((*AUTOSOMES, *NON_AUTOSOMES))
 #: Labels that name a pseudoautosomal region apart from X: plink's `XY` (numeric `25`) and
 #: plink2's `--split-par` `PAR1`/`PAR2`. A PAR variant is kept on X (ADR 0109, D3).
 _PAR_LABELS: Final = frozenset({"XY", "PAR1", "PAR2", "25", "chrXY", "chr25"})
@@ -76,9 +76,9 @@ class Settings:
     threads: int = 1
     #: The MAC floor on Y and MT, where every sample carries one copy (ADR 0109, D6).
     mac_min_haploid: int = 10
-    #: The kept samples' sex, in the sample order (`alleles.Sexes`); None: unknown for every
-    #: sample, which only X outside the PARs and Y need.
-    sexes: alleles.Sexes | None = None
+    #: The kept samples, by IID in the sample order, with their sex (`alleles.Sexes`): X outside
+    #: the PARs and Y need the sex, and a refusal names the sample by its IID.
+    sexes: alleles.Sexes = field(kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -149,8 +149,6 @@ class Pass:
     pending: _Pending | None = None
     #: The fileset being read, open: the PC Check re-reads its windows' genotypes from it.
     reader: Genotypes | None = None
-    #: The kept samples' sex, in the sample order (`alleles.Sexes`).
-    sexes: alleles.Sexes | None = None
 
     @property
     def panel(self) -> str:
@@ -161,7 +159,12 @@ def variant_set(filesets: list[Fileset], settings: Settings, samples: int) -> Pa
     """Judge every record of `filesets` and return the Variant Set, chromosome by chromosome
     in the engine's order, with the counts of what was dropped. Refuses a missing call, after
     counting them all."""
-    state = Pass(settings, samples, sexes=settings.sexes or _unknown_sexes(samples))
+    if len(settings.sexes.iids) != samples:
+        raise InputError(
+            f"panel {settings.panel}: the pass reads {samples} kept samples, but is given the sex "
+            f"of {len(settings.sexes.iids)}"
+        )
+    state = Pass(settings, samples)
     for index, fileset in enumerate(filesets):
         with Genotypes(fileset) as genotypes:
             state.reader = genotypes
@@ -217,11 +220,6 @@ def _refuse_missing_calls(state: Pass) -> None:
         )
 
 
-def _unknown_sexes(samples: int) -> alleles.Sexes:
-    unknown = np.zeros(samples, dtype=np.bool_)
-    return alleles.Sexes(tuple(f"sample {i}" for i in range(samples)), unknown, unknown)
-
-
 def _chromosome(label: str, record: str, panel: str) -> str:
     """The engine's label of a record's chromosome: an autosome, X, Y or MT (build-inputs §2;
     ADR 0109). A PAR label is refused before the label is normalised: plink's numeric `25` is XY,
@@ -268,8 +266,7 @@ def _enter(state: Pass, name: str) -> _Pending:
         )
     _close_pending(state)
     if name == "Y":
-        assert state.sexes is not None, "variant_set always sets the samples' sex"
-        alleles.require_males(state.sexes, state.panel)
+        alleles.require_males(state.settings.sexes, state.panel)
     state.seen.add(name)
     state.pending = _Pending(name, -1)
     return state.pending
@@ -327,8 +324,7 @@ def _zones(state: Pass, block: Records, start: int, stop: int, name: str) -> npt
     except PloidyError as refused:
         raise InputError(f"panel {state.panel}: record {block.ids[start]}…: {refused}") from refused
     if (found == Zone.X_HEMIZYGOUS).any():
-        assert state.sexes is not None, "variant_set always sets the samples' sex"
-        alleles.require_known(state.sexes, name, state.panel)
+        alleles.require_known(state.settings.sexes, name, state.panel)
     return found
 
 
@@ -338,9 +334,8 @@ def _filters(
     """Which records pass filters 1–4, counting each dropped one under the first it fails; and
     each record's ALT allele count and allele total (`alleles.counts`)."""
     s = state.settings
-    assert state.sexes is not None, "variant_set always sets the samples' sex"
     zone = _zones(state, block, start, stop, name)
-    alt, total = alleles.counts(zone, g, state.sexes, block.ids[start:stop], s.panel)
+    alt, total = alleles.counts(zone, g, s.sexes, block.ids[start:stop], s.panel)
     floor = np.where(np.isin(zone, _HAPLOID), s.mac_min_haploid, s.mac_min)
     tests: list[tuple[str, Callable[[], npt.NDArray[np.bool_]]]] = [
         ("filter", lambda: _filter_column(block, start, stop, s.panel)),

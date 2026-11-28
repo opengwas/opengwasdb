@@ -36,6 +36,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from make_sex_file import SEX_NAME
 from test_panel.roots import root, tool
 from test_panel.tools import (
     conversion_args,
@@ -60,7 +61,6 @@ X_BCFS = (
     "hgdp1kgp_chrX_non_par.full.shapeit5_rare.bcf",
     "hgdp1kgp_chrX_par2.shapeit5_common.bcf",
 )
-SEX_NAME = "sex.tsv"
 
 
 def prefix(panel: str, chrom: int | str) -> Path:

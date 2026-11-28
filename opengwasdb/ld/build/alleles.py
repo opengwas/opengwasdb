@@ -25,6 +25,7 @@ import numpy as np
 import numpy.typing as npt
 from ogquery.ld.format import InputError
 
+from opengwasdb.ld.build.inputs import psam_column
 from opengwasdb.variants.ploidy import Zone
 
 #: plink's psam SEX codes. Anything else (0, NA, a blank) is unknown.
@@ -50,28 +51,12 @@ class Sexes:
         return int((~self.male & self.known).sum())
 
 
-def psam_sexes(psam: Path, panel: str) -> dict[str, str] | None:
-    """A psam's SEX code by IID, or None when it has no SEX column."""
-    lines = [line for line in psam.read_text().splitlines() if line.strip()]
-    header = [lines[0].split()[0].lstrip("#"), *lines[0].split()[1:]]
-    if "SEX" not in header:
-        return None
-    iid, sex = header.index("IID"), header.index("SEX")
-    out: dict[str, str] = {}
-    for line in lines[1:]:
-        fields = line.split()
-        if len(fields) != len(header):
-            raise InputError(f"panel {panel}: {psam.name} has a row of {len(fields)} fields")
-        out[fields[iid]] = fields[sex]
-    return out
-
-
 def sexes(psams: list[Path], iids: tuple[str, ...], panel: str) -> Sexes:
     """The kept samples' sex from every fileset's psam: a sample two psams give different known
     sexes is refused, since one of them is wrong and a build cannot say which."""
     found: dict[str, str] = {}
     for psam in psams:
-        _merge_known(found, psam_sexes(psam, panel) or {}, psam.name, panel)
+        _merge_known(found, psam_column(psam, "SEX", panel) or {}, psam.name, panel)
     codes = [found.get(iid, "") for iid in iids]
     return Sexes(
         iids,
