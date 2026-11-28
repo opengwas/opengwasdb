@@ -143,7 +143,7 @@ def settle_sites(
 def _settle(
     site: SourceSite, genome: CpraGenome, sequence: ReferenceSequence | None = None
 ) -> CpraVerdict:
-    label = _held_label(site.chromosome, genome)
+    label = held_label(site.chromosome, genome)
     return _decided(site, label, genome if sequence is None else sequence)
 
 
@@ -162,7 +162,7 @@ def _decided(site: SourceSite, label: str | None, sequence: ReferenceSequence) -
     return _dropped(_reason(result.status, site, indel=len(effect) != len(other)))
 
 
-def _held_label(
+def held_label(
     chromosome: str, genome: CpraGenome, held: Collection[str] | None = None
 ) -> str | None:
     """The site's primary contig label, or None for a site on any other contig."""
@@ -197,7 +197,7 @@ class _Settler:
 
     def label(self, chromosome: str) -> str | None:
         if chromosome not in self._labels:
-            self._labels[chromosome] = _held_label(chromosome, self._genome, self._held)
+            self._labels[chromosome] = held_label(chromosome, self._genome, self._held)
         return self._labels[chromosome]
 
     def prefetch(self, sites: Iterable[SourceSite]) -> None:

@@ -204,3 +204,53 @@ def test_a_remembered_snv_verdict_is_placed_at_each_sites_own_position(
     assert list(settled.values()) == [
         ok("1:9:G:T", True), ok("1:17:G:T", True), ok("1:18:G:T", True),
     ]
+
+
+def _planted_snvs() -> list[SourceSite]:
+    """Every pair of distinct bases, either case, declared or not, lifted or not, at a
+    base of each kind (A, C, G, T), at an `N`, past the contig's end, and off the
+    primary contigs."""
+    places = [("1", 2), ("1", 4), ("1", 9), ("1", 3), ("2", 5), ("1", 29), ("chr1", 9),
+              ("chrUn_KI270302v1", 5)]
+    pairs = [(e, o) for e in "ACGTa" for o in "ACGTg" if e.upper() != o.upper()]
+    return [
+        SourceSite(chrom, pos, e, o, declared=declared, lifted=lifted)
+        for chrom, pos in places
+        for e, o in pairs
+        for declared in (None, "other")
+        for lifted in (False, True)
+    ]
+
+
+def test_bulk_snv_settlement_agrees_with_the_per_site_one(genome: ByteGenome) -> None:
+    from opengwasdb.variants.cpra_bulk import SnvSites, settle_snvs
+
+    sites = _planted_snvs()
+    assert {genome.fetch("1", p - 1, p) for p in (2, 4, 9, 3)} == set("ACGT")
+    expected = [canonical_cpra(s.chromosome, s.position, s.effect, s.other, genome=genome,
+                               declared=s.declared, lifted=s.lifted) for s in sites]
+    assert {v.reason for v in expected} >= {
+        None, "ref_mismatch", "lift_reference_mismatch", "allele_not_reference",
+        "contig_not_primary", "lift_off_primary",
+    }  # the planted set reaches every SNV outcome
+    bulk = settle_snvs(
+        SnvSites(
+            np.asarray([s.chromosome for s in sites], dtype=object),
+            np.asarray([s.position for s in sites], dtype=np.int64),
+            np.frombuffer("".join(s.effect for s in sites).encode(), dtype=np.uint8),
+            np.frombuffer("".join(s.other for s in sites).encode(), dtype=np.uint8),
+            np.asarray([s.declared == "other" for s in sites]),
+            np.asarray([s.lifted for s in sites]),
+        ),
+        genome=genome,
+    )
+    got = [
+        dropped(reason) if reason is not None else ok(
+            f"{label}:{site.position}:{chr(ref)}:{chr(alt)}", bool(is_alt)
+        )
+        for site, label, ref, alt, is_alt, reason in zip(
+            sites, bulk.label, bulk.ref, bulk.alt, bulk.effect_is_alt, bulk.reason, strict=True
+        )
+    ]
+    assert got == expected
+    assert bulk.formed.tolist() == [v.formed for v in expected]

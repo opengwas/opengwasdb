@@ -22,9 +22,12 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 
+import numpy as np
+
 from opengwasdb.readers.orientation import routed_swap
 from opengwasdb.store_reader.identity import identity_allele
-from opengwasdb.variants.cpra import CpraGenome, Declared, SourceSite, settle_sites
+from opengwasdb.variants.cpra import CpraGenome, SourceSite, settle_sites
+from opengwasdb.variants.cpra_bulk import SnvSites, SnvVerdicts, settle_snvs
 from opengwasdb.variants.routing.keys import SourceKey, routing_key
 
 
@@ -63,38 +66,109 @@ def settle_placement(
 
     ``reoriented`` holds the sites whose lift swapped their A1 (#284), and ``lifted``
     the sites a lift placed: a lifted site whose declared REF GRCh38 contradicts is
-    `lift_reference_mismatch`, not `ref_mismatch`."""
-    sites = {
-        key: _projected_site(key, alid, key in reoriented, key in lifted, settlement)
-        for key, alid in lookup.items()
-    }
-    verdicts = settle_sites(sites.values(), genome=settlement.genome)
-    settled: dict[SourceKey, str] = {}
-    effect_is_alt: dict[SourceKey, bool] = {}
-    unformed: dict[str, str] = {}
-    for key, site in sites.items():
+    `lift_reference_mismatch`, not `ref_mismatch`. The SNVs are settled in bulk
+    (`settle_snvs`), every other site one at a time (`settle_sites`); the two agree."""
+    settled = SettledSites({}, frozenset(), {}, {})
+    snvs = _SnvColumns()
+    others: dict[SourceKey, SourceSite] = {}
+    for key, alid in lookup.items():
+        chrom, pos, a1, a2 = alid.split(":")
+        ref_first = _source_ref_is_a1(key) != (key in reoriented)
+        ref, alt = (a1, a2) if ref_first else (a2, a1)
+        declared = settlement.declares_reference(key)
+        if len(a1) == 1 and len(a2) == 1:
+            snvs.add(key, chrom, int(pos), alt, ref, declared, key in lifted)
+            continue
+        others[key] = SourceSite(
+            chrom, int(pos), effect=alt, other=ref,
+            declared="other" if declared else None, lifted=key in lifted,
+        )
+    flips = set(snvs.settle(settlement.genome, settled))
+    flips.update(_settle_others(others, settlement.genome, settled))
+    return SettledSites(settled.lookup, frozenset(flips), settled.effect_is_alt, settled.unformed)
+
+
+def _settle_others(
+    others: Mapping[SourceKey, SourceSite], genome: CpraGenome, into: SettledSites
+) -> list[SourceKey]:
+    """Settle every site but the SNVs, one at a time, into ``into``; returns the keys
+    Pass 2 flips."""
+    verdicts = settle_sites(others.values(), genome=genome)
+    flips = []
+    for key, site in others.items():
         verdict = verdicts[site]
         if verdict.cpra is None or verdict.effect_is_alt is None:
-            unformed[routing_key(key)] = str(verdict.reason)
+            into.unformed[routing_key(key)] = str(verdict.reason)
             continue
-        settled[key] = verdict.cpra
-        effect_is_alt[key] = verdict.effect_is_alt
-    flips = frozenset(
-        key for key, is_alt in effect_is_alt.items() if routed_swap(_reader_flipped(key), is_alt)
+        into.lookup[key] = verdict.cpra
+        into.effect_is_alt[key] = verdict.effect_is_alt
+        if routed_swap(_reader_flipped(key), verdict.effect_is_alt):
+            flips.append(key)
+    return flips
+
+
+class _SnvColumns:
+    """The placement's SNVs, gathered as columns for `settle_snvs`."""
+
+    def __init__(self) -> None:
+        self.keys: list[SourceKey] = []
+        self._chrom: list[str] = []
+        self._pos: list[int] = []
+        self._effect: list[str] = []
+        self._other: list[str] = []
+        self._declared: list[bool] = []
+        self._lifted: list[bool] = []
+
+    def add(
+        self, key: SourceKey, chrom: str, pos: int, effect: str, other: str,
+        declared: bool, lifted: bool,
+    ) -> None:
+        self.keys.append(key)
+        self._chrom.append(chrom)
+        self._pos.append(pos)
+        self._effect.append(effect)
+        self._other.append(other)
+        self._declared.append(declared)
+        self._lifted.append(lifted)
+
+    def settle(self, genome: CpraGenome, into: SettledSites) -> list[SourceKey]:
+        """Settle every SNV into ``into``; returns the keys Pass 2 flips."""
+        if not self.keys:
+            return []
+        verdicts = settle_snvs(
+            SnvSites(
+                np.asarray(self._chrom, dtype=object),
+                np.asarray(self._pos, dtype=np.int64),
+                np.frombuffer("".join(self._effect).encode("ascii"), dtype=np.uint8),
+                np.frombuffer("".join(self._other).encode("ascii"), dtype=np.uint8),
+                np.asarray(self._declared, dtype=bool),
+                np.asarray(self._lifted, dtype=bool),
+            ),
+            genome=genome,
+        )
+        return _collect_snvs(self.keys, self._pos, verdicts, into)
+
+
+def _collect_snvs(
+    keys: list[SourceKey], positions: list[int], verdicts: SnvVerdicts, into: SettledSites
+) -> list[SourceKey]:
+    """Write the SNVs' verdicts into ``into``; returns the keys Pass 2 flips."""
+    ref = verdicts.ref.tobytes().decode("ascii")
+    alt = verdicts.alt.tobytes().decode("ascii")
+    flips = []
+    rows = zip(
+        keys, verdicts.label.tolist(), positions, ref, alt,
+        verdicts.effect_is_alt.tolist(), verdicts.reason.tolist(), strict=True,
     )
-    return SettledSites(settled, flips, effect_is_alt, unformed)
-
-
-def _projected_site(
-    key: SourceKey, alid: str, swapped: bool, lifted: bool, settlement: CpraSettlement
-) -> SourceSite:
-    """The site ``key`` as it reads on GRCh38: the ALID's place and alleles, its `ref`
-    being the ALID's A1 exactly when the source's `ref` was A1 and the lift kept it so."""
-    chrom, pos, a1, a2 = alid.split(":")
-    ref_first = _source_ref_is_a1(key) != swapped
-    ref, alt = (a1, a2) if ref_first else (a2, a1)
-    declared: Declared = "other" if settlement.declares_reference(key) else None
-    return SourceSite(chrom, int(pos), effect=alt, other=ref, declared=declared, lifted=lifted)
+    for key, label, pos, r, a, is_alt, reason in rows:
+        if reason is not None:
+            into.unformed[routing_key(key)] = reason
+            continue
+        into.lookup[key] = f"{label}:{pos}:{r}:{a}"
+        into.effect_is_alt[key] = is_alt
+        if _source_ref_is_a1(key) == is_alt:  # `routed_swap`, for the reader's own flip
+            flips.append(key)
+    return flips
 
 
 def _source_ref_is_a1(key: SourceKey) -> bool:
