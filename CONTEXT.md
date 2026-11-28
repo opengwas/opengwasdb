@@ -280,6 +280,10 @@ An LD Store holds linkage disequilibrium (LD) per ancestry, in a form that can b
 The published LD of one **Source Panel** on one **Reference Assembly**, after **PC Adjustment**: its **Near Band**, its **Far Pairs**, its **Partner Rows** (0.2.0), its **Variant Set**, its **ALID Index** and its provenance, one per (Source Panel, Reference Assembly) (ADR 0087). It holds no individual-level data. Its aggregate statistics, such as A1 frequencies beside the sample count, carry some risk of membership inference, which the decision to publish LD accepts (ADR 0087).
 _Avoid_: LD panel, LD Reference Panel — the engine's **LD Reference Panel** is the resource reference completion reads to impute, which an LD Store is not; LD matrix, which is one read of an LD Store.
 
+**Y Store**:
+An **LD Store** of chromosome Y alone, built from one ancestry's males, since only males carry Y and an LD Store has one sample axis and one n (ADR 0109, decision 5). Clumping gives an Analysis's Y rows to its ancestry's Y Store and every other row to its ancestry's LD Store (`opengwasdb clump --ld-store-y`; store-format §18.1).
+_Avoid_: male LD Store, chrY panel.
+
 **Genotype Store**:
 A public Source Panel's existing pgen filesets plus a local sidecar holding its Variant Set, PC-adjustment data and provenance. LD is computed on the host with the same Pair Answers and Refusals as an LD Store; publishing the genotypes is a separate decision (owner, opengwas/ogld#18, 20–21 November 2026; ADR 0100). ogquery reads one, behind its `genotype` extra and from a local path only (opengwas/ogquery#11); opengwasdb builds and validates it, and `opengwasdb[ld-build]` installs that extra.
 _Avoid_: genotype cache — decoded calls are not retained.

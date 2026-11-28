@@ -97,11 +97,19 @@ between-sex covariance to every pair. Under 0/2 both sexes have mean 2p, and sex
    - Every sample in the five unrelated keeps is XX or XY: AFR 273/335, AMR 172/169, EAS 325/399,
      EUR 332/333, SAS 250/422.
 
-5. **Y is built from a males-only keep file.**
+5. **Y is built from a males-only keep file, and clumps against it.**
    - An LD Store has one sample axis and one n, and t_far depends on n, so a mixed keep is refused.
-   - A Y Store is therefore its own Store.
-   - Clumping a release against two LD Stores per ancestry, one for the genome and one for Y, is a
-     follow-up (Consequences).
+   - A **Y Store** is therefore its own LD Store: chromosome Y alone, from the ancestry's males.
+   - `opengwasdb clump` takes it per ancestry beside the ancestry's LD Store (`--ld-store-y
+     ANCESTRY=PATH`). An Analysis's Y rows go to the Y Store at r2 = its t_far, every other row to
+     the LD Store. A clump never crosses a chromosome, so the two never meet (store-format §18.1).
+   - A Y Store is refused for an ancestry with no LD Store, when its ploidy record is not
+     chromosomes `["Y"]` with no female, and when its `r_scale` is not its ancestry's LD Store's
+     (an Analysis's r codes keep one scale).
+   - The `clumps` attribute records it under `ld_stores_y`; `clumps.structure`, `clumps.greedy`
+     and `clumps.reclump` (`validate --ld-store-y`) hold it.
+   - Until a Y Store is built, Y rows clump `absent`: the LD Store holds no Y.
+   - The owner kept clumping Y in this ticket (stage-3 brief, 28 November 2026).
 
 6. **D5: PCs stay autosomal.**
    - The PC Check scans the autosomes only.
@@ -179,8 +187,8 @@ between-sex covariance to every pair. Under 0/2 both sexes have mean 2p, and sex
   decision.
 - **MT LD Store**: likewise, heteroplasmic calls are missing. A conversion that keeps only complete
   variants (plink2 `--geno 0`) is the plan's proposal.
-- Clumping a Store Release against a Y Store needs a second LD Store per ancestry in
-  `opengwasdb clump`'s mapping. Until then, Y rows clump `absent`.
+- `opengwasdb clump` and `validate` gain `--ld-store-y`; the `clumps` attribute gains
+  `ld_stores_y` (store-format §18.1). No release carried Clumps yet, so no release is affected.
 - Out of this repository: opengwasdb-stores `tools/ld-panel/` (sex into membership,
   `--update-sex`, PAR on X, per-copy EAF and MAC, X/Y/MT regions, `int(chrom)` fixes); and ogquery
   (the `VariantFilters` TypedDict gains `ploidy`). Neither is a format version change.

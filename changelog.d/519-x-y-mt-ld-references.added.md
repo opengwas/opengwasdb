@@ -25,6 +25,11 @@
   - **Pan-UKB import.** The importer now reads chrX. A variant that lifts into a GRCh38 PAR is
     lost and counted under `liftover_into_par`.
   - **Completion.** A completion now refuses a panel block whose extent crosses a PAR boundary.
+  - **Clumping Y.** `opengwasdb clump --ld-store-y ANCESTRY=PATH` clumps an Analysis's Y rows
+    against its ancestry's Y Store, a males-only LD Store of Y; every other row still goes to
+    `--ld-store`. The `clumps` attribute records it under `ld_stores_y` (`{}` when none is given),
+    and `opengwasdb validate --ld-store-y` re-clumps with it. Without a Y Store, Y rows are
+    marked absent, as before.
   - **Scripts.**
     - `scripts/ld/build_hgdp1kgp.py` converts X from phased v2's PAR1, non-PAR and PAR2 BCFs,
       concatenated, with `--update-sex`.

@@ -10,6 +10,7 @@ import json
 import shutil
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -151,6 +152,76 @@ def test_arrays_of_another_length_than_the_tier_fail_structure(
     create_array(group, "lead", ArrayRole.TOP_HIT_INDEX, data=lead[:-1], dtype="int32",
                  overwrite=True)
     assert _failed(store) == {"clumps.structure"}
+
+
+def _y_entry(store: Path, **change: object) -> dict[str, Any]:
+    """The EUR `ld_stores` entry's identity, as a Y Store entry records it, with `change`."""
+    entry = dict(zarr.open_group(str(store / CLUMPS), mode="r").attrs["clumps"]["ld_stores"]["EUR"])
+    for count in ("analyses", "rows_clumped", "rows_absent", "rows_ambiguous",
+                  "indel_rows_by_sorted_spelling"):
+        del entry[count]
+    return {**entry, **change}
+
+
+def _set_y_stores(store: Path, y_stores: object) -> None:
+    group = zarr.open_group(str(store / CLUMPS), mode="r+")
+    attribute = dict(group.attrs["clumps"])
+    if y_stores is None:
+        del attribute["ld_stores_y"]
+    else:
+        attribute["ld_stores_y"] = y_stores
+    group.attrs["clumps"] = attribute
+
+
+def test_a_clumped_store_records_its_y_stores_none_here(clumped: dict[str, Path]) -> None:
+    group = zarr.open_group(str(clumped["completed"] / CLUMPS), mode="r")
+    assert group.attrs["clumps"]["ld_stores_y"] == {}
+
+
+def test_a_y_store_entry_like_its_ld_store_s_passes_structure(
+    clumped: dict[str, Path], tmp_path: Path
+) -> None:
+    store = copied(clumped["completed"], tmp_path)
+    _set_y_stores(store, {"EUR": _y_entry(store)})
+    assert "clumps.structure" not in _failed(store)
+
+
+@pytest.mark.parametrize(
+    ("y_stores", "why"),
+    [
+        (None, "no ld_stores_y"),
+        ({"AFR": "y"}, "an ancestry with no LD Store"),
+        ({"EUR": "r_scale"}, "another r_scale"),
+        ({"EUR": "r2"}, "an r2 other than its t_far"),
+    ],
+)
+def test_a_y_store_record_that_cannot_be_fails_structure(
+    clumped: dict[str, Path], tmp_path: Path, y_stores: dict[str, str] | None, why: str
+) -> None:
+    store = copied(clumped["completed"], tmp_path)
+    if y_stores is None:
+        _set_y_stores(store, None)
+    else:
+        ((ancestry, edit),) = y_stores.items()
+        entry = _y_entry(store)
+        if edit == "r_scale":
+            entry = _y_entry(store, r_scale=int(entry["r_scale"]) * 2)
+        elif edit == "r2":
+            entry = _y_entry(store, r2=0.5)
+        _set_y_stores(store, {ancestry: entry})
+    assert _failed(store) == {"clumps.structure"}, why
+
+
+def test_a_recorded_y_store_not_given_to_validate_is_not_re_clumped_and_said_so(
+    clumped: dict[str, Path], tmp_path: Path
+) -> None:
+    """Re-clumped without its Y Store, an Analysis's Y rows would come back absent and differ
+    for the wrong reason; the rule names the missing `--ld-store-y` instead."""
+    store = copied(clumped["completed"], tmp_path)
+    _set_y_stores(store, {"EUR": _y_entry(store)})
+    result = validate_store(store, rules=CLUMP_RULES, ld_stores=EUR)
+    messages = " ".join(f.message for f in result.of("clumps.reclump"))
+    assert "no --ld-store-y EUR was given" in messages
 
 
 # ── clumps.markers ───────────────────────────────────────────────────────────
