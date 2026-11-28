@@ -3,6 +3,8 @@
 **Status: Accepted** (27 Nov 2026). The owner ruled on each decision on 27 Nov
 (Rulings, below). Nothing here is built yet: the build follows in epic #367's run as
 `format_version` 0.3.1, after #300's routing work in `opengwasdb.variants` has landed.
+One section is open: the owner's alternative spelling, alphabetical alleles with an
+I/D flag (below), measured for a decision; it changes no ruling.
 
 Issue [#479](https://github.com/opengwas/opengwasdb/issues/479), under epic #367. It
 amends [ADR 0079](0079-indel-alids-spell-the-reference-allele-first.md) (§1 the
@@ -468,6 +470,132 @@ error, which is inside one release.
    walkthrough.
 10. **Rebuild** every Store in epic #367's run, and re-run the measurement on the
     rebuilt Stores: no respelling, and no mixed observed/completion-added group.
+
+## Alternative considered: alphabetical alleles with an I/D flag (owner, 27 Nov) -- open
+
+**Open.** The rulings stand. This records the owner's question of 27 Nov and its
+measurement, for a decision.
+
+The scheme sorts an indel's alleles alphabetically, as an SNV's are, so A1 (the
+effect allele) is the alphabetically first allele of every variant. A fifth field
+carries the reference fact that allele order carries today: `1:1000:A:AGG:I` (the
+reference is the shorter allele, `A`), `1:1000:A:AGG:D` (the longer, `AGG`).
+Left-shift normalisation (§1) still runs underneath. Measured by
+`benchmarks/measure_indel_flag_scheme.py`, through the readers of §Context, on its 20
+Stores and 5 panel tables, at `dd68171a`
+(`docs/benchmark-output/opengwasdb_479_indel_flag_scheme.json`).
+
+**What it respells.** Every indel ALID gains the field: 27,722,373 indel rows in the
+13 reference-first Stores. The flag is defined on every one, the 2,111 unanchored
+delins and the 3,734 rows whose alleles are both longer than one base included,
+because an indel's alleles always differ in length. It is undefined only for alleles
+of one length: the 6,444 equal-length substitutions (6,395 in OGS-00011) keep four
+fields, as SNVs do. Nothing is lost: every row converts back to its reference-first
+ALID, and no two rows of a Store take one scheme ALID.
+
+**A1 flips.** A row's allele order changes, so its A1 flips and its statistics are
+re-signed, exactly when its reference sorts second: every anchored deletion (its
+shorter allele sorts first) and 1,101 unanchored delins.
+
+| Store (reference-first) | indels | A1 flips | % | observed indels | observed flips |
+|---|---:|---:|---:|---:|---:|
+| OGS-00001 | 16,102 | 7,632 | 47.4 | 0 | 0 |
+| OGS-00003 | 1,944,298 | 1,071,568 | 55.1 | 1,944,298 | 1,071,568 |
+| OGS-00004 | 3,373,064 | 1,646,356 | 48.8 | 3,373,064 | 1,646,356 |
+| OGS-00005 | 3,486,042 | 1,704,650 | 48.9 | 3,486,042 | 1,704,650 |
+| OGS-00006 | 471,223 | 325,947 | 69.2 | 0 | 0 |
+| OGS-00011 | 6,472,338 | 3,503,302 | 54.1 | 6,471,726 | 3,503,074 |
+| OGS-00024 | 2,210,189 | 1,083,469 | 49.0 | 0 | 0 |
+| OGS-00025 | 415,581 | 197,419 | 47.5 | 0 | 0 |
+| OGS-00026 | 486,484 | 232,841 | 47.9 | 0 | 0 |
+| OGS-00032 | 3,401,773 | 1,729,169 | 50.8 | 3,193,783 | 1,640,327 |
+| OGS-00033 | 5,445,279 | 2,778,362 | 51.0 | 5,088,852 | 2,600,140 |
+| **all 13** | **27,722,373** | **14,280,715** | **51.5** | **23,557,765** | **12,166,115** |
+
+OGS-00007 and OGS-00027 hold no indel. Rows a Ragged Store's completion added count as
+indels and not as observed. The seven sorted Stores (OGS-00009, -12 to -17) flip no A1:
+their alleles are already alphabetical. But their rows do not say which allele is the
+reference, and GRCh38 alone settles the flag for only 1,380,866 of their 14,875,713
+indels (9.3%); 13,494,767 fit both readings and 80 neither. They need the rebuild
+either way.
+
+**Panels.** A settled panel indel's sorted pair (its table's `allele1`, `allele2`)
+with the flag its `reference` column gives is the scheme ALID of the Store's spelling:
+all 7,731,423 settled indels of the five tables agree, with no failed round trip. The
+2,732,188 unsettled ones get no flag, as today they get no reference-first ALID. Every
+one of the 143 Store/Store and Store/panel pairs among the reference-first sources
+shares the same variants in both spellings (68,246,570 in all). The difference is on the LD side. Under
+reference-first, an LD Store's A1 flips, and its r is re-signed, for 3,841,243 of the
+panels' settled indels, their deletions (#462). Under the scheme an LD Store keeps the
+sorted A1 it has, and gains the flag.
+
+**SPDI and VRS: exact.** The flag names the reference (the shorter allele under `I`,
+the longer under `D`), so `(pos, ref, alt)`, and from it SPDI and VRS, follow as from a
+reference-first ALID. The round trip above is that recovery, on every row. SNVs and
+equal-length substitutions carry no reference in either spelling; SPDI reads theirs
+from the FASTA, as it would today.
+
+**Prefix twins: the flag is all that separates two variants.** An insertion and the
+deletion of the same sequence at one site, `1:50481:G:GGT` and `1:50481:GGT:G`, become
+`1:50481:G:GGT:I` and `1:50481:G:GGT:D`. A consumer that keeps four fields reads them
+as one variant, the defect ADR 0079 fixed. The reference-first Stores hold 2,111,987
+such sites, 4,223,974 rows (15.2% of their indel rows). Under reference-first the two
+differ in their first four fields, so no truncation merges them.
+
+**What it changes, by consumer.**
+
+- **ALID grammar (spec §4) and parsing.** An ALID would have four fields for an SNV
+  or a substitution and five for an indel. The alternative is a fifth field on every
+  ALID, which renames every SNV too. Today's reader takes exactly four:
+  - ogquery's `parse_canonical_alid` returns `None` for a five-field identifier, so a
+    lookup by one is not read as an ALID;
+  - `_identity_of` splits a stored ALID into four columns, which silently drops the
+    flag from an answer holding only indels, and fails on one that mixes the two
+    shapes.
+- **ogquery.** The parser, identity splitting, routing keys and the ALID sidecar's
+  lookups take the new grammar. `spells_indel_reference_first` and
+  `refuse_reference_first_indel` change meaning.
+- **Format and the 0.3.1 mechanism.** Changing the shape of every indel ALID and the
+  sign of half the indel statistics is incompatible under spec §21.1: a 0.3 reader
+  would misread it. So the scheme is a new series, 0.4.0, which a package without it
+  refuses by name. It is not the 0.3.1 ruled for normalisation, and §7's mechanism,
+  which keeps the 0.3 grammar, does not cover it.
+- **Stores.** A rebuild, re-signing 12,166,115 observed indel rows (51.6%) in the
+  reference-first Stores, where left alignment moves 16,369 and re-signs none.
+- **LD Stores (#462).** Smaller under the scheme: they keep their sorted A1 and add the
+  flag from the panel's reference, and re-sign no r. Under reference-first, #462
+  re-signs r for the panels' 3.84 M deletions.
+- **Completion's panel keys.** `indel_key`'s sorted pair plus the `reference` column
+  is already the scheme ALID, so `canonical_panel_alid`'s respelling would go. Under
+  reference-first it stays.
+- **Clients and `opengwasdb-stores`.** Every parser, regex and join on
+  `chr:pos:a1:a2` changes, and one that ignores a fifth field merges the prefix twins
+  silently. In exchange, A1 is alphabetical for every variant. Under reference-first a
+  client applies two rules (an SNV's alleles sorted, an indel's reference first), and
+  both can be read from the ALID alone.
+
+**Recommendation: keep reference-first, and do not adopt the flag.**
+
+1. The scheme puts the reference fact in a field a consumer can drop, and dropping it
+   is silent: 2.11 M sites in today's Stores would merge an insertion with its
+   deletion. Reference-first carries the same fact in the allele order, which every
+   four-field consumer keeps.
+2. It re-signs about half of all indel statistics (14.28 M rows) for no gain in
+   identity: all 143 joins are unchanged, and SPDI and VRS are exact either way.
+3. It needs a new ALID grammar and a new series, 0.4.0, against ruling 5's 0.3.1.
+
+Its advantages are real: one A1 rule for every variant, panel keys used as they are,
+and the largest, LD Stores keeping their A1 (3.84 M r values not re-signed). The LD
+cost belongs to #462, which can weigh re-signing r against keeping the panels' sorted
+order inside the LD Store and spelling ALIDs reference-first where they are read.
+
+**Decision for the owner.**
+
+- **(a) Keep reference-first, as ruled** (recommended).
+- **(b) Adopt the scheme as format 0.4.0.** That means a new ALID grammar in spec §4,
+  ogquery and the clients; a Store rebuild re-signing 14.28 M indel rows; and a rule
+  that makes a dropped flag loud where it can, such as a reader refusing a four-field
+  indel ALID. No rule reaches a client's own truncation.
 
 ## Rulings (27 Nov 2026)
 

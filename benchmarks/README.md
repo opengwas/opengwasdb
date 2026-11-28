@@ -1870,3 +1870,8 @@ At most 7 workers.
         --observed-predecessor OGS-00009=/data/opengwasdb/stores/OGS-00009/replaced/20261023T190459Z/store.opengwasdb \
         --panel-table ukb-eur=/data/opengwasdb/reference/ld/ukb/indel_reference.tsv.gz ... \
         --workers 7
+
+The run of 28 Nov 2026 at `dd68171a` (20 Stores, five panel tables; 22 min 39 s
+under host load, 3.5 GiB peak, counts identical to the first run's) is
+[`opengwasdb_479_indel_flag_scheme.json`](../docs/benchmark-output/opengwasdb_479_indel_flag_scheme.json),
+and ADR 0108's "Alternative considered" section reads it.
