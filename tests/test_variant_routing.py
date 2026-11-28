@@ -567,7 +567,7 @@ def test_place_sites_refuses_a_lifted_group_that_still_collides(tmp_path, monkey
     sites = [("1", 501, "A", "G"), ("1", 1_001, "A", "G")]
     # Fixture first: the two loci collide, and the real drop removes both.
     assert place_sites({"hg19": sites}, chain_file=chain, failure_threshold=1.0).alid == {}
-    monkeypatch.setattr(lift_module, "_drop_collisions", lambda lookup, reoriented: {})
+    monkeypatch.setattr(lift_module, "drop_lift_collisions", lambda lookup, reoriented: {})
 
     with pytest.raises(ValueError, match=r"place_sites: 1 ALID\(s\) .*1:5501:A:G"):
         place_sites({"hg19": sites}, chain_file=chain, failure_threshold=1.0)

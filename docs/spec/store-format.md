@@ -626,10 +626,15 @@ MUST be dropped, not resolved: a source of 9,000,000 rows cannot fail the way
 one Analysis can, and nothing in the file set says which of the two entries a
 probe's association belongs to. Every entry in such a group is dropped, with
 its associations — never one of them kept, chosen by position, allele order or
-row order — so no Analysis holds one `variant_index` twice (§11). The same
-refusal applies to a source that lists one variant under two entries without a
-lift, because it is the store's invariant that is at stake rather than the
-chain's. `build-ragged-besd` reports the drop on stdout and in
+row order — so no Analysis holds one `variant_index` twice (§11). Where the two
+entries are two source loci, it is §4's lift collision (#325), found by the one
+rule (`drop_lift_collisions`): each probe's rows there are counted as
+`lift_collision` and the Admission record's `lift_collisions.tsv` names each
+locus. The same refusal applies to a source that lists one variant under two
+entries, one locus's two allele orders after a lift or any two entries without
+one, because it is the store's invariant that is at stake rather than the
+chain's: those rows are counted as `off_axis`. `build-ragged-besd` reports
+either drop on stdout and in
 `provenance.lift` as `n_collisions` (entries dropped) and `n_collision_groups`
 (contested variants), beside `n_lifted`; a same-assembly build has no lift
 record to hold them, and carries the same two fields in the provenance's root
