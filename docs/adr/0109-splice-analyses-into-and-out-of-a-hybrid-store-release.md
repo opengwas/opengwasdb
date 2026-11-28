@@ -920,16 +920,21 @@ above left a choice to the code:
   peak.
 - **Counts restated in the manifests** come from what the release holds after the
   surgery: `analyses.tsv`'s `completion_n_imputed_total` (`n_imputed`,
-  `n_imputed_dense`) and `completion_n_missing_total` (`n_missing_off_panel`),
-  `completion_quality`'s kept rows (`n_missing_imputation_failed`), the axis and the CSR.
-  A kept Analysis whose count is blank is refused, never counted as 0. A per-Analysis
-  provenance list is filtered by `analysis_id`, or by index for `se_out_of_range` and
-  `crossover_overwritten`; one of any other length is refused. (Amended 28 Nov 2026 at
-  main's merge: #362 made a quality row a block's *attempts*, a crossover's overwritten
-  ones included and recorded in `crossover_overwritten`, so `n_imputed` is no longer the
-  kept rows' sum but the cells the kept Analyses hold. `n_missing_imputation_failed` has
-  no per-Analysis held count to restate it from; it is still the rows' sum, which is
-  exact only without overlapping blocks or overwritten missing attempts. Open, #522.)
+  `n_imputed_dense`) and `completion_n_missing_total` (`n_missing_off_panel`), the axis
+  and the CSR. A kept Analysis whose count is blank is refused, never counted as 0. A
+  per-Analysis provenance list is filtered by `analysis_id`, or by index for
+  `se_out_of_range` and `crossover_overwritten`; one of any other length is refused.
+  No count is restated from `completion_quality`: since #362 a row is a block's
+  *attempts*, a crossover's overwritten ones included, so its sums are not the cells held.
+  **`n_missing_imputation_failed` is a delta** (owner's ruling, 28 Nov 2026, #522):
+  SOURCE's total, less the on-panel cells each dropped Analysis's own Dense column holds
+  missing (less its imputed cells left out for their SE, which are on-panel and missing
+  too), plus, for an add, the Increment's total. Kept columns are carried unchanged and a
+  pruned variant is off-panel, so the delta is exact whenever SOURCE's total is. A
+  dropped Analysis with an *observed* cell left out for its SE is refused: in the planes it
+  is indistinguishable from an imputation-failed cell. No `validate` rule recounts this
+  total against the planes (#362's exact rules judge `analyses.tsv`'s per-Analysis
+  totals), and none is added here.
 - **Rho is carried only under this package's estimator record.** A matrix whose
   `grid_n` or `method` differs is refused: `write_rho_group` would restamp it. So is one
   whose `overflow_only` record ogquery's `recorded_overflow_only` refuses, missing

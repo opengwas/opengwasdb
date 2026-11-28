@@ -213,6 +213,9 @@ class SplicePlan:
     #: The imputed cells the kept Analyses hold, the sum of their
     #: `completion_n_imputed_total` (#362); None where SOURCE's Dense manifest states none.
     n_imputed_held: int | None
+    #: The imputation-failed cells the dropped Analyses hold, counted from their own Dense
+    #: columns (`_failed_dropped`); None where SOURCE's Dense manifest states no total.
+    n_failed_dropped: int | None
     #: The Rho Matrix's Overflow-only Analyses, renumbered; None where SOURCE has no Rho.
     rho_overflow_only: tuple[int, ...] | None
     clumped: bool
@@ -328,6 +331,7 @@ def plan_splice(
     analysis_map = IndexMap.keeping(keep)
     missing = _missing_off_panel(path, table.rows, keep)
     imputed = _imputed_held(path, table.rows, keep)
+    failed = _failed_dropped(path, ids, np.flatnonzero(~keep))
     rho = _carried_rho(path, analysis_map)
     shared_map, removed = _shared_map(root, analysis_map)
     return SplicePlan(
@@ -342,6 +346,7 @@ def plan_splice(
         n_dense=len(np.load(dense_to_shared_path(path), mmap_mode="r")),
         n_missing_off_panel=missing,
         n_imputed_held=imputed,
+        n_failed_dropped=failed,
         rho_overflow_only=rho,
         clumped=_recorded_ld_stores(root) is not None,
         subsets=tuple(sorted(_held_subsets(path))),
@@ -383,6 +388,46 @@ def _imputed_held(
     if "n_imputed" not in completion:
         return None
     return _kept_total(path, rows, keep, "completion_n_imputed_total", "n_imputed")
+
+
+def _failed_dropped(path: Path, ids: Sequence[str], dropped: np.ndarray) -> int | None:
+    """The imputation-failed cells the `dropped` Analyses hold: on-panel cells their own
+    Dense columns hold missing, less the imputed cells completion left out for their SE
+    (#338), which are on-panel and missing too. The Dense manifest's
+    `n_missing_imputation_failed` is restated as SOURCE's less this (owner's ruling,
+    #522): kept columns are carried unchanged and a pruned variant is off-panel, where
+    nothing is imputed, so the delta is exact whenever SOURCE's total is. Only the dropped
+    columns are read. None where the manifest states no total.
+
+    A dropped Analysis with an *observed* cell left out is refused: such a cell is missing
+    in the planes like an imputation-failed one, a crossover's may sit on a panel row, and
+    nothing records which, so the delta would be a guess."""
+    from ogquery.encoding.planes import DenseZPlane
+
+    from opengwasdb.completion.se_out_of_range import LeftOut
+
+    completion = _manifest(path / "dense" / "manifest.json")["provenance"].get("completion", {})
+    if "n_missing_imputation_failed" not in completion:
+        return None
+    try:
+        left_out = LeftOut.from_provenance(completion, len(ids))
+    except ValueError as error:
+        raise SpliceError(f"{path / 'dense' / 'manifest.json'}: {error}") from error
+    unsplit = [ids[int(a)] for a in dropped if left_out.observed[int(a)]]
+    if unsplit:
+        raise SpliceError(
+            f"{', '.join(map(repr, unsplit))} left out observed cells for their SE "
+            "(provenance.completion.se_out_of_range): in the planes they are missing like "
+            "imputation-failed cells, and nothing records which are on a panel row, so "
+            "n_missing_imputation_failed cannot be restated without them"
+        )
+    group = release_arrays(path / "dense")
+    on_panel = np.asarray(group["on_panel"][:]) == 1
+    z = DenseZPlane.open(group, open_store(path / "dense").manifest.encoding)
+    return sum(
+        int(np.isnan(z.column(int(a))[on_panel]).sum()) - int(left_out.imputed[int(a)])
+        for a in dropped
+    )
 
 
 def _kept_total(
@@ -1044,11 +1089,11 @@ def kept_pairs(analysis_map: IndexMap) -> np.ndarray:
     return packed_pair_index(kept[rows], kept[cols])
 
 
-def _splice_quality(plan: SplicePlan, staged: Path) -> dict[str, int]:
+def _splice_quality(plan: SplicePlan, staged: Path) -> None:
     """Write the staged release's `index.sqlite`: the source's `completion_quality`, read
     through the Store Reader, with the dropped rows removed and the kept renumbered (§4),
     by the rewrite's writer (`write_completion_quality`). The copy left the file out.
-    Returns the kept rows' `n_imputed` and `n_missing`."""
+    A row is a block's attempts (#362), so no count is restated from the rows."""
     from opengwasdb.index.release_index import ReleaseIndex
 
     with ReleaseIndex(plan.source / "dense") as index:
@@ -1065,13 +1110,7 @@ def _splice_quality(plan: SplicePlan, staged: Path) -> dict[str, int]:
         return [(*row[:at], int(mapped[row[at]]), *row[at + 1 :])
                 for row in rows if mapped[row[at]] >= 0]
 
-    columns, kept = write_completion_quality(
-        staged / "dense" / INDEX_FILENAME, schema, rows, edit=renumber
-    )
-    return {
-        "n_imputed": sum(int(row[columns.index("n_imputed")]) for row in kept),
-        "n_missing": sum(int(row[columns.index("n_missing")]) for row in kept),
-    }
+    write_completion_quality(staged / "dense" / INDEX_FILENAME, schema, rows, edit=renumber)
 
 
 def _splice_analyses(plan: SplicePlan, staged: Path) -> AnalysesTable:
@@ -1115,9 +1154,9 @@ class _Counts:
     """The new release's counts that its manifests restate."""
 
     n_overflow: int
-    quality: dict[str, int]
     missing_off_panel: int | None
     imputed: int | None
+    failed_dropped: int | None
 
 
 def _stamp_manifests(
@@ -1199,11 +1238,30 @@ def _dense_counts(provenance: dict[str, Any], counts: _Counts) -> None:
     completion = provenance.get("completion", {})
     for key, value in (
         ("n_imputed", counts.imputed),
-        ("n_missing_imputation_failed", counts.quality["n_missing"]),
         ("n_missing_off_panel", counts.missing_off_panel),
     ):
         if key in completion:
             completion[key] = value
+    if "n_missing_imputation_failed" in completion:
+        completion["n_missing_imputation_failed"] = _less_failed(
+            completion["n_missing_imputation_failed"], counts.failed_dropped
+        )
+
+
+def _less_failed(total: Any, dropped: int | None) -> int:
+    """SOURCE's `n_missing_imputation_failed` less the dropped Analyses' (`_failed_dropped`);
+    a total that is not a count, or one the dropped columns exceed, is refused."""
+    if dropped is None or not isinstance(total, int) or isinstance(total, bool):
+        raise SpliceError(
+            f"n_missing_imputation_failed is {total!r}: the spliced release restates it as "
+            "SOURCE's count less the dropped Analyses', and neither may be guessed"
+        )
+    if dropped > total:
+        raise SpliceError(
+            f"the dropped Analyses hold {dropped:,} imputation-failed cells, more than "
+            f"SOURCE's n_missing_imputation_failed ({total:,}): SOURCE's count is wrong"
+        )
+    return total - dropped
 
 
 # ── the post steps, each by its owner (§4) ────────────────────────────────────
@@ -1667,9 +1725,10 @@ def _surgery(
         with phases.phase("rho"):
             _splice_rho(plan, plan.source, staged)
     with phases.phase("tables"):
-        quality = _splice_quality(plan, staged)
+        _splice_quality(plan, staged)
         _splice_analyses(plan, staged)
-        counts = _Counts(n_overflow, quality, plan.n_missing_off_panel, plan.n_imputed_held)
+        counts = _Counts(n_overflow, plan.n_missing_off_panel, plan.n_imputed_held,
+                         plan.n_failed_dropped)
         _stamp_manifests(plan, staged, release_id, entry, counts)
 
 

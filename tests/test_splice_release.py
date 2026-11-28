@@ -503,6 +503,65 @@ def test_the_crossover_record_keeps_the_kept_analyses(
     }
 
 
+#: The fixture's imputation-failed cells, by Analysis: on-panel cells its Dense planes hold
+#: missing, counted once by hand from the seed's planes (`e`'s 9 attempts, 1 overwritten).
+FAILED_HELD = {"a": 0, "b": 0, "c": 0, "d": 0, "e": 8}
+
+
+def _completion(release: Path) -> dict[str, Any]:
+    manifest = json.loads((release / "dense" / "manifest.json").read_text())
+    completion: dict[str, Any] = manifest["provenance"]["completion"]
+    return completion
+
+
+def test_imputation_failed_is_restated_as_a_delta(
+    splice_seed: Path, spliced: dict[str, Any]
+) -> None:
+    """`n_missing_imputation_failed` is SOURCE's total less what the dropped Analyses hold,
+    counted from their own Dense columns (owner's ruling, #522)."""
+    assert _completion(splice_seed)["n_missing_imputation_failed"] == sum(FAILED_HELD.values())
+    assert _completion(spliced["path"])["n_missing_imputation_failed"] == sum(
+        FAILED_HELD[aid] for aid in KEPT)
+
+
+def test_imputation_failed_is_not_the_kept_quality_rows(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    """`c` and `d` have no quality row, yet a crossover overwrote 6 missing attempts of
+    each, and `e`'s row counts one overwritten attempt: the kept rows' sum (9) is not the
+    cells the kept Analyses hold (8)."""
+    dropped = ["c", "d"]
+    rows = _quality(splice_seed)
+    kept_rows = sum(int(row["n_missing"]) for key, row in rows.items() if key[0] not in dropped)
+    held = sum(n for aid, n in FAILED_HELD.items() if aid not in dropped)
+    assert {key[0] for key in rows}.isdisjoint(dropped)
+    assert kept_rows != held
+    out = tmp_path / "spliced.opengwasdb"
+    splice_release(splice_seed, out, drop=dropped, ld_stores=EUR,
+                   indexed_subsets=_subsets(splice_seed))
+    assert _completion(out)["n_missing_imputation_failed"] == held
+
+
+def test_a_dropped_analysis_with_observed_cells_left_out_is_refused(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    """An observed cell left out for its SE (#338) is missing in the planes like an
+    imputation-failed one, and nothing records which of them is on a panel row: the delta
+    cannot be taken, so the drop is refused, never guessed."""
+    copy = copied(splice_seed, tmp_path)
+    path = copy / "dense" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    record = manifest["provenance"]["completion"]["se_out_of_range"]
+    record["observed"][_index(splice_seed)["e"]] = 1
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(SpliceError, match=r"'e'.*se_out_of_range"):
+        plan_splice(copy, drop=DROPPED)
+
+
+def _index(release: Path) -> dict[str, int]:
+    return {aid: int(r["analysis_index"]) for aid, r in _rows(release).items()}
+
+
 def test_the_overview_names_the_new_release(spliced: dict[str, Any]) -> None:
     manifest = json.loads((spliced["path"] / "manifest.json").read_text())
     page = (spliced["path"] / "overview.html").read_text(encoding="utf-8")
