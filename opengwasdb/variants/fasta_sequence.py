@@ -86,7 +86,7 @@ class FastaSequence:
 
     def digest(self) -> str:
         """The SHA-256, in lower-case hex, of one ASCII line per primary contig the
-        FASTA holds, in the variant order (1-22, X, Y, MT): the contig's ALID
+        FASTA holds, in the variant order (1-22, X, Y, MT): the contig's
         chromosome label (spec §4), a tab, its length in bases, a tab, the lower-case
         hex SHA-256 of its upper-cased sequence, and a newline. Line wrapping,
         compression, case, contig naming (`chr1` or `1`) and contigs off the primary

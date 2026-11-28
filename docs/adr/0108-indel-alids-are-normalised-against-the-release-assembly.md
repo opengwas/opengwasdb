@@ -1,4 +1,4 @@
-# Every ALID is normalised REF:ALT on GRCh38, with statistics signed for ALT
+# Every variant is keyed by its CPRA: normalised REF:ALT on GRCh38, signed for ALT
 
 **Status: Accepted (27 Nov 2026), revised 28 Nov 2026.**
 
@@ -6,20 +6,28 @@
   GRCh38 at `format_version` 0.3.1, and that SNVs keep their alphabetical alleles
   (Rulings, below).
 - **28 Nov** ([#517](https://github.com/opengwas/opengwasdb/issues/517)). The owner
-  widened the rule. **Every** ALID, SNVs and substitutions included, is the normalised
-  VCF representation on GRCh38, `chrom:pos:REF:ALT`. Every statistic is signed for
-  ALT: the effect allele is ALT, and EAF is the ALT frequency. The format is
-  **0.4.0**.
+  widened the rule. **Every** variant's key, SNVs and substitutions included, is the
+  normalised VCF representation on GRCh38, `chrom:pos:REF:ALT`. Every statistic is
+  signed for ALT: the effect allele is ALT, and EAF is the ALT frequency. The format
+  is **0.4.0**.
 - **28 Nov, on the measurement.** These rulings follow from the measurement:
   - a row whose alleles do not include the GRCh38 base is dropped, never complemented;
   - an undeclared indel stays dropped (ruling 3 stands);
   - an equal-length substitution is trimmed first.
+- **28 Nov, owner, on #517.** The key is named **CPRA**, not ALID: ALID named the
+  alphabetical scheme this replaces. The docs, CONTEXT.md, the spec and 0.4.0's names
+  (manifest keys, the variant-table column and file names) say CPRA; code identifiers
+  are renamed in #517's slices as each is touched. CPRA formation lives in **ogquery**,
+  against a memory-mapped byte genome (§7).
+
+In this ADR, **ALID** names today's key, `chr:pos:A1:A2` (SNVs alphabetical, indels
+reference-first since 0.2.2), and **CPRA** the 0.4.0 key.
 
 The revision supersedes ruling 5 (0.3.1) and the alphabetical SNV rule. The 27 Nov
 spelling and the owner's I/D-flag spelling stay below as alternatives considered, with
 their numbers. Nothing is built yet: the build is #517's done-when (Implementation,
-below), after #300's routing work in `opengwasdb.variants` has landed. The naming
-utility, #518, builds on its owner.
+below), after #300's routing work in `opengwasdb.variants` has landed. #518, the tool
+that aligns a user's own table, builds on its owner.
 
 Issues [#479](https://github.com/opengwas/opengwasdb/issues/479) and #517, under epic
 #367. This ADR:
@@ -31,8 +39,8 @@ Issues [#479](https://github.com/opengwas/opengwasdb/issues/479) and #517, under
 - gives [ADR 0017](0017-long-allele-normalisation-and-hashing.md)'s first sentence the
   meaning its clarification of 27 Nov withdrew.
 
-LD Stores follow it (#462), and so does ogquery (#450). The numbers come from three
-scripts, each named with its output where it is used:
+LD Stores follow it (#462), and ogquery owns CPRA formation (§7). The numbers come
+from three scripts, each named with its output where it is used:
 
 - `benchmarks/measure_indel_normalisation.py` (indels, stage 1);
 - `benchmarks/measure_indel_flag_scheme.py` (the I/D flag);
@@ -261,15 +269,23 @@ build pays that once per page per host. Indels took 2.3 to 3.3 µs each. A build
 its sources, which are larger than the Store, so the lookup's share there is smaller
 still.
 
+### The query contract around it (owner, 28 Nov)
+
+- A Store is queried only by an rsid or a CPRA.
+- Every result carries the CPRA, REF and ALT, with beta and EAF signed for ALT and no
+  per-row orientation flag; users align their own tables first, with #518's tool.
+- rsids come from dbSNP, indexed as integers, with a per-Store alias index (#524), in
+  the same 0.4.0 step.
+
 ## Decision (revised 28 Nov 2026)
 
 ### 1. The rule: REF:ALT for every variant, signed for ALT
 
-A variant's ALID is `chrom:pos:REF:ALT`, its normalised VCF representation on the
-release's Reference Assembly, GRCh38. REF is the GRCh38 allele (§3), and an indel is
-trimmed and left-aligned (§2). This holds for SNVs, equal-length substitutions and
-indels alike, so one rule replaces today's two: alphabetical alleles for an SNV, the
-declared reference first for an indel (ADR 0079).
+A variant's key is its **CPRA**, `chrom:pos:REF:ALT`, its normalised VCF
+representation on the release's Reference Assembly, GRCh38. REF is the GRCh38 allele
+(§3), and an indel is trimmed and left-aligned (§2). This holds for SNVs, equal-length
+substitutions and indels alike, so one rule replaces today's two: alphabetical alleles
+for an SNV, the declared reference first for an indel (ADR 0079).
 
 **Every statistic is signed for ALT.** Beta, z and the direction of effect refer to
 ALT, and the Effect Allele Frequency is ALT's frequency. Every builder's orientation
@@ -289,7 +305,7 @@ anything.
 
 ### 2. The normal form: VCF's left shift (question 2)
 
-An indel's ALID is **trimmed and left-aligned** against GRCh38, as `bcftools norm -f`
+An indel's CPRA is **trimmed and left-aligned** against GRCh38, as `bcftools norm -f`
 does it:
 
 - shared trailing bases are dropped;
@@ -300,9 +316,10 @@ does it:
 VCF's padding base is kept, and REF stays first. **An equal-length substitution is
 trimmed first** (ruled 28 Nov): shared trailing, then leading bases go, so `CC:TC` is
 the SNV `C:T` and joins the SNV it is. Rule 1 then applies. Of the 6,444
-substitutions in the published Stores, 6,416 become SNVs (Context). The owner is
-`opengwasdb.variants.left_align.normalise_indel` (built, slice 2). It agrees with
-bcftools on all 10,000 Store indels checked
+substitutions in the published Stores, 6,416 become SNVs (Context). The owners are
+`normalise_indel` and, for the trim, `trim_alleles`, built in
+`opengwasdb.variants.left_align` (slice 2), which moves to ogquery (§7).
+`normalise_indel` agrees with bcftools on all 10,000 Store indels checked
 (`docs/benchmark-output/opengwasdb_479_left_align_verification.json`).
 
 Compared on one row set, the 23,557,748 REF-matching observed indels of the
@@ -318,13 +335,14 @@ widened ones (here over the Stores' observed and no-source rows), the median wid
 is 11 to 20 bases, and three widen by 501 to 1,999. The 2,044 unanchored delins are
 not shifted by either form; bcftools re-anchors them, and they are listed in the
 artifact. Left-shifted VCF is what nearly every source on the host already writes, so
-an ALID read off a VCF stays the ALID. A fully justified ALID would not be a VCF
+a CPRA read off a VCF stays the CPRA. A fully justified key would not be a VCF
 record. **Ruled 27 Nov: left shift.**
 
 ### 3. REF comes from GRCh38
 
-**The sequence is the release assembly's.** A build reads one FASTA, whose sequence
-digest the manifest names (§9). REF is settled once per site, as follows.
+**The sequence is the release assembly's.** A build reads one reference, the byte
+genome (§7), whose sequence digest the manifest names (§9). REF is settled once per
+site, as follows.
 
 - **A source that declares REF/ALT** (GWAS-VCF, harmonised GWAS-SSF's `hm_code` 10/11
   layout, FinnGen) is checked against the genome. A declared REF the genome does not
@@ -342,16 +360,19 @@ digest the manifest names (§9). REF is settled once per site, as follows.
 - **An indel** is left-shifted (§2) with its declared REF checked against the genome,
   and an undeclared indel is handled as §5 states.
 
-**A lift projects a variant's span, not its first base.** Today `lifted_rows` maps one
-base and, on a reverse-strand block, complements the alleles without reversing them.
-For a multi-base substitution, the span projection is built (`_place_span`, #479
-`fce1ea78`): both ends on one contig and strand, the right distance apart,
-reverse-complemented on a reverse-strand block. An indel is refused until its
-projection is built (`IndelLiftRefused`, slice 4a). That projection must:
+**A lift projects a variant's span, not its first base.** Until #479, `lifted_rows`
+placed every variant by its first base and, on a reverse-strand block, complemented
+the alleles without reversing them. #479 changed both. A multi-base substitution is
+placed by its span (`_place_span`, `ecbdd324`): both ends on one contig and strand, the
+right distance apart in the strand's direction, by `span_lift.span_target`, which the
+LD import shares (`5490c968`). On a reverse-strand block its alleles are
+reverse-complemented by the one projection every lift calls,
+`project_lifted_alleles`. An indel is refused until its projection is built
+(`IndelLiftRefused`, slice 4a). That projection must:
 
 1. map both ends of the reference allele's span, and require one chain block and one
-   strand for both (the LD import's `_span` checks chromosome, strand and distance, not
-   block identity);
+   strand for both (`span_target` checks contig, strand and distance, not block
+   identity);
 2. reverse-complement the alleles on a reverse-strand block;
 3. re-anchor on GRCh38, since reversal puts the anchor base on the right;
 4. check the projected REF against GRCh38, dropping a contradiction as
@@ -359,9 +380,9 @@ projection is built (`IndelLiftRefused`, slice 4a). That projection must:
 5. then trim and left-align, as for any indel.
 
 REF agreement shows only that the REF matches; the end-and-block check is what ties
-the projection to the source's variant. So the REF in an ALID is always GRCh38's.
+the projection to the source's variant. So the REF in a CPRA is always GRCh38's.
 
-**Identity stays (Reference Assembly, ALID).** An ALID is bound to its assembly.
+**Identity stays (Reference Assembly, CPRA).** A CPRA is bound to its assembly.
 Moving to T2T or a pangenome is a lift plus re-normalisation, and it may turn a GRCh38
 deletion into an insertion. No identity is claimed across assemblies. When the
 reference allele is the minor one, nothing changes: REF is the reference, not the
@@ -434,82 +455,101 @@ reason.
 
 ### 6. SPDI and VRS at the edges (question 6)
 
-Neither identifier is stored. A REF:ALT ALID *is* SPDI with VCF's padding base, so
-**SPDI** follows from it directly; its canonical (fully justified) form also needs the
-indel's right roll. **VRS 2.0** Alleles (`ga4gh:VA.…`) need the fully justified state
-and the chromosome's refget digest, a table of 25 constants per assembly. **Ruled
-27 Nov: both are computed on demand in ogquery (#450), behind an optional extra that
-reads a FASTA.** The roll (a `uint16` per indel row; none measured above 1,999) is not
-stored. Under REF:ALT an SNV's SPDI needs no FASTA, since REF is in its ALID.
+Neither identifier is stored: both are exact translations at the edges, not the key
+(owner, 28 Nov). A CPRA *is* SPDI with VCF's padding base, so **SPDI** follows from it
+directly; its canonical (fully justified) form also needs the indel's right roll.
+**VRS 2.0** Alleles (`ga4gh:VA.…`) need the fully justified state and the chromosome's
+refget digest, a table of 25 constants per assembly. **Both are computed on demand in
+ogquery (#450)**, and the right roll reads the byte genome that forms the CPRA (§7), so
+neither needs a FASTA or pysam. That replaces the 27 Nov ruling's "optional extra that
+reads a FASTA" (ruling 4). The roll (a `uint16` per indel row; none measured above
+1,999) is not stored. An SNV's SPDI needs no sequence, since REF is in its CPRA.
 
-### 7. One owner, built for the build
+### 7. One owner, in ogquery
 
-`opengwasdb.variants` owns every ALID. One function forms it from (chrom, pos,
-alleles, reference), and every builder, completion panel key, Variant Reference
-extraction and the LD import call it. Its parts:
+**Ruled 28 Nov (owner): CPRA formation lives in ogquery.** ogdb-api uses only ogquery,
+so the one owner goes there: `to_cpra`, which forms a CPRA from (chrom, pos, alleles)
+and the reference; the trim and left shift (`trim_alleles`, `normalise_indel`); and the
+reference reader. The engine's `opengwasdb.variants` calls it, and forms no CPRA of its
+own. Its parts:
 
-- **`opengwasdb/variants/left_align.py`** (layer 0, built), which holds:
+- **The reference: a memory-mapped uint8 byte genome.** GRCh38's 25 primary contigs,
+  one byte per base, about 3.1 GB, with a contig index and the sequence digest that
+  0.4.0 manifests name (§9). It is derived once from
+  `/data/opengwasdb/reference/grch38/GRCh38.primary.fa.gz` (from UCSC hg38, source sha256
+  `c1dd8706…527d4`, the source of the LD import's FASTA too), which stays the recorded
+  source, and it carries its own checksum and provenance. That FASTA's sequence digest
+  is `263979d2…789e258` (§9), computed through `FastaSequence` on 28 Nov. ogquery reads
+  the file with numpy alone, so it gains no pysam. Builds, ogquery and the API read the
+  same file, so all three spell a CPRA from one byte-identical reference, and workers
+  share one page-cache copy. An SNV's REF is an index into it. The API deploys ogquery
+  and the file; the clients call the API's alignment endpoint (#518).
+- **The normal form moves there.** `opengwasdb/variants/left_align.py` (layer 0,
+  built) is pure, and moves to ogquery as #517's first slice. It holds:
   - the `ReferenceSequence` protocol (`fetch(chrom, start, end) -> str`,
-    `digest() -> str`);
-  - its indexed-FASTA implementation, `FastaSequence`;
+    `digest() -> str`), which the byte genome implements;
+  - `trim_alleles(pos, ref, alt, *, keep=1)`, VCF's parsimony, which trims a
+    substitution (§2);
   - `normalise_indel(chrom, pos, ref, alt, *, sequence) -> (pos, ref, alt)`, which
     raises `ReferenceAlleleMismatch` for a declared reference the sequence does not
     carry.
-- **The genome held once.** GRCh38's primary contigs become one memory-mapped byte
-  (or 2-bit) array, a `ReferenceSequence`, so workers share one page-cache copy. An
-  SNV's REF is an array index into it.
+- **The FASTA reader stays in the engine.** `opengwasdb/variants/fasta_sequence.py`
+  (built) holds `FastaSequence`, which reads an indexed FASTA through pysam, imported
+  on use, and defines the digest in §9's words. The byte genome is derived and checked
+  through it, and the bcftools verification reads GRCh38 through it. It needs a `.fai`
+  and never writes one.
 - **REF looked up once per unique site**, on the union the build already forms, not
   per source row. Indels are left-shifted once each, memoised per distinct indel. The
   measured cost is in Context, "What REF:ALT changes".
 - **Orientation rides on routing.** Each routing entry carries whether the source's
   effect allele is ALT, so Pass 2 stays one pass.
-- **The callers pass the sequence.** `orient_to_canonical` and `canonical_alid` take it
-  as a required keyword, as `other_is_reference` was made required, so a caller that
-  forgets it fails at type-check and at run time.
-- **Panels and LD Stores are spelt once**, at panel build and LD import, through the
-  same function: completion's `canonical_panel_alid`/`indel_key`, the LD build
+- **The callers pass the reference.** `orient_to_canonical` and `canonical_alid`, as
+  they become CPRA functions, take it as a required keyword, as `other_is_reference`
+  was made required, so a caller that forgets it fails at type-check and at run time.
+- **Panels and LD Stores are spelt once**, at panel build and LD import, through
+  ogquery's `to_cpra`: completion's `canonical_panel_alid`/`indel_key`, the LD build
   (`ld/build/variant_set.py`, `ld/build/importing/lift.py`) and Variant Reference
-  extraction. Completion then unions REF:ALT ALIDs, so it no longer imputes a variant
-  observed under another spelling (§10). `sorted_spelling` retires with #462.
+  extraction. Completion then unions CPRAs, so it no longer imputes a variant observed
+  under another spelling (§10). `sorted_spelling` retires with #462.
 - **Readers.** The import lift's own FASTA reader (`_reference`, which scans a plain
-  gzip FASTA for one whole chromosome) gives way to the protocol with #462, when the
-  LD import also takes an indexed FASTA. `FastaSequence` needs a `.fai` and never
-  writes one.
-- **The lift.** The span projection (§3) has its own owner,
-  `opengwasdb/variants/span_lift.py` (layer 0). It provides
-  `project_indel_span(blocks, seq, chrom, pos, ref, alt)`, over a chain-block lookup
-  that returns the block holding a position, so both ends can be required to share
-  one. `build/liftover.py`'s `lifted_rows` and the LD import's `lift.py` both call it.
+  gzip FASTA for one whole chromosome) gives way to the byte genome with #462.
+- **The lift stays in the engine.** The span projection (§3) has its own owner,
+  `opengwasdb/variants/span_lift.py` (layer 0, built): `span_target` and
+  `reverse_complement`, which `build/liftover.py`, the GWAS-VCF projection
+  (`project_lifted_alleles`) and the LD import's `lift.py` all call. #517 adds
+  `project_indel_span(blocks, seq, chrom, pos, ref, alt)` there, over a chain-block
+  lookup that returns the block holding a position, so both ends can be required to
+  share one, with `seq` the byte genome.
 
 ### 8. Format 0.4.0
 
 **`format_version` 0.4.0, a new series.** The sign convention is why. A 0.3 reader
-would read ALT-signed statistics as signed for the ALID's first allele, a silent sign
+would read ALT-signed statistics as signed for the key's first allele, a silent sign
 error on every variant whose REF sorts first and on every indel. And under ADR 0105
 §2 and spec §21.1, a change a reader would misinterpret moves the series. A package
 without the 0.4 series refuses a 0.4.0 Store by name ("a release series this build does
 not implement"), as the 0.3 series is refused by 0.2 packages. This supersedes ruling 5
 (0.3.1), which covered indels only.
 
-- **Rebuild, never rewrite.** A respelt ALID can move a row, a re-signed row's every
+- **Rebuild, never rewrite.** A respelt key can move a row, a re-signed row's every
   statistic changes, and a merge makes two rows one, which ADR 0072's D5 must judge
   per Analysis from the source rows. So a 0.3 Store reaches 0.4.0 only by a rebuild
   from its sources. `rewrite-release` and the converter keep writing 0.3.0 and 0.2.0.
   Epic #367's rebuild of the 0.3.0 Stores runs at 0.4.0.
 - **Completion refuses a source older than 0.4.0.** Otherwise it would place REF:ALT
   panel variants, signed for ALT, beside A1-signed observed ones.
-- **The stamp.** `format_version_for` gains the REF:ALT feature: a release whose ALIDs
-  are REF:ALT and whose statistics are ALT-signed is 0.4.0. One stamped 0.4.0 without
-  the `alid_normal_form` entry (§9) disagrees with itself, which `manifest.format_stamp`
+- **The stamp.** `format_version_for` gains the REF:ALT feature: a release whose keys
+  are CPRAs and whose statistics are ALT-signed is 0.4.0. One stamped 0.4.0 without
+  the `cpra_normal_form` entry (§9) disagrees with itself, which `manifest.format_stamp`
   fails.
 - **New Validation Rules** (spec §20.0):
-  - `manifest.alid_normal_form`, the entry present and in its vocabulary;
+  - `manifest.cpra_normal_form`, the entry present and in its vocabulary;
   - `variant_table.indel_trimmed`, reference-free;
   - `variant_table.ref_alt` and `variant_table.indel_left_aligned`, a sampled REF
-    check and the left shift, judged when `validate --reference-fasta` names a FASTA
-    whose sequence digest is the release's.
+    check and the left shift, judged when `validate --reference` names a byte genome
+    (or a FASTA) whose sequence digest is the release's.
 
-  `validate` needs no FASTA otherwise: the manifest carries the sequence digest.
+  `validate` needs no reference otherwise: the manifest carries the sequence digest.
 - **Admission** gains `ref_mismatch`, `allele_not_reference` (strand flips included),
   `indel_reference_mismatch` and `lift_reference_mismatch`. The rule set's version
   moves.
@@ -519,14 +559,14 @@ not implement"), as the 0.3 series is refused by 0.2 packages. This supersedes r
 
 A package that knows 0.4.0 also reads the 0.3 and 0.2 series, so a process can still
 join a 0.3 Store with a 0.4 one. That join is worse than the indel miss the 0.3.1 guard
-was designed for: **an SNV whose REF sorts first keeps its ALID string, and its
+was designed for: **an SNV whose REF sorts first keeps its key string, and its
 statistics change sign**. A join on the string matches, and silently mis-signs. The
 guard of 27 Nov is kept, and its vocabulary widens.
 
-**The fact: a manifest entry, `alid_normal_form`, required from 0.4.0.**
+**The fact: a manifest entry, `cpra_normal_form`, required from 0.4.0.**
 
 ```json
-"alid_normal_form": {
+"cpra_normal_form": {
   "alleles": "ref_alt",
   "signed_for": "alt",
   "indels": "left_aligned",
@@ -546,16 +586,18 @@ guard of 27 Nov is kept, and its vocabulary widens.
   The derivation is one function of the Store Reader's, so no caller reads the stamp
   for it.
 - `sequence.digest` is `ReferenceSequence.digest()`, a digest of the sequence, not of
-  the FASTA file, so one sequence recompressed or re-wrapped gives one digest. It is
+  the FASTA file, so one sequence recompressed, re-wrapped or written as the byte genome
+  gives one digest. It is
   defined, in these words in `FastaSequence.digest` too, as: The SHA-256, in
   lower-case hex, of one ASCII line per primary contig the FASTA holds, in the variant
-  order (1-22, X, Y, MT): the contig's ALID chromosome label (spec §4), a tab, its
+  order (1-22, X, Y, MT): the contig's chromosome label (spec §4), a tab, its
   length in bases, a tab, the lower-case hex SHA-256 of its upper-cased sequence, and
   a newline. Line wrapping, compression, case, contig naming (`chr1` or `1`) and
   contigs off the primary assembly do not enter it. For the LD import's UCSC hg38
   (sha256 `c1dd8706…527d4`) it is `263979d2…789e258`, computed both through
   `FastaSequence` and from the gzip source
-  (`docs/benchmark-output/opengwasdb_479_left_align_verification.json`). REF and left
+  (`docs/benchmark-output/opengwasdb_479_left_align_verification.json`), and the
+  installed `/data/opengwasdb/reference/grch38/GRCh38.primary.fa.gz` gives the same. REF and left
   alignment are relative to a sequence, so two releases spelt against different
   sequences are different forms. The file's sha256 stays in
   `provenance.reference_sequence`.
@@ -569,10 +611,10 @@ guard of 27 Nov is kept, and its vocabulary widens.
 
 **The owners, all in ogquery's Store Reader, because every reader opens through it.**
 
-1. `ogquery.format.AlidNormalForm` and `alid_normal_form(manifest)`: the form of a
-   release or an LD Store, from the entry or the stamp. `StoreRelease.alid_normal_form`
+1. `ogquery.format.CpraNormalForm` and `cpra_normal_form(manifest)`: the form of a
+   release or an LD Store, from the entry or the stamp. `StoreRelease.cpra_normal_form`
    and the LD Store reader expose it.
-2. `ogquery.format.require_joinable(a, b)` raises `AlidNormalFormMismatch` when two
+2. `ogquery.format.require_joinable(a, b)` raises `CpraNormalFormMismatch` when two
    forms differ. It names both releases, both forms, and the remedy: rebuild the older
    Store. There is no override. **Every join the package makes calls it before
    comparing a key**:
@@ -582,21 +624,21 @@ guard of 27 Nov is kept, and its vocabulary widens.
    - any ogquery query that takes two releases.
 3. **At open**, `open_release` and the LD Store's open record each opened release's form
    in a process-wide registry. Opening a release whose form differs from one already
-   open in the process issues `MixedAlidNormalForms`.
+   open in the process issues `MixedCpraNormalForms`.
    - It is a `UserWarning` subclass, sent through `warnings.warn` and the log, naming
      both releases and both forms, once per pair of forms.
    - It warns rather than refuses because opening two releases is not a join:
      `validate` over many Stores, the catalogue generators in `opengwasdb-stores`.
    - A caller that joins makes it an error with
-     `warnings.simplefilter("error", MixedAlidNormalForms)`. `ogdb`'s commands that open
+     `warnings.simplefilter("error", MixedCpraNormalForms)`. `ogdb`'s commands that open
      more than one release do so.
 4. **Answers name their effect allele.** Every resolved row already carries
    `effect_allele` (`resolve_rows`): ALT on a 0.4.0 release, A1 on an older one. An
    `Associations` answer carries its release's form. So a tool joining two answers can
    call `require_joinable`, or align on the named effect allele, which is correct
    across forms.
-5. **An indel miss is never bare.** On a 0.4.0 release, an untrimmed indel ALID is
-   refused, naming the trimmed one (reference-free). An absent indel ALID is reported
+5. **An indel miss is never bare.** On a 0.4.0 release, an untrimmed indel CPRA is
+   refused, naming the trimmed one (reference-free). An absent indel CPRA is reported
    absent with a diagnostic naming the release's form.
 
 **What an older package does: it refuses.** A package without the 0.4 series refuses
@@ -611,7 +653,7 @@ its indels against a reference-first one, where every deletion misses.
 **Ruled 27 Nov: no repair and no erratum.** Seven Stores have a completion that imputed
 an indel a source had observed under another spelling: 121 groups, and 70,256
 Analysis-variant pairs holding both an observed and an imputed cell (Findings). They
-keep them until epic #367's rebuild. The rebuild spells panel and Store ALIDs through
+keep them until epic #367's rebuild. The rebuild spells panel and Store CPRAs through
 one function (§7), so completion unions one spelling of each variant and imputes no
 observed one. Re-running `benchmarks/measure_indel_normalisation.py` on the rebuilt
 Stores must find no merge group holding an observed and a completion-added row. §9's
@@ -619,13 +661,14 @@ check does not catch this error, which is inside one release.
 
 ## Implementation: #517's done-when
 
-Slices 2 (the left-align owner) and 4a (the lift's refusal of an indel, and the span
-placement of a substitution) are built on `orch/367/479`. The rest:
+Slices 2 (the normal-form owner, `left_align.py`, pure, beside the FASTA reader
+`fasta_sequence.py`) and 4a (the lift's refusal of an indel, and the span placement of
+a substitution through `span_lift.py`) are built on `orch/367/479`. The rest:
 
 1. **This ADR records the rule** (done here). CONTEXT.md's A1/A2 vocabulary becomes
    REF/ALT and effect allele when #517 lands. A note marks it planned. Spec §2 (the
-   `alid_normal_form` entry), §4 (the ALID), §9 (signed for ALT) and §21 (0.4.0) change
-   with the build.
+   `cpra_normal_form` entry), §4 (the CPRA, replacing the ALID), §9 (signed for ALT) and
+   §21 (0.4.0) change with the build.
 2. **Measured before the build lands** (done here). Per Store:
    - SNV ALIDs respelt and variants re-signed;
    - "neither allele is the reference" rows;
@@ -634,30 +677,34 @@ placement of a substitution) are built on `orch/367/479`. The rest:
    - the lookup's build-time cost.
 
    The numbers are in Context, "What REF:ALT changes".
-3. **One owner in `opengwasdb.variants`** forms every ALID from (chrom, pos, alleles,
-   reference): the memory-mapped genome, the per-site REF lookup on the union, and
-   `normalise_indel`. Every builder, completion panel key, Variant Reference extraction
-   and the LD import call it. `span_lift.py` replaces the indel refusal. A GRCh38 FASTA
-   of the primary contigs is installed under `/data/opengwasdb/reference` with its file
-   sha256 and sequence digest.
-4. **Every builder writes 0.4.0**: REF:ALT ALIDs and ALT-signed statistics, with
-   orientation carried on routing. It records `alid_normal_form` and
-   `provenance.reference_sequence`. `--reference-fasta` is required on every build and
+3. **One owner in ogquery** forms every CPRA (§7): `to_cpra`, the trim and left shift,
+   and the byte-genome reader, numpy only. The first slice moves
+   `opengwasdb/variants/left_align.py` there (already pure; the FASTA reader is apart,
+   in `fasta_sequence.py`), and derives the byte genome from
+   `/data/opengwasdb/reference/grch38/GRCh38.primary.fa.gz` with its checksum,
+   provenance and sequence digest. The engine's `opengwasdb.variants` calls it for the
+   per-site REF lookup on the union, and every builder, completion panel key, Variant
+   Reference extraction and the LD import go through it. `span_lift.py` gains the
+   indel projection, which replaces the indel refusal.
+4. **Every builder writes 0.4.0**: CPRAs and ALT-signed statistics, with orientation
+   carried on routing. It records `cpra_normal_form` and
+   `provenance.reference_sequence`. The byte genome is required on every build and
    `complete-*`, and completion refuses older sources. Each new Admission reason (§8)
    is counted, and each new Validation Rule is in spec §20.0. Tests fail first.
 5. **ogquery reads 0.4.0**, and ships before any 0.4.0 Store is written. It brings:
    - the 0.4 series in `SUPPORTED_FORMAT_VERSIONS` and `WRITTEN_FORMAT_VERSIONS`;
-   - §9's `AlidNormalForm`, `require_joinable` and `MixedAlidNormalForms`;
+   - §9's `CpraNormalForm`, `require_joinable` and `MixedCpraNormalForms`;
    - effect = ALT in `resolve_rows`;
-   - the indel diagnostics.
+   - the indel diagnostics;
+   - CPRA formation itself (item 3).
 
    Packages without the 0.4 series refuse 0.4.0, which they already do. opengwasdb's
    `ogquery` floor moves to that release.
 6. **The package's joins call `require_joinable`**: completion,
    `clumps.open_ld_stores`, the source-fidelity check. `ogdb`'s multi-release commands
-   make `MixedAlidNormalForms` an error.
+   make `MixedCpraNormalForms` an error.
 7. **LD Stores (#462)** adopt the same identity and sign convention, r signed for ALT,
-   in one LD Store format step, with the `alid_normal_form` entry. The Pan-UKB import
+   in one LD Store format step, with the `cpra_normal_form` entry. The Pan-UKB import
    takes the span lift.
 8. **`opengwasdb-stores` and the clients** (opengwasr, opengwaspy) follow, with their
    docs: the catalogue, the query walkthrough and the vocabulary.
@@ -817,7 +864,8 @@ differ in their first four fields, so no truncation merges them.
 3. Undeclared indels: **keep dropping them**. *Stands* (§5; #517's "settled by the
    genome" was an error, corrected 28 Nov).
 4. SPDI/VRS: **computed on demand in ogquery**, behind a FASTA-reading extra; the roll
-   is not stored. *Stands.*
+   is not stored. *Revised 28 Nov:* computed in ogquery from the byte genome, with no
+   FASTA-reading extra (§6, §7).
 5. Format: **0.3.1**, with §9's mechanism. *Superseded 28 Nov:* **0.4.0** (§8). The
    join guard stays, for packages that read both series.
 6. The completion error: **no repair or erratum**; the rebuild, with one owner for
@@ -830,18 +878,23 @@ Further rulings of 28 Nov, on the measurement of REF:ALT:
 8. **Strand flips: drop, never complement.** A row whose alleles do not include the
    GRCh38 base is dropped as `allele_not_reference` (§4).
 9. **Equal-length substitutions are trimmed first** (§2), then rule 1 applies.
+10. **The key is named CPRA**, and **CPRA formation lives in ogquery**, reading a
+    memory-mapped uint8 byte genome with numpy (owner; §7).
 
 ## Further proposals (outside this decision)
 
 - **Trim equal-length substitutions.** *Ruled 28 Nov, now §2:* 6,416 of the
   6,444 in the published Stores become SNVs.
 - **Require a FASTA for an SNV-only build too.** *Resolved by #517:* every build forms
-  REF from the genome, so every build reads one.
+  REF from the genome, so every build reads the byte genome.
 
 ## Consequences
 
-- **Every build reads a GRCh38 FASTA.** The host has none under
-  `/data/opengwasdb/reference`, so one is installed there with its checksum first.
+- **Builds, ogquery and the API read one GRCh38 byte genome** (§7), derived from
+  `/data/opengwasdb/reference/grch38/GRCh38.primary.fa.gz` (installed 28 Nov). ogquery
+  owns CPRA formation and reads the genome with numpy, gaining no pysam.
+- **The key is called CPRA.** The docs, CONTEXT.md, the spec and 0.4.0's names say so;
+  ogquery, the clients and `opengwasdb-stores` follow in their lanes.
 - **Every 0.3 Store is rebuilt to 0.4.0.** About half its SNVs are respelt, the half
   whose REF sorts second. About the other half are re-signed, with every reference-first
   indel (Context, "What REF:ALT changes"). Indels respelt by left alignment, and their
@@ -857,4 +910,5 @@ Further rulings of 28 Nov, on the measurement of REF:ALT:
 - **A package without the 0.4 series refuses a 0.4.0 Store.** A package with it refuses
   a join across forms in its own code, and warns by name when a process opens releases
   of two forms (§9).
-- **Clients' A1/A2 vocabulary becomes REF/ALT and effect allele.**
+- **Clients' A1/A2 vocabulary becomes REF/ALT and effect allele**, and a Store is
+  queried by rsid or CPRA (#524), a user's own table aligned first (#518).
