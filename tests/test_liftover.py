@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import pytest
-from liftover_fixtures import STRAND_CHAIN_SIZE, write_two_strand_chain
+from liftover_fixtures import (
+    STRAND_CHAIN_SIZE,
+    write_cross_chromosome_chain,
+    write_two_strand_chain,
+)
 
 from opengwasdb.build.liftover import (
     IndelLiftRefused,
@@ -147,6 +151,52 @@ def test_an_indel_on_a_forward_strand_block_is_refused_too(tmp_path, indel):
     chain = write_two_strand_chain(tmp_path / "hg19ToHg38.chain")
     with pytest.raises(IndelLiftRefused, match="1 indel"):
         build_liftover_lookup([indel], chain_file=chain)
+
+
+# ── A multi-base substitution is placed by its span (#479) ────────────────────
+#
+# hg19 2:1000-1001 reads `AC`; the reverse-strand block mirrors 1000 to 999001 and
+# 1001 to 999000, so on GRCh38 the substitution starts at 999000 and reads, left to
+# right, the complement of 1001 then of 1000: `GT`, with `GT` becoming `AC`. A
+# one-base lift gave 2:999001 with `TG`/`CA`, complemented and not reversed.
+
+
+def test_a_substitution_on_a_reverse_strand_block_is_reverse_complemented_at_its_span(
+    tmp_path,
+):
+    chain = write_two_strand_chain(tmp_path / "hg19ToHg38.chain")
+    key = ("2", 1_000, "AC", "GT")
+    rows, attempts, failures = lifted_rows([key], chain_file=chain)
+    assert (attempts, failures) == (1, 0)
+    row = rows[key]
+    assert (row.position, row.effect_allele, row.other_allele) == (
+        STRAND_CHAIN_SIZE - 1_000,
+        "GT",
+        "AC",
+    )
+    assert row.alid == f"2:{STRAND_CHAIN_SIZE - 1_000}:AC:GT"
+
+
+def test_a_substitution_on_a_forward_strand_block_keeps_its_alleles(tmp_path):
+    chain = write_two_strand_chain(tmp_path / "hg19ToHg38.chain")
+    key = ("3", 1_000, "AC", "GT")
+    rows, _attempts, _failures = lifted_rows([key], chain_file=chain)
+    assert (rows[key].position, rows[key].effect_allele, rows[key].other_allele) == (
+        1_000,
+        "AC",
+        "GT",
+    )
+
+
+def test_a_substitution_whose_span_leaves_its_chain_block_is_not_placed(tmp_path):
+    """`write_cross_chromosome_chain` maps hg19 chr1:1-1000 alone: a substitution at
+    1000-1001 has its first base in the block and its second outside it."""
+    chain = write_cross_chromosome_chain(tmp_path / "cross.chain")
+    snv, straddling = ("1", 1_000, "A", "G"), ("1", 1_000, "AC", "GT")
+    rows, attempts, failures = lifted_rows([snv, straddling], chain_file=chain)
+    assert rows[snv].position == 1_000  # the fixture places the first base
+    assert straddling not in rows
+    assert (attempts, failures) == (2, 1)
 
 
 # ── Checking the lift against reference alleles (issue #284) ─────────────────

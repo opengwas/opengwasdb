@@ -261,7 +261,8 @@ def lifted_rows(
     threshold once, before writing any artifact (issue #197).
 
     An indel is never placed: the batch is refused with `IndelLiftRefused`, naming
-    how many indels it held (#479, ADR 0108 §2).
+    how many indels it held (#479, ADR 0108 §2). A multi-base substitution is placed by
+    its whole span, and reverse-complemented on a reverse-strand block (`_place_span`).
 
     Where a position maps under more than one chain block the highest-scoring
     mapping is taken, which is this lift's long-standing behaviour. The
@@ -279,12 +280,16 @@ def lifted_rows(
             indels.append((chrom, pos, ref, alt))
             continue
         attempts += 1
-        placed = _place(engine, chrom, pos)
+        placed = _place_span(engine, chrom, pos, len(ref))
         if placed is None:
             failures += 1
             continue
         new_bare, new_pos, strand = placed
         effect, other = project_lifted_alleles(strand, ref, alt)
+        if strand == "-":
+            # A complement reads the other strand in the same direction; the target reads
+            # it the other way, so a multi-base allele is reversed too (#479).
+            effect, other = effect[::-1], other[::-1]
         result[(chrom, pos, ref, alt)] = LiftedRow(new_bare, new_pos, effect, other, strand)
     if indels:
         raise _refusal(indels, from_build, to_build)
@@ -300,6 +305,23 @@ def _refusal(indels: list[SourceVariantKey], from_build: str, to_build: str) -> 
         "projection, which is not built: lift the source to the release assembly by its "
         "spans, or leave its indels out of the source"
     )
+
+
+def _place_span(engine: Any, chrom: str, pos: int, length: int) -> tuple[str, int, str] | None:
+    """Where the chain puts the ``length`` bases from ``pos``: ``(bare chrom, the span's
+    leftmost 1-based position, strand)``, or ``None``. A one-base variant is `_place`'s.
+    A longer one is placed only when its last base lands ``length - 1`` bases from its
+    first, on the same contig and strand, in the strand's direction: a span the chain
+    breaks, or carries across a block boundary, is placed nowhere rather than by its
+    first base (#479)."""
+    first = _place(engine, chrom, pos)
+    if first is None or length == 1:
+        return first
+    last = _place(engine, chrom, pos + length - 1)
+    step = length - 1 if first[2] == "+" else 1 - length
+    if last is None or last[0] != first[0] or last[2] != first[2] or last[1] != first[1] + step:
+        return None
+    return first[0], min(first[1], last[1]), first[2]
 
 
 def _place(engine: Any, chrom: str, pos: int) -> tuple[str, int, str] | None:
@@ -416,7 +438,9 @@ class LiftedAlleleCheck:
 
 
 def _complement(pair: frozenset[str]) -> frozenset[str]:
-    return frozenset(allele.translate(_COMPLEMENT) for allele in pair)
+    """The pair as the other strand spells it: reverse-complemented, which for one base
+    is its complement (#479)."""
+    return frozenset(allele.translate(_COMPLEMENT)[::-1] for allele in pair)
 
 
 def require_lifted_alleles_match_reference(
