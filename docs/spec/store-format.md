@@ -436,7 +436,7 @@ through `place_union` (below), so the rule reaches it as it reaches a two-pass b
 `lift_collisions.tsv` beside the Admission record's `admission.json` (`target_alid`,
 `source_key`, `rsid`, one row per source the build dropped rows of, never one it merely found colliding; the source key is spelled as its source wrote it, and the rsID is the one its own hg19 sources named it, empty where they named none, never a GRCh38 source's. The Hybrid fold's spill keeps a key upper-cased, so it takes both from what its harvest's lift recorded for that source, and refuses a site that lift did not drop; every reference is harvested, one that names its own rsIDs included, so no build records a named source with an empty rsID (#258)), and each row of it is dropped,
 logged by source key and counted, per Analysis, as `lift_collision` (or, for a row of a source already on the Store's assembly that spells a dropped site's key, `lift_ambiguous`) (Admission rules
-`admission/15`; the Hybrid fold's, in its `fold` stage, which since #258 is a guard only:
+`admission/15` on, now `admission/16`; the Hybrid fold's, in its `fold` stage, which since #258 is a guard only:
 every Variant Reference is harvested, so Pass 2 drops each collided row by its key and no
 build is known to reach the fold's own collision check, which #257 kept, since a fold
 without it would place a collided row's statistics where Pass 2 had missed it; `build-ragged-ssf`'s, in its own gate,
@@ -466,7 +466,12 @@ on each ALID), save that a variant the reference names takes the reference's nam
 below). A manifest of GRCh38 sources alone is routed by identity, as before; Pass 1 still
 reads its sources, for their names and to say which ALIDs one observed, the only rows
 with a `source_alid` (#261, below). A source declared under any other assembly is
-refused, since neither identity nor the lift places it.
+refused, since neither identity nor the lift places it. There is no `validate` rule: an
+hg19 row routed by identity was stored at the listed ALID with that ALID as its
+`source_alid`, which is exactly what a GRCh38 source's row there looks like, and the
+release records no assembly per row and keeps no source to lift again, so the
+guarantee is the build's. A release built before #260 from a plain reference and an
+hg19 source may hold such a row.
 
 A GWAS Catalog row its harmoniser placed nowhere names no variant (#410). In the
 layout that keeps the study's alleles in the main columns, a row whose `hm_code`
@@ -801,7 +806,11 @@ is part of the contract (issue #255):
   source variants, serial) at about 13.5 min of a 44 min build, some 30 %, and on
   OGS-00005 at about 7 min of 31. A release built
   before #258 from a reference that named some rsids wrote every variant it
-  left unnamed with no rsid, even where a source named it.
+  left unnamed with no rsid, even where a source named it. There is no
+  `validate` rule: an empty rsid is what a release holds for any variant no
+  source names, and the release keeps no source to say one did, so the
+  guarantee is the build's (the harvest's value oracle and the written-table
+  read-back).
 - Whatever its reference names, the resulting names are identical to the
   two-pass build's **for every variant both axes carry**, save that a variant
   the reference names carries the reference's name.
@@ -1246,8 +1255,15 @@ Hybrid crossover fold is not like that: it codes the Ragged Overflow's observati
 against the Dense Component's baseline and model, not the Ragged source's, so a
 crossover that was an ordinary code under the source's is usually off the grid
 under the Component's, and most folded cells become exceptions. The fold carries
-them (the same rule), so each reads back as the source did. An imputed cell is coded against the same model, and one
-whose residual falls outside the range is an exact exception, like any other.
+them (the same rule), so each reads back as the source did, and so does the rebuilt
+Ragged Overflow, which re-codes each observed cell against the shared model. An imputed
+cell is coded against the same model, and one
+whose residual falls outside the range is an exact exception, like any other. There
+is no `validate` rule for an observed cell completion moved (#390): the completed
+release holds only the new code, which is a valid code within the plane's step of the
+value, and the value it should equal is the source release's, which `validate` does not
+read. The guarantee is completion's, and a completion before #390 may hold an observed
+EAF (any layout) or SE (Dense, Hybrid) half a step from its source's.
 
 The 2% budget is the criterion a build uses to choose its range, and
 completion does not choose again. Imputed cells may take an Analysis past
@@ -3260,6 +3276,23 @@ Validators MUST check at least:
 - the recorded layout matches the arrays: the Dense planes' `chunk_shape` and `shard_shape` in `manifest.json` `provenance.dense`, in the `index.sqlite` `dense` blob (0.2 only) and in the `data.zarr` root attributes each clip to the plane's dimensions to equal the plane's actual **inner** chunk, and name its actual shard, and the three compressors agree. A manifest that describes one shape over arrays of another is a silent failure class (§10a);
 - the per-variant chunking rule applies to the **inner** chunk of a sharded array, not to the shard (§6, §10a);
 - the Store Release directory contains no top-level file or directory beyond what its `primary_layout` (and, for Hybrid, its nested Dense Component directory) legitimately produces per §1/§10/§11/§16/§17 — the envelope is closed, not merely a set of required entries (issue #80). From 0.3.0 that envelope also depends on the Completion State: an Observed-Only release, and a Hybrid's outer release, carries no `index.sqlite` (§1, ADR 0102).
+
+**When a new rule that published Stores fail is an error, and when a warning.** A
+new rule is an **error** when the class it finds is a wrong answer in published data:
+a value, count or identity the release returns that does not say what it claims, so a
+reader acting on it is misled. Such a rule fails a published Store until it is
+rebuilt, which is the point: the Store is wrong. #362's `completion.imputed_total` and
+`completion.missing_total` are errors on every release (the owner's ruling), and
+#410's `variant_table.assembly_gap` and #510's `associations.z_plausible` follow from
+it; those two are gated on the format, an error from 0.2.2 and a warning before, as
+`SeverityByFormat` and `FoldByFormat` gate, because no builder of an earlier format
+could avoid the class and nothing rewrites such a release (#367). A new rule is a
+**warning** when the class is one of provenance or shape that leaves every answer the
+release returns right, and `format_version` did not move, so a release built before
+the rule cannot be told by its stamp from one built after: #257's
+`hybrid.overflow_associated` (an off-panel variant that holds no association) and
+#327's `completion.ld_panel_unrecorded` (a completion that does not record the panel
+it read). This records the rule the severities above follow; it changes none of them.
 
 ### 20.0 Validation Rules
 
