@@ -14,7 +14,7 @@ import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Generic
 
 from opengwasdb.index.release_index import ReleaseIndex
 from opengwasdb.model.enums import COVERAGES_BY_LAYOUT
@@ -50,7 +50,7 @@ from opengwasdb.store_reader.variant_axis import (
     variant_tabix_path,
     variant_table_path,
 )
-from opengwasdb.validation.rule import Check, Finding, Kind, Rule, Severity, Target
+from opengwasdb.validation.rule import B, Check, Finding, Fold, Kind, M, Rule, Severity, Target
 
 #: The rule every rule that opens a release's entries runs after.
 REQUIRED = "envelope.required"
@@ -95,6 +95,30 @@ class SeverityByFormat(Check):
             # A release whose format owes the rule's own severity is judged as any rule
             # is, so a deviation its conversion recorded is lowered there (#492).
             yield self.finding(target, message, None if owed is self.severity else owed)
+
+
+@dataclass(frozen=True, kw_only=True)
+class FoldByFormat(Fold[B, M], Generic[B, M]):
+    """A fold whose severity says what the release's format owes, as `SeverityByFormat`'s
+    does: its own on a release `current_builders_wrote`, a warning on an earlier one
+    (`severity_owed`), which says what the release is without failing a Store nobody can
+    fix in place (#367).
+
+    ``deviation_lowers`` says whether a deviation a conversion recorded for the rule
+    (#492, #504) may lower what it finds on a release whose format owes the rule's own
+    severity (`Rule.finding`). It has no default, so every such fold says which: one
+    whose class a conversion can carry over honestly lowers (`associations.z_plausible`,
+    #510); one whose finding names a row no conversion can make right never does
+    (`variant_table.assembly_gap`, #410).
+    """
+
+    deviation_lowers: bool
+
+    def judged(self, target: Target, total: M) -> Iterator[Finding]:
+        owed = severity_owed(target, self.severity)
+        given = None if self.deviation_lowers and owed is self.severity else owed
+        for message in self.judge(target, total):
+            yield self.finding(target, message, given)
 
 
 def zarr_format(target: Target) -> list[str]:

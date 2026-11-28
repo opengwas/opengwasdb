@@ -210,6 +210,9 @@ class SplicePlan:
     n_dense: int
     #: `n_missing_off_panel` restated from the kept rows, None where SOURCE states none.
     n_missing_off_panel: int | None
+    #: The imputed cells the kept Analyses hold, the sum of their
+    #: `completion_n_imputed_total` (#362); None where SOURCE's Dense manifest states none.
+    n_imputed_held: int | None
     #: The Rho Matrix's Overflow-only Analyses, renumbered; None where SOURCE has no Rho.
     rho_overflow_only: tuple[int, ...] | None
     clumped: bool
@@ -324,6 +327,7 @@ def plan_splice(
     _refuse_fallback_change(table.rows, keep)
     analysis_map = IndexMap.keeping(keep)
     missing = _missing_off_panel(path, table.rows, keep)
+    imputed = _imputed_held(path, table.rows, keep)
     rho = _carried_rho(path, analysis_map)
     shared_map, removed = _shared_map(root, analysis_map)
     return SplicePlan(
@@ -337,6 +341,7 @@ def plan_splice(
         removed_alids=removed,
         n_dense=len(np.load(dense_to_shared_path(path), mmap_mode="r")),
         n_missing_off_panel=missing,
+        n_imputed_held=imputed,
         rho_overflow_only=rho,
         clumped=_recorded_ld_stores(root) is not None,
         subsets=tuple(sorted(_held_subsets(path))),
@@ -364,20 +369,36 @@ def _missing_off_panel(
     completion = _manifest(path / "dense" / "manifest.json")["provenance"].get("completion", {})
     if "n_missing_off_panel" not in completion:
         return None
+    return _kept_total(path, rows, keep, "completion_n_missing_total", "n_missing_off_panel")
+
+
+def _imputed_held(
+    path: Path, rows: Sequence[Mapping[str, str]], keep: np.ndarray
+) -> int | None:
+    """The Dense manifest's `n_imputed` for the kept Analyses: the imputed cells each holds,
+    its `completion_n_imputed_total` (#362; spec §12). A block's `completion_quality` row is
+    its attempts, and one a crossover overwrote is an attempt the release no longer holds,
+    so the rows are not summed. None where the manifest states no such count."""
+    completion = _manifest(path / "dense" / "manifest.json")["provenance"].get("completion", {})
+    if "n_imputed" not in completion:
+        return None
+    return _kept_total(path, rows, keep, "completion_n_imputed_total", "n_imputed")
+
+
+def _kept_total(
+    path: Path, rows: Sequence[Mapping[str, str]], keep: np.ndarray, column: str, key: str
+) -> int:
+    """The sum of `column` over the kept rows, each of which must be a count: a blank one
+    is refused, never counted as 0."""
     kept = [row for row, k in zip(rows, keep, strict=True) if k]
-    _refuse_uncounted(path, kept)
-    return sum(int(row["completion_n_missing_total"]) for row in kept)
-
-
-def _refuse_uncounted(path: Path, kept: Sequence[Mapping[str, str]]) -> None:
-    uncounted = [row["analysis_id"] for row in kept
-                 if not str(row.get("completion_n_missing_total") or "").isdigit()]
+    uncounted = [row["analysis_id"] for row in kept if not str(row.get(column) or "").isdigit()]
     if uncounted:
         raise SpliceError(
-            f"{path / 'analyses.tsv'} gives no completion_n_missing_total for "
+            f"{path / 'analyses.tsv'} gives no {column} for "
             f"{', '.join(map(repr, uncounted))}; the spliced manifest restates "
-            "n_missing_off_panel from the kept Analyses' counts, and a missing one is not 0"
+            f"{key} from the kept Analyses' counts, and a missing one is not 0"
         )
+    return sum(int(row[column]) for row in kept)
 
 
 def _carried_rho(path: Path, analysis_map: IndexMap) -> tuple[int, ...] | None:
@@ -1096,6 +1117,7 @@ class _Counts:
     n_overflow: int
     quality: dict[str, int]
     missing_off_panel: int | None
+    imputed: int | None
 
 
 def _stamp_manifests(
@@ -1119,8 +1141,9 @@ def _stamp_manifests(
     stamp_manifests(staged, release_id, entry["at"], edit)
 
 
-#: Provenance blocks whose lists are indexed by `analysis_index`, not keyed by id.
-_INDEXED_BLOCKS = frozenset({"se_out_of_range"})
+#: Provenance blocks whose lists are indexed by `analysis_index`, not keyed by id: the
+#: crossover's overwritten attempts (#362) among them.
+_INDEXED_BLOCKS = frozenset({"se_out_of_range", "crossover_overwritten"})
 
 
 def _kept_provenance(value: Any, plan: SplicePlan, kept_ids: set[str], key: str = "") -> Any:
@@ -1164,13 +1187,18 @@ def _root_counts(provenance: dict[str, Any], plan: SplicePlan, counts: _Counts) 
         by_variant.update({"n_axis": plan.shared_map.n_after, "n_rows": counts.n_overflow})
     completion = provenance.get("completion", {})
     if "n_imputed_dense" in completion:
-        completion["n_imputed_dense"] = counts.quality["n_imputed"]
+        if counts.imputed is None:
+            raise SpliceError(
+                "the root manifest states n_imputed_dense and the Dense manifest no n_imputed: "
+                "the kept Analyses' imputed cells are restated from one, never guessed"
+            )
+        completion["n_imputed_dense"] = counts.imputed
 
 
 def _dense_counts(provenance: dict[str, Any], counts: _Counts) -> None:
     completion = provenance.get("completion", {})
     for key, value in (
-        ("n_imputed", counts.quality["n_imputed"]),
+        ("n_imputed", counts.imputed),
         ("n_missing_imputation_failed", counts.quality["n_missing"]),
         ("n_missing_off_panel", counts.missing_off_panel),
     ):
@@ -1641,7 +1669,7 @@ def _surgery(
     with phases.phase("tables"):
         quality = _splice_quality(plan, staged)
         _splice_analyses(plan, staged)
-        counts = _Counts(n_overflow, quality, plan.n_missing_off_panel)
+        counts = _Counts(n_overflow, quality, plan.n_missing_off_panel, plan.n_imputed_held)
         _stamp_manifests(plan, staged, release_id, entry, counts)
 
 

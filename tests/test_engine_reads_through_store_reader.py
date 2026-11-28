@@ -85,6 +85,9 @@ EXEMPT_MODULES = {
     ),
     "opengwasdb/index/sqlite.py": "writes index.sqlite's schema and metadata",
     "opengwasdb/completion/ld_panel.py": "reads an LD panel, not a Store Release",
+    "opengwasdb/variants/fasta_sequence.py": (
+        "reads the release assembly's FASTA through pysam, not a Store Release (#479)"
+    ),
     "opengwasdb/ld/": "LD Stores and genotype stores, not Store Releases",
 }
 
@@ -109,9 +112,6 @@ WRITER_FUNCTIONS = {
     ),
     ("opengwasdb/layouts/ragged/complete.py", "_write_top_hits_and_analyses"): (
         "rolls up the completion_quality rows it staged"
-    ),
-    ("opengwasdb/layouts/hybrid/complete.py", "_correct_crossover_quality"): (
-        "corrects the completion_quality of the Dense Component it is completing"
     ),
     ("opengwasdb/layouts/dense/indexed_subsets.py", "_validate_staged"): (
         "checks the subset group it staged before publishing it"
@@ -140,7 +140,7 @@ COMPLIANT_ARRAYS_CALLS = frozenset(
         ("opengwasdb/layouts/dense/complete.py", "_run_completion"),
         ("opengwasdb/layouts/dense/complete.py", "_dense_shard_rows"),
         ("opengwasdb/layouts/dense/rho.py", "build_dense_rho"),
-        ("opengwasdb/layouts/hybrid/complete.py", "_crossover_cells"),
+        ("opengwasdb/layouts/hybrid/complete.py", "_Overwritten.read"),
         ("opengwasdb/store/legacy_conversion.py", "_grid"),
         ("opengwasdb/store/legacy_conversion.py", "_rounded_se"),
         ("opengwasdb/store/legacy_conversion.py", "_refuse_other_planes"),

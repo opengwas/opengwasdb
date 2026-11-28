@@ -31,6 +31,8 @@ from clump_stores import (
 )
 
 from opengwasdb.clumps import clump_store
+from opengwasdb.completion.ld_panel import PanelSource
+from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.layouts.dense.indexed_subsets import build_indexed_subset
 from opengwasdb.layouts.dense.rho import build_dense_rho
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
@@ -125,8 +127,8 @@ def build_published(root: Path) -> Path:
     observed = build_observed(root / "observed")
     release = root / "release.opengwasdb"
     complete_hybrid_store(
-        observed, release, completion_panel(root / "ld_panel"), ancestry="EUR", min_cor=0.0,
-        release_id="splice-rel",
+        observed, release, PanelSource(completion_panel(root / "ld_panel"), ancestry="EUR"),
+        CompletionOptions(min_cor=0.0, release_id="splice-rel"),
     )
     build_dense_rho(release, window_bp=RHO_WINDOW_BP, min_nulls=RHO_MIN_NULLS)
     build_indexed_subset(

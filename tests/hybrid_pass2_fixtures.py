@@ -8,8 +8,10 @@ module writes the file again:
 
     pixi run -e dev python tests/hybrid_pass2_fixtures.py
 
-The sources are `pass2_fixtures`' two GWAS-VCF Analyses, declared hg19 and
-lifted by a chain that maps chr2 onto its reverse strand and chr3 onto itself.
+The sources are `pass2_fixtures`' two GWAS-VCF Analyses on GRCh38: until #479
+they were hg19 rows lifted by a two-strand chain, and a lift now refuses an indel
+(ADR 0108 §2). The golden was written again then, by `0055dd6`'s code, and lost
+only the off-reference keys of the two chr5 rows the chain had placed nowhere.
 Three builds route them:
 
 * ``two_pass`` -- a reference panel of the SNVs, so every indel is Overflow;
@@ -30,7 +32,6 @@ import numpy as np
 import pass2_fixtures as base
 import pytest
 from extraction_fixtures import extract_from_manifest
-from liftover_fixtures import write_two_strand_chain
 
 from opengwasdb.layouts.hybrid import build as hybrid_build
 from opengwasdb.variants.axis import VariantAxis
@@ -105,7 +106,6 @@ def captured_spills(monkeypatch: pytest.MonkeyPatch) -> Iterator[Spills]:
 def build(directory: Path, which: str) -> Path:
     """Build ``which`` of `BUILDS` under ``directory``; returns the Store."""
     directory.mkdir(parents=True, exist_ok=True)
-    chain = write_two_strand_chain(directory / "strands.chain")
     manifest = base._manifest(directory, list(base.ANALYSES))
     options: dict[str, object] = {}
     if which == "two_pass":
@@ -113,16 +113,14 @@ def build(directory: Path, which: str) -> Path:
     else:
         reference = directory / "alpha.variant-ref.tsv.gz"
         extract_from_manifest(
-            base._manifest(directory, ["alpha"]), reference, chain_file=chain,
-            liftover_failure_threshold=0.5,
+            base._manifest(directory, ["alpha"]), reference
         )
         options["variant_reference"] = reference
         if which == "single_pass_panel":
             options["reference_panel"] = _panel(directory / "panel.txt", _SNVS)
     store = directory / f"{which}.opengwasdb"
     hybrid_build.build_hybrid_from_vcf_manifest(
-        manifest, store, store_id="s", release_id="r", chain_file=chain,
-        liftover_failure_threshold=0.5, on_rsid_conflict="drop", **options,
+        manifest, store, store_id="s", release_id="r", on_rsid_conflict="drop", **options,
     )
     return store
 

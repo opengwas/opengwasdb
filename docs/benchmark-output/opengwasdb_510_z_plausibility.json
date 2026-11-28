@@ -1,0 +1,259 @@
+{
+ "issue": 510,
+ "commit": "84a52479",
+ "rule": {
+  "max_share_5e8": 0.3,
+  "min_observed": 1000
+ },
+ "signals": {
+  "groups": {
+   "named": {
+    "n": 11,
+    "n_measured": 11,
+    "n_refused_adr_0069": 11,
+    "share_5e8": {
+     "min": 0.81373,
+     "median": 0.845848,
+     "max": 1.0
+    }
+   },
+   "ogs00005_adr0069": {
+    "n": 1,
+    "n_measured": 1,
+    "n_refused_adr_0069": 1,
+    "share_5e8": {
+     "min": 1.0,
+     "median": 1.0,
+     "max": 1.0
+    }
+   },
+   "ogs00006": {
+    "n": 100,
+    "n_measured": 100,
+    "n_refused_adr_0069": 0,
+    "share_5e8": {
+     "min": 0.0,
+     "median": 0.0018176829289157255,
+     "max": 0.03709953255045035
+    }
+   },
+   "ogs00011": {
+    "n": 100,
+    "n_measured": 100,
+    "n_refused_adr_0069": 0,
+    "share_5e8": {
+     "min": 0.0,
+     "median": 0.0,
+     "max": 0.004184
+    }
+   },
+   "strong": {
+    "n": 6,
+    "n_measured": 6,
+    "n_refused_adr_0069": 0,
+    "share_5e8": {
+     "min": 0.030684,
+     "median": 0.044621,
+     "max": 0.081872
+    }
+   }
+  },
+  "mis_scaled": {
+   "n": 12,
+   "min_share_5e8": 0.81373
+  },
+  "sound": {
+   "n": 206,
+   "max_share_5e8": 0.081872,
+   "max_analysis": "GCST90245992"
+  }
+ },
+ "survey": {
+  "stores": {
+   "OGS-00001/store.opengwasdb": {
+    "components": 0,
+    "judged": 0,
+    "flagged": [],
+    "max_sound_share_5e8": 0.0,
+    "max_sound_analysis": ""
+   },
+   "OGS-00007/store.opengwasdb": {
+    "components": 0,
+    "judged": 0,
+    "flagged": [],
+    "max_sound_share_5e8": 0.0,
+    "max_sound_analysis": ""
+   },
+   "OGS-00025/store.opengwasdb": {
+    "components": 0,
+    "judged": 0,
+    "flagged": [],
+    "max_sound_share_5e8": 0.0,
+    "max_sound_analysis": ""
+   },
+   "OGS-00026/store.opengwasdb": {
+    "components": 0,
+    "judged": 0,
+    "flagged": [],
+    "max_sound_share_5e8": 0.0,
+    "max_sound_analysis": ""
+   },
+   "OGS-00008/store.opengwasdb": {
+    "components": 1,
+    "judged": 10,
+    "flagged": [],
+    "max_sound_share_5e8": 0.007005,
+    "max_sound_analysis": "ukb-b-19953"
+   },
+   "OGS-00024/store.opengwasdb": {
+    "components": 0,
+    "judged": 0,
+    "flagged": [],
+    "max_sound_share_5e8": 0.0,
+    "max_sound_analysis": ""
+   },
+   "OGS-00006/store.opengwasdb": {
+    "components": 0,
+    "judged": 0,
+    "flagged": [],
+    "max_sound_share_5e8": 0.0,
+    "max_sound_analysis": ""
+   },
+   "OGS-00027/store.opengwasdb": {
+    "components": 0,
+    "judged": 0,
+    "flagged": [],
+    "max_sound_share_5e8": 0.0,
+    "max_sound_analysis": ""
+   },
+   "OGS-00003/store.opengwasdb": {
+    "components": 1,
+    "judged": 10,
+    "flagged": [],
+    "max_sound_share_5e8": 0.01051,
+    "max_sound_analysis": "finngen-r13-HEIGHT_IRN"
+   },
+   "OGS-00005/store.opengwasdb": {
+    "components": 2,
+    "judged": 10,
+    "flagged": [
+     "GCST002047"
+    ],
+    "max_sound_share_5e8": 3.5e-05,
+    "max_sound_analysis": "GCST007406"
+   },
+   "OGS-00004/store.opengwasdb": {
+    "components": 2,
+    "judged": 9,
+    "flagged": [],
+    "max_sound_share_5e8": 0.00033,
+    "max_sound_analysis": "GCST009758"
+   },
+   "OGS-00015/store.opengwasdb": {
+    "components": 1,
+    "judged": 241,
+    "flagged": [],
+    "max_sound_share_5e8": 4.2e-05,
+    "max_sound_analysis": "GCST90475472"
+   },
+   "OGS-00032/store.opengwasdb": {
+    "components": 2,
+    "judged": 369,
+    "flagged": [],
+    "max_sound_share_5e8": 0.010147,
+    "max_sound_analysis": "GCST90278664"
+   },
+   "OGS-00033/store.opengwasdb": {
+    "components": 2,
+    "judged": 193,
+    "flagged": [],
+    "max_sound_share_5e8": 0.002138,
+    "max_sound_analysis": "GCST90245989"
+   },
+   "OGS-00009/store.opengwasdb": {
+    "components": 1,
+    "judged": 2514,
+    "flagged": [],
+    "max_sound_share_5e8": 0.024504,
+    "max_sound_analysis": "ukb-b-10787"
+   },
+   "OGS-00014/store.opengwasdb": {
+    "components": 1,
+    "judged": 1053,
+    "flagged": [],
+    "max_sound_share_5e8": 0.000831,
+    "max_sound_analysis": "GCST90475360"
+   },
+   "OGS-00012/store.opengwasdb": {
+    "components": 1,
+    "judged": 1669,
+    "flagged": [],
+    "max_sound_share_5e8": 0.045755,
+    "max_sound_analysis": "GCST90475362"
+   },
+   "OGS-00016/store.opengwasdb": {
+    "components": 1,
+    "judged": 1691,
+    "flagged": [],
+    "max_sound_share_5e8": 0.004788,
+    "max_sound_analysis": "GCST90479635"
+   },
+   "OGS-00013/store.opengwasdb": {
+    "components": 1,
+    "judged": 1368,
+    "flagged": [],
+    "max_sound_share_5e8": 0.004415,
+    "max_sound_analysis": "GCST90476456"
+   },
+   "OGS-00017/store.opengwasdb": {
+    "components": 1,
+    "judged": 2754,
+    "flagged": [],
+    "max_sound_share_5e8": 0.010519,
+    "max_sound_analysis": "finngen-r13-HEIGHT_IRN"
+   },
+   "OGS-00011/store.opengwasdb": {
+    "components": 2,
+    "judged": 3245,
+    "flagged": [],
+    "max_sound_share_5e8": 0.096876,
+    "max_sound_analysis": "GCST90245992"
+   },
+   "OGS-00033/replaced/20261126T210805Z/store.opengwasdb": {
+    "components": 2,
+    "judged": 194,
+    "flagged": [
+     "GCST90278111"
+    ],
+    "max_sound_share_5e8": 0.002138,
+    "max_sound_analysis": "GCST90245989"
+   },
+   "OGS-00032/replaced/20261126T210829Z/store.opengwasdb": {
+    "components": 2,
+    "judged": 379,
+    "flagged": [
+     "GCST90454398",
+     "GCST90454400",
+     "GCST90454402",
+     "GCST90454405",
+     "GCST90454408",
+     "GCST90454410",
+     "GCST90454411",
+     "GCST90454413",
+     "GCST90454414",
+     "GCST90454415"
+    ],
+    "max_sound_share_5e8": 0.010147,
+    "max_sound_analysis": "GCST90278664"
+   }
+  },
+  "published": {
+   "flagged": [
+    "GCST002047"
+   ],
+   "max_sound_share_5e8": 0.096876,
+   "max_sound_analysis": "GCST90245992",
+   "max_sound_store": "OGS-00011/store.opengwasdb"
+  }
+ }
+}

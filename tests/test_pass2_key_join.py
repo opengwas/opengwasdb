@@ -89,22 +89,24 @@ def test_each_build_meets_every_case(builds, which):
     assert {f"3:5000:A:{fixtures.INSERTED}", f"3:5000:{fixtures.DELETED}:A"} <= set(alids)
     # A site spelt in two cases is one row.
     assert alids.count("3:7000:C:T") == 1 and "3:10000:ACGT:A" in alids
-    # The reverse-strand lift re-signs alpha's 2:1000 G>A, whose source z is +2.
+    # alpha's 2:999001 C>T, the GRCh38 row hg19 2:1000 G>A lifted to on the reverse
+    # strand: its effect allele T is the ALID's A2, so its source z of +2 is stored -2.
     at = alids.index("2:999001:C:T")
     alpha = spills[0]
     assert alpha["z"][alpha["rows"].tolist().index(at)] == pytest.approx(-2.0)
-    # Admission's duplicate rule collapses copies and drops conflicts; some
-    # rows reach no axis.
+    # Admission's duplicate rule collapses copies and drops conflicts. alpha's every
+    # row reaches the axis since #479, whose GRCh38 sources leave no chr5 row unlifted.
     dropped = _dropped(store)
     assert dropped["alpha"]["duplicate_collapsed"] == 2
     assert dropped["alpha"]["duplicate_conflicting"] == 2
-    assert all(reasons["off_axis"] >= 1 for reasons in dropped.values())
+    assert "off_axis" not in dropped["alpha"]
 
 
 def test_the_single_pass_build_leaves_the_second_analyses_own_sites_unmatched(builds):
     store, _ = builds["single_pass"]
     assert "3:12000:C:T" not in fixtures.axis(store)
-    assert _dropped(store)["beta"]["off_axis"] == 5
+    # beta's 3:12000 SNV and its three 3:13000 indel rows, which alpha never names.
+    assert _dropped(store)["beta"]["off_axis"] == 4
 
 
 # ── the spills are the search's ──────────────────────────────────────────────
