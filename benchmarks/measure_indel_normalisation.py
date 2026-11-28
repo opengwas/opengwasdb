@@ -834,6 +834,22 @@ def reference_parser(doc: str | None, *labelled: str) -> argparse.ArgumentParser
     return parser
 
 
+def pooled_store_args(
+    doc: str | None, argv: list[str], default_output: Path, *labelled: str
+) -> argparse.Namespace:
+    """`reference_parser` with `--store` and ``labelled``, `--workers` within the
+    16-process cap (`MAX_WORKERS`) and `--output`: the #479 pooled scripts' options."""
+    parser = reference_parser(doc, "--store", *labelled)
+    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--output", type=Path, default=default_output)
+    args = parser.parse_args(argv)
+    if not args.store:
+        raise SystemExit("name at least one --store")
+    if not 1 <= args.workers <= MAX_WORKERS:
+        raise SystemExit(f"--workers must be 1 to {MAX_WORKERS} (the 16-process cap)")
+    return args
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = reference_parser(
         __doc__,

@@ -1875,3 +1875,24 @@ The run of 28 Nov 2026 at `dd68171a` (20 Stores, five panel tables; 22 min 39 s
 under host load, 3.5 GiB peak, counts identical to the first run's) is
 [`opengwasdb_479_indel_flag_scheme.json`](../docs/benchmark-output/opengwasdb_479_indel_flag_scheme.json),
 and ADR 0108's "Alternative considered" section reads it.
+
+## Every ALID REF:ALT, signed for ALT: what would change (#517)
+
+`measure_ref_alt.py` measures the owner's decision of 28 Nov (issue #517, ADR 0108
+as revised) on the published Stores, read through the Variant Table's owner: every
+row is put against the GRCh38 base or span at its position. A row whose A1 is the
+reference is **re-signed** (its statistics refer to A1 today, to ALT then); one
+whose A2 is the reference is **respelt** (its alleles swap) and keeps its sign. It
+also counts strand flips (only a reverse complement matches), rows where **neither
+allele is the reference** (#517's new drop), indel REF mismatches, the sorted
+Stores' indels the genome cannot settle, and each indel's left shift. A re-signed
+row's cells are bounded by the Store's Analyses; the arrays are not read. The
+genome is written once as one memory-mapped byte file, and each Store's REF lookup
+is timed apart from reading its table: the SNV gather from the memory map, and
+`normalise_indel` over every indel. At most 7 workers.
+
+    pixi run -e dev python benchmarks/measure_ref_alt.py \
+        --source-fasta /data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz \
+        --work /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479 \
+        --store OGS-00013=/data/opengwasdb/stores/OGS-00013/store.opengwasdb ... \
+        --workers 7

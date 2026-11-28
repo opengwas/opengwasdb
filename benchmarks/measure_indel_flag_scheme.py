@@ -62,17 +62,16 @@ from benchmarks._artifact import artifact_header, labelled_stores, write_artifac
 from benchmarks.measure_indel_normalisation import (
     Indel,
     Source,
+    pooled_store_args,
     prepare_reference,
     read_panel_table,
     read_store,
     reading,
-    reference_parser,
     shape,
 )
 from opengwasdb.variants.normalise import canonical_alid, sorted_alid_alleles
 
 DEFAULT_OUTPUT = Path("docs/benchmark-output/opengwasdb_479_indel_flag_scheme.json")
-MAX_WORKERS = 7
 EXAMPLES = 5
 
 
@@ -273,14 +272,9 @@ def _jobs(args: argparse.Namespace, fasta: Path) -> tuple[list[Any], list[Any]]:
 
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
-    parser = reference_parser(__doc__, "--store", "--observed-predecessor", "--panel-table")
-    parser.add_argument("--workers", type=int, default=6)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    args = parser.parse_args(argv)
-    if not args.store:
-        raise SystemExit("name at least one --store")
-    if not 1 <= args.workers <= MAX_WORKERS:
-        raise SystemExit(f"--workers must be 1 to {MAX_WORKERS} (the 16-process cap)")
+    args = pooled_store_args(
+        __doc__, argv, DEFAULT_OUTPUT, "--observed-predecessor", "--panel-table"
+    )
     header = artifact_header("benchmarks/measure_indel_flag_scheme.py", argv)
     started = time.monotonic()
     reference = prepare_reference(args.source_fasta, args.work)
