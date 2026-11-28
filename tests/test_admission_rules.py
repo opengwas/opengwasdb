@@ -355,3 +355,53 @@ def test_the_retired_reversed_indel_reason_keeps_its_place():
     assert order[first : first + 3] == [
         "duplicate_collapsed", "duplicate_reversed_indel", "duplicate_conflicting"
     ]
+
+
+#: The five reasons `admission/17` adds (spec §4.0, §21.5), in their positions.
+CPRA_REASONS = [
+    "ref_mismatch",
+    "allele_not_reference",
+    "indel_reference_mismatch",
+    "lift_reference_mismatch",
+    "contig_not_primary",
+]
+
+
+def test_admission_17_appends_the_cpra_reasons_after_past_contig_end():
+    """A reason's code is its position (#316), so the 0.4.0 reasons are appended, in
+    spec §4.0's order, each logged by source key, and the rule set is `admission/17`."""
+    from opengwasdb.admission import rules
+    from opengwasdb.admission.record import ADMISSION_RULES
+    from opengwasdb.variants import cpra
+
+    order = [reason.value for reason in Reason]
+    assert order[-6:] == ["past_contig_end", *CPRA_REASONS]
+    assert {Reason(value) for value in CPRA_REASONS} <= rules.LOGGED
+    assert ADMISSION_RULES == "admission/17"
+    # The owner names the reasons by the same strings.
+    assert [
+        cpra.REF_MISMATCH, cpra.ALLELE_NOT_REFERENCE, cpra.INDEL_REFERENCE_MISMATCH,
+        cpra.LIFT_REFERENCE_MISMATCH, cpra.CONTIG_NOT_PRIMARY,
+    ] == CPRA_REASONS
+
+
+def test_each_cpra_reason_is_counted_and_logged_exactly():
+    """Rows routing could not place because their site forms no CPRA are counted under
+    the site's reason: one planted row of each, two of one, beside an off-axis row."""
+    unformed = dict(zip([f"1:{i}:A:G" for i in range(5)], CPRA_REASONS, strict=True))
+    unformed["1:5:A:G"] = "ref_mismatch"
+    keys = [*unformed, "1:99:A:G"]
+    assert set(unformed.values()) == set(CPRA_REASONS)  # every reason planted
+    gate = counting_gate(AnalysisRules("A1"))
+    gate.unplaced_off_axis(keys, unformed)
+    assert gate.counts.dropped == {
+        Reason.REF_MISMATCH: 2,
+        Reason.ALLELE_NOT_REFERENCE: 1,
+        Reason.INDEL_REFERENCE_MISMATCH: 1,
+        Reason.LIFT_REFERENCE_MISMATCH: 1,
+        Reason.CONTIG_NOT_PRIMARY: 1,
+        Reason.OFF_AXIS: 1,
+    }
+    assert sorted(gate.dropped) == sorted(
+        [(key, Reason(unformed[key])) for key in unformed] + [("1:99:A:G", Reason.OFF_AXIS)]
+    )

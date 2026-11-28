@@ -14,3 +14,9 @@
   `/data/opengwasdb/reference/grch38/GRCh38.primary.fa.gz`, is
   `GRCh38.primary.bytes` beside it: 3,088,286,401 bases, sequence digest
   `263979d2…789e258`, derived in 62 s.
+- **Association Admission's rule set is `admission/17` (issue #517, spec §4.0).** It
+  appends five reasons after `past_contig_end`, each counted and logged by source
+  key: `ref_mismatch`, `allele_not_reference`, `indel_reference_mismatch`,
+  `lift_reference_mismatch` and `contig_not_primary`, the rows of a site that forms
+  no CPRA. `opengwasdb.variants.cpra` names each site's reason through ogquery's
+  `to_cpra`.
