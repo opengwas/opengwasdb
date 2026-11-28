@@ -122,23 +122,25 @@ class Lifted:
         )
 
 
-def _span(row: SourceVariant, a: Any, b: Any) -> tuple[int, str] | str:
-    if a[0] != "chr" + row.chrom:
+def _span(row: SourceVariant, bases: list[Any]) -> tuple[int, str] | str:
+    if bases[0][0] != "chr" + row.chrom:
         return CONTIG_OR_STRAND
-    placed = span_target((a[0], a[1], a[2]), (b[0], b[1], b[2]), len(row.ref))
+    placed = span_target([(base[0], base[1], base[2]) for base in bases])
     if isinstance(placed, str):
         return placed
     return placed[1], placed[2]
 
 
 def _mapped(row: SourceVariant, lift: Any) -> tuple[int, str] | str:
+    """Where the chain puts the REF allele's span, by every one of its bases, so the
+    span must lie in one chain block (`span_target`, ADR 0108 §3)."""
     matches = [
         lift.convert_coordinate("chr" + row.chrom, position) or []
-        for position in (row.position - 1, row.position + len(row.ref) - 2)
+        for position in range(row.position - 1, row.position + len(row.ref) - 1)
     ]
     if any(len(match) != 1 for match in matches):
         return "liftover_missing_or_ambiguous"
-    return _span(row, matches[0][0], matches[1][0])
+    return _span(row, [match[0] for match in matches])
 
 
 @dataclass(frozen=True)

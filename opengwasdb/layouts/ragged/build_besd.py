@@ -19,7 +19,7 @@ import csv
 import logging
 import math
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -96,7 +96,15 @@ from opengwasdb.variants import (
 )
 from opengwasdb.variants.normalise import allele_fault, chromosome_fault, undeclared_reference
 from opengwasdb.variants.routing import collapse_duplicates
-from opengwasdb.variants.routing.lift import LiftedAwayReason, away_counts, split_lifted
+from opengwasdb.variants.routing.lift import (
+    LiftCollisions,
+    LiftDrops,
+    LiftedAwayReason,
+    away_counts,
+    collided_sites,
+    drop_lift_collisions,
+    split_lifted,
+)
 
 log = logging.getLogger(__name__)
 
@@ -255,6 +263,7 @@ def _build_besd_release(
         command="build-ragged-besd",
     )
     write_unlifted(trait_lift, record.directory)
+    record.write_lift_collisions(axis.lift_drops.sources)
     rules = _sequence_rules(request, analyses, axis)
     csr, encoding, scopes = _ingest_besd(
         _ProbeSources(prefix, request.source_build), axis, staged.path, sample_sizes,
@@ -379,7 +388,9 @@ class _EsiAxis:
     rows at it. ``away`` holds each ESI row the lift placed where no Store row can
     be, with its Admission reason (`split_lifted`: an alt, random or unplaced contig,
     #376, or where GRCh38 has no sequence, #410): it is off the axis, and counted
-    apart from the rows no lift reached.
+    apart from the rows no lift reached. ``lift_collided`` holds each ESI row a lift
+    collision dropped (#325, `drop_lift_collisions`): off the axis, counted as
+    `lift_collision`, and named in the Admission record's ledger (``lift_drops``).
     """
 
     probes: list[ProbeRecord]
@@ -395,6 +406,8 @@ class _EsiAxis:
     snp_ids: list[str] | None = None
     malformed: dict[int, str] = field(default_factory=dict)
     away: dict[int, LiftedAwayReason] = field(default_factory=dict)
+    lift_collided: frozenset[int] = frozenset()
+    lift_drops: LiftDrops = field(default_factory=LiftDrops)
 
     def place(self, esi_rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Each ESI row's ``(variant index, flipped)`` on the axis; ``-1`` off it."""
@@ -421,9 +434,9 @@ def _esi_axis(
     lift = _lifted_coordinates(
         usable, source_build, chain_file=chain_file, variant_reference=variant_reference
     )
-    lifted, away_rows, lift_provenance = lift
+    lifted, away_rows, lift_provenance = lift.orientations, lift.away_rows, lift.provenance
     usable = _on_sequence(usable, source_build)
-    canonical = _canonical_variants(usable, lifted)
+    canonical = _canonical_variants(usable, lifted, lift)
     canonical.collisions.report()
     print(f"Canonical variants: {len(canonical.variants)} (from {len(snps)} ESI entries)")
     lift_provenance = canonical.collisions.record(lift_provenance)
@@ -451,6 +464,8 @@ def _esi_axis(
         snp_ids=snp_ids,
         malformed=malformed,
         away=away_rows,
+        lift_collided=lift.collided_rows,
+        lift_drops=lift.drops,
     )
 
 
@@ -582,11 +597,16 @@ def _read_sources(prefix: Path) -> tuple[list[SnpRecord], list[ProbeRecord]]:
 class _Lift(NamedTuple):
     """`_lifted_coordinates`' result: each lifted ESI row's orientation (``None``
     for a build that lifts nothing), the rows placed where no Store row can be, each
-    with its Admission reason, and the lift's provenance."""
+    with its Admission reason, the lift's provenance, and its collisions (#325): the
+    ESI rows dropped because another source locus reached their ALID, and the drops
+    the Admission record names."""
 
     orientations: dict[int, Orientation] | None
     away_rows: dict[int, LiftedAwayReason]
     provenance: dict[str, object] | None
+    collided_rows: frozenset[int] = frozenset()
+    drops: LiftDrops = LiftDrops()
+    collisions: LiftCollisions = {}
 
 
 def _lifted_coordinates(
@@ -638,16 +658,67 @@ def _lifted_coordinates(
     )
     split = split_lifted(lifted_by_source)
     away_rows = _away_esi_rows(rows, split.away)
-    lifted = _orient_lifted_rows(rows, split.primary)
-    print(
-        f"Liftover {source_build}→hg38: {len(rows) - len(lifted) - len(away_rows)}/"
-        f"{len(snps)} variants failed, {len(away_rows)} left out on an alt, random or "
-        "unplaced contig, or where GRCh38 has no sequence"
-    )
+    collided = _EsiLiftCollisions.dropped_from(split.primary, rows, snps)
+    lifted = _orient_lifted_rows(rows, collided.primary)
+    _report_lift(source_build, len(snps), len(rows) - len(lifted), away_rows, collided.rows)
     provenance = _lift_provenance(
         source_build, chain_file, variant_reference, split.primary, away=split.away
     )
-    return _Lift(lifted, away_rows, provenance)
+    return _Lift(
+        lifted, away_rows, provenance, collided.rows, collided.drops, collided.collisions
+    )
+
+
+def _report_lift(
+    source_build: str, n_snps: int, n_unplaced: int, away: Mapping[int, object],
+    collided: frozenset[int],
+) -> None:
+    """Say on stdout how many ESI rows the lift failed, placed away, or dropped as lift
+    collisions: ``n_unplaced`` is all three."""
+    print(
+        f"Liftover {source_build}→hg38: {n_unplaced - len(away) - len(collided)}/{n_snps} "
+        f"variants failed, {len(away)} left out on an alt, random or unplaced contig, or "
+        f"where GRCh38 has no sequence, {len(collided)} dropped as lift collisions"
+    )
+
+
+class _EsiLiftCollisions(NamedTuple):
+    """#325's rule held to a lifted `.esi`: the lift's rows without every row of an ALID
+    two source loci reach, the ESI rows dropped, and the drops the record names."""
+
+    primary: dict[tuple[str, int, str, str], LiftedRow]
+    rows: frozenset[int]
+    drops: LiftDrops
+    collisions: LiftCollisions
+
+    @classmethod
+    def dropped_from(
+        cls,
+        primary: Mapping[tuple[str, int, str, str], LiftedRow],
+        rows: list[tuple[int, str, int, str, str]],
+        snps: list[SnpRecord],
+    ) -> _EsiLiftCollisions:
+        """Apply `drop_lift_collisions` to the lifted sites: one locus's two allele orders
+        are not a collision. Each dropped source is named by its first ESI row's rsid."""
+        placed = {key: row.alid for key, row in primary.items()}
+        collisions = drop_lift_collisions(placed, set())
+        collided = collided_sites(collisions)
+        return cls(
+            {key: row for key, row in primary.items() if key in placed},
+            frozenset(row for row, *site in rows if tuple(site) in collided),
+            LiftDrops.of(collisions, _esi_rsids(snps)),
+            collisions,
+        )
+
+
+def _esi_rsids(snps: list[SnpRecord]) -> Callable[[tuple[str, int, str, str]], str]:
+    """Each source site's rsid, by its first ESI row's SNP ID; ``""`` where that is no
+    rsid or no row has the site."""
+    by_site: dict[tuple[str, int, str, str], str] = {}
+    for snp in snps:
+        if snp.a1 is not None and snp.a2 is not None and snp.snp_id.startswith("rs"):
+            by_site.setdefault((snp.chromosome, snp.bp, snp.a1, snp.a2), snp.snp_id)
+    return lambda site: by_site.get(site, "")
 
 
 def _away_esi_rows(
@@ -799,19 +870,27 @@ def _axis_candidates(
     return candidate
 
 
-def _contested_variants(candidate: list[_Candidate]) -> tuple[set[str], _VariantCollisions]:
-    """The ALIDs more than one entry claims, and the collision counts."""
+def _contested_variants(
+    candidate: list[_Candidate], lift: _Lift | None = None
+) -> tuple[set[str], _VariantCollisions]:
+    """The ALIDs more than one entry claims, and the collision counts, which also count
+    the entries a lift collision already dropped (#325): those never reach the
+    candidates, being off the lift's placement, but are entries another entry's
+    variant claimed all the same."""
     claims = Counter(entry[2].alid for entry in candidate)
     contested = {alid for alid, n_claims in claims.items() if n_claims > 1}
+    lifted_away = {} if lift is None else lift.collisions
+    examples = contested | set(lifted_away)
     return contested, _VariantCollisions(
-        n_entries=sum(claims[alid] for alid in contested),
-        n_groups=len(contested),
-        example=min(contested) if contested else None,
+        n_entries=sum(claims[alid] for alid in contested)
+        + (0 if lift is None else len(lift.collided_rows)),
+        n_groups=len(contested) + len(lifted_away),
+        example=min(examples) if examples else None,
     )
 
 
 def _canonical_variants(
-    snps: list[SnpRecord], lifted: dict[int, Orientation] | None
+    snps: list[SnpRecord], lifted: dict[int, Orientation] | None, lift: _Lift | None = None
 ) -> _CanonicalAxis:
     """Canonicalise ESI rows onto a position-ordered variant axis, dropping collisions.
 
@@ -830,7 +909,7 @@ def _canonical_variants(
     at stake rather than the chain's.
     """
     candidate = _axis_candidates(snps, lifted)
-    contested, collisions = _contested_variants(candidate)
+    contested, collisions = _contested_variants(candidate, lift)
     survivors = [entry for entry in candidate if entry[2].alid not in contested]
     return _CanonicalAxis(
         variants=[entry[2] for entry in survivors],
@@ -1264,21 +1343,28 @@ def _placed_rows(
             chromosome=chromosome, position=position,
         )
     )
-    off_axis = np.flatnonzero(keep & ~on_axis)
-    keys = batch.keys_at(off_axis)
-    away = axis.away
-    gate.unplaced_off_axis(
-        keys,
-        {
-            key: away[row]
-            for key, row in zip(keys, batch.source_row[off_axis].tolist(), strict=True)
-            if row in away
-        } if away else {},
-    )
+    _count_off_axis(batch, axis, gate, np.flatnonzero(keep & ~on_axis))
     placed = keep & on_axis
     return _ProbeRows(
         variant_index[placed], z[placed], batch.se[placed], batch.source_row[placed],
         stored_eaf[placed],
+    )
+
+
+def _count_off_axis(batch: ReaderBatch, axis: _EsiAxis, gate: Gate, off_axis: np.ndarray) -> None:
+    """Count a batch's kept rows no axis holds: under the reason a lift placed them
+    away for (#376, #410), as `lift_collision` where a lift collision dropped their
+    ESI row (#325; every row of a lifted file set was lifted), else `off_axis`."""
+    keys = batch.keys_at(off_axis)
+    rows = batch.source_row[off_axis].tolist()
+    away, collided = axis.away, axis.lift_collided
+    gate.unplaced_off_axis(
+        keys,
+        {key: away[row] for key, row in zip(keys, rows, strict=True) if row in away}
+        if away else {},
+        [key for key, row in zip(keys, rows, strict=True) if row in collided]
+        if collided else (),
+        lifted=axis.lift is not None,
     )
 
 

@@ -1106,8 +1106,56 @@ def test_hg19_lift_collision_drops_every_entry_and_association_in_the_group(
     assert lift["n_collision_groups"] == 1, lift
     assert lift["n_lifted"] == 4, lift
 
+    # #325's rule and recording: the rows are `lift_collision`, and the ledger names
+    # each source locus by its own key and rsid.
+    from opengwasdb.admission import admission_record_for
+
+    record = admission_record_for(out)
+    first, second = json.loads((record / "admission.json").read_text())["analyses"]
+    assert (first["admitted"], first["dropped"]) == (2, {"lift_collision": 2})
+    assert (second["admitted"], second["dropped"]) == (0, {"lift_collision": 2})
+    assert (record / "lift_collisions.tsv").read_text().splitlines() == [
+        "target_alid\tsource_key\trsid",
+        f"{_COLLIDING_ALID}\t1:501:A:G\trs296001",
+        f"{_COLLIDING_ALID}\t1:1001:A:G\trs296002",
+    ]
+
     validated = validate_store(out)
     assert validated.ok, validated.errors
+
+
+def test_hg19_one_locus_in_both_allele_orders_is_no_lift_collision(tmp_path):
+    """One hg19 locus listed as `A:G` and `G:A` lifts to one variant from one locus:
+    #325's rule finds no collision there, so no ledger is written and nothing is
+    counted `lift_collision`. The two entries still claim one variant, which the
+    `.esi` axis cannot hold twice, so both go as a listed duplicate (`off_axis`)."""
+    import json
+
+    from opengwasdb.admission import admission_record_for
+
+    chain = write_collision_chain(tmp_path / "hg19ToHg38.chain")
+    fixture = tmp_path / "fixture"
+    fixture.mkdir()
+    write_esi(fixture / "test.esi", [
+        {"chr": "1", "snp_id": "rs1", "bp": 1501, "a1": "C", "a2": "T"},
+        {"chr": "1", "snp_id": "rs2", "bp": 1501, "a1": "T", "a2": "C"},
+        {"chr": "1", "snp_id": "rs3", "bp": 1601, "a1": "A", "a2": "C"},
+    ])
+    write_epi(fixture / "test.epi", [
+        {"chr": "1", "probe_id": "ENSG00000000001", "bp": 1_000, "gene": "GENEA"},
+    ])
+    write_besd_sparse_3f(fixture / "test.besd", 1, [[(0, 0.2, 0.1), (1, 0.4, 0.1), (2, 0.6, 0.1)]])
+    out = tmp_path / "out.opengwasdb"
+
+    build_ragged_from_besd(
+        fixture / "test", out, store_id="test", release_id="v1", source_build="hg19",
+        chain_file=chain, association_coverage="cis_and_signals",
+    )
+
+    record = admission_record_for(out)
+    (only,) = json.loads((record / "admission.json").read_text())["analyses"]
+    assert (only["admitted"], only["dropped"]) == (1, {"off_axis": 2})
+    assert not (record / "lift_collisions.tsv").exists()
 
 
 # ── same assembly: one variant listed twice (issue #304) ─────────────────────
