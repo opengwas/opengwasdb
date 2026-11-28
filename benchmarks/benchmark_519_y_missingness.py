@@ -14,7 +14,8 @@ heterozygous or `.` call missing (`--set-invalid-haploid-missing`), complete var
 
 bcftools reads the source once for every ancestry's males; numpy does the rest. It reproduces
 stage 3's 183 of 5,708 first and exits non-zero, writing nothing, if EUR does not give those.
-Uses 4 bcftools threads.
+Uses 4 bcftools threads. Also splits the missing calls by cause and per 1 Mb bin, and measures the
+site-then-male exclusion grid (#519 fix round 1).
 """
 
 from __future__ import annotations
@@ -45,9 +46,19 @@ MAC_MIN = 10
 THRESHOLDS = (None, 0.20, 0.10, 0.05, 0.02, 0.01, 0.0)
 ABOVE = (0.01, 0.02, 0.05, 0.10, 0.20)
 STAGE3 = {"EUR": {"males": 333, "pass": 174509, "mac10": 5708, "complete": 183}}
-REF, ALT, MISSING = 0, 1, -1
+#: A call is REF or ALT, or one of three missing causes, all negative (`calls < 0` is "missing").
+REF, ALT, DOT, HET, OTHER = 0, 1, -1, -2, -3
 REF_TOKENS = ("0", "0/0", "0|0")
 ALT_TOKENS = ("1", "1/1", "1|1")
+DOT_TOKENS = (".", "./.", ".|.")
+HET_TOKENS = ("0/1", "1/0", "0|1", "1|0")
+CAUSES = {"dot": DOT, "heterozygous": HET, "other": OTHER}
+BIN = 1_000_000
+#: The X-transposed region on GRCh38, about chrY:2.9-6.6 Mb (the owner's brief).
+XTR = (2_900_000, 6_600_000)
+SITE_CUTS = (0.01, 0.02, 0.05, 0.10)
+MALE_CUTS = (0.02, 0.05, 0.10)
+CACHE = "chrY.pass.calls.v2.npz"
 
 
 def sha256(path: Path) -> str:
@@ -79,14 +90,17 @@ def header_order(wanted: set[str]) -> list[str]:
 
 
 def decode(tokens: np.ndarray) -> np.ndarray:
-    """GT strings to REF / ALT / MISSING; a heterozygous call is missing, as plink2 sets it."""
-    calls = np.full(tokens.shape, MISSING, dtype=np.int8)
+    """GT strings to REF / ALT / DOT / HET / OTHER. HET is missing too, as plink2 sets it under
+    `--set-invalid-haploid-missing`; OTHER is anything not listed (a half-missing `./1`)."""
+    calls = np.full(tokens.shape, OTHER, dtype=np.int8)
     calls[np.isin(tokens, REF_TOKENS)] = REF
     calls[np.isin(tokens, ALT_TOKENS)] = ALT
+    calls[np.isin(tokens, DOT_TOKENS)] = DOT
+    calls[np.isin(tokens, HET_TOKENS)] = HET
     return calls
 
 
-def stream(samples_file: Path, threads: int) -> Iterator[np.ndarray]:
+def stream(samples_file: Path, threads: int) -> Iterator[tuple[int, np.ndarray]]:
     view = [
         "bcftools",
         "view",
@@ -101,35 +115,39 @@ def stream(samples_file: Path, threads: int) -> Iterator[np.ndarray]:
         "-Ou",
         str(VCF),
     ]
-    command = "set -o pipefail; " + shlex.join(view) + " | bcftools query -f '[%GT\\t]\\n' -"
+    command = "set -o pipefail; " + shlex.join(view) + " | bcftools query -f '%POS\\t[%GT\\t]\\n' -"
     with subprocess.Popen(
         ["bash", "-c", command], stdout=subprocess.PIPE, text=True, bufsize=1 << 20
     ) as proc:
         assert proc.stdout is not None
         for line in proc.stdout:
-            yield np.array(line.rstrip("\t\n").split("\t"))
+            first, _, rest = line.rstrip("\t\n").partition("\t")
+            yield int(first), np.array(rest.split("\t"))
         if proc.wait() != 0:
             raise SystemExit("bcftools failed")
 
 
-def extract(order: list[str], threads: int) -> tuple[np.ndarray, int]:
-    """Calls (sites x samples) at PASS biallelic sites with >= MAC_MIN ALT calls overall, and the
-    PASS record count. A site below that cannot reach a minor count of MAC_MIN in any subset."""
-    cache = SCRATCH / "chrY.pass.calls.npz"
+def extract(order: list[str], threads: int) -> tuple[np.ndarray, np.ndarray, int]:
+    """Calls (sites x samples) and positions at PASS biallelic sites with >= MAC_MIN ALT calls
+    overall, and the PASS record count. A site below that cannot reach a minor count of MAC_MIN
+    in any subset."""
+    cache = SCRATCH / CACHE
     if cache.exists():
         found = np.load(cache)
-        return found["calls"], int(found["pass_sites"])
-    rows, total = [], 0
-    for tokens in stream(SCRATCH / "males.ids", threads):
+        return found["calls"], found["pos"], int(found["pass_sites"])
+    rows, positions, total = [], [], 0
+    for pos, tokens in stream(SCRATCH / "males.ids", threads):
         total += 1
         if len(tokens) != len(order):
             raise SystemExit(f"{len(tokens)} columns, expected {len(order)}")
         calls = decode(tokens)
         if int((calls == ALT).sum()) >= MAC_MIN:
             rows.append(calls)
+            positions.append(pos)
     matrix = np.array(rows, dtype=np.int8)
-    np.savez(cache, calls=matrix, pass_sites=total)
-    return matrix, total
+    pos_array = np.array(positions, dtype=np.int64)
+    np.savez(cache, calls=matrix, pos=pos_array, pass_sites=total)
+    return matrix, pos_array, total
 
 
 def minor_allele_count(calls: np.ndarray) -> np.ndarray:
@@ -142,7 +160,7 @@ def complete_sites(calls: np.ndarray) -> int:
     """Sites with no missing call and MAC >= MAC_MIN among these samples (`--geno 0`, haploid)."""
     if calls.shape[1] == 0:
         return 0
-    full = (calls != MISSING).all(axis=1)
+    full = (calls >= 0).all(axis=1)
     return int((full & (minor_allele_count(calls) >= MAC_MIN)).sum())
 
 
@@ -180,7 +198,7 @@ def concentration(
     calls: np.ndarray, miss: np.ndarray, samples: list[str], meta: dict[str, Any]
 ) -> dict[str, Any]:
     """Where the missing calls fall: by male (and cohort, depth) and by site."""
-    missing = calls == MISSING
+    missing = calls < 0
     per_site = missing.sum(axis=1) / calls.shape[1]
     total = int(missing.sum())
     order = np.argsort(-miss)
@@ -222,12 +240,72 @@ def spearman(a: np.ndarray, b: np.ndarray) -> float | None:
     return round(float(np.corrcoef(ra, rb)[0, 1]), 4)
 
 
+def causes(calls: np.ndarray, pos: np.ndarray) -> dict[str, Any]:
+    """Every missing call by cause, and the missing calls per 1 Mb bin with the het rate inside
+    and outside the X-transposed region."""
+    missing = int((calls < 0).sum())
+    count = {name: int((calls == code).sum()) for name, code in CAUSES.items()}
+    share = {n: round(c / missing, 4) if missing else 0.0 for n, c in count.items()}
+    bins = []
+    for b in np.unique(pos // BIN):
+        rows = calls[pos // BIN == b]
+        bins.append(
+            {
+                "start_mb": int(b),
+                "sites": int(rows.shape[0]),
+                "missing_per_call": round(float((rows < 0).mean()), 4),
+                **{f"{n}_per_call": round(float((rows == c).mean()), 4) for n, c in CAUSES.items()},
+            }
+        )
+    inside = (pos >= XTR[0]) & (pos < XTR[1])
+    zone = {}
+    for label, mask in (("x_transposed", inside), ("elsewhere", ~inside)):
+        rows = calls[mask]
+        zone[label] = {
+            "sites": int(rows.shape[0]),
+            "heterozygous_calls": int((rows == HET).sum()),
+            "heterozygous_per_call": round(float((rows == HET).mean()), 4) if rows.size else None,
+            "missing_per_call": round(float((rows < 0).mean()), 4) if rows.size else None,
+        }
+    return {
+        "missing_calls": missing,
+        "calls": int(calls.size),
+        "counts": count,
+        "shares": share,
+        "x_transposed_mb": [XTR[0] / BIN, XTR[1] / BIN],
+        "by_zone": zone,
+        "per_mb": bins,
+    }
+
+
+def grid(calls: np.ndarray, bad: Any) -> list[dict[str, Any]]:
+    """Drop sites whose `bad` calls exceed s of the males, then males whose `bad` calls exceed
+    m of the remaining sites, then `--geno 0` (no missing call of any cause) and MAC >= MAC_MIN
+    over the males kept."""
+    rows = []
+    for s in SITE_CUTS:
+        sites = calls[bad(calls).mean(axis=1) <= s]
+        for m in MALE_CUTS:
+            males = bad(sites).mean(axis=0) <= m if sites.shape[0] else np.zeros(0, bool)
+            rows.append(
+                {
+                    "max_site_missingness": s,
+                    "max_male_missingness": m,
+                    "sites_remaining": int(sites.shape[0]),
+                    "males_kept": int(males.sum()),
+                    "complete_variants_mac10": complete_sites(sites[:, males]),
+                }
+            )
+    return rows
+
+
 def analyse(
-    ancestry: str, calls: np.ndarray, samples: list[str], meta: dict[str, Any]
+    calls: np.ndarray, pos: np.ndarray, samples: list[str], meta: dict[str, Any]
 ) -> dict[str, Any]:
     mac = minor_allele_count(calls)
     universe = calls[mac >= MAC_MIN]
-    miss = (universe == MISSING).mean(axis=0)
+    upos = pos[mac >= MAC_MIN]
+    miss = (universe < 0).mean(axis=0)
     rows = []
     for t in THRESHOLDS:
         keep = np.ones(len(samples), bool) if t is None else miss <= t
@@ -250,6 +328,9 @@ def analyse(
         "males_above": {f"{int(t * 100)}%": int((miss > t).sum()) for t in ABOVE},
         "thresholds": rows,
         "concentration": concentration(universe, miss, samples, meta),
+        "causes": causes(universe, upos),
+        "grid_any_missing": grid(universe, lambda c: c < 0),
+        "grid_heterozygous_only": grid(universe, lambda c: c == HET),
     }
 
 
@@ -265,13 +346,13 @@ def main() -> None:
         raise SystemExit("an unrelated male is in two keep files")
     order = header_order(wanted)
     (SCRATCH / "males.ids").write_text("".join(f"{s}\n" for s in order))
-    calls, pass_sites = extract(order, min(args.threads, 4))
+    calls, pos, pass_sites = extract(order, min(args.threads, 4))
     column = {s: i for i, s in enumerate(order)}
     meta = metadata(wanted)
     result: dict[str, Any] = {}
     for ancestry in ANCESTRIES:  # EUR's reproduction gates everything else
         samples = by_ancestry[ancestry]
-        result[ancestry] = analyse(ancestry, calls[:, [column[s] for s in samples]], samples, meta)
+        result[ancestry] = analyse(calls[:, [column[s] for s in samples]], pos, samples, meta)
     eur, expect = result["EUR"], STAGE3["EUR"]
     got = {
         "males": eur["males"],
@@ -307,9 +388,11 @@ def main() -> None:
             },
         },
         "rules": (
-            "PASS, biallelic; unrelated males (XY); het or '.' = missing; MAC = plink2 minor "
+            "PASS, biallelic; unrelated males (XY); het or '.' = missing (split by cause); "
+            "MAC = plink2 minor "
             "allele count (min of haploid REF, ALT) over males kept >= 10; complete = no "
-            "missing call among males kept"
+            "missing call among males kept; grid: drop sites missing in > s of males, then "
+            "males missing > m of the remaining sites, then --geno 0 and MAC"
         ),
         "pass_records": pass_sites,
         "stage3_reproduction": {"expected": expect, "got": got},
