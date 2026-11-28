@@ -304,10 +304,18 @@ where:
 - chromosome labels use canonical `X`, `Y`, and `MT`; source labels `23`, `24`,
   and `25`/`26`/`M` respectively MUST be normalised to those labels before
   identity assignment (ADR 0052);
-- alleles are upper-cased, trimmed and left-aligned before identity
-  assignment. VCF and GWAS-SSF bases are case-insensitive, so a lower-case
-  base is the same base: a source spelling `a`/`g` and one spelling `A`/`G`
-  name one variant, on every build path and in extraction (issue #360);
+- alleles are upper-cased before identity assignment. VCF and GWAS-SSF bases
+  are case-insensitive, so a lower-case base is the same base: a source
+  spelling `a`/`g` and one spelling `A`/`G` name one variant, on every build
+  path and in extraction (issue #360);
+- alleles are **not** trimmed or left-aligned (issue #479): an indel's ALID
+  spells its alleles as its source gives them, at the source's position, and
+  nothing moves them. No build lifts an indel: every lift refuses a batch that
+  holds one (`IndelLiftRefused`, below) until ADR 0108 §3's span lift is
+  built. The same indel spelt at another position in a repeat, or with extra
+  shared bases (`CA`/`CAA` for `C`/`CA`), is another ALID, in one Store and
+  across Stores, and nothing reports it. This section said otherwise until
+  #479; no format has trimmed or left-aligned;
 - where the two alleles are one length — an SNV, or a substitution of several
   bases — `A1` is alphabetically first and `A2` the other allele;
 - where their lengths differ — an indel — `A1` is the **reference allele** and
@@ -320,11 +328,10 @@ FinnGen R13 BMI_IRN reports `1:827587` `G>GGGGCC` (alt frequency 0.83%) and
 are `1:827587:G:GGGGCC` and `1:827587:GGGGCC:G`. An insertion's ALID is
 unchanged, since an anchored indel's shorter allele sorts first; a deletion's
 is reversed. The reference allele is the one the source declares: GWAS-VCF's
-`REF`, FinnGen's `ref`, a `ref_alt_effect_is_alt` Column Map's `ref`. After a
-lift it is the release assembly's: the source's declared reference projected
-onto that assembly, complemented on a reverse-strand chain block, so a lift
-never re-orients an indel. A genome reference sequence would not settle it:
-where the genome reads `GGGGCC`, both readings fit it.
+`REF`, FinnGen's `ref`, a `ref_alt_effect_is_alt` Column Map's `ref`. A lifted
+source's indel is not stored: the lift refuses it (below), so every stored indel
+was declared on the release's assembly. A genome reference sequence would not
+settle it: where the genome reads `GGGGCC`, both readings fit it.
 
 A signed statistic is oriented on the same upper-cased alleles: it is stored
 for `A1`, so a source allele pair `a`/`G` whose effect allele is `G` is
@@ -503,11 +510,25 @@ row into a gap.
 
 A build that lifts a source variant from another Reference Assembly MUST project
 the variant onto the release's assembly using the chain block's orientation: on a
-reverse-strand block the alleles are complemented before the ALID is formed, so
-the stored ALID names the variant the release's assembly carries rather than the
-source's allele string at a moved coordinate. Signed statistics follow the
-projected alleles, so a lift that swaps which allele is `A1` flips them
-(§5).
+reverse-strand block the alleles are reverse-complemented before the ALID is formed
+(for one base, its complement), so the stored ALID names the variant the release's
+assembly carries rather than the source's allele string at a moved coordinate.
+Signed statistics follow the projected alleles, so a lift that swaps which allele
+is `A1` flips them (§5).
+
+A multi-base substitution is placed by its whole span (issue #479, ADR 0108 §3):
+its first and last bases must land on one contig and one strand, as far apart as
+they were and in the strand's direction, and it is stored at the span's leftmost
+base. On a reverse-strand block its alleles read the other way along, so hg19
+`2:1000:AC:GT` there is stored with `GT` for `AC` and `AC` for `GT`. A span the
+chain breaks or carries across a block boundary is placed nowhere, and counts as
+a lift failure. An indel is never lifted: a lift refuses any batch that holds one
+(`IndelLiftRefused`), naming it, because placing an indel by its first base
+spells it wrongly on a reverse-strand block (729 of 1,456 such Pan-UKB indels
+named a variant GRCh38 does not carry). Builds, `extract-variant-reference` and
+validate's source-fidelity lift all refuse; a `.esi` indel, which declares no
+reference, is left out as malformed before any lift. No published Store holds a
+lifted indel. ADR 0108's span lift, under format 0.4.0, will lift indels.
 
 A Variant Reference containing any indel MUST start with the physical line
 `#opengwasdb-variant-reference<TAB>1` followed by a newline, where `<TAB>` is one
@@ -552,8 +573,9 @@ ALID is formed from the projected alleles;
 (`chrom:pos:ref:alt`, as each source spells them) that route to it; and
 `reoriented_keys` lists those of them whose lift makes the other allele `A1`,
 whose statistics a build routed by the artifact re-orients (§5). A
-reverse-strand key whose `A1` does not change, such as an indel the complement
-leaves in order, is in `routed_source_keys` alone, under its projected ALID.
+reverse-strand key whose `A1` does not change, such as a substitution whose
+reverse complement keeps its order (`AT`/`CA` reads `AT`/`TG`), is in
+`routed_source_keys` alone, under its projected ALID.
 An empty cell lists no keys. A list with an empty element or a key named twice
 is refused, naming the row, and so is a re-oriented key its row does not route.
 

@@ -9,9 +9,14 @@ Routing Key's bytes. Running this module writes the file again:
 so a test comparing against it checks the integer key join against the search
 it replaced, never the join against itself.
 
-Both builds read the same two GWAS-VCF Analyses, declared hg19 and lifted by a
-chain that maps chr2 onto its reverse strand and chr3 onto itself; chr5 has no
-chain. `two_pass` routes by the sources' own union. `single_pass` routes by a
+Both builds read the same two GWAS-VCF Analyses on GRCh38. Until #479 they were
+declared hg19 and lifted by a chain that mapped chr2 onto its reverse strand,
+chr3 onto itself and chr5 nowhere; a lift now refuses an indel (ADR 0108 §2),
+and these rows hold indels, so they are given as the GRCh38 rows that lift
+produced: chr2 mirrored and complemented, chr3 unchanged, chr5's unplaced rows
+left out. This golden, written again by `39c74f2`'s code then, is unchanged
+(`hybrid_pass2_fixtures`' lost the chr5 rows' off-reference keys). `two_pass` routes by the
+sources' own union. `single_pass` routes by a
 Variant Reference extracted from the first Analysis alone, so the second
 Analysis's own sites are on no axis.
 """
@@ -28,7 +33,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 from extraction_fixtures import extract_from_manifest
-from liftover_fixtures import write_two_strand_chain
 
 from opengwasdb.layouts.dense import build_vcf
 from opengwasdb.variants.axis import VariantAxis
@@ -51,13 +55,13 @@ _HEADER = (
     "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSTUDY1\n"
 )
 
-#: ``(chrom, hg19 position, REF, ALT, ES, SE, AF)``, in file order.
+#: ``(chrom, GRCh38 position, REF, ALT, ES, SE, AF)``, in file order.
 Row = tuple[str, int, str, str, float, float, float]
 
 ALPHA: list[Row] = [
-    # Reverse strand: the lift complements both alleles and re-orients the row (#284).
-    ("2", 1_000, "G", "A", 0.2, 0.1, 0.2),
-    ("2", 2_000, "T", "A", 0.3, 0.1, 0.3),
+    # hg19 2:1000:G:A and 2:2000:T:A, as the reverse-strand block placed them (#284).
+    ("2", 999_001, "C", "T", 0.2, 0.1, 0.2),
+    ("2", 998_001, "A", "T", 0.3, 0.1, 0.3),
     ("3", 1_000, "G", "A", 0.2, 0.1, 0.2),
     # A long insertion and a long deletion at one position: two variants.
     ("3", 5_000, "A", INSERTED, -0.1, 0.05, 0.1),
@@ -76,12 +80,10 @@ ALPHA: list[Row] = [
     ("3", 9_000, "A", "G", 0.1, 0.1, 0.5),
     # A mixed-case deletion, which the other Analysis spells in upper case.
     ("3", 10_000, "acgT", "a", -0.2, 0.1, 0.25),
-    # No chain covers chr5: the lift places it nowhere.
-    ("5", 1_000, "A", "G", 0.7, 0.1, 0.5),
 ]
 
 BETA: list[Row] = [
-    ("2", 1_000, "g", "a", 0.25, 0.1, 0.2),
+    ("2", 999_001, "c", "t", 0.25, 0.1, 0.2),
     ("3", 1_000, "G", "A", 0.25, 0.1, 0.2),
     ("3", 5_000, "a", INSERTED.lower(), -0.15, 0.05, 0.1),
     ("3", 6_000, "GGGGCC", "G", 0.02, 0.05, 0.0005),
@@ -91,7 +93,6 @@ BETA: list[Row] = [
     ("3", 13_000, "A", "AT", 0.1, 0.1, 0.1),
     ("3", 13_000, "A", "AT", 0.2, 0.1, 0.1),
     ("3", 13_000, "AT", "A", 0.3, 0.1, 0.1),
-    ("5", 2_000, "C", "T", 0.8, 0.1, 0.5),
 ]
 
 ANALYSES = {"alpha": ALPHA, "beta": BETA}
@@ -119,7 +120,7 @@ def _manifest(directory: Path, names: list[str]) -> Path:
     ]
     for name in names:
         source = _vcf(directory / f"{name}.vcf", ANALYSES[name])
-        lines.append(f"{name}\t{source}\t{name}\t1000\tsd\tdeclared_standardised\t\thg19")
+        lines.append(f"{name}\t{source}\t{name}\t1000\tsd\tdeclared_standardised\t\thg38")
     manifest = directory / f"manifest-{'-'.join(names)}.tsv"
     manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return manifest
@@ -149,19 +150,14 @@ def captured_spills(monkeypatch: pytest.MonkeyPatch) -> Iterator[Spills]:
 def build(directory: Path, which: str) -> Path:
     """Build ``which`` of `BUILDS` under ``directory``; returns the Store."""
     directory.mkdir(parents=True, exist_ok=True)
-    chain = write_two_strand_chain(directory / "strands.chain")
     manifest = _manifest(directory, list(ANALYSES))
     reference = None
     if which == "single_pass":
         reference = directory / "alpha.variant-ref.tsv.gz"
-        extract_from_manifest(
-            _manifest(directory, ["alpha"]), reference, chain_file=chain,
-            liftover_failure_threshold=0.5,
-        )
+        extract_from_manifest(_manifest(directory, ["alpha"]), reference)
     store = directory / f"{which}.opengwasdb"
     build_vcf.build_dense_from_vcf_manifest(
-        manifest, store, store_id="s", release_id="r", chain_file=chain,
-        liftover_failure_threshold=0.5, variant_reference=reference,
+        manifest, store, store_id="s", release_id="r", variant_reference=reference,
     )
     return store
 

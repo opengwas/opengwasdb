@@ -1,0 +1,199 @@
+{
+  "tool": "benchmarks/verify_left_align.py",
+  "argv": [
+    "--source-fasta",
+    "/data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz",
+    "--work",
+    "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479",
+    "--store",
+    "OGS-00011=/data/opengwasdb/stores/OGS-00011/store.opengwasdb",
+    "--store",
+    "OGS-00004=/data/opengwasdb/stores/OGS-00004/store.opengwasdb",
+    "--output",
+    "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/verify_left_align.v2.json"
+  ],
+  "host_load_start": {
+    "load_1m": 68.04,
+    "load_5m": 49.35,
+    "load_15m": 49.9,
+    "cpus": 224
+  },
+  "worktree_clean": true,
+  "commit": "5cbeea54",
+  "measured_at": "2026-11-28T01:42:58.343216+00:00",
+  "opengwasdb_path": "/data/opengwasdb/work/orchestrate/opengwasdb-367/worktrees/479/opengwasdb",
+  "opengwasdb_fingerprint": "b65ba3902e9a0632fcdf2bc7a98f3e4506a7e7e7202bbd38c60133630c148b77",
+  "reference": {
+    "source": "/data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz",
+    "source_sha256": "c1dd87068c254eb53d944f71e51d1311964fce8de24d6fc0effc9c61c01527d4",
+    "derived": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa",
+    "derived_sha256": "a586c5360dfdf6ebd74001ba2334319b47bc5a6801d5046581118e8ad29dfca9",
+    "derivation": "chr1-22, chrX, chrY, chrM renamed 1-22, X, Y, MT; upper-cased",
+    "contigs": [
+      "1",
+      "10",
+      "11",
+      "12",
+      "13",
+      "14",
+      "15",
+      "16",
+      "17",
+      "18",
+      "19",
+      "2",
+      "20",
+      "21",
+      "22",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9",
+      "MT",
+      "X",
+      "Y"
+    ]
+  },
+  "seconds": 249.4,
+  "indels_read": {
+    "OGS-00011": 6472338,
+    "OGS-00004": 3373064
+  },
+  "reference_matching": 9845392,
+  "reference_mismatching": 10,
+  "bcftools": {
+    "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+    "summary": {
+      "total": 9845392,
+      "split": 0,
+      "joined": 0,
+      "realigned": 8844,
+      "mismatch_removed": 0,
+      "dup_removed": 0,
+      "skipped": 0
+    }
+  },
+  "bcftools_respelt": 8844,
+  "checked": 10000,
+  "tally": {
+    "reference_mismatch_refused": 10,
+    "respelt_agree": 8844,
+    "respelt_checked": 8844,
+    "unchanged_agree": 1156,
+    "unchanged_checked": 1156
+  },
+  "disagreements": [],
+  "respelt_examples": [
+    {
+      "given": [
+        "1",
+        1629572,
+        "TG",
+        "TGG"
+      ],
+      "normal_form": [
+        1629572,
+        "T",
+        "TG"
+      ]
+    },
+    {
+      "given": [
+        "1",
+        2260544,
+        "T",
+        "TTTT"
+      ],
+      "normal_form": [
+        2260535,
+        "C",
+        "CTTT"
+      ]
+    },
+    {
+      "given": [
+        "1",
+        2922900,
+        "GAGAAC",
+        "GGAGT"
+      ],
+      "normal_form": [
+        2922901,
+        "AGAAC",
+        "GAGT"
+      ]
+    },
+    {
+      "given": [
+        "1",
+        3026038,
+        "G",
+        "GTGG"
+      ],
+      "normal_form": [
+        3026035,
+        "A",
+        "ATGG"
+      ]
+    },
+    {
+      "given": [
+        "1",
+        3225579,
+        "C",
+        "CGCGC"
+      ],
+      "normal_form": [
+        3225573,
+        "T",
+        "TGCGC"
+      ]
+    },
+    {
+      "given": [
+        "1",
+        3428784,
+        "CGG",
+        "CC"
+      ],
+      "normal_form": [
+        3428785,
+        "GG",
+        "C"
+      ]
+    },
+    {
+      "given": [
+        "1",
+        3954473,
+        "TCTGGTCCCTTTCTCTGGACCCTATTTCTC",
+        "TT"
+      ],
+      "normal_form": [
+        3954474,
+        "CTGGTCCCTTTCTCTGGACCCTATTTCTC",
+        "T"
+      ]
+    },
+    {
+      "given": [
+        "1",
+        4065928,
+        "ACTTATTCAC",
+        "AT"
+      ],
+      "normal_form": [
+        4065929,
+        "CTTATTCAC",
+        "T"
+      ]
+    }
+  ],
+  "digest": "263979d2475a76b5396c58dbeee0138d3548cf5011f53f2189662466c789e258",
+  "digest_from_source_stream": "263979d2475a76b5396c58dbeee0138d3548cf5011f53f2189662466c789e258",
+  "digest_agrees": true,
+  "agrees": true
+}

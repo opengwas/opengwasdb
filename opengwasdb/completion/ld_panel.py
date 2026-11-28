@@ -31,7 +31,7 @@ import os
 import queue
 import threading
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -277,6 +277,17 @@ def _table_references(
     return settled
 
 
+def indel_reference_rows(table: Path) -> Iterator[tuple[str, str, str, str, str, str]]:
+    """Every row of an indel-reference table, contig by contig, as its six fields:
+    chromosome, position, the two alleles, the reference (`.` when unsettled) and the
+    outcome. Read only once its provenance vouches for it (ADR 0079 §6)."""
+    tabix = _open_indel_reference(str(table)).tabix
+    for contig in tabix.contigs:
+        for line in tabix.fetch(contig):
+            chromosome, pos, allele1, allele2, reference, outcome = line.split("\t")
+            yield chromosome, pos, allele1, allele2, reference, outcome
+
+
 class PanelReadMismatchError(RuntimeError):
     """A block read where it is completed named its rows otherwise than the read
     the completion was planned from."""
@@ -364,7 +375,7 @@ class PanelPlacement:
         return {
             "panel_indels": {
                 "reference_from": source,
-                "tables": [_table_record(table) for table in sorted(self.tables)],
+                "tables": [indel_reference_record(table) for table in sorted(self.tables)],
                 "n_indels": self.n_indels,
                 "n_placed": self.n_placed,
                 "unplaced": dict(self.unplaced_indels),
@@ -393,7 +404,9 @@ class PanelPlacement:
             )
 
 
-def _table_record(table: Path) -> dict[str, object]:
+def indel_reference_record(table: Path) -> dict[str, object]:
+    """What a completion records of the indel-reference table it read: its path,
+    checksum, counts and revision, once its provenance vouches for it."""
     opened = _open_indel_reference(str(table))
     return {
         "path": str(table),
