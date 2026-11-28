@@ -948,10 +948,37 @@ above left a choice to the code:
   `layouts.ragged.zarr_csr.analyses_spanning`, `layouts.hybrid.complete.scatter_onto_axis`,
   `layouts.dense.indexed_subsets.flat_row`, `flat_column` and `flat_key`, and
   `layouts.dense.rho.packed_pairs` and `packed_pair_index`.
-- **The proof's answer part waits for opengwas/ogquery#13.** The cell proof (exhaustive),
-  the dropped-id refusals and the pruned-ALID lookup run on every splice
-  (`store.query_digests.refused_analysis_ids`, `present_alids`); SOURCE's projected
-  question spread does not run until ogquery releases it, and the report says so.
+- **The pin: `ogquery>=0.6,<0.7`** (opengwas/ogquery#13, released as ogquery 0.6.0). It
+  brings the index-space guard (§2) and the projection (§8b). Every engine call that hands
+  a reader an index names the space it came from (`expect_space=` / `expect_spaces=`):
+  the reader's own where the index was read from that reader's release. A builder whose
+  release has no manifest yet names the identity it will write (`identity=`); ragged
+  completion writes its manifest before its Top-Hit build instead.
+- **Splice checks every index it carries across releases against the right space.** The
+  plan records SOURCE's spaces (`SplicePlan.source_spaces`, from its manifest). The proof
+  reads an old index in those, and its image under the maps in the spaces of the identity
+  splice minted for the new release (`spliced_spaces`), never in the space a reader of the
+  staged release reports. A staged manifest naming another release is refused, not read.
+- **The proof's answer part, as built (§8b, part 2).** `answer_reference` takes SOURCE's own
+  question set (`ogquery.digests.reference_of`) and puts its index maps through the
+  splice's: each kept `analysis_id` at its `analysis_map` image, each kept ALID at its
+  `shared_map` image, in the new release's spaces. The dropped ids leave the spread: each is
+  posed by the refusal probe (`store.query_digests.refused_analysis_ids`), which must
+  refuse it as unknown. An even spread of up to 20 pruned ALIDs joins the ALID probes:
+  SOURCE projected, and the spliced release, must both answer them empty. The pruned ALIDs
+  are also looked up in bulk (`present_alids`). Both releases are asked through
+  `ogquery.digests.projected_arrays` and compared by `array_differences`. Numbers must be
+  exact, `eaf` within D2's `r_SOURCE/254 + r_spliced/254` (`eaf_tolerance`: each release's
+  largest residual range), and names exactly, as a drop changes none (§7). The Clump
+  counts are left to validation. The report's `proof.answer_proof` gives the question count,
+  the differences (0), the tolerance and the pruned ALIDs asked.
+- **A spliced release can be proven again without its surgery:
+  `splice-release SOURCE DEST <the same request> --prove-only`** (`prove_staged`). It runs the
+  cell and answer proofs and `validate` on DEST, against SOURCE. It refuses a DEST whose last
+  lineage entry is not this request's over this SOURCE (`source_release_id`, the
+  fingerprint, `dropped`, `added`, `store_id`), and writes nothing. It is a flag rather than
+  a subcommand: it takes the splice's own inputs, and its refusals of SOURCE are
+  `plan_splice`'s.
 - **`splice.py` is claimed by the `maintenance` component** (layer 4), beside
   `rewrite-release`, as `hybrid/complete.py` is by `completion`: it calls the Clumps,
   recount and validation owners, which a layer-3 module may not import.

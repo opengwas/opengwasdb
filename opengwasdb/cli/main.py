@@ -2253,6 +2253,14 @@ _SPLICE_REASON_OPTION = typer.Option(
 _SPLICE_PLAN_OPTION = typer.Option(
     False, "--plan", help="Check every refusal, print the maps and the work; write nothing."
 )
+_SPLICE_PROVE_ONLY_OPTION = typer.Option(
+    False,
+    "--prove-only",
+    help=(
+        "DESTINATION is a release this request already spliced: run its cell and answer "
+        "proofs and validate against SOURCE, with no surgery; write nothing."
+    ),
+)
 
 
 def _splice_ids(values: list[str] | None) -> list[str]:
@@ -2291,19 +2299,16 @@ def splice_release_command(
     indexed_subset: list[str] | None = _SPLICE_SUBSET_OPTION,
     reason: str | None = _SPLICE_REASON_OPTION,
     plan: bool = _SPLICE_PLAN_OPTION,
+    prove_only: bool = _SPLICE_PROVE_ONLY_OPTION,
     n_workers: int = _VALIDATE_WORKERS_OPTION,
 ) -> None:
     """Write a new Store Release of SOURCE's Store at DESTINATION without the --drop
     Analyses, renumbered and proven (ADR 0109). SOURCE is never written and DESTINATION
     must not exist. Prints one JSON object to stdout: the plan with --plan, else the
     splice's report, with the staged release's validate verdict and its post-step counts.
-    Progress goes to stderr."""
-    from opengwasdb.layouts.hybrid.splice import (
-        SpliceError,
-        SpliceRequest,
-        preflight,
-        splice_release,
-    )
+    With --prove-only, DESTINATION is a release this request already wrote, proven again.
+    Progress, and each difference a proof finds, go to stderr."""
+    from opengwasdb.layouts.hybrid.splice import SpliceError, SpliceProofError
 
     record = None if source_record is None else json.loads(source_record.read_text("utf-8"))
     inputs: dict[str, Any] = {
@@ -2311,18 +2316,41 @@ def splice_release_command(
         "ld_stores": _ld_store_mapping(ld_store) or None,
         "indexed_subsets": _splice_subsets(indexed_subset),
     }
+    if plan and prove_only:
+        raise typer.BadParameter("--plan and --prove-only are two different runs; give one")
     try:
-        if plan:
-            planned, _post_inputs = preflight(source, destination, SpliceRequest(**inputs))
-            typer.echo(json.dumps(planned.as_dict(), sort_keys=True))
-            return
-        run = splice_release(
-            source, destination, **inputs, reason=reason, n_workers=n_workers
-        )
+        report = _splice_report(source, destination, inputs, reason, plan, prove_only, n_workers)
     except SpliceError as exc:
+        for difference in exc.differences if isinstance(exc, SpliceProofError) else []:
+            typer.echo(f"  differs: {difference}", err=True)
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
-    typer.echo(json.dumps(run.report, sort_keys=True))
+    typer.echo(json.dumps(report, sort_keys=True))
+
+
+def _splice_report(
+    source: Path, destination: Path, inputs: dict[str, Any], reason: str | None,
+    plan: bool, prove_only: bool, n_workers: int,
+) -> dict[str, Any]:
+    """The one JSON object `splice-release` prints: the plan, a prove-only run's report,
+    or a splice's."""
+    from opengwasdb.layouts.hybrid.splice import (
+        SpliceRequest,
+        preflight,
+        prove_staged,
+        splice_release,
+    )
+
+    if plan:
+        planned, _post_inputs = preflight(source, destination, SpliceRequest(**inputs))
+        return planned.as_dict()
+    if prove_only:
+        return prove_staged(
+            source, destination, SpliceRequest(**inputs), n_workers=n_workers
+        ).report
+    return splice_release(
+        source, destination, **inputs, reason=reason, n_workers=n_workers
+    ).report
 
 
 _FORMAT_OPTION = typer.Option(

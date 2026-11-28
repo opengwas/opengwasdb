@@ -31,16 +31,18 @@ What a drop does, in one staged pass (`splice_release`):
 5. **Rebuild** what is derived, by its owners: `by_variant`, both components' Top-Hit tiers,
    the Top-Hit Counts (ADR 0107), the Clumps, each Indexed Variant Subset, the overview.
 6. **Prove** (§8b): every kept Analysis decodes to the source's values, cell for cell, in
-   every plane and Overflow segment; every kept Rho pair is the source's bytes; every
-   dropped id is refused by the reader, never answered empty; every pruned ALID is absent.
+   every plane and Overflow segment; every kept Rho pair is the source's bytes; SOURCE's own
+   question set, projected through the maps (`answer_reference`), answers the same on both
+   releases; every dropped id is refused by the reader, never answered empty; every pruned
+   ALID is absent. An index read from SOURCE is read in SOURCE's spaces and its image in
+   the new release's (ogquery#13).
    Then `validate`, in full, with the `--ld-store` mapping
    (`store.convert.require_valid_staged_release`). Any failure discards the staging
    directory; the source is never written. Progress goes to stderr: a caller's stdout is
    the report's alone.
 
-ADR 0109 §8b's projected answer proof (SOURCE's question spread, posed by `analysis_id` and
-ALID with no limit) belongs to ogquery (opengwas/ogquery#13) and is not run here until it is
-released; the cell proof above is exhaustive where that spread samples.
+`prove_staged` (`--prove-only`) runs step 6 again on a release a splice already wrote, with
+no surgery.
 """
 
 from __future__ import annotations
@@ -1199,31 +1201,131 @@ def _rebuild_subsets(staged: Path, subsets: Mapping[str, SubsetInput], assembly:
 
 
 def prove_splice(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> dict[str, Any]:
-    """The splice proof's cell part and its probes; raises `SpliceProofError` naming every
-    difference. `identity` is the spliced release's, as splice minted it. Returns its counts
-    for the report."""
-    from opengwasdb.store.query_digests import present_alids, refused_analysis_ids
-
+    """The splice proof (§8b): the cell proof, the dropped-id and pruned-ALID probes, and
+    the answer proof; raises `SpliceProofError` naming every difference of them all.
+    `identity` is the spliced release's, as splice minted it. Returns the counts."""
     found: list[str] = []
     cells = _prove_dense(plan, staged, found)
     found.extend(_prove_overflow(plan, staged, spliced_spaces(identity)))
     found.extend(_prove_rho(plan, staged))
-    refused = refused_analysis_ids(staged, list(plan.dropped))
-    found.extend(f"{aid}: answered, not refused" for aid in plan.dropped if aid not in refused)
-    present = present_alids(staged, list(plan.removed_alids))
-    found.extend(f"{alid}: pruned, but present" for alid in present)
-    if found:
-        raise SpliceProofError(
-            f"the spliced release differs from its source under the maps in {len(found)} "
-            f"place(s); first: {found[0]}", found,
-        )
+    found.extend(_probe_dropped_and_pruned(plan, staged))
+    answers, differences = _answer_proof(plan, staged, identity)
+    found.extend(differences)
+    _refuse_differences(found)
     return {
         "kept_analyses": plan.analysis_map.n_after,
         "dense_cells": cells,
         "refused_ids": list(plan.dropped),
         "pruned_variants_absent": len(plan.removed_alids),
-        "answer_proof": "not run: the projected question set is opengwas/ogquery#13",
+        "answer_proof": answers,
     }
+
+
+def _refuse_differences(found: list[str]) -> None:
+    if found:
+        raise SpliceProofError(
+            f"the spliced release differs from its source under the maps in {len(found)} "
+            f"place(s); first: {found[0]}", found,
+        )
+
+
+def _probe_dropped_and_pruned(plan: SplicePlan, staged: Path) -> Iterator[str]:
+    """Each dropped id refused as unknown, never answered empty; each pruned ALID absent
+    from the spliced axis, in one vectorised lookup (§8b)."""
+    from opengwasdb.store.query_digests import present_alids, refused_analysis_ids
+
+    refused = refused_analysis_ids(staged, list(plan.dropped))
+    yield from (f"{aid}: answered, not refused" for aid in plan.dropped if aid not in refused)
+    present = present_alids(staged, list(plan.removed_alids))
+    yield from (f"{alid}: pruned, but present" for alid in present)
+
+
+#: Pruned ALIDs asked as PheWAS questions, in a deterministic spread (§8b).
+PRUNED_ASKED = 20
+
+
+def answer_reference(plan: SplicePlan, identity: ReleaseIdentity) -> Any:
+    """SOURCE's own question set (`ogquery.digests.reference_of`), its index maps put
+    through the splice's (§8b): each kept `analysis_id` at its `analysis_map` image and
+    each kept ALID at its `shared_map` image, in the spliced release's spaces. A dropped id
+    is not among the spread's (the probes refuse it), and a spread of the pruned ALIDs joins
+    the ALID probes, which SOURCE projected and the spliced release must both answer empty."""
+    from dataclasses import replace
+
+    from opengwasdb.query import query_store
+    from opengwasdb.store.query_digests import reference_of
+
+    with query_store(plan.source) as q:
+        own = reference_of(q)
+    dropped = set(plan.dropped)
+    spaces = spliced_spaces(identity)
+    return replace(
+        own,
+        analyses=_through(own.analyses, plan.analysis_map),
+        variants=_through(own.variants, plan.shared_map),
+        ids=[a for a in own.ids if a not in dropped],
+        probed=[*own.probed, *(alid for alid in _pruned_spread(plan) if alid not in own.probed)],
+        variant_space=spaces.variant,
+        analysis_space=spaces.analysis,
+    )
+
+
+def _through(indices: Mapping[str, int], index_map: IndexMap) -> dict[str, int]:
+    """Each key's index put through `index_map`, the keys it leaves out dropped."""
+    mapped = index_map.old_to_new
+    return {key: int(mapped[i]) for key, i in indices.items() if mapped[i] >= 0}
+
+
+def _pruned_spread(plan: SplicePlan) -> list[str]:
+    """`PRUNED_ASKED` of the pruned ALIDs, spread evenly over them, in order."""
+    pruned = list(plan.removed_alids)
+    return pruned[:: max(1, len(pruned) // PRUNED_ASKED)][:PRUNED_ASKED]
+
+
+def eaf_tolerance(release: Path) -> float:
+    """Half the largest `eaf` residual step `release` codes under, in logit: `r/254` for a
+    component coding `eaf` as an `int8_residual` of range `r`, 0 for one storing it
+    exactly. The answer proof allows the sum of SOURCE's and the spliced release's (ADR
+    0109 §5, D2)."""
+    from opengwasdb.store.convert import manifest_paths
+
+    steps = [0.0]
+    for path in manifest_paths(release):
+        eaf = open_store(path.parent).manifest.encoding.eaf
+        if eaf.is_residual and eaf.residual_range is not None:
+            steps.append(float(eaf.residual_range) / 254)
+    return max(steps)
+
+
+def _answer_proof(
+    plan: SplicePlan, staged: Path, identity: ReleaseIdentity
+) -> tuple[dict[str, Any], list[str]]:
+    """The answer proof (§8b, part 2): SOURCE and the spliced release asked SOURCE's
+    question set, each answer projected before any limit (`ogquery.digests.projected_arrays`)
+    and compared as decoded arrays (`array_differences`): exactly, `eaf` within D2, the
+    Clump counts left to validation. Its counts, and every difference."""
+    from opengwasdb.query import query_store
+    from opengwasdb.store.query_digests import array_differences, projected_arrays
+
+    reference = answer_reference(plan, identity)
+    tolerance = eaf_tolerance(plan.source) + eaf_tolerance(staged)
+    want = projected_arrays(plan.source, reference, query=query_store)
+    got = projected_arrays(staged, reference, query=query_store)
+    differences = array_differences(want, got, eaf_tolerance=tolerance)
+    asked = sum(len(answers) for section, answers in want.items() if section != "names")
+    return {
+        "questions": asked,
+        "differences": len(differences),
+        "eaf_tolerance": tolerance,
+        "pruned_alids_asked": len(set(reference.probed) & set(plan.removed_alids)),
+    }, differences
+
+
+def prove_answers(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> dict[str, Any]:
+    """The answer proof alone (`_answer_proof`), refusing any difference."""
+    answers, differences = _answer_proof(plan, staged, identity)
+    _refuse_differences(differences)
+    return answers
 
 
 def _decoded_planes(release: Path) -> dict[str, Any]:
@@ -1388,6 +1490,74 @@ def splice_release(
     return SpliceRun(destination_path, report)
 
 
+def prove_staged(
+    source: str | Path, destination: str | Path, request: SpliceRequest, *, n_workers: int = 1
+) -> SpliceRun:
+    """Prove a release a splice already wrote, against SOURCE and the request it was written
+    for, without the surgery (`splice-release --prove-only`): the splice proof (§8b) and
+    `validate`. It refuses a destination whose last lineage entry is not this request's
+    over this SOURCE, fingerprint included, and writes nothing."""
+    started = time.perf_counter()
+    destination_path = Path(destination).resolve()
+    plan = plan_splice(
+        source, add=request.add, drop=request.drop, source_record=request.source_record
+    )
+    inputs = refuse_post_inputs(plan.source, request.ld_stores, request.indexed_subsets)
+    identity = _spliced_by(plan, destination_path)
+    phases = _Phases(plan)
+    with phases.phase("proof"):
+        proof = prove_splice(plan, destination_path, identity)
+    with phases.phase("validate"):
+        verdict = _validated(destination_path, inputs, n_workers)
+    report = {
+        **plan.as_dict(), "release_id": identity.release_id,
+        "destination": str(destination_path), "proof": proof, "validate": verdict,
+        "elapsed_s": round(time.perf_counter() - started, 3), "phases": phases.run,
+    }
+    return SpliceRun(destination_path, report)
+
+
+def _spliced_by(plan: SplicePlan, destination: Path) -> ReleaseIdentity:
+    """The identity of the release at `destination`, once its last lineage entry is the
+    one this plan's splice wrote: SOURCE's `release_id` and fingerprint, the same drop."""
+    manifest, entry = _last_lineage(destination)
+    wanted = {"source_release_id": plan.source_release_id, "added": [],
+              "source_fingerprint": plan.source_fingerprint, "dropped": list(plan.dropped)}
+    differing = sorted(key for key, value in wanted.items() if entry.get(key) != value)
+    if differing or manifest.get("store_id") != plan.store_id:
+        raise SpliceError(
+            f"{destination}'s last lineage entry is not this request's over {plan.source}: "
+            f"{', '.join(differing) or 'store_id'} differ"
+        )
+    return ReleaseIdentity(manifest["store_id"], manifest["release_id"])
+
+
+def _last_lineage(destination: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The manifest at `destination` and its last lineage entry; refused where it has none."""
+    if not (destination / "manifest.json").is_file():
+        raise SpliceError(f"{destination}: no manifest.json; --prove-only proves a release a "
+                          "splice wrote")
+    manifest = _manifest(destination / "manifest.json")
+    entries = manifest.get("provenance", {}).get("lineage") or [None]
+    entry = entries[-1] if isinstance(entries, list) else None
+    if not isinstance(entry, dict):
+        raise SpliceError(f"{destination} records no provenance.lineage: no splice wrote it")
+    return manifest, entry
+
+
+def _validated(release: Path, inputs: PostInputs, n_workers: int) -> dict[str, Any]:
+    """`validate`, in full, with the `--ld-store` mapping; its verdict, or a refusal naming
+    the count, each error on stderr. Not a publish gate: the release is already there."""
+    from opengwasdb.validation import validate_store
+
+    result = validate_store(release, ld_stores=inputs.ld_stores, n_workers=n_workers)
+    if not result.ok:
+        for message in result.errors:
+            print(f"  ERROR {message}", file=sys.stderr, flush=True)
+        raise SpliceError(f"{release} has {len(result.errors)} validation error(s)")
+    return result.verdict()
+
+
 def _surgery(
     plan: SplicePlan, staged: Path, release_id: str, entry: dict[str, Any], phases: _Phases
 ) -> None:
@@ -1495,7 +1665,11 @@ __all__ = [
     "lineage_entry",
     "plan_splice",
     "preflight",
+    "answer_reference",
+    "eaf_tolerance",
+    "prove_answers",
     "prove_splice",
+    "prove_staged",
     "spliced_spaces",
     "refuse_post_inputs",
     "rekey_flat_table",

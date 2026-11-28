@@ -3235,9 +3235,13 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   carried code for code; the tiers, Top-Hit Counts, Clumps, `by_variant`, each subset and
   the overview are rebuilt by their owners; kept Rho pairs are carried byte for byte. It
   publishes only after every kept Analysis decodes to SOURCE's values in every plane
-  (`eaf` included, where an imputed cell reads the panel's) and segment, every dropped id
-  is refused as unknown, every removed variant is absent, and `validate`, run with the
-  `--ld-store` mapping, passes. `--plan` checks every refusal and prints one JSON object,
+  (`eaf` included, where an imputed cell reads the panel's) and segment, SOURCE's own
+  question set asked of both releases and projected through the maps answers the same
+  (`eaf` within ADR 0109 §5's bound), every dropped id is refused as unknown, every
+  removed variant is absent, and `validate`, run with the `--ld-store` mapping, passes.
+  With `--prove-only` DESTINATION is a release the same request already spliced from
+  SOURCE (its last `provenance.lineage` entry says so): those proofs and `validate` run on
+  it again, nothing is written, and the same one JSON object is printed. `--plan` checks every refusal and prints one JSON object,
   writing nothing: the maps (`analysis_map`, by `analysis_id`; `shared_map`, its
   `n_before`, `n_after` and `n_removed`), the variants removed, and `phases`, each with
   its `name` and the `work` it will do. Otherwise stdout is one JSON object: the plan's

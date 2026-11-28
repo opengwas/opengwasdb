@@ -30,6 +30,7 @@ from opengwasdb.layouts.hybrid.splice import (
     SpliceProofError,
     SubsetInput,
     plan_splice,
+    prove_answers,
     prove_splice,
     splice_release,
 )
@@ -553,6 +554,9 @@ def test_the_report_carries_the_verdict_and_the_post_step_counts(
     assert report["proof"]["kept_analyses"] == 3
     assert report["proof"]["refused_ids"] == DROPPED
     assert report["proof"]["pruned_variants_absent"] == len(E_ONLY)
+    answers = report["proof"]["answer_proof"]
+    assert answers["differences"] == 0 and answers["questions"] > 100
+    assert answers["pruned_alids_asked"] == len(E_ONLY)
     assert report["elapsed_s"] > 0
 
 
@@ -666,6 +670,8 @@ def test_the_proof_compares_panel_eaf_where_no_eaf_plane_is_stored(
         # As a release none of whose Analyses reported a frequency declares it: no plane,
         # and the panel's `eaf_reference` for the imputed cells (ogquery's #113 case).
         shutil.rmtree(release / "dense" / "data.zarr" / "eaf")
+        # The subset recorded the encoding this edit changes; it is not what is proven here.
+        shutil.rmtree(release / "dense" / "data.zarr" / "indexed_subsets")
         path = release / "dense" / "manifest.json"
         manifest = json.loads(path.read_text())
         assert manifest["encoding"]["eaf"]["reference"] is True
@@ -676,6 +682,66 @@ def test_the_proof_compares_panel_eaf_where_no_eaf_plane_is_stored(
     reference = zarr.open_array(str(got / "dense" / "data.zarr" / "eaf_reference"), mode="r+")
     reference[row] = 0.321 if float(reference[row]) == np.float32(0.123) else 0.123
     plan = plan_splice(source, drop=DROPPED)
-    manifest = json.loads((got / "manifest.json").read_text())
     with pytest.raises(SpliceProofError, match="Dense eaf"):
-        prove_splice(plan, got, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
+        prove_splice(plan, got, _identity(got))
+
+
+def _identity(release: Path) -> ReleaseIdentity:
+    manifest = json.loads((release / "manifest.json").read_text())
+    return ReleaseIdentity(manifest["store_id"], manifest["release_id"])
+
+
+def test_the_answer_proof_refuses_one_changed_kept_cell_on_its_own(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
+) -> None:
+    """One observed `z` of the kept `b` (the spliced release's column 0) moved by one
+    code: SOURCE's question set, projected, finds it, with no cell proof run (§8b, part 2)."""
+    from ogquery.encoding.planes import DenseZPlane
+
+    from opengwasdb.store.open import open_store
+
+    got = copied(spliced["path"], tmp_path)
+    group = zarr.open_group(str(got / "dense" / "data.zarr"), mode="r")
+    decoded = DenseZPlane.open(group, open_store(got / "dense").manifest.encoding).band(
+        0, group["z"].shape[0])[:, 0]
+    observed = (
+        np.isfinite(decoded) & (np.abs(decoded) < 5) & (np.asarray(group["imputed"][:, 0]) == 0)
+    )
+    row = int(np.flatnonzero(observed)[0])
+    plane = zarr.open_array(str(got / "dense" / "data.zarr" / "z"), mode="r+")
+    plane[row, 0] = int(plane[row, 0]) + 1
+    plan = plan_splice(splice_seed, drop=DROPPED)
+    with pytest.raises(SpliceProofError) as refused:
+        prove_answers(plan, got, _identity(got))
+    differences = refused.value.differences
+    assert any(d.startswith("shapes/analysis/b/") and d.endswith("/z") for d in differences), (
+        differences
+    )
+
+
+def test_prove_only_proves_a_published_splice_and_writes_nothing(
+    splice_seed: Path, spliced: dict[str, Any]
+) -> None:
+    """`--prove-only` runs the cell and answer proofs and `validate` on a release a splice
+    already wrote, against SOURCE and the same request, without the surgery."""
+    before = release_fingerprint(spliced["path"])
+    result = CliRunner().invoke(
+        app, _command(splice_seed, spliced["path"], "--prove-only"))
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["proof"]["answer_proof"]["differences"] == 0
+    assert report["proof"]["dense_cells"] == spliced["report"]["proof"]["dense_cells"]
+    assert report["validate"]["ok"] is True
+    assert report["release_id"] == spliced["report"]["release_id"]
+    assert [phase["name"] for phase in report["phases"]] == ["proof", "validate"]
+    assert release_fingerprint(spliced["path"]) == before
+
+
+def test_prove_only_refuses_a_release_spliced_by_another_request(
+    splice_seed: Path, spliced: dict[str, Any]
+) -> None:
+    args = _command(splice_seed, spliced["path"], "--prove-only")
+    args[args.index("a,e")] = "a"
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1
+    assert "lineage" in result.stderr and "dropped" in result.stderr
