@@ -396,6 +396,15 @@ def hybrid_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return store
 
 
+@pytest.fixture(scope="session")
+def splice_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """`splice_releases`' Reference-Completed Hybrid with every post step, built once a
+    session for `splice-release` (#521). Never written to: copy it to change it."""
+    from splice_releases import build_published
+
+    return build_published(tmp_path_factory.mktemp("splice-seed"))
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Keep the opt-in tiers (`realdata`, `acceptance`) out of any run that does not name them.

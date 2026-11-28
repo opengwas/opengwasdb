@@ -3008,6 +3008,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `manifest.coverage` | release | check | the declared association coverage is one the layout can carry |
 | `manifest.format_stamp` | release | check | a 0.2 release is stamped the lowest `format_version` its features use: 0.2.2 when its indels are spelt reference first, whether or not it declares `regions.tsv`; otherwise 0.2.1 when it declares `regions.tsv`, 0.2.0 when it does not (§21.3); a release newer than 0.2.2 is not judged, and the rule warns that the package must be upgraded (§21.2) |
 | `manifest.converted_from` | release | check | a release converted by `--convert-legacy` (§21.4) lists in `provenance.converted_from.deviations` only rules a conversion records, each for the reason its record gives: `variant_table.indel_order` from a `source_format_version` before `0.2.2`, `variant_table.source_alid` where `lifted` is true, `side_tables.se_exceptions_rounded` with its counts `se_exceptions_rounded` and `se_exceptions`, `variant_table.lifted_contig` where `lifted` is true, `variant_table.source_alid` is listed and `lifted_contig_unjudged` is a positive count; any other entry fails, and is not lowered |
+| `manifest.lineage` | release | check | a spliced release's last `provenance.lineage` entry (§2b) records every key §2b names, its counts as integers and its `added` and `dropped` as lists of `analysis_id` strings (a malformed one is a finding that names it); its `n_analyses_after` equals the row count of `analyses.tsv`, and `n_analyses_before` less the number of `dropped` ids plus the number of `added` ones; every `added` id is a row, and no `dropped` id that is not also `added` is (ADR 0109 §9, #521) |
 | `sqlite.analyses_table` | release | check | `index.sqlite` holds no `analyses` table; not judged on a release that carries no `index.sqlite` |
 | `sqlite.provenance_only` | release | check | from format 0.3.0, `index.sqlite` holds no table but `completion_quality`: no `metadata`, no `variant_aliases` (ADR 0102) |
 | `variant_table.rows` | release | fold | the Store Variant Table has as many rows as the release counts variants: the rows of the ALID sidecar from format 0.3.0, the entries of `variant_offsets.npy` on an earlier release (#469) |
@@ -3207,6 +3208,13 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
     }
   }
   ```
+  It also carries `provenance`, the manifest's `provenance` object as it is (a spliced
+  release's `lineage` among it, §2b), and `n_analyses`, the row count of the release's
+  `analyses.tsv` (ADR 0109 §12). With `--fingerprint` it adds `fingerprint`, the
+  release's content fingerprint, `{"algorithm": "opengwasdb-release-fingerprint-v1",
+  "sha256": …, "n_files": …}`, the value a splice records as `source_fingerprint` (§2b,
+  ADR 0109 §9), so a registry can compare a live release with a splice's parent through
+  `info` alone. The text output is unchanged.
 
 ### 20.2 Phenotype-SD estimation CLI interface
 

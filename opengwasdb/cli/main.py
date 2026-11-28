@@ -475,10 +475,23 @@ def _regions_line(regions: dict[str, Any]) -> str:
     )
 
 
+# ADR 0109 §9, §12: the registry reads a release's content fingerprint through `info`
+# (stores ADR 0023), to check a splice's parent at publication.
+_INFO_FINGERPRINT_OPTION = typer.Option(
+    False,
+    "--fingerprint",
+    help=(
+        "With --format json, also print the release's content fingerprint (ADR 0109 §9): "
+        "a sha256 over every file's path and size and every metadata file's content."
+    ),
+)
+
+
 @app.command()
 def info(
     store_path: Path,
     output_format: ReportFormat = _REPORT_FORMAT_OPTION,
+    fingerprint: bool = _INFO_FINGERPRINT_OPTION,
 ) -> None:
     """Print basic manifest information for a local Store Release."""
 
@@ -497,6 +510,7 @@ def info(
             "encoding": manifest.encoding.to_manifest(),
             "opengwasdb_version": __version__,
             **({} if regions is None else {"regions": regions}),
+            **_info_provenance(store, fingerprint),
         }
         typer.echo(json.dumps(payload, sort_keys=True))
         return
@@ -531,6 +545,21 @@ def info(
     # checkout and a nightly one differ in (issue #333). Last, so the lines a
     # walkthrough quotes above it keep their order.
     typer.echo(f"opengwasdb_version: {__version__}")
+
+
+def _info_provenance(store: Any, fingerprint: bool) -> dict[str, Any]:
+    """What `info --format json` adds for the registry (ADR 0109 §12): the manifest's
+    `provenance` (its `lineage` names a splice's parent), the Analysis count, and with
+    `--fingerprint` the release's content fingerprint."""
+    from opengwasdb.store.fingerprint import release_fingerprint
+
+    payload: dict[str, Any] = {
+        "provenance": store.manifest.provenance,
+        "n_analyses": len(read_analyses(store.analyses_path).rows),
+    }
+    if fingerprint:
+        payload["fingerprint"] = release_fingerprint(store.path)
+    return payload
 
 
 # Issue #315: validation's band pass. A module-level singleton, as above, so it adds
