@@ -28,3 +28,12 @@
   (`readers.orientation.routed_swap`), a reverse-strand lift's alleles read on
   GRCh38's strand. A site that forms no CPRA is dropped and counted under its
   `admission/17` reason, as a lift's drops are. No builder passes it yet.
+- **A CPRA build lifts an indel by its span (issue #517, ADR 0108 §3).**
+  `span_lift.project_indel_span` places an indel's REF span in one chain block, both
+  ends, reverse-complements it on a reverse-strand block, checks the projected REF
+  against GRCh38 and re-anchors it on the base to its left; the CPRA owner then
+  left-shifts it. A span the chain breaks is `lift_unmapped`, one on an alt contig
+  `lift_off_primary`, a REF GRCh38 does not carry `lift_reference_mismatch`. Without
+  a byte genome (a 0.3 build) an hg19 indel still refuses the lift.
+- **The union's SNVs are settled in bulk** (`variants.cpra_bulk.settle_snvs`):
+  `to_cpra`'s 160 SNV answers tabulated once and looked up with numpy.

@@ -29,7 +29,13 @@ from opengwasdb.store_reader.alid import parse_canonical_alid
 from opengwasdb.store_reader.assembly import normalise_build as normalise_build
 from opengwasdb.variants.normalise import canonical_alid, ref_is_a1
 from opengwasdb.variants.reference import iter_reference_alids
-from opengwasdb.variants.span_lift import reverse_complement, span_target
+from opengwasdb.variants.span_lift import (
+    IndelSequence,
+    lifted_indel,
+    pyliftover_blocks,
+    reverse_complement,
+    span_target,
+)
 
 log = logging.getLogger(__name__)
 
@@ -167,6 +173,7 @@ def lift_hg19_to_hg38(
     *,
     chain_file: str | Path | None = None,
     failure_threshold: float = 0.01,
+    sequence: IndelSequence | None = None,
 ) -> dict[SourceVariantKey, LiftedRow]:
     """`lifted_rows` for the hg19→hg38 lift every builder performs, threshold applied.
 
@@ -176,7 +183,7 @@ def lift_hg19_to_hg38(
     builder), so it lives here rather than being spelled out four times.
     """
     rows, attempts, failures = lifted_rows(
-        variants, from_build="hg19", to_build="hg38", chain_file=chain_file
+        variants, from_build="hg19", to_build="hg38", chain_file=chain_file, sequence=sequence
     )
     enforce_liftover_threshold(
         attempts,
@@ -247,6 +254,7 @@ def lifted_rows(
     from_build: str = "hg19",
     to_build: str = "hg38",
     chain_file: str | Path | None = None,
+    sequence: IndelSequence | None = None,
 ) -> tuple[dict[SourceVariantKey, LiftedRow], int, int]:
     """Lift a batch of source tuples; return ``(rows, attempts, failures)``.
 
@@ -257,8 +265,10 @@ def lifted_rows(
     one window per worker aggregates the counts across workers and enforces the
     threshold once, before writing any artifact (issue #197).
 
-    An indel is never placed: the batch is refused with `IndelLiftRefused`, naming
-    how many indels it held (#479, ADR 0108 §3). A multi-base substitution is placed by
+    An indel is placed only given the release assembly's ``sequence`` (a CPRA build,
+    #517): by its REF span, through `span_lift.lifted_indel` (ADR 0108 §3), and an indel
+    whose span the chain does not keep in one block is a failure. Without one, the batch
+    is refused with `IndelLiftRefused`, naming how many indels it held (#479). A multi-base substitution is placed by
     its whole span, and reverse-complemented on a reverse-strand block (`_place_span`).
 
     Where a position maps under more than one chain block the highest-scoring
@@ -272,9 +282,20 @@ def lifted_rows(
     attempts = 0
     failures = 0
     indels: list[SourceVariantKey] = []
+    blocks = None if sequence is None else pyliftover_blocks(engine)
     for chrom, pos, ref, alt in variants:
         if len(ref) != len(alt):
-            indels.append((chrom, pos, ref, alt))
+            if blocks is None or sequence is None:
+                indels.append((chrom, pos, ref, alt))
+                continue
+            attempts += 1
+            indel = lifted_indel(blocks, sequence, chrom, pos, ref, alt)
+            if indel is None:
+                failures += 1
+                continue
+            result[(chrom, pos, ref, alt)] = LiftedRow(
+                indel.chromosome, indel.position, indel.ref, indel.alt, indel.strand
+            )
             continue
         attempts += 1
         placed = _place_span(engine, chrom, pos, len(ref))

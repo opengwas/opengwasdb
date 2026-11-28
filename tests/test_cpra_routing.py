@@ -164,3 +164,41 @@ def test_the_source_order_rule_is_the_alids() -> None:
              ("CC", "TC")]
     for ref, alt in pairs:
         assert _source_ref_is_a1(("1", 1, ref, alt)) == ref_is_a1(ref, alt), (ref, alt)
+
+
+def test_a_lifted_indel_is_placed_by_its_span_and_signed_for_alt(
+    genome: ByteGenome, tmp_path: Path
+) -> None:
+    """hg19 chr2 lifts in reverse onto contig 2, which is `C` around 995,000, so hg19's
+    chr2 there is `G`. A declared GG>G at 5,000 reads CC>C at 995,000, re-anchored on
+    994,999 and left-shifted through the run of C to the contig's start: 2:1:CC:C. Its
+    effect allele, the deletion, is ALT, so the source's z stands. A declared AG>A at
+    6,000 reads CT>T, which GRCh38 does not carry."""
+    rows = [
+        # A reader signs an indel for its REF (the 0.3 A1): z and eaf negated.
+        ReaderAssociation("2", 5000, "GG", "G", -2.0, 0.1, StoredEffectScale.SD, eaf=0.7),
+        ReaderAssociation("2", 6000, "AG", "A", -1.0, 0.1, StoredEffectScale.SD, eaf=0.5),
+    ]
+    chain = write_two_strand_chain(tmp_path / "strands.chain")
+    routing = route_variants(
+        [_source("indels", "hg19", rows)],
+        LiftedUnion(chain_file=chain),
+        readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, declares_reference=lambda key: True),
+    )
+    assert routing.alids == ["2:1:CC:C"]
+    assert routing.lifted_away == {"2:6000:AG:A": "lift_reference_mismatch"}
+    axis = routing.alids
+    assert _stored(axis, routing.table([axis]), rows) == {"2:1:CC:C": (2.0, 0.3)}
+
+
+def test_without_a_genome_a_lifted_indel_is_still_refused(tmp_path: Path) -> None:
+    from opengwasdb.build.liftover import IndelLiftRefused
+
+    rows = [ReaderAssociation("2", 5000, "GG", "G", -2.0, 0.1, StoredEffectScale.SD)]
+    with pytest.raises(IndelLiftRefused):
+        route_variants(
+            [_source("indels", "hg19", rows)],
+            LiftedUnion(chain_file=write_two_strand_chain(tmp_path / "strands.chain")),
+            readers=lambda spec: _SOURCES[spec.path],
+        )

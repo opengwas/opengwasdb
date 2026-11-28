@@ -68,6 +68,7 @@ from opengwasdb.variants.routing.union import (
     materialize_site_union,
 )
 from opengwasdb.variants.rsid import RsidConflictPolicy
+from opengwasdb.variants.span_lift import IndelSequence
 
 log = logging.getLogger(__name__)
 
@@ -322,7 +323,9 @@ def _route_by_union(
     exist, and a site placed on none of them is off its axis, as an off-panel
     variant is to a two-pass build. A reference that names rsids names those
     variants, and the sources name the rest (issue #258)."""
-    placed, rsid_by_site, supplied = _place_union_pass(union_pass, authority)
+    placed, rsid_by_site, supplied = _place_union_pass(
+        union_pass, authority, None if cpra is None else cpra.genome
+    )
     if cpra is not None:
         placed = _settled(placed, cpra)
     reference = authority.reference if isinstance(authority, FromReference) else None
@@ -344,7 +347,9 @@ def _route_by_union(
 
 
 def _place_union_pass(
-    union_pass: _UnionPass, authority: LiftedUnion | FromReference
+    union_pass: _UnionPass,
+    authority: LiftedUnion | FromReference,
+    sequence: IndelSequence | None = None,
 ) -> tuple[UnionPlacement, SiteNames, SuppliedCoordinates]:
     """Pass 1's union placed on GRCh38: the placement, each site's first-named rsid, and
     the coordinates the union read, recorded before anything is placed (#261)."""
@@ -356,6 +361,7 @@ def _place_union_pass(
         tuples_by_assembly,
         chain_file=authority.chain_file,
         failure_threshold=authority.failure_threshold,
+        sequence=sequence,
     )
     return placed, rsid_by_site, supplied
 

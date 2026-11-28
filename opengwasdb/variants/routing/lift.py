@@ -58,6 +58,7 @@ from opengwasdb.variants.routing.keys import (
     routing_key,
     split_raw_site_key,
 )
+from opengwasdb.variants.span_lift import IndelSequence
 
 log = logging.getLogger(__name__)
 
@@ -211,8 +212,12 @@ def place_sites(
     *,
     chain_file: str | Path | None = None,
     failure_threshold: float = 0.01,
+    sequence: IndelSequence | None = None,
 ) -> SitePlacement:
     """Place each site, grouped by its declared assembly, on GRCh38.
+
+    ``sequence``, given (a CPRA build, #517), lets the lift place an indel by its span
+    (`lifted_rows`); without one an hg19 indel refuses the lift.
 
     An hg38 site is its own ALID (`canonical_alid`). hg19 sites go through one
     lift, whose failure threshold applies to that group alone, so hg38 sites can
@@ -235,7 +240,10 @@ def place_sites(
     if hg38:
         _place_hg38(hg38, placement)
     if hg19:
-        _lift_hg19(hg19, placement, chain_file=chain_file, failure_threshold=failure_threshold)
+        _lift_hg19(
+            hg19, placement, chain_file=chain_file, failure_threshold=failure_threshold,
+            sequence=sequence,
+        )
     return placement
 
 
@@ -252,6 +260,7 @@ def _lift_hg19(
     *,
     chain_file: str | Path | None,
     failure_threshold: float,
+    sequence: IndelSequence | None = None,
 ) -> None:
     """Lift the hg19 sites, recording the ones a reverse-strand block re-oriented.
 
@@ -261,7 +270,9 @@ def _lift_hg19(
     identical under either projection.
     """
     log.info("Running liftover hg19 → hg38 (%d variants)", len(sites))
-    lifted = lift_hg19_to_hg38(sites, chain_file=chain_file, failure_threshold=failure_threshold)
+    lifted = lift_hg19_to_hg38(
+        sites, chain_file=chain_file, failure_threshold=failure_threshold, sequence=sequence
+    )
     split = split_lifted(lifted)
     placement.away.update(split.away)
     alid = {key: row.alid for key, row in split.primary.items()}
@@ -490,6 +501,7 @@ def _lift_union_by_assembly(
     *,
     chain_file: str | Path | None,
     liftover_failure_threshold: float,
+    sequence: IndelSequence | None = None,
 ) -> tuple[SitePlacement, SitePlacement]:
     """Place each assembly's group; return the hg38 passthrough and the lifted
     placement (its re-oriented keys, issue #284, and the sites it placed where no
@@ -499,6 +511,7 @@ def _lift_union_by_assembly(
         {"hg19": tuples_by_assembly.pop("hg19", set())},
         chain_file=chain_file,
         failure_threshold=liftover_failure_threshold,
+        sequence=sequence,
     )
     if tuples_by_assembly:
         raise ValueError(f"unhandled source_assembly values: {sorted(tuples_by_assembly)}")
@@ -576,6 +589,7 @@ def place_union(
     *,
     chain_file: str | Path | None,
     failure_threshold: float,
+    sequence: IndelSequence | None = None,
 ) -> UnionPlacement:
     """Place the union on hg38 (`UnionPlacement`): the both-assembly tuples it
     dropped are routing keys (issue #255 rounds 4-5), and so are the sites the
@@ -587,6 +601,7 @@ def place_union(
         tuples_by_assembly,
         chain_file=chain_file,
         liftover_failure_threshold=failure_threshold,
+        sequence=sequence,
     )
     passthrough_lookup, lifted_lookup = passthrough.alid, lifted.alid
     swapped, away = lifted.reoriented, lifted.away
