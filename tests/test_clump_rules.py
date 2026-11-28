@@ -22,7 +22,7 @@ from opengwasdb.store.arrays import create_array, open_group
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.validation import validate_store
-from opengwasdb.validation.rules.clumps import RULES
+from opengwasdb.validation.rules.clumps import RULES, member_r2, unstored_y
 
 EUR = {"EUR": LD_STORE}
 CLUMP_RULES = [rule.name for rule in RULES]
@@ -186,29 +186,53 @@ def test_a_y_store_entry_like_its_ld_store_s_passes_structure(
     assert "clumps.structure" not in _failed(store)
 
 
+#: The `clumps` attribute's keys in the 15 published Stores that carry Clumps (OGS-00006's,
+#: read 28 November 2026): clumped before #519, so with no `ld_stores_y`.
+PUBLISHED_KEYS = {
+    "configuration", "threshold", "score", "ties", "kb", "join", "markers", "tier_rows",
+    "ld_stores", "not_clumped", "opengwasdb", "created_at",
+}
+
+
+def test_a_clumps_attribute_shaped_like_a_published_store_s_passes_structure(
+    clumped: dict[str, Path], tmp_path: Path
+) -> None:
+    """An absent `ld_stores_y` means the group was clumped with no Y Store, so its Y rows are
+    absent (orchestrator's ruling, 28 November 2026; ogquery reads the key as optional)."""
+    store = copied(clumped["completed"], tmp_path)
+    _set_y_stores(store, None)
+    attribute = zarr.open_group(str(store / CLUMPS), mode="r").attrs["clumps"]
+    assert set(attribute) == PUBLISHED_KEYS
+    assert _failed(store) == set()
+
+
+def test_a_y_store_record_that_is_not_an_object_fails_structure(
+    clumped: dict[str, Path], tmp_path: Path
+) -> None:
+    store = copied(clumped["completed"], tmp_path)
+    _set_y_stores(store, [])
+    assert _failed(store) == {"clumps.structure"}
+
+
 @pytest.mark.parametrize(
     ("y_stores", "why"),
     [
-        (None, "no ld_stores_y"),
         ({"AFR": "y"}, "an ancestry with no LD Store"),
         ({"EUR": "r_scale"}, "another r_scale"),
         ({"EUR": "r2"}, "an r2 other than its t_far"),
     ],
 )
 def test_a_y_store_record_that_cannot_be_fails_structure(
-    clumped: dict[str, Path], tmp_path: Path, y_stores: dict[str, str] | None, why: str
+    clumped: dict[str, Path], tmp_path: Path, y_stores: dict[str, str], why: str
 ) -> None:
     store = copied(clumped["completed"], tmp_path)
-    if y_stores is None:
-        _set_y_stores(store, None)
-    else:
-        ((ancestry, edit),) = y_stores.items()
-        entry = _y_entry(store)
-        if edit == "r_scale":
-            entry = _y_entry(store, r_scale=int(entry["r_scale"]) * 2)
-        elif edit == "r2":
-            entry = _y_entry(store, r2=0.5)
-        _set_y_stores(store, {ancestry: entry})
+    ((ancestry, edit),) = y_stores.items()
+    entry = _y_entry(store)
+    if edit == "r_scale":
+        entry = _y_entry(store, r_scale=int(entry["r_scale"]) * 2)
+    elif edit == "r2":
+        entry = _y_entry(store, r2=0.5)
+    _set_y_stores(store, {ancestry: entry})
     assert _failed(store) == {"clumps.structure"}, why
 
 
@@ -268,6 +292,21 @@ def test_a_lead_weaker_than_its_member_fails_greedy(
     swapped = np.where(lead == lead_offset, member, lead)
     arrays["lead"][a:b] = swapped.astype(np.int32)
     assert _failed(store) == {"clumps.greedy"}
+
+
+def test_a_member_on_y_is_held_to_its_y_store_s_r2() -> None:
+    """Rows on 22, Y, Y and X; the LD Store's r2 is 0.03 and the Y Store's 0.2 (a smaller n):
+    the two Y rows take 0.2, the others 0.03. Without a Y Store, every row takes 0.03."""
+    chromosome = np.array(["22", "Y", "Y", "X"], dtype=object)
+    assert member_r2(chromosome, {"r2": 0.03}, {"r2": 0.2}).tolist() == [0.03, 0.2, 0.2, 0.03]
+    assert member_r2(chromosome, {"r2": 0.03}, None).tolist() == [0.03] * 4
+
+
+def test_a_clumped_y_row_without_a_y_store_is_a_problem_and_an_absent_one_is_not() -> None:
+    with_y = np.array(["22", "Y"], dtype=object)
+    assert unstored_y(with_y, None) is not None and "Y row clumped" in unstored_y(with_y, None)
+    assert unstored_y(with_y, {"r2": 0.2}) is None
+    assert unstored_y(np.array(["22", "X"], dtype=object), None) is None
 
 
 # ── clumps.ancestry ──────────────────────────────────────────────────────────

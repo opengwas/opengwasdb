@@ -12,6 +12,7 @@ counts one ALT allele; Y and MT are haploid in everyone who has them.
 from __future__ import annotations
 
 import importlib
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from ogquery.ld.store import StoreReader, Variants
 
 import opengwasdb.ld
 from opengwasdb.ld.build import alleles, passes
+from opengwasdb.ld.build.inputs import Samples, read_keep
 from opengwasdb.variants.ploidy import Zone
 
 variant_set = importlib.import_module("opengwasdb.ld.build.variant_set")
@@ -298,6 +300,69 @@ def test_a_missing_mt_call_is_refused_naming_its_record(tmp_path: Path) -> None:
     assert f"MT:{int(positions[4])}:{record[3]}:{record[4]}" in str(refused.value)
 
 
+def mt_fileset(tmp_path: Path, sex: list[str] | None = None) -> Path:
+    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
+    return write(tmp_path / "mt", "MT", calls, positions=mt_positions(), sex=sex)
+
+
+#: A conversion record as `haploid.convert` writes it, its counts literals (EUR MT's, #519).
+CONVERSION: dict[str, Any] = {
+    "chromosome": "MT",
+    "rule": "owner rulings on #519",
+    "mac_min": 10,
+    "site_missing_max": None,
+    "male_missing_max": None,
+    "records": 5746,
+    "not_passing": 0,
+    "below_mac_across_all_samples": 0,
+    "universe": 5746,
+    "site_cut": 0,
+    "male_cut": 0,
+    "uncovered": 151,
+    "incomplete": 897,
+    "below_mac": 4755,
+    "variants": 94,
+    "samples": 771,
+    "keep_sha256": "7ddb3a9dbedf5b1fec838b5a4394e17d09fce9f0d973861836d11a405b495437",
+}
+
+
+def converted(pgen: Path, samples_sha256: str) -> dict[str, Any]:
+    record = {**CONVERSION, "samples_sha256": samples_sha256}
+    pgen.with_suffix(".conversion.json").write_text(json.dumps({"provenance": record}))
+    return record
+
+
+def test_a_converted_fileset_s_drops_reach_the_store_s_provenance(tmp_path: Path) -> None:
+    """The counts beside the fileset go into `variant_filters.ploidy.conversions`, by the pgen's
+    name: the drops are in the provenance of the Store built from it (#519, spec a1)."""
+    pgen = mt_fileset(tmp_path)
+    kept = Samples(tuple(read_keep(testdata.panel().keep, fx.PANEL_ID))).sha256()
+    record = converted(pgen, kept)
+    provenance = opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
+    filters: Any = provenance["variant_filters"]  # ogquery's pinned type has no `ploidy` yet
+    ploidy = filters["ploidy"]
+    assert ploidy["conversions"] == {"mt.pgen": record}
+    assert ploidy["conversions"]["mt.pgen"]["uncovered"] == 151
+
+
+def test_a_fileset_converted_for_other_samples_than_the_build_s_is_refused(tmp_path: Path) -> None:
+    pgen = mt_fileset(tmp_path)
+    converted(pgen, "0" * 64)
+    with pytest.raises(opengwasdb.ld.InputError, match="not the build's; build it with its"):
+        opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
+
+
+def test_an_mt_build_whose_psam_gives_no_sex_records_its_sexes_unknown(tmp_path: Path) -> None:
+    """MT needs no sex, so the build runs; its record says the sexes are unknown (null), not
+    that there are no males and no females (#519 review J2)."""
+    pgen = mt_fileset(tmp_path, sex=["0"] * N)
+    provenance = opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
+    filters: Any = provenance["variant_filters"]  # ogquery's pinned type has no `ploidy` yet
+    ploidy = filters["ploidy"]
+    assert ploidy["males"] is None and ploidy["females"] is None
+
+
 def males_keep(tmp_path: Path) -> Path:
     iids = [line.split()[0] for line in testdata.panel().psam.read_text().splitlines()[1:]]
     keep = tmp_path / "males.keep"
@@ -363,6 +428,46 @@ def test_each_zone_s_allele_total_is_its_copies() -> None:
     alt, total = alleles.counts(zone, g, sexes, ["a", "x", "y", "mt"], fx.PANEL_ID)
     assert total.tolist() == [10.0, 8.0, 5.0, 5.0]
     assert alt.tolist() == [4.0, 3.0, 2.0, 2.0]
+
+
+def test_a_missing_dosage_is_left_out_of_the_alt_count_and_the_allele_total() -> None:
+    """Worked by hand for males m1, m2 and females f1, f2 on non-PAR X (X:5,000,000 and
+    X:6,000,000) and in PAR1 (X:100,000), one sample of each sex missing per record (NaN):
+
+    - X:5 Mb: m1 2 (one ALT of one copy), m2 missing, f1 1, f2 missing: ALT 1 + 1 = 2 of
+      1 + 2 = 3 copies. Counting the missing as REF would give 2 of 6.
+    - X:6 Mb: m1 missing, m2 0, f1 missing, f2 2: ALT 0 + 2 = 2 of 1 + 2 = 3.
+    - PAR1, diploid in everyone: m1 1, m2 missing, f1 2, f2 0: ALT 3 of 2 + 2 + 2 = 6."""
+    male = np.array([True, True, False, False])
+    sexes = alleles.Sexes(("m1", "m2", "f1", "f2"), male, np.ones(4, dtype=np.bool_))
+    nan = np.nan
+    g = np.array([[2.0, nan, 1.0, nan], [nan, 0.0, nan, 2.0], [1.0, nan, 2.0, 0.0]])
+    zone = np.array([Zone.X_HEMIZYGOUS, Zone.X_HEMIZYGOUS, Zone.DIPLOID], dtype=np.int8)
+    alt, total = alleles.counts(zone, g, sexes, ["x5", "x6", "par1"], fx.PANEL_ID)
+    assert alt.tolist() == [2.0, 2.0, 3.0]
+    assert total.tolist() == [3.0, 3.0, 6.0]
+
+
+def test_two_psams_that_give_a_sample_different_sexes_are_refused(tmp_path: Path) -> None:
+    """One psam says m2 is male (1), another female (2): one is wrong and a build cannot say
+    which. A psam that does not know (0) disagrees with neither (review H1)."""
+    one, other, blank = tmp_path / "a.psam", tmp_path / "b.psam", tmp_path / "c.psam"
+    one.write_text("#IID\tSEX\nm1\t1\nm2\t1\n")
+    blank.write_text("#IID\tSEX\nm1\t0\nm2\t0\n")
+    other.write_text("#IID\tSEX\nm1\t1\nm2\t2\n")
+    agreed = alleles.sexes([one, blank], ("m1", "m2"), fx.PANEL_ID)
+    assert agreed.male.tolist() == [True, True] and agreed.known.all()
+    with pytest.raises(opengwasdb.ld.InputError, match="sample m2 is SEX 1 in one psam and 2"):
+        alleles.sexes([one, other], ("m1", "m2"), fx.PANEL_ID)
+
+
+def test_a_missing_dosage_does_not_hide_a_one_copy_heterozygote() -> None:
+    """m2's dosage 1 at a record where m1 is missing is still refused: one copy is 0 or 2."""
+    sexes = alleles.Sexes(("m1", "m2"), np.ones(2, dtype=np.bool_), np.ones(2, dtype=np.bool_))
+    g = np.array([[np.nan, 1.0]])
+    zone = np.array([Zone.X_HEMIZYGOUS], dtype=np.int8)
+    with pytest.raises(opengwasdb.ld.InputError, match="sample m2 dosage 1 where it is hemiz"):
+        alleles.counts(zone, g, sexes, ["x5"], fx.PANEL_ID)
 
 
 # ------------------------------------------------------------------------------ the PC Check

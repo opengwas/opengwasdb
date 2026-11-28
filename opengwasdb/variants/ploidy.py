@@ -61,7 +61,6 @@ MALE_X_CODING: Final = "0/2"
 #: beyond 1-22, what `variant_filters.ploidy` names, and where a panel block must keep one zone.
 NON_AUTOSOMES: Final = ("X", "Y", "MT")
 
-_AUTOSOMES: Final = frozenset(AUTOSOMES)
 
 
 class PloidyError(ValueError):
@@ -81,7 +80,7 @@ def zones(chromosome: str, positions: npt.ArrayLike) -> npt.NDArray[np.int8]:
     """Each position's `Zone` on the canonical `chromosome` (`1`-`22`, `X`, `Y`, `MT`), as int8
     codes that compare equal to the `Zone` members."""
     at = np.asarray(positions, dtype=np.int64)
-    if chromosome in _AUTOSOMES:
+    if chromosome in AUTOSOMES:
         return np.full(len(at), Zone.DIPLOID, dtype=np.int8)
     if chromosome == "MT":
         return np.full(len(at), Zone.MT, dtype=np.int8)
@@ -101,9 +100,22 @@ def zones(chromosome: str, positions: npt.ArrayLike) -> npt.NDArray[np.int8]:
     )
 
 
+def _refuse_y_par_span(start: int, end: int) -> None:
+    """A Y span holding one of Y's PARs, whose variants are kept on X, is refused."""
+    for first, last in Y_PARS:
+        if start <= last and first <= end:
+            raise PloidyError(
+                f"Y:{start}-{end} spans Y's pseudoautosomal region {first:,}-{last:,}, whose "
+                "variants are kept on X (ADR 0109, D3); a Y span must lie between Y's PARs"
+            )
+
+
 def span_zone(chromosome: str, start: int, end: int) -> Zone:
     """The one zone every position from `start` to `end` (inclusive) lies in; a span that
-    crosses a pseudoautosomal boundary is refused, since it would mix two ploidy models."""
+    crosses a pseudoautosomal boundary is refused, since it would mix two ploidy models, and so
+    is a Y span that holds one of Y's PARs, where no Y variant is placed."""
+    if chromosome == "Y":
+        _refuse_y_par_span(start, end)
     pars = X_PARS if chromosome == "X" else ()
     near = [p for first, last in pars for p in (first - 1, first, last, last + 1)]
     edges = np.array([start, end, *(p for p in near if start <= p <= end)])

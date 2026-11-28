@@ -87,3 +87,21 @@ def test_a_span_inside_one_zone_has_that_zone(
 def test_a_span_across_a_par_boundary_is_refused(start: int, end: int) -> None:
     with pytest.raises(PloidyError, match="crosses a pseudoautosomal boundary"):
         span_zone("X", start, end)
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (5_000, 3_000_000),  # both ends outside Y's PAR1 (10,001-2,781,479), spanning it
+        (50_000_000, 58_000_000),  # both ends outside Y's PAR2 (56,887,903-57,217,415)
+    ],
+)
+def test_a_y_span_across_a_y_par_is_refused(start: int, end: int) -> None:
+    """A Y block whose ends lie outside Y's PARs but which spans one is refused, as a span
+    across a PAR boundary on X is (#519 review c2)."""
+    with pytest.raises(PloidyError, match="pseudoautosomal"):
+        span_zone("Y", start, end)
+
+
+def test_a_y_span_between_the_pars_is_y() -> None:
+    assert span_zone("Y", 2_781_480, 56_887_902) is Zone.Y_MALE

@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 """Convert the five HGDP+1kGP panels' phased BCFs to pgen filesets (ogld#7; build-inputs §3, §10).
 
-    pixi run -e dev python scripts/ld/build_hgdp1kgp.py convert  [--panel AFR ...] [--jobs 8]
+    pixi run -e dev python scripts/ld/build_hgdp1kgp.py convert  [--panel AFR ...] [--chrom Y ...]
+                                                                 [--jobs 8]
 
 `convert` turns each panel's phased v2 BCFs into one pgen fileset per chromosome: the 22 autosomes,
-and X (#519, ADR 0109). v2 holds X as three BCFs, PAR1, non-PAR and PAR2; they are concatenated in
+and X (#519, ADR 0109); and Y and MT, which v2 lacks, from gnomAD v3.1.2's unphased callset by
+the package's conversion (`opengwasdb.ld.build.haploid`, `opengwasdb ld convert`): Y from
+`chrY.vcf.bgz` with the sex file, MT from the hard calls `opengwasdb ld mt-calls` writes to
+`$OPENGWASDB_LD_REFERENCE/hgdp1kgp-hg38/derived/chrM.hardcalls.vcf.gz`. Each holds complete
+variants only, from its effective keep (`<prefix>.keep`), which the Y or MT Store is built with;
+what each step dropped is in `<prefix>.conversion.json`.
+
+v2 holds X as three BCFs, PAR1, non-PAR and PAR2; they are concatenated in
 that order (`bcftools concat`) into one X fileset, since a build holds a chromosome in one fileset
 and keeps a PAR variant on X, and converted with `--update-sex` from
 `scripts/ld/make_sex_file.py`'s file (`$OPENGWASDB_LD_KEEP/sex.tsv`), since the build counts a
@@ -48,9 +56,16 @@ from test_panel.tools import (
     write_stamp,
 )
 
+from opengwasdb.ld.build import haploid
+from opengwasdb.ld.build.conversion import Plink2
+
 #: AFR first: it has the most variants, so its chr6 is the memory to watch.
 PANELS = ("AFR", "EUR", "EAS", "SAS", "AMR")
 CHROMS: tuple[int | str, ...] = (*range(1, 23), "X")
+#: Y and MT, converted by `opengwasdb.ld.build.haploid` from the unphased callset.
+HAPLOID = haploid.CHROMOSOMES
+Y_VCF = "hgdp1kgp-hg38/source/gnomad.genomes.v3.1.2.hgdp_tgp.chrY.vcf.bgz"
+MT_CALLS = "hgdp1kgp-hg38/derived/chrM.hardcalls.vcf.gz"
 CONVERT_THREADS = 4
 CONVERT_MEMORY_MB = 16000
 MAX_CONVERSIONS = 8
@@ -132,8 +147,8 @@ def sources(chrom: int | str) -> list[Path]:
 
 
 def sex_file(chrom: int | str) -> Path | None:
-    """X's `--update-sex` file, which must be there; None for an autosome."""
-    if chrom != "X":
+    """X's and Y's `--update-sex` file, which must be there; None for an autosome or MT."""
+    if chrom not in ("X", "Y"):
         return None
     sex = root("OPENGWASDB_LD_KEEP") / SEX_NAME
     if not sex.exists():
@@ -169,7 +184,24 @@ def run_conversion(
             source.unlink(missing_ok=True)
 
 
+def convert_haploid(plink2: Path, panel: str, chrom: str, threads: int, memory_mb: int) -> str:
+    """Y or MT by the package's conversion, which stamps, records and checks its own fileset."""
+    source = root("OPENGWASDB_LD_REFERENCE") / (Y_VCF if chrom == "Y" else MT_CALLS)
+    job = haploid.Job(chrom, source, keep_file(panel), prefix(panel, chrom), panel, sex_file(chrom))
+    timing = root("OPENGWASDB_LD_SCRATCH") / "convert.log"
+    log_line(timing, f"{panel} chr{chrom} start {uptime()}")
+    try:
+        record = haploid.convert(job, Plink2(plink2, threads, memory_mb))
+    finally:
+        log_line(timing, f"{panel} chr{chrom} end {uptime()}")
+    kept = record["kept"]
+    assert isinstance(kept, dict)
+    return f"{panel} chr{chrom}: {kept['samples']} samples, {kept['variants']} variants kept"
+
+
 def convert_one(plink2: Path, panel: str, chrom: int | str, threads: int, memory_mb: int) -> str:
+    if chrom in HAPLOID:
+        return convert_haploid(plink2, panel, str(chrom), threads, memory_mb)
     out, keep = prefix(panel, chrom), keep_file(panel)
     bcfs, sex = sources(chrom), sex_file(chrom)
     source = bcfs[0] if len(bcfs) == 1 else Path(f"{out}.concat.bcf")
@@ -205,11 +237,17 @@ def run_all[T](work: Sequence[T], fn: Callable[[T], str], workers: int) -> None:
                 raise
 
 
-def convert(panels: list[str], jobs: int, threads: int, memory_mb: int) -> None:
+def convert(
+    panels: list[str],
+    jobs: int,
+    threads: int,
+    memory_mb: int,
+    chroms: Sequence[int | str] = (*CHROMS, *HAPLOID),
+) -> None:
     if not 1 <= jobs <= MAX_CONVERSIONS:
         raise SystemExit(f"--jobs must be 1 to {MAX_CONVERSIONS} (the node is shared)")
     plink2 = tool("plink2")
-    work = [(p, c) for p in panels for c in CHROMS]
+    work = [(p, c) for p in panels for c in chroms]
     run_all(work, lambda w: convert_one(plink2, *w, threads, memory_mb), jobs)
 
 
@@ -218,17 +256,25 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     sub = parser.add_subparsers(dest="command", required=True)
     one = sub.add_parser("convert")
     one.add_argument("--panel", action="append", choices=PANELS, help="default: all five")
+    one.add_argument(
+        "--chrom",
+        action="append",
+        choices=[str(c) for c in (*CHROMS, *HAPLOID)],
+        help="default: 1-22, X, Y and MT",
+    )
     one.add_argument("--jobs", type=int, default=MAX_CONVERSIONS)
     one.add_argument("--threads", type=int, default=CONVERT_THREADS)
     one.add_argument("--memory", type=int, default=CONVERT_MEMORY_MB)
     args = parser.parse_args(argv)
     args.panel = list(dict.fromkeys(args.panel or PANELS))
+    named = list(dict.fromkeys(args.chrom or []))
+    args.chrom = [int(c) if c.isdigit() else c for c in named] or [*CHROMS, *HAPLOID]
     return args
 
 
 def main(argv: list[str] | None = None) -> None:
     args = parse(argv)
-    convert(args.panel, args.jobs, args.threads, args.memory)
+    convert(args.panel, args.jobs, args.threads, args.memory, args.chrom)
 
 
 if __name__ == "__main__":

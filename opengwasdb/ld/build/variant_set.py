@@ -136,7 +136,6 @@ class Pass:
     """The pass's running state: what it found, and what it dropped."""
 
     settings: Settings
-    samples: int
     dropped: dict[str, int] = field(default_factory=lambda: dict.fromkeys(REASONS, 0))
     missing_calls: int = 0
     first_missing: str = ""
@@ -153,13 +152,18 @@ class Pass:
     def panel(self) -> str:
         return self.settings.panel
 
+    @property
+    def samples(self) -> int:
+        """The kept samples' count."""
+        return len(self.sexes.iids)
+
 
 def variant_set(filesets: list[Fileset], settings: Settings, samples: alleles.Sexes) -> Pass:
     """Judge every record of `filesets` and return the Variant Set, chromosome by chromosome
     in the engine's order, with the counts of what was dropped. `samples` are the kept samples
     by IID, in the sample order, with their sex: X outside the PARs and Y count copies by it,
     and a refusal names a sample by its IID. Refuses a missing call, after counting them all."""
-    state = Pass(settings, len(samples.iids), sexes=samples)
+    state = Pass(settings, sexes=samples)
     for index, fileset in enumerate(filesets):
         with Genotypes(fileset) as genotypes:
             state.reader = genotypes

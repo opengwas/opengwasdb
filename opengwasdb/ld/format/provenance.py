@@ -7,12 +7,17 @@ each to its table, so neither can drift from the spec silently.
 
 The provenance types a reader reads are ogquery's (`ogquery.ld.format.provenance`;
 opengwas/ogquery#2), re-exported here by name. This module keeps what only a producer and
-validation need: `Sourced`, `REQUIRED_KEYS` and `VALIDATION_RULES`.
+validation need: `Sourced`, `REQUIRED_KEYS` and `VALIDATION_RULES`; and, until ogquery's pin
+carries them, `Ploidy` (`variant_filters.ploidy`) and `Conversion`, its record of a Y or MT
+fileset's conversion (ADR 0109; #519). ogquery's lane adds `ogquery.ld.format.Ploidy` with the
+same name and keys, without `conversions`; when the pin moves, this one is imported from there.
+They live here, not in `opengwasdb.ld.build.record`, because validation (`opengwasdb.ld.store`,
+a lower layer) reads them too.
 """
 
-from __future__ import annotations
-
-from typing import Final, TypedDict
+# No `from __future__ import annotations`: `Ploidy`'s NotRequired keys must be seen at runtime,
+# where `provenance.ploidy` reads `Ploidy.__required_keys__`.
+from typing import Final, NotRequired, TypedDict
 
 from ogquery.ld.format.provenance import (
     FORMAT_VERSION as FORMAT_VERSION,
@@ -76,6 +81,58 @@ from ogquery.ld.format.provenance import (
 from ogquery.ld.format.provenance import (
     release_of as release_of,
 )
+
+
+class Conversion(TypedDict):
+    """What a Y or MT fileset's conversion did (`opengwasdb.ld.build.haploid`; ld-store §7):
+    counts and hashes only, never a sample identifier. In the rule's order, `records` read,
+    those `not_passing` FILTER, those `below_mac_across_all_samples`, the `universe` left, the
+    sites cut (`site_cut`, Y), the males cut (`male_cut`, Y), the samples with no chrM call left
+    out of the keep (`uncovered`, MT; None for Y), the `incomplete` variants (`--geno 0`) and
+    those `below_mac` over the samples kept; then the fileset's `variants` and `samples`, its
+    effective keep's `keep_sha256` and its `samples_sha256` (as `panel.samples_sha256`)."""
+
+    chromosome: str
+    rule: str
+    mac_min: int
+    site_missing_max: str | None
+    male_missing_max: str | None
+    records: int
+    not_passing: int
+    below_mac_across_all_samples: int
+    universe: int
+    site_cut: int
+    male_cut: int
+    uncovered: int | None
+    incomplete: int
+    below_mac: int
+    variants: int
+    samples: int
+    keep_sha256: str
+    samples_sha256: str
+
+
+class Ploidy(TypedDict):
+    """`variant_filters.ploidy`: how a store holding X, Y or MT counted their copies (ld-store §7,
+    ADR 0109). The one definition of its keys: the builder writes it, `provenance.ploidy` checks
+    it and `opengwasdb.clumps` reads a Y Store's.
+
+    `chromosomes` are the X, Y and MT held, in order; `males` and `females` the kept samples'
+    counts, both None when the psam does not give every kept sample's sex (a store of MT, which
+    needs none) or, for an import, when the producer publishes no split; `male_x_coding` is
+    `"0/2"`; `x_pars_grch38` GRCh38's PARs; `mac_min_haploid` the floor on Y and MT. An import
+    adds `male_x_coding_evidence`; a build from converted Y or MT filesets adds `conversions`,
+    each fileset's `Conversion` by its pgen's name."""
+
+    chromosomes: list[str]
+    sex_source: str
+    males: int | None
+    females: int | None
+    male_x_coding: str
+    x_pars_grch38: list[list[int]]
+    mac_min_haploid: int
+    male_x_coding_evidence: NotRequired[str]
+    conversions: NotRequired[dict[str, Conversion]]
 
 
 class Sourced(TypedDict):

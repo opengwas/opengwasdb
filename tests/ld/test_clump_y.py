@@ -12,8 +12,11 @@ step's routing.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import json
+import shutil
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import build_fixtures as fx
 import numpy as np
@@ -141,4 +144,42 @@ def test_a_store_of_both_sexes_is_refused_as_a_y_store(
     with pytest.raises(ClumpRefusal, match="holds chromosome Y alone"):
         open_y_ld_stores(
             {ANCESTRY: stores["genome"]}, mapped, reference_assembly=_assembly(stores["y"])
+        )
+
+
+def _rewritten(store: Path, to: Path, edit: Callable[[dict[str, Any]], None]) -> Path:
+    """A copy of `store` at `to` with its provenance edited."""
+    shutil.copytree(store, to)
+    doc = to / "zarr.json"
+    meta = json.loads(doc.read_text())
+    edit(meta["attributes"]["ld_store"])
+    doc.write_text(json.dumps(meta))
+    return to
+
+
+def test_a_store_of_y_that_records_females_is_refused_as_a_y_store(
+    stores: dict[str, Path], mapped: dict[str, MappedLDStore], tmp_path: Path
+) -> None:
+    """A Store whose ploidy names Y alone, but 385 females with its 386 males: only the
+    `females` check can refuse it, since its chromosomes are right (review H1)."""
+    def both_sexes(provenance: dict[str, Any]) -> None:
+        provenance["variant_filters"]["ploidy"]["females"] = 385
+
+    store = _rewritten(stores["y"], tmp_path / "both", both_sexes)
+    with open_ld_store(store) as ld:
+        assert ld.provenance["variant_filters"]["ploidy"]["chromosomes"] == ["Y"]
+    with pytest.raises(ClumpRefusal, match="from males only"):
+        open_y_ld_stores({ANCESTRY: store}, mapped, reference_assembly=_assembly(stores["y"]))
+
+
+def test_a_y_store_at_another_r_scale_than_its_ld_store_s_is_refused(
+    stores: dict[str, Path], mapped: dict[str, MappedLDStore], tmp_path: Path
+) -> None:
+    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
+    y = write(tmp_path / "y", "Y", calls)
+    half = fx.R_SCALE // 2
+    opengwasdb.ld.build(fx.inputs(y, keep=males_keep(tmp_path), r_scale=half), tmp_path / "s")
+    with pytest.raises(ClumpRefusal, match=f"codes r at r_scale {half}"):
+        open_y_ld_stores(
+            {ANCESTRY: tmp_path / "s"}, mapped, reference_assembly=_assembly(stores["y"])
         )

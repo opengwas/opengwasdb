@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from ld_script_modules import SCRIPTS, load_script
 
+from opengwasdb.ld.build.conversion import ToolFailed
 from opengwasdb.ld.cli import ld_app
 
 if str(SCRIPTS) not in sys.path:
@@ -116,7 +117,7 @@ def test_a_conversion_that_failed_leaves_no_stamp_and_is_not_skipped_after(
 ):
     """plink2 wrote the psam and pvar and not the pgen, and its log would say `End time`."""
     monkeypatch.setenv("FAKE_PLINK2", "fail")
-    with pytest.raises(SystemExit, match="failed"):
+    with pytest.raises(ToolFailed, match="failed"):
         convert(world)
     assert not Path(f"{recipe.prefix('AFR', 22)}.stamp.json").exists()
     monkeypatch.setenv("FAKE_PLINK2", "ok")
@@ -128,7 +129,7 @@ def test_a_failed_reconversion_removes_the_stamp_of_the_one_it_replaces(world, m
     convert(world)
     monkeypatch.setenv("FAKE_VERSION", "2")
     monkeypatch.setenv("FAKE_PLINK2", "fail")
-    with pytest.raises(SystemExit):
+    with pytest.raises(ToolFailed):
         convert(world)
     monkeypatch.setenv("FAKE_VERSION", "1")
     assert not Path(f"{recipe.prefix('AFR', 22)}.stamp.json").exists()
@@ -268,3 +269,25 @@ def test_x_without_its_sex_file_stops(x_world, tmp_path):
 
 def test_x_is_one_of_the_chromosomes_converted():
     assert recipe.CHROMS[-1] == "X" and len(recipe.CHROMS) == 23
+
+
+def test_y_and_mt_are_converted_by_the_package_s_rule(world, tmp_path, monkeypatch):
+    """Y and MT go to `opengwasdb.ld.build.haploid.convert` (#519): Y from the chrY VCF with the
+    sex file, MT from the hard calls without one, each from the panel's keep file."""
+    monkeypatch.setenv("OPENGWASDB_LD_REFERENCE", str(tmp_path / "reference"))
+    (tmp_path / "keep" / "sex.tsv").write_text("#IID\tSEX\na\t1\nb\t2\nc\t1\n")
+    jobs = []
+
+    def converted(job, plink2):
+        jobs.append((job, plink2))
+        return {"kept": {"samples": 2, "variants": 5}}
+
+    monkeypatch.setattr(recipe.haploid, "convert", converted)
+    assert recipe.convert_one(world, "AFR", "Y", 4, 1000) == "AFR chrY: 2 samples, 5 variants kept"
+    recipe.convert_one(world, "AFR", "MT", 4, 1000)
+    (y, plink2), (mt, _) = jobs
+    assert y.source == tmp_path / "reference" / recipe.Y_VCF
+    assert y.sex == tmp_path / "keep" / "sex.tsv" and mt.sex is None
+    assert mt.source == tmp_path / "reference" / recipe.MT_CALLS
+    assert y.keep == mt.keep == tmp_path / "keep" / "AFR.keep"
+    assert y.out == recipe.prefix("AFR", "Y") and plink2.threads == 4

@@ -434,18 +434,30 @@ pruning window. The regions also define "outside the excluded regions" for ogld#
   commit.
 - **Conversion:** §3's BCF command, one fileset per chromosome (`scripts/ld/build_hgdp1kgp.py`),
   X from v2's PAR1, non-PAR and PAR2 BCFs concatenated, with `--update-sex`.
-- **Y and MT** (ADR 0109): v2 has neither, so they come from gnomAD v3.1.2's unphased callset,
-  which has missing calls (§7). `scripts/ld/convert_y_mt.py` converts each in two plink2 passes:
-  §3's command to every variant, then `--geno 0` to the complete variants only (owner ruling, 28
-  November 2026), writing the IDs it dropped and their count to a JSON file beside the fileset.
-  - **Y**: `chrY.vcf.bgz`, the panel's kept males only (`{panel}.males.keep`, from the sex file),
-    with `--update-sex` and `--set-invalid-haploid-missing`, so a heterozygous call in a male is
-    missing and its variant dropped, never refused.
-  - **MT**: haploid hard calls from the sparse MatrixTable's reads (`export_mt_dense_vcf.py`, then
-    `convert_y_mt.py mt-calls`): ALT at alt fraction ≥ 0.95, REF at ≤ 0.05, at depth ≥ 10; a
+- **Y and MT** (ADR 0109, decision 13): v2 has neither, so they come from gnomAD v3.1.2's unphased
+  callset, which has missing calls (§7). One owner converts both, `opengwasdb.ld.build.haploid`,
+  run as `opengwasdb ld convert Y|MT --source S --keep K --out P --panel A [--sex F]`
+  (`scripts/ld/build_hgdp1kgp.py` and opengwasdb-stores call it). plink2 converts every record
+  with §3's command; the owner's rule is applied to those calls; a second plink2 pass writes the
+  kept variants and samples, with `--geno 0 --mac 10` again, and must keep exactly what the rule
+  kept. No value is filled in. The fileset's samples are its effective keep, `P.keep`, which the
+  Y or MT Store is built with; every step's drops are in its conversion record beside the
+  fileset (`opengwasdb.ld.build.haploid`), whose counts and hashes reach the built Store's
+  provenance (`variant_filters.ploidy.conversions`, ld-store §7).
+  A build of a converted fileset with other samples than its effective keep is refused.
+  - **Y**: `chrY.vcf.bgz`, the keep file's males by the sex file (a kept sample of unknown sex
+    is refused), with `--update-sex` and `--set-invalid-haploid-missing`, so a heterozygous male
+    call is missing. Then, in this order (owner rulings of 28 November 2026): the universe is the
+    PASS sites with MAC ≥ 10 (the minor haploid count) across all those males; a site missing in
+    more than 5% of them is dropped; a male missing more than 2% of the remaining sites is
+    dropped; then complete variants with MAC ≥ 10 over the males kept. plink2's `--geno`/`--mind`
+    cannot do this, since `--mind` runs first. EUR: 905 variants from 264 of 333 males.
+  - **MT**: haploid hard calls from the sparse MatrixTable's reads (`export_mt_dense_vcf.py`,
+    then `opengwasdb ld mt-calls`): ALT at alt fraction ≥ 0.95, REF at ≤ 0.05, at depth ≥ 10; a
     reference block of depth ≥ 10 is REF; any other entry is missing. 949 of the callset's 4,151
-    samples have no chrM call at all, so `--geno 0` over a keep file holding one of them drops
-    every MT variant (ADR 0109, decision 12).
+    samples have no chrM call at all (`samples_without_any_call`, beside the calls), so MT's keep
+    is the keep file less them; then complete variants with MAC ≥ 10. EUR: 94 variants from 514
+    samples.
 
 ## 11. The Test Panel
 

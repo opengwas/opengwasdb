@@ -1,10 +1,13 @@
-"""The `opengwasdb ld` commands: `build`, `import`, `validate`, `info`, `derive-partners` (layer 3).
+"""The `opengwasdb ld` commands: `build`, `import`, `validate`, `info`, `derive-partners`,
+`convert` and `mt-calls` (layer 3).
 
 A thin shell over the public functions, so a job and a person run exactly what a caller of the
-package runs: `build` (ogld#5), `validate` and `info` (ogld#4), and `derive-partners` (ogld#69).
+package runs: `build` (ogld#5), `validate` and `info` (ogld#4), `derive-partners` (ogld#69), and
+`convert` and `mt-calls`, Y and MT to filesets of complete variants (#519, ADR 0109).
 Exit status: 0 done, 1 the store breaks a rule, 2 a refusal: a `Refusal`, an `InputError`, a
 `VariantNormalisationError`, a `GenotypeExtraMissing` (a build that needs pgenlib without the
-`genotype` extra, which `opengwasdb[ld-build]` installs) or an environment variable under an old
+`genotype` extra, which `opengwasdb[ld-build]` installs), a `ToolFailed` (plink2 exited non-zero,
+or kept other variants than the Y or MT rule did) or an environment variable under an old
 name, printed as
 `opengwasdb ld <command>: <problem>`. A command line the parser refuses also exits 2, but prints
 Click's own `Usage: … Error: …`. Any other exception is a fault inside `opengwasdb.ld` and
@@ -19,6 +22,7 @@ from __future__ import annotations
 
 import functools
 import json
+import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -29,7 +33,8 @@ from ogquery.ld.format import InputError, Refusal
 from ogquery.opening import GenotypeExtraMissing
 
 from opengwasdb.ld import env
-from opengwasdb.ld.build import BuildInputs, build, build_genotypes
+from opengwasdb.ld.build import BuildInputs, build, build_genotypes, haploid, mt_calls
+from opengwasdb.ld.build.conversion import Plink2, ToolFailed
 from opengwasdb.ld.build.importing.policy import DISPLACED_CAP, FAR_TARGET_BP
 from opengwasdb.ld.format import FAR_BP, NEAR_BP
 from opengwasdb.ld.query import open as open_store
@@ -46,7 +51,7 @@ ld_app = typer.Typer(
 )
 
 _THREADS = {"min": 1}
-_REFUSED = (Refusal, InputError, VariantNormalisationError, GenotypeExtraMissing)
+_REFUSED = (Refusal, InputError, VariantNormalisationError, GenotypeExtraMissing, ToolFailed)
 
 
 def _exits(command: str) -> Callable[[Callable[..., int]], Callable[..., None]]:
@@ -327,6 +332,55 @@ def derive_command(
         )
         return 0
     print(json.dumps(made, indent=1))
+    return 0
+
+
+def _plink2(binary: Path | None, threads: int, memory_mb: int) -> Plink2:
+    """`--plink2`, else plink2 on PATH; refused, naming the option, if neither."""
+    found = binary or (Path(w) if (w := shutil.which("plink2")) else None)
+    if found is None:
+        raise InputError("no plink2: pass --plink2 or put plink2 on PATH")
+    return Plink2(found, threads, memory_mb)
+
+
+@ld_app.command("convert")
+@_exits("convert")
+def convert_command(
+    chromosome: Annotated[str, typer.Argument(help="Y or MT")],
+    *,
+    source: Annotated[
+        Path, typer.Option(help="Y: the unphased chrY VCF; MT: the hard calls `mt-calls` wrote")
+    ],
+    keep: Annotated[Path, typer.Option(help="the ancestry's unrelated keep file (#IID)")],
+    out: Annotated[Path, typer.Option(help="the fileset prefix to write")],
+    panel: Annotated[str, typer.Option(help="the ancestry or panel, named in refusals")],
+    sex: Annotated[
+        Path | None,
+        typer.Option(help="Y only: the `#IID SEX` file (1 male, 2 female); refused for MT"),
+    ] = None,
+    plink2: Annotated[Path | None, typer.Option(help="default: plink2 on PATH")] = None,
+    threads: Annotated[int, typer.Option(min=1)] = 4,
+    memory: Annotated[int, typer.Option(help="plink2's --memory, in MB", min=1)] = 8000,
+) -> int:
+    """Convert Y or MT to a pgen fileset of complete variants, by the owner's rules (ADR 0109).
+
+    Writes the fileset at OUT, its effective keep `OUT.keep` and what each step dropped
+    `OUT.conversion.json`; prints the counts."""
+    job = haploid.Job(chromosome, source, keep, out, panel, sex)
+    record = haploid.convert(job, _plink2(plink2, threads, memory))
+    print(json.dumps(haploid.summary(record), indent=1))
+    return 0
+
+
+@ld_app.command("mt-calls")
+@_exits("mt-calls")
+def mt_calls_command(
+    dense: Annotated[Path, typer.Option(help="the dense chrM VCF (GT, AD, DP)")],
+    out: Annotated[Path, typer.Option(help="the haploid hard-call VCF to write (.vcf.gz)")],
+) -> int:
+    """Call MT haploid from reads (ADR 0109, decision 12); counts to `OUT.counts.json`."""
+    counts = mt_calls.write_mt_calls(dense, out)
+    print(json.dumps({k: v for k, v in counts.items() if k != mt_calls.UNCOVERED}, indent=1))
     return 0
 
 

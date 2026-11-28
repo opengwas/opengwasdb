@@ -11,7 +11,7 @@ partition holds no chrM rows. The sparse table holds chrM in local-allele gVCF f
 3. biallelic records only;
 4. `GT`, `AD` and `DP` exported, nothing else.
 
-The hard calls (ADR 0109 decision 12) are made from that VCF by `convert_y_mt.py mt-calls`,
+The hard calls (ADR 0109 decision 12) are made from that VCF by `opengwasdb ld mt-calls`,
 under test in the pixi environment. Hail is not in that environment, so this runs under a Hail
 install (the one #88 set up), with at most 8 local cores:
 

@@ -657,13 +657,22 @@ when it is created, since it thresholds as rows arrive, and refuses a producer's
 | `panel.samples_sha256` | string or null | SHA-256 of the sorted sample identifiers, one per line; null only for an `ld_matrix` source that does not publish them. The identifiers themselves stay with the Source Panel |
 | `reference_assembly` | string | the engine's Reference Assembly, such as `"GRCh38"` |
 | `variant_filters` | object | the build's variant filters and their values, as `docs/spec/build-inputs.md` §6 applies them: `filter` (array of strings, the FILTER values that pass: `["PASS", "."]`), `mac_min` (int, default 20), `info_min` (float, or null when no INFO floor was applied, as for a sequenced panel) and `autosomes_only` (bool: true when the Variant Set is chromosomes 1–22 alone). A store holding
-X, Y or MT records `autosomes_only` false and `ploidy` (object; ADR 0109): `chromosomes` (the X, Y
-and MT it holds, in its order), `sex_source`, `males` and `females` (ints, the kept samples'
-counts; `females` is 0 when it holds Y; null for an `ld_matrix` source whose producer publishes no
-split), `male_x_coding` (`"0/2"`: a male's one X copy is written as
+X, Y or MT records `autosomes_only` false and `ploidy` (object; ADR 0109; typed
+`opengwasdb.ld.format.Ploidy`): `chromosomes` (the X, Y and MT it holds, in its order),
+`sex_source`, `males` and `females` (ints, the kept samples' counts; `females` is 0 when it holds
+Y; both null, never 0, when the psam does not give every kept sample's sex, which only a store of
+MT alone may lack, and for an `ld_matrix` source whose producer publishes no split),
+`male_x_coding` (`"0/2"`: a male's one X copy is written as
 a homozygote), `x_pars_grch38` (`[[10001, 2781479], [155701383, 156030895]]`) and `mac_min_haploid`
 (int, the MAC floor on Y and MT). An import also records `male_x_coding_evidence`: why the
-producer's X is the 0/2 coding (for Pan-UKB, what its published code does, against its page). An
+producer's X is the 0/2 coding (for Pan-UKB, what its published code does, against its page). A
+build from a Y or MT fileset that `opengwasdb ld convert` made records `conversions`: by each such
+pgen's file name, what its conversion did (`opengwasdb.ld.format.Conversion`: the `chromosome`,
+`rule`, `mac_min`, `site_missing_max` and `male_missing_max` (strings such as `"5%"`, null for MT),
+then in the rule's order the counts `records`, `not_passing`, `below_mac_across_all_samples`,
+`universe`, `site_cut`, `male_cut`, `uncovered` (MT's samples with no chrM call; null for Y),
+`incomplete` and `below_mac`, the fileset's `variants` and `samples`, and its effective keep's
+`keep_sha256` and `samples_sha256`); counts and hashes only, never a sample identifier. An
 autosome store has no `ploidy`. A zero-variance variant is dropped with no setting to record, and counted in `variants_dropped`. Biallelic records are the conversion's job, so no filter sees a multi-allelic one. There is no call-rate filter: a build refuses an input with any missing call |
 | `variants_dropped` | object | count per reason a variant passing the filters was dropped: at least `zero_variance` and `duplicate_reversed_indel` (int each; the latter is `docs/spec/build-inputs.md` §6's rule, from the engine's ADR 0072) |
 | `n_variants` | int | rows of `variants/` |

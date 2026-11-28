@@ -35,7 +35,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, cast
 
 import numpy as np
 from ogquery.ld.format import InputError, Refusal
@@ -44,7 +44,7 @@ from ogquery.ld.query.ldstore import LDStore
 from ogquery.ld.query.ldstore import open as open_ld_store
 from ogquery.opening import GenotypeExtraMissing
 
-from opengwasdb.ld.format import REncoding
+from opengwasdb.ld.format import Ploidy, REncoding
 from opengwasdb.model.analyses import N_LOCI_5E8, N_UNCLUMPED_5E8, write_analysis_columns
 from opengwasdb.overview import write_overview_html
 from opengwasdb.store.arrays import (
@@ -299,11 +299,12 @@ def _judge_y(mapped: MappedLDStore, genome: MappedLDStore | None) -> None:
             f"{where} is given without an LD Store for {mapped.ancestry}; a Y Store clumps the Y "
             "rows of an ancestry whose other rows its LD Store clumps (ADR 0109)"
         )
-    ploidy = _recorded(dict(mapped.store.provenance), where, "variant_filters", "ploidy")
-    if not isinstance(ploidy, Mapping) or list(ploidy.get("chromosomes", [])) != ["Y"] or \
+    recorded = _recorded(dict(mapped.store.provenance), where, "variant_filters", "ploidy")
+    ploidy = cast(Ploidy, recorded) if isinstance(recorded, Mapping) else None
+    if ploidy is None or list(ploidy.get("chromosomes", [])) != ["Y"] or \
             ploidy.get("females") != 0:
         raise ClumpRefusal(
-            f"{where} records variant_filters.ploidy {ploidy!r}; a Y Store holds chromosome Y "
+            f"{where} records variant_filters.ploidy {recorded!r}; a Y Store holds chromosome Y "
             "alone, from males only (ld-store §7, ADR 0109)"
         )
     if mapped.identity["r_scale"] != genome.identity["r_scale"]:
@@ -571,14 +572,15 @@ def compute_clumps(
     release: StoreRelease,
     ld_stores: Mapping[str, MappedLDStore],
     *,
-    y_stores: Mapping[str, MappedLDStore] | None = None,
+    y_stores: Mapping[str, MappedLDStore],
     tiers: Tiers | None = None,
     analyses: Sequence[int] | None = None,
 ) -> ClumpResult:
     """Clump each Analysis's 5e-8 rows as §18.1 says, writing nothing.
 
-    `y_stores` are the ancestries' Y Stores (`open_y_ld_stores`): an Analysis's Y rows are
-    clumped against its ancestry's, when it has one. `tiers` is the release's tiers already
+    `y_stores` are the ancestries' Y Stores (`open_y_ld_stores`), required (empty when there is
+    none), so a caller cannot leave them out: an Analysis's Y rows are clumped against its
+    ancestry's, when it has one. `tiers` is the release's tiers already
     read (`Tiers.read`); they are read here if not. `analyses` restricts the work to those
     Analyses (validation's seeded re-clump); every other Analysis's rows are left −4 and its
     counts None, and are not counted. The format is not judged here (`refuse_format`), so a 0.2
@@ -595,7 +597,7 @@ def compute_clumps(
     )
     wanted = range(len(assigned)) if analyses is None else sorted(set(analyses))
     for done, index in enumerate(wanted):
-        _clump_analysis(result, tiers, ld_stores, assigned[index], index, y_stores or {})
+        _clump_analysis(result, tiers, ld_stores, assigned[index], index, y_stores)
         if (done + 1) % 500 == 0:
             log.info("clumped %d of %d Analyses", done + 1, len(wanted))
     return result
@@ -709,12 +711,13 @@ def _scatter(
 def group_attribute(
     component: TierComponent, clumps: ComponentClumps, result: ClumpResult,
     ld_stores: Mapping[str, MappedLDStore], created_at: str,
-    y_stores: Mapping[str, MappedLDStore] | None = None,
+    y_stores: Mapping[str, MappedLDStore],
 ) -> dict[str, Any]:
-    """The `clumps` attribute of one component's group (§18.1)."""
+    """The `clumps` attribute of one component's group (§18.1). `ld_stores_y` is always written,
+    `{}` when no Y Store was given."""
     return {
         "ld_stores_y": {
-            ancestry: dict(mapped.identity) for ancestry, mapped in sorted((y_stores or {}).items())
+            ancestry: dict(mapped.identity) for ancestry, mapped in sorted(y_stores.items())
         },
         **CONFIGURATION_ATTRIBUTE,
         "markers": dict(MARKERS),
@@ -763,7 +766,7 @@ def _count_column(counts: Sequence[int | None]) -> list[str]:
 
 def write_clumps(
     release: OpenGWASDBStore, result: ClumpResult, ld_stores: Mapping[str, MappedLDStore],
-    y_stores: Mapping[str, MappedLDStore] | None = None,
+    y_stores: Mapping[str, MappedLDStore],
 ) -> None:
     """Write `result` into `release` in place, in §18.1's order. Every manifest stops
     declaring any earlier Clumps first, so a step interrupted anywhere leaves a group no

@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import importlib.metadata
+import json
 import resource
 import time
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ import zarr
 from ogquery.ld.format import (
     Adjustment,
     Build,
+    InputError,
     Panel,
     PcCheck,
     PcDiagnostic,
@@ -31,10 +33,14 @@ from ogquery.ld.format import (
 
 from opengwasdb.ld.build.alleles import Sexes
 from opengwasdb.ld.build.variant_set import PASSING_FILTERS
-from opengwasdb.ld.format import Sourced
+from opengwasdb.ld.format import Conversion, Ploidy, Sourced
 from opengwasdb.variants.ploidy import MALE_X_CODING, NON_AUTOSOMES, X_PARS
 from opengwasdb.version import __version__
 
+#: A Y or MT conversion's record beside its fileset (`haploid.convert`), and its key holding
+#: what the build's provenance records of it.
+CONVERSION_SUFFIX: Final = ".conversion.json"
+CONVERSION_KEY: Final = "provenance"
 _STATUS: Final = Path("/proc/self/status")
 _CLEAR_REFS: Final = Path("/proc/self/clear_refs")
 
@@ -92,9 +98,7 @@ def source(description: str, files: list[Path]) -> Source:
     }
 
 
-def variant_filters(
-    mac_min: int, info_min: float | None, ploidy: dict[str, object] | None
-) -> VariantFilters:
+def variant_filters(mac_min: int, info_min: float | None, ploidy: Ploidy | None) -> VariantFilters:
     """The filters a build applied; for a build holding X, Y or MT (`ploidy` from
     `ploidy_record`), not `autosomes_only`, and how it counted their copies (ld-store §7)."""
     filters: VariantFilters = {
@@ -105,26 +109,62 @@ def variant_filters(
     }
     if ploidy is None:
         return filters
+    # ogquery's pinned VariantFilters has no `ploidy` yet (its lane adds it, #519).
     return cast(VariantFilters, {**filters, "ploidy": ploidy})
 
 
 def ploidy_record(
-    chromosomes: list[str], sexes: Sexes, mac_min_haploid: int
-) -> dict[str, object] | None:
+    chromosomes: list[str],
+    sexes: Sexes,
+    mac_min_haploid: int,
+    conversions: dict[str, Conversion],
+) -> Ploidy | None:
     """`variant_filters.ploidy` for a build whose Variant Set holds X, Y or MT, else None: the
-    non-autosomes built, the sexes counted, the male X coding, the PARs and the haploid floor."""
+    non-autosomes built, the sexes counted, the male X coding, the PARs, the haploid floor and
+    each converted fileset's `Conversion`. The sexes are None, not 0, when any kept sample's is
+    unknown: a build of MT needs none, and 0 would say there are no males."""
     others = [c for c in chromosomes if c in NON_AUTOSOMES]
     if not others:
         return None
-    return {
+    known = bool(sexes.known.all())
+    record: Ploidy = {
         "chromosomes": others,
         "sex_source": "psam SEX (1 male, 2 female)",
-        "males": sexes.males,
-        "females": sexes.females,
+        "males": sexes.males if known else None,
+        "females": sexes.females if known else None,
         "male_x_coding": MALE_X_CODING,
         "x_pars_grch38": [list(par) for par in X_PARS],
         "mac_min_haploid": mac_min_haploid,
     }
+    if conversions:
+        record["conversions"] = conversions
+    return record
+
+
+def conversion_record(pgen: Path) -> Path:
+    """Where a Y or MT conversion records itself beside its fileset (`haploid.convert`)."""
+    return pgen.with_suffix(CONVERSION_SUFFIX)
+
+
+def conversions(pgens: list[Path], samples_sha256: str, panel: str) -> dict[str, Conversion]:
+    """Each fileset's conversion record (its `provenance` key), by the pgen's name, for those
+    that have one. A fileset converted for other samples than the build keeps is refused: its
+    drops were counted over them."""
+    found: dict[str, Conversion] = {}
+    for pgen in pgens:
+        path = conversion_record(pgen)
+        if not path.is_file():
+            continue
+        made = json.loads(path.read_text()).get(CONVERSION_KEY)
+        if not isinstance(made, dict) or set(made) != Conversion.__required_keys__:
+            raise InputError(f"panel {panel}: {path.name} holds no conversion record")
+        if made["samples_sha256"] != samples_sha256:
+            raise InputError(
+                f"panel {panel}: {pgen.name} was converted for {made['samples']} samples that are "
+                f"not the build's; build it with its effective keep, {pgen.stem}.keep (ADR 0109)"
+            )
+        found[pgen.name] = cast(Conversion, made)
+    return found
 
 
 def adjustment(

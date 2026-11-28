@@ -24,7 +24,10 @@ from pathlib import Path
 
 from test_panel.roots import META_NAME, root
 
-CODES = {"XY": "1", "XX": "2"}
+from opengwasdb.ld.build.alleles import FEMALE, MALE, UNKNOWN
+
+#: gnomAD's karyotype to plink's SEX code; the codes are `alleles`', their one owner.
+CODES = {"XY": MALE, "XX": FEMALE}
 SEX_NAME = "sex.tsv"
 
 
@@ -36,7 +39,7 @@ def karyotypes(meta: Path) -> list[tuple[str, str]]:
         found = []
         for row in rows:
             imputed = json.loads(row["gnomad_sex_imputation"] or "{}")
-            found.append((row["s"], CODES.get(imputed.get("sex_karyotype"), "0")))
+            found.append((row["s"], CODES.get(imputed.get("sex_karyotype"), UNKNOWN)))
     return found
 
 

@@ -236,7 +236,10 @@ def _build(inputs: BuildInputs, target: Path, threads: int, cost: record.Cost) -
 
 
 def _head(inputs: BuildInputs, plan: passes.Plan, chromosomes: list[Chromosome]) -> record.Head:
-    ploidy = record.ploidy_record([c.name for c in chromosomes], plan.sexes, inputs.mac_min_haploid)
+    pgens = [f.pgen for f in plan.filesets]
+    converted = record.conversions(pgens, plan.samples.sha256(), inputs.panel_id)
+    names = [c.name for c in chromosomes]
+    ploidy = record.ploidy_record(names, plan.sexes, inputs.mac_min_haploid, converted)
     files = [path for f in plan.filesets for path in (f.pgen, f.pvar, f.psam)]
     return record.Head(
         record.source(inputs.genotype_source, [*files, inputs.keep]),

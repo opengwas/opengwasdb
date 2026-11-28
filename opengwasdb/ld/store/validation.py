@@ -53,6 +53,7 @@ from ogquery.ld.store.location import frame_source, open_group
 from zarr.core.sync import sync
 from zarr.storage import LocalStore
 
+from opengwasdb.ld.format import Conversion, Ploidy
 from opengwasdb.ld.format.encoding import FAR_BP, NEAR_BP, T_FAR_Q, REncoding, t_far
 from opengwasdb.ld.format.geometry import near_pair_of
 from opengwasdb.ld.format.provenance import VALIDATION_RULES
@@ -812,7 +813,8 @@ def _provenance_threshold(store: _Store) -> _Problems:
     yield from _t_far_records(store)
 
 
-#: What a ploidy record holds (ld-store §7, ADR 0109), each key with its check.
+#: What a ploidy record holds (ld-store §7, ADR 0109), each key with its check: the keys are
+#: `Ploidy`'s, its one definition, and the assert below holds the two together.
 _PLOIDY_KEYS: Final[dict[str, Callable[[object], bool]]] = {
     "chromosomes": lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v),
     "sex_source": lambda v: isinstance(v, str),
@@ -822,6 +824,17 @@ _PLOIDY_KEYS: Final[dict[str, Callable[[object], bool]]] = {
     "x_pars_grch38": lambda v: isinstance(v, list),
     "mac_min_haploid": _is_int,
 }
+if set(_PLOIDY_KEYS) != Ploidy.__required_keys__:
+    raise ImportError("provenance.ploidy checks other keys than Ploidy's (ld-store §7)")
+#: Where a store needs every kept sample's sex: a male's copies differ from a female's.
+_SEXED: Final = frozenset({"X", "Y"})
+
+
+def _conversions_typed(value: object) -> bool:
+    """`conversions`: each fileset's `Conversion`, with exactly its keys."""
+    return isinstance(value, dict) and all(
+        isinstance(c, dict) and set(c) == Conversion.__required_keys__ for c in value.values()
+    )
 
 
 @_rule("provenance.ploidy")
@@ -853,7 +866,7 @@ def _provenance_ploidy(store: _Store) -> _Problems:
             ),
         )
         return
-    yield from _ploidy_types(ploidy, _lookup(store.provenance, "source.kind"))
+    yield from _ploidy_types(ploidy, _lookup(store.provenance, "source.kind"), held)
     yield from _ploidy_values(ploidy, held)
 
 
@@ -870,16 +883,21 @@ def _autosome_problems(autosomes_only: object, ploidy: object) -> _Problems:
         )
 
 
-def _ploidy_types(ploidy: dict[str, Any], source: object) -> _Problems:
-    """Every key typed; a build from genotypes counts its sexes, an import may not know them."""
+def _ploidy_types(ploidy: dict[str, Any], source: object, held: list[str]) -> _Problems:
+    """Every key typed. A build of X or Y counts its sexes; a build of MT alone may not know
+    them (null, never 0), and neither may an import."""
     for key, check in _PLOIDY_KEYS.items():
         if key not in ploidy or not check(ploidy[key]):
             yield f"variant_filters.ploidy.{key}", f"{ploidy.get(key)!r} is missing or mistyped"
-        elif key in ("males", "females") and source != "ld_matrix" and ploidy[key] is None:
+    sexed = source != "ld_matrix" and bool(_SEXED & set(held))
+    for key in ("males", "females"):
+        if sexed and key in ploidy and ploidy[key] is None:
             yield (
                 f"variant_filters.ploidy.{key}",
-                ("null: a build from genotypes counts its kept samples' sexes (ld-store §7)"),
+                ("null: a build of X or Y counts its kept samples' sexes (ld-store §7)"),
             )
+    if "conversions" in ploidy and not _conversions_typed(ploidy["conversions"]):
+        yield "variant_filters.ploidy.conversions", "not a Conversion per fileset (ld-store §7)"
 
 
 def _ploidy_values(ploidy: dict[str, Any], held: list[str]) -> _Problems:

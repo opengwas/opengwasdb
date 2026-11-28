@@ -320,9 +320,14 @@ def _entry_problems(
 
 def _y_entry_problems(attribute: dict[str, Any], assembly: str) -> Iterator[str]:
     """Each Y Store is recorded as an LD Store is, for an ancestry that has an LD Store, and
-    codes r at that store's `r_scale`, so an Analysis's codes share one scale (ADR 0109)."""
-    if not isinstance(attribute.get(Y_STORES), dict):
-        yield (f"the {CLUMPS_ATTRIBUTE} attribute's {Y_STORES} is {attribute.get(Y_STORES)!r}, "
+    codes r at that store's `r_scale`, so an Analysis's codes share one scale (ADR 0109).
+
+    An absent `ld_stores_y` is valid: the group was clumped with no Y Store, as every Store
+    clumped before #519 was, so its Y rows are absent, which `clumps.greedy` holds (§18.1)."""
+    if Y_STORES not in attribute:
+        return
+    if not isinstance(attribute[Y_STORES], dict):
+        yield (f"the {CLUMPS_ATTRIBUTE} attribute's {Y_STORES} is {attribute[Y_STORES]!r}, "
                "not an object ({} where no ancestry has a Y Store)")
         return
     entries = dict(attribute.get("ld_stores", {}))
@@ -423,12 +428,32 @@ def _reach_problem(
     own = leads == rows
     if (r[rows[own]] != scale).any():
         return f"a lead's r is not +{scale}"
-    r2 = np.full(len(rows), float(entry["r2"]))
-    if y_entry is not None:
-        r2[chrom[rows] == "Y"] = float(y_entry["r2"])
+    unstored = unstored_y(chrom[rows], y_entry)
+    if unstored:
+        return unstored
+    r2 = member_r2(chrom[rows], entry, y_entry)
     if ((r[rows[~own]] / scale) ** 2 <= r2[~own]).any():
         return f"a member's r² is not above its entry's r2 {entry['r2']} (its Y Store's on Y)"
     return None
+
+
+def unstored_y(chromosome: np.ndarray, y_entry: dict[str, Any] | None) -> str | None:
+    """A clumped Y row where its ancestry records no Y Store: the LD Store holds no Y, so its
+    Y rows are absent (an `ld_stores_y` absent or without the ancestry; §18.1)."""
+    if y_entry is None and (chromosome == "Y").any():
+        return "a Y row clumped where its ancestry records no Y Store; its Y rows are absent"
+    return None
+
+
+def member_r2(
+    chromosome: np.ndarray, entry: dict[str, Any], y_entry: dict[str, Any] | None
+) -> np.ndarray:
+    """The r2 each clumped row's member must be above: its ancestry's LD Store's, and on Y its
+    Y Store's, where it has one (§18.1, ADR 0109)."""
+    r2 = np.full(len(chromosome), float(entry["r2"]))
+    if y_entry is not None:
+        r2[chromosome == "Y"] = float(y_entry["r2"])
+    return r2
 
 
 # ── clumps.ancestry ──────────────────────────────────────────────────────────

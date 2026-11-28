@@ -53,7 +53,13 @@ from ogquery.ld.format.semantics import (
 )
 
 from opengwasdb.ld.format.encoding import FAR_BP, NEAR_BP, T_FAR_MIN, T_FAR_Q, REncoding, t_far
-from opengwasdb.ld.format.provenance import REQUIRED_KEYS, VALIDATION_RULES, Sourced
+from opengwasdb.ld.format.provenance import (
+    REQUIRED_KEYS,
+    VALIDATION_RULES,
+    Conversion,
+    Ploidy,
+    Sourced,
+)
 
 __all__ = [
     "FAR_BP",
@@ -86,6 +92,8 @@ __all__ = [
     "Source",
     "SourceKind",
     "Sourced",
+    "Conversion",
+    "Ploidy",
     "VariantFilters",
     "answer_kind",
     "answer_kinds",

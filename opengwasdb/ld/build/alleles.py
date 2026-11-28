@@ -12,7 +12,7 @@ copies, not twice the samples.
   order. A record outside X's PARs needs every kept sample's sex; Y needs every kept sample male.
 - `counts` gives each record's ALT allele count and allele total, refusing a one-copy sample whose
   dosage is not 0 or 2 (a heterozygous call where there is one copy is an input error, not a
-  genotype to count).
+  genotype to count). A missing dosage (NaN) is left out of both.
 """
 
 from __future__ import annotations
@@ -28,9 +28,12 @@ from ogquery.ld.format import InputError
 from opengwasdb.ld.build.inputs import psam_column
 from opengwasdb.variants.ploidy import Zone
 
-#: plink's psam SEX codes. Anything else (0, NA, a blank) is unknown.
+#: plink's psam SEX codes, the one owner of them: what `scripts/ld/make_sex_file.py` writes and
+#: every reader here reads. Anything but MALE or FEMALE (0, NA, a blank) is unknown; UNKNOWN is
+#: the code a writer gives a sample whose sex it does not know.
 MALE: Final = "1"
 FEMALE: Final = "2"
+UNKNOWN: Final = "0"
 
 
 @dataclass(frozen=True)
@@ -115,7 +118,12 @@ def counts(
     panel: str,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
     """Each record's ALT allele count and allele total (records × samples dosages `g`, in the
-    sample order; `zone_codes` per record). A one-copy sample's dosage must be 0 or 2."""
+    sample order; `zone_codes` per record). A one-copy sample's dosage must be 0 or 2.
+
+    A missing dosage (NaN) is a sample with no call at that record: it is left out of both the
+    ALT count and the allele total, never counted as REF, so the total is the copies of the
+    samples called there. A build refuses a missing call before it counts (build-inputs §7); a
+    conversion counts over the calls it has (`opengwasdb.ld.build.haploid`)."""
     alt = np.empty(len(g), dtype=np.float64)
     total = np.empty(len(g), dtype=np.float64)
     for code in np.unique(zone_codes):
@@ -127,8 +135,9 @@ def counts(
             part[:, one], [ids[i] for i in rows], np.flatnonzero(one), sexes, panel
         )
         weights = np.where(one, 0.5, 1.0)
-        alt[rows] = part @ weights
-        total[rows] = 2.0 * weights.sum()
+        called = ~np.isnan(part)
+        alt[rows] = np.nansum(part * weights, axis=1)
+        total[rows] = 2.0 * (called @ weights)
     return alt, total
 
 
@@ -139,7 +148,7 @@ def _refuse_heterozygous(
     sexes: Sexes,
     panel: str,
 ) -> None:
-    bad = (calls != 0) & (calls != 2)
+    bad = (calls != 0) & (calls != 2) & ~np.isnan(calls)
     if not bad.any():
         return
     row, column = (int(x[0]) for x in np.nonzero(bad))

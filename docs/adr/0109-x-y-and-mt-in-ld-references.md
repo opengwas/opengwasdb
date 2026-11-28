@@ -7,14 +7,20 @@ Accepted. Issue [#519](https://github.com/opengwas/opengwasdb/issues/519), under
 Each decision below is marked with who took it:
 
 - **Ruled by the owner.** D1–D7 (the ticket's comment of 28 November 2026, on the stage-1 plan
-  and measurement), and the stage-3 rulings of the same day: MT comes from the sparse
+  and measurement), and the later rulings of the same day: MT comes from the sparse
   MatrixTable; Y and MT keep complete variants only (`--geno 0`), with the drops counted and
-  recorded.
+  recorded in provenance; MT's keep is the unrelated keep less the samples with no chrM call; Y
+  drops sites missing in more than 5% of the males, then males missing more than 2% of the
+  remaining sites (decision 13); and the LD builder's two signatures change (stage 3b).
 - **Taken by the orchestrator.** Accepted at the stage-2 review: keeping the LD Store format
   version (decision 8); recording Pan-UKB's chrX as 0/2 (decision 11); MT's depth floor
-  (decision 12, which the owner may veto); clumping Y in this ticket (decision 5).
+  (decision 12, which the owner may veto); clumping Y in this ticket (decision 5). Later: the Y
+  rule's universe and order, as its measurement's review clarified them (decision 13), and that
+  a `clumps` attribute without `ld_stores_y` is valid (decision 5).
 - **Taken in implementation**, open to review: where sex comes from (decision 4), the zones'
-  bounds (decision 2), the Y Store's refusals (decision 5).
+  bounds (decision 2), the Y Store's refusals, the `ld_stores_y` key and that the step always
+  writes it (decision 5), the conversion's owner and subcommands and where its drops go in
+  provenance (decision 13), and `males`/`females` null when sex is unknown (decision 8).
 
 What this ADR changes in other documents:
 
@@ -26,14 +32,14 @@ What this ADR changes in other documents:
   - §1 gains `mac_min_haploid`.
   - §2 gains Chromosome names, Ploidy and Sex.
   - §6 describes the MAC filter over allele copies.
-  - §10 gains the X, Y and MT conversions.
+  - §10 gains the X, Y and MT conversions, and the Y and MT rules.
 - `docs/spec/ld-store.md`:
   - §1: the builder builds X, Y and MT.
-  - §7: `variant_filters.autosomes_only` and `variant_filters.ploidy`.
+  - §7: `variant_filters.autosomes_only` and `variant_filters.ploidy`, with `conversions`.
   - §12: a new rule, `provenance.ploidy`.
 - `docs/spec/store-format.md`:
   - §13: X, Y and MT panel blocks lie in one ploidy zone.
-  - §18.1: the Y Store, and the `clumps` attribute's `ld_stores_y`.
+  - §18.1: the Y Store, and the `clumps` attribute's `ld_stores_y`, which may be absent.
 - `CONTEXT.md` gains **Y Store**.
 
 ## Context
@@ -152,8 +158,16 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
      chromosomes `["Y"]` with no female, and when its `r_scale` is not its ancestry's LD Store's
      (an Analysis's r codes keep one scale).
    - The `clumps` attribute records it under `ld_stores_y`; `clumps.structure`, `clumps.greedy`
-     and `clumps.reclump` (`validate --ld-store-y`) hold it.
+     and `clumps.reclump` (`validate --ld-store-y`) hold it. The key and its shape are *taken in
+     implementation*. The step always writes it, `{}` when no Y Store was given.
+   - **An absent `ld_stores_y` is valid** (*taken by the orchestrator*, 28 November 2026, as
+     ogquery reads the key, optional): 15 published Stores (OGS-00006, 00009, 00011–00017,
+     00024–00027, 00032 and 00033) carry Clumps from before #519, without it. It means the group
+     was clumped with no Y Store, so its Y rows are absent, and `clumps.greedy` holds that no Y
+     row of an ancestry without a recorded Y Store is clumped.
    - Until a Y Store is built, Y rows clump `absent`: the LD Store holds no Y.
+   - A completion block of Y that spans one of Y's PARs is refused, as one across an X PAR
+     boundary is (`ploidy.span_zone`).
 
 6. **D5: PCs stay autosomal.** *Ruled by the owner.*
    - The PC Check scans the autosomes only.
@@ -168,7 +182,17 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
    the reviewer judged it defensible). A build holding X, Y or MT records:
    - `variant_filters.autosomes_only` false;
    - `variant_filters.ploidy`: the chromosomes, the sex counts, `male_x_coding` `"0/2"`, the PARs
-     and `mac_min_haploid`.
+     and `mac_min_haploid`. The sex counts are null, not 0, when the psam does not give every
+     kept sample's sex: a build of MT needs none, and 0 would read as "no males".
+   - for a fileset made by the Y or MT conversion (decision 13), `variant_filters.ploidy.
+     conversions`: its counts and hashes by the pgen's name. A fileset converted for other
+     samples than the build keeps is refused.
+
+   The record's keys are defined once, as the `Ploidy` TypedDict in `opengwasdb.ld.format`, which
+   the builder writes, `provenance.ploidy` checks and `opengwasdb.clumps` reads. It is there, not
+   in `ld/build/record.py`, because validation sits in a lower layer than the builder. ogquery's
+   lane defines `ogquery.ld.format.Ploidy` with the same name and keys; when the pin moves, the
+   engine's is imported from it, keeping `conversions`.
 
    `provenance.ploidy` holds the record to what the store holds. It is the rule that names an X
    counted by diploid arithmetic, which passes every other rule. Holding X, Y or MT is **not** an
@@ -211,7 +235,8 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
       then ruled the sparse MatrixTable of the same callset (I3), which holds chrM in local-allele
       gVCF form: 9,106 rows, 5,746 biallelic after `sparse_split_multi`.
     - `scripts/ld/export_mt_dense_vcf.py` (Hail) densifies it to a VCF of `GT`, `AD` and `DP`;
-      `scripts/ld/convert_y_mt.py mt-calls` makes the haploid calls.
+      `opengwasdb ld mt-calls` (`opengwasdb.ld.build.mt_calls`) makes the haploid calls, and
+      records the samples with no call at any record (`samples_without_any_call`).
     - ALT where the alt-read fraction is ≥ 0.95, REF where it is ≤ 0.05 (the ruling), at depth ≥ 10
       (the floor). A reference block of depth ≥ 10 is REF. A heteroplasmic entry, one below the
       floor and one with no reads are missing.
@@ -221,17 +246,43 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
     - **949 samples have no chrM call at all** (828 HGDP, 111 `LP6005441`, 9 `SS6`, 1 `CHMI`). The
       unrelated keeps hold 97 of them in AFR, 0 in AMR, 227 in EAS, 151 in EUR and 176 in SAS.
 
-13. **Y and MT keep complete variants only.** *Ruled by the owner.* `scripts/ld/convert_y_mt.py`
-    converts each in two plink2 passes: every variant, then `--geno 0`, writing the variant IDs
-    the second dropped and their count to `<prefix>.dropped.json`.
-    - Y: from the unphased chrY VCF (I1), the panel's kept males only, `--update-sex`, and
-      `--set-invalid-haploid-missing`, so a heterozygous call in a male becomes missing and its
-      variant is dropped, never refused by the build.
-    - MT: from the hard calls (decision 12), every kept sample.
-    - Because of the 949 uncovered samples, `--geno 0` over the full unrelated keep drops every
-      MT variant in AFR, EAS, EUR and SAS. Without them, the complete records at MAC ≥ 10 are AFR
-      227, AMR 107, EAS 128, EUR 94 and SAS 167. Which keep MT uses is put back to the owner
-      (#519 stage-3 report).
+13. **Y and MT keep complete variants only, by the owner's rules.** *Ruled by the owner*; the Y
+    rule's universe and order were clarified by the orchestrator from its measurement's review.
+    No value is ever filled in.
+    - **Y**, from the unphased chrY VCF (I1): the ancestry's unrelated males (SEX 1; a kept
+      sample of unknown sex is refused), converted with `--update-sex` and
+      `--set-invalid-haploid-missing`, so a heterozygous male call is missing. Then, in this
+      order:
+      1. the universe: PASS sites with MAC ≥ 10 across all those males, MAC being the minor
+         haploid count over the males called;
+      2. sites missing in more than **5%** of those males are dropped;
+      3. males missing more than **2%** of the *remaining* sites are dropped;
+      4. complete variants only (`--geno 0`) with MAC ≥ 10 over the males kept.
+
+      Every male misses 7–50% of the universe (median about 11%), so `--geno 0` alone keeps
+      AFR 485, AMR 661, EAS 60, EUR 183 and SAS 16 variants, and cutting males first (plink2's
+      `--mind` before `--geno`) keeps no EUR male. With the rule: AFR 981, AMR 894, EAS 1,515,
+      EUR 905 and SAS 1,157 complete variants; males dropped AMR 2%, AFR 18%, EUR 21%, EAS 33%,
+      SAS 33% (`benchmarks/benchmark_519_y_missingness.py` on `orch/526/519-ymiss`). The
+      conversion reproduces EUR: 174,509 PASS records, 5,708 in the universe, 2,208 sites cut,
+      69 of 333 males cut, 2,165 incomplete, 430 below MAC 10, **905 variants from 264 males**.
+    - **MT**, from the hard calls (decision 12): the ancestry's unrelated keep **less the
+      samples with no chrM call** (`samples_without_any_call`), then complete variants only with
+      MAC ≥ 10. Without that keep, `--geno 0` drops every MT variant in AFR, EAS, EUR and SAS.
+      With it: AFR 227, AMR 107, EAS 128, EUR 94 (514 samples; reproduced by the conversion) and
+      SAS 167.
+    - **One owner**, *taken in implementation*: `opengwasdb.ld.build.haploid`, run as
+      `opengwasdb ld convert Y|MT`, which opengwasdb-stores' panel materialisation and
+      `scripts/ld/build_hgdp1kgp.py` both call. plink2 converts every record, the rule is
+      applied to its calls in numpy (allele copies by `alleles.counts`), and a second plink2
+      pass writes the kept variants and samples with `--geno 0 --mac 10` again; plink2 must keep
+      exactly what the rule kept, or the conversion stops. The plink2 command and the stamps are
+      `opengwasdb.ld.build.conversion`'s, moved there from the recipe scripts.
+    - **Recorded:** the effective keep (`<prefix>.keep`, which the Y or MT Store is built with)
+      and every step's drops (the records not PASS and those below the universe's MAC by count;
+      sites cut, males cut by IID, incomplete and below-MAC variants by ID; MT's uncovered
+      samples by IID) in `<prefix>.conversion.json`. Its counts and hashes, never an IID, reach
+      the built Store's provenance (decision 8).
 
 ## Considered options
 
@@ -249,12 +300,18 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
 
 - `opengwasdb ld build` builds X, Y and MT. `BuildInputs` gains `mac_min_haploid` and the CLI
   gains `--mac-min-haploid`, both public API changes. `scripts/ld/build_hgdp1kgp.py` converts X,
-  and `scripts/ld/convert_y_mt.py` Y and MT.
+  Y and MT, Y and MT through `opengwasdb.ld.build.haploid`.
+- **Public API changes approved by the owner (28 November 2026, stage 3b):**
+  `variant_set(filesets, settings, samples: alleles.Sexes)`, whose samples argument carries the
+  kept samples' sex in place of a count, and `variant_filters(mac_min, info_min, ploidy)`, whose
+  `ploidy` is now typed `Ploidy`. `alleles.counts` takes missing dosages.
+- **New CLI subcommands:** `opengwasdb ld convert Y|MT` and `opengwasdb ld mt-calls` (decision 13).
+  This is a CLI surface change for opengwasdb-stores' documentation too.
 - The Pan-UKB importer reads X (`lift.IMPORTED`) and records its ploidy.
 - `opengwasdb clump` and `validate` gain `--ld-store-y`; the `clumps` attribute gains
-  `ld_stores_y` (store-format §18.1). No release carried Clumps yet, so no release is affected.
-- The kept samples' sex reaches `variant_set()` through its `Settings`: moving it into the samples
-  argument changes two pinned public signatures, which is the owner's call (#519 stage-3 report).
+  `ld_stores_y` (store-format §18.1). 15 published Stores carry Clumps without it; they stay
+  valid (decision 5), so no release is affected. `opengwasdb clump`'s JSON output gains
+  `ld_stores_y`, a CLI output change for opengwasdb-stores' documentation.
 - Remaining, each needing the owner's approval with its cost: the X/PAR/Y/MT blocks generator and
   the opengwasdb-stores `tools/ld-panel/` changes (sex into membership, `--update-sex`, PAR on X,
   per-copy EAF and MAC, X/Y/MT regions, `int(chrom)` fixes); ogquery's `VariantFilters` TypedDict
