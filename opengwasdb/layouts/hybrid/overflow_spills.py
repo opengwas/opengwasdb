@@ -20,7 +20,111 @@ from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
 
-__all__ = ["assemble_overflow_csr"]
+__all__ = [
+    "OVERFLOW_SUFFIX",
+    "Overflow",
+    "OverflowSpills",
+    "assemble_overflow_csr",
+    "finish_overflow_spill",
+    "load_overflow_spill",
+    "mark_column",
+    "overflow_spill",
+    "overflow_spill_name",
+    "replace_overflow_spill",
+    "staged_overflow_spill",
+]
+
+#: What names a column's Overflow spill beside its Dense one, `{col}.npz`.
+OVERFLOW_SUFFIX = ".ovf"
+
+#: One column's Overflow: `variant_index`, `z`, `se`, `eaf`, parallel.
+Overflow = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+
+
+def overflow_spill_name(col: int) -> str:
+    """The name of column ``col``'s Overflow spill: the one place it is spelt."""
+    return f"{col}{OVERFLOW_SUFFIX}.npz"
+
+
+def overflow_spill(spill_dir: str | Path, col: int) -> Path:
+    """Column ``col``'s Overflow spill in ``spill_dir``."""
+    return Path(spill_dir) / overflow_spill_name(col)
+
+
+def staged_overflow_spill(spill_dir: str | Path, col: int) -> Path:
+    """Where a rewrite of column ``col``'s Overflow spill waits, whole, to be moved
+    over it (`replace_overflow_spill`)."""
+    return Path(spill_dir) / f"{col}{OVERFLOW_SUFFIX}.staged.npz"
+
+
+@dataclass(frozen=True)
+class OverflowSpills:
+    """A build's Overflow spills: one per Analysis column, in ``spill_dir``."""
+
+    spill_dir: Path
+    n_analyses: int
+
+
+def load_overflow_spill(
+    spill_dir: str | Path, col: int, old_to_new: np.ndarray | None = None
+) -> Overflow | None:
+    """Column ``col``'s Overflow spill, ``None`` when it has none, its
+    `variant_index` read through ``old_to_new`` when the axis it was written on has
+    since changed. A row ``old_to_new`` sends nowhere (``-1``) is refused: an axis
+    that left out a variant a row holds would put the row on another variant."""
+    path = overflow_spill(spill_dir, col)
+    if not path.exists():
+        return None
+    with np.load(path) as data:
+        index = data["variant_index"].astype(np.int64)
+        z, se, eaf = data["z"], data["se"], data["eaf"]
+    if old_to_new is not None:
+        index = old_to_new[index]
+        if (index < 0).any():
+            raise RuntimeError(
+                f"{path} holds {int((index < 0).sum())} row(s) on a variant the new "
+                "axis does not hold: the axis left out a variant that holds an association"
+            )
+    return index, z, se, eaf
+
+
+def mark_column(marker_dir: Path | None, col: int) -> None:
+    """Record that column ``col``'s step is done, where a checkpoint keeps the marks."""
+    if marker_dir is not None:
+        (marker_dir / f"{col}.done").touch()
+
+
+def replace_overflow_spill(
+    spill_dir: Path, col: int, overflow: Overflow, marker_dir: Path | None
+) -> None:
+    """Rewrite column ``col``'s Overflow spill, resumably: the one convention every
+    rewrite of a spill follows (the fold, and the drop after it).
+
+    The new spill is written whole beside the old one (temp then rename), the column
+    is marked, and only then is it moved over the old one. A resume never rewrites a
+    marked column -- reading it again would apply the change twice -- and finishes an
+    interrupted move instead (`finish_overflow_spill`). Without a checkpoint
+    (``marker_dir`` None) there is nothing to resume, and the order is the same.
+    """
+    staged = staged_overflow_spill(spill_dir, col)
+    tmp = staged.with_name(f"{staged.stem}.tmp.npz")
+    index, z, se, eaf = overflow
+    try:
+        np.savez(tmp, variant_index=index, z=z, se=se, eaf=eaf)
+        tmp.replace(staged)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    mark_column(marker_dir, col)
+    finish_overflow_spill(spill_dir, col)
+
+
+def finish_overflow_spill(spill_dir: Path, col: int) -> None:
+    """Move a marked column's staged spill over its Overflow spill, if a rewrite was
+    interrupted between its mark and its move; otherwise nothing is left to do."""
+    staged = staged_overflow_spill(spill_dir, col)
+    if staged.exists():
+        staged.replace(overflow_spill(spill_dir, col))
 
 
 @dataclass(frozen=True)
@@ -46,7 +150,7 @@ def _assemble_overflow_column(task: tuple[int, str]) -> _OverflowColumn | None:
     used.
     """
     col, spill_dir = task
-    path = Path(spill_dir) / f"{col}.ovf.npz"
+    path = overflow_spill(spill_dir, col)
     if not path.exists():
         return None
     with np.load(path) as data:
@@ -111,5 +215,5 @@ def assemble_overflow_csr(
             phenotype_sd=PhenotypeSd.APPLIED,
         )
         if consume_spills:
-            (spill_dir / f"{col}.ovf.npz").unlink()
+            overflow_spill(spill_dir, col).unlink()
     return csr, column_has_eaf

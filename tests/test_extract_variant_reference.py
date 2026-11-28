@@ -23,6 +23,7 @@ from extraction_fixtures import extract_from_manifest
 from liftover_fixtures import assert_strand_statistics, strand_vcf_rows, write_two_strand_chain
 from typer.testing import CliRunner
 
+from opengwasdb.build.liftover import IndelLiftRefused
 from opengwasdb.cli.main import app
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.query import query_store
@@ -1408,27 +1409,29 @@ def test_an_artifact_without_reoriented_keys_is_refused_with_a_re_extract_messag
     assert not store.exists(), "a refused build must leave no release"
 
 
-def test_a_reverse_strand_indel_keeps_its_two_pass_alid_through_the_artifact(tmp_path):
-    """Issue #354: a reverse-strand indel's complement can keep its alleles in
-    order -- hg19 `2:1000:A:AT` lifts to `T/TA` -- so it re-orients no statistic
-    and still moves its ALID. A build routed by the artifact stores it where the
-    two-pass build does, with the same sign."""
+def test_a_lifted_indel_is_refused_by_the_build_and_by_extraction(tmp_path):
+    """Issue #479, ADR 0108 §2: a lift places a variant by its first base, which for
+    hg19 `2:1000:A:AT` on the reverse-strand block gave `2:999001:T:TA` -- the anchor's
+    image, complemented and not reversed, where the inserted `A` in fact precedes it.
+    Until the span lift exists, a two-pass build and a Variant Reference extraction
+    both refuse the indel, naming it, and write nothing (issue #354's pin of the old
+    spelling is retired)."""
     chain = write_two_strand_chain(tmp_path / "hg19ToHg38.chain")
     vcf = _make_vcf(
         tmp_path, "reverse_indel", ["2\t1000\t.\tA\tAT\t.\tPASS\t.\tES:SE:AF\t0.2:0.1:0.2\n"]
     )
     manifest = _make_manifest(tmp_path, [("indel", vcf, "", "")])
+    store = tmp_path / "two-pass.opengwasdb"
+    artifact = tmp_path / "lifted.variant-ref.tsv.gz"
 
-    two_pass, artifact, single_pass = _built_two_pass_and_from_its_artifact(
-        tmp_path, manifest, chain
-    )
-
-    with query_store(two_pass) as query:
-        assert {v["alid"] for v in query.variants_table().values()} == {"2:999001:T:TA"}
-    reference = read_variant_reference(artifact)
-    assert reference.source_lookup == {("2", 1_000, "A", "AT"): "2:999001:T:TA"}
-    assert reference.reoriented == frozenset()
-    _assert_dense_stores_data_identical(two_pass, single_pass)
+    with pytest.raises(IndelLiftRefused, match="2:1000:A:AT"):
+        build_dense_from_vcf_manifest(
+            manifest, store, store_id="s", release_id="r", chain_file=chain
+        )
+    with pytest.raises(IndelLiftRefused, match="2:1000:A:AT"):
+        extract_from_manifest(manifest, artifact, chain_file=chain, n_workers=2)
+    assert not store.exists()
+    assert not artifact.exists()
 
 
 def _built_two_pass_and_from_its_artifact(
@@ -1663,3 +1666,43 @@ def test_two_stage_build_matches_the_one_command_two_pass_store(tmp_path):
     records = {r.alid: r.rsid for r in iter_variant_records(single_pass / "variants.tsv.gz")}
     assert records[HG38_ALID_1] == "rs1"
     assert records[HG38_ALID_3] == "rs3"
+
+
+# ── lift collisions (issues #325, #260) ──────────────────────────────────────
+
+
+def _collision_extraction(tmp_path: Path, native: bool, window_size_mb: float):
+    """hg19 501 and 1001 both lift to 1:5501:A:G (`write_collision_chain`); 1501 lifts
+    to 1:6001:C:T alone. With ``native``, a GRCh38 source also declares 1:501:A:G."""
+    from lift_collision_fixtures import ROWS, named_row
+    from liftover_fixtures import vcf_manifest, write_collision_chain
+    from residual_fixtures import write_gwas_vcf_with_eaf
+
+    vcfs = {"b": write_gwas_vcf_with_eaf(tmp_path / "b.vcf", ROWS)}
+    assembly: dict[str, str] = {"b": "hg19"}
+    if native:
+        vcfs = {"a": write_gwas_vcf_with_eaf(tmp_path / "a.vcf", [named_row(501, "A", "G", ".")]),
+                **vcfs}
+        assembly = {"a": "hg38", **assembly}
+    artifact = tmp_path / "collided.variant-ref.tsv.gz"
+    result = extract_from_manifest(
+        vcf_manifest(tmp_path, vcfs, assembly=assembly), artifact,
+        chain_file=write_collision_chain(tmp_path / "forward.chain"),
+        window_size_mb=window_size_mb,
+    )
+    return read_variant_reference(artifact), result
+
+
+@pytest.mark.parametrize("window_size_mb", [20.0, 0.0005], ids=["one-window", "two-windows"])
+@pytest.mark.parametrize("native", [False, True], ids=["hg19", "beside-a-native-row"])
+def test_extraction_writes_no_alid_two_lifted_loci_reach(tmp_path, native, window_size_mb):
+    """Both sources are dropped, never one routed to 1:5501:A:G, and each is recorded
+    with its ALID and its own rsid, as `place_union` drops and records them. The native
+    1:501:A:G spells a dropped lifted key, so it is dropped too (two loci). A 500 bp
+    window puts 501 and 1001 in different pre-lift windows: the guard sees both."""
+    reference, result = _collision_extraction(tmp_path, native, window_size_mb)
+    assert reference.alids == ["1:6001:C:T"]
+    assert set(reference.source_lookup) == {("1", 1_501, "C", "T")}
+    assert sorted(result.lift_collisions) == [
+        ("1:5501:A:G", "1:1001:A:G", "rs_second"), ("1:5501:A:G", "1:501:A:G", "rs_first"),
+    ]
