@@ -2316,8 +2316,7 @@ def splice_release_command(
         "ld_stores": _ld_store_mapping(ld_store) or None,
         "indexed_subsets": _splice_subsets(indexed_subset),
     }
-    if plan and prove_only:
-        raise typer.BadParameter("--plan and --prove-only are two different runs; give one")
+    _refuse_splice_modes(plan, prove_only, reason)
     try:
         report = _splice_report(source, destination, inputs, reason, plan, prove_only, n_workers)
     except SpliceError as exc:
@@ -2326,6 +2325,19 @@ def splice_release_command(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(json.dumps(report, sort_keys=True))
+
+
+def _refuse_splice_modes(plan: bool, prove_only: bool, reason: str | None) -> None:
+    """Refuse an option the run would drop. Every other option takes part in --prove-only:
+    the request and its pins are what the release is proven against, and --n-workers is
+    validate's."""
+    if plan and prove_only:
+        raise typer.BadParameter("--plan and --prove-only are two different runs; give one")
+    if prove_only and reason is not None:
+        raise typer.BadParameter(
+            f"--reason {reason!r}: --prove-only writes nothing, so it records no reason; a "
+            "reason is the splice's, in its lineage entry"
+        )
 
 
 def _splice_report(

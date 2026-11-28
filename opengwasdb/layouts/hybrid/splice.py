@@ -1276,49 +1276,70 @@ def _through(indices: Mapping[str, int], index_map: IndexMap) -> dict[str, int]:
     return {key: int(mapped[i]) for key, i in indices.items() if mapped[i] >= 0}
 
 
-def _pruned_spread(plan: SplicePlan) -> list[str]:
-    """`PRUNED_ASKED` of the pruned ALIDs, spread evenly over them, in order."""
+def _pruned_spread(plan: Any) -> list[str]:
+    """`PRUNED_ASKED` of the pruned ALIDs at positions spread evenly over the whole list,
+    both ends included, in order; all of them where there are no more."""
     pruned = list(plan.removed_alids)
-    return pruned[:: max(1, len(pruned) // PRUNED_ASKED)][:PRUNED_ASKED]
-
-
-def eaf_tolerance(release: Path) -> float:
-    """Half the largest `eaf` residual step `release` codes under, in logit: `r/254` for a
-    component coding `eaf` as an `int8_residual` of range `r`, 0 for one storing it
-    exactly. The answer proof allows the sum of SOURCE's and the spliced release's (ADR
-    0109 §5, D2)."""
-    from opengwasdb.store.convert import manifest_paths
-
-    steps = [0.0]
-    for path in manifest_paths(release):
-        eaf = open_store(path.parent).manifest.encoding.eaf
-        if eaf.is_residual and eaf.residual_range is not None:
-            steps.append(float(eaf.residual_range) / 254)
-    return max(steps)
+    if not pruned:
+        return []
+    at = np.unique(np.linspace(0, len(pruned) - 1, min(len(pruned), PRUNED_ASKED)).round())
+    return [pruned[int(i)] for i in at]
 
 
 def _answer_proof(
     plan: SplicePlan, staged: Path, identity: ReleaseIdentity
 ) -> tuple[dict[str, Any], list[str]]:
-    """The answer proof (§8b, part 2): SOURCE and the spliced release asked SOURCE's
+    """The answer proof (§8b, part 2): the spliced axis held to SOURCE's under
+    `shared_map` (`_axis_differences`), then SOURCE and the spliced release asked SOURCE's
     question set, each answer projected before any limit (`ogquery.digests.projected_arrays`)
-    and compared as decoded arrays (`array_differences`): exactly, `eaf` within D2, the
-    Clump counts left to validation. Its counts, and every difference."""
+    and compared as decoded arrays (`array_differences`). Exactly, `eaf` included: a drop
+    re-derives no encoding plan, so every kept code is carried byte for byte (ADR 0109 §13).
+    The Clump counts are left to validation. Its counts, and every difference."""
     from opengwasdb.query import query_store
     from opengwasdb.store.query_digests import array_differences, projected_arrays
 
+    differences = _axis_differences(plan, staged, identity)
     reference = answer_reference(plan, identity)
-    tolerance = eaf_tolerance(plan.source) + eaf_tolerance(staged)
     want = projected_arrays(plan.source, reference, query=query_store)
     got = projected_arrays(staged, reference, query=query_store)
-    differences = array_differences(want, got, eaf_tolerance=tolerance)
+    differences += array_differences(want, got)
     asked = sum(len(answers) for section, answers in want.items() if section != "names")
     return {
         "questions": asked,
         "differences": len(differences),
-        "eaf_tolerance": tolerance,
         "pruned_alids_asked": len(set(reference.probed) & set(plan.removed_alids)),
     }, differences
+
+
+#: Shared-axis rows compared at a time by `_axis_differences`.
+_AXIS_BATCH = 1_000_000
+
+
+def _axis_differences(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> list[str]:
+    """The spliced shared axis against SOURCE's under `shared_map`: its length, and the ALID
+    of every row, which must be SOURCE's at the row's preimage. The projection keeps only
+    SOURCE's keys, so an ALID only the spliced axis holds, with no association, would
+    otherwise answer no question and pass unseen (ADR 0109 §2)."""
+    with (
+        closing(open_store(plan.source).variant_axis(aliases=False)) as source,
+        closing(open_store(staged).variant_axis(aliases=False)) as spliced,
+    ):
+        n = int(spliced.n_variants)
+        if n != plan.shared_map.n_after:
+            return [f"shared axis: {n} rows, SOURCE's under shared_map "
+                    f"{plan.shared_map.n_after}"]
+        kept = plan.shared_map.kept
+        spaces = (plan.source_spaces.variant, spliced_spaces(identity).variant)
+        for lo in range(0, n, _AXIS_BATCH):
+            hi = min(lo + _AXIS_BATCH, n)
+            want = source.alid_index.alids(kept[lo:hi], expect_space=spaces[0])
+            got = spliced.alid_index.alids(np.arange(lo, hi), expect_space=spaces[1])
+            moved = np.flatnonzero(np.asarray(want) != np.asarray(got))
+            if moved.size:
+                row = lo + int(moved[0])
+                return [f"shared axis: row {row} is {got[moved[0]]!r}, SOURCE's "
+                        f"{want[moved[0]]!r} under shared_map"]
+    return []
 
 
 def prove_answers(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> dict[str, Any]:
@@ -1546,16 +1567,17 @@ def _last_lineage(destination: Path) -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 def _validated(release: Path, inputs: PostInputs, n_workers: int) -> dict[str, Any]:
-    """`validate`, in full, with the `--ld-store` mapping; its verdict, or a refusal naming
-    the count, each error on stderr. Not a publish gate: the release is already there."""
-    from opengwasdb.validation import validate_store
+    """`validate`, in full, with the `--ld-store` mapping (`validation_verdict`); its
+    verdict, or a refusal naming the count, each error on stderr. Not a publish gate: the
+    release is already there, so nothing is said to be removed."""
+    from opengwasdb.store.convert import validation_verdict
 
-    result = validate_store(release, ld_stores=inputs.ld_stores, n_workers=n_workers)
-    if not result.ok:
-        for message in result.errors:
-            print(f"  ERROR {message}", file=sys.stderr, flush=True)
-        raise SpliceError(f"{release} has {len(result.errors)} validation error(s)")
-    return result.verdict()
+    verdict = validation_verdict(
+        release, ld_stores=inputs.ld_stores, n_workers=n_workers, stream=sys.stderr
+    )
+    if not verdict["ok"]:
+        raise SpliceError(f"{release} has {len(verdict['errors'])} validation error(s)")
+    return verdict
 
 
 def _surgery(
@@ -1666,7 +1688,6 @@ __all__ = [
     "plan_splice",
     "preflight",
     "answer_reference",
-    "eaf_tolerance",
     "prove_answers",
     "prove_splice",
     "prove_staged",

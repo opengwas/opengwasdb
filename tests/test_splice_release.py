@@ -631,6 +631,14 @@ def test_plan_refuses_a_rho_matrix_it_cannot_carry(splice_seed: Path, tmp_path: 
 # ── the proof refuses what it should ──────────────────────────────────────────
 
 
+def _without_the_answer_proof(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand the answer proof down where the cell proof is what a test proves: it is proven
+    on the module's splice and by its own mutations, and costs seconds a run."""
+    from opengwasdb.layouts.hybrid import splice
+
+    monkeypatch.setattr(splice, "_answer_proof", lambda *_args: ({}, []))
+
+
 def test_the_proof_refuses_broken_surgery_and_publishes_nothing(
     splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -650,6 +658,7 @@ def test_the_proof_refuses_broken_surgery_and_publishes_nothing(
 
     monkeypatch.setattr(splice, "rekey_flat_table", doubled)
     monkeypatch.setattr(splice, "scatter_onto_axis", unmoved)
+    _without_the_answer_proof(monkeypatch)
     with pytest.raises(SpliceProofError) as refused:
         splice_release(splice_seed, tmp_path / "out", drop=DROPPED, ld_stores=EUR,
                        indexed_subsets=_subsets(splice_seed))
@@ -660,18 +669,17 @@ def test_the_proof_refuses_broken_surgery_and_publishes_nothing(
 
 
 def test_the_proof_compares_panel_eaf_where_no_eaf_plane_is_stored(
-    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A component with no `eaf` plane still answers an imputed cell with the panel's EAF
-    (`eaf_reference`), so the proof compares it there too (ADR 0109 §8b)."""
+    (`eaf_reference`), so the cell proof compares it there too (ADR 0109 §8b)."""
+    _without_the_answer_proof(monkeypatch)
     source = copied(splice_seed, tmp_path / "source")
     got = copied(spliced["path"], tmp_path / "got")
     for release in (source, got):
         # As a release none of whose Analyses reported a frequency declares it: no plane,
         # and the panel's `eaf_reference` for the imputed cells (ogquery's #113 case).
         shutil.rmtree(release / "dense" / "data.zarr" / "eaf")
-        # The subset recorded the encoding this edit changes; it is not what is proven here.
-        shutil.rmtree(release / "dense" / "data.zarr" / "indexed_subsets")
         path = release / "dense" / "manifest.json"
         manifest = json.loads(path.read_text())
         assert manifest["encoding"]["eaf"]["reference"] is True
@@ -691,23 +699,28 @@ def _identity(release: Path) -> ReleaseIdentity:
     return ReleaseIdentity(manifest["store_id"], manifest["release_id"])
 
 
+def _observed_in_b(release: Path) -> np.ndarray:
+    """The Dense rows where the kept `b` (the spliced release's column 0) is observed, with
+    a z well inside the plane's range."""
+    from ogquery.encoding.planes import DenseZPlane
+
+    from opengwasdb.store.open import open_store
+
+    group = zarr.open_group(str(release / "dense" / "data.zarr"), mode="r")
+    decoded = DenseZPlane.open(group, open_store(release / "dense").manifest.encoding).band(
+        0, group["z"].shape[0])[:, 0]
+    imputed = np.asarray(group["imputed"][:, 0])
+    observed: np.ndarray = np.isfinite(decoded) & (np.abs(decoded) < 5) & (imputed == 0)
+    return observed
+
+
 def test_the_answer_proof_refuses_one_changed_kept_cell_on_its_own(
     splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
 ) -> None:
     """One observed `z` of the kept `b` (the spliced release's column 0) moved by one
     code: SOURCE's question set, projected, finds it, with no cell proof run (§8b, part 2)."""
-    from ogquery.encoding.planes import DenseZPlane
-
-    from opengwasdb.store.open import open_store
-
     got = copied(spliced["path"], tmp_path)
-    group = zarr.open_group(str(got / "dense" / "data.zarr"), mode="r")
-    decoded = DenseZPlane.open(group, open_store(got / "dense").manifest.encoding).band(
-        0, group["z"].shape[0])[:, 0]
-    observed = (
-        np.isfinite(decoded) & (np.abs(decoded) < 5) & (np.asarray(group["imputed"][:, 0]) == 0)
-    )
-    row = int(np.flatnonzero(observed)[0])
+    row = int(np.flatnonzero(_observed_in_b(got))[0])
     plane = zarr.open_array(str(got / "dense" / "data.zarr" / "z"), mode="r+")
     plane[row, 0] = int(plane[row, 0]) + 1
     plan = plan_splice(splice_seed, drop=DROPPED)
@@ -720,18 +733,37 @@ def test_the_answer_proof_refuses_one_changed_kept_cell_on_its_own(
 
 
 def test_prove_only_proves_a_published_splice_and_writes_nothing(
-    splice_seed: Path, spliced: dict[str, Any]
+    splice_seed: Path, spliced: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`--prove-only` runs the cell and answer proofs and `validate` on a release a splice
-    already wrote, against SOURCE and the same request, without the surgery."""
+    """`--prove-only` hands the proof (`prove_splice`) and `validate` the release a splice
+    already wrote, the plan of SOURCE and the same request, and the identity its manifest
+    records, with no surgery, and prints their report. Recording stubs stand in for both:
+    the proof itself is proven on the module's splice."""
+    from opengwasdb.layouts.hybrid import splice
+
+    calls: dict[str, Any] = {}
+
+    def proof(plan: Any, destination: Path, identity: ReleaseIdentity) -> dict[str, Any]:
+        calls["proof"] = (plan, destination, identity)
+        return {"recorded": "proof"}
+
+    def validated(release: Path, inputs: Any, n_workers: int) -> dict[str, Any]:
+        calls["validate"] = (release, inputs.ld_stores, n_workers)
+        return {"ok": True}
+
+    monkeypatch.setattr(splice, "prove_splice", proof)
+    monkeypatch.setattr(splice, "_validated", validated)
     before = release_fingerprint(spliced["path"])
     result = CliRunner().invoke(
-        app, _command(splice_seed, spliced["path"], "--prove-only"))
+        app, _command(splice_seed, spliced["path"], "--prove-only", "--n-workers", "3"))
     assert result.exit_code == 0, result.output
     report = json.loads(result.stdout)
-    assert report["proof"]["answer_proof"]["differences"] == 0
-    assert report["proof"]["dense_cells"] == spliced["report"]["proof"]["dense_cells"]
-    assert report["validate"]["ok"] is True
+    plan, destination, identity = calls["proof"]
+    assert plan.source == splice_seed.resolve() and list(plan.dropped) == DROPPED
+    assert destination == spliced["path"].resolve() == calls["validate"][0]
+    assert identity == _identity(spliced["path"])
+    assert calls["validate"][1:] == (EUR, 3)
+    assert report["proof"] == {"recorded": "proof"} and report["validate"] == {"ok": True}
     assert report["release_id"] == spliced["report"]["release_id"]
     assert [phase["name"] for phase in report["phases"]] == ["proof", "validate"]
     assert release_fingerprint(spliced["path"]) == before
@@ -745,3 +777,73 @@ def test_prove_only_refuses_a_release_spliced_by_another_request(
     result = CliRunner().invoke(app, args)
     assert result.exit_code == 1
     assert "lineage" in result.stderr and "dropped" in result.stderr
+
+
+def test_the_answer_proof_refuses_one_kept_eaf_code_moved(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
+) -> None:
+    """A drop re-derives no encoding plan, so every kept `eaf` code is carried byte for byte
+    and its answer is compared exactly: one code moved, within any half-step, fails the
+    answer proof (ADR 0109 §13)."""
+    got = copied(spliced["path"], tmp_path)
+    plane = zarr.open_array(str(got / "dense" / "data.zarr" / "eaf"), mode="r+")
+    codes = np.asarray(plane[:, 0]).astype(np.int64)
+    row = int(np.flatnonzero(_observed_in_b(got) & (np.abs(codes) < 100))[0])
+    plane[row, 0] = codes[row] + 1
+    plan = plan_splice(splice_seed, drop=DROPPED)
+    with pytest.raises(SpliceProofError) as refused:
+        prove_answers(plan, got, _identity(got))
+    differences = refused.value.differences
+    assert any(d.startswith("shapes/analysis/b/") and d.endswith("/eaf") for d in differences), (
+        differences
+    )
+
+
+def test_the_answer_proof_refuses_an_extra_alid_on_the_spliced_axis(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
+) -> None:
+    """The projection keeps only SOURCE's keys, so an ALID the spliced axis holds and no
+    association names would pass unseen: the axis is held to SOURCE's under `shared_map`
+    first, length and every ALID (ADR 0109 §2)."""
+    from opengwasdb.layouts.ragged.by_variant import build_variant_index
+    from opengwasdb.store.open import open_store
+    from opengwasdb.variants.axis import write_variant_axis
+    from opengwasdb.variants.normalise import CanonicalVariant
+
+    got = copied(spliced["path"], tmp_path)
+    axis = open_store(got).variant_axis(aliases=False)
+    try:
+        records = list(axis.records())
+    finally:
+        axis.close()
+    last = records[-1]
+    variants = [CanonicalVariant(r.chromosome, r.position, r.effect_allele, r.other_allele)
+                for r in records]
+    variants.append(CanonicalVariant(last.chromosome, last.position + 1_000, "A", "G"))
+    write_variant_axis(got, variants, {r.alid: r.rsid for r in records if r.rsid},
+                       [r.source_alid for r in records] + [None])
+    shutil.rmtree(got / "data.zarr" / "ragged" / "by_variant")
+    build_variant_index(got, n_axis=len(variants))
+    plan = plan_splice(splice_seed, drop=DROPPED)
+    with pytest.raises(SpliceProofError, match="axis"):
+        prove_answers(plan, got, _identity(got))
+
+
+def test_the_pruned_probes_span_every_pruned_alid() -> None:
+    """Of 39 pruned ALIDs, the 20 asked span them all, both ends included (§8b)."""
+    from types import SimpleNamespace
+
+    from opengwasdb.layouts.hybrid.splice import _pruned_spread
+
+    alids = tuple(f"1:{i}:A:C" for i in range(39))
+    spread = _pruned_spread(SimpleNamespace(removed_alids=alids))
+    assert len(spread) == 20 and spread[0] == alids[0] and spread[-1] == alids[-1]
+    assert [alids.index(a) for a in spread] == sorted({alids.index(a) for a in spread})
+
+
+def test_prove_only_refuses_a_reason(splice_seed: Path, spliced: dict[str, Any]) -> None:
+    """A proof records nothing, so a `--reason` for it would be dropped: it is refused."""
+    result = CliRunner().invoke(
+        app, _command(splice_seed, spliced["path"], "--prove-only", "--reason", "rerun"))
+    assert result.exit_code != 0
+    assert "--reason" in result.output and "rerun" in result.output

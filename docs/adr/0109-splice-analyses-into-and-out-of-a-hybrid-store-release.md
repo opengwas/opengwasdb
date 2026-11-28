@@ -964,14 +964,21 @@ above left a choice to the code:
   splice's: each kept `analysis_id` at its `analysis_map` image, each kept ALID at its
   `shared_map` image, in the new release's spaces. The dropped ids leave the spread: each is
   posed by the refusal probe (`store.query_digests.refused_analysis_ids`), which must
-  refuse it as unknown. An even spread of up to 20 pruned ALIDs joins the ALID probes:
-  SOURCE projected, and the spliced release, must both answer them empty. The pruned ALIDs
-  are also looked up in bulk (`present_alids`). Both releases are asked through
-  `ogquery.digests.projected_arrays` and compared by `array_differences`. Numbers must be
-  exact, `eaf` within D2's `r_SOURCE/254 + r_spliced/254` (`eaf_tolerance`: each release's
-  largest residual range), and names exactly, as a drop changes none (§7). The Clump
-  counts are left to validation. The report's `proof.answer_proof` gives the question count,
-  the differences (0), the tolerance and the pruned ALIDs asked.
+  refuse it as unknown. Up to 20 pruned ALIDs, at positions spread over the whole list with
+  both ends included, join the ALID probes: SOURCE projected, and the spliced release, must
+  both answer them empty. The pruned ALIDs are also looked up in bulk (`present_alids`).
+  Before anything is projected, the spliced shared axis is held to SOURCE's under
+  `shared_map`, its length and every ALID: the projection keeps only SOURCE's keys, so an
+  extra ALID no association names would otherwise answer no question. Both releases are
+  then asked through `ogquery.digests.projected_arrays` and compared by
+  `array_differences`, **exactly, `eaf` included**, with no tolerance: a drop re-derives no
+  encoding plan, so every kept `eaf` code is carried byte for byte and decodes to the same
+  value. Names are compared exactly too, as a drop changes none (§7). The Clump counts are
+  left to validation. The report's `proof.answer_proof` gives the question count, the
+  differences (0) and the pruned ALIDs asked.
+- **D2's bound is the add's (§5), and its units are not yet `array_differences`'.** The bound
+  `r/254` is in logit, while `array_differences` subtracts decoded frequencies; #522 must
+  reconcile the two before it passes any `eaf` tolerance.
 - **A spliced release can be proven again without its surgery:
   `splice-release SOURCE DEST <the same request> --prove-only`** (`prove_staged`). It runs the
   cell and answer proofs and `validate` on DEST, against SOURCE. It refuses a DEST whose last

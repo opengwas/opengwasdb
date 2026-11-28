@@ -1178,15 +1178,31 @@ def require_valid_staged_release(
     them; splice reports the verdict, so the registry runs no second `validate` (ADR 0109
     §12). Each error is printed to `stream`, stdout when None.
     """
-    result = validate_store(staged_path, n_workers=n_workers, ld_stores=ld_stores)
-    if not result.ok:
-        for message in result.errors:
-            print(f"  ERROR {message}", file=stream, flush=True)
+    verdict = validation_verdict(staged_path, n_workers=n_workers, ld_stores=ld_stores,
+                                 stream=stream)
+    if not verdict["ok"]:
         raise error(
-            f"the {what} release has {len(result.errors)} validation error(s); a release "
+            f"the {what} release has {len(verdict['errors'])} validation error(s); a release "
             "that does not validate is never published. The staging directory was removed, "
             f"the source is unchanged, and nothing was published to {destination}."
         )
+    return verdict
+
+
+def validation_verdict(
+    release: Path,
+    *,
+    n_workers: int = 1,
+    ld_stores: Mapping[str, str] | None = None,
+    stream: TextIO | None = None,
+) -> dict[str, Any]:
+    """`validate` of `release`, in full, as `validate --format json` prints its verdict
+    (`ValidationResult.verdict`), each error printed to `stream` (stdout when None). The
+    judging both a publish gate (`require_valid_staged_release`) and splice's
+    `--prove-only` share; each refuses a failing verdict with its own words."""
+    result = validate_store(release, n_workers=n_workers, ld_stores=ld_stores)
+    for message in result.errors:
+        print(f"  ERROR {message}", file=stream, flush=True)
     return result.verdict()
 
 
