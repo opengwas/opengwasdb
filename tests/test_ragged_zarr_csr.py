@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from bare_release import BARE
 from stored_rows import stored_rows
 
 from opengwasdb.encoding.sd_units import PhenotypeSd
@@ -48,11 +49,11 @@ def test_round_trip_small(tmp_path):
     writer, expected = _make_writer(20)
     writer.flush(tmp_path, ENCODING)
 
-    reader = RaggedCSRReader(tmp_path, ENCODING)
+    reader = RaggedCSRReader(tmp_path, ENCODING, identity=BARE)
     assert reader.n_analyses == 20
 
     for i, (vi, z, se) in enumerate(expected):
-        result = stored_rows(tmp_path, i, ENCODING)
+        result = stored_rows(tmp_path, i, ENCODING, BARE)
         np.testing.assert_array_equal(result.variant_index, vi)
         np.testing.assert_allclose(result.z, z, atol=Z_TOL)
         np.testing.assert_array_equal(result.se, se)
@@ -62,14 +63,14 @@ def test_round_trip_large(tmp_path):
     writer, expected = _make_writer(1000)
     writer.flush(tmp_path, ENCODING)
 
-    reader = RaggedCSRReader(tmp_path, ENCODING)
+    reader = RaggedCSRReader(tmp_path, ENCODING, identity=BARE)
     assert reader.n_analyses == 1000
     assert reader.n_associations == sum(len(v) for v, _, _ in expected)
 
     # Spot-check a few analyses
     for i in [0, 1, 500, 999]:
         vi, z, se = expected[i]
-        result = stored_rows(tmp_path, i, ENCODING)
+        result = stored_rows(tmp_path, i, ENCODING, BARE)
         np.testing.assert_array_equal(result.variant_index, vi)
         np.testing.assert_allclose(result.z, z, atol=Z_TOL)
         np.testing.assert_array_equal(result.se, se)
@@ -97,15 +98,15 @@ def test_empty_analysis(tmp_path):
     )
     writer.flush(tmp_path, ENCODING)
 
-    reader = RaggedCSRReader(tmp_path, ENCODING)
+    reader = RaggedCSRReader(tmp_path, ENCODING, identity=BARE)
     assert reader.n_analyses == 3
 
-    empty = stored_rows(tmp_path, 1, ENCODING)
+    empty = stored_rows(tmp_path, 1, ENCODING, BARE)
     assert len(empty.variant_index) == 0
     assert len(empty.z) == 0
     assert len(empty.se) == 0
 
-    last = stored_rows(tmp_path, 2, ENCODING)
+    last = stored_rows(tmp_path, 2, ENCODING, BARE)
     assert len(last.variant_index) == 1
     assert int(last.variant_index[0]) == 100
 
@@ -121,11 +122,11 @@ def test_all_empty_analyses(tmp_path):
         )
     writer.flush(tmp_path, ENCODING)
 
-    reader = RaggedCSRReader(tmp_path, ENCODING)
+    reader = RaggedCSRReader(tmp_path, ENCODING, identity=BARE)
     assert reader.n_analyses == 5
     assert reader.n_associations == 0
     for i in range(5):
-        result = stored_rows(tmp_path, i, ENCODING)
+        result = stored_rows(tmp_path, i, ENCODING, BARE)
         assert len(result.variant_index) == 0
 
 
@@ -146,7 +147,7 @@ def test_n_associations_counter(tmp_path):
     assert writer.n_associations == 5
     writer.flush(tmp_path, ENCODING)
 
-    reader = RaggedCSRReader(tmp_path, ENCODING)
+    reader = RaggedCSRReader(tmp_path, ENCODING, identity=BARE)
     assert reader.n_associations == 5
 
 

@@ -52,7 +52,9 @@ def _dense_lookup(store: Path, alids: list[str], analyses: list[str]) -> dict:
     try:
         alid_of = {
             int(v): r.alid
-            for v, r in axis.by_indices(sorted({int(v) for v in found["variant_index"]})).items()
+            for v, r in axis.by_indices(
+                sorted({int(v) for v in found["variant_index"]}), expect_space=axis.index_space
+            ).items()
         }
     finally:
         axis.close()

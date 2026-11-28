@@ -82,8 +82,16 @@ from opengwasdb.store_reader.encoding.codec import (
     ZOverflowTable,
 )
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
+from opengwasdb.store_reader.guard import (
+    ANALYSIS,
+    VARIANT,
+    CellSpaces,
+    IndexSpace,
+    ReleaseIdentity,
+)
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.layout import ArrayRole, shard_layout
+from opengwasdb.store_reader.manifest import release_spaces
 from opengwasdb.store_reader.release import release_arrays
 from opengwasdb.version import __version__
 
@@ -204,6 +212,13 @@ class SplicePlan:
     rho_overflow_only: tuple[int, ...] | None
     clumped: bool
     subsets: tuple[str, ...]
+    #: What SOURCE's indices are scoped to (ogquery#13): an index read from SOURCE is read
+    #: back from SOURCE in these spaces, never in the spliced release's.
+    source_spaces: CellSpaces
+
+    @property
+    def store_id(self) -> str:
+        return self.source_spaces.analysis.identity.store_id
 
     @property
     def kept_ids(self) -> list[str]:
@@ -323,7 +338,14 @@ def plan_splice(
         rho_overflow_only=rho,
         clumped=_recorded_ld_stores(root) is not None,
         subsets=tuple(sorted(_held_subsets(path))),
+        source_spaces=release_spaces(path),
     )
+
+
+def spliced_spaces(identity: ReleaseIdentity) -> CellSpaces:
+    """The spaces of the spliced release, from the identity splice minted for it, never
+    from a reader of it: an index the maps carry into it is checked against these."""
+    return CellSpaces(IndexSpace(identity, VARIANT), IndexSpace(identity, ANALYSIS))
 
 
 def _manifest(path: Path) -> dict[str, Any]:
@@ -510,7 +532,8 @@ def _shared_map(root: OpenGWASDBStore, analysis_map: IndexMap) -> tuple[IndexMap
     pruned = candidates[~_kept_observes(ragged["by_variant"], candidates, analysis_map)]
     with closing(root.variant_axis(aliases=False)) as axis:
         n_shared = int(axis.n_variants)
-        removed = tuple(str(a) for a in axis.identity_by_indices(pruned)["alid"])
+        found = axis.identity_by_indices(pruned, expect_space=release_spaces(root.path).variant)
+        removed = tuple(str(a) for a in found["alid"])
     keep = np.ones(n_shared, dtype=bool)
     keep[pruned] = False
     return IndexMap.keeping(keep), removed
@@ -1175,14 +1198,15 @@ def _rebuild_subsets(staged: Path, subsets: Mapping[str, SubsetInput], assembly:
 # ── the proof (§8b) ───────────────────────────────────────────────────────────
 
 
-def prove_splice(plan: SplicePlan, staged: Path) -> dict[str, Any]:
+def prove_splice(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> dict[str, Any]:
     """The splice proof's cell part and its probes; raises `SpliceProofError` naming every
-    difference. Returns its counts for the report."""
+    difference. `identity` is the spliced release's, as splice minted it. Returns its counts
+    for the report."""
     from opengwasdb.store.query_digests import present_alids, refused_analysis_ids
 
     found: list[str] = []
     cells = _prove_dense(plan, staged, found)
-    found.extend(_prove_overflow(plan, staged))
+    found.extend(_prove_overflow(plan, staged, spliced_spaces(identity)))
     found.extend(_prove_rho(plan, staged))
     refused = refused_analysis_ids(staged, list(plan.dropped))
     found.extend(f"{aid}: answered, not refused" for aid in plan.dropped if aid not in refused)
@@ -1250,16 +1274,18 @@ def _first_cell(want: np.ndarray, got: np.ndarray, plan: SplicePlan) -> str:
             f"{want[row, col]!r}")
 
 
-def _prove_overflow(plan: SplicePlan, staged: Path) -> Iterator[str]:
+def _prove_overflow(plan: SplicePlan, staged: Path, spaces: CellSpaces) -> Iterator[str]:
     """Every kept Overflow segment reads as the source's, through the Store Reader's
-    association reader, its variants through `shared_map`."""
+    association reader, its variants through `shared_map`. An old index is read in
+    SOURCE's spaces and its image in the spliced release's (`spaces`), so a reader of
+    the wrong release refuses rather than answers (ogquery#13)."""
     from ogquery.associations.cells import Cells
 
     source, spliced = _overflow_reader(plan.source), _overflow_reader(staged)
     mapped = plan.shared_map.old_to_new
     for new, old in enumerate(plan.analysis_map.kept):
-        want = source.read(Cells.analysis(int(old)))
-        got = spliced.read(Cells.analysis(new))
+        want = source.read(Cells.analysis(int(old)), expect_spaces=plan.source_spaces)
+        got = spliced.read(Cells.analysis(new), expect_spaces=spaces)
         aid = plan.analysis_ids[int(old)]
         vi = mapped[np.asarray(want.variant_index)].astype(np.asarray(got.variant_index).dtype)
         if not _same(vi, np.asarray(got.variant_index)):
@@ -1348,7 +1374,7 @@ def splice_release(
         _surgery(plan, staged.path, release_id, entry, phases)
         post = _post_steps(staged.path, inputs, n_workers, phases)
         with phases.phase("proof"):
-            proof = prove_splice(plan, staged.path)
+            proof = prove_splice(plan, staged.path, ReleaseIdentity(plan.store_id, release_id))
         with phases.phase("validate"):
             verdict = require_valid_staged_release(
                 staged.path, destination_path, error=SpliceError, what="spliced",
@@ -1470,6 +1496,7 @@ __all__ = [
     "plan_splice",
     "preflight",
     "prove_splice",
+    "spliced_spaces",
     "refuse_post_inputs",
     "rekey_flat_table",
     "rekey_ordinal_table",

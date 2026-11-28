@@ -406,7 +406,7 @@ def _patterns(store: Path) -> dict[str, Any]:
         int(query._root["z"].shape[0]),
         len(analyses),
     )
-    first = query._variant_axis.by_index(0)
+    first = query._variant_axis.by_index(0, expect_space=query._variant_axis.index_space)
     assert first is not None
     return _query_shapes.common_query_patterns(
         query,

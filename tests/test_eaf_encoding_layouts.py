@@ -971,7 +971,7 @@ def test_completing_a_ragged_source_with_no_frequencies_carries_panel_eaf(
     ]
     rows = np.array([vi for vi, _ in pairs], dtype=np.int64)
     cols = np.array([ai for _, ai in pairs], dtype=np.int64)
-    by_pair = reader.eaf_pairs(rows, cols)
+    by_pair = reader.eaf_pairs(rows, cols, expect_spaces=reader.spaces)
     assert np.any(np.isfinite(by_pair)), (
         "eaf_pairs reported no frequency at all for a release that holds the panel's"
     )

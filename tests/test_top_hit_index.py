@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from bare_release import BARE
 from reader_constants import set_reader_constant
 from top_hit_fixtures import build_ragged
 
@@ -47,7 +48,7 @@ def _write(tmp_path, columns, thresholds=(5e-8, 5e-6, 5e-4)):
 @pytest.mark.parametrize("with_optional", [False, True], ids=["required-only", "imputed-and-eaf"])
 def test_an_index_reads_back_the_rows_it_was_written_from(tmp_path, with_optional):
     columns = _columns(imputed=with_optional, eaf=with_optional)
-    tiers = reader_top_hits.TopHitTiers(_write(tmp_path, columns))
+    tiers = reader_top_hits.TopHitTiers(_write(tmp_path, columns), identity=BARE)
 
     rows = tiers.tier(5e-6).read()
     # ordered by (analysis_index, variant_index)
@@ -122,18 +123,19 @@ def _files(path) -> dict[str, bytes]:
 
 
 def test_an_analysis_addressed_read_is_that_analysis_slice(tmp_path):
-    tiers = reader_top_hits.TopHitTiers(_write(tmp_path, _columns()))
+    tiers = reader_top_hits.TopHitTiers(_write(tmp_path, _columns()), identity=BARE)
     tier = tiers.tier(5e-4)
-    assert tier.read(2).variant_index.tolist() == [7, 30, 40]
-    assert tier.read(0).variant_index.tolist() == [10, 20]
-    assert tier.read(3).variant_index.tolist() == []  # past the last Analysis
-    assert tier.read(-1).variant_index.tolist() == []
+    space = tier.index_space
+    assert tier.read(2, expect_space=space).variant_index.tolist() == [7, 30, 40]
+    assert tier.read(0, expect_space=space).variant_index.tolist() == [10, 20]
+    assert tier.read(3, expect_space=space).variant_index.tolist() == []  # past the last
+    assert tier.read(-1, expect_space=space).variant_index.tolist() == []
     whole = tier.read()
     assert len(whole.z) == 6
 
 
 def test_a_threshold_with_no_tier_is_none(tmp_path):
-    tiers = reader_top_hits.TopHitTiers(_write(tmp_path, _columns()))
+    tiers = reader_top_hits.TopHitTiers(_write(tmp_path, _columns()), identity=BARE)
     assert tiers.tier(1e-9) is None
 
 

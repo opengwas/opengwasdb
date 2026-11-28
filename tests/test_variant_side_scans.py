@@ -182,7 +182,7 @@ def _overflow_oracle(query, wanted: np.ndarray, columns: list[int]) -> dict[str,
     """The Analysis-side Overflow decode, filtered to `wanted`."""
     parts = []
     for col in columns:
-        part = query._overflow.read(Cells.analysis(col))
+        part = query._overflow.read(Cells.analysis(col), expect_spaces=query._overflow.spaces)
         if len(part["z"]):
             parts.append(_filtered(part, wanted))
     return _concat_rows(parts)
@@ -367,7 +367,9 @@ def test_identity_catches_a_dropped_imputed_mask(
     monkeypatch.setattr(RaggedCSRReader, "eaf_at_read", without_mask)
     with query_store(ragged_residual.completed) as query:
         wanted = query._variant_axis.range_indices("1", 900_000, 1_100_000)
-        got = query._reader.read(Cells.cross(wanted, sorted(query.analyses_table())))
+        got = query._reader.read(
+            Cells.cross(wanted, sorted(query.analyses_table())), expect_spaces=query._reader.spaces
+        )
         want = _ragged_oracle(
             query, wanted, analysis_ids=_analysis_ids(query), observed_only=False
         )
@@ -560,7 +562,12 @@ def test_lookup_binary_searches_a_wide_analysis(
         assert total_chunks >= 50, "the requested Analysis must be wide to mean anything"
         analysis_id = str(query.analyses_table()[1]["analysis_id"])
         picks = np.linspace(0, len(vi) - 1, 3).astype(int)
-        alids = [query._variant_axis.by_index(int(vi[p])).alid for p in picks]
+        alids = [
+            query._variant_axis.by_index(
+                int(vi[p]), expect_space=query._variant_axis.index_space
+            ).alid
+            for p in picks
+        ]
         assert len(set(alids)) == 3, "the picks must be distinct"
         with chunk_reads(monkeypatch, ("variant_index",)) as reads:
             result = query.lookup(alids, [analysis_id])
@@ -597,7 +604,9 @@ def test_lookup_finds_a_variant_at_a_chunk_boundary(
         assert last_of_chunk < len(vi)
         assert vi[last_of_chunk] != vi[last_of_chunk + 1], "boundary rows must be distinct"
         boundary_alids = [
-            query._variant_axis.by_index(int(vi[position])).alid
+            query._variant_axis.by_index(
+                int(vi[position]), expect_space=query._variant_axis.index_space
+            ).alid
             for position in (last_of_chunk, 2 * chunk)
         ]
         for alid, position in zip(boundary_alids, (last_of_chunk, 2 * chunk), strict=True):

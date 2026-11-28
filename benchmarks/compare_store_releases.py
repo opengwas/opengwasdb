@@ -356,7 +356,7 @@ def _decoded(path: str, rows: np.ndarray) -> dict[str, np.ndarray]:
     from opengwasdb.store_reader.associations import Cells
 
     reader, n_analyses = _dense_reader(path)
-    found = reader.inspect(Cells.variants(rows))
+    found = reader.inspect(Cells.variants(rows), expect_spaces=reader.spaces)
     slot = np.searchsorted(rows, np.asarray(found.variant_index, dtype="int64"))
     column = np.asarray(found.analysis_index, dtype="int64")
     grids = {}
@@ -548,7 +548,9 @@ def _variant_rows(path: Path, wanted: np.ndarray) -> dict[int, dict[str, Any]]:
                 "rsid": record.rsid,
                 "source_alid": record.source_alid,
             }
-            for row, record in axis.by_indices(sorted(int(r) for r in wanted)).items()
+            for row, record in axis.by_indices(
+                sorted(int(r) for r in wanted), expect_space=axis.index_space
+            ).items()
         }
     finally:
         axis.close()

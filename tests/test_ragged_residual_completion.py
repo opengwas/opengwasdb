@@ -489,7 +489,7 @@ def test_top_hit_index_is_consistent_with_the_decoded_plane_even_when_stale(
 
 def _variant_alid(store: Path, variant_index: int) -> str:
     axis = VariantAxis(store)
-    alid = axis.by_index(int(variant_index)).alid
+    alid = axis.by_index(int(variant_index), expect_space=axis.index_space).alid
     axis.close()
     return alid
 

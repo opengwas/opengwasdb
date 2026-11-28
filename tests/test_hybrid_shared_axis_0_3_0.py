@@ -39,6 +39,7 @@ from opengwasdb.store.open import (
 )
 from opengwasdb.store.query_digests import differences, release_digests
 from opengwasdb.store.rewrite import RewriteError, rewrite_release
+from opengwasdb.store_reader.guard import ReleaseIdUnknown
 from opengwasdb.store_reader.hybrid import (
     DenseComponentSharesAxis,
     UnreadableHybridManifest,
@@ -124,13 +125,20 @@ def test_the_dense_axis_is_the_shared_one_at_the_mapped_rows(hybrids, name):
         ]
         records = dense.all()
         assert [r.variant_index for r in records] == list(range(len(mapped)))
-        shared_records = shared.by_indices(mapped.tolist())
+        shared_records = shared.by_indices(mapped.tolist(), expect_space=shared.index_space)
         assert [r.alid for r in records] == [shared_records[int(i)].alid for i in mapped]
         alids = [r.alid for r in records]
         assert dense.indices_by_identifiers(alids).tolist() == list(range(len(mapped)))
-        assert dense.alid_index.alids(np.arange(len(mapped))).tolist() == alids
+        assert (
+            dense.alid_index.alids(
+                np.arange(len(mapped)), expect_space=dense.alid_index.index_space
+            ).tolist()
+            == alids
+        )
         off_panel = sorted(set(range(shared.n_variants)) - set(mapped.tolist()))
-        off_alid = shared.identity_by_indices(np.array(off_panel[:1]))["alid"][0]
+        off_alid = shared.identity_by_indices(
+            np.array(off_panel[:1]), expect_space=shared.index_space
+        )["alid"][0]
         assert len(dense.indices_by_identifiers([off_alid])) == 0, "off the panel: no row"
         with pytest.raises(DenseComponentSharesAxis):
             _ = dense.rsid_index
@@ -158,7 +166,8 @@ def test_a_dense_component_under_an_unreadable_manifest_is_refused(hybrids, tmp_
     try:
         with pytest.raises(UnreadableHybridManifest, match="manifest"):
             hybrid_root_of(store / "dense")
-        with pytest.raises(UnreadableHybridManifest):
+        # The reader, asked which release `dense/` is, refuses with the same cause.
+        with pytest.raises(ReleaseIdUnknown, match="manifest"):
             open_store(store / "dense")
     finally:
         manifest.chmod(0o644)
@@ -251,8 +260,9 @@ def test_each_corruption_of_the_map_fails_its_rule(hybrids, tmp_path, corrupt, r
         (_twice, {"hybrid.dense_to_shared"}),
         (_descending, {"hybrid.dense_to_shared"}),
         # One row short, the panel axis the map defines no longer spans the grid, which
-        # `grid.planes` judges of every grid: the one fault, seen from both sides.
-        (_short, {"hybrid.coverage", "grid.planes"}),
+        # `grid.planes` judges of every grid: the one fault, seen from both sides. The
+        # Clumps' reader refuses the component too, its rows not the release's (ogquery#13).
+        (_short, {"hybrid.coverage", "grid.planes", "clumps.declared"}),
     ],
 )
 def test_each_corruption_fails_one_rule_in_the_whole_validator(

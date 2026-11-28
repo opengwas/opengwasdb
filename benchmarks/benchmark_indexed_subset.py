@@ -339,7 +339,7 @@ def resolve_hapmap3(store: Path, reference: HapMap3Reference) -> HapMap3Resoluti
 
     axis = VariantAxis(store)
     try:
-        identity = axis.identity_by_indices(candidates)
+        identity = axis.identity_by_indices(candidates, expect_space=axis.index_space)
     finally:
         axis.close()
     if identity is None:

@@ -315,8 +315,8 @@ def test_the_by_variant_copy_holds_the_csr_codes(sampled: Path) -> None:
     from opengwasdb.store_reader.by_variant import ByVariantReader
 
     reader = ByVariantReader(sampled)
-    first, last = reader.rows_for_variant_range(0, 3)
-    block = reader.decode(0, 3, first, last)
+    first, last = reader.rows_for_variant_range(0, 3, expect_space=reader.index_space)
+    block = reader.decode(0, 3, first, last, expect_space=reader.index_space)
     assert _same(_n_by_pair(block), _csr_n_by_pair(sampled))
 
 

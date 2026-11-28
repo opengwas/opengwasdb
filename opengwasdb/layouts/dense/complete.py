@@ -245,7 +245,7 @@ def _make_reader(task: _BlockTask):
         z_obs = np.full((len(canonical_alids), n_analyses), np.nan, dtype=np.float64)
         se_obs = np.full((len(canonical_alids), n_analyses), np.nan, dtype=np.float64)
         if matched_local:
-            cells = source.inspect(Cells.variants(matched_src))
+            cells = source.inspect(Cells.variants(matched_src), expect_spaces=source.spaces)
             z_obs[matched_local, :] = _by_row(cells.z, n_analyses)
             se_obs[matched_local, :] = _by_row(cells.se, n_analyses)
 
@@ -1367,7 +1367,9 @@ def _seed_paired_bands(
     """
     if not len(valid):
         return
-    cells = source.inspect(Cells.variants(rows)).associations(_SOURCE)
+    cells = source.inspect(
+        Cells.variants(rows), expect_spaces=source.spaces
+    ).associations(_SOURCE)
     zb[valid, :] = _by_row(cells.z, source.n_analyses)
     sb[valid, :] = _by_row(cells.se, source.n_analyses)
     if eb is not None:

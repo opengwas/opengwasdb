@@ -36,6 +36,7 @@ from opengwasdb.layouts.hybrid.splice import (
 from opengwasdb.query import query_store
 from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store_reader.analyses import read_analyses
+from opengwasdb.store_reader.guard import ReleaseIdentity
 
 DROPPED = ["a", "e"]
 KEPT = ["b", "c", "d"]
@@ -92,7 +93,9 @@ def _by_alid(release: Path, analysis_id: str, **kwargs: Any) -> dict[str, tuple[
         answer = query.analysis(analysis_id, **kwargs)
         records = query.store.variant_axis(aliases=False)
         try:
-            names = records.identity_by_indices(np.asarray(answer["variant_index"]))["alid"]
+            names = records.identity_by_indices(
+                np.asarray(answer["variant_index"]), expect_space=answer.variant_space
+            )["alid"]
         finally:
             records.close()
     finally:
@@ -381,7 +384,9 @@ def _tier_rows(release: Path, analysis_id: str) -> list[tuple[str, bytes]]:
         hits = query.top_hits(analysis_id=analysis_id, threshold=5e-4)
         axis = query.store.variant_axis(aliases=False)
         try:
-            alids = axis.identity_by_indices(np.asarray(hits.variant_index))["alid"]
+            alids = axis.identity_by_indices(
+                np.asarray(hits.variant_index), expect_space=hits.variant_space
+            )["alid"]
         finally:
             axis.close()
     finally:
@@ -671,5 +676,6 @@ def test_the_proof_compares_panel_eaf_where_no_eaf_plane_is_stored(
     reference = zarr.open_array(str(got / "dense" / "data.zarr" / "eaf_reference"), mode="r+")
     reference[row] = 0.321 if float(reference[row]) == np.float32(0.123) else 0.123
     plan = plan_splice(source, drop=DROPPED)
+    manifest = json.loads((got / "manifest.json").read_text())
     with pytest.raises(SpliceProofError, match="Dense eaf"):
-        prove_splice(plan, got)
+        prove_splice(plan, got, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))

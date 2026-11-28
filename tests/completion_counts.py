@@ -30,7 +30,7 @@ from opengwasdb.variants.axis import VariantAxis
 def _alids(store: Path, analysis: int) -> set[str]:
     rows = stored_rows(store, analysis)
     with closing(VariantAxis(store)) as axis:
-        records = axis.by_indices(rows.variant_index.tolist())
+        records = axis.by_indices(rows.variant_index.tolist(), expect_space=axis.index_space)
     return {records[int(v)].alid for v in rows.variant_index}
 
 

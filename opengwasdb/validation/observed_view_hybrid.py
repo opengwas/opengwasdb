@@ -507,7 +507,7 @@ def _scan_overflows(
 
 
 def _values_at(reader: CsrReader, positions: np.ndarray) -> _Cells:
-    found = reader.inspect(Cells.positions(positions))
+    found = reader.inspect(Cells.positions(positions), expect_spaces=reader.spaces)
     return _Cells(found.z, found.se, found.eaf)
 
 
@@ -806,7 +806,9 @@ class _Segment(NamedTuple):
 
 
 def _segment(overflow: _Overflow, analysis: int) -> _Segment:
-    found = overflow.reader.inspect(Cells.analysis(analysis))
+    found = overflow.reader.inspect(
+        Cells.analysis(analysis), expect_spaces=overflow.reader.spaces
+    )
     return _Segment(
         np.asarray(found.variant_index, dtype=np.int64), _Cells(found.z, found.se, found.eaf)
     )

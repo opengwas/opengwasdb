@@ -334,7 +334,7 @@ def _resolve_selection(
                 )
             hit_z = np.abs(top_hits["z"][keep])
             strongest = int(top_hits["variant_index"][keep][int(np.argmax(hit_z))])
-            record = q._variant_axis.by_index(strongest)
+            record = q._variant_axis.by_index(strongest, expect_space=q._variant_axis.index_space)
             if record is None:
                 raise SystemExit(
                     f"{spec.path}: top-hit variant index {strongest} does not resolve"

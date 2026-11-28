@@ -270,7 +270,7 @@ def _queries(store: Path) -> dict[str, Callable[[], dict[str, np.ndarray]]]:
     assert analyses, "fixture has no Analyses; the identity check would be vacuous"
     analysis_id = analyses[min(analyses)]["analysis_id"]
     axis = q._variant_axis
-    first = axis.by_index(0)
+    first = axis.by_index(0, expect_space=axis.index_space)
     assert first is not None, "fixture has no variants; the identity check would be vacuous"
     return {
         "analysis": lambda: q.analysis(analysis_id),

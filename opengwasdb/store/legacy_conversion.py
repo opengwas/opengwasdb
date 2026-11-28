@@ -356,7 +356,9 @@ def _read_cells(grid: DenseGridReader) -> tuple[np.ndarray, np.ndarray, np.ndarr
     m = grid.n_analyses
     over_bound, fills, unobserved = [_NONE], [_NONE], [_NONE]
     for r0, r1 in _bands(grid):
-        cells = grid.inspect(Cells.variants(np.arange(r0, r1, dtype=np.int64)))
+        cells = grid.inspect(
+            Cells.variants(np.arange(r0, r1, dtype=np.int64)), expect_spaces=grid.spaces
+        )
         rows = cells.variant_index.astype(np.int64)
         flat = cell_positions(rows, cells.analysis_index, m)
         over = se_above_bound(cells.se)

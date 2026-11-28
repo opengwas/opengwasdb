@@ -254,7 +254,10 @@ def completed_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
     store, _observed, _panel = dense_completed(root)
     axis = VariantAxis(store)
     try:
-        alids = [axis.by_index(row).alid for row in range(0, axis.n_variants, 3)]
+        alids = [
+            axis.by_index(row, expect_space=axis.index_space).alid
+            for row in range(0, axis.n_variants, 3)
+        ]
     finally:
         axis.close()
     listing = root / "subset.alid.txt"

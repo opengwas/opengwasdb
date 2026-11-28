@@ -36,6 +36,7 @@ from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.analyses import AnalysesIndex
 from opengwasdb.store_reader.associations import Associations, Cells, DenseGridReader
 from opengwasdb.store_reader.facade import StoreQuery
+from opengwasdb.store_reader.guard import CellSpaces, IndexSpace
 from opengwasdb.store_reader.top_hits import (
     TOP_HIT_THRESHOLDS,
     TierRows,
@@ -75,8 +76,8 @@ class _MaskedGrid(DenseGridReader):
             flags[hit] = 0
         return grid._replace(z=z, se=se, eaf=eaf, flags=flags)
 
-    def z(self, cells: Cells) -> np.ndarray:
-        values = super().z(cells)
+    def z(self, cells: Cells, *, expect_spaces: CellSpaces) -> np.ndarray:
+        values = super().z(cells, expect_spaces=expect_spaces)
         if cells.vi is None or cells.ai is None or not values.size or not self._plan.masked.size:
             return values
         rows = np.tile(cells.vi, len(cells.ai))
@@ -93,8 +94,11 @@ class _MaskedTier(TopHitTier):
         self.__dict__.update(tier.__dict__)
         self._plan = plan
 
-    def read(self, analysis_index: int | None = None, *, require: Any = ()) -> TierRows:
-        rows = super().read(analysis_index, require=require)
+    def read(
+        self, analysis_index: int | None = None, *, require: Any = (),
+        expect_space: IndexSpace | None = None,
+    ) -> TierRows:
+        rows = super().read(analysis_index, require=require, expect_space=expect_space)
         keep = ~_hit(self._plan, rows.variant_index, rows.analysis_index)
         if keep.all():
             return rows
@@ -126,10 +130,12 @@ class _ExpectedAxis(VariantAxis):
         self.__dict__.update(axis.__dict__)
         self._plan = plan
 
-    def source_alids_by_indices(self, variant_index: np.ndarray) -> np.ndarray:
+    def source_alids_by_indices(
+        self, variant_index: np.ndarray, *, expect_space: IndexSpace
+    ) -> np.ndarray:
         vi = np.asarray(variant_index, dtype=np.int64).reshape(-1)
-        carried = super().source_alids_by_indices(vi)
-        records = self.by_indices(vi.tolist())
+        carried = super().source_alids_by_indices(vi, expect_space=expect_space)
+        records = self.by_indices(vi.tolist(), expect_space=expect_space)
         out = np.full(vi.size, None, dtype=object)
         for slot, row in enumerate(vi.tolist()):
             record = records.get(int(row))
@@ -137,8 +143,10 @@ class _ExpectedAxis(VariantAxis):
                 out[slot] = self._plan.source_alid(row, record.alid, carried[slot])
         return out
 
-    def rows_by_indices(self, rows: np.ndarray) -> dict[int, dict[str, Any]]:
-        table = super().rows_by_indices(rows)
+    def rows_by_indices(
+        self, rows: np.ndarray, *, expect_space: IndexSpace
+    ) -> dict[int, dict[str, Any]]:
+        table = super().rows_by_indices(rows, expect_space=expect_space)
         for row, values in table.items():
             values["source_alid"] = self._plan.source_alid(
                 row, values["alid"], values["source_alid"]

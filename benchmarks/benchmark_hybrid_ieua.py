@@ -36,6 +36,7 @@ from pathlib import Path
 import numpy as np
 from scipy.special import erfc
 
+from benchmarks._query_shapes import strongest_hit_window
 from opengwasdb.completion.ld_panel import list_all_blocks, list_chromosomes
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.dense.complete import complete_dense_store
@@ -161,7 +162,7 @@ def run_mr(q, by_id: dict[str, int], exposure: str, outcome: str, *, imputed_onl
         m = m & (th["association_status"] == "imputed")
     raw = []
     for vi, ze in zip(th["variant_index"][m], th["z"][m], strict=True):
-        rec = q._variant_axis.by_index(int(vi))
+        rec = q._variant_axis.by_index(int(vi), expect_space=q._variant_axis.index_space)
         if rec is not None:
             raw.append({"alid": rec.alid, "chrom": rec.chromosome, "pos": int(rec.position),
                         "z_exp": float(ze)})
@@ -185,7 +186,7 @@ def run_mr(q, by_id: dict[str, int], exposure: str, outcome: str, *, imputed_onl
             continue
         if imputed_only and (d.get("st_exp") != "imputed" or d.get("st_out") != "imputed"):
             continue
-        rec = q._variant_axis.by_index(vi)
+        rec = q._variant_axis.by_index(vi, expect_space=q._variant_axis.index_space)
         instruments.append({
             "alid": rec.alid if rec else str(vi),
             "chrom": rec.chromosome if rec else "", "pos": int(rec.position) if rec else 0,
@@ -221,27 +222,20 @@ def _ivw(instruments, exposure, outcome, imputed_only, n_raw_all, n_raw) -> dict
 
 def regional_check(q, exposure: str, by_id: dict[str, int]) -> dict:
     exp_idx = by_id[exposure]
-    th = q.top_hits(threshold=5e-8)
-    m = (th["analysis_index"] == exp_idx) & (th["association_status"] == "imputed")
-    if not np.any(m):
-        m = th["analysis_index"] == exp_idx
-    if not np.any(m):
+    found = strongest_hit_window(q, q.top_hits(threshold=5e-8), exp_idx)
+    if found is None:
         return {}
-    strongest = np.argmax(np.abs(th["z"][m]))
-    center_vi = int(th["variant_index"][m][strongest])
-    center = q._variant_axis.by_index(center_vi)
-    start = max(1, int(center.position) - 500_000)
-    end = int(center.position) + 500_000
+    center, center_vi, center_z, start, end = found
     region = q.range_phewas(center.chromosome, start, end)
     keep = region["analysis_index"] == exp_idx
     points = []
     for vi, z, st in zip(region["variant_index"][keep], region["z"][keep],
                          region["association_status"][keep], strict=True):
-        rec = q._variant_axis.by_index(int(vi))
+        rec = q._variant_axis.by_index(int(vi), expect_space=q._variant_axis.index_space)
         points.append({"pos": int(rec.position) if rec else int(vi), "z": float(z),
                        "association_status": str(st), "is_center": int(vi) == center_vi})
     return {"analysis_id": exposure, "chrom": center.chromosome, "start": start, "end": end,
-            "center_pos": int(center.position), "center_z": float(th["z"][m][strongest]),
+            "center_pos": int(center.position), "center_z": center_z,
             "points": points}
 
 
@@ -318,13 +312,22 @@ def main() -> None:
     th = qh.top_hits(threshold=5e-8)
     m = th["analysis_index"] == by_id["ieu-a-300"]
     strong_vi = int(th["variant_index"][m][np.argmax(np.abs(th["z"][m]))])
-    phewas_alid = qh._variant_axis.by_index(strong_vi).alid
-    center = qh._variant_axis.by_index(strong_vi)
+    phewas_alid = qh._variant_axis.by_index(
+        strong_vi, expect_space=qh._variant_axis.index_space
+    ).alid
+    center = qh._variant_axis.by_index(strong_vi, expect_space=qh._variant_axis.index_space)
     region = (center.chromosome, max(1, center.position - 500_000), center.position + 500_000)
     n_shared = qh._variant_axis.n_variants
     rng = np.random.default_rng(0)
     rand_vi = rng.choice(n_shared, size=100, replace=False)
-    rand_alids = [r.alid for r in (qh._variant_axis.by_index(int(v)) for v in rand_vi) if r]
+    rand_alids = [
+        r.alid
+        for r in (
+            qh._variant_axis.by_index(int(v), expect_space=qh._variant_axis.index_space)
+            for v in rand_vi
+        )
+        if r
+    ]
     rand_analyses = list(STUDIES)
 
     print("Measuring latency...", flush=True)

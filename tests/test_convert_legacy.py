@@ -96,7 +96,7 @@ def _states(release: Path, cells: list) -> list[int]:
         store.arrays(), store.manifest.encoding, requires_mask=completed
     )
     rows, cols = (np.asarray(axis, dtype=np.int64) for axis in zip(*cells, strict=True))
-    found = grid.inspect(Cells.pairs(rows, cols))
+    found = grid.inspect(Cells.pairs(rows, cols), expect_spaces=grid.spaces)
     return [int(state) for state in found.state], found.se
 
 

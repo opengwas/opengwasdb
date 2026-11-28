@@ -199,7 +199,7 @@ def _flat(store: Path, analysis_index: int, alid: str) -> int:
     finally:
         axis.close()
     reader = RaggedCSRReader(store)
-    start, end = reader.span(analysis_index)
+    start, end = reader.span(analysis_index, expect_space=reader.spaces.analysis)
     row = reader.variant_index(start, end).tolist().index(index)
     return start + row
 
@@ -430,7 +430,8 @@ def test_an_infinite_ragged_se_copied_identically_passes_and_is_counted(tmp_path
 def _plant_a_payload_nan(store: Path, analysis_index: int) -> None:
     """Give one of an Analysis's `nan_rows` Z's non-canonical marker, SE left canonical."""
     group = float_plane_z(store, RAGGED_Z_GROUP)
-    start, _ = RaggedCSRReader(store).span(analysis_index)
+    reader = RaggedCSRReader(store)
+    start, _ = reader.span(analysis_index, expect_space=reader.spaces.analysis)
     missing = np.flatnonzero(np.isnan(stored_rows(store, analysis_index).z))
     assert missing.size, "the fixture must hold a missing association to plant in"
     position = start + int(missing[0])

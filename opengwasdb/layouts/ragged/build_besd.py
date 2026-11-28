@@ -75,6 +75,7 @@ from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
 from opengwasdb.store_reader.assembly import normalise_build
 from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
+from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.identity import (
     MalformedIdentity,
     VariantNormalisationError,
@@ -256,7 +257,7 @@ def _build_besd_release(
     )
     analyses, eaf_report = _stamp_probe_scopes(analyses, scopes, axis, eaf_report)
     # Phase 5 — indexes and manifest output.
-    _write_besd_outputs(staged, csr.counted(analyses), encoding)
+    _write_besd_outputs(staged, csr.counted(analyses), encoding, request)
     _write_manifest(
         staged,
         request.store_id,
@@ -547,11 +548,14 @@ def _verify_eaf(axis: _EsiAxis, request: _BesdBuildRequest) -> EafOrientationRep
 
 
 def _write_besd_outputs(
-    staged: StagedRelease, analyses: list[Analysis], encoding: StoreEncoding
+    staged: StagedRelease, analyses: list[Analysis], encoding: StoreEncoding,
+    request: _BesdBuildRequest,
 ) -> None:
-    """The top-hit indexes and `analyses.tsv` a BESD build finishes with."""
+    """The top-hit indexes and `analyses.tsv` a BESD build finishes with: the release
+    `request` names, before its manifest is written (ogquery#13)."""
     print("Building top-hit indexes ...")
-    build_ragged_top_hit_indexes(staged.path, encoding=encoding)
+    identity = ReleaseIdentity(request.store_id, request.release_id)
+    build_ragged_top_hit_indexes(staged.path, encoding=encoding, identity=identity)
     print("Writing analyses.tsv ...")
     write_analysis_records(staged.path / "analyses.tsv", add_hit_counts(staged.path, analyses))
 
