@@ -24,5 +24,5 @@
   87,892 such variants, 98.8% of its 88,956 off-panel axis, every one named; it
   now holds 1,064, as the single-pass build always did, and the two builds' tables
   and arrays are identical. Chromosome 22 of OGS-00004's nine Analyses holds none,
-  and its Stores are unchanged. A checkpoint is now format 9; a format-8 checkpoint
-  is refused and its build starts again.
+  and its Stores are unchanged. A Hybrid checkpoint is now format 9, with the changes in this release; one of an
+  earlier format is refused and its build starts again.
