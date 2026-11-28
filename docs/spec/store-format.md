@@ -518,18 +518,26 @@ Signed statistics follow the projected alleles, so a lift that swaps which allel
 is `A1` flips them (§5).
 
 A multi-base substitution is placed by its whole span (issue #479, ADR 0108 §3):
-its first and last bases must land on one contig and one strand, as far apart as
-they were and in the strand's direction, and it is stored at the span's leftmost
-base. On a reverse-strand block its alleles read the other way along, so hg19
-`2:1000:AC:GT` there is stored with `GT` for `AC` and `AC` for `GT`. A span the
-chain breaks or carries across a block boundary is placed nowhere, and counts as
-a lift failure. An indel is never lifted: a lift refuses any batch that holds one
-(`IndelLiftRefused`), naming it, because placing an indel by its first base
-spells it wrongly on a reverse-strand block (729 of 1,456 such Pan-UKB indels
-named a variant GRCh38 does not carry). Builds, `extract-variant-reference` and
-validate's source-fidelity lift all refuse; a `.esi` indel, which declares no
-reference, is left out as malformed before any lift. No published Store holds a
-lifted indel. ADR 0108's span lift, under format 0.4.0, will lift indels.
+the span must lie in one chain block, so every one of its bases must map, on one
+contig and one strand, each the next base along from the one before in the strand's
+direction (`span_lift.span_target`); it is stored at the span's leftmost base. A
+block boundary always breaks that run, by a source base the chain does not map or by
+two adjacent bases mapped apart, so checking every base, not the two ends, is what
+holds a span to one block. On a reverse-strand block its alleles read the other way
+along, so hg19 `2:1000:AC:GT` there is stored with `GT` for `AC` and `AC` for `GT`.
+A span the chain breaks or carries across a block boundary is placed nowhere, and
+counts as a lift failure. The engine's build lift never lifts an indel: it refuses
+any batch that holds one (`IndelLiftRefused`), naming it, because placing an indel
+by its first base spells it wrongly on a reverse-strand block (729 of 1,456 such
+Pan-UKB indels named a variant GRCh38 does not carry). Builds,
+`extract-variant-reference` and validate's source-fidelity lift all refuse; a `.esi`
+indel, which declares no reference, is left out as malformed before any lift. No
+published Store holds a lifted indel. The LD import (`ld/build/importing/lift.py`)
+does lift indels, by the same span rule: it places the REF allele's span within one
+chain block, reverse-complements both alleles on a reverse-strand block without
+re-anchoring them, and drops a row whose projected REF disagrees with GRCh38
+(`allele_mismatch`); it neither trims nor left-aligns. ADR 0108's full indel
+projection, under format 0.4.0, will lift indels in the engine.
 
 A Variant Reference containing any indel MUST start with the physical line
 `#opengwasdb-variant-reference<TAB>1` followed by a newline, where `<TAB>` is one
