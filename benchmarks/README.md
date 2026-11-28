@@ -1847,3 +1847,26 @@ REF-matching indels, 8,844 of which bcftools respells) is
 [`opengwasdb_479_left_align_verification.json`](../docs/benchmark-output/opengwasdb_479_left_align_verification.json):
 all 8,844 respelt rows and 1,156 sampled unchanged ones agree, the 10 REF
 mismatches are refused, and the two digests agree.
+
+## Indel spelling: alphabetical alleles with an I/D flag (#479)
+
+`measure_indel_flag_scheme.py` measures the owner's alternative to reference-first
+indel ALIDs (ADR 0108, "Alternative considered"): an indel spelt with its alleles
+sorted, as an SNV is, and a fifth field saying whether the reference is the shorter
+allele (`I`) or the longer (`D`). On the Stores and panel tables
+`measure_indel_normalisation.py` reads, through the same readers, it counts per
+Store the indels whose A1 would flip (their reference sorts second, so their
+statistics would be re-signed), the flag on every shape of indel and the
+equal-length substitutions that take none, a round trip from the scheme back to the
+reference-first ALID (what SPDI and VRS are computed from), and, for the converted
+Stores that sort their indels, how many flags GRCh38 alone could settle. Joins
+between every reference-first Store and every panel are counted in both spellings.
+At most 7 workers.
+
+    pixi run -e dev python benchmarks/measure_indel_flag_scheme.py \
+        --source-fasta /data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz \
+        --work /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479 \
+        --store OGS-00011=/data/opengwasdb/stores/OGS-00011/store.opengwasdb ... \
+        --observed-predecessor OGS-00009=/data/opengwasdb/stores/OGS-00009/replaced/20261023T190459Z/store.opengwasdb \
+        --panel-table ukb-eur=/data/opengwasdb/reference/ld/ukb/indel_reference.tsv.gz ... \
+        --workers 7

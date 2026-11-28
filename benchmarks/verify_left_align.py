@@ -33,7 +33,6 @@ Usage:
 
 from __future__ import annotations
 
-import argparse
 import gzip
 import hashlib
 import random
@@ -53,6 +52,7 @@ from benchmarks.measure_indel_normalisation import (
     fits,
     prepare_reference,
     read_store_indels,
+    reference_parser,
 )
 from opengwasdb.store_reader.identity import chromosome_sort_key
 from opengwasdb.variants.left_align import (
@@ -151,14 +151,13 @@ def verify(
 
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--source-fasta", type=Path, required=True)
-    parser.add_argument("--work", type=Path, required=True)
-    parser.add_argument("--store", action="append", required=True, metavar="LABEL=PATH")
+    parser = reference_parser(__doc__, "--store")
     parser.add_argument("--n", type=int, default=10_000)
     parser.add_argument("--seed", type=int, default=479)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args(argv)
+    if not args.store:
+        raise SystemExit("name at least one --store")
     header = artifact_header("benchmarks/verify_left_align.py", argv)
     started = time.monotonic()
     reference = prepare_reference(args.source_fasta, args.work)

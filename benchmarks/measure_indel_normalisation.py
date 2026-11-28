@@ -211,11 +211,14 @@ def read_store(label: str, store: Path, predecessor: Path | None) -> Source:
         },
     )
     blank_rows = 0
+    substitutions = 0
     for record in iter_variant_records(store / "variants.tsv.gz"):
         source.n_variants += 1
         blank = record.source_alid is None
         blank_rows += blank
-        if len(record.effect_allele) != len(record.other_allele):
+        if len(record.effect_allele) == len(record.other_allele):
+            substitutions += len(record.effect_allele) > 1
+        else:
             source.indels.append(
                 Indel(
                     record.chromosome,
@@ -227,6 +230,7 @@ def read_store(label: str, store: Path, predecessor: Path | None) -> Source:
                 )
             )
     source.meta["blank_source_alid_rows"] = blank_rows
+    source.meta["equal_length_substitutions"] = substitutions
     source.meta["indel_spelling"] = "sorted" if source.sorted_spelling else "reference_first"
     _classify_blank(source, blank_rows, predecessor)
     return source
@@ -819,18 +823,26 @@ def _jobs(args: argparse.Namespace) -> list[tuple[str, str, Path, Path | None]]:
     return jobs
 
 
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+def reference_parser(doc: str | None, *labelled: str) -> argparse.ArgumentParser:
+    """The #479 scripts' shared options: the source FASTA, the scratch directory, and
+    each repeatable ``LABEL=PATH`` option named."""
+    parser = argparse.ArgumentParser(description=(doc or "").splitlines()[0])
     parser.add_argument("--source-fasta", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
-    for option in (
+    for option in labelled:
+        parser.add_argument(option, action="append", default=[], metavar="LABEL=PATH")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = reference_parser(
+        __doc__,
         "--store",
         "--observed-predecessor",
         "--panel-table",
         "--lift-source",
         "--dropped-indels",
-    ):
-        parser.add_argument(option, action="append", default=[], metavar="LABEL=PATH")
+    )
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args(argv)
