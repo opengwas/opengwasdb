@@ -42,6 +42,7 @@ from opengwasdb.validation import rule as validation_rule
 from opengwasdb.validation.rule import Check, Fold, Kind, Rule, Scan, Skip, Target
 from opengwasdb.validation.rules.release import REQUIRED, current_builders_wrote, severity_owed
 from opengwasdb.variants.assembly_gaps import AssemblySequence, grch38
+from opengwasdb.variants.axis import alid_record
 from opengwasdb.variants.normalise import chromosome_sort_key
 
 #: What a fold of the Variant Table adds up block by block.
@@ -103,7 +104,7 @@ def _blocks(target: Target) -> Iterator[TableBlock]:
     start = 0
     records: list[VariantRecord] = []
     for record in target.variant_axis.written_table_records():
-        records.append(record)
+        records.append(alid_record(record))
         if start + len(records) >= limit[1]:
             yield TableBlock(start, records, previous)
             previous, start, records = records[-1], start + len(records), []

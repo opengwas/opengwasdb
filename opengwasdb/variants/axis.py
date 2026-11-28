@@ -31,14 +31,16 @@ from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.identity import normalise_chromosome
 from opengwasdb.store_reader.position_sidecar import write_position_sidecar
 from opengwasdb.store_reader.source_alid_sidecar import write_source_alid_sidecar
+from opengwasdb.store_reader.variant_axis import (
+    AnyVariantRecord,
+    VariantRecord,
+    variant_rsid_bytes_path,
+    variant_rsid_rows_path,
+)
 
 # Re-exported: opengwasdb-stores imports these three from here.
 from opengwasdb.store_reader.variant_axis import variant_alid_bytes_path as variant_alid_bytes_path
 from opengwasdb.store_reader.variant_axis import variant_alid_rows_path as variant_alid_rows_path
-from opengwasdb.store_reader.variant_axis import (
-    variant_rsid_bytes_path,
-    variant_rsid_rows_path,
-)
 from opengwasdb.store_reader.variant_axis import variant_table_path as variant_table_path
 from opengwasdb.variants.legacy_table import TabixVariantTable, variant_table_lines
 from opengwasdb.variants.normalise import CanonicalVariant, chromosome_sort_key
@@ -370,3 +372,23 @@ def _declared_format_version(store: Path) -> str:
             "pass format_version= for a bare Variant Axis directory"
         )
     return str(json.loads(manifest.read_text(encoding="utf-8"))["format_version"])
+
+
+class NotAnAlidRecord(TypeError):
+    """A 0.4.0 release's `CpraVariantRecord` reached code that reads the 0.3 series'
+    `VariantRecord` (its ALID, its `source_alid`): the release is of the wrong series."""
+
+
+def alid_record(record: AnyVariantRecord) -> VariantRecord:
+    """``record`` as the 0.3 series' `VariantRecord`, which every caller of it reads (its
+    `alid`, its `source_alid`): ogquery types a record by either series, and a 0.4.0
+    release's `CpraVariantRecord` names neither, so one is refused, never read as an ALID
+    (#517)."""
+    if not isinstance(record, VariantRecord):
+        raise NotAnAlidRecord(
+            f"variant {getattr(record, 'variant_index', '?')} is a "
+            f"{type(record).__name__}: this code reads a 0.3-series release's ALIDs, and "
+            "the release is of format 0.4.0 or later"
+        )
+    return record
+

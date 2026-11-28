@@ -136,7 +136,7 @@ from opengwasdb.store_reader.panel_axis import AnyVariantAxis
 from opengwasdb.store_reader.variant_axis import VariantRecord
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, chromosome_sort_key, write_variant_axis
-from opengwasdb.variants.axis import carried_source_alids
+from opengwasdb.variants.axis import alid_record, carried_source_alids
 
 log = logging.getLogger(__name__)
 
@@ -463,7 +463,7 @@ def _read_source_axis(src: Path, impute_analysis_ids: set[str] | None) -> _Sourc
     # variants in its own panel rows (#472): `open_store` says where.
     source = open_store(src)
     src_variant_axis = source.variant_axis(aliases=False)
-    src_variants = src_variant_axis.all()
+    src_variants = [alid_record(r) for r in src_variant_axis.all()]
     src_variant_axis.close()
     src_alid_to_idx = {v.alid: v.variant_index for v in src_variants}
 

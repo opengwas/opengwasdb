@@ -104,7 +104,7 @@ from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.stored import eaf_baseline, se_coefficients, sequence_arrays
 from opengwasdb.store_reader.variant_axis import VariantRecord
-from opengwasdb.variants.axis import carried_source_alids, write_variant_axis
+from opengwasdb.variants.axis import alid_record, carried_source_alids, write_variant_axis
 from opengwasdb.variants.normalise import CanonicalVariant, chromosome_sort_key
 from opengwasdb.variants.routing import Duplicates, collapse_duplicates
 
@@ -251,7 +251,7 @@ def _make_reader(task: _BlockTask):
         source = _open_source_sequence(task.source_path)
         src_variant_axis = open_store(task.source_path).variant_axis(aliases=False)
         try:
-            src_alids = [v.alid for v in src_variant_axis.all()]
+            src_alids = [alid_record(v).alid for v in src_variant_axis.all()]
         finally:
             src_variant_axis.close()
 
@@ -689,7 +689,7 @@ def _read_source_state(
     """Phase 1 read: the source's variant axis and Analytical Metadata (ADR
     0034), and the per-Analysis ancestry-match impute mask derived from it."""
     src_variant_axis = open_store(src).variant_axis(aliases=False)
-    src_variants = src_variant_axis.all()
+    src_variants = [alid_record(r) for r in src_variant_axis.all()]
     src_variant_axis.close()
     src_alids = [v.alid for v in src_variants]
 

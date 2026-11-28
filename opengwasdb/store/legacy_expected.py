@@ -44,6 +44,7 @@ from opengwasdb.store_reader.top_hits import (
     TopHitTiers,
 )
 from opengwasdb.store_reader.variant_axis import VariantAxis
+from opengwasdb.variants.axis import alid_record
 
 
 def _hit(plan: LegacyPlan, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
@@ -140,7 +141,7 @@ class _ExpectedAxis(VariantAxis):
         for slot, row in enumerate(vi.tolist()):
             record = records.get(int(row))
             if record is not None:
-                out[slot] = self._plan.source_alid(row, record.alid, carried[slot])
+                out[slot] = self._plan.source_alid(row, alid_record(record).alid, carried[slot])
         return out
 
     def rows_by_indices(

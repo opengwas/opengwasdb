@@ -89,7 +89,7 @@ from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.release import release_arrays
 from opengwasdb.store_reader.stored import eaf_baseline, se_coefficients, sequence_arrays
 from opengwasdb.store_reader.variant_axis import VariantRecord
-from opengwasdb.variants.axis import sorted_alids
+from opengwasdb.variants.axis import alid_record, sorted_alids
 
 log = logging.getLogger(__name__)
 
@@ -266,7 +266,7 @@ def _complete_dense_component(
     dense = open_store(dense_dir)
     dense_axis = dense.variant_axis(aliases=False)
     try:
-        dense_alids = [r.alid for r in dense_axis.all()]
+        dense_alids = [alid_record(r).alid for r in dense_axis.all()]
     finally:
         dense_axis.close()
     return _CompletedDense(
@@ -319,10 +319,13 @@ def _read_source_overflow(src: Path) -> _SourceOverflow:
 
     src_shared_axis = open_store(src).variant_axis(aliases=False)
     try:
-        vi_to_record = src_shared_axis.by_indices(
-            np.unique(variant_index).tolist(), expect_space=src_shared_axis.index_space
-        )
-        shared_all = src_shared_axis.all()
+        vi_to_record = {
+            vi: alid_record(record)
+            for vi, record in src_shared_axis.by_indices(
+                np.unique(variant_index).tolist(), expect_space=src_shared_axis.index_space
+            ).items()
+        }
+        shared_all = [alid_record(r) for r in src_shared_axis.all()]
     finally:
         src_shared_axis.close()
     # Carry the observed store's rsids into the completed one (issue #109):

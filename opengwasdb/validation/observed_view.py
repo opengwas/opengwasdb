@@ -59,6 +59,7 @@ from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.associations import Cells, DenseGridReader, State, Tally, present
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.panel_axis import AnyVariantAxis
+from opengwasdb.variants.axis import alid_record
 
 __all__ = [
     "FAILING_COUNTERS",
@@ -506,7 +507,7 @@ class _AxisRows:
                     records = axis.by_indices(
                         self.unindexed.tolist(), expect_space=axis.index_space
                     )
-                self._scanned = {row: record.alid for row, record in records.items()}
+                self._scanned = {row: alid_record(record).alid for row, record in records.items()}
         return self._scanned
 
 
