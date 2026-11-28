@@ -2304,7 +2304,8 @@ _SPLICE_DROP_OPTION = typer.Option(
     None, "--drop", help="analysis_id(s) to remove, comma-separated or repeated."
 )
 _SPLICE_ADD_OPTION = typer.Option(
-    None, "--add", help="An Increment to add (#522); refused until the add direction exists."
+    None, "--add",
+    help="An Increment to add (#522): its refusals run; its surgery is refused until built.",
 )
 _SPLICE_SOURCE_RECORD_OPTION = typer.Option(
     None,

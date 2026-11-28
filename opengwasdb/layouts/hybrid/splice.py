@@ -315,16 +315,13 @@ def plan_splice(
     nothing against SOURCE's Variant Reference, so it uses none of it, and its lineage
     entry records none (§9)."""
     del source_record  # the add's (#522): a drop's pins are its --ld-store and subsets
-    if add is not None:
-        raise SpliceError(
-            "--add is the add direction of splice, #522, which this package does not have "
-            "yet; only --drop is spliced"
-        )
     path = Path(source).resolve()
     fingerprint = release_fingerprint(path)
     root = _refuse_source(path)
     table = _analyses_in_order(root)
     ids = tuple(row["analysis_id"] for row in table.rows)
+    if add is not None:
+        _refuse_add(ids, Path(add).resolve(), tuple(drop))
     dropped = _refuse_drop(ids, drop)
     keep = ~np.isin(np.array(ids, dtype=object), np.array(dropped, dtype=object))
     _refuse_fallback_change(table.rows, keep)
@@ -533,6 +530,51 @@ def _refuse_source(path: Path) -> OpenGWASDBStore:
     return root
 
 
+def _refuse_add(ids: Sequence[str], increment: Path, drop: tuple[str, ...]) -> None:
+    """The add's refusals that need no decision still open (§3, §11), then the add itself:
+    its surgery is not built (#522's report names the two owner decisions it waits on)."""
+    added = _analyses_in_order(_refuse_increment(increment))
+    added_ids = [row["analysis_id"] for row in added.rows]
+    _refuse_unheld(ids, drop, adding=True)
+    clashing = [aid for aid in added_ids if aid in set(ids) and aid not in drop]
+    if clashing:
+        raise SpliceError(
+            f"the source already holds {', '.join(map(repr, clashing))}: an added Analysis "
+            "whose analysis_id it holds is a replace, which --drop must name too (ADR 0109 §1)"
+        )
+    raise SpliceError(
+        "the add surgery is not built: its proof's eaf tolerance (ADR 0109 §5, D2) and the "
+        "pins for the build rules that moved since SOURCE was built await the owner (#522)"
+    )
+
+
+def _refuse_increment(path: Path) -> OpenGWASDBStore:
+    """The Increment, opened, after the version gate and the refusals any SOURCE meets:
+    a Reference-Completed Hybrid at `SPLICE_FORMAT_VERSION` (§1, §11), whose completion
+    records the panel it read (Consequences)."""
+    for name in ("manifest.json", "dense/manifest.json"):
+        manifest = path / name
+        version = _manifest(manifest).get("format_version") if manifest.is_file() else None
+        if version is not None and version != SPLICE_FORMAT_VERSION:
+            raise SpliceError(
+                f"{manifest}: the Increment is format_version {version}, and SOURCE is "
+                f"{SPLICE_FORMAT_VERSION}: a release never takes an Increment of another "
+                "format, whose statistics may be signed for other alleles, a silent sign "
+                "error (ADR 0109 §11, #517)"
+            )
+    root = _refuse_source(path)
+    for component in (root, root.dense_component()):
+        completion = component.manifest.provenance.get("completion", {})
+        if not completion.get("ld_panel_digest"):
+            raise SpliceError(
+                f"{component.path / 'manifest.json'}: the Increment's completion records no "
+                "ld_panel_digest, so the panel it read cannot be pinned to SOURCE's; neither "
+                "ld_panel_id nor matching ALIDs or panel EAF stand in for it (ADR 0109 §3, "
+                "Consequences)"
+            )
+    return root
+
+
 def _analyses_in_order(root: OpenGWASDBStore) -> AnalysesTable:
     """The root's `analyses.tsv`, its rows in `analysis_index` order, which must be 0..n-1."""
     table = read_analyses(root.analyses_path)
@@ -559,7 +601,9 @@ def _refuse_drop(ids: Sequence[str], drop: Sequence[str]) -> tuple[str, ...]:
     return dropped
 
 
-def _refuse_unheld(ids: Sequence[str], dropped: tuple[str, ...]) -> None:
+def _refuse_unheld(ids: Sequence[str], dropped: tuple[str, ...], *, adding: bool = False) -> None:
+    """A `--drop` id SOURCE does not hold is refused; so is dropping every Analysis, unless
+    the splice adds (`adding`), where what is left is checked with the Increment."""
     held = set(ids)
     unknown = [aid for aid in dropped if aid not in held]
     if unknown:
@@ -567,7 +611,7 @@ def _refuse_unheld(ids: Sequence[str], dropped: tuple[str, ...]) -> None:
             f"the source does not hold {', '.join(map(repr, unknown))}; a --drop id must be "
             "one of its analysis_ids"
         )
-    if len(dropped) == len(ids):
+    if len(dropped) == len(ids) and not adding:
         raise SpliceError(
             f"dropping all {len(ids)} Analyses would leave no Analysis; a release holds at "
             "least one"

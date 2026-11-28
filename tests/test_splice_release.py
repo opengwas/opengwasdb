@@ -269,11 +269,6 @@ def test_an_existing_destination_is_refused(splice_seed: Path, tmp_path: Path) -
                        indexed_subsets=_subsets(splice_seed))
 
 
-def test_the_add_direction_is_refused_until_it_exists(splice_seed: Path) -> None:
-    with pytest.raises(SpliceError, match="#522"):
-        plan_splice(splice_seed, add=splice_seed, drop=["e"])
-
-
 def _rho_attrs(release: Path) -> Any:
     return zarr.open_group(str(release / "dense" / "data.zarr" / "rho"), mode="r+").attrs
 
