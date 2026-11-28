@@ -1,43 +1,29 @@
-"""An indel's VCF normal form against the release assembly (issue #479, ADR 0108 §1, §5).
+"""A variant's VCF normal form against the release assembly (issue #479, ADR 0108 §2).
 
-`normalise_indel` trims an indel's shared bases and shifts it left while the base
-before it equals its moved sequence's last base, keeping VCF's padding base: what
+`trim_alleles` drops the bases two alleles share at their end, then at their start:
+VCF's parsimony, which makes the substitution `CC`/`TC` the SNV `C`/`T` and needs no
+sequence. `normalise_indel` trims an indel's shared bases and shifts it left while the
+base before it equals its moved sequence's last base, keeping VCF's padding base: what
 `bcftools norm -f` does, by the published algorithm (Tan, Abecasis and Kang 2015,
 "Unified representation of genetic variants"). An unanchored delins, whose alleles
 share no first base once trimmed, is trimmed and not shifted. At a contig's first
 base nothing lies to the left, so the first base stays the anchor.
 
-The sequence comes through `ReferenceSequence`; `FastaSequence` reads an indexed
-FASTA lazily. A sequence's identity is `digest()`, defined once in
-`FastaSequence.digest` and in ADR 0108 §7 in the same words.
-
-Nothing here is called from an ALID call site yet: that is slice 5 of ADR 0108's
-sketch, after #300.
+This module is pure: the sequence comes through `ReferenceSequence`, which
+`opengwasdb.variants.fasta_sequence.FastaSequence` implements over an indexed FASTA.
+It moves to ogquery, CPRA formation's one owner, in #517's first slice (ADR 0108 §7),
+and nothing here is called from an ALID call site before then.
 """
 
 from __future__ import annotations
 
-import hashlib
-from pathlib import Path
 from typing import Protocol
 
-import pysam
-
-from opengwasdb.store_reader.identity import (
-    VALID_BASES,
-    InvalidAllele,
-    VariantNormalisationError,
-    chromosome_sort_key,
-    is_primary_contig,
-    normalise_chromosome,
-)
+from opengwasdb.store_reader.identity import VALID_BASES, InvalidAllele
 
 #: How many bases a left shift reads at a time: one fetch covers every repeat the
 #: #479 measurement met (none moved an indel further than 1,999 bases), in a few reads.
 _LEFT_WINDOW = 256
-
-#: How many bases `FastaSequence.digest` reads at a time.
-_DIGEST_CHUNK = 1 << 24
 
 
 class NotAnIndel(ValueError):
@@ -47,7 +33,7 @@ class NotAnIndel(ValueError):
 class ReferenceAlleleMismatch(ValueError):
     """An indel's declared reference is not what the sequence carries at its position.
 
-    ADR 0108 §2: such an indel is dropped and counted (`indel_reference_mismatch`),
+    ADR 0108 §3: such an indel is dropped and counted (`indel_reference_mismatch`),
     never kept unnormalised and never respelt to fit."""
 
 
@@ -63,10 +49,6 @@ class UnreadableReferenceBase(ValueError):
     """A shift reached a base that is not A, C, G or T (an `N`), which no ALID can spell."""
 
 
-class UnindexedFasta(FileNotFoundError):
-    """A FASTA without its `.fai` index, which this module never writes beside it."""
-
-
 class ReferenceSequence(Protocol):
     """The release assembly's sequence, as `normalise_indel` reads it."""
 
@@ -79,8 +61,25 @@ class ReferenceSequence(Protocol):
         ...
 
     def digest(self) -> str:
-        """The sequence's identity (`FastaSequence.digest`)."""
+        """The sequence's identity, as `FastaSequence.digest` defines it (ADR 0108 §9)."""
         ...
+
+
+def trim_alleles(pos: int, ref: str, alt: str, *, keep: int = 1) -> tuple[int, str, str]:
+    """``(pos, ref, alt)`` without the bases the alleles share at their end, then at their
+    start, each allele keeping at least ``keep`` bases.
+
+    With ``keep=1``, VCF's parsimony: `1:100:CC:TC` is the SNV `1:100:C:T` and
+    `1:100:GCA:GTA` is `1:101:C:T`; an anchored indel keeps its padding base. With
+    ``keep=0`` the alleles are stripped to the bases that differ, an indel's shorter
+    allele to nothing, and ``pos`` is the first of them. No sequence is read, so an indel
+    is trimmed but not shifted: that is `normalise_indel`.
+    """
+    while len(ref) > keep and len(alt) > keep and ref[-1] == alt[-1]:
+        ref, alt = ref[:-1], alt[:-1]
+    while len(ref) > keep and len(alt) > keep and ref[0] == alt[0]:
+        ref, alt, pos = ref[1:], alt[1:], pos + 1
+    return pos, ref, alt
 
 
 def normalise_indel(
@@ -102,10 +101,10 @@ def normalise_indel(
     if carried != ref:
         raise ReferenceAlleleMismatch(
             f"{chrom}:{pos}:{ref}:{alt}: the reference sequence carries {carried!r} there, "
-            f"not the declared reference {ref!r} (ADR 0108 §2)"
+            f"not the declared reference {ref!r} (ADR 0108 §3)"
         )
     pos, ref, alt = _shift_left(_LeftBases(sequence, chrom), pos, ref, alt)
-    return _trim_leading(pos, ref, alt)
+    return trim_alleles(pos, ref, alt)
 
 
 def _require_indel(ref: str, alt: str) -> None:
@@ -124,12 +123,6 @@ def _shift_left(left: _LeftBases, pos: int, ref: str, alt: str) -> tuple[int, st
             pos -= 1
             base = left.base(pos)
             ref, alt = base + ref, base + alt
-    return pos, ref, alt
-
-
-def _trim_leading(pos: int, ref: str, alt: str) -> tuple[int, str, str]:
-    while len(ref) > 1 and len(alt) > 1 and ref[0] == alt[0]:
-        ref, alt, pos = ref[1:], alt[1:], pos + 1
     return pos, ref, alt
 
 
@@ -153,90 +146,3 @@ class _LeftBases:
                 f"{self._chrom}:{pos}: a left shift reached {base!r}, which no ALID can spell"
             )
         return base
-
-
-class FastaSequence:
-    """An indexed FASTA (plain, or bgzipped with its `.gzi`), read lazily through pysam.
-
-    Only primary-assembly contigs are held (`is_primary_contig`), under the ALID's
-    chromosome labels: `chr1` and `1` are both contig `1`, `chrM` is `MT`. Two FASTA
-    records naming one label are refused. The `.fai` index must already exist: pysam
-    would otherwise write one beside the FASTA, and a release's FASTA is read-only.
-    A pysam handle does not survive a fork; open one per worker.
-    """
-
-    def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
-        if not Path(f"{self.path}.fai").is_file():
-            raise UnindexedFasta(
-                f"{self.path}: no {self.path.name}.fai beside it; index the FASTA first "
-                "(`samtools faidx`, or `pysam.faidx`)"
-            )
-        self._fasta = pysam.FastaFile(str(self.path))
-        self._names: dict[str, str] = {}
-        for name in self._fasta.references:
-            if not is_primary_contig(name):
-                continue
-            label = normalise_chromosome(name)
-            if label in self._names:
-                raise ValueError(
-                    f"{self.path}: records {self._names[label]!r} and {name!r} are both "
-                    f"contig {label}"
-                )
-            self._names[label] = name
-        self._digest: str | None = None
-
-    def close(self) -> None:
-        """Close the FASTA; `contextlib.closing` makes a handle a context manager."""
-        self._fasta.close()
-
-    @property
-    def contigs(self) -> tuple[str, ...]:
-        """The primary contigs held, by label, in the variant order."""
-        return tuple(sorted(self._names, key=chromosome_sort_key))
-
-    def length(self, chrom: str) -> int:
-        return int(self._fasta.get_reference_length(self._name(chrom)))
-
-    def fetch(self, chrom: str, start: int, end: int) -> str:
-        name = self._name(chrom)
-        length = int(self._fasta.get_reference_length(name))
-        if not 0 <= start <= end <= length:
-            raise PositionOutsideContig(
-                f"{chrom}:{start + 1}-{end}: outside contig {chrom}, which is {length} bases "
-                f"in {self.path}"
-            )
-        return str(self._fasta.fetch(name, start, end)).upper()
-
-    def digest(self) -> str:
-        """The SHA-256, in lower-case hex, of one ASCII line per primary contig the
-        FASTA holds, in the variant order (1-22, X, Y, MT): the contig's ALID
-        chromosome label (spec §4), a tab, its length in bases, a tab, the lower-case
-        hex SHA-256 of its upper-cased sequence, and a newline. Line wrapping,
-        compression, case, contig naming (`chr1` or `1`) and contigs off the primary
-        assembly do not enter it.
-
-        Read once per handle, then cached: about 3 GB for GRCh38."""
-        if self._digest is None:
-            lines = hashlib.sha256()
-            for label in self.contigs:
-                length = self.length(label)
-                contig = hashlib.sha256()
-                for start in range(0, length, _DIGEST_CHUNK):
-                    contig.update(
-                        self.fetch(label, start, min(start + _DIGEST_CHUNK, length)).encode("ascii")
-                    )
-                lines.update(f"{label}\t{length}\t{contig.hexdigest()}\n".encode("ascii"))
-            self._digest = lines.hexdigest()
-        return self._digest
-
-    def _name(self, chrom: str) -> str:
-        try:
-            name = self._names.get(normalise_chromosome(chrom))
-        except VariantNormalisationError:
-            name = None
-        if name is None:
-            raise ContigNotHeld(
-                f"{self.path} holds no primary contig {chrom!r}; it holds {', '.join(self.contigs)}"
-            )
-        return name

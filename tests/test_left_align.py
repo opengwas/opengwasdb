@@ -1,4 +1,4 @@
-"""An indel's VCF normal form against a reference sequence (issue #479, ADR 0108 §1, §5).
+"""A variant's VCF normal form against a reference sequence (issue #479, ADR 0108 §2, §9).
 
 Every expectation below is written by hand from the fixture sequence, and was
 checked once against `bcftools norm -f -c e` (1.24) on the same FASTA; the
@@ -7,19 +7,21 @@ equivalence on real indels is `benchmarks/verify_left_align.py`'s, not this suit
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pysam
 import pytest
 
+from opengwasdb.variants.fasta_sequence import FastaSequence, UnindexedFasta
 from opengwasdb.variants.left_align import (
     ContigNotHeld,
-    FastaSequence,
     NotAnIndel,
     PositionOutsideContig,
     ReferenceAlleleMismatch,
-    UnindexedFasta,
     normalise_indel,
+    trim_alleles,
 )
 
 #: Contig 1, by 1-based position:
@@ -120,7 +122,7 @@ def _words(text: str) -> str:
 
 
 def test_the_digest_is_defined_in_the_adr_in_the_docstrings_words() -> None:
-    """ADR 0108 §7 and `FastaSequence.digest` state the definition in the same words."""
+    """ADR 0108 §9 and `FastaSequence.digest` state the definition in the same words."""
     adr = next(Path("docs/adr").glob("0108-*.md")).read_text(encoding="utf-8")
     definition = _words((FastaSequence.digest.__doc__ or "").split("\n\n")[0])
     assert definition.startswith("The SHA-256, in lower-case hex, of one ASCII line")
@@ -140,3 +142,39 @@ def test_the_digest_is_of_the_sequence_not_the_file(tmp_path: Path) -> None:
     assert FastaSequence(ucsc).digest() == expected
     assert FastaSequence(renamed).digest() == expected
     assert FastaSequence(changed).digest() != expected
+
+
+@pytest.mark.parametrize(
+    ("given", "keep", "expected"),
+    [
+        # #517's substitution normal form (ruled 28 Nov): trailing, then leading.
+        ((100, "CC", "TC"), 1, (100, "C", "T")),
+        ((100, "GCA", "GTA"), 1, (101, "C", "T")),
+        ((100, "AC", "GT"), 1, (100, "AC", "GT")),  # no shared base: a substitution stays
+        ((100, "A", "G"), 1, (100, "A", "G")),
+        # An anchored indel keeps its padding base, and is not shifted (no sequence).
+        ((100, "CA", "C"), 1, (100, "CA", "C")),
+        ((100, "CAG", "CG"), 1, (100, "CA", "C")),
+        # keep=0: stripped to the bases that differ, an indel's shorter allele to nothing.
+        ((100, "CA", "C"), 0, (101, "A", "")),
+        ((100, "AT", "T"), 0, (100, "A", "")),
+        ((100, "CC", "TC"), 0, (100, "C", "T")),
+    ],
+)
+def test_alleles_are_trimmed_trailing_bases_first(
+    given: tuple[int, str, str], keep: int, expected: tuple[int, str, str]
+) -> None:
+    assert trim_alleles(*given, keep=keep) == expected
+
+
+def test_the_normal_form_loads_no_htslib() -> None:
+    """The pure module moves to ogquery, which has no pysam (ADR 0108 §7): importing it
+    must not import pysam, which only `fasta_sequence` opens, on use."""
+    code = (
+        "import sys, opengwasdb.variants.left_align, opengwasdb.variants.fasta_sequence; "
+        "print('pysam' in sys.modules)"
+    )
+    shown = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    assert shown.stdout.strip() == "False", shown.stderr

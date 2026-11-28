@@ -85,7 +85,7 @@ EXEMPT_MODULES = {
     ),
     "opengwasdb/index/sqlite.py": "writes index.sqlite's schema and metadata",
     "opengwasdb/completion/ld_panel.py": "reads an LD panel, not a Store Release",
-    "opengwasdb/variants/left_align.py": (
+    "opengwasdb/variants/fasta_sequence.py": (
         "reads the release assembly's FASTA through pysam, not a Store Release (#479)"
     ),
     "opengwasdb/ld/": "LD Stores and genotype stores, not Store Releases",

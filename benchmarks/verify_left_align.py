@@ -55,11 +55,8 @@ from benchmarks.measure_indel_normalisation import (
     reference_parser,
 )
 from opengwasdb.store_reader.identity import chromosome_sort_key
-from opengwasdb.variants.left_align import (
-    FastaSequence,
-    ReferenceAlleleMismatch,
-    normalise_indel,
-)
+from opengwasdb.variants.fasta_sequence import FastaSequence
+from opengwasdb.variants.left_align import ReferenceAlleleMismatch, normalise_indel
 
 DEFAULT_OUTPUT = Path("docs/benchmark-output/opengwasdb_479_left_align_verification.json")
 EXAMPLES = 8

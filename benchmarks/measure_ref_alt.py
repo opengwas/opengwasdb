@@ -63,8 +63,8 @@ from benchmarks._artifact import artifact_header, labelled_stores, write_artifac
 from benchmarks.measure_indel_normalisation import pooled_store_args, prepare_reference
 from opengwasdb.ld.build.record import sha256
 from opengwasdb.store_reader.analyses import read_analyses
+from opengwasdb.variants.fasta_sequence import FastaSequence
 from opengwasdb.variants.left_align import (
-    FastaSequence,
     ReferenceAlleleMismatch,
     UnreadableReferenceBase,
     normalise_indel,
