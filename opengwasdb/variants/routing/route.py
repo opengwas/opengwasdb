@@ -29,6 +29,7 @@ from opengwasdb.store_reader.identity import (
 )
 from opengwasdb.variants.axis import sorted_alids
 from opengwasdb.variants.reference import VariantReference
+from opengwasdb.variants.routing.cpra import CpraSettlement, settle_placement
 from opengwasdb.variants.routing.keys import (
     SourceKey,
     contig_label,
@@ -236,6 +237,7 @@ def route_variants(
     union: UnionOptions | None = None,
     readers: ReaderFactory = open_source,
     label: str | None = None,
+    cpra: CpraSettlement | None = None,
 ) -> VariantRouting:
     """Route every source coordinate to the Variant Index, and name what it reaches.
 
@@ -244,6 +246,12 @@ def route_variants(
     ``readers`` opens a source; a test passes a fake. ``label`` is what a
     harvest's refusals and warnings call the build: by default a two-pass
     build under `LiftedUnion` and a single-pass one under `FromReference`.
+
+    ``cpra``, given, routes to CPRAs (format 0.4.0, #517): every placed site is settled
+    once against its genome (`settle_placement`), each routed key carries the flip
+    that signs its rows for ALT, and a site that forms no CPRA is dropped and counted
+    under its reason, as a lift's drops are. It routes by the sources' own union only:
+    a Variant Reference of version 2 is not read yet, so `FromReference` refuses it.
 
     Raises `LiftoverFailureError` when more of the hg19 group fails the lift
     than the threshold allows, and ``ValueError`` when one routing key spells
@@ -254,6 +262,7 @@ def route_variants(
     union_pass = _UnionPass(
         sources, n_workers, union if union is not None else UnionOptions(), Pass1Stats(), readers
     )
+    _refuse_reference_under_cpra(authority, cpra)
     if isinstance(authority, FromReference) and not _needs_lift_or_refuses(
         authority.reference, sources
     ):
@@ -261,7 +270,19 @@ def route_variants(
             union_pass, authority, on_rsid_conflict, label or HARVEST_LABEL
         )
     default = HARVEST_LABEL if isinstance(authority, FromReference) else UNION_LABEL
-    return _route_by_union(union_pass, authority, on_rsid_conflict, label or default)
+    return _route_by_union(union_pass, authority, on_rsid_conflict, label or default, cpra)
+
+
+def _refuse_reference_under_cpra(
+    authority: LiftedUnion | FromReference, cpra: CpraSettlement | None
+) -> None:
+    """A CPRA routing is the sources' own union: a Variant Reference's keys are 0.3 ALIDs,
+    and a version-2 reference (spec §4.0) is not read yet (#517)."""
+    if cpra is not None and isinstance(authority, FromReference):
+        raise ValueError(
+            "a CPRA build routes by its sources' own union: a Variant Reference's keys are "
+            "0.3 ALIDs, and a version-2 reference is not read yet (#517)"
+        )
 
 
 def _needs_lift_or_refuses(reference: VariantReference, sources: Sequence[SourceSpec]) -> bool:
@@ -290,9 +311,11 @@ def _route_by_union(
     authority: LiftedUnion | FromReference,
     policy: RsidConflictPolicy,
     label: str,
+    cpra: CpraSettlement | None = None,
 ) -> VariantRouting:
     """Every site lifted and placed, each named by its first rsid. A collision's
-    sources name nothing: they reach no ALID (#325).
+    sources name nothing: they reach no ALID (#325). With ``cpra``, each placed site is
+    settled to its CPRA (`_settled`) before anything is named.
 
     The sources' own union is the axis, or, under a `FromReference` whose reference
     names no source keys, the reference is (issue #260): it decides which ALIDs
@@ -300,6 +323,8 @@ def _route_by_union(
     variant is to a two-pass build. A reference that names rsids names those
     variants, and the sources name the rest (issue #258)."""
     placed, rsid_by_site, supplied = _place_union_pass(union_pass, authority)
+    if cpra is not None:
+        placed = _settled(placed, cpra)
     reference = authority.reference if isinstance(authority, FromReference) else None
     names = union_names(
         rsid_by_site.without(placed.dropped, collided_sites(placed.collisions)),
@@ -333,6 +358,25 @@ def _place_union_pass(
         failure_threshold=authority.failure_threshold,
     )
     return placed, rsid_by_site, supplied
+
+
+def _settled(placed: UnionPlacement, cpra: CpraSettlement) -> UnionPlacement:
+    """``placed`` routed to CPRAs: its lookup settled, its flips composed for ALT, and the
+    routing key of each site that forms no CPRA added to its drops with the reason."""
+    settled = settle_placement(
+        placed.lookup, placed.reoriented, lifted=placed.lifted, settlement=cpra
+    )
+    log.info(
+        "CPRA routing: %d placed sites -> %d CPRAs; %d sites form none; %d flipped for ALT",
+        len(placed.lookup), len(set(settled.lookup.values())), len(settled.unformed),
+        len(settled.reoriented),
+    )
+    return placed._replace(
+        lookup=settled.lookup,
+        reoriented=set(settled.reoriented),
+        away={**placed.away, **settled.unformed},
+        lifted=placed.lifted & settled.lookup.keys(),
+    )
 
 
 def _unrouted_collisions(

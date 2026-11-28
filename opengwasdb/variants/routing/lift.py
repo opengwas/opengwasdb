@@ -81,8 +81,10 @@ class LiftedAwayReason(StrEnum):
 
 
 #: The sites a lift placed where no Store row can be, by the key a build finds their
-#: rows by (a Routing Key, or the Hybrid fold's raw key), each with its reason.
-LiftedAway = Mapping[str, LiftedAwayReason]
+#: rows by (a Routing Key, or the Hybrid fold's raw key), each with its reason: a
+#: `LiftedAwayReason`, or, on a CPRA build, the `admission/17` reason of a site that
+#: forms no CPRA (#517). Each value is an Admission reason's string.
+LiftedAway = Mapping[str, str]
 #: The one empty `LiftedAway`: the default of every signature that takes one.
 NO_LIFTED_AWAY: LiftedAway = MappingProxyType({})
 
@@ -167,13 +169,15 @@ class UnionPlacement(NamedTuple):
     """`place_union`'s result: the union's site lookup, the keys the lift
     re-oriented (#284), the routing keys both assemblies declared (#255), the
     routing keys of the sites the lift placed where no Store row can be, each with
-    its Admission reason (#376, #410), and the lift collisions it dropped (#325)."""
+    its Admission reason (#376, #410), the lift collisions it dropped (#325), and the
+    sites of ``lookup`` a lift placed (#517: their declared REF is checked as lifted)."""
 
     lookup: SourceLookup
     reoriented: ReorientedKeys
     dropped: set[str]
-    away: dict[str, LiftedAwayReason]
+    away: Mapping[str, str]
     collisions: LiftCollisions
+    lifted: frozenset[SourceKey] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -600,4 +604,5 @@ def place_union(
     return UnionPlacement(
         source_lookup, swapped, dropped_keys,
         {routing_key(site): reason for site, reason in away.items()}, lifted.collisions,
+        frozenset(site for site in lifted_lookup if site in source_lookup),
     )

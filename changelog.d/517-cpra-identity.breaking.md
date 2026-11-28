@@ -20,3 +20,11 @@
   `lift_reference_mismatch` and `contig_not_primary`, the rows of a site that forms
   no CPRA. `opengwasdb.variants.cpra` names each site's reason through ogquery's
   `to_cpra`.
+- **Variant Routing routes to CPRAs, signed for ALT, when given the byte genome (issue
+  #517, spec §4.0, §5).** `route_variants(..., cpra=CpraSettlement(genome,
+  declares_reference))` settles every placed site once, after the lift and its
+  collision rule, and each routing entry carries the flip that signs the site's rows
+  for ALT: the reader's own (for the 0.3 A1) composed with the site's
+  (`readers.orientation.routed_swap`), a reverse-strand lift's alleles read on
+  GRCh38's strand. A site that forms no CPRA is dropped and counted under its
+  `admission/17` reason, as a lift's drops are. No builder passes it yet.
