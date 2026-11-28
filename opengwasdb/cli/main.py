@@ -2177,13 +2177,16 @@ def derive_dbsnp_rsids_command(
     Each dbSNP row on GRCh38's 25 primary contigs is given its CPRA by ogquery's `to_cpra`
     against BYTE_GENOME, one row per ALT; a CPRA dbSNP gives two current rsids is withheld
     and listed, and a row that forms no CPRA, or one dbSNP spelt otherwise, is counted and
-    listed (ADR 0109). The table's provenance names the dbSNP files' checksums and the
-    byte genome's sequence digest. An existing OUTPUT is never overwritten.
+    listed (ADR 0110). The table's provenance names the dbSNP files' checksums (the VCF's
+    index among them), the byte genome's sequence digest, the records dropped on each
+    contig that is not primary, each output file's SHA-256 and the commit that derived it.
+    An existing OUTPUT is never overwritten.
     """
     import shlex
 
     from ogquery.genome import ByteGenomeError
 
+    from opengwasdb.store.convert import installed_commit
     from opengwasdb.variants.dbsnp import DbsnpError, derive_dbsnp_rsids
 
     arguments = [str(vcf), str(merged_json), str(output), "--byte-genome", str(byte_genome)]
@@ -2193,7 +2196,7 @@ def derive_dbsnp_rsids_command(
     try:
         derived = derive_dbsnp_rsids(
             vcf, merged_json, byte_genome, output, command=command, version=__version__,
-            workers=workers,
+            commit=installed_commit(), workers=workers,
         )
     except (FileExistsError, DbsnpError, ByteGenomeError) as exc:
         typer.echo(str(exc), err=True)

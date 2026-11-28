@@ -1,7 +1,7 @@
 """dbSNP's rsids, joined on the CPRA: the owner of the rsid a 0.4.0 Store gives a variant (#524).
 
 A 0.4.0 Store names each variant by the rsid dbSNP gives its CPRA, never by a source's
-own name (ADR 0109). This module derives, once per dbSNP release, the build input every
+own name (ADR 0110). This module derives, once per dbSNP release, the build input every
 build joins on, and reads it back:
 
 - **the CPRA → rsid table**, one row per dbSNP (site, ALT) on the 25 primary contigs,
@@ -28,10 +28,16 @@ position, REF, ALT bytewise):
   (site, alleles), and ``other_rsid.npy``;
 - ``merged_rsid.npy`` (strictly rising) and ``merged_current_rsid.npy``;
 - ``disputes.tsv.gz``, ``not_formed.tsv.gz`` and ``respelt.tsv.gz``, every row listed;
-- ``provenance.json``: the dbSNP files' checksums, the byte genome's sequence digest,
-  every count, and the derivation's command, version and wall time.
+- ``provenance.json``: the dbSNP files' checksums (the VCF, its index and the merged
+  history), the byte genome's sequence digest, every count (the records dropped on each
+  contig that is not primary among them), each output file's SHA-256, and the
+  derivation's command, version, commit and wall time.
 
-rsids are stored as uint32 (`RSID_DTYPE`, ADR 0109's width); a larger rs number is
+Every array is one-dimensional, of the dtype `TABLE_DTYPES` names; `DbsnpRsids` refuses a
+table that is not, or whose keys are not in the order its binary search assumes. Each
+packed key field is refused, never masked, when a value does not fit it.
+
+rsids are stored as uint32 (`RSID_DTYPE`, ADR 0110's width); a larger rs number is
 refused (`RsidTooWide`), never truncated.
 """
 
@@ -40,10 +46,12 @@ from __future__ import annotations
 import bz2
 import gzip
 import hashlib
+import io
 import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from array import array
 from collections import Counter, defaultdict
@@ -91,7 +99,7 @@ PRIMARY_ACCESSIONS: Final[dict[str, str]] = {
     "NC_012920.1": "MT",
 }
 
-#: The width of every stored rsid (ADR 0109): dbSNP 157's largest is 2,552,305,714.
+#: The width of every stored rsid (ADR 0110): dbSNP 157's largest is 2,552,305,714.
 RSID_DTYPE: Final = np.dtype("<u4")
 RSID_MAX: Final[int] = int(np.iinfo(RSID_DTYPE).max)
 
@@ -109,9 +117,6 @@ QUERY_FORMAT: Final = "%POS\\t%ID\\t%REF\\t%ALT\\t%INFO/dbSNPBuildID\\n"
 #: How many examples of each count `provenance.json` names.
 EXAMPLES: Final = 20
 
-#: How many links a merge chain may follow before it is refused as a cycle.
-MAX_MERGE_HOPS: Final = 64
-
 SNV_KEY = "snv_key.npy"
 SNV_RSID = "snv_rsid.npy"
 OTHER_SITE = "other_site.npy"
@@ -125,6 +130,18 @@ NOT_FORMED = "not_formed.tsv.gz"
 RESPELT = "respelt.tsv.gz"
 PROVENANCE = "provenance.json"
 
+#: Each array file's dtype; `DbsnpRsids` refuses any other.
+TABLE_DTYPES: Final[dict[str, np.dtype[Any]]] = {
+    SNV_KEY: np.dtype("<u8"),
+    SNV_RSID: RSID_DTYPE,
+    OTHER_SITE: np.dtype("<u8"),
+    OTHER_ALLELES_UTF8: np.dtype("u1"),
+    OTHER_ALLELES_OFFSETS: np.dtype("<u8"),
+    OTHER_RSID: RSID_DTYPE,
+    MERGED_RSID: RSID_DTYPE,
+    MERGED_CURRENT_RSID: RSID_DTYPE,
+}
+
 
 class DbsnpError(ValueError):
     """dbSNP's files, or the table derived from them, are not what this module reads."""
@@ -135,7 +152,7 @@ class MalformedDbsnpRecord(DbsnpError):
 
 
 class RsidTooWide(DbsnpError):
-    """An rs number past `RSID_MAX`: the width ADR 0109 chose no longer holds it."""
+    """An rs number past `RSID_MAX`: the width ADR 0110 chose no longer holds it."""
 
 
 class UnreadableDbsnpRsids(DbsnpError):
@@ -144,12 +161,35 @@ class UnreadableDbsnpRsids(DbsnpError):
 
 # --- keys ----------------------------------------------------------------------------
 
+#: Each packed field's width in bits. A value that does not fit its field is refused,
+#: never masked: a position of 2**32 + 4 would otherwise pack as position 4.
+POSITION_BITS: Final = 32
+SNV_CODE_BITS: Final = 64 - 36
+BASE_BITS: Final = 2
+
+#: The contig code of each CPRA label: only GRCh38's 25 primary contigs form a CPRA.
+CODE_OF_LABEL: Final[dict[str, int]] = {
+    label: chromosome_rank(label) for label in PRIMARY_ACCESSIONS.values()
+}
+LABEL_OF_CODE: Final[dict[int, str]] = {code: label for label, code in CODE_OF_LABEL.items()}
+
+
+def _fitted(values: npt.ArrayLike, bits: int, field_name: str) -> npt.NDArray[np.uint64]:
+    """``values`` as uint64, refused (`DbsnpError`) unless each fits ``bits`` bits."""
+    signed = np.asarray(values, dtype=np.int64)
+    if signed.size and (int(signed.min()) < 0 or int(signed.max()) >= 1 << bits):
+        raise DbsnpError(f"a {field_name} outside 0..2**{bits} - 1 does not fit its key field")
+    return signed.astype(np.uint64)
+
 
 def snv_keys(
     code: npt.ArrayLike, pos: npt.ArrayLike, ref: npt.ArrayLike, alt: npt.ArrayLike
 ) -> npt.NDArray[np.uint64]:
-    """The SNV key of each (contig code, position, REF code, ALT code)."""
-    c, p, r, a = (np.asarray(v, dtype=np.uint64) for v in (code, pos, ref, alt))
+    """The SNV key of each (contig code, position, REF code, ALT code); a value that does
+    not fit its field is refused."""
+    c = _fitted(code, SNV_CODE_BITS, "contig code")
+    p = _fitted(pos, POSITION_BITS, "position")
+    r, a = (_fitted(v, BASE_BITS, "base code") for v in (ref, alt))
     keys: npt.NDArray[np.uint64] = (
         (c << np.uint64(36)) | (p << np.uint64(4)) | (r << np.uint64(2)) | a
     )
@@ -157,31 +197,50 @@ def snv_keys(
 
 
 def site_keys(code: npt.ArrayLike, pos: npt.ArrayLike) -> npt.NDArray[np.uint64]:
-    """The site key of each (contig code, position)."""
-    c, p = (np.asarray(a, dtype=np.uint64) for a in (code, pos))
-    return (c << np.uint64(32)) | p
+    """The site key of each (contig code, position); a value that does not fit its field
+    is refused."""
+    c = _fitted(code, 64 - POSITION_BITS, "contig code")
+    p = _fitted(pos, POSITION_BITS, "position")
+    return (c << np.uint64(POSITION_BITS)) | p
+
+
+def alleles_key(ref: str, alt: str) -> bytes:
+    """The ``REF:ALT`` bytes a CPRA that is not an SNV is keyed by at its site: the one
+    encoder the derivation writes and the lookup searches with. ``:`` sorts before every
+    base, so these bytes sort as (REF, ALT) does."""
+    return f"{ref}:{alt}".encode("ascii")
 
 
 def split_cpra(cpra: str) -> tuple[int, int, str, str]:
-    """``(contig code, position, REF, ALT)`` of a CPRA; `DbsnpError` if it is not one."""
+    """``(contig code, position, REF, ALT)`` of a CPRA; `DbsnpError` if it is not one: a
+    contig off the 25 primary labels, a position that is not a decimal of at least 1
+    without a leading zero, or one past the key's field, or an allele not A/C/G/T."""
     fields = cpra.split(":")
-    if len(fields) != 4 or not fields[1].isdigit():
+    if len(fields) != 4:
         raise DbsnpError(f"{cpra!r} is not a CPRA, chrom:pos:REF:ALT")
     chrom, pos, ref, alt = fields
+    if chrom not in CODE_OF_LABEL:
+        raise DbsnpError(f"{cpra!r}: contig {chrom!r} is not a primary CPRA label")
     for allele in (ref, alt):
         if not allele or not set(allele) <= VALID_BASES:
             raise DbsnpError(f"{cpra!r}: allele {allele!r} is not A/C/G/T")
-    return chromosome_rank(chrom), int(pos), ref, alt
+    return CODE_OF_LABEL[chrom], _cpra_position(cpra, pos), ref, alt
 
 
-def _label_of_code() -> dict[int, str]:
-    return {chromosome_rank(label): label for label in PRIMARY_ACCESSIONS.values()}
+def _cpra_position(cpra: str, pos: str) -> int:
+    """A CPRA's position: a decimal of at least 1, no leading zero, that fits its field."""
+    if not (pos.isascii() and pos.isdigit()) or pos[0] == "0":
+        raise DbsnpError(f"{cpra!r}: position {pos!r} is not a decimal of at least 1")
+    if int(pos) >= 1 << POSITION_BITS:
+        raise DbsnpError(f"{cpra!r}: position {pos} does not fit a {POSITION_BITS}-bit key")
+    return int(pos)
 
 
 def cpra_of_snv_key(key: int) -> str:
     """The CPRA an SNV key encodes."""
+    # TODO(#524): ogquery format_cpra after the core merge
     code, pos = key >> 36, (key >> 4) & 0xFFFFFFFF
-    return f"{_label_of_code()[code]}:{pos}:{'ACGT'[(key >> 2) & 3]}:{'ACGT'[key & 3]}"
+    return f"{LABEL_OF_CODE[code]}:{pos}:{'ACGT'[(key >> 2) & 3]}:{'ACGT'[key & 3]}"
 
 
 def parse_rsid(identifier: str) -> int:
@@ -352,6 +411,7 @@ class _ContigReader:
         position is past the contig, `ref_mismatch` otherwise."""
         pos = np.frombuffer(self.snv["pos"], dtype=np.int64)
         ref = np.frombuffer(self.snv["ref"], dtype=np.uint8)
+        # TODO(#524): ogquery to_cpra_snvs after the core merge
         carried = np.full(pos.shape, 255, dtype=np.uint8)  # 255: no base read
         inside = (pos >= 1) & (pos <= self.genome.length(self.label))
         carried[inside] = _CODE_OF_ASCII[self.genome.bases(self.label, pos[inside])]
@@ -396,7 +456,7 @@ class _ContigReader:
         if len(ref) == 1 and len(alt) == 1:
             _append_snv(self.formed_snv, pos, ref, alt, rsid)
         else:
-            self.formed_other.append((pos, f"{ref}:{alt}".encode("ascii"), rsid))
+            self.formed_other.append((pos, alleles_key(ref, alt), rsid))
 
     def _collapse_snvs(self) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32]]:
         ok = self._ok_snvs
@@ -430,6 +490,7 @@ class _ContigReader:
         for (pos, pair), group in groupby(rows, key=lambda row: (row[0], row[1])):
             names = sorted({row[2] for row in group})
             if len(names) > 1:
+                # TODO(#524): ogquery format_cpra after the core merge
                 self._dispute(f"{self.label}:{pos}:{pair.decode()}", names)
                 continue
             positions.append(pos)
@@ -483,17 +544,52 @@ def _bcftools() -> str:
     return path
 
 
+def bcftools_query(vcf: Path, regions: str, query_format: str) -> Iterator[str]:
+    """``vcf``'s records in ``regions`` (bcftools' ``-r``), as `bcftools query` prints
+    ``query_format``, exit-checked: a failed query raises rather than end a short stream.
+
+    Its stderr goes to a temporary file, as the GWAS-VCF reader's streamer sends it, so a
+    query that writes more diagnostics than a pipe holds cannot stall while its stdout
+    is read."""
+    command = [_bcftools(), "query", "-r", regions, "-f", query_format, str(vcf)]
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as errors:
+        with subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=errors, text=True, bufsize=1 << 20
+        ) as process:
+            assert process.stdout is not None
+            yield from process.stdout
+            returncode = process.wait()
+        if returncode != 0:
+            errors.seek(0)
+            message = errors.read().strip() or "no diagnostic"
+            raise DbsnpError(f"bcftools query on {vcf} ({regions[:80]}) failed: {message}")
+
+
 def contig_lines(vcf: Path, accession: str) -> Iterator[str]:
     """``vcf``'s records on ``accession``, as `bcftools query` prints `QUERY_FORMAT`."""
-    command = [_bcftools(), "query", "-r", accession, "-f", QUERY_FORMAT, str(vcf)]
-    with subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1 << 20
-    ) as process:
-        assert process.stdout is not None and process.stderr is not None
-        yield from process.stdout
-        message = process.stderr.read()
-        if process.wait() != 0:
-            raise DbsnpError(f"bcftools query on {accession} failed: {message.strip()}")
+    yield from bcftools_query(vcf, accession, QUERY_FORMAT)
+
+
+def index_contigs(vcf: Path) -> list[str]:
+    """Every contig ``vcf``'s index holds records on, in the index's order."""
+    import pysam
+
+    try:
+        with pysam.TabixFile(str(vcf)) as indexed:
+            return list(indexed.contigs)
+    except OSError as exc:
+        raise DbsnpError(f"{vcf}: no readable tabix index: {exc}") from exc
+
+
+def count_excluded_records(vcf: Path) -> dict[str, int]:
+    """How many records ``vcf`` holds on each contig that is not primary: every one is
+    dropped, so the count is persisted, not left to be worked out from outside."""
+    others = [c for c in index_contigs(vcf) if c not in PRIMARY_ACCESSIONS]
+    counts: dict[str, int] = dict.fromkeys(others, 0)
+    if others:
+        for line in bcftools_query(vcf, ",".join(others), "%CHROM\\n"):
+            counts[line.rstrip("\n")] += 1
+    return counts
 
 
 # --- the merged rsids ----------------------------------------------------------------
@@ -505,8 +601,9 @@ def read_merge_links(
     """Every merge dbSNP's `refsnp-merged.json` records, as (merged, target) rs numbers.
 
     A record's ``refsnp_id`` merged into its ``merged_snapshot_data.merged_into``, and each
-    of its ``dbsnp1_merges`` merged into it. A record naming other than one target is
-    refused: its link points at 0, which `resolve_merges` refuses, with every chain
+    of its ``dbsnp1_merges`` merged into it. A record naming other than one target
+    (``refused.targets_not_one``), or naming rs0, which is no rsid (``refused.target_zero``),
+    is refused: its link points at 0, which `resolve_merges` refuses, with every chain
     through it."""
     merged: list[int] = []
     target: list[int] = []
@@ -518,6 +615,8 @@ def read_merge_links(
         tally.add("records")
         if len(into) != 1:
             tally.add("refused.targets_not_one", [f"rs{rsid}", into])
+        elif int(into[0]) == 0:
+            tally.add("refused.target_zero", [f"rs{rsid}", into])
         merged.append(rsid)
         target.append(int(into[0]) if len(into) == 1 else 0)
         for older in record.get("dbsnp1_merges", []):
@@ -534,11 +633,12 @@ def resolve_merges(
     merged: npt.NDArray[np.uint32], target: npt.NDArray[np.uint32], tally: Tally
 ) -> tuple[npt.NDArray[np.uint32], npt.NDArray[np.uint32]]:
     """Each merged rsid's current rsid, sorted by merged: a chain ``a → b → c`` gives
-    ``a → c`` and ``b → c``, so an alias is one search (ADR 0109).
+    ``a → c`` and ``b → c``, so an alias is one search (ADR 0110). A chain of any length
+    is followed to its end.
 
     Refused, counted under ``refused.*`` and left out: a merged rsid recorded with two
     different targets (``branched``), a chain reaching a refused rsid (``via_refused``),
-    and one that has not ended after `MAX_MERGE_HOPS` links (``cycle``)."""
+    and one on a cycle or leading into one (``cycle``), which never ends."""
     order = np.lexsort((target, merged))
     merged, target = merged[order], target[order]
     first = np.ones(len(merged), dtype=bool)
@@ -551,30 +651,48 @@ def resolve_merges(
     tally.add("refused.branched", n=int(np.unique(merged[branched]).size))
     merged, target = merged[~repeat], np.where(branched[~repeat], 0, target[~repeat])
     refused_at_start = target == 0
-    current, hops = _follow(merged, target)
-    tally.add("chains_followed", n=int((hops > 1).sum()))
-    cycle = hops > MAX_MERGE_HOPS
-    via_refused = (current == 0) & ~refused_at_start & ~cycle
-    tally.add("refused.cycle", n=int(cycle.sum()))
-    tally.add("refused.via_refused", n=int(via_refused.sum()))
-    good = (current != 0) & ~cycle
+    current, state, hops = follow_chains(merged, target)
+    tally.add("chains_followed", n=int(((state == _ENDED) & (hops > 1)).sum()))
+    tally.add("refused.cycle", n=int((state == _CYCLE).sum()))
+    tally.add("refused.via_refused", n=int(((state == _REFUSED) & ~refused_at_start).sum()))
+    good = state == _ENDED
     return merged[good], current[good].astype(RSID_DTYPE)
 
 
-def _follow(
+_ENDED, _REFUSED, _CYCLE = 1, 2, 3
+
+
+def follow_chains(
     merged: npt.NDArray[np.uint32], target: npt.NDArray[np.uint32]
-) -> tuple[npt.NDArray[np.uint32], npt.NDArray[np.int64]]:
-    """Each link followed while it lands on another merged rsid: (where it ends, hops)."""
+) -> tuple[npt.NDArray[np.uint32], npt.NDArray[np.int8], npt.NDArray[np.int64]]:
+    """Each link (``merged`` strictly rising, one ``target`` each, 0 for a refused link)
+    followed to where its chain ends: (the rsid it ends at, its state, its links).
+
+    A link is settled when its target is: one whose target is not itself merged ends
+    there, one whose target is 0 is refused, and each pass then settles every link whose
+    target's link was settled the pass before. Every chain that ends is settled by the
+    pass its length names, so when a pass settles nothing, every link left is on a cycle
+    or leads into one (``_CYCLE``); no length is capped."""
+    count = len(merged)
+    state = np.zeros(count, dtype=np.int8)
     current = target.copy()
-    hops = np.ones(len(merged), dtype=np.int64)
-    for _ in range(MAX_MERGE_HOPS):
-        moving = _member(current, merged)
-        if not moving.any():
-            return current, hops
-        current[moving] = target[np.searchsorted(merged, current[moving])]
-        hops[moving] += 1
-    hops[_member(current, merged)] = MAX_MERGE_HOPS + 1
-    return current, hops
+    hops = np.ones(count, dtype=np.int64)
+    onward = _member(target, merged)
+    state[target == 0] = _REFUSED
+    state[(target != 0) & ~onward] = _ENDED
+    pending = np.flatnonzero(state == 0)
+    successor = np.searchsorted(merged, target[pending])
+    while len(pending):
+        settled = state[successor] != 0
+        if not settled.any():
+            state[pending] = _CYCLE
+            break
+        rows, via = pending[settled], successor[settled]
+        state[rows] = state[via]
+        current[rows] = current[via]
+        hops[rows] = hops[via] + 1
+        pending, successor = pending[~settled], successor[~settled]
+    return current, state, hops
 
 
 def keep_resolvable_merges(
@@ -668,14 +786,21 @@ class DbsnpRsids:
         self.merged_rsid = self._load(MERGED_RSID)
         self.merged_current_rsid = self._load(MERGED_CURRENT_RSID)
         self._check_lengths()
+        self._check_order()
         with gzip.open(path / DISPUTES, "rt", encoding="ascii") as stream:
             self.disputes = {line.split("\t", 1)[0] for line in stream}
 
     def _load(self, name: str) -> npt.NDArray[Any]:
+        """``name``, refused unless it is a one-dimensional array of the table's dtype."""
         try:
             array: npt.NDArray[Any] = np.load(self.path / name, mmap_mode="r")
         except (OSError, ValueError) as exc:
             raise UnreadableDbsnpRsids(f"{self.path}: {name} is unreadable: {exc}") from exc
+        if array.dtype != TABLE_DTYPES[name] or array.ndim != 1:
+            raise UnreadableDbsnpRsids(
+                f"{self.path}: {name} is {array.dtype} of {array.ndim} dimensions,"
+                f" not one-dimensional {TABLE_DTYPES[name]}"
+            )
         return array
 
     def _check_lengths(self) -> None:
@@ -688,6 +813,32 @@ class DbsnpRsids:
         for expected, found, name in pairs:
             if expected != found:
                 raise UnreadableDbsnpRsids(f"{self.path}: {name} has {found} rows, not {expected}")
+        offsets = self.other_alleles_offsets
+        if int(offsets[0]) != 0 or int(offsets[-1]) != len(self.other_alleles_utf8):
+            raise UnreadableDbsnpRsids(
+                f"{self.path}: {OTHER_ALLELES_OFFSETS} does not span {OTHER_ALLELES_UTF8}"
+            )
+
+    def _check_order(self) -> None:
+        """Refuse a table a binary search would silently miss rows of: keys that do not
+        rise strictly, offsets that fall, or an rsid of 0, which names nothing."""
+        problem = table_order_problem(
+            self.snv_key,
+            self.other_site,
+            self.other_alleles_utf8,
+            self.other_alleles_offsets,
+            self.merged_rsid,
+        )
+        for name, values in (
+            (SNV_RSID, self.snv_rsid),
+            (OTHER_RSID, self.other_rsid),
+            (MERGED_RSID, self.merged_rsid),
+            (MERGED_CURRENT_RSID, self.merged_current_rsid),
+        ):
+            if len(values) and int(values.min()) == 0:
+                problem = problem or f"{name} holds rs0, which names nothing"
+        if problem is not None:
+            raise UnreadableDbsnpRsids(f"{self.path}: {problem}")
 
     def lookup(self, cpras: Sequence[str]) -> RsidLookup:
         """dbSNP's rsid for each CPRA, joined exactly on its key."""
@@ -732,7 +883,7 @@ class DbsnpRsids:
         hits: list[int] = []
         values: list[int] = []
         for i, (row, start, end) in enumerate(zip(rows, low, high, strict=True)):
-            wanted = f"{row[2]}:{row[3]}".encode("ascii")
+            wanted = alleles_key(row[2], row[3])
             found = [j for j in range(start, end) if self._alleles(j) == wanted]
             if found:
                 hits.append(i)
@@ -761,7 +912,13 @@ class _ContigJob:
 
 
 def _write_lines(path: Path, lines: Iterable[str]) -> None:
-    with gzip.open(path, "wt", encoding="ascii", compresslevel=6) as stream:
+    """``lines`` gzipped with no timestamp or file name in its header, so one input
+    derives the same bytes every time."""
+    with (
+        open(path, "wb") as raw,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=6, mtime=0) as packed,
+        io.TextIOWrapper(packed, encoding="ascii") as stream,
+    ):
         for line in lines:
             stream.write(line + "\n")
 
@@ -777,7 +934,7 @@ def write_contig_part(table: ContigTable, part: Path) -> dict[str, Any]:
     lengths = np.fromiter((len(a) for a in table.other_alleles), np.uint64)
     offsets = np.concatenate([np.zeros(1, np.uint64), np.cumsum(lengths, dtype=np.uint64)])
     np.save(part / OTHER_ALLELES_OFFSETS, offsets)
-    np.save(part / "seen_rsid.npy", np.unique(table.seen_rsids))
+    np.save(part / "seen_rsid.npy", sorted_unique([table.seen_rsids]))
     _write_lines(part / DISPUTES, table.disputes)
     _write_lines(part / NOT_FORMED, table.not_formed)
     _write_lines(part / RESPELT, table.respelt)
@@ -882,24 +1039,125 @@ def assemble(parts: list[Path], out: Path) -> dict[str, int]:
     return {"snv_rows": rows[SNV_KEY], "other_rows": rows[OTHER_SITE]}
 
 
+def sorted_unique(pieces: list[npt.NDArray[np.uint32]]) -> npt.NDArray[np.uint32]:
+    """The distinct values of ``pieces``, sorted, by one in-place sort: numpy 2's
+    `np.unique` hashes, which over dbSNP's 1.4 billion rsids took 30 minutes and 60 GB."""
+    values = np.concatenate(pieces)
+    values.sort()
+    if not len(values):
+        return values
+    distinct = np.empty(len(values), dtype=bool)
+    distinct[0] = True
+    np.not_equal(values[1:], values[:-1], out=distinct[1:])
+    return values[distinct]
+
+
+#: How many values `_rises` compares at once, so a check of a memory-mapped array of a
+#: billion keys holds a bounded temporary.
+_RISE_CHUNK: Final = 1 << 26
+
+
+def _rises(values: npt.NDArray[Any], *, strictly: bool) -> bool:
+    """Whether each value is above (``strictly``) or at least the one before it."""
+    for start in range(0, max(len(values) - 1, 0), _RISE_CHUNK):
+        piece = np.asarray(values[start : start + _RISE_CHUNK + 1])
+        ahead, behind = piece[1:], piece[:-1]
+        if not bool(np.all(ahead > behind if strictly else ahead >= behind)):
+            return False
+    return True
+
+
 def _strictly_rising(values: npt.NDArray[Any]) -> bool:
-    return bool(np.all(values[1:] > values[:-1])) if len(values) > 1 else True
+    return _rises(values, strictly=True)
 
 
-def check_sorted(out: Path) -> None:
-    """Refuse a table whose keys do not rise strictly: a lookup would miss a row."""
-    if not _strictly_rising(np.load(out / SNV_KEY, mmap_mode="r")):
-        raise DbsnpError(f"{out}: {SNV_KEY} does not rise strictly")
-    if not _strictly_rising(np.load(out / MERGED_RSID, mmap_mode="r")):
-        raise DbsnpError(f"{out}: {MERGED_RSID} does not rise strictly")
-    site = np.load(out / OTHER_SITE, mmap_mode="r")
-    if len(site) > 1 and not bool(np.all(site[1:] >= site[:-1])):
-        raise DbsnpError(f"{out}: {OTHER_SITE} does not rise")
-    utf8 = np.load(out / OTHER_ALLELES_UTF8, mmap_mode="r")
-    offsets = np.load(out / OTHER_ALLELES_OFFSETS, mmap_mode="r")
-    for row in np.flatnonzero(site[1:] == site[:-1]).tolist():
-        if not alleles_at(utf8, offsets, row) < alleles_at(utf8, offsets, row + 1):
-            raise DbsnpError(f"{out}: rows {row} and {row + 1} are not in (site, alleles) order")
+#: How many same-site row pairs `table_order_problem` compares at once.
+_ORDER_CHUNK: Final = 1 << 20
+
+
+def _window(
+    utf8: npt.NDArray[np.uint8],
+    offsets: npt.NDArray[np.uint64],
+    rows: npt.NDArray[np.intp],
+    window: int,
+) -> npt.NDArray[np.uint64]:
+    """Bytes ``8 * window`` to ``8 * window + 8`` of each row's ``REF:ALT``, zero-padded
+    past its end, as big-endian integers: rows order as their windows do, taken in turn,
+    because 0 sorts before ``:`` and every base."""
+    starts = np.asarray(offsets[rows], dtype=np.int64) + 8 * window
+    ends = np.asarray(offsets[rows + 1], dtype=np.int64)
+    at = starts[:, None] + np.arange(8, dtype=np.int64)
+    gathered = np.asarray(utf8[np.minimum(at, max(len(utf8) - 1, 0))], dtype=np.uint8)
+    padded = np.where(at < ends[:, None], gathered, np.uint8(0)).astype(np.uint8)
+    return np.ascontiguousarray(padded).view(">u8").ravel().astype(np.uint64)
+
+
+def _first_unrising(
+    utf8: npt.NDArray[np.uint8], offsets: npt.NDArray[np.uint64], rows: npt.NDArray[np.intp]
+) -> int | None:
+    """The first of ``rows`` whose ``REF:ALT`` is not below the next row's, or None:
+    each pair is compared 8 bytes at a time until a window tells them apart, or both end
+    level (equal bytes, which do not rise strictly)."""
+    bad: list[int] = []
+    window = 0
+    while len(rows):
+        left, right = _window(utf8, offsets, rows, window), _window(utf8, offsets, rows + 1, window)
+        tied = left == right
+        ends = np.asarray(offsets[rows + 1], dtype=np.int64) - np.asarray(
+            offsets[rows], dtype=np.int64
+        )
+        ends_next = np.asarray(offsets[rows + 2], dtype=np.int64) - np.asarray(
+            offsets[rows + 1], dtype=np.int64
+        )
+        level = tied & (np.maximum(ends, ends_next) <= 8 * (window + 1))
+        bad.extend(rows[(left > right) | level].tolist())
+        rows = rows[tied & ~level]
+        window += 1
+    return min(bad) if bad else None
+
+
+def table_order_problem(
+    snv_key: npt.NDArray[np.uint64],
+    other_site: npt.NDArray[np.uint64],
+    utf8: npt.NDArray[np.uint8],
+    offsets: npt.NDArray[np.uint64],
+    merged_rsid: npt.NDArray[np.uint32],
+) -> str | None:
+    """Why a table is not in the order its lookup searches, or None: SNV keys and merged
+    rsids rise strictly, sites never fall, offsets never fall, and a site's rows rise
+    strictly by their ``REF:ALT`` bytes."""
+    checks = (
+        (_strictly_rising(snv_key), f"{SNV_KEY} does not rise strictly"),
+        (_strictly_rising(merged_rsid), f"{MERGED_RSID} does not rise strictly"),
+        (_never_falls(other_site), f"{OTHER_SITE} falls"),
+        (_never_falls(offsets), f"{OTHER_ALLELES_OFFSETS} falls"),
+    )
+    for holds, problem in checks:
+        if not holds:
+            return problem
+    return _site_alleles_problem(other_site, utf8, offsets)
+
+
+def _never_falls(values: npt.NDArray[Any]) -> bool:
+    return _rises(values, strictly=False)
+
+
+def _site_alleles_problem(
+    other_site: npt.NDArray[np.uint64], utf8: npt.NDArray[np.uint8], offsets: npt.NDArray[np.uint64]
+) -> str | None:
+    """Why a site's rows do not rise strictly by their ``REF:ALT`` bytes, or None."""
+    shared = np.concatenate(
+        [
+            start + np.flatnonzero(piece[1:] == piece[:-1])
+            for start in range(0, max(len(other_site) - 1, 1), _RISE_CHUNK)
+            for piece in [np.asarray(other_site[start : start + _RISE_CHUNK + 1])]
+        ]
+    )
+    for start in range(0, len(shared), _ORDER_CHUNK):
+        row = _first_unrising(utf8, offsets, shared[start : start + _ORDER_CHUNK])
+        if row is not None:
+            return f"rows {row} and {row + 1} of one site are not in REF:ALT order"
+    return None
 
 
 @dataclass(frozen=True)
@@ -918,51 +1176,95 @@ def derive_dbsnp_rsids(
     *,
     command: str,
     version: str,
+    commit: str,
     workers: int = 8,
 ) -> DerivedRsids:
     """Derive the CPRA → rsid table and the merged pairs from dbSNP into ``output``.
 
     ``output`` must not exist: the table is written beside it under a temporary name and
-    renamed into place only once it is complete and sorted, so nothing is overwritten and
-    no partial table is ever published under its name."""
+    renamed into place only once it is complete and passes the reader's checks, so
+    nothing is overwritten and no partial table is ever published under its name. The
+    provenance records ``commit`` (the code's own revision, ``""`` if unknown), the
+    inputs' checksums with the VCF's index, and every output file's SHA-256."""
     if os.path.lexists(output):
         raise FileExistsError(f"{output}: a derived dbSNP table is never overwritten")
+    index = _vcf_index(vcf)
     started = time.monotonic()
-    with ByteGenome.open(byte_genome) as genome:
-        missing = [c for c in PRIMARY_ACCESSIONS.values() if c not in genome.contigs]
-        if missing:
-            raise DbsnpError(f"{byte_genome} holds no {', '.join(missing)}: a CPRA needs all 25")
-        genome_record = {
-            "path": str(byte_genome),
-            "assembly": genome.assembly,
-            "sequence_digest": genome.digest(),
-        }
+    genome_record = _genome_record(byte_genome)
     partial = output.parent / f".{output.name}.partial-{os.getpid()}"
     partial.mkdir(parents=True)
     jobs = _contig_jobs(vcf, byte_genome, partial / "parts")
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        checks = [pool.submit(file_checksums, p) for p in (vcf, merged_json)]
+        checks = [pool.submit(file_checksums, p) for p in (vcf, index, merged_json)]
         merges = pool.submit(_merge_job, merged_json)
+        excluded = pool.submit(count_excluded_records, vcf)
         contigs = list(pool.map(_derive_contig_job, jobs))
         inputs = _checked(checks)
         merged, current, merge_tally = merges.result()
+        excluded_counts = excluded.result()
     provenance = _finish(partial, jobs, contigs, merged, current, merge_tally)
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        outputs = _output_checksums(pool, partial)
     provenance.update(
         {
             "format": FORMAT_NAME,
             "format_version": FORMAT_VERSION,
             "rsid_dtype": RSID_DTYPE.str,
-            "dbsnp": {**_dbsnp_header(vcf), "vcf": inputs[0], "merged": inputs[1]},
+            "dbsnp": {
+                **_dbsnp_header(vcf),
+                **dict(zip(("vcf", "vcf_index", "merged"), inputs, strict=True)),
+            },
+            "excluded_contigs": _excluded_record(excluded_counts),
             "byte_genome": genome_record,
+            "outputs": outputs,
             "command": command,
             "opengwasdb_version": version,
+            "opengwasdb_commit": commit,
             "seconds": round(time.monotonic() - started, 1),
         }
     )
     (partial / PROVENANCE).write_text(json.dumps(provenance, indent=1, sort_keys=True) + "\n")
-    check_sorted(partial)
+    DbsnpRsids(partial)  # the reader's own checks, before the table is published
     os.rename(partial, output)
     return DerivedRsids(output, provenance)
+
+
+def _genome_record(byte_genome: Path) -> dict[str, Any]:
+    """The byte genome's identity, refused unless it holds all 25 primary contigs."""
+    with ByteGenome.open(byte_genome) as genome:
+        missing = [c for c in PRIMARY_ACCESSIONS.values() if c not in genome.contigs]
+        if missing:
+            raise DbsnpError(f"{byte_genome} holds no {', '.join(missing)}: a CPRA needs all 25")
+        return {
+            "path": str(byte_genome),
+            "assembly": genome.assembly,
+            "sequence_digest": genome.digest(),
+        }
+
+
+def _excluded_record(counts: dict[str, int]) -> dict[str, Any]:
+    return {
+        "records": sum(counts.values()),
+        "contigs": len(counts),
+        "records_by_contig": dict(sorted(counts.items())),
+    }
+
+
+def _vcf_index(vcf: Path) -> Path:
+    """The ``.tbi`` (or ``.csi``) beside ``vcf``: `bcftools query -r` reads it, so it is
+    checksummed with the VCF."""
+    for suffix in (".tbi", ".csi"):
+        index = vcf.with_name(vcf.name + suffix)
+        if index.exists():
+            return index
+    raise DbsnpError(f"{vcf}: no .tbi or .csi index beside it")
+
+
+def _output_checksums(pool: ProcessPoolExecutor, out: Path) -> dict[str, dict[str, Any]]:
+    """Each output file's size and SHA-256 (the provenance cannot name its own)."""
+    names = sorted(p.name for p in out.iterdir() if p.name != PROVENANCE)
+    sums = dict(zip(names, pool.map(file_checksums, [out / n for n in names]), strict=True))
+    return {n: {"bytes": c["bytes"], "sha256": c["sha256"]} for n, c in sums.items()}
 
 
 def _contig_jobs(vcf: Path, genome: Path, parts: Path) -> list[_ContigJob]:
@@ -992,14 +1294,9 @@ def _finish(
     """Assemble the parts, keep the merges an alias can use, and gather the counts."""
     parts = sorted((j.part for j in jobs), key=lambda p: p.name)
     rows = assemble(parts, partial)
-    live = np.unique(np.concatenate([np.load(p / "seen_rsid.npy") for p in parts]))
-    named = np.unique(
-        np.concatenate(
-            [
-                np.load(partial / SNV_RSID, mmap_mode="r"),
-                np.load(partial / OTHER_RSID, mmap_mode="r"),
-            ]
-        )
+    live = sorted_unique([np.load(p / "seen_rsid.npy") for p in parts])
+    named = sorted_unique(
+        [np.load(partial / SNV_RSID, mmap_mode="r"), np.load(partial / OTHER_RSID, mmap_mode="r")]
     )
     merged, current = keep_resolvable_merges(
         merged, current, live=live, named=named, tally=merge_tally
