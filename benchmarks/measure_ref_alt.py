@@ -68,18 +68,13 @@ from opengwasdb.variants.left_align import (
     ReferenceAlleleMismatch,
     UnreadableReferenceBase,
     normalise_indel,
+    trim_alleles,
 )
 from opengwasdb.variants.legacy_table import iter_variant_records
+from opengwasdb.variants.span_lift import reverse_complement
 
 DEFAULT_OUTPUT = Path("docs/benchmark-output/opengwasdb_517_ref_alt.json")
 EXAMPLES = 8
-_REVCOMP = str.maketrans("ACGT", "TGCA")
-
-
-def revcomp(allele: str) -> str:
-    return allele.translate(_REVCOMP)[::-1]
-
-
 # --- the genome, memory-mapped -------------------------------------------------------
 
 
@@ -184,16 +179,13 @@ def read_rows(store: Path, contigs: set[str]) -> Rows:
 
 
 def parsimonious(pos: int, a1: str, a2: str) -> tuple[int, str, str, str]:
-    """An equal-length pair trimmed as VCF's parsimony trims it: shared trailing bases,
-    then shared leading ones, so `CC:TC` is the SNV `C:T` (#517's normal form, ruled
-    28 Nov). Measurement-only: #517's owner does not exist yet. Returns the kind: `snv`,
+    """An equal-length pair trimmed as VCF's parsimony trims it, by the owner's
+    `trim_alleles`: shared trailing bases, then shared leading ones, so `CC:TC` is the
+    SNV `C:T` (#517's normal form, ruled 28 Nov). Returns the kind: `snv`,
     `substitution_snv` (a substitution trimming makes an SNV) or `substitution`."""
     if len(a1) == 1:
         return pos, a1, a2, "snv"
-    while len(a1) > 1 and a1[-1] == a2[-1]:
-        a1, a2 = a1[:-1], a2[:-1]
-    while len(a1) > 1 and a1[0] == a2[0]:
-        a1, a2, pos = a1[1:], a2[1:], pos + 1
+    pos, a1, a2 = trim_alleles(pos, a1, a2)
     return pos, a1, a2, "substitution_snv" if len(a1) == 1 else "substitution"
 
 
@@ -219,7 +211,7 @@ def _outcome(a1: str, a2: str, genome: str) -> str:
         return "ref_is_a1"
     if genome == a2:
         return "ref_is_a2"
-    if genome in (revcomp(a1), revcomp(a2)):
+    if genome in (reverse_complement(a1), reverse_complement(a2)):
         return "strand_flip"
     return "neither"
 

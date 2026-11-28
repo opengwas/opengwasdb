@@ -47,14 +47,17 @@ import pysam
 
 from benchmarks._artifact import artifact_header, labelled_stores, write_artifact
 from benchmarks.measure_indel_normalisation import (
-    PRIMARY,
     bcftools_norm,
     fits,
     prepare_reference,
     read_store_indels,
     reference_parser,
 )
-from opengwasdb.store_reader.identity import chromosome_sort_key
+from opengwasdb.store_reader.identity import (
+    chromosome_sort_key,
+    is_primary_contig,
+    normalise_chromosome,
+)
 from opengwasdb.variants.fasta_sequence import FastaSequence
 from opengwasdb.variants.left_align import ReferenceAlleleMismatch, normalise_indel
 
@@ -69,7 +72,8 @@ def streamed_digest(source: Path) -> str:
     with gzip.open(source, "rt") as stream:
         for line in stream:
             if line.startswith(">"):
-                label = PRIMARY.get(line[1:].split()[0])
+                name = line[1:].split()[0]
+                label = normalise_chromosome(name) if is_primary_contig(name) else None
                 if label is not None:
                     contigs[label] = (0, hashlib.sha256())
             elif label is not None:

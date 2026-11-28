@@ -1824,6 +1824,13 @@ The run of 27 Nov 2026 (20 Stores, five panel tables, Pan-UKB, nine Admission
 Records) is [`opengwasdb_479_indel_normalisation.json`](../docs/benchmark-output/opengwasdb_479_indel_normalisation.json),
 and ADR 0108 reads it. Its `argv` names every source.
 
+`--lift-source` measured the lift as it was: an indel placed by its first base.
+#479 then made `lifted_rows` refuse an indel (`IndelLiftRefused`), so the option
+runs at `739f8759`, the commit the artifact records, and at a later commit stops,
+naming that commit. The script now reads through the owners (contig labels by
+`is_primary_contig`/`normalise_chromosome`, the trim by `trim_alleles`, panel
+tables by `indel_reference_rows`).
+
 ## Indel normal form: `normalise_indel` against bcftools (#479)
 
 `verify_left_align.py` holds ADR 0108's owner of an indel's VCF normal form,

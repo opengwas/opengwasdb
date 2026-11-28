@@ -19,12 +19,16 @@ Four kinds of source, each read through the package's own owner:
   (blank in a Hybrid, whose completion fills cells but adds no rows: a Variant
   Reference row no source observed, a sample of which is read through the Store
   Reader to hold no observed cell). A Store it cannot classify is refused.
-- an **LD panel indel-reference table** (`--panel-table`), opened through
-  `completion.ld_panel._open_indel_reference`, so ADR 0079 §6's provenance check
+- an **LD panel indel-reference table** (`--panel-table`), read through
+  `completion.ld_panel.indel_reference_rows`, so ADR 0079 §6's provenance check
   runs; each settled key's ALID is `canonical_panel_alid`'s, its key `indel_key`'s.
 - a **lift** (`--lift-source`): a GRCh37 Hail variant export read by
   `ld.build.importing.lift.variant_chromosomes`, its indels projected by the
-  engine's own `build.liftover.lifted_rows`, as a build projects them (ADR 0079 §3).
+  engine's own `build.liftover.lifted_rows`, as a build projected them (ADR 0079
+  §3). That first-base lift is what this measured, and #479 made `lifted_rows`
+  refuse an indel instead (`IndelLiftRefused`, ADR 0108 §3): the option runs at
+  `739f8759`, the commit the published artifact records, and stops, naming that
+  commit, at any later one.
 - **dropped indels** (`--dropped-indels`): the distinct keys an Admission Record
   logged as dropped for an undeclared reference, the rows question 4 would recover.
 
@@ -34,10 +38,11 @@ Every reference-first ALID is formed by `variants.normalise.canonical_alid` (ADR
 **Reference-first sources.** Each indel is read against the FASTA. A row whose A1
 GRCh38 does not carry is a REF mismatch: counted, listed and excluded. The rest are
 normalised by `bcftools norm -f <GRCh38> -m-any -c e` (a mismatch would abort it)
-and, as an independent check and for question 2, by this script's own `core` and
-`rolls`: an indel's minimal form, how far it shifts left (VCF's left shift) and
-right (SPDI/VRS full justification spans both). On the one row set, each normal
-form's respelt and widened rows are counted. Merges count the distinct
+and, as an independent check and for question 2, by the owner's trim
+(`variants.left_align.trim_alleles`) and this script's own `rolls`: an indel's
+minimal form, how far it shifts left (VCF's left shift) and right (SPDI/VRS full
+justification spans both). On the one row set, each normal form's respelt and
+widened rows are counted. Merges count the distinct
 pre-normalisation ALIDs that collapse onto one normal form.
 
 **Sorted Stores** (converted from 0.2.0, deviation `variant_table.indel_order`)
@@ -54,8 +59,8 @@ gained joins is written.
 completion-added or no-source row, the Store Reader reads both rows' cells: the
 Analyses with an observed cell on one spelling and an imputed cell on the other.
 
-`core` and `rolls` are measurement-only helpers: nothing in `opengwasdb/` trims or
-left-aligns (ADR 0108 proposes the owner).
+`rolls` is a measurement-only helper: SPDI/VRS full justification has no owner in
+`opengwasdb/`, and VCF's left shift is `variants.left_align.normalise_indel`'s.
 
 The process cap: the parent, at most 7 pool workers and one `bcftools` per worker
 make at most 15 processes; no other child runs while the pool does.
@@ -94,16 +99,28 @@ from typing import Any
 import pysam
 
 from benchmarks._artifact import LoadSampler, artifact_header, labelled_stores, write_artifact
-from opengwasdb.build.liftover import lifted_rows
-from opengwasdb.completion.ld_panel import _open_indel_reference, canonical_panel_alid, indel_key
+from opengwasdb.build.liftover import IndelLiftRefused, lifted_rows
+from opengwasdb.completion.ld_panel import (
+    canonical_panel_alid,
+    indel_key,
+    indel_reference_record,
+    indel_reference_rows,
+)
 from opengwasdb.ld.build.importing.lift import variant_chromosomes
 from opengwasdb.ld.build.record import sha256
 from opengwasdb.store_reader.format import REFERENCE_FIRST_INDELS_SINCE, parse_format_version
+from opengwasdb.store_reader.identity import (
+    CANONICAL_CHROMOSOMES,
+    is_primary_contig,
+    normalise_chromosome,
+)
+from opengwasdb.variants.left_align import trim_alleles
 from opengwasdb.variants.legacy_table import iter_variant_records
 from opengwasdb.variants.normalise import canonical_alid, sorted_alid_alleles
 
 DEFAULT_OUTPUT = Path("docs/benchmark-output/opengwasdb_479_indel_normalisation.json")
-PRIMARY = {f"chr{c}": str(c) for c in range(1, 23)} | {"chrX": "X", "chrY": "Y", "chrM": "MT"}
+#: The last commit whose `lifted_rows` placed an indel, so `--lift-source` measured it.
+FIRST_BASE_LIFT_COMMIT = "739f8759"
 EXAMPLES = 8
 ROLL_CAP = 2000
 MAX_WORKERS = 7  # parent + 7 workers + one bcftools each = 15 processes
@@ -136,7 +153,7 @@ def prepare_reference(source: Path, work: Path) -> dict[str, Any]:
     pysam.faidx(str(derived))
     fai = derived.parent / (derived.name + ".fai")
     contigs = [line.split("\t")[0] for line in fai.read_text().splitlines()]
-    if sorted(contigs) != sorted(PRIMARY.values()):
+    if sorted(contigs) != sorted(CANONICAL_CHROMOSOMES):
         raise SystemExit(f"{derived}: contigs {contigs} are not the 25 primary ones")
     info = {
         "source": str(source),
@@ -156,9 +173,9 @@ def _write_primary(source: Path, derived: Path) -> None:
         for line in stream:
             if line.startswith(">"):
                 name = line[1:].split()[0]
-                keep = name in PRIMARY
+                keep = is_primary_contig(name)
                 if keep:
-                    out.write(f">{PRIMARY[name]}\n")
+                    out.write(f">{normalise_chromosome(name)}\n")
             elif keep:
                 out.write(line.upper())
 
@@ -307,24 +324,22 @@ def _check_no_source(source: Source) -> dict[str, Any]:
 
 def read_panel_table(label: str, table: Path) -> Source:
     """An indel-reference table (ADR 0079 §6), opened by completion's own provenance check."""
-    opened = _open_indel_reference(str(table))
-    source = Source(label, "panel_table", meta={"path": str(table), "sha256": opened.sha256})
+    meta = {"path": str(table), "sha256": indel_reference_record(table)["sha256"]}
+    source = Source(label, "panel_table", meta=meta)
     outcomes: Counter[str] = Counter()
-    for contig in opened.tabix.contigs:
-        for line in opened.tabix.fetch(contig):
-            chromosome, pos, allele1, allele2, reference, outcome = line.split("\t")
-            source.n_variants += 1
-            outcomes[outcome] += 1
-            key = indel_key(chromosome, pos, allele1, allele2)
-            if key is None:
-                raise SystemExit(f"{table}: {line!r} names no indel key")
-            chrom, position, first, second = key
-            alid = canonical_panel_alid(f"{chrom}:{position}:{first}:{second}", reference)
-            if alid is None:
-                source.indels.append(Indel(chrom, position, first, second, "unsettled"))
-            else:
-                _chrom, _pos, a1, a2 = alid.split(":")
-                source.indels.append(Indel(chrom, position, a1, a2, "settled"))
+    for chromosome, pos, allele1, allele2, reference, outcome in indel_reference_rows(table):
+        source.n_variants += 1
+        outcomes[outcome] += 1
+        key = indel_key(chromosome, pos, allele1, allele2)
+        if key is None:
+            raise SystemExit(f"{table}: {chromosome}:{pos}:{allele1}:{allele2} names no indel key")
+        chrom, position, first, second = key
+        alid = canonical_panel_alid(f"{chrom}:{position}:{first}:{second}", reference)
+        if alid is None:
+            source.indels.append(Indel(chrom, position, first, second, "unsettled"))
+        else:
+            _chrom, _pos, a1, a2 = alid.split(":")
+            source.indels.append(Indel(chrom, position, a1, a2, "settled"))
     source.meta["outcomes"] = dict(sorted(outcomes.items()))
     return source
 
@@ -336,13 +351,20 @@ def read_lift_source(label: str, path: Path) -> Source:
     for _chrom, rows in variant_chromosomes(path):
         source.n_variants += len(rows)
         keys += [(r.chrom, r.position, r.ref, r.alt) for r in rows if len(r.ref) != len(r.alt)]
-    lifted, attempts, failures = lifted_rows(keys, chain_file=None)
+    try:
+        lifted, attempts, failures = lifted_rows(keys, chain_file=None)
+    except IndelLiftRefused as refused:
+        raise SystemExit(
+            f"{label}: --lift-source measures the first-base indel lift, which `lifted_rows` "
+            f"now refuses ({refused}); run it at {FIRST_BASE_LIFT_COMMIT}, the commit its "
+            "published artifact records"
+        ) from refused
     off_primary = 0
     for key in keys:
         row = lifted.get(key)
         if row is None:
             continue
-        if row.chromosome not in PRIMARY.values():
+        if not is_primary_contig(row.chromosome):
             off_primary += 1
             continue
         cls = "lift_plus" if row.strand == "+" else "lift_minus"
@@ -420,16 +442,6 @@ def reading(fasta: pysam.FastaFile, indel: Indel) -> str:
     )
 
 
-def core(pos: int, ref: str, alt: str) -> tuple[int, str, str]:
-    """Measurement-only (no owner in opengwasdb/): the 0-based start and the deleted
-    and inserted bases, every shared base stripped, suffix first."""
-    while ref and alt and ref[-1] == alt[-1]:
-        ref, alt = ref[:-1], alt[:-1]
-    while ref and alt and ref[0] == alt[0]:
-        ref, alt, pos = ref[1:], alt[1:], pos + 1
-    return pos - 1, ref, alt
-
-
 @dataclass(frozen=True)
 class Justified:
     vcf: tuple[int, str, str]  # VCF's left-shifted, anchored form
@@ -459,7 +471,8 @@ def rolls(fasta: pysam.FastaFile, chrom: str, start: int, moved: str, deletion: 
 def justify(fasta: pysam.FastaFile, chrom: str, pos: int, ref: str, alt: str) -> Justified | None:
     """None for an unanchored delins: both alleles keep bases once trimmed, and neither
     VCF nor VRS shifts it."""
-    start, deleted, inserted = core(pos, ref, alt)
+    first, deleted, inserted = trim_alleles(pos, ref, alt, keep=0)
+    start = first - 1  # 0-based
     if deleted and inserted:
         return None
     return rolls(fasta, chrom, start, deleted or inserted, bool(deleted))
