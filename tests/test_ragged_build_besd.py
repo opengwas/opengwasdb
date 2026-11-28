@@ -506,6 +506,54 @@ def test_hg19_source_build_fails_loudly_when_liftover_loses_a_variant(tmp_path):
         )
 
 
+def _hg19_indel_fixture(tmp_path: Path) -> Path:
+    """An hg19 `.esi` with an SNV and an insertion; hg19 1:100000 and 1:1000000 both lift."""
+    fixture = tmp_path / "fixture_hg19_indel"
+    fixture.mkdir()
+    snps = [
+        {"chr": "1", "snp_id": "rs1001", "bp": 100_000, "a1": "A", "a2": "G"},
+        {"chr": "1", "snp_id": "rs1002", "bp": 1_000_000, "a1": "C", "a2": "CT"},
+    ]
+    assert len(snps[1]["a1"]) != len(snps[1]["a2"]), "the fixture must hold an indel"
+    probes = [
+        {"chr": "1", "probe_id": "ENSG00000000001", "bp": 100_000, "gene": "GENE1"}
+    ]
+    write_esi(fixture / "test.esi", snps)
+    write_epi(fixture / "test.epi", probes)
+    write_besd_sparse_3f(fixture / "test.besd", len(probes), [[(0, 0.1, 0.02), (1, -0.2, 0.03)]])
+    return fixture / "test"
+
+
+def test_hg19_source_build_never_stores_a_lifted_indel(tmp_path):
+    """An `.esi` indel declares no reference (ADR 0079), so the builder leaves it out as a
+    malformed identity before the lift, and the Store holds the SNV alone (#479)."""
+    from opengwasdb.variants.legacy_table import iter_variant_records
+
+    out = tmp_path / "out.opengwasdb"
+    build_ragged_from_besd(
+        _hg19_indel_fixture(tmp_path), out, store_id="test", release_id="v1",
+        source_build="hg19", association_coverage="cis_and_signals",
+    )
+    assert [r.alid for r in iter_variant_records(out / "variants.tsv.gz")] == ["1:100000:A:G"]
+
+
+def test_hg19_source_build_refuses_an_indel_that_reaches_its_lift(tmp_path, monkeypatch):
+    """Behind that drop, the builder's lift refuses an indel itself (#479, ADR 0108 §3):
+    with the malformed-row check bypassed, the build stops before writing, naming it,
+    rather than place the insertion by its first base."""
+    from opengwasdb.build.liftover import IndelLiftRefused
+    from opengwasdb.layouts.ragged import build_besd
+
+    monkeypatch.setattr(build_besd, "_malformed_esi_rows", lambda _snps: {})
+    out = tmp_path / "out.opengwasdb"
+    with pytest.raises(IndelLiftRefused, match="1:1000000:C:CT"):
+        build_ragged_from_besd(
+            _hg19_indel_fixture(tmp_path), out, store_id="test", release_id="v1",
+            source_build="hg19", association_coverage="cis_and_signals",
+        )
+    assert not (out / "manifest.json").exists()
+
+
 def test_no_analyses_manifest_build_is_byte_identical(tmp_path):
     """Issue #173: omitting --analyses produces byte-identical outputs."""
     prefix = _make_besd_fixture(tmp_path)

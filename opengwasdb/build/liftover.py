@@ -29,12 +29,9 @@ from opengwasdb.store_reader.alid import parse_canonical_alid
 from opengwasdb.store_reader.assembly import normalise_build as normalise_build
 from opengwasdb.variants.normalise import canonical_alid, ref_is_a1
 from opengwasdb.variants.reference import iter_reference_alids
+from opengwasdb.variants.span_lift import reverse_complement, span_target
 
 log = logging.getLogger(__name__)
-
-#: The other-strand spelling of an allele, for reading a reference's variant
-#: as the same variant on the opposite strand.
-_COMPLEMENT = str.maketrans("ACGTacgt", "TGCAtgca")
 
 #: A source variant as the lift is given it: ``(chrom, pos, ref, alt)``.
 SourceVariantKey = tuple[str, int, str, str]
@@ -55,7 +52,7 @@ class IndelLiftRefused(ValueError):
     first base is the last of the span, and the alleles are complemented without
     being reversed, so the lifted ALID names a variant GRCh38 does not carry (729 of
     1,456 such Pan-UKB indels, ADR 0108); on a forward block nothing checks that the
-    span stays in one block. Until ADR 0108 §2's span projection is built, every
+    span stays in one block. Until ADR 0108 §3's span projection is built, every
     caller refuses the batch, as the GWAS-VCF reader refuses an indel under a lift
     (ADR 0044). No published Store holds a lifted indel.
     """
@@ -261,7 +258,7 @@ def lifted_rows(
     threshold once, before writing any artifact (issue #197).
 
     An indel is never placed: the batch is refused with `IndelLiftRefused`, naming
-    how many indels it held (#479, ADR 0108 §2). A multi-base substitution is placed by
+    how many indels it held (#479, ADR 0108 §3). A multi-base substitution is placed by
     its whole span, and reverse-complemented on a reverse-strand block (`_place_span`).
 
     Where a position maps under more than one chain block the highest-scoring
@@ -286,10 +283,6 @@ def lifted_rows(
             continue
         new_bare, new_pos, strand = placed
         effect, other = project_lifted_alleles(strand, ref, alt)
-        if strand == "-":
-            # A complement reads the other strand in the same direction; the target reads
-            # it the other way, so a multi-base allele is reversed too (#479).
-            effect, other = effect[::-1], other[::-1]
         result[(chrom, pos, ref, alt)] = LiftedRow(new_bare, new_pos, effect, other, strand)
     if indels:
         raise _refusal(indels, from_build, to_build)
@@ -301,7 +294,7 @@ def _refusal(indels: list[SourceVariantKey], from_build: str, to_build: str) -> 
     return IndelLiftRefused(
         f"{len(indels)} indel(s) reached the {from_build}->{to_build} lift (e.g. {named}), "
         "which places a variant by its first base and would store an indel at a spelling "
-        "the target assembly does not carry. Lifting an indel needs ADR 0108 §2's span "
+        "the target assembly does not carry. Lifting an indel needs ADR 0108 §3's span "
         "projection, which is not built: lift the source to the release assembly by its "
         "spans, or leave its indels out of the source"
     )
@@ -310,18 +303,17 @@ def _refusal(indels: list[SourceVariantKey], from_build: str, to_build: str) -> 
 def _place_span(engine: Any, chrom: str, pos: int, length: int) -> tuple[str, int, str] | None:
     """Where the chain puts the ``length`` bases from ``pos``: ``(bare chrom, the span's
     leftmost 1-based position, strand)``, or ``None``. A one-base variant is `_place`'s.
-    A longer one is placed only when its last base lands ``length - 1`` bases from its
-    first, on the same contig and strand, in the strand's direction: a span the chain
-    breaks, or carries across a block boundary, is placed nowhere rather than by its
-    first base (#479)."""
+    A longer one is placed by `span_target`, the span rule every lift shares: a span the
+    chain breaks, or carries across a block boundary, is placed nowhere rather than by
+    its first base (#479)."""
     first = _place(engine, chrom, pos)
     if first is None or length == 1:
         return first
     last = _place(engine, chrom, pos + length - 1)
-    step = length - 1 if first[2] == "+" else 1 - length
-    if last is None or last[0] != first[0] or last[2] != first[2] or last[1] != first[1] + step:
+    if last is None:
         return None
-    return first[0], min(first[1], last[1]), first[2]
+    placed = span_target(first, last, length)
+    return None if isinstance(placed, str) else placed
 
 
 def _place(engine: Any, chrom: str, pos: int) -> tuple[str, int, str] | None:
@@ -440,7 +432,7 @@ class LiftedAlleleCheck:
 def _complement(pair: frozenset[str]) -> frozenset[str]:
     """The pair as the other strand spells it: reverse-complemented, which for one base
     is its complement (#479)."""
-    return frozenset(allele.translate(_COMPLEMENT)[::-1] for allele in pair)
+    return frozenset(map(reverse_complement, pair))
 
 
 def require_lifted_alleles_match_reference(

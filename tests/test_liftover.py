@@ -19,6 +19,7 @@ from opengwasdb.build.liftover import (
     read_reference_alleles,
     require_lifted_alleles_match_reference,
 )
+from opengwasdb.readers.gwas_vcf import project_lifted_alleles
 from opengwasdb.variants.reference import UnmarkedArtifactError, read_variant_reference
 
 # Known good positions: hg19 1:100000 → hg38 1:100000 (identity in this region)
@@ -124,7 +125,7 @@ def test_build_liftover_lookup_complements_alleles_on_a_reverse_strand_mapping(t
     assert reversed_alid == f"2:{STRAND_CHAIN_SIZE - 1_000 + 1}:C:T"
 
 
-# ── An indel is refused, never placed by its first base (#479, ADR 0108 §2) ──
+# ── An indel is refused, never placed by its first base (#479, ADR 0108 §3) ──
 #
 # `write_two_strand_chain` mirrors chr2: hg19 2:1000 is hg38 2:999001. The insertion
 # A>AG there is, on the reverse strand, the insertion of C *before* the image of its
@@ -197,6 +198,45 @@ def test_a_substitution_whose_span_leaves_its_chain_block_is_not_placed(tmp_path
     assert rows[snv].position == 1_000  # the fixture places the first base
     assert straddling not in rows
     assert (attempts, failures) == (2, 1)
+
+
+# ── A multi-base pair checked on the other strand (#479) ─────────────────────
+#
+# hg19 2:1000-1001 `AA`>`CG` lands on the reverse-strand block at hg38 2:999000-999001,
+# where it reads `TT`>`CG`: each allele reverse-complemented. `CG` reads the same either
+# way; `AA` makes the pair asymmetric, so complementing without reversing gives `TT` and
+# `GC`, a pair the target does not carry at that span.
+
+_SUBSTITUTION_SOURCE = ("2", 1_000, "AA", "CG")
+
+
+def test_the_resolver_and_the_builder_project_a_multi_base_pair_alike(tmp_path):
+    """One projection for every lift (`project_lifted_alleles`), with no reversal added
+    after it by the builder: the resolver's answer is the builder's."""
+    chain = write_two_strand_chain(tmp_path / "hg19ToHg38.chain")
+    rows, _attempts, _failures = lifted_rows([_SUBSTITUTION_SOURCE], chain_file=chain)
+    row = rows[_SUBSTITUTION_SOURCE]
+    assert (row.position, row.strand) == (STRAND_CHAIN_SIZE - 1_000, "-")
+    assert (row.effect_allele, row.other_allele) == ("TT", "CG")
+    assert project_lifted_alleles("-", "AA", "CG") == ("TT", "CG")
+
+
+def test_a_multi_base_pair_lifted_unprojected_fails_against_the_reference(tmp_path):
+    """The lift check reads a stored pair on the other strand reverse-complemented: the
+    projected row is verified, and a row that kept the source's `AA`/`CG` on a
+    reverse-strand block fails. A check that complemented without reversing would read
+    that row as `TT`/`GC`, which the reference does not hold, and count it as another
+    variant at the site instead."""
+    chain = write_two_strand_chain(tmp_path / "hg19ToHg38.chain")
+    rows, _attempts, _failures = lifted_rows([_SUBSTITUTION_SOURCE], chain_file=chain)
+    projected = rows[_SUBSTITUTION_SOURCE]
+    reference = _reference(tmp_path, [f"2:{STRAND_CHAIN_SIZE - 1_000}:CG:TT"])
+    check = require_lifted_alleles_match_reference({_SUBSTITUTION_SOURCE: projected}, reference)
+    assert (check.n_verified, check.n_other_variant) == (1, 0)
+
+    unprojected = LiftedRow("2", projected.position, "AA", "CG", strand="-")
+    with pytest.raises(LiftedAlleleMismatchError, match="2:1000:AA:CG"):
+        require_lifted_alleles_match_reference({_SUBSTITUTION_SOURCE: unprojected}, reference)
 
 
 # ── Checking the lift against reference alleles (issue #284) ─────────────────
