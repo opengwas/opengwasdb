@@ -294,7 +294,7 @@ def test_the_rsid_index_is_sorted_with_its_rows_and_skips_unnamed_rows() -> None
     values, rows = rsid_index(rsids, named)
     assert values.tolist() == [10, 20, 30, 30]
     assert rows.tolist() == [2, 4, 0, 3]
-    assert values.dtype == np.uint32 and rows.dtype == np.uint32
+    assert values.dtype == np.uint32 and rows.dtype == np.int32
 
 
 def test_the_alias_index_keeps_pairs_whose_current_rsid_the_store_holds() -> None:

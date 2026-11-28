@@ -609,10 +609,12 @@ def _member(values: npt.NDArray[Any], sorted_set: npt.NDArray[Any]) -> npt.NDArr
 
 def rsid_index(
     rsids: npt.NDArray[np.uint32], named: npt.NDArray[np.bool_]
-) -> tuple[npt.NDArray[np.uint32], npt.NDArray[np.uint32]]:
+) -> tuple[npt.NDArray[np.uint32], npt.NDArray[np.int32]]:
     """A Store's integer rsid index (spec §4.0): the rsid of every named row, sorted, and
-    each one's row; rows of one rsid in row order."""
-    rows = np.flatnonzero(named).astype(np.uint32)
+    each one's row (int32, as the CPRA sidecar's order is); rows of one rsid in row order."""
+    if len(named) > np.iinfo(np.int32).max:
+        raise DbsnpError(f"{len(named)} rows: an rsid index row is an int32")
+    rows = np.flatnonzero(named).astype(np.int32)
     values = rsids[rows].astype(RSID_DTYPE)
     order = np.argsort(values, kind="stable")
     return values[order], rows[order]
@@ -693,21 +695,22 @@ class DbsnpRsids:
         named = np.zeros(len(cpras), dtype=bool)
         split = [split_cpra(c) for c in cpras]
         snv = np.array([len(r) == 1 and len(a) == 1 for _, _, r, a in split], dtype=bool)
-        self._lookup_snvs(split, np.flatnonzero(snv), rsid, named)
-        self._lookup_others(split, np.flatnonzero(~snv), rsid, named)
+        for which, find in (
+            (np.flatnonzero(snv), self._find_snvs),
+            (np.flatnonzero(~snv), self._find_others),
+        ):
+            hits, values = find([split[i] for i in which.tolist()])
+            named[which[hits]] = True
+            rsid[which[hits]] = values
         disputed = np.array([c in self.disputes for c in cpras], dtype=bool)
         return RsidLookup(rsid, named, disputed)
 
-    def _lookup_snvs(
-        self,
-        split: list[tuple[int, int, str, str]],
-        which: npt.NDArray[np.intp],
-        rsid: npt.NDArray[np.uint32],
-        named: npt.NDArray[np.bool_],
-    ) -> None:
-        if not len(which) or not len(self.snv_key):
-            return
-        rows = [split[i] for i in which.tolist()]
+    def _find_snvs(
+        self, rows: list[tuple[int, int, str, str]]
+    ) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.uint32]]:
+        """Which of ``rows`` (SNVs) the table holds, and their rsids."""
+        if not rows or not len(self.snv_key):
+            return np.zeros(0, dtype=np.intp), np.zeros(0, dtype=RSID_DTYPE)
         keys = snv_keys(
             [r[0] for r in rows],
             [r[1] for r in rows],
@@ -715,29 +718,26 @@ class DbsnpRsids:
             [BASE_CODE[r[3]] for r in rows],
         )
         at = np.minimum(np.searchsorted(self.snv_key, keys), len(self.snv_key) - 1)
-        hit = np.asarray(self.snv_key[at]) == keys
-        named[which[hit]] = True
-        rsid[which[hit]] = self.snv_rsid[at[hit]]
+        hits = np.flatnonzero(np.asarray(self.snv_key[at]) == keys)
+        return hits, np.asarray(self.snv_rsid[at[hits]], dtype=RSID_DTYPE)
 
-    def _lookup_others(
-        self,
-        split: list[tuple[int, int, str, str]],
-        which: npt.NDArray[np.intp],
-        rsid: npt.NDArray[np.uint32],
-        named: npt.NDArray[np.bool_],
-    ) -> None:
-        if not len(which):
-            return
-        sites = site_keys([split[i][0] for i in which], [split[i][1] for i in which])
-        low = np.searchsorted(self.other_site, sites, side="left")
-        high = np.searchsorted(self.other_site, sites, side="right")
-        for i, start, end in zip(which.tolist(), low.tolist(), high.tolist(), strict=True):
-            wanted = f"{split[i][2]}:{split[i][3]}".encode("ascii")
-            for row in range(start, end):
-                if self._alleles(row) == wanted:
-                    named[i] = True
-                    rsid[i] = self.other_rsid[row]
-                    break
+    def _find_others(
+        self, rows: list[tuple[int, int, str, str]]
+    ) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.uint32]]:
+        """Which of ``rows`` (not SNVs) the table holds, and their rsids: a site's
+        rows are found by one search, then compared on their ``REF:ALT`` bytes."""
+        sites = site_keys([r[0] for r in rows], [r[1] for r in rows])
+        low = np.searchsorted(self.other_site, sites, side="left").tolist()
+        high = np.searchsorted(self.other_site, sites, side="right").tolist()
+        hits: list[int] = []
+        values: list[int] = []
+        for i, (row, start, end) in enumerate(zip(rows, low, high, strict=True)):
+            wanted = f"{row[2]}:{row[3]}".encode("ascii")
+            found = [j for j in range(start, end) if self._alleles(j) == wanted]
+            if found:
+                hits.append(i)
+                values.append(int(self.other_rsid[found[0]]))
+        return np.asarray(hits, dtype=np.intp), np.asarray(values, dtype=RSID_DTYPE)
 
     def _alleles(self, row: int) -> bytes:
         return alleles_at(self.other_alleles_utf8, self.other_alleles_offsets, row)
