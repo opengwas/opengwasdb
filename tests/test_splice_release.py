@@ -289,23 +289,25 @@ def test_a_rho_matrix_that_records_no_overflow_only_analyses_is_refused(
         plan_splice(copy, drop=DROPPED)
 
 
+@pytest.mark.parametrize("column", ["completion_n_missing_total", "completion_n_imputed_total"])
 def test_a_kept_analysis_without_its_completion_counts_is_refused(
-    splice_seed: Path, tmp_path: Path
+    splice_seed: Path, tmp_path: Path, column: str
 ) -> None:
-    """`n_missing_off_panel` is restated from the kept rows' `completion_n_missing_total`;
-    a blank one is refused, never counted as 0."""
+    """`n_missing_off_panel` and `n_imputed` are restated from the kept rows'
+    `completion_n_missing_total` and `completion_n_imputed_total`; a blank one is refused,
+    never counted as 0."""
     copy = copied(splice_seed, tmp_path)
     path = copy / "analyses.tsv"
     header, *lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
     names = header.rstrip("\n").split("\t")
-    at, aid = names.index("completion_n_missing_total"), names.index("analysis_id")
+    at, aid = names.index(column), names.index("analysis_id")
     for n, line in enumerate(lines):
         cells = line.rstrip("\n").split("\t")
         if cells[aid] == "c":
             cells[at] = ""
             lines[n] = "\t".join(cells) + "\n"
     path.write_text(header + "".join(lines), encoding="utf-8")
-    with pytest.raises(SpliceError, match=r"completion_n_missing_total.*'c'"):
+    with pytest.raises(SpliceError, match=rf"{column}.*'c'"):
         plan_splice(copy, drop=DROPPED)
 
 
@@ -469,14 +471,36 @@ def test_the_completion_counts_are_the_kept_analyses(
     splice_seed: Path, spliced: dict[str, Any]
 ) -> None:
     """The Dense manifest's completion counts restate the kept Analyses', read from the
-    source's `analyses.tsv` and `completion_quality`."""
+    source's `analyses.tsv`: the cells each holds (#362), not its blocks' attempts, which
+    count the cells its crossover overwrote too."""
     source, quality = _rows(splice_seed), _quality(splice_seed)
-    kept_quality = [row for key, row in quality.items() if key[0] in KEPT]
+    held = sum(int(source[aid]["completion_n_imputed_total"]) for aid in KEPT)
+    attempted = sum(int(row["n_imputed"]) for key, row in quality.items() if key[0] in KEPT)
+    assert 0 < held < attempted, "the fixture's kept crossover overwrites an imputed attempt"
     completion = json.loads(
         (spliced["path"] / "dense" / "manifest.json").read_text())["provenance"]["completion"]
     assert completion["n_missing_off_panel"] == sum(
         int(source[aid]["completion_n_missing_total"]) for aid in KEPT)
-    assert completion["n_imputed"] == sum(int(row["n_imputed"]) for row in kept_quality) > 0
+    assert completion["n_imputed"] == held
+    root = json.loads((spliced["path"] / "manifest.json").read_text())["provenance"]
+    assert root["completion"]["n_imputed_dense"] == held
+
+
+def test_the_crossover_record_keeps_the_kept_analyses(
+    splice_seed: Path, spliced: dict[str, Any]
+) -> None:
+    """`crossover_overwritten` is indexed by `analysis_index`: the kept entries, in order."""
+    def record(release: Path) -> dict[str, list[int]]:
+        manifest = json.loads((release / "dense" / "manifest.json").read_text())
+        return manifest["provenance"]["completion"]["crossover_overwritten"]
+
+    source, index = record(splice_seed), {aid: int(r["analysis_index"])
+                                          for aid, r in _rows(splice_seed).items()}
+    assert any(source[k][index[aid]] for k in source for aid in KEPT)
+    assert any(source[k][index[aid]] for k in source for aid in DROPPED)
+    assert record(spliced["path"]) == {
+        k: [values[index[aid]] for aid in KEPT] for k, values in source.items()
+    }
 
 
 def test_the_overview_names_the_new_release(spliced: dict[str, Any]) -> None:
