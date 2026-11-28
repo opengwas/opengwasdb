@@ -4,3 +4,13 @@
   `ogquery.cpra`'s, and `FastaSequence` raises ogquery's `ContigNotHeld` and
   `PositionOutsideContig`. ogquery is pinned by git to its CPRA work
   (opengwas/ogquery#14) until the epic's release.
+- **`opengwasdb derive-byte-genome FASTA OUTPUT` derives the byte genome CPRA
+  formation reads REF from (issue #517, ogquery ADR 0003).** It reads every primary
+  contig of an indexed FASTA through `FastaSequence`, writes it with ogquery's
+  `write_byte_genome`, and records the FASTA's path, SHA-256 and sequence digest, the
+  command, the package version and the time in the sidecar. Nothing is published
+  until the digest computed from the written bytes is the FASTA's, and an existing
+  file is never overwritten. GRCh38's, from
+  `/data/opengwasdb/reference/grch38/GRCh38.primary.fa.gz`, is
+  `GRCh38.primary.bytes` beside it: 3,088,286,401 bases, sequence digest
+  `263979d2…789e258`, derived in 62 s.
