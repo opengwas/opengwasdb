@@ -2162,6 +2162,53 @@ def build_indexed_subset_command(
     )
 
 
+@app.command("derive-dbsnp-rsids")
+def derive_dbsnp_rsids_command(
+    vcf: Annotated[Path, typer.Argument(help="dbSNP's GRCh38 VCF (bgzipped, with its .tbi)")],
+    merged_json: Annotated[Path, typer.Argument(help="dbSNP's refsnp-merged.json.bz2")],
+    output: Annotated[Path, typer.Argument(help="The derived table's directory; must not exist")],
+    byte_genome: Annotated[
+        Path, typer.Option("--byte-genome", help="The GRCh38 byte genome CPRAs are formed on")
+    ],
+    workers: Annotated[int, typer.Option(help="Processes: one primary contig each")] = 8,
+) -> None:
+    """Derive the CPRA → rsid table and merged → current pairs a 0.4.0 build joins on (#524).
+
+    Each dbSNP row on GRCh38's 25 primary contigs is given its CPRA by ogquery's `to_cpra`
+    against BYTE_GENOME, one row per ALT; a CPRA dbSNP gives two current rsids is withheld
+    and listed, and a row that forms no CPRA, or one dbSNP spelt otherwise, is counted and
+    listed (ADR 0109). The table's provenance names the dbSNP files' checksums and the
+    byte genome's sequence digest. An existing OUTPUT is never overwritten.
+    """
+    import shlex
+
+    from ogquery.genome import ByteGenomeError
+
+    from opengwasdb.variants.dbsnp import DbsnpError, derive_dbsnp_rsids
+
+    arguments = [str(vcf), str(merged_json), str(output), "--byte-genome", str(byte_genome)]
+    command = shlex.join(
+        ["opengwasdb", "derive-dbsnp-rsids", *arguments, "--workers", str(workers)]
+    )
+    try:
+        derived = derive_dbsnp_rsids(
+            vcf, merged_json, byte_genome, output, command=command, version=__version__,
+            workers=workers,
+        )
+    except (FileExistsError, DbsnpError, ByteGenomeError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    provenance = derived.provenance
+    _echo_summary(
+        {
+            "path": str(derived.path),
+            "rows": provenance["rows"],
+            "disputes": provenance["derivation"]["counts"].get("disputes", 0),
+            "seconds": provenance["seconds"],
+        }
+    )
+
+
 @app.command("regenerate-overview")
 def regenerate_overview_command(store_path: Path) -> None:
     """Rewrite overview.html from a store's already-persisted data --
