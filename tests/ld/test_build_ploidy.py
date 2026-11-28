@@ -164,17 +164,40 @@ def test_an_x_build_records_its_ploidy_and_is_not_autosomes_only(tmp_path: Path)
     assert ploidy["x_pars_grch38"] == [[10_001, 2_781_479], [155_701_383, 156_030_895]]
 
 
+def _clump_and_proxies_answer(store_path: Path, chromosome: str) -> None:
+    """The store's first 50 variants clump among themselves, on `chromosome`, into fewer leads
+    than variants, and its first 5 have proxies."""
+    alids = table(store_path).alid.tolist()[:50]
+    assert len(alids) == 50, "the fixture store holds at least 50 variants"
+    with open_ld_store(store_path) as store:
+        clumps = store.clump(alids, np.linspace(30, 1, len(alids)), r2=0.1, kb=10_000)
+        found = store.proxies(alids[:5], r2=0.1, kb=3_000)
+    assert not clumps.absent, f"every {chromosome} variant asked for is in the store"
+    leads = set(clumps.lead.tolist())
+    assert leads <= set(alids) and 1 <= len(leads) < len(alids)
+    assert set(clumps.chrom.tolist()) == {chromosome}
+    assert not found.absent and len(found.proxy) > 0
+    assert {str(a).split(":")[0] for a in found.proxy} == {chromosome}
+
+
 def test_clump_and_proxies_answer_for_x_variants(tmp_path: Path) -> None:
     pgen = write(tmp_path / "x", "X", x_calls())
     opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
-    alids = table(tmp_path / "store").alid.tolist()[:50]
-    store = open_ld_store(tmp_path / "store")
-    clumps = store.clump(alids, np.linspace(30, 1, len(alids)), r2=0.1, kb=10_000)
-    assert not clumps.absent, "every X variant asked for is in the store"
-    assert set(clumps.lead.tolist()) <= set(alids) and len(set(clumps.lead.tolist())) >= 1
-    assert set(clumps.chrom.tolist()) == {"X"}
-    found = store.proxies(alids[:5], r2=0.1, kb=3_000)
-    assert not found.absent and len(found.proxy) > 0
+    _clump_and_proxies_answer(tmp_path / "store", "X")
+
+
+def test_clump_and_proxies_answer_for_mt_variants(tmp_path: Path) -> None:
+    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
+    pgen = write(tmp_path / "mt", "MT", calls, positions=mt_positions())
+    opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
+    _clump_and_proxies_answer(tmp_path / "store", "MT")
+
+
+def test_clump_and_proxies_answer_for_y_variants_in_a_y_store(tmp_path: Path) -> None:
+    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
+    pgen = write(tmp_path / "y", "Y", calls)
+    opengwasdb.ld.build(fx.inputs(pgen, keep=males_keep(tmp_path)), tmp_path / "store")
+    _clump_and_proxies_answer(tmp_path / "store", "Y")
 
 
 # ------------------------------------------------------------------------------ the PARs
