@@ -23,6 +23,7 @@ from extraction_fixtures import extract_from_manifest
 from liftover_fixtures import assert_strand_statistics, strand_vcf_rows, write_two_strand_chain
 from typer.testing import CliRunner
 
+from opengwasdb.build.liftover import IndelLiftRefused
 from opengwasdb.cli.main import app
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.query import query_store
@@ -1408,27 +1409,29 @@ def test_an_artifact_without_reoriented_keys_is_refused_with_a_re_extract_messag
     assert not store.exists(), "a refused build must leave no release"
 
 
-def test_a_reverse_strand_indel_keeps_its_two_pass_alid_through_the_artifact(tmp_path):
-    """Issue #354: a reverse-strand indel's complement can keep its alleles in
-    order -- hg19 `2:1000:A:AT` lifts to `T/TA` -- so it re-orients no statistic
-    and still moves its ALID. A build routed by the artifact stores it where the
-    two-pass build does, with the same sign."""
+def test_a_lifted_indel_is_refused_by_the_build_and_by_extraction(tmp_path):
+    """Issue #479, ADR 0108 §2: a lift places a variant by its first base, which for
+    hg19 `2:1000:A:AT` on the reverse-strand block gave `2:999001:T:TA` -- the anchor's
+    image, complemented and not reversed, where the inserted `A` in fact precedes it.
+    Until the span lift exists, a two-pass build and a Variant Reference extraction
+    both refuse the indel, naming it, and write nothing (issue #354's pin of the old
+    spelling is retired)."""
     chain = write_two_strand_chain(tmp_path / "hg19ToHg38.chain")
     vcf = _make_vcf(
         tmp_path, "reverse_indel", ["2\t1000\t.\tA\tAT\t.\tPASS\t.\tES:SE:AF\t0.2:0.1:0.2\n"]
     )
     manifest = _make_manifest(tmp_path, [("indel", vcf, "", "")])
+    store = tmp_path / "two-pass.opengwasdb"
+    artifact = tmp_path / "lifted.variant-ref.tsv.gz"
 
-    two_pass, artifact, single_pass = _built_two_pass_and_from_its_artifact(
-        tmp_path, manifest, chain
-    )
-
-    with query_store(two_pass) as query:
-        assert {v["alid"] for v in query.variants_table().values()} == {"2:999001:T:TA"}
-    reference = read_variant_reference(artifact)
-    assert reference.source_lookup == {("2", 1_000, "A", "AT"): "2:999001:T:TA"}
-    assert reference.reoriented == frozenset()
-    _assert_dense_stores_data_identical(two_pass, single_pass)
+    with pytest.raises(IndelLiftRefused, match="2:1000:A:AT"):
+        build_dense_from_vcf_manifest(
+            manifest, store, store_id="s", release_id="r", chain_file=chain
+        )
+    with pytest.raises(IndelLiftRefused, match="2:1000:A:AT"):
+        extract_from_manifest(manifest, artifact, chain_file=chain, n_workers=2)
+    assert not store.exists()
+    assert not artifact.exists()
 
 
 def _built_two_pass_and_from_its_artifact(

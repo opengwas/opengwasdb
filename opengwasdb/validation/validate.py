@@ -215,6 +215,7 @@ _BEFORE_FIDELITY: tuple[Rule, ...] = (
     *completion_rules.CHECKS,
     *sequence_rules.RULES,
     by_variant_rules.COUNTS,
+    sequence_rules.OVERFLOW_ASSOCIATED,
     *association_rules.PRESENCE_RULES,
     *completion_rules.RULES,
     *association_rules.EAF_RULES,

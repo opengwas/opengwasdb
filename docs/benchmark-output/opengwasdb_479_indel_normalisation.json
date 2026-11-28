@@ -1,0 +1,5542 @@
+{
+  "tool": "benchmarks/measure_indel_normalisation.py",
+  "argv": [
+    "benchmarks/measure_indel_normalisation.py",
+    "--source-fasta",
+    "/data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz",
+    "--work",
+    "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479",
+    "--store",
+    "OGS-00001=/data/opengwasdb/stores/OGS-00001/store.opengwasdb",
+    "--store",
+    "OGS-00003=/data/opengwasdb/stores/OGS-00003/store.opengwasdb",
+    "--store",
+    "OGS-00004=/data/opengwasdb/stores/OGS-00004/store.opengwasdb",
+    "--store",
+    "OGS-00005=/data/opengwasdb/stores/OGS-00005/store.opengwasdb",
+    "--store",
+    "OGS-00006=/data/opengwasdb/stores/OGS-00006/store.opengwasdb",
+    "--store",
+    "OGS-00007=/data/opengwasdb/stores/OGS-00007/store.opengwasdb",
+    "--store",
+    "OGS-00009=/data/opengwasdb/stores/OGS-00009/store.opengwasdb",
+    "--store",
+    "OGS-00011=/data/opengwasdb/stores/OGS-00011/store.opengwasdb",
+    "--store",
+    "OGS-00012=/data/opengwasdb/stores/OGS-00012/store.opengwasdb",
+    "--store",
+    "OGS-00013=/data/opengwasdb/stores/OGS-00013/store.opengwasdb",
+    "--store",
+    "OGS-00014=/data/opengwasdb/stores/OGS-00014/store.opengwasdb",
+    "--store",
+    "OGS-00015=/data/opengwasdb/stores/OGS-00015/store.opengwasdb",
+    "--store",
+    "OGS-00016=/data/opengwasdb/stores/OGS-00016/store.opengwasdb",
+    "--store",
+    "OGS-00017=/data/opengwasdb/stores/OGS-00017/store.opengwasdb",
+    "--store",
+    "OGS-00024=/data/opengwasdb/stores/OGS-00024/store.opengwasdb",
+    "--store",
+    "OGS-00025=/data/opengwasdb/stores/OGS-00025/store.opengwasdb",
+    "--store",
+    "OGS-00026=/data/opengwasdb/stores/OGS-00026/store.opengwasdb",
+    "--store",
+    "OGS-00027=/data/opengwasdb/stores/OGS-00027/store.opengwasdb",
+    "--store",
+    "OGS-00032=/data/opengwasdb/stores/OGS-00032/store.opengwasdb",
+    "--store",
+    "OGS-00033=/data/opengwasdb/stores/OGS-00033/store.opengwasdb",
+    "--observed-predecessor",
+    "OGS-00009=/data/opengwasdb/stores/OGS-00009/replaced/20261023T190459Z/store.opengwasdb",
+    "--panel-table",
+    "ukb-eur=/data/opengwasdb/reference/ld/ukb/indel_reference.tsv.gz",
+    "--panel-table",
+    "hgdp1kgp-AFR=/data/opengwasdb/reference/hgdp1kgp-hg38/panel/AFR/indel_reference.tsv.gz",
+    "--panel-table",
+    "hgdp1kgp-EAS=/data/opengwasdb/reference/hgdp1kgp-hg38/panel/EAS/indel_reference.tsv.gz",
+    "--panel-table",
+    "hgdp1kgp-EUR=/data/opengwasdb/reference/hgdp1kgp-hg38/panel/EUR/indel_reference.tsv.gz",
+    "--panel-table",
+    "hgdp1kgp-SAS=/data/opengwasdb/reference/hgdp1kgp-hg38/panel/SAS/indel_reference.tsv.gz",
+    "--lift-source",
+    "panukb-hg19=/data/opengwasdb/work/ogld/scratch/10/variants-autosomes.tsv.bgz",
+    "--dropped-indels",
+    "dropped-OGS-00004=/data/opengwasdb/stores/OGS-00004/store.opengwasdb.admission",
+    "--dropped-indels",
+    "dropped-OGS-00005=/data/opengwasdb/stores/OGS-00005/store.opengwasdb.admission",
+    "--dropped-indels",
+    "dropped-OGS-00006=/data/opengwasdb/stores/OGS-00006/store.opengwasdb.admission",
+    "--dropped-indels",
+    "dropped-OGS-00011=/data/opengwasdb/stores/OGS-00011/store.opengwasdb.admission",
+    "--dropped-indels",
+    "dropped-OGS-00024=/data/opengwasdb/stores/OGS-00024/store.opengwasdb.admission",
+    "--dropped-indels",
+    "dropped-OGS-00025=/data/opengwasdb/stores/OGS-00025/store.opengwasdb.admission",
+    "--dropped-indels",
+    "dropped-OGS-00026=/data/opengwasdb/stores/OGS-00026/store.opengwasdb.admission",
+    "--dropped-indels",
+    "dropped-OGS-00032=/data/opengwasdb/stores/OGS-00032/store.opengwasdb.admission",
+    "--dropped-indels",
+    "dropped-OGS-00033=/data/opengwasdb/stores/OGS-00033/store.opengwasdb.admission",
+    "--workers",
+    "7",
+    "--output",
+    "docs/benchmark-output/opengwasdb_479_indel_normalisation.json"
+  ],
+  "host_load_start": {
+    "load_1m": 118.78,
+    "load_5m": 120.06,
+    "load_15m": 131.94,
+    "cpus": 224
+  },
+  "worktree_clean": true,
+  "commit": "739f8759",
+  "measured_at": "2026-11-27T19:28:50.171828+00:00",
+  "opengwasdb_path": "/data/opengwasdb/work/orchestrate/opengwasdb-367/worktrees/479/opengwasdb",
+  "opengwasdb_fingerprint": "58865e92365085fade275f123fc10648a46e796f7cbcbb054bdeec056082b41f",
+  "bcftools": [
+    "bcftools 1.24",
+    "Using htslib 1.24"
+  ],
+  "reference": {
+    "source": "/data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz",
+    "source_sha256": "c1dd87068c254eb53d944f71e51d1311964fce8de24d6fc0effc9c61c01527d4",
+    "derived": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa",
+    "derived_sha256": "a586c5360dfdf6ebd74001ba2334319b47bc5a6801d5046581118e8ad29dfca9",
+    "derivation": "chr1-22, chrX, chrY, chrM renamed 1-22, X, Y, MT; upper-cased",
+    "contigs": [
+      "1",
+      "10",
+      "11",
+      "12",
+      "13",
+      "14",
+      "15",
+      "16",
+      "17",
+      "18",
+      "19",
+      "2",
+      "20",
+      "21",
+      "22",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9",
+      "MT",
+      "X",
+      "Y"
+    ]
+  },
+  "workers": 7,
+  "load": [
+    {
+      "seconds": 0.0,
+      "load_1m": 115.12,
+      "load_5m": 119.28,
+      "load_15m": 131.62,
+      "cpus": 224
+    },
+    {
+      "seconds": 30.0,
+      "load_1m": 136.26,
+      "load_5m": 123.44,
+      "load_15m": 132.58,
+      "cpus": 224
+    },
+    {
+      "seconds": 60.0,
+      "load_1m": 164.9,
+      "load_5m": 131.89,
+      "load_15m": 135.12,
+      "cpus": 224
+    },
+    {
+      "seconds": 90.0,
+      "load_1m": 157.14,
+      "load_5m": 132.94,
+      "load_15m": 135.35,
+      "cpus": 224
+    },
+    {
+      "seconds": 120.0,
+      "load_1m": 179.32,
+      "load_5m": 140.73,
+      "load_15m": 137.88,
+      "cpus": 224
+    },
+    {
+      "seconds": 150.0,
+      "load_1m": 175.93,
+      "load_5m": 143.92,
+      "load_15m": 139.04,
+      "cpus": 224
+    },
+    {
+      "seconds": 180.0,
+      "load_1m": 201.2,
+      "load_5m": 151.36,
+      "load_15m": 141.58,
+      "cpus": 224
+    },
+    {
+      "seconds": 210.0,
+      "load_1m": 234.45,
+      "load_5m": 166.28,
+      "load_15m": 146.97,
+      "cpus": 224
+    },
+    {
+      "seconds": 240.0,
+      "load_1m": 187.21,
+      "load_5m": 161.13,
+      "load_15m": 145.86,
+      "cpus": 224
+    },
+    {
+      "seconds": 270.0,
+      "load_1m": 173.63,
+      "load_5m": 160.52,
+      "load_15m": 146.16,
+      "cpus": 224
+    },
+    {
+      "seconds": 300.0,
+      "load_1m": 150.72,
+      "load_5m": 156.07,
+      "load_15m": 145.12,
+      "cpus": 224
+    },
+    {
+      "seconds": 330.0,
+      "load_1m": 130.87,
+      "load_5m": 150.89,
+      "load_15m": 143.76,
+      "cpus": 224
+    },
+    {
+      "seconds": 360.0,
+      "load_1m": 128.08,
+      "load_5m": 148.56,
+      "load_15m": 143.22,
+      "cpus": 224
+    },
+    {
+      "seconds": 390.0,
+      "load_1m": 124.02,
+      "load_5m": 145.52,
+      "load_15m": 142.37,
+      "cpus": 224
+    },
+    {
+      "seconds": 420.0,
+      "load_1m": 121.27,
+      "load_5m": 142.48,
+      "load_15m": 141.44,
+      "cpus": 224
+    },
+    {
+      "seconds": 450.0,
+      "load_1m": 106.01,
+      "load_5m": 136.5,
+      "load_15m": 139.47,
+      "cpus": 224
+    },
+    {
+      "seconds": 480.0,
+      "load_1m": 95.45,
+      "load_5m": 131.29,
+      "load_15m": 137.66,
+      "cpus": 224
+    },
+    {
+      "seconds": 510.0,
+      "load_1m": 101.58,
+      "load_5m": 129.47,
+      "load_15m": 136.85,
+      "cpus": 224
+    },
+    {
+      "seconds": 540.0,
+      "load_1m": 112.49,
+      "load_5m": 129.48,
+      "load_15m": 136.62,
+      "cpus": 224
+    },
+    {
+      "seconds": 570.0,
+      "load_1m": 116.35,
+      "load_5m": 129.06,
+      "load_15m": 136.27,
+      "cpus": 224
+    },
+    {
+      "seconds": 600.0,
+      "load_1m": 123.0,
+      "load_5m": 129.41,
+      "load_15m": 136.16,
+      "cpus": 224
+    },
+    {
+      "seconds": 630.0,
+      "load_1m": 124.24,
+      "load_5m": 129.51,
+      "load_15m": 136.0,
+      "cpus": 224
+    },
+    {
+      "seconds": 660.0,
+      "load_1m": 153.93,
+      "load_5m": 136.92,
+      "load_15m": 138.3,
+      "cpus": 224
+    },
+    {
+      "seconds": 690.0,
+      "load_1m": 131.59,
+      "load_5m": 133.18,
+      "load_15m": 137.01,
+      "cpus": 224
+    },
+    {
+      "seconds": 720.0,
+      "load_1m": 178.27,
+      "load_5m": 143.81,
+      "load_15m": 140.39,
+      "cpus": 224
+    },
+    {
+      "seconds": 750.0,
+      "load_1m": 159.6,
+      "load_5m": 142.61,
+      "load_15m": 140.1,
+      "cpus": 224
+    },
+    {
+      "seconds": 780.0,
+      "load_1m": 136.98,
+      "load_5m": 138.96,
+      "load_15m": 138.98,
+      "cpus": 224
+    },
+    {
+      "seconds": 810.0,
+      "load_1m": 116.28,
+      "load_5m": 133.69,
+      "load_15m": 137.22,
+      "cpus": 224
+    },
+    {
+      "seconds": 840.0,
+      "load_1m": 122.55,
+      "load_5m": 133.41,
+      "load_15m": 137.01,
+      "cpus": 224
+    },
+    {
+      "seconds": 870.0,
+      "load_1m": 111.28,
+      "load_5m": 129.58,
+      "load_15m": 135.62,
+      "cpus": 224
+    },
+    {
+      "seconds": 900.0,
+      "load_1m": 107.68,
+      "load_5m": 126.85,
+      "load_15m": 134.51,
+      "cpus": 224
+    },
+    {
+      "seconds": 930.0,
+      "load_1m": 121.5,
+      "load_5m": 128.36,
+      "load_15m": 134.77,
+      "cpus": 224
+    },
+    {
+      "seconds": 960.0,
+      "load_1m": 116.59,
+      "load_5m": 126.54,
+      "load_15m": 133.96,
+      "cpus": 224
+    },
+    {
+      "seconds": 990.0,
+      "load_1m": 117.14,
+      "load_5m": 125.39,
+      "load_15m": 133.32,
+      "cpus": 224
+    },
+    {
+      "seconds": 1020.0,
+      "load_1m": 121.32,
+      "load_5m": 125.58,
+      "load_15m": 133.13,
+      "cpus": 224
+    },
+    {
+      "seconds": 1050.0,
+      "load_1m": 101.25,
+      "load_5m": 120.0,
+      "load_15m": 131.02,
+      "cpus": 224
+    },
+    {
+      "seconds": 1080.0,
+      "load_1m": 86.88,
+      "load_5m": 114.39,
+      "load_15m": 128.78,
+      "cpus": 224
+    },
+    {
+      "seconds": 1110.0,
+      "load_1m": 97.97,
+      "load_5m": 114.35,
+      "load_15m": 128.31,
+      "cpus": 224
+    },
+    {
+      "seconds": 1140.0,
+      "load_1m": 100.13,
+      "load_5m": 113.11,
+      "load_15m": 127.44,
+      "cpus": 224
+    },
+    {
+      "seconds": 1170.0,
+      "load_1m": 87.86,
+      "load_5m": 108.81,
+      "load_15m": 125.55,
+      "cpus": 224
+    },
+    {
+      "seconds": 1177.5,
+      "load_1m": 84.07,
+      "load_5m": 107.37,
+      "load_15m": 124.9,
+      "cpus": 224
+    }
+  ],
+  "sources": [
+    {
+      "label": "OGS-00001",
+      "kind": "store",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00001/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "ragged",
+        "completion_state": "reference_completed",
+        "completion_n_variants_new": 31727,
+        "converted_deviations": [],
+        "variants_tsv_sha256": "66434655e67ab25b9dfc341af4eecff0d1e383af5bb1c7fcecf7b0f5be7a8a6d",
+        "blank_source_alid_rows": 31727,
+        "indel_spelling": "reference_first",
+        "blank_rows_are": "completion_added: the blank rows number provenance.completion.n_variants_new"
+      },
+      "n_variants": 118103,
+      "counts": {
+        "completion_added": {
+          "full_respelt": 12962,
+          "full_widened": 12962,
+          "indels": 16102,
+          "normalised": 16102,
+          "reading_deletion_both": 7632,
+          "reading_insertion_a1": 2894,
+          "reading_insertion_both": 5576,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 16102,
+          "vcf_respelt": 0
+        }
+      },
+      "full_justification_widening": {
+        "<=50": 2148,
+        "<=20": 3689,
+        "<=5": 1936,
+        "<=1": 1900,
+        "<=0": 3140,
+        "<=2": 1110,
+        "<=100": 65,
+        "<=10": 2113,
+        "<=500": 1
+      },
+      "examples": {},
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 16102,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 1.0
+    },
+    {
+      "label": "OGS-00003",
+      "kind": "store",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00003/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "completion_state": "observed_only",
+        "completion_n_variants_new": null,
+        "converted_deviations": [],
+        "variants_tsv_sha256": "ccd977e7d7ebfdadd12dff320febc9182001e3a34b486d1ee5de742c698b90a0",
+        "blank_source_alid_rows": 0,
+        "indel_spelling": "reference_first",
+        "blank_rows_are": "none"
+      },
+      "n_variants": 21327043,
+      "counts": {
+        "observed": {
+          "full_respelt": 1646090,
+          "full_widened": 1646090,
+          "indels": 1944298,
+          "normalised": 1944298,
+          "reading_deletion_both": 1071568,
+          "reading_insertion_a1": 166649,
+          "reading_insertion_both": 706081,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 1944298,
+          "vcf_respelt": 0
+        }
+      },
+      "full_justification_widening": {
+        "<=2": 180862,
+        "<=5": 322465,
+        "<=100": 5429,
+        "<=1": 221790,
+        "<=0": 298208,
+        "<=10": 408395,
+        "<=20": 299460,
+        "<=50": 207620,
+        "<=500": 69
+      },
+      "examples": {},
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 1944298,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 109.3
+    },
+    {
+      "label": "OGS-00004",
+      "kind": "store",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00004/store.opengwasdb",
+        "format_version": "0.2.2",
+        "primary_layout": "hybrid",
+        "completion_state": "observed_only",
+        "completion_n_variants_new": null,
+        "converted_deviations": [],
+        "variants_tsv_sha256": "8d45b4b3f89dcf3002c219f5d601471a1a7f9a4e850a1e16cd5469babd37824b",
+        "blank_source_alid_rows": 0,
+        "indel_spelling": "reference_first",
+        "blank_rows_are": "none"
+      },
+      "n_variants": 23726262,
+      "counts": {
+        "merges": {
+          "alids_collapsing": 575,
+          "alids_observed": 1150,
+          "groups": 575,
+          "groups_observed": 575
+        },
+        "observed": {
+          "full_respelt": 3005848,
+          "full_widened": 3005847,
+          "indels": 3373064,
+          "normalised": 3373064,
+          "reading_deletion_both": 1646355,
+          "reading_insertion_a1": 362957,
+          "reading_insertion_both": 1363747,
+          "reading_unanchored_a1": 5,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 3373064,
+          "vcf_respelt": 1074,
+          "vcf_shifted": 853,
+          "vcf_trimmed": 221
+        }
+      },
+      "full_justification_widening": {
+        "<=5": 303442,
+        "<=2": 158709,
+        "<=0": 367217,
+        "<=1": 272431,
+        "<=50": 786627,
+        "<=10": 418663,
+        "<=20": 1025555,
+        "<=100": 40363,
+        "<=500": 57
+      },
+      "examples": {
+        "merge_observed": [
+          "10:102173130:A:AAAAAC + 10:102173151:A:AAAACA -> 10:102173130:A:AAAAAC",
+          "10:105468239:T:TGTGTGTGTGTGTGC + 10:105468240:G:GTGTGTGTGTGTGCG -> 10:105468239:T:TGTGTGTGTGTGTGC",
+          "10:110284795:G:GTTC + 10:110284795:GTTC:GTTCTTC -> 10:110284795:G:GTTC",
+          "10:115109159:CT:C + 10:115109167:TT:T -> 10:115109159:CT:C",
+          "10:127418246:T:TGGAAGAAAGGTTCACGGAGGAGCAGGAAGCCTGCCCCAGA + 10:127418261:C:CGGAGGAGCAGGAAGCCTGCCCCAGAGGAAGAAAGGTTCAC -> 10:127418246:T:TGGAAGAAAGGTTCACGGAGGAGCAGGAAGCCTGCCCCAGA",
+          "10:128583220:A:AGTACGTAAGAATGTTCCTTCCCTGTGCT + 10:128583240:C:CCCTGTGCTGTACGTAAGAATGTTCCTTC -> 10:128583220:A:AGTACGTAAGAATGTTCCTTCCCTGTGCT",
+          "10:131250390:C:CTATTTTCCTTTTCTTATTTATGCTTCTCCACTTCTT + 10:131250399:T:TTTTCTTATTTATGCTTCTCCACTTCTTTATTTTCCT -> 10:131250390:C:CTATTTTCCTTTTCTTATTTATGCTTCTCCACTTCTT",
+          "10:132854323:GTGTTT:G + 10:132854325:GTTTTG:G -> 10:132854323:GTGTTT:G"
+        ],
+        "observed_vcf_shifted": [
+          "1:4243449:A:ATCA -> 1:4243448:G:GATC",
+          "1:7392894:A:AATCA -> 1:7392870:G:GATCA",
+          "1:8220163:A:AAAAAAAAAAAAA -> 1:8220156:T:TAAAAAAAAAAAA",
+          "1:8235819:A:AATAA -> 1:8235797:C:CAAAT",
+          "1:8333035:C:CGCAGACGCACACTTCACTCGGCC -> 1:8333020:G:GACACTTCACTCGGCCGCAGACGC",
+          "1:10851903:C:CCTCTC -> 1:10851899:A:ATCTCC",
+          "1:11071604:T:TCCCCCCCT -> 1:11071603:T:TTCCCCCCC",
+          "1:15234970:A:AAAACA -> 1:15234969:A:AAAAAC"
+        ],
+        "observed_vcf_trimmed": [
+          "1:11650722:CGCG:CGCGGCG -> 1:11650722:C:CGCG",
+          "1:35020471:TA:TAA -> 1:35020471:T:TA",
+          "1:40302811:TGGAGGGAG:TGGAGGGAGGGAG -> 1:40302811:T:TGGAG",
+          "1:43198648:TA:TAA -> 1:43198648:T:TA",
+          "1:45700203:GA:GAA -> 1:45700203:G:GA",
+          "1:47115467:GAA:GA -> 1:47115467:GA:G",
+          "1:66959811:AT:ATT -> 1:66959811:A:AT",
+          "1:93119313:CTT:CT -> 1:93119313:CT:C"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 3373064,
+          "split": 0,
+          "joined": 0,
+          "realigned": 1074,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 147.1
+    },
+    {
+      "label": "OGS-00005",
+      "kind": "store",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00005/store.opengwasdb",
+        "format_version": "0.2.2",
+        "primary_layout": "hybrid",
+        "completion_state": "observed_only",
+        "completion_n_variants_new": null,
+        "converted_deviations": [],
+        "variants_tsv_sha256": "2150f089dbe475a0a38645598dcb33a1283003101d39c4d5d8767a69963f77db",
+        "blank_source_alid_rows": 0,
+        "indel_spelling": "reference_first",
+        "blank_rows_are": "none"
+      },
+      "n_variants": 18483436,
+      "counts": {
+        "observed": {
+          "full_respelt": 3058372,
+          "full_widened": 3058369,
+          "indels": 3486042,
+          "normalised": 3486041,
+          "reading_deletion_a2": 1,
+          "reading_deletion_both": 1704648,
+          "reading_insertion_a1": 395130,
+          "reading_insertion_both": 1386257,
+          "reading_unanchored_a1": 6,
+          "ref_mismatch_excluded": 1,
+          "roll_capped": 0,
+          "unanchored_delins": 3,
+          "unanchored_delins_vcf_respelt": 3,
+          "vcf_agrees_with_rolls": 3486038,
+          "vcf_respelt": 6,
+          "vcf_shifted": 3
+        }
+      },
+      "full_justification_widening": {
+        "<=5": 317177,
+        "<=2": 170883,
+        "<=0": 427669,
+        "<=1": 303023,
+        "<=50": 784950,
+        "<=10": 420923,
+        "<=20": 1021034,
+        "<=100": 40322,
+        "<=500": 57
+      },
+      "examples": {
+        "observed_ref_mismatch": [
+          "19:54219157:ACGT:A"
+        ],
+        "observed_unanchored_delins": [
+          "4:107053172:GTGTCACATAGTGGGAGGAAATATTTGGAAACGAAATCTCCAGGCACTCTTTGAATTGTATCACGTAAGAGATCTCAAATCCTAAGATTCTTATTGGATAAATAATTTTTGAATTAGTGGATGCCATTTGAAAGACAATGCACTATCAGTGCATGAGAA:GC -> 4:107053173:TGTCACATAGTGGGAGGAAATATTTGGAAACGAAATCTCCAGGCACTCTTTGAATTGTATCACGTAAGAGATCTCAAATCCTAAGATTCTTATTGGATAAATAATTTTTGAATTAGTGGATGCCATTTGAAAGACAATGCACTATCAGTGCATGAGAA:C",
+          "15:73871864:AGCCTCCATGTGGTTGCTATGGGGCTTTTGTAATATGACTAAACTGTATTGGCTCATTTGGGGAAGGGTTATCACCTACAATTCACAGATAGGATGCCAGAGGTTAAAAGAAGTTCAGTAGTTGATCTATGTTCACCATGTTCGTTTTAGAAGCCAGGTTGAATTGAGCCCTCAGATGTTTCC:ATT -> 15:73871865:GCCTCCATGTGGTTGCTATGGGGCTTTTGTAATATGACTAAACTGTATTGGCTCATTTGGGGAAGGGTTATCACCTACAATTCACAGATAGGATGCCAGAGGTTAAAAGAAGTTCAGTAGTTGATCTATGTTCACCATGTTCGTTTTAGAAGCCAGGTTGAATTGAGCCCTCAGATGTTTCC:TT",
+          "15:79552557:AACAGTACATCTACTAGACTTATTTCAAATCTTGTAATGCAAAAATATGGATTACTTTTTCTTTTAAAGTATATGTAGTCGGTCTGTAAGCAAAAAATCATCATATGCTAAATCATAAAGAAAACACTGGTGAGTACCTT:ATAG -> 15:79552558:ACAGTACATCTACTAGACTTATTTCAAATCTTGTAATGCAAAAATATGGATTACTTTTTCTTTTAAAGTATATGTAGTCGGTCTGTAAGCAAAAAATCATCATATGCTAAATCATAAAGAAAACACTGGTGAGTACCTT:TAG"
+        ],
+        "observed_vcf_shifted": [
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G -> 5:1842757:AACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGG:A",
+          "5:2454278:CGACACACACAGACACAGATACACACAGACACACTTAGACACAAATGCAAAAGCACACACAAACACACACAGACACAGACACAGGCAGACACAGACACACACAGACCCAGACACACAGAGACACACACACAAACACACACAGGCACAGACACACACAGACACACACAGGCACACAGACACAGGCAGACATACACACAAATACATACACAGACACAGACACACACGGAT:T -> 5:2454193:ACACAGACACACACAGACACACACAGGCACACAGACACAGGCAGACATACACACAAATACATACACAGACACAGACACACACGGACGACACACACAGACACAGATACACACAGACACACTTAGACACAAATGCAAAAGCACACACAAACACACACAGACACAGACACAGGCAGACACAGACACACACAGACCCAGACACACAGAGACACACACACAAACACACACAGG:A",
+          "17:83047462:AAAGAAATTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAATTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATCAATCCTTATCAAAGAACAAGAAATTTAAGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATCAATCCTTATCAAAGAAC:C -> 17:83047402:GTAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATCAATCCTTATCAAAGAAAAAGAAATTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAATTTAGGTCTATAATAAATCCCTACCAAAGAATAAGAAACTTAGGTCTATAATCAATCCTTATCAAAGAACAAGAAATTTAAGTCTA:G"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 3486041,
+          "split": 0,
+          "joined": 0,
+          "realigned": 6,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 132.0
+    },
+    {
+      "label": "OGS-00006",
+      "kind": "store",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00006/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "ragged",
+        "completion_state": "reference_completed",
+        "completion_n_variants_new": 567032,
+        "converted_deviations": [],
+        "variants_tsv_sha256": "1e49325b706a9cabb6771980187b9defc4096402c65f37188d9e2fed847ad516",
+        "blank_source_alid_rows": 567032,
+        "indel_spelling": "reference_first",
+        "blank_rows_are": "completion_added: the blank rows number provenance.completion.n_variants_new"
+      },
+      "n_variants": 12058872,
+      "counts": {
+        "completion_added": {
+          "full_respelt": 390724,
+          "full_widened": 390724,
+          "indels": 471223,
+          "normalised": 471223,
+          "reading_deletion_both": 325947,
+          "reading_insertion_a1": 30291,
+          "reading_insertion_both": 114985,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 471223,
+          "vcf_respelt": 0
+        }
+      },
+      "full_justification_widening": {
+        "<=10": 109378,
+        "<=0": 80499,
+        "<=1": 75359,
+        "<=5": 114052,
+        "<=2": 65740,
+        "<=20": 23420,
+        "<=50": 2771,
+        "<=100": 4
+      },
+      "examples": {},
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 471223,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 50.5
+    },
+    {
+      "label": "OGS-00007",
+      "kind": "store",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00007/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "ragged",
+        "completion_state": "observed_only",
+        "completion_n_variants_new": null,
+        "converted_deviations": [],
+        "variants_tsv_sha256": "f7254b8f65b02ccf2a65928e3d47c1cee5bbccefa4e7e4a4ce0e39ccd86575f5",
+        "blank_source_alid_rows": 0,
+        "indel_spelling": "reference_first",
+        "blank_rows_are": "none"
+      },
+      "n_variants": 159816,
+      "counts": {},
+      "full_justification_widening": {},
+      "examples": {},
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 0,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 0.5
+    },
+    {
+      "label": "OGS-00009",
+      "kind": "store",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00009/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "completion_state": "reference_completed",
+        "completion_n_variants_new": 1343372,
+        "converted_deviations": [
+          "variant_table.indel_order",
+          "variant_table.source_alid",
+          "side_tables.se_exceptions_rounded",
+          "variant_table.lifted_contig"
+        ],
+        "variants_tsv_sha256": "696abc4bd5fd58024abf31bae1e3ea462b03fd80aa56d93bcc7413b8daf8b8b0",
+        "blank_source_alid_rows": 11191070,
+        "indel_spelling": "sorted",
+        "blank_rows_are": "observed where the observed-only predecessor /data/opengwasdb/stores/OGS-00009/replaced/20261023T190459Z/store.opengwasdb holds them (0 indels), else completion_added"
+      },
+      "n_variants": 11191070,
+      "counts": {
+        "completion_added": {
+          "full_respelt": 509708,
+          "full_widened": 509708,
+          "indels": 648392,
+          "normalised": 648392,
+          "reading_insertion_a1": 38253,
+          "reading_insertion_both": 610139,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 648392,
+          "vcf_respelt": 0
+        },
+        "orientation": {
+          "both_fit_rows": 610139,
+          "readings_disagree": 0
+        }
+      },
+      "full_justification_widening": {
+        "<=10": 152507,
+        "<=0": 138684,
+        "<=1": 88015,
+        "<=5": 137749,
+        "<=2": 78873,
+        "<=20": 43782,
+        "<=50": 8765,
+        "<=100": 17
+      },
+      "examples": {},
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 648392,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 84.4
+    },
+    {
+      "label": "OGS-00011",
+      "kind": "store",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00011/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "hybrid",
+        "completion_state": "reference_completed",
+        "completion_n_variants_new": null,
+        "converted_deviations": [],
+        "variants_tsv_sha256": "b9a95b23d03e921321daff3cae9e172f543d7220b998964c0e7f4d10534b6049",
+        "blank_source_alid_rows": 622,
+        "indel_spelling": "reference_first",
+        "blank_rows_are": "no_source: a Hybrid's completion adds no rows",
+        "no_source_check": {
+          "rows": 612,
+          "sampled": 612,
+          "sampled_rows_with_status": {
+            "imputed": 612
+          }
+        }
+      },
+      "n_variants": 47920732,
+      "counts": {
+        "merges": {
+          "alids_collapsing": 2974,
+          "alids_no_source+observed": 2,
+          "alids_observed": 5895,
+          "groups": 2923,
+          "groups_no_source+observed": 1,
+          "groups_observed": 2922
+        },
+        "no_source": {
+          "full_respelt": 596,
+          "full_widened": 596,
+          "indels": 612,
+          "normalised": 612,
+          "reading_deletion_both": 228,
+          "reading_insertion_a1": 5,
+          "reading_insertion_both": 379,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 612,
+          "vcf_respelt": 0
+        },
+        "observed": {
+          "full_respelt": 5455115,
+          "full_widened": 5453070,
+          "indels": 6471726,
+          "normalised": 6471716,
+          "reading_deletion_a2": 10,
+          "reading_deletion_both": 3501991,
+          "reading_insertion_a1": 744137,
+          "reading_insertion_both": 2223535,
+          "reading_unanchored_a1": 2053,
+          "ref_mismatch_excluded": 10,
+          "roll_capped": 0,
+          "unanchored_delins": 2041,
+          "unanchored_delins_vcf_respelt": 2041,
+          "vcf_agrees_with_rolls": 6469675,
+          "vcf_respelt": 7770,
+          "vcf_shifted": 5335,
+          "vcf_trimmed": 394
+        }
+      },
+      "full_justification_widening": {
+        "<=5": 850837,
+        "<=1": 759899,
+        "<=2": 461189,
+        "<=0": 1016621,
+        "<=50": 958557,
+        "<=10": 973664,
+        "<=100": 44890,
+        "<=20": 1404434,
+        "<=500": 195,
+        "<=1999": 1
+      },
+      "examples": {
+        "merge_no_source+observed": [
+          "1:151693086:G:GT + 1:151693086:GT:GTT -> 1:151693086:G:GT"
+        ],
+        "merge_observed": [
+          "10:100394646:T:TTTTG + 10:100394667:T:TTTGT -> 10:100394646:T:TTTTG",
+          "10:101877670:A:AT + 10:101877671:T:TT -> 10:101877670:A:AT",
+          "10:102173130:A:AAAAAC + 10:102173151:A:AAAACA -> 10:102173130:A:AAAAAC",
+          "10:102173130:A:AAAAACAAAAC + 10:102173151:A:AAAACAAAACA -> 10:102173130:A:AAAAACAAAAC",
+          "10:105282024:C:CTTCT + 10:105282036:T:TTTCT -> 10:105282024:C:CTTCT",
+          "10:105468239:T:TGTGTGTGTGTGTGC + 10:105468240:G:GTGTGTGTGTGTGCG -> 10:105468239:T:TGTGTGTGTGTGTGC",
+          "10:108045843:T:TAC + 10:108045845:C:CAC -> 10:108045843:T:TAC",
+          "10:108269699:T:TA + 10:108269700:A:AA -> 10:108269699:T:TA"
+        ],
+        "observed_ref_mismatch": [
+          "1:145895411:GTCTC:G",
+          "1:148965464:AC:A",
+          "1:206099604:CAGT:C",
+          "10:45972189:CG:C",
+          "11:65945725:CCCCGTCGGTGT:C",
+          "19:37886751:TCCTCCTCCTCCTCCCTTA:T",
+          "19:54219157:ACGT:A",
+          "21:10567813:TAA:T"
+        ],
+        "observed_unanchored_delins": [
+          "1:2922900:GAGAAC:GGAGT -> 1:2922901:AGAAC:GAGT",
+          "1:3428784:CGG:CC -> 1:3428785:GG:C",
+          "1:3954473:TCTGGTCCCTTTCTCTGGACCCTATTTCTC:TT -> 1:3954474:CTGGTCCCTTTCTCTGGACCCTATTTCTC:T",
+          "1:4065928:ACTTATTCAC:AT -> 1:4065929:CTTATTCAC:T",
+          "1:4353534:GTGTGTGT:GG -> 1:4353535:TGTGTGT:G",
+          "1:4553635:CGG:CA -> 1:4553636:GG:A",
+          "1:6403986:ATTCTTTTGATTTTTATAGAG:ACAT -> 1:6403987:TTCTTTTGATTTTTATAGAG:CAT",
+          "1:11223330:TATTA:TTAT -> 1:11223331:ATTA:TAT"
+        ],
+        "observed_vcf_shifted": [
+          "1:2260544:T:TTTT -> 1:2260535:C:CTTT",
+          "1:3026038:G:GTGG -> 1:3026035:A:ATGG",
+          "1:3225579:C:CGCGC -> 1:3225573:T:TGCGC",
+          "1:4243449:A:ATCA -> 1:4243448:G:GATC",
+          "1:4243449:A:ATCACA -> 1:4243448:G:GATCAC",
+          "1:4243449:A:ATCTCA -> 1:4243448:G:GATCTC",
+          "1:5501179:A:ATA -> 1:5501177:T:TTA",
+          "1:6942089:A:ATA -> 1:6942087:T:TTA"
+        ],
+        "observed_vcf_trimmed": [
+          "1:1629572:TG:TGG -> 1:1629572:T:TG",
+          "1:7969450:GA:GAAA -> 1:7969450:G:GAA",
+          "1:9024947:GGCCCACCTTGT:GGCCCACCTTGTGCCCACCTTGT -> 1:9024947:G:GGCCCACCTTGT",
+          "1:11650722:CGCG:CGCGGCG -> 1:11650722:C:CGCG",
+          "1:16029082:TGGG:TGGGG -> 1:16029082:T:TG",
+          "1:32595233:AT:ATT -> 1:32595233:A:AT",
+          "1:35020471:TA:TAA -> 1:35020471:T:TA",
+          "1:40302811:TGGAGGGAG:TGGAGGGAGGGAG -> 1:40302811:T:TGGAG"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 6472328,
+          "split": 0,
+          "joined": 0,
+          "realigned": 7770,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 1,
+        "analyses_observed_and_imputed": 72,
+        "examples": [
+          {
+            "alids": [
+              "1:151693086:G:GT",
+              "1:151693086:GT:GTT"
+            ],
+            "rows": [
+              2064887,
+              2064889
+            ],
+            "analyses_observed_and_imputed": 72
+          }
+        ]
+      },
+      "seconds": 329.8
+    },
+    {
+      "label": "OGS-00012",
+      "kind": "store",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00012/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "completion_state": "reference_completed",
+        "completion_n_variants_new": 411060,
+        "converted_deviations": [
+          "variant_table.indel_order",
+          "side_tables.se_exceptions_rounded"
+        ],
+        "variants_tsv_sha256": "6d8170b916e82d5854b4ce8f39c565b7fcdd0ddf53973e40af2f32b7c917ec93",
+        "blank_source_alid_rows": 411060,
+        "indel_spelling": "sorted",
+        "blank_rows_are": "completion_added: the blank rows number provenance.completion.n_variants_new"
+      },
+      "n_variants": 20548967,
+      "counts": {
+        "completion_added": {
+          "full_respelt": 243998,
+          "full_widened": 243998,
+          "indels": 258962,
+          "normalised": 258962,
+          "reading_insertion_a1": 15795,
+          "reading_insertion_both": 243167,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 258962,
+          "vcf_respelt": 0
+        },
+        "merges": {
+          "alids_collapsing": 3,
+          "alids_completion_added+observed": 6,
+          "groups": 3,
+          "groups_completion_added+observed": 3
+        },
+        "observed": {
+          "full_respelt": 712680,
+          "full_widened": 712680,
+          "indels": 1035390,
+          "normalised": 1035378,
+          "reading_insertion_a1": 73699,
+          "reading_insertion_both": 961679,
+          "reading_insertion_neither": 12,
+          "ref_mismatch_excluded": 12,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 1035378,
+          "vcf_respelt": 213,
+          "vcf_shifted": 213
+        },
+        "orientation": {
+          "both_fit_rows": 1204846,
+          "readings_disagree": 0
+        }
+      },
+      "full_justification_widening": {
+        "<=1": 138267,
+        "<=20": 163130,
+        "<=0": 337662,
+        "<=10": 295366,
+        "<=2": 122066,
+        "<=5": 221243,
+        "<=50": 16557,
+        "<=100": 49
+      },
+      "examples": {
+        "merge_completion_added+observed": [
+          "17:7990923:A:AAAAC + 17:7990947:C:CAAAC -> 17:7990923:A:AAAAC",
+          "7:21867834:G:GT + 7:21867839:T:TT -> 7:21867834:G:GT",
+          "9:134382268:G:GGTGT + 9:134382292:T:TGTGT -> 9:134382268:G:GGTGT"
+        ],
+        "observed_ref_mismatch": [
+          "7:73374436:C:CA",
+          "7:100958528:A:ATC",
+          "7:142427952:A:AAT",
+          "8:116205117:A:ATTC",
+          "9:133325713:C:CA",
+          "13:100973572:A:ATAAT",
+          "14:22556693:T:TC",
+          "15:22986147:T:TTA"
+        ],
+        "observed_vcf_shifted": [
+          "1:8289649:T:TCTTTCTTTCTTTT -> 1:8289646:C:CTTTCTTTCTTTCT",
+          "1:11071604:T:TCCCCCCCT -> 1:11071603:T:TTCCCCCCC",
+          "1:44130323:G:GCCCCCG -> 1:44130322:G:GGCCCCC",
+          "1:45312968:C:CTTTTTTTC -> 1:45312967:C:CCTTTTTTT",
+          "1:50713250:T:TAAGAAATAATGAAACAGT -> 1:50713232:A:AAAGAAATAATGAAACAGT",
+          "1:53132738:T:TGT -> 1:53132737:T:TTG",
+          "1:54666607:A:ATTTTTTTTTTA -> 1:54666605:C:CTATTTTTTTTT",
+          "1:78351895:A:ATTA -> 1:78351894:G:GATT"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 1294340,
+          "split": 0,
+          "joined": 0,
+          "realigned": 213,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 3,
+        "analyses_observed_and_imputed": 4992,
+        "examples": [
+          {
+            "alids": [
+              "17:7990923:A:AAAAC",
+              "17:7990947:C:CAAAC"
+            ],
+            "rows": [
+              18039129,
+              18039131
+            ],
+            "analyses_observed_and_imputed": 1669
+          },
+          {
+            "alids": [
+              "7:21867834:G:GT",
+              "7:21867839:T:TT"
+            ],
+            "rows": [
+              9285859,
+              9285861
+            ],
+            "analyses_observed_and_imputed": 1669
+          },
+          {
+            "alids": [
+              "9:134382268:G:GGTGT",
+              "9:134382292:T:TGTGT"
+            ],
+            "rows": [
+              12274203,
+              12274204
+            ],
+            "analyses_observed_and_imputed": 1654
+          }
+        ]
+      },
+      "seconds": 102.8
+    },
+    {
+      "label": "OGS-00013",
+      "kind": "store",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00013/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "completion_state": "reference_completed",
+        "completion_n_variants_new": 3236003,
+        "converted_deviations": [
+          "variant_table.indel_order",
+          "side_tables.se_exceptions_rounded"
+        ],
+        "variants_tsv_sha256": "e5b18038cb8e54e84fbef1f974786d94a1451b50fc38ce1b8bb027ecbb75f0f9",
+        "blank_source_alid_rows": 3236003,
+        "indel_spelling": "sorted",
+        "blank_rows_are": "completion_added: the blank rows number provenance.completion.n_variants_new"
+      },
+      "n_variants": 40200979,
+      "counts": {
+        "completion_added": {
+          "full_respelt": 2224886,
+          "full_widened": 2224886,
+          "indels": 2459696,
+          "normalised": 2459696,
+          "reading_insertion_a1": 292192,
+          "reading_insertion_both": 2167502,
+          "reading_unanchored_a1": 1,
+          "reading_unanchored_a2": 1,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 2459696,
+          "vcf_respelt": 2,
+          "vcf_shifted": 2
+        },
+        "merges": {
+          "alids_collapsing": 29,
+          "alids_completion_added+observed": 58,
+          "groups": 29,
+          "groups_completion_added+observed": 29
+        },
+        "observed": {
+          "full_respelt": 1031681,
+          "full_widened": 1031681,
+          "indels": 1556310,
+          "normalised": 1556289,
+          "reading_insertion_a1": 102354,
+          "reading_insertion_both": 1453935,
+          "reading_insertion_neither": 21,
+          "ref_mismatch_excluded": 21,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 1556289,
+          "vcf_respelt": 359,
+          "vcf_shifted": 359
+        },
+        "orientation": {
+          "both_fit_rows": 3621437,
+          "readings_disagree": 0
+        }
+      },
+      "full_justification_widening": {
+        "<=5": 464972,
+        "<=1": 366514,
+        "<=0": 759418,
+        "<=20": 962101,
+        "<=2": 247949,
+        "<=50": 577984,
+        "<=100": 18956,
+        "<=10": 618035,
+        "<=500": 56
+      },
+      "examples": {
+        "completion_added_vcf_shifted": [
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G -> 5:1842757:A:AACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGG",
+          "10:121584395:G:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG -> 10:121584355:A:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG"
+        ],
+        "merge_completion_added+observed": [
+          "11:74410487:T:TAAATAAAATAAAATAAAATA + 11:74410505:A:ATAAAATAAAATAAAATAAAA -> 11:74410487:T:TAAATAAAATAAAATAAAATA",
+          "11:99168578:T:TCAAAACAAAA + 11:99168594:C:CAAAACAAAAC -> 11:99168578:T:TCAAAACAAAA",
+          "13:34858465:T:TTTTG + 13:34858483:T:TTGTT -> 13:34858465:T:TTTTG",
+          "15:29065004:A:AGTGTGTGT + 15:29065026:T:TGTGTGTGT -> 15:29065004:A:AGTGTGTGT",
+          "16:70454657:A:AGCGCCCCTT + 16:70454678:G:GCCCCTTGCG -> 16:70454657:A:AGCGCCCCTT",
+          "17:13174172:A:ACTT + 17:13174176:C:CTTC -> 17:13174172:A:ACTT",
+          "17:72932292:T:TTTATTATTATTATTATTATTATTA + 17:72932308:T:TTATTATTATTATTATTATTATTAT -> 17:72932292:T:TTTATTATTATTATTATTATTATTA",
+          "19:1327808:T:TTTTA + 19:1327828:A:ATTTA -> 19:1327808:T:TTTTA"
+        ],
+        "observed_ref_mismatch": [
+          "1:206412644:C:CT",
+          "7:73374436:C:CA",
+          "7:100958528:A:ATC",
+          "7:142357420:C:CTA",
+          "7:142383280:A:AATAT",
+          "7:142410597:G:GAT",
+          "7:142427952:A:AAT",
+          "7:142519402:T:TTA"
+        ],
+        "observed_vcf_shifted": [
+          "1:5499546:T:TAGAT -> 1:5499526:A:AAGAT",
+          "1:8289649:T:TCTTTCTTTCTTTT -> 1:8289646:C:CTTTCTTTCTTTCT",
+          "1:11071604:T:TCCCCCCCT -> 1:11071603:T:TTCCCCCCC",
+          "1:14300268:A:ATTTA -> 1:14300259:A:AATTT",
+          "1:45312968:C:CTTTTTTTC -> 1:45312967:C:CCTTTTTTT",
+          "1:50713250:T:TAAGAAATAATGAAACAGT -> 1:50713232:A:AAAGAAATAATGAAACAGT",
+          "1:53132738:T:TGT -> 1:53132737:T:TTG",
+          "1:54666607:A:ATTTTTTTTTTA -> 1:54666605:C:CTATTTTTTTTT"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 4015985,
+          "split": 0,
+          "joined": 0,
+          "realigned": 361,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 29,
+        "analyses_observed_and_imputed": 39336,
+        "examples": [
+          {
+            "alids": [
+              "11:74410487:T:TAAATAAAATAAAATAAAATA",
+              "11:74410505:A:ATAAAATAAAATAAAATAAAA"
+            ],
+            "rows": [
+              27036875,
+              27036882
+            ],
+            "analyses_observed_and_imputed": 1368
+          },
+          {
+            "alids": [
+              "11:99168578:T:TCAAAACAAAA",
+              "11:99168594:C:CAAAACAAAAC"
+            ],
+            "rows": [
+              27411409,
+              27411412
+            ],
+            "analyses_observed_and_imputed": 1368
+          },
+          {
+            "alids": [
+              "13:34858465:T:TTTTG",
+              "13:34858483:T:TTGTT"
+            ],
+            "rows": [
+              30143252,
+              30143253
+            ],
+            "analyses_observed_and_imputed": 1368
+          },
+          {
+            "alids": [
+              "15:29065004:A:AGTGTGTGT",
+              "15:29065026:T:TGTGTGTGT"
+            ],
+            "rows": [
+              32692111,
+              32692116
+            ],
+            "analyses_observed_and_imputed": 1367
+          },
+          {
+            "alids": [
+              "16:70454657:A:AGCGCCCCTT",
+              "16:70454678:G:GCCCCTTGCG"
+            ],
+            "rows": [
+              34634088,
+              34634090
+            ],
+            "analyses_observed_and_imputed": 1368
+          },
+          {
+            "alids": [
+              "17:13174172:A:ACTT",
+              "17:13174176:C:CTTC"
+            ],
+            "rows": [
+              35269061,
+              35269064
+            ],
+            "analyses_observed_and_imputed": 1261
+          },
+          {
+            "alids": [
+              "17:72932292:T:TTTATTATTATTATTATTATTATTA",
+              "17:72932308:T:TTATTATTATTATTATTATTATTAT"
+            ],
+            "rows": [
+              36008249,
+              36008253
+            ],
+            "analyses_observed_and_imputed": 1301
+          },
+          {
+            "alids": [
+              "19:1327808:T:TTTTA",
+              "19:1327828:A:ATTTA"
+            ],
+            "rows": [
+              37339867,
+              37339868
+            ],
+            "analyses_observed_and_imputed": 1353
+          }
+        ]
+      },
+      "seconds": 226.1
+    },
+    {
+      "label": "OGS-00014",
+      "kind": "store",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00014/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "completion_state": "reference_completed",
+        "completion_n_variants_new": 2520199,
+        "converted_deviations": [
+          "variant_table.indel_order",
+          "side_tables.se_exceptions_rounded"
+        ],
+        "variants_tsv_sha256": "8ec060c80a8d3ce0c9314eb6a996f7719afbceaf7e79922ac10d7560085a9dd1",
+        "blank_source_alid_rows": 2520199,
+        "indel_spelling": "sorted",
+        "blank_rows_are": "completion_added: the blank rows number provenance.completion.n_variants_new"
+      },
+      "n_variants": 30380465,
+      "counts": {
+        "completion_added": {
+          "full_respelt": 1822394,
+          "full_widened": 1822394,
+          "indels": 1982980,
+          "normalised": 1982980,
+          "reading_insertion_a1": 247658,
+          "reading_insertion_both": 1735322,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 1982980,
+          "vcf_respelt": 0
+        },
+        "merges": {
+          "alids_collapsing": 26,
+          "alids_completion_added+observed": 52,
+          "groups": 26,
+          "groups_completion_added+observed": 26
+        },
+        "observed": {
+          "full_respelt": 923977,
+          "full_widened": 923977,
+          "indels": 1380152,
+          "normalised": 1380133,
+          "reading_insertion_a1": 93552,
+          "reading_insertion_both": 1286581,
+          "reading_insertion_neither": 19,
+          "ref_mismatch_excluded": 19,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 1380133,
+          "vcf_respelt": 313,
+          "vcf_shifted": 313
+        },
+        "orientation": {
+          "both_fit_rows": 3021903,
+          "readings_disagree": 0
+        }
+      },
+      "full_justification_widening": {
+        "<=2": 206410,
+        "<=5": 389007,
+        "<=10": 541748,
+        "<=1": 308223,
+        "<=20": 817864,
+        "<=0": 616742,
+        "<=50": 466096,
+        "<=100": 16953,
+        "<=500": 70
+      },
+      "examples": {
+        "merge_completion_added+observed": [
+          "10:92930504:A:AAATAATAATAATAAT + 10:92930525:T:TAATAATAATAATAAT -> 10:92930504:A:AAATAATAATAATAAT",
+          "11:74410487:T:TAAATAAAATAAAATAAAATA + 11:74410505:A:ATAAAATAAAATAAAATAAAA -> 11:74410487:T:TAAATAAAATAAAATAAAATA",
+          "11:99168578:T:TCAAAACAAAA + 11:99168594:C:CAAAACAAAAC -> 11:99168578:T:TCAAAACAAAA",
+          "13:34858465:T:TTTTG + 13:34858483:T:TTGTT -> 13:34858465:T:TTTTG",
+          "14:88130996:T:TTATATATATATATATA + 14:88131007:T:TATATATATATATATAT -> 14:88130996:T:TTATATATATATATATA",
+          "16:70454657:A:AGCGCCCCTT + 16:70454678:G:GCCCCTTGCG -> 16:70454657:A:AGCGCCCCTT",
+          "17:72932292:T:TTTATTATTATTATTATTATTATTA + 17:72932308:T:TTATTATTATTATTATTATTATTAT -> 17:72932292:T:TTTATTATTATTATTATTATTATTA",
+          "19:1327808:T:TTTTA + 19:1327828:A:ATTTA -> 19:1327808:T:TTTTA"
+        ],
+        "observed_ref_mismatch": [
+          "1:206412644:C:CT",
+          "7:73374436:C:CA",
+          "7:142383280:A:AATAT",
+          "7:142410597:G:GAT",
+          "7:142427952:A:AAT",
+          "7:142519402:T:TTA",
+          "8:2353835:C:CTATA",
+          "8:116205117:A:ATTC"
+        ],
+        "observed_vcf_shifted": [
+          "1:5499546:T:TAGAT -> 1:5499526:A:AAGAT",
+          "1:8289649:T:TCTTTCTTTCTTTT -> 1:8289646:C:CTTTCTTTCTTTCT",
+          "1:11071604:T:TCCCCCCCT -> 1:11071603:T:TTCCCCCCC",
+          "1:45312968:C:CTTTTTTTC -> 1:45312967:C:CCTTTTTTT",
+          "1:50713250:T:TAAGAAATAATGAAACAGT -> 1:50713232:A:AAAGAAATAATGAAACAGT",
+          "1:53132738:T:TGT -> 1:53132737:T:TTG",
+          "1:54666607:A:ATTTTTTTTTTA -> 1:54666605:C:CTATTTTTTTTT",
+          "1:69949982:A:ATTTA -> 1:69949978:C:CTTTA"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 3363113,
+          "split": 0,
+          "joined": 0,
+          "realigned": 313,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 26,
+        "analyses_observed_and_imputed": 21390,
+        "examples": [
+          {
+            "alids": [
+              "10:92930504:A:AAATAATAATAATAAT",
+              "10:92930525:T:TAATAATAATAATAAT"
+            ],
+            "rows": [
+              19129961,
+              19129964
+            ],
+            "analyses_observed_and_imputed": 848
+          },
+          {
+            "alids": [
+              "11:74410487:T:TAAATAAAATAAAATAAAATA",
+              "11:74410505:A:ATAAAATAAAATAAAATAAAA"
+            ],
+            "rows": [
+              20393894,
+              20393899
+            ],
+            "analyses_observed_and_imputed": 846
+          },
+          {
+            "alids": [
+              "11:99168578:T:TCAAAACAAAA",
+              "11:99168594:C:CAAAACAAAAC"
+            ],
+            "rows": [
+              20673590,
+              20673593
+            ],
+            "analyses_observed_and_imputed": 850
+          },
+          {
+            "alids": [
+              "13:34858465:T:TTTTG",
+              "13:34858483:T:TTGTT"
+            ],
+            "rows": [
+              22741813,
+              22741814
+            ],
+            "analyses_observed_and_imputed": 850
+          },
+          {
+            "alids": [
+              "14:88130996:T:TTATATATATATATATA",
+              "14:88131007:T:TATATATATATATATAT"
+            ],
+            "rows": [
+              24385311,
+              24385322
+            ],
+            "analyses_observed_and_imputed": 850
+          },
+          {
+            "alids": [
+              "16:70454657:A:AGCGCCCCTT",
+              "16:70454678:G:GCCCCTTGCG"
+            ],
+            "rows": [
+              26138756,
+              26138760
+            ],
+            "analyses_observed_and_imputed": 850
+          },
+          {
+            "alids": [
+              "17:72932292:T:TTTATTATTATTATTATTATTATTA",
+              "17:72932308:T:TTATTATTATTATTATTATTATTAT"
+            ],
+            "rows": [
+              27170004,
+              27170007
+            ],
+            "analyses_observed_and_imputed": 438
+          },
+          {
+            "alids": [
+              "19:1327808:T:TTTTA",
+              "19:1327828:A:ATTTA"
+            ],
+            "rows": [
+              28175800,
+              28175802
+            ],
+            "analyses_observed_and_imputed": 730
+          }
+        ]
+      },
+      "seconds": 194.9
+    },
+    {
+      "label": "OGS-00015",
+      "kind": "store",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00015/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "completion_state": "reference_completed",
+        "completion_n_variants_new": 2314706,
+        "converted_deviations": [
+          "variant_table.indel_order",
+          "side_tables.se_exceptions_rounded"
+        ],
+        "variants_tsv_sha256": "a442f83407a1cc68b67456bab33a9405e299d63fe3d02f60c55607da6a81eb48",
+        "blank_source_alid_rows": 2314706,
+        "indel_spelling": "sorted",
+        "blank_rows_are": "completion_added: the blank rows number provenance.completion.n_variants_new"
+      },
+      "n_variants": 11650615,
+      "counts": {
+        "completion_added": {
+          "full_respelt": 1460697,
+          "full_widened": 1460697,
+          "indels": 1619608,
+          "normalised": 1619608,
+          "reading_insertion_a1": 205423,
+          "reading_insertion_both": 1414182,
+          "reading_unanchored_a1": 1,
+          "reading_unanchored_a2": 2,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 1619608,
+          "vcf_respelt": 3,
+          "vcf_shifted": 3
+        },
+        "merges": {
+          "alids_collapsing": 15,
+          "alids_completion_added+observed": 30,
+          "groups": 15,
+          "groups_completion_added+observed": 15
+        },
+        "observed": {
+          "full_respelt": 443636,
+          "full_widened": 443636,
+          "indels": 613031,
+          "normalised": 613023,
+          "reading_insertion_a1": 49164,
+          "reading_insertion_both": 563859,
+          "reading_insertion_neither": 8,
+          "ref_mismatch_excluded": 8,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 613023,
+          "vcf_respelt": 92,
+          "vcf_shifted": 92
+        },
+        "orientation": {
+          "both_fit_rows": 1978041,
+          "readings_disagree": 0
+        }
+      },
+      "full_justification_widening": {
+        "<=2": 109349,
+        "<=5": 208590,
+        "<=1": 187967,
+        "<=10": 325643,
+        "<=20": 624594,
+        "<=0": 328298,
+        "<=50": 430637,
+        "<=100": 17513,
+        "<=500": 40
+      },
+      "examples": {
+        "completion_added_vcf_shifted": [
+          "8:144021716:C:GCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTATCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAC -> 8:144021675:C:CTCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAGCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTA",
+          "10:735488:ACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAGGAGGCTCCAGACCCGGGACAGAGTGAGGCT:T -> 10:735458:T:TGAGGCTCCAGACCCGGGACAGAGTGAGGCACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAG",
+          "10:121584395:G:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG -> 10:121584355:A:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG"
+        ],
+        "merge_completion_added+observed": [
+          "11:74410487:T:TAAATAAAATAAAATAAAATA + 11:74410505:A:ATAAAATAAAATAAAATAAAA -> 11:74410487:T:TAAATAAAATAAAATAAAATA",
+          "11:99168578:T:TCAAAACAAAA + 11:99168594:C:CAAAACAAAAC -> 11:99168578:T:TCAAAACAAAA",
+          "19:1327808:T:TTTTA + 19:1327828:A:ATTTA -> 19:1327808:T:TTTTA",
+          "1:50713232:A:AAAGAAATAATGAAACAGT + 1:50713250:T:TAAGAAATAATGAAACAGT -> 1:50713232:A:AAAGAAATAATGAAACAGT",
+          "21:32161476:T:TTTTGTTTG + 21:32161500:G:GTTTGTTTG -> 21:32161476:T:TTTTGTTTG",
+          "3:104309002:A:AAAAC + 3:104309022:C:CAAAC -> 3:104309002:A:AAAAC",
+          "3:166210134:A:ATCTG + 3:166210154:G:GTCTG -> 3:166210134:A:ATCTG",
+          "3:34916038:C:CATTTATTTATTTATTT + 3:34916055:A:ATTTATTTATTTATTTA -> 3:34916038:C:CATTTATTTATTTATTT"
+        ],
+        "observed_ref_mismatch": [
+          "7:73374436:C:CA",
+          "7:142427952:A:AAT",
+          "9:133325713:C:CA",
+          "13:100973572:A:ATAAT",
+          "14:22556693:T:TC",
+          "15:22986147:T:TTA",
+          "17:36779983:A:ATTTCTT",
+          "22:27688775:C:CT"
+        ],
+        "observed_vcf_shifted": [
+          "1:11071604:T:TCCCCCCCT -> 1:11071603:T:TTCCCCCCC",
+          "1:45312968:C:CTTTTTTTC -> 1:45312967:C:CCTTTTTTT",
+          "1:50713250:T:TAAGAAATAATGAAACAGT -> 1:50713232:A:AAAGAAATAATGAAACAGT",
+          "1:78351895:A:ATTA -> 1:78351894:G:GATT",
+          "1:105008145:C:CTTC -> 1:105008142:T:TTTC",
+          "1:109632406:T:TGT -> 1:109632405:C:CTG",
+          "1:156562327:G:GCCCCCCCGG -> 1:156562326:T:TGCCCCCCCG",
+          "1:164854945:C:CTC -> 1:164854930:C:CCT"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 2232631,
+          "split": 0,
+          "joined": 0,
+          "realigned": 95,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 15,
+        "analyses_observed_and_imputed": 3555,
+        "examples": [
+          {
+            "alids": [
+              "11:74410487:T:TAAATAAAATAAAATAAAATA",
+              "11:74410505:A:ATAAAATAAAATAAAATAAAA"
+            ],
+            "rows": [
+              7813886,
+              7813887
+            ],
+            "analyses_observed_and_imputed": 241
+          },
+          {
+            "alids": [
+              "11:99168578:T:TCAAAACAAAA",
+              "11:99168594:C:CAAAACAAAAC"
+            ],
+            "rows": [
+              7917267,
+              7917271
+            ],
+            "analyses_observed_and_imputed": 241
+          },
+          {
+            "alids": [
+              "19:1327808:T:TTTTA",
+              "19:1327828:A:ATTTA"
+            ],
+            "rows": [
+              10805326,
+              10805327
+            ],
+            "analyses_observed_and_imputed": 216
+          },
+          {
+            "alids": [
+              "1:50713232:A:AAAGAAATAATGAAACAGT",
+              "1:50713250:T:TAAGAAATAATGAAACAGT"
+            ],
+            "rows": [
+              222573,
+              222575
+            ],
+            "analyses_observed_and_imputed": 241
+          },
+          {
+            "alids": [
+              "21:32161476:T:TTTTGTTTG",
+              "21:32161500:G:GTTTGTTTG"
+            ],
+            "rows": [
+              11417608,
+              11417609
+            ],
+            "analyses_observed_and_imputed": 231
+          },
+          {
+            "alids": [
+              "3:104309002:A:AAAAC",
+              "3:104309022:C:CAAAC"
+            ],
+            "rows": [
+              2307446,
+              2307447
+            ],
+            "analyses_observed_and_imputed": 231
+          },
+          {
+            "alids": [
+              "3:166210134:A:ATCTG",
+              "3:166210154:G:GTCTG"
+            ],
+            "rows": [
+              2563489,
+              2563491
+            ],
+            "analyses_observed_and_imputed": 241
+          },
+          {
+            "alids": [
+              "3:34916038:C:CATTTATTTATTTATTT",
+              "3:34916055:A:ATTTATTTATTTATTTA"
+            ],
+            "rows": [
+              2033377,
+              2033380
+            ],
+            "analyses_observed_and_imputed": 241
+          }
+        ]
+      },
+      "seconds": 119.3
+    },
+    {
+      "label": "OGS-00016",
+      "kind": "store",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00016/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "completion_state": "observed_only",
+        "completion_n_variants_new": null,
+        "converted_deviations": [
+          "variant_table.indel_order",
+          "side_tables.se_exceptions_rounded"
+        ],
+        "variants_tsv_sha256": "ae93eced8cf529a7e075d485e5f53ee27014c1164a4f6f8bb09da5a08239029f",
+        "blank_source_alid_rows": 0,
+        "indel_spelling": "sorted",
+        "blank_rows_are": "none"
+      },
+      "n_variants": 27929380,
+      "counts": {
+        "observed": {
+          "full_respelt": 931792,
+          "full_widened": 931792,
+          "indels": 1392224,
+          "normalised": 1392204,
+          "reading_insertion_a1": 94286,
+          "reading_insertion_both": 1297918,
+          "reading_insertion_neither": 20,
+          "ref_mismatch_excluded": 20,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 1392204,
+          "vcf_respelt": 318,
+          "vcf_shifted": 318
+        },
+        "orientation": {
+          "both_fit_rows": 1297918,
+          "readings_disagree": 0
+        }
+      },
+      "full_justification_widening": {
+        "<=10": 299844,
+        "<=20": 138974,
+        "<=2": 120858,
+        "<=0": 460412,
+        "<=5": 223502,
+        "<=1": 139370,
+        "<=50": 9211,
+        "<=100": 33
+      },
+      "examples": {
+        "observed_ref_mismatch": [
+          "1:206412644:C:CT",
+          "7:73374436:C:CA",
+          "7:100958528:A:ATC",
+          "7:142383280:A:AATAT",
+          "7:142410597:G:GAT",
+          "7:142427952:A:AAT",
+          "7:142519402:T:TTA",
+          "8:2353835:C:CTATA"
+        ],
+        "observed_vcf_shifted": [
+          "1:5499546:T:TAGAT -> 1:5499526:A:AAGAT",
+          "1:8289649:T:TCTTTCTTTCTTTT -> 1:8289646:C:CTTTCTTTCTTTCT",
+          "1:11071604:T:TCCCCCCCT -> 1:11071603:T:TTCCCCCCC",
+          "1:45312968:C:CTTTTTTTC -> 1:45312967:C:CCTTTTTTT",
+          "1:50713250:T:TAAGAAATAATGAAACAGT -> 1:50713232:A:AAAGAAATAATGAAACAGT",
+          "1:53132738:T:TGT -> 1:53132737:T:TTG",
+          "1:54666607:A:ATTTTTTTTTTA -> 1:54666605:C:CTATTTTTTTTT",
+          "1:69949982:A:ATTTA -> 1:69949978:C:CTTTA"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 1392204,
+          "split": 0,
+          "joined": 0,
+          "realigned": 318,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 122.5
+    },
+    {
+      "label": "OGS-00017",
+      "kind": "store",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00017/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "dense",
+        "completion_state": "reference_completed",
+        "completion_n_variants_new": 318878,
+        "converted_deviations": [
+          "variant_table.indel_order",
+          "side_tables.se_exceptions_rounded"
+        ],
+        "variants_tsv_sha256": "dcd01c26c3ef7a7ae5d998035aafbbd66f37e82cc852ba8d5026adb1433739d3",
+        "blank_source_alid_rows": 318878,
+        "indel_spelling": "sorted",
+        "blank_rows_are": "completion_added: the blank rows number provenance.completion.n_variants_new"
+      },
+      "n_variants": 21549493,
+      "counts": {
+        "completion_added": {
+          "full_respelt": 75139,
+          "full_widened": 75139,
+          "indels": 81098,
+          "normalised": 81098,
+          "reading_insertion_a1": 1836,
+          "reading_insertion_both": 79262,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 81098,
+          "vcf_respelt": 0
+        },
+        "observed": {
+          "full_respelt": 1466270,
+          "full_widened": 1466270,
+          "indels": 1847870,
+          "normalised": 1847870,
+          "reading_insertion_a1": 166649,
+          "reading_insertion_both": 1681221,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 1847870,
+          "vcf_respelt": 0
+        },
+        "orientation": {
+          "both_fit_rows": 1760483,
+          "readings_disagree": 0
+        }
+      },
+      "full_justification_widening": {
+        "<=2": 182445,
+        "<=0": 387559,
+        "<=5": 325990,
+        "<=100": 1810,
+        "<=10": 416661,
+        "<=20": 267785,
+        "<=1": 217308,
+        "<=50": 129373,
+        "<=500": 37
+      },
+      "examples": {},
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 1928968,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 113.8
+    },
+    {
+      "label": "OGS-00024",
+      "kind": "store",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00024/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "ragged",
+        "completion_state": "reference_completed",
+        "completion_n_variants_new": 5948146,
+        "converted_deviations": [],
+        "variants_tsv_sha256": "5645c3d624ecfc177269b4f3807d1097c3af2c90ffb5cb124d4cd3e06cfb9cb8",
+        "blank_source_alid_rows": 5948146,
+        "indel_spelling": "reference_first",
+        "blank_rows_are": "completion_added: the blank rows number provenance.completion.n_variants_new"
+      },
+      "n_variants": 12703501,
+      "counts": {
+        "completion_added": {
+          "full_respelt": 1872593,
+          "full_widened": 1872593,
+          "indels": 2210189,
+          "normalised": 2210189,
+          "reading_deletion_both": 1083468,
+          "reading_insertion_a1": 321866,
+          "reading_insertion_both": 804853,
+          "reading_unanchored_a1": 2,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 2210189,
+          "vcf_respelt": 2,
+          "vcf_shifted": 2
+        }
+      },
+      "full_justification_widening": {
+        "<=5": 278492,
+        "<=1": 247587,
+        "<=0": 337596,
+        "<=20": 529864,
+        "<=50": 325663,
+        "<=10": 334064,
+        "<=2": 146528,
+        "<=100": 10208,
+        "<=500": 187
+      },
+      "examples": {
+        "completion_added_vcf_shifted": [
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G -> 5:1842757:AACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGG:A",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 2210189,
+          "split": 0,
+          "joined": 0,
+          "realigned": 2,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 89.4
+    },
+    {
+      "label": "OGS-00025",
+      "kind": "store",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00025/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "ragged",
+        "completion_state": "reference_completed",
+        "completion_n_variants_new": 1164443,
+        "converted_deviations": [],
+        "variants_tsv_sha256": "c3e76042a52a97bd228b8f0686023c4a58a597ce43c19b21b5ce9f1fe562dab8",
+        "blank_source_alid_rows": 1164443,
+        "indel_spelling": "reference_first",
+        "blank_rows_are": "completion_added: the blank rows number provenance.completion.n_variants_new"
+      },
+      "n_variants": 2293885,
+      "counts": {
+        "completion_added": {
+          "full_respelt": 351113,
+          "full_widened": 351113,
+          "indels": 415581,
+          "normalised": 415581,
+          "reading_deletion_both": 197417,
+          "reading_insertion_a1": 68193,
+          "reading_insertion_both": 149968,
+          "reading_unanchored_a1": 3,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 415581,
+          "vcf_respelt": 3,
+          "vcf_shifted": 3
+        }
+      },
+      "full_justification_widening": {
+        "<=5": 51792,
+        "<=0": 64468,
+        "<=2": 27023,
+        "<=20": 96328,
+        "<=10": 60591,
+        "<=50": 65516,
+        "<=1": 47177,
+        "<=100": 2644,
+        "<=500": 42
+      },
+      "examples": {
+        "completion_added_vcf_shifted": [
+          "8:144021716:GCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTATCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAC:C -> 8:144021675:CTCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAGCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTA:C",
+          "10:735488:ACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAGGAGGCTCCAGACCCGGGACAGAGTGAGGCT:T -> 10:735458:TGAGGCTCCAGACCCGGGACAGAGTGAGGCACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAG:T",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 415581,
+          "split": 0,
+          "joined": 0,
+          "realigned": 3,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 14.4
+    },
+    {
+      "label": "OGS-00026",
+      "kind": "store",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00026/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "ragged",
+        "completion_state": "reference_completed",
+        "completion_n_variants_new": 1463508,
+        "converted_deviations": [],
+        "variants_tsv_sha256": "f856c36406e9e3d4b4070a493d816b8acc007101f7866536d347bb2b9ff7e78a",
+        "blank_source_alid_rows": 1463508,
+        "indel_spelling": "reference_first",
+        "blank_rows_are": "completion_added: the blank rows number provenance.completion.n_variants_new"
+      },
+      "n_variants": 2746673,
+      "counts": {
+        "completion_added": {
+          "full_respelt": 411484,
+          "full_widened": 411484,
+          "indels": 486484,
+          "normalised": 486484,
+          "reading_deletion_both": 232840,
+          "reading_insertion_a1": 76919,
+          "reading_insertion_both": 176724,
+          "reading_unanchored_a1": 1,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 486484,
+          "vcf_respelt": 1,
+          "vcf_shifted": 1
+        }
+      },
+      "full_justification_widening": {
+        "<=5": 60730,
+        "<=1": 55371,
+        "<=10": 72340,
+        "<=20": 112571,
+        "<=0": 75000,
+        "<=2": 31991,
+        "<=50": 75696,
+        "<=100": 2747,
+        "<=500": 38
+      },
+      "examples": {
+        "completion_added_vcf_shifted": [
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 486484,
+          "split": 0,
+          "joined": 0,
+          "realigned": 1,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 18.3
+    },
+    {
+      "label": "OGS-00027",
+      "kind": "store",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00027/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "ragged",
+        "completion_state": "observed_only",
+        "completion_n_variants_new": null,
+        "converted_deviations": [],
+        "variants_tsv_sha256": "8b82fe3dc805887636e4ffa4dfa90f73bcd6bb2843be5adbfd788f7787c0897c",
+        "blank_source_alid_rows": 0,
+        "indel_spelling": "reference_first",
+        "blank_rows_are": "none"
+      },
+      "n_variants": 8925496,
+      "counts": {},
+      "full_justification_widening": {},
+      "examples": {},
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 0,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 25.6
+    },
+    {
+      "label": "OGS-00032",
+      "kind": "store",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00032/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "hybrid",
+        "completion_state": "reference_completed",
+        "completion_n_variants_new": null,
+        "converted_deviations": [],
+        "variants_tsv_sha256": "f6bd3066f92b5c12359b7b1cd2d2cf5da1ba9adacc2212c4decf0accedcdc781",
+        "blank_source_alid_rows": 397299,
+        "indel_spelling": "reference_first",
+        "blank_rows_are": "no_source: a Hybrid's completion adds no rows",
+        "no_source_check": {
+          "rows": 207990,
+          "sampled": 1000,
+          "sampled_rows_with_status": {
+            "imputed": 1000
+          }
+        }
+      },
+      "n_variants": 18286586,
+      "counts": {
+        "merges": {
+          "alids_collapsing": 2303,
+          "alids_no_source+observed": 70,
+          "alids_observed": 4518,
+          "groups": 2285,
+          "groups_no_source+observed": 35,
+          "groups_observed": 2250
+        },
+        "no_source": {
+          "full_respelt": 175079,
+          "full_widened": 175079,
+          "indels": 207990,
+          "normalised": 207990,
+          "reading_deletion_both": 88840,
+          "reading_insertion_a1": 41388,
+          "reading_insertion_both": 77759,
+          "reading_unanchored_a1": 3,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 207990,
+          "vcf_respelt": 3,
+          "vcf_shifted": 3
+        },
+        "observed": {
+          "full_respelt": 2774416,
+          "full_widened": 2774401,
+          "indels": 3193783,
+          "normalised": 3193782,
+          "reading_deletion_a2": 1,
+          "reading_deletion_both": 1640311,
+          "reading_insertion_a1": 364643,
+          "reading_insertion_both": 1188801,
+          "reading_unanchored_a1": 27,
+          "ref_mismatch_excluded": 1,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 3193782,
+          "vcf_respelt": 3923,
+          "vcf_shifted": 3151,
+          "vcf_trimmed": 772
+        }
+      },
+      "full_justification_widening": {
+        "<=2": 189360,
+        "<=1": 336459,
+        "<=5": 360222,
+        "<=10": 439079,
+        "<=20": 895359,
+        "<=0": 452292,
+        "<=50": 691263,
+        "<=100": 37539,
+        "<=500": 198,
+        "<=1999": 1
+      },
+      "examples": {
+        "merge_no_source+observed": [
+          "10:548442:T:TGGAGGGAG + 10:548464:G:GAGGGAGGG -> 10:548442:T:TGGAGGGAG",
+          "11:19932257:A:AAAG + 11:19932258:A:AAGA -> 11:19932257:A:AAAG",
+          "11:59690817:CT:C + 11:59690819:TT:T -> 11:59690817:CT:C",
+          "12:105760098:TG:T + 12:105760099:GG:G -> 12:105760098:TG:T",
+          "12:61180900:AG:A + 12:61180902:GG:G -> 12:61180900:AG:A",
+          "13:25174826:CT:C + 13:25174828:TT:T -> 13:25174826:CT:C",
+          "14:89511140:CT:C + 14:89511143:TT:T -> 14:89511140:CT:C",
+          "15:31479661:T:TGG + 15:31479671:G:GGG -> 15:31479661:T:TGG"
+        ],
+        "merge_observed": [
+          "10:100394646:T:TTTTG + 10:100394667:T:TTTGT -> 10:100394646:T:TTTTG",
+          "10:102173130:A:AAAAAC + 10:102173151:A:AAAACA -> 10:102173130:A:AAAAAC",
+          "10:105468239:T:TGTGTGTGTGTGTGC + 10:105468240:G:GTGTGTGTGTGTGCG -> 10:105468239:T:TGTGTGTGTGTGTGC",
+          "10:110360245:A:AAAAAG + 10:110360271:A:AAAAGA -> 10:110360245:A:AAAAAG",
+          "10:110656486:G:GTC + 10:110656488:C:CTC -> 10:110656486:G:GTC",
+          "10:110997528:CT:C + 10:110997529:TT:T -> 10:110997528:CT:C",
+          "10:11256663:CT:C + 10:11256664:TT:T -> 10:11256663:CT:C",
+          "10:112796419:A:AAG + 10:112796420:A:AGA -> 10:112796419:A:AAG"
+        ],
+        "no_source_vcf_shifted": [
+          "8:144021716:GCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTATCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAC:C -> 8:144021675:CTCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAGCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTA:C",
+          "10:735488:ACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAGGAGGCTCCAGACCCGGGACAGAGTGAGGCT:T -> 10:735458:TGAGGCTCCAGACCCGGGACAGAGTGAGGCACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAG:T",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ],
+        "observed_ref_mismatch": [
+          "19:37886751:TCCTCCTCCTCCTCCCTTA:T"
+        ],
+        "observed_vcf_shifted": [
+          "1:2974763:CC:C -> 1:2974762:GC:G",
+          "1:2981051:GG:G -> 1:2981050:TG:T",
+          "1:3225579:C:CGCGC -> 1:3225573:T:TGCGC",
+          "1:3825144:GG:G -> 1:3825142:AG:A",
+          "1:4243449:A:ATCA -> 1:4243448:G:GATC",
+          "1:4309554:AA:A -> 1:4309553:GA:G",
+          "1:4329946:GG:G -> 1:4329942:TG:T",
+          "1:6276651:C:CGCACATCTGGAGGGACGGAAC -> 1:6276630:G:GGCACATCTGGAGGGACGGAAC"
+        ],
+        "observed_vcf_trimmed": [
+          "1:1212596:AC:ACC -> 1:1212596:A:AC",
+          "1:6231858:TA:TAA -> 1:6231858:T:TA",
+          "1:9024947:GGCCCACCTTGT:GGCCCACCTTGTGCCCACCTTGT -> 1:9024947:G:GGCCCACCTTGT",
+          "1:10463671:CTTT:CTT -> 1:10463671:CT:C",
+          "1:11650722:CGCG:CGCGGCG -> 1:11650722:C:CGCG",
+          "1:15328241:CTT:CT -> 1:15328241:CT:C",
+          "1:15684510:GGGC:GGGCGGC -> 1:15684510:G:GGGC",
+          "1:15738773:ACCC:ACC -> 1:15738773:AC:A"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 3401772,
+          "split": 0,
+          "joined": 0,
+          "realigned": 3926,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 35,
+        "analyses_observed_and_imputed": 556,
+        "examples": [
+          {
+            "alids": [
+              "10:548442:T:TGGAGGGAG",
+              "10:548464:G:GAGGGAGGG"
+            ],
+            "rows": [
+              10521813,
+              10521814
+            ],
+            "analyses_observed_and_imputed": 83
+          },
+          {
+            "alids": [
+              "11:19932257:A:AAAG",
+              "11:19932258:A:AAGA"
+            ],
+            "rows": [
+              11566776,
+              11566778
+            ],
+            "analyses_observed_and_imputed": 21
+          },
+          {
+            "alids": [
+              "11:59690817:CT:C",
+              "11:59690819:TT:T"
+            ],
+            "rows": [
+              11802754,
+              11802756
+            ],
+            "analyses_observed_and_imputed": 10
+          },
+          {
+            "alids": [
+              "12:105760098:TG:T",
+              "12:105760099:GG:G"
+            ],
+            "rows": [
+              12947440,
+              12947441
+            ],
+            "analyses_observed_and_imputed": 9
+          },
+          {
+            "alids": [
+              "12:61180900:AG:A",
+              "12:61180902:GG:G"
+            ],
+            "rows": [
+              12680398,
+              12680400
+            ],
+            "analyses_observed_and_imputed": 10
+          },
+          {
+            "alids": [
+              "13:25174826:CT:C",
+              "13:25174828:TT:T"
+            ],
+            "rows": [
+              13192415,
+              13192417
+            ],
+            "analyses_observed_and_imputed": 10
+          },
+          {
+            "alids": [
+              "14:89511140:CT:C",
+              "14:89511143:TT:T"
+            ],
+            "rows": [
+              14226386,
+              14226387
+            ],
+            "analyses_observed_and_imputed": 9
+          },
+          {
+            "alids": [
+              "15:31479661:T:TGG",
+              "15:31479671:G:GGG"
+            ],
+            "rows": [
+              14435172,
+              14435176
+            ],
+            "analyses_observed_and_imputed": 25
+          }
+        ]
+      },
+      "seconds": 141.9
+    },
+    {
+      "label": "OGS-00033",
+      "kind": "store",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00033/store.opengwasdb",
+        "format_version": "0.3.0",
+        "primary_layout": "hybrid",
+        "completion_state": "reference_completed",
+        "completion_n_variants_new": null,
+        "converted_deviations": [],
+        "variants_tsv_sha256": "0c1f0070dcf5276e29176a3175dd02c38260471b48822c93590ac85214b9fe34",
+        "blank_source_alid_rows": 607837,
+        "indel_spelling": "reference_first",
+        "blank_rows_are": "no_source: a Hybrid's completion adds no rows",
+        "no_source_check": {
+          "rows": 356427,
+          "sampled": 1000,
+          "sampled_rows_with_status": {
+            "imputed": 1000
+          }
+        }
+      },
+      "n_variants": 35073658,
+      "counts": {
+        "merges": {
+          "alids_collapsing": 2134,
+          "alids_no_source+observed": 24,
+          "alids_observed": 4220,
+          "groups": 2110,
+          "groups_no_source+observed": 12,
+          "groups_observed": 2098
+        },
+        "no_source": {
+          "full_respelt": 297814,
+          "full_widened": 297814,
+          "indels": 356427,
+          "normalised": 356427,
+          "reading_deletion_both": 178221,
+          "reading_insertion_a1": 64051,
+          "reading_insertion_both": 114154,
+          "reading_unanchored_a1": 1,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 356427,
+          "vcf_respelt": 1,
+          "vcf_shifted": 1
+        },
+        "observed": {
+          "full_respelt": 4466426,
+          "full_widened": 4466423,
+          "indels": 5088852,
+          "normalised": 5088847,
+          "reading_deletion_a2": 5,
+          "reading_deletion_both": 2600131,
+          "reading_insertion_a1": 516223,
+          "reading_insertion_both": 1972483,
+          "reading_unanchored_a1": 10,
+          "ref_mismatch_excluded": 5,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 5088847,
+          "vcf_respelt": 3596,
+          "vcf_shifted": 3293,
+          "vcf_trimmed": 303
+        }
+      },
+      "full_justification_widening": {
+        "<=2": 320854,
+        "<=1": 535173,
+        "<=5": 607759,
+        "<=0": 681037,
+        "<=20": 1476546,
+        "<=100": 40947,
+        "<=50": 989722,
+        "<=10": 792993,
+        "<=500": 242,
+        "<=1999": 1
+      },
+      "examples": {
+        "merge_no_source+observed": [
+          "10:548442:T:TGGAGGGAG + 10:548464:G:GAGGGAGGG -> 10:548442:T:TGGAGGGAG",
+          "11:69377214:T:TGTGAACGCACACACCCACCC + 11:69377235:G:GTGAACGCACACACCCACCCG -> 11:69377214:T:TGTGAACGCACACACCCACCC",
+          "13:113164491:C:CT + 13:113164491:CT:CTT -> 13:113164491:C:CT",
+          "14:104872318:C:CCGTGGGTGTG + 14:104872331:T:TGGGTGTGCGT -> 14:104872318:C:CCGTGGGTGTG",
+          "15:31479661:T:TGG + 15:31479671:G:GGG -> 15:31479661:T:TGG",
+          "17:39055985:C:CAAA + 17:39055998:A:AAAA -> 17:39055985:C:CAAA",
+          "3:150037768:A:AGGAG + 3:150037784:G:GGGAG -> 3:150037768:A:AGGAG",
+          "4:185385905:A:AG + 4:185385912:G:GG -> 4:185385905:A:AG"
+        ],
+        "merge_observed": [
+          "10:100394646:T:TTTTG + 10:100394667:T:TTTGT -> 10:100394646:T:TTTTG",
+          "10:102173130:A:AAAAAC + 10:102173151:A:AAAACA -> 10:102173130:A:AAAAAC",
+          "10:102173130:A:AAAAACAAAAC + 10:102173151:A:AAAACAAAACA -> 10:102173130:A:AAAAACAAAAC",
+          "10:103232821:AAAAT:A + 10:103232828:ATAAA:A -> 10:103232821:AAAAT:A",
+          "10:105468239:T:TGTGTGTGTGTGTGC + 10:105468240:G:GTGTGTGTGTGTGCG -> 10:105468239:T:TGTGTGTGTGTGTGC",
+          "10:108466661:T:TCTCCCTGCCTAGTCCGCGCAC + 10:108466678:C:CGCACCTCCCTGCCTAGTCCGC -> 10:108466661:T:TCTCCCTGCCTAGTCCGCGCAC",
+          "10:110284795:G:GTTC + 10:110284795:GTTC:GTTCTTC -> 10:110284795:G:GTTC",
+          "10:110360245:A:AAAAAG + 10:110360271:A:AAAAGA -> 10:110360245:A:AAAAAG"
+        ],
+        "no_source_vcf_shifted": [
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ],
+        "observed_ref_mismatch": [
+          "11:65945725:CCCCGTCGGTGT:C",
+          "14:22163780:GTCT:G",
+          "19:37886751:TCCTCCTCCTCCTCCCTTA:T",
+          "X:663852:AG:A",
+          "X:1737079:AG:A"
+        ],
+        "observed_vcf_shifted": [
+          "1:3225579:C:CGCGC -> 1:3225573:T:TGCGC",
+          "1:4243449:A:ATCA -> 1:4243448:G:GATC",
+          "1:4243449:A:ATCACA -> 1:4243448:G:GATCAC",
+          "1:4243449:A:ATCTCA -> 1:4243448:G:GATCTC",
+          "1:5499546:T:TAGAT -> 1:5499526:A:AAGAT",
+          "1:7392894:A:AATCA -> 1:7392870:G:GATCA",
+          "1:7667764:C:CCTGGCAGC -> 1:7667741:A:ATGGCAGCC",
+          "1:7742132:C:CATATATATATAC -> 1:7742123:G:GTATATATACATA"
+        ],
+        "observed_vcf_trimmed": [
+          "1:1629572:TG:TGG -> 1:1629572:T:TG",
+          "1:7969450:GA:GAAA -> 1:7969450:G:GAA",
+          "1:11650722:CGCG:CGCGGCG -> 1:11650722:C:CGCG",
+          "1:16029082:TGGG:TGGGG -> 1:16029082:T:TG",
+          "1:40302811:TGGAGGGAG:TGGAGGGAGGGAG -> 1:40302811:T:TGGAG",
+          "1:43198648:TA:TAA -> 1:43198648:T:TA",
+          "1:45700203:GA:GAA -> 1:45700203:G:GA",
+          "1:47115467:GAA:GA -> 1:47115467:GA:G"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 5445274,
+          "split": 0,
+          "joined": 0,
+          "realigned": 3597,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 12,
+        "analyses_observed_and_imputed": 355,
+        "examples": [
+          {
+            "alids": [
+              "10:548442:T:TGGAGGGAG",
+              "10:548464:G:GAGGGAGGG"
+            ],
+            "rows": [
+              20404527,
+              20404529
+            ],
+            "analyses_observed_and_imputed": 7
+          },
+          {
+            "alids": [
+              "11:69377214:T:TGTGAACGCACACACCCACCC",
+              "11:69377235:G:GTGAACGCACACACCCACCCG"
+            ],
+            "rows": [
+              22887296,
+              22887299
+            ],
+            "analyses_observed_and_imputed": 8
+          },
+          {
+            "alids": [
+              "13:113164491:C:CT",
+              "13:113164491:CT:CTT"
+            ],
+            "rows": [
+              26406198,
+              26406199
+            ],
+            "analyses_observed_and_imputed": 10
+          },
+          {
+            "alids": [
+              "14:104872318:C:CCGTGGGTGTG",
+              "14:104872331:T:TGGGTGTGCGT"
+            ],
+            "rows": [
+              27470309,
+              27470311
+            ],
+            "analyses_observed_and_imputed": 52
+          },
+          {
+            "alids": [
+              "15:31479661:T:TGG",
+              "15:31479671:G:GGG"
+            ],
+            "rows": [
+              27659096,
+              27659105
+            ],
+            "analyses_observed_and_imputed": 52
+          },
+          {
+            "alids": [
+              "17:39055985:C:CAAA",
+              "17:39055998:A:AAAA"
+            ],
+            "rows": [
+              30031794,
+              30031797
+            ],
+            "analyses_observed_and_imputed": 52
+          },
+          {
+            "alids": [
+              "3:150037768:A:AGGAG",
+              "3:150037784:G:GGGAG"
+            ],
+            "rows": [
+              7173753,
+              7173756
+            ],
+            "analyses_observed_and_imputed": 53
+          },
+          {
+            "alids": [
+              "4:185385905:A:AG",
+              "4:185385912:G:GG"
+            ],
+            "rows": [
+              10031218,
+              10031226
+            ],
+            "analyses_observed_and_imputed": 1
+          }
+        ]
+      },
+      "seconds": 215.7
+    },
+    {
+      "label": "ukb-eur",
+      "kind": "panel_table",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/reference/ld/ukb/indel_reference.tsv.gz",
+        "sha256": "4abcfdc510fa0f4318e113d3cc8ae410b23e4cc8e5f04e394bf39fb22ccdd4cd",
+        "outcomes": {
+          "both_ways": 51096,
+          "disagree": 1568,
+          "no_evidence": 3708,
+          "settled_agree": 525950,
+          "settled_finngen": 11959,
+          "settled_pvar": 54111
+        }
+      },
+      "n_variants": 648392,
+      "counts": {
+        "settled": {
+          "full_respelt": 490986,
+          "full_widened": 490986,
+          "indels": 592020,
+          "normalised": 592020,
+          "reading_deletion_both": 409287,
+          "reading_insertion_a1": 38013,
+          "reading_insertion_both": 144720,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 592020,
+          "vcf_respelt": 0
+        },
+        "unsettled": {
+          "indels": 56372,
+          "reading_insertion_a1": 240,
+          "reading_insertion_both": 56132
+        }
+      },
+      "full_justification_widening": {
+        "<=10": 138416,
+        "<=0": 101034,
+        "<=1": 94511,
+        "<=5": 143337,
+        "<=2": 82226,
+        "<=20": 29065,
+        "<=50": 3427,
+        "<=100": 4
+      },
+      "examples": {},
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 592020,
+          "split": 0,
+          "joined": 0,
+          "realigned": 0,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 18.4
+    },
+    {
+      "label": "hgdp1kgp-AFR",
+      "kind": "panel_table",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/reference/hgdp1kgp-hg38/panel/AFR/indel_reference.tsv.gz",
+        "sha256": "a5d09992b99fdb197b19d3fcb0496a436c4a27adc0e2e3e3b7fd17fd6d88d2bc",
+        "outcomes": {
+          "both_ways": 798406,
+          "disagree": 9021,
+          "settled_agree": 620486,
+          "settled_pvar": 1767823
+        }
+      },
+      "n_variants": 3195736,
+      "counts": {
+        "settled": {
+          "full_respelt": 2023913,
+          "full_widened": 2023913,
+          "indels": 2388309,
+          "normalised": 2388309,
+          "reading_deletion_both": 1171010,
+          "reading_insertion_a1": 346524,
+          "reading_insertion_both": 870773,
+          "reading_unanchored_a1": 2,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 2388309,
+          "vcf_respelt": 2,
+          "vcf_shifted": 2
+        },
+        "unsettled": {
+          "indels": 807427,
+          "reading_insertion_both": 807427
+        }
+      },
+      "full_justification_widening": {
+        "<=5": 300564,
+        "<=1": 267218,
+        "<=0": 364396,
+        "<=20": 572963,
+        "<=50": 353180,
+        "<=10": 360657,
+        "<=2": 158141,
+        "<=100": 10991,
+        "<=500": 199
+      },
+      "examples": {
+        "settled_vcf_shifted": [
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G -> 5:1842757:AACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGG:A",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 2388309,
+          "split": 0,
+          "joined": 0,
+          "realigned": 2,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 75.9
+    },
+    {
+      "label": "hgdp1kgp-EAS",
+      "kind": "panel_table",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/reference/hgdp1kgp-hg38/panel/EAS/indel_reference.tsv.gz",
+        "sha256": "1edc5aad5a3d757620f413a750b0d711d5969a7e8c94817a7cda955677306871",
+        "outcomes": {
+          "both_ways": 589674,
+          "disagree": 5402,
+          "settled_agree": 532775,
+          "settled_pvar": 960676
+        }
+      },
+      "n_variants": 2088527,
+      "counts": {
+        "settled": {
+          "full_respelt": 1262976,
+          "full_widened": 1262976,
+          "indels": 1493451,
+          "normalised": 1493451,
+          "reading_deletion_both": 705340,
+          "reading_insertion_a1": 242107,
+          "reading_insertion_both": 546001,
+          "reading_unanchored_a1": 3,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 1493451,
+          "vcf_respelt": 3,
+          "vcf_shifted": 3
+        },
+        "unsettled": {
+          "indels": 595076,
+          "reading_insertion_both": 595076
+        }
+      },
+      "full_justification_widening": {
+        "<=2": 96745,
+        "<=5": 184253,
+        "<=1": 169462,
+        "<=10": 219212,
+        "<=20": 345373,
+        "<=0": 230475,
+        "<=50": 238647,
+        "<=100": 9137,
+        "<=500": 147
+      },
+      "examples": {
+        "settled_vcf_shifted": [
+          "8:144021716:GCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTATCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAC:C -> 8:144021675:CTCTCAGGAACCTCTTCCCTGAAAACCCTTCCCCCTCAGGAGCCTCTTCCCTCAGGACCCTCTTTCTTGAGGAACCTCTTCCCTGAGGAGCCTTTCCCCTCAAGACCCTCCCACTTCAGGTCTCTCTCCCCTCAGGAGCTTCTCCTCTCACGACCCTCTCTCCTCAGGACTGCCTTGCCCTCGGGACTATCTTCCCTGAGGAAACTCTCCCCCTCAGGAAGCTCTTA:C",
+          "10:735488:ACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAGGAGGCTCCAGACCCGGGACAGAGTGAGGCT:T -> 10:735458:TGAGGCTCCAGACCCGGGACAGAGTGAGGCACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAG:T",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 1493451,
+          "split": 0,
+          "joined": 0,
+          "realigned": 3,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 45.0
+    },
+    {
+      "label": "hgdp1kgp-EUR",
+      "kind": "panel_table",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/reference/hgdp1kgp-hg38/panel/EUR/indel_reference.tsv.gz",
+        "sha256": "82a7075521ce2a1a847faf8a7a92c6e71d9e59f16061b35de5267bdbba4f4cb1",
+        "outcomes": {
+          "both_ways": 630342,
+          "disagree": 5620,
+          "settled_agree": 608021,
+          "settled_pvar": 1021948
+        }
+      },
+      "n_variants": 2265931,
+      "counts": {
+        "settled": {
+          "full_respelt": 1376307,
+          "full_widened": 1376307,
+          "indels": 1629969,
+          "normalised": 1629969,
+          "reading_deletion_both": 779492,
+          "reading_insertion_a1": 259712,
+          "reading_insertion_both": 590763,
+          "reading_unanchored_a1": 2,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 1629969,
+          "vcf_respelt": 3,
+          "vcf_shifted": 3
+        },
+        "unsettled": {
+          "indels": 635962,
+          "reading_insertion_both": 635962
+        }
+      },
+      "full_justification_widening": {
+        "<=5": 203492,
+        "<=1": 185163,
+        "<=10": 242041,
+        "<=20": 375839,
+        "<=0": 253662,
+        "<=2": 107348,
+        "<=50": 252722,
+        "<=100": 9543,
+        "<=500": 159
+      },
+      "examples": {
+        "settled_vcf_shifted": [
+          "4:61847634:TTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATACAAAATATATTATATATAATACAAAATATATATATAATACAAAATATATTATATATATAATATAAAATATATTATATATATATAATATAAAATATATATATAATATAAAATATATTATATATAATATAAAATATATTATATATAATATAAAATATAT:T -> 4:61847613:ATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATACAAAATATATTATATATAATACAAAATATATATATAATACAAAATATATTATATATATAATATAAAATATATTATATATATATAATATAAAATATATATATAATATAAAATATATTATATATAATATAAAATATAT:A",
+          "5:1842792:AGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGG:G -> 5:1842757:AACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTGAGTGGGTCGTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGCTGGGGGTTAGTGGGTCGTGAACTGAACTCAGGACCCTCCTGTCTGTTGCGGTGTGTGTTGGGGGTGGGTGGGTCGTGAACTCAGG:A",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 1629969,
+          "split": 0,
+          "joined": 0,
+          "realigned": 3,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 49.2
+    },
+    {
+      "label": "hgdp1kgp-SAS",
+      "kind": "panel_table",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/reference/hgdp1kgp-hg38/panel/SAS/indel_reference.tsv.gz",
+        "sha256": "ac430e7bed784ae90b21e4e444a0464262563f834002307d5340f579fb19200c",
+        "outcomes": {
+          "both_ways": 631677,
+          "disagree": 5674,
+          "settled_agree": 608971,
+          "settled_pvar": 1018703
+        }
+      },
+      "n_variants": 2265025,
+      "counts": {
+        "settled": {
+          "full_respelt": 1378650,
+          "full_widened": 1378650,
+          "indels": 1627674,
+          "normalised": 1627674,
+          "reading_deletion_both": 776109,
+          "reading_insertion_a1": 256344,
+          "reading_insertion_both": 595219,
+          "reading_unanchored_a1": 2,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 1627674,
+          "vcf_respelt": 3,
+          "vcf_shifted": 3
+        },
+        "unsettled": {
+          "indels": 637351,
+          "reading_insertion_both": 637351
+        }
+      },
+      "full_justification_widening": {
+        "<=5": 202396,
+        "<=1": 183467,
+        "<=10": 242182,
+        "<=20": 379127,
+        "<=0": 249024,
+        "<=2": 106349,
+        "<=50": 255646,
+        "<=100": 9337,
+        "<=500": 146
+      },
+      "examples": {
+        "settled_vcf_shifted": [
+          "4:61847634:TTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATACAAAATATATTATATATAATACAAAATATATATATAATACAAAATATATTATATATATAATATAAAATATATTATATATATATAATATAAAATATATATATAATATAAAATATATTATATATAATATAAAATATATTATATATAATATAAAATATAT:T -> 4:61847613:ATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATATAAAATATATTATATATATAATACAAAATATATTATATATAATACAAAATATATATATAATACAAAATATATTATATATATAATATAAAATATATTATATATATATAATATAAAATATATATATAATATAAAATATATTATATATAATATAAAATATAT:A",
+          "10:735488:ACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAGGAGGCTCCAGACCCGGGACAGAGTGAGGCT:T -> 10:735458:TGAGGCTCCAGACCCGGGACAGAGTGAGGCACCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGACAGAGGGAGGCTCCAGACCCGGGACAGAGTGAGGCTCCAGACCCGGGACAGAGTAAGGCTCCAGACCCGAAGAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGACAGAGTGAGGCTCCAGACCCGGATAGAGTGAGGCTCCAGACCCGGATAGAAG:T",
+          "10:121584395:TATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCG:G -> 10:121584355:AATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCTATCCCATAACCCCTCTCCATCCCACACCCCACCCCAACCGATCCCATAACCCCTCTCCATCCCGCACCCCACCCCAACCGATGCCATAACCCCTCTCCATCCCGCACCCCACCCGAAGAGATCCCATAACCCCTCTCCATCCCACACCCCACCCCAAACGATCCCATAACCCCTCTCCATCCCGCACCACCCCAACCG:A"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 1627674,
+          "split": 0,
+          "joined": 0,
+          "realigned": 3,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 51.9
+    },
+    {
+      "label": "panukb-hg19",
+      "kind": "lift",
+      "indel_spelling": "reference_first",
+      "meta": {
+        "path": "/data/opengwasdb/work/ogld/scratch/10/variants-autosomes.tsv.bgz",
+        "sha256": "11b72c8b46ee3f5cb00b881acd8b25eb75f42b6b28f91d1c3028374e0e8ac1ad",
+        "chain": "pyliftover built-in hg19->hg38",
+        "lift_attempts": 1745902,
+        "lift_failures": 285,
+        "lift_off_primary": 203,
+        "projection_collisions": 0
+      },
+      "n_variants": 23169104,
+      "counts": {
+        "lift_minus": {
+          "full_respelt": 276,
+          "full_widened": 276,
+          "indels": 1456,
+          "normalised": 727,
+          "reading_deletion_a2": 729,
+          "reading_deletion_both": 181,
+          "reading_insertion_a1": 420,
+          "reading_insertion_both": 126,
+          "ref_mismatch_excluded": 729,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 727,
+          "vcf_respelt": 5,
+          "vcf_shifted": 5
+        },
+        "lift_plus": {
+          "full_respelt": 1465338,
+          "full_widened": 1465276,
+          "indels": 1743958,
+          "normalised": 1743579,
+          "reading_deletion_a2": 375,
+          "reading_deletion_both": 1072192,
+          "reading_deletion_neither": 3,
+          "reading_insertion_a1": 134873,
+          "reading_insertion_both": 536413,
+          "reading_insertion_neither": 1,
+          "reading_unanchored_a1": 101,
+          "ref_mismatch_excluded": 379,
+          "roll_capped": 0,
+          "vcf_agrees_with_rolls": 1743579,
+          "vcf_respelt": 2654,
+          "vcf_shifted": 1906,
+          "vcf_trimmed": 748
+        },
+        "merges": {
+          "alids_collapsing": 1119,
+          "alids_lift_plus": 2227,
+          "groups": 1108,
+          "groups_lift_plus": 1108
+        }
+      },
+      "full_justification_widening": {
+        "<=1": 231236,
+        "<=0": 278754,
+        "<=20": 278141,
+        "<=10": 356344,
+        "<=5": 343587,
+        "<=2": 194062,
+        "<=50": 61127,
+        "<=100": 1055
+      },
+      "examples": {
+        "lift_minus_ref_mismatch": [
+          "1:143895947:ATAATT:A",
+          "1:143884427:AT:A",
+          "21:8806031:GT:G",
+          "1:149095920:GA:G",
+          "1:149010510:GA:G",
+          "1:148960652:ATCCTTCTTTGCCGT:A",
+          "1:146153591:TTAA:T",
+          "1:146059130:GAA:G"
+        ],
+        "lift_minus_vcf_shifted": [
+          "10:41804580:T:TAAT -> 10:41804579:T:TTAA",
+          "11:54885562:T:TACT -> 11:54885561:A:ATAC",
+          "11:54800391:A:ATTA -> 11:54800390:A:AATT",
+          "15:23005942:A:ATCA -> 15:23005941:A:AATC",
+          "15:22868364:A:AATA -> 15:22868363:A:AAAT"
+        ],
+        "lift_plus_ref_mismatch": [
+          "1:12536705:ACAGT:A",
+          "1:12582873:CCAT:C",
+          "1:12711515:TC:T",
+          "1:12738079:TA:T",
+          "1:13504235:CA:C",
+          "1:27435302:CTG:C",
+          "1:37611748:CTTATCCCCATACTAGTTATTATCGAAACCATCAGCCTACTCATTCAACCAATAGCCCTGGCCGTACGCCTA:C",
+          "1:64074084:TTTC:T"
+        ],
+        "lift_plus_vcf_shifted": [
+          "1:3225579:C:CGCGC -> 1:3225573:T:TGCGC",
+          "1:7932735:A:ACA -> 1:7932734:T:TAC",
+          "1:9951484:G:GTTTG -> 1:9951477:G:GTTGT",
+          "1:11897313:A:ACA -> 1:11897312:G:GAC",
+          "1:11921083:G:GGG -> 1:11921082:C:CGG",
+          "1:14150966:A:ACA -> 1:14150965:T:TAC",
+          "1:16964140:T:TTT -> 1:16964137:A:ATT",
+          "1:17081797:C:CAAAC -> 1:17081793:A:AAAAC"
+        ],
+        "lift_plus_vcf_trimmed": [
+          "1:3712929:GCCCCTGCC:GC -> 1:3712929:GCCCCTGC:G",
+          "1:10774557:GCC:GC -> 1:10774557:GC:G",
+          "1:13630868:ACTC:AC -> 1:13630868:ACT:A",
+          "1:13693916:CGGT:CAGGGT -> 1:13693916:C:CAG",
+          "1:17320268:TAA:TA -> 1:17320268:TA:T",
+          "1:17465699:GC:GCTACGGGAC -> 1:17465699:G:GCTACGGGA",
+          "1:18706649:ATT:AT -> 1:18706649:AT:A",
+          "1:19266915:CCTGT:CGT -> 1:19266915:CCT:C"
+        ],
+        "merge_lift_plus": [
+          "10:100394646:T:TTTTG + 10:100394667:T:TTTGT -> 10:100394646:T:TTTTG",
+          "10:101586183:CTGTTG:C + 10:101586183:CTGTTGT:CT -> 10:101586183:CTGTTG:C",
+          "10:108593072:T:TATTG + 10:108593072:TA:TATTGA -> 10:108593072:T:TATTG",
+          "10:110656486:G:GTC + 10:110656488:C:CTC -> 10:110656486:G:GTC",
+          "10:111306934:A:AAAG + 10:111306937:G:GAAG -> 10:111306934:A:AAAG",
+          "10:112796419:A:AAG + 10:112796420:A:AGA -> 10:112796419:A:AAG",
+          "10:113607199:T:TCAAA + 10:113607221:A:AAACA -> 10:113607199:T:TCAAA",
+          "10:113753887:T:TACA + 10:113753889:C:CAAC -> 10:113753887:T:TACA"
+        ]
+      },
+      "bcftools": {
+        "command": "bcftools norm -f /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa -m-any -c e",
+        "summary": {
+          "total": 1744306,
+          "split": 0,
+          "joined": 0,
+          "realigned": 2659,
+          "mismatch_removed": 0,
+          "dup_removed": 0,
+          "skipped": 0
+        }
+      },
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 199.3
+    },
+    {
+      "label": "dropped-OGS-00004",
+      "kind": "dropped",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00004/store.opengwasdb.admission",
+        "dropped_rows_by_reason": {}
+      },
+      "n_variants": 0,
+      "counts": {},
+      "full_justification_widening": {},
+      "examples": {},
+      "bcftools": null,
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 0.0
+    },
+    {
+      "label": "dropped-OGS-00005",
+      "kind": "dropped",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00005/store.opengwasdb.admission",
+        "dropped_rows_by_reason": {}
+      },
+      "n_variants": 0,
+      "counts": {},
+      "full_justification_widening": {},
+      "examples": {},
+      "bcftools": null,
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 0.0
+    },
+    {
+      "label": "dropped-OGS-00006",
+      "kind": "dropped",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00006/store.opengwasdb.admission",
+        "dropped_rows_by_reason": {
+          "indel_ssf_unharmonised": 2766003
+        }
+      },
+      "n_variants": 594623,
+      "counts": {
+        "all": {
+          "genome_both": 555226,
+          "genome_orients_insertion": 39397,
+          "keys": 594623
+        },
+        "indel_ssf_unharmonised": {
+          "genome_both": 555226,
+          "genome_orients_insertion": 39397,
+          "keys": 594623
+        }
+      },
+      "full_justification_widening": {},
+      "examples": {
+        "indel_ssf_unharmonised_genome_both": [
+          "1:19966611:C:CTTTTA",
+          "1:30559902:C:CAGA",
+          "1:36882026:C:CTG",
+          "1:45153787:T:TAA",
+          "1:53943482:G:GGA",
+          "1:72015116:A:AAT",
+          "1:82808634:C:CT",
+          "1:87333355:T:TAAG"
+        ],
+        "indel_ssf_unharmonised_genome_orients_insertion": [
+          "1:66240824:T:TAGGGG",
+          "1:210528715:T:TTG",
+          "1:233163148:G:GC",
+          "2:28893845:C:CAGAGCT",
+          "2:85732244:C:CG",
+          "2:86486033:C:CA",
+          "2:113388732:A:AG",
+          "2:129696370:G:GT"
+        ]
+      },
+      "bcftools": null,
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 9.2
+    },
+    {
+      "label": "dropped-OGS-00011",
+      "kind": "dropped",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00011/store.opengwasdb.admission",
+        "dropped_rows_by_reason": {
+          "indel_ssf_hm_code": 1368,
+          "indel_ssf_hm_columns": 415488058
+        }
+      },
+      "n_variants": 7698198,
+      "counts": {
+        "all": {
+          "genome_both": 4738905,
+          "genome_neither": 2267194,
+          "genome_off_primary": 224021,
+          "genome_orients_insertion": 467178,
+          "genome_orients_unanchored": 900,
+          "keys": 7698198
+        },
+        "indel_ssf_hm_code": {
+          "genome_both": 139,
+          "genome_off_primary": 3,
+          "genome_orients_insertion": 22,
+          "keys": 164
+        },
+        "indel_ssf_hm_columns": {
+          "genome_both": 4738766,
+          "genome_neither": 2267194,
+          "genome_off_primary": 224018,
+          "genome_orients_insertion": 467156,
+          "genome_orients_unanchored": 900,
+          "keys": 7698034
+        }
+      },
+      "full_justification_widening": {},
+      "examples": {
+        "indel_ssf_hm_code_genome_both": [
+          "11:54800391:A:ATTA",
+          "5:97887865:T:TA",
+          "6:78943989:T:TTA",
+          "7:70577817:T:TA",
+          "4:174447221:T:TT",
+          "10:75332480:T:TT",
+          "17:57029656:T:TT",
+          "1:145966797:A:AT"
+        ],
+        "indel_ssf_hm_code_genome_off_primary": [
+          "23:153158852:T:TATT",
+          "23:104017624:A:ACAAA",
+          "23:123750331:C:CC"
+        ],
+        "indel_ssf_hm_code_genome_orients_insertion": [
+          "5:134382304:A:AA",
+          "1:151794133:T:TT",
+          "2:185024370:T:TT",
+          "3:88190453:T:TT",
+          "5:148422061:T:TT",
+          "6:29682701:T:TT",
+          "14:40106565:T:TT",
+          "14:42200952:T:TT"
+        ],
+        "indel_ssf_hm_columns_genome_both": [
+          "1:10177:A:AC",
+          "1:15903:G:GC",
+          "1:54712:T:TTTTC",
+          "1:91551:G:GT",
+          "1:279524:G:GT",
+          "1:668849:A:AG",
+          "1:770950:A:AG",
+          "1:777751:A:AT"
+        ],
+        "indel_ssf_hm_columns_genome_neither": [
+          "1:10328:T:TA",
+          "1:902772:C:CA",
+          "1:933534:A:AG",
+          "1:950799:T:TG",
+          "1:950796:C:CAG",
+          "1:962093:A:AGTCTTT",
+          "1:964629:G:GC",
+          "1:967375:A:AC"
+        ],
+        "indel_ssf_hm_columns_genome_off_primary": [
+          "23:57570099:A:AT",
+          "23:5668370:C:CA",
+          "23:8986036:A:AC",
+          "23:10063587:C:CA",
+          "23:13420073:C:CT",
+          "23:14857840:A:AAAG",
+          "23:15327534:C:CA",
+          "23:23212322:C:CT"
+        ],
+        "indel_ssf_hm_columns_genome_orients_insertion": [
+          "1:286172:G:GTC",
+          "1:810831:A:AG",
+          "1:826577:A:AT",
+          "1:897792:T:TCGAA",
+          "1:907007:A:ACC",
+          "1:907008:T:TCCGCAGGA",
+          "1:908560:G:GGAT",
+          "1:923310:T:TG"
+        ],
+        "indel_ssf_hm_columns_genome_orients_unanchored": [
+          "1:13693916:CAGGGT:CGGT",
+          "2:161432329:CTCATTCAT:CTTCAT",
+          "2:203702980:GAT:GT",
+          "2:220632025:GTTTTTTTCTCT:GTTTTTTTTCTCT",
+          "2:221292465:AAT:ATGTTTTAT",
+          "3:146026668:TTTAAATTAG:TTTAG",
+          "3:189591645:CAG:CG",
+          "4:33077880:ACT:AT"
+        ]
+      },
+      "bcftools": null,
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 843.6
+    },
+    {
+      "label": "dropped-OGS-00024",
+      "kind": "dropped",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00024/store.opengwasdb.admission",
+        "dropped_rows_by_reason": {
+          "indel_ssf_unharmonised": 1346556
+        }
+      },
+      "n_variants": 312200,
+      "counts": {
+        "all": {
+          "genome_both": 283781,
+          "genome_orients_insertion": 28419,
+          "keys": 312200
+        },
+        "indel_ssf_unharmonised": {
+          "genome_both": 283781,
+          "genome_orients_insertion": 28419,
+          "keys": 312200
+        }
+      },
+      "full_justification_widening": {},
+      "examples": {
+        "indel_ssf_unharmonised_genome_both": [
+          "1:19966611:C:CTTTTA",
+          "1:45153787:T:TAA",
+          "1:53943482:G:GGA",
+          "1:72015116:A:AAT",
+          "1:95616672:G:GA",
+          "1:102143680:A:AT",
+          "1:115102809:C:CT",
+          "1:153949007:A:AC"
+        ],
+        "indel_ssf_unharmonised_genome_orients_insertion": [
+          "1:66240824:T:TAGGGG",
+          "1:210528715:T:TTG",
+          "1:233163148:G:GC",
+          "2:28893845:C:CAGAGCT",
+          "2:85732244:C:CG",
+          "2:86486033:C:CA",
+          "2:113388732:A:AG",
+          "2:129696370:G:GT"
+        ]
+      },
+      "bcftools": null,
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 4.9
+    },
+    {
+      "label": "dropped-OGS-00025",
+      "kind": "dropped",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00025/store.opengwasdb.admission",
+        "dropped_rows_by_reason": {
+          "indel_ssf_unharmonised": 294442
+        }
+      },
+      "n_variants": 46968,
+      "counts": {
+        "all": {
+          "genome_both": 42194,
+          "genome_orients_insertion": 4774,
+          "keys": 46968
+        },
+        "indel_ssf_unharmonised": {
+          "genome_both": 42194,
+          "genome_orients_insertion": 4774,
+          "keys": 46968
+        }
+      },
+      "full_justification_widening": {},
+      "examples": {
+        "indel_ssf_unharmonised_genome_both": [
+          "1:45153787:T:TAA",
+          "1:82808634:C:CT",
+          "1:87333355:T:TAAG",
+          "1:95616672:G:GA",
+          "1:102143680:A:AT",
+          "1:153949007:A:AC",
+          "1:169301707:G:GTATA",
+          "1:169802898:T:TAAG"
+        ],
+        "indel_ssf_unharmonised_genome_orients_insertion": [
+          "2:28893845:C:CAGAGCT",
+          "2:85732244:C:CG",
+          "2:86486033:C:CA",
+          "2:164696196:A:AAAAAT",
+          "4:106278080:A:ATG",
+          "4:135899520:A:ACCT",
+          "4:171271972:C:CT",
+          "5:63910879:T:TCA"
+        ]
+      },
+      "bcftools": null,
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 0.9
+    },
+    {
+      "label": "dropped-OGS-00026",
+      "kind": "dropped",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00026/store.opengwasdb.admission",
+        "dropped_rows_by_reason": {
+          "indel_ssf_unharmonised": 262429
+        }
+      },
+      "n_variants": 53009,
+      "counts": {
+        "all": {
+          "genome_both": 47983,
+          "genome_orients_insertion": 5026,
+          "keys": 53009
+        },
+        "indel_ssf_unharmonised": {
+          "genome_both": 47983,
+          "genome_orients_insertion": 5026,
+          "keys": 53009
+        }
+      },
+      "full_justification_widening": {},
+      "examples": {
+        "indel_ssf_unharmonised_genome_both": [
+          "1:19966611:C:CTTTTA",
+          "1:45153787:T:TAA",
+          "1:102143680:A:AT",
+          "1:153949007:A:AC",
+          "1:169301707:G:GTATA",
+          "1:169802898:T:TAAG",
+          "1:173833295:G:GA",
+          "1:212036025:T:TC"
+        ],
+        "indel_ssf_unharmonised_genome_orients_insertion": [
+          "2:28893845:C:CAGAGCT",
+          "2:86486033:C:CA",
+          "2:164696196:A:AAAAAT",
+          "2:171466951:T:TG",
+          "2:172260738:C:CA",
+          "2:172307505:C:CT",
+          "2:172460259:G:GTT",
+          "2:172631539:C:CTG"
+        ]
+      },
+      "bcftools": null,
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 1.0
+    },
+    {
+      "label": "dropped-OGS-00032",
+      "kind": "dropped",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00032/store.opengwasdb.admission",
+        "dropped_rows_by_reason": {
+          "indel_ssf_hm_code": 363,
+          "indel_ssf_hm_columns": 1208964
+        }
+      },
+      "n_variants": 706066,
+      "counts": {
+        "all": {
+          "genome_both": 597399,
+          "genome_neither": 9456,
+          "genome_off_primary": 65,
+          "genome_orients_insertion": 99131,
+          "genome_orients_unanchored": 15,
+          "keys": 706066
+        },
+        "indel_ssf_hm_code": {
+          "genome_both": 39,
+          "genome_orients_insertion": 11,
+          "genome_orients_unanchored": 1,
+          "keys": 51
+        },
+        "indel_ssf_hm_columns": {
+          "genome_both": 597360,
+          "genome_neither": 9456,
+          "genome_off_primary": 65,
+          "genome_orients_insertion": 99120,
+          "genome_orients_unanchored": 14,
+          "keys": 706015
+        }
+      },
+      "full_justification_widening": {},
+      "examples": {
+        "indel_ssf_hm_code_genome_both": [
+          "5:97887865:T:TA",
+          "6:78943989:T:TTA",
+          "7:70577817:T:TA",
+          "10:47224952:A:AA",
+          "14:19205253:T:TT",
+          "1:145715560:A:AAAAAGAAAAAAGAA",
+          "6:26739825:G:GTG",
+          "6:61153682:G:GG"
+        ],
+        "indel_ssf_hm_code_genome_orients_insertion": [
+          "9:42730894:T:TTT",
+          "10:41715553:C:CC",
+          "10:41778937:C:CAC",
+          "11:54717325:G:GAG",
+          "11:54852068:T:TT",
+          "11:54885564:A:AACA",
+          "15:22646190:T:TCT",
+          "15:22784971:C:CC"
+        ],
+        "indel_ssf_hm_code_genome_orients_unanchored": [
+          "6:36391919:TA:TTAA"
+        ],
+        "indel_ssf_hm_columns_genome_both": [
+          "10:3553775:A:AA",
+          "10:9352842:T:TT",
+          "10:10507748:C:CC",
+          "10:11664731:G:GT",
+          "10:12779801:C:CC",
+          "10:14235847:A:AG",
+          "10:16312722:C:CC",
+          "10:16796736:T:TG"
+        ],
+        "indel_ssf_hm_columns_genome_neither": [
+          "17:36031560:G:GT",
+          "17:37756812:A:AC",
+          "1:120144193:A:AG",
+          "22:22039893:A:AG",
+          "10:3647719:T:TC",
+          "10:10724962:A:AG",
+          "10:11664732:G:GT",
+          "10:13734657:A:AC"
+        ],
+        "indel_ssf_hm_columns_genome_off_primary": [
+          "23:7825261:C:CA",
+          "23:8070903:A:AC",
+          "23:8195558:T:TC",
+          "23:11228424:C:CT",
+          "23:13420073:C:CT",
+          "23:13837770:G:GA",
+          "23:19218576:G:GC",
+          "23:22573604:A:AA"
+        ],
+        "indel_ssf_hm_columns_genome_orients_insertion": [
+          "10:7647591:T:TT",
+          "10:7690509:A:AC",
+          "10:10964803:G:GC",
+          "10:11695398:C:CA",
+          "10:13447202:T:TT",
+          "10:14729503:G:GA",
+          "10:15532756:T:TT",
+          "10:16793107:C:CC"
+        ],
+        "indel_ssf_hm_columns_genome_orients_unanchored": [
+          "2:28554318:TAGAG:TGAG",
+          "2:28950215:CAAG:CG",
+          "10:114823480:AATTTATTTATTT:AATTTTATTTATTTATTT",
+          "10:119766773:CAG:CTGAG",
+          "17:57527467:C:GG",
+          "5:147877407:TAAAG:TG",
+          "5:150444153:CTTCTCCCAAGAAGCCAAA:CTTTCTCCCAAGAAGCCAAA",
+          "9:15168419:AAAAAA:C"
+        ]
+      },
+      "bcftools": null,
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 27.9
+    },
+    {
+      "label": "dropped-OGS-00033",
+      "kind": "dropped",
+      "indel_spelling": "sorted",
+      "meta": {
+        "path": "/data/opengwasdb/stores/OGS-00033/store.opengwasdb.admission",
+        "dropped_rows_by_reason": {
+          "indel_ssf_hm_code": 58,
+          "indel_ssf_hm_columns": 791583
+        }
+      },
+      "n_variants": 777857,
+      "counts": {
+        "all": {
+          "genome_both": 706950,
+          "genome_neither": 11257,
+          "genome_orients_insertion": 59609,
+          "genome_orients_unanchored": 41,
+          "keys": 777857
+        },
+        "indel_ssf_hm_code": {
+          "genome_both": 2,
+          "keys": 2
+        },
+        "indel_ssf_hm_columns": {
+          "genome_both": 706948,
+          "genome_neither": 11257,
+          "genome_orients_insertion": 59609,
+          "genome_orients_unanchored": 41,
+          "keys": 777855
+        }
+      },
+      "full_justification_widening": {},
+      "examples": {
+        "indel_ssf_hm_code_genome_both": [
+          "11:54800391:A:ATTA",
+          "5:97887865:T:TA"
+        ],
+        "indel_ssf_hm_columns_genome_both": [
+          "1:297476:T:TTAA",
+          "1:757414:C:CA",
+          "1:776640:T:TA",
+          "1:788244:G:GT",
+          "1:788835:T:TGGAAC",
+          "1:789885:T:TGGAAC",
+          "1:814583:T:TAA",
+          "1:829704:T:TTTTG"
+        ],
+        "indel_ssf_hm_columns_genome_neither": [
+          "1:1132465:T:TGAG",
+          "1:1772167:A:AT",
+          "1:2216014:T:TC",
+          "1:2998159:C:CAG",
+          "1:3093514:A:AG",
+          "1:3393291:G:GTTC",
+          "1:3615272:A:AC",
+          "1:3642755:C:CA"
+        ],
+        "indel_ssf_hm_columns_genome_orients_insertion": [
+          "1:897792:T:TCGAA",
+          "1:908560:G:GGAT",
+          "1:936311:C:CCGGTCG",
+          "1:1002195:T:TA",
+          "1:1029708:T:TCAG",
+          "1:1085543:A:AG",
+          "1:1110566:G:GCAAACTAAAGCCTCCACGACCAAACTAAAGCCTCCACGAC",
+          "1:1132294:T:TGG"
+        ],
+        "indel_ssf_hm_columns_genome_orients_unanchored": [
+          "1:19266915:CCTGT:CGT",
+          "2:46996969:GGTT:GTTGTTGTT",
+          "2:161432329:CTCATTCAT:CTTCAT",
+          "2:203702980:GAT:GT",
+          "2:220632025:GTTTTTTTCTCT:GTTTTTTTTCTCT",
+          "3:157302760:CA:CTA",
+          "3:189591645:CAG:CG",
+          "3:146026668:TTTAAATTAG:TTTAG"
+        ]
+      },
+      "bcftools": null,
+      "completion_second_row": {
+        "groups": 0
+      },
+      "seconds": 5.6
+    }
+  ],
+  "cross_joins": [
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00004"
+      ],
+      "joined_before": 1127919,
+      "joined_after": 1127956,
+      "gained": 37,
+      "gained_examples": [
+        {
+          "normal": "10:35708705:T:TCAA",
+          "OGS-00003": [
+            "10:35708705:T:TCAA"
+          ],
+          "OGS-00004": [
+            "10:35708720:A:ACAA"
+          ]
+        },
+        {
+          "normal": "11:121055909:A:AAAATGGTACATTTGTACATAGCAAATGGTAC",
+          "OGS-00003": [
+            "11:121055909:A:AAAATGGTACATTTGTACATAGCAAATGGTAC"
+          ],
+          "OGS-00004": [
+            "11:121055920:T:TTTGTACATAGCAAATGGTACAAATGGTACAT"
+          ]
+        },
+        {
+          "normal": "11:127451463:CA:C",
+          "OGS-00003": [
+            "11:127451463:CA:C"
+          ],
+          "OGS-00004": [
+            "11:127451463:CAA:CA"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00005"
+      ],
+      "joined_before": 1102571,
+      "joined_after": 1102571,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00011"
+      ],
+      "joined_before": 1417796,
+      "joined_after": 1417900,
+      "gained": 104,
+      "gained_examples": [
+        {
+          "normal": "10:35708705:T:TCAA",
+          "OGS-00003": [
+            "10:35708705:T:TCAA"
+          ],
+          "OGS-00011": [
+            "10:35708720:A:ACAA"
+          ]
+        },
+        {
+          "normal": "10:92826438:A:AATCCATCC",
+          "OGS-00003": [
+            "10:92826438:A:AATCCATCC"
+          ],
+          "OGS-00011": [
+            "10:92826459:A:ATCCATCCA"
+          ]
+        },
+        {
+          "normal": "11:121055909:A:AAAATGGTACATTTGTACATAGCAAATGGTAC",
+          "OGS-00003": [
+            "11:121055909:A:AAAATGGTACATTTGTACATAGCAAATGGTAC"
+          ],
+          "OGS-00011": [
+            "11:121055920:T:TTTGTACATAGCAAATGGTACAAATGGTACAT"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00032"
+      ],
+      "joined_before": 891234,
+      "joined_after": 891390,
+      "gained": 156,
+      "gained_examples": [
+        {
+          "normal": "10:110284795:G:GTTC",
+          "OGS-00003": [
+            "10:110284795:G:GTTC"
+          ],
+          "OGS-00032": [
+            "10:110284795:GTTC:GTTCTTC"
+          ]
+        },
+        {
+          "normal": "10:132854323:GTGTTT:G",
+          "OGS-00003": [
+            "10:132854323:GTGTTT:G"
+          ],
+          "OGS-00032": [
+            "10:132854325:GTTTTG:G"
+          ]
+        },
+        {
+          "normal": "10:4295515:G:GCA",
+          "OGS-00003": [
+            "10:4295515:G:GCA"
+          ],
+          "OGS-00032": [
+            "10:4295516:C:CAC"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "OGS-00033"
+      ],
+      "joined_before": 1103633,
+      "joined_after": 1103684,
+      "gained": 51,
+      "gained_examples": [
+        {
+          "normal": "10:13918424:C:CATTTATTT",
+          "OGS-00003": [
+            "10:13918424:C:CATTTATTT"
+          ],
+          "OGS-00033": [
+            "10:13918444:T:TATTTATTT"
+          ]
+        },
+        {
+          "normal": "11:58612719:C:CTT",
+          "OGS-00003": [
+            "11:58612719:C:CTT"
+          ],
+          "OGS-00033": [
+            "11:58612719:CT:CTTT"
+          ]
+        },
+        {
+          "normal": "12:104602022:A:ATT",
+          "OGS-00003": [
+            "12:104602022:A:ATT"
+          ],
+          "OGS-00033": [
+            "12:104602022:AT:ATTT"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 620508,
+      "joined_after": 620508,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 532777,
+      "joined_after": 532777,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 608021,
+      "joined_after": 608021,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 608972,
+      "joined_after": 608972,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "panukb-hg19"
+      ],
+      "joined_before": 797159,
+      "joined_after": 797598,
+      "gained": 439,
+      "gained_examples": [
+        {
+          "normal": "10:110360245:A:AAAAAG",
+          "OGS-00003": [
+            "10:110360245:A:AAAAAG"
+          ],
+          "panukb-hg19": [
+            "10:110360271:A:AAAAGA"
+          ]
+        },
+        {
+          "normal": "10:127010930:T:TCAAAAA",
+          "OGS-00003": [
+            "10:127010930:T:TCAAAAA"
+          ],
+          "panukb-hg19": [
+            "10:127010931:C:CAAAAAC"
+          ]
+        },
+        {
+          "normal": "10:18540556:T:TGTAA",
+          "OGS-00003": [
+            "10:18540556:T:TGTAA"
+          ],
+          "panukb-hg19": [
+            "10:18540556:TGTAA:TGTAAGTAA"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00003",
+        "ukb-eur"
+      ],
+      "joined_before": 537909,
+      "joined_after": 537909,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00005"
+      ],
+      "joined_before": 3289306,
+      "joined_after": 3289307,
+      "gained": 1,
+      "gained_examples": [
+        {
+          "normal": "12:90545134:T:TACTTC",
+          "OGS-00004": [
+            "12:90545135:A:ACTTCA"
+          ],
+          "OGS-00005": [
+            "12:90545134:T:TACTTC"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00011"
+      ],
+      "joined_before": 3372427,
+      "joined_after": 3372427,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00032"
+      ],
+      "joined_before": 2259980,
+      "joined_after": 2260217,
+      "gained": 237,
+      "gained_examples": [
+        {
+          "normal": "10:101235751:TG:T",
+          "OGS-00004": [
+            "10:101235751:TG:T"
+          ],
+          "OGS-00032": [
+            "10:101235752:GG:G"
+          ]
+        },
+        {
+          "normal": "10:104230889:C:CT",
+          "OGS-00004": [
+            "10:104230889:C:CT"
+          ],
+          "OGS-00032": [
+            "10:104230889:CT:CTT"
+          ]
+        },
+        {
+          "normal": "10:27290467:G:GT",
+          "OGS-00004": [
+            "10:27290467:G:GT"
+          ],
+          "OGS-00032": [
+            "10:27290467:GT:GTT"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "OGS-00033"
+      ],
+      "joined_before": 2618876,
+      "joined_after": 2618903,
+      "gained": 27,
+      "gained_examples": [
+        {
+          "normal": "12:100966816:C:CAT",
+          "OGS-00004": [
+            "12:100966816:C:CAT"
+          ],
+          "OGS-00033": [
+            "12:100966817:A:ATA"
+          ]
+        },
+        {
+          "normal": "12:10534895:A:AT",
+          "OGS-00004": [
+            "12:10534895:A:AT"
+          ],
+          "OGS-00033": [
+            "12:10534900:T:TT"
+          ]
+        },
+        {
+          "normal": "12:14435133:G:GGGAA",
+          "OGS-00004": [
+            "12:14435133:G:GGGAA"
+          ],
+          "OGS-00033": [
+            "12:14435136:A:AAGGA"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 1337462,
+      "joined_after": 1337485,
+      "gained": 23,
+      "gained_examples": [
+        {
+          "normal": "10:548442:T:TGGAGGGAG",
+          "OGS-00004": [
+            "10:548464:G:GAGGGAGGG"
+          ],
+          "hgdp1kgp-AFR": [
+            "10:548442:T:TGGAGGGAG"
+          ]
+        },
+        {
+          "normal": "11:121055909:A:AAAATGGTACATTTGTACATAGCAAATGGTAC",
+          "OGS-00004": [
+            "11:121055920:T:TTTGTACATAGCAAATGGTACAAATGGTACAT"
+          ],
+          "hgdp1kgp-AFR": [
+            "11:121055909:A:AAAATGGTACATTTGTACATAGCAAATGGTAC"
+          ]
+        },
+        {
+          "normal": "12:109286760:GGGGCA:G",
+          "OGS-00004": [
+            "12:109286760:GGGGCAGGGCA:GGGGCA"
+          ],
+          "hgdp1kgp-AFR": [
+            "12:109286760:GGGGCA:G"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 1201601,
+      "joined_after": 1201611,
+      "gained": 10,
+      "gained_examples": [
+        {
+          "normal": "10:548442:T:TGGAGGGAG",
+          "OGS-00004": [
+            "10:548464:G:GAGGGAGGG"
+          ],
+          "hgdp1kgp-EAS": [
+            "10:548442:T:TGGAGGGAG"
+          ]
+        },
+        {
+          "normal": "16:85652545:A:AGGCGGCGGCGGC",
+          "OGS-00004": [
+            "16:85652565:G:GCGGCGGCGGCGG"
+          ],
+          "hgdp1kgp-EAS": [
+            "16:85652545:A:AGGCGGCGGCGGC"
+          ]
+        },
+        {
+          "normal": "17:50951411:A:AAAAT",
+          "OGS-00004": [
+            "17:50951430:A:ATAAA"
+          ],
+          "hgdp1kgp-EAS": [
+            "17:50951411:A:AAAAT"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 1433158,
+      "joined_after": 1433159,
+      "gained": 1,
+      "gained_examples": [
+        {
+          "normal": "10:548442:T:TGGAGGGAG",
+          "OGS-00004": [
+            "10:548464:G:GAGGGAGGG"
+          ],
+          "hgdp1kgp-EUR": [
+            "10:548442:T:TGGAGGGAG"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1386836,
+      "joined_after": 1386844,
+      "gained": 8,
+      "gained_examples": [
+        {
+          "normal": "16:85652545:A:AGGCGGCGGCGGC",
+          "OGS-00004": [
+            "16:85652565:G:GCGGCGGCGGCGG"
+          ],
+          "hgdp1kgp-SAS": [
+            "16:85652545:A:AGGCGGCGGCGGC"
+          ]
+        },
+        {
+          "normal": "19:14545392:T:TGGCCCTCTG",
+          "OGS-00004": [
+            "19:14545410:G:GGGCCCTCTG"
+          ],
+          "hgdp1kgp-SAS": [
+            "19:14545392:T:TGGCCCTCTG"
+          ]
+        },
+        {
+          "normal": "1:151693086:G:GT",
+          "OGS-00004": [
+            "1:151693086:GT:GTT"
+          ],
+          "hgdp1kgp-SAS": [
+            "1:151693086:G:GT"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "panukb-hg19"
+      ],
+      "joined_before": 1087321,
+      "joined_after": 1088147,
+      "gained": 826,
+      "gained_examples": [
+        {
+          "normal": "10:109071385:C:CTG",
+          "OGS-00004": [
+            "10:109071385:C:CTG"
+          ],
+          "panukb-hg19": [
+            "10:109071391:G:GTG"
+          ]
+        },
+        {
+          "normal": "10:110360245:A:AAAAAG",
+          "OGS-00004": [
+            "10:110360245:A:AAAAAG"
+          ],
+          "panukb-hg19": [
+            "10:110360271:A:AAAAGA"
+          ]
+        },
+        {
+          "normal": "10:112411627:T:TAC",
+          "OGS-00004": [
+            "10:112411627:T:TAC"
+          ],
+          "panukb-hg19": [
+            "10:112411628:A:ACA"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00004",
+        "ukb-eur"
+      ],
+      "joined_before": 562267,
+      "joined_after": 562269,
+      "gained": 2,
+      "gained_examples": [
+        {
+          "normal": "1:151693086:G:GT",
+          "OGS-00004": [
+            "1:151693086:GT:GTT"
+          ],
+          "ukb-eur": [
+            "1:151693086:G:GT"
+          ]
+        },
+        {
+          "normal": "1:193122189:A:AG",
+          "OGS-00004": [
+            "1:193122189:AG:AGG"
+          ],
+          "ukb-eur": [
+            "1:193122189:A:AG"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00011"
+      ],
+      "joined_before": 3485043,
+      "joined_after": 3485043,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00032"
+      ],
+      "joined_before": 2233967,
+      "joined_after": 2234277,
+      "gained": 310,
+      "gained_examples": [
+        {
+          "normal": "10:101235751:TG:T",
+          "OGS-00005": [
+            "10:101235751:TG:T"
+          ],
+          "OGS-00032": [
+            "10:101235752:GG:G"
+          ]
+        },
+        {
+          "normal": "10:104230889:C:CT",
+          "OGS-00005": [
+            "10:104230889:C:CT"
+          ],
+          "OGS-00032": [
+            "10:104230889:CT:CTT"
+          ]
+        },
+        {
+          "normal": "10:110284795:G:GTTC",
+          "OGS-00005": [
+            "10:110284795:G:GTTC"
+          ],
+          "OGS-00032": [
+            "10:110284795:GTTC:GTTCTTC"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "OGS-00033"
+      ],
+      "joined_before": 2593982,
+      "joined_after": 2594058,
+      "gained": 76,
+      "gained_examples": [
+        {
+          "normal": "10:13918424:C:CATTTATTT",
+          "OGS-00005": [
+            "10:13918424:C:CATTTATTT"
+          ],
+          "OGS-00033": [
+            "10:13918444:T:TATTTATTT"
+          ]
+        },
+        {
+          "normal": "10:89641632:T:TGAGGCAGGAGAATGGCGTG",
+          "OGS-00005": [
+            "10:89641632:T:TGAGGCAGGAGAATGGCGTG"
+          ],
+          "OGS-00033": [
+            "10:89641650:T:TGGAGGCAGGAGAATGGCGT"
+          ]
+        },
+        {
+          "normal": "10:93341291:T:TTC",
+          "OGS-00005": [
+            "10:93341291:T:TTC"
+          ],
+          "OGS-00033": [
+            "10:93341293:C:CTC"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 1339008,
+      "joined_after": 1339008,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 1196387,
+      "joined_after": 1196387,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 1432924,
+      "joined_after": 1432924,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1380281,
+      "joined_after": 1380281,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "panukb-hg19"
+      ],
+      "joined_before": 1046360,
+      "joined_after": 1047217,
+      "gained": 857,
+      "gained_examples": [
+        {
+          "normal": "10:109071385:C:CTG",
+          "OGS-00005": [
+            "10:109071385:C:CTG"
+          ],
+          "panukb-hg19": [
+            "10:109071391:G:GTG"
+          ]
+        },
+        {
+          "normal": "10:110360245:A:AAAAAG",
+          "OGS-00005": [
+            "10:110360245:A:AAAAAG"
+          ],
+          "panukb-hg19": [
+            "10:110360271:A:AAAAGA"
+          ]
+        },
+        {
+          "normal": "10:112411627:T:TAC",
+          "OGS-00005": [
+            "10:112411627:T:TAC"
+          ],
+          "panukb-hg19": [
+            "10:112411628:A:ACA"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00005",
+        "ukb-eur"
+      ],
+      "joined_before": 543826,
+      "joined_after": 543826,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "OGS-00032"
+      ],
+      "joined_before": 2823149,
+      "joined_after": 2823337,
+      "gained": 188,
+      "gained_examples": [
+        {
+          "normal": "10:101235751:TG:T",
+          "OGS-00011": [
+            "10:101235751:TG:T"
+          ],
+          "OGS-00032": [
+            "10:101235752:GG:G"
+          ]
+        },
+        {
+          "normal": "10:104230889:C:CT",
+          "OGS-00011": [
+            "10:104230889:C:CT"
+          ],
+          "OGS-00032": [
+            "10:104230889:CT:CTT"
+          ]
+        },
+        {
+          "normal": "10:111242496:AT:A",
+          "OGS-00011": [
+            "10:111242496:AT:A"
+          ],
+          "OGS-00032": [
+            "10:111242497:TT:T"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "OGS-00033"
+      ],
+      "joined_before": 4150573,
+      "joined_after": 4150602,
+      "gained": 29,
+      "gained_examples": [
+        {
+          "normal": "10:109483310:T:TAA",
+          "OGS-00011": [
+            "10:109483327:A:AAA"
+          ],
+          "OGS-00033": [
+            "10:109483310:T:TAA"
+          ]
+        },
+        {
+          "normal": "10:120009424:T:TTGGTTACACACAGCTGTTCC",
+          "OGS-00011": [
+            "10:120009424:T:TTGGTTACACACAGCTGTTCC"
+          ],
+          "OGS-00033": [
+            "10:120009443:C:CCTGGTTACACACAGCTGTTC"
+          ]
+        },
+        {
+          "normal": "10:2624103:A:ACCGGGTGGGGGCCAAGCTCCTCAGC",
+          "OGS-00011": [
+            "10:2624103:A:ACCGGGTGGGGGCCAAGCTCCTCAGC"
+          ],
+          "OGS-00033": [
+            "10:2624119:G:GCTCCTCAGCCCGGGTGGGGGCCAAG"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 1937430,
+      "joined_after": 1937540,
+      "gained": 110,
+      "gained_examples": [
+        {
+          "normal": "10:103232821:AAAAT:A",
+          "OGS-00011": [
+            "10:103232828:ATAAA:A"
+          ],
+          "hgdp1kgp-AFR": [
+            "10:103232821:AAAAT:A"
+          ]
+        },
+        {
+          "normal": "10:548442:T:TGGAGGGAG",
+          "OGS-00011": [
+            "10:548464:G:GAGGGAGGG"
+          ],
+          "hgdp1kgp-AFR": [
+            "10:548442:T:TGGAGGGAG"
+          ]
+        },
+        {
+          "normal": "10:7460577:T:TTA",
+          "OGS-00011": [
+            "10:7460586:T:TAT"
+          ],
+          "hgdp1kgp-AFR": [
+            "10:7460577:T:TTA"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 1343713,
+      "joined_after": 1343736,
+      "gained": 23,
+      "gained_examples": [
+        {
+          "normal": "10:548442:T:TGGAGGGAG",
+          "OGS-00011": [
+            "10:548464:G:GAGGGAGGG"
+          ],
+          "hgdp1kgp-EAS": [
+            "10:548442:T:TGGAGGGAG"
+          ]
+        },
+        {
+          "normal": "11:75866357:C:CAATA",
+          "OGS-00011": [
+            "11:75866376:T:TAAAT"
+          ],
+          "hgdp1kgp-EAS": [
+            "11:75866357:C:CAATA"
+          ]
+        },
+        {
+          "normal": "12:124509235:T:TGG",
+          "OGS-00011": [
+            "12:124509241:G:GGG"
+          ],
+          "hgdp1kgp-EAS": [
+            "12:124509235:T:TGG"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 1503764,
+      "joined_after": 1503772,
+      "gained": 8,
+      "gained_examples": [
+        {
+          "normal": "10:548442:T:TGGAGGGAG",
+          "OGS-00011": [
+            "10:548464:G:GAGGGAGGG"
+          ],
+          "hgdp1kgp-EUR": [
+            "10:548442:T:TGGAGGGAG"
+          ]
+        },
+        {
+          "normal": "12:124509235:T:TGG",
+          "OGS-00011": [
+            "12:124509241:G:GGG"
+          ],
+          "hgdp1kgp-EUR": [
+            "12:124509235:T:TGG"
+          ]
+        },
+        {
+          "normal": "14:104872318:C:CCGTGGGTGTG",
+          "OGS-00011": [
+            "14:104872331:T:TGGGTGTGCGT"
+          ],
+          "hgdp1kgp-EUR": [
+            "14:104872318:C:CCGTGGGTGTG"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1490307,
+      "joined_after": 1490329,
+      "gained": 22,
+      "gained_examples": [
+        {
+          "normal": "11:23757497:G:GTTAAGACTTTGGAGAAC",
+          "OGS-00011": [
+            "11:23757515:T:TTAAGACTTTGGAGAACT"
+          ],
+          "hgdp1kgp-SAS": [
+            "11:23757497:G:GTTAAGACTTTGGAGAAC"
+          ]
+        },
+        {
+          "normal": "11:38170315:A:ATGTAATCCCAGCTACTCGGGAGGC",
+          "OGS-00011": [
+            "11:38170332:C:CGGGAGGCTGTAATCCCAGCTACTC"
+          ],
+          "hgdp1kgp-SAS": [
+            "11:38170315:A:ATGTAATCCCAGCTACTCGGGAGGC"
+          ]
+        },
+        {
+          "normal": "12:114867668:T:TATAATAATAATA",
+          "OGS-00011": [
+            "12:114867691:T:TAATAATAATAAT"
+          ],
+          "hgdp1kgp-SAS": [
+            "12:114867668:T:TATAATAATAATA"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "panukb-hg19"
+      ],
+      "joined_before": 1616911,
+      "joined_after": 1617341,
+      "gained": 430,
+      "gained_examples": [
+        {
+          "normal": "10:109071385:C:CTG",
+          "OGS-00011": [
+            "10:109071385:C:CTG"
+          ],
+          "panukb-hg19": [
+            "10:109071391:G:GTG"
+          ]
+        },
+        {
+          "normal": "10:112411627:T:TAC",
+          "OGS-00011": [
+            "10:112411627:T:TAC"
+          ],
+          "panukb-hg19": [
+            "10:112411628:A:ACA"
+          ]
+        },
+        {
+          "normal": "10:11369710:A:ATGGTCTTCCAGATGGTATACAAGCTTCTGCATTGGGGG",
+          "OGS-00011": [
+            "10:11369710:A:ATGGTCTTCCAGATGGTATACAAGCTTCTGCATTGGGGG"
+          ],
+          "panukb-hg19": [
+            "10:11369719:C:CAGATGGTATACAAGCTTCTGCATTGGGGGTGGTCTTCC"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00011",
+        "ukb-eur"
+      ],
+      "joined_before": 591408,
+      "joined_after": 591409,
+      "gained": 1,
+      "gained_examples": [
+        {
+          "normal": "1:151693086:G:GT",
+          "OGS-00011": [
+            "1:151693086:GT:GTT"
+          ],
+          "ukb-eur": [
+            "1:151693086:G:GT"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00032",
+        "OGS-00033"
+      ],
+      "joined_before": 2361397,
+      "joined_after": 2361557,
+      "gained": 160,
+      "gained_examples": [
+        {
+          "normal": "10:101235751:TG:T",
+          "OGS-00032": [
+            "10:101235752:GG:G"
+          ],
+          "OGS-00033": [
+            "10:101235751:TG:T"
+          ]
+        },
+        {
+          "normal": "10:104230889:C:CT",
+          "OGS-00032": [
+            "10:104230889:CT:CTT"
+          ],
+          "OGS-00033": [
+            "10:104230889:C:CT"
+          ]
+        },
+        {
+          "normal": "10:126101036:C:CT",
+          "OGS-00032": [
+            "10:126101036:CT:CTT"
+          ],
+          "OGS-00033": [
+            "10:126101036:C:CT"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00032",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 1254070,
+      "joined_after": 1254215,
+      "gained": 145,
+      "gained_examples": [
+        {
+          "normal": "10:17909284:A:AT",
+          "OGS-00032": [
+            "10:17909284:AT:ATT"
+          ],
+          "hgdp1kgp-AFR": [
+            "10:17909284:A:AT"
+          ]
+        },
+        {
+          "normal": "10:548442:T:TGGAGGGAG",
+          "OGS-00032": [
+            "10:548464:G:GAGGGAGGG"
+          ],
+          "hgdp1kgp-AFR": [
+            "10:548442:T:TGGAGGGAG"
+          ]
+        },
+        {
+          "normal": "10:72268957:CT:C",
+          "OGS-00032": [
+            "10:72268958:TT:T"
+          ],
+          "hgdp1kgp-AFR": [
+            "10:72268957:CT:C"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00032",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 1285461,
+      "joined_after": 1285496,
+      "gained": 35,
+      "gained_examples": [
+        {
+          "normal": "10:548442:T:TGGAGGGAG",
+          "OGS-00032": [
+            "10:548464:G:GAGGGAGGG"
+          ],
+          "hgdp1kgp-EAS": [
+            "10:548442:T:TGGAGGGAG"
+          ]
+        },
+        {
+          "normal": "11:19932257:A:AAAG",
+          "OGS-00032": [
+            "11:19932258:A:AAGA"
+          ],
+          "hgdp1kgp-EAS": [
+            "11:19932257:A:AAAG"
+          ]
+        },
+        {
+          "normal": "11:59690817:CT:C",
+          "OGS-00032": [
+            "11:59690819:TT:T"
+          ],
+          "hgdp1kgp-EAS": [
+            "11:59690817:CT:C"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00032",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 1237722,
+      "joined_after": 1237843,
+      "gained": 121,
+      "gained_examples": [
+        {
+          "normal": "10:104230889:C:CT",
+          "OGS-00032": [
+            "10:104230889:CT:CTT"
+          ],
+          "hgdp1kgp-EUR": [
+            "10:104230889:C:CT"
+          ]
+        },
+        {
+          "normal": "10:17909284:A:AT",
+          "OGS-00032": [
+            "10:17909284:AT:ATT"
+          ],
+          "hgdp1kgp-EUR": [
+            "10:17909284:A:AT"
+          ]
+        },
+        {
+          "normal": "10:548442:T:TGGAGGGAG",
+          "OGS-00032": [
+            "10:548464:G:GAGGGAGGG"
+          ],
+          "hgdp1kgp-EUR": [
+            "10:548442:T:TGGAGGGAG"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00032",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1283103,
+      "joined_after": 1283196,
+      "gained": 93,
+      "gained_examples": [
+        {
+          "normal": "10:104230889:C:CT",
+          "OGS-00032": [
+            "10:104230889:CT:CTT"
+          ],
+          "hgdp1kgp-SAS": [
+            "10:104230889:C:CT"
+          ]
+        },
+        {
+          "normal": "10:17909284:A:AT",
+          "OGS-00032": [
+            "10:17909284:AT:ATT"
+          ],
+          "hgdp1kgp-SAS": [
+            "10:17909284:A:AT"
+          ]
+        },
+        {
+          "normal": "10:79031429:C:CAG",
+          "OGS-00032": [
+            "10:79031430:A:AGA"
+          ],
+          "hgdp1kgp-SAS": [
+            "10:79031429:C:CAG"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00032",
+        "panukb-hg19"
+      ],
+      "joined_before": 985818,
+      "joined_after": 986133,
+      "gained": 315,
+      "gained_examples": [
+        {
+          "normal": "10:101235751:TG:T",
+          "OGS-00032": [
+            "10:101235752:GG:G"
+          ],
+          "panukb-hg19": [
+            "10:101235751:TG:T"
+          ]
+        },
+        {
+          "normal": "10:109071385:C:CTG",
+          "OGS-00032": [
+            "10:109071385:C:CTG"
+          ],
+          "panukb-hg19": [
+            "10:109071391:G:GTG"
+          ]
+        },
+        {
+          "normal": "10:112411627:T:TAC",
+          "OGS-00032": [
+            "10:112411627:T:TAC"
+          ],
+          "panukb-hg19": [
+            "10:112411628:A:ACA"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00032",
+        "ukb-eur"
+      ],
+      "joined_before": 427757,
+      "joined_after": 427767,
+      "gained": 10,
+      "gained_examples": [
+        {
+          "normal": "10:79031429:C:CAG",
+          "OGS-00032": [
+            "10:79031430:A:AGA"
+          ],
+          "ukb-eur": [
+            "10:79031429:C:CAG"
+          ]
+        },
+        {
+          "normal": "14:59603133:GA:G",
+          "OGS-00032": [
+            "14:59603133:GAA:GA"
+          ],
+          "ukb-eur": [
+            "14:59603133:GA:G"
+          ]
+        },
+        {
+          "normal": "18:60475986:C:CGTT",
+          "OGS-00032": [
+            "18:60475987:G:GTTG"
+          ],
+          "ukb-eur": [
+            "18:60475986:C:CGTT"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00033",
+        "hgdp1kgp-AFR"
+      ],
+      "joined_before": 2031882,
+      "joined_after": 2031894,
+      "gained": 12,
+      "gained_examples": [
+        {
+          "normal": "10:548442:T:TGGAGGGAG",
+          "OGS-00033": [
+            "10:548464:G:GAGGGAGGG"
+          ],
+          "hgdp1kgp-AFR": [
+            "10:548442:T:TGGAGGGAG"
+          ]
+        },
+        {
+          "normal": "11:69377214:T:TGTGAACGCACACACCCACCC",
+          "OGS-00033": [
+            "11:69377235:G:GTGAACGCACACACCCACCCG"
+          ],
+          "hgdp1kgp-AFR": [
+            "11:69377214:T:TGTGAACGCACACACCCACCC"
+          ]
+        },
+        {
+          "normal": "13:113164491:C:CT",
+          "OGS-00033": [
+            "13:113164491:CT:CTT"
+          ],
+          "hgdp1kgp-AFR": [
+            "13:113164491:C:CT"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00033",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 1155560,
+      "joined_after": 1155587,
+      "gained": 27,
+      "gained_examples": [
+        {
+          "normal": "10:548442:T:TGGAGGGAG",
+          "OGS-00033": [
+            "10:548464:G:GAGGGAGGG"
+          ],
+          "hgdp1kgp-EAS": [
+            "10:548442:T:TGGAGGGAG"
+          ]
+        },
+        {
+          "normal": "10:89641632:T:TGAGGCAGGAGAATGGCGTG",
+          "OGS-00033": [
+            "10:89641650:T:TGGAGGCAGGAGAATGGCGT"
+          ],
+          "hgdp1kgp-EAS": [
+            "10:89641632:T:TGAGGCAGGAGAATGGCGTG"
+          ]
+        },
+        {
+          "normal": "11:69377214:T:TGTGAACGCACACACCCACCC",
+          "OGS-00033": [
+            "11:69377235:G:GTGAACGCACACACCCACCCG"
+          ],
+          "hgdp1kgp-EAS": [
+            "11:69377214:T:TGTGAACGCACACACCCACCC"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00033",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 1328075,
+      "joined_after": 1328097,
+      "gained": 22,
+      "gained_examples": [
+        {
+          "normal": "10:548442:T:TGGAGGGAG",
+          "OGS-00033": [
+            "10:548464:G:GAGGGAGGG"
+          ],
+          "hgdp1kgp-EUR": [
+            "10:548442:T:TGGAGGGAG"
+          ]
+        },
+        {
+          "normal": "11:69377214:T:TGTGAACGCACACACCCACCC",
+          "OGS-00033": [
+            "11:69377235:G:GTGAACGCACACACCCACCCG"
+          ],
+          "hgdp1kgp-EUR": [
+            "11:69377214:T:TGTGAACGCACACACCCACCC"
+          ]
+        },
+        {
+          "normal": "13:77261385:T:TAA",
+          "OGS-00033": [
+            "13:77261385:TA:TAAA"
+          ],
+          "hgdp1kgp-EUR": [
+            "13:77261385:T:TAA"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00033",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1314703,
+      "joined_after": 1314724,
+      "gained": 21,
+      "gained_examples": [
+        {
+          "normal": "11:69377214:T:TGTGAACGCACACACCCACCC",
+          "OGS-00033": [
+            "11:69377235:G:GTGAACGCACACACCCACCCG"
+          ],
+          "hgdp1kgp-SAS": [
+            "11:69377214:T:TGTGAACGCACACACCCACCC"
+          ]
+        },
+        {
+          "normal": "14:104872318:C:CCGTGGGTGTG",
+          "OGS-00033": [
+            "14:104872331:T:TGGGTGTGCGT"
+          ],
+          "hgdp1kgp-SAS": [
+            "14:104872318:C:CCGTGGGTGTG"
+          ]
+        },
+        {
+          "normal": "14:88130996:T:TTATATATATATATATA",
+          "OGS-00033": [
+            "14:88131007:T:TATATATATATATATAT"
+          ],
+          "hgdp1kgp-SAS": [
+            "14:88130996:T:TTATATATATATATATA"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00033",
+        "panukb-hg19"
+      ],
+      "joined_before": 1492003,
+      "joined_after": 1492371,
+      "gained": 368,
+      "gained_examples": [
+        {
+          "normal": "10:109071385:C:CTG",
+          "OGS-00033": [
+            "10:109071385:C:CTG"
+          ],
+          "panukb-hg19": [
+            "10:109071391:G:GTG"
+          ]
+        },
+        {
+          "normal": "10:112411627:T:TAC",
+          "OGS-00033": [
+            "10:112411627:T:TAC"
+          ],
+          "panukb-hg19": [
+            "10:112411628:A:ACA"
+          ]
+        },
+        {
+          "normal": "10:11369710:A:ATGGTCTTCCAGATGGTATACAAGCTTCTGCATTGGGGG",
+          "OGS-00033": [
+            "10:11369710:A:ATGGTCTTCCAGATGGTATACAAGCTTCTGCATTGGGGG"
+          ],
+          "panukb-hg19": [
+            "10:11369719:C:CAGATGGTATACAAGCTTCTGCATTGGGGGTGGTCTTCC"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "OGS-00033",
+        "ukb-eur"
+      ],
+      "joined_before": 501850,
+      "joined_after": 501850,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "hgdp1kgp-AFR",
+        "hgdp1kgp-EAS"
+      ],
+      "joined_before": 1134141,
+      "joined_after": 1134141,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "hgdp1kgp-AFR",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 1222986,
+      "joined_after": 1222986,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "hgdp1kgp-AFR",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1261804,
+      "joined_after": 1261804,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "hgdp1kgp-AFR",
+        "panukb-hg19"
+      ],
+      "joined_before": 912790,
+      "joined_after": 913203,
+      "gained": 413,
+      "gained_examples": [
+        {
+          "normal": "10:113647596:A:AGTGGTACTGTCTCCCCCG",
+          "hgdp1kgp-AFR": [
+            "10:113647596:A:AGTGGTACTGTCTCCCCCG"
+          ],
+          "panukb-hg19": [
+            "10:113647606:T:TCTCCCCCGGTGGTACTGT"
+          ]
+        },
+        {
+          "normal": "10:11369710:A:ATGGTCTTCCAGATGGTATACAAGCTTCTGCATTGGGGG",
+          "hgdp1kgp-AFR": [
+            "10:11369710:A:ATGGTCTTCCAGATGGTATACAAGCTTCTGCATTGGGGG"
+          ],
+          "panukb-hg19": [
+            "10:11369719:C:CAGATGGTATACAAGCTTCTGCATTGGGGGTGGTCTTCC"
+          ]
+        },
+        {
+          "normal": "10:125215163:T:TA",
+          "hgdp1kgp-AFR": [
+            "10:125215163:T:TA"
+          ],
+          "panukb-hg19": [
+            "10:125215169:A:AA"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "hgdp1kgp-AFR",
+        "ukb-eur"
+      ],
+      "joined_before": 355615,
+      "joined_after": 355615,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "hgdp1kgp-EAS",
+        "hgdp1kgp-EUR"
+      ],
+      "joined_before": 1170583,
+      "joined_after": 1170583,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "hgdp1kgp-EAS",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1256328,
+      "joined_after": 1256328,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "hgdp1kgp-EAS",
+        "panukb-hg19"
+      ],
+      "joined_before": 613067,
+      "joined_after": 613404,
+      "gained": 337,
+      "gained_examples": [
+        {
+          "normal": "10:113647596:A:AGTGGTACTGTCTCCCCCG",
+          "hgdp1kgp-EAS": [
+            "10:113647596:A:AGTGGTACTGTCTCCCCCG"
+          ],
+          "panukb-hg19": [
+            "10:113647606:T:TCTCCCCCGGTGGTACTGT"
+          ]
+        },
+        {
+          "normal": "10:11369710:A:ATGGTCTTCCAGATGGTATACAAGCTTCTGCATTGGGGG",
+          "hgdp1kgp-EAS": [
+            "10:11369710:A:ATGGTCTTCCAGATGGTATACAAGCTTCTGCATTGGGGG"
+          ],
+          "panukb-hg19": [
+            "10:11369719:C:CAGATGGTATACAAGCTTCTGCATTGGGGGTGGTCTTCC"
+          ]
+        },
+        {
+          "normal": "10:128128796:AAAAG:A",
+          "hgdp1kgp-EAS": [
+            "10:128128796:AAAAG:A"
+          ],
+          "panukb-hg19": [
+            "10:128128796:AAAAGAAAG:AAAAG"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "hgdp1kgp-EAS",
+        "ukb-eur"
+      ],
+      "joined_before": 324493,
+      "joined_after": 324493,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "hgdp1kgp-EUR",
+        "hgdp1kgp-SAS"
+      ],
+      "joined_before": 1389088,
+      "joined_after": 1389088,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "hgdp1kgp-EUR",
+        "panukb-hg19"
+      ],
+      "joined_before": 700076,
+      "joined_after": 700489,
+      "gained": 413,
+      "gained_examples": [
+        {
+          "normal": "10:113647596:A:AGTGGTACTGTCTCCCCCG",
+          "hgdp1kgp-EUR": [
+            "10:113647596:A:AGTGGTACTGTCTCCCCCG"
+          ],
+          "panukb-hg19": [
+            "10:113647606:T:TCTCCCCCGGTGGTACTGT"
+          ]
+        },
+        {
+          "normal": "10:11369710:A:ATGGTCTTCCAGATGGTATACAAGCTTCTGCATTGGGGG",
+          "hgdp1kgp-EUR": [
+            "10:11369710:A:ATGGTCTTCCAGATGGTATACAAGCTTCTGCATTGGGGG"
+          ],
+          "panukb-hg19": [
+            "10:11369719:C:CAGATGGTATACAAGCTTCTGCATTGGGGGTGGTCTTCC"
+          ]
+        },
+        {
+          "normal": "10:124388345:A:AAC",
+          "hgdp1kgp-EUR": [
+            "10:124388345:A:AAC"
+          ],
+          "panukb-hg19": [
+            "10:124388359:C:CAC"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "hgdp1kgp-EUR",
+        "ukb-eur"
+      ],
+      "joined_before": 404315,
+      "joined_after": 404315,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "hgdp1kgp-SAS",
+        "panukb-hg19"
+      ],
+      "joined_before": 701394,
+      "joined_after": 701797,
+      "gained": 403,
+      "gained_examples": [
+        {
+          "normal": "10:113647596:A:AGTGGTACTGTCTCCCCCG",
+          "hgdp1kgp-SAS": [
+            "10:113647596:A:AGTGGTACTGTCTCCCCCG"
+          ],
+          "panukb-hg19": [
+            "10:113647606:T:TCTCCCCCGGTGGTACTGT"
+          ]
+        },
+        {
+          "normal": "10:11369710:A:ATGGTCTTCCAGATGGTATACAAGCTTCTGCATTGGGGG",
+          "hgdp1kgp-SAS": [
+            "10:11369710:A:ATGGTCTTCCAGATGGTATACAAGCTTCTGCATTGGGGG"
+          ],
+          "panukb-hg19": [
+            "10:11369719:C:CAGATGGTATACAAGCTTCTGCATTGGGGGTGGTCTTCC"
+          ]
+        },
+        {
+          "normal": "10:128128796:AAAAG:A",
+          "hgdp1kgp-SAS": [
+            "10:128128796:AAAAG:A"
+          ],
+          "panukb-hg19": [
+            "10:128128796:AAAAGAAAG:AAAAG"
+          ]
+        }
+      ]
+    },
+    {
+      "pair": [
+        "hgdp1kgp-SAS",
+        "ukb-eur"
+      ],
+      "joined_before": 391439,
+      "joined_after": 391439,
+      "gained": 0,
+      "gained_examples": []
+    },
+    {
+      "pair": [
+        "panukb-hg19",
+        "ukb-eur"
+      ],
+      "joined_before": 527673,
+      "joined_after": 527773,
+      "gained": 100,
+      "gained_examples": [
+        {
+          "normal": "10:18540556:T:TGTAA",
+          "panukb-hg19": [
+            "10:18540556:TGTAA:TGTAAGTAA"
+          ],
+          "ukb-eur": [
+            "10:18540556:T:TGTAA"
+          ]
+        },
+        {
+          "normal": "10:3399575:CTG:C",
+          "panukb-hg19": [
+            "10:3399575:CTGTGCGTGTGTGGG:CTGCGTGTGTGGG"
+          ],
+          "ukb-eur": [
+            "10:3399575:CTG:C"
+          ]
+        },
+        {
+          "normal": "10:48450049:GCTGA:G",
+          "panukb-hg19": [
+            "10:48450049:GCTGACTGCGTGCCAGA:GCTGCGTGCCAGA"
+          ],
+          "ukb-eur": [
+            "10:48450049:GCTGA:G"
+          ]
+        }
+      ]
+    }
+  ]
+}

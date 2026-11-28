@@ -69,6 +69,7 @@ from opengwasdb.variants.normalise import (
     orient_to_canonical,
     oriented_alid,
 )
+from opengwasdb.variants.span_lift import reverse_complement
 
 GWAS_VCF_CAPABILITY = "opengwasdb.gwas-vcf"
 
@@ -105,9 +106,6 @@ def load_liftover(
     return LiftOver(chain_file) if chain_file else LiftOver(from_build, to_build)
 
 
-_COMPLEMENT = str.maketrans("ACGTacgt", "TGCAtgca")
-
-
 class LiftoverProjectionError(ValueError):
     """A coordinate lift cannot identify one allele-aligned target variant."""
 
@@ -138,8 +136,10 @@ def project_lifted_alleles(
     """The `(effect, other)` alleles as they read on the target assembly.
 
     A chain block's orientation says which strand of the target a source region
-    landed on, so a reverse-strand mapping's alleles are complemented before any
-    identity is formed from them. Every lift in the package projects through
+    landed on, so a reverse-strand mapping's alleles are reverse-complemented
+    (`span_lift.reverse_complement`: for one base, its complement; a multi-base
+    allele is read the other way along too, #479) before any identity is formed
+    from them. Every lift in the package projects through
     this one rule -- the resolver's `oriented_variant` (issue #282) and the
     builders' `opengwasdb.build.liftover` (issue #284) -- because two lifts that
     each complement on their own are two answers to the same question, and the
@@ -152,7 +152,7 @@ def project_lifted_alleles(
     if strand == "+":
         return effect, other
     if strand == "-":
-        return effect.translate(_COMPLEMENT), other.translate(_COMPLEMENT)
+        return reverse_complement(effect), reverse_complement(other)
     raise LiftoverProjectionError(f"unsupported liftover strand {strand!r} for {identity}")
 
 

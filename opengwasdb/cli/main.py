@@ -167,10 +167,10 @@ _VARIANT_REFERENCE_HELP = (
     "its own name wins, and the variants it names differently from its sources are "
     "counted in a warning; every variant it leaves unnamed, Overflow rows included, "
     "takes the sources' name (#258), and a dispute among the sources refuses under "
-    "--on-rsid-conflict refuse even where the reference names the variant. The "
-    "axes are not identical: a named "
-    "off-reference source variant with no usable association is absent here and "
-    "kept by a two-pass reference-panel build."
+    "--on-rsid-conflict refuse even where the reference names the variant. Neither "
+    "this build nor a two-pass --reference-panel build keeps an off-reference "
+    "variant with no usable association (SE 0, a blank effect or SE) on its axis "
+    "(#257), so both write the same Store from the same sources and panel."
 )
 
 
@@ -215,7 +215,12 @@ def _validate_source_assembly(value: str | None) -> str | None:
 _REFERENCE_PANEL_OPTION = Annotated[
     Path | None,
     typer.Option(
-        help="Dense Component axis: reference-panel ALIDs (legacy; see --variant-reference)"
+        help=(
+            "Dense Component axis: reference-panel ALIDs (legacy; see "
+            "--variant-reference). An off-panel variant no Analysis holds a usable "
+            "association of is dropped from the axis after Pass 2 and counted in "
+            "n_off_panel_without_association (#257)."
+        )
     ),
 ]
 _CHECKPOINT_OPTION = Annotated[bool, typer.Option("--checkpoint", help=_CHECKPOINT_HELP)]
@@ -1067,7 +1072,8 @@ def build_hybrid_command(
     Overflow. --variant-reference supplies a precomputed axis and source map,
     bypassing Pass 1's union (#186); Pass 1's harvest still runs, keeping the
     names the two-pass build gives every variant both axes carry (#255), save
-    where the reference names a variant itself, whose name wins (#258). --source-reader-capability and --source-assembly supply
+    where the reference names a variant itself, whose name wins (#258). Either way an
+    off-panel variant with no usable association is on no axis (#257). --source-reader-capability and --source-assembly supply
     per-release defaults (#174). --checkpoint keeps a resumable record of each
     phase (#227), and --resume continues the build for OUTPUT_PATH from one.
     --column-map reads opengwasdb.column-map rows through a Column Map (#281).
@@ -1100,6 +1106,7 @@ def _echo_hybrid_result(res: "HybridBuildResult") -> None:
             n_panel=res.n_panel,
             n_off_panel=res.n_off_panel,
             n_overflow=res.n_overflow,
+            n_off_panel_without_association=res.n_off_panel_without_association,
             rsid_conflicts=res.rsid_conflicts.as_dict(),
             association_coverage=_written_association_coverage(res.output_path),
         )

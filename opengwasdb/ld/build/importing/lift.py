@@ -24,6 +24,7 @@ from opengwasdb.store_reader.identity import AUTOSOMES, VariantNormalisationErro
 from opengwasdb.variants.axis import alid_sort_key
 from opengwasdb.variants.ploidy import Zone, zones
 from opengwasdb.variants.sorted_spelling import sorted_identity
+from opengwasdb.variants.span_lift import CONTIG_OR_STRAND, reverse_complement, span_target
 
 # The published Pan-UKB LD band: pairs further apart than this in GRCh37 are not measured.
 SOURCE_BAND_BP: Final = 10_000_000
@@ -127,11 +128,12 @@ class Lifted:
 
 
 def _span(row: SourceVariant, a: Any, b: Any) -> tuple[int, str] | str:
-    if a[0] != "chr" + row.chrom or b[0] != a[0] or b[2] != a[2]:
-        return "liftover_chromosome_or_strand"
-    if abs(b[1] - a[1]) != len(row.ref) - 1:
-        return "liftover_allele_span"
-    return min(a[1], b[1]), a[2]
+    if a[0] != "chr" + row.chrom:
+        return CONTIG_OR_STRAND
+    placed = span_target((a[0], a[1], a[2]), (b[0], b[1], b[2]), len(row.ref))
+    if isinstance(placed, str):
+        return placed
+    return placed[1], placed[2]
 
 
 def _mapped(row: SourceVariant, lift: Any) -> tuple[int, str] | str:
@@ -163,7 +165,7 @@ def _target_alleles(
 ) -> tuple[str, str] | str:
     ref, alt = row.ref, row.alt
     if strand == "-":
-        ref, alt = (_reverse(allele) for allele in (ref, alt))
+        ref, alt = reverse_complement(ref), reverse_complement(alt)
     if reference[target : target + len(ref)] != ref:
         return "allele_mismatch"
     return ref, alt
@@ -213,10 +215,6 @@ def _target(row: SourceVariant, lift: Any, reference: str) -> LiftedVariant | st
         sign=1 if identity.a1_is_alt else -1,
         negative_strand=strand == "-",
     )
-
-
-def _reverse(allele: str) -> str:
-    return allele.translate(str.maketrans("ACGT", "TGCA"))[::-1]
 
 
 def _targets(

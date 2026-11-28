@@ -304,10 +304,18 @@ where:
 - chromosome labels use canonical `X`, `Y`, and `MT`; source labels `23`, `24`,
   and `25`/`26`/`M` respectively MUST be normalised to those labels before
   identity assignment (ADR 0052);
-- alleles are upper-cased, trimmed and left-aligned before identity
-  assignment. VCF and GWAS-SSF bases are case-insensitive, so a lower-case
-  base is the same base: a source spelling `a`/`g` and one spelling `A`/`G`
-  name one variant, on every build path and in extraction (issue #360);
+- alleles are upper-cased before identity assignment. VCF and GWAS-SSF bases
+  are case-insensitive, so a lower-case base is the same base: a source
+  spelling `a`/`g` and one spelling `A`/`G` name one variant, on every build
+  path and in extraction (issue #360);
+- alleles are **not** trimmed or left-aligned (issue #479): an indel's ALID
+  spells its alleles as its source gives them, at the source's position, and
+  nothing moves them. No build lifts an indel: every lift refuses a batch that
+  holds one (`IndelLiftRefused`, below) until ADR 0108 §3's span lift is
+  built. The same indel spelt at another position in a repeat, or with extra
+  shared bases (`CA`/`CAA` for `C`/`CA`), is another ALID, in one Store and
+  across Stores, and nothing reports it. This section said otherwise until
+  #479; no format has trimmed or left-aligned;
 - where the two alleles are one length — an SNV, or a substitution of several
   bases — `A1` is alphabetically first and `A2` the other allele;
 - where their lengths differ — an indel — `A1` is the **reference allele** and
@@ -320,11 +328,10 @@ FinnGen R13 BMI_IRN reports `1:827587` `G>GGGGCC` (alt frequency 0.83%) and
 are `1:827587:G:GGGGCC` and `1:827587:GGGGCC:G`. An insertion's ALID is
 unchanged, since an anchored indel's shorter allele sorts first; a deletion's
 is reversed. The reference allele is the one the source declares: GWAS-VCF's
-`REF`, FinnGen's `ref`, a `ref_alt_effect_is_alt` Column Map's `ref`. After a
-lift it is the release assembly's: the source's declared reference projected
-onto that assembly, complemented on a reverse-strand chain block, so a lift
-never re-orients an indel. A genome reference sequence would not settle it:
-where the genome reads `GGGGCC`, both readings fit it.
+`REF`, FinnGen's `ref`, a `ref_alt_effect_is_alt` Column Map's `ref`. A lifted
+source's indel is not stored: the lift refuses it (below), so every stored indel
+was declared on the release's assembly. A genome reference sequence would not
+settle it: where the genome reads `GGGGCC`, both readings fit it.
 
 A signed statistic is oriented on the same upper-cased alleles: it is stored
 for `A1`, so a source allele pair `a`/`G` whose effect allele is `G` is
@@ -431,7 +438,8 @@ through `place_union` (below), so the rule reaches it as it reaches a two-pass b
 logged by source key and counted, per Analysis, as `lift_collision` (or, for a row of a source already on the Store's assembly that spells a dropped site's key, `lift_ambiguous`) (Admission rules
 `admission/15`; the Hybrid fold's, in its `fold` stage, which since #258 is a guard only:
 every Variant Reference is harvested, so Pass 2 drops each collided row by its key and no
-build is known to reach the fold's own collision check; `build-ragged-ssf`'s, in its own gate,
+build is known to reach the fold's own collision check, which #257 kept, since a fold
+without it would place a collided row's statistics where Pass 2 had missed it; `build-ragged-ssf`'s, in its own gate,
 and counted by neither `n_unmapped` nor a manifest field). There is no `validate` rule: a Store
 holds only the ALIDs that survived, and cannot say which source loci were dropped, so the
 guarantee is the build's. A release built before #325 may hold such an ALID, with its
@@ -503,11 +511,25 @@ row into a gap.
 
 A build that lifts a source variant from another Reference Assembly MUST project
 the variant onto the release's assembly using the chain block's orientation: on a
-reverse-strand block the alleles are complemented before the ALID is formed, so
-the stored ALID names the variant the release's assembly carries rather than the
-source's allele string at a moved coordinate. Signed statistics follow the
-projected alleles, so a lift that swaps which allele is `A1` flips them
-(§5).
+reverse-strand block the alleles are reverse-complemented before the ALID is formed
+(for one base, its complement), so the stored ALID names the variant the release's
+assembly carries rather than the source's allele string at a moved coordinate.
+Signed statistics follow the projected alleles, so a lift that swaps which allele
+is `A1` flips them (§5).
+
+A multi-base substitution is placed by its whole span (issue #479, ADR 0108 §3):
+its first and last bases must land on one contig and one strand, as far apart as
+they were and in the strand's direction, and it is stored at the span's leftmost
+base. On a reverse-strand block its alleles read the other way along, so hg19
+`2:1000:AC:GT` there is stored with `GT` for `AC` and `AC` for `GT`. A span the
+chain breaks or carries across a block boundary is placed nowhere, and counts as
+a lift failure. An indel is never lifted: a lift refuses any batch that holds one
+(`IndelLiftRefused`), naming it, because placing an indel by its first base
+spells it wrongly on a reverse-strand block (729 of 1,456 such Pan-UKB indels
+named a variant GRCh38 does not carry). Builds, `extract-variant-reference` and
+validate's source-fidelity lift all refuse; a `.esi` indel, which declares no
+reference, is left out as malformed before any lift. No published Store holds a
+lifted indel. ADR 0108's span lift, under format 0.4.0, will lift indels.
 
 A Variant Reference containing any indel MUST start with the physical line
 `#opengwasdb-variant-reference<TAB>1` followed by a newline, where `<TAB>` is one
@@ -552,8 +574,9 @@ ALID is formed from the projected alleles;
 (`chrom:pos:ref:alt`, as each source spells them) that route to it; and
 `reoriented_keys` lists those of them whose lift makes the other allele `A1`,
 whose statistics a build routed by the artifact re-orients (§5). A
-reverse-strand key whose `A1` does not change, such as an indel the complement
-leaves in order, is in `routed_source_keys` alone, under its projected ALID.
+reverse-strand key whose `A1` does not change, such as a substitution whose
+reverse complement keeps its order (`AT`/`CA` reads `AT`/`TG`), is in
+`routed_source_keys` alone, under its projected ALID.
 An empty cell lists no keys. A list with an empty element or a key named twice
 is refused, naming the row, and so is a re-oriented key its row does not route.
 
@@ -768,16 +791,37 @@ is part of the contract (issue #255):
   left unnamed with no rsid, even where a source named it.
 - Whatever its reference names, the resulting names are identical to the
   two-pass build's **for every variant both axes carry**, save that a variant
-  the reference names carries the reference's name. The axes
-  themselves need not be identical, and one difference is expected: the
-  single-pass axis is the reference plus the off-reference variants its sources
-  actually observe, while a two-pass `--reference-panel` axis also keeps a
-  source variant that has no usable association anywhere. Such a variant is
-  absent from the single-pass release rather than present under a wrong name,
-  and both releases answer alike every query the two axes share. A Hybrid build
-  whose reference has no source keys and whose manifest has an hg19 source
-  routes as the two-pass build does (#260, above), so its axis is the
-  `--reference-panel` axis, that variant included.
+  the reference names carries the reference's name.
+- **A Hybrid release's Ragged Overflow holds only variants with a stored
+  association (#257).** A variant off the Dense Component's axis that no
+  Analysis holds an association of — every source row of it unusable (`SE=0`,
+  a blank effect or SE), or every row dropped as a conflicting duplicate — is
+  on no Hybrid build's shared axis, and its rsid is not stored, because the
+  variant is not in the Store (owner's ruling, 27 Nov 2026). The two-pass build
+  (`--reference-panel`) finds such a variant in Pass 1's union, which reads
+  every source row before Association Admission judges it, and so does a
+  single-pass build that routes as the two-pass build does (a reference with no
+  source keys and an hg19 source, #260, above); a single-pass build finds one
+  only where its fold meets two spellings of a variant that disagree, or where
+  a `--reference-panel` narrows its reference. Each drops it once Pass 2 and
+  the fold have placed every association, and remaps the Overflow onto the axis
+  without it. The two build modes therefore write the same variant table and
+  arrays from the same sources and panel. A variant on the Dense Component's
+  axis is never dropped: an Analysis that does not observe it holds the
+  missing marker there (§15). Each dropped variant's ALID is listed, one a
+  line under the header `alid`, in `unassociated_variants.tsv` beside the
+  Admission record's `admission.json`, written only when there is one, and the
+  build's JSON summary counts them as `n_off_panel_without_association`;
+  `validate` warns of a release that holds one (`hybrid.overflow_associated`,
+  §20.0). No
+  Analysis's counts change: each of the variant's rows was dropped, and
+  counted, for its own reason. A single-pass build reports only the variants it
+  routed, so the count is not comparable across build modes; the Store is.
+  `rsid_conflicts.n_variants` counts only stored variants, so a disputed key
+  that reaches only a dropped variant is counted in `n_keys` and not in
+  `n_variants`. A release built before #257 by a two-pass build, or by a
+  single-pass build whose fold dropped every row of a variant, may hold such a
+  variant on its axis, with its rsid and no association.
 - A build that harvests (every single-pass build, and a two-pass build) MUST
   fail rather than publish a variant table that disagrees with the rsids the
   sources and its reference named. Two checks run before
@@ -3365,6 +3409,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `csr.shared_rows` | sequence | fold | an Overflow's `variant_index` addresses rows of the shared variant table |
 | `hybrid.partition` | sequence | fold | no Overflow association is at a Dense Component variant |
 | `by_variant.counts` | sequence | fold | each variant holds as many index rows as the sequence holds cells |
+| `hybrid.overflow_associated` | sequence | check, warning | every shared row off the Dense Component holds a Ragged Overflow association: a Hybrid release's Ragged Overflow holds only variants with a stored association (§4, #257). Read from the variant-centric index's runs, after `by_variant.counts` holds them to the sequence; names the count and the first such shared row. A **warning**, since `format_version` did not move with #257 and a two-pass release built before it may hold such variants, with their rsids and no association |
 | `associations.decodable` | grid, sequence | fold | every block's SE decodes under the declared plan |
 | `associations.se_infinite` | grid, sequence | fold, warning | names the cells of a `float16` `se` plane holding `+inf`, in a release before `format_version` 0.2.3 |
 | `associations.se_out_of_range` | grid, sequence | fold | from `format_version` 0.2.3, no decoded `se` is above 65,504, `+inf` included (§15) |

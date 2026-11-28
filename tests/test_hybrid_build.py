@@ -1235,7 +1235,10 @@ def _assert_hybrid_build_fails_naming_keys(
 
 def _cross_analysis_collision_fixture(tmp_path: Path) -> tuple[Path, Path]:
     """Two Analyses, each with one off-reference indel the other lacks, so a
-    forced hash collision between them is invisible to the per-column encoder."""
+    forced hash collision between them is invisible to the per-column encoder.
+
+    GRCh38 sources since #479: a lift refuses an indel (ADR 0108 §2), and these
+    were hg19 rows whose lift is the identity at 1:100000 and 1:2000000-3000000."""
     from opengwasdb.variants.reference import write_variant_reference
 
     vcf_a = make_vcf(
@@ -1250,12 +1253,12 @@ def _cross_analysis_collision_fixture(tmp_path: Path) -> tuple[Path, Path]:
         tmp_path,
         "trait_b",
         [
-            f"1\t{HG19_POS_3}\t.\tG\tA\t.\tPASS\t.\tES:SE:AF\t3.0:0.5:0.2\n",  # on-panel
+            "1\t1564620\t.\tG\tA\t.\tPASS\t.\tES:SE:AF\t3.0:0.5:0.2\n",  # on-panel
             "1\t3000000\t.\tC\tCA\t.\tPASS\t.\tES:SE:AF\t1.5:0.5:0.2\n",  # off-ref, B only
         ],
     )
-    manifest = make_manifest(
-        tmp_path, [("trait_a", vcf_a, "Trait A"), ("trait_b", vcf_b, "Trait B")]
+    manifest = _manifest_with_source_assembly(
+        tmp_path, [("trait_a", vcf_a, "Trait A", "hg38"), ("trait_b", vcf_b, "Trait B", "hg38")]
     )
     reference = tmp_path / "panel-only.variant-ref.tsv.gz"
     write_variant_reference(
@@ -1263,7 +1266,7 @@ def _cross_analysis_collision_fixture(tmp_path: Path) -> tuple[Path, Path]:
         [HG38_ALID_1, HG38_ALID_3],
         {
             ("1", HG19_POS_1, "A", "G"): HG38_ALID_1,
-            ("1", HG19_POS_3, "G", "A"): HG38_ALID_3,
+            ("1", 1564620, "G", "A"): HG38_ALID_3,
         },
         reoriented=(),
     )
@@ -1623,7 +1626,10 @@ class TestVariantReference:
                 "1\t3000000\t.\tC\tCA\t.\tPASS\t.\tES:SE:AF\t1.5:0.5:0.2\n",  # off-ref indel
             ],
         )
-        manifest = make_manifest(tmp_path, [("trait_collide", vcf, "Trait collide")])
+        # GRCh38 since #479: a lift refuses an indel (ADR 0108 §2).
+        manifest = _manifest_with_source_assembly(
+            tmp_path, [("trait_collide", vcf, "Trait collide", "hg38")]
+        )
         reference = tmp_path / "panel-only.variant-ref.tsv.gz"
         write_variant_reference(
             reference, [HG38_ALID_1], {("1", HG19_POS_1, "A", "G"): HG38_ALID_1},
@@ -1696,8 +1702,9 @@ class TestVariantReference:
             [
                 # on-panel
                 f"1\t{HG19_POS_1}\t.\tA\tG\t.\tPASS\t.\tES:SE:AF\t2.0:0.5:0.2\n",
-                # off-ref, A only (hg19)
-                "1\t2000000\t.\tC\tCT\t.\tPASS\t.\tES:SE:AF\t1.0:0.5:0.2\n",
+                # off-ref, A only (hg19): a two-base substitution, hashed as an indel is,
+                # since a lift refuses an indel (#479, ADR 0108 §2) and this one is lifted
+                "1\t2000000\t.\tCA\tTG\t.\tPASS\t.\tES:SE:AF\t1.0:0.5:0.2\n",
             ],
         )
         vcf_b = make_vcf(
@@ -1735,7 +1742,7 @@ class TestVariantReference:
             manifest,
             tmp_path / "double-collision-dropped.opengwasdb",
             reference,
-            "1:2000000:C:CT",
+            "1:2000000:CA:TG",
             "1:3000000:C:CA",
         )
 
@@ -1886,8 +1893,11 @@ class TestVariantReference:
         )
 
         assert result.n_panel == 2
-        assert result.n_off_panel == 1, "both raw keys resolve to one variant"
         assert result.n_overflow == 0, "neither of two disagreeing rows is stored"
+        # Both raw keys resolve to one variant, which then holds no association, so
+        # it leaves the axis (#257).
+        assert result.n_off_panel_without_association == 1
+        assert result.n_off_panel == 0
 
         validation = validate_store(store)
         assert validation.ok, validation.errors
@@ -2247,12 +2257,10 @@ class TestVariantReferenceRsids:
         assert_hybrid_stores_match(two_pass, single_pass)
 
     def test_named_off_reference_row_without_an_association_is_not_stored(self, tmp_path):
-        """The axis-composition difference, pinned (issue #255, round 2). A named
-        off-reference row with no usable association is on the two-pass axis
-        (Pass 1 sees the variant stream) and off the single-pass one (an
-        off-reference variant's ALID is discovered from the associations the
-        build stores). The variant is absent, never present under a wrong name,
-        and every query both axes can answer alike is answered alike."""
+        """The reproduction of issue #255 round 2, which #257 settled: a named
+        off-reference row with no usable association is on neither axis. The
+        two-pass build sees it in Pass 1's union and drops it after Pass 2; the
+        single-pass build never discovers it (owner's ruling, 27 Nov 2026)."""
         vcf = make_vcf(
             tmp_path,
             "unusable_off",
@@ -2269,13 +2277,9 @@ class TestVariantReferenceRsids:
         panel.write_text(f"{HG38_ALID_1}\n", encoding="utf-8")
         two_pass, single_pass = _build_two_and_single(tmp_path, manifest, panel)
 
-        assert _hybrid_axis_rsids(two_pass) == {
-            HG38_ALID_1: "rsPANEL",
-            HG38_ALID_4: "rsDROPPED_OFF",
-        }
+        assert _hybrid_axis_rsids(two_pass) == {HG38_ALID_1: "rsPANEL"}
         assert _hybrid_axis_rsids(single_pass) == {HG38_ALID_1: "rsPANEL"}
-        assert validate_store(two_pass).ok
-        assert validate_store(single_pass).ok
+        assert_hybrid_stores_match(two_pass, single_pass)
 
     def test_lowercase_on_reference_row_keeps_its_name(self, tmp_path):
         """Issue #255, round 3: the Hybrid routing case-folds, so a lowercase
