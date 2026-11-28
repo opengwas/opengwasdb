@@ -273,7 +273,10 @@ def test_ragged_completion_keeps_only_the_rows_it_stores(
     assert len(probe_observed.variant_index) == 3, "fixture: the probe observes three variants"
     assert np.isfinite(probe_observed.eaf).all(), "fixture: each carries a frequency"
     refused = np.isclose(probe_observed.se, 0.05, rtol=1e-3)
-    observed_alid = VariantAxis(observed).by_indices(probe_observed.variant_index.tolist())
+    axis = VariantAxis(observed)
+    observed_alid = axis.by_indices(
+        probe_observed.variant_index.tolist(), expect_space=axis.index_space
+    )
     alid_of = {int(v): observed_alid[int(v)].alid for v in probe_observed.variant_index}
 
     # Completion's rows are judged by the writer it adds them to (#424).
@@ -290,7 +293,8 @@ def test_ragged_completion_keeps_only_the_rows_it_stores(
     seen = _judged_at(judged, "complete-ragged", 0.05)
     assert seen and np.isfinite(seen).all(), "the gate judged rs1002, present, with its frequency"
     probe = stored_rows(completed, 1)
-    completed_alid = VariantAxis(completed).by_indices(probe.variant_index.tolist())
+    axis = VariantAxis(completed)
+    completed_alid = axis.by_indices(probe.variant_index.tolist(), expect_space=axis.index_space)
     held = {
         completed_alid[int(v)].alid: eaf
         for v, eaf in zip(probe.variant_index, probe.eaf.tolist(), strict=True)

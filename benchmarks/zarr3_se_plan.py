@@ -62,7 +62,9 @@ def stage(store: Path, scratch: Path, start: int, n_rows: int) -> tuple[Path, in
 
     release = open_store(store)
     grid = DenseGridReader.open(release.arrays(mode="r"), release.manifest.encoding)
-    found = grid.inspect(Cells.variants(np.arange(start, start + n_rows, dtype=np.int64)))
+    found = grid.inspect(
+        Cells.variants(np.arange(start, start + n_rows, dtype=np.int64)), expect_spaces=grid.spaces
+    )
     se = found.se.reshape(n_rows, grid.n_analyses)
     eaf = found.eaf.reshape(n_rows, grid.n_analyses)
     finite = int(np.isfinite(se).sum())

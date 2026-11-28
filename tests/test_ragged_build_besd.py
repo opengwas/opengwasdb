@@ -242,7 +242,8 @@ def test_top_hit_z_values_match_csr(tmp_path):
     ais = group["analysis_index"][:].astype(int)
     zs = group["z"][:].astype("float32")
 
-    whole = CsrReader.open(out, requires_mask=False).inspect(Cells.analyses(0, csr.n_analyses))
+    reader = CsrReader.open(out, requires_mask=False)
+    whole = reader.inspect(Cells.analyses(0, csr.n_analyses), expect_spaces=reader.spaces)
     offsets, vi_all, z_all = csr.offsets, whole.variant_index, whole.z
 
     for vi, ai, z_hit in zip(vis, ais, zs, strict=True):
@@ -966,7 +967,7 @@ def test_reverse_strand_hg19_snp_is_stored_as_the_resolver_orients_it(tmp_path):
     try:
         associations = stored_rows(out, 0)
         z_by_alid = {
-            axis.by_index(int(index)).alid: float(z)
+            axis.by_index(int(index), expect_space=axis.index_space).alid: float(z)
             for index, z in zip(associations.variant_index, associations.z, strict=True)
         }
     finally:
@@ -1061,6 +1062,19 @@ def _write_collision_fixture(root: Path) -> Path:
     return fixture / "test"
 
 
+def _stored_alids(release: Path) -> list[str]:
+    """Every ALID of `release`'s Variant Axis, in row order."""
+    from opengwasdb.variants.axis import VariantAxis
+
+    axis = VariantAxis(release)
+    try:
+        return [
+            axis.by_index(i, expect_space=axis.index_space).alid for i in range(axis.n_variants)
+        ]
+    finally:
+        axis.close()
+
+
 def test_hg19_lift_collision_drops_every_entry_and_association_in_the_group(
     tmp_path, capsys
 ):
@@ -1071,7 +1085,6 @@ def test_hg19_lift_collision_drops_every_entry_and_association_in_the_group(
     import json
 
     from opengwasdb.validation import validate_store
-    from opengwasdb.variants.axis import VariantAxis
 
     chain = write_collision_chain(tmp_path / "hg19ToHg38.chain")
     prefix = _write_collision_fixture(tmp_path)
@@ -1086,11 +1099,7 @@ def test_hg19_lift_collision_drops_every_entry_and_association_in_the_group(
     assert "collision" in printed.lower(), "the drop must be reported on stdout"
     assert "2 ESI entries" in printed, printed
 
-    axis = VariantAxis(out)
-    try:
-        stored = [axis.by_index(i).alid for i in range(axis.n_variants)]
-    finally:
-        axis.close()
+    stored = _stored_alids(out)
     assert _COLLIDING_ALID not in stored, (
         f"an ambiguous lift must not enter the axis: {stored}"
     )
@@ -1155,7 +1164,6 @@ def test_same_assembly_duplicate_variant_is_dropped_and_counted_at_the_root(
     import json
 
     from opengwasdb.validation import validate_store
-    from opengwasdb.variants.axis import VariantAxis
 
     prefix = _write_same_assembly_duplicate_fixture(tmp_path)
     out = tmp_path / "out.opengwasdb"
@@ -1167,11 +1175,7 @@ def test_same_assembly_duplicate_variant_is_dropped_and_counted_at_the_root(
     printed = capsys.readouterr().out
     assert "Variant collisions: 2 ESI entries in 1 group(s)" in printed, printed
 
-    axis = VariantAxis(out)
-    try:
-        stored = [axis.by_index(i).alid for i in range(axis.n_variants)]
-    finally:
-        axis.close()
+    stored = _stored_alids(out)
     assert stored == [_SAME_ASSEMBLY_SURVIVOR], stored
     assert result.n_variants == 1
     assert result.n_associations == 1, "the duplicated entries' associations must go too"

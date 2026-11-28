@@ -36,6 +36,7 @@ completed axis interleaves the three inserted rows:
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 from shutil import copytree
@@ -511,6 +512,12 @@ def _rewrite_overflow(store: Path, edit: Callable[[str, _Rows], _Rows]) -> None:
         )
     writer.flush(store, open_store(store).manifest.encoding, eaf_baseline=baseline)
     build_variant_index(store, n_axis=_n_shared(store))
+    # The manifest restates the count, as a build records it: a reader refuses a Hybrid
+    # whose Overflow and manifest disagree (ogquery#13), and the edit is the Overflow's.
+    path = store / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["provenance"]["hybrid"]["n_overflow_associations"] = writer.n_associations
+    path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _without(analysis: str, shared_row: int):

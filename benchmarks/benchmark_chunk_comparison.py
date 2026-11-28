@@ -70,12 +70,17 @@ def _choose_selection() -> dict:
     th = q.top_hits(threshold=5e-8)
     m = th["analysis_index"] == analyses_by_id[EXPOSURE]
     strong_vi = int(th["variant_index"][m][np.argmax(np.abs(th["z"][m]))])
-    phewas_alid = q._variant_axis.by_index(strong_vi).alid
+    phewas_alid = q._variant_axis.by_index(strong_vi, expect_space=q._variant_axis.index_space).alid
 
     rng = np.random.default_rng(0)
     rand_vi = rng.choice(n_variants, size=100, replace=False)
     rand_alids = [
-        r.alid for r in (q._variant_axis.by_index(int(v)) for v in rand_vi) if r is not None
+        r.alid
+        for r in (
+            q._variant_axis.by_index(int(v), expect_space=q._variant_axis.index_space)
+            for v in rand_vi
+        )
+        if r is not None
     ]
     rand_a = rng.choice(n_analyses, size=10, replace=False)
     rand_analyses = [an[int(a)]["analysis_id"] for a in rand_a]

@@ -305,7 +305,7 @@ def _read_overflow_columns(
     for window in reader.windows():
         assert window.pos is not None
         rows = slice(int(window.pos[0]), int(window.pos[-1]) + 1)
-        found = reader.read(window)
+        found = reader.read(window, expect_spaces=reader.spaces)
         variant_index[rows], z[rows], se[rows], eaf[rows] = (
             found.variant_index, found.z, found.se, found.eaf
         )
@@ -319,7 +319,9 @@ def _read_source_overflow(src: Path) -> _SourceOverflow:
 
     src_shared_axis = open_store(src).variant_axis(aliases=False)
     try:
-        vi_to_record = src_shared_axis.by_indices(np.unique(variant_index).tolist())
+        vi_to_record = src_shared_axis.by_indices(
+            np.unique(variant_index).tolist(), expect_space=src_shared_axis.index_space
+        )
         shared_all = src_shared_axis.all()
     finally:
         src_shared_axis.close()
@@ -565,7 +567,8 @@ def _crossover_status(
     rows = np.asarray([dense.alid_to_row[alid] for alid in alids], dtype=np.int64)
     analyses = np.searchsorted(overflow.offsets[1:], selected, side="right")
     root = open_store(dense.dir).arrays(mode="r")
-    status = DenseGridReader.open(root, dense.encoding).read(Cells.pairs(rows, analyses)).status
+    grid = DenseGridReader.open(root, dense.encoding)
+    status = grid.read(Cells.pairs(rows, analyses), expect_spaces=grid.spaces).status
     return (
         np.bincount(analyses[status == Status.IMPUTED], minlength=overflow.n_analyses),
         np.bincount(analyses[status == Status.MISSING], minlength=overflow.n_analyses),

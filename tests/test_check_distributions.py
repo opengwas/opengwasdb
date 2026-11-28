@@ -238,7 +238,7 @@ def test_the_repository_expects_its_resources_licence_and_urls() -> None:
     assert "opengwasdb/readers/column_maps/gwas-ssf.toml" in expected.tracked
     assert expected.licence_expression == "GPL-3.0-only"
     # The temporary floor of epic #525's git pin (pyproject.toml); the release's on merge.
-    assert expected.requirements == {"ogquery": frozenset({">=0.5.1.dev0", "<0.6"})}
+    assert expected.requirements == {"ogquery": frozenset({">=0.6.1.dev0", "<0.7"})}
     assert expected.licence_text.lstrip().startswith(b"GNU GENERAL PUBLIC LICENSE\n")
     assert expected.sdist_top_level == {
         "PKG-INFO",

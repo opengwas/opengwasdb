@@ -284,7 +284,9 @@ def test_the_overlapping_blocks_fill_one_variant_twice(overlapping_completion):
     rows = stored_rows(store, 0)
     axis = VariantAxis(store)
     try:
-        alids = [axis.by_index(int(v)).alid for v in rows.variant_index]
+        alids = [
+            axis.by_index(int(v), expect_space=axis.index_space).alid for v in rows.variant_index
+        ]
     finally:
         axis.close()
     at = {alid: i for i, alid in enumerate(alids)}

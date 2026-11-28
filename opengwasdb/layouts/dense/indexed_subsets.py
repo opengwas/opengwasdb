@@ -993,10 +993,15 @@ def _matched_alids(axis: AnyVariantAxis, variant_index: np.ndarray) -> set[str]:
     """
     if len(variant_index) == 0:
         return set()
-    identity = axis.identity_by_indices(np.asarray(variant_index, dtype=np.int64))
+    identity = axis.identity_by_indices(
+        np.asarray(variant_index, dtype=np.int64), expect_space=axis.index_space
+    )
     if identity is not None:
         return {str(alid) for alid in identity["alid"]}
-    return {record.alid for record in axis.by_indices(variant_index).values()}
+    return {
+        record.alid
+        for record in axis.by_indices(variant_index, expect_space=axis.index_space).values()
+    }
 
 
 def _off_panel_candidates(

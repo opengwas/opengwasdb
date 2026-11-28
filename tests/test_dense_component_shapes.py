@@ -50,8 +50,11 @@ class _Axis:
         self.n_variants = n_variants
         self.in_window = [0, 1, 2] if in_window is None else in_window
         self.by_index_calls: list[int] = []
+        #: The space the axis numbers, which a caller must name (ogquery#13).
+        self.index_space = object()
 
-    def by_index(self, index: int) -> Any:
+    def by_index(self, index: int, *, expect_space: object) -> Any:
+        assert expect_space is self.index_space, "read in another index space"
         self.by_index_calls.append(int(index))
         return SimpleNamespace(alid=f"1:{int(index)}:A:C", variant_index=int(index))
 
@@ -62,8 +65,10 @@ class _Axis:
 class _PartialAxis(_Axis):
     """A Dense axis that cannot resolve every drawn index."""
 
-    def by_index(self, index: int) -> Any:
-        return None if int(index) % 4 == 0 else super().by_index(index)
+    def by_index(self, index: int, *, expect_space: object) -> Any:
+        if int(index) % 4 == 0:
+            return None
+        return super().by_index(index, expect_space=expect_space)
 
 
 class _Dense:
@@ -121,7 +126,9 @@ def test_dense_only_shapes_query_the_component_and_draw_from_its_axis():
     drawn = [
         record.alid
         for record in (
-            hybrid._dense._variant_axis.by_index(int(v))
+            hybrid._dense._variant_axis.by_index(
+                int(v), expect_space=hybrid._dense._variant_axis.index_space
+            )
             for v in np.random.default_rng(0).choice(1000, size=100, replace=False)
         )
     ]

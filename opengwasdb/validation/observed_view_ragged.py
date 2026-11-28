@@ -532,7 +532,7 @@ def _decoded(reader: CsrReader, analysis: int, path: Path) -> Inspection:
     """An Analysis's decoded cells, invalid ones included; one that cannot be decoded
     cannot be compared."""
     try:
-        return reader.inspect(Cells.analysis(analysis))
+        return reader.inspect(Cells.analysis(analysis), expect_spaces=reader.spaces)
     except Exception as exc:
         raise ObservedViewRefused(
             f"store {path} analysis {analysis} cannot be decoded: {exc}"

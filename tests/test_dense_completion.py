@@ -1885,7 +1885,7 @@ class TestReaderSeam:
         axis = VariantAxis(observed_store)
         try:
             assert axis.n_variants >= 2, "fixture must hold enough variants"
-            present = axis.by_index(axis.n_variants - 1)
+            present = axis.by_index(axis.n_variants - 1, expect_space=axis.index_space)
             assert present is not None
         finally:
             axis.close()
@@ -1966,7 +1966,7 @@ def test_a_source_cell_with_one_of_z_and_se_missing_is_refused(
 def _seed_unjudged(zb, sb, eb, source, valid, rows):
     """Seed band rows from the source as completion does, judging none of its cells."""
     if len(valid):
-        cells = source.inspect(Cells.variants(rows))
+        cells = source.inspect(Cells.variants(rows), expect_spaces=source.spaces)
         zb[valid, :] = cells.z.reshape(len(rows), -1)
         sb[valid, :] = cells.se.reshape(len(rows), -1)
         if eb is not None:
@@ -2009,7 +2009,8 @@ def test_a_source_marker_other_than_the_canonical_nan_is_refused(
     row, a2 = 0, 1
     # Fixture first: a float16 SE plane, and a2 missing at row 0 in both planes.
     assert group["se"].dtype == np.float16
-    assert VariantAxis(observed_store).by_index(row).alid == "1:900000:A:G"
+    axis = VariantAxis(observed_store)
+    assert axis.by_index(row, expect_space=axis.index_space).alid == "1:900000:A:G"
     assert np.isnan(DenseZPlane.open(group, encoding).rows(np.array([row]))[0, a2])
     assert np.isnan(DenseSePlane.open(group, encoding).rows(np.array([row]))[0, a2])
     group["se"][row, a2] = np.array([0x7E01], np.uint16).view(np.float16)[0]

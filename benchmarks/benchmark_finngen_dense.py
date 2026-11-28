@@ -184,7 +184,7 @@ def run_mr(q: Any, by_id: dict[str, int], exposure: str, outcome: str) -> dict[s
     hits = q.top_hits(analysis_id=exposure, threshold=_query_shapes.GENOME_WIDE)
     raw = []
     for vi, z, se in zip(hits["variant_index"], hits["z"], hits["se"], strict=True):
-        rec = q._variant_axis.by_index(int(vi))
+        rec = q._variant_axis.by_index(int(vi), expect_space=q._variant_axis.index_space)
         if rec is not None:
             raw.append({"alid": rec.alid, "chrom": rec.chromosome, "pos": int(rec.position),
                         "z_exp": float(z), "se_exp": float(se)})
@@ -202,7 +202,7 @@ def run_mr(q: Any, by_id: dict[str, int], exposure: str, outcome: str) -> dict[s
     instruments = []
     for vi, d in per.items():
         if {"z_exp", "z_out"} <= d.keys():
-            rec = q._variant_axis.by_index(vi)
+            rec = q._variant_axis.by_index(vi, expect_space=q._variant_axis.index_space)
             instruments.append({
                 "alid": rec.alid, "chrom": rec.chromosome, "pos": int(rec.position),
                 "beta_exp": d["beta_exp"], "se_exp": d["se_exp"],

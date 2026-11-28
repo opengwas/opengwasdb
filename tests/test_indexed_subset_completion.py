@@ -356,7 +356,7 @@ def test_build_on_reference_only_release_carries_reference_without_eaf(
     assert "imputed" in group
     subset = open_indexed_subset(store, "hm3")
     assert subset.has_eaf is False
-    decoded = subset.decode_analysis(0)
+    decoded = subset.decode_analysis(0, expect_space=subset.index_space)
     assert decoded.eaf is not None, "reference-only EAF still has liveness on imputed cells"
     assert np.isnan(decoded.z).sum() == 0, "the fixture's axis is observed-only where finite"
     assert validate_store(store).ok

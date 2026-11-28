@@ -165,7 +165,9 @@ def exposure_columns(q: Any, analysis_id: str) -> dict[str, Any]:
     them; MR top-hit -> instrument -> outcome-lookup should take seconds.
     """
     th = q.top_hits(analysis_id=analysis_id, threshold=5e-8)
-    ident = q._variant_axis.identity_by_indices(th["variant_index"])
+    ident = q._variant_axis.identity_by_indices(
+        th["variant_index"], expect_space=q._variant_axis.index_space
+    )
     if ident is None:
         raise SystemExit(
             "store carries no mmap'd ALID index; refusing to resolve "
@@ -186,7 +188,7 @@ def _instrument_rows(
     axis: Any, exp_i: int, out_i: int,
 ) -> list[dict[str, Any]]:
     """Join clumped exposure hits to their lookup rows by ALID."""
-    lid = axis.identity_by_indices(look["variant_index"])
+    lid = axis.identity_by_indices(look["variant_index"], expect_space=axis.index_space)
     per_alid: dict[str, dict[str, Any]] = {}
     # beta is the Store Reader's (ADR 0104), not z * se again here.
     for alid, ai, z, se, beta, st in zip(
@@ -314,8 +316,12 @@ def observed_cell_fidelity(
     alids = [str(a) for a in exp_cols["alid"][obs]]
     look_c = q_completed.lookup(alids, [exp, out_id])
     look_s = q_source.lookup(alids, [exp, out_id])
-    idc = q_completed._variant_axis.identity_by_indices(look_c["variant_index"])
-    ids = q_source._variant_axis.identity_by_indices(look_s["variant_index"])
+    idc = q_completed._variant_axis.identity_by_indices(
+        look_c["variant_index"], expect_space=q_completed._variant_axis.index_space
+    )
+    ids = q_source._variant_axis.identity_by_indices(
+        look_s["variant_index"], expect_space=q_source._variant_axis.index_space
+    )
     key_c = {
         (str(alid), int(ai)): (float(z), float(se), str(st))
         for alid, ai, z, se, st in zip(
@@ -379,7 +385,7 @@ def window_profile(q: Any, analysis_id: str, chrom: str, start: int, end: int) -
             "the axis region slice is not contiguous — the completed store's "
             "variant table is not genomic-sorted; refusing a mis-aligned plot"
         )
-    ident = axis.identity_by_indices(rows)
+    ident = axis.identity_by_indices(rows, expect_space=axis.index_space)
     if ident is None:
         raise SystemExit("no mmap'd ALID index for the region rows — refusing per-row seeks")
     z = np.zeros(rows.size, dtype="float64")

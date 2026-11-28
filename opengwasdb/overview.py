@@ -593,7 +593,8 @@ def _gather_rho(store_path: Path, table: AnalysesTable) -> RhoOverview | None:
     if n_analyses <= 0:
         return None
 
-    rho_mat, n_null_mat = DenseRhoReader(group, n_analyses).matrix(None)
+    reader = DenseRhoReader(group, n_analyses)
+    rho_mat, n_null_mat = reader.matrix(None, expect_space=reader.index_space)
     by_index = {int(row["analysis_index"]): row for row in table.rows if row.get("analysis_index")}
     ids = [by_index.get(i, {}).get("analysis_id", str(i)) for i in range(n_analyses)]
     labels = [analysis_label(by_index.get(i, {})) for i in range(n_analyses)]

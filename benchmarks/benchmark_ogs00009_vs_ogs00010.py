@@ -671,13 +671,13 @@ def read_cells(q: Any, rows: np.ndarray, cols: np.ndarray) -> Cells:
 
     rows = np.asarray(rows, dtype=np.int64)
     grid = DenseGridReader.open(q.store.arrays(mode="r"), q.store.manifest.encoding)
-    found = grid.inspect(Region.variants(rows))
+    found = grid.inspect(Region.variants(rows), expect_spaces=grid.spaces)
     if found.flags is None:
         raise SystemExit("a Reference-Completed Store returned no imputed mask")
     shape = (len(rows), -1)
     z, se, eaf = (found.z.reshape(shape), found.se.reshape(shape), found.eaf.reshape(shape))
     observed = (found.state == State.OBSERVED).reshape(shape)
-    ident = q._variant_axis.identity_by_indices(rows)
+    ident = q._variant_axis.identity_by_indices(rows, expect_space=q._variant_axis.index_space)
     if ident is None:
         raise SystemExit("no mmap'd ALID index; refusing per-row identity seeks")
     return Cells(

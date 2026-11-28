@@ -6,6 +6,7 @@ import shutil
 
 import numpy as np
 import pytest
+import zarr
 from conftest import SOURCE_HEADER
 from dense_sources import build_dense_fixture, build_dense_from_records
 from typer.testing import CliRunner
@@ -484,6 +485,10 @@ def test_a_completed_release_without_its_imputed_mask_is_refused(rho_store_path)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["completion_state"] = "reference_completed"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    # The store records its state too, and a reader refuses the two disagreeing (ogquery#13).
+    zarr.open_group(str(rho_store_path / "data.zarr"), mode="r+").attrs[
+        "completion_state"
+    ] = "reference_completed"
     assert "imputed" not in open_store(rho_store_path).arrays()
 
     with pytest.raises(ValueError, match="imputed mask"):

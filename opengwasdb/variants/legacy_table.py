@@ -43,7 +43,10 @@ def iter_variant_records(table_path: str | Path) -> Iterator[VariantRecord]:
     on stores where that is gigabytes.
     """
     for line in variant_table_lines(table_path):
-        yield parse_variant_line(line)
+        record = parse_variant_line(line)
+        if not isinstance(record, VariantRecord):  # the default parse is 0.3's row
+            raise TypeError(f"{table_path}: a 0.3 row was parsed as {type(record).__name__}")
+        yield record
 
 
 def variant_table_lines(table_path: str | Path) -> Iterator[str]:

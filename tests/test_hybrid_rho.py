@@ -92,7 +92,9 @@ def test_the_fixture_has_each_kind_of_analysis(built: Path):
 
     (unthinned_row,) = np.flatnonzero(np.isfinite(grid[:, UNTHINNED_ONLY_INDEX]))
     with closing(component.variant_axis(aliases=False)) as axis:
-        record = axis.by_indices(np.array([unthinned_row]))[int(unthinned_row)]
+        record = axis.by_indices(np.array([unthinned_row]), expect_space=axis.index_space)[
+            int(unthinned_row)
+        ]
     assert (record.chromosome, record.position) == UNTHINNED_VARIANT
     assert unthinned_row not in _thinned_rows(component)
 
@@ -199,6 +201,10 @@ def _complete_in_name(release: Path, imputed_columns: list[int] | None) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["completion_state"] = "reference_completed"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    # The store records its state too, and a reader refuses the two disagreeing (ogquery#13).
+    store_arrays.open_group_for_write(release / "dense" / "data.zarr", "a").attrs[
+        "completion_state"
+    ] = "reference_completed"
     if imputed_columns is None:
         return
     component = open_store(release).dense_component()
