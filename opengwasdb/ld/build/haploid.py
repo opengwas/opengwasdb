@@ -250,14 +250,20 @@ def read_calls(prefix: Path, chromosome: str, panel: str) -> Calls:
         if reader.variant_count != count:
             raise InputError(f"panel {panel}: {pgen.name} and {pvar.name} differ in records")
         g = reader.range_int8(0, count)
-    positions = [b.pos for b in blocks]
-    return Calls(
-        ids=[i for b in blocks for i in b.ids],
-        positions=np.concatenate(positions) if positions else np.empty(0, np.int64),
-        filters=[f for b in blocks for f in _filters(b)],
-        iids=iids,
-        g=g,
-    )
+    ids, positions, filters = _columns(blocks)
+    return Calls(ids=ids, positions=positions, filters=filters, iids=iids, g=g)
+
+
+def _columns(blocks: list[Records]) -> tuple[list[str], npt.NDArray[np.int64], list[str]]:
+    """The records' IDs, positions and FILTER values, in pvar order."""
+    ids: list[str] = []
+    filters: list[str] = []
+    positions = [np.empty(0, np.int64)]
+    for block in blocks:
+        ids.extend(block.ids)
+        filters.extend(_filters(block))
+        positions.append(block.pos)
+    return ids, np.concatenate(positions), filters
 
 
 def _filters(block: Records) -> list[str]:

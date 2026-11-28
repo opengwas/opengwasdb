@@ -889,15 +889,19 @@ def _ploidy_types(ploidy: dict[str, Any], source: object, held: list[str]) -> _P
     for key, check in _PLOIDY_KEYS.items():
         if key not in ploidy or not check(ploidy[key]):
             yield f"variant_filters.ploidy.{key}", f"{ploidy.get(key)!r} is missing or mistyped"
-    sexed = source != "ld_matrix" and bool(_SEXED & set(held))
+    if source != "ld_matrix" and _SEXED & set(held):
+        yield from _sexes_counted(ploidy)
+    if "conversions" in ploidy and not _conversions_typed(ploidy["conversions"]):
+        yield "variant_filters.ploidy.conversions", "not a Conversion per fileset (ld-store §7)"
+
+
+def _sexes_counted(ploidy: dict[str, Any]) -> _Problems:
     for key in ("males", "females"):
-        if sexed and key in ploidy and ploidy[key] is None:
+        if key in ploidy and ploidy[key] is None:
             yield (
                 f"variant_filters.ploidy.{key}",
                 ("null: a build of X or Y counts its kept samples' sexes (ld-store §7)"),
             )
-    if "conversions" in ploidy and not _conversions_typed(ploidy["conversions"]):
-        yield "variant_filters.ploidy.conversions", "not a Conversion per fileset (ld-store §7)"
 
 
 def _ploidy_values(ploidy: dict[str, Any], held: list[str]) -> _Problems:
