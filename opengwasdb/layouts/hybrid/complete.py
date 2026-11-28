@@ -44,8 +44,7 @@ from opengwasdb import top_hits
 from opengwasdb.completion.ld_panel import PanelSource
 from opengwasdb.completion.manifest import PANEL_FIELDS, panel_fields
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
-from opengwasdb.completion.reference_eaf import completed_eaf_scope
-from opengwasdb.completion.schema import CompletionQualityRollup
+from opengwasdb.completion.reference_eaf import eaf_scope_holding
 from opengwasdb.completion.se_exceptions import corrected_se_exception_record, report_se_exceptions
 from opengwasdb.completion.se_out_of_range import PROVENANCE_KEY as SE_OUT_OF_RANGE_KEY
 from opengwasdb.completion.se_out_of_range import LeftOut, carried_counts, counted
@@ -360,9 +359,19 @@ def _remap_shared_axis(
         else np.empty(0, dtype=bool)
     )
     folded, left_out = _stored_crossovers(overflow, is_crossover)
-    n_reclaimed_imputed = _publish_crossover_totals(dense, overflow, overflow_alids, folded, src)
-    _fold_and_recount(dense, overflow, overflow_alids, folded)
-    _count_left_out_crossovers(dense.dir, left_out)
+    overwritten = _Overwritten.read(dense, overflow, overflow_alids, folded)  # before the fold
+    folded_se = _fold_panel_crossovers(
+        dense.dir,
+        dense.alid_to_row,
+        overflow.offsets,
+        overflow.z,
+        overflow.se,
+        overflow.eaf,
+        overflow_alids,
+        folded,
+        dense_encoding=dense.encoding,
+    )
+    n_reclaimed_imputed = _publish_crossover_records(dense, src, overwritten, folded_se, left_out)
     n_imputed = dense.n_imputed - n_reclaimed_imputed
     if is_crossover.any():
         log.info(
@@ -432,30 +441,6 @@ def _stored_crossovers(
     return folded, kept.se_out_of_range
 
 
-def _count_left_out_crossovers(dense_dir: Path, left_out: np.ndarray) -> None:
-    """Add the crossovers left out to the completed Dense Component's own count
-    and to its completion's `observed` part: each would have been a cell of that
-    component, which counts its own (issue #338, ADR 0068, defect 1)."""
-    if not left_out.any():
-        return
-    log_se_out_of_range(
-        left_out,
-        [analysis.analysis_id for analysis in _read_analyses(dense_dir)],
-        where="complete-hybrid, the crossovers",
-    )
-    write_analyses_tsv(
-        dense_dir, with_se_out_of_range(_read_analyses(dense_dir), left_out, carried_forward=True)
-    )
-    store = open_store(dense_dir)
-    completion = dict(store.manifest.provenance["completion"])
-    recorded = LeftOut.from_provenance(completion, len(left_out))
-    completion[SE_OUT_OF_RANGE_KEY] = (
-        recorded + LeftOut.of(left_out, np.zeros_like(left_out))
-    ).provenance()
-    provenance = {**store.manifest.provenance, "completion": completion}
-    StagedRelease(dense_dir).write_manifest(replace(store.manifest, provenance=provenance))
-
-
 def _root_analyses(
     src: Path, dense_analyses: list[Analysis], overflow_left_out: np.ndarray
 ) -> list[Analysis]:
@@ -499,131 +484,124 @@ def _root_analyses(
     )
 
 
-def _publish_crossover_totals(
-    dense: _CompletedDense, overflow: _SourceOverflow, alids: np.ndarray,
-    crossed: np.ndarray, src: Path,
-) -> int:
-    """A real Overflow observation replaces a completion attempt: the totals say so.
+@dataclass(frozen=True)
+class _Overwritten:
+    """The Dense cells the crossover fold is about to replace, read once before it
+    writes, per Analysis: how many are imputed and how many missing (#362), and their SE
+    codes counted as the Dense pass counted them (#390), None for a plane with no
+    residual SE."""
 
-    The Dense phase did not see the Overflow, so the totals it published still count
-    the imputed and missing cells the observation is about to overwrite. This takes
-    each off once, from the one read of the cells' status that precedes the fold, and
-    returns how many were imputed. The totals are the release's, the final mask's:
-    `analyses.tsv`'s imputed total, the manifest's `n_imputed` and
-    `n_missing_imputation_failed`, and `eaf_scope`, derived again from what remains
-    (spec §9). The `completion_quality` rows are left as completion wrote them: they
-    are each block's attempts, and an overwritten cell is one of them (#362; spec §12).
-    """
-    selected = np.flatnonzero(crossed)
-    if not len(selected):
+    imputed: np.ndarray
+    missing: np.ndarray
+    se: SeExceptionCounts | None
+
+    @classmethod
+    def read(
+        cls, dense: _CompletedDense, overflow: _SourceOverflow, alids: np.ndarray,
+        folded: np.ndarray,
+    ) -> _Overwritten | None:
+        """The cells ``folded`` selects, located once and read once; None for none."""
+        selected = np.flatnonzero(folded)
+        if not len(selected):
+            return None
+        rows = np.asarray([dense.alid_to_row[alid] for alid in alids[selected]], dtype=np.int64)
+        analyses = np.searchsorted(overflow.offsets[1:], selected, side="right")
+        root = open_store(dense.dir).arrays(mode="r")
+        status = DenseGridReader.open(root, dense.encoding).read(Cells.pairs(rows, analyses)).status
+        imputed = status == Status.IMPUTED
+        se = None
+        if dense.encoding.se.is_residual:
+            se = SeExceptionCounts.zeros(overflow.n_analyses)
+            se.add(root["se"].vindex[rows, analyses], analyses, imputed.astype(np.uint8))
+        return cls(
+            np.bincount(analyses[imputed], minlength=overflow.n_analyses),
+            np.bincount(analyses[status == Status.MISSING], minlength=overflow.n_analyses),
+            se,
+        )
+
+
+def _publish_crossover_records(
+    dense: _CompletedDense, src: Path, overwritten: _Overwritten | None,
+    folded_se: SeExceptionCounts | None, left_out: np.ndarray,
+) -> int:
+    """Bring the Dense Component's records to the cells the fold left, writing
+    `analyses.tsv` once and the manifest once; return how many overwritten cells
+    were imputed.
+
+    A real Overflow observation replaces a completion attempt, and the Dense phase did
+    not see the Overflow, so its records still count the imputed and missing cells the
+    fold overwrote. Each is taken off once, from `_Overwritten`: `analyses.tsv`'s
+    imputed total, with `eaf_scope` derived again from what remains, and the manifest's
+    `n_imputed` and `n_missing_imputation_failed` (spec §9). The `completion_quality`
+    rows are left as completion wrote them: they are each block's attempts, and an
+    overwritten cell is one of them (#362; spec §12). The `se_exceptions` record is the
+    Dense pass's less the cells overwritten, plus the fold's own (#390). The crossovers
+    `_stored_crossovers` left out are counted in the component's own count and its
+    completion's `observed` part: each would have been a cell of it (#338, ADR 0068)."""
+    if overwritten is None and not left_out.any():
         return 0
-    imputed, missing = _crossover_status(dense, overflow, alids[selected], selected)
     store = open_store(dense.dir)
-    _rewrite_corrected_analyses(dense, src, imputed)
-    provenance = dict(store.manifest.provenance)
-    completion = provenance["completion"]
-    n_imputed = int(imputed.sum())
-    provenance["completion"] = {
-        **completion,
-        "n_imputed": int(completion["n_imputed"]) - n_imputed,
+    analyses = _read_analyses(dense.dir)
+    completion = dict(store.manifest.provenance["completion"])
+    if overwritten is not None:
+        analyses = _reclaimed(analyses, dense, src, overwritten.imputed)
+        completion |= _less_overwritten(completion, overwritten, folded_se)
+    if left_out.any():
+        log_se_out_of_range(
+            left_out, [a.analysis_id for a in analyses], where="complete-hybrid, the crossovers"
+        )
+        analyses = with_se_out_of_range(analyses, left_out, carried_forward=True)
+        recorded = LeftOut.from_provenance(completion, len(left_out))
+        completion[SE_OUT_OF_RANGE_KEY] = (
+            recorded + LeftOut.of(left_out, np.zeros_like(left_out))
+        ).provenance()
+    write_analyses_tsv(dense.dir, analyses)
+    provenance = {**store.manifest.provenance, "completion": completion}
+    StagedRelease(dense.dir).write_manifest(replace(store.manifest, provenance=provenance))
+    return 0 if overwritten is None else int(overwritten.imputed.sum())
+
+
+def _less_overwritten(
+    completion: Mapping[str, Any], overwritten: _Overwritten,
+    folded_se: SeExceptionCounts | None,
+) -> dict[str, Any]:
+    """The completion record's totals less the cells the fold overwrote, and its
+    `se_exceptions` less theirs plus the fold's own, for a residual SE (#362, #390)."""
+    corrected: dict[str, Any] = {
+        "n_imputed": int(completion["n_imputed"]) - int(overwritten.imputed.sum()),
         "n_missing_imputation_failed": (
-            int(completion["n_missing_imputation_failed"]) - int(missing.sum())
+            int(completion["n_missing_imputation_failed"]) - int(overwritten.missing.sum())
         ),
         # What the crossover overwrote, which a block's quality row still counts as an
         # attempt (spec §12): `completion.quality_counts` needs it to judge the row.
         "crossover_overwritten": {
-            "n_imputed": imputed.tolist(), "n_missing": missing.tolist(),
+            "n_imputed": overwritten.imputed.tolist(),
+            "n_missing": overwritten.missing.tolist(),
         },
     }
-    StagedRelease(dense.dir).write_manifest(replace(store.manifest, provenance=provenance))
-    return n_imputed
+    if overwritten.se is not None and folded_se is not None:
+        record = corrected_se_exception_record(
+            completion["se_exceptions"], overwritten.se, folded_se
+        )
+        report_se_exceptions(record, where="complete-hybrid")
+        corrected["se_exceptions"] = record
+    return corrected
 
 
-def _rewrite_corrected_analyses(
-    dense: _CompletedDense, src: Path, reclaimed: np.ndarray
-) -> None:
-    """The Dense Component's `analyses.tsv` with each total less what the crossover
-    reclaimed, and `eaf_scope` derived from it as completion derives it."""
+def _reclaimed(
+    analyses: list[Analysis], dense: _CompletedDense, src: Path, reclaimed: np.ndarray
+) -> list[Analysis]:
+    """``analyses`` with each imputed total less what the crossover reclaimed, and
+    `eaf_scope` derived from it as completion derives it (`eaf_scope_holding`)."""
     source = {int(a.analysis_index): a for a in read_analysis_records(src / "analyses.tsv")}
     carries_reference = dense.encoding.eaf.reference
     corrected = []
-    for a in _read_analyses(dense.dir):
+    for a in analyses:
         ai = int(a.analysis_index)
         total = int(a.completion_n_imputed_total) - int(reclaimed[ai])
-        scope = completed_eaf_scope(
-            source[ai], CompletionQualityRollup("", str(total), ""), carries_reference
-        )
+        scope = eaf_scope_holding(source[ai], total, carries_reference)
         corrected.append(replace(a, completion_n_imputed_total=str(total), eaf_scope=scope))
-    write_analyses_tsv(dense.dir, corrected)
-
-
-def _crossover_status(
-    dense: _CompletedDense, overflow: _SourceOverflow, alids: np.ndarray, selected: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Per Analysis, how many of the Dense cells about to be replaced are imputed, and how
-    many are missing: the one read of their status."""
-    rows = np.asarray([dense.alid_to_row[alid] for alid in alids], dtype=np.int64)
-    analyses = np.searchsorted(overflow.offsets[1:], selected, side="right")
-    root = open_store(dense.dir).arrays(mode="r")
-    status = DenseGridReader.open(root, dense.encoding).read(Cells.pairs(rows, analyses)).status
-    return (
-        np.bincount(analyses[status == Status.IMPUTED], minlength=overflow.n_analyses),
-        np.bincount(analyses[status == Status.MISSING], minlength=overflow.n_analyses),
-    )
-
-
-def _fold_and_recount(
-    dense: _CompletedDense, overflow: _SourceOverflow, alids: np.ndarray, folded: np.ndarray
-) -> None:
-    """Fold the crossovers in, and bring the `se_exceptions` record to the final cells."""
-    overwritten = _overwritten_se_counts(dense, overflow, alids, folded)
-    fold_counts = _fold_panel_crossovers(
-        dense.dir,
-        dense.alid_to_row,
-        overflow.offsets,
-        overflow.z,
-        overflow.se,
-        overflow.eaf,
-        alids,
-        folded,
-        dense_encoding=dense.encoding,
-    )
-    _publish_crossover_se_exceptions(dense, overwritten, fold_counts)
-
-
-def _overwritten_se_counts(
-    dense: _CompletedDense, overflow: _SourceOverflow, alids: np.ndarray, crossed: np.ndarray,
-) -> SeExceptionCounts | None:
-    """The SE codes of the Dense cells the fold is about to replace, counted as the
-    Dense pass counted them; read before the fold writes. None for a plane with no
-    residual SE, which keeps no exception record."""
-    selected = np.flatnonzero(crossed)
-    if not dense.encoding.se.is_residual or not len(selected):
-        return None
-    rows = np.asarray([dense.alid_to_row[alid] for alid in alids[selected]], dtype=np.int64)
-    analyses = np.searchsorted(overflow.offsets[1:], selected, side="right")
-    root = open_store(dense.dir).arrays(mode="r")
-    counts = SeExceptionCounts.zeros(overflow.n_analyses)
-    counts.add(root["se"].vindex[rows, analyses], analyses, root["imputed"].vindex[rows, analyses])
-    return counts
-
-
-def _publish_crossover_se_exceptions(
-    dense: _CompletedDense, overwritten: SeExceptionCounts | None,
-    folded: SeExceptionCounts | None,
-) -> None:
-    """The Dense Component's `se_exceptions` record counts the release's final cells:
-    the Dense pass's less the cells the fold overwrote, plus the fold's own (#390),
-    as `_publish_crossover_totals` does for the imputed totals (#362)."""
-    if overwritten is None or folded is None:
-        return
-    store = open_store(dense.dir)
-    provenance = dict(store.manifest.provenance)
-    completion = provenance["completion"]
-    record = corrected_se_exception_record(completion["se_exceptions"], overwritten, folded)
-    report_se_exceptions(record, where="complete-hybrid")
-    provenance["completion"] = {**completion, "se_exceptions": record}
-    StagedRelease(dense.dir).write_manifest(replace(store.manifest, provenance=provenance))
+    return corrected
 
 
 # ── Phase 3: shared tables + overflow rebuild ───────────────────────────────
@@ -834,8 +812,8 @@ def _fold_panel_crossovers(
     ``is_crossover`` is a boolean mask over the flat source-overflow
     association array (same order/length as ``overflow_alids``/``src_z``/
     ``src_se``/``src_eaf``); ``offsets`` partitions that flat array by analysis, exactly
-    as the sequence's own ``offsets`` array does. The totals of what it overwrites are
-    `_publish_crossover_totals`', read before this writes -- see the module docstring
+    as the sequence's own ``offsets`` array does. What it overwrites is
+    `_Overwritten`, read before this writes -- see the module docstring
     (issue #99). Returns the SEs it wrote, per Analysis, for a residual SE (#390).
     """
     if not is_crossover.any():
