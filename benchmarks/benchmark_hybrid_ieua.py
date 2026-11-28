@@ -222,10 +222,10 @@ def _ivw(instruments, exposure, outcome, imputed_only, n_raw_all, n_raw) -> dict
 
 def regional_check(q, exposure: str, by_id: dict[str, int]) -> dict:
     exp_idx = by_id[exposure]
-    found = strongest_hit_window(q, q.top_hits(threshold=5e-8), exp_idx)
-    if found is None:
+    hits = q.top_hits(threshold=5e-8)
+    if not np.any(hits["analysis_index"] == exp_idx):
         return {}
-    center, center_vi, center_z, start, end = found
+    center, center_vi, center_z, start, end = strongest_hit_window(q, hits, exp_idx)
     region = q.range_phewas(center.chromosome, start, end)
     keep = region["analysis_index"] == exp_idx
     points = []

@@ -371,11 +371,9 @@ def run_mr(q, analyses_by_id: dict[str, int], *, imputed_only: bool = False) -> 
 def regional_imputation_check(q, analyses_by_id: dict[str, int]) -> dict:
     """Return one 1 Mb exposure region around the strongest imputed top hit."""
     exp_idx = analyses_by_id[EXPOSURE]
-    found = _query_shapes.strongest_hit_window(
-        q, q.top_hits(threshold=5e-8), exp_idx, or_none=False
+    center, center_vi, center_z, start, end = _query_shapes.strongest_hit_window(
+        q, q.top_hits(threshold=5e-8), exp_idx
     )
-    assert found is not None  # with no hit, `argmax` has raised its own error
-    center, center_vi, center_z, start, end = found
 
     region = q.range_phewas(center.chromosome, start, end)
     keep = region["analysis_index"] == exp_idx

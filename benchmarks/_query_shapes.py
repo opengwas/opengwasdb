@@ -77,19 +77,17 @@ def resolve_axis_selections(
 
 
 def strongest_hit_window(
-    q: Any, hits: Any, analysis_index: int, half_width: int = 500_000, *, or_none: bool = True
-) -> tuple[Any, int, float, int, int] | None:
+    q: Any, hits: Any, analysis_index: int, half_width: int = 500_000
+) -> tuple[Any, int, float, int, int]:
     """The strongest of one Analysis's `hits` (an imputed one if it has any): its variant
-    record, `variant_index` and z, and the window `half_width` each side of it. With no hit,
-    None, or with `or_none` false NumPy's own `argmax` error. The record is read in the
-    hits' own variant space."""
+    record, `variant_index` and z, and the window `half_width` each side of it. An
+    Analysis with no hit fails with NumPy's own `argmax` error; a caller that accepts one
+    checks first. The record is read in the hits' own variant space."""
     mask = (hits["analysis_index"] == analysis_index) & (
         hits["association_status"] == "imputed"
     )
     if not np.any(mask):
         mask = hits["analysis_index"] == analysis_index
-    if or_none and not np.any(mask):
-        return None
     strongest = int(np.argmax(np.abs(hits["z"][mask])))
     variant_index = int(hits["variant_index"][mask][strongest])
     center = q._variant_axis.by_index(variant_index, expect_space=hits.variant_space)
