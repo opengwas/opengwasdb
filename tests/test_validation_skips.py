@@ -34,7 +34,8 @@ RAISED = {
 }
 
 #: The rules a skip of one of those stops: the index rules after `by_variant.present`,
-#: which have no index to judge on a component that need not carry one.
+#: which have no index to judge on a component that need not carry one, and
+#: `hybrid.overflow_associated` (#257), which reads each variant's run from it.
 STOPPED = {
     "by_variant.analyses",
     "by_variant.counts",
@@ -44,6 +45,7 @@ STOPPED = {
     "by_variant.order",
     "by_variant.provenance",
     "by_variant.sample",
+    "hybrid.overflow_associated",
 }
 
 

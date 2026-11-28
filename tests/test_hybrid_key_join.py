@@ -1,5 +1,9 @@
 """A Hybrid build's Pass 2 and fold, pinned against the spills they wrote at `0055dd6`.
 
+The pinned axes are the ones written then, less (#257) each off-panel variant no
+Overflow spill holds a row of: `3:8000:A:G` in the two builds with a panel, and the
+two-pass build's `3:13000:A:AT`. The spills, captured before that drop, are as written.
+
 Each build in `hybrid_pass2_fixtures` meets the cases the key join has to keep:
 Overflow routing, off-reference routing, a site spelt in two cases, and
 duplicate rows judged as Admission judges them (ADR 0072, D5). Each case is
@@ -19,8 +23,9 @@ from admission_helpers import record_analyses
 from extraction_fixtures import extract_from_manifest
 from pass2_fixtures import _manifest
 
+from opengwasdb.admission import admission_record_for
 from opengwasdb.layouts.hybrid import build as hybrid_build
-from opengwasdb.variants.reference import write_variant_reference
+from opengwasdb.variants.reference import read_variant_reference, write_variant_reference
 
 GOLDEN = json.loads(fixtures.GOLDEN.read_text(encoding="utf-8"))
 STAGES = ("dense", "overflow", "off_reference", "folded")
@@ -74,6 +79,19 @@ def test_single_pass_with_a_panel_routes_on_reference_indels_to_the_overflow(bui
     assert [_length(spills, "folded", col) for col in (0, 1)] == [5, 5]
     # The fold added the off-reference rows to the Overflow the column already had.
     assert _length(spills, "folded", 1) > _length(spills, "overflow", 1)
+
+
+def test_a_panel_narrowed_reference_drops_its_row_no_overflow_association_holds(builds):
+    """`--variant-reference` with a `--reference-panel` narrowing it: `3:8000:A:G` is a
+    reference row off the panel whose Overflow spills hold no row of it after the fold,
+    so it leaves the axis and the record names it (#257). The spills are those of
+    `0055dd6`, which left it on the axis."""
+    store, _ = builds["single_pass_panel"]
+    reference = read_variant_reference(store.parent / "alpha.variant-ref.tsv.gz")
+    assert "3:8000:A:G" in reference.alids, "fixture: the reference lists the variant"
+    assert "3:8000:A:G" not in fixtures.axis(store)
+    ledger = admission_record_for(store) / "unassociated_variants.tsv"
+    assert ledger.read_text(encoding="utf-8").split() == ["alid", "3:8000:A:G"]
 
 
 @pytest.mark.parametrize("which", fixtures.BUILDS)

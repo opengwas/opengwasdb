@@ -131,7 +131,13 @@ __all__ = [
 #: counts are the harvest's. A checkpoint before it (format 6 or 7) past its fold
 #: under such a reference records those variants unnamed and its counts as null,
 #: and a resume would publish both; it is refused and the build starts again.
-CHECKPOINT_FORMAT_VERSION = 8
+#:
+#: **9** (opengwasdb#257): after the fold, the off-panel variants no Analysis holds an
+#: association of leave the axis, and the record names them (``unassociated.npz``);
+#: the recorded names are written without them. A checkpoint before it (format 8)
+#: past its fold records an axis that still holds them, and a resume would publish
+#: them; it is refused and the build starts again.
+CHECKPOINT_FORMAT_VERSION = 9
 
 #: The function a refusal tells an operator to call.
 RESUME_FUNCTION = "resume_hybrid_build"

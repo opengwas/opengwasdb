@@ -21,6 +21,17 @@
 > Admission record's `lift_collisions.tsv` names each dropped source with its ALID
 > and rsid.
 >
+> **Amended 28 Nov 2026 (issue #257): a variant with no admitted row.** The owner
+> ruled (27 Nov 2026) that an off-reference variant with no usable association is on
+> neither Hybrid build's shared axis. A Hybrid build drops, after its fold, every
+> off-panel variant no Analysis holds an association of, and the record's
+> `unassociated_variants.tsv` lists each one's ALID. No reason is added and the rule
+> set's version does not move: Admission counts rows, each row of such a variant was
+> already dropped and counted for its own reason (`se_unusable`, a declared filter,
+> `duplicate_conflicting`), and a second count would break `examined = admitted +
+> dropped`. The variant's drop is the build's, recorded beside the counts as
+> `lift_collisions.tsv` is.
+>
 > **Amended 27 Nov 2026 (issue #410): rows that name no place on GRCh38.** Three
 > reasons are appended after #325's `lift_collision`, so the codes before them keep
 > their positions, and the rule set's version is `admission/16`. `hm_unplaced`: in

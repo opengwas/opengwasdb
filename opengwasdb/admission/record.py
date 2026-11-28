@@ -58,6 +58,11 @@ UNLIFTED_TRAIT_POSITIONS = "trait_positions_unlifted.tsv"
 #: lift sent it to: what the per-Analysis `lift_collision` counts and logs cannot say.
 #: Written by the build beside the summary, and cleared with the rest of a record.
 LIFT_COLLISIONS = "lift_collisions.tsv"
+#: The variants a Hybrid build found off its Dense axis and dropped because no
+#: Analysis holds an association there (#257), one ALID a row: no Analysis's counts
+#: say so, since each of their rows was dropped, and counted, for its own reason.
+#: Written by the build beside the summary, and cleared with the rest of a record.
+UNASSOCIATED_VARIANTS = "unassociated_variants.tsv"
 _PARTS = "parts"
 _DROPPED = "dropped"
 
@@ -158,6 +163,16 @@ class AdmissionRecord:
         )
         _write_bytes(path, text.encode("utf-8"))
 
+    def write_unassociated_variants(self, alids: Sequence[str]) -> None:
+        """Name every variant the build dropped for holding no association (#257),
+        or write nothing when there are none."""
+        path = self.directory / UNASSOCIATED_VARIANTS
+        if not alids:
+            path.unlink(missing_ok=True)
+            return
+        self.directory.mkdir(parents=True, exist_ok=True)
+        _write_bytes(path, ("alid\n" + "".join(f"{alid}\n" for alid in alids)).encode("utf-8"))
+
     def finish(self) -> AdmissionSummary:
         """Read every part, write the summary, and return the counts.
 
@@ -194,6 +209,7 @@ class AdmissionRecord:
         (self.directory / SUMMARY).unlink(missing_ok=True)
         (self.directory / UNLIFTED_TRAIT_POSITIONS).unlink(missing_ok=True)
         (self.directory / LIFT_COLLISIONS).unlink(missing_ok=True)
+        (self.directory / UNASSOCIATED_VARIANTS).unlink(missing_ok=True)
         for name in (_PARTS, _DROPPED):
             shutil.rmtree(self.directory / name, ignore_errors=True)
 
