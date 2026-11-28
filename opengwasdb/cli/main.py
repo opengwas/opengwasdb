@@ -2222,6 +2222,109 @@ def rewrite_release_command(
         raise typer.Exit(1) from exc
 
 
+# ADR 0109 §1: splice-release's inputs. Module-level singletons, so they add no B008.
+_SPLICE_DROP_OPTION = typer.Option(
+    None, "--drop", help="analysis_id(s) to remove, comma-separated or repeated."
+)
+_SPLICE_ADD_OPTION = typer.Option(
+    None, "--add", help="An Increment to add (#522); refused until the add direction exists."
+)
+_SPLICE_SOURCE_RECORD_OPTION = typer.Option(
+    None,
+    "--source-record",
+    help="JSON: the registry's attestation of facts SOURCE did not record (ADR 0109 §3).",
+)
+_SPLICE_LD_STORE_OPTION = typer.Option(
+    None,
+    "--ld-store",
+    help=_LD_STORE_HELP + " Required for each ancestry SOURCE's Clumps name, and no other.",
+)
+_SPLICE_SUBSET_OPTION = typer.Option(
+    None,
+    "--indexed-subset",
+    help=(
+        "NAME=PATH,POLICY: an Indexed Variant Subset SOURCE carries, its variant list (whose "
+        "sha256 must be the recorded input_sha256) and its --overflow-only policy; one each."
+    ),
+)
+_SPLICE_REASON_OPTION = typer.Option(
+    None, "--reason", help='Recorded in the lineage entry, e.g. "erratum: stores#532".'
+)
+_SPLICE_PLAN_OPTION = typer.Option(
+    False, "--plan", help="Check every refusal, print the maps and the work; write nothing."
+)
+
+
+def _splice_ids(values: list[str] | None) -> list[str]:
+    return [part for value in values or [] for part in value.split(",") if part]
+
+
+def _splice_subsets(values: list[str] | None) -> dict[str, Any]:
+    """`--indexed-subset NAME=PATH,POLICY` values; a malformed or repeated one is refused."""
+    from opengwasdb.layouts.hybrid.splice import SubsetInput
+
+    subsets: dict[str, Any] = {}
+    for value in values or []:
+        name, path, policy = _splice_subset_parts(value)
+        if name in subsets:
+            raise typer.BadParameter(f"--indexed-subset names {name!r} twice")
+        subsets[name] = SubsetInput(Path(path), policy)
+    return subsets
+
+
+def _splice_subset_parts(value: str) -> tuple[str, str, str]:
+    name, _separator, rest = value.partition("=")
+    path, _comma, policy = rest.rpartition(",")
+    if not (name and path and policy):
+        raise typer.BadParameter(f"--indexed-subset {value!r} is not NAME=PATH,POLICY")
+    return name, path, policy
+
+
+@app.command("splice-release")
+def splice_release_command(
+    source: Path,
+    destination: Path,
+    drop: list[str] | None = _SPLICE_DROP_OPTION,
+    add: Path | None = _SPLICE_ADD_OPTION,
+    source_record: Path | None = _SPLICE_SOURCE_RECORD_OPTION,
+    ld_store: list[str] | None = _SPLICE_LD_STORE_OPTION,
+    indexed_subset: list[str] | None = _SPLICE_SUBSET_OPTION,
+    reason: str | None = _SPLICE_REASON_OPTION,
+    plan: bool = _SPLICE_PLAN_OPTION,
+    n_workers: int = _VALIDATE_WORKERS_OPTION,
+) -> None:
+    """Write a new Store Release of SOURCE's Store at DESTINATION without the --drop
+    Analyses, renumbered and proven (ADR 0109). SOURCE is never written and DESTINATION
+    must not exist. Prints one JSON object to stdout: the plan with --plan, else the
+    splice's report, with the staged release's validate verdict and its post-step counts.
+    Progress goes to stderr."""
+    from opengwasdb.layouts.hybrid.splice import (
+        SpliceError,
+        SpliceRequest,
+        preflight,
+        splice_release,
+    )
+
+    record = None if source_record is None else json.loads(source_record.read_text("utf-8"))
+    inputs: dict[str, Any] = {
+        "add": add, "drop": _splice_ids(drop), "source_record": record,
+        "ld_stores": _ld_store_mapping(ld_store) or None,
+        "indexed_subsets": _splice_subsets(indexed_subset),
+    }
+    try:
+        if plan:
+            planned, _post_inputs = preflight(source, destination, SpliceRequest(**inputs))
+            typer.echo(json.dumps(planned.as_dict(), sort_keys=True))
+            return
+        run = splice_release(
+            source, destination, **inputs, reason=reason, n_workers=n_workers
+        )
+    except SpliceError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(run.report, sort_keys=True))
+
+
 _FORMAT_OPTION = typer.Option(
     OutputFormat.tsv,
     "--format",

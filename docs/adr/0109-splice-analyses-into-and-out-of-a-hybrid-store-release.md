@@ -873,7 +873,12 @@ superseded when the Store is rebuilt at 0.4.0 (ruling 1).
    SOURCE that predates recording these facts, and that the owner accepts. It holds the keys of
    §9's `source_record`. For OGS-00011 they come from `records/build.json`,
    `work/analyses.tsv`, `records/complete.json`, `records/completion-indexed-subset-hm3.json`
-   and `validation.yaml`. Without it, splice refuses any SOURCE that recorded no digest.
+   and `validation.yaml`. Without it, the add refuses any SOURCE that recorded no digest.
+   The requirement is the add's: a drop builds nothing against SOURCE's Variant Reference,
+   reference panel or LD panel, so it needs no attestation beyond the `--ld-store` and
+   `--indexed-subset` pins it already checks. A drop uses none of a `--source-record` it
+   is handed, and its lineage entry's `source_record` is `null`: lineage records only the
+   attestations a splice used (§9). *(Qualified by #521's review, round 1.)*
 5. **`info --format json` prints `provenance` and `n_analyses`** (#521). Today it prints
    neither (`cli/main.py:479`), and stores ADR 0023 lets the registry read a Store only
    through `info`. With `--fingerprint` it also prints the release's fingerprint (§9). The
@@ -892,6 +897,64 @@ superseded when the Store is rebuilt at 0.4.0 (ruling 1).
    agree. The registry puts it in `--source-record` as `ld_panel_digest` (§3). That is an
    attestation that the panel at the recorded path is the one completion read, which the
    owner accepts. The command never makes it a build-time record.
+
+### 13. What #521's drop settles in code *(#521)*
+
+The drop direction is built (`opengwasdb/layouts/hybrid/splice.py`). Where the decisions
+above left a choice to the code:
+
+- **A drop's `shared_map` is the rank of a keep mask**, with no ALID search: a drop's new
+  axis is a subset of SOURCE's, in SOURCE's order. `AlidIndex` (§2) is the add's, where
+  two axes are merged. The pruned rows are the Overflow rows a dropped Analysis's segment
+  holds, less the Dense rows, less every row whose `by_variant` entry names a kept
+  Analysis.
+- **Column surgery keeps the untouched shards.** Where the plane's recorded layout,
+  clipped to the new shape, is the staged copy's, the copy is resized in place and only
+  the shard columns from the first moved column on are rewritten; the shards before it
+  stay the reflinked source's bytes. Otherwise (a release narrower than one inner chunk
+  of Analyses) the plane is written whole.
+- **An exact-value table is held once, whole, while it is re-keyed**, since its one shard
+  holds it all: OGS-00011's Dense `eaf` table is 1,160,596,577 entries, about 14 GB. The
+  re-key streams the source table into one preallocated int64 key and float32 value
+  buffer, and writes those buffers without a copy. The §8c rehearsal measures the real
+  peak.
+- **Counts restated in the manifests** come from what the release holds after the
+  surgery: `completion_quality`'s kept rows (`n_imputed`, `n_missing_imputation_failed`,
+  `n_imputed_dense`), `analyses.tsv`'s `completion_n_missing_total`
+  (`n_missing_off_panel`), the axis and the CSR. A kept Analysis whose
+  `completion_n_missing_total` is blank is refused, never counted as 0. A per-Analysis
+  provenance list is filtered by `analysis_id`, or by index for `se_out_of_range`; one of
+  any other length is refused.
+- **Rho is carried only under this package's estimator record.** A matrix whose
+  `grid_n` or `method` differs is refused: `write_rho_group` would restamp it. So is one
+  whose `overflow_only` record ogquery's `recorded_overflow_only` refuses, missing
+  included: the kept Overflow-only Analyses are read through it and renumbered, never
+  taken as none.
+- **An `--ld-store` for an ancestry SOURCE's Clumps did not map is refused**, as is a
+  mapped one whose identity differs (ADR 0106 §4): a re-clump against it would not be
+  SOURCE's clumping. So is an `--indexed-subset` whose policy is not an `--overflow-only`
+  policy, naming the subset.
+- **`--plan` is `preflight`, the refusals a splice runs before staging**, in full: the
+  destination, SOURCE, the drop, the fallback, Rho, the completion counts and the
+  post-step inputs. It prints the maps, `shared_map`'s counts and the phases, each with
+  the work it will do. A splice's report gives the same phases with their seconds.
+  Progress goes to stderr, so stdout is the one JSON object.
+- **The cell proof compares `eaf` with or without a physical plane.** A component that
+  stores no `eaf` plane still answers an imputed cell with the panel's EAF
+  (`eaf_reference`), and that answer must survive the splice.
+- **Splice calls its primitives where they live**, each made importable in place:
+  `store.convert.require_valid_staged_release` (now taking the `--ld-store` mapping and
+  returning the verdict), `store.rewrite.write_completion_quality` and `stamp_manifests`,
+  `layouts.ragged.zarr_csr.analyses_spanning`, `layouts.hybrid.complete.scatter_onto_axis`,
+  `layouts.dense.indexed_subsets.flat_row`, `flat_column` and `flat_key`, and
+  `layouts.dense.rho.packed_pairs` and `packed_pair_index`.
+- **The proof's answer part waits for opengwas/ogquery#13.** The cell proof (exhaustive),
+  the dropped-id refusals and the pruned-ALID lookup run on every splice
+  (`store.query_digests.refused_analysis_ids`, `present_alids`); SOURCE's projected
+  question spread does not run until ogquery releases it, and the report says so.
+- **`splice.py` is claimed by the `maintenance` component** (layer 4), beside
+  `rewrite-release`, as `hybrid/complete.py` is by `completion`: it calls the Clumps,
+  recount and validation owners, which a layer-3 module may not import.
 
 ## Considered options
 

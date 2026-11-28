@@ -1,0 +1,1477 @@
+"""Splice: Analyses leave a published Hybrid Store Release, renumbered and proven (ADR 0109).
+
+`opengwasdb splice-release SOURCE DESTINATION --drop ID[,ID...]` writes a **new** Store Release
+of the same Store without the named Analyses: physically, with `analysis_index` renumbered and
+no tombstone (ADR 0109 ruling 3). This module is the one owner of splice; the add direction
+(#522) extends it, and calls the same surgery.
+
+What a drop does, in one staged pass (`splice_release`):
+
+1. **Refuse** before anything is staged (§1, §3; `preflight`, which `--plan` runs and
+   stops after): a destination that is the source, lies in it or exists; a source that is
+   not a Reference-Completed Hybrid at 0.3.0; a `--drop` id the source does not hold, named
+   twice, or one that would leave no Analysis; a drop that switches the ancestry filter's
+   fallback; a Rho Matrix it cannot carry; a kept Analysis without its completion counts;
+   and every missing or mismatched post-step input: an `--ld-store` for each ancestry the
+   source's Clumps mapped and no other, matching the identity they recorded; an
+   `--indexed-subset` for each subset the source carries, whose list is the one it recorded
+   and whose policy is one.
+2. **Fingerprint** the source (`store.fingerprint.release_fingerprint`, §9), before reading it.
+3. **Map** (§2): `analysis_map`, old `analysis_index` to new, the kept in their order; and
+   `shared_map`, old shared row to new, which leaves out every off-panel variant only dropped
+   Analyses observe (§6). Both are monotone integer arrays (`IndexMap`). The Dense row map is
+   the identity.
+4. **Stage** a reflinked copy of the source (`store.rewrite.copy_release`), leaving out what is
+   rebuilt, and rewrite through the maps (§4): Dense columns code for code
+   (`carry_columns`), exception tables re-keyed (`rekey_flat_table`, `rekey_ordinal_table`),
+   Overflow segments (`carry_segments`) and its per-variant baseline (`scatter_onto_axis`), the
+   shared axis and its sidecars (`variants.axis.write_variant_axis`), `dense_to_shared`, the
+   Rho Matrix re-packed byte for byte, `completion_quality`, `analyses.tsv` and both manifests
+   with a `provenance.lineage` entry (spec §2b).
+5. **Rebuild** what is derived, by its owners: `by_variant`, both components' Top-Hit tiers,
+   the Top-Hit Counts (ADR 0107), the Clumps, each Indexed Variant Subset, the overview.
+6. **Prove** (§8b): every kept Analysis decodes to the source's values, cell for cell, in
+   every plane and Overflow segment; every kept Rho pair is the source's bytes; every
+   dropped id is refused by the reader, never answered empty; every pruned ALID is absent.
+   Then `validate`, in full, with the `--ld-store` mapping
+   (`store.convert.require_valid_staged_release`). Any failure discards the staging
+   directory; the source is never written. Progress goes to stderr: a caller's stdout is
+   the report's alone.
+
+ADR 0109 §8b's projected answer proof (SOURCE's question spread, posed by `analysis_id` and
+ALID with no limit) belongs to ogquery (opengwas/ogquery#13) and is not run here until it is
+released; the cell proof above is exhaustive where that spread samples.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+import uuid
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from opengwasdb.completion.ancestry_filter import imputes_every_analysis
+from opengwasdb.encoding.codec import write_exact_table
+from opengwasdb.layouts.dense.indexed_subsets import flat_column, flat_key, flat_row
+from opengwasdb.layouts.dense.rho import packed_pair_index, packed_pairs
+from opengwasdb.layouts.hybrid.complete import scatter_onto_axis
+from opengwasdb.layouts.ragged.zarr_csr import analyses_spanning
+from opengwasdb.model.analyses import write_analyses
+from opengwasdb.store import arrays as store_arrays
+from opengwasdb.store.convert import (
+    installed_commit,
+    refuse_destination,
+    require_valid_staged_release,
+)
+from opengwasdb.store.fingerprint import release_fingerprint
+from opengwasdb.store.open import INDEX_FILENAME, OpenGWASDBStore, open_store
+from opengwasdb.store.rewrite import copy_release, stamp_manifests, write_completion_quality
+from opengwasdb.store_reader.analyses import AnalysesTable, read_analyses
+from opengwasdb.store_reader.encoding.codec import (
+    EafExceptionTable,
+    SeExceptionTable,
+    SparseExactTable,
+    ZOverflowTable,
+)
+from opengwasdb.store_reader.enums import PrimaryStorageLayout
+from opengwasdb.store_reader.hybrid import dense_to_shared_path
+from opengwasdb.store_reader.layout import ArrayRole, shard_layout
+from opengwasdb.store_reader.release import release_arrays
+from opengwasdb.version import __version__
+
+#: The one `format_version` splice reads and writes (ADR 0109 §9, §11).
+SPLICE_FORMAT_VERSION = "0.3.0"
+
+#: What the lineage entry names as the tool (spec §2b).
+TOOL = "opengwasdb splice-release"
+
+#: Each exact-value table, by its index array's name: the plane it serves is re-keyed with it.
+_EXACT_TABLES: Mapping[str, type[SparseExactTable]] = {
+    "z_overflow_index": ZOverflowTable,
+    "eaf_exception_index": EafExceptionTable,
+    "se_exception_index": SeExceptionTable,
+}
+
+#: Entries of a flat-keyed table read at a time while it is re-keyed.
+_TABLE_READ = 50_000_000
+
+#: Overflow associations gathered at a time for one output shard.
+_SEGMENT_READ = 50_000_000
+
+#: Variants whose Analyses are gathered at a time while the orphans are found.
+_ORPHAN_BATCH = 1_000_000
+
+#: A release's derived groups, rebuilt after the surgery, and its `index.sqlite`, rewritten
+#: from the source's: the copy leaves them out, so nothing is copied to be deleted.
+_REBUILT = (
+    "dense/index.sqlite",
+    "data.zarr/top_hits",
+    "data.zarr/ragged/by_variant",
+    "dense/data.zarr/top_hits",
+    "dense/data.zarr/rho",
+    "dense/data.zarr/indexed_subsets",
+)
+
+
+class SpliceError(Exception):
+    """A refusal. An `Exception`, so `OpenGWASDBStore.staging` discards the staging directory."""
+
+
+class SpliceProofError(SpliceError):
+    """The spliced release does not answer as its source does under the maps (§8b).
+    `differences` names every one; the message shows the first."""
+
+    def __init__(self, message: str, differences: list[str]) -> None:
+        super().__init__(message)
+        self.differences = differences
+
+
+@dataclass(frozen=True)
+class SubsetInput:
+    """One Indexed Variant Subset's inputs, which the subset does not record (§4): its variant
+    list, whose sha256 must be the recorded `input_sha256`, and its overflow-only policy."""
+
+    variant_list: Path
+    overflow_only: str
+
+
+# ── the index maps (§2) ───────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class IndexMap:
+    """Old index -> new, -1 where the index has no image. Monotone on the kept, so a kept
+    sequence stays in order and a sorted key stays sorted after it is mapped."""
+
+    old_to_new: np.ndarray
+
+    @classmethod
+    def keeping(cls, keep: np.ndarray) -> IndexMap:
+        """The map that keeps the `True` entries of `keep`, in order."""
+        keep = np.asarray(keep, dtype=bool)
+        mapped = np.full(len(keep), -1, dtype=np.int64)
+        mapped[keep] = np.arange(int(keep.sum()), dtype=np.int64)
+        return cls(mapped)
+
+    @property
+    def n_before(self) -> int:
+        return len(self.old_to_new)
+
+    @property
+    def kept(self) -> np.ndarray:
+        """The old indices kept, ascending: new index `i` is old `kept[i]`."""
+        return np.flatnonzero(self.old_to_new >= 0)
+
+    @property
+    def n_after(self) -> int:
+        return int((self.old_to_new >= 0).sum())
+
+    def first_moved(self) -> int:
+        """The first new index whose old index differs: every new index before it is its own
+        old one, so a column or segment before it is unchanged."""
+        kept = self.kept
+        moved = np.flatnonzero(kept != np.arange(len(kept)))
+        return int(moved[0]) if moved.size else len(kept)
+
+
+# ── the plan and its refusals (§1, §3) ────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class SplicePlan:
+    """What a splice will do, computed before anything is written (`plan_splice`)."""
+
+    source: Path
+    source_release_id: str
+    source_fingerprint: dict[str, Any]
+    analysis_ids: tuple[str, ...]
+    dropped: tuple[str, ...]
+    analysis_map: IndexMap
+    shared_map: IndexMap
+    removed_alids: tuple[str, ...]
+    n_dense: int
+    #: `n_missing_off_panel` restated from the kept rows, None where SOURCE states none.
+    n_missing_off_panel: int | None
+    #: The Rho Matrix's Overflow-only Analyses, renumbered; None where SOURCE has no Rho.
+    rho_overflow_only: tuple[int, ...] | None
+    clumped: bool
+    subsets: tuple[str, ...]
+
+    @property
+    def kept_ids(self) -> list[str]:
+        return [self.analysis_ids[int(i)] for i in self.analysis_map.kept]
+
+    def phases(self) -> list[dict[str, str]]:
+        """The work, phase by phase, in the order `splice_release` runs it."""
+        work = _phase_work(self)
+        return [{"name": name, "work": work[name]} for name in _PHASES if name in work]
+
+    def as_dict(self) -> dict[str, Any]:
+        mapped = self.analysis_map.old_to_new
+        return {
+            "source": str(self.source),
+            "source_release_id": self.source_release_id,
+            "source_fingerprint": self.source_fingerprint,
+            "increment_release_id": None,
+            "added": [],
+            "replaced": [],
+            "dropped": list(self.dropped),
+            "analysis_map": {
+                aid: (int(mapped[i]) if mapped[i] >= 0 else None)
+                for i, aid in enumerate(self.analysis_ids)
+            },
+            "n_analyses_before": self.analysis_map.n_before,
+            "n_analyses_after": self.analysis_map.n_after,
+            "n_variants_before": self.shared_map.n_before,
+            "n_variants_after": self.shared_map.n_after,
+            "shared_map": {
+                "n_before": self.shared_map.n_before,
+                "n_after": self.shared_map.n_after,
+                "n_removed": self.shared_map.n_before - self.shared_map.n_after,
+            },
+            "variants_added": [],
+            "variants_removed": list(self.removed_alids),
+            "phases": self.phases(),
+        }
+
+
+#: Every phase a splice can run, in order (`SplicePlan.phases`).
+_PHASES = (
+    "copy", "dense", "overflow", "shared_axis", "by_variant", "rho", "tables", "tiers",
+    "recount", "clumps", "indexed_subsets", "overview", "proof", "validate",
+)
+
+
+def _phase_work(plan: SplicePlan) -> dict[str, str]:
+    """What each phase the plan runs does: a phase SOURCE gives nothing to is left out."""
+    amap, smap = plan.analysis_map, plan.shared_map
+    work = {
+        "copy": "reflink SOURCE into the staging directory, less what is rewritten",
+        "dense": f"carry {amap.n_after} of {amap.n_before} columns of every Dense plane, "
+                 f"rewriting from column {amap.first_moved()}; re-key its exception tables",
+        "overflow": f"carry {amap.n_after} Overflow segments, re-key their exception tables, "
+                    "move the per-variant arrays through shared_map",
+        "shared_axis": f"write the shared axis less {smap.n_before - smap.n_after} rows, "
+                       "every sidecar and dense_to_shared",
+        "by_variant": "rebuild the by_variant index",
+        "rho": "carry the kept Rho pairs, byte for byte",
+        "tables": "renumber completion_quality and analyses.tsv; stamp both manifests with "
+                  "the lineage entry",
+        "tiers": "rebuild both components' Top-Hit tiers",
+        "recount": "recount the Top-Hit Counts",
+        "clumps": "re-clump the 5e-8 tier against the --ld-store mapping",
+        "indexed_subsets": f"rebuild {', '.join(plan.subsets)} from each --indexed-subset",
+        "overview": "write overview.html",
+        "proof": "decode every kept cell against SOURCE's; refuse each dropped id; look up "
+                 "each pruned ALID",
+        "validate": "validate the staged release in full, with the --ld-store mapping",
+    }
+    left_out = {"rho": plan.rho_overflow_only is None, "clumps": not plan.clumped,
+                "indexed_subsets": not plan.subsets}
+    return {name: does for name, does in work.items() if not left_out.get(name, False)}
+
+
+def plan_splice(
+    source: str | Path,
+    *,
+    add: str | Path | None = None,
+    drop: Sequence[str] = (),
+    source_record: Mapping[str, Any] | None = None,
+) -> SplicePlan:
+    """Check every refusal a splice of `source` meets, and compute its maps (§1, §2, §3).
+
+    Writes nothing. `source_record` is the registry's attestation (§3, §12): a drop builds
+    nothing against SOURCE's Variant Reference, so it uses none of it, and its lineage
+    entry records none (§9)."""
+    del source_record  # the add's (#522): a drop's pins are its --ld-store and subsets
+    if add is not None:
+        raise SpliceError(
+            "--add is the add direction of splice, #522, which this package does not have "
+            "yet; only --drop is spliced"
+        )
+    path = Path(source).resolve()
+    fingerprint = release_fingerprint(path)
+    root = _refuse_source(path)
+    table = _analyses_in_order(root)
+    ids = tuple(row["analysis_id"] for row in table.rows)
+    dropped = _refuse_drop(ids, drop)
+    keep = ~np.isin(np.array(ids, dtype=object), np.array(dropped, dtype=object))
+    _refuse_fallback_change(table.rows, keep)
+    analysis_map = IndexMap.keeping(keep)
+    missing = _missing_off_panel(path, table.rows, keep)
+    rho = _carried_rho(path, analysis_map)
+    shared_map, removed = _shared_map(root, analysis_map)
+    return SplicePlan(
+        source=path,
+        source_release_id=root.manifest.release_id,
+        source_fingerprint=fingerprint,
+        analysis_ids=ids,
+        dropped=dropped,
+        analysis_map=analysis_map,
+        shared_map=shared_map,
+        removed_alids=removed,
+        n_dense=len(np.load(dense_to_shared_path(path), mmap_mode="r")),
+        n_missing_off_panel=missing,
+        rho_overflow_only=rho,
+        clumped=_recorded_ld_stores(root) is not None,
+        subsets=tuple(sorted(_held_subsets(path))),
+    )
+
+
+def _manifest(path: Path) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return data
+
+
+def _missing_off_panel(
+    path: Path, rows: Sequence[Mapping[str, str]], keep: np.ndarray
+) -> int | None:
+    """The Dense manifest's `n_missing_off_panel` for the kept Analyses: the sum of their
+    `completion_n_missing_total`, each of which must be a count. None where the manifest
+    states no such count. A blank one is refused, never counted as 0."""
+    completion = _manifest(path / "dense" / "manifest.json")["provenance"].get("completion", {})
+    if "n_missing_off_panel" not in completion:
+        return None
+    kept = [row for row, k in zip(rows, keep, strict=True) if k]
+    _refuse_uncounted(path, kept)
+    return sum(int(row["completion_n_missing_total"]) for row in kept)
+
+
+def _refuse_uncounted(path: Path, kept: Sequence[Mapping[str, str]]) -> None:
+    uncounted = [row["analysis_id"] for row in kept
+                 if not str(row.get("completion_n_missing_total") or "").isdigit()]
+    if uncounted:
+        raise SpliceError(
+            f"{path / 'analyses.tsv'} gives no completion_n_missing_total for "
+            f"{', '.join(map(repr, uncounted))}; the spliced manifest restates "
+            "n_missing_off_panel from the kept Analyses' counts, and a missing one is not 0"
+        )
+
+
+def _carried_rho(path: Path, analysis_map: IndexMap) -> tuple[int, ...] | None:
+    """The kept Overflow-only Analyses of SOURCE's Rho Matrix, renumbered, after refusing
+    a matrix splice cannot carry (§4): one estimated under another `grid_n` or `method`,
+    which `write_rho_group` would restamp, or one whose `overflow_only` record ogquery's
+    reader refuses (`recorded_overflow_only`). None where SOURCE has no Rho."""
+    from opengwasdb.layouts.dense.rho import RHO_GRID_N, RHO_METHOD
+    from opengwasdb.store_reader.rho import recorded_overflow_only
+
+    group = release_arrays(path / "dense")
+    if "rho" not in group:
+        return None
+    rho = group["rho"]
+    attrs = dict(rho.attrs)
+    where = path / "dense" / "data.zarr" / "rho"
+    if attrs.get("grid_n") != RHO_GRID_N or attrs.get("method") != RHO_METHOD:
+        raise SpliceError(
+            f"{where} was estimated with grid_n {attrs.get('grid_n')} and method "
+            f"{attrs.get('method')!r}, and this package writes {RHO_GRID_N} and "
+            f"{RHO_METHOD!r}; its kept pairs cannot be carried under another record"
+        )
+    try:
+        recorded = recorded_overflow_only(rho, analysis_map.n_before, str(where))
+    except ValueError as exc:
+        raise SpliceError(str(exc)) from exc
+    mapped = analysis_map.old_to_new
+    return tuple(int(mapped[i]) for i in sorted(recorded) if mapped[i] >= 0)
+
+
+def _held_subsets(path: Path) -> dict[str, Any]:
+    """The Indexed Variant Subsets SOURCE carries, by name."""
+    group = release_arrays(path / "dense")
+    return dict(group["indexed_subsets"].groups()) if "indexed_subsets" in group else {}
+
+
+@dataclass(frozen=True)
+class SpliceRequest:
+    """What a splice is asked to do, as `splice_release` takes it: the Analyses to add or
+    drop, the registry's attestation, and the post steps' inputs."""
+
+    drop: Sequence[str] = ()
+    add: str | Path | None = None
+    source_record: Mapping[str, Any] | None = None
+    ld_stores: Mapping[str, str | Path] | None = None
+    indexed_subsets: Mapping[str, SubsetInput] | None = None
+
+
+def preflight(
+    source: str | Path, destination: str | Path, request: SpliceRequest
+) -> tuple[SplicePlan, PostInputs]:
+    """Every refusal a splice meets, before anything is staged, and its plan (§1): a
+    destination that is the source, lies in it or exists, then `plan_splice`, then the
+    post steps' inputs. `--plan` prints the plan and stops here."""
+    source_path, destination_path = Path(source).resolve(), Path(destination).resolve()
+    refuse_destination(source_path, destination_path, error=SpliceError, named="DESTINATION")
+    plan = plan_splice(
+        source_path, add=request.add, drop=request.drop, source_record=request.source_record
+    )
+    return plan, refuse_post_inputs(source_path, request.ld_stores, request.indexed_subsets)
+
+
+def _refuse_source(path: Path) -> OpenGWASDBStore:
+    """The source, opened, after refusing anything but a Reference-Completed Hybrid whose
+    two manifests are both `SPLICE_FORMAT_VERSION` (§1 *Scope*, §9)."""
+    if not (path / "manifest.json").is_file():
+        raise SpliceError(f"{path}: no manifest.json; this is not a Store Release")
+    root = open_store(path)
+    manifest = root.manifest
+    if manifest.primary_layout is not PrimaryStorageLayout.HYBRID:
+        raise SpliceError(
+            f"{path} is a {manifest.primary_layout.value} release; splice takes a Hybrid "
+            "release only (ADR 0109 §1)"
+        )
+    if manifest.completion_state.value != "reference_completed":
+        raise SpliceError(
+            f"{path} is {manifest.completion_state.value}; splice takes a Reference-Completed "
+            "Hybrid only (ADR 0109 §1)"
+        )
+    for component in (root, root.dense_component()):
+        version = component.manifest.format_version
+        if version != SPLICE_FORMAT_VERSION:
+            raise SpliceError(
+                f"{component.path / 'manifest.json'}: format_version {version}; splice reads "
+                f"and writes {SPLICE_FORMAT_VERSION} only (ADR 0109 §9, §11)"
+            )
+    return root
+
+
+def _analyses_in_order(root: OpenGWASDBStore) -> AnalysesTable:
+    """The root's `analyses.tsv`, its rows in `analysis_index` order, which must be 0..n-1."""
+    table = read_analyses(root.analyses_path)
+    rows = sorted(table.rows, key=lambda row: int(row["analysis_index"]))
+    indices = [int(row["analysis_index"]) for row in rows]
+    if indices != list(range(len(rows))):
+        raise SpliceError(
+            f"{root.analyses_path}: analysis_index is not 0..{len(rows) - 1}; a table that "
+            "does not number its Analyses is not spliced"
+        )
+    return AnalysesTable(fieldnames=table.fieldnames, rows=tuple(rows))
+
+
+def _refuse_drop(ids: Sequence[str], drop: Sequence[str]) -> tuple[str, ...]:
+    """The `--drop` ids, after refusing one named twice or not held, and a splice with
+    nothing to do or nothing left (§3)."""
+    dropped = tuple(drop)
+    if not dropped:
+        raise SpliceError("no --drop id and no --add: there is nothing to splice")
+    twice = sorted({aid for aid in dropped if dropped.count(aid) > 1})
+    if twice:
+        raise SpliceError(f"--drop names {', '.join(twice)} more than once")
+    _refuse_unheld(ids, dropped)
+    return dropped
+
+
+def _refuse_unheld(ids: Sequence[str], dropped: tuple[str, ...]) -> None:
+    held = set(ids)
+    unknown = [aid for aid in dropped if aid not in held]
+    if unknown:
+        raise SpliceError(
+            f"the source does not hold {', '.join(map(repr, unknown))}; a --drop id must be "
+            "one of its analysis_ids"
+        )
+    if len(dropped) == len(ids):
+        raise SpliceError(
+            f"dropping all {len(ids)} Analyses would leave no Analysis; a release holds at "
+            "least one"
+        )
+
+
+def _refuse_fallback_change(rows: Sequence[Mapping[str, str]], keep: np.ndarray) -> None:
+    """Refuse a drop that switches whether completion imputes every Analysis (§3): a
+    rebuild of the kept Analyses would then impute a different set of them."""
+    before = imputes_every_analysis(rows)
+    after = imputes_every_analysis(row for row, kept in zip(rows, keep, strict=True) if kept)
+    if before != after:
+        raise SpliceError(
+            "the drop switches the ancestry filter's fallback "
+            f"({'on' if after else 'off'}): {'none' if after else 'some'} of the kept "
+            "Analyses carry assigned_ancestry, so a rebuild of them would impute a different "
+            "set of Analyses than the source did (ADR 0109 §3)"
+        )
+
+
+def _shared_map(root: OpenGWASDBStore, analysis_map: IndexMap) -> tuple[IndexMap, tuple[str, ...]]:
+    """`shared_map` after a drop, and the ALIDs it removes: every off-panel row a dropped
+    Analysis observes and no kept Analysis does (§6). A Dense row never leaves."""
+    ragged = release_arrays(root.path)["ragged"]
+    offsets = np.asarray(ragged["offsets"][:], dtype=np.int64)
+    dropped = np.flatnonzero(analysis_map.old_to_new < 0)
+    candidates = _observed_rows(ragged["variant_index"], offsets, dropped)
+    dense_rows = np.load(dense_to_shared_path(root.path), mmap_mode="r")
+    candidates = np.setdiff1d(candidates, np.asarray(dense_rows), assume_unique=False)
+    pruned = candidates[~_kept_observes(ragged["by_variant"], candidates, analysis_map)]
+    with closing(root.variant_axis(aliases=False)) as axis:
+        n_shared = int(axis.n_variants)
+        removed = tuple(str(a) for a in axis.identity_by_indices(pruned)["alid"])
+    keep = np.ones(n_shared, dtype=bool)
+    keep[pruned] = False
+    return IndexMap.keeping(keep), removed
+
+
+def _observed_rows(variant_index: Any, offsets: np.ndarray, analyses: np.ndarray) -> np.ndarray:
+    """The shared rows `analyses`' Overflow segments observe, sorted and unique."""
+    parts = [np.empty(0, dtype=np.int64)]
+    for a in analyses:
+        lo, hi = int(offsets[a]), int(offsets[a + 1])
+        for start in range(lo, hi, _SEGMENT_READ):
+            parts.append(np.asarray(variant_index[start : min(hi, start + _SEGMENT_READ)]))
+    return np.unique(np.concatenate(parts).astype(np.int64))
+
+
+def _kept_observes(by_variant: Any, rows: np.ndarray, analysis_map: IndexMap) -> np.ndarray:
+    """For each of `rows`, whether a kept Analysis has an Overflow association there: read
+    from the release's `by_variant` index, each row's Analyses (spec §11.1)."""
+    offsets = np.asarray(by_variant["offsets"][:], dtype=np.int64)
+    out = np.zeros(len(rows), dtype=bool)
+    for lo in range(0, len(rows), _ORPHAN_BATCH):
+        batch = rows[lo : lo + _ORPHAN_BATCH]
+        starts, counts = offsets[batch], offsets[batch + 1] - offsets[batch]
+        at = np.repeat(starts - np.cumsum(counts) + counts, counts) + np.arange(counts.sum())
+        analyses = np.asarray(by_variant["analysis_index"].get_coordinate_selection(at))
+        kept = (analysis_map.old_to_new[analyses] >= 0).astype(np.int64)
+        firsts = np.cumsum(counts) - counts
+        out[lo : lo + len(batch)] = np.add.reduceat(kept, firsts) > 0 if len(at) else False
+    return out
+
+
+# ── the post steps' inputs: refused before anything is staged (§3, §4) ────────
+
+
+#: The identity a Clumps group records for each LD Store, compared with the one given.
+_LD_IDENTITY_KEYS = (
+    "name", "kind", "format_version", "samples_sha256", "provenance_sha256",
+    "reference_assembly", "n", "k", "t_far", "t_partner", "near_bp", "far_bp", "r_scale", "r2",
+)
+
+
+@dataclass(frozen=True)
+class PostInputs:
+    """What the post steps need that the release does not record: the clumping LD Stores
+    (None where the source has no Clumps) and each subset's list and policy."""
+
+    ld_stores: dict[str, str] | None
+    subsets: dict[str, SubsetInput]
+
+
+def refuse_post_inputs(
+    source: str | Path,
+    ld_stores: Mapping[str, str | Path] | None,
+    indexed_subsets: Mapping[str, SubsetInput] | None,
+) -> PostInputs:
+    """Refuse a missing or mismatched `--ld-store` or `--indexed-subset` (§3, §4)."""
+    root = open_store(Path(source))
+    return PostInputs(
+        ld_stores=_clumping_stores(root, {k: str(v) for k, v in (ld_stores or {}).items()}),
+        subsets=_subset_inputs(root, dict(indexed_subsets or {})),
+    )
+
+
+def _recorded_ld_stores(root: OpenGWASDBStore) -> dict[str, dict[str, Any]] | None:
+    """The `ld_stores` the source's Clumps record, or None where it has no Clumps."""
+    manifest = json.loads((root.path / "manifest.json").read_text(encoding="utf-8"))
+    if "clumps" not in manifest:
+        return None
+    tier = release_arrays(root.path / "dense")
+    attrs = dict(tier["top_hits"]["p_5e_08"]["clumps"]["default"].attrs)["clumps"]
+    return dict(attrs["ld_stores"])
+
+
+def _clumping_stores(root: OpenGWASDBStore, given: dict[str, str]) -> dict[str, str] | None:
+    """The `--ld-store` mapping, once each recorded ancestry has one whose identity is the
+    recorded one, and no other ancestry is mapped: a kept row is clumped again against
+    exactly what the source's Clumps were (ADR 0106 §4)."""
+    from opengwasdb.clumps import close_ld_stores, open_ld_stores
+
+    recorded = _recorded_ld_stores(root)
+    if recorded is None:
+        if given:
+            raise SpliceError(f"--ld-store {', '.join(given)}: the source has no Clumps")
+        return None
+    missing = sorted(set(recorded) - set(given))
+    if missing:
+        raise SpliceError(
+            f"the source's Clumps were made against an LD Store for {', '.join(missing)}; give "
+            + " ".join(f"--ld-store {a}=PATH" for a in missing)
+        )
+    extra = sorted(set(given) - set(recorded))
+    if extra:
+        raise SpliceError(
+            f"--ld-store {', '.join(extra)}: the source's Clumps mapped no LD Store for it, so "
+            "a re-clump with it would not be the source's clumping"
+        )
+    opened = open_ld_stores(given, reference_assembly=root.manifest.reference_assembly)
+    try:
+        for ancestry, mapped in opened.items():
+            _refuse_other_identity(ancestry, recorded[ancestry], mapped.identity)
+    finally:
+        close_ld_stores(opened)
+    return given
+
+
+def _refuse_other_identity(
+    ancestry: str, recorded: Mapping[str, Any], given: Mapping[str, Any]
+) -> None:
+    differing = [key for key in _LD_IDENTITY_KEYS if recorded.get(key) != given.get(key)]
+    if differing:
+        raise SpliceError(
+            f"--ld-store {ancestry}={given.get('location')} is not the LD Store the source's "
+            f"Clumps recorded for {ancestry}: {', '.join(differing)} differ (ADR 0106 §4)"
+        )
+
+
+def _subset_inputs(root: OpenGWASDBStore, given: dict[str, SubsetInput]) -> dict[str, SubsetInput]:
+    """Each subset's input, once every subset the source carries has one whose list is the
+    recorded `input_sha256` and whose policy can rebuild it (§4)."""
+    from opengwasdb.layouts.dense.indexed_subsets import read_variant_list
+
+    held = _held_subsets(root.path)
+    _refuse_unmatched_subsets(sorted(held), sorted(given))
+    for name, subset in held.items():
+        attrs = dict(subset.attrs)
+        _refuse_policy(name, given[name].overflow_only, attrs)
+        listed = read_variant_list(given[name].variant_list)
+        if listed.sha256 != attrs["input_sha256"]:
+            raise SpliceError(
+                f"--indexed-subset {name}: {given[name].variant_list} has sha256 "
+                f"{listed.sha256}, not the input_sha256 {attrs['input_sha256']} the subset "
+                "recorded when it was built"
+            )
+    return given
+
+
+def _refuse_policy(name: str, given: str, attrs: Mapping[str, Any]) -> None:
+    """Refuse an overflow-only policy that is not one, or that could not have built the
+    subset SOURCE holds, naming the subset."""
+    from opengwasdb.layouts.dense.indexed_subsets import OverflowOnlyPolicy
+
+    try:
+        policy = OverflowOnlyPolicy(given)
+    except ValueError as exc:
+        raise SpliceError(
+            f"--indexed-subset {name}: overflow-only policy {given!r} is not one of "
+            f"{', '.join(p.value for p in OverflowOnlyPolicy)}"
+        ) from exc
+    if policy is OverflowOnlyPolicy.REFUSE and int(attrs.get("overflow_only_count", 0)):
+        raise SpliceError(
+            f"--indexed-subset {name}: policy refuse, but the subset was built skipping "
+            f"{attrs['overflow_only_count']} overflow-only ALIDs, so it was not built so"
+        )
+
+
+def _refuse_unmatched_subsets(held: list[str], given: list[str]) -> None:
+    missing = [name for name in held if name not in given]
+    if missing:
+        raise SpliceError(
+            "the source carries Indexed Variant Subset(s) the splice must rebuild; give "
+            + " ".join(f"--indexed-subset {n}=LIST,POLICY" for n in missing)
+        )
+    extra = [name for name in given if name not in held]
+    if extra:
+        raise SpliceError(f"--indexed-subset {', '.join(extra)}: the source carries no such subset")
+
+
+# ── the surgery: written for both directions and any Store Encoding (§4, §11) ─
+
+
+def carry_columns(
+    source: Any,
+    group: Any,
+    name: str,
+    columns: np.ndarray,
+    *,
+    chunk: Sequence[int],
+    shard: Sequence[int],
+    first_moved: int = 0,
+) -> Any:
+    """Write `source[:, columns]` as `group[name]`, code for code, under the recorded
+    `chunk`/`shard` layout clipped to the new shape, as `validate` judges it (spec §10a).
+
+    Where the staged array already has that layout it is resized in place, and only the
+    shard columns from the one holding `first_moved` on are rewritten: the shards before it
+    stay the reflinked source's bytes. Otherwise a fresh array is written whole."""
+    role = store_arrays.role_for_array_path(name)
+    if role is None:
+        raise SpliceError(f"{name}: no Store array role; splice does not know how to carry it")
+    shape = (int(source.shape[0]), len(columns))
+    inner = tuple(min(int(c), d) for c, d in zip(chunk, shape, strict=True))
+    shards = shard_layout(
+        role, shape, inner_chunk=inner, dense_shard=(int(shard[0]), int(shard[1]))
+    )
+    target, start = _column_target(source, group, name, role, shape, inner, shards, first_moved)
+    if start >= shape[1]:
+        return target
+    lo, hi = int(columns[start]), int(columns[-1]) + 1
+    for r0 in range(0, shape[0], shards[0]):
+        r1 = min(r0 + shards[0], shape[0])
+        band = np.asarray(source[r0:r1, lo:hi])
+        target[r0:r1, start:] = band[:, columns[start:] - lo]
+    return target
+
+
+def _column_target(
+    source: Any, group: Any, name: str, role: Any, shape: tuple[int, int],
+    inner: tuple[int, ...], shards: tuple[int, ...], first_moved: int,
+) -> tuple[Any, int]:
+    """The array `carry_columns` writes into, and the first column it must write."""
+    held = group[name] if name in group else None
+    if held is not None and tuple(held.chunks) == inner and tuple(held.shards or ()) == shards:
+        held.resize(shape)
+        return held, first_moved // shards[1] * shards[1]
+    target = store_arrays.create_array(
+        group, name, role, shape=shape, dtype=source.dtype, fill_value=source.fill_value,
+        compressor=store_arrays.compressor_of(source), inner_chunk=inner, shards=shards,
+        overwrite=True,
+    )
+    return target, 0
+
+
+def rekey_flat_table(
+    index: Any, value: Any, n_before: int, analysis_map: IndexMap
+) -> tuple[np.ndarray, np.ndarray]:
+    """A Dense exact-value table re-keyed: a kept key `v·n + a` becomes `v·n′ + A(a)`, a
+    dropped column's entries leave (spec §6a). `A` is monotone, so the order holds."""
+    n_after = analysis_map.n_after
+
+    def rekey(old: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        mapped = analysis_map.old_to_new[flat_column(old, n_before)]
+        kept = mapped >= 0
+        return flat_key(flat_row(old[kept], n_before), mapped[kept], n_after), kept
+
+    return _rekeyed(index, value, rekey)
+
+
+def rekey_ordinal_table(
+    index: Any, value: Any, offsets: np.ndarray, new_offsets: np.ndarray, analysis_map: IndexMap
+) -> tuple[np.ndarray, np.ndarray]:
+    """An Overflow exact-value table re-keyed by ordinal (spec §11): an entry of a kept
+    segment moves with its segment, a dropped segment's entries leave."""
+
+    def rekey(old: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        segment = np.searchsorted(offsets, old, side="right") - 1
+        mapped = analysis_map.old_to_new[segment]
+        kept = mapped >= 0
+        return new_offsets[mapped[kept]] + (old[kept] - offsets[segment[kept]]), kept
+
+    return _rekeyed(index, value, rekey)
+
+
+def _rekeyed(index: Any, value: Any, rekey: Any) -> tuple[np.ndarray, np.ndarray]:
+    """`index` and `value` streamed through `rekey(old) -> (new keys, kept mask)`, in
+    `_TABLE_READ` slices, into one preallocated output: a table is written whole (its one
+    shard holds it all), so it is held once, never twice (1.16e9 entries on OGS-00011)."""
+    n = int(index.shape[0])
+    keys, values = np.empty(n, dtype=np.int64), np.empty(n, dtype=np.float32)
+    cursor = 0
+    for lo in range(0, n, _TABLE_READ):
+        hi = min(lo + _TABLE_READ, n)
+        new, kept = rekey(np.asarray(index[lo:hi], dtype=np.int64))
+        keys[cursor : cursor + len(new)] = new
+        values[cursor : cursor + len(new)] = np.asarray(value[lo:hi], dtype=np.float32)[kept]
+        cursor += len(new)
+    return keys[:cursor], values[:cursor]
+
+
+def kept_offsets(offsets: np.ndarray, analysis_map: IndexMap) -> np.ndarray:
+    """The CSR offsets of the kept segments, in their new order."""
+    kept = analysis_map.kept
+    lengths = offsets[kept + 1] - offsets[kept]
+    return np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64)
+
+
+def carry_segments(
+    source: Any, group: Any, name: str, offsets: np.ndarray, analysis_map: IndexMap,
+    *, transform: Any = None,
+) -> Any:
+    """Write the kept Overflow segments of the sequence `source` as `group[name]`, in their
+    new order, one whole output shard at a time; `transform` maps each value (a
+    `variant_index` through `shared_map`), else the codes are carried as stored."""
+    new_offsets = kept_offsets(offsets, analysis_map)
+    total = int(new_offsets[-1])
+    target = store_arrays.create_array(
+        group, name, ArrayRole.ASSOCIATION_SEQUENCE, shape=(total,),
+        dtype=source.dtype, fill_value=source.fill_value,
+        compressor=store_arrays.compressor_of(source), overwrite=True,
+    )
+    step = max(int((target.shards or target.chunks)[0]), 1)
+    step *= max(1, _SEGMENT_READ // step)
+    for out_lo in range(0, total, step):
+        out_hi = min(out_lo + step, total)
+        values = _gather_segments(source, offsets, new_offsets, analysis_map, out_lo, out_hi)
+        target[out_lo:out_hi] = values if transform is None else transform(values)
+    return target
+
+
+def _gather_segments(
+    source: Any, offsets: np.ndarray, new_offsets: np.ndarray, analysis_map: IndexMap,
+    out_lo: int, out_hi: int,
+) -> np.ndarray:
+    """The new sequence's `[out_lo, out_hi)`, read from the kept segments it spans."""
+    kept = analysis_map.kept
+    parts = []
+    for new in analyses_spanning(new_offsets, out_lo, out_hi, len(kept)):
+        seg_lo, seg_hi = max(out_lo, int(new_offsets[new])), min(out_hi, int(new_offsets[new + 1]))
+        old = int(offsets[kept[new]]) + seg_lo - int(new_offsets[new])
+        parts.append(np.asarray(source[old : old + seg_hi - seg_lo]))
+    return np.concatenate(parts) if parts else np.empty(0, dtype=source.dtype)
+
+
+# ── the components, rewritten through the maps ────────────────────────────────
+
+
+def _splice_dense(plan: SplicePlan, source: Path, staged: Path) -> None:
+    """The Dense Component's planes (column surgery), exact-value tables (re-keyed) and
+    per-Analysis arrays (filtered). Per-variant arrays are carried: the Dense axis is
+    fixed by the build's inputs (§2)."""
+    src = release_arrays(source / "dense")
+    dst = store_arrays.open_group_for_write(staged / "dense" / "data.zarr", "a")
+    layout = json.loads((source / "dense" / "manifest.json").read_text(encoding="utf-8"))
+    recorded = layout["provenance"]["dense"]
+    n_before = plan.analysis_map.n_before
+    for name in sorted(src.array_keys()):
+        array = src[name]
+        role = store_arrays.role_for_array_path(name)
+        if role in (ArrayRole.DENSE_STATISTIC_PLANE,
+                    ArrayRole.DENSE_IMPUTED_MASK):
+            carry_columns(array, dst, name, plan.analysis_map.kept,
+                          chunk=recorded["chunk_shape"], shard=recorded["shard_shape"],
+                          first_moved=plan.analysis_map.first_moved())
+        elif name in _EXACT_TABLES:
+            keys, values = rekey_flat_table(array, src[_value_name(name)], n_before,
+                                            plan.analysis_map)
+            _write_table(dst, name, keys, values, role)
+        else:
+            _carry_other(name, array, role, dst, plan.analysis_map)
+
+
+def _value_name(index_name: str) -> str:
+    return _EXACT_TABLES[index_name].value_name
+
+
+def _write_table(
+    group: Any, index_name: str, keys: np.ndarray, values: np.ndarray, role: Any
+) -> None:
+    """`keys` and `values` are `_rekeyed`'s int64 and float32 buffers, written as they are:
+    no copy, so the table is held once (ADR 0109 §13)."""
+    write_exact_table(_EXACT_TABLES[index_name](index=keys, value=values), group, role=role)
+
+
+def _carry_other(name: str, array: Any, role: Any, group: Any, analysis_map: IndexMap) -> None:
+    """An array that is neither a plane nor an index table: a per-Analysis one is filtered,
+    a value table goes with its index, a per-variant one is carried; anything else is
+    refused, never copied unexamined."""
+    roles = ArrayRole
+    if role is roles.SE_COEFFICIENTS:
+        store_arrays.create_array(
+            group, name, role, data=np.asarray(array[:])[analysis_map.kept], dtype=array.dtype,
+            compressor=store_arrays.compressor_of(array), overwrite=True,
+        )
+        return
+    if name in {t.value_name for t in _EXACT_TABLES.values()}:
+        return
+    if role in (roles.PER_VARIANT, roles.DENSE_ON_PANEL):
+        return
+    raise SpliceError(f"dense/data.zarr/{name}: splice does not know how to carry it")
+
+
+def _splice_overflow(plan: SplicePlan, source: Path, staged: Path) -> int:
+    """The Overflow CSR (segment surgery) and its tables and per-variant baseline (§4);
+    returns its association count."""
+    src = release_arrays(source)["ragged"]
+    dst = store_arrays.open_group_for_write(staged / "data.zarr" / "ragged", "a")
+    offsets = np.asarray(src["offsets"][:], dtype=np.int64)
+    new_offsets = kept_offsets(offsets, plan.analysis_map)
+    # The per-variant arrays last: a baseline row left with no association is told from
+    # the spliced `variant_index`.
+    per_variant = ArrayRole.RAGGED_PER_VARIANT
+    for name in sorted(
+        src.array_keys(),
+        key=lambda key: (store_arrays.role_for_array_path(f"ragged/{key}") is per_variant, key),
+    ):
+        _splice_overflow_array(plan, name, src[name], src, dst, offsets, new_offsets)
+    dst.attrs.update({"n_analyses": plan.analysis_map.n_after,
+                      "n_associations": int(new_offsets[-1])})
+    return int(new_offsets[-1])
+
+
+def _splice_overflow_array(
+    plan: SplicePlan, name: str, array: Any, src: Any, dst: Any,
+    offsets: np.ndarray, new_offsets: np.ndarray,
+) -> None:
+    roles = ArrayRole
+    role = store_arrays.role_for_array_path(f"ragged/{name}")
+    if name == "offsets":
+        store_arrays.create_array(
+            dst, name, ArrayRole.ASSOCIATION_OFFSETS, data=new_offsets, dtype=array.dtype,
+            compressor=store_arrays.compressor_of(array), overwrite=True,
+        )
+    elif role is roles.ASSOCIATION_SEQUENCE:
+        mapped = plan.shared_map.old_to_new
+        transform = (lambda v: mapped[v].astype(array.dtype)) if name == "variant_index" else None
+        carry_segments(array, dst, name, offsets, plan.analysis_map, transform=transform)
+    elif name in _EXACT_TABLES:
+        keys, values = rekey_ordinal_table(array, src[_value_name(name)], offsets, new_offsets,
+                                           plan.analysis_map)
+        _write_table(dst, name, keys, values, role)
+    elif role is roles.RAGGED_PER_VARIANT:
+        _remap_overflow_per_variant(plan, name, array, dst, new_offsets, role)
+    else:
+        _carry_other(name, array, role, dst, plan.analysis_map)
+
+
+def _remap_overflow_per_variant(
+    plan: SplicePlan, name: str, array: Any, dst: Any, new_offsets: np.ndarray, role: Any
+) -> None:
+    """A per-shared-row Overflow array moved through `shared_map`; a row left with no
+    Overflow association takes NaN in the baseline, as a build leaves it (§4)."""
+    smap = plan.shared_map
+    values = scatter_onto_axis(np.asarray(array[:]), smap.old_to_new, smap.n_after, np.nan)
+    if name == "eaf_baseline":
+        observed = np.zeros(plan.shared_map.n_after, dtype=bool)
+        observed[np.unique(np.asarray(dst["variant_index"][:]))] = True
+        values[~observed] = np.nan
+    store_arrays.create_array(
+        dst, name, role, data=values, dtype=array.dtype,
+        compressor=store_arrays.compressor_of(array), overwrite=True,
+    )
+
+
+def _write_shared_axis(plan: SplicePlan, source: Path, staged: Path) -> None:
+    """The shared axis less the pruned rows, every sidecar written by the axis's one
+    writer, and `dense_to_shared` moved through `shared_map` (§4). A drop changes no
+    name: each kept row keeps its rsID and `source_alid` (§7)."""
+    from opengwasdb.variants.axis import write_variant_axis
+    from opengwasdb.variants.normalise import CanonicalVariant
+
+    mapped = plan.shared_map.old_to_new
+    variants: list[CanonicalVariant] = []
+    rsids: dict[str, str] = {}
+    source_alids: list[str | None] = []
+    with closing(open_store(source).variant_axis(aliases=False)) as axis:
+        for record in axis.records():
+            if mapped[record.variant_index] < 0:
+                continue
+            variants.append(CanonicalVariant(record.chromosome, record.position,
+                                             record.effect_allele, record.other_allele))
+            if record.rsid:
+                rsids[record.alid] = record.rsid
+            source_alids.append(record.source_alid)
+    if len(variants) != plan.shared_map.n_after:
+        raise SpliceError(f"{source}: the shared axis read {len(variants)} kept rows, the map "
+                          f"{plan.shared_map.n_after}")
+    write_variant_axis(staged, variants, rsids, source_alids)
+    dense_to_shared = np.load(dense_to_shared_path(source))
+    np.save(dense_to_shared_path(staged), mapped[dense_to_shared].astype(dense_to_shared.dtype))
+
+
+def _splice_rho(plan: SplicePlan, source: Path, staged: Path) -> None:
+    """The Rho Matrix's kept pairs, re-packed byte for byte, never re-estimated (§4), with
+    its kept Overflow-only Analyses renumbered (`plan_splice` refused one it cannot carry)."""
+    from opengwasdb.layouts.dense.rho import write_rho_group
+
+    if plan.rho_overflow_only is None:
+        return
+    rho = release_arrays(source / "dense")["rho"]
+    attrs = dict(rho.attrs)
+    pairs = kept_pairs(plan.analysis_map)
+    write_rho_group(
+        staged / "dense",
+        np.asarray(rho["rho"][:])[pairs], np.asarray(rho["n_null"][:])[pairs],
+        np.asarray(rho["variant_index"][:]),
+        z_thresh=attrs["z_thresh"], min_nulls=attrs["min_nulls"], window_bp=attrs["window_bp"],
+        n_analyses=plan.analysis_map.n_after, overflow_only=list(plan.rho_overflow_only),
+    )
+
+
+def kept_pairs(analysis_map: IndexMap) -> np.ndarray:
+    """The packed positions of the kept pairs, in the new triangle's order (`rho.py`'s
+    `packed_pairs` and `packed_pair_index`)."""
+    kept = analysis_map.kept.astype(np.int64)
+    rows, cols = packed_pairs(len(kept))
+    return packed_pair_index(kept[rows], kept[cols])
+
+
+def _splice_quality(plan: SplicePlan, staged: Path) -> dict[str, int]:
+    """Write the staged release's `index.sqlite`: the source's `completion_quality`, read
+    through the Store Reader, with the dropped rows removed and the kept renumbered (§4),
+    by the rewrite's writer (`write_completion_quality`). The copy left the file out.
+    Returns the kept rows' `n_imputed` and `n_missing`."""
+    from opengwasdb.index.release_index import ReleaseIndex
+
+    with ReleaseIndex(plan.source / "dense") as index:
+        schema, rows = index.completion_quality_copy()
+    if not schema:
+        raise SpliceError(
+            f"{plan.source / 'dense' / INDEX_FILENAME} holds no completion_quality, which a "
+            "Reference-Completed release holds; its counts cannot be restated"
+        )
+    mapped = plan.analysis_map.old_to_new
+
+    def renumber(columns: list[str], rows: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
+        at = columns.index("analysis_index")
+        return [(*row[:at], int(mapped[row[at]]), *row[at + 1 :])
+                for row in rows if mapped[row[at]] >= 0]
+
+    columns, kept = write_completion_quality(
+        staged / "dense" / INDEX_FILENAME, schema, rows, edit=renumber
+    )
+    return {
+        "n_imputed": sum(int(row[columns.index("n_imputed")]) for row in kept),
+        "n_missing": sum(int(row[columns.index("n_missing")]) for row in kept),
+    }
+
+
+def _splice_analyses(plan: SplicePlan, staged: Path) -> AnalysesTable:
+    """`analyses.tsv` with the kept rows renumbered; counts are recounted later (§4)."""
+    table = _analyses_in_order(open_store(plan.source))
+    rows = []
+    for new, old in enumerate(plan.analysis_map.kept):
+        row = dict(table.rows[int(old)])
+        row["analysis_index"] = str(new)
+        rows.append(row)
+    kept = AnalysesTable(fieldnames=table.fieldnames, rows=tuple(rows))
+    write_analyses(staged / "analyses.tsv", kept)
+    return kept
+
+
+# ── the manifests and the lineage entry (§4, §9) ─────────────────────────────
+
+
+def lineage_entry(plan: SplicePlan, *, reason: str | None, at: str) -> dict[str, Any]:
+    """The `provenance.lineage` entry a splice appends (spec §2b). `source_record` holds
+    only the attested facts the splice used (§9): a drop uses none (§12)."""
+    return {
+        "source_release_id": plan.source_release_id,
+        "source_fingerprint": plan.source_fingerprint,
+        "increment_release_id": None,
+        "added": [],
+        "dropped": list(plan.dropped),
+        "n_analyses_before": plan.analysis_map.n_before,
+        "n_analyses_after": plan.analysis_map.n_after,
+        "source_record": None,
+        "reason": reason,
+        "at": at,
+        "tool": TOOL,
+        "opengwasdb_version": __version__,
+        "opengwasdb_git_hash": installed_commit(),
+    }
+
+
+@dataclass(frozen=True)
+class _Counts:
+    """The new release's counts that its manifests restate."""
+
+    n_overflow: int
+    quality: dict[str, int]
+    missing_off_panel: int | None
+
+
+def _stamp_manifests(
+    plan: SplicePlan, staged: Path, release_id: str, entry: dict[str, Any], counts: _Counts
+) -> None:
+    """Both manifests, by the rewrite's stamper (`stamp_manifests`): the new `release_id`
+    and `created_at`, the counts recomputed, the per-Analysis provenance lists filtered,
+    and the lineage entry appended (§4, §9)."""
+    kept_ids = set(plan.kept_ids)
+
+    def edit(path: Path, data: dict[str, Any]) -> None:
+        provenance = _kept_provenance(data.get("provenance", {}), plan, kept_ids)
+        provenance["n_analyses"] = plan.analysis_map.n_after
+        provenance["lineage"] = [*provenance.get("lineage", []), entry]
+        if path == staged / "manifest.json":
+            _root_counts(provenance, plan, counts)
+        else:
+            _dense_counts(provenance, counts)
+        data["provenance"] = provenance
+
+    stamp_manifests(staged, release_id, entry["at"], edit)
+
+
+#: Provenance blocks whose lists are indexed by `analysis_index`, not keyed by id.
+_INDEXED_BLOCKS = frozenset({"se_out_of_range"})
+
+
+def _kept_provenance(value: Any, plan: SplicePlan, kept_ids: set[str], key: str = "") -> Any:
+    """`value` with every per-Analysis list filtered to the kept: a list of records keyed by
+    `analysis_id`, and the lists of `_INDEXED_BLOCKS`, indexed by `analysis_index`."""
+    if isinstance(value, dict):
+        return _kept_block(value, plan, kept_ids, key)
+    if _per_analysis_records(value):
+        return [item for item in value if item["analysis_id"] in kept_ids]
+    return value
+
+
+def _kept_block(value: dict[str, Any], plan: SplicePlan, kept_ids: set[str], key: str) -> Any:
+    if key in _INDEXED_BLOCKS:
+        return {k: _indexed(v, plan) for k, v in value.items()}
+    return {k: _kept_provenance(v, plan, kept_ids, k) for k, v in value.items()}
+
+
+def _per_analysis_records(value: Any) -> bool:
+    return isinstance(value, list) and bool(value) and all(
+        isinstance(item, dict) and "analysis_id" in item for item in value
+    )
+
+
+def _indexed(values: Any, plan: SplicePlan) -> list[Any]:
+    if not isinstance(values, list) or len(values) != plan.analysis_map.n_before:
+        raise SpliceError(
+            f"a per-Analysis provenance list holds {values!r:.80} for "
+            f"{plan.analysis_map.n_before} Analyses; it is not filtered by guesswork"
+        )
+    return [values[int(i)] for i in plan.analysis_map.kept]
+
+
+def _root_counts(provenance: dict[str, Any], plan: SplicePlan, counts: _Counts) -> None:
+    provenance["n_variants"] = plan.shared_map.n_after
+    hybrid = provenance["hybrid"]
+    hybrid["n_off_panel"] = plan.shared_map.n_after - plan.n_dense
+    hybrid["n_overflow_associations"] = counts.n_overflow
+    by_variant = provenance.get("ragged", {}).get("by_variant")
+    if by_variant is not None:
+        by_variant.update({"n_axis": plan.shared_map.n_after, "n_rows": counts.n_overflow})
+    completion = provenance.get("completion", {})
+    if "n_imputed_dense" in completion:
+        completion["n_imputed_dense"] = counts.quality["n_imputed"]
+
+
+def _dense_counts(provenance: dict[str, Any], counts: _Counts) -> None:
+    completion = provenance.get("completion", {})
+    for key, value in (
+        ("n_imputed", counts.quality["n_imputed"]),
+        ("n_missing_imputation_failed", counts.quality["n_missing"]),
+        ("n_missing_off_panel", counts.missing_off_panel),
+    ):
+        if key in completion:
+            completion[key] = value
+
+
+# ── the post steps, each by its owner (§4) ────────────────────────────────────
+
+
+def _rebuild_tiers(staged: Path, n_workers: int) -> None:
+    from opengwasdb.layouts.dense.top_hits import build_top_hit_indexes
+    from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
+
+    build_top_hit_indexes(staged / "dense", n_workers=n_workers)
+    build_ragged_top_hit_indexes(staged, n_workers=n_workers)
+
+
+def _rebuild_subsets(staged: Path, subsets: Mapping[str, SubsetInput], assembly: str) -> None:
+    from opengwasdb.layouts.dense.indexed_subsets import build_indexed_subset
+
+    for name, subset in sorted(subsets.items()):
+        build_indexed_subset(staged, name, subset.variant_list, reference_assembly=assembly,
+                             overflow_only=subset.overflow_only)
+
+
+# ── the proof (§8b) ───────────────────────────────────────────────────────────
+
+
+def prove_splice(plan: SplicePlan, staged: Path) -> dict[str, Any]:
+    """The splice proof's cell part and its probes; raises `SpliceProofError` naming every
+    difference. Returns its counts for the report."""
+    from opengwasdb.store.query_digests import present_alids, refused_analysis_ids
+
+    found: list[str] = []
+    cells = _prove_dense(plan, staged, found)
+    found.extend(_prove_overflow(plan, staged))
+    found.extend(_prove_rho(plan, staged))
+    refused = refused_analysis_ids(staged, list(plan.dropped))
+    found.extend(f"{aid}: answered, not refused" for aid in plan.dropped if aid not in refused)
+    present = present_alids(staged, list(plan.removed_alids))
+    found.extend(f"{alid}: pruned, but present" for alid in present)
+    if found:
+        raise SpliceProofError(
+            f"the spliced release differs from its source under the maps in {len(found)} "
+            f"place(s); first: {found[0]}", found,
+        )
+    return {
+        "kept_analyses": plan.analysis_map.n_after,
+        "dense_cells": cells,
+        "refused_ids": list(plan.dropped),
+        "pruned_variants_absent": len(plan.removed_alids),
+        "answer_proof": "not run: the projected question set is opengwas/ogquery#13",
+    }
+
+
+def _decoded_planes(release: Path) -> dict[str, Any]:
+    from ogquery.encoding.planes import DenseEafPlane, DenseSePlane, DenseZPlane
+
+    store = open_store(release / "dense")
+    group = release_arrays(release / "dense")
+    encoding = store.manifest.encoding
+    # `eaf` with or without a physical plane: an imputed cell reads the panel's EAF
+    # (`eaf_reference`) either way, and that is an answer the splice must keep (§8b).
+    return {
+        "z": DenseZPlane.open(group, encoding), "se": DenseSePlane.open(group, encoding),
+        "eaf": DenseEafPlane.open(group, encoding), "imputed": group["imputed"],
+    }
+
+
+def _prove_dense(plan: SplicePlan, staged: Path, found: list[str]) -> int:
+    """Every kept column of every Dense plane decodes to the source's, band by band."""
+    source, spliced = _decoded_planes(plan.source), _decoded_planes(staged)
+    kept = plan.analysis_map.kept
+    n_rows, rows = int(source["imputed"].shape[0]), int(source["imputed"].shards[0] or 1)
+    cells = 0
+    for r0 in range(0, n_rows, rows):
+        r1 = min(r0 + rows, n_rows)
+        for name in source:
+            want, got = _band(source[name], r0, r1)[:, kept], _band(spliced[name], r0, r1)
+            if not _same(want, got):
+                found.append(f"Dense {name}, rows {r0}-{r1}: {_first_cell(want, got, plan)}")
+        cells += (r1 - r0) * len(kept)
+    return cells
+
+
+def _band(plane: Any, r0: int, r1: int) -> np.ndarray:
+    return np.asarray(plane.band(r0, r1) if hasattr(plane, "band") else plane[r0:r1])
+
+
+def _same(want: np.ndarray, got: np.ndarray) -> bool:
+    return want.shape == got.shape and want.tobytes() == got.tobytes()
+
+
+def _first_cell(want: np.ndarray, got: np.ndarray, plan: SplicePlan) -> str:
+    """The first cell whose stored bytes differ, named by its Analysis and row."""
+    if want.shape != got.shape or want.dtype != got.dtype:
+        return f"shape {got.shape} {got.dtype}, the source's kept {want.shape} {want.dtype}"
+    as_bits = f"u{want.dtype.itemsize}"
+    row, col = (int(x) for x in np.argwhere(want.view(as_bits) != got.view(as_bits))[0])
+    return (f"{plan.kept_ids[col]} at row {row}: {got[row, col]!r}, the source's "
+            f"{want[row, col]!r}")
+
+
+def _prove_overflow(plan: SplicePlan, staged: Path) -> Iterator[str]:
+    """Every kept Overflow segment reads as the source's, through the Store Reader's
+    association reader, its variants through `shared_map`."""
+    from ogquery.associations.cells import Cells
+
+    source, spliced = _overflow_reader(plan.source), _overflow_reader(staged)
+    mapped = plan.shared_map.old_to_new
+    for new, old in enumerate(plan.analysis_map.kept):
+        want = source.read(Cells.analysis(int(old)))
+        got = spliced.read(Cells.analysis(new))
+        aid = plan.analysis_ids[int(old)]
+        vi = mapped[np.asarray(want.variant_index)].astype(np.asarray(got.variant_index).dtype)
+        if not _same(vi, np.asarray(got.variant_index)):
+            yield f"Overflow variant_index of {aid}: its segment differs from the source's"
+        for name in ("z", "se", "eaf", "status"):
+            if not _same(np.asarray(getattr(want, name)), np.asarray(getattr(got, name))):
+                yield f"Overflow {name} of {aid}: its segment differs from the source's"
+
+
+def _overflow_reader(release: Path) -> Any:
+    """A Hybrid's Overflow, read as the query facade reads it: observed by construction,
+    so with no imputed mask (ADR 0026)."""
+    from ogquery.associations.csr import CsrReader
+
+    return CsrReader.open(
+        release, open_store(release).manifest.encoding,
+        source=f"Ragged Overflow of {release}", requires_mask=False,
+    )
+
+
+def _prove_rho(plan: SplicePlan, staged: Path) -> Iterator[str]:
+    group = release_arrays(plan.source / "dense")
+    if "rho" not in group:
+        return
+    spliced = release_arrays(staged / "dense")["rho"]
+    pairs = kept_pairs(plan.analysis_map)
+    for name in ("rho", "n_null"):
+        want = np.asarray(group["rho"][name][:])[pairs]
+        if not _same(want, np.asarray(spliced[name][:])):
+            yield f"Rho {name}: the kept pairs are not the source's bytes"
+
+
+# ── the operation ─────────────────────────────────────────────────────────────
+
+
+@dataclass
+class SpliceRun:
+    """What one splice did: the published path and the report the registry records (§12)."""
+
+    destination: Path
+    report: dict[str, Any] = field(default_factory=dict)
+
+
+class _Phases:
+    """Each phase's wall time, logged to stderr as it ends (stdout is the report's alone)
+    and kept for the report beside the work the plan gave it."""
+
+    def __init__(self, plan: SplicePlan) -> None:
+        self.planned = {phase["name"]: phase for phase in plan.phases()}
+        self.run: list[dict[str, Any]] = []
+
+    @contextmanager
+    def phase(self, name: str) -> Iterator[None]:
+        if name not in self.planned:
+            raise SpliceError(f"phase {name!r} is not in the plan; the plan is the work")
+        started = time.perf_counter()
+        yield
+        seconds = round(time.perf_counter() - started, 3)
+        self.run.append({**self.planned[name], "seconds": seconds})
+        print(f"  {name}: {seconds:.1f}s", file=sys.stderr, flush=True)
+
+
+def splice_release(
+    source: str | Path,
+    destination: str | Path,
+    *,
+    add: str | Path | None = None,
+    drop: Sequence[str] = (),
+    source_record: Mapping[str, Any] | None = None,
+    ld_stores: Mapping[str, str | Path] | None = None,
+    indexed_subsets: Mapping[str, SubsetInput] | None = None,
+    reason: str | None = None,
+    n_workers: int = 1,
+) -> SpliceRun:
+    """Write the release `source` less `drop` to `destination` (module docstring)."""
+    started = time.perf_counter()
+    destination_path = Path(destination).resolve()
+    plan, inputs = preflight(source, destination_path, SpliceRequest(
+        drop=drop, add=add, source_record=source_record, ld_stores=ld_stores,
+        indexed_subsets=indexed_subsets,
+    ))
+    phases = _Phases(plan)
+    with OpenGWASDBStore.staging(destination_path) as staged:
+        release_id = str(uuid.uuid4())
+        entry = lineage_entry(plan, reason=reason, at=datetime.now(UTC).isoformat())
+        _surgery(plan, staged.path, release_id, entry, phases)
+        post = _post_steps(staged.path, inputs, n_workers, phases)
+        with phases.phase("proof"):
+            proof = prove_splice(plan, staged.path)
+        with phases.phase("validate"):
+            verdict = require_valid_staged_release(
+                staged.path, destination_path, error=SpliceError, what="spliced",
+                n_workers=n_workers, ld_stores=inputs.ld_stores, stream=sys.stderr,
+            )
+    report = {
+        **plan.as_dict(), "release_id": release_id, "destination": str(destination_path),
+        "proof": proof, "validate": verdict, "post_steps": post,
+        "elapsed_s": round(time.perf_counter() - started, 3), "phases": phases.run,
+    }
+    return SpliceRun(destination_path, report)
+
+
+def _surgery(
+    plan: SplicePlan, staged: Path, release_id: str, entry: dict[str, Any], phases: _Phases
+) -> None:
+    """Copy the source, and rewrite every structure through the maps (§4)."""
+    from opengwasdb.layouts.ragged.by_variant import build_variant_index
+
+    with phases.phase("copy"):
+        copy_release(plan.source, staged, _left_out(plan.source))
+    with phases.phase("dense"):
+        _splice_dense(plan, plan.source, staged)
+    with phases.phase("overflow"):
+        n_overflow = _splice_overflow(plan, plan.source, staged)
+    with phases.phase("shared_axis"):
+        _write_shared_axis(plan, plan.source, staged)
+    with phases.phase("by_variant"):
+        build_variant_index(staged, n_axis=plan.shared_map.n_after)
+    if plan.rho_overflow_only is not None:
+        with phases.phase("rho"):
+            _splice_rho(plan, plan.source, staged)
+    with phases.phase("tables"):
+        quality = _splice_quality(plan, staged)
+        _splice_analyses(plan, staged)
+        counts = _Counts(n_overflow, quality, plan.n_missing_off_panel)
+        _stamp_manifests(plan, staged, release_id, entry, counts)
+
+
+def _left_out(source: Path) -> frozenset[Path]:
+    """What the copy leaves out: the derived groups, the Overflow's arrays and the shared
+    axis's files, each rewritten from the source."""
+    ragged = source / "data.zarr" / "ragged"
+    paths = {Path(p) for p in _REBUILT if (source / p).exists()}
+    paths |= {Path("data.zarr/ragged") / e.name for e in ragged.iterdir() if e.is_dir()}
+    paths |= {Path(e.name) for e in source.iterdir() if _axis_file(e)}
+    return frozenset(paths)
+
+
+def _axis_file(entry: Path) -> bool:
+    """A file of the shared axis that `write_variant_axis` writes: the Variant Table, its
+    index, and every `variant_*.npy` sidecar."""
+    if entry.name.startswith("variants.tsv.gz"):
+        return True
+    return entry.name.startswith("variant_") and entry.suffix == ".npy"
+
+
+def _post_steps(
+    staged: Path, inputs: PostInputs, n_workers: int, phases: _Phases
+) -> dict[str, Any]:
+    """Every derived structure rebuilt by its owner, and the post-step counts (§12)."""
+    from opengwasdb.clumps import clump_store
+    from opengwasdb.overview import write_overview_html
+    from opengwasdb.store.top_hit_counts import recount_top_hits
+
+    with phases.phase("tiers"):
+        _rebuild_tiers(staged, n_workers)
+    with phases.phase("recount"):
+        recount_top_hits(staged)
+    clumped = None
+    if inputs.ld_stores is not None:
+        with phases.phase("clumps"):
+            clumped = clump_store(staged, inputs.ld_stores)
+    if inputs.subsets:
+        with phases.phase("indexed_subsets"):
+            assembly = open_store(staged).manifest.reference_assembly
+            _rebuild_subsets(staged, inputs.subsets, assembly)
+    with phases.phase("overview"):
+        write_overview_html(staged, read_analyses(staged / "analyses.tsv"))
+    rows = read_analyses(staged / "analyses.tsv").rows
+    counts: dict[str, Any] = {
+        "n_associations": _stored_associations(staged),
+        "n_top_hits": sum(int(r["n_hits_5e8"] or 0) for r in rows),
+    }
+    if clumped is not None:
+        counts.update(n_loci_5e8=clumped.n_loci_5e8, n_unclumped_5e8=clumped.n_unclumped_5e8)
+    return counts
+
+
+def _stored_associations(staged: Path) -> int:
+    """The release's stored associations: its Overflow's, and every Dense cell holding a
+    value, observed or imputed."""
+    from ogquery.encoding.planes import DenseZPlane
+
+    group = release_arrays(staged / "dense")
+    plane = DenseZPlane.open(group, open_store(staged / "dense").manifest.encoding)
+    n_rows, rows = plane.shape[0], int(group["z"].shards[0] or 1)
+    dense = sum(int(np.isfinite(plane.band(r0, min(r0 + rows, n_rows))).sum())
+                for r0 in range(0, n_rows, rows))
+    ragged = release_arrays(staged)["ragged"]
+    return dense + int(ragged.attrs["n_associations"])
+
+
+__all__ = [
+    "SPLICE_FORMAT_VERSION",
+    "IndexMap",
+    "PostInputs",
+    "SpliceError",
+    "SplicePlan",
+    "SpliceProofError",
+    "SpliceRequest",
+    "SpliceRun",
+    "SubsetInput",
+    "carry_columns",
+    "carry_segments",
+    "kept_offsets",
+    "kept_pairs",
+    "lineage_entry",
+    "plan_splice",
+    "preflight",
+    "prove_splice",
+    "refuse_post_inputs",
+    "rekey_flat_table",
+    "rekey_ordinal_table",
+    "splice_release",
+]
