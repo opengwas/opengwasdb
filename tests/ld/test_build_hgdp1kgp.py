@@ -215,3 +215,56 @@ def test_a_failed_conversion_cancels_the_ones_not_yet_started():
     with pytest.raises(SystemExit, match="AFR failed"):
         recipe.run_all(["AFR", "EUR", "EAS"], convert_one, 1)
     assert started == ["AFR"]
+
+
+# ------------------------------------------------------------------------- X (#519, ADR 0109)
+
+FAKE_BCFTOOLS = """#!/bin/sh
+# `concat -Ob -o OUT IN...`: records argv in $FAKE_BCFTOOLS_ARGV and writes OUT from the inputs.
+echo "$@" >> "$FAKE_BCFTOOLS_ARGV"
+shift; shift; shift; out=$1; shift
+cat "$@" > "$out"
+"""
+
+
+@pytest.fixture
+def x_world(world, tmp_path, monkeypatch):
+    """`world`, plus phased v2's three X BCFs, the sex file and a fake bcftools."""
+    for name in recipe.X_BCFS:
+        (tmp_path / "bcf" / name).write_text(name)
+    (tmp_path / "keep" / "sex.tsv").write_text("#IID\tSEX\na\t1\nb\t2\nc\t1\n")
+    monkeypatch.setenv("OPENGWASDB_LD_BCFTOOLS", str(script(tmp_path / "bcftools", FAKE_BCFTOOLS)))
+    monkeypatch.setenv("FAKE_BCFTOOLS_ARGV", str(tmp_path / "bcftools-argv"))
+    return world
+
+
+def test_x_is_converted_from_par1_non_par_and_par2_concatenated_with_sex(x_world, tmp_path):
+    assert "converted, 3 samples" in recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    concat = (tmp_path / "bcftools-argv").read_text().split()
+    sources = [str(tmp_path / "bcf" / name) for name in recipe.X_BCFS]
+    assert concat[:3] == ["concat", "-Ob", "-o"] and concat[4:] == sources
+    assert recipe.X_BCFS[0].startswith("hgdp1kgp_chrX_par1")
+    assert recipe.X_BCFS[2].startswith("hgdp1kgp_chrX_par2")
+    given = (tmp_path / "argv").read_text().split()
+    at = given.index("--update-sex")
+    assert given[at + 1] == str(tmp_path / "keep" / "sex.tsv")
+    assert not Path(concat[3]).exists(), "the concatenation is removed once converted"
+    stamp = json.loads(Path(f"{recipe.prefix('AFR', 'X')}.stamp.json").read_text())
+    assert stamp["source"].count(";") == 2 and "sex" in stamp
+
+
+def test_x_is_converted_again_when_the_sex_file_changes(x_world, tmp_path):
+    recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    assert "skipped" in recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    (tmp_path / "keep" / "sex.tsv").write_text("#IID\tSEX\na\t2\nb\t2\nc\t1\n")
+    assert "converted" in recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+
+
+def test_x_without_its_sex_file_stops(x_world, tmp_path):
+    (tmp_path / "keep" / "sex.tsv").unlink()
+    with pytest.raises(SystemExit, match="sex"):
+        recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+
+
+def test_x_is_one_of_the_chromosomes_converted():
+    assert recipe.CHROMS[-1] == "X" and len(recipe.CHROMS) == 23

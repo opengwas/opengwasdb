@@ -15,7 +15,9 @@ import numpy as np
 from test_panel.params import Params
 
 
-def conversion_args(source: str | Path, keep: Path | None, out: Path) -> list[str]:
+def conversion_args(
+    source: str | Path, keep: Path | None, out: Path, sex: Path | None = None
+) -> list[str]:
     """The VCF/BCF-to-pgen conversion `docs/spec/build-inputs.md` documents, for hard calls.
 
     - `--bcf` for a `.bcf`, else `--vcf`; no `dosage=`, because the HGDP+1kGP callsets carry GT
@@ -29,13 +31,17 @@ def conversion_args(source: str | Path, keep: Path | None, out: Path) -> list[st
       value is `.` (v2's are). A build that requires PASS refuses a pvar without the column, so
       it must be there to say the source had nothing to filter. No INFO: the builder reads none
       from a sequenced panel, and gnomAD's runs to several kB a record.
+    - `--update-sex`, for X only (ADR 0109): the build counts a male's one X copy, so it needs
+      every kept sample's sex in the psam. Without `--split-par`: a PAR variant stays on X.
     """
     flag = "--bcf" if str(source).endswith(".bcf") else "--vcf"
     keep_args = ["--keep", str(keep)] if keep is not None else []
+    sex_args = ["--update-sex", str(sex)] if sex is not None else []
     return [
         flag,
         str(source),
         *keep_args,
+        *sex_args,
         "--max-alleles",
         "2",
         "--set-all-var-ids",
