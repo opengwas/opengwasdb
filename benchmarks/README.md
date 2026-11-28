@@ -1823,3 +1823,21 @@ derived primary-contig, upper-cased FASTA, and VCFs deleted after use) under
 The run of 27 Nov 2026 (20 Stores, five panel tables, Pan-UKB, nine Admission
 Records) is [`opengwasdb_479_indel_normalisation.json`](../docs/benchmark-output/opengwasdb_479_indel_normalisation.json),
 and ADR 0108 reads it. Its `argv` names every source.
+
+## Indel normal form: `normalise_indel` against bcftools (#479)
+
+`verify_left_align.py` holds ADR 0108's owner of an indel's VCF normal form,
+`opengwasdb.variants.left_align.normalise_indel`, to `bcftools norm -f <GRCh38>
+-m-any -c e` on the indels of the Stores it is given, read as
+`measure_indel_normalisation.py` reads them. It compares every row bcftools
+respells, then a seeded random sample of the rows it leaves alone, up to `--n`;
+checks that every row whose declared reference GRCh38 does not carry is refused;
+and checks `FastaSequence.digest()` on the derived FASTA against the same digest
+streamed from the gzip source. It exits non-zero on any disagreement. The default
+suite cannot run it: it needs the 3 GB FASTA. One process and one `bcftools`.
+
+    pixi run -e dev python benchmarks/verify_left_align.py \
+        --source-fasta /data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz \
+        --work /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479 \
+        --store OGS-00011=/data/opengwasdb/stores/OGS-00011/store.opengwasdb \
+        --store OGS-00004=/data/opengwasdb/stores/OGS-00004/store.opengwasdb

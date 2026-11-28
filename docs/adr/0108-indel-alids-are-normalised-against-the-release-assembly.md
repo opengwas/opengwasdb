@@ -243,16 +243,19 @@ stored.
 
 `opengwasdb.variants` owns it, in a new module `opengwasdb/variants/left_align.py`
 (layer 0): a `ReferenceSequence` protocol (`fetch(chrom, start, end) -> str`,
-`digest() -> str`) with a pysam `FastaFile` implementation, and
-`normalise_indel(seq, chrom, pos, ref, alt) -> (pos, ref, alt)`, memoised per distinct
-indel. `orient_to_canonical` and `canonical_alid` take the sequence as a required
+`digest() -> str`) with an indexed-FASTA implementation, `FastaSequence`, and
+`normalise_indel(chrom, pos, ref, alt, *, sequence) -> (pos, ref, alt)`, which raises
+`ReferenceAlleleMismatch` for a declared reference the sequence does not carry. Its
+callers memoise it per distinct indel. `orient_to_canonical` and `canonical_alid` take the sequence as a required
 keyword, as `other_is_reference` was made required, so a caller that forgets it fails
 at type-check and at run time. **Store ALIDs and panel ALIDs go through the same
 function**: completion's `canonical_panel_alid`/`indel_key`, the LD build
 (`ld/build/variant_set.py`, `ld/build/importing/lift.py`), and Variant Reference
 extraction. Completion then unions normalised ALIDs, so it no longer imputes a variant
 observed under another spelling (the 121 groups above). `sorted_spelling` retires with
-#462. The import lift's own FASTA reader (`_reference`) gives way to the protocol.
+#462. The import lift's own FASTA reader (`_reference`, which scans a plain gzip FASTA
+for one whole chromosome) gives way to the protocol with #462, when the LD import also
+takes an indexed FASTA; `FastaSequence` needs a `.fai` and never writes one.
 
 The span projection of Decision 2 has its own owner beside it,
 `opengwasdb/variants/span_lift.py` (layer 0): `project_indel_span(blocks, seq, chrom,
@@ -316,9 +319,14 @@ from one release to a lookup in another. The mechanism is built on those two poi
   `provenance.converted_from.deviations` lists `variant_table.indel_order`
   (OGS-00009, OGS-00012 to -17). The derivation is one function of the Store Reader's,
   so no caller reads the stamp for it.
-- `sequence.digest` is a digest of the primary contigs' upper-cased sequences, not of
-  the FASTA file, so one sequence recompressed or re-wrapped gives one digest.
-  Left alignment is relative to a sequence, so two left-aligned releases normalised
+- `sequence.digest` is `ReferenceSequence.digest()`, a digest of the sequence, not of
+  the FASTA file, so one sequence recompressed or re-wrapped gives one digest. It is
+  defined, in these words in `FastaSequence.digest` too, as: The SHA-256, in
+  lower-case hex, of one ASCII line per primary contig the FASTA holds, in the variant
+  order (1-22, X, Y, MT): the contig's ALID chromosome label (spec §4), a tab, its
+  length in bases, a tab, the lower-case hex SHA-256 of its upper-cased sequence, and
+  a newline. Line wrapping, compression, case, contig naming (`chr1` or `1`) and
+  contigs off the primary assembly do not enter it. Left alignment is relative to a sequence, so two left-aligned releases normalised
   against different sequences are different forms. The file's sha256 stays in
   `provenance.reference_sequence`.
 - A field and not the stamp alone, because LD Stores have their own format series and
