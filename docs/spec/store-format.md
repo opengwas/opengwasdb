@@ -3241,7 +3241,9 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   spliced shared axis is found to be SOURCE's under the map, every dropped id is refused
   as unknown, every removed variant is absent, and `validate`, run with the `--ld-store`
   mapping, passes.
-  `--reason` with `--prove-only` is refused: nothing is recorded to carry it.
+  `--reason` or `--source-record` with `--prove-only` is refused: nothing is recorded to
+  carry either. The proof holds the spliced shared axis to SOURCE's under the map before
+  it opens the spliced release for any query, and refuses a mismatch there.
   With `--prove-only` DESTINATION is a release the same request already spliced from
   SOURCE (its last `provenance.lineage` entry says so): those proofs and `validate` run on
   it again, nothing is written, and the same one JSON object is printed. `--plan` checks every refusal and prints one JSON object,

@@ -967,9 +967,13 @@ above left a choice to the code:
   refuse it as unknown. Up to 20 pruned ALIDs, at positions spread over the whole list with
   both ends included, join the ALID probes: SOURCE projected, and the spliced release, must
   both answer them empty. The pruned ALIDs are also looked up in bulk (`present_alids`).
-  Before anything is projected, the spliced shared axis is held to SOURCE's under
-  `shared_map`, its length and every ALID: the projection keeps only SOURCE's keys, so an
-  extra ALID no association names would otherwise answer no question. Both releases are
+  Before anything opens the spliced release for a query (the dropped-id probe, the cell
+  proof's readers, the projection; `--prove-only` too), its shared axis is held to SOURCE's
+  under `shared_map`: every ALID its sidecar holds, the count included, with a missing ALID
+  on either side a difference (`ogquery.hybrid.misnamed_panel_rows`'s rule). A mismatch is
+  refused there, naming the first row. The projection keeps only SOURCE's keys, so an extra
+  ALID no association names would otherwise answer no question, and a release whose axis
+  and arrays disagree would be refused on open, hiding which row. Both releases are
   then asked through `ogquery.digests.projected_arrays` and compared by
   `array_differences`, **exactly, `eaf` included**, with no tolerance: a drop re-derives no
   encoding plan, so every kept `eaf` code is carried byte for byte and decodes to the same
@@ -984,7 +988,9 @@ above left a choice to the code:
   cell and answer proofs and `validate` on DEST, against SOURCE. It refuses a DEST whose last
   lineage entry is not this request's over this SOURCE (`source_release_id`, the
   fingerprint, `dropped`, `added`, `store_id`), and writes nothing. It is a flag rather than
-  a subcommand: it takes the splice's own inputs, and its refusals of SOURCE are
+  a subcommand: it takes the splice's own inputs except two it refuses, `--reason` and
+  `--source-record`: a proof records nothing, so either would be dropped (an ordinary drop
+  still accepts an unused `--source-record`, §12). Its refusals of SOURCE are
   `plan_splice`'s.
 - **`splice.py` is claimed by the `maintenance` component** (layer 4), beside
   `rewrite-release`, as `hybrid/complete.py` is by `completion`: it calls the Clumps,

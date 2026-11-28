@@ -799,34 +799,95 @@ def test_the_answer_proof_refuses_one_kept_eaf_code_moved(
     )
 
 
+def _rewrite_axis(release: Path, edit: Any) -> None:
+    """Rewrite `release`'s shared axis through `edit`, which takes its variants (as
+    `CanonicalVariant`s, in row order) and returns the new list; names are carried for the
+    variants kept. Nothing else is rebuilt."""
+    from opengwasdb.store.open import open_store
+    from opengwasdb.variants.axis import write_variant_axis
+    from opengwasdb.variants.normalise import CanonicalVariant
+
+    axis = open_store(release).variant_axis(aliases=False)
+    try:
+        records = list(axis.records())
+    finally:
+        axis.close()
+    variants = edit([CanonicalVariant(r.chromosome, r.position, r.effect_allele, r.other_allele)
+                     for r in records])
+    named = {r.alid: r for r in records}
+    rsids = {alid: r.rsid for alid, r in named.items() if r.rsid}
+    write_variant_axis(release, variants, rsids, [
+        named[v.alid].source_alid if v.alid in named else None for v in variants
+    ])
+
+
+def _moved_on(variant: Any, by: int) -> Any:
+    from opengwasdb.variants.normalise import CanonicalVariant
+
+    return CanonicalVariant(variant.chromosome, variant.position + by, "A", "G")
+
+
 def test_the_answer_proof_refuses_an_extra_alid_on_the_spliced_axis(
     splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
 ) -> None:
     """The projection keeps only SOURCE's keys, so an ALID the spliced axis holds and no
     association names would pass unseen: the axis is held to SOURCE's under `shared_map`
-    first, length and every ALID (ADR 0109 §2)."""
-    from opengwasdb.layouts.ragged.by_variant import build_variant_index
-    from opengwasdb.store.open import open_store
-    from opengwasdb.variants.axis import write_variant_axis
-    from opengwasdb.variants.normalise import CanonicalVariant
-
+    first, length and every ALID (ADR 0109 §2). Its `by_variant` is left as it was, so a
+    reader of the release would refuse it on open: the axis check names it first."""
     got = copied(spliced["path"], tmp_path)
-    axis = open_store(got).variant_axis(aliases=False)
-    try:
-        records = list(axis.records())
-    finally:
-        axis.close()
-    last = records[-1]
-    variants = [CanonicalVariant(r.chromosome, r.position, r.effect_allele, r.other_allele)
-                for r in records]
-    variants.append(CanonicalVariant(last.chromosome, last.position + 1_000, "A", "G"))
-    write_variant_axis(got, variants, {r.alid: r.rsid for r in records if r.rsid},
-                       [r.source_alid for r in records] + [None])
-    shutil.rmtree(got / "data.zarr" / "ragged" / "by_variant")
-    build_variant_index(got, n_axis=len(variants))
+    _rewrite_axis(got, lambda variants: [*variants, _moved_on(variants[-1], 1_000)])
     plan = plan_splice(splice_seed, drop=DROPPED)
-    with pytest.raises(SpliceProofError, match="axis"):
+    with pytest.raises(SpliceProofError, match="shared axis") as refused:
         prove_answers(plan, got, _identity(got))
+    n = plan.shared_map.n_after
+    assert refused.value.differences == [refused.value.differences[0]]
+    assert f"row {n}" in refused.value.differences[0], refused.value.differences
+
+
+def test_the_answer_proof_refuses_a_same_length_alid_substitution(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
+) -> None:
+    """One ALID changed, the length kept: refused there, naming the row, with nothing
+    projected after it."""
+    got = copied(spliced["path"], tmp_path)
+    _rewrite_axis(got, lambda variants: [*variants[:-1], _moved_on(variants[-1], 1_000)])
+    plan = plan_splice(splice_seed, drop=DROPPED)
+    with pytest.raises(SpliceProofError) as refused:
+        prove_answers(plan, got, _identity(got))
+    (difference,) = refused.value.differences
+    assert difference.startswith(f"shared axis: row {plan.shared_map.n_after - 1}"), difference
+
+
+def test_an_axis_mismatch_opens_the_spliced_release_for_no_query(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The axis check gates the whole proof: on a mismatch neither the dropped-id probe
+    nor the projector runs (recording stubs), in `prove_splice` as `--prove-only` runs it."""
+    from opengwasdb.store import query_digests
+
+    called: list[str] = []
+    for name in ("refused_analysis_ids", "present_alids", "projected_arrays"):
+        monkeypatch.setattr(
+            query_digests, name, lambda *_a, _name=name, **_k: called.append(_name)
+        )
+    got = copied(spliced["path"], tmp_path)
+    _rewrite_axis(got, lambda variants: [*variants[:-1], _moved_on(variants[-1], 1_000)])
+    plan = plan_splice(splice_seed, drop=DROPPED)
+    with pytest.raises(SpliceProofError, match="shared axis"):
+        prove_splice(plan, got, _identity(got))
+    assert called == []
+
+
+def test_a_missing_alid_on_both_sides_is_a_difference() -> None:
+    """Two rows that name no ALID do not agree: a missing ALID, on either side, differs
+    (`ogquery.hybrid.misnamed_panel_rows`'s rule)."""
+    from opengwasdb.layouts.hybrid.splice import _first_misnamed
+
+    kept = np.array([0, 2, 3])
+    assert _first_misnamed(kept, ["a", "c", "d"], ["a", "c", "d"]) is None
+    assert _first_misnamed(kept, ["a", None, "d"], ["a", None, "d"]) == 1
+    assert _first_misnamed(kept, ["a", "c", None], ["a", "c", "d"]) == 2
+    assert _first_misnamed(kept, ["a", "x", "d"], ["a", "c", "d"]) == 1
 
 
 def test_the_pruned_probes_span_every_pruned_alid() -> None:
@@ -847,3 +908,16 @@ def test_prove_only_refuses_a_reason(splice_seed: Path, spliced: dict[str, Any])
         app, _command(splice_seed, spliced["path"], "--prove-only", "--reason", "rerun"))
     assert result.exit_code != 0
     assert "--reason" in result.output and "rerun" in result.output
+
+
+def test_prove_only_refuses_a_source_record(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
+) -> None:
+    """A proof uses no attestation and records none, so `--source-record` is refused with
+    `--prove-only`; an ordinary drop still accepts it unused (ADR 0109 §12)."""
+    record = tmp_path / "source-record.json"
+    record.write_text(json.dumps({"attested_by": "test"}))
+    result = CliRunner().invoke(app, _command(
+        splice_seed, spliced["path"], "--prove-only", "--source-record", str(record)))
+    assert result.exit_code != 0
+    assert "--source-record" in result.output and "prove-only" in result.output

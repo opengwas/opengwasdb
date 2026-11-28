@@ -2316,7 +2316,7 @@ def splice_release_command(
         "ld_stores": _ld_store_mapping(ld_store) or None,
         "indexed_subsets": _splice_subsets(indexed_subset),
     }
-    _refuse_splice_modes(plan, prove_only, reason)
+    _refuse_splice_modes(plan, prove_only, reason, source_record)
     try:
         report = _splice_report(source, destination, inputs, reason, plan, prove_only, n_workers)
     except SpliceError as exc:
@@ -2327,16 +2327,24 @@ def splice_release_command(
     typer.echo(json.dumps(report, sort_keys=True))
 
 
-def _refuse_splice_modes(plan: bool, prove_only: bool, reason: str | None) -> None:
+def _refuse_splice_modes(
+    plan: bool, prove_only: bool, reason: str | None, source_record: Path | None
+) -> None:
     """Refuse an option the run would drop. Every other option takes part in --prove-only:
-    the request and its pins are what the release is proven against, and --n-workers is
-    validate's."""
+    the --drop request and its pins are what the release is proven against, and
+    --n-workers is validate's. An ordinary drop accepts --source-record unused (ADR 0109
+    §12); a proof records nothing it could carry it in."""
     if plan and prove_only:
         raise typer.BadParameter("--plan and --prove-only are two different runs; give one")
     if prove_only and reason is not None:
         raise typer.BadParameter(
             f"--reason {reason!r}: --prove-only writes nothing, so it records no reason; a "
             "reason is the splice's, in its lineage entry"
+        )
+    if prove_only and source_record is not None:
+        raise typer.BadParameter(
+            f"--source-record {source_record}: --prove-only uses no attestation and records "
+            "none, so it would be dropped"
         )
 
 

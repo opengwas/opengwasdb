@@ -1201,9 +1201,11 @@ def _rebuild_subsets(staged: Path, subsets: Mapping[str, SubsetInput], assembly:
 
 
 def prove_splice(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> dict[str, Any]:
-    """The splice proof (§8b): the cell proof, the dropped-id and pruned-ALID probes, and
-    the answer proof; raises `SpliceProofError` naming every difference of them all.
-    `identity` is the spliced release's, as splice minted it. Returns the counts."""
+    """The splice proof (§8b): the spliced axis held to SOURCE's first (`_require_axis`),
+    then the cell proof, the dropped-id and pruned-ALID probes, and the answer proof;
+    raises `SpliceProofError` naming every difference of them all. `identity` is the
+    spliced release's, as splice minted it. Returns the counts."""
+    _require_axis(plan, staged, identity)
     found: list[str] = []
     cells = _prove_dense(plan, staged, found)
     found.extend(_prove_overflow(plan, staged, spliced_spaces(identity)))
@@ -1289,20 +1291,19 @@ def _pruned_spread(plan: Any) -> list[str]:
 def _answer_proof(
     plan: SplicePlan, staged: Path, identity: ReleaseIdentity
 ) -> tuple[dict[str, Any], list[str]]:
-    """The answer proof (§8b, part 2): the spliced axis held to SOURCE's under
-    `shared_map` (`_axis_differences`), then SOURCE and the spliced release asked SOURCE's
-    question set, each answer projected before any limit (`ogquery.digests.projected_arrays`)
-    and compared as decoded arrays (`array_differences`). Exactly, `eaf` included: a drop
-    re-derives no encoding plan, so every kept code is carried byte for byte (ADR 0109 §13).
-    The Clump counts are left to validation. Its counts, and every difference."""
+    """The answer proof (§8b, part 2), on an axis `_require_axis` has held to SOURCE's:
+    SOURCE and the spliced release asked SOURCE's question set, each answer projected
+    before any limit (`ogquery.digests.projected_arrays`) and compared as decoded arrays
+    (`array_differences`). Exactly, `eaf` included: a drop re-derives no encoding plan, so
+    every kept code is carried byte for byte (ADR 0109 §13). The Clump counts are left to
+    validation. Its counts, and every difference."""
     from opengwasdb.query import query_store
     from opengwasdb.store.query_digests import array_differences, projected_arrays
 
-    differences = _axis_differences(plan, staged, identity)
     reference = answer_reference(plan, identity)
     want = projected_arrays(plan.source, reference, query=query_store)
     got = projected_arrays(staged, reference, query=query_store)
-    differences += array_differences(want, got)
+    differences = array_differences(want, got)
     asked = sum(len(answers) for section, answers in want.items() if section != "names")
     return {
         "questions": asked,
@@ -1315,35 +1316,73 @@ def _answer_proof(
 _AXIS_BATCH = 1_000_000
 
 
-def _axis_differences(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> list[str]:
-    """The spliced shared axis against SOURCE's under `shared_map`: its length, and the ALID
-    of every row, which must be SOURCE's at the row's preimage. The projection keeps only
-    SOURCE's keys, so an ALID only the spliced axis holds, with no association, would
-    otherwise answer no question and pass unseen (ADR 0109 §2)."""
+def _require_axis(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> None:
+    """Refuse, before anything opens the spliced release for a query, a shared axis that
+    is not SOURCE's under `shared_map`, naming the first row that differs. The projection
+    keeps only SOURCE's keys, so an ALID only the spliced axis holds, with no association,
+    would otherwise answer no question and pass unseen; and a release whose axis and
+    arrays disagree would be refused on open, masking which row (ADR 0109 §2, §13)."""
+    found = _axis_difference(plan, staged, identity)
+    if found is not None:
+        raise SpliceProofError(
+            f"the spliced release's shared axis is not SOURCE's under shared_map: {found}",
+            [found],
+        )
+
+
+def _axis_difference(
+    plan: SplicePlan, staged: Path, identity: ReleaseIdentity
+) -> str | None:
+    """The first row where the spliced axis's ALID is not SOURCE's at the row's preimage
+    under `shared_map`, or where either holds none; None where every row agrees. The
+    length is the ALIDs the spliced sidecar holds, read in `_AXIS_BATCH` rows at a time,
+    each side in its own space."""
     with (
         closing(open_store(plan.source).variant_axis(aliases=False)) as source,
         closing(open_store(staged).variant_axis(aliases=False)) as spliced,
     ):
-        n = int(spliced.n_variants)
-        if n != plan.shared_map.n_after:
-            return [f"shared axis: {n} rows, SOURCE's under shared_map "
-                    f"{plan.shared_map.n_after}"]
+        n_held, n_wanted = _sidecar_rows(spliced.alid_index, staged), plan.shared_map.n_after
         kept = plan.shared_map.kept
         spaces = (plan.source_spaces.variant, spliced_spaces(identity).variant)
-        for lo in range(0, n, _AXIS_BATCH):
-            hi = min(lo + _AXIS_BATCH, n)
+        for lo in range(0, min(n_held, n_wanted), _AXIS_BATCH):
+            hi = min(lo + _AXIS_BATCH, n_held, n_wanted)
             want = source.alid_index.alids(kept[lo:hi], expect_space=spaces[0])
             got = spliced.alid_index.alids(np.arange(lo, hi), expect_space=spaces[1])
-            moved = np.flatnonzero(np.asarray(want) != np.asarray(got))
-            if moved.size:
-                row = lo + int(moved[0])
-                return [f"shared axis: row {row} is {got[moved[0]]!r}, SOURCE's "
-                        f"{want[moved[0]]!r} under shared_map"]
-    return []
+            row = _first_misnamed(kept[lo:hi], list(got), list(want))
+            if row is not None:
+                return (f"shared axis: row {lo + row} is {got[row]!r}, SOURCE's "
+                        f"{want[row]!r} under shared_map")
+    if n_held != n_wanted:
+        return (f"shared axis: row {min(n_held, n_wanted)} is where they part: the spliced "
+                f"sidecar holds {n_held} ALIDs, SOURCE's under shared_map {n_wanted}")
+    return None
+
+
+def _sidecar_rows(index: Any, release: Path) -> int:
+    """The ALIDs the release's 0.3.0 ALID sidecar holds; any other index is refused."""
+    from opengwasdb.store_reader.alid_sidecar import AlidSidecar
+
+    if not isinstance(index, AlidSidecar):
+        raise SpliceError(f"{release}: its shared axis has no ALID sidecar to hold to SOURCE's")
+    return int(index.n_rows)
+
+
+def _first_misnamed(
+    targets: np.ndarray, got: list[str | None], want: list[str | None]
+) -> int | None:
+    """The first position whose ALID `got` is not `want`'s, at SOURCE row `targets[i]`;
+    a missing ALID on either side differs (`ogquery.hybrid.misnamed_panel_rows`)."""
+    from opengwasdb.store_reader.hybrid import misnamed_panel_rows
+
+    pairs = zip(np.asarray(targets).tolist(), want, strict=True)
+    first = next(misnamed_panel_rows(np.asarray(targets), got, pairs), None)
+    return None if first is None else int(first[0])
 
 
 def prove_answers(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> dict[str, Any]:
-    """The answer proof alone (`_answer_proof`), refusing any difference."""
+    """The answer proof alone (`_answer_proof`), on an axis held to SOURCE's first
+    (`_require_axis`), refusing any difference."""
+    _require_axis(plan, staged, identity)
     answers, differences = _answer_proof(plan, staged, identity)
     _refuse_differences(differences)
     return answers
