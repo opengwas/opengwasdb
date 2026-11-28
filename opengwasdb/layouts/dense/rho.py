@@ -316,6 +316,21 @@ def _estimate_all_pairs(
 # ── Storage (PRD "Storage") ───────────────────────────────────────────────────
 
 
+def packed_pairs(n_analyses: int) -> tuple[np.ndarray, np.ndarray]:
+    """The pairs of the packed strict lower triangle, in stored order: pair `k` is
+    `(rows[k], cols[k])`, `rows[k] > cols[k]`, row-major (`np.tril_indices(n, k=-1)`)."""
+    rows, cols = np.tril_indices(n_analyses, k=-1)
+    return rows.astype(np.int64), cols.astype(np.int64)
+
+
+def packed_pair_index(i: np.ndarray, j: np.ndarray) -> np.ndarray:
+    """Where pair `(i, j)`, `i > j`, sits in the packed triangle (`packed_pairs`):
+    `i(i-1)/2 + j`. Splice carries the kept pairs by it (#521)."""
+    i, j = np.asarray(i, dtype=np.int64), np.asarray(j, dtype=np.int64)
+    position: np.ndarray = i * (i - 1) // 2 + j
+    return position
+
+
 def write_rho_group(
     store_path: str | Path,
     rho_packed: np.ndarray,
@@ -452,7 +467,7 @@ def build_dense_rho(
     z_nulls_zeroed, mask = _null_matrices(z, z_thresh)
     A, B, C, n = _pairwise_sufficient_statistics(z_nulls_zeroed, mask)
 
-    rows, cols = np.tril_indices(n_analyses, k=-1)
+    rows, cols = packed_pairs(n_analyses)
     A_flat, B_flat, C_flat, n_flat = A[rows, cols], B[rows, cols], C[rows, cols], n[rows, cols]
 
     rho_flat = _estimate_all_pairs(A_flat, B_flat, C_flat, n_flat, z_thresh, min_nulls, n_workers)

@@ -51,12 +51,12 @@ import os
 import subprocess
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import numpy as np
 
@@ -1165,22 +1165,29 @@ def require_valid_staged_release(
     error: type[Exception] = ConversionError,
     what: str = "converted",
     n_workers: int = 1,
-) -> None:
-    """Publish only a staged copy that validates with no errors (issue #164).
+    ld_stores: Mapping[str, str] | None = None,
+    stream: TextIO | None = None,
+) -> dict[str, Any]:
+    """Publish only a staged copy that validates with no errors (issue #164), and return
+    the verdict as `validate --format json` prints it (`ValidationResult.verdict`).
 
-    Shared with the rewrite to 0.3.0 (`opengwasdb.store.rewrite`), which raises its
-    own `error` and names itself as `what`. `n_workers` is `validate --n-workers`: the
-    report is the same at any size.
+    Shared with the rewrite to 0.3.0 (`opengwasdb.store.rewrite`) and splice
+    (`layouts.hybrid.splice`), which raise their own `error` and name themselves as
+    `what`. `n_workers` is `validate --n-workers`: the report is the same at any size.
+    `ld_stores` is `validate --ld-store`, for a release whose Clumps are judged against
+    them; splice reports the verdict, so the registry runs no second `validate` (ADR 0109
+    §12). Each error is printed to `stream`, stdout when None.
     """
-    result = validate_store(staged_path, n_workers=n_workers)
+    result = validate_store(staged_path, n_workers=n_workers, ld_stores=ld_stores)
     if not result.ok:
         for message in result.errors:
-            print(f"  ERROR {message}")
+            print(f"  ERROR {message}", file=stream, flush=True)
         raise error(
             f"the {what} release has {len(result.errors)} validation error(s); a release "
             "that does not validate is never published. The staging directory was removed, "
             f"the source is unchanged, and nothing was published to {destination}."
         )
+    return result.verdict()
 
 
 def refuse_destination(

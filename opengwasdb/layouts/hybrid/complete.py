@@ -1058,9 +1058,24 @@ def _remapped_overflow_baseline(
     src_baseline = eaf_baseline(sequence_arrays(source_path))
     if src_baseline is None:
         return None
-    out = np.full(int(n_shared), np.nan, dtype=np.float32)
+    old_to_new = np.full(len(src_baseline), -1, dtype=np.int64)
     for src_index, record in vi_to_record.items():
         new_index = new_shared_index.get(record.alid)
         if new_index is not None and 0 <= int(src_index) < len(src_baseline):
-            out[new_index] = src_baseline[int(src_index)]
+            old_to_new[int(src_index)] = new_index
+    return scatter_onto_axis(
+        np.asarray(src_baseline, dtype=np.float32), old_to_new, int(n_shared)
+    )
+
+
+def scatter_onto_axis(
+    values: np.ndarray, old_to_new: np.ndarray, n_after: int, fill: Any = np.nan
+) -> np.ndarray:
+    """A per-variant array moved onto a new axis: `values[i]` lands at `old_to_new[i]`,
+    an old row with no image (-1) leaves, and a new row no old one maps to holds `fill`.
+    Completion moves the Overflow's `eaf_baseline` onto the completed axis by it, and
+    splice moves every per-variant Overflow array onto the spliced one (#521)."""
+    out = np.full(int(n_after), fill, dtype=values.dtype)
+    kept = old_to_new >= 0
+    out[old_to_new[kept]] = values[kept]
     return out

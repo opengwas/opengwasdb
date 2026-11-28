@@ -557,6 +557,25 @@ def _analysis_tiles(
     return [(start, min(start + tile, n_analyses)) for start in range(0, n_analyses, tile)]
 
 
+def flat_row(key: np.ndarray, width: int) -> np.ndarray:
+    """The row of each flat key of a side table over a grid `width` columns wide: a
+    primary table's key is ``variant * n_analyses + analysis`` (spec §6a), a subset's
+    ``analysis * n_subset + slot``. The subset remap and splice's re-key read keys by
+    `flat_row`, `flat_column` and `flat_key` (#521)."""
+    return key // width
+
+
+def flat_column(key: np.ndarray, width: int) -> np.ndarray:
+    """The column of each flat key (`flat_row`)."""
+    return key % width
+
+
+def flat_key(row: np.ndarray, column: np.ndarray, width: int) -> np.ndarray:
+    """The flat key of cell `(row, column)` in a grid `width` columns wide (`flat_row`)."""
+    key: np.ndarray = row * width + column
+    return key
+
+
 def _remap_side_table(
     source_index: np.ndarray,
     source_value: np.ndarray,
@@ -576,7 +595,7 @@ def _remap_side_table(
     n_subset = len(subset)
     slots = _subset_slots(index, subset, n_analyses)
     hit = _subset_side_table_hits(index, slots, subset, n_analyses)
-    new_index = (index % n_analyses)[hit] * n_subset + slots[hit]
+    new_index = flat_key(flat_column(index, n_analyses)[hit], slots[hit], n_subset)
     new_value = value[hit]
     order = np.argsort(new_index, kind="stable")
     return new_index[order], new_value[order]
@@ -586,7 +605,7 @@ def _subset_slots(
     index: np.ndarray, subset: np.ndarray, n_analyses: int
 ) -> np.ndarray:
     """Where each primary cell's variant sits in the subset's Variant Index."""
-    slots: np.ndarray = np.searchsorted(subset, index // n_analyses)
+    slots: np.ndarray = np.searchsorted(subset, flat_row(index, n_analyses))
     return slots
 
 
@@ -602,7 +621,7 @@ def _subset_side_table_hits(
     in_bounds = slots < len(subset)
     slot = np.full(len(index), 0, dtype=np.int64)
     slot[in_bounds] = slots[in_bounds]
-    hit: np.ndarray = subset[slot] == index // n_analyses
+    hit: np.ndarray = subset[slot] == flat_row(index, n_analyses)
     hit[~in_bounds] = False
     return hit
 
