@@ -1896,3 +1896,7 @@ is timed apart from reading its table: the SNV gather from the memory map, and
         --work /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479 \
         --store OGS-00013=/data/opengwasdb/stores/OGS-00013/store.opengwasdb ... \
         --workers 7
+
+The run of 28 Nov 2026 at `b82d4595` (20 Stores; 6 min 3 s, 11.1 GiB peak, 7 workers)
+is [`opengwasdb_517_ref_alt.json`](../docs/benchmark-output/opengwasdb_517_ref_alt.json),
+and ADR 0108's "What REF:ALT changes" reads it.
