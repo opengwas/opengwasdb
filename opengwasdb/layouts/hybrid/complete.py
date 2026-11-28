@@ -654,7 +654,10 @@ def _write_shared_tables_and_overflow(
     dense_to_shared = np.array([axis.index[a] for a in axis.dense_alids], dtype=np.int32)
     np.save(dense_to_shared_path(staged.path), dense_to_shared)
 
-    csr = RaggedCSRWriter(axis.n_shared)
+    # Every Overflow cell is an observation decoded from the source, so it keeps the
+    # value it decodes to (#390): re-coded against the shared model, it is an exact
+    # exception where no code reaches it.
+    csr = RaggedCSRWriter(axis.n_shared, carried=True)
     # The Ragged Overflow's per-variant baselines travel with its values
     # across the shared-axis remap (ADR 0037 §2): recomputing them from the
     # decoded frequencies would re-quantise every cell against a moved baseline.

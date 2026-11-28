@@ -179,10 +179,21 @@ class RaggedCSRWriter:
     batches, and again in the CSR flush.
     """
 
-    def __init__(self, n_variants: int, completion: ReferenceCompletion | None = None) -> None:
+    def __init__(
+        self,
+        n_variants: int,
+        completion: ReferenceCompletion | None = None,
+        *,
+        carried: bool = False,
+    ) -> None:
         self._n_variants = int(n_variants)
         #: A Reference Completion's sequence, or `None` for a build's.
         self._completion = completion
+        #: Whether every cell not flagged imputed was decoded from a source Store, so
+        #: must decode to exactly its value (#301, #390): a Reference Completion's, and
+        #: a Hybrid completion's Overflow rebuild (``carried``), which is no completion
+        #: of its own but re-encodes only observed cells.
+        self._carried = completion is not None or carried
         self._variant_indices: list[np.ndarray] = []
         self._zscores: list[np.ndarray] = []
         self._ses: list[np.ndarray] = []
@@ -1108,7 +1119,7 @@ class RaggedCSRWriter:
     def _carries_observed(self) -> bool:
         """A completion's observed cells keep the value their source decodes to, as an
         exact exception where no code reaches it (#301, #390)."""
-        return self._completion is not None
+        return self._carried
 
     def _gather_imputed(self, offsets: np.ndarray, lo: int, hi: int) -> np.ndarray:
         """The imputed flags for flat cells `[lo, hi)`; 0 for an Analysis given none."""

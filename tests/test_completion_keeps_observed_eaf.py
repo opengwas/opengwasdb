@@ -46,6 +46,7 @@ from opengwasdb.store_reader.encoding.plan import (
     ZEncoding,
 )
 from opengwasdb.store_reader.encoding.planes import DenseEafPlane, DenseSePlane
+from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.variants.axis import VariantAxis
 
 _RESIDUAL = StoreEncoding(
@@ -256,6 +257,34 @@ def test_hybrid_crossover_fold_keeps_the_observed_se(tmp_path: Path) -> None:
         if a != b
     ]
     assert not moved, f"the crossover fold moved an observed value: {moved}"
+
+
+def test_hybrid_overflow_rebuild_keeps_an_observed_se_exception(tmp_path: Path) -> None:
+    """The rebuilt Overflow re-codes its observed cells against the shared model; an
+    exact SE exception half a step off it must come back as the source held it (#390).
+
+    SE only, as above: no Hybrid fixture has a residual EAF plane."""
+    src, crossover, _se, _eaf = _residual_hybrid_crossover_source(tmp_path)
+    alid, eaf = "1:310000:A:G", np.float32(0.10 + 10 * 0.80 / 199)  # off-panel row 10
+    assert alid != crossover, "fixture: an Overflow cell that stays in the Overflow"
+
+    def overflow_se(store: Path) -> np.float32:
+        with closing(VariantAxis(store)) as axis:
+            index = next(r.variant_index for r in axis.all() if r.alid == alid)
+        with query_store(store) as q:
+            r = q.analysis("trait_a", observed_only=True)
+        return np.float32(r["se"][list(r["variant_index"]).index(index)])
+
+    pinned = _pin_crossover_se(src, alid, float(eaf))
+    assert overflow_se(src) == pinned, "fixture: the source decodes to the pinned SE"
+    ld = _residual_ld_panel_with_crossover(tmp_path, crossover, _eaf)
+    dst = tmp_path / "dst.opengwasdb"
+    complete_hybrid_store(src, dst, PanelSource(ld), CompletionOptions(min_cor=0.0, thresh=0.9))
+    assert _index_of(dst, alid) not in np.load(dense_to_shared_path(dst)), (
+        "fixture: the pinned cell is still an Overflow cell after completion"
+    )
+    got = overflow_se(dst)
+    assert got == pinned, f"the Overflow rebuild moved an observed SE: {got!r} != {pinned!r}"
 
 
 def test_hybrid_se_exceptions_record_counts_the_final_dense_plane(tmp_path: Path) -> None:
