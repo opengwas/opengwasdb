@@ -1829,7 +1829,9 @@ and ADR 0108 reads it. Its `argv` names every source.
 runs at `739f8759`, the commit the artifact records, and at a later commit stops,
 naming that commit. The script now reads through the owners (contig labels by
 `is_primary_contig`/`normalise_chromosome`, the trim by `trim_alleles`, panel
-tables by `indel_reference_rows`).
+tables by `indel_reference_rows`). Re-run so at `3e9c5c06` with every source but
+`--lift-source` (18 min 46 s, 6.5 GiB peak): all 34 other sources and their 55 joins
+are identical to the published run's.
 
 ## Indel normal form: `normalise_indel` against bcftools (#479)
 
@@ -1853,7 +1855,9 @@ The run of 28 Nov 2026 at `5cbeea54` (OGS-00011 and OGS-00004: 9,845,392
 REF-matching indels, 8,844 of which bcftools respells) is
 [`opengwasdb_479_left_align_verification.json`](../docs/benchmark-output/opengwasdb_479_left_align_verification.json):
 all 8,844 respelt rows and 1,156 sampled unchanged ones agree, the 10 REF
-mismatches are refused, and the two digests agree.
+mismatches are refused, and the two digests agree. Re-run at `3e9c5c06`, after
+`normalise_indel` and `FastaSequence` were split into two modules and the script
+labelled contigs through the owners (4 min 55 s): every count identical.
 
 ## Indel spelling: alphabetical alleles with an I/D flag (#479)
 
@@ -1881,7 +1885,9 @@ At most 7 workers.
 The run of 28 Nov 2026 at `dd68171a` (20 Stores, five panel tables; 22 min 39 s
 under host load, 3.5 GiB peak, counts identical to the first run's) is
 [`opengwasdb_479_indel_flag_scheme.json`](../docs/benchmark-output/opengwasdb_479_indel_flag_scheme.json),
-and ADR 0108's "Alternative considered" section reads it.
+and ADR 0108's "Alternative considered" section reads it. Re-run at `3e9c5c06`,
+reading panel tables through `indel_reference_rows` (5 min 38 s): every count and
+join identical.
 
 ## Every ALID REF:ALT, signed for ALT: what would change (#517)
 
@@ -1906,4 +1912,6 @@ is timed apart from reading its table: the SNV gather from the memory map, and
 
 The run of 28 Nov 2026 at `b82d4595` (20 Stores; 6 min 3 s, 11.1 GiB peak, 7 workers)
 is [`opengwasdb_517_ref_alt.json`](../docs/benchmark-output/opengwasdb_517_ref_alt.json),
-and ADR 0108's "What REF:ALT changes" reads it.
+and ADR 0108's "What REF:ALT changes" reads it. Re-run at `3e9c5c06`, trimming by
+`trim_alleles` and judging strand flips by `span_lift.reverse_complement` (6 min 17 s):
+every count identical; only the timings, taken under host load, differ.
