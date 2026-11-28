@@ -59,6 +59,7 @@ from opengwasdb.ld.format.provenance import VALIDATION_RULES
 from opengwasdb.ld.store import layout
 from opengwasdb.store_reader.identity import VariantNormalisationError
 from opengwasdb.variants.normalise import chromosome_rank
+from opengwasdb.variants.ploidy import MALE_X_CODING, X_PARS
 from opengwasdb.variants.sorted_spelling import sorted_alid_locus, sorted_identity
 
 #: Elements of a Near Band a rule reads at once: 8 Mi codes are 16 MiB.
@@ -809,6 +810,91 @@ def _t_far_records(store: _Store) -> _Problems:
 def _provenance_threshold(store: _Store) -> _Problems:
     yield from _k_records(store)
     yield from _t_far_records(store)
+
+
+#: What a ploidy record holds (ld-store §7, ADR 0109), each key with its check.
+_PLOIDY_KEYS: Final[dict[str, Callable[[object], bool]]] = {
+    "chromosomes": lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v),
+    "sex_source": lambda v: isinstance(v, str),
+    "males": lambda v: _is_int(v) or v is None,
+    "females": lambda v: _is_int(v) or v is None,
+    "male_x_coding": lambda v: isinstance(v, str),
+    "x_pars_grch38": lambda v: isinstance(v, list),
+    "mac_min_haploid": _is_int,
+}
+
+
+@_rule("provenance.ploidy")
+def _provenance_ploidy(store: _Store) -> _Problems:
+    """`variant_filters` says what the store holds: `autosomes_only` true and no `ploidy` for
+    the autosomes alone; `autosomes_only` false and a `ploidy` record naming exactly the X, Y and
+    MT it holds, with the 0/2 male X coding, GRCh38's PARs, and no female when it holds Y
+    (ld-store §7, ADR 0109). A store of X built by diploid arithmetic would pass every other
+    rule, its frequencies and MACs silently wrong; this is the rule that names it."""
+    filters = store.value("variant_filters")
+    if not isinstance(filters, dict):
+        raise _Unchecked("variant_filters", "provenance variant_filters is not an object")
+    held = [name for name, _, _ in store.chromosomes() if name in ("X", "Y", "MT")]
+    ploidy = filters.get("ploidy", _MISSING)
+    if not held:
+        yield from _autosome_problems(filters.get("autosomes_only"), ploidy)
+        return
+    if filters.get("autosomes_only") is not False:
+        yield (
+            "variant_filters.autosomes_only",
+            (f"the store holds {', '.join(held)}, so autosomes_only is false (ld-store §7)"),
+        )
+    if not isinstance(ploidy, dict):
+        yield (
+            "variant_filters.ploidy",
+            (
+                f"the store holds {', '.join(held)} and records how it counted their copies in no "
+                "ploidy object (ld-store §7, ADR 0109)"
+            ),
+        )
+        return
+    yield from _ploidy_types(ploidy, _lookup(store.provenance, "source.kind"))
+    yield from _ploidy_values(ploidy, held)
+
+
+def _autosome_problems(autosomes_only: object, ploidy: object) -> _Problems:
+    if autosomes_only is not True:
+        yield (
+            "variant_filters.autosomes_only",
+            ("the store holds the autosomes only, so autosomes_only is true (ld-store §7)"),
+        )
+    if ploidy is not _MISSING:
+        yield (
+            "variant_filters.ploidy",
+            ("the store holds the autosomes only, so it records no ploidy (ld-store §7)"),
+        )
+
+
+def _ploidy_types(ploidy: dict[str, Any], source: object) -> _Problems:
+    """Every key typed; a build from genotypes counts its sexes, an import may not know them."""
+    for key, check in _PLOIDY_KEYS.items():
+        if key not in ploidy or not check(ploidy[key]):
+            yield f"variant_filters.ploidy.{key}", f"{ploidy.get(key)!r} is missing or mistyped"
+        elif key in ("males", "females") and source != "ld_matrix" and ploidy[key] is None:
+            yield (
+                f"variant_filters.ploidy.{key}",
+                ("null: a build from genotypes counts its kept samples' sexes (ld-store §7)"),
+            )
+
+
+def _ploidy_values(ploidy: dict[str, Any], held: list[str]) -> _Problems:
+    """The values the store and the rulings fix: its chromosomes, the coding, the PARs, and no
+    female in a store of Y."""
+    expected: dict[str, tuple[object, str]] = {
+        "chromosomes": (held, f"the store holds {held}"),
+        "male_x_coding": (MALE_X_CODING, f"a male's one X copy is coded {MALE_X_CODING} (D1)"),
+        "x_pars_grch38": ([list(par) for par in X_PARS], "not GRCh38's PARs"),
+    }
+    if "Y" in held:
+        expected["females"] = (0, "a store holding Y is built from males only")
+    for key, (value, why) in expected.items():
+        if ploidy.get(key) != value:
+            yield f"variant_filters.ploidy.{key}", f"{ploidy.get(key)!r}: {why} (ADR 0109)"
 
 
 @_rule("provenance.partner_threshold")

@@ -2454,6 +2454,16 @@ If EAF is emitted for imputed associations, the LD Reference Panel MUST provide 
 
 The Store Release reference assembly MUST match the LD Reference Panel reference assembly.
 
+**X, Y and MT blocks** (ADR 0109). A panel MAY hold blocks under `ld_dir/{ancestry}/X/`, `Y/` and
+`MT/`. Each block MUST lie in one ploidy zone (`opengwasdb.variants.ploidy`): GRCh38's PAR1
+(X:10,001–2,781,479) and PAR2 (X:155,701,383–156,030,895) each in their own blocks, apart from
+non-PAR X. A completion MUST refuse, when it reads it, a block whose extent crosses a PAR boundary,
+naming the block: the SE model scales by 2·EAF·(1 − EAF), a factor that cancels within a block only
+when every variant in it carries one ploidy model. A PAR variant is on `X`, never under a PAR label.
+A block's `EAF` on X, Y or MT is the frequency over allele copies — a male's non-PAR X counts once,
+every Y and MT copy once — and its LD is computed with a male's one X copy coded 0/2. A Y block is
+estimated from males alone.
+
 A panel names its variants by an id whose two alleles are sorted, whatever the
 genome's reference: every panel on the IEU host writes its 13.1 M indels that
 way (issue #381). A panel indel is placed (§4) only by a reference the panel

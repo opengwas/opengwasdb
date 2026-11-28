@@ -121,6 +121,9 @@ def build_command(
     k: Annotated[int | None, typer.Option()] = None,
     k_min: Annotated[int | None, typer.Option()] = None,
     mac_min: Annotated[int | None, typer.Option()] = None,
+    mac_min_haploid: Annotated[
+        int | None, typer.Option(help="the MAC floor on Y and MT (ADR 0109); default 10")
+    ] = None,
     info_min: Annotated[str | None, typer.Option(help="a number, or none")] = None,
     threads: Annotated[int | None, typer.Option()] = None,
 ) -> int:
@@ -135,7 +138,7 @@ def build_command(
         genotype_source=genotype_source,
         r_scale=r_scale,
         t_partner=t_partner,
-        **_given(k=k, k_min=k_min, mac_min=mac_min),
+        **_given(k=k, k_min=k_min, mac_min=mac_min, mac_min_haploid=mac_min_haploid),
         **_info_min(info_min),
     )
     builder = build_genotypes if genotypes else build

@@ -6,10 +6,13 @@ One pass over every record of every fileset, in pgen order, block by block:
    anything else is judged, and they are counted over the whole input, so the refusal names
    their number, the first variant by ID and the panel (build-inputs §7). Once one is found the
    rest of the input is only counted.
-2. **Record rules.** Autosomes only (a record on X, Y, MT or any other label is refused, naming
-   it); REF and ALT of A, C, G, T only; a chromosome in one fileset, contiguously.
+2. **Record rules.** The autosomes, X, Y and MT (ADR 0109); any other label is refused, naming
+   it, and a PAR label (`XY`, `PAR1`, `PAR2`, plink's numeric `25`) with it, since a PAR variant
+   is kept on X; REF and ALT of A, C, G, T only; a chromosome in one fileset, contiguously.
 3. **Filters**, in order, each dropped record counted under the first it fails: FILTER `PASS` or
-   `.`; MAC ≥ `mac_min` on the kept samples; INFO > `info_min` when it is set; nonzero variance.
+   `.`; MAC ≥ `mac_min` (`mac_min_haploid` on Y and MT) counted over the kept samples' allele
+   copies (`opengwasdb.ld.build.alleles`: a male outside X's PARs carries one); INFO > `info_min`
+   when it is set; nonzero variance.
 4. **Per chromosome:** the engine's identity in the sorted spelling an LD Store keeps until #462
    (`opengwasdb.variants.sorted_spelling.sorted_identity`), one record per ALID by that
    spelling's reversed-indel rule, and the engine's variant order (ld-store §2).
@@ -30,7 +33,7 @@ import numpy as np
 import numpy.typing as npt
 from ogquery.ld.format import InputError
 
-from opengwasdb.ld.build import pc_check
+from opengwasdb.ld.build import alleles, pc_check
 from opengwasdb.ld.build.inputs import Fileset, Records, records
 from opengwasdb.ld.genotypes import Genotypes
 from opengwasdb.store_reader.identity import (
@@ -40,6 +43,7 @@ from opengwasdb.store_reader.identity import (
 )
 from opengwasdb.variants.axis import alid_sort_key
 from opengwasdb.variants.normalise import chromosome_rank
+from opengwasdb.variants.ploidy import PloidyError, Zone, zones
 from opengwasdb.variants.sorted_spelling import (
     SortedIdentity,
     resolve_sorted_reversed_indels,
@@ -52,6 +56,12 @@ REASONS: Final = ("filter", "mac", "info", "zero_variance", "duplicate_reversed_
 _ALLELE = re.compile(r"[ACGTacgt]+")
 _ALLELES = re.compile(r"[ACGTacgt]+(?:\t[ACGTacgt]+)*")
 _INFO_KEYS: Final = ("R2", "INFO")
+#: The chromosomes a build holds (ADR 0109): the autosomes, X, Y and MT.
+BUILT: Final = frozenset(AUTOSOMES) | {"X", "Y", "MT"}
+#: Labels that name a pseudoautosomal region apart from X: plink's `XY` (numeric `25`) and
+#: plink2's `--split-par` `PAR1`/`PAR2`. A PAR variant is kept on X (ADR 0109, D3).
+_PAR_LABELS: Final = frozenset({"XY", "PAR1", "PAR2", "25", "chrXY", "chr25"})
+_HAPLOID: Final = (int(Zone.Y_MALE), int(Zone.MT))
 
 
 @dataclass(frozen=True)
@@ -64,6 +74,11 @@ class Settings:
     #: Scan each chromosome for the PC Check's windows (k > 0), on this many threads.
     scan: bool
     threads: int = 1
+    #: The MAC floor on Y and MT, where every sample carries one copy (ADR 0109, D6).
+    mac_min_haploid: int = 10
+    #: The kept samples' sex, in the sample order (`alleles.Sexes`); None: unknown for every
+    #: sample, which only X outside the PARs and Y need.
+    sexes: alleles.Sexes | None = None
 
 
 @dataclass(frozen=True)
@@ -112,6 +127,8 @@ class _Pending:
     ids: list[str] = field(default_factory=list)
     alleles: list[tuple[str, int, str, str]] = field(default_factory=list)
     alt_sum: list[npt.NDArray[np.float64]] = field(default_factory=list)
+    #: Each kept record's allele total: the kept samples' copies (`alleles.counts`).
+    total: list[npt.NDArray[np.float64]] = field(default_factory=list)
     #: Which kept records are common (`pc_check.common`), all the PC Check keeps of their
     #: genotypes: they are re-read per window (ogld#25), when the build scans.
     common: list[npt.NDArray[np.bool_]] = field(default_factory=list)
@@ -132,6 +149,8 @@ class Pass:
     pending: _Pending | None = None
     #: The fileset being read, open: the PC Check re-reads its windows' genotypes from it.
     reader: Genotypes | None = None
+    #: The kept samples' sex, in the sample order (`alleles.Sexes`).
+    sexes: alleles.Sexes | None = None
 
     @property
     def panel(self) -> str:
@@ -142,7 +161,7 @@ def variant_set(filesets: list[Fileset], settings: Settings, samples: int) -> Pa
     """Judge every record of `filesets` and return the Variant Set, chromosome by chromosome
     in the engine's order, with the counts of what was dropped. Refuses a missing call, after
     counting them all."""
-    state = Pass(settings, samples)
+    state = Pass(settings, samples, sexes=settings.sexes or _unknown_sexes(samples))
     for index, fileset in enumerate(filesets):
         with Genotypes(fileset) as genotypes:
             state.reader = genotypes
@@ -198,16 +217,29 @@ def _refuse_missing_calls(state: Pass) -> None:
         )
 
 
+def _unknown_sexes(samples: int) -> alleles.Sexes:
+    unknown = np.zeros(samples, dtype=np.bool_)
+    return alleles.Sexes(tuple(f"sample {i}" for i in range(samples)), unknown, unknown)
+
+
 def _chromosome(label: str, record: str, panel: str) -> str:
-    """The engine's label of a record's chromosome, which must be an autosome (build-inputs §2)."""
+    """The engine's label of a record's chromosome: an autosome, X, Y or MT (build-inputs §2;
+    ADR 0109). A PAR label is refused before the label is normalised: plink's numeric `25` is XY,
+    which ADR 0052's alias table would otherwise read as MT."""
+    if label in _PAR_LABELS:
+        raise InputError(
+            f"panel {panel}: record {record} is on chromosome {label}, a pseudoautosomal label; "
+            "a PAR variant is kept on X with its X position (ADR 0109, D3): convert without "
+            "plink2's --split-par, and with chromosome names, not plink's numeric codes"
+        )
     try:
         name = normalise_chromosome(label)
     except VariantNormalisationError as refused:
         raise InputError(f"panel {panel}: record {record}: {refused}") from refused
-    if name not in AUTOSOMES:
+    if name not in BUILT:
         raise InputError(
-            f"panel {panel}: record {record} is on chromosome {label}; only autosomes are built "
-            "(build-inputs §2; a male's X and Y genotypes have no diploid dosage rule)"
+            f"panel {panel}: record {record} is on chromosome {label}; a build holds the "
+            "autosomes, X, Y and MT only (build-inputs §2)"
         )
     return name
 
@@ -235,6 +267,9 @@ def _enter(state: Pass, name: str) -> _Pending:
             "records must be one contiguous run of one fileset (build-inputs §2)"
         )
     _close_pending(state)
+    if name == "Y":
+        assert state.sexes is not None, "variant_set always sets the samples' sex"
+        alleles.require_males(state.sexes, state.panel)
     state.seen.add(name)
     state.pending = _Pending(name, -1)
     return state.pending
@@ -253,15 +288,23 @@ def _judge(
     genotypes are `run`, and keep those that pass in `pending`."""
     pending.fileset = index
     _check_alleles(block, start, stop, state.panel)
-    picked = np.flatnonzero(_filters(state, block, run, start, stop))
+    passed, alt, total = _filters(state, block, run, start, stop, pending.name)
+    picked = np.flatnonzero(passed)
     pending.rows.append(block.first + start + picked.astype(np.int64))
     for i in picked:
         at = start + int(i)
         pending.ids.append(block.ids[at])
         pending.alleles.append((pending.name, int(block.pos[at]), block.ref[at], block.alt[at]))
-    pending.alt_sum.append(run[picked].sum(axis=1))
-    if state.settings.scan:
+    pending.alt_sum.append(alt[picked])
+    pending.total.append(total[picked])
+    if _scans(state, pending.name):
         pending.common.append(pc_check.common(run[picked]))
+
+
+def _scans(state: Pass, name: str) -> bool:
+    """Whether the PC Check scans chromosome `name`: the autosomes only, since PCs stay
+    autosomal (ADR 0109, D5)."""
+    return state.settings.scan and name in AUTOSOMES
 
 
 def _check_alleles(block: Records, start: int, stop: int, panel: str) -> None:
@@ -277,15 +320,31 @@ def _check_alleles(block: Records, start: int, stop: int, panel: str) -> None:
             )
 
 
+def _zones(state: Pass, block: Records, start: int, stop: int, name: str) -> npt.NDArray[np.int8]:
+    """Each record's ploidy zone; a record outside X's PARs needs every kept sample's sex."""
+    try:
+        found = zones(name, block.pos[start:stop])
+    except PloidyError as refused:
+        raise InputError(f"panel {state.panel}: record {block.ids[start]}…: {refused}") from refused
+    if (found == Zone.X_HEMIZYGOUS).any():
+        assert state.sexes is not None, "variant_set always sets the samples' sex"
+        alleles.require_known(state.sexes, name, state.panel)
+    return found
+
+
 def _filters(
-    state: Pass, block: Records, g: npt.NDArray[np.float64], start: int, stop: int
-) -> npt.NDArray[np.bool_]:
-    """Which records pass filters 1–4, counting each dropped one under the first it fails."""
+    state: Pass, block: Records, g: npt.NDArray[np.float64], start: int, stop: int, name: str
+) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Which records pass filters 1–4, counting each dropped one under the first it fails; and
+    each record's ALT allele count and allele total (`alleles.counts`)."""
     s = state.settings
-    alt_sum = g.sum(axis=1)
+    assert state.sexes is not None, "variant_set always sets the samples' sex"
+    zone = _zones(state, block, start, stop, name)
+    alt, total = alleles.counts(zone, g, state.sexes, block.ids[start:stop], s.panel)
+    floor = np.where(np.isin(zone, _HAPLOID), s.mac_min_haploid, s.mac_min)
     tests: list[tuple[str, Callable[[], npt.NDArray[np.bool_]]]] = [
         ("filter", lambda: _filter_column(block, start, stop, s.panel)),
-        ("mac", lambda: np.minimum(alt_sum, 2 * state.samples - alt_sum) >= s.mac_min),
+        ("mac", lambda: np.minimum(alt, total - alt) >= floor),
         ("info", lambda: _info(block, start, stop, s)),
         ("zero_variance", lambda: _varies(g, keep)),
     ]
@@ -294,7 +353,7 @@ def _filters(
         passed = test()
         state.dropped[reason] += int((keep & ~passed).sum())
         keep &= passed
-    return keep
+    return keep, alt, total
 
 
 def _varies(g: npt.NDArray[np.float64], keep: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
@@ -360,9 +419,9 @@ def _close_pending(state: Pass) -> None:
     ]
     kept = _one_per_alid(pending, oriented, state)
     order = sorted(kept, key=lambda i: alid_sort_key(oriented[i].alid))
-    found = _chromosome_of(pending, oriented, order, state.samples)
+    found = _chromosome_of(pending, oriented, order)
     state.chromosomes.append(found)
-    if state.settings.scan:
+    if _scans(state, pending.name):
         _scan(state, pending, found, order)
 
 
@@ -388,10 +447,11 @@ def _scan(state: Pass, pending: _Pending, found: Chromosome, order: list[int]) -
 
 
 def _chromosome_of(
-    pending: _Pending, oriented: list[SortedIdentity], order: list[int], samples: int
+    pending: _Pending, oriented: list[SortedIdentity], order: list[int]
 ) -> Chromosome:
-    """The records `order` picks, in that order, as a chromosome's Variant Set."""
-    frequency = np.concatenate(pending.alt_sum)[order] / (2 * samples)
+    """The records `order` picks, in that order, as a chromosome's Variant Set; A1's frequency
+    is over the kept samples' allele copies (ADR 0109)."""
+    frequency = np.concatenate(pending.alt_sum)[order] / np.concatenate(pending.total)[order]
     is_alt = np.array([oriented[i].a1_is_alt for i in order], dtype=np.bool_)
     return Chromosome(
         pending.name,

@@ -155,6 +155,7 @@ VALIDATION_RULES: Final = (
     "provenance.encoding",
     "provenance.distances",
     "provenance.threshold",
+    "provenance.ploidy",
     "variants.chromosomes",
     "variants.order",
     "variants.identity",

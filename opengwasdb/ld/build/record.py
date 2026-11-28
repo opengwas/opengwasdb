@@ -15,7 +15,7 @@ import resource
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 import numpy as np
 import zarr
@@ -29,8 +29,10 @@ from ogquery.ld.format import (
     VariantFilters,
 )
 
+from opengwasdb.ld.build.alleles import Sexes
 from opengwasdb.ld.build.variant_set import PASSING_FILTERS
 from opengwasdb.ld.format import Sourced
+from opengwasdb.variants.ploidy import MALE_X_CODING, X_PARS
 from opengwasdb.version import __version__
 
 _STATUS: Final = Path("/proc/self/status")
@@ -96,6 +98,34 @@ def variant_filters(mac_min: int, info_min: float | None) -> VariantFilters:
         "mac_min": mac_min,
         "info_min": info_min,
         "autosomes_only": True,
+    }
+
+
+def with_ploidy(filters: VariantFilters, ploidy: dict[str, object] | None) -> VariantFilters:
+    """`filters` for a build holding X, Y or MT (`ploidy` from `ploidy_record`): not
+    `autosomes_only`, and how it counted their copies under `ploidy` (ld-store §7, ADR 0109).
+    Unchanged for an autosome build (`ploidy` None)."""
+    if ploidy is None:
+        return filters
+    return cast(VariantFilters, {**filters, "autosomes_only": False, "ploidy": ploidy})
+
+
+def ploidy_record(
+    chromosomes: list[str], sexes: Sexes, mac_min_haploid: int
+) -> dict[str, object] | None:
+    """`variant_filters.ploidy` for a build whose Variant Set holds X, Y or MT, else None: the
+    non-autosomes built, the sexes counted, the male X coding, the PARs and the haploid floor."""
+    others = [c for c in chromosomes if c in ("X", "Y", "MT")]
+    if not others:
+        return None
+    return {
+        "chromosomes": others,
+        "sex_source": "psam SEX (1 male, 2 female)",
+        "males": sexes.males,
+        "females": sexes.females,
+        "male_x_coding": MALE_X_CODING,
+        "x_pars_grch38": [list(par) for par in X_PARS],
+        "mac_min_haploid": mac_min_haploid,
     }
 
 
