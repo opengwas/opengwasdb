@@ -1735,6 +1735,31 @@ def complete_hybrid_command(
     )
 
 
+@app.command("ld-panel-digest")
+def ld_panel_digest_command(
+    ld_panel: Annotated[
+        Path, typer.Argument(help="Root of LD panel (ld_dir/{ancestry}/{chr}/...)")
+    ],
+    ancestry: LdPanelAncestry = "EUR",
+) -> None:
+    """Print the digest a completion against this panel records as
+    `provenance.completion.ld_panel_digest`, by the function completion records it with
+    (ADR 0109 §12.6). The registry attests it in a splice's `--source-record`; it is
+    never a build-time record. A panel with no chromosome directories is refused."""
+    from opengwasdb.completion.ld_panel import (
+        LdPanelNotFoundError,
+        PanelIdentity,
+        check_panel_has_chromosomes,
+    )
+
+    try:
+        check_panel_has_chromosomes(ld_panel, ancestry)
+    except LdPanelNotFoundError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(PanelIdentity.read(_panel_source(str(ld_panel), ancestry, None)).digest)
+
+
 @app.command("build-ragged-besd")
 def build_ragged_besd_command(
     besd_prefix: Path,
