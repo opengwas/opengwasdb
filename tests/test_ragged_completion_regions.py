@@ -154,7 +154,7 @@ class Rows:
 def completed_rows(store: Path, analysis: int, source: Path | None = None) -> Rows:
     rows = stored_rows(store, analysis)
     with closing(VariantAxis(store)) as axis:
-        records = axis.by_indices(rows.variant_index.tolist())
+        records = axis.by_indices(rows.variant_index.tolist(), expect_space=axis.index_space)
     alids = [records[int(v)].alid for v in rows.variant_index]
     flags = rows.flags if rows.flags is not None else np.zeros(len(alids), dtype=np.uint8)
     observed: frozenset[str] = frozenset()

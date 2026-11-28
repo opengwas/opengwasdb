@@ -16,6 +16,7 @@ from opengwasdb.store.arrays import (
 from opengwasdb.store_reader import stats as reader_stats
 from opengwasdb.store_reader.csr import RaggedCSRReader
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
+from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.top_hits import TOP_HIT_THRESHOLDS
 
 log = logging.getLogger(__name__)
@@ -158,6 +159,7 @@ def build_ragged_top_hit_indexes(
     encoding: StoreEncoding | None = None,
     n_workers: int = 1,
     slice_cells: int = DEFAULT_TOP_HIT_SCAN_CELLS,
+    identity: ReleaseIdentity | None = None,
 ) -> None:
     """Build ranked top-hit arrays for each configured p-value threshold.
 
@@ -167,7 +169,8 @@ def build_ragged_top_hit_indexes(
     Thresholding is on the **stored** z, decoded through the store's own codec:
     an index built from unrounded values would name hits the store itself
     contradicts (issue 046). ``encoding`` is supplied by a builder that has not
-    written its manifest yet; otherwise it is read from the release.
+    written its manifest yet; otherwise it is read from the release. So is ``identity``,
+    the release the builder will write: the reader's indices are scoped to it (ogquery#13).
 
     The CSR is scanned in slices of ``slice_cells``, never decoded whole
     (issue #233): each slice contributes only the cells clearing the loosest
@@ -184,7 +187,7 @@ def build_ragged_top_hit_indexes(
         n_workers,
         slice_cells,
     )
-    csr = RaggedCSRReader(store_path, encoding)
+    csr = RaggedCSRReader(store_path, encoding, identity=identity)
     with log_phase(log, "Ragged top-hit scan"):
         columns, n_analyses = _collect_ragged_candidates(csr, thresholds, slice_cells)
 

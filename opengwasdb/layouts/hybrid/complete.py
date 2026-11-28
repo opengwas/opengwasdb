@@ -323,7 +323,7 @@ def _read_overflow_columns(
     for window in reader.windows():
         assert window.pos is not None
         rows = slice(int(window.pos[0]), int(window.pos[-1]) + 1)
-        found = reader.read(window)
+        found = reader.read(window, expect_spaces=reader.spaces)
         variant_index[rows], z[rows], se[rows], eaf[rows] = (
             found.variant_index, found.z, found.se, found.eaf
         )
@@ -337,7 +337,9 @@ def _read_source_overflow(src: Path) -> _SourceOverflow:
 
     src_shared_axis = open_store(src).variant_axis(aliases=False)
     try:
-        vi_to_record = src_shared_axis.by_indices(np.unique(variant_index).tolist())
+        vi_to_record = src_shared_axis.by_indices(
+            np.unique(variant_index).tolist(), expect_space=src_shared_axis.index_space
+        )
         shared_all = src_shared_axis.all()
     finally:
         src_shared_axis.close()
@@ -578,7 +580,8 @@ def _crossover_cells(
     rows = np.asarray([dense.alid_to_row[alid] for alid in alids], dtype=np.int64)
     analyses = np.searchsorted(overflow.offsets[1:], selected, side="right")
     root = open_store(dense.dir).arrays(mode="r")
-    associations = DenseGridReader.open(root, dense.encoding).read(Cells.pairs(rows, analyses))
+    grid = DenseGridReader.open(root, dense.encoding)
+    associations = grid.read(Cells.pairs(rows, analyses), expect_spaces=grid.spaces)
     imputed = associations.status == Status.IMPUTED
     missing = associations.status == Status.MISSING
     cells: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
@@ -1058,9 +1061,24 @@ def _remapped_overflow_baseline(
     src_baseline = eaf_baseline(sequence_arrays(source_path))
     if src_baseline is None:
         return None
-    out = np.full(int(n_shared), np.nan, dtype=np.float32)
+    old_to_new = np.full(len(src_baseline), -1, dtype=np.int64)
     for src_index, record in vi_to_record.items():
         new_index = new_shared_index.get(record.alid)
         if new_index is not None and 0 <= int(src_index) < len(src_baseline):
-            out[new_index] = src_baseline[int(src_index)]
+            old_to_new[int(src_index)] = new_index
+    return scatter_onto_axis(
+        np.asarray(src_baseline, dtype=np.float32), old_to_new, int(n_shared)
+    )
+
+
+def scatter_onto_axis(
+    values: np.ndarray, old_to_new: np.ndarray, n_after: int, fill: Any = np.nan
+) -> np.ndarray:
+    """A per-variant array moved onto a new axis: `values[i]` lands at `old_to_new[i]`,
+    an old row with no image (-1) leaves, and a new row no old one maps to holds `fill`.
+    Completion moves the Overflow's `eaf_baseline` onto the completed axis by it, and
+    splice moves every per-variant Overflow array onto the spliced one (#521)."""
+    out = np.full(int(n_after), fill, dtype=values.dtype)
+    kept = old_to_new >= 0
+    out[old_to_new[kept]] = values[kept]
     return out

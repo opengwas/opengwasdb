@@ -418,7 +418,9 @@ def identities(release: StoreRelease, shared: np.ndarray) -> Identity:
     (ADR 0106 §5, §6)."""
     axis = release.variant_axis(aliases=False)
     try:
-        found = axis.identity_by_indices(np.asarray(shared, dtype=np.int64))
+        found = axis.identity_by_indices(
+            np.asarray(shared, dtype=np.int64), expect_space=axis.index_space
+        )
         lookups = [sorted_lookup(str(alid)) for alid in found["alid"]]
         ambiguous = _shares_its_spelling(axis.alid_index, lookups)
     finally:

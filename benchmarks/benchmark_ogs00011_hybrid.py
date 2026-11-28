@@ -141,7 +141,7 @@ def _off_axis_alid(q: Any, n_variants: int) -> str:
     while True:
         index = int(rng.integers(0, n_variants))
         if not q._shared_is_on_panel(index):
-            return q._variant_axis.by_index(index).alid
+            return q._variant_axis.by_index(index, expect_space=q._variant_axis.index_space).alid
 
 
 def _patterns(q: Any, store: Path) -> dict[str, Any]:
@@ -340,7 +340,7 @@ def mr_instruments(
     hits = q.top_hits(analysis_id=exposure, threshold=_query_shapes.GENOME_WIDE)
     raw = []
     for vi, z, se in zip(hits["variant_index"], hits["z"], hits["se"], strict=True):
-        record = q._variant_axis.by_index(int(vi))
+        record = q._variant_axis.by_index(int(vi), expect_space=q._variant_axis.index_space)
         if record is not None:
             raw.append({"alid": record.alid, "chrom": record.chromosome,
                         "pos": int(record.position), "z_exp": float(z),
@@ -362,7 +362,7 @@ def mr_instruments(
     instruments = []
     for vi, cell in per.items():
         if {"z_exp", "z_out"} <= cell.keys():
-            record = q._variant_axis.by_index(vi)
+            record = q._variant_axis.by_index(vi, expect_space=q._variant_axis.index_space)
             instruments.append({
                 "alid": record.alid, "chrom": record.chromosome,
                 "pos": int(record.position),
@@ -447,7 +447,7 @@ def regional_windows(q: Any) -> list[dict[str, Any]]:
         for vi, lp, status in zip(
             result["variant_index"], log10_p, result["association_status"], strict=True
         ):
-            record = q._variant_axis.by_index(int(vi))
+            record = q._variant_axis.by_index(int(vi), expect_space=q._variant_axis.index_space)
             status = str(status)
             n_observed += int(status == "observed")
             n_imputed += int(status == "imputed")

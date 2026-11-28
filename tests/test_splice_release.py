@@ -1,0 +1,923 @@
+"""`splice-release --drop`: Analyses leave a Hybrid Store Release, renumbered and proven (#521).
+
+ADR 0109 §1-§9. The fixture is `splice_releases`' completed, clumped Hybrid with Rho and an
+Indexed Variant Subset. One splice, run once through the command line for the module, drops
+`a` (index 0, the worst case for the Dense planes: every column after it moves) and `e` (the
+last index, and the only Analysis observing `E_ONLY`'s off-panel variants, which the drop
+prunes). Every expected value is read from the source release through the query surface, or
+is a literal; none comes from splice's code.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import zarr
+from clump_stores import LD_STORE
+from ogquery.analyses import UnknownAnalysisError
+from splice_releases import E_ONLY, SUBSET, copied, subset_list
+from typer.testing import CliRunner
+
+from opengwasdb.cli.main import app
+from opengwasdb.layouts.hybrid.splice import (
+    SpliceError,
+    SpliceProofError,
+    SubsetInput,
+    plan_splice,
+    prove_answers,
+    prove_splice,
+    splice_release,
+)
+from opengwasdb.query import query_store
+from opengwasdb.store.fingerprint import release_fingerprint
+from opengwasdb.store_reader.analyses import read_analyses
+from opengwasdb.store_reader.guard import ReleaseIdentity
+
+DROPPED = ["a", "e"]
+KEPT = ["b", "c", "d"]
+EUR = {"EUR": str(LD_STORE)}
+
+#: Every phase a splice of the fixture runs, in order: it has Rho, Clumps and a subset.
+PHASES = [
+    "copy", "dense", "overflow", "shared_axis", "by_variant", "rho", "tables", "tiers",
+    "recount", "clumps", "indexed_subsets", "overview", "proof", "validate",
+]
+
+
+def _subsets(seed: Path) -> dict[str, SubsetInput]:
+    return {SUBSET: SubsetInput(subset_list(seed.parent), "skip")}
+
+
+def _command(seed: Path, destination: Path, *extra: str) -> list[str]:
+    """The `splice-release` command line that drops `a` and `e` from `seed`."""
+    listing = subset_list(destination.parent)
+    return ["splice-release", str(seed), str(destination), "--drop", "a,e",
+            "--ld-store", f"EUR={LD_STORE}", "--indexed-subset", f"{SUBSET}={listing},skip",
+            *extra]
+
+
+@pytest.fixture(scope="module")
+def spliced(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """The seed with `a` and `e` dropped, through the command line, once for the module: the
+    published path, the one JSON object it printed, and what it logged.
+
+    It is handed an attestation, which a drop uses none of (ADR 0109 §12)."""
+    root = tmp_path_factory.mktemp("spliced")
+    record = root / "source-record.json"
+    record.write_text(json.dumps({"rsid_conflict_policy": "drop", "attested_by": "test"}))
+    before = release_fingerprint(splice_seed)
+    result = CliRunner().invoke(app, _command(
+        splice_seed, root / "spliced.opengwasdb",
+        "--reason", "erratum: test", "--source-record", str(record),
+    ))
+    assert result.exit_code == 0, result.output
+    return {"path": root / "spliced.opengwasdb", "report": json.loads(result.stdout),
+            "stdout": result.stdout, "stderr": result.stderr, "fingerprint_before": before}
+
+
+def _ids(release: Path) -> list[str]:
+    rows = sorted(read_analyses(release / "analyses.tsv").rows,
+                  key=lambda row: int(row["analysis_index"]))
+    return [row["analysis_id"] for row in rows]
+
+
+def _by_alid(release: Path, analysis_id: str, **kwargs: Any) -> dict[str, tuple[Any, ...]]:
+    """One Analysis's answer keyed by ALID: each row's z, se, eaf and status, as bytes."""
+    query = query_store(release)
+    try:
+        answer = query.analysis(analysis_id, **kwargs)
+        records = query.store.variant_axis(aliases=False)
+        try:
+            names = records.identity_by_indices(
+                np.asarray(answer["variant_index"]), expect_space=answer.variant_space
+            )["alid"]
+        finally:
+            records.close()
+    finally:
+        query.close()
+    return {
+        str(alid): tuple(np.asarray(answer[k])[i].tobytes() for k in ("z", "se", "eaf"))
+        + (int(np.asarray(answer.status)[i]),)
+        for i, alid in enumerate(names)
+    }
+
+
+def _rows(release: Path) -> dict[str, dict[str, str]]:
+    return {r["analysis_id"]: r for r in read_analyses(release / "analyses.tsv").rows}
+
+
+# ── the fixture means something ───────────────────────────────────────────────
+
+
+def test_the_fixture_reaches_every_path_the_splice_rewrites(splice_seed: Path) -> None:
+    """Exceptions in both components' tables, Overflow segments for the kept Analyses,
+    imputed cells, an `E_ONLY` variant only `e` observes, Rho pairs, Clumps and a subset."""
+    dense = zarr.open_group(str(splice_seed / "dense" / "data.zarr"), mode="r")
+    ragged = zarr.open_group(str(splice_seed / "data.zarr" / "ragged"), mode="r")
+    n = 5
+    offsets = np.asarray(ragged["offsets"][:])
+    for name in ("z_overflow_index", "eaf_exception_index"):
+        columns = set((np.asarray(dense[name][:]) % n).tolist())
+        segments = set(
+            (np.searchsorted(offsets, np.asarray(ragged[name][:]), side="right") - 1).tolist()
+        )
+        for where, held in (("Dense", columns), ("Overflow", segments)):
+            assert held & {1, 2, 3}, f"no kept Analysis holds a {where} {name} entry"
+            assert held & {0, 4}, f"no dropped Analysis holds a {where} {name} entry"
+    assert int(np.asarray(dense["imputed"][:, 1:4]).sum()) > 0, "no kept column is imputed"
+    assert all(offsets[i + 1] > offsets[i] for i in range(n)), "an Analysis has no Overflow"
+    ids = _ids(splice_seed)
+    assert ids == ["a", "b", "c", "d", "e"]
+    query = query_store(splice_seed)
+    try:
+        for row in E_ONLY:
+            answer = query.phewas(row.alid)
+            assert list(np.asarray(answer.analysis_index)) == [4], row.alid
+    finally:
+        query.close()
+    assert np.isfinite(np.asarray(dense["rho"]["rho"][:], dtype=np.float64)).any()
+    assert dense["rho"].attrs["overflow_only"] == []
+    assert "clumps" in dense["top_hits"]["p_5e_08"]
+    assert SUBSET in dense["indexed_subsets"]
+    source = _rows(splice_seed)
+    assert all(source[aid]["completion_n_missing_total"] != "" for aid in KEPT)
+    assert sum(int(source[aid]["n_hits_5e8"]) for aid in KEPT) > 0
+    assert source["b"]["n_loci_5e8"] not in ("", "0")
+
+
+# ── seam 1: every kept Analysis answers as the source did ─────────────────────
+
+
+@pytest.mark.parametrize("analysis_id", KEPT)
+def test_a_kept_analysis_answers_exactly_as_the_source_did(
+    splice_seed: Path, spliced: dict[str, Any], analysis_id: str
+) -> None:
+    expected = _by_alid(splice_seed, analysis_id)
+    got = _by_alid(spliced["path"], analysis_id)
+    assert len(expected) > 400
+    assert got == expected
+
+
+def test_kept_analyses_are_renumbered_in_their_source_order(spliced: dict[str, Any]) -> None:
+    assert _ids(spliced["path"]) == KEPT
+
+
+def test_the_dense_planes_and_tables_shrink_to_the_kept_columns(spliced: dict[str, Any]) -> None:
+    dense = zarr.open_group(str(spliced["path"] / "dense" / "data.zarr"), mode="r")
+    for name in ("z", "se", "eaf", "imputed"):
+        assert dense[name].shape[1] == len(KEPT), name
+    for name in ("z_overflow_index", "eaf_exception_index"):
+        keys = np.asarray(dense[name][:])
+        assert np.all(np.diff(keys) > 0), f"{name} is not strictly ascending"
+        assert keys.max() < dense["z"].shape[0] * len(KEPT)
+
+
+def test_the_overflow_holds_only_the_kept_segments(
+    splice_seed: Path, spliced: dict[str, Any]
+) -> None:
+    source = np.asarray(zarr.open_group(str(splice_seed / "data.zarr" / "ragged"))["offsets"][:])
+    ragged = zarr.open_group(str(spliced["path"] / "data.zarr" / "ragged"), mode="r")
+    offsets = np.asarray(ragged["offsets"][:])
+    expected = [int(source[i + 1] - source[i]) for i in (1, 2, 3)]
+    assert np.diff(offsets).tolist() == expected
+    assert ragged.attrs["n_analyses"] == 3
+    assert ragged.attrs["n_associations"] == sum(expected)
+
+
+# ── seam 2: a dropped id is refused, never answered empty ─────────────────────
+
+
+@pytest.mark.parametrize("analysis_id", DROPPED)
+def test_a_dropped_analysis_is_refused_by_the_reader(
+    spliced: dict[str, Any], analysis_id: str
+) -> None:
+    query = query_store(spliced["path"])
+    try:
+        with pytest.raises(UnknownAnalysisError):
+            query.analysis(analysis_id)
+        with pytest.raises(UnknownAnalysisError):
+            query.top_hits(analysis_id=analysis_id)
+    finally:
+        query.close()
+
+
+# ── seam 3: the refusals that apply to a drop ─────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("drop", "reason"),
+    [
+        (["zz"], "does not hold"),
+        (["a", "b", "c", "d", "e"], "no Analysis"),
+        (["b", "b"], "more than once"),
+        ([], "nothing to splice"),
+        # `c` alone carries no assigned_ancestry: the ancestry filter's fallback would
+        # switch on for a release whose Analyses all carried one before (§3).
+        (["a", "b", "d", "e"], "fallback"),
+    ],
+)
+def test_a_drop_the_adr_refuses_is_refused_by_name(
+    splice_seed: Path, drop: list[str], reason: str
+) -> None:
+    with pytest.raises(SpliceError, match=reason):
+        plan_splice(splice_seed, drop=drop)
+
+
+def test_a_clumped_source_without_its_ld_store_is_refused(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    with pytest.raises(SpliceError, match="--ld-store EUR"):
+        splice_release(splice_seed, tmp_path / "out", drop=["e"],
+                       indexed_subsets=_subsets(splice_seed))
+    assert not (tmp_path / "out").exists()
+
+
+def test_an_ld_store_the_source_did_not_clump_with_is_refused(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    with pytest.raises(SpliceError, match="AFR"):
+        splice_release(splice_seed, tmp_path / "out", drop=["e"],
+                       ld_stores={**EUR, "AFR": str(LD_STORE)},
+                       indexed_subsets=_subsets(splice_seed))
+
+
+def test_a_subset_without_its_variant_list_is_refused(splice_seed: Path, tmp_path: Path) -> None:
+    with pytest.raises(SpliceError, match=f"--indexed-subset {SUBSET}"):
+        splice_release(splice_seed, tmp_path / "out", drop=["e"], ld_stores=EUR)
+
+
+def test_a_variant_list_other_than_the_recorded_one_is_refused(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    other = tmp_path / "other.txt"
+    other.write_text(subset_list(tmp_path).read_text(encoding="utf-8") + "21:1:A:G\n")
+    with pytest.raises(SpliceError, match="input_sha256"):
+        splice_release(splice_seed, tmp_path / "out", drop=["e"], ld_stores=EUR,
+                       indexed_subsets={SUBSET: SubsetInput(other, "skip")})
+
+
+def test_an_existing_destination_is_refused(splice_seed: Path, tmp_path: Path) -> None:
+    (tmp_path / "out").mkdir()
+    with pytest.raises(SpliceError, match="already exists"):
+        splice_release(splice_seed, tmp_path / "out", drop=["e"], ld_stores=EUR,
+                       indexed_subsets=_subsets(splice_seed))
+
+
+def test_the_add_direction_is_refused_until_it_exists(splice_seed: Path) -> None:
+    with pytest.raises(SpliceError, match="#522"):
+        plan_splice(splice_seed, add=splice_seed, drop=["e"])
+
+
+def _rho_attrs(release: Path) -> Any:
+    return zarr.open_group(str(release / "dense" / "data.zarr" / "rho"), mode="r+").attrs
+
+
+def test_a_rho_matrix_that_records_no_overflow_only_analyses_is_refused(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    """ogquery's `recorded_overflow_only` refuses such a matrix: a NaN in it could be a pair
+    without support or an Analysis without Rho. The splice reads it the same way."""
+    copy = copied(splice_seed, tmp_path)
+    del _rho_attrs(copy)["overflow_only"]
+    with pytest.raises(SpliceError, match="overflow_only"):
+        plan_splice(copy, drop=DROPPED)
+
+
+def test_a_kept_analysis_without_its_completion_counts_is_refused(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    """`n_missing_off_panel` is restated from the kept rows' `completion_n_missing_total`;
+    a blank one is refused, never counted as 0."""
+    copy = copied(splice_seed, tmp_path)
+    path = copy / "analyses.tsv"
+    header, *lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    names = header.rstrip("\n").split("\t")
+    at, aid = names.index("completion_n_missing_total"), names.index("analysis_id")
+    for n, line in enumerate(lines):
+        cells = line.rstrip("\n").split("\t")
+        if cells[aid] == "c":
+            cells[at] = ""
+            lines[n] = "\t".join(cells) + "\n"
+    path.write_text(header + "".join(lines), encoding="utf-8")
+    with pytest.raises(SpliceError, match=r"completion_n_missing_total.*'c'"):
+        plan_splice(copy, drop=DROPPED)
+
+
+# ── seam 4: orphan pruning ────────────────────────────────────────────────────
+
+
+def test_variants_only_dropped_analyses_observed_leave_the_axis(
+    splice_seed: Path, spliced: dict[str, Any]
+) -> None:
+    before = json.loads((splice_seed / "manifest.json").read_text())["provenance"]
+    after = json.loads((spliced["path"] / "manifest.json").read_text())["provenance"]
+    assert after["n_variants"] == before["n_variants"] - len(E_ONLY)
+    assert after["hybrid"]["n_off_panel"] == before["hybrid"]["n_off_panel"] - len(E_ONLY)
+    query = query_store(spliced["path"])
+    try:
+        for row in E_ONLY:
+            assert query.store.variant_axis(aliases=False).index_of(row.alid) is None
+        assert query.variant_count() == before["n_variants"] - len(E_ONLY)
+    finally:
+        query.close()
+    report = spliced["report"]
+    assert sorted(report["variants_removed"]) == sorted(row.alid for row in E_ONLY)
+    assert report["n_variants_before"] - report["n_variants_after"] == len(E_ONLY)
+
+
+def test_every_sidecar_and_the_panel_map_agree_with_the_pruned_axis(
+    splice_seed: Path, spliced: dict[str, Any]
+) -> None:
+    """Each shared row's ALID, position, rsID and `source_alid` are the source's for the same
+    ALID, and each Dense row still maps to the shared row of its own variant. (`validate`
+    judged every sidecar before the release was published: the report's verdict.)"""
+    pruned = {row.alid for row in E_ONLY}
+
+    def rows(release: Path) -> list[tuple[Any, ...]]:
+        axis = query_store(release).store.variant_axis(aliases=False)
+        try:
+            return [(r.alid, r.chromosome, r.position, r.rsid, r.source_alid)
+                    for r in axis.records()]
+        finally:
+            axis.close()
+
+    assert rows(spliced["path"]) == [r for r in rows(splice_seed) if r[0] not in pruned]
+    source_map = np.load(splice_seed / "dense" / "dense_to_shared.npy")
+    spliced_map = np.load(spliced["path"] / "dense" / "dense_to_shared.npy")
+    source_alids = [r[0] for r in rows(splice_seed)]
+    spliced_alids = [r[0] for r in rows(spliced["path"])]
+    assert [spliced_alids[i] for i in spliced_map] == [source_alids[i] for i in source_map]
+    assert spliced["report"]["validate"]["ok"] is True
+
+
+# ── seam 5: derived data ──────────────────────────────────────────────────────
+
+
+def _rho(release: Path) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    group = zarr.open_group(str(release / "dense" / "data.zarr" / "rho"), mode="r")
+    return np.asarray(group["rho"][:]), np.asarray(group["n_null"][:]), dict(group.attrs)
+
+
+def test_kept_rho_pairs_are_the_source_bytes(splice_seed: Path, spliced: dict[str, Any]) -> None:
+    rho, n_null, _attrs = _rho(splice_seed)
+    rows, cols = np.tril_indices(5, k=-1)
+    pair = {(int(i), int(j)): k for k, (i, j) in enumerate(zip(rows, cols, strict=True))}
+    kept = [1, 2, 3]
+    new_rows, new_cols = np.tril_indices(3, k=-1)
+    wanted = [pair[(kept[i], kept[j])] for i, j in zip(new_rows, new_cols, strict=True)]
+    got_rho, got_null, attrs = _rho(spliced["path"])
+    assert got_rho.tobytes() == rho[wanted].tobytes()
+    assert got_null.tobytes() == n_null[wanted].tobytes()
+    assert attrs["n_analyses"] == 3
+    assert attrs["overflow_only"] == []
+    assert np.isfinite(got_rho.astype(np.float64)).any()
+
+
+def _tier_rows(release: Path, analysis_id: str) -> list[tuple[str, bytes]]:
+    query = query_store(release)
+    try:
+        hits = query.top_hits(analysis_id=analysis_id, threshold=5e-4)
+        axis = query.store.variant_axis(aliases=False)
+        try:
+            alids = axis.identity_by_indices(
+                np.asarray(hits.variant_index), expect_space=hits.variant_space
+            )["alid"]
+        finally:
+            axis.close()
+    finally:
+        query.close()
+    return sorted((str(a), np.asarray(hits.z)[i].tobytes()) for i, a in enumerate(alids))
+
+
+@pytest.mark.parametrize("analysis_id", KEPT)
+def test_tiers_and_counts_are_recounted_for_the_kept_analyses(
+    splice_seed: Path, spliced: dict[str, Any], analysis_id: str
+) -> None:
+    expected = _tier_rows(splice_seed, analysis_id)
+    assert expected, "the fixture must give every kept Analysis a top hit"
+    assert _tier_rows(spliced["path"], analysis_id) == expected
+    columns = ("n_hits_5e8", "n_hits_5e6", "n_hits_5e4")
+    source, after = _rows(splice_seed), _rows(spliced["path"])
+    assert [after[analysis_id][c] for c in columns] == [source[analysis_id][c] for c in columns]
+    for tier in ("p_5e_08", "p_5e_06", "p_5e_04"):
+        for component in ("data.zarr", "dense/data.zarr"):
+            group = zarr.open_group(str(spliced["path"] / component / "top_hits" / tier),
+                                    mode="r")
+            assert group["analysis_offsets"].shape == (4,)
+
+
+def test_clumps_are_recomputed_for_the_kept_analyses(
+    splice_seed: Path, spliced: dict[str, Any]
+) -> None:
+    attrs = zarr.open_group(
+        str(spliced["path"] / "dense" / "data.zarr" / "top_hits" / "p_5e_08" / "clumps"
+            / "default"), mode="r").attrs["clumps"]
+    source = zarr.open_group(
+        str(splice_seed / "dense" / "data.zarr" / "top_hits" / "p_5e_08" / "clumps"
+            / "default"), mode="r").attrs["clumps"]
+    # Of the kept, only `b` is EUR, the one ancestry mapped: one Analysis clumped, where the
+    # source clumped three (`a`, `b`, `e`).
+    assert source["ld_stores"]["EUR"]["analyses"] == 3
+    assert attrs["ld_stores"]["EUR"]["analyses"] == 1
+    assert attrs["created_at"] >= source["created_at"]
+    rows, before = _rows(spliced["path"]), _rows(splice_seed)
+    assert rows["b"]["n_loci_5e8"] == before["b"]["n_loci_5e8"] != ""
+    assert rows["c"]["n_loci_5e8"] == ""
+
+
+def test_the_indexed_subset_is_rebuilt_for_the_spliced_release(
+    splice_seed: Path, spliced: dict[str, Any]
+) -> None:
+    group = zarr.open_group(
+        str(spliced["path"] / "dense" / "data.zarr" / "indexed_subsets" / SUBSET), mode="r")
+    manifest = json.loads((spliced["path"] / "manifest.json").read_text())
+    assert group.attrs["n_analyses"] == 3
+    assert group.attrs["source_release_id"] == manifest["release_id"]
+    for analysis_id in KEPT:
+        expected = _by_alid(splice_seed, analysis_id, indexed_subset=SUBSET)
+        assert len(expected) > 100
+        assert _by_alid(spliced["path"], analysis_id, indexed_subset=SUBSET) == expected
+
+
+def _quality(release: Path) -> dict[tuple[str, str], dict[str, Any]]:
+    ids = _ids(release)
+    with sqlite3.connect(release / "dense" / "index.sqlite") as db:
+        cursor = db.execute("SELECT * FROM completion_quality")
+        names = [column[0] for column in cursor.description]
+        rows = [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+    return {(ids[row.pop("analysis_index")], str(next(iter(row.values())))): row
+            for row in rows}
+
+
+def test_completion_quality_is_filtered_and_renumbered(
+    splice_seed: Path, spliced: dict[str, Any]
+) -> None:
+    source = _quality(splice_seed)
+    # Completion imputes the EUR Analyses only (the ancestry filter), so they alone have
+    # rows: `b` kept, `a` and `e` dropped.
+    assert {key[0] for key in source} == set("abe")
+    assert _quality(spliced["path"]) == {k: v for k, v in source.items() if k[0] in KEPT}
+
+
+def test_the_completion_counts_are_the_kept_analyses(
+    splice_seed: Path, spliced: dict[str, Any]
+) -> None:
+    """The Dense manifest's completion counts restate the kept Analyses', read from the
+    source's `analyses.tsv` and `completion_quality`."""
+    source, quality = _rows(splice_seed), _quality(splice_seed)
+    kept_quality = [row for key, row in quality.items() if key[0] in KEPT]
+    completion = json.loads(
+        (spliced["path"] / "dense" / "manifest.json").read_text())["provenance"]["completion"]
+    assert completion["n_missing_off_panel"] == sum(
+        int(source[aid]["completion_n_missing_total"]) for aid in KEPT)
+    assert completion["n_imputed"] == sum(int(row["n_imputed"]) for row in kept_quality) > 0
+
+
+def test_the_overview_names_the_new_release(spliced: dict[str, Any]) -> None:
+    manifest = json.loads((spliced["path"] / "manifest.json").read_text())
+    page = (spliced["path"] / "overview.html").read_text(encoding="utf-8")
+    assert manifest["release_id"] in page
+    assert "splice-rel" not in page
+
+
+# ── seam 6: lineage ───────────────────────────────────────────────────────────
+
+
+def test_lineage_records_the_source_and_its_fingerprint(
+    splice_seed: Path, spliced: dict[str, Any]
+) -> None:
+    for name in ("manifest.json", "dense/manifest.json"):
+        manifest = json.loads((spliced["path"] / name).read_text())
+        assert manifest["release_id"] not in ("splice-rel", "")
+        assert manifest["format_version"] == "0.3.0"
+        (entry,) = manifest["provenance"]["lineage"]
+        assert entry["source_release_id"] == "splice-rel"
+        assert entry["source_fingerprint"] == spliced["fingerprint_before"]
+        assert entry["increment_release_id"] is None
+        assert entry["dropped"] == DROPPED and entry["added"] == []
+        assert (entry["n_analyses_before"], entry["n_analyses_after"]) == (5, 3)
+        assert entry["reason"] == "erratum: test"
+        assert entry["tool"] == "opengwasdb splice-release"
+        assert manifest["provenance"]["n_analyses"] == 3
+    assert release_fingerprint(splice_seed) == spliced["fingerprint_before"]
+
+
+def test_a_drop_records_no_attestation_it_did_not_use(spliced: dict[str, Any]) -> None:
+    """A drop builds nothing against SOURCE's Variant Reference, so it uses none of the
+    `--source-record` it was handed, and its lineage records none (ADR 0109 §9, §12)."""
+    for name in ("manifest.json", "dense/manifest.json"):
+        manifest = json.loads((spliced["path"] / name).read_text())
+        assert manifest["provenance"]["lineage"][-1]["source_record"] is None
+
+
+# ── seam 7: what the registry reads ───────────────────────────────────────────
+
+
+def test_the_command_prints_one_json_object_and_logs_to_stderr(spliced: dict[str, Any]) -> None:
+    """stdout is exactly the report, which the fixture parsed whole; the phases' progress
+    is on stderr."""
+    assert spliced["stdout"].count("\n") == 1 and spliced["stdout"].startswith("{")
+    for phase in PHASES:
+        assert f"{phase}:" in spliced["stderr"], phase
+    phases = spliced["report"]["phases"]
+    assert [phase["name"] for phase in phases] == PHASES
+    assert all(phase["work"] and phase["seconds"] >= 0 for phase in phases)
+
+
+def test_the_report_carries_the_verdict_and_the_post_step_counts(
+    splice_seed: Path, spliced: dict[str, Any]
+) -> None:
+    """Every count is the source's less the dropped Analyses', read from the source."""
+    report = spliced["report"]
+    manifest = json.loads((spliced["path"] / "manifest.json").read_text())
+    assert report["release_id"] == manifest["release_id"]
+    assert report["source_release_id"] == "splice-rel"
+    assert report["dropped"] == DROPPED and report["added"] == [] and report["replaced"] == []
+    assert (report["n_analyses_before"], report["n_analyses_after"]) == (5, 3)
+    assert report["validate"]["ok"] is True
+    assert set(report["validate"]) >= {"ok", "errors", "warnings", "findings"}
+    every = {aid: len(_by_alid(splice_seed, aid)) for aid in "abcde"}
+    source = _rows(splice_seed)
+    counts = report["post_steps"]
+    assert counts["n_associations"] == sum(every.values()) - every["a"] - every["e"]
+    assert counts["n_top_hits"] == sum(int(source[aid]["n_hits_5e8"]) for aid in KEPT)
+    # `b` is the one kept Analysis the EUR LD Store clumps.
+    assert counts["n_loci_5e8"] == int(source["b"]["n_loci_5e8"])
+    assert counts["n_unclumped_5e8"] == int(source["b"]["n_unclumped_5e8"])
+    assert report["source_fingerprint"] == spliced["fingerprint_before"]
+    assert report["proof"]["kept_analyses"] == 3
+    assert report["proof"]["refused_ids"] == DROPPED
+    assert report["proof"]["pruned_variants_absent"] == len(E_ONLY)
+    answers = report["proof"]["answer_proof"]
+    assert answers["differences"] == 0 and answers["questions"] > 100
+    assert answers["pruned_alids_asked"] == len(E_ONLY)
+    assert report["elapsed_s"] > 0
+
+
+def test_info_prints_provenance_n_analyses_and_the_fingerprint(spliced: dict[str, Any]) -> None:
+    result = CliRunner().invoke(app, ["info", str(spliced["path"]), "--format", "json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["n_analyses"] == 3
+    assert payload["provenance"]["lineage"][-1]["source_release_id"] == "splice-rel"
+    assert "fingerprint" not in payload
+    result = CliRunner().invoke(
+        app, ["info", str(spliced["path"]), "--format", "json", "--fingerprint"]
+    )
+    assert json.loads(result.stdout)["fingerprint"] == release_fingerprint(spliced["path"])
+
+
+def test_the_command_refuses_by_name(splice_seed: Path, tmp_path: Path) -> None:
+    refused = CliRunner().invoke(
+        app, ["splice-release", str(splice_seed), str(tmp_path / "out"), "--drop", "zz"])
+    assert refused.exit_code == 1
+    assert "does not hold" in refused.stderr and refused.stdout == ""
+
+
+def test_an_unknown_subset_policy_is_refused_naming_the_subset(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    args = _command(splice_seed, tmp_path / "out", "--plan")
+    at = args.index("--indexed-subset") + 1
+    args[at] = args[at].replace(",skip", ",sometimes")
+    refused = CliRunner().invoke(app, args)
+    assert refused.exit_code == 1
+    assert f"--indexed-subset {SUBSET}" in refused.stderr and "sometimes" in refused.stderr
+
+
+# ── --plan: every refusal, the maps and the work, nothing written ─────────────
+
+
+def test_plan_prints_the_maps_and_the_work_and_writes_nothing(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    result = CliRunner().invoke(app, _command(splice_seed, tmp_path / "out", "--plan"))
+    assert result.exit_code == 0, result.output
+    plan = json.loads(result.stdout)
+    assert plan["analysis_map"] == {"a": None, "b": 0, "c": 1, "d": 2, "e": None}
+    assert sorted(plan["variants_removed"]) == sorted(row.alid for row in E_ONLY)
+    n_variants = json.loads(
+        (splice_seed / "manifest.json").read_text())["provenance"]["n_variants"]
+    assert plan["shared_map"] == {
+        "n_before": n_variants, "n_after": n_variants - len(E_ONLY), "n_removed": len(E_ONLY),
+    }
+    assert [phase["name"] for phase in plan["phases"]] == PHASES
+    assert all(phase["work"] for phase in plan["phases"])
+    assert plan["source_fingerprint"] == release_fingerprint(splice_seed)
+    assert not (tmp_path / "out").exists()
+
+
+def test_plan_refuses_an_existing_destination(splice_seed: Path, tmp_path: Path) -> None:
+    (tmp_path / "out").mkdir()
+    result = CliRunner().invoke(app, _command(splice_seed, tmp_path / "out", "--plan"))
+    assert result.exit_code == 1
+    assert "already exists" in result.stderr
+
+
+def test_plan_refuses_a_rho_matrix_it_cannot_carry(splice_seed: Path, tmp_path: Path) -> None:
+    copy = copied(splice_seed, tmp_path)
+    _rho_attrs(copy)["grid_n"] = 7
+    result = CliRunner().invoke(app, _command(copy, tmp_path / "out", "--plan"))
+    assert result.exit_code == 1
+    assert "grid_n 7" in result.stderr
+
+
+# ── the proof refuses what it should ──────────────────────────────────────────
+
+
+def _without_the_answer_proof(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand the answer proof down where the cell proof is what a test proves: it is proven
+    on the module's splice and by its own mutations, and costs seconds a run."""
+    from opengwasdb.layouts.hybrid import splice
+
+    monkeypatch.setattr(splice, "_answer_proof", lambda *_args: ({}, []))
+
+
+def test_the_proof_refuses_broken_surgery_and_publishes_nothing(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Dense exception table re-keyed with the wrong values, and the Overflow baseline
+    left on the old axis: the proof names both, and the staging directory goes."""
+    from opengwasdb.layouts.hybrid import splice
+
+    real = splice.rekey_flat_table
+
+    def doubled(*args: Any) -> tuple[np.ndarray, np.ndarray]:
+        keys, values = real(*args)
+        return keys, values * 2
+
+    def unmoved(values: np.ndarray, old_to_new: np.ndarray, n_after: int,
+                fill: Any = np.nan) -> np.ndarray:
+        return values[:n_after].copy()
+
+    monkeypatch.setattr(splice, "rekey_flat_table", doubled)
+    monkeypatch.setattr(splice, "scatter_onto_axis", unmoved)
+    _without_the_answer_proof(monkeypatch)
+    with pytest.raises(SpliceProofError) as refused:
+        splice_release(splice_seed, tmp_path / "out", drop=DROPPED, ld_stores=EUR,
+                       indexed_subsets=_subsets(splice_seed))
+    differences = refused.value.differences
+    assert any(d.startswith("Dense") for d in differences), differences
+    assert any(d.startswith("Overflow eaf") for d in differences), differences
+    assert not (tmp_path / "out").exists()
+
+
+def test_the_proof_compares_panel_eaf_where_no_eaf_plane_is_stored(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A component with no `eaf` plane still answers an imputed cell with the panel's EAF
+    (`eaf_reference`), so the cell proof compares it there too (ADR 0109 §8b)."""
+    _without_the_answer_proof(monkeypatch)
+    source = copied(splice_seed, tmp_path / "source")
+    got = copied(spliced["path"], tmp_path / "got")
+    for release in (source, got):
+        # As a release none of whose Analyses reported a frequency declares it: no plane,
+        # and the panel's `eaf_reference` for the imputed cells (ogquery's #113 case).
+        shutil.rmtree(release / "dense" / "data.zarr" / "eaf")
+        path = release / "dense" / "manifest.json"
+        manifest = json.loads(path.read_text())
+        assert manifest["encoding"]["eaf"]["reference"] is True
+        manifest["encoding"]["eaf"] = {"kind": "absent", "reference": True}
+        path.write_text(json.dumps(manifest))
+    imputed = np.asarray(zarr.open_group(str(got / "dense" / "data.zarr"), mode="r")["imputed"])
+    row = int(np.flatnonzero(imputed.any(axis=1))[0])
+    reference = zarr.open_array(str(got / "dense" / "data.zarr" / "eaf_reference"), mode="r+")
+    reference[row] = 0.321 if float(reference[row]) == np.float32(0.123) else 0.123
+    plan = plan_splice(source, drop=DROPPED)
+    with pytest.raises(SpliceProofError, match="Dense eaf"):
+        prove_splice(plan, got, _identity(got))
+
+
+def _identity(release: Path) -> ReleaseIdentity:
+    manifest = json.loads((release / "manifest.json").read_text())
+    return ReleaseIdentity(manifest["store_id"], manifest["release_id"])
+
+
+def _observed_in_b(release: Path) -> np.ndarray:
+    """The Dense rows where the kept `b` (the spliced release's column 0) is observed, with
+    a z well inside the plane's range."""
+    from ogquery.encoding.planes import DenseZPlane
+
+    from opengwasdb.store.open import open_store
+
+    group = zarr.open_group(str(release / "dense" / "data.zarr"), mode="r")
+    decoded = DenseZPlane.open(group, open_store(release / "dense").manifest.encoding).band(
+        0, group["z"].shape[0])[:, 0]
+    imputed = np.asarray(group["imputed"][:, 0])
+    observed: np.ndarray = np.isfinite(decoded) & (np.abs(decoded) < 5) & (imputed == 0)
+    return observed
+
+
+def test_the_answer_proof_refuses_one_changed_kept_cell_on_its_own(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
+) -> None:
+    """One observed `z` of the kept `b` (the spliced release's column 0) moved by one
+    code: SOURCE's question set, projected, finds it, with no cell proof run (§8b, part 2)."""
+    got = copied(spliced["path"], tmp_path)
+    row = int(np.flatnonzero(_observed_in_b(got))[0])
+    plane = zarr.open_array(str(got / "dense" / "data.zarr" / "z"), mode="r+")
+    plane[row, 0] = int(plane[row, 0]) + 1
+    plan = plan_splice(splice_seed, drop=DROPPED)
+    with pytest.raises(SpliceProofError) as refused:
+        prove_answers(plan, got, _identity(got))
+    differences = refused.value.differences
+    assert any(d.startswith("shapes/analysis/b/") and d.endswith("/z") for d in differences), (
+        differences
+    )
+
+
+def test_prove_only_proves_a_published_splice_and_writes_nothing(
+    splice_seed: Path, spliced: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--prove-only` hands the proof (`prove_splice`) and `validate` the release a splice
+    already wrote, the plan of SOURCE and the same request, and the identity its manifest
+    records, with no surgery, and prints their report. Recording stubs stand in for both:
+    the proof itself is proven on the module's splice."""
+    from opengwasdb.layouts.hybrid import splice
+
+    calls: dict[str, Any] = {}
+
+    def proof(plan: Any, destination: Path, identity: ReleaseIdentity) -> dict[str, Any]:
+        calls["proof"] = (plan, destination, identity)
+        return {"recorded": "proof"}
+
+    def validated(release: Path, inputs: Any, n_workers: int) -> dict[str, Any]:
+        calls["validate"] = (release, inputs.ld_stores, n_workers)
+        return {"ok": True}
+
+    monkeypatch.setattr(splice, "prove_splice", proof)
+    monkeypatch.setattr(splice, "_validated", validated)
+    before = release_fingerprint(spliced["path"])
+    result = CliRunner().invoke(
+        app, _command(splice_seed, spliced["path"], "--prove-only", "--n-workers", "3"))
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    plan, destination, identity = calls["proof"]
+    assert plan.source == splice_seed.resolve() and list(plan.dropped) == DROPPED
+    assert destination == spliced["path"].resolve() == calls["validate"][0]
+    assert identity == _identity(spliced["path"])
+    assert calls["validate"][1:] == (EUR, 3)
+    assert report["proof"] == {"recorded": "proof"} and report["validate"] == {"ok": True}
+    assert report["release_id"] == spliced["report"]["release_id"]
+    assert [phase["name"] for phase in report["phases"]] == ["proof", "validate"]
+    assert release_fingerprint(spliced["path"]) == before
+
+
+def test_prove_only_refuses_a_release_spliced_by_another_request(
+    splice_seed: Path, spliced: dict[str, Any]
+) -> None:
+    args = _command(splice_seed, spliced["path"], "--prove-only")
+    args[args.index("a,e")] = "a"
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1
+    assert "lineage" in result.stderr and "dropped" in result.stderr
+
+
+def test_the_answer_proof_refuses_one_kept_eaf_code_moved(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
+) -> None:
+    """A drop re-derives no encoding plan, so every kept `eaf` code is carried byte for byte
+    and its answer is compared exactly: one code moved, within any half-step, fails the
+    answer proof (ADR 0109 §13)."""
+    got = copied(spliced["path"], tmp_path)
+    plane = zarr.open_array(str(got / "dense" / "data.zarr" / "eaf"), mode="r+")
+    codes = np.asarray(plane[:, 0]).astype(np.int64)
+    row = int(np.flatnonzero(_observed_in_b(got) & (np.abs(codes) < 100))[0])
+    plane[row, 0] = codes[row] + 1
+    plan = plan_splice(splice_seed, drop=DROPPED)
+    with pytest.raises(SpliceProofError) as refused:
+        prove_answers(plan, got, _identity(got))
+    differences = refused.value.differences
+    assert any(d.startswith("shapes/analysis/b/") and d.endswith("/eaf") for d in differences), (
+        differences
+    )
+
+
+def _rewrite_axis(release: Path, edit: Any) -> None:
+    """Rewrite `release`'s shared axis through `edit`, which takes its variants (as
+    `CanonicalVariant`s, in row order) and returns the new list; names are carried for the
+    variants kept. Nothing else is rebuilt."""
+    from opengwasdb.store.open import open_store
+    from opengwasdb.variants.axis import write_variant_axis
+    from opengwasdb.variants.normalise import CanonicalVariant
+
+    axis = open_store(release).variant_axis(aliases=False)
+    try:
+        records = list(axis.records())
+    finally:
+        axis.close()
+    variants = edit([CanonicalVariant(r.chromosome, r.position, r.effect_allele, r.other_allele)
+                     for r in records])
+    named = {r.alid: r for r in records}
+    rsids = {alid: r.rsid for alid, r in named.items() if r.rsid}
+    write_variant_axis(release, variants, rsids, [
+        named[v.alid].source_alid if v.alid in named else None for v in variants
+    ])
+
+
+def _moved_on(variant: Any, by: int) -> Any:
+    from opengwasdb.variants.normalise import CanonicalVariant
+
+    return CanonicalVariant(variant.chromosome, variant.position + by, "A", "G")
+
+
+def test_the_answer_proof_refuses_an_extra_alid_on_the_spliced_axis(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
+) -> None:
+    """The projection keeps only SOURCE's keys, so an ALID the spliced axis holds and no
+    association names would pass unseen: the axis is held to SOURCE's under `shared_map`
+    first, length and every ALID (ADR 0109 §2). Its `by_variant` is left as it was, so a
+    reader of the release would refuse it on open: the axis check names it first."""
+    got = copied(spliced["path"], tmp_path)
+    _rewrite_axis(got, lambda variants: [*variants, _moved_on(variants[-1], 1_000)])
+    plan = plan_splice(splice_seed, drop=DROPPED)
+    with pytest.raises(SpliceProofError, match="shared axis") as refused:
+        prove_answers(plan, got, _identity(got))
+    n = plan.shared_map.n_after
+    assert refused.value.differences == [refused.value.differences[0]]
+    assert f"row {n}" in refused.value.differences[0], refused.value.differences
+
+
+def test_the_answer_proof_refuses_a_same_length_alid_substitution(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
+) -> None:
+    """One ALID changed, the length kept: refused there, naming the row, with nothing
+    projected after it."""
+    got = copied(spliced["path"], tmp_path)
+    _rewrite_axis(got, lambda variants: [*variants[:-1], _moved_on(variants[-1], 1_000)])
+    plan = plan_splice(splice_seed, drop=DROPPED)
+    with pytest.raises(SpliceProofError) as refused:
+        prove_answers(plan, got, _identity(got))
+    (difference,) = refused.value.differences
+    assert difference.startswith(f"shared axis: row {plan.shared_map.n_after - 1}"), difference
+
+
+def test_an_axis_mismatch_opens_the_spliced_release_for_no_query(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The axis check gates the whole proof: on a mismatch neither the dropped-id probe
+    nor the projector runs (recording stubs), in `prove_splice` as `--prove-only` runs it."""
+    from opengwasdb.store import query_digests
+
+    called: list[str] = []
+    for name in ("refused_analysis_ids", "present_alids", "projected_arrays"):
+        monkeypatch.setattr(
+            query_digests, name, lambda *_a, _name=name, **_k: called.append(_name)
+        )
+    got = copied(spliced["path"], tmp_path)
+    _rewrite_axis(got, lambda variants: [*variants[:-1], _moved_on(variants[-1], 1_000)])
+    plan = plan_splice(splice_seed, drop=DROPPED)
+    with pytest.raises(SpliceProofError, match="shared axis"):
+        prove_splice(plan, got, _identity(got))
+    assert called == []
+
+
+def test_a_missing_alid_on_both_sides_is_a_difference() -> None:
+    """Two rows that name no ALID do not agree: a missing ALID, on either side, differs
+    (`ogquery.hybrid.misnamed_panel_rows`'s rule)."""
+    from opengwasdb.layouts.hybrid.splice import _first_misnamed
+
+    kept = np.array([0, 2, 3])
+    assert _first_misnamed(kept, ["a", "c", "d"], ["a", "c", "d"]) is None
+    assert _first_misnamed(kept, ["a", None, "d"], ["a", None, "d"]) == 1
+    assert _first_misnamed(kept, ["a", "c", None], ["a", "c", "d"]) == 2
+    assert _first_misnamed(kept, ["a", "x", "d"], ["a", "c", "d"]) == 1
+
+
+def test_the_pruned_probes_span_every_pruned_alid() -> None:
+    """Of 39 pruned ALIDs, the 20 asked span them all, both ends included (§8b)."""
+    from types import SimpleNamespace
+
+    from opengwasdb.layouts.hybrid.splice import _pruned_spread
+
+    alids = tuple(f"1:{i}:A:C" for i in range(39))
+    spread = _pruned_spread(SimpleNamespace(removed_alids=alids))
+    assert len(spread) == 20 and spread[0] == alids[0] and spread[-1] == alids[-1]
+    assert [alids.index(a) for a in spread] == sorted({alids.index(a) for a in spread})
+
+
+def test_prove_only_refuses_a_reason(splice_seed: Path, spliced: dict[str, Any]) -> None:
+    """A proof records nothing, so a `--reason` for it would be dropped: it is refused."""
+    result = CliRunner().invoke(
+        app, _command(splice_seed, spliced["path"], "--prove-only", "--reason", "rerun"))
+    assert result.exit_code != 0
+    assert "--reason" in result.output and "rerun" in result.output
+
+
+def test_prove_only_refuses_a_source_record(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
+) -> None:
+    """A proof uses no attestation and records none, so `--source-record` is refused with
+    `--prove-only`; an ordinary drop still accepts it unused (ADR 0109 §12)."""
+    record = tmp_path / "source-record.json"
+    record.write_text(json.dumps({"attested_by": "test"}))
+    result = CliRunner().invoke(app, _command(
+        splice_seed, spliced["path"], "--prove-only", "--source-record", str(record)))
+    assert result.exit_code != 0
+    assert "--source-record" in result.output and "prove-only" in result.output

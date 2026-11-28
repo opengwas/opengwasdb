@@ -284,7 +284,7 @@ def run_mr(q, analyses_by_id: dict[str, int], *, imputed_only: bool = False) -> 
 
     raw = []
     for vi, ze, see, status in zip(vidx, z_exp, se_exp, status_exp, strict=True):
-        rec = q._variant_axis.by_index(int(vi))
+        rec = q._variant_axis.by_index(int(vi), expect_space=q._variant_axis.index_space)
         if rec is None:
             continue
         raw.append(
@@ -329,7 +329,7 @@ def run_mr(q, analyses_by_id: dict[str, int], *, imputed_only: bool = False) -> 
             d.get("status_exp") != "imputed" or d.get("status_out") != "imputed"
         ):
             continue
-        rec = axis.by_index(vi)
+        rec = axis.by_index(vi, expect_space=axis.index_space)
         instruments.append(
             {
                 "alid": rec.alid if rec else str(vi),
@@ -371,16 +371,9 @@ def run_mr(q, analyses_by_id: dict[str, int], *, imputed_only: bool = False) -> 
 def regional_imputation_check(q, analyses_by_id: dict[str, int]) -> dict:
     """Return one 1 Mb exposure region around the strongest imputed top hit."""
     exp_idx = analyses_by_id[EXPOSURE]
-    th = q.top_hits(threshold=5e-8)
-    m = (th["analysis_index"] == exp_idx) & (th["association_status"] == "imputed")
-    if not np.any(m):
-        m = th["analysis_index"] == exp_idx
-    strongest = np.argmax(np.abs(th["z"][m]))
-    center_vi = int(th["variant_index"][m][strongest])
-    center_z = float(th["z"][m][strongest])
-    center = q._variant_axis.by_index(center_vi)
-    start = max(1, int(center.position) - 500_000)
-    end = int(center.position) + 500_000
+    center, center_vi, center_z, start, end = _query_shapes.strongest_hit_window(
+        q, q.top_hits(threshold=5e-8), exp_idx
+    )
 
     region = q.range_phewas(center.chromosome, start, end)
     keep = region["analysis_index"] == exp_idx
@@ -392,7 +385,7 @@ def regional_imputation_check(q, analyses_by_id: dict[str, int]) -> dict:
         region["association_status"][keep],
         strict=True,
     ):
-        rec = q._variant_axis.by_index(int(vi))
+        rec = q._variant_axis.by_index(int(vi), expect_space=q._variant_axis.index_space)
         points.append(
             {
                 "alid": rec.alid if rec else str(int(vi)),
@@ -496,7 +489,7 @@ def main() -> None:
     th = q.top_hits(threshold=5e-8)
     m = th["analysis_index"] == analyses_by_id[EXPOSURE]
     strong_vi = int(th["variant_index"][m][np.argmax(np.abs(th["z"][m]))])
-    phewas_alid = q._variant_axis.by_index(strong_vi).alid
+    phewas_alid = q._variant_axis.by_index(strong_vi, expect_space=q._variant_axis.index_space).alid
 
     patterns = _query_patterns(q, an, n_variants, n_analyses, phewas_alid)
     timings = []

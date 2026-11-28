@@ -10,7 +10,6 @@ answer NaN.
 
 from __future__ import annotations
 
-import json
 import shutil
 from contextlib import closing
 from pathlib import Path
@@ -18,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import zarr
+from completion_state import declare_reference_completed
 from format_0_2_3 import as_0_2_3
 from overflow_only_hybrid import (
     ANALYSES,
@@ -92,7 +92,9 @@ def test_the_fixture_has_each_kind_of_analysis(built: Path):
 
     (unthinned_row,) = np.flatnonzero(np.isfinite(grid[:, UNTHINNED_ONLY_INDEX]))
     with closing(component.variant_axis(aliases=False)) as axis:
-        record = axis.by_indices(np.array([unthinned_row]))[int(unthinned_row)]
+        record = axis.by_indices(np.array([unthinned_row]), expect_space=axis.index_space)[
+            int(unthinned_row)
+        ]
     assert (record.chromosome, record.position) == UNTHINNED_VARIANT
     assert unthinned_row not in _thinned_rows(component)
 
@@ -195,10 +197,7 @@ def test_the_cli_takes_the_hybrid_and_refuses_its_dense_component(hybrid: Path):
 def _complete_in_name(release: Path, imputed_columns: list[int] | None) -> None:
     """Declare the Dense Component Reference-Completed; with `imputed_columns`, give it
     an imputed mask flagging every observed cell of those Analyses imputed."""
-    manifest_path = release / "dense" / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["completion_state"] = "reference_completed"
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    declare_reference_completed(release / "dense")
     if imputed_columns is None:
         return
     component = open_store(release).dense_component()

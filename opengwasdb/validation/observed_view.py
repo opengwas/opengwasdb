@@ -160,7 +160,9 @@ class _Planes:
 
         Every cell, invalid ones included: the check counts what a query would refuse.
         """
-        found = self.reader.inspect(Cells.variants(np.arange(r0, r1)))
+        found = self.reader.inspect(
+            Cells.variants(np.arange(r0, r1)), expect_spaces=self.reader.spaces
+        )
         shape = (r1 - r0, self.n_analyses)
         return _Cells(
             found.z.reshape(shape),
@@ -469,7 +471,7 @@ class _AxisRows:
 
     def alids(self, rows: np.ndarray) -> np.ndarray:
         """Each row's ALID: from the index, or from the table where the index has none."""
-        alids = self._index.alids(rows)
+        alids = self._index.alids(rows, expect_space=self._index.index_space)
         missing = [k for k, alid in enumerate(alids) if alid is None]
         if missing:
             scanned = self._scanned_alids()
@@ -501,7 +503,9 @@ class _AxisRows:
             self._scanned = {}
             if self.unindexed.size:
                 with closing(open_store(self._path).variant_axis(aliases=False)) as axis:
-                    records = axis.by_indices(self.unindexed.tolist())
+                    records = axis.by_indices(
+                        self.unindexed.tolist(), expect_space=axis.index_space
+                    )
                 self._scanned = {row: record.alid for row, record in records.items()}
         return self._scanned
 

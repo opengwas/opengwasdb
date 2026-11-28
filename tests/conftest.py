@@ -254,7 +254,10 @@ def completed_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
     store, _observed, _panel = dense_completed(root)
     axis = VariantAxis(store)
     try:
-        alids = [axis.by_index(row).alid for row in range(0, axis.n_variants, 3)]
+        alids = [
+            axis.by_index(row, expect_space=axis.index_space).alid
+            for row in range(0, axis.n_variants, 3)
+        ]
     finally:
         axis.close()
     listing = root / "subset.alid.txt"
@@ -394,6 +397,15 @@ def hybrid_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
     )
     build_indexed_subset(store, "hm3", listing, reference_assembly="GRCh38")
     return store
+
+
+@pytest.fixture(scope="session")
+def splice_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """`splice_releases`' Reference-Completed Hybrid with every post step, built once a
+    session for `splice-release` (#521). Never written to: copy it to change it."""
+    from splice_releases import build_published
+
+    return build_published(tmp_path_factory.mktemp("splice-seed"))
 
 
 @pytest.hookimpl(trylast=True)

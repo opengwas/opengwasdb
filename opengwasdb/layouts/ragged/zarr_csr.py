@@ -106,6 +106,21 @@ def sequence_region_step(total: int, region_cells: int) -> int:
     return shards_per_region * shard
 
 
+def analyses_spanning(
+    offsets: np.ndarray, lo: int, hi: int, n_analyses: int
+) -> Iterator[int]:
+    """Each segment of the CSR `offsets` (of `n_analyses` segments) holding a cell of the
+    flat range `[lo, hi)`, in order. The writer's regions read by it, and splice gathers
+    the kept segments of an output shard by it (#521)."""
+    first = int(np.searchsorted(offsets, lo, side="right")) - 1
+    for analysis in range(max(first, 0), n_analyses):
+        start, stop = int(offsets[analysis]), int(offsets[analysis + 1])
+        if start >= hi:
+            return
+        if min(hi, stop) > max(lo, start):
+            yield analysis
+
+
 @dataclass(frozen=True)
 class SeExceptionCounts:
     """Per Analysis, the SEs a residual plane holds and those it holds as exact
@@ -632,13 +647,7 @@ class RaggedCSRWriter:
 
     def _analyses_spanning(self, offsets: np.ndarray, lo: int, hi: int) -> Iterator[int]:
         """Each Analysis contributing a cell to flat range `[lo, hi)`."""
-        first = int(np.searchsorted(offsets, lo, side="right")) - 1
-        for analysis in range(max(first, 0), self.n_analyses):
-            start, stop = int(offsets[analysis]), int(offsets[analysis + 1])
-            if start >= hi:
-                return
-            if min(hi, stop) > max(lo, start):
-                yield analysis
+        return analyses_spanning(offsets, lo, hi, self.n_analyses)
 
     def _region_analysis_indices(self, offsets: np.ndarray, lo: int, hi: int) -> np.ndarray:
         """The Analysis each cell of flat range `[lo, hi)` belongs to."""

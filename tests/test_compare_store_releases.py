@@ -90,7 +90,9 @@ def _alids(store):
 
     axis = VariantAxis(store)
     try:
-        return [axis.by_index(row).alid for row in range(axis.n_variants)]
+        return [
+            axis.by_index(row, expect_space=axis.index_space).alid for row in range(axis.n_variants)
+        ]
     finally:
         axis.close()
 

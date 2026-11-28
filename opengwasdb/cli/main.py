@@ -475,10 +475,23 @@ def _regions_line(regions: dict[str, Any]) -> str:
     )
 
 
+# ADR 0109 §9, §12: the registry reads a release's content fingerprint through `info`
+# (stores ADR 0023), to check a splice's parent at publication.
+_INFO_FINGERPRINT_OPTION = typer.Option(
+    False,
+    "--fingerprint",
+    help=(
+        "With --format json, also print the release's content fingerprint (ADR 0109 §9): "
+        "a sha256 over every file's path and size and every metadata file's content."
+    ),
+)
+
+
 @app.command()
 def info(
     store_path: Path,
     output_format: ReportFormat = _REPORT_FORMAT_OPTION,
+    fingerprint: bool = _INFO_FINGERPRINT_OPTION,
 ) -> None:
     """Print basic manifest information for a local Store Release."""
 
@@ -497,6 +510,7 @@ def info(
             "encoding": manifest.encoding.to_manifest(),
             "opengwasdb_version": __version__,
             **({} if regions is None else {"regions": regions}),
+            **_info_provenance(store, fingerprint),
         }
         typer.echo(json.dumps(payload, sort_keys=True))
         return
@@ -531,6 +545,21 @@ def info(
     # checkout and a nightly one differ in (issue #333). Last, so the lines a
     # walkthrough quotes above it keep their order.
     typer.echo(f"opengwasdb_version: {__version__}")
+
+
+def _info_provenance(store: Any, fingerprint: bool) -> dict[str, Any]:
+    """What `info --format json` adds for the registry (ADR 0109 §12): the manifest's
+    `provenance` (its `lineage` names a splice's parent), the Analysis count, and with
+    `--fingerprint` the release's content fingerprint."""
+    from opengwasdb.store.fingerprint import release_fingerprint
+
+    payload: dict[str, Any] = {
+        "provenance": store.manifest.provenance,
+        "n_analyses": len(read_analyses(store.analyses_path).rows),
+    }
+    if fingerprint:
+        payload["fingerprint"] = release_fingerprint(store.path)
+    return payload
 
 
 # Issue #315: validation's band pass. A module-level singleton, as above, so it adds
@@ -619,13 +648,7 @@ def validate_command(
         # `findings` names the rule behind each record, and the skips beside the
         # failures and warnings: a rule that had nothing to judge is not a pass, and
         # the three keys that predate it cannot say so (spec §20.1, issue #378).
-        payload = {
-            "ok": result.ok,
-            "errors": result.errors,
-            "warnings": result.warnings,
-            "findings": [finding.as_dict() for finding in result.findings],
-        }
-        typer.echo(json.dumps(payload, sort_keys=True))
+        typer.echo(json.dumps(result.verdict(), sort_keys=True))
         if not result.ok:
             raise typer.Exit(1)
         return
@@ -2197,6 +2220,157 @@ def rewrite_release_command(
     except RewriteError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
+
+
+# ADR 0109 §1: splice-release's inputs. Module-level singletons, so they add no B008.
+_SPLICE_DROP_OPTION = typer.Option(
+    None, "--drop", help="analysis_id(s) to remove, comma-separated or repeated."
+)
+_SPLICE_ADD_OPTION = typer.Option(
+    None, "--add", help="An Increment to add (#522); refused until the add direction exists."
+)
+_SPLICE_SOURCE_RECORD_OPTION = typer.Option(
+    None,
+    "--source-record",
+    help="JSON: the registry's attestation of facts SOURCE did not record (ADR 0109 §3).",
+)
+_SPLICE_LD_STORE_OPTION = typer.Option(
+    None,
+    "--ld-store",
+    help=_LD_STORE_HELP + " Required for each ancestry SOURCE's Clumps name, and no other.",
+)
+_SPLICE_SUBSET_OPTION = typer.Option(
+    None,
+    "--indexed-subset",
+    help=(
+        "NAME=PATH,POLICY: an Indexed Variant Subset SOURCE carries, its variant list (whose "
+        "sha256 must be the recorded input_sha256) and its --overflow-only policy; one each."
+    ),
+)
+_SPLICE_REASON_OPTION = typer.Option(
+    None, "--reason", help='Recorded in the lineage entry, e.g. "erratum: stores#532".'
+)
+_SPLICE_PLAN_OPTION = typer.Option(
+    False, "--plan", help="Check every refusal, print the maps and the work; write nothing."
+)
+_SPLICE_PROVE_ONLY_OPTION = typer.Option(
+    False,
+    "--prove-only",
+    help=(
+        "DESTINATION is a release this request already spliced: run its cell and answer "
+        "proofs and validate against SOURCE, with no surgery; write nothing."
+    ),
+)
+
+
+def _splice_ids(values: list[str] | None) -> list[str]:
+    return [part for value in values or [] for part in value.split(",") if part]
+
+
+def _splice_subsets(values: list[str] | None) -> dict[str, Any]:
+    """`--indexed-subset NAME=PATH,POLICY` values; a malformed or repeated one is refused."""
+    from opengwasdb.layouts.hybrid.splice import SubsetInput
+
+    subsets: dict[str, Any] = {}
+    for value in values or []:
+        name, path, policy = _splice_subset_parts(value)
+        if name in subsets:
+            raise typer.BadParameter(f"--indexed-subset names {name!r} twice")
+        subsets[name] = SubsetInput(Path(path), policy)
+    return subsets
+
+
+def _splice_subset_parts(value: str) -> tuple[str, str, str]:
+    name, _separator, rest = value.partition("=")
+    path, _comma, policy = rest.rpartition(",")
+    if not (name and path and policy):
+        raise typer.BadParameter(f"--indexed-subset {value!r} is not NAME=PATH,POLICY")
+    return name, path, policy
+
+
+@app.command("splice-release")
+def splice_release_command(
+    source: Path,
+    destination: Path,
+    drop: list[str] | None = _SPLICE_DROP_OPTION,
+    add: Path | None = _SPLICE_ADD_OPTION,
+    source_record: Path | None = _SPLICE_SOURCE_RECORD_OPTION,
+    ld_store: list[str] | None = _SPLICE_LD_STORE_OPTION,
+    indexed_subset: list[str] | None = _SPLICE_SUBSET_OPTION,
+    reason: str | None = _SPLICE_REASON_OPTION,
+    plan: bool = _SPLICE_PLAN_OPTION,
+    prove_only: bool = _SPLICE_PROVE_ONLY_OPTION,
+    n_workers: int = _VALIDATE_WORKERS_OPTION,
+) -> None:
+    """Write a new Store Release of SOURCE's Store at DESTINATION without the --drop
+    Analyses, renumbered and proven (ADR 0109). SOURCE is never written and DESTINATION
+    must not exist. Prints one JSON object to stdout: the plan with --plan, else the
+    splice's report, with the staged release's validate verdict and its post-step counts.
+    With --prove-only, DESTINATION is a release this request already wrote, proven again.
+    Progress, and each difference a proof finds, go to stderr."""
+    from opengwasdb.layouts.hybrid.splice import SpliceError, SpliceProofError
+
+    record = None if source_record is None else json.loads(source_record.read_text("utf-8"))
+    inputs: dict[str, Any] = {
+        "add": add, "drop": _splice_ids(drop), "source_record": record,
+        "ld_stores": _ld_store_mapping(ld_store) or None,
+        "indexed_subsets": _splice_subsets(indexed_subset),
+    }
+    _refuse_splice_modes(plan, prove_only, reason, source_record)
+    try:
+        report = _splice_report(source, destination, inputs, reason, plan, prove_only, n_workers)
+    except SpliceError as exc:
+        for difference in exc.differences if isinstance(exc, SpliceProofError) else []:
+            typer.echo(f"  differs: {difference}", err=True)
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(report, sort_keys=True))
+
+
+def _refuse_splice_modes(
+    plan: bool, prove_only: bool, reason: str | None, source_record: Path | None
+) -> None:
+    """Refuse an option the run would drop. Every other option takes part in --prove-only:
+    the --drop request and its pins are what the release is proven against, and
+    --n-workers is validate's. An ordinary drop accepts --source-record unused (ADR 0109
+    §12); a proof records nothing it could carry it in."""
+    if plan and prove_only:
+        raise typer.BadParameter("--plan and --prove-only are two different runs; give one")
+    if prove_only and reason is not None:
+        raise typer.BadParameter(
+            f"--reason {reason!r}: --prove-only writes nothing, so it records no reason; a "
+            "reason is the splice's, in its lineage entry"
+        )
+    if prove_only and source_record is not None:
+        raise typer.BadParameter(
+            f"--source-record {source_record}: --prove-only uses no attestation and records "
+            "none, so it would be dropped"
+        )
+
+
+def _splice_report(
+    source: Path, destination: Path, inputs: dict[str, Any], reason: str | None,
+    plan: bool, prove_only: bool, n_workers: int,
+) -> dict[str, Any]:
+    """The one JSON object `splice-release` prints: the plan, a prove-only run's report,
+    or a splice's."""
+    from opengwasdb.layouts.hybrid.splice import (
+        SpliceRequest,
+        preflight,
+        prove_staged,
+        splice_release,
+    )
+
+    if plan:
+        planned, _post_inputs = preflight(source, destination, SpliceRequest(**inputs))
+        return planned.as_dict()
+    if prove_only:
+        return prove_staged(
+            source, destination, SpliceRequest(**inputs), n_workers=n_workers
+        ).report
+    return splice_release(
+        source, destination, **inputs, reason=reason, n_workers=n_workers
+    ).report
 
 
 _FORMAT_OPTION = typer.Option(

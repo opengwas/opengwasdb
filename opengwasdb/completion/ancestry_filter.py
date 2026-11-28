@@ -79,6 +79,12 @@ def _matches(assigned: str, ancestry: str) -> bool:
     return canonical is not None and canonical == canonical_ancestry(ancestry)
 
 
+def imputes_every_analysis(analyses_rows: Any) -> bool:
+    """Whether the filter falls back to imputing every Analysis: no row carries an
+    `assigned_ancestry`. A splice refuses to change this (ADR 0109 §3)."""
+    return not any(row.get("assigned_ancestry") for row in analyses_rows)
+
+
 def derive_impute_analysis_ids(
     analyses_rows: Any,
     ancestry: str,
@@ -98,7 +104,7 @@ def derive_impute_analysis_ids(
     (issue #98).
     """
     rows = list(analyses_rows)
-    if not any(row.get("assigned_ancestry") for row in rows):
+    if imputes_every_analysis(rows):
         log.warning(
             "No assigned_ancestry on any of %d analyses: imputing all of them against "
             "the %s panel regardless of their true ancestry. If this store spans "

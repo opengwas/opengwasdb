@@ -27,6 +27,7 @@ from opengwasdb.store_reader.alid import (
 # Re-exported: opengwasdb-stores imports it from here.
 from opengwasdb.store_reader.alid import parse_canonical_alid as parse_canonical_alid
 from opengwasdb.store_reader.alid_sidecar import write_alid_sidecar
+from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.identity import normalise_chromosome
 from opengwasdb.store_reader.position_sidecar import write_position_sidecar
 from opengwasdb.store_reader.source_alid_sidecar import write_source_alid_sidecar
@@ -340,7 +341,8 @@ class VariantAxis(reader_axis.VariantAxis):
     The ALID index it opens is the one the release's `format_version` carries
     (`alid_index_kind`), read from its `manifest.json`. A directory with no manifest
     -- an axis a test or a build step has just written -- must say which version it
-    is in `format_version`; nothing is guessed from the files present.
+    is in `format_version`, and which release it numbers in `identity` (ogquery#13);
+    nothing is guessed from the files present.
     """
 
     def __init__(
@@ -349,11 +351,13 @@ class VariantAxis(reader_axis.VariantAxis):
         aliases: sqlite3.Connection | None = None,
         *,
         format_version: str | None = None,
+        identity: ReleaseIdentity | None = None,
     ):
         super().__init__(
             store_path,
             TabixVariantTable(store_path, aliases),
             format_version=format_version or _declared_format_version(Path(store_path)),
+            identity=identity,
         )
 
 

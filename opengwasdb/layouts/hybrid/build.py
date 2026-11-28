@@ -181,6 +181,7 @@ from opengwasdb.store_reader.encoding.plan import (
 )
 from opengwasdb.store_reader.enums import AssociationCoverage, CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.format import format_version_for
+from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.hybrid import (
     DENSE_SUBDIR,
     check_dense_to_shared,
@@ -2270,6 +2271,7 @@ def _flush_overflow_component(
     encoding: StoreEncoding,
     se_coefficients: np.ndarray | None,
     n_shared: int,
+    identity: ReleaseIdentity,
 ) -> int:
     """Flush the assembled overflow CSR's SE half into the zarr group the eaf
     write created, build its top-hit index, and (ADR 0060) its by-variant index.
@@ -2283,7 +2285,7 @@ def _flush_overflow_component(
     log.info("Ragged Overflow CSR flush: done in %s", format_duration(time.monotonic() - started))
     n_overflow = csr.n_associations
     log.info("Building Ragged Overflow top-hit index")
-    build_ragged_top_hit_indexes(staged.path, encoding=encoding)
+    build_ragged_top_hit_indexes(staged.path, encoding=encoding, identity=identity)
     log.info("Building Ragged Overflow by-variant index (%d variants)", n_shared)
     build_variant_index(staged.path, n_axis=n_shared)
     return n_overflow
@@ -2792,6 +2794,7 @@ def _finalise_store(
         components.encoding,
         components.se_coefficients,
         prepared.partition.n_shared,
+        ReleaseIdentity(options.store_id, options.release_id),
     )
     _write_shared_metadata(prepared, components, options, n_overflow)
     log.info(

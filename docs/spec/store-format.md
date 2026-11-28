@@ -296,7 +296,7 @@ release that was never spliced has no `lineage` key.
 | `increment_release_id` | the Increment whose Analyses it added, or `null` when it only dropped |
 | `added`, `dropped` | `analysis_id` lists; an id in both was replaced |
 | `n_analyses_before`, `n_analyses_after` | Analysis counts of the source and of this release |
-| `source_record` | `null`, or an object of key → value pairs: the facts the source did not record, attested by the registry and accepted by the owner (ADR 0109 §3). Keys: `rsid_conflict_policy`, `source_assembly`, `variant_reference_sha256`, `reference_panel_sha256` (`null` when the build took none), `ld_panel_digest`, `indexed_subsets` (name → `variant_list_path`, `overflow_only`), `attested_by`, `evidence` (the records each value was read from) |
+| `source_record` | `null`, or an object of key → value pairs: the facts the source did not record that the splice used, attested by the registry and accepted by the owner (ADR 0109 §3); `null` for a drop, which uses none (ADR 0109 §12). Keys: `rsid_conflict_policy`, `source_assembly`, `variant_reference_sha256`, `reference_panel_sha256` (`null` when the build took none), `ld_panel_digest`, `indexed_subsets` (name → `variant_list_path`, `overflow_only`), `attested_by`, `evidence` (the records each value was read from) |
 | `reason` | the operator's free text, e.g. a Release Erratum's reference, or `null` |
 | `at`, `tool`, `opengwasdb_version`, `opengwasdb_git_hash` | when and by what the splice ran |
 
@@ -3008,6 +3008,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `manifest.coverage` | release | check | the declared association coverage is one the layout can carry |
 | `manifest.format_stamp` | release | check | a 0.2 release is stamped the lowest `format_version` its features use: 0.2.2 when its indels are spelt reference first, whether or not it declares `regions.tsv`; otherwise 0.2.1 when it declares `regions.tsv`, 0.2.0 when it does not (§21.3); a release newer than 0.2.2 is not judged, and the rule warns that the package must be upgraded (§21.2) |
 | `manifest.converted_from` | release | check | a release converted by `--convert-legacy` (§21.4) lists in `provenance.converted_from.deviations` only rules a conversion records, each for the reason its record gives: `variant_table.indel_order` from a `source_format_version` before `0.2.2`, `variant_table.source_alid` where `lifted` is true, `side_tables.se_exceptions_rounded` with its counts `se_exceptions_rounded` and `se_exceptions`, `variant_table.lifted_contig` where `lifted` is true, `variant_table.source_alid` is listed and `lifted_contig_unjudged` is a positive count; any other entry fails, and is not lowered |
+| `manifest.lineage` | release | check | a spliced release's last `provenance.lineage` entry (§2b) records every key §2b names, its counts as integers and its `added` and `dropped` as lists of `analysis_id` strings (a malformed one is a finding that names it); its `n_analyses_after` equals the row count of `analyses.tsv`, and `n_analyses_before` less the number of `dropped` ids plus the number of `added` ones; every `added` id is a row, and no `dropped` id that is not also `added` is (ADR 0109 §9, #521) |
 | `sqlite.analyses_table` | release | check | `index.sqlite` holds no `analyses` table; not judged on a release that carries no `index.sqlite` |
 | `sqlite.provenance_only` | release | check | from format 0.3.0, `index.sqlite` holds no table but `completion_quality`: no `metadata`, no `variant_aliases` (ADR 0102) |
 | `variant_table.rows` | release | fold | the Store Variant Table has as many rows as the release counts variants: the rows of the ALID sidecar from format 0.3.0, the entries of `variant_offsets.npy` on an earlier release (#469) |
@@ -3207,6 +3208,53 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
     }
   }
   ```
+  It also carries `provenance`, the manifest's `provenance` object as it is (a spliced
+  release's `lineage` among it, §2b), and `n_analyses`, the row count of the release's
+  `analyses.tsv` (ADR 0109 §12). With `--fingerprint` it adds `fingerprint`, the
+  release's content fingerprint, `{"algorithm": "opengwasdb-release-fingerprint-v1",
+  "sha256": …, "n_files": …}`, the value a splice records as `source_fingerprint` (§2b,
+  ADR 0109 §9), so a registry can compare a live release with a splice's parent through
+  `info` alone. The text output is unchanged.
+- `ogdb splice-release SOURCE DESTINATION --drop ID[,ID…]` writes a new Store Release of
+  SOURCE's Store at DESTINATION without the named Analyses, physically and renumbered
+  (ADR 0109; #521). SOURCE must be a Reference-Completed Hybrid at `0.3.0`; it is never
+  written, and DESTINATION must not exist. Before anything is staged it refuses, by name,
+  a DESTINATION that is SOURCE, lies inside it or exists, an id SOURCE does not hold, one
+  named twice, a drop that leaves no Analysis or switches the ancestry filter's fallback
+  (§12, ADR 0028), a Rho Matrix estimated under another `grid_n` or `method` or whose
+  `overflow_only` record the reader refuses (#496), a kept Analysis whose
+  `completion_n_missing_total` is blank, and every missing or mismatched input of a post
+  step: `--ld-store ANCESTRY=PATH` for each ancestry SOURCE's Clumps mapped and no other,
+  each matching the identity the Clumps recorded (§18.1), and `--indexed-subset
+  NAME=PATH,POLICY` for each Indexed Variant Subset SOURCE carries, whose list's sha256 is
+  the recorded `input_sha256` and whose POLICY is an `--overflow-only` policy (§10b). A
+  drop uses no `--source-record` attestation: its lineage entry's `source_record` is
+  `null` (ADR 0109 §12). An off-panel variant that only dropped Analyses
+  observe leaves the shared axis, and every sidecar, `dense_to_shared.npy` and Overflow
+  `variant_index` are renumbered with it. Kept Dense columns and Overflow segments are
+  carried code for code; the tiers, Top-Hit Counts, Clumps, `by_variant`, each subset and
+  the overview are rebuilt by their owners; kept Rho pairs are carried byte for byte. It
+  publishes only after every kept Analysis decodes to SOURCE's values in every plane
+  (`eaf` included, where an imputed cell reads the panel's) and segment, SOURCE's own
+  question set asked of both releases and projected through the maps answers the same,
+  exactly (`eaf` included: a drop carries every kept code byte for byte), after the
+  spliced shared axis is found to be SOURCE's under the map, every dropped id is refused
+  as unknown, every removed variant is absent, and `validate`, run with the `--ld-store`
+  mapping, passes.
+  `--reason` or `--source-record` with `--prove-only` is refused: nothing is recorded to
+  carry either. The proof holds the spliced shared axis to SOURCE's under the map before
+  it opens the spliced release for any query, and refuses a mismatch there.
+  With `--prove-only` DESTINATION is a release the same request already spliced from
+  SOURCE (its last `provenance.lineage` entry says so): those proofs and `validate` run on
+  it again, nothing is written, and the same one JSON object is printed. `--plan` checks every refusal and prints one JSON object,
+  writing nothing: the maps (`analysis_map`, by `analysis_id`; `shared_map`, its
+  `n_before`, `n_after` and `n_removed`), the variants removed, and `phases`, each with
+  its `name` and the `work` it will do. Otherwise stdout is one JSON object: the plan's
+  keys, `release_id`, the `validate` verdict as `validate --format json` gives it, the
+  post-step counts (`n_associations`, every Dense cell holding a value and every Overflow
+  association; `n_top_hits`; and with Clumps `n_loci_5e8` and `n_unclumped_5e8`), the
+  proof's counts, `elapsed_s`, and `phases`, each with its `seconds`. Progress goes to
+  stderr. `--add` (#522) is refused.
 
 ### 20.2 Phenotype-SD estimation CLI interface
 

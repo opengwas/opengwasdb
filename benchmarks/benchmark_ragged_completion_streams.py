@@ -263,7 +263,9 @@ def _identities(store: Path, variant_index: np.ndarray) -> dict[str, np.ndarray]
     from opengwasdb.variants.axis import VariantAxis
 
     with closing(VariantAxis(store)) as axis:
-        found = axis.identity_by_indices(np.asarray(variant_index, dtype=np.int64))
+        found = axis.identity_by_indices(
+            np.asarray(variant_index, dtype=np.int64), expect_space=axis.index_space
+        )
     if found is None:
         raise SystemExit(f"{store} has no ALID index to read identities from")
     return found
@@ -286,8 +288,8 @@ def _region_accounting(
     src_reader, dst_reader = CsrReader.open(source), CsrReader.open(dest, requires_mask=False)
     rows = []
     for i in completed:
-        before = src_reader.inspect(Cells.analysis(i))
-        after = dst_reader.inspect(Cells.analysis(i))
+        before = src_reader.inspect(Cells.analysis(i), expect_spaces=src_reader.spaces)
+        after = dst_reader.inspect(Cells.analysis(i), expect_spaces=dst_reader.spaces)
         observed = set(_identities(source, before.variant_index)["alid"].tolist())
         ident = _identities(dest, after.variant_index)
         added = np.array([a not in observed for a in ident["alid"].tolist()], dtype=bool)
@@ -406,7 +408,10 @@ def regions_projection(args: argparse.Namespace) -> None:
         if not held:
             expected[a.analysis_id] = 0
             continue
-        identities = _identities(args.source, reader.inspect(Cells.analysis(i)).variant_index)
+        identities = _identities(
+            args.source,
+            reader.inspect(Cells.analysis(i), expect_spaces=reader.spaces).variant_index,
+        )
         expected[a.analysis_id], touched = _expected_added(panel, held, identities)
         blocks_touched |= touched
         analysis_blocks += len(touched)

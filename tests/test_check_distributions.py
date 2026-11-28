@@ -237,7 +237,7 @@ def test_the_repository_expects_its_resources_licence_and_urls() -> None:
     expected = check_distributions.expected_from_repository(REPO)
     assert "opengwasdb/readers/column_maps/gwas-ssf.toml" in expected.tracked
     assert expected.licence_expression == "GPL-3.0-only"
-    assert expected.requirements == {"ogquery": frozenset({">=0.5", "<0.6"})}
+    assert expected.requirements == {"ogquery": frozenset({">=0.6", "<0.7"})}
     assert expected.licence_text.lstrip().startswith(b"GNU GENERAL PUBLIC LICENSE\n")
     assert expected.sdist_top_level == {
         "PKG-INFO",

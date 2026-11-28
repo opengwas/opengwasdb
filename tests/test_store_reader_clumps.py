@@ -48,7 +48,7 @@ def test_a_declared_tier_reads_its_clumps_and_one_analysis_reads_its_slice(
     sizes = np.diff(offsets)
     assert (sizes > 0).sum() > 1, "the fixture must have more than one Analysis with rows"
     for index in range(len(offsets) - 1):
-        part = tier.clumps(index)
+        part = tier.clumps(index, expect_space=tier.index_space)
         assert part is not None
         a, b = offsets[index], offsets[index + 1]
         assert part.lead.tolist() == whole.lead[a:b].tolist()
@@ -117,7 +117,7 @@ def test_each_malformed_or_undeclared_group_is_refused_by_name(
     with pytest.raises(MalformedClumps, match=named):
         tier.clumps()
     with pytest.raises(MalformedClumps, match=named):
-        tier.clumps(0)
+        tier.clumps(0, expect_space=tier.index_space)
 
 
 # ── the manifest entry ───────────────────────────────────────────────────────

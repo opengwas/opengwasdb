@@ -46,7 +46,7 @@ def attribute(
     blocks = _blocks(store)
     axis = store.variant_axis(aliases=False)
     try:
-        records = axis.by_indices(rows.tolist())
+        records = axis.by_indices(rows.tolist(), expect_space=axis.index_space)
     finally:
         axis.close()
     counted: Counter[tuple[int, str]] = Counter()

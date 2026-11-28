@@ -254,7 +254,7 @@ def _make_reader(task: _BlockTask):
             src_variant_axis.close()
 
         def read(ai: int) -> tuple[np.ndarray, np.ndarray]:
-            obs = source.read(Cells.analysis(ai))
+            obs = source.read(Cells.analysis(ai), expect_spaces=source.spaces)
             observed = _observed_alid_maps(obs, src_alids)
 
             z_dense = np.array(
@@ -1263,7 +1263,7 @@ def _observed_rows(
 
     D1: the reader refuses a source cell the presence rule calls invalid,
     whatever completes the Analysis."""
-    held = source.read(Cells.analysis(ai))
+    held = source.read(Cells.analysis(ai), expect_spaces=source.spaces)
     obs, found = _admitted_observed(held)
     _warn_observed_duplicates(ai, held, found, src_alids)
     return obs, src_idx_remap[np.asarray(obs.variant_index, dtype=np.int64)]
@@ -1688,10 +1688,6 @@ def _run_completion(
         se_exceptions = _write_completed_zarr(
             staged, encode_plan, csr, state.src_analyses, len(axis.variants), n_workers
         )
-        _write_top_hits_and_analyses(
-            staged, state, encode_plan, ancestry=ancestry, left_out=csr.left_out,
-            source_format_version=source_format_version,
-        )
         staged.write_manifest(
             _completed_manifest(
                 manifest, staged=staged, source_format_version=source_format_version,
@@ -1700,6 +1696,10 @@ def _run_completion(
                 panel_placement=plan.panel_placement, csr=csr, encode_plan=encode_plan,
                 se_exceptions=se_exceptions,
             )
+        )
+        _write_top_hits_and_analyses(
+            staged, state, encode_plan, ancestry=ancestry, left_out=csr.left_out,
+            source_format_version=source_format_version,
         )
         return _completion_result(dst, state, axis, csr, plan)
 

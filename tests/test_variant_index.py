@@ -277,10 +277,10 @@ def test_variant_shapes_match_analysis_side_oracle(
 def test_the_reader_recovers_each_rows_variant_from_the_offsets(observed_ssf: Path) -> None:
     reader = ByVariantReader(observed_ssf)
     for variant in range(reader.n_axis):
-        first, last = reader.rows_for_variant(variant)
+        first, last = reader.rows_for_variant(variant, expect_space=reader.index_space)
         if first == last:
             continue
-        decoded = reader.decode(variant, variant, first, last)
+        decoded = reader.decode(variant, variant, first, last, expect_space=reader.index_space)
         assert np.all(decoded["variant_index"] == variant)
         ordered = np.asarray(decoded["analysis_index"])
         assert np.all(np.diff(ordered) >= 0), "a variant's rows must be Analysis-ascending"
@@ -289,8 +289,8 @@ def test_the_reader_recovers_each_rows_variant_from_the_offsets(observed_ssf: Pa
 def test_a_range_block_holds_only_the_ranges_variants(observed_ssf: Path) -> None:
     reader = ByVariantReader(observed_ssf)
     low, high = 0, reader.n_axis - 1
-    first, last = reader.rows_for_variant_range(low, high)
-    decoded = reader.decode(low, high, first, last)
+    first, last = reader.rows_for_variant_range(low, high, expect_space=reader.index_space)
+    decoded = reader.decode(low, high, first, last, expect_space=reader.index_space)
     assert len(decoded["z"]) == last - first
     assert decoded["variant_index"].min() >= low
     assert decoded["variant_index"].max() <= high
