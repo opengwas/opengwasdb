@@ -18,10 +18,18 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Final, Protocol
+from enum import StrEnum
+from typing import Any, Final, assert_never
 
-from ogquery.cpra import PositionOutsideContig, trim_alleles
-from ogquery.identity import is_primary_contig, normalise_chromosome
+from ogquery.cpra import (
+    CpraResult,
+    CpraStatus,
+    PositionOutsideContig,
+    ReferenceSequence,
+    ShortReferenceRead,
+    to_cpra,
+)
+from ogquery.identity import VALID_BASES, is_primary_contig, normalise_chromosome
 
 #: One lifted base: ``(target contig, position, strand)``.
 MappedBase = tuple[str, int, str]
@@ -55,14 +63,20 @@ def reverse_complement(allele: str) -> str:
 
 # ── An indel's span projection (ADR 0108 §3, §7; #517) ───────────────────────────────
 
-#: The chain places the span's first base nowhere, or its two ends in two blocks.
-SPAN_UNPLACED: Final = "lift_unmapped"
-#: The span lands on an alt, random or unplaced contig (#376).
-SPAN_OFF_PRIMARY: Final = "lift_off_primary"
-#: The declared REF, projected, is not what GRCh38 carries at the projected position.
-SPAN_REFERENCE_MISMATCH: Final = "lift_reference_mismatch"
-#: The span, or the base it is re-anchored on, leaves its contig or is not A/C/G/T.
-SPAN_OFF_SEQUENCE: Final = "allele_not_reference"
+
+class SpanDrop(StrEnum):
+    """Why an indel's span projection names no variant: the Admission reason its rows
+    are dropped and counted under (spec §4.0, §4.1). Each value is
+    `opengwasdb.admission.rules.Reason`'s own string."""
+
+    #: The chain places the span's first base nowhere, or its two ends in two blocks.
+    LIFT_UNMAPPED = "lift_unmapped"
+    #: The span lands on an alt, random or unplaced contig (#376).
+    LIFT_OFF_PRIMARY = "lift_off_primary"
+    #: The declared REF, projected, is not what GRCh38 carries at the projected position.
+    LIFT_REFERENCE_MISMATCH = "lift_reference_mismatch"
+    #: The span, or the base it is re-anchored on, leaves its contig or is not A/C/G/T.
+    ALLELE_NOT_REFERENCE = "allele_not_reference"
 
 
 @dataclass(frozen=True)
@@ -91,21 +105,13 @@ class ChainBlock:
 BlockLookup = Callable[[str, int], ChainBlock | None]
 
 
-class IndelSequence(Protocol):
-    """The release assembly's sequence, as an indel's projection reads it."""
-
-    def fetch(self, chrom: str, start: int, end: int) -> str: ...
-
-
-_Sequence = IndelSequence
-
-
 @dataclass(frozen=True)
-class ProjectedIndel:
-    """An indel as it reads on GRCh38, anchored as VCF anchors one: ``ref`` is the
-    projected declared REF, checked against the sequence, and ``alt`` the other allele,
-    both re-anchored on the base to their left when a reverse-strand block moved the
-    shared base to their right. Not yet left-shifted: `ogquery.cpra.to_cpra` does that."""
+class PlacedIndel:
+    """Where a lift places an indel, before anything is checked or normalised: its REF
+    span's leftmost GRCh38 position, its alleles as GRCh38's strand reads them
+    (reverse-complemented on a ``-`` block, ``ref`` the source's declared REF), and, on a
+    ``-`` block, re-anchored on the base to their left, which reversal moved to their
+    right. A lift collision is judged on this placement (spec §4.0)."""
 
     chromosome: str
     position: int
@@ -114,96 +120,115 @@ class ProjectedIndel:
     strand: str
 
 
-def project_indel_span(
-    blocks: BlockLookup, seq: _Sequence, chrom: str, pos: int, ref: str, alt: str
-) -> ProjectedIndel | str:
-    """The indel ``chrom:pos:ref:alt`` (``ref`` its declared REF) projected onto GRCh38,
-    or the Admission reason it is dropped (ADR 0108 §3).
+@dataclass(frozen=True)
+class ProjectedIndel:
+    """An indel projected onto GRCh38 (ADR 0108 §3): placed, its REF checked against
+    GRCh38, and normalised by ogquery (`to_cpra`): ``ref`` is GRCh38's, left-shifted."""
 
-    Its REF span must lie in one chain block, both ends (`SPAN_UNPLACED`), on a primary
-    contig (`SPAN_OFF_PRIMARY`). On a ``-`` block both alleles are reverse-complemented.
-    The projected REF must be the sequence's at the projected position
-    (`SPAN_REFERENCE_MISMATCH`). The shared bases are then trimmed, and an allele left
-    empty is re-anchored on the sequence's base to the left (`SPAN_OFF_SEQUENCE` where
-    there is none)."""
+    chromosome: str
+    position: int
+    ref: str
+    alt: str
+    strand: str
+
+
+def place_indel_span(
+    blocks: BlockLookup, seq: ReferenceSequence, chrom: str, pos: int, ref: str, alt: str
+) -> PlacedIndel | SpanDrop:
+    """ADR 0108 §3's first three steps for the indel ``chrom:pos:ref:alt``: its REF span
+    placed in one chain block, both ends (`SpanDrop.LIFT_UNMAPPED`), on a primary contig
+    (`SpanDrop.LIFT_OFF_PRIMARY`); its alleles reverse-complemented on a ``-`` block and
+    re-anchored on GRCh38's base to their left (`SpanDrop.ALLELE_NOT_REFERENCE` where
+    there is none, or it is not A, C, G or T). Nothing is trimmed: a build's lift places
+    the site here, and the CPRA owner checks its REF and normalises it, as
+    `project_indel_span` does."""
     placed = _placed_span(blocks, chrom, pos, len(ref))
-    if isinstance(placed, str):
+    if isinstance(placed, SpanDrop):
         return placed
     target, start1, strand = placed
-    if strand == "-":
-        ref, alt = reverse_complement(ref), reverse_complement(alt)
-    carried = _read(seq, target, start1, len(ref))
-    if carried is None:
-        return SPAN_OFF_SEQUENCE
-    if carried != ref:
-        return SPAN_REFERENCE_MISMATCH
-    return _anchored(seq, target, start1, ref, alt, strand)
+    if strand == "+":
+        return PlacedIndel(target, start1, ref, alt, strand)
+    anchor = _anchor_base(seq, target, start1)
+    if anchor is None:
+        return SpanDrop.ALLELE_NOT_REFERENCE
+    projected_ref, projected_alt = reverse_complement(ref), reverse_complement(alt)
+    return PlacedIndel(target, start1 - 1, anchor + projected_ref, anchor + projected_alt, strand)
+
+
+def project_indel_span(
+    blocks: BlockLookup, seq: ReferenceSequence, chrom: str, pos: int, ref: str, alt: str
+) -> ProjectedIndel | SpanDrop:
+    """The indel ``chrom:pos:ref:alt`` (``ref`` its declared REF) projected onto GRCh38,
+    or the `SpanDrop` that names why not (ADR 0108 §3), in the ADR's order: placed and
+    re-anchored (`place_indel_span`); then its projected REF checked against GRCh38
+    (`SpanDrop.LIFT_REFERENCE_MISMATCH`, or `SpanDrop.ALLELE_NOT_REFERENCE` for a span
+    off the sequence) and normalised, both by ogquery's `to_cpra`, which reads ``seq``
+    through `ReferenceSequence.fetch` and raises its own errors."""
+    placed = place_indel_span(blocks, seq, chrom, pos, ref, alt)
+    if isinstance(placed, SpanDrop):
+        return placed
+    result = to_cpra(
+        placed.chromosome, placed.position, placed.ref, placed.alt,
+        sequence=seq, declared_ref="a1",
+    )
+    if result.status is not CpraStatus.OK:
+        return _span_drop(result.status)
+    return _projected(result, placed.strand)
+
+
+def _projected(result: CpraResult, strand: str) -> ProjectedIndel:
+    """A formed `CpraResult` as the indel it projects to."""
+    chrom, pos, ref, alt = result.chrom, result.pos, result.ref, result.alt
+    if chrom is None or pos is None or ref is None or alt is None:
+        raise ValueError(f"to_cpra formed {result.cpra} without its fields")
+    return ProjectedIndel(chrom, pos, ref, alt, strand)
+
+
+def _span_drop(status: CpraStatus) -> SpanDrop:
+    """The `SpanDrop` of a declared indel `to_cpra` formed no CPRA for: every status is
+    mapped, and one a declared indel never gets raises."""
+    match status:
+        case CpraStatus.REF_MISMATCH:
+            return SpanDrop.LIFT_REFERENCE_MISMATCH
+        case CpraStatus.OFF_SEQUENCE:
+            return SpanDrop.ALLELE_NOT_REFERENCE
+        case CpraStatus.OK | CpraStatus.ALLELE_NOT_REFERENCE | CpraStatus.INDEL_UNRESOLVED:
+            raise ValueError(f"to_cpra answered {status} for a declared indel: no drop names it")
+        case _:
+            assert_never(status)
 
 
 def _placed_span(
     blocks: BlockLookup, chrom: str, pos: int, length: int
-) -> tuple[str, int, str] | str:
+) -> tuple[str, int, str] | SpanDrop:
     """``(target contig label, 1-based leftmost position, strand)`` of the span, or why not."""
     first, last = pos - 1, pos - 1 + length - 1
     block = blocks(chrom, first)
     if block is None or blocks(chrom, last) != block:
-        return SPAN_UNPLACED
+        return SpanDrop.LIFT_UNMAPPED
     target = block.target[3:] if block.target.lower().startswith("chr") else block.target
     if not is_primary_contig(target):
-        return SPAN_OFF_PRIMARY
+        return SpanDrop.LIFT_OFF_PRIMARY
     leftmost = min(block.target_of(first), block.target_of(last))
     return normalise_chromosome(target), leftmost + 1, block.strand
 
 
-def _anchored(
-    seq: _Sequence, target: str, start1: int, ref: str, alt: str, strand: str
-) -> ProjectedIndel | str:
-    position, ref, alt = trim_alleles(start1, ref, alt, keep=0)
-    if not ref or not alt:
-        base = _read(seq, target, position - 1, 1)
-        if base is None:
-            return SPAN_OFF_SEQUENCE
-        position, ref, alt = position - 1, base + ref, base + alt
-    return ProjectedIndel(target, position, ref, alt, strand)
-
-
-def _read(seq: _Sequence, chrom: str, start1: int, length: int) -> str | None:
-    """``length`` bases from the 1-based ``start1``, or None off the contig or not A/C/G/T."""
-    if start1 < 1:
+def _anchor_base(seq: ReferenceSequence, chrom: str, start1: int) -> str | None:
+    """GRCh38's base before the 1-based ``start1``, read through ``seq.fetch``: None where
+    there is none (the span starts the contig) or it is not A, C, G or T. A sequence that
+    answers with another number of bases is broken, and raises ogquery's
+    `ShortReferenceRead`."""
+    if start1 < 2:
         return None
     try:
-        bases = seq.fetch(chrom, start1 - 1, start1 - 1 + length)
+        base = seq.fetch(chrom, start1 - 2, start1 - 1)
     except PositionOutsideContig:
         return None
-    return bases if len(bases) == length and set(bases) <= set("ACGT") else None
-
-
-def lifted_indel(
-    blocks: BlockLookup, seq: IndelSequence, chrom: str, pos: int, ref: str, alt: str
-) -> ProjectedIndel | None:
-    """Where a build's lift places the indel ``chrom:pos:ref:alt``, or None where the
-    chain does not keep its REF span in one block (`lift_unmapped`).
-
-    A span `project_indel_span` places and checks is returned anchored. One it places
-    but cannot keep is returned as projected, untrimmed, for the rule downstream that
-    names its reason: on an alt contig, the lift's off-primary rule (`lift_off_primary`);
-    a REF GRCh38 does not carry, or a span off the sequence, the CPRA owner's, which
-    compares the whole projected REF (`lift_reference_mismatch`,
-    `allele_not_reference`)."""
-    placed = _placed_span(blocks, chrom, pos, len(ref))
-    if placed == SPAN_UNPLACED:
-        return None
-    checked = project_indel_span(blocks, seq, chrom, pos, ref, alt)
-    if isinstance(checked, ProjectedIndel):
-        return checked
-    first = blocks(chrom, pos - 1)
-    if first is None:  # `_placed_span` placed it; a lookup that changed its mind places none
-        return None
-    target = first.target[3:] if first.target.lower().startswith("chr") else first.target
-    leftmost = min(first.target_of(pos - 1), first.target_of(pos - 1 + len(ref) - 1)) + 1
-    if first.strand == "-":
-        ref, alt = reverse_complement(ref), reverse_complement(alt)
-    return ProjectedIndel(target, leftmost, ref, alt, first.strand)
+    if len(base) != 1:
+        raise ShortReferenceRead(
+            f"{chrom}:{start1 - 1}: the reference sequence answered {base!r} for one base"
+        )
+    return base if base in VALID_BASES else None
 
 
 def pyliftover_blocks(engine: Any) -> BlockLookup:

@@ -24,10 +24,10 @@ from opengwasdb.variants.cpra import (
     CONTIG_NOT_PRIMARY,
     LIFT_REFERENCE_MISMATCH,
     REF_MISMATCH,
+    CpraDrop,
     CpraGenome,
     held_label,
 )
-from opengwasdb.variants.normalise import LiftedOffPrimary
 
 #: The bases a table is indexed by; any other byte (an `N`, a gap) is code 4.
 _BASES = "ACGT"
@@ -124,7 +124,7 @@ def settle_snvs(sites: SnvSites, *, genome: CpraGenome) -> SnvVerdicts:
     reason[mismatch & ~sites.lifted] = REF_MISMATCH
     reason[mismatch & sites.lifted] = LIFT_REFERENCE_MISMATCH
     reason[off & ~sites.lifted] = CONTIG_NOT_PRIMARY
-    reason[off & sites.lifted] = LiftedOffPrimary.reason
+    reason[off & sites.lifted] = CpraDrop.LIFT_OFF_PRIMARY
     formed = ~off & ((outcome == _EFFECT_IS_ALT) | (outcome == _EFFECT_IS_REF))
     effect_is_alt = formed & (outcome == _EFFECT_IS_ALT)
     effect_upper, other_upper = sites.effect & 0xDF, sites.other & 0xDF

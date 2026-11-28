@@ -22,6 +22,8 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
 
+from ogquery.cpra import ReferenceSequence
+
 from opengwasdb.build.liftover import lifted_positions
 from opengwasdb.readers.registry import SourceSpec, open_source
 from opengwasdb.store_reader.identity import (
@@ -68,7 +70,6 @@ from opengwasdb.variants.routing.union import (
     materialize_site_union,
 )
 from opengwasdb.variants.rsid import RsidConflictPolicy
-from opengwasdb.variants.span_lift import IndelSequence
 
 log = logging.getLogger(__name__)
 
@@ -152,6 +153,7 @@ class VariantRouting:
         placed_every_site: bool = False,
         observed: Mapping[SourceKey, str] | None = None,
         plain_reference: bool = False,
+        effect_is_alt: Mapping[SourceKey, bool] | None = None,
     ) -> None:
         if plain_reference and observed is None:
             raise ValueError(
@@ -169,6 +171,12 @@ class VariantRouting:
         self.lifted_away = lifted_away
         self.lift_drops = lift_drops if lift_drops is not None else LiftDrops()
         self.placed_every_site = placed_every_site
+        self._effect_is_alt = effect_is_alt
+
+    @property
+    def keys_cpras(self) -> bool:
+        """Whether the routing's keys are CPRAs (format 0.4.0, #517), not 0.3 ALIDs."""
+        return self._effect_is_alt is not None
 
     def _sites(self) -> Mapping[SourceKey, str]:
         if self._site_alid is None:
@@ -177,8 +185,19 @@ class VariantRouting:
 
     @cached_property
     def alids(self) -> list[str]:
-        """Every ALID the authority routes to, unique and in genomic order."""
+        """Every ALID the authority routes to, unique and in genomic order. A CPRA
+        routing's keys are CPRAs, which it names `cpras` and refuses to call ALIDs."""
+        if self.keys_cpras:
+            raise ValueError("this routing's keys are CPRAs (format 0.4.0): read cpras")
         return sorted_alids(self._axis if self._axis is not None else self.reached_alids)
+
+    @cached_property
+    def cpras(self) -> list[str]:
+        """Every CPRA a CPRA routing routes to, unique and in genomic order. A 0.3
+        routing's keys are ALIDs, and it refuses to call them CPRAs."""
+        if not self.keys_cpras:
+            raise ValueError("this routing's keys are 0.3 ALIDs: read alids")
+        return sorted_alids(self.reached_alids)
 
     @cached_property
     def reached_alids(self) -> frozenset[str]:
@@ -221,11 +240,14 @@ class VariantRouting:
         counted. Consumes the site map, so it runs once.
         """
         table = RouteTable.build(
-            self._sites(), self._reoriented, axes, keep_unmatched=keep_unmatched
+            self._sites(), self._reoriented, axes, keep_unmatched=keep_unmatched,
+            effect_is_alt=self._effect_is_alt,
         )
         self._site_alid = None
         self._observed = None
         self._reoriented = ()
+        if self._effect_is_alt is not None:  # still a CPRA routing; the table holds it now
+            self._effect_is_alt = {}
         return table
 
 
@@ -343,13 +365,14 @@ def _route_by_union(
         lifted_away=placed.away,
         lift_drops=LiftDrops.of(placed.collisions, rsid_by_site.lifted),
         placed_every_site=True,
+        effect_is_alt=placed.effect_is_alt,
     )
 
 
 def _place_union_pass(
     union_pass: _UnionPass,
     authority: LiftedUnion | FromReference,
-    sequence: IndelSequence | None = None,
+    sequence: ReferenceSequence | None = None,
 ) -> tuple[UnionPlacement, SiteNames, SuppliedCoordinates]:
     """Pass 1's union placed on GRCh38: the placement, each site's first-named rsid, and
     the coordinates the union read, recorded before anything is placed (#261)."""
@@ -382,6 +405,7 @@ def _settled(placed: UnionPlacement, cpra: CpraSettlement) -> UnionPlacement:
         reoriented=set(settled.reoriented),
         away={**placed.away, **settled.unformed},
         lifted=placed.lifted & settled.lookup.keys(),
+        effect_is_alt=settled.effect_is_alt,
     )
 
 

@@ -22,8 +22,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass
-from typing import Literal, Protocol
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Literal, Protocol, assert_never
 
 import numpy as np
 from ogquery.cpra import CpraStatus, ReferenceSequence, to_cpra
@@ -35,13 +36,27 @@ from opengwasdb.variants.normalise import LiftedOffPrimary, UndeclaredReference
 #: Which of a site's two alleles its source declares the genome's reference, if either.
 Declared = Literal["effect", "other"] | None
 
-#: The Admission reasons spec §4.0 adds in `admission/17` (their strings; the `Reason`
-#: members are `opengwasdb.admission.rules`'). Each is logged by source key.
-REF_MISMATCH = "ref_mismatch"
-ALLELE_NOT_REFERENCE = "allele_not_reference"
-INDEL_REFERENCE_MISMATCH = "indel_reference_mismatch"
-LIFT_REFERENCE_MISMATCH = "lift_reference_mismatch"
-CONTIG_NOT_PRIMARY = "contig_not_primary"
+
+class CpraDrop(StrEnum):
+    """The Admission reason a site that forms no CPRA is dropped and counted under (spec
+    §4.0's table): the five `admission/17` adds, and the two older ones the table names.
+    Each value is `opengwasdb.admission.rules.Reason`'s own string, which this layer
+    cannot import; a test holds the two equal."""
+
+    REF_MISMATCH = "ref_mismatch"
+    ALLELE_NOT_REFERENCE = "allele_not_reference"
+    INDEL_REFERENCE_MISMATCH = "indel_reference_mismatch"
+    LIFT_REFERENCE_MISMATCH = "lift_reference_mismatch"
+    CONTIG_NOT_PRIMARY = "contig_not_primary"
+    INDEL_REFERENCE_UNDECLARED = UndeclaredReference.reason
+    LIFT_OFF_PRIMARY = LiftedOffPrimary.reason
+
+
+REF_MISMATCH = CpraDrop.REF_MISMATCH
+ALLELE_NOT_REFERENCE = CpraDrop.ALLELE_NOT_REFERENCE
+INDEL_REFERENCE_MISMATCH = CpraDrop.INDEL_REFERENCE_MISMATCH
+LIFT_REFERENCE_MISMATCH = CpraDrop.LIFT_REFERENCE_MISMATCH
+CONTIG_NOT_PRIMARY = CpraDrop.CONTIG_NOT_PRIMARY
 
 
 class CpraGenome(ReferenceSequence, Protocol):
@@ -66,14 +81,16 @@ class SourceSite:
     either), and whether its position was projected from another assembly by a lift.
 
     A lifted site's ``chromosome``, ``position`` and alleles are the projected ones, on
-    GRCh38; its reverse-strand alleles are already complemented (spec §4.0, §5)."""
+    GRCh38; its reverse-strand alleles are already complemented (spec §4.0, §5).
+    ``declared`` and ``lifted`` have no default: a site whose source declares nothing
+    says so (``declared=None``), so a forgotten declaration fails where it is made."""
 
     chromosome: str
     position: int
     effect: str
     other: str
-    declared: Declared = None
-    lifted: bool = False
+    declared: Declared = field(kw_only=True)
+    lifted: bool = field(kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +104,7 @@ class CpraVerdict:
     ref: str | None
     alt: str | None
     effect_is_alt: bool | None
-    reason: str | None
+    reason: CpraDrop | None
 
     @property
     def formed(self) -> bool:
@@ -101,7 +118,7 @@ _DECLARED_REF: dict[Declared, Literal["a1", "a2"] | None] = {
 }
 
 
-def _dropped(reason: str) -> CpraVerdict:
+def _dropped(reason: CpraDrop) -> CpraVerdict:
     return CpraVerdict(None, None, None, None, reason)
 
 
@@ -112,15 +129,19 @@ def canonical_cpra(
     other: str,
     *,
     genome: CpraGenome,
-    declared: Declared = None,
-    lifted: bool = False,
+    declared: Declared,
+    lifted: bool,
 ) -> CpraVerdict:
     """The CPRA of one source site, or the Admission reason it has none (spec §4.0).
+
+    ``declared`` names the allele the source declares the reference, or is None where it
+    declares neither; it has no default, so a caller says which (ADR 0108 §7).
 
     Malformed alleles (empty, outside A/C/G/T, the two alike) raise ogquery's
     identity errors: a reader drops such a row before it reaches a site. A primary
     contig ``genome`` does not hold raises `GenomeLacksContig`."""
-    return _settle(SourceSite(chromosome, position, effect, other, declared, lifted), genome)
+    site = SourceSite(chromosome, position, effect, other, declared=declared, lifted=lifted)
+    return _settle(site, genome)
 
 
 def settle_sites(
@@ -150,7 +171,7 @@ def _settle(
 def _decided(site: SourceSite, label: str | None, sequence: ReferenceSequence) -> CpraVerdict:
     """`to_cpra`'s verdict on ``site``, whose primary contig is ``label`` (None: off it)."""
     if label is None:
-        return _dropped(LiftedOffPrimary.reason if site.lifted else CONTIG_NOT_PRIMARY)
+        return _dropped(CpraDrop.LIFT_OFF_PRIMARY if site.lifted else CONTIG_NOT_PRIMARY)
     effect, other = normalise_allele(site.effect), normalise_allele(site.other)
     result = to_cpra(
         label, site.position, effect, other,
@@ -220,15 +241,32 @@ class _Settler:
         return CpraVerdict(cpra, decided.ref, decided.alt, decided.effect_is_alt, None)
 
 
-def _reason(status: CpraStatus, site: SourceSite, *, indel: bool) -> str:
-    """Spec §4.0's mapping of a `to_cpra` status onto the table's Admission reasons."""
-    if status is CpraStatus.REF_MISMATCH:
-        if site.lifted:
-            return LIFT_REFERENCE_MISMATCH
-        return INDEL_REFERENCE_MISMATCH if indel else REF_MISMATCH
-    if status is CpraStatus.INDEL_UNRESOLVED:
-        return UndeclaredReference.reason
-    return ALLELE_NOT_REFERENCE  # ALLELE_NOT_REFERENCE and OFF_SEQUENCE
+class FormedIsNoDrop(ValueError):
+    """`to_cpra` formed a CPRA, which no Admission reason names: a caller's bug."""
+
+
+def drop_reason(status: CpraStatus, *, lifted: bool, indel: bool) -> CpraDrop:
+    """Spec §4.0's mapping of a `to_cpra` status onto the table's Admission reasons, by
+    the site's shape and whether it was lifted: every status that forms none has one, and
+    `CpraStatus.OK`, which forms one, raises (`FormedIsNoDrop`). A status ogquery adds
+    fails type-checking here until it is mapped."""
+    match status:
+        case CpraStatus.REF_MISMATCH:
+            if lifted:
+                return CpraDrop.LIFT_REFERENCE_MISMATCH
+            return CpraDrop.INDEL_REFERENCE_MISMATCH if indel else CpraDrop.REF_MISMATCH
+        case CpraStatus.INDEL_UNRESOLVED:
+            return CpraDrop.INDEL_REFERENCE_UNDECLARED
+        case CpraStatus.ALLELE_NOT_REFERENCE | CpraStatus.OFF_SEQUENCE:
+            return CpraDrop.ALLELE_NOT_REFERENCE
+        case CpraStatus.OK:
+            raise FormedIsNoDrop("a formed CPRA is not dropped: it has no Admission reason")
+        case _:
+            assert_never(status)
+
+
+def _reason(status: CpraStatus, site: SourceSite, *, indel: bool) -> CpraDrop:
+    return drop_reason(status, lifted=site.lifted, indel=indel)
 
 
 def _snv_positions(

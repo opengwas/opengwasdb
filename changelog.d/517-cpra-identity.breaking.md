@@ -22,18 +22,35 @@
   `to_cpra`.
 - **Variant Routing routes to CPRAs, signed for ALT, when given the byte genome (issue
   #517, spec §4.0, §5).** `route_variants(..., cpra=CpraSettlement(genome,
-  declares_reference))` settles every placed site once, after the lift and its
-  collision rule, and each routing entry carries the flip that signs the site's rows
-  for ALT: the reader's own (for the 0.3 A1) composed with the site's
+  declarations))` settles every placed site once for each declaration it was sighted
+  under, after the lift and its collision rule, and each routing entry carries whether
+  the site's effect allele is ALT (`RouteTable.entry`) beside the flip that signs its
+  rows for ALT: the reader's own (for the 0.3 A1) composed with the site's
   (`readers.orientation.routed_swap`), a reverse-strand lift's alleles read on
   GRCh38's strand. A site that forms no CPRA is dropped and counted under its
-  `admission/17` reason, as a lift's drops are. No builder passes it yet.
+  `admission/17` reason (`variants.cpra.CpraDrop`, mapped from every `to_cpra` status),
+  as a lift's drops are. A builder notes how each source declares each site
+  (`SiteDeclarations`); a tuple one source declares and another does not, settled two
+  ways, is refused (`DeclarationsDisagree`) until Pass 2's rows carry their
+  declaration. A CPRA routing names its keys `cpras` and refuses to call them `alids`.
+  `canonical_cpra` and `SourceSite` take the declaration and the lift with no default.
+  No builder passes it yet.
 - **A CPRA build lifts an indel by its span (issue #517, ADR 0108 §3).**
   `span_lift.project_indel_span` places an indel's REF span in one chain block, both
-  ends, reverse-complements it on a reverse-strand block, checks the projected REF
-  against GRCh38 and re-anchors it on the base to its left; the CPRA owner then
-  left-shifts it. A span the chain breaks is `lift_unmapped`, one on an alt contig
-  `lift_off_primary`, a REF GRCh38 does not carry `lift_reference_mismatch`. Without
-  a byte genome (a 0.3 build) an hg19 indel still refuses the lift.
+  ends, reverse-complements it on a reverse-strand block and re-anchors it on the base
+  to its left (`place_indel_span`), then has ogquery's `to_cpra` check the projected
+  REF against GRCh38 and left-shift it, in that order. A build's lift stops at the
+  placement, on which a lift collision is judged, so two spellings of one indel placed
+  apart meet at one CPRA; the CPRA owner checks and normalises each when its site is
+  settled. A span the chain breaks is `lift_unmapped`, one on an alt contig
+  `lift_off_primary`, a REF GRCh38 does not carry `lift_reference_mismatch`, a span
+  with no base to re-anchor on `allele_not_reference` (`SpanDrop`), and the reason
+  reaches Admission. Without a byte genome (a 0.3 build) an hg19 indel still refuses
+  the lift.
 - **The union's SNVs are settled in bulk** (`variants.cpra_bulk.settle_snvs`):
   `to_cpra`'s 160 SNV answers tabulated once and looked up with numpy.
+- **A file's SHA-256 has one owner, `opengwasdb.model.digests.compute_file_sha256`**
+  (re-exported from `build.resolve_manifest`), which the byte genome's provenance calls.
+- **`variants.axis.alid_record`** narrows ogquery's `VariantRecord | CpraVariantRecord`
+  to the 0.3 series' record at each caller that reads an ALID, refusing a 0.4.0 record
+  (`NotAnAlidRecord`) rather than reading a CPRA as one.

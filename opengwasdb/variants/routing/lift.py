@@ -40,9 +40,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
 
+from ogquery.cpra import ReferenceSequence
+
 from opengwasdb.build.liftover import (
     LiftedRow,
-    lift_hg19_to_hg38,
+    lift_hg19_to_hg38_spans,
     lifted_rows,
     statistics_swap,
 )
@@ -58,7 +60,7 @@ from opengwasdb.variants.routing.keys import (
     routing_key,
     split_raw_site_key,
 )
-from opengwasdb.variants.span_lift import IndelSequence
+from opengwasdb.variants.span_lift import SpanDrop
 
 log = logging.getLogger(__name__)
 
@@ -170,8 +172,9 @@ class UnionPlacement(NamedTuple):
     """`place_union`'s result: the union's site lookup, the keys the lift
     re-oriented (#284), the routing keys both assemblies declared (#255), the
     routing keys of the sites the lift placed where no Store row can be, each with
-    its Admission reason (#376, #410), the lift collisions it dropped (#325), and the
-    sites of ``lookup`` a lift placed (#517: their declared REF is checked as lifted)."""
+    its Admission reason (#376, #410), the lift collisions it dropped (#325), the
+    sites of ``lookup`` a lift placed (#517: their declared REF is checked as lifted),
+    and, once settled to CPRAs, whether each site's effect allele is ALT (#517)."""
 
     lookup: SourceLookup
     reoriented: ReorientedKeys
@@ -179,6 +182,9 @@ class UnionPlacement(NamedTuple):
     away: Mapping[str, str]
     collisions: LiftCollisions
     lifted: frozenset[SourceKey] = frozenset()
+    #: On a CPRA routing, whether each placed site's effect allele is its CPRA's ALT
+    #: (spec §5: carried on its routing entry); None on a 0.3 routing.
+    effect_is_alt: Mapping[SourceKey, bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -190,7 +196,8 @@ class SitePlacement:
     re-oriented: their stored alleles call the other allele A1, so a z signed
     by the source must be negated and an EAF complemented (issue #284).
     ``away`` holds the sites the lift placed where no Store row can be, each with
-    its Admission reason (`split_lifted`): they are in neither ``alid`` nor
+    its Admission reason (`split_lifted`), and, on a CPRA build, each indel its span
+    projection dropped (`SpanDrop`, #517): they are in neither ``alid`` nor
     ``reoriented``, and a build drops and counts their rows (#376, #410).
     ``collisions`` holds the sites dropped because another source locus reached
     the same ALID, by that ALID:
@@ -199,7 +206,7 @@ class SitePlacement:
 
     alid: SourceLookup
     reoriented: ReorientedKeys
-    away: dict[SourceKey, LiftedAwayReason] = field(default_factory=dict)
+    away: dict[SourceKey, str] = field(default_factory=dict)
     collisions: LiftCollisions = field(default_factory=dict)
 
     def drops(self, rsid_of: Callable[[SourceKey], str] = lambda site: "") -> LiftDrops:
@@ -212,7 +219,7 @@ def place_sites(
     *,
     chain_file: str | Path | None = None,
     failure_threshold: float = 0.01,
-    sequence: IndelSequence | None = None,
+    sequence: ReferenceSequence | None = None,
 ) -> SitePlacement:
     """Place each site, grouped by its declared assembly, on GRCh38.
 
@@ -260,7 +267,7 @@ def _lift_hg19(
     *,
     chain_file: str | Path | None,
     failure_threshold: float,
-    sequence: IndelSequence | None = None,
+    sequence: ReferenceSequence | None = None,
 ) -> None:
     """Lift the hg19 sites, recording the ones a reverse-strand block re-oriented.
 
@@ -270,11 +277,13 @@ def _lift_hg19(
     identical under either projection.
     """
     log.info("Running liftover hg19 → hg38 (%d variants)", len(sites))
-    lifted = lift_hg19_to_hg38(
+    batch = lift_hg19_to_hg38_spans(
         sites, chain_file=chain_file, failure_threshold=failure_threshold, sequence=sequence
     )
+    lifted = batch.rows
     split = split_lifted(lifted)
     placement.away.update(split.away)
+    placement.away.update(_span_drops(batch.dropped))
     alid = {key: row.alid for key, row in split.primary.items()}
     reoriented = {key for key, row in split.primary.items() if statistics_swap(key, row)}
     # The collision rule holds the lifted group to itself: a GRCh38 source's variant
@@ -283,9 +292,21 @@ def _lift_hg19(
     placement.alid.update(alid)
     placement.reoriented.update(reoriented)
     log.info("Liftover complete: %d variants mapped", len(lifted))
-    off_primary = [
-        key for key, reason in placement.away.items() if reason is LiftedAwayReason.OFF_PRIMARY
-    ]
+    _warn_off_primary(placement.away)
+
+
+def _span_drops(dropped: Mapping[SourceKey, SpanDrop]) -> dict[SourceKey, str]:
+    """Each indel the span projection dropped, with its reason (#517; spec §4.1: the chain
+    placing it nowhere is `lift_unmapped`), as a lifted-away site keeps its own; one on an
+    alt contig is the Lifted Away `lift_off_primary`."""
+    return {
+        key: LiftedAwayReason.OFF_PRIMARY if reason is SpanDrop.LIFT_OFF_PRIMARY else reason
+        for key, reason in dropped.items()
+    }
+
+
+def _warn_off_primary(away: Mapping[SourceKey, str]) -> None:
+    off_primary = [key for key, reason in away.items() if reason is LiftedAwayReason.OFF_PRIMARY]
     if off_primary:
         log.warning(
             "%d lifted variant(s) landed on an alt, random or unplaced contig, "
@@ -501,7 +522,7 @@ def _lift_union_by_assembly(
     *,
     chain_file: str | Path | None,
     liftover_failure_threshold: float,
-    sequence: IndelSequence | None = None,
+    sequence: ReferenceSequence | None = None,
 ) -> tuple[SitePlacement, SitePlacement]:
     """Place each assembly's group; return the hg38 passthrough and the lifted
     placement (its re-oriented keys, issue #284, and the sites it placed where no
@@ -555,7 +576,7 @@ def _drop_cross_assembly_collisions(
     passthrough_lookup: SourceLookup,
     lifted_lookup: SourceLookup,
     swapped: ReorientedKeys,
-    away: dict[SourceKey, LiftedAwayReason],
+    away: dict[SourceKey, str],
     collided: AbstractSet[SourceKey] = frozenset(),
 ) -> set[str]:
     """Apply `cross_assembly_collisions` to the union's two placed groups, and
@@ -589,7 +610,7 @@ def place_union(
     *,
     chain_file: str | Path | None,
     failure_threshold: float,
-    sequence: IndelSequence | None = None,
+    sequence: ReferenceSequence | None = None,
 ) -> UnionPlacement:
     """Place the union on hg38 (`UnionPlacement`): the both-assembly tuples it
     dropped are routing keys (issue #255 rounds 4-5), and so are the sites the

@@ -19,6 +19,7 @@ from ogquery.genome import ByteGenome, write_byte_genome
 
 from opengwasdb.variants.cpra import (
     CpraVerdict,
+    Declared,
     GenomeLacksContig,
     SourceSite,
     canonical_cpra,
@@ -45,6 +46,14 @@ def genome(tmp_path: Path) -> Iterator[ByteGenome]:
         yield held
 
 
+def _site(
+    chromosome: str, position: int, effect: str, other: str,
+    declared: Declared = None, lifted: bool = False,
+) -> SourceSite:
+    """A site, its declaration and lift said explicitly, as `SourceSite` requires."""
+    return SourceSite(chromosome, position, effect, other, declared=declared, lifted=lifted)
+
+
 def ok(cpra: str, effect_is_alt: bool) -> CpraVerdict:
     _chrom, _pos, ref, alt = cpra.split(":")
     return CpraVerdict(cpra, ref, alt, effect_is_alt, None)
@@ -57,53 +66,53 @@ def dropped(reason: str) -> CpraVerdict:
 #: (site, verdict): one row of spec §4.0's table each, or a case the brief names.
 CASES: list[tuple[SourceSite, CpraVerdict]] = [
     # Alleles of one length, none declared: the genome's base is REF. 9 is G.
-    (SourceSite("1", 9, "G", "A"), ok("1:9:G:A", False)),  # effect is REF: flipped
-    (SourceSite("1", 9, "T", "G"), ok("1:9:G:T", True)),  # effect is ALT: as it stands
-    (SourceSite("chr1", 9, "t", "g"), ok("1:9:G:T", True)),  # spelt as an identity is
+    (_site("1", 9, "G", "A"), ok("1:9:G:A", False)),  # effect is REF: flipped
+    (_site("1", 9, "T", "G"), ok("1:9:G:T", True)),  # effect is ALT: as it stands
+    (_site("chr1", 9, "t", "g"), ok("1:9:G:T", True)),  # spelt as an identity is
     # Neither allele is G, and the complement (C) is never tried.
-    (SourceSite("1", 9, "A", "C"), dropped("allele_not_reference")),
-    (SourceSite("1", 9, "C", "T"), dropped("allele_not_reference")),
+    (_site("1", 9, "A", "C"), dropped("allele_not_reference")),
+    (_site("1", 9, "C", "T"), dropped("allele_not_reference")),
     # Declared: the declared REF must be the genome's. 4 is C.
-    (SourceSite("1", 4, "T", "C", declared="other"), ok("1:4:C:T", True)),
-    (SourceSite("1", 4, "C", "T", declared="effect"), ok("1:4:C:T", False)),
-    (SourceSite("1", 4, "C", "A", declared="other"), dropped("ref_mismatch")),
+    (_site("1", 4, "T", "C", declared="other"), ok("1:4:C:T", True)),
+    (_site("1", 4, "C", "T", declared="effect"), ok("1:4:C:T", False)),
+    (_site("1", 4, "C", "A", declared="other"), dropped("ref_mismatch")),
     # A substitution, none declared: trimmed first. CA/TA at 4 is C/T; GAT/GGT at 17
     # (GGT) is G/A at 18.
-    (SourceSite("1", 4, "TA", "CA"), ok("1:4:C:T", True)),
-    (SourceSite("1", 17, "GAT", "GGT"), ok("1:18:G:A", True)),
+    (_site("1", 4, "TA", "CA"), ok("1:4:C:T", True)),
+    (_site("1", 17, "GAT", "GGT"), ok("1:18:G:A", True)),
     # Declared: checked untrimmed. 4-5 is CA, so a declared CC is a mismatch though its
     # trimmed SNV, C, is the genome's.
-    (SourceSite("1", 4, "TC", "CC", declared="other"), dropped("ref_mismatch")),
-    (SourceSite("1", 4, "TA", "CA", declared="other"), ok("1:4:C:T", True)),
+    (_site("1", 4, "TC", "CC", declared="other"), dropped("ref_mismatch")),
+    (_site("1", 4, "TA", "CA", declared="other"), ok("1:4:C:T", True)),
     # A declared indel is left-shifted: AA>A at 7 in CAAAA (4-8) is CA>C at 4.
-    (SourceSite("1", 7, "A", "AA", declared="other"), ok("1:4:CA:C", True)),
-    (SourceSite("1", 7, "AA", "A", declared="effect"), ok("1:4:CA:C", False)),
+    (_site("1", 7, "A", "AA", declared="other"), ok("1:4:CA:C", True)),
+    (_site("1", 7, "AA", "A", declared="effect"), ok("1:4:CA:C", False)),
     # A>AA (an insertion) at 8: C>CA at 4.
-    (SourceSite("1", 8, "AA", "A", declared="other"), ok("1:4:C:CA", True)),
-    (SourceSite("1", 4, "G", "GA", declared="other"), dropped("indel_reference_mismatch")),
+    (_site("1", 8, "AA", "A", declared="other"), ok("1:4:C:CA", True)),
+    (_site("1", 4, "G", "GA", declared="other"), dropped("indel_reference_mismatch")),
     # An undeclared indel is not formed.
-    (SourceSite("1", 7, "A", "AA"), dropped("indel_reference_undeclared")),
+    (_site("1", 7, "A", "AA"), dropped("indel_reference_undeclared")),
     # A lifted site whose declared REF GRCh38 contradicts, of any shape.
-    (SourceSite("1", 4, "C", "A", declared="other", lifted=True),
+    (_site("1", 4, "C", "A", declared="other", lifted=True),
      dropped("lift_reference_mismatch")),
-    (SourceSite("1", 4, "TC", "CC", declared="other", lifted=True),
+    (_site("1", 4, "TC", "CC", declared="other", lifted=True),
      dropped("lift_reference_mismatch")),
-    (SourceSite("1", 4, "G", "GA", declared="other", lifted=True),
+    (_site("1", 4, "G", "GA", declared="other", lifted=True),
      dropped("lift_reference_mismatch")),
     # A lifted site that matches is formed as a native one.
-    (SourceSite("1", 7, "A", "AA", declared="other", lifted=True), ok("1:4:CA:C", True)),
-    (SourceSite("1", 9, "A", "C", lifted=True), dropped("allele_not_reference")),
+    (_site("1", 7, "A", "AA", declared="other", lifted=True), ok("1:4:CA:C", True)),
+    (_site("1", 9, "A", "C", lifted=True), dropped("allele_not_reference")),
     # Off the 25 primary contigs.
-    (SourceSite("chrUn_KI270302v1", 5, "A", "G"), dropped("contig_not_primary")),
-    (SourceSite("1_KI270706v1_random", 5, "A", "G", declared="other"),
+    (_site("chrUn_KI270302v1", 5, "A", "G"), dropped("contig_not_primary")),
+    (_site("1_KI270706v1_random", 5, "A", "G", declared="other"),
      dropped("contig_not_primary")),
-    (SourceSite("chrUn_KI270302v1", 5, "A", "G", lifted=True), dropped("lift_off_primary")),
+    (_site("chrUn_KI270302v1", 5, "A", "G", lifted=True), dropped("lift_off_primary")),
     # An N, a span that leaves its contig.
-    (SourceSite("2", 5, "A", "G"), dropped("allele_not_reference")),
-    (SourceSite("2", 5, "A", "C", declared="other"),
+    (_site("2", 5, "A", "G"), dropped("allele_not_reference")),
+    (_site("2", 5, "A", "C", declared="other"),
      dropped("allele_not_reference")),
-    (SourceSite("1", 29, "A", "G"), dropped("allele_not_reference")),
-    (SourceSite("1", 28, "TA", "GA", declared="other"), dropped("allele_not_reference")),
+    (_site("1", 29, "A", "G"), dropped("allele_not_reference")),
+    (_site("1", 28, "TA", "GA", declared="other"), dropped("allele_not_reference")),
 ]
 
 
@@ -138,9 +147,50 @@ def test_the_genome_is_a_required_keyword(genome: ByteGenome) -> None:
         untyped("1", 9, "G", "A", genome)
 
 
+def test_the_declaration_and_the_lift_are_required(genome: ByteGenome) -> None:
+    """A caller says whether its source declares a reference, and whether it lifted the
+    site: a forgotten declaration is a TypeError where it is made, never `None`."""
+    untyped: Any = canonical_cpra
+    with pytest.raises(TypeError, match="declared"):
+        untyped("1", 9, "G", "A", genome=genome, lifted=False)
+    with pytest.raises(TypeError, match="lifted"):
+        untyped("1", 9, "G", "A", genome=genome, declared=None)
+    site: Any = SourceSite
+    with pytest.raises(TypeError, match="declared"):
+        site("1", 9, "G", "A", lifted=False)
+    assert canonical_cpra("1", 9, "G", "A", genome=genome, declared=None, lifted=False) == ok(
+        "1:9:G:A", False
+    )
+
+
+def test_each_reason_is_an_admission_reason() -> None:
+    from opengwasdb.admission.rules import Reason
+    from opengwasdb.variants.cpra import CpraDrop
+
+    assert {drop.value for drop in CpraDrop} <= {reason.value for reason in Reason}
+
+
+def test_every_status_that_forms_none_maps_to_one_reason_and_ok_to_none() -> None:
+    from ogquery.cpra import CpraStatus
+
+    from opengwasdb.variants.cpra import CpraDrop, FormedIsNoDrop, drop_reason
+
+    for status in CpraStatus:
+        if status is CpraStatus.OK:
+            with pytest.raises(FormedIsNoDrop):
+                drop_reason(status, lifted=False, indel=False)
+            continue
+        for lifted in (False, True):
+            for indel in (False, True):
+                assert isinstance(drop_reason(status, lifted=lifted, indel=indel), CpraDrop)
+    untyped: Any = drop_reason  # as a caller with a status ogquery added would call it
+    with pytest.raises(AssertionError):
+        untyped("not_a_status", lifted=False, indel=False)
+
+
 def test_a_primary_contig_the_genome_lacks_is_refused_not_dropped(genome: ByteGenome) -> None:
     with pytest.raises(GenomeLacksContig, match="22"):
-        canonical_cpra("22", 10, "A", "G", genome=genome)
+        canonical_cpra("22", 10, "A", "G", genome=genome, declared=None, lifted=False)
 
 
 def test_the_bulk_form_settles_each_site_as_the_single_one_does(genome: ByteGenome) -> None:
@@ -176,12 +226,12 @@ class _CountingGenome:
 def test_snv_bases_are_gathered_once_per_distinct_position(genome: ByteGenome) -> None:
     counting = _CountingGenome(genome)
     sites = [
-        SourceSite("1", 9, "G", "A"),
-        SourceSite("1", 9, "T", "G"),  # the same position, another site
-        SourceSite("chr1", 9, "G", "A"),  # another spelling of the same position
-        SourceSite("1", 4, "T", "C", declared="other"),
-        SourceSite("2", 1, "A", "C"),
-        SourceSite("1", 7, "A", "AA", declared="other"),  # an indel: read from the genome
+        _site("1", 9, "G", "A"),
+        _site("1", 9, "T", "G"),  # the same position, another site
+        _site("chr1", 9, "G", "A"),  # another spelling of the same position
+        _site("1", 4, "T", "C", declared="other"),
+        _site("2", 1, "A", "C"),
+        _site("1", 7, "A", "AA", declared="other"),  # an indel: read from the genome
     ]
     settled = settle_sites(sites * 3, genome=counting)
     assert len(settled) == len(sites)
@@ -189,7 +239,7 @@ def test_snv_bases_are_gathered_once_per_distinct_position(genome: ByteGenome) -
     # No SNV position was read again; only the indel's span and its left shift were.
     assert all(end - start > 1 or (chrom, end) not in {("1", 4), ("1", 9), ("2", 1)}
                for chrom, start, end in counting.fetched)
-    assert settled[SourceSite("chr1", 9, "G", "A")] == ok("1:9:G:A", False)
+    assert settled[_site("chr1", 9, "G", "A")] == ok("1:9:G:A", False)
 
 
 def test_a_remembered_snv_verdict_is_placed_at_each_sites_own_position(
@@ -197,8 +247,8 @@ def test_a_remembered_snv_verdict_is_placed_at_each_sites_own_position(
 ) -> None:
     """Positions 9 and 17 both carry G: one verdict, decided once, two CPRAs."""
     settled = settle_sites(
-        [SourceSite("1", 9, "T", "G"), SourceSite("1", 17, "T", "G"),
-         SourceSite("1", 18, "t", "g", declared="other")],
+        [_site("1", 9, "T", "G"), _site("1", 17, "T", "G"),
+         _site("1", 18, "t", "g", declared="other")],
         genome=genome,
     )
     assert list(settled.values()) == [
@@ -214,7 +264,7 @@ def _planted_snvs() -> list[SourceSite]:
               ("chrUn_KI270302v1", 5)]
     pairs = [(e, o) for e in "ACGTa" for o in "ACGTg" if e.upper() != o.upper()]
     return [
-        SourceSite(chrom, pos, e, o, declared=declared, lifted=lifted)
+        _site(chrom, pos, e, o, declared=declared, lifted=lifted)
         for chrom, pos in places
         for e, o in pairs
         for declared in (None, "other")

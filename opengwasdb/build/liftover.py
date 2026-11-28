@@ -20,7 +20,9 @@ import logging
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+
+from ogquery.cpra import ReferenceSequence
 
 from opengwasdb.readers.gwas_vcf import project_lifted_alleles
 from opengwasdb.store_reader.alid import parse_canonical_alid
@@ -30,8 +32,9 @@ from opengwasdb.store_reader.assembly import normalise_build as normalise_build
 from opengwasdb.variants.normalise import canonical_alid, ref_is_a1
 from opengwasdb.variants.reference import iter_reference_alids
 from opengwasdb.variants.span_lift import (
-    IndelSequence,
-    lifted_indel,
+    PlacedIndel,
+    SpanDrop,
+    place_indel_span,
     pyliftover_blocks,
     reverse_complement,
     span_target,
@@ -173,26 +176,40 @@ def lift_hg19_to_hg38(
     *,
     chain_file: str | Path | None = None,
     failure_threshold: float = 0.01,
-    sequence: IndelSequence | None = None,
 ) -> dict[SourceVariantKey, LiftedRow]:
     """`lifted_rows` for the hg19→hg38 lift every builder performs, threshold applied.
 
     The pair -- lift, then refuse a batch whose failure rate exceeds the
     threshold -- is one operation for every caller that lifts a source union
     (the Dense and Hybrid Pass 1, the Hybrid off-reference fold and the BESD
-    builder), so it lives here rather than being spelled out four times.
+    builder), so it lives here rather than being spelled out four times. A CPRA
+    build, which lifts indels too, calls `lift_hg19_to_hg38_spans`.
     """
-    rows, attempts, failures = lifted_rows(
+    return lift_hg19_to_hg38_spans(
+        variants, chain_file=chain_file, failure_threshold=failure_threshold, sequence=None
+    ).rows
+
+
+def lift_hg19_to_hg38_spans(
+    variants: Iterable[SourceVariantKey],
+    *,
+    chain_file: str | Path | None,
+    failure_threshold: float,
+    sequence: ReferenceSequence | None,
+) -> LiftBatch:
+    """`lift_batch` hg19→hg38, its threshold applied: `lift_hg19_to_hg38` for a build that
+    places indels by their span (a CPRA build, #517, given GRCh38's ``sequence``)."""
+    batch = lift_batch(
         variants, from_build="hg19", to_build="hg38", chain_file=chain_file, sequence=sequence
     )
     enforce_liftover_threshold(
-        attempts,
-        failures,
+        batch.attempts,
+        batch.failures,
         from_build="hg19",
         to_build="hg38",
         failure_threshold=failure_threshold,
     )
-    return rows
+    return batch
 
 
 def enforce_liftover_threshold(
@@ -248,15 +265,42 @@ def _liftover_engine(from_build: str, to_build: str, chain_file: str | Path | No
     return engine
 
 
+class LiftBatch(NamedTuple):
+    """`lift_batch`'s result: the rows it placed, how many sites it tried and how many
+    the chain placed nowhere (the failure rate's terms), and each indel its span
+    projection dropped, with the reason (`SpanDrop`): a CPRA build's, never empty
+    without a sequence."""
+
+    rows: dict[SourceVariantKey, LiftedRow]
+    attempts: int
+    failures: int
+    dropped: dict[SourceVariantKey, SpanDrop]
+
+
 def lifted_rows(
     variants: Iterable[SourceVariantKey],
     *,
     from_build: str = "hg19",
     to_build: str = "hg38",
     chain_file: str | Path | None = None,
-    sequence: IndelSequence | None = None,
 ) -> tuple[dict[SourceVariantKey, LiftedRow], int, int]:
-    """Lift a batch of source tuples; return ``(rows, attempts, failures)``.
+    """Lift a batch of source tuples; return ``(rows, attempts, failures)``: `lift_batch`
+    without a sequence, so an indel is refused (`IndelLiftRefused`)."""
+    batch = lift_batch(
+        variants, from_build=from_build, to_build=to_build, chain_file=chain_file, sequence=None
+    )
+    return batch.rows, batch.attempts, batch.failures
+
+
+def lift_batch(
+    variants: Iterable[SourceVariantKey],
+    *,
+    from_build: str,
+    to_build: str,
+    chain_file: str | Path | None,
+    sequence: ReferenceSequence | None,
+) -> LiftBatch:
+    """Lift a batch of source tuples (`LiftBatch`).
 
     ``rows`` holds only the successful entries, each with its hg38 coordinate
     and its alleles projected onto the mapping's strand (issue #284) -- what a
@@ -266,10 +310,14 @@ def lifted_rows(
     threshold once, before writing any artifact (issue #197).
 
     An indel is placed only given the release assembly's ``sequence`` (a CPRA build,
-    #517): by its REF span, through `span_lift.lifted_indel` (ADR 0108 §3), and an indel
-    whose span the chain does not keep in one block is a failure. Without one, the batch
-    is refused with `IndelLiftRefused`, naming how many indels it held (#479). A multi-base substitution is placed by
-    its whole span, and reverse-complemented on a reverse-strand block (`_place_span`).
+    #517): by its REF span, through `span_lift.place_indel_span` (ADR 0108 §3), which
+    re-anchors it on a reverse-strand block and neither checks nor normalises it: the
+    CPRA owner does both when the site is settled, so a lift collision is judged on this
+    placement (spec §4.0). An indel the projection drops is in ``dropped`` with its
+    reason, and counts as a failure when the chain places it nowhere (`lift_unmapped`).
+    Without a sequence the batch is refused with `IndelLiftRefused`, naming how many
+    indels it held (#479). A multi-base substitution is placed by its whole span, and
+    reverse-complemented on a reverse-strand block (`_place_span`).
 
     Where a position maps under more than one chain block the highest-scoring
     mapping is taken, which is this lift's long-standing behaviour. The
@@ -282,6 +330,7 @@ def lifted_rows(
     attempts = 0
     failures = 0
     indels: list[SourceVariantKey] = []
+    dropped: dict[SourceVariantKey, SpanDrop] = {}
     blocks = None if sequence is None else pyliftover_blocks(engine)
     for chrom, pos, ref, alt in variants:
         if len(ref) != len(alt):
@@ -289,13 +338,14 @@ def lifted_rows(
                 indels.append((chrom, pos, ref, alt))
                 continue
             attempts += 1
-            indel = lifted_indel(blocks, sequence, chrom, pos, ref, alt)
-            if indel is None:
-                failures += 1
+            indel = place_indel_span(blocks, sequence, chrom, pos, ref, alt)
+            if isinstance(indel, PlacedIndel):
+                result[(chrom, pos, ref, alt)] = LiftedRow(
+                    indel.chromosome, indel.position, indel.ref, indel.alt, indel.strand
+                )
                 continue
-            result[(chrom, pos, ref, alt)] = LiftedRow(
-                indel.chromosome, indel.position, indel.ref, indel.alt, indel.strand
-            )
+            dropped[(chrom, pos, ref, alt)] = indel
+            failures += indel is SpanDrop.LIFT_UNMAPPED
             continue
         attempts += 1
         placed = _place_span(engine, chrom, pos, len(ref))
@@ -307,7 +357,7 @@ def lifted_rows(
         result[(chrom, pos, ref, alt)] = LiftedRow(new_bare, new_pos, effect, other, strand)
     if indels:
         raise _refusal(indels, from_build, to_build)
-    return result, attempts, failures
+    return LiftBatch(result, attempts, failures, dropped)
 
 
 def _refusal(indels: list[SourceVariantKey], from_build: str, to_build: str) -> IndelLiftRefused:
