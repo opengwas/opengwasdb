@@ -15,7 +15,6 @@ overwritten.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import tempfile
@@ -28,6 +27,7 @@ from typing import Any
 
 from ogquery.genome import ByteGenome, ByteGenomeError, sidecar_path, write_byte_genome
 
+from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.variants.fasta_sequence import FastaSequence
 from opengwasdb.version import __version__
 
@@ -106,7 +106,7 @@ def _provenance(sequence: FastaSequence, command: str) -> dict[str, Any]:
     return {
         "source": {
             "path": str(sequence.path.resolve()),
-            "sha256": _sha256(sequence.path),
+            "sha256": compute_file_sha256(sequence.path),
             "sequence_digest": sequence.digest(),
         },
         "derived_by": {"package": "opengwasdb", "version": __version__, "command": command},
@@ -121,11 +121,6 @@ def _contigs(sequence: FastaSequence) -> Iterator[tuple[str, Iterator[str]]]:
             sequence.fetch(label, start, min(start + _CHUNK, length))
             for start in range(0, length, _CHUNK)
         )
-
-
-def _sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _readable_as_umask_allows(*paths: Path) -> None:
