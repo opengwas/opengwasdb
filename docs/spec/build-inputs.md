@@ -432,7 +432,20 @@ pruning window. The regions also define "outside the excluded regions" for ogld#
   (`$OPENGWASDB_LD_PCS`) and, beside it, the PC Check's JSON report, which names that file by its
   root variable and its SHA-256; declared source "scripts/ld/make_pcs.py on HGDP+1kGP v2" with its
   commit.
-- **Conversion:** §3's BCF command, one fileset per chromosome.
+- **Conversion:** §3's BCF command, one fileset per chromosome (`scripts/ld/build_hgdp1kgp.py`),
+  X from v2's PAR1, non-PAR and PAR2 BCFs concatenated, with `--update-sex`.
+- **Y and MT** (ADR 0109): v2 has neither, so they come from gnomAD v3.1.2's unphased callset,
+  which has missing calls (§7). `scripts/ld/convert_y_mt.py` converts each in two plink2 passes:
+  §3's command to every variant, then `--geno 0` to the complete variants only (owner ruling, 28
+  November 2026), writing the IDs it dropped and their count to a JSON file beside the fileset.
+  - **Y**: `chrY.vcf.bgz`, the panel's kept males only (`{panel}.males.keep`, from the sex file),
+    with `--update-sex` and `--set-invalid-haploid-missing`, so a heterozygous call in a male is
+    missing and its variant dropped, never refused.
+  - **MT**: haploid hard calls from the sparse MatrixTable's reads (`export_mt_dense_vcf.py`, then
+    `convert_y_mt.py mt-calls`): ALT at alt fraction ≥ 0.95, REF at ≤ 0.05, at depth ≥ 10; a
+    reference block of depth ≥ 10 is REF; any other entry is missing. 949 of the callset's 4,151
+    samples have no chrM call at all, so `--geno 0` over a keep file holding one of them drops
+    every MT variant (ADR 0109, decision 12).
 
 ## 11. The Test Panel
 

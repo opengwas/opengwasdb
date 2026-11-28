@@ -34,3 +34,7 @@
     - `scripts/ld/build_hgdp1kgp.py` converts X from phased v2's PAR1, non-PAR and PAR2 BCFs,
       concatenated, with `--update-sex`.
     - The new `scripts/ld/make_sex_file.py` writes that sex file from gnomAD's sex karyotype.
+    - The new `scripts/ld/convert_y_mt.py` converts Y (a panel's males, from gnomAD's unphased
+      chrY VCF) and MT (haploid hard calls from the sparse MatrixTable's reads, exported by
+      `scripts/ld/export_mt_dense_vcf.py`) to complete variants only, plink2 `--geno 0`, and
+      records the variants it dropped and their count in `<prefix>.dropped.json`.
