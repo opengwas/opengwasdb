@@ -9,6 +9,14 @@ Format `0.2.2` (first numbered `0.2.1`; see the note below). Amends ADR 0072
 of the ALID convention). Points 6 and 7 record the owner's rulings of 7 Nov on
 panel and GWAS-SSF indels.
 
+> **Superseded in part by [ADR 0108](0108-indel-alids-are-normalised-against-the-release-assembly.md)
+> (27–28 Nov 2026, issues #479 and #517).** Point 1, the ALID (reference-first
+> indels, alphabetical SNVs, every statistic signed for `A1`), is superseded by
+> ADR 0108's CPRA: normalised `REF:ALT` on GRCh38, signed for ALT, at format 0.4.0.
+> Points 3 (after a lift: the span projection, ADR 0108 §3) and 6 (panels) are
+> amended there. The rest stands until ADR 0108's build (#517) lands; until then
+> this ADR describes what the code writes.
+
 > **Amended 11 Nov 2026 (the orchestrator's ruling, epic #307's merge of #432):
 > this decision's format is `0.2.2`.** It took `0.2.1` on #307's integration
 > branch, but main's #430 released `0.2.1` first, in package 0.9.0, as "a Ragged
