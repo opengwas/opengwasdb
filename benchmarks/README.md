@@ -1679,6 +1679,15 @@ with `--resumed`, against a resumed tree, an SQLite file is compared by its
 dump, because a resume writes the index metadata a second time. The script's
 docstring lists the paths and the commands.
 
+Three cases, `dense-lift-n{1,2}` and `hybrid-panel-lift`, hold what a checkout
+before #325 stores: both hg19 sources that land on `4:5501:A:G`, one with the other's
+statistics. They are `until="#325"`: `build --cases base` builds them with the inputs'
+base checkout, and the default `all` leaves them out for `dense-lift-collision-n{1,2}`
+and `hybrid-panel-lift-collision`, the same inputs `since` #325, which expect the ALID
+absent. No results of this instrument are committed; at the integration tip the
+base and head trees of #325 compare equal over the eight cases both build, apart
+from `admission.json`'s rules version (`admission/14` to `admission/15`).
+
 Two cases, extraction's refusal of a reverse-strand lift, record an outcome that
 arrived with #354's guard (98a6e7a), after the inputs' base (6415be4). Build
 them with `--cases since` at that commit or later, build the base with
@@ -1777,3 +1786,132 @@ Both real checkpoints are byte-identical, each with 9,833,613 fills. The
 finds identical decoded bytes in all 41 arrays and identical 13,570 quality
 rows. This ten-Analysis pilot takes about 13 minutes on either revision;
 its timing does not establish a whole-release speed-up.
+
+## Indel normalisation: how many ALIDs would change (#479)
+
+`measure_indel_normalisation.py` measures, against GRCh38, the indel ALIDs that
+trimming and left alignment would respell, the distinct ALIDs that would merge
+into another of the same source, and the joins between sources it would gain. It
+reads four kinds of source through the package's owners: Store Releases
+(`--store`, rows classed as observed, completion-added or no-source by what each
+Store records; `--observed-predecessor` names an archived observed-only release
+for a Store whose `source_alid` a conversion lost), LD panel indel-reference
+tables (`--panel-table`, through completion's provenance-checked opener), a
+GRCh37 Hail export lifted by the engine's own `lifted_rows` (`--lift-source`),
+and the indels an Admission Record dropped for an undeclared reference
+(`--dropped-indels`). It runs `bcftools norm -f <GRCh38> -m-any -c e` over each
+source's REF-matching indels, checks bcftools against its own left shift,
+compares VCF's left shift with SPDI/VRS full justification on the same rows,
+and, for a merge of an observed row with a completion-added one, counts through
+the Store Reader the Analyses that hold both an observed and an imputed cell.
+Stores that still sort their indels are normalised under the readings GRCh38
+allows and reported apart. It reads Stores only, and writes its scratch (a
+derived primary-contig, upper-cased FASTA, and VCFs deleted after use) under
+`--work`. `--workers` is at most 7, so the parent, its workers and one
+`bcftools` each stay within 16 processes.
+
+    pixi run -e dev python benchmarks/measure_indel_normalisation.py \
+        --source-fasta /data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz \
+        --work /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479 \
+        --store OGS-00011=/data/opengwasdb/stores/OGS-00011/store.opengwasdb ... \
+        --observed-predecessor OGS-00009=/data/opengwasdb/stores/OGS-00009/replaced/20261023T190459Z/store.opengwasdb \
+        --panel-table ukb-eur=/data/opengwasdb/reference/ld/ukb/indel_reference.tsv.gz ... \
+        --lift-source panukb-hg19=/data/opengwasdb/work/ogld/scratch/10/variants-autosomes.tsv.bgz \
+        --dropped-indels dropped-OGS-00006=/data/opengwasdb/stores/OGS-00006/store.opengwasdb.admission ... \
+        --workers 7
+
+The run of 27 Nov 2026 (20 Stores, five panel tables, Pan-UKB, nine Admission
+Records) is [`opengwasdb_479_indel_normalisation.json`](../docs/benchmark-output/opengwasdb_479_indel_normalisation.json),
+and ADR 0108 reads it. Its `argv` names every source.
+
+`--lift-source` measured the lift as it was: an indel placed by its first base.
+#479 then made `lifted_rows` refuse an indel (`IndelLiftRefused`), so the option
+runs at `739f8759`, the commit the artifact records, and at a later commit stops,
+naming that commit. The script now reads through the owners (contig labels by
+`is_primary_contig`/`normalise_chromosome`, the trim by `trim_alleles`, panel
+tables by `indel_reference_rows`). Re-run so at `3e9c5c06` with every source but
+`--lift-source` (18 min 46 s, 6.5 GiB peak): all 34 other sources and their 55 joins
+are identical to the published run's.
+
+## Indel normal form: `normalise_indel` against bcftools (#479)
+
+`verify_left_align.py` holds ADR 0108's owner of an indel's VCF normal form,
+`opengwasdb.variants.left_align.normalise_indel`, to `bcftools norm -f <GRCh38>
+-m-any -c e` on the indels of the Stores it is given, read as
+`measure_indel_normalisation.py` reads them. It compares every row bcftools
+respells, then a seeded random sample of the rows it leaves alone, up to `--n`;
+checks that every row whose declared reference GRCh38 does not carry is refused;
+and checks `FastaSequence.digest()` on the derived FASTA against the same digest
+streamed from the gzip source. It exits non-zero on any disagreement. The default
+suite cannot run it: it needs the 3 GB FASTA. One process and one `bcftools`.
+
+    pixi run -e dev python benchmarks/verify_left_align.py \
+        --source-fasta /data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz \
+        --work /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479 \
+        --store OGS-00011=/data/opengwasdb/stores/OGS-00011/store.opengwasdb \
+        --store OGS-00004=/data/opengwasdb/stores/OGS-00004/store.opengwasdb
+
+The run of 28 Nov 2026 at `5cbeea54` (OGS-00011 and OGS-00004: 9,845,392
+REF-matching indels, 8,844 of which bcftools respells) is
+[`opengwasdb_479_left_align_verification.json`](../docs/benchmark-output/opengwasdb_479_left_align_verification.json):
+all 8,844 respelt rows and 1,156 sampled unchanged ones agree, the 10 REF
+mismatches are refused, and the two digests agree. Re-run at `3e9c5c06`, after
+`normalise_indel` and `FastaSequence` were split into two modules and the script
+labelled contigs through the owners (4 min 55 s): every count identical.
+
+## Indel spelling: alphabetical alleles with an I/D flag (#479)
+
+`measure_indel_flag_scheme.py` measures the owner's alternative to reference-first
+indel ALIDs (ADR 0108, "Alternative considered"): an indel spelt with its alleles
+sorted, as an SNV is, and a fifth field saying whether the reference is the shorter
+allele (`I`) or the longer (`D`). On the Stores and panel tables
+`measure_indel_normalisation.py` reads, through the same readers, it counts per
+Store the indels whose A1 would flip (their reference sorts second, so their
+statistics would be re-signed), the flag on every shape of indel and the
+equal-length substitutions that take none, a round trip from the scheme back to the
+reference-first ALID (what SPDI and VRS are computed from), and, for the converted
+Stores that sort their indels, how many flags GRCh38 alone could settle. Joins
+between every reference-first Store and every panel are counted in both spellings.
+At most 7 workers.
+
+    pixi run -e dev python benchmarks/measure_indel_flag_scheme.py \
+        --source-fasta /data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz \
+        --work /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479 \
+        --store OGS-00011=/data/opengwasdb/stores/OGS-00011/store.opengwasdb ... \
+        --observed-predecessor OGS-00009=/data/opengwasdb/stores/OGS-00009/replaced/20261023T190459Z/store.opengwasdb \
+        --panel-table ukb-eur=/data/opengwasdb/reference/ld/ukb/indel_reference.tsv.gz ... \
+        --workers 7
+
+The run of 28 Nov 2026 at `dd68171a` (20 Stores, five panel tables; 22 min 39 s
+under host load, 3.5 GiB peak, counts identical to the first run's) is
+[`opengwasdb_479_indel_flag_scheme.json`](../docs/benchmark-output/opengwasdb_479_indel_flag_scheme.json),
+and ADR 0108's "Alternative considered" section reads it. Re-run at `3e9c5c06`,
+reading panel tables through `indel_reference_rows` (5 min 38 s): every count and
+join identical.
+
+## Every ALID REF:ALT, signed for ALT: what would change (#517)
+
+`measure_ref_alt.py` measures the owner's decision of 28 Nov (issue #517, ADR 0108
+as revised) on the published Stores, read through the Variant Table's owner: every
+row is put against the GRCh38 base or span at its position. A row whose A1 is the
+reference is **re-signed** (its statistics refer to A1 today, to ALT then); one
+whose A2 is the reference is **respelt** (its alleles swap) and keeps its sign. It
+also counts strand flips (only a reverse complement matches), rows where **neither
+allele is the reference** (#517's new drop), indel REF mismatches, the sorted
+Stores' indels the genome cannot settle, and each indel's left shift. A re-signed
+row's cells are bounded by the Store's Analyses; the arrays are not read. The
+genome is written once as one memory-mapped byte file, and each Store's REF lookup
+is timed apart from reading its table: the SNV gather from the memory map, and
+`normalise_indel` over every indel. At most 7 workers.
+
+    pixi run -e dev python benchmarks/measure_ref_alt.py \
+        --source-fasta /data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz \
+        --work /data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479 \
+        --store OGS-00013=/data/opengwasdb/stores/OGS-00013/store.opengwasdb ... \
+        --workers 7
+
+The run of 28 Nov 2026 at `b82d4595` (20 Stores; 6 min 3 s, 11.1 GiB peak, 7 workers)
+is [`opengwasdb_517_ref_alt.json`](../docs/benchmark-output/opengwasdb_517_ref_alt.json),
+and ADR 0108's "What REF:ALT changes" reads it. Re-run at `3e9c5c06`, trimming by
+`trim_alleles` and judging strand flips by `span_lift.reverse_complement` (6 min 17 s):
+every count identical; only the timings, taken under host load, differ.

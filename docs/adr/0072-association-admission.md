@@ -25,6 +25,43 @@
 > code is its position, so the member keeps its place, and no rule gives it.
 > #316 left the rule set at `admission/13`, since no record a build writes
 > changed; #376 moves it to `admission/14`.
+>
+> **Amended 27 Nov 2026 (issue #325): `lift_collision`, `admission/15`.** A row of a
+> lifted source whose site reaches an ALID that another lifted source locus reaches
+> too is dropped, logged and counted as `lift_collision`, after every other reason:
+> no source locus of the ALID takes it, since which one owns it is not knowable. The
+> Admission record's `lift_collisions.tsv` names each dropped source with its ALID
+> and rsid.
+>
+> **Amended 27 Nov 2026 (issue #410): rows that name no place on GRCh38.** Three
+> reasons are appended after #325's `lift_collision`, so the codes before them keep
+> their positions, and the rule set's version is `admission/16`. `hm_unplaced`: in
+> the GWAS Catalog layout whose harmonised alleles are in `hm_*` columns, a row
+> whose `hm_code` is 14, 15
+> or 16 (EBI: required fields not known; no matching variant in the reference
+> VCF; several matching variants) is dropped by the reader whatever its alleles,
+> never read at the submitter's position (owner, 27 Nov 2026). In OGS-00011's
+> 731 such sources, 4,360,634, 53,177,527 and 11,123 rows had those codes, and
+> about 3.19M of the code-15 SNVs were placed wrongly: GRCh37 positions never
+> lifted, or alt and random scaffold positions written under a primary
+> chromosome's label. `in_assembly_gap` and `past_contig_end`: every builder
+> drops a row of a source on GRCh38 placed in a run of two or more `N`, or past
+> its contig's last base, before its values are judged, and no axis holds its
+> variant. A lifted row is judged after the lift, at the coordinate the lift placed
+> it on, and counted under the same two reasons; the release rule
+> `variant_table.assembly_gap` stays the backstop for a release built before that
+> and for a Variant Reference extracted before it. All three are logged.
+>
+> **Amended 28 Nov 2026 (issue #257): a variant with no admitted row.** The owner
+> ruled (27 Nov 2026) that an off-reference variant with no usable association is on
+> neither Hybrid build's shared axis. A Hybrid build drops, after its fold, every
+> off-panel variant no Analysis holds an association of, and the record's
+> `unassociated_variants.tsv` lists each one's ALID. No reason is added and the rule
+> set's version does not move: Admission counts rows, each row of such a variant was
+> already dropped and counted for its own reason (`se_unusable`, a declared filter,
+> `duplicate_conflicting`), and a second count would break `examined = admitted +
+> dropped`. The variant's drop is the build's, recorded beside the counts as
+> `lift_collisions.tsv` is.
 
 Issue [#357](https://github.com/opengwas/opengwasdb/issues/357), part of epic
 #58. Records which of an Analysis's source rows a Store admits, where that is
@@ -129,6 +166,9 @@ name the decisions issue #357 took on the rules that differed.
 | `lift_unmapped` | its source is lifted onto the Store's assembly and the chain places its site nowhere | yes | #386 |
 | `lift_ambiguous` | its Routing Key is declared by a lifted source and by a source already on the Store's assembly: two loci sharing a string, so no row of it is placed | yes | #386 |
 | `lift_off_primary` | its source is lifted onto the Store's assembly and the chain places its site on an alt, random or unplaced contig, which a Store does not hold | yes | #376 |
+| `hm_unplaced` | in a GWAS-SSF file that keeps its harmonised alleles in `hm_*` columns, its `hm_code` is 14, 15 or 16: the harmoniser placed it nowhere, so its main-column position is the submitter's. The reader drops it before any other rule judges it | yes | #410 |
+| `in_assembly_gap` | its source is on the Store's assembly and its position is in an assembly gap, a run of two or more `N`. It is judged before its values | yes | #410 |
+| `past_contig_end` | the same, past its contig's last base | yes | #410 |
 
 `build-ragged-ssf` lifts a source declaring another build, and counts what the
 lift drops under its own three reasons (`lift_unmapped`, `lift_ambiguous` and, since

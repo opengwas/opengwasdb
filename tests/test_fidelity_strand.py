@@ -19,6 +19,7 @@ from liftover_fixtures import (
     STRAND_ROWS,
     assert_strand_statistics,
     strand_vcf_rows,
+    vcf_row,
     write_two_strand_chain,
 )
 from region_tables import edit_manifest
@@ -133,6 +134,28 @@ def test_a_reverse_strand_row_that_disagrees_with_its_source_still_fails(
     result = validate_store(store, source=manifest, source_assembly="hg19", chain_file=chain)
     assert RULE in result.failed()
     assert any("3 of 3 compared" in error for error in result.errors), result.errors
+
+
+def test_a_lifted_indel_in_the_source_is_refused_by_the_fidelity_lift(
+    lifted, tmp_path: Path
+) -> None:
+    """Validate's fidelity check lifts its samples by the build's own lift, so it refuses
+    an indel as the build does (#479, ADR 0108 §3), rather than place it by its first
+    base and compare it, or miss it, under a spelling the release assembly lacks. The
+    source here is the built one plus one hg19 insertion on the reverse-strand block, and
+    the refusal fails the rule naming it."""
+    store, _manifest, chain = lifted
+    rows = [*strand_vcf_rows(), vcf_row("2", 3_000, "A", "AG")]
+    other = tmp_path / "with_indel"
+    other.mkdir()
+    vcf = tev._make_vcf(other, "strand_rows", rows)
+    manifest = tev._make_manifest(other, [("strand", vcf, "", "hg19")])
+    result = validate_store(store, source=manifest, source_assembly="hg19", chain_file=chain)
+    assert RULE in result.failed()
+    assert any(
+        "1 indel(s) reached the hg19->hg38 lift (e.g. 2:3000:A:AG)" in error
+        for error in result.errors
+    ), result.errors
 
 
 # ── The chain is the build's (#486 fix round 1) ──────────────────────────────

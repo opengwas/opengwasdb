@@ -72,6 +72,24 @@ def test_finish_writes_each_analysis_in_the_order_the_record_was_opened(tmp_path
     assert summary.counts["B"].dropped == {Reason.MAF_MISSING: 1}
 
 
+def test_an_empty_ledger_leaves_no_file_behind(tmp_path: Path):
+    """With nothing to name, both ledgers leave no file, so none an earlier write left
+    can describe this build; a write that keeps the existing rows keeps them."""
+    record = AdmissionRecord.open(tmp_path / "rec", ["A"], command="build-test")
+    collisions = tmp_path / "rec" / "lift_collisions.tsv"
+    unassociated = tmp_path / "rec" / "unassociated_variants.tsv"
+    record.write_lift_collisions([("1:9:A:G", "1:1:A:G", "rs1")])
+    record.write_unassociated_variants(["1:2:A:G"])
+    assert collisions.exists() and unassociated.exists(), "fixture: each ledger was written"
+
+    record.write_lift_collisions([], keep_existing=True)
+    assert collisions.exists(), "a write that keeps the existing rows keeps them"
+    record.write_lift_collisions([])
+    record.write_unassociated_variants([])
+    assert not collisions.exists()
+    assert not unassociated.exists()
+
+
 def test_finish_refuses_an_analysis_without_a_part(tmp_path: Path):
     record = AdmissionRecord.open(tmp_path / "rec", ["A", "B"], command="build-test")
     _judge(record, "A", [0.3])
@@ -619,7 +637,7 @@ def test_a_hybrid_drops_an_unmatched_row_only_where_nothing_folds_it(
         keep_unmatched=True,
     )
     gate = counting_gate(AnalysisRules("A"))
-    row = SimpleNamespace(source=None, se_divisor=1.0, trait_id="A")
+    row = SimpleNamespace(source=None, se_divisor=1.0, trait_id="A", source_assembly="hg19")
 
     dense, _, off_reference = hybrid_build._resolve_column_hybrid(
         table, row, gate, (["1:100:A:G"], ["1:100:A:G"]), folds

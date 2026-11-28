@@ -1,5 +1,9 @@
 """A Hybrid build's Pass 2 and fold, pinned against the spills they wrote at `0055dd6`.
 
+The pinned axes are the ones written then, less (#257) each off-panel variant no
+Overflow spill holds a row of: `3:8000:A:G` in the two builds with a panel, and the
+two-pass build's `3:13000:A:AT`. The spills, captured before that drop, are as written.
+
 Each build in `hybrid_pass2_fixtures` meets the cases the key join has to keep:
 Overflow routing, off-reference routing, a site spelt in two cases, and
 duplicate rows judged as Admission judges them (ADR 0072, D5). Each case is
@@ -17,11 +21,11 @@ import numpy as np
 import pytest
 from admission_helpers import record_analyses
 from extraction_fixtures import extract_from_manifest
-from liftover_fixtures import write_two_strand_chain
 from pass2_fixtures import _manifest
 
+from opengwasdb.admission import admission_record_for
 from opengwasdb.layouts.hybrid import build as hybrid_build
-from opengwasdb.variants.reference import write_variant_reference
+from opengwasdb.variants.reference import read_variant_reference, write_variant_reference
 
 GOLDEN = json.loads(fixtures.GOLDEN.read_text(encoding="utf-8"))
 STAGES = ("dense", "overflow", "off_reference", "folded")
@@ -59,8 +63,10 @@ def test_two_pass_sends_every_indel_to_the_overflow_and_nothing_off_reference(bu
 
 def test_single_pass_leaves_the_second_analyses_own_sites_off_reference(builds):
     store, spills = builds["single_pass"]
-    assert [_length(spills, "off_reference", col) for col in (0, 1)] == [1, 3]
-    # Its deletion's key is hashed, so it carries a raw string; its two SNVs pack.
+    # alpha's every site is on its own reference; beta's 3:12000 SNV and 3:13000 deletion
+    # are not (#479's GRCh38 sources leave no chr5 row unlifted, which had added one each).
+    assert [_length(spills, "off_reference", col) for col in (0, 1)] == [0, 2]
+    # Its deletion's key is hashed, so it carries a raw string; its SNV packs.
     assert spills["off_reference"][1]["hashed_raw"].tolist() == ["3:13000:AT:A"]
     assert {"3:12000:C:T", "3:13000:AT:A"} <= set(fixtures.axis(store))
     # The fold put two of its off-reference rows onto the axis; the rest left it.
@@ -73,6 +79,19 @@ def test_single_pass_with_a_panel_routes_on_reference_indels_to_the_overflow(bui
     assert [_length(spills, "folded", col) for col in (0, 1)] == [5, 5]
     # The fold added the off-reference rows to the Overflow the column already had.
     assert _length(spills, "folded", 1) > _length(spills, "overflow", 1)
+
+
+def test_a_panel_narrowed_reference_drops_its_row_no_overflow_association_holds(builds):
+    """`--variant-reference` with a `--reference-panel` narrowing it: `3:8000:A:G` is a
+    reference row off the panel whose Overflow spills hold no row of it after the fold,
+    so it leaves the axis and the record names it (#257). The spills are those of
+    `0055dd6`, which left it on the axis."""
+    store, _ = builds["single_pass_panel"]
+    reference = read_variant_reference(store.parent / "alpha.variant-ref.tsv.gz")
+    assert "3:8000:A:G" in reference.alids, "fixture: the reference lists the variant"
+    assert "3:8000:A:G" not in fixtures.axis(store)
+    ledger = admission_record_for(store) / "unassociated_variants.tsv"
+    assert ledger.read_text(encoding="utf-8").split() == ["alid", "3:8000:A:G"]
 
 
 @pytest.mark.parametrize("which", fixtures.BUILDS)
@@ -112,10 +131,9 @@ def test_a_reference_sending_one_routing_key_two_ways_refuses_the_hybrid_build(t
     """Two spellings of one site are one Routing Key (ADR 0075), so a Variant
     Reference sending them to different variants is refused, and no Store is
     left."""
-    chain = write_two_strand_chain(tmp_path / "strands.chain")
     manifest = _manifest(tmp_path, ["alpha"])
     reference = tmp_path / "ambiguous.variant-ref.tsv.gz"
-    extract_from_manifest(manifest, reference, chain_file=chain, liftover_failure_threshold=0.5)
+    extract_from_manifest(manifest, reference)
     ambiguous = tmp_path / "ambiguous-spelling.variant-ref.tsv.gz"
     write_variant_reference(
         ambiguous,
@@ -128,7 +146,6 @@ def test_a_reference_sending_one_routing_key_two_ways_refuses_the_hybrid_build(t
     with pytest.raises(ValueError, match="conflicting variants after case folding") as refused:
         hybrid_build.build_hybrid_from_vcf_manifest(
             manifest, store, variant_reference=ambiguous, store_id="s", release_id="r",
-            chain_file=chain, liftover_failure_threshold=0.5,
         )
     assert "'3:1000:A:G'" in str(refused.value) or "3:1000:" in str(refused.value)
     assert not store.exists()

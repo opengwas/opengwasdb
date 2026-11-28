@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import pytest
-from liftover_fixtures import STRAND_CHAIN_SIZE, write_two_strand_chain
+from liftover_fixtures import (
+    STRAND_CHAIN_SIZE,
+    write_cross_chromosome_chain,
+    write_two_strand_chain,
+)
 
 from opengwasdb.build.liftover import (
+    IndelLiftRefused,
     LiftedAlleleMismatchError,
     LiftedRow,
     LiftoverFailureError,
     build_liftover_lookup,
+    lifted_rows,
     read_reference_alleles,
     require_lifted_alleles_match_reference,
 )
+from opengwasdb.readers.gwas_vcf import project_lifted_alleles
 from opengwasdb.variants.reference import UnmarkedArtifactError, read_variant_reference
 
 # Known good positions: hg19 1:100000 → hg38 1:100000 (identity in this region)
@@ -116,6 +123,120 @@ def test_build_liftover_lookup_complements_alleles_on_a_reverse_strand_mapping(t
     # canonical pair is C:T. The bug this test pins kept A:G here.
     reversed_alid = result[("2", 1_000, "A", "G")]
     assert reversed_alid == f"2:{STRAND_CHAIN_SIZE - 1_000 + 1}:C:T"
+
+
+# ── An indel is refused, never placed by its first base (#479, ADR 0108 §3) ──
+#
+# `write_two_strand_chain` mirrors chr2: hg19 2:1000 is hg38 2:999001. The insertion
+# A>AG there is, on the reverse strand, the insertion of C *before* the image of its
+# anchor, so its VCF spelling is anchored at 2:999000. A one-base lift gives
+# 2:999001:T:TC instead: the anchor's image, complemented and not reversed.
+
+
+def test_an_indel_on_a_reverse_strand_block_is_refused_not_spelt_by_its_first_base(tmp_path):
+    chain = write_two_strand_chain(tmp_path / "hg19ToHg38.chain")
+    snv = ("2", 1_000, "A", "G")
+    rows, attempts, failures = lifted_rows([snv], chain_file=chain)
+    assert (attempts, failures) == (1, 0)
+    assert rows[snv].position == STRAND_CHAIN_SIZE - 1_000 + 1  # the fixture lifts here
+
+    with pytest.raises(IndelLiftRefused, match=r"2:1000:A:AG") as refused:
+        lifted_rows([snv, ("2", 1_000, "A", "AG")], chain_file=chain)
+    assert "2:999001:T:TC" not in str(refused.value)
+
+
+@pytest.mark.parametrize("indel", [("3", 1_000, "A", "AG"), ("3", 1_000, "AG", "A")])
+def test_an_indel_on_a_forward_strand_block_is_refused_too(tmp_path, indel):
+    """A forward block's one-base lift is right only when the span stays in the block,
+    which this lift never checks; both directions of indel are refused."""
+    chain = write_two_strand_chain(tmp_path / "hg19ToHg38.chain")
+    with pytest.raises(IndelLiftRefused, match="1 indel"):
+        build_liftover_lookup([indel], chain_file=chain)
+
+
+# ── A multi-base substitution is placed by its span (#479) ────────────────────
+#
+# hg19 2:1000-1001 reads `AC`; the reverse-strand block mirrors 1000 to 999001 and
+# 1001 to 999000, so on GRCh38 the substitution starts at 999000 and reads, left to
+# right, the complement of 1001 then of 1000: `GT`, with `GT` becoming `AC`. A
+# one-base lift gave 2:999001 with `TG`/`CA`, complemented and not reversed.
+
+
+def test_a_substitution_on_a_reverse_strand_block_is_reverse_complemented_at_its_span(
+    tmp_path,
+):
+    chain = write_two_strand_chain(tmp_path / "hg19ToHg38.chain")
+    key = ("2", 1_000, "AC", "GT")
+    rows, attempts, failures = lifted_rows([key], chain_file=chain)
+    assert (attempts, failures) == (1, 0)
+    row = rows[key]
+    assert (row.position, row.effect_allele, row.other_allele) == (
+        STRAND_CHAIN_SIZE - 1_000,
+        "GT",
+        "AC",
+    )
+    assert row.alid == f"2:{STRAND_CHAIN_SIZE - 1_000}:AC:GT"
+
+
+def test_a_substitution_on_a_forward_strand_block_keeps_its_alleles(tmp_path):
+    chain = write_two_strand_chain(tmp_path / "hg19ToHg38.chain")
+    key = ("3", 1_000, "AC", "GT")
+    rows, _attempts, _failures = lifted_rows([key], chain_file=chain)
+    assert (rows[key].position, rows[key].effect_allele, rows[key].other_allele) == (
+        1_000,
+        "AC",
+        "GT",
+    )
+
+
+def test_a_substitution_whose_span_leaves_its_chain_block_is_not_placed(tmp_path):
+    """`write_cross_chromosome_chain` maps hg19 chr1:1-1000 alone: a substitution at
+    1000-1001 has its first base in the block and its second outside it."""
+    chain = write_cross_chromosome_chain(tmp_path / "cross.chain")
+    snv, straddling = ("1", 1_000, "A", "G"), ("1", 1_000, "AC", "GT")
+    rows, attempts, failures = lifted_rows([snv, straddling], chain_file=chain)
+    assert rows[snv].position == 1_000  # the fixture places the first base
+    assert straddling not in rows
+    assert (attempts, failures) == (2, 1)
+
+
+# ── A multi-base pair checked on the other strand (#479) ─────────────────────
+#
+# hg19 2:1000-1001 `AA`>`CG` lands on the reverse-strand block at hg38 2:999000-999001,
+# where it reads `TT`>`CG`: each allele reverse-complemented. `CG` reads the same either
+# way; `AA` makes the pair asymmetric, so complementing without reversing gives `TT` and
+# `GC`, a pair the target does not carry at that span.
+
+_SUBSTITUTION_SOURCE = ("2", 1_000, "AA", "CG")
+
+
+def test_the_resolver_and_the_builder_project_a_multi_base_pair_alike(tmp_path):
+    """One projection for every lift (`project_lifted_alleles`), with no reversal added
+    after it by the builder: the resolver's answer is the builder's."""
+    chain = write_two_strand_chain(tmp_path / "hg19ToHg38.chain")
+    rows, _attempts, _failures = lifted_rows([_SUBSTITUTION_SOURCE], chain_file=chain)
+    row = rows[_SUBSTITUTION_SOURCE]
+    assert (row.position, row.strand) == (STRAND_CHAIN_SIZE - 1_000, "-")
+    assert (row.effect_allele, row.other_allele) == ("TT", "CG")
+    assert project_lifted_alleles("-", "AA", "CG") == ("TT", "CG")
+
+
+def test_a_multi_base_pair_lifted_unprojected_fails_against_the_reference(tmp_path):
+    """The lift check reads a stored pair on the other strand reverse-complemented: the
+    projected row is verified, and a row that kept the source's `AA`/`CG` on a
+    reverse-strand block fails. A check that complemented without reversing would read
+    that row as `TT`/`GC`, which the reference does not hold, and count it as another
+    variant at the site instead."""
+    chain = write_two_strand_chain(tmp_path / "hg19ToHg38.chain")
+    rows, _attempts, _failures = lifted_rows([_SUBSTITUTION_SOURCE], chain_file=chain)
+    projected = rows[_SUBSTITUTION_SOURCE]
+    reference = _reference(tmp_path, [f"2:{STRAND_CHAIN_SIZE - 1_000}:CG:TT"])
+    check = require_lifted_alleles_match_reference({_SUBSTITUTION_SOURCE: projected}, reference)
+    assert (check.n_verified, check.n_other_variant) == (1, 0)
+
+    unprojected = LiftedRow("2", projected.position, "AA", "CG", strand="-")
+    with pytest.raises(LiftedAlleleMismatchError, match="2:1000:AA:CG"):
+        require_lifted_alleles_match_reference({_SUBSTITUTION_SOURCE: unprojected}, reference)
 
 
 # ── Checking the lift against reference alleles (issue #284) ─────────────────
