@@ -31,7 +31,6 @@ from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, open_cpra_b
 from opengwasdb.build.eaf_orientation import (
     DEFAULT_SAMPLE_SITES,
     EafOrientationReport,
-    panel_observations,
     sample_column_rows,
     site_hashes,
     verify_eaf_orientation,
@@ -766,8 +765,8 @@ def _survey_and_verify_eaf(
     the frequency spread the encoding plan reads, so both answer in one pass.
     ``allow_unverified_eaf`` records Analyses the supplied reference could not
     verify in the store's provenance instead of rejecting them. A 0.4.0 axis
-    (``keys_are_cpras``) holds ALT-signed frequencies by CPRA, which are compared with the
-    0.3-keyed reference through `panel_observations`.
+    (``keys_are_cpras``) holds ALT-oriented frequencies by CPRA, which are checked in ALT
+    (`verify_eaf_orientation`'s ``keys_are_cpras``, spec §9.1).
     """
     id_by_col = {axis.analysis_index[row.trait_id]: row.trait_id for row in manifest_rows}
     with log_phase(log, "EAF site hashes"):
@@ -775,10 +774,11 @@ def _survey_and_verify_eaf(
     eaf_survey = survey_eaf_spills(spill_dir, id_by_col, axis.alids, hashes, n_workers=n_workers)
     observations = eaf_survey.observations
     eaf_report = verify_eaf_orientation(
-        panel_observations(observations) if keys_are_cpras else observations,
+        observations,
         eaf_reference=eaf_reference,
         eaf_reference_ancestry=eaf_reference_ancestry,
         allow_unverified=allow_unverified_eaf,
+        keys_are_cpras=keys_are_cpras,
     )
     return eaf_survey, eaf_report
 

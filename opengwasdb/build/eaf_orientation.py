@@ -68,6 +68,7 @@ from opengwasdb.encoding.timing import log_phase
 from opengwasdb.model.analyses import Analysis
 from opengwasdb.model.enums import EafOrientationMethod, EafOrientationOutcome
 from opengwasdb.model.ld_panel_files import chromosome_tables, list_chromosomes
+from opengwasdb.readers import orientation
 from opengwasdb.store_reader.identity import VariantNormalisationError
 from opengwasdb.variants.cpra import panel_view
 from opengwasdb.variants.normalise import orient_to_canonical
@@ -87,6 +88,7 @@ __all__ = [
     "FrequencyCorrelation",
     "OrientationEvidence",
     "MIN_FRACTION_ABOVE_HALF",
+    "alt_reference",
     "apply_orientation_evidence",
     "check_eaf_orientation",
     "correlate_frequencies",
@@ -1006,22 +1008,20 @@ def enforce_eaf_orientation(
         )
 
 
-def panel_observations(
-    observations: Mapping[str, Mapping[str, float]],
-) -> dict[str, dict[str, float]]:
-    """A 0.4.0 build's observations, keyed by CPRA and signed for ALT (spec §5, §9), as the
-    Reference EAF tables name them: by ALID, the frequency of its A1 (`cpra.panel_view`).
+def alt_reference(reference: EafReference, cpras: Iterable[str]) -> EafReference:
+    """``reference``'s A1 frequencies, by ALID, as ALT frequencies by CPRA (spec §9.1).
 
-    The tables stay 0.3-keyed until the panels are CPRA (#517's completion slice), so a
-    0.4.0 builder passes its observations through this before `verify_eaf_orientation`;
-    the check itself, and what it decides, are unchanged."""
-    out: dict[str, dict[str, float]] = {}
-    for analysis_id, observed in observations.items():
-        viewed = out.setdefault(analysis_id, {})
-        for cpra, eaf in observed.items():
-            alid, complement = panel_view(cpra)
-            viewed[alid] = 1.0 - eaf if complement else eaf
-    return out
+    A 0.4.0 release's frequencies are ALT-oriented, and so is its check: it correlates
+    them, unconverted, with the reference's frequency of each CPRA's ALT. The Reference
+    EAF tables stay 0.3-keyed until the panels are CPRA (#517's completion slice), so each
+    CPRA is found by its ALID (`cpra.panel_view`) and its A1 frequency complemented where
+    A1 is REF. A CPRA the reference lacks has no entry."""
+    held = [(cpra, *panel_view(cpra)) for cpra in cpras]
+    held = [(cpra, alid, ref_is_a1) for cpra, alid, ref_is_a1 in held if alid in reference.eaf]
+    a1 = np.fromiter((reference.eaf[alid] for _, alid, _ in held), np.float64, len(held))
+    ref_is_a1 = np.fromiter((flag for *_, flag in held), bool, len(held))
+    alt = orientation.a1_frequencies(ref_is_a1, a1)
+    return replace(reference, eaf=dict(zip((c for c, *_ in held), alt.tolist(), strict=True)))
 
 
 def verify_eaf_orientation(
@@ -1032,6 +1032,7 @@ def verify_eaf_orientation(
     allow_unverified: bool = False,
     min_overlap: int = DEFAULT_MIN_OVERLAP,
     min_variance: float = DEFAULT_MIN_VARIANCE,
+    keys_are_cpras: bool = False,
 ) -> EafOrientationReport:
     """Load the reference, run the check, and stop the build if it does not pass.
 
@@ -1041,13 +1042,20 @@ def verify_eaf_orientation(
     caller's own selection where it holds ALIDs directly); the reference is
     loaded only at the sites those samples actually name, which is what keeps
     a nine-million-variant panel down to a dict of the size of the sample.
+
+    ``keys_are_cpras``, a 0.4.0 build's, says the observations are ALT frequencies by
+    CPRA: they are checked as they are, against each other and against the reference's
+    ALT frequencies (`alt_reference`), never turned to A1 first (spec §9.1).
     """
-    sites = sorted({alid for observed in observations.values() for alid in observed})
+    sites = sorted({key for observed in observations.values() for key in observed})
+    alids = sorted({panel_view(cpra)[0] for cpra in sites}) if keys_are_cpras else sites
     reference = (
         None
         if eaf_reference is None
-        else load_eaf_reference(eaf_reference, sites, ancestry=eaf_reference_ancestry)
+        else load_eaf_reference(eaf_reference, alids, ancestry=eaf_reference_ancestry)
     )
+    if reference is not None and keys_are_cpras:
+        reference = alt_reference(reference, sites)
     with log_phase(log, "EAF orientation verification"):
         report = check_eaf_orientation(
             observations,

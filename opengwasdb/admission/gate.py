@@ -23,7 +23,7 @@ from opengwasdb.admission.rules import (
     SourceRows,
     judge,
 )
-from opengwasdb.readers.interface import StreamTally
+from opengwasdb.readers.interface import StreamTally, undeclared_rows
 
 __all__ = ["Gate", "RoutedBatch", "counting_gate"]
 
@@ -183,24 +183,18 @@ class Gate:
     def _unformed(
         self, unmatched: UnmatchedRows, cpra_drops: Mapping[tuple[str, bool], str]
     ) -> list[str]:
-        """Drop each row ``cpra_drops`` names under its declaration's reason; return the
-        keys of the rest. A row whose batch did not say its declaration takes its key's
-        one reason, and is refused where its key's two declarations drop for two."""
+        """Drop each row ``cpra_drops`` names under its own declaration's reason; return the
+        keys of the rest. A row whose batch did not say its declaration is refused: it
+        never takes another declaration's reason (#517)."""
         declared = unmatched.declared
+        if declared is None:
+            if len(unmatched.keys):
+                raise undeclared_rows("this Analysis's reader", unmatched.keys[0])
+            return []
         rest: list[str] = []
         by_reason: dict[Reason, list[str]] = {}
         for row, key in enumerate(unmatched.keys):
-            if declared is not None:
-                reason = cpra_drops.get((key, bool(declared[row])))
-            else:
-                reasons = {cpra_drops[(key, d)] for d in (True, False) if (key, d) in cpra_drops}
-                if len(reasons) > 1:
-                    raise ValueError(
-                        f"{key} forms no CPRA for two reasons, one per declaration "
-                        f"({sorted(reasons)}), and this row's reader does not say its "
-                        "declaration; a 0.4.0 build reads every source's (spec §4.0)"
-                    )
-                reason = next(iter(reasons), None)
+            reason = cpra_drops.get((key, bool(declared[row])))
             if reason is None:
                 rest.append(key)
             else:

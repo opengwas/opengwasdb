@@ -41,8 +41,11 @@ from opengwasdb.readers.interface import (
     batched,
     declared_batches,
     reader_declaration,
+    reader_label,
+    undeclared_rows,
 )
 from opengwasdb.variants.routing import keys as routing_keys
+from opengwasdb.variants.routing.cpra import ADMITS
 from opengwasdb.variants.routing.keys import (
     IntegerKeyCodec,
     IntegerKeys,
@@ -496,10 +499,10 @@ class RouteTable:
         n_axes: int,
         keep_unmatched: bool,
         effect_is_alt: np.ndarray | None = None,
-        blocked: Mapping[bool, np.ndarray] | None = None,
+        verdicts: np.ndarray | None = None,
     ) -> None:
         self._keys = keys
-        self._blocked = blocked or {}
+        self._verdicts = verdicts
         self._target = target
         self._axis = axis
         self._swaps = swaps
@@ -516,13 +519,15 @@ class RouteTable:
         *,
         keep_unmatched: bool,
         effect_is_alt: Mapping[SourceKey, bool] | None = None,
-        blocked: Collection[tuple[SourceKey, bool]] = (),
+        verdicts: Callable[[SourceKey], int] | None = None,
     ) -> RouteTable:
         """Place every routed site on the first axis that holds its ALID.
 
-        ``blocked``, on a CPRA routing routed per declaration (#517), names the sightings
-        whose declaration drops a site another declaration admits: a row of such a site
-        under that declaration matches nothing, and is counted under its own reason.
+        ``verdicts``, on a CPRA routing (#517), gives each site's verdict under each
+        declaration it was sighted under (`declaration_verdicts`): a row is placed only
+        where its own declaration admits its site, one its declaration drops matches
+        nothing and is counted under its own reason, and one whose declaration Pass 1
+        never read there is refused.
 
         ``effect_is_alt``, on a CPRA routing (#517), says for each site whether its
         effect allele is its CPRA's ALT; each entry carries it beside its flip (spec §5).
@@ -547,7 +552,8 @@ class RouteTable:
         )
         table = cls(
             keys, target, axis, swaps, n_axes=len(axes), keep_unmatched=keep_unmatched,
-            effect_is_alt=alt, blocked=_blocked_places(sites, order, blocked),
+            effect_is_alt=alt,
+            verdicts=None if verdicts is None else _verdict_column(sites, order, verdicts),
         )
         hashed = int(hash_tagged(keys.values).sum())
         log.info(
@@ -597,8 +603,9 @@ class RouteTable:
                 reader.stream_associations(tally), rows=_RESOLVE_BATCH,
                 scores=admit is not None and imputation_scores,
             )
+        require = None if self._verdicts is None else reader_label(reader)
         return self.route_batches(
-            declared_batches(batches, reader_declaration(reader)), admit=admit
+            declared_batches(batches, reader_declaration(reader), require=require), admit=admit
         )
 
     def route_column(
@@ -648,8 +655,8 @@ class RouteTable:
             position = _empty_index()
         else:
             matched, place = self._keys.find(self._keys.codec.encode(chroms, poss, refs, alts))
-            if self._blocked:
-                matched &= ~self._held_off(batch, matched, place)
+            if self._verdicts is not None:
+                matched &= self._admitted(batch, matched, place)
             position = place[matched]
         z = batch.z.astype(np.float32)
         se = batch.se.astype(np.float32)
@@ -691,46 +698,43 @@ class RouteTable:
             )
 
 
-    def _held_off(
+    def _admitted(
         self, batch: AssociationBatch, matched: np.ndarray, place: np.ndarray
     ) -> np.ndarray:
-        """The matched rows whose declaration drops the site their key routes (#517):
-        each counted unmatched, under its own declaration's reason. A row of such a site
-        from a reader that does not say its rows' declaration is refused, never guessed."""
-        held = np.zeros(len(matched), dtype=bool)
-        for declared, places in self._blocked.items():
-            at = matched & np.isin(place, places)
-            if not at.any():
-                continue
-            if batch.declared is None:
-                row = int(np.flatnonzero(at)[0])
-                key = raw_site_key(
-                    (batch.chromosome[row], batch.position[row], batch.ref[row], batch.alt[row])
-                )
-                raise ValueError(
-                    f"{key} is routed per declaration (one declaration admits it, another "
-                    "drops it), and this reader does not say which its rows are; a 0.4.0 "
-                    "build reads every source's declaration (spec §4.0)"
-                )
-            held |= at & (np.asarray(batch.declared, dtype=bool) == declared)
-        return held
+        """The matched rows whose own declaration admits the site their key routes (#517).
+        A row its declaration drops is left unmatched, to be counted under its own
+        reason; a row whose reader does not say its declaration, or whose declaration
+        Pass 1 never read at its site, is refused: no row takes another's verdict."""
+        def key(row: int) -> str:
+            chrom, pos = batch.chromosome[row], batch.position[row]
+            return raw_site_key((chrom, pos, batch.ref[row], batch.alt[row]))
+
+        if batch.declared is None:
+            raise undeclared_rows("this batch's reader", key(int(np.flatnonzero(matched)[0])))
+        at = np.flatnonzero(matched)
+        said = np.where(np.asarray(batch.declared, dtype=bool)[at], ADMITS[True], ADMITS[False])
+        verdict = self._verdicts[place[at]] if self._verdicts is not None else said
+        admits = (verdict & said) != 0
+        unread = ~admits & ((verdict & (said << 2)) == 0)
+        if unread.any():
+            row = int(at[np.flatnonzero(unread)[0]])
+            raise ValueError(
+                f"{key(row)}: no source was read under this row's declaration at its site "
+                "in Pass 1, so it has no verdict of its own; Pass 1 and Pass 2 read one "
+                "declaration per row (spec §4.0, #517)"
+            )
+        kept = matched.copy()
+        kept[at[~admits]] = False
+        return kept
 
 
-def _blocked_places(
-    sites: Sequence[SourceKey], order: np.ndarray, blocked: Collection[tuple[SourceKey, bool]]
-) -> dict[bool, np.ndarray]:
-    """Each declaration's blocked sightings, as the table positions of their sites."""
-    if not blocked:
-        return {}
-    wanted = {site for site, _declared in blocked}
-    rank = np.empty(len(order), dtype=np.int64)
-    rank[order] = np.arange(len(order))
-    at = {site: int(rank[i]) for i, site in enumerate(sites) if site in wanted}
-    places: dict[bool, list[int]] = {}
-    for site, declared in blocked:
-        if site in at:  # a blocked site on no axis has no place to hold off
-            places.setdefault(declared, []).append(at[site])
-    return {declared: np.asarray(sorted(p), dtype=np.int64) for declared, p in places.items()}
+def _verdict_column(
+    sites: Sequence[SourceKey], order: np.ndarray, verdicts: Callable[[SourceKey], int]
+) -> np.ndarray:
+    """Each table position's site's verdicts (`declaration_verdicts`), in key order."""
+    return np.fromiter(
+        (verdicts(sites[i]) for i in order.tolist()), dtype=np.uint8, count=len(order)
+    )
 
 
 def _in_key_order(

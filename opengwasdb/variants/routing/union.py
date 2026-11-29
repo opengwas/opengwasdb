@@ -26,7 +26,13 @@ from typing import Any
 
 from opengwasdb.build.ordered_pool import fork_pool
 from opengwasdb.encoding.timing import format_duration
-from opengwasdb.readers.interface import SourceReader, SourceVariant, reader_declaration
+from opengwasdb.readers.interface import (
+    SourceReader,
+    SourceVariant,
+    reader_declaration,
+    reader_label,
+    undeclared_rows,
+)
 from opengwasdb.readers.registry import SourceSpec, open_source
 from opengwasdb.variants.assembly_gaps import grch38
 from opengwasdb.variants.routing.names import SiteNames
@@ -46,8 +52,9 @@ ReaderFactory = Callable[[SourceSpec], SourceReader]
 
 
 _Pass1Record = tuple[tuple[str, int, str, str], str]
-#: A shard record with the declarations its sightings were read under (`declaration_bits`).
-_DeclaredRecord = tuple[tuple[str, int, str, str], str, int]
+#: A shard record with the declarations its sightings were read under (`declaration_bits`)
+#: and the manifest rank of the first source that read it (spec §4.0's `(rank, site)`).
+_DeclaredRecord = tuple[tuple[str, int, str, str], str, int, int]
 
 
 @dataclass(frozen=True)
@@ -325,8 +332,9 @@ def _write_pass1_shard(
 ) -> str:
     """Write one worker's sorted, deduplicated variants for one window.
 
-    One tab-separated record per variant (``chrom pos ref alt rsid bits``, the bits its
-    sightings' declarations, `declaration_bits`); the
+    One tab-separated record per variant (``chrom pos ref alt rsid bits rank``: the bits
+    its sightings' declarations, `declaration_bits`, and the rank the manifest index of
+    the first source that read it); the
     empty rsid means the worker's slice never named one, so a later shard can
     still supply it at merge time. Sorted here so a merge task streams its
     batch instead of holding it whole.
@@ -340,34 +348,35 @@ def _write_pass1_shard(
     records.sort(key=_pass1_record_site)
     path = shard_dir / f"{worker_idx:06d}.{shard_idx:06d}.pass1.variants.tsv"
     with open(path, "w", encoding="utf-8") as fh:
-        for (chrom, pos, ref, alt), rsid, bits in records:
-            fh.write(f"{chrom}\t{pos}\t{ref}\t{alt}\t{rsid}\t{bits}\n")
+        for (chrom, pos, ref, alt), rsid, bits, rank in records:
+            fh.write(f"{chrom}\t{pos}\t{ref}\t{alt}\t{rsid}\t{bits}\t{rank}\n")
     return str(path)
 
 
 def iter_shard(path: Path) -> Iterator[_Pass1Record]:
     """Stream one shard's records back as ``(site, rsid)`` tuples."""
-    for site, rsid, _bits in iter_declared_shard(path):
+    for site, rsid, _bits, _rank in iter_declared_shard(path):
         yield site, rsid
 
 
 def iter_declared_shard(path: Path) -> Iterator[_DeclaredRecord]:
-    """Stream one shard's records back as ``(site, rsid, bits)`` tuples."""
+    """Stream one shard's records back as ``(site, rsid, bits, rank)`` tuples."""
     with open(path, encoding="utf-8") as fh:
         for line in fh:
-            chrom, pos_str, ref, alt, rsid, bits = line.rstrip("\n").split("\t")
-            yield (chrom, int(pos_str), ref, alt), rsid, int(bits)
+            chrom, pos_str, ref, alt, rsid, bits, rank = line.rstrip("\n").split("\t")
+            yield (chrom, int(pos_str), ref, alt), rsid, int(bits), int(rank)
 
 
-def _first_named_rsid(group: Iterator[_DeclaredRecord]) -> tuple[str, int]:
-    """The first non-empty rsid in one shard-group, in merged (manifest) order, and the
-    union of the group's declaration bits."""
-    named, bits = "", 0
-    for _site, rsid, seen in group:
+def _first_named_rsid(group: Iterator[_DeclaredRecord]) -> tuple[str, int, int]:
+    """The first non-empty rsid in one shard-group, in merged (manifest) order, the
+    union of the group's declaration bits, and the first rank that read it."""
+    named, bits, first = "", 0, -1
+    for _site, rsid, seen, rank in group:
         bits |= seen
+        first = rank if first < 0 else min(first, rank)
         if rsid and not named:
             named = rsid
-    return named, bits
+    return named, bits, first
 
 
 def _reduce_worker(task: tuple[str, tuple[str, ...]]) -> str:
@@ -384,8 +393,9 @@ def _reduce_worker(task: tuple[str, tuple[str, ...]]) -> str:
     )
     with open(out_path_str, "w", encoding="utf-8") as fh:
         for site, group in itertools.groupby(merged, key=_pass1_record_site):
-            rsid, bits = _first_named_rsid(group)
-            fh.write(f"{site[0]}\t{site[1]}\t{site[2]}\t{site[3]}\t{rsid}\t{bits}\n")
+            rsid, bits, rank = _first_named_rsid(group)
+            chrom, pos, ref, alt = site
+            fh.write(f"{chrom}\t{pos}\t{ref}\t{alt}\t{rsid}\t{bits}\t{rank}\n")
     return out_path_str
 
 
@@ -480,7 +490,7 @@ def _flush_pass1_buffers(
     this chunk can never merge ahead of an earlier one (issue #194).
     """
     for (assembly, window), sites in sites_by_window.items():
-        records = [(site, rsid, bits) for site, (rsid, bits) in sites.items()]
+        records = [(site, rsid, bits, rank) for site, (rsid, bits, rank) in sites.items()]
         path = _write_pass1_shard(shard_dir, worker_idx, shard_idx, records)
         shard_idx += 1
         specs.append(ShardSpec((worker_idx, spill_idx), assembly, window, Path(path)))
@@ -491,30 +501,45 @@ def _flush_pass1_buffers(
 def _buffer_pass1_variant(
     sites: dict[tuple[str, int, str, str], list[Any]],
     variant: SourceVariant,
-    declared: bool | None = None,
+    bits: int = 0,
+    rank: int = 0,
 ) -> bool:
     """Add one variant to a window buffer; return whether its site is new.
 
     The first non-empty rsid for a site wins and a later empty rsid never
     clears it, matching the serial read; the site's declaration bits gather every
-    sighting's (`declaration_bits`): the variant's own, else ``declared``, its reader's
-    declaration of every row (`reader_declaration`). The bool lets ``_pass1_worker``
-    count distinct sites to enforce its spill bound without a second lookup.
+    sighting's (`declaration_bits`), and its rank is the first source's that read it
+    (its manifest index). The bool lets ``_pass1_worker`` count distinct sites to
+    enforce its spill bound without a second lookup.
     """
-    bits = declaration_bits(variant.declared if variant.declared is not None else declared)
     existing = sites.get(variant.site)
     if existing is None:
-        sites[variant.site] = [variant.rsid or "", bits]
+        sites[variant.site] = [variant.rsid or "", bits, rank]
         return True
     if not existing[0] and variant.rsid:
         existing[0] = variant.rsid
     existing[1] |= bits
+    existing[2] = min(existing[2], rank)
     return False
 
 
 #: One map task: chunk rank, its sources, the shard directory, the window size,
-#: the spill threshold, and how to open a source.
-Pass1Task = tuple[int, list[SourceSpec], str, int, int, ReaderFactory]
+#: the spill threshold, how to open a source, the manifest index of the chunk's first
+#: source, and whether every sighting must say its declaration (a 0.4.0 build's).
+Pass1Task = tuple[int, list[SourceSpec], str, int, int, ReaderFactory, int, bool]
+
+
+def _sighting_bits(
+    variant: SourceVariant, declared: bool | None, reader: object, required: bool
+) -> int:
+    """One sighting's declaration bits: the variant's own declaration, else its reader's of
+    every row (``declared``). A 0.4.0 build (``required``) refuses a sighting neither says,
+    naming the reader, so no site takes its declarations from another source's."""
+    said = variant.declared if variant.declared is not None else declared
+    if said is None and required:
+        chrom, pos, ref, alt = variant.site
+        raise undeclared_rows(reader_label(reader), f"{chrom}:{pos}:{ref}:{alt}")
+    return declaration_bits(said)
 
 
 def _pass1_worker(task: Pass1Task) -> list[ShardSpec]:
@@ -533,19 +558,22 @@ def _pass1_worker(task: Pass1Task) -> list[ShardSpec]:
     again in a later spill becomes a later-ranked shard, so the reduction still
     resolves it to the first non-empty rsid in source order.
     """
-    worker_idx, sources, shard_dir_str, size_bp, map_spill_records, readers = task
+    worker_idx, sources, shard_dir_str, size_bp, map_spill_records, readers, first, required = (
+        task
+    )
     shard_dir = Path(shard_dir_str)
     sites_by_window: dict[tuple[str, WindowKey], dict[tuple[str, int, str, str], list[Any]]] = {}
     specs: list[ShardSpec] = []
     buffered = 0
     spill_idx = 0
     shard_idx = 0
-    for source in sources:
+    for rank, source in enumerate(sources, start=first):
         reader = readers(source)
         declared = reader_declaration(reader)
         for variant in reader.stream_variants():
             key = (source.assembly, window_key(variant.chromosome, variant.position, size_bp))
-            if _buffer_pass1_variant(sites_by_window.setdefault(key, {}), variant, declared):
+            bits = _sighting_bits(variant, declared, reader, required)
+            if _buffer_pass1_variant(sites_by_window.setdefault(key, {}), variant, bits, rank):
                 buffered += 1
             if buffered >= map_spill_records:
                 spill_idx, shard_idx = _flush_pass1_buffers(
@@ -593,15 +621,18 @@ def consume_shards(
     options: UnionOptions,
     stats: Pass1Stats | None,
     readers: ReaderFactory = open_source,
+    require_declarations: bool = False,
 ) -> Any:
     """Run the union core and hand its final per-window shards to ``consume``.
 
     This is the assembly seam (issue #193): routing's site union and the
     streaming Variant Reference writers (issues #196/#197) are consumers of the
-    same core. The shards exist only while ``consume`` runs.
+    same core. The shards exist only while ``consume`` runs. ``require_declarations``,
+    a 0.4.0 build's, refuses a sighting that does not say its declaration (#517).
     """
     with _reduce_windows(
-        sources, n_workers=n_workers, options=options, stats=stats, readers=readers
+        sources, n_workers=n_workers, options=options, stats=stats, readers=readers,
+        require_declarations=require_declarations,
     ) as window_shards:
         return consume(window_shards)
 
@@ -640,6 +671,8 @@ class _MapRun:
     tmp_dir: Path
     readers: ReaderFactory
     stats: Pass1Stats | None
+    #: A 0.4.0 build's: every sighting says its declaration (`_sighting_bits`).
+    require_declarations: bool = False
 
 
 def _map_windows_serial(run: _MapRun) -> dict[tuple[str, WindowKey], ShardSpec]:
@@ -655,7 +688,7 @@ def _map_windows_serial(run: _MapRun) -> dict[tuple[str, WindowKey], ShardSpec]:
     groups: dict[tuple[str, WindowKey], list[ShardSpec]] = {}
     task: Pass1Task = (
         0, list(run.sources), str(run.tmp_dir), run.size_bp, run.options.map_spill_records,
-        run.readers,
+        run.readers, 0, run.require_declarations,
     )
     for spec in _pass1_worker(task):
         groups.setdefault((spec.assembly, spec.window), []).append(spec)
@@ -675,10 +708,12 @@ def _map_reduce_windows(run: _MapRun, workers: int) -> dict[tuple[str, WindowKey
     completion order -- so which chunk finishes first can never affect shard
     sorting or first-named-rsid resolution.
     """
+    chunks = _split_sources(run.sources, workers)
+    firsts = itertools.accumulate((len(chunk) for chunk in chunks), initial=0)
     tasks: list[Pass1Task] = [
         (chunk_idx, chunk, str(run.tmp_dir), run.size_bp, run.options.map_spill_records,
-         run.readers)
-        for chunk_idx, chunk in enumerate(_split_sources(run.sources, workers))
+         run.readers, first, run.require_declarations)
+        for chunk_idx, (chunk, first) in enumerate(zip(chunks, firsts, strict=False))
     ]
     log.info(
         "Pass 1: %d source(s) → %d size-balanced chunk(s) across %d worker(s)",
@@ -712,7 +747,7 @@ def _map_reduce_windows(run: _MapRun, workers: int) -> dict[tuple[str, WindowKey
 
 def materialize_site_union(
     window_shards: WindowShards,
-    declarations: Callable[[tuple[str, int, str, str], int], None] | None = None,
+    declarations: Callable[[str, tuple[str, int, str, str], int, int], None] | None = None,
 ) -> tuple[dict[str, set[tuple[str, int, str, str]]], SiteNames]:
     """Read the final per-window shards into the in-memory site union.
 
@@ -720,17 +755,17 @@ def materialize_site_union(
     final shard's manifest-order rank is the primary key and its records are
     already sorted by site. Reading the shards here -- rather than letting the
     union set's hash order decide -- is what makes the rsid an ALID carries
-    deterministic. ``declarations``, given (a 0.4.0 build's
-    `SiteDeclarations.note_bits`), is told each site's declaration bits.
+    deterministic. ``declarations``, given (a 0.4.0 build's), is told each site with its
+    assembly, its declaration bits and its rank (the first source's that read it).
     """
     tuples_by_assembly: dict[str, set[tuple[str, int, str, str]]] = {}
     ranked: list[tuple[tuple[int, int], tuple[str, int, str, str], str, str]] = []
     for key in sorted(window_shards.shards):
         spec = window_shards.shards[key]
         sites = tuples_by_assembly.setdefault(key[0], set())
-        for site, rsid, bits in iter_declared_shard(spec.path):
+        for site, rsid, bits, rank in iter_declared_shard(spec.path):
             if declarations is not None:
-                declarations(site, bits)
+                declarations(key[0], site, bits, rank)
             sites.add(site)
             if rsid:
                 ranked.append((spec.rank, site, rsid, key[0]))
@@ -789,6 +824,7 @@ def _reduce_windows(
     options: UnionOptions,
     stats: Pass1Stats | None,
     readers: ReaderFactory,
+    require_declarations: bool = False,
 ) -> Iterator[WindowShards]:
     """Map every source into window shards and tree-reduce each window.
 
@@ -803,7 +839,9 @@ def _reduce_windows(
     size_bp = window_size_bp(options.window_size_mb)
     workers = min(n_workers, len(sources)) if sources else 0
     with tempfile.TemporaryDirectory(prefix=".pass1windows.") as tmp_dir_str:
-        run = _MapRun(sources, size_bp, options, Path(tmp_dir_str), readers, stats)
+        run = _MapRun(
+            sources, size_bp, options, Path(tmp_dir_str), readers, stats, require_declarations
+        )
         if workers <= 1:
             yield WindowShards(shards=_map_windows_serial(run))
             return

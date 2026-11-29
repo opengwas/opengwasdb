@@ -348,14 +348,39 @@ def reader_declaration(reader: object) -> bool | None:
     return declared
 
 
+class UndeclaredRows(ValueError):
+    """A 0.4.0 build read a row whose reader says nothing of its declaration: each row is
+    admitted or dropped under its own (spec §4.0, #517), never another source's."""
+
+
+def reader_label(reader: object) -> str:
+    """``reader`` as a refusal names it: its type, and its source where it holds one."""
+    path = getattr(reader, "path", None)
+    return type(reader).__name__ if path is None else f"{type(reader).__name__} ({path})"
+
+
+def undeclared_rows(label: str, key: str) -> UndeclaredRows:
+    """The refusal of a row ``label``'s reader gives no declaration (`UndeclaredRows`)."""
+    return UndeclaredRows(
+        f"{label} does not say whether {key}'s source declares its ref the reference; a "
+        "0.4.0 build admits or drops each row under its own reader's declaration and "
+        "never lends it another's (spec §4.0, #517)"
+    )
+
+
 def declared_batches(
-    batches: Iterable[AssociationBatch], declared: bool | None
+    batches: Iterable[AssociationBatch], declared: bool | None, *, require: str | None = None
 ) -> Iterator[AssociationBatch]:
     """``batches``, each saying its rows' declaration: its own, else ``declared``, the
-    reader's of every row (`reader_declaration`); None where neither says."""
+    reader's of every row (`reader_declaration`); None where neither says. ``require``,
+    on a 0.4.0 build, names the reader, and a batch neither says is refused
+    (`UndeclaredRows`)."""
     for batch in batches:
         if batch.declared is None and declared is not None:
             batch = replace(batch, declared=np.full(len(batch), declared, dtype=bool))
+        if batch.declared is None and require is not None and len(batch):
+            key = f"{batch.chromosome[0]}:{batch.position[0]}:{batch.ref[0]}:{batch.alt[0]}"
+            raise undeclared_rows(require, key)
         yield batch
 
 

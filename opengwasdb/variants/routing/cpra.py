@@ -58,6 +58,10 @@ from opengwasdb.variants.routing.keys import SourceKey, raw_site_key, routing_ke
 #: Bits of `SiteDeclarations`: a sighting whose source declares its `ref` the
 #: reference, and one whose source declares neither allele.
 _DECLARED, _UNDECLARED = 1, 2
+#: Bits of a routed site's verdicts (`declaration_verdicts`): the declarations that admit
+#: it, as `SiteDeclarations` spells them, and those that drop it, two places up.
+ADMITS: dict[bool, int] = {True: _DECLARED, False: _UNDECLARED}
+DROPS: dict[bool, int] = {True: _DECLARED << 2, False: _UNDECLARED << 2}
 
 
 class UndeclaredSighting(ValueError):
@@ -105,6 +109,25 @@ class SiteDeclarations:
                 "for a source that declares none)"
             )
         return tuple(d for d, bit in ((True, _DECLARED), (False, _UNDECLARED)) if seen & bit)
+
+
+def declaration_verdicts(
+    declarations: Callable[[SourceKey], tuple[bool, ...]],
+    blocked: Collection[tuple[SourceKey, bool]],
+) -> Callable[[SourceKey], int]:
+    """Each routed site's verdict under each declaration it was sighted under, as bits: the
+    declarations that admit it (`ADMITS`) and those that drop it (`DROPS`: ``blocked``,
+    held off the entry another declaration admits). Pass 2 stores a row only where its
+    own declaration admits its site (#517)."""
+    held = set(blocked)
+
+    def verdict(site: SourceKey) -> int:
+        bits = 0
+        for declared in declarations(site):
+            bits |= DROPS[declared] if (site, declared) in held else ADMITS[declared]
+        return bits
+
+    return verdict
 
 
 @dataclass(frozen=True)

@@ -34,6 +34,7 @@ from opengwasdb.variants.reference import VariantReference
 from opengwasdb.variants.routing.cpra import (
     CpraSettlement,
     SiteDeclarations,
+    declaration_verdicts,
     settle_placement,
 )
 from opengwasdb.variants.routing.keys import (
@@ -166,7 +167,8 @@ class VariantRouting:
         drops_by_declaration: Mapping[tuple[str, bool], str] | None = None,
         lifted: frozenset[SourceKey] = frozenset(),
         unformed: Mapping[str, str] | None = None,
-        blocked: frozenset[tuple[SourceKey, bool]] = frozenset(),
+        verdicts: Callable[[SourceKey], int] | None = None,
+        lift_ranks: Mapping[SourceKey, int] | None = None,
     ) -> None:
         if plain_reference and observed is None:
             raise ValueError(
@@ -189,7 +191,11 @@ class VariantRouting:
         #: On a CPRA routing, each site that forms no CPRA by routing key, with the
         #: reason its rows are counted under in every Analysis, lifted or not (#517).
         self.unformed: Mapping[str, str] = unformed if unformed is not None else {}
-        self._blocked = blocked
+        #: On a CPRA routing, each routed site's verdict under each declaration
+        #: (`declaration_verdicts`), which Pass 2 checks each row's own declaration by.
+        self._verdicts = verdicts
+        #: Each lifted site's rank, the manifest index of the first source that read it.
+        self._lift_ranks: Mapping[SourceKey, int] = lift_ranks if lift_ranks is not None else {}
         self.drops_by_declaration: Mapping[tuple[str, bool], str] = (
             drops_by_declaration if drops_by_declaration is not None else {}
         )
@@ -287,15 +293,13 @@ class VariantRouting:
     def source_cpras(self) -> dict[str, str]:
         """Each routed CPRA's `source_cpra` (spec §4.0), on a CPRA routing: a CPRA some
         source observed on GRCh38 names itself; one only lifted sites reach names the
-        first of them in site order, as the source spelt its locus (position as given,
+        first of them in ``(rank, site)`` order (the rank the manifest index of the first
+        source that read the site), as the source spelt its locus (position as given,
         alleles upper-cased and neither trimmed nor shifted), the allele whose projection
         is the CPRA's REF first. A CPRA no source observed has no entry (written ``.``).
-
-        Spec §4.0 says the first in ``(rank, site)`` order; Pass 1's union keeps no rank
-        per site, so the site order alone decides (#517's builders slice). Computed afresh
-        on each call."""
+        Computed afresh on each call."""
         self._kind(True, "source_cpras")
-        own, lifted = _observed_by_lift(self._observed_sites(), self._lifted)
+        own, lifted = _observed_by_lift(self._observed_sites(), self._lifted, self._lift_ranks)
         out = {cpra: cpra for cpra in own}
         effect_is_alt = self._effect_is_alt or {}
         for cpra, site in lifted.items():
@@ -313,7 +317,7 @@ class VariantRouting:
         """
         table = RouteTable.build(
             self._sites(), self._reoriented, axes, keep_unmatched=keep_unmatched,
-            effect_is_alt=self._effect_is_alt, blocked=self._blocked,
+            effect_is_alt=self._effect_is_alt, verdicts=self._verdicts,
         )
         self._site_alid = None
         self._observed = None
@@ -324,18 +328,22 @@ class VariantRouting:
 
 
 def _observed_by_lift(
-    observed: Mapping[SourceKey, str], lifted: Collection[SourceKey]
+    observed: Mapping[SourceKey, str],
+    lifted: Collection[SourceKey],
+    ranks: Mapping[SourceKey, int],
 ) -> tuple[set[str], dict[str, SourceKey]]:
     """The CPRAs a site observed on GRCh38 reaches, and for each CPRA lifted sites reach,
-    the first of them in site order."""
+    the first of them in ``(rank, site)`` order (spec §4.0)."""
     own: set[str] = set()
-    first: dict[str, SourceKey] = {}
+    first: dict[str, tuple[int, SourceKey]] = {}
     for site, cpra in observed.items():
         if site not in lifted:
             own.add(cpra)
-        elif cpra not in first or site < first[cpra]:
-            first[cpra] = site
-    return own, first
+            continue
+        ranked = (ranks[site], site)
+        if cpra not in first or ranked < first[cpra]:
+            first[cpra] = ranked
+    return own, {cpra: site for cpra, (_rank, site) in first.items()}
 
 
 def _source_locus(site: SourceKey, *, effect_is_alt: bool) -> str:
@@ -440,13 +448,17 @@ def _route_by_union(
     exist, and a site placed on none of them is off its axis, as an off-panel
     variant is to a two-pass build. A reference that names rsids names those
     variants, and the sources name the rest (issue #258)."""
+    ranks: dict[SourceKey, int] = {}
     placed, rsid_by_site, supplied = _place_union_pass(
         union_pass, authority,
         None if cpra is None else cpra.genome,
         None if cpra is None else cpra.declarations,
+        ranks,
     )
+    verdicts = None
     if cpra is not None:
         placed = _settled(placed, cpra)
+        verdicts = declaration_verdicts(cpra.declarations, placed.blocked)
     reference = authority.reference if isinstance(authority, FromReference) else None
     names = union_names(
         rsid_by_site.without(placed.dropped, collided_sites(placed.collisions)),
@@ -466,7 +478,8 @@ def _route_by_union(
         drops_by_declaration=placed.drops_by_declaration,
         lifted=placed.lifted,
         unformed=placed.unformed,
-        blocked=placed.blocked,
+        verdicts=verdicts,
+        lift_ranks={site: ranks[site] for site in placed.lifted} if cpra else None,
     )
 
 
@@ -475,15 +488,19 @@ def _place_union_pass(
     authority: LiftedUnion | FromReference,
     sequence: ReferenceSequence | None = None,
     declarations: object = None,
+    ranks: dict[SourceKey, int] | None = None,
 ) -> tuple[UnionPlacement, SiteNames, SuppliedCoordinates]:
     """Pass 1's union placed on GRCh38: the placement, each site's first-named rsid, and
     the coordinates the union read, recorded before anything is placed (#261). On a CPRA
     routing, ``declarations`` that are a `SiteDeclarations` are noted from Pass 1's reads
-    (each source's own declaration of each site, spec §4.0)."""
+    (each source's own declaration of each site, spec §4.0), every sighting must say its
+    own, and ``ranks`` is given each lifted site's rank (`_UnionPass.sites`)."""
     notes = None
     if sequence is not None and isinstance(declarations, SiteDeclarations):
         notes = declarations
-    tuples_by_assembly, rsid_by_site = union_pass.sites(notes)
+    tuples_by_assembly, rsid_by_site = union_pass.sites(
+        notes, ranks if sequence is not None else None
+    )
     supplied = SuppliedCoordinates.of_sites(
         site for sites in tuples_by_assembly.values() for site in sites
     )
@@ -547,18 +564,30 @@ class _UnionPass:
     readers: ReaderFactory
 
     def sites(
-        self, declarations: SiteDeclarations | None = None
+        self,
+        declarations: SiteDeclarations | None = None,
+        ranks: dict[SourceKey, int] | None = None,
     ) -> tuple[dict[str, set[SourceKey]], SiteNames]:
         """The site union by assembly, and each site's first-named rsid in
-        ``(rank, site)`` order; ``declarations``, given, noted with each site's."""
-        notes = None if declarations is None else declarations.note_bits
+        ``(rank, site)`` order. ``declarations``, given, is noted with each site's, and
+        every sighting must say its own (#517); ``ranks``, given, is filled with each
+        site off GRCh38's rank, the manifest index of the first source that read it."""
+
+        def noted(assembly: str, site: SourceKey, bits: int, rank: int) -> None:
+            if declarations is not None:
+                declarations.note_bits(site, bits)
+            if ranks is not None and assembly != "hg38":
+                ranks[site] = min(rank, ranks.get(site, rank))
+
+        listen = declarations is not None or ranks is not None
         result: tuple[dict[str, set[SourceKey]], SiteNames] = consume_shards(
             self.sources,
-            partial(materialize_site_union, declarations=notes),
+            partial(materialize_site_union, declarations=noted if listen else None),
             n_workers=self.n_workers,
             options=self.options,
             stats=self.stats,
             readers=self.readers,
+            require_declarations=declarations is not None,
         )
         return result
 

@@ -270,6 +270,37 @@ def test_each_source_is_admitted_or_dropped_under_its_own_declaration(
     }
 
 
+def test_a_lifted_cpra_s_source_cpra_is_the_first_in_rank_then_site_order(
+    genome: Path, tmp_path: Path
+) -> None:
+    """Spec §4.0: a lifted row several placements reached takes the first in `(rank, site)`
+    order. Two hg19 deletions of one A from chr3's AAAA run, at distinct loci, both form
+    3:100004:CA:C without colliding. The earlier source's locus, 3:100007, sorts after the
+    later source's, 3:100006: the rank decides, not the site."""
+    early = write_vcf(tmp_path / "early.vcf", [("3", 100_007, "AA", "A", 0.2, 0.1, 0.6)])
+    late = write_vcf(tmp_path / "late.vcf", [("3", 100_006, "AA", "A", 0.4, 0.1, 0.6)])
+    manifest = tmp_path / "manifest.tsv"
+    manifest.write_text(
+        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+        "\tsource_assembly\n"
+        f"early\t{early}\tEarly\t10000\tsd\tdeclared_standardised\thg19\n"
+        f"late\t{late}\tLate\t10000\tsd\tdeclared_standardised\thg19\n",
+        encoding="utf-8",
+    )
+    store = tmp_path / "dense.opengwasdb"
+    build_dense_from_vcf_manifest(
+        manifest, store, store_id="cpra", release_id="r1", byte_genome=genome,
+        chain_file=write_two_strand_chain(tmp_path / "two_strand.chain"),
+    )
+    axis = open_release(store).variant_axis(aliases=False)
+    rows = np.arange(axis.n_variants, dtype=np.int64)
+    identity = axis.identity_by_indices(rows, expect_space=axis.index_space)
+    sources = axis.source_alids_by_indices(rows, expect_space=axis.index_space)
+    # Both rows reached the one CPRA, and site order alone would have named 3:100006.
+    assert list(identity["cpra"]) == ["3:100004:CA:C"]
+    assert sources.tolist() == ["3:100007:AA:A"]
+
+
 # --- seam 4: the stamp, and the genome checked before a source is read -------------------
 
 
@@ -326,3 +357,47 @@ def test_a_byte_genome_unlike_its_sidecar_is_refused_before_any_source_is_read(
             manifest, tmp_path / "s.opengwasdb", store_id="s", release_id="r",
             byte_genome=tampered,
         )
+
+
+# --- §9.1: the EAF orientation check is ALT-oriented ------------------------------------
+
+
+def _alt_flipped_consensus() -> dict[str, dict[str, float]]:
+    """600 SNVs: half whose REF sorts first (A1 is REF), half whose ALT does. Analysis
+    "flipped" runs opposite to b and c between the two halves, and shares their noise
+    within each half."""
+    noise = np.random.default_rng(517).normal(0.0, 0.08, 600)
+    out: dict[str, dict[str, float]] = {"flipped": {}, "b": {}, "c": {}}
+    for i, e in enumerate(noise.tolist()):
+        a1_is_ref = i % 2 == 0
+        cpra = f"1:{1_000_000 + i}:{'A:G' if a1_is_ref else 'G:A'}"
+        out["flipped"][cpra] = (0.7 if a1_is_ref else 0.3) + e
+        out["b"][cpra] = out["c"][cpra] = (0.3 if a1_is_ref else 0.7) + e
+    return out
+
+
+def test_an_alt_frequency_opposite_its_consensus_fails_the_build() -> None:
+    """The review's 600-site case: in ALT, "flipped" correlates negatively with the others
+    and the build fails; turned to A1 first, as round 1 did, it would have passed."""
+    from opengwasdb.build.eaf_orientation import EafOrientationError, verify_eaf_orientation
+
+    observations = _alt_flipped_consensus()
+    cpras = list(observations["b"])
+    alt_x = np.array([observations["flipped"][c] for c in cpras])
+    alt_c = np.array([observations["b"][c] for c in cpras])
+    complement = np.array([c.endswith("A:G") for c in cpras])
+    a1_x = np.where(complement, 1 - alt_x, alt_x)
+    a1_c = np.where(complement, 1 - alt_c, alt_c)
+    # The fixture is what it says: negative in ALT, positive in A1.
+    assert np.corrcoef(alt_x, alt_c)[0, 1] < -0.5 < 0.5 < np.corrcoef(a1_x, a1_c)[0, 1]
+    with pytest.raises(EafOrientationError):
+        verify_eaf_orientation(observations, keys_are_cpras=True)
+
+
+def test_the_reference_is_compared_by_each_cpra_s_alt_frequency() -> None:
+    from opengwasdb.build.eaf_orientation import EafReference, alt_reference
+
+    reference = EafReference("ref", "x", 1, 0.5, {"1:100:A:G": 0.2})
+    alt = alt_reference(reference, ["1:100:A:G", "1:100:G:A", "1:200:C:T"])
+    # 1:100:A:G: A1 A is REF, so ALT G's frequency is 0.8; 1:100:G:A's ALT is A1, 0.2.
+    assert alt.eaf == pytest.approx({"1:100:A:G": 0.8, "1:100:G:A": 0.2})
