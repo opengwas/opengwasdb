@@ -7,7 +7,13 @@
 Inputs (all read only; nothing is written under /data/opengwasdb/stores or ld-stores):
   NEW    /data/opengwasdb/ld-stores/panukb-EUR-X-k15/panukb-EUR-X-k15.store
   SOURCE /data/opengwasdb/ld-stores/panukb-EUR-k15/panukb-EUR-k15.store
-  Stores /data/opengwasdb/stores/OGS-000{11,17,...}/store.opengwasdb (5e-8 tier, via `Tiers`)
+  Stores EVERY /data/opengwasdb/stores/*/store.opengwasdb (5e-8 tier, via `Tiers`), scanned
+         for X rows and Assigned Ancestry; those holding X under EUR alone are clumped
+  Pan-UKB /data/opengwasdb/reference/panukb-ld-eur-chrX/variants-X.tsv.bgz, the hg19ToHg38 chain
+         and hg38.fa.gz under /data/opengwasdb/reference, for the absent-hit classification
+
+It uses the importer's private helpers (`importing.lift._mapped`, `_target`, `_reference`) on
+purpose: the classification must lift each Pan-UKB row exactly as the import did.
 
 Measures: (1) autosomal r and proxies identical to SOURCE; (2) X rows of each EUR Analysis
 clumped through `LDStore.clump` (absent share, clumps, lead-member r spot checks); (3) PAR
@@ -18,26 +24,25 @@ Seeded (--seed). No plink2 yardstick: the Pan-UKB genotypes are not on this host
 from __future__ import annotations
 
 import argparse
-import gzip
 import json
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from ogquery.ld.format import Refusal
 from ogquery.ld.query.ldstore import LDStore
 from ogquery.ld.query.ldstore import open as open_ld
 
 from benchmarks import _artifact
-from opengwasdb.clumps import Tiers, ancestries, tier_components
+from opengwasdb.clumps import ClumpRefusal, Tiers, ancestries, tier_components
 from opengwasdb.store import open_store
 
 NEW = "/data/opengwasdb/ld-stores/panukb-EUR-X-k15/panukb-EUR-X-k15.store"
 SOURCE = "/data/opengwasdb/ld-stores/panukb-EUR-k15/panukb-EUR-k15.store"
 STORES = Path("/data/opengwasdb/stores")
-CANDIDATES = ["OGS-00011", "OGS-00017", "OGS-00032", "OGS-00006", "OGS-00009", "OGS-00012",
-              "OGS-00027"]
 #: The engine clumps at kb 10,000 (ADR 0106 §2), which both panukb stores refuse
 #: (`window_over_far`: far_bp is 8,032,456). The read-only API is asked at 8,000 kb instead;
 #: `refusal_at_engine_kb` records the refusal itself.
@@ -120,11 +125,38 @@ def tiers_of(name: str) -> tuple[Any, Tiers, list[str]] | None:
     return release, Tiers.read(release, tier_components(release, len(ancs))), ancs
 
 
-def x_clumping(new: LDStore, rng: np.random.Generator) -> dict[str, Any]:
-    out: dict[str, Any] = {"stores": {}}
+def scan_stores() -> dict[str, Any]:
+    """Every published Store, read through the Store Reader: X rows and Assigned Ancestry."""
+    scan: dict[str, Any] = {}
+    for path in sorted(STORES.glob("OGS-*/store.opengwasdb")):
+        name = path.parent.name
+        try:
+            release, tiers, ancs = tiers_of(name)
+        except ClumpRefusal as exc:
+            scan[name] = {"unreadable": str(exc)[:200]}
+            continue
+        x_rows_by_analysis = {}
+        for i in range(len(ancs)):
+            part = tiers.slice(i)
+            n = int((tiers.identity.chromosome[part.identity] == "X").sum()) if len(
+                part.identity) else 0
+            if n:
+                x_rows_by_analysis[ancs[i]] = x_rows_by_analysis.get(ancs[i], 0) + n
+        scan[name] = {"format": release.manifest.format_version,
+                      "analyses": len(ancs), "assigned_ancestries": dict(Counter(ancs)),
+                      "x_distinct_variants": int((tiers.identity.chromosome == "X").sum()),
+                      "x_tier_rows_by_assigned_ancestry": x_rows_by_analysis}
+    return scan
+
+
+def x_clumping(new: LDStore, rng: np.random.Generator, scan: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "stores": {},
+        "policy": "a Store is clumped only when every Analysis has Assigned Ancestry EUR; a "
+                  "mixed or unassigned Store holding X is skipped whole, not clumped by part"}
     spot: list[dict[str, Any]] = []
     absent_names: list[tuple[str, int]] = []
-    for name in CANDIDATES:
+    for name in [n for n, e in scan.items() if e.get("x_distinct_variants")]:
         release, tiers, ancs = tiers_of(name)
         ident = tiers.identity
         x_ident = int((ident.chromosome == "X").sum())
@@ -196,94 +228,79 @@ def x_clumping(new: LDStore, rng: np.random.Generator) -> dict[str, Any]:
             reasons["position_held_other_alleles"] += 1
         else:
             reasons["position_not_held"] += 1
-    out["absent_reasons_sample"] = {"n": len(absent_names), **reasons,
+    out["absent_reasons_sample"] = {"note": "the first 50 absent rows of each Analysis, "
+                                    "not all of them", "n": len(absent_names), **reasons,
                                     "first": [n for n, _ in absent_names[:10]]}
     return out
 
 
-def chain_x_blocks() -> np.ndarray:
-    """hg19ToHg38's chrX-to-chrX blocks as rows (hg38 start, hg38 end, hg19 start, strand), 0-based,
-    half open, in forward hg38 coordinates (a `-` chain's blocks are flipped)."""
-    blocks: list[tuple[int, int, int, int]] = []
-    with gzip.open(CHAIN, "rt") as stream:
-        head: list[str] | None = None
-        t = q = 0
-        for line in stream:
-            f = line.split()
-            if not f:
-                head = None
-            elif f[0] == "chain":
-                head = f if (f[2] == "chrX" and f[7] == "chrX") else None
-                if head:
-                    t, q = int(head[5]), int(head[10])
-            elif head:
-                size = int(f[0])
-                if head[9] == "+":
-                    blocks.append((q, q + size, t, 1))
-                else:
-                    size_q = int(head[8])
-                    blocks.append((size_q - q - size, size_q - q, t, -1))
-                if len(f) == 3:
-                    t += size + int(f[1])
-                    q += size + int(f[2])
-    return np.array(blocks, dtype=np.int64)
-
-
-def hg19_of(position: int, blocks: np.ndarray) -> list[int]:
-    """The 1-based hg19 positions the chain places at hg38 `position` (several chains may).
-    A `-` block runs the other way, so its t is read from the block's far end."""
-    p0 = position - 1
-    hit = blocks[(blocks[:, 0] <= p0) & (p0 < blocks[:, 1])]
-    return [int(b[2] + ((p0 - b[0]) if b[3] > 0 else (b[1] - 1 - p0))) + 1 for b in hit]
+def _alleles_match(hit: str, ref: str, alt: str) -> bool:
+    """Whether a sorted ALID `X:pos:a:b` spells the row's alleles, on either strand."""
+    _, _, a, b = hit.split(":")
+    comp = str.maketrans("ACGT", "TGCA")
+    return {a, b} in ({ref, alt}, {ref.translate(comp)[::-1], alt.translate(comp)[::-1]})
 
 
 def absent_reasons(names: list[str], positions: np.ndarray) -> dict[str, Any]:
-    """Sort each absent non-PAR X hit by Pan-UKB's own list, after the importer's lift:
-    in no list row / in a row the lift dropped / in a row the lift kept (a defect unless it
-    is one of the displaced or collision drops, which are counted apart)."""
-    from collections import Counter
+    """Sort each absent non-PAR X hit against Pan-UKB's own list, row by row, by the rows' own
+    hg19 positions and alleles (never by inverting the chain):
+
+    - `lifted_and_kept_still_absent`: a row the lift kept spells the hit's ALID: a defect;
+    - `in_list_dropped_by_lift`: a row the lift dropped, at the hit's mapped position, or at the
+      hg19 position its neighbours' lift offset implies, spells the hit's alleles;
+    - `lifted_row_other_alleles` / `list_position_other_alleles`: a row lifted to the hit's
+      position, or sits at the implied hg19 position, but with other alleles;
+    - `not_in_panukb_list`: none of these.
+    """
+    import bisect
 
     from opengwasdb.ld.build.importing import lift as importer
 
     lifter = importer.optional_module("pyliftover").LiftOver(str(CHAIN))
     reference = importer._reference(FASTA, "X")
     kept: Counter[str] = Counter()
-    kept_at: dict[str, int] = {}
-    at_target: dict[int, list[str]] = {}
-    source_positions: set[int] = set()
+    at_target: dict[int, list[tuple[str, str, str]]] = {}
+    at_source: dict[int, list[tuple[str, str, str]]] = {}
+    offsets: list[tuple[int, int]] = []  # (hg38 position, hg19 position) of mapped rows
     n_rows = n_lost = 0
     reasons: Counter[str] = Counter()
     for _, rows in importer.variant_chromosomes(PANUKB_VARIANTS):
         for row in rows:
             n_rows += 1
-            source_positions.add(row.position)
             mapped = importer._mapped(row, lifter)
             got = importer._target(row, lifter, reference)
+            outcome = got if isinstance(got, str) else "lifted"
+            entry = (outcome, row.ref, row.alt)
+            at_source.setdefault(row.position, []).append(entry)
             if not isinstance(mapped, str):
-                at_target.setdefault(mapped[0] + 1, []).append(
-                    got if isinstance(got, str) else "lifted")
+                at_target.setdefault(mapped[0] + 1, []).append(entry)
+                offsets.append((mapped[0] + 1, row.position))
             if isinstance(got, str):
                 n_lost += 1
                 reasons[got] += 1
             else:
                 kept[got.alid] += 1
-                kept_at[got.alid] = got.position
-    blocks = chain_x_blocks()
+    offsets.sort()
+    keys = [t for t, _ in offsets]
     out: Counter[str] = Counter()
     detail: Counter[str] = Counter()
     for name, position in zip(names, positions, strict=True):
         position = int(position)
+        here = at_target.get(position, [])
+        i = min(max(bisect.bisect_left(keys, position), 1), len(keys) - 1)
+        implied = {position - (offsets[j][0] - offsets[j][1]) for j in (i - 1, i)}
+        there = [e for q in implied for e in at_source.get(q, [])]
         if name in kept:
             key = ("lifted_but_identity_collision" if kept[name] > 1
                    else "lifted_and_kept_still_absent")
-        elif any(r != "lifted" for r in at_target.get(position, [])):
+        elif dropped := [e for e in here + there
+                         if e[0] != "lifted" and _alleles_match(name, e[1], e[2])]:
             key = "in_list_dropped_by_lift"
-            detail.update(r for r in at_target[position] if r != "lifted")
-        elif position in at_target:
-            key = "lifted_at_position_other_alleles_still_absent"
-        elif any(q in source_positions for q in hg19_of(position, blocks)):
-            key = "in_list_dropped_by_lift"
-            detail["liftover_missing_or_ambiguous_at_source_position"] += 1
+            detail.update({dropped[0][0]: 1})
+        elif here:
+            key = "lifted_row_other_alleles"
+        elif there:
+            key = "list_position_other_alleles"
         else:
             key = "not_in_panukb_list"
         out[key] += 1
@@ -360,7 +377,6 @@ def par_and_ploidy(new: LDStore, rng: np.random.Generator) -> dict[str, Any]:
             "variants_in_par1_par2": held, "variants_nonpar_x": nonpar,
             "par_proxies": par_proxy,
             "neighbours_x_nonpar": neighbour_r(new, "X", 3_000_000, 154_000_000, 300, rng),
-            "neighbours_x_par1": neighbour_r(new, "X", *PARS[0], 100, rng),
             "neighbours_autosomal_chr6": neighbour_r(new, "6", 1_000_000, 150_000_000, 300, rng),
             "neighbours_autosomal_chr11": neighbour_r(new, "11", 1_000_000, 130_000_000, 300,
                                                       rng)}
@@ -407,7 +423,7 @@ def cost(new: LDStore, rng: np.random.Generator) -> dict[str, Any]:
 def _refusal(store: LDStore) -> str:
     try:
         store.clump([], np.empty(0), r2=store.t_far, kb=10_000)
-    except Exception as exc:  # the Refusal text is the record
+    except Refusal as exc:  # the Refusal text is the record
         return f"{type(exc).__name__}: {exc}"
     return "accepted"
 
@@ -430,7 +446,11 @@ def main() -> int:
         result["new_n_variants_x"] = int(new.count_in("X", 1, 200_000_000))
         result["autosomal_pairs"] = autosomal_pairs(new, old, rng)
         result["autosomal_proxies"] = autosomal_proxies(new, old, rng)
-        result["x_clumping"] = x_clumping(new, rng)
+        result["store_scan"] = scan = scan_stores()
+        result["eur_stores_with_x"] = sorted(
+            n for n, e in scan.items()
+            if e.get("x_distinct_variants") and list(e["assigned_ancestries"]) == ["EUR"])
+        result["x_clumping"] = x_clumping(new, rng, scan)
         result["x_absent_split_ogs00011"] = x_absent_split(new)
         result["par_and_ploidy"] = par_and_ploidy(new, rng)
         result["cost"] = cost(new, rng)
