@@ -24,7 +24,7 @@ from zarr.storage import LocalStore
 
 from opengwasdb.ld.format import REncoding, Sourced
 from opengwasdb.ld.store import StoreWriter
-from opengwasdb.ld.store.validation import recorded_index_names
+from opengwasdb.ld.store.validation import index_names_of, store_form
 from opengwasdb.variants.sorted_spelling import sorted_identity
 
 TEST_STORE = Path(__file__).resolve().parent / "data" / "test-panel" / "store"
@@ -245,7 +245,8 @@ def private_sidecar_copy(
             pin["path"] = os.path.relpath((genotype_store / pin["path"]).resolve(), copy)
     for pin in record["inputs"]:
         pin["path"] = os.path.relpath((genotype_store / pin["path"]).resolve(), copy)
-    del root.attrs[recorded_index_names(record).mmap_attr]
+    form = store_form(record, kind="genotype_store", location=str(copy))
+    del root.attrs[index_names_of(form).mmap_attr]
     return copy, root, record
 
 

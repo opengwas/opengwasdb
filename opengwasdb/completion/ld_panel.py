@@ -708,7 +708,12 @@ def _place_row(table: _BlockTable, row: int, settled: Mapping[IndelKey, str]) ->
         return _Row(None, False, indel, "no_effect_allele")
     if not indel:
         return _oriented_row(canonical_panel_alid(snp_id), effect, indel=False)
-    reference = _row_reference(table, row, parts, settled)
+    # One reader of a row's declaration for both series (`_declared_reference`). A 0.3
+    # completion record's reasons are fixed (store-format §13's four; the golden completion stores
+    # and the contract bundle hold them), so a declared reference that is neither allele is
+    # counted there under `no_reference`, the row having no usable reference: counted, never
+    # ignored. A 0.4.0 completion counts it as `reference_not_an_allele` (`_cpra_row`).
+    reference, _declared_badly = _declared_reference(table, row, parts, settled, indel=True)
     if reference is None:
         return _Row(None, False, True, "no_reference")
     return _oriented_row(canonical_panel_alid(snp_id, reference), effect, indel=True)
@@ -738,23 +743,6 @@ def _reference_source(table: _BlockTable, indel_table: Path | None) -> str:
     if table.reference is not None:
         return "ref_column"
     return "none" if indel_table is None else "table"
-
-
-def _row_reference(
-    table: _BlockTable,
-    row: int,
-    parts: tuple[str, str, str, str],
-    settled: Mapping[IndelKey, str],
-) -> str | None:
-    """One indel row's declared reference: its `REF` cell, else the table's.
-    None where neither names one of the row's two alleles."""
-    if table.reference is not None:
-        reference: str | None = identity_allele(table.reference[row].strip())
-    else:
-        key = indel_key(*parts)
-        reference = None if key is None else settled.get(key)
-    alleles = {identity_allele(parts[2]), identity_allele(parts[3])}
-    return reference if reference in alleles else None
 
 
 def panel_indel_frequencies(ld_dir: str | Path, ancestry: str) -> dict[str, float]:

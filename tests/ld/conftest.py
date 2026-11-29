@@ -49,6 +49,18 @@ settings.register_profile("dev", max_examples=100, deadline=timedelta(millisecon
 settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "dev"))
 
 
+@pytest.fixture(autouse=True)
+def _no_forms_opened_before() -> Any:
+    """Each test opens stores into an empty registry of opened forms: ogquery's registry is
+    process-wide (`format.record_opened`), so one test's stores would otherwise warn
+    `MixedCpraNormalForms` in the next, beside a release it never opened (#462)."""
+    from ogquery.format import _forget_opened_forms
+
+    _forget_opened_forms()
+    yield
+    _forget_opened_forms()
+
+
 @pytest.fixture(scope="session")
 def genotype_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """The Test Panel's Genotype Store, built once for the whole session (opengwas/ogld#91).

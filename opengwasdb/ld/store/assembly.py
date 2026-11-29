@@ -80,8 +80,9 @@ from opengwasdb.ld.store import frames, layout
 from opengwasdb.ld.store.validation import (
     PARTNER_RULES,
     ValidationFailed,
-    recorded_index_names,
+    index_names_of,
     require_alid_mmap,
+    store_form,
     validate_group,
 )
 
@@ -789,7 +790,14 @@ def derive_far_pairs(
 
 
 def derive_alid_index(variants: zarr.Group, index: zarr.Group) -> int:
-    """`derive_key_index` for a sorted store's ALID index, `variants/alid_index` (0.1.0, 0.2.0)."""
+    """`derive_key_index` for a sorted store's ALID index, `variants/alid_index` (0.1.0, 0.2.0).
+    A CPRA store has no `alid` column; it is refused by name, pointing at `derive_key_index`."""
+    if layout.SORTED_INDEX.key_column not in variants:
+        raise ValueError(
+            "derive_alid_index builds a sorted store's ALID index, and this variant table has "
+            "no `alid` column: a CPRA store's index is derive_key_index's, with "
+            "layout.CPRA_INDEX (ADR 0111)"
+        )
     return derive_key_index(variants, index, layout.SORTED_INDEX)
 
 
@@ -949,7 +957,13 @@ def _with_zstd(software: object) -> dict[str, str]:
 
 
 def provenance(
-    sourced: Sourced, cutter: Cutter, n_variants: int, tally: Tally, *, left_out: int = 0
+    sourced: Sourced,
+    cutter: Cutter,
+    n_variants: int,
+    tally: Tally,
+    *,
+    names: layout.IndexNames,
+    left_out: int = 0,
 ) -> Provenance:
     """The store's provenance, in ld-store §7's order. It is the producer's `sourced` plus what the
     store derives from itself: `format_version`, `encoding`, `n_variants`, `near_bp`, `far_bp`,
@@ -962,8 +976,19 @@ def provenance(
     key `Sourced` does not name is refused, whether it is one the store derives, which a producer
     may not give, or one no reader knows, which would otherwise be stored unread and unchecked. A
     `sourced` that lacks a key of the producer's, or records an n or k other than the threshold's,
-    is refused too."""
+    is refused too.
+
+    `names` are the writer's, chosen by the table it wrote (`layout.index_names`): they set the
+    version, 0.3.0 for a CPRA table and 0.2.0 for a sorted one, and the producer's `sourced` must
+    agree, giving a `cpra_normal_form` exactly for a CPRA table, or it is refused."""
     given = _only_what_the_producer_knows(sourced)
+    cpra = names == layout.CPRA_INDEX
+    if cpra != ("cpra_normal_form" in given):
+        raise ValueError(
+            "a CPRA table's producer gives a cpra_normal_form, and a sorted table's none "
+            f"(ld-store §7): this table is {'CPRA' if cpra else 'sorted'}, and the producer "
+            f"{'gives none' if cpra else 'gives one'}"
+        )
     said = (sourced["panel"]["n"], sourced["adjustment"]["k"])
     if said != (cutter.n, cutter.k):
         raise ValueError(
@@ -971,12 +996,9 @@ def provenance(
             f"thresholded at t_far for n = {cutter.n} and k = {cutter.k} (ld-store §3)"
         )
     given["software"] = _with_zstd(given["software"])
-    names = layout.CPRA_INDEX if "cpra_normal_form" in given else layout.SORTED_INDEX
     derived: dict[str, Any] = {
-        # A producer that gives a CPRA form wrote a CPRA table: 0.3.0. One that gives none wrote
-        # a sorted table: 0.2.0. `variants.identity` and `provenance.cpra_normal_form` hold the
-        # table and the entry to the version (ld-store §12).
-        "format_version": FORMAT_VERSION if "cpra_normal_form" in given else SORTED_FORMAT_VERSION,
+        # The writer's table sets the version: a CPRA table is 0.3.0, a sorted one 0.2.0.
+        "format_version": FORMAT_VERSION if cpra else SORTED_FORMAT_VERSION,
         "encoding": cutter.encoding.record(),
         "n_variants": n_variants,
         "near_bp": cutter.near_bp,
@@ -1593,7 +1615,7 @@ def _drop_index(root: zarr.Group, store: Path, recorded: Provenance) -> Provenan
 
 def derive_alid_mmap(path: Path) -> int:
     """Publish the LD Store's optional local companion (ADR 0098), under the names of its
-    recorded version: `cpra_mmap` from 0.3.0, `alid_mmap` before (`recorded_index_names`)."""
+    form: `cpra_mmap` for a CPRA store, `alid_mmap` for a sorted one (`store_form`)."""
     return derive_variant_companion(path, provenance_key="ld_store")
 
 
@@ -1604,9 +1626,16 @@ def derive_variant_companion(path: Path, *, provenance_key: str) -> int:
     generation rename; replacing root metadata publishes the pointer last. A retry cleans a
     partial or validates/reuses a complete generation, never overwrites a published one.
     """
-    # The names are the recorded version's (ADR 0111 §2), never the directories present: the
-    # store's provenance is written before its companion is derived.
-    names = recorded_index_names(zarr.open_group(path, mode="r").attrs.get(provenance_key))
+    # The names are the store's form's (ADR 0111 §2), never the directories present: its
+    # provenance is written before its companion is derived. A store whose form cannot be read
+    # is refused before anything, a companion directory included, is created.
+    record = zarr.open_group(path, mode="r").attrs.get(provenance_key)
+    try:
+        form = store_form(record, kind=provenance_key, location=str(path))
+    except InputError as refused:
+        unknown = f"{path}: no companion for a store whose form is unknown"
+        raise ValueError(f"{unknown}: {refused}") from refused
+    names = index_names_of(form)
     directory = path / names.mmap
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / ".lock").open("a+b") as lock:
@@ -1619,7 +1648,8 @@ def _derive_alid_mmap(
 ) -> int:
     root = zarr.open_group(path, mode="r")
     rules = ("alid_index.count", "alid_index.rows", "alid_index.order", "alid_index.keys")
-    findings = validate_group(root, root.attrs.get(provenance_key), rules=rules)
+    record = root.attrs.get(provenance_key)
+    findings = validate_group(root, record, rules=rules, kind=provenance_key)
     if any(findings.values()):
         raise ValidationFailed(findings)
     existing = layout.alid_companion(root, names)

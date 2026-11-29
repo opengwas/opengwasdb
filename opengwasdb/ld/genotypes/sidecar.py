@@ -105,7 +105,7 @@ class SidecarWriter:
         names = self.index
         left = derive_key_index(group, group.create_group(names.index.split("/")[-1]), names)
         made: dict[str, Any] = dict(
-            provenance(sourced, self.cutter, self.count, Tally(), left_out=left)
+            provenance(sourced, self.cutter, self.count, Tally(), names=names, left_out=left)
         )
         made.update(
             {

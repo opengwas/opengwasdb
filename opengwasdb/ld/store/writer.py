@@ -277,7 +277,9 @@ class StoreWriter:
         names = self._index
         group = variants.create_group(names.index.split("/")[-1])
         left_out = derive_key_index(variants, group, names)
-        made = provenance(sourced, self._cutter, self._rows, self._tally, left_out=left_out)
+        made = provenance(
+            sourced, self._cutter, self._rows, self._tally, names=names, left_out=left_out
+        )
         recorded = _as_json(made)
         findings = validate_group(self._root, recorded, threads=threads)
         if any(findings.values()):

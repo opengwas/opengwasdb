@@ -37,6 +37,7 @@ import numpy as np
 import numpy.typing as npt
 import zarr
 from ogquery.cpra import format_cpra, trim_alleles
+from ogquery.format import CpraNormalForm
 from ogquery.ld.format.encoding import Codes
 from ogquery.ld.format.geometry import (
     blocks,
@@ -48,12 +49,10 @@ from ogquery.ld.format.geometry import (
 )
 from ogquery.ld.format.identity import (
     CPRA_COLUMNS,
-    GENOTYPE_CPRA_SINCE,
-    LD_CPRA_SINCE,
-    SORTED_COLUMNS,
+    SORTED_FORM,
     KeyColumns,
-    carries_cpra,
-    stored_form,
+    form_of_root,
+    key_columns,
 )
 from ogquery.ld.format.provenance import READABLE_FORMATS, claims_partner_rows, release_of
 from ogquery.ld.format.semantics import InputError
@@ -150,13 +149,16 @@ def validate_group(
     rules: Sequence[str] = VALIDATION_RULES,
     *,
     threads: int = 1,
+    kind: str = "ld_store",
 ) -> dict[str, list[Finding]]:
-    """The `rules` against the hierarchy `root`, judged with `provenance` as its `ld_store`.
+    """The `rules` against the hierarchy `root`, judged with `provenance` as its `kind` record:
+    an LD Store's `ld_store`, or a Genotype Store's `genotype_store`, whose variant rules these
+    are too.
     With `threads` above 1, the pass over the Near Band, the Far Pairs and the Partner Rows
     reads and checks that many blocks at once, and holds no more (ld-store §12)."""
     if threads < 1:
         raise ValueError(f"validation needs at least one thread, not {threads}")
-    store = _Store(root, provenance, threads)
+    store = _Store(root, provenance, threads, kind=kind)
     found = {rule: _run(rule, store) for rule in rules if rule in _RULES}
     found.update(_scan(store, [rule for rule in rules if rule in _SCANNED]))
     return {rule: found[rule] for rule in rules}
@@ -231,26 +233,28 @@ def _lookup(provenance: object, key: str) -> Any:
     return node
 
 
-def _form_version(provenance: object) -> tuple[object, tuple[int, ...]]:
-    """A store's recorded `format_version`, and the version its kind took CPRA keys from: a
-    Genotype Store's record names its `filesets` and `arrays`."""
-    p = provenance if isinstance(provenance, dict) else {}
-    genotype = "filesets" in p and "arrays" in p
-    return p.get("format_version"), GENOTYPE_CPRA_SINCE if genotype else LD_CPRA_SINCE
+def store_form(record: object, *, kind: str, location: str) -> CpraNormalForm:
+    """The form of the store whose `kind` record (`ld_store` or `genotype_store`) is `record`:
+    ogquery's `form_of_root`, the one selector of a written store's identity, so validation,
+    assembly and the reader choose by the same rule (ADR 0111 §2). Raises `InputError` for a
+    record whose form cannot be read: an absent record, or a `cpra_normal_form` the version
+    requires or forbids."""
+    return form_of_root({kind: record}, location)
 
 
-def recorded_index_names(provenance: object) -> layout.IndexNames:
-    """The names a store's key index, count and companion take, by its recorded version
-    (ADR 0111 §2): CPRA's from LD Store 0.3.0 and Genotype Store 0.2.0, sorted before. The one
-    place they are chosen for a store already written; a writer chooses by its table."""
-    return layout.index_names(carries_cpra(*_form_version(provenance)))
+def index_names_of(form: CpraNormalForm) -> layout.IndexNames:
+    """The names a store of `form` gives its key index, count and companion: CPRA's for a CPRA
+    store, sorted ones for a sorted store (`layout.index_names`)."""
+    return layout.index_names(form != SORTED_FORM)
 
 
 class _Store:
     """The hierarchy under validation and its provenance; what rules share is read once."""
 
-    def __init__(self, root: zarr.Group, provenance: object, threads: int = 1) -> None:
-        self.root, self.threads = root, threads
+    def __init__(
+        self, root: zarr.Group, provenance: object, threads: int = 1, *, kind: str = "ld_store"
+    ) -> None:
+        self.root, self.threads, self.kind = root, threads, kind
         # A round trip through JSON, so a check on write judges exactly what is stored.
         self.provenance = json.loads(json.dumps(provenance)) if provenance is not None else None
         self._kept: dict[str, npt.NDArray[np.int64]] = {}
@@ -258,21 +262,27 @@ class _Store:
         self._nodes: dict[str, zarr.Array[Any] | zarr.Group | None] = {}
 
     @property
+    def form(self) -> CpraNormalForm:
+        """The store's form (`store_form`), or `_Unchecked` where it cannot be read: a rule that
+        reads the variant table or the index by name cannot judge a store whose identity is
+        unknown, and `provenance.cpra_normal_form` reports why (ld-store §12)."""
+        try:
+            return store_form(self.provenance, kind=self.kind, location="the store")
+        except InputError as refused:
+            raise _Unchecked(
+                "cpra_normal_form", f"{refused} (provenance.cpra_normal_form)"
+            ) from None
+
+    @property
     def keys(self) -> KeyColumns:
-        """The variant table's identity columns, as the recorded version names them (ld-store
-        §2, §13): CPRA's from LD Store 0.3.0 (Genotype Store 0.2.0, whose record names its
-        `filesets` and `arrays`), the sorted spelling's before."""
-        return CPRA_COLUMNS if carries_cpra(*self.form_version()) else SORTED_COLUMNS
+        """The variant table's identity columns, as the store's form names them (ld-store §2,
+        §13): CPRA's for a CPRA store, the sorted spelling's for a sorted one."""
+        return key_columns(self.form)
 
     @property
     def index(self) -> layout.IndexNames:
-        """Where the key index, its count and its companion are, by the same version."""
-        return recorded_index_names(self.provenance)
-
-    def form_version(self) -> tuple[object, tuple[int, ...]]:
-        """The recorded `format_version`, and the version this kind of store took CPRA keys
-        from."""
-        return _form_version(self.provenance)
+        """Where the key index, its count and its companion are, by the same form."""
+        return index_names_of(self.form)
 
 
     def value(self, key: str) -> Any:
@@ -1116,9 +1126,8 @@ def _provenance_cpra_normal_form(store: _Store) -> _Problems:
     store records none (ld-store §7, §13; ADR 0108 §9). The reader refuses either at open."""
     if not isinstance(store.provenance, dict):
         return
-    version, since = store.form_version()
     try:
-        stored_form(store.provenance, since=since, location="the store")
+        store_form(store.provenance, kind=store.kind, location="the store")
     except InputError as refused:
         yield "cpra_normal_form", str(refused)
 
@@ -1281,8 +1290,8 @@ def require_alid_mmap(root: zarr.Group, directory: Path, count: int) -> None:
     Publication and `alid_index.count` use one check; lookup deliberately checks integrity
     and content binding only, under the trusted-producer model (ADR 0098).
     """
-    recorded = root.attrs.get("ld_store", root.attrs.get("genotype_store"))
-    store = _Store(root, recorded)
+    kind = "ld_store" if "ld_store" in root.attrs else "genotype_store"
+    store = _Store(root, root.attrs.get(kind), kind=kind)
     try:
         problems = list(_alid_mmap_contents(store, directory, count))
     except _Unchecked as stopped:

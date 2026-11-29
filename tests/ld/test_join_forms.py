@@ -76,3 +76,4 @@ def test_a_sorted_chromosome_beside_cpra_ones_is_refused(tmp_path: Path) -> None
     b, _ = _store(tmp_path / "b", "22", None)
     with pytest.raises(ValueError, match="alleles=sorted"):
         StoreWriter.join(tmp_path / "joined", [a, b], given)
+    assert not (tmp_path / "joined").exists(), "nothing was copied"

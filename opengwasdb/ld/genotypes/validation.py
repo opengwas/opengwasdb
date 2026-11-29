@@ -33,7 +33,9 @@ def validate_sidecar(
     path: Path, root: zarr.Group, record: dict[str, Any], *, threads: int = 1
 ) -> dict[str, list[Finding]]:
     """Validate an unpublished candidate using the same checks as on-demand validation."""
-    findings = validate_group(root, record, threads=threads, rules=_VARIANT_RULES)
+    findings = validate_group(
+        root, record, threads=threads, rules=_VARIANT_RULES, kind="genotype_store"
+    )
     checks = {
         "genotypes.provenance": _metadata,
         "genotypes.inputs": _inputs,
