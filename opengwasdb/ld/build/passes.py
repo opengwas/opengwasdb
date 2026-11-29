@@ -24,7 +24,7 @@ import numpy as np
 import numpy.typing as npt
 from ogquery.ld.format import InputError
 from ogquery.ld.format.geometry import chromosome_index, local_rows, windows
-from ogquery.ld.store import CpraVariants
+from ogquery.ld.store import CpraVariants, Variants
 
 from opengwasdb.ld.build import alleles, pc_check, tiles
 from opengwasdb.ld.build.diagnostic import (
@@ -136,7 +136,18 @@ def drop_flat(the_plan: Plan, found: Pass, chosen: Covariates) -> list[Chromosom
     return kept
 
 
-def variants_table(chromosomes: list[Chromosome]) -> CpraVariants:
+def variants_table(chromosomes: list[Chromosome]) -> Variants:
+    """Deprecated, and refused: a build no longer forms a sorted variant table (LD Store 0.2.0).
+    It keys every variant by CPRA, r for ALT (LD Store 0.3.0; #462, ADR 0111), and its table is
+    `cpra_variants_table`'s. Kept so a caller of the old name fails loudly, never reading a CPRA
+    table as a sorted one."""
+    raise TypeError(
+        "passes.variants_table formed a sorted (LD Store 0.2.0) variant table, which no build "
+        "writes since #462; call passes.cpra_variants_table, which returns CpraVariants"
+    )
+
+
+def cpra_variants_table(chromosomes: list[Chromosome]) -> CpraVariants:
     """The store's variant table (ld-store §2): the chromosomes in order, strings of any length."""
     oriented = [o for c in chromosomes for o in c.oriented]
     return CpraVariants(

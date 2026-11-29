@@ -330,3 +330,11 @@ def test_a_build_whose_window_of_unit_vectors_moves_writes_the_same_store(
     opengwasdb.ld.build(fixtures.inputs(pgen, k), tmp_path / "store")
     assert len(moves) >= 2, f"the window must move more than once, not {len(moves)} time(s)"
     fixtures.same_store(reference, tmp_path / "store")
+
+
+def test_the_sorted_table_s_old_name_refuses_rather_than_answer() -> None:
+    # A build forms CPRA keys now (#462): the old name is kept only to fail loudly.
+    from opengwasdb.ld.build import passes
+
+    with pytest.raises(TypeError, match="cpra_variants_table"):
+        passes.variants_table([])

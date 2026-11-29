@@ -235,7 +235,7 @@ def _build(inputs: BuildInputs, target: Path, threads: int, cost: record.Cost) -
     rates = passes.chance(plan, chromosomes, chosen.covariates)
     writer = StoreWriter.create(
         target,
-        variants=passes.variants_table(chromosomes),
+        variants=passes.cpra_variants_table(chromosomes),
         encoding=inputs.encoding(),
         near_bp=NEAR_BP,
         far_bp=FAR_BP,
@@ -314,7 +314,7 @@ def build_genotypes(
         chromosomes = prepared.chromosomes
         writer = SidecarWriter(
             target,
-            passes.variants_table(chromosomes),
+            passes.cpra_variants_table(chromosomes),
             chosen.covariates,
             inputs.encoding(),
             near_bp=NEAR_BP,
