@@ -253,7 +253,8 @@ def test_a_written_store_publishes_its_companion(tmp_path: Path) -> None:
     assert (generation / layout.ALID_MMAP_ROWS).read_bytes() == rows.tobytes()
     manifest = json.loads((generation / layout.ALID_MMAP_MANIFEST).read_bytes())
     assert manifest["count"] == len(rows) == 3
-    assert manifest["sources"] == layout.alid_mmap_sources(store, layout.SORTED_INDEX), "every canonical file pinned"
+    pinned = layout.alid_mmap_sources(store, layout.SORTED_INDEX)
+    assert manifest["sources"] == pinned, "every canonical file pinned"
     assert manifest["payloads"] == {
         name: layout.file_sha256(generation / name)
         for name in (layout.ALID_MMAP_KEYS, layout.ALID_MMAP_ROWS)

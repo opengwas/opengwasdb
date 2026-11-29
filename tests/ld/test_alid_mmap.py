@@ -263,7 +263,8 @@ def test_validation_rejects_self_consistent_wrong_rows(tmp_path: Path) -> None:
     republish(store, manifest)
     from opengwasdb.ld.store import layout
 
-    assert layout.alid_companion(zarr.open_group(store, mode="r"), layout.SORTED_INDEX) is not None, (
+    root = zarr.open_group(store, mode="r")
+    assert layout.alid_companion(root, layout.SORTED_INDEX) is not None, (
         "integrity/content binding do not prove correspondence for a hand-forged generation"
     )
     findings = validate(store)
