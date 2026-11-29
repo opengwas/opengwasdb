@@ -727,3 +727,25 @@ def test_added_rho_is_proven_under_sources_settings(
         prove_splice(plan, copy, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
     assert any(d.startswith("Rho settings: the spliced matrix's window_bp")
                for d in refused.value.differences), refused.value.differences
+
+
+# ── exact-table merge (#522 fix 8) ───────────────────────────────────────────
+
+
+def test_an_add_with_no_new_entries_keeps_the_kept_buffers() -> None:
+    """The one-buffer re-key (ADR 0109 §13) stays one buffer when nothing is added."""
+    from opengwasdb.layouts.hybrid.splice_add import merged_entries
+
+    keys, values = np.array([1, 5, 9], np.int64), np.array([0.1, 0.5, 0.9], np.float32)
+    out = merged_entries((keys, values), (np.empty(0, np.int64), np.empty(0, np.float32)))
+    assert out[0] is keys and out[1] is values
+
+
+def test_new_entries_merge_into_the_kept_order() -> None:
+    from opengwasdb.layouts.hybrid.splice_add import merged_entries
+
+    kept = (np.array([1, 5, 9], np.int64), np.array([1, 5, 9], np.float32))
+    added = (np.array([0, 6, 7, 12], np.int64), np.array([0, 6, 7, 12], np.float32))
+    keys, values = merged_entries(kept, added)
+    assert keys.tolist() == [0, 1, 5, 6, 7, 9, 12]
+    assert values.tolist() == [0, 1, 5, 6, 7, 9, 12]

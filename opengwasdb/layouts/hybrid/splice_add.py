@@ -690,12 +690,20 @@ def _held_entries(
 def merged_entries(
     kept: tuple[np.ndarray, np.ndarray], added: tuple[np.ndarray, np.ndarray]
 ) -> tuple[np.ndarray, np.ndarray]:
-    """A Dense table's kept entries and the new columns', in key order: the two
-    interleave row by row, so they are sorted together (spec §6a)."""
-    keys = np.concatenate([kept[0], added[0]])
-    values = np.concatenate([kept[1], added[1]])
-    order = np.argsort(keys, kind="stable")
-    return keys[order], values[order]
+    """A Dense table's kept entries and the new columns', in key order: the two interleave
+    row by row. Both arrive sorted, so they are merged into one output, never
+    concatenated and re-sorted; with nothing added, the kept buffers are the table, as the
+    one-buffer re-key wrote them (ADR 0109 §13)."""
+    if not len(added[0]):
+        return kept
+    n = len(kept[0]) + len(added[0])
+    at = np.searchsorted(kept[0], added[0]) + np.arange(len(added[0]))
+    keys, values = np.empty(n, np.int64), np.empty(n, np.float32)
+    mine = np.zeros(n, dtype=bool)
+    mine[at] = True
+    keys[at], values[at] = added
+    keys[~mine], values[~mine] = kept
+    return keys, values
 
 
 class AddedOverflow:
