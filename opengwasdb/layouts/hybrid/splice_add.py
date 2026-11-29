@@ -10,8 +10,11 @@
 - **The names at the merge** (§7, `merged_names`), decided per ALID from each release's
   final name and the Increment's record of the variants its disputes reached.
 - **The new cells**, coded under SOURCE's plan and against its EAF Baselines, never a
-  re-derived one (§5): `z`, `se` and `imputed` carried code for code (the plans are pinned
-  equal), `eaf` quantised once from the Increment's exact `float32`.
+  re-derived one (§5): `z` and `imputed` carried code for code (the plans are pinned
+  equal), `eaf` quantised once from the Increment's exact `float32`, and `se` carried from
+  the Increment's exact `float16`, or, into an `int8_residual` release, coded once against
+  the EAF the spliced release stores, with each added Analysis's own fit (`splice_se`,
+  ruling 10).
 
 A Dense row SOURCE leaves without an `eaf_baseline` keeps none: no record a release holds
 tells a reference row from one completion added, so an added cell there is held exactly,
@@ -179,20 +182,17 @@ def _settings(
 
 
 def _planes(source: OpenGWASDBStore, increment: OpenGWASDBStore) -> list[str]:
-    """The plan (§3, §5): `z` and `se` SOURCE's, so their codes are carried; `eaf` exact
-    in the Increment; a residual `se` or an absent `eaf` in SOURCE refused for an add;
-    and the Dense axes, `eaf_reference` and `on_panel` identical, the pinned inputs'
-    consistency check (§3)."""
+    """The plan (§3, §5): `z` SOURCE's, so its codes are carried; `se` and `eaf` exact in
+    the Increment (`float16`, `float32`), so each is coded once, under SOURCE's plan (an
+    `int8_residual` `se` with each added Analysis's own fit, ruling 10); an absent `eaf` in
+    SOURCE refused for an add; and the Dense axes, `eaf_reference` and `on_panel`
+    identical, the pinned inputs' consistency check (§3)."""
     mine, theirs = increment.manifest.encoding, source.manifest.encoding
-    found = list(_equal("encoding.", {
-        "z": (mine.z.to_manifest(), theirs.z.to_manifest()),
-        "se": (mine.se.kind, theirs.se.kind),
-    }))
+    found = list(_equal("encoding.", {"z": (mine.z.to_manifest(), theirs.z.to_manifest())}))
+    if mine.se.kind != "float16":
+        found.append(f"encoding.se: the Increment's is {mine.se.kind}, not exact (float16)")
     if mine.eaf.kind not in ("float32", "absent"):
         found.append(f"encoding.eaf: the Increment's is {mine.eaf.kind}, not exact (float32)")
-    if theirs.se.is_residual:
-        found.append("encoding.se: SOURCE's is int8_residual, which no added Analysis can be "
-                     "coded into (ADR 0037 §3)")
     if theirs.eaf.is_absent and not mine.eaf.is_absent:
         found.append("encoding.eaf: SOURCE stores no eaf, and the Increment carries one, "
                      "which would be dropped silently")
@@ -447,6 +447,9 @@ KEYED_RECORDS: Mapping[tuple[str, ...], tuple[str, str] | None] = {
     ("info_score", "analyses"): ("info_score_state", "legacy_absent"),
     ("eaf_orientation", "analyses"): None,
     (BUILD_INPUTS, "source_assembly"): None,
+    # A residual `se`'s Dense exceptions, which a `float16` Increment never records: the
+    # added Analyses' entries are the splice's own count (`splice_se`, ruling 10).
+    ("completion", "se_exceptions", "analyses"): None,
 }
 
 #: Each Analysis's effective assembly, which an attestation may give for SOURCE (§3).
@@ -617,23 +620,47 @@ class ExceptionShare:
         }
 
 
+def _made_tables(eaf: Any, se: Any, coefficients: np.ndarray | None) -> dict[str, Any]:
+    """The exact-value tables an add's coding makes: `eaf`'s exceptions, and `se`'s where
+    the release's `se` is residual (`coefficients` given)."""
+    return {"eaf_exception_index": eaf,
+            **({"se_exception_index": se} if coefficients is not None else {})}
+
+
 class AddedDense:
-    """The Increment's Dense columns, as the spliced planes take them: `z`, `se` and
-    `imputed` code for code (the plans are pinned equal), `eaf` coded once under SOURCE's
-    plan against its `eaf_baseline`, and the exact-value entries of the new columns."""
+    """The Increment's Dense columns, as the spliced planes take them: `z` and `imputed`
+    code for code (the plans are pinned equal), `eaf` coded once under SOURCE's plan
+    against its `eaf_baseline`, `se` carried, or coded with `se_coefficients` (each added
+    Analysis's row) against the EAF the spliced release stores, and the exact-value
+    entries of the new columns."""
 
     def __init__(self, increment: Path, source: Any, encoding: Any, n_kept: int,
-                 n_after: int, share: ExceptionShare) -> None:
-        from opengwasdb.encoding.codec import EafExceptionBuilder, StoreCodec
+                 n_after: int, share: ExceptionShare,
+                 se_coefficients: np.ndarray | None = None) -> None:
+        from opengwasdb.encoding.codec import EafExceptionBuilder, SeExceptionBuilder, StoreCodec
 
         self.held = release_arrays(increment / "dense")
         self.n_added = int(self.held["z"].shape[1])
         self.n_kept, self.n_after, self.encoding = n_kept, n_after, encoding
         self.codec = StoreCodec(encoding)
-        self.baseline = (np.asarray(source["eaf_baseline"][:], dtype=np.float32)
-                         if "eaf_baseline" in source else None)
-        self.eaf_exceptions = EafExceptionBuilder()
+        self.baseline, self.reference = (
+            np.asarray(source[name][:], dtype=np.float32) if name in source else None
+            for name in ("eaf_baseline", "eaf_reference"))
+        self.eaf_exceptions, self.se_exceptions = EafExceptionBuilder(), SeExceptionBuilder()
+        self.se_coefficients = se_coefficients
+        self.made = _made_tables(self.eaf_exceptions, self.se_exceptions, se_coefficients)
         self.share = share
+
+    @property
+    def n_rows(self) -> int:
+        return int(self.held["z"].shape[0])
+
+    def bands(self) -> Iterator[tuple[int, int]]:
+        """The Increment's Dense rows, a stored shard (or chunk) of rows at a time."""
+        plane = self.held["z"]
+        step = int(plane.shards[0] if plane.shards else plane.chunks[0])
+        for r0 in range(0, self.n_rows, step):
+            yield r0, min(r0 + step, self.n_rows)
 
     def append(self, name: str, target: Any, step: int) -> None:
         """Write the Increment's columns of plane `name` after the kept, a band of `step`
@@ -644,42 +671,96 @@ class AddedDense:
             target[r0:r1, self.n_kept:] = self._band(name, r0, r1)
 
     def _band(self, name: str, r0: int, r1: int) -> np.ndarray:
+        if name == "se" and self.se_coefficients is not None:
+            return self._coded_se(r0, r1)
         if name != "eaf":
             return np.asarray(self.held[name][r0:r1])
-        shape = (r1 - r0, self.n_added)
-        values = (np.asarray(self.held["eaf"][r0:r1], dtype=np.float32) if "eaf" in self.held
-                  else np.full(shape, np.nan, dtype=np.float32))
-        rows = np.repeat(np.arange(r0, r1, dtype=np.int64)[:, None], self.n_added, axis=1)
-        columns = np.repeat(np.arange(self.n_added, dtype=np.int64)[None, :], r1 - r0, axis=0)
-        baseline = None if self.baseline is None else np.repeat(
-            self.baseline[r0:r1, None], self.n_added, axis=1)
-        codes = self.codec.encode_eaf(
-            values, baseline=baseline, exceptions=self.eaf_exceptions,
-            positions=rows * self.n_after + self.n_kept + columns,
-        )
-        self.share.add(columns.ravel(), values.ravel(), codes.ravel(), self.encoding)
+        values, codes = self._coded_eaf(r0, r1, self.eaf_exceptions)
+        self.share.add(self.columns(r0, r1).ravel(), values.ravel(), codes.ravel(),
+                       self.encoding)
         return codes
+
+    def columns(self, r0: int, r1: int) -> np.ndarray:
+        """Each cell's added Analysis, by its index among the added."""
+        return np.broadcast_to(np.arange(self.n_added, dtype=np.int64)[None, :],
+                               (r1 - r0, self.n_added))
+
+    def _positions(self, r0: int, r1: int) -> np.ndarray:
+        """Each cell's flat position on the spliced grid."""
+        rows = np.arange(r0, r1, dtype=np.int64)[:, None]
+        positions: np.ndarray = rows * self.n_after + self.n_kept + self.columns(r0, r1)
+        return positions
+
+    def _baseline(self, r0: int, r1: int) -> np.ndarray | None:
+        return None if self.baseline is None else np.broadcast_to(
+            self.baseline[r0:r1, None], (r1 - r0, self.n_added))
+
+    def _coded_eaf(self, r0: int, r1: int, exceptions: Any) -> tuple[np.ndarray, np.ndarray]:
+        """Rows `[r0, r1)`'s exact frequencies and their codes, the exceptions going to
+        `exceptions`."""
+        values = (np.asarray(self.held["eaf"][r0:r1], dtype=np.float32) if "eaf" in self.held
+                  else np.full((r1 - r0, self.n_added), np.nan, dtype=np.float32))
+        codes = self.codec.encode_eaf(values, baseline=self._baseline(r0, r1),
+                                      exceptions=exceptions, positions=self._positions(r0, r1))
+        return values, codes
+
+    def decoded_eaf(self, r0: int, r1: int) -> np.ndarray:
+        """Rows `[r0, r1)`'s frequencies as a reader of the spliced release decodes them:
+        the codes `append` writes, through the Store Reader's decoder, an imputed cell
+        reading the panel's (`eaf_reference`). What a residual `se` is fitted, coded and
+        decoded against (ruling 10)."""
+        from opengwasdb.encoding.codec import EafExceptionBuilder
+        from opengwasdb.store_reader.encoding.codec import StoreDecoder
+
+        made = EafExceptionBuilder()
+        _, codes = self._coded_eaf(r0, r1, made)
+        panel = self.encoding.eaf.reference and self.reference is not None
+        return StoreDecoder(self.encoding, eaf_exceptions=made.table()).decode_eaf(
+            codes, baseline=self._baseline(r0, r1), positions=self._positions(r0, r1),
+            imputed=self.imputed(r0, r1) if panel else None,
+            reference=(np.broadcast_to(self.reference[r0:r1, None], codes.shape)
+                       if panel and self.reference is not None else None),
+        )
+
+    def imputed(self, r0: int, r1: int) -> np.ndarray:
+        """Rows `[r0, r1)`'s imputed mask, carried code for code."""
+        return np.asarray(self.held["imputed"][r0:r1])
+
+    def se_values(self, r0: int, r1: int) -> np.ndarray:
+        """Rows `[r0, r1)`'s exact SEs, the Increment's `float16`."""
+        return np.asarray(self.held["se"][r0:r1], dtype=np.float64)
+
+    def _coded_se(self, r0: int, r1: int) -> np.ndarray:
+        """Rows `[r0, r1)`'s SEs coded into the residual plane, the exceptions kept."""
+        assert self.se_coefficients is not None
+        coded: np.ndarray = self.codec.encode_se(
+            self.se_values(r0, r1), eaf=self.decoded_eaf(r0, r1),
+            analysis_index=self.columns(r0, r1), coefficients=self.se_coefficients,
+            positions=self._positions(r0, r1), exceptions=self.se_exceptions,
+        )
+        return coded
 
     def entries(self, index_name: str) -> tuple[np.ndarray, np.ndarray]:
         """The new columns' entries of the exact-value table `index_name`, keyed on the
-        spliced grid: the Increment's own `z` entries re-keyed, and the `eaf` exceptions
-        `append` made. A table the Increment holds entries in that SOURCE's plan has no
-        place for is refused."""
-        keys, values = _held_entries(self.held, index_name, self.eaf_exceptions, "dense")
-        if index_name == "eaf_exception_index":
+        spliced grid: the Increment's own `z` entries re-keyed, and the `eaf` (and a
+        residual `se`'s) exceptions `append` made. A table the Increment holds entries in
+        that SOURCE's plan has no place for is refused."""
+        keys, values = _held_entries(self.held, index_name, self.made, "dense")
+        if index_name in self.made:
             return keys, values
         rows, columns = keys // self.n_added, keys % self.n_added
         return rows * self.n_after + self.n_kept + columns, values
 
 
 def _held_entries(
-    held: Any, index_name: str, made: Any, component: str
+    held: Any, index_name: str, made: Mapping[str, Any], component: str
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The entries of exact-value table `index_name` an add brings: the `eaf` exceptions
-    its coding made (`made`), or the Increment's own `z` entries as it keyed them. Any
-    other table the Increment holds entries in has no place in SOURCE's plan: refused."""
-    if index_name == "eaf_exception_index":
-        table = made.table()
+    """The entries of exact-value table `index_name` an add brings: the exceptions its
+    coding made (`made`, by table), or the Increment's own `z` entries as it keyed them.
+    Any other table the Increment holds entries in has no place in SOURCE's plan:
+    refused."""
+    if index_name in made:
+        table = made[index_name].table()
         return np.asarray(table.index, np.int64), np.asarray(table.value, np.float32)
     if index_name not in held:
         return np.empty(0, np.int64), np.empty(0, np.float32)
@@ -728,19 +809,28 @@ def _place(
 
 class AddedOverflow:
     """The Increment's Overflow segments, as the spliced CSR takes them, after the kept
-    (§4): `variant_index` through `increment_map`, `z` and `se` code for code, `eaf`
-    coded once under SOURCE's plan against the spliced per-variant baseline."""
+    (§4): `variant_index` through `increment_map`, `z` code for code, `eaf` coded once
+    under SOURCE's plan against the spliced per-variant baseline, and `se` carried, or
+    coded with `se_coefficients` against the EAF the spliced release stores."""
 
     def __init__(self, increment: Path, encoding: Any, increment_map: np.ndarray,
-                 n_kept_analyses: int, share: ExceptionShare) -> None:
-        from opengwasdb.encoding.codec import EafExceptionBuilder, StoreCodec
+                 n_kept_analyses: int, share: ExceptionShare,
+                 se_coefficients: np.ndarray | None = None) -> None:
+        from opengwasdb.encoding.codec import EafExceptionBuilder, SeExceptionBuilder, StoreCodec
 
         self.held = release_arrays(increment)["ragged"]
         self.offsets = np.asarray(self.held["offsets"][:], dtype=np.int64)
         self.variant_index = increment_map[np.asarray(self.held["variant_index"][:], np.int64)]
         self.codec, self.encoding = StoreCodec(encoding), encoding
-        self.eaf_exceptions = EafExceptionBuilder()
+        self.eaf_exceptions, self.se_exceptions = EafExceptionBuilder(), SeExceptionBuilder()
+        self.se_coefficients = se_coefficients
+        self.made = _made_tables(self.eaf_exceptions, self.se_exceptions, se_coefficients)
         self.n_kept_analyses, self.share = n_kept_analyses, share
+
+    def segments(self) -> np.ndarray:
+        """Each association's added Analysis, by its index among the added."""
+        return np.searchsorted(self.offsets, np.arange(len(self.variant_index)),
+                               side="right") - 1
 
     def offsets_after(self, kept: np.ndarray) -> np.ndarray:
         """The spliced CSR offsets: the kept segments', then the Increment's."""
@@ -772,22 +862,52 @@ class AddedOverflow:
         ordinal `kept_total` on."""
         if name == "variant_index":
             return self.variant_index
+        if name == "se" and self.se_coefficients is not None:
+            coded: np.ndarray = self.codec.encode_se(
+                self.se_values(), eaf=self.decoded_eaf(baseline),
+                analysis_index=self.segments(), coefficients=self.se_coefficients,
+                positions=self._positions(kept_total), exceptions=self.se_exceptions,
+            )
+            return coded
         if name != "eaf":
             return np.asarray(self.held[name][:])
         values = self.eaf_values()
+        codes = self._coded_eaf(values, baseline, self.eaf_exceptions, kept_total)
+        self.share.add(self.segments(), values, codes, self.encoding)
+        return codes
+
+    def _positions(self, kept_total: int) -> np.ndarray:
+        return kept_total + np.arange(len(self.variant_index), dtype=np.int64)
+
+    def _coded_eaf(self, values: np.ndarray, baseline: np.ndarray | None, exceptions: Any,
+                   kept_total: int) -> np.ndarray:
         codes: np.ndarray = self.codec.encode_eaf(
             values, baseline=None if baseline is None else baseline[self.variant_index],
-            exceptions=self.eaf_exceptions,
-            positions=kept_total + np.arange(len(values), dtype=np.int64),
+            exceptions=exceptions, positions=self._positions(kept_total),
         )
-        segment = np.searchsorted(self.offsets, np.arange(len(values)), side="right") - 1
-        self.share.add(segment, values, codes, self.encoding)
         return codes
+
+    def decoded_eaf(self, baseline: np.ndarray | None) -> np.ndarray:
+        """Each added association's frequency as a reader of the spliced release decodes
+        it: the codes `values` writes against the spliced `baseline`, through the Store
+        Reader's decoder (ruling 10)."""
+        from opengwasdb.encoding.codec import EafExceptionBuilder
+        from opengwasdb.store_reader.encoding.codec import StoreDecoder
+
+        made = EafExceptionBuilder()
+        codes = self._coded_eaf(self.eaf_values(), baseline, made, 0)
+        return StoreDecoder(self.encoding, eaf_exceptions=made.table()).decode_eaf(
+            codes, baseline=None if baseline is None else baseline[self.variant_index],
+            positions=self._positions(0))
+
+    def se_values(self) -> np.ndarray:
+        """Each added association's exact SE, the Increment's `float16`."""
+        return np.asarray(self.held["se"][:], dtype=np.float64)
 
     def entries(self, index_name: str, kept_total: int) -> tuple[np.ndarray, np.ndarray]:
         """The new segments' entries of the exact-value table `index_name`, keyed by
         spliced ordinal: they follow every kept entry, so the table stays sorted."""
-        keys, values = _held_entries(self.held, index_name, self.eaf_exceptions, "Overflow")
-        if index_name == "eaf_exception_index":
+        keys, values = _held_entries(self.held, index_name, self.made, "Overflow")
+        if index_name in self.made:
             return keys, values
         return kept_total + keys, values

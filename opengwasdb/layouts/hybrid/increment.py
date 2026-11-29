@@ -382,20 +382,16 @@ class IncrementTarget:
                 "so an added Analysis's orientation cannot be verified against the "
                 "release's (ADR 0109 §3, D1)"
             )
-        if self.encoding.se.is_residual:
-            found.append(
-                "se: SOURCE's is int8_residual, coded against each cell's EAF and the "
-                "Analysis's se_coefficients, which an added Analysis cannot be coded into "
-                "(ADR 0109 §3, ADR 0037 §3)"
-            )
         return found
 
     def encoding_for(self, has_eaf: bool) -> StoreEncoding:
-        """The Increment's plan: SOURCE's `z` and `se`, and `eaf` exact (`float32`), or
-        `absent` where no added Analysis has one, so splice quantises each new cell once,
-        under SOURCE's plan (§3, §5)."""
+        """The Increment's plan: SOURCE's `z`, `se` exact (`float16`) and `eaf` exact
+        (`float32`), or `absent` where no added Analysis has one, so splice codes each new
+        cell once, under SOURCE's plan: an `int8_residual` SOURCE's `se` against the EAF
+        the spliced release stores, with each added Analysis's own fit (§3, §5, ruling
+        10)."""
         eaf = EafEncoding(kind="float32" if has_eaf else "absent")
-        return StoreEncoding(z=self.encoding.z, se=SeEncoding(self.encoding.se.kind), eaf=eaf,
+        return StoreEncoding(z=self.encoding.z, se=SeEncoding("float16"), eaf=eaf,
                              n=self.encoding.n)
 
     def eaf_reference(self, alids: Sequence[str]) -> EafReference:

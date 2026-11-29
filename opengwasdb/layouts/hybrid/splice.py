@@ -53,7 +53,7 @@ import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -81,6 +81,11 @@ from opengwasdb.layouts.hybrid.splice_add import (
     recorded_disputes,
     refuse_fallback,
     union_axis,
+)
+from opengwasdb.layouts.hybrid.splice_se import (
+    AddedSe,
+    completion_se_exceptions,
+    fit_added_se,
 )
 from opengwasdb.layouts.ragged.zarr_csr import analyses_spanning
 from opengwasdb.model.analyses import write_analyses
@@ -254,6 +259,13 @@ class SplicePlan:
     kept_blanks: tuple[dict[str, Any], ...] = ()
     #: The Increment's completion totals the manifests add to the kept ones.
     increment_counts: Mapping[str, int | None] = field(default_factory=dict)
+    #: Each added Analysis's `se_coefficients` row and SE gate measurements, for an add into
+    #: an `int8_residual` release (`splice_se`, ruling 10); None otherwise.
+    added_se: AddedSe | None = None
+
+    @property
+    def added_se_coefficients(self) -> np.ndarray | None:
+        return None if self.added_se is None else self.added_se.coefficients
 
     @property
     def store_id(self) -> str:
@@ -335,6 +347,8 @@ def _phase_work(plan: SplicePlan) -> dict[str, str]:
     amap, smap = plan.analysis_map, plan.shared_map
     n_added = len(plan.added_ids)
     adds = f"; append the Increment's {n_added}, eaf coded under SOURCE's plan" if n_added else ""
+    if plan.added_se is not None:
+        adds += ", se with each one's own fit"
     work = {
         "copy": "reflink SOURCE into the staging directory, less what is rewritten",
         "dense": f"carry {amap.n_after} of {amap.n_before} columns of every Dense plane, "
@@ -391,7 +405,7 @@ def plan_splice(
     analysis_map = IndexMap.keeping(keep)
     shared_map, removed = _shared_map(root, analysis_map, None if side is None else side.path)
     union = {} if side is None else _union(path, shared_map, side)
-    return SplicePlan(
+    plan = SplicePlan(
         source=path,
         source_release_id=root.manifest.release_id,
         source_fingerprint=fingerprint,
@@ -414,6 +428,24 @@ def plan_splice(
         add=side,
         **union,
     )
+    return plan if side is None else replace(plan, added_se=_added_se(plan))
+
+
+def _added_se(plan: SplicePlan) -> AddedSe | None:
+    """Each added Analysis's fit and SE gates (`splice_se`), for an `int8_residual` SOURCE:
+    taken against the EAF the surgery will store, before anything is staged; refused by
+    name. None for a `float16` SOURCE, whose added SEs are carried exactly (ruling 10)."""
+    encoding = open_store(plan.source).manifest.encoding
+    if plan.add is None or plan.increment_map is None or not encoding.se.is_residual:
+        return None
+    share = ExceptionShare.none(len(plan.added_ids))
+    dense = AddedDense(plan.add.path, release_arrays(plan.source / "dense"), encoding,
+                       plan.n_kept, plan.n_analyses_after, share)
+    overflow = AddedOverflow(plan.add.path, encoding, plan.increment_map, plan.n_kept, share)
+    baseline = _spliced_overflow_baseline(plan, release_arrays(plan.source)["ragged"], overflow)
+    fitted: AddedSe = _as_refusal(fit_added_se, plan.added_ids, encoding, dense, overflow,
+                                  baseline)
+    return fitted
 
 
 def _as_refusal(check: Any, *args: Any) -> Any:
@@ -1091,6 +1123,7 @@ def _splice_dense(
     added = None if plan.add is None else AddedDense(
         plan.add.path, src, open_store(source).manifest.encoding, plan.n_kept,
         plan.n_analyses_after, share or ExceptionShare.none(len(plan.added_ids)),
+        plan.added_se_coefficients,
     )
     for name in sorted(src.array_keys()):
         array = src[name]
@@ -1107,7 +1140,7 @@ def _splice_dense(
         elif name in _EXACT_TABLES:
             _splice_dense_table(plan, name, src, dst, role, added)
         else:
-            _carry_other(name, array, role, dst, plan.analysis_map)
+            _carry_other(name, array, role, dst, plan.analysis_map, plan.added_se_coefficients)
 
 
 def _splice_dense_table(
@@ -1134,15 +1167,19 @@ def _write_table(
     write_exact_table(_EXACT_TABLES[index_name](index=keys, value=values), group, role=role)
 
 
-def _carry_other(name: str, array: Any, role: Any, group: Any, analysis_map: IndexMap) -> None:
+def _carry_other(name: str, array: Any, role: Any, group: Any, analysis_map: IndexMap,
+                 appended: np.ndarray | None = None) -> None:
     """An array that is neither a plane nor an index table: a per-Analysis one is filtered,
     a value table goes with its index, a per-variant one is carried; anything else is
-    refused, never copied unexamined. (`se_coefficients` exists only under a residual
-    `se`, into which no add is spliced, §3.)"""
+    refused, never copied unexamined. `se_coefficients` (a residual `se`'s) keeps the kept
+    rows byte for byte, and an add's `appended` rows follow them (§4, ruling 10)."""
     roles = ArrayRole
     if role is roles.SE_COEFFICIENTS:
+        rows = np.asarray(array[:])[analysis_map.kept]
+        if appended is not None:
+            rows = np.concatenate([rows, np.asarray(appended, dtype=array.dtype)])
         store_arrays.create_array(
-            group, name, role, data=np.asarray(array[:])[analysis_map.kept], dtype=array.dtype,
+            group, name, role, data=rows, dtype=array.dtype,
             compressor=store_arrays.compressor_of(array), overwrite=True,
         )
         return
@@ -1178,7 +1215,7 @@ def _splice_overflow(
     new_offsets = kept_offsets(offsets, plan.analysis_map)
     added = None if plan.add is None or plan.increment_map is None else AddedOverflow(
         plan.add.path, open_store(source).manifest.encoding, plan.increment_map, plan.n_kept,
-        share or ExceptionShare.none(len(plan.added_ids)),
+        share or ExceptionShare.none(len(plan.added_ids)), plan.added_se_coefficients,
     )
     surgery = _Overflow(plan, src, dst, offsets,
                         new_offsets if added is None else added.offsets_after(new_offsets),
@@ -1225,7 +1262,8 @@ def _splice_overflow_array(surgery: _Overflow, name: str) -> None:
     elif role is roles.RAGGED_PER_VARIANT:
         _remap_overflow_per_variant(surgery, name, array, role)
     else:
-        _carry_other(name, array, role, surgery.dst, plan.analysis_map)
+        _carry_other(name, array, role, surgery.dst, plan.analysis_map,
+                     plan.added_se_coefficients)
 
 
 def _splice_sequence(surgery: _Overflow, name: str, array: Any) -> None:
@@ -1243,26 +1281,41 @@ def _splice_sequence(surgery: _Overflow, name: str, array: Any) -> None:
 
 
 def _remap_overflow_per_variant(surgery: _Overflow, name: str, array: Any, role: Any) -> None:
-    """A per-shared-row Overflow array moved through `shared_map`; a row left with no
-    Overflow association takes NaN in the baseline, as a build leaves it, and an add's
-    rows SOURCE left without one take the Increment's (§4)."""
+    """A per-shared-row Overflow array moved through `shared_map`; the baseline as
+    `_spliced_overflow_baseline` makes it."""
     plan = surgery.plan
-    smap = plan.shared_map
-    values = scatter_onto_axis(np.asarray(array[:]), smap.old_to_new, plan.n_variants_after,
-                               np.nan)
     if name == "eaf_baseline":
-        held = np.asarray(surgery.dst["variant_index"][:])
-        kept_rows = np.unique(held[: surgery.kept_total])
-        if surgery.added is not None:
-            values = surgery.added.baseline(values, kept_rows)
-        else:
-            observed = np.zeros(plan.n_variants_after, dtype=bool)
-            observed[kept_rows] = True
-            values[~observed] = np.nan
+        values = _spliced_overflow_baseline(plan, surgery.src, surgery.added)
+    else:
+        values = scatter_onto_axis(np.asarray(array[:]), plan.shared_map.old_to_new,
+                                   plan.n_variants_after, np.nan)
     store_arrays.create_array(
         surgery.dst, name, role, data=values.astype(array.dtype), dtype=array.dtype,
         compressor=store_arrays.compressor_of(array), overwrite=True,
     )
+
+
+def _spliced_overflow_baseline(
+    plan: SplicePlan, src: Any, added: AddedOverflow | None
+) -> np.ndarray:
+    """The spliced Overflow `eaf_baseline`: SOURCE's moved through `shared_map`; NaN on a
+    row no kept Overflow association holds, as a build leaves it; and an add's rows SOURCE
+    left without one take the Increment's (§4, `AddedOverflow.baseline`). Read from SOURCE
+    alone, so the plan's SE fit sees the baseline the surgery writes (ruling 10)."""
+    mapped = plan.shared_map.old_to_new
+    values = scatter_onto_axis(np.asarray(src["eaf_baseline"][:]), mapped,
+                               plan.n_variants_after, np.nan)
+    offsets = np.asarray(src["offsets"][:], dtype=np.int64)
+    kept = np.zeros(len(offsets) - 1, dtype=bool)
+    kept[plan.analysis_map.kept] = True
+    variants = np.asarray(src["variant_index"][:], dtype=np.int64)
+    kept_rows = np.unique(mapped[variants[np.repeat(kept, np.diff(offsets))]])
+    if added is not None:
+        return added.baseline(values, kept_rows)
+    observed = np.zeros(plan.n_variants_after, dtype=bool)
+    observed[kept_rows] = True
+    values[~observed] = np.nan
+    return values
 
 
 def _write_shared_axis(plan: SplicePlan, source: Path, staged: Path) -> None:
@@ -1433,6 +1486,7 @@ def lineage_entry(plan: SplicePlan, *, reason: str | None, at: str) -> dict[str,
         "n_analyses_before": plan.analysis_map.n_before,
         "n_analyses_after": plan.n_analyses_after,
         "source_record": None if plan.add is None else plan.add.pins.lineage_record(),
+        "se_fit": None if plan.added_se is None else plan.added_se.record(),
         "reason": reason,
         "at": at,
         "tool": TOOL,
@@ -1519,13 +1573,17 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
     from opengwasdb.layouts.hybrid.splice_add import Membership, appended_provenance
 
     assert plan.add is not None
-    theirs = _manifest(plan.add.path / name).get("provenance", {})
+    theirs = _with_added_se(_manifest(plan.add.path / name).get("provenance", {}), plan,
+                            provenance)
     verified = theirs.get("eaf_orientation") or {}
     out: dict[str, Any] = _as_refusal(lambda: appended_provenance(
         provenance, theirs, Membership(tuple(plan.kept_ids), plan.added_ids),
         orientation={key: verified[key] for key in ("method", "reference_id") if key in verified},
         attested_assembly=plan.add.pins.attested.get("source_assembly"),
     ))
+    if "se_exceptions" in out.get("completion", {}):
+        out["completion"]["se_exceptions"] = completion_se_exceptions(
+            out["completion"]["se_exceptions"])
     if BUILD_INPUTS not in theirs:
         return out
     inputs = out.setdefault(BUILD_INPUTS, {})
@@ -1536,6 +1594,19 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
              *theirs.get(BUILD_INPUTS, {}).get("rsid_disputes", {}).get("alids", ())}
     inputs["rsid_disputes"] = {"n_keys": None, "alids": sorted(alids)}
     return out
+
+
+def _with_added_se(
+    theirs: dict[str, Any], plan: SplicePlan, kept: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The Increment's provenance, with the added Analyses' `completion.se_exceptions`
+    entries where SOURCE's manifest records the block: the splice's count of their Dense
+    SEs and exceptions (`splice_se`), which a `float16` Increment cannot record."""
+    if plan.added_se is None or "se_exceptions" not in kept.get("completion", {}):
+        return theirs
+    completion = {**theirs.get("completion", {}),
+                  "se_exceptions": {"analyses": [dict(e) for e in plan.added_se.completion]}}
+    return {**theirs, "completion": completion}
 
 
 def _root_counts(provenance: dict[str, Any], plan: SplicePlan, counts: _Counts) -> None:
@@ -1796,14 +1867,18 @@ def _added_report(plan: SplicePlan, share: ExceptionShare) -> dict[str, Any]:
     """Each added Analysis's `eaf` exception share, against ADR 0037's budget, which it is
     reported against and never held to (§5, ADR 0078), and the EAF-orientation verdict
     its build reached against SOURCE's baselines (§3). An Analysis with no `eaf` cell has
-    no share, and no verdict on the budget."""
+    no share, and no verdict on the budget. Into an `int8_residual` release, each added
+    Analysis's `se_coefficients` and the SE gate measurements it passed, and `se` the
+    frozen range and the budgets they were held to (ruling 10); `se` is None otherwise."""
     from opengwasdb.encoding import EAF_EXCEPTION_BUDGET
 
     if plan.add is None:
         return {}
     shares = share.report(plan.added_ids)
+    fitted = _se_fitted(plan.added_se)
     for row in plan.add.table.rows:
         entry = shares[row["analysis_id"]]
+        entry.update(fitted.get(row["analysis_id"], {}))
         entry.update({
             "over_budget": (None if entry["eaf_exception_share"] is None
                             else entry["eaf_exception_share"] > EAF_EXCEPTION_BUDGET),
@@ -1811,7 +1886,17 @@ def _added_report(plan: SplicePlan, share: ExceptionShare) -> dict[str, Any]:
             "eaf_orientation_r": row.get("eaf_orientation_r", ""),
             "eaf_orientation_n": row.get("eaf_orientation_n", ""),
         })
-    return {"budget": EAF_EXCEPTION_BUDGET, "analyses": shares}
+    se = None if plan.added_se is None else {
+        key: value for key, value in plan.added_se.record().items() if key != "analyses"}
+    return {"budget": EAF_EXCEPTION_BUDGET, "se": se, "analyses": shares}
+
+
+def _se_fitted(added_se: AddedSe | None) -> dict[str, dict[str, Any]]:
+    """Each added Analysis's SE fit and measurements, by id, less the id itself."""
+    if added_se is None:
+        return {}
+    return {entry["analysis_id"]: {k: v for k, v in entry.items() if k != "analysis_id"}
+            for entry in added_se.record()["analyses"]}
 
 
 def _left_out(source: Path) -> frozenset[Path]:

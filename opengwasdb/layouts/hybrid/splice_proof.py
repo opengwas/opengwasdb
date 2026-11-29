@@ -16,7 +16,7 @@ from typing import Any
 
 import numpy as np
 
-from opengwasdb.encoding.codec import coded_cells_differ, exception_values
+from opengwasdb.encoding.codec import coded_cells_differ, decoded_se_differs, exception_values
 from opengwasdb.layouts.hybrid.splice import (
     IndexMap,
     SpliceError,
@@ -212,17 +212,19 @@ def _added_answer_proof(
     """The added and replaced Analyses asked the Increment's question set, every added id
     and a spread of the new variants among them, projected into the spliced numbering:
     the spliced release must answer as the Increment does, `eaf` within half the
-    release's step in logit (§5, D2), never as SOURCE did. Names are judged by the
-    merge (§7), not here. The tolerance is ogquery 0.8's `eaf_logit_tolerance`, the
-    Increment's `eaf` being exact; `eaf_tolerance` is in frequency units, and is never
-    given a logit bound (ADR 0109 §13)."""
+    release's step in logit (§5, D2), and, in an `int8_residual` release, `se` (and
+    `beta`, ``z * se``) within half its `se` step in log (`_se_held`, ruling 10); never as
+    SOURCE did. Names are judged by the merge (§7), not here. The `eaf` tolerance is
+    ogquery 0.8's `eaf_logit_tolerance`, the Increment's `eaf` being exact; `eaf_tolerance`
+    is in frequency units, and is never given a logit bound (ADR 0109 §13)."""
     from opengwasdb.query import query_store
     from opengwasdb.store.query_digests import array_differences, projected_arrays
 
     reference = _added_reference(plan, identity)
     assert plan.add is not None
     want = projected_arrays(plan.add.path, reference, query=query_store)
-    got = projected_arrays(staged, reference, query=query_store)
+    got = _se_held(want, projected_arrays(staged, reference, query=query_store),
+                   _se_half_step(plan.source))
     delta, rho = _half_step(plan.source), max(_rounding(want), _rounding(got))
     differences = [
         f"added: {d}" for d in array_differences(want, got, eaf_logit_tolerance=delta + rho)
@@ -230,8 +232,54 @@ def _added_answer_proof(
     ]
     asked = sum(len(answers) for section, answers in want.items() if section != "names")
     return {"questions": asked, "differences": len(differences), "eaf_delta": delta,
-            "eaf_rounding": rho,
+            "eaf_rounding": rho, "se_half_step": _se_half_step(plan.source),
             "new_alids_asked": len(set(reference.probed) & set(plan.added_alids))}, differences
+
+
+def _se_held(want: Mapping[str, Any], got: Mapping[str, Any], half: float) -> dict[str, Any]:
+    """`got`, each answer's `se` and `beta` the Increment's (`want`'s) wherever they hold
+    it within the residual plane's bound (`codec.decoded_se_differs`; `beta`, ``z * se``,
+    with its own `float32` rounding as well) and `z` is the Increment's exactly: so
+    `array_differences` reports an SE, or a `beta`, past the bound, and nothing within it.
+    `got` as it is where the plane is exact (`half` 0)."""
+    if not half:
+        return dict(got)
+    return {section: questions if section == "names" or not isinstance(questions, Mapping)
+            else {name: _se_answer(want.get(section, {}).get(name), answer, half)
+                  for name, answer in questions.items()}
+            for section, questions in got.items()}
+
+
+def _se_answer(theirs: Any, mine: Any, half: float) -> Any:
+    """One answer, its `se` and `beta` the Increment's where they hold them (`_se_held`)."""
+    comparable = (isinstance(theirs, Mapping) and isinstance(mine, Mapping)
+                  and {"z", "se", "beta"} <= set(theirs) & set(mine))
+    if not comparable or not _bytes_equal(np.asarray(theirs["z"]), np.asarray(mine["z"])):
+        return mine
+    held = _se_holds(np.asarray(theirs["se"]), np.asarray(mine["se"]), half) and _beta_holds(
+        np.asarray(theirs["beta"]), np.asarray(mine["beta"]), half)
+    return {**mine, "se": theirs["se"], "beta": theirs["beta"]} if held else mine
+
+
+def _beta_holds(exact: np.ndarray, decoded: np.ndarray, half: float) -> bool:
+    """`beta`, ``z * se``, within the SE's bound, plus `exact`'s own `float32` rounding,
+    and of the same sign."""
+    if exact.dtype.kind != "f" or not np.array_equal(np.sign(exact), np.sign(decoded),
+                                                     equal_nan=True):
+        return False
+    size = np.abs(exact).astype(np.float32)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        own = np.log1p(np.spacing(size).astype(np.float64) / size.astype(np.float64))
+    return _se_holds(np.abs(exact), np.abs(decoded), half + np.nan_to_num(own, posinf=0.0))
+
+
+def _se_holds(exact: np.ndarray, decoded: np.ndarray, half: Any) -> bool:
+    return (exact.shape == decoded.shape and exact.dtype.kind == decoded.dtype.kind == "f"
+            and not decoded_se_differs(exact, decoded, half).any())
+
+
+def _bytes_equal(a: np.ndarray, b: np.ndarray) -> bool:
+    return a.shape == b.shape and a.dtype == b.dtype and a.tobytes() == b.tobytes()
 
 
 def _rounding(answers: Mapping[str, Any]) -> float:
@@ -561,13 +609,15 @@ def _prove_added_pairs(
 
 
 def _prove_added_dense(plan: SplicePlan, staged: Path, found: list[str]) -> int:
-    """Every added column of every Dense plane holds the Increment's: `z`, `se` and
-    `imputed` exactly, `eaf` coded from the Increment's exact value, its code within 0.5
-    of the coder's quotient in float64 (`codec.coded_cells_differ`), never compared as
-    decoded `float32` frequencies (§8b)."""
+    """Every added column of every Dense plane holds the Increment's: `z` and `imputed`
+    exactly, `eaf` coded from the Increment's exact value, its code within 0.5 of the
+    coder's quotient in float64 (`codec.coded_cells_differ`), never compared as decoded
+    `float32` frequencies (§8b); `se` exactly, or, in an `int8_residual` release, decoded
+    within half its step in log of the Increment's exact value (`codec.decoded_se_differs`,
+    ruling 10)."""
     assert plan.add is not None
     increment, spliced = _decoded_planes(plan.add.path), _decoded_planes(staged)
-    eaf = _AddedEaf.dense(plan, staged)
+    eaf, half = _AddedEaf.dense(plan, staged), _se_half_step(plan.source)
     n_rows = int(increment["imputed"].shape[0])
     rows = int(increment["imputed"].shards[0] or 1)
     for r0 in range(0, n_rows, rows):
@@ -575,7 +625,8 @@ def _prove_added_dense(plan: SplicePlan, staged: Path, found: list[str]) -> int:
         for name in increment:
             got = _band(spliced[name], r0, r1)[:, plan.n_kept :]
             want = _band(increment[name], r0, r1)
-            bad = eaf.differs(r0, r1) if name == "eaf" else _bytes_differ(want, got)
+            bad = (eaf.differs(r0, r1) if name == "eaf" else _se_differs(want, got, half)
+                   if name == "se" else _bytes_differ(want, got))
             if bad.any():
                 row, col = (int(x) for x in np.argwhere(bad)[0])
                 found.append(f"Dense {name} of added {plan.added_ids[col]} at row {r0 + row}: "
@@ -645,7 +696,7 @@ def _prove_added_overflow(plan: SplicePlan, staged: Path, spaces: CellSpaces) ->
 
     assert plan.add is not None and plan.increment_map is not None
     increment, spliced = _overflow_reader(plan.add.path), _overflow_reader(staged)
-    own = release_spaces(plan.add.path)
+    own, half = release_spaces(plan.add.path), _se_half_step(plan.source)
     for j, aid in enumerate(plan.added_ids):
         want = increment.read(Cells.analysis(j), expect_spaces=own)
         got = spliced.read(Cells.analysis(plan.n_kept + j), expect_spaces=spaces)
@@ -655,7 +706,9 @@ def _prove_added_overflow(plan: SplicePlan, staged: Path, spaces: CellSpaces) ->
             yield f"Overflow variant_index of added {aid}: not the Increment's segment"
             continue
         for name in ("z", "se", "status"):
-            if _bytes_differ(np.asarray(getattr(want, name)), np.asarray(getattr(got, name))).any():
+            mine, theirs = np.asarray(getattr(want, name)), np.asarray(getattr(got, name))
+            bad = _se_differs(mine, theirs, half) if name == "se" else _bytes_differ(mine, theirs)
+            if bad.any():
                 yield f"Overflow {name} of added {aid}: its segment differs from the Increment's"
     yield from _added_overflow_eaf(plan, staged)
 
@@ -692,6 +745,20 @@ def _half_step(source: Path) -> float:
     """Half the release's `eaf` step in logit (§5); 0 for an exact plane."""
     eaf = open_store(source).manifest.encoding.eaf
     return float(eaf.step) / 2.0 if eaf.is_residual else 0.0
+
+
+def _se_half_step(source: Path) -> float:
+    """Half the release's `se` step in log (ruling 10); 0 for an exact (`float16`) plane."""
+    se = open_store(source).manifest.encoding.se
+    return float(se.step) / 2.0 if se.is_residual else 0.0
+
+
+def _se_differs(want: np.ndarray, got: np.ndarray, half: float) -> np.ndarray:
+    """Each added SE not holding the Increment's: its bytes, from an exact plane; from a
+    residual one, decoded within `half` a step in log (`codec.decoded_se_differs`)."""
+    if not half or want.shape != got.shape:
+        return _bytes_differ(want, got)
+    return np.asarray(decoded_se_differs(want, got, half))
 
 
 def _bytes_differ(want: np.ndarray, got: np.ndarray) -> np.ndarray:

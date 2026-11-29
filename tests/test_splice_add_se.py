@@ -1,0 +1,283 @@
+"""`splice-release --add` into a release whose `se` is `int8_residual` (ADR 0109 §3-§5,
+owner ruling 10, #522).
+
+The release is `splice_releases`' seed built with `residual_se()`, its SEs `varied_se`'s, so
+its `se` plane is `int8_residual` with a fit that has a slope; the Increment is
+`splice_increments`' `f`, `g` and a new `a`, the same SEs, its `se` exact (`float16`). One
+splice, run once for the module, replaces `a` and adds `f` and `g`.
+
+Expected values come from the seed, the Increment or the spliced release through the query
+surface and the stored arrays, or are literals: an added Analysis's expected coefficients are
+an ordinary least-squares fit, `numpy.polyfit`, of `log(se)` on `log(2f(1 - f))` over its own
+cells, the Increment's exact SEs against the frequencies the spliced release decodes.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from clump_stores import LD_STORE
+from splice_increments import analysis_answer, build_increment, increment_rows
+from splice_releases import SUBSET, build_published, subset_list, varied_se
+
+from opengwasdb.layouts.hybrid.splice import SpliceError, SubsetInput, splice_release
+from opengwasdb.store_reader.release import release_arrays
+
+KEPT = ["b", "c", "d", "e"]
+ADDED = ["f", "g", "a"]
+EUR = {"EUR": str(LD_STORE)}
+
+
+def _manifest(release: Path) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads((release / "manifest.json").read_text())
+    return data
+
+
+@pytest.fixture(scope="module")
+def seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The seed, its `se` plane `int8_residual` (module docstring)."""
+    release = build_published(tmp_path_factory.mktemp("residual-seed"), se=varied_se,
+                              residual=True)
+    se = _manifest(release)["encoding"]["se"]
+    assert se["kind"] == "int8_residual" and se["residual_range"] > 0
+    assert len(np.unique(release_arrays(release / "dense")["se_coefficients"][:, 1])) > 1
+    return release
+
+
+@pytest.fixture(scope="module")
+def increment(seed: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    built = build_increment(tmp_path_factory.mktemp("residual-increment"), seed, se=varied_se)
+    assert _manifest(built)["encoding"]["se"] == {"kind": "float16"}
+    return built
+
+
+def _splice(source: Path, increment: Path, destination: Path, drop: list[str]) -> Any:
+    return splice_release(source, destination, add=increment, drop=drop, ld_stores=EUR,
+                          indexed_subsets={SUBSET: SubsetInput(subset_list(source.parent),
+                                                               "skip")})
+
+
+@pytest.fixture(scope="module")
+def spliced(seed: Path, increment: Path, tmp_path_factory: pytest.TempPathFactory
+            ) -> dict[str, Any]:
+    run = _splice(seed, increment, tmp_path_factory.mktemp("residual-added") / "out.opengwasdb",
+                  ["a"])
+    return {"path": run.destination, "report": run.report}
+
+
+def _answer(release: Path, analysis_id: str) -> dict[str, tuple[float, float]]:
+    """One Analysis's (se, eaf) by ALID, decoded through the query surface."""
+    return {alid: (cell["se"], cell["eaf"])
+            for alid, cell in analysis_answer(release, analysis_id).items()}
+
+
+def _owners_fit(increment: Path, spliced: Path, analysis_id: str) -> np.ndarray:
+    """`log(se) = a + b log(2f(1 - f))` by least squares over the Analysis's own cells: the
+    Increment's exact SE, the spliced release's decoded EAF (module docstring)."""
+    exact, decoded = _answer(increment, analysis_id), _answer(spliced, analysis_id)
+    se = np.array([exact[alid][0] for alid in exact])
+    eaf = np.array([decoded[alid][1] for alid in exact])
+    use = np.isfinite(se) & (se > 0) & (eaf > 0) & (eaf < 1)
+    assert use.sum() > 100
+    slope, intercept = np.polyfit(np.log(2 * eaf[use] * (1 - eaf[use])), np.log(se[use]), 1)
+    return np.array([intercept, slope])
+
+
+def test_an_add_into_a_residual_release_publishes_and_validates(
+    spliced: dict[str, Any], seed: Path
+) -> None:
+    report = spliced["report"]
+    assert report["validate"]["ok"] is True
+    assert _manifest(spliced["path"])["encoding"] == _manifest(seed)["encoding"]
+    assert report["added_analyses"]["se"]["residual_range"] == _manifest(seed)["encoding"][
+        "se"]["residual_range"]
+
+
+@pytest.mark.parametrize("analysis_id", ADDED)
+def test_an_added_analysis_is_fitted_on_its_own_cells(
+    spliced: dict[str, Any], increment: Path, analysis_id: str
+) -> None:
+    """Its `se_coefficients` row, in both components, is the least-squares fit on its own
+    cells; the report and the lineage entry record the row stored."""
+    j = len(KEPT) + ADDED.index(analysis_id)
+    dense = release_arrays(spliced["path"] / "dense")["se_coefficients"][:]
+    ragged = release_arrays(spliced["path"])["ragged"]["se_coefficients"][:]
+    assert dense.shape == (len(KEPT) + len(ADDED), 2)
+    assert dense.tobytes() == ragged.tobytes()
+    np.testing.assert_allclose(dense[j], _owners_fit(increment, spliced["path"], analysis_id),
+                               rtol=1e-4, atol=1e-5)
+    recorded = spliced["report"]["added_analyses"]["analyses"][analysis_id]
+    assert recorded["se_coefficients"] == [float(x) for x in dense[j]]
+    assert recorded["se_cells"] > 400 and 0 <= recorded["se_exception_fraction"] <= 0.02
+    entry = _manifest(spliced["path"])["provenance"]["lineage"][-1]["se_fit"]
+    assert {r["analysis_id"]: r for r in entry["analyses"]}[analysis_id] == {
+        "analysis_id": analysis_id, **{k: recorded[k] for k in (
+            "se_coefficients", "se_cells", "se_exceptions", "se_exception_fraction",
+            "se_worst_relative_error")}}
+
+
+@pytest.mark.parametrize("analysis_id", ADDED)
+def test_an_added_se_decodes_within_half_the_releases_step(
+    spliced: dict[str, Any], increment: Path, seed: Path, analysis_id: str
+) -> None:
+    half = _manifest(seed)["encoding"]["se"]["residual_range"] / 127 / 2
+    want, got = _answer(increment, analysis_id), _answer(spliced["path"], analysis_id)
+    assert set(got) == set(want)
+    for alid, (se, _) in want.items():
+        if np.isnan(se):
+            assert np.isnan(got[alid][0]), alid
+        else:
+            assert abs(np.log(got[alid][0]) - np.log(se)) <= half + 1e-6, alid
+
+
+def test_kept_se_codes_and_coefficients_are_sources_byte_for_byte(
+    spliced: dict[str, Any], seed: Path
+) -> None:
+    source_ids = [r for r in ["a", "b", "c", "d", "e"]]
+    kept = [source_ids.index(aid) for aid in KEPT]
+    for component in ("dense", "ragged"):
+        mine = (release_arrays(spliced["path"] / "dense") if component == "dense"
+                else release_arrays(spliced["path"])["ragged"])
+        theirs = (release_arrays(seed / "dense") if component == "dense"
+                  else release_arrays(seed)["ragged"])
+        assert (mine["se_coefficients"][: len(KEPT)].tobytes()
+                == theirs["se_coefficients"][:][kept].tobytes()), component
+    dense_mine, dense_theirs = (release_arrays(p / "dense")["se"][:] for p in (spliced["path"],
+                                                                              seed))
+    assert dense_mine[:, : len(KEPT)].tobytes() == dense_theirs[:, kept].tobytes()
+    ragged = [release_arrays(p)["ragged"] for p in (spliced["path"], seed)]
+    offsets = [np.asarray(g["offsets"][:]) for g in ragged]
+    for new, old in enumerate(kept):
+        assert (ragged[0]["se"][offsets[0][new]:offsets[0][new + 1]].tobytes()
+                == ragged[1]["se"][offsets[1][old]:offsets[1][old + 1]].tobytes()), KEPT[new]
+    for aid in KEPT:
+        assert _answer(spliced["path"], aid) == _answer(seed, aid), aid
+
+
+def _ids(release: Path) -> list[str]:
+    from opengwasdb.store_reader.analyses import read_analyses
+
+    return [row["analysis_id"] for row in read_analyses(release / "analyses.tsv").rows]
+
+
+def _chaotic_se(analysis_id: str, eaf: float, row: Any) -> float:
+    """SEs spread over four decades with no relation to the EAF: most residuals fall
+    outside any candidate range."""
+    return float(10.0 ** ((row.pos // 7) % 5 - 3))
+
+
+def _refused(seed: Path, increment: Path, tmp_path: Path) -> str:
+    destination = tmp_path / "out" / "spliced.opengwasdb"
+    destination.parent.mkdir()
+    with pytest.raises(SpliceError) as refused:
+        _splice(seed, increment, destination, ["a"] if "a" in _ids(increment) else [])
+    assert list(destination.parent.iterdir()) == []
+    return str(refused.value)
+
+
+def test_an_added_analysis_over_the_exception_budget_is_refused_before_any_write(
+    seed: Path, tmp_path: Path
+) -> None:
+    rows = increment_rows()
+    built = build_increment(tmp_path / "i", seed, {"f": rows["f"]}, se=_chaotic_se)
+    message = _refused(seed, built, tmp_path)
+    assert "f:" in message and "SE_EXCEPTION_BUDGET" in message and "fraction of" in message
+
+
+def test_an_added_analysis_over_the_relative_error_budget_is_refused_before_any_write(
+    seed: Path, increment: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gate's measurement is each decoded SE against the Increment's exact one. Under
+    any range a build can choose it stays below the 1% budget (at most `expm1(r / 254)`,
+    0.79% at 2.0), so the budget is lowered to reach the refusal."""
+    from opengwasdb.store_reader.encoding import plan
+
+    monkeypatch.setattr(plan, "SE_RELATIVE_ERROR_BUDGET", 1e-6)
+    message = _refused(seed, increment, tmp_path)
+    for aid in ("f", "g"):
+        assert f"{aid}: its worst relative SE error is" in message
+    assert "SE_RELATIVE_ERROR_BUDGET (1e-06)" in message
+
+
+def test_an_added_analysis_with_no_eaf_is_refused_by_name(seed: Path, tmp_path: Path) -> None:
+    rows = increment_rows()
+    built = build_increment(tmp_path / "i", seed, {"f": rows["f"], "g": rows["g"]},
+                            se=varied_se, without_eaf=frozenset({"f"}))
+    message = _refused(seed, built, tmp_path)
+    assert "f: " in message and "have no EAF at their cell" in message
+    assert "g: " not in message
+
+
+def _planted(spliced: Path, tmp_path: Path, component: str, step: int) -> Path:
+    """A copy of the spliced release with one added Analysis's (`f`'s) first coded SE
+    moved `step` codes: past the half step whenever `step` is non-zero."""
+    import shutil
+
+    import zarr
+
+    from opengwasdb.store_reader.encoding.plan import SE_CODE_MAX
+
+    copy = Path(shutil.copytree(spliced, tmp_path / spliced.name))
+    if component == "dense":
+        plane = zarr.open_array(str(copy / "dense" / "data.zarr" / "se"), mode="r+")
+        column = len(KEPT) + ADDED.index("f")
+        codes = np.asarray(plane[:, column])
+        row = int(np.flatnonzero((codes > -100) & (codes < SE_CODE_MAX - step))[0])
+        plane[row, column] = np.int8(int(codes[row]) + step)
+        return copy
+    group = zarr.open_group(str(copy / "data.zarr" / "ragged"), mode="r+")
+    first = int(group["offsets"][len(KEPT) + ADDED.index("f")])
+    codes = np.asarray(group["se"][first:])
+    at = first + int(np.flatnonzero((codes > -100) & (codes < SE_CODE_MAX - step))[0])
+    group["se"][at] = np.int8(int(group["se"][at]) + step)
+    return copy
+
+
+@pytest.mark.parametrize(("component", "named"), [
+    ("dense", "Dense se of added f at row"), ("ragged", "Overflow se of added f")])
+def test_the_cell_proof_refuses_an_added_se_past_the_bound(
+    spliced: dict[str, Any], seed: Path, increment: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, component: str, named: str,
+) -> None:
+    """An added SE code moved one step decodes `exp(step)` away, past half a step of the
+    Increment's exact value: the cell proof names it. Unmoved, the copy proves."""
+    from opengwasdb.layouts.hybrid import splice_proof
+    from opengwasdb.layouts.hybrid.splice import SpliceProofError, plan_splice
+    from opengwasdb.layouts.hybrid.splice_proof import prove_splice
+    from opengwasdb.store_reader.guard import ReleaseIdentity
+
+    plan = plan_splice(seed, add=increment, drop=["a"])
+    monkeypatch.setattr(splice_proof, "_answer_proof", lambda *_args: ({}, []))
+    manifest = _manifest(spliced["path"])
+    identity = ReleaseIdentity(manifest["store_id"], manifest["release_id"])
+    prove_splice(plan, _planted(spliced["path"], tmp_path / "same", component, 0), identity)
+    with pytest.raises(SpliceProofError) as refused:
+        prove_splice(plan, _planted(spliced["path"], tmp_path / "moved", component, 1),
+                     identity)
+    assert any(d.startswith(named) for d in refused.value.differences), refused.value.differences
+
+
+def test_the_answer_proof_holds_an_added_se_to_the_half_step(
+    spliced: dict[str, Any], seed: Path, increment: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The answer proof's `se` allowance is what lets an added Analysis's answers agree:
+    at none, a residual-coded SE differs from the Increment's exact one, so the comparison
+    is not vacuous; `se` and `beta` are where it differs."""
+    from opengwasdb.layouts.hybrid import splice_proof
+    from opengwasdb.layouts.hybrid.splice import plan_splice
+    from opengwasdb.store_reader.guard import ReleaseIdentity
+
+    answers = spliced["report"]["proof"]["answer_proof"]["added"]
+    assert answers["differences"] == 0 and answers["questions"] > 0
+    assert answers["se_half_step"] == _manifest(seed)["encoding"]["se"]["residual_range"] / 254
+    plan = plan_splice(seed, add=increment, drop=["a"])
+    manifest = _manifest(spliced["path"])
+    identity = ReleaseIdentity(manifest["store_id"], manifest["release_id"])
+    monkeypatch.setattr(splice_proof, "_se_half_step", lambda _source: 0.0)
+    _, differences = splice_proof._added_answer_proof(plan, spliced["path"], identity)
+    assert differences and {d.rsplit("/", 1)[-1] for d in differences} <= {"se", "beta"}
+    assert any(d.endswith("/se") for d in differences), differences

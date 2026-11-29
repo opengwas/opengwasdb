@@ -30,6 +30,7 @@ from splice_increments import (
     build_increment_observed,
     increment_rows,
 )
+from splice_increments import analysis_answer as _answer
 from splice_releases import SUBSET, copied, subset_list
 from typer.testing import CliRunner
 
@@ -44,7 +45,6 @@ from opengwasdb.layouts.hybrid.splice import (
 )
 from opengwasdb.layouts.hybrid.splice_proof import prove_splice
 from opengwasdb.model.analyses import write_analyses
-from opengwasdb.query import query_store
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.guard import ReleaseIdentity
 
@@ -341,25 +341,6 @@ def _ids(release: Path) -> list[str]:
     rows = sorted(read_analyses(release / "analyses.tsv").rows,
                   key=lambda row: int(row["analysis_index"]))
     return [row["analysis_id"] for row in rows]
-
-
-def _answer(release: Path, analysis_id: str) -> dict[str, dict[str, float]]:
-    """One Analysis's associations keyed by ALID: z, se, eaf and status, decoded."""
-    query = query_store(release)
-    try:
-        answer = query.analysis(analysis_id)
-        with closing(query.store.variant_axis(aliases=False)) as axis:
-            alids = axis.identity_by_indices(
-                np.asarray(answer["variant_index"]), expect_space=answer.variant_space
-            )["alid"]
-    finally:
-        query.close()
-    status = np.asarray(answer.status)
-    return {
-        str(alid): {name: float(np.asarray(answer[name])[i]) for name in ("z", "se", "eaf")}
-        | {"status": int(status[i])}
-        for i, alid in enumerate(alids)
-    }
 
 
 def test_added_analyses_follow_the_kept_in_the_increments_order(replaced: dict[str, Any]) -> None:
@@ -860,8 +841,8 @@ def test_an_added_analysis_with_no_eaf_has_no_budget_verdict() -> None:
     from opengwasdb.layouts.hybrid.splice_add import ExceptionShare
 
     share = ExceptionShare(np.array([0, 100]), np.array([0, 3]))
-    plan = SimpleNamespace(added_ids=("x", "y"), add=SimpleNamespace(table=SimpleNamespace(
-        rows=({"analysis_id": "x"}, {"analysis_id": "y"}))))
+    plan = SimpleNamespace(added_ids=("x", "y"), added_se=None, add=SimpleNamespace(
+        table=SimpleNamespace(rows=({"analysis_id": "x"}, {"analysis_id": "y"}))))
     report = splice._added_report(plan, share)
     assert report["budget"] == EAF_EXCEPTION_BUDGET
     assert report["analyses"]["x"]["over_budget"] is None

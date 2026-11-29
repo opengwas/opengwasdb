@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Any, NamedTuple
@@ -1258,16 +1258,56 @@ def _unfittable_count(acc: _FitAccumulators) -> int:
     one spelling of "cannot be fitted", and the cost is one trivial solve per
     Analysis on the fallback path only.
     """
-    return sum(
-        not solve_log_se(
+    return sum(not solved for _, solved in _solve_each(acc))
+
+
+def _solve_each(acc: _FitAccumulators) -> list[tuple[np.ndarray, bool]]:
+    """`solve_log_se` asked of each Analysis's sums alone: its row and whether it solved."""
+    return [
+        solve_log_se(
             acc.count[i : i + 1].astype(np.float64),
             acc.sx[i : i + 1],
             acc.sy[i : i + 1],
             acc.sxx[i : i + 1],
             acc.sxy[i : i + 1],
-        )[1]
+        )
         for i in range(len(acc.count))
-    )
+    ]
+
+
+@dataclass(frozen=True)
+class AnalysisFits:
+    """Each Analysis's own `log(se)` model, from the owner's sums (`_add_fit_sums`) and
+    `solve_log_se`, never a second spelling of either: what splice fits an Analysis it
+    adds to an `int8_residual` release with (ADR 0109 §5, ruling 10, #522).
+
+    Unlike a build's plane, which one unfittable Analysis sends to `float16` whole, each
+    Analysis here is its own verdict, so a refusal can name the ones that fail.
+    """
+
+    #: `(n_analyses, 2)` `float32`, as `write_se_coefficients` stores them; NaN where an
+    #: Analysis could not be fitted.
+    coefficients: np.ndarray
+    #: Per Analysis: whether `solve_log_se` fitted it.
+    fitted: np.ndarray
+    #: Per Analysis: its cells with a finite SE and no frequency (#229's first trigger).
+    without_eaf: np.ndarray
+
+
+def fit_each_analysis(
+    batches: Iterable[tuple[np.ndarray, np.ndarray, np.ndarray]], n_analyses: int
+) -> AnalysisFits:
+    """Fit every Analysis from `(se, eaf, analysis_index)` batches, whose sums are added in
+    the order given, as a build adds its bands. `eaf` is the frequency a reader decodes at
+    each cell, which is what a residual cell is coded and decoded against."""
+    acc = _FitAccumulators.zeros(n_analyses)
+    for se, eaf, analysis_index in batches:
+        acc.add_band(_add_fit_sums(se, eaf, analysis_index, n_analyses))
+    solved = _solve_each(acc)
+    coefficients = (np.concatenate([row for row, _ in solved]) if solved
+                    else np.empty((0, 2), dtype=np.float32))
+    return AnalysisFits(coefficients, np.array([ok for _, ok in solved], dtype=bool),
+                        acc.without_eaf.copy())
 
 
 def _aligned(counts: np.ndarray, n_analyses: int) -> np.ndarray:

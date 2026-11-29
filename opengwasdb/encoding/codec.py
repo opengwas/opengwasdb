@@ -979,6 +979,33 @@ def coded_cells_differ(
     return out
 
 
+def decoded_se_allowance(decoded: np.ndarray, half_step: Any) -> np.ndarray:
+    """A decoded SE's allowance against the exact SE it was coded from, in log: the
+    residual plane's half step (`half_step`, 0 for an exact plane; per cell where an
+    array), the most the coder's rounding to a code moves it, plus the decoded `float32`'s
+    own spacing relative to it, the most the reader's rounding of `exp` moves it (ADR 0109
+    §5, ruling 10)."""
+    d = np.abs(np.asarray(decoded, dtype=np.float32))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        spacing = np.log1p(np.spacing(d).astype(np.float64) / d.astype(np.float64))
+    out: np.ndarray = np.asarray(half_step, dtype=np.float64) + np.where(
+        np.isfinite(spacing), spacing, 0.0)
+    return out
+
+
+def decoded_se_differs(exact: np.ndarray, decoded: np.ndarray, half_step: Any) -> np.ndarray:
+    """Each decoded SE that does not hold `exact`, the value it was coded from: absent
+    where the other is present, or, both present and unequal, further apart in log than
+    `decoded_se_allowance` (ADR 0109 §5, ruling 10)."""
+    e = np.asarray(exact, dtype=np.float64)
+    d = np.asarray(decoded, dtype=np.float32).astype(np.float64)
+    absent = np.isnan(e) | np.isnan(d)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        apart = ~(np.abs(np.log(d) - np.log(e)) <= decoded_se_allowance(d, half_step))
+    out: np.ndarray = np.where(absent, np.isnan(e) != np.isnan(d), (e != d) & apart)
+    return out
+
+
 def exception_values(index: np.ndarray, value: np.ndarray, keys: np.ndarray) -> np.ndarray:
     """The exact value an exception table holds at each of `keys`, NaN where none."""
     index = np.asarray(index, dtype=np.int64)
