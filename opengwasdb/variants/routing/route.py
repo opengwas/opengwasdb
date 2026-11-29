@@ -304,7 +304,7 @@ class VariantRouting:
         out = {cpra: cpra for cpra in own}
         effect_is_alt = self._effect_is_alt or {}
         for cpra, site in lifted.items():
-            out.setdefault(cpra, _source_locus(site, effect_is_alt=effect_is_alt[site]))
+            out.setdefault(cpra, source_locus(site, effect_is_alt=effect_is_alt[site]))
         return out
 
     def table(
@@ -370,7 +370,7 @@ def _observed_by_lift(
     return own, {cpra: site for cpra, (_rank, site) in first.items()}
 
 
-def _source_locus(site: SourceKey, *, effect_is_alt: bool) -> str:
+def source_locus(site: SourceKey, *, effect_is_alt: bool) -> str:
     """A lifted site's `source_cpra`: its locus as its source spelt it, upper-cased, the
     allele whose projection is REF first (spec §4.0)."""
     chrom, pos, other, effect = site
@@ -583,12 +583,12 @@ def _collision_targets(placed: UnionPlacement, cpra: CpraSettlement) -> LiftColl
     )
     out: dict[str, tuple[SourceKey, ...]] = {}
     for alid, group in placed.collisions.items():
-        target = _target_cpra(alid, group, settled.lookup)
+        target = target_cpra(alid, group, settled.lookup)
         out[target] = (*out.get(target, ()), *group)
     return out
 
 
-def _target_cpra(alid: str, group: Sequence[SourceKey], formed: Mapping[SourceKey, str]) -> str:
+def target_cpra(alid: str, group: Sequence[SourceKey], formed: Mapping[SourceKey, str]) -> str:
     """The one CPRA a collision's sites form at its placement ``alid``, or `NO_TARGET_CPRA`;
     two would be one placement forming two, which is refused."""
     cpras = {formed[site] for site in group if site in formed}

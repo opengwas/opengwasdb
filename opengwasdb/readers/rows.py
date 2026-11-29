@@ -35,6 +35,8 @@ from opengwasdb.readers.interface import (
     ReaderAssociation,
     SiteMetrics,
     SourceVariant,
+    row_declarations,
+    undeclared_rows,
 )
 from opengwasdb.readers.orientation import a1_frequencies, is_palindromic, swap, swap_one
 from opengwasdb.store_reader.alid import parse_canonical_alid
@@ -409,6 +411,9 @@ class ReaderBatch:
       reads these (#379).
     - ``key_prefix``: how a dropped row is named in Admission's log: by ALID when
       empty, else ``key_prefix`` and its ``source_row`` (``esi:12``).
+    - ``declared``: each row's own declaration, for a format whose rows say it one by
+      one (`SourceRow.declared`, a harmonised GWAS-SSF file's `hm_code`, #517); None
+      where its reader says it of every row (`interface.reader_declaration`).
     """
 
     alid: np.ndarray
@@ -423,6 +428,7 @@ class ReaderBatch:
     ref: np.ndarray
     alt: np.ndarray
     key_prefix: str = ""
+    declared: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         if not len(self.ref) == len(self.alt) == len(self.alid):
@@ -446,7 +452,23 @@ class ReaderBatch:
             rsid=self.rsid[keep],
             ref=self.ref[keep],
             alt=self.alt[keep],
+            declared=None if self.declared is None else self.declared[keep],
         )
+
+    def declarations(self, every_row: bool | None, label: str) -> np.ndarray:
+        """Each row's declaration as a bool: its own (``declared``), else its reader's of
+        every row (``every_row``). A row neither says is refused (`UndeclaredRows`),
+        naming ``label``'s reader: it is never read as False (#517)."""
+        if self.declared is None:
+            if every_row is None:
+                if len(self):
+                    raise undeclared_rows(label, str(self.alid[0]))
+                return np.zeros(0, dtype=bool)
+            return np.full(len(self), every_row, dtype=bool)
+        said = [isinstance(value, bool | np.bool_) for value in self.declared.tolist()]
+        if not all(said):
+            raise undeclared_rows(label, str(self.alid[said.index(False)]))
+        return self.declared.astype(bool)
 
     def keys_at(self, positions: np.ndarray) -> list[str]:
         """The source keys Association Admission logs a dropped row by."""
@@ -507,4 +529,5 @@ def _batch_of_rows(rows: list[SourceRow], start: int) -> ReaderBatch:
         rsid=_row_array(rows, lambda row: row.rsid, object),
         ref=_row_array(rows, lambda row: row.ref, object),
         alt=_row_array(rows, lambda row: row.alt, object),
+        declared=row_declarations([row.declared for row in rows]),
     )

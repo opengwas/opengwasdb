@@ -425,7 +425,7 @@ def batched(
     association's imputation score uncollected and the batch carries every
     row's as undeclared, which saves Pass 2 about a fifth of its per-row time
     when the Analysis declared no score. Each row's own declaration
-    (`ReaderAssociation.declared`) rides on its batch (`_said`).
+    (`ReaderAssociation.declared`) rides on its batch (`row_declarations`).
     """
     chroms: list[str] = []
     poss: list[int] = []
@@ -451,15 +451,15 @@ def batched(
             statuses.append(assoc.imputation_score.status)
         if len(zs) >= rows:
             batch = _listed(chroms, poss, refs, alts, (zs, ses, eafs), values, statuses)
-            yield replace(batch, declared=_said(said))
+            yield replace(batch, declared=row_declarations(said))
             chroms, poss, refs, alts, zs, ses, eafs = [], [], [], [], [], [], []
             values, statuses, said = [], [], []
     if zs:
         batch = _listed(chroms, poss, refs, alts, (zs, ses, eafs), values, statuses)
-        yield replace(batch, declared=_said(said))
+        yield replace(batch, declared=row_declarations(said))
 
 
-def _said(said: list[bool | None]) -> np.ndarray | None:
+def row_declarations(said: Sequence[bool | None]) -> np.ndarray | None:
     """A batch's declarations from its rows' own: None where no row says one (its reader
     says it of every row, or nothing), else one entry a row, a row that says nothing kept
     as None for `said_declarations` to refuse, never read as False (#517)."""

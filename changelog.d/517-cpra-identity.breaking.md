@@ -121,3 +121,16 @@
   2. `build-dense-vcf --byte-genome` checks its `--variant-reference`'s version before
   reading a source. Routing by a version-2 reference is not built yet: a 0.4.0 build
   given one is refused by the routing (`FromReference` under a CPRA settlement).
+- **`build-ragged-ssf --byte-genome PATH` writes format 0.4.0 (issue #517, spec §4.0,
+  §5).** The genome is verified before a source is read. Each Analysis's admitted rows
+  (after the lift, which now places an hg19 indel by its span against the genome) are
+  settled through the core's owner, each distinct row once across the build
+  (`variants.routing.cpra.HeldSettlement`, over `settle_rows`), each under its own
+  row's declaration (`ReaderBatch.declared`, a harmonised file's `hm_code`, else its
+  reader's): a row that forms no CPRA is dropped under its `admission/17` reason, the
+  rest are keyed by CPRA and signed for ALT, a lifted row's reverse-strand re-orientation
+  counted once (`layouts.ragged.cpra_rows`), before duplicates are resolved. A GRCh38
+  row's `source_cpra` is its own CPRA, a lifted one's its source locus, REF's allele
+  first, the first in `(rank, site)` order; `lift_collisions.tsv` names `target_cpra`.
+  The EAF check is ALT-oriented (`eaf_orientation.load_check_reference`). Without the
+  option it writes 0.3.0 (the temporary switch).

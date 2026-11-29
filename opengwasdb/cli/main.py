@@ -1866,6 +1866,7 @@ def build_ragged_ssf_command(
     liftover_failure_threshold: _LIFTOVER_FAILURE_THRESHOLD_OPTION = 0.01,
     regions: Annotated[Path | None, typer.Option(help=_BUILD_RAGGED_REGIONS_HELP)] = None,
     n_workers: int = typer.Option(1, help=_BUILD_SSF_WORKERS_HELP),
+    byte_genome: Path | None = _BYTE_GENOME_OPTION,
 ) -> None:
     """Build a Ragged Observed-Only store from filtered GWAS-SSF files.
 
@@ -1901,7 +1902,7 @@ def build_ragged_ssf_command(
         eaf_reference_ancestry=eaf_reference_ancestry, allow_unverified_eaf=allow_unverified_eaf,
         admission_record=admission_record, chain_file=chain_file,
         liftover_failure_threshold=liftover_failure_threshold, regions=regions,
-        n_workers=n_workers,
+        n_workers=n_workers, byte_genome=byte_genome,
     )
     _echo_ragged_summary(result)
 

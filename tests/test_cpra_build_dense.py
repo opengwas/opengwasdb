@@ -101,7 +101,8 @@ def test_build_dense_reads_back_as_cpras_signed_for_alt(dense: Path) -> None:
 def test_build_dense_counts_each_site_that_forms_no_cpra(dense: Path) -> None:
     # The two spellings of 1:100009 meet at one CPRA and collapse to one row.
     assert dropped(dense) == {
-        "a": {"allele_not_reference": 1, "duplicate_collapsed": 1}, "b": {"indel_reference_undeclared": 1},
+        "a": {"allele_not_reference": 1, "duplicate_collapsed": 1},
+        "b": {"indel_reference_undeclared": 1},
     }
     assert manifest_drops(dense) == {
         "allele_not_reference": 1, "duplicate_collapsed": 1, "indel_reference_undeclared": 1,

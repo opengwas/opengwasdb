@@ -373,6 +373,9 @@ class SettledRows:
     cpra: list[str | None]
     flip: np.ndarray
     reason: list[CpraDrop | None]
+    #: Whether each formed row's effect allele is ALT (None where it forms no CPRA): which
+    #: of a lifted row's alleles its `source_cpra` names first (spec §4.0).
+    effect_is_alt: list[bool | None]
 
     def key(self, row: int) -> str:
         """Row ``row``'s routing key, as its drop is logged by (`routing_key`)."""
@@ -406,13 +409,16 @@ def settle_rows(
     verdicts = [
         _row_verdict(settled, site, said) for site, said in zip(sites, declared, strict=True)
     ]
+    cpras = [cpra for cpra, _ in verdicts]
     flip = np.fromiter(
         (cpra is not None and site in settled.reoriented
-         for site, (cpra, _) in zip(sites, verdicts, strict=True)),
+         for site, cpra in zip(sites, cpras, strict=True)),
         dtype=bool, count=len(sites),
     )
     return SettledRows(
-        sites, [cpra for cpra, _ in verdicts], flip, [reason for _, reason in verdicts]
+        sites, cpras, flip, [reason for _, reason in verdicts],
+        [None if cpra is None else settled.effect_is_alt[site]
+         for site, cpra in zip(sites, cpras, strict=True)],
     )
 
 
@@ -439,3 +445,71 @@ def _row_verdict(
     if site in settled.lookup and (site, declared) not in settled.blocked:
         return settled.lookup[site], None
     return None, settled.drops_by_declaration[(routing_key(site), declared)]
+
+
+#: One held row's settlement key: its site, the ALID it reaches, its declaration, and
+#: whether a lift placed it and swapped its A1 (`settle_placement`'s inputs for one row).
+_HeldKey = tuple[SourceKey, str, bool, bool, bool]
+
+
+class HeldSettlement:
+    """`settle_rows` for a build that settles its held rows a part at a time (a Ragged
+    build reads one Analysis at a time): each distinct row key (`_HeldKey`) is settled
+    once, however many parts hold it, so a site is settled once per declaration on the
+    build's admitted rows (spec §4.0, "Once per site"), and a row takes its own
+    declaration's verdict only."""
+
+    def __init__(self, genome: CpraGenome) -> None:
+        self.genome = genome
+        self._known: dict[_HeldKey, tuple[str | None, bool, CpraDrop | None, bool | None]] = {}
+
+    def rows(
+        self,
+        sites: Sequence[SourceKey],
+        alids: Sequence[str],
+        declared: Sequence[bool],
+        *,
+        lifted: Collection[SourceKey] = (),
+        reoriented: Collection[SourceKey] = (),
+    ) -> SettledRows:
+        """``sites``' rows settled (`settle_rows`'s arguments), each row key once."""
+        keys = _held_keys(sites, alids, declared, frozenset(lifted), frozenset(reoriented))
+        self._settle([key for key in dict.fromkeys(keys) if key not in self._known])
+        known = [self._known[key] for key in keys]
+        return SettledRows(
+            sites, [k[0] for k in known], np.array([k[1] for k in known], dtype=bool),
+            [k[2] for k in known], [k[3] for k in known],
+        )
+
+    def _settle(self, keys: Sequence[_HeldKey]) -> None:
+        if not keys:
+            return
+        sites, alids, declared, lifted, reoriented = zip(*keys, strict=True)
+        settled = settle_rows(
+            sites, alids, declared, self.genome,
+            lifted=_where(sites, lifted), reoriented=_where(sites, reoriented),
+        )
+        verdicts = zip(
+            settled.cpra, settled.flip.tolist(), settled.reason, settled.effect_is_alt,
+            strict=True,
+        )
+        self._known.update(zip(keys, verdicts, strict=True))
+
+
+def _held_keys(
+    sites: Sequence[SourceKey],
+    alids: Sequence[str],
+    declared: Sequence[bool],
+    lifted: frozenset[SourceKey],
+    reoriented: frozenset[SourceKey],
+) -> list[_HeldKey]:
+    """Each row's `_HeldKey`."""
+    return [
+        (site, alid, bool(said), site in lifted, site in reoriented)
+        for site, alid, said in zip(sites, alids, declared, strict=True)
+    ]
+
+
+def _where(sites: Sequence[SourceKey], flags: Sequence[bool]) -> set[SourceKey]:
+    """The sites whose flag is set."""
+    return {site for site, flag in zip(sites, flags, strict=True) if flag}
