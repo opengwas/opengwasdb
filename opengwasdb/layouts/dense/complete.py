@@ -1377,9 +1377,20 @@ def _seed_band(plan: _BandPlan, r0: int, r1: int) -> CellValues:
     for s0, s1 in plan.steps(len(valid)):
         _seed_paired_bands(z, se, eaf, plan.source, valid[s0:s1], rows[s0:s1])
         if plan.exact is not None and s1 > s0:
-            se[valid[s0:s1], :] = plan.exact.get_orthogonal_selection(
-                (rows[s0:s1], slice(None)))
+            se[valid[s0:s1], :] = _exact_rows(plan.exact, rows[s0:s1], se[valid[s0:s1], :])
     return CellValues(z, se, eaf, imputed=np.zeros(shape, dtype=np.uint8))
+
+
+def _exact_rows(exact: Any, rows: np.ndarray, decoded: np.ndarray) -> np.ndarray:
+    """Source rows `rows` of `se_exact`, refused where they disagree with the decoded
+    `se` on which cells hold an SE: seeded in its place, an exact NaN would replace a
+    held SE with nothing (ADR 0109 §3, #522)."""
+    held = np.asarray(exact.get_orthogonal_selection((rows, slice(None))), dtype=np.float32)
+    if not np.array_equal(np.isnan(held), np.isnan(decoded)):
+        raise ValueError(
+            f"complete-dense: the source's {SE_EXACT} does not hold an SE exactly where se "
+            f"does, in source rows {int(rows[0]):,} to {int(rows[-1]):,}")
+    return held
 
 
 def _seed_paired_bands(

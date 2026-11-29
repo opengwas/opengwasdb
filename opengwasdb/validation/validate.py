@@ -51,6 +51,7 @@ from opengwasdb.validation.rules import layout as layout_rules
 from opengwasdb.validation.rules import release as release_rules
 from opengwasdb.validation.rules import rho as rho_rules
 from opengwasdb.validation.rules import sample_size as sample_size_rules
+from opengwasdb.validation.rules import se_exact as se_exact_rules
 from opengwasdb.validation.rules import sequence as sequence_rules
 from opengwasdb.validation.rules import side_tables as side_table_rules
 from opengwasdb.validation.rules import subsets as subset_rules
@@ -218,6 +219,7 @@ _BEFORE_FIDELITY: tuple[Rule, ...] = (
     *association_rules.EAF_RULES,
     *z_plausibility_rules.RULES,
     *side_table_rules.RULES,
+    *se_exact_rules.RULES,
     *sample_size_rules.RULES,
     *top_hit_rules.STRUCTURE_RULES,
     *top_hit_rules.VALUE_RULES,

@@ -565,3 +565,89 @@ def test_an_increment_without_exact_se_is_refused_for_a_residual_release(
     shutil.rmtree(copy / "data.zarr" / "ragged" / "se_exact")
     with pytest.raises(SpliceError, match="se_exact: SOURCE's se is int8_residual"):
         plan_splice(seed, add=copy, drop=["a"])
+
+
+def _validation_errors(release: Path) -> list[str]:
+    import sys
+
+    from opengwasdb.store.convert import validation_verdict
+
+    errors: list[str] = validation_verdict(release, ld_stores=EUR, n_workers=1,
+                                           stream=sys.stderr)["errors"]
+    return errors
+
+
+def _with_exact(release: Path, directory: Path, edit: Any) -> Path:
+    """A copy of `release` with `edit(dense_group, ragged_group)` applied to its arrays."""
+    import shutil
+
+    import zarr
+
+    copy = Path(shutil.copytree(release, directory / release.name))
+    edit(zarr.open_group(str(copy / "dense" / "data.zarr"), mode="r+"),
+         zarr.open_group(str(copy / "data.zarr" / "ragged"), mode="r+"))
+    return copy
+
+
+def test_exact_se_is_refused_outside_an_increment(seed: Path, tmp_path: Path) -> None:
+    """`se_exact` beside a release that records no `increment_of`: only an Increment
+    carries one (spec §2c), so `validate` refuses it."""
+    from opengwasdb.store.arrays import SE_EXACT, create_array
+    from opengwasdb.store_reader.layout import ArrayRole
+
+    def planted(dense: Any, _ragged: Any) -> None:
+        create_array(dense, SE_EXACT, ArrayRole.DENSE_STATISTIC_PLANE,
+                     data=np.full(dense["z"].shape, np.nan, np.float32), dtype="float32")
+
+    errors = _validation_errors(_with_exact(seed, tmp_path, planted))
+    assert any("se_exact" in e and "increment_of" in e for e in errors), errors
+
+
+@pytest.mark.parametrize(("component", "change", "words"), [
+    ("dense", "value", "is not the float16 of se_exact"),
+    ("ragged", "value", "is not the float16 of se_exact"),
+    ("dense", "missing", "se_exact and se do not hold an SE at the same cells"),
+    ("ragged", "missing", "se_exact and se do not hold an SE at the same cells"),
+])
+def test_exact_se_that_the_se_plane_does_not_round_from_is_refused(
+    increment: Path, tmp_path: Path, component: str, change: str, words: str
+) -> None:
+    """`se` is `float16(se_exact)` bit for bit, at exactly the cells both hold an SE:
+    one exact SE moved past its `float16`, or emptied where `se` holds one, is refused."""
+    def moved(dense: Any, ragged: Any) -> None:
+        group = dense if component == "dense" else ragged
+        values = np.asarray(group["se_exact"][:])
+        flat = values.reshape(-1)
+        at = int(np.flatnonzero(np.isfinite(flat))[0])
+        flat[at] = np.nan if change == "missing" else flat[at] * 1.01
+        group["se_exact"][...] = values
+
+    errors = _validation_errors(_with_exact(increment, tmp_path, moved))
+    assert any(words in e for e in errors), errors
+
+
+def test_dense_completion_refuses_exact_se_missing_where_se_is_held(
+    seed: Path, increment: Path, tmp_path: Path
+) -> None:
+    """The completion seeds observed cells from the source's `se_exact`: one emptied
+    where `se` holds an SE would replace a held SE with nothing, so it is refused, as
+    the Overflow's is."""
+    from splice_increments import source_panel
+
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.completion.options import CompletionOptions
+    from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+
+    observed = increment.parent / "observed" / "observed.opengwasdb"
+
+    def emptied(dense: Any, _ragged: Any) -> None:
+        values = np.asarray(dense["se_exact"][:])
+        row, col = (int(x) for x in np.argwhere(np.isfinite(values))[0])
+        values[row, col] = np.nan
+        dense["se_exact"][...] = values
+
+    source = _with_exact(observed, tmp_path, emptied)
+    with pytest.raises(Exception, match="se_exact does not hold an SE exactly where se does"):
+        complete_hybrid_store(source, tmp_path / "completed.opengwasdb",
+                              PanelSource(source_panel(seed), ancestry="EUR"),
+                              CompletionOptions(min_cor=0.0, release_id="increment"))

@@ -340,6 +340,9 @@ holds until its plan is chosen and carried by its completion, a kept fill at its
 (ADR 0109 §3, §5). A splice codes each added SE from it, and refuses an Increment of such a
 release that carries none; a splice writes none into the release it publishes, and no
 other release holds it. A reader ignores it: `se` is the plane the plan declares.
+Validation holds it to all of this (`se_exact.increment_only`, `se_exact.rounds_to_se`,
+`se_exact.missingness`, §20.0), and a completion refuses a source whose `se_exact` and
+`se` disagree on which cells hold an SE, before it seeds a cell from it.
 
 ## 3. Identity and terminology
 
@@ -3517,6 +3520,9 @@ change to this table, which the test suite holds to the registry, in its order.
 | `side_tables.eaf_exceptions` | grid, sequence | fold | the `eaf` exception table describes exactly the exception cells, and a plane that cannot be decoded is reported |
 | `side_tables.se_exceptions` | grid, sequence | fold | the `se` exception table describes exactly the exception cells |
 | `side_tables.se_exceptions_rounded` | grid, sequence | check | no more than 1% of the `se` exception table is a value a `float16` plane stores, which is what a plane rounded before its plan was chosen holds; an error from `format_version` 0.2.2 and a warning before it, 0.9.0's 0.2.1 included |
+| `se_exact.increment_only` | grid, sequence | check | `se_exact` appears only in an Increment, a release recording `provenance.increment_of` (§2c) |
+| `se_exact.rounds_to_se` | grid, sequence | check | where `se_exact` appears, `se` is a `float16` plane and each of its cells is `float16(se_exact)`, bit for bit (§2c) |
+| `se_exact.missingness` | grid, sequence | check | where `se_exact` appears, it and `se` hold an SE at exactly the same cells (§2c) |
 | `sample_size.codes` | sequence | fold | every `n` code is a sample size or the missing code, and some cell holds a size |
 | `sample_size.scope` | sequence | fold | an Analysis holding per-association N declares `variant_level` scope |
 | `top_hits.arrays` | grid, sequence | check | every tier carries the arrays a tier of its format is made of (`abs_z` and `p_value` too before 0.3.0), and from 0.3.0 neither of those two |
