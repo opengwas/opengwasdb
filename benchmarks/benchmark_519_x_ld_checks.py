@@ -26,13 +26,12 @@ from typing import Any
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import _artifact  # noqa: E402
-from ogquery.ld.query.ldstore import LDStore  # noqa: E402
-from ogquery.ld.query.ldstore import open as open_ld  # noqa: E402
+from ogquery.ld.query.ldstore import LDStore
+from ogquery.ld.query.ldstore import open as open_ld
 
-from opengwasdb.clumps import Tiers, ancestries, tier_components  # noqa: E402
-from opengwasdb.store import open_store  # noqa: E402
+from benchmarks import _artifact
+from opengwasdb.clumps import Tiers, ancestries, tier_components
+from opengwasdb.store import open_store
 
 NEW = "/data/opengwasdb/ld-stores/panukb-EUR-X-k15/panukb-EUR-X-k15.store"
 SOURCE = "/data/opengwasdb/ld-stores/panukb-EUR-k15/panukb-EUR-k15.store"
