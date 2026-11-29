@@ -35,7 +35,7 @@ reason Pass 2 counts its rows under, as a lift's drops do (`LiftedAway`).
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from ogquery.cpra import DECLARED_REF_CODES
@@ -193,22 +193,24 @@ class _Verdicts:
         out = SettledSites({}, frozenset(), {}, {}, {})
         for key, verdicts in self.by_site.items():
             formed = _one_entry(key, verdicts)
-            if formed is not None:
+            if formed is None:
+                _record_drops(out, routing_key(key), verdicts)
+            else:
                 out.lookup[key], out.effect_is_alt[key] = formed
-                continue
-            at = routing_key(key)
-            drops = {declared: reason for declared, reason in verdicts.items()
-                     if isinstance(reason, CpraDrop)}
-            for declared, reason in drops.items():
-                out.drops_by_declaration[(at, declared)] = reason
-            out.unformed[at] = drops[True] if True in drops else drops[False]
         flips = frozenset(
             key for key, is_alt in out.effect_is_alt.items()
             if routed_swap(self.reader_flipped[key], is_alt)
         )
-        return SettledSites(
-            out.lookup, flips, out.effect_is_alt, out.unformed, out.drops_by_declaration
-        )
+        return replace(out, reoriented=flips)
+
+
+def _record_drops(out: SettledSites, at: str, verdicts: Mapping[bool, _Verdict]) -> None:
+    """A site every sighting drops: each sighting's reason by declaration, and the one
+    Pass 2 counts the key's rows under, the declared sighting's where there is one."""
+    drops = {d: reason for d, reason in verdicts.items() if isinstance(reason, CpraDrop)}
+    for declared, reason in drops.items():
+        out.drops_by_declaration[(at, declared)] = reason
+    out.unformed[at] = drops[True] if True in drops else drops[False]
 
 
 def _one_entry(key: SourceKey, verdicts: Mapping[bool, _Verdict]) -> tuple[str, bool] | None:
@@ -218,19 +220,23 @@ def _one_entry(key: SourceKey, verdicts: Mapping[bool, _Verdict]) -> tuple[str, 
     admitted = {verdict for verdict in verdicts.values() if not isinstance(verdict, CpraDrop)}
     if not admitted:
         return None
-    if len(admitted) > 1 or any(isinstance(verdict, CpraDrop) for verdict in verdicts.values()):
-        shown = "; ".join(
-            f"{'declared' if declared else 'undeclared'}: {_shown(verdict)}"
-            for declared, verdict in sorted(verdicts.items(), reverse=True)
-        )
-        raise DeclarationsDisagree(
-            f"{raw_site_key(key)} is declared by some sources and not by others, and is "
-            f"admitted under one but not the other, or admitted two ways ({shown}); a Pass "
-            "2 row does not say which way its source declared, so one routing entry cannot "
-            "carry both (spec §4.0: the declaration is part of a site)"
-        )
+    if len(admitted) > 1 or len(admitted) < len(set(verdicts.values())):
+        raise _disagreement(key, verdicts)
     (entry,) = admitted
     return entry
+
+
+def _disagreement(key: SourceKey, verdicts: Mapping[bool, _Verdict]) -> DeclarationsDisagree:
+    shown = "; ".join(
+        f"{'declared' if declared else 'undeclared'}: {_shown(verdict)}"
+        for declared, verdict in sorted(verdicts.items(), reverse=True)
+    )
+    return DeclarationsDisagree(
+        f"{raw_site_key(key)} is declared by some sources and not by others, and is "
+        f"admitted under one but not the other, or admitted two ways ({shown}); a Pass 2 "
+        "row does not say which way its source declared, so one routing entry cannot "
+        "carry both (spec §4.0: the declaration is part of a site)"
+    )
 
 
 def _shown(verdict: _Verdict) -> str:

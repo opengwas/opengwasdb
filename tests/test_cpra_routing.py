@@ -426,12 +426,15 @@ def test_an_snv_the_chain_places_nowhere_keeps_lift_unmapped(
         )
 
 
-def _declared_both_ways(order: str) -> tuple[list[SourceSpec], SiteDeclarations]:
-    """One SNV tuple in two sources: one declares its `ref` A the reference, where
-    GRCh38's 1:9 is G (`ref_mismatch`); the other declares nothing, which would form
-    1:9:G:A. ``order`` says which source is read, and noted, first."""
-    declared_rows = [_association("1", 9, "A", "G", 2.0, 0.3)]
-    undeclared_rows = [_association("1", 9, "A", "G", 1.0, 0.4)]
+def _declared_both_ways(
+    order: str, pos: int = 9, other: str = "A", effect: str = "G"
+) -> tuple[list[SourceSpec], SiteDeclarations]:
+    """One SNV tuple in two sources: one declares its `ref` (``other``) the reference,
+    the other declares nothing. By default A/G at 1:9, where GRCh38 is G: declared, it is
+    `ref_mismatch`; undeclared, it would form 1:9:G:A. ``order`` says which source is
+    read, and noted, first."""
+    declared_rows = [_association("1", pos, other, effect, 2.0, 0.3)]
+    undeclared_rows = [_association("1", pos, other, effect, 1.0, 0.4)]
     pair = [
         (_source("declares", "hg38", declared_rows), declared_rows, True),
         (_source("silent", "hg38", undeclared_rows), undeclared_rows, False),
@@ -468,20 +471,10 @@ def test_sightings_that_both_drop_are_no_disagreement(genome: ByteGenome, order:
     declaration's reason for the tuple, so slice 6 can count each source's rows under
     its own. Until Pass 2 can tell a row's declaration, the key's rows are counted under
     the declared sighting's reason, whichever source came first."""
-    declared_rows = [_association("1", 3, "A", "C", 2.0, 0.3)]
-    undeclared_rows = [_association("1", 3, "A", "C", 1.0, 0.4)]
-    pair = [
-        (_source("declares", "hg38", declared_rows), declared_rows, True),
-        (_source("silent", "hg38", undeclared_rows), undeclared_rows, False),
-    ]
-    if order == "undeclared first":
-        pair.reverse()
-    declarations = SiteDeclarations()
-    for _spec, rows, declared in pair:
-        _declared(rows, declared=declared, into=declarations)
+    sources, declarations = _declared_both_ways(order, pos=3, other="A", effect="C")
     assert declarations(("1", 3, "A", "C")) == (True, False)
     routing = route_variants(
-        [spec for spec, _rows, _declared_ in pair], LiftedUnion(),
+        sources, LiftedUnion(),
         readers=lambda spec: _SOURCES[spec.path], cpra=CpraSettlement(genome, declarations),
     )
     assert routing.cpras == []
