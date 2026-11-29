@@ -31,14 +31,45 @@
   `admission/17` reason (`variants.cpra.CpraDrop`, mapped from every `to_cpra` status),
   as a lift's drops are. A builder notes how each source declares each site
   (`SiteDeclarations`), and a site the declarations name none for is refused
-  (`UndeclaredSighting`). A tuple one source declares and another does not, admitted
-  under one and dropped under the other (or admitted two ways), is refused
-  (`DeclarationsDisagree`) until Pass 2's rows carry their declaration; one both drop
-  is routed nowhere, its rows counted under the declared sighting's reason, and each
-  sighting's reason is kept by declaration (`VariantRouting.drops_by_declaration`). A CPRA routing names its keys `cpras`, `reached_cpras` and `observed_cpras`, and
+  (`UndeclaredSighting`). A tuple one source declares and another does not is routed
+  per declaration: each source's rows are admitted or dropped under their own
+  sighting's verdict, and counted per source. Where one declaration admits and the
+  other drops, the entry routes the first and holds the second's rows off it
+  (`RouteTable`'s blocked places), each counted under its own reason
+  (`VariantRouting.drops_by_declaration`, read by `Gate.unplaced_unmatched`); where
+  both drop, each declaration's rows are counted under their own reason.
+  `DeclarationsDisagree` is retired; two admissions that differ, which no input
+  produces, are refused (`AdmittedTwoWays`). A Pass 2 row's declaration is its batch's
+  (`AssociationBatch.declared`) or its reader's of every row
+  (`readers.interface.reader_declaration`: GWAS-VCF and FinnGen declare, BESD, an
+  association TSV and an unharmonised GWAS-SSF file do not, a Column Map by its
+  convention); Pass 1 notes each site's from `SourceVariant.declared` (a tabular row's
+  own, a harmonised GWAS-SSF row by its `hm_code`) or its reader's, through the
+  union's shards. A CPRA routing names its keys `cpras`, `reached_cpras` and `observed_cpras`, and
   refuses `alids`, `reached_alids` and `observed_alids`; a 0.3 routing the reverse.
   `canonical_cpra` and `SourceSite` take the declaration and the lift with no default.
-  No builder passes it yet.
+- **`build-dense-vcf --byte-genome PATH` writes format 0.4.0 (issue #517, spec §2,
+  §4.0, §5, §21.5).** The Byte Genome is opened and verified (`ByteGenome.verify`)
+  once, before a source is read (`build.cpra_build.open_cpra_build`); the build routes
+  to CPRAs, signs every statistic and EAF for ALT, and writes the Variant Table with
+  `ref`, `alt`, `cpra` and `source_cpra` columns, the `variant_cpra_*` and
+  `variant_source_cpra_*` sidecars and the position sidecar
+  (`variants.axis.write_variant_axis(series=CPRA_AXIS)`, the one axis writer), and no
+  rsid index (#524 adds dbSNP's); `lift_collisions.tsv` names its targets `target_cpra`.
+  Its manifest is stamped 0.4.0 and declares `cpra_normal_form`,
+  `provenance.reference_sequence` and `provenance.admission` (every `admission/17`
+  reason, summed over the Analyses), with spec §2's JSON types. A GRCh38 row's
+  `source_cpra` is its own CPRA, a lifted row's the source's locus with the allele
+  whose projection is REF first; one several placements reached, the first in
+  `(rank, site)` order. The EAF orientation check is ALT-oriented: the release's
+  frequencies are correlated as they are, with each other and with the Reference EAF's
+  frequency of each CPRA's ALT (spec §9.1). Every row is admitted or dropped under its
+  own reader's declaration; a reader that gives none is refused, by name, so a
+  harmonised GWAS-SSF source is refused on 0.4.0 until its rows carry `hm_code`
+  declarations in Pass 2. **Temporary (epic #525):** without `--byte-genome` the build
+  writes 0.3.0 as before, byte for byte; this is a recorded deviation from spec §21.3
+  and §2, and the epic's last engine slice retires 0.3.0 writing and makes the option
+  required. The Hybrid, Ragged and association-TSV builders do not take it yet.
 - **A CPRA build lifts an indel by its span (issue #517, ADR 0108 §3).**
   `span_lift.project_indel_span` places an indel's REF span in one chain block, both
   ends, reverse-complements it on a reverse-strand block and re-anchors it on the base

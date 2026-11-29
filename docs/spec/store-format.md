@@ -4565,8 +4565,6 @@ the manifest's rows in order.
 
 ## 21. Compatibility
 
-0.4.0 is built under epic #525 and written by no released package yet.
-
 `format_version` describes compatibility of the store representation. It does not describe biological data release version or source publication version. The **package version and `format_version` are independent**: a package release may change neither, one, or both. Which package reads and writes which format is recorded in the package's `CHANGELOG.md` compatibility table.
 
 `format_version` is semantic versioning — `MAJOR.MINOR.PATCH`, three non-negative integers. A release whose `format_version` is not of that shape MUST be rejected (ADR 0041). That includes every pre-reset version (`0.1`, `1.0`, `2.0`, `3.0`), which a reader MUST refuse with an instruction to rebuild rather than any attempt to decode.

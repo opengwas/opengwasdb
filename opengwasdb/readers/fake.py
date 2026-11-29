@@ -35,7 +35,8 @@ class FakeReader:
     (e.g. invalid SE). `metric_chunks` is what `stream_metric_chunks` yields.
 
     The associations are already on A1, as a reader yields them, so their one
-    batch carries them as they are.
+    batch carries them as they are. ``reference_declared`` is the declaration it gives of
+    every row (`reader_declaration`); None, by default, gives none.
     """
 
     def __init__(
@@ -44,7 +45,10 @@ class FakeReader:
         sites: dict[str, SiteMetrics] | None = None,
         variants: Iterable[SourceVariant] | None = None,
         metric_chunks: Iterable[MetricsChunk] = (),
+        *,
+        reference_declared: bool | None = None,
     ) -> None:
+        self.reference_declared = reference_declared
         self._associations = list(associations)
         self._sites = dict(sites) if sites is not None else {}
         self._variants = (

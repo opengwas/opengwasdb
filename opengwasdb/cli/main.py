@@ -244,6 +244,17 @@ _ON_RSID_CONFLICT_OPTION = Annotated[
 #: Required, with no default (#357): a default beside OUTPUT_PATH would follow a
 #: staging name such as `store.opengwasdb.partial`, and a release workflow that
 #: renames the Store into place would leave the record behind under that name.
+#: Every build's Byte Genome (spec §2, #517): given, the build writes format 0.4.0, its
+#: keys CPRAs formed against it and its statistics signed for ALT; without it, 0.3.0.
+_BYTE_GENOME_OPTION: Any = typer.Option(
+    None,
+    "--byte-genome",
+    help=(
+        "The GRCh38 Byte Genome (ogquery format, e.g. GRCh38.primary.bytes) to form CPRAs "
+        "against: the build writes format 0.4.0, keyed by CPRA and signed for ALT, and "
+        "verifies the genome before reading a source. Without it the build writes 0.3.0."
+    ),
+)
 _BUILD_DENSE_MANIFEST_OPTION: Any = typer.Option(
     ..., help="Build manifest: one row per Analysis, naming its association TSV"
 )
@@ -1057,6 +1068,7 @@ def build_dense_vcf_command(
     variant_reference: Annotated[Path | None, typer.Option(help=_VARIANT_REFERENCE_HELP)] = None,
     column_map: _COLUMN_MAP_OPTION = None,
     admission_record: Path = _ADMISSION_RECORD_OPTION,
+    byte_genome: Path | None = _BYTE_GENOME_OPTION,
 ) -> None:
     """Build a Dense Observed-Only store from a manifest of GWAS-VCF files.
 
@@ -1081,7 +1093,7 @@ def build_dense_vcf_command(
         allow_unverified_eaf=allow_unverified_eaf,
         source_reader_capability=source_reader_capability, source_assembly=source_assembly,
         variant_reference=variant_reference, column_map=column_map,
-        admission_record=admission_record,
+        admission_record=admission_record, byte_genome=byte_genome,
     )
     _echo_summary({
         "output_path": str(result.output_path),
