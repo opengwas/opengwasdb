@@ -11,18 +11,21 @@
   ```
   opengwasdb build-hybrid NEW.tsv inc-obs --increment-of RELEASE [--source-record FILE] …
   opengwasdb complete-hybrid inc-obs inc --ld-panel … --ancestry …
-  opengwasdb splice-release RELEASE NEW_RELEASE --add inc [--drop ID …] --plan   # then without --plan
+  opengwasdb splice-release RELEASE NEW_RELEASE --add inc [--drop ID …] \
+      [--source-record FILE] --plan        # then without --plan
   ```
 
-  The new release keeps the Store id, its kept Analyses answer exactly as before, and
-  each added Analysis answers as the Increment did, its `eaf` within half the release's
-  step. `--drop X --add I` where I holds X replaces X in one splice. Consequences: an
-  Increment built from other inputs, under other build rules or rsID policy, for another
-  release, or completed against another panel is refused before anything is written,
-  naming what differs; a release built before this version records none of these, and
-  an add into it needs the registry's attestation (`--source-record`). The report lists
-  every name the merge changed and each added Analysis's EAF-orientation verdict and
-  `eaf` exception share.
+  The new release keeps the Store id. Its kept Analyses answer as before, save that §7
+  may withhold a variant's name the two builds disagree on, and that every Analysis is
+  clumped again. Each added Analysis answers as the Increment did, its `eaf` within half
+  the release's step in **logit** space. `--drop X --add I` where I holds X replaces X in
+  one splice. An Increment built from other inputs, under other build rules or rsID
+  policy, for another release, or completed against another panel is refused before
+  anything is written, naming what differs. A release built before this version records
+  none of these: give its facts as the registry's attestation, `--source-record FILE`, to
+  both the Increment's build and the splice, and the new release records them as
+  attested. The report lists every name the merge changed and each added Analysis's
+  EAF-orientation verdict and `eaf` exception share.
 - **Every `build-hybrid` records `provenance.build_inputs`** (spec §2c): the digests of
   the inputs it read, its rsID policy and build rules, each Analysis's assembly, and the
   variants its rsID disputes reached. Nothing a release answers changes.
