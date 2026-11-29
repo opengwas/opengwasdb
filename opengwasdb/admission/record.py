@@ -149,13 +149,19 @@ class AdmissionRecord:
 
         The sources are named once for the build, not once per Analysis: an
         Analysis's own log says which of its rows were dropped, and this file
-        says whose identities collided, so a reader can find the other source."""
+        says whose identities collided, so a reader can find the other source.
+
+        With none, a fresh write leaves no file, removing one an earlier build left,
+        as `write_unassociated_variants` does; one that ``keep_existing`` keeps what
+        the record already names."""
         rows = list(dropped)
         path = self.directory / LIFT_COLLISIONS
         if keep_existing and rows and path.exists():
             held = path.read_text(encoding="utf-8").splitlines()[1:]
             rows = sorted({*rows, *(_row_of(line) for line in held)})
         if not rows:
+            if not keep_existing:
+                path.unlink(missing_ok=True)
             return
         self.directory.mkdir(parents=True, exist_ok=True)
         text = "target_alid\tsource_key\trsid\n" + "".join(

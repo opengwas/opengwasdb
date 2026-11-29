@@ -17,7 +17,6 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import TypeVar
 
 import numpy as np
 
@@ -40,12 +39,13 @@ from opengwasdb.store_reader.variant_axis import (
 )
 from opengwasdb.validation import rule as validation_rule
 from opengwasdb.validation.rule import Check, Fold, Kind, Rule, Scan, Skip, Target
-from opengwasdb.validation.rules.release import REQUIRED, current_builders_wrote, severity_owed
+from opengwasdb.validation.rules.release import (
+    REQUIRED,
+    FoldByFormat,
+    current_builders_wrote,
+)
 from opengwasdb.variants.assembly_gaps import AssemblySequence, grch38
 from opengwasdb.variants.normalise import chromosome_sort_key
-
-#: What a fold of the Variant Table adds up block by block.
-M = TypeVar("M")
 
 #: Rows one block of the stream holds: enough to amortise the per-block work,
 #: few enough that a block's records are a small, bounded allocation.
@@ -632,21 +632,7 @@ def _judge_lifted_off_primary(_target: Target, found: _LiftedOffPrimary) -> Iter
 
 
 @dataclass(frozen=True, kw_only=True)
-class _OwedError(Fold[TableBlock, M]):
-    """A fold whose finding is an error on a release of a format the current builders
-    write and a warning on an earlier one (`severity_owed`), which says what the release
-    is without failing a Store nobody can fix in place (#376, #410, #367)."""
-
-    def judged(self, target: Target, total: M) -> Iterator[validation_rule.Finding]:
-        owed = severity_owed(target, validation_rule.Severity.ERROR)
-        for message in self.judge(target, total):
-            # The severity is given, so a recorded deviation of the rule never lowers
-            # what it finds (#504).
-            yield self.finding(target, message, owed)
-
-
-@dataclass(frozen=True, kw_only=True)
-class _ErrorFromFormat(_OwedError[_LiftedOffPrimary]):
+class _ErrorFromFormat(FoldByFormat[TableBlock, _LiftedOffPrimary]):
     """A fold that fails a release of a format whose builders cannot write what it finds
     (`current_builders_wrote`) and warns on an earlier one (`severity_owed`), which says
     what the release is without failing a Store nobody can fix in place (#376, #367).
@@ -962,6 +948,8 @@ _RULES: tuple[Rule, ...] = (
     ),
     _ErrorFromFormat(
         name="variant_table.lifted_contig",
+        # A row it judges lifted onto such a contig is never lowered (#504).
+        deviation_lowers=False,
         kinds=Kind.RELEASE,
         after=(REQUIRED,),
         scan=VARIANT_TABLE,
@@ -969,8 +957,9 @@ _RULES: tuple[Rule, ...] = (
         measure=_lifted_off_primary,
         judge=_judge_lifted_off_primary,
     ),
-    _OwedError(
+    FoldByFormat(
         name="variant_table.assembly_gap",
+        deviation_lowers=False,
         kinds=Kind.RELEASE,
         after=(REQUIRED,),
         when=_not_another_assembly,

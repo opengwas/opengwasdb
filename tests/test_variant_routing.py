@@ -35,6 +35,7 @@ from opengwasdb.variants.routing import (
     place_sites,
     route_variants,
 )
+from opengwasdb.variants.routing import lift as lift_module
 from opengwasdb.variants.routing import table as route_table
 from opengwasdb.variants.routing.lift import (
     DroppedSource,
@@ -557,6 +558,19 @@ def test_the_guard_refuses_two_loci_on_one_alid():
         require_one_locus_per_alid(
             {("chr1", 1, "A", "G"): "1:9:A:G", ("1", 2, "A", "G"): "1:9:A:G"}, where="test"
         )
+
+
+def test_place_sites_refuses_a_lifted_group_that_still_collides(tmp_path, monkeypatch):
+    """`place_sites` holds its lifted group to the guard (#325): were the drop to miss a
+    collision, the placement is refused, never returned with two loci on one ALID."""
+    chain = write_collision_chain(tmp_path / "forward.chain")
+    sites = [("1", 501, "A", "G"), ("1", 1_001, "A", "G")]
+    # Fixture first: the two loci collide, and the real drop removes both.
+    assert place_sites({"hg19": sites}, chain_file=chain, failure_threshold=1.0).alid == {}
+    monkeypatch.setattr(lift_module, "drop_lift_collisions", lambda lookup, reoriented: {})
+
+    with pytest.raises(ValueError, match=r"place_sites: 1 ALID\(s\) .*1:5501:A:G"):
+        place_sites({"hg19": sites}, chain_file=chain, failure_threshold=1.0)
 
 
 def test_a_grch38_variant_on_the_collided_alid_keeps_it_with_its_own_name(tmp_path):
