@@ -306,12 +306,19 @@ def _input_bounds(splice: Path, union: Path) -> dict[Path, dict[str, np.ndarray]
     return out
 
 
+def _observed_in_both(mine: dict[str, np.ndarray], theirs: dict[str, np.ndarray]
+                      ) -> np.ndarray:
+    """Each Dense row observed, and holding a finite SE, in both releases."""
+    return ((mine["imputed"] == 0) & (theirs["imputed"] == 0) & np.isfinite(mine["se"])
+            & np.isfinite(theirs["se"]))
+
+
 def _inputs_differ(mine: dict[str, np.ndarray], theirs: dict[str, np.ndarray],
                    blocks: tuple[np.ndarray, ...]) -> np.ndarray:
     """Each Dense row in a block where an observed SE of this Analysis differs between the
-    releases, bit for bit."""
-    observed = (mine["imputed"] == 0) | (theirs["imputed"] == 0)
-    differs = observed & (_bits(mine["se"]) != _bits(theirs["se"]))
+    releases, bit for bit. An input is a cell observed and finite in both: a cell one
+    release left empty is a difference of its own (ADR 0109 §8a), never an input."""
+    differs = _observed_in_both(mine, theirs) & (_bits(mine["se"]) != _bits(theirs["se"]))
     out = np.zeros(len(differs), dtype=bool)
     for rows in blocks:
         if len(rows) and differs[rows].any():
@@ -1273,3 +1280,16 @@ def test_a_renamed_clump_group_is_a_difference(
     (clumps / "default").rename(clumps / "renamed")
     found = tier_differences(copy, releases["union"], _crossings(releases))
     assert found and all("p_5e_08" in d for d in found)
+
+
+def test_an_input_is_a_cell_observed_and_finite_in_both_releases() -> None:
+    """A row empty in one release and imputed in the other (NaN against a value) is no
+    observed input of either, so it does not mark its block as differing; an observed row
+    whose SE differs does."""
+    nan = float("nan")
+    block = (np.array([0, 1, 2]),)
+    mine = {"se": np.array([0.05, 0.03, 0.04], np.float32), "imputed": np.array([0, 1, 0])}
+    theirs = {"se": np.array([0.05, nan, 0.04], np.float32), "imputed": np.array([0, 0, 0])}
+    assert not _inputs_differ(mine, theirs, block).any()
+    theirs["se"][2] = np.float32(0.041)
+    assert _inputs_differ(mine, theirs, block).all()
