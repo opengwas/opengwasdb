@@ -336,7 +336,9 @@ def _y_offset(store: Path) -> int:
 
     tier = zarr.open_group(str(store / "data.zarr/top_hits/p_5e_08"), mode="r")
     axis = open_store(store).variant_axis(aliases=False)
-    found = axis.identity_by_indices(np.asarray(tier["variant_index"][:], dtype=np.int64))
+    found = axis.identity_by_indices(
+        np.asarray(tier["variant_index"][:], dtype=np.int64), expect_space=axis.index_space
+    )
     axis.close()
     (offset,) = np.flatnonzero(found["chromosome"] == "Y")
     assert int(found["position"][offset]) == Y_ROW.pos
