@@ -1515,12 +1515,15 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
     entries appended (§4), and the variants either build recorded a dispute reaching
     (§7): a later splice withholds a name at them too."""
     from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS
-    from opengwasdb.layouts.hybrid.splice_add import appended_provenance
+    from opengwasdb.layouts.hybrid.splice_add import Membership, appended_provenance
 
     assert plan.add is not None
     theirs = _manifest(plan.add.path / name).get("provenance", {})
+    verified = theirs.get("eaf_orientation") or {}
     out: dict[str, Any] = _as_refusal(lambda: appended_provenance(
-        provenance, theirs, indexed=_INDEXED_BLOCKS))
+        provenance, theirs, Membership(tuple(plan.kept_ids), plan.added_ids),
+        orientation={key: verified[key] for key in ("method", "reference_id") if key in verified},
+    ))
     inputs = out.get(BUILD_INPUTS)
     if isinstance(inputs, dict) and isinstance(inputs.get("rsid_disputes"), dict):
         alids = {*inputs["rsid_disputes"].get("alids", ()),

@@ -591,3 +591,73 @@ def test_a_resumed_increment_build_refuses_another_release_at_its_sources_path(
     with pytest.raises(PinError, match=r"taken against release 'splice-rel'.*now holds "
                                        r"release 'splice-rel-2'"):
         resume_hybrid_build(checkpoint)
+
+
+# ── provenance keeps both sides (#522 fix 3) ─────────────────────────────────
+
+
+def _splice(source: Path, increment: Path, destination: Path, drop: list[str]) -> Path:
+    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+
+    splice_release(source, destination, add=increment, drop=drop, ld_stores=EUR,
+                   indexed_subsets={SUBSET: SubsetInput(subset_list(source.parent), "skip")})
+    return destination
+
+
+def test_added_orientation_evidence_carries_its_own_method_and_reference(
+    replaced: dict[str, Any], splice_seed: Path
+) -> None:
+    """D1: an added Analysis was verified against the release's baselines, never by
+    SOURCE's consensus; its record says so."""
+    records = {r["analysis_id"]: r for r in _manifest(replaced["path"])["provenance"][
+        "eaf_orientation"]["analyses"]}
+    for aid in ADDED:
+        assert (records[aid]["method"], records[aid]["reference_id"]) == (
+            "reference_panel", f"release:{_manifest(splice_seed)['release_id']}")
+    assert "method" not in records["b"]
+
+
+def test_replacing_every_analysis_keeps_the_added_evidence_and_validates(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    """Every SOURCE Analysis dropped, the Increment's added: SOURCE's per-Analysis lists
+    are emptied by the filter and must still take the Increment's entries; the release
+    passes full validation (the splice runs it)."""
+    spliced = _splice(splice_seed, splice_increment, tmp_path / "out.opengwasdb", IDS)
+    provenance = _manifest(spliced)["provenance"]
+    assert [r["analysis_id"] for r in provenance["eaf_orientation"]["analyses"]] == ADDED
+    assert [r["analysis_id"] for r in provenance["build_inputs"]["source_assembly"]] == ADDED
+    assert len(provenance["completion"]["se_out_of_range"]["imputed"]) == len(ADDED)
+
+
+def test_increment_only_maf_evidence_survives(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    """SOURCE declared no MAF policy and the Increment did: the Increment's records stay,
+    and each kept Analysis's is reconstructed from what SOURCE's absent block means
+    (`unavailable`, no threshold), its counts unknown, never 0."""
+    declared = [{"analysis_id": aid, "maf_state": "filtered", "maf_threshold": 0.01,
+                 "associations_below_threshold": 3, "associations_missing": 1}
+                for aid in ADDED]
+
+    def maf(manifest: dict[str, Any]) -> None:
+        manifest["provenance"]["maf"] = {"analyses": declared}
+
+    increment = _edited_one(splice_increment, tmp_path, "manifest.json", maf)
+    spliced = _splice(splice_seed, increment, tmp_path / "out.opengwasdb", ["a"])
+    records = _manifest(spliced)["provenance"]["maf"]["analyses"]
+    assert [r["analysis_id"] for r in records] == SPLICED
+    assert records[4:] == declared
+    assert records[0] == {"analysis_id": "b", "maf_state": "unavailable", "maf_threshold": None,
+                          "associations_below_threshold": None, "associations_missing": None}
+
+
+def test_an_unknown_per_analysis_record_is_refused_by_name(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    def unknown(manifest: dict[str, Any]) -> None:
+        manifest["provenance"]["mystery"] = {"analyses": [{"analysis_id": "f", "x": 1}]}
+
+    increment = _edited_one(splice_increment, tmp_path, "manifest.json", unknown)
+    with pytest.raises(SpliceError, match=r"mystery\.analyses holds per-Analysis records"):
+        _splice(splice_seed, increment, tmp_path / "out.opengwasdb", ["a"])

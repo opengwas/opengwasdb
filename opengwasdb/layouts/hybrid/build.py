@@ -3637,15 +3637,7 @@ def _recorded_prepared(
         hg38_to_source=read_str_map(state.path / PROVENANCE_SOURCE),
         # The recorded map is already the routed one; the fold phase is not
         # re-entered on this path, so the names are final (issue #255).
-        names=RoutedNames(
-            {
-                alid: rsid
-                for alid, rsid in read_str_map(state.path / PROVENANCE_RSID).items()
-                if rsid
-            },
-            conflicts := _recorded_rsid_conflicts(state),
-            reached_by_dispute=_recorded_disputed(state, conflicts),
-        ),
+        names=_recorded_names(state),
         dense_to_shared=dense_to_shared,
         spill_dir=state.spill_dir,
         table=None,
@@ -3693,6 +3685,14 @@ def _recorded_rsid_conflicts(state: CheckpointState) -> RsidConflicts:
             "again with --checkpoint."
         )
     return RsidConflicts(RsidConflictPolicy.REFUSE, None)
+
+
+def _recorded_names(state: CheckpointState) -> RoutedNames:
+    """The routed names a fold recorded, its counts and the variants disputes reached."""
+    conflicts = _recorded_rsid_conflicts(state)
+    named = read_str_map(state.path / PROVENANCE_RSID).items()
+    return RoutedNames({alid: rsid for alid, rsid in named if rsid}, conflicts,
+                       reached_by_dispute=_recorded_disputed(state, conflicts))
 
 
 def _recorded_disputed(state: CheckpointState, conflicts: RsidConflicts) -> frozenset[str]:

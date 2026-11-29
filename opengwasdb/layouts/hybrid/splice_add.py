@@ -459,39 +459,125 @@ def recorded_disputes(increment: OpenGWASDBStore) -> frozenset[str]:
 # ── the manifests: SOURCE's lists filtered, the Increment's appended (§4) ─────
 
 
+#: The per-Analysis lists keyed by `analysis_id`, by path, and the state an Analysis's
+#: record takes where its release wrote no block (`build.py`'s `_maf_provenance` and
+#: `_info_score_provenance` write none when every Analysis is `unavailable` or
+#: `legacy_absent`); None where an absent record cannot be reconstructed.
+KEYED_RECORDS: Mapping[tuple[str, ...], tuple[str, str] | None] = {
+    ("maf", "analyses"): ("maf_state", "unavailable"),
+    ("info_score", "analyses"): ("info_score_state", "legacy_absent"),
+    ("eaf_orientation", "analyses"): None,
+    (BUILD_INPUTS, "source_assembly"): None,
+}
+
+#: The blocks whose lists are indexed by `analysis_index`, not keyed by id.
+INDEXED_RECORDS = (("completion", "se_out_of_range"), ("completion", "crossover_overwritten"))
+
+
+@dataclass(frozen=True)
+class Membership:
+    """The ids on each side of a splice's provenance: the kept and the added."""
+
+    kept: tuple[str, ...]
+    added: tuple[str, ...]
+
+
 def appended_provenance(
-    kept: Any, increment: Any, *, indexed: frozenset[str], key: str = "", where: str = ""
-) -> Any:
+    kept: dict[str, Any], increment: Mapping[str, Any], ids: Membership,
+    *, orientation: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """`kept` (SOURCE's provenance, its per-Analysis lists already filtered) with the
-    Increment's per-Analysis entries appended at the same place: a list of records keyed
-    by `analysis_id`, and the lists of the `indexed` blocks. Any other value is SOURCE's.
-    A per-Analysis list SOURCE keeps and the Increment does not is refused, never left
-    short."""
-    if isinstance(kept, dict):
-        theirs = increment if isinstance(increment, dict) else {}
-        if key in indexed:
-            return {k: _joined(v, theirs.get(k), f"{where}.{k}") for k, v in kept.items()}
-        return {k: appended_provenance(v, theirs.get(k), indexed=indexed, key=k,
-                                       where=f"{where}.{k}" if where else k)
-                for k, v in kept.items()}
-    if _records(kept):
-        return _joined(kept, increment, where)
-    return kept
+    Increment's per-Analysis entries appended, by the known lists (`KEYED_RECORDS`,
+    `INDEXED_RECORDS`), from both sides: a list one side lacks is reconstructed where
+    its absence says what each record is, and refused by name where it does not; any
+    other per-Analysis list is refused by name. An added orientation record carries the
+    method and reference it was verified by (`orientation`, D1)."""
+    import copy
+
+    out = copy.deepcopy(kept)
+    _refuse_unknown_records(out, "")
+    _refuse_unknown_records(increment, "")
+    for path, absent in KEYED_RECORDS.items():
+        theirs, mine = _at(out, path), _at(increment, path)
+        if theirs is None and mine is None:
+            continue
+        theirs = _reconstructed(theirs, mine, ids.kept, absent, path, "SOURCE")
+        mine = _reconstructed(mine, theirs, ids.added, absent, path, "the Increment")
+        if path[0] == "eaf_orientation" and orientation:
+            mine = [{**record, **orientation} for record in mine]
+        _put(out, path, [*theirs, *mine])
+    for path in INDEXED_RECORDS:
+        _join_indexed(out, increment, path)
+    return out
 
 
-def _records(value: Any) -> bool:
-    return isinstance(value, list) and bool(value) and all(
-        isinstance(item, dict) and "analysis_id" in item for item in value
-    )
+def _at(value: Any, path: tuple[str, ...]) -> Any:
+    for key in path:
+        if not isinstance(value, Mapping) or key not in value:
+            return None
+        value = value[key]
+    return value
 
 
-def _joined(kept: Any, increment: Any, where: str) -> list[Any]:
-    if not isinstance(increment, list):
+def _put(value: dict[str, Any], path: tuple[str, ...], item: Any) -> None:
+    for key in path[:-1]:
+        value = value.setdefault(key, {})
+    value[path[-1]] = item
+
+
+def _reconstructed(
+    held: Any, other: Any, ids: Sequence[str], absent: tuple[str, str] | None,
+    path: tuple[str, ...], side: str,
+) -> list[Any]:
+    """`held`, a side's list; where the side wrote none, its records rebuilt from what
+    the absence means (each state `absent`, no threshold, counts unknown: None, never
+    0), with the other side's fields; refused by name where nothing says what they are."""
+    if isinstance(held, list):
+        return held
+    if absent is None or not ids:
+        if not ids:
+            return []
         raise AddRefused(
-            f"provenance {where} holds a per-Analysis list in SOURCE and none in the "
-            "Increment: the added Analyses' entries cannot be appended (ADR 0109 §4)"
+            f"provenance {'.'.join(path)} holds per-Analysis records in one release and "
+            f"none in {side}, and they cannot be reconstructed (ADR 0109 §4)"
         )
-    return [*kept, *increment]
+    template = other[0] if other else {"analysis_id": None}
+    state, value = absent
+    return [{**{key: None for key in template}, "analysis_id": aid, state: value} for aid in ids]
+
+
+def _join_indexed(out: dict[str, Any], increment: Mapping[str, Any], path: tuple[str, ...]) -> None:
+    theirs, mine = _at(out, path), _at(increment, path)
+    if theirs is None and mine is None:
+        return
+    if not isinstance(theirs, Mapping) or not isinstance(mine, Mapping) or set(theirs) != set(mine):
+        raise AddRefused(
+            f"provenance {'.'.join(path)}: SOURCE and the Increment do not hold the same "
+            "per-Analysis lists, so the added Analyses' entries cannot be appended (§4)"
+        )
+    _put(out, path, {key: [*theirs[key], *mine[key]] for key in theirs})
+
+
+#: `KEYED_RECORDS`' paths, dotted.
+_KNOWN = frozenset(".".join(path) for path in KEYED_RECORDS)
+
+
+def _keyed_records(value: Any) -> bool:
+    return isinstance(value, list) and bool(value) and all(
+        isinstance(item, Mapping) and "analysis_id" in item for item in value)
+
+
+def _refuse_unknown_records(value: Any, where: str) -> None:
+    """Refuse a list of `analysis_id`-keyed records at a path splice does not know."""
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            _refuse_unknown_records(item, f"{where}.{key}" if where else str(key))
+        return
+    if where not in _KNOWN and _keyed_records(value):
+        raise AddRefused(
+            f"provenance {where} holds per-Analysis records splice does not know how to "
+            "carry for an add; it is refused rather than left short (ADR 0109 §4)"
+        )
 
 
 # ── the new cells, coded under SOURCE's plan (§4, §5) ────────────────────────

@@ -208,17 +208,20 @@ def missing_inputs(inputs: Mapping[str, Any], ids: Sequence[str]) -> list[str]:
     never read as a recorded null, absent dispute evidence never as "no disputes", and
     the assembly records must be exactly one per Analysis (#522)."""
     found = [f"build_inputs records no {key}" for key in REQUIRED_INPUTS if key not in inputs]
-    disputes = inputs.get("rsid_disputes")
-    if "rsid_disputes" in inputs and not (
-        isinstance(disputes, Mapping) and isinstance(disputes.get("alids"), list)
-    ):
+    if found:
+        return found
+    disputes = inputs["rsid_disputes"]
+    if not (isinstance(disputes, Mapping) and isinstance(disputes.get("alids"), list)):
         found.append("build_inputs records no rsid_disputes alids")
-    records = inputs.get("source_assembly")
-    named = [item.get("analysis_id") for item in records] if isinstance(records, list) else []
-    if "source_assembly" in inputs and sorted(named) != sorted(ids):
+    named = _assembly_ids(inputs["source_assembly"])
+    if sorted(named) != sorted(ids):
         found.append(f"build_inputs holds {len(named)} source_assembly record(s) for "
                      f"{len(ids)} Analyses: one source_assembly record per Analysis")
     return found
+
+
+def _assembly_ids(records: Any) -> list[Any]:
+    return [item.get("analysis_id") for item in records] if isinstance(records, list) else []
 
 
 def pin_mismatches(
