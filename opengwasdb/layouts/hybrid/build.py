@@ -2543,7 +2543,7 @@ def _fit_joint_se(
 
 def _keeps_exact_se(options: _BuildOptions) -> bool:
     """Whether this build is an Increment that carries its exact SEs (`se_exact`)."""
-    return options.increment_of is not None and options.increment_of.carries_exact_se
+    return options.increment_of is not None and options.increment_of.owes_exact_se
 
 
 def _finish_dense_component(

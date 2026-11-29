@@ -183,7 +183,8 @@ def _settings(
 
 
 def carries_exact_se(increment: Path) -> bool:
-    """Whether an Increment carries `se_exact` in both its components (ADR 0109 §3)."""
+    """Whether an Increment does carry `se_exact` in both its components (ADR 0109 §3);
+    whether it must is `IncrementTarget.owes_exact_se`."""
     return SE_EXACT in release_arrays(increment / "dense") and SE_EXACT in release_arrays(
         increment)["ragged"]
 
