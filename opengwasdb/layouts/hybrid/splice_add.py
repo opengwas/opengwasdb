@@ -480,8 +480,8 @@ def appended_provenance(
     import copy
 
     out = copy.deepcopy(kept)
-    _refuse_unknown_records(out, "")
-    _refuse_unknown_records(increment, "")
+    _refuse_unknown_records(out, ())
+    _refuse_unknown_records(increment, ())
     for path, absent in KEYED_RECORDS.items():
         joined = _joined_records(out, increment, path, absent, ids, attested_assembly)
         if joined is None:
@@ -558,8 +558,8 @@ def _join_indexed(out: dict[str, Any], increment: Mapping[str, Any], path: tuple
     _put(out, path, {key: [*theirs[key], *mine[key]] for key in theirs})
 
 
-#: `KEYED_RECORDS`' paths, dotted.
-_KNOWN = frozenset(".".join(path) for path in KEYED_RECORDS)
+#: `KEYED_RECORDS`' paths, as tuples of keys.
+_KNOWN = frozenset(KEYED_RECORDS)
 
 
 def follows_membership(value: Any) -> bool:
@@ -569,16 +569,17 @@ def follows_membership(value: Any) -> bool:
         isinstance(item, Mapping) and "analysis_id" in item for item in value)
 
 
-def _refuse_unknown_records(value: Any, where: str) -> None:
-    """Refuse a list of `analysis_id`-keyed records at a path splice does not know."""
+def _refuse_unknown_records(value: Any, path: tuple[str, ...]) -> None:
+    """Refuse a list of `analysis_id`-keyed records at a path splice does not know. Paths
+    are tuples of keys, so a key that spells a dotted path is not that path."""
     if isinstance(value, Mapping):
         for key, item in value.items():
-            _refuse_unknown_records(item, f"{where}.{key}" if where else str(key))
+            _refuse_unknown_records(item, (*path, str(key)))
         return
-    if where not in _KNOWN and follows_membership(value):
+    if path not in _KNOWN and follows_membership(value):
         raise AddRefused(
-            f"provenance {where} holds per-Analysis records splice does not know how to "
-            "carry for an add; it is refused rather than left short (ADR 0109 §4)"
+            f"provenance {'/'.join(path)} holds per-Analysis records splice does not know "
+            "how to carry for an add; it is refused rather than left short (ADR 0109 §4)"
         )
 
 

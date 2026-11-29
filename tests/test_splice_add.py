@@ -664,7 +664,7 @@ def test_an_unknown_per_analysis_record_is_refused_by_name(
         manifest["provenance"]["mystery"] = {"analyses": [{"analysis_id": "f", "x": 1}]}
 
     increment = _edited_one(splice_increment, tmp_path, "manifest.json", unknown)
-    with pytest.raises(SpliceError, match=r"mystery\.analyses holds per-Analysis records"):
+    with pytest.raises(SpliceError, match=r"mystery/analyses holds per-Analysis records"):
         _splice(splice_seed, increment, tmp_path / "out.opengwasdb", ["a"])
 
 
@@ -1064,3 +1064,18 @@ def test_the_merge_never_allocates_scratch_beyond_a_chunk(
     keys, values = splice_add.merged_entries(kept, added)
     assert keys.tolist() == [0, 1, 3, 5, 6, 7, 8, 9, 11, 13, 14, 15]
     assert values.tolist() == [-1, 0, 1, 2, -2, 3, -3, 4, 5, 6, -4, -5]
+
+
+def test_a_literal_dotted_key_is_an_unknown_record() -> None:
+    """Provenance paths are tuples throughout: a key spelled `build_inputs.source_assembly`
+    is not that path, and its records are refused as unknown, never passed and dropped
+    (#522 fix round 3, 8)."""
+    from opengwasdb.layouts.hybrid.splice_add import (
+        AddRefused,
+        Membership,
+        appended_provenance,
+    )
+
+    dotted = {"build_inputs.source_assembly": [{"analysis_id": "f", "source_assembly": "hg38"}]}
+    with pytest.raises(AddRefused, match=r"provenance build_inputs\.source_assembly holds"):
+        appended_provenance({}, dotted, Membership(("b",), ("f",)))
