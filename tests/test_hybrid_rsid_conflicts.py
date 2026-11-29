@@ -543,6 +543,19 @@ class TestCheckpointedConflicts:
             _build(manifest, reference, store, on_rsid_conflict="drop", checkpoint=True,
                    resume=True)
 
+    @pytest.mark.parametrize("record", [{"alids": []}, {"alids": "1:100000:A:G"}])
+    def test_a_torn_dispute_record_is_refused(self, tmp_path, monkeypatch, record):
+        """The count says a disputed key reached one stored variant: a record holding none,
+        or not a list of ALIDs at all, is refused, never read as no dispute or as a set of
+        characters (#522 fix round 3, 1)."""
+        manifest, reference = _conflict_fixture(tmp_path, CONFLICT_ON)
+        store = tmp_path / "resumed.opengwasdb"
+        _crash_after_the_fold(monkeypatch, manifest, reference, store, on_rsid_conflict="drop")
+        write_json(checkpoint_dir_for(store) / "rsid_disputed.json", record)
+        with pytest.raises(FileNotFoundError, match=r"rsid_disputed\.json"):
+            _build(manifest, reference, store, on_rsid_conflict="drop", checkpoint=True,
+                   resume=True)
+
     def test_resume_under_a_different_policy_is_refused(self, tmp_path, monkeypatch):
         manifest, reference = _conflict_fixture(tmp_path, CONFLICT_OFF)
         store = tmp_path / "resumed.opengwasdb"

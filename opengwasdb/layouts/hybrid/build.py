@@ -3704,7 +3704,7 @@ def _recorded_disputed(state: CheckpointState, conflicts: RsidConflicts) -> froz
     it counted any, since a disputed blank would then read as an ordinary one (§7)."""
     path = state.path / RSID_DISPUTED
     if path.exists():
-        return frozenset(read_json(path)["alids"])
+        return _whole_disputes(path, read_json(path).get("alids"), conflicts)
     if conflicts.n_keys:
         raise FileNotFoundError(
             f"The checkpoint at {state.path} counted {conflicts.n_keys} disputed rsid key(s) "
@@ -3713,6 +3713,22 @@ def _recorded_disputed(state: CheckpointState, conflicts: RsidConflicts) -> froz
             "--checkpoint."
         )
     return frozenset()
+
+
+def _whole_disputes(path: Path, alids: Any, conflicts: RsidConflicts) -> frozenset[str]:
+    """A recorded dispute list, refused where it is not a list of ALIDs, or where it holds
+    fewer variants than the count says disputed keys reached (`n_variants`): a key no
+    variant is routed to reaches none, so an empty list is whole only then (#522)."""
+    if not isinstance(alids, list) or not all(isinstance(a, str) for a in alids):
+        raise FileNotFoundError(f"{path}: alids is {alids!r:.60}, not a list of ALIDs; the "
+                                "variants the disputes reached are lost. Build again.")
+    reached = conflicts.n_variants
+    if reached is not None and len(set(alids)) != reached:
+        raise FileNotFoundError(
+            f"{path} holds {len(set(alids))} variant(s), and the checkpoint counted "
+            f"{reached} that disputed keys reached: the record is torn. Build again."
+        )
+    return frozenset(alids)
 
 
 def _require_intact_plates(state: CheckpointState, n_analyses: int) -> None:
