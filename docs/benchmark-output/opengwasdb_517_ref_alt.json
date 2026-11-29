@@ -1,0 +1,3104 @@
+{
+  "tool": "benchmarks/measure_ref_alt.py",
+  "argv": [
+    "--source-fasta",
+    "/data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz",
+    "--work",
+    "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479",
+    "--store",
+    "OGS-00013=/data/opengwasdb/stores/OGS-00013/store.opengwasdb",
+    "--store",
+    "OGS-00014=/data/opengwasdb/stores/OGS-00014/store.opengwasdb",
+    "--store",
+    "OGS-00016=/data/opengwasdb/stores/OGS-00016/store.opengwasdb",
+    "--store",
+    "OGS-00004=/data/opengwasdb/stores/OGS-00004/store.opengwasdb",
+    "--store",
+    "OGS-00017=/data/opengwasdb/stores/OGS-00017/store.opengwasdb",
+    "--store",
+    "OGS-00009=/data/opengwasdb/stores/OGS-00009/store.opengwasdb",
+    "--store",
+    "OGS-00005=/data/opengwasdb/stores/OGS-00005/store.opengwasdb",
+    "--store",
+    "OGS-00011=/data/opengwasdb/stores/OGS-00011/store.opengwasdb",
+    "--store",
+    "OGS-00012=/data/opengwasdb/stores/OGS-00012/store.opengwasdb",
+    "--store",
+    "OGS-00015=/data/opengwasdb/stores/OGS-00015/store.opengwasdb",
+    "--store",
+    "OGS-00003=/data/opengwasdb/stores/OGS-00003/store.opengwasdb",
+    "--store",
+    "OGS-00033=/data/opengwasdb/stores/OGS-00033/store.opengwasdb",
+    "--store",
+    "OGS-00032=/data/opengwasdb/stores/OGS-00032/store.opengwasdb",
+    "--store",
+    "OGS-00024=/data/opengwasdb/stores/OGS-00024/store.opengwasdb",
+    "--store",
+    "OGS-00006=/data/opengwasdb/stores/OGS-00006/store.opengwasdb",
+    "--store",
+    "OGS-00027=/data/opengwasdb/stores/OGS-00027/store.opengwasdb",
+    "--store",
+    "OGS-00025=/data/opengwasdb/stores/OGS-00025/store.opengwasdb",
+    "--store",
+    "OGS-00026=/data/opengwasdb/stores/OGS-00026/store.opengwasdb",
+    "--store",
+    "OGS-00001=/data/opengwasdb/stores/OGS-00001/store.opengwasdb",
+    "--store",
+    "OGS-00007=/data/opengwasdb/stores/OGS-00007/store.opengwasdb",
+    "--workers",
+    "7",
+    "--output",
+    "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/refalt.v3.json"
+  ],
+  "host_load_start": {
+    "load_1m": 238.24,
+    "load_5m": 164.76,
+    "load_15m": 135.07,
+    "cpus": 224
+  },
+  "worktree_clean": true,
+  "commit": "b82d4595",
+  "measured_at": "2026-11-28T02:28:33.949241+00:00",
+  "opengwasdb_path": "/data/opengwasdb/work/orchestrate/opengwasdb-367/worktrees/479/opengwasdb",
+  "opengwasdb_fingerprint": "1c5db0059a87bbd6722bfd3d67fb49a7deb4c6f6942b8b43eb293564c9e3f207",
+  "reference": {
+    "source": "/data/opengwasdb/work/ogld/scratch/10/downloads/hg38.fa.gz",
+    "source_sha256": "c1dd87068c254eb53d944f71e51d1311964fce8de24d6fc0effc9c61c01527d4",
+    "derived": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.fa",
+    "derived_sha256": "a586c5360dfdf6ebd74001ba2334319b47bc5a6801d5046581118e8ad29dfca9",
+    "derivation": "chr1-22, chrX, chrY, chrM renamed 1-22, X, Y, MT; upper-cased",
+    "contigs": [
+      "1",
+      "10",
+      "11",
+      "12",
+      "13",
+      "14",
+      "15",
+      "16",
+      "17",
+      "18",
+      "19",
+      "2",
+      "20",
+      "21",
+      "22",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9",
+      "MT",
+      "X",
+      "Y"
+    ]
+  },
+  "genome_bytes": {
+    "path": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/479/GRCh38.primary.upper.bytes",
+    "sequence_digest": "263979d2475a76b5396c58dbeee0138d3548cf5011f53f2189662466c789e258"
+  },
+  "workers": 7,
+  "seconds": 360.6,
+  "summary": [
+    {
+      "store": "OGS-00013",
+      "indel_spelling": "sorted",
+      "variants": 40200979,
+      "analyses": 1368,
+      "snvs": 36184973,
+      "snvs_respelt": 18093456,
+      "indels_respelt_order": 1,
+      "indels_respelt_left_shift": 271,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 18486064,
+      "cells_resigned_at_most": 25288935552,
+      "strand_flips": 0,
+      "neither": 21,
+      "neither_named": 21,
+      "allele_not_reference": 21,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 3621437,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00014",
+      "indel_spelling": "sorted",
+      "variants": 30380465,
+      "analyses": 1053,
+      "snvs": 27017333,
+      "snvs_respelt": 13511166,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 238,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 13847377,
+      "cells_resigned_at_most": 14581287981,
+      "strand_flips": 0,
+      "neither": 19,
+      "neither_named": 19,
+      "allele_not_reference": 19,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 3021903,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00016",
+      "indel_spelling": "sorted",
+      "variants": 27929380,
+      "analyses": 1691,
+      "snvs": 26537156,
+      "snvs_respelt": 13267886,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 241,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 13363556,
+      "cells_resigned_at_most": 22597773196,
+      "strand_flips": 0,
+      "neither": 20,
+      "neither_named": 20,
+      "allele_not_reference": 20,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 1297918,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00004",
+      "indel_spelling": "reference_first",
+      "variants": 23726262,
+      "analyses": 9,
+      "snvs": 20353197,
+      "snvs_respelt": 10189707,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 1074,
+      "substitutions": 1,
+      "substitutions_trimmed_to_snv": 1,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 13536546,
+      "cells_resigned_at_most": 121828914,
+      "strand_flips": 8,
+      "neither": 0,
+      "neither_named": 0,
+      "allele_not_reference": 8,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 0,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00017",
+      "indel_spelling": "sorted",
+      "variants": 21549493,
+      "analyses": 2754,
+      "snvs": 19620525,
+      "snvs_respelt": 9808262,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 0,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 9980748,
+      "cells_resigned_at_most": 27486979992,
+      "strand_flips": 0,
+      "neither": 0,
+      "neither_named": 0,
+      "allele_not_reference": 0,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 1760483,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00009",
+      "indel_spelling": "sorted",
+      "variants": 11191070,
+      "analyses": 2514,
+      "snvs": 10541407,
+      "snvs_respelt": 5269825,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 0,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 5309732,
+      "cells_resigned_at_most": 13348666248,
+      "strand_flips": 58,
+      "neither": 30,
+      "neither_named": 0,
+      "allele_not_reference": 103,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 610139,
+      "off_primary": 1271
+    },
+    {
+      "store": "OGS-00005",
+      "indel_spelling": "reference_first",
+      "variants": 18483436,
+      "analyses": 10,
+      "snvs": 14997394,
+      "snvs_respelt": 7720573,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 6,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 10762859,
+      "cells_resigned_at_most": 107628590,
+      "strand_flips": 3,
+      "neither": 0,
+      "neither_named": 0,
+      "allele_not_reference": 3,
+      "indel_ref_mismatch": 1,
+      "indels_unsettled": 0,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00011",
+      "indel_spelling": "reference_first",
+      "variants": 47920732,
+      "analyses": 3245,
+      "snvs": 41441999,
+      "snvs_respelt": 20466863,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 7770,
+      "substitutions": 6395,
+      "substitutions_trimmed_to_snv": 6367,
+      "substitutions_trimmed_neither_strand": 250,
+      "substitutions_untrimmed_neither_strand": 14,
+      "variants_resigned": 26922637,
+      "cells_resigned_at_most": 87363957065,
+      "strand_flips": 490145,
+      "neither": 36905,
+      "neither_named": 36905,
+      "allele_not_reference": 528763,
+      "indel_ref_mismatch": 10,
+      "indels_unsettled": 0,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00012",
+      "indel_spelling": "sorted",
+      "variants": 20548967,
+      "analyses": 1669,
+      "snvs": 19254615,
+      "snvs_respelt": 9627229,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 157,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 9716880,
+      "cells_resigned_at_most": 16217472720,
+      "strand_flips": 0,
+      "neither": 12,
+      "neither_named": 12,
+      "allele_not_reference": 12,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 1204846,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00015",
+      "indel_spelling": "sorted",
+      "variants": 11650615,
+      "analyses": 241,
+      "snvs": 9417976,
+      "snvs_respelt": 4712724,
+      "indels_respelt_order": 2,
+      "indels_respelt_left_shift": 71,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 4959840,
+      "cells_resigned_at_most": 1195321440,
+      "strand_flips": 0,
+      "neither": 8,
+      "neither_named": 8,
+      "allele_not_reference": 8,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 1978041,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00003",
+      "indel_spelling": "reference_first",
+      "variants": 21327043,
+      "analyses": 10,
+      "snvs": 19382745,
+      "snvs_respelt": 9689464,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 0,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 11637579,
+      "cells_resigned_at_most": 116375790,
+      "strand_flips": 0,
+      "neither": 0,
+      "neither_named": 0,
+      "allele_not_reference": 0,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 0,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00033",
+      "indel_spelling": "reference_first",
+      "variants": 35073658,
+      "analyses": 193,
+      "snvs": 29628378,
+      "snvs_respelt": 14838495,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 3597,
+      "substitutions": 1,
+      "substitutions_trimmed_to_snv": 1,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 20210671,
+      "cells_resigned_at_most": 3900659503,
+      "strand_flips": 24066,
+      "neither": 157,
+      "neither_named": 157,
+      "allele_not_reference": 24487,
+      "indel_ref_mismatch": 5,
+      "indels_unsettled": 0,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00032",
+      "indel_spelling": "reference_first",
+      "variants": 18286586,
+      "analyses": 369,
+      "snvs": 14884766,
+      "snvs_respelt": 7449737,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 3926,
+      "substitutions": 47,
+      "substitutions_trimmed_to_snv": 47,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 10827265,
+      "cells_resigned_at_most": 3995260785,
+      "strand_flips": 9402,
+      "neither": 54,
+      "neither_named": 54,
+      "allele_not_reference": 9560,
+      "indel_ref_mismatch": 1,
+      "indels_unsettled": 0,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00024",
+      "indel_spelling": "reference_first",
+      "variants": 12703501,
+      "analyses": 1034,
+      "snvs": 10493312,
+      "snvs_respelt": 5249757,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 2,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 7453744,
+      "cells_resigned_at_most": 7707171296,
+      "strand_flips": 0,
+      "neither": 0,
+      "neither_named": 0,
+      "allele_not_reference": 0,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 0,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00006",
+      "indel_spelling": "reference_first",
+      "variants": 12058872,
+      "analyses": 1400,
+      "snvs": 11587649,
+      "snvs_respelt": 5791700,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 0,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 6267172,
+      "cells_resigned_at_most": 8774040800,
+      "strand_flips": 0,
+      "neither": 0,
+      "neither_named": 0,
+      "allele_not_reference": 0,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 0,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00027",
+      "indel_spelling": "reference_first",
+      "variants": 8925496,
+      "analyses": 19250,
+      "snvs": 8925496,
+      "snvs_respelt": 4465437,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 0,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 4460023,
+      "cells_resigned_at_most": 85855442750,
+      "strand_flips": 17,
+      "neither": 4,
+      "neither_named": 4,
+      "allele_not_reference": 36,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 0,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00025",
+      "indel_spelling": "reference_first",
+      "variants": 2293885,
+      "analyses": 1038,
+      "snvs": 1878304,
+      "snvs_respelt": 940982,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 3,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 1352903,
+      "cells_resigned_at_most": 1404313314,
+      "strand_flips": 0,
+      "neither": 0,
+      "neither_named": 0,
+      "allele_not_reference": 0,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 0,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00026",
+      "indel_spelling": "reference_first",
+      "variants": 2746673,
+      "analyses": 971,
+      "snvs": 2260189,
+      "snvs_respelt": 1133639,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 1,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 1613034,
+      "cells_resigned_at_most": 1566256014,
+      "strand_flips": 0,
+      "neither": 0,
+      "neither_named": 0,
+      "allele_not_reference": 0,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 0,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00001",
+      "indel_spelling": "reference_first",
+      "variants": 118103,
+      "analyses": 10,
+      "snvs": 102001,
+      "snvs_respelt": 50759,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 0,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 67343,
+      "cells_resigned_at_most": 673430,
+      "strand_flips": 1,
+      "neither": 0,
+      "neither_named": 0,
+      "allele_not_reference": 1,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 0,
+      "off_primary": 0
+    },
+    {
+      "store": "OGS-00007",
+      "indel_spelling": "reference_first",
+      "variants": 159816,
+      "analyses": 10,
+      "snvs": 159816,
+      "snvs_respelt": 80225,
+      "indels_respelt_order": 0,
+      "indels_respelt_left_shift": 0,
+      "substitutions": 0,
+      "substitutions_trimmed_to_snv": 0,
+      "substitutions_trimmed_neither_strand": 0,
+      "substitutions_untrimmed_neither_strand": 0,
+      "variants_resigned": 79586,
+      "cells_resigned_at_most": 795860,
+      "strand_flips": 5,
+      "neither": 0,
+      "neither_named": 0,
+      "allele_not_reference": 5,
+      "indel_ref_mismatch": 0,
+      "indels_unsettled": 0,
+      "off_primary": 0
+    }
+  ],
+  "stores": [
+    {
+      "label": "OGS-00013",
+      "path": "/data/opengwasdb/stores/OGS-00013/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "sorted",
+      "n_analyses": 1368,
+      "n_variants": 40200979,
+      "n_snv_and_substitution_sites": 36184973,
+      "n_indel_sites": 4016006,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "both_fit_unsettled": 3621437,
+          "left_shift_respelt": 271,
+          "neither": 21,
+          "ref_is_a1": 394547,
+          "ref_is_a2": 1
+        },
+        "indel_named": {
+          "both_fit_unsettled": 1453935,
+          "left_shift_respelt": 269,
+          "neither": 21,
+          "ref_is_a1": 102354
+        },
+        "snv": {
+          "ref_is_a1": 18091517,
+          "ref_is_a2": 18093456
+        },
+        "snv_named": {
+          "ref_is_a1": 17707130,
+          "ref_is_a2": 17701536
+        },
+        "snv_palindromic": {
+          "ref_is_a1": 2785018,
+          "ref_is_a2": 2790840
+        },
+        "snv_palindromic_named": {
+          "ref_is_a1": 2704993,
+          "ref_is_a2": 2701451
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:11063:G:T",
+            "T"
+          ],
+          [
+            "1:13483:C:G",
+            "G"
+          ],
+          [
+            "1:16071:A:G",
+            "G"
+          ],
+          [
+            "1:16103:G:T",
+            "T"
+          ],
+          [
+            "1:16125:G:T",
+            "T"
+          ],
+          [
+            "1:16257:C:G",
+            "G"
+          ],
+          [
+            "1:16280:C:T",
+            "T"
+          ],
+          [
+            "1:16378:C:T",
+            "T"
+          ]
+        ],
+        "indel_both_fit_unsettled": [
+          "1:66381:T:TATATA",
+          "1:66435:A:ATT",
+          "1:74003:A:AC",
+          "1:129971:G:GA",
+          "1:174799:C:CA",
+          "1:288758:T:TC",
+          "1:588115:A:AC",
+          "1:589268:G:GT"
+        ],
+        "indel_neither": [
+          "1:206412644:C:CT",
+          "7:73374436:C:CA",
+          "7:100958528:A:ATC",
+          "7:142357420:C:CTA",
+          "7:142383280:A:AATAT",
+          "7:142410597:G:GAT",
+          "7:142427952:A:AAT",
+          "7:142519402:T:TTA"
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 138.5,
+        "ref_lookup_snv_first_pass": 0.702,
+        "ref_lookup_snv_warm": 0.496,
+        "ref_lookup_indel_left_shift": 1.3
+      }
+    },
+    {
+      "label": "OGS-00014",
+      "path": "/data/opengwasdb/stores/OGS-00014/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "sorted",
+      "n_analyses": 1053,
+      "n_variants": 30380465,
+      "n_snv_and_substitution_sites": 27017333,
+      "n_indel_sites": 3363132,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "both_fit_unsettled": 3021903,
+          "left_shift_respelt": 238,
+          "neither": 19,
+          "ref_is_a1": 341210
+        },
+        "indel_named": {
+          "both_fit_unsettled": 1286581,
+          "left_shift_respelt": 238,
+          "neither": 19,
+          "ref_is_a1": 93552
+        },
+        "snv": {
+          "ref_is_a1": 13506167,
+          "ref_is_a2": 13511166
+        },
+        "snv_named": {
+          "ref_is_a1": 13241025,
+          "ref_is_a2": 13239089
+        },
+        "snv_palindromic": {
+          "ref_is_a1": 2083033,
+          "ref_is_a2": 2083430
+        },
+        "snv_palindromic_named": {
+          "ref_is_a1": 2030751,
+          "ref_is_a2": 2028873
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:16257:C:G",
+            "G"
+          ],
+          [
+            "1:16487:C:T",
+            "T"
+          ],
+          [
+            "1:16571:A:G",
+            "G"
+          ],
+          [
+            "1:16682:A:G",
+            "G"
+          ],
+          [
+            "1:16823:A:G",
+            "G"
+          ],
+          [
+            "1:16996:C:T",
+            "T"
+          ],
+          [
+            "1:17379:A:G",
+            "G"
+          ],
+          [
+            "1:17398:A:C",
+            "C"
+          ]
+        ],
+        "indel_both_fit_unsettled": [
+          "1:129971:G:GA",
+          "1:717447:G:GA",
+          "1:757414:C:CA",
+          "1:788358:A:ACT",
+          "1:810657:T:TAC",
+          "1:811448:A:AGGATTGCTGAC",
+          "1:816108:G:GA",
+          "1:822796:C:CCT"
+        ],
+        "indel_neither": [
+          "1:206412644:C:CT",
+          "7:73374436:C:CA",
+          "7:142383280:A:AATAT",
+          "7:142410597:G:GAT",
+          "7:142427952:A:AAT",
+          "7:142519402:T:TTA",
+          "8:2353835:C:CTATA",
+          "8:116205117:A:ATTC"
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 102.1,
+        "ref_lookup_snv_first_pass": 0.645,
+        "ref_lookup_snv_warm": 0.446,
+        "ref_lookup_indel_left_shift": 0.9
+      }
+    },
+    {
+      "label": "OGS-00016",
+      "path": "/data/opengwasdb/stores/OGS-00016/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "sorted",
+      "n_analyses": 1691,
+      "n_variants": 27929380,
+      "n_snv_and_substitution_sites": 26537156,
+      "n_indel_sites": 1392224,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "both_fit_unsettled": 1297918,
+          "left_shift_respelt": 241,
+          "neither": 20,
+          "ref_is_a1": 94286
+        },
+        "indel_named": {
+          "both_fit_unsettled": 1297918,
+          "left_shift_respelt": 241,
+          "neither": 20,
+          "ref_is_a1": 94286
+        },
+        "snv": {
+          "ref_is_a1": 13269270,
+          "ref_is_a2": 13267886
+        },
+        "snv_named": {
+          "ref_is_a1": 13269270,
+          "ref_is_a2": 13267886
+        },
+        "snv_palindromic": {
+          "ref_is_a1": 2032452,
+          "ref_is_a2": 2031152
+        },
+        "snv_palindromic_named": {
+          "ref_is_a1": 2032452,
+          "ref_is_a2": 2031152
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:48327:A:C",
+            "C"
+          ],
+          [
+            "1:133166:A:G",
+            "G"
+          ],
+          [
+            "1:589281:G:T",
+            "T"
+          ],
+          [
+            "1:601515:G:T",
+            "T"
+          ],
+          [
+            "1:606564:C:T",
+            "T"
+          ],
+          [
+            "1:668375:A:G",
+            "G"
+          ],
+          [
+            "1:690055:C:T",
+            "T"
+          ],
+          [
+            "1:690063:A:G",
+            "G"
+          ]
+        ],
+        "indel_both_fit_unsettled": [
+          "1:129971:G:GA",
+          "1:717447:G:GA",
+          "1:757414:C:CA",
+          "1:788358:A:ACT",
+          "1:810657:T:TAC",
+          "1:811448:A:AGGATTGCTGAC",
+          "1:816108:G:GA",
+          "1:822796:C:CCT"
+        ],
+        "indel_neither": [
+          "1:206412644:C:CT",
+          "7:73374436:C:CA",
+          "7:100958528:A:ATC",
+          "7:142383280:A:AATAT",
+          "7:142410597:G:GAT",
+          "7:142427952:A:AAT",
+          "7:142519402:T:TTA",
+          "8:2353835:C:CTATA"
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 92.9,
+        "ref_lookup_snv_first_pass": 0.511,
+        "ref_lookup_snv_warm": 0.385,
+        "ref_lookup_indel_left_shift": 0.3
+      }
+    },
+    {
+      "label": "OGS-00004",
+      "path": "/data/opengwasdb/stores/OGS-00004/store.opengwasdb",
+      "format_version": "0.2.2",
+      "indel_spelling": "reference_first",
+      "n_analyses": 9,
+      "n_variants": 23726262,
+      "n_snv_and_substitution_sites": 20353198,
+      "n_indel_sites": 3373064,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "left_shift_respelt": 1074,
+          "ref_is_a1": 3373064
+        },
+        "indel_named": {
+          "left_shift_respelt": 1074,
+          "ref_is_a1": 3373064
+        },
+        "snv": {
+          "ref_is_a1": 10163482,
+          "ref_is_a2": 10189707,
+          "strand_flip": 8
+        },
+        "snv_named": {
+          "ref_is_a1": 10163482,
+          "ref_is_a2": 10189707,
+          "strand_flip": 8
+        },
+        "snv_palindromic": {
+          "ref_is_a1": 1583571,
+          "ref_is_a2": 1584830
+        },
+        "snv_palindromic_named": {
+          "ref_is_a1": 1583571,
+          "ref_is_a2": 1584830
+        },
+        "substitution_snv": {
+          "ref_is_a2": 1
+        },
+        "substitution_snv_named": {
+          "ref_is_a2": 1
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:13110:A:G",
+            "G"
+          ],
+          [
+            "1:13116:G:T",
+            "T"
+          ],
+          [
+            "1:13273:C:G",
+            "G"
+          ],
+          [
+            "1:13550:A:G",
+            "G"
+          ],
+          [
+            "1:13613:A:T",
+            "T"
+          ],
+          [
+            "1:13649:C:G",
+            "G"
+          ],
+          [
+            "1:13668:A:G",
+            "G"
+          ],
+          [
+            "1:13752:C:T",
+            "T"
+          ]
+        ],
+        "snv_strand_flip": [
+          [
+            "1:143956445:C:T",
+            "A"
+          ],
+          [
+            "1:143956452:A:C",
+            "G"
+          ],
+          [
+            "1:143964914:A:G",
+            "C"
+          ],
+          [
+            "1:148809448:A:G",
+            "T"
+          ],
+          [
+            "1:148892307:A:C",
+            "T"
+          ],
+          [
+            "1:149002889:A:G",
+            "T"
+          ],
+          [
+            "10:45706531:A:G",
+            "T"
+          ],
+          [
+            "10:46462441:A:G",
+            "C"
+          ]
+        ],
+        "substitution_snv_ref_is_a2": [
+          [
+            "21:36676348:A:G",
+            "G"
+          ]
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 80.3,
+        "ref_lookup_snv_first_pass": 0.484,
+        "ref_lookup_snv_warm": 0.306,
+        "ref_lookup_indel_left_shift": 9.0
+      }
+    },
+    {
+      "label": "OGS-00017",
+      "path": "/data/opengwasdb/stores/OGS-00017/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "sorted",
+      "n_analyses": 2754,
+      "n_variants": 21549493,
+      "n_snv_and_substitution_sites": 19620525,
+      "n_indel_sites": 1928968,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "both_fit_unsettled": 1760483,
+          "ref_is_a1": 168485
+        },
+        "indel_named": {
+          "both_fit_unsettled": 1681221,
+          "ref_is_a1": 166649
+        },
+        "snv": {
+          "ref_is_a1": 9812263,
+          "ref_is_a2": 9808262
+        },
+        "snv_named": {
+          "ref_is_a1": 9693281,
+          "ref_is_a2": 9689464
+        },
+        "snv_palindromic": {
+          "ref_is_a1": 1537996,
+          "ref_is_a2": 1538734
+        },
+        "snv_palindromic_named": {
+          "ref_is_a1": 1516676,
+          "ref_is_a2": 1518042
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:13668:A:G",
+            "G"
+          ],
+          [
+            "1:14506:A:G",
+            "G"
+          ],
+          [
+            "1:14717:A:G",
+            "G"
+          ],
+          [
+            "1:14872:A:T",
+            "T"
+          ],
+          [
+            "1:15585:A:G",
+            "G"
+          ],
+          [
+            "1:16549:C:T",
+            "T"
+          ],
+          [
+            "1:16567:C:G",
+            "G"
+          ],
+          [
+            "1:16792:A:G",
+            "G"
+          ]
+        ],
+        "indel_both_fit_unsettled": [
+          "1:108395:C:CCTT",
+          "1:136145:T:TGC",
+          "1:280182:C:CTTTT",
+          "1:708414:T:TA",
+          "1:712576:T:TAA",
+          "1:713463:T:TATTA",
+          "1:736544:T:TG",
+          "1:758213:A:AT"
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 71.3,
+        "ref_lookup_snv_first_pass": 0.506,
+        "ref_lookup_snv_warm": 0.328,
+        "ref_lookup_indel_left_shift": 0.5
+      }
+    },
+    {
+      "label": "OGS-00009",
+      "path": "/data/opengwasdb/stores/OGS-00009/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "sorted",
+      "n_analyses": 2514,
+      "n_variants": 11191070,
+      "n_snv_and_substitution_sites": 10541407,
+      "n_indel_sites": 648392,
+      "off_primary": 1271,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "both_fit_unsettled": 610139,
+          "ref_is_a1": 38253
+        },
+        "snv": {
+          "genome_not_acgt": 15,
+          "neither": 30,
+          "ref_is_a1": 5271479,
+          "ref_is_a2": 5269825,
+          "strand_flip": 58
+        },
+        "snv_palindromic": {
+          "genome_not_acgt": 1,
+          "neither": 30,
+          "ref_is_a1": 813633,
+          "ref_is_a2": 811455
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:49298:C:T",
+            "T"
+          ],
+          [
+            "1:86028:C:T",
+            "T"
+          ],
+          [
+            "1:727242:A:G",
+            "G"
+          ],
+          [
+            "1:752833:G:T",
+            "T"
+          ],
+          [
+            "1:758443:C:G",
+            "G"
+          ],
+          [
+            "1:770502:A:G",
+            "G"
+          ],
+          [
+            "1:779216:C:T",
+            "T"
+          ],
+          [
+            "1:782105:A:C",
+            "C"
+          ]
+        ],
+        "snv_strand_flip": [
+          [
+            "1:12542874:G:T",
+            "C"
+          ],
+          [
+            "1:12777491:C:T",
+            "A"
+          ],
+          [
+            "1:12806763:A:G",
+            "T"
+          ],
+          [
+            "1:12807759:A:C",
+            "T"
+          ],
+          [
+            "1:13482278:C:T",
+            "G"
+          ],
+          [
+            "1:147588546:A:C",
+            "G"
+          ],
+          [
+            "1:150180625:A:C",
+            "G"
+          ],
+          [
+            "3:60803137:A:C",
+            "T"
+          ]
+        ],
+        "snv_neither": [
+          [
+            "1:12851576:A:T",
+            "C"
+          ],
+          [
+            "1:13107480:C:G",
+            "T"
+          ],
+          [
+            "1:103317081:A:T",
+            "G"
+          ],
+          [
+            "1:104862592:A:T",
+            "C"
+          ],
+          [
+            "1:121398694:A:T",
+            "G"
+          ],
+          [
+            "1:143660535:A:T",
+            "C"
+          ],
+          [
+            "1:143754338:A:T",
+            "C"
+          ],
+          [
+            "1:235078968:A:T",
+            "G"
+          ]
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 39.9,
+        "ref_lookup_snv_first_pass": 0.357,
+        "ref_lookup_snv_warm": 0.18,
+        "ref_lookup_indel_left_shift": 0.1
+      }
+    },
+    {
+      "label": "OGS-00005",
+      "path": "/data/opengwasdb/stores/OGS-00005/store.opengwasdb",
+      "format_version": "0.2.2",
+      "indel_spelling": "reference_first",
+      "n_analyses": 10,
+      "n_variants": 18483436,
+      "n_snv_and_substitution_sites": 14997394,
+      "n_indel_sites": 3486042,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "left_shift_respelt": 6,
+          "ref_is_a1": 3486041,
+          "ref_mismatch": 1
+        },
+        "indel_named": {
+          "left_shift_respelt": 6,
+          "ref_is_a1": 3486041,
+          "ref_mismatch": 1
+        },
+        "snv": {
+          "ref_is_a1": 7276818,
+          "ref_is_a2": 7720573,
+          "strand_flip": 3
+        },
+        "snv_named": {
+          "ref_is_a1": 7276818,
+          "ref_is_a2": 7720573,
+          "strand_flip": 3
+        },
+        "snv_palindromic": {
+          "ref_is_a1": 1105011,
+          "ref_is_a2": 1105955
+        },
+        "snv_palindromic_named": {
+          "ref_is_a1": 1105011,
+          "ref_is_a2": 1105955
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:10583:A:G",
+            "G"
+          ],
+          [
+            "1:13273:C:G",
+            "G"
+          ],
+          [
+            "1:13550:A:G",
+            "G"
+          ],
+          [
+            "1:13613:A:T",
+            "T"
+          ],
+          [
+            "1:13649:C:G",
+            "G"
+          ],
+          [
+            "1:13668:A:G",
+            "G"
+          ],
+          [
+            "1:13752:C:T",
+            "T"
+          ],
+          [
+            "1:13757:A:G",
+            "G"
+          ]
+        ],
+        "snv_strand_flip": [
+          [
+            "1:143956445:C:T",
+            "A"
+          ],
+          [
+            "10:46462441:A:G",
+            "C"
+          ],
+          [
+            "10:46462504:C:T",
+            "G"
+          ]
+        ],
+        "indel_ref_mismatch": [
+          "19:54219157:ACGT:A"
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 62.3,
+        "ref_lookup_snv_first_pass": 0.478,
+        "ref_lookup_snv_warm": 0.267,
+        "ref_lookup_indel_left_shift": 10.3
+      }
+    },
+    {
+      "label": "OGS-00011",
+      "path": "/data/opengwasdb/stores/OGS-00011/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "n_analyses": 3245,
+      "n_variants": 47920732,
+      "n_snv_and_substitution_sites": 41448394,
+      "n_indel_sites": 6472338,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "left_shift_respelt": 7770,
+          "ref_is_a1": 6472328,
+          "ref_mismatch": 10
+        },
+        "indel_named": {
+          "left_shift_respelt": 7770,
+          "ref_is_a1": 6471716,
+          "ref_mismatch": 10
+        },
+        "snv": {
+          "genome_not_acgt": 1339,
+          "neither": 36641,
+          "outside_contig": 373,
+          "ref_is_a1": 20447737,
+          "ref_is_a2": 20466863,
+          "strand_flip": 489046
+        },
+        "snv_named": {
+          "genome_not_acgt": 1339,
+          "neither": 36641,
+          "outside_contig": 373,
+          "ref_is_a1": 20447734,
+          "ref_is_a2": 20466856,
+          "strand_flip": 489046
+        },
+        "snv_palindromic": {
+          "genome_not_acgt": 222,
+          "neither": 36641,
+          "outside_contig": 49,
+          "ref_is_a1": 3253211,
+          "ref_is_a2": 3251496
+        },
+        "snv_palindromic_named": {
+          "genome_not_acgt": 222,
+          "neither": 36641,
+          "outside_contig": 49,
+          "ref_is_a1": 3253209,
+          "ref_is_a2": 3251495
+        },
+        "substitution": {
+          "neither": 14,
+          "ref_is_a1": 7,
+          "ref_is_a2": 7
+        },
+        "substitution_named": {
+          "neither": 14,
+          "ref_is_a1": 7,
+          "ref_is_a2": 7
+        },
+        "substitution_snv": {
+          "genome_not_acgt": 1,
+          "neither": 250,
+          "ref_is_a1": 2565,
+          "ref_is_a2": 2452,
+          "strand_flip": 1099
+        },
+        "substitution_snv_named": {
+          "genome_not_acgt": 1,
+          "neither": 250,
+          "ref_is_a1": 2565,
+          "ref_is_a2": 2452,
+          "strand_flip": 1099
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:10037:C:T",
+            "T"
+          ],
+          [
+            "1:10049:C:T",
+            "T"
+          ],
+          [
+            "1:10203:A:C",
+            "C"
+          ],
+          [
+            "1:10352:C:T",
+            "T"
+          ],
+          [
+            "1:10523:C:T",
+            "T"
+          ],
+          [
+            "1:10583:A:G",
+            "G"
+          ],
+          [
+            "1:10623:C:T",
+            "T"
+          ],
+          [
+            "1:10745:C:G",
+            "G"
+          ]
+        ],
+        "snv_neither": [
+          [
+            "1:10174:A:T",
+            "C"
+          ],
+          [
+            "1:10670:A:T",
+            "C"
+          ],
+          [
+            "1:10851:A:T",
+            "G"
+          ],
+          [
+            "1:11103:A:T",
+            "C"
+          ],
+          [
+            "1:11320:C:G",
+            "T"
+          ],
+          [
+            "1:11585:C:G",
+            "T"
+          ],
+          [
+            "1:11634:C:G",
+            "A"
+          ],
+          [
+            "1:11933:C:G",
+            "A"
+          ]
+        ],
+        "snv_strand_flip": [
+          [
+            "1:10389:C:T",
+            "A"
+          ],
+          [
+            "1:10397:A:G",
+            "C"
+          ],
+          [
+            "1:10467:A:G",
+            "C"
+          ],
+          [
+            "1:10705:C:T",
+            "A"
+          ],
+          [
+            "1:10711:C:T",
+            "A"
+          ],
+          [
+            "1:10856:C:T",
+            "G"
+          ],
+          [
+            "1:10932:C:T",
+            "G"
+          ],
+          [
+            "1:10980:A:C",
+            "G"
+          ]
+        ],
+        "substitution_snv_ref_is_a2": [
+          [
+            "1:1875912:A:T",
+            "T"
+          ],
+          [
+            "1:1948942:C:T",
+            "T"
+          ],
+          [
+            "1:2915741:C:T",
+            "T"
+          ],
+          [
+            "1:2950102:A:C",
+            "C"
+          ],
+          [
+            "1:3023858:C:T",
+            "T"
+          ],
+          [
+            "1:4154904:A:T",
+            "T"
+          ],
+          [
+            "1:4496603:C:T",
+            "T"
+          ],
+          [
+            "1:5008350:G:T",
+            "T"
+          ]
+        ],
+        "substitution_snv_ref_is_a1": [
+          [
+            "1:1875917:A:T",
+            "A"
+          ],
+          [
+            "1:1948943:C:T",
+            "C"
+          ],
+          [
+            "1:2915751:C:T",
+            "C"
+          ],
+          [
+            "1:3023852:C:T",
+            "C"
+          ],
+          [
+            "1:3708948:C:G",
+            "C"
+          ],
+          [
+            "1:4154905:A:T",
+            "A"
+          ],
+          [
+            "1:4496607:C:T",
+            "C"
+          ],
+          [
+            "1:5008351:G:T",
+            "G"
+          ]
+        ],
+        "substitution_snv_strand_flip": [
+          [
+            "1:2950103:A:C",
+            "G"
+          ],
+          [
+            "1:5953076:A:G",
+            "T"
+          ],
+          [
+            "1:5953081:A:G",
+            "T"
+          ],
+          [
+            "1:7133461:A:C",
+            "T"
+          ],
+          [
+            "1:9060553:C:T",
+            "A"
+          ],
+          [
+            "1:9408221:G:T",
+            "A"
+          ],
+          [
+            "1:9931228:C:T",
+            "A"
+          ],
+          [
+            "1:9931232:C:T",
+            "A"
+          ]
+        ],
+        "substitution_snv_neither": [
+          [
+            "1:3708950:C:G",
+            "T"
+          ],
+          [
+            "1:15040952:C:G",
+            "T"
+          ],
+          [
+            "1:23961325:C:G",
+            "A"
+          ],
+          [
+            "1:24589303:C:G",
+            "A"
+          ],
+          [
+            "1:46609118:A:T",
+            "C"
+          ],
+          [
+            "1:66236613:C:G",
+            "T"
+          ],
+          [
+            "1:66236617:C:G",
+            "T"
+          ],
+          [
+            "1:96359453:A:T",
+            "G"
+          ]
+        ],
+        "substitution_ref_is_a1": [
+          [
+            "4:76301779:AA:TC",
+            "AA"
+          ],
+          [
+            "6:24425632:GC:TT",
+            "GC"
+          ],
+          [
+            "6:32708576:ACC:GCT",
+            "ACC"
+          ],
+          [
+            "6:66236766:GAT:TAC",
+            "GAT"
+          ],
+          [
+            "8:11846787:GCT:TCC",
+            "GCT"
+          ],
+          [
+            "13:49387400:ACA:GCG",
+            "ACA"
+          ],
+          [
+            "13:102054525:AG:TT",
+            "AG"
+          ]
+        ],
+        "substitution_neither": [
+          [
+            "4:76301780:AA:TC",
+            "AC"
+          ],
+          [
+            "6:24425633:GC:TT",
+            "CA"
+          ],
+          [
+            "6:31348874:CC:GT",
+            "TG"
+          ],
+          [
+            "6:31381102:CA:TG",
+            "GC"
+          ],
+          [
+            "6:32375319:CA:TG",
+            "GT"
+          ],
+          [
+            "6:32459534:CC:TT",
+            "TC"
+          ],
+          [
+            "6:32708578:ACC:GCT",
+            "CTC"
+          ],
+          [
+            "6:66236768:GAT:TAC",
+            "TTT"
+          ]
+        ],
+        "substitution_ref_is_a2": [
+          [
+            "6:31348873:CC:GT",
+            "GT"
+          ],
+          [
+            "6:32375318:CA:TG",
+            "TG"
+          ],
+          [
+            "6:32433484:ATC:GTT",
+            "GTT"
+          ],
+          [
+            "6:32459533:CC:TT",
+            "TT"
+          ],
+          [
+            "6:32702040:CGCCATTGAAGTGAGTAGGACT:TGCCATTGAACTGAGTGGGATG",
+            "TGCCATTGAACTGAGTGGGATG"
+          ],
+          [
+            "12:52466855:CGA:TGT",
+            "TGT"
+          ],
+          [
+            "22:41214663:CA:TG",
+            "TG"
+          ]
+        ],
+        "substitution_snv_genome_not_acgt": [
+          [
+            "15:192393:A:T",
+            "N"
+          ]
+        ],
+        "indel_ref_mismatch": [
+          "1:145895411:GTCTC:G",
+          "1:148965464:AC:A",
+          "1:206099604:CAGT:C",
+          "10:45972189:CG:C",
+          "11:65945725:CCCCGTCGGTGT:C",
+          "19:37886751:TCCTCCTCCTCCTCCCTTA:T",
+          "19:54219157:ACGT:A",
+          "21:10567813:TAA:T"
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 162.9,
+        "ref_lookup_snv_first_pass": 0.745,
+        "ref_lookup_snv_warm": 0.541,
+        "ref_lookup_indel_left_shift": 15.9
+      }
+    },
+    {
+      "label": "OGS-00012",
+      "path": "/data/opengwasdb/stores/OGS-00012/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "sorted",
+      "n_analyses": 1669,
+      "n_variants": 20548967,
+      "n_snv_and_substitution_sites": 19254615,
+      "n_indel_sites": 1294352,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "both_fit_unsettled": 1204846,
+          "left_shift_respelt": 157,
+          "neither": 12,
+          "ref_is_a1": 89494
+        },
+        "indel_named": {
+          "both_fit_unsettled": 961679,
+          "left_shift_respelt": 157,
+          "neither": 12,
+          "ref_is_a1": 73699
+        },
+        "snv": {
+          "ref_is_a1": 9627386,
+          "ref_is_a2": 9627229
+        },
+        "snv_named": {
+          "ref_is_a1": 9551018,
+          "ref_is_a2": 9551499
+        },
+        "snv_palindromic": {
+          "ref_is_a1": 1457574,
+          "ref_is_a2": 1456749
+        },
+        "snv_palindromic_named": {
+          "ref_is_a1": 1443505,
+          "ref_is_a2": 1442791
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:133166:A:G",
+            "G"
+          ],
+          [
+            "1:631430:A:G",
+            "G"
+          ],
+          [
+            "1:668375:A:G",
+            "G"
+          ],
+          [
+            "1:727242:A:G",
+            "G"
+          ],
+          [
+            "1:752833:G:T",
+            "T"
+          ],
+          [
+            "1:756164:A:T",
+            "T"
+          ],
+          [
+            "1:758443:C:G",
+            "G"
+          ],
+          [
+            "1:770502:A:G",
+            "G"
+          ]
+        ],
+        "indel_both_fit_unsettled": [
+          "1:689868:C:CA",
+          "1:757414:C:CA",
+          "1:811448:A:AGGATTGCTGAC",
+          "1:816108:G:GA",
+          "1:824220:A:AGT",
+          "1:825677:T:TCTGCTAGTACCTGCTGA",
+          "1:828881:T:TCA",
+          "1:833758:C:CAT"
+        ],
+        "indel_neither": [
+          "7:73374436:C:CA",
+          "7:100958528:A:ATC",
+          "7:142427952:A:AAT",
+          "8:116205117:A:ATTC",
+          "9:133325713:C:CA",
+          "13:100973572:A:ATAAT",
+          "14:22556693:T:TC",
+          "15:22986147:T:TTA"
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 71.4,
+        "ref_lookup_snv_first_pass": 0.427,
+        "ref_lookup_snv_warm": 0.299,
+        "ref_lookup_indel_left_shift": 0.3
+      }
+    },
+    {
+      "label": "OGS-00015",
+      "path": "/data/opengwasdb/stores/OGS-00015/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "sorted",
+      "n_analyses": 241,
+      "n_variants": 11650615,
+      "n_snv_and_substitution_sites": 9417976,
+      "n_indel_sites": 2232639,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "both_fit_unsettled": 1978041,
+          "left_shift_respelt": 71,
+          "neither": 8,
+          "ref_is_a1": 254588,
+          "ref_is_a2": 2
+        },
+        "indel_named": {
+          "both_fit_unsettled": 563859,
+          "left_shift_respelt": 68,
+          "neither": 8,
+          "ref_is_a1": 49164
+        },
+        "snv": {
+          "ref_is_a1": 4705252,
+          "ref_is_a2": 4712724
+        },
+        "snv_named": {
+          "ref_is_a1": 4362234,
+          "ref_is_a2": 4360644
+        },
+        "snv_palindromic": {
+          "ref_is_a1": 755133,
+          "ref_is_a2": 762408
+        },
+        "snv_palindromic_named": {
+          "ref_is_a1": 686543,
+          "ref_is_a2": 685580
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:16103:G:T",
+            "T"
+          ],
+          [
+            "1:16125:G:T",
+            "T"
+          ],
+          [
+            "1:16257:C:G",
+            "G"
+          ],
+          [
+            "1:16378:C:T",
+            "T"
+          ],
+          [
+            "1:16487:C:T",
+            "T"
+          ],
+          [
+            "1:16571:A:G",
+            "G"
+          ],
+          [
+            "1:16631:C:T",
+            "T"
+          ],
+          [
+            "1:16688:A:G",
+            "G"
+          ]
+        ],
+        "indel_both_fit_unsettled": [
+          "1:757414:C:CA",
+          "1:786344:A:AT",
+          "1:793978:G:GA",
+          "1:816108:G:GA",
+          "1:828881:T:TCA",
+          "1:833758:C:CAT",
+          "1:843930:T:TGA",
+          "1:851689:C:CAG"
+        ],
+        "indel_neither": [
+          "7:73374436:C:CA",
+          "7:142427952:A:AAT",
+          "9:133325713:C:CA",
+          "13:100973572:A:ATAAT",
+          "14:22556693:T:TC",
+          "15:22986147:T:TTA",
+          "17:36779983:A:ATTTCTT",
+          "22:27688775:C:CT"
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 38.7,
+        "ref_lookup_snv_first_pass": 0.313,
+        "ref_lookup_snv_warm": 0.171,
+        "ref_lookup_indel_left_shift": 0.7
+      }
+    },
+    {
+      "label": "OGS-00003",
+      "path": "/data/opengwasdb/stores/OGS-00003/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "n_analyses": 10,
+      "n_variants": 21327043,
+      "n_snv_and_substitution_sites": 19382745,
+      "n_indel_sites": 1944298,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "ref_is_a1": 1944298
+        },
+        "indel_named": {
+          "ref_is_a1": 1944298
+        },
+        "snv": {
+          "ref_is_a1": 9693281,
+          "ref_is_a2": 9689464
+        },
+        "snv_named": {
+          "ref_is_a1": 9693281,
+          "ref_is_a2": 9689464
+        },
+        "snv_palindromic": {
+          "ref_is_a1": 1516676,
+          "ref_is_a2": 1518042
+        },
+        "snv_palindromic_named": {
+          "ref_is_a1": 1516676,
+          "ref_is_a2": 1518042
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:13668:A:G",
+            "G"
+          ],
+          [
+            "1:14506:A:G",
+            "G"
+          ],
+          [
+            "1:14717:A:G",
+            "G"
+          ],
+          [
+            "1:14872:A:T",
+            "T"
+          ],
+          [
+            "1:15585:A:G",
+            "G"
+          ],
+          [
+            "1:16549:C:T",
+            "T"
+          ],
+          [
+            "1:16567:C:G",
+            "G"
+          ],
+          [
+            "1:16792:A:G",
+            "G"
+          ]
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 75.9,
+        "ref_lookup_snv_first_pass": 0.456,
+        "ref_lookup_snv_warm": 0.291,
+        "ref_lookup_indel_left_shift": 5.0
+      }
+    },
+    {
+      "label": "OGS-00033",
+      "path": "/data/opengwasdb/stores/OGS-00033/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "n_analyses": 193,
+      "n_variants": 35073658,
+      "n_snv_and_substitution_sites": 29628379,
+      "n_indel_sites": 5445279,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "left_shift_respelt": 3597,
+          "ref_is_a1": 5445274,
+          "ref_mismatch": 5
+        },
+        "indel_named": {
+          "left_shift_respelt": 3596,
+          "ref_is_a1": 5088847,
+          "ref_mismatch": 5
+        },
+        "snv": {
+          "genome_not_acgt": 246,
+          "neither": 157,
+          "outside_contig": 18,
+          "ref_is_a1": 14765396,
+          "ref_is_a2": 14838495,
+          "strand_flip": 24066
+        },
+        "snv_named": {
+          "genome_not_acgt": 246,
+          "neither": 157,
+          "outside_contig": 18,
+          "ref_is_a1": 14639920,
+          "ref_is_a2": 14712561,
+          "strand_flip": 24066
+        },
+        "snv_palindromic": {
+          "genome_not_acgt": 36,
+          "neither": 157,
+          "outside_contig": 2,
+          "ref_is_a1": 2343078,
+          "ref_is_a2": 2355243
+        },
+        "snv_palindromic_named": {
+          "genome_not_acgt": 36,
+          "neither": 157,
+          "outside_contig": 2,
+          "ref_is_a1": 2314135,
+          "ref_is_a2": 2319176
+        },
+        "substitution_snv": {
+          "ref_is_a1": 1
+        },
+        "substitution_snv_named": {
+          "ref_is_a1": 1
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:10138:C:T",
+            "T"
+          ],
+          [
+            "1:10163:C:T",
+            "T"
+          ],
+          [
+            "1:10169:C:T",
+            "T"
+          ],
+          [
+            "1:10180:C:T",
+            "T"
+          ],
+          [
+            "1:10186:C:T",
+            "T"
+          ],
+          [
+            "1:10222:C:T",
+            "T"
+          ],
+          [
+            "1:10228:C:T",
+            "T"
+          ],
+          [
+            "1:10235:A:T",
+            "T"
+          ]
+        ],
+        "snv_strand_flip": [
+          [
+            "1:10705:C:T",
+            "A"
+          ],
+          [
+            "1:12887:A:G",
+            "T"
+          ],
+          [
+            "1:13163:C:T",
+            "G"
+          ],
+          [
+            "1:13178:C:T",
+            "G"
+          ],
+          [
+            "1:13449:A:G",
+            "C"
+          ],
+          [
+            "1:13598:C:T",
+            "G"
+          ],
+          [
+            "1:13797:G:T",
+            "A"
+          ],
+          [
+            "1:14319:A:G",
+            "C"
+          ]
+        ],
+        "snv_neither": [
+          [
+            "1:10851:A:T",
+            "G"
+          ],
+          [
+            "1:13299:C:G",
+            "A"
+          ],
+          [
+            "1:20102:A:T",
+            "G"
+          ],
+          [
+            "1:20104:A:T",
+            "G"
+          ],
+          [
+            "1:27823:A:T",
+            "C"
+          ],
+          [
+            "1:78137:A:T",
+            "G"
+          ],
+          [
+            "1:81728:C:G",
+            "A"
+          ],
+          [
+            "1:90435:C:G",
+            "T"
+          ]
+        ],
+        "substitution_snv_ref_is_a1": [
+          [
+            "12:76193931:A:T",
+            "A"
+          ]
+        ],
+        "indel_ref_mismatch": [
+          "11:65945725:CCCCGTCGGTGT:C",
+          "14:22163780:GTCT:G",
+          "19:37886751:TCCTCCTCCTCCTCCCTTA:T",
+          "X:663852:AG:A",
+          "X:1737079:AG:A"
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 112.6,
+        "ref_lookup_snv_first_pass": 0.555,
+        "ref_lookup_snv_warm": 0.418,
+        "ref_lookup_indel_left_shift": 14.7
+      }
+    },
+    {
+      "label": "OGS-00032",
+      "path": "/data/opengwasdb/stores/OGS-00032/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "n_analyses": 369,
+      "n_variants": 18286586,
+      "n_snv_and_substitution_sites": 14884813,
+      "n_indel_sites": 3401773,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "left_shift_respelt": 3926,
+          "ref_is_a1": 3401772,
+          "ref_mismatch": 1
+        },
+        "indel_named": {
+          "left_shift_respelt": 3923,
+          "ref_is_a1": 3193782,
+          "ref_mismatch": 1
+        },
+        "snv": {
+          "genome_not_acgt": 99,
+          "neither": 54,
+          "outside_contig": 5,
+          "ref_is_a1": 7425469,
+          "ref_is_a2": 7449737,
+          "strand_flip": 9402
+        },
+        "snv_named": {
+          "genome_not_acgt": 99,
+          "neither": 54,
+          "outside_contig": 5,
+          "ref_is_a1": 7333940,
+          "ref_is_a2": 7351957,
+          "strand_flip": 9402
+        },
+        "snv_palindromic": {
+          "genome_not_acgt": 13,
+          "neither": 54,
+          "outside_contig": 1,
+          "ref_is_a1": 1194905,
+          "ref_is_a2": 1207450
+        },
+        "snv_palindromic_named": {
+          "genome_not_acgt": 13,
+          "neither": 54,
+          "outside_contig": 1,
+          "ref_is_a1": 1174873,
+          "ref_is_a2": 1182546
+        },
+        "substitution_snv": {
+          "ref_is_a1": 24,
+          "ref_is_a2": 23
+        },
+        "substitution_snv_named": {
+          "ref_is_a1": 24,
+          "ref_is_a2": 23
+        }
+      },
+      "examples": {
+        "snv_strand_flip": [
+          [
+            "1:10705:C:T",
+            "A"
+          ],
+          [
+            "1:10705:G:T",
+            "A"
+          ],
+          [
+            "1:13797:G:T",
+            "A"
+          ],
+          [
+            "1:14971:A:G",
+            "C"
+          ],
+          [
+            "1:15031:C:T",
+            "G"
+          ],
+          [
+            "1:15339:A:G",
+            "C"
+          ],
+          [
+            "1:15761:C:T",
+            "A"
+          ],
+          [
+            "1:15811:A:G",
+            "T"
+          ]
+        ],
+        "snv_ref_is_a2": [
+          [
+            "1:12986:C:G",
+            "G"
+          ],
+          [
+            "1:13110:A:G",
+            "G"
+          ],
+          [
+            "1:13116:G:T",
+            "T"
+          ],
+          [
+            "1:13273:C:G",
+            "G"
+          ],
+          [
+            "1:13613:A:T",
+            "T"
+          ],
+          [
+            "1:13649:C:G",
+            "G"
+          ],
+          [
+            "1:13752:C:T",
+            "T"
+          ],
+          [
+            "1:14354:A:C",
+            "C"
+          ]
+        ],
+        "substitution_snv_ref_is_a2": [
+          [
+            "1:115619002:A:T",
+            "T"
+          ],
+          [
+            "1:115699256:A:G",
+            "G"
+          ],
+          [
+            "1:115766946:A:T",
+            "T"
+          ],
+          [
+            "1:117043547:A:G",
+            "G"
+          ],
+          [
+            "1:118636568:C:T",
+            "T"
+          ],
+          [
+            "1:119292826:C:T",
+            "T"
+          ],
+          [
+            "2:29146994:G:T",
+            "T"
+          ],
+          [
+            "2:29926054:C:G",
+            "G"
+          ]
+        ],
+        "substitution_snv_ref_is_a1": [
+          [
+            "1:117682659:C:T",
+            "C"
+          ],
+          [
+            "2:28192395:C:T",
+            "C"
+          ],
+          [
+            "2:28318268:A:G",
+            "A"
+          ],
+          [
+            "2:30689883:C:T",
+            "C"
+          ],
+          [
+            "2:105647896:C:G",
+            "C"
+          ],
+          [
+            "2:106221522:A:C",
+            "A"
+          ],
+          [
+            "2:107274487:A:T",
+            "A"
+          ],
+          [
+            "2:108450881:C:T",
+            "C"
+          ]
+        ],
+        "snv_neither": [
+          [
+            "1:149054278:C:G",
+            "T"
+          ],
+          [
+            "1:149058929:A:T",
+            "C"
+          ],
+          [
+            "1:149073426:C:G",
+            "T"
+          ],
+          [
+            "1:149082942:A:T",
+            "G"
+          ],
+          [
+            "2:241807876:C:G",
+            "T"
+          ],
+          [
+            "3:57396609:A:T",
+            "C"
+          ],
+          [
+            "3:195491119:C:G",
+            "T"
+          ],
+          [
+            "3:195494433:A:T",
+            "C"
+          ]
+        ],
+        "indel_ref_mismatch": [
+          "19:37886751:TCCTCCTCCTCCTCCCTTA:T"
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 61.0,
+        "ref_lookup_snv_first_pass": 0.413,
+        "ref_lookup_snv_warm": 0.244,
+        "ref_lookup_indel_left_shift": 7.9
+      }
+    },
+    {
+      "label": "OGS-00024",
+      "path": "/data/opengwasdb/stores/OGS-00024/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "n_analyses": 1034,
+      "n_variants": 12703501,
+      "n_snv_and_substitution_sites": 10493312,
+      "n_indel_sites": 2210189,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "left_shift_respelt": 2,
+          "ref_is_a1": 2210189
+        },
+        "snv": {
+          "ref_is_a1": 5243555,
+          "ref_is_a2": 5249757
+        },
+        "snv_named": {
+          "ref_is_a1": 3377488,
+          "ref_is_a2": 3377867
+        },
+        "snv_palindromic": {
+          "ref_is_a1": 842891,
+          "ref_is_a2": 851668
+        },
+        "snv_palindromic_named": {
+          "ref_is_a1": 523826,
+          "ref_is_a2": 523258
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:16103:G:T",
+            "T"
+          ],
+          [
+            "1:16125:G:T",
+            "T"
+          ],
+          [
+            "1:16257:C:G",
+            "G"
+          ],
+          [
+            "1:16280:C:T",
+            "T"
+          ],
+          [
+            "1:16378:C:T",
+            "T"
+          ],
+          [
+            "1:16495:C:G",
+            "G"
+          ],
+          [
+            "1:16571:A:G",
+            "G"
+          ],
+          [
+            "1:16682:A:G",
+            "G"
+          ]
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 42.9,
+        "ref_lookup_snv_first_pass": 0.353,
+        "ref_lookup_snv_warm": 0.196,
+        "ref_lookup_indel_left_shift": 6.4
+      }
+    },
+    {
+      "label": "OGS-00006",
+      "path": "/data/opengwasdb/stores/OGS-00006/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "n_analyses": 1400,
+      "n_variants": 12058872,
+      "n_snv_and_substitution_sites": 11587649,
+      "n_indel_sites": 471223,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "ref_is_a1": 471223
+        },
+        "snv": {
+          "ref_is_a1": 5795949,
+          "ref_is_a2": 5791700
+        },
+        "snv_named": {
+          "ref_is_a1": 5748033,
+          "ref_is_a2": 5743807
+        },
+        "snv_palindromic": {
+          "ref_is_a1": 888697,
+          "ref_is_a2": 886505
+        },
+        "snv_palindromic_named": {
+          "ref_is_a1": 880101,
+          "ref_is_a2": 878040
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:598941:A:G",
+            "G"
+          ],
+          [
+            "1:708216:C:T",
+            "T"
+          ],
+          [
+            "1:709040:C:T",
+            "T"
+          ],
+          [
+            "1:722700:A:G",
+            "G"
+          ],
+          [
+            "1:727233:A:G",
+            "G"
+          ],
+          [
+            "1:727242:A:G",
+            "G"
+          ],
+          [
+            "1:729272:A:G",
+            "G"
+          ],
+          [
+            "1:732994:A:G",
+            "G"
+          ]
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 39.8,
+        "ref_lookup_snv_first_pass": 0.317,
+        "ref_lookup_snv_warm": 0.188,
+        "ref_lookup_indel_left_shift": 1.2
+      }
+    },
+    {
+      "label": "OGS-00027",
+      "path": "/data/opengwasdb/stores/OGS-00027/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "n_analyses": 19250,
+      "n_variants": 8925496,
+      "n_snv_and_substitution_sites": 8925496,
+      "n_indel_sites": 0,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "snv": {
+          "genome_not_acgt": 15,
+          "neither": 4,
+          "ref_is_a1": 4460023,
+          "ref_is_a2": 4465437,
+          "strand_flip": 17
+        },
+        "snv_named": {
+          "genome_not_acgt": 15,
+          "neither": 4,
+          "ref_is_a1": 4460023,
+          "ref_is_a2": 4465437,
+          "strand_flip": 17
+        },
+        "snv_palindromic": {
+          "genome_not_acgt": 1,
+          "neither": 4,
+          "ref_is_a1": 542021,
+          "ref_is_a2": 541629
+        },
+        "snv_palindromic_named": {
+          "genome_not_acgt": 1,
+          "neither": 4,
+          "ref_is_a1": 542021,
+          "ref_is_a2": 541629
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:96150:A:G",
+            "G"
+          ],
+          [
+            "1:135203:A:G",
+            "G"
+          ],
+          [
+            "1:271038:G:T",
+            "T"
+          ],
+          [
+            "1:599165:A:G",
+            "G"
+          ],
+          [
+            "1:683083:A:G",
+            "G"
+          ],
+          [
+            "1:727242:A:G",
+            "G"
+          ],
+          [
+            "1:766455:C:T",
+            "T"
+          ],
+          [
+            "1:770502:A:G",
+            "G"
+          ]
+        ],
+        "snv_strand_flip": [
+          [
+            "1:13482278:C:T",
+            "G"
+          ],
+          [
+            "1:147940565:A:G",
+            "T"
+          ],
+          [
+            "1:149079490:A:G",
+            "C"
+          ],
+          [
+            "3:195473456:A:G",
+            "C"
+          ],
+          [
+            "6:113868324:A:G",
+            "C"
+          ],
+          [
+            "6:170237776:A:G",
+            "T"
+          ],
+          [
+            "7:73338458:A:C",
+            "G"
+          ],
+          [
+            "7:101646215:C:T",
+            "G"
+          ]
+        ],
+        "snv_neither": [
+          [
+            "1:235078968:A:T",
+            "G"
+          ],
+          [
+            "7:72710965:A:T",
+            "G"
+          ],
+          [
+            "8:2133617:C:G",
+            "T"
+          ],
+          [
+            "14:22572681:C:G",
+            "T"
+          ]
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 31.3,
+        "ref_lookup_snv_first_pass": 0.291,
+        "ref_lookup_snv_warm": 0.163,
+        "ref_lookup_indel_left_shift": 0.0
+      }
+    },
+    {
+      "label": "OGS-00025",
+      "path": "/data/opengwasdb/stores/OGS-00025/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "n_analyses": 1038,
+      "n_variants": 2293885,
+      "n_snv_and_substitution_sites": 1878304,
+      "n_indel_sites": 415581,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "left_shift_respelt": 3,
+          "ref_is_a1": 415581
+        },
+        "snv": {
+          "ref_is_a1": 937322,
+          "ref_is_a2": 940982
+        },
+        "snv_named": {
+          "ref_is_a1": 564549,
+          "ref_is_a2": 564893
+        },
+        "snv_palindromic": {
+          "ref_is_a1": 150484,
+          "ref_is_a2": 153254
+        },
+        "snv_palindromic_named": {
+          "ref_is_a1": 84712,
+          "ref_is_a2": 85066
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:727242:A:G",
+            "G"
+          ],
+          [
+            "1:925474:C:T",
+            "T"
+          ],
+          [
+            "1:932733:A:G",
+            "G"
+          ],
+          [
+            "1:1070843:A:G",
+            "G"
+          ],
+          [
+            "1:1071610:A:G",
+            "G"
+          ],
+          [
+            "1:1071751:A:C",
+            "C"
+          ],
+          [
+            "1:1072052:A:G",
+            "G"
+          ],
+          [
+            "1:1073854:C:T",
+            "T"
+          ]
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 6.5,
+        "ref_lookup_snv_first_pass": 0.09,
+        "ref_lookup_snv_warm": 0.027,
+        "ref_lookup_indel_left_shift": 1.0
+      }
+    },
+    {
+      "label": "OGS-00026",
+      "path": "/data/opengwasdb/stores/OGS-00026/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "n_analyses": 971,
+      "n_variants": 2746673,
+      "n_snv_and_substitution_sites": 2260189,
+      "n_indel_sites": 486484,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "left_shift_respelt": 1,
+          "ref_is_a1": 486484
+        },
+        "snv": {
+          "ref_is_a1": 1126550,
+          "ref_is_a2": 1133639
+        },
+        "snv_named": {
+          "ref_is_a1": 639506,
+          "ref_is_a2": 643659
+        },
+        "snv_palindromic": {
+          "ref_is_a1": 184631,
+          "ref_is_a2": 187490
+        },
+        "snv_palindromic_named": {
+          "ref_is_a1": 97679,
+          "ref_is_a2": 98050
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:16257:C:G",
+            "G"
+          ],
+          [
+            "1:16378:C:T",
+            "T"
+          ],
+          [
+            "1:16487:C:T",
+            "T"
+          ],
+          [
+            "1:16495:C:G",
+            "G"
+          ],
+          [
+            "1:16571:A:G",
+            "G"
+          ],
+          [
+            "1:16682:A:G",
+            "G"
+          ],
+          [
+            "1:16688:A:G",
+            "G"
+          ],
+          [
+            "1:16719:A:T",
+            "T"
+          ]
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 11.5,
+        "ref_lookup_snv_first_pass": 0.114,
+        "ref_lookup_snv_warm": 0.038,
+        "ref_lookup_indel_left_shift": 1.1
+      }
+    },
+    {
+      "label": "OGS-00001",
+      "path": "/data/opengwasdb/stores/OGS-00001/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "n_analyses": 10,
+      "n_variants": 118103,
+      "n_snv_and_substitution_sites": 102001,
+      "n_indel_sites": 16102,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "indel": {
+          "ref_is_a1": 16102
+        },
+        "snv": {
+          "ref_is_a1": 51241,
+          "ref_is_a2": 50759,
+          "strand_flip": 1
+        },
+        "snv_named": {
+          "ref_is_a1": 43345,
+          "ref_is_a2": 43030,
+          "strand_flip": 1
+        },
+        "snv_palindromic": {
+          "ref_is_a1": 7119,
+          "ref_is_a2": 7385
+        },
+        "snv_palindromic_named": {
+          "ref_is_a1": 5233,
+          "ref_is_a2": 5425
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:108353865:A:G",
+            "G"
+          ],
+          [
+            "1:108354052:C:T",
+            "T"
+          ],
+          [
+            "1:108354137:A:G",
+            "G"
+          ],
+          [
+            "1:108354499:A:G",
+            "G"
+          ],
+          [
+            "1:108354840:C:T",
+            "T"
+          ],
+          [
+            "1:108355157:A:G",
+            "G"
+          ],
+          [
+            "1:108355280:A:G",
+            "G"
+          ],
+          [
+            "1:108355327:C:T",
+            "T"
+          ]
+        ],
+        "snv_strand_flip": [
+          [
+            "19:44482914:A:C",
+            "T"
+          ]
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 0.3,
+        "ref_lookup_snv_first_pass": 0.002,
+        "ref_lookup_snv_warm": 0.001,
+        "ref_lookup_indel_left_shift": 0.0
+      }
+    },
+    {
+      "label": "OGS-00007",
+      "path": "/data/opengwasdb/stores/OGS-00007/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "n_analyses": 10,
+      "n_variants": 159816,
+      "n_snv_and_substitution_sites": 159816,
+      "n_indel_sites": 0,
+      "off_primary": 0,
+      "snvs_not_sorted_today": 0,
+      "counts": {
+        "snv": {
+          "ref_is_a1": 79586,
+          "ref_is_a2": 80225,
+          "strand_flip": 5
+        },
+        "snv_named": {
+          "ref_is_a1": 79586,
+          "ref_is_a2": 80225,
+          "strand_flip": 5
+        },
+        "snv_palindromic": {
+          "ref_is_a1": 11702,
+          "ref_is_a2": 11551
+        },
+        "snv_palindromic_named": {
+          "ref_is_a1": 11702,
+          "ref_is_a2": 11551
+        }
+      },
+      "examples": {
+        "snv_ref_is_a2": [
+          [
+            "1:1957917:A:C",
+            "C"
+          ],
+          [
+            "1:3996404:C:G",
+            "G"
+          ],
+          [
+            "1:25865979:C:T",
+            "T"
+          ],
+          [
+            "1:25871146:A:G",
+            "G"
+          ],
+          [
+            "1:25872008:A:G",
+            "G"
+          ],
+          [
+            "1:25872231:A:G",
+            "G"
+          ],
+          [
+            "1:25872843:A:G",
+            "G"
+          ],
+          [
+            "1:25874673:A:G",
+            "G"
+          ]
+        ],
+        "snv_strand_flip": [
+          [
+            "17:996855:A:G",
+            "C"
+          ],
+          [
+            "17:996943:A:G",
+            "C"
+          ],
+          [
+            "17:1025402:C:T",
+            "G"
+          ],
+          [
+            "17:1635646:C:T",
+            "G"
+          ],
+          [
+            "17:1636441:A:G",
+            "C"
+          ]
+        ]
+      },
+      "seconds": {
+        "read_variant_table": 0.4,
+        "ref_lookup_snv_first_pass": 0.005,
+        "ref_lookup_snv_warm": 0.002,
+        "ref_lookup_indel_left_shift": 0.0
+      }
+    }
+  ]
+}
