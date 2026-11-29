@@ -11,6 +11,7 @@ refuse the developer's editable install are exercised here.
 from __future__ import annotations
 
 import io
+import re
 import tarfile
 import zipfile
 from pathlib import Path
@@ -233,12 +234,96 @@ def test_anything_but_one_sdist_and_one_wheel_is_refused(tmp_path: Path) -> None
         check_distributions.find_archives(dist)
 
 
+#: The comment that marks epic #525's git pin of ogquery as temporary (pyproject.toml).
+_TEMPORARY_PIN = "TEMPORARY (epic #525)"
+
+
+def _ogquery_pin(pyproject: str) -> tuple[str, frozenset[str]]:
+    """The comment block directly above `[project]`'s unconditional ogquery requirement,
+    and that requirement's specifiers."""
+    lines = pyproject.splitlines()
+    (at,) = [i for i, line in enumerate(lines) if line.strip().startswith('"ogquery>')]
+    above = []
+    for line in reversed(lines[:at]):
+        if not line.strip().startswith("#"):
+            break
+        above.append(line)
+    _name, specifiers = check_distributions._requirement_parts(lines[at].strip().strip('",'))
+    return "\n".join(reversed(above)), specifiers
+
+
+def _ogquery_pin_problem(pyproject: str) -> str | None:
+    """What is wrong with the ogquery range `pyproject.toml` declares, or None.
+
+    A release pin is the normal form, ``>=M.m,<M.(m+1)``. Epic #525 pins ogquery by git
+    until ogquery's release at the epic's end, and a git build is versioned
+    ``M.m.(p+1).devN``, which ``>=M.m`` would also admit from a stale release; so
+    while the comment at the pin says it is temporary under the epic, and only then,
+    the floor is ``>=M.m.p.dev0`` instead. Nothing else passes."""
+    comment, specifiers = _ogquery_pin(pyproject)
+    temporary = _TEMPORARY_PIN in comment
+    floors = [s.removeprefix(">=") for s in specifiers if s.startswith(">=")]
+    ceilings = [s.removeprefix("<") for s in specifiers if s.startswith("<") and s[1] != "="]
+    if len(specifiers) != 2 or len(floors) != 1 or len(ceilings) != 1:
+        return f"ogquery {sorted(specifiers)} is not one floor and one ceiling"
+    floor = re.fullmatch(r"(\d+)\.(\d+)\.\d+\.dev0" if temporary else r"(\d+)\.(\d+)", floors[0])
+    if floor is None:
+        form = "M.m.p.dev0, as the temporary pin" if temporary else "M.m, a release's"
+        return f"ogquery's floor {floors[0]} is not {form}"
+    major, minor = int(floor[1]), int(floor[2])
+    if ceilings[0] != f"{major}.{minor + 1}":
+        return f"ogquery's ceiling {ceilings[0]} is not {major}.{minor + 1}"
+    return None
+
+
+_RELEASE_COMMENT = "  # 0.6 the index-space guard (opengwas/ogquery#13).\n"
+_TEMPORARY_COMMENT = (
+    "  # TEMPORARY (epic #525): pinned by git to ogquery's integration branch until its\n"
+    "  # release at the end of the epic.\n"
+)
+
+
+def _pyproject(comment: str, requirement: str) -> str:
+    return f'dependencies = [\n{comment}  "{requirement}",\n  "numpy>=2.0,<2.5",\n]\n'
+
+
+@pytest.mark.parametrize(
+    ("comment", "requirement", "problem"),
+    [
+        (_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.7", None),
+        (_RELEASE_COMMENT, "ogquery>=0.7,<0.8", None),
+        (_RELEASE_COMMENT, "ogquery>=0.6.1.dev0,<0.7", "floor 0.6.1.dev0 is not M.m, a release's"),
+        (_TEMPORARY_COMMENT.replace("#525", "#999"), "ogquery>=0.6.1.dev0,<0.7",
+         "floor 0.6.1.dev0 is not M.m, a release's"),
+        (_TEMPORARY_COMMENT, "ogquery>=0.7,<0.8", "floor 0.7 is not M.m.p.dev0"),
+        (_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev3,<0.7", "floor 0.6.1.dev3 is not M.m.p.dev0"),
+        (_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.8", "ceiling 0.8 is not 0.7"),
+        (_RELEASE_COMMENT, "ogquery>=0.7,<1.0", "ceiling 1.0 is not 0.8"),
+        (_RELEASE_COMMENT, "ogquery>=0.7", "is not one floor and one ceiling"),
+        ("", "ogquery>=0.7,<0.8", None),
+    ],
+)
+def test_the_ogquery_pin_is_a_release_s_unless_marked_temporary_under_epic_525(
+    comment: str, requirement: str, problem: str | None
+) -> None:
+    """The temporary git-pin floor passes only beside the comment that marks it so; a
+    release's range passes only without it; nothing else passes."""
+    pyproject = _pyproject(comment, requirement)
+    assert _ogquery_pin(pyproject)[0] == comment.rstrip("\n")
+    found = _ogquery_pin_problem(pyproject)
+    if problem is None:
+        assert found is None
+    else:
+        assert found is not None and problem in found
+
+
 def test_the_repository_expects_its_resources_licence_and_urls() -> None:
     expected = check_distributions.expected_from_repository(REPO)
     assert "opengwasdb/readers/column_maps/gwas-ssf.toml" in expected.tracked
     assert expected.licence_expression == "GPL-3.0-only"
-    # The temporary floor of epic #525's git pin (pyproject.toml); the release's on merge.
-    assert expected.requirements == {"ogquery": frozenset({">=0.6.1.dev0", "<0.7"})}
+    pyproject = (REPO / "pyproject.toml").read_text()
+    assert expected.requirements == {"ogquery": _ogquery_pin(pyproject)[1]}
+    assert _ogquery_pin_problem(pyproject) is None
     assert expected.licence_text.lstrip().startswith(b"GNU GENERAL PUBLIC LICENSE\n")
     assert expected.sdist_top_level == {
         "PKG-INFO",
