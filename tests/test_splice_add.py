@@ -905,3 +905,53 @@ def test_a_non_residual_source_is_refused_before_overwrite_discards_anything(
         build_increment_observed(tmp_path / "i", source, {"f": increment_rows()["f"]},
                                  overwrite=True, checkpoint=True)
     assert (checkpoint / "first-run.marker").exists()
+
+
+# ── no incomplete record passes (#522 fix round 2, item 3) ───────────────────
+
+
+def test_a_source_with_a_partial_assembly_list_is_refused(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    def partial(manifest: dict[str, Any]) -> None:
+        manifest["provenance"]["build_inputs"]["source_assembly"].pop()
+
+    source = _edited_one(splice_seed, tmp_path, "manifest.json", partial)
+    with pytest.raises(SpliceError, match=r"SOURCE's build_inputs holds 4 source_assembly "
+                                          r"record\(s\) for 5 Analyses"):
+        plan_splice(source, add=splice_increment, drop=["a"])
+
+
+def test_increment_dispute_evidence_without_its_count_is_refused(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    def uncounted(manifest: dict[str, Any]) -> None:
+        del manifest["provenance"]["build_inputs"]["rsid_disputes"]["n_keys"]
+
+    increment = _edited_one(splice_increment, tmp_path, "manifest.json", uncounted)
+    with pytest.raises(SpliceError, match=r"build_inputs records no rsid_disputes n_keys"):
+        plan_splice(splice_seed, add=increment, drop=["a"])
+
+
+def test_an_increment_naming_no_store_is_refused(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    def storeless(manifest: dict[str, Any]) -> None:
+        del manifest["provenance"]["increment_of"]["store_id"]
+
+    increment = _edited_one(splice_increment, tmp_path, "manifest.json", storeless)
+    with pytest.raises(SpliceError, match=r"increment_of: the Increment was built for store None"):
+        plan_splice(splice_seed, add=increment, drop=["a"])
+
+
+def test_a_completion_setting_missing_on_both_sides_is_refused(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    """Absent on both is not equal: nothing then says the two completions agreed."""
+    def unset(manifest: dict[str, Any]) -> None:
+        manifest["provenance"]["completion"].pop("pca_thresh", None)
+
+    source = _edited_one(splice_seed, tmp_path / "s", "dense/manifest.json", unset)
+    increment = _edited_one(splice_increment, tmp_path / "i", "dense/manifest.json", unset)
+    with pytest.raises(SpliceError, match=r"completion\.pca_thresh: recorded by neither"):
+        plan_splice(source, add=increment, drop=["a"])

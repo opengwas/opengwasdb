@@ -130,11 +130,13 @@ def source_pins(
     record: Mapping[str, Any] | None,
     *,
     keys: Sequence[str] = ATTESTABLE,
+    ids: Sequence[str] | None = None,
 ) -> SourcePins:
     """SOURCE's pins, each from its own record where it holds one, else from `record`,
     the registry's attestation (§3): an attested key SOURCE records differently is
-    refused, and a key neither gives is refused, never assumed."""
-    recorded = _recorded(provenance)
+    refused, and a key neither gives is refused, never assumed. With `ids`, SOURCE's
+    Analyses, its assembly records must be exactly one each: a partial list is refused."""
+    recorded = _recorded(provenance, ids)
     values: dict[str, Any] = {}
     used: dict[str, Any] = {}
     for key in keys:
@@ -146,7 +148,7 @@ def source_pins(
     return SourcePins(values, used)
 
 
-def _recorded(provenance: Mapping[str, Any]) -> dict[str, Any]:
+def _recorded(provenance: Mapping[str, Any], ids: Sequence[str] | None) -> dict[str, Any]:
     """The pins a release recorded: its `build_inputs`, and its completion's panel."""
     found: dict[str, Any] = {}
     inputs = provenance.get(BUILD_INPUTS)
@@ -155,11 +157,21 @@ def _recorded(provenance: Mapping[str, Any]) -> dict[str, Any]:
         records = inputs.get("source_assembly")
         # Records a splice took from an attestation are not the build's own (§3).
         if isinstance(records, list) and not any(r.get("attested") for r in records):
+            _refuse_partial(records, ids)
             found["source_assembly"] = _assemblies(records)
     digest = provenance.get("completion", {}).get("ld_panel_digest")
     if digest:
         found["ld_panel_digest"] = digest
     return found
+
+
+def _refuse_partial(records: Sequence[Mapping[str, Any]], ids: Sequence[str] | None) -> None:
+    named = _assembly_ids(records)
+    if ids is not None and sorted(named) != sorted(ids):
+        raise PinError(
+            f"SOURCE's build_inputs holds {len(named)} source_assembly record(s) for "
+            f"{len(ids)} Analyses: one per Analysis, or no record to pin to (ADR 0109 §3)"
+        )
 
 
 def _assemblies(records: Sequence[Mapping[str, Any]]) -> str:
@@ -215,6 +227,8 @@ def missing_inputs(inputs: Mapping[str, Any], ids: Sequence[str]) -> list[str]:
     disputes = inputs["rsid_disputes"]
     if not (isinstance(disputes, Mapping) and isinstance(disputes.get("alids"), list)):
         found.append("build_inputs records no rsid_disputes alids")
+    elif "n_keys" not in disputes:
+        found.append("build_inputs records no rsid_disputes n_keys")
     named = _assembly_ids(inputs["source_assembly"])
     if sorted(named) != sorted(ids):
         found.append(f"build_inputs holds {len(named)} source_assembly record(s) for "
@@ -307,7 +321,8 @@ class IncrementTarget:
         provenance = manifest.provenance
         return cls(
             path=root.path, store_id=manifest.store_id, release_id=manifest.release_id,
-            pins=source_pins(provenance, record, keys=(*PINNED, "source_assembly")),
+            pins=source_pins(provenance, record, keys=(*PINNED, "source_assembly"),
+                             ids=_ids(root)),
             encoding=manifest.encoding, provenance=provenance,
             reference_assembly=manifest.reference_assembly,
             association_coverage=manifest.association_coverage.value, record=record,
@@ -414,6 +429,13 @@ class IncrementTarget:
         shared[np.load(dense_to_shared_path(self.path))] = dense
         digest = hashlib.sha256(dense.tobytes() + overflow.tobytes()).hexdigest()
         return shared, digest
+
+
+def _ids(root: Any) -> list[str]:
+    """A release's `analysis_id`s, from its `analyses.tsv`."""
+    from opengwasdb.store_reader.analyses import read_analyses
+
+    return [row["analysis_id"] for row in read_analyses(root.analyses_path).rows]
 
 
 def _orientation_settings(block: Mapping[str, Any]) -> dict[str, Any]:

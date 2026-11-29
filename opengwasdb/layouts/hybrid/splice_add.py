@@ -85,7 +85,7 @@ def plan_add(
     ids = tuple(row["analysis_id"] for row in increment_table.rows)
     held = {row["analysis_id"] for row in source_rows}
     _refuse_unnamed_replace(ids, held, drop)
-    pins = _source_pins(source, record)
+    pins = _source_pins(source, record, [row["analysis_id"] for row in source_rows])
     found = _recorded_inputs(increment, ids)
     found += [*_pins(source, increment, pins), *_planes(source, increment)] if not found else []
     found.extend(_columns(source_rows, increment_table))
@@ -117,9 +117,11 @@ def _refuse_unnamed_replace(ids: Sequence[str], held: set[str], drop: Sequence[s
         )
 
 
-def _source_pins(source: OpenGWASDBStore, record: Mapping[str, Any] | None) -> SourcePins:
+def _source_pins(
+    source: OpenGWASDBStore, record: Mapping[str, Any] | None, ids: Sequence[str]
+) -> SourcePins:
     try:
-        return source_pins(source.manifest.provenance, record)
+        return source_pins(source.manifest.provenance, record, ids=ids)
     except ValueError as exc:
         raise AddRefused(str(exc)) from exc
 
@@ -137,6 +139,9 @@ def _pins(source: OpenGWASDBStore, increment: OpenGWASDBStore, pins: SourcePins)
             f"and SOURCE is {theirs.release_id!r}: its orientation was verified against "
             "another release's baselines"
         )
+    if named.get("store_id") != theirs.store_id:
+        found.append(f"increment_of: the Increment was built for store "
+                     f"{named.get('store_id')!r}, and SOURCE is {theirs.store_id!r}")
     found.extend(_equal("", {
         "reference_assembly": (mine.reference_assembly, theirs.reference_assembly),
         "association_coverage": (mine.association_coverage, theirs.association_coverage),
@@ -167,7 +172,10 @@ def _settings(
 ) -> Iterator[str]:
     """`keys` of each release's `block`: the Dense manifest's completion settings."""
     a, b = mine.get(block, {}), theirs.get(block, {})
-    yield from _equal(f"{block}.", {key: (a.get(key), b.get(key)) for key in keys})
+    yield from (f"{block}.{key}: recorded by neither release, so nothing says the two agree"
+                for key in keys if key not in a and key not in b)
+    yield from _equal(f"{block}.", {key: (a.get(key), b.get(key)) for key in keys
+                                    if key in a or key in b})
 
 
 def _planes(source: OpenGWASDBStore, increment: OpenGWASDBStore) -> list[str]:
