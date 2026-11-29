@@ -2,6 +2,7 @@
 
 import warnings
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -82,13 +83,13 @@ def test_tsv_liftover_input_streams_one_chromosome_before_later_bad_row(tmp_path
     tsv = tmp_path / "variants.tsv"
     tsv.write_text(
         'locus\talleles\tAF\tidx\n1:1\t["A","C"]\t0.1\t0\n'
-        '2:1\t["A","C"]\t0.2\t1\nX:1\t["A","C"]\t0.1\t2\n'
+        '2:1\t["A","C"]\t0.2\t1\nY:1\t["A","C"]\t0.1\t2\n'
     )
     chromosomes = variant_chromosomes(tsv)
     name, rows = next(chromosomes)
     assert name == "1"
     assert rows == [SourceVariant(0, "1", 1, "A", "C", 0.1)]
-    with pytest.raises(ValueError, match="unsupported chromosome X"):
+    with pytest.raises(ValueError, match="unsupported chromosome Y"):
         next(chromosomes)
 
 
@@ -201,3 +202,55 @@ def test_out_of_range_float64_is_refused_before_the_cast_without_a_warning(a1_is
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert _a1_frequency(1e300, a1_is_alt) == "invalid_frequency"
+
+
+# ------------------------------------------------------------------ chrX (#519, ADR 0109)
+
+
+def x_inputs(tmp_path: Path) -> tuple[Path, Path]:
+    """A chain lifting GRCh37 chrX:2,699,501-2,699,600 to GRCh38 chrX:2,781,451-2,781,550, which
+    straddles GRCh38's PAR1 end (2,781,479), and a chrX of A's to check alleles against."""
+    chain = tmp_path / "x.chain"
+    chain.write_text(
+        "chain 100 chrX 155270560 + 2699500 2699600 chrX 156040895 + 2781450 2781550 1\n100\n\n"
+    )
+    fasta = tmp_path / "x.fa"
+    line = "A" * 60
+    fasta.write_text(">chrX\n" + "\n".join([line] * (2_781_600 // 60 + 1)) + "\n")
+    return chain, fasta
+
+
+def test_an_x_variant_lifts_and_one_lifted_into_a_par_is_lost(tmp_path) -> None:
+    """Pan-UKB published non-PAR X only (GRCh37 X:2,699,528-154,930,725); a variant lifting into a
+    GRCh38 PAR would put a hemizygous r on a diploid PAR variant, so it is lost, counted."""
+    rows = [
+        SourceVariant(0, "X", 2_699_510, "A", "C", 0.2),  # -> 2,781,460, inside PAR1
+        SourceVariant(1, "X", 2_699_590, "A", "G", 0.3),  # -> 2,781,540, non-PAR
+    ]
+    table, losses = lift_variants(rows, *x_inputs(tmp_path))
+    assert table.alid.tolist() == ["X:2781540:A:G"]
+    assert losses["liftover_into_par"] == 1
+
+
+def test_an_x_row_of_the_variant_table_is_read() -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as where:
+        tsv = Path(where) / "variants.tsv"
+        tsv.write_text('locus\talleles\tAF\tidx\nX:2699590\t["A","G"]\t0.3\t0\n')
+        name, rows = next(variant_chromosomes(tsv))
+    assert name == "X" and rows == [SourceVariant(0, "X", 2_699_590, "A", "G", 0.3)]
+
+
+def test_an_import_holding_x_records_its_ploidy_and_the_producer_s_coding() -> None:
+    from opengwasdb.ld.build.importing.run import import_variant_filters
+
+    autosomes = import_variant_filters(["21", "22"])
+    assert autosomes["autosomes_only"] is True and "ploidy" not in autosomes
+    with_x: dict[str, Any] = dict(import_variant_filters(["22", "X"]))
+    assert with_x["autosomes_only"] is False
+    ploidy = with_x["ploidy"]
+    assert ploidy["chromosomes"] == ["X"]
+    assert ploidy["male_x_coding"] == "0/2"
+    assert ploidy["males"] is None and ploidy["females"] is None, "Pan-UKB publishes no split"
+    assert "compute_ld_matrix.py" in ploidy["male_x_coding_evidence"]

@@ -26,7 +26,7 @@ from ogquery.ld.format import InputError
 from ogquery.ld.format.geometry import chromosome_index, local_rows, windows
 from ogquery.ld.store import Variants
 
-from opengwasdb.ld.build import pc_check, tiles
+from opengwasdb.ld.build import alleles, pc_check, tiles
 from opengwasdb.ld.build.diagnostic import (
     CHANGE_BP,
     ChanceRates,
@@ -63,6 +63,8 @@ class Plan:
     samples: Samples
     filesets: list[Fileset]
     pcs: PcFile | None
+    #: The kept samples' sex, from the psams' SEX column: X outside the PARs, and Y, need it.
+    sexes: alleles.Sexes
 
 
 def plan(pgens: tuple[Path, ...], keep: Path, pcs: Path | None, panel: str) -> Plan:
@@ -76,7 +78,9 @@ def plan(pgens: tuple[Path, ...], keep: Path, pcs: Path | None, panel: str) -> P
     if len(set(names)) != len(names):
         raise InputError(f"panel {panel}: two pgens share a file name: {', '.join(names)}")
     samples = Samples(tuple(order))
-    return Plan(panel, samples, sets, None if pcs is None else read_pc_file(pcs, samples, panel))
+    sexes = alleles.sexes([s.psam for s in sets], samples.iids, panel)
+    pc_file = None if pcs is None else read_pc_file(pcs, samples, panel)
+    return Plan(panel, samples, sets, pc_file, sexes)
 
 
 @dataclass(frozen=True)
@@ -92,7 +96,10 @@ def choose(the_plan: Plan, found: Pass, k_target: int, k_min: int) -> Choice:
     n = the_plan.samples.n
     if the_plan.pcs is None:
         return Choice(covariates([], None, n), None)
-    windows = pc_check.merge([found.windows[c.name] for c in found.chromosomes])
+    # PCs stay autosomal (ADR 0109, D5): only the autosomes were scanned.
+    windows = pc_check.merge(
+        [found.windows[c.name] for c in found.chromosomes if c.name in found.windows]
+    )
     try:
         checked = pc_check.check(
             windows, the_plan.pcs.values, names=the_plan.pcs.names, k_target=k_target, k_min=k_min
