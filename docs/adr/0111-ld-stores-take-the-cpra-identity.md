@@ -83,8 +83,10 @@ every one of them is a deletion. 60,343 of its 119,632 variants have their A1 as
    - An import opens and verifies the Byte Genome once, and lifts every chromosome through that
      one mapping.
    - `--byte-genome` is required on `ld build` and `ld import`, and `--fasta` is gone.
-6. **Completion panels** keep their files. A 0.4.0 source's completion keys each panel row by
-   `to_cpra` against the Byte Genome (`ld_panel.load_block(genome=…)`). The declared reference
+6. **Completion panels** keep their files. The panel loader **can** key each panel row by
+   `to_cpra` against the Byte Genome (`ld_panel.load_block(genome=…)`); `complete-*` wires it,
+   passing the release's Byte Genome, when completion of a 0.4.0 source lands (no production
+   caller passes a genome yet, and completion refuses a 0.4.0 source until then). The declared reference
    is the block's `REF` column or the indel-reference table. A row whose `EA` is its CPRA's REF
    is flipped: its eigenvector row is negated and its EAF complemented. An SNV whose alleles
    miss the genome's base is unplaced (`allele_not_reference`). A declared reference that is

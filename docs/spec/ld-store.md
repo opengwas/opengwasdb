@@ -760,7 +760,8 @@ LD survives").
   measured rates are null, never a number nothing measured; each is null only when `n_pairs` is
   0. `rate_r2_ge_0_01_sampling` is a formula of n and k and always a number (the owner's
   ruling, orchestrator note 2 on ogld#5).
-- **The change in r** is adjusted minus unadjusted r, signed to A1, computed in float64. A whole
+- **The change in r** is adjusted minus unadjusted r, signed for ALT in a 0.3.0 store and to A1
+  before (§3), computed in float64. A whole
   panel has about 10⁹ such pairs, so a build counts them into bins 2⁻²⁰ (about 10⁻⁶) wide: the
   quantiles 0 and 1 are the exact extremes, and each other quantile q is the order statistic at
   rank ⌊q(N − 1)⌋ of the N pairs, to within half a bin. At k = 0 every change is 0.

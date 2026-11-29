@@ -17,8 +17,9 @@ stores still read and validate as their own version.
 - **Clumping** refuses a release and an LD Store whose keys or signs differ
   (`require_ld_joinable`, ADR 0108 §9): a 0.4.0 release needs a 0.3.0 store on its sequence, and
   a 0.3 release a sorted one. `clump` accepts 0.4.0 releases.
-- **Completion** keys panel rows by CPRA for a 0.4.0 source (`ld_panel.load_block(genome=…)`),
-  flipping a row whose `EA` is its REF.
+- **Completion's panel loader can** key panel rows by CPRA (`ld_panel.load_block(genome=…)`),
+  flipping a row whose `EA` is its REF; `complete-*` wires it, with the release's Byte Genome,
+  when completion of 0.4.0 sources lands. No production caller passes a genome yet.
 - `opengwasdb.ld.format.Ploidy` is ogquery's.
 
 Review round 1:
