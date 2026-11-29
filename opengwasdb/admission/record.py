@@ -159,11 +159,8 @@ class AdmissionRecord:
         With none, a fresh write leaves no file, removing one an earlier build left,
         as `write_unassociated_variants` does; one that ``keep_existing`` keeps what
         the record already names."""
-        rows = list(dropped)
         path = self.directory / LIFT_COLLISIONS
-        if keep_existing and rows and path.exists():
-            held = path.read_text(encoding="utf-8").splitlines()[1:]
-            rows = sorted({*rows, *(_row_of(line) for line in held)})
+        rows = _with_held(list(dropped), path) if keep_existing else list(dropped)
         if not rows:
             if not keep_existing:
                 path.unlink(missing_ok=True)
@@ -270,6 +267,15 @@ class AdmissionRecord:
                 f"{self.analyses[index]!r}: the record was written for another manifest"
             )
         return AdmissionCounts.from_dict(data)
+
+
+def _with_held(rows: list[tuple[str, str, str]], path: Path) -> list[tuple[str, str, str]]:
+    """``rows`` with those `LIFT_COLLISIONS` at ``path`` already names, where it exists and
+    there are rows to add; else ``rows``."""
+    if not rows or not path.exists():
+        return rows
+    held = path.read_text(encoding="utf-8").splitlines()[1:]
+    return sorted({*rows, *(_row_of(line) for line in held)})
 
 
 def _row_of(line: str) -> tuple[str, str, str]:

@@ -197,21 +197,10 @@ def write_variant_axis(
     # index alone (#469), so an rsID the index cannot hold would be lost from every
     # answer while the table still showed it; a 0.4.0 axis holds no source's rsID at all.
     _refuse_rsids(series, keys, variants, rsid_by_alid)
-    # The `source_alid` sidecar (format 0.3.0, #470, ADR 0105 §8): each row's pre-liftover
-    # ALID, which the Store Reader returns without reading the table; a row's state says
-    # whether it is none, its own ALID or another, held whole. Written first: it refuses a
-    # value the table's column could not hold as the sidecar does.
     sources = list(source_alids) if source_alids is not None else [None] * len(variants)
-    _named(
-        store, SOURCE_ALID_SIDECAR_FILENAMES, series.source_files,
-        lambda: write_source_alid_sidecar(store, sources, keys),
-    )
-    _write_table(store, variants, rsid_by_alid, source_alids, series.header)
-    # The variable-length ALID sidecar (format 0.3.0, #467, ADR 0105): every ALID,
-    # however long, by row and by search. The 0.2 series' fixed-width pair
-    # (`variant_alid_bytes.npy`/`variant_alid_rows.npy`) left out each ALID wider than
-    # 32 bytes and is no longer written.
-    _named(store, ALID_SIDECAR_FILENAMES, series.key_files, lambda: write_alid_sidecar(store, keys))
+    _write_key_sidecars(store, series, keys, sources, lambda: _write_table(
+        store, variants, rsid_by_alid, source_alids, series.header
+    ))
     # The position sidecar (format 0.3.0, #468, ADR 0105 §6): every row's position and
     # each chromosome's rows, which answer a range without tabix. It refuses rows out
     # of genomic order, as tabix does, and chromosomes out of the canonical order.
@@ -223,6 +212,32 @@ def write_variant_axis(
     )
     if series.rsid_index:
         _write_rsid_index(store, variants, rsid_by_alid)
+
+
+def _write_key_sidecars(
+    store: Path,
+    series: AxisSeries,
+    keys: list[str],
+    sources: list[str | None],
+    write_table: Callable[[], None],
+) -> None:
+    """The source sidecar, then the table (``write_table``), then the key sidecar, under
+    ``series``' names.
+
+    The `source_alid` sidecar (format 0.3.0, #470, ADR 0105 §8) holds each row's
+    pre-liftover key, which the Store Reader returns without reading the table; a row's
+    state says whether it is none, its own key or another, held whole. Written first: it
+    refuses a value the table's column could not hold as the sidecar does. The
+    variable-length key sidecar (format 0.3.0, #467, ADR 0105) holds every key, however
+    long, by row and by search. The 0.2 series' fixed-width pair
+    (`variant_alid_bytes.npy`/`variant_alid_rows.npy`) left out each ALID wider than 32
+    bytes and is no longer written."""
+    _named(
+        store, SOURCE_ALID_SIDECAR_FILENAMES, series.source_files,
+        lambda: write_source_alid_sidecar(store, sources, keys),
+    )
+    write_table()
+    _named(store, ALID_SIDECAR_FILENAMES, series.key_files, lambda: write_alid_sidecar(store, keys))
 
 
 def _named(

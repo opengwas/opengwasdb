@@ -555,15 +555,21 @@ def _collision_targets(placed: UnionPlacement, cpra: CpraSettlement) -> LiftColl
     )
     out: dict[str, tuple[SourceKey, ...]] = {}
     for alid, group in placed.collisions.items():
-        formed = {settled.lookup[site] for site in group if site in settled.lookup}
-        if len(formed) > 1:
-            raise ValueError(
-                f"the lift collision at {alid} forms {len(formed)} CPRAs "
-                f"({', '.join(sorted(formed))}): one placement forms one (spec §4.0)"
-            )
-        target = formed.pop() if formed else NO_TARGET_CPRA
+        target = _target_cpra(alid, group, settled.lookup)
         out[target] = (*out.get(target, ()), *group)
     return out
+
+
+def _target_cpra(alid: str, group: Sequence[SourceKey], formed: Mapping[SourceKey, str]) -> str:
+    """The one CPRA a collision's sites form at its placement ``alid``, or `NO_TARGET_CPRA`;
+    two would be one placement forming two, which is refused."""
+    cpras = {formed[site] for site in group if site in formed}
+    if len(cpras) > 1:
+        raise ValueError(
+            f"the lift collision at {alid} forms {len(cpras)} CPRAs "
+            f"({', '.join(sorted(cpras))}): one placement forms one (spec §4.0)"
+        )
+    return cpras.pop() if cpras else NO_TARGET_CPRA
 
 
 def _unrouted_collisions(

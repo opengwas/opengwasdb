@@ -229,11 +229,7 @@ def build_dense_from_vcf_manifest(
     ``byte_genome`` makes the release 0.4.0 (#517, `open_cpra_build`).
     """
     coverage = coverage_for_layout(association_coverage, PrimaryStorageLayout.DENSE)
-    # TEMPORARY (epic #525): `--byte-genome` is the switch, and without it the build writes
-    # 0.3.0 -- a recorded deviation from spec §21.3 ("no facility for writing an older
-    # format") and §2's refusal to run without it. The epic's last engine slice retires
-    # 0.3.0 writing and makes the option required.
-    cpra = None if byte_genome is None else open_cpra_build(byte_genome)  # before any source
+    cpra = _switch(byte_genome)  # before any source is read
     manifest_rows, rules = _manifest_and_rules(
         manifest_path, source_reader_capability, source_assembly, column_map
     )
@@ -260,6 +256,17 @@ def build_dense_from_vcf_manifest(
                  len(prepared.axis.alids), len(prepared.axis.analyses))
 
     return DenseBuildResult(out, len(prepared.axis.alids), len(prepared.axis.analyses))
+
+
+def _switch(byte_genome: str | Path | None) -> CpraBuild | None:
+    """The build's Byte Genome, opened and verified (`open_cpra_build`), or None: a 0.3.0
+    build.
+
+    TEMPORARY (epic #525): `--byte-genome` is the switch, and without it the build writes
+    0.3.0, a recorded deviation from spec §21.3 ("no facility for writing an older
+    format") and §2's refusal to run without it. The epic's last engine slice retires
+    0.3.0 writing and makes the option required."""
+    return None if byte_genome is None else open_cpra_build(byte_genome)
 
 
 def _manifest_and_rules(
