@@ -455,10 +455,11 @@ def _route_by_union(
         None if cpra is None else cpra.declarations,
         ranks,
     )
-    verdicts = None
+    verdicts, lift_ranks = None, None
     if cpra is not None:
         placed = _settled(placed, cpra)
         verdicts = declaration_verdicts(cpra.declarations, placed.blocked)
+        lift_ranks = {site: ranks[site] for site in placed.lifted}
     reference = authority.reference if isinstance(authority, FromReference) else None
     names = union_names(
         rsid_by_site.without(placed.dropped, collided_sites(placed.collisions)),
@@ -479,7 +480,7 @@ def _route_by_union(
         lifted=placed.lifted,
         unformed=placed.unformed,
         verdicts=verdicts,
-        lift_ranks={site: ranks[site] for site in placed.lifted} if cpra else None,
+        lift_ranks=lift_ranks,
     )
 
 

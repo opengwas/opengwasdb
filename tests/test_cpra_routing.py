@@ -556,18 +556,24 @@ def test_a_sighting_whose_reader_gives_no_declaration_is_refused_naming_it(
         )
 
 
+def _declared_route(genome: ByteGenome, rows: list[ReaderAssociation]):
+    """``rows`` routed from one source that declares them, and the routing's table."""
+    routing = route_variants(
+        [_source("declares", "hg38", rows)], LiftedUnion(),
+        readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, SiteDeclarations()),
+    )
+    axis = routing.cpras
+    return axis, routing.table([axis])
+
+
 def test_a_row_whose_reader_gives_no_declaration_is_refused_in_pass_2(
     genome: ByteGenome,
 ) -> None:
     """The review's case, in Pass 2: a reader that says nothing of its rows' declaration
     never stores a row on another reader's declared-only route; it is refused, named."""
     rows = [_association("1", 4, "C", "T", 2.0, 0.3)]
-    routing = route_variants(
-        [_source("declares", "hg38", rows)], LiftedUnion(),
-        readers=lambda spec: _SOURCES[spec.path],
-        cpra=CpraSettlement(genome, SiteDeclarations()),
-    )
-    table = routing.table([routing.cpras])
+    _axis, table = _declared_route(genome, rows)
     silent = FakeReader(rows)
     with pytest.raises(UndeclaredRows, match="FakeReader does not say whether 1:4:C:T"):
         table.route_reader(silent, StreamTally())
@@ -579,12 +585,7 @@ def test_a_row_under_a_declaration_pass_1_never_read_is_refused(genome: ByteGeno
     """A row whose declaration no Pass 1 sighting of its site had (a reader whose two passes
     disagree) has no verdict of its own: refused, never placed on the declared route."""
     rows = [_association("1", 4, "C", "T", 2.0, 0.3)]
-    routing = route_variants(
-        [_source("declares", "hg38", rows)], LiftedUnion(),
-        readers=lambda spec: _SOURCES[spec.path],
-        cpra=CpraSettlement(genome, SiteDeclarations()),
-    )
-    table = routing.table([routing.cpras])
+    axis, table = _declared_route(genome, rows)
     with pytest.raises(ValueError, match="1:4:C:T: no source was read under this row's"):
         table.route_reader(FakeReader(rows, reference_declared=False), StreamTally())
-    assert _stored(routing.cpras, table, "declares") == {"1:4:C:T": (2.0, 0.3)}
+    assert _stored(axis, table, "declares") == {"1:4:C:T": (2.0, 0.3)}
