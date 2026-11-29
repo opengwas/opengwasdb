@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import stat
 import sys
+import time
 from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
@@ -408,6 +409,29 @@ def test_mt_without_its_calls_counts_is_refused(tmp_path: Path, plink2: Plink2) 
     (tmp_path / "chrM.vcf.counts.json").unlink()
     with pytest.raises(InputError, match="counts.json does not exist"):
         haploid.convert(job, plink2)
+
+
+def test_an_mt_conversion_of_rewritten_identical_calls_reuses_its_fileset(
+    tmp_path: Path, plink2: Plink2, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`mt-calls` run again on the same dense VCF, 100 s later, writes the same calls, so the
+    second `ld convert MT` reuses the first fileset (#519, opengwasdb-stores review)."""
+    from test_mt_calls import dense_fixture
+
+    from opengwasdb.ld.build import mt_calls
+
+    dense = dense_fixture(tmp_path / "dense.vcf.gz")
+    calls = tmp_path / "chrM.hardcalls.vcf.gz"
+    (tmp_path / "EUR.keep").write_text("#IID\n" + "".join(f"{s}\n" for s in MT_SAMPLES))
+    job = haploid.Job("MT", calls, tmp_path / "EUR.keep", tmp_path / "chrMT", PANEL)
+    mt_calls.write_mt_calls(dense, calls)
+    assert haploid.convert(job, plink2)["kept"]["variants"] == 2
+    assert len(argv(tmp_path)) == 2
+    now = time.time() + 100
+    monkeypatch.setattr(time, "time", lambda: now)
+    mt_calls.write_mt_calls(dense, calls)
+    haploid.convert(job, plink2)
+    assert len(argv(tmp_path)) == 2, "the second conversion ran plink2 again"
 
 
 # ------------------------------------------------------------------------------ the subcommand

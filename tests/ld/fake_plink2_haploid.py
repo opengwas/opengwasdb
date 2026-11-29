@@ -8,6 +8,7 @@ rule. Every command line is appended to `$FAKE_ARGV` as JSON.
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import sys
@@ -59,7 +60,9 @@ def import_vcf(opt: dict[str, str], flags: set[str]) -> None:
     keep, sex = set(ids(opt["--keep"])), sexes(opt)
     het = -9 if "--set-invalid-haploid-missing" in flags else 1
     rows, g, samples, cols = [], [], [], []
-    for line in Path(opt["--vcf"]).read_text().splitlines():
+    vcf = Path(opt["--vcf"])
+    text = gzip.decompress(vcf.read_bytes()).decode() if vcf.suffix == ".gz" else vcf.read_text()
+    for line in text.splitlines():
         f = line.split("\t")
         if line.startswith("##"):
             continue

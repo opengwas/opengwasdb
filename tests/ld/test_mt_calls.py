@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -93,3 +94,46 @@ def test_a_record_whose_format_lacks_gt_ad_or_dp_is_refused_naming_it(
         handle.write("\n".join(rows) + "\n")
     with pytest.raises(InputError, match=f"chrM:200 A>G: its FORMAT .* has no {dropped}"):
         mt_calls.write_mt_calls(dense, tmp_path / "calls.vcf.gz")
+
+
+def dense_fixture(path: Path) -> Path:
+    """A dense chrM VCF of 25 samples: at two records s01-s12 REF and s13-s24 ALT by 40 reads,
+    s25 with no reads anywhere (so `samples_without_any_call`)."""
+    ref, alt, none = "0/0:40,0:40", "1/1:0,40:40", "./.:.:."
+    samples = [f"s{i:02d}" for i in range(1, 26)]
+    entries = "\t".join([ref] * 12 + [alt] * 12 + [none])
+    rows = [
+        "##fileformat=VCFv4.2",
+        "\t".join(
+            ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT", *samples]
+        ),
+        f"chrM\t100\t.\tA\tG\t.\t.\t.\tGT:AD:DP\t{entries}",
+        f"chrM\t300\t.\tC\tT\t.\t.\t.\tGT:AD:DP\t{entries}",
+    ]
+    with gzip.open(path, "wt") as handle:
+        handle.write("\n".join(rows) + "\n")
+    return path
+
+
+def test_two_runs_write_byte_identical_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The calls' SHA-256 is MT's conversion's source checksum, so a gzip header holding the
+    write's time or file name would make every run's calls new, and MT would be converted
+    again each time (#519, opengwasdb-stores review). The second run is 100 s later and to
+    another name."""
+    dense = dense_fixture(tmp_path / "dense.vcf.gz")
+    first = tmp_path / "a" / "chrM.hardcalls.vcf.gz"
+    second = tmp_path / "b" / "other.vcf.gz"
+    first.parent.mkdir()
+    second.parent.mkdir()
+    mt_calls.write_mt_calls(dense, first)
+    now = time.time() + 100
+    monkeypatch.setattr(time, "time", lambda: now)
+    mt_calls.write_mt_calls(dense, second)
+    assert first.read_bytes() == second.read_bytes()
+    assert counts_bytes(first) == counts_bytes(second)
+
+
+def counts_bytes(calls: Path) -> bytes:
+    return mt_calls.counts_path(calls).read_bytes()
