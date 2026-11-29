@@ -247,6 +247,19 @@ The fix is to upgrade the package and give `validate --ld-store-y` the Y Store t
 records. A Store clumped with no Y Store (`ld_stores_y` `{}`) clumps its Y rows absent either
 way.
 
+## LD Stores and Genotype Stores
+
+An LD Store's `format_version` is its own series (`docs/spec/ld-store.md` §13), as is a Genotype
+Store's (`docs/spec/genotype-store.md`). Neither moves with a Store Release's.
+
+| package | writes (LD Store / Genotype Store) | reads | joins a Store Release of |
+|---|---|---|---|
+| until epic #525's #462 | 0.2.0 / 0.1.0, keyed by sorted ALID, r for A1 | 0.1.0, 0.2.0 / 0.1.0 | 0.2.x to 0.3.x (0.2.2 on by translating indels, ADR 0106 §6) |
+| from epic #525's #462 (the release epic #525 merges as) | 0.3.0 / 0.2.0, keyed by CPRA, r for ALT, with `cpra_normal_form` (ADR 0111) | 0.1.0, 0.2.0, 0.3.0 / 0.1.0, 0.2.0 | a sorted store: 0.2.x to 0.3.x; a CPRA store: 0.4.0 on its sequence. Any other pair is refused (`require_ld_joinable`, ADR 0108 §9) |
+
+A package from #462 on cannot clump a 0.3 Store Release against an LD Store it builds, nor a 0.4.0
+release against a published (sorted) one: rebuild the LD Store at 0.3.0, or the release at 0.4.0.
+
 ## Keeping this page true
 
 A pull request that moves `format_version`, or changes which formats the
