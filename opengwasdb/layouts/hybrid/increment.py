@@ -199,6 +199,28 @@ def _attestation_identity(record: Mapping[str, Any]) -> dict[str, Any]:
     return {"attested_by": record["attested_by"], "evidence": record.get("evidence")}
 
 
+#: Every key an Increment's `build_inputs` must hold (§3, §7): absent is not null.
+REQUIRED_INPUTS = (*PINNED, "source_assembly", "rsid_disputes")
+
+
+def missing_inputs(inputs: Mapping[str, Any], ids: Sequence[str]) -> list[str]:
+    """Each fact an Increment's `build_inputs` does not record, by name: an absent pin is
+    never read as a recorded null, absent dispute evidence never as "no disputes", and
+    the assembly records must be exactly one per Analysis (#522)."""
+    found = [f"build_inputs records no {key}" for key in REQUIRED_INPUTS if key not in inputs]
+    disputes = inputs.get("rsid_disputes")
+    if "rsid_disputes" in inputs and not (
+        isinstance(disputes, Mapping) and isinstance(disputes.get("alids"), list)
+    ):
+        found.append("build_inputs records no rsid_disputes alids")
+    records = inputs.get("source_assembly")
+    named = [item.get("analysis_id") for item in records] if isinstance(records, list) else []
+    if "source_assembly" in inputs and sorted(named) != sorted(ids):
+        found.append(f"build_inputs holds {len(named)} source_assembly record(s) for "
+                     f"{len(ids)} Analyses: one source_assembly record per Analysis")
+    return found
+
+
 def pin_mismatches(
     source: SourcePins,
     increment: Mapping[str, Any],

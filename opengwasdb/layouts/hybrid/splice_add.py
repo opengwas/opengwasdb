@@ -37,6 +37,7 @@ from opengwasdb.layouts.hybrid.increment import (
     BUILD_INPUTS,
     INCREMENT_OF,
     SourcePins,
+    missing_inputs,
     pin_mismatches,
     source_pins,
 )
@@ -98,7 +99,8 @@ def plan_add(
     held = {row["analysis_id"] for row in source_rows}
     _refuse_unnamed_replace(ids, held, drop)
     pins = _source_pins(source, record)
-    found = [*_pins(source, increment, pins), *_planes(source, increment)]
+    found = _recorded_inputs(increment, ids)
+    found += [*_pins(source, increment, pins), *_planes(source, increment)] if not found else []
     found.extend(_columns(source_rows, increment_table))
     if found:
         raise AddRefused(
@@ -109,6 +111,14 @@ def plan_add(
         path=increment.path, release_id=increment.manifest.release_id, ids=ids,
         replaced=tuple(aid for aid in ids if aid in held), pins=pins, table=increment_table,
     )
+
+
+def _recorded_inputs(increment: OpenGWASDBStore, ids: Sequence[str]) -> list[str]:
+    """Each fact the Increment's `build_inputs` must record and does not (§3)."""
+    inputs = increment.manifest.provenance.get(BUILD_INPUTS)
+    if not isinstance(inputs, Mapping):
+        return ["the Increment records no build_inputs: it was not built for a splice"]
+    return missing_inputs(inputs, ids)
 
 
 def _refuse_unnamed_replace(ids: Sequence[str], held: set[str], drop: Sequence[str]) -> None:
@@ -131,10 +141,8 @@ def _pins(source: OpenGWASDBStore, increment: OpenGWASDBStore, pins: SourcePins)
     """§3's recorded pins: the build's (`pin_mismatches`), the panel's, the plan's and
     the release the Increment names as its own."""
     mine, theirs = increment.manifest, source.manifest
-    inputs = mine.provenance.get(BUILD_INPUTS)
-    if not isinstance(inputs, Mapping):
-        return ["the Increment records no build_inputs: it was not built for a splice"]
-    found = pin_mismatches(pins, inputs, reference_assembly=theirs.reference_assembly)
+    found = pin_mismatches(pins, mine.provenance[BUILD_INPUTS],
+                           reference_assembly=theirs.reference_assembly)
     named = mine.provenance.get(INCREMENT_OF, {})
     if named.get("release_id") != theirs.release_id:
         found.append(
@@ -151,6 +159,10 @@ def _pins(source: OpenGWASDBStore, increment: OpenGWASDBStore, pins: SourcePins)
     }))
     dense = (increment.dense_component().manifest.provenance,
              source.dense_component().manifest.provenance)
+    found.extend(_equal("dense ", {"ld_panel_digest": (
+        dense[0].get("completion", {}).get("ld_panel_digest"),
+        dense[1].get("completion", {}).get("ld_panel_digest") or pins.values["ld_panel_digest"],
+    )}))
     found.extend(_settings("completion", *dense, _COMPLETION_SETTINGS))
     found.extend(_settings("eaf_orientation", mine.provenance, theirs.provenance,
                            _ORIENTATION_SETTINGS))
@@ -435,9 +447,13 @@ def _source_alid(record: Any) -> str | None:
 
 
 def recorded_disputes(increment: OpenGWASDBStore) -> frozenset[str]:
-    """The variants the Increment's build recorded a dispute reaching (§7, §12.1)."""
-    disputes = increment.manifest.provenance.get(BUILD_INPUTS, {}).get("rsid_disputes") or {}
-    return frozenset(disputes.get("alids") or ())
+    """The variants the Increment's build recorded a dispute reaching (§7, §12.1); a
+    record that holds none is refused, never read as "no disputes" (`plan_add` refuses it
+    first)."""
+    disputes = increment.manifest.provenance.get(BUILD_INPUTS, {}).get("rsid_disputes")
+    if not isinstance(disputes, Mapping) or not isinstance(disputes.get("alids"), list):
+        raise AddRefused(f"{increment.path}: build_inputs records no rsid_disputes alids")
+    return frozenset(disputes["alids"])
 
 
 # ── the manifests: SOURCE's lists filtered, the Increment's appended (§4) ─────

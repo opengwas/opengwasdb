@@ -131,6 +131,68 @@ def test_an_increment_not_pinned_to_the_release_is_refused_by_name(
         plan_splice(splice_seed, add=increment, drop=["a"])
 
 
+def _edited_one(release: Path, directory: Path, name: str,
+                edit: Callable[[dict[str, Any]], None]) -> Path:
+    """A copy of `release` with `edit` applied to its manifest `name` alone."""
+    copy = copied(release, directory)
+    manifest = _manifest(copy, name)
+    edit(manifest)
+    (copy / name).write_text(json.dumps(manifest))
+    return copy
+
+
+@pytest.mark.parametrize("key", [*PINNED, "rsid_disputes", "source_assembly"])
+def test_an_increment_that_omits_a_pin_is_refused_by_name(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path, key: str
+) -> None:
+    """An absent pin is not a recorded null (SOURCE's `reference_panel_sha256` is null
+    here), absent dispute evidence is not "no disputes", and absent assembly records are
+    not an empty list (#522 fix 2)."""
+    def omit(manifest: dict[str, Any]) -> None:
+        del manifest["provenance"]["build_inputs"][key]
+
+    increment = _edited_one(splice_increment, tmp_path, "manifest.json", omit)
+    with pytest.raises(SpliceError, match=rf"build_inputs records no {key}"):
+        plan_splice(splice_seed, add=increment, drop=["a"])
+
+
+@pytest.mark.parametrize("change", ["missing", "twice"])
+def test_an_increment_needs_one_assembly_record_per_analysis(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path, change: str
+) -> None:
+    def records(manifest: dict[str, Any]) -> None:
+        held = manifest["provenance"]["build_inputs"]["source_assembly"]
+        held[:] = held[1:] if change == "missing" else [*held, held[0]]
+
+    increment = _edited_one(splice_increment, tmp_path, "manifest.json", records)
+    with pytest.raises(SpliceError, match=r"one source_assembly record per Analysis"):
+        plan_splice(splice_seed, add=increment, drop=["a"])
+
+
+def test_an_increment_whose_dense_panel_digest_differs_is_refused(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    """Every pinned digest is compared, the Dense Component's as well as the root's."""
+    def other(manifest: dict[str, Any]) -> None:
+        manifest["provenance"]["completion"]["ld_panel_digest"] = "f" * 64
+
+    increment = _edited_one(splice_increment, tmp_path, "dense/manifest.json", other)
+    with pytest.raises(SpliceError, match=r"dense ld_panel_digest"):
+        plan_splice(splice_seed, add=increment, drop=["a"])
+
+
+def test_an_increment_build_refuses_its_pins_before_overwrite_discards_anything(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A wrong pin is refused before `--overwrite` deletes the checkpoint it would
+    replace (#522 fix 2)."""
+    checkpoint = _crashed_increment(splice_seed, tmp_path / "i", monkeypatch)
+    with pytest.raises(PinError, match=r"rsid_conflict_policy"):
+        build_increment_observed(tmp_path / "i", splice_seed, {"f": increment_rows()["f"]},
+                                 on_rsid_conflict="drop", overwrite=True, checkpoint=True)
+    assert (checkpoint / "fold.done").exists()
+
+
 def test_an_added_row_of_another_assembly_is_refused(
     splice_seed: Path, splice_increment: Path, tmp_path: Path
 ) -> None:

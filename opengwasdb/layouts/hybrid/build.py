@@ -3339,10 +3339,11 @@ def _run_checkpointed_build(
         default_source_assembly=defaults.source_assembly,
         column_map=defaults.column_map,
     )
+    # Every pin before anything is discarded (#522).
+    _refuse_increment_pins(options, manifest_rows)
     # A build that is not continuing a checkpoint must not orphan one in
     # silence: refusing is the default, --overwrite the explicit discard.
     _require_clear_checkpoint(options.out, overwrite)
-    _refuse_increment_pins(options, manifest_rows)
     consistency = _verify_effect_consistency(manifest_rows, policies, options.n_workers)
     state = None
     if checkpoint:
