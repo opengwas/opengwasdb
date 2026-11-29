@@ -52,6 +52,7 @@ import sys
 import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -2090,7 +2091,7 @@ def _named_rows(path: Path, image: np.ndarray) -> Iterator[tuple[int, tuple[str,
                     record.alid, record.rsid or "", record.source_alid or None)
 
 
-def _section_7(theirs: Any, mine: Any, withheld: set[str] | frozenset[str]) -> tuple[str, Any]:
+def _section_7(theirs: Any, mine: Any, withheld: AbstractSet[str]) -> tuple[str, Any]:
     if theirs is None or mine is None:
         _, name, source_alid = theirs if theirs is not None else mine
         return name, source_alid
@@ -2098,7 +2099,7 @@ def _section_7(theirs: Any, mine: Any, withheld: set[str] | frozenset[str]) -> t
         theirs[2] if theirs[2] == mine[2] else None)
 
 
-def _kept_name(alid: str, before: str, offered: str, withheld: set[str] | frozenset[str]) -> str:
+def _kept_name(alid: str, before: str, offered: str, withheld: AbstractSet[str]) -> str:
     """SOURCE's name where the Increment names it the same, or leaves it blank and no
     dispute of its reached it; blank otherwise, and a SOURCE blank stays blank (§7)."""
     keeps = offered == before or (not offered and alid not in withheld)
