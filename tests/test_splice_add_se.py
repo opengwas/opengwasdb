@@ -24,6 +24,7 @@ from clump_stores import LD_STORE
 from splice_increments import analysis_answer, build_increment, increment_rows
 from splice_releases import SUBSET, build_published, subset_list, varied_se
 
+from opengwasdb.encoding import SE_EXCEPTION_BUDGET
 from opengwasdb.layouts.hybrid.splice import SpliceError, SubsetInput, splice_release
 from opengwasdb.store_reader.release import release_arrays
 
@@ -114,7 +115,8 @@ def test_an_added_analysis_is_fitted_on_its_own_cells(
                                rtol=1e-4, atol=1e-5)
     recorded = spliced["report"]["added_analyses"]["analyses"][analysis_id]
     assert recorded["se_coefficients"] == [float(x) for x in dense[j]]
-    assert recorded["se_cells"] > 400 and 0 <= recorded["se_exception_fraction"] <= 0.02
+    assert recorded["se_cells"] > 400
+    assert 0 <= recorded["se_exception_fraction"] <= SE_EXCEPTION_BUDGET
     entry = _manifest(spliced["path"])["provenance"]["lineage"][-1]["se_fit"]
     assert {r["analysis_id"]: r for r in entry["analyses"]}[analysis_id] == {
         "analysis_id": analysis_id, **{k: recorded[k] for k in (
@@ -139,7 +141,7 @@ def test_an_added_se_decodes_within_half_the_releases_step(
 def test_kept_se_codes_and_coefficients_are_sources_byte_for_byte(
     spliced: dict[str, Any], seed: Path
 ) -> None:
-    source_ids = [r for r in ["a", "b", "c", "d", "e"]]
+    source_ids = _ids(seed)
     kept = [source_ids.index(aid) for aid in KEPT]
     for component in ("dense", "ragged"):
         mine = (release_arrays(spliced["path"] / "dense") if component == "dense"
@@ -377,8 +379,6 @@ def test_a_malformed_se_exceptions_record_is_refused_before_any_write(
 def test_a_drop_takes_over_budget_again_over_the_kept(seed: Path, tmp_path: Path) -> None:
     """`over_budget` lists ids, not records: a drop of an Analysis over the budget leaves
     it out, as the entries' filter does, and a kept one over it stays listed."""
-    from opengwasdb.encoding import SE_EXCEPTION_BUDGET
-
     def over(record: dict[str, Any]) -> None:
         for entry in record["analyses"]:
             if entry["analysis_id"] in ("a", "c"):

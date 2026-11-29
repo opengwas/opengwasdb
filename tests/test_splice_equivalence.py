@@ -815,7 +815,8 @@ def _se_moved(releases: dict[str, Path], ids: Any) -> int:
 @trial_only
 def test_difference_9_is_reached_by_added_and_kept_se(releases: dict[str, Path]) -> None:
     """Not vacuously: an added Analysis's SE, coded with its own fit into R_B's residual
-    plane, and a kept one's, R_B's, each decode other than the union's `float16`."""
+    plane, and a kept one's, R_B's, each decode other than the union's, whose plane is
+    `int8_residual` at R_B's range but whose coefficients and EAF are its own."""
     assert _se_moved(releases, ADDED) > 0 and _se_moved(releases, B) > 0
 
 

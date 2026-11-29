@@ -1014,37 +1014,31 @@ def test_an_attestation_does_not_excuse_a_partial_assembly_list(
 def test_the_merge_never_allocates_scratch_beyond_a_chunk(
     monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Positions and temporaries come a chunk at a time on both sides: every search,
-    range and mask the merge asks numpy for is at most `_MERGE_CHUNK` long; only the
-    output pair is the table's length (#522 fix round 3, 7)."""
+    """The merge's peak allocation, measured by `tracemalloc` (numpy reports its buffers to
+    it), is its output pair and at most a few chunks' scratch: any table-length mask,
+    position array or copy, of either side, by any numpy call, would pass the bound
+    (#522 fix round 3, 7; fix round 4, 7)."""
+    import tracemalloc
+
     from opengwasdb.layouts.hybrid import splice_add
 
-    chunk = 2
+    chunk, n = 1_000, 1_000_000
     monkeypatch.setattr(splice_add, "_MERGE_CHUNK", chunk)
-
-    class Bounded:
-        def __getattr__(self, name: str) -> Any:
-            return getattr(np, name)
-
-        def searchsorted(self, a: Any, v: Any, *args: Any, **kwargs: Any) -> Any:
-            assert np.size(v) <= chunk, f"searchsorted over {np.size(v)}"
-            return np.searchsorted(a, v, *args, **kwargs)
-
-        def arange(self, *args: Any, **kwargs: Any) -> Any:
-            out = np.arange(*args, **kwargs)
-            assert out.size <= chunk, f"arange of {out.size}"
-            return out
-
-        def zeros(self, shape: Any, *args: Any, **kwargs: Any) -> Any:
-            assert np.prod(shape) <= chunk, f"zeros of {shape}"
-            return np.zeros(shape, *args, **kwargs)
-
-    monkeypatch.setattr(splice_add, "np", Bounded())
-    kept = (np.array([1, 3, 5, 7, 9, 11, 13], np.int64), np.arange(7, dtype=np.float32))
-    added = (np.array([0, 6, 8, 14, 15], np.int64), np.array([-1, -2, -3, -4, -5], np.float32))
-    keys, values = splice_add.merged_entries(kept, added)
-    assert keys.tolist() == [0, 1, 3, 5, 6, 7, 8, 9, 11, 13, 14, 15]
-    assert values.tolist() == [-1, 0, 1, 2, -2, 3, -3, 4, 5, 6, -4, -5]
+    kept = (np.arange(0, 2 * n, 2, dtype=np.int64), np.arange(n, dtype=np.float32))
+    added = (np.arange(1, 2 * n, 2, dtype=np.int64), -np.arange(n, dtype=np.float32))
+    output = 2 * n * (8 + 4)
+    scratch = 32 * chunk * 8  # 256 KB: a quarter of one side's smallest table-length array
+    tracemalloc.start()
+    try:
+        before, _ = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        keys, values = splice_add.merged_entries(kept, added)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak - before <= output + scratch, f"peak {peak - before:,} bytes"
+    assert np.array_equal(keys, np.arange(2 * n))
+    assert np.array_equal(values[::2], kept[1]) and np.array_equal(values[1::2], added[1])
 
 
 def test_a_literal_dotted_key_is_an_unknown_record() -> None:
