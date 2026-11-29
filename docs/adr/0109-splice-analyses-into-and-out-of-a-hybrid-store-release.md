@@ -597,7 +597,7 @@ produces it, and the test asserts the difference is exactly the one named.
 | 6 | names: two names that agree within opposite allele orders are withheld, and a SOURCE blank stays blank (§7) | one opposite-order pair, one blank in B that I names and no B source named, one dispute recorded by I's build against a name in B, and one I blank that is not a dispute |
 | 7 | `release_id`, `created_at`, `lineage` | every run |
 | 8 | (drop only) off-panel orphans: a pruned variant a rebuild keeps, and a carried orphan a rebuild drops (§6) | a variant observed only by D and routed without admission by a kept Analysis, and an association-less variant routed only by D |
-| 9 | *(owner: ruling 10)* `se`, where either release's is `int8_residual`: decoded SEs within **both releases' SE error bounds** in log, so `se_coefficients` and codes may differ, an added Analysis's and a kept one's (whose cells decode against each release's EAF). A release's bound is its residual half step (`r/254`), plus the `float16` rounding an added SE took in the Increment, plus each decoded `float32`'s spacing; a `float16` plane's own rounding. The union's `se` plan may differ too, another range or `float16`: permitted, and recorded. Kept SE stays `R_B`'s byte for byte | R_B `int8_residual`, SEs that follow the EAF; the union chooses its own plan (on the Trial, as on the owner's real data, the same kind and range) |
+| 9 | *(owner: ruling 10)* `se`, where either release's is `int8_residual`: decoded SEs within **both releases' SE error bounds** in log (an imputed cell's with each release's input bound where the inputs differ, below), so `se_coefficients` and codes may differ, an added Analysis's and a kept one's (whose cells decode against each release's EAF). A release's bound is its residual half step (`r/254`), plus the `float16` rounding an added SE took in the Increment, plus each decoded `float32`'s spacing; a `float16` plane's own rounding. The union's `se` plan may differ too, another range or `float16`: permitted, and recorded. Kept SE stays `R_B`'s byte for byte | R_B `int8_residual`, SEs that follow the EAF; the union chooses its own plan (on the Trial, as on the owner's real data, the same kind and range) |
 
 **Cases where splice matches the union, and how:**
 
@@ -647,6 +647,23 @@ or the opposite-allele-order pair; the equivalence module names each, and its re
 mode compares the owner's run exhaustively and records which it reached
 (`SPLICE_EQUIVALENCE_REACH`). Difference 4 states no real-data bound: the module reports
 the largest difference and fails until one is ruled.
+
+**`se` on an imputed cell** *(#522 fix round 4)*. An imputed SE is not coded from a source
+value but computed, per LD block, from its Analysis's observed SEs there:
+`se_ref = median_i(se_i·√het_i) / √het_ref` (`completion/impute.py`, `scalar_n_se`). Each
+release computes it from its own decoded observed SEs: the union from its observed build's,
+each within that build's half step `h_U` of the exact value; the Increment from its exact
+`float16` ones, each within the `float16` rounding `ε₁₆ = 2⁻¹¹` (relative, for a normal
+value). If every input moves by a factor within `exp(±b)`, every product `se_i·√het_i`
+moves by the same factor, and the median, being monotone in each input, moves within it
+too: **a median moves no further in log than its inputs**, and dividing by the same
+`√het_ref` adds nothing. So a release's imputed SE is within `b` of the value the exact
+inputs give, and then within its own coding bound of what it stores. On an imputed cell,
+difference 9's allowance therefore adds each release's input bound: `h_U` (or `ε₁₆` for a
+`float16` plane) for the union, `ε₁₆` for an added Analysis's in the splice. A kept
+Analysis's imputed cell gets the same, `h_B` and `h_U`, only in a block where its observed
+SEs actually differ between the two releases, compared bit for bit; where they are equal
+both releases computed the same median from the same inputs, and only the coding differs.
 
 **`eaf` in the comparison** *(#522)*. A coded cell is compared as a float64 logit,
 `logit(baseline) + code·step`, with half its release's step. An exact exception compares

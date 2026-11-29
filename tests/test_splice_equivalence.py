@@ -60,10 +60,12 @@ Dense reference row only I observes with an EAF; and §7's opposite-allele-order
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -250,6 +252,73 @@ def _se_agree(a: np.ndarray, allow_a: np.ndarray, b: np.ndarray, allow_b: np.nda
     return out
 
 
+#: The most `float16` rounding moves a normal value, in log: half a `float16` spacing,
+#: `2**-11` of the value at most. The bound on an imputed cell's inputs where they were an
+#: Increment's exact SEs.
+FLOAT16_INPUT = float(np.log1p(2.0 ** -11))
+
+
+def _input_half(release: Path, from_increment: bool) -> float:
+    """The most each input of a release's imputed SE moved from its exact value, in log:
+    the Increment's `float16` rounding for an added Analysis's, else the release's
+    observed half step (completion keeps its source's plan), or a `float16` plane's
+    rounding."""
+    se = open_store(release).manifest.encoding.se
+    if from_increment or not se.is_residual:
+        return FLOAT16_INPUT
+    return float(se.step) / 2.0
+
+
+@functools.cache
+def _ld_blocks(release: Path) -> tuple[np.ndarray, ...]:
+    """The Dense rows of each LD block the release was completed against, read from the
+    panel its completion records: an imputed SE's inputs are its Analysis's observed SEs
+    in its block (`completion.block.complete_block_for_analysis`)."""
+    from opengwasdb.completion.ld_panel import list_all_blocks
+    from opengwasdb.model.ld_panel_files import list_chromosomes
+
+    completion = _manifest(release, "dense/manifest.json")["provenance"]["completion"]
+    panel, ancestry = completion["ld_panel_path"], completion["ancestry"]
+    rows = {str(alid): i for i, alid in enumerate(_dense_alids(release))}
+    return tuple(np.array([rows[a] for a in block.alids if a in rows], dtype=np.int64)
+                 for chrom in list_chromosomes(panel, ancestry)
+                 for block in list_all_blocks(panel, ancestry, chrom))
+
+
+@functools.cache
+def _input_bounds(splice: Path, union: Path) -> dict[Path, dict[str, np.ndarray]]:
+    """Per release, per Analysis, each Dense row's input bound (difference 9 on an imputed
+    cell): an imputed SE is `median(se_obs·√het)/√het` over its block's observed SEs, and a
+    median moves no further in log than its inputs, so where the two releases' inputs
+    differ each imputed cell carries its release's input bound (`_input_half`). An added
+    Analysis's inputs always differ (the Increment's `float16`, the union's decoded); a
+    kept one's only in a block where its observed SEs differ between the releases."""
+    got, want = _dense(splice, {}), _dense(union, {})
+    added, blocks = _added_ids(splice), _ld_blocks(union)
+    out: dict[Path, dict[str, np.ndarray]] = {splice: {}, union: {}}
+    for aid in want:
+        mine, theirs = got[aid], want[aid]
+        differ = _inputs_differ(mine, theirs, blocks) if aid not in added else np.ones(
+            len(theirs["se"]), dtype=bool)
+        for release, cells, increment in ((splice, mine, aid in added), (union, theirs, False)):
+            out[release][aid] = np.where((cells["imputed"] == 1) & differ,
+                                         _input_half(release, increment), 0.0)
+    return out
+
+
+def _inputs_differ(mine: dict[str, np.ndarray], theirs: dict[str, np.ndarray],
+                   blocks: tuple[np.ndarray, ...]) -> np.ndarray:
+    """Each Dense row in a block where an observed SE of this Analysis differs between the
+    releases, bit for bit."""
+    observed = (mine["imputed"] == 0) | (theirs["imputed"] == 0)
+    differs = observed & (_bits(mine["se"]) != _bits(theirs["se"]))
+    out = np.zeros(len(differs), dtype=bool)
+    for rows in blocks:
+        if len(rows) and differs[rows].any():
+            out[rows] = True
+    return out
+
+
 def _eaf_cells(group: Any, codes: np.ndarray, baseline: np.ndarray, step: float,
                keys: np.ndarray, crossover: np.ndarray | None = None
                ) -> tuple[np.ndarray, np.ndarray]:
@@ -392,21 +461,24 @@ def dense_differences(
     splice: Path, union: Path, crossings: tuple[Crossovers, Crossovers]
 ) -> list[str]:
     """Every Dense cell: z and imputed exactly; se within both releases' bounds in log
-    (`_se_agree`, difference 9); eaf absent where the union's is, then within each side's
-    allowance in float64 logit (`codec.eaf_logits_agree`)."""
+    (`_se_agree`, difference 9), an imputed cell's with each release's input bound where
+    the inputs differ (`_input_bounds`); eaf absent where the union's is, then within each
+    side's allowance in float64 logit (`codec.eaf_logits_agree`)."""
     got, want = _dense(splice, crossings[0]), _dense(union, crossings[1])
+    bounds = _input_bounds(splice, union)
     found = []
     for aid in want:
-        for name in ("z", "imputed"):
-            rows = np.flatnonzero(_bits(want[aid][name]) != _bits(got[aid][name]))
-            found += [f"dense {name}: {aid} row {int(r)}" for r in rows]
         mine, theirs = got[aid], want[aid]
-        apart = ~_se_agree(theirs["se"], theirs["se_allowance"], mine["se"], mine["se_allowance"])
+        for name in ("z", "imputed"):
+            rows = np.flatnonzero(_bits(theirs[name]) != _bits(mine[name]))
+            found += [f"dense {name}: {aid} row {int(r)}" for r in rows]
+        apart = ~_se_agree(theirs["se"], theirs["se_allowance"] + bounds[union][aid],
+                           mine["se"], mine["se_allowance"] + bounds[splice][aid])
         found += [f"dense se: {aid} row {int(r)}" for r in np.flatnonzero(apart)]
-        absent = np.isnan(want[aid]["eaf"]) != np.isnan(got[aid]["eaf"])
+        absent = np.isnan(theirs["eaf"]) != np.isnan(mine["eaf"])
         found += [f"dense eaf missingness: {aid} row {int(r)}" for r in np.flatnonzero(absent)]
-        apart = ~absent & ~eaf_logits_agree(want[aid]["eaf"], want[aid]["allowance"],
-                                            got[aid]["eaf"], got[aid]["allowance"])
+        apart = ~absent & ~eaf_logits_agree(theirs["eaf"], theirs["allowance"],
+                                            mine["eaf"], mine["allowance"])
         found += [f"dense eaf: {aid} row {int(r)}" for r in np.flatnonzero(apart)]
     return found
 
@@ -444,9 +516,10 @@ def subset_differences(
     names = _subset_names(union)
     if _subset_names(splice) != names:
         return [f"subsets: {_subset_names(splice)}, the union's {names}"]
-    found = []
+    found, bounds = [], _input_bounds(splice, union)
     for name in names:
-        want, got = _subset(union, name, crossings[1]), _subset(splice, name, crossings[0])
+        want = _subset(union, name, crossings[1], bounds[union])
+        got = _subset(splice, name, crossings[0], bounds[splice])
         for key, cell in want.items():
             mine = got.get(key)
             if mine is None or mine[:2] != cell[:2] or mine[3] != cell[3] or not _se_agree(
@@ -460,7 +533,7 @@ def subset_differences(
     return found
 
 
-def _subset(release: Path, name: str, crossovers: Crossovers
+def _subset(release: Path, name: str, crossovers: Crossovers, inputs: dict[str, np.ndarray]
             ) -> dict[tuple[str, str], tuple[Any, ...]]:
     group = release_arrays(release / "dense")["indexed_subsets"][name]
     slots = np.asarray(group["variant_index"][:], np.int64)
@@ -479,7 +552,8 @@ def _subset(release: Path, name: str, crossovers: Crossovers
     order, added = _order(release), _added_ids(release)
     decoded = _subset_se(release, group, keys)
     se_allow = _se_allowance(release, decoded,
-                             np.array([aid in added for aid in order])[:, None])
+                             np.array([aid in added for aid in order])[:, None]) + np.stack(
+        [inputs[aid][slots] for aid in order])
     return {
         (str(alids[j]), aid): (int(z[i, j]), _finite(overflow[i, j]), float(decoded[i, j]),
                                int(imputed[i, j]), float(logits[i, j]), float(allowance[i, j]),
@@ -523,10 +597,12 @@ def tier_differences(
     `eaf` is its grid cell decoded to `float32`: within the two cells' allowances, as the
     cell comparison classifies them (coded or exact, crossover or not), plus each
     value's own rounding; its `se` within both releases' SE bounds (difference 9)."""
-    found = []
+    found, bounds = [], _input_bounds(splice, union)
     for component in ("dense", "ragged"):
-        want = _tier(union, component, _cell_allowances(union, component, crossings[1]))
-        got = _tier(splice, component, _cell_allowances(splice, component, crossings[0]))
+        want = _tier(union, component, _cell_allowances(union, component, crossings[1]),
+                     bounds[union])
+        got = _tier(splice, component, _cell_allowances(splice, component, crossings[0]),
+                    bounds[splice])
         for key in sorted(set(want) | set(got)):
             a, b = want.get(key), got.get(key)
             if a is None or b is None or a[:-4] != b[:-4] or not _se_agree(
@@ -555,8 +631,8 @@ def _tier_eaf_agree(a: tuple[Any, ...], b: tuple[Any, ...]) -> bool:
                                  exact_eaf_logits(pb), exact_eaf_allowance(pb) + b[-1])[0])
 
 
-def _tier(release: Path, component: str, allowances: dict[tuple[str, int], float]
-          ) -> dict[tuple[str, ...], tuple[Any, ...]]:
+def _tier(release: Path, component: str, allowances: dict[tuple[str, int], float],
+          inputs: dict[str, np.ndarray]) -> dict[tuple[str, ...], tuple[Any, ...]]:
     group = release_arrays(release / "dense" if component == "dense" else release)["top_hits"]
     alids = _dense_alids(release) if component == "dense" else _alids(release)
     order, added = _order(release), _added_ids(release)
@@ -578,7 +654,8 @@ def _tier(release: Path, component: str, allowances: dict[tuple[str, int], float
                 int(columns["imputed"][k]) if "imputed" in columns else None, names,
                 None if lead is None else tuple(lead[k].tolist()),
                 None if r is None else tuple(r[k].tolist()),
-                float(se[0]), float(_se_allowance(release, se, aid in added)[0]),
+                float(se[0]), float(_se_allowance(release, se, aid in added)[0]
+                                    + (inputs[aid][index[k]] if component == "dense" else 0.0)),
                 float(columns["eaf"][k]), allowances.get((aid, int(index[k])), 0.0))
     return out
 
@@ -824,8 +901,10 @@ def test_the_unions_questions_answer_the_same(releases: dict[str, Path]) -> None
     with query_store(releases["union"]) as q:
         reference = reference_of(q)
     want = projected_arrays(releases["union"], reference, query=query_store)
+    dense = {str(alid): row for row, alid in enumerate(_dense_alids(releases["union"]))}
+    rows = {int(i): dense.get(alid, -1) for alid, i in reference.variants.items()}
     got = _se_held(want, projected_arrays(releases["splice"], reference, query=query_store),
-                   {i: aid for aid, i in reference.analyses.items()}, releases)
+                   _Rows({i: aid for aid, i in reference.analyses.items()}, rows), releases)
     tolerance = _delta(releases["splice"], releases["union"]) + _answered_rounding(want, got)
     differences = array_differences(want, got, eaf_logit_tolerance=tolerance)
     unexplained = [d for d in differences if not d.startswith(("rho/", "names/")) and not any(
@@ -833,11 +912,28 @@ def test_the_unions_questions_answer_the_same(releases: dict[str, Path]) -> None
     assert unexplained == []
 
 
-def _se_held(want: dict[str, Any], got: dict[str, Any], ids: dict[int, str],
+@dataclass(frozen=True)
+class _Rows:
+    """An answer row's Analysis and Dense row (-1 off the Dense axis), from the reference's
+    numbering."""
+
+    ids: dict[int, str]
+    dense: dict[int, int]
+
+    def inputs(self, bounds: dict[str, np.ndarray], answer: dict[str, Any]) -> np.ndarray:
+        """Each row's input bound (`_input_bounds`); 0 off the Dense axis."""
+        pairs = zip(np.asarray(answer["analysis_index"]), np.asarray(answer["variant_index"]),
+                    strict=True)
+        return np.array([bounds[self.ids[int(a)]][self.dense[int(v)]]
+                         if self.dense.get(int(v), -1) >= 0 else 0.0 for a, v in pairs])
+
+
+def _se_held(want: dict[str, Any], got: dict[str, Any], ids: _Rows,
              releases: dict[str, Path]) -> dict[str, Any]:
     """`got`, each answer's `se` and `beta` the union's (`want`'s) where `z` is the union's
     exactly and every row's `se`, and `beta` (``z * se``, with the SE's and its own
-    rounding), agrees within both releases' bounds; as it is anywhere else."""
+    rounding), agrees within both releases' bounds, an imputed cell's with its input
+    bounds; as it is anywhere else."""
     out = dict(got)
     for section, questions in got.items():
         if section == "names" or not isinstance(questions, dict):
@@ -848,19 +944,21 @@ def _se_held(want: dict[str, Any], got: dict[str, Any], ids: dict[int, str],
     return out
 
 
-def _se_held_answer(theirs: Any, mine: Any, ids: dict[int, str],
-                    releases: dict[str, Path]) -> Any:
-    keys = {"z", "se", "beta", "analysis_index"}
+def _se_held_answer(theirs: Any, mine: Any, ids: _Rows, releases: dict[str, Path]) -> Any:
+    keys = {"z", "se", "beta", "analysis_index", "variant_index"}
     if not (isinstance(theirs, dict) and isinstance(mine, dict) and keys <= set(theirs)
             and keys <= set(mine) and _bits_equal(theirs["z"], mine["z"])
-            and _bits_equal(theirs["analysis_index"], mine["analysis_index"])):
+            and _bits_equal(theirs["analysis_index"], mine["analysis_index"])
+            and _bits_equal(theirs["variant_index"], mine["variant_index"])):
         return mine
     added = _added_ids(releases["splice"])
-    flags = np.array([ids[int(i)] in added for i in np.asarray(mine["analysis_index"])],
+    flags = np.array([ids.ids[int(i)] in added for i in np.asarray(mine["analysis_index"])],
                      dtype=bool)
+    bounds = _input_bounds(releases["splice"], releases["union"])
     sides = [(releases["union"], theirs, np.zeros_like(flags)), (releases["splice"], mine, flags)]
-    allow = [(_se_allowance(r, np.asarray(a["se"]), f),
-              _beta_allowance(r, np.asarray(a["beta"]), np.asarray(a["se"]), f))
+    allow = [(_se_allowance(r, np.asarray(a["se"]), f) + ids.inputs(bounds[r], a),
+              _beta_allowance(r, np.asarray(a["beta"]), np.asarray(a["se"]), f)
+              + ids.inputs(bounds[r], a))
              for r, a, f in sides]
     held = _se_agree(theirs["se"], allow[0][0], mine["se"], allow[1][0]).all() and bool(
         np.array_equal(np.sign(theirs["beta"]), np.sign(mine["beta"]), equal_nan=True)
@@ -914,6 +1012,7 @@ def test_the_cases_left_to_real_data_are_counted(releases: dict[str, Path]) -> N
     if TRIAL:
         assert reach["se_plans"]["b"]["kind"] == "int8_residual"
         assert reach["se_plan_differs"] is False
+        assert reach["imputed_se_widened"]["splice"] > 0
         assert reach["unequal_ranges"] is True and reach["rho_pairs_differing"] == 0
         assert reach["opposite_order_withheld"] == 0
         assert reach["reference_rows_only_i_observes"] == 0
@@ -962,9 +1061,12 @@ def _reach(releases: dict[str, Path]) -> dict[str, Any]:
     named = {r.alid: r.rsid for r in _records(union)}
     plan = plan_splice(r_b, add=releases["increment"])
     plans = {key: _manifest(releases[key])["encoding"]["se"] for key in ("b", "union")}
+    bounds = _input_bounds(splice, union)
     return {
         "se_plans": plans,
         "se_plan_differs": plans["b"] != plans["union"],
+        "imputed_se_widened": {key: int(sum(int((v > 0).sum()) for v in bounds[r].values()))
+                               for key, r in (("splice", splice), ("union", union))},
         "overlap_gate": sum(1 for a, b in gates if (a == "overlap") != (b == "overlap")),
         "variance_gate": sum(1 for a, b in gates if (a == "variance") != (b == "variance")),
         "unequal_ranges": _step(splice) != _step(union),
@@ -1027,6 +1129,23 @@ def test_a_float16_plane_is_held_to_its_own_rounding(releases: dict[str, Path]) 
 
 
 @trial_only
+def test_an_imputed_se_carries_each_releases_input_bound(releases: dict[str, Path]) -> None:
+    """An added Analysis's imputed SE, its median taken over the Increment's `float16` SEs,
+    and the union's, taken over its observed build's decoded ones, each off the exact value
+    by its inputs' bound and its own coding: apart by more than the cells' allowances, so
+    the bound without the input terms refuses them, and within it with them."""
+    exact = np.array([0.05], np.float32)
+    splice, union = releases["splice"], releases["union"]
+    inputs = (_input_half(union, False), _input_half(splice, True))
+    old = (_se_allowance(union, exact, False), _se_allowance(splice, exact, True))
+    theirs = (exact.astype(np.float64) * np.exp(0.99 * (old[0] + inputs[0]))).astype(np.float32)
+    mine = (exact.astype(np.float64) * np.exp(-0.99 * (old[1] + inputs[1]))).astype(np.float32)
+    allow = (_se_allowance(union, theirs, False), _se_allowance(splice, mine, True))
+    assert not _se_agree(theirs, allow[0], mine, allow[1])[0]
+    assert _se_agree(theirs, allow[0] + inputs[0], mine, allow[1] + inputs[1])[0]
+
+
+@trial_only
 def test_an_added_se_moved_past_the_bound_is_a_difference(
     releases: dict[str, Path], tmp_path: Path
 ) -> None:
@@ -1041,7 +1160,9 @@ def test_an_added_se_moved_past_the_bound_is_a_difference(
     plane = zarr.open_array(str(copy / "dense" / "data.zarr" / "se"), mode="r+")
     column = int(_rows(copy)["b"]["analysis_index"])
     codes = np.asarray(plane[:, column])
-    row = int(np.flatnonzero((codes > -100) & (codes < 100))[0])
+    observed = np.asarray(zarr.open_array(str(copy / "dense" / "data.zarr" / "imputed"))[
+        :, column]) == 0
+    row = int(np.flatnonzero(observed & (codes > -100) & (codes < 100))[0])
     plane[row, column] = np.int8(int(codes[row]) + 2)
     assert dense_differences(copy, releases["union"], _crossings(releases)) == [
         f"dense se: b row {row}"]
