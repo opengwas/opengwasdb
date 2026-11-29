@@ -439,7 +439,8 @@ def _added_se(plan: SplicePlan) -> AddedSe | None:
     if plan.add is None or plan.increment_map is None or not encoding.se.is_residual:
         return None
     share = ExceptionShare.none(len(plan.added_ids))
-    dense = AddedDense(plan.add.path, release_arrays(plan.source / "dense"), encoding,
+    dense = AddedDense(plan.add.path, release_arrays(plan.source / "dense"),
+                       open_store(plan.source / "dense").manifest.encoding,
                        plan.n_kept, plan.n_analyses_after, share)
     overflow = AddedOverflow(plan.add.path, encoding, plan.increment_map, plan.n_kept, share)
     baseline = _spliced_overflow_baseline(plan, release_arrays(plan.source)["ragged"], overflow)
@@ -1120,8 +1121,10 @@ def _splice_dense(
     dst = store_arrays.open_group_for_write(staged / "dense" / "data.zarr", "a")
     layout = json.loads((source / "dense" / "manifest.json").read_text(encoding="utf-8"))
     recorded = layout["provenance"]["dense"]
+    # The Dense manifest's plan: only it declares the panel's EAF on imputed cells
+    # (`eaf.reference`), which a residual `se` is coded against there.
     added = None if plan.add is None else AddedDense(
-        plan.add.path, src, open_store(source).manifest.encoding, plan.n_kept,
+        plan.add.path, src, open_store(source / "dense").manifest.encoding, plan.n_kept,
         plan.n_analyses_after, share or ExceptionShare.none(len(plan.added_ids)),
         plan.added_se_coefficients,
     )
