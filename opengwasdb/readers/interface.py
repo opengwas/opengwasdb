@@ -151,6 +151,9 @@ class ReaderAssociation:
     eaf: float | None = None
     # Present only with an independent provider-backed declaration (#175).
     imputation_score: ImputationScore = ImputationScore()
+    #: The row's own declaration (`SourceRow.declared`), which `batched` carries onto
+    #: its batch; None where the reader says it of every row or not at all (#517).
+    declared: bool | None = None
 
     def __post_init__(self) -> None:
         # An unusable `se` (NaN, not positive, not finite) is the source's, as
@@ -421,7 +424,8 @@ def batched(
     are lists, filled one association at a time; ``scores=False`` leaves each
     association's imputation score uncollected and the batch carries every
     row's as undeclared, which saves Pass 2 about a fifth of its per-row time
-    when the Analysis declared no score.
+    when the Analysis declared no score. Each row's own declaration
+    (`ReaderAssociation.declared`) rides on its batch (`_said`).
     """
     chroms: list[str] = []
     poss: list[int] = []
@@ -432,7 +436,9 @@ def batched(
     eafs: list[float] = []
     values: list[float | None] = []
     statuses: list[ImputationScoreStatus] = []
+    said: list[bool | None] = []
     for assoc in associations:
+        said.append(assoc.declared)
         chroms.append(assoc.chromosome)
         poss.append(assoc.position)
         refs.append(assoc.ref)
@@ -444,11 +450,24 @@ def batched(
             values.append(assoc.imputation_score.value)
             statuses.append(assoc.imputation_score.status)
         if len(zs) >= rows:
-            yield _listed(chroms, poss, refs, alts, (zs, ses, eafs), values, statuses)
+            batch = _listed(chroms, poss, refs, alts, (zs, ses, eafs), values, statuses)
+            yield replace(batch, declared=_said(said))
             chroms, poss, refs, alts, zs, ses, eafs = [], [], [], [], [], [], []
-            values, statuses = [], []
+            values, statuses, said = [], [], []
     if zs:
-        yield _listed(chroms, poss, refs, alts, (zs, ses, eafs), values, statuses)
+        batch = _listed(chroms, poss, refs, alts, (zs, ses, eafs), values, statuses)
+        yield replace(batch, declared=_said(said))
+
+
+def _said(said: list[bool | None]) -> np.ndarray | None:
+    """A batch's declarations from its rows' own: None where no row says one (its reader
+    says it of every row, or nothing), else one entry a row, a row that says nothing kept
+    as None for `said_declarations` to refuse, never read as False (#517)."""
+    if all(value is None for value in said):
+        return None
+    if all(isinstance(value, bool) for value in said):
+        return np.asarray(said, dtype=bool)
+    return np.asarray(said, dtype=object)
 
 
 def _listed(

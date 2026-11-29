@@ -540,6 +540,10 @@ class Columns:
     #: A declared imputation score and its status per row; undeclared by default.
     imputation_score: np.ndarray | None = None
     imputation_status: np.ndarray | None = None
+    #: Each row's own declaration, for a format that says it row by row (a harmonised
+    #: GWAS-SSF file's `hm_code`, #517), read from every row's cell, an undecided row's
+    #: too; None for one whose reader says it of every row.
+    declared: np.ndarray | None = None
 
     def place(self, rows: Iterable[tuple[int, ReaderAssociation | None]]) -> None:
         """Put each undecided row's association, where it has one, in its place."""
@@ -583,4 +587,5 @@ class Columns:
                 np.full(held, ImputationScoreStatus.UNDECLARED, dtype=object)
                 if self.imputation_status is None else self.imputation_status[kept]
             ),
+            declared=None if self.declared is None else self.declared[kept],
         )

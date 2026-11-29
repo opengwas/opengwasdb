@@ -282,6 +282,10 @@ class SourceRow(TabularMetricsRow):
     rsid: str = ""
     z: float | None = None
     source_id: str = ""
+    #: Whether the row's source declares its `ref` the reference, for a format that says
+    #: so row by row (a harmonised GWAS-SSF row's `hm_code`, #517); None where the reader
+    #: says it of every row (`interface.reader_declaration`) or not at all.
+    declared: bool | None = None
 
 
 def _association_z(row: SourceRow) -> float:
@@ -332,6 +336,7 @@ def stream_associations(
                 "stored_effect_scale": stored_effect_scale,
                 "eaf": eaf,
                 "imputation_score": row.imputation_score,
+                "declared": row.declared,
             },
         )
         yield association

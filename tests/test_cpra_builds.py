@@ -18,7 +18,6 @@ from ogquery.format import CpraNormalForm, CpraSequence
 from ogquery.genome import ByteGenome, ByteGenomeMismatch, write_byte_genome
 from ogquery.release import open_release
 
-from opengwasdb.admission import admission_record_for
 from opengwasdb.admission.rules import Reason
 from opengwasdb.build.cpra_build import ByteGenomeRefused, CpraDeclarations, open_cpra_build
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
@@ -26,6 +25,13 @@ from opengwasdb.layouts.release_manifest import observed_only_release_manifest
 from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
 from tests.cpra_genome import write_genome
+from tests.cpra_stores import (
+    assert_values,
+    dropped,
+    manifest_drops,
+    unharmonised_ssf,
+    values,
+)
 from tests.liftover_fixtures import write_two_strand_chain
 from tests.pass2_fixtures import write_vcf
 
@@ -108,37 +114,10 @@ def build_study(
     return store
 
 
-def _values(store: Path) -> dict[str, tuple[str, float, float]]:
-    """Every (CPRA, Analysis) cell the release holds, read through ogquery's 0.4.0 reader."""
-    release = open_release(store)
-    axis = release.variant_axis(aliases=False)
-    assert axis.keys_are_cpra
-    rows = np.arange(axis.n_variants, dtype=np.int64)
-    cpras = list(axis.identity_by_indices(rows, expect_space=axis.index_space)["cpra"])
-    out: dict[str, tuple[str, float, float]] = {}
-    with release.query() as q:
-        ids = [row["analysis_id"] for row in q.analyses_table().values()]
-        found = q.lookup(cpras, ids)
-        for k in range(found.count):
-            cpra = cpras[int(found["variant_index"][k])]
-            analysis = ids[int(found["analysis_index"][k])]
-            assert cpra not in out, f"{cpra} has one cell in this study"
-            out[cpra] = (analysis, float(found["z"][k]), float(found["eaf"][k]))
-    return out
-
-
-def _assert_values(got: dict[str, tuple[str, float, float]], want: dict[str, Any]) -> None:
-    assert sorted(got) == sorted(want)
-    for cpra, (analysis, z, eaf) in want.items():
-        assert got[cpra][0] == analysis, cpra
-        assert got[cpra][1] == pytest.approx(z, abs=1e-3), cpra
-        assert got[cpra][2] == pytest.approx(eaf, abs=1e-3), cpra
-
-
 def test_a_dense_vcf_build_reads_back_as_cpras_signed_for_alt(dense_vcf: Path) -> None:
     # The fixture plants what it names: each row of each source is in it.
     assert len(_GRCH38_ROWS) == 5 and len(_HG19_ROWS) == 2
-    _assert_values(_values(dense_vcf), _EXPECTED)
+    assert_values(values(dense_vcf), _EXPECTED)
 
 
 def test_a_dense_vcf_build_records_each_source_cpra(dense_vcf: Path) -> None:
@@ -228,19 +207,6 @@ def test_the_byte_genome_is_the_switch_and_each_side_writes_one_series(
 # --- seam 2: per-declaration routing, counted per source ----------------------------------
 
 
-def _unharmonised_ssf(
-    path: Path, rows: list[tuple[str, int, str, str, float, float, float]]
-) -> Path:
-    """A GWAS-SSF file with no harmoniser column: it declares no reference allele."""
-    lines = [
-        "chromosome\tbase_pair_location\teffect_allele\tother_allele\tbeta"
-        "\tstandard_error\teffect_allele_frequency\tp_value"
-    ]
-    lines += [f"{c}\t{p}\t{a}\t{r}\t{b}\t{s}\t{f}\t0.5" for c, p, r, a, b, s, f in rows]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return path
-
-
 #: Source A, a GWAS-VCF: it declares REF of every row.
 _DECLARED_ROWS = [
     # An indel A declares: kept, left-aligned to 1:100004:CA:C.
@@ -267,7 +233,7 @@ _UNDECLARED_ROWS = [
 def declared_and_not(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
     tmp = tmp_path_factory.mktemp("declared_and_not")
     a = write_vcf(tmp / "a.vcf", _DECLARED_ROWS)
-    b = _unharmonised_ssf(tmp / "b.tsv", _UNDECLARED_ROWS)
+    b = unharmonised_ssf(tmp / "b.tsv", _UNDECLARED_ROWS)
     manifest = tmp / "manifest.tsv"
     manifest.write_text(
         "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
@@ -283,16 +249,6 @@ def declared_and_not(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> 
     return store
 
 
-def _dropped(store: Path) -> dict[str, dict[str, int]]:
-    """Each Analysis's non-zero drops, from the Admission Record beside the Store."""
-    record = admission_record_for(store) / "admission.json"
-    summary = json.loads(record.read_text(encoding="utf-8"))
-    return {
-        row["analysis_id"]: {k: v for k, v in row["dropped"].items() if v}
-        for row in summary["analyses"]
-    }
-
-
 def test_each_source_is_admitted_or_dropped_under_its_own_declaration(
     declared_and_not: Path,
 ) -> None:
@@ -300,17 +256,15 @@ def test_each_source_is_admitted_or_dropped_under_its_own_declaration(
     assert [r[:4] for r in _DECLARED_ROWS] == [r[:4] for r in _UNDECLARED_ROWS]
     # The indel A declares is kept; the A/G B leaves undeclared is admitted from B alone,
     # signed for ALT (B's effect allele is REF, so its row is flipped).
-    _assert_values(
-        _values(declared_and_not),
+    assert_values(
+        values(declared_and_not),
         {"1:100004:CA:C": ("a", 2.0, 0.3), "1:100009:G:A": ("b", -3.0, 0.6)},
     )
-    assert _dropped(declared_and_not) == {
+    assert dropped(declared_and_not) == {
         "a": {"ref_mismatch": 2},
         "b": {"allele_not_reference": 1, "indel_ssf_unharmonised": 1},
     }
-    manifest = json.loads((declared_and_not / "manifest.json").read_text(encoding="utf-8"))
-    dropped = manifest["provenance"]["admission"]["dropped"]
-    assert {k: v for k, v in dropped.items() if v} == {
+    assert manifest_drops(declared_and_not) == {
         "ref_mismatch": 2, "allele_not_reference": 1, "indel_ssf_unharmonised": 1,
     }
 
@@ -360,7 +314,7 @@ def test_source_cpra_is_the_first_admitted_placement_by_its_own_declaration(
     it; admitted, it is rank 2. The first admitted placement is the middle source's."""
     first = write_vcf(tmp_path / "first.vcf", [("3", 100_009, "A", "G", 0.2, 0.1, 0.6)])
     middle = write_vcf(tmp_path / "middle.vcf", [("3", 100_008, "AG", "AA", 0.3, 0.1, 0.6)])
-    last = _unharmonised_ssf(tmp_path / "last.tsv", [("3", 100_009, "A", "G", 0.4, 0.1, 0.6)])
+    last = unharmonised_ssf(tmp_path / "last.tsv", [("3", 100_009, "A", "G", 0.4, 0.1, 0.6)])
     manifest = tmp_path / "manifest.tsv"
     manifest.write_text(
         "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
@@ -375,7 +329,7 @@ def test_source_cpra_is_the_first_admitted_placement_by_its_own_declaration(
         manifest, store, store_id="cpra", release_id="r1", byte_genome=genome,
         chain_file=write_two_strand_chain(tmp_path / "two_strand.chain"),
     )
-    assert _dropped(store) == {
+    assert dropped(store) == {
         "first": {"lift_reference_mismatch": 1}, "middle": {}, "last": {},
     }
     axis = open_release(store).variant_axis(aliases=False)
@@ -536,7 +490,7 @@ def test_a_0_4_0_lift_collision_ledger_names_its_target_cpra(
         vcf_manifest(tmp_path, vcfs, assembly="hg19"), store, store_id="s", release_id="r",
         chain_file=write_collision_chain(tmp_path / "forward.chain"), byte_genome=genome,
     )
-    assert list(_values(store)) == ["1:6001:T:G"]
+    assert list(values(store)) == ["1:6001:T:G"]
     ledger = lift_collision_ledger(store)
     assert ledger[0] == "target_cpra\tsource_key\trsid"
     assert sorted(ledger[1:]) == [

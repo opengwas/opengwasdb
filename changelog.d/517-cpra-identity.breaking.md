@@ -64,9 +64,12 @@
   `(rank, site)` order. The EAF orientation check is ALT-oriented: the release's
   frequencies are correlated as they are, with each other and with the Reference EAF's
   frequency of each CPRA's ALT (spec §9.1). Every row is admitted or dropped under its
-  own reader's declaration; a reader that gives none is refused, by name, so a
-  harmonised GWAS-SSF source is refused on 0.4.0 until its rows carry `hm_code`
-  declarations in Pass 2. **Temporary (epic #525):** without `--byte-genome` the build
+  own reader's declaration; a reader that gives none is refused, by name. A harmonised
+  GWAS-SSF file says each Pass 2 row's own, by its `hm_code` (10 or 11 declare its
+  `other_allele` the reference, any other code nothing): `SourceRow.declared` and
+  `ReaderAssociation.declared` carry it on the per-row reader, `columnar.Columns` on the
+  columns, and `interface.batched` onto the batch, a row that says nothing kept as None
+  and refused (`DeclaredReference.by_row`, `said_by_row`). **Temporary (epic #525):** without `--byte-genome` the build
   writes 0.3.0 as before, byte for byte; this is a recorded deviation from spec §21.3
   and §2, and the epic's last engine slice retires 0.3.0 writing and makes the option
   required. The Hybrid, Ragged and association-TSV builders do not take it yet.
