@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
@@ -137,6 +137,9 @@ from opengwasdb.store_reader.variant_axis import VariantRecord
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, chromosome_sort_key, write_variant_axis
 from opengwasdb.variants.axis import carried_source_alids
+
+if TYPE_CHECKING:
+    import zarr
 
 log = logging.getLogger(__name__)
 
@@ -1300,7 +1303,7 @@ class _BandPlan:
     #: `se` is `int8_residual` carries (ADR 0109 §3), or None: its observed cells
     #: are seeded from them, and every SE the band keeps is written exact beside
     #: the plan's plane.
-    exact: Any = None
+    exact: zarr.Array | None = None
 
     def rows(self, band: int) -> tuple[int, int]:
         r0 = band * self.band_rows
@@ -1381,7 +1384,7 @@ def _seed_band(plan: _BandPlan, r0: int, r1: int) -> CellValues:
     return CellValues(z, se, eaf, imputed=np.zeros(shape, dtype=np.uint8))
 
 
-def _exact_rows(exact: Any, rows: np.ndarray, decoded: np.ndarray) -> np.ndarray:
+def _exact_rows(exact: zarr.Array, rows: np.ndarray, decoded: np.ndarray) -> np.ndarray:
     """Source rows `rows` of `se_exact`, refused where they disagree with the decoded
     `se` on which cells hold an SE: seeded in its place, an exact NaN would replace a
     held SE with nothing (ADR 0109 §3, #522)."""
@@ -1694,7 +1697,7 @@ def _source_se_coefficients(
 
 def _exact_se_plane(
     root: Any, src_root: Any, n_variants: int, n_analyses: int, chunks: tuple[int, int]
-) -> Any:
+) -> zarr.Array | None:
     """The source's `se_exact`, after creating the completed release's beside it, where
     the source carries one: an Increment's exact SEs are carried through its completion,
     observed cells as they are and each kept fill at its `float32` (ADR 0109 §3, #522).

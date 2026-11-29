@@ -245,7 +245,7 @@ def _added_answer_proof(
 
 
 def _se_held(
-    want: Mapping[str, Any], got: Mapping[str, Any], half: float, increment: Any
+    want: Mapping[str, Any], got: Mapping[str, Any], half: float, increment: StoreCodec
 ) -> dict[str, Any]:
     """`got`, each answer's `se` and `beta` the Increment's (`want`'s) wherever they hold
     it within the residual plane's bound (`codec.decoded_se_differs`; `beta`, ``z * se``,
@@ -260,7 +260,7 @@ def _se_held(
             for section, questions in got.items()}
 
 
-def _se_answer(theirs: Any, mine: Any, half: float, increment: Any) -> Any:
+def _se_answer(theirs: Any, mine: Any, half: float, increment: StoreCodec) -> Any:
     """One answer, its `se` and `beta` the Increment's where they hold them (`_se_held`)."""
     comparable = (isinstance(theirs, Mapping) and isinstance(mine, Mapping)
                   and {"z", "se", "beta"} <= set(theirs) & set(mine))
@@ -274,7 +274,7 @@ def _se_answer(theirs: Any, mine: Any, half: float, increment: Any) -> Any:
     return {**mine, "se": theirs["se"], "beta": theirs["beta"]} if held else mine
 
 
-def _float16_rounding(values: np.ndarray, increment: Any) -> np.ndarray:
+def _float16_rounding(values: np.ndarray, increment: StoreCodec) -> np.ndarray:
     """The most `float16` rounding moved each of these held `float16` values from what it
     rounded, in log: half the `float16` spacing at the held value, over the smallest value
     that rounds to it; 0 where there is none. `increment` is the Increment's codec, which
@@ -286,7 +286,7 @@ def _float16_rounding(values: np.ndarray, increment: Any) -> np.ndarray:
     return np.where(np.isfinite(out) & (held > 0), out, 0.0)
 
 
-def _beta_holds(exact: np.ndarray, decoded: np.ndarray, half: Any) -> bool:
+def _beta_holds(exact: np.ndarray, decoded: np.ndarray, half: float | np.ndarray) -> bool:
     """`beta`, ``z * se``, within the SE's bound, plus `exact`'s own `float32` rounding,
     and of the same sign."""
     if exact.dtype.kind != "f" or not np.array_equal(np.sign(exact), np.sign(decoded),
@@ -298,7 +298,7 @@ def _beta_holds(exact: np.ndarray, decoded: np.ndarray, half: Any) -> bool:
     return _se_holds(np.abs(exact), np.abs(decoded), half + np.nan_to_num(own, posinf=0.0))
 
 
-def _se_holds(exact: np.ndarray, decoded: np.ndarray, half: Any) -> bool:
+def _se_holds(exact: np.ndarray, decoded: np.ndarray, half: float | np.ndarray) -> bool:
     return (exact.shape == decoded.shape and exact.dtype.kind == decoded.dtype.kind == "f"
             and not decoded_se_differs(exact, decoded, half).any())
 
