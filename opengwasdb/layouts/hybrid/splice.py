@@ -1526,11 +1526,15 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
         orientation={key: verified[key] for key in ("method", "reference_id") if key in verified},
         attested_assembly=plan.add.pins.attested.get("source_assembly"),
     ))
-    inputs = out.get(BUILD_INPUTS)
-    if isinstance(inputs, dict) and isinstance(inputs.get("rsid_disputes"), dict):
-        alids = {*inputs["rsid_disputes"].get("alids", ()),
-                 *theirs.get(BUILD_INPUTS, {}).get("rsid_disputes", {}).get("alids", ())}
-        inputs["rsid_disputes"] = {"n_keys": None, "alids": sorted(alids)}
+    if BUILD_INPUTS not in theirs:
+        return out
+    inputs = out.setdefault(BUILD_INPUTS, {})
+    held = inputs.get("rsid_disputes") if isinstance(inputs.get("rsid_disputes"), dict) else {}
+    # A SOURCE that recorded no disputes still gains the Increment's: the variants a later
+    # splice must withhold a name at, with no key count across builds (spec §2c).
+    alids = {*held.get("alids", ()),
+             *theirs.get(BUILD_INPUTS, {}).get("rsid_disputes", {}).get("alids", ())}
+    inputs["rsid_disputes"] = {"n_keys": None, "alids": sorted(alids)}
     return out
 
 

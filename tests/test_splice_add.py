@@ -760,7 +760,8 @@ def legacy(
 ) -> dict[str, Any]:
     """A SOURCE built before #522 recorded its pins (the seed, its `build_inputs` removed),
     `a` replaced from the Increment under the registry's attestation, through publication
-    and `validate` (#522 fix round 2, 1)."""
+    and `validate` (#522 fix round 2, 1). The Increment records a dispute reaching one of
+    its variants, which the published release must keep (fix round 3, 2)."""
     from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
 
     root = tmp_path_factory.mktemp("legacy")
@@ -772,13 +773,21 @@ def legacy(
     attested = {key: recorded[key] for key in PINNED} | {
         "source_assembly": "hg38", "attested_by": "the owner", "evidence": ["records/build.json"],
     }
+    disputed = panel_rows()[25].alid
+
+    def dispute(manifest: dict[str, Any]) -> None:
+        manifest["provenance"]["build_inputs"]["rsid_disputes"] = {
+            "n_keys": 1, "alids": [disputed]}
+
+    increment = _edited_one(splice_increment, root / "i", "manifest.json", dispute)
     destination = root / "spliced.opengwasdb"
-    run = splice_release(source, destination, add=splice_increment, drop=["a"],
+    run = splice_release(source, destination, add=increment, drop=["a"],
                          source_record=attested, ld_stores=EUR,
                          indexed_subsets={SUBSET: SubsetInput(subset_list(splice_seed.parent),
                                                               "skip")})
     return {"source": source, "path": destination, "record": attested, "report": run.report,
-            "subset_list": subset_list(splice_seed.parent)}
+            "subset_list": subset_list(splice_seed.parent), "increment": increment,
+            "disputed": disputed}
 
 
 def test_an_attested_legacy_add_publishes_and_records_the_attestation_as_such(
@@ -794,17 +803,20 @@ def test_an_attested_legacy_add_publishes_and_records_the_attestation_as_such(
                for aid in ["b", "c", "d", "e"])
     assert all("attested" not in records[aid] for aid in ADDED)
     assert provenance["lineage"][-1]["source_record"] == legacy["record"]
+    # SOURCE recorded no disputes: the Increment's are kept, their key count unknown.
+    assert provenance["build_inputs"]["rsid_disputes"] == {
+        "n_keys": None, "alids": [legacy["disputed"]]}
 
 
 def test_an_attested_legacy_add_is_proven_again_over_its_attestation(
-    legacy: dict[str, Any], splice_increment: Path
+    legacy: dict[str, Any]
 ) -> None:
     """`--prove-only`'s owner re-proves the genuine legacy splice, planning its pins with
     the same attestation."""
     from opengwasdb.layouts.hybrid.splice import SpliceRequest, prove_staged
 
     run = prove_staged(legacy["source"], legacy["path"], SpliceRequest(
-        drop=["a"], add=splice_increment, source_record=legacy["record"], ld_stores=EUR,
+        drop=["a"], add=legacy["increment"], source_record=legacy["record"], ld_stores=EUR,
         indexed_subsets=_legacy_subsets(legacy)))
     assert run.report["validate"]["ok"] is True
 
