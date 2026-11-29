@@ -14,6 +14,11 @@ the completion totals, and the union's own question set (tiers, Clumps, the Inde
 Subset, the tables) projected onto both. Expected values are the union's, `R_B`'s or
 literals; none is computed by splice.
 
+**On real data** (ADR 0109 §8a, the owner's run): set `SPLICE_EQUIVALENCE` to a JSON object
+naming the four releases (`b`, `increment`, `splice`, `union`) and run this module with
+`-k "not fixture and not finds"`: every comparison then reads them instead of the Trial
+Store, its ids taken from the releases themselves.
+
 Fixture cases the Trial Store does not reach, named so their absence is seen: §7's names
 (no source names a variant here; `test_splice_add` holds the two rows it can reach), a
 Dense reference row only I observes with an EAF (B's `a` observes every panel row), a
@@ -48,7 +53,6 @@ from opengwasdb.store_reader.release import release_arrays
 
 B = ("a", "c", "e")
 ADDED = ("b", "d")
-UNION = ["a", "b", "c", "d", "e"]
 
 #: `analyses.tsv`'s columns permitted to differ, by the difference that permits them.
 ORIENTATION = ("eaf_orientation", "eaf_orientation_r", "eaf_orientation_n")  # 5
@@ -64,7 +68,13 @@ RHO_TOLERANCE = 0.0
 
 @pytest.fixture(scope="module")
 def releases(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    """R_B, the Increment, R_splice and R_union, built once for the module."""
+    """R_B, the Increment, R_splice and R_union, built once for the module; or, on real
+    data, the four `SPLICE_EQUIVALENCE` names (module docstring)."""
+    import os
+
+    if os.environ.get("SPLICE_EQUIVALENCE"):
+        named = json.loads(os.environ["SPLICE_EQUIVALENCE"])
+        return {key: Path(named[key]) for key in ("b", "increment", "splice", "union")}
     root = tmp_path_factory.mktemp("equivalence")
     r_b = build_published(root / "b", B)
     rows = analysis_rows()
@@ -153,7 +163,7 @@ def _eaf_within(want: np.ndarray, got: np.ndarray, delta: float) -> np.ndarray:
 def test_the_fixture_reaches_the_cases_it_names(releases: dict[str, Path]) -> None:
     """I's rows interleave with B's; the union holds the same five Analyses; I's `b` is
     imputed (EUR) and `d` is not (AFR), as in the union."""
-    assert sorted(_rows(releases["union"])) == UNION
+    assert sorted(_rows(releases["union"])) == ["a", "b", "c", "d", "e"]
     assert [r["analysis_id"] for r in sorted(_rows(releases["splice"]).values(),
                                              key=lambda r: int(r["analysis_index"]))] == [
         "a", "c", "e", "b", "d"]
@@ -184,7 +194,7 @@ def test_every_dense_cell_is_the_unions_but_eaf_within_the_bound(
     got, want = _dense(releases["splice"]), _dense(releases["union"])
     delta = _delta(releases["splice"], releases["union"])
     moved = 0
-    for aid in UNION:
+    for aid in sorted(_rows(releases["union"])):
         for name in ("z", "se", "imputed"):
             assert want[aid][name].tobytes() == got[aid][name].tobytes(), (aid, name)
         assert _eaf_within(want[aid]["eaf"], got[aid]["eaf"], delta).all(), aid
@@ -197,7 +207,7 @@ def test_every_overflow_association_is_the_unions_but_eaf_within_the_bound(
 ) -> None:
     got, want = _overflow(releases["splice"]), _overflow(releases["union"])
     delta = _delta(releases["splice"], releases["union"])
-    for aid in UNION:
+    for aid in sorted(_rows(releases["union"])):
         assert set(got[aid]) == set(want[aid]), aid
         for alid, cell in want[aid].items():
             mine = got[aid][alid]
@@ -212,12 +222,12 @@ def test_analyses_tsv_is_the_unions_but_the_index_and_the_orientation(
     """Permitted differences 1 and 5 only: every other column, the hit counts and the
     Clump counts included, is the union's. Kept rows keep R_B's orientation evidence."""
     got, want, r_b = _rows(releases["splice"]), _rows(releases["union"]), _rows(releases["b"])
-    for aid in UNION:
+    for aid in sorted(_rows(releases["union"])):
         differing = {k for k in want[aid] if want[aid][k] != got[aid].get(k)}
         assert differing <= set(INDEX + ORIENTATION), (aid, differing)
-    for aid in B:
+    for aid in _rows(releases["b"]):
         assert {k: got[aid][k] for k in ORIENTATION} == {k: r_b[aid][k] for k in ORIENTATION}
-    assert any(got[aid][k] != want[aid][k] for aid in UNION for k in ORIENTATION)
+    assert any(got[aid][k] != want[aid][k] for aid in want for k in ORIENTATION)
 
 
 def test_the_completion_quality_and_totals_are_the_unions(releases: dict[str, Path]) -> None:
@@ -266,8 +276,8 @@ def test_rho_is_the_unions_within_the_measured_tolerance(releases: dict[str, Pat
         index = {aid: int(r["analysis_index"]) for aid, r in _rows(release).items()}
         values, n_null = np.asarray(rho["rho"][:]), np.asarray(rho["n_null"][:])
         out = {}
-        for i in UNION:
-            for j in UNION:
+        for i in index:
+            for j in index:
                 if index[i] > index[j]:
                     at = packed_pair_index(index[i], index[j])
                     out[tuple(sorted((i, j)))] = (float(values[at]), int(n_null[at]))
@@ -303,6 +313,6 @@ def test_the_comparison_finds_a_cell_that_differs(
     column = int(_rows(copy)["b"]["analysis_index"])
     plane[3, column] = np.int16(int(plane[3, column]) + 5)
     got, want = _dense(copy), _dense(releases["union"])
-    differing = {(aid, int(row)) for aid in UNION
+    differing = {(aid, int(row)) for aid in want
                  for row in np.flatnonzero(want[aid]["z"].view("u4") != got[aid]["z"].view("u4"))}
     assert differing == {("b", 3)}
