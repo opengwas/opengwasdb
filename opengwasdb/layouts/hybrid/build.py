@@ -45,10 +45,14 @@ from opengwasdb.admission import (
 from opengwasdb.admission.declared import declared_rules
 from opengwasdb.admission.duplicates import record_duplicates
 from opengwasdb.build.eaf_orientation import (
+    DEFAULT_MIN_OVERLAP,
+    DEFAULT_MIN_VARIANCE,
     EafOrientationMethod,
     EafOrientationOutcome,
     EafOrientationReport,
     OrientationEvidence,
+    check_eaf_orientation,
+    enforce_eaf_orientation,
     site_hashes,
     verify_eaf_orientation,
 )
@@ -132,6 +136,13 @@ from opengwasdb.layouts.hybrid.checkpoint import (
     write_json,
     write_lines,
     write_str_map,
+)
+from opengwasdb.layouts.hybrid.increment import (
+    BUILD_INPUTS,
+    INCREMENT_OF,
+    IncrementTarget,
+    PinError,
+    build_inputs_record,
 )
 from opengwasdb.layouts.hybrid.key_runs import (
     HG19,
@@ -575,6 +586,10 @@ def _stored_parts(
 # ── Deep-phase helpers for the build entry point (issue #130) ────────────────
 
 
+#: The one reference assembly a Hybrid build writes.
+_REFERENCE_ASSEMBLY = "GRCh38"
+
+
 @dataclass(frozen=True)
 class _BuildOptions:
     """The public build's scalar configuration, bundled so the seams below
@@ -596,6 +611,11 @@ class _BuildOptions:
     on_rsid_conflict: RsidConflictPolicy
     association_coverage: AssociationCoverage
     admission_record: Path
+    #: The sha256 of the Variant Reference and reference panel as the build read them,
+    #: None for one it was not given: `provenance.build_inputs` records them (ADR 0109 §3).
+    input_sha256: Mapping[str, str | None] = field(default_factory=dict)
+    #: The release this build is an Increment of (`--increment-of`, ADR 0109 §3).
+    increment_of: IncrementTarget | None = None
 
 
 @dataclass(frozen=True)
@@ -2290,17 +2310,33 @@ def _verify_eaf_orientation(
         observations = dense_survey.observations
         for analysis_id, off_panel in overflow_survey.observations.items():
             observations[analysis_id].update(off_panel)
-        report = verify_eaf_orientation(
-            observations,
-            eaf_reference=options.eaf_reference,
-            eaf_reference_ancestry=options.eaf_reference_ancestry,
-            allow_unverified=options.allow_unverified_eaf,
-        )
+        report = _orientation_report(observations, options)
     return _EafEvidence(
         dense_survey=dense_survey,
         overflow_survey=overflow_survey,
         report=report,
     )
+
+
+def _orientation_report(
+    observations: Mapping[str, Mapping[str, float]], options: _BuildOptions
+) -> EafOrientationReport:
+    """The orientation check, against `--eaf-reference` or the build's consensus; an
+    Increment's against its release's EAF Baselines (ADR 0109 §3, D1)."""
+    target = options.increment_of
+    if target is None:
+        return verify_eaf_orientation(
+            observations,
+            eaf_reference=options.eaf_reference,
+            eaf_reference_ancestry=options.eaf_reference_ancestry,
+            allow_unverified=options.allow_unverified_eaf,
+        )
+    sites = sorted({alid for observed in observations.values() for alid in observed})
+    report = check_eaf_orientation(
+        observations, reference=target.eaf_reference(sites), n_sites=len(sites)
+    )
+    enforce_eaf_orientation(report, allow_unverified=options.allow_unverified_eaf)
+    return report
 
 
 def _verify_effect_consistency(
@@ -2344,10 +2380,12 @@ def _plan_joint_encoding(
     only when no plan is recorded: a resumed run reloads the frozen one, because
     the Dense bands already on disk were written under exactly those codes.
     """
-    encoding = StoreEncoding.decide(
-        EncodingMeasurements(
-            n_analyses=prepared.n_analyses, eaf=_combined_eaf(prepared, evidence)
-        )
+    measured = _combined_eaf(prepared, evidence)
+    encoding = (
+        StoreEncoding.decide(EncodingMeasurements(n_analyses=prepared.n_analyses, eaf=measured))
+        if options.increment_of is None
+        # An Increment's plan is its release's, `eaf` exact (ADR 0109 §3, §5).
+        else options.increment_of.encoding_for(measured.has_eaf)
     )
     log.info("Encoding plan: %s", encoding.to_manifest())
     effective_chunks = create_dense_zarr(
@@ -2490,6 +2528,7 @@ def _fit_joint_se(
         # cell -- 1.29 TB on a 1,006 GB host (issue #228).
         overflow=overflow.csr.se_fit_source(),
         n_workers=options.n_workers,
+        residual=options.increment_of is None,
     )
 
 
@@ -2672,6 +2711,12 @@ def _write_shared_metadata(
         ),
         column_map=column_map_provenance(prepared.manifest_rows),
         association_coverage=options.association_coverage,
+        records={
+            BUILD_INPUTS: _build_inputs(options, prepared.manifest_rows, prepared.names),
+            INCREMENT_OF: (
+                None if options.increment_of is None else options.increment_of.as_record()
+            ),
+        },
     )
     dense_counted = add_hit_counts(prepared.dense_dir, components.analyses)
     shared_analyses = add_hit_counts(prepared.staged.path, dense_counted)
@@ -3105,54 +3150,53 @@ def build_hybrid_from_vcf_manifest(
     source_assembly: str | None = None, checkpoint: bool = False, resume: bool = False,
     column_map: ColumnMap | str | Path | None = None, on_rsid_conflict: str = "refuse",
     association_coverage: AssociationCoverage | str = AssociationCoverage.GWAS,
-    admission_record: str | Path | None = None,
+    admission_record: str | Path | None = None, increment_of: str | Path | None = None,
+    source_record: Mapping[str, Any] | None = None,
 ) -> HybridBuildResult:
-    """Build a Hybrid store from a manifest of GWAS-VCF files and a reference
-    panel or precomputed variant reference. A thin orchestrator over three deep
-    seams (issue #130): ``_prepare_build`` (axis source, partition/routing,
-    Dense skeleton), the spill-lifetime ``_build_components`` (Pass 2 routing,
-    EAF verification, joint encoding, component writes) and ``_finalise_store``
-    (overflow flush, shared metadata, result). The layout contracts hold: the
-    staging context's atomicity, the collision/provenance rules, the
+    """Build a Hybrid store from a manifest of GWAS-VCF files and a reference panel or
+    precomputed variant reference. A thin orchestrator over three deep seams (issue #130):
+    ``_prepare_build`` (axis source, partition/routing, Dense skeleton), the spill-lifetime
+    ``_build_components`` (Pass 2 routing, EAF verification, joint encoding, component
+    writes) and ``_finalise_store`` (overflow flush, shared metadata, result). The layout
+    contracts hold: the staging context's atomicity, the collision/provenance rules, the
     disjoint-partition layout and the one encoding both components share (ADR 0037).
 
-    The Dense Component axis is exactly ``variant_reference``'s ALIDs (or, when
-    both are given, the ``--reference-panel`` subset, which the reference must
-    carry; an inconsistent panel defers to the reference). With a reference, its
-    source-coordinate map routes on-reference associations to the Dense Component
-    and off-reference ones to the Ragged Overflow during Pass 2 (single-pass,
-    #186); with no source keys and an hg19 source, Pass 1's lift routes (#260).
-    With only ``reference_panel``, the two-pass build reads every source once and
-    lifts hg19 rows. A reference runs Pass 1's harvest, rekeyed through this build's
-    routing, so its names are the two-pass build's for every variant both axes carry
-    (`RoutedNames.finish`, #255) unless it names the variant itself (#258); rows
-    are assumed hg19 and lifted inline unless the manifest declares
-    ``source_assembly=hg38`` (#85); ``source_reader_capability`` supplies the
-    per-release default (#174), and ``eaf_reference`` drives the orientation check.
-    ``column_map`` reads ``opengwasdb.column-map`` rows (#281); a checkpoint records it.
-    ``on_rsid_conflict`` is the policy for a key its sources name differently (#306).
+    The Dense Component axis is exactly ``variant_reference``'s ALIDs (or, when both are
+    given, the ``--reference-panel`` subset, which the reference must carry; an inconsistent
+    panel defers to the reference). With a reference, its source-coordinate map routes
+    on-reference associations to the Dense Component and off-reference ones to the Ragged
+    Overflow during Pass 2 (single-pass, #186); with no source keys and an hg19 source, Pass
+    1's lift routes (#260). With only ``reference_panel``, the two-pass build reads every
+    source once and lifts hg19 rows. A reference runs Pass 1's harvest, rekeyed through this
+    build's routing, so its names are the two-pass build's for every variant both axes carry
+    (`RoutedNames.finish`, #255) unless it names the variant itself (#258); rows are assumed
+    hg19 and lifted inline unless the manifest declares ``source_assembly=hg38`` (#85);
+    ``source_reader_capability`` supplies the per-release default (#174), and
+    ``eaf_reference`` drives the orientation check. ``column_map`` reads
+    ``opengwasdb.column-map`` rows (#281); a checkpoint records it. ``on_rsid_conflict`` is
+    the policy for a key its sources name differently (#306).
 
     ``checkpoint=True`` opts the build into phase-granularity resume; ``resume=True``
     continues one from the checkpoint this call's ``output_path`` implies (issue #227;
-    `_run_checkpointed_build`, `_resume_requested`), and a destination whose checkpoint
-    is still there is refused unless ``overwrite=True`` discards it.
+    `_run_checkpointed_build`, `_resume_requested`), and a destination whose checkpoint is
+    still there is refused unless ``overwrite=True`` discards it.
 
-    ``association_coverage`` is a build input (issue #298): a Hybrid release can
-    carry only ``gwas``, its default, because its missing cells already mean the
-    source did not report the association and are what completion imputes
-    (ADR 0064). Any other value is refused before a source is read.
-    """
+    ``association_coverage`` is a build input (issue #298): a Hybrid release can carry only
+    ``gwas``, its default, because its missing cells already mean the source did not report
+    the association and are what completion imputes (ADR 0064). Any other value is refused
+    before a source is read. ``increment_of`` builds an Increment of that release, with
+    ``source_record`` (ADR 0109 §3, `IncrementTarget`)."""
     options = _new_build_options(
-        output_path=output_path, reference_panel=reference_panel,
+        output_path=output_path, reference_panel=reference_panel, n_workers=n_workers,
         variant_reference=variant_reference, store_id=store_id, release_id=release_id,
         chain_file=chain_file, liftover_failure_threshold=liftover_failure_threshold,
-        chunk_shape=chunk_shape, dtype=dtype, n_workers=n_workers,
-        eaf_reference=eaf_reference, eaf_reference_ancestry=eaf_reference_ancestry,
-        allow_unverified_eaf=allow_unverified_eaf, association_coverage=association_coverage,
-        on_rsid_conflict=on_rsid_conflict, admission_record=admission_record,
+        chunk_shape=chunk_shape, dtype=dtype, eaf_reference=eaf_reference,
+        eaf_reference_ancestry=eaf_reference_ancestry, allow_unverified_eaf=allow_unverified_eaf,
+        association_coverage=association_coverage, on_rsid_conflict=on_rsid_conflict,
+        admission_record=admission_record, increment_of=increment_of, source_record=source_record,
     )
-    defaults = _ManifestDefaults(source_reader_capability, source_assembly,
-                                 as_column_map(column_map))
+    defaults = _ManifestDefaults(
+        source_reader_capability, source_assembly, as_column_map(column_map))
     return _dispatch_build(manifest_path, options, defaults, overwrite, checkpoint, resume)
 
 
@@ -3174,6 +3218,8 @@ def _new_build_options(
     association_coverage: AssociationCoverage | str,
     on_rsid_conflict: str,
     admission_record: str | Path | None = None,
+    increment_of: str | Path | None = None,
+    source_record: Mapping[str, Any] | None = None,
 ) -> _BuildOptions:
     """The build's options, refusing a coverage no Hybrid release can carry.
 
@@ -3204,7 +3250,40 @@ def _new_build_options(
             association_coverage, PrimaryStorageLayout.HYBRID
         ),
         admission_record=admission_record_for(output_path, admission_record),
+        input_sha256=_input_sha256(variant_reference, reference_panel),
+        increment_of=_increment_target(increment_of, source_record, eaf_reference),
     )
+
+
+def _input_sha256(
+    variant_reference: str | Path | None, reference_panel: str | Path | None
+) -> dict[str, str | None]:
+    """The digests `provenance.build_inputs` records, taken as the build starts: the
+    files it reads, before it reads them (ADR 0109 §3)."""
+    return {
+        name: None if path is None else str(input_identity(path)["sha256"])
+        for name, path in (("variant_reference", variant_reference),
+                           ("reference_panel", reference_panel))
+    }
+
+
+def _increment_target(
+    increment_of: str | Path | None,
+    source_record: Mapping[str, Any] | None,
+    eaf_reference: str | Path | None,
+) -> IncrementTarget | None:
+    """The release an Increment is built for, or None. An `--eaf-reference` beside it is
+    refused: an added Analysis is verified against SOURCE's EAF Baselines (D1)."""
+    if increment_of is None:
+        if source_record is not None:
+            raise ValueError("--source-record attests SOURCE's facts for --increment-of only")
+        return None
+    if eaf_reference is not None:
+        raise ValueError(
+            f"--eaf-reference {eaf_reference}: an Increment's EAF orientation is verified "
+            "against the release's EAF Baselines (ADR 0109 §3, D1), never another reference"
+        )
+    return IncrementTarget.open(increment_of, source_record)
 
 
 def _require_axis_source(options: _BuildOptions) -> None:
@@ -3255,6 +3334,7 @@ def _run_checkpointed_build(
     # A build that is not continuing a checkpoint must not orphan one in
     # silence: refusing is the default, --overwrite the explicit discard.
     _require_clear_checkpoint(options.out, overwrite)
+    _refuse_increment_pins(options, manifest_rows)
     consistency = _verify_effect_consistency(manifest_rows, policies, options.n_workers)
     state = None
     if checkpoint:
@@ -3283,6 +3363,48 @@ def _run_checkpointed_build(
     if state is not None:
         state.discard()
     return result
+
+
+def _refuse_increment_pins(options: _BuildOptions, manifest_rows: Sequence[ManifestRow]) -> None:
+    """Refuse, before a source is read, an Increment build that would not be pinned to
+    its release (ADR 0109 §3): every build-time pin, setting and plan it does not share."""
+    target = options.increment_of
+    if target is None:
+        return
+    settings = {
+        "chain_file": _chain_label(options.chain_file),
+        "association_coverage": options.association_coverage.value,
+        "reference_assembly": _REFERENCE_ASSEMBLY,
+        "min_overlap": DEFAULT_MIN_OVERLAP,
+        "min_variance": DEFAULT_MIN_VARIANCE,
+        "allow_unverified": bool(options.allow_unverified_eaf),
+    }
+    found = target.refusals(_build_inputs(options, manifest_rows, None), settings)
+    if found:
+        raise PinError(
+            f"--increment-of {target.path}: this build would not be pinned to it "
+            f"(ADR 0109 §3): {'; '.join(found)}"
+        )
+
+
+def _build_inputs(
+    options: _BuildOptions, manifest_rows: Sequence[ManifestRow], names: RoutedNames | None
+) -> dict[str, Any]:
+    """The `provenance.build_inputs` block (`increment.build_inputs_record`); with no
+    `names` yet, before routing, it records no dispute."""
+    return build_inputs_record(
+        variant_reference_sha256=options.input_sha256.get("variant_reference"),
+        reference_panel_sha256=options.input_sha256.get("reference_panel"),
+        rsid_conflict_policy=options.on_rsid_conflict.value,
+        assemblies=[(row.trait_id, row.source_assembly) for row in manifest_rows],
+        disputed_keys=None if names is None else names.conflicts.n_keys,
+        disputed_alids=() if names is None else names.reached_by_dispute,
+    )
+
+
+def _chain_label(chain_file: str | Path | None) -> str:
+    """What a manifest records as the chain file."""
+    return str(chain_file) if chain_file else BUILTIN_CHAIN_LABEL
 
 
 def _run_and_publish(
@@ -3684,6 +3806,8 @@ def _build_params(
         "source_reader_capability": defaults.source_reader_capability,
         "source_assembly": defaults.source_assembly,
         "column_map": _column_map_param(defaults.column_map),
+        "increment_of": None if options.increment_of is None else str(options.increment_of.path),
+        "source_record": None if options.increment_of is None else options.increment_of.record,
         "inputs": input_identities(
             {
                 "manifest": manifest_path,
@@ -3721,6 +3845,13 @@ def _options_from_params(params: Mapping[str, Any], n_workers: int | None) -> _B
         on_rsid_conflict=RsidConflictPolicy(params["on_rsid_conflict"]),
         association_coverage=AssociationCoverage(params["association_coverage"]),
         admission_record=Path(params["admission_record"]),
+        input_sha256={
+            name: params["inputs"][name]["sha256"] if name in params["inputs"] else None
+            for name in ("variant_reference", "reference_panel")
+        },
+        increment_of=_increment_target(
+            params.get("increment_of"), params.get("source_record"), params["eaf_reference"]
+        ),
     )
 
 
@@ -3860,7 +3991,7 @@ def _write_dense_manifest(
         release_id=release_id,
         encoding=encoding,
         association_coverage=association_coverage,
-        reference_assembly="GRCh38",
+        reference_assembly=_REFERENCE_ASSEMBLY,
         provenance={
             "builder": "opengwasdb.v0.1_hybrid_dense_component",
             "chain_file": str(chain_file) if chain_file else BUILTIN_CHAIN_LABEL,
@@ -3893,7 +4024,7 @@ def _write_hybrid_manifest(
     info_score: dict[str, Any] | None = None,
     maf: dict[str, Any] | None = None,
     variant_reference: str | None = None,
-    column_map: dict[str, str] | None = None,
+    column_map: dict[str, str] | None = None, records: Mapping[str, Any] | None = None,
 ) -> None:
     provenance: dict[str, Any] = {
         "builder": (
@@ -3915,7 +4046,7 @@ def _write_hybrid_manifest(
     }
     optional_blocks = {
         "eaf_orientation": eaf_provenance, "info_score": info_score, "maf": maf,
-        "variant_reference": variant_reference, "column_map": column_map,
+        "variant_reference": variant_reference, "column_map": column_map, **(records or {}),
     }
     provenance.update({key: value for key, value in optional_blocks.items() if value is not None})
     block = recorded_provenance(staged.path)
@@ -3930,7 +4061,7 @@ def _write_hybrid_manifest(
         primary_layout=PrimaryStorageLayout.HYBRID,
         association_coverage=association_coverage,
         completion_state=CompletionState.OBSERVED_ONLY,
-        reference_assembly="GRCh38",
+        reference_assembly=_REFERENCE_ASSEMBLY,
         created_at=datetime.now(UTC).isoformat(),
         provenance=provenance,
     )

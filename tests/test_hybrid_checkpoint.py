@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 from cli_output import normalize_cli_output
@@ -76,6 +77,11 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
     unknown until Pass 2, so the fold has real work to record.
     """
     manifest = _hybrid_manifest(tmp_path)
+    written = tmp_path / "panel-only.variant-ref.tsv.gz"
+    if written.exists():
+        # Written once: a second write differs in its gzip header, and a build records
+        # the digest of the reference it read (`build_inputs`, ADR 0109 §3).
+        return manifest, written
     return manifest, _write_reference_artifact(tmp_path, manifest, panel_only=True)
 
 
@@ -164,8 +170,11 @@ def _dir_bytes(path: Path) -> int:
     return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
 
 
-def _assert_manifests_match(before: Path, after: Path) -> None:
-    """Both manifests equal apart from `created_at`, as byte-identity defines.
+def _assert_manifests_match(
+    before: Path, after: Path, *, inputs: dict[str, tuple[Any, Any]] | None = None
+) -> None:
+    """Both manifests equal apart from `created_at`, as byte-identity defines, and
+    apart from the `build_inputs` keys `inputs` names, each as the two builds were given.
 
     `assert_hybrid_stores_match` covers every decoded array, the variant
     tables and `analyses.tsv` but deliberately skips the manifests, whose
@@ -177,6 +186,10 @@ def _assert_manifests_match(before: Path, after: Path) -> None:
         two = json.loads((after / name).read_text(encoding="utf-8"))
         one.pop("created_at", None)
         two.pop("created_at", None)
+        for key, (first, second) in (inputs or {}).items():
+            if "build_inputs" in one.get("provenance", {}):
+                assert (one["provenance"]["build_inputs"].pop(key),
+                        two["provenance"]["build_inputs"].pop(key)) == (first, second), key
         assert one == two, name
 
 

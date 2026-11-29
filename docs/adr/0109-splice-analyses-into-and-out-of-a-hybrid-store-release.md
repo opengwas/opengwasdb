@@ -24,6 +24,18 @@ Where each decision comes from:
     and kept Analyses' answers never change (§5).
   - **Removal on real data** is proven by a staged, never-published drop from OGS-00011
     (§8c). OGS-00011's first increment is add-only.
+- **The owner's rulings of 29 Nov 2026** (rulings 7–9 of the orchestration of #508), marked
+  *(owner, 29 Nov)*:
+  - **No splice of OGS-00011 0.3.0.** It carries debt today's rules call errors (#410's
+    assembly gaps, no #510 evidence, about 3.19M code-15 SNVs), so any splice of it fails
+    `validate` on main. GCST90132314 joins OGS-00011 through its 0.4.0 rebuild. Splice gains
+    no rule for carrying old debt, and `validate` is not relaxed for a release with lineage.
+    This supersedes ruling 6's target and the 0.3.0 part of ruling 1.
+  - **The add is proven on a clean release**: the Trial Store fixtures, and a small real
+    Hybrid built under today's rules (§8a run on real sources).
+  - **§3 pins the build rules** (the Admission rule set and the build's own rule versions,
+    #410, #510, #257, #325): an Increment built under other rules than SOURCE's is refused.
+  - **ogquery 0.8.0's `eaf_logit_tolerance`** is D2's comparison (§5, §13).
 - **The orchestrator's rulings in the orchestration of #508** (28 Nov 2026), marked
   *(ruling)*:
   - **F1:** a release carrying `provenance.lineage` stays at 0.3.0 (§9).
@@ -312,7 +324,12 @@ completions read the same LD matrices. Nor does a digest taken today of the file
 recorded path establish what was read then. Each pin compares two build-time records: the
 Increment's, which #522 and #327 write, and SOURCE's. **Where SOURCE recorded none, the only
 trust anchor is an attestation in `--source-record`.** The registry writes it from its own
-records, the owner accepts it, and it names who accepted it (stores#546). Splice:
+records, the owner accepts it, and it names who accepted it (stores#546). From #522 on, **every** `build-hybrid` records these facts in `provenance.build_inputs`
+(`opengwasdb.layouts.hybrid.increment`): `variant_reference_sha256`,
+`reference_panel_sha256` (each `null` for an input not given), `rsid_conflict_policy`,
+`build_rules`, each Analysis's effective `source_assembly`, and `rsid_disputes` (the count of
+disputed routing keys and every variant they reach, §7). Completion carries the block.
+Splice:
 
 - accepts an attested key only when SOURCE records none;
 - refuses it when SOURCE records a different value;
@@ -321,15 +338,17 @@ records, the owner accepts it, and it names who accepted it (stores#546). Splice
 
 | Pinned | SOURCE's anchor | The Increment's record | What refuses a mismatch |
 |---|---|---|---|
-| Variant Reference | none recorded (`provenance.variant_reference` is a path). For OGS-00011: the attested `variant_reference_sha256` | its sha256, recorded when #522's build reads it | digest equality. The completed Dense axes are also compared ALID for ALID, through `dense_to_shared` and the shared ALID sidecar, as a consistency check |
-| Reference-panel selection (`build.py:744`) | none recorded. For OGS-00011: the attested `reference_panel_sha256`, `null` because the build took no `--reference-panel` (argv) | its sha256, or `null`, recorded by #522 | equality. This fixes which Dense rows are reference rows and which completion added, which decides imputation inputs and crossover placement |
-| LD panel | `provenance.completion.ld_panel_digest`, from #327 (not on main). OGS-00011 predates it: the attested `ld_panel_digest` | `ld_panel_digest` (#327). Until #327 is on main, the Increment records no panel identity, and splice refuses it (Consequences) | digest equality, plus equality of `ancestry`, `method`, `min_cor` and `pca_thresh`, and a bitwise-equal `eaf_reference` and `on_panel` as consistency checks |
+| Variant Reference | `build_inputs.variant_reference_sha256`. A release built before #522 records none (`provenance.variant_reference` is a path): the attested `variant_reference_sha256` | its sha256, recorded when #522's build reads it | digest equality. The completed Dense axes are also compared ALID for ALID, through `dense_to_shared` and the shared ALID sidecar, as a consistency check |
+| Reference-panel selection (`build.py:744`) | `build_inputs.reference_panel_sha256`. Before #522: the attested `reference_panel_sha256` (OGS-00011's would be `null`: its build took no `--reference-panel`, argv) | its sha256, or `null`, recorded by #522 | equality. This fixes which Dense rows are reference rows and which completion added, which decides imputation inputs and crossover placement |
+| LD panel | `provenance.completion.ld_panel_digest` (#327, on main since #515). A release completed before it: the attested `ld_panel_digest` | `ld_panel_digest` (#327). An Increment completion that records none is refused (Consequences) | digest equality, plus equality of `ancestry`, `method`, `min_cor` and `pca_thresh`, and a bitwise-equal `eaf_reference` and `on_panel` as consistency checks |
 | Store Encoding: `z` kind and scale, `se` kind | `manifest.encoding` | the same | equality. The Increment must carry `eaf` exactly (`float32`, or `absent` when no added Analysis has EAF), so splice quantises each new cell once, under the release's plan (§5) |
 | Reference assembly, chain file, Association Coverage | `reference_assembly`, `provenance.chain_file`, `association_coverage` | the same | equality |
 | Effective source assembly, per Analysis | not recorded. For OGS-00011: the attested `source_assembly`, `hg38`, which applies to every row because the work manifest has no `source_assembly` column and the CLI default was `hg38` | each added Analysis's effective assembly, from its manifest row or the default, recorded per row by #522 at admission | every SOURCE and every added Analysis must have the Store's reference assembly as its effective assembly. Otherwise splice refuses: a union build drops a key declared under two assemblies (`key_table.py:448`), and a splice cannot find such keys afterwards. `--source-assembly` alone is a default, not a per-row record, so it is never accepted as one |
 | `format_version` | `format_version` | the same | both 0.3.0, the version splice writes (§9) |
-| rsID conflict policy (ADR 0066) | not recorded, so it cannot be authenticated from SOURCE. For OGS-00011: the attested `rsid_conflict_policy`, `drop`, from `build.json` argv and `validation.yaml` | recorded in provenance. From #522 on, every `build-hybrid` records it, with every disputed key and the variants it reaches (§7) | equality |
-| EAF orientation | `provenance.eaf_orientation` (`method`, `min_overlap`, `min_variance`, `allow_unverified`) | the same settings | equality of the settings. Each added Analysis is verified against SOURCE's EAF Baselines (D1, below) |
+| Build rules *(owner, 29 Nov)* | `build_inputs.build_rules`: the Admission rule set (`admission/16`, which moves with every Admission rule, #410's assembly gaps and #325's lift collisions among them) and the build's own rule versions (`effect_consistency/1`, #510; `unassociated_off_panel/1`, #257). Before #522: the attested `build_rules` | the same, recorded by #522 | equality. A release built before a rule moved is spliced only with an attestation of the rules it was built under, and never into a release built under others: the two would admit or drop different rows and not be one build's. Splice carries no rule for old debt |
+| rsID conflict policy (ADR 0066) | `build_inputs.rsid_conflict_policy`. Before #522: the attested `rsid_conflict_policy` | the same, with the count of disputed keys and every variant they reach (§7) | equality |
+| EAF orientation | `provenance.eaf_orientation` (`min_overlap`, `min_variance`, `allow_unverified`) | the same settings | equality of the settings. Each added Analysis is verified against SOURCE's EAF Baselines (D1, below), so the Increment's `method` is `reference_panel` with `reference_id: release:<id>`, never SOURCE's `consensus` |
+| The release built for | — | `provenance.increment_of` (`store_id`, `release_id`), written by `--increment-of` | its `release_id` is SOURCE's: D1 verified the Increment against that release's baselines |
 | Ancestry filter | each row's `assigned_ancestry` | the same | **refused when the add or the drop changes whether the fallback applies** (below) |
 | Clumping LD Stores | the Clumps group's `clumps` attribute: `ld_stores`, each identified by what a reader can recompute (ADR 0106 §4) | none needed | each `--ld-store` must match the identity recorded for its ancestry |
 | Rho settings | `rho` attributes (`window_bp`, `z_thresh`, `min_nulls`) | none needed | not inputs: splice reads them from SOURCE |
@@ -391,7 +410,7 @@ new Analysis count. "Carried" means the kept bytes are copied without decoding.
 |---|---|
 | Dense planes `z`, `se`, `eaf`, `imputed` (spec §10) | Column surgery: kept columns are carried, code for code, to column `A(a)`, and the Increment's columns are appended. Shards are [100000, 1024] (spec §10a), and a shard file is rewritten only when one of its columns changes. An add-only splice rewrites only the last shard column. A drop rewrites every shard column from the first dropped index onward, and at worst the whole plane. Shard files splice does not touch are reflinked |
 | Dense exception tables `z_overflow_*`, `eaf_exception_*` (spec §6a) | A kept key `v·n + a` becomes `v·n′ + A(a)`. A dropped column's entries are removed. The new columns' entries are merged in. Since `A` is monotone, the kept order holds and the merge is one streaming pass |
-| Dense `eaf_baseline` | **Matches the union.** Carried at every row where SOURCE's is defined (§5). On a reference row where SOURCE's is NaN, no SOURCE cell is coded against it. There the row takes the baseline the owner (`encoding/codec.py:356`) computes from the Increment's exact `eaf` at that row, which is what a union build computes there. On a panel-added row, the baseline stays NaN, as union completion leaves it (`dense/complete.py:1579`). The pinned reference-panel selection (§3) tells the two kinds of row apart |
+| Dense `eaf_baseline` | Carried at every row (§5), **NaN where SOURCE's is NaN** *(amended by #522, 29 Nov 2026)*. On a panel-added row that matches the union, as union completion leaves it (`dense/complete.py:1579`), and an added cell there is an exact exception. On a reference row SOURCE leaves undefined, a union build computes a baseline from the Increment's frequencies there; splice holds each added cell there exactly instead, within half a step of the union's decoded value: permitted difference 2. The ADR first had splice compute that baseline, on the premise that the pinned reference-panel selection tells the two kinds of row apart; nothing a release records does (no completed Dense row says completion added it; `source_alid` is the ALID on both, measured on the Trial Store), so the row cannot be classified, and holding the value exactly is the one choice that is never a guess |
 | Panel crossovers in the Increment | **Match the union.** An Increment observation on a panel-added row is coded as union completion's fold codes it (`hybrid/complete.py:803`, `:844`): an observed cell against the Dense baseline, which is NaN there, so its `eaf` is an exact exception |
 | `eaf_reference`, `on_panel` | Carried unchanged. They are proven equal to the Increment's (§3) |
 | `se_coefficients[n, 2]` | Rows filtered and appended. Absent under `float16` |
@@ -527,7 +546,7 @@ produces it, and the test asserts the difference is exactly the one named.
 | # | Permitted difference | Fixture case |
 |---|---|---|
 | 1 | `analysis_index` order: the union orders by manifest row, splice appends | I's manifest rows interleaved with B's |
-| 2 | `eaf` codes, and therefore exception-table membership: decoded values within `r_splice/254 + r_union/254` (§5), with both ranges read from the releases. The same applies to `eaf` in tiers and Indexed Variant Subsets | a variant where I's EAFs move the union median |
+| 2 | `eaf` codes, and therefore exception-table membership: decoded values within `r_splice/254 + r_union/254` (§5), with both ranges read from the releases. The same applies to `eaf` in tiers and Indexed Variant Subsets, and to the Dense `eaf_baseline` at a reference row SOURCE leaves undefined (§4, #522) | a variant where I's EAFs move the union median; a reference row only I observes with EAF |
 | 3 | the `eaf` plan, where the union measures another `residual_range`. Splice keeps `R_B`'s. (`z`'s scale is fixed, `ogquery/encoding/plan.py:429`, so it cannot differ) | an I whose EAF residuals make the union's measured range differ from `R_B`'s, with the two ranges recorded |
 | 4 | Rho values of pairs involving an added Analysis, and of kept pairs, against `R_union`: within a tolerance measured on the fixture and recorded with the test. `n_null` exact. The estimator is a nonlinear minimiser over float64 products (`rho.py:127`, `:236`), so no ulp bound follows from summation order. Kept pairs equal `R_B`'s byte for byte | B wide enough that the union's products block differently |
 | 5 | EAF-orientation evidence: `analyses.tsv`'s `eaf_orientation`, `eaf_orientation_r`, `eaf_orientation_n`, and `provenance.eaf_orientation`, for every Analysis. An added Analysis's verdict may differ through the overlap gate, the variance gate or the sign (§3). Kept Analyses keep `R_B`'s | an I whose overlap with `R_B`'s baselines clears `min_overlap` while its leave-one-out overlap in the union does not, and one where the variance gate decides |
@@ -539,14 +558,17 @@ produces it, and the test asserts the difference is exactly the one named.
 
 - **Variant axis after an add.** It is SOURCE's axis ∪ the Increment's (§2), which includes
   each side's association-less resolved keys, as the union's does. Fixtures: an off-panel
-  variant that only I observes and that sorts between two of B's; a key I routes but whose
-  associations its fold discards; a panel crossover in I; a column move past a shard
-  boundary; a `z` beyond `int16_fixed`'s range; and an Overflow-only Analysis.
-- **Dense and Overflow baselines, and crossovers.** Reference rows that SOURCE leaves undefined
-  take the Increment's baseline. Panel-added rows stay NaN, and crossovers there are exact
-  exceptions, as in union completion (§4). Fixtures: an EAF-bearing variant that only I
-  observes on a reference row, one on an off-panel row, and one I crossover on a panel-added
-  row.
+  variant that only I observes and that sorts between two of B's; a panel crossover in I; a
+  column move past a shard boundary; a `z` beyond `int16_fixed`'s range; and an
+  Overflow-only Analysis. (The fixture "a key I routes but whose associations its fold
+  discards" is dropped, 29 Nov: after #257 such a key leaves both axes, so no build holds
+  it.)
+- **Dense and Overflow baselines, and crossovers.** Overflow rows that SOURCE leaves
+  undefined take the Increment's baseline. Dense rows SOURCE leaves undefined stay NaN, and
+  added cells there are exact exceptions: on a panel-added row as in union completion, on a
+  reference row as permitted difference 2 (§4, #522). Fixtures: an EAF-bearing variant that
+  only I observes on a reference row, one on an off-panel row, and one I crossover on a
+  panel-added row.
 - **Clumps.** They are re-clumped from identical tiers on an identical axis, so they are
   identical. Fixture: a reversed indel that only I observes, which makes one of B's rows
   ambiguous.
@@ -571,6 +593,11 @@ Analyses. The permitted differences are:
 
 The fixtures add a reversed indel observed only by D, which changes a kept row's Clumps in
 both releases.
+
+**Real data** *(owner, 29 Nov)*. The same three steps on a small real Hybrid built under
+today's rules: B about 20 Analyses with local harmonised hg38 sources, I about 5 others (one
+with Overflow-only variants, one case-control), splice I into R_B, and build and complete
+B ∪ I from scratch; compared as above. The owner launches it from a dedicated worktree.
 
 **(b) The splice proof, run by every splice before it publishes,** in the place
 `_require_same_answers` holds in `rewrite_release`. It has three parts.
@@ -843,15 +870,19 @@ superseded when the Store is rebuilt at 0.4.0 (ruling 1).
    - Inputs: the added Analyses' manifest rows, SOURCE, and the `--source-record` attestation
      for what SOURCE lacks.
    - Output: an Observed-Only Increment and its Admission Record, beside it as for any build.
-     It records the digests of the Variant Reference and reference panel it read, each row's
-     effective assembly, its rsID policy, and every disputed key with the variants it
-     reaches.
+     It records `provenance.build_inputs` (as every build does from #522: the digests of the
+     Variant Reference and reference panel it read, each row's effective assembly, its rsID
+     policy, its build rules, and the count of disputed keys with every variant they reach)
+     and `provenance.increment_of`. Every build-time pin it does not share with SOURCE is
+     refused before a source is read.
    - Each of the 89 passes or is refused at resolution, with its evidence in the registry's
      `ancestry.tsv`. The candidate workflow writes it (`opengwasdb-stores`
      `manifest_generation/candidate_workflow.py`), as for any build (ruling 6).
 2. **`complete-hybrid INCREMENT DEST --ld-panel … --ancestry …`**, with SOURCE's panel and
-   ancestry, and the impute set computed over the final membership (§3). It records
-   `ld_panel_digest` once #327 is on main.
+   ancestry. It records `ld_panel_digest` (#327). Its impute set is the same rule over its
+   own rows; splice refuses an Increment whose fallback (§3) differs from SOURCE's or the
+   final membership's, which is the one case where that rule would differ from the
+   final membership's.
 3. **`splice-release SOURCE DESTINATION [--add INCREMENT] [--drop …] [--source-record FILE]
    [--ld-store …] [--indexed-subset …] [--reason …]`**. Run it with `--plan` first. It prints
    one JSON object:
@@ -873,7 +904,8 @@ superseded when the Store is rebuilt at 0.4.0 (ruling 1).
    SOURCE that predates recording these facts, and that the owner accepts. It holds the keys of
    §9's `source_record`. For OGS-00011 they come from `records/build.json`,
    `work/analyses.tsv`, `records/complete.json`, `records/completion-indexed-subset-hm3.json`
-   and `validation.yaml`. Without it, the add refuses any SOURCE that recorded no digest.
+   and `validation.yaml`. It may also attest `build_rules` (§3). Without it, the add refuses
+   any SOURCE that recorded no digest. (OGS-00011 0.3.0 is not spliced at all, 29 Nov.)
    The requirement is the add's: a drop builds nothing against SOURCE's Variant Reference,
    reference panel or LD panel, so it needs no attestation beyond the `--ld-store` and
    `--indexed-subset` pins it already checks. A drop uses none of a `--source-record` it

@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import sys
+from collections.abc import Callable
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
@@ -1047,6 +1048,20 @@ def build_dense_vcf_command(
     })
 
 
+# ADR 0109 §3, §12.1: an Increment of a published Hybrid. Module-level, so no B008.
+_INCREMENT_OF_OPTION = typer.Option(
+    None, "--increment-of",
+    help=(
+        "Build an Increment of this Reference-Completed Hybrid release, pinned to it "
+        "(ADR 0109 §3): eaf exact, z and se SOURCE's, orientation against its EAF Baselines."
+    ),
+)
+_INCREMENT_SOURCE_RECORD_OPTION = typer.Option(
+    None, "--source-record",
+    help="JSON: the registry's attestation of facts --increment-of's SOURCE did not record.",
+)
+
+
 @app.command("build-hybrid")
 def build_hybrid_command(
     manifest_path: Path,
@@ -1070,6 +1085,8 @@ def build_hybrid_command(
     column_map: _COLUMN_MAP_OPTION = None,
     on_rsid_conflict: _ON_RSID_CONFLICT_OPTION = RsidConflictPolicy.REFUSE,
     admission_record: Path = _ADMISSION_RECORD_OPTION,
+    increment_of: Path | None = _INCREMENT_OF_OPTION,
+    source_record: Path | None = _INCREMENT_SOURCE_RECORD_OPTION,
 ) -> None:
     """Build a Hybrid store (Dense Component + Ragged Overflow) from a VCF manifest.
 
@@ -1085,22 +1102,36 @@ def build_hybrid_command(
     phase (#227), and --resume continues the build for OUTPUT_PATH from one.
     --column-map reads opengwasdb.column-map rows through a Column Map (#281).
     --on-rsid-conflict decides a variant its sources name differently (#306).
-    --association-coverage states what the release retains: a Hybrid release can
-    carry only `gwas`, its default (issue #298). --admission-record names where
-    Association Admission's record goes (#357).
+    --association-coverage states what the release retains: a Hybrid release can carry only
+    `gwas`, its default (issue #298). --admission-record names where Association Admission's
+    record goes (#357). --increment-of builds an Increment for `splice-release --add`,
+    --source-record attesting what that release did not record (ADR 0109 §3, #522).
     """
     from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
-    res = build_hybrid_from_vcf_manifest(
+    res = _pin_refused(lambda: build_hybrid_from_vcf_manifest(
         manifest_path, output_path, reference_panel=reference_panel,
         variant_reference=variant_reference, association_coverage=association_coverage,
         store_id=store_id, release_id=release_id, overwrite=overwrite, n_workers=n_workers,
         chunk_shape=(chunk_variants, chunk_analyses), eaf_reference=eaf_reference,
         eaf_reference_ancestry=eaf_reference_ancestry, allow_unverified_eaf=allow_unverified_eaf,
-        source_reader_capability=capability, source_assembly=assembly,
-        checkpoint=checkpoint, resume=resume, column_map=column_map,
-        on_rsid_conflict=on_rsid_conflict, admission_record=admission_record,
-    )
+        source_reader_capability=capability, source_assembly=assembly, checkpoint=checkpoint,
+        resume=resume, column_map=column_map, on_rsid_conflict=on_rsid_conflict,
+        admission_record=admission_record, increment_of=increment_of,
+        source_record=None if source_record is None else json.loads(source_record.read_text()),
+    ))
     _echo_hybrid_result(res)
+
+
+def _pin_refused(build: Callable[[], "HybridBuildResult"]) -> "HybridBuildResult":
+    """`build()`, an Increment it refuses as not pinned to its release (ADR 0109 §3) an
+    error and exit 1."""
+    from opengwasdb.layouts.hybrid.increment import PinError
+
+    try:
+        return build()
+    except PinError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
 
 
 def _echo_hybrid_result(res: "HybridBuildResult") -> None:
@@ -2305,7 +2336,7 @@ _SPLICE_DROP_OPTION = typer.Option(
 )
 _SPLICE_ADD_OPTION = typer.Option(
     None, "--add",
-    help="An Increment to add (#522): its refusals run; its surgery is refused until built.",
+    help="An Increment to add (#522, ADR 0109 §3): built with build-hybrid --increment-of.",
 )
 _SPLICE_SOURCE_RECORD_OPTION = typer.Option(
     None,

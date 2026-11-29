@@ -45,7 +45,7 @@ EUR = {"EUR": str(LD_STORE)}
 
 #: Every phase a splice of the fixture runs, in order: it has Rho, Clumps and a subset.
 PHASES = [
-    "copy", "dense", "overflow", "shared_axis", "by_variant", "rho", "tables", "tiers",
+    "copy", "dense", "overflow", "shared_axis", "by_variant", "tables", "rho", "tiers",
     "recount", "clumps", "indexed_subsets", "overview", "proof", "validate",
 ]
 
@@ -684,6 +684,7 @@ def test_plan_prints_the_maps_and_the_work_and_writes_nothing(
         (splice_seed / "manifest.json").read_text())["provenance"]["n_variants"]
     assert plan["shared_map"] == {
         "n_before": n_variants, "n_after": n_variants - len(E_ONLY), "n_removed": len(E_ONLY),
+        "n_added": 0,
     }
     assert [phase["name"] for phase in plan["phases"]] == PHASES
     assert all(phase["work"] for phase in plan["phases"])
@@ -726,8 +727,8 @@ def test_the_proof_refuses_broken_surgery_and_publishes_nothing(
 
     real = splice.rekey_flat_table
 
-    def doubled(*args: Any) -> tuple[np.ndarray, np.ndarray]:
-        keys, values = real(*args)
+    def doubled(*args: Any, **kwargs: Any) -> tuple[np.ndarray, np.ndarray]:
+        keys, values = real(*args, **kwargs)
         return keys, values * 2
 
     def unmoved(values: np.ndarray, old_to_new: np.ndarray, n_after: int,

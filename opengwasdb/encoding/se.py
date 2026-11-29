@@ -1562,8 +1562,10 @@ def optimise_dense_se_joint(
     overflow_chunk: int = 200_000,
     timer: PhaseTimer | None = None,
     n_workers: int = 1,
+    residual: bool = True,
 ) -> tuple[StoreEncoding, np.ndarray | None]:
     """Select and rewrite Dense SE, optionally fitting a shared CSR component.
+    ``residual=False`` keeps `float16` unfitted: an Increment's (ADR 0109 §3).
 
     The Dense plane is read one physical row chunk at a time; `overflow`'s flat
     CSR cells join the same pass and every selection gate, while each component's
@@ -1584,7 +1586,7 @@ def optimise_dense_se_joint(
     (issue #221).
     """
     timer = timer or PhaseTimer()
-    if encoding.eaf.is_absent:
+    if encoding.eaf.is_absent or not residual:
         return _fall_back_to_float16(group, encoding, timer)
     source, eaf_plane, overflow = _joint_se_plane(group, encoding, overflow)
     sums = _accumulate_shared_sums(source, eaf_plane, overflow, timer, n_workers)

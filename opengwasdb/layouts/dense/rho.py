@@ -490,6 +490,38 @@ def build_dense_rho(
     )
 
 
+def estimate_added_pairs(
+    store_path: str | Path,
+    thinned_rows: np.ndarray,
+    first_added: int,
+    *,
+    z_thresh: float,
+    min_nulls: int,
+    n_workers: int = 1,
+) -> tuple[np.ndarray, np.ndarray, list[int]]:
+    """Rho for every pair an Analysis from `first_added` on is in, in the packed
+    triangle's order after the pairs before it, estimated as `build_dense_rho` estimates
+    every pair, at the matrix's own `thinned_rows`; their `n_null`; and those of them that
+    are Overflow-only. A splice appends these to the kept pairs it carries byte for byte,
+    so no kept pair is re-estimated (ADR 0109 §4, #522)."""
+    release, _ = _rho_component(store_path)
+    root = release.arrays()
+    reader = _grid_reader(release, root)
+    z = _observed_z(reader, np.asarray(thinned_rows, dtype=np.int64))
+    observed = np.isfinite(z).any(axis=0)
+    observed[:first_added] = True
+    overflow_only = _overflow_only_analyses(reader, observed, inner_chunk_of(root["z"])[0])
+    z_nulls_zeroed, mask = _null_matrices(z, z_thresh)
+    A, B, C, n = _pairwise_sufficient_statistics(z_nulls_zeroed, mask)
+    rows, cols = packed_pairs(reader.n_analyses)
+    added = rows >= first_added
+    rows, cols = rows[added], cols[added]
+    rho = _estimate_all_pairs(
+        A[rows, cols], B[rows, cols], C[rows, cols], n[rows, cols], z_thresh, min_nulls, n_workers
+    )
+    return rho, n[rows, cols], overflow_only
+
+
 # ── Query reader (facade support, PRD "Query API") ──────────────────────────
 
 

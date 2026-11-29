@@ -431,6 +431,15 @@ def splice_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return build_published(tmp_path_factory.mktemp("splice-seed"))
 
 
+@pytest.fixture(scope="session")
+def splice_increment(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """`splice_increments`' completed Increment of `splice_seed` (f, g and a new `a`), built
+    once a session for `splice-release --add` (#522). Never written to: copy it."""
+    from splice_increments import build_increment
+
+    return build_increment(tmp_path_factory.mktemp("splice-increment"), splice_seed)
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Keep the opt-in tiers (`realdata`, `acceptance`) out of any run that does not name them.

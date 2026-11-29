@@ -1,29 +1,62 @@
-"""`splice-release --add`: the refusals a splice runs before staging anything (ADR 0109 §3,
+"""`splice-release --add`: an Increment's Analyses enter a release (ADR 0109 §1-§5, §7, §8b,
 §11, #522).
 
-The Increments here are copies of the splice seed with one recorded fact changed, so each
-test reaches exactly the refusal it names. The add's surgery is not built yet (see the
-#522 report): a request that passes every refusal is refused by name as unbuilt.
+The release is `splice_releases`' seed; the Increment is `splice_increments`' (`f`, `g`, and
+a new `a`), built with `build-hybrid --increment-of` and completed against the seed's own
+LD panel. One splice, run once through the command line for the module, replaces `a` and
+adds `f` and `g`. Each refusal test copies the Increment or the seed with one recorded fact
+changed, so it reaches exactly the refusal it names. Expected values are read from the seed
+or the Increment through the query surface, or are literals; none comes from splice's code.
+
+The added Analyses' answer proof compares `eaf` within the release's half step in logit,
+ogquery 0.8's `array_differences(eaf_logit_tolerance=)`; the whole proof and `validate` run.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
-from splice_releases import copied
+from clump_stores import LD_STORE, panel_rows
+from splice_increments import (
+    FLIPPED,
+    I_ONLY,
+    NAMED,
+    build_increment_observed,
+    increment_rows,
+)
+from splice_releases import SUBSET, copied, subset_list
+from typer.testing import CliRunner
 
-from opengwasdb.layouts.hybrid.splice import SpliceError, plan_splice
+from opengwasdb.build.eaf_orientation import EafOrientationError
+from opengwasdb.cli.main import app
+from opengwasdb.layouts.hybrid import splice
+from opengwasdb.layouts.hybrid.increment import PINNED, PinError
+from opengwasdb.layouts.hybrid.splice import (
+    SpliceError,
+    SpliceProofError,
+    plan_splice,
+    prove_splice,
+)
+from opengwasdb.model.analyses import write_analyses
+from opengwasdb.query import query_store
+from opengwasdb.store_reader.analyses import read_analyses
+from opengwasdb.store_reader.guard import ReleaseIdentity
 
 IDS = ["a", "b", "c", "d", "e"]
+ADDED = ["f", "g", "a"]
+SPLICED = ["b", "c", "d", "e", "f", "g", "a"]
+EUR = {"EUR": str(LD_STORE)}
 
 
-def _increment(seed: Path, directory: Path, edit: Callable[[dict[str, Any]], None]) -> Path:
-    """A copy of `seed` with `edit` applied to both of its manifests."""
-    copy = copied(seed, directory)
+def _edited(release: Path, directory: Path, edit: Callable[[dict[str, Any]], None]) -> Path:
+    """A copy of `release` with `edit` applied to both of its manifests."""
+    copy = copied(release, directory)
     for name in ("manifest.json", "dense/manifest.json"):
         path = copy / name
         manifest = json.loads(path.read_text())
@@ -32,49 +65,405 @@ def _increment(seed: Path, directory: Path, edit: Callable[[dict[str, Any]], Non
     return copy
 
 
-def _unchanged(manifest: dict[str, Any]) -> None:
-    del manifest
+def _manifest(release: Path, name: str = "manifest.json") -> dict[str, Any]:
+    data: dict[str, Any] = json.loads((release / name).read_text())
+    return data
+
+
+# ── the refusals before anything is staged (§1, §3, §11) ─────────────────────
 
 
 def test_a_0_4_0_increment_into_a_0_3_0_release_is_refused_by_name(
-    splice_seed: Path, tmp_path: Path
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
 ) -> None:
     """§11: the two sign their statistics for different alleles, a silent sign error. The
     gate comes first: this Increment would also fail every later check."""
     def at_0_4_0(manifest: dict[str, Any]) -> None:
         manifest["format_version"] = "0.4.0"
 
-    increment = _increment(splice_seed, tmp_path, at_0_4_0)
+    increment = _edited(splice_increment, tmp_path, at_0_4_0)
     with pytest.raises(SpliceError, match=r"format_version 0\.4\.0.*0\.3\.0.*§11"):
-        plan_splice(splice_seed, add=increment, drop=IDS)
+        plan_splice(splice_seed, add=increment, drop=["a"])
 
 
 def test_an_increment_completion_with_no_panel_identity_is_refused_by_name(
-    splice_seed: Path, tmp_path: Path
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
 ) -> None:
     """Consequences: never `ld_panel_id`, matching ALIDs or panel EAF in its place."""
     def unrecorded(manifest: dict[str, Any]) -> None:
         del manifest["provenance"]["completion"]["ld_panel_digest"]
 
-    increment = _increment(splice_seed, tmp_path, unrecorded)
+    increment = _edited(splice_increment, tmp_path, unrecorded)
     with pytest.raises(SpliceError, match=r"records no ld_panel_digest"):
-        plan_splice(splice_seed, add=increment, drop=IDS)
+        plan_splice(splice_seed, add=increment, drop=["a"])
 
 
 def test_an_added_id_already_held_and_not_dropped_is_refused(
-    splice_seed: Path, tmp_path: Path
+    splice_seed: Path, splice_increment: Path
 ) -> None:
-    increment = _increment(splice_seed, tmp_path, _unchanged)
     with pytest.raises(SpliceError, match=r"already holds 'a'.*--drop"):
-        plan_splice(splice_seed, add=increment, drop=IDS[1:])
+        plan_splice(splice_seed, add=splice_increment)
 
 
-def test_a_replace_of_every_analysis_passes_the_id_rules(
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("build_rules", {"admission": "admission/15"}),
+        ("reference_panel_sha256", "0" * 64),
+        ("variant_reference_sha256", "0" * 64),
+        ("rsid_conflict_policy", "drop"),
+    ],
+)
+def test_an_increment_not_pinned_to_the_release_is_refused_by_name(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path, key: str, value: Any
+) -> None:
+    """§3, amended 29 Nov: the build's inputs, by digest, its rsID policy, and the rule
+    sets that decide what it admits (#410, #325, #510, #257) are SOURCE's, or it is not
+    one build's."""
+    assert key in PINNED
+
+    def other(manifest: dict[str, Any]) -> None:
+        if "build_inputs" in manifest["provenance"]:
+            manifest["provenance"]["build_inputs"][key] = value
+
+    increment = _edited(splice_increment, tmp_path, other)
+    with pytest.raises(SpliceError, match=rf"not an Increment of .*{key}: the Increment's"):
+        plan_splice(splice_seed, add=increment, drop=["a"])
+
+
+def test_an_added_row_of_another_assembly_is_refused(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    """§8a's mixed-assembly case: a union build drops a key declared under two assemblies,
+    and a splice cannot find such keys afterwards."""
+    def hg19(manifest: dict[str, Any]) -> None:
+        if "build_inputs" in manifest["provenance"]:
+            manifest["provenance"]["build_inputs"]["source_assembly"][0]["source_assembly"] = "hg19"
+
+    increment = _edited(splice_increment, tmp_path, hg19)
+    with pytest.raises(SpliceError, match=r"the Increment's 'f' is hg19, not the Store's GRCh38"):
+        plan_splice(splice_seed, add=increment, drop=["a"])
+
+
+def test_an_increment_built_for_another_release_is_refused(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    """D1 verified it against another release's baselines."""
+    def elsewhere(manifest: dict[str, Any]) -> None:
+        if "increment_of" in manifest["provenance"]:
+            manifest["provenance"]["increment_of"]["release_id"] = "another"
+
+    increment = _edited(splice_increment, tmp_path, elsewhere)
+    with pytest.raises(SpliceError, match=r"increment_of: the Increment was built for release"):
+        plan_splice(splice_seed, add=increment, drop=["a"])
+
+
+def test_an_increment_switching_the_ancestry_fallback_is_refused(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    """§8a: an I whose rows carry no Assigned Ancestry into a release whose rows do. Its
+    completion imputed every added Analysis, where a union build would impute none."""
+    increment = copied(splice_increment, tmp_path)
+    table = read_analyses(increment / "analyses.tsv")
+    for row in table.rows:
+        row["assigned_ancestry"] = ""
+    write_analyses(increment / "analyses.tsv", table)
+    with pytest.raises(SpliceError, match=r"switches the ancestry filter's fallback"):
+        plan_splice(splice_seed, add=increment, drop=["a"])
+
+
+def test_a_source_that_recorded_no_pins_needs_an_attestation(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    """§3: where SOURCE recorded none, the only anchor is the registry's attestation. It
+    stands for what SOURCE did not record, is refused where it contradicts what SOURCE
+    did, and the lineage records exactly the attested facts used (§9)."""
+    recorded = _manifest(splice_seed)["provenance"]["build_inputs"]
+
+    def unrecorded(manifest: dict[str, Any]) -> None:
+        manifest["provenance"].pop("build_inputs", None)
+
+    source = _edited(splice_seed, tmp_path, unrecorded)
+    with pytest.raises(SpliceError, match=r"SOURCE records no variant_reference_sha256.*attests"):
+        plan_splice(source, add=splice_increment, drop=["a"])
+    attested = {key: recorded[key] for key in PINNED} | {
+        "source_assembly": "hg38", "attested_by": "the owner", "evidence": ["records/build.json"],
+    }
+    plan = plan_splice(source, add=splice_increment, drop=["a"], source_record=attested)
+    assert plan.add is not None
+    assert plan.add.pins.lineage_record() == attested
+    with pytest.raises(SpliceError, match=r"attests ld_panel_digest .* and SOURCE records"):
+        plan_splice(source, add=splice_increment, drop=["a"],
+                    source_record=attested | {"ld_panel_digest": "0" * 64})
+
+
+# ── the Increment's build (§3, §12.1) ─────────────────────────────────────────
+
+
+def test_an_increment_records_its_release_and_its_pins(
+    splice_seed: Path, splice_increment: Path
+) -> None:
+    """`--increment-of`: the release it was built for, the pins equal to SOURCE's, `z` and
+    `se` coded as SOURCE codes them and `eaf` exact, and each Analysis verified against
+    SOURCE's EAF Baselines (D1)."""
+    source, increment = _manifest(splice_seed), _manifest(splice_increment)
+    assert increment["provenance"]["increment_of"] == {
+        "store_id": source["store_id"], "release_id": source["release_id"],
+    }
+    for key in PINNED:
+        assert increment["provenance"]["build_inputs"][key] == source["provenance"][
+            "build_inputs"][key], key
+    assert increment["encoding"]["z"] == source["encoding"]["z"]
+    assert increment["encoding"]["se"] == source["encoding"]["se"]
+    assert increment["encoding"]["eaf"] == {"kind": "float32"}
+    orientation = increment["provenance"]["eaf_orientation"]
+    assert orientation["reference_id"] == f"release:{source['release_id']}"
+    assert {row["analysis_id"]: row["outcome"] for row in orientation["analyses"]} == {
+        aid: "passed" for aid in ADDED
+    }
+
+
+def test_an_increment_build_refuses_a_pin_it_does_not_share(
     splice_seed: Path, tmp_path: Path
 ) -> None:
-    """A replaced id is in both `--drop` and the Increment (§1). Dropping all five and
-    adding them back leaves five, so it is not refused as leaving none; it reaches the
-    refusal of the unbuilt surgery."""
-    increment = _increment(splice_seed, tmp_path, _unchanged)
-    with pytest.raises(SpliceError, match=r"add surgery is not built"):
-        plan_splice(splice_seed, add=increment, drop=IDS)
+    """Refused before a source is read: SOURCE was built under `refuse`."""
+    with pytest.raises(PinError, match=r"rsid_conflict_policy: the Increment's 'drop'"):
+        build_increment_observed(tmp_path, splice_seed, {"f": increment_rows()["f"]},
+                                 on_rsid_conflict="drop")
+
+
+def test_d1_an_added_analysis_reported_against_the_other_allele_is_refused(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    """D1: an added Analysis whose EAF is anti-correlated with the release's EAF Baselines
+    is refused at its build, the verdict §3 gives under any reference."""
+    with pytest.raises(EafOrientationError, match=r"anti-correlated.*release:splice-rel"):
+        build_increment_observed(tmp_path, splice_seed, {FLIPPED: panel_rows()})
+
+
+def test_d1_an_added_analysis_too_small_to_verify_is_refused(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    """Under `allow_unverified: false`, SOURCE's setting, an UNVERIFIED added Analysis is
+    refused at its build (§3): 100 rows overlap fewer than the 500 the check needs."""
+    with pytest.raises(EafOrientationError, match=r"could not be verified"):
+        build_increment_observed(tmp_path, splice_seed, {"u": panel_rows()[:100]})
+
+
+# ── the splice (§2, §4, §5, §7, §8b) ─────────────────────────────────────────
+
+
+def _subsets(root: Path) -> list[str]:
+    return ["--indexed-subset", f"{SUBSET}={subset_list(root)},skip"]
+
+
+@pytest.fixture(scope="module")
+def replaced(
+    splice_seed: Path, splice_increment: Path, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Any]:
+    """The seed with `a` replaced and `f`, `g` added, through the command line, once for
+    the module."""
+    root = tmp_path_factory.mktemp("added")
+    destination = root / "spliced.opengwasdb"
+    result = CliRunner().invoke(app, [
+        "splice-release", str(splice_seed), str(destination), "--drop", "a",
+        "--add", str(splice_increment), "--ld-store", f"EUR={LD_STORE}",
+        *_subsets(splice_seed.parent), "--reason", "increment: test",
+    ])
+    assert result.exit_code == 0, result.output
+    return {"path": destination, "report": json.loads(result.stdout)}
+
+
+def _ids(release: Path) -> list[str]:
+    rows = sorted(read_analyses(release / "analyses.tsv").rows,
+                  key=lambda row: int(row["analysis_index"]))
+    return [row["analysis_id"] for row in rows]
+
+
+def _answer(release: Path, analysis_id: str) -> dict[str, dict[str, float]]:
+    """One Analysis's associations keyed by ALID: z, se, eaf and status, decoded."""
+    query = query_store(release)
+    try:
+        answer = query.analysis(analysis_id)
+        with closing(query.store.variant_axis(aliases=False)) as axis:
+            alids = axis.identity_by_indices(
+                np.asarray(answer["variant_index"]), expect_space=answer.variant_space
+            )["alid"]
+    finally:
+        query.close()
+    status = np.asarray(answer.status)
+    return {
+        str(alid): {name: float(np.asarray(answer[name])[i]) for name in ("z", "se", "eaf")}
+        | {"status": int(status[i])}
+        for i, alid in enumerate(alids)
+    }
+
+
+def test_added_analyses_follow_the_kept_in_the_increments_order(replaced: dict[str, Any]) -> None:
+    assert _ids(replaced["path"]) == SPLICED
+    report = replaced["report"]
+    assert (report["added"], report["replaced"], report["dropped"]) == (ADDED, ["a"], ["a"])
+    assert report["validate"]["ok"] is True
+
+
+def _logit(p: float) -> float:
+    return float(np.log(p / (1 - p)))
+
+
+@pytest.mark.parametrize("analysis_id", ["f", "g", "a"])
+def test_an_added_analysis_answers_as_the_increment_does(
+    replaced: dict[str, Any], splice_increment: Path, splice_seed: Path, analysis_id: str
+) -> None:
+    """z, se and the status exactly, eaf within half the release's step in logit (§8b);
+    the replaced `a` as the Increment's, never as SOURCE's."""
+    half = 0.5 * _manifest(splice_seed)["encoding"]["eaf"]["residual_range"] / 127
+    want, got = _answer(splice_increment, analysis_id), _answer(replaced["path"], analysis_id)
+    assert set(got) == set(want) and len(want) > 400
+    for alid, cell in want.items():
+        assert {k: got[alid][k] for k in ("z", "se", "status")} == {
+            k: cell[k] for k in ("z", "se", "status")}, alid
+        assert abs(_logit(got[alid]["eaf"]) - _logit(cell["eaf"])) <= half + 1e-5, alid
+    if analysis_id == "a":
+        source = _answer(splice_seed, "a")
+        assert all(source[alid]["z"] != got[alid]["z"] for alid in got if alid in source
+                   and abs(source[alid]["z"]) > 0.01)
+
+
+@pytest.mark.parametrize("analysis_id", ["b", "c", "d", "e"])
+def test_a_kept_analysis_answers_exactly_as_the_source_did(
+    replaced: dict[str, Any], splice_seed: Path, analysis_id: str
+) -> None:
+    assert _answer(replaced["path"], analysis_id) == _answer(splice_seed, analysis_id)
+
+
+def test_new_variants_join_the_axis_in_its_order(
+    replaced: dict[str, Any], splice_seed: Path
+) -> None:
+    """§2: the union axis. I's off-panel variants interleave with SOURCE's; the first
+    sorts between two of E_ONLY's."""
+    from opengwasdb.store import open_store
+    from opengwasdb.variants.axis import sorted_alids
+
+    report = replaced["report"]
+    assert sorted(report["variants_added"]) == sorted(row.alid for row in I_ONLY)
+    with closing(open_store(replaced["path"]).variant_axis(aliases=False)) as axis:
+        spliced = [record.alid for record in axis.records()]
+    with closing(open_store(splice_seed).variant_axis(aliases=False)) as axis:
+        source = [record.alid for record in axis.records()]
+    assert spliced == sorted_alids([*source, *(row.alid for row in I_ONLY)])
+    assert report["n_variants_after"] == len(source) + len(I_ONLY)
+
+
+def test_names_at_the_merge(replaced: dict[str, Any]) -> None:
+    """§7: a variant new to the release takes the Increment's name; a SOURCE blank stays
+    blank against an Increment name, and is listed."""
+    from opengwasdb.store import open_store
+
+    new, blank = (alid for alid in NAMED)
+    with closing(open_store(replaced["path"]).variant_axis(aliases=False)) as axis:
+        names = {record.alid: record.rsid for record in axis.records()}
+    assert names[new] == NAMED[new]
+    assert names[blank] is None
+    assert replaced["report"]["names"]["kept_blank"] == [
+        {"alid": blank, "increment": NAMED[blank]}
+    ]
+
+
+def test_rho_carries_the_kept_pairs_and_records_the_overflow_only_added(
+    replaced: dict[str, Any], splice_seed: Path
+) -> None:
+    """§4: kept pairs are SOURCE's bytes; `g`, observed only off the panel, is an
+    Overflow-only Analysis."""
+    import zarr
+
+    from opengwasdb.layouts.dense.rho import packed_pair_index
+
+    source = zarr.open_group(str(splice_seed / "dense" / "data.zarr" / "rho"), mode="r")
+    spliced = zarr.open_group(str(replaced["path"] / "dense" / "data.zarr" / "rho"), mode="r")
+    old = {aid: IDS.index(aid) for aid in ["b", "c", "d", "e"]}
+    new = {aid: SPLICED.index(aid) for aid in SPLICED}
+    for i, j in [("c", "b"), ("e", "d"), ("e", "b")]:
+        want = np.asarray(source["rho"][:])[packed_pair_index(old[i], old[j])]
+        got = np.asarray(spliced["rho"][:])[packed_pair_index(new[i], new[j])]
+        assert want.tobytes() == got.tobytes()
+    assert spliced["rho"].shape == (7 * 6 // 2,)
+    assert new["g"] in spliced.attrs["overflow_only"]
+
+
+def test_the_report_carries_each_added_verdict_and_exception_share(
+    replaced: dict[str, Any], splice_increment: Path
+) -> None:
+    """§3, §5, §12.3: the EAF-orientation verdict each added Analysis got against the
+    release's baselines, and its eaf exception share against ADR 0037's budget."""
+    verdicts = {row["analysis_id"]: row["eaf_orientation"]
+                for row in read_analyses(splice_increment / "analyses.tsv").rows}
+    added = replaced["report"]["added_analyses"]
+    assert added["budget"] == 0.02
+    for aid in ADDED:
+        assert added["analyses"][aid]["eaf_orientation"] == verdicts[aid] == "passed"
+        assert added["analyses"][aid]["eaf_cells"] > 400
+    # Every OUTLIER_EVERYth of f's EAFs is far from the release's baseline.
+    assert added["analyses"]["f"]["eaf_exceptions"] > 0
+
+
+def test_the_lineage_and_counts_record_the_increment(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path
+) -> None:
+    """§9: the entry names the Increment; the completion totals are the kept Analyses' and
+    the Increment's (§13's delta: SOURCE's less the dropped columns', plus the
+    Increment's)."""
+    manifest = _manifest(replaced["path"])
+    entry = manifest["provenance"]["lineage"][-1]
+    assert entry["added"] == ADDED and entry["dropped"] == ["a"]
+    assert entry["increment_release_id"] == _manifest(splice_increment)["release_id"]
+    assert entry["source_record"] is None
+    assert (entry["n_analyses_before"], entry["n_analyses_after"]) == (5, 7)
+    dense = _manifest(replaced["path"], "dense/manifest.json")["provenance"]["completion"]
+    source = _manifest(splice_seed, "dense/manifest.json")["provenance"]["completion"]
+    added = _manifest(splice_increment, "dense/manifest.json")["provenance"]["completion"]
+    # SOURCE's `a` holds no imputation-failed cell (test_splice_release.FAILED_HELD).
+    assert dense["n_missing_imputation_failed"] == (
+        source["n_missing_imputation_failed"] + added["n_missing_imputation_failed"])
+    rows = read_analyses(replaced["path"] / "analyses.tsv").rows
+    assert dense["n_imputed"] == sum(int(r["completion_n_imputed_total"]) for r in rows)
+    orientation = manifest["provenance"]["eaf_orientation"]["analyses"]
+    assert [row["analysis_id"] for row in orientation] == SPLICED
+
+
+def test_the_added_answer_proof_holds_the_increments_answers(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """§8b: every added id and the new variants asked of the Increment and the spliced
+    release, `eaf` within half the release's step in logit (§5, D2). The tolerance is what
+    lets them agree: at none, the residual-coded `eaf` differs from the Increment's exact
+    one, so the comparison is not vacuous."""
+    answers = replaced["report"]["proof"]["answer_proof"]["added"]
+    assert answers["differences"] == 0 and answers["questions"] > 0
+    assert answers["new_alids_asked"] == len(I_ONLY)
+    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
+    manifest = _manifest(replaced["path"])
+    identity = ReleaseIdentity(manifest["store_id"], manifest["release_id"])
+    monkeypatch.setattr(splice, "_half_step", lambda _source: 0.0)
+    _, differences = splice._added_answer_proof(plan, replaced["path"], identity)
+    assert differences and all(d.startswith("added: ") for d in differences)
+    assert any(d.endswith("/eaf") for d in differences), differences
+
+
+def test_the_cell_proof_refuses_an_added_cell_it_does_not_hold(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An added Analysis's z code moved in the spliced plane: the proof names it."""
+    import zarr
+
+    copy = copied(replaced["path"], tmp_path)
+    plane = zarr.open_array(str(copy / "dense" / "data.zarr" / "z"), mode="r+")
+    column = SPLICED.index("f")
+    plane[0, column] = np.int16(int(plane[0, column]) + 7)
+    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
+    monkeypatch.setattr(splice, "_answer_proof", lambda *_args: ({}, []))
+    manifest = _manifest(copy)
+    with pytest.raises(SpliceProofError) as refused:
+        prove_splice(plan, copy, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
+    assert any(d.startswith("Dense z of added f at row 0") for d in refused.value.differences)
