@@ -248,12 +248,13 @@ def _complete_loaded_block(
     outside: OutsideRegions | None,
 ) -> BlockCompletionResult:
     """Prepare and own each assigned Analysis's fills on the loaded panel axis."""
-    # Canonical ALID per block variant (None where it names none); the LD
-    # eigenvectors are indexed by block position, so every block SNP keeps
-    # its slot even when unmatched. A panel codes its LD and EAF on each row's
-    # EA, and the Store signs a statistic for its ALID's A1, so a row whose A1
-    # is not its EA -- a panel deletion, spelt reference first -- is re-signed
-    # (ADR 0079).
+    # Each block variant's key (None where it names none): its ALID for a 0.3
+    # source, its CPRA for a 0.4.0 one (`ld_panel.load_block`'s genome). The LD
+    # eigenvectors are indexed by block position, so every block SNP keeps its
+    # slot even when unmatched. A panel codes its LD and EAF on each row's EA,
+    # and the Store signs a statistic for its key's A1 (0.3) or ALT (0.4.0), so
+    # a row flipped by its key -- a 0.3 panel deletion, spelt reference first
+    # (ADR 0079), or a 0.4.0 row whose EA is its REF (#462) -- is re-signed.
     canonical_alids = block.alids
     eigenvectors = block.oriented_eigenvectors(eigenvectors)
     eaf = block.eaf_for_a1()

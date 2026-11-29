@@ -3417,7 +3417,7 @@ joins a lead at r̂² > r2 and d < W, plink2's edges.
   (`normalise.sorted_alid_alleles`) before the lookup, and the sign of r flips for each of the
   row and its lead whose A1 the translation swaps. *On a 0.4.0 release* (ADR 0108 §9),
   a row is looked up by its CPRA, untranslated, in an LD Store whose `cpra_normal_form`
-  equals the release's (`require_joinable`; the LD Stores of #462), and r is signed for
+  equals the release's (`require_ld_joinable`; LD Store format 0.3.0, ADR 0111), and r is signed for
   ALT on both sides, so no sign flips; an LD Store of another form fails the step, naming
   both forms. No 0.4.0 row is ambiguous (below), since an insertion and the deletion of
   one sequence are two CPRAs on both sides.
@@ -4875,6 +4875,7 @@ column positions: `ref`, `alt`, `cpra` and `source_cpra` stand where `effect_all
 renamed** as the table above says; its row order is §4.0's. Unchanged in name: the
 position sidecar (`variant_position*.npy`), `variant_index`, and every name outside the
 variant axis. Outside this
-specification, an LD Store's `alid`, `a1`, `a2`, `alid_index` and `alids_left_out` move
-with the LD Store format (#462), and code identifiers move with #517's slices as each is
-touched (ADR 0108).
+specification, an LD Store's `alid`, `a1`, `a2`, `a1_frequency`, `alid_index`,
+`alids_left_out` and `alid_mmap` are `cpra`, `ref`, `alt`, `alt_frequency`, `cpra_index`,
+`cpras_left_out` and `cpra_mmap` from LD Store format 0.3.0 (#462, ADR 0111), and code
+identifiers move with #517's slices as each is touched (ADR 0108).

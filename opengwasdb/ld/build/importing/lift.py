@@ -1,4 +1,12 @@
-"""GRCh37 to GRCh38 with explicit allele and measurement losses (ADR 0101)."""
+"""GRCh37 to GRCh38 with explicit allele and measurement losses (ADR 0101), keyed by CPRA.
+
+Each Pan-UKB row is lifted by its REF span (`opengwasdb.variants.span_lift`; ADR 0108 §3): an
+indel by `project_indel_span`, which places, re-anchors, checks and normalises it; an SNV or a
+substitution by `span_in_one_block`, reverse-complemented on a `-` block, then `to_cpra` with the
+source's REF declared. Both read the Byte Genome. Pan-UKB's REF is declared, so the CPRA's ALT is
+the source's ALT: r and AF are for ALT as published, and nothing is negated (`sign` is +1). A row
+the lift or the genome refuses is dropped and counted under its reason (ld-store §2, format
+0.3.0; ADR 0111)."""
 
 from __future__ import annotations
 
@@ -6,7 +14,7 @@ import csv
 import gzip
 import json
 from collections import Counter, deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
@@ -14,17 +22,26 @@ from typing import Any, Final, TextIO
 
 import numpy as np
 import numpy.typing as npt
-from ogquery.ld.store import Variants
+from ogquery.cpra import CpraResult, CpraStatus, ReferenceSequence, format_cpra, to_cpra
+from ogquery.identity import is_primary_contig, normalise_chromosome
+from ogquery.ld.store import CpraVariants
 
 from opengwasdb.ld.build.importing.matrix import IntArray
 from opengwasdb.ld.build.importing.parts import optional_module
 from opengwasdb.ld.format import NEAR_BP
 from opengwasdb.ld.store import layout
-from opengwasdb.store_reader.identity import AUTOSOMES, VariantNormalisationError
+from opengwasdb.store_reader.identity import AUTOSOMES
 from opengwasdb.variants.axis import alid_sort_key
 from opengwasdb.variants.ploidy import Zone, zones
-from opengwasdb.variants.sorted_spelling import sorted_identity
-from opengwasdb.variants.span_lift import CONTIG_OR_STRAND, reverse_complement, span_target
+from opengwasdb.variants.span_lift import (
+    BlockLookup,
+    ProjectedIndel,
+    SpanDrop,
+    project_indel_span,
+    pyliftover_blocks,
+    reverse_complement,
+    span_in_one_block,
+)
 
 # The published Pan-UKB LD band: pairs further apart than this in GRCh37 are not measured.
 SOURCE_BAND_BP: Final = 10_000_000
@@ -78,25 +95,9 @@ def _variant_rows(path: Path) -> Iterator[SourceVariant]:
             )
 
 
-def _reference(path: Path, chrom: str) -> str:
-    lines: list[str] = []
-    selected = False
-    found = False
-    with text_input(path) as stream:
-        for line in stream:
-            if line.startswith(">"):
-                selected = line[1:].split()[0].removeprefix("chr") == chrom
-                found |= selected
-            elif selected:
-                lines.append(line.strip())
-    if not found:
-        raise ValueError(f"{path}: no FASTA sequence for chromosome {chrom}")
-    return "".join(lines).upper()
-
-
 @dataclass(frozen=True)
 class Lifted:
-    variants: Variants
+    variants: CpraVariants
     index: IntArray
     source_position: IntArray
     sign: IntArray
@@ -106,19 +107,19 @@ class Lifted:
         return len(self.index)
 
     @property
-    def alid(self) -> npt.NDArray[np.str_]:
-        return self.variants.alid
+    def cpra(self) -> npt.NDArray[np.str_]:
+        return self.variants.cpra
 
     def select(self, mask: npt.NDArray[np.bool_]) -> Lifted:
         v = self.variants
         return Lifted(
-            Variants(
+            CpraVariants(
                 v.chrom[mask],
                 v.position[mask],
-                v.alid[mask],
-                v.a1[mask],
-                v.a2[mask],
-                v.a1_frequency[mask],
+                v.cpra[mask],
+                v.ref[mask],
+                v.alt[mask],
+                v.alt_frequency[mask],
             ),
             self.index[mask],
             self.source_position[mask],
@@ -127,105 +128,143 @@ class Lifted:
         )
 
 
-def _span(row: SourceVariant, bases: list[Any]) -> tuple[int, str] | str:
-    if bases[0][0] != "chr" + row.chrom:
-        return CONTIG_OR_STRAND
-    placed = span_target([(base[0], base[1], base[2]) for base in bases])
-    if isinstance(placed, str):
-        return placed
-    return placed[1], placed[2]
-
-
-def _mapped(row: SourceVariant, lift: Any) -> tuple[int, str] | str:
-    """Where the chain puts the REF allele's span, by every one of its bases, so the
-    span must lie in one chain block (`span_target`, ADR 0108 §3)."""
-    matches = [
-        lift.convert_coordinate("chr" + row.chrom, position) or []
-        for position in range(row.position - 1, row.position + len(row.ref) - 1)
-    ]
-    if any(len(match) != 1 for match in matches):
-        return "liftover_missing_or_ambiguous"
-    return _span(row, [match[0] for match in matches])
+#: Why a lifted row has no CPRA beyond the span lift's own reasons (`SpanDrop`): it lands on
+#: another chromosome, inside X's PARs, or has a frequency the store cannot hold; or its CPRA is
+#: shared with another lifted row (every member is dropped, as opengwas/ogld#89 measured).
+INTO_OTHER_CHROMOSOME: Final = "liftover_other_chromosome"
+#: A base of the row's REF span that several chains place: ambiguous, a named loss (ADR 0101),
+#: never settled by the highest-scoring chain.
+AMBIGUOUS: Final = "liftover_ambiguous"
+INTO_PAR: Final = "liftover_into_par"
+INVALID_FREQUENCY: Final = "invalid_frequency"
+COLLISION: Final = "liftover_identity_collision"
 
 
 @dataclass(frozen=True)
 class LiftedVariant:
     chrom: str
     position: int
-    alid: str
-    a1: str
-    a2: str
-    a1_frequency: float
+    cpra: str
+    ref: str
+    alt: str
+    alt_frequency: float
     source_row: int
     source_position: int
-    sign: int
     negative_strand: bool
 
 
-def _target_alleles(
-    row: SourceVariant, strand: str, target: int, reference: str
-) -> tuple[str, str] | str:
+def _alt_frequency(af: float) -> float | str:
+    """Pan-UKB's AF is ALT's, and the CPRA's ALT is the source's ALT; refused where the store's
+    float32 cannot hold it inside (0, 1)."""
+    if not np.isfinite(af) or not 0 < af < 1:
+        return INVALID_FREQUENCY
+    stored = layout.FREQUENCY_DTYPE(af)
+    if not 0 < stored < 1:
+        return INVALID_FREQUENCY
+    # float64 is returned: the writer applies this same cast (astype(layout.FREQUENCY_DTYPE)).
+    return af
+
+
+def _project_substitution(
+    blocks: BlockLookup, genome: ReferenceSequence, row: SourceVariant
+) -> ProjectedIndel | str:
+    """An SNV's or substitution's REF span placed in one chain block (`span_in_one_block`),
+    reverse-complemented on a `-` block, then its CPRA with REF declared: GRCh38 must carry the
+    projected REF (`lift_reference_mismatch`, ADR 0108 ruling 2), and a substitution is
+    trimmed."""
+    placed = span_in_one_block(blocks, "chr" + row.chrom, row.position, len(row.ref))
+    if placed is None:
+        return SpanDrop.LIFT_UNMAPPED.value
+    target, start, strand = placed
+    if not is_primary_contig(target):
+        return SpanDrop.LIFT_OFF_PRIMARY.value
     ref, alt = row.ref, row.alt
     if strand == "-":
         ref, alt = reverse_complement(ref), reverse_complement(alt)
-    if reference[target : target + len(ref)] != ref:
-        return "allele_mismatch"
-    return ref, alt
+    chrom = normalise_chromosome(target)
+    return _formed(to_cpra(chrom, start, ref, alt, sequence=genome, declared_ref="a1"), strand)
 
 
-def _a1_frequency(af: float, a1_is_alt: bool) -> float | str:
-    oriented = af if a1_is_alt else 1 - af
-    if not np.isfinite(oriented) or not 0 < oriented < 1:
-        return "invalid_frequency"
-    stored = layout.FREQUENCY_DTYPE(oriented)
-    if not 0 < stored < 1:
-        return "invalid_frequency"
-    # float64 is returned: the writer applies this same cast (astype(layout.FREQUENCY_DTYPE)),
-    # so the tested value is the stored one, and other lifted tables stay unchanged.
-    return oriented
+def _formed(result: CpraResult, strand: str) -> ProjectedIndel | str:
+    """A placed SNV's or substitution's CPRA, or its loss: a REF GRCh38 does not carry, or a span
+    off its A/C/G/T."""
+    if result.status is CpraStatus.REF_MISMATCH:
+        return SpanDrop.LIFT_REFERENCE_MISMATCH.value
+    if result.status is not CpraStatus.OK:
+        return SpanDrop.ALLELE_NOT_REFERENCE.value
+    assert result.chrom and result.pos and result.ref and result.alt
+    return ProjectedIndel(result.chrom, result.pos, result.ref, result.alt, strand)
 
 
-def _target(row: SourceVariant, lift: Any, reference: str) -> LiftedVariant | str:
-    mapped = _mapped(row, lift)
-    if isinstance(mapped, str):
-        return mapped
-    target, strand = mapped
-    if row.chrom == "X" and zones("X", [target + 1])[0] == Zone.DIPLOID:
+@dataclass(frozen=True)
+class _Lift:
+    """A chain as the import asks it: the block holding a position (`span_lift`'s lookup), and
+    how many chains place a position, which a span lift alone would not see."""
+
+    blocks: BlockLookup
+    placings: Callable[[str, int], int]
+
+    @classmethod
+    def of(cls, engine: Any) -> _Lift:
+        def placings(chrom: str, position0: int) -> int:
+            return len(engine.convert_coordinate(chrom, position0) or [])
+
+        return cls(pyliftover_blocks(engine), placings)
+
+    def ambiguous(self, row: SourceVariant) -> bool:
+        """Whether a base of `row`'s REF span is placed by more than one chain."""
+        start = row.position - 1
+        return any(
+            self.placings("chr" + row.chrom, p) > 1 for p in range(start, start + len(row.ref))
+        )
+
+
+def _project(lift: _Lift, genome: ReferenceSequence, row: SourceVariant) -> ProjectedIndel | str:
+    """Where `row` lands on GRCh38 as a CPRA, or the reason it does not."""
+    if lift.ambiguous(row):
+        return AMBIGUOUS
+    blocks = lift.blocks
+    if len(row.ref) != len(row.alt):
+        projected = project_indel_span(
+            blocks, genome, "chr" + row.chrom, row.position, row.ref, row.alt
+        )
+        return projected.value if isinstance(projected, SpanDrop) else projected
+    return _project_substitution(blocks, genome, row)
+
+
+def _target(row: SourceVariant, lift: _Lift, genome: ReferenceSequence) -> LiftedVariant | str:
+    projected = _project(lift, genome, row)
+    if isinstance(projected, str):
+        return projected
+    if projected.chromosome != row.chrom:
+        return INTO_OTHER_CHROMOSOME
+    if row.chrom == "X" and zones("X", [projected.position])[0] == Zone.DIPLOID:
         # The source's X is non-PAR, its r hemizygous in males: never put it on a diploid PAR
         # variant (ADR 0109).
-        return "liftover_into_par"
-    alleles = _target_alleles(row, strand, target, reference)
-    if isinstance(alleles, str):
-        return alleles
-    ref, alt = alleles
-    try:
-        identity = sorted_identity(row.chrom, target + 1, ref, alt)
-    except VariantNormalisationError:
-        return "allele_identity"
-    frequency = _a1_frequency(row.af, identity.a1_is_alt)
+        return INTO_PAR
+    frequency = _alt_frequency(row.af)
     if isinstance(frequency, str):
         return frequency
     return LiftedVariant(
         chrom=row.chrom,
-        position=target + 1,
-        alid=identity.alid,
-        a1=identity.a1,
-        a2=identity.a2,
-        a1_frequency=frequency,
+        position=projected.position,
+        cpra=format_cpra(projected.chromosome, projected.position, projected.ref, projected.alt),
+        ref=projected.ref,
+        alt=projected.alt,
+        alt_frequency=frequency,
         source_row=row.index,
         source_position=row.position,
-        sign=1 if identity.a1_is_alt else -1,
-        negative_strand=strand == "-",
+        negative_strand=projected.strand == "-",
     )
 
 
 def _targets(
-    rows: list[SourceVariant], lift: Any, reference: str
+    rows: list[SourceVariant], lift: _Lift, genome: ReferenceSequence
 ) -> tuple[list[LiftedVariant], Counter[str]]:
     kept: list[LiftedVariant] = []
     losses: Counter[str] = Counter()
     for row in rows:
-        got = _target(row, lift, reference)
+        got = _target(row, lift, genome)
         if isinstance(got, str):
             losses[got] += 1
         else:
@@ -234,34 +273,34 @@ def _targets(
 
 
 def _without_collisions(kept: list[LiftedVariant]) -> tuple[list[LiftedVariant], int]:
-    multiplicity = Counter(row.alid for row in kept)
-    unique = [row for row in kept if multiplicity[row.alid] == 1]
+    multiplicity = Counter(row.cpra for row in kept)
+    unique = [row for row in kept if multiplicity[row.cpra] == 1]
     return unique, len(kept) - len(unique)
 
 
 def lift_variants(
-    rows: list[SourceVariant], chain: Path, fasta: Path
+    rows: list[SourceVariant], chain: Path, genome: ReferenceSequence
 ) -> tuple[Lifted, dict[str, int]]:
-    """Drop every member of an identity collision, as in opengwas/ogld#89's measured prototype."""
+    """One chromosome's rows lifted to GRCh38 CPRAs against `genome`, and the losses by reason.
+    Every member of a CPRA collision is dropped, as in opengwas/ogld#89's measured prototype."""
     if not rows or len({row.chrom for row in rows}) != 1:
         raise ValueError("liftover needs one nonempty chromosome")
-    lift = optional_module("pyliftover").LiftOver(str(chain))
-    reference = _reference(fasta, rows[0].chrom)
-    kept, losses = _targets(rows, lift, reference)
+    lift = _Lift.of(optional_module("pyliftover").LiftOver(str(chain)))
+    kept, losses = _targets(rows, lift, genome)
     unique, collisions = _without_collisions(kept)
-    losses["liftover_identity_collision"] = collisions
-    unique.sort(key=lambda row: alid_sort_key(row.alid))
+    losses[COLLISION] = collisions
+    unique.sort(key=lambda row: alid_sort_key(row.cpra))
     return _table(unique), dict(losses)
 
 
-def _variants(rows: list[LiftedVariant]) -> Variants:
-    return Variants(
+def _variants(rows: list[LiftedVariant]) -> CpraVariants:
+    return CpraVariants(
         np.array([row.chrom for row in rows], dtype=str),
         np.array([row.position for row in rows], dtype=np.int64),
-        np.array([row.alid for row in rows], dtype=str),
-        np.array([row.a1 for row in rows], dtype=str),
-        np.array([row.a2 for row in rows], dtype=str),
-        np.array([row.a1_frequency for row in rows], dtype=np.float64),
+        np.array([row.cpra for row in rows], dtype=str),
+        np.array([row.ref for row in rows], dtype=str),
+        np.array([row.alt for row in rows], dtype=str),
+        np.array([row.alt_frequency for row in rows], dtype=np.float64),
     )
 
 
@@ -270,7 +309,8 @@ def _table(rows: list[LiftedVariant]) -> Lifted:
         _variants(rows),
         np.array([row.source_row for row in rows], dtype=np.int64),
         np.array([row.source_position for row in rows], dtype=np.int64),
-        np.array([row.sign for row in rows], dtype=np.int64),
+        # r is for ALT as published: no row is negated.
+        np.ones(len(rows), dtype=np.int64),
         np.array([row.negative_strand for row in rows], dtype=bool),
     )
 

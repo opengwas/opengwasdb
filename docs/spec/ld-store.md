@@ -1,8 +1,9 @@
 # LD Store Format Specification
 
 Status: draft
-Format version described: `0.2.0`, which the code writes (opengwas/ogld#67); `0.1.0` is the version before the
-Partner Rows, which a reader still reads (§13).
+Format version described: `0.3.0`, which every build writes (#462, ADR 0111): variants keyed by
+CPRA, r signed for ALT. `0.2.0` (the Partner Rows, opengwas/ogld#67) and `0.1.0` (before them) key
+variants by the sorted ALID, r for A1; a reader still reads and validates both (§13).
 
 This document defines a valid **LD Store**: the arrays, their dtypes and Zarr layout, how r is
 quantised, the provenance an LD Store carries, what a reader answers for a pair, what the four
@@ -57,12 +58,12 @@ per (**Source Panel**, **Reference Assembly**) (ADR 0087, decision 1).
 <ld store>/                  Zarr v3 group; attribute "ld_store": format version, encoding, provenance (§7)
 ├── variants/                the Variant Set, one row per variant, in genomic order (§2)
 │   ├── position             int32
-│   ├── alid                 string (UTF-8)
-│   ├── a1                   string (UTF-8)
-│   ├── a2                   string (UTF-8)
-│   ├── a1_frequency         float32
-│   └── alid_index/          the ALID search index (§2; ADR 0096)
-│       ├── alid             uint8, 32 bytes an entry: the key, NUL right-padded
+│   ├── cpra                 string (UTF-8); `alid` before 0.3.0
+│   ├── ref                  string (UTF-8); `a1` before 0.3.0
+│   ├── alt                  string (UTF-8); `a2` before 0.3.0
+│   ├── alt_frequency        float32; `a1_frequency` before 0.3.0
+│   └── cpra_index/          the key search index (§2; ADR 0096); `alid_index/` before 0.3.0
+│       ├── cpra             uint8, 32 bytes an entry: the key, NUL right-padded; `alid` before
 │       └── row              int32, the Variant Set row of each entry
 ├── near/<chrom>/            the Near Band of one chromosome (§4)
 │   ├── indptr               int64, rows + 1
@@ -106,6 +107,24 @@ An LD Store MUST NOT contain individual-level data (ADR 0087, decision 5): no ge
 identifiers, no per-sample values of any kind. A reader ignores any array or group it does not know.
 
 ## 2. Variant table (`variants/`)
+
+**Two identities, by version** (ADR 0111; #462). From `0.3.0` a store keys each variant by its
+**CPRA**, the engine's 0.4.0 key (store-format §4.0): `chrom:pos:REF:ALT`, normalised against the
+GRCh38 Byte Genome by ogquery's `to_cpra`, with the source's REF declared. Its columns are `cpra`,
+`ref`, `alt` and `alt_frequency`, its key index `cpra_index/{cpra,row}`, its count
+`counts.cpras_left_out` and its companion `cpra_mmap` (§14); r is signed for ALT (§3); it
+records `cpra_normal_form` (§7). A `0.1.0` or `0.2.0` store keys each variant by its **sorted
+spelling**, below, with the names `alid`, `a1`, `a2`, `a1_frequency`, `alid_index/{alid,row}`,
+`alids_left_out` and `alid_mmap`, and r for A1. Every rule below holds of both with the names
+read for the store's version (`ogquery.ld.format.identity.key_columns`,
+`ogquery.ld.store.layout.IndexNames`): the order is by key at one position; the index holds
+every key of at most 32 bytes. An insertion and a deletion of one sequence are two CPRAs, so a
+0.3.0 store has no reversed-indel rule; two records of one CPRA are refused at build. A CPRA
+store reads a key that is not normal by shape as a refusal (`NotNormalCpra`, naming the trimmed
+CPRA), never as Absent; `validate` holds each row's CPRA to its position, `ref` and `alt`, normal
+by shape (`variants.identity`), and does not read the genome.
+
+The rest of this section describes the sorted spelling of `0.1.0` and `0.2.0`.
 
 - Rows MUST be in the engine's variant order: chromosome (`1`–`22`, `X`, `Y`, `MT`), then position
   ascending, then ALID ascending (bytewise) at one position.
@@ -172,9 +191,12 @@ variant, so it is Absent too.
 
 ## 3. Orientation and quantisation
 
-**Orientation.** r(i, j) is the correlation, after **PC Adjustment**, of the A1 dosages of
-variants i and j, where A1 is each variant's engine A1. A reader that flips one variant's alleles
-flips the sign of every r it is in.
+**Orientation.** r(i, j) is the correlation, after **PC Adjustment**, of the ALT dosages of
+variants i and j in a 0.3.0 store, ALT being each CPRA's (#462), and of their A1 dosages in a
+0.1.0 or 0.2.0 store, A1 being each sorted ALID's. A build counts ALT dosages and declares each
+record's REF, so in 0.3.0 it negates nothing; a 0.2.0 build negated r for each variant whose A1 was
+its REF. An import signs r for its source's ALT, as Pan-UKB publishes it. A reader that flips one
+variant's alleles flips the sign of every r it is in, and a reader never flips one itself.
 
 **Quantisation.** r is stored as an `int16` code at the store's scale s, a whole number from 1
 to 32767 that the store records as `encoding.r_scale` (§7; ADR 0090):
@@ -643,7 +665,7 @@ when it is created, since it thresholds as rows arrive, and refuses a producer's
 
 | key | type | meaning |
 |---|---|---|
-| `format_version` | string | `"0.1.0"` before the Partner Rows, `"0.2.0"` with them (§13) |
+| `format_version` | string | `"0.1.0"` before the Partner Rows, `"0.2.0"` with them, `"0.3.0"` keyed by CPRA (§13) |
 | `encoding.r_dtype` | string | `"int16"`, the container of every admitted encoding (§3) |
 | `encoding.r_scale` | int | the store's scale s, a whole number from 1 to 32767: r̂ = code / s. 511 for the HGDP+1kGP stores, 2047 for UK Biobank EUR (ADR 0090); a build records the `r_scale` it was given |
 | `encoding.r_reserved_code` | int | −32768 |
@@ -675,7 +697,7 @@ then in the rule's order the counts `records`, `not_passing`, `below_mac_across_
 `incomplete` and `below_mac`, the fileset's `variants` and `samples`, and its effective keep's
 `keep_sha256` and `samples_sha256`); counts and hashes only, never a sample identifier. An
 autosome store has no `ploidy`. A zero-variance variant is dropped with no setting to record, and counted in `variants_dropped`. Biallelic records are the conversion's job, so no filter sees a multi-allelic one. There is no call-rate filter: a build refuses an input with any missing call |
-| `variants_dropped` | object | count per reason a variant passing the filters was dropped: at least `zero_variance` and `duplicate_reversed_indel` (int each; the latter is `docs/spec/build-inputs.md` §6's rule, from the engine's ADR 0072) |
+| `variants_dropped` | object | count per reason a variant passing the filters was dropped: at least `zero_variance` (int); before 0.3.0 also `duplicate_reversed_indel` (`docs/spec/build-inputs.md` §6's rule, from the engine's ADR 0072), and from 0.3.0 a build's `ref_mismatch` and `off_sequence`, the records the Byte Genome refuses, or an import's lift losses by their names (ADR 0111) |
 | `n_variants` | int | rows of `variants/` |
 | `near_bp` | int | the distance up to which the store holds every pair: 3000000 |
 | `far_bp` | int | the distance up to which the store measured pairs: 10000000 for a build, and at most that for any store. Every reader and refusal uses this recorded value |
@@ -695,13 +717,15 @@ autosome store has no `ploidy`. A zero-variance variant is dropped with no setti
 | `counts.far_candidates` | int | pairs more than `near_bp` and at most `far_bp` apart that were examined |
 | `counts.far_pairs` | int | Far Pairs: those of them whose \|code\| reaches `far_code_floor`, each counted once; the entries of every `far/<chrom>/` together |
 | `counts.partner_entries` | int | Partner Rows entries, both directions, over all chromosomes: each `partners/<chrom>/` group's `entries` (0.2.0) |
-| `counts.alids_left_out` | int | the table's count of ALIDs wider than the ALID index's 32-byte slot, counted from `variants/alid`, whose rows the index has no entry for; the index holds the other `n_variants` − this many (`n_variants − len(variants/alid_index/row)`), and each of these is found by the exact scan at its position (§2; ADR 0096) |
+| `counts.alids_left_out` | int | before 0.3.0: the table's count of ALIDs wider than the ALID index's 32-byte slot, counted from `variants/alid`, whose rows the index has no entry for; the index holds the other `n_variants` − this many (`n_variants − len(variants/alid_index/row)`), and each of these is found by the exact scan at its position (§2; ADR 0096) |
+| `counts.cpras_left_out` | int | from 0.3.0, in its place: the same count of CPRAs, from `variants/cpra`, against `variants/cpra_index/row` (§2; ADR 0111) |
 | `software` | object | versions, by package name. A build from genotypes records exactly `ogld`, `numpy`, `zarr`, `zstd` and `pgenlib`, its genotype reader (ogld#5's review); `ogld` is the installed version, which names the commit that built the store when the install is fresh (the realdata tier refuses a stale one) |
 | `software.zstd` | string | the zstd library's version, because the Partner Rows' frame bytes depend on it (0.2.0); a build records it, so it is required with them |
 | `build.created_at` | string | ISO 8601 UTC |
 | `build.wall_seconds` | float | build time, up to the validation `StoreWriter.finish` runs before it writes this provenance: a provenance cannot hold the time taken to check it. On EUR chr22 that validation took another 80 s of a 2 min build |
 | `build.peak_memory_bytes` | int | peak memory over the same span: the build's own on Linux, whose high-water mark the build resets when it starts; elsewhere the process's |
 | `build.threads` | int | threads used: the build's worker threads, which bound it, since BLAS runs one thread inside a build |
+| `cpra_normal_form` | object | from 0.3.0, and only then: exactly a 0.4.0 Store Release's entry (store-format §2): `alleles` `"ref_alt"`, `signed_for` `"alt"`, `indels` `"left_aligned"`, and `sequence` `{"assembly": "GRCh38", "digest": <the Byte Genome's sequence digest>}`; given by the producer (`Sourced`). A reader refuses a 0.3.0 store without it or with another value, and a 0.1.0 or 0.2.0 store with it; the join guard compares it with a release's (§13; ADR 0108 §9, ADR 0111) |
 
 **The Partner Rows' keys (format 0.2.0; written by opengwas/ogld#67, derived by opengwas/ogld#69).** The four keys at
 `t_partner`, `partner_code_floor`, `counts.partner_entries` and `software.zstd` are in the table
@@ -736,7 +760,8 @@ LD survives").
   measured rates are null, never a number nothing measured; each is null only when `n_pairs` is
   0. `rate_r2_ge_0_01_sampling` is a formula of n and k and always a number (the owner's
   ruling, orchestrator note 2 on ogld#5).
-- **The change in r** is adjusted minus unadjusted r, signed to A1, computed in float64. A whole
+- **The change in r** is adjusted minus unadjusted r, signed for ALT in a 0.3.0 store and to A1
+  before (§3), computed in float64. A whole
   panel has about 10⁹ such pairs, so a build counts them into bins 2⁻²⁰ (about 10⁻⁶) wide: the
   quantiles 0 and 1 are the exact extremes, and each other quantile q is the order statistic at
   rank ⌊q(N − 1)⌋ of the N pairs, to within half a bin. At k = 0 every change is 0.
@@ -815,8 +840,9 @@ flowchart TD
 _Figure 2. How a reader resolves one pair, with i the earlier variant._
 
 **A matrix is one signed-r matrix** (owner, 7 November 2026). A reader that returns the pairs
-among a list of variants as a matrix returns the Stored r of each pair, signed to each variant's
-A1, with 1 on the diagonal, and NaN for every pair the store does not hold: the Bound and Not
+among a list of variants as a matrix returns the Stored r of each pair, signed for each variant's
+ALT in a CPRA store (0.3.0) and for its A1 in a sorted one (§3), with 1 on the diagonal, and NaN
+for every pair the store does not hold: the Bound and Not
 Measured alike.
 
 - **A NaN's kind is recoverable from the result.** The matrix carries its variants' chromosomes
@@ -1361,8 +1387,9 @@ lists the names in this order, and `ogld.validate` returns findings keyed by the
 | `provenance.ploidy` | `variant_filters` says what the store holds: an autosome store records `autosomes_only` true and no `ploidy`; a store holding X, Y or MT records `autosomes_only` false and a `ploidy` object whose `chromosomes` are exactly those it holds, with every key typed, `male_x_coding` `"0/2"`, GRCh38's PARs, and `females` 0 when it holds Y (§7; ADR 0109). A store of X counted by diploid arithmetic passes every other rule |
 | `variants.chromosomes` | the `chromosomes` ranges are in chromosome order, contiguous and cover every row |
 | `variants.order` | positions ascend within each chromosome, ties broken by ALID ascending, with no repeated ALID |
-| `variants.identity` | each `alid` is the identity function's ALID for its chromosome, position, `a1` and `a2` (ogld#3) |
-| `variants.frequency` | every `a1_frequency` is finite and in (0, 1) |
+| `variants.identity` | each `alid` is the identity function's ALID for its chromosome, position, `a1` and `a2` (ogld#3); from 0.3.0 each `cpra` is `chrom:pos:ref:alt` for its row, its alleles A/C/G/T, distinct and normal by shape (store-format §4.0) |
+| `variants.frequency` | every `a1_frequency` (`alt_frequency` from 0.3.0) is finite and in (0, 1) |
+| `provenance.cpra_normal_form` | a 0.3.0 store records `cpra_normal_form`, exactly the vocabulary §7 gives, on GRCh38 with a 64-hex digest; a 0.1.0 or 0.2.0 store records none (§7, §13; ADR 0111) |
 | `alid_index.rows` | one entry a variant: `variants/alid_index/row` holds a row of the Variant Set for each entry, none of them twice, and every ALID whose UTF-8 form fits the slot has exactly one entry — so a search that finds no key means the ALID is not in the table (§2, §8) |
 | `alid_index.order` | the entries' keys ascend bytewise, strictly: the order every search over them depends on (§2) |
 | `alid_index.keys` | each entry's key is the full ALID of the row it names, NUL padded — so that row's ALID fits the slot, no key was truncated into it, and no key is one no variant has (§2; opengwasdb issue #127) |
@@ -1525,6 +1552,25 @@ findings there, though never the failure.
 
 ## 13. Compatibility
 
+| version | identity | r signed for | what it adds | read |
+|---|---|---|---|---|
+| `0.1.0` | sorted ALID | A1 | the Near Band, the Far Pairs | yes |
+| `0.2.0` | sorted ALID | A1 | the Partner Rows (ADR 0097) | yes |
+| `0.3.0` | CPRA (store-format §4.0) | ALT | CPRA keys and names, `cpra_normal_form` (ADR 0111) | yes; written |
+
+**Version `0.3.0`** (#462, ADR 0111; owner, 29 November 2026). Every build and import writes it;
+a Genotype Store built with it is its format `0.2.0`, with the same identity. It changes the
+meaning of `variants/` (§2): keys are CPRAs, `ref` and `alt` the alleles, `alt_frequency` ALT's
+frequency, and r is signed for ALT (§3); the key index, its count and the companion take CPRA
+names (§2, §7, §14); and `cpra_normal_form` is recorded (§7). The components, the encoding, §8's
+answers and §9's refusals are 0.2.0's. **The join guard:** a lookup of a Store Release's variants
+in an LD Store calls `ogquery.ld.format.require_ld_joinable` first. A 0.4.0 release joins a 0.3.0
+store on its own sequence; a 0.3 release (0.2.2 to 0.3.x) joins a 0.1.0 or 0.2.0 store, by
+translating its reference-first indels to the sorted spelling and flipping r for each it swaps
+(ADR 0106 §6); a release of 0.2.1 or earlier joins a sorted store directly. Every other pair is
+refused, naming both forms, with no override (ADR 0108 §9). A reader of 0.2.0's vintage refuses a
+0.3.0 store at open, by its version.
+
 `format_version` is `MAJOR.MINOR.PATCH`. A reader MUST refuse a `format_version` or an `encoding`
 it does not implement, naming the version or the encoding, rather than decode it; ogld's reader
 refuses at open, with an `ogld.InputError`. A change to any array's dtype, encoding or meaning, or
@@ -1568,7 +1614,9 @@ ADR 0097).
 
 ## 14. Optional local ALID companion (ADR 0098)
 
-The canonical Zarr index of §2 remains authoritative. Local Stores may additionally publish
+From 0.3.0 the companion is `variants/cpra_mmap/`, its root attribute `cpra_mmap`, and its payloads
+copy `variants/cpra_index/` (ADR 0111); below, `alid_mmap` and `alid_index` name the two of either
+version. The canonical Zarr index of §2 remains authoritative. Local Stores may additionally publish
 `variants/alid_mmap/<generation>/keys.bin`, `rows.i32le`, and a manifest.json. Keys copy the
 canonical bytes without another sort; rows copy its rows as signed little-endian int32.
 The exact deterministic manifest schema and source/content pins are defined in ADR 0098.

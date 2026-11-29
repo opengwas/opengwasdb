@@ -51,13 +51,13 @@ def passing() -> npt.NDArray[np.int64]:
 
 
 def reference_at(k: int, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
-    """The reference r among `rows`, signed to A1; NaN where the reference holds no pair: the
-    test oracle's matrix (`support.reference_matrix`)."""
-    return support.reference_matrix(k, tuple(int(r) for r in rows))
+    """The reference r among `rows`, signed for ALT as a build signs it (LD Store 0.3.0); NaN
+    where the reference holds no pair: the test oracle's matrix (`support.reference_matrix`)."""
+    return support.reference_matrix(k, tuple(int(r) for r in rows), "alt")
 
 
 @pytest.mark.parametrize("k", [10, 0])
-def test_the_near_band_is_the_reference_r_signed_to_a1(built: Built, k: int) -> None:
+def test_the_near_band_is_the_reference_r_signed_for_alt(built: Built, k: int) -> None:
     rows = passing()
     ours, theirs = fixtures.stored_r(built[k], rows), reference_at(k, rows)
     v = testdata.variants()
@@ -69,8 +69,9 @@ def test_the_near_band_is_the_reference_r_signed_to_a1(built: Built, k: int) -> 
     assert worst <= fixtures.HALF_STEP + fixtures.SLACK, (
         f"a Near Band pair is {worst} from the reference"
     )
-    # The store's r is signed to A1: the fixture must hold pairs of one A1 = REF and one A1 = ALT
-    # variant, where r with the sign dropped would be off by twice |r|.
+    # The store's r is signed for ALT (#462): the fixture must hold pairs of one variant whose
+    # sorted A1 is its REF and one whose A1 is its ALT, where r signed for A1, as a 0.2.0 build
+    # signed it, would be off by twice |r|.
     sign = fixtures.a1_signs()[rows]
     assert (near & (sign[:, None] != sign[None, :]) & (np.abs(theirs) > 0.1)).sum() > 100
 
@@ -329,3 +330,11 @@ def test_a_build_whose_window_of_unit_vectors_moves_writes_the_same_store(
     opengwasdb.ld.build(fixtures.inputs(pgen, k), tmp_path / "store")
     assert len(moves) >= 2, f"the window must move more than once, not {len(moves)} time(s)"
     fixtures.same_store(reference, tmp_path / "store")
+
+
+def test_the_sorted_table_s_old_name_refuses_rather_than_answer() -> None:
+    # A build forms CPRA keys now (#462): the old name is kept only to fail loudly.
+    from opengwasdb.ld.build import passes
+
+    with pytest.raises(TypeError, match="cpra_variants_table"):
+        passes.variants_table([])
