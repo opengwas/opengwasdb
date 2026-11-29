@@ -17,10 +17,13 @@ from typing import Any, Final, cast
 
 import numpy as np
 import zarr
+from ogquery.genome import ByteGenome, sidecar_path
 from ogquery.ld.format import Provenance, VariantFilters
 from ogquery.ld.format.geometry import stop_within
-from ogquery.ld.store import Variants
+from ogquery.ld.format.identity import cpra_entry
+from ogquery.ld.store import CpraVariants
 
+from opengwasdb.ld.build import open_genome
 from opengwasdb.ld.build.importing.download import (
     BUCKET,
     Fetch,
@@ -40,7 +43,7 @@ from opengwasdb.ld.build.importing.lift import (
 from opengwasdb.ld.build.importing.matrix import IntArray, MatrixSource, correlation, diagonal_mask
 from opengwasdb.ld.build.importing.policy import DISPLACED_CAP, FAR_TARGET_BP
 from opengwasdb.ld.build.record import sha256
-from opengwasdb.ld.format import NEAR_BP, REncoding, Sourced
+from opengwasdb.ld.format import NEAR_BP, CpraNormalFormEntry, REncoding, Sourced
 from opengwasdb.ld.store import StoreWriter
 from opengwasdb.variants.normalise import chromosome_rank
 from opengwasdb.variants.ploidy import MALE_X_CODING, X_PARS
@@ -55,7 +58,8 @@ class ImportInputs:
     metadata: Path
     variants: Path
     chain: Path
-    fasta: Path
+    #: The GRCh38 Byte Genome every lifted row's CPRA is formed against (ADR 0108 §7).
+    byte_genome: Path
     work: Path
     ledger: Path | None = None
     parts: Path | None = None
@@ -84,8 +88,11 @@ def load_lifted(path: Path) -> Lifted:
     """Read the import's source-row mapping, also used by acceptance spot checks."""
     with np.load(path) as arrays:
         return Lifted(
-            Variants(
-                *(arrays[key] for key in ("chrom", "position", "alid", "a1", "a2", "a1_frequency"))
+            CpraVariants(
+                *(
+                    arrays[key]
+                    for key in ("chrom", "position", "cpra", "ref", "alt", "alt_frequency")
+                )
             ),
             arrays["source_row"],
             arrays["source_position"],
@@ -94,17 +101,20 @@ def load_lifted(path: Path) -> Lifted:
         )
 
 
-def _identity(inputs: ImportInputs, out: Path) -> dict[str, Any]:
-    pins = {
-        name: sha256(getattr(inputs, name)) for name in ("metadata", "variants", "chain", "fasta")
-    }
+def _identity(inputs: ImportInputs, out: Path, genome: ByteGenome) -> dict[str, Any]:
+    pins = {name: sha256(getattr(inputs, name)) for name in ("metadata", "variants", "chain")}
+    # The Byte Genome is pinned by its sidecar, which records the data file's SHA-256, checked
+    # against the bytes when it is opened (`open_genome`), and by its sequence digest, which the
+    # store records in `cpra_normal_form` (ld-store §7).
+    pins["byte_genome"] = sha256(sidecar_path(inputs.byte_genome))
     return {
         "inputs": pins,
+        "byte_genome_digest": genome.digest(),
         "ledger_sha256": sha256(inputs.ledger) if inputs.ledger else None,
         "out": str(out.resolve()),
         "far_target_bp": inputs.far_target_bp,
         "displaced_cap": inputs.displaced_cap,
-        "schema": 2,
+        "schema": 3,
     }
 
 
@@ -132,11 +142,15 @@ def _parts_of(source: MatrixSource, indices: IntArray) -> list[str]:
 
 
 def _plan_chromosome(
-    inputs: ImportInputs, source: MatrixSource, name: str, rows: list[SourceVariant]
+    inputs: ImportInputs,
+    source: MatrixSource,
+    name: str,
+    rows: list[SourceVariant],
+    genome: ByteGenome,
 ) -> dict[str, Any]:
     if any(row.index >= source.rows for row in rows):
         raise ValueError(f"chromosome {name}: TSV index exceeds BlockMatrix")
-    table, losses = lift_variants(rows, inputs.chain, inputs.fasta)
+    table, losses = lift_variants(rows, inputs.chain, genome)
     table, losses["liftover_displaced"] = drop_displaced(
         name, table, target=inputs.far_target_bp, cap=inputs.displaced_cap
     )
@@ -156,12 +170,12 @@ def _plan_path(inputs: ImportInputs) -> Path:
 
 
 def _new_plan(
-    inputs: ImportInputs, metadata: dict[str, Any], identity: dict[str, Any]
+    inputs: ImportInputs, metadata: dict[str, Any], identity: dict[str, Any], genome: ByteGenome
 ) -> dict[str, Any]:
     source = MatrixSource(inputs.work, metadata)
     chromosomes: dict[str, Any] = {}
     for name, rows in variant_chromosomes(inputs.variants):
-        chromosomes[name] = _plan_chromosome(inputs, source, name, rows)
+        chromosomes[name] = _plan_chromosome(inputs, source, name, rows, genome)
     if not chromosomes:
         raise ValueError("variant TSV is empty")
     plan = {
@@ -174,11 +188,14 @@ def _new_plan(
 
 
 def _plan(inputs: ImportInputs, out: Path, metadata: dict[str, Any]) -> dict[str, Any]:
-    identity = _identity(inputs, out)
-    saved = _saved_plan(_plan_path(inputs), identity)
-    if saved is not None:
-        return saved
-    return _new_plan(inputs, metadata, identity)
+    # The Byte Genome is opened and verified once (`open_genome`), and that one mapping gives the
+    # plan's digest and lifts every chromosome: never reopened per chromosome.
+    with open_genome(inputs.byte_genome) as genome:
+        identity = _identity(inputs, out, genome)
+        saved = _saved_plan(_plan_path(inputs), identity)
+        if saved is not None:
+            return saved
+        return _new_plan(inputs, metadata, identity, genome)
 
 
 #: Why Pan-UKB's chrX LD is the 0/2 coding (ADR 0109): what its code does, not what its page says.
@@ -225,7 +242,7 @@ def _sourced(
         "url": BUCKET + "ld_release/UKBB.EUR.ldadj.bm",
         "licence": "CC BY 4.0",
         "producer_commit": "ca9a04cd4c95ebcd6eb92b2096281508b8becf86",
-        "transformation": "r_ij = C_ij / sqrt(C_ii * C_jj); oriented to engine A1",
+        "transformation": "r_ij = C_ij / sqrt(C_ii * C_jj); signed for ALT, the source's ALT",
         "liftover_chain": str(inputs.chain),
         "far_bp_by_chromosome": {
             name: chrom["far_bp"] for name, chrom in plan["chromosomes"].items()
@@ -249,7 +266,6 @@ def _sourced(
         "variant_filters": import_variant_filters(list(plan["chromosomes"])),
         "variants_dropped": {
             "zero_variance": losses.get("nonpositive_diagonal", 0),
-            "duplicate_reversed_indel": 0,
             **losses,
         },
         "adjustment": {
@@ -269,6 +285,9 @@ def _sourced(
             "peak_memory_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
             "threads": inputs.threads,
         },
+        "cpra_normal_form": cast(
+            CpraNormalFormEntry, cpra_entry(plan["identity"]["byte_genome_digest"])
+        ),
     }
 
 

@@ -12,13 +12,20 @@ import opengwasdb.ld
 
 
 def test_matrix_equals_the_independent_test_store(genotype_store: Path) -> None:
+    # The sidecar is a CPRA store (Genotype Store 0.2.0; #462): its keys are the rows' CPRAs and
+    # its r is signed for ALT; the Test Store's are sorted ALIDs and r for A1. So the two answer
+    # one matrix with each pair's sign flipped once for each of its rows whose A1 is its REF.
     rows = np.flatnonzero(testdata.variants().passes_filters)
     assert len(rows) > 100
-    names = [*build_fixtures.alids(rows), "absent", build_fixtures.alids(rows[:1])[0]]
-    expected = opengwasdb.ld.open(TEST_STORE).matrix(names)
-    actual = opengwasdb.ld.open(genotype_store).matrix(names)
+    ordered = np.array([*rows, rows[0]])
+    sorted_names = [*build_fixtures.alids(rows), "absent", build_fixtures.alids(rows[:1])[0]]
+    cpra_names = [*build_fixtures.cpras(rows), "absent", build_fixtures.cpras(rows[:1])[0]]
+    expected = opengwasdb.ld.open(TEST_STORE).matrix(sorted_names)
+    actual = opengwasdb.ld.open(genotype_store).matrix(cpra_names)
     assert actual.absent == expected.absent == ("absent",)
-    np.testing.assert_array_equal(actual.r, expected.r)
+    sign = build_fixtures.a1_signs()[ordered]
+    assert (sign < 0).sum() > 100, "the fixture holds rows whose A1 is their REF"
+    np.testing.assert_array_equal(actual.r, expected.r * sign[:, None] * sign[None, :])
     np.testing.assert_array_equal(actual.kinds(), expected.kinds())
 
 
