@@ -234,27 +234,9 @@ def _write_key_sidecars(
     long, by row and by search. The 0.2 series' fixed-width pair
     (`variant_alid_bytes.npy`/`variant_alid_rows.npy`) left out each ALID wider than 32
     bytes and is no longer written."""
-    _named(
-        store, SOURCE_ALID_SIDECAR_FILENAMES, series.source_files,
-        lambda: write_source_alid_sidecar(store, sources, keys),
-    )
+    write_source_alid_sidecar(store, sources, keys, filenames=series.source_files)
     write_table()
-    _named(store, ALID_SIDECAR_FILENAMES, series.key_files, lambda: write_alid_sidecar(store, keys))
-
-
-def _named(
-    store: Path, written: Sequence[str], wanted: Sequence[str], write: Callable[[], None]
-) -> None:
-    """Run ``write``, one of ogquery's sidecar writers, and name its files ``wanted``.
-
-    TEMPORARY (epic #525): ogquery 373e6c0 (orch/525/517-ogq-sha) gives the writers
-    ``filenames=``; once the pin carries it, each call passes ``series``' names and this
-    goes. Until then the 0.3 names the writer saves under are renamed, so no save loop is
-    copied here and a 0.4.0 axis keeps no 0.3 name (spec §21.5)."""
-    write()
-    for old, new in zip(written, wanted, strict=True):
-        if old != new:
-            (store / old).replace(store / new)
+    write_alid_sidecar(store, keys, filenames=series.key_files)
 
 
 class UnsortedCpraAxis(ValueError):

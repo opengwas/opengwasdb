@@ -16,14 +16,13 @@ What the routing settles against is the routing's own (`CpraSettlement.noted`).
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ogquery.genome import FORMAT_NAME, FORMAT_VERSION, ByteGenome, sidecar_path
+from ogquery.genome import FORMAT_NAME, FORMAT_VERSION, ByteGenome
 
 from opengwasdb.admission.record import ADMISSION_RULES
 from opengwasdb.admission.rules import AdmissionCounts, Reason
@@ -105,11 +104,9 @@ def open_cpra_build(path: str | Path) -> CpraBuild:
         )
     log.info("Byte Genome %s: verifying its bytes against its sidecar", path)
     genome.verify()
-    # TEMPORARY (epic #525): `genome.data_sha256()`, the hash of the bytes verified, once
-    # the pin carries ogquery 01e7f35 (orch/525/517-ogq-sha); until then the sidecar's value,
-    # which `verify` has just compared with the bytes.
-    recorded = json.loads(sidecar_path(genome.path).read_text(encoding="utf-8"))
-    return CpraBuild(genome, Path(path), genome.digest(), str(recorded["data_sha256"]))
+    # The hashes of the bytes just verified, from the handle: never a second read of the
+    # sidecar, which could have changed since the handle read it.
+    return CpraBuild(genome, Path(path), genome.digest(), genome.data_sha256())
 
 
 def admission_entry(counts: Iterable[AdmissionCounts]) -> dict[str, Any]:

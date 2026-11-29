@@ -373,6 +373,29 @@ def test_cpra_declarations_are_written_exactly_under_0_4_0(genome: Path) -> None
     assert not {"reference_sequence", "admission"} & set(without["provenance"])
 
 
+def test_the_recorded_hashes_are_the_verified_bytes_never_a_second_sidecar_read(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sidecar rewritten after `verify` (a file replaced mid-build) never reaches the
+    manifest: the build records the hashes of the bytes it verified, from the handle."""
+    import hashlib
+    import shutil
+
+    copy = Path(shutil.copy(genome, tmp_path / "g.bytes"))
+    shutil.copy(genome.with_name(genome.name + ".json"), tmp_path / "g.bytes.json")
+    verify = ByteGenome.verify
+
+    def verify_then_rewrite(self: ByteGenome) -> None:
+        verify(self)
+        sidecar = tmp_path / "g.bytes.json"
+        recorded = json.loads(sidecar.read_text(encoding="utf-8"))
+        sidecar.write_text(json.dumps({**recorded, "data_sha256": "f" * 64}), encoding="utf-8")
+
+    monkeypatch.setattr(ByteGenome, "verify", verify_then_rewrite)
+    build = open_cpra_build(copy)
+    assert build.data_sha256 == hashlib.sha256(copy.read_bytes()).hexdigest()
+
+
 def test_a_byte_genome_of_another_assembly_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "hg19.bytes"
     write_byte_genome(path, [("1", ["ACGT"])], assembly="GRCh37", provenance={})
