@@ -24,7 +24,7 @@ from opengwasdb.store.arrays import create_array, open_group
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.validation import validate_store
-from opengwasdb.validation.rules.clumps import RULES, member_r2, unstored_y
+from opengwasdb.validation.rules.clumps import RULES, member_r2, unstored, unstored_y
 
 EUR = {"EUR": LD_STORE}
 CLUMP_RULES = [rule.name for rule in RULES]
@@ -166,12 +166,18 @@ def _y_entry(store: Path, **change: object) -> dict[str, Any]:
 
 
 def _set_y_stores(store: Path, y_stores: object) -> None:
+    _set_haploid_stores(store, "ld_stores_y", y_stores)
+
+
+def _set_haploid_stores(store: Path, key: str, stores: object) -> None:
+    """The `clumps` attribute's `key` (`ld_stores_y` or `ld_stores_mt`) set to `stores`, or
+    removed where None."""
     group = zarr.open_group(str(store / CLUMPS), mode="r+")
     attribute = dict(group.attrs["clumps"])
-    if y_stores is None:
-        del attribute["ld_stores_y"]
+    if stores is None:
+        del attribute[key]
     else:
-        attribute["ld_stores_y"] = y_stores
+        attribute[key] = stores
     group.attrs["clumps"] = attribute
 
 
@@ -189,7 +195,7 @@ def test_a_y_store_entry_like_its_ld_store_s_passes_structure(
 
 
 #: The `clumps` attribute's keys in the 15 published Stores that carry Clumps (OGS-00006's,
-#: read 28 November 2026): clumped before #519, so with no `ld_stores_y`.
+#: read 28 November 2026): clumped before #519, so with no `ld_stores_y` or `ld_stores_mt`.
 PUBLISHED_KEYS = {
     "configuration", "threshold", "score", "ties", "kb", "join", "markers", "tier_rows",
     "ld_stores", "not_clumped", "opengwasdb", "created_at",
@@ -203,6 +209,7 @@ def test_a_clumps_attribute_shaped_like_a_published_store_s_passes_structure(
     absent (orchestrator's ruling, 28 November 2026; ogquery reads the key as optional)."""
     store = copied(clumped["completed"], tmp_path)
     _set_y_stores(store, None)
+    _set_haploid_stores(store, "ld_stores_mt", None)
     attribute = zarr.open_group(str(store / CLUMPS), mode="r").attrs["clumps"]
     assert set(attribute) == PUBLISHED_KEYS
     assert _failed(store) == set()
@@ -248,6 +255,72 @@ def test_a_recorded_y_store_not_given_to_validate_is_not_re_clumped_and_said_so(
     result = validate_store(store, rules=CLUMP_RULES, ld_stores=EUR)
     messages = " ".join(f.message for f in result.of("clumps.reclump"))
     assert "no --ld-store-y EUR was given" in messages
+
+
+# ── MT Stores, held as Y Stores are (#519, part 2) ────────────────────────────
+
+
+def test_a_clumped_store_records_its_mt_stores_none_here(clumped: dict[str, Path]) -> None:
+    group = zarr.open_group(str(clumped["completed"] / CLUMPS), mode="r")
+    assert group.attrs["clumps"]["ld_stores_mt"] == {}
+
+
+def test_a_clumps_attribute_without_ld_stores_mt_passes(
+    clumped: dict[str, Path], tmp_path: Path
+) -> None:
+    """An absent `ld_stores_mt` means the group was clumped with no MT Store: optional when
+    read, as `ld_stores_y` is."""
+    store = copied(clumped["completed"], tmp_path)
+    _set_haploid_stores(store, "ld_stores_mt", None)
+    assert "ld_stores_y" in zarr.open_group(str(store / CLUMPS), mode="r").attrs["clumps"]
+    assert _failed(store) == set()
+
+
+def test_an_mt_store_entry_like_its_ld_store_s_passes_structure(
+    clumped: dict[str, Path], tmp_path: Path
+) -> None:
+    store = copied(clumped["completed"], tmp_path)
+    _set_haploid_stores(store, "ld_stores_mt", {"EUR": _y_entry(store)})
+    assert "clumps.structure" not in _failed(store)
+
+
+@pytest.mark.parametrize(
+    ("record", "why"),
+    [
+        ([], "not an object"),
+        ({"AFR": "mt"}, "an MT Store for an ancestry with no ld_stores entry"),
+        ({"EUR": "r_scale"}, "r_scale"),
+        ({"EUR": "r2"}, "is not its t_far"),
+    ],
+    ids=["not-an-object", "no-ld-store", "r-scale", "r2"],
+)
+def test_an_mt_store_record_that_cannot_be_fails_structure(
+    clumped: dict[str, Path], tmp_path: Path, record: object, why: str
+) -> None:
+    store = copied(clumped["completed"], tmp_path)
+    if isinstance(record, dict):
+        ((ancestry, edit),) = record.items()
+        entry = _y_entry(store)
+        if edit == "r_scale":
+            entry = _y_entry(store, r_scale=int(entry["r_scale"]) * 2)
+        elif edit == "r2":
+            entry = _y_entry(store, r2=0.5)
+        record = {ancestry: entry}
+    _set_haploid_stores(store, "ld_stores_mt", record)
+    result = validate_store(store, rules=CLUMP_RULES)
+    assert set(result.failed()) == {"clumps.structure"}
+    messages = " ".join(f.message for f in result.of("clumps.structure"))
+    assert "ld_stores_mt" in messages and why in messages
+
+
+def test_a_recorded_mt_store_not_given_to_validate_is_not_re_clumped_and_said_so(
+    clumped: dict[str, Path], tmp_path: Path
+) -> None:
+    store = copied(clumped["completed"], tmp_path)
+    _set_haploid_stores(store, "ld_stores_mt", {"EUR": _y_entry(store)})
+    result = validate_store(store, rules=CLUMP_RULES, ld_stores=EUR)
+    messages = " ".join(f.message for f in result.of("clumps.reclump"))
+    assert "no --ld-store-mt EUR was given" in messages
 
 
 # ── clumps.markers ───────────────────────────────────────────────────────────
@@ -304,6 +377,21 @@ def test_a_member_on_y_is_held_to_its_y_store_s_r2() -> None:
     assert member_r2(chromosome, {"r2": 0.03}, None).tolist() == [0.03] * 4
 
 
+def test_a_member_on_mt_is_held_to_its_mt_store_s_r2() -> None:
+    chromosome = np.array(["22", "Y", "MT", "X"], dtype=object)
+    assert member_r2(chromosome, {"r2": 0.03}, {"r2": 0.2}, {"r2": 0.1}).tolist() == \
+        [0.03, 0.2, 0.1, 0.03]
+    assert member_r2(chromosome, {"r2": 0.03}, None, {"r2": 0.1}).tolist() == \
+        [0.03, 0.03, 0.1, 0.03]
+
+
+def test_a_clumped_mt_row_without_an_mt_store_is_a_problem_and_an_absent_one_is_not() -> None:
+    with_mt = np.array(["22", "MT"], dtype=object)
+    assert "MT row clumped" in str(unstored(with_mt, {"Y": None, "MT": None}))
+    assert unstored(with_mt, {"Y": None, "MT": {"r2": 0.2}}) is None
+    assert unstored(np.array(["22", "X"], dtype=object), {"Y": None, "MT": None}) is None
+
+
 def test_a_clumped_y_row_without_a_y_store_is_a_problem_and_an_absent_one_is_not() -> None:
     with_y = np.array(["22", "Y"], dtype=object)
     assert unstored_y(with_y, None) is not None and "Y row clumped" in unstored_y(with_y, None)
@@ -315,14 +403,28 @@ def test_a_clumped_y_row_without_a_y_store_is_a_problem_and_an_absent_one_is_not
 Y_ROW = Row("Y", 7_000_000, "A", "G", 99.0)
 
 
+#: An MT variant, at a z that clears 5e-8 and is the slice's strongest.
+MT_ROW = Row("MT", 7_000, "A", "G", 99.0)
+
+
 @pytest.fixture(scope="module")
 def y_clumped(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A Dense Store of one EUR Analysis, the Test Panel's rows and `Y_ROW`, clumped against
     the Test Panel's LD Store with no Y Store: its Y row is absent. Never written to."""
-    store = tmp_path_factory.mktemp("y-clumped") / "y.opengwasdb"
-    records = [Record("a", row) for row in [*panel_rows(), Y_ROW]]
-    build_dense_from_records(records, store, batch=_batch, store_id="clumps-y",
-                             release_id="clumps-y-obs", reference_assembly="GRCh38")
+    return _clumped_with(tmp_path_factory, Y_ROW, "y")
+
+
+@pytest.fixture(scope="module")
+def mt_clumped(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """`y_clumped`, with `MT_ROW` in place of `Y_ROW`, clumped with no MT Store."""
+    return _clumped_with(tmp_path_factory, MT_ROW, "mt")
+
+
+def _clumped_with(factory: pytest.TempPathFactory, extra: Row, name: str) -> Path:
+    store = factory.mktemp(f"{name}-clumped") / f"{name}.opengwasdb"
+    records = [Record("a", row) for row in [*panel_rows(), extra]]
+    build_dense_from_records(records, store, batch=_batch, store_id=f"clumps-{name}",
+                             release_id=f"clumps-{name}-obs", reference_assembly="GRCh38")
     set_ancestry(store, {"a": "EUR"})
     clump_store(store, {"EUR": LD_STORE})
     return store
@@ -330,15 +432,21 @@ def y_clumped(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 def _y_offset(store: Path) -> int:
     """`Y_ROW`'s offset in the 5e-8 tier, asserted to be its only Y row, and absent."""
+    return _offset_of(store, Y_ROW)
+
+
+def _offset_of(store: Path, row: Row) -> int:
+    """`row`'s offset in the 5e-8 tier, asserted to be its chromosome's only row, and absent."""
     from opengwasdb.store import open_store
 
     tier = zarr.open_group(str(store / "data.zarr/top_hits/p_5e_08"), mode="r")
     axis = open_store(store).variant_axis(aliases=False)
     found = axis.identity_by_indices(np.asarray(tier["variant_index"][:], dtype=np.int64))
     axis.close()
-    (offset,) = np.flatnonzero(found["chromosome"] == "Y")
-    assert int(found["position"][offset]) == Y_ROW.pos
-    assert int(_arrays(store)["lead"][offset]) == ABSENT, "with no Y Store a Y row is absent"
+    (offset,) = np.flatnonzero(found["chromosome"] == row.chrom)
+    assert int(found["position"][offset]) == row.pos
+    assert int(_arrays(store)["lead"][offset]) == ABSENT, \
+        f"with no {row.chrom} Store a {row.chrom} row is absent"
     return int(offset)
 
 
@@ -379,6 +487,28 @@ def test_a_y_row_clumped_where_its_ancestry_records_no_y_store_fails_greedy(
     assert set(result.failed()) == {"clumps.greedy"}
     messages = " ".join(f.message for f in result.of("clumps.greedy"))
     assert "a Y row clumped where its ancestry records no Y Store" in messages
+
+
+@pytest.mark.parametrize("mt_stores", [None, {}], ids=["published-shape", "engine-written"])
+def test_an_mt_row_clumped_where_its_ancestry_records_no_mt_store_fails_greedy(
+    mt_clumped: Path, tmp_path: Path, mt_stores: dict[str, Any] | None
+) -> None:
+    """The MT row made a lead of its own: only the MT Store check can see that no MT Store
+    could have clumped it. `ld_stores_mt` absent (a published Store) or empty."""
+    store = copied(mt_clumped, tmp_path)
+    _set_haploid_stores(store, "ld_stores_mt", mt_stores)
+    assert _failed(store) == set(), "the clumped fixture is valid before the MT row is clumped"
+    offset = _offset_of(store, MT_ROW)
+    arrays = _arrays(store)
+    scale = int(zarr.open_group(str(store / CLUMPS), mode="r").attrs["clumps"]["ld_stores"]
+                ["EUR"]["r_scale"])
+    arrays["lead"][offset] = offset
+    arrays["r"][offset] = scale
+    _count_as_a_locus(store)
+    result = validate_store(store, rules=CLUMP_RULES)
+    assert set(result.failed()) == {"clumps.greedy"}
+    messages = " ".join(f.message for f in result.of("clumps.greedy"))
+    assert "an MT row clumped where its ancestry records no MT Store" in messages
 
 
 # ── clumps.ancestry ──────────────────────────────────────────────────────────

@@ -286,12 +286,16 @@ _Avoid_: LD panel, LD Reference Panel — the engine's **LD Reference Panel** is
 An **LD Store** or a **Genotype Store** of chromosome Y alone, built from one ancestry's males, since only males carry Y and a store has one sample axis and one n (ADR 0109, decisions 5 and 14; HGDP+1kGP's ship as Genotype Stores). Clumping gives an Analysis's Y rows to its ancestry's Y Store and every other row to its ancestry's LD Store (`opengwasdb clump --ld-store-y`; store-format §18.1).
 _Avoid_: male LD Store, chrY panel.
 
+**MT Store**:
+An **LD Store** or a **Genotype Store** of chromosome MT alone, built from MT's own keep (one ancestry's unrelated keep less the samples with no chrM call), of either sex, since a store has one sample axis (ADR 0109, decision 5). Clumping gives an Analysis's MT rows to its ancestry's MT Store as it gives Y rows to a **Y Store** (`opengwasdb clump --ld-store-mt`; store-format §18.1); without one they are absent.
+_Avoid_: chrM panel, mitochondrial LD Store.
+
 **Ploidy Zone**:
 How many copies of a position each sample carries, from the position alone: diploid (the autosomes and X's PARs, two in everyone), X-hemizygous (X outside its PARs: two in a female, one in a male), Y (Y outside its PARs: one, in males only) and MT (one in everyone). `opengwasdb.variants.ploidy` is the one owner of the zones and their GRCh38 bounds; the builder counts alleles over each zone's copies, so a male's X ALT counts once, and a completion block that crosses a zone boundary is refused (ADR 0109, decision 2).
 _Avoid_: ploidy region, sex chromosome mode.
 
 **Ploidy Record**:
-An LD Store's or Genotype Store's `variant_filters.ploidy`: the non-autosomes it holds, its males and females (null when any kept sample's sex is unknown), the male X coding (`"0/2"`), the X PARs, the haploid MAC floor and, for a converted Y or MT fileset, its **Conversion Record**'s counts (`conversions`). An autosomal store has none. Its keys are the `Ploidy` TypedDict (`opengwasdb.ld.format`); `provenance.ploidy` holds it to the chromosomes the store holds, and a **Y Store** is judged by it (ld-store §7, ADR 0109, decision 8).
+An LD Store's or Genotype Store's `variant_filters.ploidy`: the non-autosomes it holds, its males and females (null when any kept sample's sex is unknown), the male X coding (`"0/2"`), the X PARs, the haploid MAC floor and, for a converted Y or MT fileset, its **Conversion Record**'s counts (`conversions`). An autosomal store has none. Its keys are the `Ploidy` TypedDict (`opengwasdb.ld.format`); `provenance.ploidy` holds it to the chromosomes the store holds, and a **Y Store** or **MT Store** is judged by it (ld-store §7, ADR 0109, decision 8).
 _Avoid_: sex record, ploidy metadata.
 
 **Conversion Record**:

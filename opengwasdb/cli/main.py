@@ -586,6 +586,15 @@ _LD_STORE_Y_HELP = (
     "must also have an --ld-store (ADR 0109). Without one, their Y rows are marked absent."
 )
 _LD_STORE_Y_OPTION = typer.Option(None, "--ld-store-y", help=_LD_STORE_Y_HELP)
+# An ancestry's MT Store, the LD or Genotype Store of MT alone built from MT's own keep (the
+# unrelated keep less the samples with no chrM call), routed as the Y Store is.
+_LD_STORE_MT_HELP = (
+    "ANCESTRY=PATH: the MT Store (an LD Store or Genotype Store of chromosome MT alone, of either "
+    "sex) the MT rows of the Analyses whose assigned_ancestry is ANCESTRY are clumped against; "
+    "ANCESTRY must also have an --ld-store (ADR 0109). Without one, their MT rows are marked "
+    "absent."
+)
+_LD_STORE_MT_OPTION = typer.Option(None, "--ld-store-mt", help=_LD_STORE_MT_HELP)
 _VALIDATE_SEED_OPTION = typer.Option(
     0,
     "--fidelity-seed",
@@ -619,14 +628,16 @@ def clump_command(
     store_path: Path,
     ld_store: list[str] = _CLUMP_LD_STORE_OPTION,
     ld_store_y: list[str] | None = _LD_STORE_Y_OPTION,
+    ld_store_mt: list[str] | None = _LD_STORE_MT_OPTION,
 ) -> None:
     """Clump a 0.3.0 Store Release's 5e-8 tier in place: the Clumps, n_loci_5e8 and
     n_unclumped_5e8 (spec §18.1, ADR 0106). Prints what it did as JSON."""
     from opengwasdb.clumps import ClumpRefusal, clump_store
 
     y_stores = _ld_store_mapping(ld_store_y, "--ld-store-y")
+    mt_stores = _ld_store_mapping(ld_store_mt, "--ld-store-mt")
     try:
-        run = clump_store(store_path, _ld_store_mapping(ld_store), y_stores)
+        run = clump_store(store_path, _ld_store_mapping(ld_store), y_stores, mt_stores)
     except ClumpRefusal as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
@@ -641,6 +652,7 @@ def validate_command(
     ld_store: list[str] | None = _VALIDATE_LD_STORE_OPTION,
     fidelity_seed: int = _VALIDATE_SEED_OPTION,
     ld_store_y: list[str] | None = _LD_STORE_Y_OPTION,
+    ld_store_mt: list[str] | None = _LD_STORE_MT_OPTION,
 ) -> None:
     """Validate a local Store Release."""
 
@@ -648,6 +660,7 @@ def validate_command(
     result = validate_store(
         store_path, n_workers=n_workers, ld_stores=_given_mapping(ld_store, "--ld-store"),
         fidelity_seed=fidelity_seed, ld_stores_y=_given_mapping(ld_store_y, "--ld-store-y"),
+        ld_stores_mt=_given_mapping(ld_store_mt, "--ld-store-mt"),
     )
     if output_format is ReportFormat.json:
         # `findings` names the rule behind each record, and the skips beside the
