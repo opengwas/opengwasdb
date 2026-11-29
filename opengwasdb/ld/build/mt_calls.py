@@ -15,9 +15,11 @@ here from `scripts/ld/convert_y_mt.py` (#519), so that its writer and its reader
 from __future__ import annotations
 
 import gzip
+import io
 import json
 from collections import Counter
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, Final
 
@@ -138,11 +140,25 @@ class _Tally:
         return [s for s, a in zip(self.samples, self.called_any, strict=True) if not a]
 
 
+@contextmanager
+def _deterministic_gzip(out: Path) -> Iterator[IO[str]]:
+    """A text gzip at `out` whose header holds mtime 0 and no file name, so the same calls are
+    the same bytes: their SHA-256 is MT's conversion's source checksum, and a header with the
+    write's time would make every run's calls new (`haploid._stamp`)."""
+    with (
+        out.open("wb") as raw,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as packed,
+        io.TextIOWrapper(packed, encoding="utf-8", newline="") as text,
+    ):
+        yield text
+
+
 def write_mt_calls(dense: Path, out: Path) -> dict[str, object]:
-    """`dense`'s entries called by `mt_call`, as a haploid VCF at `out` (GT only), and the counts
-    of each class, written to `<out>.counts.json` and returned."""
+    """`dense`'s entries called by `mt_call`, as a haploid VCF at `out` (GT only, the same bytes
+    for the same `dense`), and the counts of each class, written to `<out>.counts.json` and
+    returned."""
     tally = _Tally()
-    with gzip.open(out, "wt") as vcf:
+    with _deterministic_gzip(out) as vcf:
         for fields in _records(dense):
             if fields[0] == "#CHROM":
                 tally.header(fields, vcf)

@@ -40,6 +40,8 @@
         MAC ≥ 10. EUR: 514 samples, 94 variants.
     - `opengwasdb ld mt-calls --dense --out` makes MT's haploid hard calls from the sparse
       MatrixTable's reads; a record whose FORMAT lacks `GT`, `AD` or `DP` is refused, naming it.
+      The same input gives the same bytes (the gzip header holds mtime 0 and no file name), so
+      a later `ld convert MT` reuses its fileset.
   - **Provenance and validation.**
     - A store holding X, Y or MT records `variant_filters.autosomes_only` false and a
       `variant_filters.ploidy` object.
