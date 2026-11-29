@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -509,3 +510,43 @@ def test_a_fold_after_an_earlier_fold_on_its_scan_is_judged_only_once_that_one_p
         assert judged == ["a"]
         assert result.skipped["b"] == ("a",)
         assert result.errors == (["a: total 3"] if says == "fail" else [])
+
+
+class _FormatTarget:
+    """Just what a format-gated fold reads of a target: its format, the deviations its
+    conversion records, and its label."""
+
+    def __init__(self, format_version: str, deviations: dict[str, str]) -> None:
+        self.store = SimpleNamespace(manifest=SimpleNamespace(format_version=format_version))
+        self._deviations = deviations
+        self.label = "release"
+
+    def converted_deviations(self) -> dict[str, str]:
+        return self._deviations
+
+
+@pytest.mark.parametrize(
+    ("rule_name", "lowered"),
+    [("associations.z_plausible", True), ("variant_table.assembly_gap", False)],
+)
+def test_a_format_gated_fold_lowers_on_a_recorded_deviation_only_where_it_says(
+    rule_name: str, lowered: bool
+) -> None:
+    """One `FoldByFormat` owns both rules' severity: an error on a release the current
+    builders write, a warning on an earlier one. A deviation the conversion recorded
+    lowers #510's finding and never #410's."""
+    from opengwasdb.validation.rules import variants, z_plausibility
+    from opengwasdb.validation.rules.release import FoldByFormat
+
+    rule = next(r for r in (*z_plausibility.RULES, *variants.RULES) if r.name == rule_name)
+    assert isinstance(rule, FoldByFormat)
+    rule = replace(rule, judge=lambda _target, _total: ["found"])
+
+    def severity(format_version: str, deviations: dict[str, str]) -> Severity:
+        (finding,) = rule.judged(_FormatTarget(format_version, deviations), rule.zero)
+        return finding.severity
+
+    assert severity("0.3.0", {}) is Severity.ERROR
+    assert severity("0.2.1", {}) is Severity.WARNING
+    recorded = severity("0.3.0", {rule_name: "converted"})
+    assert recorded is (Severity.WARNING if lowered else Severity.ERROR)

@@ -16,6 +16,12 @@ directory is the run's), and `completion_quality.pearson_r` is read as
 moves in its last bits with the host's BLAS kernels (`OPENBLAS_CORETYPE`)
 while every stored array stays the same.
 
+A completion's LD panel is named by its digest (#327), and a test that builds its
+panel by eigen-decomposition writes bytes that move with those same kernels. So
+the digest is checked, not pinned: `_panel_checked` requires the recorded
+`ld_panel_digest` to be `panel_digest` of the panel at the recorded path, and a
+digest-derived `ld_panel_id` to be its prefix, then pins both as `PANEL_DIGEST`.
+
 `matches_pin` compares a digest with `tests/golden/completion_stores.json`.
 That file was written by the code at `1ab2b09` (issue #424), before
 completion's Phase 3 streamed: running the identity tests with
@@ -98,10 +104,36 @@ def _source_names(value: Any) -> Any:
     return value
 
 
+#: What a pin holds in place of a checked panel digest (`_panel_checked`).
+PANEL_DIGEST = "<panel_digest of ld_panel_path>"
+
+
+def _panel_checked(value: Any) -> Any:
+    """A manifest with each completion record's panel digest checked against the panel
+    it names (`panel_digest` of `ld_panel_path`), then replaced by `PANEL_DIGEST`; a
+    digest-derived `ld_panel_id` must be its first 16 digits and is replaced too."""
+    from opengwasdb.completion.ld_panel import panel_digest
+
+    if isinstance(value, list):
+        return [_panel_checked(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    out = {k: _panel_checked(v) for k, v in value.items()}
+    if "ld_panel_digest" in out:
+        ancestry = Path(out["ld_panel_ancestry_dir"]).name
+        digest = panel_digest(out["ld_panel_path"], ancestry)
+        assert out["ld_panel_digest"] == digest, ("ld_panel_digest", out["ld_panel_path"])
+        out["ld_panel_digest"] = PANEL_DIGEST
+        if out.get("ld_panel_id_source") == "digest":
+            assert out["ld_panel_id"] == f"sha256:{digest[:16]}", ("ld_panel_id", digest)
+            out["ld_panel_id"] = f"sha256:{PANEL_DIGEST}"
+    return out
+
+
 def _file(path: Path) -> Any:
     content = comparable(path, dump_sqlite=True)
     if path.name == "manifest.json":
-        return _source_names(content)
+        return _source_names(_panel_checked(content))
     if path.suffix == ".sqlite":
         return _sha256("\n".join(map(_pearson_at_float32, content)).encode())
     return _sha256(content)

@@ -182,14 +182,13 @@ def place_held_sources(
 
 
 def _sites(batch: ReaderBatch) -> list[SourceKey]:
-    """The source key of each row of ``batch``: its coordinate and alleles as the
-    source spells them."""
-    keys: list[SourceKey] = []
-    for alid, ref, alt in zip(batch.alid.tolist(), batch.ref.tolist(), batch.alt.tolist(),
-                              strict=True):
-        chromosome, position, _a1, _a2 = alid.split(":")
-        keys.append((chromosome, int(position), ref, alt))
-    return keys
+    """The source key of each row of ``batch``: its site as the batch's one parser reads
+    it (`ReaderBatch.sites`, #410) and its alleles as the source spells them."""
+    chromosomes, positions = batch.sites()
+    return list(
+        zip(chromosomes.tolist(), positions.tolist(), batch.ref.tolist(), batch.alt.tolist(),
+            strict=True)
+    )
 
 
 def _both_builds_declare(

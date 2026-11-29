@@ -154,7 +154,25 @@ from opengwasdb.layouts.hybrid.key_table import (
     lookup_matched,
     resolve_keys,
 )
-from opengwasdb.layouts.hybrid.overflow_spills import assemble_overflow_csr
+from opengwasdb.layouts.hybrid.overflow_spills import (
+    OVERFLOW_SUFFIX,
+    Overflow,
+    OverflowSpills,
+    assemble_overflow_csr,
+    finish_overflow_spill,
+    load_overflow_spill,
+    mark_column,
+    overflow_spill_name,
+    replace_overflow_spill,
+)
+from opengwasdb.layouts.hybrid.unassociated import (
+    UNASSOCIATED,
+    UnassociatedDrop,
+    find_unassociated,
+    read_drop,
+    record_drop,
+    remap_overflow_spills,
+)
 from opengwasdb.layouts.hybrid.unknown_keys import (
     UnknownKeyEncodingError,
     check_hash,
@@ -231,7 +249,6 @@ log = logging.getLogger(__name__)
 # side-file half of the hashed keys (row positions plus their raw strings).
 _OffReferenceSpill = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[str]]
 # One column's Overflow rows: Variant Index, z, se and eaf.
-_Overflow = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
 
 __all__ = [
     "build_hybrid_from_vcf_manifest",
@@ -253,6 +270,10 @@ class HybridBuildResult:
     #: Routing keys the sources named differently, and the policy that met them
     #: (issue #306); a count of `None` means no source names were compared.
     rsid_conflicts: RsidConflicts
+    #: Off-panel variants the build's routing found that no Analysis holds an
+    #: association of, dropped from the axis (#257). A two-pass build finds every one
+    #: in Pass 1's union; a single-pass build only those its fold or reference routed.
+    n_off_panel_without_association: int
 
 
 # ── Reference panel input ────────────────────────────────────────────────────
@@ -312,7 +333,7 @@ def _resolve_column_hybrid(
     folds: bool,
     lifted_away: LiftedAway = NO_LIFTED_AWAY,
     lift_collided: frozenset[str] = frozenset(),
-) -> tuple[_Component, _Overflow, _OffReferenceSpill]:
+) -> tuple[_Component, Overflow, _OffReferenceSpill]:
     """Stream one study once, routing each association to the dense fill
     (on-panel), the ragged overflow (off-panel), or -- when the route table does
     not hold its source coordinate at all -- an off-reference bucket keyed by
@@ -363,7 +384,7 @@ def _spill_hybrid_column(
     spill_dir: Path,
     col_idx: int,
     dense: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
-    overflow: _Overflow,
+    overflow: Overflow,
     off_reference: _OffReferenceSpill,
 ) -> None:
     """Spill one resolved study column: dense rows to ``{col}.npz`` (the layout the
@@ -382,7 +403,7 @@ def _spill_hybrid_column(
     o_idx, o_z, o_se, o_eaf = overflow
     for suffix, arrs in (
         ("", {"rows": d_rows, "z": d_z, "se": d_se, "eaf": d_eaf}),
-        (".ovf", {"variant_index": o_idx, "z": o_z, "se": o_se, "eaf": o_eaf}),
+        (OVERFLOW_SUFFIX, {"variant_index": o_idx, "z": o_z, "se": o_se, "eaf": o_eaf}),
     ):
         final = spill_dir / f"{col_idx}{suffix}.npz"
         tmp = spill_dir / f"{col_idx}{suffix}.tmp.npz"
@@ -394,7 +415,7 @@ def _spill_hybrid_column(
 def _refuse_unpaired_spills(
     col_idx: int,
     dense: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
-    overflow: _Overflow,
+    overflow: Overflow,
     off_reference: _OffReferenceSpill,
 ) -> None:
     """Refuse a column whose spills hold arrays of different lengths (issue #392).
@@ -500,9 +521,9 @@ def _stored_parts(
     trait_id: str,
     phenotype_sd: PhenotypeSd,
     dense: _Component,
-    overflow: _Overflow,
+    overflow: Overflow,
     off_reference: _OffReferenceSpill,
-) -> tuple[tuple[_Component, _Overflow, _OffReferenceSpill], tuple[int, int]]:
+) -> tuple[tuple[_Component, Overflow, _OffReferenceSpill], tuple[int, int]]:
     """Each part of one column as `storable` returns it: the rows it stores,
     with their values. A spill holds rows, so a row not stored is left out, and
     its frequency with it.
@@ -598,6 +619,9 @@ class _VariantPartition:
     n_panel: int
     n_off_panel: int
     n_shared: int
+    #: The off-panel variants dropped for holding no association (#257): none
+    #: until the drop that follows the fold has run.
+    n_without_association: int = 0
 
 
 @dataclass(frozen=True)
@@ -822,8 +846,9 @@ def _partition_variants(
     """Partition the observed hg38 ALIDs (every routed source coordinate's
     lifted or passthrough position) into the on-panel set the Dense Component
     stores and the off-panel set the Ragged Overflow stores (ADR 0026).
-    Nothing observed is dropped, so an off-panel variant is always on the
-    shared root axis."""
+    Every observed variant is on the shared root axis here; one off the panel
+    that holds no association once Pass 2 and the fold have run is dropped
+    then (`_drop_unassociated`, #257)."""
     off_panel_set = observed_alids - panel_alids
     off_panel_alids = sorted_alids(off_panel_set)
     panel_sorted = sorted_alids(panel_alids)
@@ -1452,13 +1477,13 @@ class _FoldedOverflow:
     rows are named by the shared Variant Index each reached.
     """
 
-    final: _Overflow | None
+    final: Overflow | None
     conflicting: list[int]
     collapsed: int
 
 
 def _combine_overflow(
-    ex: _Overflow | None, off: _Overflow | None, needs_remap: bool
+    ex: Overflow | None, off: Overflow | None, needs_remap: bool
 ) -> _FoldedOverflow:
     """Combine existing Overflow and off-reference entries, each shared index's
     rows resolved by Admission's duplicate rule (`collapse_duplicates`, D5).
@@ -1481,30 +1506,16 @@ def _combine_overflow(
     )
 
 
-def _load_existing_overflow(
-    spill_dir: Path, col: int, old_to_new: np.ndarray | None
-) -> _Overflow | None:
-    """Load and re-index existing overflow spill if present."""
-    ovf_path = spill_dir / f"{col}.ovf.npz"
-    if not ovf_path.exists():
-        return None
-    with np.load(ovf_path) as data:
-        raw_vi = data["variant_index"].astype(np.int64)
-        z, se, eaf = data["z"], data["se"], data["eaf"]
-    vi = old_to_new[raw_vi] if old_to_new is not None else raw_vi
-    return vi, z, se, eaf
-
-
-def _load_fold_existing(ctx: _FoldContext, spill_dir: Path, col: int) -> _Overflow | None:
+def _load_fold_existing(ctx: _FoldContext, spill_dir: Path, col: int) -> Overflow | None:
     """Load existing overflow unless an empty fold leaves it unchanged."""
     if ctx.old_to_new is None and not len(ctx.table_keys):
         return None
-    return _load_existing_overflow(spill_dir, col, ctx.old_to_new)
+    return load_overflow_spill(spill_dir, col, ctx.old_to_new)
 
 
 def _load_off_reference(
     ctx: _FoldContext, spill_dir: Path, col: int
-) -> tuple[_Overflow | None, list[str]]:
+) -> tuple[Overflow | None, list[str]]:
     """Load, verify, and resolve off-reference associations with searchsorted.
 
     Returns the resolved rows, ``None`` when there are none, and the raw keys
@@ -1559,21 +1570,20 @@ def _record_fold(
 
 
 def _fold_column(col: int) -> int:
-    """Fold one column's ``.unk.npz`` into its ``.ovf.npz`` with shared indices.
+    """Fold one column's ``.unk.npz`` into its Overflow spill with shared indices.
 
     Remaps existing overflow entries if an axis shift occurred (old_to_new),
     verifies hashed keys against canonical raw keys (failing loudly on hash collision),
     looks up off-reference keys in the key table using sorted searchsorted, drops
     unresolved keys, and resolves the rows that share a Variant Index by D5
     (`_combine_overflow`). Records what it dropped in the Admission record's
-    `fold` stage, then writes the overflow spill once atomically (temp file then
-    rename), and unlinks the off-reference spill only after the overflow spill
-    is safely written.
+    `fold` stage, then rewrites the Overflow spill by the one convention every
+    rewrite follows (`replace_overflow_spill`: staged, marked, moved), and unlinks
+    the off-reference spill only after the move.
     """
     assert _fold_context is not None
     ctx = _fold_context
     spill_dir = ctx.spill_dir
-    ovf_path = spill_dir / f"{col}.ovf.npz"
     unk_path = spill_dir / f"{col}.unk.npz"
 
     # With no remap (the all-keys-drop path), the existing overflow spill is
@@ -1586,33 +1596,34 @@ def _fold_column(col: int) -> int:
 
     folded = _combine_overflow(ex, off, ctx.old_to_new is not None)
     _record_fold(ctx, col, folded, unresolved)
-    final = folded.final
-    if final is not None:
-        tmp_ovf = spill_dir / f"{col}.ovf.tmp.npz"
-        try:
-            np.savez(tmp_ovf, variant_index=final[0], z=final[1], se=final[2], eaf=final[3])
-            tmp_ovf.replace(ovf_path)
-        except BaseException:
-            tmp_ovf.unlink(missing_ok=True)
-            raise
-
-    if unk_path.exists():
-        unk_path.unlink()
-        _unknown_side_path(spill_dir, col).unlink(missing_ok=True)
-
-    _mark_folded(ctx, col)
+    if folded.final is not None:
+        replace_overflow_spill(spill_dir, col, folded.final, ctx.marker_dir)
+    else:
+        _mark_folded(ctx, col)
+    _unlink_off_reference(spill_dir, col)
     return col
 
 
-def _mark_folded(ctx: _FoldContext, col: int) -> None:
-    """Record that one column's fold is complete, after its write is durable.
+def _unlink_off_reference(spill_dir: Path, col: int) -> None:
+    """Remove a folded column's off-reference spill and its side file."""
+    (spill_dir / f"{col}.unk.npz").unlink(missing_ok=True)
+    _unknown_side_path(spill_dir, col).unlink(missing_ok=True)
 
-    Written last, and only when a checkpoint asked for it: the mark is what a
-    resumed fold skips the column on, so a mark before the atomic overflow
-    write has landed would drop the column's off-reference associations.
+
+def _finish_folded(spill_dir: Path, col: int) -> None:
+    """Finish a column a previous run marked folded: move its staged spill, if the
+    move was interrupted, and remove what it folded."""
+    finish_overflow_spill(spill_dir, col)
+    _unlink_off_reference(spill_dir, col)
+
+
+def _mark_folded(ctx: _FoldContext, col: int) -> None:
+    """Record that one column's fold is complete, when it wrote no spill.
+
+    A column that rewrote its spill is marked by `replace_overflow_spill`, between
+    the write and the move; one that wrote none is marked once it is done.
     """
-    if ctx.marker_dir is not None:
-        (ctx.marker_dir / f"{col}.done").touch()
+    mark_column(ctx.marker_dir, col)
 
 
 def _verify_hashed_rows(
@@ -1689,12 +1700,19 @@ def _fold_unknown_spills(
         marker_dir=marker_dir,
         unplaced=unplaced,
     )
-    pending = [col for col in range(n_analyses) if col not in already_folded]
+    pending = _resume_fold(spill_dir, n_analyses, already_folded)
     try:
         for _ in ordered_map(_fold_column, pending, n_workers):
             pass
     finally:
         _fold_context = None
+
+
+def _resume_fold(spill_dir: Path, n_analyses: int, already_folded: frozenset[int]) -> list[int]:
+    """Finish the columns a previous run marked folded, and return those left to fold."""
+    for col in sorted(already_folded):
+        _finish_folded(spill_dir, col)
+    return [col for col in range(n_analyses) if col not in already_folded]
 
 
 def _build_shared_key_table(
@@ -1834,9 +1852,9 @@ def _merge_off_reference_rsids(
 
     A named off-reference row with no usable association anywhere is never
     folded, so its name is dropped with its variant: the single-pass axis is
-    composed from the associations the build stores, while the two-pass axis
-    keeps every source variant. The names are identical for every variant both
-    axes carry (spec §4).
+    composed from the associations the build stores, and the two-pass axis drops
+    such a variant after Pass 2 (#257), so the two axes and their names agree
+    (spec §4).
 
     A fold runs only under a Variant Reference, whose names are always harvested
     (#258), so they are pending here; `RoutedNames.finish` refuses final ones
@@ -1871,10 +1889,8 @@ def _fold_under(
 ) -> _PreparedBuild:
     """Fold this run's columns under `fold`, then carry the axis it produced.
 
-    The recorded axis is written back to the release as the fold's own output:
-    the EAF survey and the query facade both read that sidecar, and a resumed
-    run must leave the map its indices were built against rather than the
-    pre-fold one `_prepare_build` may have re-written.
+    The Dense row map this axis gives is saved to the release once, by the drop
+    that follows (`_without_unassociated`), which leaves the final axis.
     """
     record = _admission_record(prepared, options, resume=True)
     # Found while resolving this run's off-reference keys; a recorded axis has none
@@ -1903,7 +1919,6 @@ def _fold_under(
     )
     # The fold's drops are each Analysis's too, so the summary is written again.
     record.finish()
-    np.save(dense_to_shared_path(prepared.staged.path), fold.dense_to_shared)
     return _update_partition(
         prepared, fold.off_panel, fold.shared_sorted, fold.dense_to_shared, fold.hg38_to_source
     )
@@ -2109,6 +2124,76 @@ def _update_partition(
     )
 
 
+def _drop_unassociated(
+    prepared: _PreparedBuild, options: _BuildOptions, state: CheckpointState | None = None
+) -> _PreparedBuild:
+    """Drop the off-panel variants no Analysis holds an association of (#257).
+
+    Runs once the fold has left every Overflow spill on the build's final axis. A
+    checkpointed build records the drop before any spill is remapped, and a resume
+    takes the recorded one: the spills it would scan may be remapped already.
+    """
+    drop = None if state is None else read_drop(state.path)
+    if drop is None:
+        drop = find_unassociated(
+            _overflow_spills(prepared),
+            prepared.partition.n_shared,
+            prepared.dense_to_shared,
+            options.n_workers,
+        )
+        if state is not None:
+            record_drop(state.path, drop)
+    shared = prepared.partition.shared_sorted
+    dropped = [shared[i] for i in drop.dropped.tolist()]
+    if dropped:
+        log.info(
+            "%d off-panel variant(s) hold no association and leave the axis (e.g. %s)",
+            len(dropped),
+            dropped[0],
+        )
+        remap_overflow_spills(
+            _overflow_spills(prepared), drop, options.n_workers,
+            None if state is None else state.path,
+        )
+    _admission_record(prepared, options, resume=True).write_unassociated_variants(dropped)
+    prepared = _without_unassociated(prepared, drop, prepared.names.without(dropped))
+    if state is not None:
+        # Read back only once the fold is marked, by `_recorded_prepared`.
+        write_str_map(state.path / PROVENANCE_RSID, prepared.names.rsid_by_alid)
+        write_json(state.path / RSID_CONFLICTS, prepared.names.conflicts.as_dict())
+    return prepared
+
+
+def _without_unassociated(
+    prepared: _PreparedBuild, drop: UnassociatedDrop, names: RoutedNames
+) -> _PreparedBuild:
+    """``prepared`` on the axis without the variants ``drop`` dropped, carrying
+    ``names``, which name none of them. The Dense row map is saved to the release
+    here, once, for the axis every later phase reads."""
+    partition = prepared.partition
+    shared_sorted = drop.kept(partition.shared_sorted)
+    gone = set(partition.shared_sorted) - set(shared_sorted)
+    dense_to_shared = drop.remap(prepared.dense_to_shared, "the Dense row map").astype(np.int32)
+    np.save(dense_to_shared_path(prepared.staged.path), dense_to_shared)
+    updated = _update_partition(
+        prepared,
+        [alid for alid in partition.off_panel_alids if alid not in gone],
+        shared_sorted,
+        dense_to_shared,
+        {alid: source for alid, source in prepared.hg38_to_source.items() if alid not in gone},
+    )
+    return replace(
+        updated,
+        partition=replace(updated.partition, n_without_association=len(gone)),
+        names=names,
+    )
+
+
+def _overflow_spills(prepared: _PreparedBuild) -> OverflowSpills:
+    """The build's Overflow spills: one per Analysis column, in its spill directory."""
+    return OverflowSpills(prepared.spill_dir, prepared.n_analyses)
+
+
 def _route_studies(
     prepared: _PreparedBuild,
     options: _BuildOptions,
@@ -2197,7 +2282,7 @@ def _verify_eaf_orientation(
             routed.id_by_col,
             prepared.partition.shared_sorted,
             shared_hashes,
-            suffix=".ovf",
+            suffix=OVERFLOW_SUFFIX,
             index_key="variant_index",
             n_workers=options.n_workers,
         )
@@ -2789,18 +2874,20 @@ def _fold_phase(
     post-fold axis: `_resume_prepared` rebuilt it from the checkpoint rather
     than re-deriving it, so there is nothing left to fold. When it is not, the
     fold runs -- under the recorded axis if the interrupted run got as far as
-    writing one, and under a freshly resolved one otherwise.
+    writing one, and under a freshly resolved one otherwise -- and then the
+    off-panel variants it leaves with no association are dropped (#257).
     """
     if state is None:
-        return _finalise_reference_partition(prepared, options)
+        return _drop_unassociated(_finalise_reference_partition(prepared, options), options)
     if state.has("fold"):
         return prepared
     prepared = _finalise_reference_partition(prepared, options, state)
+    prepared = _drop_unassociated(prepared, options, state)
     record_plates(
         state.path,
         [
             *(f"{col}.npz" for col in range(prepared.n_analyses)),
-            *(f"{col}.ovf.npz" for col in range(prepared.n_analyses)),
+            *(overflow_spill_name(col) for col in range(prepared.n_analyses)),
         ],
     )
     mark_phase(state.path, "fold")
@@ -2905,7 +2992,7 @@ def _dense_bands_phase(
             column_has_eaf=dense.column_has_eaf,
         )
         record_plates(
-            state.path, (f"{col}.ovf.npz" for col in range(prepared.n_analyses))
+            state.path, (overflow_spill_name(col) for col in range(prepared.n_analyses))
         )
         mark_phase(state.path, "dense_bands")
     return dense
@@ -2997,6 +3084,7 @@ def _finalise_store(
         n_off_panel=prepared.partition.n_off_panel,
         n_overflow=n_overflow,
         rsid_conflicts=prepared.names.conflicts,
+        n_off_panel_without_association=prepared.partition.n_without_association,
     )
 
 
@@ -3382,8 +3470,9 @@ def _recorded_prepared(
     The routing index is deliberately empty: Pass 2 and the fold are its only
     readers, and both are recorded complete when this runs -- a run that
     reaches either re-derives it in `_prepare_build` instead. The Dense row map
-    is re-saved from the record, so the release being resumed carries the map
-    the record's indices were built against rather than whatever it had left.
+    is saved from the record, once the recorded drop is applied
+    (`_without_unassociated`), so the release being resumed carries the map the
+    record's indices were built against rather than whatever it had left.
     """
     # The Dense Component's staging directory already exists -- it is the one
     # the interrupted run wrote its bands into -- so it is opened, not made.
@@ -3392,8 +3481,8 @@ def _recorded_prepared(
     off_panel = read_lines(state.path / AXIS_OFF_PANEL)
     shared_sorted = read_lines(state.path / AXIS_SHARED)
     dense_to_shared = load_npz(state.path / AXIS)["dense_to_shared"].astype(np.int32)
-    np.save(dense_to_shared_path(staged.path), dense_to_shared)
-    return _PreparedBuild(
+    drop = _recorded_drop(state)
+    prepared = _PreparedBuild(
         staged=staged,
         dense_dir=dense_dir,
         dense_staged=dense_staged,
@@ -3426,6 +3515,24 @@ def _recorded_prepared(
         n_analyses=len(manifest_rows),
         consistency=consistency,
     )
+    # The names were recorded without the dropped variants; the axis was recorded
+    # before the fold, with them.
+    return _without_unassociated(prepared, drop, prepared.names)
+
+
+def _recorded_drop(state: CheckpointState) -> UnassociatedDrop:
+    """The variants a fold recorded complete dropped for holding no association (#257).
+
+    Every fold since checkpoint format 9 records one, empty or not, so a missing one
+    is a torn record, never a drop of nothing."""
+    drop = read_drop(state.path)
+    if drop is None:
+        raise ValueError(
+            f"The checkpoint at {state.path} recorded its fold but not {UNASSOCIATED}, "
+            "the variants it dropped for holding no association (#257): the record is "
+            "torn. Start the build again with --checkpoint."
+        )
+    return drop
 
 
 def _recorded_rsid_conflicts(state: CheckpointState) -> RsidConflicts:
@@ -3474,7 +3581,7 @@ def _plate_names(state: CheckpointState, n_analyses: int) -> list[str]:
     """The plates the phases after the recorded one will read."""
     dense = [f"{col}.npz" for col in range(n_analyses)]
     if state.has("fold"):
-        overflow = [f"{col}.ovf.npz" for col in range(n_analyses)]
+        overflow = [overflow_spill_name(col) for col in range(n_analyses)]
         return overflow if state.has("dense_bands") else [*dense, *overflow]
     unknown: list[str] = []
     for col in _pending_columns(state, n_analyses):

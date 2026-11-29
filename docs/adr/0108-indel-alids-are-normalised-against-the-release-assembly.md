@@ -400,16 +400,17 @@ site, as follows.
 **A lift projects a variant's span, not its first base.** Until #479, `lifted_rows`
 placed every variant by its first base and, on a reverse-strand block, complemented
 the alleles without reversing them. #479 changed both. A multi-base substitution is
-placed by its span (`_place_span`, `ecbdd324`): both ends on one contig and strand, the
-right distance apart in the strand's direction, by `span_lift.span_target`, which the
+placed by its span (`_place_span`, `ecbdd324`): every base on one contig and strand, each
+the next along in the strand's direction, so within one chain block, by
+`span_lift.span_target`, which the
 LD import shares (`5490c968`). On a reverse-strand block its alleles are
 reverse-complemented by the one projection every lift calls,
 `project_lifted_alleles`. An indel is refused until its projection is built
 (`IndelLiftRefused`, slice 4a). That projection must:
 
-1. map both ends of the reference allele's span, and require one chain block and one
-   strand for both (`span_target` checks contig, strand and distance, not block
-   identity);
+1. map the reference allele's span, and require it to lie in one chain block and on
+   one strand (`span_target` maps every base of the span and requires each to land
+   next to the one before, which a block boundary always breaks);
 2. reverse-complement the alleles on a reverse-strand block;
 3. re-anchor on GRCh38, since reversal puts the anchor base on the right;
 4. check the projected REF against GRCh38, dropping a contradiction as

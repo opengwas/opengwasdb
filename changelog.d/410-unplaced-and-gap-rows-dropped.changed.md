@@ -15,7 +15,7 @@
   - **Gap and past-end rows.** Every builder drops a row of a GRCh38 source
     placed in an assembly gap (a run of two or more `N`), or past its contig's
     end, as `in_assembly_gap` or `past_contig_end`, and holds its variant on no
-    axis. The rule set's version is `admission/16`.
+    axis. The rule set's version is `admission/16`, with the changes in this release.
   - **Lifted rows are judged after the lift.** A row whose lift lands in a gap
     or past its contig's end is dropped and counted under the same two reasons,
     by every path that lifts (`place_union`, the Hybrid fold, extraction,
@@ -23,8 +23,8 @@
     2,372 bases, in 14 runs of 9 primary-contig blocks, into gaps. A lifted
     Ragged SSF or BESD Store's `provenance.lift` counts them as
     `n_outside_sequence`, beside `n_off_primary`. A Hybrid
-    checkpoint records each such key with its reason, so its format moves to 7
-    and a format-6 checkpoint is refused.
+    checkpoint records each such key with its reason; with the changes in this
+    release a checkpoint is format 9, and one of an earlier format is refused.
   - **New `validate` rule, `variant_table.assembly_gap`.** It fails a GRCh38
     release that holds such a variant: an error from format 0.2.2, a warning
     before it. It stays the backstop for a release built before, and for a

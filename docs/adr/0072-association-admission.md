@@ -14,6 +14,18 @@
 > an alt, random or unplaced contig is dropped and logged as `lift_off_primary`
 > (#376).
 >
+> **Clarified 7 Nov 2026 (issue #316): D5 has no reversed-indel case.** With
+> every indel's ALID spelt reference first, the rows of one (variant,
+> Analysis) are never an insertion and a deletion, so #316 removed the
+> exception and what fed it: routing's per-row `REFERENCE_*` codes, the
+> readers' `ref_first`, `ReferenceAllele.ALT`, and the reference arrays of a
+> Hybrid's Overflow and off-reference spills. The duplicate rule is now the
+> one sentence: rows that agree collapse to the first, and rows that disagree
+> are all dropped. `duplicate_reversed_indel` is retired in place: a reason's
+> code is its position, so the member keeps its place, and no rule gives it.
+> #316 left the rule set at `admission/13`, since no record a build writes
+> changed; #376 moves it to `admission/14`.
+>
 > **Amended 27 Nov 2026 (issue #325): `lift_collision`, `admission/15`.** A row of a
 > lifted source whose site reaches an ALID that another lifted source locus reaches
 > too is dropped, logged and counted as `lift_collision`, after every other reason:
@@ -40,17 +52,16 @@
 > `variant_table.assembly_gap` stays the backstop for a release built before that
 > and for a Variant Reference extracted before it. All three are logged.
 >
-> **Clarified 7 Nov 2026 (issue #316): D5 has no reversed-indel case.** With
-> every indel's ALID spelt reference first, the rows of one (variant,
-> Analysis) are never an insertion and a deletion, so #316 removed the
-> exception and what fed it: routing's per-row `REFERENCE_*` codes, the
-> readers' `ref_first`, `ReferenceAllele.ALT`, and the reference arrays of a
-> Hybrid's Overflow and off-reference spills. The duplicate rule is now the
-> one sentence: rows that agree collapse to the first, and rows that disagree
-> are all dropped. `duplicate_reversed_indel` is retired in place: a reason's
-> code is its position, so the member keeps its place, and no rule gives it.
-> #316 left the rule set at `admission/13`, since no record a build writes
-> changed; #376 moves it to `admission/14`.
+> **Amended 28 Nov 2026 (issue #257): a variant with no admitted row.** The owner
+> ruled (27 Nov 2026) that an off-reference variant with no usable association is on
+> neither Hybrid build's shared axis. A Hybrid build drops, after its fold, every
+> off-panel variant no Analysis holds an association of, and the record's
+> `unassociated_variants.tsv` lists each one's ALID. No reason is added and the rule
+> set's version does not move: Admission counts rows, each row of such a variant was
+> already dropped and counted for its own reason (`se_unusable`, a declared filter,
+> `duplicate_conflicting`), and a second count would break `examined = admitted +
+> dropped`. The variant's drop is the build's, recorded beside the counts as
+> `lift_collisions.tsv` is.
 
 Issue [#357](https://github.com/opengwas/opengwasdb/issues/357), part of epic
 #58. Records which of an Analysis's source rows a Store admits, where that is

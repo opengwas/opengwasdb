@@ -22,5 +22,6 @@
   one `PanelSource(path, ancestry="EUR", name=None)` in place of `ld_dir`,
   `ancestry` and `ld_panel_id`, and one `CompletionOptions(min_cor, thresh,
   release_id, n_workers, overwrite)` in place of those five keywords, each with
-  the default it had (both in `opengwasdb.completion.ld_panel`). The CLI flags
+  the default it had. Import `PanelSource` from `opengwasdb.completion.ld_panel`
+  and `CompletionOptions` from `opengwasdb.completion.options`. The CLI flags
   are unchanged apart from `--ld-panel-id`.
