@@ -93,6 +93,12 @@ every one of them is a deletion. 60,343 of its 119,632 variants have their A1 as
    neither allele is unplaced too (`reference_not_an_allele`), never read as no declaration.
    Without a genome, a 0.3 source's completion keys rows by ALID, as before.
 
+   *Note (29 Nov 2026, #517's completion slice):* `complete-dense --byte-genome PATH` now wires
+   it. The genome is verified once and must carry the source's `cpra_normal_form` digest (spec
+   §2). `run_block`, the plan's block read and the reference EAF each key the panel by CPRA
+   against it, so a 0.4.0 source completes to 0.4.0. `complete-ragged` and `complete-hybrid`
+   refuse a 0.4.0 source until a 0.4.0 Ragged or Hybrid builder exists.
+
    **This refines ADR 0108 §7's "spelt once, at panel build"** (orchestrator's ruling, round 1).
    A panel row is now spelt **once per completion, by the one owner (`to_cpra` against the
    release's Byte Genome), with the panel file unchanged**. The owner and the genome are the

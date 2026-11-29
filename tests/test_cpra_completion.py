@@ -48,7 +48,7 @@ from opengwasdb.store.open import open_store
 from opengwasdb.validation.rule import Severity
 from opengwasdb.validation.validate import validate_store
 from tests.cpra_genome import contig, write_genome
-from tests.test_cpra_builds import _HG19_ROWS, build_study
+from tests.test_cpra_builds import _EXPECTED, _HG19_ROWS, build_study
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 
@@ -65,15 +65,8 @@ _BLOCK = "100003-100022"
 
 #: Each imputed cell of Analysis a, (z, SE, EAF), worked in the module docstring.
 _IMPUTED = {"1:100016:A:G": (-3.0, 0.1, 0.8), "1:100021:A:G": (3.0, 0.1, 0.2)}
-#: The source's cells, which completion carries unchanged (`test_cpra_builds._EXPECTED`).
-_OBSERVED = {
-    "1:100003:T:C": ("a", 5.0, 0.2),
-    "1:100004:CA:C": ("a", 2.0, 0.3),
-    "1:100011:C:T": ("a", -2.0, 0.7),
-    "1:100013:C:T": ("a", 2.0, 0.1),
-    "3:100004:CA:C": ("b", 2.0, 0.6),
-    "3:100009:G:A": ("b", 3.0, 0.5),
-}
+#: The source's cells, which completion carries unchanged, worked in `test_cpra_builds`.
+_OBSERVED = _EXPECTED
 
 
 def write_panel(root: Path) -> Path:

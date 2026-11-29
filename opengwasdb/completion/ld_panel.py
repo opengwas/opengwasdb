@@ -807,11 +807,7 @@ def panel_alt_frequencies(
     conflicting: set[str] = set()
     for chrom in list_chromosomes(ld_dir, ancestry):
         for block in list_all_blocks(ld_dir, ancestry, chrom, genome=genome):
-            for cpra, eaf in zip(block.alids, block.eaf_for_a1().tolist(), strict=True):
-                if cpra is None or not 0.0 <= eaf <= 1.0:
-                    continue
-                if frequencies.setdefault(cpra, eaf) != eaf:
-                    conflicting.add(cpra)
+            _add_frequencies(frequencies, conflicting, block)
     for cpra in conflicting:
         del frequencies[cpra]
     if conflicting:
@@ -821,6 +817,14 @@ def panel_alt_frequencies(
             ld_dir, ancestry, len(conflicting), sorted(conflicting)[0],
         )
     return frequencies
+
+
+def _add_frequencies(frequencies: dict[str, float], conflicting: set[str], block: LDBlock) -> None:
+    """One block's placed rows' frequencies, in ``[0, 1]``, into ``frequencies``; a key already
+    held at another value into ``conflicting``."""
+    for key, eaf in zip(block.alids, block.eaf_for_a1().tolist(), strict=True):
+        if key is not None and 0.0 <= eaf <= 1.0 and frequencies.setdefault(key, eaf) != eaf:
+            conflicting.add(key)
 
 
 def load_block(tsv_path: Path, *, genome: ReferenceSequence | None = None) -> LDBlock | None:

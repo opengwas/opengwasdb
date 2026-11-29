@@ -46,6 +46,12 @@ class OlderSourceRefused(UnsupportedFormatVersion):
     """A source older than 0.4.0 asked of a 0.4 completion (spec §21.4)."""
 
 
+def recorded_genome(genome: CompletionGenome | None) -> str | None:
+    """What a checkpoint's `build_params.json` records of ``genome``: its resolved path, which a
+    resumed completion verifies again (`completion_genome`); None for a 0.3 source."""
+    return None if genome is None else str(genome.path.resolve())
+
+
 @dataclass(frozen=True)
 class CompletionGenome:
     """The Byte Genome a 0.4.0 completion keys its panel by: its path, as the caller gave it,

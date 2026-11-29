@@ -57,7 +57,7 @@ from opengwasdb.completion.fill_shards import (
     shard_checkpoint_fills,
     sorted_union_map,
 )
-from opengwasdb.completion.genome import CompletionGenome, completion_genome
+from opengwasdb.completion.genome import CompletionGenome, completion_genome, recorded_genome
 from opengwasdb.completion.keys import axis_series, source_records
 from opengwasdb.completion.ld_panel import (
     BlockPlacement,
@@ -363,7 +363,7 @@ def complete_dense_store(
         "impute_analysis_ids": sorted(impute_analysis_ids)
         if impute_analysis_ids is not None
         else None,
-        "byte_genome": None if genome is None else str(genome.path.resolve()),
+        "byte_genome": recorded_genome(genome),
     }
     start_checkpoint(checkpoint_dir, build_params, panel)
 

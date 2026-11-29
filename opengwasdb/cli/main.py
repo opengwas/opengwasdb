@@ -1782,6 +1782,14 @@ def _completion_options(
     )
 
 
+def _timed(complete: Any, *args: Any, **kwargs: Any) -> tuple[Any, float]:
+    """``complete(*args, **kwargs)`` and the seconds it took: a completion command's run."""
+    import time
+
+    started = time.time()
+    return complete(*args, **kwargs), time.time() - started
+
+
 def _with_thresh(options: "CompletionOptions", thresh: float) -> "CompletionOptions":
     from dataclasses import replace
 
@@ -1803,19 +1811,14 @@ def complete_hybrid_command(
     byte_genome: CompleteByteGenome = None,
 ) -> None:
     """Reference-complete a Hybrid store — impute only the Dense Component."""
-    import time
-
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
 
-    t0 = time.time()
-    result = complete_hybrid_store(
-        source_path,
-        dest_path,
+    result, elapsed = _timed(
+        complete_hybrid_store, source_path, dest_path,
         _panel_source(ld_panel, ancestry, ld_panel_id),
         _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
         byte_genome=byte_genome,
     )
-    elapsed = time.time() - t0
     typer.echo(
         json.dumps(
             {
@@ -2037,20 +2040,14 @@ def complete_dense_command(
     """Produce a Reference-Completed Dense store from a `gwas`-coverage observed-only store.
 
     A format 0.4.0 source needs --byte-genome, and completes to 0.4.0 (spec §2, §21.4)."""
-    import time
-
     from opengwasdb.layouts.dense.complete import complete_dense_store
 
-    t0 = time.time()
-    result = complete_dense_store(
-        source_path,
-        dest_path,
+    _echo_dense_completion_result(*_timed(
+        complete_dense_store, source_path, dest_path,
         _panel_source(ld_panel, ancestry, ld_panel_id),
         _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
         byte_genome=byte_genome,
-    )
-    elapsed = time.time() - t0
-    _echo_dense_completion_result(result, elapsed)
+    ))
 
 
 @app.command("complete-dense-resume")

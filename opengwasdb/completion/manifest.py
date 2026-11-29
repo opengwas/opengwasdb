@@ -97,31 +97,15 @@ def completed_release_manifest(
     caller's own ``build_completion_provenance`` result: the completion
     counters a layout reports differ, so each layout builds its own.
 
-    A 0.4.0 source's completion keeps its `cpra_normal_form` and, in the provenance it
-    carries forward, its `reference_sequence` and `admission` (spec §2: a completion "keeps
-    its source's two entries"): its keys are the source's CPRAs, on the source's sequence.
+    A 0.4.0 source's completion keeps its `cpra_normal_form`, and in its provenance its
+    `reference_sequence` and `admission` (spec §2).
 
     ``by_variant`` is the completed release's variant-index provenance, or
     `None` when no index was built. The source's block is **not** carried
     forward: a rebuilt component has different row counts, so a copied block
     would describe an index the completed release does not hold.
     """
-    provenance = {
-        **source_manifest.provenance,
-        "source_release_id": source_manifest.release_id,
-        "completion": {**source_manifest.provenance.get("completion", {}), **completion_provenance},
-    }
-    ragged = {
-        key: value
-        for key, value in source_manifest.provenance.get("ragged", {}).items()
-        if key != "by_variant"
-    }
-    if by_variant is not None:
-        ragged["by_variant"] = by_variant
-    if ragged:
-        provenance["ragged"] = ragged
-    elif "ragged" in provenance:
-        del provenance["ragged"]
+    provenance = _completed_provenance(source_manifest, completion_provenance, by_variant)
     return StoreManifest(
         encoding=encoding,
         store_id=source_manifest.store_id,
@@ -138,3 +122,29 @@ def completed_release_manifest(
         regions=source_manifest.regions,
         cpra_normal_form_entry=source_manifest.cpra_normal_form_entry,
     )
+
+
+def _completed_provenance(
+    source_manifest: StoreManifest,
+    completion_provenance: dict[str, Any],
+    by_variant: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """The source's provenance, the release it was completed from, the completion's record
+    merged over any the source carries, and the completed variant index's, not the source's."""
+    provenance = {
+        **source_manifest.provenance,
+        "source_release_id": source_manifest.release_id,
+        "completion": {**source_manifest.provenance.get("completion", {}), **completion_provenance},
+    }
+    ragged = {
+        key: value
+        for key, value in source_manifest.provenance.get("ragged", {}).items()
+        if key != "by_variant"
+    }
+    if by_variant is not None:
+        ragged["by_variant"] = by_variant
+    if ragged:
+        provenance["ragged"] = ragged
+    elif "ragged" in provenance:
+        del provenance["ragged"]
+    return provenance
