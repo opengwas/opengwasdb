@@ -24,8 +24,8 @@ plan, the lineage and the timestamps. Expected values are the union's, `R_B`'s o
 literals.
 
 **On real data** (the owner's §8a run): set `SPLICE_EQUIVALENCE` to a JSON object naming
-the four releases (`b`, `increment`, `splice`, `union`). The Trial-only tests skip; every
-other test reads them, its ids and order from the releases, and writes nothing.
+the four releases (`b`, `increment`, `splice`, `union`) and select `-m "not trial_store"`:
+every other test reads them, its ids and order from the releases, and writes nothing.
 
 **Not reached by a Trial build, so covered only by the real-data run:** a union
 `residual_range` other than R_B's (both measure 0.5 here); Rho products that block
@@ -73,7 +73,7 @@ from opengwasdb.store_reader.manifest import release_spaces
 from opengwasdb.store_reader.release import release_arrays
 
 TRIAL = not os.environ.get("SPLICE_EQUIVALENCE")
-trial_only = pytest.mark.skipif(not TRIAL, reason="the Trial Store's own fixture cases")
+trial_only = pytest.mark.trial_store
 
 B = ("a", "c", "e")
 ADDED = ("b", "d")
