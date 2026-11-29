@@ -35,9 +35,11 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pysam
+from ogquery.cpra import CpraStatus, ReferenceSequence, to_cpra
 
 from opengwasdb.completion.impute import ld_pca, min_observed_points
 from opengwasdb.model.ld_panel_files import (
@@ -490,6 +492,15 @@ INDEL_UNPLACED_REASONS = (
     "no_reference", "no_effect_allele", "effect_allele_not_an_allele", "identity_invalid",
 )
 SNV_UNPLACED_REASONS = ("no_effect_allele", "effect_allele_not_an_allele", "identity_invalid")
+#: The reasons a row keyed by CPRA (a 0.4.0 source; `cpra_block_alleles`) is not placed: the
+#: 0.3 series' reasons, and why `to_cpra` formed no CPRA (store-format §13, "Completing a 0.4.0
+#: release"): its declared REF is not the genome's (`ref_mismatch`); an SNV or substitution with
+#: no declared REF neither of whose alleles is the genome's (`allele_not_reference`), never
+#: complemented; or a span off the genome's A, C, G, T (`off_sequence`).
+CPRA_INDEL_UNPLACED_REASONS = (*INDEL_UNPLACED_REASONS, "ref_mismatch", "off_sequence")
+CPRA_SNV_UNPLACED_REASONS = (
+    *SNV_UNPLACED_REASONS, "allele_not_reference", "ref_mismatch", "off_sequence",
+)
 
 
 @dataclass(frozen=True)
@@ -529,12 +540,112 @@ def _block_alleles(
     return _tallied([_place_row(table, i, settled) for i in range(len(table.snp_ids))], source)
 
 
-def _tallied(rows: list[_Row], source: str) -> _BlockAlleles:
+def cpra_block_alleles(
+    table: _BlockTable, chrom: str, indel_table: Path | None, genome: ReferenceSequence
+) -> _BlockAlleles:
+    """Each row's CPRA, and whether its `EA` is its CPRA's REF (`_cpra_row`): the panel keys a
+    0.4.0 source is completed with (store-format §13, "Completing a 0.4.0 release"; ADR 0108 §7,
+    §10). A row is keyed by `to_cpra` against `genome`, its `REF` column or the indel-reference
+    table as the declared reference; a flipped row's eigenvector row is negated and its EAF
+    complemented (`LDBlock.oriented_eigenvectors`, `eaf_for_a1`), so both are for ALT, as a
+    0.4.0 Store's statistics are. One indel spelt two ways, by the panel and a source, is one
+    CPRA, so completion unions it and never imputes it beside the observed one."""
+    source = _reference_source(table, indel_table)
+    settled: Mapping[IndelKey, str] = {}
+    if source == "table" and indel_table is not None:
+        settled = _table_references(indel_table, chrom, table.min_bp, table.max_bp)
+    rows = [_cpra_row(table, i, settled, genome) for i in range(len(table.snp_ids))]
+    return _tallied(rows, source, (CPRA_INDEL_UNPLACED_REASONS, CPRA_SNV_UNPLACED_REASONS))
+
+
+def _cpra_row(
+    table: _BlockTable, row: int, settled: Mapping[IndelKey, str], genome: ReferenceSequence
+) -> _Row:
+    """One row keyed by CPRA: not placed without an `EA` that is one of its alleles, an indel
+    without a declared reference, or a row `to_cpra` forms no CPRA for (under its status)."""
+    parts = panel_id_parts(table.snp_ids[row])
+    if parts is None:
+        return _Row(None, False, False, None)
+    indel = len(parts[2]) != len(parts[3])
+    alleles = _row_alleles(table, row, parts, indel)
+    if isinstance(alleles, _Row):
+        return alleles
+    a, b, effect = alleles
+    reference = _declared_reference(table, row, parts, settled, indel=indel)
+    if indel and reference is None:
+        return _Row(None, False, True, "no_reference")
+    declared: Literal["a1", "a2"] | None = (
+        None if reference is None else "a1" if reference == a else "a2"
+    )
+    return _keyed_row(parts, a, b, effect, declared, genome, indel)
+
+
+def _row_alleles(
+    table: _BlockTable, row: int, parts: tuple[str, str, str, str], indel: bool
+) -> tuple[str, str, str] | _Row:
+    """A row's two alleles and its `EA`, as identity spells them, or the unplaced row that says
+    why it has none: no `EA`, an allele outside the alphabet, or an `EA` that is neither."""
+    effect = _effect_allele(table, row)
+    if not effect:
+        return _Row(None, False, indel, "no_effect_allele")
+    try:
+        a, b = identity_allele(parts[2]), identity_allele(parts[3])
+    except VariantNormalisationError:
+        return _Row(None, False, indel, "identity_invalid")
+    if effect not in (a, b):
+        return _Row(None, False, indel, "effect_allele_not_an_allele")
+    return a, b, effect
+
+
+def _keyed_row(
+    parts: tuple[str, str, str, str],
+    a: str,
+    b: str,
+    effect: str,
+    declared: Literal["a1", "a2"] | None,
+    genome: ReferenceSequence,
+    indel: bool,
+) -> _Row:
+    """A row's CPRA from `to_cpra`, flipped where its `EA` is the CPRA's REF, or the unplaced row
+    naming the status that formed none."""
+    try:
+        formed = to_cpra(parts[0], int(parts[1]), a, b, sequence=genome, declared_ref=declared)
+    except (VariantNormalisationError, ValueError):
+        return _Row(None, False, indel, "identity_invalid")
+    if formed.status is not CpraStatus.OK or formed.cpra is None:
+        return _Row(None, False, indel, formed.status.value)
+    effect_is_alt = formed.a1_is_alt if effect == a else not formed.a1_is_alt
+    return _Row(formed.cpra, not effect_is_alt, indel, None)
+
+
+def _declared_reference(
+    table: _BlockTable,
+    row: int,
+    parts: tuple[str, str, str, str],
+    settled: Mapping[IndelKey, str],
+    *,
+    indel: bool,
+) -> str | None:
+    """The reference a row declares: its `REF` cell where the block has the column, for any row;
+    else, for an indel, the table's. None where it names neither of the row's alleles, or where
+    an SNV's block has no `REF` column, so `to_cpra` reads the genome's base."""
+    if table.reference is None and not indel:
+        return None
+    return _row_reference(table, row, parts, settled)
+
+
+def _tallied(
+    rows: list[_Row],
+    source: str,
+    reasons: tuple[tuple[str, ...], tuple[str, ...]] = (
+        INDEL_UNPLACED_REASONS, SNV_UNPLACED_REASONS,
+    ),
+) -> _BlockAlleles:
     """A block's rows, with its indels counted and its unplaced rows tallied by
     reason, indels apart from SNVs."""
     unplaced = {
-        True: Counter({reason: 0 for reason in INDEL_UNPLACED_REASONS}),
-        False: Counter({reason: 0 for reason in SNV_UNPLACED_REASONS}),
+        True: Counter({reason: 0 for reason in reasons[0]}),
+        False: Counter({reason: 0 for reason in reasons[1]}),
     }
     n_indels = n_placed = 0
     for row in rows:
@@ -639,8 +750,13 @@ def panel_indel_frequencies(ld_dir: str | Path, ancestry: str) -> dict[str, floa
     return frequencies
 
 
-def load_block(tsv_path: Path) -> LDBlock | None:
+def load_block(tsv_path: Path, *, genome: ReferenceSequence | None = None) -> LDBlock | None:
     """Load one LD block from its TSV path. Returns None if unreadable/incomplete.
+
+    With a `genome` (the Byte Genome a 0.4.0 source names), each row is keyed by its CPRA and
+    flipped where its `EA` is its REF (`cpra_block_alleles`); without one, by the 0.3 series'
+    ALID, flipped where its `EA` is not its A1 (`_block_alleles`). `LDBlock.alids` holds the
+    keys either way, and `flipped` what re-signs a row for the allele its source signs for.
 
     A block is loadable when it can yield eigenvectors by either route: a stored
     eigendecomposition, or an LD matrix to derive one from. Requiring the matrix
@@ -666,7 +782,12 @@ def load_block(tsv_path: Path) -> LDBlock | None:
 
     chrom = tsv_path.parent.name
     _one_ploidy_zone(tsv_path, chrom, table)
-    alleles = _block_alleles(table, chrom, indel_reference_table(tsv_path.parent.parent))
+    indel_table = indel_reference_table(tsv_path.parent.parent)
+    alleles = (
+        _block_alleles(table, chrom, indel_table)
+        if genome is None
+        else cpra_block_alleles(table, chrom, indel_table, genome)
+    )
     return LDBlock(
         block_id=f"{chrom}/{tsv_path.stem}",
         chrom=chrom,
@@ -957,8 +1078,11 @@ def check_panel_has_chromosomes(ld_dir: str | Path, ancestry: str) -> None:
         )
 
 
-def list_all_blocks(ld_dir: str | Path, ancestry: str, chrom: str) -> list[LDBlock]:
-    """Return every LD block for one chromosome, genome-wide (no region filter).
+def list_all_blocks(
+    ld_dir: str | Path, ancestry: str, chrom: str, *, genome: ReferenceSequence | None = None
+) -> list[LDBlock]:
+    """Return every LD block for one chromosome, genome-wide (no region filter), keyed by CPRA
+    against `genome` when one is given (`load_block`).
 
     Used for `gwas`-coverage Dense completion, where the block set is the
     reference panel's entire block list rather than a per-analysis cis window.
@@ -969,7 +1093,7 @@ def list_all_blocks(ld_dir: str | Path, ancestry: str, chrom: str) -> list[LDBlo
 
     blocks: list[LDBlock] = []
     for tsv_path in chromosome_tables(ld_dir, ancestry, chrom):
-        block = load_block(tsv_path)
+        block = load_block(tsv_path, genome=genome)
         if block is not None:
             blocks.append(block)
     return blocks
