@@ -283,7 +283,7 @@ The published LD of one **Source Panel** on one **Reference Assembly**, after **
 _Avoid_: LD panel, LD Reference Panel — the engine's **LD Reference Panel** is the resource reference completion reads to impute, which an LD Store is not; LD matrix, which is one read of an LD Store.
 
 **Y Store**:
-An **LD Store** of chromosome Y alone, built from one ancestry's males, since only males carry Y and an LD Store has one sample axis and one n (ADR 0109, decision 5). Clumping gives an Analysis's Y rows to its ancestry's Y Store and every other row to its ancestry's LD Store (`opengwasdb clump --ld-store-y`; store-format §18.1).
+An **LD Store** or a **Genotype Store** of chromosome Y alone, built from one ancestry's males, since only males carry Y and a store has one sample axis and one n (ADR 0109, decisions 5 and 14; HGDP+1kGP's ship as Genotype Stores). Clumping gives an Analysis's Y rows to its ancestry's Y Store and every other row to its ancestry's LD Store (`opengwasdb clump --ld-store-y`; store-format §18.1).
 _Avoid_: male LD Store, chrY panel.
 
 **Genotype Store**:

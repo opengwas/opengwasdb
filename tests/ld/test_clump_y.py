@@ -37,6 +37,7 @@ from opengwasdb.clumps import (
     open_ld_stores,
     open_y_ld_stores,
 )
+from opengwasdb.ld.build import build_genotypes
 
 ANCESTRY = "EUR"
 ROWS = 30  # rows of each chromosome in the clump slice
@@ -44,13 +45,15 @@ ROWS = 30  # rows of each chromosome in the clump slice
 
 @pytest.fixture(scope="module")
 def stores(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    """An LD Store of X (both sexes) and a Y Store (males only), built once."""
+    """An LD Store of X (both sexes) and two Y Stores of one males-only Y fileset, an LD Store
+    and a Genotype Store, built once."""
     root = tmp_path_factory.mktemp("clump_y")
     opengwasdb.ld.build(fx.inputs(write(root / "x", "X", x_calls())), root / "genome")
     calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
     y = write(root / "y", "Y", calls)
     opengwasdb.ld.build(fx.inputs(y, keep=males_keep(root)), root / "y_store")
-    return {"genome": root / "genome", "y": root / "y_store"}
+    build_genotypes(fx.inputs(y, keep=males_keep(root)), root / "y_genotypes")
+    return {"genome": root / "genome", "y": root / "y_store", "y_genotypes": root / "y_genotypes"}
 
 
 def _assembly(store: Path) -> str:
@@ -184,3 +187,92 @@ def test_a_y_store_at_another_r_scale_than_its_ld_store_s_is_refused(
         open_y_ld_stores(
             {ANCESTRY: tmp_path / "s"}, mapped, reference_assembly=_assembly(stores["y"])
         )
+
+
+# ── a Genotype Store as the Y Store (orchestrator ruling, 28 November 2026) ──────────────────
+# HGDP+1kGP's X, Y and MT references ship as Genotype Stores (og-dev-hub ADR 0006 retired its
+# LD Stores), so an ancestry's Y Store may be one: a Genotype Store holding Y from males.
+
+
+def test_a_males_only_genotype_store_is_a_y_store(
+    stores: dict[str, Path], mapped: dict[str, MappedLDStore]
+) -> None:
+    """The Y rows clump against the Genotype Store as `LDStore.clump` on it directly gives."""
+    part, identity = _slice(stores)
+    assembly = _assembly(stores["y"])
+    y_opened = open_y_ld_stores(
+        {ANCESTRY: stores["y_genotypes"]}, mapped, reference_assembly=assembly
+    )
+    try:
+        assert y_opened[ANCESTRY].identity["kind"] == "genotype_store"
+        lead, r = _clump_slice(part, identity, mapped[ANCESTRY], y_opened[ANCESTRY])
+        scale = y_opened[ANCESTRY].identity["r_scale"]
+    finally:
+        close_ld_stores(y_opened)
+    assert (lead[:ROWS] >= 0).all() and (lead[:ROWS] < ROWS).all(), "X leads stay on X"
+    names = list(identity.sorted_alid[ROWS:])
+    with open_ld_store(stores["y_genotypes"]) as ld:
+        found = ld.clump(names, np.arange(ROWS, 0, -1, dtype=np.float64), r2=ld.t_far, kb=KB)
+    offset = {name: ROWS + k for k, name in enumerate(names)}
+    assert len(found.absent) == 0
+    assert lead[ROWS:].tolist() == [offset[str(a)] for a in found.lead]
+    assert r[ROWS:].tolist() == np.rint(found.r * scale).astype(int).tolist()
+    assert len(set(lead[ROWS:].tolist())) < ROWS, "the fixture clumps some Y rows together"
+
+
+def _dense_of_x_and_y(stores: dict[str, Path], path: Path) -> Path:
+    """A Dense Store of one EUR Analysis holding `_slice`'s X and Y rows at a z that clears
+    5e-8, strongest first."""
+    from clump_stores import Record, Row, _batch, set_ancestry
+    from dense_sources import build_dense_from_records
+
+    _, identity = _slice(stores)
+    z = np.linspace(40.0, 6.0, len(identity.sorted_alid))
+    rows = []
+    for alid, value in zip(identity.sorted_alid, z, strict=True):
+        chrom, pos, a, b = str(alid).split(":")
+        rows.append(Row(chrom, int(pos), a, b, float(value)))
+    build_dense_from_records(
+        [Record("a", row) for row in rows],
+        path,
+        batch=_batch,
+        store_id="clump-y",
+        release_id="clump-y-obs",
+        reference_assembly=_assembly(stores["y"]),
+    )
+    set_ancestry(path, {"a": "EUR"})
+    return path
+
+
+def test_clump_takes_a_genotype_store_through_ld_store_y_and_validates(
+    stores: dict[str, Path], tmp_path: Path
+) -> None:
+    """`opengwasdb clump --ld-store-y EUR=<Genotype Store>` clumps the Y rows, records the
+    Genotype Store in `ld_stores_y` (and prints it), and the Store's clumps rules pass, the
+    re-clump with the same Y Store included."""
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+    from opengwasdb.clumps import read_clumps
+    from opengwasdb.store import open_store
+    from opengwasdb.validation import validate_store
+    from opengwasdb.validation.rules.clumps import RULES
+
+    store = _dense_of_x_and_y(stores, tmp_path / "xy.opengwasdb")
+    genome, y = f"EUR={stores['genome']}", f"EUR={stores['y_genotypes']}"
+    done = CliRunner().invoke(app, ["clump", str(store), "--ld-store", genome, "--ld-store-y", y])
+    assert done.exit_code == 0, done.output
+    printed = json.loads(done.stdout)
+    assert printed["ld_stores_y"]["EUR"]["kind"] == "genotype_store"
+    assert printed["markers"]["absent"] == 0, "no Y row is absent: the Genotype Store holds them"
+    (component,) = read_clumps(open_store(store))
+    assert component.clumps is not None
+    assert (component.clumps.lead >= 0).all()
+    result = validate_store(
+        store,
+        rules=[rule.name for rule in RULES],
+        ld_stores={ANCESTRY: stores["genome"]},
+        ld_stores_y={ANCESTRY: stores["y_genotypes"]},
+    )
+    assert result.ok, [f.as_dict() for f in result.findings]
+    assert "clumps.reclump" not in result.skipped, "the re-clump ran, with the Y Store"

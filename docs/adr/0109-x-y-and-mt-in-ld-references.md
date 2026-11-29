@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted. Issue [#519](https://github.com/opengwas/opengwasdb/issues/519), under epic #367.
+Accepted. Issue [#519](https://github.com/opengwas/opengwasdb/issues/519), under epic #526, in
+PR #527.
 
 Each decision below is marked with who took it:
 
@@ -16,7 +17,10 @@ Each decision below is marked with who took it:
   version (decision 8); recording Pan-UKB's chrX as 0/2 (decision 11); MT's depth floor
   (decision 12, which the owner may veto); clumping Y in this ticket (decision 5). Later: the Y
   rule's universe and order, as its measurement's review clarified them (decision 13), and that
-  a `clumps` attribute without `ld_stores_y` is valid (decision 5).
+  a `clumps` attribute without `ld_stores_y` is valid (decision 5). On 28 November 2026: the
+  HGDP+1kGP X, Y and MT references ship as Genotype Stores, so a Y Store may be one (decision
+  14). On 29 November 2026: a completion panel's Y and MT are converted from the run's own
+  unrelated keep, and the AMR panel gets Y and MT (decision 15).
 - **Taken in implementation**, open to review: where sex comes from (decision 4), the zones'
   bounds (decision 2), the Y Store's refusals, the `ld_stores_y` key and that the step always
   writes it (decision 5), the conversion's owner and subcommands and where its drops go in
@@ -161,7 +165,9 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
    *taken in implementation*; clumping Y in this ticket was *taken by the orchestrator* (the
    stage-3 brief).
    - An LD Store has one sample axis and one n, and t_far depends on n, so a mixed keep is refused.
-   - A **Y Store** is therefore its own LD Store: chromosome Y alone, from the ancestry's males.
+   - A **Y Store** is therefore its own store: chromosome Y alone, from the ancestry's males. It
+     is an LD Store **or a Genotype Store** (decision 14); `clump` opens either through ogquery's
+     `open`, and records its `kind` in `ld_stores_y`.
    - `opengwasdb clump` takes it per ancestry beside the ancestry's LD Store (`--ld-store-y
      ANCESTRY=PATH`). An Analysis's Y rows go to the Y Store at r2 = its t_far, every other row to
      the LD Store. A clump never crosses a chromosome, so the two never meet (store-format §18.1).
@@ -277,7 +283,7 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
       AFR 485, AMR 661, EAS 60, EUR 183 and SAS 16 variants, and cutting males first (plink2's
       `--mind` before `--geno`) keeps no EUR male. With the rule: AFR 981, AMR 894, EAS 1,515,
       EUR 905 and SAS 1,157 complete variants; males dropped AMR 2%, AFR 18%, EUR 21%, EAS 33%,
-      SAS 33% (`benchmarks/benchmark_519_y_missingness.py` on `orch/526/519-ymiss`). The
+      SAS 33% (`benchmarks/benchmark_519_y_missingness.py`, measured at commit `d849c7e3`). The
       conversion reproduces EUR: 174,509 PASS records, 5,708 in the universe, 2,208 sites cut,
       69 of 333 males cut, 2,165 incomplete, 430 below MAC 10, **905 variants from 264 males**.
     - **MT**, from the hard calls (decision 12): the ancestry's unrelated keep **less the
@@ -300,6 +306,25 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
       sites cut, males cut by IID, incomplete and below-MAC variants by ID; MT's uncovered
       samples by IID) in `<prefix>.conversion.json`. Its counts and hashes, never an IID, reach
       the built Store's provenance (decision 8).
+
+14. **HGDP+1kGP's X, Y and MT references ship as Genotype Stores.** *Taken by the orchestrator*
+    (28 November 2026). og-dev-hub ADR 0006 retired the HGDP+1kGP LD Stores, so these
+    references are Genotype Stores (ADR 0100), built by `opengwasdb ld build --genotypes` from the
+    same filesets and the same provenance (`variant_filters.ploidy` included). Pan-UKB EUR's chrX
+    is an LD Store, imported (decision 11).
+    - A Y Store is therefore an LD Store or a Genotype Store holding Y from males (decision 5).
+      `--ld-store-y` takes either, and the Y Store's refusals are the same for both.
+    - `tests/ld/test_clump_y.py` clumps Y against a males-only Genotype Store, through
+      `_clump_slice` and through `opengwasdb clump --ld-store-y`, and the Store's clumps rules
+      then pass, including the re-clump with the same Y Store.
+    - The builds themselves are opengwasdb-stores' (R2).
+
+15. **Where a completion panel's Y and MT come from, and which panels get them.** *Taken by the
+    orchestrator* (29 November 2026). These rulings are applied in opengwasdb-stores, not this
+    package.
+    - A completion panel's Y and MT are converted (decision 13) from the run's own unrelated
+      keep (`ogld/keep`).
+    - The AMR panel gets Y and MT, as the other four do.
 
 ## Considered options
 

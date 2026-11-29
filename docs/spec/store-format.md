@@ -2939,8 +2939,9 @@ Store, at r2 equal to that store's recorded `t_far` and kb 10,000 (W = 10,000,00
 joins a lead at r̂² > r2 and d < W, plink2's edges.
 
 - **Y Store.** The mapping may also give an ancestry a Y Store (`opengwasdb clump --ld-store-y
-  ANCESTRY=PATH`; ADR 0109 decision 5): a males-only LD Store holding chromosome Y alone, since an
-  LD Store has one sample axis and one n. Its Analyses' chromosome Y rows are given to the Y Store,
+  ANCESTRY=PATH`; ADR 0109 decisions 5 and 14): a males-only LD Store **or Genotype Store**
+  holding chromosome Y alone, since a store has one sample axis and one n (HGDP+1kGP's Y Stores
+  are Genotype Stores). `ld_stores_y` records its `kind`. Its Analyses' chromosome Y rows are given to the Y Store,
   at r2 equal to its `t_far`, and every other row to the ancestry's LD Store; a clump never
   crosses a chromosome, so the two never meet. The step refuses a Y Store for an ancestry it maps
   no LD Store to, one whose `variant_filters.ploidy` does not record chromosomes `["Y"]` and no

@@ -577,12 +577,13 @@ _VALIDATE_LD_STORE_OPTION = typer.Option(
     help=_LD_STORE_HELP + " Given, the clumps.reclump rule re-clumps a seeded sample.",
 )
 _CLUMP_LD_STORE_OPTION = typer.Option(..., "--ld-store", help=_LD_STORE_HELP)
-# ADR 0109: an ancestry's Y Store, the males-only LD Store its Analyses' Y rows are clumped
-# against. Without one, Y rows are absent from the ancestry's LD Store and marked so.
+# ADR 0109: an ancestry's Y Store, the males-only LD or Genotype Store its Analyses' Y rows
+# are clumped against. Without one, Y rows are absent from the ancestry's LD Store and marked
+# so.
 _LD_STORE_Y_HELP = (
-    "ANCESTRY=PATH: the Y Store (a males-only LD Store of chromosome Y) the Y rows of the "
-    "Analyses whose assigned_ancestry is ANCESTRY are clumped against; ANCESTRY must also have "
-    "an --ld-store (ADR 0109). Without one, their Y rows are marked absent."
+    "ANCESTRY=PATH: the Y Store (a males-only LD Store or Genotype Store of chromosome Y) the Y "
+    "rows of the Analyses whose assigned_ancestry is ANCESTRY are clumped against; ANCESTRY "
+    "must also have an --ld-store (ADR 0109). Without one, their Y rows are marked absent."
 )
 _LD_STORE_Y_OPTION = typer.Option(None, "--ld-store-y", help=_LD_STORE_Y_HELP)
 _VALIDATE_SEED_OPTION = typer.Option(
