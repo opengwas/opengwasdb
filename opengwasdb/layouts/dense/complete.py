@@ -111,7 +111,7 @@ from opengwasdb.model.analyses import (
     reset_top_hit_counts,
 )
 from opengwasdb.model.ld_panel_files import list_chromosomes
-from opengwasdb.store.arrays import compressor, create_array
+from opengwasdb.store.arrays import SE_EXACT, compressor, create_array
 from opengwasdb.store.open import (
     OpenGWASDBStore,
     StagedRelease,
@@ -1296,6 +1296,11 @@ class _BandPlan:
     n_analyses: int
     #: Whether the source's frequencies are carried into the `eaf` plane.
     carries_eaf: bool
+    #: The source's exact SEs (`se_exact`), which an Increment of a release whose
+    #: `se` is `int8_residual` carries (ADR 0109 §3), or None: its observed cells
+    #: are seeded from them, and every SE the band keeps is written exact beside
+    #: the plan's plane.
+    exact: Any = None
 
     def rows(self, band: int) -> tuple[int, int]:
         r0 = band * self.band_rows
@@ -1371,6 +1376,9 @@ def _seed_band(plan: _BandPlan, r0: int, r1: int) -> CellValues:
     valid, rows = _band_source_rows(plan.out_to_src, r0, r1)
     for s0, s1 in plan.steps(len(valid)):
         _seed_paired_bands(z, se, eaf, plan.source, valid[s0:s1], rows[s0:s1])
+        if plan.exact is not None and s1 > s0:
+            se[valid[s0:s1], :] = plan.exact.get_orthogonal_selection(
+                (rows[s0:s1], slice(None)))
     return CellValues(z, se, eaf, imputed=np.zeros(shape, dtype=np.uint8))
 
 
@@ -1520,7 +1528,8 @@ def _log_conflicting_fills(
 
 
 def _band_planes(plan: _BandPlan) -> tuple[str, ...]:
-    return ("z", "se", "imputed", "eaf") if plan.carries_eaf else ("z", "se", "imputed")
+    planes = ("z", "se", "imputed", "eaf") if plan.carries_eaf else ("z", "se", "imputed")
+    return (*planes, SE_EXACT) if plan.exact is not None else planes
 
 
 def _encode_band(
@@ -1577,6 +1586,8 @@ def _encode_band(
                 encoded.imputed,
             )
         held = {"z": encoded.z, "se": encoded.se, "imputed": encoded.imputed, "eaf": encoded.eaf}
+        if plan.exact is not None:
+            held[SE_EXACT] = np.where(encoded.storable.stored, step.se, np.nan)
         for name in codes:
             codes[name][s0:s1] = held[name]
         for builder, table in (
@@ -1670,6 +1681,20 @@ def _source_se_coefficients(
     return coefficients
 
 
+def _exact_se_plane(
+    root: Any, src_root: Any, n_variants: int, n_analyses: int, chunks: tuple[int, int]
+) -> Any:
+    """The source's `se_exact`, after creating the completed release's beside it, where
+    the source carries one: an Increment's exact SEs are carried through its completion,
+    observed cells as they are and each kept fill at its `float32` (ADR 0109 §3, #522).
+    None for every other source."""
+    if SE_EXACT not in src_root:
+        return None
+    create_array(root, SE_EXACT, ArrayRole.DENSE_STATISTIC_PLANE, shape=(n_variants, n_analyses),
+                 dtype="float32", fill_value=float("nan"), compressor=_COMPRESSOR, hint=chunks)
+    return src_root[SE_EXACT]
+
+
 def _held_eaf_reference(root: Any) -> np.ndarray | None:
     """The panel frequencies as the release stores them, which an imputed
     cell's SE is coded against (ADR 0037 §4)."""
@@ -1711,6 +1736,7 @@ def _write_completed_bands(
     """
     root = staged.arrays(mode="a")
     carries_eaf = "eaf" in root and "eaf" in src_root
+    exact = _exact_se_plane(root, src_root, n_variants, n_analyses, effective_chunks)
     baseline = _carried_eaf_baseline(src_root, out_to_src, n_variants) if carries_eaf else None
     coefficients = _source_se_coefficients(src_root, encoding, n_analyses)
     plan = _BandPlan(
@@ -1730,6 +1756,7 @@ def _write_completed_bands(
         n_variants=n_variants,
         n_analyses=n_analyses,
         carries_eaf=carries_eaf,
+        exact=exact,
     )
     tallies, tables = _run_bands(plan, n_workers, name_row)
     _write_side_arrays(root, tables, baseline, coefficients)

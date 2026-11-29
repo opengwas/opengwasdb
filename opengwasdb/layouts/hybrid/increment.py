@@ -384,6 +384,14 @@ class IncrementTarget:
             )
         return found
 
+    @property
+    def carries_exact_se(self) -> bool:
+        """Whether the Increment carries its exact SEs (`se_exact`) beside its `float16`
+        plane: for a release whose `se` is `int8_residual`, whose splice codes each added
+        SE from the value a union build codes from, never a `float16` rounding (ADR 0109
+        §3, #355)."""
+        return bool(self.encoding.se.is_residual)
+
     def encoding_for(self, has_eaf: bool) -> StoreEncoding:
         """The Increment's plan: SOURCE's `z`, `se` exact (`float16`) and `eaf` exact
         (`float32`), or `absent` where no added Analysis has one, so splice codes each new

@@ -72,7 +72,7 @@ from opengwasdb.model.analyses import (
     with_se_out_of_range,
 )
 from opengwasdb.store import check_format_version_stamp, completed_format_version
-from opengwasdb.store.arrays import open_group_for_write
+from opengwasdb.store.arrays import SE_EXACT, open_group_for_write
 from opengwasdb.store.open import (
     COMPLETED_DENSE_COMPONENT_COPIES,
     OpenGWASDBStore,
@@ -308,7 +308,23 @@ def _read_overflow_columns(
         variant_index[rows], z[rows], se[rows], eaf[rows] = (
             found.variant_index, found.z, found.se, found.eaf
         )
-    return reader.structure.offsets, variant_index, z, se, eaf
+    exact = _exact_overflow_se(src, se)
+    return reader.structure.offsets, variant_index, z, se if exact is None else exact, eaf
+
+
+def _exact_overflow_se(src: Path, se: np.ndarray) -> np.ndarray | None:
+    """The source Overflow's exact SEs (`ragged/se_exact`), which an Increment of a
+    release whose `se` is `int8_residual` carries (ADR 0109 §3, #522), in place of the
+    decoded `float16` ones, refused where they disagree with the plane on which cells
+    hold an SE; None for every other source."""
+    group = release_arrays(src)["ragged"]
+    if SE_EXACT not in group:
+        return None
+    exact = np.asarray(group[SE_EXACT][:], dtype=np.float32)
+    if exact.shape != se.shape or not np.array_equal(np.isnan(exact), np.isnan(se)):
+        raise HybridCompletionError(
+            f"{src}: ragged/{SE_EXACT} does not hold an SE exactly where ragged/se does")
+    return exact
 
 
 def _read_source_overflow(src: Path) -> _SourceOverflow:
@@ -656,6 +672,7 @@ def _write_shared_tables_and_overflow(
         src_manifest.encoding,
         eaf_baseline=overflow_baseline,
         se_coefficients=_shared_se_coefficients(dense.dir, src_manifest.encoding),
+        exact_se=SE_EXACT in release_arrays(src)["ragged"],
     )
     build_variant_index(staged.path, n_axis=axis.n_shared)
     return csr.n_associations, csr.se_out_of_range
@@ -825,11 +842,8 @@ def _fold_panel_crossovers(
     assoc_ai = np.repeat(np.arange(n_analyses), np.diff(offsets))
     crossover_idx = np.flatnonzero(is_crossover)
 
-    row_idx = np.fromiter(
-        (dense_alid_to_row[overflow_alids[k]] for k in crossover_idx),
-        dtype=np.int64,
-        count=len(crossover_idx),
-    )
+    row_idx = np.fromiter((dense_alid_to_row[overflow_alids[k]] for k in crossover_idx),
+                          dtype=np.int64, count=len(crossover_idx))
     col_idx = assoc_ai[crossover_idx].astype(np.int64)
     z_vals = src_z[crossover_idx].astype(np.float32)
     se_vals = src_se[crossover_idx].astype(np.float32)
@@ -856,7 +870,15 @@ def _fold_panel_crossovers(
     )
     _refuse_unjudged_crossovers(encoded.storable.se_out_of_range)
     write_dense_cells(root, dense_encoding, row_idx, col_idx, encoded)
+    _fold_exact_se(root, row_idx, col_idx, se_vals)
     return _fold_se_counts(encoded.se, col_idx, n_analyses, dense_encoding)
+
+
+def _fold_exact_se(root: Any, rows: np.ndarray, cols: np.ndarray, se: np.ndarray) -> None:
+    """An Increment's exact SEs (`se_exact`, #522) moved with the crossover observations
+    they belong to; nothing for a Dense Component that carries none."""
+    if SE_EXACT in root:
+        root[SE_EXACT].set_coordinate_selection((rows, cols), se)
 
 
 def _fold_se_counts(

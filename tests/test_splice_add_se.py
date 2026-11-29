@@ -15,6 +15,7 @@ observed cells, the Increment's exact SEs against the frequencies the spliced re
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -412,3 +413,64 @@ def test_an_added_analysis_its_owner_cannot_fit_is_refused_by_name() -> None:
     message = str(refused.value)
     assert "y: its SEs cannot be fitted" in message and "z: its SEs cannot be fitted" in message
     assert "x:" not in message
+
+
+def _exact_se(release: Path, analysis_id: str) -> dict[str, float]:
+    """One Analysis's exact SEs by ALID, from the release's `se_exact` arrays: Dense
+    through `dense_to_shared`, Overflow through its segment; NaN-free."""
+    from opengwasdb.store.open import open_store
+    from opengwasdb.store_reader.hybrid import dense_to_shared_path
+
+    col = _ids(release).index(analysis_id)
+    with closing(open_store(release).variant_axis(aliases=False)) as axis:
+        alids = np.asarray([r.alid for r in axis.records()], dtype=object)
+    dense = np.asarray(release_arrays(release / "dense")["se_exact"][:, col])
+    dense_alids = alids[np.load(dense_to_shared_path(release))]
+    out = {str(a): float(v) for a, v in zip(dense_alids, dense, strict=True) if np.isfinite(v)}
+    ragged = release_arrays(release)["ragged"]
+    lo, hi = (int(x) for x in np.asarray(ragged["offsets"][col : col + 2]))
+    variants = np.asarray(ragged["variant_index"][lo:hi], np.int64)
+    out.update({str(alids[v]): float(s)
+                for v, s in zip(variants, np.asarray(ragged["se_exact"][lo:hi]), strict=True)})
+    return out
+
+
+def _source_se(analysis_id: str) -> dict[str, np.float32]:
+    """Each source row's SE as the VCF reports it (`splice_releases.cell`), as `float32`."""
+    from splice_increments import _cell
+
+    out = {}
+    for i, row in enumerate(increment_rows()[analysis_id]):
+        out[row.alid] = np.float32(float(_cell(analysis_id, i, row, varied_se).split(":")[1]))
+    return out
+
+
+@pytest.mark.parametrize("analysis_id", ADDED)
+def test_the_increment_of_a_residual_release_carries_each_se_exactly(
+    increment: Path, analysis_id: str
+) -> None:
+    """Every observed SE is the source's own `float32`, bit for bit, in both components,
+    where the Increment's `se` plane holds its `float16`; every imputed one is a `float32`
+    whose `float16` the plane holds (#355, ADR 0109 §3)."""
+    exact, source = _exact_se(increment, analysis_id), _source_se(analysis_id)
+    stored = analysis_answer(increment, analysis_id)
+    assert set(source) <= set(exact) and len(source) > 400
+    for alid, value in source.items():
+        assert np.float32(exact[alid]).tobytes() == value.tobytes(), alid
+    for alid, value in exact.items():
+        assert np.float16(value).astype(np.float32) == np.float32(stored[alid]["se"]), alid
+    rounded = sum(np.float16(v).astype(np.float32) == np.float32(v) for v in exact.values())
+    assert rounded < len(exact) / 10
+
+
+def test_an_increment_carrying_exact_se_validates(increment: Path) -> None:
+    """`se_exact` is a format member `validate` knows (its role is the Dense plane's and
+    an association sequence's), so an Increment that carries it validates in full."""
+    import sys
+
+    from opengwasdb.store.convert import validation_verdict
+
+    assert "se_exact" in release_arrays(increment / "dense")
+    assert "se_exact" in release_arrays(increment)["ragged"]
+    verdict = validation_verdict(increment, ld_stores=EUR, n_workers=1, stream=sys.stderr)
+    assert verdict["ok"], verdict["errors"]

@@ -734,6 +734,14 @@ if os.environ.get(_ENFORCE_WHOLE_SHARD_WRITES_ENV) == "1":
 #: planes read it (#464); the role maps below read it here.
 SE_COEFFICIENTS = ArrayRole.SE_COEFFICIENTS.value
 
+#: An Increment's exact SEs (ADR 0109 §3, #522): `float32`, beside its `float16` `se`
+#: plane, in the Dense Component (variant x Analysis) and the Overflow (one per
+#: association), NaN where `se` holds none. Written only by `build-hybrid
+#: --increment-of` a release whose `se` is `int8_residual`, and carried by its
+#: completion, so that splice codes each added SE from the value a union build codes
+#: from, never a `float16` rounding (#355). No release a reader queries holds it.
+SE_EXACT = "se_exact"
+
 #: The Dense roles, by array path, for a Dense Observed-Only or
 #: Reference-Completed `data.zarr`.  The converter walks the source tree and
 #: refuses any array this cannot name a role for; the two Dense-only completion
@@ -749,6 +757,7 @@ _DENSE_ROLES_BY_NAME: Mapping[str, ArrayRole] = MappingProxyType(
         "eaf_baseline": ArrayRole.PER_VARIANT,
         "eaf_reference": ArrayRole.PER_VARIANT,
         SE_COEFFICIENTS: ArrayRole.SE_COEFFICIENTS,
+        SE_EXACT: ArrayRole.DENSE_STATISTIC_PLANE,
         "se_exception_index": ArrayRole.EXCEPTION_TABLE,
         "se_exception_value": ArrayRole.EXCEPTION_TABLE,
         "z_overflow_index": ArrayRole.EXCEPTION_TABLE,
@@ -778,6 +787,7 @@ _RAGGED_ROLES_BY_NAME: Mapping[str, ArrayRole] = MappingProxyType(
         "eaf_baseline": ArrayRole.RAGGED_PER_VARIANT,
         "eaf_reference": ArrayRole.RAGGED_PER_VARIANT,
         SE_COEFFICIENTS: ArrayRole.SE_COEFFICIENTS,
+        SE_EXACT: ArrayRole.ASSOCIATION_SEQUENCE,
         "se_exception_index": ArrayRole.RAGGED_EXCEPTION_TABLE,
         "se_exception_value": ArrayRole.RAGGED_EXCEPTION_TABLE,
         "z_overflow_index": ArrayRole.RAGGED_EXCEPTION_TABLE,

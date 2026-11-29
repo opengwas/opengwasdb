@@ -2537,7 +2537,13 @@ def _fit_joint_se(
         overflow=overflow.csr.se_fit_source(),
         n_workers=options.n_workers,
         residual=options.increment_of is None,
+        keep_exact=_keeps_exact_se(options),
     )
+
+
+def _keeps_exact_se(options: _BuildOptions) -> bool:
+    """Whether this build is an Increment that carries its exact SEs (`se_exact`)."""
+    return options.increment_of is not None and options.increment_of.carries_exact_se
 
 
 def _finish_dense_component(
@@ -2585,16 +2591,19 @@ def _flush_overflow_component(
     se_coefficients: np.ndarray | None,
     n_shared: int,
     identity: ReleaseIdentity,
+    *,
+    exact_se: bool = False,
 ) -> int:
     """Flush the assembled overflow CSR's SE half into the zarr group the eaf
-    write created, build its top-hit index, and (ADR 0060) its by-variant index.
+    write created (with ``exact_se``, an Increment's `se_exact` too), build its
+    top-hit index, and (ADR 0060) its by-variant index.
     The group already holds the frequency half; this adds to it rather than
     replacing it (issue #232).  Returns the overflow association count the
     shared manifest's provenance records.  Each step logs its start and elapsed
     time (issue #221)."""
     log.info("Ragged Overflow CSR flush: start (%d associations)", csr.n_associations)
     started = time.monotonic()
-    csr.flush_se(staged.path, encoding, se_coefficients=se_coefficients)
+    csr.flush_se(staged.path, encoding, se_coefficients=se_coefficients, exact_se=exact_se)
     log.info("Ragged Overflow CSR flush: done in %s", format_duration(time.monotonic() - started))
     n_overflow = csr.n_associations
     log.info("Building Ragged Overflow top-hit index")
@@ -3121,6 +3130,7 @@ def _finalise_store(
         components.se_coefficients,
         prepared.partition.n_shared,
         ReleaseIdentity(options.store_id, options.release_id),
+        exact_se=_keeps_exact_se(options),
     )
     _write_shared_metadata(prepared, components, options, n_overflow)
     log.info(

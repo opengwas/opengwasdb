@@ -24,7 +24,7 @@ from opengwasdb.encoding.codec import (
 from opengwasdb.encoding.measure import packed_chunk_bytes, solve_log_se
 from opengwasdb.encoding.planes import write_se_coefficients
 from opengwasdb.encoding.timing import PhaseTimer, log_phase, log_progress
-from opengwasdb.store.arrays import compressor, create_array, move_in_group
+from opengwasdb.store.arrays import SE_EXACT, compressor, create_array, move_in_group
 from opengwasdb.store_reader.encoding.codec import (
     SE_EXCEPTION_INDEX,
     SE_EXCEPTION_VALUE,
@@ -1451,7 +1451,7 @@ def _float16_se_plan(encoding: StoreEncoding) -> StoreEncoding:
 
 
 def _fall_back_to_float16(
-    group: Any, encoding: StoreEncoding, timer: PhaseTimer
+    group: Any, encoding: StoreEncoding, timer: PhaseTimer, *, keep_exact: bool = False
 ) -> tuple[StoreEncoding, np.ndarray | None]:
     """Narrow the scratch plane, report the timing, and report no coefficients.
 
@@ -1463,7 +1463,7 @@ def _fall_back_to_float16(
     timing report is emitted after the narrowing so the SE total is complete
     (issue #221).
     """
-    _narrow_dense_se_to_float16(group, timer)
+    _narrow_dense_se_to_float16(group, timer, keep_exact=keep_exact)
     log.info("SE phase timings:\n%s", timer.format_report())
     return encoding, None
 
@@ -1625,9 +1625,11 @@ def optimise_dense_se_joint(
     timer: PhaseTimer | None = None,
     n_workers: int = 1,
     residual: bool = True,
+    keep_exact: bool = False,
 ) -> tuple[StoreEncoding, np.ndarray | None]:
     """Select and rewrite Dense SE, optionally fitting a shared CSR component.
-    ``residual=False`` keeps `float16` unfitted: an Increment's (ADR 0109 §3).
+    ``residual=False`` keeps `float16` unfitted: an Increment's, its exact SEs kept as
+    `se_exact` too with ``keep_exact`` (ADR 0109 §3).
 
     The Dense plane is read one physical row chunk at a time; `overflow`'s flat
     CSR cells join the same pass and every selection gate, while each component's
@@ -1649,7 +1651,7 @@ def optimise_dense_se_joint(
     """
     timer = timer or PhaseTimer()
     if encoding.eaf.is_absent or not residual:
-        return _fall_back_to_float16(group, encoding, timer)
+        return _fall_back_to_float16(group, encoding, timer, keep_exact=keep_exact)
     source, eaf_plane, overflow = _joint_se_plane(group, encoding, overflow)
     sums = _accumulate_shared_sums(source, eaf_plane, overflow, timer, n_workers)
     gate = _se_eligibility(sums)
@@ -1657,15 +1659,8 @@ def optimise_dense_se_joint(
         return _refuse_residual(group, encoding, gate, timer)
     coefficients = _fit_shared_coefficients(sums)
     selected = _measure_candidates(
-        encoding,
-        source,
-        eaf_plane,
-        coefficients,
-        overflow,
-        timer,
-        n_workers,
-        overflow_compressor=overflow_compressor,
-        overflow_chunk=overflow_chunk,
+        encoding, source, eaf_plane, coefficients, overflow, timer, n_workers,
+        overflow_compressor=overflow_compressor, overflow_chunk=overflow_chunk,
     )
     log.info("SE fit: %s", _format_solution(coefficients, selected))
     log.info("SE phase timings:\n%s", timer.format_report())
@@ -1704,14 +1699,18 @@ def _format_solution(coefficients: np.ndarray, selected: StoreEncoding) -> str:
     )
 
 
-def _narrow_dense_se_to_float16(group: Any, timer: PhaseTimer | None = None) -> None:
+def _narrow_dense_se_to_float16(
+    group: Any, timer: PhaseTimer | None = None, *, keep_exact: bool = False
+) -> None:
     """Bring a `float32` scratch plane down to the declared `float16`.
 
     Builders keep the scratch in `float32` so an exact exception is the
     source's own value rather than one already rounded (spec §6a). When the
     measured decision is `float16` after all, the plane still has to end up in
     the encoding the manifest declares, so it is narrowed here rather than
-    left wider than its own declaration.
+    left wider than its own declaration. ``keep_exact`` keeps the scratch itself
+    as `se_exact` rather than deleting it: an Increment of a release whose `se` is
+    `int8_residual` carries its exact SEs for splice to code (ADR 0109 §3, #522).
 
     The copy logs its start, elapsed time and row-chunk progress, and is charged
     as ``rewrite.narrow`` when a timer is supplied (issue #221). It is left
@@ -1754,7 +1753,10 @@ def _narrow_dense_se_to_float16(group: Any, timer: PhaseTimer | None = None) -> 
                     started,
                     every=max(1, len(starts) // 20),
                 )
-    del group["se"]
+    if keep_exact:
+        move_in_group(group, "se", SE_EXACT)
+    else:
+        del group["se"]
     move_in_group(group, "se_pending", "se")
 
 
