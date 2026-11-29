@@ -753,20 +753,89 @@ def test_new_entries_merge_into_the_kept_order() -> None:
     assert values.tolist() == [0, 1, 5, 6, 7, 9, 12]
 
 
-def test_an_add_is_proven_again_with_its_attestation(
-    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path
+@pytest.fixture(scope="module")
+def legacy(
+    splice_seed: Path, splice_increment: Path, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Any]:
+    """A SOURCE built before #522 recorded its pins (the seed, its `build_inputs` removed),
+    `a` replaced from the Increment under the registry's attestation, through publication
+    and `validate` (#522 fix round 2, 1)."""
+    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+
+    root = tmp_path_factory.mktemp("legacy")
+    recorded = _manifest(splice_seed)["provenance"]["build_inputs"]
+    source = copied(splice_seed, root)
+    manifest = _manifest(source)
+    del manifest["provenance"]["build_inputs"]
+    (source / "manifest.json").write_text(json.dumps(manifest))
+    attested = {key: recorded[key] for key in PINNED} | {
+        "source_assembly": "hg38", "attested_by": "the owner", "evidence": ["records/build.json"],
+    }
+    destination = root / "spliced.opengwasdb"
+    run = splice_release(source, destination, add=splice_increment, drop=["a"],
+                         source_record=attested, ld_stores=EUR,
+                         indexed_subsets={SUBSET: SubsetInput(subset_list(splice_seed.parent),
+                                                              "skip")})
+    return {"source": source, "path": destination, "record": attested, "report": run.report,
+            "subset_list": subset_list(splice_seed.parent)}
+
+
+def test_an_attested_legacy_add_publishes_and_records_the_attestation_as_such(
+    legacy: dict[str, Any]
 ) -> None:
-    """`--prove-only` re-proves an add over the same request, and an add over a SOURCE
-    that recorded no pins needs its attestation to plan at all: it is taken (#522 fix 9)."""
+    """The kept Analyses' assembly is the attestation's, recorded as attested, never as
+    SOURCE's own build record; the added are the Increment's; the lineage holds the
+    attested facts."""
+    assert legacy["report"]["validate"]["ok"] is True
+    provenance = _manifest(legacy["path"])["provenance"]
+    records = {r["analysis_id"]: r for r in provenance["build_inputs"]["source_assembly"]}
+    assert all(records[aid] == {"analysis_id": aid, "source_assembly": "hg38", "attested": True}
+               for aid in ["b", "c", "d", "e"])
+    assert all("attested" not in records[aid] for aid in ADDED)
+    assert provenance["lineage"][-1]["source_record"] == legacy["record"]
+
+
+def test_an_attested_legacy_add_is_proven_again_over_its_attestation(
+    legacy: dict[str, Any], splice_increment: Path
+) -> None:
+    """`--prove-only`'s owner re-proves the genuine legacy splice, planning its pins with
+    the same attestation."""
+    from opengwasdb.layouts.hybrid.splice import SpliceRequest, prove_staged
+
+    run = prove_staged(legacy["source"], legacy["path"], SpliceRequest(
+        drop=["a"], add=splice_increment, source_record=legacy["record"], ld_stores=EUR,
+        indexed_subsets=_legacy_subsets(legacy)))
+    assert run.report["validate"]["ok"] is True
+
+
+def _legacy_subsets(legacy: dict[str, Any]) -> dict[str, Any]:
+    from opengwasdb.layouts.hybrid.splice import SubsetInput
+
+    return {SUBSET: SubsetInput(Path(legacy["subset_list"]), "skip")}
+
+
+def test_prove_only_hands_an_adds_attestation_to_the_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The CLI forwards `--source-record` with `--add --prove-only` (#522 fix 9): checked
+    at the call, with the proof itself stubbed; the proof is the test above's."""
+    from opengwasdb.layouts.hybrid import splice as splice_module
+
+    seen: dict[str, Any] = {}
+
+    def recorded(source: Any, destination: Any, request: Any, **_: Any) -> Any:
+        seen["record"] = request.source_record
+        return splice_module.SpliceRun(Path(destination), {"validate": {"ok": True}})
+
+    monkeypatch.setattr(splice_module, "prove_staged", recorded)
     record = tmp_path / "source-record.json"
-    record.write_text(json.dumps({"attested_by": "the owner"}))
+    record.write_text(json.dumps({"attested_by": "the owner", "source_assembly": "hg38"}))
     result = CliRunner().invoke(app, [
-        "splice-release", str(splice_seed), str(replaced["path"]), "--drop", "a",
-        "--add", str(splice_increment), "--ld-store", f"EUR={LD_STORE}",
-        *_subsets(splice_seed.parent), "--source-record", str(record), "--prove-only",
+        "splice-release", str(tmp_path / "src"), str(tmp_path / "dst"), "--add",
+        str(tmp_path / "inc"), "--source-record", str(record), "--prove-only",
     ])
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout)["validate"]["ok"] is True
+    assert seen["record"] == {"attested_by": "the owner", "source_assembly": "hg38"}
 
 
 def test_an_added_analysis_with_no_eaf_has_no_budget_verdict() -> None:

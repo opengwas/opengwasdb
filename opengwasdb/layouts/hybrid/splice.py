@@ -1534,6 +1534,7 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
     out: dict[str, Any] = _as_refusal(lambda: appended_provenance(
         provenance, theirs, Membership(tuple(plan.kept_ids), plan.added_ids),
         orientation={key: verified[key] for key in ("method", "reference_id") if key in verified},
+        attested_assembly=plan.add.pins.attested.get("source_assembly"),
     ))
     inputs = out.get(BUILD_INPUTS)
     if isinstance(inputs, dict) and isinstance(inputs.get("rsid_disputes"), dict):

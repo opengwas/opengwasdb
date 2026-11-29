@@ -441,6 +441,9 @@ KEYED_RECORDS: Mapping[tuple[str, ...], tuple[str, str] | None] = {
     (BUILD_INPUTS, "source_assembly"): None,
 }
 
+#: Each Analysis's effective assembly, which an attestation may give for SOURCE (§3).
+_ASSEMBLY = (BUILD_INPUTS, "source_assembly")
+
 #: The blocks whose lists are indexed by `analysis_index`, not keyed by id.
 INDEXED_RECORDS = (("completion", "se_out_of_range"), ("completion", "crossover_overwritten"))
 
@@ -455,14 +458,17 @@ class Membership:
 
 def appended_provenance(
     kept: dict[str, Any], increment: Mapping[str, Any], ids: Membership,
-    *, orientation: Mapping[str, Any] | None = None,
+    *, orientation: Mapping[str, Any] | None = None, attested_assembly: str | None = None,
 ) -> dict[str, Any]:
     """`kept` (SOURCE's provenance, its per-Analysis lists already filtered) with the
     Increment's per-Analysis entries appended, by the known lists (`KEYED_RECORDS`,
     `INDEXED_RECORDS`), from both sides: a list one side lacks is reconstructed where
     its absence says what each record is, and refused by name where it does not; any
     other per-Analysis list is refused by name. An added orientation record carries the
-    method and reference it was verified by (`orientation`, D1)."""
+    method and reference it was verified by (`orientation`, D1). Where SOURCE recorded no
+    assembly records and the registry attested one assembly for every row
+    (`attested_assembly`, §3), each kept Analysis's record is that, marked `attested`:
+    never SOURCE's own build record."""
     import copy
 
     out = copy.deepcopy(kept)
@@ -472,6 +478,9 @@ def appended_provenance(
         theirs, mine = _at(out, path), _at(increment, path)
         if theirs is None and mine is None:
             continue
+        if theirs is None and path == _ASSEMBLY and attested_assembly is not None:
+            theirs = [{"analysis_id": aid, "source_assembly": attested_assembly, "attested": True}
+                      for aid in ids.kept]
         theirs = _reconstructed(theirs, mine, ids.kept, absent, path, "SOURCE")
         mine = _reconstructed(mine, theirs, ids.added, absent, path, "the Increment")
         if path[0] == "eaf_orientation" and orientation:

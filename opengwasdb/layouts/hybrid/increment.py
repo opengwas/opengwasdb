@@ -152,8 +152,10 @@ def _recorded(provenance: Mapping[str, Any]) -> dict[str, Any]:
     inputs = provenance.get(BUILD_INPUTS)
     if isinstance(inputs, Mapping):
         found.update({key: inputs[key] for key in PINNED if key in inputs})
-        if isinstance(inputs.get("source_assembly"), list):
-            found["source_assembly"] = _assemblies(inputs["source_assembly"])
+        records = inputs.get("source_assembly")
+        # Records a splice took from an attestation are not the build's own (§3).
+        if isinstance(records, list) and not any(r.get("attested") for r in records):
+            found["source_assembly"] = _assemblies(records)
     digest = provenance.get("completion", {}).get("ld_panel_digest")
     if digest:
         found["ld_panel_digest"] = digest
