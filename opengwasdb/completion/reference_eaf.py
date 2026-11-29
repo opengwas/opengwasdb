@@ -15,17 +15,23 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from ogquery.cpra import ReferenceSequence
 
 from opengwasdb.build.eaf_orientation import panel_a1_eaf
-from opengwasdb.completion.ld_panel import panel_indel_frequencies
+from opengwasdb.completion.ld_panel import panel_alt_frequencies, panel_indel_frequencies
 from opengwasdb.model.enums import EafScope
 from opengwasdb.variants import CanonicalVariant
 
 
 def panel_reference_eaf(
-    ld_dir: str | Path, ancestry: str, variants: Sequence[CanonicalVariant]
+    ld_dir: str | Path,
+    ancestry: str,
+    variants: Sequence[CanonicalVariant],
+    genome: ReferenceSequence | None = None,
 ) -> np.ndarray | None:
-    """One A1-oriented panel frequency per variant of the completed axis.
+    """One A1-oriented panel frequency per variant of the completed axis; with a `genome` (a
+    0.4.0 completion), one ALT frequency per CPRA, read from the blocks keyed by CPRA against
+    it (`panel_alt_frequencies`), as the imputed statistics are signed for ALT.
 
     `None` when the panel declares none, so a release only claims to carry
     reference EAF when it has some to carry. Variants the panel does not hold
@@ -44,8 +50,11 @@ def panel_reference_eaf(
     and its completed release carries the panel's frequency on the cells it
     imputed and NaN on every observed one.
     """
-    panel = panel_a1_eaf(ld_dir, ancestry, required=False)
-    if panel:
+    if genome is not None:
+        panel = panel_alt_frequencies(ld_dir, ancestry, genome)
+    else:
+        panel = panel_a1_eaf(ld_dir, ancestry, required=False)
+    if panel and genome is None:
         # `panel_a1_eaf` orients by EA and OA alone, which place no indel; the
         # panel's own reference places them, as completion does (ADR 0079).
         panel.update(panel_indel_frequencies(ld_dir, ancestry))

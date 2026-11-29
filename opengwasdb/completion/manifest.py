@@ -97,6 +97,10 @@ def completed_release_manifest(
     caller's own ``build_completion_provenance`` result: the completion
     counters a layout reports differ, so each layout builds its own.
 
+    A 0.4.0 source's completion keeps its `cpra_normal_form` and, in the provenance it
+    carries forward, its `reference_sequence` and `admission` (spec §2: a completion "keeps
+    its source's two entries"): its keys are the source's CPRAs, on the source's sequence.
+
     ``by_variant`` is the completed release's variant-index provenance, or
     `None` when no index was built. The source's block is **not** carried
     forward: a rebuilt component has different row counts, so a copied block
@@ -132,4 +136,5 @@ def completed_release_manifest(
         created_at=datetime.now(UTC).isoformat(),
         provenance=provenance,
         regions=source_manifest.regions,
+        cpra_normal_form_entry=source_manifest.cpra_normal_form_entry,
     )

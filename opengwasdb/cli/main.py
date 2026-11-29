@@ -1743,6 +1743,22 @@ LdPanelName = Annotated[
 ]
 
 
+#: `--byte-genome` on `complete-dense`, `complete-ragged` and `complete-hybrid` (spec §2).
+CompleteByteGenome = Annotated[
+    Path | None,
+    typer.Option(
+        "--byte-genome",
+        help=(
+            "The GRCh38 Byte Genome a format 0.4.0 source's CPRAs were formed on (spec §2): "
+            "required to complete a 0.4.0 source, whose panel rows are then keyed by CPRA and "
+            "signed for ALT, and the completed release is 0.4.0. Refused with a source older "
+            "than 0.4.0 (rebuild it at 0.4.0), and when its sequence digest is not the "
+            "source's. Dense only completes a 0.4.0 source yet."
+        ),
+    ),
+]
+
+
 def _panel_source(ld_panel: str, ancestry: str, ld_panel_id: str | None) -> "PanelSource":
     """The LD panel a completion command was asked for. Imported here: reading the panel's
     module loads pysam and scipy, which no query command may."""
@@ -1784,6 +1800,7 @@ def complete_hybrid_command(
     release_id: str = typer.Option(None),
     n_workers: int = typer.Option(1, help=_HYBRID_WORKERS_HELP),
     overwrite: bool = typer.Option(False),
+    byte_genome: CompleteByteGenome = None,
 ) -> None:
     """Reference-complete a Hybrid store — impute only the Dense Component."""
     import time
@@ -1796,6 +1813,7 @@ def complete_hybrid_command(
         dest_path,
         _panel_source(ld_panel, ancestry, ld_panel_id),
         _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
+        byte_genome=byte_genome,
     )
     elapsed = time.time() - t0
     typer.echo(
@@ -1941,6 +1959,7 @@ def complete_ragged_command(
     release_id: str = typer.Option(None),
     n_workers: int = typer.Option(1, help=_RAGGED_WORKERS_HELP),
     overwrite: bool = typer.Option(False),
+    byte_genome: CompleteByteGenome = None,
 ) -> None:
     """Produce a Reference-Completed ragged store from an observed-only store.
 
@@ -1962,6 +1981,7 @@ def complete_ragged_command(
         _panel_source(ld_panel, ancestry, ld_panel_id),
         _completion_options(min_cor, release_id, n_workers, overwrite),
         cis_window_bp=cis_window_bp,
+        byte_genome=byte_genome,
     )
     _echo_summary(
         {
@@ -2012,8 +2032,11 @@ def complete_dense_command(
     ld_panel_id: LdPanelName = None,
     n_workers: int = typer.Option(1, help=_DENSE_WORKERS_HELP),
     overwrite: bool = typer.Option(False),
+    byte_genome: CompleteByteGenome = None,
 ) -> None:
-    """Produce a Reference-Completed Dense store from a `gwas`-coverage observed-only store."""
+    """Produce a Reference-Completed Dense store from a `gwas`-coverage observed-only store.
+
+    A format 0.4.0 source needs --byte-genome, and completes to 0.4.0 (spec §2, §21.4)."""
     import time
 
     from opengwasdb.layouts.dense.complete import complete_dense_store
@@ -2024,6 +2047,7 @@ def complete_dense_command(
         dest_path,
         _panel_source(ld_panel, ancestry, ld_panel_id),
         _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
+        byte_genome=byte_genome,
     )
     elapsed = time.time() - t0
     _echo_dense_completion_result(result, elapsed)

@@ -170,6 +170,17 @@ def panel_variant(alid: str) -> CanonicalVariant | None:
         return None
 
 
+def panel_key_variant(key: str, *, cpra: bool) -> CanonicalVariant | None:
+    """The variant a panel row's key names: for a 0.4.0 completion (``cpra``) its CPRA's
+    chromosome, position, REF and ALT as `to_cpra` spelt them, the order a 0.4.0 Variant Table
+    holds them in (`variants.axis.CPRA_AXIS`), never re-sorted; for the 0.3 series its ALID's
+    (`panel_variant`)."""
+    if not cpra:
+        return panel_variant(key)
+    chrom, pos_s, ref, alt = key.split(":")
+    return CanonicalVariant(chrom, int(pos_s), ref, alt)
+
+
 #: An indel's key in an indel-reference table: its chromosome, its position,
 #: and its two alleles sorted, each as `identity_allele` spells it.
 IndelKey = tuple[str, int, str, str]
@@ -345,16 +356,32 @@ class PanelPlacement:
     is summed over LD blocks: an indel on a block boundary counts once per block.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, cpra: bool = False) -> None:
+        """``cpra``: the panel is keyed by CPRA (a 0.4.0 completion), so its record counts the
+        0.4.0 reasons too (`CPRA_INDEL_UNPLACED_REASONS`, `CPRA_SNV_UNPLACED_REASONS`), each
+        at 0 where no row was left out for it; the 0.3 record's reasons are fixed."""
+        indel_reasons, snv_reasons = (
+            (CPRA_INDEL_UNPLACED_REASONS, CPRA_SNV_UNPLACED_REASONS)
+            if cpra
+            else (INDEL_UNPLACED_REASONS, SNV_UNPLACED_REASONS)
+        )
         self.sources: set[str] = set()
         self.tables: set[Path] = set()
         self.n_indels = 0
         self.n_placed = 0
-        self.unplaced_indels = Counter({reason: 0 for reason in INDEL_UNPLACED_REASONS})
-        self.unplaced_snvs = Counter({reason: 0 for reason in SNV_UNPLACED_REASONS})
+        self.unplaced_indels = Counter({reason: 0 for reason in indel_reasons})
+        self.unplaced_snvs = Counter({reason: 0 for reason in snv_reasons})
         self.blocks: dict[Path, BlockPlacement] = {}
 
     def add(self, block: LDBlock) -> None:
+        unknown = (set(block.unplaced_indels) - set(self.unplaced_indels)) | (
+            set(block.unplaced_snvs) - set(self.unplaced_snvs)
+        )
+        if unknown:
+            raise ValueError(
+                f"LD block {block.block_id} counts rows unplaced for {sorted(unknown)}, which "
+                "this completion's record does not hold: it was keyed by the other series"
+            )
         self.blocks[block.tsv_path] = BlockPlacement.of(block)
         self.sources.add(block.indel_reference)
         if block.indel_reference == "table":
@@ -761,6 +788,38 @@ def panel_indel_frequencies(ld_dir: str | Path, ancestry: str) -> dict[str, floa
                 _chrom, _pos, a1, a2 = alid.split(":")
                 if len(a1) != len(a2):
                     frequencies[alid] = eaf
+    return frequencies
+
+
+def panel_alt_frequencies(
+    ld_dir: str | Path, ancestry: str, genome: ReferenceSequence
+) -> dict[str, float]:
+    """``{CPRA: ALT frequency}`` of every row a 0.4.0 completion places (store-format §13,
+    "Completing a 0.4.0 release"): each block keyed by CPRA against ``genome``, its `EAF`, for
+    its `EA`, complemented where its `EA` is the CPRA's REF (`LDBlock.eaf_for_a1`), as its
+    eigenvector row is negated. A frequency outside ``[0, 1]`` is none.
+
+    Read from the blocks completion loads, so every CPRA it can fill has the frequency of the
+    row it was filled from. A CPRA two panel rows give two frequencies (one indel the panel
+    itself spells two ways) has none, and is logged: the release would otherwise carry one of
+    them for both."""
+    frequencies: dict[str, float] = {}
+    conflicting: set[str] = set()
+    for chrom in list_chromosomes(ld_dir, ancestry):
+        for block in list_all_blocks(ld_dir, ancestry, chrom, genome=genome):
+            for cpra, eaf in zip(block.alids, block.eaf_for_a1().tolist(), strict=True):
+                if cpra is None or not 0.0 <= eaf <= 1.0:
+                    continue
+                if frequencies.setdefault(cpra, eaf) != eaf:
+                    conflicting.add(cpra)
+    for cpra in conflicting:
+        del frequencies[cpra]
+    if conflicting:
+        log.warning(
+            "LD panel %s/%s: %d CPRAs have two ALT frequencies in the panel (e.g. %s) and "
+            "carry none",
+            ld_dir, ancestry, len(conflicting), sorted(conflicting)[0],
+        )
     return frequencies
 
 

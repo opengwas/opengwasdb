@@ -57,6 +57,8 @@ from opengwasdb.completion.fill_shards import (
     shard_checkpoint_fills,
     sorted_union_map,
 )
+from opengwasdb.completion.genome import CompletionGenome, completion_genome
+from opengwasdb.completion.keys import axis_series, source_records
 from opengwasdb.completion.ld_panel import (
     BlockPlacement,
     PanelIdentity,
@@ -65,7 +67,7 @@ from opengwasdb.completion.ld_panel import (
     ceded_at_end,
     check_panel_has_chromosomes,
     list_all_blocks,
-    panel_variant,
+    panel_key_variant,
 )
 from opengwasdb.completion.manifest import (
     build_completion_provenance,
@@ -136,7 +138,7 @@ from opengwasdb.store_reader.panel_axis import AnyVariantAxis
 from opengwasdb.store_reader.variant_axis import VariantRecord
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, chromosome_sort_key, write_variant_axis
-from opengwasdb.variants.axis import alid_record, carried_source_alids
+from opengwasdb.variants.axis import carried_source_alids
 
 log = logging.getLogger(__name__)
 
@@ -197,6 +199,8 @@ class _BlockTask:
     placement: BlockPlacement
     #: The variants at this block's end the next block owns (`shared_endpoints`).
     ceded: frozenset[str] = frozenset()
+    #: The Byte Genome a 0.4.0 source's panel rows are keyed by; None for a 0.3 source.
+    genome: CompletionGenome | None = None
 
 
 def _source_row_for(src_axis: AnyVariantAxis, alid: str | None) -> int | None:
@@ -204,6 +208,18 @@ def _source_row_for(src_axis: AnyVariantAxis, alid: str | None) -> int | None:
     parsed = parse_canonical_alid(alid) if alid is not None else None
     rec = src_axis.by_alid(parsed) if parsed is not None else None
     return rec.variant_index if rec is not None else None
+
+
+def _source_rows_by_cpra(src_axis: AnyVariantAxis, cpras: list[str | None]) -> list[int | None]:
+    """The source row each panel CPRA names, or ``None``: one search of a 0.4.0 source's CPRA
+    sidecar, which holds every row (a 0.4.0 record is not read: its rsid is #524's)."""
+    asked = [(i, cpra) for i, cpra in enumerate(cpras) if cpra is not None]
+    found = src_axis.alid_index.search([cpra for _, cpra in asked]).tolist()
+    rows: list[int | None] = [None] * len(cpras)
+    for (i, _), row in zip(asked, found, strict=True):
+        if row >= 0:
+            rows[i] = int(row)
+    return rows
 
 
 def _by_row(values: np.ndarray, n_analyses: int) -> np.ndarray:
@@ -222,7 +238,11 @@ def _match_source_rows(
     """
     src_axis = open_store(source_path).variant_axis(aliases=False)
     try:
-        src_rows = [_source_row_for(src_axis, alid) for alid in canonical_alids]
+        src_rows = (
+            _source_rows_by_cpra(src_axis, canonical_alids)
+            if src_axis.keys_are_cpra
+            else [_source_row_for(src_axis, alid) for alid in canonical_alids]
+        )
         matched_local = [i for i, r in enumerate(src_rows) if r is not None]
         matched_src = [row for row in src_rows if row is not None]
         return matched_local, matched_src
@@ -274,6 +294,7 @@ def _run_block(task: _BlockTask) -> BlockCompletionResult | None:
         task.tsv_path, task.thresh, task.min_cor, REGION_CAP_BP,
         read_as_planned(task.placement, _make_reader(task)),
         ceded=lambda _analysis: task.ceded,
+        genome=None if task.genome is None else task.genome.opened(),
     )
     if result is None:
         return None
@@ -295,6 +316,7 @@ def complete_dense_store(
     options: CompletionOptions = DEFAULT_OPTIONS,
     *,
     impute_analysis_ids: set[str] | None = None,
+    byte_genome: str | Path | None = None,
 ) -> CompletionResult:
     """Produce a Dense Reference-Completed Store Release from a `gwas`-coverage
     Dense Observed-Only source.
@@ -310,14 +332,17 @@ def complete_dense_store(
         ``assigned_ancestry`` column when present, imputing every analysis
         when it is not (no behaviour change for sources with no ancestry
         information).
+    byte_genome: the Byte Genome a 0.4.0 source's CPRAs were formed on (`--byte-genome`),
+        required of one and refused for an older source (`completion_genome`): the
+        completed release is 0.4.0, its panel rows keyed by CPRA and signed for ALT.
     """
     dst = Path(dest_path)
     checkpoint_dir = checkpoint_dir_for(dst)
     require_fresh_destination(dst, checkpoint_dir, options.overwrite, "resume_dense_completion")
     source = open_store(source_path)
-    check_writable_format_version(
-        source.manifest.format_version, source=f"source release {Path(source_path)}"
-    )
+    where = f"source release {Path(source_path)}"
+    check_writable_format_version(source.manifest.format_version, source=where)
+    genome = completion_genome(source.manifest, byte_genome, source=where)
     ld_dir, ancestry = panel.path, panel.ancestry
     check_panel_has_chromosomes(ld_dir, ancestry)
 
@@ -338,6 +363,7 @@ def complete_dense_store(
         "impute_analysis_ids": sorted(impute_analysis_ids)
         if impute_analysis_ids is not None
         else None,
+        "byte_genome": None if genome is None else str(genome.path.resolve()),
     }
     start_checkpoint(checkpoint_dir, build_params, panel)
 
@@ -349,6 +375,7 @@ def complete_dense_store(
         options=options,
         checkpoint_dir=checkpoint_dir,
         impute_analysis_ids=impute_analysis_ids,
+        genome=genome,
     )
     shutil.rmtree(checkpoint_dir)
     return result
@@ -364,11 +391,16 @@ def resume_dense_completion(
     Takes only the checkpoint directory path — all other build parameters are
     loaded from the build_params.json written on the first run, so a resumed
     run can never silently apply a different parameter set than the one its
-    existing per-block checkpoints were computed under.
+    existing per-block checkpoints were computed under. The Byte Genome it
+    recorded is verified again against the source (`completion_genome`).
     """
     checkpoint_dir = Path(checkpoint_dir)
     params = json.loads((checkpoint_dir / "build_params.json").read_text(encoding="utf-8"))
     require_same_panel(checkpoint_dir, params)
+    genome = completion_genome(
+        open_store(params["source_path"]).manifest, params.get("byte_genome"),
+        source=f"source release {params['source_path']}",
+    )
 
     impute_ids = params.get("impute_analysis_ids")
     result = _run_completion(
@@ -382,6 +414,7 @@ def resume_dense_completion(
         ),
         checkpoint_dir=checkpoint_dir,
         impute_analysis_ids=set(impute_ids) if impute_ids is not None else None,
+        genome=genome,
     )
     shutil.rmtree(checkpoint_dir)
     return result
@@ -429,6 +462,8 @@ class _UnionAxis:
     panel_placement: dict[str, dict[str, object]]
     #: Per block's TSV, how the plan's read placed its rows (`BlockPlacement`).
     block_placement: dict[Path, BlockPlacement]
+    #: The Byte Genome the panel was keyed by (a 0.4.0 source's); None for a 0.3 source.
+    genome: CompletionGenome | None = None
 
 
 @dataclass(frozen=True)
@@ -453,17 +488,20 @@ class _CompletedArrays:
     se_counts: SeExceptionCounts | None
 
 
-def _read_source_axis(src: Path, impute_analysis_ids: set[str] | None) -> _SourceAxis:
+def _read_source_axis(
+    src: Path, impute_analysis_ids: set[str] | None, *, cpra: bool = False
+) -> _SourceAxis:
     """Read the source's variant axis and Analysis records (ADR 0034) and
     derive the impute filter: ``None`` (no filter) imputes every Analysis,
     which is what a source with no ``assigned_ancestry`` column gets; a set
     keeps only the matching Analyses imputed and carries the rest through
-    observed-only (ADR 0028)."""
+    observed-only (ADR 0028). A 0.4.0 source's rows (``cpra``) are read by their CPRA
+    (`source_records`)."""
     # A 0.3.0 Hybrid's Dense Component reads both from the Hybrid that nests it, its
     # variants in its own panel rows (#472): `open_store` says where.
     source = open_store(src)
     src_variant_axis = source.variant_axis(aliases=False)
-    src_variants = [alid_record(r) for r in src_variant_axis.all()]
+    src_variants = source_records(src_variant_axis, cpra=cpra)
     src_variant_axis.close()
     src_alid_to_idx = {v.alid: v.variant_index for v in src_variants}
 
@@ -495,16 +533,20 @@ class _Panel:
     blocks: dict[Path, BlockPlacement]
 
 
-def _enumerate_panel(ld_dir: Path, ancestry: str) -> _Panel:
+def _enumerate_panel(
+    ld_dir: Path, ancestry: str, genome: CompletionGenome | None = None
+) -> _Panel:
     """Walk every LD block's TSV in chromosome order, collecting the block
-    paths, the panel's canonical ALIDs and its shared endpoints."""
+    paths, the panel's keys -- canonical ALIDs, or CPRAs against ``genome``
+    for a 0.4.0 source -- and its shared endpoints."""
     print("Enumerating genome-wide LD blocks...")
     tsv_paths: list[Path] = []
     panel_alids: set[str] = set()
     ceded: dict[Path, frozenset[str]] = {}
-    placement = PanelPlacement()
+    placement = PanelPlacement(cpra=genome is not None)
+    reference = None if genome is None else genome.opened()
     for chrom in list_chromosomes(ld_dir, ancestry):
-        blocks = list_all_blocks(ld_dir, ancestry, chrom)
+        blocks = list_all_blocks(ld_dir, ancestry, chrom, genome=reference)
         for block in blocks:
             tsv_paths.append(block.tsv_path)
             panel_alids.update(alid for alid in block.alids if alid is not None)
@@ -525,17 +567,21 @@ def _union_variant_table(
     src_variants: list[VariantRecord],
     src_alid_to_idx: dict[str, int],
     panel_alids: set[str],
+    *,
+    cpra: bool = False,
 ) -> tuple[list[CanonicalVariant], list[CanonicalVariant], dict[str, int]]:
     """Append the panel variants the source does not already hold (deduplicated
     through canonical orientation) and sort the union into the store's
     canonical order. An ALID the panel cannot say what it is never becomes a
-    variant the store claims to cover (`panel_variant`)."""
+    variant the store claims to cover (`panel_key_variant`). A 0.4.0 source's
+    union (``cpra``) is of CPRAs, so a panel indel spelt otherwise than the
+    source's is the source's variant, not a new one (ADR 0108 §10)."""
     present = set(src_alid_to_idx)
     new_canonical: list[CanonicalVariant] = []
     for alid in panel_alids:
         if alid in present:
             continue
-        variant = panel_variant(alid)
+        variant = panel_key_variant(alid, cpra=cpra)
         if variant is None:
             continue
         if variant.alid in present:
@@ -571,25 +617,28 @@ def _write_union_axis_tables(
     new_alid_to_idx: dict[str, int],
     panel_alids: set[str],
     n_variants: int,
+    cpra: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Persist the union axis: ``variants.tsv.gz`` with the source's rsids
     carried across (issue #109), the ``on_panel`` mask, the inverse
     output-row → source-row remap (z/se are seeded band-by-band during the
     write, issue 044), and an ``index.sqlite`` holding the completion-quality
-    table."""
+    table. A 0.4.0 axis (``cpra``) is written under 0.4.0's names, and names no
+    source's rsid (spec §4.0)."""
     on_panel = np.zeros(n_variants, dtype=bool)
     for alid in panel_alids:
         idx = new_alid_to_idx.get(alid)
         if idx is not None:
             on_panel[idx] = True
 
-    rsid_by_alid = {v.alid: v.rsid for v in source_variants if v.rsid}
+    rsid_by_alid = {} if cpra else {v.alid: v.rsid for v in source_variants if v.rsid}
     print("Writing variants.tsv.gz...")
     write_variant_axis(
         staged.path,
         merged_variants,
         rsid_by_alid,
         carried_source_alids(source_variants, merged_variants),
+        series=axis_series(cpra=cpra),
     )
 
     out_to_src = np.full(n_variants, -1, dtype=np.int64)
@@ -612,15 +661,17 @@ def _build_union_axis(
     ld_dir: Path,
     ancestry: str,
     impute_analysis_ids: set[str] | None,
+    genome: CompletionGenome | None = None,
 ) -> _UnionAxis:
     """Phase 1 — axis union (ADR 0022): read the source, append the panel
     variants it lacks, and seed the staged store's variant tables from the
-    merged axis."""
-    source_axis = _read_source_axis(src, impute_analysis_ids)
-    panel = _enumerate_panel(ld_dir, ancestry)
+    merged axis. A 0.4.0 source (``genome``) is unioned by CPRA."""
+    cpra = genome is not None
+    source_axis = _read_source_axis(src, impute_analysis_ids, cpra=cpra)
+    panel = _enumerate_panel(ld_dir, ancestry, genome)
     panel_alids = panel.alids
     merged_variants, new_canonical, new_alid_to_idx = _union_variant_table(
-        source_axis.src_variants, source_axis.src_alid_to_idx, panel_alids
+        source_axis.src_variants, source_axis.src_alid_to_idx, panel_alids, cpra=cpra
     )
     on_panel, out_to_src = _write_union_axis_tables(
         staged,
@@ -629,6 +680,7 @@ def _build_union_axis(
         new_alid_to_idx=new_alid_to_idx,
         panel_alids=panel_alids,
         n_variants=len(merged_variants),
+        cpra=cpra,
     )
     return _UnionAxis(
         merged_variants=merged_variants,
@@ -644,6 +696,7 @@ def _build_union_axis(
         ceded=panel.ceded,
         panel_placement=panel.placement,
         block_placement=panel.blocks,
+        genome=genome,
     )
 
 
@@ -683,6 +736,7 @@ def _complete_pending_blocks(
                     checkpoint_path=ckpt_path,
                     placement=axis.block_placement[tsv_path],
                     ceded=axis.ceded.get(tsv_path, frozenset()),
+                    genome=axis.genome,
                 )
             )
 
@@ -718,7 +772,10 @@ def _merge_checkpoint_fills(
     # included: a release whose Analyses reported no frequency still gains
     # imputed cells with the panel's frequency (issue #113).
     src_has_eaf = not source_encoding.eaf.is_absent
-    eaf_reference = panel_reference_eaf(ld_dir, ancestry, axis.merged_variants)
+    eaf_reference = panel_reference_eaf(
+        ld_dir, ancestry, axis.merged_variants,
+        None if axis.genome is None else axis.genome.opened(),
+    )
     encoding = source_encoding.with_eaf_reference(eaf_reference is not None)
     effective_chunks = _create_completed_zarr(
         staged,
@@ -1039,6 +1096,7 @@ def _run_completion(
     options: CompletionOptions,
     checkpoint_dir: Path,
     impute_analysis_ids: set[str] | None = None,
+    genome: CompletionGenome | None = None,
 ) -> CompletionResult:
     """The Dense Reference Completion pipeline (ADR 0022, ADR 0023): a thin
     orchestrator over the five phases above, all inside one staged release so
@@ -1056,7 +1114,9 @@ def _run_completion(
         print(f"Source store: {manifest.store_id} / {manifest.release_id}")
 
         with _completion_phase(timer, AXIS_PHASE):
-            axis = _build_union_axis(src, staged, ld_dir, ancestry, impute_analysis_ids)
+            axis = _build_union_axis(
+                src, staged, ld_dir, ancestry, impute_analysis_ids, genome
+            )
         src_root = source.arrays(mode="r")
         with _completion_phase(timer, BLOCK_PHASE):
             blocks_dir = _complete_pending_blocks(

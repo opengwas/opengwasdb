@@ -41,6 +41,7 @@ from typing import Any
 import numpy as np
 
 from opengwasdb import top_hits
+from opengwasdb.completion.genome import refuse_cpra_layout
 from opengwasdb.completion.ld_panel import PanelSource
 from opengwasdb.completion.manifest import PANEL_FIELDS, panel_fields
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
@@ -167,12 +168,18 @@ class _SharedAxis:
     n_imputed: int
 
 
-def _open_observed_hybrid_source(source_path: Path) -> StoreManifest:
+def _open_observed_hybrid_source(
+    source_path: Path, byte_genome: str | Path | None = None
+) -> StoreManifest:
     """Open the source release and refuse anything but an Observed-Only
     Hybrid in a writable format, stamped as its features give -- before any
-    work begins (ADR 0038 §4, spec §21.3)."""
+    work begins (ADR 0038 §4, spec §21.3). A 0.4.0 source is refused, without
+    ``byte_genome`` as every completion refuses it (spec §2) and with one as a
+    Hybrid completion of 0.4.0 is not built (`refuse_cpra_layout`); an older
+    source given one is refused (§21.4)."""
     src_manifest = open_store(source_path).manifest
     where = f"source release {source_path}"
+    refuse_cpra_layout(src_manifest, byte_genome, source=where, layout="Hybrid")
     check_format_version_stamp(
         check_writable_format_version(src_manifest.format_version, source=where),
         carries_regions=src_manifest.regions is not None,
@@ -196,12 +203,16 @@ def complete_hybrid_store(
     dest_path: str | Path,
     panel: PanelSource,
     options: CompletionOptions = DEFAULT_OPTIONS,
+    *,
+    byte_genome: str | Path | None = None,
 ) -> HybridCompletionResult:
     """Produce a Reference-Completed Hybrid store from an Observed-Only
-    Hybrid source (ADR 0026, issue #058)."""
+    Hybrid source (ADR 0026, issue #058). ``byte_genome`` is `--byte-genome`:
+    refused for a source older than 0.4.0, and a 0.4.0 source is refused
+    either way until Hybrid completion of 0.4.0 is built (`refuse_cpra_layout`)."""
     src = Path(source_path)
     dst = Path(dest_path)
-    src_manifest = _open_observed_hybrid_source(src)
+    src_manifest = _open_observed_hybrid_source(src, byte_genome)
     # The four phases below run inside the staging context, so a failure in
     # any of them leaves no partial release at `dst` (atomic staging).
     with OpenGWASDBStore.staging(dst, overwrite=options.overwrite) as staged:

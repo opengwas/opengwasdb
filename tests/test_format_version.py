@@ -201,19 +201,20 @@ _BEFORE_0_3 = {(0, 1): (0,), (0, 2): (3,)}
 
 
 
-def test_completion_of_a_0_4_0_source_is_refused_for_its_true_reason():
-    """A valid 0.4.0 release is refused by completion because completion of it is not built
-    (epic #525), never with a stamp complaint that is false of it: it does declare
-    `cpra_normal_form`."""
-    refused = pytest.raises(store_format.UnsupportedFormatVersion, match="not complete a 0.4.0")
-    with refused as raised:
-        store_open.check_writable_format_version("0.4.0", source="source release X")
-    assert "carries no cpra_normal_form" not in str(raised.value)
-    with pytest.raises(store_format.UnsupportedFormatVersion, match="not complete a 0.4.0"):
-        store_open.completed_format_version(
-            "0.4.0", carries_regions=False, carries_cpra_normal_form=True
+def test_a_0_4_0_source_is_completed_to_0_4_0():
+    """A valid 0.4.0 release is one this build completes, to 0.4.0 (spec §21.4, #517): it keeps
+    its CPRA keys and ALT signs, so the completed stamp is 0.4.0 with or without regions."""
+    assert store_open.check_writable_format_version("0.4.0", source="source release X") == "0.4.0"
+    for regions in (False, True):
+        assert (
+            store_open.completed_format_version(
+                "0.4.0", carries_regions=regions, carries_cpra_normal_form=True
+            )
+            == "0.4.0"
         )
-    # the stamp check, given the real flag, calls a 0.4.0 stamp that declares its form right
+    # a 0.4.0 stamp without its form is still refused for the stamp, never completed
+    with pytest.raises(store_format.UnsupportedFormatVersion, match="carries no cpra_normal_form"):
+        store_open.completed_format_version("0.4.0", carries_regions=False)
     assert (
         store_open.check_format_version_stamp(
             "0.4.0", carries_regions=False, carries_cpra_normal_form=True
