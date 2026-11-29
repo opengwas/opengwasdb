@@ -956,6 +956,25 @@ def _with_zstd(software: object) -> dict[str, str]:
     return told
 
 
+def _require_agreement(
+    given: dict[str, Any], cpra: bool, sourced: Sourced, cutter: Cutter
+) -> None:
+    """Refuse a producer whose `sourced` disagrees with the store: a `cpra_normal_form` given
+    exactly for a CPRA table (ld-store §7), and the n and k the store thresholded with (§3)."""
+    if cpra != ("cpra_normal_form" in given):
+        raise ValueError(
+            "a CPRA table's producer gives a cpra_normal_form, and a sorted table's none "
+            f"(ld-store §7): this table is {'CPRA' if cpra else 'sorted'}, and the producer "
+            f"{'gives none' if cpra else 'gives one'}"
+        )
+    said = (sourced["panel"]["n"], sourced["adjustment"]["k"])
+    if said != (cutter.n, cutter.k):
+        raise ValueError(
+            f"provenance records n = {said[0]} and k = {said[1]}, but the store was "
+            f"thresholded at t_far for n = {cutter.n} and k = {cutter.k} (ld-store §3)"
+        )
+
+
 def provenance(
     sourced: Sourced,
     cutter: Cutter,
@@ -983,18 +1002,7 @@ def provenance(
     agree, giving a `cpra_normal_form` exactly for a CPRA table, or it is refused."""
     given = _only_what_the_producer_knows(sourced)
     cpra = names == layout.CPRA_INDEX
-    if cpra != ("cpra_normal_form" in given):
-        raise ValueError(
-            "a CPRA table's producer gives a cpra_normal_form, and a sorted table's none "
-            f"(ld-store §7): this table is {'CPRA' if cpra else 'sorted'}, and the producer "
-            f"{'gives none' if cpra else 'gives one'}"
-        )
-    said = (sourced["panel"]["n"], sourced["adjustment"]["k"])
-    if said != (cutter.n, cutter.k):
-        raise ValueError(
-            f"provenance records n = {said[0]} and k = {said[1]}, but the store was "
-            f"thresholded at t_far for n = {cutter.n} and k = {cutter.k} (ld-store §3)"
-        )
+    _require_agreement(given, cpra, sourced, cutter)
     given["software"] = _with_zstd(given["software"])
     derived: dict[str, Any] = {
         # The writer's table sets the version: a CPRA table is 0.3.0, a sorted one 0.2.0.
