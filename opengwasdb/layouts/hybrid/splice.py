@@ -2464,21 +2464,21 @@ def _surgery(
     return _added_report(plan, share)
 
 
-#: ADR 0037's `eaf` exception budget, which an added Analysis's share is reported
-#: against and never held to (ADR 0109 §5, ADR 0078).
-EAF_EXCEPTION_BUDGET = 0.02
-
-
 def _added_report(plan: SplicePlan, share: ExceptionShare) -> dict[str, Any]:
-    """Each added Analysis's `eaf` exception share, against the budget, and the
-    EAF-orientation verdict its build reached against SOURCE's baselines (§3, §5)."""
+    """Each added Analysis's `eaf` exception share, against ADR 0037's budget, which it is
+    reported against and never held to (§5, ADR 0078), and the EAF-orientation verdict
+    its build reached against SOURCE's baselines (§3). An Analysis with no `eaf` cell has
+    no share, and no verdict on the budget."""
+    from opengwasdb.encoding import EAF_EXCEPTION_BUDGET
+
     if plan.add is None:
         return {}
     shares = share.report(plan.added_ids)
     for row in plan.add.table.rows:
         entry = shares[row["analysis_id"]]
         entry.update({
-            "over_budget": bool((entry["eaf_exception_share"] or 0) > EAF_EXCEPTION_BUDGET),
+            "over_budget": (None if entry["eaf_exception_share"] is None
+                            else entry["eaf_exception_share"] > EAF_EXCEPTION_BUDGET),
             "eaf_orientation": row.get("eaf_orientation", ""),
             "eaf_orientation_r": row.get("eaf_orientation_r", ""),
             "eaf_orientation_n": row.get("eaf_orientation_n", ""),

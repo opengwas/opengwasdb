@@ -461,21 +461,11 @@ def build_dense_rho(
     positions = np.array([r.position for r in records], dtype=np.int64)
     thinned_rows = select_thinned_variants(chromosomes, positions, window_bp)
 
-    z = _observed_z(reader, thinned_rows)
-    overflow_only = (
-        _overflow_only_analyses(
-            reader, np.isfinite(z).any(axis=0), inner_chunk_of(root["z"])[0]
-        )
-        if is_component
-        else None
+    rho_flat, n_flat, found = _estimated_pairs(
+        reader, root, thinned_rows, 0, z_thresh=z_thresh, min_nulls=min_nulls,
+        n_workers=n_workers, overflow_only=is_component,
     )
-    z_nulls_zeroed, mask = _null_matrices(z, z_thresh)
-    A, B, C, n = _pairwise_sufficient_statistics(z_nulls_zeroed, mask)
-
-    rows, cols = packed_pairs(n_analyses)
-    A_flat, B_flat, C_flat, n_flat = A[rows, cols], B[rows, cols], C[rows, cols], n[rows, cols]
-
-    rho_flat = _estimate_all_pairs(A_flat, B_flat, C_flat, n_flat, z_thresh, min_nulls, n_workers)
+    overflow_only = found if is_component else None
 
     write_rho_group(
         release.path,
@@ -506,20 +496,33 @@ def estimate_added_pairs(
     so no kept pair is re-estimated (ADR 0109 §4, #522)."""
     release, _ = _rho_component(store_path)
     root = release.arrays()
-    reader = _grid_reader(release, root)
-    z = _observed_z(reader, np.asarray(thinned_rows, dtype=np.int64))
+    return _estimated_pairs(
+        _grid_reader(release, root), root, np.asarray(thinned_rows, dtype=np.int64),
+        first_added, z_thresh=z_thresh, min_nulls=min_nulls, n_workers=n_workers,
+    )
+
+
+def _estimated_pairs(
+    reader: DenseGridReader, root: Any, thinned_rows: np.ndarray, first: int, *,
+    z_thresh: float, min_nulls: int, n_workers: int, overflow_only: bool = True,
+) -> tuple[np.ndarray, np.ndarray, list[int]]:
+    """The one estimation pipeline both `build_dense_rho` and a splice's added pairs run:
+    every Analysis's observed z at `thinned_rows`, the pairs from row `first` of the
+    packed triangle on estimated, their `n_null`, and the Overflow-only Analyses from
+    `first` on (those before it are not looked for; none, unless `overflow_only`)."""
+    z = _observed_z(reader, thinned_rows)
     observed = np.isfinite(z).any(axis=0)
-    observed[:first_added] = True
-    overflow_only = _overflow_only_analyses(reader, observed, inner_chunk_of(root["z"])[0])
+    observed[:first] = True
+    alone = (_overflow_only_analyses(reader, observed, inner_chunk_of(root["z"])[0])
+             if overflow_only else [])
     z_nulls_zeroed, mask = _null_matrices(z, z_thresh)
     A, B, C, n = _pairwise_sufficient_statistics(z_nulls_zeroed, mask)
     rows, cols = packed_pairs(reader.n_analyses)
-    added = rows >= first_added
-    rows, cols = rows[added], cols[added]
+    rows, cols = rows[rows >= first], cols[rows >= first]
     rho = _estimate_all_pairs(
         A[rows, cols], B[rows, cols], C[rows, cols], n[rows, cols], z_thresh, min_nulls, n_workers
     )
-    return rho, n[rows, cols], overflow_only
+    return rho, n[rows, cols], alone
 
 
 # ── Query reader (facade support, PRD "Query API") ──────────────────────────

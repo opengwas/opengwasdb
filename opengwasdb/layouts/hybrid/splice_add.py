@@ -23,7 +23,6 @@ the union's (§4).
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -56,18 +55,6 @@ _ORIENTATION_SETTINGS = ("min_overlap", "min_variance", "allow_unverified")
 
 class AddRefused(ValueError):
     """An Increment `plan_add` refuses; `splice.py` raises it as a `SpliceError`."""
-
-
-@dataclass(frozen=True)
-class IndexImage:
-    """An axis's rows mapped onto another, -1 where a row has no image: the union axis's
-    two maps (§2) and a drop's, read as one shape by the surgery."""
-
-    old_to_new: np.ndarray
-
-    @property
-    def kept(self) -> np.ndarray:
-        return np.flatnonzero(self.old_to_new >= 0)
 
 
 @dataclass(frozen=True)
@@ -270,22 +257,6 @@ def refuse_fallback(
             "would impute a different set of Analyses than SOURCE's and the Increment's "
             "completions did (ADR 0109 §3)"
         )
-
-
-def read_table(root: OpenGWASDBStore) -> AnalysesTable:
-    """`root`'s `analyses.tsv` in `analysis_index` order, which must be 0..n-1."""
-    from opengwasdb.store_reader.analyses import read_analyses
-
-    table = read_analyses(root.analyses_path)
-    rows = sorted(table.rows, key=lambda row: int(row["analysis_index"]))
-    if [int(row["analysis_index"]) for row in rows] != list(range(len(rows))):
-        raise AddRefused(f"{root.analyses_path}: analysis_index is not 0..{len(rows) - 1}")
-    return AnalysesTable(fieldnames=table.fieldnames, rows=tuple(rows))
-
-
-def manifest_of(path: Path) -> dict[str, Any]:
-    data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
-    return data
 
 
 # ── the union axis (§2) ──────────────────────────────────────────────────────

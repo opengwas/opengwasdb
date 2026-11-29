@@ -765,3 +765,20 @@ def test_an_add_is_proven_again_with_its_attestation(
     ])
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["validate"]["ok"] is True
+
+
+def test_an_added_analysis_with_no_eaf_has_no_budget_verdict() -> None:
+    """The exception share is against ADR 0037's own budget (`encoding.EAF_EXCEPTION_BUDGET`);
+    with no eaf cell there is no share, and no verdict either way (#522 fix 10)."""
+    from types import SimpleNamespace
+
+    from opengwasdb.encoding import EAF_EXCEPTION_BUDGET
+    from opengwasdb.layouts.hybrid.splice_add import ExceptionShare
+
+    share = ExceptionShare(np.array([0, 100]), np.array([0, 3]))
+    plan = SimpleNamespace(added_ids=("x", "y"), add=SimpleNamespace(table=SimpleNamespace(
+        rows=({"analysis_id": "x"}, {"analysis_id": "y"}))))
+    report = splice._added_report(plan, share)
+    assert report["budget"] == EAF_EXCEPTION_BUDGET
+    assert report["analyses"]["x"]["over_budget"] is None
+    assert report["analyses"]["y"]["over_budget"] is (0.03 > EAF_EXCEPTION_BUDGET)
