@@ -571,14 +571,16 @@ def contig_lines(vcf: Path, accession: str) -> Iterator[str]:
 
 
 def index_contigs(vcf: Path) -> list[str]:
-    """Every contig ``vcf``'s index holds records on, in the index's order."""
-    import pysam
-
-    try:
-        with pysam.TabixFile(str(vcf)) as indexed:
-            return list(indexed.contigs)
-    except OSError as exc:
-        raise DbsnpError(f"{vcf}: no readable tabix index: {exc}") from exc
+    """Every contig ``vcf``'s index holds records on, in the index's order, as htslib's
+    ``tabix -l`` lists them (it ships beside bcftools)."""
+    tabix = shutil.which("tabix")
+    if tabix is None:
+        raise DbsnpError("tabix is not on PATH; the dev environment provides it with bcftools")
+    result = subprocess.run([tabix, "-l", str(vcf)], capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        message = result.stderr.strip() or "no diagnostic"
+        raise DbsnpError(f"{vcf}: no readable tabix index: {message}")
+    return result.stdout.split()
 
 
 def count_excluded_records(vcf: Path) -> dict[str, int]:

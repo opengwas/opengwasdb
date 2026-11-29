@@ -639,3 +639,14 @@ def test_rows_of_one_site_are_compared_by_their_whole_bytes(
     problem = dbsnp._site_alleles_problem(site, utf8, offsets)
     assert (problem is None) if expected is None else (expected in str(problem))
     assert (pairs == sorted(set(pairs))) == (unrising is None)
+
+
+def test_the_index_lists_its_contigs_and_a_missing_index_is_refused(
+    tmp_path: Path, vcf: Path
+) -> None:
+    assert dbsnp.index_contigs(vcf) == ["NC_000001.11", "NC_000002.12", "NT_187361.1"]
+    assert dbsnp.count_excluded_records(vcf) == {"NT_187361.1": 1}
+    bare = tmp_path / "bare.vcf.gz"
+    bare.write_bytes(vcf.read_bytes())
+    with pytest.raises(dbsnp.DbsnpError, match="no readable tabix index"):
+        dbsnp.index_contigs(bare)
