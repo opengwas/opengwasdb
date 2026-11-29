@@ -1,0 +1,534 @@
+"""Routing to CPRAs, signed for ALT (#517; spec §4.0 "Once per site", §5).
+
+`route_variants(..., cpra=...)` settles every placed site to its CPRA and carries, on
+each routing entry, the flip that signs its rows for ALT. Every expected value below is
+worked by hand: a reader signs its rows for the source-assembly A1 (the pair sorted),
+so the stored z is the source's z for its effect allele, negated exactly when that
+allele is the CPRA's REF.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from liftover_fixtures import write_two_strand_chain
+from ogquery.genome import ByteGenome, write_byte_genome
+
+from opengwasdb.build.liftover import LiftoverFailureError
+from opengwasdb.model.enums import StoredEffectScale
+from opengwasdb.readers.fake import FakeReader
+from opengwasdb.readers.interface import ReaderAssociation
+from opengwasdb.readers.orientation import flipped_for_alt, routed_swap
+from opengwasdb.readers.registry import SourceSpec
+from opengwasdb.variants.routing import LiftedUnion, route_variants
+from opengwasdb.variants.routing.cpra import (
+    CpraSettlement,
+    DeclarationsDisagree,
+    SiteDeclarations,
+    UndeclaredSighting,
+)
+
+#: Contig 1 by 1-based position: 4 is C, 9 is G, 13 is C.
+CONTIG_1 = "GATCAAAAGTCACACAGGTTACGTACGT"
+#: Contig 2 is the two-strand chain's reverse chain: hg19 chr2:p lifts to 1,000,001 - p,
+#: complemented. GRCh38 carries `A` at 999,001 (hg19 1,000), 998,001 (hg19 2,000) and
+#: 997,001 (hg19 3,000), `T` at 996,001 (hg19 4,000), 995,501 (hg19 4,500) and 1 (hg19
+#: 1,000,000); every other base is `C`.
+CONTIG_2_LENGTH = 1_000_000
+LIFTED_BASES = {
+    999_001: "A", 998_001: "A", 997_001: "A", 996_001: "T", 995_501: "T", 1: "T",
+}
+#: Contig 3 is the chain's forward chain, the identity: `C` but for `AAC` at 10,020-10,022.
+CONTIG_3_REPEAT = {10_020: "A", 10_021: "A", 10_022: "C"}
+
+_SOURCES: dict[str, FakeReader] = {}
+
+
+@pytest.fixture
+def genome(tmp_path: Path) -> Iterator[ByteGenome]:
+    contig_2 = bytearray(b"C" * CONTIG_2_LENGTH)
+    for position, base in LIFTED_BASES.items():
+        contig_2[position - 1] = ord(base)
+    contig_3 = bytearray(b"G" * CONTIG_2_LENGTH)
+    for position, base in CONTIG_3_REPEAT.items():
+        contig_3[position - 1] = ord(base)
+    path = tmp_path / "g.bytes"
+    write_byte_genome(
+        path, [("1", [CONTIG_1]), ("2", [bytes(contig_2)]), ("3", [bytes(contig_3)])],
+        assembly="GRCh38", provenance={},
+    )
+    with ByteGenome.open(path) as held:
+        assert held.fetch("1", 8, 9) == "G" and held.fetch("1", 3, 4) == "C"
+        assert [held.fetch("2", p - 1, p) for p in LIFTED_BASES] == list("AAATTT")
+        assert held.fetch("3", 10_018, 10_023) == "GAACG"
+        yield held
+
+
+def _association(
+    chrom: str, pos: int, other: str, effect: str, z_effect: float, eaf_effect: float
+) -> ReaderAssociation:
+    """A row as a reader yields it: signed for the source-assembly A1, the lesser allele."""
+    flipped = effect > other
+    z, eaf = (-z_effect, 1 - eaf_effect) if flipped else (z_effect, eaf_effect)
+    return ReaderAssociation(chrom, pos, other, effect, z, 0.1, StoredEffectScale.SD, eaf=eaf)
+
+
+def _source(name: str, assembly: str, rows: list[ReaderAssociation]) -> SourceSpec:
+    _SOURCES[name] = FakeReader(rows)
+    return SourceSpec(name, name, "fake", assembly, StoredEffectScale.SD)
+
+
+def _declared(
+    rows: list[ReaderAssociation], *, declared: bool, into: SiteDeclarations | None = None
+) -> SiteDeclarations:
+    """Each row's site noted as a builder notes it in Pass 1: every row of a source that
+    declares its `ref` the reference (``declared``), or of one that declares none."""
+    into = SiteDeclarations() if into is None else into
+    for row in rows:
+        into.note((row.chromosome, row.position, row.ref, row.alt), declared=declared)
+    return into
+
+
+def _stored(axis, table, rows: list[ReaderAssociation]) -> dict[str, tuple[float, float]]:
+    """Each routed row's stored (z, eaf), by the CPRA it reached."""
+    placed = table.route_column(rows).placed[0]
+    return {
+        axis[i]: (round(float(z), 6), round(float(e), 6))
+        for i, z, e in zip(placed.index.tolist(), placed.z, placed.eaf, strict=True)
+    }
+
+
+def test_the_flip_rule_is_the_effect_allele_being_ref() -> None:
+    assert flipped_for_alt(effect_is_alt=False) and not flipped_for_alt(effect_is_alt=True)
+    # A reader's flip and the site's compose: twice is none.
+    assert [routed_swap(r, a) for r in (False, True) for a in (False, True)] == [
+        True, False, False, True,
+    ]
+
+
+def test_each_row_is_stored_signed_for_alt(genome: ByteGenome, tmp_path: Path) -> None:
+    native = [
+        # 1:9 is G. Effect G is REF: stored for A, the source's z negated.
+        _association("1", 9, "A", "G", 2.0, 0.3),
+        # 1:4 is C. Effect T is ALT: stored as the source has it.
+        _association("1", 4, "C", "T", 1.5, 0.2),
+        # 1:13 is C, neither allele: dropped as allele_not_reference.
+        _association("1", 13, "A", "G", 1.0, 0.5),
+    ]
+    reverse = [
+        # hg19 2:1000 lifts to 999,001 on the reverse strand: C/T reads G/A, and GRCh38
+        # carries A there. Effect T reads A, which is REF: stored for G, negated.
+        _association("2", 1000, "C", "T", 2.0, 0.3),
+    ]
+    reverse_alt = [
+        # hg19 2:2000 lifts to 998,001: T/C reads A/G, GRCh38 A. Effect C reads G, which
+        # is ALT: stored as the source has it. (The 0.3 lift's own swap would have
+        # negated it, for the lifted ALID's A1, A.)
+        _association("2", 2000, "T", "C", 2.0, 0.3),
+        # hg19 2:3000 declares C its REF, which reads G at 997,001, where GRCh38 has A.
+        _association("2", 3000, "C", "T", 1.0, 0.5),
+    ]
+    sources = [
+        _source("native", "hg38", native),
+        _source("reverse", "hg19", reverse),
+        _source("reverse_alt", "hg19", reverse_alt),
+    ]
+    chain = write_two_strand_chain(tmp_path / "strands.chain")
+    declarations = _declared(native + reverse + reverse_alt[:1], declared=False)
+    _declared(reverse_alt[1:], declared=True, into=declarations)
+    routing = route_variants(
+        sources,
+        LiftedUnion(chain_file=chain),
+        readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, declarations),
+    )
+    assert routing.cpras == ["1:4:C:T", "1:9:G:A", "2:998001:A:G", "2:999001:A:G"]
+    assert routing.lifted_away == {
+        "1:13:A:G": "allele_not_reference",
+        "2:3000:C:T": "lift_reference_mismatch",
+    }
+    axis = routing.cpras
+    table = routing.table([axis])
+    assert _stored(axis, table, native) == {"1:9:G:A": (-2.0, 0.7), "1:4:C:T": (1.5, 0.2)}
+    assert _stored(axis, table, reverse) == {"2:999001:A:G": (-2.0, 0.7)}
+    assert _stored(axis, table, reverse_alt) == {"2:998001:A:G": (2.0, 0.3)}
+
+
+def test_a_cpra_routing_refuses_a_variant_reference(genome: ByteGenome) -> None:
+    from opengwasdb.variants.reference import VariantReference
+    from opengwasdb.variants.routing import FromReference
+
+    reference = VariantReference(
+        ["1:9:A:G"], {("1", 9, "A", "G"): "1:9:A:G"}, {}, explicit_source_keys=True,
+        reoriented=frozenset(),
+    )
+    with pytest.raises(ValueError, match="version-2 reference"):
+        route_variants(
+            [], FromReference(reference),
+            cpra=CpraSettlement(genome, SiteDeclarations()),
+        )
+
+
+def test_without_a_genome_the_routing_is_the_0_3_one(tmp_path: Path) -> None:
+    rows = [_association("1", 9, "A", "G", 2.0, 0.3)]
+    routing = route_variants(
+        [_source("native", "hg38", rows)], LiftedUnion(),
+        readers=lambda spec: _SOURCES[spec.path],
+    )
+    assert routing.alids == ["1:9:A:G"]
+    assert _stored(routing.alids, routing.table([routing.alids]), rows) == {
+        "1:9:A:G": (-2.0, 0.7)
+    }
+
+
+def test_a_lifted_indel_is_placed_by_its_span_and_signed_for_alt(
+    genome: ByteGenome, tmp_path: Path
+) -> None:
+    """hg19 chr2 lifts in reverse onto contig 2, which is `C` around 995,000, so hg19's
+    chr2 there is `G`. A declared GG>G at 5,000 reads CC>C at 995,000, re-anchored on
+    994,999 and left-shifted through the run of C onto the contig's first base, T:
+    2:1:TC:T. Its effect allele, the deletion, is ALT, so the source's z stands. A
+    declared AG>A at 6,000 reads CT>T, which GRCh38 does not carry."""
+    rows = [
+        # A reader signs an indel for its REF (the 0.3 A1): z and eaf negated.
+        ReaderAssociation("2", 5000, "GG", "G", -2.0, 0.1, StoredEffectScale.SD, eaf=0.7),
+        ReaderAssociation("2", 6000, "AG", "A", -1.0, 0.1, StoredEffectScale.SD, eaf=0.5),
+    ]
+    chain = write_two_strand_chain(tmp_path / "strands.chain")
+    routing = route_variants(
+        [_source("indels", "hg19", rows)],
+        LiftedUnion(chain_file=chain),
+        readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, _declared(rows, declared=True)),
+    )
+    assert routing.cpras == ["2:1:TC:T"]
+    assert routing.lifted_away == {"2:6000:AG:A": "lift_reference_mismatch"}
+    axis = routing.cpras
+    assert _stored(axis, routing.table([axis]), rows) == {"2:1:TC:T": (2.0, 0.3)}
+
+
+def test_a_lifted_indel_its_projection_drops_keeps_the_reason(
+    genome: ByteGenome, tmp_path: Path
+) -> None:
+    """Spec §4.0: a projection that fails is dropped with its reason, never admitted as
+    projected. hg19 2:1,000,000 is the reverse chain's target base 1 (T): a declared A>AC
+    there reads T>GT, which no base to its left can re-anchor, so it is
+    `allele_not_reference`, not the CPRA 2:1:T:GT."""
+    rows = [ReaderAssociation("2", 1_000_000, "A", "AC", 1.0, 0.1, StoredEffectScale.SD)]
+    routing = route_variants(
+        [_source("edge", "hg19", rows)],
+        LiftedUnion(chain_file=write_two_strand_chain(tmp_path / "strands.chain")),
+        readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, _declared(rows, declared=True)),
+    )
+    assert routing.lifted_away == {"2:1000000:A:AC": "allele_not_reference"}
+    assert routing.cpras == []
+
+
+def test_without_a_genome_a_lifted_indel_is_still_refused(tmp_path: Path) -> None:
+    from opengwasdb.build.liftover import IndelLiftRefused
+
+    rows = [ReaderAssociation("2", 5000, "GG", "G", -2.0, 0.1, StoredEffectScale.SD)]
+    with pytest.raises(IndelLiftRefused):
+        route_variants(
+            [_source("indels", "hg19", rows)],
+            LiftedUnion(chain_file=write_two_strand_chain(tmp_path / "strands.chain")),
+            readers=lambda spec: _SOURCES[spec.path],
+        )
+
+
+def test_each_entry_carries_whether_its_effect_allele_is_alt(
+    genome: ByteGenome, tmp_path: Path
+) -> None:
+    """Spec §5: whether a site's effect allele is ALT rides on its routing entry, beside
+    the flip Pass 2 applies (which composes it with the reader's own)."""
+    rows = [
+        _association("1", 9, "A", "G", 2.0, 0.3),  # effect G is 1:9's REF
+        _association("1", 4, "C", "T", 1.5, 0.2),  # effect T is ALT at 1:4 (C)
+    ]
+    routing = route_variants(
+        [_source("native", "hg38", rows)], LiftedUnion(),
+        readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, _declared(rows, declared=False)),
+    )
+    table = routing.table([routing.cpras])
+    # 1:9 A/G: the reader signed for A1 A, the effect is G (REF), stored for A (ALT):
+    # the reader's flip is the one needed, so no swap. 1:4 C/T: the reader signed for C
+    # (REF) though its effect T is ALT, so Pass 2 swaps it back.
+    assert table.entry(("1", 9, "A", "G")) == (1, 0, False, False)
+    assert table.entry(("1", 4, "C", "T")) == (0, 0, True, True)
+    assert table.entry(("1", 5, "C", "T")) is None
+
+
+def test_a_0_3_routing_carries_no_effect_is_alt_and_names_no_cpras(tmp_path: Path) -> None:
+    rows = [_association("1", 9, "A", "G", 2.0, 0.3)]
+    routing = route_variants(
+        [_source("native", "hg38", rows)], LiftedUnion(),
+        readers=lambda spec: _SOURCES[spec.path],
+    )
+    with pytest.raises(ValueError, match="read alids"):
+        _ = routing.cpras
+    with pytest.raises(ValueError, match="read reached_alids"):
+        _ = routing.reached_cpras
+    with pytest.raises(ValueError, match="read observed_alids"):
+        _ = routing.observed_cpras
+    assert routing.reached_alids == routing.observed_alids == {"1:9:A:G"}
+    assert routing.table([routing.alids]).entry(("1", 9, "A", "G")) == (0, 0, False, None)
+
+
+def test_a_cpra_routing_refuses_to_call_its_keys_alids(genome: ByteGenome) -> None:
+    """Every name for the routing's keys says which kind they are: a CPRA routing's are
+    `cpras`, `reached_cpras` and `observed_cpras`, and the 0.3 names refuse."""
+    rows = [_association("1", 9, "A", "G", 2.0, 0.3)]
+    routing = route_variants(
+        [_source("native", "hg38", rows)], LiftedUnion(),
+        readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, _declared(rows, declared=False)),
+    )
+    with pytest.raises(ValueError, match="read cpras"):
+        _ = routing.alids
+    with pytest.raises(ValueError, match="read reached_cpras"):
+        _ = routing.reached_alids
+    with pytest.raises(ValueError, match="read observed_cpras"):
+        _ = routing.observed_alids
+    # Undeclared, A/G at GRCh38's G forms 1:9:G:A.
+    assert routing.reached_cpras == routing.observed_cpras == {"1:9:G:A"}
+
+
+def test_every_reader_and_site_flip_on_the_reverse_route(
+    genome: ByteGenome, tmp_path: Path
+) -> None:
+    """All four `routed_swap` cases on reverse-lifted SNVs, each worked by hand. A reader
+    signs for the sorted A1 of the hg19 pair; the chain complements each allele."""
+    rows = [
+        # A1 C is the source's other allele: reader flipped. C/T reads G/A at 999,001
+        # (A): effect T reads A, REF. (reader flipped, effect REF): stored for G, negated.
+        _association("2", 1000, "C", "T", 2.0, 0.3),
+        # T/C reads A/G at 998,001 (A); A1 C is the effect: not flipped; effect G is ALT.
+        _association("2", 2000, "T", "C", 2.0, 0.3),
+        # A/C reads T/G at 996,001 (T); A1 A is the other: flipped; effect G is ALT.
+        _association("2", 4000, "A", "C", 2.0, 0.3),
+        # G/A reads C/T at 995,501 (T); A1 A is the effect: not flipped; effect T is REF.
+        _association("2", 4500, "G", "A", 2.0, 0.3),
+    ]
+    routing = route_variants(
+        [_source("reverse", "hg19", rows)],
+        LiftedUnion(chain_file=write_two_strand_chain(tmp_path / "strands.chain")),
+        readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, _declared(rows, declared=False)),
+    )
+    axis = routing.cpras
+    table = routing.table([axis])
+    entries = [table.entry((r.chromosome, r.position, r.ref, r.alt)) for r in rows]
+    reader_flipped = [r.ref < r.alt for r in rows]  # the reader's A1 is the other allele
+    assert [(f, e.effect_is_alt) for f, e in zip(reader_flipped, entries, strict=True)] == [
+        (True, False), (False, True), (True, True), (False, False),
+    ]  # every case of routed_swap
+    assert [e.swap for e in entries] == [False, False, True, True]
+    assert _stored(axis, table, rows) == {
+        "2:999001:A:G": (-2.0, 0.7),  # effect REF: negated
+        "2:998001:A:G": (2.0, 0.3),  # effect ALT: as the source has it
+        "2:996001:T:G": (2.0, 0.3),  # effect ALT
+        "2:995501:T:C": (-2.0, 0.7),  # effect REF
+    }
+
+
+def test_two_spellings_of_one_lifted_indel_meet_at_one_cpra(
+    genome: ByteGenome, tmp_path: Path
+) -> None:
+    """Spec §4.0: a lift collision is judged on the lift's placement, before
+    normalisation. hg19 3:10020:AAC:AA and 3:10021:AC:A are placed apart by the forward
+    chain (the identity), so they do not collide; both are the deletion of 10,022's C,
+    3:10021:AC:A, and their rows meet there."""
+    rows = [
+        ReaderAssociation("3", 10_020, "AAC", "AA", -1.0, 0.1, StoredEffectScale.SD),
+        ReaderAssociation("3", 10_021, "AC", "A", -1.0, 0.1, StoredEffectScale.SD),
+    ]
+    routing = route_variants(
+        [_source("spellings", "hg19", rows)],
+        LiftedUnion(chain_file=write_two_strand_chain(tmp_path / "strands.chain")),
+        readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, _declared(rows, declared=True)),
+    )
+    assert routing.lift_drops.sources == ()
+    assert routing.lifted_away == {}
+    assert routing.cpras == ["3:10021:AC:A"]
+    table = routing.table([routing.cpras])
+    assert [table.entry((r.chromosome, r.position, r.ref, r.alt)) for r in rows] == [
+        (0, 0, True, True), (0, 0, True, True),
+    ]
+
+
+def _two_block_chain(path: Path) -> Path:
+    """hg19 chr3 onto GRCh38 chr3, forward, in two blocks with a 10-base gap on both sides
+    after source base 5,000: a span across 5,000-5,001 lies in no one block."""
+    size = 1_000_000
+    path.write_text(
+        f"chain 1000 chr3 {size} + 0 {size} chr3 {size} + 0 {size} 1\n"
+        f"5000 10 10\n{size - 5010}\n\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_an_indel_the_chain_places_nowhere_keeps_lift_unmapped(
+    genome: ByteGenome, tmp_path: Path
+) -> None:
+    """Spec §4.1: a site the chain places nowhere is `lift_unmapped`. A span across two
+    blocks is such a site, and keeps that reason through the routing rather than reaching
+    Admission as `off_axis`; an SNV beside it lifts."""
+    rows = [
+        ReaderAssociation("3", 5_000, "GG", "G", -1.0, 0.1, StoredEffectScale.SD),
+        _association("3", 4_000, "G", "A", 1.0, 0.5),
+    ]
+    routing = route_variants(
+        [_source("crossing", "hg19", rows)],
+        LiftedUnion(chain_file=_two_block_chain(tmp_path / "two-block.chain"),
+                    failure_threshold=0.9),
+        readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, _declared(rows, declared=True)),
+    )
+    assert routing.lifted_away == {"3:5000:GG:G": "lift_unmapped"}
+    assert routing.cpras == ["3:4000:G:A"]
+
+
+def test_an_snv_the_chain_places_nowhere_keeps_lift_unmapped(
+    genome: ByteGenome, tmp_path: Path
+) -> None:
+    """Spec §4.1, as the indel test above: an SNV in the chain's gap, and a two-base
+    substitution across its block boundary, are placed nowhere, and reach Admission as
+    `lift_unmapped`, not `off_axis`. Each still counts against the failure threshold."""
+    rows = [
+        _association("3", 5_005, "G", "A", 1.0, 0.5),
+        ReaderAssociation("3", 5_000, "GG", "AC", -1.0, 0.1, StoredEffectScale.SD),
+        _association("3", 4_000, "G", "A", 1.0, 0.5),
+    ]
+    union = LiftedUnion(
+        chain_file=_two_block_chain(tmp_path / "two-block.chain"), failure_threshold=0.9
+    )
+    routing = route_variants(
+        [_source("gap", "hg19", rows)], union,
+        readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, _declared(rows, declared=True)),
+    )
+    assert routing.lifted_away == {
+        "3:5005:G:A": "lift_unmapped", "3:5000:GG:AC": "lift_unmapped",
+    }
+    assert routing.cpras == ["3:4000:G:A"]
+    with pytest.raises(LiftoverFailureError, match=r"\(2/3\)"):
+        route_variants(
+            [_source("gap", "hg19", rows)],
+            LiftedUnion(chain_file=union.chain_file, failure_threshold=0.5),
+            readers=lambda spec: _SOURCES[spec.path],
+            cpra=CpraSettlement(genome, _declared(rows, declared=True)),
+        )
+
+
+def _declared_both_ways(
+    order: str, pos: int = 9, other: str = "A", effect: str = "G"
+) -> tuple[list[SourceSpec], SiteDeclarations]:
+    """One SNV tuple in two sources: one declares its `ref` (``other``) the reference,
+    the other declares nothing. By default A/G at 1:9, where GRCh38 is G: declared, it is
+    `ref_mismatch`; undeclared, it would form 1:9:G:A. ``order`` says which source is
+    read, and noted, first."""
+    declared_rows = [_association("1", pos, other, effect, 2.0, 0.3)]
+    undeclared_rows = [_association("1", pos, other, effect, 1.0, 0.4)]
+    pair = [
+        (_source("declares", "hg38", declared_rows), declared_rows, True),
+        (_source("silent", "hg38", undeclared_rows), undeclared_rows, False),
+    ]
+    if order == "undeclared first":
+        pair.reverse()
+    declarations = SiteDeclarations()
+    for _spec, rows, declared in pair:
+        _declared(rows, declared=declared, into=declarations)
+    return [spec for spec, _rows, _declared_ in pair], declarations
+
+
+@pytest.mark.parametrize("order", ["declared first", "undeclared first"])
+def test_a_declared_mismatch_is_never_hidden_by_an_undeclared_sighting(
+    genome: ByteGenome, order: str
+) -> None:
+    """Spec §4.0: which allele a source declares the reference is part of its site. A
+    tuple settled two ways cannot be routed by one entry, whichever source comes first."""
+    sources, declarations = _declared_both_ways(order)
+    assert declarations(("1", 9, "A", "G")) == (True, False)
+    with pytest.raises(DeclarationsDisagree, match="1:9:A:G"):
+        route_variants(
+            sources, LiftedUnion(), readers=lambda spec: _SOURCES[spec.path],
+            cpra=CpraSettlement(genome, declarations),
+        )
+
+
+@pytest.mark.parametrize("order", ["declared first", "undeclared first"])
+def test_sightings_that_both_drop_are_no_disagreement(genome: ByteGenome, order: str) -> None:
+    """1:3 is T. A source declaring A of A/C the reference contradicts GRCh38
+    (`ref_mismatch`); one declaring neither offers no allele GRCh38 carries
+    (`allele_not_reference`). Both drop, so nothing disagrees about what is routed: the
+    build goes on, whichever source is read first, and the routing keeps each
+    declaration's reason for the tuple, so slice 6 can count each source's rows under
+    its own. Until Pass 2 can tell a row's declaration, the key's rows are counted under
+    the declared sighting's reason, whichever source came first."""
+    sources, declarations = _declared_both_ways(order, pos=3, other="A", effect="C")
+    assert declarations(("1", 3, "A", "C")) == (True, False)
+    routing = route_variants(
+        sources, LiftedUnion(),
+        readers=lambda spec: _SOURCES[spec.path], cpra=CpraSettlement(genome, declarations),
+    )
+    assert routing.cpras == []
+    assert routing.drops_by_declaration == {
+        ("1:3:A:C", True): "ref_mismatch", ("1:3:A:C", False): "allele_not_reference",
+    }
+    assert routing.lifted_away == {"1:3:A:C": "ref_mismatch"}
+
+
+def test_every_site_s_drop_is_kept_by_its_declaration(genome: ByteGenome) -> None:
+    """A tuple sighted under one declaration that drops is in `drops_by_declaration`
+    too: the record slice 6 counts by is every dropped sighting, not only the disputed."""
+    rows = [_association("1", 9, "A", "G", 2.0, 0.3), _association("1", 4, "C", "T", 1.0, 0.4)]
+    routing = route_variants(
+        [_source("declares", "hg38", rows)], LiftedUnion(),
+        readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, _declared(rows, declared=True)),
+    )
+    assert routing.cpras == ["1:4:C:T"]
+    assert routing.drops_by_declaration == {("1:9:A:G", True): "ref_mismatch"}
+    assert routing.lifted_away == {"1:9:A:G": "ref_mismatch"}
+
+
+def test_a_site_with_no_declaration_is_refused_never_dropped(genome: ByteGenome) -> None:
+    """A declarations callable that answers nothing for a site would leave it settled
+    under no declaration, so neither routed nor dropped with a reason: refused."""
+    rows = [_association("1", 4, "C", "T", 2.0, 0.3)]
+    with pytest.raises(UndeclaredSighting, match="1:4:C:T"):
+        route_variants(
+            [_source("native", "hg38", rows)], LiftedUnion(),
+            readers=lambda spec: _SOURCES[spec.path],
+            cpra=CpraSettlement(genome, lambda site: ()),
+        )
+
+
+def test_sightings_that_agree_route_as_one(genome: ByteGenome) -> None:
+    """1:4 is C: declared or not, C/T settles to 1:4:C:T, effect T ALT."""
+    declared_rows = [_association("1", 4, "C", "T", 2.0, 0.3)]
+    undeclared_rows = [_association("1", 4, "C", "T", 1.0, 0.4)]
+    declarations = _declared(declared_rows, declared=True)
+    _declared(undeclared_rows, declared=False, into=declarations)
+    routing = route_variants(
+        [_source("declares", "hg38", declared_rows), _source("silent", "hg38", undeclared_rows)],
+        LiftedUnion(), readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, declarations),
+    )
+    assert routing.cpras == ["1:4:C:T"]
+
+
+def test_a_site_no_sighting_declared_either_way_is_refused(genome: ByteGenome) -> None:
+    rows = [_association("1", 4, "C", "T", 2.0, 0.3)]
+    with pytest.raises(UndeclaredSighting, match="1:4:C:T"):
+        route_variants(
+            [_source("native", "hg38", rows)], LiftedUnion(),
+            readers=lambda spec: _SOURCES[spec.path],
+            cpra=CpraSettlement(genome, SiteDeclarations()),
+        )

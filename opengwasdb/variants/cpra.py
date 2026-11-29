@@ -1,0 +1,333 @@
+"""The engine's variant key from format 0.4.0: a source site's CPRA, or why it has none.
+
+Spec §4.0, ADR 0108 §7. A CPRA is formed by ogquery's `to_cpra` and nowhere else: this
+module asks it, once per distinct source site, and turns its answer into what a build
+needs. A site that forms one gets its CPRA and whether the source's effect allele is ALT
+(`effect_is_alt`, which rides on the site's routing entry, spec §5). A site that forms
+none gets the Admission reason its rows are dropped and counted under (`admission/17`),
+by spec §4.0's table: `to_cpra`'s status, the site's shape, and whether it was lifted.
+
+The genome is a required keyword (ADR 0108 §7), so a caller that forgets it fails at
+type-check and at run time. `settle_sites` is the bulk form a build calls on its union:
+its SNVs go to ogquery's `to_cpra_snvs` (`settle_snvs`), one call per primary contig,
+which reads each distinct position once and gives `to_cpra`'s answer row for row; each
+distinct substitution and indel is settled by `to_cpra` once. ogquery spells every
+CPRA: nothing here forms one.
+
+In the 0.3 series a key was the ALID (`opengwasdb.variants.normalise`), which this
+replaces for a 0.4.0 build; the readers' ALID orientation stays an intermediate until
+the panels and LD Stores are CPRA too (#517's later slices, #462).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Iterable, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Literal, Protocol, assert_never
+
+import numpy as np
+import numpy.typing as npt
+from ogquery.cpra import DECLARED_REF_CODES, CpraStatus, ReferenceSequence, to_cpra, to_cpra_snvs
+from ogquery.identity import is_primary_contig, normalise_allele, normalise_chromosome
+
+from opengwasdb.store_reader.identity import VariantNormalisationError
+from opengwasdb.variants.normalise import LiftedOffPrimary, UndeclaredReference
+
+#: Which of a site's two alleles its source declares the genome's reference, if either.
+Declared = Literal["effect", "other"] | None
+
+
+class CpraDrop(StrEnum):
+    """The Admission reason a site that forms no CPRA is dropped and counted under (spec
+    §4.0's table): the five `admission/17` adds, and the two older ones the table names.
+    Each value is `opengwasdb.admission.rules.Reason`'s own string, which this layer
+    cannot import; a test holds the two equal."""
+
+    REF_MISMATCH = "ref_mismatch"
+    ALLELE_NOT_REFERENCE = "allele_not_reference"
+    INDEL_REFERENCE_MISMATCH = "indel_reference_mismatch"
+    LIFT_REFERENCE_MISMATCH = "lift_reference_mismatch"
+    CONTIG_NOT_PRIMARY = "contig_not_primary"
+    INDEL_REFERENCE_UNDECLARED = UndeclaredReference.reason
+    LIFT_OFF_PRIMARY = LiftedOffPrimary.reason
+
+
+REF_MISMATCH = CpraDrop.REF_MISMATCH
+ALLELE_NOT_REFERENCE = CpraDrop.ALLELE_NOT_REFERENCE
+INDEL_REFERENCE_MISMATCH = CpraDrop.INDEL_REFERENCE_MISMATCH
+LIFT_REFERENCE_MISMATCH = CpraDrop.LIFT_REFERENCE_MISMATCH
+CONTIG_NOT_PRIMARY = CpraDrop.CONTIG_NOT_PRIMARY
+
+
+class CpraGenome(ReferenceSequence, Protocol):
+    """What CPRA formation reads: `ogquery.genome.ByteGenome`, as a build opens it."""
+
+    @property
+    def contigs(self) -> tuple[str, ...]: ...
+
+    def length(self, chrom: str) -> int: ...
+
+    def bases(self, chrom: str, positions: npt.ArrayLike) -> npt.NDArray[np.uint8]: ...
+
+
+class GenomeLacksContig(ValueError):
+    """A primary contig the genome does not hold: an incomplete genome, never a drop."""
+
+
+@dataclass(frozen=True, slots=True)
+class SourceSite:
+    """One distinct source site (spec §4.0): where the source places it, its effect and
+    other alleles as the source spells them, which one it declares the reference (if
+    either), and whether its position was projected from another assembly by a lift.
+
+    A lifted site's ``chromosome``, ``position`` and alleles are the projected ones, on
+    GRCh38; its reverse-strand alleles are already complemented (spec §4.0, §5).
+    ``declared`` and ``lifted`` have no default: a site whose source declares nothing
+    says so (``declared=None``), so a forgotten declaration fails where it is made."""
+
+    chromosome: str
+    position: int
+    effect: str
+    other: str
+    declared: Declared = field(kw_only=True)
+    lifted: bool = field(kw_only=True)
+
+
+@dataclass(frozen=True, slots=True)
+class CpraVerdict:
+    """A site's CPRA and whether its effect allele is ALT, or the reason it has none.
+
+    Exactly one of ``cpra`` and ``reason`` is set; ``ref``, ``alt`` and
+    ``effect_is_alt`` are set with ``cpra``."""
+
+    cpra: str | None
+    ref: str | None
+    alt: str | None
+    effect_is_alt: bool | None
+    reason: CpraDrop | None
+
+    @property
+    def formed(self) -> bool:
+        return self.cpra is not None
+
+
+#: `to_cpra`'s name for the allele a site declares the reference: its effect allele is
+#: `to_cpra`'s ``a1``, its other allele ``a2``.
+_DECLARED_REF: dict[Declared, Literal["a1", "a2"] | None] = {
+    "effect": "a1", "other": "a2", None: None,
+}
+
+
+def _dropped(reason: CpraDrop) -> CpraVerdict:
+    return CpraVerdict(None, None, None, None, reason)
+
+
+def canonical_cpra(
+    chromosome: str,
+    position: int,
+    effect: str,
+    other: str,
+    *,
+    genome: CpraGenome,
+    declared: Declared,
+    lifted: bool,
+) -> CpraVerdict:
+    """The CPRA of one source site, or the Admission reason it has none (spec §4.0).
+
+    ``declared`` names the allele the source declares the reference, or is None where it
+    declares neither; it has no default, so a caller says which (ADR 0108 §7).
+
+    Malformed alleles (empty, outside A/C/G/T, the two alike) raise ogquery's
+    identity errors: a reader drops such a row before it reaches a site. A primary
+    contig ``genome`` does not hold raises `GenomeLacksContig`."""
+    site = SourceSite(chromosome, position, effect, other, declared=declared, lifted=lifted)
+    return _settle(site, genome)
+
+
+def settle_sites(
+    sites: Iterable[SourceSite], *, genome: CpraGenome
+) -> dict[SourceSite, CpraVerdict]:
+    """`canonical_cpra` of every distinct site in ``sites``, each settled once: the SNVs
+    in bulk (`settle_snvs`), every other site by `to_cpra` against ``genome``."""
+    distinct = list(dict.fromkeys(sites))
+    snvs = [site for site in distinct if _is_snv(site)]
+    settled = dict(zip(snvs, settle_snvs(SnvSites.of(snvs), genome=genome).verdicts(),
+                       strict=True))
+    for site in distinct:
+        if site not in settled:
+            settled[site] = _settle(site, genome)
+    return {site: settled[site] for site in distinct}
+
+
+def _settle(
+    site: SourceSite, genome: CpraGenome, sequence: ReferenceSequence | None = None
+) -> CpraVerdict:
+    label = held_label(site.chromosome, genome)
+    return _decided(site, label, genome if sequence is None else sequence)
+
+
+def _decided(site: SourceSite, label: str | None, sequence: ReferenceSequence) -> CpraVerdict:
+    """`to_cpra`'s verdict on ``site``, whose primary contig is ``label`` (None: off it)."""
+    if label is None:
+        return _dropped(CpraDrop.LIFT_OFF_PRIMARY if site.lifted else CONTIG_NOT_PRIMARY)
+    effect, other = normalise_allele(site.effect), normalise_allele(site.other)
+    result = to_cpra(
+        label, site.position, effect, other,
+        sequence=sequence,
+        declared_ref=_DECLARED_REF[site.declared],
+    )
+    if result.status is CpraStatus.OK:
+        return CpraVerdict(result.cpra, result.ref, result.alt, result.a1_is_alt, None)
+    return _dropped(_reason(result.status, site, indel=len(effect) != len(other)))
+
+
+def held_label(
+    chromosome: str, genome: CpraGenome, held: Collection[str] | None = None
+) -> str | None:
+    """The site's primary contig label, or None for a site on any other contig."""
+    try:
+        label = normalise_chromosome(chromosome)
+    except VariantNormalisationError:
+        return None
+    if not is_primary_contig(label):
+        return None
+    if label not in (genome.contigs if held is None else held):
+        raise GenomeLacksContig(
+            f"{chromosome}: the reference genome holds no primary contig {label} (it holds "
+            f"{', '.join(genome.contigs)}); a CPRA build reads a whole primary assembly"
+        )
+    return label
+
+
+#: The one-base alleles an SNV's bulk path takes, in either case.
+_ONE_BASE = frozenset("ACGTacgt")
+
+
+def _is_snv(site: SourceSite) -> bool:
+    return site.effect in _ONE_BASE and site.other in _ONE_BASE
+
+
+class FormedIsNoDrop(ValueError):
+    """`to_cpra` formed a CPRA, which no Admission reason names: a caller's bug."""
+
+
+def drop_reason(status: CpraStatus, *, lifted: bool, indel: bool) -> CpraDrop:
+    """Spec §4.0's mapping of a `to_cpra` status onto the table's Admission reasons, by
+    the site's shape and whether it was lifted: every status that forms none has one, and
+    `CpraStatus.OK`, which forms one, raises (`FormedIsNoDrop`). A status ogquery adds
+    fails type-checking here until it is mapped."""
+    match status:
+        case CpraStatus.REF_MISMATCH:
+            if lifted:
+                return CpraDrop.LIFT_REFERENCE_MISMATCH
+            return CpraDrop.INDEL_REFERENCE_MISMATCH if indel else CpraDrop.REF_MISMATCH
+        case CpraStatus.INDEL_UNRESOLVED:
+            return CpraDrop.INDEL_REFERENCE_UNDECLARED
+        case CpraStatus.ALLELE_NOT_REFERENCE | CpraStatus.OFF_SEQUENCE:
+            return CpraDrop.ALLELE_NOT_REFERENCE
+        case CpraStatus.OK:
+            raise FormedIsNoDrop("a formed CPRA is not dropped: it has no Admission reason")
+        case _:
+            assert_never(status)
+
+
+def _reason(status: CpraStatus, site: SourceSite, *, indel: bool) -> CpraDrop:
+    return drop_reason(status, lifted=site.lifted, indel=indel)
+
+
+# -- SNVs in bulk ------------------------------------------------------------------------
+
+#: ogquery's declaration code for each `Declared`: the effect allele is `to_cpra`'s
+#: ``a1`` and the other ``a2``.
+_DECLARED_CODE = {declared: DECLARED_REF_CODES[name] for declared, name in _DECLARED_REF.items()}
+
+
+@dataclass(frozen=True)
+class SnvSites:
+    """SNV sites as parallel arrays: each one's chromosome (as spelt), 1-based position,
+    effect and other alleles (one ASCII byte each, any case), its declaration
+    (`DECLARED_REF_CODES`' code for `to_cpra`'s ``a1``, the effect allele, and ``a2``,
+    the other), and whether a lift placed it."""
+
+    chromosome: npt.NDArray[np.object_]
+    position: npt.NDArray[np.int64]
+    effect: npt.NDArray[np.uint8]
+    other: npt.NDArray[np.uint8]
+    declared: npt.NDArray[np.uint8]
+    lifted: npt.NDArray[np.bool_]
+
+    @classmethod
+    def of(cls, sites: Sequence[SourceSite]) -> SnvSites:
+        """``sites``, each an SNV, as columns."""
+        return cls(
+            np.asarray([s.chromosome for s in sites], dtype=object),
+            np.asarray([s.position for s in sites], dtype=np.int64),
+            np.frombuffer("".join(s.effect for s in sites).encode("ascii"), dtype=np.uint8),
+            np.frombuffer("".join(s.other for s in sites).encode("ascii"), dtype=np.uint8),
+            np.asarray([_DECLARED_CODE[s.declared] for s in sites], dtype=np.uint8),
+            np.asarray([s.lifted for s in sites], dtype=bool),
+        )
+
+
+@dataclass(frozen=True)
+class SnvVerdicts:
+    """Each SNV's verdict: ``cpra`` (as ogquery spelt it; None where none is formed), its
+    ``ref`` and ``alt`` as ogquery answered them (ASCII bytes; 0 where none is formed),
+    ``effect_is_alt`` (False where none is formed) and ``reason``, the `CpraDrop` of a
+    site that forms none (None where one is formed)."""
+
+    cpra: npt.NDArray[np.object_]
+    ref: npt.NDArray[np.uint8]
+    alt: npt.NDArray[np.uint8]
+    effect_is_alt: npt.NDArray[np.bool_]
+    reason: npt.NDArray[np.object_]
+
+    def verdicts(self) -> list[CpraVerdict]:
+        """Each row as `canonical_cpra` gives it."""
+        out = []
+        for cpra, ref, alt, is_alt, reason in zip(
+            self.cpra.tolist(), self.ref.tolist(), self.alt.tolist(),
+            self.effect_is_alt.tolist(), self.reason.tolist(), strict=True,
+        ):
+            if cpra is None:
+                out.append(_dropped(reason))
+                continue
+            out.append(CpraVerdict(cpra, chr(ref), chr(alt), is_alt, None))
+        return out
+
+
+def settle_snvs(sites: SnvSites, *, genome: CpraGenome) -> SnvVerdicts:
+    """`canonical_cpra` of every SNV in ``sites``, in bulk, site for site the same.
+
+    Each chromosome spelling is judged once (`held_label`), so `chr1` and `1` are one
+    contig, and ogquery's `to_cpra_snvs` is asked once per primary contig: it reads each
+    distinct position of the contig once and decides every row as `to_cpra` does. A
+    status is mapped to its Admission reason by `drop_reason`, as for any site."""
+    n = len(sites.position)
+    cpra = np.full(n, None, dtype=object)
+    ref, alt = np.zeros(n, dtype=np.uint8), np.zeros(n, dtype=np.uint8)
+    effect_is_alt = np.zeros(n, dtype=bool)
+    reason = np.full(n, None, dtype=object)
+    held = frozenset(genome.contigs)
+    spellings, spelling = np.unique(sites.chromosome.astype(str), return_inverse=True)
+    labels = [held_label(str(spelt), genome, held) for spelt in spellings]
+    label_of_row = np.asarray(labels, dtype=object)[spelling.reshape(-1)]
+    off = np.asarray([label is None for label in labels], dtype=bool)[spelling.reshape(-1)]
+    reason[off & ~sites.lifted] = CpraDrop.CONTIG_NOT_PRIMARY
+    reason[off & sites.lifted] = CpraDrop.LIFT_OFF_PRIMARY
+    for label in sorted({label for label in labels if label is not None}):
+        at = np.flatnonzero(label_of_row == label)
+        answer = to_cpra_snvs(
+            label, sites.position[at], sites.effect[at], sites.other[at], sites.declared[at],
+            genome=genome,
+        )
+        cpra[at], ref[at], alt[at] = answer.cpra, answer.ref, answer.alt
+        effect_is_alt[at] = answer.a1_is_alt
+        for status in set(answer.status.tolist()) - {CpraStatus.OK}:
+            dropped = answer.status == status
+            lifted = sites.lifted[at]
+            for was_lifted in (False, True):
+                rows = at[dropped & (lifted == was_lifted)]
+                reason[rows] = drop_reason(status, lifted=was_lifted, indel=False)
+    return SnvVerdicts(cpra, ref, alt, effect_is_alt, reason)

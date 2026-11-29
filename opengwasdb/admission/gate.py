@@ -251,7 +251,7 @@ def _by_reason(
         elif key in lift_ambiguous:
             held[Reason.LIFT_AMBIGUOUS].append(key)
         elif key in lifted_away:
-            held[Reason(lifted_away[key])].append(key)
+            held.setdefault(Reason(lifted_away[key]), []).append(key)
         else:
             held[Reason.OFF_AXIS].append(key)
     return held

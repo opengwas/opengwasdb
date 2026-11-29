@@ -39,7 +39,7 @@ Every reference-first ALID is formed by `variants.normalise.canonical_alid` (ADR
 GRCh38 does not carry is a REF mismatch: counted, listed and excluded. The rest are
 normalised by `bcftools norm -f <GRCh38> -m-any -c e` (a mismatch would abort it)
 and, as an independent check and for question 2, by the owner's trim
-(`variants.left_align.trim_alleles`) and this script's own `rolls`: an indel's
+(`ogquery.cpra.trim_alleles`) and this script's own `rolls`: an indel's
 minimal form, how far it shifts left (VCF's left shift) and right (SPDI/VRS full
 justification spans both). On the one row set, each normal form's respelt and
 widened rows are counted. Merges count the distinct
@@ -60,7 +60,7 @@ completion-added or no-source row, the Store Reader reads both rows' cells: the
 Analyses with an observed cell on one spelling and an imputed cell on the other.
 
 `rolls` is a measurement-only helper: SPDI/VRS full justification has no owner in
-`opengwasdb/`, and VCF's left shift is `variants.left_align.normalise_indel`'s.
+`opengwasdb/`, and VCF's left shift is `ogquery.cpra.normalise_indel`'s.
 
 The process cap: the parent, at most 7 pool workers and one `bcftools` per worker
 make at most 15 processes; no other child runs while the pool does.
@@ -97,6 +97,7 @@ from pathlib import Path
 from typing import Any
 
 import pysam
+from ogquery.cpra import trim_alleles
 
 from benchmarks._artifact import LoadSampler, artifact_header, labelled_stores, write_artifact
 from opengwasdb.build.liftover import IndelLiftRefused, lifted_rows
@@ -114,7 +115,6 @@ from opengwasdb.store_reader.identity import (
     is_primary_contig,
     normalise_chromosome,
 )
-from opengwasdb.variants.left_align import trim_alleles
 from opengwasdb.variants.legacy_table import iter_variant_records
 from opengwasdb.variants.normalise import canonical_alid, sorted_alid_alleles
 

@@ -19,6 +19,6 @@
   the default `--on-rsid-conflict refuse` a dispute among the sources refuses even
   at a variant the reference names (`drop` keeps the reference's name there).
   **It costs Pass 1:** measured on OGS-00004, about 13.5 min of a 44 min build
-  (~30 %); on OGS-00005, about 7 of 31 min. Hybrid checkpoint format 8: a format-6 or format-7
-  checkpoint is refused and the build starts again, since one past its fold under a
+  (~30 %); on OGS-00005, about 7 of 31 min. A Hybrid checkpoint is format 9 with the changes in
+  this release: one of an earlier format is refused and the build starts again, since one past its fold under a
   named reference records the blank names.

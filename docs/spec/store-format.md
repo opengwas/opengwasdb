@@ -816,9 +816,10 @@ through `place_union` (below), so the rule reaches it as it reaches a two-pass b
 `lift_collisions.tsv` beside the Admission record's `admission.json` (`target_alid`,
 `source_key`, `rsid`, one row per source the build dropped rows of, never one it merely found colliding; the source key is spelled as its source wrote it, and the rsID is the one its own hg19 sources named it, empty where they named none, never a GRCh38 source's. The Hybrid fold's spill keeps a key upper-cased, so it takes both from what its harvest's lift recorded for that source, and refuses a site that lift did not drop; every reference is harvested, one that names its own rsIDs included, so no build records a named source with an empty rsID (#258)), and each row of it is dropped,
 logged by source key and counted, per Analysis, as `lift_collision` (or, for a row of a source already on the Store's assembly that spells a dropped site's key, `lift_ambiguous`) (Admission rules
-`admission/15`; the Hybrid fold's, in its `fold` stage, which since #258 is a guard only:
+`admission/15` on, now `admission/16`; the Hybrid fold's, in its `fold` stage, which since #258 is a guard only:
 every Variant Reference is harvested, so Pass 2 drops each collided row by its key and no
-build is known to reach the fold's own collision check; `build-ragged-ssf`'s, in its own gate,
+build is known to reach the fold's own collision check, which #257 kept, since a fold
+without it would place a collided row's statistics where Pass 2 had missed it; `build-ragged-ssf`'s, in its own gate,
 and counted by neither `n_unmapped` nor a manifest field). There is no `validate` rule: a Store
 holds only the ALIDs that survived, and cannot say which source loci were dropped, so the
 guarantee is the build's. A release built before #325 may hold such an ALID, with its
@@ -845,7 +846,12 @@ on each ALID), save that a variant the reference names takes the reference's nam
 below). A manifest of GRCh38 sources alone is routed by identity, as before; Pass 1 still
 reads its sources, for their names and to say which ALIDs one observed, the only rows
 with a `source_alid` (#261, below). A source declared under any other assembly is
-refused, since neither identity nor the lift places it.
+refused, since neither identity nor the lift places it. There is no `validate` rule: an
+hg19 row routed by identity was stored at the listed ALID with that ALID as its
+`source_alid`, which is exactly what a GRCh38 source's row there looks like, and the
+release records no assembly per row and keeps no source to lift again, so the
+guarantee is the build's. A release built before #260 from a plain reference and an
+hg19 source may hold such a row.
 
 A GWAS Catalog row its harmoniser placed nowhere names no variant (#410). In the
 layout that keeps the study's alleles in the main columns, a row whose `hm_code`
@@ -897,18 +903,30 @@ Signed statistics follow the projected alleles, so a lift that swaps which allel
 is `A1` flips them (§5).
 
 A multi-base substitution is placed by its whole span (issue #479, ADR 0108 §3):
-its first and last bases must land on one contig and one strand, as far apart as
-they were and in the strand's direction, and it is stored at the span's leftmost
-base. On a reverse-strand block its alleles read the other way along, so hg19
-`2:1000:AC:GT` there is stored with `GT` for `AC` and `AC` for `GT`. A span the
-chain breaks or carries across a block boundary is placed nowhere, and counts as
-a lift failure. An indel is never lifted: a lift refuses any batch that holds one
-(`IndelLiftRefused`), naming it, because placing an indel by its first base
-spells it wrongly on a reverse-strand block (729 of 1,456 such Pan-UKB indels
-named a variant GRCh38 does not carry). Builds, `extract-variant-reference` and
-validate's source-fidelity lift all refuse; a `.esi` indel, which declares no
-reference, is left out as malformed before any lift. No published Store holds a
-lifted indel. ADR 0108's span lift, under format 0.4.0, will lift indels.
+the span must lie in one chain block, and it is stored at the span's leftmost base.
+A build's lift asks the chain which block holds each end, and places the span only
+when one block of one chain holds both (`span_lift.span_in_one_block`), the rule an
+indel's span is placed by too (#517): two chains that meet with no gap do not make one
+block. The LD import, which has only where each base landed, requires every base to
+map, on one contig and one strand, each the next base along from the one before in
+the strand's direction (`span_lift.span_target`): a block boundary within one chain
+always breaks that run, by a source base the chain does not map or by two adjacent
+bases mapped apart, so checking every base, not the two ends, holds its span to one
+block. On a reverse-strand block its alleles read the other way
+along, so hg19 `2:1000:AC:GT` there is stored with `GT` for `AC` and `AC` for `GT`.
+A span the chain breaks or carries across a block boundary is placed nowhere, and
+counts as a lift failure. The engine's build lift never lifts an indel: it refuses
+any batch that holds one (`IndelLiftRefused`), naming it, because placing an indel
+by its first base spells it wrongly on a reverse-strand block (729 of 1,456 such
+Pan-UKB indels named a variant GRCh38 does not carry). Builds,
+`extract-variant-reference` and validate's source-fidelity lift all refuse; a `.esi`
+indel, which declares no reference, is left out as malformed before any lift. No
+published Store holds a lifted indel. The LD import (`ld/build/importing/lift.py`)
+does lift indels, by the same span rule: it places the REF allele's span within one
+chain block, reverse-complements both alleles on a reverse-strand block without
+re-anchoring them, and drops a row whose projected REF disagrees with GRCh38
+(`allele_mismatch`); it neither trims nor left-aligns. ADR 0108's full indel
+projection, under format 0.4.0, will lift indels in the engine.
 
 A Variant Reference containing any indel MUST start with the physical line
 `#opengwasdb-variant-reference<TAB>1` followed by a newline, where `<TAB>` is one
@@ -998,10 +1016,15 @@ MUST be dropped, not resolved: a source of 9,000,000 rows cannot fail the way
 one Analysis can, and nothing in the file set says which of the two entries a
 probe's association belongs to. Every entry in such a group is dropped, with
 its associations — never one of them kept, chosen by position, allele order or
-row order — so no Analysis holds one `variant_index` twice (§11). The same
-refusal applies to a source that lists one variant under two entries without a
-lift, because it is the store's invariant that is at stake rather than the
-chain's. `build-ragged-besd` reports the drop on stdout and in
+row order — so no Analysis holds one `variant_index` twice (§11). Where the two
+entries are two source loci, it is §4's lift collision (#325), found by the one
+rule (`drop_lift_collisions`): each probe's rows there are counted as
+`lift_collision` and the Admission record's `lift_collisions.tsv` names each
+locus. The same refusal applies to a source that lists one variant under two
+entries, one locus's two allele orders after a lift or any two entries without
+one, because it is the store's invariant that is at stake rather than the
+chain's: those rows are counted as `off_axis`. `build-ragged-besd` reports
+either drop on stdout and in
 `provenance.lift` as `n_collisions` (entries dropped) and `n_collision_groups`
 (contested variants), beside `n_lifted`; a same-assembly build has no lift
 record to hold them, and carries the same two fields in the provenance's root
@@ -1173,19 +1196,44 @@ name is harvested.
   source variants, serial) at about 13.5 min of a 44 min build, some 30 %, and on
   OGS-00005 at about 7 min of 31. A release built
   before #258 from a reference that named some rsids wrote every variant it
-  left unnamed with no rsid, even where a source named it.
+  left unnamed with no rsid, even where a source named it. There is no
+  `validate` rule: an empty rsid is what a release holds for any variant no
+  source names, and the release keeps no source to say one did, so the
+  guarantee is the build's (the harvest's value oracle and the written-table
+  read-back).
 - Whatever its reference names, the resulting names are identical to the
   two-pass build's **for every variant both axes carry**, save that a variant
-  the reference names carries the reference's name. The axes
-  themselves need not be identical, and one difference is expected: the
-  single-pass axis is the reference plus the off-reference variants its sources
-  actually observe, while a two-pass `--reference-panel` axis also keeps a
-  source variant that has no usable association anywhere. Such a variant is
-  absent from the single-pass release rather than present under a wrong name,
-  and both releases answer alike every query the two axes share. A Hybrid build
-  whose reference has no source keys and whose manifest has an hg19 source
-  routes as the two-pass build does (#260, above), so its axis is the
-  `--reference-panel` axis, that variant included.
+  the reference names carries the reference's name.
+- **A Hybrid release's Ragged Overflow holds only variants with a stored
+  association (#257).** A variant off the Dense Component's axis that no
+  Analysis holds an association of — every source row of it unusable (`SE=0`,
+  a blank effect or SE), or every row dropped as a conflicting duplicate — is
+  on no Hybrid build's shared axis, and its rsid is not stored, because the
+  variant is not in the Store (owner's ruling, 27 Nov 2026). The two-pass build
+  (`--reference-panel`) finds such a variant in Pass 1's union, which reads
+  every source row before Association Admission judges it, and so does a
+  single-pass build that routes as the two-pass build does (a reference with no
+  source keys and an hg19 source, #260, above); a single-pass build finds one
+  only where its fold meets two spellings of a variant that disagree, or where
+  a `--reference-panel` narrows its reference. Each drops it once Pass 2 and
+  the fold have placed every association, and remaps the Overflow onto the axis
+  without it. The two build modes therefore write the same variant table and
+  arrays from the same sources and panel. A variant on the Dense Component's
+  axis is never dropped: an Analysis that does not observe it holds the
+  missing marker there (§15). Each dropped variant's ALID is listed, one a
+  line under the header `alid`, in `unassociated_variants.tsv` beside the
+  Admission record's `admission.json`, written only when there is one, and the
+  build's JSON summary counts them as `n_off_panel_without_association`;
+  `validate` warns of a release that holds one (`hybrid.overflow_associated`,
+  §20.0). No
+  Analysis's counts change: each of the variant's rows was dropped, and
+  counted, for its own reason. A single-pass build reports only the variants it
+  routed, so the count is not comparable across build modes; the Store is.
+  `rsid_conflicts.n_variants` counts only stored variants, so a disputed key
+  that reaches only a dropped variant is counted in `n_keys` and not in
+  `n_variants`. A release built before #257 by a two-pass build, or by a
+  single-pass build whose fold dropped every row of a variant, may hold such a
+  variant on its axis, with its rsid and no association.
 - A build that harvests (every single-pass build, and a two-pass build) MUST
   fail rather than publish a variant table that disagrees with the rsids the
   sources and its reference named. Two checks run before
@@ -1628,8 +1676,15 @@ Hybrid crossover fold is not like that: it codes the Ragged Overflow's observati
 against the Dense Component's baseline and model, not the Ragged source's, so a
 crossover that was an ordinary code under the source's is usually off the grid
 under the Component's, and most folded cells become exceptions. The fold carries
-them (the same rule), so each reads back as the source did. An imputed cell is coded against the same model, and one
-whose residual falls outside the range is an exact exception, like any other.
+them (the same rule), so each reads back as the source did, and so does the rebuilt
+Ragged Overflow, which re-codes each observed cell against the shared model. An imputed
+cell is coded against the same model, and one
+whose residual falls outside the range is an exact exception, like any other. There
+is no `validate` rule for an observed cell completion moved (#390): the completed
+release holds only the new code, which is a valid code within the plane's step of the
+value, and the value it should equal is the source release's, which `validate` does not
+read. The guarantee is completion's, and a completion before #390 may hold an observed
+EAF (any layout) or SE (Dense, Hybrid) half a step from its source's.
 
 The 2% budget is the criterion a build uses to choose its range, and
 completion does not choose again. Imputed cells may take an Analysis past
@@ -3708,6 +3763,23 @@ Validators MUST check at least:
 - the per-variant chunking rule applies to the **inner** chunk of a sharded array, not to the shard (§6, §10a);
 - the Store Release directory contains no top-level file or directory beyond what its `primary_layout` (and, for Hybrid, its nested Dense Component directory) legitimately produces per §1/§10/§11/§16/§17 — the envelope is closed, not merely a set of required entries (issue #80). From 0.3.0 that envelope also depends on the Completion State: an Observed-Only release, and a Hybrid's outer release, carries no `index.sqlite` (§1, ADR 0102).
 
+**When a new rule that published Stores fail is an error, and when a warning.** A
+new rule is an **error** when the class it finds is a wrong answer in published data:
+a value, count or identity the release returns that does not say what it claims, so a
+reader acting on it is misled. Such a rule fails a published Store until it is
+rebuilt, which is the point: the Store is wrong. #362's `completion.imputed_total` and
+`completion.missing_total` are errors on every release (the owner's ruling), and
+#410's `variant_table.assembly_gap` and #510's `associations.z_plausible` follow from
+it; those two are gated on the format, an error from 0.2.2 and a warning before, as
+`SeverityByFormat` and `FoldByFormat` gate, because no builder of an earlier format
+could avoid the class and nothing rewrites such a release (#367). A new rule is a
+**warning** when the class is one of provenance or shape that leaves every answer the
+release returns right, and `format_version` did not move, so a release built before
+the rule cannot be told by its stamp from one built after: #257's
+`hybrid.overflow_associated` (an off-panel variant that holds no association) and
+#327's `completion.ld_panel_unrecorded` (a completion that does not record the panel
+it read). This records the rule the severities above follow; it changes none of them.
+
 ### 20.0 Validation Rules
 
 Every check above is a named **Validation Rule** (ADR 0074). A rule judges one kind of
@@ -3844,6 +3916,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `csr.shared_rows` | sequence | fold | an Overflow's `variant_index` addresses rows of the shared variant table |
 | `hybrid.partition` | sequence | fold | no Overflow association is at a Dense Component variant |
 | `by_variant.counts` | sequence | fold | each variant holds as many index rows as the sequence holds cells |
+| `hybrid.overflow_associated` | sequence | check, warning | every shared row off the Dense Component holds a Ragged Overflow association: a Hybrid release's Ragged Overflow holds only variants with a stored association (§4, #257). Read from the variant-centric index's runs, after `by_variant.counts` holds them to the sequence; names the count and the first such shared row. A **warning**, since `format_version` did not move with #257 and a two-pass release built before it may hold such variants, with their rsids and no association |
 | `associations.decodable` | grid, sequence | fold | every block's SE decodes under the declared plan |
 | `associations.se_infinite` | grid, sequence | fold, warning | names the cells of a `float16` `se` plane holding `+inf`, in a release before `format_version` 0.2.3 |
 | `associations.se_out_of_range` | grid, sequence | fold | from `format_version` 0.2.3, no decoded `se` is above 65,504, `+inf` included (§15) |
@@ -3858,7 +3931,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `completion.missing_total` | grid, sequence | fold | each Analysis's `completion_n_missing_total` against the cells the release holds no value at (§12): a Dense release's off-panel missing cells exactly, a Ragged release's missing rows as an upper bound; unreadable values fail, in every `analyses.tsv` that declares it |
 | `completion.quality_counts` | grid, sequence | fold | for Analyses with at most one quality row (its block's attempts, §12): a Dense row's counts equal the stored cells; a Hybrid Dense Component's equal them plus the attempts its crossover overwrote (`crossover_overwritten`); a Ragged row's imputed count is at least the imputed rows held and at most those plus the missing rows held, its imputed plus missing equal the rows held; ancestry exclusion qualifies missing-cell comparison |
 | `associations.eaf_range` | grid, sequence | fold | no decoded frequency falls outside `[0, 1]`; skipped on a component holding none, and behind `side_tables.eaf_exceptions` where the plane cannot be decoded |
-| `associations.z_plausible` | grid, sequence | fold | on a genome-wide release -- one whose manifest declares `association_coverage` `gwas`; a cis, cis-and-signals or signals-only release is not judged -- no Analysis with at least 1,000 observed associations has more than 30% of them at 5e-8 (\|z\| ≥ `z_critical(5e-8)`); imputed cells are not counted, and a Hybrid's Analysis is judged on its counts summed over the Dense Component and the Overflow, reported once, by the component whose pass ends second. An error from `format_version` 0.2.2, a warning before it. The measured gap: the twelve mis-scaled Analyses have 81% or more of their sources' rows at 5e-8, sound ones at most 9.7% (GCST90245992, height, OGS-00011); over every published Store only GCST002047 (OGS-00005) is flagged (`/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/510/signals_table.md`, `survey.jsonl`; §9.2, #510). A share above \|z\| 3 is not judged: it flags sound sources published only below a p threshold (GCST90444395, GCST90271757). Catches an odds ratio stored as a log-odds ratio and a mis-scaled effect in a Store built before builds checked effects |
+| `associations.z_plausible` | grid, sequence | fold | on a genome-wide release -- one whose manifest declares `association_coverage` `gwas`; a cis, cis-and-signals or signals-only release is not judged -- no Analysis with at least 1,000 observed associations has more than 30% of them at 5e-8 (\|z\| ≥ `z_critical(5e-8)`); imputed cells are not counted, and a Hybrid's Analysis is judged on its counts summed over the Dense Component and the Overflow, reported once, by the component whose pass ends second. An error from `format_version` 0.2.2, a warning before it. The measured gap: the twelve mis-scaled Analyses have 81% or more of their sources' rows at 5e-8, sound ones at most 9.7% (GCST90245992, height, OGS-00011); over every published Store only GCST002047 (OGS-00005) is flagged (`benchmarks/measure_z_plausibility.py`, `docs/benchmark-output/opengwasdb_510_z_plausibility.json`; §9.2, #510). A share above \|z\| 3 is not judged: it flags sound sources published only below a p threshold (GCST90444395, GCST90271757). Catches an odds ratio stored as a log-odds ratio and a mis-scaled effect in a Store built before builds checked effects |
 | `side_tables.z_overflow` | grid, sequence | fold | the `z` overflow table describes exactly the overflow cells |
 | `side_tables.eaf_exceptions` | grid, sequence | fold | the `eaf` exception table describes exactly the exception cells, and a plane that cannot be decoded is reported |
 | `side_tables.se_exceptions` | grid, sequence | fold | the `se` exception table describes exactly the exception cells |

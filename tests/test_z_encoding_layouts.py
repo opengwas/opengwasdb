@@ -343,7 +343,7 @@ def test_ragged_declares_its_encoding_and_validates_against_it(ragged_store):
 
 def test_ragged_top_hit_index_agrees_with_the_stored_csr(ragged_store):
     reader = CsrReader.open(ragged_store, requires_mask=False)
-    whole = reader.inspect(Cells.analyses(0, reader.n_analyses))
+    whole = reader.inspect(Cells.analyses(0, reader.n_analyses), expect_spaces=reader.spaces)
     z_all, vi_all, offsets = whole.z, whole.variant_index, reader.structure.offsets
     root = zarr.open_group(str(ragged_store / "data.zarr"), mode="r")
     for key in root["top_hits"]:

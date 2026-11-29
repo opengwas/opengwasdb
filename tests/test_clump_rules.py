@@ -167,7 +167,9 @@ def test_an_imputed_row_clumped_fails_markers(clumped: dict[str, Path], tmp_path
     imputed = np.asarray(tier["imputed"][a:b]).astype(bool)
     abs_z = np.abs(np.asarray(tier["z"][a:b], dtype=np.float64))
     axis = open_store(store).variant_axis(aliases=False)
-    found = axis.identity_by_indices(np.asarray(tier["variant_index"][a:b], dtype=np.int64))
+    found = axis.identity_by_indices(
+        np.asarray(tier["variant_index"][a:b], dtype=np.int64), expect_space=axis.index_space
+    )
     axis.close()
     arrays = _arrays(store)
     lead = np.asarray(arrays["lead"][a:b])

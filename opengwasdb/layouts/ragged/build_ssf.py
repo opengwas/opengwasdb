@@ -83,6 +83,7 @@ from opengwasdb.readers.rows import ReaderBatch
 from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
 from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
+from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.manifest import RegionsEntry
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants.axis import (
@@ -475,6 +476,7 @@ def _build_ssf_release(
     _write_indexes_and_metadata(
         staged, analytes, eaf_scopes, encoding=encoding, eaf_report=eaf_report,
         consistency=consistency, csr=csr,
+        identity=ReleaseIdentity(request.store_id, request.release_id),
     )
     regions = None
     if request.regions is not None:
@@ -1079,6 +1081,7 @@ def _write_indexes_and_metadata(
     eaf_report: EafOrientationReport,
     consistency: EffectConsistencyReport,
     csr: RaggedCSRWriter,
+    identity: ReleaseIdentity,
 ) -> None:
     """Build the top-hit index and write analyses.tsv from the manifest.
 
@@ -1089,7 +1092,7 @@ def _write_indexes_and_metadata(
     are added from the just-built index, and `csr` counts what it left out of
     each (issue #338).
     """
-    build_ragged_top_hit_indexes(staged.path, encoding=encoding)
+    build_ragged_top_hit_indexes(staged.path, encoding=encoding, identity=identity)
 
     print("Writing analyses.tsv...")
     analyses = [

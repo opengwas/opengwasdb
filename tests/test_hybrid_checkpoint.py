@@ -577,7 +577,7 @@ class TestRefusals:
         with pytest.raises(ValueError, match="records format version"):
             resume_hybrid_build(checkpoint_dir)
 
-    @pytest.mark.parametrize("older", [1, 2, 3, 4, 5, 6, 7])
+    @pytest.mark.parametrize("older", [1, 2, 3, 4, 5, 6, 7, 8])
     def test_an_older_format_checkpoint_is_refused(self, tmp_path, monkeypatch, older):
         """An older record is refused, never reinterpreted.
 

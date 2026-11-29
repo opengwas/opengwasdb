@@ -136,7 +136,7 @@ from opengwasdb.store_reader.panel_axis import AnyVariantAxis
 from opengwasdb.store_reader.variant_axis import VariantRecord
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, chromosome_sort_key, write_variant_axis
-from opengwasdb.variants.axis import carried_source_alids
+from opengwasdb.variants.axis import alid_record, carried_source_alids
 
 log = logging.getLogger(__name__)
 
@@ -252,7 +252,7 @@ def _make_reader(task: _BlockTask):
         z_obs = np.full((len(canonical_alids), n_analyses), np.nan, dtype=np.float64)
         se_obs = np.full((len(canonical_alids), n_analyses), np.nan, dtype=np.float64)
         if matched_local:
-            cells = source.inspect(Cells.variants(matched_src))
+            cells = source.inspect(Cells.variants(matched_src), expect_spaces=source.spaces)
             z_obs[matched_local, :] = _by_row(cells.z, n_analyses)
             se_obs[matched_local, :] = _by_row(cells.se, n_analyses)
 
@@ -463,7 +463,7 @@ def _read_source_axis(src: Path, impute_analysis_ids: set[str] | None) -> _Sourc
     # variants in its own panel rows (#472): `open_store` says where.
     source = open_store(src)
     src_variant_axis = source.variant_axis(aliases=False)
-    src_variants = src_variant_axis.all()
+    src_variants = [alid_record(r) for r in src_variant_axis.all()]
     src_variant_axis.close()
     src_alid_to_idx = {v.alid: v.variant_index for v in src_variants}
 
@@ -1397,7 +1397,9 @@ def _seed_paired_bands(
     """
     if not len(valid):
         return
-    cells = source.inspect(Cells.variants(rows)).associations(_SOURCE)
+    cells = source.inspect(
+        Cells.variants(rows), expect_spaces=source.spaces
+    ).associations(_SOURCE)
     zb[valid, :] = _by_row(cells.z, source.n_analyses)
     sb[valid, :] = _by_row(cells.se, source.n_analyses)
     if eb is not None:

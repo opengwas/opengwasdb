@@ -129,7 +129,12 @@ def _threadpool_read(
     for i, block_rows in enumerate(by_block.values()):
         buckets[i % len(buckets)].extend(block_rows)
     results = list(
-        pool.map(lambda b: q._grid.read(cells_cls.cross(b, cols), observed_only=False), buckets)
+        pool.map(
+            lambda b: q._grid.read(
+                cells_cls.cross(b, cols), observed_only=False, expect_spaces=q._grid.spaces
+            ),
+            buckets,
+        )
     )
     row_pos = {int(r): i for i, r in enumerate(rows.tolist())}
     col_pos = {int(c): i for i, c in enumerate(col_array.tolist())}
@@ -209,7 +214,9 @@ def _child(args: argparse.Namespace) -> None:
 
         def decode() -> Any:
             if pool is None:
-                return q._grid.read(Cells.cross(rows, cols), observed_only=False)
+                return q._grid.read(
+                    Cells.cross(rows, cols), observed_only=False, expect_spaces=q._grid.spaces
+                )
             return _threadpool_read(q, rows, cols, pool, Cells)
 
         def end_to_end() -> Any:

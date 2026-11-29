@@ -939,7 +939,11 @@ class TestCompletedStoreKeepsObservedStatistics:
         obs_axis = VariantAxis(observed)
         try:
             expected = {
-                obs_axis.by_index(int(vi)).alid: (float(z), float(se), float(eaf))
+                obs_axis.by_index(int(vi), expect_space=obs_axis.index_space).alid: (
+                    float(z),
+                    float(se),
+                    float(eaf),
+                )
                 for vi, z, se, eaf in zip(
                     src.variant_index.tolist(), src.z, src.se, src.eaf, strict=True
                 )
@@ -966,7 +970,11 @@ class TestCompletedStoreKeepsObservedStatistics:
         comp_axis = VariantAxis(completed)
         try:
             comp_by_alid = {
-                comp_axis.by_index(int(vi)).alid: (float(z), float(se), float(eaf))
+                comp_axis.by_index(int(vi), expect_space=comp_axis.index_space).alid: (
+                    float(z),
+                    float(se),
+                    float(eaf),
+                )
                 for vi, z, se, eaf in zip(
                     comp.variant_index.tolist(), comp.z, comp.se, comp.eaf, strict=True
                 )
@@ -1061,7 +1069,7 @@ class TestAncestryMatchedRaggedCompletion:
         afr_observed = obs_q.analysis("afr_trait")
         obs_q.close()
         for vi in afr_observed["variant_index"].tolist():
-            afr_observed_alids.add(obs_ax.by_index(vi).alid)
+            afr_observed_alids.add(obs_ax.by_index(vi, expect_space=obs_ax.index_space).alid)
         obs_ax.close()
 
         q = query_store(completed_store)
@@ -1086,7 +1094,8 @@ class TestAncestryMatchedRaggedCompletion:
         assert set(afr_result["association_status"].tolist()) == {"observed"}
         comp_ax2 = VariantAxis(completed_store)
         afr_result_alids = {
-            comp_ax2.by_index(vi).alid for vi in afr_result["variant_index"].tolist()
+            comp_ax2.by_index(vi, expect_space=comp_ax2.index_space).alid
+            for vi in afr_result["variant_index"].tolist()
         }
         comp_ax2.close()
         assert afr_result_alids == afr_observed_alids
@@ -1972,7 +1981,7 @@ class TestObservedDuplicates:
 
         completed = _completed_analysis(
             0,
-            source=SimpleNamespace(read=lambda cells: self._observed()),
+            source=SimpleNamespace(read=lambda cells, expect_spaces: self._observed(), spaces=None),
             src_alids=self._ALIDS,
             axis=_axis(self._ALIDS),
             reference=[],
@@ -2110,7 +2119,7 @@ def _completed_from_fills(alids: list[str], blocks: dict[float, list[tuple[str, 
     row = {alid: i for i, alid in enumerate(alids)}
     return _completed_analysis(
         0,
-        source=SimpleNamespace(read=lambda cells: nothing),
+        source=SimpleNamespace(read=lambda cells, expect_spaces: nothing, spaces=None),
         src_alids=[],
         axis=_axis(alids),
         reference=[np.arange(len(alids))],
@@ -2151,7 +2160,7 @@ def test_every_observed_row_completion_drops_is_logged(caplog):
 
     completed = _completed_analysis(
         0,
-        source=SimpleNamespace(read=lambda cells: observed),
+        source=SimpleNamespace(read=lambda cells, expect_spaces: observed, spaces=None),
         src_alids=_SIX,
         axis=_axis(_SIX),
         reference=[],
@@ -2218,7 +2227,10 @@ def test_a_carried_analysis_is_written_in_the_completed_axis_order(tmp_path):
     segment_order_errors(ragged, offsets, int(offsets[-1]), errors, "data.zarr/ragged")
     assert errors == []
     with closing(VariantAxis(completed)) as axis:
-        alids = [axis.by_index(int(v)).alid for v in stored_rows(completed, 0).variant_index]
+        alids = [
+            axis.by_index(int(v), expect_space=axis.index_space).alid
+            for v in stored_rows(completed, 0).variant_index
+        ]
     assert alids == ["1:1000000:A:C", "1:1000000:C:T", "1:1100000:A:G"]
     np.testing.assert_allclose(stored_rows(completed, 0).z, [-3.0, 2.0, 1.0], atol=1e-3)
 

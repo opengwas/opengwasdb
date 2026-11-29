@@ -64,7 +64,7 @@ def resolve_axis_selections(
     random_alids = [
         record.alid
         for record in (
-            axis.by_index(int(v))
+            axis.by_index(int(v), expect_space=axis.index_space)
             for v in rng.choice(n_variants, size=RANDOM_AXIS_SIZE, replace=False)
         )
         if record is not None
@@ -76,12 +76,33 @@ def resolve_axis_selections(
     return random_alids, random_analyses
 
 
+def strongest_hit_window(
+    q: Any, hits: Any, analysis_index: int, half_width: int = 500_000
+) -> tuple[Any, int, float, int, int] | None:
+    """The strongest of one Analysis's `hits` (an imputed one if it has any): its variant
+    record, `variant_index` and z, and the window `half_width` each side of it; None if
+    the Analysis has no hit. The record is read in the hits' own variant space."""
+    mask = (hits["analysis_index"] == analysis_index) & (
+        hits["association_status"] == "imputed"
+    )
+    if not np.any(mask):
+        mask = hits["analysis_index"] == analysis_index
+    if not np.any(mask):
+        return None
+    strongest = int(np.argmax(np.abs(hits["z"][mask])))
+    variant_index = int(hits["variant_index"][mask][strongest])
+    center = q._variant_axis.by_index(variant_index, expect_space=hits.variant_space)
+    start = max(1, int(center.position) - half_width)
+    return (center, variant_index, float(hits["z"][mask][strongest]), start,
+            int(center.position) + half_width)
+
+
 def regional_alids(axis: Any, region: tuple[str, int, int]) -> list[str]:
     """The ALIDs of one chromosome window, in axis order."""
     rows = axis.range_indices(*region)
     return [
         record.alid
-        for record in (axis.by_index(int(row)) for row in rows)
+        for record in (axis.by_index(int(row), expect_space=axis.index_space) for row in rows)
         if record is not None
     ]
 
@@ -99,7 +120,7 @@ def resolve_dense_alids(dense_axis: Any, n_dense_variants: int) -> list[str]:
     return [
         record.alid
         for record in (
-            dense_axis.by_index(int(v))
+            dense_axis.by_index(int(v), expect_space=dense_axis.index_space)
             for v in rng.choice(n_dense_variants, size=RANDOM_AXIS_SIZE, replace=False)
         )
         if record is not None
@@ -370,14 +391,14 @@ def probe_variant_alid(
     if off_panel is False and candidates:
         # An on-panel variant: the Dense Component holds its rows, the Overflow
         # index does not, so the row probe below would find nothing and wander.
-        return str(axis.by_index(candidates[0]).alid)
+        return str(axis.by_index(candidates[0], expect_space=axis.index_space).alid)
     reader = getattr(query, "_by_variant", None)
     if reader is not None:
         for index in candidates:
-            start, end = reader.rows_for_variant(index)
+            start, end = reader.rows_for_variant(index, expect_space=reader.index_space)
             if end > start:
-                return str(axis.by_index(index).alid)
-    return str(axis.by_index(candidates[-1]).alid)
+                return str(axis.by_index(index, expect_space=axis.index_space).alid)
+    return str(axis.by_index(candidates[-1], expect_space=axis.index_space).alid)
 
 
 def start_benchmark(

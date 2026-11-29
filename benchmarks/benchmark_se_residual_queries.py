@@ -57,7 +57,9 @@ def main() -> None:
         analysis_id = str(query.analyses_table()[0]["analysis_id"])
         hits = query.top_hits(analysis_id=analysis_id, threshold=5e-8, limit=1)
         variant_index = int(hits["variant_index"][0])
-        variant = query._variant_axis.by_index(variant_index)
+        variant = query._variant_axis.by_index(
+            variant_index, expect_space=query._variant_axis.index_space
+        )
         assert variant is not None
         alid = variant.alid
         region = (variant.chromosome, max(0, variant.position - 50_000), variant.position + 50_000)

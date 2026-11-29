@@ -65,7 +65,13 @@ def panel_reference_eaf(
 
 
 def completed_eaf_scope(analysis: Any, rollup: Any, carries_reference: bool) -> str:
-    """`eaf_scope` for a completed Analysis, from what the release now holds.
+    """`eaf_scope` for a completed Analysis, from its completion's quality rollup
+    (`eaf_scope_holding`)."""
+    return eaf_scope_holding(analysis, int(rollup.n_imputed_total or 0), carries_reference)
+
+
+def eaf_scope_holding(analysis: Any, n_imputed: int, carries_reference: bool) -> str:
+    """`eaf_scope` for a completed Analysis that holds ``n_imputed`` imputed cells.
 
     An Analysis that gained imputed cells in a release carrying reference EAF
     now stores a frequency for them, whatever its source reported (ADR 0037
@@ -73,6 +79,6 @@ def completed_eaf_scope(analysis: Any, rollup: Any, carries_reference: bool) -> 
     forward: `eaf_scope` disagreeing with the arrays is the defect that got
     through review on #106.
     """
-    if carries_reference and int(rollup.n_imputed_total or 0) > 0:
+    if carries_reference and n_imputed > 0:
         return str(EafScope.ASSOCIATION.value)
     return str(analysis.eaf_scope)

@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import pytest
+from bare_release import BARE
 from format_0_2_3 import as_0_2_3, with_fixed_width_alid_index
 
 from opengwasdb.store_reader.alid import ALID_WIDTH, is_indexable_alid
@@ -61,7 +62,7 @@ def _write(tmp_path, variants, form: str) -> VariantAxis:
     write_variant_axis(tmp_path, variants, {})
     if form == "fixed_width":
         with_fixed_width_alid_index(tmp_path)
-    return VariantAxis(tmp_path, format_version=VERSION[form])
+    return VariantAxis(tmp_path, format_version=VERSION[form], identity=BARE)
 
 
 @pytest.mark.parametrize("form", FORMS)

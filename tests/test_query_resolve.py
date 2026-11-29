@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import numpy as np
 import pytest
@@ -70,6 +71,13 @@ def test_store_query_resolve_is_empty_for_empty_result(dense_store_path):
         assert list(query.resolve(result)) == []
 
 
+class _Raw(dict[str, Any]):
+    """A raw result as a plain mapping, which can carry its index spaces."""
+
+    variant_space: Any = None
+    analysis_space: Any = None
+
+
 def test_resolve_association_status_round_trips(dense_store_path):
     # Every status value StoreQuery/RaggedStoreQuery can emit (ADR-0013) must
     # survive the join unchanged -- an "imputed" or "missing" row is only
@@ -77,7 +85,11 @@ def test_resolve_association_status_round_trips(dense_store_path):
     # (issue #104).
     with query_store(dense_store_path) as query:
         result = query.phewas("rs1")
-        synthetic = dict(result)
+        # The answer's columns with its status relabelled, and its index spaces, which
+        # `resolve` requires of a raw result (ogquery#13).
+        synthetic = _Raw(result)
+        synthetic.variant_space = result.variant_space
+        synthetic.analysis_space = result.analysis_space
         synthetic["association_status"] = np.array(
             ["imputed", "missing"][: len(result["z"])], dtype=object
         )

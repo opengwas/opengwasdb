@@ -48,7 +48,7 @@ __all__ = [
 
 #: The rule set's version, recorded in every summary; each change to what a rule
 #: admits moves it.
-ADMISSION_RULES = "admission/16"
+ADMISSION_RULES = "admission/17"
 
 SUMMARY = "admission.json"
 #: The Analyses whose Trait position a lifting build could not lift (#433); written
@@ -58,6 +58,11 @@ UNLIFTED_TRAIT_POSITIONS = "trait_positions_unlifted.tsv"
 #: lift sent it to: what the per-Analysis `lift_collision` counts and logs cannot say.
 #: Written by the build beside the summary, and cleared with the rest of a record.
 LIFT_COLLISIONS = "lift_collisions.tsv"
+#: The variants a Hybrid build found off its Dense axis and dropped because no
+#: Analysis holds an association there (#257), one ALID a row: no Analysis's counts
+#: say so, since each of their rows was dropped, and counted, for its own reason.
+#: Written by the build beside the summary, and cleared with the rest of a record.
+UNASSOCIATED_VARIANTS = "unassociated_variants.tsv"
 _PARTS = "parts"
 _DROPPED = "dropped"
 
@@ -144,19 +149,35 @@ class AdmissionRecord:
 
         The sources are named once for the build, not once per Analysis: an
         Analysis's own log says which of its rows were dropped, and this file
-        says whose identities collided, so a reader can find the other source."""
+        says whose identities collided, so a reader can find the other source.
+
+        With none, a fresh write leaves no file, removing one an earlier build left,
+        as `write_unassociated_variants` does; one that ``keep_existing`` keeps what
+        the record already names."""
         rows = list(dropped)
         path = self.directory / LIFT_COLLISIONS
         if keep_existing and rows and path.exists():
             held = path.read_text(encoding="utf-8").splitlines()[1:]
             rows = sorted({*rows, *(_row_of(line) for line in held)})
         if not rows:
+            if not keep_existing:
+                path.unlink(missing_ok=True)
             return
         self.directory.mkdir(parents=True, exist_ok=True)
         text = "target_alid\tsource_key\trsid\n" + "".join(
             "\t".join(row) + "\n" for row in rows
         )
         _write_bytes(path, text.encode("utf-8"))
+
+    def write_unassociated_variants(self, alids: Sequence[str]) -> None:
+        """Name every variant the build dropped for holding no association (#257),
+        or write nothing when there are none."""
+        path = self.directory / UNASSOCIATED_VARIANTS
+        if not alids:
+            path.unlink(missing_ok=True)
+            return
+        self.directory.mkdir(parents=True, exist_ok=True)
+        _write_bytes(path, ("alid\n" + "".join(f"{alid}\n" for alid in alids)).encode("utf-8"))
 
     def finish(self) -> AdmissionSummary:
         """Read every part, write the summary, and return the counts.
@@ -194,6 +215,7 @@ class AdmissionRecord:
         (self.directory / SUMMARY).unlink(missing_ok=True)
         (self.directory / UNLIFTED_TRAIT_POSITIONS).unlink(missing_ok=True)
         (self.directory / LIFT_COLLISIONS).unlink(missing_ok=True)
+        (self.directory / UNASSOCIATED_VARIANTS).unlink(missing_ok=True)
         for name in (_PARTS, _DROPPED):
             shutil.rmtree(self.directory / name, ignore_errors=True)
 

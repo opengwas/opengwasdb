@@ -36,8 +36,11 @@ class _Axis:
     """A variant axis with gaps: every index 10 mod 20 resolves to nothing."""
 
     n_variants = 1000
+    #: The space the axis numbers, which a caller must name (ogquery#13).
+    index_space = object()
 
-    def by_index(self, index: int) -> _Record | None:
+    def by_index(self, index: int, *, expect_space: object) -> _Record | None:
+        assert expect_space is self.index_space, "read in another index space"
         index = int(index)
         if index % 20 == 10:
             return None
