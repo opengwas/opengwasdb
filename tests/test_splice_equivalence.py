@@ -1538,13 +1538,7 @@ def _planted_imputed_se(releases: dict[str, Path], tmp_path: Path) -> tuple[Path
     subset = dense["indexed_subsets"][name]
     slot, n_slots = slots.index(row), int(subset["se"].shape[1])
     _put_exception(subset, "se", (col, slot), col * n_slots + slot, value)
-    for tier in dense["top_hits"].group_keys():
-        t = dense["top_hits"][tier]
-        at = np.flatnonzero((np.asarray(t["variant_index"][:]) == row)
-                            & (np.asarray(t["analysis_index"][:]) == col))
-        se = np.asarray(t["se"][:])
-        se[at] = np.float32(value)
-        t["se"][:] = se
+    _set_tier_se(dense, row, col, value)
     return copy, row
 
 
@@ -1652,6 +1646,17 @@ def test_input_bounds_widen_a_kept_cell_only_where_its_block_inputs_differ(
     assert _input_bounds(flagged, moved)[flagged]["a"][row] > 0
 
 
+def _set_tier_se(dense: Any, row: int, col: int, value: float) -> None:
+    """Every Dense tier row of Analysis `col` at Dense row `row` given SE `value`."""
+    for tier in dense["top_hits"].group_keys():
+        t = dense["top_hits"][tier]
+        at = np.flatnonzero((np.asarray(t["variant_index"][:]) == row)
+                            & (np.asarray(t["analysis_index"][:]) == col))
+        se = np.asarray(t["se"][:])
+        se[at] = np.float32(value)
+        t["se"][:] = se
+
+
 def _set_cell(group: Any, cell: tuple[int, int], values: dict[str, Any]) -> None:
     for name, value in values.items():
         group[name][cell] = value
@@ -1692,13 +1697,7 @@ def _out_of_range_pair(releases: dict[str, Path], tmp_path: Path, *, value: floa
     subset = dense["indexed_subsets"][name]
     _put_exception(dense, "se", (row, col), row * n + col, value)
     _put_exception(subset, "se", (col, slot), col * int(subset["se"].shape[1]) + slot, value)
-    for tier in dense["top_hits"].group_keys():
-        t = dense["top_hits"][tier]
-        at = np.flatnonzero((np.asarray(t["variant_index"][:]) == row)
-                            & (np.asarray(t["analysis_index"][:]) == col))
-        se = np.asarray(t["se"][:])
-        se[at] = np.float32(value)
-        t["se"][:] = se
+    _set_tier_se(dense, row, col, value)
     return mine, theirs, row
 
 
