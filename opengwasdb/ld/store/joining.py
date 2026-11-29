@@ -268,6 +268,7 @@ def _link_tree(source: Path, target: Path) -> None:
 
 
 def _raise(error: OSError) -> None:
+    """`os.walk`'s error, raised, where os.walk would skip the path."""
     raise error
 
 
