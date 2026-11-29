@@ -108,3 +108,14 @@ def test_a_declared_ref_the_genome_does_not_carry_is_a_ref_mismatch(tmp_path: Pa
     assert block is not None
     assert block.alids == [None]
     assert block.unplaced_snvs["ref_mismatch"] == 1
+
+
+def test_a_declared_ref_that_is_neither_allele_is_counted_not_ignored(tmp_path: Path) -> None:
+    # The block declares REF `T` for an A/G row: a bad declaration. It is dropped under its own
+    # reason and counted, never read as no declaration and keyed from the genome's base (G at
+    # 1000 would key it `1:1000:G:A`).
+    tsv, _ = write_block(tmp_path, "900-1100", [("1:1000:A:G", 1000, "A", "T")])
+    block = load_block(tsv, genome=genome(tmp_path))
+    assert block is not None
+    assert block.alids == [None]
+    assert block.unplaced_snvs["reference_not_an_allele"] == 1

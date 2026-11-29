@@ -497,9 +497,19 @@ SNV_UNPLACED_REASONS = ("no_effect_allele", "effect_allele_not_an_allele", "iden
 #: release"): its declared REF is not the genome's (`ref_mismatch`); an SNV or substitution with
 #: no declared REF neither of whose alleles is the genome's (`allele_not_reference`), never
 #: complemented; or a span off the genome's A, C, G, T (`off_sequence`).
-CPRA_INDEL_UNPLACED_REASONS = (*INDEL_UNPLACED_REASONS, "ref_mismatch", "off_sequence")
+#: A row whose declared reference (its `REF` cell, or the indel-reference table's) is neither of
+#: its alleles is a bad declaration: counted as `reference_not_an_allele`, never read as no
+#: declaration and keyed from the genome's base instead.
+REFERENCE_NOT_AN_ALLELE = "reference_not_an_allele"
+CPRA_INDEL_UNPLACED_REASONS = (
+    *INDEL_UNPLACED_REASONS, REFERENCE_NOT_AN_ALLELE, "ref_mismatch", "off_sequence",
+)
 CPRA_SNV_UNPLACED_REASONS = (
-    *SNV_UNPLACED_REASONS, "allele_not_reference", "ref_mismatch", "off_sequence",
+    *SNV_UNPLACED_REASONS,
+    REFERENCE_NOT_AN_ALLELE,
+    "allele_not_reference",
+    "ref_mismatch",
+    "off_sequence",
 )
 
 
@@ -571,7 +581,9 @@ def _cpra_row(
     if isinstance(alleles, _Row):
         return alleles
     a, b, effect = alleles
-    reference = _declared_reference(table, row, parts, settled, indel=indel)
+    reference, declared_badly = _declared_reference(table, row, parts, settled, indel=indel)
+    if declared_badly:
+        return _Row(None, False, indel, REFERENCE_NOT_AN_ALLELE)
     if indel and reference is None:
         return _Row(None, False, True, "no_reference")
     declared: Literal["a1", "a2"] | None = (
@@ -625,13 +637,27 @@ def _declared_reference(
     settled: Mapping[IndelKey, str],
     *,
     indel: bool,
-) -> str | None:
-    """The reference a row declares: its `REF` cell where the block has the column, for any row;
-    else, for an indel, the table's. None where it names neither of the row's alleles, or where
-    an SNV's block has no `REF` column, so `to_cpra` reads the genome's base."""
-    if table.reference is None and not indel:
-        return None
-    return _row_reference(table, row, parts, settled)
+) -> tuple[str | None, bool]:
+    """The reference a row declares, and whether the declaration is bad: its `REF` cell where the
+    block has the column, for any row; else, for an indel, the table's. No declaration (no column
+    for an SNV, an empty cell, an indel the table does not settle) is ``(None, False)``, so
+    `to_cpra` reads the genome's base for an SNV; a declaration that is neither of the row's
+    alleles is ``(None, True)``, dropped and counted (store-format §13), never ignored."""
+    if table.reference is not None:
+        cell = table.reference[row].strip()
+    elif indel:
+        key = indel_key(*parts)
+        cell = (None if key is None else settled.get(key)) or ""
+    else:
+        return None, False
+    if cell in ("", "."):
+        return None, False
+    try:
+        reference = identity_allele(cell)
+    except VariantNormalisationError:
+        return None, True
+    alleles = {identity_allele(parts[2]), identity_allele(parts[3])}
+    return (reference, False) if reference in alleles else (None, True)
 
 
 def _tallied(
