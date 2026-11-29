@@ -18,3 +18,12 @@
     without `--ld-store`, but its `validate --ld-store` fails `clumps.reclump`: it re-clumps the
     MT rows without the MT Store. Upgrade, and give `--ld-store-mt`
     (`docs/store-format-compatibility.md`).
+  - **Removed name.** `opengwasdb.clumps.provenance_sha256` moved to
+    `opengwasdb.ld.format.provenance_sha256`, its one owner; a 0.29.0 import of it from
+    `opengwasdb.clumps` raises ImportError. `scripts/ld/realdata/make_403_inputs.py` now calls the
+    owner too. Its old copy escaped non-ASCII (no `ensure_ascii=False`), so on a non-ASCII record,
+    such as every HGDP+1kGP Store's, it gave another hash: EUR-k0's pins (`403-analyses/
+    manifest.json`, `EUR-k0.plink2/pins.json`) record `992d7802…`, the owner gives `b30b8fce…`.
+    Remake those inputs, or re-pin them, before `ld-acceptance-clump`.
+  - **Changed message.** A `clumps.greedy` failure on a Y row now reads "(its Y or MT Store's on
+    Y or MT)" where 0.29.0 named Y alone.
