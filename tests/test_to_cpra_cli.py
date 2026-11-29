@@ -151,3 +151,14 @@ def test_grch37_lifts(tmp_path: Path, genome_path: Path) -> None:
     rows = [line.split("\t") for line in result.stdout.splitlines()[1:]]
     assert [r[-1] for r in rows] == ["ok", "lift_failed"]
     assert rows[0][4:] == ["1:1:G:A", "G", "A", "true", "ok"]
+
+
+def test_a_gzipped_table_is_read(tmp_path: Path, genome_path: Path) -> None:
+    import gzip
+
+    plain = _table(tmp_path / "in.tsv", ["chr", "pos", "a1", "a2"], [("1", "1", "A", "G")])
+    zipped = tmp_path / "in.tsv.gz"
+    zipped.write_bytes(gzip.compress(plain.read_bytes()))
+    result = _run(str(zipped), "--byte-genome", str(genome_path))
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[1].split("\t")[4:] == ["1:1:G:A", "G", "A", "true", "ok"]

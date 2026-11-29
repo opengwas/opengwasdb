@@ -13,6 +13,8 @@ Nothing heavy is imported until the command runs, so registering it costs `main`
 from __future__ import annotations
 
 import csv
+import gzip
+import io
 import json
 import sys
 import time
@@ -161,7 +163,7 @@ def _read_table(
 ) -> tuple[list[str], _Rows]:
     """The header and the rows of the TSV ``path``, each named column found or refused."""
     rows = _Rows()
-    with path.open(newline="", encoding="utf-8") as handle:
+    with _open_text(path) as handle:
         reader = csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
         header = next(reader, None)
         if header is None:
@@ -183,6 +185,13 @@ def _read_table(
                 cell = cells[index["ref"]]
                 rows.ref.append(None if cell.strip().upper() in _NO_REF else cell)
     return header, rows
+
+
+def _open_text(path: Path) -> TextIO:
+    """The table as text: a `.gz` is read through gzip, as a source table usually is."""
+    if path.suffix == ".gz":
+        return io.TextIOWrapper(gzip.open(path, "rb"), newline="", encoding="utf-8")
+    return path.open(newline="", encoding="utf-8")
 
 
 def _column_indexes(
