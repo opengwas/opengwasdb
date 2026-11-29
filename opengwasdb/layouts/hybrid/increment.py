@@ -324,8 +324,15 @@ class IncrementTarget:
 
     def require_identity(self, recorded: Mapping[str, Any] | None) -> None:
         """Refuse, by name, a SOURCE at this path that is not the release a checkpoint's
-        evidence was taken against: D1's orientation and the plan were (#522)."""
-        if recorded is not None and dict(recorded) != self.identity():
+        evidence was taken against: D1's orientation and the plan were (#522). A checkpoint
+        that records no identity is refused too: nothing then says which release it was."""
+        if not recorded:
+            raise PinError(
+                f"--increment-of {self.path}: this checkpoint records no identity of the "
+                "release its evidence was taken against, so a resume cannot hold the path's "
+                "release to it; build again"
+            )
+        if dict(recorded) != self.identity():
             raise PinError(
                 f"--increment-of {self.path}: this checkpoint's evidence (its EAF "
                 f"orientation against the release's baselines, its plan) was taken against "
@@ -352,6 +359,12 @@ class IncrementTarget:
             f"{key}: the Increment's {settings.get(key)!r}, SOURCE's {value!r}"
             for key, value in held.items() if settings.get(key) != value
         )
+        if not self.encoding.eaf.is_residual:
+            found.append(
+                f"eaf: SOURCE's plan is {self.encoding.eaf.kind}, which keeps no EAF Baselines, "
+                "so an added Analysis's orientation cannot be verified against the "
+                "release's (ADR 0109 §3, D1)"
+            )
         if self.encoding.se.is_residual:
             found.append(
                 "se: SOURCE's is int8_residual, coded against each cell's EAF and the "

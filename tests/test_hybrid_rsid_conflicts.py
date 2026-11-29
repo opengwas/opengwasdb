@@ -523,6 +523,26 @@ class TestCheckpointedConflicts:
         assert disputes(plain_store) == {"n_keys": 1, "alids": [CONFLICT_ON]}
         assert disputes(store) == disputes(plain_store)
 
+    def test_a_counted_dispute_without_its_variants_is_refused_before_staging(
+        self, tmp_path, monkeypatch
+    ):
+        """The checkpoint counted a disputed key and lost the variants it reached: refused
+        before the staged release is adopted (#522 fix round 2, 2)."""
+        from opengwasdb.store.open import OpenGWASDBStore
+
+        manifest, reference = _conflict_fixture(tmp_path, CONFLICT_ON)
+        store = tmp_path / "resumed.opengwasdb"
+        _crash_after_the_fold(monkeypatch, manifest, reference, store, on_rsid_conflict="drop")
+        (checkpoint_dir_for(store) / "rsid_disputed.json").unlink()
+
+        def staged(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("the staged release was adopted before the refusal")
+
+        monkeypatch.setattr(OpenGWASDBStore, "staging", staged)
+        with pytest.raises(FileNotFoundError, match=r"counted 1 disputed rsid key"):
+            _build(manifest, reference, store, on_rsid_conflict="drop", checkpoint=True,
+                   resume=True)
+
     def test_resume_under_a_different_policy_is_refused(self, tmp_path, monkeypatch):
         manifest, reference = _conflict_fixture(tmp_path, CONFLICT_OFF)
         store = tmp_path / "resumed.opengwasdb"

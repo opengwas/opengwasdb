@@ -187,10 +187,11 @@ def test_an_increment_build_refuses_its_pins_before_overwrite_discards_anything(
     """A wrong pin is refused before `--overwrite` deletes the checkpoint it would
     replace (#522 fix 2)."""
     checkpoint = _crashed_increment(splice_seed, tmp_path / "i", monkeypatch)
+    (checkpoint / "first-run.marker").write_text("the checkpoint --overwrite would replace\n")
     with pytest.raises(PinError, match=r"rsid_conflict_policy"):
         build_increment_observed(tmp_path / "i", splice_seed, {"f": increment_rows()["f"]},
                                  on_rsid_conflict="drop", overwrite=True, checkpoint=True)
-    assert (checkpoint / "fold.done").exists()
+    assert (checkpoint / "first-run.marker").exists()
 
 
 def test_an_added_row_of_another_assembly_is_refused(
@@ -853,3 +854,54 @@ def test_an_added_analysis_with_no_eaf_has_no_budget_verdict() -> None:
     assert report["budget"] == EAF_EXCEPTION_BUDGET
     assert report["analyses"]["x"]["over_budget"] is None
     assert report["analyses"]["y"]["over_budget"] is (0.03 > EAF_EXCEPTION_BUDGET)
+
+
+# ── resume refuses what it cannot verify (#522 fix round 2, item 2) ──────────
+
+
+def test_a_resume_refuses_a_checkpoint_that_pins_no_release(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An Increment checkpoint whose recorded identity is missing is refused, never
+    resumed unverified."""
+    from opengwasdb.layouts.hybrid.build import resume_hybrid_build
+    from opengwasdb.layouts.hybrid.checkpoint import BUILD_PARAMS, read_json, write_json
+
+    checkpoint = _crashed_increment(copied(splice_seed, tmp_path), tmp_path / "i", monkeypatch)
+    params = read_json(checkpoint / BUILD_PARAMS)
+    params["increment_of_identity"] = None
+    write_json(checkpoint / BUILD_PARAMS, params)
+    with pytest.raises(PinError, match=r"records no identity"):
+        resume_hybrid_build(checkpoint)
+
+
+def test_a_resume_refuses_the_same_release_id_with_other_content(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fingerprint is checked as well as the release_id."""
+    from opengwasdb.layouts.hybrid.build import resume_hybrid_build
+
+    source = copied(splice_seed, tmp_path)
+    checkpoint = _crashed_increment(source, tmp_path / "i", monkeypatch)
+    (source / "added-in-place.txt").write_text("an addition that keeps the release_id\n")
+    with pytest.raises(PinError, match=r"now holds release 'splice-rel' \(fingerprint"):
+        resume_hybrid_build(checkpoint)
+
+
+def test_a_non_residual_source_is_refused_before_overwrite_discards_anything(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A SOURCE whose eaf is not residual-coded keeps no baselines for D1: a build-time
+    refusal, made before `--overwrite` discards the checkpoint it would replace."""
+    source = copied(splice_seed, tmp_path)
+    checkpoint = _crashed_increment(source, tmp_path / "i", monkeypatch)
+    for name in ("manifest.json", "dense/manifest.json"):
+        manifest = _manifest(source, name)
+        manifest["encoding"]["eaf"] = {"kind": "float32", **(
+            {"reference": True} if manifest["encoding"]["eaf"].get("reference") else {})}
+        (source / name).write_text(json.dumps(manifest))
+    (checkpoint / "first-run.marker").write_text("the checkpoint --overwrite would replace\n")
+    with pytest.raises(PinError, match=r"keeps no EAF Baselines"):
+        build_increment_observed(tmp_path / "i", source, {"f": increment_rows()["f"]},
+                                 overwrite=True, checkpoint=True)
+    assert (checkpoint / "first-run.marker").exists()

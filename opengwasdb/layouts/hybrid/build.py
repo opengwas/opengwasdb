@@ -3523,6 +3523,9 @@ def resume_hybrid_build(
             f"is gone. Start the build again with --checkpoint."
         )
     _require_intact_plates(state, len(rows))
+    if state.has("fold"):
+        # Before the staged release is adopted: a lost record is refused, not resumed.
+        _recorded_disputed(state, _recorded_rsid_conflicts(state))
     consistency = _resumed_consistency(state, rows, policies, options.n_workers)
     try:
         with OpenGWASDBStore.staging(
