@@ -35,7 +35,7 @@ field is recorded in the store's provenance (`ld-store.md` §7).
 | `mac_min` | int | 20 | the minor allele count floor (§6), on the autosomes and X |
 | `mac_min_haploid` | int | 10 | the minor allele count floor on Y and MT, where every sample carries one copy (§6; owner, 28 November 2026, #519 D6). Provenance records it in `variant_filters.ploidy` |
 | `info_min` | float or None | 0.8 | the INFO floor (§6); None for a sequenced panel, explicitly |
-| `pc_check_from` | path or None | None | the ancestry's main Store, LD or Genotype, whose passed PC Check a build of Y or MT alone records in place of running one (§8; owner, 29 November 2026, ADR 0109 D5). Refused at k = 0 and on a build holding an autosome |
+| `pc_check_from` | path or None | None | the ancestry's main Store, LD or Genotype, whose passed PC Check a build of Y or MT alone records in place of running one (§8; owner, 29 November 2026, ADR 0109 D5). Refused at k = 0, and on any build but one of exactly Y or exactly MT (X alone included) |
 | `t_partner` | float | — | **From format 0.2.0**, the r² a pair within `near_bp` (3 Mb) must reach to be in the store's **Partner Rows**: the **Partner Threshold** (`ld-store.md` §5, §7; `docs/spec/partner-rows.md` §3). There is no default: a build without one is refused, naming it. It MUST be ≤ t_far, and a build given a larger one is refused, naming both values. 0.01 for the five HGDP+1kGP panels; 0.001 for UK Biobank EUR, where it equals t_far. Provenance records it as `t_partner` |
 
 There is **no call-rate field**: genotypes must be complete (§7). A missing call is a refusal,

@@ -24,7 +24,13 @@ from opengwasdb.store.arrays import create_array, open_group
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.validation import validate_store
-from opengwasdb.validation.rules.clumps import RULES, member_r2, unstored, unstored_y
+from opengwasdb.validation.rules.clumps import (
+    RULES,
+    haploid_r2,
+    member_r2,
+    unstored,
+    unstored_y,
+)
 
 EUR = {"EUR": LD_STORE}
 CLUMP_RULES = [rule.name for rule in RULES]
@@ -379,10 +385,10 @@ def test_a_member_on_y_is_held_to_its_y_store_s_r2() -> None:
 
 def test_a_member_on_mt_is_held_to_its_mt_store_s_r2() -> None:
     chromosome = np.array(["22", "Y", "MT", "X"], dtype=object)
-    assert member_r2(chromosome, {"r2": 0.03}, {"r2": 0.2}, {"r2": 0.1}).tolist() == \
-        [0.03, 0.2, 0.1, 0.03]
-    assert member_r2(chromosome, {"r2": 0.03}, None, {"r2": 0.1}).tolist() == \
-        [0.03, 0.03, 0.1, 0.03]
+    both = {"Y": {"r2": 0.2}, "MT": {"r2": 0.1}}
+    assert haploid_r2(chromosome, {"r2": 0.03}, both).tolist() == [0.03, 0.2, 0.1, 0.03]
+    mt_alone = {"Y": None, "MT": {"r2": 0.1}}
+    assert haploid_r2(chromosome, {"r2": 0.03}, mt_alone).tolist() == [0.03, 0.03, 0.1, 0.03]
 
 
 def test_a_clumped_mt_row_without_an_mt_store_is_a_problem_and_an_absent_one_is_not() -> None:

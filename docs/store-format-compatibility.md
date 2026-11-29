@@ -264,6 +264,21 @@ holds MT: all six under `/data/opengwasdb/ld-stores/` hold chromosomes 1–22 al
 November 2026). 0.29.0 would clump the MT rows of an LD Store holding MT; this package refuses
 such an `--ld-store`, naming `--ld-store-mt`.
 
+**#519, part 2, also adds two LD Store provenance records, and the LD Store `format_version` does
+not move:** a borrowed PC Check's `adjustment.pc_check_from` (ld-store §7), and a joined Store's
+merged `source.description` (`joined_onto`, `far_bp_by_chromosome` with X) and `source.sha256`
+(`variants:X` beside the autosomes' pins). What package 0.29.0 (`45053133`) does with them was
+measured on 29 Nov 2026, with `opengwasdb ld validate --threads 4` from its tree:
+- the real EUR Y Store borrowing a chr22 main Store's check (`scratch/519-mt/r2/eur-y.store`):
+  all 31 rules ok, exit 0;
+- a joined fixture Store (the Pan-UKB fixture's chromosomes 1 and 2 with an X import joined onto
+  them, `tests/ld/test_import_join.py`): all 31 rules ok, exit 0.
+
+This package reports the same on both. 0.29.0 neither refuses nor misreads them: it ignores
+`pc_check_from`, and reads `source.description` as the string it is. It does not check
+`pc_check_from`'s shape, so a malformed borrowed record passes it, and only this package's
+`provenance.complete` reports it.
+
 ## Keeping this page true
 
 A pull request that moves `format_version`, or changes which formats the

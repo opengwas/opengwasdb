@@ -3,7 +3,7 @@
 ## Status
 
 Accepted. Issue [#519](https://github.com/opengwas/opengwasdb/issues/519), under epic #526, in
-PR #527.
+PR #527 and PR #529 (MT Stores, the borrowed PC Check and the Pan-UKB X join).
 
 Each decision below is marked with who took it:
 
@@ -429,9 +429,21 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
   `opengwasdb clump`'s JSON output gains `ld_stores_y` and `ld_stores_mt`, a CLI output change
   for opengwasdb-stores' documentation. `compute_clumps`, `write_clumps` and `group_attribute`
   require `mt_stores` as they require `y_stores`.
-- Remaining, each needing the owner's approval with its cost: the X/PAR/Y/MT blocks generator and
-  the opengwasdb-stores `tools/ld-panel/` changes (sex into membership, `--update-sex`, PAR on X,
-  per-copy EAF and MAC, X/Y/MT regions, `int(chrom)` fixes); ogquery's `VariantFilters` TypedDict
-  gaining `ploidy` (typing only); the conversions, reference panels and LD Store builds; and the
-  real-data checks, such as completion's held-out z on X, Y and MT once the panels are built.
+- Remaining, each needing the owner's approval with its cost:
+  - the X/PAR/Y/MT blocks generator and the opengwasdb-stores `tools/ld-panel/` changes (sex into
+    membership, `--update-sex`, PAR on X, per-copy EAF and MAC, X/Y/MT regions, `int(chrom)`
+    fixes);
+  - the engine's ogquery pin (`<0.6`), which knows neither `ploidy` nor `ld_stores_mt`. It moves
+    with epic #508's run (0.6.0 is #508's breaking index-space release), to a release with both:
+    `VariantFilters.ploidy` shipped in ogquery v0.7.0, `ld_stores_mt` (ogquery#26) in v0.9.0;
+  - the opengwasdb-stores docs and recipes for `clump --ld-store-mt`, `ld build --pc-check-from`
+    and `ld import --join-onto`;
+  - the R1–R3 builds: the conversions, reference panels and LD, Genotype, Y and MT Store builds
+    (R1, R2; Y and MT borrowing the published EUR main Store's check), and the Pan-UKB X import
+    and join (R3, its runbook owner-gated);
+  - after the join, re-clumping every Store clumped against panukb-EUR-k15, whose
+    `provenance_sha256` the joined Store does not share;
+  - the real-data checks, such as clumping and proxies on X, Y and MT, and completion's held-out
+    z, once the panels are built.
+
   None is a format version change.

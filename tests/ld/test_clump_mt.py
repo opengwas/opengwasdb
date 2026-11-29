@@ -43,7 +43,7 @@ from opengwasdb.clumps import (
     KB,
     ClumpRefusal,
     MappedLDStore,
-    _clump_slice,
+    _clump_routed,
     close_ld_stores,
     open_haploid_ld_stores,
     open_ld_stores,
@@ -110,7 +110,7 @@ def test_without_an_mt_store_an_analysis_s_mt_rows_are_absent(
     stores: dict[str, Path], mapped: dict[str, MappedLDStore]
 ) -> None:
     part, identity = slice_of(stores["genome"], "X", stores["mt_store"], "MT")
-    lead, _ = _clump_slice(part, identity, mapped[ANCESTRY])
+    lead, _ = _clump_routed(part, identity, mapped[ANCESTRY], {HAPLOID_MT.chromosome: None})
     assert (lead[:ROWS] >= 0).all(), "every X row is clumped against the LD Store"
     assert (lead[ROWS:] == ABSENT).all(), "the LD Store holds no MT"
 
@@ -150,7 +150,8 @@ def test_with_an_mt_store_the_mt_rows_clump_against_it(
     try:
         kind = "genotype_store" if which == "mt_genotypes" else "ld_store"
         assert mt_opened[ANCESTRY].identity["kind"] == kind
-        lead, r = _clump_slice(part, identity, mapped[ANCESTRY], mt_mapped=mt_opened[ANCESTRY])
+        own = {HAPLOID_MT.chromosome: mt_opened[ANCESTRY]}
+        lead, r = _clump_routed(part, identity, mapped[ANCESTRY], own)
         scale = mt_opened[ANCESTRY].identity["r_scale"]
     finally:
         close_ld_stores(mt_opened)

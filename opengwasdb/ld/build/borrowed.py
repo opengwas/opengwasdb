@@ -17,15 +17,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, cast
+from typing import Any, cast
 
 from ogquery.ld.format import InputError, PcCheck, PcScan
 from ogquery.ld.query.kind import open_kind
 
 from opengwasdb.ld.build import pc_check
-from opengwasdb.ld.format import PcCheckFrom, provenance_sha256
-
-_MISSING: Final = object()
+from opengwasdb.ld.format import MISSING, PcCheckFrom, lookup, provenance_sha256
 
 
 @dataclass(frozen=True)
@@ -48,15 +46,6 @@ class Asked:
     ancestry: str
 
 
-def _at(record: Mapping[str, Any], key: str) -> Any:
-    node: Any = record
-    for part in key.split("."):
-        if not isinstance(node, Mapping) or part not in node:
-            return _MISSING
-        node = node[part]
-    return node
-
-
 def borrow(location: Path, asked: Asked, panel: str) -> Borrowed:
     """The PC Check the Store at `location` ran and passed, judged against `asked`; refused, by
     the field, when it is not the check this build would have run."""
@@ -65,15 +54,15 @@ def borrow(location: Path, asked: Asked, panel: str) -> Borrowed:
     where = f"panel {panel}: the PC Check borrowed from {location}"
     if not isinstance(record, dict):
         raise InputError(f"{where}: it records no provenance, so it lends no PC Check")
-    origin = _at(record, "adjustment.pc_check_from")
-    if origin is not _MISSING:
+    origin = lookup(record, "adjustment.pc_check_from")
+    if origin is not MISSING:
         lender = origin.get("panel_id") if isinstance(origin, dict) else origin
         raise InputError(
             f"{where}: its check is itself borrowed, from {lender}; borrow it from the Store that "
             "ran it (ADR 0109, D5)"
         )
-    check = _at(record, "adjustment.pc_check")
-    if not isinstance(check, dict) or not isinstance(_at(record, "adjustment.pc_file"), dict):
+    check = lookup(record, "adjustment.pc_check")
+    if not isinstance(check, dict) or not isinstance(lookup(record, "adjustment.pc_file"), dict):
         raise InputError(
             f"{where}: that Store ran no PC Check (k = 0, or an import), so it lends none"
         )
@@ -92,9 +81,9 @@ def _require_same(record: Mapping[str, Any], asked: Asked, where: str) -> None:
         "panel.ancestry": asked.ancestry,
     }
     for key, value in wanted.items():
-        recorded = _at(record, key)
+        recorded = lookup(record, key)
         if recorded != value:
-            shown = "nothing" if recorded is _MISSING else repr(recorded)
+            shown = "nothing" if recorded is MISSING else repr(recorded)
             raise InputError(
                 f"{where}: its {key} is {shown}, and this build's is {value!r}; a check is "
                 "borrowed only by a build that would have judged the same PCs (ADR 0109, D5)"
@@ -109,8 +98,8 @@ def _passed(
     them, in order (build-inputs §8)."""
     scan = check.get("scan")
     entries = [s for s in scan if isinstance(s, dict)] if isinstance(scan, list) else []
-    k_min, k_target = _at(record, "adjustment.k_min"), _at(record, "adjustment.k_target")
-    covariates = _at(record, "adjustment.covariates")
+    k_min, k_target = lookup(record, "adjustment.k_min"), lookup(record, "adjustment.k_target")
+    covariates = lookup(record, "adjustment.covariates")
     try:
         chosen, kept = pc_check.choose(
             cast(list[PcScan], entries), k_target=k_target, k_min=k_min
@@ -128,10 +117,10 @@ def _passed(
 def _origin(kind: str, record: Mapping[str, Any]) -> PcCheckFrom:
     return {
         "kind": kind,
-        "panel_id": str(_at(record, "panel.id")),
-        "ancestry": str(_at(record, "panel.ancestry")),
-        "samples_sha256": str(_at(record, "panel.samples_sha256")),
-        "format_version": str(_at(record, "format_version")),
+        "panel_id": str(lookup(record, "panel.id")),
+        "ancestry": str(lookup(record, "panel.ancestry")),
+        "samples_sha256": str(lookup(record, "panel.samples_sha256")),
+        "format_version": str(lookup(record, "format_version")),
         "provenance_sha256": provenance_sha256(record),
     }
 

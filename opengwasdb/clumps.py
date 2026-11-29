@@ -73,12 +73,13 @@ from opengwasdb.store_reader.top_hits import (
     threshold_key,
 )
 from opengwasdb.top_hits import TOP_HIT_CHUNK_SIZE, recomputed_abs_z_and_p
+from opengwasdb.variants.ploidy import OWN_STORE
 from opengwasdb.variants.sorted_spelling import SortedLookup, sorted_lookup
 from opengwasdb.version import installed_version
 
 log = logging.getLogger(__name__)
 
-#: A haploid chromosome's store as `haploid_stores` groups it: opened, or its location.
+#: A haploid chromosome's store as `_haploid_stores` groups it: opened, or its location.
 _Store = TypeVar("_Store")
 
 #: The tier clumped, and its group's name (§18.1).
@@ -317,8 +318,12 @@ class HaploidChromosome:
 HAPLOID_Y: Final = HaploidChromosome("Y", "ld_stores_y", "--ld-store-y", "a", males_only=True)
 HAPLOID_MT: Final = HaploidChromosome("MT", "ld_stores_mt", "--ld-store-mt", "an",
                                       males_only=False)
-#: Every haploid chromosome with a store of its own, in the order the step opens them.
-HAPLOID: Final = (HAPLOID_Y, HAPLOID_MT)
+_DEFINED: Final = {h.chromosome: h for h in (HAPLOID_Y, HAPLOID_MT)}
+if set(_DEFINED) != set(OWN_STORE):
+    raise ImportError("clumps defines a store of its own for other chromosomes than OWN_STORE")
+#: Every chromosome with a store of its own (`variants.ploidy.OWN_STORE`), in its order, the order
+#: the step opens them.
+HAPLOID: Final = tuple(_DEFINED[name] for name in OWN_STORE)
 HAPLOID_BY_NAME: Final = {h.chromosome: h for h in HAPLOID}
 
 
@@ -346,6 +351,7 @@ def open_haploid_ld_stores(
     return opened
 
 
+# Kept for compatibility: released in v0.29.0; the step calls `open_haploid_ld_stores`.
 def open_y_ld_stores(
     locations: Mapping[str, str | Path],
     ld_stores: Mapping[str, MappedLDStore],
@@ -702,7 +708,7 @@ def compute_clumps(
         {NO_ASSIGNED_ANCESTRY: 0, NO_LD_STORE: {}},
     )
     wanted = range(len(assigned)) if analyses is None else sorted(set(analyses))
-    haploid = haploid_stores(y_stores, mt_stores)
+    haploid = _haploid_stores(y_stores, mt_stores)
     for done, index in enumerate(wanted):
         _clump_analysis(result, tiers, ld_stores, assigned[index], index, haploid)
         if (done + 1) % 500 == 0:
@@ -710,7 +716,7 @@ def compute_clumps(
     return result
 
 
-def haploid_stores(
+def _haploid_stores(
     y_stores: Mapping[str, _Store], mt_stores: Mapping[str, _Store]
 ) -> dict[str, Mapping[str, _Store]]:
     """The Y and MT Stores (opened, or their locations) by chromosome, then ancestry."""
@@ -751,14 +757,13 @@ def clump_order(abs_z: np.ndarray, shared: np.ndarray) -> np.ndarray:
     return (len(order) - rank).astype(np.float64)
 
 
+# Kept for compatibility: v0.29.0's form, Y alone; the step calls `_clump_routed`.
 def _clump_slice(
-    part: Slice, identity: Identity, mapped: MappedLDStore, y_mapped: MappedLDStore | None = None,
-    mt_mapped: MappedLDStore | None = None,
+    part: Slice, identity: Identity, mapped: MappedLDStore, y_mapped: MappedLDStore | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
     """One clumped Analysis's `lead` and `r`, by offset in its clump slice, its Y rows routed
-    to `y_mapped` and its MT rows to `mt_mapped` (`_clump_routed`)."""
-    own = {HAPLOID_Y.chromosome: y_mapped, HAPLOID_MT.chromosome: mt_mapped}
-    return _clump_routed(part, identity, mapped, own)
+    to `y_mapped` (`_clump_routed`)."""
+    return _clump_routed(part, identity, mapped, {HAPLOID_Y.chromosome: y_mapped})
 
 
 def _clump_routed(
@@ -845,7 +850,7 @@ def group_attribute(
     """The `clumps` attribute of one component's group (§18.1). `ld_stores_y` and
     `ld_stores_mt` are always written, `{}` where no store of that chromosome was given."""
     return {
-        **_haploid_entries(haploid_stores(y_stores, mt_stores)),
+        **_haploid_entries(_haploid_stores(y_stores, mt_stores)),
         **CONFIGURATION_ATTRIBUTE,
         "markers": dict(MARKERS),
         "tier_rows": component.n_rows,
@@ -979,7 +984,7 @@ def clump_store(
     refuse_format(release)
     n_analyses = len(ancestries(release))
     components = tier_components(release, n_analyses)
-    opened, haploid = _open_every_store(ld_stores, haploid_stores(y_stores or {}, mt_stores or {}),
+    opened, haploid = _open_every_store(ld_stores, _haploid_stores(y_stores or {}, mt_stores or {}),
                                         release.manifest.reference_assembly)
     y_opened, mt_opened = haploid[HAPLOID_Y.chromosome], haploid[HAPLOID_MT.chromosome]
     try:

@@ -52,6 +52,7 @@ from opengwasdb.ld.format import PcCheckFrom
 from opengwasdb.ld.format.geometry import chromosome_ranges
 from opengwasdb.ld.genotypes import Covariates, Genotypes, covariates, prepare, r, residuals
 from opengwasdb.ld.store import StoreWriter
+from opengwasdb.variants.ploidy import OWN_STORE
 from opengwasdb.variants.sorted_spelling import SortedIdentity
 
 STRINGS: Final = np.dtypes.StringDType()
@@ -114,9 +115,9 @@ def choose(the_plan: Plan, found: Pass, k_target: int, k_min: int) -> Choice:
     return Choice(covariates(checked.covariates, the_plan.pcs.values[:, columns], n), checked)
 
 
-#: The Variant Sets a borrowed PC Check is for: Y alone and MT alone, by the owner's ruling of
-#: 29 November 2026 (ADR 0109, D5).
-BORROWERS: Final = (["Y"], ["MT"])
+#: The Variant Sets a borrowed PC Check is for: each chromosome with a Store of its own, alone (Y
+#: alone, MT alone), by the owner's ruling of 29 November 2026 (ADR 0109, D5).
+_BORROWERS: Final = tuple([name] for name in OWN_STORE)
 
 
 def lend(the_plan: Plan, found: Pass, borrowed: Borrowed, k_target: int, k_min: int) -> Choice:
@@ -124,7 +125,7 @@ def lend(the_plan: Plan, found: Pass, borrowed: Borrowed, k_target: int, k_min: 
     X alone included, is refused one, naming what it holds (ADR 0109, D5). The covariates are read
     from this build's PC File, which `borrow` matched by SHA-256."""
     held = [c.name for c in found.chromosomes]
-    if held not in BORROWERS:
+    if held not in _BORROWERS:
         raise InputError(
             f"panel {the_plan.panel}: the build holds {', '.join(held)}; a PC Check is borrowed "
             "only by a Store of Y alone or MT alone, which has no autosomal window: any other "
