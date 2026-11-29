@@ -1,0 +1,295 @@
+"""`opengwasdb to-cpra`: a user's TSV spelt as a Store spells it (#518).
+
+The command reads a table of variants (chromosome, position, ``a1`` the user's effect
+allele, ``a2``, optionally the table's REF) and writes it back with five columns added:
+``cpra``, ``ref``, ``alt``, ``effect_is_alt`` and ``status``, by
+`opengwasdb.variants.naming.to_cpra`, which is ogquery's `align` on the byte genome. A row
+that cannot be aligned has a status and empty cells: it is never guessed and never
+complemented. The per-status counts go to stderr, and to ``--json``.
+
+Nothing heavy is imported until the command runs, so registering it costs `main` nothing.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import sys
+import time
+from enum import StrEnum
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, NoReturn, TextIO
+
+import typer
+
+if TYPE_CHECKING:
+    from ogquery.align import AlignGenome, Alignment
+
+#: The columns the command adds, in order; ``--prefix`` goes before each.
+ADDED_COLUMNS = ("cpra", "ref", "alt", "effect_is_alt", "status")
+
+#: A REF cell that declares nothing, compared upper-cased (as a source's missing chromosome is).
+_NO_REF = frozenset({"", ".", "NA"})
+
+
+class Assembly(StrEnum):
+    GRCh38 = "GRCh38"
+    GRCh37 = "GRCh37"
+
+
+class TableError(ValueError):
+    """The input table cannot be read as the options say."""
+
+
+_BYTE_GENOME = Annotated[
+    Path,
+    typer.Option("--byte-genome", help="The GRCh38 byte genome (`derive-byte-genome`'s output)"),
+]
+_OUTPUT = Annotated[
+    Path | None,
+    typer.Option(help="Write the table here (never over an existing file); default stdout"),
+]
+_ASSEMBLY = Annotated[
+    Assembly, typer.Option(help="The assembly the table's positions are on; GRCh37 is lifted")
+]
+_CHAIN = Annotated[
+    Path | None,
+    typer.Option(
+        exists=True, dir_okay=False, readable=True,
+        help="The hg19->hg38 chain a GRCh37 table is lifted by (pyliftover's builtin if unset)",
+    ),
+]
+_REF_COLUMN = Annotated[
+    str | None,
+    typer.Option(
+        help="The column declaring each row's reference allele (a1 or a2); "
+        "without it an indel cannot be aligned"
+    ),
+]
+_PREFIX = Annotated[
+    str, typer.Option(help="Put before each added column's name, if the table has them")
+]
+_JSON = Annotated[
+    Path | None, typer.Option("--json", help="Also write the per-status summary here, as JSON")
+]
+
+
+def to_cpra_command(
+    table: Annotated[Path, typer.Argument(help="The variant table: a TSV with a header row")],
+    byte_genome: _BYTE_GENOME,
+    output: _OUTPUT = None,
+    assembly: _ASSEMBLY = Assembly.GRCh38,
+    chain_file: _CHAIN = None,
+    chr_column: Annotated[str, typer.Option(help="The chromosome column")] = "chr",
+    pos_column: Annotated[str, typer.Option(help="The 1-based position column")] = "pos",
+    a1_column: Annotated[str, typer.Option(help="The effect allele column (a1)")] = "a1",
+    a2_column: Annotated[str, typer.Option(help="The other allele column (a2)")] = "a2",
+    ref_column: _REF_COLUMN = None,
+    prefix: _PREFIX = "",
+    json_path: _JSON = None,
+) -> None:
+    """Spell a table of variants as a Store spells them: CPRA, REF, ALT, effect_is_alt, status.
+
+    Each row of TABLE gets its CPRA on GRCh38, the REF and ALT it spells, whether a1 (the
+    effect allele) is ALT, and a status: ok, ref_mismatch, allele_not_reference,
+    indel_unresolved, off_sequence, contig_not_primary, invalid_allele or, for GRCh37,
+    lift_failed. A row with a status other than ok has empty cells: nothing is guessed
+    and nothing is complemented. The summary of statuses goes to stderr.
+    """
+    columns = {"chr": chr_column, "pos": pos_column, "a1": a1_column, "a2": a2_column}
+    _run(table, byte_genome, columns, ref_column, output, assembly, chain_file, prefix, json_path)
+
+
+def _run(
+    table: Path,
+    byte_genome: Path,
+    columns: dict[str, str],
+    ref_column: str | None,
+    output: Path | None,
+    assembly: Assembly,
+    chain_file: Path | None,
+    prefix: str,
+    json_path: Path | None,
+) -> None:
+    from ogquery.genome import ByteGenome, ByteGenomeError
+
+    started = time.perf_counter()
+    out_path = _refuse_existing(output, "--output")
+    json_target = _refuse_existing(json_path, "--json")
+    try:
+        genome = ByteGenome.open(byte_genome)
+    except (ByteGenomeError, OSError) as exc:
+        _fail(f"{byte_genome}: {exc}")
+    with genome:
+        if genome.assembly != "GRCh38":
+            _fail(f"{byte_genome} is {genome.assembly!r}, not GRCh38: align on GRCh38's")
+        try:
+            header, rows = _read_table(table, columns, ref_column)
+            names = _added_names(header, prefix)
+            alignment = _align(genome, rows, assembly, chain_file)
+        except (TableError, OSError) as exc:
+            _fail(str(exc))
+    _write_table(out_path, header, rows.original, names, alignment)
+    _summarise(alignment, table, out_path, assembly, time.perf_counter() - started, json_target)
+
+
+def _fail(message: str) -> NoReturn:
+    typer.echo(f"error: {message}", err=True)
+    raise typer.Exit(code=1)
+
+
+def _refuse_existing(path: Path | None, option: str) -> Path | None:
+    if path is not None and path.exists():
+        raise typer.BadParameter(f"{path} exists; it is never overwritten", param_hint=option)
+    return path
+
+
+class _Rows:
+    """The table's rows: the cells as read, and the columns the tool aligns."""
+
+    def __init__(self) -> None:
+        self.original: list[list[str]] = []
+        self.chrom: list[str] = []
+        self.pos: list[int] = []
+        self.a1: list[str] = []
+        self.a2: list[str] = []
+        self.ref: list[str | None] | None = None
+
+
+def _read_table(
+    path: Path, columns: dict[str, str], ref_column: str | None
+) -> tuple[list[str], _Rows]:
+    """The header and the rows of the TSV ``path``, each named column found or refused."""
+    rows = _Rows()
+    with path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
+        header = next(reader, None)
+        if header is None:
+            raise TableError(f"{path}: the table is empty (no header row)")
+        index = _column_indexes(path, header, columns, ref_column)
+        if ref_column is not None:
+            rows.ref = []
+        for line, cells in enumerate(reader, start=2):
+            if len(cells) != len(header):
+                raise TableError(
+                    f"{path}:{line}: {len(cells)} cells where the header has {len(header)}"
+                )
+            rows.original.append(cells)
+            rows.chrom.append(cells[index["chr"]])
+            rows.pos.append(_position(path, line, cells[index["pos"]]))
+            rows.a1.append(cells[index["a1"]])
+            rows.a2.append(cells[index["a2"]])
+            if rows.ref is not None:
+                cell = cells[index["ref"]]
+                rows.ref.append(None if cell.strip().upper() in _NO_REF else cell)
+    return header, rows
+
+
+def _column_indexes(
+    path: Path, header: list[str], columns: dict[str, str], ref_column: str | None
+) -> dict[str, int]:
+    wanted = dict(columns)
+    if ref_column is not None:
+        wanted["ref"] = ref_column
+    missing = [f"{name!r} (the {role} column)" for role, name in wanted.items()
+               if name not in header]
+    if missing:
+        raise TableError(
+            f"{path}: no column {', '.join(missing)}; its columns are {', '.join(header)}. "
+            "Name them with --chr-column, --pos-column, --a1-column, --a2-column, --ref-column"
+        )
+    _require_distinct(path, header, list(wanted.values()))
+    return {role: header.index(name) for role, name in wanted.items()}
+
+
+def _require_distinct(path: Path, header: list[str], names: list[str]) -> None:
+    """The named columns are different columns, each once in the header."""
+    if len(set(names)) != len(names):
+        raise TableError(f"{path}: one column is named for two roles: {', '.join(names)}")
+    twice = [name for name in names if header.count(name) > 1]
+    if twice:
+        raise TableError(f"{path}: the header names column {twice[0]!r} more than once")
+
+
+def _position(path: Path, line: int, cell: str) -> int:
+    try:
+        return int(cell)
+    except ValueError:
+        raise TableError(f"{path}:{line}: position {cell!r} is not an integer") from None
+
+
+def _added_names(header: list[str], prefix: str) -> list[str]:
+    names = [prefix + column for column in ADDED_COLUMNS]
+    clash = [name for name in names if name in header]
+    if clash:
+        raise TableError(
+            f"the table already has column {clash[0]!r}: name the added columns apart with "
+            "--prefix"
+        )
+    return names
+
+
+def _align(
+    genome: AlignGenome, rows: _Rows, assembly: Assembly, chain_file: Path | None
+) -> Alignment:
+    import numpy as np
+
+    from opengwasdb.variants.naming import to_cpra
+
+    return to_cpra(
+        genome,
+        rows.chrom, np.asarray(rows.pos, dtype=np.int64), rows.a1, rows.a2, rows.ref,
+        assembly=assembly.value, chain_file=chain_file,
+    )
+
+
+def _write_table(
+    path: Path | None,
+    header: list[str],
+    original: list[list[str]],
+    names: list[str],
+    alignment: Alignment,
+) -> None:
+    if path is None:
+        _write(sys.stdout, header, original, names, alignment)
+        return
+    with path.open("x", newline="", encoding="utf-8") as handle:
+        _write(handle, header, original, names, alignment)
+
+
+def _write(
+    handle: TextIO, header: list[str], original: list[list[str]], names: list[str],
+    alignment: Alignment,
+) -> None:
+    writer = csv.writer(handle, delimiter="\t", lineterminator="\n", quoting=csv.QUOTE_NONE,
+                        quotechar=None)
+    writer.writerow([*header, *names])
+    for cells, cpra, ref, alt, effect, status in zip(
+        original, alignment.cpra.tolist(), alignment.ref.tolist(), alignment.alt.tolist(),
+        alignment.effect_is_alt.tolist(), alignment.status.tolist(), strict=True,
+    ):
+        writer.writerow([
+            *cells, cpra or "", ref or "", alt or "",
+            "" if effect is None else str(effect).lower(), str(status),
+        ])
+
+
+def _summarise(
+    alignment: Alignment, table: Path, output: Path | None, assembly: Assembly, seconds: float,
+    json_path: Path | None,
+) -> None:
+    from opengwasdb.variants.naming import status_counts
+
+    counts = status_counts(alignment)
+    total = len(alignment)
+    typer.echo(f"to-cpra: {total} rows ({assembly.value}) in {seconds:.1f}s", err=True)
+    for status, n in counts.items():
+        typer.echo(f"  {status:<22}{n:>12}", err=True)
+    if json_path is not None:
+        summary = {
+            "table": str(table), "output": None if output is None else str(output),
+            "assembly": assembly.value, "rows": total, "status": counts,
+            "seconds": round(seconds, 3),
+        }
+        with json_path.open("x", encoding="utf-8") as handle:
+            handle.write(json.dumps(summary, sort_keys=True) + "\n")

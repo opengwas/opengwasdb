@@ -27,6 +27,7 @@ from opengwasdb.layouts.dense.indexed_subsets import (
 )
 from opengwasdb.layouts.ragged import RaggedBuildResult
 from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
+from opengwasdb.cli.to_cpra import to_cpra_command
 from opengwasdb.ld.cli import ld_app
 from opengwasdb.model.analyses import read_analysis_records
 from opengwasdb.model.enums import COVERAGES_BY_LAYOUT
@@ -74,6 +75,7 @@ logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, datefmt=LOG_DATE_FORM
 
 app = typer.Typer(no_args_is_help=True)
 app.add_typer(ld_app, name="ld")
+app.command("to-cpra")(to_cpra_command)
 
 
 class OutputFormat(StrEnum):

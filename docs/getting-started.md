@@ -136,6 +136,33 @@ height_eur	Height EUR pilot	rs222	1	200	1:200:C:T	C	T	-6	0.119995	-0.719971	1.97
 ldl_eur	LDL EUR pilot	rs111	1	100	1:100:A:G	A	G	-6	0.199951	-1.19971	1.97e-09	.	observed
 ```
 
+## Spell your own variant table as a Store does
+
+`to-cpra` aligns a TSV of variants (chromosome, position, `a1` the effect allele, `a2`, and
+optionally the table's REF) to GRCh38 and adds five columns: `cpra`, `ref`, `alt`,
+`effect_is_alt` (whether `a1` is ALT: where it is `false`, a statistic signed for `a1` must be negated to match a Store's ALT-signed one) and `status`. The CPRA is the string a 0.4.0 Store is
+keyed by (ADR 0108), formed by ogquery from the byte genome that `derive-byte-genome` writes.
+
+```bash
+pixi run -e dev opengwasdb to-cpra table.tsv \
+  --byte-genome GRCh38.bytes \
+  --chr-column CHROM --pos-column BP --a1-column EA --a2-column OA --ref-column REF \
+  --output aligned.tsv --json summary.json
+```
+
+Name the columns with the `--*-column` options (the defaults are `chr`, `pos`, `a1`, `a2`; a
+missing column is refused, naming the ones the table has). Without `--ref-column` an indel
+cannot be aligned (`indel_unresolved`). `--assembly GRCh37` lifts the table first (with
+`--chain-file`, or pyliftover's builtin chain) and gives a row the lift drops `lift_failed`.
+A row that cannot be aligned has a `status` other than `ok` and empty cells: nothing is guessed
+and nothing is complemented. The per-status counts go to stderr, and to `--json`.
+
+The statuses: `ok`; `ref_mismatch` (the declared REF is not the genome's);
+`allele_not_reference` (neither allele is the genome's); `indel_unresolved` (an indel with no
+declared REF); `off_sequence` (an `N`, or off the contig); `contig_not_primary` (not 1-22, X, Y
+or MT); `invalid_allele` (empty, not A/C/G/T, two alike, or a REF that is neither allele);
+`lift_failed` (GRCh37 only).
+
 ## Indexed Variant Subsets (fast repeated extraction)
 
 An **Indexed Variant Subset** is an optional, rebuildable Dense query index over
