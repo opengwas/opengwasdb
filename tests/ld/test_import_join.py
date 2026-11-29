@@ -286,14 +286,17 @@ def test_the_cli_takes_join_onto(
 @pytest.mark.parametrize(
     ("edit", "says"),
     [
-        (lambda p: p["variant_filters"].update(mac_min=10), "variant_filters.mac_min: 10, and 20"),
+        (
+            lambda p: p["variant_filters"].update(mac_min=10),
+            "variant_filters.mac_min: the Store has 10, the import 20",
+        ),
         (
             lambda p: p["variant_filters"].update(info_min=0.9),
-            "variant_filters.info_min: 0.9, and 0.8",
+            "variant_filters.info_min: the Store has 0.9, the import 0.8",
         ),
         (
             lambda p: p["variant_filters"].update(filter=["PASS"]),
-            "variant_filters.filter: ['PASS'], and ['PASS', '.']",
+            "variant_filters.filter: the Store has ['PASS'], the import ['PASS', '.']",
         ),
         (
             lambda p: p["variant_filters"].update(autosomes_only=False),
@@ -325,7 +328,8 @@ def test_the_join_refuses_closed_stores_at_different_far_bp(
 ) -> None:
     """The join's own check, without the import's early one in front of it."""
     narrower = _edited_copy(published, tmp_path, lambda p: p.update(far_bp=9_000_000))
-    with pytest.raises(ValueError, match=r"disagrees with .* on far_bp: 10000000, and 9000000"):
+    says = r"on far_bp: chromosome X's store has 10000000, chromosome 1's store 9000000"
+    with pytest.raises(ValueError, match=says):
         StoreWriter.join(tmp_path / "j.store", [narrower, x_alone], _sourced_of(narrower))
     assert not (tmp_path / "j.store").exists()
 
@@ -394,3 +398,45 @@ def test_a_retry_after_a_failed_join_removes_its_partial_output(
         if path.is_file():
             source = published / "near" / "1" / path.relative_to(linked)
             assert path.stat().st_mode == source.stat().st_mode, "no joined file is chmod-ed"
+
+
+def _linkable_copy(published: Path, where: Path) -> Path:
+    """A writable copy of the published Store, to plant what a published Store must not hold."""
+    return _edited_copy(published, where, lambda p: None)
+
+
+def test_the_join_refuses_a_symlink_in_a_source_naming_it(
+    tmp_path: Path, published: Path, x_alone: Path, joined: tuple[Path, Path, dict]
+) -> None:
+    """A symlink would be followed, or linked as a link, into the joined store: refused, by path
+    (review round 3, 2)."""
+    copy = _linkable_copy(published, tmp_path)
+    for name, target in (("file-link", "zarr.json"), ("dir-link", "..")):
+        link = copy / "near" / "1" / name
+        link.symlink_to(target)
+        with pytest.raises(ValueError, match=f"{link}: a symlink"):
+            StoreWriter.join(tmp_path / "j.store", [copy, x_alone], _sourced_of(joined[0]))
+        link.unlink()
+        _remove(tmp_path / "j.store")
+
+
+def test_the_join_raises_on_a_directory_it_cannot_walk(
+    tmp_path: Path, published: Path, x_alone: Path, joined: tuple[Path, Path, dict]
+) -> None:
+    """os.walk skips what it cannot read unless told to raise (review round 3, 2)."""
+    copy = _linkable_copy(published, tmp_path)
+    locked = copy / "near" / "1" / "locked"
+    locked.mkdir()
+    (locked / "chunk").write_bytes(b"0")
+    locked.chmod(0)
+    try:
+        with pytest.raises(PermissionError, match=str(locked)):
+            StoreWriter.join(tmp_path / "j.store", [copy, x_alone], _sourced_of(joined[0]))
+    finally:
+        locked.chmod(0o755)
+
+
+def _remove(store: Path) -> None:
+    if store.exists():
+        _read_only(store, writable=True)
+        shutil.rmtree(store)

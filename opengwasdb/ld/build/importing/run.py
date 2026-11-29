@@ -116,7 +116,8 @@ def joined_onto(inputs: ImportInputs) -> JoinedOnto | None:
     assert isinstance(table, zarr.Group)
     chromosomes = [name for name, _, _ in chromosomes_listed(table.attrs["chromosomes"])]
     expected = _written(record.get("far_bp"), chromosomes)
-    problem = shared_problem(record, expected) or source_problem(record, expected)
+    sides = ("the Store", "the import")
+    problem = shared_problem(record, expected, sides) or source_problem(record, expected, sides)
     if problem is not None:
         raise ValueError(
             f"{path}: it disagrees with this import on {problem}; an import is joined only onto "

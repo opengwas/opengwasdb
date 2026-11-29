@@ -630,7 +630,10 @@ reads it.
   chromosomes, several to one store, copying their variant rows and hard-linking their
   component files into directories it makes new, at the default mode: no directory mode is
   copied and no linked file is `chmod`-ed, so a retry can remove a failed join's output and
-  STORE's modes and bytes never change. STORE and OUT must be on one filesystem. A
+  STORE's modes and bytes never change. A symlink in a source, file or directory, is refused by
+  path, and a directory the join cannot read raises rather than being skipped. A refusal names
+  which side holds which value ("the Store has 10, the import 20"). STORE and OUT must be on one
+  filesystem. A
   closed store's `variant_filters` may differ from the joined one only in `autosomes_only` and
   in `ploidy`'s `chromosomes`, and only as the chromosomes held say (a store of the autosomes
   alone has no `ploidy` and says true; one with a `ploidy` says false), so the autosomes'
