@@ -2411,10 +2411,11 @@ def splice_release_command(
     prove_only: bool = _SPLICE_PROVE_ONLY_OPTION,
     n_workers: int = _VALIDATE_WORKERS_OPTION,
 ) -> None:
-    """Write a new Store Release of SOURCE's Store at DESTINATION without the --drop
-    Analyses, renumbered and proven (ADR 0109). SOURCE is never written and DESTINATION
-    must not exist. Prints one JSON object to stdout: the plan with --plan, else the
-    splice's report, with the staged release's validate verdict and its post-step counts.
+    """Write a new Store Release of SOURCE's Store at DESTINATION less the --drop Analyses
+    and with the --add Increment's, renumbered and proven (ADR 0109). SOURCE is never
+    written and DESTINATION must not exist. Prints one JSON object to stdout: the plan
+    with --plan, else the splice's report, with the staged release's validate verdict and
+    its post-step counts.
     With --prove-only, DESTINATION is a release this request already wrote, proven again.
     Progress, and each difference a proof finds, go to stderr."""
     from opengwasdb.layouts.hybrid.splice import SpliceError, SpliceProofError
@@ -2425,7 +2426,7 @@ def splice_release_command(
         "ld_stores": _ld_store_mapping(ld_store) or None,
         "indexed_subsets": _splice_subsets(indexed_subset),
     }
-    _refuse_splice_modes(plan, prove_only, reason, source_record)
+    _refuse_splice_modes(plan, prove_only, reason, source_record, adding=add is not None)
     try:
         report = _splice_report(source, destination, inputs, reason, plan, prove_only, n_workers)
     except SpliceError as exc:
@@ -2437,12 +2438,13 @@ def splice_release_command(
 
 
 def _refuse_splice_modes(
-    plan: bool, prove_only: bool, reason: str | None, source_record: Path | None
+    plan: bool, prove_only: bool, reason: str | None, source_record: Path | None,
+    adding: bool = False,
 ) -> None:
     """Refuse an option the run would drop. Every other option takes part in --prove-only:
-    the --drop request and its pins are what the release is proven against, and
-    --n-workers is validate's. An ordinary drop accepts --source-record unused (ADR 0109
-    §12); a proof records nothing it could carry it in."""
+    the request and its pins are what the release is proven against, and --n-workers is
+    validate's. An ordinary drop accepts --source-record unused (ADR 0109 §12); a drop's
+    proof uses none, while an add's plans its pins with it, so it is taken there."""
     if plan and prove_only:
         raise typer.BadParameter("--plan and --prove-only are two different runs; give one")
     if prove_only and reason is not None:
@@ -2450,7 +2452,7 @@ def _refuse_splice_modes(
             f"--reason {reason!r}: --prove-only writes nothing, so it records no reason; a "
             "reason is the splice's, in its lineage entry"
         )
-    if prove_only and source_record is not None:
+    if prove_only and source_record is not None and not adding:
         raise typer.BadParameter(
             f"--source-record {source_record}: --prove-only uses no attestation and records "
             "none, so it would be dropped"

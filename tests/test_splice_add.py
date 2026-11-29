@@ -749,3 +749,19 @@ def test_new_entries_merge_into_the_kept_order() -> None:
     keys, values = merged_entries(kept, added)
     assert keys.tolist() == [0, 1, 5, 6, 7, 9, 12]
     assert values.tolist() == [0, 1, 5, 6, 7, 9, 12]
+
+
+def test_an_add_is_proven_again_with_its_attestation(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    """`--prove-only` re-proves an add over the same request, and an add over a SOURCE
+    that recorded no pins needs its attestation to plan at all: it is taken (#522 fix 9)."""
+    record = tmp_path / "source-record.json"
+    record.write_text(json.dumps({"attested_by": "the owner"}))
+    result = CliRunner().invoke(app, [
+        "splice-release", str(splice_seed), str(replaced["path"]), "--drop", "a",
+        "--add", str(splice_increment), "--ld-store", f"EUR={LD_STORE}",
+        *_subsets(splice_seed.parent), "--source-record", str(record), "--prove-only",
+    ])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["validate"]["ok"] is True
