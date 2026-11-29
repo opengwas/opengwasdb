@@ -119,6 +119,23 @@ I1 and I3 are under `/data/opengwasdb/reference/hgdp1kgp-hg38/source/`, I2 under
 The dense MatrixTable the first D2 ruling named was probed and not kept: its chrM partition's
 13,028 rows are all chrY (decision 12).
 
+- **panukb-EUR-X-k15 holds X non-PAR only** (*taken by the orchestrator*, 29 November 2026, from
+  the x-checks measurement, `docs/benchmark-output/opengwasdb_519_x_ld_checks.json`). Pan-UKB
+  published chrX's non-PAR variants alone (I4's 791,246 rows), with no PAR, Y or MT, and nothing
+  in the Store's provenance said so. The joined Store holds 783,987 X variants and none in
+  PAR1 (10,001–2,781,479) or PAR2 (155,701,383–156,030,895).
+  - EUR PAR LD comes from HGDP+1kGP EUR (R2), not from this Store.
+  - A PAR row clumps `absent` against the Pan-UKB Store, never r = 0: all 336 PAR hits of
+    OGS-00011's 5e-8 tier were `absent`.
+  - The 1,263 non-PAR X hits of that tier that are `absent` are explained by the lift and
+    Pan-UKB's list: 745 are in no row of it, 476 are in a row the lift dropped
+    (`allele_mismatch`), and 42 are at a position a Pan-UKB row lifted to with different
+    alleles. None is a variant Pan-UKB listed, the lift kept and the Store lacks.
+  - The Pan-UKB Stores refuse `opengwasdb clump`'s fixed kb 10,000 (`window_over_far`: far_bp
+    is 8,032,456; ADR 0106 §2). It is a pre-existing limit of panukb-EUR-k15, a loud refusal,
+    and no published Clumps group maps either Store. The JSON's kb 8,000 clumps are a
+    measurement window, not `opengwasdb clump`'s.
+
 ## Decision
 
 1. **D1: a male's one copy of non-PAR X is coded 0/2.** *Ruled by the owner.* It is written as a

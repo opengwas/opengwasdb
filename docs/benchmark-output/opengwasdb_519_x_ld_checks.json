@@ -6,14 +6,14 @@
       "docs/benchmark-output/opengwasdb_519_x_ld_checks.json"
     ],
     "host_load_start": {
-      "load_1m": 72.04,
-      "load_5m": 67.7,
-      "load_15m": 65.34,
+      "load_1m": 71.66,
+      "load_5m": 68.79,
+      "load_15m": 66.39,
       "cpus": 224
     },
     "worktree_clean": true,
-    "commit": "a8f91488",
-    "measured_at": "2026-11-29T20:33:26.427852+00:00",
+    "commit": "5ce09eff",
+    "measured_at": "2026-11-29T20:38:58.448288+00:00",
     "opengwasdb_path": "/data/opengwasdb/work/orchestrate/opengwasdb-526/worktrees/x-checks/opengwasdb",
     "opengwasdb_fingerprint": "6fa733c28a65c52d5f7b2199279b2c6056a0b76901ed6baa61909bb0323804d4"
   },
@@ -25,6 +25,7 @@
     "source": "Refusal: refused (window_over_far): a 10,000,000 bp window reaches past 8,032,456 bp, where pairs are Not Measured"
   },
   "clump_kb_used": 8000,
+  "clump_kb_note": "kb 8000 is a measurement window, not `opengwasdb clump`'s fixed 10,000, which both Stores refuse (window_over_far; ADR 0106 section 2)",
   "new_n_variants_x": 783987,
   "autosomal_pairs": {
     "pairs": 1000,
@@ -78,7 +79,7 @@
         "absent_from_ld_store": 5698,
         "absent_share": 0.03996437012982459,
         "clumps": 669,
-        "clump_seconds_total": 0.954
+        "clump_seconds_total": 0.837
       },
       "OGS-00017": {
         "format": "0.3.0",
@@ -242,6 +243,26 @@
     }
   },
   "x_absent_split_ogs00011": {
+    "classification_of_absent_non_par": {
+      "source_rows": 791246,
+      "source_rows_not_lifted": 7250,
+      "source_loss_reasons": {
+        "allele_mismatch": 5334,
+        "liftover_missing_or_ambiguous": 1862,
+        "liftover_chromosome_or_strand": 17,
+        "liftover_allele_span": 33,
+        "invalid_frequency": 4
+      },
+      "absent_non_par_hits": 1263,
+      "categories": {
+        "not_in_panukb_list": 745,
+        "lifted_at_position_other_alleles_still_absent": 42,
+        "in_list_dropped_by_lift": 476
+      },
+      "dropped_by_lift_reasons": {
+        "allele_mismatch": 477
+      }
+    },
     "x_variants": 22999,
     "in_par": 336,
     "absent": 1599,
@@ -329,42 +350,56 @@
     }
   },
   "cost": {
-    "X_matrix_ms_per_query_warm_median": 0.62,
-    "X_matrix_ms_per_query_warm_p90": 0.91,
-    "X_proxies_ms_per_query_warm_median": 9.09,
-    "X_proxies_ms_per_query_warm_p90": 19.92,
-    "X_clump_ms_per_query_warm_median": 0.55,
-    "X_clump_ms_per_query_warm_p90": 0.77,
+    "X_matrix_ms_per_query_warm_median": 1.11,
+    "X_matrix_ms_per_query_warm_p90": 1.38,
+    "X_proxies_ms_per_query_warm_median": 12.59,
+    "X_proxies_ms_per_query_warm_p90": 33.63,
+    "X_clump_ms_per_query_warm_median": 0.98,
+    "X_clump_ms_per_query_warm_p90": 1.28,
     "X_sets": 40,
-    "autosomes_matrix_ms_per_query_warm_median": 1.08,
-    "autosomes_matrix_ms_per_query_warm_p90": 1.19,
-    "autosomes_proxies_ms_per_query_warm_median": 4.55,
-    "autosomes_proxies_ms_per_query_warm_p90": 6.83,
-    "autosomes_clump_ms_per_query_warm_median": 1.23,
-    "autosomes_clump_ms_per_query_warm_p90": 1.41,
+    "autosomes_matrix_ms_per_query_warm_median": 1.05,
+    "autosomes_matrix_ms_per_query_warm_p90": 1.36,
+    "autosomes_proxies_ms_per_query_warm_median": 4.62,
+    "autosomes_proxies_ms_per_query_warm_p90": 6.87,
+    "autosomes_clump_ms_per_query_warm_median": 1.24,
+    "autosomes_clump_ms_per_query_warm_p90": 1.43,
     "autosomes_sets": 40,
     "variants_per_query": 20
   },
   "load_samples": [
     {
       "seconds": 0.0,
-      "load_1m": 72.04,
-      "load_5m": 67.7,
-      "load_15m": 65.34,
+      "load_1m": 71.66,
+      "load_5m": 68.79,
+      "load_15m": 66.39,
       "cpus": 224
     },
     {
-      "seconds": 60.2,
-      "load_1m": 67.32,
-      "load_5m": 65.72,
-      "load_15m": 64.72,
+      "seconds": 60.0,
+      "load_1m": 53.68,
+      "load_5m": 64.4,
+      "load_15m": 65.05,
       "cpus": 224
     },
     {
-      "seconds": 116.3,
-      "load_1m": 74.34,
-      "load_5m": 68.38,
-      "load_15m": 65.71,
+      "seconds": 120.0,
+      "load_1m": 68.15,
+      "load_5m": 67.44,
+      "load_15m": 66.1,
+      "cpus": 224
+    },
+    {
+      "seconds": 180.0,
+      "load_1m": 65.25,
+      "load_5m": 66.32,
+      "load_15m": 65.77,
+      "cpus": 224
+    },
+    {
+      "seconds": 192.2,
+      "load_1m": 73.2,
+      "load_5m": 67.99,
+      "load_15m": 66.32,
       "cpus": 224
     }
   ]
