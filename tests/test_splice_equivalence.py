@@ -319,44 +319,6 @@ def _inputs_differ(mine: dict[str, np.ndarray], theirs: dict[str, np.ndarray],
     return out
 
 
-def _admissibility_borderline(z: float, se: float, bound: float) -> bool:
-    """Whether `admissible(z, se)` (`completion.block`'s filter on an imputed candidate)
-    can go either way with `se` moved anywhere within `bound` in log, `z` held: the only
-    input to it that differs between two releases (both read the same observed z). It
-    asks only that z be finite and the SE finite and positive, so it turns only where a
-    move reaches `float64`'s overflow (difference 10)."""
-    from opengwasdb.admission.cells import admissible
-
-    with np.errstate(over="ignore"):
-        moved = np.array([se * np.exp(-bound), se, se * np.exp(bound)], dtype=np.float64)
-    verdicts = admissible(np.full(3, z, dtype=np.float64), moved)
-    return bool(verdicts.any() and not verdicts.all())
-
-
-@functools.cache
-def _borderline(splice: Path, union: Path) -> dict[str, np.ndarray]:
-    """Per Analysis, the Dense rows one release filled and the other did not, where
-    admissibility can go either way within both releases' bounds (difference 10); checked
-    per cell from the release that holds it."""
-    got, want = _dense(splice, {}), _dense(union, {})
-    bounds, added = _input_bounds(splice, union), _added_ids(splice)
-    out: dict[str, np.ndarray] = {}
-    for aid in want:
-        cells = {splice: got[aid], union: want[aid]}
-        mask = np.zeros(len(want[aid]["se"]), dtype=bool)
-        for row in np.flatnonzero(np.isnan(got[aid]["se"]) != np.isnan(want[aid]["se"])):
-            holder = splice if np.isfinite(got[aid]["se"][row]) else union
-            other = union if holder == splice else splice
-            se = cells[holder]["se"][row : row + 1]
-            bound = (cells[holder]["se_allowance"][row] + bounds[holder][aid][row]
-                     + _se_allowance(other, se, other == splice and aid in added)[0]
-                     + _input_half(other, other == splice and aid in added))
-            mask[row] = _admissibility_borderline(float(cells[holder]["z"][row]), float(se[0]),
-                                                  float(bound))
-        out[aid] = mask
-    return out
-
-
 def _eaf_cells(group: Any, codes: np.ndarray, baseline: np.ndarray, step: float,
                keys: np.ndarray, crossover: np.ndarray | None = None
                ) -> tuple[np.ndarray, np.ndarray]:
@@ -502,23 +464,22 @@ def dense_differences(
     (`_se_agree`, difference 9), an imputed cell's with each release's input bound where
     the inputs differ (`_input_bounds`); eaf absent where the union's is, then within each
     side's allowance in float64 logit (`codec.eaf_logits_agree`). A cell one release filled
-    and the other did not is held out only where admissibility could go either way
-    (`_borderline`, difference 10)."""
+    and the other did not is always a difference (ADR 0109 §8a)."""
     got, want = _dense(splice, crossings[0]), _dense(union, crossings[1])
-    bounds, held = _input_bounds(splice, union), _borderline(splice, union)
+    bounds = _input_bounds(splice, union)
     found = []
     for aid in want:
-        mine, theirs, kept = got[aid], want[aid], ~held[aid]
+        mine, theirs = got[aid], want[aid]
         for name in ("z", "imputed"):
-            rows = np.flatnonzero(kept & (_bits(theirs[name]) != _bits(mine[name])))
+            rows = np.flatnonzero(_bits(theirs[name]) != _bits(mine[name]))
             found += [f"dense {name}: {aid} row {int(r)}" for r in rows]
-        apart = kept & ~_se_agree(theirs["se"], theirs["se_allowance"] + bounds[union][aid],
-                                  mine["se"], mine["se_allowance"] + bounds[splice][aid])
+        apart = ~_se_agree(theirs["se"], theirs["se_allowance"] + bounds[union][aid],
+                           mine["se"], mine["se_allowance"] + bounds[splice][aid])
         found += [f"dense se: {aid} row {int(r)}" for r in np.flatnonzero(apart)]
-        absent = kept & (np.isnan(theirs["eaf"]) != np.isnan(mine["eaf"]))
+        absent = np.isnan(theirs["eaf"]) != np.isnan(mine["eaf"])
         found += [f"dense eaf missingness: {aid} row {int(r)}" for r in np.flatnonzero(absent)]
-        apart = kept & ~absent & ~eaf_logits_agree(theirs["eaf"], theirs["allowance"],
-                                                   mine["eaf"], mine["allowance"])
+        apart = ~absent & ~eaf_logits_agree(theirs["eaf"], theirs["allowance"],
+                                            mine["eaf"], mine["allowance"])
         found += [f"dense eaf: {aid} row {int(r)}" for r in np.flatnonzero(apart)]
     return found
 
@@ -1054,7 +1015,6 @@ def test_the_cases_left_to_real_data_are_counted(releases: dict[str, Path]) -> N
         assert reach["se_plans"]["b"]["kind"] == "int8_residual"
         assert reach["se_plan_differs"] is False
         assert reach["imputed_se_widened"]["splice"] > 0
-        assert reach["admissibility_borderline"] == 0
         assert reach["unequal_ranges"] is True and reach["rho_pairs_differing"] == 0
         assert reach["opposite_order_withheld"] == 0
         assert reach["reference_rows_only_i_observes"] == 0
@@ -1109,8 +1069,6 @@ def _reach(releases: dict[str, Path]) -> dict[str, Any]:
         "se_plan_differs": plans["b"] != plans["union"],
         "imputed_se_widened": {key: int(sum(int((v > 0).sum()) for v in bounds[r].values()))
                                for key, r in (("splice", splice), ("union", union))},
-        "admissibility_borderline": int(sum(int(m.sum())
-                                            for m in _borderline(splice, union).values())),
         "overlap_gate": sum(1 for a, b in gates if (a == "overlap") != (b == "overlap")),
         "variance_gate": sum(1 for a, b in gates if (a == "variance") != (b == "variance")),
         "unequal_ranges": _step(splice) != _step(union),
@@ -1189,22 +1147,12 @@ def test_an_imputed_se_carries_each_releases_input_bound(releases: dict[str, Pat
     assert _se_agree(theirs, allow[0] + inputs[0], mine, allow[1] + inputs[1])[0]
 
 
-def test_admissibility_turns_only_where_a_move_reaches_overflow() -> None:
-    """Difference 10's check, per cell: an ordinary imputed candidate is admitted however
-    its SE moves within a bound, so its presence in one release only is a difference; one
-    a move carries to `float64`'s overflow could go either way, and is permitted."""
-    assert _admissibility_borderline(1.5, 0.05, 0.01) is False
-    assert _admissibility_borderline(1.5, float(np.finfo(np.float64).max) / 1.0005,
-                                     0.001) is True
-    assert _admissibility_borderline(float("nan"), 0.05, 0.01) is False
-
-
 @trial_only
 def test_a_cell_only_one_release_filled_is_a_difference(
     releases: dict[str, Path], tmp_path: Path
 ) -> None:
-    """One of `b`'s imputed cells emptied in a copy of R_splice: no move within the bounds
-    turns admissibility, so the comparison names the cell rather than permitting it."""
+    """One of `b`'s imputed cells emptied in a copy of R_splice: a cell one release filled
+    and the other did not is never permitted (ADR 0109 §8a), and the comparison names it."""
     import shutil
 
     import zarr
@@ -1218,7 +1166,6 @@ def test_a_cell_only_one_release_filled_is_a_difference(
     for name, value in (("z", Z_MISSING), ("se", SE_MISSING), ("eaf", EAF_ABSENT),
                         ("imputed", 0)):
         group[name][row, column] = value
-    assert not _borderline(copy, releases["union"])["b"][row]
     found = dense_differences(copy, releases["union"], _crossings(releases))
     assert {f"dense z: b row {row}", f"dense imputed: b row {row}",
             f"dense se: b row {row}"} <= set(found)

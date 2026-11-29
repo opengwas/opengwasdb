@@ -598,7 +598,6 @@ produces it, and the test asserts the difference is exactly the one named.
 | 7 | `release_id`, `created_at`, `lineage` | every run |
 | 8 | (drop only) off-panel orphans: a pruned variant a rebuild keeps, and a carried orphan a rebuild drops (§6) | a variant observed only by D and routed without admission by a kept Analysis, and an association-less variant routed only by D |
 | 9 | *(owner: ruling 10)* `se`, where either release's is `int8_residual`: decoded SEs within **both releases' SE error bounds** in log (an imputed cell's with each release's input bound where the inputs differ, below), so `se_coefficients` and codes may differ, an added Analysis's and a kept one's (whose cells decode against each release's EAF). A release's bound is its residual half step (`r/254`), plus the `float16` rounding an added SE took in the Increment, plus each decoded `float32`'s spacing; a `float16` plane's own rounding. The union's `se` plan may differ too, another range or `float16`: permitted, and recorded. Kept SE stays `R_B`'s byte for byte | R_B `int8_residual`, SEs that follow the EAF; the union chooses its own plan (on the Trial, as on the owner's real data, the same kind and range) |
-| 10 | *(#522 fix round 4)* an imputed cell one release fills and the other does not, **only where admissibility can go either way** within both releases' bounds, checked per cell: `admissible(z, se)` (`completion/block.py`) is recomputed on the holder's `z` with its `se` moved to both ends of the two releases' allowances and input bounds. Both releases read the same observed `z` (its plan and codes are pinned equal), so `z` and the elastic-net fit are the same in both; only the SE inputs differ, and admissibility asks only that the SE be finite and positive, which a bounded multiplicative move keeps unless it reaches `float64`'s overflow. So the case is unreachable outside that edge; the comparison names any other such cell as a difference, and the reach record counts the permitted ones | none on the Trial (counted 0); a constructed candidate at the overflow edge |
 
 **Cases where splice matches the union, and how:**
 
@@ -648,6 +647,17 @@ or the opposite-allele-order pair; the equivalence module names each, and its re
 mode compares the owner's run exhaustively and records which it reached
 (`SPLICE_EQUIVALENCE_REACH`). Difference 4 states no real-data bound: the module reports
 the largest difference and fails until one is ruled.
+
+**An imputed cell one release fills and the other does not is never permitted** *(#522
+fix round 5, replacing round 4's difference 10)*. `admissible(z, se)` (`admission/cells.py`),
+completion's filter on an imputed candidate, asks only that `z` be finite and the SE finite
+and positive. Both releases read the same observed `z` (its plan and codes are pinned
+equal), so the elastic-net fit, `min_cor` and the region cap, which depend on `z` alone, are
+the same in both. Only the SE inputs differ, by a bounded factor, and a bounded factor
+moves a finite positive SE neither to overflow nor to underflow: every stored SE is at most
+65,504 (`SE_FLOAT16_MAX`; larger ones are left out and counted under every plan, spec §15, #338) and
+positive. So admissibility cannot differ between the two releases, and such a cell is
+always a difference, in every structure that holds it.
 
 **`se` on an imputed cell** *(#522 fix round 4)*. An imputed SE is not coded from a source
 value but computed, per LD block, from its Analysis's observed SEs there:
