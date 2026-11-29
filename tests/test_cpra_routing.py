@@ -270,10 +270,17 @@ def test_a_0_3_routing_carries_no_effect_is_alt_and_names_no_cpras(tmp_path: Pat
     )
     with pytest.raises(ValueError, match="read alids"):
         _ = routing.cpras
+    with pytest.raises(ValueError, match="read reached_alids"):
+        _ = routing.reached_cpras
+    with pytest.raises(ValueError, match="read observed_alids"):
+        _ = routing.observed_cpras
+    assert routing.reached_alids == routing.observed_alids == {"1:9:A:G"}
     assert routing.table([routing.alids]).entry(("1", 9, "A", "G")) == (0, 0, False, None)
 
 
 def test_a_cpra_routing_refuses_to_call_its_keys_alids(genome: ByteGenome) -> None:
+    """Every name for the routing's keys says which kind they are: a CPRA routing's are
+    `cpras`, `reached_cpras` and `observed_cpras`, and the 0.3 names refuse."""
     rows = [_association("1", 9, "A", "G", 2.0, 0.3)]
     routing = route_variants(
         [_source("native", "hg38", rows)], LiftedUnion(),
@@ -282,6 +289,12 @@ def test_a_cpra_routing_refuses_to_call_its_keys_alids(genome: ByteGenome) -> No
     )
     with pytest.raises(ValueError, match="read cpras"):
         _ = routing.alids
+    with pytest.raises(ValueError, match="read reached_cpras"):
+        _ = routing.reached_alids
+    with pytest.raises(ValueError, match="read observed_cpras"):
+        _ = routing.observed_alids
+    # Undeclared, A/G at GRCh38's G forms 1:9:G:A.
+    assert routing.reached_cpras == routing.observed_cpras == {"1:9:G:A"}
 
 
 def test_every_reader_and_site_flip_on_the_reverse_route(

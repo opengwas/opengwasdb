@@ -35,7 +35,8 @@
   under one and dropped under the other (or admitted two ways), is refused
   (`DeclarationsDisagree`) until Pass 2's rows carry their declaration; one both drop
   is routed nowhere, its rows counted under the declared sighting's reason, and each
-  sighting's reason is kept by declaration (`VariantRouting.drops_by_declaration`). A CPRA routing names its keys `cpras` and refuses to call them `alids`.
+  sighting's reason is kept by declaration (`VariantRouting.drops_by_declaration`). A CPRA routing names its keys `cpras`, `reached_cpras` and `observed_cpras`, and
+  refuses `alids`, `reached_alids` and `observed_alids`; a 0.3 routing the reverse.
   `canonical_cpra` and `SourceSite` take the declaration and the lift with no default.
   No builder passes it yet.
 - **A CPRA build lifts an indel by its span (issue #517, ADR 0108 §3).**

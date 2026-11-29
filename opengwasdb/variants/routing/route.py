@@ -192,35 +192,68 @@ class VariantRouting:
             raise ValueError("the site map was consumed by table(); read it before")
         return self._site_alid
 
+    def _kind(self, cpras: bool, name: str) -> None:
+        """Refuse a name for the other kind of key: a CPRA routing's keys are CPRAs, a 0.3
+        routing's ALIDs, and each name says which it reads."""
+        if self.keys_cpras and not cpras:
+            other = name.replace("alid", "cpra")
+            raise ValueError(f"this routing's keys are CPRAs (format 0.4.0): read {other}")
+        if cpras and not self.keys_cpras:
+            other = name.replace("cpra", "alid")
+            raise ValueError(f"this routing's keys are 0.3 ALIDs: read {other}")
+
     @cached_property
     def alids(self) -> list[str]:
         """Every ALID the authority routes to, unique and in genomic order. A CPRA
         routing's keys are CPRAs, which it names `cpras` and refuses to call ALIDs."""
-        if self.keys_cpras:
-            raise ValueError("this routing's keys are CPRAs (format 0.4.0): read cpras")
-        return sorted_alids(self._axis if self._axis is not None else self.reached_alids)
+        self._kind(False, "alids")
+        return sorted_alids(self._axis if self._axis is not None else self._reached)
 
     @cached_property
     def cpras(self) -> list[str]:
         """Every CPRA a CPRA routing routes to, unique and in genomic order. A 0.3
         routing's keys are ALIDs, and it refuses to call them CPRAs."""
-        if not self.keys_cpras:
-            raise ValueError("this routing's keys are 0.3 ALIDs: read alids")
-        return sorted_alids(self.reached_alids)
+        self._kind(True, "cpras")
+        return sorted_alids(self._reached)
 
-    @cached_property
+    @property
     def reached_alids(self) -> frozenset[str]:
         """Every ALID a site of the site map reaches: under a plain reference, every
-        ALID it lists, observed or not (`source_alids` holds the observed ones)."""
+        ALID it lists, observed or not (`source_alids` holds the observed ones). A CPRA
+        routing's are `reached_cpras`."""
+        self._kind(False, "reached_alids")
+        return self._reached
+
+    @property
+    def reached_cpras(self) -> frozenset[str]:
+        """Every CPRA a site of a CPRA routing's site map reaches. A 0.3 routing's keys
+        are `reached_alids`."""
+        self._kind(True, "reached_cpras")
+        return self._reached
+
+    @cached_property
+    def _reached(self) -> frozenset[str]:
         return frozenset(self._sites().values())
 
     def _observed_sites(self) -> Mapping[SourceKey, str]:
         return self._sites() if self._observed is None else self._observed
 
-    @cached_property
+    @property
     def observed_alids(self) -> frozenset[str]:
         """The ALIDs a site some source supplied routes to: the only ones `source_alids`
-        names a coordinate for (#261)."""
+        names a coordinate for (#261). A CPRA routing's are `observed_cpras`."""
+        self._kind(False, "observed_alids")
+        return self._observed_keys
+
+    @property
+    def observed_cpras(self) -> frozenset[str]:
+        """The CPRAs a site some source supplied routes to, on a CPRA routing. A 0.3
+        routing's are `observed_alids`."""
+        self._kind(True, "observed_cpras")
+        return self._observed_keys
+
+    @cached_property
+    def _observed_keys(self) -> frozenset[str]:
         return frozenset(self._observed_sites().values())
 
     def source_alids(self) -> dict[str, str | None]:
