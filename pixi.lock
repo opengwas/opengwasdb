@@ -104,7 +104,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/zarr-3.4.2-pyhc364b38_0.conda
       - pypi: ./
       - pypi: https://files.pythonhosted.org/packages/55/0f/e7f1ff3a1cabc6c4486a7ee1b0506aedf2f5f8329760ac1f4e8032feef2b/pysam-0.24.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
-      - pypi: https://files.pythonhosted.org/packages/84/d5/0225bf02726c1ee2f508b3590ec1e725b1a8747b274e09179024dc9457c0/ogquery-0.6.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/81/94/ee4fe3b948dab38c4ae07687083f94a5ee7dd912021242d271d96dc8dd54/ogquery-0.8.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/b1/b2/c05ee2e07e80816548e993bfa9813208ba528d74f9de2dca9abc1343b74e/pgenlib-0.95.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
   dev:
     channels:
@@ -226,7 +226,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/zarr-3.4.2-pyhc364b38_0.conda
       - pypi: ./
       - pypi: https://files.pythonhosted.org/packages/55/0f/e7f1ff3a1cabc6c4486a7ee1b0506aedf2f5f8329760ac1f4e8032feef2b/pysam-0.24.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
-      - pypi: https://files.pythonhosted.org/packages/84/d5/0225bf02726c1ee2f508b3590ec1e725b1a8747b274e09179024dc9457c0/ogquery-0.6.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/81/94/ee4fe3b948dab38c4ae07687083f94a5ee7dd912021242d271d96dc8dd54/ogquery-0.8.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/b1/b2/c05ee2e07e80816548e993bfa9813208ba528d74f9de2dca9abc1343b74e/pgenlib-0.95.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
   report:
     channels:
@@ -465,7 +465,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/zarr-3.4.2-pyhc364b38_0.conda
       - pypi: ./
       - pypi: https://files.pythonhosted.org/packages/55/0f/e7f1ff3a1cabc6c4486a7ee1b0506aedf2f5f8329760ac1f4e8032feef2b/pysam-0.24.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
-      - pypi: https://files.pythonhosted.org/packages/84/d5/0225bf02726c1ee2f508b3590ec1e725b1a8747b274e09179024dc9457c0/ogquery-0.6.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/81/94/ee4fe3b948dab38c4ae07687083f94a5ee7dd912021242d271d96dc8dd54/ogquery-0.8.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/b1/b2/c05ee2e07e80816548e993bfa9813208ba528d74f9de2dca9abc1343b74e/pgenlib-0.95.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
 packages:
 - conda: https://conda.anaconda.org/bioconda/linux-64/bcftools-1.24-h118bc1c_2.conda
@@ -4348,7 +4348,7 @@ packages:
   - fsspec>=2024.12
   - numcodecs>=0.17
   - numpy>=2.0,<2.5
-  - ogquery>=0.6,<0.7
+  - ogquery>=0.8,<0.9
   - pandas>=2.0
   - pyliftover>=0.4
   - pysam>=0.22
@@ -4361,13 +4361,13 @@ packages:
   - lizard>=1.17 ; extra == 'dev'
   - lz4>=4 ; extra == 'dev'
   - mypy>=1.10 ; extra == 'dev'
-  - ogquery[genotype]>=0.6,<0.7 ; extra == 'dev'
+  - ogquery[genotype]>=0.8,<0.9 ; extra == 'dev'
   - pytest-timeout>=2.3 ; extra == 'dev'
   - pytest-xdist>=3.6 ; extra == 'dev'
   - pytest>=8 ; extra == 'dev'
   - pyyaml>=6 ; extra == 'dev'
   - ruff>=0.6 ; extra == 'dev'
-  - ogquery[genotype]>=0.6,<0.7 ; extra == 'ld-build'
+  - ogquery[genotype]>=0.8,<0.9 ; extra == 'ld-build'
   - lz4>=4 ; extra == 'ld-import'
   requires_python: '>=3.12'
 - pypi: https://files.pythonhosted.org/packages/55/0f/e7f1ff3a1cabc6c4486a7ee1b0506aedf2f5f8329760ac1f4e8032feef2b/pysam-0.24.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
@@ -4375,10 +4375,10 @@ packages:
   version: 0.24.0
   sha256: 4a642f18649e59817de272173e9c27c031dceaca199809e4f8b338ebfc5d6698
   requires_python: '>=3.8'
-- pypi: https://files.pythonhosted.org/packages/84/d5/0225bf02726c1ee2f508b3590ec1e725b1a8747b274e09179024dc9457c0/ogquery-0.6.0-py3-none-any.whl
+- pypi: https://files.pythonhosted.org/packages/81/94/ee4fe3b948dab38c4ae07687083f94a5ee7dd912021242d271d96dc8dd54/ogquery-0.8.0-py3-none-any.whl
   name: ogquery
-  version: 0.6.0
-  sha256: c8f59f56347dec795278ddc8a03dd462d01b0035dc99c8b0c1a21590723a2df2
+  version: 0.8.0
+  sha256: aa54de7f2f1eab81269da27bcafdf5c63c319f03b8ba88fb4aa1f071fb075de3
   requires_dist:
   - numcodecs>=0.17
   - numpy>=2.0,<2.5

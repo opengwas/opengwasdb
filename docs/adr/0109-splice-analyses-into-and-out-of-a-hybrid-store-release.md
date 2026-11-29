@@ -958,8 +958,10 @@ above left a choice to the code:
   `layouts.ragged.zarr_csr.analyses_spanning`, `layouts.hybrid.complete.scatter_onto_axis`,
   `layouts.dense.indexed_subsets.flat_row`, `flat_column` and `flat_key`, and
   `layouts.dense.rho.packed_pairs` and `packed_pair_index`.
-- **The pin: `ogquery>=0.6,<0.7`** (opengwas/ogquery#13, released as ogquery 0.6.0). It
-  brings the index-space guard (§2) and the projection (§8b). Every engine call that hands
+- **The pin: `ogquery>=0.8,<0.9`** (#522, 29 Nov 2026; first `>=0.6,<0.7`,
+  opengwas/ogquery#13, released as ogquery 0.6.0). 0.6 brings the index-space guard (§2)
+  and the projection (§8b); 0.8 (opengwas/ogquery#24) `array_differences`'
+  `eaf_logit_tolerance`, D2's bound in its own units. Every engine call that hands
   a reader an index names the space it came from (`expect_space=` / `expect_spaces=`):
   the reader's own where the index was read from that reader's release. A builder whose
   release has no manifest yet names the identity it will write (`identity=`); ragged

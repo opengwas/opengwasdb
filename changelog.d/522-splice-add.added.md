@@ -11,3 +11,7 @@
   SOURCE already holds that `--drop` does not name (a replace names it in both) are each
   refused by name. The add's surgery is not built yet, and a request that passes every
   refusal is refused as such.
+- **`ogquery>=0.8,<0.9`** (issue #522): ogquery 0.8.0's `array_differences(eaf_logit_tolerance=)`
+  compares two releases' `eaf` within a bound in logit, ADR 0109 §5's D2, which a splice's
+  proof of an added Analysis uses. 0.8 carries 0.7's Genotype Store ploidy
+  (opengwas/ogquery#21).
