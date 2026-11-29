@@ -1002,7 +1002,9 @@ def test_prove_only_refuses_a_source_record(
     assert "--source-record" in result.output and "prove-only" in result.output
 
 
-def test_a_drop_leaves_the_dispute_count_unknown(spliced: dict[str, Any], splice_seed: Path) -> None:
+def test_a_drop_leaves_the_dispute_count_unknown(
+    spliced: dict[str, Any], splice_seed: Path
+) -> None:
     """`rsid_disputes.n_keys` counts a build's disputed keys; after a splice that changes
     membership it is null, unknown, never SOURCE's count carried (spec §2c, #522)."""
     def disputes(release: Path) -> dict[str, Any]:
