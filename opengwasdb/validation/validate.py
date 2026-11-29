@@ -24,7 +24,10 @@ from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.associations import Cells, DenseGridReader
 from opengwasdb.store_reader.associations import present as present_cells
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
-from opengwasdb.store_reader.format import UnsupportedFormatVersion, indels_reference_first
+from opengwasdb.store_reader.format import (
+    UnsupportedFormatVersion,
+    indels_reference_first,
+)
 from opengwasdb.store_reader.hybrid import dense_component_path
 from opengwasdb.store_reader.top_hits import threshold_key
 from opengwasdb.validation.fidelity_chain import ChainRefused, FidelityChain, fidelity_chain
@@ -44,6 +47,7 @@ from opengwasdb.validation.rules import associations as association_rules
 from opengwasdb.validation.rules import by_variant as by_variant_rules
 from opengwasdb.validation.rules import clumps as clump_rules
 from opengwasdb.validation.rules import completion as completion_rules
+from opengwasdb.validation.rules import cpra_manifest, cpra_reference, cpra_rsid, cpra_table
 from opengwasdb.validation.rules import csr as csr_rules
 from opengwasdb.validation.rules import encoding as encoding_rules
 from opengwasdb.validation.rules import hybrid as hybrid_rules
@@ -74,6 +78,8 @@ def validate_store(
     n_workers: int = 1,
     ld_stores: Mapping[str, str | Path] | None = None,
     ld_stores_y: Mapping[str, str | Path] | None = None,
+    byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> ValidationResult:
     """Validate a Store Release directory by running every Validation Rule that applies.
 
@@ -96,6 +102,12 @@ def validate_store(
     ``n_workers`` spreads the bands of each Dense grid's association scan across
     that many forked workers (issue #315); the report is the one a single process
     makes. Every other check, and an association sequence's scan, runs here.
+
+    ``byte_genome`` gives a 0.4.0 release's Byte Genome, which ``variant_table.ref_alt``
+    and ``variant_table.indel_left_aligned`` read a seeded sample of its rows against
+    (``fidelity_seed``, spec §20.0a); ``dbsnp`` gives the derived dbSNP table
+    ``variant_table.rsid_dbsnp`` reads its rsids against. Each rule is recorded as not run
+    without its input, and a release before 0.4.0 is judged by neither.
     """
     if rules is not None:
         selected(RULES, rules)
@@ -103,7 +115,7 @@ def validate_store(
         raise ValueError(f"n_workers must be at least 1, got {n_workers}")
     options = ValidationOptions(
         source, fidelity_samples, fidelity_seed, source_assembly, chain_file, n_workers,
-        ld_stores, ld_stores_y,
+        ld_stores, ld_stores_y, byte_genome, dbsnp,
     )
     errors: list[str] = []
     store = _load_manifest(Path(path), errors)
@@ -191,12 +203,37 @@ def _source_fidelity(target: Target) -> list[str]:
     return errors
 
 
+def _after(rules: tuple[Rule, ...], anchor: str, new: tuple[Rule, ...]) -> tuple[Rule, ...]:
+    """`rules` with `new` straight after the rule named `anchor`."""
+    at = next(i for i, rule in enumerate(rules) if rule.name == anchor) + 1
+    return (*rules[:at], *new, *rules[at:])
+
+
+#: §20.0's release rules, and the manifest rules of a 0.4.0 release after the stamp's.
+_RELEASE_RULES = _after(release_rules.RULES, "manifest.format_stamp", cpra_manifest.RULES)
+
+#: The Variant Table rules: 0.3's, with a 0.4.0 release's in the place of each it does not
+#: judge (spec §20.0a, `cpra_table.splice`).
+_VARIANT_RULES = cpra_table.splice(
+    variant_rules.RULES,
+    {
+        "variant_table.rsid_rows": (
+            cpra_rsid.RULES[cpra_rsid.RSID_INTEGER_INDEX],
+            cpra_rsid.RULES[cpra_rsid.RSID_ALIAS_INDEX],
+        ),
+        "variant_table.source_alid": (
+            *cpra_reference.RULES,
+            cpra_rsid.RULES["variant_table.rsid_dbsnp"],
+        ),
+    },
+)
+
 #: The rules before source fidelity, in order: it samples what a Store holds, so it
 #: runs only on a release none of them found wrong.
 _BEFORE_FIDELITY: tuple[Rule, ...] = (
     Check(name=MANIFEST_RULE, kinds=Kind.RELEASE, run=lambda _target: ()),
-    *release_rules.RULES,
-    *variant_rules.RULES,
+    *_RELEASE_RULES,
+    *_VARIANT_RULES,
     *analyses_rules.TABLE_RULES,
     *csr_rules.RULES,
     *hybrid_rules.RULES,
@@ -259,7 +296,7 @@ RULES: tuple[Rule, ...] = check_registry(
 
 def _load_manifest(store_path: Path, errors: list[str]) -> OpenGWASDBStore | None:
     try:
-        return open_store(store_path)
+        return open_store(store_path, refuse_declarations=False)
     except UnsupportedFormatVersion as exc:
         errors.append(str(exc))
     except KeyError as exc:

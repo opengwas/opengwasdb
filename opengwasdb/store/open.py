@@ -29,16 +29,13 @@ from opengwasdb.store.arrays import STORE_ZARR_FORMAT, open_group
 from opengwasdb.store_reader.alid_index import ALID_INDEX_FILENAMES, alid_index_kind
 from opengwasdb.store_reader.alid_sidecar import AlidSidecar
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
-
-# The version tables and the read check are the Store Reader's (#464); what a writer
-# stamps and refuses builds on them. Re-exported: opengwasdb-stores probes
-# CURRENT_FORMAT_VERSION here.
-from opengwasdb.store_reader.format import CURRENT_FORMAT_VERSION as CURRENT_FORMAT_VERSION
 from opengwasdb.store_reader.format import (
+    ABSENT,
     LAST_0_2_FORMAT_VERSION,
     WRITTEN_FORMAT_VERSIONS,
     UnsupportedFormatVersion,
     carries_alid_sidecar,
+    carries_cpra,
     carries_index_metadata,
     carries_position_sidecar,
     carries_source_alid_sidecar,
@@ -51,6 +48,11 @@ from opengwasdb.store_reader.format import (
     split_format_version,
     zarr_format_for_version,
 )
+
+# The version tables and the read check are the Store Reader's (#464); what a writer
+# stamps and refuses builds on them. Re-exported: opengwasdb-stores probes
+# CURRENT_FORMAT_VERSION here.
+from opengwasdb.store_reader.format import CURRENT_FORMAT_VERSION as CURRENT_FORMAT_VERSION
 from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.position_sidecar import POSITION_SIDECAR_FILENAMES
 from opengwasdb.store_reader.release import (
@@ -60,7 +62,7 @@ from opengwasdb.store_reader.release import (
     release_paths,
 )
 from opengwasdb.store_reader.source_alid_sidecar import SOURCE_ALID_SIDECAR_FILENAMES
-from opengwasdb.store_reader.variant_axis import VARIANT_OFFSETS_FILENAME
+from opengwasdb.store_reader.variant_axis import VARIANT_OFFSETS_FILENAME, source_sidecar_kind
 from opengwasdb.variants.legacy_table import open_legacy_variant_table
 
 if TYPE_CHECKING:
@@ -79,7 +81,9 @@ def records_se_out_of_range(version: str) -> bool:
     return parse_format_version(version) >= SE_OUT_OF_RANGE_COUNTED_SINCE
 
 
-def completed_format_version(source_version: str, *, carries_regions: bool) -> str:
+def completed_format_version(
+    source_version: str, *, carries_regions: bool, carries_cpra_normal_form: bool = False
+) -> str:
     """The `format_version` a Reference Completion of a ``source_version`` release is
     stamped: its source's features, and the count every completion records.
 
@@ -90,7 +94,12 @@ def completed_format_version(source_version: str, *, carries_regions: bool) -> s
     source completes to 0.3.0.
     The source must already be one this build completes (`check_writable_format_version`).
     """
-    check_format_version_stamp(source_version, carries_regions=carries_regions)
+    check_format_version_stamp(
+        source_version,
+        carries_regions=carries_regions,
+        carries_cpra_normal_form=carries_cpra_normal_form,
+    )
+    refuse_completion_of_0_4_0(source_version)
     return format_version_for(
         carries_regions=carries_regions,
         reference_first_indels=indels_reference_first(source_version),
@@ -98,8 +107,26 @@ def completed_format_version(source_version: str, *, carries_regions: bool) -> s
     )
 
 
+def declares_cpra_normal_form(manifest: StoreManifest) -> bool:
+    """Whether the manifest declares `cpra_normal_form`: what the stamp is judged beside."""
+    return manifest.cpra_normal_form_entry is not ABSENT
+
+
+def completed_manifest_version(source_version: str, source: StoreManifest) -> str:
+    """`completed_format_version` for the release `source` describes, stamped `source_version`."""
+    return completed_format_version(
+        source_version,
+        carries_regions=source.regions is not None,
+        carries_cpra_normal_form=declares_cpra_normal_form(source),
+    )
+
+
 def check_format_version_stamp(
-    version: str, *, carries_regions: bool, source: str = "release"
+    version: str,
+    *,
+    carries_regions: bool,
+    source: str = "release",
+    carries_cpra_normal_form: bool = False,
 ) -> str:
     """Return `version` if it is the stamp a release with these features gets
     (`format_version_for`); raise otherwise.
@@ -115,14 +142,29 @@ def check_format_version_stamp(
     judged: which stamp its features give is the rule of the package that writes it,
     and naming this build's stamp would send its owner to re-stamp it, the wrong fix,
     instead of upgrading (as package 0.9.0 tells a 0.2.2 release it "is 0.2.1").
+
+    From 0.4.0 the stamp also says whether the manifest declares `cpra_normal_form`
+    (`carries_cpra_normal_form`, spec §2): a release stamped 0.4.0 without it, and one of
+    an earlier stamp that carries it, disagrees with itself (ADR 0108 §8).
     """
     if newer_than_written(version):
         raise UnsupportedFormatVersion(newer_than_written_text(version, source=source))
+    if carries_cpra(version) != carries_cpra_normal_form:
+        what = (
+            "carries no cpra_normal_form, which every 0.4.0 release declares"
+            if carries_cpra(version)
+            else "carries cpra_normal_form, which only a 0.4.0 release declares"
+        )
+        raise UnsupportedFormatVersion(
+            f"{source} is stamped {version}, but it {what} (spec §2, §21.3)"
+        )
     stamp = format_version_for(
         carries_regions=carries_regions,
         reference_first_indels=indels_reference_first(version),
         records_se_out_of_range=records_se_out_of_range(version),
         alid_sidecar=carries_alid_sidecar(version),
+        cpra_keys=carries_cpra_normal_form,
+        signed_for_alt=carries_cpra_normal_form,
     )
     if version != stamp:
         carried = "regions.tsv" if carries_regions else "no region table"
@@ -212,6 +254,19 @@ class DestinationExistsError(FileExistsError):
     """
 
 
+def refuse_completion_of_0_4_0(version: str, *, source: str = "source release") -> None:
+    """Refuse a 0.4.0 source: this build reads it but does not complete it yet. Completion
+    keeps its source's features and writes 0.3.0's, so a 0.4.0 source would come back
+    stamped 0.3.0 over CPRA keys, which is the failure this project exists to avoid
+    (epic #525: Reference Completion of a 0.4.0 release is a later slice)."""
+    if carries_cpra(version):
+        raise UnsupportedFormatVersion(
+            f"{source} is format_version={version!r}, which this build reads but does not "
+            "complete a 0.4.0 release of yet (epic #525's completion slice): complete the "
+            "0.3.0 release it was built beside, or wait for that slice"
+        )
+
+
 def check_writable_format_version(version: str, *, source: str = "release") -> str:
     """Return `version` if this build can write it; raise otherwise (ADR 0038 §4).
 
@@ -232,6 +287,7 @@ def check_writable_format_version(version: str, *, source: str = "release") -> s
     the sorted spelling), before it is completed.
     """
     check_format_version(version, source=source)
+    refuse_completion_of_0_4_0(version, source=source)
     if not indels_reference_first(version):
         # A completion would add panel ALIDs spelt by ADR 0079 to a Store whose
         # own deletions are spelt like insertions: one deletion, two ALIDs.
@@ -360,8 +416,9 @@ def envelope_at(
         return SHARED_AXIS_DENSE_COMPONENT_ENVELOPE | ({INDEX_FILENAME} if ships else set())
     envelope = layout_envelope(layout, dense_component=dense_component)
     return (
-        (envelope - ALID_INDEX_FILENAMES - _VERSIONED_SIDECARS)
+        (envelope - ALID_INDEX_FILENAMES - _VERSIONED_SIDECARS - _rsid_files_before(format_version))
         | set(alid_index_kind(format_version).FILENAMES)
+        | _rsid_files_from(format_version)
         | _position_sidecar_at(format_version)
         | _source_alid_sidecar_at(format_version)
         | _variant_offsets_at(format_version)
@@ -384,9 +441,37 @@ _VERSIONED_SIDECARS = frozenset(POSITION_SIDECAR_FILENAMES) | frozenset(
 
 def _source_alid_sidecar_at(format_version: str) -> frozenset[str]:
     """The `source_alid` sidecar's files, in a release of `format_version` that carries
-    them (#470); a 0.2 release holds `source_alid` in its Variant Table alone."""
-    carried = carries_source_alid_sidecar(format_version)
-    return frozenset(SOURCE_ALID_SIDECAR_FILENAMES) if carried else frozenset()
+    them (#470), and from 0.4.0 the `source_cpra` sidecar's under their own names (spec
+    §21.5), never the ALID ones; a 0.2 release holds `source_alid` in its Variant Table
+    alone."""
+    if not carries_source_alid_sidecar(format_version):
+        return frozenset()
+    return frozenset(source_sidecar_kind(format_version).FILENAMES)
+
+
+#: The rsID index of 0.3.0 and earlier: dbSNP's integer index replaces it from 0.4.0
+#: (spec §4.0, #524).
+_RSID_STRING_FILENAMES = frozenset({"variant_rsid_bytes.npy", "variant_rsid_rows.npy"})
+
+#: From 0.4.0, dbSNP's integer rsid index and the alias index (spec §4.0): a release's own,
+#: so a Hybrid's root holds them and its Dense Component does not. The one place the names
+#: are written; the validator's rules (`validation/rules/cpra_rsid.py`) read them from here.
+RSID_INDEX_FILES: tuple[str, str] = ("variant_rsid_index.npy", "variant_rsid_index_rows.npy")
+RSID_ALIAS_FILES: tuple[str, str] = (
+    "variant_rsid_alias_merged.npy",
+    "variant_rsid_alias_current.npy",
+)
+RSID_INTEGER_FILENAMES: frozenset[str] = frozenset({*RSID_INDEX_FILES, *RSID_ALIAS_FILES})
+
+
+def _rsid_files_before(format_version: str) -> frozenset[str]:
+    """The rsid files the base envelope names that a 0.4.0 release does not carry."""
+    return _RSID_STRING_FILENAMES if carries_cpra(format_version) else frozenset()
+
+
+def _rsid_files_from(format_version: str) -> frozenset[str]:
+    """The rsid files a release of `format_version` carries beside the base's."""
+    return RSID_INTEGER_FILENAMES if carries_cpra(format_version) else frozenset()
 
 
 def _position_sidecar_at(format_version: str) -> frozenset[str]:
@@ -850,7 +935,7 @@ class StagedRelease(ReleasePaths):
         )
 
 
-def open_store(path: str | Path) -> OpenGWASDBStore:
+def open_store(path: str | Path, *, refuse_declarations: bool = True) -> OpenGWASDBStore:
     """Open a local Store Release directory.
 
     The function intentionally opens exactly the path supplied by the
@@ -858,8 +943,11 @@ def open_store(path: str | Path) -> OpenGWASDBStore:
     catalogue. Raises ``UnsupportedFormatVersion`` if the release declares a
     format_version this build cannot interpret (ADR 0038 §2). The manifest is
     read, and the version checked, by the Store Reader's `open_release`.
+
+    ``refuse_declarations=False`` is `open_release`'s: a 0.4.0 release whose manifest
+    declarations are wrong is opened, for `validate`, which judges each by its own rule.
     """
-    release = open_release(path)
+    release = open_release(path, refuse_declarations=refuse_declarations)
     return OpenGWASDBStore(
         path=release.path, manifest=release.manifest, legacy=open_legacy_variant_table
     )
