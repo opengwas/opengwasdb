@@ -27,6 +27,7 @@ from ogquery.ld.format.geometry import chromosome_index, local_rows, windows
 from ogquery.ld.store import Variants
 
 from opengwasdb.ld.build import alleles, pc_check, tiles
+from opengwasdb.ld.build.borrowed import Borrowed
 from opengwasdb.ld.build.diagnostic import (
     CHANGE_BP,
     ChanceRates,
@@ -47,9 +48,11 @@ from opengwasdb.ld.build.inputs import (
     read_pc_file,
 )
 from opengwasdb.ld.build.variant_set import Chromosome, Pass
+from opengwasdb.ld.format import PcCheckFrom
 from opengwasdb.ld.format.geometry import chromosome_ranges
 from opengwasdb.ld.genotypes import Covariates, Genotypes, covariates, prepare, r, residuals
 from opengwasdb.ld.store import StoreWriter
+from opengwasdb.store_reader.identity import AUTOSOMES
 from opengwasdb.variants.sorted_spelling import SortedIdentity
 
 STRINGS: Final = np.dtypes.StringDType()
@@ -85,10 +88,12 @@ def plan(pgens: tuple[Path, ...], keep: Path, pcs: Path | None, panel: str) -> P
 
 @dataclass(frozen=True)
 class Choice:
-    """The covariates PC Adjustment regresses out, and the PC Check that chose them."""
+    """The covariates PC Adjustment regresses out, and the PC Check that chose them; `origin`
+    names the Store that ran that check when it was borrowed (ADR 0109, D5)."""
 
     covariates: Covariates
     checked: pc_check.Checked | None
+    origin: PcCheckFrom | None = None
 
 
 def choose(the_plan: Plan, found: Pass, k_target: int, k_min: int) -> Choice:
@@ -108,6 +113,24 @@ def choose(the_plan: Plan, found: Pass, k_target: int, k_min: int) -> Choice:
         raise InputError(f"panel {the_plan.panel}: {refused}") from refused
     columns = [the_plan.pcs.names.index(name) for name in checked.covariates]
     return Choice(covariates(checked.covariates, the_plan.pcs.values[:, columns], n), checked)
+
+
+def lend(the_plan: Plan, found: Pass, borrowed: Borrowed, k_target: int, k_min: int) -> Choice:
+    """The borrowed check's covariates, for a Variant Set of Y or MT alone: a build that holds an
+    autosome runs its own check, so it is refused one borrowed, naming the autosomes (ADR 0109,
+    D5). The covariates are read from this build's PC File, which `borrow` matched by SHA-256."""
+    autosomes = [c.name for c in found.chromosomes if c.name in AUTOSOMES]
+    if autosomes:
+        raise InputError(
+            f"panel {the_plan.panel}: the build holds autosome {', '.join(autosomes)}, so it runs "
+            "its own PC Check and borrows none (ADR 0109, D5)"
+        )
+    assert the_plan.pcs is not None, "BuildInputs refuses a borrowed check at k = 0"
+    names = borrowed.covariates
+    columns = [the_plan.pcs.names.index(name) for name in names]
+    checked = pc_check.Checked(borrowed.check, names, borrowed.kept, k_target, k_min)
+    values = the_plan.pcs.values[:, columns]
+    return Choice(covariates(names, values, the_plan.samples.n), checked, borrowed.origin)
 
 
 def _blocks(

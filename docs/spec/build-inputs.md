@@ -35,6 +35,7 @@ field is recorded in the store's provenance (`ld-store.md` §7).
 | `mac_min` | int | 20 | the minor allele count floor (§6), on the autosomes and X |
 | `mac_min_haploid` | int | 10 | the minor allele count floor on Y and MT, where every sample carries one copy (§6; owner, 28 November 2026, #519 D6). Provenance records it in `variant_filters.ploidy` |
 | `info_min` | float or None | 0.8 | the INFO floor (§6); None for a sequenced panel, explicitly |
+| `pc_check_from` | path or None | None | the ancestry's main Store, LD or Genotype, whose passed PC Check a build of Y or MT alone records in place of running one (§8; owner, 29 November 2026, ADR 0109 D5). Refused at k = 0 and on a build holding an autosome |
 | `t_partner` | float | — | **From format 0.2.0**, the r² a pair within `near_bp` (3 Mb) must reach to be in the store's **Partner Rows**: the **Partner Threshold** (`ld-store.md` §5, §7; `docs/spec/partner-rows.md` §3). There is no default: a build without one is refused, naming it. It MUST be ≤ t_far, and a build given a larger one is refused, naming both values. 0.01 for the five HGDP+1kGP panels; 0.001 for UK Biobank EUR, where it equals t_far. Provenance records it as `t_partner` |
 
 There is **no call-rate field**: genotypes must be complete (§7). A missing call is a refusal,
@@ -274,6 +275,20 @@ it holds no missing or unphased call (§10).
 The builder runs the PC Check on every PC File before PC Adjustment, so it judges any PC File,
 whatever made it (ADR 0088, decision 5). It asks whether a PC is a **local** axis, one stretch
 of genome such as an inversion or the MHC, rather than ancestry.
+
+**A build of Y or MT alone borrows the check** (owner, 29 November 2026; ADR 0109, D5). It has no
+autosomal window, so the check cannot run on it: a real EUR Y build was refused, "the PC Check
+found no 4 Mb window". Given `pc_check_from`, the ancestry's main Store, such a build runs no
+check: it regresses out the covariates that Store's check chose, read from its own PC File, and
+records that check and the Store it came from (`ld-store.md` §7, `adjustment.pc_check_from`).
+It is refused, naming the field, when the main Store's `adjustment.pc_file.sha256`,
+`adjustment.k_target`, `adjustment.k_min` or `panel.ancestry` is not this build's; and refused
+when that Store ran no check (k = 0, or an import), when its recorded check did not pass (fewer
+than `k_min` PCs kept, or covariates other than the first up to `k_target` kept), and when its
+check is itself borrowed. A build whose Variant Set holds an autosome runs its own check and is
+refused a borrowed one. On real EUR (29 November 2026), a Genotype Store of chr22 alone at k = 10
+passed the check over 21 windows, dropping no PC, and the EUR Y Store (264 males, 905 variants)
+borrowed it.
 
 **The rule** (the owner's, 7 November 2026). PC j is local, and dropped from the covariates,
 when all three hold:

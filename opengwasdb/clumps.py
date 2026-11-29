@@ -29,8 +29,6 @@ written, through the Store Reader (`TopHitTier.clumps`), for the validation rule
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import time
 from collections.abc import Mapping, Sequence
@@ -46,7 +44,7 @@ from ogquery.ld.query.ldstore import LDStore
 from ogquery.ld.query.ldstore import open as open_ld_store
 from ogquery.opening import GenotypeExtraMissing
 
-from opengwasdb.ld.format import Ploidy, REncoding
+from opengwasdb.ld.format import Ploidy, REncoding, provenance_sha256
 from opengwasdb.model.analyses import N_LOCI_5E8, N_UNCLUMPED_5E8, write_analysis_columns
 from opengwasdb.overview import write_overview_html
 from opengwasdb.store.arrays import (
@@ -249,13 +247,6 @@ class MappedLDStore:
     @property
     def r2(self) -> float:
         return float(self.identity["r2"])
-
-
-def provenance_sha256(record: Mapping[str, Any]) -> str:
-    """The SHA-256 of an LD Store's root provenance record, canonical JSON (ADR 0106 §4)."""
-    text = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-                      allow_nan=False)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def open_ld_stores(

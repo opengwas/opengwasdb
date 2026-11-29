@@ -23,6 +23,8 @@ Each decision below is marked with who took it:
   unrelated keep, and the AMR panel gets Y and MT (decision 15); and MT clumps against an MT
   Store of its own, as Y does, with `ld_stores_mt` always written and optional when read
   (decision 5).
+- **Ruled by the owner, 29 November 2026:** a Store of Y or MT alone records the ancestry's
+  main Store's passed PC Check in place of running one (decision 6).
 - **Taken in implementation**, open to review: where sex comes from (decision 4), the zones'
   bounds (decision 2), the Y Store's refusals, the `ld_stores_y` key and that the step always
   writes it (decision 5), the conversion's owner and subcommands and where its drops go in
@@ -42,7 +44,8 @@ What this ADR changes in other documents:
   - §10 gains the X, Y and MT conversions, and the Y and MT rules.
 - `docs/spec/ld-store.md`:
   - §1: the builder builds X, Y and MT.
-  - §7: `variant_filters.autosomes_only` and `variant_filters.ploidy`, with `conversions`.
+  - §7: `variant_filters.autosomes_only` and `variant_filters.ploidy`, with `conversions`; and
+    `adjustment.pc_check_from`, a borrowed PC Check's Store (decision 6).
   - §12: a new rule, `provenance.ploidy`.
 - `docs/spec/store-format.md`:
   - §13: X, Y and MT panel blocks lie in one ploidy zone.
@@ -215,6 +218,24 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
 6. **D5: PCs stay autosomal.** *Ruled by the owner.*
    - The PC Check scans the autosomes only.
    - The covariates chosen there are regressed out of every chromosome, X, Y and MT included.
+   - **A Store of Y or MT alone borrows the main Store's check.** *Ruled by the owner, 29
+     November 2026* (#519). Such a Store has no autosomal window, so the PC Check cannot run on
+     it: a real EUR Y build stopped with "the PC Check found no 4 Mb window". Y and MT regress
+     out the same autosomal PCs (k = 10). In place of running the check, a build whose
+     chromosomes include no autosome is given the ancestry's main Store (`BuildInputs.
+     pc_check_from`, `opengwasdb ld build --pc-check-from`) and records that Store's passed
+     check, never a fresh result:
+     - `adjustment.pc_check` is the main Store's record, `adjustment.covariates` the PCs it
+       chose, read from this build's PC File, and `adjustment.pc_check_from` names the Store:
+       its kind, panel, ancestry, `samples_sha256`, `format_version` and `provenance_sha256`.
+     - The main Store's PC File SHA-256, `k_target`, `k_min` and ancestry must be this build's;
+       each mismatch is refused, naming the field.
+     - Refused as lenders: a Store that ran no check (k = 0, or an import), one whose recorded
+       check did not pass (fewer than `k_min` PCs kept, or covariates not the first kept), and
+       one whose check is itself borrowed. Refused as borrowers: a build that holds an
+       autosome, and a build at k = 0.
+     - `provenance.complete` holds `pc_check_from` to its shape, and to a check and a PC File
+       beside it. The rule, the record's keys and the refusals are *taken in implementation*.
 
 7. **D6: MAC floors.** *Ruled by the owner.*
    - Y and MT: `mac_min_haploid`, 10 by default.
@@ -367,7 +388,9 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
 ## Consequences
 
 - `opengwasdb ld build` builds X, Y and MT. `BuildInputs` gains `mac_min_haploid` and the CLI
-  gains `--mac-min-haploid`, both public API changes. `scripts/ld/build_hgdp1kgp.py` converts X,
+  gains `--mac-min-haploid`, both public API changes. `BuildInputs` gains `pc_check_from` and
+  the CLI `--pc-check-from` (decision 6), additions: a Y or MT build at k > 0 that was refused
+  for want of a window now runs given the main Store. `scripts/ld/build_hgdp1kgp.py` converts X,
   Y and MT, Y and MT through `opengwasdb.ld.build.haploid`.
 - **Public API changes approved by the owner (28 November 2026, stage 3b):**
   `variant_set(filesets, settings, samples: alleles.Sexes)`, whose samples argument carries the
