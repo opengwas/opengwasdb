@@ -676,7 +676,10 @@ allowance therefore adds each release's `b`, taken input by input at each input'
 value, never as a constant. A kept Analysis's imputed cell gets it only in a block where
 its observed SEs, observed and finite in both releases, differ bit for bit; where they are
 equal both releases computed the same median from the same inputs, and only the coding
-differs.
+differs. Each block is judged from its own input rows, and an imputed cell takes the bound
+of the block that imputed it: a boundary variant two blocks share belongs to the block that
+starts there (ruling, 5 Nov 2026), so a neighbour's differing inputs never widen a block
+whose own agree *(#522 fix round 6)*.
 
 **SEs above `float16`'s range** *(#522 fix round 5)*. An SE above 65,504
 (`SE_FLOAT16_MAX`) is left out and counted (`n_missing_se_out_of_range`) by `storable`

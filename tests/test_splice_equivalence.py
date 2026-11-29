@@ -305,7 +305,7 @@ def _input_bounds(splice: Path, union: Path) -> dict[Path, dict[str, np.ndarray]
     median moves no further in log than its inputs, so where the two releases' inputs
     differ each imputed cell carries the largest bound of its block's inputs as its
     release holds them (`_input_bound`). An added Analysis's inputs always differ (the
-    Increment's `float16`, the union's decoded); a kept one's only in a block where its
+    Increment's `float16`, the union's decoded); a kept one's only in a block whose own
     observed SEs differ between the releases (`_inputs_differ`)."""
     got, want = _dense(splice, {}), _dense(union, {})
     added, blocks = _added_ids(splice), _ld_blocks(union)
@@ -313,7 +313,7 @@ def _input_bounds(splice: Path, union: Path) -> dict[Path, dict[str, np.ndarray]
     for aid in want:
         mine, theirs = got[aid], want[aid]
         differ = _inputs_differ(mine, theirs, blocks) if aid not in added else np.ones(
-            len(theirs["se"]), dtype=bool)
+            len(blocks), dtype=bool)
         observed = _observed_in_both(mine, theirs)
         for release, cells, increment in ((splice, mine, aid in added), (union, theirs, False)):
             out[release][aid] = _imputed_bounds(release, cells, observed, differ, blocks,
@@ -321,19 +321,37 @@ def _input_bounds(splice: Path, union: Path) -> dict[Path, dict[str, np.ndarray]
     return out
 
 
+def _owners(blocks: tuple[np.ndarray, ...], n_rows: int) -> np.ndarray:
+    """Each Dense row's block, -1 for none: a boundary row two blocks share belongs to the
+    block that starts there, the later one (ruling, 5 Nov), which imputes it."""
+    owner = np.full(n_rows, -1, dtype=np.int64)
+    for i, rows in enumerate(blocks):
+        owner[rows] = i
+    return owner
+
+
+def _block_bounds(release: Path, cells: dict[str, np.ndarray], observed: np.ndarray,
+                  differ: np.ndarray, blocks: tuple[np.ndarray, ...], increment: bool
+                  ) -> np.ndarray:
+    """Each Dense row's input bound from the block that owns it (`_owners`), where that
+    block's own inputs differ (`differ`, one verdict per block): the largest of its
+    inputs' bounds (`_input_bound`); 0 elsewhere."""
+    out = np.zeros(len(cells["se"]))
+    owner = _owners(blocks, len(out))
+    for i, rows in enumerate(blocks):
+        if not len(rows) or not differ[i]:
+            continue
+        bound = _input_bound(release, cells["se"][rows[observed[rows]]], increment)
+        out[owner == i] = bound
+    return out
+
+
 def _imputed_bounds(release: Path, cells: dict[str, np.ndarray], observed: np.ndarray,
                     differ: np.ndarray, blocks: tuple[np.ndarray, ...], increment: bool
                     ) -> np.ndarray:
-    """Each imputed cell's input bound, in a block whose inputs differ: the largest of its
-    block's inputs' bounds (`_input_bound`); the larger of two blocks' for a variant both
-    hold; 0 elsewhere."""
-    out = np.zeros(len(cells["se"]))
-    for rows in blocks:
-        if not len(rows) or not differ[rows].any():
-            continue
-        hit = rows[cells["imputed"][rows] == 1]
-        bound = _input_bound(release, cells["se"][rows[observed[rows]]], increment)
-        out[hit] = np.maximum(out[hit], bound)
+    """Each imputed cell's input bound (`_block_bounds`); 0 on every other cell."""
+    bounds = _block_bounds(release, cells, observed, differ, blocks, increment)
+    out: np.ndarray = np.where(cells["imputed"] == 1, bounds, 0.0)
     return out
 
 
@@ -346,15 +364,14 @@ def _observed_in_both(mine: dict[str, np.ndarray], theirs: dict[str, np.ndarray]
 
 def _inputs_differ(mine: dict[str, np.ndarray], theirs: dict[str, np.ndarray],
                    blocks: tuple[np.ndarray, ...]) -> np.ndarray:
-    """Each Dense row in a block where an observed SE of this Analysis differs between the
-    releases, bit for bit. An input is a cell observed and finite in both: a cell one
-    release left empty is a difference of its own (ADR 0109 §8a), never an input."""
+    """One verdict per block: whether one of the block's own inputs, an observed SE of
+    this Analysis at one of its rows, differs between the releases, bit for bit. Decided
+    from that block's rows alone, so a neighbour's differing inputs never reach it
+    through the boundary rows the two share. An input is a cell observed and finite in
+    both: a cell one release left empty is a difference of its own (ADR 0109 §8a)."""
     differs = _observed_in_both(mine, theirs) & (_bits(mine["se"]) != _bits(theirs["se"]))
-    out = np.zeros(len(differs), dtype=bool)
-    for rows in blocks:
-        if len(rows) and differs[rows].any():
-            out[rows] = True
-    return out
+    return np.array([bool(len(rows)) and bool(differs[rows].any()) for rows in blocks],
+                    dtype=bool)
 
 
 def _eaf_cells(group: Any, codes: np.ndarray, baseline: np.ndarray, step: float,
@@ -1344,9 +1361,9 @@ def test_an_input_is_a_cell_observed_and_finite_in_both_releases() -> None:
     block = (np.array([0, 1, 2]),)
     mine = {"se": np.array([0.05, 0.03, 0.04], np.float32), "imputed": np.array([0, 1, 0])}
     theirs = {"se": np.array([0.05, nan, 0.04], np.float32), "imputed": np.array([0, 0, 0])}
-    assert not _inputs_differ(mine, theirs, block).any()
+    assert _inputs_differ(mine, theirs, block).tolist() == [False]
     theirs["se"][2] = np.float32(0.041)
-    assert _inputs_differ(mine, theirs, block).all()
+    assert _inputs_differ(mine, theirs, block).tolist() == [True]
 
 
 @trial_only
@@ -1474,3 +1491,25 @@ def test_a_kept_imputed_cell_is_widened_only_where_its_block_inputs_differ(
         bounds = _imputed_bounds(release, cells, observed, differ, blocks, False)
         assert 0 < int((bounds > 0).sum()) < int((imputed == 1).sum())
         assert bounds[2] > 0 and bounds[5] == 0
+
+
+@trial_only
+def test_a_block_whose_inputs_agree_is_not_widened_through_shared_boundary_rows(
+    releases: dict[str, Path]
+) -> None:
+    """Two blocks share boundary rows 2 and 3, which the block starting there owns (the
+    second). The first block's own input at row 0 differs; every input of the second,
+    the shared rows included, agrees. Only the first block's imputed cell (row 1) is
+    widened: the second's (row 5) and the shared one it owns (row 3) are not."""
+    blocks = (np.array([0, 1, 2, 3]), np.array([2, 3, 4, 5]))
+    imputed = np.array([0, 1, 0, 1, 0, 1])
+    mine = {"se": np.array([0.05, 0.04, 0.03, 0.02, 0.06, 0.07], np.float32),
+            "imputed": imputed}
+    theirs = {"se": np.array([0.051, 0.041, 0.03, 0.021, 0.06, 0.071], np.float32),
+              "imputed": imputed}
+    differ = _inputs_differ(mine, theirs, blocks)
+    observed = _observed_in_both(mine, theirs)
+    for release, cells in ((releases["b"], mine), (releases["union"], theirs)):
+        bounds = _imputed_bounds(release, cells, observed, differ, blocks, False)
+        assert bounds[1] > 0, release
+        assert bounds[3] == 0 and bounds[5] == 0, release
