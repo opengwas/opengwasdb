@@ -536,7 +536,9 @@ reads it.
   ADR 0108 §3; #462): an indel by `project_indel_span` (both ends in one chain block, re-anchored
   on a `-` block, REF checked, left-aligned), an SNV or substitution by `span_in_one_block`, its
   alleles reverse-complemented on a `-` block, then `to_cpra` with Pan-UKB's REF declared, both
-  against the Byte Genome `--byte-genome` names. Losses, each counted under its name: a span the
+  against the Byte Genome `--byte-genome` names (opened and verified once per import). Losses,
+  each counted under its name: a span any base of which several chains place
+  (`liftover_ambiguous`, never settled by the highest-scoring chain); a span the
   chain does not hold in one block (`lift_unmapped`), on a non-primary contig
   (`lift_off_primary`), whose projected REF GRCh38 does not carry (`lift_reference_mismatch`) or
   off the genome's A/C/G/T (`allele_not_reference`); one landing on another chromosome

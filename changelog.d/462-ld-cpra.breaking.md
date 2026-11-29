@@ -20,3 +20,13 @@ stores still read and validate as their own version.
 - **Completion** keys panel rows by CPRA for a 0.4.0 source (`ld_panel.load_block(genome=…)`),
   flipping a row whose `EA` is its REF.
 - `opengwasdb.ld.format.Ploidy` is ogquery's.
+
+Review round 1:
+- The companion's names are chosen by the store's version.
+- Joining closed chromosomes refuses an input of another form.
+- A panel row's REF that is neither allele is counted as `reference_not_an_allele`.
+- The import drops rows that several chains place as `liftover_ambiguous`, and verifies the Byte
+  Genome once.
+- `passes.variants_table`, a recorded public name, is kept for now as an alias that raises
+  `TypeError`, naming `passes.cpra_variants_table`. Whether to retire it is the owner's decision
+  about the public-api record.

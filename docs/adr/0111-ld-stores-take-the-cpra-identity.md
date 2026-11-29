@@ -42,12 +42,20 @@ every one of them is a deletion. 60,343 of its 119,632 variants have their A1 as
    - the ADR 0098 companion `variants/alid_mmap` and its root attribute `alid_mmap` become
      `variants/cpra_mmap` and `cpra_mmap`.
 
-   The structures are unchanged. Older stores keep their names. A reader takes the names
-   from the version (`ogquery.ld.format.identity.key_columns`, `layout.IndexNames`), so no
-   column changes meaning under the same name.
+   The structures are unchanged. Older stores keep their names. The names come from the version,
+   never from which directories exist:
+   - a reader and validation take them from the recorded `format_version`
+     (`ogquery.ld.format.identity.key_columns`, `layout.index_names`,
+     `validation.recorded_index_names`);
+   - a writer takes them from the table it writes;
+   - they are passed down every companion read and write.
+
+   So no column changes meaning under the same name, and a stray directory redirects nothing.
 3. **`cpra_normal_form`** is required on 0.3.0 and forbidden before it. It is exactly a 0.4.0
    Store Release's entry (store-format §2), with the Byte Genome's sequence digest, so one
-   comparison serves a release against a store. A sorted store's form is derived from its
+   comparison serves a release against a store. One parser reads it for both kinds
+   (`ogquery.format.parse_cpra_normal_form`). Joining closed chromosomes
+   (`StoreWriter.join`) requires every input's form to be the output's. A sorted store's form is derived from its
    version: `alleles: sorted`, `signed_for: a1`, `indels: as_spelt`, no sequence. That equals
    a 0.2.1-or-earlier release's form.
 4. **The join guard** (ADR 0108 §9), `ogquery.ld.format.require_ld_joinable(release, store)`.
@@ -55,8 +63,9 @@ every one of them is a deletion. 60,343 of its 119,632 variants have their A1 as
    sorted store, by translating its reference-first indels (ADR 0106 §6). Every other pair
    raises `CpraNormalFormMismatch`, naming both forms, with no override. Clumping calls it at
    `open_ld_stores` and again in `compute_clumps`, so validation's re-clump has it too.
-   Opening a CPRA store records its form (`format.record_opened`). A sorted store is not
-   recorded, since a 0.3 release beside one is a join, not a mix.
+   `LDStore.matrix`, `proxies` and `clump` run it first when given the `release`. Opening any
+   LD Store or Genotype Store records its form (`format.record_opened`), a sorted one included,
+   so a release opened beside a store of another form warns.
 5. **Builds and the import.**
    - The LD build declares the pvar's REF. A record whose REF the genome does not carry is
      dropped as `ref_mismatch`, and one off the genome's A/C/G/T as `off_sequence`.
@@ -69,13 +78,33 @@ every one of them is a deletion. 60,343 of its 119,632 variants have their A1 as
      `allele_not_reference`).
    - Pan-UKB's REF is declared, so its AF and r are for ALT as published, and nothing is
      negated.
+   - A row any base of whose REF span several chains place is dropped as
+     `liftover_ambiguous` (ADR 0101). The highest-scoring chain does not settle it.
+   - An import opens and verifies the Byte Genome once, and lifts every chromosome through that
+     one mapping.
    - `--byte-genome` is required on `ld build` and `ld import`, and `--fasta` is gone.
 6. **Completion panels** keep their files. A 0.4.0 source's completion keys each panel row by
    `to_cpra` against the Byte Genome (`ld_panel.load_block(genome=…)`). The declared reference
    is the block's `REF` column or the indel-reference table. A row whose `EA` is its CPRA's REF
    is flipped: its eigenvector row is negated and its EAF complemented. An SNV whose alleles
-   miss the genome's base is unplaced (`allele_not_reference`). Without a genome, a 0.3
-   source's completion keys rows by ALID, as before.
+   miss the genome's base is unplaced (`allele_not_reference`). A declared reference that is
+   neither allele is unplaced too (`reference_not_an_allele`), never read as no declaration.
+   Without a genome, a 0.3 source's completion keys rows by ALID, as before.
+
+   **This refines ADR 0108 §7's "spelt once, at panel build"** (orchestrator's ruling, round 1).
+   A panel row is now spelt **once per completion, by the one owner (`to_cpra` against the
+   release's Byte Genome), with the panel file unchanged**. The owner and the genome are the
+   ones a build uses, so the panel's CPRA is the release's. The lookup runs once per panel site.
+   - **Measured on HGDP+1kGP EUR chr22** (20 blocks, 184,594 rows; `scratchpad/real/panel_cost.py`):
+     - load time per block: 111.3 ms by ALID, 128.6 ms by CPRA, so +17 ms per block, or 1.9 µs
+       per row;
+     - rows placed: the same 174,461 either way;
+     - 87,183 rows flipped;
+     - 73,580 rows keyed differently from their ALID;
+     - unplaced: 0 SNVs off the genome, and the 10,133 indels the panel declares no reference
+       for, as before.
+   - **Consequence:** panel files do not depend on the spelling, so #526's panel regeneration
+     need not wait for #462.
 7. **`sorted_spelling`** stays only to read and validate 0.1.0 and 0.2.0 stores, and to
    translate a 0.3 release's lookups. No build path uses it.
 
