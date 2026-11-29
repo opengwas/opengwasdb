@@ -157,17 +157,19 @@ def test_plan_only_refuses_an_output_that_exists(tmp_path, capsys, no_network) -
 def test_a_plan_opens_and_verifies_the_byte_genome_once(tmp_path, monkeypatch, no_network) -> None:
     # The fixture holds two chromosomes: the plan lifts both through the one mapping it verified,
     # never reopening the genome per chromosome (#462's review).
+    from pathlib import Path
+
     from ogquery.genome import ByteGenome
 
     opened: list[object] = []
     verified: list[object] = []
     real_open, real_verify = ByteGenome.open, ByteGenome.verify
 
-    def counting_open(path):  # type: ignore[no-untyped-def]
+    def counting_open(path: str | Path) -> ByteGenome:
         opened.append(path)
         return real_open(path)
 
-    def counting_verify(self):  # type: ignore[no-untyped-def]
+    def counting_verify(self: ByteGenome) -> None:
         verified.append(self)
         return real_verify(self)
 

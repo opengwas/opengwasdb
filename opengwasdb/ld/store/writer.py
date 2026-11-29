@@ -60,8 +60,8 @@ from opengwasdb.ld.store.assembly import (
     Cut,
     Cutter,
     Tally,
-    derive_alid_index,
     derive_alid_mmap,
+    derive_key_index,
     provenance,
 )
 from opengwasdb.ld.store.validation import ValidationFailed, validate_group
@@ -276,7 +276,7 @@ class StoreWriter:
         assert isinstance(variants, zarr.Group)
         names = self._index
         group = variants.create_group(names.index.split("/")[-1])
-        left_out = derive_alid_index(variants, group, names)
+        left_out = derive_key_index(variants, group, names)
         made = provenance(sourced, self._cutter, self._rows, self._tally, left_out=left_out)
         recorded = _as_json(made)
         findings = validate_group(self._root, recorded, threads=threads)
@@ -285,7 +285,7 @@ class StoreWriter:
         self._root.attrs.update({"ld_store": recorded})
         path = layout.local_path(self._root)
         assert path is not None
-        derive_alid_mmap(path, names)
+        derive_alid_mmap(path)
         return cast(Provenance, recorded)
 
 

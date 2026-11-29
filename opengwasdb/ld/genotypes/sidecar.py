@@ -22,7 +22,7 @@ from opengwasdb.ld.store import layout
 from opengwasdb.ld.store.assembly import (
     Cutter,
     Tally,
-    derive_alid_index,
+    derive_key_index,
     derive_variant_companion,
     provenance,
 )
@@ -103,7 +103,7 @@ class SidecarWriter:
         group = self.root["variants"]
         assert isinstance(group, zarr.Group)
         names = self.index
-        left = derive_alid_index(group, group.create_group(names.index.split("/")[-1]), names)
+        left = derive_key_index(group, group.create_group(names.index.split("/")[-1]), names)
         made: dict[str, Any] = dict(
             provenance(sourced, self.cutter, self.count, Tally(), left_out=left)
         )
@@ -122,5 +122,5 @@ class SidecarWriter:
         if any(findings.values()):
             raise ValidationFailed(findings)
         self.root.attrs[KEY] = made
-        derive_variant_companion(self.path, provenance_key=KEY, names=names)
+        derive_variant_companion(self.path, provenance_key=KEY)
         return cast(Provenance, made)

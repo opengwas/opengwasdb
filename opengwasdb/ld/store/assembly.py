@@ -788,9 +788,12 @@ def derive_far_pairs(
     return written
 
 
-def derive_alid_index(
-    variants: zarr.Group, index: zarr.Group, names: layout.IndexNames = layout.SORTED_INDEX
-) -> int:
+def derive_alid_index(variants: zarr.Group, index: zarr.Group) -> int:
+    """`derive_key_index` for a sorted store's ALID index, `variants/alid_index` (0.1.0, 0.2.0)."""
+    return derive_key_index(variants, index, layout.SORTED_INDEX)
+
+
+def derive_key_index(variants: zarr.Group, index: zarr.Group, names: layout.IndexNames) -> int:
     """Write the ALID search index into `index` from `variants`' own ALID column (ld-store §2, §6;
     ADR 0096), and return how many ALIDs are too wide for its slot, counted from that column.
 
@@ -1588,21 +1591,22 @@ def _drop_index(root: zarr.Group, store: Path, recorded: Provenance) -> Provenan
     return cast(Provenance, made)
 
 
-def derive_alid_mmap(path: Path, names: layout.IndexNames | None = None) -> int:
+def derive_alid_mmap(path: Path) -> int:
     """Publish the LD Store's optional local companion (ADR 0098), under the names of its
-    recorded version (`recorded_index_names`) unless its writer passes them."""
-    if names is None:
-        names = recorded_index_names(zarr.open_group(path, mode="r").attrs.get("ld_store"))
-    return derive_variant_companion(path, provenance_key="ld_store", names=names)
+    recorded version: `cpra_mmap` from 0.3.0, `alid_mmap` before (`recorded_index_names`)."""
+    return derive_variant_companion(path, provenance_key="ld_store")
 
 
-def derive_variant_companion(path: Path, *, provenance_key: str, names: layout.IndexNames) -> int:
+def derive_variant_companion(path: Path, *, provenance_key: str) -> int:
     """Publish an optional local companion from validated canonical arrays (ADR 0098).
 
     Serialize cooperating derivations. A private partial is fsynced before its immutable
     generation rename; replacing root metadata publishes the pointer last. A retry cleans a
     partial or validates/reuses a complete generation, never overwrites a published one.
     """
+    # The names are the recorded version's (ADR 0111 §2), never the directories present: the
+    # store's provenance is written before its companion is derived.
+    names = recorded_index_names(zarr.open_group(path, mode="r").attrs.get(provenance_key))
     directory = path / names.mmap
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / ".lock").open("a+b") as lock:
@@ -1614,11 +1618,6 @@ def _derive_alid_mmap(
     path: Path, directory: Path, provenance_key: str, names: layout.IndexNames
 ) -> int:
     root = zarr.open_group(path, mode="r")
-    if recorded_index_names(root.attrs.get(provenance_key)) != names:
-        raise ValueError(
-            f"{path}: the companion's names {names.mmap} are not the recorded version's "
-            "(ADR 0111 §2)"
-        )
     rules = ("alid_index.count", "alid_index.rows", "alid_index.order", "alid_index.keys")
     findings = validate_group(root, root.attrs.get(provenance_key), rules=rules)
     if any(findings.values()):

@@ -17,6 +17,9 @@ from opengwasdb.ld.build.importing.run import ImportInputs, load_lifted
 from opengwasdb.ld.cli import main
 from opengwasdb.ld.format import NEAR_BP
 
+#: These tests stand `lift_variants` in, so the plan reads no Byte Genome: none is opened.
+NO_GENOME = object()
+
 
 def literal_table() -> Lifted:
     source = [1, 500_000, 1_000_000, 11_000_100, 11_000_200, 12_000_000]
@@ -59,7 +62,7 @@ def test_plan_saves_only_kept_rows_and_counts_the_displaced(tmp_path, monkeypatc
         rows=99, size=10, parts={(1, 1): "p11", (2, 2): "p22", (1, 2): "p12", (2, 1): "p21"}
     )
     rows = [SimpleNamespace(index=int(index)) for index in table.index]
-    planned = run._plan_chromosome(plan_inputs(tmp_path), source, "1", rows)
+    planned = run._plan_chromosome(plan_inputs(tmp_path), source, "1", rows, NO_GENOME)
     assert planned["parts"] == ["p11"]  # block 2 was needed only by the dropped rows
     saved = load_lifted(tmp_path / "work" / "1.lifted.npz")
     assert saved.index.tolist() == [10, 11, 12, 15]
@@ -75,7 +78,9 @@ def test_plan_refuses_a_displaced_segment_over_the_cap(tmp_path, monkeypatch) ->
     monkeypatch.setattr(run, "lift_variants", lambda *_: (literal_table(), {}))
     inputs = plan_inputs(tmp_path, displaced_cap=1)
     with pytest.raises(ValueError, match="chromosome 1: displaced segment has 2 variants"):
-        run._plan_chromosome(inputs, SimpleNamespace(rows=99), "1", [SimpleNamespace(index=0)])
+        run._plan_chromosome(
+            inputs, SimpleNamespace(rows=99), "1", [SimpleNamespace(index=0)], NO_GENOME
+        )
 
 
 @pytest.mark.parametrize(
