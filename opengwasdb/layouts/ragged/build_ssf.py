@@ -89,7 +89,7 @@ from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLay
 from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.manifest import RegionsEntry
 from opengwasdb.top_hits import add_hit_counts
-from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, write_variant_axis
+from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, alid_sort_key, write_variant_axis
 from opengwasdb.variants.normalise import (
     CanonicalVariant,
     chromosome_sort_key,
@@ -1082,9 +1082,11 @@ def _build_variant_axis(
     0.3.0 only a Reference-Completed release carries one, which completion
     creates to hold `completion_quality` (ADR 0102, #471).
     """
+    # A 0.4.0 axis is in spec §4.0's order, REF and ALT after the position.
     variants = sorted(
         alid_variant.values(),
-        key=lambda v: (chromosome_sort_key(v.chromosome), v.position),
+        key=(lambda v: alid_sort_key(v.alid)) if cpras
+        else (lambda v: (chromosome_sort_key(v.chromosome), v.position)),
     )
     alid_to_idx = {v.alid: i for i, v in enumerate(variants)}
     print(f"Canonical variants: {len(variants):,}")

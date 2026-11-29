@@ -28,6 +28,9 @@ _HEADER = (
 )
 #: Analysis "a", on GRCh38: (chromosome, position, other, effect, beta, SE, EAF, hm_code).
 _A = [
+    # A second ALT at 1:100003, read first: 1:100003:T:G sorts after 1:100003:T:C, and the
+    # axis is written in spec §4.0's order (chromosome, position, REF, ALT). z = 1.
+    ("1", 100_003, "T", "G", 0.1, 0.1, 0.5, "12"),
     # Code 10 declares C, the genome's: 1:100011:C:T, effect allele ALT. z = -2.
     ("1", 100_011, "C", "T", -0.2, 0.1, 0.7, "10"),
     # Code 12 declares nothing: T is the genome's, 1:100003:T:C, effect ALT. z = 5.
@@ -53,6 +56,7 @@ _B = [
     ("3", 100_011, "T", "C", 0.3, 0.1, 0.4, "12"),
 ]
 _EXPECTED = {
+    "1:100003:T:G": ("a", 1.0, 0.5),
     "1:100011:C:T": ("a", -2.0, 0.7),
     "1:100003:T:C": ("a", 5.0, 0.2),
     "1:100009:G:A": ("a", -3.0, 0.6),
@@ -106,7 +110,7 @@ def ragged(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def test_a_ragged_ssf_build_reads_back_as_cpras_signed_for_alt(ragged: Path) -> None:
-    assert len(_A) == 6 and len(_B) == 3  # the fixture holds what it names
+    assert len(_A) == 7 and len(_B) == 3  # the fixture holds what it names
     assert_values(values(ragged), _EXPECTED)
 
 
