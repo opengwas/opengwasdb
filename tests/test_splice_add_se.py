@@ -297,8 +297,8 @@ def _shallow_se(analysis_id: str, eaf: float, row: Any) -> float:
 
 @pytest.fixture(scope="module")
 def imputing(seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    """An Increment of `f` alone, its SEs `_shallow_se`'s, leaving out every other row of
-    the LD panel's block, which completion imputes; spliced into the seed."""
+    """An Increment of `f` alone, its SEs `_shallow_se`'s, leaving out a quarter of the LD
+    panel block's rows (every fourth), which completion imputes; spliced into the seed."""
     from clump_stores import _block_ld
 
     left_out = set(_block_ld()[0][1::4])
