@@ -12,9 +12,9 @@
 - **The new cells**, coded under SOURCE's plan and against its EAF Baselines, never a
   re-derived one (§5): `z` and `imputed` carried code for code (the plans are pinned
   equal), `eaf` quantised once from the Increment's exact `float32`, and `se` carried from
-  the Increment's exact `float16`, or, into an `int8_residual` release, coded once against
-  the EAF the spliced release stores, with each added Analysis's own fit (`splice_se`,
-  ruling 10).
+  the Increment's `float16` plane, or, into an `int8_residual` release, coded once from its
+  exact SEs (`se_exact`, #355) against the EAF the spliced release stores, with each added
+  Analysis's own fit (`splice_se`, ruling 10).
 
 A Dense row SOURCE leaves without an `eaf_baseline` keeps none: no record a release holds
 tells a reference row from one completion added, so an added cell there is held exactly,
@@ -43,6 +43,7 @@ from opengwasdb.layouts.hybrid.increment import (
     pin_mismatches,
     source_pins,
 )
+from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store_reader.analyses import AnalysesTable
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
@@ -181,6 +182,12 @@ def _settings(
                                     if key in a or key in b})
 
 
+def carries_exact_se(increment: Path) -> bool:
+    """Whether an Increment carries `se_exact` in both its components (ADR 0109 §3)."""
+    return SE_EXACT in release_arrays(increment / "dense") and SE_EXACT in release_arrays(
+        increment)["ragged"]
+
+
 def _planes(source: OpenGWASDBStore, increment: OpenGWASDBStore) -> list[str]:
     """The plan (§3, §5): `z` SOURCE's, so its codes are carried; `se` and `eaf` exact in
     the Increment (`float16`, `float32`), so each is coded once, under SOURCE's plan (an
@@ -193,6 +200,11 @@ def _planes(source: OpenGWASDBStore, increment: OpenGWASDBStore) -> list[str]:
         found.append(f"encoding.se: the Increment's is {mine.se.kind}, not exact (float16)")
     if mine.eaf.kind not in ("float32", "absent"):
         found.append(f"encoding.eaf: the Increment's is {mine.eaf.kind}, not exact (float32)")
+    if theirs.se.is_residual and not carries_exact_se(increment.path):
+        found.append(f"{SE_EXACT}: SOURCE's se is int8_residual, and the Increment carries "
+                     "no exact SEs beside its float16 plane, in both components, which the "
+                     "splice codes each added SE from (#355); build it again with this "
+                     "version's build-hybrid --increment-of")
     if theirs.eaf.is_absent and not mine.eaf.is_absent:
         found.append("encoding.eaf: SOURCE stores no eaf, and the Increment carries one, "
                      "which would be dropped silently")
@@ -727,8 +739,11 @@ class AddedDense:
         return np.asarray(self.held["imputed"][r0:r1])
 
     def se_values(self, r0: int, r1: int) -> np.ndarray:
-        """Rows `[r0, r1)`'s exact SEs, the Increment's `float16`."""
-        return np.asarray(self.held["se"][r0:r1], dtype=np.float64)
+        """Rows `[r0, r1)`'s SEs as the Increment carries them exactly: its `se_exact`,
+        where it carries one (into an `int8_residual` release, ADR 0109 §3), else its
+        `float16` plane, which a `float16` release stores as it is."""
+        name = SE_EXACT if SE_EXACT in self.held else "se"
+        return np.asarray(self.held[name][r0:r1], dtype=np.float64)
 
     def _coded_se(self, r0: int, r1: int) -> np.ndarray:
         """Rows `[r0, r1)`'s SEs coded into the residual plane, the exceptions kept."""
@@ -901,8 +916,10 @@ class AddedOverflow:
             positions=self._positions(0))
 
     def se_values(self) -> np.ndarray:
-        """Each added association's exact SE, the Increment's `float16`."""
-        return np.asarray(self.held["se"][:], dtype=np.float64)
+        """Each added association's SE as the Increment carries it exactly
+        (`AddedDense.se_values`)."""
+        name = SE_EXACT if SE_EXACT in self.held else "se"
+        return np.asarray(self.held[name][:], dtype=np.float64)
 
     def entries(self, index_name: str, kept_total: int) -> tuple[np.ndarray, np.ndarray]:
         """The new segments' entries of the exact-value table `index_name`, keyed by

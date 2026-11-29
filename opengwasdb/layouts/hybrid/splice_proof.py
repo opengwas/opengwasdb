@@ -27,6 +27,7 @@ from opengwasdb.layouts.hybrid.splice import (
     spliced_spaces,
 )
 from opengwasdb.layouts.hybrid.splice_add import recorded_disputes
+from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.guard import CellSpaces, ReleaseIdentity
 from opengwasdb.store_reader.manifest import release_spaces
@@ -213,8 +214,9 @@ def _added_answer_proof(
     and a spread of the new variants among them, projected into the spliced numbering:
     the spliced release must answer as the Increment does, `eaf` within half the
     release's step in logit (§5, D2), and, in an `int8_residual` release, `se` (and
-    `beta`, ``z * se``) within half its `se` step in log (`_se_held`, ruling 10); never as
-    SOURCE did. Names are judged by the merge (§7), not here. The `eaf` tolerance is
+    `beta`, ``z * se``) within half its `se` step in log plus the `float16` rounding the
+    Increment's own answer holds (`_se_held`, ruling 10); never as SOURCE did. Names are
+    judged by the merge (§7), not here. The `eaf` tolerance is
     ogquery 0.8's `eaf_logit_tolerance`, the Increment's `eaf` being exact; `eaf_tolerance`
     is in frequency units, and is never given a logit bound (ADR 0109 §13)."""
     from opengwasdb.query import query_store
@@ -256,12 +258,26 @@ def _se_answer(theirs: Any, mine: Any, half: float) -> Any:
                   and {"z", "se", "beta"} <= set(theirs) & set(mine))
     if not comparable or not _bytes_equal(np.asarray(theirs["z"]), np.asarray(mine["z"])):
         return mine
-    held = _se_holds(np.asarray(theirs["se"]), np.asarray(mine["se"]), half) and _beta_holds(
-        np.asarray(theirs["beta"]), np.asarray(mine["beta"]), half)
+    # The Increment answers from its `float16` plane, the rounding of the exact value the
+    # splice coded from (`se_exact`, #355): its answer carries that rounding as well.
+    bound = half + _float16_rounding(np.asarray(theirs["se"]))
+    held = _se_holds(np.asarray(theirs["se"]), np.asarray(mine["se"]), bound) and _beta_holds(
+        np.asarray(theirs["beta"]), np.asarray(mine["beta"]), bound)
     return {**mine, "se": theirs["se"], "beta": theirs["beta"]} if held else mine
 
 
-def _beta_holds(exact: np.ndarray, decoded: np.ndarray, half: float) -> bool:
+def _float16_rounding(values: np.ndarray) -> np.ndarray:
+    """The most `float16` rounding moved each of these held `float16` values from what it
+    rounded, in log: half the `float16` spacing at the held value, over the smallest value
+    that rounds to it; 0 where there is none."""
+    held = np.abs(np.asarray(values, dtype=np.float64))
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        half_spacing = np.spacing(held.astype(np.float16)).astype(np.float64) / 2.0
+        out: np.ndarray = np.log1p(half_spacing / (held - half_spacing))
+    return np.where(np.isfinite(out) & (held > 0), out, 0.0)
+
+
+def _beta_holds(exact: np.ndarray, decoded: np.ndarray, half: Any) -> bool:
     """`beta`, ``z * se``, within the SE's bound, plus `exact`'s own `float32` rounding,
     and of the same sign."""
     if exact.dtype.kind != "f" or not np.array_equal(np.sign(exact), np.sign(decoded),
@@ -613,25 +629,41 @@ def _prove_added_dense(plan: SplicePlan, staged: Path, found: list[str]) -> int:
     exactly, `eaf` coded from the Increment's exact value, its code within 0.5 of the
     coder's quotient in float64 (`codec.coded_cells_differ`), never compared as decoded
     `float32` frequencies (§8b); `se` exactly, or, in an `int8_residual` release, decoded
-    within half its step in log of the Increment's exact value (`codec.decoded_se_differs`,
-    ruling 10)."""
+    within half its step in log of the Increment's exact value, its `se_exact`
+    (`codec.decoded_se_differs`, ruling 10, #355)."""
     assert plan.add is not None
     increment, spliced = _decoded_planes(plan.add.path), _decoded_planes(staged)
     eaf, half = _AddedEaf.dense(plan, staged), _se_half_step(plan.source)
+    # Into a residual release, the Increment's exact SEs, which the splice coded (#355).
+    exact = release_arrays(plan.add.path / "dense")[SE_EXACT] if half else None
     n_rows = int(increment["imputed"].shape[0])
     rows = int(increment["imputed"].shards[0] or 1)
     for r0 in range(0, n_rows, rows):
         r1 = min(r0 + rows, n_rows)
         for name in increment:
             got = _band(spliced[name], r0, r1)[:, plan.n_kept :]
-            want = _band(increment[name], r0, r1)
-            bad = (eaf.differs(r0, r1) if name == "eaf" else _se_differs(want, got, half)
-                   if name == "se" else _bytes_differ(want, got))
+            want = _added_want(name, increment, exact, r0, r1)
+            bad = eaf.differs(r0, r1) if name == "eaf" else _cells_differ(name, want, got, half)
             if bad.any():
                 row, col = (int(x) for x in np.argwhere(bad)[0])
                 found.append(f"Dense {name} of added {plan.added_ids[col]} at row {r0 + row}: "
                              f"{got[row, col]!r}, the Increment's {want[row, col]!r}")
     return n_rows * len(plan.added_ids)
+
+
+def _added_want(name: str, increment: Mapping[str, Any], exact: Any, r0: int, r1: int
+                ) -> np.ndarray:
+    """Rows `[r0, r1)` of the Increment's plane `name`, and for `se`, where the Increment
+    carries them, its exact SEs, which the splice coded from (#355)."""
+    if name == "se" and exact is not None:
+        return np.asarray(exact[r0:r1])
+    return _band(increment[name], r0, r1)
+
+
+def _cells_differ(name: str, want: np.ndarray, got: np.ndarray, half: float) -> np.ndarray:
+    """Each added cell of plane `name` not holding the Increment's: `se` by
+    `_se_differs`, every other plane by its bytes."""
+    return _se_differs(want, got, half) if name == "se" else _bytes_differ(want, got)
 
 
 @dataclass(frozen=True)
@@ -697,6 +729,8 @@ def _prove_added_overflow(plan: SplicePlan, staged: Path, spaces: CellSpaces) ->
     assert plan.add is not None and plan.increment_map is not None
     increment, spliced = _overflow_reader(plan.add.path), _overflow_reader(staged)
     own, half = release_spaces(plan.add.path), _se_half_step(plan.source)
+    ragged = release_arrays(plan.add.path)["ragged"]
+    exact, offsets = ragged[SE_EXACT] if half else None, np.asarray(ragged["offsets"][:])
     for j, aid in enumerate(plan.added_ids):
         want = increment.read(Cells.analysis(j), expect_spaces=own)
         got = spliced.read(Cells.analysis(plan.n_kept + j), expect_spaces=spaces)
@@ -705,12 +739,21 @@ def _prove_added_overflow(plan: SplicePlan, staged: Path, spaces: CellSpaces) ->
         if not _same(vi.astype(held.dtype), held):
             yield f"Overflow variant_index of added {aid}: not the Increment's segment"
             continue
-        for name in ("z", "se", "status"):
-            mine, theirs = np.asarray(getattr(want, name)), np.asarray(getattr(got, name))
-            bad = _se_differs(mine, theirs, half) if name == "se" else _bytes_differ(mine, theirs)
-            if bad.any():
-                yield f"Overflow {name} of added {aid}: its segment differs from the Increment's"
+        held_exact = None if exact is None else np.asarray(exact[offsets[j] : offsets[j + 1]])
+        yield from _segment_differences(aid, want, got, held_exact, half)
     yield from _added_overflow_eaf(plan, staged)
+
+
+def _segment_differences(aid: str, want: Any, got: Any, exact: np.ndarray | None,
+                         half: float) -> Iterator[str]:
+    """An added segment's `z`, `se` and status against the Increment's, its `se` against
+    its exact SEs where it carries them (#355)."""
+    for name in ("z", "se", "status"):
+        mine, theirs = np.asarray(getattr(want, name)), np.asarray(getattr(got, name))
+        if name == "se" and exact is not None:
+            mine = exact
+        if _cells_differ(name, mine, theirs, half).any():
+            yield f"Overflow {name} of added {aid}: its segment differs from the Increment's"
 
 
 def _added_overflow_eaf(plan: SplicePlan, staged: Path) -> Iterator[str]:

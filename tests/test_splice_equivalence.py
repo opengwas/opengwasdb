@@ -219,27 +219,26 @@ def _added_ids(release: Path) -> frozenset[str]:
     return frozenset(lineage[-1]["added"]) if lineage else frozenset()
 
 
-def _se_half(release: Path, decoded: np.ndarray, from_float16: np.ndarray) -> np.ndarray:
+def _se_half(release: Path, decoded: np.ndarray) -> np.ndarray:
     """Each decoded SE's bound against the exact source value, in log, before its own
-    `float32` spacing (difference 9): a residual plane's half step, plus, for a cell coded
-    from an Increment's `float16` (`from_float16`), that rounding; a `float16` plane's own
-    rounding. A `float16` rounding is bounded by the `float16` spacing at the value."""
+    `float32` spacing (difference 9): a residual plane's half step, every cell of which,
+    an added Analysis's included, is coded from the exact value (the Increment's
+    `se_exact`, #522); a `float16` plane's own rounding, bounded by the `float16` spacing
+    at the value."""
     se = open_store(release).manifest.encoding.se
     d = np.abs(np.asarray(decoded, dtype=np.float32)).astype(np.float64)
+    if se.is_residual:
+        return np.full(d.shape, float(se.step) / 2.0)
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         rounded = np.log1p(np.spacing(d.astype(np.float16)).astype(np.float64) / d)
-    rounded = np.where(np.isfinite(rounded), rounded, 0.0)
-    if not se.is_residual:
-        return rounded
-    out: np.ndarray = float(se.step) / 2.0 + np.where(from_float16, rounded, 0.0)
+    out: np.ndarray = np.where(np.isfinite(rounded), rounded, 0.0)
     return out
 
 
-def _se_allowance(release: Path, decoded: np.ndarray, from_float16: Any) -> np.ndarray:
+def _se_allowance(release: Path, decoded: np.ndarray) -> np.ndarray:
     """`_se_half`, plus the decoded value's own `float32` spacing
     (`codec.decoded_se_allowance`)."""
-    flags = np.broadcast_to(np.asarray(from_float16, dtype=bool), np.shape(decoded))
-    return decoded_se_allowance(decoded, _se_half(release, decoded, flags))
+    return decoded_se_allowance(decoded, _se_half(release, decoded))
 
 
 def _se_agree(a: np.ndarray, allow_a: np.ndarray, b: np.ndarray, allow_b: np.ndarray
@@ -508,10 +507,9 @@ def _dense(release: Path, crossovers: Crossovers) -> dict[str, dict[str, np.ndar
         mask[list(crossovers.get(aid, ())), i] = True
     logits, allowance = _eaf_cells(group, codes, baseline, _step(release), keys, mask)
     imputed = np.asarray(group["imputed"][:])
-    added = _added_ids(release)
     return {aid: {"z": z[:, i], "se": se[:, i], "imputed": imputed[:, i],
                   "eaf": logits[:, i], "allowance": allowance[:, i],
-                  "se_allowance": _se_allowance(release, se[:, i], aid in added)}
+                  "se_allowance": _se_allowance(release, se[:, i])}
             for i, aid in enumerate(order)}
 
 
@@ -530,12 +528,12 @@ def _overflow(release: Path) -> dict[str, dict[str, tuple[Any, ...]]]:
         group, np.asarray(group["eaf"][:]),
         np.asarray(group["eaf_baseline"][:], np.float32)[variants], _step(release),
         np.arange(len(variants), dtype=np.int64))
-    alids, added = _alids(release), _added_ids(release)
+    alids = _alids(release)
     out: dict[str, dict[str, tuple[Any, ...]]] = {}
     for i, aid in enumerate(_order(release)):
         found = reader.read(Cells.analysis(i), expect_spaces=release_spaces(release))
         lo = int(offsets[i])
-        se_allow = _se_allowance(release, np.asarray(found.se), aid in added)
+        se_allow = _se_allowance(release, np.asarray(found.se))
         out[aid] = {
             str(alids[v]): (float(z), float(se), int(st), float(logits[lo + k]),
                             float(allowance[lo + k]), float(se_allow[k]))
@@ -677,10 +675,9 @@ def _subset(release: Path, name: str, crossovers: Crossovers, inputs: dict[str, 
     logits, allowance = _eaf_cells(group, np.asarray(group["eaf"][:]), baseline,
                                    _step(release), keys, mask)
     imputed = np.asarray(group["imputed"][:])
-    order, added = _order(release), _added_ids(release)
+    order = _order(release)
     decoded = _subset_se(release, group, keys)
-    se_allow = _se_allowance(release, decoded,
-                             np.array([aid in added for aid in order])[:, None]) + np.stack(
+    se_allow = _se_allowance(release, decoded) + np.stack(
         [inputs[aid][slots] for aid in order])
     return {
         (str(alids[j]), aid): (int(z[i, j]), _finite(overflow[i, j]), float(decoded[i, j]),
@@ -765,7 +762,7 @@ def _tier(release: Path, component: str, allowances: dict[tuple[str, int], float
           inputs: dict[str, np.ndarray]) -> dict[tuple[str, ...], tuple[Any, ...]]:
     group = release_arrays(release / "dense" if component == "dense" else release)["top_hits"]
     alids = _dense_alids(release) if component == "dense" else _alids(release)
-    order, added = _order(release), _added_ids(release)
+    order = _order(release)
     out: dict[tuple[str, ...], tuple[Any, ...]] = {}
     for tier in group.group_keys():
         t = group[tier]
@@ -784,7 +781,7 @@ def _tier(release: Path, component: str, allowances: dict[tuple[str, int], float
                 int(columns["imputed"][k]) if "imputed" in columns else None, names,
                 None if lead is None else tuple(lead[k].tolist()),
                 None if r is None else tuple(r[k].tolist()),
-                float(se[0]), float(_se_allowance(release, se, aid in added)[0]
+                float(se[0]), float(_se_allowance(release, se)[0]
                                     + (inputs[aid][index[k]] if component == "dense" else 0.0)),
                 float(columns["eaf"][k]), allowances.get((aid, int(index[k])), 0.0))
     return out
@@ -1117,15 +1114,12 @@ def _se_held_answer(theirs: Any, mine: Any, ids: _Rows, releases: dict[str, Path
             and _bits_equal(theirs["analysis_index"], mine["analysis_index"])
             and _bits_equal(theirs["variant_index"], mine["variant_index"])):
         return mine
-    added = _added_ids(releases["splice"])
-    flags = np.array([ids.ids[int(i)] in added for i in np.asarray(mine["analysis_index"])],
-                     dtype=bool)
     bounds = _input_bounds(releases["splice"], releases["union"])
-    sides = [(releases["union"], theirs, np.zeros_like(flags)), (releases["splice"], mine, flags)]
-    allow = [(_se_allowance(r, np.asarray(a["se"]), f) + ids.inputs(bounds[r], a),
-              _beta_allowance(r, np.asarray(a["beta"]), np.asarray(a["se"]), f)
+    sides = [(releases["union"], theirs), (releases["splice"], mine)]
+    allow = [(_se_allowance(r, np.asarray(a["se"])) + ids.inputs(bounds[r], a),
+              _beta_allowance(r, np.asarray(a["beta"]), np.asarray(a["se"]))
               + ids.inputs(bounds[r], a))
-             for r, a, f in sides]
+             for r, a in sides]
     held = _se_agree(theirs["se"], allow[0][0], mine["se"], allow[1][0]).all() and bool(
         np.array_equal(np.sign(theirs["beta"]), np.sign(mine["beta"]), equal_nan=True)
         and _se_agree(np.abs(theirs["beta"]), allow[0][1], np.abs(mine["beta"]),
@@ -1133,11 +1127,10 @@ def _se_held_answer(theirs: Any, mine: Any, ids: _Rows, releases: dict[str, Path
     return {**mine, "se": theirs["se"], "beta": theirs["beta"]} if held else mine
 
 
-def _beta_allowance(release: Path, beta: np.ndarray, se: np.ndarray, flags: np.ndarray
-                    ) -> np.ndarray:
+def _beta_allowance(release: Path, beta: np.ndarray, se: np.ndarray) -> np.ndarray:
     """`beta`'s bound, ``z * se``: its SE's (`_se_half` and the SE's own `float32` spacing)
     plus its own `float32` spacing."""
-    return decoded_se_allowance(beta, decoded_se_allowance(se, _se_half(release, se, flags)))
+    return decoded_se_allowance(beta, decoded_se_allowance(se, _se_half(release, se)))
 
 
 def _bits_equal(a: Any, b: Any) -> bool:
@@ -1303,15 +1296,15 @@ def test_a_float16_plane_is_held_to_its_own_rounding(releases: dict[str, Path]) 
     residual plane decodes within its half step of a `float16` value agrees, and one a step
     further does not."""
     se = np.array([0.0312], dtype=np.float16).astype(np.float32)
-    rounding = _se_half(releases["increment"], se, np.zeros(1, bool))
+    rounding = _se_half(releases["increment"], se)
     assert 0 < rounding[0] <= float(np.log1p(2.0 ** -9))
-    half = _se_half(releases["b"], se, np.zeros(1, bool))[0]
+    half = _se_half(releases["b"], se)[0]
     assert half == float(_manifest(releases["b"])["encoding"]["se"]["residual_range"]) / 254
-    allow = (_se_allowance(releases["increment"], se, False),)
+    allow = (_se_allowance(releases["increment"], se),)
     near, far = (np.exp(np.log(se.astype(np.float64)) + k).astype(np.float32)
                  for k in (0.9 * half, 3 * half))
     for value, agrees in ((near, True), (far, False)):
-        mine = _se_allowance(releases["b"], value, True)
+        mine = _se_allowance(releases["b"], value)
         assert bool(_se_agree(se, allow[0], value, mine)[0]) is agrees
 
 
@@ -1324,10 +1317,10 @@ def test_an_imputed_se_carries_each_releases_input_bound(releases: dict[str, Pat
     exact = np.array([0.05], np.float32)
     splice, union = releases["splice"], releases["union"]
     inputs = (_input_bound(union, exact, False), _input_bound(splice, exact, True))
-    old = (_se_allowance(union, exact, False), _se_allowance(splice, exact, True))
+    old = (_se_allowance(union, exact), _se_allowance(splice, exact))
     theirs = (exact.astype(np.float64) * np.exp(0.99 * (old[0] + inputs[0]))).astype(np.float32)
     mine = (exact.astype(np.float64) * np.exp(-0.99 * (old[1] + inputs[1]))).astype(np.float32)
-    allow = (_se_allowance(union, theirs, False), _se_allowance(splice, mine, True))
+    allow = (_se_allowance(union, theirs), _se_allowance(splice, mine))
     assert not _se_agree(theirs, allow[0], mine, allow[1])[0]
     assert _se_agree(theirs, allow[0] + inputs[0], mine, allow[1] + inputs[1])[0]
 
@@ -1526,7 +1519,7 @@ def _planted_imputed_se(releases: dict[str, Path], tmp_path: Path) -> tuple[Path
     cells = _dense(splice, {})["b"]
     row = next(int(r) for r in np.flatnonzero(cells["imputed"] == 1) if int(r) in slots)
     theirs = _dense(union, {})["b"]["se"][row : row + 1]
-    old = (_se_allowance(union, theirs, False) + _se_allowance(splice, theirs, True))[0]
+    old = (_se_allowance(union, theirs) + _se_allowance(splice, theirs))[0]
     bounds = _input_bounds(splice, union)
     b_union, b_splice = float(bounds[union]["b"][row]), float(bounds[splice]["b"][row])
     assert b_union > 0 and b_splice > 0
@@ -1718,7 +1711,7 @@ def test_a_fill_left_out_above_65504_is_permitted_only_per_cell_from_the_record(
     probe = np.array([SE_STORED_MAX], np.float32)
     row0 = int(np.flatnonzero(_dense(splice, {})["b"]["imputed"] == 1)[0])
     bounds = _row_bounds(splice, union)
-    reach = float(_se_allowance(union, probe, False)[0] + bounds[union]["b"][row0]
+    reach = float(_se_allowance(union, probe)[0] + bounds[union]["b"][row0]
                   + bounds[splice]["b"][row0])
     value = 60000.0 if case.startswith("far") else SE_STORED_MAX * float(np.exp(-reach / 2))
     mine, theirs, row = _out_of_range_pair(releases, tmp_path, value=value,

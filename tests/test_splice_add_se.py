@@ -79,11 +79,11 @@ def _answer(release: Path, analysis_id: str) -> dict[str, tuple[float, float]]:
 
 def _owners_fit(increment: Path, spliced: Path, analysis_id: str) -> np.ndarray:
     """`log(se) = a + b log(2f(1 - f))` by least squares over the Analysis's own observed
-    cells, as a build fits it: the observed Increment's exact SE, the spliced release's
-    decoded EAF (module docstring)."""
+    cells, as a build fits it: the observed Increment's exact SE (its `se_exact`), the
+    spliced release's decoded EAF (module docstring)."""
     observed = increment.parent / "observed" / "observed.opengwasdb"
-    exact, decoded = _answer(observed, analysis_id), _answer(spliced, analysis_id)
-    se = np.array([exact[alid][0] for alid in exact])
+    exact, decoded = _exact_se(observed, analysis_id), _answer(spliced, analysis_id)
+    se = np.array([exact[alid] for alid in exact])
     eaf = np.array([decoded[alid][1] for alid in exact])
     use = np.isfinite(se) & (se > 0) & (eaf > 0) & (eaf < 1)
     assert use.sum() > 100
@@ -129,14 +129,13 @@ def test_an_added_analysis_is_fitted_on_its_own_cells(
 def test_an_added_se_decodes_within_half_the_releases_step(
     spliced: dict[str, Any], increment: Path, seed: Path, analysis_id: str
 ) -> None:
+    """Of the Increment's exact SE (its `se_exact`), never its `float16` plane's (#355)."""
     half = _manifest(seed)["encoding"]["se"]["residual_range"] / 127 / 2
-    want, got = _answer(increment, analysis_id), _answer(spliced["path"], analysis_id)
-    assert set(got) == set(want)
-    for alid, (se, _) in want.items():
-        if np.isnan(se):
-            assert np.isnan(got[alid][0]), alid
-        else:
-            assert abs(np.log(got[alid][0]) - np.log(se)) <= half + 1e-6, alid
+    want, got = _exact_se(increment, analysis_id), _answer(spliced["path"], analysis_id)
+    held = {alid for alid, (se, _) in got.items() if np.isfinite(se)}
+    assert held == set(want)
+    for alid, se in want.items():
+        assert abs(np.log(got[alid][0]) - np.log(se)) <= half + 1e-6, alid
 
 
 def test_kept_se_codes_and_coefficients_are_sources_byte_for_byte(
@@ -318,12 +317,12 @@ def test_an_added_analysis_is_fitted_on_its_observed_cells_only(
     the least-squares fit on the Increment's observed cells, never pulled by its imputed
     ones, which the fixture makes sure exist and would move it."""
     exact = _answer(imputing["observed"], "f")
-    completed, decoded = _answer(imputing["increment"], "f"), _answer(imputing["path"], "f")
+    completed, decoded = _exact_se(imputing["increment"], "f"), _answer(imputing["path"], "f")
     imputed = set(completed) - set(exact)
-    assert len([a for a in imputed if np.isfinite(completed[a][0])]) >= 3
+    assert len(imputed) >= 3
 
     def fit(alids: set[str]) -> np.ndarray:
-        se = np.array([completed[a][0] for a in sorted(alids)])
+        se = np.array([completed[a] for a in sorted(alids)])
         eaf = np.array([decoded[a][1] for a in sorted(alids)])
         use = np.isfinite(se) & (se > 0) & (eaf > 0) & (eaf < 1)
         slope, intercept = np.polyfit(np.log(2 * eaf[use] * (1 - eaf[use])), np.log(se[use]), 1)
@@ -474,3 +473,95 @@ def test_an_increment_carrying_exact_se_validates(increment: Path) -> None:
     assert "se_exact" in release_arrays(increment)["ragged"]
     verdict = validation_verdict(increment, ld_stores=EUR, n_workers=1, stream=sys.stderr)
     assert verdict["ok"], verdict["errors"]
+
+
+def _outlying_se(analysis_id: str, eaf: float, row: Any) -> float:
+    """`varied_se`, five times over on about one row in seventy: residuals beyond the
+    release's range, which the splice holds as exact exceptions, within the 2% gate."""
+    se = varied_se(analysis_id, eaf, row)
+    return round(se * 5, 6) if (row.pos // 3) % 70 == 0 else se
+
+
+#: The fewest exceptions the #355 rule judges, lowered so the Trial's tables are judged.
+JUDGED = 5
+
+
+@pytest.fixture(scope="module")
+def outlying(seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """The seed with `a` replaced and `f`, `g` added from an Increment of `_outlying_se`'s
+    SEs, spliced (and so validated) with the #355 rule judging any table of `JUDGED`
+    exceptions or more."""
+    from opengwasdb.validation.rules import side_tables
+
+    root = tmp_path_factory.mktemp("residual-outlying")
+    increment = build_increment(root / "i", seed, se=_outlying_se)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(side_tables, "FLOAT16_EXACT_MINIMUM", JUDGED)
+        run = _splice(seed, increment, root / "out.opengwasdb", ["a"])
+    return {"increment": increment, "path": run.destination, "report": run.report}
+
+
+def _added_exceptions(spliced: Path, increment: Path) -> list[tuple[np.float32, np.float32]]:
+    """Every SE exception the splice stored for an added cell, beside the Increment's
+    exact SE there (`se_exact`): Dense by grid key, Overflow by ordinal."""
+    n_kept, out = len(KEPT), []
+    dense = release_arrays(spliced / "dense")
+    n = int(dense["z"].shape[1])
+    exact = np.asarray(release_arrays(increment / "dense")["se_exact"][:])
+    for key, value in zip(np.asarray(dense["se_exception_index"][:]),
+                          np.asarray(dense["se_exception_value"][:]), strict=True):
+        row, col = divmod(int(key), n)
+        if col >= n_kept:
+            out.append((np.float32(value), np.float32(exact[row, col - n_kept])))
+    ragged = release_arrays(spliced)["ragged"]
+    first = int(np.asarray(ragged["offsets"][:])[n_kept])
+    held = np.asarray(release_arrays(increment)["ragged"]["se_exact"][:])
+    for key, value in zip(np.asarray(ragged["se_exception_index"][:]),
+                          np.asarray(ragged["se_exception_value"][:]), strict=True):
+        if int(key) >= first:
+            out.append((np.float32(value), np.float32(held[int(key) - first])))
+    return out
+
+
+def test_an_added_exception_is_the_increments_exact_se_bit_for_bit(
+    outlying: dict[str, Path]
+) -> None:
+    """Every exception the splice stored for an added cell holds the Increment's exact SE,
+    bit for bit, never its `float16` rounding (#355); the fixture reaches enough of them
+    for the rule to judge, and none is `float16`-exact."""
+    pairs = _added_exceptions(outlying["path"], outlying["increment"])
+    assert len(pairs) >= 2 * JUDGED
+    assert all(stored.tobytes() == exact.tobytes() for stored, exact in pairs)
+    assert not any(np.float16(stored).astype(np.float32) == stored for stored, _ in pairs)
+
+
+def test_a_residual_splice_whose_added_exceptions_are_exact_validates(
+    outlying: dict[str, Path]
+) -> None:
+    """The splice validated in full with the #355 rule judging its tables (the fixture
+    lowers its minimum to `JUDGED`): no table of exceptions reads as rounded to float16."""
+    from opengwasdb.store.open import open_store
+    from opengwasdb.validation.rules.side_tables import rounded_se_exceptions
+
+    assert outlying["report"]["validate"]["ok"] is True
+    encoding = open_store(outlying["path"]).manifest.encoding
+    for group in (release_arrays(outlying["path"] / "dense"),
+                  release_arrays(outlying["path"])["ragged"]):
+        found = rounded_se_exceptions(group, encoding)
+        assert found is not None and found.n_total >= JUDGED and found.n_exact == 0
+
+
+def test_an_increment_without_exact_se_is_refused_for_a_residual_release(
+    seed: Path, increment: Path, tmp_path: Path
+) -> None:
+    """An Increment that carries only its `float16` plane, as one built before #355's fix
+    reached the add path, would store every added exception rounded: refused by name,
+    before anything is written."""
+    import shutil
+
+    from opengwasdb.layouts.hybrid.splice import plan_splice
+
+    copy = Path(shutil.copytree(increment, tmp_path / increment.name))
+    shutil.rmtree(copy / "data.zarr" / "ragged" / "se_exact")
+    with pytest.raises(SpliceError, match="se_exact: SOURCE's se is int8_residual"):
+        plan_splice(seed, add=copy, drop=["a"])
