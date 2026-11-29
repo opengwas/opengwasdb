@@ -955,3 +955,24 @@ def test_a_completion_setting_missing_on_both_sides_is_refused(
     increment = _edited_one(splice_increment, tmp_path / "i", "dense/manifest.json", unset)
     with pytest.raises(SpliceError, match=r"completion\.pca_thresh: recorded by neither"):
         plan_splice(source, add=increment, drop=["a"])
+
+
+def test_the_proof_refuses_a_source_name_kept_where_the_increment_recorded_a_dispute(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    """§7: SOURCE names a variant the Increment's build recorded a dispute reaching, and
+    left blank: the spliced release withholds the name. One that keeps SOURCE's name is
+    refused; ignoring the withholding list would pass it (#522 fix round 2, 6)."""
+    alid = panel_rows()[25].alid
+
+    def disputed(manifest: dict[str, Any]) -> None:
+        manifest["provenance"]["build_inputs"]["rsid_disputes"] = {"n_keys": 1, "alids": [alid]}
+
+    source = _renamed(splice_seed, tmp_path / "s", {alid: "rs555"})
+    increment = _edited_one(splice_increment, tmp_path / "i", "manifest.json", disputed)
+    plan = plan_splice(source, add=increment, drop=["a"])
+    assert {c["alid"] for c in plan.name_changes} == {alid}
+    kept = _renamed(replaced["path"], tmp_path / "kept", {alid: "rs555"})
+    found = list(splice_proof._prove_names(plan, kept))
+    assert len(found) == 1 and found[0].startswith(f"names: {alid}"), found
+    assert list(splice_proof._prove_names(plan, replaced["path"])) == []
