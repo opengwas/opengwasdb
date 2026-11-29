@@ -650,3 +650,49 @@ def test_the_index_lists_its_contigs_and_a_missing_index_is_refused(
     bare.write_bytes(vcf.read_bytes())
     with pytest.raises(dbsnp.DbsnpError, match="no readable tabix index"):
         dbsnp.index_contigs(bare)
+
+
+# --- round 2: ogquery owns SNV settlement and CPRA spelling ------------------------------
+
+
+def test_snvs_are_settled_by_to_cpra_snvs_in_bounded_calls(
+    genome: ByteGenome, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The derivation reads no REF itself: every SNV is settled by ogquery's
+    `to_cpra_snvs`, called on chunks so no call holds a contig's CPRA strings at once,
+    and the verdicts do not depend on the chunk size."""
+    calls: list[int] = []
+    real = dbsnp.to_cpra_snvs
+
+    def spy(chrom, positions, a1, a2, declared_ref, *, genome):
+        calls.append(len(positions))
+        return real(chrom, positions, a1, a2, declared_ref, genome=genome)
+
+    monkeypatch.setattr(dbsnp, "to_cpra_snvs", spy)
+    lines = [_line(r) for r in RECORDS_1]
+    whole = dbsnp.derive_contig("1", lines, genome)
+    snvs = [(r[2], a) for r in RECORDS_1 for a in r[3].split(",") if len(r[2]) == len(a) == 1]
+    assert sum(calls) == sum(1 for _ref, alt in snvs if alt != ".") == 9
+    monkeypatch.setattr(dbsnp, "_SNV_CHUNK", 2)
+    calls.clear()
+    chunked = dbsnp.derive_contig("1", lines, genome)
+    assert max(calls) <= 2 and len(calls) > 1
+    assert chunked.tally.counts == whole.tally.counts
+    assert chunked.snv_key.tolist() == whole.snv_key.tolist()
+    assert chunked.not_formed == whole.not_formed
+
+
+def test_a_dispute_is_spelt_by_format_cpra(
+    genome: ByteGenome, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spelt: list[tuple[str, int, str, str]] = []
+    real = dbsnp.format_cpra
+
+    def spy(chrom: str, pos: int, ref: str, alt: str) -> str:
+        spelt.append((chrom, pos, ref, alt))
+        return real(chrom, pos, ref, alt)
+
+    monkeypatch.setattr(dbsnp, "format_cpra", spy)
+    table = dbsnp.derive_contig("1", [_line(r) for r in RECORDS_1], genome)
+    assert {line.split("\t")[0] for line in table.disputes} == set(DISPUTED)
+    assert {("1", 15, "G", "T"), ("1", 13, "AC", "A")} <= set(spelt)

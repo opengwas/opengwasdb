@@ -65,7 +65,15 @@ from typing import Any, Final
 
 import numpy as np
 import numpy.typing as npt
-from ogquery.cpra import CpraResult, CpraStatus, to_cpra, trim_alleles
+from ogquery.cpra import (
+    DECLARED_REF_CODES,
+    CpraResult,
+    CpraStatus,
+    format_cpra,
+    to_cpra,
+    to_cpra_snvs,
+    trim_alleles,
+)
 from ogquery.genome import ByteGenome
 from ogquery.identity import VALID_BASES, chromosome_rank
 
@@ -108,8 +116,11 @@ FORMAT_VERSION: Final = 1
 
 BASE_CODE: Final[dict[str, int]] = {"A": 0, "C": 1, "G": 2, "T": 3}
 _ASCII_BASES: Final = np.frombuffer(b"ACGT", dtype=np.uint8)
-_CODE_OF_ASCII: Final = np.full(256, 255, dtype=np.uint8)
-_CODE_OF_ASCII[_ASCII_BASES] = np.arange(4, dtype=np.uint8)
+
+#: How many SNVs one `to_cpra_snvs` call settles: it spells a CPRA string for each one it
+#: forms, and a contig holds up to ~120 M, which strings for all at once would hold in
+#: ~10 GB a worker.
+_SNV_CHUNK: Final = 1 << 22
 
 #: The columns `bcftools query` prints for each dbSNP record.
 QUERY_FORMAT: Final = "%POS\\t%ID\\t%REF\\t%ALT\\t%INFO/dbSNPBuildID\\n"
@@ -237,10 +248,16 @@ def _cpra_position(cpra: str, pos: str) -> int:
 
 
 def cpra_of_snv_key(key: int) -> str:
-    """The CPRA an SNV key encodes."""
-    # TODO(#524): ogquery format_cpra after the core merge
+    """The CPRA an SNV key encodes, spelt by ogquery's `format_cpra`."""
     code, pos = key >> 36, (key >> 4) & 0xFFFFFFFF
-    return f"{LABEL_OF_CODE[code]}:{pos}:{'ACGT'[(key >> 2) & 3]}:{'ACGT'[key & 3]}"
+    return format_cpra(LABEL_OF_CODE[code], pos, "ACGT"[(key >> 2) & 3], "ACGT"[key & 3])
+
+
+def dbsnp_spelling(label: str, pos: int, ref: str, alt: str) -> str:
+    """How dbSNP's VCF spells a row, ``label:POS:REF:ALT`` as the record gives it, for the
+    lists of rows not formed or respelt. It is not a CPRA, and nothing joins on it: the
+    row's CPRA, where it has one, is ogquery's (`format_cpra`)."""
+    return f"{label}:{pos}:{ref}:{alt}"
 
 
 def parse_rsid(identifier: str) -> int:
@@ -381,7 +398,7 @@ class _ContigReader:
             self.others.append((pos, ref, alt, rsid, multi))
 
     def _not_formed(self, status: str, pos: int, ref: str, alt: str, rsid: int) -> None:
-        spelling = f"{self.label}:{pos}:{ref}:{alt}"
+        spelling = dbsnp_spelling(self.label, pos, ref, alt)
         self.tally.add(f"not_formed.{status}", [spelling, f"rs{rsid}"])
         self.not_formed.append(f"{status}\t{spelling}\trs{rsid}")
 
@@ -406,22 +423,29 @@ class _ContigReader:
         )
 
     def _settle_snvs(self) -> None:
-        """Each SNV's `to_cpra` verdict with REF declared, from one gather of the genome:
-        ok where the genome's base is REF, `off_sequence` where it is not A/C/G/T or the
-        position is past the contig, `ref_mismatch` otherwise."""
+        """Each SNV's verdict with dbSNP's REF declared, from ogquery's `to_cpra_snvs`,
+        which gives row for row `to_cpra`'s answer; `_SNV_CHUNK` rows a call."""
         pos = np.frombuffer(self.snv["pos"], dtype=np.int64)
         ref = np.frombuffer(self.snv["ref"], dtype=np.uint8)
-        # TODO(#524): ogquery to_cpra_snvs after the core merge
-        carried = np.full(pos.shape, 255, dtype=np.uint8)  # 255: no base read
-        inside = (pos >= 1) & (pos <= self.genome.length(self.label))
-        carried[inside] = _CODE_OF_ASCII[self.genome.bases(self.label, pos[inside])]
-        ok = carried == ref
+        alt_codes = np.frombuffer(self.snv["alt"], dtype=np.uint8)
+        status = np.empty(len(pos), dtype=object)
+        for start in range(0, len(pos), _SNV_CHUNK):
+            end = start + _SNV_CHUNK
+            answer = to_cpra_snvs(
+                self.label,
+                pos[start:end],
+                _ASCII_BASES[ref[start:end]],
+                _ASCII_BASES[alt_codes[start:end]],
+                np.full(len(pos[start:end]), DECLARED_REF_CODES["a1"], dtype=np.uint8),
+                genome=self.genome,
+            )
+            status[start:end] = answer.status
+        ok = status == CpraStatus.OK
         self.tally.add(f"status.{CpraStatus.OK}", n=int(ok.sum()))
         for i in np.flatnonzero(~ok).tolist():
-            status = CpraStatus.OFF_SEQUENCE if carried[i] == 255 else CpraStatus.REF_MISMATCH
             alt = self.snv["alt"][i]
             self._not_formed(
-                str(status), int(pos[i]), "ACGT"[ref[i]], "ACGT"[alt], self.snv["rsid"][i]
+                str(status[i]), int(pos[i]), "ACGT"[ref[i]], "ACGT"[alt], self.snv["rsid"][i]
             )
         self._ok_snvs = ok
 
@@ -448,7 +472,7 @@ class _ContigReader:
             kind = "shifted"
         else:
             kind = "split_trimmed" if multi else "trimmed"
-        spelling = f"{self.label}:{pos}:{ref}:{alt}"
+        spelling = dbsnp_spelling(self.label, pos, ref, alt)
         self.tally.add(f"respelt.{kind}", [spelling, result.cpra, f"rs{rsid}"])
         self.respelt.append(f"{kind}\t{spelling}\t{result.cpra}\trs{rsid}")
 
@@ -490,8 +514,8 @@ class _ContigReader:
         for (pos, pair), group in groupby(rows, key=lambda row: (row[0], row[1])):
             names = sorted({row[2] for row in group})
             if len(names) > 1:
-                # TODO(#524): ogquery format_cpra after the core merge
-                self._dispute(f"{self.label}:{pos}:{pair.decode()}", names)
+                ref, alt = pair.decode("ascii").split(":")
+                self._dispute(format_cpra(self.label, pos, ref, alt), names)
                 continue
             positions.append(pos)
             alleles.append(pair)
