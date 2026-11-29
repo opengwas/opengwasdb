@@ -1,12 +1,17 @@
-"""Join immutable chromosome outputs behind StoreWriter (ADR 0101)."""
+"""Join immutable chromosome outputs behind StoreWriter (ADR 0101).
+
+A source is a closed store of one chromosome, as an import closes each, or of several, such as a
+published Store whose autosomes a Pan-UKB X import is joined onto (ADR 0109, #519 R3). Every
+source is only read: its variant rows are copied and its component files hard-linked."""
 
 from __future__ import annotations
 
 import os
 import shutil
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import numpy as np
 import zarr
@@ -18,14 +23,50 @@ from opengwasdb.ld.store import layout
 from opengwasdb.ld.store.assembly import Cutter, Tally
 from opengwasdb.variants.normalise import chromosome_rank
 
+#: What every closed chromosome of a join must share, dotted, the ones a refusal most often names
+#: first: a mismatch in any is refused naming it, the store and both values.
+_SHARED: Final = (
+    "reference_assembly",
+    "panel.n",
+    "adjustment.k",
+    "encoding.r_scale",
+    "adjustment.covariates",
+    "encoding",
+    "near_bp",
+    "far_bp",
+    "t_far",
+    "t_partner",
+)
 
-def _compatible(first: dict[str, Any], record: dict[str, Any]) -> None:
-    for key in ("encoding", "near_bp", "far_bp", "t_far", "t_partner", "reference_assembly"):
-        if record[key] != first[key]:
-            raise ValueError(f"chromosome stores disagree on {key}")
-    for key, field in (("panel", "n"), ("adjustment", "k")):
-        if record[key][field] != first[key][field]:
-            raise ValueError(f"chromosome stores disagree on {key}.{field}")
+
+def _at(record: dict[str, Any], key: str) -> Any:
+    node: Any = record
+    for part in key.split("."):
+        node = node.get(part) if isinstance(node, dict) else None
+    return node
+
+
+def _compatible(first: _Closed, other: _Closed) -> None:
+    for key in _SHARED:
+        theirs, mine = _at(first.record, key), _at(other.record, key)
+        if mine != theirs:
+            raise ValueError(
+                f"{other.path}: closed chromosome {other.name} disagrees on {key}: {mine!r}, and "
+                f"{theirs!r} in {first.path} (chromosome {first.name})"
+            )
+
+
+@dataclass(frozen=True)
+class _Closed:
+    """One closed chromosome of a join: its name, the store that holds it (alone or with others),
+    that store's opened root and record, and its rows there."""
+
+    name: str
+    path: Path
+    root: zarr.Group
+    record: dict[str, Any]
+    start: int
+    stop: int
 
 
 def joined(
@@ -39,16 +80,14 @@ def joined(
     if not paths:
         raise ValueError("no closed chromosomes to join")
     records = _records(paths)
-    first = records[0][3]
+    first = records[0].record
     _source_matches(sourced, records)
     # Import here avoids a writer/joining import cycle; all public entry is StoreWriter.join.
     from opengwasdb.ld.store.writer import write_variant_table
 
-    with StoreReader.open(records[0][1]) as reader:
-        variants = reader.variants(np.arange(reader.provenance["n_variants"], dtype=np.int64))
-    ranges_out = chromosome_ranges_from_counts(
-        (name, record["n_variants"]) for name, _, _, record in records
-    )
+    with StoreReader.open(records[0].path) as reader:
+        variants = reader.variants(np.arange(records[0].start, records[0].stop, dtype=np.int64))
+    ranges_out = chromosome_ranges_from_counts((c.name, c.stop - c.start) for c in records)
     out = write_variant_table(location, variants, chromosome_ranges(variants.chrom))
     table = out["variants"]
     assert isinstance(table, zarr.Group)
@@ -73,57 +112,92 @@ def _link_chromosomes(
     location: Path,
     table: zarr.Group,
     ranges_out: dict[str, tuple[int, int]],
-    records: list[tuple[str, Path, zarr.Group, dict[str, Any]]],
+    records: list[_Closed],
 ) -> Tally:
+    """Each closed chromosome's variant rows appended, and its component files hard-linked: a
+    source store is only read. Each source store's counts are added once, however many
+    chromosomes it gives."""
     tally = Tally()
-    for name, path, root, record in records:
-        start, stop = ranges_out[name]
+    counted: set[Path] = set()
+    for closed in records:
+        start, stop = ranges_out[closed.name]
         if start:
-            source = root["variants"]
+            source = closed.root["variants"]
             assert isinstance(source, zarr.Group)
-            _append(table, source, start, stop - start)
+            _append(table, source, start, stop - start, closed.start)
         for component in ("near", "far", layout.PARTNERS):
             out.require_group(component)
             shutil.copytree(
-                path / component / name, location / component / name, copy_function=os.link
+                closed.path / component / closed.name,
+                location / component / closed.name,
+                copy_function=os.link,
             )
-        for key in ("near_pairs", "far_candidates", "far_pairs", "partner_entries"):
-            setattr(tally, key, getattr(tally, key) + record["counts"][key])
+        if closed.path not in counted:
+            counted.add(closed.path)
+            for key in ("near_pairs", "far_candidates", "far_pairs", "partner_entries"):
+                setattr(tally, key, getattr(tally, key) + closed.record["counts"][key])
     return tally
 
 
-def _source_matches(
-    sourced: Sourced, records: list[tuple[str, Path, zarr.Group, dict[str, Any]]]
-) -> None:
-    for _, path, _, record in records:
-        for key in ("panel", "adjustment", "variant_filters", "reference_assembly"):
+def _source_matches(sourced: Sourced, records: list[_Closed]) -> None:
+    for closed in records:
+        record, path = closed.record, closed.path
+        for key in ("panel", "adjustment", "reference_assembly"):
             if record[key] != dict(sourced)[key]:
                 raise ValueError(f"{path}: closed chromosome disagrees with source {key}")
+        if not _filters_match(record["variant_filters"], dict(sourced["variant_filters"])):
+            raise ValueError(f"{path}: closed chromosome disagrees with source variant_filters")
         if record["source"]["kind"] != sourced["source"]["kind"]:
             raise ValueError(f"{path}: closed chromosome disagrees with source kind")
 
 
-def _records(paths: Sequence[Path]) -> list[tuple[str, Path, zarr.Group, dict[str, Any]]]:
-    records = []
-    seen = set()
+def _filters_match(closed: dict[str, Any], joined: dict[str, Any]) -> bool:
+    """A closed store's filters are the joined store's but for what it holds: a store of the
+    autosomes alone says `autosomes_only` and has no `ploidy`, while the join of it with X does
+    not and has one (ADR 0109, #519 R3). Its own `ploidy`, if any, is the joined one's for the
+    non-autosomes it holds. `provenance.ploidy` then holds the joined record to the store."""
+
+    def settings(filters: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in filters.items() if k not in ("autosomes_only", "ploidy")}
+
+    if settings(closed) != settings(joined):
+        return False
+    own, theirs = closed.get("ploidy"), joined.get("ploidy")
+    if own is None:
+        return closed.get("autosomes_only") is True
+    if not isinstance(theirs, dict) or not set(own["chromosomes"]) <= set(theirs["chromosomes"]):
+        return False
+
+    def but_chromosomes(ploidy: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in ploidy.items() if k != "chromosomes"}
+
+    return closed.get("autosomes_only") is False and but_chromosomes(own) == but_chromosomes(theirs)
+
+
+def _records(paths: Sequence[Path]) -> list[_Closed]:
+    """Every closed chromosome of `paths`, in chromosome order: a path is a store holding one or
+    more, each held by one store only."""
+    records: list[_Closed] = []
+    seen: dict[str, Path] = {}
     for path in paths:
         root = zarr.open_group(str(path), mode="r")
         record = cast(dict[str, Any], root.attrs["ld_store"])
         table = root["variants"]
         assert isinstance(table, zarr.Group)
-        ranges = layout.chromosomes_listed(table.attrs["chromosomes"])
-        if len(ranges) != 1 or ranges[0][0] in seen:
-            raise ValueError(f"{path}: expected one distinct closed chromosome")
-        seen.add(ranges[0][0])
-        records.append((ranges[0][0], path, root, record))
-    records.sort(key=lambda entry: chromosome_rank(entry[0]))
-    for _, _, _, record in records:
-        _compatible(records[0][3], record)
+        for name, start, stop in layout.chromosomes_listed(table.attrs["chromosomes"]):
+            if name in seen:
+                raise ValueError(f"{path}: chromosome {name} is also closed in {seen[name]}")
+            seen[name] = path
+            records.append(_Closed(name, path, root, record, start, stop))
+    records.sort(key=lambda closed: chromosome_rank(closed.name))
+    for closed in records:
+        _compatible(records[0], closed)
     return records
 
 
-def _append(target: zarr.Group, source: zarr.Group, first: int, count: int) -> None:
-    """Copy strings a bounded slice at a time, not a genome-wide fixed-width array."""
+def _append(target: zarr.Group, source: zarr.Group, first: int, count: int, at: int) -> None:
+    """Copy `count` rows of `source` from row `at` to `target` from row `first`, strings a bounded
+    slice at a time, not a genome-wide fixed-width array."""
     for name in target.array_keys():
         array = target[name]
         original = source[name]
@@ -132,4 +206,4 @@ def _append(target: zarr.Group, source: zarr.Group, first: int, count: int) -> N
         array.resize((first + count,))
         for start in range(0, count, layout.SIDE[1]):
             stop = min(count, start + layout.SIDE[1])
-            array[first + start : first + stop] = original[start:stop]
+            array[first + start : first + stop] = original[at + start : at + stop]

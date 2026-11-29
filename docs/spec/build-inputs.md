@@ -614,6 +614,24 @@ reads it.
   store is validated and atomically renamed to OUT, which must not exist.
   WORK and OUT must be on the same filesystem. Keep WORK until publication
   succeeds; afterwards its staging stores may be removed without harming OUT.
+- `--join-onto STORE` joins the import onto a published or joined LD Store, read only, into
+  a new Store at OUT holding that Store's chromosomes and the imported ones (owner, 29 November
+  2026: Pan-UKB EUR's X onto the published autosomes; ADR 0109, decision 11). Before anything
+  is planned, STORE is refused unless its `reference_assembly`, `panel.n`, `adjustment.k`,
+  `encoding.r_scale`, `adjustment.covariates`, `panel`, `near_bp`, `t_partner` and
+  `source.kind` are the import's, each mismatch naming the field and both values; an imported
+  chromosome STORE already holds is refused. Every chromosome is imported at STORE's `far_bp`,
+  not at its own radius, and one whose radius falls short is refused (one far_bp per store).
+  STORE's path and `provenance_sha256` join WORK's identity. The join reads STORE's closed
+  chromosomes, several to one store, copying their variant rows and hard-linking their
+  component files, so STORE and OUT must be on one filesystem and STORE is never written. A
+  closed store's `variant_filters` may differ from the joined one only in `autosomes_only` and
+  in `ploidy`'s `chromosomes`, so the autosomes' `autosomes_only` true joins X's `ploidy`; the
+  joined record is over every chromosome held, and `provenance.ploidy` holds it to the store.
+  The joined provenance keeps STORE's `source.sha256` and `source.description` and adds the
+  import's: per-chromosome radii and losses merged, a pin or setting whose value differs keyed
+  `<key>:<chromosomes>` (such as `variants:X`), and `joined_onto`, STORE's `provenance_sha256`
+  and chromosomes. `variants_dropped` and the counts are STORE's plus the import's.
 
 Provenance records `source.kind = ld_matrix`. Its `source.description` is a
 JSON object naming the source URL, licence, producer commit, transformation,

@@ -192,6 +192,13 @@ _DeleteParts = Annotated[
 _DownloadWorkers = Annotated[
     int | None, typer.Option(help="parts of a chromosome downloaded at once", **_THREADS)
 ]
+_JoinOnto = Annotated[
+    Path | None,
+    typer.Option(
+        help="a published or joined Store to join this import onto, read only, into OUT: its "
+        "chromosomes and the imported ones (ADR 0109, #519 R3)",
+    ),
+]
 _PlanOnly = Annotated[
     bool,
     typer.Option(
@@ -235,6 +242,7 @@ def import_command(
     far_target_bp: _FarTarget = None,
     displaced_cap: _DisplacedCap = None,
     plan_only: _PlanOnly = False,
+    join_onto: _JoinOnto = None,
 ) -> int:
     """Import Pan-UKB published LD (ADR 0101)."""
     from opengwasdb.ld.build.importing.run import ImportInputs
@@ -253,6 +261,7 @@ def import_command(
             download_workers=download_workers,
             far_target_bp=far_target_bp,
             displaced_cap=displaced_cap,
+            join_onto=join_onto,
         ),
     )
     try:

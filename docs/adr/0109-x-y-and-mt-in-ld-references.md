@@ -293,6 +293,16 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
     shows 0/2 with and without sex as a covariate agree to |Δr| ≤ 0.011. A variant that lifts into
     a GRCh38 PAR is lost and counted (`liftover_into_par`).
 
+    **How X reaches a Store Release** (*the owner chose option B*, 29 November 2026, from the
+    costing in #519's MT report). The importer cannot append X to panukb-EUR-k15's import, whose
+    work directory is gone. So X is imported alone (`variants-X.tsv.bgz`, its 2,714 parts) and
+    joined, by `opengwasdb ld import --join-onto`, onto the published autosomes, read only and
+    by hard links, into a new Store at a new path (build-inputs §12). X is written at the
+    autosomes' far_bp, 8,032,456, not its own radius. The mechanism, its refusals and the merged
+    provenance are *taken in implementation*. The real import and join are gated on the owner's
+    approval. A Store clumped against panukb-EUR-k15 is clumped again against the new one,
+    whose `provenance_sha256` differs.
+
 12. **D2: MT is hard calls from the gnomAD v3.1.2 HGDP+1kGP callset's sparse MatrixTable.**
     *Ruled by the owner*, except the depth floor, which is *taken by the orchestrator; the owner
     may veto it*.
@@ -398,7 +408,10 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
   `ploidy` is now typed `Ploidy`. `alleles.counts` takes missing dosages.
 - **New CLI subcommands:** `opengwasdb ld convert Y|MT` and `opengwasdb ld mt-calls` (decision 13).
   This is a CLI surface change for opengwasdb-stores' documentation too.
-- The Pan-UKB importer reads X (`importing/lift.py`) and records its ploidy.
+- The Pan-UKB importer reads X (`importing/lift.py`) and records its ploidy. `ImportInputs`
+  gains `join_onto` and `opengwasdb ld import` gains `--join-onto` (decision 11), additions;
+  `StoreWriter.join` accepts a closed store of several chromosomes and names the field of any
+  mismatch.
 - `opengwasdb clump` and `validate` gain `--ld-store-y` and `--ld-store-mt`; the `clumps`
   attribute gains `ld_stores_y` and `ld_stores_mt` (store-format §18.1). 15 published Stores
   carry Clumps without them; they stay valid (decision 5), so no release is affected.
