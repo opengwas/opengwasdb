@@ -803,9 +803,8 @@ class StoreCodec(StoreDecoder):
             raise EafBaselineError(
                 f"baseline shape {b.shape} does not match eaf values shape {v.shape}"
             )
-        with np.errstate(divide="ignore", invalid="ignore"):
-            residual = logit(v) - logit(b)
-            codes = np.rint(residual / self.encoding.eaf.step)
+        # The one quotient a code rounds, which the splice proof holds a code to too.
+        codes = np.rint(residual_quotients(v, b, self.encoding.eaf.step))
         codable = ~absent & np.isfinite(codes) & (codes >= EAF_CODE_MIN) & (codes <= EAF_CODE_MAX)
         keep_if_decodes(codable, exact, self._eaf_reader(codes, b), v)
         out = np.where(codable, codes, np.float64(EAF_EXCEPTION))
@@ -894,8 +893,9 @@ def residual_quotients(values: np.ndarray, baseline: np.ndarray, step: float) ->
 
 def coded_eaf_logits(codes: np.ndarray, baseline: np.ndarray, step: float) -> np.ndarray:
     """Each residual-coded cell's logit, `logit(baseline) + code * step`, in float64
-    from the stored code and the variant's `float32` baseline; NaN where the cell holds
-    no residual code (absent, or an exception)."""
+    from the stored code and the variant's `float32` baseline: the decoder's operation
+    before it rounds to `float32`, and nothing more (no exception, no reference EAF);
+    NaN where the cell holds no residual code."""
     c = np.asarray(codes).astype(np.int64)
     b = np.asarray(baseline, dtype=np.float32).astype(np.float64)
     coded = (c >= EAF_CODE_MIN) & (c <= EAF_CODE_MAX)
