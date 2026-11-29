@@ -897,6 +897,10 @@ class RaggedCSRWriter:
         `_encode_residual_regions`) and is marked completed; it reads the
         returned exception counts, and a build ignores them.
         """
+        if exact_se and encoding.se.is_residual:
+            raise ValueError(
+                "exact_se keeps an Increment's exact SEs beside a float16 se plane; this plan "
+                "is int8_residual, whose exceptions are exact already")
         out = Path(store_path) / RAGGED_ZARR_PATH
         root = store_arrays.open_group_for_write(out, "a")
         offsets_arr = np.asarray(self._offsets, dtype=np.int64)

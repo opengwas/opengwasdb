@@ -651,3 +651,32 @@ def test_dense_completion_refuses_exact_se_missing_where_se_is_held(
         complete_hybrid_store(source, tmp_path / "completed.opengwasdb",
                               PanelSource(source_panel(seed), ancestry="EUR"),
                               CompletionOptions(min_cor=0.0, release_id="increment"))
+
+
+def _plan(se: Any, eaf: Any) -> Any:
+    from opengwasdb.store_reader.encoding.plan import StoreEncoding, ZEncoding
+
+    return StoreEncoding(z=ZEncoding("int16_fixed", 1024), se=se, eaf=eaf)
+
+
+def test_exact_se_under_a_residual_plan_raises(tmp_path: Path) -> None:
+    """`exact_se` keeps an Increment's SEs beside a `float16` plane: asked of a residual
+    one, whose exceptions are already exact, it would do nothing, so it raises."""
+    from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
+    from opengwasdb.store_reader.encoding.plan import EafEncoding, SeEncoding
+
+    residual = _plan(SeEncoding("int8_residual", 1.0), EafEncoding("int8_residual", 1.0))
+    with pytest.raises(ValueError, match="exact_se"):
+        RaggedCSRWriter(10).flush_se(tmp_path, residual, exact_se=True)
+
+
+def test_keep_exact_where_the_plane_may_be_residual_raises() -> None:
+    """`keep_exact` keeps the scratch plane when it is narrowed to `float16`; asked of a
+    plane that may be residual-coded (`residual` and an EAF), it would do nothing there,
+    so it raises."""
+    from opengwasdb.encoding.se import optimise_dense_se_joint
+    from opengwasdb.store_reader.encoding.plan import EafEncoding, SeEncoding
+
+    plan = _plan(SeEncoding("float16"), EafEncoding("int8_residual", 1.0))
+    with pytest.raises(ValueError, match="keep_exact"):
+        optimise_dense_se_joint(None, plan, residual=True, keep_exact=True)

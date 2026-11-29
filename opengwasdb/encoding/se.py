@@ -1649,6 +1649,9 @@ def optimise_dense_se_joint(
     pool; the chosen encoding and every written array are the serial path's
     (issue #221).
     """
+    if keep_exact and residual and not encoding.eaf.is_absent:
+        raise ValueError("keep_exact keeps an Increment's exact SEs where its plane is narrowed "
+                         "to float16; a plane that may be residual-coded keeps none")
     timer = timer or PhaseTimer()
     if encoding.eaf.is_absent or not residual:
         return _fall_back_to_float16(group, encoding, timer, keep_exact=keep_exact)
