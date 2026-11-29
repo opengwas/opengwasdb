@@ -464,14 +464,18 @@ The cost is that a later splice's D1 has no baseline at such a row, as SOURCE ha
   2026)*. The plane is the release's and its `residual_range` is frozen, never chosen again;
   only the new Analysis's own model is new. Its `se_coefficients` row is fitted by the
   build's owner (`encoding.se.fit_each_analysis`: the build's per-Analysis sums and
-  `solve_log_se`) from its own Dense and Overflow cells: the Increment's exact SE against the
-  EAF the spliced release decodes at each cell. The fit is at the splice, not in the
+  `solve_log_se`) from its own **observed** Dense and Overflow cells, as a build fits it: a
+  build has no imputed cell, and completion never refits (ADR 0037 §3, ADR 0078), so an
+  imputed SE, which lies on slope −½ by construction (`median(se·√het)/√het`), is never in a
+  build's fit and is not in this one *(#522 fix round 4)*. It is the Increment's exact SE
+  against the EAF the spliced release decodes at each cell. The fit is at the splice, not in the
   Increment build, because that EAF first exists there: it is the code splice makes under
   SOURCE's baseline and step, and an Increment build has only the exact value, which no
   reader of the spliced release decodes. The Analysis must pass a build's per-Analysis
   tests under the frozen range (ogquery's constants): its exact exceptions within
   `SE_EXCEPTION_BUDGET` (2%) of its SEs, and its worst relative SE error, each decoded SE
-  against the Increment's exact one, within `SE_RELATIVE_ERROR_BUDGET` (1%). Under any range
+  against the Increment's exact one, within `SE_RELATIVE_ERROR_BUDGET` (1%), both measured
+  on every cell the plane codes, imputed ones included. Under any range
   a build chooses the second holds by construction (at most `expm1(r/254)`, 0.79% at 2.0);
   it is measured and recorded all the same. The plane-wide byte comparison against
   `float16` does not apply: the plane exists. A failure is refused before anything is

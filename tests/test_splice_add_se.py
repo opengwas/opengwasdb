@@ -9,7 +9,7 @@ splice, run once for the module, replaces `a` and adds `f` and `g`.
 Expected values come from the seed, the Increment or the spliced release through the query
 surface and the stored arrays, or are literals: an added Analysis's expected coefficients are
 an ordinary least-squares fit, `numpy.polyfit`, of `log(se)` on `log(2f(1 - f))` over its own
-cells, the Increment's exact SEs against the frequencies the spliced release decodes.
+observed cells, the Increment's exact SEs against the frequencies the spliced release decodes.
 """
 
 from __future__ import annotations
@@ -76,9 +76,11 @@ def _answer(release: Path, analysis_id: str) -> dict[str, tuple[float, float]]:
 
 
 def _owners_fit(increment: Path, spliced: Path, analysis_id: str) -> np.ndarray:
-    """`log(se) = a + b log(2f(1 - f))` by least squares over the Analysis's own cells: the
-    Increment's exact SE, the spliced release's decoded EAF (module docstring)."""
-    exact, decoded = _answer(increment, analysis_id), _answer(spliced, analysis_id)
+    """`log(se) = a + b log(2f(1 - f))` by least squares over the Analysis's own observed
+    cells, as a build fits it: the observed Increment's exact SE, the spliced release's
+    decoded EAF (module docstring)."""
+    observed = increment.parent / "observed" / "observed.opengwasdb"
+    exact, decoded = _answer(observed, analysis_id), _answer(spliced, analysis_id)
     se = np.array([exact[alid][0] for alid in exact])
     eaf = np.array([decoded[alid][1] for alid in exact])
     use = np.isfinite(se) & (se > 0) & (eaf > 0) & (eaf < 1)
@@ -281,3 +283,51 @@ def test_the_answer_proof_holds_an_added_se_to_the_half_step(
     _, differences = splice_proof._added_answer_proof(plan, spliced["path"], identity)
     assert differences and {d.rsplit("/", 1)[-1] for d in differences} <= {"se", "beta"}
     assert any(d.endswith("/se") for d in differences), differences
+
+
+def _shallow_se(analysis_id: str, eaf: float, row: Any) -> float:
+    """An SE flatter in its EAF than `varied_se` (slope -0.2 in `log(2f(1 - f))`), where an
+    imputed SE, `median(se·√het)/√het`, lies on slope -1/2: imputed cells pull any fit that
+    takes them in."""
+    wobble = 1.0 + 0.15 * (((row.pos // 11) % 13) / 6.0 - 1.0)
+    return round(0.03 * (2.0 * eaf * (1.0 - eaf)) ** -0.2 * wobble, 6)
+
+
+@pytest.fixture(scope="module")
+def imputing(seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """An Increment of `f` alone, its SEs `_shallow_se`'s, leaving out every other row of
+    the LD panel's block, which completion imputes; spliced into the seed."""
+    from clump_stores import _block_ld
+
+    left_out = set(_block_ld()[0][1::4])
+    rows = [r for r in increment_rows()["f"] if r.alid not in left_out]
+    root = tmp_path_factory.mktemp("residual-imputing")
+    increment = build_increment(root / "i", seed, {"f": rows}, se=_shallow_se)
+    run = _splice(seed, increment, root / "out.opengwasdb", [])
+    return {"increment": increment, "observed": root / "i" / "observed" / "observed.opengwasdb",
+            "path": run.destination}
+
+
+def test_an_added_analysis_is_fitted_on_its_observed_cells_only(
+    imputing: dict[str, Path]
+) -> None:
+    """A build fits the cells it observed, and completion never refits: the added row is
+    the least-squares fit on the Increment's observed cells, never pulled by its imputed
+    ones, which the fixture makes sure exist and would move it."""
+    exact = _answer(imputing["observed"], "f")
+    completed, decoded = _answer(imputing["increment"], "f"), _answer(imputing["path"], "f")
+    imputed = set(completed) - set(exact)
+    assert len([a for a in imputed if np.isfinite(completed[a][0])]) >= 3
+
+    def fit(alids: set[str]) -> np.ndarray:
+        se = np.array([completed[a][0] for a in sorted(alids)])
+        eaf = np.array([decoded[a][1] for a in sorted(alids)])
+        use = np.isfinite(se) & (se > 0) & (eaf > 0) & (eaf < 1)
+        slope, intercept = np.polyfit(np.log(2 * eaf[use] * (1 - eaf[use])), np.log(se[use]), 1)
+        return np.array([intercept, slope])
+
+    observed, everything = fit(set(exact)), fit(set(completed))
+    # The imputed cells would move it ten times past the tolerance below.
+    assert np.abs(observed - everything).max() > 1e-4
+    row = release_arrays(imputing["path"] / "dense")["se_coefficients"][-1]
+    np.testing.assert_allclose(row, observed, rtol=1e-5, atol=1e-6)

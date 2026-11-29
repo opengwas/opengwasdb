@@ -295,7 +295,7 @@ def _add_fit_sums(
     finite = np.isfinite(values)
     count = np.zeros(n_analyses, dtype=np.int64)
     sx, sy, sxx, sxy = (np.zeros(n_analyses) for _ in range(4))
-    without_eaf = np.bincount(analyses[finite & ~np.isfinite(frequencies)], minlength=n_analyses)
+    without_eaf = _without_eaf(values, frequencies, analyses, n_analyses)
     use = finite & (values > 0) & (frequencies > 0) & (frequencies < 1)
     if np.any(use):
         x = np.log(2 * frequencies[use] * (1 - frequencies[use]))
@@ -307,6 +307,17 @@ def _add_fit_sums(
         sxx += np.bincount(selected, weights=x * x, minlength=n_analyses)
         sxy += np.bincount(selected, weights=x * y, minlength=n_analyses)
     return _FitSums(without_eaf, count, sx, sy, sxx, sxy)
+
+
+def _without_eaf(
+    se: np.ndarray, eaf: np.ndarray, analysis_index: np.ndarray, n_analyses: int
+) -> np.ndarray:
+    """Per Analysis, the cells with a finite SE and no frequency (#229's first trigger)."""
+    values = np.asarray(se, dtype=np.float64).ravel()
+    frequencies = np.asarray(eaf, dtype=np.float64).ravel()
+    analyses = np.asarray(analysis_index, dtype=np.int64).ravel()
+    return np.bincount(analyses[np.isfinite(values) & ~np.isfinite(frequencies)],
+                       minlength=n_analyses)
 
 
 def _candidate_codes(
@@ -1294,15 +1305,26 @@ class AnalysisFits:
     without_eaf: np.ndarray
 
 
-def fit_each_analysis(
-    batches: Iterable[tuple[np.ndarray, np.ndarray, np.ndarray]], n_analyses: int
-) -> AnalysisFits:
-    """Fit every Analysis from `(se, eaf, analysis_index)` batches, whose sums are added in
-    the order given, as a build adds its bands. `eaf` is the frequency a reader decodes at
-    each cell, which is what a residual cell is coded and decoded against."""
+#: One batch of cells to fit: SEs, the frequency a reader decodes at each, each cell's
+#: Analysis, and the cells the model is fitted on (None: every one).
+FitBatch = tuple[np.ndarray, np.ndarray, np.ndarray, "np.ndarray | None"]
+
+
+def fit_each_analysis(batches: Iterable[FitBatch], n_analyses: int) -> AnalysisFits:
+    """Fit every Analysis from `(se, eaf, analysis_index, fitted)` batches, whose sums are
+    added in the order given, as a build adds its bands. `eaf` is the frequency a reader
+    decodes at each cell, which is what a residual cell is coded and decoded against.
+
+    `fitted` marks the cells the model is fitted on. A build fits the cells it observed,
+    and completion never refits (ADR 0037 §3, ADR 0078), so an imputed cell is never in a
+    build's fit: a caller fitting a completed Analysis passes its observed cells. Every
+    cell given counts towards `without_eaf`, fitted or not, since every one is coded."""
     acc = _FitAccumulators.zeros(n_analyses)
-    for se, eaf, analysis_index in batches:
-        acc.add_band(_add_fit_sums(se, eaf, analysis_index, n_analyses))
+    for se, eaf, analysis_index, fitted in batches:
+        used = se if fitted is None else np.where(fitted, se, np.nan)
+        sums = _add_fit_sums(used, eaf, analysis_index, n_analyses)
+        acc.add_band(sums if fitted is None else sums._replace(
+            without_eaf=_without_eaf(se, eaf, analysis_index, n_analyses)))
     solved = _solve_each(acc)
     coefficients = (np.concatenate([row for row, _ in solved]) if solved
                     else np.empty((0, 2), dtype=np.float32))

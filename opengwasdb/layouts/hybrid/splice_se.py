@@ -8,14 +8,16 @@ made against SOURCE's EAF Baselines (`AddedDense.decoded_eaf`, `AddedOverflow.de
 An Increment build has no such frequency, so a fit taken there would be against values no
 reader of the spliced release decodes.
 
-- **The fit.** Each added Analysis's own `se_coefficients` row, from its own Dense and
-  Overflow cells, by the build's owner (`encoding.se.fit_each_analysis`: its sums and
+- **The fit.** Each added Analysis's own `se_coefficients` row, from its own observed
+  Dense and Overflow cells, as a build fits it (a build has no imputed cell, and
+  completion never refits), by the build's owner (`encoding.se.fit_each_analysis`: its sums and
   `solve_log_se`). An Analysis with an SE and no frequency at a cell, or too few or
   degenerate cells to fit, is refused by name, as a build's plane would fall back.
 - **The gates**, a build's per-Analysis tests under SOURCE's frozen `residual_range`, never
   re-chosen: the share of its SEs that are exact exceptions within `SE_EXCEPTION_BUDGET`,
   and the worst relative error of its decoded SEs within `SE_RELATIVE_ERROR_BUDGET`
-  (ogquery's constants). An out-of-range residual is an exception, as in any build. The
+  (ogquery's constants), measured on every cell the plane codes, imputed ones included.
+  An out-of-range residual is an exception, as in any build. The
   plane-wide byte comparison against `float16` does not apply: the plane exists.
   Measured by the encoder and the Store Reader's decoder, on the cells as written.
 
@@ -77,8 +79,9 @@ def fit_added_se(
     each Analysis that cannot be coded or fails a gate."""
     from opengwasdb.completion.se_exceptions import se_exception_record
 
-    fits = fit_each_analysis((cells[:3] for cells in _cells(dense, overflow, baseline)),
-                             len(ids))
+    fits = fit_each_analysis(
+        ((se, eaf, ai, None if imputed is None else imputed != 1)
+         for se, eaf, ai, imputed in _cells(dense, overflow, baseline)), len(ids))
     _refuse_unfittable(ids, fits)
     measured = _Measured.of(encoding, fits.coefficients, _cells(dense, overflow, baseline),
                             len(ids))
