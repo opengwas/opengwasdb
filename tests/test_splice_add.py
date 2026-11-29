@@ -617,25 +617,13 @@ def test_added_orientation_evidence_carries_its_own_method_and_reference(
     assert "method" not in records["b"]
 
 
-def test_replacing_every_analysis_keeps_the_added_evidence_and_validates(
+def test_replacing_every_analysis_keeps_both_sides_evidence_and_validates(
     splice_seed: Path, splice_increment: Path, tmp_path: Path
 ) -> None:
-    """Every SOURCE Analysis dropped, the Increment's added: SOURCE's per-Analysis lists
-    are emptied by the filter and must still take the Increment's entries; the release
-    passes full validation (the splice runs it)."""
-    spliced = _splice(splice_seed, splice_increment, tmp_path / "out.opengwasdb", IDS)
-    provenance = _manifest(spliced)["provenance"]
-    assert [r["analysis_id"] for r in provenance["eaf_orientation"]["analyses"]] == ADDED
-    assert [r["analysis_id"] for r in provenance["build_inputs"]["source_assembly"]] == ADDED
-    assert len(provenance["completion"]["se_out_of_range"]["imputed"]) == len(ADDED)
-
-
-def test_increment_only_maf_evidence_survives(
-    splice_seed: Path, splice_increment: Path, tmp_path: Path
-) -> None:
-    """SOURCE declared no MAF policy and the Increment did: the Increment's records stay,
-    and each kept Analysis's is reconstructed from what SOURCE's absent block means
-    (`unavailable`, no threshold), its counts unknown, never 0."""
+    """Every SOURCE Analysis dropped, the Increment's added, in one splice that passes full
+    validation (the splice runs it): SOURCE's per-Analysis lists, emptied by the filter,
+    still take the Increment's entries; and the Increment's MAF evidence, which SOURCE
+    never declared, survives with the added records."""
     declared = [{"analysis_id": aid, "maf_state": "filtered", "maf_threshold": 0.01,
                  "associations_below_threshold": 3, "associations_missing": 1}
                 for aid in ADDED]
@@ -644,12 +632,28 @@ def test_increment_only_maf_evidence_survives(
         manifest["provenance"]["maf"] = {"analyses": declared}
 
     increment = _edited_one(splice_increment, tmp_path, "manifest.json", maf)
-    spliced = _splice(splice_seed, increment, tmp_path / "out.opengwasdb", ["a"])
-    records = _manifest(spliced)["provenance"]["maf"]["analyses"]
-    assert [r["analysis_id"] for r in records] == SPLICED
-    assert records[4:] == declared
-    assert records[0] == {"analysis_id": "b", "maf_state": "unavailable", "maf_threshold": None,
-                          "associations_below_threshold": None, "associations_missing": None}
+    spliced = _splice(splice_seed, increment, tmp_path / "out.opengwasdb", IDS)
+    provenance = _manifest(spliced)["provenance"]
+    assert [r["analysis_id"] for r in provenance["eaf_orientation"]["analyses"]] == ADDED
+    assert [r["analysis_id"] for r in provenance["build_inputs"]["source_assembly"]] == ADDED
+    assert len(provenance["completion"]["se_out_of_range"]["imputed"]) == len(ADDED)
+    assert provenance["maf"]["analyses"] == declared
+
+
+def test_increment_only_maf_evidence_is_rebuilt_for_the_kept() -> None:
+    """Each kept Analysis's record, where SOURCE declared no MAF policy, is rebuilt from
+    what the absent block means (`unavailable`, no threshold), its counts unknown,
+    never 0; the Increment's own records stay as they are."""
+    from opengwasdb.layouts.hybrid.splice_add import Membership, appended_provenance
+
+    declared = [{"analysis_id": "f", "maf_state": "filtered", "maf_threshold": 0.01,
+                 "associations_below_threshold": 3, "associations_missing": 1}]
+    out = appended_provenance({}, {"maf": {"analyses": declared}}, Membership(("b",), ("f",)))
+    assert out["maf"]["analyses"] == [
+        {"analysis_id": "b", "maf_state": "unavailable", "maf_threshold": None,
+         "associations_below_threshold": None, "associations_missing": None},
+        *declared,
+    ]
 
 
 def test_an_unknown_per_analysis_record_is_refused_by_name(
@@ -701,12 +705,10 @@ def test_the_proof_holds_every_row_to_section_7s_names(
              "unchanged named": {unnamed: "rs1"}}[case]
     copy = _renamed(replaced["path"], tmp_path, names)
     plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
-    manifest = _manifest(copy)
-    with pytest.raises(SpliceProofError) as refused:
-        prove_splice(plan, copy, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
+    found = list(splice_proof._prove_names(plan, copy))
     alid = next(iter(names))
-    assert any(d.startswith(f"names: {alid}") for d in refused.value.differences), \
-        refused.value.differences
+    assert len(found) == 1 and found[0].startswith(f"names: {alid}"), found
+    assert list(splice_proof._prove_names(plan, replaced["path"])) == []
 
 
 def test_added_rho_is_proven_under_sources_settings(
