@@ -1010,3 +1010,21 @@ def test_the_merge_fills_one_output_in_bounded_chunks(monkeypatch: pytest.Monkey
     keys, values = splice_add.merged_entries(kept, added)
     assert keys.tolist() == [0, 1, 3, 5, 6, 7, 9, 11, 13, 14]
     assert values.tolist() == [-1, 0, 1, 2, -2, 3, 4, 5, 6, -3]
+
+
+def test_an_attestation_does_not_excuse_a_partial_assembly_list(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    """SOURCE's assembly records, attested ones included, must still be one per Analysis:
+    a partial list is refused even with `--source-record` (#522 fix round 3, 3)."""
+    recorded = _manifest(splice_seed)["provenance"]["build_inputs"]
+
+    def partial(manifest: dict[str, Any]) -> None:
+        records = manifest["provenance"]["build_inputs"]["source_assembly"]
+        records[:] = [{**r, "attested": True} for r in records[:-1]]
+
+    source = _edited_one(splice_seed, tmp_path, "manifest.json", partial)
+    attested = {key: recorded[key] for key in PINNED} | {
+        "source_assembly": "hg38", "attested_by": "the owner"}
+    with pytest.raises(SpliceError, match=r"holds 4 source_assembly record\(s\) for 5"):
+        plan_splice(source, add=splice_increment, drop=["a"], source_record=attested)

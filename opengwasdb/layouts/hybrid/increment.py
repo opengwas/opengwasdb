@@ -155,10 +155,12 @@ def _recorded(provenance: Mapping[str, Any], ids: Sequence[str] | None) -> dict[
     if isinstance(inputs, Mapping):
         found.update({key: inputs[key] for key in PINNED if key in inputs})
         records = inputs.get("source_assembly")
-        # Records a splice took from an attestation are not the build's own (§3).
-        if isinstance(records, list) and not any(r.get("attested") for r in records):
+        if isinstance(records, list):
+            # Coverage first, whoever gave the records; then only a build's own records
+            # pin, never ones a splice took from an attestation (§3).
             _refuse_partial(records, ids)
-            found["source_assembly"] = _assemblies(records)
+            if not any(r.get("attested") for r in records):
+                found["source_assembly"] = _assemblies(records)
     digest = provenance.get("completion", {}).get("ld_panel_digest")
     if digest:
         found["ld_panel_digest"] = digest
