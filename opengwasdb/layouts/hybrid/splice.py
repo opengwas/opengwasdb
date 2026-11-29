@@ -66,12 +66,14 @@ from opengwasdb.layouts.dense.indexed_subsets import flat_column, flat_key, flat
 from opengwasdb.layouts.dense.rho import packed_pair_index, packed_pairs
 from opengwasdb.layouts.hybrid.complete import scatter_onto_axis
 from opengwasdb.layouts.hybrid.splice_add import (
+    INDEXED_RECORDS,
     AddedDense,
     AddedOverflow,
     AddRefused,
     AddSide,
     ExceptionShare,
     UnionAxis,
+    follows_membership,
     increment_holds,
     merge_axes,
     merged_entries,
@@ -1475,31 +1477,19 @@ def _stamp_manifests(
     stamp_manifests(staged, release_id, entry["at"], edit)
 
 
-#: Provenance blocks whose lists are indexed by `analysis_index`, not keyed by id: the
-#: crossover's overwritten attempts (#362) among them.
-_INDEXED_BLOCKS = frozenset({"se_out_of_range", "crossover_overwritten"})
-
-
-def _kept_provenance(value: Any, plan: SplicePlan, kept_ids: set[str], key: str = "") -> Any:
-    """`value` with every per-Analysis list filtered to the kept: a list of records keyed by
-    `analysis_id`, and the lists of `_INDEXED_BLOCKS`, indexed by `analysis_index`."""
+def _kept_provenance(
+    value: Any, plan: SplicePlan, kept_ids: set[str], path: tuple[str, ...] = ()
+) -> Any:
+    """`value` with every per-Analysis list filtered to the kept, by the one registry an
+    add appends by too (`splice_add.INDEXED_RECORDS`, `follows_membership`): a list of
+    records keyed by `analysis_id`, and the lists of an indexed block, by index."""
     if isinstance(value, dict):
-        return _kept_block(value, plan, kept_ids, key)
-    if _per_analysis_records(value):
+        if path in INDEXED_RECORDS:
+            return {k: _indexed(v, plan) for k, v in value.items()}
+        return {k: _kept_provenance(v, plan, kept_ids, (*path, k)) for k, v in value.items()}
+    if follows_membership(value):
         return [item for item in value if item["analysis_id"] in kept_ids]
     return value
-
-
-def _kept_block(value: dict[str, Any], plan: SplicePlan, kept_ids: set[str], key: str) -> Any:
-    if key in _INDEXED_BLOCKS:
-        return {k: _indexed(v, plan) for k, v in value.items()}
-    return {k: _kept_provenance(v, plan, kept_ids, k) for k, v in value.items()}
-
-
-def _per_analysis_records(value: Any) -> bool:
-    return isinstance(value, list) and bool(value) and all(
-        isinstance(item, dict) and "analysis_id" in item for item in value
-    )
 
 
 def _indexed(values: Any, plan: SplicePlan) -> list[Any]:

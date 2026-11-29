@@ -483,20 +483,32 @@ def appended_provenance(
     _refuse_unknown_records(out, "")
     _refuse_unknown_records(increment, "")
     for path, absent in KEYED_RECORDS.items():
-        theirs, mine = _at(out, path), _at(increment, path)
-        if theirs is None and mine is None:
+        joined = _joined_records(out, increment, path, absent, ids, attested_assembly)
+        if joined is None:
             continue
-        if theirs is None and path == _ASSEMBLY and attested_assembly is not None:
-            theirs = [{"analysis_id": aid, "source_assembly": attested_assembly, "attested": True}
-                      for aid in ids.kept]
-        theirs = _reconstructed(theirs, mine, ids.kept, absent, path, "SOURCE")
-        mine = _reconstructed(mine, theirs, ids.added, absent, path, "the Increment")
+        theirs, mine = joined
         if path[0] == "eaf_orientation" and orientation:
             mine = [{**record, **orientation} for record in mine]
         _put(out, path, [*theirs, *mine])
     for path in INDEXED_RECORDS:
         _join_indexed(out, increment, path)
     return out
+
+
+def _joined_records(
+    out: Mapping[str, Any], increment: Mapping[str, Any], path: tuple[str, ...],
+    absent: tuple[str, str] | None, ids: Membership, attested_assembly: str | None,
+) -> tuple[list[Any], list[Any]] | None:
+    """Each side's records at `path`, a side's missing list rebuilt or refused
+    (`_reconstructed`); None where neither side holds one."""
+    theirs, mine = _at(out, path), _at(increment, path)
+    if theirs is None and mine is None:
+        return None
+    if theirs is None and path == _ASSEMBLY and attested_assembly is not None:
+        theirs = [{"analysis_id": aid, "source_assembly": attested_assembly, "attested": True}
+                  for aid in ids.kept]
+    theirs = _reconstructed(theirs, mine, ids.kept, absent, path, "SOURCE")
+    return theirs, _reconstructed(mine, theirs, ids.added, absent, path, "the Increment")
 
 
 def _at(value: Any, path: tuple[str, ...]) -> Any:
@@ -550,7 +562,9 @@ def _join_indexed(out: dict[str, Any], increment: Mapping[str, Any], path: tuple
 _KNOWN = frozenset(".".join(path) for path in KEYED_RECORDS)
 
 
-def _keyed_records(value: Any) -> bool:
+def follows_membership(value: Any) -> bool:
+    """Whether a provenance value is a list of records keyed by `analysis_id`, which a
+    splice filters to the kept and appends the added to: the one classifier both use."""
     return isinstance(value, list) and bool(value) and all(
         isinstance(item, Mapping) and "analysis_id" in item for item in value)
 
@@ -561,7 +575,7 @@ def _refuse_unknown_records(value: Any, where: str) -> None:
         for key, item in value.items():
             _refuse_unknown_records(item, f"{where}.{key}" if where else str(key))
         return
-    if where not in _KNOWN and _keyed_records(value):
+    if where not in _KNOWN and follows_membership(value):
         raise AddRefused(
             f"provenance {where} holds per-Analysis records splice does not know how to "
             "carry for an add; it is refused rather than left short (ADR 0109 §4)"
