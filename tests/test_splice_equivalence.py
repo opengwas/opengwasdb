@@ -252,21 +252,33 @@ def _se_agree(a: np.ndarray, allow_a: np.ndarray, b: np.ndarray, allow_b: np.nda
     return out
 
 
-#: The most `float16` rounding moves a normal value, in log: half a `float16` spacing,
-#: `2**-11` of the value at most. The bound on an imputed cell's inputs where they were an
-#: Increment's exact SEs.
-FLOAT16_INPUT = float(np.log1p(2.0 ** -11))
+def _input_bound(release: Path, inputs: np.ndarray, from_increment: bool) -> float:
+    """The most any of `inputs`, an imputed SE's observed SEs as `release` holds them, moved
+    from its exact value, in log: what the median of them can move by (ADR 0109 §8a).
 
-
-def _input_half(release: Path, from_increment: bool) -> float:
-    """The most each input of a release's imputed SE moved from its exact value, in log:
-    the Increment's `float16` rounding for an added Analysis's, else the release's
-    observed half step (completion keeps its source's plan), or a `float16` plane's
-    rounding."""
+    Each input's own bound, at that input: a residual plane's half step (completion keeps
+    its source's plan); a `float16` value's rounding, half its `float16` spacing,
+    subnormals included; and for an added Analysis, whose inputs were the Increment's
+    `float16` and are held here coded from them, a whole `float16` spacing at the held
+    value, which bounds half the spacing at the Increment's whatever binade the coding
+    crossed. Plus the `float32` a reader decodes each to, half its spacing. 0 for no
+    input."""
+    held = np.abs(np.asarray(inputs, dtype=np.float32))
+    held = held[np.isfinite(held) & (held > 0)]
+    if not held.size:
+        return 0.0
+    value = held.astype(np.float64)
+    with np.errstate(over="ignore"):
+        rounding16 = np.spacing(held.astype(np.float16)).astype(np.float64)
+    decoded = np.log1p(np.spacing(held).astype(np.float64) / 2.0 / value)
     se = open_store(release).manifest.encoding.se
-    if from_increment or not se.is_residual:
-        return FLOAT16_INPUT
-    return float(se.step) / 2.0
+    if from_increment:
+        own = np.log1p(rounding16 / (value - rounding16))
+    elif se.is_residual:
+        own = np.full(value.shape, float(se.step) / 2.0)
+    else:
+        own = np.log1p(rounding16 / 2.0 / (value - rounding16 / 2.0))
+    return float((own + decoded).max())
 
 
 @functools.cache
@@ -290,9 +302,10 @@ def _input_bounds(splice: Path, union: Path) -> dict[Path, dict[str, np.ndarray]
     """Per release, per Analysis, each Dense row's input bound (difference 9 on an imputed
     cell): an imputed SE is `median(se_obs·√het)/√het` over its block's observed SEs, and a
     median moves no further in log than its inputs, so where the two releases' inputs
-    differ each imputed cell carries its release's input bound (`_input_half`). An added
-    Analysis's inputs always differ (the Increment's `float16`, the union's decoded); a
-    kept one's only in a block where its observed SEs differ between the releases."""
+    differ each imputed cell carries the largest bound of its block's inputs as its
+    release holds them (`_input_bound`). An added Analysis's inputs always differ (the
+    Increment's `float16`, the union's decoded); a kept one's only in a block where its
+    observed SEs differ between the releases (`_inputs_differ`)."""
     got, want = _dense(splice, {}), _dense(union, {})
     added, blocks = _added_ids(splice), _ld_blocks(union)
     out: dict[Path, dict[str, np.ndarray]] = {splice: {}, union: {}}
@@ -300,9 +313,26 @@ def _input_bounds(splice: Path, union: Path) -> dict[Path, dict[str, np.ndarray]
         mine, theirs = got[aid], want[aid]
         differ = _inputs_differ(mine, theirs, blocks) if aid not in added else np.ones(
             len(theirs["se"]), dtype=bool)
+        observed = _observed_in_both(mine, theirs)
         for release, cells, increment in ((splice, mine, aid in added), (union, theirs, False)):
-            out[release][aid] = np.where((cells["imputed"] == 1) & differ,
-                                         _input_half(release, increment), 0.0)
+            out[release][aid] = _imputed_bounds(release, cells, observed, differ, blocks,
+                                                increment)
+    return out
+
+
+def _imputed_bounds(release: Path, cells: dict[str, np.ndarray], observed: np.ndarray,
+                    differ: np.ndarray, blocks: tuple[np.ndarray, ...], increment: bool
+                    ) -> np.ndarray:
+    """Each imputed cell's input bound, in a block whose inputs differ: the largest of its
+    block's inputs' bounds (`_input_bound`); the larger of two blocks' for a variant both
+    hold; 0 elsewhere."""
+    out = np.zeros(len(cells["se"]))
+    for rows in blocks:
+        if not len(rows) or not differ[rows].any():
+            continue
+        hit = rows[cells["imputed"][rows] == 1]
+        bound = _input_bound(release, cells["se"][rows[observed[rows]]], increment)
+        out[hit] = np.maximum(out[hit], bound)
     return out
 
 
@@ -1145,7 +1175,7 @@ def test_an_imputed_se_carries_each_releases_input_bound(releases: dict[str, Pat
     the bound without the input terms refuses them, and within it with them."""
     exact = np.array([0.05], np.float32)
     splice, union = releases["splice"], releases["union"]
-    inputs = (_input_half(union, False), _input_half(splice, True))
+    inputs = (_input_bound(union, exact, False), _input_bound(splice, exact, True))
     old = (_se_allowance(union, exact, False), _se_allowance(splice, exact, True))
     theirs = (exact.astype(np.float64) * np.exp(0.99 * (old[0] + inputs[0]))).astype(np.float32)
     mine = (exact.astype(np.float64) * np.exp(-0.99 * (old[1] + inputs[1]))).astype(np.float32)
@@ -1293,3 +1323,22 @@ def test_an_input_is_a_cell_observed_and_finite_in_both_releases() -> None:
     assert not _inputs_differ(mine, theirs, block).any()
     theirs["se"][2] = np.float32(0.041)
     assert _inputs_differ(mine, theirs, block).all()
+
+
+@trial_only
+def test_the_input_bound_covers_each_input_where_it_lies(releases: dict[str, Path]) -> None:
+    """An imputed SE's input bound is the largest move any of its inputs made: an Increment
+    input's `float16` rounding at that input, subnormal ones included, where a constant
+    2**-11 is too small, and a residual release's input's half step plus the `float32` a
+    reader decodes it to."""
+    exact = np.array([3.3e-6, 2.7e-5, 6.0e-5, 0.0123, 0.5, 31.7, 60000.0])
+    stored = exact.astype(np.float16).astype(np.float32)
+    moved = np.abs(np.log(stored.astype(np.float64)) - np.log(exact))
+    assert moved.max() > np.log1p(2.0 ** -11)  # a subnormal moved further than 2**-11
+    for i in range(len(exact)):
+        assert moved[i] <= _input_bound(releases["splice"], stored[i : i + 1], True), exact[i]
+    union = releases["union"]
+    half = float(_manifest(union)["encoding"]["se"]["residual_range"]) / 254
+    value = np.array([0.0123], np.float32)
+    rounding = np.log1p(np.spacing(value[0]) / 2 / float(value[0]))
+    assert _input_bound(union, value, False) >= half + rounding

@@ -659,22 +659,33 @@ moves a finite positive SE neither to overflow nor to underflow: every stored SE
 positive. So admissibility cannot differ between the two releases, and such a cell is
 always a difference, in every structure that holds it.
 
-**`se` on an imputed cell** *(#522 fix round 4)*. An imputed SE is not coded from a source
-value but computed, per LD block, from its Analysis's observed SEs there:
-`se_ref = median_i(se_i·√het_i) / √het_ref` (`completion/impute.py`, `scalar_n_se`). Each
-release computes it from its own decoded observed SEs: the union from its observed build's,
-each within that build's half step `h_U` of the exact value; the Increment from its exact
-`float16` ones, each within the `float16` rounding `ε₁₆ = 2⁻¹¹` (relative, for a normal
-value). If every input moves by a factor within `exp(±b)`, every product `se_i·√het_i`
-moves by the same factor, and the median, being monotone in each input, moves within it
-too: **a median moves no further in log than its inputs**, and dividing by the same
-`√het_ref` adds nothing. So a release's imputed SE is within `b` of the value the exact
-inputs give, and then within its own coding bound of what it stores. On an imputed cell,
-difference 9's allowance therefore adds each release's input bound: `h_U` (or `ε₁₆` for a
-`float16` plane) for the union, `ε₁₆` for an added Analysis's in the splice. A kept
-Analysis's imputed cell gets the same, `h_B` and `h_U`, only in a block where its observed
-SEs actually differ between the two releases, compared bit for bit; where they are equal
-both releases computed the same median from the same inputs, and only the coding differs.
+**`se` on an imputed cell** *(#522 fix rounds 4 and 5)*. An imputed SE is not coded from a
+source value but computed, per LD block, from its Analysis's observed SEs there:
+`se_ref = median_i(se_i·√het_i) / √het_ref` (`completion/impute.py`, `scalar_n_se`), with
+`het` the panel's, the same in both releases, and the same membership. Each release
+computes it from its own observed SEs as completion reads them, through the decoder, as
+`float32`: the union's each within its observed build's half step `h_U` plus half that
+`float32`'s spacing; the Increment's each its exact `float16`, within half a `float16`
+spacing at the value, subnormals included. If every input moves by a factor within
+`exp(±b)`, every product `se_i·√het_i` moves by the same factor, and the median, being
+monotone in each input, moves within it too: **a median moves no further in log than its
+inputs**, and dividing by the same `√het_ref` adds nothing. So a release's imputed SE is
+within `b`, the largest of its inputs' own bounds, of the value the exact inputs give, and
+then within its own coding bound of what it stores. On an imputed cell, difference 9's
+allowance therefore adds each release's `b`, taken input by input at each input's own
+value, never as a constant. A kept Analysis's imputed cell gets it only in a block where
+its observed SEs, observed and finite in both releases, differ bit for bit; where they are
+equal both releases computed the same median from the same inputs, and only the coding
+differs.
+
+**SEs above `float16`'s range** *(#522 fix round 5)*. An SE above 65,504
+(`SE_FLOAT16_MAX`) is left out and counted (`n_missing_se_out_of_range`) by `storable`
+(`encoding/association_codec.py`), which every encoder's caller runs before any plan is
+applied, under `float16` and `int8_residual` alike (spec §15, #338;
+`tests/test_se_out_of_range.py`, `test_the_codec_stores_such_an_association_as_missing_under_every_plan`).
+So the union, whatever its plan, holds no such cell that the Increment does not also leave
+out, no exception holds one, and an imputed median loses the same inputs in both. No
+permitted difference is needed for them.
 
 **`eaf` in the comparison** *(#522)*. A coded cell is compared as a float64 logit,
 `logit(baseline) + code·step`, with half its release's step. An exact exception compares
