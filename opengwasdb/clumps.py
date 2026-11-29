@@ -370,6 +370,15 @@ def close_haploid_ld_stores(opened: Mapping[str, Mapping[str, MappedLDStore]]) -
         close_ld_stores(stores)
 
 
+def _holds_alone(haploid: HaploidChromosome, recorded: Any) -> bool:
+    """Whether a ploidy record holds `haploid`'s chromosome and nothing else, and, for Y, no
+    female (ld-store §7)."""
+    ploidy = cast(Ploidy, recorded) if isinstance(recorded, Mapping) else None
+    if ploidy is None or list(ploidy.get("chromosomes", [])) != [haploid.chromosome]:
+        return False
+    return not haploid.males_only or ploidy.get("females") == 0
+
+
 def _judge_haploid(
     haploid: HaploidChromosome, mapped: MappedLDStore, genome: MappedLDStore | None
 ) -> None:
@@ -382,9 +391,7 @@ def _judge_haploid(
             "(ADR 0109)"
         )
     recorded = _recorded(dict(mapped.store.provenance), where, "variant_filters", "ploidy")
-    ploidy = cast(Ploidy, recorded) if isinstance(recorded, Mapping) else None
-    if ploidy is None or list(ploidy.get("chromosomes", [])) != [haploid.chromosome] or \
-            (haploid.males_only and ploidy.get("females") != 0):
+    if not _holds_alone(haploid, recorded):
         sexes = ", from males only" if haploid.males_only else ""
         raise ClumpRefusal(
             f"{where} records variant_filters.ploidy {recorded!r}; {named} holds chromosome "
@@ -958,36 +965,55 @@ def clump_store(
     refuse_format(release)
     n_analyses = len(ancestries(release))
     components = tier_components(release, n_analyses)
-    assembly = release.manifest.reference_assembly
-    opened = open_ld_stores(ld_stores, reference_assembly=assembly)
-    try:
-        haploid = open_all_haploid_ld_stores(haploid_stores(y_stores or {}, mt_stores or {}),
-                                             opened, reference_assembly=assembly)
-    except BaseException:
-        close_ld_stores(opened)
-        raise
+    opened, haploid = _open_every_store(ld_stores, haploid_stores(y_stores or {}, mt_stores or {}),
+                                        release.manifest.reference_assembly)
     y_opened, mt_opened = haploid[HAPLOID_Y.chromosome], haploid[HAPLOID_MT.chromosome]
     try:
         tiers = Tiers.read(release, components)
         result = compute_clumps(release, opened, y_stores=y_opened, mt_stores=mt_opened,
                                 tiers=tiers)
         write_clumps(release, result, opened, y_opened, mt_opened)
-        return ClumpRun(
-            store=str(release.path),
-            seconds=time.perf_counter() - started,
-            analyses=n_analyses,
-            clumped=sum(n is not None for n in result.n_loci),
-            n_loci_5e8=_total(result.n_loci),
-            n_unclumped_5e8=_total(result.n_unclumped),
-            markers=result.markers(),
-            not_clumped=result.not_clumped,
-            ld_stores={a: m.identity for a, m in opened.items()},
-            ld_stores_y={a: m.identity for a, m in y_opened.items()},
-            ld_stores_mt={a: m.identity for a, m in mt_opened.items()},
-        )
+        return _ran(release, started, n_analyses, result, opened, haploid)
     finally:
         close_haploid_ld_stores(haploid)
         close_ld_stores(opened)
+
+
+def _ran(
+    release: StoreRelease, started: float, n_analyses: int, result: ClumpResult,
+    opened: Mapping[str, MappedLDStore], haploid: Mapping[str, Mapping[str, MappedLDStore]],
+) -> ClumpRun:
+    """What `clump_store` did, once it has written it."""
+    def identities(stores: Mapping[str, MappedLDStore]) -> dict[str, dict[str, Any]]:
+        return {a: m.identity for a, m in stores.items()}
+
+    return ClumpRun(
+        store=str(release.path),
+        seconds=time.perf_counter() - started,
+        analyses=n_analyses,
+        clumped=sum(n is not None for n in result.n_loci),
+        n_loci_5e8=_total(result.n_loci),
+        n_unclumped_5e8=_total(result.n_unclumped),
+        markers=result.markers(),
+        not_clumped=result.not_clumped,
+        ld_stores=identities(opened),
+        ld_stores_y=identities(haploid[HAPLOID_Y.chromosome]),
+        ld_stores_mt=identities(haploid[HAPLOID_MT.chromosome]),
+    )
+
+
+def _open_every_store(
+    ld_stores: Mapping[str, str | Path], haploid: Mapping[str, Mapping[str, str | Path]],
+    assembly: str,
+) -> tuple[dict[str, MappedLDStore], dict[str, dict[str, MappedLDStore]]]:
+    """The LD Stores and each haploid chromosome's stores, opened and judged; on a refusal,
+    every one already open is closed."""
+    opened = open_ld_stores(ld_stores, reference_assembly=assembly)
+    try:
+        return opened, open_all_haploid_ld_stores(haploid, opened, reference_assembly=assembly)
+    except BaseException:
+        close_ld_stores(opened)
+        raise
 
 
 def _total(counts: Sequence[int | None]) -> int | None:

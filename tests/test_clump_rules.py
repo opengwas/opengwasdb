@@ -476,7 +476,13 @@ def test_a_y_row_clumped_where_its_ancestry_records_no_y_store_fails_greedy(
     store = copied(y_clumped, tmp_path)
     _set_y_stores(store, y_stores)
     assert _failed(store) == set(), "the clumped fixture is valid before the Y row is clumped"
-    offset = _y_offset(store)
+    messages = _greedy_with_its_own_lead(store, _y_offset(store))
+    assert "a Y row clumped where its ancestry records no Y Store" in messages
+
+
+def _greedy_with_its_own_lead(store: Path, offset: int) -> str:
+    """The row at `offset` made a lead of its own with r +r_scale, counted as a locus: only
+    `clumps.greedy` fails, and its messages are returned."""
     arrays = _arrays(store)
     scale = int(zarr.open_group(str(store / CLUMPS), mode="r").attrs["clumps"]["ld_stores"]
                 ["EUR"]["r_scale"])
@@ -485,8 +491,7 @@ def test_a_y_row_clumped_where_its_ancestry_records_no_y_store_fails_greedy(
     _count_as_a_locus(store)
     result = validate_store(store, rules=CLUMP_RULES)
     assert set(result.failed()) == {"clumps.greedy"}
-    messages = " ".join(f.message for f in result.of("clumps.greedy"))
-    assert "a Y row clumped where its ancestry records no Y Store" in messages
+    return " ".join(f.message for f in result.of("clumps.greedy"))
 
 
 @pytest.mark.parametrize("mt_stores", [None, {}], ids=["published-shape", "engine-written"])
@@ -498,16 +503,7 @@ def test_an_mt_row_clumped_where_its_ancestry_records_no_mt_store_fails_greedy(
     store = copied(mt_clumped, tmp_path)
     _set_haploid_stores(store, "ld_stores_mt", mt_stores)
     assert _failed(store) == set(), "the clumped fixture is valid before the MT row is clumped"
-    offset = _offset_of(store, MT_ROW)
-    arrays = _arrays(store)
-    scale = int(zarr.open_group(str(store / CLUMPS), mode="r").attrs["clumps"]["ld_stores"]
-                ["EUR"]["r_scale"])
-    arrays["lead"][offset] = offset
-    arrays["r"][offset] = scale
-    _count_as_a_locus(store)
-    result = validate_store(store, rules=CLUMP_RULES)
-    assert set(result.failed()) == {"clumps.greedy"}
-    messages = " ".join(f.message for f in result.of("clumps.greedy"))
+    messages = _greedy_with_its_own_lead(store, _offset_of(store, MT_ROW))
     assert "an MT row clumped where its ancestry records no MT Store" in messages
 
 
