@@ -174,7 +174,8 @@ class UnionPlacement(NamedTuple):
     routing keys of the sites the lift placed where no Store row can be, each with
     its Admission reason (#376, #410), the lift collisions it dropped (#325), the
     sites of ``lookup`` a lift placed (#517: their declared REF is checked as lifted),
-    and, once settled to CPRAs, whether each site's effect allele is ALT (#517)."""
+    and, once settled to CPRAs, whether each site's effect allele is ALT and each
+    dropped site's reason under each declaration it was sighted under (#517)."""
 
     lookup: SourceLookup
     reoriented: ReorientedKeys
@@ -185,6 +186,9 @@ class UnionPlacement(NamedTuple):
     #: On a CPRA routing, whether each placed site's effect allele is its CPRA's ALT
     #: (spec §5: carried on its routing entry); None on a 0.3 routing.
     effect_is_alt: Mapping[SourceKey, bool] | None = None
+    #: On a CPRA routing, each site that forms no CPRA, by routing key and whether the
+    #: sighting declared its `ref` the reference, with that sighting's reason (#517).
+    drops_by_declaration: Mapping[tuple[str, bool], str] = MappingProxyType({})
 
 
 @dataclass(frozen=True)

@@ -122,7 +122,12 @@ class VariantRouting:
     onto its ALID (#325), by both identities, and the routing keys by which Pass 2
     counts their rows as `lift_collision`. ``lifted_away`` is the routing key of each
     site a lift placed where no Store row can be (Lifted Away), with the reason Pass 2
-    counts its rows under (`split_lifted`, #376, #410).
+    counts its rows under (`split_lifted`, #376, #410). ``drops_by_declaration`` is, on a
+    CPRA routing, each site that forms no CPRA by its routing key and whether the
+    sighting declared its `ref` the reference, with that sighting's reason: a tuple two
+    sources declare differently can drop for two reasons, which Pass 2 cannot yet tell
+    apart by row, so it counts the key's rows under ``lifted_away``'s, and slice 6
+    counts each source's from here (#517).
 
     ``placed_every_site`` says Pass 1 placed every source site, as a two-pass build
     does: a row the site map does not hold is one the routing dropped (a failed or
@@ -154,6 +159,7 @@ class VariantRouting:
         observed: Mapping[SourceKey, str] | None = None,
         plain_reference: bool = False,
         effect_is_alt: Mapping[SourceKey, bool] | None = None,
+        drops_by_declaration: Mapping[tuple[str, bool], str] | None = None,
     ) -> None:
         if plain_reference and observed is None:
             raise ValueError(
@@ -172,6 +178,9 @@ class VariantRouting:
         self.lift_drops = lift_drops if lift_drops is not None else LiftDrops()
         self.placed_every_site = placed_every_site
         self._effect_is_alt = effect_is_alt
+        self.drops_by_declaration: Mapping[tuple[str, bool], str] = (
+            drops_by_declaration if drops_by_declaration is not None else {}
+        )
 
     @property
     def keys_cpras(self) -> bool:
@@ -366,6 +375,7 @@ def _route_by_union(
         lift_drops=LiftDrops.of(placed.collisions, rsid_by_site.lifted),
         placed_every_site=True,
         effect_is_alt=placed.effect_is_alt,
+        drops_by_declaration=placed.drops_by_declaration,
     )
 
 
@@ -406,6 +416,7 @@ def _settled(placed: UnionPlacement, cpra: CpraSettlement) -> UnionPlacement:
         away={**placed.away, **settled.unformed},
         lifted=placed.lifted & settled.lookup.keys(),
         effect_is_alt=settled.effect_is_alt,
+        drops_by_declaration=settled.drops_by_declaration,
     )
 
 

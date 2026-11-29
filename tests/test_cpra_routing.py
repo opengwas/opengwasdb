@@ -446,6 +446,64 @@ def test_a_declared_mismatch_is_never_hidden_by_an_undeclared_sighting(
         )
 
 
+@pytest.mark.parametrize("order", ["declared first", "undeclared first"])
+def test_sightings_that_both_drop_are_no_disagreement(genome: ByteGenome, order: str) -> None:
+    """1:3 is T. A source declaring A of A/C the reference contradicts GRCh38
+    (`ref_mismatch`); one declaring neither offers no allele GRCh38 carries
+    (`allele_not_reference`). Both drop, so nothing disagrees about what is routed: the
+    build goes on, whichever source is read first, and the routing keeps each
+    declaration's reason for the tuple, so slice 6 can count each source's rows under
+    its own. Until Pass 2 can tell a row's declaration, the key's rows are counted under
+    the declared sighting's reason, whichever source came first."""
+    declared_rows = [_association("1", 3, "A", "C", 2.0, 0.3)]
+    undeclared_rows = [_association("1", 3, "A", "C", 1.0, 0.4)]
+    pair = [
+        (_source("declares", "hg38", declared_rows), declared_rows, True),
+        (_source("silent", "hg38", undeclared_rows), undeclared_rows, False),
+    ]
+    if order == "undeclared first":
+        pair.reverse()
+    declarations = SiteDeclarations()
+    for _spec, rows, declared in pair:
+        _declared(rows, declared=declared, into=declarations)
+    assert declarations(("1", 3, "A", "C")) == (True, False)
+    routing = route_variants(
+        [spec for spec, _rows, _declared_ in pair], LiftedUnion(),
+        readers=lambda spec: _SOURCES[spec.path], cpra=CpraSettlement(genome, declarations),
+    )
+    assert routing.cpras == []
+    assert routing.drops_by_declaration == {
+        ("1:3:A:C", True): "ref_mismatch", ("1:3:A:C", False): "allele_not_reference",
+    }
+    assert routing.lifted_away == {"1:3:A:C": "ref_mismatch"}
+
+
+def test_every_site_s_drop_is_kept_by_its_declaration(genome: ByteGenome) -> None:
+    """A tuple sighted under one declaration that drops is in `drops_by_declaration`
+    too: the record slice 6 counts by is every dropped sighting, not only the disputed."""
+    rows = [_association("1", 9, "A", "G", 2.0, 0.3), _association("1", 4, "C", "T", 1.0, 0.4)]
+    routing = route_variants(
+        [_source("declares", "hg38", rows)], LiftedUnion(),
+        readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, _declared(rows, declared=True)),
+    )
+    assert routing.cpras == ["1:4:C:T"]
+    assert routing.drops_by_declaration == {("1:9:A:G", True): "ref_mismatch"}
+    assert routing.lifted_away == {"1:9:A:G": "ref_mismatch"}
+
+
+def test_a_site_with_no_declaration_is_refused_never_dropped(genome: ByteGenome) -> None:
+    """A declarations callable that answers nothing for a site would leave it settled
+    under no declaration, so neither routed nor dropped with a reason: refused."""
+    rows = [_association("1", 4, "C", "T", 2.0, 0.3)]
+    with pytest.raises(UndeclaredSighting, match="1:4:C:T"):
+        route_variants(
+            [_source("native", "hg38", rows)], LiftedUnion(),
+            readers=lambda spec: _SOURCES[spec.path],
+            cpra=CpraSettlement(genome, lambda site: ()),
+        )
+
+
 def test_sightings_that_agree_route_as_one(genome: ByteGenome) -> None:
     """1:4 is C: declared or not, C/T settles to 1:4:C:T, effect T ALT."""
     declared_rows = [_association("1", 4, "C", "T", 2.0, 0.3)]

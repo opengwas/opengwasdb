@@ -30,9 +30,12 @@
   GRCh38's strand. A site that forms no CPRA is dropped and counted under its
   `admission/17` reason (`variants.cpra.CpraDrop`, mapped from every `to_cpra` status),
   as a lift's drops are. A builder notes how each source declares each site
-  (`SiteDeclarations`); a tuple one source declares and another does not, settled two
-  ways, is refused (`DeclarationsDisagree`) until Pass 2's rows carry their
-  declaration. A CPRA routing names its keys `cpras` and refuses to call them `alids`.
+  (`SiteDeclarations`), and a site the declarations name none for is refused
+  (`UndeclaredSighting`). A tuple one source declares and another does not, admitted
+  under one and dropped under the other (or admitted two ways), is refused
+  (`DeclarationsDisagree`) until Pass 2's rows carry their declaration; one both drop
+  is routed nowhere, its rows counted under the declared sighting's reason, and each
+  sighting's reason is kept by declaration (`VariantRouting.drops_by_declaration`). A CPRA routing names its keys `cpras` and refuses to call them `alids`.
   `canonical_cpra` and `SourceSite` take the declaration and the lift with no default.
   No builder passes it yet.
 - **A CPRA build lifts an indel by its span (issue #517, ADR 0108 §3).**
