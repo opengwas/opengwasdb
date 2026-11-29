@@ -111,6 +111,7 @@ from opengwasdb.variants.routing import (
     require_observed_provenance,
     route_variants,
 )
+from opengwasdb.variants.routing.cpra import CpraSettlement
 from opengwasdb.variants.routing.keys import routing_key
 from opengwasdb.variants.routing.lift import (
     NO_LIFTED_AWAY,
@@ -487,7 +488,7 @@ def _prepare_axis(
     authority = _routing_authority(chain_file, liftover_failure_threshold, variant_reference)
     routing = route_variants(
         [row.source for row in manifest_rows], authority, n_workers=n_workers,
-        cpra=None if cpra is None else cpra.settlement,
+        cpra=None if cpra is None else CpraSettlement.noted(cpra.genome),
     )
     if routing.names.pending:
         # A Dense build drops the associations the reference does not route, so
@@ -717,7 +718,9 @@ def _spill_columns(
             every=25,
         )
     # Named by what Pass 2 really dropped, not by what the harvest found to collide.
-    record.write_lift_collisions(prepared.lift_drops.among(seen))
+    record.write_lift_collisions(
+        prepared.lift_drops.among(seen), cpra_keys=prepared.cpra is not None
+    )
     return left_out, record.finish().counts
 
 

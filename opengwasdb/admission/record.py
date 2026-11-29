@@ -142,10 +142,15 @@ class AdmissionRecord:
         self._write_part(index, gate.counts, name)
 
     def write_lift_collisions(
-        self, dropped: Iterable[tuple[str, str, str]], *, keep_existing: bool = False
+        self,
+        dropped: Iterable[tuple[str, str, str]],
+        *,
+        keep_existing: bool = False,
+        cpra_keys: bool = False,
     ) -> None:
         """Name every source site a lift collision dropped, as ``(target ALID,
-        source key, rsid)`` rows (#325), or write nothing when there are none.
+        source key, rsid)`` rows (#325), or write nothing when there are none. A 0.4.0
+        build's targets are CPRAs (``cpra_keys``), under `target_cpra` (spec §21.5).
 
         The sources are named once for the build, not once per Analysis: an
         Analysis's own log says which of its rows were dropped, and this file
@@ -164,7 +169,8 @@ class AdmissionRecord:
                 path.unlink(missing_ok=True)
             return
         self.directory.mkdir(parents=True, exist_ok=True)
-        text = "target_alid\tsource_key\trsid\n" + "".join(
+        target = "target_cpra" if cpra_keys else "target_alid"
+        text = f"{target}\tsource_key\trsid\n" + "".join(
             "\t".join(row) + "\n" for row in rows
         )
         _write_bytes(path, text.encode("utf-8"))

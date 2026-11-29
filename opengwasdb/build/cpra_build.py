@@ -8,13 +8,10 @@ the Byte Genome once per build and verifies it (`ByteGenome.verify`) before a so
 so no CPRA is formed against bytes that are not what their sidecar records (spec §2: "the one
 statement of these refusals").
 
-A `CpraBuild` then gives the two things a builder needs from it:
-
-- the routing's settlement (`settlement`): the genome, and each site's declarations as the
-  build's readers noted them in Pass 1 (`SiteDeclarations`);
-- the manifest's three 0.4.0 entries, with spec §2's JSON types: `cpra_normal_form`,
-  `provenance.reference_sequence` and `provenance.admission` (`declarations`). A Hybrid
-  writes the one `CpraDeclarations` into both of its manifests, so the two are equal.
+A `CpraBuild` then gives the manifest's three 0.4.0 entries, with spec §2's JSON types:
+`cpra_normal_form`, `provenance.reference_sequence` and `provenance.admission` (`declared`).
+A Hybrid writes the one `CpraDeclarations` into both of its manifests, so the two are equal.
+What the routing settles against is the routing's own (`CpraSettlement.noted`).
 """
 
 from __future__ import annotations
@@ -22,7 +19,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +27,6 @@ from ogquery.genome import FORMAT_NAME, FORMAT_VERSION, ByteGenome, sidecar_path
 
 from opengwasdb.admission.record import ADMISSION_RULES
 from opengwasdb.admission.rules import AdmissionCounts, Reason
-from opengwasdb.variants.routing.cpra import CpraSettlement, SiteDeclarations
 
 log = logging.getLogger(__name__)
 
@@ -63,19 +59,13 @@ class CpraDeclarations:
 
 @dataclass
 class CpraBuild:
-    """One 0.4.0 build's Byte Genome, opened and verified, and the declarations its readers
-    note in Pass 1 (`SiteDeclarations`)."""
+    """One 0.4.0 build's Byte Genome, opened and verified, and the hashes of the bytes it
+    verified."""
 
     genome: ByteGenome
     path: Path
     digest: str
     data_sha256: str
-    declarations: SiteDeclarations = field(default_factory=SiteDeclarations)
-
-    @property
-    def settlement(self) -> CpraSettlement:
-        """What the build's routing settles its sites against (`route_variants(cpra=…)`)."""
-        return CpraSettlement(self.genome, self.declarations)
 
     def declared(self, admission: Mapping[str, AdmissionCounts]) -> CpraDeclarations:
         """The manifest's three 0.4.0 entries, ``admission`` being the build's Admission
@@ -115,6 +105,9 @@ def open_cpra_build(path: str | Path) -> CpraBuild:
         )
     log.info("Byte Genome %s: verifying its bytes against its sidecar", path)
     genome.verify()
+    # TEMPORARY (epic #525): `genome.data_sha256()`, the hash of the bytes verified, once
+    # the pin carries ogquery 01e7f35 (orch/525/517-ogq-sha); until then the sidecar's value,
+    # which `verify` has just compared with the bytes.
     recorded = json.loads(sidecar_path(genome.path).read_text(encoding="utf-8"))
     return CpraBuild(genome, Path(path), genome.digest(), str(recorded["data_sha256"]))
 

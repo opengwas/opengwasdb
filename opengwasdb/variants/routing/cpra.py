@@ -138,6 +138,12 @@ class CpraSettlement:
     genome: CpraGenome
     declarations: Callable[[SourceKey], tuple[bool, ...]]
 
+    @classmethod
+    def noted(cls, genome: CpraGenome) -> CpraSettlement:
+        """A build's settlement: ``genome``, and each site's declarations as the build's
+        readers note them in Pass 1 (`SiteDeclarations`, filled by `route_variants`)."""
+        return cls(genome, SiteDeclarations())
+
 
 @dataclass(frozen=True)
 class SettledSites:

@@ -401,3 +401,36 @@ def test_the_reference_is_compared_by_each_cpra_s_alt_frequency() -> None:
     alt = alt_reference(reference, ["1:100:A:G", "1:100:G:A", "1:200:C:T"])
     # 1:100:A:G: A1 A is REF, so ALT G's frequency is 0.8; 1:100:G:A's ALT is A1, 0.2.
     assert alt.eaf == pytest.approx({"1:100:A:G": 0.8, "1:100:G:A": 0.2})
+
+
+# --- §21.5: lift_collisions.tsv names its targets by CPRA --------------------------------
+
+
+def test_a_0_4_0_lift_collision_ledger_names_its_target_cpra(
+    genome: Path, tmp_path: Path
+) -> None:
+    """`write_collision_chain` lifts hg19 1:501 and 1:1001 both to 1:5501, where the genome
+    holds T (the background: position p is "TGCA"[(p - 1) % 4]); T/C there is the CPRA
+    1:5501:T:C. Both sources are dropped, and the ledger names them under `target_cpra`."""
+    from tests.admission_helpers import lift_collision_ledger
+    from tests.lift_collision_fixtures import named_row
+    from tests.liftover_fixtures import vcf_manifest, write_collision_chain
+    from tests.residual_fixtures import write_gwas_vcf_with_eaf
+
+    rows = [
+        named_row(501, "T", "C", "rs_first"),
+        named_row(1_001, "T", "C", "rs_second"),
+        named_row(1_501, "T", "G", "rs_clean"),  # 1:6001, T: 1:6001:T:G alone
+    ]
+    vcfs = {"a": write_gwas_vcf_with_eaf(tmp_path / "a.vcf", rows)}
+    store = tmp_path / "dense.opengwasdb"
+    build_dense_from_vcf_manifest(
+        vcf_manifest(tmp_path, vcfs, assembly="hg19"), store, store_id="s", release_id="r",
+        chain_file=write_collision_chain(tmp_path / "forward.chain"), byte_genome=genome,
+    )
+    assert list(_values(store)) == ["1:6001:T:G"]
+    ledger = lift_collision_ledger(store)
+    assert ledger[0] == "target_cpra\tsource_key\trsid"
+    assert sorted(ledger[1:]) == [
+        "1:5501:T:C\t1:1001:T:C\trs_second", "1:5501:T:C\t1:501:T:C\trs_first",
+    ]

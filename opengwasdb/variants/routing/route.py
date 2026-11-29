@@ -534,7 +534,36 @@ def _settled(placed: UnionPlacement, cpra: CpraSettlement) -> UnionPlacement:
         drops_by_declaration=settled.drops_by_declaration,
         unformed=settled.unformed,
         blocked=settled.blocked,
+        collisions=_collision_targets(placed, cpra),
     )
+
+
+#: A lift collision's `target_cpra` where its one placement forms no CPRA (spec §21.5).
+NO_TARGET_CPRA = "."
+
+
+def _collision_targets(placed: UnionPlacement, cpra: CpraSettlement) -> LiftCollisions:
+    """``placed``'s lift collisions keyed by the CPRA their one placement forms, the
+    `target_cpra` a 0.4.0 `lift_collisions.tsv` names (spec §21.5), or `NO_TARGET_CPRA`
+    where it forms none. The collided sites are settled as every placed site is
+    (`settle_placement`), by their own declarations and the lift's swap of each."""
+    if not placed.collisions:
+        return {}
+    sites = {site: alid for alid, group in placed.collisions.items() for site in group}
+    settled = settle_placement(
+        sites, placed.collided_reoriented, lifted=frozenset(sites), settlement=cpra
+    )
+    out: dict[str, tuple[SourceKey, ...]] = {}
+    for alid, group in placed.collisions.items():
+        formed = {settled.lookup[site] for site in group if site in settled.lookup}
+        if len(formed) > 1:
+            raise ValueError(
+                f"the lift collision at {alid} forms {len(formed)} CPRAs "
+                f"({', '.join(sorted(formed))}): one placement forms one (spec §4.0)"
+            )
+        target = formed.pop() if formed else NO_TARGET_CPRA
+        out[target] = (*out.get(target, ()), *group)
+    return out
 
 
 def _unrouted_collisions(

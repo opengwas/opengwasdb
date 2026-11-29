@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from opengwasdb.variants.routing.keys import SourceKey, source_alid
+from opengwasdb.variants.routing.keys import SourceKey, source_alid, split_raw_site_key
 
 __all__ = [
     "SuppliedCoordinates",
@@ -117,14 +117,11 @@ def require_observed_source_cpras(
     a value is named by the routing's record alone. A lifted row's value (state 2) is the
     source's own locus, and is checked against the coordinates the sources supplied, as
     a 0.3 `source_alid` is."""
-    lifted = {cpra: source for cpra, source in origin.items() if source not in (None, cpra)}
+    lifted = {
+        cpra: source for cpra, source in origin.items() if source is not None and source != cpra
+    }
     require_observed_provenance(
-        {cpra: source_alid(_site(source)) for cpra, source in lifted.items()},
+        {cpra: source_alid(split_raw_site_key(source)) for cpra, source in lifted.items()},
         supplied, where=where,
     )
     return sum(source is not None for source in origin.values())
-
-
-def _site(source: str | None) -> SourceKey:
-    chrom, pos, ref, alt = str(source).split(":")
-    return chrom, int(pos), ref, alt
