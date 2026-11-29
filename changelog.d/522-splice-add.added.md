@@ -4,29 +4,28 @@
   The registry attests it in a splice's `--source-record` for a release completed before
   completion recorded it; it is never a build-time record. A panel with no chromosome
   directories for the ancestry is refused rather than digested as nothing.
-- **`splice-release --add INCREMENT` adds an Increment's Analyses to a Hybrid release**
-  (issue #522, ADR 0109): in one staged pass, the kept Analyses carried code for code and
-  the Increment's appended after them, `z`, `se` and `imputed` as coded, `eaf` coded once
-  under the release's plan against its EAF Baselines; the shared axis the union of the two,
-  each row named by §7's merge; Rho's kept pairs carried and the added ones estimated;
-  every derived structure rebuilt. A replace (`--drop X --add I` where I holds X) is one
-  splice. Before staging it refuses, by name, an Increment of another `format_version`,
-  one whose completion records no `ld_panel_digest`, an id rule broken, every §3 pin not
-  shared with SOURCE (its Variant Reference and reference panel by digest, rsID policy,
-  build rules, each row's assembly, completion panel and settings, Store Encoding, Dense
-  axis, `eaf_reference`, `on_panel`), an Increment built for another release, and a
-  change in the ancestry fallback. Its proof decodes every added cell against the
-  Increment's (`eaf` within half the release's step in logit) and asks every added id the
-  Increment's questions. The report gives each added Analysis's `eaf` exception share and
-  orientation verdict.
-- **`build-hybrid --increment-of SOURCE [--source-record FILE]` builds an Increment**
-  (issue #522, ADR 0109 §3): refused before a source is read where it would not be pinned
-  to SOURCE; its plan is SOURCE's `z` and `se` with `eaf` exact; each Analysis's EAF
-  orientation is verified against SOURCE's EAF Baselines (D1). **Every** Hybrid build now
-  records `provenance.build_inputs`: the sha256 of its Variant Reference and reference
-  panel, its rsID policy, its build rules (`admission/16`, `effect_consistency/1`,
-  `unassociated_off_panel/1`), each Analysis's effective assembly, and the variants its
-  rsID disputes reached.
+- **Add Analyses to a published Hybrid release without rebuilding it** (issue #522, ADR
+  0109). Build the new Analyses as an Increment of that release, complete it against the
+  release's LD panel, then splice it in:
+
+  ```
+  opengwasdb build-hybrid NEW.tsv inc-obs --increment-of RELEASE [--source-record FILE] …
+  opengwasdb complete-hybrid inc-obs inc --ld-panel … --ancestry …
+  opengwasdb splice-release RELEASE NEW_RELEASE --add inc [--drop ID …] --plan   # then without --plan
+  ```
+
+  The new release keeps the Store id, its kept Analyses answer exactly as before, and
+  each added Analysis answers as the Increment did, its `eaf` within half the release's
+  step. `--drop X --add I` where I holds X replaces X in one splice. Consequences: an
+  Increment built from other inputs, under other build rules or rsID policy, for another
+  release, or completed against another panel is refused before anything is written,
+  naming what differs; a release built before this version records none of these, and
+  an add into it needs the registry's attestation (`--source-record`). The report lists
+  every name the merge changed and each added Analysis's EAF-orientation verdict and
+  `eaf` exception share.
+- **Every `build-hybrid` records `provenance.build_inputs`** (spec §2c): the digests of
+  the inputs it read, its rsID policy and build rules, each Analysis's assembly, and the
+  variants its rsID disputes reached. Nothing a release answers changes.
 - **`ogquery>=0.8,<0.9`** (issue #522): ogquery 0.8.0's `array_differences(eaf_logit_tolerance=)`
   compares two releases' `eaf` within a bound in logit, ADR 0109 §5's D2, which a splice's
   proof of an added Analysis uses. 0.8 carries 0.7's Genotype Store ploidy
