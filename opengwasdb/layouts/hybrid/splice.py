@@ -61,7 +61,7 @@ from typing import Any
 import numpy as np
 
 from opengwasdb.completion.ancestry_filter import imputes_every_analysis
-from opengwasdb.encoding.codec import write_exact_table
+from opengwasdb.encoding.codec import coded_cells_differ, exception_values, write_exact_table
 from opengwasdb.layouts.dense.indexed_subsets import flat_column, flat_key, flat_row
 from opengwasdb.layouts.dense.rho import packed_pair_index, packed_pairs
 from opengwasdb.layouts.hybrid.complete import scatter_onto_axis
@@ -1800,14 +1800,40 @@ def _added_answer_proof(
     assert plan.add is not None
     want = projected_arrays(plan.add.path, reference, query=query_store)
     got = projected_arrays(staged, reference, query=query_store)
+    delta, rho = _half_step(plan.source), max(_rounding(want), _rounding(got))
     differences = [
-        f"added: {d}" for d in array_differences(
-            want, got, eaf_logit_tolerance=_half_step(plan.source)
-        ) if not d.startswith(_NOT_THE_INCREMENTS)
+        f"added: {d}" for d in array_differences(want, got, eaf_logit_tolerance=delta + rho)
+        if not d.startswith(_NOT_THE_INCREMENTS)
     ]
     asked = sum(len(answers) for section, answers in want.items() if section != "names")
-    return {"questions": asked, "differences": len(differences),
+    return {"questions": asked, "differences": len(differences), "eaf_delta": delta,
+            "eaf_rounding": rho,
             "new_alids_asked": len(set(reference.probed) & set(plan.added_alids))}, differences
+
+
+def _rounding(answers: Mapping[str, Any]) -> float:
+    """ρ: the largest rounding allowance of any `eaf` an answer decoded to `float32`, its
+    own local spacing in logit (`codec.exact_eaf_allowance`). The answer proof's
+    tolerance is D2's δ plus ρ: a decoded frequency is the coded logit rounded to
+    `float32`, which the cell proof compares without rounding (§5, #522)."""
+    from opengwasdb.encoding.codec import exact_eaf_allowance
+
+    found = [0.0]
+    for values in _answered_eaf(answers):
+        allowance = exact_eaf_allowance(values)
+        found.append(float(allowance.max()) if allowance.size else 0.0)
+    return max(found)
+
+
+def _answered_eaf(answers: Mapping[str, Any]) -> Iterator[np.ndarray]:
+    """Every floating `eaf` array among projected answers."""
+    for section, questions in answers.items():
+        if section == "names" or not isinstance(questions, Mapping):
+            continue
+        for answer in questions.values():
+            values = answer.get("eaf") if isinstance(answer, Mapping) else None
+            if values is not None and np.asarray(values).dtype.kind == "f":
+                yield np.asarray(values)
 
 
 #: The answers an added Analysis's are not held to the Increment's in (§8b): names, which
@@ -2040,20 +2066,21 @@ def _prove_rho(plan: SplicePlan, staged: Path) -> Iterator[str]:
 
 
 def _prove_added_dense(plan: SplicePlan, staged: Path, found: list[str]) -> int:
-    """Every added column of every Dense plane decodes to the Increment's: `z`, `se` and
-    `imputed` exactly, `eaf` within half the release's step of the Increment's exact
-    value (§8b)."""
+    """Every added column of every Dense plane holds the Increment's: `z`, `se` and
+    `imputed` exactly, `eaf` coded from the Increment's exact value, its code within 0.5
+    of the coder's quotient in float64 (`codec.coded_cells_differ`), never compared as
+    decoded `float32` frequencies (§8b)."""
     assert plan.add is not None
     increment, spliced = _decoded_planes(plan.add.path), _decoded_planes(staged)
-    half = _half_step(plan.source)
+    eaf = _AddedEaf.dense(plan, staged)
     n_rows = int(increment["imputed"].shape[0])
     rows = int(increment["imputed"].shards[0] or 1)
     for r0 in range(0, n_rows, rows):
         r1 = min(r0 + rows, n_rows)
         for name in increment:
-            want = _band(increment[name], r0, r1)
             got = _band(spliced[name], r0, r1)[:, plan.n_kept :]
-            bad = ~_eaf_within(want, got, half) if name == "eaf" else _bytes_differ(want, got)
+            want = _band(increment[name], r0, r1)
+            bad = eaf.differs(r0, r1) if name == "eaf" else _bytes_differ(want, got)
             if bad.any():
                 row, col = (int(x) for x in np.argwhere(bad)[0])
                 found.append(f"Dense {name} of added {plan.added_ids[col]} at row {r0 + row}: "
@@ -2061,14 +2088,69 @@ def _prove_added_dense(plan: SplicePlan, staged: Path, found: list[str]) -> int:
     return n_rows * len(plan.added_ids)
 
 
+@dataclass(frozen=True)
+class _AddedEaf:
+    """An added Analysis's `eaf` as the spliced release stores it, beside the exact
+    `float32` values the Increment holds (§5, §8b)."""
+
+    codes: Any
+    values: Any
+    baseline: np.ndarray | None
+    exceptions: tuple[np.ndarray, np.ndarray]
+    encoding: Any
+    n_kept: int
+    n_after: int
+
+    @classmethod
+    def dense(cls, plan: SplicePlan, staged: Path) -> _AddedEaf:
+        assert plan.add is not None
+        group, held = release_arrays(staged / "dense"), release_arrays(plan.add.path / "dense")
+        return cls(
+            codes=group["eaf"] if "eaf" in group else None,
+            values=held["eaf"] if "eaf" in held else None,
+            baseline=(np.asarray(group["eaf_baseline"][:], np.float32)
+                      if "eaf_baseline" in group else None),
+            exceptions=_table(group, "eaf_exception_index"),
+            encoding=open_store(staged).manifest.encoding, n_kept=plan.n_kept,
+            n_after=plan.n_analyses_after,
+        )
+
+    def differs(self, r0: int, r1: int) -> np.ndarray:
+        """The added cells of rows `[r0, r1)` that do not hold the Increment's value."""
+        n_added = self.n_after - self.n_kept
+        values = (np.asarray(self.values[r0:r1], np.float32) if self.values is not None
+                  else np.full((r1 - r0, n_added), np.nan, np.float32))
+        if self.codes is None:
+            return np.asarray(np.isfinite(values))
+        codes = np.asarray(self.codes[r0:r1, self.n_kept :])
+        if not self.encoding.eaf.is_residual:
+            return _bytes_differ(values, codes.astype(np.float32))
+        rows = np.arange(r0, r1, dtype=np.int64)[:, None]
+        keys = rows * self.n_after + self.n_kept + np.arange(n_added, dtype=np.int64)[None, :]
+        assert self.baseline is not None
+        return coded_cells_differ(
+            values, codes, np.broadcast_to(self.baseline[r0:r1, None], codes.shape),
+            float(self.encoding.eaf.step), exception_values(*self.exceptions, keys),
+        )
+
+
+def _table(group: Any, index_name: str) -> tuple[np.ndarray, np.ndarray]:
+    """An exact-value table's index and values; empty where the group holds none."""
+    if index_name not in group:
+        return np.empty(0, np.int64), np.empty(0, np.float32)
+    return (np.asarray(group[index_name][:], np.int64),
+            np.asarray(group[index_name.replace("_index", "_value")][:], np.float32))
+
+
 def _prove_added_overflow(plan: SplicePlan, staged: Path, spaces: CellSpaces) -> Iterator[str]:
     """Every added Overflow segment reads as the Increment's, its variants through the
-    Increment's map: `z`, `se` and the status exactly, `eaf` within half a step (§8b)."""
+    Increment's map: `z`, `se` and the status exactly, `eaf` coded from the Increment's
+    exact value (`codec.coded_cells_differ`, §8b)."""
     from ogquery.associations.cells import Cells
 
     assert plan.add is not None and plan.increment_map is not None
     increment, spliced = _overflow_reader(plan.add.path), _overflow_reader(staged)
-    own, half = release_spaces(plan.add.path), _half_step(plan.source)
+    own = release_spaces(plan.add.path)
     for j, aid in enumerate(plan.added_ids):
         want = increment.read(Cells.analysis(j), expect_spaces=own)
         got = spliced.read(Cells.analysis(plan.n_kept + j), expect_spaces=spaces)
@@ -2080,8 +2162,35 @@ def _prove_added_overflow(plan: SplicePlan, staged: Path, spaces: CellSpaces) ->
         for name in ("z", "se", "status"):
             if _bytes_differ(np.asarray(getattr(want, name)), np.asarray(getattr(got, name))).any():
                 yield f"Overflow {name} of added {aid}: its segment differs from the Increment's"
-        if (~_eaf_within(np.asarray(want.eaf), np.asarray(got.eaf), half)).any():
-            yield f"Overflow eaf of added {aid}: beyond half a step of the Increment's"
+    yield from _added_overflow_eaf(plan, staged)
+
+
+def _added_overflow_eaf(plan: SplicePlan, staged: Path) -> Iterator[str]:
+    """Each added segment's stored `eaf` against the Increment's exact values."""
+    assert plan.add is not None
+    group, held = release_arrays(staged)["ragged"], release_arrays(plan.add.path)["ragged"]
+    encoding = open_store(staged).manifest.encoding
+    if "eaf" not in group:
+        if "eaf" in held and np.isfinite(np.asarray(held["eaf"][:], np.float32)).any():
+            yield "Overflow eaf: the Increment's frequencies are not held"
+        return
+    offsets = np.asarray(group["offsets"][:], np.int64)
+    first = int(offsets[plan.n_kept])
+    codes = np.asarray(group["eaf"][first:])
+    values = (np.asarray(held["eaf"][:], np.float32) if "eaf" in held
+              else np.full(len(codes), np.nan, np.float32))
+    if not encoding.eaf.is_residual:
+        bad = _bytes_differ(values, codes.astype(np.float32))
+    else:
+        variants = np.asarray(group["variant_index"][first:], np.int64)
+        baseline = np.asarray(group["eaf_baseline"][:], np.float32)[variants]
+        exceptions = exception_values(*_table(group, "eaf_exception_index"),
+                                      first + np.arange(len(codes), dtype=np.int64))
+        bad = coded_cells_differ(values, codes, baseline, float(encoding.eaf.step), exceptions)
+    for ordinal in np.flatnonzero(bad)[:1]:
+        segment = int(np.searchsorted(offsets, first + ordinal, side="right") - 1)
+        yield (f"Overflow eaf of added {plan.added_ids[segment - plan.n_kept]} at ordinal "
+               f"{first + int(ordinal)}: not coded from the Increment's value")
 
 
 def _half_step(source: Path) -> float:
@@ -2097,20 +2206,6 @@ def _bytes_differ(want: np.ndarray, got: np.ndarray) -> np.ndarray:
                        else want.shape, dtype=bool)
     bits = f"u{want.dtype.itemsize}"
     return np.asarray(want.view(bits) != got.view(bits))
-
-
-def _eaf_within(want: np.ndarray, got: np.ndarray, half: float) -> np.ndarray:
-    """Each cell whose decoded frequency is the exact one's, absence for absence, or
-    within `half` of it in logit: the coding's half step, plus the `float32` rounding of
-    the decoded frequency, at most a few ulp of it (§5)."""
-    if want.shape != got.shape:
-        return np.zeros(want.shape, dtype=bool)
-    a, b = np.asarray(want, np.float64), np.asarray(got, np.float64)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        distance = np.abs(np.log(b / (1 - b)) - np.log(a / (1 - a)))
-        rounding = 8 * float(np.finfo(np.float32).eps) / (a * (1 - a))
-    same = (np.isnan(a) & np.isnan(b)) | (a == b)
-    return np.asarray(same | (np.isfinite(distance) & (distance <= half + rounding)))
 
 
 # ── the operation ─────────────────────────────────────────────────────────────
