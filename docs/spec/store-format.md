@@ -795,12 +795,16 @@ Signed statistics follow the projected alleles, so a lift that swaps which allel
 is `A1` flips them (§5).
 
 A multi-base substitution is placed by its whole span (issue #479, ADR 0108 §3):
-the span must lie in one chain block, so every one of its bases must map, on one
-contig and one strand, each the next base along from the one before in the strand's
-direction (`span_lift.span_target`); it is stored at the span's leftmost base. A
-block boundary always breaks that run, by a source base the chain does not map or by
-two adjacent bases mapped apart, so checking every base, not the two ends, is what
-holds a span to one block. On a reverse-strand block its alleles read the other way
+the span must lie in one chain block, and it is stored at the span's leftmost base.
+A build's lift asks the chain which block holds each end, and places the span only
+when one block of one chain holds both (`span_lift.span_in_one_block`), the rule an
+indel's span is placed by too (#517): two chains that meet with no gap do not make one
+block. The LD import, which has only where each base landed, requires every base to
+map, on one contig and one strand, each the next base along from the one before in
+the strand's direction (`span_lift.span_target`): a block boundary within one chain
+always breaks that run, by a source base the chain does not map or by two adjacent
+bases mapped apart, so checking every base, not the two ends, holds its span to one
+block. On a reverse-strand block its alleles read the other way
 along, so hg19 `2:1000:AC:GT` there is stored with `GT` for `AC` and `AC` for `GT`.
 A span the chain breaks or carries across a block boundary is placed nowhere, and
 counts as a lift failure. The engine's build lift never lifts an indel: it refuses

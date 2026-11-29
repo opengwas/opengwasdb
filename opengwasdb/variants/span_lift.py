@@ -11,11 +11,14 @@ would miss a boundary whose source and target gaps are equal. On a reverse-stran
 block the target reads the source's bases on the other strand and the other way
 along, so an allele is reverse-complemented, which for one base is its complement.
 
-Every lift that places a multi-base allele calls these two: the builders'
-(`opengwasdb.build.liftover`), the GWAS-VCF resolver's projection
-(`opengwasdb.readers.gwas_vcf.project_lifted_alleles`) and the LD import's
-(`opengwasdb.ld.build.importing.lift`). Positions are whatever base the caller
-uses, 0 or 1, so long as every base uses the same one.
+A lift that has the chain's blocks asks the block itself (`span_in_one_block`): both
+ends in one block of one chain, which is the builders' rule for an indel and a
+substitution alike (`opengwasdb.build.liftover`, `place_indel_span`). One that has only
+where each base landed (the LD import's, `opengwasdb.ld.build.importing.lift`) asks
+`span_target`. The GWAS-VCF resolver's projection
+(`opengwasdb.readers.gwas_vcf.project_lifted_alleles`) and every lift reverse-complement
+with `reverse_complement`. `span_target`'s positions are whatever base the caller uses,
+0 or 1, so long as every base uses the same one.
 """
 
 from __future__ import annotations
@@ -209,19 +212,35 @@ def _span_drop(status: CpraStatus) -> SpanDrop:
             assert_never(status)
 
 
+def span_in_one_block(
+    blocks: BlockLookup, chrom: str, pos: int, length: int
+) -> MappedBase | None:
+    """Where a lift places the ``length`` source bases from the 1-based ``pos``:
+    ``(target contig, bare of any `chr`, the span's leftmost 1-based position, strand)``,
+    or None. The one placement rule for a span of several bases (ADR 0108 §3): one chain
+    block holds both its ends, so it lies whole in that block. Every lift that places a
+    multi-base allele by a chain's blocks calls it: an indel's (`place_indel_span`) and a
+    substitution's (`opengwasdb.build.liftover`)."""
+    first, last = pos - 1, pos - 1 + length - 1
+    block = blocks(chrom, first)
+    if block is None or blocks(chrom, last) != block:
+        return None
+    target = block.target[3:] if block.target.lower().startswith("chr") else block.target
+    leftmost = min(block.target_of(first), block.target_of(last))
+    return target, leftmost + 1, block.strand
+
+
 def _placed_span(
     blocks: BlockLookup, chrom: str, pos: int, length: int
 ) -> tuple[str, int, str] | SpanDrop:
     """``(target contig label, 1-based leftmost position, strand)`` of the span, or why not."""
-    first, last = pos - 1, pos - 1 + length - 1
-    block = blocks(chrom, first)
-    if block is None or blocks(chrom, last) != block:
+    placed = span_in_one_block(blocks, chrom, pos, length)
+    if placed is None:
         return SpanDrop.LIFT_UNMAPPED
-    target = block.target[3:] if block.target.lower().startswith("chr") else block.target
+    target, leftmost, strand = placed
     if not is_primary_contig(target):
         return SpanDrop.LIFT_OFF_PRIMARY
-    leftmost = min(block.target_of(first), block.target_of(last))
-    return normalise_chromosome(target), leftmost + 1, block.strand
+    return normalise_chromosome(target), leftmost, strand
 
 
 def _anchor_base(seq: ReferenceSequence, chrom: str, start1: int) -> str | None:

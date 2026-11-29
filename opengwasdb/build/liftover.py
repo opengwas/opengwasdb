@@ -37,7 +37,7 @@ from opengwasdb.variants.span_lift import (
     place_indel_span,
     pyliftover_blocks,
     reverse_complement,
-    span_target,
+    span_in_one_block,
 )
 
 log = logging.getLogger(__name__)
@@ -379,20 +379,13 @@ def _refusal(indels: list[SourceVariantKey], from_build: str, to_build: str) -> 
 def _place_span(engine: Any, chrom: str, pos: int, length: int) -> tuple[str, int, str] | None:
     """Where the chain puts the ``length`` bases from ``pos``: ``(bare chrom, the span's
     leftmost 1-based position, strand)``, or ``None``. A one-base variant is `_place`'s.
-    A longer one is placed by `span_target`, the span rule every lift shares, from where
-    each of its bases lands: a span the chain breaks, or carries across a chain-block
-    boundary, is placed nowhere rather than by its first base (#479, ADR 0108 §3)."""
-    first = _place(engine, chrom, pos)
-    if first is None or length == 1:
-        return first
-    bases = [first]
-    for offset in range(1, length):
-        base = _place(engine, chrom, pos + offset)
-        if base is None:
-            return None
-        bases.append(base)
-    placed = span_target(bases)
-    return None if isinstance(placed, str) else placed
+    A longer one is placed by the rule every span shares, an indel's included
+    (`span_in_one_block`): one chain block holds both its ends. A span the chain breaks,
+    or carries across a block boundary or from one chain into another, is placed
+    nowhere rather than by its first base (#479, #517, ADR 0108 §3)."""
+    if length == 1:
+        return _place(engine, chrom, pos)
+    return span_in_one_block(pyliftover_blocks(engine), chrom, pos, length)
 
 
 def _place(engine: Any, chrom: str, pos: int) -> tuple[str, int, str] | None:

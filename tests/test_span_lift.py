@@ -16,6 +16,7 @@ from opengwasdb.ld.build.importing.lift import SourceVariant, _mapped
 from opengwasdb.variants.span_lift import (
     ALLELE_SPAN,
     CONTIG_OR_STRAND,
+    pyliftover_blocks,
     reverse_complement,
     span_target,
 )
@@ -45,6 +46,35 @@ def _run(contig: str, positions: list[int], strand: str) -> list[tuple[str, int,
 )
 def test_a_span_lands_whole_or_nowhere(bases, expected) -> None:
     assert span_target(bases) == expected
+
+
+def test_a_substitution_across_two_chains_is_not_placed(tmp_path: Path) -> None:
+    """One placement rule for every span (ADR 0108 §3): its two ends in one chain block.
+    Two chains meet at 0-based source 110: [0, 110) -> [0, 110) and [110, 2000) ->
+    [110, 2000). Every base of the 1-based hg19 span 110-111 lands next to the one
+    before, on one contig and strand, so the per-base rule alone would place it at
+    ('1', 110, '+'); but its ends lie in two chains' blocks, so it is placed nowhere, as
+    an indel across them is. A substitution inside one chain is placed."""
+    chain = tmp_path / "two_chains.chain"
+    size = 10_000
+    chain.write_text(
+        f"chain 1000 chr1 {size} + 0 110 chr1 {size} + 0 110 1\n110\n\n"
+        f"chain 900 chr1 {size} + 110 2000 chr1 {size} + 110 2000 2\n1890\n\n",
+        encoding="utf-8",
+    )
+    across, inside = ("1", 110, "AC", "GT"), ("1", 1_100, "AC", "GT")
+    engine = LiftOver(str(chain))
+    # Fixture first: the span's bases land side by side, from two chains.
+    mapped = [engine.convert_coordinate("chr1", p) for p in (109, 110)]
+    assert [(m[0][1], m[0][2]) for m in mapped] == [(109, "+"), (110, "+")]
+    assert span_target([("1", 110, "+"), ("1", 111, "+")]) == ("1", 110, "+")
+    blocks = pyliftover_blocks(engine)
+    assert blocks("1", 109) != blocks("1", 110)
+
+    lifted, attempts, failures = lifted_rows([across, inside], chain_file=chain)
+    assert (attempts, failures) == (2, 1)
+    assert list(lifted) == [inside]
+    assert (lifted[inside].chromosome, lifted[inside].position) == ("1", 1_100)
 
 
 def test_a_span_across_two_chain_blocks_is_not_placed(tmp_path: Path) -> None:

@@ -46,7 +46,11 @@
   `lift_off_primary`, a REF GRCh38 does not carry `lift_reference_mismatch`, a span
   with no base to re-anchor on `allele_not_reference` (`SpanDrop`), and the reason
   reaches Admission. An SNV or substitution the chain places nowhere is
-  `lift_unmapped` too, not `off_axis` (spec §4.1). Without a byte genome (a 0.3 build)
+  `lift_unmapped` too, not `off_axis` (spec §4.1). A build's lift places a
+  multi-base substitution by the same block rule as an indel
+  (`span_lift.span_in_one_block`: both ends in one block of one chain), so a span
+  across two chains that meet with no gap, which every base mapping side by side let
+  through, is not placed. Without a byte genome (a 0.3 build)
   an hg19 indel still refuses the lift.
 - **The union's SNVs are settled in bulk** (`variants.cpra.settle_snvs`): ogquery's
   `to_cpra_snvs`, once per primary contig, reads each distinct position once and
