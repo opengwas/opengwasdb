@@ -207,14 +207,22 @@ def _column_indexes(
             f"{path}: no column {', '.join(missing)}; its columns are {', '.join(header)}. "
             "Name them with --chr-column, --pos-column, --a1-column, --a2-column, --ref-column"
         )
-    _require_distinct(path, header, list(wanted.values()))
+    # The REF column may be the a1 or a2 column itself (a source's REF is its other allele).
+    _require_distinct(path, header, list(columns.values()))
+    if ref_column in (columns["chr"], columns["pos"]):
+        raise TableError(f"{path}: the REF column {ref_column!r} is the chromosome or position")
+    _require_unique_in_header(path, header, list(wanted.values()))
     return {role: header.index(name) for role, name in wanted.items()}
 
 
 def _require_distinct(path: Path, header: list[str], names: list[str]) -> None:
-    """The named columns are different columns, each once in the header."""
+    """The named columns are different columns."""
     if len(set(names)) != len(names):
         raise TableError(f"{path}: one column is named for two roles: {', '.join(names)}")
+
+
+def _require_unique_in_header(path: Path, header: list[str], names: list[str]) -> None:
+    """Each named column is in the header once."""
     twice = [name for name in names if header.count(name) > 1]
     if twice:
         raise TableError(f"{path}: the header names column {twice[0]!r} more than once")

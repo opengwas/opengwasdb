@@ -162,3 +162,16 @@ def test_a_gzipped_table_is_read(tmp_path: Path, genome_path: Path) -> None:
     result = _run(str(zipped), "--byte-genome", str(genome_path))
     assert result.exit_code == 0, result.output
     assert result.stdout.splitlines()[1].split("\t")[4:] == ["1:1:G:A", "G", "A", "true", "ok"]
+
+
+def test_the_ref_column_may_be_the_a2_column(tmp_path: Path, genome_path: Path) -> None:
+    # A source's REF is its other allele: `ref` is a2 and the declaration both.
+    table = _table(tmp_path / "in.tsv", ["chr", "pos", "alt", "ref"], [("1", "1", "A", "G")])
+    result = _run(str(table), "--byte-genome", str(genome_path), "--a1-column", "alt",
+                  "--a2-column", "ref", "--ref-column", "ref", "--prefix", "ogdb_")
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[1].split("\t")[4:] == ["1:1:G:A", "G", "A", "true", "ok"]
+    # ... but one column cannot be both the chromosome and the position.
+    clash = _run(str(table), "--byte-genome", str(genome_path), "--pos-column", "chr",
+                 "--a1-column", "alt", "--a2-column", "ref")
+    assert clash.exit_code == 1 and "two roles" in clash.stderr
