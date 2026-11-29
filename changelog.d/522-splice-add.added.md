@@ -32,8 +32,11 @@
   pass a build's SE gates under the release's range (exceptions within 2% of its SEs, worst
   relative SE error within 1%), or the add is refused before anything is written, naming
   it, the gate and the value; an added Analysis with no EAF at an SE's cell is refused. Its
-  SEs answer within half the release's `se` step, in **log** space, of the Increment's;
-  the fit and measurements are in the report and the lineage entry (`se_fit`).
+  SEs answer within half the release's `se` step, in **log** space, of the Increment's
+  exact ones; the fit and measurements are in the report and the lineage entry (`se_fit`).
+  The Increment of such a release carries its SEs exactly (`se_exact`, beside its
+  `float16` plane), so every added exception holds the source's value: rebuild an
+  Increment made before this version, which the splice refuses.
 - **Every `build-hybrid` records `provenance.build_inputs`** (spec §2c): the digests of
   the inputs it read, its rsID policy and build rules, each Analysis's assembly, and the
   variants its rsID disputes reached. Nothing a release answers changes.

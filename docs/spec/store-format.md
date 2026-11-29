@@ -331,6 +331,16 @@ made (§21.1), and completion carries it.
 An Increment (`build-hybrid --increment-of`) also records `increment_of`: the `store_id` and
 `release_id` of the release it was built for.
 
+An Increment of a release whose `se` is `int8_residual` also carries **`se_exact`**: every
+SE at the source's `float32` (§6a, #355), NaN where `se` holds none, beside its `float16`
+`se` plane, whose values are its `float16` rounding. It is `dense/data.zarr/se_exact`
+(variant × Analysis, the Dense plane's role and layout) and `data.zarr/ragged/se_exact`
+(one per association, an association sequence's), written by the build from the values it
+holds until its plan is chosen and carried by its completion, a kept fill at its `float32`
+(ADR 0109 §3, §5). A splice codes each added SE from it, and refuses an Increment of such a
+release that carries none; a splice writes none into the release it publishes, and no
+other release holds it. A reader ignores it: `se` is the plane the plan declares.
+
 ## 3. Identity and terminology
 
 An **Analysis** is one statistical analysis of one Trait. An Analysis produces associations between that Trait and variants.

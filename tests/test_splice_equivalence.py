@@ -32,8 +32,9 @@ JSON file the module writes: which of the cases left to real data it reached, wi
 
 **`se`, difference 9 (ruling 10).** Where a release's `se` is `int8_residual`, every SE is
 compared decoded, in log, within both releases' SE error bounds: a residual plane's half
-step, plus the `float16` rounding an added Analysis's exact SE took in the Increment, plus
-each decoded `float32`'s own spacing; a `float16` plane's own rounding. So an added
+step, every cell of it, an added Analysis's included, coded from the exact value (the
+Increment's `se_exact`), plus each decoded `float32`'s own spacing; a `float16` plane's own
+rounding; and on an imputed cell each release's input bound (`_input_bound`). So an added
 Analysis's coefficients and codes may differ from the union's, and so may a kept one's,
 whose cells decode against the release's EAF; kept SE stays `R_B`'s byte for byte. The
 union's `se` plan may differ too (another range, or `float16`): permitted, and recorded in
@@ -259,7 +260,7 @@ def _input_bound(release: Path, inputs: np.ndarray, from_increment: bool) -> flo
     Each input's own bound, at that input: a residual plane's half step (completion keeps
     its source's plan); a `float16` value's rounding, half its `float16` spacing,
     subnormals included; and for an added Analysis, whose inputs were the Increment's
-    `float16` and are held here coded from them, a whole `float16` spacing at the held
+    `float16` and are held here coded from their exact values, a whole `float16` spacing at the held
     value, which bounds half the spacing at the Increment's whatever binade the coding
     crossed. Plus the `float32` a reader decodes each to, half its spacing. 0 for no
     input."""
@@ -1354,7 +1355,7 @@ def test_an_added_se_moved_past_the_bound_is_a_difference(
     releases: dict[str, Path], tmp_path: Path
 ) -> None:
     """Through `dense_differences`: one of `b`'s SE codes moved two steps, past R_B's half
-    step, the `float16` rounding and the union's, is exactly the difference it finds.
+    step and the union's, is exactly the difference it finds.
     Moved one step it could stay within the bound where the cell sat half a step off."""
     import shutil
 
