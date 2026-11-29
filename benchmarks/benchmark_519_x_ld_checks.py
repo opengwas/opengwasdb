@@ -25,7 +25,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-
 from ogquery.ld.query.ldstore import LDStore
 from ogquery.ld.query.ldstore import open as open_ld
 
