@@ -344,3 +344,52 @@ def test_a_nan_relative_error_fails_its_gate() -> None:
                          SeExceptionCounts.zeros(1))
     with pytest.raises(AddRefused, match="x: its worst relative SE error is nan"):
         _refuse_gates(["x"], measured, 0.5)
+
+
+def _edited_record(seed: Path, directory: Path, edit: Any) -> Path:
+    """A copy of the seed with its Dense `completion.se_exceptions` record edited."""
+    import shutil
+
+    copy = Path(shutil.copytree(seed, directory / seed.name))
+    path = copy / "dense" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    edit(manifest["provenance"]["completion"]["se_exceptions"])
+    path.write_text(json.dumps(manifest))
+    return copy
+
+
+@pytest.mark.parametrize("adding", [False, True])
+def test_a_malformed_se_exceptions_record_is_refused_before_any_write(
+    seed: Path, increment: Path, tmp_path: Path, adding: bool
+) -> None:
+    """An `analyses` that is not a list of entries cannot be filtered or joined, and its
+    `over_budget` cannot be taken again: refused by name, for a drop as for an add."""
+    from opengwasdb.layouts.hybrid.splice import plan_splice
+
+    def malformed(record: dict[str, Any]) -> None:
+        record["analyses"] = {entry["analysis_id"]: entry for entry in record["analyses"]}
+
+    source = _edited_record(seed, tmp_path, malformed)
+    with pytest.raises(SpliceError, match="completion.se_exceptions is malformed"):
+        plan_splice(source, add=increment if adding else None, drop=["a"])
+
+
+def test_a_drop_takes_over_budget_again_over_the_kept(seed: Path, tmp_path: Path) -> None:
+    """`over_budget` lists ids, not records: a drop of an Analysis over the budget leaves
+    it out, as the entries' filter does, and a kept one over it stays listed."""
+    from opengwasdb.encoding import SE_EXCEPTION_BUDGET
+
+    def over(record: dict[str, Any]) -> None:
+        for entry in record["analyses"]:
+            if entry["analysis_id"] in ("a", "c"):
+                entry["n_exceptions"] = entry["n_se"]
+        record["over_budget"] = ["a", "c"]
+
+    source = _edited_record(seed, tmp_path, over)
+    destination = tmp_path / "dropped.opengwasdb"
+    splice_release(source, destination, drop=["a"], ld_stores=EUR,
+                   indexed_subsets={SUBSET: SubsetInput(subset_list(seed.parent), "skip")})
+    record = json.loads((destination / "dense" / "manifest.json").read_text())[
+        "provenance"]["completion"]["se_exceptions"]
+    assert [e["analysis_id"] for e in record["analyses"]] == ["b", "c", "d", "e"]
+    assert record["over_budget"] == ["c"] and record["budget"] == SE_EXCEPTION_BUDGET

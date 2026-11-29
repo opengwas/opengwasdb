@@ -30,7 +30,7 @@ Analysis's entry, counted from these codes (`completion_se_exceptions`).
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -91,17 +91,34 @@ def fit_added_se(
                    tuple(se_exception_record(measured.dense, list(ids))["analyses"]))
 
 
-def completion_se_exceptions(record: Any) -> Any:
-    """A joined `completion.se_exceptions` record with its budget verdict taken again over
-    every entry it now holds, so an added Analysis over the budget is listed (#301)."""
+#: What each `completion.se_exceptions` entry counts (`se_exception_record`).
+_COUNTED = ("n_se", "n_exceptions", "n_imputed_se", "n_imputed_exceptions")
+
+
+def se_exception_entries(record: Any) -> list[dict[str, Any]]:
+    """A `completion.se_exceptions` record's per-Analysis entries, or a refusal: a record
+    whose `analyses` is not a list of entries carrying an `analysis_id` and every count
+    cannot be filtered or joined, and its `over_budget` cannot be taken again."""
+    entries = record.get("analyses") if isinstance(record, Mapping) else None
+    if not isinstance(entries, list) or not all(
+            isinstance(e, Mapping) and {"analysis_id", *_COUNTED} <= set(e) for e in entries):
+        raise AddRefused(
+            "provenance completion.se_exceptions is malformed: its analyses is not a list of "
+            f"entries with an analysis_id and {', '.join(_COUNTED)} ({str(entries)[:80]}), so "
+            "a splice cannot carry it (ADR 0109 §4)")
+    return entries
+
+
+def completion_se_exceptions(record: Any) -> dict[str, Any]:
+    """A `completion.se_exceptions` record, filtered or joined, with its budget verdict
+    taken again over every entry it now holds: an added Analysis over the budget is
+    listed, and a dropped one is not (#301). A malformed record is refused."""
     from opengwasdb.completion.se_exceptions import se_exception_record
 
-    if not isinstance(record, dict) or not isinstance(record.get("analyses"), list):
-        return record
-    entries = record["analyses"]
+    entries = se_exception_entries(record)
     counts = SeExceptionCounts(*(
         np.array([entry[key] for entry in entries], dtype=np.int64)
-        for key in ("n_se", "n_exceptions", "n_imputed_se", "n_imputed_exceptions")))
+        for key in _COUNTED))
     return se_exception_record(counts, [entry["analysis_id"] for entry in entries])
 
 
@@ -214,4 +231,4 @@ def _refuse_gates(ids: Sequence[str], measured: _Measured, residual_range: float
             + "; ".join(found))
 
 
-__all__ = ["AddedSe", "completion_se_exceptions", "fit_added_se"]
+__all__ = ["AddedSe", "completion_se_exceptions", "fit_added_se", "se_exception_entries"]

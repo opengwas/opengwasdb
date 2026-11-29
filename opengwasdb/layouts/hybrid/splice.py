@@ -86,6 +86,7 @@ from opengwasdb.layouts.hybrid.splice_se import (
     AddedSe,
     completion_se_exceptions,
     fit_added_se,
+    se_exception_entries,
 )
 from opengwasdb.layouts.ragged.zarr_csr import analyses_spanning
 from opengwasdb.model.analyses import write_analyses
@@ -393,6 +394,7 @@ def plan_splice(
     path = Path(source).resolve()
     fingerprint = release_fingerprint(path)
     root = _refuse_source(path)
+    _refuse_malformed_se_exceptions(path)
     table = _analyses_in_order(root)
     ids = tuple(row["analysis_id"] for row in table.rows)
     side = None if add is None else _added(root, table, Path(add).resolve(), drop, source_record)
@@ -1522,6 +1524,7 @@ def _stamp_manifests(
         provenance = _kept_provenance(data.get("provenance", {}), plan, kept_ids)
         if plan.add is not None:
             provenance = _added_provenance(provenance, plan, path.relative_to(staged))
+        _retake_se_exceptions(provenance)
         provenance["n_analyses"] = plan.n_analyses_after
         provenance["lineage"] = [*provenance.get("lineage", []), entry]
         _unknown_dispute_count(provenance)
@@ -1584,9 +1587,6 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
         orientation={key: verified[key] for key in ("method", "reference_id") if key in verified},
         attested_assembly=plan.add.pins.attested.get("source_assembly"),
     ))
-    if "se_exceptions" in out.get("completion", {}):
-        out["completion"]["se_exceptions"] = completion_se_exceptions(
-            out["completion"]["se_exceptions"])
     if BUILD_INPUTS not in theirs:
         return out
     inputs = out.setdefault(BUILD_INPUTS, {})
@@ -1597,6 +1597,25 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
              *theirs.get(BUILD_INPUTS, {}).get("rsid_disputes", {}).get("alids", ())}
     inputs["rsid_disputes"] = {"n_keys": None, "alids": sorted(alids)}
     return out
+
+
+def _retake_se_exceptions(provenance: dict[str, Any]) -> None:
+    """`completion.se_exceptions`, its entries filtered to the kept (and an add's joined),
+    with its `over_budget` taken again over them, a drop's included: a list of ids, which
+    filtering by record leaves as it was (#301)."""
+    completion = provenance.get("completion", {})
+    if "se_exceptions" in completion:
+        completion["se_exceptions"] = _as_refusal(completion_se_exceptions,
+                                                  completion["se_exceptions"])
+
+
+def _refuse_malformed_se_exceptions(path: Path) -> None:
+    """Refuse, before anything is staged, a SOURCE whose Dense `completion.se_exceptions`
+    no splice can filter or join (`splice_se.se_exception_entries`)."""
+    completion = _manifest(path / "dense" / "manifest.json").get("provenance", {}).get(
+        "completion", {})
+    if "se_exceptions" in completion:
+        _as_refusal(se_exception_entries, completion["se_exceptions"])
 
 
 def _with_added_se(
