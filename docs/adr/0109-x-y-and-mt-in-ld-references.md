@@ -122,6 +122,10 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
    - The MAC filter and `a1_frequency` count over copies.
 
    A one-copy sample holding any dosage but 0 or 2 is refused, naming the record and the sample.
+   A pgen made by `conversion.x_steps` (decision 3) has already set a male's non-PAR
+   heterozygote missing (`--set-invalid-haploid-missing`), so this refusal cannot fire for it:
+   the missing call meets build-inputs §7's refusal of any missing call instead. The one-copy
+   refusal stays for a pgen made by any other route.
 
 2. **Ploidy zones** (`opengwasdb.variants.ploidy`, the one owner of the boundaries and of the
    non-autosome set). *Taken in implementation.* Each position is in one zone:
@@ -147,7 +151,9 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
      build-inputs); then `--merge-par`, which puts the PARs back on `X` with their X positions.
      plink2's hg38 bounds are `X_PARS` (`tests/ld/test_x_conversion.py`, real plink2).
    - On EUR's phased-v2 PAR1 BCF, 102,148 records went in and 102,148 variants on `X` came out,
-     none relabelled, with 1,427,481 male PAR heterozygous calls kept. A 1 Mb non-PAR slice
+     none relabelled, with 1,427,481 male PAR heterozygous calls kept. Record by record, the
+     output's POS, REF and ALT equal the source's, in order: all 102,148, and all 123,394 for
+     PAR1 with a non-PAR slice concatenated. A 1 Mb non-PAR slice
      (21,246 records) holds no male heterozygote, so nothing was set missing (#519 round 8).
    - The three phased v2 X BCFs (PAR1, non-PAR, PAR2) are concatenated in that order into one X
      fileset before conversion.

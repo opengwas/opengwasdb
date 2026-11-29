@@ -18,13 +18,15 @@ a PAR variant on X, and converted by `opengwasdb.ld.build.conversion.convert_x` 
 off, a male's heterozygote outside them set missing, the PARs merged back onto X) with
 `--update-sex` from `scripts/ld/make_sex_file.py`'s file (`$OPENGWASDB_LD_KEEP/sex.tsv`), since
 the build counts a male's one X copy. v2 has no Y or MT.
-The command is `opengwasdb.ld.build.conversion.conversion_args`, build-inputs §3's, with the
-panel's unrelated keep file (§10, ADR 0088 decision 11); this script adds only plink2's threads
-and memory. A fileset is current only when its stamp (`<prefix>.stamp.json`,
-`conversion.stamp_matches`) records today's command, source checksum, keep file hash and plink2
-version. The stamp is written after plink2 exits 0 and the fileset holds exactly the keep file's
-samples, so a conversion that failed, or was cut short, has none and is converted again. A
-conversion that finishes with other samples than the keep file's stops the run.
+An autosome's command is `opengwasdb.ld.build.conversion.conversion_args`, build-inputs §3's;
+X is converted in three plink2 steps (`conversion.x_steps`: `--split-par hg38`, then
+`--set-invalid-haploid-missing`, then `--merge-par`). Each runs with the panel's unrelated keep
+file (§10, ADR 0088 decision 11); this script adds only plink2's threads and memory. A fileset
+is current only when its stamp (`<prefix>.stamp.json`, `conversion.stamp_matches`) records
+today's commands (every X step), source checksum, keep file hash and plink2 version. The stamp
+is written after plink2 exits 0 and the fileset holds exactly the keep file's samples, so a
+conversion that failed, or was cut short, has none and is converted again. A conversion that
+finishes with other samples than the keep file's stops the run.
 
 The LD Stores and Genotype Stores are built from these filesets in opengwas/opengwasdb-stores
 (`pixi run ld-stores build`, `tools/ld-stores/`; opengwasdb-stores#541), which runs
