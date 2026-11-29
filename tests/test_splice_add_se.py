@@ -331,3 +331,16 @@ def test_an_added_analysis_is_fitted_on_its_observed_cells_only(
     assert np.abs(observed - everything).max() > 1e-4
     row = release_arrays(imputing["path"] / "dense")["se_coefficients"][-1]
     np.testing.assert_allclose(row, observed, rtol=1e-5, atol=1e-6)
+
+
+def test_a_nan_relative_error_fails_its_gate() -> None:
+    """A gate passes a value within its budget and nothing else: a NaN worst error fails,
+    as a build's `_decide_se` fails one, and the refusal names it."""
+    from opengwasdb.encoding.se_counts import SeExceptionCounts
+    from opengwasdb.layouts.hybrid.splice_add import AddRefused
+    from opengwasdb.layouts.hybrid.splice_se import _Measured, _refuse_gates
+
+    measured = _Measured(np.array([100]), np.array([0]), np.array([float("nan")]),
+                         SeExceptionCounts.zeros(1))
+    with pytest.raises(AddRefused, match="x: its worst relative SE error is nan"):
+        _refuse_gates(["x"], measured, 0.5)

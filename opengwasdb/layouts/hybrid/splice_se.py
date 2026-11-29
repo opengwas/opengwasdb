@@ -191,7 +191,9 @@ class _Measured:
 
 
 def _refuse_gates(ids: Sequence[str], measured: _Measured, residual_range: float) -> None:
-    """Each added Analysis over a build's per-Analysis SE gate, by name, gate and value."""
+    """Each added Analysis over a build's per-Analysis SE gate, by name, gate and value. A
+    value that is not within its budget fails, a NaN included, as a build's `_decide_se`
+    fails one."""
     from opengwasdb.store_reader.encoding.plan import (
         SE_EXCEPTION_BUDGET,
         SE_RELATIVE_ERROR_BUDGET,
@@ -201,10 +203,10 @@ def _refuse_gates(ids: Sequence[str], measured: _Measured, residual_range: float
     found = [f"{aid}: {int(measured.exceptions[i])} of its {int(measured.cells[i])} SEs are "
              f"exact exceptions, a fraction of {fractions[i]:.6g}, over SE_EXCEPTION_BUDGET "
              f"({SE_EXCEPTION_BUDGET})"
-             for i, aid in enumerate(ids) if fractions[i] > SE_EXCEPTION_BUDGET]
+             for i, aid in enumerate(ids) if not fractions[i] <= SE_EXCEPTION_BUDGET]
     found += [f"{aid}: its worst relative SE error is {measured.worst[i]:.6g}, over "
               f"SE_RELATIVE_ERROR_BUDGET ({SE_RELATIVE_ERROR_BUDGET})"
-              for i, aid in enumerate(ids) if measured.worst[i] > SE_RELATIVE_ERROR_BUDGET]
+              for i, aid in enumerate(ids) if not measured.worst[i] <= SE_RELATIVE_ERROR_BUDGET]
     if found:
         raise AddRefused(
             f"the release's se is int8_residual at its frozen residual_range {residual_range}, "
