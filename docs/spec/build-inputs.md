@@ -513,6 +513,11 @@ reads it.
   Chromosomes are contiguous, as in Hail's locus-keyed export, so planning
   holds only one chromosome's row objects at a time; duplicate global indices
   and a chromosome returning after it closed are refused.
+- **Chromosomes:** the autosomes and X, whose Pan-UKB LD is non-PAR ([ADR 0109](../adr/0109-x-y-and-mt-in-ld-references.md),
+  decision 11); any other is refused, naming the file. X is recorded with the 0/2 male coding and
+  its evidence (`variant_filters.ploidy.male_x_coding_evidence`, ld-store §7). An X variant that
+  lifts into a GRCh38 PAR is dropped under the loss class `liftover_into_par`: its r is
+  hemizygous in males and is never put on a diploid PAR variant.
 - `--chain` maps GRCh37 to GRCh38. REF and ALT are reverse-complemented on
   negative-strand mappings, and REF must match the chromosome in `--fasta`
   (plain or gzip). Unmapped/ambiguous loci, chromosome/strand or allele-span

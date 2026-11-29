@@ -28,9 +28,9 @@ from ogquery.ld.format import InputError
 from opengwasdb.ld.build.record import sha256
 
 #: The MT hard-call rule (ADR 0109, decision 12).
-ALT_FRACTION_MIN: Final = 0.95
-REF_FRACTION_MAX: Final = 0.05
-DEPTH_MIN: Final = 10
+_ALT_FRACTION_MIN: Final = 0.95
+_REF_FRACTION_MAX: Final = 0.05
+_DEPTH_MIN: Final = 10
 #: The counts' key naming the samples with no call at any record.
 UNCOVERED: Final = "samples_without_any_call"
 
@@ -61,18 +61,18 @@ def _reads(ad: str) -> list[int] | None:
 def _by_fraction(reads: list[int]) -> tuple[str, str]:
     depth = sum(reads)
     fraction = reads[1] / depth
-    if REF_FRACTION_MAX < fraction < ALT_FRACTION_MIN:
+    if _REF_FRACTION_MAX < fraction < _ALT_FRACTION_MIN:
         return ".", "heteroplasmic"
-    if depth < DEPTH_MIN:
+    if depth < _DEPTH_MIN:
         return ".", "depth_floor"
-    return ("1", "alt") if fraction >= ALT_FRACTION_MIN else ("0", "ref")
+    return ("1", "alt") if fraction >= _ALT_FRACTION_MIN else ("0", "ref")
 
 
 def _by_block(gt: str, dp: str) -> tuple[str, str]:
     """A reference block's entry: hom-REF with its block's depth."""
     if set(gt.replace("|", "/").split("/")) != {"0"} or dp in ("", "."):
         return ".", "no_data"
-    return ("0", "ref_block") if int(dp) >= DEPTH_MIN else (".", "depth_floor")
+    return ("0", "ref_block") if int(dp) >= _DEPTH_MIN else (".", "depth_floor")
 
 
 def _records(dense: Path) -> Iterator[list[str]]:
@@ -82,7 +82,7 @@ def _records(dense: Path) -> Iterator[list[str]]:
 
 
 #: The FORMAT keys a dense entry is called from; a record lacking one is refused.
-FORMAT_KEYS: Final = ("GT", "AD", "DP")
+_FORMAT_KEYS: Final = ("GT", "AD", "DP")
 
 
 def _format(fields: list[str]) -> dict[str, int]:
@@ -90,11 +90,11 @@ def _format(fields: list[str]) -> dict[str, int]:
     without AD every entry would read as a reference block, and without DP every block as
     `no_data`, silently."""
     at = {name: i for i, name in enumerate(fields[8].split(":"))}
-    for key in FORMAT_KEYS:
+    for key in _FORMAT_KEYS:
         if key not in at:
             raise InputError(
                 f"chrM:{fields[1]} {fields[3]}>{fields[4]}: its FORMAT {fields[8]} has no {key}; "
-                f"MT's hard calls are made from {', '.join(FORMAT_KEYS)} (ADR 0109, decision 12)"
+                f"MT's hard calls are made from {', '.join(_FORMAT_KEYS)} (ADR 0109, decision 12)"
             )
     return at
 
@@ -168,9 +168,9 @@ def write_mt_calls(dense: Path, out: Path) -> dict[str, object]:
         "source": str(dense),
         "source_sha256": sha256(dense),
         "rule": {
-            "alt_fraction_min": ALT_FRACTION_MIN,
-            "ref_fraction_max": REF_FRACTION_MAX,
-            "depth_min": DEPTH_MIN,
+            "alt_fraction_min": _ALT_FRACTION_MIN,
+            "ref_fraction_max": _REF_FRACTION_MAX,
+            "depth_min": _DEPTH_MIN,
             "ruled": "fractions: owner ruling D2; depth floor: taken by the orchestrator, the "
             "owner may veto (ADR 0109, decision 12)",
         },

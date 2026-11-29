@@ -1,8 +1,8 @@
 """`opengwasdb.ld.build.mt_calls` (#519, ADR 0109 decision 12): MT's haploid hard calls.
 
 MT's hard calls come from the sparse MatrixTable's reads: ALT at an alt fraction ≥ 0.95, REF at
-≤ 0.05, at depth ≥ 10. The expectations are literals worked from those thresholds. Moved with the
-rule from `scripts/ld/convert_y_mt.py`'s tests.
+≤ 0.05, at depth ≥ 10. The expectations are literals worked from those thresholds, which
+`opengwasdb/ld/build/mt_calls.py` owns; `opengwasdb ld mt-calls` runs it.
 """
 
 from __future__ import annotations

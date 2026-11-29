@@ -233,6 +233,20 @@ does with a clumped 0.3.0 release was measured on main's fixtures on 25 Nov 2026
 
 Nothing is misread or half-carried. That is why this is not a patch move, unlike #430's 0.2.1.
 
+**#519 adds `ld_stores_y` to the `clumps` attribute, and `format_version` does not move (spec
+§18.1, ADR 0109 decision 5).** The step always writes it, each ancestry's Y Store by identity,
+`{}` when none was given; it is optional when read, so the 15 Stores clumped before #519, which
+lack it, stay valid. What package 0.28.0, which knows nothing of it, does with a Store clumped
+with a Y Store was measured on this package's fixture (a Dense release of X and Y rows clumped
+with a males-only Genotype Store as its Y Store, #519 round 8):
+- its clumps rules without `--ld-store` pass: the key is ignored;
+- its `validate --ld-store` fails `clumps.reclump` ("lead and r differ from a re-clump"): it
+  re-clumps the Y rows against the LD Store alone, which holds no Y, and finds them changed.
+
+The fix is to upgrade the package and give `validate --ld-store-y` the Y Store the group
+records. A Store clumped with no Y Store (`ld_stores_y` `{}`) clumps its Y rows absent either
+way.
+
 ## Keeping this page true
 
 A pull request that moves `format_version`, or changes which formats the

@@ -349,7 +349,7 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
   `ploidy` is now typed `Ploidy`. `alleles.counts` takes missing dosages.
 - **New CLI subcommands:** `opengwasdb ld convert Y|MT` and `opengwasdb ld mt-calls` (decision 13).
   This is a CLI surface change for opengwasdb-stores' documentation too.
-- The Pan-UKB importer reads X (`lift.IMPORTED`) and records its ploidy.
+- The Pan-UKB importer reads X (`importing/lift.py`) and records its ploidy.
 - `opengwasdb clump` and `validate` gain `--ld-store-y`; the `clumps` attribute gains
   `ld_stores_y` (store-format §18.1). 15 published Stores carry Clumps without it; they stay
   valid (decision 5), so no release is affected. `opengwasdb clump`'s JSON output gains
