@@ -11,6 +11,7 @@ from pathlib import Path
 
 import build_fixtures
 import numpy as np
+import panel_genome
 import pytest
 import testdata
 import zarr
@@ -81,6 +82,7 @@ def test_the_cli_refuses_a_genotype_build_without_pgenlib_naming_the_extra(
         "--keep", str(panel.keep), "--pcs", str(panel.pcs), "--pc-source", "Test Panel",
         "--panel-id", "Test Panel", "--ancestry", "EUR", "--genotype-source", "Test Panel",
         "--r-scale", "511", "--t-partner", "0.01", "--info-min", "none",
+        "--byte-genome", str(panel_genome.genome_for((panel.pgen,))),
     ]  # fmt: skip
     assert main(argv) == 2
     assert re.match(

@@ -29,9 +29,12 @@ A store is not one until `finish` writes its provenance. A reader refuses a dire
 provenance, so a half-written store cannot be read as a short one. `finish` runs every rule of
 ld-store §12 on what was written and writes the provenance only when all 27 pass.
 
-What a store holds is `format_version` 0.2.0's: the Near Band, the Far Pairs and the Partner Rows
-(partner-rows §5; ADR 0097). It holds no Proxy Index: opengwas/ogld#72 removed the component, and no
-array of it is written here or read by a reader.
+What a store holds is the Near Band, the Far Pairs and the Partner Rows (partner-rows §5; ADR
+0097), and a variant table of one identity, which sets its `format_version` (ld-store §2, §13; ADR
+0111): a `CpraVariants` table, keyed by CPRA with r signed for ALT, makes a 0.3.0 store, and its
+producer gives the `cpra_normal_form`; a sorted `Variants` table makes a 0.2.0 store, which only
+the Test Store's script and tests still write: every build forms CPRAs. It holds no Proxy Index:
+opengwas/ogld#72 removed the component, and no array of it is written here or read by a reader.
 """
 
 from __future__ import annotations
@@ -46,7 +49,8 @@ import numpy as np
 import numpy.typing as npt
 import zarr
 from ogquery.ld.format import Provenance
-from ogquery.ld.store.tables import Variants
+from ogquery.ld.format.identity import CPRA_COLUMNS, SORTED_COLUMNS
+from ogquery.ld.store.tables import CpraVariants, VariantRows
 
 from opengwasdb.ld.format import REncoding, Sourced
 from opengwasdb.ld.format.geometry import chromosome_ranges
@@ -89,7 +93,7 @@ class StoreWriter:
         cls,
         location: str | os.PathLike[str],
         *,
-        variants: Variants,
+        variants: VariantRows,
         encoding: REncoding,
         near_bp: int,
         far_bp: int,
@@ -264,8 +268,9 @@ class StoreWriter:
         # provenance.
         variants = self._root["variants"]
         assert isinstance(variants, zarr.Group)
-        left_out = derive_alid_index(variants, variants.create_group("alid_index"))
-        made = provenance(sourced, self._cutter, self._rows, self._tally, alids_left_out=left_out)
+        names = layout.index_names_of(self._root)
+        left_out = derive_alid_index(variants, variants.create_group(names.index.split("/")[-1]))
+        made = provenance(sourced, self._cutter, self._rows, self._tally, left_out=left_out)
         recorded = _as_json(made)
         findings = validate_group(self._root, recorded, threads=threads)
         if any(findings.values()):
@@ -278,7 +283,7 @@ class StoreWriter:
 
 
 def write_variant_table(
-    location: Path, variants: Variants, ranges: dict[str, tuple[int, int]]
+    location: Path, variants: VariantRows, ranges: dict[str, tuple[int, int]]
 ) -> zarr.Group:
     """Write the shared variant half, without LD components or a provenance claim
     (opengwas/ogld#91).
@@ -292,14 +297,17 @@ def write_variant_table(
     root = zarr.open_group(str(location), mode="w-", zarr_format=3)
     group = root.create_group("variants")
     layout.put_numbers(group, "position", position, layout.POSITION_FILL)
-    layout.put_strings(group, "alid", variants.alid)
-    layout.put_strings(group, "a1", variants.a1)
-    layout.put_strings(group, "a2", variants.a2)
+    k = CPRA_COLUMNS if isinstance(variants, CpraVariants) else SORTED_COLUMNS
+    first, second, frequency = (
+        (variants.ref, variants.alt, variants.alt_frequency)
+        if isinstance(variants, CpraVariants)
+        else (variants.a1, variants.a2, variants.a1_frequency)
+    )
+    layout.put_strings(group, k.key, variants.keys)
+    layout.put_strings(group, k.first, first)
+    layout.put_strings(group, k.second, second)
     layout.put_numbers(
-        group,
-        "a1_frequency",
-        variants.a1_frequency.astype(layout.FREQUENCY_DTYPE),
-        layout.FREQUENCY_FILL,
+        group, k.frequency, frequency.astype(layout.FREQUENCY_DTYPE), layout.FREQUENCY_FILL
     )
     group.attrs["chromosomes"] = layout.chromosomes_record(ranges)
     return root

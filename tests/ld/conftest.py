@@ -56,6 +56,7 @@ def genotype_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
     Defined here, not imported between test modules: a fixture imported by name is registered
     once per module, which built four sidecars — 0.7 s of setup each — for the same store.
     """
+    import panel_genome
     import testdata
 
     from opengwasdb.ld.cli import main
@@ -86,6 +87,8 @@ def genotype_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
                 "511",
                 "--t-partner",
                 "0.01",
+                "--byte-genome",
+                str(panel_genome.genome_for((panel.pgen,))),
                 "--info-min",
                 "none",
             ]

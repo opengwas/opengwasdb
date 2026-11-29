@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from ogquery.ld.store import Variants
+from fasta_genome import fasta_genome
+from ogquery.ld.store import CpraVariants
 from test_import_cli import FIXTURE, import_args
 
 from opengwasdb.ld.build.importing import run
@@ -22,7 +23,7 @@ def literal_table() -> Lifted:
     position = np.array([1, 500_000, 1_000_000, 2_000_000, 2_000_100, 12_000_000])
     count = len(position)
     return Lifted(
-        Variants(
+        CpraVariants(
             np.array(["1"] * count),
             position,
             np.array([f"1:{p}:A:C" for p in position]),
@@ -44,7 +45,7 @@ def plan_inputs(tmp_path: Path, **options: int) -> ImportInputs:
         metadata=FIXTURE / "metadata.json",
         variants=FIXTURE / "variants.tsv",
         chain=FIXTURE / "identity.chain",
-        fasta=FIXTURE / "reference.fa.gz",
+        byte_genome=fasta_genome(FIXTURE / "reference.fa.gz"),
         work=work,
         **options,
     )

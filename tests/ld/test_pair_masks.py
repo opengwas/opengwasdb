@@ -114,8 +114,10 @@ def test_the_emitter_keeps_each_partner_at_its_real_distance(
     rows = np.flatnonzero(testdata.variants().passes_filters)
     names = build_fixtures.alids(rows)
     # The built store's rows are the passing panel rows in the same order, so its row of a
-    # variant is its index here; the check holds the fixture to that before using it.
-    assert reader.alids_of(np.arange(len(names))).tolist() == names
+    # variant is its index here; the check holds the fixture to that before using it. The build
+    # keys them by CPRA and the oracle, the Test Store, by sorted ALID; a mask reads |code|, so
+    # the two stores' signs for one pair need not agree.
+    assert reader.alids_of(np.arange(len(names))).tolist() == build_fixtures.cpras(rows)
     matrix = oracle.matrix(names)
     position = testdata.variants().pos[rows].astype(np.int64)
     chrom = testdata.variants().chrom[rows]

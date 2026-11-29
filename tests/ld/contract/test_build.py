@@ -30,12 +30,13 @@ from typing import Any
 import build_fixtures
 import numpy as np
 import numpy.typing as npt
+import panel_genome
 import pytest
 import support
 from support import (
     PANEL,
-    alids,
     check_panel_paths,
+    cpras,
     panel_data,
     passing_rows,
     reference,
@@ -65,7 +66,9 @@ def inputs(k: int = support.K, **overrides: Any) -> opengwasdb.ld.BuildInputs:
         "k": k,
         "info_min": None,
     }
-    return opengwasdb.ld.BuildInputs(**{**fields, **overrides})
+    merged = {**fields, **overrides}
+    merged.setdefault("byte_genome", panel_genome.genome_for(merged["pgen"]))
+    return opengwasdb.ld.BuildInputs(**merged)
 
 
 def built(
@@ -81,8 +84,8 @@ def built(
 def near_band_matches(store: opengwasdb.ld.LDStore, k: int) -> int:
     """Assert every reference pair within 3 Mb reads back within half a step; return how many."""
     rows = tuple(int(row) for row in passing_rows())
-    m = store.matrix(alids(rows))
-    ref = reference_matrix(k, rows)
+    m = store.matrix(cpras(rows))
+    ref = reference_matrix(k, rows, "alt")
     v = panel_data().variants()
     pos, chrom = v.pos[list(rows)].astype(np.int64), v.chrom[list(rows)]
     near = (np.abs(pos[:, None] - pos[None, :]) <= 3_000_000) & (chrom[:, None] == chrom[None, :])
@@ -109,10 +112,10 @@ def test_the_near_band_at_k0_matches_the_reference(
 
 def test_the_far_pairs_kept_are_the_reference_s(tmp_path_factory: pytest.TempPathFactory) -> None:
     _, out = built(10, tmp_path_factory)
-    ref = reference(10)
+    ref = reference(10, signed_for="alt")
     far = ref.where((ref.distance > 3_000_000) & (ref.distance <= 10_000_000), "3–10 Mb pairs")
     rows = tuple(int(row) for row in passing_rows())
-    m = opengwasdb.ld.open(out).matrix(alids(rows))
+    m = opengwasdb.ld.open(out).matrix(cpras(rows))
     where = np.full(int(max(rows)) + 1, -1)
     where[list(rows)] = np.arange(len(rows))
     kept = ~np.isnan(m.r[where[far.row_i], where[far.row_j]])
@@ -155,7 +158,13 @@ def test_the_provenance_records_what_was_built(tmp_path_factory: pytest.TempPath
         "autosomes_only": True,
     }
     assert provenance["n_variants"] == len(passing_rows())
-    assert {"zero_variance", "duplicate_reversed_indel"} <= set(provenance["variants_dropped"])
+    # A CPRA build (#462) has no reversed indels to drop; it counts the records the Byte Genome
+    # refuses, and the Test Panel has none.
+    assert provenance["variants_dropped"]["ref_mismatch"] == 0
+    assert provenance["variants_dropped"]["off_sequence"] == 0
+    assert "duplicate_reversed_indel" not in provenance["variants_dropped"]
+    assert provenance["format_version"] == "0.3.0"
+    assert provenance["cpra_normal_form"]["signed_for"] == "alt"
     assert provenance["counts"]["partner_entries"] >= 2 * provenance["counts"]["far_pairs"]
     assert "index_entries" not in provenance["counts"], (
         "no store holds a Proxy Index (opengwas/ogld#72)"
@@ -206,8 +215,8 @@ def test_the_variant_set_is_the_test_panel_s_passing_rows(
     v = panel_data().variants()
     failing = np.flatnonzero(~v.passes_filters)
     assert len(failing), "the Test Panel must hold variants the filters remove"
-    m = opengwasdb.ld.open(out).matrix(alids(np.arange(len(v.pos))))
-    assert set(m.absent) == set(alids(failing))
+    m = opengwasdb.ld.open(out).matrix(cpras(np.arange(len(v.pos))))
+    assert set(m.absent) == set(cpras(failing))
 
 
 def test_a_pgen_without_info_refuses_an_info_floor(tmp_path: Path) -> None:
@@ -237,6 +246,7 @@ def test_ogld_build_writes_a_store_that_validates(tmp_path: Path) -> None:
     argv += ["--pcs", str(PANEL.pcs), "--pc-source", "the Test Panel's PC File"]
     argv += ["--panel-id", PANEL_ID, "--ancestry", "EUR", "--genotype-source", "Test Panel"]
     argv += ["--r-scale", str(support.R_SCALE), "--t-partner", "0.01"]
+    argv += ["--byte-genome", str(panel_genome.genome_for((PANEL.pgen,)))]
     assert cli.main([*argv, "--info-min", "none"]) == 0
     assert not any(opengwasdb.ld.validate(out).values())
 
@@ -383,12 +393,12 @@ def test_an_input_with_a_missing_call_is_refused(
     assert PANEL_ID in str(refused.value), "it names the panel"
 
 
-def test_a_reversed_indel_pair_keeps_the_record_whose_ref_the_alid_spells_first(
+def test_an_insertion_and_a_deletion_at_one_site_are_two_variants(
     tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    # `T/TA` and `TA/T` at one position form one ALID, `T:TA`. The engine's rule (opengwasdb
-    # ADR 0072, `duplicate_reversed_indel`; build-inputs §6) keeps the record with REF = A1, the
-    # insertion, and counts the other in `variants_dropped`.
+    # `T>TA` and `TA>T` at one position were one sorted ALID, `T:TA`, and a 0.2.0 build kept only
+    # the insertion (#462's defect: the deletion was absent, or answered by the insertion's row).
+    # As CPRAs they are two variants, each looked up by its own key.
     built(0, tmp_path_factory)
     first, second = (int(row) for row in passing_rows()[:2])
     assert second == first + 1, "two consecutive Test Panel records are rewritten"
@@ -405,11 +415,13 @@ def test_a_reversed_indel_pair_keeps_the_record_whose_ref_the_alid_spells_first(
     pgen.with_suffix(".pvar").write_text("\n".join(lines) + "\n")
     out = tmp_path / "store"
     provenance = opengwasdb.ld.build(inputs(0, pgen=(pgen,)), out)
-    assert provenance["variants_dropped"]["duplicate_reversed_indel"] == 1
-    assert provenance["n_variants"] == len(passing_rows()) - 1
-    kept = f"{fields[0]}:{position}:T:TA"
+    assert "duplicate_reversed_indel" not in provenance["variants_dropped"]
+    assert provenance["n_variants"] == len(passing_rows())
+    insertion, deletion = f"{fields[0]}:{position}:T:TA", f"{fields[0]}:{position}:TA:T"
     store = opengwasdb.ld.open(out)
-    assert store.matrix([kept]).absent == (), "the insertion, REF = A1, is in the Variant Set"
+    m = store.matrix([insertion, deletion])
+    assert m.absent == (), "both are in the Variant Set"
+    assert list(m.variants.keys) == [insertion, deletion]
 
 
 def test_a_local_pc_is_dropped_and_an_ancestry_pc_with_a_strong_window_is_kept(

@@ -15,6 +15,7 @@ from typing import Any, Final
 
 import numpy as np
 import numpy.typing as npt
+import panel_genome
 import pytest
 import store_copies
 import testdata
@@ -50,7 +51,10 @@ def inputs(fileset: Path, k: int = 0, **overrides: Any) -> opengwasdb.ld.BuildIn
         "pcs": panel.pcs if k else None,
         "pc_source": "tests/data/test-panel/pcs.eigenvec" if k else None,
     }
-    return opengwasdb.ld.BuildInputs(**{**fields, **overrides})
+    merged = {**fields, **overrides}
+    # The Byte Genome the fileset's own records imply (`panel_genome`): CI has no GRCh38.
+    merged.setdefault("byte_genome", panel_genome.genome_for(merged["pgen"]))
+    return opengwasdb.ld.BuildInputs(**merged)
 
 
 _BUILDS: dict[int, tuple[opengwasdb.ld.Provenance, Path]] = {}
@@ -150,10 +154,16 @@ def alids(rows: npt.ArrayLike) -> list[str]:
     return support.alids(rows)
 
 
+def cpras(rows: npt.ArrayLike) -> list[str]:
+    """The CPRAs of Test Panel `rows`, a build's keys, from the test oracle (`support.cpras`)."""
+    return support.cpras(rows)
+
+
 def stored_r(store: Path, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
-    """The Stored r among Test Panel `rows`, through the store layer's reader: NaN unstored."""
+    """The Stored r among Test Panel `rows` of a build (CPRA keys, r for ALT), through the store
+    layer's reader: NaN unstored."""
     reader = StoreReader.open(store)
-    found = reader.rows_of(alids(rows))
+    found = reader.rows_of(cpras(rows))
     assert (found >= 0).all(), "every row asked for is in the Variant Set"
     return reader.pair_r(found)
 
@@ -161,9 +171,9 @@ def stored_r(store: Path, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64
 def reference_pairs(
     k: int,
 ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.float64]]:
-    """The Test Panel's independent reference r at k, signed to A1: (row_i, row_j, r), from the
-    test oracle (`support.reference`)."""
-    ref = support.reference(k)
+    """The Test Panel's independent reference r at k, signed for ALT as a build signs it:
+    (row_i, row_j, r), from the test oracle (`support.reference`)."""
+    ref = support.reference(k, signed_for="alt")
     return ref.row_i, ref.row_j, ref.r
 
 

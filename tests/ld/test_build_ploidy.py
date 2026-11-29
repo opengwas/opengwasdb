@@ -20,10 +20,12 @@ from typing import Any
 import build_fixtures as fx
 import numpy as np
 import numpy.typing as npt
+import panel_genome
 import pytest
 import testdata
+from ogquery.genome import ByteGenome
 from ogquery.ld.query.ldstore import open as open_ld_store
-from ogquery.ld.store import StoreReader, Variants
+from ogquery.ld.store import CpraVariants, StoreReader, VariantRows
 
 import opengwasdb.ld
 from opengwasdb.ld.build import alleles, passes
@@ -96,18 +98,17 @@ def x_calls() -> npt.NDArray[np.int8]:
     return calls
 
 
-def alt_frequency(store: Path, alid_prefix: str) -> float:
-    """The ALT frequency the store records for the one variant whose ALID starts so."""
+def alt_frequency(store: Path, prefix: str) -> float:
+    """The ALT frequency the store records for the one variant whose CPRA starts so: a build
+    keys by CPRA and records ALT's frequency (LD Store 0.3.0; #462)."""
     v = table(store)
-    at = [i for i, alid in enumerate(v.alid.tolist()) if alid.startswith(alid_prefix)]
-    assert len(at) == 1, f"one variant at {alid_prefix}, found {len(at)}"
-    i = at[0]
-    alt = alid_prefix.split(":")[-1] if alid_prefix.count(":") == 3 else None
-    f = float(v.a1_frequency[i])
-    return f if alt is None or str(v.a1[i]) == alt else 1.0 - f
+    assert isinstance(v, CpraVariants)
+    at = [i for i, key in enumerate(v.cpra.tolist()) if key.startswith(prefix)]
+    assert len(at) == 1, f"one variant at {prefix}, found {len(at)}"
+    return float(v.alt_frequency[at[0]])
 
 
-def table(store: Path) -> Variants:
+def table(store: Path) -> VariantRows:
     """The store's whole variant table, through the store layer's reader."""
     reader = StoreReader.open(store)
     return reader.variants(np.arange(reader.provenance["n_variants"], dtype=np.int64))
@@ -141,7 +142,7 @@ def test_mac_on_x_counts_a_male_once(tmp_path: Path) -> None:
     pgen = write(tmp_path / "x", "X", calls)
     provenance = opengwasdb.ld.build(fx.inputs(pgen, mac_min=20), tmp_path / "store")
     prefix, _ = first_record("X")
-    assert not any(a.startswith(prefix) for a in table(tmp_path / "store").alid.tolist())
+    assert not any(a.startswith(prefix) for a in table(tmp_path / "store").keys.tolist())
     assert provenance["variants_dropped"]["mac"] >= 1
 
 
@@ -180,7 +181,7 @@ def test_an_x_build_records_its_ploidy_and_is_not_autosomes_only(tmp_path: Path)
 def _clump_and_proxies_answer(store_path: Path, chromosome: str) -> None:
     """The store's first 50 variants clump among themselves, on `chromosome`, into fewer leads
     than variants, and its first 5 have proxies."""
-    alids = table(store_path).alid.tolist()[:50]
+    alids = table(store_path).keys.tolist()[:50]
     assert len(alids) == 50, "the fixture store holds at least 50 variants"
     with open_ld_store(store_path) as store:
         clumps = store.clump(alids, np.linspace(30, 1, len(alids)), r2=0.1, kb=10_000)
@@ -267,7 +268,7 @@ def test_mt_and_y_take_the_haploid_mac_floor(tmp_path: Path) -> None:
     prefix, _ = first_record("MT", positions)
     assert alt_frequency(tmp_path / "kept", prefix) == pytest.approx(12 / 771, abs=1e-7)
     opengwasdb.ld.build(fx.inputs(pgen, mac_min=20, mac_min_haploid=13), tmp_path / "dropped")
-    assert not any(a.startswith(prefix) for a in table(tmp_path / "dropped").alid.tolist())
+    assert not any(a.startswith(prefix) for a in table(tmp_path / "dropped").keys.tolist())
 
 
 def test_an_mt_heterozygous_call_is_refused(tmp_path: Path) -> None:
@@ -290,7 +291,7 @@ def test_mt_s_minor_allele_is_counted_over_one_copy_each(tmp_path: Path) -> None
     positions = mt_positions()
     pgen = write(tmp_path / "mt", "MT", calls, positions=positions)
     provenance = opengwasdb.ld.build(fx.inputs(pgen, mac_min_haploid=10), tmp_path / "store")
-    alids = table(tmp_path / "store").alid.tolist()
+    alids = table(tmp_path / "store").keys.tolist()
     first, _ = first_record("MT", positions)
     assert not any(a.startswith(first) for a in alids)
     assert provenance["variants_dropped"]["mac"] >= 1
@@ -418,7 +419,7 @@ def test_y_s_minor_allele_is_counted_over_the_males_copies(tmp_path: Path) -> No
     keep = males_keep(tmp_path)
     opengwasdb.ld.build(fx.inputs(pgen, keep=keep, mac_min_haploid=10), tmp_path / "s")
     prefix, _ = first_record("Y")
-    assert not any(a.startswith(prefix) for a in table(tmp_path / "s").alid.tolist())
+    assert not any(a.startswith(prefix) for a in table(tmp_path / "s").keys.tolist())
 
 
 def test_y_with_a_missing_call_is_refused(tmp_path: Path) -> None:
@@ -503,7 +504,8 @@ def test_a_missing_dosage_does_not_hide_a_one_copy_heterozygote() -> None:
 def test_the_pc_check_scans_the_autosomes_only(tmp_path: Path) -> None:
     pgen = write(tmp_path / "x", "X", x_calls())
     plan = passes.plan((pgen,), testdata.panel().keep, None, fx.PANEL_ID)
-    settings = variant_set.Settings(fx.PANEL_ID, 20, None, scan=True)
+    genome = ByteGenome.open(panel_genome.genome_for((pgen,)))
+    settings = variant_set.Settings(fx.PANEL_ID, 20, None, scan=True, genome=genome)
     found = variant_set.variant_set(plan.filesets, settings, plan.sexes)
     assert [c.name for c in found.chromosomes] == ["X"]
     assert found.windows == {}, "PCs stay autosomal (ruling D5): X is never scanned"
@@ -523,6 +525,7 @@ def test_the_cli_takes_the_haploid_mac_floor(
     argv += ["--keep", str(testdata.panel().keep), "--panel-id", fx.PANEL_ID, "--ancestry", "EUR"]
     argv += ["--genotype-source", "Test Panel", "--k", "0", "--info-min", "none"]
     argv += ["--r-scale", str(fx.R_SCALE), "--t-partner", str(fx.T_PARTNER)]
+    argv += ["--byte-genome", str(panel_genome.genome_for((pgen,)))]
     argv += ["--mac-min-haploid", "13"]
     assert cli.main(argv) == 0
     printed = json.loads(capsys.readouterr().out)
