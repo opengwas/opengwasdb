@@ -1692,7 +1692,12 @@ not the whole-file canonical-row counts `resolve-analyses` reports separately:
 `associations_observed` = `associations_retained` +
 `associations_below_threshold` + the four unusable dispositions, and
 `associations_usable` = `associations_retained` + `associations_below_threshold`
-under a positive threshold. The whole block MUST be absent when no
+under a positive threshold. After a splice adds an Analysis whose build declared a policy
+into a release whose build declared none, each kept Analysis's entry is reconstructed
+from what the absent block meant (`legacy_absent`, no threshold) with every count
+**null, unknown** (ADR 0109 §4, #522), and the same holds the other way round for the
+added Analyses: the arithmetic above holds only among known counts, and an aggregate
+over any unknown count is unknown, never the known counts summed. The whole block MUST be absent when no
 build-input row declared a policy — an absent block means the manifest declared
 none, never "nothing was dropped" — so a legacy manifest's release records
 exactly what it did before this filter existed. A policy may be `unavailable` or
