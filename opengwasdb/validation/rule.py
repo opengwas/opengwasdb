@@ -107,6 +107,8 @@ class ValidationOptions:
     #: The Assigned Ancestry -> LD Store mapping `clumps.reclump` re-clumps a sample
     #: against (ADR 0106, spec §20.0); without it that rule is recorded as not run.
     ld_stores: Mapping[str, str | Path] | None = None
+    #: Each ancestry's Y Store (ADR 0109), re-clumped with `ld_stores`.
+    ld_stores_y: Mapping[str, str | Path] | None = None
 
 
 class Target:

@@ -399,6 +399,8 @@ def project_source_variant(
             "ref": ref,
             "alt": alt,
             "rsid": rsid,
+            # The row's own declaration, which a 0.4.0 build settles its site under (#517).
+            "declared": other_is_reference,
         },
     )
     return variant

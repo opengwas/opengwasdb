@@ -104,7 +104,8 @@ SPILL_ARRAYS = ("rows", "z", "se", "eaf")
 Spills = dict[int, dict[str, np.ndarray]]
 
 
-def _vcf(path: Path, rows: list[Row]) -> Path:
+def write_vcf(path: Path, rows: list[Row]) -> Path:
+    """A GWAS-VCF of ``rows``, each ``(chrom, position, REF, ALT, ES, SE, AF)``."""
     body = "".join(
         f"{chrom}\t{pos}\t.\t{ref}\t{alt}\t.\tPASS\t.\tES:SE:AF\t{es}:{se}:{af}\n"
         for chrom, pos, ref, alt, es, se, af in rows
@@ -119,7 +120,7 @@ def _manifest(directory: Path, names: list[str]) -> Path:
         "\toriginal_sd\tsource_assembly"
     ]
     for name in names:
-        source = _vcf(directory / f"{name}.vcf", ANALYSES[name])
+        source = write_vcf(directory / f"{name}.vcf", ANALYSES[name])
         lines.append(f"{name}\t{source}\t{name}\t1000\tsd\tdeclared_standardised\t\thg38")
     manifest = directory / f"manifest-{'-'.join(names)}.tsv"
     manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")

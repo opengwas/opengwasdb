@@ -1,0 +1,698 @@
+"""dbSNP's rsids joined on the CPRA: the derivation owner (#524, ADR 0110).
+
+A tiny dbSNP VCF and byte genome are written here, with every case the derivation must
+handle planted in them; each test first asserts its planted rows are present, so it
+cannot pass by never reaching the path it tests.
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+from pathlib import Path
+
+import numpy as np
+import pysam
+import pytest
+from ogquery.cpra import to_cpra
+from ogquery.genome import ByteGenome, write_byte_genome
+
+from opengwasdb.variants import dbsnp
+from opengwasdb.variants.dbsnp import (
+    DbsnpRsids,
+    MalformedDbsnpRecord,
+    RsidTooWide,
+    Tally,
+    alias_index,
+    keep_resolvable_merges,
+    parse_rsid,
+    read_merge_links,
+    resolve_merges,
+    rsid_index,
+)
+
+# 1-based:  1 T, 2 T, 3 G, 4 C, 5 A, 6 C, 7 A, 8 C, 9 A, 10 G,
+#          11 T, 12 N, 13 A, 14 C, 15 G, 16 T, 17 A, 18 A, 19 A, 20 A
+CONTIG_1 = "TTGCACACAGTNACGTAAAA"
+CONTIG_2 = "ACGTACGT"
+#: The byte genome holds every primary contig, as the real one does; these hold no row.
+OTHER_CONTIGS = [*map(str, range(3, 23)), "X", "Y", "MT"]
+
+# POS, ID, REF, ALT, dbSNPBuildID, on NC_000001.11 unless named.
+RECORDS_1 = [
+    (3, "rs10", "G", "A,C", "150"),  # multi-allelic SNV: two rows
+    (3, "rs41", "GC", "G", "151"),  # an indel already in normal form
+    (4, "rs11", "C", "T", "150"),
+    (5, "rs60", "G", "T", "152"),  # the genome carries A: ref_mismatch
+    (7, "rs40", "ACA", "A", "153"),  # CA deleted from CACACA, right-shifted: respelt
+    (12, "rs61", "C", "T", "153"),  # the genome carries N: off_sequence
+    (13, "rs50", "AC", "A,ACC", "154"),  # split: AC/ACC trims to A/AC
+    (13, "rs51", "AC", "A", "155"),  # 1:13:AC:A given rs50 and rs51: a dispute
+    (15, "rs20", "G", "T", "156"),
+    (15, "rs21", "G", "T", "156"),  # 1:15:G:T given rs20 and rs21: a dispute
+    (16, "rs30", "T", "A", "157"),
+    (16, "rs30", "T", "A", "157"),  # the same name twice: collapsed
+    (17, "rs62", "A", ".", "."),  # no ALT
+    (18, "rs63", "A", "AN", "157"),  # an N in ALT
+    (19, "rs64", "AA", "TA", "157"),  # a biallelic substitution trimmed to an SNV
+]
+RECORDS_2 = [(2, "rs80", "C", "G", "157")]
+RECORD_UNPLACED = (5, "rs70", "A", "G", "157")
+
+FORMED = {
+    "1:3:G:A": 10,
+    "1:3:G:C": 10,
+    "1:3:GC:G": 41,
+    "1:4:C:T": 11,
+    "1:3:GCA:G": 40,  # respelt from 1:7:ACA:A
+    "1:13:A:AC": 50,  # respelt from 1:13:AC:ACC
+    "1:16:T:A": 30,
+    "1:19:A:T": 64,  # respelt from 1:19:AA:TA
+    "2:2:C:G": 80,
+}
+DISPUTED = {"1:15:G:T": "rs20,rs21", "1:13:AC:A": "rs50,rs51"}
+
+
+@pytest.fixture
+def genome_path(tmp_path: Path) -> Path:
+    return write_byte_genome(
+        tmp_path / "genome.bytes",
+        [("1", [CONTIG_1]), ("2", [CONTIG_2])] + [(c, ["ACGT"]) for c in OTHER_CONTIGS],
+        assembly="GRCh38",
+        provenance={"test": "tests/test_dbsnp.py"},
+    )
+
+
+@pytest.fixture
+def genome(genome_path: Path):
+    with ByteGenome.open(genome_path) as opened:
+        yield opened
+
+
+def _line(record: tuple[int, str, str, str, str]) -> str:
+    return "\t".join(str(field) for field in record) + "\n"
+
+
+@pytest.fixture
+def vcf(tmp_path: Path) -> Path:
+    header = [
+        "##fileformat=VCFv4.2",
+        "##dbSNP_BUILD_ID=157",
+        "##reference=GRCh38.p14",
+        '##INFO=<ID=dbSNPBuildID,Number=1,Type=Integer,Description="First build">',
+        "##contig=<ID=NC_000001.11>",
+        "##contig=<ID=NC_000002.12>",
+        "##contig=<ID=NT_187361.1>",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
+    ]
+
+    def row(contig: str, record: tuple[int, str, str, str, str]) -> str:
+        pos, rsid, ref, alt, build = record
+        info = "." if build == "." else f"dbSNPBuildID={build}"
+        return f"{contig}\t{pos}\t{rsid}\t{ref}\t{alt}\t.\t.\t{info}"
+
+    rows = [row("NC_000001.11", r) for r in RECORDS_1]
+    rows += [row("NC_000002.12", r) for r in RECORDS_2]
+    rows.append(row("NT_187361.1", RECORD_UNPLACED))
+    plain = tmp_path / "dbsnp.vcf"
+    plain.write_text("\n".join(header + rows) + "\n")
+    return Path(pysam.tabix_index(str(plain), preset="vcf", force=True))
+
+
+MERGES = [
+    {"refsnp_id": "100", "into": ["200"]},  # 100 → 200 → 11: a chain
+    {"refsnp_id": "200", "into": ["11"]},
+    {"refsnp_id": "500", "into": ["600"]},  # 500 → 600 → 500: a cycle
+    {"refsnp_id": "600", "into": ["500"]},
+    {"refsnp_id": "700", "into": ["10", "11"]},  # two targets: refused
+    {"refsnp_id": "800", "into": ["700"]},  # through a refused rsid
+    {"refsnp_id": "900", "into": ["10"]},  # and 900 → 1000 below: branched
+    {"refsnp_id": "1000", "into": ["11"], "older": ["900", "1100"]},  # 1100 → 1000 → 11
+    {"refsnp_id": "10", "into": ["11"]},  # 10 is live in the VCF: a name, not an alias
+    {"refsnp_id": "1200", "into": ["99999"]},  # 99999 names no CPRA
+]
+
+
+def _merge_lines() -> list[str]:
+    return [
+        json.dumps(
+            {
+                "refsnp_id": m["refsnp_id"],
+                "merged_snapshot_data": {"merged_into": m["into"]},
+                "dbsnp1_merges": [{"merged_rsid": r} for r in m.get("older", [])],
+            }
+        )
+        for m in MERGES
+    ]
+
+
+def _write_merged(path: Path, lines: list[str] | None = None) -> Path:
+    import bz2
+
+    lines = _merge_lines() if lines is None else lines
+    path.write_bytes(bz2.compress(("\n".join(lines) + "\n").encode()))
+    return path
+
+
+def _derive(vcf: Path, merged_json: Path, genome_path: Path, output: Path):
+    return dbsnp.derive_dbsnp_rsids(
+        vcf,
+        merged_json,
+        genome_path,
+        output,
+        command="test",
+        version="test",
+        commit="abc123",
+        workers=2,
+    )
+
+
+# --- seam 1: the derivation ----------------------------------------------------------
+
+
+def test_a_genome_without_every_primary_contig_is_refused(tmp_path: Path, vcf: Path) -> None:
+    partial = write_byte_genome(
+        tmp_path / "partial.bytes", [("1", [CONTIG_1])], assembly="GRCh38", provenance={}
+    )
+    with pytest.raises(dbsnp.DbsnpError, match="holds no 2"):
+        dbsnp.derive_dbsnp_rsids(
+            vcf,
+            tmp_path / "unread.json.bz2",
+            partial,
+            tmp_path / "out",
+            command="t",
+            version="t",
+            commit="t",
+        )
+    assert not (tmp_path / "out").exists() and not list(tmp_path.glob(".out.partial-*"))
+
+
+def test_the_planted_rows_reach_the_derivation(genome: ByteGenome) -> None:
+    """The fixture is meaningful: the genome holds what the planted rows assume."""
+    assert genome.fetch("1", 2, 9) == "GCACACA"
+    assert genome.fetch("1", 11, 12) == "N"
+    assert genome.fetch("1", 4, 5) == "A"  # rs60 declares G here
+    assert to_cpra("1", 7, "ACA", "A", sequence=genome, declared_ref="a1").cpra == "1:3:GCA:G"
+    assert sum(len(r[3].split(",")) for r in RECORDS_1) == 17
+
+
+def test_derive_contig_splits_drops_withholds_and_counts(genome: ByteGenome) -> None:
+    table = dbsnp.derive_contig("1", [_line(r) for r in RECORDS_1], genome)
+    counts = table.tally.counts
+    assert counts["records"] == len(RECORDS_1)
+    assert counts["rows"] == 17
+    assert counts["not_formed.ref_mismatch"] == 1
+    assert counts["not_formed.off_sequence"] == 1
+    assert counts["not_formed.alt_missing"] == 1
+    assert counts["not_formed.allele_not_acgt"] == 1
+    assert counts["respelt.shifted"] == 1
+    assert counts["respelt.split_trimmed"] == 1
+    assert counts["respelt.trimmed"] == 1
+    assert counts["disputes"] == 2
+    assert counts["duplicates_collapsed"] == 1
+    assert {line.split("\t")[0]: line.split("\t")[1] for line in table.disputes} == DISPUTED
+    assert any(line.startswith("shifted\t1:7:ACA:A\t1:3:GCA:G\trs40") for line in table.respelt)
+    assert set(table.seen_rsids.tolist()) >= {10, 20, 21, 60, 61, 62, 63}
+
+
+def test_the_snv_verdicts_are_to_cpras(genome: ByteGenome) -> None:
+    """The bulk SNV path gives each SNV the verdict `to_cpra` gives it."""
+    snvs = [(3, "G", "A"), (4, "C", "T"), (5, "G", "T"), (12, "C", "T"), (15, "G", "T")]
+    lines = [
+        _line((pos, f"rs{9000 + i}", ref, alt, "157")) for i, (pos, ref, alt) in enumerate(snvs)
+    ]
+    table = dbsnp.derive_contig("1", lines, genome)
+    for pos, ref, alt in snvs:
+        status = to_cpra("1", pos, ref, alt, sequence=genome, declared_ref="a1").status
+        assert table.tally.counts["status.ok" if status == "ok" else f"not_formed.{status}"] >= 1
+    assert table.tally.counts["status.ok"] == 3
+
+
+def test_a_malformed_identifier_and_a_wide_rs_number_are_refused() -> None:
+    assert parse_rsid("rs3") == 3
+    for bad in ("rs", "rs0", "rs01", "ss12", "rs1;rs2", "12"):
+        with pytest.raises(MalformedDbsnpRecord):
+            parse_rsid(bad)
+    with pytest.raises(RsidTooWide):
+        parse_rsid(f"rs{dbsnp.RSID_MAX + 1}")
+
+
+# --- seam 2: the merged pairs --------------------------------------------------------
+
+
+def test_merge_chains_resolve_to_the_current_rsid_or_are_refused() -> None:
+    merged, target, tally = read_merge_links(_merge_lines())
+    assert tally.counts["records"] == len(MERGES)
+    assert {(100, 200), (200, 11), (1100, 1000), (900, 1000)} <= set(
+        zip(merged.tolist(), target.tolist(), strict=True)
+    )
+    merged, current = resolve_merges(merged, target, tally)
+    pairs = dict(zip(merged.tolist(), current.tolist(), strict=True))
+    assert pairs[100] == 11 and pairs[200] == 11 and pairs[1100] == 11
+    assert not {500, 600, 700, 800, 900} & set(pairs)
+    assert tally.counts["refused.cycle"] == 2
+    assert tally.counts["refused.targets_not_one"] == 1
+    assert tally.counts["refused.via_refused"] == 1
+    assert tally.counts["refused.branched"] == 1
+    assert list(merged) == sorted(set(merged.tolist()))
+
+
+def test_an_alias_is_dropped_when_its_rsid_is_live_or_its_current_names_nothing() -> None:
+    merged, target, tally = read_merge_links(_merge_lines())
+    merged, current = resolve_merges(merged, target, tally)
+    assert {10, 1200} <= set(merged.tolist())
+    live = np.array(sorted({10, 11, 20, 21}), dtype=np.uint32)
+    named = np.array([10, 11], dtype=np.uint32)
+    merged, current = keep_resolvable_merges(merged, current, live=live, named=named, tally=tally)
+    assert 10 not in merged.tolist() and 1200 not in merged.tolist()
+    assert tally.counts["dropped.merged_rsid_live"] == 1
+    assert tally.counts["dropped.current_not_named"] == 1
+
+
+# --- seam 3: sorting, lookup and the derived table ------------------------------------
+
+
+def test_the_derived_table_is_sorted_and_finds_each_planted_cpra(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    merged_json = tmp_path / "refsnp-merged.json.bz2"
+    _write_merged(merged_json)
+    output = tmp_path / "derived"
+    derived = _derive(vcf, merged_json, genome_path, output)
+    assert derived.path == output and not list(tmp_path.glob(".derived.partial-*"))
+    table = DbsnpRsids(output)
+    assert np.all(np.diff(table.snv_key.astype(np.int64)) > 0)
+    # 1:4:C:G and 1:3:GC:T share a site and REF with a row the table holds, not its ALT
+    asked = [*FORMED, *DISPUTED, "1:4:C:G", "1:3:GC:T", "1:3:GC:GT", "1:5:A:T", "1:7:ACA:A"]
+    assert {"1:4:C:T", "1:3:GC:G"} <= set(FORMED)
+    found = table.lookup(asked)
+    for i, cpra in enumerate(asked):
+        expected = FORMED.get(cpra)
+        assert bool(found.named[i]) == (expected is not None), cpra
+        if expected is not None:
+            assert int(found.rsid[i]) == expected, cpra
+        assert bool(found.disputed[i]) == (cpra in DISPUTED), cpra
+    assert 70 not in {int(r) for r in found.rsid}  # the unplaced contig's row
+    provenance = table.provenance
+    assert provenance["byte_genome"]["sequence_digest"] == ByteGenome.open(genome_path).digest()
+    assert provenance["dbsnp"]["dbSNP_BUILD_ID"] == "157"
+    assert len(provenance["dbsnp"]["vcf"]["sha256"]) == 64
+    assert provenance["dbsnp"]["vcf_index"]["path"] == f"{vcf}.tbi"
+    assert provenance["excluded_contigs"]["records_by_contig"] == {"NT_187361.1": 1}
+    assert provenance["opengwasdb_commit"] == "abc123"
+    assert provenance["rows"]["snv_rows"] + provenance["rows"]["other_rows"] == len(FORMED)
+    assert provenance["max_rsid_by_dbsnp_build"]["157"] == 80
+    assert dict(
+        zip(table.merged_rsid.tolist(), table.merged_current_rsid.tolist(), strict=True)
+    ) == {100: 11, 200: 11, 1000: 11, 1100: 11}
+    with gzip.open(output / dbsnp.NOT_FORMED, "rt") as stream:
+        assert len(stream.readlines()) == 4
+    with pytest.raises(FileExistsError):
+        _derive(vcf, merged_json, genome_path, output)
+
+
+# --- a Store's indexes ---------------------------------------------------------------
+
+
+def test_the_rsid_index_is_sorted_with_its_rows_and_skips_unnamed_rows() -> None:
+    rsids = np.array([30, 0, 10, 30, 20], dtype=np.uint32)
+    named = np.array([True, False, True, True, True])
+    values, rows = rsid_index(rsids, named)
+    assert values.tolist() == [10, 20, 30, 30]
+    assert rows.tolist() == [2, 4, 0, 3]
+    assert values.dtype == np.uint32 and rows.dtype == np.int32
+
+
+def test_the_alias_index_keeps_pairs_whose_current_rsid_the_store_holds() -> None:
+    merged = np.array([5, 7, 9], dtype=np.uint32)
+    current = np.array([30, 40, 30], dtype=np.uint32)
+    store = np.array([10, 20, 30], dtype=np.uint32)
+    kept_merged, kept_current = alias_index(merged, current, store)
+    assert kept_merged.tolist() == [5, 9] and kept_current.tolist() == [30, 30]
+
+
+def test_collapse_withholds_a_key_given_two_rsids() -> None:
+    keys = np.array([3, 1, 2, 1, 2], dtype=np.uint64)
+    rsids = np.array([7, 5, 6, 5, 8], dtype=np.uint32)
+    tally = Tally()
+    kept, names, disputed = dbsnp.collapse(keys, rsids, tally)
+    assert kept.tolist() == [1, 3] and names.tolist() == [5, 7]
+    assert disputed == [(2, [6, 8])]
+    assert tally.counts["duplicates_collapsed"] == 1
+
+
+def test_the_cli_derives_once_and_refuses_to_overwrite(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+
+    merged_json = _write_merged(tmp_path / "refsnp-merged.json.bz2")
+    args = [
+        "derive-dbsnp-rsids",
+        str(vcf),
+        str(merged_json),
+        str(tmp_path / "out"),
+        "--byte-genome",
+        str(genome_path),
+        "--workers",
+        "2",
+    ]
+    first = CliRunner().invoke(app, args)
+    assert first.exit_code == 0, first.output
+    summary = json.loads(first.stdout)
+    assert summary["disputes"] == 2
+    assert summary["rows"]["snv_rows"] + summary["rows"]["other_rows"] == len(FORMED)
+    provenance = DbsnpRsids(tmp_path / "out").provenance
+    assert provenance["command"].startswith("opengwasdb derive-dbsnp-rsids ")
+    again = CliRunner().invoke(app, args)
+    assert again.exit_code == 1
+    assert "never overwritten" in again.output
+
+
+def test_sorted_unique_is_np_unique() -> None:
+    pieces = [np.array([5, 3, 3], dtype=np.uint32), np.array([9, 1, 5], dtype=np.uint32)]
+    assert dbsnp.sorted_unique(pieces).tolist() == [1, 3, 5, 9]
+    assert dbsnp.sorted_unique([np.zeros(0, dtype=np.uint32)]).tolist() == []
+
+
+# --- review round 1 ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "cpra",
+    [
+        "1:4294967300:C:T",  # 2**32 + 4: packs as 1:4:C:T if masked
+        "1:4294967296:C:T",
+        "1:0:C:T",
+        "1:04:C:T",
+        "1:\u00b2:C:T",
+        "chr1:4:C:T",
+        "23:4:C:T",
+        "HLA-A:4:C:T",
+    ],
+)
+def test_a_cpra_whose_key_would_not_be_exact_is_refused(cpra: str) -> None:
+    with pytest.raises(dbsnp.DbsnpError):
+        dbsnp.split_cpra(cpra)
+
+
+def test_a_value_past_its_packed_field_is_refused_not_masked() -> None:
+    assert dbsnp.split_cpra("1:4294967295:C:T")[1] == 2**32 - 1
+    assert dbsnp.snv_keys(1, 4, 1, 3) != dbsnp.snv_keys(1, 2**32 - 1, 1, 3)
+    for bad in (
+        lambda: dbsnp.snv_keys(1, 2**32 + 4, 1, 3),
+        lambda: dbsnp.snv_keys(2**28, 4, 1, 3),
+        lambda: dbsnp.snv_keys(1, 4, 4, 3),
+        lambda: dbsnp.snv_keys(1, -1, 1, 3),
+        lambda: dbsnp.site_keys(1, 2**32 + 4),
+    ):
+        with pytest.raises(dbsnp.DbsnpError, match="does not fit"):
+            bad()
+
+
+def test_a_lookup_past_the_position_field_is_refused_not_found(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    table = DbsnpRsids(
+        _derive(vcf, _write_merged(tmp_path / "m.json.bz2"), genome_path, tmp_path / "derived").path
+    )
+    assert int(table.lookup(["1:4:C:T"]).rsid[0]) == 11  # what a masked key would find
+    with pytest.raises(dbsnp.DbsnpError):
+        table.lookup(["1:4294967300:C:T"])
+
+
+def test_a_merge_into_rs0_is_refused_and_counted() -> None:
+    lines = [
+        json.dumps({"refsnp_id": "1300", "merged_snapshot_data": {"merged_into": ["0"]}}),
+        json.dumps({"refsnp_id": "1400", "merged_snapshot_data": {"merged_into": ["1300"]}}),
+    ]
+    merged, target, tally = read_merge_links(lines)
+    assert tally.counts["refused.target_zero"] == 1
+    merged, current = resolve_merges(merged, target, tally)
+    assert len(merged) == 0
+    assert tally.counts["refused.via_refused"] == 1
+
+
+def _chain(start: int, links: int) -> list[str]:
+    return [
+        json.dumps(
+            {
+                "refsnp_id": str(start + i),
+                "merged_snapshot_data": {"merged_into": [str(start + i + 1)]},
+            }
+        )
+        for i in range(links)
+    ]
+
+
+@pytest.mark.parametrize("links", [65, 300])
+def test_a_long_acyclic_chain_resolves_to_its_end(links: int) -> None:
+    merged, target, tally = read_merge_links(_chain(1000, links))
+    assert len(merged) == links
+    merged, current = resolve_merges(merged, target, tally)
+    assert merged.tolist() == list(range(1000, 1000 + links))
+    assert set(current.tolist()) == {1000 + links}
+    assert tally.counts["refused.cycle"] == 0
+    assert tally.counts["chains_followed"] == links - 1
+
+
+def test_a_real_cycle_and_a_chain_into_it_are_refused() -> None:
+    lines = [
+        *_chain(10, 99),
+        json.dumps({"refsnp_id": "109", "merged_snapshot_data": {"merged_into": ["10"]}}),
+        json.dumps({"refsnp_id": "5", "merged_snapshot_data": {"merged_into": ["50"]}}),
+        *_chain(500, 2),
+    ]
+    merged, target, tally = read_merge_links(lines)
+    merged, current = resolve_merges(merged, target, tally)
+    assert dict(zip(merged.tolist(), current.tolist(), strict=True)) == {500: 502, 501: 502}
+    assert tally.counts["refused.cycle"] == 101  # 100 on the cycle, 5 leading into it
+
+
+def _write_bcftools(tmp_path: Path, body: str) -> str:
+    script = tmp_path / "bcftools"
+    script.write_text("#!/bin/sh\n" + body)
+    script.chmod(0o755)
+    return str(script)
+
+
+def test_a_query_that_floods_stderr_cannot_stall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Far more stderr than a pipe holds, written before any stdout: read from a pipe
+    after stdout, it stalls the query; sent to a file, it cannot."""
+    import threading
+
+    flood = "head -c 4000000 /dev/zero | tr '\\0' x >&2\nprintf '1\\trs1\\tA\\tC\\t157\\n'\n"
+    monkeypatch.setattr(dbsnp, "_bcftools", lambda: _write_bcftools(tmp_path, flood))
+    lines: list[str] = []
+    reader = threading.Thread(
+        target=lambda: lines.extend(dbsnp.contig_lines(tmp_path / "x.vcf.gz", "NC_000001.11")),
+        daemon=True,
+    )
+    reader.start()
+    reader.join(timeout=20)
+    assert not reader.is_alive(), "contig_lines stalled on a full stderr pipe"
+    assert lines == ["1\trs1\tA\tC\t157\n"]
+
+
+def test_a_failed_query_raises_with_its_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failing = "echo 'region not found' >&2\nexit 3\n"
+    monkeypatch.setattr(dbsnp, "_bcftools", lambda: _write_bcftools(tmp_path, failing))
+    with pytest.raises(dbsnp.DbsnpError, match="region not found"):
+        list(dbsnp.contig_lines(tmp_path / "x.vcf.gz", "NC_000001.11"))
+
+
+def _derived_table(tmp_path: Path, vcf: Path, genome_path: Path) -> Path:
+    merged_json = _write_merged(tmp_path / "refsnp-merged.json.bz2")
+    return _derive(vcf, merged_json, genome_path, tmp_path / "derived").path
+
+
+@pytest.mark.parametrize(
+    ("name", "spoil", "message"),
+    [
+        (dbsnp.SNV_KEY, lambda a: a[::-1].copy(), "does not rise strictly"),
+        (dbsnp.MERGED_RSID, lambda a: a[::-1].copy(), "does not rise strictly"),
+        (dbsnp.OTHER_SITE, lambda a: a[::-1].copy(), "falls"),
+        (dbsnp.SNV_KEY, lambda a: a.astype(np.int64), "not one-dimensional"),
+        (dbsnp.SNV_RSID, lambda a: a.reshape(-1, 1), "not one-dimensional"),
+        (dbsnp.SNV_RSID, lambda a: np.where(np.arange(len(a)) == 0, 0, a).astype(a.dtype), "rs0"),
+    ],
+)
+def test_a_table_its_lookup_would_misread_refuses_to_open(
+    tmp_path: Path, vcf: Path, genome_path: Path, name: str, spoil, message: str
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path)
+    DbsnpRsids(path)  # it opens as derived
+    original = np.load(path / name)
+    spoiled = spoil(original)
+    assert len(original) > 1
+    assert (spoiled.dtype, spoiled.shape) != (original.dtype, original.shape) or not (
+        np.array_equal(spoiled, original)
+    )
+    np.save(path / name, spoiled)
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=message):
+        DbsnpRsids(path)
+
+
+def test_a_site_whose_alleles_are_out_of_order_refuses_to_open(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    """Two rows of one site swapped: the sites still rise, the REF:ALT bytes do not."""
+    path = _derived_table(tmp_path, vcf, genome_path)
+    table = DbsnpRsids(path)
+    site, offsets = np.asarray(table.other_site), np.asarray(table.other_alleles_offsets)
+    utf8 = np.asarray(table.other_alleles_utf8)
+    pairs = [dbsnp.alleles_at(utf8, offsets, i) for i in range(len(site))]
+    shared = [i for i in range(len(site) - 1) if site[i] == site[i + 1]]
+    assert shared, "the fixture plants a site with two rows that are not SNVs"
+    i = shared[0]
+    pairs[i], pairs[i + 1] = pairs[i + 1], pairs[i]
+    np.save(path / dbsnp.OTHER_ALLELES_UTF8, np.frombuffer(b"".join(pairs), np.uint8))
+    lengths = np.array([len(p) for p in pairs], dtype=np.uint64)
+    np.save(
+        path / dbsnp.OTHER_ALLELES_OFFSETS,
+        np.concatenate([np.zeros(1, np.uint64), np.cumsum(lengths, dtype=np.uint64)]),
+    )
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match="REF:ALT order"):
+        DbsnpRsids(path)
+
+
+def test_a_long_shared_prefix_is_ordered_by_its_whole_bytes() -> None:
+    """Two rows of one site agreeing on their first 8 bytes are compared in full."""
+    pairs = [b"A:CCCCCCCA", b"A:CCCCCCCC"]
+    utf8 = np.frombuffer(b"".join(pairs), np.uint8)
+    offsets = np.array([0, 10, 20], dtype=np.uint64)
+    site = np.array([7, 7], dtype=np.uint64)
+    empty = np.zeros(0, dtype=np.uint64)
+    merged = np.zeros(0, dtype=np.uint32)
+    assert dbsnp.table_order_problem(empty, site, utf8, offsets, merged) is None
+    swapped = np.frombuffer(b"".join(pairs[::-1]), np.uint8)
+    assert "REF:ALT order" in str(dbsnp.table_order_problem(empty, site, swapped, offsets, merged))
+
+
+def test_one_input_derives_the_same_bytes_and_records_them(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    import hashlib
+
+    merged_json = _write_merged(tmp_path / "refsnp-merged.json.bz2")
+    first = _derive(vcf, merged_json, genome_path, tmp_path / "first")
+    second = _derive(vcf, merged_json, genome_path, tmp_path / "second")
+    outputs = first.provenance["outputs"]
+    names = sorted(p.name for p in first.path.iterdir() if p.name != dbsnp.PROVENANCE)
+    assert sorted(outputs) == names and dbsnp.DISPUTES in names
+    for name in names:
+        data = (first.path / name).read_bytes()
+        assert data == (second.path / name).read_bytes(), name
+        assert hashlib.sha256(data).hexdigest() == outputs[name]["sha256"], name
+    assert second.provenance["outputs"] == outputs
+    for name in (dbsnp.DISPUTES, dbsnp.NOT_FORMED, dbsnp.RESPELT):
+        header = (first.path / name).read_bytes()[:10]
+        # Two derivations in one second share a timestamp, so the header is read
+        # directly: no modification time, and no file name (FLG.FNAME, 0x08).
+        assert header[4:8] == bytes(4) and not header[3] & 0x08, name
+
+
+@pytest.mark.parametrize("chunk", [1, 2, 3])
+def test_the_order_checks_see_a_fall_across_a_chunk_boundary(
+    monkeypatch: pytest.MonkeyPatch, chunk: int
+) -> None:
+    monkeypatch.setattr(dbsnp, "_RISE_CHUNK", chunk)
+    monkeypatch.setattr(dbsnp, "_ORDER_CHUNK", chunk)
+    assert dbsnp._strictly_rising(np.array([1, 2, 3, 4, 5], dtype=np.uint64))
+    for falls_at in range(1, 5):
+        values = np.arange(1, 6, dtype=np.uint64)
+        values[falls_at] = values[falls_at - 1]
+        assert not dbsnp._strictly_rising(values), falls_at
+        assert dbsnp._never_falls(values), falls_at
+    pairs = [b"A:C", b"A:G", b"A:T", b"A:G"]  # the last pair of the one site falls
+    utf8 = np.frombuffer(b"".join(pairs), np.uint8)
+    offsets = np.arange(0, 13, 3, dtype=np.uint64)
+    site = np.full(4, 9, dtype=np.uint64)
+    assert "rows 2 and 3" in str(dbsnp._site_alleles_problem(site, utf8, offsets))
+
+
+@pytest.mark.parametrize(
+    ("pairs", "unrising"),
+    [
+        ([b"A:C", b"A:C"], 0),  # equal: not strictly rising
+        ([b"A:CCCCCCCC", b"A:CCCCCCCC"], 0),  # equal, past one window
+        ([b"A:CCCCCC", b"A:CCCCCCA"], None),  # a prefix sorts first
+        ([b"A:CCCCCCA", b"A:CCCCCC"], 0),
+        ([b"A:" + b"C" * 30 + b"A", b"A:" + b"C" * 30 + b"G"], None),  # told apart in window 3
+        ([b"A:" + b"C" * 30 + b"G", b"A:" + b"C" * 30 + b"A"], 0),
+        ([b"AC:A", b"A:CC", b"A:C"], 0),  # "AC:A" > "A:CC" as ":" sorts before "C"
+    ],
+)
+def test_rows_of_one_site_are_compared_by_their_whole_bytes(
+    pairs: list[bytes], unrising: int | None
+) -> None:
+    utf8 = np.frombuffer(b"".join(pairs), np.uint8)
+    offsets = np.concatenate([[0], np.cumsum([len(p) for p in pairs])]).astype(np.uint64)
+    site = np.zeros(len(pairs), dtype=np.uint64)
+    expected = None if unrising is None else f"rows {unrising} and {unrising + 1}"
+    problem = dbsnp._site_alleles_problem(site, utf8, offsets)
+    assert (problem is None) if expected is None else (expected in str(problem))
+    assert (pairs == sorted(set(pairs))) == (unrising is None)
+
+
+def test_the_index_lists_its_contigs_and_a_missing_index_is_refused(
+    tmp_path: Path, vcf: Path
+) -> None:
+    assert dbsnp.index_contigs(vcf) == ["NC_000001.11", "NC_000002.12", "NT_187361.1"]
+    assert dbsnp.count_excluded_records(vcf) == {"NT_187361.1": 1}
+    bare = tmp_path / "bare.vcf.gz"
+    bare.write_bytes(vcf.read_bytes())
+    with pytest.raises(dbsnp.DbsnpError, match="no readable tabix index"):
+        dbsnp.index_contigs(bare)
+
+
+# --- round 2: ogquery owns SNV settlement and CPRA spelling ------------------------------
+
+
+def test_snvs_are_settled_by_to_cpra_snvs_in_bounded_calls(
+    genome: ByteGenome, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The derivation reads no REF itself: every SNV is settled by ogquery's
+    `to_cpra_snvs`, called on chunks so no call holds a contig's CPRA strings at once,
+    and the verdicts do not depend on the chunk size."""
+    calls: list[int] = []
+    real = dbsnp.to_cpra_snvs
+
+    def spy(chrom, positions, a1, a2, declared_ref, *, genome):
+        calls.append(len(positions))
+        return real(chrom, positions, a1, a2, declared_ref, genome=genome)
+
+    monkeypatch.setattr(dbsnp, "to_cpra_snvs", spy)
+    lines = [_line(r) for r in RECORDS_1]
+    whole = dbsnp.derive_contig("1", lines, genome)
+    snvs = [(r[2], a) for r in RECORDS_1 for a in r[3].split(",") if len(r[2]) == len(a) == 1]
+    assert sum(calls) == sum(1 for _ref, alt in snvs if alt != ".") == 9
+    monkeypatch.setattr(dbsnp, "_SNV_CHUNK", 2)
+    calls.clear()
+    chunked = dbsnp.derive_contig("1", lines, genome)
+    assert max(calls) <= 2 and len(calls) > 1
+    assert chunked.tally.counts == whole.tally.counts
+    assert chunked.snv_key.tolist() == whole.snv_key.tolist()
+    assert chunked.not_formed == whole.not_formed
+
+
+def test_a_dispute_is_spelt_by_format_cpra(
+    genome: ByteGenome, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spelt: list[tuple[str, int, str, str]] = []
+    real = dbsnp.format_cpra
+
+    def spy(chrom: str, pos: int, ref: str, alt: str) -> str:
+        spelt.append((chrom, pos, ref, alt))
+        return real(chrom, pos, ref, alt)
+
+    monkeypatch.setattr(dbsnp, "format_cpra", spy)
+    table = dbsnp.derive_contig("1", [_line(r) for r in RECORDS_1], genome)
+    assert {line.split("\t")[0] for line in table.disputes} == set(DISPUTED)
+    assert {("1", 15, "G", "T"), ("1", 13, "AC", "A")} <= set(spelt)

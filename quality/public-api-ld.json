@@ -462,8 +462,8 @@
   },
   {
    "file": "opengwasdb/ld/build/record.py",
-   "text": "def variant_filters(mac_min: int, info_min: float | None) -> VariantFilters",
-   "line": 93
+   "text": "def variant_filters(mac_min: int, info_min: float | None, ploidy: Ploidy | None) -> VariantFilters",
+   "line": 103
   },
   {
    "file": "opengwasdb/ld/build/record.py",
@@ -557,8 +557,8 @@
   },
   {
    "file": "opengwasdb/ld/build/variant_set.py",
-   "text": "def variant_set(filesets: list[Fileset], settings: Settings, samples: int) -> Pass",
-   "line": 141
+   "text": "def variant_set(filesets: list[Fileset], settings: Settings, samples: alleles.Sexes) -> Pass",
+   "line": 161
   },
   {
    "file": "opengwasdb/ld/cli/__init__.py",

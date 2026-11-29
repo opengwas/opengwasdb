@@ -536,7 +536,7 @@ def _pass1_spill_records(
     shard_dir.mkdir()
     sources = [row.source for row in rows]
     specs = _pass1_worker(
-        (0, sources, str(shard_dir), window_size_bp(200.0), threshold, open_source)
+        (0, sources, str(shard_dir), window_size_bp(200.0), threshold, open_source, 0, False)
     )
     records_by_spill: Counter[tuple[int, int]] = Counter()
     for spec in specs:

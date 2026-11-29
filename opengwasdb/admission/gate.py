@@ -23,7 +23,7 @@ from opengwasdb.admission.rules import (
     SourceRows,
     judge,
 )
-from opengwasdb.readers.interface import StreamTally
+from opengwasdb.readers.interface import StreamTally, undeclared_rows
 
 __all__ = ["Gate", "RoutedBatch", "counting_gate"]
 
@@ -34,6 +34,11 @@ class UnmatchedRows(Protocol):
 
     @property
     def keys(self) -> Sequence[str]: ...
+
+    @property
+    def declared(self) -> np.ndarray | None:
+        """Each row's declaration, where its batch said it (#517)."""
+        ...
 
     def raw_keys_of(self, wanted: Collection[str]) -> frozenset[str]: ...
 
@@ -159,13 +164,44 @@ class Gate:
         lift_collided: Collection[str],
         *,
         lifted: bool,
+        cpra_drops: Mapping[tuple[str, bool], str] | None = None,
     ) -> None:
         """The unmatched rows of one Analysis, dropped (`unplaced_off_axis`). A
         `lift_collision` row is also named as its source spells it
-        (``chrom:pos:ref:alt``), which the build's collision ledger lists."""
-        self.unplaced_off_axis(unmatched.keys, lifted_away, lift_collided, lifted=lifted)
+        (``chrom:pos:ref:alt``), which the build's collision ledger lists.
+
+        ``cpra_drops``, on a 0.4.0 build, is the routing's `drops_by_declaration`: a row
+        whose site forms no CPRA under its own declaration is dropped under that
+        declaration's reason (spec §4.0, #517), before anything else is judged."""
+        keys = unmatched.keys
+        if cpra_drops:
+            keys = self._unformed(unmatched, cpra_drops)
+        self.unplaced_off_axis(keys, lifted_away, lift_collided, lifted=lifted)
         if lifted:
             self._lift_collided |= unmatched.raw_keys_of(lift_collided)
+
+    def _unformed(
+        self, unmatched: UnmatchedRows, cpra_drops: Mapping[tuple[str, bool], str]
+    ) -> list[str]:
+        """Drop each row ``cpra_drops`` names under its own declaration's reason; return the
+        keys of the rest. A row whose batch did not say its declaration is refused: it
+        never takes another declaration's reason (#517)."""
+        declared = unmatched.declared
+        if declared is None:
+            if len(unmatched.keys):
+                raise undeclared_rows("this Analysis's reader", unmatched.keys[0])
+            return []
+        rest: list[str] = []
+        by_reason: dict[Reason, list[str]] = {}
+        for row, key in enumerate(unmatched.keys):
+            reason = _own_reason(key, bool(declared[row]), cpra_drops)
+            if reason is None:
+                rest.append(key)
+            else:
+                by_reason.setdefault(Reason(reason), []).append(key)
+        for reason, found in by_reason.items():
+            self.unplaced(reason, found)
+        return rest
 
     @property
     def lift_collided_rows(self) -> frozenset[str]:
@@ -255,6 +291,23 @@ def _by_reason(
         else:
             held[Reason.OFF_AXIS].append(key)
     return held
+
+
+def _own_reason(
+    key: str, declared: bool, cpra_drops: Mapping[tuple[str, bool], str]
+) -> str | None:
+    """The reason a row of ``key`` under its own declaration is dropped, or None for a key
+    the CPRA settlement never judged. A key it judged under the other declaration only has
+    no verdict for this row, which would otherwise be counted `off_axis`: refused (#517)."""
+    reason = cpra_drops.get((key, declared))
+    if reason is None and (key, not declared) in cpra_drops:
+        own, other = ("declared", "undeclared") if declared else ("undeclared", "declared")
+        raise ValueError(
+            f"{key}: its {other} sighting was settled ({cpra_drops[(key, not declared)]}), "
+            f"but this row is {own}, and no {own} sighting of it was read in Pass 1; a row "
+            "takes only its own declaration's verdict (spec §4.0, #517)"
+        )
+    return reason
 
 
 def counting_gate(rules: AnalysisRules) -> Gate:

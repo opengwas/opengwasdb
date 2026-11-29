@@ -13,6 +13,7 @@ package release may move neither, one, or both numbers.
 | the release #307's integration branch merges as (0.10.0), to 0.12.0 | 0.2.2 from every builder and from completion, with or without `regions.tsv`, since every build spells an indel reference first (#381); 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2 |
 | the release epic #347's second run merges as (after 0.12.0, a `changed` fragment) | 0.2.3 from every builder and from completion, a 0.2.2 source's completion included, since each records `n_missing_se_out_of_range` (#338, ADR 0068); 0.2.0 from the converter, which refuses a source holding an SE above 65,504 | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3 |
 | the release epic #450 merges as (after 0.16.1, `breaking` fragments) | 0.3.0 from every builder and from completion, a 0.2.2 or 0.2.3 source's completion included, and from `ogdb rewrite-release` of a 0.2.3 release (#467-#472, ADR 0105, ADR 0102); 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0 |
+| epic #525's integration branch, unreleased (#517's builders slice) | 0.4.0 from `build-dense-vcf --byte-genome` (CPRA keys, ALT-signed statistics, spec §4.0, §5); 0.3.0 from every other builder, from `build-dense-vcf` without `--byte-genome`, from completion and from `ogdb rewrite-release`; 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0, 0.4.0 (through ogquery's 0.4.0 reader) |
 
 The two `format_version` values in that table are different formats despite
 reading alike: `0.1` is the pre-release format 0.2.0 wrote, and `0.1.0` is the
@@ -232,6 +233,20 @@ does with a clumped 0.3.0 release was measured on main's fixtures on 25 Nov 2026
   validates clean, and the Store Release Build clumps it again.
 
 Nothing is misread or half-carried. That is why this is not a patch move, unlike #430's 0.2.1.
+
+**#519 adds `ld_stores_y` to the `clumps` attribute, and `format_version` does not move (spec
+§18.1, ADR 0109 decision 5).** The step always writes it, each ancestry's Y Store by identity,
+`{}` when none was given; it is optional when read, so the 15 Stores clumped before #519, which
+lack it, stay valid. What package 0.28.0, which knows nothing of it, does with a Store clumped
+with a Y Store was measured on this package's fixture (a Dense release of X and Y rows clumped
+with a males-only Genotype Store as its Y Store, #519 round 8):
+- its clumps rules without `--ld-store` pass: the key is ignored;
+- its `validate --ld-store` fails `clumps.reclump` ("lead and r differ from a re-clump"): it
+  re-clumps the Y rows against the LD Store alone, which holds no Y, and finds them changed.
+
+The fix is to upgrade the package and give `validate --ld-store-y` the Y Store the group
+records. A Store clumped with no Y Store (`ld_stores_y` `{}`) clumps its Y rows absent either
+way.
 
 ## Keeping this page true
 

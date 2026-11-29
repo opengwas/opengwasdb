@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,11 +27,18 @@ from opengwasdb.store_reader.alid import (
 
 # Re-exported: opengwasdb-stores imports it from here.
 from opengwasdb.store_reader.alid import parse_canonical_alid as parse_canonical_alid
-from opengwasdb.store_reader.alid_sidecar import write_alid_sidecar
+from opengwasdb.store_reader.alid_sidecar import ALID_SIDECAR_FILENAMES, write_alid_sidecar
+from opengwasdb.store_reader.cpra_sidecar import (
+    CPRA_SIDECAR_FILENAMES,
+    SOURCE_CPRA_SIDECAR_FILENAMES,
+)
 from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.identity import normalise_chromosome
 from opengwasdb.store_reader.position_sidecar import write_position_sidecar
-from opengwasdb.store_reader.source_alid_sidecar import write_source_alid_sidecar
+from opengwasdb.store_reader.source_alid_sidecar import (
+    SOURCE_ALID_SIDECAR_FILENAMES,
+    write_source_alid_sidecar,
+)
 from opengwasdb.store_reader.variant_axis import (
     AnyVariantRecord,
     VariantRecord,
@@ -55,6 +63,36 @@ VARIANT_HEADER = (
     "#chromosome\tposition\tvariant_index\teffect_allele\tother_allele\talid\trsid"
     "\tsource_alid\n"
 )
+#: The 0.4.0 Variant Table's header (spec §4.0, §21.5): `ref`, `alt`, `cpra` and `source_cpra`
+#: stand where 0.3's `effect_allele`, `other_allele`, `alid` and `source_alid` stood.
+CPRA_VARIANT_HEADER = (
+    "#chromosome\tposition\tvariant_index\tref\talt\tcpra\trsid\tsource_cpra\n"
+)
+
+
+@dataclass(frozen=True)
+class AxisSeries:
+    """What a format series' variant axis is called and holds (spec §21.5): the Variant
+    Table's header, the key sidecar's and the source sidecar's files (each one layout,
+    under each series' names), and whether it writes 0.3's rsid index. A 0.4.0 axis
+    (`CPRA_AXIS`) writes none (#524 writes dbSNP's), so its every rsid cell is ``.``, and
+    its keys must be unique and in spec §4.0's order."""
+
+    header: str
+    key_files: tuple[str, ...]
+    source_files: tuple[str, ...]
+    rsid_index: bool
+
+
+#: The 0.3 series' axis: ALIDs, `source_alid` and the rsid index.
+ALID_AXIS = AxisSeries(
+    VARIANT_HEADER, ALID_SIDECAR_FILENAMES, SOURCE_ALID_SIDECAR_FILENAMES, rsid_index=True
+)
+#: Format 0.4.0's axis: CPRAs and `source_cpra`, and no rsid index (spec §4.0, §21.5).
+CPRA_AXIS = AxisSeries(
+    CPRA_VARIANT_HEADER, CPRA_SIDECAR_FILENAMES, SOURCE_CPRA_SIDECAR_FILENAMES, rsid_index=False
+)
+
 def alid_sort_key(alid: str) -> tuple[tuple[int, str], int, str, str]:
     """The order of a Variant Index: chromosome rank, position, then the two alleles."""
     chrom, pos_str, a1, a2 = alid.split(":")
@@ -123,6 +161,8 @@ def write_variant_axis(
     variants: list[CanonicalVariant],
     rsid_by_alid: Mapping[str, str],
     source_alids: Sequence[str | None] | None = None,
+    *,
+    series: AxisSeries = ALID_AXIS,
 ) -> None:
     """Write the Store Variant Table, its tabix index, and the sidecars beside it: the
     ALID sidecar (`opengwasdb.store_reader.alid_sidecar`), the position sidecar
@@ -140,6 +180,11 @@ def write_variant_axis(
     the original dataset. Pass ``None`` (or per-row ``None``/``""``) for
     ambiguous (collided) rows and rows no source observed; the table's column is
     written as ``"."`` there, and the sidecar's value is empty.
+
+    ``series`` is the format series' axis (`AxisSeries`): a 0.4.0 build passes
+    `CPRA_AXIS`, each variant's alleles its REF and ALT (so its key is its CPRA) and each
+    ``source_alids`` entry its `source_cpra`, and the same files are written under
+    §21.5's names, with no rsid index.
     """
 
     if source_alids is not None and len(source_alids) != len(variants):
@@ -147,25 +192,17 @@ def write_variant_axis(
             f"source_alids has {len(source_alids)} entries but there are {len(variants)} variants"
         )
     store = Path(store_path)
+    keys = [variant.alid for variant in variants]
     # Before any file is written: a 0.3.0 Store Reader names a row's rsID from the rsID
     # index alone (#469), so an rsID the index cannot hold would be lost from every
-    # answer while the table still showed it.
-    _refuse_unindexable_rsids(variants, rsid_by_alid)
-    # The `source_alid` sidecar (format 0.3.0, #470, ADR 0105 §8): each row's pre-liftover
-    # ALID, which the Store Reader returns without reading the table; a row's state says
-    # whether it is none, its own ALID or another, held whole. Written first: it refuses a
-    # value the table's column could not hold as the sidecar does.
-    write_source_alid_sidecar(
-        store,
-        list(source_alids) if source_alids is not None else [None] * len(variants),
-        [variant.alid for variant in variants],
+    # answer while the table still showed it; a 0.4.0 axis holds no source's rsID at all.
+    _refuse_rsids(series, keys, variants, rsid_by_alid)
+    sources: list[str | None] = (
+        list(source_alids) if source_alids is not None else [None] * len(variants)
     )
-    _write_table(store, variants, rsid_by_alid, source_alids)
-    # The variable-length ALID sidecar (format 0.3.0, #467, ADR 0105): every ALID,
-    # however long, by row and by search. The 0.2 series' fixed-width pair
-    # (`variant_alid_bytes.npy`/`variant_alid_rows.npy`) left out each ALID wider than
-    # 32 bytes and is no longer written.
-    write_alid_sidecar(store, [variant.alid for variant in variants])
+    _write_key_sidecars(store, series, keys, sources, lambda: _write_table(
+        store, variants, rsid_by_alid, source_alids, series.header
+    ))
     # The position sidecar (format 0.3.0, #468, ADR 0105 §6): every row's position and
     # each chromosome's rows, which answer a range without tabix. It refuses rows out
     # of genomic order, as tabix does, and chromosomes out of the canonical order.
@@ -175,7 +212,68 @@ def write_variant_axis(
         [variant.position for variant in variants],
         chromosome_key=chromosome_sort_key,
     )
-    _write_rsid_index(store, variants, rsid_by_alid)
+    if series.rsid_index:
+        _write_rsid_index(store, variants, rsid_by_alid)
+
+
+def _write_key_sidecars(
+    store: Path,
+    series: AxisSeries,
+    keys: list[str],
+    sources: list[str | None],
+    write_table: Callable[[], None],
+) -> None:
+    """The source sidecar, then the table (``write_table``), then the key sidecar, under
+    ``series``' names.
+
+    The `source_alid` sidecar (format 0.3.0, #470, ADR 0105 §8) holds each row's
+    pre-liftover key, which the Store Reader returns without reading the table; a row's
+    state says whether it is none, its own key or another, held whole. Written first: it
+    refuses a value the table's column could not hold as the sidecar does. The
+    variable-length key sidecar (format 0.3.0, #467, ADR 0105) holds every key, however
+    long, by row and by search. The 0.2 series' fixed-width pair
+    (`variant_alid_bytes.npy`/`variant_alid_rows.npy`) left out each ALID wider than 32
+    bytes and is no longer written."""
+    write_source_alid_sidecar(store, sources, keys, filenames=series.source_files)
+    write_table()
+    write_alid_sidecar(store, keys, filenames=series.key_files)
+
+
+class UnsortedCpraAxis(ValueError):
+    """CPRAs a 0.4.0 axis was asked to write out of spec §4.0's row order, or twice."""
+
+
+def _refuse_rsids(
+    series: AxisSeries,
+    keys: Sequence[str],
+    variants: list[CanonicalVariant],
+    rsid_by_alid: Mapping[str, str],
+) -> None:
+    """The rsid policy of ``series``' axis, before any file is written: a 0.3 axis refuses
+    an rsID its index cannot hold (`_refuse_unindexable_rsids`); a 0.4.0 axis, whose
+    rsids are dbSNP's (#524), refuses any source's, and keys out of §4.0's order."""
+    if series.rsid_index:
+        _refuse_unindexable_rsids(variants, rsid_by_alid)
+        return
+    if any(rsid_by_alid.values()):
+        raise ValueError(
+            "a 0.4.0 Variant Table names no source's rsid: its rsids are dbSNP's, joined on "
+            "the CPRA (#524, spec §4.0)"
+        )
+    _refuse_unsorted(keys)
+
+
+def _refuse_unsorted(cpras: Sequence[str]) -> None:
+    """Refuse CPRAs out of spec §4.0's row order or repeated: a sidecar written from them
+    would answer one row of a repeated CPRA and hide the other."""
+    keys = [alid_sort_key(cpra) for cpra in cpras]
+    for row, (before, after) in enumerate(zip(keys, keys[1:], strict=False), start=1):
+        if not before < after:
+            raise UnsortedCpraAxis(
+                f"row {row}'s CPRA {cpras[row]} does not follow row {row - 1}'s "
+                f"{cpras[row - 1]} in spec §4.0's order (chromosome, position, REF, ALT), "
+                "or repeats it"
+            )
 
 
 def carried_source_alids(
@@ -197,26 +295,32 @@ def _write_table(
     variants: list[CanonicalVariant],
     rsid_by_alid: Mapping[str, str],
     source_alids: Sequence[str | None] | None,
+    header: str = VARIANT_HEADER,
 ) -> None:
-    """`variants.tsv.gz` and its tabix index, both written with htslib.
+    """`variants.tsv.gz` and its tabix index, both written with htslib, under ``header``
+    (a 0.4.0 table's columns stand where 0.3's do, §21.5).
 
     From format 0.3.0 no query reads either (#469): they are a convenience restating the
     sidecars, for tabix, bedtools and R (spec §1.1). The 0.2 series' `variant_offsets.npy`,
     each row's BGZF offset, is not written.
     """
+    rows = (
+        f"{variant.chromosome}\t{variant.position}\t{variant_index}\t"
+        f"{variant.effect_allele}\t{variant.other_allele}\t{variant.alid}\t"
+        f"{rsid_by_alid.get(variant.alid) or '.'}\t"
+        f"{(source_alids[variant_index] if source_alids is not None else None) or '.'}\n"
+        for variant_index, variant in enumerate(variants)
+    )
+    _write_bgzf_table(variant_table_path(store), header, rows)
+
+
+def _write_bgzf_table(table_path: Path, header: str, rows: Iterable[str]) -> None:
+    """Write a Variant Table, ``header`` then ``rows``, as BGZF with htslib, and index it."""
     import pysam  # on use: importing the axis module, as every query does, loads no htslib
 
-    table_path = variant_table_path(store)
     with pysam.BGZFile(str(table_path), "w") as handle:  # type: ignore[call-arg]
-        handle.write(VARIANT_HEADER.encode("utf-8"))
-        for variant_index, variant in enumerate(variants):
-            rsid = rsid_by_alid.get(variant.alid) or "."
-            source_alid = (source_alids[variant_index] if source_alids is not None else None) or "."
-            line = (
-                f"{variant.chromosome}\t{variant.position}\t{variant_index}\t"
-                f"{variant.effect_allele}\t{variant.other_allele}\t{variant.alid}\t{rsid}\t"
-                f"{source_alid}\n"
-            )
+        handle.write(header.encode("utf-8"))
+        for line in rows:
             handle.write(line.encode("utf-8"))
     _index_table(table_path)
 

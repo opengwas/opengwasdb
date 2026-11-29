@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from io import BytesIO, TextIOBase
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import pandas as pd
@@ -263,6 +263,8 @@ def _iter_variants(path: str | Path) -> Iterator[SourceVariant]:
                     "ref": projected_ref,
                     "position": projected_position,
                     "chromosome": projected_chromosome,
+                    # FinnGen's `ref` is the genome's reference (#517).
+                    "declared": True,
                 },
             )
             yield variant
@@ -494,6 +496,9 @@ def _undecided(
 class FinnGenR13Reader:
     """Reader for one FinnGen R13 endpoint summary-statistics file."""
 
+    #: Whether the source declares every row's `ref` the reference (`reader_declaration`,
+    #: #517): FinnGen's `ref` is the genome's reference (its map is `ref_alt_effect_is_alt`).
+    reference_declared: ClassVar[bool] = True
     path: str | Path
     stored_effect_scale: StoredEffectScale = StoredEffectScale.LOG_OR
 

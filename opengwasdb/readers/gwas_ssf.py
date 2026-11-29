@@ -1203,6 +1203,17 @@ class GwasSsfReader:
     def stream_batches(self, tally: StreamTally | None = None) -> Iterator[ReaderBatch]:
         yield from stream_batches(self._association_rows(tally), chunk_rows=self.chunk_rows)
 
+    @property
+    def reference_declared(self) -> bool | None:
+        """Whether the file declares every row's `other_allele` the reference
+        (`reader_declaration`, #517): a Column Map's convention says it of every row or
+        none, an unharmonised file of none, and a harmonised layout row by row, by
+        `hm_code` (None: each row says its own)."""
+        declaration = _declaration(self.path)
+        if declaration.every_row:
+            return True
+        return False if declaration.column is None else None
+
     def stream_variants(self) -> Iterator[SourceVariant]:
         yield from _iter_variants(self.path)
 

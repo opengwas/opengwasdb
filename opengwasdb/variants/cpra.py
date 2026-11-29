@@ -32,7 +32,12 @@ from ogquery.cpra import DECLARED_REF_CODES, CpraStatus, ReferenceSequence, to_c
 from ogquery.identity import is_primary_contig, normalise_allele, normalise_chromosome
 
 from opengwasdb.store_reader.identity import VariantNormalisationError
-from opengwasdb.variants.normalise import LiftedOffPrimary, UndeclaredReference
+from opengwasdb.variants.normalise import (
+    LiftedOffPrimary,
+    UndeclaredReference,
+    canonical_alid,
+    ref_is_a1,
+)
 
 #: Which of a site's two alleles its source declares the genome's reference, if either.
 Declared = Literal["effect", "other"] | None
@@ -331,3 +336,19 @@ def settle_snvs(sites: SnvSites, *, genome: CpraGenome) -> SnvVerdicts:
                 rows = at[dropped & (lifted == was_lifted)]
                 reason[rows] = drop_reason(status, lifted=was_lifted, indel=False)
     return SnvVerdicts(cpra, ref, alt, effect_is_alt, reason)
+
+
+# -- A CPRA read against a 0.3-keyed panel ------------------------------------------------
+
+
+def panel_view(cpra: str) -> tuple[str, bool]:
+    """``cpra`` as a 0.3-keyed panel names it: its ALID (`normalise.canonical_alid`: an
+    SNV's alleles sorted, an indel's reference first), and whether a frequency signed for
+    the CPRA's ALT must be complemented to be that ALID's A1's (`normalise.ref_is_a1`).
+
+    The EAF orientation check's Reference EAF tables are keyed by ALID and give A1's
+    frequency (spec §9.1) until the panels are CPRA too (#517's completion slice, #462),
+    so a 0.4.0 build's ALT-signed frequencies are compared through this. An indel CPRA is
+    left-aligned and a panel's ALID need not be, so a shifted indel is simply not found."""
+    chrom, pos, ref, alt = cpra.split(":")
+    return canonical_alid(chrom, pos, ref, alt), ref_is_a1(ref, alt)

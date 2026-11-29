@@ -79,7 +79,10 @@ class BuildInputs:
       records it beside `k_target` and `k_min`. `k_min` applies only when PCs are used:
       with k = 0 no PC File is read, the build is not refused, and provenance records
       k = 0 and `k_min` as null.
-    - `mac_min`: the minor allele count floor, counted on the kept samples.
+    - `mac_min`: the minor allele count floor, counted on the kept samples' allele copies: a
+      male outside X's pseudoautosomal regions carries one (ADR 0109).
+    - `mac_min_haploid`: the floor on Y and MT, where every sample carries one copy: 10 by the
+      owner's ruling of 28 November 2026 (#519, D6), recorded in provenance.
     - `info_min`: the INFO floor; a pgen that carries no INFO with it set is refused,
       so a sequenced panel passes None explicitly rather than skip a filter quietly.
     """
@@ -97,6 +100,7 @@ class BuildInputs:
     k_min: int = pc_check.K_MIN
     mac_min: int = 20
     info_min: float | None = 0.8
+    mac_min_haploid: int = 10
 
     def __post_init__(self) -> None:
         if not self.pgen:
@@ -160,8 +164,15 @@ def _target(out: str | os.PathLike[str], *, threads: int) -> Path:
 def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
     """The passes an LD Store and a Genotype Store build share, in their one order."""
     plan = passes.plan(inputs.pgen, inputs.keep, inputs.pcs if inputs.k else None, inputs.panel_id)
-    settings = Settings(inputs.panel_id, inputs.mac_min, inputs.info_min, bool(inputs.k), threads)
-    found = variant_set(plan.filesets, settings, plan.samples.n)
+    settings = Settings(
+        inputs.panel_id,
+        inputs.mac_min,
+        inputs.info_min,
+        bool(inputs.k),
+        threads,
+        mac_min_haploid=inputs.mac_min_haploid,
+    )
+    found = variant_set(plan.filesets, settings, plan.sexes)
     chosen = passes.choose(plan, found, inputs.k, inputs.k_min)
     chromosomes = passes.drop_flat(plan, found, chosen.covariates)
     return _Prepared(plan, found, chosen, chromosomes)
@@ -215,13 +226,21 @@ def _build(inputs: BuildInputs, target: Path, threads: int, cost: record.Cost) -
     made = record.Made(found.dropped, diagnostic.pc_diagnostic(rates, plan.samples.n, k, change))
     return writer.finish(
         record.sourced(
-            _head(inputs, plan), _adjustment(inputs, plan, chosen), made, cost.record(threads)
+            _head(inputs, plan, chromosomes),
+            _adjustment(inputs, plan, chosen),
+            made,
+            cost.record(threads),
         ),
         threads=threads,
     )
 
 
-def _head(inputs: BuildInputs, plan: passes.Plan) -> record.Head:
+def _head(inputs: BuildInputs, plan: passes.Plan, chromosomes: list[Chromosome]) -> record.Head:
+    pgens = [f.pgen for f in plan.filesets]
+    haploid = {plan.filesets[c.fileset].pgen for c in chromosomes if c.name in record.CONVERTED}
+    converted = record.conversions(pgens, haploid, plan.samples.sha256(), inputs.panel_id)
+    names = [c.name for c in chromosomes]
+    ploidy = record.ploidy_record(names, plan.sexes, inputs.mac_min_haploid, converted)
     files = [path for f in plan.filesets for path in (f.pgen, f.pvar, f.psam)]
     return record.Head(
         record.source(inputs.genotype_source, [*files, inputs.keep]),
@@ -231,7 +250,7 @@ def _head(inputs: BuildInputs, plan: passes.Plan) -> record.Head:
             "n": plan.samples.n,
             "samples_sha256": plan.samples.sha256(),
         },
-        record.variant_filters(inputs.mac_min, inputs.info_min),
+        record.variant_filters(inputs.mac_min, inputs.info_min, ploidy),
     )
 
 
@@ -287,7 +306,7 @@ def build_genotypes(
                     )
                     writer.write(rows, chromosome.fileset, block)
         sourced = record.sourced(
-            _head(inputs, plan),
+            _head(inputs, plan, chromosomes),
             _adjustment(inputs, plan, chosen),
             record.Made(found.dropped, None),
             cost.record(threads),

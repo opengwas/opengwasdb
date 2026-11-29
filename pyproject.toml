@@ -46,8 +46,8 @@ dependencies = [
   # TEMPORARY (epic #525): ogquery's 0.4.0 work (CPRA formation, the byte genome, the
   # 0.4.0 reader) is built on ogquery branch `orch/525-cpra` and released once, at the
   # end of the epic. Until then [tool.pixi.pypi-dependencies] pins that branch by git,
-  # and this floor admits only builds past v0.8.1 (a git build is 0.8.2.devN). It moves
-  # to the release before the epic's PR merges.
+  # and this floor admits only builds past v0.8.1, which the branch carries from ogquery
+  # main (a git build is 0.8.2.devN). It moves to the release before the epic's PR merges.
   "ogquery>=0.8.2.dev0,<0.9",
   "numpy>=2.0,<2.5",
   "zarr>=3.4,<4",
@@ -221,6 +221,7 @@ select = ["E", "F", "I", "UP", "B"]
 "opengwasdb/store_reader/analyses.py" = ["F401", "F403"]
 "opengwasdb/store_reader/arrays.py" = ["F401", "F403"]
 "opengwasdb/store_reader/assembly.py" = ["F401", "F403"]
+"opengwasdb/store_reader/cpra_sidecar.py" = ["F401", "F403"]
 "opengwasdb/store_reader/associations/__init__.py" = ["F401", "F403"]
 "opengwasdb/store_reader/associations/cells.py" = ["F401", "F403"]
 "opengwasdb/store_reader/associations/csr.py" = ["F401", "F403"]
@@ -322,7 +323,7 @@ opengwasdb = { path = ".", editable = true }
 #
 # TEMPORARY (epic #525): pinned by git to ogquery's integration branch `orch/525-cpra`
 # (CPRA formation and the byte genome, opengwas/ogquery#14; the 0.4.0 reader, #19; on
-# v0.6.0's index-space guard, #13). `pixi update ogquery` follows the branch; the lock
+# ogquery main through v0.8.1). `pixi update ogquery` follows the branch; the lock
 # records the commit. It moves to the release ogquery cuts at the end of the epic, before
 # the epic's PR merges.
 ogquery = { git = "https://github.com/opengwas/ogquery.git", branch = "orch/525-cpra", extras = ["genotype"] }
@@ -360,6 +361,10 @@ pyyaml = "*"
 pytest-timeout = ">=2.3"
 hypothesis = ">=6.100"
 lz4 = ">=4"
+# X's conversion splits the PARs off and merges them back (`--split-par hg38`, `--merge-par`;
+# ADR 0109 D3), which a fake cannot show: its tests run this plink2, the build the HGDP+1kGP
+# filesets are converted with (b.1.4, #519).
+plink2 = "==2.0.0b1.post4"
 
 # Separate from dev: rendering docs/benchmark-output/*.qmd needs Quarto's
 # Jupyter engine (pyyaml, a Jupyter kernel) and matplotlib for the plotting
