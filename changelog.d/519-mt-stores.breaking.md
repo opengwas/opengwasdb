@@ -6,8 +6,10 @@
     `y_stores`, each empty when there is none, so no caller can leave MT out. A 0.29.0 call
     that passes only `y_stores` now raises `TypeError`; add `mt_stores={}`.
   - **Routing.** A Y or MT row of an ancestry with no store of that chromosome is marked absent
-    and no longer given to the ancestry's LD Store, so the step agrees with `clumps.greedy`.
-    No LD Store built so far holds Y, so no Y result changes.
+    and no longer given to the ancestry's LD Store, so the step agrees with `clumps.greedy`. An
+    `--ld-store` whose ploidy record names Y or MT is now refused, naming the store, the
+    chromosome and `--ld-store-y` or `--ld-store-mt`, rather than having those rows go absent.
+    No Y or MT result changes: no LD Store holds Y or MT: all six under `/data/opengwasdb/ld-stores/` (the five HGDP+1kGP v2 Genotype Stores and panukb-EUR-k15) record `autosomes_only` true and hold chromosomes 1–22 alone (verified 29 November 2026).
   - **CLI output.** `opengwasdb clump`'s printed JSON gains `ld_stores_mt`, each MT Store's
     identity by ancestry (`{}` when none was given). A consumer that reads that JSON should
     expect the key (opengwasdb-stores' walkthrough).

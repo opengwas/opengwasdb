@@ -209,9 +209,11 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
      (`opengwasdb.clumps.HaploidChromosome`): the opening, the judging (males-only for Y
      alone), the routing of rows, the attribute and the rules.
    - **A Y or MT row goes to its store alone** (*taken in implementation*). Without one it is
-     marked absent and is not given to the LD Store, even one that holds the chromosome, so the
-     step agrees with `clumps.greedy`, which allows no clumped Y or MT row without its store.
-     For Y this changes nothing on any store built so far, none of whose LD Stores holds Y.
+     marked absent and is not given to the LD Store, so the step agrees with `clumps.greedy`,
+     which allows no clumped Y or MT row without its store. An `--ld-store` whose ploidy
+     record names Y or MT is refused, naming the store, the chromosome and `--ld-store-y` or
+     `--ld-store-mt`: its rows would otherwise go quietly absent where 0.29.0 clumped them
+     (standards review of round 1). This changes no result for Y or MT: no LD Store holds Y or MT: all six under `/data/opengwasdb/ld-stores/` (the five HGDP+1kGP v2 Genotype Stores and panukb-EUR-k15) record `autosomes_only` true and hold chromosomes 1–22 alone (verified 29 November 2026).
    - A completion block of Y that spans one of Y's PARs is refused, as one across an X PAR
      boundary is (`ploidy.span_zone`).
 

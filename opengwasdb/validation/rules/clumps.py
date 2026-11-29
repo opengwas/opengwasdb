@@ -27,6 +27,10 @@ from opengwasdb.clumps import (
     AMBIGUOUS,
     CLUMPS_FORMAT_VERSIONS,
     CONFIGURATION_ATTRIBUTE,
+    HAPLOID,
+    HAPLOID_BY_NAME,
+    HAPLOID_MT,
+    HAPLOID_Y,
     IMPUTED,
     MANIFEST_ENTRY,
     MANIFEST_KEY,
@@ -36,10 +40,6 @@ from opengwasdb.clumps import (
     NOT_CLUMPED,
     TIER,
     WINDOW_BP,
-    HAPLOID,
-    HAPLOID_BY_NAME,
-    HAPLOID_MT,
-    HAPLOID_Y,
     ClumpRefusal,
     ClumpResult,
     HaploidChromosome,
@@ -349,14 +349,14 @@ def _haploid_entry_problems(
         return
     if not isinstance(attribute[key], dict):
         yield (f"the {CLUMPS_ATTRIBUTE} attribute's {key} is {attribute[key]!r}, not an object "
-               f"({{}} where no ancestry has {haploid.article} {haploid.noun})")
+               f"({{}} where no ancestry has {haploid.named})")
         return
     entries = dict(attribute.get("ld_stores", {}))
     for ancestry, entry in sorted(attribute[key].items()):
         where = f"{key}[{ancestry!r}]"
         yield from _entry_problems(where, entry, assembly, Y_ENTRY_KEYS)
         if ancestry not in entries:
-            yield (f"{where} is {haploid.article} {haploid.noun} for an ancestry with no "
+            yield (f"{where} is {haploid.named} for an ancestry with no "
                    "ld_stores entry")
         elif entry.get("r_scale") != entries[ancestry].get("r_scale"):
             yield (f"{where}'s r_scale {entry.get('r_scale')} is not its ancestry's LD Store's "
@@ -714,7 +714,7 @@ def _haploid_given_problems(
     """A Y or MT Store given with no entry; and an ancestry whose recorded store of that
     chromosome is not given, which is not re-clumped (its rows on it would come back
     absent)."""
-    option, key, noun = haploid.option, haploid.key, f"{haploid.article} {haploid.noun}"
+    option, key, noun = haploid.option, haploid.key, haploid.named
     unrecorded = [f"{option} {a} has no {key} entry to check" for a in given if a not in recorded]
     ungiven = [f"{key} records {noun} for {a}, and no {option} {a} was given, so its Analyses "
                "are not re-clumped" for a in opened if a in recorded and a not in given]

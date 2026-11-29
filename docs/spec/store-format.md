@@ -2958,8 +2958,11 @@ joins a lead at r̂² > r2 and d < W, plink2's edges.
   `["MT"]`, and when its `r_scale` is not its ancestry's LD Store's.
 
 - **A Y or MT row goes to that chromosome's store alone.** Without one, it is marked −1 and is
-  not given to the ancestry's LD Store, even one that holds the chromosome, so a group records a
-  clumped Y or MT row only beside the store that clumped it (`clumps.greedy`).
+  never given to the ancestry's LD Store, so a group records a clumped Y or MT row only beside
+  the store that clumped it (`clumps.greedy`). An LD Store whose `variant_filters.ploidy`
+  records Y or MT is refused as `--ld-store`, naming it, the chromosome and `--ld-store-y` or
+  `--ld-store-mt`: given as the LD Store, its Y or MT rows would all be marked −1, where 0.29.0
+  clumped them against it. No result changes for this: no LD Store holds Y or MT: all six under `/data/opengwasdb/ld-stores/` (the five HGDP+1kGP v2 Genotype Stores and panukb-EUR-k15) record `autosomes_only` true and hold chromosomes 1–22 alone (verified 29 November 2026).
 
 - **Order.** |z| descending, ties by Store Variant Index ascending; never raw p, which
   underflows to 0 past |z| ≈ 38. A 0.3.0 tier stores `z` and no `abs_z` (§18), so |z| is taken

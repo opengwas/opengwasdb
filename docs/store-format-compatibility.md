@@ -259,7 +259,10 @@ as its MT Store; `fffc46a5`):
 
 The fix is the same: upgrade, and give `validate --ld-store-mt` the MT Store the group records;
 the package at this change passes that Store with `--ld-store` and `--ld-store-mt`. A Store
-clumped with no MT Store clumps its MT rows absent either way.
+clumped with no MT Store clumps its MT rows absent either way, but only because no LD Store
+holds MT: all six under `/data/opengwasdb/ld-stores/` hold chromosomes 1–22 alone (verified 29
+November 2026). 0.29.0 would clump the MT rows of an LD Store holding MT; this package refuses
+such an `--ld-store`, naming `--ld-store-mt`.
 
 ## Keeping this page true
 

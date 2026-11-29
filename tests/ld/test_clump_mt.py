@@ -21,6 +21,7 @@ import build_fixtures as fx
 import numpy as np
 import pytest
 from ogquery.ld.query.ldstore import open as open_ld_store
+from ogquery.ld.store import StoreReader
 from test_build_ploidy import (
     N,
     chr22,
@@ -114,24 +115,28 @@ def test_without_an_mt_store_an_analysis_s_mt_rows_are_absent(
     assert (lead[ROWS:] == ABSENT).all(), "the LD Store holds no MT"
 
 
-def test_without_an_mt_store_mt_rows_are_absent_even_where_the_ld_store_holds_mt(
-    stores: dict[str, Path],
+@pytest.mark.parametrize(
+    ("which", "chromosome", "option"),
+    [("genome_mt", "MT", "--ld-store-mt"), ("y_store", "Y", "--ld-store-y")],
+)
+def test_an_ld_store_holding_y_or_mt_is_refused_as_an_ld_store(
+    stores: dict[str, Path], which: str, chromosome: str, option: str
 ) -> None:
-    """An ancestry's MT is clumped only against its MT Store, so a group whose `ld_stores_mt`
-    has no entry for it holds no clumped MT row, as `clumps.greedy` requires."""
-    part, identity = slice_of(stores["genome_mt"], "X", stores["genome_mt"], "MT")
-    opened = open_ld_stores({ANCESTRY: stores["genome_mt"]},
-                            reference_assembly=_assembly(stores["genome_mt"]))
-    try:
-        with open_ld_store(stores["genome_mt"]) as ld:
-            names = list(identity.sorted_alid[ROWS:])
-            found = ld.clump(names, np.arange(ROWS, 0, -1, dtype=np.float64), r2=ld.t_far, kb=KB)
-        assert len(found.absent) == 0, "the LD Store itself would clump every MT row"
-        lead, _ = _clump_slice(part, identity, opened[ANCESTRY])
-    finally:
-        close_ld_stores(opened)
-    assert (lead[:ROWS] >= 0).all()
-    assert (lead[ROWS:] == ABSENT).all(), "MT rows go to the MT Store alone"
+    """A Y or MT row clumps only against its own store, so an LD Store holding Y or MT would have
+    those rows marked absent where 0.29.0 clumped them: it is refused, naming the store, the
+    chromosome and the option that takes it (standards review 1, round 1)."""
+    with StoreReader.open(stores[which]) as reader:
+        alids = reader.variants(np.arange(reader.provenance["n_variants"], dtype=np.int64)).alid
+    names = [a for a in alids.tolist() if a.startswith(f"{chromosome}:")]
+    with open_ld_store(stores[which]) as ld:
+        found = ld.clump(names[:ROWS], np.arange(ROWS, 0, -1, dtype=np.float64), r2=ld.t_far,
+                         kb=KB)
+    assert names and len(found.absent) == 0, f"the store itself would clump its {chromosome} rows"
+    with pytest.raises(ClumpRefusal) as refused:
+        open_ld_stores({ANCESTRY: stores[which]}, reference_assembly=_assembly(stores[which]))
+    message = str(refused.value)
+    assert str(stores[which]) in message and f"holds {chromosome}" in message
+    assert option in message
 
 
 @pytest.mark.parametrize("which", ["mt_store", "mt_genotypes"])
@@ -227,8 +232,13 @@ def test_clump_takes_an_mt_store_through_ld_store_mt_and_validates(
     assert result.ok, [f.as_dict() for f in result.findings]
     assert "clumps.reclump" not in result.skipped, "the re-clump ran, with the MT Store"
     unmapped = validate_store(store, rules=rules, ld_stores={ANCESTRY: stores["genome"]})
-    messages = " ".join(f.message for f in unmapped.of("clumps.reclump"))
-    assert "no --ld-store-mt EUR was given" in messages
+    messages = [f.message for f in unmapped.of("clumps.reclump")]
+    # The Analysis whose MT Store is recorded but not given is not re-clumped: re-clumped, its MT
+    # rows would be absent and fail "lead and r differ" (standards review 2, mutation M2).
+    assert messages == [
+        "ld_stores_mt records an MT Store for EUR, and no --ld-store-mt EUR was given, so its "
+        "Analyses are not re-clumped"
+    ]
 
 
 def test_clump_refuses_ld_store_mt_without_an_ld_store_for_its_ancestry(

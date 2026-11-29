@@ -260,10 +260,28 @@ def open_ld_stores(
     try:
         for ancestry, location in locations.items():
             opened[ancestry] = _open_mapped(ancestry, str(location), reference_assembly)
+            _refuse_haploid_held(opened[ancestry])
     except BaseException:
         close_ld_stores(opened)
         raise
     return opened
+
+
+def _refuse_haploid_held(mapped: MappedLDStore) -> None:
+    """An LD Store whose ploidy record names Y or MT is refused: those rows clump only against
+    their own store (decision 5), so given as the LD Store they would all be marked absent, where
+    0.29.0 clumped them. Failing loudly beats a larger `rows_absent` (ADR 0109)."""
+    recorded = dict(mapped.store.provenance).get("variant_filters")
+    ploidy = recorded.get("ploidy") if isinstance(recorded, Mapping) else None
+    held = ploidy.get("chromosomes", []) if isinstance(ploidy, Mapping) else []
+    for haploid in HAPLOID:
+        if haploid.chromosome in held:
+            raise ClumpRefusal(
+                f"LD Store {mapped.location} (for {mapped.ancestry}) holds {haploid.chromosome}, "
+                f"whose rows clump only against {haploid.named}: give it with {haploid.option} "
+                f"{mapped.ancestry}=PATH, and an LD Store without {haploid.chromosome} with "
+                "--ld-store (ADR 0109, decision 5)"
+            )
 
 
 # ── the haploid chromosomes' own stores ──────────────────────────────────────
@@ -289,6 +307,11 @@ class HaploidChromosome:
     @property
     def noun(self) -> str:
         return f"{self.chromosome} Store"
+
+    @property
+    def named(self) -> str:
+        """The noun with its article: "a Y Store", "an MT Store"."""
+        return f"{self.article} {self.noun}"
 
 
 HAPLOID_Y: Final = HaploidChromosome("Y", "ld_stores_y", "--ld-store-y", "a", males_only=True)
@@ -374,7 +397,7 @@ def _judge_haploid(
     haploid: HaploidChromosome, mapped: MappedLDStore, genome: MappedLDStore | None
 ) -> None:
     where = f"{haploid.noun} {mapped.location} (for {mapped.ancestry})"
-    named = f"{haploid.article} {haploid.noun}"
+    named = haploid.named
     if genome is None:
         raise ClumpRefusal(
             f"{where} is given without an LD Store for {mapped.ancestry}; {named} clumps the "
