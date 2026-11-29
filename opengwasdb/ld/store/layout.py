@@ -135,10 +135,7 @@ from ogquery.ld.store.layout import (
     file_sha256 as file_sha256,
 )
 from ogquery.ld.store.layout import (
-    index_names_at as index_names_at,
-)
-from ogquery.ld.store.layout import (
-    index_names_of as index_names_of,
+    index_names as index_names,
 )
 from ogquery.ld.store.layout import (
     json_bytes as json_bytes,

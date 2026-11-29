@@ -76,9 +76,14 @@ class StoreWriter:
         cutter: Cutter,
         ranges: dict[str, tuple[int, int]],
         *,
+        index: layout.IndexNames,
         compress_workers: int = 1,
     ) -> None:
         self._root = root
+        # The key index, its count and the companion take the names of the table's identity,
+        # fixed when the table was written: CPRA's for `CpraVariants`, sorted for `Variants`
+        # (ld-store §2; ADR 0111 §2), never read back from which directories exist.
+        self._index = index
         self._cutter = cutter
         self._ranges = ranges
         self._compress_workers = compress_workers
@@ -130,7 +135,8 @@ class StoreWriter:
             t_partner=t_partner,
         )
         root = write_variant_table(path, variants, ranges)
-        return cls(root, cutter, ranges, compress_workers=compress_workers)
+        index = layout.index_names(isinstance(variants, CpraVariants))
+        return cls(root, cutter, ranges, index=index, compress_workers=compress_workers)
 
     @classmethod
     def join(
@@ -147,8 +153,8 @@ class StoreWriter:
         """
         from opengwasdb.ld.store.joining import joined
 
-        root, cutter, ranges, tally = joined(location, chromosomes, sourced)
-        writer = cls(root, cutter, ranges)
+        root, cutter, ranges, tally, index = joined(location, chromosomes, sourced)
+        writer = cls(root, cutter, ranges, index=index)
         writer._tally = tally
         writer._next = writer._rows
         return writer.finish(sourced, threads=threads)
@@ -268,8 +274,9 @@ class StoreWriter:
         # provenance.
         variants = self._root["variants"]
         assert isinstance(variants, zarr.Group)
-        names = layout.index_names_of(self._root)
-        left_out = derive_alid_index(variants, variants.create_group(names.index.split("/")[-1]))
+        names = self._index
+        group = variants.create_group(names.index.split("/")[-1])
+        left_out = derive_alid_index(variants, group, names)
         made = provenance(sourced, self._cutter, self._rows, self._tally, left_out=left_out)
         recorded = _as_json(made)
         findings = validate_group(self._root, recorded, threads=threads)
@@ -278,7 +285,7 @@ class StoreWriter:
         self._root.attrs.update({"ld_store": recorded})
         path = layout.local_path(self._root)
         assert path is not None
-        derive_alid_mmap(path)
+        derive_alid_mmap(path, names)
         return cast(Provenance, recorded)
 
 

@@ -80,6 +80,7 @@ from opengwasdb.ld.store import frames, layout
 from opengwasdb.ld.store.validation import (
     PARTNER_RULES,
     ValidationFailed,
+    recorded_index_names,
     require_alid_mmap,
     validate_group,
 )
@@ -787,7 +788,9 @@ def derive_far_pairs(
     return written
 
 
-def derive_alid_index(variants: zarr.Group, index: zarr.Group) -> int:
+def derive_alid_index(
+    variants: zarr.Group, index: zarr.Group, names: layout.IndexNames = layout.SORTED_INDEX
+) -> int:
     """Write the ALID search index into `index` from `variants`' own ALID column (ld-store §2, §6;
     ADR 0096), and return how many ALIDs are too wide for its slot, counted from that column.
 
@@ -802,9 +805,8 @@ def derive_alid_index(variants: zarr.Group, index: zarr.Group) -> int:
     never `n_variants` less the keys' length: a count inferred from the index would agree with any
     index, including one with an entry too many (ld-store §7; ogld#42's review).
     """
-    # The key column: `cpra` in a CPRA store, `alid` in a sorted one (ld-store §2). The index is
-    # built the same way from either, under the names its form gives (`layout.IndexNames`).
-    names = layout.CPRA_INDEX if "cpra" in variants else layout.SORTED_INDEX
+    # The key column: `cpra` in a CPRA store, `alid` in a sorted one (ld-store §2), as the
+    # caller's version-selected `names` say. The index is built the same way from either.
     alid = variants[names.key_column]
     assert isinstance(alid, zarr.Array)
     rows = int(alid.shape[0])
@@ -1586,41 +1588,50 @@ def _drop_index(root: zarr.Group, store: Path, recorded: Provenance) -> Provenan
     return cast(Provenance, made)
 
 
-def derive_alid_mmap(path: Path) -> int:
-    """Publish the LD Store's optional local companion (ADR 0098)."""
-    return derive_variant_companion(path, provenance_key="ld_store")
+def derive_alid_mmap(path: Path, names: layout.IndexNames | None = None) -> int:
+    """Publish the LD Store's optional local companion (ADR 0098), under the names of its
+    recorded version (`recorded_index_names`) unless its writer passes them."""
+    if names is None:
+        names = recorded_index_names(zarr.open_group(path, mode="r").attrs.get("ld_store"))
+    return derive_variant_companion(path, provenance_key="ld_store", names=names)
 
 
-def derive_variant_companion(path: Path, *, provenance_key: str) -> int:
+def derive_variant_companion(path: Path, *, provenance_key: str, names: layout.IndexNames) -> int:
     """Publish an optional local companion from validated canonical arrays (ADR 0098).
 
     Serialize cooperating derivations. A private partial is fsynced before its immutable
     generation rename; replacing root metadata publishes the pointer last. A retry cleans a
     partial or validates/reuses a complete generation, never overwrites a published one.
     """
-    directory = path / layout.index_names_at(path).mmap
+    directory = path / names.mmap
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / ".lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _derive_alid_mmap(path, directory, provenance_key)
+        return _derive_alid_mmap(path, directory, provenance_key, names)
 
 
-def _derive_alid_mmap(path: Path, directory: Path, provenance_key: str) -> int:
+def _derive_alid_mmap(
+    path: Path, directory: Path, provenance_key: str, names: layout.IndexNames
+) -> int:
     root = zarr.open_group(path, mode="r")
-    names = layout.index_names_of(root)
+    if recorded_index_names(root.attrs.get(provenance_key)) != names:
+        raise ValueError(
+            f"{path}: the companion's names {names.mmap} are not the recorded version's "
+            "(ADR 0111 §2)"
+        )
     rules = ("alid_index.count", "alid_index.rows", "alid_index.order", "alid_index.keys")
     findings = validate_group(root, root.attrs.get(provenance_key), rules=rules)
     if any(findings.values()):
         raise ValidationFailed(findings)
-    existing = layout.alid_companion(root)
+    existing = layout.alid_companion(root, names)
     if existing is not None:
         return existing.count
-    sources = layout.alid_mmap_sources(path)
+    sources = layout.alid_mmap_sources(path, names)
     partial = directory / ".partial"
     if partial.exists():
         shutil.rmtree(partial)
     partial.mkdir()
-    count = _write_alid_payloads(root, partial)
+    count = _write_alid_payloads(root, partial, names)
     payloads = {
         name: layout.file_sha256(partial / name)
         for name in (payload.name for payload in names.payloads)
@@ -1632,7 +1643,7 @@ def _derive_alid_mmap(path: Path, directory: Path, provenance_key: str) -> int:
     destination = directory / layout.alid_mmap_generation(pointer)
     _install_alid_generation(partial, destination, payloads)
     _sync_directory(directory)
-    changed = layout.alid_mmap_source_change(sources, layout.alid_mmap_sources(path))
+    changed = layout.alid_mmap_source_change(sources, layout.alid_mmap_sources(path, names))
     if changed is not None:
         raise layout.alid_mmap_error(
             destination / layout.ALID_MMAP_MANIFEST,
@@ -1660,8 +1671,7 @@ def _install_alid_generation(partial: Path, destination: Path, payloads: dict[st
         partial.rename(destination)
 
 
-def _write_alid_payloads(root: zarr.Group, partial: Path) -> int:
-    names = layout.index_names_of(root)
+def _write_alid_payloads(root: zarr.Group, partial: Path, names: layout.IndexNames) -> int:
     rows = root[names.row]
     assert isinstance(rows, zarr.Array)
     count = int(rows.shape[0])

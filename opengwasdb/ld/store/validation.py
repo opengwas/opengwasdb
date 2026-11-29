@@ -231,6 +231,21 @@ def _lookup(provenance: object, key: str) -> Any:
     return node
 
 
+def _form_version(provenance: object) -> tuple[object, tuple[int, ...]]:
+    """A store's recorded `format_version`, and the version its kind took CPRA keys from: a
+    Genotype Store's record names its `filesets` and `arrays`."""
+    p = provenance if isinstance(provenance, dict) else {}
+    genotype = "filesets" in p and "arrays" in p
+    return p.get("format_version"), GENOTYPE_CPRA_SINCE if genotype else LD_CPRA_SINCE
+
+
+def recorded_index_names(provenance: object) -> layout.IndexNames:
+    """The names a store's key index, count and companion take, by its recorded version
+    (ADR 0111 §2): CPRA's from LD Store 0.3.0 and Genotype Store 0.2.0, sorted before. The one
+    place they are chosen for a store already written; a writer chooses by its table."""
+    return layout.index_names(carries_cpra(*_form_version(provenance)))
+
+
 class _Store:
     """The hierarchy under validation and its provenance; what rules share is read once."""
 
@@ -252,14 +267,13 @@ class _Store:
     @property
     def index(self) -> layout.IndexNames:
         """Where the key index, its count and its companion are, by the same version."""
-        return layout.CPRA_INDEX if self.keys == CPRA_COLUMNS else layout.SORTED_INDEX
+        return recorded_index_names(self.provenance)
 
     def form_version(self) -> tuple[object, tuple[int, ...]]:
         """The recorded `format_version`, and the version this kind of store took CPRA keys
         from."""
-        p = self.provenance if isinstance(self.provenance, dict) else {}
-        genotype = "filesets" in p and "arrays" in p
-        return p.get("format_version"), GENOTYPE_CPRA_SINCE if genotype else LD_CPRA_SINCE
+        return _form_version(self.provenance)
+
 
     def value(self, key: str) -> Any:
         """The provenance value at dotted `key`, or `_Unchecked`."""
@@ -1252,7 +1266,7 @@ def _alid_index_count(store: _Store) -> _Problems:
 def _alid_mmap(store: _Store) -> _Problems:
     """Optional local bytes must exactly reproduce the canonical arrays (ADR 0098)."""
     try:
-        companion = layout.alid_companion(store.root)
+        companion = layout.alid_companion(store.root, store.index)
     except InputError as invalid:
         yield store.index.mmap, str(invalid)
         return

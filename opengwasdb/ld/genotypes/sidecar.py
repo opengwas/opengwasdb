@@ -12,7 +12,7 @@ import zarr
 from ogquery.ld.format import InputError, Provenance
 from ogquery.ld.genotypes.adjust import Block
 from ogquery.ld.genotypes.layout import ARRAYS, KEY, VERSION
-from ogquery.ld.store.tables import VariantRows
+from ogquery.ld.store.tables import CpraVariants, VariantRows
 
 from opengwasdb.ld.format import REncoding, Sourced
 from opengwasdb.ld.format.geometry import chromosome_ranges
@@ -60,6 +60,7 @@ class SidecarWriter:
             t_partner=t_partner,
         )
         self.root = write_variant_table(root, variants, ranges)
+        self.index = layout.index_names(isinstance(variants, CpraVariants))
         self.root.create_group("genotypes")
         self.count = len(variants.position)
         shapes = {
@@ -101,8 +102,8 @@ class SidecarWriter:
             }
         group = self.root["variants"]
         assert isinstance(group, zarr.Group)
-        names = layout.index_names_of(self.root)
-        left = derive_alid_index(group, group.create_group(names.index.split("/")[-1]))
+        names = self.index
+        left = derive_alid_index(group, group.create_group(names.index.split("/")[-1]), names)
         made: dict[str, Any] = dict(
             provenance(sourced, self.cutter, self.count, Tally(), left_out=left)
         )
@@ -121,5 +122,5 @@ class SidecarWriter:
         if any(findings.values()):
             raise ValidationFailed(findings)
         self.root.attrs[KEY] = made
-        derive_variant_companion(self.path, provenance_key=KEY)
+        derive_variant_companion(self.path, provenance_key=KEY, names=names)
         return cast(Provenance, made)

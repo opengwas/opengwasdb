@@ -89,9 +89,9 @@ def test_concurrent_first_lookups_verify_and_attach_once(tmp_path: Path, monkeyp
     # and a real deadlock is pytest-timeout's to report, not a race against a stopwatch.
     ready = threading.Barrier(4)
 
-    def checked(root):
+    def checked(root, names):
         calls.append(root)
-        return verify(root)
+        return verify(root, names)
 
     def lookup():
         ready.wait()
@@ -121,9 +121,9 @@ def test_failed_first_verification_is_not_retried_even_after_repair(
     verify = layout.alid_companion
     calls = []
 
-    def checked(root):
+    def checked(root, names):
         calls.append(root)
-        return verify(root)
+        return verify(root, names)
 
     monkeypatch.setattr(layout, "alid_companion", checked)
     with pytest.raises(InputError) as first:
@@ -149,10 +149,10 @@ def test_close_waits_for_first_attachment_and_releases_every_mapping(
     entered, unblock, closing = (threading.Event() for _ in range(3))
     mappings = []
 
-    def checked(root):
+    def checked(root, names):
         entered.set()
         unblock.wait()  # the test releases the attachment once it has observed close waiting
-        return verify(root)
+        return verify(root, names)
 
     def constructed(companion):
         bundle = construct(companion)
@@ -188,7 +188,7 @@ def test_failed_construction_closes_maps_with_a_retained_traceback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_at: str
 ) -> None:
     store = written(tmp_path / "store")
-    companion = layout.alid_companion(zarr.open_group(store, mode="r"))
+    companion = layout.alid_companion(zarr.open_group(store, mode="r"), layout.SORTED_INDEX)
     assert companion is not None
     real_open, real_map = Path.open, mmap.mmap
     acquired: list[mmap.mmap] = []
@@ -312,7 +312,7 @@ def test_replaced_descriptor_file_is_refused_and_releases_prior_mapping(
     import os
 
     store = written(tmp_path / "store")
-    companion = layout.alid_companion(zarr.open_group(store, mode="r"))
+    companion = layout.alid_companion(zarr.open_group(store, mode="r"), layout.SORTED_INDEX)
     assert companion is not None
     row_path = companion.path / "rows.i32le"
     replacement = row_path.with_suffix(".replacement")

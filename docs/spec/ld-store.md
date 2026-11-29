@@ -839,8 +839,9 @@ flowchart TD
 _Figure 2. How a reader resolves one pair, with i the earlier variant._
 
 **A matrix is one signed-r matrix** (owner, 7 November 2026). A reader that returns the pairs
-among a list of variants as a matrix returns the Stored r of each pair, signed to each variant's
-A1, with 1 on the diagonal, and NaN for every pair the store does not hold: the Bound and Not
+among a list of variants as a matrix returns the Stored r of each pair, signed for each variant's
+ALT in a CPRA store (0.3.0) and for its A1 in a sorted one (§3), with 1 on the diagonal, and NaN
+for every pair the store does not hold: the Bound and Not
 Measured alike.
 
 - **A NaN's kind is recoverable from the result.** The matrix carries its variants' chromosomes
