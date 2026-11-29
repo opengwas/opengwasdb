@@ -906,6 +906,7 @@ def build_dense_command(
     ),
     overwrite: bool = typer.Option(False),
     admission_record: Path = _ADMISSION_RECORD_OPTION,
+    byte_genome: Path | None = _BYTE_GENOME_OPTION,
 ) -> None:
     """Build a Dense Observed-Only store from a manifest of association TSVs.
 
@@ -928,6 +929,7 @@ def build_dense_command(
         overwrite=overwrite,
         admission_record=admission_record,
         association_coverage=association_coverage,
+        byte_genome=byte_genome,
     )
     typer.echo(
         json.dumps(

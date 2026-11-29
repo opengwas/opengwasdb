@@ -72,7 +72,18 @@
   and refused (`DeclaredReference.by_row`, `said_by_row`). **Temporary (epic #525):** without `--byte-genome` the build
   writes 0.3.0 as before, byte for byte; this is a recorded deviation from spec §21.3
   and §2, and the epic's last engine slice retires 0.3.0 writing and makes the option
-  required. The Hybrid, Ragged and association-TSV builders do not take it yet.
+  required.
+- **`build-dense --byte-genome PATH` writes format 0.4.0 (issue #517, spec §4.0).**
+  The genome is verified before a source is read, and `--reference-assembly` must then
+  be GRCh38. After each row's gate has judged it (its position first), every site the
+  rows name is settled once through the core's owner
+  (`variants.routing.cpra.settle_rows`, over `settle_placement`), each row under its
+  own reader's declaration (an association TSV declares none, so REF is the genome's
+  and an indel forms nothing); a row whose site forms no CPRA is dropped under its
+  `admission/17` reason, and the rest are re-keyed by CPRA and signed for ALT before
+  their duplicates are resolved, so two spellings of one variant meet. Each row is its
+  own `source_cpra`; the manifest declares the three 0.4.0 entries. Without the option
+  it writes 0.3.0 as before (the same temporary switch).
 - **A CPRA build lifts an indel by its span (issue #517, ADR 0108 §3).**
   `span_lift.project_indel_span` places an indel's REF span in one chain block, both
   ends, reverse-complements it on a reverse-strand block and re-anchors it on the base

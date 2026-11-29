@@ -39,6 +39,7 @@ from opengwasdb.variants.routing.cpra import (
     CpraSettlement,
     SiteDeclarations,
     UndeclaredSighting,
+    settle_rows,
 )
 from opengwasdb.variants.routing.table import RouteTable
 
@@ -672,3 +673,19 @@ def test_folded_spellings_combine_their_verdicts_and_refuse_a_conflict() -> None
         assert len(table.route_batches([_batch(rows, [declared])]).placed[0].index) == 1
     with pytest.raises(ValueError, match="1:4:C:T.*conflicting verdicts"):
         _folded_table({upper: ADMITS[True], lower: DROPS[True]})
+
+
+def test_held_rows_each_take_their_own_declaration_s_verdict(genome: ByteGenome) -> None:
+    """`settle_rows` (build-dense, a Ragged build's admitted rows): one tuple read declared
+    and undeclared. Contig 1's 9 is G: a row that declares REF A is `ref_mismatch`, one that
+    declares nothing forms 1:9:G:A. An undeclared A/C at a G is `allele_not_reference`.
+    Contig 1's 4 is C: T/C with effect allele C forms 1:4:C:T, its effect allele REF."""
+    sites = [("1", 9, "A", "G"), ("1", 9, "A", "G"), ("1", 9, "A", "C"), ("1", 4, "T", "C")]
+    alids = ["1:9:A:G", "1:9:A:G", "1:9:A:C", "1:4:C:T"]
+    settled = settle_rows(sites, alids, [True, False, False, False], genome)
+    assert settled.cpra == [None, "1:9:G:A", None, "1:4:C:T"]
+    assert settled.reason == [Reason.REF_MISMATCH, None, Reason.ALLELE_NOT_REFERENCE, None]
+    # 1:9: the reader signed z for its A1 A, which is ALT: kept. 1:4: for its A1 C, which is
+    # REF: flipped to ALT T.
+    assert settled.flip.tolist() == [False, False, False, True]
+    assert settled.key(0) == "1:9:A:G"
