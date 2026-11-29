@@ -1388,9 +1388,10 @@ def _put_exception(group: Any, plane: str, cell: tuple[int, int], key: int,
 
 def _planted_imputed_se(releases: dict[str, Path], tmp_path: Path) -> tuple[Path, int]:
     """A copy of R_splice whose `b` holds, at an imputed cell the subset and the tiers
-    also hold, an SE apart from the union's by more than the two cells' coding allowances
-    and by less than those plus both releases' input bounds: in the Dense plane, the
-    subset and every tier. Returns the copy and the row."""
+    also hold, an SE apart from the union's by its coding allowances plus the union's
+    whole input bound plus half the splice's (`old + b_U + b_S/2`): beyond what either
+    input term alone allows, within what both allow. In the Dense plane, the subset and
+    every tier. Returns the copy and the row."""
     import shutil
 
     import zarr
@@ -1403,9 +1404,9 @@ def _planted_imputed_se(releases: dict[str, Path], tmp_path: Path) -> tuple[Path
     theirs = _dense(union, {})["b"]["se"][row : row + 1]
     old = (_se_allowance(union, theirs, False) + _se_allowance(splice, theirs, True))[0]
     bounds = _input_bounds(splice, union)
-    inputs = float(bounds[union]["b"][row] + bounds[splice]["b"][row])
-    assert inputs > 0
-    value = float(theirs[0]) * float(np.exp(-(old + inputs / 2)))
+    b_union, b_splice = float(bounds[union]["b"][row]), float(bounds[splice]["b"][row])
+    assert b_union > 0 and b_splice > 0
+    value = float(theirs[0]) * float(np.exp(-(old + b_union + b_splice / 2)))
     copy = Path(shutil.copytree(splice, tmp_path / "planted.opengwasdb"))
     dense = zarr.open_group(str(copy / "dense" / "data.zarr"), mode="r+")
     n, col = int(dense["imputed"].shape[1]), _order(copy).index("b")
