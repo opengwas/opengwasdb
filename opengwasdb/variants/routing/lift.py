@@ -232,7 +232,7 @@ def place_sites(
     `LiftoverFailureError`. Any other assembly is refused with ``ValueError``,
     and so is a tuple given under both: it is two loci, each with its own
     place, and a result keyed by the tuple could keep only one. Sites of two
-    loci that reach one ALID are all dropped (`_drop_collisions`). Pass 1's union
+    loci that reach one ALID are all dropped (`drop_lift_collisions`). Pass 1's union
     and the Hybrid fold's off-reference keys are both placed here, so the lift
     and its orientation have one rule.
     """
@@ -288,7 +288,8 @@ def _lift_hg19(
     reoriented = {key for key, row in split.primary.items() if statistics_swap(key, row)}
     # The collision rule holds the lifted group to itself: a GRCh38 source's variant
     # is no lifted locus, and a lifted site onto it is one variant seen from two builds.
-    placement.collisions.update(_drop_collisions(alid, reoriented))
+    placement.collisions.update(drop_lift_collisions(alid, reoriented))
+    require_one_locus_per_alid(alid, where="place_sites")
     placement.alid.update(alid)
     placement.reoriented.update(reoriented)
     log.info("Liftover complete: %d variants mapped", len(lifted))
@@ -360,8 +361,9 @@ def require_one_locus_per_alid(lookup: Mapping[SourceKey, str], *, where: str) -
     The guard a caller that places sites itself calls: a map that reached a write
     with a colliding ALID would store one source's statistics under another's
     identity and rsid, and nothing downstream could tell. ``where`` names the
-    caller in the refusal. `place_sites` drops collisions by the same scan, so the
-    map it returns passes by construction."""
+    caller in the refusal. `place_sites` drops collisions by the same scan and then
+    holds its lifted group to this guard, so a placement that still put two loci on
+    one ALID is refused rather than returned."""
     collisions = find_lift_collisions(lookup)
     if collisions:
         alid, sites = next(iter(collisions.items()))
@@ -372,17 +374,18 @@ def require_one_locus_per_alid(lookup: Mapping[SourceKey, str], *, where: str) -
         )
 
 
-def _drop_collisions(
+def drop_lift_collisions(
     lookup: MutableMapping[SourceKey, str], reoriented: MutableSet[SourceKey]
 ) -> LiftCollisions:
     """Drop from ``lookup`` every site of every ALID that two or more source loci
     reach, and from ``reoriented`` too; return what was dropped, by ALID.
 
     The one rule for a lift collision, which every path that places sites reaches
-    through `place_sites`: no source locus keeps the ALID, since which one owns it
-    is not knowable from the chain, and keeping either would attach its statistics
-    to the other's rsid. A precedent is `_drop_cross_assembly_collisions`'
-    both-assembly drop."""
+    through `place_sites`, and `build-ragged-besd`, whose `.esi` axis needs each lifted
+    row's projected alleles, calls on its own lift: no source locus keeps the ALID,
+    since which one owns it is not knowable from the chain, and keeping either would
+    attach its statistics to the other's rsid. A precedent is
+    `_drop_cross_assembly_collisions`' both-assembly drop."""
     collisions = find_lift_collisions(lookup)
     dropped = collided_sites(collisions)
     for site in dropped:

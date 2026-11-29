@@ -365,10 +365,11 @@ more than 30% at 5e-8 among at least 1,000 observed. It judges only genome-wide 
 warning before that. Ruling of 27 Nov 2026, option A of the measurement:
 
 - *The gap.* The twelve mis-scaled Analyses have 81% or more of their sources' first
-  500,000 rows at 5e-8. Sound ones have at most 8.2% in the 206-source sample
-  (`scratch/510/signals_table.md`), and at most 9.7% in every published Store
-  (GCST90245992, height, OGS-00011; `scratch/510/survey.jsonl`), with each Hybrid
-  Analysis's counts summed over its components (`option_a_summed_verdicts.txt`). Over
+  500,000 rows at 5e-8. Sound ones have at most 8.2% in the 206-source sample, and at
+  most 9.7% in every published Store (GCST90245992, height, OGS-00011), with each
+  Hybrid Analysis's counts summed over its components
+  (`benchmarks/measure_z_plausibility.py`; its summary is
+  `docs/benchmark-output/opengwasdb_510_z_plausibility.json`). Over
   every published Store the rule flags GCST002047 in OGS-00005 alone. In the replaced
   OGS-00032 and OGS-00033 releases it flags exactly the eleven.
 - *A share above |z| 3 was dropped, not kept as a warning.* It flags sound genome-wide

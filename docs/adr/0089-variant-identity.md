@@ -2,6 +2,12 @@
 
 Formerly ogld ADR 0003.
 
+> **Superseded in part by [ADR 0108](0108-indel-alids-are-normalised-against-the-release-assembly.md)
+> (27–28 Nov 2026, issues #479 and #517).** The section "Trimming and left alignment:
+> the engine does neither" is superseded: under ADR 0108 an indel's key is trimmed and
+> left-aligned against GRCh38, and ogquery forms it (ADR 0108 §7). The rest stands
+> until ADR 0108's build (#517) lands.
+
 Issue [#3](https://github.com/opengwas/ogld/issues/3), part of epic [#1](https://github.com/opengwas/ogld/issues/1).
 The engine is opengwas/opengwasdb at `1ab2b09`.
 

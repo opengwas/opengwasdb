@@ -366,12 +366,15 @@ class RoutedNames:
     only the reference-routed names, and `require_written` refuses it.
 
     ``conflicts`` counts the routing keys whose sources name them differently
-    and, once final, the variants they reach.
+    and, once final, the variants they reach: ``reached_by_dispute``, the ALIDs a
+    disputed key reaches and leaves unnamed, which `without` keeps to the variants
+    a Store holds (#257).
     """
 
     rsid_by_alid: dict[str, str]
     conflicts: RsidConflicts
     _harvest: _Harvest | None = None
+    reached_by_dispute: frozenset[str] = frozenset()
 
     @property
     def pending(self) -> bool:
@@ -412,7 +415,23 @@ class RoutedNames:
         # Only the combined routing says which stored variant each disputed key reaches.
         conflicts = self.conflicts.reaching(len(withheld))
         _log_dropped_rsids(label, conflicts)
-        return RoutedNames(merged, conflicts)
+        return RoutedNames(merged, conflicts, reached_by_dispute=frozenset(withheld))
+
+    def without(self, alids: Collection[str]) -> RoutedNames:
+        """These final names less the variants ``alids``, which the Store does not
+        hold: their names are not stored, and a disputed key that reaches only them
+        reaches no stored variant, so ``conflicts`` no longer counts them (#257)."""
+        if self.pending:
+            raise ValueError("pending names are finished before any variant is dropped")
+        gone = frozenset(alids)
+        if not gone:
+            return self
+        reached = self.reached_by_dispute - gone
+        conflicts = self.conflicts
+        if conflicts.n_variants is not None:
+            conflicts = conflicts.reaching(len(reached))
+        kept = {alid: rsid for alid, rsid in self.rsid_by_alid.items() if alid not in gone}
+        return RoutedNames(kept, conflicts, reached_by_dispute=reached)
 
     def require_written(self, store: str | Path, alids: Sequence[str]) -> None:
         """Refuse a written Store Variant Table that disagrees with these names.
@@ -519,4 +538,4 @@ def union_names(
     )
     conflicts = RsidConflicts.found(policy, disputed).reaching(len(withheld))
     _log_dropped_rsids(label, conflicts)
-    return RoutedNames(resolved, conflicts)
+    return RoutedNames(resolved, conflicts, reached_by_dispute=frozenset(withheld))

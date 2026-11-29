@@ -17,7 +17,8 @@ from typing import Any
 import numpy as np
 
 from opengwasdb.store_reader.arrays import array_length
-from opengwasdb.validation.rule import Fold, Kind, Rule, Target
+from opengwasdb.validation.rule import Check, Fold, Kind, Rule, Severity, Target
+from opengwasdb.validation.rules.by_variant import index_offsets
 from opengwasdb.validation.rules.csr import ARRAYS, LENGTHS, is_overflow
 from opengwasdb.validation.rules.hybrid import DENSE_TO_SHARED, dense_to_shared
 from opengwasdb.validation.scans import ASSOCIATIONS, Block, analyses_of, release_rows
@@ -173,6 +174,42 @@ def _judge_partition(_target: Target, n: int) -> Iterator[str]:
             "disjoint-partition violated: an overflow association references an "
             "on-panel (Dense Component) variant"
         )
+
+
+def overflow_associated(target: Target) -> Iterator[str]:
+    """A Hybrid release's Ragged Overflow holds only variants with a stored
+    association (spec §4, #257): every shared row off the Dense Component is one
+    some Overflow row indexes.
+
+    Read from the variant-centric index's runs, which `by_variant.counts` has held
+    to the sequence's own count per variant, so an empty run is a variant no
+    Overflow row holds. A warning: `format_version` did not move with #257, and a
+    release built before it by a two-pass build may hold such variants, with their
+    rsids and no association.
+    """
+    runs = np.diff(index_offsets(target))
+    unheld = runs == 0
+    unheld[dense_to_shared(target)] = False
+    n = int(np.count_nonzero(unheld))
+    if n:
+        yield (
+            f"{n} variant(s) off the Dense Component hold no Ragged Overflow "
+            f"association (first at shared row {int(np.flatnonzero(unheld)[0])}): a "
+            "Hybrid release's Ragged Overflow holds only variants with a stored "
+            "association (#257); a release built before #257 may hold them"
+        )
+
+
+#: The rule holding the Overflow's variants to the associations it stores, once the
+#: variant-centric index is shown to count each variant's cells.
+OVERFLOW_ASSOCIATED: Rule = Check(
+    name="hybrid.overflow_associated",
+    kinds=Kind.CSR,
+    when=is_overflow,
+    after=("by_variant.offsets", "by_variant.counts", DENSE_TO_SHARED),
+    severity=Severity.WARNING,
+    run=overflow_associated,
+)
 
 
 #: What a rule about where cells sit reads: `offsets` and `variant_index`, present,

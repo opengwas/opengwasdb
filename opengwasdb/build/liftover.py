@@ -374,16 +374,19 @@ def _refusal(indels: list[SourceVariantKey], from_build: str, to_build: str) -> 
 def _place_span(engine: Any, chrom: str, pos: int, length: int) -> tuple[str, int, str] | None:
     """Where the chain puts the ``length`` bases from ``pos``: ``(bare chrom, the span's
     leftmost 1-based position, strand)``, or ``None``. A one-base variant is `_place`'s.
-    A longer one is placed by `span_target`, the span rule every lift shares: a span the
-    chain breaks, or carries across a block boundary, is placed nowhere rather than by
-    its first base (#479)."""
+    A longer one is placed by `span_target`, the span rule every lift shares, from where
+    each of its bases lands: a span the chain breaks, or carries across a chain-block
+    boundary, is placed nowhere rather than by its first base (#479, ADR 0108 §3)."""
     first = _place(engine, chrom, pos)
     if first is None or length == 1:
         return first
-    last = _place(engine, chrom, pos + length - 1)
-    if last is None:
-        return None
-    placed = span_target(first, last, length)
+    bases = [first]
+    for offset in range(1, length):
+        base = _place(engine, chrom, pos + offset)
+        if base is None:
+            return None
+        bases.append(base)
+    placed = span_target(bases)
     return None if isinstance(placed, str) else placed
 
 

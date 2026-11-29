@@ -15,11 +15,11 @@ An effect on the wrong scale puts nearly every row there:
 So the rule counts, per Analysis, the observed associations and those that clear
 5e-8, and flags an Analysis with more than 30% at 5e-8. A Hybrid's Analysis is
 judged on its counts summed over the Dense Component and the Overflow. The
-measurement is `/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/510/signals_table.md`
-(each source's first 500,000 rows: the twelve wrong Analyses at 81% or more, 206
-sound ones at 8.2% or less) and, over every published Store,
-`scratch/510/survey.jsonl`: the largest share of any sound Analysis is 9.7%
-(GCST90245992, height, OGS-00011), and only GCST002047 is flagged.
+measurement is `benchmarks/measure_z_plausibility.py`, whose summary is
+`docs/benchmark-output/opengwasdb_510_z_plausibility.json`: over each source's first
+500,000 rows the twelve wrong Analyses are at 81% or more and 206 sound ones at 8.2%
+or less, and over every published Store the largest share of any sound Analysis is
+9.7% (GCST90245992, height, OGS-00011), and only GCST002047 is flagged.
 
 A share of rows above |z| 3 (a median |z| above 3) was measured and dropped (#510
 ruling): it flags genome-wide sources published only below a p threshold, whose
@@ -52,9 +52,9 @@ import numpy as np
 from opengwasdb.store_reader.associations.record import State, states
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
 from opengwasdb.store_reader.stats import z_critical
-from opengwasdb.validation.rule import Finding, Fold, Kind, Rule, Target
+from opengwasdb.validation.rule import Kind, Rule, Target
 from opengwasdb.validation.rules.associations import VALUES_AFTER
-from opengwasdb.validation.rules.release import severity_owed
+from opengwasdb.validation.rules.release import FoldByFormat
 from opengwasdb.validation.scans import ASSOCIATIONS, Block
 
 __all__ = [
@@ -203,19 +203,10 @@ def _genome_wide(target: Target) -> bool:
     return target.store.manifest.association_coverage is AssociationCoverage.GWAS
 
 
-@dataclass(frozen=True, kw_only=True)
-class _FoldByFormat(Fold[Block, np.ndarray]):
-    """A fold whose severity is the one the release's format owes (`severity_owed`)."""
-
-    def judged(self, target: Target, total: np.ndarray) -> Iterator[Finding]:
-        owed = severity_owed(target, self.severity)
-        for message in self.judge(target, total):
-            yield self.finding(target, message, None if owed is self.severity else owed)
-
-
 RULES: tuple[Rule, ...] = (
-    _FoldByFormat(
+    FoldByFormat(
         name=RULE,
+        deviation_lowers=True,
         kinds=Kind.GRID | Kind.CSR,
         after=VALUES_AFTER,
         when=_genome_wide,
