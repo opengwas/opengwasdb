@@ -2,20 +2,22 @@
  "tool": "benchmarks/benchmark_519_y_missingness.py",
  "argv": [
   "--output",
-  "docs/benchmark-output/opengwasdb_519_y_missingness.json"
+  "docs/benchmark-output/opengwasdb_519_y_missingness.json",
+  "--threads",
+  "4"
  ],
  "host_load_start": {
-  "load_1m": 148.26,
-  "load_5m": 212.15,
-  "load_15m": 143.8,
+  "load_1m": 93.61,
+  "load_5m": 89.59,
+  "load_15m": 97.17,
   "cpus": 224
  },
  "worktree_clean": true,
- "commit": "3ffdb012",
- "measured_at": "2026-11-28T13:41:38.603997+00:00",
- "opengwasdb_path": "/data/opengwasdb/work/orchestrate/opengwasdb-526/worktrees/519-ymiss/opengwasdb",
- "opengwasdb_fingerprint": "58865e92365085fade275f123fc10648a46e796f7cbcbb054bdeec056082b41f",
- "cache_used": false,
+ "commit": "f188a52e",
+ "measured_at": "2026-11-29T07:21:51.417383+00:00",
+ "opengwasdb_path": "/data/opengwasdb/work/orchestrate/opengwasdb-526/worktrees/519/opengwasdb",
+ "opengwasdb_fingerprint": "d41bac0f56868034c5aee786b83db925b2c45fc37012944e203df2c7378f0945",
+ "cache_used": true,
  "grid_rule": "Percentages are over the PASS biallelic sites with MAC >= 10 (plink2 minor allele count) across all of the ancestry's unrelated males. Order: (1) drop sites whose bad calls exceed s of those males; (2) drop males whose bad calls exceed m of the REMAINING sites; (3) --geno 0 (no missing call of any cause) and MAC >= 10 over the males kept. 'bad' is any missing call (grid_any_missing) or a heterozygous call only (grid_heterozygous_only).",
  "inputs": {
   "chrY_vcf": {
@@ -31,10 +33,7 @@
    "sha256": "d5c212dd6534fbaf6deb1110cc70a6e9fd0322b97f27d6f0acde2a3fa6cb52a9",
    "provenance": "none on disk; sha256 computed"
   },
-  "sex_tsv": {
-   "path": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/519/sex.tsv",
-   "sha256": "442d007b2c147084f806812558c9dd928c5c60c3fadd2f72a0088755ce405243"
-  },
+  "karyotypes": "scripts/ld/make_sex_file.karyotypes on sample_meta (XY male, XX female)",
   "keep_files": {
    "AFR": {
     "path": "/data/opengwasdb/work/ogld/keep/AFR.keep",

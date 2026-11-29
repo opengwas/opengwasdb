@@ -28,10 +28,10 @@ FAKE = """#!/bin/sh
 if [ "$1" = "--version" ]; then echo "PLINK fake $FAKE_VERSION"; exit 0; fi
 echo "$@" >> "$FAKE_ARGV"
 while [ $# -gt 0 ]; do
-  case "$1" in --keep) keep=$2;; --out) out=$2;; esac
+  case "$1" in --keep) keep=$2;; --out) out=$2;; --pfile) keep=$2.psam;; esac
   shift
 done
-ids=$(tail -n +2 "$keep")
+ids=$(tail -n +2 "$keep" | cut -f1)
 [ "$FAKE_PLINK2" = short ] && ids=$(echo "$ids" | head -n -1)
 [ "$FAKE_PLINK2" = swap ] && ids=$(echo "$ids" | head -n -1; echo other)
 printf '#IID\\tSEX\\n' > "$out.psam"
@@ -246,12 +246,16 @@ def test_x_is_converted_from_par1_non_par_and_par2_concatenated_with_sex(x_world
     assert concat[:3] == ["concat", "-Ob", "-o"] and concat[4:] == sources
     assert recipe.X_BCFS[0].startswith("hgdp1kgp_chrX_par1")
     assert recipe.X_BCFS[2].startswith("hgdp1kgp_chrX_par2")
-    given = (tmp_path / "argv").read_text().split()
-    at = given.index("--update-sex")
-    assert given[at + 1] == str(tmp_path / "keep" / "sex.tsv")
+    first, haploid, merge = (line.split() for line in (tmp_path / "argv").read_text().splitlines())
+    at = first.index("--update-sex")
+    assert first[at + 1] == str(tmp_path / "keep" / "sex.tsv")
+    assert first[first.index("--split-par") + 1] == "hg38"
+    assert "--set-invalid-haploid-missing" in haploid and "--merge-par" in merge
+    assert merge[merge.index("--out") + 1] == str(recipe.prefix("AFR", "X"))
     assert not Path(concat[3]).exists(), "the concatenation is removed once converted"
     stamp = json.loads(Path(f"{recipe.prefix('AFR', 'X')}.stamp.json").read_text())
     assert stamp["source"].count(";") == 2 and "sex" in stamp
+    assert "--merge-par" in stamp["then"], "the stamp holds every step"
 
 
 def test_x_is_converted_again_when_the_sex_file_changes(x_world, tmp_path):

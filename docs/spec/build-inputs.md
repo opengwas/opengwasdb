@@ -120,6 +120,22 @@ plink2 --bcf hgdp1kgp_chr22.filtered.SNV_INDEL.phased.shapeit5.bcf \
 
 Use `--vcf` for a `.vcf.gz`. Without `dosage=`, plink2 imports GT as hard calls.
 
+**X** ([ADR 0109](../adr/0109-x-y-and-mt-in-ld-references.md) D3) is converted in three steps
+(`opengwasdb.ld.build.conversion.x_steps`), since plink2 refuses a chrX source holding PAR
+variants without `--split-par`:
+
+```bash
+plink2 --bcf chrX.bcf --keep K --update-sex sex.tsv --split-par hg38 \
+       --max-alleles 2 --set-all-var-ids '@:#:$r:$a' --new-id-max-allele-len 1000 \
+       --make-pgen pvar-cols=filter --out P.x1
+plink2 --pfile P.x1 --set-invalid-haploid-missing --make-pgen pvar-cols=filter --out P.x2
+plink2 --pfile P.x2 --merge-par --make-pgen pvar-cols=filter --out P
+```
+
+A male's heterozygote is set missing while the PARs are split off, so only one outside them is
+(and the build then refuses it, §7); `--merge-par` puts the PARs back on `X` with their X
+positions, so the build never sees a `PAR1`/`PAR2` label (§2).
+
 **Imputed VCF** (dosages): add `dosage=DS` (Minimac's DS; `dosage=HDS` for phased dosages) and
 keep INFO, `--make-pgen pvar-cols=filter,info`. plink2 regenerates hard calls from the dosages; the
 builder reads the dosages.
@@ -433,7 +449,9 @@ pruning window. The regions also define "outside the excluded regions" for ogld#
   root variable and its SHA-256; declared source "scripts/ld/make_pcs.py on HGDP+1kGP v2" with its
   commit.
 - **Conversion:** §3's BCF command, one fileset per chromosome (`scripts/ld/build_hgdp1kgp.py`),
-  X from v2's PAR1, non-PAR and PAR2 BCFs concatenated, with `--update-sex`.
+  X from v2's PAR1, non-PAR and PAR2 BCFs concatenated, by §3's three X steps with
+  `--update-sex`. On EUR's PAR1 BCF every one of its 102,148 records is kept on `X` with its X
+  position, and its males' PAR heterozygotes are kept.
 - **Y and MT** (ADR 0109, decision 13): v2 has neither, so they come from gnomAD v3.1.2's unphased
   callset, which has missing calls (§7). One owner converts both, `opengwasdb.ld.build.haploid`,
   run as `opengwasdb ld convert Y|MT --source S --keep K --out P --panel A [--sex F]`
@@ -495,6 +513,11 @@ reads it.
   Chromosomes are contiguous, as in Hail's locus-keyed export, so planning
   holds only one chromosome's row objects at a time; duplicate global indices
   and a chromosome returning after it closed are refused.
+- **Chromosomes:** the autosomes and X, whose Pan-UKB LD is non-PAR ([ADR 0109](../adr/0109-x-y-and-mt-in-ld-references.md),
+  decision 11); any other is refused, naming the file. X is recorded with the 0/2 male coding and
+  its evidence (`variant_filters.ploidy.male_x_coding_evidence`, ld-store §7). An X variant that
+  lifts into a GRCh38 PAR is dropped under the loss class `liftover_into_par`: its r is
+  hemizygous in males and is never put on a diploid PAR variant.
 - `--chain` maps GRCh37 to GRCh38. REF and ALT are reverse-complemented on
   negative-strand mappings, and REF must match the chromosome in `--fasta`
   (plain or gzip). Unmapped/ambiguous loci, chromosome/strand or allele-span

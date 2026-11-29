@@ -10,9 +10,10 @@ maps to, through `opengwasdb.ld` (`LDStore.clump`, plink2's greedy), and writes,
 3. the manifest's `clumps` entry, last, in each manifest of a Hybrid (§2).
 
 The mapping from Assigned Ancestry to LD Store is an input: the engine has no default LD Store
-(ADR 0106 §2). An ancestry may also map to a **Y Store**, the males-only LD Store its Analyses'
-chromosome Y rows are clumped against (ADR 0109, decision 5): a Y Store holds Y alone, built from a
-males-only keep file, since an LD Store has one sample axis and one n. Without one, Y rows are
+(ADR 0106 §2). An ancestry may also map to a **Y Store**, the males-only LD Store or Genotype
+Store its Analyses' chromosome Y rows are clumped against (ADR 0109, decisions 5 and 14): a Y
+Store holds Y alone, built from a males-only keep file, since a store has one sample axis and
+one n. Without one, Y rows are
 absent from the ancestry's LD Store, which holds no Y, and are marked absent. Each mapped store
 answers at r2 = its own t_far and kb = 10,000; one that refuses that, or whose reference
 assembly is not the release's, fails the step before anything is written, as does a release of

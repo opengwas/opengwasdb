@@ -7,8 +7,10 @@
 Stage 3 of #519 measured plink2 `--geno 0` keeping 183 of 5,708 PASS MAC >= 10 chrY variants in
 EUR unrelated males: one male with a missing call at a site drops it. This asks whether dropping
 the few males who miss most (option (c)) buys the variants back, and whether the missing calls
-sit in samples or in sites. It follows `scripts/ld/convert_y_mt.py`: PASS, biallelic records,
-unrelated males (keep file with gnomAD's sex karyotype XY), a haploid male's call kept, a
+sit in samples or in sites. It follows the conversion's rule (`opengwasdb/ld/build/haploid.py`)
+independently, with bcftools and numpy rather than plink2: PASS, biallelic records, unrelated
+males (keep file with gnomAD's sex karyotype XY, read by `scripts/ld/make_sex_file.karyotypes`,
+which writes the conversion's sex file), a haploid male's call kept, a
 heterozygous or `.` call missing (`--set-invalid-haploid-missing`), complete variants only
 (`--geno 0`), MAC is plink2's minor allele count, haploid, over the males kept.
 
@@ -23,7 +25,6 @@ from __future__ import annotations
 import argparse
 import csv
 import gzip
-import hashlib
 import json
 import shlex
 import subprocess
@@ -35,12 +36,14 @@ from typing import Any
 import numpy as np
 
 from benchmarks._artifact import artifact_header
+from benchmarks._karyotypes import sex_codes
+from opengwasdb.ld.build.alleles import FEMALE, MALE
+from opengwasdb.ld.build.record import sha256
 
 REFERENCE = Path("/data/opengwasdb/reference/hgdp1kgp-hg38/source")
 VCF = REFERENCE / "gnomad.genomes.v3.1.2.hgdp_tgp.chrY.vcf.bgz"
 META = REFERENCE / "gnomad.genomes.v3.1.2.hgdp_1kg_subset_sample_meta.tsv.bgz"
 KEEP = Path("/data/opengwasdb/work/ogld/keep")
-SEX = Path("/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/519/sex.tsv")
 SCRATCH = Path("/data/opengwasdb/work/orchestrate/opengwasdb-526/scratch/519-ymiss")
 ANCESTRIES = ("AFR", "AMR", "EAS", "EUR", "SAS")
 MAC_MIN = 10
@@ -71,30 +74,23 @@ GRID_RULE = (
 )
 
 
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 24), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def read_ids(path: Path) -> list[str]:
     return [x for x in path.read_text().split("\n")[1:] if x]
 
 
 def males() -> dict[str, list[str]]:
-    """Each ancestry's unrelated males: its keep file's samples whose karyotype is XY."""
-    karyotype = dict(line.split("\t") for line in SEX.read_text().splitlines()[1:])
+    """Each ancestry's unrelated males: its keep file's samples whose karyotype is XY (SEX 1,
+    by `make_sex_file.karyotypes`); a kept sample of any other karyotype than XX or XY stops it."""
+    sex = sex_codes(META)
     found: dict[str, list[str]] = {}
     for ancestry in ANCESTRIES:
         kept = read_ids(KEEP / f"{ancestry}.keep")
-        unknown = [i for i in kept if karyotype.get(i) not in ("XX", "XY")]
+        unknown = [i for i in kept if sex.get(i) not in (MALE, FEMALE)]
         if unknown:
             raise SystemExit(
                 f"{ancestry}: {len(unknown)} kept sample(s) of unknown sex: {unknown[:3]}"
             )
-        found[ancestry] = [i for i in kept if karyotype[i] == "XY"]
+        found[ancestry] = [i for i in kept if sex[i] == MALE]
     return found
 
 
@@ -423,7 +419,8 @@ def main() -> None:
                 "sha256": sha256(META),
                 "provenance": "none on disk; sha256 computed",
             },
-            "sex_tsv": {"path": str(SEX), "sha256": sha256(SEX)},
+            "karyotypes": "scripts/ld/make_sex_file.karyotypes on sample_meta (XY male, XX "
+            "female)",
             "keep_files": {
                 a: {"path": str(KEEP / f"{a}.keep"), "sha256": sha256(KEEP / f"{a}.keep")}
                 for a in ANCESTRIES

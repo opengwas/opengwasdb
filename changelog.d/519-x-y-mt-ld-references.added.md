@@ -13,17 +13,13 @@
     - PAR labels: a PAR variant stays on `X`. `XY`, `PAR1`, `PAR2` and plink's numeric `25` are
       refused.
   - **PC Check.** It scans the autosomes only.
-  - **API changes.**
+  - **API additions.**
     - `BuildInputs` gains `mac_min_haploid`, 10 by default, the MAC floor on Y and MT.
     - `opengwasdb ld build` gains `--mac-min-haploid`.
-    - `variant_set(filesets, settings, samples: alleles.Sexes)`: the samples argument is now the
-      kept samples with their sex, in place of a count (owner-approved, 28 November 2026).
-    - `variant_filters(mac_min, info_min, ploidy)`: one call records `autosomes_only` and, for X,
-      Y or MT, the `ploidy` record, now typed `Ploidy` (`opengwasdb.ld.format`).
     - `alleles.counts` takes missing dosages (NaN): a missing one is left out of both the ALT
       count and the allele total.
-    - `opengwasdb.clumps.compute_clumps`, `write_clumps` and `group_attribute` require `y_stores`
-      (empty when there is none).
+    - The incompatible changes (`variant_set`, `variant_filters`, the clumps functions'
+      `y_stores`) are in this issue's `breaking` note.
   - **New CLI subcommands.**
     - `opengwasdb ld convert Y|MT --source --keep --out --panel [--sex] [--plink2] [--threads]
       [--memory]` converts Y or MT to a pgen fileset of complete variants by the owner's rules,
@@ -58,7 +54,8 @@
     lost and counted under `liftover_into_par`.
   - **Completion.** A completion now refuses a panel block whose extent crosses a PAR boundary.
   - **Clumping Y.** `opengwasdb clump --ld-store-y ANCESTRY=PATH` clumps an Analysis's Y rows
-    against its ancestry's Y Store, a males-only LD Store of Y; every other row still goes to
+    against its ancestry's Y Store, a males-only LD Store or Genotype Store of Y (HGDP+1kGP's
+    are Genotype Stores); every other row still goes to
     `--ld-store`. The `clumps` attribute records it under `ld_stores_y` (`{}` when none is given),
     and `opengwasdb validate --ld-store-y` re-clumps with it. Without a Y Store, Y rows are
     marked absent, as before. A `clumps` attribute without `ld_stores_y`, as the 15 published
@@ -68,7 +65,11 @@
     boundary is.
   - **Scripts.**
     - `scripts/ld/build_hgdp1kgp.py` converts X from phased v2's PAR1, non-PAR and PAR2 BCFs,
-      concatenated, with `--update-sex`.
+      concatenated, with `--update-sex`, by `opengwasdb.ld.build.conversion.convert_x`: plink2
+      refuses a chrX source holding PAR variants without `--split-par`, so the PARs are split
+      off (`--split-par hg38`), a male's heterozygote outside them is set missing, and they are
+      merged back onto X (`--merge-par`). On EUR's PAR1 BCF all 102,148 records stay on X, and
+      its males' PAR heterozygotes are kept.
     - The new `scripts/ld/make_sex_file.py` writes that sex file from gnomAD's sex karyotype.
     - `scripts/ld/build_hgdp1kgp.py convert` also converts Y and MT, through
       `opengwasdb.ld.build.haploid`, the conversion's one owner; it gains `--chrom`.

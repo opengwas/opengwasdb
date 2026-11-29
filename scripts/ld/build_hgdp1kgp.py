@@ -14,15 +14,19 @@ what each step dropped is in `<prefix>.conversion.json`.
 
 v2 holds X as three BCFs, PAR1, non-PAR and PAR2; they are concatenated in that order
 (`bcftools concat`) into one X fileset, since a build holds a chromosome in one fileset and keeps
-a PAR variant on X, and converted with `--update-sex` from `scripts/ld/make_sex_file.py`'s file
-(`$OPENGWASDB_LD_KEEP/sex.tsv`), since the build counts a male's one X copy. v2 has no Y or MT.
-The command is `opengwasdb.ld.build.conversion.conversion_args`, build-inputs §3's, with the
-panel's unrelated keep file (§10, ADR 0088 decision 11); this script adds only plink2's threads
-and memory. A fileset is current only when its stamp (`<prefix>.stamp.json`,
-`conversion.stamp_matches`) records today's command, source checksum, keep file hash and plink2
-version. The stamp is written after plink2 exits 0 and the fileset holds exactly the keep file's
-samples, so a conversion that failed, or was cut short, has none and is converted again. A
-conversion that finishes with other samples than the keep file's stops the run.
+a PAR variant on X, and converted by `opengwasdb.ld.build.conversion.convert_x` (the PARs split
+off, a male's heterozygote outside them set missing, the PARs merged back onto X) with
+`--update-sex` from `scripts/ld/make_sex_file.py`'s file (`$OPENGWASDB_LD_KEEP/sex.tsv`), since
+the build counts a male's one X copy. v2 has no Y or MT.
+An autosome's command is `opengwasdb.ld.build.conversion.conversion_args`, build-inputs §3's;
+X is converted in three plink2 steps (`conversion.x_steps`: `--split-par hg38`, then
+`--set-invalid-haploid-missing`, then `--merge-par`). Each runs with the panel's unrelated keep
+file (§10, ADR 0088 decision 11); this script adds only plink2's threads and memory. A fileset
+is current only when its stamp (`<prefix>.stamp.json`, `conversion.stamp_matches`) records
+today's commands (every X step), source checksum, keep file hash and plink2 version. The stamp
+is written after plink2 exits 0 and the fileset holds exactly the keep file's samples, so a
+conversion that failed, or was cut short, has none and is converted again. A conversion that
+finishes with other samples than the keep file's stops the run.
 
 The LD Stores and Genotype Stores are built from these filesets in opengwas/opengwasdb-stores
 (`pixi run ld-stores build`, `tools/ld-stores/`; opengwasdb-stores#541), which runs
@@ -52,10 +56,12 @@ from opengwasdb.ld.build.conversion import (
     Plink2,
     conversion_args,
     conversion_inputs,
+    convert_x,
     run_plink2,
     source_checksum,
     stamp_matches,
     write_stamp,
+    x_steps,
 )
 from opengwasdb.ld.build.record import sha256
 
@@ -156,11 +162,23 @@ def sex_file(chrom: int | str) -> Path | None:
     return sex
 
 
+def steps(
+    chrom: int | str, source: Path, keep: Path, out: Path, sex: Path | None
+) -> list[list[str]]:
+    """The plink2 steps of `chrom`: X's three (`conversion.x_steps`), an autosome's one."""
+    if chrom == "X":
+        assert sex is not None, "sex_file gives X its sex file"
+        return x_steps(source, keep, out, sex)
+    return [conversion_args(source, keep, out, sex)]
+
+
 def stamp_inputs(
-    plink2: Path, args: list[str], bcfs: list[Path], keep: Path, sex: Path | None
+    plink2: Path, commands: list[list[str]], bcfs: list[Path], keep: Path, sex: Path | None
 ) -> dict[str, str]:
-    """What the fileset depends on: X's every source BCF, and its sex file."""
-    inputs = conversion_inputs(plink2, args, bcfs[0], keep)
+    """What the fileset depends on: every plink2 step, X's every source BCF, and its sex file."""
+    inputs = conversion_inputs(plink2, commands[0], bcfs[0], keep)
+    if len(commands) > 1:
+        inputs["then"] = " ; ".join(" ".join(args) for args in commands[1:])
     if len(bcfs) > 1:
         inputs["source"] = ";".join(source_checksum(bcf) for bcf in bcfs)
     if sex is not None:
@@ -169,16 +187,28 @@ def stamp_inputs(
 
 
 def run_conversion(
-    plink2: Path, args: list[str], bcfs: list[Path], source: Path, log: Path, sizes: tuple[int, int]
+    plink2: Path,
+    chrom: int | str,
+    bcfs: list[Path],
+    source: Path,
+    files: tuple[Path, Path, Path | None],
+    log: Path,
+    sizes: tuple[int, int],
 ) -> None:
-    """X's BCFs concatenated into `source` (removed after), then plink2 on `source`."""
+    """X's BCFs concatenated into `source` (removed after), then plink2 on `source` to `files`'
+    (out, keep, sex): X by `conversion.convert_x`, an autosome by its one command."""
+    out, keep, sex = files
     try:
         if len(bcfs) > 1:
             subprocess.run(
                 [str(tool("bcftools")), "concat", "-Ob", "-o", str(source), *map(str, bcfs)],
                 check=True,
             )
-        run_plink2(plink2, args, log, *sizes)
+        if chrom == "X":
+            assert sex is not None, "sex_file gives X its sex file"
+            convert_x(Plink2(plink2, *sizes), source, keep, out, sex, log)
+        else:
+            run_plink2(plink2, conversion_args(source, keep, out, sex), log, *sizes)
     finally:
         if len(bcfs) > 1:
             source.unlink(missing_ok=True)
@@ -205,8 +235,8 @@ def convert_one(plink2: Path, panel: str, chrom: int | str, threads: int, memory
     out, keep = prefix(panel, chrom), keep_file(panel)
     bcfs, sex = sources(chrom), sex_file(chrom)
     source = bcfs[0] if len(bcfs) == 1 else Path(f"{out}.concat.bcf")
-    args = conversion_args(source, keep, out, sex)
-    inputs = stamp_inputs(plink2, args, bcfs, keep, sex)
+    commands = steps(chrom, source, keep, out, sex)
+    inputs = stamp_inputs(plink2, commands, bcfs, keep, sex)
     name = f"{panel} chr{chrom}"
     if stamp_matches(out, inputs) and all(p.exists() for p in fileset_files(out)):
         return f"{name}: skipped, stamp matches"
@@ -216,7 +246,7 @@ def convert_one(plink2: Path, panel: str, chrom: int | str, threads: int, memory
     log_line(timing, f"{name} start {uptime()}")
     log = root("OPENGWASDB_LD_SCRATCH") / "convert" / f"{panel}.chr{chrom}.log"
     try:
-        run_conversion(plink2, args, bcfs, source, log, (threads, memory_mb))
+        run_conversion(plink2, chrom, bcfs, source, (out, keep, sex), log, (threads, memory_mb))
     finally:
         log_line(timing, f"{name} end {uptime()}")
     check_fileset(name, out, keep)

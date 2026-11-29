@@ -39,14 +39,15 @@ measurement assumes.
 from __future__ import annotations
 
 import argparse
-import csv
-import gzip
 import json
 import subprocess
 from pathlib import Path
 
 import numpy as np
 import numpy.typing as npt
+
+from benchmarks._karyotypes import sex_codes
+from opengwasdb.ld.build.alleles import FEMALE, MALE
 
 FloatArray = npt.NDArray[np.float64]
 BoolArray = npt.NDArray[np.bool_]
@@ -66,14 +67,9 @@ def read_samples(path: Path) -> list[str]:
 
 
 def read_sex(path: Path) -> dict[str, str]:
-    """Sample → gnomAD's imputed sex karyotype, from the HGDP+1kGP subset's sample metadata."""
-    csv.field_size_limit(1 << 30)
-    with gzip.open(path, "rt") as handle:
-        rows = csv.DictReader(handle, delimiter="\t")
-        return {
-            row["s"]: json.loads(row["gnomad_sex_imputation"] or "{}").get("sex_karyotype", "")
-            for row in rows
-        }
+    """Sample → plink's SEX code (`alleles.MALE` for gnomAD's XY, `FEMALE` for XX, else
+    `UNKNOWN`), from the HGDP+1kGP subset's sample metadata by `make_sex_file.karyotypes`."""
+    return sex_codes(path)
 
 
 def allele_count(call: str, *, male: bool) -> float:
@@ -182,9 +178,9 @@ def stratified(reference: FloatArray, others: dict[str, FloatArray]) -> list[dic
 def measure(
     bcf: Path, samples: list[str], sex: dict[str, str], mac: int, seed: int
 ) -> dict[str, object]:
-    kept = [s for s in samples if sex.get(s) in ("XX", "XY")]
+    kept = [s for s in samples if sex.get(s) in (MALE, FEMALE)]
     refused = sorted(set(samples) - set(kept))
-    males = np.asarray([sex[s] == "XY" for s in kept])
+    males = np.asarray([sex[s] == MALE for s in kept])
     rng = np.random.default_rng(seed)
     subset = np.zeros(len(kept), dtype=bool)
     subset[rng.choice(len(kept), size=int((~males).sum()), replace=False)] = True

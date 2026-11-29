@@ -111,7 +111,8 @@ def variant_filters(mac_min: int, info_min: float | None, ploidy: Ploidy | None)
     }
     if ploidy is None:
         return filters
-    # ogquery's pinned VariantFilters has no `ploidy` yet (its lane adds it, #519).
+    # ogquery's pinned VariantFilters (<0.6) has no `ploidy`; v0.7.0's has. Drop this cast when
+    # the pin moves to >= 0.7 with epic #508's run (`opengwasdb.ld.format.Ploidy`'s follow-up).
     return cast(VariantFilters, {**filters, "ploidy": ploidy})
 
 

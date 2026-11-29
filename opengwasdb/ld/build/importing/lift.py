@@ -41,7 +41,7 @@ class SourceVariant:
 
 
 #: The chromosomes Pan-UKB published LD for: the autosomes and non-PAR X (ADR 0101, ADR 0109).
-IMPORTED = frozenset(AUTOSOMES) | {"X"}
+_IMPORTED = frozenset(AUTOSOMES) | {"X"}
 
 
 def text_input(path: Path) -> TextIO:
@@ -64,7 +64,7 @@ def _variant_rows(path: Path) -> Iterator[SourceVariant]:
     with text_input(path) as stream:
         for row in csv.DictReader(stream, delimiter="\t"):
             chrom, position = row["locus"].split(":")
-            if chrom not in IMPORTED:
+            if chrom not in _IMPORTED:
                 raise ValueError(f"{path}: unsupported chromosome {chrom}")
             alleles = json.loads(row["alleles"])
             if len(alleles) != 2:
