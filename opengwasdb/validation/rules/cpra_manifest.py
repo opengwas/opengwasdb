@@ -4,9 +4,10 @@ rsids (spec §2, §4.0, §20.0a; ADR 0108 §8, ADR 0110).
 A 0.4.0 manifest declares `cpra_normal_form`, `provenance.reference_sequence`,
 `provenance.admission` and `provenance.dbsnp`. Each rule here judges one of them, by what
 the spec gives it, and none reads the others' verdicts but where a rule says it does
-(`after`): so a planted fault in one entry fails that rule and no other. `ogquery`'s own
-refusal at open (`cpra_normal_form`) reads the same entries for what a reader relies on;
-this is the validator's, whose message names each fault a manifest has, not the first.
+(`after`): so a planted fault in one entry fails that rule and no other. ogquery owns what a
+reader relies on, and refuses it at open (`cpra_normal_form`); each verdict here is ogquery's
+(`parse_cpra_normal_form`, `_declaration_refusal`), and what ogquery does not read (the Byte
+Genome format, the admission rule set and its reasons, `provenance.dbsnp`) is judged here.
 """
 
 from __future__ import annotations
@@ -17,26 +18,22 @@ from pathlib import Path
 from typing import Any, Final
 
 import numpy as np
+from ogquery.format import cpra_normal_form as ogquery_form
+from ogquery.format import parse_cpra_normal_form
+from ogquery.genome import FORMAT_NAME, FORMAT_VERSION, SHA256_HEX
 
 from opengwasdb.admission.rules import Reason
-from opengwasdb.store_reader.format import (
-    ABSENT,
-    CPRA_NORMAL_FORM_VALUES,
-    carries_cpra,
-)
+from opengwasdb.store.open import RSID_ALIAS_FILES, RSID_INDEX_FILES
+from opengwasdb.store_reader.format import ABSENT, UnsupportedCpraNormalForm
 from opengwasdb.validation.rule import Check, Kind, Rule, Target
 from opengwasdb.validation.rules.release import REQUIRED
+from opengwasdb.validation.rules.variants import is_0_4_0
 
 #: The rule the other three manifest rules run after (spec §20.0a).
 CPRA_NORMAL_FORM = "manifest.cpra_normal_form"
 
-_SHA256: Final = re.compile(r"[0-9a-f]{64}")
 _MD5: Final = re.compile(r"[0-9a-f]{32}")
 _RULE_SET: Final = re.compile(r"admission/(?P<number>[0-9]+)")
-
-#: The Byte Genome format ogquery reads (`ogquery.genome`, ogquery ADR 0003).
-BYTE_GENOME_FORMAT: Final = "ogquery-byte-genome"
-BYTE_GENOME_FORMAT_VERSION: Final = "1.0"
 
 #: The rule sets this validator implements, and the reasons each holds. A rule set it does
 #: not know is refused, since it cannot say which reasons that set holds (spec §20.0a).
@@ -45,42 +42,10 @@ ADMISSION_RULE_SETS: Final[Mapping[str, frozenset[str]]] = {
 }
 _FIRST_RULE_SET: Final = 17
 
-#: The keys of `provenance.reference_sequence` and their JSON types (spec §2).
-_SEQUENCE_KEYS: Final[Mapping[str, type]] = {
-    "assembly": str,
-    "digest": str,
-    "sha256": str,
-    "format": str,
-    "format_version": str,
-    "path": str,
-    "source": dict,
-}
-
-
-def judges_0_4_0(target: Target) -> bool:
-    """Whether the release is of the 0.4.0 series, which these rules judge."""
-    return carries_cpra(target.store.manifest.format_version)
-
 
 def _is_int(value: object) -> bool:
     """A JSON integer: Python's `bool` is an `int`, and no JSON integer is `true`."""
     return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _json_type(value: object) -> str:
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "a boolean"
-    if isinstance(value, str):
-        return "a string"
-    if isinstance(value, int):
-        return "an integer"
-    if isinstance(value, float):
-        return "a number"
-    if isinstance(value, dict):
-        return "an object"
-    return "an array"
 
 
 def _declared(target: Target) -> Any:
@@ -109,13 +74,18 @@ def _differs_from_root(target: Target, what: str, own: Any, root_value: Any) -> 
 
 
 def cpra_normal_form(target: Target) -> Iterator[str]:
-    """`cpra_normal_form` holds exactly the values spec §2 gives; a Hybrid's root and Dense
-    Component declare equal ones."""
+    """`cpra_normal_form` is what ogquery's parser accepts (`parse_cpra_normal_form`, the one
+    parser of an entry, spec §2); a Hybrid's root and Dense Component declare equal ones."""
     entry = _declared(target)
     if entry is ABSENT or entry is None:
         yield "manifest.json declares no cpra_normal_form, which a 0.4.0 release must (spec §2)"
         return
-    yield from _form_faults(entry, target.store.manifest.reference_assembly)
+    try:
+        parse_cpra_normal_form(
+            entry, reference_assembly=target.store.manifest.reference_assembly, what="this release"
+        )
+    except UnsupportedCpraNormalForm as exc:
+        yield str(exc)
     root = _hybrid_root_manifest(target)
     if root is not None:
         yield from _differs_from_root(
@@ -123,41 +93,21 @@ def cpra_normal_form(target: Target) -> Iterator[str]:
         )
 
 
-def _form_faults(entry: Any, assembly: str) -> Iterator[str]:
-    if not isinstance(entry, dict):
-        yield f"cpra_normal_form must be an object (spec §2); this one is {entry!r}"
-        return
-    expected = {*CPRA_NORMAL_FORM_VALUES, "sequence"}
-    if set(entry) != expected:
-        yield (
-            f"cpra_normal_form must hold exactly {sorted(expected)} (spec §2); "
-            f"missing {sorted(expected - set(entry))}, extra {sorted(set(entry) - expected)}"
-        )
-    for key, value in CPRA_NORMAL_FORM_VALUES.items():
-        if key in entry and entry[key] != value:
-            yield f"cpra_normal_form.{key} must be {value!r} (spec §2); this one is {entry[key]!r}"
-    if "sequence" in entry:
-        yield from _sequence_faults(entry["sequence"], assembly)
+def _declaration_refusal(target: Target, where: str) -> str | None:
+    """ogquery's refusal of the declaration `where` names, or None.
 
-
-def _sequence_faults(sequence: Any, assembly: str) -> Iterator[str]:
-    if not isinstance(sequence, dict) or set(sequence) != {"assembly", "digest"}:
-        yield (
-            "cpra_normal_form.sequence must be an object of exactly ['assembly', 'digest'] "
-            f"(spec §2); this one is {sequence!r}"
-        )
-        return
-    if sequence["assembly"] != assembly:
-        yield (
-            f"cpra_normal_form.sequence.assembly is {sequence['assembly']!r}, but the release's "
-            f"reference_assembly is {assembly!r}; spec §2 requires them equal"
-        )
-    digest = sequence["digest"]
-    if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
-        yield (
-            "cpra_normal_form.sequence.digest must be 64 lower-case hex characters "
-            f"(spec §2); this one is {digest!r}"
-        )
+    TEMPORARY: `ogquery.format.cpra_normal_form` checks the form, then
+    `provenance.reference_sequence`, then `provenance.admission`, and raises the first fault,
+    so a fault in the first hides the others from it; the rules after `manifest.cpra_normal_form`
+    are skipped behind a form that fails, but a fault in both later ones shows only the first.
+    ogquery `orch/525/517-validate-open` makes each check public (`require_reference_sequence`,
+    `require_admission`); once it is locked this calls them one by one.
+    """
+    try:
+        ogquery_form(target.store.manifest)
+    except UnsupportedCpraNormalForm as exc:
+        return str(exc) if where in str(exc) else None
+    return None
 
 
 def _form_sequence(target: Target) -> Mapping[str, Any]:
@@ -169,30 +119,16 @@ def _form_sequence(target: Target) -> Mapping[str, Any]:
 
 
 def reference_sequence(target: Target) -> Iterator[str]:
-    """`provenance.reference_sequence` holds exactly §2's seven keys of §2's types, equal
-    to `cpra_normal_form.sequence` where §2 says, and names a Byte Genome format ogquery
-    reads."""
+    """`provenance.reference_sequence` is what ogquery's declaration check accepts (its keys,
+    their types, and its `assembly` and `digest` equal to `cpra_normal_form.sequence`'s), and
+    names a Byte Genome format ogquery reads."""
     where = "provenance.reference_sequence"
+    refusal = _declaration_refusal(target, where)
+    if refusal is not None:
+        yield refusal
     entry = _provenance(target).get("reference_sequence", ABSENT)
-    if entry is ABSENT:
-        yield f"manifest.json declares no {where}, which a 0.4.0 release must (spec §2)"
-        return
-    if not isinstance(entry, dict):
-        yield f"{where} must be an object (spec §2); this one is {entry!r}"
-        return
-    if set(entry) != set(_SEQUENCE_KEYS):
-        yield (
-            f"{where} must hold exactly {sorted(_SEQUENCE_KEYS)} (spec §2); "
-            f"missing {sorted(set(_SEQUENCE_KEYS) - set(entry))}, "
-            f"extra {sorted(set(entry) - set(_SEQUENCE_KEYS))}"
-        )
-    for key, kind in _SEQUENCE_KEYS.items():
-        if key in entry and not isinstance(entry[key], kind):
-            yield (
-                f"{where}.{key} must be {_json_type(kind())} (spec §2); this one is {entry[key]!r}"
-            )
-    yield from _sequence_equalities(where, entry, _form_sequence(target))
-    yield from _format_faults(where, entry)
+    if isinstance(entry, dict):
+        yield from _format_faults(where, entry)
     root = _hybrid_root_manifest(target)
     if root is not None:
         yield from _differs_from_root(
@@ -200,67 +136,45 @@ def reference_sequence(target: Target) -> Iterator[str]:
         )
 
 
-def _sequence_equalities(
-    where: str, entry: Mapping[str, Any], form: Mapping[str, Any]
-) -> Iterator[str]:
-    for key in ("assembly", "digest"):
-        if key in entry and key in form and entry[key] != form[key]:
-            yield (
-                f"{where}.{key} is {entry[key]!r}, not cpra_normal_form.sequence.{key} "
-                f"{form[key]!r} (spec §2 requires them equal)"
-            )
-    sha256 = entry.get("sha256")
-    if isinstance(sha256, str) and not _SHA256.fullmatch(sha256):
-        yield (
-            f"{where}.sha256 must be 64 lower-case hex characters (spec §2); this one is "
-            f"{sha256!r}"
-        )
-
-
 def _format_faults(where: str, entry: Mapping[str, Any]) -> Iterator[str]:
     kind, version = entry.get("format"), entry.get("format_version")
-    if isinstance(kind, str) and kind != BYTE_GENOME_FORMAT:
+    if isinstance(kind, str) and kind != FORMAT_NAME:
         yield (
-            f"{where}.format is {kind!r}, not a Byte Genome format ogquery reads "
-            f"({BYTE_GENOME_FORMAT!r})"
+            f"{where}.format is {kind!r}, not a Byte Genome format ogquery reads ({FORMAT_NAME!r})"
         )
-    if isinstance(version, str) and version != BYTE_GENOME_FORMAT_VERSION:
+    if isinstance(version, str) and version != FORMAT_VERSION:
         yield (
-            f"{where}.format_version is {version!r}, not the version of {BYTE_GENOME_FORMAT!r} "
-            f"ogquery reads ({BYTE_GENOME_FORMAT_VERSION!r})"
+            f"{where}.format_version is {version!r}, not the version of {FORMAT_NAME!r} "
+            f"ogquery reads ({FORMAT_VERSION!r})"
         )
 
 
 def cpra_admission(target: Target) -> Iterator[str]:
-    """`provenance.admission` is `{rules, dropped}`: a rule set this validator implements,
-    and one integer of at least 0 for each reason of it."""
+    """`provenance.admission` is what ogquery's declaration check accepts (`{rules, dropped}`,
+    each count a JSON integer of at least 0), and its `rules` is a rule set this validator
+    implements, with one `dropped` key for each reason of it."""
     where = "provenance.admission"
+    refusal = _declaration_refusal(target, where)
+    if refusal is not None:
+        yield refusal
     entry = _provenance(target).get("admission", ABSENT)
-    if entry is ABSENT:
-        yield f"manifest.json declares no {where}, which a 0.4.0 release must (spec §2)"
-        return
-    if not isinstance(entry, dict) or set(entry) != {"rules", "dropped"}:
-        yield (
-            f"{where} must be an object of exactly ['dropped', 'rules'] (spec §2); this one is "
-            f"{entry!r}"
-        )
-        return
-    reasons = _rule_set_reasons(where, entry["rules"])
-    if isinstance(reasons, str):
-        yield reasons
-    dropped = entry["dropped"]
-    if not isinstance(dropped, dict):
-        yield (
-            f"{where}.dropped must be an object of reasons to counts (spec §2); this one is "
-            f"{dropped!r}"
-        )
-    elif not isinstance(reasons, str):
-        yield from _dropped_faults(where, dropped, reasons)
+    if refusal is None and isinstance(entry, dict):
+        yield from _reason_faults(where, entry)
     root = _hybrid_root_manifest(target)
     if root is not None:
         yield from _differs_from_root(
             target, where, entry, root.provenance.get("admission", ABSENT)
         )
+
+
+def _reason_faults(where: str, entry: Mapping[str, Any]) -> Iterator[str]:
+    """What ogquery does not read: the rule set is one this validator knows, and `dropped`
+    holds exactly its reasons."""
+    reasons = _rule_set_reasons(where, entry.get("rules"))
+    if isinstance(reasons, str):
+        yield reasons
+    elif isinstance(entry.get("dropped"), dict):
+        yield from _dropped_faults(where, entry["dropped"], reasons)
 
 
 def _rule_set_reasons(where: str, rules: Any) -> frozenset[str] | str:
@@ -290,13 +204,6 @@ def _dropped_faults(
         yield f"{where}.dropped has no key {reason!r}, which every reason of its rule set has"
     for reason in sorted(set(dropped) - reasons):
         yield f"{where}.dropped has the key {reason!r}, which no reason of its rule set is"
-    for reason in sorted(set(dropped) & reasons):
-        count = dropped[reason]
-        if not _is_int(count) or count < 0:
-            yield (
-                f"{where}.dropped.{reason} must be a JSON integer of at least 0 (spec §2); "
-                f"this one is {count!r}"
-            )
 
 
 _DBSNP_KEYS: Final = ("build", "reference", "vcf", "merged", "table", "variants", "aliases")
@@ -363,7 +270,7 @@ def _file_faults(where: str, entry: Any) -> Iterator[str]:
         yield f"{where}.name must be a string; this one is {entry['name']!r}"
     if not _is_int(entry["bytes"]):
         yield f"{where}.bytes must be a JSON integer; this one is {entry['bytes']!r}"
-    for key, pattern, width in (("md5", _MD5, 32), ("sha256", _SHA256, 64)):
+    for key, pattern, width in (("md5", _MD5, 32), ("sha256", SHA256_HEX, 64)):
         value = entry[key]
         if not isinstance(value, str) or not pattern.fullmatch(value):
             yield f"{where}.{key} must be {width} lower-case hex characters; this one is {value!r}"
@@ -429,8 +336,8 @@ def _dbsnp_agrees(target: Target, where: str, entry: Mapping[str, Any]) -> Itera
         )
     path = target.store.path
     for key, name, claimed in (
-        ("variants.named", "variant_rsid_index.npy", variants["named"]),
-        ("aliases", "variant_rsid_alias_merged.npy", entry["aliases"]),
+        ("variants.named", RSID_INDEX_FILES[0], variants["named"]),
+        ("aliases", RSID_ALIAS_FILES[0], entry["aliases"]),
     ):
         length = _npy_length(path / name)
         if isinstance(length, str):
@@ -443,29 +350,29 @@ RULES: tuple[Rule, ...] = (
     Check(
         name=CPRA_NORMAL_FORM,
         kinds=Kind.RELEASE,
-        when=judges_0_4_0,
+        when=is_0_4_0,
         after=("manifest.format_stamp",),
         run=cpra_normal_form,
     ),
     Check(
         name="manifest.reference_sequence",
         kinds=Kind.RELEASE,
-        when=judges_0_4_0,
+        when=is_0_4_0,
         after=(CPRA_NORMAL_FORM,),
         run=reference_sequence,
     ),
     Check(
         name="manifest.cpra_admission",
         kinds=Kind.RELEASE,
-        when=judges_0_4_0,
+        when=is_0_4_0,
         after=(CPRA_NORMAL_FORM,),
         run=cpra_admission,
     ),
     Check(
         name="manifest.dbsnp",
         kinds=Kind.RELEASE,
-        when=judges_0_4_0,
-        after=(REQUIRED, CPRA_NORMAL_FORM),
+        when=is_0_4_0,
+        after=(REQUIRED, CPRA_NORMAL_FORM, "manifest.reference_sequence"),
         run=dbsnp,
     ),
 )

@@ -298,13 +298,18 @@ RULES: tuple[Rule, ...] = check_registry(
 
 
 def _open_to_judge(store_path: Path) -> OpenGWASDBStore:
-    """`open_store`, except that it does not refuse a 0.4.0 release for what the manifest
+    """TEMPORARY: `open_store`, except that it does not refuse a 0.4.0 release for what the manifest
     declares of its CPRA form (spec §2): the Store Reader refuses it at open, and a release
     refused there is reported by `manifest.loads` alone. `manifest.cpra_normal_form` and its
     three siblings judge those declarations, each fault by its own rule, so the validator
     reads the manifest and checks the format version as `open_release` does and leaves the
     declarations to them. A rule that then reads the Variant Axis of a release whose
-    declaration is refused fails, naming it, as it would on a release that cannot be read."""
+    declaration is refused fails, naming it, as it would on a release that cannot be read.
+
+    Until ogquery's `orch/525/517-validate-open` (`open_release(refuse_declarations=False)`)
+    is merged and locked this retypes `open_release`'s two steps, and so leaves out the
+    Hybrid equality check and `record_opened`; it then becomes `open_store(path,
+    refuse_declarations=False)`."""
     manifest = StoreManifest.load(store_path)
     check_format_version(manifest.format_version, source=f"release at {store_path}")
     return OpenGWASDBStore(path=store_path, manifest=manifest, legacy=open_legacy_variant_table)

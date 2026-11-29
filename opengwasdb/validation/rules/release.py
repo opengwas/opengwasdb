@@ -20,6 +20,7 @@ from opengwasdb.index.release_index import ReleaseIndex
 from opengwasdb.model.enums import COVERAGES_BY_LAYOUT
 from opengwasdb.store.open import (
     check_format_version_stamp,
+    declares_cpra_normal_form,
     envelope_at,
     newer_than_written,
     newer_than_written_text,
@@ -28,7 +29,6 @@ from opengwasdb.store.open import (
 from opengwasdb.store_reader.alid_index import alid_index_kind
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.format import (
-    ABSENT,
     WRITTEN_FORMAT_VERSIONS,
     UnsupportedFormatVersion,
     carries_cpra,
@@ -550,7 +550,7 @@ def format_stamp(target: Target) -> list[str]:
         check_format_version_stamp(
             manifest.format_version,
             carries_regions=manifest.regions is not None,
-            carries_cpra_normal_form=manifest.cpra_normal_form_entry is not ABSENT,
+            carries_cpra_normal_form=declares_cpra_normal_form(manifest),
         )
     except UnsupportedFormatVersion as exc:
         return [str(exc)]

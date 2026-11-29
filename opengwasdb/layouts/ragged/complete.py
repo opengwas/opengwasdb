@@ -97,6 +97,7 @@ from opengwasdb.store.open import (
     StagedRelease,
     check_format_version_stamp,
     check_writable_format_version,
+    declares_cpra_normal_form,
     open_store,
 )
 from opengwasdb.store_reader.associations import Associations, Cells, CsrReader
@@ -677,6 +678,7 @@ def _open_source(src: Path) -> tuple[StoreManifest, str]:
         check_writable_format_version(manifest.format_version, source=f"source release {src}"),
         carries_regions=manifest.regions is not None,
         source=f"source release {src}",
+        carries_cpra_normal_form=declares_cpra_normal_form(manifest),
     )
     print(f"Source store: {manifest.store_id} / {manifest.release_id}")
     print(f"  completion_state: {manifest.completion_state}")

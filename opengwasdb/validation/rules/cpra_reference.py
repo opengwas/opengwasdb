@@ -22,7 +22,7 @@ from opengwasdb.validation.rule import Check, Kind, Rule, Skip, Target
 from opengwasdb.validation.rules.cpra_manifest import CPRA_NORMAL_FORM
 from opengwasdb.validation.rules.cpra_table import INDEL_ROWS_KEY
 from opengwasdb.validation.rules.release import REQUIRED
-from opengwasdb.validation.rules.variants import is_0_4_0
+from opengwasdb.validation.rules.variants import own_0_4_0_table
 
 log = logging.getLogger(__name__)
 
@@ -183,15 +183,11 @@ def indel_left_aligned(target: Target) -> Iterator[str]:
     yield from _judge(faults, len(rows), "are not left-aligned: an indel can shift further left")
 
 
-def _own_0_4_0_table(target: Target) -> bool:
-    return is_0_4_0(target) and not target.shares_variant_axis
-
-
 RULES: tuple[Rule, ...] = (
     Check(
         name=REF_ALT,
         kinds=Kind.RELEASE,
-        when=_own_0_4_0_table,
+        when=own_0_4_0_table,
         after=(
             REQUIRED,
             CPRA_NORMAL_FORM,
@@ -209,7 +205,7 @@ RULES: tuple[Rule, ...] = (
     Check(
         name="variant_table.indel_left_aligned",
         kinds=Kind.RELEASE,
-        when=_own_0_4_0_table,
+        when=own_0_4_0_table,
         after=(REF_ALT,),
         run=indel_left_aligned,
     ),

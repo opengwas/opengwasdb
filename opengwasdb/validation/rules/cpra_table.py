@@ -8,16 +8,15 @@ the place of the 0.3 folds that name an ALID, a `source_alid` or a string rsID (
 
 from __future__ import annotations
 
-import re
+import hashlib
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from typing import Final
 
 import numpy as np
-from ogquery.cpra import trim_alleles
-from ogquery.identity import VALID_BASES, normalise_chromosome
+from ogquery.cpra_query import parse_cpra
+from ogquery.identity import VariantNormalisationError
 
-from opengwasdb.store_reader.identity import is_primary_contig
 from opengwasdb.store_reader.source_alid_sidecar import SourceAlidSidecar
 from opengwasdb.store_reader.variant_axis import AnyVariantRecord, CpraVariantRecord
 from opengwasdb.validation.rule import Fold, Kind, Rule, Target
@@ -26,7 +25,7 @@ from opengwasdb.validation.rules.variants import (
     VARIANT_TABLE,
     TableBlock,
     identity,
-    is_0_4_0,
+    own_0_4_0_table,
     records_a_lift,
     sidecar_rows,
     unreadable_lift,
@@ -36,45 +35,21 @@ from opengwasdb.validation.rules.variants import (
 #: to sample from: the one read of the table finds them, and no rule reads it again.
 INDEL_ROWS_KEY: Final = "cpra_indel_rows"
 
-_DECIMAL: Final = re.compile(r"[1-9][0-9]*")
-
 
 def shape_fault(cpra: str) -> str | None:
     """Why `cpra` is not a CPRA normal by shape (spec §4.0), or None where it is.
 
-    A primary contig's canonical label, a position of at least 1 spelt without a sign or
-    a leading zero, REF and ALT non-empty, A/C/G/T only and different, and
-    `trim_alleles` leaving it unchanged (a failure names the trimmed form).
+    ogquery's `parse_cpra` is the one judge of a primary contig's canonical label, a position
+    of at least 1, REF and ALT non-empty, A/C/G/T only and different, and `trim_alleles`
+    leaving it unchanged (it names the trimmed form); its answer is the CPRA itself where
+    the text is already in that form, so a spelling it would respell (`chr1`, a lower-case
+    base) is not.
     """
-    parts = cpra.split(":")
-    if len(parts) != 4:
-        return "it is not chrom:pos:REF:ALT"
-    chromosome, position_text, ref, alt = parts
-    if not is_primary_contig(chromosome) or _label(chromosome) != chromosome:
-        return f"{chromosome!r} is not a primary contig's canonical label"
-    if not _DECIMAL.fullmatch(position_text):
-        return f"the position {position_text!r} is not a decimal number of at least 1"
-    return _allele_fault(chromosome, int(position_text), ref, alt)
-
-
-def _allele_fault(chromosome: str, position: int, ref: str, alt: str) -> str | None:
-    """`shape_fault`'s judgement of the alleles, the place being well-formed."""
-    for name, allele in (("REF", ref), ("ALT", alt)):
-        if not allele or not set(allele) <= VALID_BASES:
-            return f"{name} {allele!r} is empty or holds a base other than A, C, G and T"
-    if ref == alt:
-        return "REF and ALT are the same"
-    trimmed = trim_alleles(position, ref, alt)
-    if trimmed != (position, ref, alt):
-        return f"trim_alleles leaves {chromosome}:{trimmed[0]}:{trimmed[1]}:{trimmed[2]}"
-    return None
-
-
-def _label(chromosome: str) -> str | None:
     try:
-        return normalise_chromosome(chromosome)
-    except ValueError:
-        return None
+        parsed = parse_cpra(cpra)
+    except VariantNormalisationError as exc:
+        return str(exc)
+    return None if parsed.cpra == cpra else f"it is spelt {cpra!r}, a normal CPRA {parsed.cpra!r}"
 
 
 @dataclass(frozen=True)
@@ -194,40 +169,64 @@ def _judge_shape(target: Target, total: _Shape) -> Iterator[str]:
 
 
 @dataclass(frozen=True)
-class _Repeats:
-    """The first CPRA two rows hold, and the last row of the block, for the next to compare."""
+class _Hashes:
+    """Every row's 128-bit hash of its CPRA, in row order, block by block."""
 
-    first: str = ""
-    last: tuple[int, str] | None = None
+    keys: tuple[np.ndarray, ...] = ()
 
-    def __add__(self, other: _Repeats) -> _Repeats:
-        return _Repeats(self.first or other.first, other.last or self.last)
-
-
-def _repeats(_target: Target, block: TableBlock) -> _Repeats:
-    """The first CPRA held by two rows of the block, and by the row before it.
-
-    The table is sorted by CPRA, so a repeat sits beside its twin; a block holds its
-    repeats in a set, whatever their order, and the row before it carries the comparison
-    across its start. (A table whose rows are out of order fails `variant_table.cpra_sidecar`,
-    whose keys must strictly rise.)
-    """
-    seen: dict[str, int] = {}
-    if block.previous is not None:
-        seen[identity(block.previous)] = block.start - 1
-    for offset, record in enumerate(block.records):
-        cpra, row = identity(record), block.start + offset
-        if cpra in seen:
-            return _Repeats(f"{cpra!r} is held by rows {seen[cpra]} and {row}")
-        seen[cpra] = row
-    return _Repeats()
+    def __add__(self, other: _Hashes) -> _Hashes:
+        return _Hashes(self.keys + other.keys)
 
 
-def _judge_repeats(_target: Target, total: _Repeats) -> Iterator[str]:
-    if total.first:
+def _hash(cpra: str) -> tuple[int, int]:
+    digest = hashlib.blake2b(cpra.encode(), digest_size=16).digest()
+    return int.from_bytes(digest[:8], "little"), int.from_bytes(digest[8:], "little")
+
+
+def _hashes(_target: Target, block: TableBlock) -> _Hashes:
+    """The hash of each row's CPRA: two uint64 columns, which `_judge_repeats` sorts whole."""
+    pairs = np.array([_hash(identity(record)) for record in block.records], dtype=np.uint64)
+    return _Hashes((pairs.reshape(len(block.records), 2),))
+
+
+def _repeated_rows(keys: np.ndarray) -> list[tuple[int, int]]:
+    """Each pair of rows, `(first, second)`, whose 128-bit hashes are equal: neighbours in
+    a stable sort of the hashes, so every row of a run is paired with the first."""
+    order = np.lexsort((keys[:, 1], keys[:, 0]))
+    ordered = keys[order]
+    same = np.flatnonzero((ordered[1:] == ordered[:-1]).all(axis=1)) + 1
+    pairs = []
+    for at in same.tolist():
+        first = at - 1
+        while first > 0 and (ordered[first - 1] == ordered[at]).all():
+            first -= 1
+        pairs.append((int(order[first]), int(order[at])))
+    return pairs
+
+
+def _confirmed(target: Target, pairs: list[tuple[int, int]]) -> list[tuple[int, int, str]]:
+    """The pairs whose two rows hold one CPRA as text, read from the table once more: a
+    hash that matches is not yet a repeat, and this runs only where one does."""
+    wanted = {row for pair in pairs for row in pair}
+    held: dict[int, str] = {}
+    for row, record in enumerate(target.variant_axis.written_table_records()):
+        if row in wanted:
+            held[row] = identity(record)
+        if len(held) == len(wanted):
+            break
+    return [(a, b, held[a]) for a, b in pairs if held.get(a) == held.get(b)]
+
+
+def _judge_repeats(target: Target, total: _Hashes) -> Iterator[str]:
+    """No two rows hold one CPRA, however far apart they are (spec §20.0a): exact over the
+    whole table, by sorting every row's 128-bit hash and then confirming a match as text."""
+    if not total.keys:
+        return
+    pairs = _repeated_rows(np.concatenate(total.keys))
+    for first, second, cpra in _confirmed(target, pairs)[:1]:
         yield (
-            f"two rows of variants.tsv.gz hold one CPRA, {total.first}: a lookup by it would "
-            "answer one and hide the other"
+            f"two rows of variants.tsv.gz hold one CPRA, {cpra!r} is held by rows {first} and "
+            f"{second}: a lookup by it would answer one and hide the other"
         )
 
 
@@ -316,12 +315,6 @@ def _judge_source_cpra(target: Target, total: _SourceCpraRows) -> Iterator[str]:
         )
 
 
-def _own_0_4_0_table(rule: Rule) -> Rule:
-    """`rule`, judging only a 0.4.0 release that carries its own Variant Table: never a
-    Hybrid's Dense Component, whose rows the shared table names (#472)."""
-    return replace(rule, when=lambda target: is_0_4_0(target) and not target.shares_variant_axis)
-
-
 _RULES: tuple[Rule, ...] = (
     Fold(
         name="variant_table.cpra_sidecar",
@@ -356,8 +349,8 @@ _RULES: tuple[Rule, ...] = (
         kinds=Kind.RELEASE,
         after=(REQUIRED,),
         scan=VARIANT_TABLE,
-        zero=_Repeats(),
-        measure=_repeats,
+        zero=_Hashes(),
+        measure=_hashes,
         judge=_judge_repeats,
     ),
     Fold(
@@ -380,7 +373,7 @@ _AFTER: Final = {
     "variant_table.source_alid": ("variant_table.source_cpra",),
 }
 
-_BY_NAME: Final = {rule.name: _own_0_4_0_table(rule) for rule in _RULES}
+_BY_NAME: Final = {rule.name: replace(rule, when=own_0_4_0_table) for rule in _RULES}
 
 
 def splice(rules: tuple[Rule, ...], more: dict[str, tuple[Rule, ...]]) -> tuple[Rule, ...]:

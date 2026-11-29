@@ -111,3 +111,9 @@
   carrying it, fails `manifest.format_stamp`. A 0.4.0 release the builders write today, with
   no rsid index yet, fails `manifest.dbsnp`, `variant_table.rsid_integer_index` and
   `variant_table.rsid_alias_index` until #524's stage B writes it.
+- **`validate` review fixes (round 1).** `manifest.cpra_normal_form` is ogquery's parser's
+  verdict, so a 0.4.0 manifest on GRCh37 fails it; `variant_table.cpra_unique` is exact over
+  the whole table, not per block; `variant_table.rsid_alias_index` fails when the rsid index
+  it checks against is absent; `manifest.dbsnp` runs after `manifest.reference_sequence`.
+  Reference Completion of a 0.4.0 source is refused saying it is not built yet, not with a
+  false stamp complaint. Spec §20.1 gains `--dbsnp` and drops "specified for 0.4.0".

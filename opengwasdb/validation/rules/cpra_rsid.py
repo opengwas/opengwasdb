@@ -19,18 +19,19 @@ from typing import Final
 import numpy as np
 import numpy.typing as npt
 
+from opengwasdb.store.open import RSID_ALIAS_FILES, RSID_INDEX_FILES
 from opengwasdb.validation.rule import Check, Fold, Kind, Rule, Skip, Target
 from opengwasdb.validation.rules.cpra_manifest import CPRA_NORMAL_FORM
 from opengwasdb.validation.rules.cpra_reference import SAMPLE_ROWS, sample
 from opengwasdb.validation.rules.release import REQUIRED
-from opengwasdb.validation.rules.variants import VARIANT_TABLE, TableBlock, is_0_4_0
+from opengwasdb.validation.rules.variants import VARIANT_TABLE, TableBlock, own_0_4_0_table
 from opengwasdb.variants.dbsnp import DbsnpRsids, UnreadableDbsnpRsids
 
 RSID_INTEGER_INDEX: Final = "variant_table.rsid_integer_index"
 RSID_ALIAS_INDEX: Final = "variant_table.rsid_alias_index"
 
-INDEX_FILES: Final = ("variant_rsid_index.npy", "variant_rsid_index_rows.npy")
-ALIAS_FILES: Final = ("variant_rsid_alias_merged.npy", "variant_rsid_alias_current.npy")
+INDEX_FILES: Final = RSID_INDEX_FILES
+ALIAS_FILES: Final = RSID_ALIAS_FILES
 _INDEX_DTYPES: Final = (np.dtype("<u4"), np.dtype("<i4"))
 _ALIAS_DTYPES: Final = (np.dtype("<u4"), np.dtype("<u4"))
 _NAMED: Final = 3
@@ -213,6 +214,11 @@ def _in(values: _Array, held: _Array) -> npt.NDArray[np.bool_]:
 def _alias_membership_faults(target: Target, merged: _Array, current: _Array) -> Iterator[str]:
     index = rsid_index(target)
     if index.numbers is None:
+        yield (
+            f"the {len(merged)} alias(es) cannot be checked against the rsid index, which is "
+            f"absent or unreadable ({INDEX_FILES[0]} and {INDEX_FILES[1]}: see "
+            "variant_table.rsid_integer_index): every alias's current rsid must be in it"
+        )
         return
     unheld = ~_in(current, index.numbers)
     if unheld.any():
@@ -331,15 +337,11 @@ def _alias_pairs_in(target: Target, table: DbsnpRsids, index: _Index) -> Iterato
         )
 
 
-def _own_0_4_0_table(target: Target) -> bool:
-    return is_0_4_0(target) and not target.shares_variant_axis
-
-
 RULES: dict[str, Rule] = {
     RSID_INTEGER_INDEX: Fold(
         name=RSID_INTEGER_INDEX,
         kinds=Kind.RELEASE,
-        when=_own_0_4_0_table,
+        when=own_0_4_0_table,
         after=(REQUIRED,),
         scan=VARIANT_TABLE,
         zero=_Naming(),
@@ -349,7 +351,7 @@ RULES: dict[str, Rule] = {
     RSID_ALIAS_INDEX: Fold(
         name=RSID_ALIAS_INDEX,
         kinds=Kind.RELEASE,
-        when=_own_0_4_0_table,
+        when=own_0_4_0_table,
         after=(REQUIRED,),
         scan=VARIANT_TABLE,
         zero=0,
@@ -359,7 +361,7 @@ RULES: dict[str, Rule] = {
     "variant_table.rsid_dbsnp": Check(
         name="variant_table.rsid_dbsnp",
         kinds=Kind.RELEASE,
-        when=_own_0_4_0_table,
+        when=own_0_4_0_table,
         after=(REQUIRED, CPRA_NORMAL_FORM, "manifest.dbsnp", RSID_INTEGER_INDEX, RSID_ALIAS_INDEX),
         run=rsid_dbsnp,
     ),

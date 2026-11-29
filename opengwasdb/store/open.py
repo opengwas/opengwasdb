@@ -29,12 +29,8 @@ from opengwasdb.store.arrays import STORE_ZARR_FORMAT, open_group
 from opengwasdb.store_reader.alid_index import ALID_INDEX_FILENAMES, alid_index_kind
 from opengwasdb.store_reader.alid_sidecar import AlidSidecar
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
-
-# The version tables and the read check are the Store Reader's (#464); what a writer
-# stamps and refuses builds on them. Re-exported: opengwasdb-stores probes
-# CURRENT_FORMAT_VERSION here.
-from opengwasdb.store_reader.format import CURRENT_FORMAT_VERSION as CURRENT_FORMAT_VERSION
 from opengwasdb.store_reader.format import (
+    ABSENT,
     LAST_0_2_FORMAT_VERSION,
     WRITTEN_FORMAT_VERSIONS,
     UnsupportedFormatVersion,
@@ -52,6 +48,11 @@ from opengwasdb.store_reader.format import (
     split_format_version,
     zarr_format_for_version,
 )
+
+# The version tables and the read check are the Store Reader's (#464); what a writer
+# stamps and refuses builds on them. Re-exported: opengwasdb-stores probes
+# CURRENT_FORMAT_VERSION here.
+from opengwasdb.store_reader.format import CURRENT_FORMAT_VERSION as CURRENT_FORMAT_VERSION
 from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.position_sidecar import POSITION_SIDECAR_FILENAMES
 from opengwasdb.store_reader.release import (
@@ -80,7 +81,9 @@ def records_se_out_of_range(version: str) -> bool:
     return parse_format_version(version) >= SE_OUT_OF_RANGE_COUNTED_SINCE
 
 
-def completed_format_version(source_version: str, *, carries_regions: bool) -> str:
+def completed_format_version(
+    source_version: str, *, carries_regions: bool, carries_cpra_normal_form: bool = False
+) -> str:
     """The `format_version` a Reference Completion of a ``source_version`` release is
     stamped: its source's features, and the count every completion records.
 
@@ -91,11 +94,30 @@ def completed_format_version(source_version: str, *, carries_regions: bool) -> s
     source completes to 0.3.0.
     The source must already be one this build completes (`check_writable_format_version`).
     """
-    check_format_version_stamp(source_version, carries_regions=carries_regions)
+    check_format_version_stamp(
+        source_version,
+        carries_regions=carries_regions,
+        carries_cpra_normal_form=carries_cpra_normal_form,
+    )
+    refuse_completion_of_0_4_0(source_version)
     return format_version_for(
         carries_regions=carries_regions,
         reference_first_indels=indels_reference_first(source_version),
         records_se_out_of_range=True,
+    )
+
+
+def declares_cpra_normal_form(manifest: StoreManifest) -> bool:
+    """Whether the manifest declares `cpra_normal_form`: what the stamp is judged beside."""
+    return manifest.cpra_normal_form_entry is not ABSENT
+
+
+def completed_manifest_version(source_version: str, source: StoreManifest) -> str:
+    """`completed_format_version` for the release `source` describes, stamped `source_version`."""
+    return completed_format_version(
+        source_version,
+        carries_regions=source.regions is not None,
+        carries_cpra_normal_form=declares_cpra_normal_form(source),
     )
 
 
@@ -232,6 +254,19 @@ class DestinationExistsError(FileExistsError):
     """
 
 
+def refuse_completion_of_0_4_0(version: str, *, source: str = "source release") -> None:
+    """Refuse a 0.4.0 source: this build reads it but does not complete it yet. Completion
+    keeps its source's features and writes 0.3.0's, so a 0.4.0 source would come back
+    stamped 0.3.0 over CPRA keys, which is the failure this project exists to avoid
+    (epic #525: Reference Completion of a 0.4.0 release is a later slice)."""
+    if carries_cpra(version):
+        raise UnsupportedFormatVersion(
+            f"{source} is format_version={version!r}, which this build reads but does not "
+            "complete a 0.4.0 release of yet (epic #525's completion slice): complete the "
+            "0.3.0 release it was built beside, or wait for that slice"
+        )
+
+
 def check_writable_format_version(version: str, *, source: str = "release") -> str:
     """Return `version` if this build can write it; raise otherwise (ADR 0038 §4).
 
@@ -252,6 +287,7 @@ def check_writable_format_version(version: str, *, source: str = "release") -> s
     the sorted spelling), before it is completed.
     """
     check_format_version(version, source=source)
+    refuse_completion_of_0_4_0(version, source=source)
     if not indels_reference_first(version):
         # A completion would add panel ALIDs spelt by ADR 0079 to a Store whose
         # own deletions are spelt like insertions: one deletion, two ALIDs.
@@ -417,16 +453,15 @@ def _source_alid_sidecar_at(format_version: str) -> frozenset[str]:
 #: (spec §4.0, #524).
 _RSID_STRING_FILENAMES = frozenset({"variant_rsid_bytes.npy", "variant_rsid_rows.npy"})
 
-#: From 0.4.0, dbSNP's integer rsid index and the alias index (spec §4.0): a release's
-#: own, so a Hybrid's root holds them and its Dense Component does not.
-RSID_INTEGER_FILENAMES: frozenset[str] = frozenset(
-    {
-        "variant_rsid_index.npy",
-        "variant_rsid_index_rows.npy",
-        "variant_rsid_alias_merged.npy",
-        "variant_rsid_alias_current.npy",
-    }
+#: From 0.4.0, dbSNP's integer rsid index and the alias index (spec §4.0): a release's own,
+#: so a Hybrid's root holds them and its Dense Component does not. The one place the names
+#: are written; the validator's rules (`validation/rules/cpra_rsid.py`) read them from here.
+RSID_INDEX_FILES: tuple[str, str] = ("variant_rsid_index.npy", "variant_rsid_index_rows.npy")
+RSID_ALIAS_FILES: tuple[str, str] = (
+    "variant_rsid_alias_merged.npy",
+    "variant_rsid_alias_current.npy",
 )
+RSID_INTEGER_FILENAMES: frozenset[str] = frozenset({*RSID_INDEX_FILES, *RSID_ALIAS_FILES})
 
 
 def _rsid_files_before(format_version: str) -> frozenset[str]:

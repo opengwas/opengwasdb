@@ -50,12 +50,19 @@ CPRA_RULES = (
 UNGIVEN = {"variant_table.rsid_dbsnp"}
 #: The table's columns as tabix indexes them: chromosome, then position, `#` a header.
 TABIX_COLUMNS: dict[str, Any] = {
-    "seq_col": 0, "start_col": 1, "end_col": 1, "meta_char": "#", "zerobased": False,
+    "seq_col": 0,
+    "start_col": 1,
+    "end_col": 1,
+    "meta_char": "#",
+    "zerobased": False,
 }
 #: What fails beside a manifest rule when the Store Reader refuses the declaration it judges:
 #: every rule that opens the Variant Axis, which it then cannot.
 AXIS_READERS = {
-    "grid.eaf_side_lengths", "grid.planes", "subsets.indexed", "variant_table.rows",
+    "grid.eaf_side_lengths",
+    "grid.planes",
+    "subsets.indexed",
+    "variant_table.rows",
     "manifest.dbsnp",
 }
 N_VARIANTS = 6
@@ -209,6 +216,10 @@ def _digest_upper(manifest: dict[str, Any]) -> None:
     ].upper()
 
 
+def _assembly_grch37(manifest: dict[str, Any]) -> None:
+    manifest["reference_assembly"] = "GRCh37"
+
+
 def _alleles_changed(manifest: dict[str, Any]) -> None:
     manifest["cpra_normal_form"]["alleles"] = "a1_a2"
 
@@ -280,7 +291,12 @@ def _dbsnp_checksum(manifest: dict[str, Any]) -> None:
 
 MANIFEST_FAULTS = [
     ("manifest.cpra_normal_form", _digest_upper, "64 lower-case hex"),
-    ("manifest.cpra_normal_form", _alleles_changed, "cpra_normal_form.alleles must be 'ref_alt'"),
+    ("manifest.cpra_normal_form", _assembly_grch37, "reference_assembly 'GRCh37'"),
+    (
+        "manifest.cpra_normal_form",
+        _alleles_changed,
+        "cpra_normal_form.alleles of this release must be 'ref_alt'",
+    ),
     ("manifest.reference_sequence", _sha_short, "provenance.reference_sequence.sha256 must be 64"),
     (
         "manifest.reference_sequence",
@@ -293,7 +309,7 @@ MANIFEST_FAULTS = [
     (
         "manifest.cpra_admission",
         _reason_negative,
-        "dropped.off_axis must be a JSON integer of at least 0",
+        "provenance.admission.dropped must be an object of reasons to JSON integers of at least 0",
     ),
     ("manifest.cpra_admission", _rules_old, "a rule set before admission/17"),
     ("manifest.cpra_admission", _rules_unknown, "a rule set this validator does not know"),
@@ -400,9 +416,15 @@ def _unaligned_indel(store: Path) -> None:
     rewrite_axis(store, cpras, current_sources(store))
 
 
+#: What a fault planted in the table alone also fails: the sidecars then disagree with it.
+_TABLE_ONLY = {
+    "variant_table.cpra_sidecar",
+    "variant_table.position_sidecar",
+    "variant_table.sequence",
+}
 TABLE_FAULTS = [
     ("variant_table.cpra_sidecar", _ref_column_not_the_cpras, "is not their CPRA's own field"),
-    ("variant_table.cpra_shape", _table_cpra_unshaped, "trim_alleles leaves 1:100013:C:T"),
+    ("variant_table.cpra_shape", _table_cpra_unshaped, "would name '1:100013:C:T'"),
     (
         "variant_table.cpra_unique",
         _table_repeats_a_cpra,
@@ -430,6 +452,10 @@ def test_a_table_rule_fails_its_planted_fault(
     assert after != before, "the fault is planted"
     result = judge(release, genome)
     assert verdict(result, rule) == "fail"
+    # Nothing fails beside the rule but what a fault planted in the table alone leaves
+    # disagreeing with the sidecars beside it.
+    also = _TABLE_ONLY - {rule} if plant is _table_repeats_a_cpra else set()
+    assert result.failed() - {rule} == also, result.failed()
     assert any(words in message for message in messages(result, rule)), messages(result, rule)
 
 
@@ -747,3 +773,213 @@ def test_a_release_of_0_4_0_carrying_an_alid_file_fails_the_closed_envelope(rele
     (release / "variant_alid_keys.npy").write_bytes(b"")
     result = judge(release)
     assert verdict(result, "envelope.closed") == "fail"
+
+
+# ---- review fixes, round 1 -----------------------------------------------------------------
+
+
+def test_a_reference_sequence_fault_does_not_fail_manifest_dbsnp_with_its_message(
+    release: Path, genome: Path
+) -> None:
+    _manifest_fault(_reference_digest_other)(release)
+    result = judge(release, genome)
+    assert verdict(result, "manifest.reference_sequence") == "fail"
+    assert verdict(result, "manifest.dbsnp") == "skip"
+
+
+def _repeat_across_blocks(store: Path) -> None:
+    """70,000 distinct CPRAs, three of them at one position (rows 65,534 to 65,536), then
+    row 65,536 given row 65,534's CPRA: a repeat that neither sits beside its twin nor shares
+    a block of 65,536 rows with it, and that keeps the table in position order."""
+    site = 100 + 65_534
+    cpras = [f"1:{100 + i}:A:C" for i in range(65_534)]
+    cpras += [f"1:{site}:A:{alt}" for alt in "CGT"]
+    cpras += [f"1:{site + 1 + i}:A:C" for i in range(70_000 - len(cpras))]
+    rewrite_axis(store, cpras, [None] * len(cpras))
+    rows = rows_of(store)
+    assert len({row[5] for row in rows[1:]}) == 70_000, "distinct before the plant"
+    rows[65_537] = [*rows[65_535][:2], rows[65_537][2], *rows[65_535][3:]]
+    rewrite_table(store, rows)
+
+
+def test_a_repeated_cpra_across_blocks_fails_cpra_unique_naming_both_rows(
+    release: Path,
+) -> None:
+    _repeat_across_blocks(release)
+    result = validate_store(release, rules=["variant_table.cpra_unique"])
+    [message] = messages(result, "variant_table.cpra_unique")
+    assert "'1:65634:A:C' is held by rows 65534 and 65536" in message
+
+
+def test_an_alias_whose_index_is_absent_fails_the_alias_rule(release: Path, genome: Path) -> None:
+    for name in ("variant_rsid_index.npy", "variant_rsid_index_rows.npy"):
+        (release / name).unlink()
+    _write_rsid_files_alias_only(release)
+    result = judge(release, genome)
+    assert verdict(result, "variant_table.rsid_alias_index") == "fail"
+    assert any(
+        "absent or unreadable" in m for m in messages(result, "variant_table.rsid_alias_index")
+    )
+
+
+def _write_rsid_files_alias_only(store: Path) -> None:
+    np.save(store / "variant_rsid_alias_merged.npy", np.array([2], dtype="<u4"))
+    np.save(store / "variant_rsid_alias_current.npy", np.array([7], dtype="<u4"))
+
+
+_OGQUERY_MESSAGES = pytest.mark.xfail(
+    not hasattr(__import__("ogquery.format", fromlist=["x"]), "require_admission"),
+    reason="needs ogquery's 0.4.0 sidecar messages (orch/525/517-validate-open), not yet merged",
+    strict=True,
+)
+
+
+@_OGQUERY_MESSAGES
+def test_a_0_4_0_sidecar_message_says_cpra(release: Path, genome: Path) -> None:
+    keys = np.load(release / "variant_cpra_keys.npy")
+    np.save(release / "variant_cpra_keys.npy", keys[::-1].copy())
+    state = np.load(release / "variant_source_cpra_state.npy")
+    state[0] = 7
+    np.save(release / "variant_source_cpra_state.npy", state)
+    result = judge(release, genome)
+    shown = messages(result, "variant_table.cpra_sidecar") + messages(
+        result, "variant_table.source_cpra_sidecar"
+    )
+    assert shown and not any("alid" in m.lower() for m in shown), shown
+
+
+VCF_SHA = "c" * 64
+MERGED_SHA = "e" * 64
+
+
+def _derived_table(
+    out: Path, digest: str, snvs: dict[str, int], merges: list[tuple[int, int]]
+) -> Path:
+    """A derived dbSNP table (`DbsnpRsids` reads it) holding SNVs `snvs` (CPRA -> rs number)
+    and `merges` (merged, current), written to the layout `variants/dbsnp.py` documents and
+    refused by its reader if it is wrong."""
+    from ogquery.identity import chromosome_rank
+
+    from opengwasdb.variants import dbsnp
+
+    out.mkdir()
+    keys = sorted(
+        (
+            int(
+                dbsnp.snv_keys(
+                    [chromosome_rank(c.split(":")[0])],
+                    [int(c.split(":")[1])],
+                    [dbsnp.BASE_CODE[c.split(":")[2]]],
+                    [dbsnp.BASE_CODE[c.split(":")[3]]],
+                )[0]
+            ),
+            rs,
+        )
+        for c, rs in snvs.items()
+    )
+    arrays = {
+        dbsnp.SNV_KEY: np.array([k for k, _ in keys], dtype="<u8"),
+        dbsnp.SNV_RSID: np.array([r for _, r in keys], dtype=dbsnp.RSID_DTYPE),
+        dbsnp.OTHER_SITE: np.zeros(0, dtype="<u8"),
+        dbsnp.OTHER_ALLELES_UTF8: np.zeros(0, dtype="u1"),
+        dbsnp.OTHER_ALLELES_OFFSETS: np.zeros(1, dtype="<u8"),
+        dbsnp.OTHER_RSID: np.zeros(0, dtype=dbsnp.RSID_DTYPE),
+        dbsnp.MERGED_RSID: np.array([m for m, _ in sorted(merges)], dtype=dbsnp.RSID_DTYPE),
+        dbsnp.MERGED_CURRENT_RSID: np.array([c for _, c in sorted(merges)], dtype=dbsnp.RSID_DTYPE),
+    }
+    for name, array in arrays.items():
+        np.save(out / name, array)
+    for name in (dbsnp.DISPUTES, dbsnp.NOT_FORMED, dbsnp.RESPELT):
+        with gzip.open(out / name, "wt") as handle:
+            handle.write("")
+    (out / dbsnp.PROVENANCE).write_text(
+        json.dumps(
+            {
+                "format": dbsnp.FORMAT_NAME,
+                "format_version": dbsnp.FORMAT_VERSION,
+                "dbsnp": {"vcf": {"sha256": VCF_SHA}, "merged": {"sha256": MERGED_SHA}},
+                "byte_genome": {"sequence_digest": digest},
+            }
+        )
+    )
+    dbsnp.DbsnpRsids(out)  # the reader's own checks: the fixture is a table it accepts
+    return out
+
+
+def _release_naming(store: Path, named: dict[int, int], aliases: list[tuple[int, int]]) -> None:
+    """The release names rows `named` (row -> rs number) in table and index, holds `aliases`,
+    and declares the dbSNP release the table above derives from."""
+    rows = sorted(named.items(), key=lambda item: (item[1], item[0]))
+    _write_rsid_files(
+        store,
+        [rs for _, rs in rows],
+        [row for row, _ in rows],
+        [m for m, _ in sorted(aliases)],
+        [c for _, c in sorted(aliases)],
+    )
+    table = rows_of(store)
+    for row, rs in named.items():
+        table[row + 1][6] = f"rs{rs}"
+    rewrite_table(store, table)
+    manifest = _read_manifest(store)
+    digest = manifest["cpra_normal_form"]["sequence"]["digest"]
+    entry = _dbsnp(digest, named=len(named), aliases=len(aliases))
+    entry["vcf"] = {**entry["vcf"], "sha256": VCF_SHA}
+    entry["merged"] = {**entry["merged"], "sha256": MERGED_SHA}
+    manifest["provenance"]["dbsnp"] = entry
+    _write_manifest(store, manifest)
+
+
+def _digest(store: Path) -> str:
+    digest: str = _read_manifest(store)["cpra_normal_form"]["sequence"]["digest"]
+    return digest
+
+
+def test_rsid_dbsnp_passes_when_every_sampled_rsid_is_the_tables(
+    release: Path, genome: Path, tmp_path: Path
+) -> None:
+    _release_naming(release, {0: 5, 3: 9}, [(2, 5)])
+    table = _derived_table(
+        tmp_path / "t",
+        _digest(release),
+        {"1:100003:T:C": 5, "1:100013:C:T": 9},
+        [(2, 5), (3, 99)],  # (3 -> 99): its current rsid is not in this release: left out
+    )
+    result = judge(release, genome, dbsnp=table)
+    assert result.errors == []
+    assert verdict(result, "variant_table.rsid_dbsnp") == "pass"
+
+
+def test_rsid_dbsnp_fails_a_row_named_otherwise_than_the_table_names_it(
+    release: Path, genome: Path, tmp_path: Path
+) -> None:
+    _release_naming(release, {0: 5, 3: 9}, [])
+    table = _derived_table(
+        tmp_path / "t", _digest(release), {"1:100003:T:C": 6, "1:100013:C:T": 9}, []
+    )
+    result = judge(release, genome, dbsnp=table)
+    assert verdict(result, "variant_table.rsid_dbsnp") == "fail"
+    [message] = messages(result, "variant_table.rsid_dbsnp")
+    assert "row 0: 1:100003:T:C has rs5 in the index, but dbSNP's is rs6" in message
+
+
+def test_rsid_dbsnp_fails_a_missing_alias_and_another_dbsnp_release(
+    release: Path, genome: Path, tmp_path: Path
+) -> None:
+    _release_naming(release, {0: 5}, [])
+    table = _derived_table(tmp_path / "t", _digest(release), {"1:100003:T:C": 5}, [(2, 5)])
+    result = judge(release, genome, dbsnp=table)
+    assert any(
+        "alias index holds 0 pair(s)" in m for m in messages(result, "variant_table.rsid_dbsnp")
+    )
+    other = _derived_table(tmp_path / "u", "f" * 64, {"1:100003:T:C": 5}, [])
+    result = judge(release, genome, dbsnp=other)
+    assert any("sequence digest" in m for m in messages(result, "variant_table.rsid_dbsnp"))
+
+
+@pytest.mark.xfail(
+    reason="no 0.4.0 Hybrid fixture until #517's builders part 2 writes Hybrid 0.4.0",
+    strict=True,
+)
+def test_a_hybrids_declarations_are_equal_in_both_manifests() -> None:
+    raise AssertionError("plant unequal declarations on a copied 0.4.0 Hybrid, once one exists")

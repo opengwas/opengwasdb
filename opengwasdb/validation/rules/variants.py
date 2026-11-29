@@ -68,6 +68,12 @@ class TableBlock:
     previous: AnyVariantRecord | None
 
 
+def own_0_4_0_table(target: Target) -> bool:
+    """A 0.4.0 release that carries its own Variant Table: never a Hybrid's Dense Component,
+    whose rows the shared table names (#472). The one `when` of every rule that reads it."""
+    return is_0_4_0(target) and not target.shares_variant_axis
+
+
 def alid_records(block: TableBlock) -> list[VariantRecord]:
     """The block's rows as 0.3 `VariantRecord`s, for the folds that read an ALID or a
     `source_alid`: a 0.4.0 row is refused (`alid_record`), as those folds are not judged
