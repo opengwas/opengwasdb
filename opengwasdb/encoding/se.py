@@ -1657,16 +1657,58 @@ def optimise_dense_se_joint(
     gate = _se_eligibility(sums)
     if not gate.eligible:
         return _refuse_residual(group, encoding, gate, timer)
-    coefficients = _fit_shared_coefficients(sums)
+    return _select_and_rewrite(
+        group,
+        encoding,
+        _JointPlane(source, eaf_plane, overflow),
+        _fit_shared_coefficients(sums),
+        timer,
+        n_workers,
+        overflow_compressor=overflow_compressor,
+        overflow_chunk=overflow_chunk,
+    )
+
+
+@dataclass(frozen=True)
+class _JointPlane:
+    """The Dense SE plane, its decoded EAF view and the Overflow's cells, opened once."""
+
+    source: Any
+    eaf_plane: DenseEafPlane
+    overflow: OverflowCellBatches | None
+
+
+def _select_and_rewrite(
+    group: Any,
+    encoding: StoreEncoding,
+    plane: _JointPlane,
+    coefficients: np.ndarray,
+    timer: PhaseTimer,
+    n_workers: int,
+    *,
+    overflow_compressor: Any,
+    overflow_chunk: int,
+) -> tuple[StoreEncoding, np.ndarray | None]:
+    """Measure every candidate range for a fitted plane, pick one, and rewrite the plane
+    under it, or fall back to `float16` where no candidate earns its bytes."""
     selected = _measure_candidates(
-        encoding, source, eaf_plane, coefficients, overflow, timer, n_workers,
-        overflow_compressor=overflow_compressor, overflow_chunk=overflow_chunk,
+        encoding,
+        plane.source,
+        plane.eaf_plane,
+        coefficients,
+        plane.overflow,
+        timer,
+        n_workers,
+        overflow_compressor=overflow_compressor,
+        overflow_chunk=overflow_chunk,
     )
     log.info("SE fit: %s", _format_solution(coefficients, selected))
     log.info("SE phase timings:\n%s", timer.format_report())
     if not selected.se.is_residual:
         return _fall_back_to_float16(group, selected, timer)
-    _rewrite_selected(group, source, eaf_plane, coefficients, selected, timer, n_workers)
+    _rewrite_selected(
+        group, plane.source, plane.eaf_plane, coefficients, selected, timer, n_workers
+    )
     log.info("SE phase timings:\n%s", timer.format_report())
     return selected, coefficients
 

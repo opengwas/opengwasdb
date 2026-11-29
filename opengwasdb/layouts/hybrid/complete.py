@@ -842,13 +842,27 @@ def _fold_panel_crossovers(
     assoc_ai = np.repeat(np.arange(n_analyses), np.diff(offsets))
     crossover_idx = np.flatnonzero(is_crossover)
 
-    row_idx = np.fromiter((dense_alid_to_row[overflow_alids[k]] for k in crossover_idx),
-                          dtype=np.int64, count=len(crossover_idx))
+    row_idx = np.fromiter(
+        (dense_alid_to_row[overflow_alids[k]] for k in crossover_idx),
+        dtype=np.int64,
+        count=len(crossover_idx),
+    )
     col_idx = assoc_ai[crossover_idx].astype(np.int64)
-    z_vals = src_z[crossover_idx].astype(np.float32)
-    se_vals = src_se[crossover_idx].astype(np.float32)
-    eaf_vals = src_eaf[crossover_idx].astype(np.float32)
+    values = tuple(src[crossover_idx].astype(np.float32) for src in (src_z, src_se, src_eaf))
+    encoded_se = _write_crossover_cells(dense_dir, dense_encoding, row_idx, col_idx, values)
+    return _fold_se_counts(encoded_se, col_idx, n_analyses, dense_encoding)
 
+
+def _write_crossover_cells(
+    dense_dir: Path,
+    dense_encoding: StoreEncoding,
+    row_idx: np.ndarray,
+    col_idx: np.ndarray,
+    values: tuple[np.ndarray, ...],
+) -> np.ndarray:
+    """Encode the crossover observations (`values`: z, SE and EAF) at their Dense cells,
+    write them and an Increment's exact SEs with them, and return the SE codes."""
+    z_vals, se_vals, eaf_vals = values
     root = open_group_for_write(dense_dir / "data.zarr", "a")
     # One encode under the Dense Component's own plan, and every side table
     # rewritten with its plane. The crossed-over cell's EAF moves with its z/se
@@ -871,7 +885,8 @@ def _fold_panel_crossovers(
     _refuse_unjudged_crossovers(encoded.storable.se_out_of_range)
     write_dense_cells(root, dense_encoding, row_idx, col_idx, encoded)
     _fold_exact_se(root, row_idx, col_idx, se_vals)
-    return _fold_se_counts(encoded.se, col_idx, n_analyses, dense_encoding)
+    se_codes: np.ndarray = encoded.se
+    return se_codes
 
 
 def _fold_exact_se(root: Any, rows: np.ndarray, cols: np.ndarray, se: np.ndarray) -> None:
