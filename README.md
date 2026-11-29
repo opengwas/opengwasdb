@@ -38,7 +38,7 @@ version**, noted by its `changelog.d/` fragments.
 
 `pip install opengwasdb` installs the library and CLI on Linux; see
 [docs/install.md](./docs/install.md). [docs/getting-started.md](./docs/getting-started.md)
-builds, validates and queries a tiny Store Release, and aligns your variant table (`opengwasdb to-cpra`).
+builds, validates and queries a tiny Store Release, and spells your variants as a Store would (`opengwasdb to-cpra`).
 
 ## Development
 

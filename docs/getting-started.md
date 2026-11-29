@@ -155,7 +155,15 @@ missing column is refused, naming the ones the table has). Without `--ref-column
 cannot be aligned (`indel_unresolved`). `--assembly GRCh37` lifts the table first (with
 `--chain-file`, or pyliftover's builtin chain) and gives a row the lift drops `lift_failed`.
 A row that cannot be aligned has a `status` other than `ok` and empty cells: nothing is guessed
-and nothing is complemented. The per-status counts go to stderr, and to `--json`.
+and nothing is complemented. The per-status counts go to stderr, and to `--json`. The table is
+read, aligned and written `--chunk-rows` rows at a time (default 1,000,000), so memory follows the
+chunk and the output is the same at any size; a table that fails part way leaves no output file.
+
+The tool spells each row as a Store would spell that site. Whether a build keeps the row also
+depends on the other rows the build sees: two source sites a lift puts on one GRCh38 site are
+judged together (spec §4.0), which a table alone cannot show. In the table, an empty cell, `.`
+or `NA` in the REF column declares nothing; the library takes `None` or an empty string only,
+and a REF of `.` or `NA` there is `invalid_allele`.
 
 The statuses: `ok`; `ref_mismatch` (the declared REF is not the genome's);
 `allele_not_reference` (neither allele is the genome's); `indel_unresolved` (an indel with no

@@ -6,6 +6,12 @@
 owns every CPRA's spelling, so this tool and a Store print one string). Nothing here
 forms a CPRA.
 
+The guarantee is per site: each row is spelt as a Store would spell that site. Whether a
+build keeps the row also depends on the other rows it sees (two source sites a lift puts on
+one GRCh38 site are judged together, spec §4.0), which a table cannot show, so there is no
+status for it. ``ref`` takes None or an empty string for "none declared"; the CLI's table
+cells also read `.` and `NA` so, but here they are a REF that is neither allele.
+
 For ``assembly="GRCh37"`` the rows are lifted to GRCh38 first, by the engine's own lift
 (the chain's blocks, `project_indel_span`'s placement through `lift_batch`): an indel is
 placed by its REF span, a substitution by its whole span, an SNV by its base, and a
@@ -19,6 +25,7 @@ allele stays the user's ``a1`` throughout: ``effect_is_alt`` says whether it is 
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -52,10 +59,31 @@ class UnsupportedAssembly(ValueError):
     """An assembly this tool does not align from."""
 
 
+class StatusTally:
+    """The rows each status holds, counted in one pass over any number of alignments (a
+    table aligned in chunks), every one of `STATUSES` named (0 where none)."""
+
+    def __init__(self) -> None:
+        self._held = dict.fromkeys(STATUSES, 0)
+
+    def add(self, alignment: Alignment) -> None:
+        """Count ``alignment``'s rows; a status outside `STATUSES` is a `KeyError`."""
+        for status, n in Counter(alignment.status.tolist()).items():
+            self._held[str(status)] += n
+
+    def counts(self) -> dict[str, int]:
+        return dict(self._held)
+
+    @property
+    def rows(self) -> int:
+        return sum(self._held.values())
+
+
 def status_counts(alignment: Alignment) -> dict[str, int]:
     """How many rows hold each status, every one of `STATUSES` named (0 where none)."""
-    held = alignment.status.tolist()
-    return {status: held.count(status) for status in STATUSES}
+    tally = StatusTally()
+    tally.add(alignment)
+    return tally.counts()
 
 
 def to_cpra(
@@ -93,7 +121,7 @@ def _from_grch37(
     chain_file: str | Path | None,
 ) -> Alignment:
     """A GRCh37 table, lifted row by row and then aligned on GRCh38."""
-    from opengwasdb.build.liftover import lift_batch
+    from opengwasdb.build.liftover import lift_batch, off_primary_keys
 
     positions = np.asarray(pos)
     if positions.dtype.kind not in "iu":
@@ -107,10 +135,11 @@ def _from_grch37(
     )
     # A site the chain put on an alt, random or unplaced contig is a drop (#376): ogquery
     # would call it `contig_not_primary`, which says the table's contig is wrong, not the lift.
+    off = set(off_primary_keys(batch.rows))
     rows = [
         (i, batch.rows[site.source])
         for i, site in sites.items()
-        if site.source in batch.rows and is_primary_contig(batch.rows[site.source].chromosome)
+        if site.source in batch.rows and site.source not in off
     ]
     lifted_chrom = [row.chromosome for _, row in rows]
     lifted = _lifted_table(rows, sites)
@@ -163,6 +192,8 @@ def _prelift(
         first, second = normalise_allele(a1), normalise_allele(a2)
         declared = declared_reference(first, second, ref)
     except VariantNormalisationError:
+        return AlignStatus.INVALID_ALLELE
+    if first == second:  # the same allele twice: no variant, wherever the chain puts it
         return AlignStatus.INVALID_ALLELE
     if len(first) == len(second):
         return _Site((chrom, pos, first, second), declared)

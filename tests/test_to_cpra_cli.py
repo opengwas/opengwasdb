@@ -49,6 +49,16 @@ def _run(*args: str) -> Result:
     return CliRunner().invoke(app, ["to-cpra", *args])
 
 
+def _stderr_counts(stderr: str) -> dict[str, int]:
+    """The summary's ``status  count`` lines, parsed whole: `10` is never `0`."""
+    counts: dict[str, int] = {}
+    for line in stderr.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            counts[parts[0]] = int(parts[1])
+    return counts
+
+
 def test_one_row_of_each_status(tmp_path: Path, genome_path: Path) -> None:
     table = _table(tmp_path / "in.tsv")
     result = _run(str(table), "--byte-genome", str(genome_path), "--ref-column", "REF",
@@ -69,8 +79,7 @@ def test_one_row_of_each_status(tmp_path: Path, genome_path: Path) -> None:
     summary = json.loads((tmp_path / "s.json").read_text())
     assert summary["status"] == expected
     assert summary["rows"] == 8 and summary["assembly"] == "GRCh38"
-    for status, n in expected.items():
-        assert any(status in line and str(n) in line for line in result.stderr.splitlines())
+    assert _stderr_counts(result.stderr) == expected
 
 
 def test_the_columns_are_named_by_options(tmp_path: Path, genome_path: Path) -> None:
@@ -93,23 +102,32 @@ def test_the_columns_are_named_by_options(tmp_path: Path, genome_path: Path) -> 
     assert again.exit_code != 0 and "never overwritten" in again.output
 
 
+#: The table below has the columns CHROM, pos, a1, a2; each case names one the table lacks.
+_NAMED = "its columns are CHROM, pos, a1, a2. Name them with --chr-column"
+
+
 @pytest.mark.parametrize(
-    ("options", "named"),
+    ("options", "diagnostic"),
     [
-        ([], "'chr'"),  # the default names are not the table's
-        (["--chr-column", "chr", "--pos-column", "position"], "'position'"),
-        (["--ref-column", "REF"], "'REF'"),
+        # the default names are not the table's
+        ([], f"no column 'chr' (the chr column); {_NAMED}"),
+        (["--chr-column", "CHROM", "--pos-column", "position"],
+         f"no column 'position' (the pos column); {_NAMED}"),
+        (["--chr-column", "CHROM", "--ref-column", "REF"],
+         f"no column 'REF' (the ref column); {_NAMED}"),
+        (["--pos-column", "position", "--ref-column", "REF"],
+         f"no column 'chr' (the chr column), 'position' (the pos column), 'REF' (the ref "
+         f"column); {_NAMED}"),
     ],
 )
 def test_a_missing_column_refuses(
-    tmp_path: Path, genome_path: Path, options: list[str], named: str
+    tmp_path: Path, genome_path: Path, options: list[str], diagnostic: str
 ) -> None:
     table = _table(tmp_path / "in.tsv", ["CHROM", "pos", "a1", "a2"], [("1", "1", "A", "G")])
-    if options and options[0] == "--chr-column":
-        options = ["--chr-column", "CHROM", *options[2:]]
     result = _run(str(table), "--byte-genome", str(genome_path), *options)
     assert result.exit_code == 1
-    assert "error:" in result.stderr and (named in result.stderr or "'chr'" in result.stderr)
+    assert result.stderr.startswith("error: ")
+    assert diagnostic in result.stderr
     assert result.stdout == ""
 
 
@@ -175,3 +193,47 @@ def test_the_ref_column_may_be_the_a2_column(tmp_path: Path, genome_path: Path) 
     clash = _run(str(table), "--byte-genome", str(genome_path), "--pos-column", "chr",
                  "--a1-column", "alt", "--a2-column", "ref")
     assert clash.exit_code == 1 and "two roles" in clash.stderr
+
+
+@pytest.mark.parametrize("token", ["", ".", "NA", "na", " . "])
+def test_the_clis_missing_ref_tokens_declare_nothing(
+    tmp_path: Path, genome_path: Path, token: str
+) -> None:
+    # A source table's empty, `.` and `NA` cells mean no REF: an indel then has no answer
+    # and an SNV takes its REF from the genome. The library refuses `.` and `NA` (it takes
+    # None or an empty string: tests/test_naming.py), so the CLI's reading is its own.
+    table = _table(tmp_path / "in.tsv", ["chr", "pos", "a1", "a2", "REF"],
+                   [("1", "1", "A", "G", token), ("1", "7", "AA", "A", token)])
+    result = _run(str(table), "--byte-genome", str(genome_path), "--ref-column", "REF")
+    assert result.exit_code == 0, result.output
+    rows = [line.split("\t") for line in result.stdout.splitlines()[1:]]
+    assert [r[-1] for r in rows] == ["ok", "indel_unresolved"]
+
+
+def test_the_chunk_size_changes_nothing(tmp_path: Path, genome_path: Path) -> None:
+    rows = [r[:5] for r in ROWS] * 5  # 40 rows, every status, in an order a chunk edge splits
+    table = _table(tmp_path / "in.tsv", HEADER[:5], rows)
+    outputs = {}
+    summaries = {}
+    for size in (1, 3, 7, 40, 1000):
+        out = tmp_path / f"out{size}.tsv"
+        result = _run(str(table), "--byte-genome", str(genome_path), "--ref-column", "REF",
+                      "--chunk-rows", str(size), "--output", str(out))
+        assert result.exit_code == 0, result.output
+        outputs[size] = out.read_bytes()
+        summaries[size] = _stderr_counts(result.stderr)
+    assert len(set(outputs.values())) == 1
+    assert len(outputs[1].splitlines()) == 41
+    assert all(summary == summaries[1000] for summary in summaries.values())
+    assert summaries[1000]["ok"] == 10 and summaries[1000]["lift_failed"] == 0
+    assert sum(summaries[1000].values()) == 40
+
+
+def test_a_bad_row_after_a_chunk_leaves_no_output(tmp_path: Path, genome_path: Path) -> None:
+    table = _table(tmp_path / "in.tsv", ["chr", "pos", "a1", "a2"],
+                   [("1", "1", "A", "G"), ("1", "1", "A", "G"), ("1", "x", "A", "G")])
+    out = tmp_path / "out.tsv"
+    result = _run(str(table), "--byte-genome", str(genome_path), "--chunk-rows", "2",
+                  "--output", str(out))
+    assert result.exit_code == 1 and "in.tsv:4" in result.stderr
+    assert not out.exists()

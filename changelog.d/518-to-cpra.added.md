@@ -8,4 +8,7 @@
   complemented. `--assembly GRCh37` lifts first with the engine's own lift (`--chain-file`, or
   pyliftover's builtin) and gives a row it drops `lift_failed`. The per-status counts go to
   stderr and to `--json PATH`; a missing column, a non-integer position or a ragged row refuses.
-  The library form is `opengwasdb.variants.naming.to_cpra`.
+  The table is read, aligned and written in chunks (`--chunk-rows`, default 1,000,000), so
+  memory follows the chunk. Each row is spelt as a Store would spell that site; whether a build
+  keeps it also depends on the other rows the build sees (lift collisions, spec §4.0).
+  `opengwasdb.variants.to_cpra` is the library form.

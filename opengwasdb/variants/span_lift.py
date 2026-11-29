@@ -37,7 +37,12 @@ from ogquery.cpra import (
     ShortReferenceRead,
     to_cpra,
 )
-from ogquery.identity import VALID_BASES, is_primary_contig, normalise_chromosome
+from ogquery.identity import (
+    VALID_BASES,
+    VariantNormalisationError,
+    is_primary_contig,
+    normalise_chromosome,
+)
 
 #: One lifted base: ``(target contig, position, strand)``.
 MappedBase = tuple[str, int, str]
@@ -260,13 +265,24 @@ def _anchor_base(seq: ReferenceSequence, chrom: str, start1: int) -> str | None:
     return base if base in VALID_BASES else None
 
 
+def chain_contig(chrom: str) -> str:
+    """``chrom`` as the UCSC chain names its contig: ``chrX``, ``chrM``. Every spelling of
+    a primary contig (``23``, ``x``, ``chrMT``, ``26``) is the one the canonical label
+    names (`normalise_chromosome`); a label that names no primary contig (an alt or
+    unplaced contig of the source's own assembly) is looked up as written."""
+    try:
+        label = normalise_chromosome(chrom)
+    except VariantNormalisationError:
+        return f"chr{chrom[3:] if chrom.lower().startswith('chr') else chrom}"
+    return "chrM" if label == "MT" else f"chr{label}"
+
+
 def pyliftover_blocks(engine: Any) -> BlockLookup:
     """A `BlockLookup` over a ``pyliftover.LiftOver``'s chain index: the highest-scoring
     block holding the position, as `convert_coordinate` takes it."""
 
     def lookup(chrom: str, position0: int) -> ChainBlock | None:
-        bare = chrom[3:] if chrom.lower().startswith("chr") else chrom
-        found = engine.chain_file.query(f"chr{bare}", position0) or []
+        found = engine.chain_file.query(chain_contig(chrom), position0) or []
         best = max(found, key=lambda hit: hit[2][1].score, default=None)
         if best is None:
             return None

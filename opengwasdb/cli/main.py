@@ -14,6 +14,7 @@ import typer
 
 from opengwasdb.build.eaf_orientation import DEFAULT_SAMPLE_SITES
 from opengwasdb.build.phenotype_sd import DEFAULT_EVIDENCE_SAMPLE, AfSource
+from opengwasdb.cli.to_cpra import to_cpra_command
 from opengwasdb.layouts.dense.constants import (
     DEFAULT_CHUNK_SHAPE,
     DEFAULT_RHO_MIN_NULLS,
@@ -27,7 +28,6 @@ from opengwasdb.layouts.dense.indexed_subsets import (
 )
 from opengwasdb.layouts.ragged import RaggedBuildResult
 from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
-from opengwasdb.cli.to_cpra import to_cpra_command
 from opengwasdb.ld.cli import ld_app
 from opengwasdb.model.analyses import read_analysis_records
 from opengwasdb.model.enums import COVERAGES_BY_LAYOUT

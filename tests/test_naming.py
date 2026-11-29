@@ -185,3 +185,99 @@ def test_assemblies(genome: ByteGenome, chain: Path) -> None:
         to_cpra(genome, ["1"], ["1"], ["A"], ["G"], assembly="GRCh37", chain_file=chain)
     with pytest.raises(ValueError, match="one row each"):
         to_cpra(genome, ["1", "1"], [1, 2], ["A"], ["G", "C"], assembly="GRCh37", chain_file=chain)
+
+
+# --- Review round 1 (#518): labels, alleles before the lift, the one primary filter -------------
+
+SEX_CONTIGS = ("X", "MT")
+
+
+@pytest.fixture(scope="module")
+def sex_genome(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ByteGenome]:
+    path = write_byte_genome(
+        tmp_path_factory.mktemp("sexgenome") / "t.bytes",
+        [("1", [CONTIG_1]), ("X", [CONTIG_1]), ("MT", [CONTIG_1])],
+        assembly="test",
+        provenance={"source": "test_naming"},
+    )
+    with ByteGenome.open(path) as held:
+        yield held
+
+
+@pytest.fixture(scope="module")
+def sex_chain(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """UCSC's names: hg19 chrX and chrM are GRCh38 chrX and chrM, forward, identity."""
+    path = tmp_path_factory.mktemp("sexchain") / "t.chain"
+    path.write_text(
+        f"chain 1000 chrX {SIZE} + 0 {SIZE} chrX {SIZE} + 0 {SIZE} 1\n{SIZE}\n\n"
+        f"chain 1000 chrM {SIZE} + 0 {SIZE} chrM {SIZE} + 0 {SIZE} 2\n{SIZE}\n\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+@pytest.mark.parametrize("label", ["X", "23", "x", "chrX", "chrx", "CHRX"])
+def test_every_spelling_of_x_is_lifted_alike(
+    sex_genome: ByteGenome, sex_chain: Path, label: str
+) -> None:
+    assert _lift(sex_genome, sex_chain, label, 1, "A", "G") == ("ok", "X:1:G:A", "G", "A", True)
+    assert _lift(sex_genome, sex_chain, label, 7, "AA", "A", "AA")[0] == "ok"
+
+
+@pytest.mark.parametrize("label", ["MT", "M", "chrM", "chrMT", "mt", "26"])
+def test_every_spelling_of_the_mitochondrion_is_lifted_alike(
+    sex_genome: ByteGenome, sex_chain: Path, label: str
+) -> None:
+    assert _lift(sex_genome, sex_chain, label, 1, "A", "G") == ("ok", "MT:1:G:A", "G", "A", True)
+    assert _lift(sex_genome, sex_chain, label, 7, "AA", "A", "AA")[0] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("a1", "a2", "ref"),
+    [("A", "A", None), ("a", "A", None), ("A", "N", None), ("", "A", None), ("A", "-", None),
+     ("A", "C", "T"), ("AA", "A", "T"), ("AA", "AA", None)],
+)
+def test_a_bad_allele_is_invalid_even_where_the_chain_has_no_locus(
+    genome: ByteGenome, chain: Path, a1: str, a2: str, ref: str | None
+) -> None:
+    # Contig 3 has no chain: the lift would drop the row, but the table's alleles are wrong
+    # first, and `invalid_allele` is what says so.
+    assert _lift(genome, chain, "3", 5, a1, a2, ref) == _none("invalid_allele")
+
+
+def test_a_good_row_at_the_same_unmapped_locus_is_lift_failed(
+    genome: ByteGenome, chain: Path
+) -> None:
+    assert _lift(genome, chain, "3", 5, "A", "C") == _none(LIFT_FAILED)
+    assert _lift(genome, chain, "3", 5, "AA", "A", "AA") == _none(LIFT_FAILED)
+
+
+def test_the_library_refuses_a_cli_missing_token_as_a_declared_reference(
+    genome: ByteGenome,
+) -> None:
+    # `.` and `NA` are the CLI's spelling of "no REF"; the library takes None or "" only.
+    for token in (".", "NA"):
+        got = to_cpra(genome, ["1"], [1], ["A"], ["G"], [token])
+        assert got.status.tolist() == ["invalid_allele"]
+    assert to_cpra(genome, ["1"], [1], ["A"], ["G"], [""]).status.tolist() == ["ok"]
+    assert to_cpra(genome, ["1"], [1], ["A"], ["G"], [None]).status.tolist() == ["ok"]
+
+
+def test_the_lifted_target_filter_is_the_one_routing_uses() -> None:
+    from opengwasdb.build.liftover import LiftedRow, off_primary_keys
+    from opengwasdb.variants.routing import lift
+
+    rows = {
+        "a": LiftedRow("1", 5, "A", "C", "+"),
+        "b": LiftedRow("11_KI270927v1_alt", 5, "A", "C", "+"),
+        "c": LiftedRow("X", 5, "A", "C", "+"),
+    }
+    assert off_primary_keys(rows) == ["b"]
+    assert list(lift.split_lifted(rows).away) == off_primary_keys(rows)
+
+
+def test_the_package_exports_to_cpra() -> None:
+    from opengwasdb.variants import to_cpra as exported
+    from opengwasdb.variants.naming import to_cpra as owner
+
+    assert exported is owner

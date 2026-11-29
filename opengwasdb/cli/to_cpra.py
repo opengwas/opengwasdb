@@ -7,6 +7,10 @@ allele, ``a2``, optionally the table's REF) and writes it back with five columns
 that cannot be aligned has a status and empty cells: it is never guessed and never
 complemented. The per-status counts go to stderr, and to ``--json``.
 
+The table is read, aligned and written in chunks of ``--chunk-rows`` rows, so memory
+follows the chunk and not the table; the per-status counts are tallied as the chunks go.
+A row's answer depends on that row alone, so the chunk size changes nothing in the output.
+
 Nothing heavy is imported until the command runs, so registering it costs `main` nothing.
 """
 
@@ -18,20 +22,29 @@ import io
 import json
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, nullcontext
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, NoReturn, TextIO
+from typing import TYPE_CHECKING, Annotated, Any, NoReturn, TextIO
 
 import typer
 
 if TYPE_CHECKING:
     from ogquery.align import AlignGenome, Alignment
 
+    from opengwasdb.variants.naming import StatusTally
+
 #: The columns the command adds, in order; ``--prefix`` goes before each.
 ADDED_COLUMNS = ("cpra", "ref", "alt", "effect_is_alt", "status")
 
-#: A REF cell that declares nothing, compared upper-cased (as a source's missing chromosome is).
+#: A REF cell that declares nothing, compared upper-cased (as a source's missing chromosome
+#: is). This is the CLI's spelling of "no REF" for a table's cells: the library takes None or
+#: an empty string only, and judges `.` or `NA` a REF that is neither allele (`invalid_allele`).
 _NO_REF = frozenset({"", ".", "NA"})
+
+#: Rows aligned and written at a time: a few hundred MB, however long the table.
+CHUNK_ROWS = 1_000_000
 
 
 class Assembly(StrEnum):
@@ -71,6 +84,9 @@ _REF_COLUMN = Annotated[
 _PREFIX = Annotated[
     str, typer.Option(help="Put before each added column's name, if the table has them")
 ]
+_CHUNK = Annotated[
+    int, typer.Option(min=1, help="Rows read, aligned and written at a time (memory follows it)")
+]
 _JSON = Annotated[
     Path | None, typer.Option("--json", help="Also write the per-status summary here, as JSON")
 ]
@@ -89,6 +105,7 @@ def to_cpra_command(
     ref_column: _REF_COLUMN = None,
     prefix: _PREFIX = "",
     json_path: _JSON = None,
+    chunk_rows: _CHUNK = CHUNK_ROWS,
 ) -> None:
     """Spell a table of variants as a Store spells them: CPRA, REF, ALT, effect_is_alt, status.
 
@@ -97,9 +114,16 @@ def to_cpra_command(
     indel_unresolved, off_sequence, contig_not_primary, invalid_allele or, for GRCh37,
     lift_failed. A row with a status other than ok has empty cells: nothing is guessed
     and nothing is complemented. The summary of statuses goes to stderr.
+
+    Each row is spelt as a Store would spell that site. Whether a build keeps it also
+    depends on the other rows the build sees (two source sites a lift puts on one GRCh38
+    site are judged together, spec section 4.0), which a table alone cannot tell.
     """
     columns = {"chr": chr_column, "pos": pos_column, "a1": a1_column, "a2": a2_column}
-    _run(table, byte_genome, columns, ref_column, output, assembly, chain_file, prefix, json_path)
+    _run(
+        table, byte_genome, columns, ref_column, output, assembly, chain_file, prefix, json_path,
+        chunk_rows,
+    )
 
 
 def _run(
@@ -112,6 +136,7 @@ def _run(
     chain_file: Path | None,
     prefix: str,
     json_path: Path | None,
+    chunk_rows: int,
 ) -> None:
     from ogquery.genome import ByteGenome, ByteGenomeError
 
@@ -126,13 +151,13 @@ def _run(
         if genome.assembly != "GRCh38":
             _fail(f"{byte_genome} is {genome.assembly!r}, not GRCh38: align on GRCh38's")
         try:
-            header, rows = _read_table(table, columns, ref_column)
-            names = _added_names(header, prefix)
-            alignment = _align(genome, rows, assembly, chain_file)
+            tally = _stream(
+                table, columns, ref_column, out_path, genome, assembly, chain_file, prefix,
+                chunk_rows,
+            )
         except (TableError, OSError) as exc:
             _fail(str(exc))
-    _write_table(out_path, header, rows.original, names, alignment)
-    _summarise(alignment, table, out_path, assembly, time.perf_counter() - started, json_target)
+    _summarise(tally, table, out_path, assembly, time.perf_counter() - started, json_target)
 
 
 def _fail(message: str) -> NoReturn:
@@ -147,44 +172,41 @@ def _refuse_existing(path: Path | None, option: str) -> Path | None:
 
 
 class _Rows:
-    """The table's rows: the cells as read, and the columns the tool aligns."""
+    """One chunk of the table's rows: the cells as read, and the columns the tool aligns."""
 
-    def __init__(self) -> None:
+    def __init__(self, with_ref: bool) -> None:
         self.original: list[list[str]] = []
         self.chrom: list[str] = []
         self.pos: list[int] = []
         self.a1: list[str] = []
         self.a2: list[str] = []
-        self.ref: list[str | None] | None = None
+        self.ref: list[str | None] | None = [] if with_ref else None
 
 
-def _read_table(
-    path: Path, columns: dict[str, str], ref_column: str | None
-) -> tuple[list[str], _Rows]:
-    """The header and the rows of the TSV ``path``, each named column found or refused."""
-    rows = _Rows()
-    with _open_text(path) as handle:
-        reader = csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
-        header = next(reader, None)
-        if header is None:
-            raise TableError(f"{path}: the table is empty (no header row)")
-        index = _column_indexes(path, header, columns, ref_column)
-        if ref_column is not None:
-            rows.ref = []
-        for line, cells in enumerate(reader, start=2):
-            if len(cells) != len(header):
-                raise TableError(
-                    f"{path}:{line}: {len(cells)} cells where the header has {len(header)}"
-                )
-            rows.original.append(cells)
-            rows.chrom.append(cells[index["chr"]])
-            rows.pos.append(_position(path, line, cells[index["pos"]]))
-            rows.a1.append(cells[index["a1"]])
-            rows.a2.append(cells[index["a2"]])
-            if rows.ref is not None:
-                cell = cells[index["ref"]]
-                rows.ref.append(None if cell.strip().upper() in _NO_REF else cell)
-    return header, rows
+def _chunks(
+    reader: Iterator[list[str]], path: Path, header: list[str], index: dict[str, int],
+    chunk_rows: int, with_ref: bool,
+) -> Iterator[_Rows]:
+    """The rows of ``reader`` (after its header) ``chunk_rows`` at a time."""
+    rows = _Rows(with_ref)
+    for line, cells in enumerate(reader, start=2):
+        if len(cells) != len(header):
+            raise TableError(
+                f"{path}:{line}: {len(cells)} cells where the header has {len(header)}"
+            )
+        rows.original.append(cells)
+        rows.chrom.append(cells[index["chr"]])
+        rows.pos.append(_position(path, line, cells[index["pos"]]))
+        rows.a1.append(cells[index["a1"]])
+        rows.a2.append(cells[index["a2"]])
+        if rows.ref is not None:
+            cell = cells[index["ref"]]
+            rows.ref.append(None if cell.strip().upper() in _NO_REF else cell)
+        if len(rows.original) == chunk_rows:
+            yield rows
+            rows = _Rows(with_ref)
+    if rows.original:
+        yield rows
 
 
 def _open_text(path: Path) -> TextIO:
@@ -246,6 +268,46 @@ def _added_names(header: list[str], prefix: str) -> list[str]:
     return names
 
 
+def _stream(
+    path: Path, columns: dict[str, str], ref_column: str | None, output: Path | None,
+    genome: AlignGenome, assembly: Assembly, chain_file: Path | None, prefix: str,
+    chunk_rows: int,
+) -> StatusTally:
+    """Read ``path`` in chunks, align each, write it, and tally its statuses. A table that
+    fails part way leaves no output file: a half-annotated table is not an answer."""
+    from opengwasdb.variants.naming import StatusTally
+
+    tally = StatusTally()
+    with _open_text(path) as source:
+        reader = csv.reader(source, delimiter="\t", quoting=csv.QUOTE_NONE)
+        header = next(reader, None)
+        if header is None:
+            raise TableError(f"{path}: the table is empty (no header row)")
+        index = _column_indexes(path, header, columns, ref_column)
+        names = _added_names(header, prefix)
+        try:
+            with _open_output(output) as sink:
+                writer = csv.writer(sink, delimiter="\t", lineterminator="\n",
+                                    quoting=csv.QUOTE_NONE, quotechar=None)
+                writer.writerow([*header, *names])
+                with_ref = ref_column is not None
+                for rows in _chunks(reader, path, header, index, chunk_rows, with_ref):
+                    alignment = _align(genome, rows, assembly, chain_file)
+                    _write(writer, rows.original, alignment)
+                    tally.add(alignment)
+        except BaseException:
+            if output is not None:
+                output.unlink(missing_ok=True)
+            raise
+    return tally
+
+
+def _open_output(path: Path | None) -> AbstractContextManager[TextIO]:
+    if path is None:
+        return nullcontext(sys.stdout)
+    return path.open("x", newline="", encoding="utf-8")
+
+
 def _align(
     genome: AlignGenome, rows: _Rows, assembly: Assembly, chain_file: Path | None
 ) -> Alignment:
@@ -260,27 +322,7 @@ def _align(
     )
 
 
-def _write_table(
-    path: Path | None,
-    header: list[str],
-    original: list[list[str]],
-    names: list[str],
-    alignment: Alignment,
-) -> None:
-    if path is None:
-        _write(sys.stdout, header, original, names, alignment)
-        return
-    with path.open("x", newline="", encoding="utf-8") as handle:
-        _write(handle, header, original, names, alignment)
-
-
-def _write(
-    handle: TextIO, header: list[str], original: list[list[str]], names: list[str],
-    alignment: Alignment,
-) -> None:
-    writer = csv.writer(handle, delimiter="\t", lineterminator="\n", quoting=csv.QUOTE_NONE,
-                        quotechar=None)
-    writer.writerow([*header, *names])
+def _write(writer: Any, original: list[list[str]], alignment: Alignment) -> None:
     for cells, cpra, ref, alt, effect, status in zip(
         original, alignment.cpra.tolist(), alignment.ref.tolist(), alignment.alt.tolist(),
         alignment.effect_is_alt.tolist(), alignment.status.tolist(), strict=True,
@@ -292,13 +334,11 @@ def _write(
 
 
 def _summarise(
-    alignment: Alignment, table: Path, output: Path | None, assembly: Assembly, seconds: float,
+    tally: StatusTally, table: Path, output: Path | None, assembly: Assembly, seconds: float,
     json_path: Path | None,
 ) -> None:
-    from opengwasdb.variants.naming import status_counts
-
-    counts = status_counts(alignment)
-    total = len(alignment)
+    counts = tally.counts()
+    total = tally.rows
     typer.echo(f"to-cpra: {total} rows ({assembly.value}) in {seconds:.1f}s", err=True)
     for status, n in counts.items():
         typer.echo(f"  {status:<22}{n:>12}", err=True)

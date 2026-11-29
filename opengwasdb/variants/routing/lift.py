@@ -46,10 +46,10 @@ from opengwasdb.build.liftover import (
     LiftedRow,
     lift_hg19_to_hg38_spans,
     lifted_rows,
+    off_primary_keys,
     statistics_swap,
 )
 from opengwasdb.encoding.timing import format_duration
-from opengwasdb.store_reader.identity import is_primary_contig
 from opengwasdb.variants import assembly_gaps
 from opengwasdb.variants.assembly_gaps import grch38
 from opengwasdb.variants.normalise import LiftedOffPrimary, canonical_alid
@@ -117,8 +117,7 @@ def split_lifted(rows: Mapping[SourceKey, LiftedRow]) -> LiftSplit:
     The judgement is of the lifted coordinate, so it is made here and not at
     Admission, whose rows still carry the source's: the hg19->hg38 chain aligns
     2,372 bases of 9 blocks into GRCh38 gaps, and a row lifted there names no variant."""
-    away = {key: LiftedAwayReason.OFF_PRIMARY for key, row in rows.items()
-            if not is_primary_contig(row.chromosome)}
+    away = {key: LiftedAwayReason.OFF_PRIMARY for key in off_primary_keys(rows)}
     placed = [(key, row) for key, row in rows.items() if key not in away]
     outside = _outside_sequence(placed)
     away.update(outside)
