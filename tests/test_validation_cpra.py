@@ -696,10 +696,12 @@ def test_rsid_dbsnp_is_not_run_without_a_table(release: Path, genome: Path) -> N
 
 
 def _judged_rules(store: Path) -> set[str]:
+    from opengwasdb.store.open import open_store
     from opengwasdb.validation.rule import Kind, ValidationOptions
-    from opengwasdb.validation.validate import _open_to_judge, release_targets
+    from opengwasdb.validation.validate import release_targets
 
-    [release, *_rest] = release_targets(_open_to_judge(store), ValidationOptions())
+    opened = open_store(store, refuse_declarations=False)
+    [release, *_rest] = release_targets(opened, ValidationOptions())
     return {rule.name for rule in RULES if Kind.RELEASE in rule.kinds and rule.applies_to(release)}
 
 
@@ -827,14 +829,6 @@ def _write_rsid_files_alias_only(store: Path) -> None:
     np.save(store / "variant_rsid_alias_current.npy", np.array([7], dtype="<u4"))
 
 
-_OGQUERY_MESSAGES = pytest.mark.xfail(
-    not hasattr(__import__("ogquery.format", fromlist=["x"]), "require_admission"),
-    reason="needs ogquery's 0.4.0 sidecar messages (orch/525/517-validate-open), not yet merged",
-    strict=True,
-)
-
-
-@_OGQUERY_MESSAGES
 def test_a_0_4_0_sidecar_message_says_cpra(release: Path, genome: Path) -> None:
     keys = np.load(release / "variant_cpra_keys.npy")
     np.save(release / "variant_cpra_keys.npy", keys[::-1].copy())

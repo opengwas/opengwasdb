@@ -13,13 +13,17 @@ Genome format, the admission rule set and its reasons, `provenance.dbsnp`) is ju
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Final
 
 import numpy as np
-from ogquery.format import cpra_normal_form as ogquery_form
-from ogquery.format import parse_cpra_normal_form
+from ogquery.format import (
+    CpraNormalForm,
+    parse_cpra_normal_form,
+    require_admission,
+    require_reference_sequence,
+)
 from ogquery.genome import FORMAT_NAME, FORMAT_VERSION, SHA256_HEX
 
 from opengwasdb.admission.rules import Reason
@@ -93,21 +97,23 @@ def cpra_normal_form(target: Target) -> Iterator[str]:
         )
 
 
-def _declaration_refusal(target: Target, where: str) -> str | None:
-    """ogquery's refusal of the declaration `where` names, or None.
-
-    TEMPORARY: `ogquery.format.cpra_normal_form` checks the form, then
-    `provenance.reference_sequence`, then `provenance.admission`, and raises the first fault,
-    so a fault in the first hides the others from it; the rules after `manifest.cpra_normal_form`
-    are skipped behind a form that fails, but a fault in both later ones shows only the first.
-    ogquery `orch/525/517-validate-open` makes each check public (`require_reference_sequence`,
-    `require_admission`); once it is locked this calls them one by one.
-    """
+def _refusal(check: Callable[[], None]) -> str | None:
+    """ogquery's refusal from one declaration check, or None where it accepts."""
     try:
-        ogquery_form(target.store.manifest)
+        check()
     except UnsupportedCpraNormalForm as exc:
-        return str(exc) if where in str(exc) else None
+        return str(exc)
     return None
+
+
+def _form_of(manifest: Any) -> CpraNormalForm:
+    """The form the manifest declares: the rules that need it run after
+    `manifest.cpra_normal_form`, which passed, so ogquery accepts it."""
+    return parse_cpra_normal_form(
+        manifest.cpra_normal_form_entry,
+        reference_assembly=manifest.reference_assembly,
+        what="this release",
+    )
 
 
 def _form_sequence(target: Target) -> Mapping[str, Any]:
@@ -123,7 +129,8 @@ def reference_sequence(target: Target) -> Iterator[str]:
     their types, and its `assembly` and `digest` equal to `cpra_normal_form.sequence`'s), and
     names a Byte Genome format ogquery reads."""
     where = "provenance.reference_sequence"
-    refusal = _declaration_refusal(target, where)
+    manifest = target.store.manifest
+    refusal = _refusal(lambda: require_reference_sequence(manifest, _form_of(manifest)))
     if refusal is not None:
         yield refusal
     entry = _provenance(target).get("reference_sequence", ABSENT)
@@ -154,10 +161,10 @@ def cpra_admission(target: Target) -> Iterator[str]:
     each count a JSON integer of at least 0), and its `rules` is a rule set this validator
     implements, with one `dropped` key for each reason of it."""
     where = "provenance.admission"
-    refusal = _declaration_refusal(target, where)
+    entry = _provenance(target).get("admission", ABSENT)
+    refusal = _refusal(lambda: require_admission(entry))
     if refusal is not None:
         yield refusal
-    entry = _provenance(target).get("admission", ABSENT)
     if refusal is None and isinstance(entry, dict):
         yield from _reason_faults(where, entry)
     root = _hybrid_root_manifest(target)

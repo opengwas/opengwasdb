@@ -26,11 +26,9 @@ from opengwasdb.store_reader.associations import present as present_cells
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.format import (
     UnsupportedFormatVersion,
-    check_format_version,
     indels_reference_first,
 )
 from opengwasdb.store_reader.hybrid import dense_component_path
-from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.top_hits import threshold_key
 from opengwasdb.validation.fidelity_chain import ChainRefused, FidelityChain, fidelity_chain
 from opengwasdb.validation.rule import (
@@ -65,7 +63,6 @@ from opengwasdb.validation.rules import variants as variant_rules
 from opengwasdb.validation.rules import z_plausibility as z_plausibility_rules
 from opengwasdb.validation.rules.release import REQUIRED
 from opengwasdb.validation.run import evaluate, selected
-from opengwasdb.variants.legacy_table import open_legacy_variant_table
 from opengwasdb.variants.normalise import canonical_alid
 
 
@@ -297,27 +294,9 @@ RULES: tuple[Rule, ...] = check_registry(
 )
 
 
-def _open_to_judge(store_path: Path) -> OpenGWASDBStore:
-    """TEMPORARY: `open_store`, except that it does not refuse a 0.4.0 release for what the manifest
-    declares of its CPRA form (spec §2): the Store Reader refuses it at open, and a release
-    refused there is reported by `manifest.loads` alone. `manifest.cpra_normal_form` and its
-    three siblings judge those declarations, each fault by its own rule, so the validator
-    reads the manifest and checks the format version as `open_release` does and leaves the
-    declarations to them. A rule that then reads the Variant Axis of a release whose
-    declaration is refused fails, naming it, as it would on a release that cannot be read.
-
-    Until ogquery's `orch/525/517-validate-open` (`open_release(refuse_declarations=False)`)
-    is merged and locked this retypes `open_release`'s two steps, and so leaves out the
-    Hybrid equality check and `record_opened`; it then becomes `open_store(path,
-    refuse_declarations=False)`."""
-    manifest = StoreManifest.load(store_path)
-    check_format_version(manifest.format_version, source=f"release at {store_path}")
-    return OpenGWASDBStore(path=store_path, manifest=manifest, legacy=open_legacy_variant_table)
-
-
 def _load_manifest(store_path: Path, errors: list[str]) -> OpenGWASDBStore | None:
     try:
-        return _open_to_judge(store_path)
+        return open_store(store_path, refuse_declarations=False)
     except UnsupportedFormatVersion as exc:
         errors.append(str(exc))
     except KeyError as exc:

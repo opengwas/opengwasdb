@@ -935,7 +935,7 @@ class StagedRelease(ReleasePaths):
         )
 
 
-def open_store(path: str | Path) -> OpenGWASDBStore:
+def open_store(path: str | Path, *, refuse_declarations: bool = True) -> OpenGWASDBStore:
     """Open a local Store Release directory.
 
     The function intentionally opens exactly the path supplied by the
@@ -943,8 +943,11 @@ def open_store(path: str | Path) -> OpenGWASDBStore:
     catalogue. Raises ``UnsupportedFormatVersion`` if the release declares a
     format_version this build cannot interpret (ADR 0038 §2). The manifest is
     read, and the version checked, by the Store Reader's `open_release`.
+
+    ``refuse_declarations=False`` is `open_release`'s: a 0.4.0 release whose manifest
+    declarations are wrong is opened, for `validate`, which judges each by its own rule.
     """
-    release = open_release(path)
+    release = open_release(path, refuse_declarations=refuse_declarations)
     return OpenGWASDBStore(
         path=release.path, manifest=release.manifest, legacy=open_legacy_variant_table
     )
