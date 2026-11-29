@@ -194,7 +194,7 @@ class Gate:
         rest: list[str] = []
         by_reason: dict[Reason, list[str]] = {}
         for row, key in enumerate(unmatched.keys):
-            reason = cpra_drops.get((key, bool(declared[row])))
+            reason = _own_reason(key, bool(declared[row]), cpra_drops)
             if reason is None:
                 rest.append(key)
             else:
@@ -291,6 +291,23 @@ def _by_reason(
         else:
             held[Reason.OFF_AXIS].append(key)
     return held
+
+
+def _own_reason(
+    key: str, declared: bool, cpra_drops: Mapping[tuple[str, bool], str]
+) -> str | None:
+    """The reason a row of ``key`` under its own declaration is dropped, or None for a key
+    the CPRA settlement never judged. A key it judged under the other declaration only has
+    no verdict for this row, which would otherwise be counted `off_axis`: refused (#517)."""
+    reason = cpra_drops.get((key, declared))
+    if reason is None and (key, not declared) in cpra_drops:
+        own, other = ("declared", "undeclared") if declared else ("undeclared", "declared")
+        raise ValueError(
+            f"{key}: its {other} sighting was settled ({cpra_drops[(key, not declared)]}), "
+            f"but this row is {own}, and no {own} sighting of it was read in Pass 1; a row "
+            "takes only its own declaration's verdict (spec §4.0, #517)"
+        )
+    return reason
 
 
 def counting_gate(rules: AnalysisRules) -> Gate:

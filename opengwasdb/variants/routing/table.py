@@ -24,7 +24,7 @@ a deletion at one position reach two places.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any, NamedTuple
@@ -42,10 +42,10 @@ from opengwasdb.readers.interface import (
     declared_batches,
     reader_declaration,
     reader_label,
-    undeclared_rows,
+    said_declarations,
 )
 from opengwasdb.variants.routing import keys as routing_keys
-from opengwasdb.variants.routing.cpra import ADMITS
+from opengwasdb.variants.routing.cpra import ADMITS, DROPS
 from opengwasdb.variants.routing.keys import (
     IntegerKeyCodec,
     IntegerKeys,
@@ -547,13 +547,17 @@ class RouteTable:
         keys, order = _indexed(sites, routing_keys.key_hash)
         alt = None if effect_is_alt is None else _effect_is_alt_of(sites, effect_is_alt)[order]
         target, axis, swaps = _in_key_order(order, targets, axis_ids, swapped)
-        _refuse_folded_conflicts(
-            keys, target, axis, swaps, lambda at: routing_key(sites[order[at]]).encode()
-        )
+
+        def key_at(at: int) -> bytes:
+            return routing_key(sites[order[at]]).encode()
+
+        _refuse_folded_conflicts(keys, target, axis, swaps, key_at)
         table = cls(
             keys, target, axis, swaps, n_axes=len(axes), keep_unmatched=keep_unmatched,
             effect_is_alt=alt,
-            verdicts=None if verdicts is None else _verdict_column(sites, order, verdicts),
+            verdicts=None if verdicts is None else _folded_verdicts(
+                keys, _verdict_column(sites, order, verdicts), key_at
+            ),
         )
         hashed = int(hash_tagged(keys.values).sum())
         log.info(
@@ -641,6 +645,8 @@ class RouteTable:
         """
         collected = _Collected(self._n_axes, self._keep_unmatched)
         for batch in batches:
+            if self._verdicts is not None:  # a 0.4.0 table: each row says its own (#517)
+                batch = said_declarations(batch, "this batch's reader")
             if admit is not None and len(batch):
                 batch = batch.take(_admitted(admit, batch))
             if len(batch):
@@ -709,10 +715,8 @@ class RouteTable:
             chrom, pos = batch.chromosome[row], batch.position[row]
             return raw_site_key((chrom, pos, batch.ref[row], batch.alt[row]))
 
-        if batch.declared is None:
-            raise undeclared_rows("this batch's reader", key(int(np.flatnonzero(matched)[0])))
         at = np.flatnonzero(matched)
-        said = np.where(np.asarray(batch.declared, dtype=bool)[at], ADMITS[True], ADMITS[False])
+        said = np.where(np.asarray(batch.declared)[at], ADMITS[True], ADMITS[False])
         verdict = self._verdicts[place[at]] if self._verdicts is not None else said
         admits = (verdict & said) != 0
         unread = ~admits & ((verdict & (said << 2)) == 0)
@@ -735,6 +739,49 @@ def _verdict_column(
     return np.fromiter(
         (verdicts(sites[i]) for i in order.tolist()), dtype=np.uint8, count=len(order)
     )
+
+
+def _folded_verdicts(
+    keys: _KeyIndex, column: np.ndarray, key_at: Callable[[int], bytes]
+) -> np.ndarray:
+    """``column`` with each Routing Key's verdicts combined across its spellings (#517).
+
+    Two sites one key spells after case folding are one entry to a lookup, which finds
+    either; each declaration's verdict is the union of theirs, so the row's own verdict
+    does not depend on which is found. One spelling that admits a declaration and another
+    that drops it cannot both stand: refused, as `_refuse_folded_conflicts` refuses two
+    places."""
+    for group in _folded_groups(keys):
+        combined = int(np.bitwise_or.reduce(column[group]))
+        if (combined & ADMITS[True]) and (combined & DROPS[True]) or (
+            (combined & ADMITS[False]) and (combined & DROPS[False])
+        ):
+            key = key_at(int(group[0])).decode()
+            raise ValueError(
+                f"source key {key} has conflicting verdicts after case folding: one spelling "
+                "admits a declaration another drops (spec §4.0, #517)"
+            )
+        column[group] = combined
+    return column
+
+
+def _folded_groups(keys: _KeyIndex) -> Iterator[np.ndarray]:
+    """The table positions of each Routing Key two or more entries spell: adjacent equal
+    integers that spell their alleles exactly, and, within a run of equal hashed integers,
+    the entries whose full keys are equal."""
+    values = keys.values
+    same = np.flatnonzero(values[1:] == values[:-1])
+    for run in np.split(same, np.flatnonzero(np.diff(same) != 1) + 1):
+        if not len(run):
+            continue
+        at = np.arange(int(run[0]), int(run[-1]) + 2)
+        if not hash_tagged(values[at[:1]])[0]:
+            yield at
+            continue
+        by_key: dict[bytes, list[int]] = {}
+        for position, key in zip(at.tolist(), keys.full_keys(at), strict=True):
+            by_key.setdefault(key, []).append(position)
+        yield from (np.asarray(group) for group in by_key.values() if len(group) > 1)
 
 
 def _in_key_order(

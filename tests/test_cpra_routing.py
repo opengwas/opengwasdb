@@ -10,24 +10,37 @@ allele is the CPRA's REF.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 from liftover_fixtures import write_two_strand_chain
 from ogquery.genome import ByteGenome, write_byte_genome
 
+from opengwasdb.admission.gate import counting_gate
+from opengwasdb.admission.rules import AnalysisRules, Reason
 from opengwasdb.build.liftover import LiftoverFailureError
 from opengwasdb.model.enums import StoredEffectScale
 from opengwasdb.readers.fake import FakeReader
-from opengwasdb.readers.interface import ReaderAssociation, StreamTally, UndeclaredRows
+from opengwasdb.readers.interface import (
+    AssociationBatch,
+    ReaderAssociation,
+    StreamTally,
+    UndeclaredRows,
+    batched,
+)
 from opengwasdb.readers.orientation import flipped_for_alt, routed_swap
 from opengwasdb.readers.registry import SourceSpec
 from opengwasdb.variants.routing import LiftedUnion, route_variants
 from opengwasdb.variants.routing.cpra import (
+    ADMITS,
+    DROPS,
     CpraSettlement,
     SiteDeclarations,
     UndeclaredSighting,
 )
+from opengwasdb.variants.routing.table import RouteTable
 
 #: Contig 1 by 1-based position: 4 is C, 9 is G, 13 is C.
 CONTIG_1 = "GATCAAAAGTCACACAGGTTACGTACGT"
@@ -589,3 +602,73 @@ def test_a_row_under_a_declaration_pass_1_never_read_is_refused(genome: ByteGeno
     with pytest.raises(ValueError, match="1:4:C:T: no source was read under this row's"):
         table.route_reader(FakeReader(rows, reference_declared=False), StreamTally())
     assert _stored(axis, table, "declares") == {"1:4:C:T": (2.0, 0.3)}
+
+
+# --- review round 2: no row takes a verdict that is not its own -----------------------------
+
+
+def _batch(rows: list[ReaderAssociation], declared: list[object]) -> AssociationBatch:
+    """``rows`` as one Pass 2 batch whose rows say ``declared``, as given."""
+    (batch,) = batched(rows, rows=len(rows))
+    return replace(batch, declared=np.array(declared, dtype=object))
+
+
+@dataclass
+class _Unmatched:
+    keys: list[str]
+    declared: np.ndarray | None
+
+    def raw_keys_of(self, wanted: object) -> frozenset[str]:
+        return frozenset()
+
+
+def test_an_unmatched_row_with_no_verdict_for_its_own_declaration_is_refused() -> None:
+    """Only the declared sighting of 1:9:A:G was read, and it dropped: an undeclared row of
+    that key has no verdict of its own, and is refused, never counted `off_axis`."""
+    gate = counting_gate(AnalysisRules("a"))
+    unmatched = _Unmatched(["1:9:A:G"], np.array([False]))
+    with pytest.raises(ValueError, match="1:9:A:G.*undeclared"):
+        gate.unplaced_unmatched(
+            unmatched, {}, (), lifted=False, cpra_drops={("1:9:A:G", True): "ref_mismatch"},
+        )
+    assert gate.counts.dropped.get(Reason.OFF_AXIS, 0) == 0
+
+
+def test_a_row_whose_declaration_is_none_is_refused_never_read_as_false(
+    genome: ByteGenome,
+) -> None:
+    """A batch whose rows say `None` per row has not said: refused, not coerced to False and
+    placed on the undeclared route."""
+    rows = [_association("1", 4, "C", "T", 2.0, 0.3)]
+    routing = route_variants(
+        [_source("silent", "hg38", rows, declared=False)], LiftedUnion(),
+        readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, SiteDeclarations()),
+    )
+    table = routing.table([routing.cpras])
+    with pytest.raises(UndeclaredRows, match="1:4:C:T"):
+        table.route_batches([_batch(rows, [None])])
+    placed = table.route_batches([_batch(rows, [False])]).placed[0]
+    assert len(placed.index) == 1
+
+
+def _folded_table(verdicts: dict[tuple[str, int, str, str], int]) -> RouteTable:
+    """1:4 C/T spelt in two cases, one Routing Key, each with its own verdicts."""
+    sites = list(verdicts)
+    return RouteTable.build(
+        dict.fromkeys(sites, "1:4:C:T"), (), [["1:4:C:T"]], keep_unmatched=False,
+        effect_is_alt=dict.fromkeys(sites, True), verdicts=verdicts.__getitem__,
+    )
+
+
+def test_folded_spellings_combine_their_verdicts_and_refuse_a_conflict() -> None:
+    """`1:4:C:T` and `1:4:c:t` are one Routing Key. One admits the declared sighting, the
+    other the undeclared: both rows are placed, whichever entry the lookup finds. One
+    that admits and one that drops the same declaration cannot both stand: refused."""
+    upper, lower = ("1", 4, "C", "T"), ("1", 4, "c", "t")
+    table = _folded_table({upper: ADMITS[True], lower: ADMITS[False]})
+    rows = [_association("1", 4, "C", "T", 2.0, 0.3)]
+    for declared in (True, False):
+        assert len(table.route_batches([_batch(rows, [declared])]).placed[0].index) == 1
+    with pytest.raises(ValueError, match="1:4:C:T.*conflicting verdicts"):
+        _folded_table({upper: ADMITS[True], lower: DROPS[True]})

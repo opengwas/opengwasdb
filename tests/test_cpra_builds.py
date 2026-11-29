@@ -193,8 +193,8 @@ def test_the_byte_genome_is_the_switch_and_each_side_writes_one_series(
 ) -> None:
     """The same study (less the lifted indel 0.3.0 refuses) built without `--byte-genome` is
     a 0.3.0 release, by name, stamp and value: ALIDs signed for A1, `source_alid`, the rsid
-    index, no CPRA name nor 0.4.0 entry. With it, a 0.4.0 release and no 0.3 name.
-    TEMPORARY (epic #525): the switch goes when 0.3.0 stops being written."""
+    index, no CPRA name nor 0.4.0 entry. With it, a 0.4.0 release and no 0.3 name. The
+    switch is `build_vcf._switch`."""
     snv_only = [row for row in _HG19_ROWS if len(row[2]) == len(row[3]) == 1]
     assert len(snv_only) == len(_HG19_ROWS) - 1
     old = build_study(tmp_path / "old", None, snv_only)
@@ -344,6 +344,46 @@ def test_a_lifted_cpra_s_source_cpra_is_the_first_in_rank_then_site_order(
     # Both rows reached the one CPRA, and site order alone would have named 3:100006.
     assert list(identity["cpra"]) == ["3:100004:CA:C"]
     assert sources.tolist() == ["3:100007:AA:A"]
+
+
+def test_source_cpra_is_the_first_admitted_placement_by_its_own_declaration(
+    genome: Path, tmp_path: Path
+) -> None:
+    """The review's case: `(rank, site)` is among the placements that reached the CPRA, each
+    ranked by its own declaration. chr3:100009 is G, lifted by the identity chain.
+
+    - the first source declares REF A of 3:100009:A:G: `lift_reference_mismatch`;
+    - the middle source declares REF AG of 3:100008:AG:AA, which trims to 3:100009:G:A;
+    - the last source leaves 3:100009:A:G undeclared, which forms 3:100009:G:A.
+
+    The tuple 3:100009:A:G was first read at rank 0, but under the declaration that dropped
+    it; admitted, it is rank 2. The first admitted placement is the middle source's."""
+    first = write_vcf(tmp_path / "first.vcf", [("3", 100_009, "A", "G", 0.2, 0.1, 0.6)])
+    middle = write_vcf(tmp_path / "middle.vcf", [("3", 100_008, "AG", "AA", 0.3, 0.1, 0.6)])
+    last = _unharmonised_ssf(tmp_path / "last.tsv", [("3", 100_009, "A", "G", 0.4, 0.1, 0.6)])
+    manifest = tmp_path / "manifest.tsv"
+    manifest.write_text(
+        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+        "\tsource_reader_capability\tsource_assembly\n"
+        f"first\t{first}\tF\t10000\tsd\tdeclared_standardised\topengwasdb.gwas-vcf\thg19\n"
+        f"middle\t{middle}\tM\t10000\tsd\tdeclared_standardised\topengwasdb.gwas-vcf\thg19\n"
+        f"last\t{last}\tL\t10000\tsd\tdeclared_standardised\topengwasdb.gwas-ssf\thg19\n",
+        encoding="utf-8",
+    )
+    store = tmp_path / "dense.opengwasdb"
+    build_dense_from_vcf_manifest(
+        manifest, store, store_id="cpra", release_id="r1", byte_genome=genome,
+        chain_file=write_two_strand_chain(tmp_path / "two_strand.chain"),
+    )
+    assert _dropped(store) == {
+        "first": {"lift_reference_mismatch": 1}, "middle": {}, "last": {},
+    }
+    axis = open_release(store).variant_axis(aliases=False)
+    rows = np.arange(axis.n_variants, dtype=np.int64)
+    identity = axis.identity_by_indices(rows, expect_space=axis.index_space)
+    sources = axis.source_alids_by_indices(rows, expect_space=axis.index_space)
+    assert list(identity["cpra"]) == ["3:100009:G:A"]
+    assert sources.tolist() == ["3:100008:AG:AA"]
 
 
 # --- seam 4: the stamp, and the genome checked before a source is read -------------------

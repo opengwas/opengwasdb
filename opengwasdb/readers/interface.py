@@ -378,10 +378,30 @@ def declared_batches(
     for batch in batches:
         if batch.declared is None and declared is not None:
             batch = replace(batch, declared=np.full(len(batch), declared, dtype=bool))
-        if batch.declared is None and require is not None and len(batch):
-            key = f"{batch.chromosome[0]}:{batch.position[0]}:{batch.ref[0]}:{batch.alt[0]}"
-            raise undeclared_rows(require, key)
-        yield batch
+        yield batch if require is None else said_declarations(batch, require)
+
+
+def said_declarations(batch: AssociationBatch, label: str) -> AssociationBatch:
+    """``batch`` with each row's own declaration as a bool. A batch that says none, or a row
+    whose entry is None or not a bool, is refused (`UndeclaredRows`), naming ``label``'s
+    reader and the row: coercing it would read None as False, an undeclared source (#517)."""
+    if batch.declared is None:
+        if len(batch):
+            raise undeclared_rows(label, _row_key(batch, 0))
+        return batch
+    values = np.asarray(batch.declared)
+    if values.dtype == bool:
+        return batch
+    said = np.fromiter(
+        (isinstance(value, bool | np.bool_) for value in values.tolist()), bool, len(values)
+    )
+    if not said.all():
+        raise undeclared_rows(label, _row_key(batch, int(np.flatnonzero(~said)[0])))
+    return replace(batch, declared=values.astype(bool))
+
+
+def _row_key(batch: AssociationBatch, row: int) -> str:
+    return f"{batch.chromosome[row]}:{batch.position[row]}:{batch.ref[row]}:{batch.alt[row]}"
 
 
 def _taken(values: Any, keep: np.ndarray, at: np.ndarray) -> Any:

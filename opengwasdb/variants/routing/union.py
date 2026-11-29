@@ -53,8 +53,13 @@ ReaderFactory = Callable[[SourceSpec], SourceReader]
 
 _Pass1Record = tuple[tuple[str, int, str, str], str]
 #: A shard record with the declarations its sightings were read under (`declaration_bits`)
-#: and the manifest rank of the first source that read it (spec §4.0's `(rank, site)`).
-_DeclaredRecord = tuple[tuple[str, int, str, str], str, int, int]
+#: and, under each declaration, the manifest rank of the first source that read it so
+#: (spec §4.0's `(rank, site)`, among the placements that reach a CPRA): ``(declared,
+#: undeclared)``, -1 where no source read it under that one.
+_DeclaredRecord = tuple[tuple[str, int, str, str], str, int, tuple[int, int]]
+
+#: No source read a site under this declaration (`_DeclaredRecord`'s ranks).
+_UNRANKED = -1
 
 
 @dataclass(frozen=True)
@@ -332,9 +337,9 @@ def _write_pass1_shard(
 ) -> str:
     """Write one worker's sorted, deduplicated variants for one window.
 
-    One tab-separated record per variant (``chrom pos ref alt rsid bits rank``: the bits
-    its sightings' declarations, `declaration_bits`, and the rank the manifest index of
-    the first source that read it); the
+    One tab-separated record per variant (``chrom pos ref alt rsid bits declared
+    undeclared``: the bits its sightings' declarations, `declaration_bits`, and under each
+    declaration the manifest index of the first source that read it so, -1 for none); the
     empty rsid means the worker's slice never named one, so a later shard can
     still supply it at merge time. Sorted here so a merge task streams its
     batch instead of holding it whole.
@@ -348,35 +353,49 @@ def _write_pass1_shard(
     records.sort(key=_pass1_record_site)
     path = shard_dir / f"{worker_idx:06d}.{shard_idx:06d}.pass1.variants.tsv"
     with open(path, "w", encoding="utf-8") as fh:
-        for (chrom, pos, ref, alt), rsid, bits, rank in records:
-            fh.write(f"{chrom}\t{pos}\t{ref}\t{alt}\t{rsid}\t{bits}\t{rank}\n")
+        for site, rsid, bits, ranks in records:
+            fh.write(_record_line(site, rsid, bits, ranks))
     return str(path)
 
 
 def iter_shard(path: Path) -> Iterator[_Pass1Record]:
     """Stream one shard's records back as ``(site, rsid)`` tuples."""
-    for site, rsid, _bits, _rank in iter_declared_shard(path):
+    for site, rsid, _bits, _ranks in iter_declared_shard(path):
         yield site, rsid
 
 
 def iter_declared_shard(path: Path) -> Iterator[_DeclaredRecord]:
-    """Stream one shard's records back as ``(site, rsid, bits, rank)`` tuples."""
+    """Stream one shard's records back as ``(site, rsid, bits, ranks)`` tuples."""
     with open(path, encoding="utf-8") as fh:
         for line in fh:
-            chrom, pos_str, ref, alt, rsid, bits, rank = line.rstrip("\n").split("\t")
-            yield (chrom, int(pos_str), ref, alt), rsid, int(bits), int(rank)
+            chrom, pos, ref, alt, rsid, bits, declared, undeclared = line.rstrip("\n").split("\t")
+            yield (chrom, int(pos), ref, alt), rsid, int(bits), (int(declared), int(undeclared))
 
 
-def _first_named_rsid(group: Iterator[_DeclaredRecord]) -> tuple[str, int, int]:
+def _record_line(
+    site: tuple[str, int, str, str], rsid: str, bits: int, ranks: tuple[int, int]
+) -> str:
+    chrom, pos, ref, alt = site
+    return f"{chrom}\t{pos}\t{ref}\t{alt}\t{rsid}\t{bits}\t{ranks[0]}\t{ranks[1]}\n"
+
+
+def _first_rank(a: int, b: int) -> int:
+    """The earlier of two ranks, either of which may be `_UNRANKED`."""
+    if a == _UNRANKED or b == _UNRANKED:
+        return max(a, b)
+    return min(a, b)
+
+
+def _first_named_rsid(group: Iterator[_DeclaredRecord]) -> tuple[str, int, tuple[int, int]]:
     """The first non-empty rsid in one shard-group, in merged (manifest) order, the
-    union of the group's declaration bits, and the first rank that read it."""
-    named, bits, first = "", 0, -1
-    for _site, rsid, seen, rank in group:
+    union of the group's declaration bits, and under each declaration the first rank."""
+    named, bits, declared, undeclared = "", 0, _UNRANKED, _UNRANKED
+    for _site, rsid, seen, (d, u) in group:
         bits |= seen
-        first = rank if first < 0 else min(first, rank)
+        declared, undeclared = _first_rank(declared, d), _first_rank(undeclared, u)
         if rsid and not named:
             named = rsid
-    return named, bits, first
+    return named, bits, (declared, undeclared)
 
 
 def _reduce_worker(task: tuple[str, tuple[str, ...]]) -> str:
@@ -393,9 +412,7 @@ def _reduce_worker(task: tuple[str, tuple[str, ...]]) -> str:
     )
     with open(out_path_str, "w", encoding="utf-8") as fh:
         for site, group in itertools.groupby(merged, key=_pass1_record_site):
-            rsid, bits, rank = _first_named_rsid(group)
-            chrom, pos, ref, alt = site
-            fh.write(f"{chrom}\t{pos}\t{ref}\t{alt}\t{rsid}\t{bits}\t{rank}\n")
+            fh.write(_record_line(site, *_first_named_rsid(group)))
     return out_path_str
 
 
@@ -490,7 +507,7 @@ def _flush_pass1_buffers(
     this chunk can never merge ahead of an earlier one (issue #194).
     """
     for (assembly, window), sites in sites_by_window.items():
-        records = [(site, rsid, bits, rank) for site, (rsid, bits, rank) in sites.items()]
+        records = [(site, rsid, bits, (d, u)) for site, (rsid, bits, d, u) in sites.items()]
         path = _write_pass1_shard(shard_dir, worker_idx, shard_idx, records)
         shard_idx += 1
         specs.append(ShardSpec((worker_idx, spill_idx), assembly, window, Path(path)))
@@ -508,19 +525,24 @@ def _buffer_pass1_variant(
 
     The first non-empty rsid for a site wins and a later empty rsid never
     clears it, matching the serial read; the site's declaration bits gather every
-    sighting's (`declaration_bits`), and its rank is the first source's that read it
-    (its manifest index). The bool lets ``_pass1_worker`` count distinct sites to
+    sighting's (`declaration_bits`), and under the sighting's own declaration its rank is
+    the first source's that read it so (its manifest index; a sighting of no declaration,
+    a 0.3 build's, ranks none). The bool lets ``_pass1_worker`` count distinct sites to
     enforce its spill bound without a second lookup.
     """
     existing = sites.get(variant.site)
     if existing is None:
-        sites[variant.site] = [variant.rsid or "", bits, rank]
-        return True
-    if not existing[0] and variant.rsid:
-        existing[0] = variant.rsid
+        existing = sites[variant.site] = [variant.rsid or "", 0, _UNRANKED, _UNRANKED]
+        new = True
+    else:
+        new = False
+        if not existing[0] and variant.rsid:
+            existing[0] = variant.rsid
     existing[1] |= bits
-    existing[2] = min(existing[2], rank)
-    return False
+    for column, bit in ((2, 1), (3, 2)):  # `declaration_bits`: 1 declared, 2 undeclared
+        if bits & bit:
+            existing[column] = _first_rank(existing[column], rank)
+    return new
 
 
 #: One map task: chunk rank, its sources, the shard directory, the window size,
@@ -747,7 +769,8 @@ def _map_reduce_windows(run: _MapRun, workers: int) -> dict[tuple[str, WindowKey
 
 def materialize_site_union(
     window_shards: WindowShards,
-    declarations: Callable[[str, tuple[str, int, str, str], int, int], None] | None = None,
+    declarations: Callable[[str, tuple[str, int, str, str], int, tuple[int, int]], None]
+    | None = None,
 ) -> tuple[dict[str, set[tuple[str, int, str, str]]], SiteNames]:
     """Read the final per-window shards into the in-memory site union.
 
@@ -756,16 +779,16 @@ def materialize_site_union(
     already sorted by site. Reading the shards here -- rather than letting the
     union set's hash order decide -- is what makes the rsid an ALID carries
     deterministic. ``declarations``, given (a 0.4.0 build's), is told each site with its
-    assembly, its declaration bits and its rank (the first source's that read it).
+    assembly, its declaration bits and its ranks under each declaration (`_DeclaredRecord`).
     """
     tuples_by_assembly: dict[str, set[tuple[str, int, str, str]]] = {}
     ranked: list[tuple[tuple[int, int], tuple[str, int, str, str], str, str]] = []
     for key in sorted(window_shards.shards):
         spec = window_shards.shards[key]
         sites = tuples_by_assembly.setdefault(key[0], set())
-        for site, rsid, bits, rank in iter_declared_shard(spec.path):
+        for site, rsid, bits, ranks in iter_declared_shard(spec.path):
             if declarations is not None:
-                declarations(key[0], site, bits, rank)
+                declarations(key[0], site, bits, ranks)
             sites.add(site)
             if rsid:
                 ranked.append((spec.rank, site, rsid, key[0]))

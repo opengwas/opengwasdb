@@ -32,6 +32,7 @@ from opengwasdb.store_reader.identity import (
 from opengwasdb.variants.axis import sorted_alids
 from opengwasdb.variants.reference import VariantReference
 from opengwasdb.variants.routing.cpra import (
+    ADMITS,
     CpraSettlement,
     SiteDeclarations,
     declaration_verdicts,
@@ -327,6 +328,29 @@ class VariantRouting:
         return table
 
 
+def _admitted_ranks(
+    lifted: Collection[SourceKey],
+    ranks: Mapping[tuple[SourceKey, bool], int],
+    verdicts: Callable[[SourceKey], int],
+) -> dict[SourceKey, int]:
+    """Each lifted site's rank among the placements that reached its CPRA (spec §4.0): the
+    first under a declaration that admits it, never under one that dropped it."""
+    out: dict[SourceKey, int] = {}
+    for site in lifted:
+        verdict = verdicts(site)
+        admitted = [
+            ranks[(site, declared)] for declared in (True, False)
+            if verdict & ADMITS[declared] and (site, declared) in ranks
+        ]
+        if not admitted:
+            raise ValueError(
+                f"{raw_site_key(site)} was routed, but no source read it under a "
+                "declaration that admits it: it has no rank of its own (spec §4.0, #517)"
+            )
+        out[site] = min(admitted)
+    return out
+
+
 def _observed_by_lift(
     observed: Mapping[SourceKey, str],
     lifted: Collection[SourceKey],
@@ -448,7 +472,7 @@ def _route_by_union(
     exist, and a site placed on none of them is off its axis, as an off-panel
     variant is to a two-pass build. A reference that names rsids names those
     variants, and the sources name the rest (issue #258)."""
-    ranks: dict[SourceKey, int] = {}
+    ranks: dict[tuple[SourceKey, bool], int] = {}
     placed, rsid_by_site, supplied = _place_union_pass(
         union_pass, authority,
         None if cpra is None else cpra.genome,
@@ -459,7 +483,7 @@ def _route_by_union(
     if cpra is not None:
         placed = _settled(placed, cpra)
         verdicts = declaration_verdicts(cpra.declarations, placed.blocked)
-        lift_ranks = {site: ranks[site] for site in placed.lifted}
+        lift_ranks = _admitted_ranks(placed.lifted, ranks, verdicts)
     reference = authority.reference if isinstance(authority, FromReference) else None
     names = union_names(
         rsid_by_site.without(placed.dropped, collided_sites(placed.collisions)),
@@ -489,13 +513,13 @@ def _place_union_pass(
     authority: LiftedUnion | FromReference,
     sequence: ReferenceSequence | None = None,
     declarations: object = None,
-    ranks: dict[SourceKey, int] | None = None,
+    ranks: dict[tuple[SourceKey, bool], int] | None = None,
 ) -> tuple[UnionPlacement, SiteNames, SuppliedCoordinates]:
     """Pass 1's union placed on GRCh38: the placement, each site's first-named rsid, and
     the coordinates the union read, recorded before anything is placed (#261). On a CPRA
     routing, ``declarations`` that are a `SiteDeclarations` are noted from Pass 1's reads
     (each source's own declaration of each site, spec §4.0), every sighting must say its
-    own, and ``ranks`` is given each lifted site's rank (`_UnionPass.sites`)."""
+    own, and ``ranks`` is given each lifted site's rank by declaration (`_UnionPass.sites`)."""
     notes = None
     if sequence is not None and isinstance(declarations, SiteDeclarations):
         notes = declarations
@@ -602,18 +626,22 @@ class _UnionPass:
     def sites(
         self,
         declarations: SiteDeclarations | None = None,
-        ranks: dict[SourceKey, int] | None = None,
+        ranks: dict[tuple[SourceKey, bool], int] | None = None,
     ) -> tuple[dict[str, set[SourceKey]], SiteNames]:
         """The site union by assembly, and each site's first-named rsid in
         ``(rank, site)`` order. ``declarations``, given, is noted with each site's, and
         every sighting must say its own (#517); ``ranks``, given, is filled with each
-        site off GRCh38's rank, the manifest index of the first source that read it."""
+        site off GRCh38's rank under each declaration it was read under, the manifest
+        index of the first source that read it so."""
 
-        def noted(assembly: str, site: SourceKey, bits: int, rank: int) -> None:
+        def noted(assembly: str, site: SourceKey, bits: int, by: tuple[int, int]) -> None:
             if declarations is not None:
                 declarations.note_bits(site, bits)
             if ranks is not None and assembly != "hg38":
-                ranks[site] = min(rank, ranks.get(site, rank))
+                for declared, rank in zip((True, False), by, strict=True):
+                    if rank >= 0:
+                        held = ranks.get((site, declared), rank)
+                        ranks[(site, declared)] = min(rank, held)
 
         listen = declarations is not None or ranks is not None
         result: tuple[dict[str, set[SourceKey]], SiteNames] = consume_shards(
