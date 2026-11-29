@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
@@ -583,6 +584,17 @@ _VERSIONED: Final = {
     "software.zstd": "0.2.0",
 }
 
+#: `adjustment.pc_check_from`, which only a build of Y or MT alone that borrowed the main
+#: Store's PC Check records (ld-store §7; ADR 0109, D5): checked whenever it is there.
+_BORROWED: Final = {
+    "adjustment.pc_check_from.kind": "store_kind",
+    "adjustment.pc_check_from.panel_id": "str",
+    "adjustment.pc_check_from.ancestry": "str",
+    "adjustment.pc_check_from.samples_sha256": "str",
+    "adjustment.pc_check_from.format_version": "str",
+    "adjustment.pc_check_from.provenance_sha256": "sha256",
+}
+
 #: Each entry of the PC Check's `scan`, one per PC of the PC File (ld-store §7).
 _SCAN_ENTRY: Final = {
     "pc": "str",
@@ -608,6 +620,8 @@ _TYPES: Final[dict[str, Callable[[object], bool]]] = {
     "strings": lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v),
     "hashes": lambda v: isinstance(v, dict) and all(isinstance(x, str) for x in v.values()),
     "kind": lambda v: v in ("genotypes", "ld_matrix"),
+    "store_kind": lambda v: v in ("ld_store", "genotype_store"),
+    "sha256": lambda v: isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) is not None,
 }
 
 
@@ -663,6 +677,28 @@ def _scan_problems(provenance: dict[str, Any]) -> _Problems:
                 yield f"adjustment.pc_check.scan[{i}].{key}", problem
 
 
+def borrowed_problems(provenance: dict[str, Any]) -> _Problems:
+    """A borrowed PC Check's record (ld-store §7; ADR 0109, D5): `pc_check_from` an object of its
+    six keys, and beside it the check it names and the PC File it judged, never null."""
+    origin = _lookup(provenance, "adjustment.pc_check_from")
+    if origin is _MISSING:
+        return
+    if not isinstance(origin, dict):
+        yield "adjustment.pc_check_from", f"{origin!r:.80} is not an object (ld-store §7)"
+        return
+    for key, kind in _BORROWED.items():
+        problem = _key_problem(kind, _lookup(provenance, key), _Context())
+        if problem is not None:
+            yield key, problem
+    for key in ("adjustment.pc_check", "adjustment.pc_file"):
+        if not isinstance(_lookup(provenance, key), dict):
+            yield (
+                key,
+                "not an object, but adjustment.pc_check_from says the check was borrowed: it is "
+                "recorded with the check and the PC File it judged (ld-store §7)",
+            )
+
+
 def _quantile_problems(provenance: dict[str, Any]) -> _Problems:
     """The five quantiles §7 names in `pc_diagnostic.near_100kb_change`."""
     change = _lookup(provenance, "pc_diagnostic.near_100kb_change")
@@ -706,6 +742,7 @@ def _provenance_complete(store: _Store) -> _Problems:
                 yield key, problem
     yield from _scan_problems(provenance)
     yield from _quantile_problems(provenance)
+    yield from borrowed_problems(provenance)
 
 
 @_rule("provenance.encoding")

@@ -35,6 +35,7 @@ field is recorded in the store's provenance (`ld-store.md` §7).
 | `mac_min` | int | 20 | the minor allele count floor (§6), on the autosomes and X |
 | `mac_min_haploid` | int | 10 | the minor allele count floor on Y and MT, where every sample carries one copy (§6; owner, 28 November 2026, #519 D6). Provenance records it in `variant_filters.ploidy` |
 | `info_min` | float or None | 0.8 | the INFO floor (§6); None for a sequenced panel, explicitly |
+| `pc_check_from` | path or None | None | the ancestry's main Store, LD or Genotype, whose passed PC Check a build of Y or MT alone records in place of running one (§8; owner, 29 November 2026, ADR 0109 D5). Refused at k = 0 and on a build holding an autosome |
 | `t_partner` | float | — | **From format 0.2.0**, the r² a pair within `near_bp` (3 Mb) must reach to be in the store's **Partner Rows**: the **Partner Threshold** (`ld-store.md` §5, §7; `docs/spec/partner-rows.md` §3). There is no default: a build without one is refused, naming it. It MUST be ≤ t_far, and a build given a larger one is refused, naming both values. 0.01 for the five HGDP+1kGP panels; 0.001 for UK Biobank EUR, where it equals t_far. Provenance records it as `t_partner` |
 
 There is **no call-rate field**: genotypes must be complete (§7). A missing call is a refusal,
@@ -274,6 +275,22 @@ it holds no missing or unphased call (§10).
 The builder runs the PC Check on every PC File before PC Adjustment, so it judges any PC File,
 whatever made it (ADR 0088, decision 5). It asks whether a PC is a **local** axis, one stretch
 of genome such as an inversion or the MHC, rather than ancestry.
+
+**A build of Y or MT alone borrows the check** (owner, 29 November 2026; ADR 0109, D5). It has no
+autosomal window, so the check cannot run on it: a real EUR Y build was refused, "the PC Check
+found no 4 Mb window". Given `pc_check_from`, the ancestry's main Store, such a build runs no
+check: it regresses out the covariates that Store's check chose, read from its own PC File, and
+records that check and the Store it came from (`ld-store.md` §7, `adjustment.pc_check_from`).
+It is refused, naming the field, when the main Store's `adjustment.pc_file.sha256`,
+`adjustment.k_target`, `adjustment.k_min` or `panel.ancestry` is not this build's; and refused
+when that Store ran no check (k = 0, or an import), when its recorded check did not pass (fewer
+than `k_min` PCs kept, or covariates other than the first up to `k_target` kept), and when its
+check is itself borrowed. "Passed" is the check's own rule (`pc_check.choose`): at least `k_min`
+PCs kept, the covariates the first up to `k_target` of them. Only a Variant Set of exactly Y or
+exactly MT borrows: any other, X alone included, runs its own check and is refused a borrowed
+one. On real EUR (29 November 2026), a Genotype Store of chr22 alone at k = 10
+passed the check over 21 windows, dropping no PC, and the EUR Y Store (264 males, 905 variants)
+borrowed it.
 
 **The rule** (the owner's, 7 November 2026). PC j is local, and dropped from the covariates,
 when all three hold:
@@ -599,6 +616,33 @@ reads it.
   store is validated and atomically renamed to OUT, which must not exist.
   WORK and OUT must be on the same filesystem. Keep WORK until publication
   succeeds; afterwards its staging stores may be removed without harming OUT.
+- `--join-onto STORE` joins the import onto a published or joined LD Store, read only, into
+  a new Store at OUT holding that Store's chromosomes and the imported ones (owner, 29 November
+  2026: Pan-UKB EUR's X onto the published autosomes; ADR 0109, decision 11). Before anything
+  is planned, STORE is judged by the join's own rule against what the import writes: its
+  `reference_assembly`, `panel.n`, `adjustment.k`, `encoding.r_scale`, `adjustment.covariates`,
+  `encoding`, `near_bp`, `t_far`, `t_partner`, `panel`, `adjustment` and `source.kind` must be
+  the import's, and its `variant_filters` may differ only as below; each mismatch is refused
+  naming the field (a `variant_filters` sub-field included) and both values; an imported
+  chromosome STORE already holds is refused. Every chromosome is imported at STORE's `far_bp`,
+  not at its own radius, and one whose radius falls short is refused (one far_bp per store).
+  STORE's path and `provenance_sha256` join WORK's identity. The join reads STORE's closed
+  chromosomes, several to one store, copying their variant rows and hard-linking their
+  component files into directories it makes new, at the default mode: no directory mode is
+  copied and no linked file is `chmod`-ed, so a retry can remove a failed join's output and
+  STORE's modes and bytes never change. A symlink in a source, file or directory, is refused by
+  path, and a directory the join cannot read raises rather than being skipped. A refusal names
+  which side holds which value ("the Store has 10, the import 20"). STORE and OUT must be on one
+  filesystem. A
+  closed store's `variant_filters` may differ from the joined one only in `autosomes_only` and
+  in `ploidy`'s `chromosomes`, and only as the chromosomes held say (a store of the autosomes
+  alone has no `ploidy` and says true; one with a `ploidy` says false), so the autosomes'
+  `autosomes_only` true joins X's `ploidy`; the
+  joined record is over every chromosome held, and `provenance.ploidy` holds it to the store.
+  The joined provenance keeps STORE's `source.sha256` and `source.description` and adds the
+  import's: per-chromosome radii and losses merged, a pin or setting whose value differs keyed
+  `<key>:<chromosomes>` (such as `variants:X`), and `joined_onto`, STORE's `provenance_sha256`
+  and chromosomes. `variants_dropped` and the counts are STORE's plus the import's.
 
 Provenance records `source.kind = ld_matrix`. Its `source.description` is a
 JSON object naming the source URL, licence, producer commit, transformation,

@@ -20,11 +20,18 @@ Each decision below is marked with who took it:
   a `clumps` attribute without `ld_stores_y` is valid (decision 5). On 28 November 2026: the
   HGDP+1kGP X, Y and MT references ship as Genotype Stores, so a Y Store may be one (decision
   14). On 29 November 2026: a completion panel's Y and MT are converted from the run's own
-  unrelated keep, and the AMR panel gets Y and MT (decision 15).
+  unrelated keep, and the AMR panel gets Y and MT (decision 15); and MT clumps against an MT
+  Store of its own, as Y does, with `ld_stores_mt` always written and optional when read
+  (decision 5).
+- **Ruled by the owner, 29 November 2026:** a Store of Y or MT alone records the ancestry's
+  main Store's passed PC Check in place of running one (decision 6); and, choosing option B of
+  the R3 costing, Pan-UKB EUR's X reaches a Store Release by an X import joined onto the
+  published autosomes, read only (decision 11).
 - **Taken in implementation**, open to review: where sex comes from (decision 4), the zones'
   bounds (decision 2), the Y Store's refusals, the `ld_stores_y` key and that the step always
   writes it (decision 5), the conversion's owner and subcommands and where its drops go in
-  provenance (decision 13), and `males`/`females` null when sex is unknown (decision 8).
+  provenance (decision 13), `males`/`females` null when sex is unknown (decision 8), and that a
+  Y or MT row without its store is marked absent rather than given to the LD Store (decision 5).
 
 What this ADR changes in other documents:
 
@@ -39,12 +46,14 @@ What this ADR changes in other documents:
   - §10 gains the X, Y and MT conversions, and the Y and MT rules.
 - `docs/spec/ld-store.md`:
   - §1: the builder builds X, Y and MT.
-  - §7: `variant_filters.autosomes_only` and `variant_filters.ploidy`, with `conversions`.
+  - §7: `variant_filters.autosomes_only` and `variant_filters.ploidy`, with `conversions`; and
+    `adjustment.pc_check_from`, a borrowed PC Check's Store (decision 6).
   - §12: a new rule, `provenance.ploidy`.
 - `docs/spec/store-format.md`:
   - §13: X, Y and MT panel blocks lie in one ploidy zone.
-  - §18.1: the Y Store, and the `clumps` attribute's `ld_stores_y`, which may be absent.
-- `CONTEXT.md` gains **Y Store**.
+  - §18.1: the Y Store and the MT Store, and the `clumps` attribute's `ld_stores_y` and
+    `ld_stores_mt`, either of which may be absent.
+- `CONTEXT.md` gains **Y Store** and **MT Store**.
 
 ## Context
 
@@ -189,12 +198,50 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
      was clumped with no Y Store, so its Y rows are absent, and `clumps.greedy` holds that no Y
      row of an ancestry without a recorded Y Store is clumped.
    - Until a Y Store is built, Y rows clump `absent`: the LD Store holds no Y.
+   - **MT clumps the same way** (*taken by the orchestrator*, 29 November 2026). MT's keep is
+     the unrelated keep less the samples with no chrM call (decision 13), another sample axis,
+     so MT cannot sit in the ancestry's LD Store either. An **MT Store** holds chromosome MT
+     alone, from that keep, of either sex. `opengwasdb clump --ld-store-mt ANCESTRY=PATH` takes
+     it; the `clumps` attribute records it under `ld_stores_mt`, always written (`{}` when
+     none) and optional when read; and the three rules hold it as they hold `ld_stores_y`
+     (`validate --ld-store-mt`). It is refused for an ancestry with no LD Store, when its ploidy
+     record is not chromosomes `["MT"]`, and when its `r_scale` is not its ancestry's LD
+     Store's.
+   - **One owner.** Y and MT are one code path parameterised by the chromosome
+     (`opengwasdb.clumps.HaploidChromosome`): the opening, the judging (males-only for Y
+     alone), the routing of rows, the attribute and the rules.
+   - **A Y or MT row goes to its store alone** (*taken in implementation*). Without one it is
+     marked absent and is not given to the LD Store, so the step agrees with `clumps.greedy`,
+     which allows no clumped Y or MT row without its store. An `--ld-store` whose ploidy
+     record names Y or MT is refused, naming the store, the chromosome and `--ld-store-y` or
+     `--ld-store-mt`: its rows would otherwise go quietly absent where 0.29.0 clumped them
+     (standards review of round 1). This changes no result for Y or MT: no LD Store holds Y or MT: all six under `/data/opengwasdb/ld-stores/` (the five HGDP+1kGP v2 Genotype Stores and panukb-EUR-k15) record `autosomes_only` true and hold chromosomes 1–22 alone (verified 29 November 2026).
    - A completion block of Y that spans one of Y's PARs is refused, as one across an X PAR
      boundary is (`ploidy.span_zone`).
 
 6. **D5: PCs stay autosomal.** *Ruled by the owner.*
    - The PC Check scans the autosomes only.
    - The covariates chosen there are regressed out of every chromosome, X, Y and MT included.
+   - **A Store of Y or MT alone borrows the main Store's check.** *Ruled by the owner, 29
+     November 2026* (#519). Such a Store has no autosomal window, so the PC Check cannot run on
+     it: a real EUR Y build stopped with "the PC Check found no 4 Mb window". Y and MT regress
+     out the same autosomal PCs (k = 10). In place of running the check, a build of Y alone or
+     MT alone is given the ancestry's main Store (`BuildInputs.
+     pc_check_from`, `opengwasdb ld build --pc-check-from`) and records that Store's passed
+     check, never a fresh result:
+     - `adjustment.pc_check` is the main Store's record, `adjustment.covariates` the PCs it
+       chose, read from this build's PC File, and `adjustment.pc_check_from` names the Store:
+       its kind, panel, ancestry, `samples_sha256`, `format_version` and `provenance_sha256`.
+     - The main Store's PC File SHA-256, `k_target`, `k_min` and ancestry must be this build's;
+       each mismatch is refused, naming the field.
+     - Refused as lenders: a Store that ran no check (k = 0, or an import), one whose recorded
+       check did not pass (fewer than `k_min` PCs kept, or covariates not the first kept), and
+       one whose check is itself borrowed. "Passed" is the PC Check's own rule
+       (`pc_check.choose`), its one owner. Refused as borrowers: any build whose chromosomes
+       are not exactly Y or exactly MT (X alone included, which the ruling does not name), and
+       a build at k = 0.
+     - `provenance.complete` holds `pc_check_from` to its shape, and to a check and a PC File
+       beside it. The rule, the record's keys and the refusals are *taken in implementation*.
 
 7. **D6: MAC floors.** *Ruled by the owner.*
    - Y and MT: `mac_min_haploid`, 10 by default.
@@ -251,6 +298,21 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
     The import therefore records `male_x_coding` 0/2, with the evidence beside it. Our measurement
     shows 0/2 with and without sex as a covariate agree to |Δr| ≤ 0.011. A variant that lifts into
     a GRCh38 PAR is lost and counted (`liftover_into_par`).
+
+    **How X reaches a Store Release** (*the owner chose option B*, 29 November 2026, from the
+    costing in #519's MT report). The importer cannot append X to panukb-EUR-k15's import, whose
+    work directory is gone. So X is imported alone (`variants-X.tsv.bgz`, its 2,714 parts) and
+    joined, by `opengwasdb ld import --join-onto`, onto the published autosomes, read only and
+    by hard links, into a new Store at a new path (build-inputs §12). X is written at the
+    autosomes' far_bp, 8,032,456, not its own radius. The mechanism, its refusals and the merged
+    provenance are *taken in implementation*. The join owns the rule for whether two stores
+    match (`joining.shared_problem`, `joining.source_problem`): the import asks it of the
+    published Store before planning, so a mismatch, a `variant_filters` sub-field included, is
+    refused with its field and both values before X is read. The join makes its directories new
+    and writable and never copies a mode: the published Store's directories are read-only, and
+    its files, shared inodes, are never `chmod`-ed. The real import and join are gated on the owner's
+    approval. A Store clumped against panukb-EUR-k15 is clumped again against the new one,
+    whose `provenance_sha256` differs.
 
 12. **D2: MT is hard calls from the gnomAD v3.1.2 HGDP+1kGP callset's sparse MatrixTable.**
     *Ruled by the owner*, except the depth floor, which is *taken by the orchestrator; the owner
@@ -347,7 +409,9 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
 ## Consequences
 
 - `opengwasdb ld build` builds X, Y and MT. `BuildInputs` gains `mac_min_haploid` and the CLI
-  gains `--mac-min-haploid`, both public API changes. `scripts/ld/build_hgdp1kgp.py` converts X,
+  gains `--mac-min-haploid`, both public API changes. `BuildInputs` gains `pc_check_from` and
+  the CLI `--pc-check-from` (decision 6), additions: a Y or MT build at k > 0 that was refused
+  for want of a window now runs given the main Store. `scripts/ld/build_hgdp1kgp.py` converts X,
   Y and MT, Y and MT through `opengwasdb.ld.build.haploid`.
 - **Public API changes approved by the owner (28 November 2026, stage 3b):**
   `variant_set(filesets, settings, samples: alleles.Sexes)`, whose samples argument carries the
@@ -355,11 +419,16 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
   `ploidy` is now typed `Ploidy`. `alleles.counts` takes missing dosages.
 - **New CLI subcommands:** `opengwasdb ld convert Y|MT` and `opengwasdb ld mt-calls` (decision 13).
   This is a CLI surface change for opengwasdb-stores' documentation too.
-- The Pan-UKB importer reads X (`importing/lift.py`) and records its ploidy.
-- `opengwasdb clump` and `validate` gain `--ld-store-y`; the `clumps` attribute gains
-  `ld_stores_y` (store-format §18.1). 15 published Stores carry Clumps without it; they stay
-  valid (decision 5), so no release is affected. `opengwasdb clump`'s JSON output gains
-  `ld_stores_y`, a CLI output change for opengwasdb-stores' documentation.
+- The Pan-UKB importer reads X (`importing/lift.py`) and records its ploidy. `ImportInputs`
+  gains `join_onto` and `opengwasdb ld import` gains `--join-onto` (decision 11), additions;
+  `StoreWriter.join` accepts a closed store of several chromosomes and names the field of any
+  mismatch.
+- `opengwasdb clump` and `validate` gain `--ld-store-y` and `--ld-store-mt`; the `clumps`
+  attribute gains `ld_stores_y` and `ld_stores_mt` (store-format §18.1). 15 published Stores
+  carry Clumps without them; they stay valid (decision 5), so no release is affected.
+  `opengwasdb clump`'s JSON output gains `ld_stores_y` and `ld_stores_mt`, a CLI output change
+  for opengwasdb-stores' documentation. `compute_clumps`, `write_clumps` and `group_attribute`
+  require `mt_stores` as they require `y_stores`.
 - Remaining, each needing the owner's approval with its cost: the X/PAR/Y/MT blocks generator and
   the opengwasdb-stores `tools/ld-panel/` changes (sex into membership, `--update-sex`, PAR on X,
   per-copy EAF and MAC, X/Y/MT regions, `int(chrom)` fixes); ogquery's `VariantFilters` TypedDict

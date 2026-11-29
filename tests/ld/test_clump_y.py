@@ -71,10 +71,16 @@ def mapped(stores: dict[str, Path]) -> Iterator[dict[str, MappedLDStore]]:
 def _slice(stores: dict[str, Path]) -> tuple[Slice, Identity]:
     """A clump slice of the first `ROWS` X variants and the first `ROWS` Y variants, X first,
     strongest first within each."""
-    x = table(stores["genome"])
-    y = table(stores["y"])
-    names = [*x.alid.tolist()[:ROWS], *y.alid.tolist()[:ROWS]]
-    chrom = np.array(["X"] * ROWS + ["Y"] * ROWS, dtype=object)
+    return slice_of(stores["genome"], "X", stores["y"], "Y")
+
+
+def slice_of(first: Path, first_chrom: str, second: Path, chrom: str) -> tuple[Slice, Identity]:
+    """A clump slice of the first `ROWS` `first_chrom` variants of `first` and the first `ROWS`
+    `chrom` variants of `second`, in that order, strongest first within each."""
+    x = [a for a in table(first).alid.tolist() if a.startswith(f"{first_chrom}:")]
+    y = [a for a in table(second).alid.tolist() if a.startswith(f"{chrom}:")]
+    names = [*x[:ROWS], *y[:ROWS]]
+    chromosome = np.array([first_chrom] * ROWS + [chrom] * ROWS, dtype=object)
     position = np.array([int(a.split(":")[1]) for a in names], dtype=np.int64)
     n = len(names)
     part = Slice(
@@ -85,7 +91,7 @@ def _slice(stores: dict[str, Path]) -> tuple[Slice, Identity]:
         identity=np.arange(n, dtype=np.int64),
     )
     identity = Identity(
-        chromosome=chrom,
+        chromosome=chromosome,
         position=position,
         sorted_alid=np.array(names, dtype=object),
         swapped=np.zeros(n, dtype=bool),
@@ -223,10 +229,16 @@ def test_a_males_only_genotype_store_is_a_y_store(
 def _dense_of_x_and_y(stores: dict[str, Path], path: Path) -> Path:
     """A Dense Store of one EUR Analysis holding `_slice`'s X and Y rows at a z that clears
     5e-8, strongest first."""
+    _, identity = _slice(stores)
+    return dense_of(identity, path, _assembly(stores["y"]))
+
+
+def dense_of(identity: Identity, path: Path, assembly: str) -> Path:
+    """A Dense Store of one EUR Analysis holding the rows of a slice's `identity` at a z that
+    clears 5e-8, strongest first."""
     from clump_stores import Record, Row, _batch, set_ancestry
     from dense_sources import build_dense_from_records
 
-    _, identity = _slice(stores)
     z = np.linspace(40.0, 6.0, len(identity.sorted_alid))
     rows = []
     for alid, value in zip(identity.sorted_alid, z, strict=True):
@@ -236,9 +248,9 @@ def _dense_of_x_and_y(stores: dict[str, Path], path: Path) -> Path:
         [Record("a", row) for row in rows],
         path,
         batch=_batch,
-        store_id="clump-y",
-        release_id="clump-y-obs",
-        reference_assembly=_assembly(stores["y"]),
+        store_id=f"clump-{path.stem}",
+        release_id=f"clump-{path.stem}-obs",
+        reference_assembly=assembly,
     )
     set_ancestry(path, {"a": "EUR"})
     return path
