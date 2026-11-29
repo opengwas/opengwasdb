@@ -976,3 +976,25 @@ def test_the_proof_refuses_a_source_name_kept_where_the_increment_recorded_a_dis
     found = list(splice_proof._prove_names(plan, kept))
     assert len(found) == 1 and found[0].startswith(f"names: {alid}"), found
     assert list(splice_proof._prove_names(plan, replaced["path"])) == []
+
+
+def test_an_add_onto_an_empty_kept_table_keeps_the_added_buffers() -> None:
+    """Either side empty: the other is the table, no copy (#522 fix round 2, 9)."""
+    from opengwasdb.layouts.hybrid.splice_add import merged_entries
+
+    added = (np.array([2, 4], np.int64), np.array([0.2, 0.4], np.float32))
+    out = merged_entries((np.empty(0, np.int64), np.empty(0, np.float32)), added)
+    assert out[0] is added[0] and out[1] is added[1]
+
+
+def test_the_merge_fills_one_output_in_bounded_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kept entries are placed a bounded chunk at a time, never with a table-length mask:
+    with the chunk at 2, a 7-entry kept side merges correctly."""
+    from opengwasdb.layouts.hybrid import splice_add
+
+    monkeypatch.setattr(splice_add, "_MERGE_CHUNK", 2)
+    kept = (np.array([1, 3, 5, 7, 9, 11, 13], np.int64), np.arange(7, dtype=np.float32))
+    added = (np.array([0, 6, 14], np.int64), np.array([-1, -2, -3], np.float32))
+    keys, values = splice_add.merged_entries(kept, added)
+    assert keys.tolist() == [0, 1, 3, 5, 6, 7, 9, 11, 13, 14]
+    assert values.tolist() == [-1, 0, 1, 2, -2, 3, 4, 5, 6, -3]

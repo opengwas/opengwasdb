@@ -689,22 +689,31 @@ def _held_entries(
     return keys, np.asarray(held[index_name.replace("_index", "_value")][:], dtype=np.float32)
 
 
+#: Kept entries placed at a time by `merged_entries`: its scratch, whatever the table's size.
+_MERGE_CHUNK = 10_000_000
+
+
 def merged_entries(
     kept: tuple[np.ndarray, np.ndarray], added: tuple[np.ndarray, np.ndarray]
 ) -> tuple[np.ndarray, np.ndarray]:
     """A Dense table's kept entries and the new columns', in key order: the two interleave
-    row by row. Both arrive sorted, so they are merged into one output, never
-    concatenated and re-sorted; with nothing added, the kept buffers are the table, as the
-    one-buffer re-key wrote them (ADR 0109 §13)."""
+    row by row. Either side empty, the other is the table, as given, never copied. Else
+    both arrive sorted and are merged into one output pair: each added entry goes where
+    its key falls, and the kept entries follow a bounded chunk at a time, so the scratch
+    is the added side's positions and one chunk's, never a table-length mask (ADR 0109
+    §13's one-buffer re-key)."""
     if not len(added[0]):
         return kept
+    if not len(kept[0]):
+        return added
     n = len(kept[0]) + len(added[0])
-    at = np.searchsorted(kept[0], added[0]) + np.arange(len(added[0]))
     keys, values = np.empty(n, np.int64), np.empty(n, np.float32)
-    mine = np.zeros(n, dtype=bool)
-    mine[at] = True
+    at = np.searchsorted(kept[0], added[0]) + np.arange(len(added[0]))
     keys[at], values[at] = added
-    keys[~mine], values[~mine] = kept
+    for lo in range(0, len(kept[0]), _MERGE_CHUNK):
+        chunk = kept[0][lo : lo + _MERGE_CHUNK]
+        to = np.arange(lo, lo + len(chunk)) + np.searchsorted(added[0], chunk)
+        keys[to], values[to] = chunk, kept[1][lo : lo + len(chunk)]
     return keys, values
 
 
