@@ -39,11 +39,13 @@ OWN_TOP = {"build", "BuildInputs", "validate", "Finding", "__version__"}
 #: Each opengwasdb module that re-exports an ogquery module's read side, and the names it keeps
 #: as its own though ogquery has the same name: `REncoding`, opengwasdb's subclass carrying the
 #: build members.
+#: `Ploidy`: opengwasdb's extends ogquery's (>= 0.7) with `conversions`; #462 replaces it with a
+#: re-export of ogquery's plus `conversions` as `NotRequired`.
 MIXED = {
-    "opengwasdb.ld.format": {"REncoding"},
+    "opengwasdb.ld.format": {"REncoding", "Ploidy"},
     "opengwasdb.ld.format.encoding": {"REncoding"},
     "opengwasdb.ld.format.geometry": set(),
-    "opengwasdb.ld.format.provenance": set(),
+    "opengwasdb.ld.format.provenance": {"Ploidy"},
     "opengwasdb.ld.genotypes": set(),
     "opengwasdb.ld.genotypes.adjust": set(),
     "opengwasdb.ld.query": set(),
