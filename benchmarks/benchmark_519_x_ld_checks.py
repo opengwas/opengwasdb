@@ -24,6 +24,7 @@ Seeded (--seed). No plink2 yardstick: the Pan-UKB genotypes are not on this host
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import sys
 import time
@@ -234,26 +235,9 @@ def x_clumping(new: LDStore, rng: np.random.Generator, scan: dict[str, Any]) -> 
     return out
 
 
-def _alleles_match(hit: str, ref: str, alt: str) -> bool:
-    """Whether a sorted ALID `X:pos:a:b` spells the row's alleles, on either strand."""
-    _, _, a, b = hit.split(":")
-    comp = str.maketrans("ACGT", "TGCA")
-    return {a, b} in ({ref, alt}, {ref.translate(comp)[::-1], alt.translate(comp)[::-1]})
-
-
-def absent_reasons(names: list[str], positions: np.ndarray) -> dict[str, Any]:
-    """Sort each absent non-PAR X hit against Pan-UKB's own list, row by row, by the rows' own
-    hg19 positions and alleles (never by inverting the chain):
-
-    - `lifted_and_kept_still_absent`: a row the lift kept spells the hit's ALID: a defect;
-    - `in_list_dropped_by_lift`: a row the lift dropped, at the hit's mapped position, or at the
-      hg19 position its neighbours' lift offset implies, spells the hit's alleles;
-    - `lifted_row_other_alleles` / `list_position_other_alleles`: a row lifted to the hit's
-      position, or sits at the implied hg19 position, but with other alleles;
-    - `not_in_panukb_list`: none of these.
-    """
-    import bisect
-
+@functools.cache
+def _panukb_rows() -> tuple[Any, ...]:
+    """Every Pan-UKB chrX row lifted as the import lifts it, once per process."""
     from opengwasdb.ld.build.importing import lift as importer
 
     lifter = importer.optional_module("pyliftover").LiftOver(str(CHAIN))
@@ -282,6 +266,30 @@ def absent_reasons(names: list[str], positions: np.ndarray) -> dict[str, Any]:
                 kept[got.alid] += 1
     offsets.sort()
     keys = [t for t, _ in offsets]
+    return kept, at_target, at_source, offsets, keys, n_rows, n_lost, reasons
+
+
+def _alleles_match(hit: str, ref: str, alt: str) -> bool:
+    """Whether a sorted ALID `X:pos:a:b` spells the row's alleles, on either strand."""
+    _, _, a, b = hit.split(":")
+    comp = str.maketrans("ACGT", "TGCA")
+    return {a, b} in ({ref, alt}, {ref.translate(comp)[::-1], alt.translate(comp)[::-1]})
+
+
+def absent_reasons(names: list[str], positions: np.ndarray) -> dict[str, Any]:
+    """Sort each absent non-PAR X hit against Pan-UKB's own list, row by row, by the rows' own
+    hg19 positions and alleles (never by inverting the chain):
+
+    - `lifted_and_kept_still_absent`: a row the lift kept spells the hit's ALID: a defect;
+    - `in_list_dropped_by_lift`: a row the lift dropped, at the hit's mapped position, or at the
+      hg19 position its neighbours' lift offset implies, spells the hit's alleles;
+    - `lifted_row_other_alleles` / `list_position_other_alleles`: a row lifted to the hit's
+      position, or sits at the implied hg19 position, but with other alleles;
+    - `not_in_panukb_list`: none of these.
+    """
+    import bisect
+
+    kept, at_target, at_source, offsets, keys, n_rows, n_lost, reasons = _panukb_rows()
     out: Counter[str] = Counter()
     detail: Counter[str] = Counter()
     for name, position in zip(names, positions, strict=True):
@@ -309,9 +317,9 @@ def absent_reasons(names: list[str], positions: np.ndarray) -> dict[str, Any]:
             "categories": dict(out), "dropped_by_lift_reasons": dict(detail)}
 
 
-def x_absent_split(new: LDStore) -> dict[str, Any]:
-    """Every distinct X variant of the 5e-8 tiers (OGS-00011): PAR or not, held or absent."""
-    _, tiers, _ = tiers_of("OGS-00011")
+def x_absent_split(new: LDStore, store: str) -> dict[str, Any]:
+    """Every distinct X variant of `store`'s 5e-8 tiers: PAR or not, held or absent."""
+    release, tiers, _ = tiers_of(store)
     ident = tiers.identity
     on_x = ident.chromosome == "X"
     pos, names = ident.position[on_x], ident.sorted_alid[on_x]
@@ -321,7 +329,8 @@ def x_absent_split(new: LDStore) -> dict[str, Any]:
     held = new.has(list(names))
     gone = pos[~held & ~par]
     classified = absent_reasons([str(n) for n in names[~held & ~par]], gone)
-    return {"classification_of_absent_non_par": classified,
+    return {"reference_assembly": release.manifest.reference_assembly,
+            "classification_of_absent_non_par": classified,
             "x_variants": int(on_x.sum()), "in_par": int(par.sum()),
             "absent": int((~held).sum()), "absent_in_par": int((~held & par).sum()),
             "absent_non_par": int((~held & ~par).sum()),
@@ -451,7 +460,8 @@ def main() -> int:
             n for n, e in scan.items()
             if e.get("x_distinct_variants") and list(e["assigned_ancestries"]) == ["EUR"])
         result["x_clumping"] = x_clumping(new, rng, scan)
-        result["x_absent_split_ogs00011"] = x_absent_split(new)
+        result["x_absent_split"] = {
+            name: x_absent_split(new, name) for name in ("OGS-00011", "OGS-00003", "OGS-00005")}
         result["par_and_ploidy"] = par_and_ploidy(new, rng)
         result["cost"] = cost(new, rng)
     result["load_samples"] = load.samples
