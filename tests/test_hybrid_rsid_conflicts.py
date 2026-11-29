@@ -501,6 +501,28 @@ class TestCheckpointedConflicts:
         assert resumed.rsid_conflicts == plain.rsid_conflicts
         assert _hybrid_axis_rsids(store) == _hybrid_axis_rsids(plain_store)
 
+    def test_resume_after_the_fold_keeps_the_variants_its_disputes_reached(
+        self, tmp_path, monkeypatch
+    ):
+        """`build_inputs.rsid_disputes` names the variants a disputed key reached, which a
+        splice withholds a name at (ADR 0109 §7): a run resumed after the fold harvests
+        nothing again, so the checkpoint keeps them, or the disputed blank would read as
+        an ordinary one."""
+        manifest, reference = _conflict_fixture(tmp_path, CONFLICT_ON)
+        plain_store = tmp_path / "plain.opengwasdb"
+        _build(manifest, reference, plain_store, on_rsid_conflict="drop")
+        store = tmp_path / "resumed.opengwasdb"
+        _crash_after_the_fold(monkeypatch, manifest, reference, store, on_rsid_conflict="drop")
+
+        _build(manifest, reference, store, on_rsid_conflict="drop", checkpoint=True, resume=True)
+
+        def disputes(release: Path) -> dict:
+            manifest = json.loads((release / "manifest.json").read_text())
+            return manifest["provenance"]["build_inputs"]["rsid_disputes"]
+
+        assert disputes(plain_store) == {"n_keys": 1, "alids": [CONFLICT_ON]}
+        assert disputes(store) == disputes(plain_store)
+
     def test_resume_under_a_different_policy_is_refused(self, tmp_path, monkeypatch):
         manifest, reference = _conflict_fixture(tmp_path, CONFLICT_OFF)
         store = tmp_path / "resumed.opengwasdb"

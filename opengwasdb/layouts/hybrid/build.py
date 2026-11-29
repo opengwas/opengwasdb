@@ -115,6 +115,7 @@ from opengwasdb.layouts.hybrid.checkpoint import (
     PROVENANCE_SOURCE,
     RESUME_FUNCTION,
     RSID_CONFLICTS,
+    RSID_DISPUTED,
     SE_OUT_OF_RANGE,
     CheckpointState,
     checkpoint_dir_for,
@@ -2062,7 +2063,7 @@ def _record_axis(
     write_str_map(state.path / PROVENANCE_SOURCE, inputs.hg38_to_source)
     write_str_map(state.path / PROVENANCE_RSID, prepared.names.rsid_by_alid)
     # A run resumed after the fold harvests nothing, so the count is kept here.
-    write_json(state.path / RSID_CONFLICTS, prepared.names.conflicts.as_dict())
+    _record_disputes(state, prepared.names)
 
 
 def _recorded_axis(state: CheckpointState | None) -> _FoldInputs | None:
@@ -2181,8 +2182,15 @@ def _drop_unassociated(
     if state is not None:
         # Read back only once the fold is marked, by `_recorded_prepared`.
         write_str_map(state.path / PROVENANCE_RSID, prepared.names.rsid_by_alid)
-        write_json(state.path / RSID_CONFLICTS, prepared.names.conflicts.as_dict())
+        _record_disputes(state, prepared.names)
     return prepared
+
+
+def _record_disputes(state: CheckpointState, names: RoutedNames) -> None:
+    """What the harvest found disputed, for a run resumed after the fold, which harvests
+    nothing again: the counts, and the variants the disputed keys reached (ADR 0109 §7)."""
+    write_json(state.path / RSID_CONFLICTS, names.conflicts.as_dict())
+    write_json(state.path / RSID_DISPUTED, {"alids": sorted(names.reached_by_dispute)})
 
 
 def _without_unassociated(
@@ -3466,6 +3474,8 @@ def _resume_requested(
     """
     checkpoint_dir = checkpoint_dir_for(options.out)
     recorded = _read_params(checkpoint_dir)
+    if options.increment_of is not None:
+        options.increment_of.require_identity(recorded.get("increment_of_identity"))
     require_matching_params(recorded, _build_params(manifest_path, options, defaults, overwrite))
     return resume_hybrid_build(checkpoint_dir, n_workers=options.n_workers)
 
@@ -3632,7 +3642,8 @@ def _recorded_prepared(
                 for alid, rsid in read_str_map(state.path / PROVENANCE_RSID).items()
                 if rsid
             },
-            _recorded_rsid_conflicts(state),
+            conflicts := _recorded_rsid_conflicts(state),
+            reached_by_dispute=_recorded_disputed(state, conflicts),
         ),
         dense_to_shared=dense_to_shared,
         spill_dir=state.spill_dir,
@@ -3681,6 +3692,23 @@ def _recorded_rsid_conflicts(state: CheckpointState) -> RsidConflicts:
             "again with --checkpoint."
         )
     return RsidConflicts(RsidConflictPolicy.REFUSE, None)
+
+
+def _recorded_disputed(state: CheckpointState, conflicts: RsidConflicts) -> frozenset[str]:
+    """The variants the first run's disputed keys reached. A checkpoint that predates the
+    record holds none: exact only where it counted no disputed key, and refused where
+    it counted any, since a disputed blank would then read as an ordinary one (§7)."""
+    path = state.path / RSID_DISPUTED
+    if path.exists():
+        return frozenset(read_json(path)["alids"])
+    if conflicts.n_keys:
+        raise FileNotFoundError(
+            f"The checkpoint at {state.path} counted {conflicts.n_keys} disputed rsid key(s) "
+            f"but holds no {RSID_DISPUTED}: the variants they reached are lost, and a run "
+            "resumed after the fold does not harvest again. Start the build again with "
+            "--checkpoint."
+        )
+    return frozenset()
 
 
 def _require_intact_plates(state: CheckpointState, n_analyses: int) -> None:
@@ -3807,6 +3835,9 @@ def _build_params(
         "source_assembly": defaults.source_assembly,
         "column_map": _column_map_param(defaults.column_map),
         "increment_of": None if options.increment_of is None else str(options.increment_of.path),
+        "increment_of_identity": (
+            None if options.increment_of is None else options.increment_of.identity()
+        ),
         "source_record": None if options.increment_of is None else options.increment_of.record,
         "inputs": input_identities(
             {
@@ -3849,10 +3880,19 @@ def _options_from_params(params: Mapping[str, Any], n_workers: int | None) -> _B
             name: params["inputs"][name]["sha256"] if name in params["inputs"] else None
             for name in ("variant_reference", "reference_panel")
         },
-        increment_of=_increment_target(
-            params.get("increment_of"), params.get("source_record"), params["eaf_reference"]
-        ),
+        increment_of=_recorded_target(params),
     )
+
+
+def _recorded_target(params: Mapping[str, Any]) -> IncrementTarget | None:
+    """The release a checkpointed Increment build was for, reopened at its path and held
+    to the identity the checkpoint recorded (`IncrementTarget.require_identity`)."""
+    target = _increment_target(
+        params.get("increment_of"), params.get("source_record"), params["eaf_reference"]
+    )
+    if target is not None:
+        target.require_identity(params.get("increment_of_identity"))
+    return target
 
 
 def _log_failed_checkpoint(state: CheckpointState | None) -> None:

@@ -38,6 +38,7 @@ from opengwasdb.admission.record import ADMISSION_RULES
 from opengwasdb.build.eaf_orientation import EafReference
 from opengwasdb.build.effect_consistency import EFFECT_CONSISTENCY_RULES
 from opengwasdb.layouts.hybrid.unassociated import UNASSOCIATED_RULES
+from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.assembly import normalise_build
 from opengwasdb.store_reader.encoding.plan import EafEncoding, SeEncoding, StoreEncoding
@@ -250,6 +251,9 @@ class IncrementTarget:
     association_coverage: str
     #: The attestation, as given: a resumed build reopens SOURCE with it.
     record: Mapping[str, Any] | None = None
+    #: SOURCE's content fingerprint when the build opened it (`release_fingerprint`): a
+    #: checkpoint records it, so a resume refuses another release at the same path.
+    fingerprint: Mapping[str, Any] | None = None
 
     @classmethod
     def open(cls, path: str | Path, record: Mapping[str, Any] | None = None) -> IncrementTarget:
@@ -280,11 +284,30 @@ class IncrementTarget:
             encoding=manifest.encoding, provenance=provenance,
             reference_assembly=manifest.reference_assembly,
             association_coverage=manifest.association_coverage.value, record=record,
+            fingerprint=release_fingerprint(root.path),
         )
 
     def as_record(self) -> dict[str, Any]:
         """The Increment's `provenance.increment_of` block."""
         return {"store_id": self.store_id, "release_id": self.release_id}
+
+    def identity(self) -> dict[str, Any]:
+        """What a checkpoint pins SOURCE by: the release, never the path to it."""
+        return {**self.as_record(), "fingerprint": dict(self.fingerprint or {})}
+
+    def require_identity(self, recorded: Mapping[str, Any] | None) -> None:
+        """Refuse, by name, a SOURCE at this path that is not the release a checkpoint's
+        evidence was taken against: D1's orientation and the plan were (#522)."""
+        if recorded is not None and dict(recorded) != self.identity():
+            raise PinError(
+                f"--increment-of {self.path}: this checkpoint's evidence (its EAF "
+                f"orientation against the release's baselines, its plan) was taken against "
+                f"release {recorded.get('release_id')!r} (fingerprint "
+                f"{str(recorded.get('fingerprint', {}).get('sha256'))[:12]}), and the path "
+                f"now holds release {self.release_id!r} (fingerprint "
+                f"{str((self.fingerprint or {}).get('sha256'))[:12]}). Resume only against "
+                "the release it was built for, or build again"
+            )
 
     def refusals(
         self, inputs: Mapping[str, Any], settings: Mapping[str, Any]

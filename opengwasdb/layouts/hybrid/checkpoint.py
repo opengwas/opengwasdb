@@ -165,6 +165,9 @@ AXIS_LIFT_COLLISIONS = "axis_lift_collisions.tsv"
 PROVENANCE_SOURCE = "provenance_source.tsv"
 PROVENANCE_RSID = "provenance_rsid.tsv"
 RSID_CONFLICTS = "rsid_conflicts.json"
+#: The variants the disputed keys reached (`RoutedNames.reached_by_dispute`), which a
+#: build records in `build_inputs` and a splice withholds a name at (ADR 0109 §7).
+RSID_DISPUTED = "rsid_disputed.json"
 SPILL_DIR = "spill"
 STAGED_DIR = "staged"
 FOLD_DIR = "fold"

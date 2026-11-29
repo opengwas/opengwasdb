@@ -467,3 +467,65 @@ def test_the_cell_proof_refuses_an_added_cell_it_does_not_hold(
     with pytest.raises(SpliceProofError) as refused:
         prove_splice(plan, copy, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
     assert any(d.startswith("Dense z of added f at row 0") for d in refused.value.differences)
+
+
+# ── a checkpointed Increment build pins a release, not a path (#522 fix 1) ────
+
+
+def _crash_after_the_fold(monkeypatch: pytest.MonkeyPatch) -> None:
+    from opengwasdb.layouts.hybrid import build as hybrid_build
+
+    def _explode(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("simulated crash in the joint SE fit")
+
+    monkeypatch.setattr(hybrid_build, "_fit_joint_se", _explode)
+
+
+def _crashed_increment(
+    source: Path, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """A checkpointed Increment build of `f` for `source`, failed after its fold and
+    orientation: the checkpoint directory it left."""
+    from opengwasdb.layouts.hybrid.checkpoint import checkpoint_dir_for
+
+    _crash_after_the_fold(monkeypatch)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        build_increment_observed(root, source, {"f": increment_rows()["f"]}, checkpoint=True)
+    monkeypatch.undo()
+    checkpoint = checkpoint_dir_for(root / "observed.opengwasdb")
+    assert (checkpoint / "fold.done").exists() and (checkpoint / "orientation.done").exists()
+    return checkpoint
+
+
+def test_a_resumed_increment_build_names_the_release_its_evidence_was_taken_against(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from opengwasdb.layouts.hybrid.build import resume_hybrid_build
+
+    source = copied(splice_seed, tmp_path)
+    checkpoint = _crashed_increment(source, tmp_path / "i", monkeypatch)
+    resume_hybrid_build(checkpoint)
+    assert _manifest(tmp_path / "i" / "observed.opengwasdb")["provenance"]["increment_of"][
+        "release_id"] == _manifest(splice_seed)["release_id"]
+
+
+def test_a_resumed_increment_build_refuses_another_release_at_its_sources_path(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D1's evidence and the plan were taken against the release at that path when the
+    build began; a newer release there now, its pins all the same, is not that release."""
+    from opengwasdb.layouts.hybrid.build import resume_hybrid_build
+
+    source = copied(splice_seed, tmp_path)
+    checkpoint = _crashed_increment(source, tmp_path / "i", monkeypatch)
+
+    def newer(manifest: dict[str, Any]) -> None:
+        manifest["release_id"] = "splice-rel-2"
+
+    for name in ("manifest.json", "dense/manifest.json"):
+        manifest = _manifest(source, name)
+        newer(manifest)
+        (source / name).write_text(json.dumps(manifest))
+    with pytest.raises(PinError, match=r"taken against release 'splice-rel'.*now holds "
+                                       r"release 'splice-rel-2'"):
+        resume_hybrid_build(checkpoint)
