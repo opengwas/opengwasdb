@@ -2,7 +2,7 @@
   "tool": "benchmarks/measure_dbsnp_rsids.py",
   "argv": [
     "--derived",
-    "/data/opengwasdb/reference/dbsnp/157/derived/cpra-rsids-v2",
+    "/data/opengwasdb/reference/dbsnp/157/derived/cpra-rsids-v3",
     "--byte-genome",
     "/data/opengwasdb/reference/grch38/GRCh38.primary.bytes",
     "--scan-398",
@@ -51,18 +51,18 @@
     "7"
   ],
   "host_load_start": {
-    "load_1m": 104.62,
-    "load_5m": 123.67,
-    "load_15m": 129.47,
+    "load_1m": 138.67,
+    "load_5m": 124.06,
+    "load_15m": 123.35,
     "cpus": 224
   },
   "worktree_clean": true,
-  "commit": "20cc11e2",
-  "measured_at": "2026-11-29T06:59:17.567862+00:00",
-  "opengwasdb_path": "/data/opengwasdb/work/orchestrate/opengwasdb-525/scratch/524-a/measure-tree/opengwasdb",
-  "opengwasdb_fingerprint": "d73f9353f4be2b9c7f68c25010b1afa53cd3c1bf4744ecc2fd998ef40aa7a19d",
+  "commit": "1a0878a7",
+  "measured_at": "2026-11-29T07:47:29.622640+00:00",
+  "opengwasdb_path": "/data/opengwasdb/work/orchestrate/opengwasdb-525/scratch/524-a/derive-tree/opengwasdb",
+  "opengwasdb_fingerprint": "8bcc379b85439a211e58efc32d6d945d6874d130df8b8058cd80ec5524dd382c",
   "inputs": {
-    "derived": "/data/opengwasdb/reference/dbsnp/157/derived/cpra-rsids-v2",
+    "derived": "/data/opengwasdb/reference/dbsnp/157/derived/cpra-rsids-v3",
     "dbsnp": {
       "dbSNP_BUILD_ID": "157",
       "reference": "GRCh38.p14",
@@ -95,7 +95,7 @@
     }
   },
   "workers": 7,
-  "seconds": 670.0,
+  "seconds": 707.3,
   "size_basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
   "summary": [
     {
@@ -115,8 +115,8 @@
       "rsid_index_mb_0_3": 1301.2,
       "alias_pairs": 16104621,
       "alias_index_mb_uint32": 128.84,
-      "join_seconds": 237.8,
-      "read_and_form_seconds": 472.0
+      "join_seconds": 239.97,
+      "read_and_form_seconds": 492.1
     },
     {
       "store": "OGS-00013",
@@ -135,8 +135,8 @@
       "rsid_index_mb_0_3": 1035.0,
       "alias_pairs": 6621894,
       "alias_index_mb_uint32": 52.98,
-      "join_seconds": 114.38,
-      "read_and_form_seconds": 272.9
+      "join_seconds": 112.87,
+      "read_and_form_seconds": 325.4
     },
     {
       "store": "OGS-00033",
@@ -155,8 +155,8 @@
       "rsid_index_mb_0_3": 882.2,
       "alias_pairs": 15856260,
       "alias_index_mb_uint32": 126.85,
-      "join_seconds": 208.1,
-      "read_and_form_seconds": 373.3
+      "join_seconds": 206.48,
+      "read_and_form_seconds": 382.2
     },
     {
       "store": "OGS-00014",
@@ -175,8 +175,8 @@
       "rsid_index_mb_0_3": 780.1,
       "alias_pairs": 6465564,
       "alias_index_mb_uint32": 51.72,
-      "join_seconds": 90.66,
-      "read_and_form_seconds": 209.0
+      "join_seconds": 94.8,
+      "read_and_form_seconds": 255.4
     },
     {
       "store": "OGS-00016",
@@ -195,8 +195,8 @@
       "rsid_index_mb_0_3": 782.0,
       "alias_pairs": 6185413,
       "alias_index_mb_uint32": 49.48,
-      "join_seconds": 77.22,
-      "read_and_form_seconds": 179.1
+      "join_seconds": 79.08,
+      "read_and_form_seconds": 207.1
     },
     {
       "store": "OGS-00004",
@@ -215,8 +215,8 @@
       "rsid_index_mb_0_3": 560.2,
       "alias_pairs": 14087617,
       "alias_index_mb_uint32": 112.7,
-      "join_seconds": 149.36,
-      "read_and_form_seconds": 252.7
+      "join_seconds": 158.13,
+      "read_and_form_seconds": 268.1
     },
     {
       "store": "OGS-00017",
@@ -235,8 +235,8 @@
       "rsid_index_mb_0_3": 572.1,
       "alias_pairs": 5961972,
       "alias_index_mb_uint32": 47.7,
-      "join_seconds": 60.99,
-      "read_and_form_seconds": 141.0
+      "join_seconds": 61.14,
+      "read_and_form_seconds": 169.4
     },
     {
       "store": "OGS-00003",
@@ -255,8 +255,8 @@
       "rsid_index_mb_0_3": 572.1,
       "alias_pairs": 9213660,
       "alias_index_mb_uint32": 73.71,
-      "join_seconds": 84.74,
-      "read_and_form_seconds": 176.2
+      "join_seconds": 82.37,
+      "read_and_form_seconds": 178.4
     },
     {
       "store": "OGS-00012",
@@ -275,8 +275,8 @@
       "rsid_index_mb_0_3": 563.9,
       "alias_pairs": 6010420,
       "alias_index_mb_uint32": 48.08,
-      "join_seconds": 58.83,
-      "read_and_form_seconds": 142.2
+      "join_seconds": 58.95,
+      "read_and_form_seconds": 157.5
     },
     {
       "store": "OGS-00032",
@@ -295,8 +295,8 @@
       "rsid_index_mb_0_3": 449.7,
       "alias_pairs": 13734855,
       "alias_index_mb_uint32": 109.88,
-      "join_seconds": 131.42,
-      "read_and_form_seconds": 220.7
+      "join_seconds": 131.59,
+      "read_and_form_seconds": 225.7
     },
     {
       "store": "OGS-00005",
@@ -315,8 +315,8 @@
       "rsid_index_mb_0_3": 396.6,
       "alias_pairs": 13691062,
       "alias_index_mb_uint32": 109.53,
-      "join_seconds": 138.69,
-      "read_and_form_seconds": 223.3
+      "join_seconds": 137.83,
+      "read_and_form_seconds": 227.8
     },
     {
       "store": "OGS-00006",
@@ -335,8 +335,8 @@
       "rsid_index_mb_0_3": 321.8,
       "alias_pairs": 5783891,
       "alias_index_mb_uint32": 46.27,
-      "join_seconds": 41.43,
-      "read_and_form_seconds": 85.8
+      "join_seconds": 41.86,
+      "read_and_form_seconds": 88.4
     },
     {
       "store": "OGS-00015",
@@ -355,8 +355,8 @@
       "rsid_index_mb_0_3": 261.4,
       "alias_pairs": 5606650,
       "alias_index_mb_uint32": 44.85,
-      "join_seconds": 39.22,
-      "read_and_form_seconds": 83.4
+      "join_seconds": 39.55,
+      "read_and_form_seconds": 106.7
     },
     {
       "store": "OGS-00024",
@@ -375,8 +375,8 @@
       "rsid_index_mb_0_3": 189.2,
       "alias_pairs": 11158849,
       "alias_index_mb_uint32": 89.27,
-      "join_seconds": 85.2,
-      "read_and_form_seconds": 138.5
+      "join_seconds": 84.13,
+      "read_and_form_seconds": 140.0
     },
     {
       "store": "OGS-00027",
@@ -395,8 +395,8 @@
       "rsid_index_mb_0_3": 249.9,
       "alias_pairs": 5173158,
       "alias_index_mb_uint32": 41.39,
-      "join_seconds": 27.7,
-      "read_and_form_seconds": 57.6
+      "join_seconds": 28.18,
+      "read_and_form_seconds": 61.3
     },
     {
       "store": "OGS-00009",
@@ -415,8 +415,8 @@
       "rsid_index_mb_0_3": 275.7,
       "alias_pairs": 5594573,
       "alias_index_mb_uint32": 44.76,
-      "join_seconds": 33.03,
-      "read_and_form_seconds": 70.9
+      "join_seconds": 34.24,
+      "read_and_form_seconds": 82.8
     },
     {
       "store": "OGS-00026",
@@ -435,8 +435,8 @@
       "rsid_index_mb_0_3": 35.9,
       "alias_pairs": 3202037,
       "alias_index_mb_uint32": 25.62,
-      "join_seconds": 22.1,
-      "read_and_form_seconds": 30.8
+      "join_seconds": 22.38,
+      "read_and_form_seconds": 31.9
     },
     {
       "store": "OGS-00025",
@@ -455,8 +455,8 @@
       "rsid_index_mb_0_3": 31.6,
       "alias_pairs": 2694985,
       "alias_index_mb_uint32": 21.56,
-      "join_seconds": 19.36,
-      "read_and_form_seconds": 26.1
+      "join_seconds": 19.84,
+      "read_and_form_seconds": 27.4
     },
     {
       "store": "OGS-00007",
@@ -475,8 +475,8 @@
       "rsid_index_mb_0_3": 4.5,
       "alias_pairs": 150054,
       "alias_index_mb_uint32": 1.2,
-      "join_seconds": 2.4,
-      "read_and_form_seconds": 1.0
+      "join_seconds": 2.35,
+      "read_and_form_seconds": 0.8
     },
     {
       "store": "OGS-00001",
@@ -495,8 +495,8 @@
       "rsid_index_mb_0_3": 2.4,
       "alias_pairs": 143777,
       "alias_index_mb_uint32": 1.15,
-      "join_seconds": 2.73,
-      "read_and_form_seconds": 1.1
+      "join_seconds": 2.94,
+      "read_and_form_seconds": 1.7
     }
   ],
   "stores": [
@@ -706,12 +706,12 @@
         }
       },
       "seconds": {
-        "alias_filter": 45.9,
-        "form_cpra": 54.42,
-        "join_lookup": 183.29,
-        "join_total": 237.8,
-        "rsid_index_sort": 8.62,
-        "total": 471.97
+        "alias_filter": 47.01,
+        "form_cpra": 68.96,
+        "join_lookup": 184.32,
+        "join_total": 239.97,
+        "rsid_index_sort": 8.65,
+        "total": 492.11
       }
     },
     {
@@ -901,12 +901,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 40.4,
-        "form_cpra": 27.2,
-        "join_lookup": 66.48,
-        "join_total": 114.38,
-        "rsid_index_sort": 7.5,
-        "total": 272.9
+        "alias_filter": 38.88,
+        "form_cpra": 74.05,
+        "join_lookup": 67.26,
+        "join_total": 112.87,
+        "rsid_index_sort": 6.73,
+        "total": 325.41
       }
     },
     {
@@ -1096,12 +1096,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 36.2,
-        "form_cpra": 43.25,
-        "join_lookup": 165.58,
-        "join_total": 208.1,
-        "rsid_index_sort": 6.31,
-        "total": 373.26
+        "alias_filter": 37.88,
+        "form_cpra": 53.89,
+        "join_lookup": 162.73,
+        "join_total": 206.48,
+        "rsid_index_sort": 5.87,
+        "total": 382.23
       }
     },
     {
@@ -1291,12 +1291,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 32.17,
-        "form_cpra": 21.69,
-        "join_lookup": 53.58,
-        "join_total": 90.66,
-        "rsid_index_sort": 4.92,
-        "total": 209.04
+        "alias_filter": 35.51,
+        "form_cpra": 60.81,
+        "join_lookup": 54.4,
+        "join_total": 94.8,
+        "rsid_index_sort": 4.89,
+        "total": 255.39
       }
     },
     {
@@ -1448,12 +1448,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 30.95,
-        "form_cpra": 14.93,
-        "join_lookup": 41.67,
-        "join_total": 77.22,
-        "rsid_index_sort": 4.6,
-        "total": 179.1
+        "alias_filter": 31.95,
+        "form_cpra": 36.09,
+        "join_lookup": 42.76,
+        "join_total": 79.08,
+        "rsid_index_sort": 4.37,
+        "total": 207.05
       }
     },
     {
@@ -1641,12 +1641,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 27.09,
-        "form_cpra": 27.54,
-        "join_lookup": 118.36,
-        "join_total": 149.36,
-        "rsid_index_sort": 3.91,
-        "total": 252.72
+        "alias_filter": 30.36,
+        "form_cpra": 35.01,
+        "join_lookup": 123.69,
+        "join_total": 158.13,
+        "rsid_index_sort": 4.08,
+        "total": 268.11
       }
     },
     {
@@ -1810,12 +1810,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 23.13,
-        "form_cpra": 14.01,
-        "join_lookup": 34.69,
-        "join_total": 60.99,
-        "rsid_index_sort": 3.17,
-        "total": 141.03
+        "alias_filter": 23.81,
+        "form_cpra": 36.93,
+        "join_lookup": 33.95,
+        "join_total": 61.14,
+        "rsid_index_sort": 3.38,
+        "total": 169.43
       }
     },
     {
@@ -2000,12 +2000,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 24.16,
-        "form_cpra": 20.2,
-        "join_lookup": 57.02,
-        "join_total": 84.74,
-        "rsid_index_sort": 3.56,
-        "total": 176.25
+        "alias_filter": 25.73,
+        "form_cpra": 26.15,
+        "join_lookup": 52.81,
+        "join_total": 82.37,
+        "rsid_index_sort": 3.83,
+        "total": 178.43
       }
     },
     {
@@ -2195,12 +2195,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 22.47,
-        "form_cpra": 12.64,
-        "join_lookup": 33.16,
-        "join_total": 58.83,
-        "rsid_index_sort": 3.21,
-        "total": 142.15
+        "alias_filter": 22.98,
+        "form_cpra": 30.1,
+        "join_lookup": 32.81,
+        "join_total": 58.95,
+        "rsid_index_sort": 3.17,
+        "total": 157.52
       }
     },
     {
@@ -2390,12 +2390,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 20.99,
-        "form_cpra": 26.17,
-        "join_lookup": 107.71,
-        "join_total": 131.42,
-        "rsid_index_sort": 2.72,
-        "total": 220.7
+        "alias_filter": 21.89,
+        "form_cpra": 30.77,
+        "join_lookup": 106.94,
+        "join_total": 131.59,
+        "rsid_index_sort": 2.75,
+        "total": 225.71
       }
     },
     {
@@ -2583,12 +2583,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 21.2,
-        "form_cpra": 26.11,
-        "join_lookup": 114.52,
-        "join_total": 138.69,
-        "rsid_index_sort": 2.96,
-        "total": 223.29
+        "alias_filter": 22.92,
+        "form_cpra": 31.1,
+        "join_lookup": 112.1,
+        "join_total": 137.83,
+        "rsid_index_sort": 2.81,
+        "total": 227.84
       }
     },
     {
@@ -2773,12 +2773,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 16.62,
-        "form_cpra": 7.95,
-        "join_lookup": 23.07,
-        "join_total": 41.43,
-        "rsid_index_sort": 1.74,
-        "total": 85.82
+        "alias_filter": 17.08,
+        "form_cpra": 11.18,
+        "join_lookup": 23.12,
+        "join_total": 41.86,
+        "rsid_index_sort": 1.66,
+        "total": 88.39
       }
     },
     {
@@ -2968,12 +2968,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 13.95,
-        "form_cpra": 10.46,
-        "join_lookup": 23.94,
-        "join_total": 39.22,
-        "rsid_index_sort": 1.33,
-        "total": 83.4
+        "alias_filter": 14.19,
+        "form_cpra": 32.11,
+        "join_lookup": 24.11,
+        "join_total": 39.55,
+        "rsid_index_sort": 1.25,
+        "total": 106.72
       }
     },
     {
@@ -3158,12 +3158,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 16.88,
-        "form_cpra": 17.1,
-        "join_lookup": 66.67,
-        "join_total": 85.2,
-        "rsid_index_sort": 1.66,
-        "total": 138.48
+        "alias_filter": 17.73,
+        "form_cpra": 20.17,
+        "join_lookup": 64.64,
+        "join_total": 84.13,
+        "rsid_index_sort": 1.75,
+        "total": 140.03
       }
     },
     {
@@ -3351,12 +3351,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 11.84,
-        "form_cpra": 3.55,
-        "join_lookup": 14.65,
-        "join_total": 27.7,
-        "rsid_index_sort": 1.21,
-        "total": 57.65
+        "alias_filter": 12.0,
+        "form_cpra": 6.1,
+        "join_lookup": 15.07,
+        "join_total": 28.18,
+        "rsid_index_sort": 1.11,
+        "total": 61.27
       }
     },
     {
@@ -3548,12 +3548,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 13.7,
-        "form_cpra": 6.32,
-        "join_lookup": 17.96,
-        "join_total": 33.03,
-        "rsid_index_sort": 1.37,
-        "total": 70.94
+        "alias_filter": 14.16,
+        "form_cpra": 15.01,
+        "join_lookup": 18.72,
+        "join_total": 34.24,
+        "rsid_index_sort": 1.36,
+        "total": 82.81
       }
     },
     {
@@ -3738,12 +3738,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 6.33,
-        "form_cpra": 3.75,
-        "join_lookup": 15.5,
-        "join_total": 22.1,
-        "rsid_index_sort": 0.27,
-        "total": 30.84
+        "alias_filter": 6.69,
+        "form_cpra": 4.59,
+        "join_lookup": 15.4,
+        "join_total": 22.38,
+        "rsid_index_sort": 0.29,
+        "total": 31.9
       }
     },
     {
@@ -3928,12 +3928,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 5.79,
-        "form_cpra": 3.21,
-        "join_lookup": 13.34,
-        "join_total": 19.36,
+        "alias_filter": 6.15,
+        "form_cpra": 3.81,
+        "join_lookup": 13.46,
+        "join_total": 19.84,
         "rsid_index_sort": 0.23,
-        "total": 26.13
+        "total": 27.36
       }
     },
     {
@@ -4011,12 +4011,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 2.07,
-        "form_cpra": 0.06,
-        "join_lookup": 0.32,
-        "join_total": 2.4,
+        "alias_filter": 2.11,
+        "form_cpra": 0.09,
+        "join_lookup": 0.23,
+        "join_total": 2.35,
         "rsid_index_sort": 0.01,
-        "total": 0.99
+        "total": 0.84
       }
     },
     {
@@ -4133,12 +4133,12 @@
         "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
       },
       "seconds": {
-        "alias_filter": 2.17,
-        "form_cpra": 0.13,
-        "join_lookup": 0.55,
-        "join_total": 2.73,
+        "alias_filter": 2.16,
+        "form_cpra": 0.28,
+        "join_lookup": 0.77,
+        "join_total": 2.94,
         "rsid_index_sort": 0.01,
-        "total": 1.15
+        "total": 1.71
       }
     }
   ]
