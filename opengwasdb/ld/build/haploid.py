@@ -408,8 +408,8 @@ def _parameters(chromosome: str) -> dict[str, Any]:
         return {"mac_min": _MAC_MIN, "order": list(_MT_ORDER)}
     return {
         "mac_min": _MAC_MIN,
-        "site_missing_max": str(_SITE_MISSING_MAX),
-        "male_missing_max": str(_MALE_MISSING_MAX),
+        "site_missing_max": _percent(_SITE_MISSING_MAX),
+        "male_missing_max": _percent(_MALE_MISSING_MAX),
         "order": list(_Y_ORDER),
     }
 
