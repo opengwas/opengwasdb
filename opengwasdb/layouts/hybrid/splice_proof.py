@@ -16,7 +16,12 @@ from typing import Any
 
 import numpy as np
 
-from opengwasdb.encoding.codec import coded_cells_differ, decoded_se_differs, exception_values
+from opengwasdb.encoding.codec import (
+    StoreCodec,
+    coded_cells_differ,
+    decoded_se_differs,
+    exception_values,
+)
 from opengwasdb.layouts.hybrid.splice import (
     IndexMap,
     SpliceError,
@@ -226,7 +231,8 @@ def _added_answer_proof(
     assert plan.add is not None
     want = projected_arrays(plan.add.path, reference, query=query_store)
     got = _se_held(want, projected_arrays(staged, reference, query=query_store),
-                   _se_half_step(plan.source))
+                   _se_half_step(plan.source),
+                   StoreCodec(open_store(plan.add.path).manifest.encoding))
     delta, rho = _half_step(plan.source), max(_rounding(want), _rounding(got))
     differences = [
         f"added: {d}" for d in array_differences(want, got, eaf_logit_tolerance=delta + rho)
@@ -238,7 +244,9 @@ def _added_answer_proof(
             "new_alids_asked": len(set(reference.probed) & set(plan.added_alids))}, differences
 
 
-def _se_held(want: Mapping[str, Any], got: Mapping[str, Any], half: float) -> dict[str, Any]:
+def _se_held(
+    want: Mapping[str, Any], got: Mapping[str, Any], half: float, increment: Any
+) -> dict[str, Any]:
     """`got`, each answer's `se` and `beta` the Increment's (`want`'s) wherever they hold
     it within the residual plane's bound (`codec.decoded_se_differs`; `beta`, ``z * se``,
     with its own `float32` rounding as well) and `z` is the Increment's exactly: so
@@ -247,12 +255,12 @@ def _se_held(want: Mapping[str, Any], got: Mapping[str, Any], half: float) -> di
     if not half:
         return dict(got)
     return {section: questions if section == "names" or not isinstance(questions, Mapping)
-            else {name: _se_answer(want.get(section, {}).get(name), answer, half)
+            else {name: _se_answer(want.get(section, {}).get(name), answer, half, increment)
                   for name, answer in questions.items()}
             for section, questions in got.items()}
 
 
-def _se_answer(theirs: Any, mine: Any, half: float) -> Any:
+def _se_answer(theirs: Any, mine: Any, half: float, increment: Any) -> Any:
     """One answer, its `se` and `beta` the Increment's where they hold them (`_se_held`)."""
     comparable = (isinstance(theirs, Mapping) and isinstance(mine, Mapping)
                   and {"z", "se", "beta"} <= set(theirs) & set(mine))
@@ -260,19 +268,20 @@ def _se_answer(theirs: Any, mine: Any, half: float) -> Any:
         return mine
     # The Increment answers from its `float16` plane, the rounding of the exact value the
     # splice coded from (`se_exact`, #355): its answer carries that rounding as well.
-    bound = half + _float16_rounding(np.asarray(theirs["se"]))
+    bound = half + _float16_rounding(np.asarray(theirs["se"]), increment)
     held = _se_holds(np.asarray(theirs["se"]), np.asarray(mine["se"]), bound) and _beta_holds(
         np.asarray(theirs["beta"]), np.asarray(mine["beta"]), bound)
     return {**mine, "se": theirs["se"], "beta": theirs["beta"]} if held else mine
 
 
-def _float16_rounding(values: np.ndarray) -> np.ndarray:
+def _float16_rounding(values: np.ndarray, increment: Any) -> np.ndarray:
     """The most `float16` rounding moved each of these held `float16` values from what it
     rounded, in log: half the `float16` spacing at the held value, over the smallest value
-    that rounds to it; 0 where there is none."""
+    that rounds to it; 0 where there is none. `increment` is the Increment's codec, which
+    owns the rounding (`StoreCodec.float16_se`)."""
     held = np.abs(np.asarray(values, dtype=np.float64))
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        half_spacing = np.spacing(held.astype(np.float16)).astype(np.float64) / 2.0
+        half_spacing = np.spacing(increment.float16_se(held)).astype(np.float64) / 2.0
         out: np.ndarray = np.log1p(half_spacing / (held - half_spacing))
     return np.where(np.isfinite(out) & (held > 0), out, 0.0)
 
