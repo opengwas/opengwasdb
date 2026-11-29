@@ -7,8 +7,7 @@ source is only read: its variant rows are copied and its component files hard-li
 from __future__ import annotations
 
 import os
-import shutil
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, cast
@@ -39,21 +38,86 @@ _SHARED: Final = (
 )
 
 
-def _at(record: dict[str, Any], key: str) -> Any:
+def recorded(record: Mapping[str, Any], key: str) -> Any:
+    """The value at dotted `key` of a provenance record, or None."""
     node: Any = record
     for part in key.split("."):
-        node = node.get(part) if isinstance(node, dict) else None
+        node = node.get(part) if isinstance(node, Mapping) else None
     return node
 
 
-def _compatible(first: _Closed, other: _Closed) -> None:
+def shared_problem(record: Mapping[str, Any], reference: Mapping[str, Any]) -> str | None:
+    """The first of `_SHARED` on which `record` differs from `reference`, with both values: the one
+    rule for whether two stores' chromosomes may be joined. A producer judging a store before it
+    writes anything, as `ld import --join-onto` does, asks this too."""
     for key in _SHARED:
-        theirs, mine = _at(first.record, key), _at(other.record, key)
+        mine, theirs = recorded(record, key), recorded(reference, key)
         if mine != theirs:
-            raise ValueError(
-                f"{other.path}: closed chromosome {other.name} disagrees on {key}: {mine!r}, and "
-                f"{theirs!r} in {first.path} (chromosome {first.name})"
+            return f"{key}: {mine!r}, and {theirs!r}"
+    return None
+
+
+#: What every closed chromosome must share with the joined store's own provenance (`sourced`).
+_SOURCE: Final = ("panel", "adjustment", "reference_assembly", "source.kind")
+
+
+def source_problem(record: Mapping[str, Any], sourced: Mapping[str, Any]) -> str | None:
+    """How a closed store's record disagrees with the joined store's provenance, if it does:
+    one Source Panel, one adjustment, one assembly and one source kind, and `variant_filters`
+    reconciled only as ruled (`filters_problem`). Each names its key and both values."""
+    for key in _SOURCE:
+        mine, theirs = recorded(record, key), recorded(sourced, key)
+        if mine != theirs:
+            return f"{key}: {mine!r}, and {theirs!r}"
+    filters = recorded(record, "variant_filters")
+    joined_filters = recorded(sourced, "variant_filters")
+    if not isinstance(filters, Mapping) or not isinstance(joined_filters, Mapping):
+        return f"variant_filters: {filters!r}, and {joined_filters!r}"
+    return filters_problem(filters, joined_filters)
+
+
+def filters_problem(closed: Mapping[str, Any], joined: Mapping[str, Any]) -> str | None:
+    """How a closed store's `variant_filters` differ from the joined store's other than as ruled
+    (ADR 0109, #519 R3): only `autosomes_only` and `ploidy.chromosomes` may differ, and only as
+    the chromosomes held say. A store of the autosomes alone has no `ploidy` and says
+    `autosomes_only` true; one holding X, Y or MT says false, and its `ploidy` is the joined one's
+    but for `chromosomes`, which are among the joined ones'. `provenance.ploidy` then holds the
+    joined record to the joined store."""
+    for key in sorted({*closed, *joined} - {"autosomes_only", "ploidy"}):
+        if closed.get(key) != joined.get(key):
+            return f"variant_filters.{key}: {closed.get(key)!r}, and {joined.get(key)!r}"
+    own, theirs = closed.get("ploidy"), joined.get("ploidy")
+    if own is None:
+        if closed.get("autosomes_only") is not True:
+            return (
+                f"variant_filters.autosomes_only: {closed.get('autosomes_only')!r} with no "
+                "ploidy record, which only a store of the autosomes alone has, and it says true"
             )
+        return None
+    return _ploidy_problem(closed.get("autosomes_only"), own, theirs)
+
+
+def _ploidy_problem(autosomes_only: object, own: Any, theirs: Any) -> str | None:
+    if autosomes_only is not False:
+        return f"variant_filters.autosomes_only: {autosomes_only!r} beside a ploidy record"
+    if not isinstance(own, Mapping) or not isinstance(theirs, Mapping):
+        return f"variant_filters.ploidy: {own!r}, and {theirs!r}"
+    held, joined_held = own.get("chromosomes", []), theirs.get("chromosomes", [])
+    if not set(held) <= set(joined_held):
+        return f"variant_filters.ploidy.chromosomes: {held!r}, not among {joined_held!r}"
+    for key in sorted({*own, *theirs} - {"chromosomes"}):
+        if own.get(key) != theirs.get(key):
+            return f"variant_filters.ploidy.{key}: {own.get(key)!r}, and {theirs.get(key)!r}"
+    return None
+
+
+def _compatible(first: _Closed, other: _Closed) -> None:
+    problem = shared_problem(other.record, first.record)
+    if problem is not None:
+        raise ValueError(
+            f"{other.path}: closed chromosome {other.name} disagrees with {first.path} "
+            f"(chromosome {first.name}) on {problem}"
+        )
 
 
 @dataclass(frozen=True)
@@ -127,11 +191,7 @@ def _link_chromosomes(
             _append(table, source, start, stop - start, closed.start)
         for component in ("near", "far", layout.PARTNERS):
             out.require_group(component)
-            shutil.copytree(
-                closed.path / component / closed.name,
-                location / component / closed.name,
-                copy_function=os.link,
-            )
+            _link_tree(closed.path / component / closed.name, location / component / closed.name)
         if closed.path not in counted:
             counted.add(closed.path)
             for key in ("near_pairs", "far_candidates", "far_pairs", "partner_entries"):
@@ -141,37 +201,12 @@ def _link_chromosomes(
 
 def _source_matches(sourced: Sourced, records: list[_Closed]) -> None:
     for closed in records:
-        record, path = closed.record, closed.path
-        for key in ("panel", "adjustment", "reference_assembly"):
-            if record[key] != dict(sourced)[key]:
-                raise ValueError(f"{path}: closed chromosome disagrees with source {key}")
-        if not _filters_match(record["variant_filters"], dict(sourced["variant_filters"])):
-            raise ValueError(f"{path}: closed chromosome disagrees with source variant_filters")
-        if record["source"]["kind"] != sourced["source"]["kind"]:
-            raise ValueError(f"{path}: closed chromosome disagrees with source kind")
-
-
-def _filters_match(closed: dict[str, Any], joined: dict[str, Any]) -> bool:
-    """A closed store's filters are the joined store's but for what it holds: a store of the
-    autosomes alone says `autosomes_only` and has no `ploidy`, while the join of it with X does
-    not and has one (ADR 0109, #519 R3). Its own `ploidy`, if any, is the joined one's for the
-    non-autosomes it holds. `provenance.ploidy` then holds the joined record to the store."""
-
-    def settings(filters: dict[str, Any]) -> dict[str, Any]:
-        return {k: v for k, v in filters.items() if k not in ("autosomes_only", "ploidy")}
-
-    if settings(closed) != settings(joined):
-        return False
-    own, theirs = closed.get("ploidy"), joined.get("ploidy")
-    if own is None:
-        return closed.get("autosomes_only") is True
-    if not isinstance(theirs, dict) or not set(own["chromosomes"]) <= set(theirs["chromosomes"]):
-        return False
-
-    def but_chromosomes(ploidy: dict[str, Any]) -> dict[str, Any]:
-        return {k: v for k, v in ploidy.items() if k != "chromosomes"}
-
-    return closed.get("autosomes_only") is False and but_chromosomes(own) == but_chromosomes(theirs)
+        problem = source_problem(closed.record, cast(Mapping[str, Any], sourced))
+        if problem is not None:
+            raise ValueError(
+                f"{closed.path}: closed chromosome {closed.name} disagrees with the joined "
+                f"store's provenance on {problem}"
+            )
 
 
 def _records(paths: Sequence[Path]) -> list[_Closed]:
@@ -193,6 +228,20 @@ def _records(paths: Sequence[Path]) -> list[_Closed]:
     for closed in records:
         _compatible(records[0], closed)
     return records
+
+
+def _link_tree(source: Path, target: Path) -> None:
+    """`source`'s files hard-linked under `target`, in directories made new, at the default mode.
+
+    No mode is copied: a published source's directories are read-only, and a copied mode would
+    leave the joined store's directories so too, which a retry cannot remove. Its files are not
+    copied either but shared, one inode each, so no file of `target` is ever `chmod`-ed: that
+    would change the source's."""
+    for root, _, files in os.walk(source):
+        made = target / Path(root).relative_to(source)
+        made.mkdir(parents=True, exist_ok=False)
+        for name in files:
+            os.link(Path(root) / name, made / name)
 
 
 def _append(target: zarr.Group, source: zarr.Group, first: int, count: int, at: int) -> None:

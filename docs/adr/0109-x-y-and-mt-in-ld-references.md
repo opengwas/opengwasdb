@@ -24,7 +24,9 @@ Each decision below is marked with who took it:
   Store of its own, as Y does, with `ld_stores_mt` always written and optional when read
   (decision 5).
 - **Ruled by the owner, 29 November 2026:** a Store of Y or MT alone records the ancestry's
-  main Store's passed PC Check in place of running one (decision 6).
+  main Store's passed PC Check in place of running one (decision 6); and, choosing option B of
+  the R3 costing, Pan-UKB EUR's X reaches a Store Release by an X import joined onto the
+  published autosomes, read only (decision 11).
 - **Taken in implementation**, open to review: where sex comes from (decision 4), the zones'
   bounds (decision 2), the Y Store's refusals, the `ld_stores_y` key and that the step always
   writes it (decision 5), the conversion's owner and subcommands and where its drops go in
@@ -223,8 +225,8 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
    - **A Store of Y or MT alone borrows the main Store's check.** *Ruled by the owner, 29
      November 2026* (#519). Such a Store has no autosomal window, so the PC Check cannot run on
      it: a real EUR Y build stopped with "the PC Check found no 4 Mb window". Y and MT regress
-     out the same autosomal PCs (k = 10). In place of running the check, a build whose
-     chromosomes include no autosome is given the ancestry's main Store (`BuildInputs.
+     out the same autosomal PCs (k = 10). In place of running the check, a build of Y alone or
+     MT alone is given the ancestry's main Store (`BuildInputs.
      pc_check_from`, `opengwasdb ld build --pc-check-from`) and records that Store's passed
      check, never a fresh result:
      - `adjustment.pc_check` is the main Store's record, `adjustment.covariates` the PCs it
@@ -234,8 +236,10 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
        each mismatch is refused, naming the field.
      - Refused as lenders: a Store that ran no check (k = 0, or an import), one whose recorded
        check did not pass (fewer than `k_min` PCs kept, or covariates not the first kept), and
-       one whose check is itself borrowed. Refused as borrowers: a build that holds an
-       autosome, and a build at k = 0.
+       one whose check is itself borrowed. "Passed" is the PC Check's own rule
+       (`pc_check.choose`), its one owner. Refused as borrowers: any build whose chromosomes
+       are not exactly Y or exactly MT (X alone included, which the ruling does not name), and
+       a build at k = 0.
      - `provenance.complete` holds `pc_check_from` to its shape, and to a check and a PC File
        beside it. The rule, the record's keys and the refusals are *taken in implementation*.
 
@@ -301,7 +305,12 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
     joined, by `opengwasdb ld import --join-onto`, onto the published autosomes, read only and
     by hard links, into a new Store at a new path (build-inputs §12). X is written at the
     autosomes' far_bp, 8,032,456, not its own radius. The mechanism, its refusals and the merged
-    provenance are *taken in implementation*. The real import and join are gated on the owner's
+    provenance are *taken in implementation*. The join owns the rule for whether two stores
+    match (`joining.shared_problem`, `joining.source_problem`): the import asks it of the
+    published Store before planning, so a mismatch, a `variant_filters` sub-field included, is
+    refused with its field and both values before X is read. The join makes its directories new
+    and writable and never copies a mode: the published Store's directories are read-only, and
+    its files, shared inodes, are never `chmod`-ed. The real import and join are gated on the owner's
     approval. A Store clumped against panukb-EUR-k15 is clumped again against the new one,
     whose `provenance_sha256` differs.
 

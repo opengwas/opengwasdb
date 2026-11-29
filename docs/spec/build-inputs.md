@@ -285,8 +285,10 @@ It is refused, naming the field, when the main Store's `adjustment.pc_file.sha25
 `adjustment.k_target`, `adjustment.k_min` or `panel.ancestry` is not this build's; and refused
 when that Store ran no check (k = 0, or an import), when its recorded check did not pass (fewer
 than `k_min` PCs kept, or covariates other than the first up to `k_target` kept), and when its
-check is itself borrowed. A build whose Variant Set holds an autosome runs its own check and is
-refused a borrowed one. On real EUR (29 November 2026), a Genotype Store of chr22 alone at k = 10
+check is itself borrowed. "Passed" is the check's own rule (`pc_check.choose`): at least `k_min`
+PCs kept, the covariates the first up to `k_target` of them. Only a Variant Set of exactly Y or
+exactly MT borrows: any other, X alone included, runs its own check and is refused a borrowed
+one. On real EUR (29 November 2026), a Genotype Store of chr22 alone at k = 10
 passed the check over 21 windows, dropping no PC, and the EUR Y Store (264 males, 905 variants)
 borrowed it.
 
@@ -617,16 +619,22 @@ reads it.
 - `--join-onto STORE` joins the import onto a published or joined LD Store, read only, into
   a new Store at OUT holding that Store's chromosomes and the imported ones (owner, 29 November
   2026: Pan-UKB EUR's X onto the published autosomes; ADR 0109, decision 11). Before anything
-  is planned, STORE is refused unless its `reference_assembly`, `panel.n`, `adjustment.k`,
-  `encoding.r_scale`, `adjustment.covariates`, `panel`, `near_bp`, `t_partner` and
-  `source.kind` are the import's, each mismatch naming the field and both values; an imported
+  is planned, STORE is judged by the join's own rule against what the import writes: its
+  `reference_assembly`, `panel.n`, `adjustment.k`, `encoding.r_scale`, `adjustment.covariates`,
+  `encoding`, `near_bp`, `t_far`, `t_partner`, `panel`, `adjustment` and `source.kind` must be
+  the import's, and its `variant_filters` may differ only as below; each mismatch is refused
+  naming the field (a `variant_filters` sub-field included) and both values; an imported
   chromosome STORE already holds is refused. Every chromosome is imported at STORE's `far_bp`,
   not at its own radius, and one whose radius falls short is refused (one far_bp per store).
   STORE's path and `provenance_sha256` join WORK's identity. The join reads STORE's closed
   chromosomes, several to one store, copying their variant rows and hard-linking their
-  component files, so STORE and OUT must be on one filesystem and STORE is never written. A
+  component files into directories it makes new, at the default mode: no directory mode is
+  copied and no linked file is `chmod`-ed, so a retry can remove a failed join's output and
+  STORE's modes and bytes never change. STORE and OUT must be on one filesystem. A
   closed store's `variant_filters` may differ from the joined one only in `autosomes_only` and
-  in `ploidy`'s `chromosomes`, so the autosomes' `autosomes_only` true joins X's `ploidy`; the
+  in `ploidy`'s `chromosomes`, and only as the chromosomes held say (a store of the autosomes
+  alone has no `ploidy` and says true; one with a `ploidy` says false), so the autosomes'
+  `autosomes_only` true joins X's `ploidy`; the
   joined record is over every chromosome held, and `provenance.ploidy` holds it to the store.
   The joined provenance keeps STORE's `source.sha256` and `source.description` and adds the
   import's: per-chromosome radii and losses merged, a pin or setting whose value differs keyed

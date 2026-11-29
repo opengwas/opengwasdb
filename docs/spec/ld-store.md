@@ -770,7 +770,7 @@ needs a few hundred samples: every HGDP+1kGP panel keeps at least 341, AMR's unr
 
 **A Store of Y or MT alone borrows the main Store's check** (owner, 29 November 2026; ADR 0109,
 D5). It has no autosomal window, so the PC Check cannot run on it, yet it regresses out the same
-autosomal PCs. A build whose Variant Set holds no autosome may be given the ancestry's main Store
+autosomal PCs. A build whose Variant Set is exactly Y or exactly MT may be given the ancestry's main Store
 (`docs/spec/build-inputs.md` §8) and then records that Store's passed check, never a fresh one:
 `adjustment.pc_check` is the main Store's record, `adjustment.covariates` the PCs it chose,
 `adjustment.pc_file` this build's PC File (the same file, by SHA-256), and one further key,

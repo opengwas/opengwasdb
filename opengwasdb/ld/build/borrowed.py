@@ -19,9 +19,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, cast
 
-from ogquery.ld.format import InputError, PcCheck
+from ogquery.ld.format import InputError, PcCheck, PcScan
 from ogquery.ld.query.kind import open_kind
 
+from opengwasdb.ld.build import pc_check
 from opengwasdb.ld.format import PcCheckFrom, provenance_sha256
 
 _MISSING: Final = object()
@@ -103,20 +104,25 @@ def _require_same(record: Mapping[str, Any], asked: Asked, where: str) -> None:
 def _passed(
     record: Mapping[str, Any], check: Mapping[str, Any], where: str
 ) -> tuple[list[str], int]:
-    """The covariates the check chose, when its record shows it passed: at least k_min PCs kept,
-    and the covariates the first up to k_target of them, in order (build-inputs §8)."""
+    """The covariates the check chose, when its record shows it passed by the PC Check's own rule
+    (`pc_check.choose`): at least k_min PCs kept, and the covariates the first up to k_target of
+    them, in order (build-inputs §8)."""
     scan = check.get("scan")
-    entries = scan if isinstance(scan, list) else []
-    kept = [str(s.get("pc")) for s in entries if isinstance(s, dict) and s.get("local") is False]
+    entries = [s for s in scan if isinstance(s, dict)] if isinstance(scan, list) else []
     k_min, k_target = _at(record, "adjustment.k_min"), _at(record, "adjustment.k_target")
     covariates = _at(record, "adjustment.covariates")
-    if len(kept) < k_min or covariates != kept[:k_target]:
-        raise InputError(
-            f"{where}: its check did not pass: it keeps {len(kept)} PCs ({', '.join(kept)}), "
-            f"k_min {k_min}, k_target {k_target}, and records the covariates {covariates}, which "
-            "are not the first up to k_target kept (build-inputs §8)"
+    try:
+        chosen, kept = pc_check.choose(
+            cast(list[PcScan], entries), k_target=k_target, k_min=k_min
         )
-    return list(covariates), len(kept)
+    except InputError as refused:
+        raise InputError(f"{where}: its check did not pass: {refused}") from refused
+    if covariates != chosen:
+        raise InputError(
+            f"{where}: its check did not pass: it records the covariates {covariates}, and the "
+            f"first up to k_target {k_target} PCs it kept are {chosen} (build-inputs §8)"
+        )
+    return list(chosen), kept
 
 
 def _origin(kind: str, record: Mapping[str, Any]) -> PcCheckFrom:

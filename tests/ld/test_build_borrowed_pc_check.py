@@ -205,6 +205,23 @@ def test_a_check_that_did_not_pass_is_refused(tmp_path: Path, main_store: Path) 
         opengwasdb.ld.build(borrowing(tmp_path, failed), tmp_path / "store")
 
 
+def _kept_four(provenance: dict[str, Any]) -> None:
+    """A check that kept PC1-PC4 alone, recording them as its covariates: sound but for k_min."""
+    for entry in provenance["adjustment"]["pc_check"]["scan"]:
+        entry["local"] = entry["pc"] not in ("PC1", "PC2", "PC3", "PC4")
+    provenance["adjustment"]["covariates"] = ["PC1", "PC2", "PC3", "PC4"]
+    provenance["adjustment"]["k"] = 4
+
+
+def test_a_check_that_kept_fewer_than_k_min_is_refused_on_k_min(
+    tmp_path: Path, main_store: Path
+) -> None:
+    """Its covariates are the first kept, so only k_min can refuse it (review round 2, B5)."""
+    short = _edited_copy(main_store, tmp_path, _kept_four)
+    with pytest.raises(opengwasdb.ld.InputError, match="keeps 4 PCs, fewer than the minimum 5"):
+        opengwasdb.ld.build(borrowing(tmp_path, short), tmp_path / "store")
+
+
 def test_a_check_whose_covariates_are_not_its_kept_pcs_is_refused(
     tmp_path: Path, main_store: Path
 ) -> None:
@@ -228,9 +245,17 @@ def test_a_borrowed_check_is_not_lent_again(tmp_path: Path, main_store: Path) ->
 def test_a_build_holding_an_autosome_may_not_borrow(tmp_path: Path, main_store: Path) -> None:
     pgen = fx.write_fileset(tmp_path / "chr22", ploidy.chr22())
     inputs = fx.inputs(pgen, K, pc_check_from=main_store)
-    with pytest.raises(opengwasdb.ld.InputError, match="holds autosome 22"):
+    with pytest.raises(opengwasdb.ld.InputError, match="the build holds 22; a PC Check is bor"):
         opengwasdb.ld.build(inputs, tmp_path / "store")
     assert not (tmp_path / "store").exists()
+
+
+def test_a_build_of_x_alone_may_not_borrow(tmp_path: Path, main_store: Path) -> None:
+    """The ruling names Y and MT alone (spec review round 2, b): X runs its own check."""
+    pgen = ploidy.write(tmp_path / "x", "X", ploidy.x_calls())
+    inputs = fx.inputs(pgen, K, pc_check_from=main_store)
+    with pytest.raises(opengwasdb.ld.InputError, match="holds X; a PC Check is borrowed only by"):
+        opengwasdb.ld.build(inputs, tmp_path / "store")
 
 
 def test_borrowing_needs_pcs(tmp_path: Path, main_store: Path) -> None:
@@ -266,6 +291,7 @@ def borrowed_store(tmp_path_factory: pytest.TempPathFactory, main_store: Path) -
         ),
         (lambda p: p["adjustment"].update(pc_check_from=[]), "adjustment.pc_check_from"),
         (lambda p: p["adjustment"].update(pc_check=None), "adjustment.pc_check"),
+        (lambda p: p["adjustment"].update(pc_file=None), "adjustment.pc_file"),
     ],
 )
 def test_validate_holds_a_borrowed_check_s_record_to_its_shape(

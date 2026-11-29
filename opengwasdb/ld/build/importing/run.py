@@ -23,7 +23,7 @@ from typing import Any, Final, cast
 
 import numpy as np
 import zarr
-from ogquery.ld.format import Panel, Provenance, VariantFilters
+from ogquery.ld.format import Adjustment, Panel, Provenance, VariantFilters
 from ogquery.ld.format.geometry import stop_within
 from ogquery.ld.store import Variants
 
@@ -46,8 +46,9 @@ from opengwasdb.ld.build.importing.lift import (
 from opengwasdb.ld.build.importing.matrix import IntArray, MatrixSource, correlation, diagonal_mask
 from opengwasdb.ld.build.importing.policy import DISPLACED_CAP, FAR_TARGET_BP
 from opengwasdb.ld.build.record import sha256
-from opengwasdb.ld.format import NEAR_BP, REncoding, Sourced, provenance_sha256
+from opengwasdb.ld.format import NEAR_BP, REncoding, Sourced, provenance_sha256, t_far
 from opengwasdb.ld.store import StoreWriter
+from opengwasdb.ld.store.joining import shared_problem, source_problem
 from opengwasdb.ld.store.layout import chromosomes_listed
 from opengwasdb.variants.normalise import chromosome_rank
 from opengwasdb.variants.ploidy import MALE_X_CODING, X_PARS
@@ -98,31 +99,12 @@ class JoinedOnto:
     provenance_sha256: str
 
 
-#: What an import onto a Store must share with it, the ones a refusal most often names first.
-_SHARED: Final = (
-    ("reference_assembly", "GRCh38"),
-    ("panel.n", PANUKB_N),
-    ("adjustment.k", len(PANUKB_COVARIATES)),
-    ("encoding.r_scale", PANUKB_SCALE),
-    ("adjustment.covariates", PANUKB_COVARIATES),
-    ("panel", PANUKB_PANEL),
-    ("near_bp", NEAR_BP),
-    ("t_partner", PANUKB_T_PARTNER),
-    ("source.kind", "ld_matrix"),
-)
-
-
-def _recorded(record: dict[str, Any], key: str) -> Any:
-    node: Any = record
-    for part in key.split("."):
-        node = node.get(part) if isinstance(node, dict) else None
-    return node
-
-
 def joined_onto(inputs: ImportInputs) -> JoinedOnto | None:
     """The Store `inputs.join_onto` names, opened read-only and judged before anything is
-    planned: an LD Store of the same panel, covariates, encoding and assembly, each mismatch
-    refused naming the field and both values."""
+    planned, by the join's own rule (`joining.shared_problem`, `joining.source_problem`)
+    against the record this import writes: one assembly, n, k, r_scale, covariates, encoding,
+    distances, thresholds, panel, adjustment and source kind, and `variant_filters` that differ
+    only as ruled. Each mismatch is refused naming the field and both values."""
     if inputs.join_onto is None:
         return None
     path = inputs.join_onto
@@ -130,16 +112,49 @@ def joined_onto(inputs: ImportInputs) -> JoinedOnto | None:
     record = root.attrs.get("ld_store")
     if not isinstance(record, dict):
         raise ValueError(f"{path}: not an LD Store, so nothing is joined onto it")
-    for key, value in _SHARED:
-        if _recorded(record, key) != value:
-            raise ValueError(
-                f"{path}: its {key} is {_recorded(record, key)!r}, and this import's is "
-                f"{value!r}; an import is joined only onto a Store it matches (ADR 0101)"
-            )
     table = root["variants"]
     assert isinstance(table, zarr.Group)
     chromosomes = [name for name, _, _ in chromosomes_listed(table.attrs["chromosomes"])]
+    expected = _written(record.get("far_bp"), chromosomes)
+    problem = shared_problem(record, expected) or source_problem(record, expected)
+    if problem is not None:
+        raise ValueError(
+            f"{path}: it disagrees with this import on {problem}; an import is joined only onto "
+            "a Store it matches (ADR 0101)"
+        )
     return JoinedOnto(path, dict(record), chromosomes, provenance_sha256(record))
+
+
+def _written(far_bp: object, chromosomes: list[str]) -> dict[str, Any]:
+    """What an import of Pan-UKB writes of what the join compares: its store's encoding, distances
+    and thresholds at `far_bp`, and its provenance's panel, adjustment, assembly, source kind and
+    `variant_filters` over `chromosomes`."""
+    encoding = REncoding(PANUKB_SCALE)
+    return {
+        "reference_assembly": "GRCh38",
+        "panel": PANUKB_PANEL.copy(),
+        "adjustment": _adjustment(),
+        "encoding": encoding.record(),
+        "near_bp": NEAR_BP,
+        "far_bp": far_bp,
+        "t_far": t_far(PANUKB_N, len(PANUKB_COVARIATES)),
+        "t_partner": PANUKB_T_PARTNER,
+        "source": {"kind": "ld_matrix"},
+        "variant_filters": import_variant_filters(chromosomes),
+    }
+
+
+def _adjustment() -> Adjustment:
+    """Pan-UKB's covariates, as every import of it records them: an imported matrix's, with no
+    target, minimum, PC File or PC Check (ld-store §7)."""
+    return {
+        "covariates": list(PANUKB_COVARIATES),
+        "k": len(PANUKB_COVARIATES),
+        "k_target": None,
+        "k_min": None,
+        "pc_file": None,
+        "pc_check": None,
+    }
 
 
 def _save(path: Path, table: Lifted) -> None:
@@ -357,14 +372,7 @@ def _sourced(
             "duplicate_reversed_indel": 0,
             **losses,
         },
-        "adjustment": {
-            "covariates": list(PANUKB_COVARIATES),
-            "k": len(PANUKB_COVARIATES),
-            "k_target": None,
-            "k_min": None,
-            "pc_file": None,
-            "pc_check": None,
-        },
+        "adjustment": _adjustment(),
         "pc_diagnostic": None,
         "software": {"ogld": __version__, "numpy": np.__version__, "zarr": zarr.__version__},
         "build": {

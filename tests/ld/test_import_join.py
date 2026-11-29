@@ -31,6 +31,7 @@ from opengwasdb.ld.build.importing import run
 from opengwasdb.ld.build.importing.run import ImportInputs, import_panukb, plan_panukb
 from opengwasdb.ld.format import provenance_sha256
 from opengwasdb.ld.query.validation import validate_at
+from opengwasdb.ld.store import StoreWriter
 
 FIXTURE = Path(__file__).parent / "data" / "panukb"
 X_PART = "part-x0"
@@ -169,14 +170,21 @@ def test_the_joined_record_says_what_it_holds(joined: tuple[Path, Path, dict]) -
     assert X_PART in sha and "variants:X" in sha, "X's own pins, its variants by chromosome"
 
 
+@pytest.fixture(scope="module")
+def x_alone(tmp_path_factory: pytest.TempPathFactory, published: Path) -> Path:
+    """X imported alone, joined onto nothing: a closed store of X at its own radius."""
+    where = tmp_path_factory.mktemp("x-alone")
+    alone = replace(x_inputs(where / "x", published), join_onto=None)
+    import_panukb(alone, where / "x-alone.store")
+    return where / "x-alone.store"
+
+
 def test_the_joined_counts_are_the_published_store_s_and_x_s(
-    tmp_path: Path, joined: tuple[Path, Path, dict]
+    joined: tuple[Path, Path, dict], x_alone: Path
 ) -> None:
     """Each source store's counts are added once, however many chromosomes it gives."""
     out, published, _ = joined
-    alone = replace(x_inputs(tmp_path / "x", published), join_onto=None)
-    import_panukb(alone, tmp_path / "x-alone.store")
-    stores = (out, published, tmp_path / "x-alone.store")
+    stores = (out, published, x_alone)
     counts = []
     for store in stores:
         with StoreReader.open(store) as reader:
@@ -273,3 +281,116 @@ def test_the_cli_takes_join_onto(
     assert printed["far_bp"] == 10_000_000 and printed["chromosomes"] == ["X"]
     saved = json.loads(Path(printed["plan"]).read_text())
     assert saved["identity"]["join_onto"]["path"] == str(published.resolve())
+
+
+@pytest.mark.parametrize(
+    ("edit", "says"),
+    [
+        (lambda p: p["variant_filters"].update(mac_min=10), "variant_filters.mac_min: 10, and 20"),
+        (
+            lambda p: p["variant_filters"].update(info_min=0.9),
+            "variant_filters.info_min: 0.9, and 0.8",
+        ),
+        (
+            lambda p: p["variant_filters"].update(filter=["PASS"]),
+            "variant_filters.filter: ['PASS'], and ['PASS', '.']",
+        ),
+        (
+            lambda p: p["variant_filters"].update(autosomes_only=False),
+            "variant_filters.autosomes_only: False",
+        ),
+    ],
+)
+def test_a_published_store_s_filters_are_reconciled_only_as_ruled(
+    tmp_path: Path, published: Path, edit: Edit, says: str
+) -> None:
+    """Only `autosomes_only` and `ploidy.chromosomes` may differ, and only as the chromosomes
+    held say: a store of autosomes alone with no `ploidy` says `autosomes_only` true. Refused
+    before X is planned, naming the sub-field and both values (spec review round 2, a1 and c)."""
+    other = _edited_copy(published, tmp_path, edit)
+    inputs = x_inputs(tmp_path / "x", other)
+    with pytest.raises(ValueError) as refused:
+        import_panukb(inputs, tmp_path / "out.store")
+    assert says in str(refused.value)
+    assert not (inputs.work / "plan.json").exists(), "refused before X is planned or read"
+
+
+def _sourced_of(store: Path) -> Any:
+    with StoreReader.open(store) as reader:
+        return dict(reader.provenance)
+
+
+def test_the_join_refuses_closed_stores_at_different_far_bp(
+    tmp_path: Path, published: Path, x_alone: Path
+) -> None:
+    """The join's own check, without the import's early one in front of it."""
+    narrower = _edited_copy(published, tmp_path, lambda p: p.update(far_bp=9_000_000))
+    with pytest.raises(ValueError, match=r"disagrees with .* on far_bp: 10000000, and 9000000"):
+        StoreWriter.join(tmp_path / "j.store", [narrower, x_alone], _sourced_of(narrower))
+    assert not (tmp_path / "j.store").exists()
+
+
+def test_the_join_refuses_closed_stores_of_other_covariates(
+    tmp_path: Path, published: Path, x_alone: Path
+) -> None:
+    other = _edited_copy(published, tmp_path, lambda p: p["adjustment"]["covariates"].reverse())
+    with pytest.raises(ValueError, match=r"on adjustment\.covariates: "):
+        StoreWriter.join(tmp_path / "j.store", [other, x_alone], _sourced_of(other))
+
+
+def test_the_join_refuses_a_chromosome_closed_twice(tmp_path: Path, published: Path) -> None:
+    with pytest.raises(ValueError, match="chromosome 1 is also closed in"):
+        StoreWriter.join(tmp_path / "j.store", [published, published], _sourced_of(published))
+
+
+def test_one_path_with_another_record_is_another_work_identity(
+    tmp_path: Path, published: Path
+) -> None:
+    """WORK pins the Store's provenance_sha256, not its path alone (review round 2, J5)."""
+    store = _edited_copy(published, tmp_path, lambda p: None)
+    inputs = x_inputs(tmp_path / "x", store)
+    plan_panukb(inputs, tmp_path / "out.store")
+    doc = store / "zarr.json"
+    meta = json.loads(doc.read_text())
+    meta["attributes"]["ld_store"]["build"]["wall_seconds"] += 1
+    doc.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="different inputs"):
+        plan_panukb(inputs, tmp_path / "out.store")
+
+
+def _modes(root: Path) -> dict[str, int]:
+    return {str(p.relative_to(root)): p.stat().st_mode for p in [root, *root.rglob("*")]}
+
+
+def test_a_retry_after_a_failed_join_removes_its_partial_output(
+    tmp_path: Path, published: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The join makes its directories new and writable, so a retry can remove a failed join's
+    `assembled.store`; it copies no directory mode from the source and changes no file's. The
+    source's modes and bytes are unchanged (spec review round 2, d)."""
+    modes, hashes = _modes(published), file_hashes(published)
+    assert not modes["near"] & stat.S_IWUSR, "the source's directories are read-only"
+    finish = StoreWriter.finish
+
+    def failing(self: StoreWriter, *args: Any, **kwargs: Any) -> Any:
+        if "assembled.store" in str(self._root.store):
+            raise RuntimeError("the join's finish failed")
+        return finish(self, *args, **kwargs)
+
+    inputs = x_inputs(tmp_path / "x", published)
+    with monkeypatch.context() as patched:
+        patched.setattr(StoreWriter, "finish", failing)
+        with pytest.raises(RuntimeError, match="finish failed"):
+            import_panukb(inputs, tmp_path / "out.store")
+    assembled = inputs.work / "assembled.store"
+    assert (assembled / "near" / "1").is_dir(), "the failed join got as far as its links"
+    import_panukb(inputs, tmp_path / "out.store")
+    assert _modes(published) == modes and file_hashes(published) == hashes
+    out = tmp_path / "out.store"
+    for directory in [out, *(p for p in out.rglob("*") if p.is_dir())]:
+        assert directory.stat().st_mode & stat.S_IWUSR, directory
+    linked = out / "near" / "1"
+    for path in linked.rglob("*"):
+        if path.is_file():
+            source = published / "near" / "1" / path.relative_to(linked)
+            assert path.stat().st_mode == source.stat().st_mode, "no joined file is chmod-ed"

@@ -52,7 +52,6 @@ from opengwasdb.ld.format import PcCheckFrom
 from opengwasdb.ld.format.geometry import chromosome_ranges
 from opengwasdb.ld.genotypes import Covariates, Genotypes, covariates, prepare, r, residuals
 from opengwasdb.ld.store import StoreWriter
-from opengwasdb.store_reader.identity import AUTOSOMES
 from opengwasdb.variants.sorted_spelling import SortedIdentity
 
 STRINGS: Final = np.dtypes.StringDType()
@@ -115,15 +114,21 @@ def choose(the_plan: Plan, found: Pass, k_target: int, k_min: int) -> Choice:
     return Choice(covariates(checked.covariates, the_plan.pcs.values[:, columns], n), checked)
 
 
+#: The Variant Sets a borrowed PC Check is for: Y alone and MT alone, by the owner's ruling of
+#: 29 November 2026 (ADR 0109, D5).
+BORROWERS: Final = (["Y"], ["MT"])
+
+
 def lend(the_plan: Plan, found: Pass, borrowed: Borrowed, k_target: int, k_min: int) -> Choice:
-    """The borrowed check's covariates, for a Variant Set of Y or MT alone: a build that holds an
-    autosome runs its own check, so it is refused one borrowed, naming the autosomes (ADR 0109,
-    D5). The covariates are read from this build's PC File, which `borrow` matched by SHA-256."""
-    autosomes = [c.name for c in found.chromosomes if c.name in AUTOSOMES]
-    if autosomes:
+    """The borrowed check's covariates, for a Variant Set of Y alone or MT alone; any other build,
+    X alone included, is refused one, naming what it holds (ADR 0109, D5). The covariates are read
+    from this build's PC File, which `borrow` matched by SHA-256."""
+    held = [c.name for c in found.chromosomes]
+    if held not in BORROWERS:
         raise InputError(
-            f"panel {the_plan.panel}: the build holds autosome {', '.join(autosomes)}, so it runs "
-            "its own PC Check and borrows none (ADR 0109, D5)"
+            f"panel {the_plan.panel}: the build holds {', '.join(held)}; a PC Check is borrowed "
+            "only by a Store of Y alone or MT alone, which has no autosomal window: any other "
+            "runs its own (ADR 0109, D5)"
         )
     assert the_plan.pcs is not None, "BuildInputs refuses a borrowed check at k = 0"
     names = borrowed.covariates
