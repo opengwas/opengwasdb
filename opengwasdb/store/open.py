@@ -39,6 +39,7 @@ from opengwasdb.store_reader.format import (
     WRITTEN_FORMAT_VERSIONS,
     UnsupportedFormatVersion,
     carries_alid_sidecar,
+    carries_cpra,
     carries_index_metadata,
     carries_position_sidecar,
     carries_source_alid_sidecar,
@@ -60,7 +61,7 @@ from opengwasdb.store_reader.release import (
     release_paths,
 )
 from opengwasdb.store_reader.source_alid_sidecar import SOURCE_ALID_SIDECAR_FILENAMES
-from opengwasdb.store_reader.variant_axis import VARIANT_OFFSETS_FILENAME
+from opengwasdb.store_reader.variant_axis import VARIANT_OFFSETS_FILENAME, source_sidecar_kind
 from opengwasdb.variants.legacy_table import open_legacy_variant_table
 
 if TYPE_CHECKING:
@@ -99,7 +100,11 @@ def completed_format_version(source_version: str, *, carries_regions: bool) -> s
 
 
 def check_format_version_stamp(
-    version: str, *, carries_regions: bool, source: str = "release"
+    version: str,
+    *,
+    carries_regions: bool,
+    source: str = "release",
+    carries_cpra_normal_form: bool = False,
 ) -> str:
     """Return `version` if it is the stamp a release with these features gets
     (`format_version_for`); raise otherwise.
@@ -115,14 +120,29 @@ def check_format_version_stamp(
     judged: which stamp its features give is the rule of the package that writes it,
     and naming this build's stamp would send its owner to re-stamp it, the wrong fix,
     instead of upgrading (as package 0.9.0 tells a 0.2.2 release it "is 0.2.1").
+
+    From 0.4.0 the stamp also says whether the manifest declares `cpra_normal_form`
+    (`carries_cpra_normal_form`, spec §2): a release stamped 0.4.0 without it, and one of
+    an earlier stamp that carries it, disagrees with itself (ADR 0108 §8).
     """
     if newer_than_written(version):
         raise UnsupportedFormatVersion(newer_than_written_text(version, source=source))
+    if carries_cpra(version) != carries_cpra_normal_form:
+        what = (
+            "carries no cpra_normal_form, which every 0.4.0 release declares"
+            if carries_cpra(version)
+            else "carries cpra_normal_form, which only a 0.4.0 release declares"
+        )
+        raise UnsupportedFormatVersion(
+            f"{source} is stamped {version}, but it {what} (spec §2, §21.3)"
+        )
     stamp = format_version_for(
         carries_regions=carries_regions,
         reference_first_indels=indels_reference_first(version),
         records_se_out_of_range=records_se_out_of_range(version),
         alid_sidecar=carries_alid_sidecar(version),
+        cpra_keys=carries_cpra_normal_form,
+        signed_for_alt=carries_cpra_normal_form,
     )
     if version != stamp:
         carried = "regions.tsv" if carries_regions else "no region table"
@@ -360,8 +380,9 @@ def envelope_at(
         return SHARED_AXIS_DENSE_COMPONENT_ENVELOPE | ({INDEX_FILENAME} if ships else set())
     envelope = layout_envelope(layout, dense_component=dense_component)
     return (
-        (envelope - ALID_INDEX_FILENAMES - _VERSIONED_SIDECARS)
+        (envelope - ALID_INDEX_FILENAMES - _VERSIONED_SIDECARS - _rsid_files_before(format_version))
         | set(alid_index_kind(format_version).FILENAMES)
+        | _rsid_files_from(format_version)
         | _position_sidecar_at(format_version)
         | _source_alid_sidecar_at(format_version)
         | _variant_offsets_at(format_version)
@@ -384,9 +405,38 @@ _VERSIONED_SIDECARS = frozenset(POSITION_SIDECAR_FILENAMES) | frozenset(
 
 def _source_alid_sidecar_at(format_version: str) -> frozenset[str]:
     """The `source_alid` sidecar's files, in a release of `format_version` that carries
-    them (#470); a 0.2 release holds `source_alid` in its Variant Table alone."""
-    carried = carries_source_alid_sidecar(format_version)
-    return frozenset(SOURCE_ALID_SIDECAR_FILENAMES) if carried else frozenset()
+    them (#470), and from 0.4.0 the `source_cpra` sidecar's under their own names (spec
+    §21.5), never the ALID ones; a 0.2 release holds `source_alid` in its Variant Table
+    alone."""
+    if not carries_source_alid_sidecar(format_version):
+        return frozenset()
+    return frozenset(source_sidecar_kind(format_version).FILENAMES)
+
+
+#: The rsID index of 0.3.0 and earlier: dbSNP's integer index replaces it from 0.4.0
+#: (spec §4.0, #524).
+_RSID_STRING_FILENAMES = frozenset({"variant_rsid_bytes.npy", "variant_rsid_rows.npy"})
+
+#: From 0.4.0, dbSNP's integer rsid index and the alias index (spec §4.0): a release's
+#: own, so a Hybrid's root holds them and its Dense Component does not.
+RSID_INTEGER_FILENAMES: frozenset[str] = frozenset(
+    {
+        "variant_rsid_index.npy",
+        "variant_rsid_index_rows.npy",
+        "variant_rsid_alias_merged.npy",
+        "variant_rsid_alias_current.npy",
+    }
+)
+
+
+def _rsid_files_before(format_version: str) -> frozenset[str]:
+    """The rsid files the base envelope names that a 0.4.0 release does not carry."""
+    return _RSID_STRING_FILENAMES if carries_cpra(format_version) else frozenset()
+
+
+def _rsid_files_from(format_version: str) -> frozenset[str]:
+    """The rsid files a release of `format_version` carries beside the base's."""
+    return RSID_INTEGER_FILENAMES if carries_cpra(format_version) else frozenset()
 
 
 def _position_sidecar_at(format_version: str) -> frozenset[str]:

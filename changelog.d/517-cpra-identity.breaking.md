@@ -95,3 +95,19 @@
 - **`variants.axis.alid_record`** narrows ogquery's `VariantRecord | CpraVariantRecord`
   to the 0.3 series' record at each caller that reads an ALID, refusing a 0.4.0 record
   (`NotAnAlidRecord`) rather than reading a CPRA as one.
+- **`validate` judges a 0.4.0 release** by spec §20.0a, which now sits in §20.0's table:
+  `manifest.cpra_normal_form`, `.reference_sequence`, `.cpra_admission` and `.dbsnp`, and
+  `variant_table.cpra_sidecar`, `.source_cpra_sidecar`, `.cpra_shape`, `.cpra_unique`,
+  `.source_cpra`, `.ref_alt`, `.indel_left_aligned` and #524's `.rsid_integer_index`,
+  `.rsid_alias_index` and `.rsid_dbsnp`. The 0.3 rules that name an ALID, a `source_alid` or
+  a string rsID are not judged on 0.4.0; 0.2 and 0.3 releases are judged as before. A 0.4.0
+  release's closed envelope holds the `variant_cpra_*` and `variant_source_cpra_*` files
+  and never the ALID names. `validate --byte-genome PATH` runs the sampled REF and
+  left-alignment checks (1,000,000 rows, 100,000 indels, seeded by `--fidelity-seed`);
+  `validate --dbsnp PATH` runs `variant_table.rsid_dbsnp`; without either, its rules are
+  recorded as not run. The validator opens a release without the Store Reader's refusal of
+  its `cpra_normal_form` declarations, so each fault is reported by its own rule rather than
+  by `manifest.loads`. A release stamped 0.4.0 without `cpra_normal_form`, or an earlier one
+  carrying it, fails `manifest.format_stamp`. A 0.4.0 release the builders write today, with
+  no rsid index yet, fails `manifest.dbsnp`, `variant_table.rsid_integer_index` and
+  `variant_table.rsid_alias_index` until #524's stage B writes it.
