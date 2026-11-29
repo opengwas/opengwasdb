@@ -197,7 +197,9 @@ def write_variant_axis(
     # index alone (#469), so an rsID the index cannot hold would be lost from every
     # answer while the table still showed it; a 0.4.0 axis holds no source's rsID at all.
     _refuse_rsids(series, keys, variants, rsid_by_alid)
-    sources = list(source_alids) if source_alids is not None else [None] * len(variants)
+    sources: list[str | None] = (
+        list(source_alids) if source_alids is not None else [None] * len(variants)
+    )
     _write_key_sidecars(store, series, keys, sources, lambda: _write_table(
         store, variants, rsid_by_alid, source_alids, series.header
     ))
