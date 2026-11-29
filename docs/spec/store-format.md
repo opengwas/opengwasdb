@@ -313,6 +313,23 @@ from. `lineage` records only how a release was made, so a release carrying it st
 `n_analyses_after` equals `n_analyses_before − |dropped| + |added|` and the row count of
 `analyses.tsv`, every added id is a row, and no dropped id that was not re-added is.
 
+### 2c. Build inputs (`provenance.build_inputs`)
+
+From #522 every Hybrid build records the facts a splice pins an Increment to (ADR 0109 §3),
+each taken when the build read its input. Like `lineage` it only records how a release was
+made (§21.1), and completion carries it.
+
+| Key | Meaning |
+|---|---|
+| `variant_reference_sha256`, `reference_panel_sha256` | the sha256 of the file the build read, `null` for an input it was not given |
+| `rsid_conflict_policy` | `refuse` or `drop` (ADR 0066) |
+| `build_rules` | the rule sets that decide what a build admits: `admission`, `effect_consistency`, `unassociated_off_panel`, each a versioned name |
+| `source_assembly` | one record per Analysis: `analysis_id`, its effective `source_assembly` |
+| `rsid_disputes` | `alids`: every variant a disputed routing key reached, whose name the build withheld; `n_keys`: how many routing keys its sources disputed, or **`null`, unknown**. A splice that changes membership, a drop included, writes `null`: its variants are the builds' records merged, and keys are not counted across builds. A reader MUST NOT read `null` as 0 |
+
+An Increment (`build-hybrid --increment-of`) also records `increment_of`: the `store_id` and
+`release_id` of the release it was built for.
+
 ## 3. Identity and terminology
 
 An **Analysis** is one statistical analysis of one Trait. An Analysis produces associations between that Trait and variants.

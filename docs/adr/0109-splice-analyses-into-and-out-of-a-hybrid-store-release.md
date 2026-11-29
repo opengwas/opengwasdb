@@ -359,9 +359,11 @@ Splice:
 `assigned_ancestry` (`ancestry_filter.py:82`). An add can therefore switch SOURCE's fallback
 off, and a drop can switch it on, for the kept Analyses as well as the added ones. Splice
 refuses when the fallback applies to SOURCE's rows but not to the final membership (kept rows
-plus the Increment's), or the other way round. When it applies to neither, #522 completes the
-Increment with `impute_analysis_ids` computed by the same rule over the final membership. Splice
-refuses an added Analysis whose imputed cells disagree with that rule. OGS-00011's rows carry
+plus the Increment's), or the other way round, and *(#522)* when it applies to the Increment's
+own rows and not the final membership's, or the other way round. Where none of the three
+differs, the rule an Increment's completion applied to its own rows is the rule over the
+final membership, row for row (it reads only the fallback and each row's own ancestry), so
+completion is unchanged and no impute set is passed to it. OGS-00011's rows carry
 `assigned_ancestry`, and the first increment adds rows that do too, so it never trips this.
 
 **EAF orientation: verified against the release's EAF Baselines** *(owner, review: D1 = A;
@@ -431,8 +433,9 @@ new Analysis count. "Carried" means the kept bytes are copied without decoding.
 ### 5. The encoding plan and baselines are the release's, and are never re-derived *(this ADR; owner, review: D2 = A)*
 
 **Splice codes every new cell under the release's plan and against its EAF Baselines. It
-never re-derives either for the union.** The one exception is a baseline SOURCE leaves
-undefined on a reference row (§4).
+never re-derives either for the union**, not even where SOURCE leaves a Dense baseline
+undefined: an added cell there is held exactly, as an exception (§4, as amended by #522).
+The cost is that a later splice's D1 has no baseline at such a row, as SOURCE had none.
 
 - **Every plan splice accepts can hold any value.**
   - A `z` beyond `int16_fixed`'s range, and an `eaf` residual beyond the range, become exact
@@ -491,8 +494,9 @@ Consequences:
 ### 7. Variant names at the merge *(this ADR; ruling, review round 2; supersedes part of ADR 0066 for a splice)*
 
 ADR 0066 decides disputes per routing key, from every source's names. A splice has only each
-release's final name per variant, plus, from #522 on, the Increment's record of its own
-disputed keys and the variants they reach. A blank (`.`) in SOURCE means either that no source
+release's final name per variant, plus, from #522 on, the Increment's record of how many
+routing keys its sources disputed and every variant those keys reach (`rsid_disputes`,
+spec §2c): the variants, not the keys, which is what §7 decides by. A blank (`.`) in SOURCE means either that no source
 named the variant, or that its sources disputed the name and the build withheld it (2,152 such
 variants in OGS-00011). Nothing in SOURCE says which: its build record lists only 20 disputed
 keys. Recovering the names would mean re-reading every source: Pass 1 took 7 h 00 m on
@@ -512,7 +516,8 @@ So splice decides per variant, by ALID:
 **The asymmetry is deliberate** *(ruling, review round 2)*. Against an Increment blank,
 SOURCE's name is kept: an Increment's sparse names must not strip OGS-00011's. Against an
 Increment *dispute*, it is withheld, as a union build withholds it. Telling these apart is why
-#522's Increment build records every disputed key and the variants it reaches, not only 20.
+#522's Increment build records every variant its disputed keys reach, and their count, not
+only a sample of 20 keys.
 
 **Where this differs from ADR 0066, and why it is superseded here.** ADR 0066 keeps the first
 name when two allele orders each agree internally but differ from each other. A splice cannot
@@ -593,6 +598,12 @@ Analyses. The permitted differences are:
 
 The fixtures add a reversed indel observed only by D, which changes a kept row's Clumps in
 both releases.
+
+**Covered only by the real-data run** *(#522)*: the Trial Store reaches neither a union
+`residual_range` other than `R_B`'s, nor Rho products that block differently, nor difference
+5's gate cases, a Dense reference row only I observes with an EAF, or the
+opposite-allele-order pair; the equivalence module names each, and its real-data mode
+compares the owner's run exhaustively.
 
 **Real data** *(owner, 29 Nov)*. The same three steps on a small real Hybrid built under
 today's rules: B about 20 Analyses with local harmonised hg38 sources, I about 5 others (one
@@ -1023,6 +1034,13 @@ above left a choice to the code:
 - **The cell proof compares `eaf` with or without a physical plane.** A component that
   stores no `eaf` plane still answers an imputed cell with the panel's EAF
   (`eaf_reference`), and that answer must survive the splice.
+- **The phase order is `tables`, then `rho`** *(#522)*, for a drop as for an add: an
+  add's pairs are estimated from the staged release, read as the release it now is, so
+  its manifests are stamped first. A drop's Rho is the same byte re-packing as before, one
+  phase later; nothing it writes changes.
+- **`rsid_disputes.n_keys` is `null` after any splice that changes membership** *(#522)*,
+  a drop included: the variants are the builds' records merged, and keys are not counted
+  across builds. Spec §2c documents `null` as unknown; no reader treats it as 0.
 - **Splice calls its primitives where they live**, each made importable in place:
   `store.convert.require_valid_staged_release` (now taking the `--ld-store` mapping and
   returning the verdict), `store.rewrite.write_completion_quality` and `stamp_manifests`,

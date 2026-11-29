@@ -1000,3 +1000,15 @@ def test_prove_only_refuses_a_source_record(
         splice_seed, spliced["path"], "--prove-only", "--source-record", str(record)))
     assert result.exit_code != 0
     assert "--source-record" in result.output and "prove-only" in result.output
+
+
+def test_a_drop_leaves_the_dispute_count_unknown(spliced: dict[str, Any], splice_seed: Path) -> None:
+    """`rsid_disputes.n_keys` counts a build's disputed keys; after a splice that changes
+    membership it is null, unknown, never SOURCE's count carried (spec §2c, #522)."""
+    def disputes(release: Path) -> dict[str, Any]:
+        manifest = json.loads((release / "manifest.json").read_text())
+        found: dict[str, Any] = manifest["provenance"]["build_inputs"]["rsid_disputes"]
+        return found
+
+    assert disputes(splice_seed)["n_keys"] == 0
+    assert disputes(spliced["path"]) == {"n_keys": None, "alids": disputes(splice_seed)["alids"]}

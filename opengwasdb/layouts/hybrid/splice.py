@@ -1465,6 +1465,7 @@ def _stamp_manifests(
             provenance = _added_provenance(provenance, plan, path.relative_to(staged))
         provenance["n_analyses"] = plan.n_analyses_after
         provenance["lineage"] = [*provenance.get("lineage", []), entry]
+        _unknown_dispute_count(provenance)
         if path == staged / "manifest.json":
             _root_counts(provenance, plan, counts)
         else:
@@ -1508,6 +1509,16 @@ def _indexed(values: Any, plan: SplicePlan) -> list[Any]:
             f"{plan.analysis_map.n_before} Analyses; it is not filtered by guesswork"
         )
     return [values[int(i)] for i in plan.analysis_map.kept]
+
+
+def _unknown_dispute_count(provenance: dict[str, Any]) -> None:
+    """`rsid_disputes.n_keys` is null after a splice, a drop included: a count of one
+    build's disputed keys, which no merge of builds' records restates (spec §2c)."""
+    from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS
+
+    disputes = provenance.get(BUILD_INPUTS, {}).get("rsid_disputes")
+    if isinstance(disputes, dict):
+        disputes["n_keys"] = None
 
 
 def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) -> dict[str, Any]:
