@@ -52,6 +52,12 @@ UNGIVEN = {"variant_table.rsid_dbsnp"}
 TABIX_COLUMNS: dict[str, Any] = {
     "seq_col": 0, "start_col": 1, "end_col": 1, "meta_char": "#", "zerobased": False,
 }
+#: What fails beside a manifest rule when the Store Reader refuses the declaration it judges:
+#: every rule that opens the Variant Axis, which it then cannot.
+AXIS_READERS = {
+    "grid.eaf_side_lengths", "grid.planes", "subsets.indexed", "variant_table.rows",
+    "manifest.dbsnp",
+}
 N_VARIANTS = 6
 DIGEST = "a" * 64
 
@@ -317,6 +323,9 @@ def test_a_manifest_rule_fails_its_planted_fault(
     assert _read_manifest(release) != before, "the fault is planted"
     result = judge(release, genome)
     assert verdict(result, rule) == "fail"
+    # Nothing but the rule and, where the Store Reader refuses the declaration it judges,
+    # the rules that read the Variant Axis it will not open.
+    assert result.failed() - {rule} <= AXIS_READERS, result.failed()
     assert any(words in message for message in messages(result, rule)), messages(result, rule)
 
 

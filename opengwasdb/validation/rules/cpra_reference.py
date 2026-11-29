@@ -49,8 +49,9 @@ def sample(population: np.ndarray, size: int, seed: int) -> np.ndarray:
     return population[np.sort(drawn)]
 
 
-def _no_genome() -> Skip:
-    return Skip("not run: validate was given no Byte Genome (--byte-genome PATH)")
+#: Why the sampled REF rules are not run without a Byte Genome: the manifest carries the
+#: sequence digest, so `validate` reads no reference unless it is given one (spec §20.1).
+NO_BYTE_GENOME: Final = "not run: validate was given no Byte Genome (--byte-genome PATH)"
 
 
 def _genome_digest(target: Target) -> str | None:
@@ -130,7 +131,7 @@ def ref_alt(target: Target) -> Iterator[str]:
     a Byte Genome whose sequence digest is the release's."""
     path = target.options.byte_genome
     if path is None:
-        raise _no_genome()
+        raise Skip(NO_BYTE_GENOME)
     genome, faults = _open_matching(target, Path(path))
     yield from faults
     if genome is None:
@@ -164,7 +165,7 @@ def indel_left_aligned(target: Target) -> Iterator[str]:
     shift further left. Runs exactly when `variant_table.ref_alt` runs, after it."""
     path = target.options.byte_genome
     if path is None:
-        raise _no_genome()
+        raise Skip(NO_BYTE_GENOME)
     indels = target.recalled(INDEL_ROWS_KEY)
     if indels is None:
         raise Skip("not run: variant_table.cpra_shape did not list the release's indel rows")
