@@ -245,11 +245,10 @@ def _placed_span(
 
 def _anchor_base(seq: ReferenceSequence, chrom: str, start1: int) -> str | None:
     """GRCh38's base before the 1-based ``start1``, read through ``seq.fetch``: None where
-    there is none (the span starts the contig) or it is not A, C, G or T. A sequence that
-    answers with another number of bases is broken, and raises ogquery's
-    `ShortReferenceRead`."""
-    if start1 < 2:
-        return None
+    there is none (the span starts the contig, which ``fetch`` refuses as outside it) or
+    it is not A, C, G or T. A sequence that answers with another number of bases is
+    broken, and raises ogquery's `ShortReferenceRead`: ``seq`` is any
+    `ReferenceSequence`, and a short answer must not read as a drop."""
     try:
         base = seq.fetch(chrom, start1 - 2, start1 - 1)
     except PositionOutsideContig:

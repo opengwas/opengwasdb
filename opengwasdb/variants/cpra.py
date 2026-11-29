@@ -272,25 +272,28 @@ class SnvSites:
 
 @dataclass(frozen=True)
 class SnvVerdicts:
-    """Each SNV's verdict: ``cpra`` (as ogquery spelt it; None where none is formed),
+    """Each SNV's verdict: ``cpra`` (as ogquery spelt it; None where none is formed), its
+    ``ref`` and ``alt`` as ogquery answered them (ASCII bytes; 0 where none is formed),
     ``effect_is_alt`` (False where none is formed) and ``reason``, the `CpraDrop` of a
     site that forms none (None where one is formed)."""
 
     cpra: npt.NDArray[np.object_]
+    ref: npt.NDArray[np.uint8]
+    alt: npt.NDArray[np.uint8]
     effect_is_alt: npt.NDArray[np.bool_]
     reason: npt.NDArray[np.object_]
 
     def verdicts(self) -> list[CpraVerdict]:
         """Each row as `canonical_cpra` gives it."""
         out = []
-        for cpra, is_alt, reason in zip(
-            self.cpra.tolist(), self.effect_is_alt.tolist(), self.reason.tolist(), strict=True
+        for cpra, ref, alt, is_alt, reason in zip(
+            self.cpra.tolist(), self.ref.tolist(), self.alt.tolist(),
+            self.effect_is_alt.tolist(), self.reason.tolist(), strict=True,
         ):
             if cpra is None:
                 out.append(_dropped(reason))
                 continue
-            _chrom, _pos, ref, alt = cpra.split(":")
-            out.append(CpraVerdict(cpra, ref, alt, is_alt, None))
+            out.append(CpraVerdict(cpra, chr(ref), chr(alt), is_alt, None))
         return out
 
 
@@ -303,6 +306,7 @@ def settle_snvs(sites: SnvSites, *, genome: CpraGenome) -> SnvVerdicts:
     status is mapped to its Admission reason by `drop_reason`, as for any site."""
     n = len(sites.position)
     cpra = np.full(n, None, dtype=object)
+    ref, alt = np.zeros(n, dtype=np.uint8), np.zeros(n, dtype=np.uint8)
     effect_is_alt = np.zeros(n, dtype=bool)
     reason = np.full(n, None, dtype=object)
     held = frozenset(genome.contigs)
@@ -318,7 +322,7 @@ def settle_snvs(sites: SnvSites, *, genome: CpraGenome) -> SnvVerdicts:
             label, sites.position[at], sites.effect[at], sites.other[at], sites.declared[at],
             genome=genome,
         )
-        cpra[at] = answer.cpra
+        cpra[at], ref[at], alt[at] = answer.cpra, answer.ref, answer.alt
         effect_is_alt[at] = answer.a1_is_alt
         for status in set(answer.status.tolist()) - {CpraStatus.OK}:
             dropped = answer.status == status
@@ -326,4 +330,4 @@ def settle_snvs(sites: SnvSites, *, genome: CpraGenome) -> SnvVerdicts:
             for was_lifted in (False, True):
                 rows = at[dropped & (lifted == was_lifted)]
                 reason[rows] = drop_reason(status, lifted=was_lifted, indel=False)
-    return SnvVerdicts(cpra, effect_is_alt, reason)
+    return SnvVerdicts(cpra, ref, alt, effect_is_alt, reason)
