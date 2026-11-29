@@ -511,18 +511,21 @@ def _estimated_pairs(
     packed triangle on estimated, their `n_null`, and the Overflow-only Analyses from
     `first` on (those before it are not looked for; none, unless `overflow_only`)."""
     z = _observed_z(reader, thinned_rows)
-    observed = np.isfinite(z).any(axis=0)
-    observed[:first] = True
-    alone = (_overflow_only_analyses(reader, observed, inner_chunk_of(root["z"])[0])
-             if overflow_only else [])
+    alone: list[int] = []
+    if overflow_only:
+        observed = np.isfinite(z).any(axis=0)
+        observed[:first] = True
+        alone = _overflow_only_analyses(reader, observed, inner_chunk_of(root["z"])[0])
     z_nulls_zeroed, mask = _null_matrices(z, z_thresh)
     A, B, C, n = _pairwise_sufficient_statistics(z_nulls_zeroed, mask)
     rows, cols = packed_pairs(reader.n_analyses)
-    rows, cols = rows[rows >= first], cols[rows >= first]
+    if first:
+        rows, cols = rows[rows >= first], cols[rows >= first]
+    n_null = n[rows, cols]
     rho = _estimate_all_pairs(
-        A[rows, cols], B[rows, cols], C[rows, cols], n[rows, cols], z_thresh, min_nulls, n_workers
+        A[rows, cols], B[rows, cols], C[rows, cols], n_null, z_thresh, min_nulls, n_workers
     )
-    return rho, n[rows, cols], alone
+    return rho, n_null, alone
 
 
 # ── Query reader (facade support, PRD "Query API") ──────────────────────────
