@@ -12,7 +12,7 @@ from ogquery.ld.genotypes.layout import ARRAYS, VERSION, check_input, mapped_arr
 
 from opengwasdb.ld.format import VALIDATION_RULES, REncoding
 from opengwasdb.ld.store import Finding, layout
-from opengwasdb.ld.store.validation import validate_group
+from opengwasdb.ld.store.validation import borrowed_problems, validate_group
 
 _VARIANT_RULES = tuple(
     name
@@ -69,11 +69,18 @@ def _metadata(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:
             raise ValueError(f"{path}: invalid provenance {key}")
     if not record["filesets"]:
         raise ValueError(f"{path}: no pgen filesets recorded")
+    _borrowed(path, record)
     floor = REncoding.of(record.get("encoding")).partner_code_floor(
         record["t_partner"], record["t_far"]
     )
     if record["partner_code_floor"] != floor:
         raise ValueError(f"{path}: partner_code_floor differs from the recorded thresholds")
+
+
+def _borrowed(path: Path, record: dict[str, Any]) -> None:
+    """A borrowed PC Check's record, held to its shape as an LD Store's is (ADR 0109, D5)."""
+    for key, problem in borrowed_problems(record):
+        raise ValueError(f"{path}: provenance {key}: {problem}")
 
 
 def _inputs(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:

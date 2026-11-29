@@ -100,7 +100,7 @@ def main() -> int:
                             reference_assembly=release.manifest.reference_assembly)
     try:
         started = time.perf_counter()
-        result = compute_clumps(release, opened, y_stores={}, tiers=tiers)
+        result = compute_clumps(release, opened, y_stores={}, mt_stores={}, tiers=tiers)
         clump_s = time.perf_counter() - started
     finally:
         close_ld_stores(opened)

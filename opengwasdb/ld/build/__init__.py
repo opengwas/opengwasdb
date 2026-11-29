@@ -23,7 +23,7 @@ import zarr
 from ogquery.ld.format import Adjustment, InputError, Provenance
 from threadpoolctl import threadpool_limits
 
-from opengwasdb.ld.build import diagnostic, passes, pc_check, record
+from opengwasdb.ld.build import borrowed, diagnostic, passes, pc_check, record
 from opengwasdb.ld.build.variant_set import Chromosome, Pass, Settings, variant_set
 from opengwasdb.ld.format import FAR_BP, NEAR_BP, REncoding
 from opengwasdb.ld.store import StoreWriter
@@ -85,6 +85,11 @@ class BuildInputs:
       owner's ruling of 28 November 2026 (#519, D6), recorded in provenance.
     - `info_min`: the INFO floor; a pgen that carries no INFO with it set is refused,
       so a sequenced panel passes None explicitly rather than skip a filter quietly.
+    - `pc_check_from`: the ancestry's main Store, whose passed PC Check a build of Y or MT alone
+      records in place of running one, regressing out the covariates it chose (ADR 0109, D5;
+      owner, 29 November 2026). Its PC File SHA-256, k, k_min and ancestry must be this
+      build's. Only a build of exactly Y or exactly MT may borrow: any other, X alone included,
+      is refused it, as is a build at k = 0.
     """
 
     pgen: tuple[Path, ...]
@@ -101,6 +106,7 @@ class BuildInputs:
     mac_min: int = 20
     info_min: float | None = 0.8
     mac_min_haploid: int = 10
+    pc_check_from: Path | None = None
 
     def __post_init__(self) -> None:
         if not self.pgen:
@@ -111,6 +117,10 @@ class BuildInputs:
         if self.k > 0 and (self.pcs is None or self.pc_source is None):
             raise InputError(
                 f"k = {self.k} needs a PC File and its declared source; only k = 0 runs without"
+            )
+        if self.pc_check_from is not None and self.k == 0:
+            raise InputError(
+                f"k = 0 regresses out no PCs, so it borrows no PC Check from {self.pc_check_from}"
             )
 
     def encoding(self) -> REncoding:
@@ -164,6 +174,7 @@ def _target(out: str | os.PathLike[str], *, threads: int) -> Path:
 def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
     """The passes an LD Store and a Genotype Store build share, in their one order."""
     plan = passes.plan(inputs.pgen, inputs.keep, inputs.pcs if inputs.k else None, inputs.panel_id)
+    lent = _borrowed(inputs, plan)
     settings = Settings(
         inputs.panel_id,
         inputs.mac_min,
@@ -173,9 +184,21 @@ def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
         mac_min_haploid=inputs.mac_min_haploid,
     )
     found = variant_set(plan.filesets, settings, plan.sexes)
-    chosen = passes.choose(plan, found, inputs.k, inputs.k_min)
+    if lent is None:
+        chosen = passes.choose(plan, found, inputs.k, inputs.k_min)
+    else:
+        chosen = passes.lend(plan, found, lent, inputs.k, inputs.k_min)
     chromosomes = passes.drop_flat(plan, found, chosen.covariates)
     return _Prepared(plan, found, chosen, chromosomes)
+
+
+def _borrowed(inputs: BuildInputs, plan: passes.Plan) -> borrowed.Borrowed | None:
+    """The main Store's check, judged before the genotypes are read, when the build borrows one."""
+    if inputs.pc_check_from is None:
+        return None
+    assert plan.pcs is not None, "BuildInputs refuses a borrowed check at k = 0"
+    asked = borrowed.Asked(plan.pcs.sha256, inputs.k, inputs.k_min, inputs.ancestry)
+    return borrowed.borrow(inputs.pc_check_from, asked, inputs.panel_id)
 
 
 def build(inputs: BuildInputs, out: str | os.PathLike[str], *, threads: int = 1) -> Provenance:
@@ -264,6 +287,7 @@ def _adjustment(inputs: BuildInputs, plan: passes.Plan, chosen: passes.Choice) -
         inputs.k_min,
         (plan.pcs.sha256, inputs.pc_source),
         chosen.checked.record,
+        chosen.origin,
     )
 
 

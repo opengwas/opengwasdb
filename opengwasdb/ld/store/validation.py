@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
@@ -53,7 +54,7 @@ from ogquery.ld.store.location import frame_source, open_group
 from zarr.core.sync import sync
 from zarr.storage import LocalStore
 
-from opengwasdb.ld.format import Conversion, Ploidy
+from opengwasdb.ld.format import MISSING, Conversion, PcCheckFrom, Ploidy, lookup
 from opengwasdb.ld.format.encoding import FAR_BP, NEAR_BP, T_FAR_Q, REncoding, t_far
 from opengwasdb.ld.format.geometry import near_pair_of
 from opengwasdb.ld.format.provenance import VALIDATION_RULES
@@ -200,25 +201,12 @@ def _finding(rule: str, stopped: _Unchecked) -> Finding:
 #: guarded, so a fault in a rule itself still propagates.
 _READ_ERRORS: Final = (RuntimeError, ValueError, TypeError, IndexError, KeyError, OSError)
 
-_MISSING: Final = object()
-
-
 def _is_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _is_number(value: object) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool)
-
-
-def _lookup(provenance: object, key: str) -> Any:
-    """The value at dotted `key`, or `_MISSING`."""
-    node: Any = provenance
-    for part in key.split("."):
-        if not isinstance(node, dict) or part not in node:
-            return _MISSING
-        node = node[part]
-    return node
 
 
 class _Store:
@@ -236,8 +224,8 @@ class _Store:
         """The provenance value at dotted `key`, or `_Unchecked`."""
         if not isinstance(self.provenance, dict):
             raise _Unchecked("ld_store", "the root group has no ld_store provenance (ld-store §7)")
-        found = _lookup(self.provenance, key)
-        if found is _MISSING:
+        found = lookup(self.provenance, key)
+        if found is MISSING:
             raise _Unchecked(key, f"provenance has no {key} (provenance.complete)")
         return found
 
@@ -437,7 +425,7 @@ def _arrays(store: _Store) -> Iterator[str]:
 
 def _counted(store: _Store, rows: int) -> _Problems:
     """`n_variants` against the variant table, when provenance records it as a number."""
-    recorded = _lookup(store.provenance, "n_variants")
+    recorded = lookup(store.provenance, "n_variants")
     if _is_int(recorded) and recorded != rows:
         yield "n_variants", f"provenance records {recorded:,}, but variants/ holds {rows:,} rows"
 
@@ -583,6 +571,20 @@ _VERSIONED: Final = {
     "software.zstd": "0.2.0",
 }
 
+#: `adjustment.pc_check_from`, which only a build of Y or MT alone that borrowed the main
+#: Store's PC Check records (ld-store §7; ADR 0109, D5): checked whenever it is there. The keys
+#: are `PcCheckFrom`'s, its one definition, and the assert below holds the two together.
+_BORROWED: Final = {
+    "adjustment.pc_check_from.kind": "store_kind",
+    "adjustment.pc_check_from.panel_id": "str",
+    "adjustment.pc_check_from.ancestry": "str",
+    "adjustment.pc_check_from.samples_sha256": "str",
+    "adjustment.pc_check_from.format_version": "str",
+    "adjustment.pc_check_from.provenance_sha256": "sha256",
+}
+if {key.rpartition(".")[2] for key in _BORROWED} != PcCheckFrom.__required_keys__:
+    raise ImportError("provenance.complete checks other pc_check_from keys than PcCheckFrom's")
+
 #: Each entry of the PC Check's `scan`, one per PC of the PC File (ld-store §7).
 _SCAN_ENTRY: Final = {
     "pc": "str",
@@ -608,6 +610,8 @@ _TYPES: Final[dict[str, Callable[[object], bool]]] = {
     "strings": lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v),
     "hashes": lambda v: isinstance(v, dict) and all(isinstance(x, str) for x in v.values()),
     "kind": lambda v: v in ("genotypes", "ld_matrix"),
+    "store_kind": lambda v: v in ("ld_store", "genotype_store"),
+    "sha256": lambda v: isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) is not None,
 }
 
 
@@ -615,7 +619,7 @@ def _within_null(provenance: dict[str, Any], key: str) -> bool:
     """True when an enclosing key of the schema is null or absent: its own row reports it."""
     parts = key.split(".")
     enclosing = (".".join(parts[:i]) for i in range(1, len(parts)))
-    return any(not isinstance(_lookup(provenance, e), dict) for e in enclosing if e in _SCHEMA)
+    return any(not isinstance(lookup(provenance, e), dict) for e in enclosing if e in _SCHEMA)
 
 
 @dataclass(frozen=True)
@@ -638,7 +642,7 @@ def _null_problem(nullable: str, only: str, context: _Context) -> str | None:
 
 def _key_problem(kind: str, value: object, context: _Context) -> str | None:
     base, nullable, only = kind.partition("?")
-    if value is _MISSING:
+    if value is MISSING:
         return "missing (ld-store §7)"
     if value is None:
         return _null_problem(nullable, only, context)
@@ -654,20 +658,42 @@ def _key_problem(kind: str, value: object, context: _Context) -> str | None:
 
 def _scan_problems(provenance: dict[str, Any]) -> _Problems:
     """The fields §7 names in each entry of the PC Check's `scan`."""
-    scan = _lookup(provenance, "adjustment.pc_check.scan")
+    scan = lookup(provenance, "adjustment.pc_check.scan")
     for i, entry in enumerate(scan if isinstance(scan, list) else []):
         fields = entry if isinstance(entry, dict) else {}
         for key, kind in _SCAN_ENTRY.items():
-            problem = _key_problem(kind, fields.get(key, _MISSING), _Context())
+            problem = _key_problem(kind, fields.get(key, MISSING), _Context())
             if problem is not None:
                 yield f"adjustment.pc_check.scan[{i}].{key}", problem
 
 
+def borrowed_problems(provenance: dict[str, Any]) -> _Problems:
+    """A borrowed PC Check's record (ld-store §7; ADR 0109, D5): `pc_check_from` an object of its
+    six keys, and beside it the check it names and the PC File it judged, never null."""
+    origin = lookup(provenance, "adjustment.pc_check_from")
+    if origin is MISSING:
+        return
+    if not isinstance(origin, dict):
+        yield "adjustment.pc_check_from", f"{origin!r:.80} is not an object (ld-store §7)"
+        return
+    for key, kind in _BORROWED.items():
+        problem = _key_problem(kind, lookup(provenance, key), _Context())
+        if problem is not None:
+            yield key, problem
+    for key in ("adjustment.pc_check", "adjustment.pc_file"):
+        if not isinstance(lookup(provenance, key), dict):
+            yield (
+                key,
+                "not an object, but adjustment.pc_check_from says the check was borrowed: it is "
+                "recorded with the check and the PC File it judged (ld-store §7)",
+            )
+
+
 def _quantile_problems(provenance: dict[str, Any]) -> _Problems:
     """The five quantiles §7 names in `pc_diagnostic.near_100kb_change`."""
-    change = _lookup(provenance, "pc_diagnostic.near_100kb_change")
+    change = lookup(provenance, "pc_diagnostic.near_100kb_change")
     for q in _QUANTILES if isinstance(change, dict) else ():
-        problem = _key_problem("number", change.get(q, _MISSING), _Context())
+        problem = _key_problem("number", change.get(q, MISSING), _Context())
         if problem is not None:
             yield f"pc_diagnostic.near_100kb_change[{q}]", problem
 
@@ -694,18 +720,19 @@ def _provenance_complete(store: _Store) -> _Problems:
         yield "ld_store", "the root group has no ld_store provenance object (ld-store §7)"
         return
     context = _Context(
-        _lookup(provenance, "source.kind"), _lookup(provenance, "pc_diagnostic.pairs.n_pairs")
+        lookup(provenance, "source.kind"), lookup(provenance, "pc_diagnostic.pairs.n_pairs")
     )
-    version = _lookup(provenance, "format_version")
+    version = lookup(provenance, "format_version")
     for key, kind in _SCHEMA.items():
-        if _lookup(provenance, key) is _MISSING and _added_later(key, version):
+        if lookup(provenance, key) is MISSING and _added_later(key, version):
             continue
         if not _within_null(provenance, key):
-            problem = _key_problem(kind, _lookup(provenance, key), context)
+            problem = _key_problem(kind, lookup(provenance, key), context)
             if problem is not None:
                 yield key, problem
     yield from _scan_problems(provenance)
     yield from _quantile_problems(provenance)
+    yield from borrowed_problems(provenance)
 
 
 @_rule("provenance.encoding")
@@ -848,7 +875,7 @@ def _provenance_ploidy(store: _Store) -> _Problems:
     if not isinstance(filters, dict):
         raise _Unchecked("variant_filters", "provenance variant_filters is not an object")
     held = [name for name, _, _ in store.chromosomes() if name in NON_AUTOSOMES]
-    ploidy = filters.get("ploidy", _MISSING)
+    ploidy = filters.get("ploidy", MISSING)
     if not held:
         yield from _autosome_problems(filters.get("autosomes_only"), ploidy)
         return
@@ -866,7 +893,7 @@ def _provenance_ploidy(store: _Store) -> _Problems:
             ),
         )
         return
-    yield from _ploidy_types(ploidy, _lookup(store.provenance, "source.kind"), held)
+    yield from _ploidy_types(ploidy, lookup(store.provenance, "source.kind"), held)
     yield from _ploidy_values(ploidy, held)
 
 
@@ -876,7 +903,7 @@ def _autosome_problems(autosomes_only: object, ploidy: object) -> _Problems:
             "variant_filters.autosomes_only",
             ("the store holds the autosomes only, so autosomes_only is true (ld-store §7)"),
         )
-    if ploidy is not _MISSING:
+    if ploidy is not MISSING:
         yield (
             "variant_filters.ploidy",
             ("the store holds the autosomes only, so it records no ploidy (ld-store §7)"),

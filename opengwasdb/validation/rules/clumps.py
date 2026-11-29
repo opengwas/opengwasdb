@@ -27,6 +27,10 @@ from opengwasdb.clumps import (
     AMBIGUOUS,
     CLUMPS_FORMAT_VERSIONS,
     CONFIGURATION_ATTRIBUTE,
+    HAPLOID,
+    HAPLOID_BY_NAME,
+    HAPLOID_MT,
+    HAPLOID_Y,
     IMPUTED,
     MANIFEST_ENTRY,
     MANIFEST_KEY,
@@ -38,13 +42,15 @@ from opengwasdb.clumps import (
     WINDOW_BP,
     ClumpRefusal,
     ClumpResult,
+    HaploidChromosome,
     MappedLDStore,
     Tiers,
     ancestries,
+    close_haploid_ld_stores,
     close_ld_stores,
     compute_clumps,
+    open_all_haploid_ld_stores,
     open_ld_stores,
-    open_y_ld_stores,
     read_clumps,
 )
 from opengwasdb.model.analyses import CLUMP_COUNT_COLUMNS, N_LOCI_5E8, N_UNCLUMPED_5E8
@@ -76,10 +82,13 @@ RECLUMP_ANALYSES = 25
 
 #: The attribute's Y Stores, by ancestry (§18.1, ADR 0109). This and `Y_ENTRY_KEYS` are copies
 #: of what ogquery v0.7.0 defines; import its names instead when the engine's pin moves to
-#: >= 0.7 with epic #508's run (0.6.0 is #508's breaking index-space release).
-Y_STORES = "ld_stores_y"
-#: An `ld_stores_y` entry's keys: an `ld_stores` entry's, without the row counts, which the
-#: ancestry's `ld_stores` entry holds for all its Analyses' rows, Y's among them (§18.1).
+#: >= 0.7 with epic #508's run (0.6.0 is #508's breaking index-space release). ogquery knows no
+#: `ld_stores_mt` yet (`HAPLOID_MT.key`).
+# Kept for compatibility: released in v0.29.0, no reader left; `HAPLOID_Y.key` is the owner.
+Y_STORES = HAPLOID_Y.key
+#: An `ld_stores_y` or `ld_stores_mt` entry's keys: an `ld_stores` entry's, without the row
+#: counts, which the ancestry's `ld_stores` entry holds for all its Analyses' rows, Y's and
+#: MT's among them (§18.1).
 Y_ENTRY_KEYS = CLUMPS_ENTRY_KEYS - {
     "analyses", "rows_clumped", "rows_absent", "rows_ambiguous", "indel_rows_by_sorted_spelling",
 }
@@ -123,8 +132,13 @@ class _View:
     clumps: list[TierClumps]
     ancestry: list[str]
     entries: dict[str, Any]
-    #: The `ld_stores_y` entries: each ancestry's Y Store, if it has one.
-    y_entries: dict[str, Any]
+    #: The `ld_stores_y` and `ld_stores_mt` entries, by chromosome: each ancestry's Y and MT
+    #: Store, if it has one. An absent key reads as no store of that chromosome.
+    haploid_entries: dict[str, dict[str, Any]]
+
+    def own_entries(self, ancestry: str) -> dict[str, dict[str, Any] | None]:
+        """The ancestry's entry for each haploid chromosome's store, None where it has none."""
+        return {name: entries.get(ancestry) for name, entries in self.haploid_entries.items()}
 
     def component(self, label: str) -> int:
         return [component.label for component in self.tiers.components].index(label)
@@ -179,7 +193,8 @@ def _read_view(root: Target) -> _View | None:
         clumps=clumps,
         ancestry=ancestries(root.store),
         entries=dict(clumps[0].attribute.get("ld_stores", {})),
-        y_entries=dict(clumps[0].attribute.get(Y_STORES, {})),
+        haploid_entries={h.chromosome: dict(clumps[0].attribute.get(h.key, {}))
+                         for h in HAPLOID},
     )
 
 
@@ -295,7 +310,8 @@ def structure(target: Target) -> Iterator[str]:
     assembly = target.store.manifest.reference_assembly
     for ancestry, entry in sorted(dict(attribute.get("ld_stores", {})).items()):
         yield from _entry_problems(f"ld_stores[{ancestry!r}]", entry, assembly, CLUMPS_ENTRY_KEYS)
-    yield from _y_entry_problems(attribute, assembly)
+    for haploid in HAPLOID:
+        yield from _haploid_entry_problems(haploid, attribute, assembly)
 
 
 def _attribute_problems(attribute: dict[str, Any], n_rows: int) -> Iterator[str]:
@@ -320,24 +336,29 @@ def _entry_problems(
                f"{assembly}")
 
 
-def _y_entry_problems(attribute: dict[str, Any], assembly: str) -> Iterator[str]:
-    """Each Y Store is recorded as an LD Store is, for an ancestry that has an LD Store, and
-    codes r at that store's `r_scale`, so an Analysis's codes share one scale (ADR 0109).
+def _haploid_entry_problems(
+    haploid: HaploidChromosome, attribute: dict[str, Any], assembly: str
+) -> Iterator[str]:
+    """Each Y or MT Store is recorded as an LD Store is, for an ancestry that has an LD Store,
+    and codes r at that store's `r_scale`, so an Analysis's codes share one scale (ADR 0109).
 
-    An absent `ld_stores_y` is valid: the group was clumped with no Y Store, as every Store
-    clumped before #519 was, so its Y rows are absent, which `clumps.greedy` holds (§18.1)."""
-    if Y_STORES not in attribute:
+    An absent `ld_stores_y` or `ld_stores_mt` is valid: the group was clumped with no store of
+    that chromosome, as every Store clumped before #519 was, so its rows on it are absent,
+    which `clumps.greedy` holds (§18.1)."""
+    key = haploid.key
+    if key not in attribute:
         return
-    if not isinstance(attribute[Y_STORES], dict):
-        yield (f"the {CLUMPS_ATTRIBUTE} attribute's {Y_STORES} is {attribute[Y_STORES]!r}, "
-               "not an object ({} where no ancestry has a Y Store)")
+    if not isinstance(attribute[key], dict):
+        yield (f"the {CLUMPS_ATTRIBUTE} attribute's {key} is {attribute[key]!r}, not an object "
+               f"({{}} where no ancestry has {haploid.named})")
         return
     entries = dict(attribute.get("ld_stores", {}))
-    for ancestry, entry in sorted(attribute[Y_STORES].items()):
-        where = f"{Y_STORES}[{ancestry!r}]"
+    for ancestry, entry in sorted(attribute[key].items()):
+        where = f"{key}[{ancestry!r}]"
         yield from _entry_problems(where, entry, assembly, Y_ENTRY_KEYS)
         if ancestry not in entries:
-            yield f"{where} is a Y Store for an ancestry with no ld_stores entry"
+            yield (f"{where} is {haploid.named} for an ancestry with no "
+                   "ld_stores entry")
         elif entry.get("r_scale") != entries[ancestry].get("r_scale"):
             yield (f"{where}'s r_scale {entry.get('r_scale')} is not its ancestry's LD Store's "
                    f"{entries[ancestry].get('r_scale')}")
@@ -390,7 +411,7 @@ def greedy(target: Target) -> Iterator[str]:
             continue
         problem = _lead_problem(view, index, lead, rows) or \
             _reach_problem(view, index, lead, rows, view.entries[assigned],
-                           view.y_entries.get(assigned))
+                           view.own_entries(assigned))
         if problem:
             yield f"{ids[index]}: {problem}"
 
@@ -414,10 +435,10 @@ def _lead_problem(view: _View, index: int, lead: np.ndarray, rows: np.ndarray) -
 
 def _reach_problem(
     view: _View, index: int, lead: np.ndarray, rows: np.ndarray, entry: dict[str, Any],
-    y_entry: dict[str, Any] | None = None,
+    own_stores: Mapping[str, dict[str, Any] | None],
 ) -> str | None:
-    """A member out of its lead's reach, or an r a lead or member cannot have; a Y row's r2
-    is its ancestry's Y Store's, where it has one."""
+    """A member out of its lead's reach, or an r a lead or member cannot have; a Y or MT
+    row's r2 is its ancestry's store of that chromosome's, where it has one (`own_stores`)."""
     leads = lead[rows]
     ident = view.tiers.slice(index).identity
     chrom = view.tiers.identity.chromosome[ident]
@@ -430,32 +451,54 @@ def _reach_problem(
     own = leads == rows
     if (r[rows[own]] != scale).any():
         return f"a lead's r is not +{scale}"
-    unstored = unstored_y(chrom[rows], y_entry)
-    if unstored:
-        return unstored
-    r2 = member_r2(chrom[rows], entry, y_entry)
+    problem = unstored(chrom[rows], own_stores)
+    if problem:
+        return problem
+    r2 = haploid_r2(chrom[rows], entry, own_stores)
     if ((r[rows[~own]] / scale) ** 2 <= r2[~own]).any():
-        return f"a member's r² is not above its entry's r2 {entry['r2']} (its Y Store's on Y)"
+        return (f"a member's r² is not above its entry's r2 {entry['r2']} (its Y or MT Store's "
+                "on Y or MT)")
     return None
 
 
+def unstored(
+    chromosome: np.ndarray, own: Mapping[str, dict[str, Any] | None]
+) -> str | None:
+    """A clumped row on a haploid chromosome of `own` where its ancestry records no store of
+    it: the step gives such a row to that store alone, so it is absent (an `ld_stores_y` or
+    `ld_stores_mt` absent or without the ancestry; §18.1)."""
+    for name, entry in own.items():
+        if entry is None and (chromosome == name).any():
+            haploid = HAPLOID_BY_NAME[name]
+            return (f"{haploid.article} {name} row clumped where its ancestry records no "
+                    f"{haploid.noun}; its {name} rows are absent")
+    return None
+
+
+# Kept for compatibility: released in v0.29.0; the rule calls `unstored`.
 def unstored_y(chromosome: np.ndarray, y_entry: dict[str, Any] | None) -> str | None:
-    """A clumped Y row where its ancestry records no Y Store: the LD Store holds no Y, so its
-    Y rows are absent (an `ld_stores_y` absent or without the ancestry; §18.1)."""
-    if y_entry is None and (chromosome == "Y").any():
-        return "a Y row clumped where its ancestry records no Y Store; its Y rows are absent"
-    return None
+    """`unstored` for Y alone."""
+    return unstored(chromosome, {HAPLOID_Y.chromosome: y_entry})
 
 
+def haploid_r2(
+    chromosome: np.ndarray, entry: dict[str, Any], own: Mapping[str, dict[str, Any] | None]
+) -> np.ndarray:
+    """The r2 each clumped row's member must be above: its ancestry's LD Store's, and on a
+    haploid chromosome of `own` that chromosome's store's, where it has one (§18.1, ADR 0109)."""
+    r2 = np.full(len(chromosome), float(entry["r2"]))
+    for name, own_entry in own.items():
+        if own_entry is not None:
+            r2[chromosome == name] = float(own_entry["r2"])
+    return r2
+
+
+# Kept for compatibility: v0.29.0's form, Y alone; the rule calls `haploid_r2`.
 def member_r2(
     chromosome: np.ndarray, entry: dict[str, Any], y_entry: dict[str, Any] | None
 ) -> np.ndarray:
-    """The r2 each clumped row's member must be above: its ancestry's LD Store's, and on Y its
-    Y Store's, where it has one (§18.1, ADR 0109)."""
-    r2 = np.full(len(chromosome), float(entry["r2"]))
-    if y_entry is not None:
-        r2[chromosome == "Y"] = float(y_entry["r2"])
-    return r2
+    """`haploid_r2` given the Y Store's entry."""
+    return haploid_r2(chromosome, entry, {HAPLOID_Y.chromosome: y_entry})
 
 
 # ── clumps.ancestry ──────────────────────────────────────────────────────────
@@ -610,61 +653,72 @@ def _reclumped(target: Target, view: _View) -> _Reclump:
 def _reclump_opened(
     target: Target, view: _View, opened: dict[str, MappedLDStore], problems: list[str]
 ) -> _Reclump:
-    """The re-clump against the given LD Stores, opened, and their ancestries' Y Stores."""
+    """The re-clump against the given LD Stores, opened, and their ancestries' Y and MT
+    Stores."""
     root = target.outer_release()
     seed = target.options.fidelity_seed
-    y_opened = _open_given_y(target, view, opened, root.store.manifest.reference_assembly,
-                             problems)
-    if y_opened is None:
+    haploid = _open_given_haploid(target, view, opened, root.store.manifest.reference_assembly,
+                                  problems)
+    if haploid is None:
         return _Reclump(problems, None, [], seed)
     try:
         problems += _provenance_problems(opened, view.entries)
-        problems += _provenance_problems(y_opened, view.y_entries, "--ld-store-y")
-        sample = _sample(_reclumpable(view, opened, y_opened), seed)
-        result = compute_clumps(root.store, opened, y_stores=y_opened, tiers=view.tiers,
+        for h in HAPLOID:
+            problems += _provenance_problems(haploid[h.chromosome],
+                                             view.haploid_entries[h.chromosome], h.option)
+        sample = _sample(_reclumpable(view, opened, haploid), seed)
+        result = compute_clumps(root.store, opened, y_stores=haploid[HAPLOID_Y.chromosome],
+                                mt_stores=haploid[HAPLOID_MT.chromosome], tiers=view.tiers,
                                 analyses=sample)
     finally:
-        close_ld_stores(y_opened)
+        close_haploid_ld_stores(haploid)
     return _Reclump(problems, result, sample, seed)
 
 
 def _reclumpable(
-    view: _View, opened: Mapping[str, MappedLDStore], y_opened: Mapping[str, MappedLDStore]
+    view: _View, opened: Mapping[str, MappedLDStore],
+    haploid: Mapping[str, Mapping[str, MappedLDStore]],
 ) -> list[int]:
-    """The Analyses whose ancestry was given its LD Store, and its Y Store where one is
-    recorded."""
-    ready = {a for a in opened if a not in view.y_entries or a in y_opened}
+    """The Analyses whose ancestry was given its LD Store, and its Y and MT Stores where one
+    is recorded."""
+    ready = {a for a in opened
+             if all(a not in view.haploid_entries[name] or a in stores
+                    for name, stores in haploid.items())}
     return [k for k, a in enumerate(view.ancestry) if a in ready]
 
 
-def _open_given_y(
+def _open_given_haploid(
     target: Target, view: _View, opened: Mapping[str, MappedLDStore], assembly: str,
     problems: list[str],
-) -> dict[str, MappedLDStore] | None:
-    """The given Y Stores of ancestries given an LD Store, opened. None, with the refusal added
-    to `problems`, when one is refused."""
-    given = dict(target.options.ld_stores_y or {})
-    problems += _y_given_problems(given, view, opened)
+) -> dict[str, dict[str, MappedLDStore]] | None:
+    """The given Y and MT Stores of ancestries given an LD Store, opened, by chromosome.
+    None, with the refusal added to `problems`, when one is refused."""
+    locations = {}
+    for h in HAPLOID:
+        # `ValidationOptions` names each chromosome's mapping by its attribute key.
+        given = dict(getattr(target.options, h.key) or {})
+        recorded = view.haploid_entries[h.chromosome]
+        problems += _haploid_given_problems(h, given, recorded, opened)
+        locations[h.chromosome] = {a: p for a, p in given.items()
+                                   if a in recorded and a in opened}
     try:
-        return open_y_ld_stores(
-            {a: p for a, p in given.items() if a in view.y_entries and a in opened}, opened,
-            reference_assembly=assembly,
-        )
+        return open_all_haploid_ld_stores(locations, opened, reference_assembly=assembly)
     except ClumpRefusal as exc:
         problems.append(str(exc))
         return None
 
 
-def _y_given_problems(
-    given: Mapping[str, str | Path], view: _View, opened: Mapping[str, MappedLDStore]
+def _haploid_given_problems(
+    haploid: HaploidChromosome, given: Mapping[str, str | Path], recorded: Mapping[str, Any],
+    opened: Mapping[str, MappedLDStore],
 ) -> list[str]:
-    """A Y Store given with no entry; and an ancestry whose recorded Y Store is not given,
-    which is not re-clumped (its Y rows would come back absent)."""
-    unrecorded = [f"--ld-store-y {a} has no {Y_STORES} entry to check"
-                  for a in given if a not in view.y_entries]
-    ungiven = [f"{Y_STORES} records a Y Store for {a}, and no --ld-store-y {a} was given, so "
-               "its Analyses are not re-clumped" for a in opened
-               if a in view.y_entries and a not in given]
+    """A Y or MT Store given with no entry; and an ancestry whose recorded store of that
+    chromosome is not given, which is not re-clumped (its rows on it would come back
+    absent)."""
+    option, key, noun = haploid.option, haploid.key, haploid.named
+    unrecorded = [f"{option} {a} has no {key} entry to check" for a in given if a not in recorded]
+    ungiven = [f"{key} records {noun} for {a}, and no {option} {a} was given, so its Analyses "
+               "are not re-clumped" for a in opened if a in recorded and a not in given]
     return unrecorded + ungiven
 
 

@@ -17,7 +17,10 @@ a lower layer) reads them too.
 
 # No `from __future__ import annotations`: `Ploidy`'s NotRequired keys must be seen at runtime,
 # where `provenance.ploidy` reads `Ploidy.__required_keys__`.
-from typing import Final, NotRequired, TypedDict
+import hashlib
+import json
+from collections.abc import Mapping
+from typing import Any, Final, NotRequired, TypedDict
 
 from ogquery.ld.format.provenance import (
     FORMAT_VERSION as FORMAT_VERSION,
@@ -139,6 +142,22 @@ class Ploidy(TypedDict):
     conversions: NotRequired[dict[str, Conversion]]
 
 
+class PcCheckFrom(TypedDict):
+    """`adjustment.pc_check_from`: the Store whose passed PC Check a build of Y or MT alone
+    records in place of running one (ADR 0109, D5; owner ruling of 29 November 2026). Written only
+    by such a build: absent, the Store ran its own check or none. The Store is named by its
+    `kind` (`ld_store` or `genotype_store`), `panel_id`, `ancestry`, `samples_sha256` and
+    `format_version`, and identified by `provenance_sha256`, its record's canonical SHA-256
+    (`provenance_sha256`)."""
+
+    kind: str
+    panel_id: str
+    ancestry: str
+    samples_sha256: str
+    format_version: str
+    provenance_sha256: str
+
+
 class Sourced(TypedDict):
     """The provenance only a store's producer knows (ld-store §7; owner, 10 November 2026): what r
     was computed from and how, by what software, and at what cost.
@@ -242,3 +261,35 @@ VALIDATION_RULES: Final = (
     "partners.far",
     "provenance.partner_threshold",
 )
+
+
+def provenance_sha256(record: Mapping[str, Any]) -> str:
+    """The SHA-256 of a Store's root provenance record as canonical JSON (ADR 0106 §4): how a
+    Store that names another, a clumping's `ld_stores` entry or a borrowed PC Check's
+    `adjustment.pc_check_from` (ADR 0109, D5), says which one it names."""
+    text = json.dumps(
+        record, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class _Missing:
+    """The one value `lookup` gives for a key a record does not hold: never None, which a record
+    may hold, and shown as "missing" in a refusal."""
+
+    def __repr__(self) -> str:
+        return "missing"
+
+
+MISSING: Final = _Missing()
+
+
+def lookup(record: object, key: str) -> Any:
+    """The value at dotted `key` of a provenance record (`"adjustment.pc_file.sha256"`), or
+    `MISSING`: the one walker validation, the borrowed PC Check and the join read records by."""
+    node: Any = record
+    for part in key.split("."):
+        if not isinstance(node, Mapping) or part not in node:
+            return MISSING
+        node = node[part]
+    return node
