@@ -101,17 +101,15 @@ def load_lifted(path: Path) -> Lifted:
         )
 
 
-def _identity(inputs: ImportInputs, out: Path) -> dict[str, Any]:
+def _identity(inputs: ImportInputs, out: Path, genome: ByteGenome) -> dict[str, Any]:
     pins = {name: sha256(getattr(inputs, name)) for name in ("metadata", "variants", "chain")}
     # The Byte Genome is pinned by its sidecar, which records the data file's SHA-256, checked
     # against the bytes when it is opened (`open_genome`), and by its sequence digest, which the
     # store records in `cpra_normal_form` (ld-store §7).
     pins["byte_genome"] = sha256(sidecar_path(inputs.byte_genome))
-    with open_genome(inputs.byte_genome) as genome:
-        digest = genome.digest()
     return {
         "inputs": pins,
-        "byte_genome_digest": digest,
+        "byte_genome_digest": genome.digest(),
         "ledger_sha256": sha256(inputs.ledger) if inputs.ledger else None,
         "out": str(out.resolve()),
         "far_target_bp": inputs.far_target_bp,
@@ -144,12 +142,15 @@ def _parts_of(source: MatrixSource, indices: IntArray) -> list[str]:
 
 
 def _plan_chromosome(
-    inputs: ImportInputs, source: MatrixSource, name: str, rows: list[SourceVariant]
+    inputs: ImportInputs,
+    source: MatrixSource,
+    name: str,
+    rows: list[SourceVariant],
+    genome: ByteGenome,
 ) -> dict[str, Any]:
     if any(row.index >= source.rows for row in rows):
         raise ValueError(f"chromosome {name}: TSV index exceeds BlockMatrix")
-    with ByteGenome.open(inputs.byte_genome) as genome:
-        table, losses = lift_variants(rows, inputs.chain, genome)
+    table, losses = lift_variants(rows, inputs.chain, genome)
     table, losses["liftover_displaced"] = drop_displaced(
         name, table, target=inputs.far_target_bp, cap=inputs.displaced_cap
     )
@@ -169,12 +170,12 @@ def _plan_path(inputs: ImportInputs) -> Path:
 
 
 def _new_plan(
-    inputs: ImportInputs, metadata: dict[str, Any], identity: dict[str, Any]
+    inputs: ImportInputs, metadata: dict[str, Any], identity: dict[str, Any], genome: ByteGenome
 ) -> dict[str, Any]:
     source = MatrixSource(inputs.work, metadata)
     chromosomes: dict[str, Any] = {}
     for name, rows in variant_chromosomes(inputs.variants):
-        chromosomes[name] = _plan_chromosome(inputs, source, name, rows)
+        chromosomes[name] = _plan_chromosome(inputs, source, name, rows, genome)
     if not chromosomes:
         raise ValueError("variant TSV is empty")
     plan = {
@@ -187,11 +188,14 @@ def _new_plan(
 
 
 def _plan(inputs: ImportInputs, out: Path, metadata: dict[str, Any]) -> dict[str, Any]:
-    identity = _identity(inputs, out)
-    saved = _saved_plan(_plan_path(inputs), identity)
-    if saved is not None:
-        return saved
-    return _new_plan(inputs, metadata, identity)
+    # The Byte Genome is opened and verified once (`open_genome`), and that one mapping gives the
+    # plan's digest and lifts every chromosome: never reopened per chromosome.
+    with open_genome(inputs.byte_genome) as genome:
+        identity = _identity(inputs, out, genome)
+        saved = _saved_plan(_plan_path(inputs), identity)
+        if saved is not None:
+            return saved
+        return _new_plan(inputs, metadata, identity, genome)
 
 
 #: Why Pan-UKB's chrX LD is the 0/2 coding (ADR 0109): what its code does, not what its page says.

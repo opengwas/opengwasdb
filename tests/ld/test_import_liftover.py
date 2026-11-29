@@ -276,3 +276,20 @@ def test_an_import_holding_x_records_its_ploidy_and_the_producer_s_coding() -> N
     assert ploidy["male_x_coding"] == "0/2"
     assert ploidy["males"] is None and ploidy["females"] is None, "Pan-UKB publishes no split"
     assert "compute_ld_matrix.py" in ploidy["male_x_coding_evidence"]
+
+
+def test_a_position_two_chains_place_is_an_ambiguous_named_loss(tmp_path: Path) -> None:
+    # ADR 0101: an ambiguous mapping is a named loss, never the highest-scoring chain's. Two
+    # chains place GRCh37 chr22:1-50, one onto 1-50 and one onto 101-150 of a contig of A's.
+    chain = tmp_path / "two.chain"
+    chain.write_text(
+        "chain 100 chr22 200 + 0 50 chr22 200 + 0 50 1\n50\n\n"
+        "chain 90 chr22 200 + 0 50 chr22 200 + 100 150 2\n50\n\n"
+    )
+    rows = [
+        SourceVariant(0, "22", 10, "A", "C", 0.2),
+        SourceVariant(1, "22", 20, "AA", "A", 0.3),
+    ]
+    table, losses = lift_variants(rows, chain, tiny())
+    assert len(table) == 0
+    assert losses["liftover_ambiguous"] == 2

@@ -152,3 +152,29 @@ def test_plan_only_refuses_an_output_that_exists(tmp_path, capsys, no_network) -
     assert "exists" in capsys.readouterr().err
     assert not (work / "plan.json").exists()
     assert no_network == []
+
+
+def test_a_plan_opens_and_verifies_the_byte_genome_once(tmp_path, monkeypatch, no_network) -> None:
+    # The fixture holds two chromosomes: the plan lifts both through the one mapping it verified,
+    # never reopening the genome per chromosome (#462's review).
+    from ogquery.genome import ByteGenome
+
+    opened: list[object] = []
+    verified: list[object] = []
+    real_open, real_verify = ByteGenome.open, ByteGenome.verify
+
+    def counting_open(path):  # type: ignore[no-untyped-def]
+        opened.append(path)
+        return real_open(path)
+
+    def counting_verify(self):  # type: ignore[no-untyped-def]
+        verified.append(self)
+        return real_verify(self)
+
+    monkeypatch.setattr(ByteGenome, "open", staticmethod(counting_open))
+    monkeypatch.setattr(ByteGenome, "verify", counting_verify)
+    args = [*required_import_args(tmp_path / "out.store", tmp_path / "work"), "--plan-only"]
+    assert main(args) == 0
+    plan = json.loads((tmp_path / "work" / "plan.json").read_text())
+    assert len(plan["chromosomes"]) == 2, "the fixture lifts two chromosomes"
+    assert (len(opened), len(verified)) == (1, 1)

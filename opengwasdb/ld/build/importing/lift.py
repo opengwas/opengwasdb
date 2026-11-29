@@ -14,11 +14,11 @@ import csv
 import gzip
 import json
 from collections import Counter, deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
-from typing import Final, TextIO
+from typing import Any, Final, TextIO
 
 import numpy as np
 import numpy.typing as npt
@@ -132,6 +132,9 @@ class Lifted:
 #: another chromosome, inside X's PARs, or has a frequency the store cannot hold; or its CPRA is
 #: shared with another lifted row (every member is dropped, as opengwas/ogld#89 measured).
 INTO_OTHER_CHROMOSOME: Final = "liftover_other_chromosome"
+#: A base of the row's REF span that several chains place: ambiguous, a named loss (ADR 0101),
+#: never settled by the highest-scoring chain.
+AMBIGUOUS: Final = "liftover_ambiguous"
 INTO_PAR: Final = "liftover_into_par"
 INVALID_FREQUENCY: Final = "invalid_frequency"
 COLLISION: Final = "liftover_identity_collision"
@@ -193,10 +196,34 @@ def _formed(result: CpraResult, strand: str) -> ProjectedIndel | str:
     return ProjectedIndel(result.chrom, result.pos, result.ref, result.alt, strand)
 
 
-def _project(
-    blocks: BlockLookup, genome: ReferenceSequence, row: SourceVariant
-) -> ProjectedIndel | str:
+@dataclass(frozen=True)
+class _Lift:
+    """A chain as the import asks it: the block holding a position (`span_lift`'s lookup), and
+    how many chains place a position, which a span lift alone would not see."""
+
+    blocks: BlockLookup
+    placings: Callable[[str, int], int]
+
+    @classmethod
+    def of(cls, engine: Any) -> _Lift:
+        def placings(chrom: str, position0: int) -> int:
+            return len(engine.convert_coordinate(chrom, position0) or [])
+
+        return cls(pyliftover_blocks(engine), placings)
+
+    def ambiguous(self, row: SourceVariant) -> bool:
+        """Whether a base of `row`'s REF span is placed by more than one chain."""
+        start = row.position - 1
+        return any(
+            self.placings("chr" + row.chrom, p) > 1 for p in range(start, start + len(row.ref))
+        )
+
+
+def _project(lift: _Lift, genome: ReferenceSequence, row: SourceVariant) -> ProjectedIndel | str:
     """Where `row` lands on GRCh38 as a CPRA, or the reason it does not."""
+    if lift.ambiguous(row):
+        return AMBIGUOUS
+    blocks = lift.blocks
     if len(row.ref) != len(row.alt):
         projected = project_indel_span(
             blocks, genome, "chr" + row.chrom, row.position, row.ref, row.alt
@@ -205,10 +232,8 @@ def _project(
     return _project_substitution(blocks, genome, row)
 
 
-def _target(
-    row: SourceVariant, blocks: BlockLookup, genome: ReferenceSequence
-) -> LiftedVariant | str:
-    projected = _project(blocks, genome, row)
+def _target(row: SourceVariant, lift: _Lift, genome: ReferenceSequence) -> LiftedVariant | str:
+    projected = _project(lift, genome, row)
     if isinstance(projected, str):
         return projected
     if projected.chromosome != row.chrom:
@@ -234,12 +259,12 @@ def _target(
 
 
 def _targets(
-    rows: list[SourceVariant], blocks: BlockLookup, genome: ReferenceSequence
+    rows: list[SourceVariant], lift: _Lift, genome: ReferenceSequence
 ) -> tuple[list[LiftedVariant], Counter[str]]:
     kept: list[LiftedVariant] = []
     losses: Counter[str] = Counter()
     for row in rows:
-        got = _target(row, blocks, genome)
+        got = _target(row, lift, genome)
         if isinstance(got, str):
             losses[got] += 1
         else:
@@ -260,8 +285,8 @@ def lift_variants(
     Every member of a CPRA collision is dropped, as in opengwas/ogld#89's measured prototype."""
     if not rows or len({row.chrom for row in rows}) != 1:
         raise ValueError("liftover needs one nonempty chromosome")
-    blocks = pyliftover_blocks(optional_module("pyliftover").LiftOver(str(chain)))
-    kept, losses = _targets(rows, blocks, genome)
+    lift = _Lift.of(optional_module("pyliftover").LiftOver(str(chain)))
+    kept, losses = _targets(rows, lift, genome)
     unique, collisions = _without_collisions(kept)
     losses[COLLISION] = collisions
     unique.sort(key=lambda row: alid_sort_key(row.cpra))
