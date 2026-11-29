@@ -290,6 +290,14 @@ _Avoid_: male LD Store, chrY panel.
 An **LD Store** or a **Genotype Store** of chromosome MT alone, built from MT's own keep (one ancestry's unrelated keep less the samples with no chrM call), of either sex, since a store has one sample axis (ADR 0109, decision 5). Clumping gives an Analysis's MT rows to its ancestry's MT Store as it gives Y rows to a **Y Store** (`opengwasdb clump --ld-store-mt`; store-format §18.1); without one they are absent.
 _Avoid_: chrM panel, mitochondrial LD Store.
 
+**borrowed PC Check**:
+The ancestry's main Store's passed PC Check, recorded by a build of Y alone or MT alone in place of a check of its own, since neither has an autosomal window to scan; the build regresses out the same autosomal PCs and names the Store it borrowed from in `adjustment.pc_check_from` (`opengwasdb ld build --pc-check-from`; ADR 0109, D5; ld-store §7). The PC File, k and k_min must be the main Store's.
+_Avoid_: shared PCs, inherited check.
+
+**joined Store**:
+An **LD Store** made by joining a new import's chromosomes onto a published or joined LD Store's closed chromosomes, read-only and by hard links, into a new Store at a new path; its provenance names the Store it joined onto (`joined_onto`). Pan-UKB EUR's X joins its published autosomes this way (`opengwasdb ld import --join-onto`; ADR 0109, decision 11; build-inputs §12).
+_Avoid_: appended store, merged store.
+
 **Ploidy Zone**:
 How many copies of a position each sample carries, from the position alone: diploid (the autosomes and X's PARs, two in everyone), X-hemizygous (X outside its PARs: two in a female, one in a male), Y (Y outside its PARs: one, in males only) and MT (one in everyone). `opengwasdb.variants.ploidy` is the one owner of the zones and their GRCh38 bounds; the builder counts alleles over each zone's copies, so a male's X ALT counts once, and a completion block that crosses a zone boundary is refused (ADR 0109, decision 2).
 _Avoid_: ploidy region, sex chromosome mode.

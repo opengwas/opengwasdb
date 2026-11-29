@@ -88,7 +88,8 @@ class BuildInputs:
     - `pc_check_from`: the ancestry's main Store, whose passed PC Check a build of Y or MT alone
       records in place of running one, regressing out the covariates it chose (ADR 0109, D5;
       owner, 29 November 2026). Its PC File SHA-256, k, k_min and ancestry must be this
-      build's; a build holding an autosome, or at k = 0, is refused it.
+      build's. Only a build of exactly Y or exactly MT may borrow: any other, X alone included,
+      is refused it, as is a build at k = 0.
     """
 
     pgen: tuple[Path, ...]

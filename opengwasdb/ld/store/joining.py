@@ -16,7 +16,7 @@ import numpy as np
 import zarr
 from ogquery.ld.store.reader import StoreReader
 
-from opengwasdb.ld.format import REncoding, Sourced
+from opengwasdb.ld.format import REncoding, Sourced, lookup
 from opengwasdb.ld.format.geometry import chromosome_ranges, chromosome_ranges_from_counts
 from opengwasdb.ld.store import layout
 from opengwasdb.ld.store.assembly import Cutter, Tally
@@ -38,14 +38,6 @@ _SHARED: Final = (
 )
 
 
-def recorded(record: Mapping[str, Any], key: str) -> Any:
-    """The value at dotted `key` of a provenance record, or None."""
-    node: Any = record
-    for part in key.split("."):
-        node = node.get(part) if isinstance(node, Mapping) else None
-    return node
-
-
 #: Which side of a comparison holds which value, as a refusal names them: `record`'s, then
 #: `reference`'s (or `sourced`'s, or the joined filters').
 Sides = tuple[str, str]
@@ -63,7 +55,7 @@ def shared_problem(
     value: the one rule for whether two stores' chromosomes may be joined. A producer judging a
     store before it writes anything, as `ld import --join-onto` does, asks this too."""
     for key in _SHARED:
-        mine, theirs = recorded(record, key), recorded(reference, key)
+        mine, theirs = lookup(record, key), lookup(reference, key)
         if mine != theirs:
             return _differ(key, mine, theirs, sides)
     return None
@@ -78,19 +70,19 @@ def source_problem(
 ) -> str | None:
     """How a closed store's record disagrees with the joined store's provenance, if it does:
     one Source Panel, one adjustment, one assembly and one source kind, and `variant_filters`
-    reconciled only as ruled (`filters_problem`). Each names its key and both values."""
+    reconciled only as ruled (`_filters_problem`). Each names its key and both values."""
     for key in _SOURCE:
-        mine, theirs = recorded(record, key), recorded(sourced, key)
+        mine, theirs = lookup(record, key), lookup(sourced, key)
         if mine != theirs:
             return _differ(key, mine, theirs, sides)
-    filters = recorded(record, "variant_filters")
-    joined_filters = recorded(sourced, "variant_filters")
+    filters = lookup(record, "variant_filters")
+    joined_filters = lookup(sourced, "variant_filters")
     if not isinstance(filters, Mapping) or not isinstance(joined_filters, Mapping):
         return _differ("variant_filters", filters, joined_filters, sides)
-    return filters_problem(filters, joined_filters, sides)
+    return _filters_problem(filters, joined_filters, sides)
 
 
-def filters_problem(
+def _filters_problem(
     closed: Mapping[str, Any], joined: Mapping[str, Any], sides: Sides = _CLOSED
 ) -> str | None:
     """How a closed store's `variant_filters` differ from the joined store's other than as ruled

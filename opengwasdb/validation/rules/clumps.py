@@ -84,6 +84,7 @@ RECLUMP_ANALYSES = 25
 #: of what ogquery v0.7.0 defines; import its names instead when the engine's pin moves to
 #: >= 0.7 with epic #508's run (0.6.0 is #508's breaking index-space release). ogquery knows no
 #: `ld_stores_mt` yet (`HAPLOID_MT.key`).
+# Kept for compatibility: released in v0.29.0, no reader left; `HAPLOID_Y.key` is the owner.
 Y_STORES = HAPLOID_Y.key
 #: An `ld_stores_y` or `ld_stores_mt` entry's keys: an `ld_stores` entry's, without the row
 #: counts, which the ancestry's `ld_stores` entry holds for all its Analyses' rows, Y's and
@@ -474,6 +475,7 @@ def unstored(
     return None
 
 
+# Kept for compatibility: released in v0.29.0; the rule calls `unstored`.
 def unstored_y(chromosome: np.ndarray, y_entry: dict[str, Any] | None) -> str | None:
     """`unstored` for Y alone."""
     return unstored(chromosome, {HAPLOID_Y.chromosome: y_entry})
@@ -491,13 +493,12 @@ def haploid_r2(
     return r2
 
 
+# Kept for compatibility: v0.29.0's form, Y alone; the rule calls `haploid_r2`.
 def member_r2(
-    chromosome: np.ndarray, entry: dict[str, Any], y_entry: dict[str, Any] | None,
-    mt_entry: dict[str, Any] | None = None,
+    chromosome: np.ndarray, entry: dict[str, Any], y_entry: dict[str, Any] | None
 ) -> np.ndarray:
-    """`haploid_r2` given the Y and MT Stores' entries."""
-    return haploid_r2(chromosome, entry, {HAPLOID_Y.chromosome: y_entry,
-                                          HAPLOID_MT.chromosome: mt_entry})
+    """`haploid_r2` given the Y Store's entry."""
+    return haploid_r2(chromosome, entry, {HAPLOID_Y.chromosome: y_entry})
 
 
 # ── clumps.ancestry ──────────────────────────────────────────────────────────

@@ -271,3 +271,25 @@ def provenance_sha256(record: Mapping[str, Any]) -> str:
         record, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     )
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class _Missing:
+    """The one value `lookup` gives for a key a record does not hold: never None, which a record
+    may hold, and shown as "missing" in a refusal."""
+
+    def __repr__(self) -> str:
+        return "missing"
+
+
+MISSING: Final = _Missing()
+
+
+def lookup(record: object, key: str) -> Any:
+    """The value at dotted `key` of a provenance record (`"adjustment.pc_file.sha256"`), or
+    `MISSING`: the one walker validation, the borrowed PC Check and the join read records by."""
+    node: Any = record
+    for part in key.split("."):
+        if not isinstance(node, Mapping) or part not in node:
+            return MISSING
+        node = node[part]
+    return node
