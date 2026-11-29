@@ -28,7 +28,7 @@ from numpy.typing import DTypeLike
 
 from opengwasdb import admission
 from opengwasdb.admission.declared import declared_rules
-from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, open_cpra_build
+from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, switched_build
 from opengwasdb.build.eaf_orientation import (
     EafOrientationReport,
     check_eaf_orientation,
@@ -409,10 +409,9 @@ def build_ragged_from_ssf(
     at a time. ``regions``, the bundle's region table, is refused whole before
     anything is built and written into the Store as `regions.tsv` (issue #430).
     ``n_workers``: sources the effect-consistency check reads at once (#510).
-    ``byte_genome`` makes the release 0.4.0 (#517, `cpra_rows`); without it, 0.3.0
-    (TEMPORARY, epic #525, as `build_vcf._switch` says).
+    ``byte_genome`` makes the release 0.4.0 (#517, `cpra_rows`, `switched_build`).
     """
-    cpra = None if byte_genome is None else open_cpra_build(byte_genome)
+    cpra = switched_build(byte_genome)
     coverage = coverage_for_layout(association_coverage, PrimaryStorageLayout.RAGGED)
     table = None if regions is None else read_region_table(regions, RAGGED_REFERENCE_ASSEMBLY)
     out = Path(output_path)

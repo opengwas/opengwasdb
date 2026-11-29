@@ -134,3 +134,15 @@
   first, the first in `(rank, site)` order; `lift_collisions.tsv` names `target_cpra`.
   The EAF check is ALT-oriented (`eaf_orientation.load_check_reference`). Without the
   option it writes 0.3.0 (the temporary switch).
+- **`build-ragged-besd --byte-genome PATH` writes format 0.4.0 (issue #517, spec §4.0,
+  §5).** Each ESI row that reaches the axis is settled once, on GRCh38's strand after
+  any lift, undeclared (a `.esi`'s A1 and A2 name no reference); a row that forms no
+  CPRA leaves the axis and every probe's row at it is counted under its `admission/17`
+  reason. The axis is keyed by CPRA in spec §4.0's order, and its flip is
+  `readers.orientation.flipped_for_alt`, so every probe's z and the stored `.esi`
+  frequency (`besd_eaf`, checked against the reference's ALT frequency) are signed for
+  ALT. A lifted row's `source_cpra` is its `.esi` locus, REF's allele first. A
+  `--variant-reference` must be version 2, and the lift's allele check reads it so.
+- **One switch.** `build.cpra_build.switched_build(byte_genome, variant_reference)` opens
+  and verifies the genome and checks the reference's version for every builder, and
+  carries the one `TEMPORARY (epic #525)` marker (`build_vcf._switch` is gone).

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from opengwasdb.admission.declared import declared_rules
 from opengwasdb.admission.rules import AnalysisRules
-from opengwasdb.build.cpra_build import CPRA_ASSEMBLY, ByteGenomeRefused, CpraBuild, open_cpra_build
+from opengwasdb.build.cpra_build import CPRA_ASSEMBLY, ByteGenomeRefused, CpraBuild, switched_build
 from opengwasdb.layouts.build_manifest import ManifestRow, manifest_row_to_analysis, read_manifest
 from opengwasdb.layouts.dense import (
     DEFAULT_CHUNK_SHAPE,
@@ -72,17 +72,16 @@ def build_dense_observed_from_manifest(
 def _switch(byte_genome: str | Path | None, reference_assembly: str) -> CpraBuild | None:
     """The build's Byte Genome, opened and verified, or None: a 0.3.0 build.
 
-    TEMPORARY (epic #525): `--byte-genome` is the switch, as `build_vcf._switch` says. A
-    0.4.0 release's assembly is GRCh38 alone (spec §4.0), refused otherwise before the
-    genome or any source is read."""
-    if byte_genome is None:
-        return None
-    if normalise_build(reference_assembly) != normalise_build(CPRA_ASSEMBLY):
+    `switched_build`, the switch. A 0.4.0 release's assembly is GRCh38 alone (spec
+    §4.0), refused otherwise before the genome or any source is read."""
+    if byte_genome is not None and normalise_build(reference_assembly) != normalise_build(
+        CPRA_ASSEMBLY
+    ):
         raise ByteGenomeRefused(
             f"build-dense --reference-assembly {reference_assembly}: a 0.4.0 release's "
             f"CPRAs are formed on {CPRA_ASSEMBLY} only (spec §4.0)"
         )
-    return open_cpra_build(byte_genome)
+    return switched_build(byte_genome)
 
 
 def _refuse_unreadable_rows(

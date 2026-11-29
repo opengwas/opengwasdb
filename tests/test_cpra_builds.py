@@ -173,7 +173,7 @@ def test_the_byte_genome_is_the_switch_and_each_side_writes_one_series(
     """The same study (less the lifted indel 0.3.0 refuses) built without `--byte-genome` is
     a 0.3.0 release, by name, stamp and value: ALIDs signed for A1, `source_alid`, the rsid
     index, no CPRA name nor 0.4.0 entry. With it, a 0.4.0 release and no 0.3 name. The
-    switch is `build_vcf._switch`."""
+    switch is `cpra_build.switched_build`."""
     snv_only = [row for row in _HG19_ROWS if len(row[2]) == len(row[3]) == 1]
     assert len(snv_only) == len(_HG19_ROWS) - 1
     old = build_study(tmp_path / "old", None, snv_only)

@@ -1814,6 +1814,7 @@ def build_ragged_besd_command(
     eaf_reference_ancestry: str | None = typer.Option(None, help=_EAF_ANCESTRY_HELP),
     allow_unverified_eaf: bool = typer.Option(False, help=_ALLOW_UNVERIFIED_HELP),
     admission_record: Path = _ADMISSION_RECORD_OPTION,
+    byte_genome: Path | None = _BYTE_GENOME_OPTION,
 ) -> None:
     """Build a Ragged Observed-Only store from BESD files.
 
@@ -1845,6 +1846,7 @@ def build_ragged_besd_command(
         eaf_reference_ancestry=eaf_reference_ancestry,
         allow_unverified_eaf=allow_unverified_eaf,
         admission_record=admission_record,
+        byte_genome=byte_genome,
     )
     _echo_ragged_summary(result)
 

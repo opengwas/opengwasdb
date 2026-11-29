@@ -27,7 +27,7 @@ from opengwasdb.admission import AdmissionRecord, AnalysisRules, admission_recor
 from opengwasdb.admission.declared import declared_rules
 from opengwasdb.admission.duplicates import record_duplicates
 from opengwasdb.admission.rules import AdmissionCounts
-from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, open_cpra_build
+from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, switched_build
 from opengwasdb.build.eaf_orientation import (
     DEFAULT_SAMPLE_SITES,
     EafOrientationReport,
@@ -102,11 +102,7 @@ from opengwasdb.store_reader.top_hits import TOP_HIT_THRESHOLDS
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
 from opengwasdb.variants.axis import CPRA_AXIS
-from opengwasdb.variants.reference import (
-    VariantReference,
-    read_variant_reference,
-    require_reference_version,
-)
+from opengwasdb.variants.reference import VariantReference, read_variant_reference
 from opengwasdb.variants.routing import (
     FromReference,
     LiftedUnion,
@@ -233,7 +229,7 @@ def build_dense_from_vcf_manifest(
     ``byte_genome`` makes the release 0.4.0 (#517, `open_cpra_build`).
     """
     coverage = coverage_for_layout(association_coverage, PrimaryStorageLayout.DENSE)
-    cpra = _switch(byte_genome, variant_reference)  # before any source is read
+    cpra = switched_build(byte_genome, variant_reference)  # before any source is read
     manifest_rows, rules = _manifest_and_rules(
         manifest_path, source_reader_capability, source_assembly, column_map
     )
@@ -260,24 +256,6 @@ def build_dense_from_vcf_manifest(
                  len(prepared.axis.alids), len(prepared.axis.analyses))
 
     return DenseBuildResult(out, len(prepared.axis.alids), len(prepared.axis.analyses))
-
-
-def _switch(
-    byte_genome: str | Path | None, variant_reference: str | Path | None = None
-) -> CpraBuild | None:
-    """The build's Byte Genome, opened and verified (`open_cpra_build`), or None: a 0.3.0
-    build. Its ``variant_reference``'s version is checked here too, before any source is
-    read: a 0.4.0 build reads version 2 alone, a 0.3.0 build refuses it
-    (`require_reference_version`, spec §4.0).
-
-    TEMPORARY (epic #525): `--byte-genome` is the switch, and without it the build writes
-    0.3.0, a recorded deviation from spec §21.3 ("no facility for writing an older
-    format") and §2's refusal to run without it. The epic's last engine slice retires
-    0.3.0 writing and makes the option required."""
-    cpra = None if byte_genome is None else open_cpra_build(byte_genome)
-    if variant_reference is not None:
-        require_reference_version(variant_reference, cpras=cpra is not None)
-    return cpra
 
 
 def _manifest_and_rules(

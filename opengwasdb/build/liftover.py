@@ -450,7 +450,7 @@ AllelePair = frozenset[str]
 
 
 def read_reference_alleles(
-    path: str | Path, positions: Collection[PositionKey]
+    path: str | Path, positions: Collection[PositionKey], *, cpras: bool = False
 ) -> dict[PositionKey, set[AllelePair]]:
     """The allele pairs a Variant Reference carries at `positions`, streamed.
 
@@ -471,7 +471,9 @@ def read_reference_alleles(
     """
     wanted = set(positions)
     pairs: dict[PositionKey, set[AllelePair]] = {}
-    for token in iter_reference_alids(path):
+    # ``cpras``: a 0.4.0 build's reference, version 2, whose keys are CPRAs (#517); an
+    # allele pair is a set either way.
+    for token in iter_reference_alids(path, cpras=cpras):
         parsed = parse_canonical_alid(token)
         if parsed is None:
             raise ValueError(f"reference {path} contains invalid ALID {token!r}")
@@ -510,6 +512,8 @@ def _complement(pair: frozenset[str]) -> frozenset[str]:
 def require_lifted_alleles_match_reference(
     lifted: Mapping[SourceVariantKey, LiftedRow],
     reference_path: str | Path,
+    *,
+    cpras: bool = False,
 ) -> LiftedAlleleCheck:
     """Fail when a reference spells a lifted variant the way the other strand does.
 
@@ -539,7 +543,8 @@ def require_lifted_alleles_match_reference(
     sliding into the "different variant" count.
     """
     pairs = read_reference_alleles(
-        reference_path, [(row.chromosome, row.position) for row in lifted.values()]
+        reference_path, [(row.chromosome, row.position) for row in lifted.values()],
+        cpras=cpras,
     )
     mismatches: list[str] = []
     n_verified = 0
