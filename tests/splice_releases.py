@@ -19,6 +19,7 @@ writing into it.
 from __future__ import annotations
 
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 
 from clump_stores import (
@@ -89,9 +90,12 @@ def _cell(analysis_id: str, i: int, row: Row) -> str:
     return f"{row.z}:1:{_eaf(analysis_id, row.pos)}"
 
 
-def build_observed(root: Path, ids: tuple[str, ...] | None = None) -> Path:
+def build_observed(
+    root: Path, ids: tuple[str, ...] | None = None,
+    names: Mapping[tuple[str, str], str] | None = None, on_rsid_conflict: str = "refuse",
+) -> Path:
     """The Observed-Only Hybrid of the five Analyses, or of `ids` among them: panel every
-    other SNV."""
+    other SNV. `names` gives an rsID to an `(analysis_id, ALID)` row's source."""
     from test_hybrid_build import make_manifest, make_vcf
 
     root.mkdir(parents=True, exist_ok=True)
@@ -100,8 +104,8 @@ def build_observed(root: Path, ids: tuple[str, ...] | None = None) -> Path:
         if ids is not None and analysis_id not in ids:
             continue
         lines = [
-            f"{r.chrom}\t{r.pos}\t.\t{r.ref}\t{r.alt}\t.\tPASS\t.\tES:SE:AF"
-            f"\t{_cell(analysis_id, i, r)}\n"
+            f"{r.chrom}\t{r.pos}\t{(names or {}).get((analysis_id, r.alid), '.')}\t{r.ref}"
+            f"\t{r.alt}\t.\tPASS\t.\tES:SE:AF\t{_cell(analysis_id, i, r)}\n"
             for i, r in enumerate(rows)
         ]
         entries.append((analysis_id, make_vcf(root, analysis_id, lines), analysis_id))
@@ -111,7 +115,7 @@ def build_observed(root: Path, ids: tuple[str, ...] | None = None) -> Path:
     store = root / "observed.opengwasdb"
     build_hybrid_from_vcf_manifest(
         make_manifest(root, entries), store, reference_panel=panel, store_id="splice",
-        release_id="splice-obs", source_assembly="GRCh38",
+        release_id="splice-obs", source_assembly="GRCh38", on_rsid_conflict=on_rsid_conflict,
     )
     set_ancestry(store, {aid: ANCESTRY[aid] for aid in ANCESTRY if ids is None or aid in ids})
     return store
@@ -125,10 +129,13 @@ def subset_list(root: Path) -> Path:
     return path
 
 
-def build_published(root: Path, ids: tuple[str, ...] | None = None) -> Path:
+def build_published(
+    root: Path, ids: tuple[str, ...] | None = None,
+    names: Mapping[tuple[str, str], str] | None = None, on_rsid_conflict: str = "refuse",
+) -> Path:
     """The release a splice reads: completed, clumped, with Rho and an Indexed Subset; of
-    `ids` only, for the equivalence test's R_B (ADR 0109 §8a)."""
-    observed = build_observed(root / "observed", ids)
+    `ids` only, named by `names`, for the equivalence test's R_B and R_union (§8a)."""
+    observed = build_observed(root / "observed", ids, names, on_rsid_conflict)
     release = root / "release.opengwasdb"
     complete_hybrid_store(
         observed, release, PanelSource(completion_panel(root / "ld_panel"), ancestry="EUR"),

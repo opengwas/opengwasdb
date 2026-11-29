@@ -86,7 +86,9 @@ def _cell(analysis_id: str, i: int, row: Row) -> str:
     return f"{row.z}:1:{round(1 - eaf, 4) if analysis_id == FLIPPED else eaf}"
 
 
-def _id(analysis_id: str, row: Row) -> str:
+def _id(analysis_id: str, row: Row, names: Mapping[tuple[str, str], str] | None = None) -> str:
+    if names is not None:
+        return names.get((analysis_id, row.alid), ".")
     return NAMED.get(row.alid, ".") if analysis_id == "f" else "."
 
 
@@ -97,6 +99,7 @@ def build_increment_observed(
     *,
     source_record: Mapping[str, Any] | None = None,
     ancestry: Mapping[str, str] | None = None,
+    names: Mapping[tuple[str, str], str] | None = None,
     **build: Any,
 ) -> Path:
     """The Observed-Only Increment of `analyses` for `source`, as `build-hybrid
@@ -107,7 +110,7 @@ def build_increment_observed(
     entries = []
     for analysis_id, rows in analyses.items():
         lines = [
-            f"{r.chrom}\t{r.pos}\t{_id(analysis_id, r)}\t{r.ref}\t{r.alt}\t.\tPASS\t.\t"
+            f"{r.chrom}\t{r.pos}\t{_id(analysis_id, r, names)}\t{r.ref}\t{r.alt}\t.\tPASS\t.\t"
             f"ES:SE:AF\t{_cell(analysis_id, i, r)}\n"
             for i, r in enumerate(rows)
         ]
