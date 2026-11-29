@@ -360,6 +360,10 @@ pyyaml = "*"
 pytest-timeout = ">=2.3"
 hypothesis = ">=6.100"
 lz4 = ">=4"
+# X's conversion splits the PARs off and merges them back (`--split-par hg38`, `--merge-par`;
+# ADR 0109 D3), which a fake cannot show: its tests run this plink2, the build the HGDP+1kGP
+# filesets are converted with (b.1.4, #519).
+plink2 = "==2.0.0b1.post4"
 
 # Separate from dev: rendering docs/benchmark-output/*.qmd needs Quarto's
 # Jupyter engine (pyyaml, a Jupyter kernel) and matplotlib for the plotting

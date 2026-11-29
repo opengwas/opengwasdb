@@ -54,6 +54,7 @@ from opengwasdb.store_reader.identity import (
     normalise_chromosome,
 )
 from opengwasdb.variants import CanonicalVariant, orient_to_canonical
+from opengwasdb.variants.ploidy import NON_AUTOSOMES, PloidyError, span_zone
 
 log = logging.getLogger(__name__)
 
@@ -664,6 +665,7 @@ def load_block(tsv_path: Path) -> LDBlock | None:
         return None
 
     chrom = tsv_path.parent.name
+    _one_ploidy_zone(tsv_path, chrom, table)
     alleles = _block_alleles(table, chrom, indel_reference_table(tsv_path.parent.parent))
     return LDBlock(
         block_id=f"{chrom}/{tsv_path.stem}",
@@ -684,6 +686,22 @@ def load_block(tsv_path: Path) -> LDBlock | None:
         unplaced_indels=alleles.unplaced_indels,
         unplaced_snvs=alleles.unplaced_snvs,
     )
+
+
+def _one_ploidy_zone(tsv_path: Path, chrom: str, table: _BlockTable) -> None:
+    """Refuse a block whose extent crosses a pseudoautosomal boundary (ADR 0109): the SE model
+    (`completion.impute.scalar_n_se`) scales by 2·EAF·(1 − EAF), a factor that cancels inside a
+    block only when every variant in it has one ploidy model."""
+    try:
+        name = normalise_chromosome(chrom)
+    except VariantNormalisationError:
+        return  # not a chromosome label: the block's ALIDs already name nothing it could hold
+    if name not in NON_AUTOSOMES:
+        return
+    try:
+        span_zone(name, table.min_bp, table.max_bp)
+    except PloidyError as refused:
+        raise PloidyError(f"panel block {tsv_path}: {refused}") from refused
 
 
 def blocks_over_variants(

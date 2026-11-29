@@ -17,7 +17,7 @@ from typing import Any, Final, cast
 
 import numpy as np
 import zarr
-from ogquery.ld.format import Provenance
+from ogquery.ld.format import Provenance, VariantFilters
 from ogquery.ld.format.geometry import stop_within
 from ogquery.ld.store import Variants
 
@@ -43,6 +43,7 @@ from opengwasdb.ld.build.record import sha256
 from opengwasdb.ld.format import NEAR_BP, REncoding, Sourced
 from opengwasdb.ld.store import StoreWriter
 from opengwasdb.variants.normalise import chromosome_rank
+from opengwasdb.variants.ploidy import MALE_X_CODING, X_PARS
 from opengwasdb.version import __version__
 
 # The source policy, not an encoding default (owner opengwas/ogld#88; ADR 0101).
@@ -180,6 +181,39 @@ def _plan(inputs: ImportInputs, out: Path, metadata: dict[str, Any]) -> dict[str
     return _new_plan(inputs, metadata, identity)
 
 
+#: Why Pan-UKB's chrX LD is the 0/2 coding (ADR 0109): what its code does, not what its page says.
+_PANUKB_X_EVIDENCE: Final = (
+    "atgu/ukbb_pan_ancestry compute_ld_matrix.py L242-258 unions chrX's UKB v3 imputed BGEN "
+    "dosages, in which males are diploid (Hail's import_bgen admits only ploidy 2), unchanged into "
+    "the matrix, and regresses out sex, age, age2, age*sex, age2*sex and PC1-10; Pan-UKB's LD page "
+    "(website/docs/ld.md L19) says males are coded 0/1, which no published code implements"
+)
+
+
+def import_variant_filters(chromosomes: list[str]) -> VariantFilters:
+    """An import's `variant_filters`: Pan-UKB's own QC, and, when it holds X, the `ploidy`
+    record `provenance.ploidy` holds it to (ld-store §7, ADR 0109). Pan-UKB publishes no sex
+    split, so `males` and `females` are null; its MAC floor of 20 is every chromosome's."""
+    filters: dict[str, object] = {
+        "filter": ["PASS", "."],
+        "mac_min": 20,
+        "info_min": 0.8,
+        "autosomes_only": "X" not in chromosomes,
+    }
+    if "X" in chromosomes:
+        filters["ploidy"] = {
+            "chromosomes": ["X"],
+            "sex_source": "Pan-UKB: UKB sex, regressed out as a covariate; counts unpublished",
+            "males": None,
+            "females": None,
+            "male_x_coding": MALE_X_CODING,
+            "male_x_coding_evidence": _PANUKB_X_EVIDENCE,
+            "x_pars_grch38": [list(par) for par in X_PARS],
+            "mac_min_haploid": 20,
+        }
+    return cast(VariantFilters, filters)
+
+
 def _sourced(
     inputs: ImportInputs,
     plan: dict[str, Any],
@@ -212,12 +246,7 @@ def _sourced(
         },
         "panel": {"id": "Pan-UKB-EUR", "ancestry": "EUR", "n": 420542, "samples_sha256": None},
         "reference_assembly": "GRCh38",
-        "variant_filters": {
-            "filter": ["PASS", "."],
-            "mac_min": 20,
-            "info_min": 0.8,
-            "autosomes_only": True,
-        },
+        "variant_filters": import_variant_filters(list(plan["chromosomes"])),
         "variants_dropped": {
             "zero_variance": losses.get("nonpositive_diagonal", 0),
             "duplicate_reversed_indel": 0,
