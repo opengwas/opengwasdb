@@ -81,9 +81,17 @@ _SOURCE_CPRA = {
 
 @pytest.fixture(scope="module")
 def dense_vcf(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    tmp = tmp_path_factory.mktemp("dense_vcf")
+    return build_study(tmp_path_factory.mktemp("dense_vcf"), genome)
+
+
+def build_study(
+    tmp: Path, genome: Path | None, hg19_rows: list[tuple[Any, ...]] = _HG19_ROWS
+) -> Path:
+    """The study above as a Dense VCF build, with ``genome`` as its `--byte-genome` (0.4.0),
+    or with none (0.3.0, which refuses a lifted indel: ``hg19_rows`` then leaves it out)."""
+    tmp.mkdir(parents=True, exist_ok=True)
     a = write_vcf(tmp / "a.vcf", _GRCH38_ROWS)
-    b = write_vcf(tmp / "b.vcf", _HG19_ROWS)
+    b = write_vcf(tmp / "b.vcf", hg19_rows)
     manifest = tmp / "manifest.tsv"
     manifest.write_text(
         "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
@@ -178,6 +186,43 @@ def test_a_0_4_0_release_carries_no_0_3_name_and_no_rsid_index(dense_vcf: Path) 
     names = {path.name for path in dense_vcf.iterdir()}
     assert {"variant_cpra_utf8.npy", "variant_source_cpra_state.npy"} <= names
     assert not {n for n in names if "alid" in n or "rsid" in n}
+
+
+def test_the_byte_genome_is_the_switch_and_each_side_writes_one_series(
+    genome: Path, tmp_path: Path
+) -> None:
+    """The same study (less the lifted indel 0.3.0 refuses) built without `--byte-genome` is
+    a 0.3.0 release, by name, stamp and value: ALIDs signed for A1, `source_alid`, the rsid
+    index, no CPRA name nor 0.4.0 entry. With it, a 0.4.0 release and no 0.3 name.
+    TEMPORARY (epic #525): the switch goes when 0.3.0 stops being written."""
+    snv_only = [row for row in _HG19_ROWS if len(row[2]) == len(row[3]) == 1]
+    assert len(snv_only) == len(_HG19_ROWS) - 1
+    old = build_study(tmp_path / "old", None, snv_only)
+    new_store = build_study(tmp_path / "new", genome, snv_only)
+    new_names = {path.name for path in new_store.iterdir()}
+    assert {"variant_cpra_utf8.npy", "variant_source_cpra_state.npy"} <= new_names
+    assert not {n for n in new_names if "alid" in n or "rsid" in n}
+    names = {path.name for path in old.iterdir()}
+    assert {"variant_alid_utf8.npy", "variant_source_alid_state.npy"} <= names
+    assert {"variant_rsid_bytes.npy", "variant_rsid_rows.npy"} <= names
+    assert not {n for n in names if "cpra" in n}
+    manifest = json.loads((old / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["format_version"] == "0.3.0"
+    assert "cpra_normal_form" not in manifest
+    assert not {"reference_sequence", "admission"} & set(manifest["provenance"])
+    new = json.loads((new_store / "manifest.json").read_text(encoding="utf-8"))
+    assert new["format_version"] == "0.4.0" and "cpra_normal_form" in new
+    axis = open_release(old).variant_axis(aliases=False)
+    assert not axis.keys_are_cpra
+    rows = np.arange(axis.n_variants, dtype=np.int64)
+    alids = list(axis.identity_by_indices(rows, expect_space=axis.index_space)["alid"])
+    # 1:100011 C/T: the 0.3 ALID is signed for A1 C, the source's effect T negated (-2 at
+    # 0.4.0, signed for ALT T); 1:100017, which 0.4.0 drops as ref_mismatch, is kept.
+    assert "1:100017:C:T" in alids
+    with open_release(old).query() as q:
+        ids = [row["analysis_id"] for row in q.analyses_table().values()]
+        found = q.lookup(["1:100011:C:T"], ids)
+        assert [float(z) for z in found["z"]] == pytest.approx([2.0], abs=1e-3)
 
 
 # --- seam 2: per-declaration routing, counted per source ----------------------------------

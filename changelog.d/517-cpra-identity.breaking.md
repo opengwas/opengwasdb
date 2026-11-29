@@ -54,15 +54,22 @@
   to CPRAs, signs every statistic and EAF for ALT, and writes the Variant Table with
   `ref`, `alt`, `cpra` and `source_cpra` columns, the `variant_cpra_*` and
   `variant_source_cpra_*` sidecars and the position sidecar
-  (`variants.axis.write_cpra_variant_axis`), and no rsid index (#524 adds dbSNP's).
+  (`variants.axis.write_variant_axis(series=CPRA_AXIS)`, the one axis writer), and no
+  rsid index (#524 adds dbSNP's); `lift_collisions.tsv` names its targets `target_cpra`.
   Its manifest is stamped 0.4.0 and declares `cpra_normal_form`,
   `provenance.reference_sequence` and `provenance.admission` (every `admission/17`
   reason, summed over the Analyses), with spec §2's JSON types. A GRCh38 row's
   `source_cpra` is its own CPRA, a lifted row's the source's locus with the allele
-  whose projection is REF first. The EAF orientation check compares the ALT-signed
-  frequencies with the 0.3-keyed Reference EAF through `cpra.panel_view`. Without
-  `--byte-genome` the build writes 0.3.0 as before. The Hybrid, Ragged and
-  association-TSV builders do not take it yet.
+  whose projection is REF first; one several placements reached, the first in
+  `(rank, site)` order. The EAF orientation check is ALT-oriented: the release's
+  frequencies are correlated as they are, with each other and with the Reference EAF's
+  frequency of each CPRA's ALT (spec §9.1). Every row is admitted or dropped under its
+  own reader's declaration; a reader that gives none is refused, by name, so a
+  harmonised GWAS-SSF source is refused on 0.4.0 until its rows carry `hm_code`
+  declarations in Pass 2. **Temporary (epic #525):** without `--byte-genome` the build
+  writes 0.3.0 as before, byte for byte; this is a recorded deviation from spec §21.3
+  and §2, and the epic's last engine slice retires 0.3.0 writing and makes the option
+  required. The Hybrid, Ragged and association-TSV builders do not take it yet.
 - **A CPRA build lifts an indel by its span (issue #517, ADR 0108 §3).**
   `span_lift.project_indel_span` places an indel's REF span in one chain block, both
   ends, reverse-complements it on a reverse-strand block and re-anchors it on the base

@@ -101,7 +101,7 @@ from opengwasdb.store_reader.stats import z_critical
 from opengwasdb.store_reader.top_hits import TOP_HIT_THRESHOLDS
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
-from opengwasdb.variants.axis import write_cpra_variant_axis
+from opengwasdb.variants.axis import CPRA_AXIS
 from opengwasdb.variants.reference import VariantReference, read_variant_reference
 from opengwasdb.variants.routing import (
     FromReference,
@@ -112,7 +112,7 @@ from opengwasdb.variants.routing import (
     route_variants,
 )
 from opengwasdb.variants.routing.cpra import CpraSettlement
-from opengwasdb.variants.routing.keys import routing_key
+from opengwasdb.variants.routing.keys import routing_key, split_raw_site_key
 from opengwasdb.variants.routing.lift import (
     NO_LIFTED_AWAY,
     LiftDrops,
@@ -229,6 +229,10 @@ def build_dense_from_vcf_manifest(
     ``byte_genome`` makes the release 0.4.0 (#517, `open_cpra_build`).
     """
     coverage = coverage_for_layout(association_coverage, PrimaryStorageLayout.DENSE)
+    # TEMPORARY (epic #525): `--byte-genome` is the switch, and without it the build writes
+    # 0.3.0 -- a recorded deviation from spec §21.3 ("no facility for writing an older
+    # format") and §2's refusal to run without it. The epic's last engine slice retires
+    # 0.3.0 writing and makes the option required.
     cpra = None if byte_genome is None else open_cpra_build(byte_genome)  # before any source
     manifest_rows, rules = _manifest_and_rules(
         manifest_path, source_reader_capability, source_assembly, column_map
@@ -386,8 +390,9 @@ def _written_axis(
 
 
 def _write_cpra_axis(staged: StagedRelease, routing: VariantRouting, axis: _AxisMetadata) -> None:
-    """Write a 0.4.0 release's variant axis (`write_cpra_variant_axis`): each routed CPRA
-    with its `source_cpra` (`VariantRouting.source_cpras`), and no rsid (#524)."""
+    """Write a 0.4.0 release's variant axis (`write_variant_axis`'s `CPRA_AXIS`): each
+    routed CPRA with its `source_cpra` (`VariantRouting.source_cpras`), and no rsid
+    (#524)."""
     sources = routing.source_cpras()
     source_cpras = [sources.get(cpra) for cpra in axis.alids]
     del sources
@@ -395,7 +400,8 @@ def _write_cpra_axis(staged: StagedRelease, routing: VariantRouting, axis: _Axis
         dict(zip(axis.alids, source_cpras, strict=True)), routing.supplied,
         where="build-dense-vcf",
     )
-    write_cpra_variant_axis(staged.path, axis.alids, source_cpras)
+    variants = [CanonicalVariant(*split_raw_site_key(cpra)) for cpra in axis.alids]
+    write_variant_axis(staged.path, variants, {}, source_cpras, series=CPRA_AXIS)
 
 
 def _write_axis(
