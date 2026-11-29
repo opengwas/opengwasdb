@@ -35,14 +35,14 @@ from typer.testing import CliRunner
 
 from opengwasdb.build.eaf_orientation import EafOrientationError
 from opengwasdb.cli.main import app
-from opengwasdb.layouts.hybrid import splice
+from opengwasdb.layouts.hybrid import splice, splice_proof
 from opengwasdb.layouts.hybrid.increment import PINNED, PinError
 from opengwasdb.layouts.hybrid.splice import (
     SpliceError,
     SpliceProofError,
     plan_splice,
-    prove_splice,
 )
+from opengwasdb.layouts.hybrid.splice_proof import prove_splice
 from opengwasdb.model.analyses import write_analyses
 from opengwasdb.query import query_store
 from opengwasdb.store_reader.analyses import read_analyses
@@ -506,8 +506,8 @@ def test_the_added_answer_proof_holds_the_increments_answers(
     plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
     manifest = _manifest(replaced["path"])
     identity = ReleaseIdentity(manifest["store_id"], manifest["release_id"])
-    monkeypatch.setattr(splice, "_half_step", lambda _source: 0.0)
-    _, differences = splice._added_answer_proof(plan, replaced["path"], identity)
+    monkeypatch.setattr(splice_proof, "_half_step", lambda _source: 0.0)
+    _, differences = splice_proof._added_answer_proof(plan, replaced["path"], identity)
     assert differences and all(d.startswith("added: ") for d in differences)
     assert any(d.endswith("/eaf") for d in differences), differences
 
@@ -524,7 +524,7 @@ def test_the_cell_proof_refuses_an_added_cell_it_does_not_hold(
     column = SPLICED.index("f")
     plane[0, column] = np.int16(int(plane[0, column]) + 7)
     plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
-    monkeypatch.setattr(splice, "_answer_proof", lambda *_args: ({}, []))
+    monkeypatch.setattr(splice_proof, "_answer_proof", lambda *_args: ({}, []))
     manifest = _manifest(copy)
     with pytest.raises(SpliceProofError) as refused:
         prove_splice(plan, copy, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
@@ -721,7 +721,7 @@ def test_added_rho_is_proven_under_sources_settings(
     rho = zarr.open_group(str(copy / "dense" / "data.zarr" / "rho"), mode="r+")
     rho.attrs["window_bp"] = int(rho.attrs["window_bp"]) * 2
     plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
-    monkeypatch.setattr(splice, "_answer_proof", lambda *_args: ({}, []))
+    monkeypatch.setattr(splice_proof, "_answer_proof", lambda *_args: ({}, []))
     manifest = _manifest(copy)
     with pytest.raises(SpliceProofError) as refused:
         prove_splice(plan, copy, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))

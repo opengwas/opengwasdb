@@ -30,10 +30,9 @@ from opengwasdb.layouts.hybrid.splice import (
     SpliceProofError,
     SubsetInput,
     plan_splice,
-    prove_answers,
-    prove_splice,
     splice_release,
 )
+from opengwasdb.layouts.hybrid.splice_proof import prove_answers, prove_splice
 from opengwasdb.query import query_store
 from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store_reader.analyses import read_analyses
@@ -713,9 +712,9 @@ def test_plan_refuses_a_rho_matrix_it_cannot_carry(splice_seed: Path, tmp_path: 
 def _without_the_answer_proof(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stand the answer proof down where the cell proof is what a test proves: it is proven
     on the module's splice and by its own mutations, and costs seconds a run."""
-    from opengwasdb.layouts.hybrid import splice
+    from opengwasdb.layouts.hybrid import splice_proof
 
-    monkeypatch.setattr(splice, "_answer_proof", lambda *_args: ({}, []))
+    monkeypatch.setattr(splice_proof, "_answer_proof", lambda *_args: ({}, []))
 
 
 def test_the_proof_refuses_broken_surgery_and_publishes_nothing(
@@ -818,7 +817,7 @@ def test_prove_only_proves_a_published_splice_and_writes_nothing(
     already wrote, the plan of SOURCE and the same request, and the identity its manifest
     records, with no surgery, and prints their report. Recording stubs stand in for both:
     the proof itself is proven on the module's splice."""
-    from opengwasdb.layouts.hybrid import splice
+    from opengwasdb.layouts.hybrid import splice, splice_proof
 
     calls: dict[str, Any] = {}
 
@@ -830,7 +829,7 @@ def test_prove_only_proves_a_published_splice_and_writes_nothing(
         calls["validate"] = (release, inputs.ld_stores, n_workers)
         return {"ok": True}
 
-    monkeypatch.setattr(splice, "prove_splice", proof)
+    monkeypatch.setattr(splice_proof, "prove_splice", proof)
     monkeypatch.setattr(splice, "_validated", validated)
     before = release_fingerprint(spliced["path"])
     result = CliRunner().invoke(
@@ -960,7 +959,7 @@ def test_an_axis_mismatch_opens_the_spliced_release_for_no_query(
 def test_a_missing_alid_on_both_sides_is_a_difference() -> None:
     """Two rows that name no ALID do not agree: a missing ALID, on either side, differs
     (`ogquery.hybrid.misnamed_panel_rows`'s rule)."""
-    from opengwasdb.layouts.hybrid.splice import _first_misnamed
+    from opengwasdb.layouts.hybrid.splice_proof import _first_misnamed
 
     kept = np.array([0, 2, 3])
     assert _first_misnamed(kept, ["a", "c", "d"], ["a", "c", "d"]) is None
@@ -973,7 +972,7 @@ def test_the_pruned_probes_span_every_pruned_alid() -> None:
     """Of 39 pruned ALIDs, the 20 asked span them all, both ends included (§8b)."""
     from types import SimpleNamespace
 
-    from opengwasdb.layouts.hybrid.splice import _pruned_spread
+    from opengwasdb.layouts.hybrid.splice_proof import _pruned_spread
 
     alids = tuple(f"1:{i}:A:C" for i in range(39))
     spread = _pruned_spread(SimpleNamespace(removed_alids=alids))
