@@ -698,23 +698,31 @@ def merged_entries(
 ) -> tuple[np.ndarray, np.ndarray]:
     """A Dense table's kept entries and the new columns', in key order: the two interleave
     row by row. Either side empty, the other is the table, as given, never copied. Else
-    both arrive sorted and are merged into one output pair: each added entry goes where
-    its key falls, and the kept entries follow a bounded chunk at a time, so the scratch
-    is the added side's positions and one chunk's, never a table-length mask (ADR 0109
-    §13's one-buffer re-key)."""
+    both arrive sorted and are merged into one output pair, each side placed a bounded
+    chunk at a time (`_place`), so the scratch is one chunk's, never a table-length mask
+    or position array (ADR 0109 §13's one-buffer re-key). The keys never tie: the two
+    sides hold different columns."""
     if not len(added[0]):
         return kept
     if not len(kept[0]):
         return added
     n = len(kept[0]) + len(added[0])
     keys, values = np.empty(n, np.int64), np.empty(n, np.float32)
-    at = np.searchsorted(kept[0], added[0]) + np.arange(len(added[0]))
-    keys[at], values[at] = added
-    for lo in range(0, len(kept[0]), _MERGE_CHUNK):
-        chunk = kept[0][lo : lo + _MERGE_CHUNK]
-        to = np.arange(lo, lo + len(chunk)) + np.searchsorted(added[0], chunk)
-        keys[to], values[to] = chunk, kept[1][lo : lo + len(chunk)]
+    for side, other in ((added, kept), (kept, added)):
+        _place(side, other[0], keys, values)
     return keys, values
+
+
+def _place(
+    side: tuple[np.ndarray, np.ndarray], other: np.ndarray, keys: np.ndarray, values: np.ndarray
+) -> None:
+    """Write `side`'s sorted entries into the merged output where they fall among the
+    sorted `other` keys, a bounded chunk at a time: an entry's place is its own index plus
+    how many of the other side's keys precede it."""
+    for lo in range(0, len(side[0]), _MERGE_CHUNK):
+        chunk = side[0][lo : lo + _MERGE_CHUNK]
+        to = np.arange(lo, lo + len(chunk)) + np.searchsorted(other, chunk)
+        keys[to], values[to] = chunk, side[1][lo : lo + len(chunk)]
 
 
 class AddedOverflow:
