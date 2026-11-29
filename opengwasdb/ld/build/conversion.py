@@ -17,8 +17,13 @@ import json
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
 
 from opengwasdb.ld.build.record import sha256
+
+#: plink2's shorthand for hg38's PARs (`--split-par`), the bounds `--merge-par` undoes: the
+#: engine's `X_PARS` (`opengwasdb.variants.ploidy`; `tests/ld/test_x_conversion.py`).
+SPLIT_PAR: Final = "hg38"
 
 
 class ToolFailed(RuntimeError):
@@ -40,7 +45,12 @@ class Plink2:
 
 
 def conversion_args(
-    source: str | Path, keep: Path | None, out: Path, sex: Path | None = None
+    source: str | Path,
+    keep: Path | None,
+    out: Path,
+    sex: Path | None = None,
+    *,
+    split_par: bool = False,
 ) -> list[str]:
     """The VCF/BCF-to-pgen conversion `docs/spec/build-inputs.md` §3 documents, for hard calls.
 
@@ -56,16 +66,20 @@ def conversion_args(
       it must be there to say the source had nothing to filter. No INFO: the builder reads none
       from a sequenced panel, and gnomAD's runs to several kB a record.
     - `--update-sex`, for X and Y (ADR 0109): the build counts a male's one copy, so it needs
-      every kept sample's sex in the psam. Without `--split-par`: a PAR variant stays on X.
+      every kept sample's sex in the psam.
+    - `--split-par hg38`, X's first step only (`split_par`, `x_steps`): plink2 refuses a chrX
+      source holding PAR variants without it.
     """
     flag = "--bcf" if str(source).endswith(".bcf") else "--vcf"
     keep_args = ["--keep", str(keep)] if keep is not None else []
     sex_args = ["--update-sex", str(sex)] if sex is not None else []
+    split_args = ["--split-par", SPLIT_PAR] if split_par else []
     return [
         flag,
         str(source),
         *keep_args,
         *sex_args,
+        *split_args,
         "--max-alleles",
         "2",
         "--set-all-var-ids",
@@ -77,6 +91,37 @@ def conversion_args(
         "--out",
         str(out),
     ]
+
+
+def x_steps(source: str | Path, keep: Path, out: Path, sex: Path) -> list[list[str]]:
+    """X's three plink2 steps (ADR 0109 D3; build-inputs §3): convert with the PARs split off
+    (`--split-par hg38`, to `<out>.x1`); set a male's heterozygous call missing while they are
+    (`--set-invalid-haploid-missing`, to `<out>.x2`), so only one outside the PARs is; then merge
+    the PARs back onto X with their X positions (`--merge-par`, to `out`)."""
+    split, haploid = _x_part(out, 1), _x_part(out, 2)
+    repack = ["--make-pgen", "pvar-cols=filter", "--out"]
+    return [
+        conversion_args(source, keep, split, sex, split_par=True),
+        ["--pfile", str(split), "--set-invalid-haploid-missing", *repack, str(haploid)],
+        ["--pfile", str(haploid), "--merge-par", *repack, str(out)],
+    ]
+
+
+def convert_x(plink2: Plink2, source: Path, keep: Path, out: Path, sex: Path, log: Path) -> None:
+    """X to the fileset at `out` by `x_steps`, each step's log beside `log` (`.1`, `.2`, `.3`).
+    The intermediate filesets are removed, whether or not a step failed."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        for step, args in enumerate(x_steps(source, keep, out, sex), start=1):
+            plink2.run(args, log.with_name(f"{log.stem}.{step}{log.suffix}"))
+    finally:
+        for part in (_x_part(out, 1), _x_part(out, 2)):
+            for suffix in (".pgen", ".pvar", ".psam", ".log"):
+                Path(f"{part}{suffix}").unlink(missing_ok=True)
+
+
+def _x_part(out: Path, step: int) -> Path:
+    return out.with_name(f"{out.name}.x{step}")
 
 
 def run(cmd: list[str], log: Path) -> str:

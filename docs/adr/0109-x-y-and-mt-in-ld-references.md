@@ -134,8 +134,19 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
    - A Y position inside Y's PARs is refused.
    - The builder refuses a PAR label: plink's `XY` or numeric `25`, and plink2's `--split-par`
      `PAR1`/`PAR2`.
-   - X conversion runs without `--split-par`. The three phased v2 X BCFs (PAR1, non-PAR, PAR2) are
-     concatenated in that order into one X fileset.
+   - X conversion splits the PARs off and merges them back (`opengwasdb.ld.build.conversion.
+     x_steps`), as opengwasdb-stores' panel materialisation does. plink2 refuses a chrX source
+     holding PAR variants without `--split-par` (the final review's c1; this ADR first said X
+     converts without it). So: convert with `--split-par hg38`; then
+     `--set-invalid-haploid-missing` while the PARs are split off, so that only a male's
+     heterozygote outside them is set missing (and then refused by the build, §7 of
+     build-inputs); then `--merge-par`, which puts the PARs back on `X` with their X positions.
+     plink2's hg38 bounds are `X_PARS` (`tests/ld/test_x_conversion.py`, real plink2).
+   - On EUR's phased-v2 PAR1 BCF, 102,148 records went in and 102,148 variants on `X` came out,
+     none relabelled, with 1,427,481 male PAR heterozygous calls kept. A 1 Mb non-PAR slice
+     (21,246 records) holds no male heterozygote, so nothing was set missing (#519 round 8).
+   - The three phased v2 X BCFs (PAR1, non-PAR, PAR2) are concatenated in that order into one X
+     fileset before conversion.
 
 4. **Sex** comes from the psam's `SEX` column (1 male, 2 female), read by the psam reader the
    build's IIDs come from (`ld/build/inputs.psam_column`). *Taken in implementation.* It is
