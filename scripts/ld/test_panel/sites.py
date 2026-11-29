@@ -17,16 +17,15 @@ from pathlib import Path
 
 import numpy as np
 
-from test_panel.params import Params
-from test_panel.tools import (
+from opengwasdb.ld.build.conversion import (
     conversion_args,
     conversion_inputs,
-    plink2,
-    stamp_digest,
     stamp_matches,
     version,
     write_stamp,
 )
+from test_panel.params import Params
+from test_panel.tools import plink2, stamp_digest
 
 REASONS = ("filter", "mac", "zero_variance")
 

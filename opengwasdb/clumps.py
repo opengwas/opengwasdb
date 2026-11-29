@@ -10,10 +10,15 @@ maps to, through `opengwasdb.ld` (`LDStore.clump`, plink2's greedy), and writes,
 3. the manifest's `clumps` entry, last, in each manifest of a Hybrid (§2).
 
 The mapping from Assigned Ancestry to LD Store is an input: the engine has no default LD Store
-(ADR 0106 §2). Each mapped store answers at r2 = its own t_far and kb = 10,000; one that refuses
-that, or whose reference assembly is not the release's, fails the step before anything is
-written, as does a release of any format but 0.3.0, one with no 5e-8 tier, and a
-Reference-Completed one whose tier has no `imputed` array (§18.1, *Refusals*).
+(ADR 0106 §2). An ancestry may also map to a **Y Store**, the males-only LD Store or Genotype
+Store its Analyses' chromosome Y rows are clumped against (ADR 0109, decisions 5 and 14): a Y
+Store holds Y alone, built from a males-only keep file, since a store has one sample axis and
+one n. Without one, Y rows are
+absent from the ancestry's LD Store, which holds no Y, and are marked absent. Each mapped store
+answers at r2 = its own t_far and kb = 10,000; one that refuses that, or whose reference
+assembly is not the release's, fails the step before anything is written, as does a release of
+any format but 0.3.0, one with no 5e-8 tier, and a Reference-Completed one whose tier has no
+`imputed` array (§18.1, *Refusals*).
 
 `compute_clumps` is the compute path without the writes and without the format refusal, so the
 same code measures a published 0.2 Store (#418's parity run). `read_clumps` reads what was
@@ -31,7 +36,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, cast
 
 import numpy as np
 from ogquery.ld.format import InputError, Refusal
@@ -40,7 +45,7 @@ from ogquery.ld.query.ldstore import LDStore
 from ogquery.ld.query.ldstore import open as open_ld_store
 from ogquery.opening import GenotypeExtraMissing
 
-from opengwasdb.ld.format import REncoding
+from opengwasdb.ld.format import Ploidy, REncoding
 from opengwasdb.model.analyses import N_LOCI_5E8, N_UNCLUMPED_5E8, write_analysis_columns
 from opengwasdb.overview import write_overview_html
 from opengwasdb.store.arrays import (
@@ -264,6 +269,51 @@ def open_ld_stores(
         close_ld_stores(opened)
         raise
     return opened
+
+
+def open_y_ld_stores(
+    locations: Mapping[str, str | Path],
+    ld_stores: Mapping[str, MappedLDStore],
+    *,
+    reference_assembly: str,
+) -> dict[str, MappedLDStore]:
+    """Open each ancestry's Y Store (module docstring) and judge it as `open_ld_stores` does,
+    and as a Y Store: its ancestry also maps to an LD Store, it holds Y and nothing else, from
+    males alone, and it codes r at that LD Store's `r_scale`, so an Analysis's r codes share one
+    scale (§18.1, `r`)."""
+    opened: dict[str, MappedLDStore] = {}
+    try:
+        for ancestry, location in locations.items():
+            mapped = _open_mapped(ancestry, str(location), reference_assembly)
+            opened[ancestry] = mapped
+            _judge_y(mapped, ld_stores.get(ancestry))
+    except BaseException:
+        close_ld_stores(opened)
+        raise
+    return opened
+
+
+def _judge_y(mapped: MappedLDStore, genome: MappedLDStore | None) -> None:
+    where = f"Y Store {mapped.location} (for {mapped.ancestry})"
+    if genome is None:
+        raise ClumpRefusal(
+            f"{where} is given without an LD Store for {mapped.ancestry}; a Y Store clumps the Y "
+            "rows of an ancestry whose other rows its LD Store clumps (ADR 0109)"
+        )
+    recorded = _recorded(dict(mapped.store.provenance), where, "variant_filters", "ploidy")
+    ploidy = cast(Ploidy, recorded) if isinstance(recorded, Mapping) else None
+    if ploidy is None or list(ploidy.get("chromosomes", [])) != ["Y"] or \
+            ploidy.get("females") != 0:
+        raise ClumpRefusal(
+            f"{where} records variant_filters.ploidy {recorded!r}; a Y Store holds chromosome Y "
+            "alone, from males only (ld-store §7, ADR 0109)"
+        )
+    if mapped.identity["r_scale"] != genome.identity["r_scale"]:
+        raise ClumpRefusal(
+            f"{where} codes r at r_scale {mapped.identity['r_scale']}, and the LD Store for "
+            f"{mapped.ancestry} at {genome.identity['r_scale']}; an Analysis's r codes share one "
+            "scale (§18.1)"
+        )
 
 
 def _open_mapped(ancestry: str, location: str, reference_assembly: str) -> MappedLDStore:
@@ -523,15 +573,19 @@ def compute_clumps(
     release: StoreRelease,
     ld_stores: Mapping[str, MappedLDStore],
     *,
+    y_stores: Mapping[str, MappedLDStore],
     tiers: Tiers | None = None,
     analyses: Sequence[int] | None = None,
 ) -> ClumpResult:
     """Clump each Analysis's 5e-8 rows as §18.1 says, writing nothing.
 
-    `tiers` is the release's tiers already read (`Tiers.read`); they are read here if not.
-    `analyses` restricts the work to those Analyses (validation's seeded re-clump); every
-    other Analysis's rows are left −4 and its counts None, and are not counted. The format is
-    not judged here (`refuse_format`), so a 0.2 Store's tier can be measured too."""
+    `y_stores` are the ancestries' Y Stores (`open_y_ld_stores`), required (empty when there is
+    none), so a caller cannot leave them out: an Analysis's Y rows are clumped against its
+    ancestry's, when it has one. `tiers` is the release's tiers already
+    read (`Tiers.read`); they are read here if not. `analyses` restricts the work to those
+    Analyses (validation's seeded re-clump); every other Analysis's rows are left −4 and its
+    counts None, and are not counted. The format is not judged here (`refuse_format`), so a 0.2
+    Store's tier can be measured too."""
     assigned = ancestries(release)
     if tiers is None:
         tiers = Tiers.read(release, tier_components(release, len(assigned)))
@@ -544,7 +598,7 @@ def compute_clumps(
     )
     wanted = range(len(assigned)) if analyses is None else sorted(set(analyses))
     for done, index in enumerate(wanted):
-        _clump_analysis(result, tiers, ld_stores, assigned[index], index)
+        _clump_analysis(result, tiers, ld_stores, assigned[index], index, y_stores)
         if (done + 1) % 500 == 0:
             log.info("clumped %d of %d Analyses", done + 1, len(wanted))
     return result
@@ -552,7 +606,7 @@ def compute_clumps(
 
 def _clump_analysis(
     result: ClumpResult, tiers: Tiers, ld_stores: Mapping[str, MappedLDStore], ancestry: str,
-    index: int,
+    index: int, y_stores: Mapping[str, MappedLDStore],
 ) -> None:
     """Clump Analysis `index` into `result`, or count it among those not clumped."""
     mapped = ld_stores.get(ancestry) if ancestry else None
@@ -560,7 +614,7 @@ def _clump_analysis(
         _count_not_clumped(result.not_clumped, ancestry)
         return
     part = tiers.slice(index)
-    lead, r = _clump_slice(part, tiers.identity, mapped)
+    lead, r = _clump_slice(part, tiers.identity, mapped, y_stores.get(ancestry))
     result.n_loci[index] = int((lead == np.arange(len(part))).sum())
     result.n_unclumped[index] = int(np.isin(lead, (ABSENT, AMBIGUOUS)).sum())
     _scatter(part, lead, r, tiers.identity, result.clumps, ancestry)
@@ -584,9 +638,10 @@ def clump_order(abs_z: np.ndarray, shared: np.ndarray) -> np.ndarray:
 
 
 def _clump_slice(
-    part: Slice, identity: Identity, mapped: MappedLDStore
+    part: Slice, identity: Identity, mapped: MappedLDStore, y_mapped: MappedLDStore | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
-    """One clumped Analysis's `lead` and `r`, by offset in its clump slice."""
+    """One clumped Analysis's `lead` and `r`, by offset in its clump slice. Its Y rows go to
+    `y_mapped` when given; a clump never crosses a chromosome, so the two never meet."""
     n = len(part)
     lead = np.full(n, ABSENT, dtype=np.int32)
     r = np.full(n, NO_R, dtype=np.int16)
@@ -594,8 +649,22 @@ def _clump_slice(
     ambiguous = ~part.imputed & identity.ambiguous[part.identity]
     lead[ambiguous] = AMBIGUOUS
     given = np.flatnonzero(~part.imputed & ~ambiguous)
+    on_y = identity.chromosome[part.identity[given]] == "Y"
+    if y_mapped is None:
+        _clump_rows(part, identity, mapped, given, lead, r)
+    else:
+        _clump_rows(part, identity, mapped, given[~on_y], lead, r)
+        _clump_rows(part, identity, y_mapped, given[on_y], lead, r)
+    return lead, r
+
+
+def _clump_rows(
+    part: Slice, identity: Identity, mapped: MappedLDStore, given: np.ndarray,
+    lead: np.ndarray, r: np.ndarray,
+) -> None:
+    """Clump the slice's rows `given` against `mapped`, into `lead` and `r`."""
     if len(given) == 0:
-        return lead, r
+        return
     names = identity.sorted_alid[part.identity[given]]
     if len(set(names)) != len(names):
         raise ValueError(
@@ -613,7 +682,6 @@ def _clump_slice(
     codes = mapped.encoding.quantise(found.r).astype(np.int64) * sign
     lead[present] = leads
     r[present] = codes.astype(np.int16)
-    return lead, r
 
 
 def _scatter(
@@ -644,9 +712,14 @@ def _scatter(
 def group_attribute(
     component: TierComponent, clumps: ComponentClumps, result: ClumpResult,
     ld_stores: Mapping[str, MappedLDStore], created_at: str,
+    y_stores: Mapping[str, MappedLDStore],
 ) -> dict[str, Any]:
-    """The `clumps` attribute of one component's group (§18.1)."""
+    """The `clumps` attribute of one component's group (§18.1). `ld_stores_y` is always written,
+    `{}` when no Y Store was given."""
     return {
+        "ld_stores_y": {
+            ancestry: dict(mapped.identity) for ancestry, mapped in sorted(y_stores.items())
+        },
         **CONFIGURATION_ATTRIBUTE,
         "markers": dict(MARKERS),
         "tier_rows": component.n_rows,
@@ -693,7 +766,8 @@ def _count_column(counts: Sequence[int | None]) -> list[str]:
 
 
 def write_clumps(
-    release: OpenGWASDBStore, result: ClumpResult, ld_stores: Mapping[str, MappedLDStore]
+    release: OpenGWASDBStore, result: ClumpResult, ld_stores: Mapping[str, MappedLDStore],
+    y_stores: Mapping[str, MappedLDStore],
 ) -> None:
     """Write `result` into `release` in place, in §18.1's order. Every manifest stops
     declaring any earlier Clumps first, so a step interrupted anywhere leaves a group no
@@ -705,7 +779,7 @@ def write_clumps(
     created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     for component, clumps in zip(result.components, result.clumps, strict=True):
         _write_group(component, clumps,
-                     group_attribute(component, clumps, result, ld_stores, created_at))
+                     group_attribute(component, clumps, result, ld_stores, created_at, y_stores))
     write_analysis_columns(release.analyses_path, {
         N_LOCI_5E8: _count_column(result.n_loci),
         N_UNCLUMPED_5E8: _count_column(result.n_unclumped),
@@ -733,6 +807,7 @@ class ClumpRun:
     markers: dict[str, int]
     not_clumped: dict[str, Any]
     ld_stores: dict[str, dict[str, Any]]
+    ld_stores_y: dict[str, dict[str, Any]]
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -740,12 +815,18 @@ class ClumpRun:
             "clumped": self.clumped, "n_loci_5e8": self.n_loci_5e8,
             "n_unclumped_5e8": self.n_unclumped_5e8, "markers": self.markers,
             "not_clumped": self.not_clumped, "ld_stores": self.ld_stores,
+            "ld_stores_y": self.ld_stores_y,
         }
 
 
-def clump_store(store_path: str | Path, ld_stores: Mapping[str, str | Path]) -> ClumpRun:
+def clump_store(
+    store_path: str | Path,
+    ld_stores: Mapping[str, str | Path],
+    y_stores: Mapping[str, str | Path] | None = None,
+) -> ClumpRun:
     """Clump the 5e-8 tier of the 0.3.0 Store Release at `store_path` in place, each Analysis
-    against the LD Store its Assigned Ancestry maps to in `ld_stores` (ADR 0106, §18.1).
+    against the LD Store its Assigned Ancestry maps to in `ld_stores` (ADR 0106, §18.1), and
+    its Y rows against its ancestry's Y Store in `y_stores`, where it has one (ADR 0109).
 
     Every refusal comes before anything is written. Running the step again replaces the
     Clumps, the two columns, `overview.html` and the manifest entry whole."""
@@ -757,10 +838,17 @@ def clump_store(store_path: str | Path, ld_stores: Mapping[str, str | Path]) -> 
     refuse_format(release)
     n_analyses = len(ancestries(release))
     components = tier_components(release, n_analyses)
-    opened = open_ld_stores(ld_stores, reference_assembly=release.manifest.reference_assembly)
+    assembly = release.manifest.reference_assembly
+    opened = open_ld_stores(ld_stores, reference_assembly=assembly)
     try:
-        result = compute_clumps(release, opened, tiers=Tiers.read(release, components))
-        write_clumps(release, result, opened)
+        y_opened = open_y_ld_stores(y_stores or {}, opened, reference_assembly=assembly)
+    except BaseException:
+        close_ld_stores(opened)
+        raise
+    try:
+        tiers = Tiers.read(release, components)
+        result = compute_clumps(release, opened, y_stores=y_opened, tiers=tiers)
+        write_clumps(release, result, opened, y_opened)
         return ClumpRun(
             store=str(release.path),
             seconds=time.perf_counter() - started,
@@ -771,8 +859,10 @@ def clump_store(store_path: str | Path, ld_stores: Mapping[str, str | Path]) -> 
             markers=result.markers(),
             not_clumped=result.not_clumped,
             ld_stores={a: m.identity for a, m in opened.items()},
+            ld_stores_y={a: m.identity for a, m in y_opened.items()},
         )
     finally:
+        close_ld_stores(y_opened)
         close_ld_stores(opened)
 
 

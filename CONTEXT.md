@@ -282,6 +282,26 @@ An LD Store holds linkage disequilibrium (LD) per ancestry, in a form that can b
 The published LD of one **Source Panel** on one **Reference Assembly**, after **PC Adjustment**: its **Near Band**, its **Far Pairs**, its **Partner Rows** (0.2.0), its **Variant Set**, its **ALID Index** and its provenance, one per (Source Panel, Reference Assembly) (ADR 0087). It holds no individual-level data. Its aggregate statistics, such as A1 frequencies beside the sample count, carry some risk of membership inference, which the decision to publish LD accepts (ADR 0087).
 _Avoid_: LD panel, LD Reference Panel — the engine's **LD Reference Panel** is the resource reference completion reads to impute, which an LD Store is not; LD matrix, which is one read of an LD Store.
 
+**Y Store**:
+An **LD Store** or a **Genotype Store** of chromosome Y alone, built from one ancestry's males, since only males carry Y and a store has one sample axis and one n (ADR 0109, decisions 5 and 14; HGDP+1kGP's ship as Genotype Stores). Clumping gives an Analysis's Y rows to its ancestry's Y Store and every other row to its ancestry's LD Store (`opengwasdb clump --ld-store-y`; store-format §18.1).
+_Avoid_: male LD Store, chrY panel.
+
+**Ploidy Zone**:
+How many copies of a position each sample carries, from the position alone: diploid (the autosomes and X's PARs, two in everyone), X-hemizygous (X outside its PARs: two in a female, one in a male), Y (Y outside its PARs: one, in males only) and MT (one in everyone). `opengwasdb.variants.ploidy` is the one owner of the zones and their GRCh38 bounds; the builder counts alleles over each zone's copies, so a male's X ALT counts once, and a completion block that crosses a zone boundary is refused (ADR 0109, decision 2).
+_Avoid_: ploidy region, sex chromosome mode.
+
+**Ploidy Record**:
+An LD Store's or Genotype Store's `variant_filters.ploidy`: the non-autosomes it holds, its males and females (null when any kept sample's sex is unknown), the male X coding (`"0/2"`), the X PARs, the haploid MAC floor and, for a converted Y or MT fileset, its **Conversion Record**'s counts (`conversions`). An autosomal store has none. Its keys are the `Ploidy` TypedDict (`opengwasdb.ld.format`); `provenance.ploidy` holds it to the chromosomes the store holds, and a **Y Store** is judged by it (ld-store §7, ADR 0109, decision 8).
+_Avoid_: sex record, ploidy metadata.
+
+**Conversion Record**:
+What `opengwasdb ld convert` writes beside a Y or MT fileset, `<prefix>.conversion.json`: the owner's rule and its thresholds, every step's drops (records by count, variants by ID, samples by IID) and the **Effective Keep** with its SHA-256. A build of the fileset copies its counts and hashes, never an IID, into the **Ploidy Record**, and refuses a Y or MT fileset that has none, or one converted for other samples (ADR 0109, decision 13).
+_Avoid_: conversion log — plink2's logs are not the record.
+
+**Effective Keep**:
+The samples a converted Y or MT fileset holds after the owner's rule, `<prefix>.keep`: for Y, the keep file's males less those the 2% male cut drops; for MT, the keep file less the samples with no chrM call. The Y or MT store is built with it, and a build with any other samples is refused, since the drops were counted over these (ADR 0109, decision 13).
+_Avoid_: the keep file — that is the panel's unrelated keep the conversion starts from.
+
 **Genotype Store**:
 A public Source Panel's existing pgen filesets plus a local sidecar holding its Variant Set, PC-adjustment data and provenance. LD is computed on the host with the same Pair Answers and Refusals as an LD Store; publishing the genotypes is a separate decision (owner, opengwas/ogld#18, 20–21 November 2026; ADR 0100). ogquery reads one, behind its `genotype` extra and from a local path only (opengwas/ogquery#11); opengwasdb builds and validates it, and `opengwasdb[ld-build]` installs that extra.
 _Avoid_: genotype cache — decoded calls are not retained.

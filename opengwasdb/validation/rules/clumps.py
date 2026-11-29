@@ -44,6 +44,7 @@ from opengwasdb.clumps import (
     close_ld_stores,
     compute_clumps,
     open_ld_stores,
+    open_y_ld_stores,
     read_clumps,
 )
 from opengwasdb.model.analyses import CLUMP_COUNT_COLUMNS, N_LOCI_5E8, N_UNCLUMPED_5E8
@@ -72,6 +73,16 @@ STRUCTURE = "clumps.structure"
 #: How many clumped Analyses `clumps.reclump` re-clumps, at most; the seed is the run's
 #: `fidelity_seed`.
 RECLUMP_ANALYSES = 25
+
+#: The attribute's Y Stores, by ancestry (§18.1, ADR 0109). This and `Y_ENTRY_KEYS` are copies
+#: of what ogquery v0.7.0 defines; import its names instead when the engine's pin moves to
+#: >= 0.7 with epic #508's run (0.6.0 is #508's breaking index-space release).
+Y_STORES = "ld_stores_y"
+#: An `ld_stores_y` entry's keys: an `ld_stores` entry's, without the row counts, which the
+#: ancestry's `ld_stores` entry holds for all its Analyses' rows, Y's among them (§18.1).
+Y_ENTRY_KEYS = CLUMPS_ENTRY_KEYS - {
+    "analyses", "rows_clumped", "rows_absent", "rows_ambiguous", "indel_rows_by_sorted_spelling",
+}
 
 
 
@@ -112,6 +123,8 @@ class _View:
     clumps: list[TierClumps]
     ancestry: list[str]
     entries: dict[str, Any]
+    #: The `ld_stores_y` entries: each ancestry's Y Store, if it has one.
+    y_entries: dict[str, Any]
 
     def component(self, label: str) -> int:
         return [component.label for component in self.tiers.components].index(label)
@@ -166,6 +179,7 @@ def _read_view(root: Target) -> _View | None:
         clumps=clumps,
         ancestry=ancestries(root.store),
         entries=dict(clumps[0].attribute.get("ld_stores", {})),
+        y_entries=dict(clumps[0].attribute.get(Y_STORES, {})),
     )
 
 
@@ -278,8 +292,10 @@ def structure(target: Target) -> Iterator[str]:
         return
     attribute = dict(default.attrs[CLUMPS_ATTRIBUTE])
     yield from _attribute_problems(attribute, n_rows)
+    assembly = target.store.manifest.reference_assembly
     for ancestry, entry in sorted(dict(attribute.get("ld_stores", {})).items()):
-        yield from _entry_problems(ancestry, entry, target.store.manifest.reference_assembly)
+        yield from _entry_problems(f"ld_stores[{ancestry!r}]", entry, assembly, CLUMPS_ENTRY_KEYS)
+    yield from _y_entry_problems(attribute, assembly)
 
 
 def _attribute_problems(attribute: dict[str, Any], n_rows: int) -> Iterator[str]:
@@ -291,16 +307,40 @@ def _attribute_problems(attribute: dict[str, Any], n_rows: int) -> Iterator[str]
             yield f"the {CLUMPS_ATTRIBUTE} attribute's {key} is {attribute[key]!r}, not {value!r}"
 
 
-def _entry_problems(ancestry: str, entry: dict[str, Any], assembly: str) -> Iterator[str]:
-    lacking = sorted(CLUMPS_ENTRY_KEYS - set(entry))
+def _entry_problems(
+    where: str, entry: dict[str, Any], assembly: str, keys: frozenset[str]
+) -> Iterator[str]:
+    lacking = sorted(keys - set(entry))
     if lacking:
-        yield f"ld_stores[{ancestry!r}] lacks {lacking}"
+        yield f"{where} lacks {lacking}"
     if entry.get("r2") != entry.get("t_far"):
-        yield (f"ld_stores[{ancestry!r}]'s r2 {entry.get('r2')} is not its t_far "
-               f"{entry.get('t_far')}")
+        yield f"{where}'s r2 {entry.get('r2')} is not its t_far {entry.get('t_far')}"
     if entry.get("reference_assembly") != assembly:
-        yield (f"ld_stores[{ancestry!r}] is reference assembly "
-               f"{entry.get('reference_assembly')}, the release {assembly}")
+        yield (f"{where} is reference assembly {entry.get('reference_assembly')}, the release "
+               f"{assembly}")
+
+
+def _y_entry_problems(attribute: dict[str, Any], assembly: str) -> Iterator[str]:
+    """Each Y Store is recorded as an LD Store is, for an ancestry that has an LD Store, and
+    codes r at that store's `r_scale`, so an Analysis's codes share one scale (ADR 0109).
+
+    An absent `ld_stores_y` is valid: the group was clumped with no Y Store, as every Store
+    clumped before #519 was, so its Y rows are absent, which `clumps.greedy` holds (§18.1)."""
+    if Y_STORES not in attribute:
+        return
+    if not isinstance(attribute[Y_STORES], dict):
+        yield (f"the {CLUMPS_ATTRIBUTE} attribute's {Y_STORES} is {attribute[Y_STORES]!r}, "
+               "not an object ({} where no ancestry has a Y Store)")
+        return
+    entries = dict(attribute.get("ld_stores", {}))
+    for ancestry, entry in sorted(attribute[Y_STORES].items()):
+        where = f"{Y_STORES}[{ancestry!r}]"
+        yield from _entry_problems(where, entry, assembly, Y_ENTRY_KEYS)
+        if ancestry not in entries:
+            yield f"{where} is a Y Store for an ancestry with no ld_stores entry"
+        elif entry.get("r_scale") != entries[ancestry].get("r_scale"):
+            yield (f"{where}'s r_scale {entry.get('r_scale')} is not its ancestry's LD Store's "
+                   f"{entries[ancestry].get('r_scale')}")
 
 
 # ── clumps.markers ───────────────────────────────────────────────────────────
@@ -349,7 +389,8 @@ def greedy(target: Target) -> Iterator[str]:
         if not len(rows):
             continue
         problem = _lead_problem(view, index, lead, rows) or \
-            _reach_problem(view, index, lead, rows, view.entries[assigned])
+            _reach_problem(view, index, lead, rows, view.entries[assigned],
+                           view.y_entries.get(assigned))
         if problem:
             yield f"{ids[index]}: {problem}"
 
@@ -372,9 +413,11 @@ def _lead_problem(view: _View, index: int, lead: np.ndarray, rows: np.ndarray) -
 
 
 def _reach_problem(
-    view: _View, index: int, lead: np.ndarray, rows: np.ndarray, entry: dict[str, Any]
+    view: _View, index: int, lead: np.ndarray, rows: np.ndarray, entry: dict[str, Any],
+    y_entry: dict[str, Any] | None = None,
 ) -> str | None:
-    """A member out of its lead's reach, or an r a lead or member cannot have."""
+    """A member out of its lead's reach, or an r a lead or member cannot have; a Y row's r2
+    is its ancestry's Y Store's, where it has one."""
     leads = lead[rows]
     ident = view.tiers.slice(index).identity
     chrom = view.tiers.identity.chromosome[ident]
@@ -387,9 +430,32 @@ def _reach_problem(
     own = leads == rows
     if (r[rows[own]] != scale).any():
         return f"a lead's r is not +{scale}"
-    if ((r[rows[~own]] / scale) ** 2 <= float(entry["r2"])).any():
-        return f"a member's r² is not above its entry's r2 {entry['r2']}"
+    unstored = unstored_y(chrom[rows], y_entry)
+    if unstored:
+        return unstored
+    r2 = member_r2(chrom[rows], entry, y_entry)
+    if ((r[rows[~own]] / scale) ** 2 <= r2[~own]).any():
+        return f"a member's r² is not above its entry's r2 {entry['r2']} (its Y Store's on Y)"
     return None
+
+
+def unstored_y(chromosome: np.ndarray, y_entry: dict[str, Any] | None) -> str | None:
+    """A clumped Y row where its ancestry records no Y Store: the LD Store holds no Y, so its
+    Y rows are absent (an `ld_stores_y` absent or without the ancestry; §18.1)."""
+    if y_entry is None and (chromosome == "Y").any():
+        return "a Y row clumped where its ancestry records no Y Store; its Y rows are absent"
+    return None
+
+
+def member_r2(
+    chromosome: np.ndarray, entry: dict[str, Any], y_entry: dict[str, Any] | None
+) -> np.ndarray:
+    """The r2 each clumped row's member must be above: its ancestry's LD Store's, and on Y its
+    Y Store's, where it has one (§18.1, ADR 0109)."""
+    r2 = np.full(len(chromosome), float(entry["r2"]))
+    if y_entry is not None:
+        r2[chromosome == "Y"] = float(y_entry["r2"])
+    return r2
 
 
 # ── clumps.ancestry ──────────────────────────────────────────────────────────
@@ -527,21 +593,79 @@ def reclump(target: Target) -> Iterator[str]:
 
 def _reclumped(target: Target, view: _View) -> _Reclump:
     """A seeded sample of the clumped Analyses whose ancestry was given, re-clumped."""
-    root = target.outer_release()
     seed = target.options.fidelity_seed
     given = dict(target.options.ld_stores or {})
     problems = [f"--ld-store {a} has no ld_stores entry to check"
                 for a in given if a not in view.entries]
-    opened = _open_given(given, view, root.store.manifest.reference_assembly, problems)
+    assembly = target.outer_release().store.manifest.reference_assembly
+    opened = _open_given(given, view, assembly, problems)
     if opened is None:
         return _Reclump(problems, None, [], seed)
     try:
-        problems += _provenance_problems(opened, view.entries)
-        sample = _sample([k for k, a in enumerate(view.ancestry) if a in opened], seed)
-        result = compute_clumps(root.store, opened, tiers=view.tiers, analyses=sample)
+        return _reclump_opened(target, view, opened, problems)
     finally:
         close_ld_stores(opened)
+
+
+def _reclump_opened(
+    target: Target, view: _View, opened: dict[str, MappedLDStore], problems: list[str]
+) -> _Reclump:
+    """The re-clump against the given LD Stores, opened, and their ancestries' Y Stores."""
+    root = target.outer_release()
+    seed = target.options.fidelity_seed
+    y_opened = _open_given_y(target, view, opened, root.store.manifest.reference_assembly,
+                             problems)
+    if y_opened is None:
+        return _Reclump(problems, None, [], seed)
+    try:
+        problems += _provenance_problems(opened, view.entries)
+        problems += _provenance_problems(y_opened, view.y_entries, "--ld-store-y")
+        sample = _sample(_reclumpable(view, opened, y_opened), seed)
+        result = compute_clumps(root.store, opened, y_stores=y_opened, tiers=view.tiers,
+                                analyses=sample)
+    finally:
+        close_ld_stores(y_opened)
     return _Reclump(problems, result, sample, seed)
+
+
+def _reclumpable(
+    view: _View, opened: Mapping[str, MappedLDStore], y_opened: Mapping[str, MappedLDStore]
+) -> list[int]:
+    """The Analyses whose ancestry was given its LD Store, and its Y Store where one is
+    recorded."""
+    ready = {a for a in opened if a not in view.y_entries or a in y_opened}
+    return [k for k, a in enumerate(view.ancestry) if a in ready]
+
+
+def _open_given_y(
+    target: Target, view: _View, opened: Mapping[str, MappedLDStore], assembly: str,
+    problems: list[str],
+) -> dict[str, MappedLDStore] | None:
+    """The given Y Stores of ancestries given an LD Store, opened. None, with the refusal added
+    to `problems`, when one is refused."""
+    given = dict(target.options.ld_stores_y or {})
+    problems += _y_given_problems(given, view, opened)
+    try:
+        return open_y_ld_stores(
+            {a: p for a, p in given.items() if a in view.y_entries and a in opened}, opened,
+            reference_assembly=assembly,
+        )
+    except ClumpRefusal as exc:
+        problems.append(str(exc))
+        return None
+
+
+def _y_given_problems(
+    given: Mapping[str, str | Path], view: _View, opened: Mapping[str, MappedLDStore]
+) -> list[str]:
+    """A Y Store given with no entry; and an ancestry whose recorded Y Store is not given,
+    which is not re-clumped (its Y rows would come back absent)."""
+    unrecorded = [f"--ld-store-y {a} has no {Y_STORES} entry to check"
+                  for a in given if a not in view.y_entries]
+    ungiven = [f"{Y_STORES} records a Y Store for {a}, and no --ld-store-y {a} was given, so "
+               "its Analyses are not re-clumped" for a in opened
+               if a in view.y_entries and a not in given]
+    return unrecorded + ungiven
 
 
 def _open_given(
@@ -558,7 +682,7 @@ def _open_given(
 
 
 def _provenance_problems(
-    opened: Mapping[str, MappedLDStore], entries: Mapping[str, Any]
+    opened: Mapping[str, MappedLDStore], entries: Mapping[str, Any], option: str = "--ld-store"
 ) -> list[str]:
     """Each given LD Store whose recomputed digest is not the one its entry records."""
     problems = []
@@ -566,7 +690,7 @@ def _provenance_problems(
         recorded = entries[assigned].get("provenance_sha256")
         digest = mapped.identity["provenance_sha256"]
         if digest != recorded:
-            problems.append(f"--ld-store {assigned} {mapped.location} is not the LD Store "
+            problems.append(f"{option} {assigned} {mapped.location} is not the LD Store "
                             f"recorded: provenance_sha256 {digest}, recorded {recorded}")
     return problems
 

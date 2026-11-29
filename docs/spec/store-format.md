@@ -183,7 +183,7 @@ decisions (epic #450). The ticket that moved a component to its class is in the 
 | `data.zarr` `top_hits/<tier>/` `variant_index`, `analysis_index`, `analysis_offsets`, `z`, `se`, `eaf`, `imputed` (Top-Hit Index) | every release | Store Reader | read (accelerator) | — |
 | `data.zarr` `indexed_subsets/<name>/` | Dense, optional | Store Reader | read (accelerator, optional; §10b) | — |
 | `data.zarr` `rho/` | Dense, optional; a Hybrid's Dense Component, optional (`dense/data.zarr/rho`, with `overflow_only`); no release carries one | Store Reader | read, optional: ships only once the Store Reader reads it | #496 |
-| `data.zarr` `top_hits/p_5e_08/clumps/default/` `lead`, `r` (the Clumps, §18.1) | every layout, optional, from 0.3.0; no release carries them yet | validation, through the Store Reader's `TopHitTier.clumps` (#418); no query yet: the Top-Hit Query from #419 | read (accelerator, optional, with the LD Store it needs recorded; ADR 0106 §11): ships only once a query reads it (#419) | #418, #419, #420 |
+| `data.zarr` `top_hits/p_5e_08/clumps/default/` `lead`, `r` (the Clumps, §18.1) | every layout, optional, from 0.3.0; 15 published Stores carry them (OGS-00006, 00009, 00011–00017, 00024–00027, 00032 and 00033), clumped before #519 and so without `ld_stores_y`, which means their Y rows are absent (§18.1, ADR 0109 decision 5) | validation, through the Store Reader's `TopHitTier.clumps` (#418); no query yet: the Top-Hit Query from #419 | read (accelerator, optional, with the LD Store it needs recorded; ADR 0106 §11): ships only once a query reads it (#419) | #418, #419, #420 |
 | `data.zarr` `on_panel` (Reference Panel Membership) | Dense Reference-Completed | validator only | provenance | — |
 | `data.zarr` `top_hits/<tier>/abs_z`, `p_value` | every 0.2 release; none from 0.3.0 | validator only (0.2: `top_hits.abs_z` holds them to what `z` implies) | dropped: the validator recomputes them from `z` | #471 |
 | `variant_rsid_bytes.npy`, `variant_rsid_rows.npy` | every release | Store Reader (rsID lookup; from 0.3.0, inverted, a row's rsID) | read (and inverted, for the rsID of a row) | #469 |
@@ -2587,6 +2587,17 @@ If EAF is emitted for imputed associations, the LD Reference Panel MUST provide 
 
 The Store Release reference assembly MUST match the LD Reference Panel reference assembly.
 
+**X, Y and MT blocks** (ADR 0109). A panel MAY hold blocks under `ld_dir/{ancestry}/X/`, `Y/` and
+`MT/`. Each block MUST lie in one ploidy zone (`opengwasdb.variants.ploidy`): GRCh38's PAR1
+(X:10,001–2,781,479) and PAR2 (X:155,701,383–156,030,895) each in their own blocks, apart from
+non-PAR X. A completion MUST refuse, when it reads it, a block whose extent crosses a PAR boundary,
+or a Y block whose extent holds one of Y's PARs (Y:10,001–2,781,479, Y:56,887,903–57,217,415), whose
+variants are on X, naming the block: the SE model scales by 2·EAF·(1 − EAF), a factor that cancels within a block only
+when every variant in it carries one ploidy model. A PAR variant is on `X`, never under a PAR label.
+A block's `EAF` on X, Y or MT is the frequency over allele copies — a male's non-PAR X counts once,
+every Y and MT copy once — and its LD is computed with a male's one X copy coded 0/2. A Y block is
+estimated from males alone.
+
 A panel names its variants by an id whose two alleles are sorted, whatever the
 genome's reference: every panel on the IEU host writes its 13.1 M indels that
 way (issue #381). A panel indel is placed (§4) only by a reference the panel
@@ -2927,6 +2938,17 @@ to `LDStore.clump` (`ogquery.ld.query.ldstore`, ld-store §9) against its ancest
 Store, at r2 equal to that store's recorded `t_far` and kb 10,000 (W = 10,000,000 bp): a row
 joins a lead at r̂² > r2 and d < W, plink2's edges.
 
+- **Y Store.** The mapping may also give an ancestry a Y Store (`opengwasdb clump --ld-store-y
+  ANCESTRY=PATH`; ADR 0109 decisions 5 and 14): a males-only LD Store **or Genotype Store**
+  holding chromosome Y alone, since a store has one sample axis and one n (HGDP+1kGP's Y Stores
+  are Genotype Stores). `ld_stores_y` records its `kind`. Its Analyses' chromosome Y rows are given to the Y Store,
+  at r2 equal to its `t_far`, and every other row to the ancestry's LD Store; a clump never
+  crosses a chromosome, so the two never meet. The step refuses a Y Store for an ancestry it maps
+  no LD Store to, one whose `variant_filters.ploidy` does not record chromosomes `["Y"]` and no
+  female (ld-store §7), and one whose `r_scale` is not its ancestry's LD Store's, so an Analysis's
+  r codes keep one scale (*`r`*, below). Without a Y Store, Y rows are absent from the LD Store,
+  which holds no Y, and are marked −1.
+
 - **Order.** |z| descending, ties by Store Variant Index ascending; never raw p, which
   underflows to 0 past |z| ≈ 38. A 0.3.0 tier stores `z` and no `abs_z` (§18), so |z| is taken
   from `z` through `top_hits.recomputed_abs_z_and_p` (`opengwasdb/top_hits.py`), the |z|
@@ -2968,7 +2990,7 @@ joins a lead at r̂² > r2 and d < W, plink2's edges.
 | value | meaning |
 |---|---|
 | k ≥ 0 | the offset of the row's Clump Lead in its Analysis's clump slice; its own offset when the row is a Clump Lead |
-| −1 | **absent**: an observed row of a clumped Analysis whose variant the LD Store does not hold (an Absent variant, ld-store §8), off its Variant Set or not a variant it spells; chromosome X, Y and MT rows of an autosomal LD Store among them |
+| −1 | **absent**: an observed row of a clumped Analysis whose variant the LD Store does not hold (an Absent variant, ld-store §8), off its Variant Set or not a variant it spells; chromosome X, Y and MT rows of an autosomal LD Store among them, and the Y rows of an ancestry with no Y Store |
 | −2 | **imputed**: an imputed row of a clumped Analysis; never clumped, since an imputed z comes from the observed ones through LD |
 | −3 | **ambiguous**: an observed row whose identity is ambiguous (above) |
 | −4 | **not clumped**: every row, observed or imputed, of an Analysis that was not clumped |
@@ -3002,6 +3024,7 @@ Hybrid's two components each record their own rows' counts.
 | `join` | string | `"r2_gt_distance_lt"`: r̂² > r2 and d < W (ld-store §9) |
 | `markers` | object | `{"absent": -1, "imputed": -2, "ambiguous": -3, "not_clumped": -4}` |
 | `ld_stores` | object | one entry per Assigned Ancestry clumped, keyed by its `assigned_ancestry` value (below) |
+| `ld_stores_y` | object, optional | one entry per ancestry given a Y Store, keyed as `ld_stores` is: the Y Store's identity (below); `{}` where none was given. The step always writes it (from #519). A group without it, as the 15 Stores clumped before #519 are, was clumped with no Y Store: its Y rows are absent, which `clumps.greedy` holds (ADR 0109, decision 5) |
 | `not_clumped` | object | the Analyses not clumped, by reason: `no_assigned_ancestry` (int, a blank `assigned_ancestry`) and `no_ld_store` (object: per `assigned_ancestry` value the mapping did not hold, the count of its Analyses, an int) |
 | `opengwasdb` | string | the package version that wrote the component, the LD engine included |
 | `created_at` | string | ISO 8601 UTC |
@@ -3031,6 +3054,10 @@ itself; LD Stores have no release id (ADR 0106 §4).
 | `rows_absent` | int | of those, rows marked −1 |
 | `rows_ambiguous` | int | rows of this component marked −3 |
 | `indel_rows_by_sorted_spelling` | int | of `rows_clumped`, indel rows looked up by a sorted spelling an insertion and a deletion share |
+
+An `ld_stores_y` entry holds the keys of an `ld_stores` entry from `name` to `r2`, read the same
+way from the Y Store, and no row counts: the ancestry's `ld_stores` entry counts every row of its
+Analyses, the Y rows among them. Its `r2` is the r² its Y rows were clumped at, its own `t_far`.
 
 **Reading.** The Store Reader reads the Clumps, `TopHitTier.clumps` beside `TopHitTier.read`
 (`ogquery/top_hits.py`), which reads the tier they are parallel to: `lead`, `r`
@@ -3463,12 +3490,12 @@ change to this table, which the test suite holds to the registry, in its order.
 | `top_hits.eaf` | grid, sequence | fold | every tier cell's EAF equals the decoded plane's |
 | `top_hits.complete` | grid, sequence | fold | a tier holds every cell whose \|z\| clears its cutoff |
 | `clumps.declared` | release | check | the manifest declares `clumps` exactly when a 5e-8 tier holds `clumps/default/`, in each component of a Hybrid alike; `default` is the only configuration; the release is 0.3.0; `analyses.tsv` has `n_loci_5e8` and `n_unclumped_5e8` exactly when it declares `clumps`. Catches the group an interrupted step leaves undeclared, columns without the arrays they count, and Clumps on a release of a format no clumping step writes |
-| `clumps.structure` | grid, sequence | check | `lead` is `int32` and `r` `int16`, each as long as the tier and its attribute's `tier_rows` (a rewritten tier takes `clumps/` with it, `write_index`; this rule catches arrays copied in beside a tier of another length); the `clumps` attribute holds every key §18.1 requires, `kb` 10000, the markers §18.1 lists, and each `ld_stores` entry's `r2` equal to its `t_far` and its `reference_assembly` equal to the release's. Catches a dropped row, a tier rewritten under old arrays, and a threshold, window or assembly other than the configuration's |
+| `clumps.structure` | grid, sequence | check | `lead` is `int32` and `r` `int16`, each as long as the tier and its attribute's `tier_rows` (a rewritten tier takes `clumps/` with it, `write_index`; this rule catches arrays copied in beside a tier of another length); the `clumps` attribute holds every key §18.1 requires, `kb` 10000, the markers §18.1 lists, and each `ld_stores` entry's `r2` equal to its `t_far` and its `reference_assembly` equal to the release's; `ld_stores_y`, where it is there, is an object, and each of its entries holds an `ld_stores` entry's identity keys, with `r2` equal to its `t_far`, the release's assembly, an `ld_stores` entry for its ancestry and that entry's `r_scale` (ADR 0109). Catches a dropped row, a tier rewritten under old arrays, a threshold, window or assembly other than the configuration's, and a Y Store that could not have clumped its ancestry's Y rows |
 | `clumps.markers` | grid, sequence | check | within each clumped Analysis, −2 exactly on the tier's imputed rows; −3 exactly on the rows whose variant is an indel sharing its sorted spelling with another variant of the shared Variant Axis; `r` is −32768 exactly where `lead` is negative, and within ±`r_scale` elsewhere. Catches an imputed row clumped, an ambiguous indel looked up, and a marked row given an r |
-| `clumps.greedy` | release | check | every row with lead L ≥ 0 names a row L of its Analysis's clump slice (across both components of a Hybrid, so a release rule) with `lead[L] = L`, observed, preceding it by \|z\| (from `z`) descending then shared Store Variant Index, on its chromosome and less than 10,000,000 bp away; a lead's `r` is +`r_scale`; a member's (`r` / `r_scale`)² exceeds its entry's `r2`. Catches a lead weaker than its member, which ordering by raw p gives where p underflows, and a member outside the window or under r2 |
+| `clumps.greedy` | release | check | every row with lead L ≥ 0 names a row L of its Analysis's clump slice (across both components of a Hybrid, so a release rule) with `lead[L] = L`, observed, preceding it by \|z\| (from `z`) descending then shared Store Variant Index, on its chromosome and less than 10,000,000 bp away; a lead's `r` is +`r_scale`; a member's (`r` / `r_scale`)² exceeds its entry's `r2`, on Y its ancestry's `ld_stores_y` entry's where it has one; and no Y row is clumped (lead ≥ 0) for an ancestry with no `ld_stores_y` entry, `ld_stores_y` absent included. Catches a lead weaker than its member, which ordering by raw p gives where p underflows, and a member outside the window or under r2 |
 | `clumps.ancestry` | release | check | an Analysis's rows are all −4 exactly when its `assigned_ancestry` is blank or not a key of `ld_stores`, and its `n_loci_5e8` and `n_unclumped_5e8` are blank exactly then; `not_clumped` counts those Analyses by reason. Catches an Analysis with no LD Store counted as 0, and one with an LD Store left unclumped |
 | `clumps.counts` | release | check | for each clumped Analysis, `n_loci_5e8` equals its rows whose `lead` is their own offset and `n_unclumped_5e8` its rows marked −1 or −3, both non-negative integers with `n_loci_5e8 + n_unclumped_5e8 ≤ n_hits_5e8`; a Hybrid's, in its one `analyses.tsv`, count both components' rows; each entry's `rows_absent` and `rows_ambiguous` equal the markers' counts. Catches counts that disagree with the arrays they count, imputed rows counted as unclumped, a Hybrid that counts one component, and more loci than hits |
-| `clumps.reclump` | grid, sequence | check | runs only when `validate` is given the LD Stores (`--ld-store ANCESTRY=PATH`), and is recorded as not run otherwise, which is not a pass. Each given store's recomputed `provenance_sha256` equals its entry's; and for a seeded sample of clumped Analyses (at most 25 of those whose ancestry was given, drawn with the run's fidelity seed, `validate --fidelity-seed`, 0 unless given), clumped again from that LD Store as §18.1 says, `lead` and `r` agree row for row. The finding names the seed and the sample. It re-clumps with the step's own code (`opengwasdb.clumps.compute_clumps`), so it catches arrays changed after they were written, or clumped against another LD Store, not a defect in the step itself, which would write and re-derive the same wrong arrays; `clumps.greedy` and the tests' independent re-clump are the checks of the step. Catches the wrong LD Store, an absent row made its own lead, a present row marked absent, and a sign not flipped where a translated indel's A1 swaps |
+| `clumps.reclump` | grid, sequence | check | runs only when `validate` is given the LD Stores (`--ld-store ANCESTRY=PATH`, and each recorded Y Store with `--ld-store-y ANCESTRY=PATH`), and is recorded as not run otherwise, which is not a pass. An ancestry whose recorded Y Store is not given is not re-clumped, and the finding says so. Each given store's recomputed `provenance_sha256` equals its entry's; and for a seeded sample of clumped Analyses (at most 25 of those whose ancestry was given, drawn with the run's fidelity seed, `validate --fidelity-seed`, 0 unless given), clumped again from that LD Store as §18.1 says, `lead` and `r` agree row for row. The finding names the seed and the sample. It re-clumps with the step's own code (`opengwasdb.clumps.compute_clumps`), so it catches arrays changed after they were written, or clumped against another LD Store, not a defect in the step itself, which would write and re-derive the same wrong arrays; `clumps.greedy` and the tests' independent re-clump are the checks of the step. Catches the wrong LD Store, an absent row made its own lead, a present row marked absent, and a sign not flipped where a translated indel's A1 swaps |
 | `by_variant.sample` | sequence | check | sampled index cells hold the codes and exact values the sequence holds |
 | `completion.quality_table` | grid, sequence | check | the `completion_quality` table is complete and names real Analyses |
 | `completion.n_missing_column` | grid, sequence | check | `analyses.tsv` carries `completion_n_imputed_total` and `completion_n_missing_total`; the rules judging each total skip a table without it |

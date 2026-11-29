@@ -77,9 +77,10 @@ per (**Source Panel**, **Reference Assembly**) (ADR 0087, decision 1).
 ```
 
 `<chrom>` is the engine's canonical chromosome label (`1`–`22`, `X`, `Y`, `MT`, no `chr` prefix).
-The format allows every one of them. For now a builder builds autosomes only and refuses a record
-on X, Y, a PAR or MT, because the diploid dosage model has no rule for a male's hemizygous
-genotypes (ADR 0088, decision 9). Each chromosome of the Variant Set has its own `near/<chrom>`,
+The format allows every one of them, and a builder builds them all with their ploidy
+(`docs/spec/build-inputs.md` §2; ADR 0109, superseding ADR 0088 decision 9): a PAR variant is on
+`X`, never under a PAR label, and Y is built from males alone. Holding X, Y or MT is not a format
+version change: no array's dtype, encoding or meaning changes (§13); `variant_filters` records it. Each chromosome of the Variant Set has its own `near/<chrom>`,
 `far/<chrom>` and, from 0.2.0, `partners/<chrom>` groups. No component crosses a
 chromosome, so per-chromosome
 arrays lose nothing. They also let a builder
@@ -655,7 +656,25 @@ when it is created, since it thresholds as rows arrive, and refuses a producer's
 | `panel.n` | int | samples the LD was computed from |
 | `panel.samples_sha256` | string or null | SHA-256 of the sorted sample identifiers, one per line; null only for an `ld_matrix` source that does not publish them. The identifiers themselves stay with the Source Panel |
 | `reference_assembly` | string | the engine's Reference Assembly, such as `"GRCh38"` |
-| `variant_filters` | object | the build's variant filters and their values, as `docs/spec/build-inputs.md` §6 applies them: `filter` (array of strings, the FILTER values that pass: `["PASS", "."]`), `mac_min` (int, default 20), `info_min` (float, or null when no INFO floor was applied, as for a sequenced panel) and `autosomes_only` (bool, true: a record off chromosomes 1–22 is refused, §1). A zero-variance variant is dropped with no setting to record, and counted in `variants_dropped`. Biallelic records are the conversion's job, so no filter sees a multi-allelic one. There is no call-rate filter: a build refuses an input with any missing call |
+| `variant_filters` | object | the build's variant filters and their values, as `docs/spec/build-inputs.md` §6 applies them: `filter` (array of strings, the FILTER values that pass: `["PASS", "."]`), `mac_min` (int, default 20), `info_min` (float, or null when no INFO floor was applied, as for a sequenced panel) and `autosomes_only` (bool: true when the Variant Set is chromosomes 1–22 alone). A store holding
+X, Y or MT records `autosomes_only` false and `ploidy` (object; ADR 0109; typed
+`opengwasdb.ld.format.Ploidy`): `chromosomes` (the X, Y and MT it holds, in its order),
+`sex_source`, `males` and `females` (ints, the kept samples' counts; `females` is 0 when it holds
+Y; both null, never 0, when the psam does not give every kept sample's sex, which only a store of
+MT alone may lack, and for an `ld_matrix` source whose producer publishes no split),
+`male_x_coding` (`"0/2"`: a male's one X copy is written as
+a homozygote), `x_pars_grch38` (`[[10001, 2781479], [155701383, 156030895]]`) and `mac_min_haploid`
+(int, the MAC floor on Y and MT). An import also records `male_x_coding_evidence`: why the
+producer's X is the 0/2 coding (for Pan-UKB, what its published code does, against its page). A
+build from a Y or MT fileset records `conversions` (a Y or MT fileset that `opengwasdb ld convert`
+did not make has no conversion record, and its build is refused, naming the file): by each such
+pgen's file name, what its conversion did (`opengwasdb.ld.format.Conversion`: the `chromosome`,
+`rule`, `mac_min`, `site_missing_max` and `male_missing_max` (strings such as `"5%"`, null for MT),
+then in the rule's order the counts `records`, `not_passing`, `below_mac_across_all_samples`,
+`universe`, `site_cut`, `male_cut`, `uncovered` (MT's samples with no chrM call; null for Y),
+`incomplete` and `below_mac`, the fileset's `variants` and `samples`, and its effective keep's
+`keep_sha256` and `samples_sha256`); counts and hashes only, never a sample identifier. An
+autosome store has no `ploidy`. A zero-variance variant is dropped with no setting to record, and counted in `variants_dropped`. Biallelic records are the conversion's job, so no filter sees a multi-allelic one. There is no call-rate filter: a build refuses an input with any missing call |
 | `variants_dropped` | object | count per reason a variant passing the filters was dropped: at least `zero_variance` and `duplicate_reversed_indel` (int each; the latter is `docs/spec/build-inputs.md` §6's rule, from the engine's ADR 0072) |
 | `n_variants` | int | rows of `variants/` |
 | `near_bp` | int | the distance up to which the store holds every pair: 3000000 |
@@ -1339,6 +1358,7 @@ lists the names in this order, and `ogld.validate` returns findings keyed by the
 | `provenance.encoding` | `format_version` is one this package reads, and `encoding` is one it implements: exactly the four keys, `int16`, −32768 reserved, `half_to_even`, and a whole `r_scale` from 1 to 32767 (§3). A reader refuses any other before decoding (§13) |
 | `provenance.distances` | `near_bp` is 3,000,000, and `near_bp` < `far_bp` ≤ 10,000,000 |
 | `provenance.threshold` | `adjustment.k` equals the number of `adjustment.covariates`. When a PC File was read (`pc_file` is not null), `k_min` ≤ k ≤ `k_target`; when none was, `k_min` is null, and a `genotypes` source has k = `k_target` = 0. An `ld_matrix` source has `k_target` null. `t_far` equals max(0.001, q / (n − k − 1)) recomputed from provenance, with n − k − 1 > q (so t_far < 1); and `far_code_floor` equals its value recomputed at the recorded scale |
+| `provenance.ploidy` | `variant_filters` says what the store holds: an autosome store records `autosomes_only` true and no `ploidy`; a store holding X, Y or MT records `autosomes_only` false and a `ploidy` object whose `chromosomes` are exactly those it holds, with every key typed, `male_x_coding` `"0/2"`, GRCh38's PARs, and `females` 0 when it holds Y (§7; ADR 0109). A store of X counted by diploid arithmetic passes every other rule |
 | `variants.chromosomes` | the `chromosomes` ranges are in chromosome order, contiguous and cover every row |
 | `variants.order` | positions ascend within each chromosome, ties broken by ALID ascending, with no repeated ALID |
 | `variants.identity` | each `alid` is the identity function's ALID for its chromosome, position, `a1` and `a2` (ogld#3) |

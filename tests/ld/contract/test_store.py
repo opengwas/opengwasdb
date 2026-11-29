@@ -644,6 +644,10 @@ BREAKERS: dict[str, Callable[[Path], None]] = {
     "provenance.distances": edit_provenance(lambda p: p.update(far_bp=12_000_000)),
     # records t_far 0.02 for n = 771, k = 10
     "provenance.threshold": edit_provenance(lambda p: p.update(t_far=0.02)),
+    # an autosome store that says it is not autosomes-only (ADR 0109)
+    "provenance.ploidy": edit_provenance(
+        lambda p: p["variant_filters"].update(autosomes_only=False)
+    ),
     # gives chr22's range a gap
     "variants.chromosomes": lambda store: edit_json(
         store,

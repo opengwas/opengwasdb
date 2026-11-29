@@ -14,12 +14,13 @@ from pathlib import Path
 import pytest
 from ld_script_modules import SCRIPTS, load_script
 
+from opengwasdb.ld.build import conversion
+from opengwasdb.ld.build.conversion import ToolFailed
 from opengwasdb.ld.cli import ld_app
 
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 recipe = load_script("build_hgdp1kgp")
-tools = importlib.import_module("test_panel.tools")
 
 FAKE = """#!/bin/sh
 # argv goes to $FAKE_ARGV; $FAKE_PLINK2 is ok, short (a sample missing), swap (another sample),
@@ -27,10 +28,10 @@ FAKE = """#!/bin/sh
 if [ "$1" = "--version" ]; then echo "PLINK fake $FAKE_VERSION"; exit 0; fi
 echo "$@" >> "$FAKE_ARGV"
 while [ $# -gt 0 ]; do
-  case "$1" in --keep) keep=$2;; --out) out=$2;; esac
+  case "$1" in --keep) keep=$2;; --out) out=$2;; --pfile) keep=$2.psam;; esac
   shift
 done
-ids=$(tail -n +2 "$keep")
+ids=$(tail -n +2 "$keep" | cut -f1)
 [ "$FAKE_PLINK2" = short ] && ids=$(echo "$ids" | head -n -1)
 [ "$FAKE_PLINK2" = swap ] && ids=$(echo "$ids" | head -n -1; echo other)
 printf '#IID\\tSEX\\n' > "$out.psam"
@@ -81,7 +82,7 @@ def convert(plink2: Path) -> str:
 def test_a_conversion_is_the_owners_command_and_is_stamped(world, tmp_path):
     assert "converted, 3 samples" in convert(world)
     out = recipe.prefix("AFR", 22)
-    expected = tools.conversion_args(
+    expected = conversion.conversion_args(
         tmp_path / "bcf" / recipe.BCF.format(chrom=22), tmp_path / "keep" / "AFR.keep", out
     )
     given = (tmp_path / "argv").read_text().split()
@@ -116,7 +117,7 @@ def test_a_conversion_that_failed_leaves_no_stamp_and_is_not_skipped_after(
 ):
     """plink2 wrote the psam and pvar and not the pgen, and its log would say `End time`."""
     monkeypatch.setenv("FAKE_PLINK2", "fail")
-    with pytest.raises(SystemExit, match="failed"):
+    with pytest.raises(ToolFailed, match="failed"):
         convert(world)
     assert not Path(f"{recipe.prefix('AFR', 22)}.stamp.json").exists()
     monkeypatch.setenv("FAKE_PLINK2", "ok")
@@ -128,7 +129,7 @@ def test_a_failed_reconversion_removes_the_stamp_of_the_one_it_replaces(world, m
     convert(world)
     monkeypatch.setenv("FAKE_VERSION", "2")
     monkeypatch.setenv("FAKE_PLINK2", "fail")
-    with pytest.raises(SystemExit):
+    with pytest.raises(ToolFailed):
         convert(world)
     monkeypatch.setenv("FAKE_VERSION", "1")
     assert not Path(f"{recipe.prefix('AFR', 22)}.stamp.json").exists()
@@ -215,3 +216,82 @@ def test_a_failed_conversion_cancels_the_ones_not_yet_started():
     with pytest.raises(SystemExit, match="AFR failed"):
         recipe.run_all(["AFR", "EUR", "EAS"], convert_one, 1)
     assert started == ["AFR"]
+
+
+# ------------------------------------------------------------------------- X (#519, ADR 0109)
+
+FAKE_BCFTOOLS = """#!/bin/sh
+# `concat -Ob -o OUT IN...`: records argv in $FAKE_BCFTOOLS_ARGV and writes OUT from the inputs.
+echo "$@" >> "$FAKE_BCFTOOLS_ARGV"
+shift; shift; shift; out=$1; shift
+cat "$@" > "$out"
+"""
+
+
+@pytest.fixture
+def x_world(world, tmp_path, monkeypatch):
+    """`world`, plus phased v2's three X BCFs, the sex file and a fake bcftools."""
+    for name in recipe.X_BCFS:
+        (tmp_path / "bcf" / name).write_text(name)
+    (tmp_path / "keep" / "sex.tsv").write_text("#IID\tSEX\na\t1\nb\t2\nc\t1\n")
+    monkeypatch.setenv("OPENGWASDB_LD_BCFTOOLS", str(script(tmp_path / "bcftools", FAKE_BCFTOOLS)))
+    monkeypatch.setenv("FAKE_BCFTOOLS_ARGV", str(tmp_path / "bcftools-argv"))
+    return world
+
+
+def test_x_is_converted_from_par1_non_par_and_par2_concatenated_with_sex(x_world, tmp_path):
+    assert "converted, 3 samples" in recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    concat = (tmp_path / "bcftools-argv").read_text().split()
+    sources = [str(tmp_path / "bcf" / name) for name in recipe.X_BCFS]
+    assert concat[:3] == ["concat", "-Ob", "-o"] and concat[4:] == sources
+    assert recipe.X_BCFS[0].startswith("hgdp1kgp_chrX_par1")
+    assert recipe.X_BCFS[2].startswith("hgdp1kgp_chrX_par2")
+    first, haploid, merge = (line.split() for line in (tmp_path / "argv").read_text().splitlines())
+    at = first.index("--update-sex")
+    assert first[at + 1] == str(tmp_path / "keep" / "sex.tsv")
+    assert first[first.index("--split-par") + 1] == "hg38"
+    assert "--set-invalid-haploid-missing" in haploid and "--merge-par" in merge
+    assert merge[merge.index("--out") + 1] == str(recipe.prefix("AFR", "X"))
+    assert not Path(concat[3]).exists(), "the concatenation is removed once converted"
+    stamp = json.loads(Path(f"{recipe.prefix('AFR', 'X')}.stamp.json").read_text())
+    assert stamp["source"].count(";") == 2 and "sex" in stamp
+    assert "--merge-par" in stamp["then"], "the stamp holds every step"
+
+
+def test_x_is_converted_again_when_the_sex_file_changes(x_world, tmp_path):
+    recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    assert "skipped" in recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    (tmp_path / "keep" / "sex.tsv").write_text("#IID\tSEX\na\t2\nb\t2\nc\t1\n")
+    assert "converted" in recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+
+
+def test_x_without_its_sex_file_stops(x_world, tmp_path):
+    (tmp_path / "keep" / "sex.tsv").unlink()
+    with pytest.raises(SystemExit, match="sex"):
+        recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+
+
+def test_x_is_one_of_the_chromosomes_converted():
+    assert recipe.CHROMS[-1] == "X" and len(recipe.CHROMS) == 23
+
+
+def test_y_and_mt_are_converted_by_the_package_s_rule(world, tmp_path, monkeypatch):
+    """Y and MT go to `opengwasdb.ld.build.haploid.convert` (#519): Y from the chrY VCF with the
+    sex file, MT from the hard calls without one, each from the panel's keep file."""
+    monkeypatch.setenv("OPENGWASDB_LD_REFERENCE", str(tmp_path / "reference"))
+    (tmp_path / "keep" / "sex.tsv").write_text("#IID\tSEX\na\t1\nb\t2\nc\t1\n")
+    jobs = []
+
+    def converted(job, plink2):
+        jobs.append((job, plink2))
+        return {"kept": {"samples": 2, "variants": 5}}
+
+    monkeypatch.setattr(recipe.haploid, "convert", converted)
+    assert recipe.convert_one(world, "AFR", "Y", 4, 1000) == "AFR chrY: 2 samples, 5 variants kept"
+    recipe.convert_one(world, "AFR", "MT", 4, 1000)
+    (y, plink2), (mt, _) = jobs
+    assert y.source == tmp_path / "reference" / recipe.Y_VCF
+    assert y.sex == tmp_path / "keep" / "sex.tsv" and mt.sex is None
+    assert mt.source == tmp_path / "reference" / recipe.MT_CALLS
+    assert y.keep == mt.keep == tmp_path / "keep" / "AFR.keep"
+    assert y.out == recipe.prefix("AFR", "Y") and plink2.threads == 4

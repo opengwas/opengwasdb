@@ -75,7 +75,7 @@ def section_3_conversion(source: Path, out: Path) -> list[str]:
     script spells it, so the flags live in one place."""
     if str(SCRIPTS) not in sys.path:
         sys.path.insert(0, str(SCRIPTS))
-    from test_panel.tools import conversion_args
+    from opengwasdb.ld.build.conversion import conversion_args
 
     args: list[str] = conversion_args(source, eur_keep(), out)
     return args
