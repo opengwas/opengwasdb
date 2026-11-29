@@ -837,6 +837,45 @@ OGS-00032 and OGS-00033 are an order of magnitude smaller: 369 and 193 Analyses,
 **E** is to be replaced by a measurement when #521 (with §8c's rehearsal) and #522 run.
 Benchmark numbers are re-run, never hand-edited.
 
+**Measured, replacing the drop column above** *(#522, 29 Nov 2026, as (c) asks)*. §8c's
+second rehearsal dropped GCST000998 (index 0), GCST91006210 (the last) and GCST90104345
+(Overflow-only variants) from OGS-00011 at `d21842ec`, `--n-workers 24`, host load 65–90:
+3,245 → 3,242 Analyses, 47,920,732 → 47,873,898 variants (46,834 pruned). **M**,
+`notes/rehearsal-2-result.md` in the orchestration of #508 (the run's `stderr.log`):
+
+| Phase | Seconds | Minutes |
+|---|---|---|
+| copy | 0.3 | 0 |
+| Dense planes (every shard column, index 0 dropped) | 4,182 | 70 |
+| Overflow segments and tables | 447 | 7 |
+| shared axis and sidecars | 653 | 11 |
+| `by_variant` | 758 | 13 |
+| Rho (re-packed bytes) | 0.4 | 0 |
+| `completion_quality`, `analyses.tsv`, manifests | 30 | 0.5 |
+| tiers | 868 | 14 |
+| recount | 0.5 | 0 |
+| Clumps | 379 | 6 |
+| Indexed Variant Subset `hm3` | 1,738 | 29 |
+| overview | 0.8 | 0 |
+| **splice** | **9,057** | **151** |
+| proof (single-threaded: the Dense cell proof about 3 h, the Overflow proof about 55 min at about 60 Analyses a minute, then the answer proof; 202 questions, 0 differences) | 14,889 | 248 |
+| `validate` | 2,179 | 36 |
+| the rest of the wall time, by difference: the preflight, the fingerprint and the report | 554 | 9 |
+| **total, wall (7:24:39)** | **26,679** | **445 (7.4 h)** |
+
+Peak RSS 143.5 GB (the exception tables held whole, §13). The proof's single thread is a
+recorded follow-up, not this ADR's. The estimate's splice phases were close (Dense 45–60
+min estimated against 70 measured; the axis, `by_variant` and Overflow 60–90 against 31);
+the proof was not (about 2.3 h estimated against 4.1 h measured).
+
+**An add, estimated** *(#522; **E**, to be replaced by the measured run)*: the owner's
+real-data §8a run (§8a) on a small Hybrid of 20 + 5 Analyses from OGS-00011's sources:
+each build 40–60 min and each completion 55–75 min (**M** OGS-00032 and OGS-00033's
+fixed-cost phases, `records/{build,complete}.json`), the post steps 10–25 min, and the
+splice with its proof and `validate` 30–50 min on a 25-Analysis release, with B ∪ I's own
+build and completion run beside the B → I chain: **4–6 h wall, 6–9 h of compute.** An
+OGS-00011-sized add is no longer planned (owner, 29 Nov).
+
 ### 11. Format 0.4.0 (#517) *(owner: ruling 1; the split: this ADR)*
 
 **Survives, written format-agnostic:**
