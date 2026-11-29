@@ -72,7 +72,7 @@
   and refused (`DeclaredReference.by_row`, `said_by_row`). **Temporary (epic #525):** without `--byte-genome` the build
   writes 0.3.0 as before, byte for byte; this is a recorded deviation from spec §21.3
   and §2, and the epic's last engine slice retires 0.3.0 writing and makes the option
-  required.
+  required. `build-hybrid` does not take it yet, and writes 0.3.0.
 - **`build-dense --byte-genome PATH` writes format 0.4.0 (issue #517, spec §4.0).**
   The genome is verified before a source is read, and `--reference-assembly` must then
   be GRCh38. After each row's gate has judged it (its position first), every site the
