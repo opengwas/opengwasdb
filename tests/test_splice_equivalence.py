@@ -735,27 +735,71 @@ def test_the_cases_left_to_real_data_are_counted(releases: dict[str, Path]) -> N
         assert reach["reference_rows_only_i_observes"] == 0
 
 
+def _gate(record: dict[str, Any]) -> str | None:
+    """Which gate decided an orientation record, from the note the check recorded
+    (`build.eaf_orientation.correlate_frequencies`); None where no gate did."""
+    note = str(record.get("note") or "")
+    if "variants overlap the reference" in note:
+        return "overlap"
+    if "variance too low" in note:
+        return "variance"
+    return None
+
+
+def _measured_rho(want: dict[Any, tuple[float, int]], got: dict[Any, tuple[float, int]]
+                  ) -> list[float]:
+    """Each pair whose value or `n_null` differs, as the size of the value's difference
+    (inf where one side is NaN); two NaNs with the same `n_null` are no difference."""
+    out = []
+    for key, (value, n_null) in want.items():
+        mine, mine_n = got[key]
+        if np.isnan(value) and np.isnan(mine) and n_null == mine_n:
+            continue
+        if (value, n_null) != (mine, mine_n):
+            out.append(float("inf") if np.isnan(value) != np.isnan(mine) else abs(value - mine))
+    return out
+
+
 def _reach(releases: dict[str, Path]) -> dict[str, Any]:
+    """What this pair reached, observed from what each release recorded, never inferred:
+    a gate deciding one Analysis's orientation on one side and not the other, by the
+    recorded notes; the measured Rho differences (paired NaNs are no difference; whether
+    products blocked differently is not visible in the output, so it is not claimed);
+    unequal ranges; reference rows only I observes; and names withheld by plan where the
+    union named the variant."""
     splice, union, r_b = releases["splice"], releases["union"], releases["b"]
-    got, want = _rows(splice), _rows(union)
-    added = [aid for aid in got if aid not in _rows(r_b)]
-    verdicts = [(got[a]["eaf_orientation"], want[a]["eaf_orientation"],
-                 got[a]["eaf_orientation_n"], want[a]["eaf_orientation_n"]) for a in added]
-    plan = plan_splice(r_b, add=releases["increment"])
-    rho_got, rho_want = _rho(splice), _rho(union)
+    mine, theirs = _orientation_records(splice), _orientation_records(union)
+    added = [aid for aid in mine if aid not in _rows(r_b)]
+    gates = [(_gate(mine[a]), _gate(theirs[a])) for a in added]
+    differing = _measured_rho(_rho(union), _rho(splice))
     # A reference row only I observes: R_B has no baseline there and the union has one,
     # which union completion leaves only on a reference row (panel-added rows stay NaN).
     baselines = [np.asarray(release_arrays(r / "dense")["eaf_baseline"][:]) for r in (r_b, union)]
-    observed_only_by_i = int((np.isnan(baselines[0]) & np.isfinite(baselines[1])).sum())
+    named = {r.alid: r.rsid for r in _records(union)}
+    plan = plan_splice(r_b, add=releases["increment"])
     return {
-        "overlap_gate": sum(1 for g, w, gn, wn in verdicts if g != w and gn != wn),
-        "variance_gate": sum(1 for g, w, gn, wn in verdicts if g != w and gn == wn),
+        "overlap_gate": sum(1 for a, b in gates if (a == "overlap") != (b == "overlap")),
+        "variance_gate": sum(1 for a, b in gates if (a == "variance") != (b == "variance")),
         "unequal_ranges": _step(splice) != _step(union),
-        "rho_pairs_differing": sum(1 for k in rho_want if rho_want[k] != rho_got[k]),
-        "reference_rows_only_i_observes": observed_only_by_i,
-        "opposite_order_withheld": sum(1 for item in plan.name_changes
-                                       if item["field"] == "rsid" and item["increment"]),
+        "rho_pairs_differing": len(differing),
+        "rho_largest_difference": max(differing, default=0.0),
+        "reference_rows_only_i_observes": int(
+            (np.isnan(baselines[0]) & np.isfinite(baselines[1])).sum()),
+        "opposite_order_withheld": sum(
+            1 for item in plan.name_changes
+            if item["field"] == "rsid" and item["increment"] and named.get(item["alid"])),
     }
+
+
+def test_the_reach_record_observes_its_cases() -> None:
+    """The gate a record names comes from its recorded note: a sign change is no gate, and
+    two unverified verdicts by different gates are told apart."""
+    assert _gate({"note": "only 355 variants overlap the reference, fewer than 500"}) == "overlap"
+    assert _gate({"note": "frequency variance too low to read a direction from (…)"}) == "variance"
+    assert _gate({"note": "", "outcome": "failed"}) is None
+    nan = float("nan")
+    assert _measured_rho({("a", "b"): (nan, 3), ("a", "c"): (0.5, 9)},
+                         {("a", "b"): (nan, 3), ("a", "c"): (0.25, 9)}) == [0.25]
 
 
 @trial_only
