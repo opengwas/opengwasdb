@@ -238,7 +238,8 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
       gVCF form: 9,106 rows, 5,746 biallelic after `sparse_split_multi`.
     - `scripts/ld/export_mt_dense_vcf.py` (Hail) densifies it to a VCF of `GT`, `AD` and `DP`;
       `opengwasdb ld mt-calls` (`opengwasdb.ld.build.mt_calls`) makes the haploid calls, and
-      records the samples with no call at any record (`samples_without_any_call`).
+      records the samples with no call at any record (`samples_without_any_call`). A record
+      whose FORMAT lacks `GT`, `AD` or `DP` is refused, naming it, never read as missing.
     - ALT where the alt-read fraction is ≥ 0.95, REF where it is ≤ 0.05 (the ruling), at depth ≥ 10
       (the floor). A reference block of depth ≥ 10 is REF. A heteroplasmic entry, one below the
       floor and one with no reads are missing.
@@ -279,7 +280,10 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
       applied to its calls in numpy (allele copies by `alleles.counts`), and a second plink2
       pass writes the kept variants and samples with `--geno 0 --mac 10` again; plink2 must keep
       exactly what the rule kept, or the conversion stops. The plink2 command and the stamps are
-      `opengwasdb.ld.build.conversion`'s, moved there from the recipe scripts.
+      `opengwasdb.ld.build.conversion`'s, moved there from the recipe scripts. A fileset is
+      reused only when its stamp holds today's inputs: the commands, source, keep, plink2 version,
+      the rule with its thresholds (5%, 2%, MAC 10) and step order, the engine's version, and Y's
+      sex file or MT's `samples_without_any_call`; any change forces a re-conversion.
     - **Recorded:** the effective keep (`<prefix>.keep`, which the Y or MT Store is built with)
       and every step's drops (the records not PASS and those below the universe's MAC by count;
       sites cut, males cut by IID, incomplete and below-MAC variants by ID; MT's uncovered

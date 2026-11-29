@@ -21,6 +21,8 @@ from __future__ import annotations
 import json
 import stat
 import sys
+from collections.abc import Callable
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -34,7 +36,7 @@ from opengwasdb.ld.build.conversion import Plink2, ToolFailed
 
 PANEL = "EUR"
 MALES = [f"m{i:02d}" for i in range(1, 25)]
-REF, ALT, NA = 0, 2, haploid.MISSING
+REF, ALT, NA = 0, 2, haploid._MISSING
 Y_FROM = 3_000_000  # outside Y's PARs
 
 
@@ -75,9 +77,9 @@ def y_sites() -> list[tuple[str, str, list[int]]]:
     return [*sites, ("edge", "PASS", edge)]
 
 
-def y_calls() -> haploid.Calls:
+def y_calls() -> haploid._Calls:
     sites = y_sites()
-    return haploid.Calls(
+    return haploid._Calls(
         ids=[s[0] for s in sites],
         positions=Y_FROM + 100 * np.arange(len(sites), dtype=np.int64),
         filters=[s[1] for s in sites],
@@ -90,7 +92,7 @@ def all_male(iids: tuple[str, ...]) -> alleles.Sexes:
     return alleles.Sexes(iids, np.ones(len(iids), np.bool_), np.ones(len(iids), np.bool_))
 
 
-def named(calls: haploid.Calls, mask: npt.NDArray[np.bool_]) -> list[str]:
+def named(calls: haploid._Calls, mask: npt.NDArray[np.bool_]) -> list[str]:
     return [calls.ids[i] for i in np.flatnonzero(mask)]
 
 
@@ -110,7 +112,7 @@ def test_the_fixture_is_what_its_docstring_says() -> None:
 
 def test_y_cuts_sites_first_then_males_then_incomplete_then_mac() -> None:
     calls = y_calls()
-    cuts = haploid.y_cuts(calls, all_male(calls.iids), PANEL)
+    cuts = haploid._y_cuts(calls, all_male(calls.iids), PANEL)
     assert named(calls, ~cuts.passing) == ["lowq"]
     assert named(calls, cuts.passing & ~cuts.universe) == ["rare"]
     assert named(calls, cuts.site_cut) == ["bad1", "bad2", "bad3"]
@@ -128,7 +130,7 @@ def test_the_order_matters_males_first_would_cut_m01_and_m02() -> None:
     calls = y_calls()
     universe = 54
     assert 3 * 100 > 2 * universe, "males first: m01 and m02 would be cut"
-    cuts = haploid.y_cuts(calls, all_male(calls.iids), PANEL)
+    cuts = haploid._y_cuts(calls, all_male(calls.iids), PANEL)
     kept = [calls.iids[i] for i in np.flatnonzero(cuts.samples)]
     assert "m01" in kept and "m02" in kept and "m04" not in kept
 
@@ -153,14 +155,14 @@ def test_the_cuts_take_strictly_more_than_5_and_2_percent() -> None:
     sites = [("two", row("m01", "m02")), ("three", row("m01", "m02", "m03"))]
     sites += [("full01", row("m05")), ("full02", row("m05"))]
     sites += [(f"full{i:02d}", row()) for i in range(3, 50)]
-    calls = haploid.Calls(
+    calls = haploid._Calls(
         ids=[s[0] for s in sites],
         positions=Y_FROM + 100 * np.arange(len(sites), dtype=np.int64),
         filters=["PASS"] * len(sites),
         iids=tuple(males),
         g=np.array([s[1] for s in sites], dtype=np.int8),
     )
-    cuts = haploid.y_cuts(calls, all_male(calls.iids), PANEL)
+    cuts = haploid._y_cuts(calls, all_male(calls.iids), PANEL)
     assert named(calls, cuts.site_cut) == ["three"]
     assert [calls.iids[i] for i in np.flatnonzero(cuts.male_cut)] == ["m05"]
     assert named(calls, cuts.incomplete) == ["two"]
@@ -172,7 +174,7 @@ def test_y_refuses_a_female_among_its_samples() -> None:
     sexes = all_male(calls.iids)
     sexes.male[5] = False
     with pytest.raises(InputError, match="males only"):
-        haploid.y_cuts(calls, sexes, PANEL)
+        haploid._y_cuts(calls, sexes, PANEL)
 
 
 # ------------------------------------------------------------------------------ the fake plink2
@@ -283,6 +285,62 @@ def test_a_conversion_with_a_matching_stamp_is_not_run_again(
     first = haploid.convert(y_job, plink2)
     assert haploid.convert(y_job, plink2) == first
     assert len(argv(tmp_path)) == 2
+
+
+def _rewrite(path: Path, old: str, new: str) -> None:
+    text = path.read_text()
+    assert old in text, f"{path.name} must hold {old!r} for the change to be one"
+    path.write_text(text.replace(old, new, 1))
+
+
+#: One change per stamped input of a Y conversion, none of which changes what the rule keeps
+#: (except MAC 11, which `--mac` also carries): each must force a re-conversion, never reuse.
+Y_CHANGES: dict[str, Callable[[Path, pytest.MonkeyPatch], None]] = {
+    "keep": lambda d, _: _rewrite(d / "EUR.keep", "f2\n", ""),
+    "sex file": lambda d, _: _rewrite(d / "sex.tsv", "f1\t2\nf2\t2", "f2\t2\nf1\t2"),
+    "source": lambda d, _: _rewrite(
+        d / "chrY.vcf", "##fileformat=VCFv4.2", "##fileformat=VCFv4.2\n##x"
+    ),
+    "site cut": lambda _, m: m.setattr(haploid, "_SITE_MISSING_MAX", Fraction(6, 100)),
+    "male cut": lambda _, m: m.setattr(haploid, "_MALE_MISSING_MAX", Fraction(3, 100)),
+    "MAC floor": lambda _, m: m.setattr(haploid, "_MAC_MIN", 11),
+    "cut order": lambda _, m: m.setattr(
+        haploid, "_Y_ORDER", ("universe", "male_cut", "site_cut", "complete")
+    ),
+    "rule": lambda _, m: m.setattr(haploid, "_Y_RULE", "another ruling"),
+    "engine version": lambda _, m: m.setattr(haploid, "__version__", "0.0.0+other"),
+    "plink2 version": lambda _, m: m.setenv("FAKE_VERSION", "PLINK v2.1 fake"),
+}
+
+
+@pytest.mark.parametrize("change", list(Y_CHANGES))
+def test_a_conversion_is_run_again_when_a_stamped_input_changes(
+    tmp_path: Path,
+    plink2: Plink2,
+    y_job: haploid.Job,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """S1 of the #519 standards review: the stamp holds every input the fileset depends on, the
+    rule's parameters and the engine's version among them, so none is reused stale."""
+    haploid.convert(y_job, plink2)
+    assert len(argv(tmp_path)) == 2
+    Y_CHANGES[change](tmp_path, monkeypatch)
+    haploid.convert(y_job, plink2)
+    assert len(argv(tmp_path)) == 4, f"a changed {change} reused the stale fileset"
+
+
+def test_an_mt_conversion_is_run_again_when_its_calls_counts_change(
+    tmp_path: Path, plink2: Plink2
+) -> None:
+    """MT's first keep is the keep file less the calls' `samples_without_any_call`: a sample
+    newly uncovered there changes the fileset, though the keep file and calls are the same."""
+    job = mt_job(tmp_path)
+    haploid.convert(job, plink2)
+    counts = tmp_path / "chrM.vcf.counts.json"
+    counts.write_text(json.dumps({"samples_without_any_call": ["s25", "x9", "x8"]}))
+    haploid.convert(job, plink2)
+    assert len(argv(tmp_path)) == 4
 
 
 def test_a_plink2_that_keeps_other_variants_than_the_rule_stops_the_conversion(
@@ -422,3 +480,13 @@ def test_a_source_whose_complete_marker_is_not_adr_0088_s_json_is_hashed(tmp_pat
     assert source_checksum(vcf) == f"sha256:{abc}"
     Path(f"{vcf}.complete").write_text('{"crc32c": "AAAAAA=="}')
     assert source_checksum(vcf) == "crc32c:AAAAAA=="
+
+
+def test_the_subcommand_refuses_a_plink2_that_is_not_there(
+    tmp_path: Path, plink2: Plink2, y_job: haploid.Job, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Through the CLI's refusal (exit 2, naming the path), never an uncaught
+    FileNotFoundError (#519 standards review, nit)."""
+    missing = Plink2(tmp_path / "no-plink2", 1, 1000)
+    assert cli.main(convert_argv(y_job, missing)) == 2
+    assert f"--plink2 {tmp_path / 'no-plink2'} is not an executable file" in capsys.readouterr().err

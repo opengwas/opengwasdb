@@ -21,6 +21,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import IO, Final
 
+from ogquery.ld.format import InputError
+
 from opengwasdb.ld.build.record import sha256
 
 #: The MT hard-call rule (ADR 0109, decision 12).
@@ -77,12 +79,31 @@ def _records(dense: Path) -> Iterator[list[str]]:
             yield line.rstrip("\n").split("\t")
 
 
+#: The FORMAT keys a dense entry is called from; a record lacking one is refused.
+FORMAT_KEYS: Final = ("GT", "AD", "DP")
+
+
+def _format(fields: list[str]) -> dict[str, int]:
+    """Each FORMAT key's index in the record's entries, refused unless it names GT, AD and DP:
+    without AD every entry would read as a reference block, and without DP every block as
+    `no_data`, silently."""
+    at = {name: i for i, name in enumerate(fields[8].split(":"))}
+    for key in FORMAT_KEYS:
+        if key not in at:
+            raise InputError(
+                f"chrM:{fields[1]} {fields[3]}>{fields[4]}: its FORMAT {fields[8]} has no {key}; "
+                f"MT's hard calls are made from {', '.join(FORMAT_KEYS)} (ADR 0109, decision 12)"
+            )
+    return at
+
+
 def _entry(sample: str, at: dict[str, int]) -> tuple[str, str]:
+    """One entry's call. A trailing value the entry leaves off is missing, as VCF says."""
     fields = sample.split(":")
 
     def get(name: str) -> str:
-        i = at.get(name)
-        return fields[i] if i is not None and i < len(fields) else "."
+        i = at[name]
+        return fields[i] if i < len(fields) else "."
 
     return mt_call(get("GT"), get("AD"), get("DP"))
 
@@ -105,7 +126,7 @@ class _Tally:
         vcf.write("\t".join(fields) + "\n")
 
     def record(self, fields: list[str], vcf: IO[str]) -> None:
-        at = {name: i for i, name in enumerate(fields[8].split(":"))}
+        at = _format(fields)
         called = [_entry(s, at) for s in fields[9:]]
         self.entries.update(klass for _, klass in called)
         pairs = zip(self.called_any, called, strict=True)

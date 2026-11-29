@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -336,7 +337,10 @@ def derive_command(
 
 
 def _plink2(binary: Path | None, threads: int, memory_mb: int) -> Plink2:
-    """`--plink2`, else plink2 on PATH; refused, naming the option, if neither."""
+    """`--plink2`, else plink2 on PATH; refused, naming the option, if neither, or if the path
+    given is not an executable file."""
+    if binary is not None and not (binary.is_file() and os.access(binary, os.X_OK)):
+        raise InputError(f"--plink2 {binary} is not an executable file")
     found = binary or (Path(w) if (w := shutil.which("plink2")) else None)
     if found is None:
         raise InputError("no plink2: pass --plink2 or put plink2 on PATH")

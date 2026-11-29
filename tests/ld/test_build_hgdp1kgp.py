@@ -14,13 +14,13 @@ from pathlib import Path
 import pytest
 from ld_script_modules import SCRIPTS, load_script
 
+from opengwasdb.ld.build import conversion
 from opengwasdb.ld.build.conversion import ToolFailed
 from opengwasdb.ld.cli import ld_app
 
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 recipe = load_script("build_hgdp1kgp")
-tools = importlib.import_module("test_panel.tools")
 
 FAKE = """#!/bin/sh
 # argv goes to $FAKE_ARGV; $FAKE_PLINK2 is ok, short (a sample missing), swap (another sample),
@@ -82,7 +82,7 @@ def convert(plink2: Path) -> str:
 def test_a_conversion_is_the_owners_command_and_is_stamped(world, tmp_path):
     assert "converted, 3 samples" in convert(world)
     out = recipe.prefix("AFR", 22)
-    expected = tools.conversion_args(
+    expected = conversion.conversion_args(
         tmp_path / "bcf" / recipe.BCF.format(chrom=22), tmp_path / "keep" / "AFR.keep", out
     )
     given = (tmp_path / "argv").read_text().split()

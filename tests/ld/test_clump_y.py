@@ -162,6 +162,7 @@ def test_a_store_of_y_that_records_females_is_refused_as_a_y_store(
 ) -> None:
     """A Store whose ploidy names Y alone, but 385 females with its 386 males: only the
     `females` check can refuse it, since its chromosomes are right (review H1)."""
+
     def both_sexes(provenance: dict[str, Any]) -> None:
         provenance["variant_filters"]["ploidy"]["females"] = 385
 

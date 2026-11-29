@@ -28,7 +28,10 @@
     - `opengwasdb ld convert Y|MT --source --keep --out --panel [--sex] [--plink2] [--threads]
       [--memory]` converts Y or MT to a pgen fileset of complete variants by the owner's rules,
       writing the effective keep (`OUT.keep`) and what each step dropped
-      (`OUT.conversion.json`), and printing the counts.
+      (`OUT.conversion.json`), and printing the counts. A fileset is converted again whenever
+      its stamp's inputs change: the commands, source, keep, plink2 version, the rule's
+      thresholds and step order, the engine's version, and the sex file or MT's uncovered
+      samples. A `--plink2` that is not an executable file is refused (exit 2).
       - **Y**: the keep file's males (a kept sample of unknown sex is refused); the PASS sites
         with MAC ≥ 10 across them; sites missing in more than 5% of those males dropped; then
         males missing more than 2% of the remaining sites; then complete variants with MAC ≥ 10
@@ -36,7 +39,7 @@
       - **MT**: the keep file less the samples with no chrM call, then complete variants with
         MAC ≥ 10. EUR: 514 samples, 94 variants.
     - `opengwasdb ld mt-calls --dense --out` makes MT's haploid hard calls from the sparse
-      MatrixTable's reads.
+      MatrixTable's reads; a record whose FORMAT lacks `GT`, `AD` or `DP` is refused, naming it.
   - **Provenance and validation.**
     - A store holding X, Y or MT records `variant_filters.autosomes_only` false and a
       `variant_filters.ploidy` object.

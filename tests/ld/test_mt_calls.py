@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 
 import pytest
+from ogquery.ld.format import InputError
 
 from opengwasdb.ld.build import mt_calls
 
@@ -70,3 +71,25 @@ def test_mt_calls_writes_haploid_calls_and_counts_each_class(tmp_path: Path) -> 
     assert counts["records"] == 2 and counts["samples"] == 4
     assert counts["samples_without_any_call"] == ["s4"], "s4 has no call at any record"
     assert json.loads(Path(f"{out}.counts.json").read_text()) == counts
+
+
+@pytest.mark.parametrize("dropped", ["GT", "AD", "DP"])
+def test_a_record_whose_format_lacks_gt_ad_or_dp_is_refused_naming_it(
+    tmp_path: Path, dropped: str
+) -> None:
+    """Without AD every entry would read as a reference block, and without DP every block as
+    `no_data`: a FORMAT lacking any of the three is refused, never read as missing (#519
+    standards review S5). The first record is whole, so the refusal names the second."""
+    keys = [k for k in ("GT", "AD", "DP") if k != dropped]
+    entry = {"GT": "1/1", "AD": "0,40", "DP": "40"}
+    dense = tmp_path / "dense.vcf.gz"
+    rows = [
+        "##fileformat=VCFv4.2",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1",
+        "chrM\t150\t.\tC\tT\t.\t.\t.\tGT:AD:DP\t1/1:0,40:40",
+        f"chrM\t200\t.\tA\tG\t.\t.\t.\t{':'.join(keys)}\t{':'.join(entry[k] for k in keys)}",
+    ]
+    with gzip.open(dense, "wt") as handle:
+        handle.write("\n".join(rows) + "\n")
+    with pytest.raises(InputError, match=f"chrM:200 A>G: its FORMAT .* has no {dropped}"):
+        mt_calls.write_mt_calls(dense, tmp_path / "calls.vcf.gz")

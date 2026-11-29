@@ -90,7 +90,7 @@ def subset(opt: dict[str, str]) -> None:
 
 def main(argv: list[str]) -> None:
     if argv == ["--version"]:
-        print("PLINK v2 fake")
+        print(os.environ.get("FAKE_VERSION", "PLINK v2 fake"))
         return
     with Path(os.environ["FAKE_ARGV"]).open("a") as handle:
         handle.write(json.dumps(argv) + "\n")

@@ -30,7 +30,8 @@ cut, the males cut, the incomplete variants and those below the MAC floor by ID 
 effective keep, `<out>.keep`, with its count and SHA-256, are written to `<out>.conversion.json`;
 a build of `<out>` records the counts and the keep's hash in its provenance
 (`variant_filters.ploidy.conversions`, ld-store §7). A fileset is current only when its stamp
-records today's commands, source, keep, sex file and plink2 version (`conversion.stamp_matches`).
+records today's commands, source, keep, plink2 version, the rule with its thresholds and step
+order, the engine's version, and Y's sex file or MT's uncovered samples (`_stamp`).
 """
 
 from __future__ import annotations
@@ -71,23 +72,27 @@ from opengwasdb.ld.format import Conversion
 from opengwasdb.ld.genotypes import Genotypes
 from opengwasdb.store_reader.identity import VariantNormalisationError, normalise_chromosome
 from opengwasdb.variants.ploidy import zones
+from opengwasdb.version import __version__
 
 #: The MAC floor on Y and MT: the build's own (`BuildInputs.mac_min_haploid`, owner ruling D6).
-MAC_MIN: Final = BuildInputs.mac_min_haploid
+_MAC_MIN: Final = BuildInputs.mac_min_haploid
 #: Y's site cut: a site missing in more than this share of the ancestry's males is dropped.
-SITE_MISSING_MAX: Final = Fraction(5, 100)
+_SITE_MISSING_MAX: Final = Fraction(5, 100)
 #: Y's male cut: a male missing more than this share of the remaining sites is dropped.
-MALE_MISSING_MAX: Final = Fraction(2, 100)
+_MALE_MISSING_MAX: Final = Fraction(2, 100)
 #: pgenlib's code for a missing hard call.
-MISSING: Final = -9
+_MISSING: Final = -9
 CHROMOSOMES: Final = CONVERTED
-Y_RULE: Final = (
+#: The order the Y rule's steps run in, and MT's; the stamp holds them (`_stamp`).
+_Y_ORDER: Final = ("universe", "site_cut", "male_cut", "complete")
+_MT_ORDER: Final = ("uncovered", "complete")
+_Y_RULE: Final = (
     "owner rulings on #519, 28 November 2026: the keep file's males; universe = PASS records with "
     "MAC >= 10 (minor haploid count) across all of them; (1) drop sites missing in > 5% of those "
     "males; (2) drop males missing > 2% of the remaining sites; (3) complete variants only "
     "(--geno 0) with MAC >= 10 over the males kept. No value is filled in."
 )
-MT_RULE: Final = (
+_MT_RULE: Final = (
     "owner rulings on #519, 28 November 2026: the keep file's samples less those with no chrM "
     "call (samples_without_any_call); complete variants only (--geno 0) with MAC >= 10. No value "
     "is filled in."
@@ -95,9 +100,9 @@ MT_RULE: Final = (
 
 
 @dataclass(frozen=True)
-class Calls:
+class _Calls:
     """A fileset's hard calls, records × samples in pvar and psam order: 0 or 2 (one copy, REF or
-    ALT, as plink2 writes a haploid call) or `MISSING`; and each record's ID, position and
+    ALT, as plink2 writes a haploid call) or `_MISSING`; and each record's ID, position and
     FILTER."""
 
     ids: list[str]
@@ -108,8 +113,8 @@ class Calls:
 
 
 @dataclass(frozen=True)
-class Cuts:
-    """What the rule kept and what each step dropped, as masks over `Calls`' records and
+class _Cuts:
+    """What the rule kept and what each step dropped, as masks over `_Calls`' records and
     samples. `universe` is the records the cuts start from; `site_cut` and `male_cut` are empty
     for MT."""
 
@@ -137,12 +142,12 @@ def _over(missing: npt.NDArray[np.int64], of: int, limit: Fraction) -> npt.NDArr
 def _dosages(g: npt.NDArray[np.int8]) -> npt.NDArray[np.float64]:
     """Hard calls as ALT dosages, a missing call NaN (left out of the counts, never REF)."""
     out = g.astype(np.float64)
-    out[g == MISSING] = np.nan
+    out[g == _MISSING] = np.nan
     return out
 
 
-def minor_allele_counts(
-    calls: Calls, chromosome: str, rows: npt.NDArray[np.bool_], sexes: alleles.Sexes, panel: str
+def _minor_allele_counts(
+    calls: _Calls, chromosome: str, rows: npt.NDArray[np.bool_], sexes: alleles.Sexes, panel: str
 ) -> npt.NDArray[np.float64]:
     """Each of `rows`' MAC over `sexes`' samples (the columns of `calls.g` they name, in order):
     the smaller of its ALT and REF copies among the samples called, by `alleles.counts`."""
@@ -172,34 +177,34 @@ def _subset(sexes: alleles.Sexes, keep: npt.NDArray[np.bool_]) -> alleles.Sexes:
 
 
 def _complete(
-    calls: Calls, chromosome: str, sites: npt.NDArray[np.bool_], sexes: alleles.Sexes, panel: str
+    calls: _Calls, chromosome: str, sites: npt.NDArray[np.bool_], sexes: alleles.Sexes, panel: str
 ) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.bool_]]:
     """Step (3): of `sites`, those with a missing call among `sexes`' samples (`--geno 0`), and
     then those complete but below the MAC floor over them."""
     columns = np.array([calls.iids.index(iid) for iid in sexes.iids], dtype=np.intp)
-    missing = (calls.g[np.ix_(np.flatnonzero(sites), columns)] == MISSING).any(axis=1)
+    missing = (calls.g[np.ix_(np.flatnonzero(sites), columns)] == _MISSING).any(axis=1)
     incomplete = _within(sites, missing)
     complete = sites & ~incomplete
-    mac = minor_allele_counts(calls, chromosome, complete, sexes, panel)
-    return incomplete, _within(complete, mac < MAC_MIN)
+    mac = _minor_allele_counts(calls, chromosome, complete, sexes, panel)
+    return incomplete, _within(complete, mac < _MAC_MIN)
 
 
-def y_cuts(calls: Calls, sexes: alleles.Sexes, panel: str) -> Cuts:
+def _y_cuts(calls: _Calls, sexes: alleles.Sexes, panel: str) -> _Cuts:
     """The Y rule over `calls` (module docstring), in its order: universe, site cut, male cut,
     then complete variants and MAC over the males kept. `sexes` are `calls`' samples, all male."""
     alleles.require_males(sexes, panel)
     passing = np.array([f in PASSING_FILTERS for f in calls.filters], dtype=np.bool_)
-    universe = _within(passing, minor_allele_counts(calls, "Y", passing, sexes, panel) >= MAC_MIN)
-    missing = calls.g[np.flatnonzero(universe)] == MISSING
-    cut = _over(missing.sum(axis=1), len(calls.iids), SITE_MISSING_MAX)
+    universe = _within(passing, _minor_allele_counts(calls, "Y", passing, sexes, panel) >= _MAC_MIN)
+    missing = calls.g[np.flatnonzero(universe)] == _MISSING
+    cut = _over(missing.sum(axis=1), len(calls.iids), _SITE_MISSING_MAX)
     site_cut = _within(universe, cut)
     sites = universe & ~site_cut
-    male_cut = _over(missing[~cut].sum(axis=0), int((~cut).sum()), MALE_MISSING_MAX)
+    male_cut = _over(missing[~cut].sum(axis=0), int((~cut).sum()), _MALE_MISSING_MAX)
     incomplete, below = _complete(calls, "Y", sites, _subset(sexes, ~male_cut), panel)
-    return Cuts(passing, universe, site_cut, male_cut, incomplete, below)
+    return _Cuts(passing, universe, site_cut, male_cut, incomplete, below)
 
 
-def mt_cuts(calls: Calls, panel: str) -> Cuts:
+def _mt_cuts(calls: _Calls, panel: str) -> _Cuts:
     """The MT rule over `calls`, whose samples are the effective keep: complete variants only,
     then MAC over them. Every sample has one copy, so no sex is read."""
     n = len(calls.iids)
@@ -207,13 +212,13 @@ def mt_cuts(calls: Calls, panel: str) -> Cuts:
     passing = np.array([f in PASSING_FILTERS for f in calls.filters], dtype=np.bool_)
     incomplete, below = _complete(calls, "MT", passing, unknown, panel)
     none = np.zeros(len(passing), dtype=np.bool_)
-    return Cuts(passing, passing, none, np.zeros(n, dtype=np.bool_), incomplete, below)
+    return _Cuts(passing, passing, none, np.zeros(n, dtype=np.bool_), incomplete, below)
 
 
 # ------------------------------------------------------------------------------ samples
 
 
-def y_males(keep: Path, sex: Path, panel: str) -> list[str]:
+def _y_males(keep: Path, sex: Path, panel: str) -> list[str]:
     """The keep file's males, in its order, by the sex file's SEX column (`alleles.sexes`, the
     psam reader); a kept sample of unknown sex, or a sex file that is not there, is refused."""
     kept = tuple(read_keep(keep, panel))
@@ -222,7 +227,7 @@ def y_males(keep: Path, sex: Path, panel: str) -> list[str]:
     return [iid for iid, male in zip(kept, sexes.male, strict=True) if male]
 
 
-def mt_samples(keep: Path, calls: Path, panel: str) -> tuple[list[str], list[str]]:
+def _mt_samples(keep: Path, calls: Path, panel: str) -> tuple[list[str], list[str]]:
     """The keep file's samples with a chrM call, and those without one (in keep order), by the
     calls' `samples_without_any_call` (`mt_calls`), which must be beside them."""
     record = counts_path(calls)
@@ -239,7 +244,7 @@ def mt_samples(keep: Path, calls: Path, panel: str) -> tuple[list[str], list[str
 # ------------------------------------------------------------------------------ reading
 
 
-def read_calls(prefix: Path, chromosome: str, panel: str) -> Calls:
+def _read_calls(prefix: Path, chromosome: str, panel: str) -> _Calls:
     """The hard calls of the fileset at `prefix`, every record on `chromosome`."""
     pvar, psam, pgen = (Path(f"{prefix}.{ext}") for ext in ("pvar", "psam", "pgen"))
     blocks = list(records(pvar, panel, info=False))
@@ -251,7 +256,7 @@ def read_calls(prefix: Path, chromosome: str, panel: str) -> Calls:
             raise InputError(f"panel {panel}: {pgen.name} and {pvar.name} differ in records")
         g = reader.range_int8(0, count)
     ids, positions, filters = _columns(blocks)
-    return Calls(ids=ids, positions=positions, filters=filters, iids=iids, g=g)
+    return _Calls(ids=ids, positions=positions, filters=filters, iids=iids, g=g)
 
 
 def _columns(blocks: list[Records]) -> tuple[list[str], npt.NDArray[np.int64], list[str]]:
@@ -291,15 +296,15 @@ def _canonical(label: str, panel: str) -> str:
 # ------------------------------------------------------------------------------ recording
 
 
-def _ids(calls: Calls, mask: npt.NDArray[np.bool_]) -> list[str]:
+def _ids(calls: _Calls, mask: npt.NDArray[np.bool_]) -> list[str]:
     return [calls.ids[i] for i in np.flatnonzero(mask)]
 
 
-def _iids(calls: Calls, mask: npt.NDArray[np.bool_]) -> list[str]:
+def _iids(calls: _Calls, mask: npt.NDArray[np.bool_]) -> list[str]:
     return [calls.iids[i] for i in np.flatnonzero(mask)]
 
 
-def drops(calls: Calls, cuts: Cuts) -> dict[str, Any]:
+def _drops(calls: _Calls, cuts: _Cuts) -> dict[str, Any]:
     """Each step's drops, in the rule's order: counts for the records never in the universe,
     IDs (variants) and IIDs (males) for the rest."""
     steps: dict[str, Any] = {
@@ -318,7 +323,7 @@ def drops(calls: Calls, cuts: Cuts) -> dict[str, Any]:
     return steps
 
 
-def write_keep(path: Path, iids: Sequence[str]) -> None:
+def _write_keep(path: Path, iids: Sequence[str]) -> None:
     path.write_text("#IID\n" + "".join(f"{iid}\n" for iid in iids))
 
 
@@ -347,19 +352,19 @@ def _first_keep(job: Job) -> tuple[list[str], list[str] | None]:
     if job.chromosome == "Y":
         if job.sex is None:
             raise InputError(f"panel {job.panel}: Y needs the sex file (--sex)")
-        return y_males(job.keep, job.sex, job.panel), None
+        return _y_males(job.keep, job.sex, job.panel), None
     if job.sex is not None:
         raise InputError(f"panel {job.panel}: MT takes no sex file: every sample has one copy")
-    return mt_samples(job.keep, job.source, job.panel)
+    return _mt_samples(job.keep, job.source, job.panel)
 
 
-def first_args(job: Job) -> list[str]:
+def _first_args(job: Job) -> list[str]:
     """The first plink2 pass: build-inputs §3's conversion of every record, to `<out>.all`."""
     args = conversion_args(job.source, job.path(".all.keep"), job.path(".all"), job.sex)
     return [*args, "--set-invalid-haploid-missing"] if job.chromosome == "Y" else args
 
 
-def final_args(job: Job) -> list[str]:
+def _final_args(job: Job) -> list[str]:
     """The second pass: the kept variants and samples of `<out>.all`, which plink2 must keep
     whole under `--geno 0` and the MAC floor."""
     return [
@@ -372,7 +377,7 @@ def final_args(job: Job) -> list[str]:
         "--geno",
         "0",
         "--mac",
-        str(MAC_MIN),
+        str(_MAC_MIN),
         "--make-pgen",
         "pvar-cols=filter",
         "--out",
@@ -381,12 +386,32 @@ def final_args(job: Job) -> list[str]:
 
 
 def _stamp(job: Job, plink2: Plink2) -> dict[str, str]:
-    inputs = conversion_inputs(plink2.binary, first_args(job), job.source, job.keep)
-    inputs["final"] = " ".join(final_args(job))
-    inputs["rule"] = Y_RULE if job.chromosome == "Y" else MT_RULE
+    """Everything the fileset depends on: the commands, source, keep and plink2
+    (`conversion_inputs`), the rule's prose, its parameters (the thresholds and the order of its
+    steps), the engine's version, and Y's sex file or MT's uncovered samples. Any change forces
+    a re-conversion."""
+    inputs = conversion_inputs(plink2.binary, _first_args(job), job.source, job.keep)
+    inputs["final"] = " ".join(_final_args(job))
+    inputs["rule"] = _Y_RULE if job.chromosome == "Y" else _MT_RULE
+    inputs["parameters"] = json.dumps(_parameters(job.chromosome), sort_keys=True)
+    inputs["engine"] = __version__
     if job.sex is not None:
         inputs["sex"] = sha256(job.sex)
+    if job.chromosome == "MT":
+        inputs["uncovered"] = sha256(counts_path(job.source))
     return inputs
+
+
+def _parameters(chromosome: str) -> dict[str, Any]:
+    """The rule's thresholds and the order of its steps, as the stamp holds them."""
+    if chromosome == "MT":
+        return {"mac_min": _MAC_MIN, "order": list(_MT_ORDER)}
+    return {
+        "mac_min": _MAC_MIN,
+        "site_missing_max": str(_SITE_MISSING_MAX),
+        "male_missing_max": str(_MALE_MISSING_MAX),
+        "order": list(_Y_ORDER),
+    }
 
 
 def _check_final(job: Job, kept_ids: list[str], kept_iids: list[str]) -> None:
@@ -395,7 +420,7 @@ def _check_final(job: Job, kept_ids: list[str], kept_iids: list[str]) -> None:
     if got != kept_ids:
         raise ToolFailed(
             f"panel {job.panel}: plink2 kept {len(got)} {job.chromosome} variants where the rule "
-            f"kept {len(kept_ids)} (--geno 0 --mac {MAC_MIN} disagree with the rule)"
+            f"kept {len(kept_ids)} (--geno 0 --mac {_MAC_MIN} disagree with the rule)"
         )
     if psam_iids(job.path(".psam"), job.panel) != kept_iids:
         raise ToolFailed(f"panel {job.panel}: plink2's psam is not the effective keep")
@@ -405,14 +430,14 @@ def _records(pvar: Path) -> list[str]:
     return [line for line in pvar.read_text().splitlines() if line and not line.startswith("#")]
 
 
-def _cuts(job: Job, calls: Calls) -> Cuts:
+def _cuts(job: Job, calls: _Calls) -> _Cuts:
     if job.chromosome == "MT":
-        return mt_cuts(calls, job.panel)
+        return _mt_cuts(calls, job.panel)
     assert job.sex is not None  # _first_keep refused Y without one
-    return y_cuts(calls, alleles.sexes([job.path(".all.psam")], calls.iids, job.panel), job.panel)
+    return _y_cuts(calls, alleles.sexes([job.path(".all.psam")], calls.iids, job.panel), job.panel)
 
 
-def _refuse_empty(job: Job, cuts: Cuts) -> None:
+def _refuse_empty(job: Job, cuts: _Cuts) -> None:
     if not cuts.kept.any() or not cuts.samples.any():
         raise InputError(
             f"panel {job.panel}: the {job.chromosome} rule keeps {int(cuts.kept.sum())} variants "
@@ -425,10 +450,10 @@ def _provenance(job: Job, steps: dict[str, Any], uncovered: list[str] | None) ->
     kept = steps["kept"]
     return {
         "chromosome": job.chromosome,
-        "rule": Y_RULE if job.chromosome == "Y" else MT_RULE,
-        "mac_min": MAC_MIN,
-        "site_missing_max": _percent(SITE_MISSING_MAX) if job.chromosome == "Y" else None,
-        "male_missing_max": _percent(MALE_MISSING_MAX) if job.chromosome == "Y" else None,
+        "rule": _Y_RULE if job.chromosome == "Y" else _MT_RULE,
+        "mac_min": _MAC_MIN,
+        "site_missing_max": _percent(_SITE_MISSING_MAX) if job.chromosome == "Y" else None,
+        "male_missing_max": _percent(_MALE_MISSING_MAX) if job.chromosome == "Y" else None,
         "records": steps["records"],
         "not_passing": steps["not_passing"],
         "below_mac_across_all_samples": steps["below_mac_across_all_samples"],
@@ -448,7 +473,7 @@ def _provenance(job: Job, steps: dict[str, Any], uncovered: list[str] | None) ->
 def _decide(job: Job, uncovered: list[str] | None) -> dict[str, Any]:
     """Apply the rule to `<out>.all`, write the extract and the effective keep, and return the
     record of what it dropped and kept."""
-    calls = read_calls(job.path(".all"), job.chromosome, job.panel)
+    calls = _read_calls(job.path(".all"), job.chromosome, job.panel)
     cuts = _cuts(job, calls)
     _refuse_empty(job, cuts)
     kept_ids = _ids(calls, cuts.kept)
@@ -456,8 +481,8 @@ def _decide(job: Job, uncovered: list[str] | None) -> dict[str, Any]:
         raise InputError(f"panel {job.panel}: a kept {job.chromosome} variant ID repeats")
     job.path(".extract").write_text("".join(f"{i}\n" for i in kept_ids))
     kept_iids = _iids(calls, cuts.samples)
-    write_keep(job.path(".keep"), kept_iids)
-    steps: dict[str, Any] = drops(calls, cuts)
+    _write_keep(job.path(".keep"), kept_iids)
+    steps: dict[str, Any] = _drops(calls, cuts)
     if uncovered is not None:
         steps["uncovered"] = {"samples": len(uncovered), "iids": uncovered}
     steps["kept"] = {
@@ -487,10 +512,10 @@ def convert(job: Job, plink2: Plink2) -> dict[str, Any]:
         return dict(json.loads(record_path.read_text()))
     job.path(".stamp.json").unlink(missing_ok=True)
     job.out.parent.mkdir(parents=True, exist_ok=True)
-    write_keep(job.path(".all.keep"), first_samples)
-    plink2.run(first_args(job), job.path(".all.run.log"))
+    _write_keep(job.path(".all.keep"), first_samples)
+    plink2.run(_first_args(job), job.path(".all.run.log"))
     record = {**_decide(job, uncovered), "inputs": inputs}
-    plink2.run(final_args(job), job.path(".run.log"))
+    plink2.run(_final_args(job), job.path(".run.log"))
     _check_final(job, job.path(".extract").read_text().split(), _keep_iids(job))
     record_path.write_text(json.dumps(record, indent=1) + "\n")
     for leftover in ("pgen", "pvar", "psam", "log", "keep"):

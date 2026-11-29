@@ -455,7 +455,8 @@ pruning window. The regions also define "outside the excluded regions" for ogld#
     cannot do this, since `--mind` runs first. EUR: 905 variants from 264 of 333 males.
   - **MT**: haploid hard calls from the sparse MatrixTable's reads (`export_mt_dense_vcf.py`,
     then `opengwasdb ld mt-calls`): ALT at alt fraction ≥ 0.95, REF at ≤ 0.05, at depth ≥ 10; a
-    reference block of depth ≥ 10 is REF; any other entry is missing. 949 of the callset's 4,151
+    reference block of depth ≥ 10 is REF; any other entry is missing. A record whose FORMAT lacks
+    `GT`, `AD` or `DP` is refused, naming it. 949 of the callset's 4,151
     samples have no chrM call at all (`samples_without_any_call`, beside the calls), so MT's keep
     is the keep file less them; then complete variants with MAC ≥ 10. EUR: 94 variants from 514
     samples.

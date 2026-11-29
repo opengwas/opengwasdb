@@ -62,7 +62,6 @@ MALE_X_CODING: Final = "0/2"
 NON_AUTOSOMES: Final = ("X", "Y", "MT")
 
 
-
 class PloidyError(ValueError):
     """A chromosome label or position that has no ploidy zone."""
 

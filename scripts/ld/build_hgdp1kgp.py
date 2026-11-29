@@ -12,17 +12,17 @@ the package's conversion (`opengwasdb.ld.build.haploid`, `opengwasdb ld convert`
 variants only, from its effective keep (`<prefix>.keep`), which the Y or MT Store is built with;
 what each step dropped is in `<prefix>.conversion.json`.
 
-v2 holds X as three BCFs, PAR1, non-PAR and PAR2; they are concatenated in
-that order (`bcftools concat`) into one X fileset, since a build holds a chromosome in one fileset
-and keeps a PAR variant on X, and converted with `--update-sex` from
-`scripts/ld/make_sex_file.py`'s file (`$OPENGWASDB_LD_KEEP/sex.tsv`), since the build counts a
-male's one X copy. v2 has no Y or MT. The command is `test_panel.tools.conversion_args`,
-build-inputs §3's, with the panel's unrelated keep file (§10, ADR 0088 decision 11); this script
-adds only plink2's threads and memory. A fileset is current only when its stamp
-(`<prefix>.stamp.json`, `tools.stamp_matches`) records today's command, source checksum, keep file
-hash and plink2 version. The stamp is written after plink2 exits 0 and the fileset holds exactly
-the keep file's samples, so a conversion that failed, or was cut short, has none and is converted
-again. A conversion that finishes with other samples than the keep file's stops the run.
+v2 holds X as three BCFs, PAR1, non-PAR and PAR2; they are concatenated in that order
+(`bcftools concat`) into one X fileset, since a build holds a chromosome in one fileset and keeps
+a PAR variant on X, and converted with `--update-sex` from `scripts/ld/make_sex_file.py`'s file
+(`$OPENGWASDB_LD_KEEP/sex.tsv`), since the build counts a male's one X copy. v2 has no Y or MT.
+The command is `opengwasdb.ld.build.conversion.conversion_args`, build-inputs §3's, with the
+panel's unrelated keep file (§10, ADR 0088 decision 11); this script adds only plink2's threads
+and memory. A fileset is current only when its stamp (`<prefix>.stamp.json`,
+`conversion.stamp_matches`) records today's command, source checksum, keep file hash and plink2
+version. The stamp is written after plink2 exits 0 and the fileset holds exactly the keep file's
+samples, so a conversion that failed, or was cut short, has none and is converted again. A
+conversion that finishes with other samples than the keep file's stops the run.
 
 The LD Stores and Genotype Stores are built from these filesets in opengwas/opengwasdb-stores
 (`pixi run ld-stores build`, `tools/ld-stores/`; opengwasdb-stores#541), which runs
@@ -46,18 +46,18 @@ from pathlib import Path
 
 from make_sex_file import SEX_NAME
 from test_panel.roots import root, tool
-from test_panel.tools import (
+
+from opengwasdb.ld.build import haploid
+from opengwasdb.ld.build.conversion import (
+    Plink2,
     conversion_args,
     conversion_inputs,
     run_plink2,
-    sha256,
     source_checksum,
     stamp_matches,
     write_stamp,
 )
-
-from opengwasdb.ld.build import haploid
-from opengwasdb.ld.build.conversion import Plink2
+from opengwasdb.ld.build.record import sha256
 
 #: AFR first: it has the most variants, so its chr6 is the memory to watch.
 PANELS = ("AFR", "EUR", "EAS", "SAS", "AMR")
