@@ -22,7 +22,8 @@ Each decision below is marked with who took it:
   14). On 29 November 2026: a completion panel's Y and MT are converted from the run's own
   unrelated keep, and the AMR panel gets Y and MT (decision 15); and MT clumps against an MT
   Store of its own, as Y does, with `ld_stores_mt` always written and optional when read
-  (decision 5).
+  (decision 5). And, on 29 November 2026, that panukb-EUR-X-k15 holds non-PAR X only, with
+  the measured consequences (the note under Inputs).
 - **Ruled by the owner, 29 November 2026:** a Store of Y or MT alone records the ancestry's
   main Store's passed PC Check in place of running one (decision 6); and, choosing option B of
   the R3 costing, Pan-UKB EUR's X reaches a Store Release by an X import joined onto the
@@ -118,6 +119,31 @@ I1 and I3 are under `/data/opengwasdb/reference/hgdp1kgp-hg38/source/`, I2 under
 `/data/opengwasdb/work/ogld/phased_v2/`, and I4 under `/data/opengwasdb/reference/panukb-ld-eur-chrX/`.
 The dense MatrixTable the first D2 ruling named was probed and not kept: its chrM partition's
 13,028 rows are all chrY (decision 12).
+
+- **panukb-EUR-X-k15 holds X non-PAR only** (*taken by the orchestrator*, 29 November 2026, from
+  the x-checks measurement, `docs/benchmark-output/opengwasdb_519_x_ld_checks.json`). Pan-UKB
+  published chrX's non-PAR variants alone (I4's 791,246 rows), with no PAR, Y or MT, and nothing
+  in the Store's provenance said so. The joined Store holds 783,987 X variants and none in
+  PAR1 (10,001–2,781,479) or PAR2 (155,701,383–156,030,895).
+  - EUR PAR LD comes from HGDP+1kGP EUR (R2), not from this Store.
+  - A PAR row clumps `absent` against the Pan-UKB Store, never r = 0: all 336 PAR hits of
+    OGS-00011's 5e-8 tier were `absent`.
+  - The 1,263 non-PAR X hits of that tier that are `absent` are explained by Pan-UKB's list and
+    the lift, row by row on the rows' own hg19 positions and alleles: 673 are in no row of it;
+    545 are in a row the lift dropped (476 `allele_mismatch`, 69 `liftover_missing_or_ambiguous`);
+    42 are at a position a Pan-UKB row lifted to, with other alleles; and 3 are at a Pan-UKB
+    position, with other alleles. None is a variant Pan-UKB listed, the lift kept and the
+    Store lacks. A first count, by inverting the chain, said 745 in no row; it could not invert
+    a position outside every chain block, and the reviewer's recount corrected it.
+  - OGS-00003 (GRCh38, as OGS-00011 is), whose X hits are 18.3% absent against OGS-00011's
+    5.5% non-PAR, classifies the same way: of 3,219 absent non-PAR variants, 2,224 are in no
+    Pan-UKB row, 887 in a row the lift dropped (693 `allele_mismatch`, 194
+    `liftover_missing_or_ambiguous`), 96 at a lifted row's position and 12 at a Pan-UKB
+    position, with other alleles; none lifted and kept. OGS-00005's 3 absent rows are in no row.
+  - The Pan-UKB Stores refuse `opengwasdb clump`'s fixed kb 10,000 (`window_over_far`: far_bp
+    is 8,032,456; ADR 0106 §2). It is a pre-existing limit of panukb-EUR-k15, a loud refusal,
+    and no published Clumps group maps either Store. The JSON's kb 8,000 clumps are a
+    measurement window, not `opengwasdb clump`'s.
 
 ## Decision
 
