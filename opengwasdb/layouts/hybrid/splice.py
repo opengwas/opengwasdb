@@ -1626,6 +1626,7 @@ def prove_splice(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> d
         cells += _prove_added_dense(plan, staged, found)
         found.extend(_prove_added_overflow(plan, staged, spliced_spaces(identity)))
     found.extend(_prove_rho(plan, staged))
+    found.extend(_prove_names(plan, staged))
     found.extend(_probe_dropped_and_pruned(plan, staged))
     answers, differences = _answer_proof(plan, staged, identity)
     found.extend(differences)
@@ -2040,6 +2041,59 @@ def _overflow_reader(release: Path) -> Any:
     )
 
 
+def _prove_names(plan: SplicePlan, staged: Path) -> Iterator[str]:
+    """Every spliced row's rsID and `source_alid` against §7's result, from each
+    release's own record and the Increment's withholding list, not from the merge that
+    wrote them: a row only one release holds keeps that release's; a row both hold keeps
+    SOURCE's name unless the Increment names it otherwise or its dispute reached it, then
+    is blank, and keeps SOURCE's blank; a `source_alid` the two disagree on is none."""
+    expected = _expected_names(plan)
+    with closing(open_store(staged).variant_axis(aliases=False)) as axis:
+        for record in axis.records():
+            want = expected[record.variant_index]
+            got = (record.rsid or "", record.source_alid or None)
+            if got != want:
+                yield (f"names: {record.alid} holds {got}, and §7 gives {want} from "
+                       "SOURCE's, the Increment's and its withholding list")
+
+
+def _expected_names(plan: SplicePlan) -> list[tuple[str, str | None]]:
+    """§7's `(rsID, source_alid)` for each spliced row (`_prove_names`)."""
+    sides: list[list[Any]] = [[None, None] for _ in range(plan.n_variants_after)]
+    maps = [(plan.source, plan.shared_map.old_to_new)]
+    if plan.add is not None and plan.increment_map is not None:
+        maps.append((plan.add.path, plan.increment_map))
+    for side, (path, image) in enumerate(maps):
+        for row, held in _named_rows(path, image):
+            sides[row][side] = held
+    withheld = set() if plan.add is None else recorded_disputes(open_store(plan.add.path))
+    return [_section_7(theirs, mine, withheld) for theirs, mine in sides]
+
+
+def _named_rows(path: Path, image: np.ndarray) -> Iterator[tuple[int, tuple[str, str, Any]]]:
+    """Each row of `path`'s axis with an image: where, and its ALID, name, source_alid."""
+    with closing(open_store(path).variant_axis(aliases=False)) as axis:
+        for record in axis.records():
+            if image[record.variant_index] >= 0:
+                yield int(image[record.variant_index]), (
+                    record.alid, record.rsid or "", record.source_alid or None)
+
+
+def _section_7(theirs: Any, mine: Any, withheld: set[str] | frozenset[str]) -> tuple[str, Any]:
+    if theirs is None or mine is None:
+        _, name, source_alid = theirs if theirs is not None else mine
+        return name, source_alid
+    return _kept_name(theirs[0], theirs[1], mine[1], withheld), (
+        theirs[2] if theirs[2] == mine[2] else None)
+
+
+def _kept_name(alid: str, before: str, offered: str, withheld: set[str] | frozenset[str]) -> str:
+    """SOURCE's name where the Increment names it the same, or leaves it blank and no
+    dispute of its reached it; blank otherwise, and a SOURCE blank stays blank (§7)."""
+    keeps = offered == before or (not offered and alid not in withheld)
+    return before if before and keeps else ""
+
+
 def _prove_rho(plan: SplicePlan, staged: Path) -> Iterator[str]:
     """Every kept pair is SOURCE's bytes; every pair an added Analysis is in is what the
     estimator gives again from the spliced planes, since no Increment answer exists to
@@ -2055,14 +2109,33 @@ def _prove_rho(plan: SplicePlan, staged: Path) -> Iterator[str]:
         if not _same(want, held[name][: len(pairs)]):
             yield f"Rho {name}: the kept pairs are not the source's bytes"
     if plan.add is not None:
-        attrs = dict(spliced.attrs)
-        rho, n_null, _ = _added_pairs(plan, staged, np.asarray(spliced["variant_index"][:]),
-                                      attrs)
-        again = {"rho": rho.astype(held["rho"].dtype),
-                 "n_null": n_null.astype(held["n_null"].dtype)}
-        for name, values in again.items():
-            if not _same(values, held[name][len(pairs):]):
-                yield f"Rho {name}: an added Analysis's pairs are not the estimator's again"
+        rest = {name: values[len(pairs):] for name, values in held.items()}
+        yield from _prove_added_pairs(plan, staged, group["rho"], spliced, rest)
+
+
+#: The Rho settings a spliced matrix must keep from SOURCE's (§4): its added pairs are
+#: estimated, and proven, under SOURCE's, never under what the staged release says.
+_RHO_SETTINGS = ("z_thresh", "min_nulls", "window_bp", "grid_n", "method", "observed_only")
+
+
+def _prove_added_pairs(
+    plan: SplicePlan, staged: Path, source: Any, spliced: Any, held: Mapping[str, np.ndarray]
+) -> Iterator[str]:
+    """An added Analysis's pairs, recomputed with SOURCE's recorded settings at SOURCE's
+    thinned rows; a staged matrix whose settings or rows are not SOURCE's is refused."""
+    theirs, mine = dict(source.attrs), dict(spliced.attrs)
+    differing = [key for key in _RHO_SETTINGS if theirs.get(key) != mine.get(key)]
+    thinned = np.asarray(source["variant_index"][:])
+    if not _same(thinned, np.asarray(spliced["variant_index"][:])):
+        differing.append("variant_index")
+    if differing:
+        yield f"Rho settings: the spliced matrix's {', '.join(differing)} are not SOURCE's"
+        return
+    rho, n_null, _ = _added_pairs(plan, staged, thinned, theirs)
+    again = {"rho": rho.astype(held["rho"].dtype), "n_null": n_null.astype(held["n_null"].dtype)}
+    for name, values in again.items():
+        if not _same(values, held[name]):
+            yield f"Rho {name}: an added Analysis's pairs are not the estimator's again"
 
 
 def _prove_added_dense(plan: SplicePlan, staged: Path, found: list[str]) -> int:

@@ -661,3 +661,69 @@ def test_an_unknown_per_analysis_record_is_refused_by_name(
     increment = _edited_one(splice_increment, tmp_path, "manifest.json", unknown)
     with pytest.raises(SpliceError, match=r"mystery\.analyses holds per-Analysis records"):
         _splice(splice_seed, increment, tmp_path / "out.opengwasdb", ["a"])
+
+
+# ── §8b proves §7's names, and Rho under SOURCE's settings (#522 fix 5) ──────
+
+
+def _renamed(release: Path, directory: Path, names: dict[str, str | None]) -> Path:
+    """A copy of `release` whose shared axis names the ALIDs of `names` as given."""
+    from opengwasdb.variants.axis import write_variant_axis
+    from opengwasdb.variants.normalise import CanonicalVariant
+
+    copy = copied(release, directory)
+    from opengwasdb.store import open_store
+
+    with closing(open_store(copy).variant_axis(aliases=False)) as axis:
+        records = list(axis.records())
+    rsids = {r.alid: r.rsid for r in records if r.rsid}
+    for alid, name in names.items():
+        rsids.pop(alid, None)
+        if name:
+            rsids[alid] = name
+    write_variant_axis(
+        copy, [CanonicalVariant(r.chromosome, r.position, r.effect_allele, r.other_allele)
+               for r in records], rsids, [r.source_alid for r in records])
+    return copy
+
+
+@pytest.mark.parametrize("case", ["kept blank named", "new name withheld", "unchanged named"])
+def test_the_proof_holds_every_row_to_section_7s_names(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
+    case: str,
+) -> None:
+    """A SOURCE blank the Increment names stays blank; a variant only the Increment
+    holds takes its name; a row neither names stays unnamed. Each written otherwise is
+    refused, unchanged rows and Increment-only rows included."""
+    new, blank = (alid for alid in NAMED)
+    unnamed = panel_rows()[20].alid
+    names = {"kept blank named": {blank: NAMED[blank]}, "new name withheld": {new: None},
+             "unchanged named": {unnamed: "rs1"}}[case]
+    copy = _renamed(replaced["path"], tmp_path, names)
+    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
+    manifest = _manifest(copy)
+    with pytest.raises(SpliceProofError) as refused:
+        prove_splice(plan, copy, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
+    alid = next(iter(names))
+    assert any(d.startswith(f"names: {alid}") for d in refused.value.differences), \
+        refused.value.differences
+
+
+def test_added_rho_is_proven_under_sources_settings(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recomputed with the staged matrix's own settings, a wrong setting agrees with
+    itself; the proof reads SOURCE's and refuses a staged one that differs."""
+    import zarr
+
+    copy = copied(replaced["path"], tmp_path)
+    rho = zarr.open_group(str(copy / "dense" / "data.zarr" / "rho"), mode="r+")
+    rho.attrs["window_bp"] = int(rho.attrs["window_bp"]) * 2
+    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
+    monkeypatch.setattr(splice, "_answer_proof", lambda *_args: ({}, []))
+    manifest = _manifest(copy)
+    with pytest.raises(SpliceProofError) as refused:
+        prove_splice(plan, copy, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
+    assert any(d.startswith("Rho settings: the spliced matrix's window_bp")
+               for d in refused.value.differences), refused.value.differences
