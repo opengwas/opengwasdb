@@ -64,6 +64,7 @@ import functools
 import json
 import os
 import sqlite3
+import sys
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
@@ -937,6 +938,12 @@ def test_the_unions_questions_answer_the_same(releases: dict[str, Path]) -> None
     `eaf` within δ plus the answered values' own rounding, `se` and `beta` within both
     releases' SE bounds (`_se_held`, difference 9); what remains is exactly Rho (its own
     test), the orientation (difference 5) and the names (their own test)."""
+    assert answer_differences(releases) == []
+
+
+def answer_differences(releases: dict[str, Path]) -> list[str]:
+    """The union's question set asked of `releases["splice"]` and the union: every
+    difference but Rho, the orientation and the names, each tested on its own."""
     with query_store(releases["union"]) as q:
         reference = reference_of(q)
     want = projected_arrays(releases["union"], reference, query=query_store)
@@ -946,9 +953,8 @@ def test_the_unions_questions_answer_the_same(releases: dict[str, Path]) -> None
                    _Rows({i: aid for aid, i in reference.analyses.items()}, rows), releases)
     tolerance = _delta(releases["splice"], releases["union"]) + _answered_rounding(want, got)
     differences = array_differences(want, got, eaf_logit_tolerance=tolerance)
-    unexplained = [d for d in differences if not d.startswith(("rho/", "names/")) and not any(
+    return [d for d in differences if not d.startswith(("rho/", "names/")) and not any(
         d.endswith(f"/{column}") for column in ORIENTATION)]
-    assert unexplained == []
 
 
 @dataclass(frozen=True)
@@ -1051,7 +1057,13 @@ def test_the_cases_left_to_real_data_are_counted(releases: dict[str, Path]) -> N
     if TRIAL:
         assert reach["se_plans"]["b"]["kind"] == "int8_residual"
         assert reach["se_plan_differs"] is False
-        assert reach["imputed_se_widened"]["splice"] > 0
+        # Every added imputed cell is widened (its inputs were the Increment's float16);
+        # the Trial's kept Analyses impute nothing, so their path is planted instead
+        # (`test_a_kept_imputed_cell_is_widened_only_where_its_block_inputs_differ`).
+        for key in ("splice", "union"):
+            cells, widened = reach["imputed_se_cells"][key], reach["imputed_se_widened"][key]
+            assert widened["added"] == cells["added"] > 0, key
+            assert widened["kept"] == cells["kept"] == 0, key
         assert reach["unequal_ranges"] is True and reach["rho_pairs_differing"] == 0
         assert reach["opposite_order_withheld"] == 0
         assert reach["reference_rows_only_i_observes"] == 0
@@ -1082,6 +1094,20 @@ def _measured_rho(want: dict[Any, tuple[float, int]], got: dict[Any, tuple[float
     return out
 
 
+def _imputed_counts(splice: Path, union: Path, added: set[str]) -> dict[str, Any]:
+    """Each release's imputed cells, kept and added, and how many carry input bounds."""
+    bounds = _input_bounds(splice, union)
+    out: dict[str, Any] = {"imputed_se_cells": {}, "imputed_se_widened": {}}
+    for key, release in (("splice", splice), ("union", union)):
+        cells = _dense(release, {})
+        for side, ids in (("added", added), ("kept", set(cells) - added)):
+            out["imputed_se_cells"].setdefault(key, {})[side] = sum(
+                int((cells[a]["imputed"] == 1).sum()) for a in ids)
+            out["imputed_se_widened"].setdefault(key, {})[side] = sum(
+                int((bounds[release][a] > 0).sum()) for a in ids)
+    return out
+
+
 def _reach(releases: dict[str, Path]) -> dict[str, Any]:
     """What this pair reached, observed from what each release recorded, never inferred:
     a gate deciding one Analysis's orientation on one side and not the other, by the
@@ -1100,12 +1126,10 @@ def _reach(releases: dict[str, Path]) -> dict[str, Any]:
     named = {r.alid: r.rsid for r in _records(union)}
     plan = plan_splice(r_b, add=releases["increment"])
     plans = {key: _manifest(releases[key])["encoding"]["se"] for key in ("b", "union")}
-    bounds = _input_bounds(splice, union)
     return {
         "se_plans": plans,
         "se_plan_differs": plans["b"] != plans["union"],
-        "imputed_se_widened": {key: int(sum(int((v > 0).sum()) for v in bounds[r].values()))
-                               for key, r in (("splice", splice), ("union", union))},
+        **_imputed_counts(splice, union, set(added)),
         "overlap_gate": sum(1 for a, b in gates if (a == "overlap") != (b == "overlap")),
         "variance_gate": sum(1 for a, b in gates if (a == "variance") != (b == "variance")),
         "unequal_ranges": _step(splice) != _step(union),
@@ -1342,3 +1366,110 @@ def test_the_input_bound_covers_each_input_where_it_lies(releases: dict[str, Pat
     value = np.array([0.0123], np.float32)
     rounding = np.log1p(np.spacing(value[0]) / 2 / float(value[0]))
     assert _input_bound(union, value, False) >= half + rounding
+
+
+def _put_exception(group: Any, plane: str, cell: tuple[int, int], key: int,
+                   value: float) -> None:
+    """Hold `value` exactly at `cell` of `group`'s residual `plane`: its code the exception
+    marker, `value` at `key` in the plane's exception table, kept in key order."""
+    from opengwasdb.store_reader.encoding.plan import SE_EXCEPTION
+
+    group[plane][cell] = SE_EXCEPTION
+    index, values = group[f"{plane}_exception_index"], group[f"{plane}_exception_value"]
+    keys, held = np.asarray(index[:], np.int64), np.asarray(values[:], np.float32)
+    held = held[keys != key]
+    keys = keys[keys != key]
+    at = int(np.searchsorted(keys, key))
+    keys, held = np.insert(keys, at, key), np.insert(held, at, np.float32(value))
+    index.resize((len(keys),))
+    values.resize((len(held),))
+    index[:], values[:] = keys, held
+
+
+def _planted_imputed_se(releases: dict[str, Path], tmp_path: Path) -> tuple[Path, int]:
+    """A copy of R_splice whose `b` holds, at an imputed cell the subset and the tiers
+    also hold, an SE apart from the union's by more than the two cells' coding allowances
+    and by less than those plus both releases' input bounds: in the Dense plane, the
+    subset and every tier. Returns the copy and the row."""
+    import shutil
+
+    import zarr
+
+    splice, union = releases["splice"], releases["union"]
+    group, name = release_arrays(splice / "dense"), _subset_names(splice)[0]
+    slots = list(np.asarray(group["indexed_subsets"][name]["variant_index"][:]))
+    cells = _dense(splice, {})["b"]
+    row = next(int(r) for r in np.flatnonzero(cells["imputed"] == 1) if int(r) in slots)
+    theirs = _dense(union, {})["b"]["se"][row : row + 1]
+    old = (_se_allowance(union, theirs, False) + _se_allowance(splice, theirs, True))[0]
+    bounds = _input_bounds(splice, union)
+    inputs = float(bounds[union]["b"][row] + bounds[splice]["b"][row])
+    assert inputs > 0
+    value = float(theirs[0]) * float(np.exp(-(old + inputs / 2)))
+    copy = Path(shutil.copytree(splice, tmp_path / "planted.opengwasdb"))
+    dense = zarr.open_group(str(copy / "dense" / "data.zarr"), mode="r+")
+    n, col = int(dense["imputed"].shape[1]), _order(copy).index("b")
+    _put_exception(dense, "se", (row, col), row * n + col, value)
+    subset = dense["indexed_subsets"][name]
+    slot, n_slots = slots.index(row), int(subset["se"].shape[1])
+    _put_exception(subset, "se", (col, slot), col * n_slots + slot, value)
+    for tier in dense["top_hits"].group_keys():
+        t = dense["top_hits"][tier]
+        at = np.flatnonzero((np.asarray(t["variant_index"][:]) == row)
+                            & (np.asarray(t["analysis_index"][:]) == col))
+        se = np.asarray(t["se"][:])
+        se[at] = np.float32(value)
+        t["se"][:] = se
+    return copy, row
+
+
+@trial_only
+def test_the_input_bounds_hold_a_planted_imputed_pair_in_every_comparison(
+    releases: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Planted in the Dense plane, the subset and every tier (`_planted_imputed_se`), the
+    pair agrees in the Dense, subset, tier and answer comparisons, each of which adds the
+    input bounds; with the input bounds zero, each of them names it."""
+    copy, row = _planted_imputed_se(releases, tmp_path)
+    planted = {**releases, "splice": copy}
+    crossings = _crossings(releases)
+    comparisons = {
+        "dense": lambda: dense_differences(copy, releases["union"], crossings),
+        "subset": lambda: subset_differences(copy, releases["union"], crossings),
+        "tier": lambda: tier_differences(copy, releases["union"], crossings),
+        "answers": lambda: answer_differences(planted),
+    }
+    for name, compare in comparisons.items():
+        assert compare() == [], name
+    real = _input_bounds
+
+    def zero(splice: Path, union: Path) -> dict[Path, dict[str, np.ndarray]]:
+        return {r: {a: np.zeros_like(v) for a, v in held.items()}
+                for r, held in real(splice, union).items()}
+
+    monkeypatch.setattr(sys.modules[__name__], "_input_bounds", zero)
+    assert f"dense se: b row {row}" in comparisons["dense"]()
+    for name in ("subset", "tier", "answers"):
+        assert comparisons[name](), name
+
+
+@trial_only
+def test_a_kept_imputed_cell_is_widened_only_where_its_block_inputs_differ(
+    releases: dict[str, Path]
+) -> None:
+    """A kept Analysis over two blocks: in the first an observed SE differs between the
+    releases, in the second every input is equal. Only the first block's imputed cell
+    carries input bounds, in each release: more than none of its imputed cells, fewer than
+    all."""
+    blocks = (np.array([0, 1, 2]), np.array([3, 4, 5]))
+    imputed = np.array([0, 0, 1, 0, 0, 1])
+    mine = {"se": np.array([0.05, 0.04, 0.03, 0.05, 0.04, 0.03], np.float32),
+            "imputed": imputed}
+    theirs = {"se": np.array([0.051, 0.04, 0.0302, 0.05, 0.04, 0.0301], np.float32),
+              "imputed": imputed}
+    differ = _inputs_differ(mine, theirs, blocks)
+    observed = _observed_in_both(mine, theirs)
+    for release, cells in ((releases["b"], mine), (releases["union"], theirs)):
+        bounds = _imputed_bounds(release, cells, observed, differ, blocks, False)
+        assert 0 < int((bounds > 0).sum()) < int((imputed == 1).sum())
+        assert bounds[2] > 0 and bounds[5] == 0
