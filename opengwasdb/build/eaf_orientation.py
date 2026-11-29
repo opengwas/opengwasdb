@@ -68,7 +68,6 @@ from opengwasdb.encoding.timing import log_phase
 from opengwasdb.model.analyses import Analysis
 from opengwasdb.model.enums import EafOrientationMethod, EafOrientationOutcome
 from opengwasdb.model.ld_panel_files import chromosome_tables, list_chromosomes
-from opengwasdb.readers import orientation
 from opengwasdb.store_reader.identity import VariantNormalisationError
 from opengwasdb.variants.cpra import panel_view
 from opengwasdb.variants.normalise import orient_to_canonical
@@ -1016,11 +1015,15 @@ def alt_reference(reference: EafReference, cpras: Iterable[str]) -> EafReference
     EAF tables stay 0.3-keyed until the panels are CPRA (#517's completion slice), so each
     CPRA is found by its ALID (`cpra.panel_view`) and its A1 frequency complemented where
     A1 is REF. A CPRA the reference lacks has no entry."""
+    # On use: `opengwasdb.readers` loads pandas, which no query may (#450), and a query
+    # imports this module for its evidence types.
+    from opengwasdb.readers.orientation import a1_frequencies
+
     held = [(cpra, *panel_view(cpra)) for cpra in cpras]
     held = [(cpra, alid, ref_is_a1) for cpra, alid, ref_is_a1 in held if alid in reference.eaf]
     a1 = np.fromiter((reference.eaf[alid] for _, alid, _ in held), np.float64, len(held))
     ref_is_a1 = np.fromiter((flag for *_, flag in held), bool, len(held))
-    alt = orientation.a1_frequencies(ref_is_a1, a1)
+    alt = a1_frequencies(ref_is_a1, a1)
     return replace(reference, eaf=dict(zip((c for c, *_ in held), alt.tolist(), strict=True)))
 
 
