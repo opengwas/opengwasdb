@@ -16,7 +16,7 @@ from typing import NoReturn
 import numpy as np
 import pytest
 import zarr
-from dense_sources import build_dense_fixture
+from dense_sources import build_dense_fixture, write_release_manifest
 
 from opengwasdb import overview as overview_module
 from opengwasdb.layouts.dense.indexed_subsets import build_indexed_subset
@@ -642,7 +642,8 @@ def test_rho_tab_heatmap_caps_at_300_traits(tmp_path):
     n_pairs = n_analyses * (n_analyses - 1) // 2
     store = tmp_path / "rho-store.opengwasdb"
     store.mkdir()
-    _write_manifest(store)
+    # A whole manifest: the Rho Matrix's reader learns its release from it (ogquery#13).
+    write_release_manifest(store, store_id="fixture-store", format_version="0.3.0")
     write_rho_group(
         store,
         np.linspace(-0.8, 0.8, n_pairs, dtype=np.float32),

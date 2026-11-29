@@ -24,18 +24,22 @@ from ogquery.digests import (
     IncompleteResultError,
     QueryOpener,
     Question,
+    Reference,
     adapter_name,
+    array_differences,
     differences,
     digest_array,
     expects_refusal,
     narrowed_range_question,
     probed_alids,
+    projected_arrays,
     query_shapes,
     questions,
     range_questions,
     readable_answer,
     readable_differences,
     readable_value,
+    reference_of,
     refusal_questions,
     result_digests,
     unposed_range_questions,
@@ -50,17 +54,25 @@ def _query_store(path: Path) -> Any:
 
 
 def release_answers(
-    path: str | Path, *, query: QueryOpener | None = None, readable: bool = True
+    path: str | Path,
+    *,
+    query: QueryOpener | None = None,
+    readable: bool = True,
+    reference: Reference | None = None,
 ) -> dict[str, Any]:
     """`ogquery.digests.release_answers`, opening the release with `query_store` unless
     `query` says otherwise."""
-    return _digests.release_answers(path, query=query or _query_store, readable=readable)
+    return _digests.release_answers(
+        path, query=query or _query_store, readable=readable, reference=reference
+    )
 
 
-def release_digests(path: str | Path, *, query: QueryOpener | None = None) -> dict[str, Any]:
+def release_digests(
+    path: str | Path, *, query: QueryOpener | None = None, reference: Reference | None = None
+) -> dict[str, Any]:
     """`ogquery.digests.release_digests`, opening the release with `query_store` unless
     `query` says otherwise."""
-    return _digests.release_digests(path, query=query or _query_store)
+    return _digests.release_digests(path, query=query or _query_store, reference=reference)
 
 
 __all__ = [
@@ -69,23 +81,27 @@ __all__ = [
     "QueryOpener",
     "Question",
     "RANGE_CELLS_ASKED",
+    "Reference",
     "RANGE_QUESTIONS",
     "RANGE_ROWS_ASKED",
     "RESULT_ARRAY_NAMES",
     "SECTIONS",
     "VALUES",
     "adapter_name",
+    "array_differences",
     "differences",
     "digest_array",
     "expects_refusal",
     "narrowed_range_question",
     "probed_alids",
+    "projected_arrays",
     "query_shapes",
     "questions",
     "range_questions",
     "readable_answer",
     "readable_differences",
     "readable_value",
+    "reference_of",
     "refusal_questions",
     "release_answers",
     "release_digests",

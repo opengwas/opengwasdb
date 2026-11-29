@@ -815,6 +815,56 @@ def check_observed_view_command(
     raise typer.Exit(1)
 
 
+@app.command("derive-byte-genome")
+def derive_byte_genome_command(
+    fasta: Annotated[
+        Path, typer.Argument(help="The indexed FASTA (plain, or bgzipped with its .gzi)")
+    ],
+    output: Annotated[
+        Path,
+        typer.Argument(help="The byte genome's data file; its sidecar is <output>.json"),
+    ],
+    assembly: Annotated[
+        str, typer.Option(help="The assembly the FASTA is, recorded in the sidecar")
+    ] = "GRCh38",
+) -> None:
+    """Derive the byte genome CPRA formation reads REF from (ogquery ADR 0003; #517).
+
+    Every primary contig of FASTA is written, upper-cased, by ogquery's
+    `write_byte_genome`, with a sidecar recording the FASTA's path, SHA-256 and sequence
+    digest, this command, the package version and the time. Nothing is published until
+    the digest computed from the written bytes is the FASTA's, and an existing file is
+    never overwritten. The output is what `--byte-genome PATH` names on a 0.4.0 build.
+    """
+    import shlex
+
+    from ogquery.genome import ByteGenomeError
+
+    from opengwasdb.variants.byte_genome import derive_byte_genome
+    from opengwasdb.variants.fasta_sequence import UnindexedFasta
+
+    # The derivation as asked, rebuilt from its arguments: the same however it was invoked.
+    command = shlex.join(
+        ["opengwasdb", "derive-byte-genome", str(fasta), str(output), "--assembly", assembly]
+    )
+    try:
+        derived = derive_byte_genome(fasta, output, command=command, assembly=assembly)
+    except (FileExistsError, UnindexedFasta, ByteGenomeError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    _echo_summary(
+        {
+            "path": str(derived.path),
+            "sidecar": str(derived.sidecar),
+            "sequence_digest": derived.sequence_digest,
+            "data_sha256": derived.data_sha256,
+            "source_sha256": derived.source_sha256,
+            "contigs": derived.contigs,
+            "bases": derived.bases,
+        }
+    )
+
+
 @app.command("build-dense")
 def build_dense_command(
     output_path: Path,

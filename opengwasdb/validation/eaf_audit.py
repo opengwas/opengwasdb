@@ -41,6 +41,7 @@ from opengwasdb.model.enums import EafOrientationOutcome, EafScope
 from opengwasdb.query import query_store
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.analyses import read_analyses
+from opengwasdb.variants.axis import alid_record
 
 log = logging.getLogger(__name__)
 
@@ -76,7 +77,7 @@ def _axis_hashes(store_path: Path) -> np.ndarray:
     """
     with closing(open_store(store_path).variant_axis(aliases=False)) as axis:
         hashes: dict[int, int] = {
-            record.variant_index: site_hash(record.alid) for record in axis.records()
+            record.variant_index: site_hash(alid_record(record).alid) for record in axis.records()
         }
     out = np.zeros(max(hashes) + 1 if hashes else 0, dtype=np.uint64)
     for index, value in hashes.items():
@@ -88,7 +89,7 @@ def _alids_at(store_path: Path, rows: set[int]) -> dict[int, str]:
     """`{variant_index: alid}` for the rows the per-Analysis samples chose."""
     with closing(open_store(store_path).variant_axis(aliases=False)) as axis:
         return {
-            record.variant_index: record.alid
+            record.variant_index: alid_record(record).alid
             for record in axis.records()
             if record.variant_index in rows
         }

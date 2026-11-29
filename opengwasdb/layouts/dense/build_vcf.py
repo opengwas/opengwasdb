@@ -554,7 +554,7 @@ def _unmatched_lifted_away(
     return {key: reason for key, reason in candidates.items() if key not in declared}
 
 
-def _known_among(keys: Sequence[str], known: LiftedAway) -> dict[str, LiftedAwayReason]:
+def _known_among(keys: Sequence[str], known: LiftedAway) -> dict[str, str]:
     """The ``keys`` the routing already knows a lift placed where no row can be."""
     return {key: known[key] for key in keys if key in known}
 

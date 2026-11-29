@@ -129,7 +129,12 @@ with query_store(path) as q:
     ]
     table = q.variants_table()
     axis = q._variant_axis
-    records = [axis.by_index(0), *axis.by_indices([0, len(table) - 1]).values(), *axis.records()]
+    space = axis.index_space
+    records = [
+        axis.by_index(0, expect_space=space),
+        *axis.by_indices([0, len(table) - 1], expect_space=space).values(),
+        *axis.records(),
+    ]
 print(json.dumps({
     "questions": len(digests["shapes"]) + len(digests["range_probes"]),
     "resolved": sorted({row["rsid"] for row in rows}),

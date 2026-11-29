@@ -310,7 +310,7 @@ def main() -> None:
         vi = params["phewas_variant_index"]
         from opengwasdb.variants.axis import VariantAxis
         va = VariantAxis(completed_path)
-        rec = va.by_index(vi)
+        rec = va.by_index(vi, expect_space=va.index_space)
         va.close()
         if rec:
             alid = rec.alid

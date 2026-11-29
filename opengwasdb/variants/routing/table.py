@@ -27,7 +27,7 @@ import logging
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -445,6 +445,31 @@ class _KeyIndex:
         at[rows] = place
 
 
+class RouteEntry(NamedTuple):
+    """One routing entry: the place its rows go (``target`` on axis ``axis``), whether
+    Pass 2 flips them (``swap``), and, on a CPRA routing, whether the source's effect
+    allele is its CPRA's ALT (``effect_is_alt``, spec §5; None on a 0.3 routing)."""
+
+    target: int
+    axis: int
+    swap: bool
+    effect_is_alt: bool | None
+
+
+def _effect_is_alt_of(
+    sites: Sequence[SourceKey], effect_is_alt: Mapping[SourceKey, bool]
+) -> np.ndarray:
+    """Each placed site's ``effect_is_alt``, in ``sites``' order; a site without one is a
+    routing that lost it, refused."""
+    missing = [site for site in sites if site not in effect_is_alt]
+    if missing:
+        raise ValueError(
+            f"{len(missing)} routed site(s) carry no effect_is_alt (first: {missing[0]}); "
+            "every entry of a CPRA routing carries one (spec §5)"
+        )
+    return np.fromiter((effect_is_alt[site] for site in sites), dtype=bool, count=len(sites))
+
+
 class RouteTable:
     """Source routing keys -> a place on one of a build's axes.
 
@@ -461,11 +486,13 @@ class RouteTable:
         *,
         n_axes: int,
         keep_unmatched: bool,
+        effect_is_alt: np.ndarray | None = None,
     ) -> None:
         self._keys = keys
         self._target = target
         self._axis = axis
         self._swaps = swaps
+        self._effect_is_alt = effect_is_alt
         self._n_axes = n_axes
         self._keep_unmatched = keep_unmatched
 
@@ -477,8 +504,12 @@ class RouteTable:
         axes: Sequence[Sequence[str]],
         *,
         keep_unmatched: bool,
+        effect_is_alt: Mapping[SourceKey, bool] | None = None,
     ) -> RouteTable:
         """Place every routed site on the first axis that holds its ALID.
+
+        ``effect_is_alt``, on a CPRA routing (#517), says for each site whether its
+        effect allele is its CPRA's ALT; each entry carries it beside its flip (spec §5).
 
         A site whose ALID no axis holds is left out, so its associations are
         unmatched. Two sites one routing key spells -- one site written in two
@@ -493,11 +524,15 @@ class RouteTable:
         sites, targets, axis_ids, swapped = _placed_sites(site_alid, reoriented, indices)
         del indices
         keys, order = _indexed(sites, routing_keys.key_hash)
+        alt = None if effect_is_alt is None else _effect_is_alt_of(sites, effect_is_alt)[order]
         target, axis, swaps = _in_key_order(order, targets, axis_ids, swapped)
         _refuse_folded_conflicts(
             keys, target, axis, swaps, lambda at: routing_key(sites[order[at]]).encode()
         )
-        table = cls(keys, target, axis, swaps, n_axes=len(axes), keep_unmatched=keep_unmatched)
+        table = cls(
+            keys, target, axis, swaps, n_axes=len(axes), keep_unmatched=keep_unmatched,
+            effect_is_alt=alt,
+        )
         hashed = int(hash_tagged(keys.values).sum())
         log.info(
             "Pass 2 lookup: %d variant keys, %d of them hashed and matched on the full key, "
@@ -510,6 +545,20 @@ class RouteTable:
 
     def __len__(self) -> int:
         return len(self._keys)
+
+    def entry(self, site: SourceKey) -> RouteEntry | None:
+        """The routing entry Pass 2 finds ``site``'s rows by, or None where it has none."""
+        chrom, pos, ref, alt = site
+        found, at = self._keys.find(self._keys.codec.encode([chrom], [pos], [ref], [alt]))
+        if not found[0]:
+            return None
+        place = int(at[0])
+        return RouteEntry(
+            int(self._target[place]),
+            0 if self._axis is None else int(self._axis[place]),
+            bool(self._swaps[place]),
+            None if self._effect_is_alt is None else bool(self._effect_is_alt[place]),
+        )
 
     def route_reader(
         self,

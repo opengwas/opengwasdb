@@ -176,7 +176,9 @@ def place_held_sources(
         placement.reoriented,
         frozenset(ambiguous),
         len(sites) - len(placement.alid) - len(placement.away) - len(collisions.sources),
-        placement.away,
+        # A lift without a sequence drops only Lifted Away sites: a reason of any other
+        # kind (a CPRA build's span projection, #517) is refused here, never miscounted.
+        {key: LiftedAwayReason(reason) for key, reason in placement.away.items()},
         collisions,
     )
 

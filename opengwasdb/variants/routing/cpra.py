@@ -1,0 +1,321 @@
+"""A routing's sites settled to CPRAs, with the flip that signs each for ALT (#517).
+
+Spec §4.0, "Once per site, on the union", and §5. Pass 1 places every source site on
+GRCh38 and names the 0.3 ALID it reaches (`place_union`); this module settles each
+placed site to its CPRA through the CPRA owner (`opengwasdb.variants.cpra`), once per
+distinct site, and composes the flip Pass 2 applies:
+
+- the site's alleles are read on GRCh38's strand, as the lift projected them: the
+  placement's ALID holds them, and whether the lift swapped its A1 says which one is
+  the source's `ref` (`build.liftover.statistics_swap`), a palindromic pair included;
+- the site's verdict says whether the source's effect allele (its `alt`) is ALT;
+- a reader signs each row for its source-assembly A1 (`alid_alleles`), so the row's
+  Pass 2 flip is `readers.orientation.routed_swap` of the reader's flip and the
+  site's. The lift's own swap is not applied again: it is in the projection.
+
+**A site is its alleles and its declaration** (spec §4.0): which allele its source
+declares the reference, if any, is part of what is settled. A tuple some sources
+declare and others do not is settled once each way (`SiteDeclarations`). A Pass 2 row
+does not yet say which way its source declared (slice 6 adds it), so one routing entry
+serves every sighting of a tuple:
+
+- two verdicts that admit it to one CPRA, with one effect allele, are one entry;
+- two that both drop it are no disagreement: nothing is routed, and each sighting's
+  reason is kept by its declaration (``drops_by_declaration``) for slice 6 to count
+  each source's rows under its own. Until then Pass 2 counts the tuple's rows under
+  the declared sighting's reason, whichever source came first;
+- one that admits and one that drops, or two that admit differently, cannot share an
+  entry, and the tuple is refused (`DeclarationsDisagree`) rather than routed by
+  whichever sighting came first.
+
+A site that forms no CPRA leaves the routing, its routing key carrying the Admission
+reason Pass 2 counts its rows under, as a lift's drops do (`LiftedAway`).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field, replace
+
+import numpy as np
+from ogquery.cpra import DECLARED_REF_CODES
+
+from opengwasdb.readers.orientation import routed_swap
+from opengwasdb.variants.cpra import (
+    CpraDrop,
+    CpraGenome,
+    SnvSites,
+    SnvVerdicts,
+    SourceSite,
+    settle_sites,
+    settle_snvs,
+)
+from opengwasdb.variants.normalise import ref_is_a1
+from opengwasdb.variants.routing.keys import SourceKey, raw_site_key, routing_key
+
+#: Bits of `SiteDeclarations`: a sighting whose source declares its `ref` the
+#: reference, and one whose source declares neither allele.
+_DECLARED, _UNDECLARED = 1, 2
+
+
+class UndeclaredSighting(ValueError):
+    """A placed site no sighting declared either way: a builder's omission, never a
+    default (round 2's ruling: a source that cannot say is undeclared, and says so)."""
+
+
+class DeclarationsDisagree(ValueError):
+    """A tuple some sources declare and others do not is admitted under one declaration
+    and dropped under the other, or admitted two ways: one routing entry cannot carry
+    both (two drops can, and are no disagreement)."""
+
+
+class SiteDeclarations:
+    """How each site's sightings declared it, across every source that read it: whether
+    some source declared its `ref` the reference, whether some declared neither, or both.
+
+    A builder notes each sighting in Pass 1, as its reader declares it (GWAS-VCF's REF,
+    FinnGen's `ref`, a harmonised GWAS-SSF row's `hm_code`; an undeclared source says
+    ``declared=False``). The record is a union of flags, so the order sources are read in
+    cannot change what a site is settled as."""
+
+    def __init__(self) -> None:
+        self._seen: dict[SourceKey, int] = {}
+
+    def note(self, site: SourceKey, *, declared: bool) -> None:
+        self._seen[site] = self._seen.get(site, 0) | (_DECLARED if declared else _UNDECLARED)
+
+    def __call__(self, site: SourceKey) -> tuple[bool, ...]:
+        """The declarations ``site`` was sighted under: ``(True,)``, ``(False,)`` or
+        ``(True, False)``. A site never noted is refused (`UndeclaredSighting`)."""
+        seen = self._seen.get(site, 0)
+        if not seen:
+            raise UndeclaredSighting(
+                f"{raw_site_key(site)}: no sighting of this site says whether its source "
+                "declares its ref the reference; a builder notes every one (declared=False "
+                "for a source that declares none)"
+            )
+        return tuple(d for d, bit in ((True, _DECLARED), (False, _UNDECLARED)) if seen & bit)
+
+
+@dataclass(frozen=True)
+class CpraSettlement:
+    """What a 0.4.0 routing settles its sites against: the genome, and how each site was
+    declared (`SiteDeclarations`, or any callable giving a site's declarations)."""
+
+    genome: CpraGenome
+    declarations: Callable[[SourceKey], tuple[bool, ...]]
+
+
+@dataclass(frozen=True)
+class SettledSites:
+    """A placement's sites settled: each formed site's CPRA (``lookup``), the sites Pass 2
+    flips (``reoriented``), whether each formed site's effect allele is ALT
+    (``effect_is_alt``, carried on its routing entry, spec §5), the routing key of
+    each site that forms none, with the Admission reason Pass 2 counts its rows under
+    (``unformed``: its declared sighting's, where it was sighted both ways), and each
+    such site's reason under each declaration it was sighted under
+    (``drops_by_declaration``, by routing key and whether the sighting declared)."""
+
+    lookup: dict[SourceKey, str]
+    reoriented: frozenset[SourceKey]
+    effect_is_alt: dict[SourceKey, bool]
+    unformed: dict[str, CpraDrop]
+    drops_by_declaration: dict[tuple[str, bool], CpraDrop]
+
+
+def settle_placement(
+    lookup: Mapping[SourceKey, str],
+    reoriented: Collection[SourceKey],
+    *,
+    lifted: Collection[SourceKey],
+    settlement: CpraSettlement,
+) -> SettledSites:
+    """``lookup`` (each placed site's 0.3 ALID on GRCh38) settled to CPRAs.
+
+    ``reoriented`` holds the sites whose lift swapped their A1 (#284), and ``lifted``
+    the sites a lift placed: a lifted site whose declared REF GRCh38 contradicts is
+    `lift_reference_mismatch`, not `ref_mismatch`. Each site is settled once for each
+    declaration it was sighted under; the SNVs in bulk (`settle_snvs`), every other
+    site one at a time (`settle_sites`); the two agree. A site the declarations name
+    none for is refused (`UndeclaredSighting`): settled under none, it would be neither
+    routed nor dropped with a reason."""
+    verdicts = _Verdicts()
+    snvs = _SnvColumns()
+    others: dict[tuple[SourceKey, bool], SourceSite] = {}
+    for key, alid in lookup.items():
+        chrom, pos, a1, a2 = alid.split(":")
+        # A reader signs a row for the source-assembly A1, so it flipped the row exactly
+        # when that A1 is the source's `ref`, not its effect allele (`alid_alleles`).
+        source_ref_is_a1 = ref_is_a1(key[2], key[3])
+        ref, alt = (a1, a2) if source_ref_is_a1 != (key in reoriented) else (a2, a1)
+        verdicts.reader_flipped[key] = source_ref_is_a1
+        declarations = settlement.declarations(key)
+        if not declarations:
+            raise UndeclaredSighting(
+                f"{raw_site_key(key)}: the declarations name no sighting of this site, so "
+                "it would be settled under none and leave the routing with no reason"
+            )
+        for declared in declarations:
+            if len(a1) == 1 and len(a2) == 1:
+                snvs.add(key, chrom, int(pos), alt, ref, declared, key in lifted)
+                continue
+            others[(key, declared)] = SourceSite(
+                chrom, int(pos), effect=alt, other=ref,
+                declared="other" if declared else None, lifted=key in lifted,
+            )
+    snvs.settle(settlement.genome, verdicts)
+    _settle_others(others, settlement.genome, verdicts)
+    return verdicts.settled()
+
+
+#: A sighting's verdict: the CPRA it forms and whether its effect allele is ALT, or why
+#: it forms none.
+_Verdict = tuple[str, bool] | CpraDrop
+
+
+@dataclass
+class _Verdicts:
+    """The verdicts gathered so far, by site and declaration, held to one routing entry a
+    site when settled (`settled`)."""
+
+    reader_flipped: dict[SourceKey, bool] = field(default_factory=dict)
+    by_site: dict[SourceKey, dict[bool, _Verdict]] = field(default_factory=dict)
+
+    def formed(self, key: SourceKey, declared: bool, cpra: str, effect_is_alt: bool) -> None:
+        self.by_site.setdefault(key, {})[declared] = (cpra, effect_is_alt)
+
+    def dropped(self, key: SourceKey, declared: bool, reason: CpraDrop) -> None:
+        if not isinstance(reason, CpraDrop):
+            raise TypeError(f"{raw_site_key(key)}: {reason!r} is no CpraDrop")
+        self.by_site.setdefault(key, {})[declared] = reason
+
+    def settled(self) -> SettledSites:
+        out = SettledSites({}, frozenset(), {}, {}, {})
+        for key, verdicts in self.by_site.items():
+            formed = _one_entry(key, verdicts)
+            if formed is None:
+                _record_drops(out, routing_key(key), verdicts)
+            else:
+                out.lookup[key], out.effect_is_alt[key] = formed
+        flips = frozenset(
+            key for key, is_alt in out.effect_is_alt.items()
+            if routed_swap(self.reader_flipped[key], is_alt)
+        )
+        return replace(out, reoriented=flips)
+
+
+def _record_drops(out: SettledSites, at: str, verdicts: Mapping[bool, _Verdict]) -> None:
+    """A site every sighting drops: each sighting's reason by declaration, and the one
+    Pass 2 counts the key's rows under, the declared sighting's where there is one."""
+    drops = {d: reason for d, reason in verdicts.items() if isinstance(reason, CpraDrop)}
+    for declared, reason in drops.items():
+        out.drops_by_declaration[(at, declared)] = reason
+    out.unformed[at] = drops[True] if True in drops else drops[False]
+
+
+def _one_entry(key: SourceKey, verdicts: Mapping[bool, _Verdict]) -> tuple[str, bool] | None:
+    """The one routing entry ``key``'s sightings agree on, or None where every sighting
+    drops it; `DeclarationsDisagree` where one admits and another drops, or two admit
+    differently."""
+    admitted = {verdict for verdict in verdicts.values() if not isinstance(verdict, CpraDrop)}
+    if not admitted:
+        return None
+    if len(admitted) > 1 or len(admitted) < len(set(verdicts.values())):
+        raise _disagreement(key, verdicts)
+    (entry,) = admitted
+    return entry
+
+
+def _disagreement(key: SourceKey, verdicts: Mapping[bool, _Verdict]) -> DeclarationsDisagree:
+    shown = "; ".join(
+        f"{'declared' if declared else 'undeclared'}: {_shown(verdict)}"
+        for declared, verdict in sorted(verdicts.items(), reverse=True)
+    )
+    return DeclarationsDisagree(
+        f"{raw_site_key(key)} is declared by some sources and not by others, and is "
+        f"admitted under one but not the other, or admitted two ways ({shown}); a Pass 2 "
+        "row does not say which way its source declared, so one routing entry cannot "
+        "carry both (spec §4.0: the declaration is part of a site)"
+    )
+
+
+def _shown(verdict: _Verdict) -> str:
+    if isinstance(verdict, CpraDrop):
+        return f"dropped as {verdict}"
+    cpra, effect_is_alt = verdict
+    return f"{cpra}, effect allele {'ALT' if effect_is_alt else 'REF'}"
+
+
+def _settle_others(
+    others: Mapping[tuple[SourceKey, bool], SourceSite], genome: CpraGenome, into: _Verdicts
+) -> None:
+    """Settle every site but the SNVs, one at a time, into ``into``."""
+    verdicts = settle_sites(others.values(), genome=genome)
+    for (key, declared), site in others.items():
+        verdict = verdicts[site]
+        if verdict.cpra is not None and verdict.effect_is_alt is not None:
+            into.formed(key, declared, verdict.cpra, verdict.effect_is_alt)
+        elif verdict.reason is not None:
+            into.dropped(key, declared, verdict.reason)
+        else:
+            raise ValueError(f"{raw_site_key(key)}: a verdict with neither a CPRA nor a reason")
+
+
+class _SnvColumns:
+    """The placement's SNVs, gathered as columns for `settle_snvs`."""
+
+    def __init__(self) -> None:
+        self.keys: list[SourceKey] = []
+        self.declared: list[bool] = []
+        self._chrom: list[str] = []
+        self._pos: list[int] = []
+        self._effect: list[str] = []
+        self._other: list[str] = []
+        self._declared: list[int] = []
+        self._lifted: list[bool] = []
+
+    def add(
+        self, key: SourceKey, chrom: str, pos: int, effect: str, other: str,
+        declared: bool, lifted: bool,
+    ) -> None:
+        self.keys.append(key)
+        self.declared.append(declared)
+        self._chrom.append(chrom)
+        self._pos.append(pos)
+        self._effect.append(effect)
+        self._other.append(other)
+        # `to_cpra`'s a1 is the effect allele and a2 the other, which a source declares.
+        self._declared.append(DECLARED_REF_CODES["a2" if declared else None])
+        self._lifted.append(lifted)
+
+    def settle(self, genome: CpraGenome, into: _Verdicts) -> None:
+        """Settle every SNV into ``into``."""
+        if not self.keys:
+            return
+        verdicts = settle_snvs(
+            SnvSites(
+                np.asarray(self._chrom, dtype=object),
+                np.asarray(self._pos, dtype=np.int64),
+                np.frombuffer("".join(self._effect).encode("ascii"), dtype=np.uint8),
+                np.frombuffer("".join(self._other).encode("ascii"), dtype=np.uint8),
+                np.asarray(self._declared, dtype=np.uint8),
+                np.asarray(self._lifted, dtype=bool),
+            ),
+            genome=genome,
+        )
+        _collect_snvs(self.keys, self.declared, verdicts, into)
+
+
+def _collect_snvs(
+    keys: list[SourceKey], declared: list[bool], verdicts: SnvVerdicts, into: _Verdicts
+) -> None:
+    """Write the SNVs' verdicts, each CPRA as ogquery spelt it, into ``into``."""
+    rows = zip(
+        keys, declared, verdicts.cpra.tolist(), verdicts.effect_is_alt.tolist(),
+        verdicts.reason.tolist(), strict=True,
+    )
+    for key, was_declared, cpra, is_alt, reason in rows:
+        if cpra is None:
+            into.dropped(key, was_declared, reason)
+            continue
+        into.formed(key, was_declared, cpra, is_alt)

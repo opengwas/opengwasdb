@@ -72,8 +72,11 @@ def resolve_selection(q: Any, aids: list[str]) -> tuple[str, Any, float, str]:
         analysis_index = int(top["analysis_index"][keep])
         variant_index = int(top["variant_index"][keep])
         analysis = q.analyses_table()[analysis_index]["analysis_id"]
-        return analysis, q._variant_axis.by_index(variant_index), GENOME_WIDE, (
-            "strongest genome-wide top hit"
+        return (
+            analysis,
+            q._variant_axis.by_index(variant_index, expect_space=q._variant_axis.index_space),
+            GENOME_WIDE,
+            ("strongest genome-wide top hit"),
         )
     best, best_n = aids[0], -1
     for aid in aids:
@@ -82,8 +85,11 @@ def resolve_selection(q: Any, aids: list[str]) -> tuple[str, Any, float, str]:
             best, best_n = aid, n
     result = q.analysis(best)
     variant_index = int(result["variant_index"][0])
-    return best, q._variant_axis.by_index(variant_index), RELAXED, (
-        f"no genome-wide top hit; Analysis {best} has the most associations"
+    return (
+        best,
+        q._variant_axis.by_index(variant_index, expect_space=q._variant_axis.index_space),
+        RELAXED,
+        (f"no genome-wide top hit; Analysis {best} has the most associations"),
     )
 
 
@@ -99,7 +105,7 @@ def select_shapes(
     step = max(1, int(axis.n_variants) // 100)
     variants: list[str] = []
     for index in range(0, int(axis.n_variants), step):
-        rec = axis.by_index(index)
+        rec = axis.by_index(index, expect_space=axis.index_space)
         if rec is not None:
             variants.append(rec.alid)
         if len(variants) >= 100:
@@ -108,7 +114,7 @@ def select_shapes(
     # shape; the whole window would be thousands of ALIDs and is not the point.
     regional: list[str] = []
     for index in np.asarray(axis.range_indices(*region)).tolist()[:50]:
-        rec = axis.by_index(int(index))
+        rec = axis.by_index(int(index), expect_space=axis.index_space)
         if rec is not None:
             regional.append(rec.alid)
     if not regional:

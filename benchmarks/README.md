@@ -1836,7 +1836,7 @@ are identical to the published run's.
 ## Indel normal form: `normalise_indel` against bcftools (#479)
 
 `verify_left_align.py` holds ADR 0108's owner of an indel's VCF normal form,
-`opengwasdb.variants.left_align.normalise_indel`, to `bcftools norm -f <GRCh38>
+`ogquery.cpra.normalise_indel` (moved from `opengwasdb.variants.left_align`, #517), to `bcftools norm -f <GRCh38>
 -m-any -c e` on the indels of the Stores it is given, read as
 `measure_indel_normalisation.py` reads them. It compares every row bcftools
 respells, then a seeded random sample of the rows it leaves alone, up to `--n`;

@@ -689,7 +689,7 @@ def _fidelity_blocks(
         store.arrays(mode="r"), store.manifest.encoding, source=f"Dense Store Release {store.path}"
     )
     # A cross region comes Analysis-major: one run of the rows per column.
-    found = grid.inspect(Cells.cross(urows, ucols))
+    found = grid.inspect(Cells.cross(urows, ucols), expect_spaces=grid.spaces)
     shape = (len(ucols), len(urows))
     return found.z.reshape(shape).T, found.se.reshape(shape).T, ri, ci
 

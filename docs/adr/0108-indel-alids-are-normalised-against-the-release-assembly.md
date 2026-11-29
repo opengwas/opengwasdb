@@ -403,7 +403,10 @@ the alleles without reversing them. #479 changed both. A multi-base substitution
 placed by its span (`_place_span`, `ecbdd324`): every base on one contig and strand, each
 the next along in the strand's direction, so within one chain block, by
 `span_lift.span_target`, which the
-LD import shares (`5490c968`). On a reverse-strand block its alleles are
+LD import shares (`5490c968`). #517 moved the builders' lift onto the chain's blocks
+themselves (`span_lift.span_in_one_block`, both ends in one block of one chain), the
+rule its indel projection uses, since two chains meeting with no gap pass the per-base
+run but are not one block. On a reverse-strand block its alleles are
 reverse-complemented by the one projection every lift calls,
 `project_lifted_alleles`. An indel is refused until its projection is built
 (`IndelLiftRefused`, slice 4a). That projection must:

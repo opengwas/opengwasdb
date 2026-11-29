@@ -88,7 +88,7 @@ from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.release import release_arrays
 from opengwasdb.store_reader.stored import eaf_baseline, se_coefficients, sequence_arrays
 from opengwasdb.store_reader.variant_axis import VariantRecord
-from opengwasdb.variants.axis import sorted_alids
+from opengwasdb.variants.axis import alid_record, sorted_alids
 
 log = logging.getLogger(__name__)
 
@@ -265,7 +265,7 @@ def _complete_dense_component(
     dense = open_store(dense_dir)
     dense_axis = dense.variant_axis(aliases=False)
     try:
-        dense_alids = [r.alid for r in dense_axis.all()]
+        dense_alids = [alid_record(r).alid for r in dense_axis.all()]
     finally:
         dense_axis.close()
     return _CompletedDense(
@@ -304,7 +304,7 @@ def _read_overflow_columns(
     for window in reader.windows():
         assert window.pos is not None
         rows = slice(int(window.pos[0]), int(window.pos[-1]) + 1)
-        found = reader.read(window)
+        found = reader.read(window, expect_spaces=reader.spaces)
         variant_index[rows], z[rows], se[rows], eaf[rows] = (
             found.variant_index, found.z, found.se, found.eaf
         )
@@ -318,8 +318,13 @@ def _read_source_overflow(src: Path) -> _SourceOverflow:
 
     src_shared_axis = open_store(src).variant_axis(aliases=False)
     try:
-        vi_to_record = src_shared_axis.by_indices(np.unique(variant_index).tolist())
-        shared_all = src_shared_axis.all()
+        vi_to_record = {
+            vi: alid_record(record)
+            for vi, record in src_shared_axis.by_indices(
+                np.unique(variant_index).tolist(), expect_space=src_shared_axis.index_space
+            ).items()
+        }
+        shared_all = [alid_record(r) for r in src_shared_axis.all()]
     finally:
         src_shared_axis.close()
     # Carry the observed store's rsids into the completed one (issue #109):
@@ -507,7 +512,8 @@ class _Overwritten:
         rows = np.asarray([dense.alid_to_row[alid] for alid in alids[selected]], dtype=np.int64)
         analyses = np.searchsorted(overflow.offsets[1:], selected, side="right")
         root = open_store(dense.dir).arrays(mode="r")
-        status = DenseGridReader.open(root, dense.encoding).read(Cells.pairs(rows, analyses)).status
+        grid = DenseGridReader.open(root, dense.encoding)
+        status = grid.read(Cells.pairs(rows, analyses), expect_spaces=grid.spaces).status
         imputed = status == Status.IMPUTED
         se = None
         if dense.encoding.se.is_residual:

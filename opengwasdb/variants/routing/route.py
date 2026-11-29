@@ -22,6 +22,8 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
 
+from ogquery.cpra import ReferenceSequence
+
 from opengwasdb.build.liftover import lifted_positions
 from opengwasdb.readers.registry import SourceSpec, open_source
 from opengwasdb.store_reader.identity import (
@@ -29,6 +31,7 @@ from opengwasdb.store_reader.identity import (
 )
 from opengwasdb.variants.axis import sorted_alids
 from opengwasdb.variants.reference import VariantReference
+from opengwasdb.variants.routing.cpra import CpraSettlement, settle_placement
 from opengwasdb.variants.routing.keys import (
     SourceKey,
     contig_label,
@@ -119,7 +122,12 @@ class VariantRouting:
     onto its ALID (#325), by both identities, and the routing keys by which Pass 2
     counts their rows as `lift_collision`. ``lifted_away`` is the routing key of each
     site a lift placed where no Store row can be (Lifted Away), with the reason Pass 2
-    counts its rows under (`split_lifted`, #376, #410).
+    counts its rows under (`split_lifted`, #376, #410). ``drops_by_declaration`` is, on a
+    CPRA routing, each site that forms no CPRA by its routing key and whether the
+    sighting declared its `ref` the reference, with that sighting's reason: a tuple two
+    sources declare differently can drop for two reasons, which Pass 2 cannot yet tell
+    apart by row, so it counts the key's rows under ``lifted_away``'s, and slice 6
+    counts each source's from here (#517).
 
     ``placed_every_site`` says Pass 1 placed every source site, as a two-pass build
     does: a row the site map does not hold is one the routing dropped (a failed or
@@ -150,6 +158,8 @@ class VariantRouting:
         placed_every_site: bool = False,
         observed: Mapping[SourceKey, str] | None = None,
         plain_reference: bool = False,
+        effect_is_alt: Mapping[SourceKey, bool] | None = None,
+        drops_by_declaration: Mapping[tuple[str, bool], str] | None = None,
     ) -> None:
         if plain_reference and observed is None:
             raise ValueError(
@@ -167,30 +177,83 @@ class VariantRouting:
         self.lifted_away = lifted_away
         self.lift_drops = lift_drops if lift_drops is not None else LiftDrops()
         self.placed_every_site = placed_every_site
+        self._effect_is_alt = effect_is_alt
+        self.drops_by_declaration: Mapping[tuple[str, bool], str] = (
+            drops_by_declaration if drops_by_declaration is not None else {}
+        )
+
+    @property
+    def keys_cpras(self) -> bool:
+        """Whether the routing's keys are CPRAs (format 0.4.0, #517), not 0.3 ALIDs."""
+        return self._effect_is_alt is not None
 
     def _sites(self) -> Mapping[SourceKey, str]:
         if self._site_alid is None:
             raise ValueError("the site map was consumed by table(); read it before")
         return self._site_alid
 
-    @cached_property
-    def alids(self) -> list[str]:
-        """Every ALID the authority routes to, unique and in genomic order."""
-        return sorted_alids(self._axis if self._axis is not None else self.reached_alids)
+    def _kind(self, cpras: bool, name: str) -> None:
+        """Refuse a name for the other kind of key: a CPRA routing's keys are CPRAs, a 0.3
+        routing's ALIDs, and each name says which it reads."""
+        if self.keys_cpras and not cpras:
+            other = name.replace("alid", "cpra")
+            raise ValueError(f"this routing's keys are CPRAs (format 0.4.0): read {other}")
+        if cpras and not self.keys_cpras:
+            other = name.replace("cpra", "alid")
+            raise ValueError(f"this routing's keys are 0.3 ALIDs: read {other}")
 
     @cached_property
+    def alids(self) -> list[str]:
+        """Every ALID the authority routes to, unique and in genomic order. A CPRA
+        routing's keys are CPRAs, which it names `cpras` and refuses to call ALIDs."""
+        self._kind(False, "alids")
+        return sorted_alids(self._axis if self._axis is not None else self._reached)
+
+    @cached_property
+    def cpras(self) -> list[str]:
+        """Every CPRA a CPRA routing routes to, unique and in genomic order. A 0.3
+        routing's keys are ALIDs, and it refuses to call them CPRAs."""
+        self._kind(True, "cpras")
+        return sorted_alids(self._reached)
+
+    @property
     def reached_alids(self) -> frozenset[str]:
         """Every ALID a site of the site map reaches: under a plain reference, every
-        ALID it lists, observed or not (`source_alids` holds the observed ones)."""
+        ALID it lists, observed or not (`source_alids` holds the observed ones). A CPRA
+        routing's are `reached_cpras`."""
+        self._kind(False, "reached_alids")
+        return self._reached
+
+    @property
+    def reached_cpras(self) -> frozenset[str]:
+        """Every CPRA a site of a CPRA routing's site map reaches. A 0.3 routing's keys
+        are `reached_alids`."""
+        self._kind(True, "reached_cpras")
+        return self._reached
+
+    @cached_property
+    def _reached(self) -> frozenset[str]:
         return frozenset(self._sites().values())
 
     def _observed_sites(self) -> Mapping[SourceKey, str]:
         return self._sites() if self._observed is None else self._observed
 
-    @cached_property
+    @property
     def observed_alids(self) -> frozenset[str]:
         """The ALIDs a site some source supplied routes to: the only ones `source_alids`
-        names a coordinate for (#261)."""
+        names a coordinate for (#261). A CPRA routing's are `observed_cpras`."""
+        self._kind(False, "observed_alids")
+        return self._observed_keys
+
+    @property
+    def observed_cpras(self) -> frozenset[str]:
+        """The CPRAs a site some source supplied routes to, on a CPRA routing. A 0.3
+        routing's are `observed_alids`."""
+        self._kind(True, "observed_cpras")
+        return self._observed_keys
+
+    @cached_property
+    def _observed_keys(self) -> frozenset[str]:
         return frozenset(self._observed_sites().values())
 
     def source_alids(self) -> dict[str, str | None]:
@@ -219,11 +282,14 @@ class VariantRouting:
         counted. Consumes the site map, so it runs once.
         """
         table = RouteTable.build(
-            self._sites(), self._reoriented, axes, keep_unmatched=keep_unmatched
+            self._sites(), self._reoriented, axes, keep_unmatched=keep_unmatched,
+            effect_is_alt=self._effect_is_alt,
         )
         self._site_alid = None
         self._observed = None
         self._reoriented = ()
+        if self._effect_is_alt is not None:  # still a CPRA routing; the table holds it now
+            self._effect_is_alt = {}
         return table
 
 
@@ -236,6 +302,7 @@ def route_variants(
     union: UnionOptions | None = None,
     readers: ReaderFactory = open_source,
     label: str | None = None,
+    cpra: CpraSettlement | None = None,
 ) -> VariantRouting:
     """Route every source coordinate to the Variant Index, and name what it reaches.
 
@@ -244,6 +311,12 @@ def route_variants(
     ``readers`` opens a source; a test passes a fake. ``label`` is what a
     harvest's refusals and warnings call the build: by default a two-pass
     build under `LiftedUnion` and a single-pass one under `FromReference`.
+
+    ``cpra``, given, routes to CPRAs (format 0.4.0, #517): every placed site is settled
+    once against its genome (`settle_placement`), each routed key carries the flip
+    that signs its rows for ALT, and a site that forms no CPRA is dropped and counted
+    under its reason, as a lift's drops are. It routes by the sources' own union only:
+    a Variant Reference of version 2 is not read yet, so `FromReference` refuses it.
 
     Raises `LiftoverFailureError` when more of the hg19 group fails the lift
     than the threshold allows, and ``ValueError`` when one routing key spells
@@ -254,6 +327,7 @@ def route_variants(
     union_pass = _UnionPass(
         sources, n_workers, union if union is not None else UnionOptions(), Pass1Stats(), readers
     )
+    _refuse_reference_under_cpra(authority, cpra)
     if isinstance(authority, FromReference) and not _needs_lift_or_refuses(
         authority.reference, sources
     ):
@@ -261,7 +335,19 @@ def route_variants(
             union_pass, authority, on_rsid_conflict, label or HARVEST_LABEL
         )
     default = HARVEST_LABEL if isinstance(authority, FromReference) else UNION_LABEL
-    return _route_by_union(union_pass, authority, on_rsid_conflict, label or default)
+    return _route_by_union(union_pass, authority, on_rsid_conflict, label or default, cpra)
+
+
+def _refuse_reference_under_cpra(
+    authority: LiftedUnion | FromReference, cpra: CpraSettlement | None
+) -> None:
+    """A CPRA routing is the sources' own union: a Variant Reference's keys are 0.3 ALIDs,
+    and a version-2 reference (spec §4.0) is not read yet (#517)."""
+    if cpra is not None and isinstance(authority, FromReference):
+        raise ValueError(
+            "a CPRA build routes by its sources' own union: a Variant Reference's keys are "
+            "0.3 ALIDs, and a version-2 reference is not read yet (#517)"
+        )
 
 
 def _needs_lift_or_refuses(reference: VariantReference, sources: Sequence[SourceSpec]) -> bool:
@@ -290,16 +376,22 @@ def _route_by_union(
     authority: LiftedUnion | FromReference,
     policy: RsidConflictPolicy,
     label: str,
+    cpra: CpraSettlement | None = None,
 ) -> VariantRouting:
     """Every site lifted and placed, each named by its first rsid. A collision's
-    sources name nothing: they reach no ALID (#325).
+    sources name nothing: they reach no ALID (#325). With ``cpra``, each placed site is
+    settled to its CPRA (`_settled`) before anything is named.
 
     The sources' own union is the axis, or, under a `FromReference` whose reference
     names no source keys, the reference is (issue #260): it decides which ALIDs
     exist, and a site placed on none of them is off its axis, as an off-panel
     variant is to a two-pass build. A reference that names rsids names those
     variants, and the sources name the rest (issue #258)."""
-    placed, rsid_by_site, supplied = _place_union_pass(union_pass, authority)
+    placed, rsid_by_site, supplied = _place_union_pass(
+        union_pass, authority, None if cpra is None else cpra.genome
+    )
+    if cpra is not None:
+        placed = _settled(placed, cpra)
     reference = authority.reference if isinstance(authority, FromReference) else None
     names = union_names(
         rsid_by_site.without(placed.dropped, collided_sites(placed.collisions)),
@@ -315,11 +407,15 @@ def _route_by_union(
         lifted_away=placed.away,
         lift_drops=LiftDrops.of(placed.collisions, rsid_by_site.lifted),
         placed_every_site=True,
+        effect_is_alt=placed.effect_is_alt,
+        drops_by_declaration=placed.drops_by_declaration,
     )
 
 
 def _place_union_pass(
-    union_pass: _UnionPass, authority: LiftedUnion | FromReference
+    union_pass: _UnionPass,
+    authority: LiftedUnion | FromReference,
+    sequence: ReferenceSequence | None = None,
 ) -> tuple[UnionPlacement, SiteNames, SuppliedCoordinates]:
     """Pass 1's union placed on GRCh38: the placement, each site's first-named rsid, and
     the coordinates the union read, recorded before anything is placed (#261)."""
@@ -331,8 +427,30 @@ def _place_union_pass(
         tuples_by_assembly,
         chain_file=authority.chain_file,
         failure_threshold=authority.failure_threshold,
+        sequence=sequence,
     )
     return placed, rsid_by_site, supplied
+
+
+def _settled(placed: UnionPlacement, cpra: CpraSettlement) -> UnionPlacement:
+    """``placed`` routed to CPRAs: its lookup settled, its flips composed for ALT, and the
+    routing key of each site that forms no CPRA added to its drops with the reason."""
+    settled = settle_placement(
+        placed.lookup, placed.reoriented, lifted=placed.lifted, settlement=cpra
+    )
+    log.info(
+        "CPRA routing: %d placed sites -> %d CPRAs; %d sites form none; %d flipped for ALT",
+        len(placed.lookup), len(set(settled.lookup.values())), len(settled.unformed),
+        len(settled.reoriented),
+    )
+    return placed._replace(
+        lookup=settled.lookup,
+        reoriented=set(settled.reoriented),
+        away={**placed.away, **settled.unformed},
+        lifted=placed.lifted & settled.lookup.keys(),
+        effect_is_alt=settled.effect_is_alt,
+        drops_by_declaration=settled.drops_by_declaration,
+    )
 
 
 def _unrouted_collisions(

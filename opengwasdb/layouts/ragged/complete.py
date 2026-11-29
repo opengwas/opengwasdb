@@ -104,7 +104,7 @@ from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.stored import eaf_baseline, se_coefficients, sequence_arrays
 from opengwasdb.store_reader.variant_axis import VariantRecord
-from opengwasdb.variants.axis import carried_source_alids, write_variant_axis
+from opengwasdb.variants.axis import alid_record, carried_source_alids, write_variant_axis
 from opengwasdb.variants.normalise import CanonicalVariant, chromosome_sort_key
 from opengwasdb.variants.routing import Duplicates, collapse_duplicates
 
@@ -251,12 +251,12 @@ def _make_reader(task: _BlockTask):
         source = _open_source_sequence(task.source_path)
         src_variant_axis = open_store(task.source_path).variant_axis(aliases=False)
         try:
-            src_alids = [v.alid for v in src_variant_axis.all()]
+            src_alids = [alid_record(v).alid for v in src_variant_axis.all()]
         finally:
             src_variant_axis.close()
 
         def read(ai: int) -> tuple[np.ndarray, np.ndarray]:
-            obs = source.read(Cells.analysis(ai))
+            obs = source.read(Cells.analysis(ai), expect_spaces=source.spaces)
             observed = _observed_alid_maps(obs, src_alids)
 
             z_dense = np.array(
@@ -689,7 +689,7 @@ def _read_source_state(
     """Phase 1 read: the source's variant axis and Analytical Metadata (ADR
     0034), and the per-Analysis ancestry-match impute mask derived from it."""
     src_variant_axis = open_store(src).variant_axis(aliases=False)
-    src_variants = src_variant_axis.all()
+    src_variants = [alid_record(r) for r in src_variant_axis.all()]
     src_variant_axis.close()
     src_alids = [v.alid for v in src_variants]
 
@@ -1282,7 +1282,7 @@ def _observed_rows(
 
     D1: the reader refuses a source cell the presence rule calls invalid,
     whatever completes the Analysis."""
-    held = source.read(Cells.analysis(ai))
+    held = source.read(Cells.analysis(ai), expect_spaces=source.spaces)
     obs, found = _admitted_observed(held)
     _warn_observed_duplicates(ai, held, found, src_alids)
     return obs, src_idx_remap[np.asarray(obs.variant_index, dtype=np.int64)]
@@ -1648,11 +1648,6 @@ def _run_completion(
         se_exceptions = _write_completed_zarr(
             staged, encode_plan, csr, state.src_analyses, len(axis.variants), n_workers
         )
-        _write_top_hits_and_analyses(
-            staged, state, encode_plan, ancestry=ancestry, left_out=csr.left_out,
-            csr=csr,
-            source_format_version=source_format_version,
-        )
         staged.write_manifest(
             _completed_manifest(
                 manifest, staged=staged, source_format_version=source_format_version,
@@ -1662,6 +1657,11 @@ def _run_completion(
                 panel_placement=plan.panel_placement, csr=csr, encode_plan=encode_plan,
                 se_exceptions=se_exceptions,
             )
+        )
+        _write_top_hits_and_analyses(
+            staged, state, encode_plan, ancestry=ancestry, left_out=csr.left_out,
+            csr=csr,
+            source_format_version=source_format_version,
         )
         return _completion_result(dst, state, axis, csr, plan)
 

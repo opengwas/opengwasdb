@@ -199,7 +199,9 @@ def _observed_z(reader: DenseGridReader, rows: np.ndarray) -> np.ndarray:
     z = np.full((len(rows), reader.n_analyses), np.nan, dtype=np.float64)
     for lo, hi in band_limits(len(rows), reader.n_analyses, 0):
         batch = rows[lo:hi]
-        found = reader.read(Cells.variants(batch), observed_only=True)
+        found = reader.read(
+            Cells.variants(batch), observed_only=True, expect_spaces=reader.spaces
+        )
         z[lo + np.searchsorted(batch, found.variant_index), found.analysis_index] = found.z
     return z
 
@@ -226,7 +228,10 @@ def _overflow_only_analyses(
     if not len(unseen):
         return []
     for lo, hi in band_limits(reader.n_variants, len(unseen), row_chunk):
-        found = reader.read(Cells.cross(np.arange(lo, hi), unseen), observed_only=True)
+        found = reader.read(
+            Cells.cross(np.arange(lo, hi), unseen), observed_only=True,
+            expect_spaces=reader.spaces,
+        )
         unseen = np.setdiff1d(unseen, found.analysis_index)
         if not len(unseen):
             break

@@ -45,6 +45,7 @@ from opengwasdb.validation.rules.release import (
     current_builders_wrote,
 )
 from opengwasdb.variants.assembly_gaps import AssemblySequence, grch38
+from opengwasdb.variants.axis import alid_record
 from opengwasdb.variants.normalise import chromosome_sort_key
 
 #: Rows one block of the stream holds: enough to amortise the per-block work,
@@ -103,7 +104,7 @@ def _blocks(target: Target) -> Iterator[TableBlock]:
     start = 0
     records: list[VariantRecord] = []
     for record in target.variant_axis.written_table_records():
-        records.append(record)
+        records.append(alid_record(record))
         if start + len(records) >= limit[1]:
             yield TableBlock(start, records, previous)
             previous, start, records = records[-1], start + len(records), []
@@ -166,7 +167,9 @@ def _sidecar_rows(target: Target, block: TableBlock) -> _SidecarRows:
     names none, and is counted by its row count (`_judge_alid_sidecar`)."""
     n_rows = len(block.records)
     rows = np.arange(block.start, block.start + n_rows, dtype=np.int64)
-    named = target.variant_axis.alid_index.alids(rows)
+    named = target.variant_axis.alid_index.alids(
+        rows, expect_space=target.variant_axis.index_space
+    )
     differing = [
         k
         for k in range(n_rows)
@@ -234,13 +237,14 @@ def _position_rows(target: Target, block: TableBlock) -> _PositionRows:
     sidecar = _position_sidecar(target)
     records = block.records
     misplaced = sidecar.misplaced(
-        block.start, [r.chromosome for r in records], [r.position for r in records]
+        block.start, [r.chromosome for r in records], [r.position for r in records],
+        expect_space=sidecar.index_space,
     )
     first = ""
     if misplaced:
         row = misplaced[0]
         record = records[row - block.start]
-        [(chromosome, position)] = sidecar.placements([row])
+        [(chromosome, position)] = sidecar.placements([row], expect_space=sidecar.index_space)
         first = (
             f"row {row}: the sidecar places it at {chromosome}:{position}, "
             f"variants.tsv.gz at {record.chromosome}:{record.position}"
@@ -294,7 +298,8 @@ def _source_alid_sidecar_rows(target: Target, block: TableBlock) -> _SourceAlidS
     sidecar = _source_alid_sidecar(target)
     records = block.records
     differing = sidecar.differing(
-        block.start, [r.source_alid for r in records], [r.alid for r in records]
+        block.start, [r.source_alid for r in records], [r.alid for r in records],
+        expect_space=sidecar.index_space,
     )
     first = ""
     if differing:
@@ -382,7 +387,7 @@ def _rsid_rows(target: Target, block: TableBlock) -> _RsidRows:
     axis = target.variant_axis
     held = max(min(len(block.records), axis.n_variants - block.start), 0)
     rows = np.arange(block.start, block.start + held, dtype=np.int64)
-    named = axis.rsids_by_indices(rows)
+    named = axis.rsids_by_indices(rows, expect_space=axis.index_space)
     differing = [k for k in range(held) if named[k] != block.records[k].rsid]
     first = ""
     if differing:
@@ -496,7 +501,7 @@ def _judge_representatives(target: Target, picked: _Picked) -> Iterator[str]:
         record = picked.records[index]
         if axis.reads_table:
             try:
-                offset_record = axis.by_index(index)
+                offset_record = axis.by_index(index, expect_space=axis.index_space)
             except ValueError as exc:
                 yield str(exc)
                 return
@@ -798,7 +803,8 @@ def _source_alid_rows(target: Target, block: TableBlock) -> _SourceAlidRows:
     0.2 series. `variant_table.source_alid_sidecar` holds the two to one another."""
     if _carries_source_alid_sidecar(target):
         start, stop = block.start, block.start + len(block.records)
-        sourced = _source_alid_sidecar(target).sourced(start, stop)
+        sidecar = _source_alid_sidecar(target)
+        sourced = sidecar.sourced(start, stop, expect_space=sidecar.index_space)
         return _SourceAlidRows(len(block.records), sourced)
     sourced = sum(1 for record in block.records if record.source_alid)
     return _SourceAlidRows(len(block.records), sourced)
