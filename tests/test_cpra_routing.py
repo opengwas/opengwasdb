@@ -25,7 +25,6 @@ from opengwasdb.readers.registry import SourceSpec
 from opengwasdb.variants.routing import LiftedUnion, route_variants
 from opengwasdb.variants.routing.cpra import (
     CpraSettlement,
-    DeclarationsDisagree,
     SiteDeclarations,
     UndeclaredSighting,
 )
@@ -451,15 +450,21 @@ def _declared_both_ways(
 def test_a_declared_mismatch_is_never_hidden_by_an_undeclared_sighting(
     genome: ByteGenome, order: str
 ) -> None:
-    """Spec §4.0: which allele a source declares the reference is part of its site. A
-    tuple settled two ways cannot be routed by one entry, whichever source comes first."""
+    """Spec §4.0: which allele a source declares the reference is part of its site, and
+    the tuple is routed per declaration (#517's ruling), whichever source comes first: the
+    undeclared sighting's verdict routes it to 1:9:G:A, and the declared sighting is held
+    off that entry (``blocked``), its rows counted as `ref_mismatch`."""
     sources, declarations = _declared_both_ways(order)
     assert declarations(("1", 9, "A", "G")) == (True, False)
-    with pytest.raises(DeclarationsDisagree, match="1:9:A:G"):
-        route_variants(
-            sources, LiftedUnion(), readers=lambda spec: _SOURCES[spec.path],
-            cpra=CpraSettlement(genome, declarations),
-        )
+    routing = route_variants(
+        sources, LiftedUnion(), readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, declarations),
+    )
+    assert routing.cpras == ["1:9:G:A"]
+    assert routing.drops_by_declaration == {("1:9:A:G", True): "ref_mismatch"}
+    assert routing.unformed == {}
+    table = routing.table([routing.cpras])
+    assert table.entry(("1", 9, "A", "G")) is not None
 
 
 @pytest.mark.parametrize("order", ["declared first", "undeclared first"])
@@ -470,7 +475,8 @@ def test_sightings_that_both_drop_are_no_disagreement(genome: ByteGenome, order:
     build goes on, whichever source is read first, and the routing keeps each
     declaration's reason for the tuple, so slice 6 can count each source's rows under
     its own. Until Pass 2 can tell a row's declaration, the key's rows are counted under
-    the declared sighting's reason, whichever source came first."""
+    the declared sighting's reason, whichever source came first (``unformed``), and each
+    row by its own declaration where its batch says it (`Gate.unplaced_unmatched`)."""
     sources, declarations = _declared_both_ways(order, pos=3, other="A", effect="C")
     assert declarations(("1", 3, "A", "C")) == (True, False)
     routing = route_variants(

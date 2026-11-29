@@ -22,7 +22,11 @@ import numpy as np
 
 from opengwasdb.variants.routing.keys import SourceKey, source_alid
 
-__all__ = ["SuppliedCoordinates", "require_observed_provenance"]
+__all__ = [
+    "SuppliedCoordinates",
+    "require_observed_provenance",
+    "require_observed_source_cpras",
+]
 
 
 def _digest(alid: str) -> int:
@@ -100,3 +104,27 @@ def require_observed_provenance(
             "coordinate, and its source_alid is '.'"
         )
     return len(named)
+
+
+def require_observed_source_cpras(
+    origin: Mapping[str, str | None], supplied: SuppliedCoordinates, *, where: str
+) -> int:
+    """`require_observed_provenance` for a 0.4.0 release's `source_cpra` map (spec §4.0);
+    return how many CPRAs carry one.
+
+    A row whose `source_cpra` is its own CPRA (state 1) names a site a source observed on
+    GRCh38, spelt as the CPRA settled it, which need not be the source's spelling; such
+    a value is named by the routing's record alone. A lifted row's value (state 2) is the
+    source's own locus, and is checked against the coordinates the sources supplied, as
+    a 0.3 `source_alid` is."""
+    lifted = {cpra: source for cpra, source in origin.items() if source not in (None, cpra)}
+    require_observed_provenance(
+        {cpra: source_alid(_site(source)) for cpra, source in lifted.items()},
+        supplied, where=where,
+    )
+    return sum(source is not None for source in origin.values())
+
+
+def _site(source: str | None) -> SourceKey:
+    chrom, pos, ref, alt = str(source).split(":")
+    return chrom, int(pos), ref, alt

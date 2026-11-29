@@ -69,6 +69,7 @@ from opengwasdb.model.analyses import Analysis
 from opengwasdb.model.enums import EafOrientationMethod, EafOrientationOutcome
 from opengwasdb.model.ld_panel_files import chromosome_tables, list_chromosomes
 from opengwasdb.store_reader.identity import VariantNormalisationError
+from opengwasdb.variants.cpra import panel_view
 from opengwasdb.variants.normalise import orient_to_canonical
 
 log = logging.getLogger(__name__)
@@ -1003,6 +1004,24 @@ def enforce_eaf_orientation(
         log.warning(
             "Accepting %d unverified analyses because allow_unverified was set", len(unverified)
         )
+
+
+def panel_observations(
+    observations: Mapping[str, Mapping[str, float]],
+) -> dict[str, dict[str, float]]:
+    """A 0.4.0 build's observations, keyed by CPRA and signed for ALT (spec §5, §9), as the
+    Reference EAF tables name them: by ALID, the frequency of its A1 (`cpra.panel_view`).
+
+    The tables stay 0.3-keyed until the panels are CPRA (#517's completion slice), so a
+    0.4.0 builder passes its observations through this before `verify_eaf_orientation`;
+    the check itself, and what it decides, are unchanged."""
+    out: dict[str, dict[str, float]] = {}
+    for analysis_id, observed in observations.items():
+        viewed = out.setdefault(analysis_id, {})
+        for cpra, eaf in observed.items():
+            alid, complement = panel_view(cpra)
+            viewed[alid] = 1.0 - eaf if complement else eaf
+    return out
 
 
 def verify_eaf_orientation(

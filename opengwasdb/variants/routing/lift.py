@@ -189,6 +189,12 @@ class UnionPlacement(NamedTuple):
     #: On a CPRA routing, each site that forms no CPRA, by routing key and whether the
     #: sighting declared its `ref` the reference, with that sighting's reason (#517).
     drops_by_declaration: Mapping[tuple[str, bool], str] = MappingProxyType({})
+    #: On a CPRA routing, the routing key of each site that forms no CPRA, with the reason
+    #: its rows are counted under, in every Analysis, lifted or not (#517). Also in ``away``.
+    unformed: Mapping[str, str] = MappingProxyType({})
+    #: On a CPRA routing, the sightings whose declaration drops a site another admits
+    #: (#517): their rows are held off its entry and counted under their own reason.
+    blocked: frozenset[tuple[SourceKey, bool]] = frozenset()
 
 
 @dataclass(frozen=True)

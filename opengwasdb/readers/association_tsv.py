@@ -40,7 +40,7 @@ import math
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import IO
+from typing import IO, ClassVar
 
 from opengwasdb.model.enums import StoredEffectScale
 from opengwasdb.readers import interface
@@ -253,6 +253,9 @@ def _usable_se(row: SourceRow) -> SourceRow:
 class AssociationTsvReader:
     """Reader for one Analysis's association TSV."""
 
+    #: Whether the source declares every row's `ref` the reference (`reader_declaration`,
+    #: #517): an association TSV's effect and other alleles name no reference.
+    reference_declared: ClassVar[bool] = False
     path: str | Path
     stored_effect_scale: StoredEffectScale
 

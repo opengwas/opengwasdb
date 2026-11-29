@@ -35,6 +35,11 @@ class UnmatchedRows(Protocol):
     @property
     def keys(self) -> Sequence[str]: ...
 
+    @property
+    def declared(self) -> np.ndarray | None:
+        """Each row's declaration, where its batch said it (#517)."""
+        ...
+
     def raw_keys_of(self, wanted: Collection[str]) -> frozenset[str]: ...
 
 
@@ -159,13 +164,50 @@ class Gate:
         lift_collided: Collection[str],
         *,
         lifted: bool,
+        cpra_drops: Mapping[tuple[str, bool], str] | None = None,
     ) -> None:
         """The unmatched rows of one Analysis, dropped (`unplaced_off_axis`). A
         `lift_collision` row is also named as its source spells it
-        (``chrom:pos:ref:alt``), which the build's collision ledger lists."""
-        self.unplaced_off_axis(unmatched.keys, lifted_away, lift_collided, lifted=lifted)
+        (``chrom:pos:ref:alt``), which the build's collision ledger lists.
+
+        ``cpra_drops``, on a 0.4.0 build, is the routing's `drops_by_declaration`: a row
+        whose site forms no CPRA under its own declaration is dropped under that
+        declaration's reason (spec §4.0, #517), before anything else is judged."""
+        keys = unmatched.keys
+        if cpra_drops:
+            keys = self._unformed(unmatched, cpra_drops)
+        self.unplaced_off_axis(keys, lifted_away, lift_collided, lifted=lifted)
         if lifted:
             self._lift_collided |= unmatched.raw_keys_of(lift_collided)
+
+    def _unformed(
+        self, unmatched: UnmatchedRows, cpra_drops: Mapping[tuple[str, bool], str]
+    ) -> list[str]:
+        """Drop each row ``cpra_drops`` names under its declaration's reason; return the
+        keys of the rest. A row whose batch did not say its declaration takes its key's
+        one reason, and is refused where its key's two declarations drop for two."""
+        declared = unmatched.declared
+        rest: list[str] = []
+        by_reason: dict[Reason, list[str]] = {}
+        for row, key in enumerate(unmatched.keys):
+            if declared is not None:
+                reason = cpra_drops.get((key, bool(declared[row])))
+            else:
+                reasons = {cpra_drops[(key, d)] for d in (True, False) if (key, d) in cpra_drops}
+                if len(reasons) > 1:
+                    raise ValueError(
+                        f"{key} forms no CPRA for two reasons, one per declaration "
+                        f"({sorted(reasons)}), and this row's reader does not say its "
+                        "declaration; a 0.4.0 build reads every source's (spec §4.0)"
+                    )
+                reason = next(iter(reasons), None)
+            if reason is None:
+                rest.append(key)
+            else:
+                by_reason.setdefault(Reason(reason), []).append(key)
+        for reason, found in by_reason.items():
+            self.unplaced(reason, found)
+        return rest
 
     @property
     def lift_collided_rows(self) -> frozenset[str]:

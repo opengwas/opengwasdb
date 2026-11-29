@@ -127,7 +127,7 @@ components:
     layer: 1
     stages: [build, publish]
     summary: Paths, manifest, format versions, the array-creation seam, conversion, SQLite indexes, the Top-Hit Index format.
-    paths: [opengwasdb/store/, opengwasdb/index/, opengwasdb/top_hits.py, opengwasdb/layouts/release_manifest.py, opengwasdb/layouts/__init__.py]
+    paths: [opengwasdb/store/, opengwasdb/index/, opengwasdb/top_hits.py, opengwasdb/layouts/release_manifest.py, opengwasdb/layouts/__init__.py, opengwasdb/build/cpra_build.py]
   - id: completion
     name: Reference Completion
     container: engine

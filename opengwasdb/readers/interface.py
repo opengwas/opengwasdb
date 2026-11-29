@@ -180,6 +180,11 @@ class SourceVariant:
     ref: str
     alt: str
     rsid: str = ""
+    #: Whether the source declares this row's `ref` the genome's reference (GWAS-VCF's
+    #: REF, FinnGen's `ref`, a harmonised GWAS-SSF row's `hm_code`), False where it
+    #: declares neither allele, and None where the reader has not said: a 0.4.0 build
+    #: refuses such a site rather than assume either (spec §4.0; #517).
+    declared: bool | None = None
 
     @property
     def site(self) -> tuple[str, int, str, str]:
@@ -300,11 +305,15 @@ class AssociationBatch:
     eaf: np.ndarray
     imputation_score: np.ndarray
     imputation_status: np.ndarray
+    #: Each row's declaration (`SourceVariant.declared`): whether its source declares its
+    #: `ref` the reference. None where the batch does not say, which a 0.4.0 build refuses
+    #: for a row of a tuple routed per declaration (#517), and nothing else reads.
+    declared: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         # One row filtered against another batch's mask either raises or, worse,
         # silently keeps the wrong rows, so a ragged batch is refused (stores #175).
-        lengths = {len(values) for values in vars(self).values()}
+        lengths = {len(values) for values in vars(self).values() if values is not None}
         if len(lengths) != 1:
             raise ValueError(
                 f"association batch columns hold {sorted(lengths)} row(s); every "
@@ -327,7 +336,32 @@ class AssociationBatch:
         return replace(self, **taken)
 
 
+def reader_declaration(reader: object) -> bool | None:
+    """Whether ``reader``'s source declares every row's `ref` the genome's reference
+    (`reference_declared`: GWAS-VCF's REF, FinnGen's `ref`, a Column Map's allele
+    convention), False where it declares none of them, and None where it says so row by
+    row or not at all: a 0.4.0 build then reads each row's own (`SourceVariant.declared`,
+    `AssociationBatch.declared`) and refuses a row that says nothing (#517)."""
+    declared = getattr(reader, "reference_declared", None)
+    if declared is not None and not isinstance(declared, bool):
+        raise TypeError(f"{type(reader).__name__}.reference_declared is {declared!r}, not a bool")
+    return declared
+
+
+def declared_batches(
+    batches: Iterable[AssociationBatch], declared: bool | None
+) -> Iterator[AssociationBatch]:
+    """``batches``, each saying its rows' declaration: its own, else ``declared``, the
+    reader's of every row (`reader_declaration`); None where neither says."""
+    for batch in batches:
+        if batch.declared is None and declared is not None:
+            batch = replace(batch, declared=np.full(len(batch), declared, dtype=bool))
+        yield batch
+
+
 def _taken(values: Any, keep: np.ndarray, at: np.ndarray) -> Any:
+    if values is None:
+        return None
     if isinstance(values, np.ndarray):
         return values[keep]
     return [values[index] for index in at.tolist()]

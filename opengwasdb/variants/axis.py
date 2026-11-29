@@ -26,11 +26,18 @@ from opengwasdb.store_reader.alid import (
 
 # Re-exported: opengwasdb-stores imports it from here.
 from opengwasdb.store_reader.alid import parse_canonical_alid as parse_canonical_alid
-from opengwasdb.store_reader.alid_sidecar import write_alid_sidecar
+from opengwasdb.store_reader.alid_sidecar import encode_alids, write_alid_sidecar
+from opengwasdb.store_reader.cpra_sidecar import (
+    CPRA_SIDECAR_FILENAMES,
+    SOURCE_CPRA_SIDECAR_FILENAMES,
+)
 from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.identity import normalise_chromosome
 from opengwasdb.store_reader.position_sidecar import write_position_sidecar
-from opengwasdb.store_reader.source_alid_sidecar import write_source_alid_sidecar
+from opengwasdb.store_reader.source_alid_sidecar import (
+    encode_source_alids,
+    write_source_alid_sidecar,
+)
 from opengwasdb.store_reader.variant_axis import (
     AnyVariantRecord,
     VariantRecord,
@@ -55,6 +62,12 @@ VARIANT_HEADER = (
     "#chromosome\tposition\tvariant_index\teffect_allele\tother_allele\talid\trsid"
     "\tsource_alid\n"
 )
+#: The 0.4.0 Variant Table's header (spec §4.0, §21.5): `ref`, `alt`, `cpra` and `source_cpra`
+#: stand where 0.3's `effect_allele`, `other_allele`, `alid` and `source_alid` stood.
+CPRA_VARIANT_HEADER = (
+    "#chromosome\tposition\tvariant_index\tref\talt\tcpra\trsid\tsource_cpra\n"
+)
+
 def alid_sort_key(alid: str) -> tuple[tuple[int, str], int, str, str]:
     """The order of a Variant Index: chromosome rank, position, then the two alleles."""
     chrom, pos_str, a1, a2 = alid.split(":")
@@ -178,6 +191,82 @@ def write_variant_axis(
     _write_rsid_index(store, variants, rsid_by_alid)
 
 
+class UnsortedCpraAxis(ValueError):
+    """CPRAs a 0.4.0 axis was asked to write out of spec §4.0's row order, or twice."""
+
+
+def write_cpra_variant_axis(
+    store_path: str | Path, cpras: Sequence[str], source_cpras: Sequence[str | None]
+) -> None:
+    """Write a 0.4.0 release's Variant Table, its tabix index and the sidecars beside it
+    (spec §4.0, §21.5): the CPRA sidecar (`variant_cpra_*`), the `source_cpra` sidecar
+    (`variant_source_cpra_*`) and the position sidecar, each laid out as its 0.3.0
+    counterpart is, by the same codec. ``cpras`` are the rows' CPRAs, unique and in
+    §4.0's order (chromosome, position, REF, ALT); ``source_cpras`` each row's
+    `source_cpra`, None where it has none (written ``.``).
+
+    **No rsid index is written** (#524 adds dbSNP's in the same format step, and 0.3's
+    string index is never written into a 0.4.0 release), so every row's `rsid` cell is
+    ``.``. The 0.3 ALID and `source_alid` sidecars are not written: a 0.4.0 release
+    carrying a 0.3 name fails its closed envelope (spec §21.5)."""
+    if len(source_cpras) != len(cpras):
+        raise ValueError(
+            f"source_cpras has {len(source_cpras)} entries but there are {len(cpras)} CPRAs"
+        )
+    _refuse_unsorted(cpras)
+    store = Path(store_path)
+    source = encode_source_alids(list(source_cpras), list(cpras))
+    for name, array in zip(
+        SOURCE_CPRA_SIDECAR_FILENAMES, (source.state, source.utf8, source.offsets), strict=True
+    ):
+        np.save(store / name, array)
+    fields = [cpra.split(":") for cpra in cpras]
+    _write_cpra_table(store, cpras, fields, source_cpras)
+    encoded = encode_alids(list(cpras))
+    for name, array in zip(
+        CPRA_SIDECAR_FILENAMES,
+        (encoded.utf8, encoded.offsets, encoded.keys, encoded.order),
+        strict=True,
+    ):
+        np.save(store / name, array)
+    write_position_sidecar(
+        store,
+        [chrom for chrom, *_ in fields],
+        [int(pos) for _, pos, *_ in fields],
+        chromosome_key=chromosome_sort_key,
+    )
+
+
+def _refuse_unsorted(cpras: Sequence[str]) -> None:
+    """Refuse CPRAs out of spec §4.0's row order or repeated: a sidecar written from them
+    would answer one row of a repeated CPRA and hide the other."""
+    keys = [alid_sort_key(cpra) for cpra in cpras]
+    for row, (before, after) in enumerate(zip(keys, keys[1:], strict=False), start=1):
+        if not before < after:
+            raise UnsortedCpraAxis(
+                f"row {row}'s CPRA {cpras[row]} does not follow row {row - 1}'s "
+                f"{cpras[row - 1]} in spec §4.0's order (chromosome, position, REF, ALT), "
+                "or repeats it"
+            )
+
+
+def _write_cpra_table(
+    store: Path,
+    cpras: Sequence[str],
+    fields: Sequence[Sequence[str]],
+    source_cpras: Sequence[str | None],
+) -> None:
+    """`variants.tsv.gz` of a 0.4.0 release, and its tabix index (`_write_table`'s 0.4.0
+    columns): a convenience restating the sidecars, which no query reads."""
+    rows = (
+        f"{chrom}\t{pos}\t{variant_index}\t{ref}\t{alt}\t{cpra}\t.\t{source or '.'}\n"
+        for variant_index, (cpra, (chrom, pos, ref, alt), source) in enumerate(
+            zip(cpras, fields, source_cpras, strict=True)
+        )
+    )
+    _write_bgzf_table(variant_table_path(store), CPRA_VARIANT_HEADER, rows)
+
+
 def carried_source_alids(
     source_variants: Iterable[reader_axis.VariantRecord], variants: Sequence[CanonicalVariant]
 ) -> list[str | None]:
@@ -204,19 +293,23 @@ def _write_table(
     sidecars, for tabix, bedtools and R (spec §1.1). The 0.2 series' `variant_offsets.npy`,
     each row's BGZF offset, is not written.
     """
+    rows = (
+        f"{variant.chromosome}\t{variant.position}\t{variant_index}\t"
+        f"{variant.effect_allele}\t{variant.other_allele}\t{variant.alid}\t"
+        f"{rsid_by_alid.get(variant.alid) or '.'}\t"
+        f"{(source_alids[variant_index] if source_alids is not None else None) or '.'}\n"
+        for variant_index, variant in enumerate(variants)
+    )
+    _write_bgzf_table(variant_table_path(store), VARIANT_HEADER, rows)
+
+
+def _write_bgzf_table(table_path: Path, header: str, rows: Iterable[str]) -> None:
+    """Write a Variant Table, ``header`` then ``rows``, as BGZF with htslib, and index it."""
     import pysam  # on use: importing the axis module, as every query does, loads no htslib
 
-    table_path = variant_table_path(store)
     with pysam.BGZFile(str(table_path), "w") as handle:  # type: ignore[call-arg]
-        handle.write(VARIANT_HEADER.encode("utf-8"))
-        for variant_index, variant in enumerate(variants):
-            rsid = rsid_by_alid.get(variant.alid) or "."
-            source_alid = (source_alids[variant_index] if source_alids is not None else None) or "."
-            line = (
-                f"{variant.chromosome}\t{variant.position}\t{variant_index}\t"
-                f"{variant.effect_allele}\t{variant.other_allele}\t{variant.alid}\t{rsid}\t"
-                f"{source_alid}\n"
-            )
+        handle.write(header.encode("utf-8"))
+        for line in rows:
             handle.write(line.encode("utf-8"))
     _index_table(table_path)
 
