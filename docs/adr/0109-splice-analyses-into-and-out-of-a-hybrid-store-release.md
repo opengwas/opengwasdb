@@ -599,11 +599,20 @@ Analyses. The permitted differences are:
 The fixtures add a reversed indel observed only by D, which changes a kept row's Clumps in
 both releases.
 
-**Covered only by the real-data run** *(#522)*: the Trial Store reaches neither a union
-`residual_range` other than `R_B`'s, nor Rho products that block differently, nor difference
-5's gate cases, a Dense reference row only I observes with an EAF, or the
-opposite-allele-order pair; the equivalence module names each, and its real-data mode
-compares the owner's run exhaustively.
+**Covered only by the real-data run** *(#522)*: the Trial Store reaches a union
+`residual_range` other than `R_B`'s (2.0 against 0.5), but not Rho products that block
+differently, difference 5's gate cases, a Dense reference row only I observes with an EAF,
+or the opposite-allele-order pair; the equivalence module names each, and its real-data
+mode compares the owner's run exhaustively and records which it reached
+(`SPLICE_EQUIVALENCE_REACH`). Difference 4 states no real-data bound: the module reports
+the largest difference and fails until one is ruled.
+
+**`eaf` in the comparison** *(#522)*. A coded cell is compared as a float64 logit,
+`logit(baseline) + code·step`, with half its release's step. An exact exception compares
+equal: both builds hold the same source value as the same `float32`. One widening: a
+**crossover** cell, whose value completion took from a coded Overflow cell of the
+observed build (that build names it), carries its release's half step as well. An exact
+Increment cell carried into the splice gets no widening.
 
 **Real data** *(owner, 29 Nov)*. The same three steps on a small real Hybrid built under
 today's rules: B about 20 Analyses with local harmonised hg38 sources, I about 5 others (one

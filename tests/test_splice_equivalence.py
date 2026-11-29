@@ -24,12 +24,22 @@ plan, the lineage and the timestamps. Expected values are the union's, `R_B`'s o
 literals.
 
 **On real data** (the owner's §8a run): set `SPLICE_EQUIVALENCE` to a JSON object naming
-the four releases (`b`, `increment`, `splice`, `union`) and select `-m "not trial_store"`:
-every other test reads them, its ids and order from the releases, and writes nothing.
+the releases (`b`, `increment`, `splice`, `union`, and the observed builds `b_observed` and
+`union_observed`, which say which Dense cells are crossovers) and select
+`-m "not trial_store"`: every other test reads them, its ids and order from the releases,
+loads nothing Trial-only, and writes nothing to them. `SPLICE_EQUIVALENCE_REACH` names a
+JSON file the module writes: which of the cases left to real data it reached, with counts.
 
-**Not reached by a Trial build, so covered only by the real-data run:** a union
-`residual_range` other than R_B's (both measure 0.5 here); Rho products that block
-differently (every pair here is bitwise the union's); difference 5's two gate cases (an
+**`eaf`, D2's bound.** A coded cell is a float64 logit with half its release's step; an
+exact exception is its `float32` value, which both builds hold from the same source
+value, so two exceptions compare equal and an exception against a coded cell within the
+coded side's half step. The one widening: a **crossover** cell, whose value completion
+took from a coded Overflow cell of the observed build (named by that build), carries its
+release's half step as well; an exact Increment cell carried into the splice does not.
+
+**Reached by the Trial build:** a union `residual_range` other than R_B's (2.0 against
+0.5, difference 3). **Not reached, so covered only by the real-data run:** Rho products
+that block differently (every pair here is bitwise the union's); difference 5's two gate cases (an
 overlap or variance gate deciding one reference and not the other: B's Analyses observe
 every panel row, so both overlaps are full); a Dense reference row only I observes with
 an EAF; and §7's opposite-allele-order pair.
@@ -47,12 +57,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from clump_stores import LD_STORE, analysis_rows, panel_rows
-from splice_increments import build_increment_observed, source_panel
-from splice_releases import SUBSET, build_published, subset_list
 
-from opengwasdb.completion.ld_panel import PanelSource
-from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.encoding.codec import (
     eaf_logits_agree,
     exact_eaf_allowance,
@@ -60,8 +65,7 @@ from opengwasdb.encoding.codec import (
     exception_values,
     stored_eaf_logits,
 )
-from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
-from opengwasdb.layouts.hybrid.splice import SubsetInput, plan_splice, splice_release
+from opengwasdb.layouts.hybrid.splice import plan_splice
 from opengwasdb.query import query_store
 from opengwasdb.store import open_store
 from opengwasdb.store.fingerprint import release_fingerprint
@@ -78,15 +82,28 @@ trial_only = pytest.mark.trial_store
 B = ("a", "c", "e")
 ADDED = ("b", "d")
 
-#: Named rows: each `(analysis_id, ALID)` source row's rsID (module docstring).
-KEPT_BLANK, NAMED_TWICE, I_BLANK, AGREED = (panel_rows()[i].alid for i in (30, 40, 50, 60))
-NAMES = {
-    ("b", KEPT_BLANK): "rs700000001",
-    ("a", NAMED_TWICE): "rs700000002", ("b", NAMED_TWICE): "rs700000002",
-    ("d", NAMED_TWICE): "rs700000003",
-    ("a", I_BLANK): "rs700000004",
-    ("a", AGREED): "rs700000005", ("b", AGREED): "rs700000005",
-}
+#: The Trial's named rows, by panel row: kept blank, named twice, I blank, agreed.
+NAMED_ROWS = (30, 40, 50, 60)
+
+
+def _named_alids() -> tuple[str, ...]:
+    """The Trial's named rows' ALIDs, read from its panel when a Trial test asks."""
+    from clump_stores import panel_rows
+
+    rows = panel_rows()
+    return tuple(rows[i].alid for i in NAMED_ROWS)
+
+
+def _trial_names() -> dict[tuple[str, str], str]:
+    """Each `(analysis_id, ALID)` source row's rsID (module docstring)."""
+    kept_blank, named_twice, i_blank, agreed = _named_alids()
+    return {
+        ("b", kept_blank): "rs700000001",
+        ("a", named_twice): "rs700000002", ("b", named_twice): "rs700000002",
+        ("d", named_twice): "rs700000003",
+        ("a", i_blank): "rs700000004",
+        ("a", agreed): "rs700000005", ("b", agreed): "rs700000005",
+    }
 
 #: `analyses.tsv`'s columns permitted to differ, by the difference that permits them.
 ORIENTATION = ("eaf_orientation", "eaf_orientation_r", "eaf_orientation_n")  # 5
@@ -102,13 +119,27 @@ def releases(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     data, the four `SPLICE_EQUIVALENCE` names."""
     if not TRIAL:
         named = json.loads(os.environ["SPLICE_EQUIVALENCE"])
-        return {key: Path(named[key]) for key in ("b", "increment", "splice", "union")}
-    root = tmp_path_factory.mktemp("equivalence")
-    r_b = build_published(root / "b", B, NAMES, "drop")
-    union = build_published(root / "union", None, NAMES, "drop")
+        return {key: Path(named[key]) for key in (
+            "b", "increment", "splice", "union", "b_observed", "union_observed")}
+    return _trial_releases(tmp_path_factory.mktemp("equivalence"))
+
+
+def _trial_releases(root: Path) -> dict[str, Path]:
+    from clump_stores import LD_STORE, analysis_rows
+    from splice_increments import build_increment_observed, source_panel
+    from splice_releases import SUBSET, build_published, subset_list
+
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.completion.options import CompletionOptions
+    from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+
+    names = _trial_names()
+    r_b = build_published(root / "b", B, names, "drop")
+    union = build_published(root / "union", None, names, "drop")
     rows = analysis_rows()
     observed = build_increment_observed(root / "i", r_b, {aid: rows[aid] for aid in ADDED},
-                                        ancestry={"b": "EUR", "d": "AFR"}, names=NAMES,
+                                        ancestry={"b": "EUR", "d": "AFR"}, names=names,
                                         on_rsid_conflict="drop")
     increment = root / "i" / "increment.opengwasdb"
     complete_hybrid_store(observed, increment, PanelSource(source_panel(r_b), ancestry="EUR"),
@@ -116,7 +147,9 @@ def releases(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     spliced = root / "spliced.opengwasdb"
     splice_release(r_b, spliced, add=increment, ld_stores={"EUR": str(LD_STORE)},
                    indexed_subsets={SUBSET: SubsetInput(subset_list(root / "b"), "skip")})
-    return {"b": r_b, "increment": increment, "splice": spliced, "union": union}
+    return {"b": r_b, "increment": increment, "splice": spliced, "union": union,
+            "b_observed": root / "b" / "observed" / "observed.opengwasdb",
+            "union_observed": root / "union" / "observed" / "observed.opengwasdb"}
 
 
 # ── reading a release, keyed by analysis_id and ALID ─────────────────────────
@@ -163,21 +196,53 @@ def _bits(values: np.ndarray) -> np.ndarray:
 
 
 def _eaf_cells(group: Any, codes: np.ndarray, baseline: np.ndarray, step: float,
-               keys: np.ndarray, *, carried: bool) -> tuple[np.ndarray, np.ndarray]:
-    """Coded `eaf` cells as float64 logits and allowances (`codec.stored_eaf_logits`).
-    `carried`, for a Dense grid: an exception on a row with no baseline is a panel
-    crossover, whose exact value completion took from the observed build's Overflow cell,
-    itself coded once at this release's step, so it carries that half step too."""
+               keys: np.ndarray, crossover: np.ndarray | None = None
+               ) -> tuple[np.ndarray, np.ndarray]:
+    """Coded `eaf` cells as float64 logits and allowances (`codec.stored_eaf_logits`). An
+    exception in a `crossover` cell, whose value completion took from the observed
+    build's coded Overflow cell, carries this release's half step (module docstring)."""
     table = (np.asarray(group["eaf_exception_index"][:], np.int64),
              np.asarray(group["eaf_exception_value"][:], np.float32))
     logits, allowance = stored_eaf_logits(codes, baseline, step, exception_values(*table, keys))
-    if carried:
-        crossover = (np.asarray(codes) == EAF_EXCEPTION) & np.isnan(np.asarray(baseline))
-        allowance = allowance + np.where(crossover, step / 2, 0.0)
+    if crossover is not None:
+        carried = (np.asarray(codes) == EAF_EXCEPTION) & crossover
+        allowance = allowance + np.where(carried, step / 2, 0.0)
     return logits, allowance
 
 
-def _dense(release: Path) -> dict[str, dict[str, np.ndarray]]:
+Crossovers = dict[str, frozenset[int]]
+
+
+def _crossovers(observed: Path, completed: Path, ids: Any = None) -> Crossovers:
+    """Each Analysis's crossover Dense rows: the variants its observed build held in the
+    Overflow that the completed release holds as Dense rows (ADR 0109 Context), for `ids`
+    only where given: an added Analysis's cells came exact from the Increment."""
+    from ogquery.associations.cells import Cells
+    from ogquery.associations.csr import CsrReader
+
+    rows = {str(alid): i for i, alid in enumerate(_dense_alids(completed))}
+    reader = CsrReader.open(observed, open_store(observed).manifest.encoding,
+                            source=str(observed), requires_mask=False)
+    alids = _alids(observed)
+    out: Crossovers = {}
+    for i, aid in enumerate(_order(observed)):
+        if ids is not None and aid not in ids:
+            continue
+        found = reader.read(Cells.analysis(i), expect_spaces=release_spaces(observed))
+        out[aid] = frozenset(rows[str(alids[v])] for v in found.variant_index
+                             if str(alids[v]) in rows)
+    return out
+
+
+def _crossings(releases: dict[str, Path]) -> tuple[Crossovers, Crossovers]:
+    """The splice's crossovers (its kept Analyses', from R_B's observed build) and the
+    union's."""
+    kept = set(_rows(releases["b"]))
+    return (_crossovers(releases["b_observed"], releases["splice"], kept),
+            _crossovers(releases["union_observed"], releases["union"]))
+
+
+def _dense(release: Path, crossovers: Crossovers) -> dict[str, dict[str, np.ndarray]]:
     """Each Analysis's Dense column: z, se decoded, imputed, eaf logits and allowances."""
     from ogquery.encoding.planes import DenseSePlane, DenseZPlane
 
@@ -190,11 +255,15 @@ def _dense(release: Path) -> dict[str, dict[str, np.ndarray]]:
     baseline = np.broadcast_to(np.asarray(group["eaf_baseline"][:], np.float32)[:, None],
                                codes.shape)
     keys = np.arange(n_rows, dtype=np.int64)[:, None] * n + np.arange(n)[None, :]
-    logits, allowance = _eaf_cells(group, codes, baseline, _step(release), keys, carried=True)
+    order = _order(release)
+    mask = np.zeros(codes.shape, dtype=bool)
+    for i, aid in enumerate(order):
+        mask[list(crossovers.get(aid, ())), i] = True
+    logits, allowance = _eaf_cells(group, codes, baseline, _step(release), keys, mask)
     imputed = np.asarray(group["imputed"][:])
     return {aid: {"z": z[:, i], "se": se[:, i], "imputed": imputed[:, i],
                   "eaf": logits[:, i], "allowance": allowance[:, i]}
-            for i, aid in enumerate(_order(release))}
+            for i, aid in enumerate(order)}
 
 
 def _overflow(release: Path) -> dict[str, dict[str, tuple[Any, ...]]]:
@@ -211,7 +280,7 @@ def _overflow(release: Path) -> dict[str, dict[str, tuple[Any, ...]]]:
     logits, allowance = _eaf_cells(
         group, np.asarray(group["eaf"][:]),
         np.asarray(group["eaf_baseline"][:], np.float32)[variants], _step(release),
-        np.arange(len(variants), dtype=np.int64), carried=False)
+        np.arange(len(variants), dtype=np.int64))
     alids = _alids(release)
     out: dict[str, dict[str, tuple[Any, ...]]] = {}
     for i, aid in enumerate(_order(release)):
@@ -254,10 +323,12 @@ def name_differences(splice: Path, union: Path, permitted: set[str]) -> list[str
     return found
 
 
-def dense_differences(splice: Path, union: Path) -> list[str]:
+def dense_differences(
+    splice: Path, union: Path, crossings: tuple[Crossovers, Crossovers]
+) -> list[str]:
     """Every Dense cell: z, se and imputed exactly; eaf absent where the union's is, then
     within each side's allowance in float64 logit (`codec.eaf_logits_agree`)."""
-    got, want = _dense(splice), _dense(union)
+    got, want = _dense(splice, crossings[0]), _dense(union, crossings[1])
     found = []
     for aid in want:
         for name in ("z", "se", "imputed"):
@@ -289,13 +360,22 @@ def overflow_differences(splice: Path, union: Path) -> list[str]:
     return found
 
 
-def subset_differences(splice: Path, union: Path) -> list[str]:
-    """Every Indexed Variant Subset cell, keyed by ALID and `analysis_id`."""
+def _subset_names(release: Path) -> list[str]:
+    held = release_arrays(release / "dense")
+    return sorted(held["indexed_subsets"].group_keys()) if "indexed_subsets" in held else []
+
+
+def subset_differences(
+    splice: Path, union: Path, crossings: tuple[Crossovers, Crossovers]
+) -> list[str]:
+    """Every Indexed Variant Subset cell, keyed by ALID and `analysis_id`, of the same
+    subsets in both releases."""
+    names = _subset_names(union)
+    if _subset_names(splice) != names:
+        return [f"subsets: {_subset_names(splice)}, the union's {names}"]
     found = []
-    held = release_arrays(union / "dense")
-    names = list(held["indexed_subsets"].group_keys()) if "indexed_subsets" in held else []
     for name in names:
-        want, got = _subset(union, name), _subset(splice, name)
+        want, got = _subset(union, name, crossings[1]), _subset(splice, name, crossings[0])
         for key, cell in want.items():
             mine = got.get(key)
             if mine is None or mine[:4] != cell[:4] or not eaf_logits_agree(
@@ -307,17 +387,21 @@ def subset_differences(splice: Path, union: Path) -> list[str]:
     return found
 
 
-def _subset(release: Path, name: str) -> dict[tuple[str, str], tuple[Any, ...]]:
+def _subset(release: Path, name: str, crossovers: Crossovers
+            ) -> dict[tuple[str, str], tuple[Any, ...]]:
     group = release_arrays(release / "dense")["indexed_subsets"][name]
-    alids = _dense_alids(release)[np.asarray(group["variant_index"][:], np.int64)]
+    slots = np.asarray(group["variant_index"][:], np.int64)
+    alids = _dense_alids(release)[slots]
     z, se = np.asarray(group["z"][:]), np.asarray(group["se"][:])
     keys = np.arange(z.size, dtype=np.int64).reshape(z.shape)
     overflow = exception_values(np.asarray(group["z_overflow_index"][:], np.int64),
                                 np.asarray(group["z_overflow_value"][:], np.float32), keys)
     baseline = np.broadcast_to(np.asarray(group["eaf_baseline"][:], np.float32)[None, :],
                                z.shape)
+    mask = np.asarray([[int(row) in crossovers.get(aid, ()) for row in slots]
+                       for aid in _order(release)], dtype=bool).reshape(z.shape)
     logits, allowance = _eaf_cells(group, np.asarray(group["eaf"][:]), baseline,
-                                   _step(release), keys, carried=True)
+                                   _step(release), keys, mask)
     imputed = np.asarray(group["imputed"][:])
     se_bits = _bits(se)
     return {
@@ -371,16 +455,19 @@ def _tier(release: Path, component: str) -> dict[tuple[str, ...], tuple[Any, ...
             out[(tier, order[a], str(variants[k]))] = (
                 float(columns["z"][k]), float(columns["se"][k]),
                 int(columns["imputed"][k]) if "imputed" in columns else None,
-                None if lead is None else int(lead[k]), None if r is None else int(r[k]),
+                None if lead is None else tuple(lead[k].tolist()),
+                None if r is None else tuple(r[k].tolist()),
                 float(columns["eaf"][k]))
     return out
 
 
 def _clumps(tier: Any) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Every Clump group's leads and r, side by side per tier row, in group-name order."""
     if "clumps" not in tier:
         return None, None
-    clumps = tier["clumps"]["default"]
-    return np.asarray(clumps["lead"][:]), np.asarray(clumps["r"][:])
+    groups = [tier["clumps"][name] for name in sorted(tier["clumps"].group_keys())]
+    return (np.stack([np.asarray(g["lead"][:]) for g in groups], axis=1),
+            np.stack([np.asarray(g["r"][:]) for g in groups], axis=1))
 
 
 def rho_differences(splice: Path, union: Path, tolerance: float) -> list[str]:
@@ -429,30 +516,39 @@ def _answered_rounding(*answers: dict[str, Any]) -> float:
 @trial_only
 def test_the_trial_store_reaches_the_cases_it_names(releases: dict[str, Path]) -> None:
     """I's rows interleave with B's; `b` is imputed (EUR) and `d` not (AFR), as in the
-    union; and the names exercise §7: the union names `KEPT_BLANK`, `I_BLANK` and
-    `AGREED`, and names `NAMED_TWICE` first-come."""
+    union; and the names exercise §7: the union names the kept blank, the I blank and the
+    agreed row, and names the twice-named row first-come."""
     assert _order(releases["union"]) == ["a", "b", "c", "d", "e"]
     assert _order(releases["splice"]) == ["a", "c", "e", "b", "d"]
     totals = {aid: int(r["completion_n_imputed_total"])
               for aid, r in _rows(releases["union"]).items()}
     assert totals["b"] > 0 and totals["d"] == 0
     names = {r.alid: r.rsid for r in _records(releases["union"])}
-    assert (names[KEPT_BLANK], names[NAMED_TWICE], names[I_BLANK], names[AGREED]) == (
+    assert tuple(names[alid] for alid in _named_alids()) == (
         "rs700000001", "rs700000002", "rs700000004", "rs700000005")
+    crossings = _crossings(releases)
+    assert sum(len(rows) for rows in crossings[1].values()) > 0
 
 
 def test_the_axis_is_the_unions(releases: dict[str, Path]) -> None:
     assert axis_differences(releases["splice"], releases["union"]) == []
 
 
-def test_every_name_is_the_unions_but_a_kept_blank(releases: dict[str, Path]) -> None:
-    """Permitted difference 6 only: the rows splice listed as SOURCE blanks it kept
-    against a name only I gave; every other row's names are the union's."""
+def _permitted_names(releases: dict[str, Path]) -> set[str]:
+    """Difference 6's rows: SOURCE blanks kept against a name only I gave, and names
+    withheld because the Increment names the variant otherwise (an opposite-order pair the
+    union may keep)."""
     plan = plan_splice(releases["b"], add=releases["increment"])
-    permitted = {item["alid"] for item in plan.kept_blanks}
+    return {item["alid"] for item in plan.kept_blanks} | {
+        item["alid"] for item in plan.name_changes
+        if item["field"] == "rsid" and item["increment"] is not None}
+
+
+def test_every_name_is_the_unions_but_difference_6(releases: dict[str, Path]) -> None:
+    permitted = _permitted_names(releases)
     assert name_differences(releases["splice"], releases["union"], permitted) == []
     if TRIAL:
-        assert permitted == {KEPT_BLANK}
+        assert permitted == {_named_alids()[0]}
 
 
 def test_every_dense_cell_is_the_unions_but_eaf_within_the_bound(
@@ -460,8 +556,9 @@ def test_every_dense_cell_is_the_unions_but_eaf_within_the_bound(
 ) -> None:
     """Permitted difference 2, and not vacuously: some finite eaf moves."""
     splice, union = releases["splice"], releases["union"]
-    assert dense_differences(splice, union) == []
-    got, want = _dense(splice), _dense(union)
+    crossings = _crossings(releases)
+    assert dense_differences(splice, union, crossings) == []
+    got, want = _dense(splice, crossings[0]), _dense(union, crossings[1])
     moved = sum(int((np.isfinite(want[a]["eaf"]) & (want[a]["eaf"] != got[a]["eaf"])).sum())
                 for a in want)
     assert moved > 0
@@ -482,48 +579,78 @@ def test_every_overflow_association_is_the_unions_but_eaf_within_the_bound(
 
 
 def test_every_subset_cell_is_the_unions(releases: dict[str, Path]) -> None:
-    assert subset_differences(releases["splice"], releases["union"]) == []
+    """The union carries subsets (else nothing is compared), the same ones as the splice,
+    and every cell of each."""
+    assert _subset_names(releases["union"])
+    crossings = _crossings(releases)
+    assert subset_differences(releases["splice"], releases["union"], crossings) == []
 
 
 def test_every_tier_row_and_clump_assignment_is_the_unions(releases: dict[str, Path]) -> None:
+    """The union carries Clumps (else none is compared); every group of them is read."""
     splice, union = releases["splice"], releases["union"]
+    tiers = release_arrays(union / "dense")["top_hits"]
+    assert any("clumps" in tiers[t] for t in tiers.group_keys())
     assert tier_differences(splice, union, _delta(splice, union)) == []
 
 
-def test_rho_is_the_unions_within_the_measured_tolerance(releases: dict[str, Path]) -> None:
-    """Permitted difference 4; kept pairs equal R_B's bytes (`test_splice_add`)."""
-    assert rho_differences(releases["splice"], releases["union"], RHO_TOLERANCE) == []
+def test_rho_is_the_unions_within_adr_8as_bound(releases: dict[str, Path]) -> None:
+    """Permitted difference 4. On the Trial Store, its measured tolerance (0.0). ADR 0109
+    §8a states no bound for real data, so on real data the largest difference is
+    written to the reach record and the test fails, naming it, until a bound is ruled."""
+    differences = rho_differences(releases["splice"], releases["union"], RHO_TOLERANCE)
+    if TRIAL:
+        assert differences == []
+    else:
+        pytest.fail(f"ADR 0109 §8a states no real-data Rho bound; the largest difference "
+                    f"here is {_rho_largest(releases)}: {len(differences)} pairs exceed 0")
+
+
+def _rho_largest(releases: dict[str, Path]) -> float:
+    got, want = _rho(releases["splice"]), _rho(releases["union"])
+    return max((abs(want[k][0] - got[k][0]) for k in want
+                if np.isfinite(want[k][0]) and np.isfinite(got[k][0])), default=0.0)
 
 
 def test_analyses_tsv_is_the_unions_but_the_index_and_the_orientation(
     releases: dict[str, Path]
 ) -> None:
-    """Permitted differences 1 and 5 only; kept rows keep R_B's evidence, and the
-    provenance's records say who verified each Analysis."""
-    got, want, r_b = (_rows(releases[k]) for k in ("splice", "union", "b"))
+    """Permitted differences 1 and 5 only. Kept rows keep R_B's evidence and added rows
+    carry the Increment's, in `analyses.tsv` and in the provenance records, which say who
+    verified each Analysis."""
+    got, want, r_b, inc = (_rows(releases[k]) for k in ("splice", "union", "b", "increment"))
     for aid in want:
         differing = {k for k in want[aid] if want[aid][k] != got[aid].get(k)}
         assert differing <= set(INDEX + ORIENTATION), (aid, differing)
-    for aid in r_b:
-        assert {k: got[aid][k] for k in ORIENTATION} == {k: r_b[aid][k] for k in ORIENTATION}
+    for aid in want:
+        source = r_b if aid in r_b else inc
+        assert {k: got[aid][k] for k in ORIENTATION} == {k: source[aid][k] for k in ORIENTATION}
+    records = _orientation_records(releases["splice"])
     verified = {"method": "reference_panel",
                 "reference_id": f"release:{_manifest(releases['b'])['release_id']}"}
-    records = {r["analysis_id"]: r for r in _manifest(releases["splice"])["provenance"][
+    for aid, record in _orientation_records(releases["increment"]).items():
+        assert records[aid] == {**record, **verified}, aid
+    for aid in r_b:
+        assert records[aid] == _orientation_records(releases["b"])[aid], aid
+
+
+def _orientation_records(release: Path) -> dict[str, dict[str, Any]]:
+    return {r["analysis_id"]: r for r in _manifest(release)["provenance"][
         "eaf_orientation"]["analyses"]}
-    for aid in want:
-        expected = {key: None for key in verified} if aid in r_b else verified
-        assert {k: records[aid].get(k) for k in verified} == expected, aid
+
+
+def _quality_rows(release: Path) -> set[tuple[Any, ...]]:
+    """`completion_quality`, opened read-only: a missing index is an error, never made."""
+    ids = {int(r["analysis_index"]): aid for aid, r in _rows(release).items()}
+    index = release / "dense" / "index.sqlite"
+    with closing(sqlite3.connect(f"file:{index}?mode=ro", uri=True)) as db:
+        cursor = db.execute("SELECT * FROM completion_quality")
+        at = [c[0] for c in cursor.description].index("analysis_index")
+        return {(*row[:at], ids[row[at]], *row[at + 1:]) for row in cursor}
 
 
 def test_the_completion_quality_and_totals_are_the_unions(releases: dict[str, Path]) -> None:
-    def rows(release: Path) -> set[tuple[Any, ...]]:
-        ids = {int(r["analysis_index"]): aid for aid, r in _rows(release).items()}
-        with closing(sqlite3.connect(release / "dense" / "index.sqlite")) as db:
-            cursor = db.execute("SELECT * FROM completion_quality")
-            at = [c[0] for c in cursor.description].index("analysis_index")
-            return {(*row[:at], ids[row[at]], *row[at + 1:]) for row in cursor}
-
-    assert rows(releases["splice"]) == rows(releases["union"])
+    assert _quality_rows(releases["splice"]) == _quality_rows(releases["union"])
     got = _manifest(releases["splice"], "dense/manifest.json")["provenance"]["completion"]
     want = _manifest(releases["union"], "dense/manifest.json")["provenance"]["completion"]
     for key in ("n_imputed", "n_missing_off_panel", "n_missing_imputation_failed"):
@@ -566,6 +693,44 @@ def test_the_plan_lineage_and_timestamps(releases: dict[str, Path]) -> None:
     assert _manifest(splice, "dense/manifest.json")["provenance"]["lineage"][-1] == entry
 
 
+def test_the_cases_left_to_real_data_are_counted(releases: dict[str, Path]) -> None:
+    """Which of the cases only real data can reach this pair reached, with counts, written
+    to `SPLICE_EQUIVALENCE_REACH` when it is set (module docstring). The Trial Store
+    reaches unequal ranges (R_B measures 2.0, the union 0.5: difference 3) and none of
+    the others."""
+    reach = _reach(releases)
+    target = os.environ.get("SPLICE_EQUIVALENCE_REACH")
+    if target:
+        Path(target).write_text(json.dumps(reach, indent=2) + "\n")
+    if TRIAL:
+        assert reach["unequal_ranges"] is True and reach["rho_pairs_differing"] == 0
+        assert reach["opposite_order_withheld"] == 0
+        assert reach["reference_rows_only_i_observes"] == 0
+
+
+def _reach(releases: dict[str, Path]) -> dict[str, Any]:
+    splice, union, r_b = releases["splice"], releases["union"], releases["b"]
+    got, want = _rows(splice), _rows(union)
+    added = [aid for aid in got if aid not in _rows(r_b)]
+    verdicts = [(got[a]["eaf_orientation"], want[a]["eaf_orientation"],
+                 got[a]["eaf_orientation_n"], want[a]["eaf_orientation_n"]) for a in added]
+    plan = plan_splice(r_b, add=releases["increment"])
+    rho_got, rho_want = _rho(splice), _rho(union)
+    # A reference row only I observes: R_B has no baseline there and the union has one,
+    # which union completion leaves only on a reference row (panel-added rows stay NaN).
+    baselines = [np.asarray(release_arrays(r / "dense")["eaf_baseline"][:]) for r in (r_b, union)]
+    observed_only_by_i = int((np.isnan(baselines[0]) & np.isfinite(baselines[1])).sum())
+    return {
+        "overlap_gate": sum(1 for g, w, gn, wn in verdicts if g != w and gn != wn),
+        "variance_gate": sum(1 for g, w, gn, wn in verdicts if g != w and gn == wn),
+        "unequal_ranges": _step(splice) != _step(union),
+        "rho_pairs_differing": sum(1 for k in rho_want if rho_want[k] != rho_got[k]),
+        "reference_rows_only_i_observes": observed_only_by_i,
+        "opposite_order_withheld": sum(1 for item in plan.name_changes
+                                       if item["field"] == "rsid" and item["increment"]),
+    }
+
+
 @trial_only
 def test_the_comparison_finds_a_planted_difference(
     releases: dict[str, Path], tmp_path: Path
@@ -580,4 +745,34 @@ def test_the_comparison_finds_a_planted_difference(
     plane = zarr.open_array(str(copy / "dense" / "data.zarr" / "z"), mode="r+")
     column = int(_rows(copy)["b"]["analysis_index"])
     plane[3, column] = np.int16(int(plane[3, column]) + 5)
-    assert dense_differences(copy, releases["union"]) == ["dense z: b row 3"]
+    assert dense_differences(copy, releases["union"], _crossings(releases)) == [
+        "dense z: b row 3"]
+
+
+@trial_only
+def test_an_exact_added_crossover_gets_no_allowance(
+    releases: dict[str, Path], tmp_path: Path
+) -> None:
+    """An added Analysis's crossover came exact from the Increment, so it compares within
+    the union's half step only. Moved past that, within both half steps, it would pass a
+    blanket allowance for every exception on a row with no baseline; it fails here."""
+    import shutil
+
+    import zarr
+
+    union_crossings = _crossings(releases)[1]
+    row = min(union_crossings["b"])
+    want = _dense(releases["union"], union_crossings)["b"]
+    assert np.isfinite(want["eaf"][row]) and want["allowance"][row] > 0
+    copy = Path(shutil.copytree(releases["splice"], tmp_path / "copy.opengwasdb"))
+    group = zarr.open_group(str(copy / "dense" / "data.zarr"), mode="r+")
+    n = int(group["imputed"].shape[1])
+    key = row * n + int(_rows(copy)["b"]["analysis_index"])
+    index = np.asarray(group["eaf_exception_index"][:])
+    at = int(np.flatnonzero(index == key)[0])
+    moved = want["eaf"][row] + 1.5 * want["allowance"][row]
+    values = np.asarray(group["eaf_exception_value"][:])
+    values[at] = np.float32(1 / (1 + np.exp(-moved)))
+    group["eaf_exception_value"][:] = values
+    assert dense_differences(copy, releases["union"], _crossings(releases)) == [
+        f"dense eaf: b row {row}"]

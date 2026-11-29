@@ -948,14 +948,14 @@ def stored_eaf_logits(
 ) -> tuple[np.ndarray, np.ndarray]:
     """A residual plane's cells as float64 logits and allowances: a coded cell's from
     its code (`coded_eaf_logits`), half a step; an exception's from its exact `float32`
-    value (`exceptions`, aligned with `codes`), its own rounding; absent NaN."""
+    value (`exceptions`, aligned with `codes`), with none: two builds hold one source
+    value as the same `float32`, so exceptions compare equal (ADR 0109 §8a); absent NaN."""
     c = np.asarray(codes).astype(np.int64)
     coded = coded_eaf_logits(c, baseline, step)
     exact = np.asarray(exceptions, dtype=np.float32)
     excepted = np.where(c == EAF_EXCEPTION, exact_eaf_logits(exact), np.nan)
     logits = np.where(np.isfinite(coded), coded, excepted)
-    allowance = np.where(np.isfinite(coded), float(step) / 2.0,
-                         np.where(c == EAF_EXCEPTION, exact_eaf_allowance(exact), 0.0))
+    allowance = np.where(np.isfinite(coded), float(step) / 2.0, 0.0)
     return logits, allowance
 
 
