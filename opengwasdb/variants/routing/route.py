@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 
 from ogquery.cpra import ReferenceSequence
@@ -31,7 +31,13 @@ from opengwasdb.store_reader.identity import (
 )
 from opengwasdb.variants.axis import sorted_alids
 from opengwasdb.variants.reference import VariantReference
-from opengwasdb.variants.routing.cpra import CpraSettlement, settle_placement
+from opengwasdb.variants.routing.cpra import (
+    ADMITS,
+    CpraSettlement,
+    SiteDeclarations,
+    declaration_verdicts,
+    settle_placement,
+)
 from opengwasdb.variants.routing.keys import (
     SourceKey,
     contig_label,
@@ -160,6 +166,10 @@ class VariantRouting:
         plain_reference: bool = False,
         effect_is_alt: Mapping[SourceKey, bool] | None = None,
         drops_by_declaration: Mapping[tuple[str, bool], str] | None = None,
+        lifted: frozenset[SourceKey] = frozenset(),
+        unformed: Mapping[str, str] | None = None,
+        verdicts: Callable[[SourceKey], int] | None = None,
+        lift_ranks: Mapping[SourceKey, int] | None = None,
     ) -> None:
         if plain_reference and observed is None:
             raise ValueError(
@@ -178,6 +188,15 @@ class VariantRouting:
         self.lift_drops = lift_drops if lift_drops is not None else LiftDrops()
         self.placed_every_site = placed_every_site
         self._effect_is_alt = effect_is_alt
+        self._lifted = lifted
+        #: On a CPRA routing, each site that forms no CPRA by routing key, with the
+        #: reason its rows are counted under in every Analysis, lifted or not (#517).
+        self.unformed: Mapping[str, str] = unformed if unformed is not None else {}
+        #: On a CPRA routing, each routed site's verdict under each declaration
+        #: (`declaration_verdicts`), which Pass 2 checks each row's own declaration by.
+        self._verdicts = verdicts
+        #: Each lifted site's rank, the manifest index of the first source that read it.
+        self._lift_ranks: Mapping[SourceKey, int] = lift_ranks if lift_ranks is not None else {}
         self.drops_by_declaration: Mapping[tuple[str, bool], str] = (
             drops_by_declaration if drops_by_declaration is not None else {}
         )
@@ -272,6 +291,22 @@ class VariantRouting:
             note_origin(by_alid, alid, source_alid(site))
         return by_alid
 
+    def source_cpras(self) -> dict[str, str]:
+        """Each routed CPRA's `source_cpra` (spec §4.0), on a CPRA routing: a CPRA some
+        source observed on GRCh38 names itself; one only lifted sites reach names the
+        first of them in ``(rank, site)`` order (the rank the manifest index of the first
+        source that read the site), as the source spelt its locus (position as given,
+        alleles upper-cased and neither trimmed nor shifted), the allele whose projection
+        is the CPRA's REF first. A CPRA no source observed has no entry (written ``.``).
+        Computed afresh on each call."""
+        self._kind(True, "source_cpras")
+        own, lifted = _observed_by_lift(self._observed_sites(), self._lifted, self._lift_ranks)
+        out = {cpra: cpra for cpra in own}
+        effect_is_alt = self._effect_is_alt or {}
+        for cpra, site in lifted.items():
+            out.setdefault(cpra, _source_locus(site, effect_is_alt=effect_is_alt[site]))
+        return out
+
     def table(
         self, axes: Sequence[Sequence[str]], *, keep_unmatched: bool = False
     ) -> RouteTable:
@@ -283,7 +318,7 @@ class VariantRouting:
         """
         table = RouteTable.build(
             self._sites(), self._reoriented, axes, keep_unmatched=keep_unmatched,
-            effect_is_alt=self._effect_is_alt,
+            effect_is_alt=self._effect_is_alt, verdicts=self._verdicts,
         )
         self._site_alid = None
         self._observed = None
@@ -291,6 +326,56 @@ class VariantRouting:
         if self._effect_is_alt is not None:  # still a CPRA routing; the table holds it now
             self._effect_is_alt = {}
         return table
+
+
+def _admitted_ranks(
+    lifted: Collection[SourceKey],
+    ranks: Mapping[tuple[SourceKey, bool], int],
+    verdicts: Callable[[SourceKey], int],
+) -> dict[SourceKey, int]:
+    """Each lifted site's rank among the placements that reached its CPRA (spec §4.0): the
+    first under a declaration that admits it, never under one that dropped it."""
+    out: dict[SourceKey, int] = {}
+    for site in lifted:
+        verdict = verdicts(site)
+        admitted = [
+            ranks[(site, declared)] for declared in (True, False)
+            if verdict & ADMITS[declared] and (site, declared) in ranks
+        ]
+        if not admitted:
+            raise ValueError(
+                f"{raw_site_key(site)} was routed, but no source read it under a "
+                "declaration that admits it: it has no rank of its own (spec §4.0, #517)"
+            )
+        out[site] = min(admitted)
+    return out
+
+
+def _observed_by_lift(
+    observed: Mapping[SourceKey, str],
+    lifted: Collection[SourceKey],
+    ranks: Mapping[SourceKey, int],
+) -> tuple[set[str], dict[str, SourceKey]]:
+    """The CPRAs a site observed on GRCh38 reaches, and for each CPRA lifted sites reach,
+    the first of them in ``(rank, site)`` order (spec §4.0)."""
+    own: set[str] = set()
+    first: dict[str, tuple[int, SourceKey]] = {}
+    for site, cpra in observed.items():
+        if site not in lifted:
+            own.add(cpra)
+            continue
+        ranked = (ranks[site], site)
+        if cpra not in first or ranked < first[cpra]:
+            first[cpra] = ranked
+    return own, {cpra: site for cpra, (_rank, site) in first.items()}
+
+
+def _source_locus(site: SourceKey, *, effect_is_alt: bool) -> str:
+    """A lifted site's `source_cpra`: its locus as its source spelt it, upper-cased, the
+    allele whose projection is REF first (spec §4.0)."""
+    chrom, pos, other, effect = site
+    ref, alt = (other, effect) if effect_is_alt else (effect, other)
+    return f"{chrom}:{pos}:{ref.upper()}:{alt.upper()}"
 
 
 def route_variants(
@@ -387,11 +472,18 @@ def _route_by_union(
     exist, and a site placed on none of them is off its axis, as an off-panel
     variant is to a two-pass build. A reference that names rsids names those
     variants, and the sources name the rest (issue #258)."""
+    ranks: dict[tuple[SourceKey, bool], int] = {}
     placed, rsid_by_site, supplied = _place_union_pass(
-        union_pass, authority, None if cpra is None else cpra.genome
+        union_pass, authority,
+        None if cpra is None else cpra.genome,
+        None if cpra is None else cpra.declarations,
+        ranks,
     )
+    verdicts, lift_ranks = None, None
     if cpra is not None:
         placed = _settled(placed, cpra)
+        verdicts = declaration_verdicts(cpra.declarations, placed.blocked)
+        lift_ranks = _admitted_ranks(placed.lifted, ranks, verdicts)
     reference = authority.reference if isinstance(authority, FromReference) else None
     names = union_names(
         rsid_by_site.without(placed.dropped, collided_sites(placed.collisions)),
@@ -409,6 +501,10 @@ def _route_by_union(
         placed_every_site=True,
         effect_is_alt=placed.effect_is_alt,
         drops_by_declaration=placed.drops_by_declaration,
+        lifted=placed.lifted,
+        unformed=placed.unformed,
+        verdicts=verdicts,
+        lift_ranks=lift_ranks,
     )
 
 
@@ -416,10 +512,20 @@ def _place_union_pass(
     union_pass: _UnionPass,
     authority: LiftedUnion | FromReference,
     sequence: ReferenceSequence | None = None,
+    declarations: object = None,
+    ranks: dict[tuple[SourceKey, bool], int] | None = None,
 ) -> tuple[UnionPlacement, SiteNames, SuppliedCoordinates]:
     """Pass 1's union placed on GRCh38: the placement, each site's first-named rsid, and
-    the coordinates the union read, recorded before anything is placed (#261)."""
-    tuples_by_assembly, rsid_by_site = union_pass.sites()
+    the coordinates the union read, recorded before anything is placed (#261). On a CPRA
+    routing, ``declarations`` that are a `SiteDeclarations` are noted from Pass 1's reads
+    (each source's own declaration of each site, spec §4.0), every sighting must say its
+    own, and ``ranks`` is given each lifted site's rank by declaration (`_UnionPass.sites`)."""
+    notes = None
+    if sequence is not None and isinstance(declarations, SiteDeclarations):
+        notes = declarations
+    tuples_by_assembly, rsid_by_site = union_pass.sites(
+        notes, ranks if sequence is not None else None
+    )
     supplied = SuppliedCoordinates.of_sites(
         site for sites in tuples_by_assembly.values() for site in sites
     )
@@ -450,7 +556,44 @@ def _settled(placed: UnionPlacement, cpra: CpraSettlement) -> UnionPlacement:
         lifted=placed.lifted & settled.lookup.keys(),
         effect_is_alt=settled.effect_is_alt,
         drops_by_declaration=settled.drops_by_declaration,
+        unformed=settled.unformed,
+        blocked=settled.blocked,
+        collisions=_collision_targets(placed, cpra),
     )
+
+
+#: A lift collision's `target_cpra` where its one placement forms no CPRA (spec §21.5).
+NO_TARGET_CPRA = "."
+
+
+def _collision_targets(placed: UnionPlacement, cpra: CpraSettlement) -> LiftCollisions:
+    """``placed``'s lift collisions keyed by the CPRA their one placement forms, the
+    `target_cpra` a 0.4.0 `lift_collisions.tsv` names (spec §21.5), or `NO_TARGET_CPRA`
+    where it forms none. The collided sites are settled as every placed site is
+    (`settle_placement`), by their own declarations and the lift's swap of each."""
+    if not placed.collisions:
+        return {}
+    sites = {site: alid for alid, group in placed.collisions.items() for site in group}
+    settled = settle_placement(
+        sites, placed.collided_reoriented, lifted=frozenset(sites), settlement=cpra
+    )
+    out: dict[str, tuple[SourceKey, ...]] = {}
+    for alid, group in placed.collisions.items():
+        target = _target_cpra(alid, group, settled.lookup)
+        out[target] = (*out.get(target, ()), *group)
+    return out
+
+
+def _target_cpra(alid: str, group: Sequence[SourceKey], formed: Mapping[SourceKey, str]) -> str:
+    """The one CPRA a collision's sites form at its placement ``alid``, or `NO_TARGET_CPRA`;
+    two would be one placement forming two, which is refused."""
+    cpras = {formed[site] for site in group if site in formed}
+    if len(cpras) > 1:
+        raise ValueError(
+            f"the lift collision at {alid} forms {len(cpras)} CPRAs "
+            f"({', '.join(sorted(cpras))}): one placement forms one (spec §4.0)"
+        )
+    return cpras.pop() if cpras else NO_TARGET_CPRA
 
 
 def _unrouted_collisions(
@@ -480,16 +623,35 @@ class _UnionPass:
     stats: Pass1Stats
     readers: ReaderFactory
 
-    def sites(self) -> tuple[dict[str, set[SourceKey]], SiteNames]:
+    def sites(
+        self,
+        declarations: SiteDeclarations | None = None,
+        ranks: dict[tuple[SourceKey, bool], int] | None = None,
+    ) -> tuple[dict[str, set[SourceKey]], SiteNames]:
         """The site union by assembly, and each site's first-named rsid in
-        ``(rank, site)`` order."""
+        ``(rank, site)`` order. ``declarations``, given, is noted with each site's, and
+        every sighting must say its own (#517); ``ranks``, given, is filled with each
+        site off GRCh38's rank under each declaration it was read under, the manifest
+        index of the first source that read it so."""
+
+        def noted(assembly: str, site: SourceKey, bits: int, by: tuple[int, int]) -> None:
+            if declarations is not None:
+                declarations.note_bits(site, bits)
+            if ranks is not None and assembly != "hg38":
+                for declared, rank in zip((True, False), by, strict=True):
+                    if rank >= 0:
+                        held = ranks.get((site, declared), rank)
+                        ranks[(site, declared)] = min(rank, held)
+
+        listen = declarations is not None or ranks is not None
         result: tuple[dict[str, set[SourceKey]], SiteNames] = consume_shards(
             self.sources,
-            materialize_site_union,
+            partial(materialize_site_union, declarations=noted if listen else None),
             n_workers=self.n_workers,
             options=self.options,
             stats=self.stats,
             readers=self.readers,
+            require_declarations=declarations is not None,
         )
         return result
 

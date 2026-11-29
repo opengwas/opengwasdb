@@ -15,18 +15,20 @@ distinct site, and composes the flip Pass 2 applies:
 
 **A site is its alleles and its declaration** (spec §4.0): which allele its source
 declares the reference, if any, is part of what is settled. A tuple some sources
-declare and others do not is settled once each way (`SiteDeclarations`). A Pass 2 row
-does not yet say which way its source declared (slice 6 adds it), so one routing entry
-serves every sighting of a tuple:
+declare and others do not is settled once each way (`SiteDeclarations`), and routed per
+declaration (#517's ruling, `517-core-fix2`): each source's rows are admitted or dropped
+under their own sighting's verdict, which a Pass 2 row's declaration selects.
 
 - two verdicts that admit it to one CPRA, with one effect allele, are one entry;
-- two that both drop it are no disagreement: nothing is routed, and each sighting's
-  reason is kept by its declaration (``drops_by_declaration``) for slice 6 to count
-  each source's rows under its own. Until then Pass 2 counts the tuple's rows under
-  the declared sighting's reason, whichever source came first;
-- one that admits and one that drops, or two that admit differently, cannot share an
-  entry, and the tuple is refused (`DeclarationsDisagree`) rather than routed by
-  whichever sighting came first.
+- one that admits and one that drops: the entry routes the admitting declaration's
+  rows, and the dropping declaration's rows are held off it (``blocked``) and counted
+  under their own reason (``drops_by_declaration``);
+- two that both drop: nothing is routed, and each declaration's rows are counted under
+  their own reason (``drops_by_declaration``; ``unformed`` holds the declared sighting's,
+  for a row whose declaration is the key's only one);
+- two that admit differently cannot happen (an SNV whose declared REF is GRCh38's
+  settles as an undeclared one does, and an undeclared indel forms nothing), and are
+  refused (`AdmittedTwoWays`) rather than routed by either.
 
 A site that forms no CPRA leaves the routing, its routing key carrying the Admission
 reason Pass 2 counts its rows under, as a lift's drops do (`LiftedAway`).
@@ -56,6 +58,10 @@ from opengwasdb.variants.routing.keys import SourceKey, raw_site_key, routing_ke
 #: Bits of `SiteDeclarations`: a sighting whose source declares its `ref` the
 #: reference, and one whose source declares neither allele.
 _DECLARED, _UNDECLARED = 1, 2
+#: Bits of a routed site's verdicts (`declaration_verdicts`): the declarations that admit
+#: it, as `SiteDeclarations` spells them, and those that drop it, two places up.
+ADMITS: dict[bool, int] = {True: _DECLARED, False: _UNDECLARED}
+DROPS: dict[bool, int] = {True: _DECLARED << 2, False: _UNDECLARED << 2}
 
 
 class UndeclaredSighting(ValueError):
@@ -63,10 +69,9 @@ class UndeclaredSighting(ValueError):
     default (round 2's ruling: a source that cannot say is undeclared, and says so)."""
 
 
-class DeclarationsDisagree(ValueError):
-    """A tuple some sources declare and others do not is admitted under one declaration
-    and dropped under the other, or admitted two ways: one routing entry cannot carry
-    both (two drops can, and are no disagreement)."""
+class AdmittedTwoWays(ValueError):
+    """A tuple some sources declare and others do not is admitted two ways, to two CPRAs or
+    with two effect alleles: no entry can serve both, and no rule says which is right."""
 
 
 class SiteDeclarations:
@@ -84,6 +89,15 @@ class SiteDeclarations:
     def note(self, site: SourceKey, *, declared: bool) -> None:
         self._seen[site] = self._seen.get(site, 0) | (_DECLARED if declared else _UNDECLARED)
 
+    def note_bits(self, site: SourceKey, bits: int) -> None:
+        """Note ``site``'s sightings as Pass 1's shards carry them
+        (`union.declaration_bits`: 1 declared, 2 undeclared, 0 a reader that did not
+        say, which notes nothing, so the site is refused when it is settled)."""
+        if bits & ~(_DECLARED | _UNDECLARED):
+            raise ValueError(f"{raw_site_key(site)}: declaration bits {bits} name no sighting")
+        if bits:
+            self._seen[site] = self._seen.get(site, 0) | bits
+
     def __call__(self, site: SourceKey) -> tuple[bool, ...]:
         """The declarations ``site`` was sighted under: ``(True,)``, ``(False,)`` or
         ``(True, False)``. A site never noted is refused (`UndeclaredSighting`)."""
@@ -97,6 +111,25 @@ class SiteDeclarations:
         return tuple(d for d, bit in ((True, _DECLARED), (False, _UNDECLARED)) if seen & bit)
 
 
+def declaration_verdicts(
+    declarations: Callable[[SourceKey], tuple[bool, ...]],
+    blocked: Collection[tuple[SourceKey, bool]],
+) -> Callable[[SourceKey], int]:
+    """Each routed site's verdict under each declaration it was sighted under, as bits: the
+    declarations that admit it (`ADMITS`) and those that drop it (`DROPS`: ``blocked``,
+    held off the entry another declaration admits). Pass 2 stores a row only where its
+    own declaration admits its site (#517)."""
+    held = set(blocked)
+
+    def verdict(site: SourceKey) -> int:
+        bits = 0
+        for declared in declarations(site):
+            bits |= DROPS[declared] if (site, declared) in held else ADMITS[declared]
+        return bits
+
+    return verdict
+
+
 @dataclass(frozen=True)
 class CpraSettlement:
     """What a 0.4.0 routing settles its sites against: the genome, and how each site was
@@ -104,6 +137,12 @@ class CpraSettlement:
 
     genome: CpraGenome
     declarations: Callable[[SourceKey], tuple[bool, ...]]
+
+    @classmethod
+    def noted(cls, genome: CpraGenome) -> CpraSettlement:
+        """A build's settlement: ``genome``, and each site's declarations as the build's
+        readers note them in Pass 1 (`SiteDeclarations`, filled by `route_variants`)."""
+        return cls(genome, SiteDeclarations())
 
 
 @dataclass(frozen=True)
@@ -121,6 +160,9 @@ class SettledSites:
     effect_is_alt: dict[SourceKey, bool]
     unformed: dict[str, CpraDrop]
     drops_by_declaration: dict[tuple[str, bool], CpraDrop]
+    #: The sightings whose declaration drops a tuple another declaration admits: their
+    #: rows are held off its routing entry, each counted under its own reason (#517).
+    blocked: frozenset[tuple[SourceKey, bool]] = frozenset()
 
 
 def settle_placement(
@@ -191,52 +233,50 @@ class _Verdicts:
 
     def settled(self) -> SettledSites:
         out = SettledSites({}, frozenset(), {}, {}, {})
+        blocked: set[tuple[SourceKey, bool]] = set()
         for key, verdicts in self.by_site.items():
-            formed = _one_entry(key, verdicts)
-            if formed is None:
-                _record_drops(out, routing_key(key), verdicts)
-            else:
+            formed = _admitted(key, verdicts)
+            _record_drops(out, routing_key(key), verdicts, routed=formed is not None)
+            if formed is not None:
                 out.lookup[key], out.effect_is_alt[key] = formed
+                blocked |= {(key, d) for d, v in verdicts.items() if isinstance(v, CpraDrop)}
         flips = frozenset(
             key for key, is_alt in out.effect_is_alt.items()
             if routed_swap(self.reader_flipped[key], is_alt)
         )
-        return replace(out, reoriented=flips)
+        return replace(out, reoriented=flips, blocked=frozenset(blocked))
 
 
-def _record_drops(out: SettledSites, at: str, verdicts: Mapping[bool, _Verdict]) -> None:
-    """A site every sighting drops: each sighting's reason by declaration, and the one
-    Pass 2 counts the key's rows under, the declared sighting's where there is one."""
+def _record_drops(
+    out: SettledSites, at: str, verdicts: Mapping[bool, _Verdict], *, routed: bool
+) -> None:
+    """Each dropping sighting's reason by declaration; and, for a site no sighting admits
+    (not ``routed``), the reason Pass 2 counts a row of its key under when the key has
+    one declaration only: the declared sighting's where there is one."""
     drops = {d: reason for d, reason in verdicts.items() if isinstance(reason, CpraDrop)}
     for declared, reason in drops.items():
         out.drops_by_declaration[(at, declared)] = reason
-    out.unformed[at] = drops[True] if True in drops else drops[False]
+    if drops and not routed:
+        out.unformed[at] = drops[True] if True in drops else drops[False]
 
 
-def _one_entry(key: SourceKey, verdicts: Mapping[bool, _Verdict]) -> tuple[str, bool] | None:
-    """The one routing entry ``key``'s sightings agree on, or None where every sighting
-    drops it; `DeclarationsDisagree` where one admits and another drops, or two admit
-    differently."""
+def _admitted(key: SourceKey, verdicts: Mapping[bool, _Verdict]) -> tuple[str, bool] | None:
+    """The routing entry ``key``'s admitting sightings agree on, or None where every
+    sighting drops it; `AdmittedTwoWays` where two admit differently."""
     admitted = {verdict for verdict in verdicts.values() if not isinstance(verdict, CpraDrop)}
     if not admitted:
         return None
-    if len(admitted) > 1 or len(admitted) < len(set(verdicts.values())):
-        raise _disagreement(key, verdicts)
+    if len(admitted) > 1:
+        shown = "; ".join(
+            f"{'declared' if declared else 'undeclared'}: {_shown(verdict)}"
+            for declared, verdict in sorted(verdicts.items(), reverse=True)
+        )
+        raise AdmittedTwoWays(
+            f"{raw_site_key(key)} is admitted two ways by the sources that declare it and "
+            f"those that do not ({shown}); no routing entry can carry both (spec §4.0)"
+        )
     (entry,) = admitted
     return entry
-
-
-def _disagreement(key: SourceKey, verdicts: Mapping[bool, _Verdict]) -> DeclarationsDisagree:
-    shown = "; ".join(
-        f"{'declared' if declared else 'undeclared'}: {_shown(verdict)}"
-        for declared, verdict in sorted(verdicts.items(), reverse=True)
-    )
-    return DeclarationsDisagree(
-        f"{raw_site_key(key)} is declared by some sources and not by others, and is "
-        f"admitted under one but not the other, or admitted two ways ({shown}); a Pass 2 "
-        "row does not say which way its source declared, so one routing entry cannot "
-        "carry both (spec §4.0: the declaration is part of a site)"
-    )
 
 
 def _shown(verdict: _Verdict) -> str:

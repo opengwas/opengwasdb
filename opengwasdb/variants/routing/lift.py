@@ -189,6 +189,15 @@ class UnionPlacement(NamedTuple):
     #: On a CPRA routing, each site that forms no CPRA, by routing key and whether the
     #: sighting declared its `ref` the reference, with that sighting's reason (#517).
     drops_by_declaration: Mapping[tuple[str, bool], str] = MappingProxyType({})
+    #: On a CPRA routing, the routing key of each site that forms no CPRA, with the reason
+    #: its rows are counted under, in every Analysis, lifted or not (#517). Also in ``away``.
+    unformed: Mapping[str, str] = MappingProxyType({})
+    #: On a CPRA routing, the sightings whose declaration drops a site another admits
+    #: (#517): their rows are held off its entry and counted under their own reason.
+    blocked: frozenset[tuple[SourceKey, bool]] = frozenset()
+    #: The collided sites (``collisions``) a reverse-strand lift re-oriented, which a CPRA
+    #: routing settles to name each collision's target CPRA (#517, spec §21.5).
+    collided_reoriented: frozenset[SourceKey] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -212,6 +221,8 @@ class SitePlacement:
     reoriented: ReorientedKeys
     away: dict[SourceKey, str] = field(default_factory=dict)
     collisions: LiftCollisions = field(default_factory=dict)
+    #: The ``collisions`` sites the lift re-oriented, kept to settle their target (#517).
+    collided_reoriented: set[SourceKey] = field(default_factory=set)
 
     def drops(self, rsid_of: Callable[[SourceKey], str] = lambda site: "") -> LiftDrops:
         """The sites a lift collision dropped, as `LiftDrops` (#325)."""
@@ -292,7 +303,10 @@ def _lift_hg19(
     reoriented = {key for key, row in split.primary.items() if statistics_swap(key, row)}
     # The collision rule holds the lifted group to itself: a GRCh38 source's variant
     # is no lifted locus, and a lifted site onto it is one variant seen from two builds.
-    placement.collisions.update(drop_lift_collisions(alid, reoriented))
+    swapped = set(reoriented)
+    collisions = drop_lift_collisions(alid, reoriented)
+    placement.collisions.update(collisions)
+    placement.collided_reoriented.update(swapped & collided_sites(collisions))
     require_one_locus_per_alid(alid, where="place_sites")
     placement.alid.update(alid)
     placement.reoriented.update(reoriented)
@@ -648,4 +662,5 @@ def place_union(
         source_lookup, swapped, dropped_keys,
         {routing_key(site): reason for site, reason in away.items()}, lifted.collisions,
         frozenset(site for site in lifted_lookup if site in source_lookup),
+        collided_reoriented=frozenset(lifted.collided_reoriented),
     )

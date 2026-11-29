@@ -142,10 +142,15 @@ class AdmissionRecord:
         self._write_part(index, gate.counts, name)
 
     def write_lift_collisions(
-        self, dropped: Iterable[tuple[str, str, str]], *, keep_existing: bool = False
+        self,
+        dropped: Iterable[tuple[str, str, str]],
+        *,
+        keep_existing: bool = False,
+        cpra_keys: bool = False,
     ) -> None:
         """Name every source site a lift collision dropped, as ``(target ALID,
-        source key, rsid)`` rows (#325), or write nothing when there are none.
+        source key, rsid)`` rows (#325), or write nothing when there are none. A 0.4.0
+        build's targets are CPRAs (``cpra_keys``), under `target_cpra` (spec §21.5).
 
         The sources are named once for the build, not once per Analysis: an
         Analysis's own log says which of its rows were dropped, and this file
@@ -154,17 +159,15 @@ class AdmissionRecord:
         With none, a fresh write leaves no file, removing one an earlier build left,
         as `write_unassociated_variants` does; one that ``keep_existing`` keeps what
         the record already names."""
-        rows = list(dropped)
         path = self.directory / LIFT_COLLISIONS
-        if keep_existing and rows and path.exists():
-            held = path.read_text(encoding="utf-8").splitlines()[1:]
-            rows = sorted({*rows, *(_row_of(line) for line in held)})
+        rows = _with_held(list(dropped), path) if keep_existing else list(dropped)
         if not rows:
             if not keep_existing:
                 path.unlink(missing_ok=True)
             return
         self.directory.mkdir(parents=True, exist_ok=True)
-        text = "target_alid\tsource_key\trsid\n" + "".join(
+        target = "target_cpra" if cpra_keys else "target_alid"
+        text = f"{target}\tsource_key\trsid\n" + "".join(
             "\t".join(row) + "\n" for row in rows
         )
         _write_bytes(path, text.encode("utf-8"))
@@ -264,6 +267,15 @@ class AdmissionRecord:
                 f"{self.analyses[index]!r}: the record was written for another manifest"
             )
         return AdmissionCounts.from_dict(data)
+
+
+def _with_held(rows: list[tuple[str, str, str]], path: Path) -> list[tuple[str, str, str]]:
+    """``rows`` with those `LIFT_COLLISIONS` at ``path`` already names, where it exists and
+    there are rows to add; else ``rows``."""
+    if not rows or not path.exists():
+        return rows
+    held = path.read_text(encoding="utf-8").splitlines()[1:]
+    return sorted({*rows, *(_row_of(line) for line in held)})
 
 
 def _row_of(line: str) -> tuple[str, str, str]:
