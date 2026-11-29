@@ -401,7 +401,8 @@ def route_variants(
     once against its genome (`settle_placement`), each routed key carries the flip
     that signs its rows for ALT, and a site that forms no CPRA is dropped and counted
     under its reason, as a lift's drops are. It routes by the sources' own union only:
-    a Variant Reference of version 2 is not read yet, so `FromReference` refuses it.
+    routing by a version-2 Variant Reference is not built yet, so `FromReference` is
+    refused under it.
 
     Raises `LiftoverFailureError` when more of the hg19 group fails the lift
     than the threshold allows, and ``ValueError`` when one routing key spells
@@ -426,12 +427,15 @@ def route_variants(
 def _refuse_reference_under_cpra(
     authority: LiftedUnion | FromReference, cpra: CpraSettlement | None
 ) -> None:
-    """A CPRA routing is the sources' own union: a Variant Reference's keys are 0.3 ALIDs,
-    and a version-2 reference (spec §4.0) is not read yet (#517)."""
+    """A CPRA routing is the sources' own union: a version-1 Variant Reference's keys are
+    0.3 ALIDs, which a 0.4.0 build refuses when it reads one
+    (`reference.require_reference_version`), and routing by a version-2 one's CPRAs
+    (spec §4.0) is not built yet (#517)."""
     if cpra is not None and isinstance(authority, FromReference):
         raise ValueError(
-            "a CPRA build routes by its sources' own union: a Variant Reference's keys are "
-            "0.3 ALIDs, and a version-2 reference is not read yet (#517)"
+            "a CPRA build routes by its sources' own union: routing by a version-2 Variant "
+            "Reference (spec §4.0) is not built yet, and an earlier one's keys are 0.3 "
+            "ALIDs (#517)"
         )
 
 

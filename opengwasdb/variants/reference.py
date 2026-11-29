@@ -36,6 +36,17 @@ An input containing indels must declare reference-first semantics with
 issue #381). Unmarked SNV/substitution inputs remain usable; detached Store
 tables have no format-version exemption. Parsing and refusal live here so
 streaming consumers cannot mistake historical sorted deletions for insertions.
+
+**Version 2** (spec §4.0, #517) is a 0.4.0 build's: declared by `CPRA_MARKER`, every key
+in it is a CPRA, normal by shape (`ogquery.cpra_query.parse_cpra`), or the input is
+refused naming its row. An artifact's columns are version 1's with ``alid`` as
+``cpra`` and ``a1``, ``a2`` as ``ref``, ``alt``, and no ``rsid`` column; a plain list
+holds one CPRA a line. Its ``reoriented_keys`` lists the routed source keys whose
+statistics, as their source signs them, are for the CPRA's REF. Each reader takes
+``cpras``: a 0.4.0 build's (True) refuses version 1 and an undeclared input, a 0.3
+build's (False) refuses version 2 (`UnsupportedReferenceVersion`). A
+`VariantReference` read from version 2 holds its CPRAs in ``alids`` and says so by
+``version``.
 """
 
 from __future__ import annotations
@@ -49,6 +60,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, TypeVar
 
+from ogquery.cpra_query import parse_cpra
+from ogquery.identity import VariantNormalisationError
+
 from opengwasdb.store_reader.alid import parse_canonical_alid
 from opengwasdb.store_reader.variant_axis import variant_table_path
 from opengwasdb.variants.axis import alid_sort_key
@@ -59,7 +73,9 @@ from opengwasdb.variants.windows import DEFAULT_WINDOW_SIZE_MB, window_key, wind
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "CPRA_MARKER",
     "REFERENCE_FIRST_MARKER",
+    "UnsupportedReferenceVersion",
     "UnmarkedArtifactError",
     "VariantReference",
     "expected_rsids_by_routed_key",
@@ -67,6 +83,7 @@ __all__ = [
     "iter_reference_alids",
     "read_variant_reference",
     "refuse_unmarked_artifact",
+    "require_reference_version",
     "require_rsids_match_expected",
     "require_written_rsids_match",
     "write_variant_reference",
@@ -87,7 +104,14 @@ _UNMARKED_ROUTING_COLUMN = "source_keys"
 #: Version 1 declares reference-first indels. A tab makes an older full reader
 #: refuse this as an unknown header instead of losing an artifact's routing.
 REFERENCE_FIRST_MARKER = "#opengwasdb-variant-reference\t1\n"
+#: Version 2 (spec §4.0, #517): every key is a CPRA, a 0.4.0 build's.
+CPRA_MARKER = "#opengwasdb-variant-reference\t2\n"
 _MARKER_NAME = "#opengwasdb-variant-reference"
+#: Each marker's version; an input with none is version 0, undeclared.
+_VERSIONS = {REFERENCE_FIRST_MARKER.rstrip("\n"): 1, CPRA_MARKER.rstrip("\n"): 2}
+#: A version-2 artifact's columns, by version 1's name for each: ``alid`` is ``cpra``,
+#: ``a1`` and ``a2`` are ``ref`` and ``alt`` (spec §4.0). It has no ``rsid`` column.
+_CPRA_COLUMNS = {"cpra": "alid", "ref": "a1", "alt": "a2"}
 
 #: The artifact's preamble. The streaming extraction writes it as the first
 #: gzip member (issue #196). ``routed_source_keys`` and ``reoriented_keys`` mark
@@ -96,6 +120,11 @@ ARTIFACT_HEADER = (
     REFERENCE_FIRST_MARKER
     + "#alid\tchromosome\tposition\ta1\ta2\trsid\trouted_source_keys\treoriented_keys\n"
 )
+
+
+class UnsupportedReferenceVersion(ValueError):
+    """A Variant Reference of a version this build does not read: a 0.4.0 build reads
+    version 2 alone, and a 0.3 build versions 1 and 0 (spec §4.0)."""
 
 
 class UnmarkedArtifactError(ValueError):
@@ -152,9 +181,12 @@ class VariantReference:
     rsid_by_alid: dict[str, str]
     explicit_source_keys: bool
     reoriented: frozenset[SourceKey]
+    #: The format's version: 2 where every key in ``alids`` is a CPRA and ``reoriented``
+    #: the keys whose statistics are for its REF (spec §4.0), else 1, or 0 undeclared.
+    version: int = 1
 
 
-def read_variant_reference(path: str | Path) -> VariantReference:
+def read_variant_reference(path: str | Path, *, cpras: bool = False) -> VariantReference:
     """Read a variant reference, failing loudly on anything unreadable.
 
     A header selects the artifact or Store Variant Table reader by its columns,
@@ -162,34 +194,37 @@ def read_variant_reference(path: str | Path) -> VariantReference:
     list. Identity headers accept the resolver's historical case-insensitive
     ``alid``, ``variant_id`` and ``id``, separated by tabs or whitespace. An
     unmarked input containing an indel fails before returning any routing.
+    ``cpras`` is a 0.4.0 build's: it reads version 2 alone, and a 0.3 build refuses it
+    (`UnsupportedReferenceVersion`, spec §4.0).
     """
     reference_path = Path(path)
     if not reference_path.is_file():
         raise ValueError(f"variant reference {reference_path} does not exist")
-    header, lines = _read_header_and_lines(reference_path)
+    version, header, lines = _read_header_and_lines(reference_path, cpras=cpras)
     if header is None:
-        return _reference_from_alid_lines(reference_path, lines)
+        return _reference_from_alid_lines(reference_path, lines, version)
     refuse_unmarked_artifact(header, reference_path)
     if _artifact_header(header):
-        return _reference_from_artifact(reference_path, header, lines)
+        return _reference_from_artifact(reference_path, header, lines, version)
     if "alid" in header:
-        return _reference_from_store_table(reference_path, header, lines)
+        return _reference_from_store_table(reference_path, header, lines, version)
     raise ValueError(
         f"variant reference {reference_path} has neither an 'alid' nor a "
         "'routed_source_keys' column"
     )
 
 
-def iter_reference_alids(path: str | Path) -> Iterator[str]:
+def iter_reference_alids(path: str | Path, *, cpras: bool = False) -> Iterator[str]:
     """Stream declared Variant Reference identities without retaining routing.
 
     Plain lists and tables share the full reader's semantics marker and refusal
     policy. Consumers must exhaust the iterator before using its result: an
     unmarked indel anywhere refuses the input, not only at requested positions.
-    Memory is bounded by one row, including gzip inputs (issue #381).
+    Memory is bounded by one row, including gzip inputs (issue #381). ``cpras`` reads a
+    version-2 reference's CPRAs, as `read_variant_reference` does.
     """
     reference_path = Path(path)
-    with _reference_input(reference_path) as (header, lines):
+    with _reference_input(reference_path, cpras=cpras) as (version, header, lines):
         if header is not None and "alid" not in header:
             raise ValueError(
                 f"reference {reference_path} is tab-separated but has no 'alid' column"
@@ -198,7 +233,7 @@ def iter_reference_alids(path: str | Path) -> Iterator[str]:
         for line in lines:
             token = _reference_token(line, column, reference_path)
             if token is not None:
-                yield _canonical_alid(token, reference_path)
+                yield _key(token, reference_path, version)
 
 
 #: A candidate or routing key: the raw source tuple, or the string form a
@@ -486,35 +521,74 @@ def _open_text(path: Path) -> IO[str]:
     return open(path, encoding="utf-8")
 
 
-def _read_header_and_lines(path: Path) -> tuple[list[str] | None, list[str]]:
-    """The normalized table header, when present, and every data line."""
-    with _reference_input(path) as (header, lines):
-        return header, list(lines)
+def _read_header_and_lines(
+    path: Path, *, cpras: bool = False
+) -> tuple[int, list[str] | None, list[str]]:
+    """The input's version, its normalized table header, when present, and every data
+    line."""
+    with _reference_input(path, cpras=cpras) as (version, header, lines):
+        return version, header, list(lines)
 
 
 @contextmanager
-def _reference_input(path: Path) -> Iterator[tuple[list[str] | None, Iterator[str]]]:
-    """One streaming interpretation of the declaration, header and every ALID.
+def _reference_input(
+    path: Path, *, cpras: bool = False
+) -> Iterator[tuple[int, list[str] | None, Iterator[str]]]:
+    """One streaming interpretation of the declaration, header and every key.
 
     No consumer may skip unrequested rows: an indel anywhere makes an unmarked
     reference unsafe, even when a lift asks about no positions (issue #381).
     """
     with _open_text(path) as handle:
         first = handle.readline()
-        reference_first = first.startswith(_MARKER_NAME)
-        if reference_first:
-            if first.rstrip("\r\n") != REFERENCE_FIRST_MARKER.rstrip("\n"):
-                raise ValueError(f"variant reference {path} has an unsupported semantics marker")
+        version = _version(first, path, cpras=cpras)
+        if version:
             first = handle.readline()
         if not first.strip():
             raise ValueError(f"variant reference {path} is empty")
-        header = _reference_header(first, path)
+        header = _cpra_header(first, path) if version == 2 else _reference_header(first, path)
         lines = (
             _tabular_reference_lines(handle, _artifact_header(header))
             if header is not None else itertools.chain([first], handle)
         )
-        start = 1 + int(reference_first) + int(header is not None)
-        yield header, _validated_reference_lines(path, header, lines, reference_first, start)
+        start = 1 + int(version > 0) + int(header is not None)
+        yield version, header, _validated_reference_lines(path, header, lines, version, start)
+
+
+def require_reference_version(path: str | Path, *, cpras: bool) -> int:
+    """The version ``path`` declares, from its first line alone, refused where the build
+    does not read it (`UnsupportedReferenceVersion`): what a build checks before it reads
+    a source, without reading the whole reference."""
+    reference_path = Path(path)
+    if not reference_path.is_file():
+        raise ValueError(f"variant reference {reference_path} does not exist")
+    with _open_text(reference_path) as handle:
+        return _version(handle.readline(), reference_path, cpras=cpras)
+
+
+def _version(first: str, path: Path, *, cpras: bool) -> int:
+    """The version ``first``, an input's first line, declares (0 where it declares none),
+    refused where the build does not read it (spec §4.0)."""
+    version = 0
+    if first.startswith(_MARKER_NAME):
+        version = _VERSIONS.get(first.rstrip("\r\n"), -1)
+        if version < 0:
+            raise ValueError(f"variant reference {path} has an unsupported semantics marker")
+    if cpras and version != 2:
+        said = f"is version {version}" if version else "declares no version"
+        raise UnsupportedReferenceVersion(
+            f"variant reference {path} {said}: a 0.4.0 build reads a version-2 Variant "
+            f"Reference alone ({CPRA_MARKER.strip()!r} first), whose keys are CPRAs; an "
+            "earlier one's SNV keys are sorted, not REF:ALT, Store Variant Tables and "
+            "SNV-only lists of earlier releases included (spec §4.0)"
+        )
+    if not cpras and version == 2:
+        raise UnsupportedReferenceVersion(
+            f"variant reference {path} has an unsupported semantics marker for a 0.3 build: "
+            "it is version 2, whose keys are CPRAs, and a 0.3 build reads version 1 (spec "
+            "§4.0); build with --byte-genome to read it"
+        )
+    return version
 
 
 def _reference_header(first: str, path: Path) -> list[str] | None:
@@ -532,6 +606,23 @@ def _reference_header(first: str, path: Path) -> list[str] | None:
     return None
 
 
+def _cpra_header(first: str, path: Path) -> list[str] | None:
+    """A version-2 input's header, its names read as version 1's (`_CPRA_COLUMNS`; its keys
+    stay CPRAs), or None for a plain list.
+    Its keys are under ``cpra``, and it has no ``rsid`` column: a 0.4.0 build names its
+    variants from dbSNP (spec §4.0)."""
+    if parse_canonical_alid(first.split()[0]) is not None and "\t" not in first.strip():
+        return None
+    columns = [field.lstrip("#").strip().lower() for field in first.rstrip("\r\n").split("\t")]
+    if "cpra" not in columns or {"alid", "a1", "a2", "rsid"} & set(columns):
+        raise ValueError(
+            f"variant reference {path}: a version-2 header names its keys 'cpra' and its "
+            "alleles 'ref' and 'alt', with no 'alid', 'a1', 'a2' or 'rsid' column (spec "
+            f"§4.0); it names {columns}"
+        )
+    return [_CPRA_COLUMNS.get(name, name) for name in columns]
+
+
 def _artifact_header(columns: Sequence[str]) -> bool:
     return "routed_source_keys" in columns or ("a1" in columns and "a2" in columns)
 
@@ -543,8 +634,7 @@ def _tabular_reference_lines(lines: Iterator[str], artifact: bool) -> Iterator[s
 
 
 def _validated_reference_lines(
-    path: Path, header: list[str] | None, lines: Iterator[str],
-    reference_first: bool, start: int,
+    path: Path, header: list[str] | None, lines: Iterator[str], version: int, start: int,
 ) -> Iterator[str]:
     alid_column = None
     if header is not None:
@@ -557,9 +647,9 @@ def _validated_reference_lines(
             raise ValueError(f"variant reference {path}:{number}: misplaced semantics marker")
         token = _reference_token(line, alid_column, path)
         if token is not None:
-            alid = _canonical_alid(token, path)
+            alid = _key(token, path, version, number)
             _chrom, _pos, a1, a2 = alid.split(":")
-            if not reference_first and len(a1) != len(a2):
+            if not version and len(a1) != len(a2):
                 raise ValueError(
                     f"variant reference {path}:{number}: indel {token!r} has no declared "
                     "orientation; the reference must be regenerated with reference-first "
@@ -574,6 +664,25 @@ def _reference_token(line: str, column: int | None, path: Path) -> str | None:
     if column is None:
         return line.split()[0]
     return _field(line.rstrip("\n").split("\t"), column, path).strip()
+
+
+def _key(token: str, path: Path, version: int, number: int | None = None) -> str:
+    """A row's key: on version 2 a CPRA, normal by shape (`_normal_cpra`); else a canonical
+    ALID (`_canonical_alid`)."""
+    return _normal_cpra(token, path, number) if version == 2 else _canonical_alid(token, path)
+
+
+def _normal_cpra(token: str, path: Path, number: int | None = None) -> str:
+    """``token``, a version-2 key, as the CPRA it is: well-formed and normal by shape
+    (`ogquery.cpra_query.parse_cpra`), else refused, naming its row (spec §4.0)."""
+    where = path if number is None else f"{path}:{number}"
+    try:
+        return parse_cpra(token).cpra
+    except VariantNormalisationError as refused:
+        raise ValueError(
+            f"variant reference {where}: {token!r} is not a CPRA normal by shape, which every "
+            f"key of a version-2 reference is (spec §4.0): {refused}"
+        ) from refused
 
 
 def _canonical_alid(token: str, path: Path) -> str:
@@ -617,11 +726,13 @@ def _require_alids(alids: Sequence[str], path: Path) -> None:
         raise ValueError(f"variant reference {path} contained no ALIDs")
 
 
-def _reference_from_alid_lines(path: Path, lines: Sequence[str]) -> VariantReference:
+def _reference_from_alid_lines(
+    path: Path, lines: Sequence[str], version: int = 1
+) -> VariantReference:
     alids: list[str] = []
     seen: set[str] = set()
     for token in _alid_tokens(lines):
-        _append_alid(path, _canonical_alid(token, path), seen, alids)
+        _append_alid(path, _key(token, path, version), seen, alids)
     _require_alids(alids, path)
     return VariantReference(
         alids=alids,
@@ -629,6 +740,7 @@ def _reference_from_alid_lines(path: Path, lines: Sequence[str]) -> VariantRefer
         rsid_by_alid={},
         explicit_source_keys=False,
         reoriented=frozenset(),
+        version=version,
     )
 
 
@@ -675,7 +787,7 @@ def _record_rsid(
 
 
 def _reference_from_store_table(
-    path: Path, header: Sequence[str], lines: Sequence[str]
+    path: Path, header: Sequence[str], lines: Sequence[str], version: int = 1
 ) -> VariantReference:
     alid_col = header.index("alid")
     rsid_col = header.index("rsid") if "rsid" in header else None
@@ -683,7 +795,7 @@ def _reference_from_store_table(
     rsid_by_alid: dict[str, str] = {}
     seen: set[str] = set()
     for fields in _data_rows(lines):
-        alid = _canonical_alid(_field(fields, alid_col, path), path)
+        alid = _key(_field(fields, alid_col, path), path, version)
         _append_alid(path, alid, seen, alids)
         _record_rsid(path, fields, rsid_col, alid, rsid_by_alid)
     _require_alids(alids, path)
@@ -693,11 +805,12 @@ def _reference_from_store_table(
         rsid_by_alid=rsid_by_alid,
         explicit_source_keys=False,
         reoriented=frozenset(),
+        version=version,
     )
 
 
 def _reference_from_artifact(
-    path: Path, header: Sequence[str], lines: Sequence[str]
+    path: Path, header: Sequence[str], lines: Sequence[str], version: int = 1
 ) -> VariantReference:
     missing = [name for name in _ARTIFACT_COLUMNS if name not in header]
     if missing:
@@ -711,7 +824,7 @@ def _reference_from_artifact(
     seen: set[str] = set()
     rsid_col = header.index("rsid") if "rsid" in header else None
     for fields in _data_rows(lines):
-        alid = _artifact_alid(path, header, fields)
+        alid = _artifact_alid(path, header, fields, version)
         _append_alid(path, alid, seen, alids)
         source_keys = _field(fields, header.index("routed_source_keys"), path)
         keys = _add_source_keys(path, source_keys, alid, source_lookup)
@@ -725,17 +838,21 @@ def _reference_from_artifact(
         rsid_by_alid=rsid_by_alid,
         explicit_source_keys=True,
         reoriented=frozenset(reoriented),
+        version=version,
     )
 
 
-def _artifact_alid(path: Path, header: Sequence[str], fields: Sequence[str]) -> str:
-    """The row's ALID, cross-checked against its own coordinate columns."""
-    alid = _canonical_alid(_field(fields, header.index("alid"), path), path)
+def _artifact_alid(
+    path: Path, header: Sequence[str], fields: Sequence[str], version: int = 1
+) -> str:
+    """The row's key, cross-checked against its own coordinate columns (on version 2 its
+    CPRA, against ``chromosome``, ``position``, ``ref`` and ``alt``)."""
+    alid = _key(_field(fields, header.index("alid"), path), path, version)
     described = ":".join(
         _field(fields, header.index(name), path)
         for name in ("chromosome", "position", "a1", "a2")
     )
-    constructed = _canonical_alid(described, path)
+    constructed = _key(described, path, version)
     if constructed != alid:
         raise ValueError(
             f"variant reference {path}: row columns describe {constructed!r} but "

@@ -109,3 +109,15 @@
 - **`variants.axis.alid_record`** narrows ogquery's `VariantRecord | CpraVariantRecord`
   to the 0.3 series' record at each caller that reads an ALID, refusing a 0.4.0 record
   (`NotAnAlidRecord`) rather than reading a CPRA as one.
+- **Variant Reference version 2 is read (issue #517, spec §4.0).** An input whose first
+  line is `#opengwasdb-variant-reference	2` (`reference.CPRA_MARKER`) keys every row by a
+  CPRA: an artifact's columns are version 1's with `alid` as `cpra` and `a1`, `a2` as
+  `ref`, `alt`, and no `rsid`; a plain list holds one CPRA a line. Each key must be well
+  formed and normal by shape (`ogquery.cpra_query.parse_cpra`), or the input is refused
+  naming its row; an SNV keeps its REF:ALT order. `read_variant_reference`,
+  `iter_reference_alids` and `require_reference_version` take `cpras`: a 0.4.0 build
+  reads version 2 alone and refuses version 1 and an undeclared input (a plain list or
+  a Store Variant Table) as `UnsupportedReferenceVersion`; a 0.3 build refuses version
+  2. `build-dense-vcf --byte-genome` checks its `--variant-reference`'s version before
+  reading a source. Routing by a version-2 reference is not built yet: a 0.4.0 build
+  given one is refused by the routing (`FromReference` under a CPRA settlement).

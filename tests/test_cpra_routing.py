@@ -185,7 +185,7 @@ def test_a_cpra_routing_refuses_a_variant_reference(genome: ByteGenome) -> None:
         ["1:9:A:G"], {("1", 9, "A", "G"): "1:9:A:G"}, {}, explicit_source_keys=True,
         reoriented=frozenset(),
     )
-    with pytest.raises(ValueError, match="version-2 reference"):
+    with pytest.raises(ValueError, match="version-2 Variant Reference .* is not built yet"):
         route_variants(
             [], FromReference(reference),
             cpra=CpraSettlement(genome, SiteDeclarations()),
