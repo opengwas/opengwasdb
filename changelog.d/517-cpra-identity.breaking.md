@@ -45,10 +45,12 @@
   settled. A span the chain breaks is `lift_unmapped`, one on an alt contig
   `lift_off_primary`, a REF GRCh38 does not carry `lift_reference_mismatch`, a span
   with no base to re-anchor on `allele_not_reference` (`SpanDrop`), and the reason
-  reaches Admission. Without a byte genome (a 0.3 build) an hg19 indel still refuses
-  the lift.
-- **The union's SNVs are settled in bulk** (`variants.cpra_bulk.settle_snvs`):
-  `to_cpra`'s 160 SNV answers tabulated once and looked up with numpy.
+  reaches Admission. An SNV or substitution the chain places nowhere is
+  `lift_unmapped` too, not `off_axis` (spec §4.1). Without a byte genome (a 0.3 build)
+  an hg19 indel still refuses the lift.
+- **The union's SNVs are settled in bulk** (`variants.cpra.settle_snvs`): ogquery's
+  `to_cpra_snvs`, once per primary contig, reads each distinct position once and
+  answers as `to_cpra` does; every CPRA is spelt by ogquery (`format_cpra`).
 - **A file's SHA-256 has one owner, `opengwasdb.model.digests.compute_file_sha256`**
   (re-exported from `build.resolve_manifest`), which the byte genome's provenance calls.
 - **`variants.axis.alid_record`** narrows ogquery's `VariantRecord | CpraVariantRecord`

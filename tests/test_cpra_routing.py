@@ -16,6 +16,7 @@ import pytest
 from liftover_fixtures import write_two_strand_chain
 from ogquery.genome import ByteGenome, write_byte_genome
 
+from opengwasdb.build.liftover import LiftoverFailureError
 from opengwasdb.model.enums import StoredEffectScale
 from opengwasdb.readers.fake import FakeReader
 from opengwasdb.readers.interface import ReaderAssociation
@@ -378,6 +379,38 @@ def test_an_indel_the_chain_places_nowhere_keeps_lift_unmapped(
     )
     assert routing.lifted_away == {"3:5000:GG:G": "lift_unmapped"}
     assert routing.cpras == ["3:4000:G:A"]
+
+
+def test_an_snv_the_chain_places_nowhere_keeps_lift_unmapped(
+    genome: ByteGenome, tmp_path: Path
+) -> None:
+    """Spec §4.1, as the indel test above: an SNV in the chain's gap, and a two-base
+    substitution across its block boundary, are placed nowhere, and reach Admission as
+    `lift_unmapped`, not `off_axis`. Each still counts against the failure threshold."""
+    rows = [
+        _association("3", 5_005, "G", "A", 1.0, 0.5),
+        ReaderAssociation("3", 5_000, "GG", "AC", -1.0, 0.1, StoredEffectScale.SD),
+        _association("3", 4_000, "G", "A", 1.0, 0.5),
+    ]
+    union = LiftedUnion(
+        chain_file=_two_block_chain(tmp_path / "two-block.chain"), failure_threshold=0.9
+    )
+    routing = route_variants(
+        [_source("gap", "hg19", rows)], union,
+        readers=lambda spec: _SOURCES[spec.path],
+        cpra=CpraSettlement(genome, _declared(rows, declared=True)),
+    )
+    assert routing.lifted_away == {
+        "3:5005:G:A": "lift_unmapped", "3:5000:GG:AC": "lift_unmapped",
+    }
+    assert routing.cpras == ["3:4000:G:A"]
+    with pytest.raises(LiftoverFailureError, match=r"\(2/3\)"):
+        route_variants(
+            [_source("gap", "hg19", rows)],
+            LiftedUnion(chain_file=union.chain_file, failure_threshold=0.5),
+            readers=lambda spec: _SOURCES[spec.path],
+            cpra=CpraSettlement(genome, _declared(rows, declared=True)),
+        )
 
 
 def _declared_both_ways(order: str) -> tuple[list[SourceSpec], SiteDeclarations]:

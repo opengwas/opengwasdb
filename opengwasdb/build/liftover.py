@@ -267,9 +267,10 @@ def _liftover_engine(from_build: str, to_build: str, chain_file: str | Path | No
 
 class LiftBatch(NamedTuple):
     """`lift_batch`'s result: the rows it placed, how many sites it tried and how many
-    the chain placed nowhere (the failure rate's terms), and each indel its span
-    projection dropped, with the reason (`SpanDrop`): a CPRA build's, never empty
-    without a sequence."""
+    the chain placed nowhere (the failure rate's terms), and, on a CPRA build (given a
+    sequence), each site the lift dropped, with the reason (`SpanDrop`): an indel its span
+    projection dropped, and any other site the chain placed nowhere (`lift_unmapped`, spec
+    §4.1). Without a sequence it is always empty."""
 
     rows: dict[SourceVariantKey, LiftedRow]
     attempts: int
@@ -314,7 +315,9 @@ def lift_batch(
     re-anchors it on a reverse-strand block and neither checks nor normalises it: the
     CPRA owner does both when the site is settled, so a lift collision is judged on this
     placement (spec §4.0). An indel the projection drops is in ``dropped`` with its
-    reason, and counts as a failure when the chain places it nowhere (`lift_unmapped`).
+    reason, and counts as a failure when the chain places it nowhere (`lift_unmapped`);
+    so, given a sequence, is an SNV or substitution the chain places nowhere (spec §4.1),
+    which a build without one only counts.
     Without a sequence the batch is refused with `IndelLiftRefused`, naming how many
     indels it held (#479). A multi-base substitution is placed by its whole span, and
     reverse-complemented on a reverse-strand block (`_place_span`).
@@ -351,6 +354,8 @@ def lift_batch(
         placed = _place_span(engine, chrom, pos, len(ref))
         if placed is None:
             failures += 1
+            if blocks is not None:
+                dropped[(chrom, pos, ref, alt)] = SpanDrop.LIFT_UNMAPPED
             continue
         new_bare, new_pos, strand = placed
         effect, other = project_lifted_alleles(strand, ref, alt)

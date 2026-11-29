@@ -297,9 +297,9 @@ def _lift_hg19(
 
 
 def _span_drops(dropped: Mapping[SourceKey, SpanDrop]) -> dict[SourceKey, str]:
-    """Each indel the span projection dropped, with its reason (#517; spec §4.1: the chain
-    placing it nowhere is `lift_unmapped`), as a lifted-away site keeps its own; one on an
-    alt contig is the Lifted Away `lift_off_primary`."""
+    """Each site a CPRA build's lift dropped, with its reason (#517; spec §4.1: the chain
+    placing a site nowhere, SNV or indel, is `lift_unmapped`), as a lifted-away site keeps
+    its own; an indel on an alt contig is the Lifted Away `lift_off_primary`."""
     return {
         key: LiftedAwayReason.OFF_PRIMARY if reason is SpanDrop.LIFT_OFF_PRIMARY else reason
         for key, reason in dropped.items()
