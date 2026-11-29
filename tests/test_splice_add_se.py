@@ -501,10 +501,13 @@ def outlying(seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, 
     return {"increment": increment, "path": run.destination, "report": run.report}
 
 
-def _added_exceptions(spliced: Path, increment: Path) -> list[tuple[np.float32, np.float32]]:
-    """Every SE exception the splice stored for an added cell, beside the Increment's
-    exact SE there (`se_exact`): Dense by grid key, Overflow by ordinal."""
-    n_kept, out = len(KEPT), []
+def _added_exceptions(spliced: Path, increment: Path
+                      ) -> dict[str, list[tuple[np.float32, np.float32]]]:
+    """Per component, every SE exception the splice stored for an added cell, never a
+    kept one's, beside the Increment's exact SE there (`se_exact`): Dense by grid key,
+    Overflow by ordinal."""
+    n_kept: int = len(KEPT)
+    out: dict[str, list[tuple[np.float32, np.float32]]] = {"dense": [], "ragged": []}
     dense = release_arrays(spliced / "dense")
     n = int(dense["z"].shape[1])
     exact = np.asarray(release_arrays(increment / "dense")["se_exact"][:])
@@ -512,14 +515,14 @@ def _added_exceptions(spliced: Path, increment: Path) -> list[tuple[np.float32, 
                           np.asarray(dense["se_exception_value"][:]), strict=True):
         row, col = divmod(int(key), n)
         if col >= n_kept:
-            out.append((np.float32(value), np.float32(exact[row, col - n_kept])))
+            out["dense"].append((np.float32(value), np.float32(exact[row, col - n_kept])))
     ragged = release_arrays(spliced)["ragged"]
     first = int(np.asarray(ragged["offsets"][:])[n_kept])
     held = np.asarray(release_arrays(increment)["ragged"]["se_exact"][:])
     for key, value in zip(np.asarray(ragged["se_exception_index"][:]),
                           np.asarray(ragged["se_exception_value"][:]), strict=True):
         if int(key) >= first:
-            out.append((np.float32(value), np.float32(held[int(key) - first])))
+            out["ragged"].append((np.float32(value), np.float32(held[int(key) - first])))
     return out
 
 
@@ -527,12 +530,13 @@ def test_an_added_exception_is_the_increments_exact_se_bit_for_bit(
     outlying: dict[str, Path]
 ) -> None:
     """Every exception the splice stored for an added cell holds the Increment's exact SE,
-    bit for bit, never its `float16` rounding (#355); the fixture reaches enough of them
-    for the rule to judge, and none is `float16`-exact."""
-    pairs = _added_exceptions(outlying["path"], outlying["increment"])
-    assert len(pairs) >= 2 * JUDGED
-    assert all(stored.tobytes() == exact.tobytes() for stored, exact in pairs)
-    assert not any(np.float16(stored).astype(np.float32) == stored for stored, _ in pairs)
+    bit for bit, never its `float16` rounding (#355), in the Dense Component and in the
+    Overflow, each of which the fixture reaches with enough added exceptions alone for the
+    rule to judge; none is `float16`-exact."""
+    for component, pairs in _added_exceptions(outlying["path"], outlying["increment"]).items():
+        assert len(pairs) >= JUDGED, component
+        assert all(stored.tobytes() == exact.tobytes() for stored, exact in pairs), component
+        assert not any(np.float16(stored).astype(np.float32) == stored for stored, _ in pairs)
 
 
 def test_a_residual_splice_whose_added_exceptions_are_exact_validates(
@@ -545,24 +549,27 @@ def test_a_residual_splice_whose_added_exceptions_are_exact_validates(
 
     assert outlying["report"]["validate"]["ok"] is True
     encoding = open_store(outlying["path"]).manifest.encoding
-    for group in (release_arrays(outlying["path"] / "dense"),
-                  release_arrays(outlying["path"])["ragged"]):
+    added = _added_exceptions(outlying["path"], outlying["increment"])
+    for component, group in (("dense", release_arrays(outlying["path"] / "dense")),
+                             ("ragged", release_arrays(outlying["path"])["ragged"])):
         found = rounded_se_exceptions(group, encoding)
-        assert found is not None and found.n_total >= JUDGED and found.n_exact == 0
+        assert len(added[component]) >= JUDGED, component  # judged on added cells alone
+        assert found is not None and found.n_exact == 0, component
 
 
+@pytest.mark.parametrize("component", ["dense/data.zarr", "data.zarr/ragged"])
 def test_an_increment_without_exact_se_is_refused_for_a_residual_release(
-    seed: Path, increment: Path, tmp_path: Path
+    seed: Path, increment: Path, tmp_path: Path, component: str
 ) -> None:
-    """An Increment that carries only its `float16` plane, as one built before #355's fix
-    reached the add path, would store every added exception rounded: refused by name,
-    before anything is written."""
+    """An Increment missing `se_exact` in either component, as one built before #355's
+    fix reached the add path, would store that component's added exceptions rounded:
+    refused by name, before anything is written."""
     import shutil
 
     from opengwasdb.layouts.hybrid.splice import plan_splice
 
     copy = Path(shutil.copytree(increment, tmp_path / increment.name))
-    shutil.rmtree(copy / "data.zarr" / "ragged" / "se_exact")
+    shutil.rmtree(copy / component / "se_exact")
     with pytest.raises(SpliceError, match="se_exact: SOURCE's se is int8_residual"):
         plan_splice(seed, add=copy, drop=["a"])
 
