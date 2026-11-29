@@ -394,11 +394,12 @@ class IncrementTarget:
         return bool(self.encoding.se.is_residual)
 
     def encoding_for(self, has_eaf: bool) -> StoreEncoding:
-        """The Increment's plan: SOURCE's `z`, `se` exact (`float16`) and `eaf` exact
-        (`float32`), or `absent` where no added Analysis has one, so splice codes each new
-        cell once, under SOURCE's plan: an `int8_residual` SOURCE's `se` against the EAF
-        the spliced release stores, with each added Analysis's own fit (§3, §5, ruling
-        10)."""
+        """The Increment's plan: SOURCE's `z`, `se` `float16` and `eaf` exact (`float32`),
+        or `absent` where no added Analysis has one, so splice codes each new cell once,
+        under SOURCE's plan. A `float16` SOURCE stores the `se` plane as it is; for an
+        `int8_residual` one the Increment also carries its exact SEs (`se_exact`,
+        `owes_exact_se`), which splice codes against the EAF the spliced release stores,
+        with each added Analysis's own fit (§3, §5, ruling 10, #355)."""
         eaf = EafEncoding(kind="float32" if has_eaf else "absent")
         return StoreEncoding(z=self.encoding.z, se=SeEncoding("float16"), eaf=eaf,
                              n=self.encoding.n)

@@ -1,10 +1,12 @@
 """Splice's `se` for an add into an `int8_residual` release (ADR 0109 §3-§5, ruling 10, #522).
 
 An added Analysis is coded into SOURCE's residual SE plane rather than refused. The
-Increment carries each SE exactly (`float16`), as it carries `eaf` exactly, and the coding
-happens here, at the splice, once: that is where the frequency every residual is coded and
-decoded against first exists, because it is the spliced release's, decoded from codes
-made against SOURCE's EAF Baselines (`AddedDense.decoded_eaf`, `AddedOverflow.decoded_eaf`).
+Increment carries each SE exactly, as `se_exact` (`float32`, the source's own value, beside
+its `float16` `se` plane, which is that value rounded, #355), as it carries `eaf` exactly,
+and the coding happens here, at the splice, once, from `se_exact`: that is where the
+frequency every residual is coded and decoded against first exists, because it is the
+spliced release's, decoded from codes made against SOURCE's EAF Baselines
+(`AddedDense.decoded_eaf`, `AddedOverflow.decoded_eaf`).
 An Increment build has no such frequency, so a fit taken there would be against values no
 reader of the spliced release decodes.
 

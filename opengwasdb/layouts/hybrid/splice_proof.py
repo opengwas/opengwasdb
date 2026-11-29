@@ -800,7 +800,8 @@ def _half_step(source: Path) -> float:
 
 
 def _se_half_step(source: Path) -> float:
-    """Half the release's `se` step in log (ruling 10); 0 for an exact (`float16`) plane."""
+    """Half the release's `se` step in log (ruling 10); 0 for a `float16` plane, which
+    holds each added SE as the Increment does."""
     se = open_store(source).manifest.encoding.se
     return float(se.step) / 2.0 if se.is_residual else 0.0
 

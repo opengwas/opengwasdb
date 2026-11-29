@@ -190,15 +190,16 @@ def carries_exact_se(increment: Path) -> bool:
 
 
 def _planes(source: OpenGWASDBStore, increment: OpenGWASDBStore) -> list[str]:
-    """The plan (§3, §5): `z` SOURCE's, so its codes are carried; `se` and `eaf` exact in
-    the Increment (`float16`, `float32`), so each is coded once, under SOURCE's plan (an
-    `int8_residual` `se` with each added Analysis's own fit, ruling 10); an absent `eaf` in
-    SOURCE refused for an add; and the Dense axes, `eaf_reference` and `on_panel`
-    identical, the pinned inputs' consistency check (§3)."""
+    """The plan (§3, §5): `z` SOURCE's, so its codes are carried; `eaf` exact in the
+    Increment (`float32`) and `se` `float16`, so each is coded once, under SOURCE's plan;
+    into an `int8_residual` `se`, from the Increment's exact SEs (`se_exact`, #355), with
+    each added Analysis's own fit (ruling 10); an absent `eaf` in SOURCE refused for an
+    add; and the Dense axes, `eaf_reference` and `on_panel` identical, the pinned inputs'
+    consistency check (§3)."""
     mine, theirs = increment.manifest.encoding, source.manifest.encoding
     found = list(_equal("encoding.", {"z": (mine.z.to_manifest(), theirs.z.to_manifest())}))
     if mine.se.kind != "float16":
-        found.append(f"encoding.se: the Increment's is {mine.se.kind}, not exact (float16)")
+        found.append(f"encoding.se: the Increment's is {mine.se.kind}, not float16")
     if mine.eaf.kind not in ("float32", "absent"):
         found.append(f"encoding.eaf: the Increment's is {mine.eaf.kind}, not exact (float32)")
     if theirs.se.is_residual and not carries_exact_se(increment.path):
