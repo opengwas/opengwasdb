@@ -112,6 +112,10 @@ class Conversion(TypedDict):
     samples_sha256: str
 
 
+# Follow-up, when the engine's pin moves to ogquery >= 0.7 with epic #508's run (0.6.0 is #508's
+# breaking index-space release, so not before): re-export ogquery's `Ploidy`, which has these
+# keys but `conversions`, adding `conversions` as NotRequired (a subclass or upstream); keep
+# `Conversion`; and drop the cast in `record.variant_filters`.
 class Ploidy(TypedDict):
     """`variant_filters.ploidy`: how a store holding X, Y or MT counted their copies (ld-store §7,
     ADR 0109). The one definition of its keys: the builder writes it, `provenance.ploidy` checks

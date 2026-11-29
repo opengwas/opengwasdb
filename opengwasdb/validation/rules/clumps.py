@@ -74,7 +74,9 @@ STRUCTURE = "clumps.structure"
 #: `fidelity_seed`.
 RECLUMP_ANALYSES = 25
 
-#: The attribute's Y Stores, by ancestry (§18.1, ADR 0109).
+#: The attribute's Y Stores, by ancestry (§18.1, ADR 0109). This and `Y_ENTRY_KEYS` are copies
+#: of what ogquery v0.7.0 defines; import its names instead when the engine's pin moves to
+#: >= 0.7 with epic #508's run (0.6.0 is #508's breaking index-space release).
 Y_STORES = "ld_stores_y"
 #: An `ld_stores_y` entry's keys: an `ld_stores` entry's, without the row counts, which the
 #: ancestry's `ld_stores` entry holds for all its Analyses' rows, Y's among them (§18.1).
