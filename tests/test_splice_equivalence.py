@@ -300,6 +300,16 @@ def _ld_blocks(release: Path) -> tuple[np.ndarray, ...]:
 
 @functools.cache
 def _input_bounds(splice: Path, union: Path) -> dict[Path, dict[str, np.ndarray]]:
+    """Per release, per Analysis, each imputed cell's input bound (`_row_bounds`), 0 on
+    every other cell."""
+    rows = _row_bounds(splice, union)
+    return {release: {aid: np.where(_dense(release, {})[aid]["imputed"] == 1, bound, 0.0)
+                      for aid, bound in held.items()}
+            for release, held in rows.items()}
+
+
+@functools.cache
+def _row_bounds(splice: Path, union: Path) -> dict[Path, dict[str, np.ndarray]]:
     """Per release, per Analysis, each Dense row's input bound (difference 9 on an imputed
     cell): an imputed SE is `median(se_obs·√het)/√het` over its block's observed SEs, and a
     median moves no further in log than its inputs, so where the two releases' inputs
@@ -316,8 +326,59 @@ def _input_bounds(splice: Path, union: Path) -> dict[Path, dict[str, np.ndarray]
             len(blocks), dtype=bool)
         observed = _observed_in_both(mine, theirs)
         for release, cells, increment in ((splice, mine, aid in added), (union, theirs, False)):
-            out[release][aid] = _imputed_bounds(release, cells, observed, differ, blocks,
-                                                increment)
+            out[release][aid] = _block_bounds(release, cells, observed, differ, blocks,
+                                              increment)
+    return out
+
+
+#: The largest SE a release stores (`SE_FLOAT16_MAX`): `storable` leaves a fill above it
+#: out and counts it (`completion.se_out_of_range.imputed`).
+SE_STORED_MAX = 65504.0
+
+
+def _out_of_range_fills(release: Path) -> dict[str, int | None]:
+    """Per Analysis, the fills the release's completion left out for an SE above 65,504,
+    from `completion.se_out_of_range.imputed` (one count per `analysis_index`); None
+    where the release records no such count."""
+    record = _manifest(release, "dense/manifest.json")["provenance"].get(
+        "completion", {}).get("se_out_of_range", {})
+    counts, order = record.get("imputed") if isinstance(record, dict) else None, _order(release)
+    if not isinstance(counts, list) or len(counts) != len(order):
+        return dict.fromkeys(order)
+    return {aid: (None if n is None else int(n)) for aid, n in zip(order, counts, strict=True)}
+
+
+@functools.cache
+def _left_out_fills(splice: Path, union: Path) -> dict[str, np.ndarray]:
+    """Per Analysis, the Dense rows one release filled and the other left empty for a
+    fill's SE above 65,504 (ADR 0109 §8a), checked per cell: the cell is imputed where it
+    is held; its held SE lies within both releases' bounds of 65,504 (the holder's coding
+    allowance, and each release's input bound from the block that imputes it), the only
+    way an imputed SE can fall on opposite sides of the cutoff, since every other filter
+    on a fill reads `z` alone; and the release that left it out records at least as many
+    out-of-range fills for that Analysis as it leaves such cells. The count is per
+    Analysis, not per cell, and a fill left out where a crossover later folds an
+    observation is counted but leaves no empty cell, so it can only be a lower bound."""
+    got, want = _dense(splice, {}), _dense(union, {})
+    bounds = _row_bounds(splice, union)
+    cells = {splice: got, union: want}
+    records = {splice: _out_of_range_fills(splice), union: _out_of_range_fills(union)}
+    out: dict[str, np.ndarray] = {}
+    for aid in want:
+        mask = np.zeros(len(want[aid]["se"]), dtype=bool)
+        for holder, other in ((splice, union), (union, splice)):
+            held, empty = cells[holder][aid], cells[other][aid]
+            rows = np.flatnonzero((held["imputed"] == 1) & np.isfinite(held["se"])
+                                  & np.isnan(empty["se"]))
+            reach = (held["se_allowance"][rows] + bounds[holder][aid][rows]
+                     + bounds[other][aid][rows])
+            with np.errstate(divide="ignore", invalid="ignore"):
+                near = np.abs(np.log(held["se"][rows].astype(np.float64))
+                              - np.log(SE_STORED_MAX)) <= reach
+            count = records[other].get(aid)
+            if count is not None and int(near.sum()) <= count:
+                mask[rows[near]] = True
+        out[aid] = mask
     return out
 
 
@@ -519,22 +580,23 @@ def dense_differences(
     (`_se_agree`, difference 9), an imputed cell's with each release's input bound where
     the inputs differ (`_input_bounds`); eaf absent where the union's is, then within each
     side's allowance in float64 logit (`codec.eaf_logits_agree`). A cell one release filled
-    and the other did not is always a difference (ADR 0109 §8a)."""
+    and the other did not is a difference, but where the other left the fill out for an
+    SE above 65,504 (`_left_out_fills`, ADR 0109 §8a)."""
     got, want = _dense(splice, crossings[0]), _dense(union, crossings[1])
-    bounds = _input_bounds(splice, union)
+    bounds, left_out = _input_bounds(splice, union), _left_out_fills(splice, union)
     found = []
     for aid in want:
-        mine, theirs = got[aid], want[aid]
+        mine, theirs, kept = got[aid], want[aid], ~left_out[aid]
         for name in ("z", "imputed"):
-            rows = np.flatnonzero(_bits(theirs[name]) != _bits(mine[name]))
+            rows = np.flatnonzero(kept & (_bits(theirs[name]) != _bits(mine[name])))
             found += [f"dense {name}: {aid} row {int(r)}" for r in rows]
-        apart = ~_se_agree(theirs["se"], theirs["se_allowance"] + bounds[union][aid],
-                           mine["se"], mine["se_allowance"] + bounds[splice][aid])
+        apart = kept & ~_se_agree(theirs["se"], theirs["se_allowance"] + bounds[union][aid],
+                                  mine["se"], mine["se_allowance"] + bounds[splice][aid])
         found += [f"dense se: {aid} row {int(r)}" for r in np.flatnonzero(apart)]
-        absent = np.isnan(theirs["eaf"]) != np.isnan(mine["eaf"])
+        absent = kept & (np.isnan(theirs["eaf"]) != np.isnan(mine["eaf"]))
         found += [f"dense eaf missingness: {aid} row {int(r)}" for r in np.flatnonzero(absent)]
-        apart = ~absent & ~eaf_logits_agree(theirs["eaf"], theirs["allowance"],
-                                            mine["eaf"], mine["allowance"])
+        apart = kept & ~absent & ~eaf_logits_agree(theirs["eaf"], theirs["allowance"],
+                                                   mine["eaf"], mine["allowance"])
         found += [f"dense eaf: {aid} row {int(r)}" for r in np.flatnonzero(apart)]
     return found
 
@@ -572,12 +634,14 @@ def subset_differences(
     names = _subset_names(union)
     if _subset_names(splice) != names:
         return [f"subsets: {_subset_names(splice)}, the union's {names}"]
-    found, bounds = [], _input_bounds(splice, union)
+    found, bounds, permitted = [], _input_bounds(splice, union), _left_out_cells(splice, union)
     for name in names:
         want = _subset(union, name, crossings[1], bounds[union])
         got = _subset(splice, name, crossings[0], bounds[splice])
         for key, cell in want.items():
             mine = got.get(key)
+            if key in permitted:
+                continue
             if mine is None or mine[:2] != cell[:2] or mine[3] != cell[3] or not _se_agree(
                     np.array([cell[2]]), np.array([cell[6]]), np.array([mine[2]]),
                     np.array([mine[6]])).all() or not eaf_logits_agree(
@@ -587,6 +651,14 @@ def subset_differences(
         if len(got) != len(want):
             found.append(f"subset {name}: {len(got)} cells, the union's {len(want)}")
     return found
+
+
+def _left_out_cells(splice: Path, union: Path) -> set[tuple[str, str]]:
+    """`_left_out_fills`'s cells as (ALID, `analysis_id`) pairs, as the subset and tier
+    comparisons key them."""
+    alids = _dense_alids(union)
+    return {(str(alids[row]), aid) for aid, mask in _left_out_fills(splice, union).items()
+            for row in np.flatnonzero(mask)}
 
 
 def _subset(release: Path, name: str, crossovers: Crossovers, inputs: dict[str, np.ndarray]
@@ -653,13 +725,15 @@ def tier_differences(
     `eaf` is its grid cell decoded to `float32`: within the two cells' allowances, as the
     cell comparison classifies them (coded or exact, crossover or not), plus each
     value's own rounding; its `se` within both releases' SE bounds (difference 9)."""
-    found, bounds = [], _input_bounds(splice, union)
+    found, bounds, permitted = [], _input_bounds(splice, union), _left_out_cells(splice, union)
     for component in ("dense", "ragged"):
         want = _tier(union, component, _cell_allowances(union, component, crossings[1]),
                      bounds[union])
         got = _tier(splice, component, _cell_allowances(splice, component, crossings[0]),
                     bounds[splice])
         for key in sorted(set(want) | set(got)):
+            if component == "dense" and (key[2], key[1]) in permitted:
+                continue
             a, b = want.get(key), got.get(key)
             if a is None or b is None or a[:-4] != b[:-4] or not _se_agree(
                     np.array([a[-4]]), np.array([a[-3]]), np.array([b[-4]]),
@@ -966,12 +1040,42 @@ def answer_differences(releases: dict[str, Path]) -> list[str]:
     want = projected_arrays(releases["union"], reference, query=query_store)
     dense = {str(alid): row for row, alid in enumerate(_dense_alids(releases["union"]))}
     rows = {int(i): dense.get(alid, -1) for alid, i in reference.variants.items()}
-    got = _se_held(want, projected_arrays(releases["splice"], reference, query=query_store),
+    left_out = {(int(reference.analyses[aid]), int(reference.variants[alid]))
+                for alid, aid in _left_out_cells(releases["splice"], releases["union"])
+                if alid in reference.variants and aid in reference.analyses}
+    want = _without_rows(want, left_out)
+    got = _se_held(want, _without_rows(projected_arrays(releases["splice"], reference,
+                                                        query=query_store), left_out),
                    _Rows({i: aid for aid, i in reference.analyses.items()}, rows), releases)
     tolerance = _delta(releases["splice"], releases["union"]) + _answered_rounding(want, got)
     differences = array_differences(want, got, eaf_logit_tolerance=tolerance)
     return [d for d in differences if not d.startswith(("rho/", "names/")) and not any(
         d.endswith(f"/{column}") for column in ORIENTATION)]
+
+
+def _without_rows(answers: dict[str, Any], pairs: set[tuple[int, int]]) -> dict[str, Any]:
+    """`answers` less every row at an (`analysis_index`, `variant_index`) pair in `pairs`,
+    from each array of the row's length: a cell one release holds and the other left out
+    for an SE above 65,504 (`_left_out_fills`). As they are where `pairs` is empty."""
+    if not pairs:
+        return answers
+    out: dict[str, Any] = {}
+    for section, questions in answers.items():
+        if section == "names" or not isinstance(questions, dict):
+            out[section] = questions
+            continue
+        out[section] = {name: _rows_kept(answer, pairs) for name, answer in questions.items()}
+    return out
+
+
+def _rows_kept(answer: Any, pairs: set[tuple[int, int]]) -> Any:
+    if not (isinstance(answer, dict) and {"analysis_index", "variant_index"} <= set(answer)):
+        return answer
+    rows = zip(np.asarray(answer["analysis_index"]), np.asarray(answer["variant_index"]),
+               strict=True)
+    keep = np.array([(int(a), int(v)) not in pairs for a, v in rows], dtype=bool)
+    return {key: (np.asarray(value)[keep] if np.shape(value)[:1] == keep.shape else value)
+            for key, value in answer.items()}
 
 
 @dataclass(frozen=True)
@@ -1081,6 +1185,7 @@ def test_the_cases_left_to_real_data_are_counted(releases: dict[str, Path]) -> N
             cells, widened = reach["imputed_se_cells"][key], reach["imputed_se_widened"][key]
             assert widened["added"] == cells["added"] > 0, key
             assert widened["kept"] == cells["kept"] == 0, key
+        assert reach["fills_left_out_out_of_range"] == 0
         assert reach["unequal_ranges"] is True and reach["rho_pairs_differing"] == 0
         assert reach["opposite_order_withheld"] == 0
         assert reach["reference_rows_only_i_observes"] == 0
@@ -1147,6 +1252,8 @@ def _reach(releases: dict[str, Path]) -> dict[str, Any]:
         "se_plans": plans,
         "se_plan_differs": plans["b"] != plans["union"],
         **_imputed_counts(splice, union, set(added)),
+        "fills_left_out_out_of_range": int(sum(int(m.sum()) for m in
+                                               _left_out_fills(splice, union).values())),
         "overlap_gate": sum(1 for a, b in gates if (a == "overlap") != (b == "overlap")),
         "variance_gate": sum(1 for a, b in gates if (a == "variance") != (b == "variance")),
         "unequal_ranges": _step(splice) != _step(union),
@@ -1543,3 +1650,88 @@ def test_input_bounds_widen_a_kept_cell_only_where_its_block_inputs_differ(
                    held * 1.1)
     assert _input_bounds(flagged, same)[flagged]["a"][row] == 0
     assert _input_bounds(flagged, moved)[flagged]["a"][row] > 0
+
+
+def _set_cell(group: Any, cell: tuple[int, int], values: dict[str, Any]) -> None:
+    for name, value in values.items():
+        group[name][cell] = value
+
+
+def _out_of_range_pair(releases: dict[str, Path], tmp_path: Path, *, value: float,
+                       recorded: int) -> tuple[Path, Path, int]:
+    """Copies of R_splice and R_union around `b`'s imputed cell that the subset also
+    holds: the union's holding SE `value` there (its Dense plane, subset and tiers), the
+    splice's left empty (its Dense plane and subset), with `recorded`
+    out-of-range fills in its record for `b`, as a completion that left the fill out
+    writes it. Returns the two copies and the row."""
+    import shutil
+
+    import zarr
+
+    from opengwasdb.store_reader.encoding.plan import EAF_ABSENT, SE_MISSING, Z_MISSING
+
+    splice, union = releases["splice"], releases["union"]
+    name = _subset_names(splice)[0]
+    slots = list(np.asarray(release_arrays(splice / "dense")["indexed_subsets"][name][
+        "variant_index"][:]))
+    row = next(int(r) for r in np.flatnonzero(_dense(splice, {})["b"]["imputed"] == 1)
+               if int(r) in slots)
+    mine = Path(shutil.copytree(splice, tmp_path / "splice.opengwasdb"))
+    theirs = Path(shutil.copytree(union, tmp_path / "union.opengwasdb"))
+    empty = {"z": Z_MISSING, "se": SE_MISSING, "eaf": EAF_ABSENT, "imputed": 0}
+    dense = zarr.open_group(str(mine / "dense" / "data.zarr"), mode="r+")
+    col, slot = _order(mine).index("b"), slots.index(row)
+    _set_cell(dense, (row, col), empty)
+    _set_cell(dense["indexed_subsets"][name], (col, slot), empty)
+    path = mine / "dense" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["provenance"]["completion"]["se_out_of_range"]["imputed"][col] = recorded
+    path.write_text(json.dumps(manifest))
+    dense = zarr.open_group(str(theirs / "dense" / "data.zarr"), mode="r+")
+    col, n = _order(theirs).index("b"), int(dense["imputed"].shape[1])
+    subset = dense["indexed_subsets"][name]
+    _put_exception(dense, "se", (row, col), row * n + col, value)
+    _put_exception(subset, "se", (col, slot), col * int(subset["se"].shape[1]) + slot, value)
+    for tier in dense["top_hits"].group_keys():
+        t = dense["top_hits"][tier]
+        at = np.flatnonzero((np.asarray(t["variant_index"][:]) == row)
+                            & (np.asarray(t["analysis_index"][:]) == col))
+        se = np.asarray(t["se"][:])
+        se[at] = np.float32(value)
+        t["se"][:] = se
+    return mine, theirs, row
+
+
+@trial_only
+@pytest.mark.parametrize(("case", "permitted"), [
+    ("near the cutoff, recorded", True),
+    ("near the cutoff, unrecorded", False),
+    ("far below the cutoff, recorded", False),
+])
+def test_a_fill_left_out_above_65504_is_permitted_only_per_cell_from_the_record(
+    releases: dict[str, Path], tmp_path: Path, case: str, permitted: bool
+) -> None:
+    """A fill one release holds and the other left out for an SE above 65,504 is permitted
+    only where the held SE lies within both releases' bounds of 65,504 and the release
+    that left it out records the fill: then no comparison names it, and the reach record
+    counts it. Recorded as 0, or held far below the cutoff, the cell is a difference."""
+    splice, union = releases["splice"], releases["union"]
+    probe = np.array([SE_STORED_MAX], np.float32)
+    row0 = int(np.flatnonzero(_dense(splice, {})["b"]["imputed"] == 1)[0])
+    bounds = _row_bounds(splice, union)
+    reach = float(_se_allowance(union, probe, False)[0] + bounds[union]["b"][row0]
+                  + bounds[splice]["b"][row0])
+    value = 60000.0 if case.startswith("far") else SE_STORED_MAX * float(np.exp(-reach / 2))
+    mine, theirs, row = _out_of_range_pair(releases, tmp_path, value=value,
+                                           recorded=0 if "unrecorded" in case else 1)
+    assert bounds[union]["b"][row] == bounds[union]["b"][row0]
+    crossings = _crossings(releases)
+    found = [d for d in dense_differences(mine, theirs, crossings) if d.endswith(f"b row {row}")]
+    assert bool(_left_out_fills(mine, theirs)["b"][row]) is permitted
+    assert (found == []) is permitted, found
+    subset = subset_differences(mine, theirs, crossings)
+    assert (subset == []) is permitted, subset
+    tiers = tier_differences(mine, theirs, crossings)
+    assert (tiers == []) is permitted, tiers
+    answers = answer_differences({**releases, "splice": mine, "union": theirs})
+    assert (answers == []) is permitted, answers

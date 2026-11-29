@@ -598,6 +598,7 @@ produces it, and the test asserts the difference is exactly the one named.
 | 7 | `release_id`, `created_at`, `lineage` | every run |
 | 8 | (drop only) off-panel orphans: a pruned variant a rebuild keeps, and a carried orphan a rebuild drops (§6) | a variant observed only by D and routed without admission by a kept Analysis, and an association-less variant routed only by D |
 | 9 | *(owner: ruling 10)* `se`, where either release's is `int8_residual`: decoded SEs within **both releases' SE error bounds** in log (an imputed cell's with each release's input bound where the inputs differ, below), so `se_coefficients` and codes may differ, an added Analysis's and a kept one's (whose cells decode against each release's EAF). A release's bound is its residual half step (`r/254`), plus the `float16` rounding an added SE took in the Increment, plus each decoded `float32`'s spacing; a `float16` plane's own rounding. The union's `se` plan may differ too, another range or `float16`: permitted, and recorded. Kept SE stays `R_B`'s byte for byte | R_B `int8_residual`, SEs that follow the EAF; the union chooses its own plan (on the Trial, as on the owner's real data, the same kind and range) |
+| 10 | *(#522 fix round 6)* an imputed cell one release fills and the other leaves out for an SE above 65,504, **checked per cell**: the cell is imputed where it is held; its held SE lies within both releases' bounds of 65,504 (the holder's coding allowance, and each release's input bound from the block that imputes it), the only way the two can fall on opposite sides of the cutoff; and the release that left it out records at least as many out-of-range fills for that Analysis (`completion.se_out_of_range.imputed`) as it leaves such cells. The record counts per Analysis, not per cell, and a fill left out where a crossover later folds an observation is counted but leaves no empty cell, so the count is a lower bound, never an identity; the cell itself is identified by its SE. Held out of the Dense, subset, tier and answer comparisons alike, and counted in the reach record | none on the Trial (counted 0); planted: a cell held at an SE just under 65,504 by one release and recorded as left out by the other, and the same cell unrecorded, or held far below the cutoff, which are differences |
 
 **Cases where splice matches the union, and how:**
 
@@ -648,16 +649,19 @@ mode compares the owner's run exhaustively and records which it reached
 (`SPLICE_EQUIVALENCE_REACH`). Difference 4 states no real-data bound: the module reports
 the largest difference and fails until one is ruled.
 
-**An imputed cell one release fills and the other does not is never permitted** *(#522
-fix round 5, replacing round 4's difference 10)*. `admissible(z, se)` (`admission/cells.py`),
-completion's filter on an imputed candidate, asks only that `z` be finite and the SE finite
-and positive. Both releases read the same observed `z` (its plan and codes are pinned
-equal), so the elastic-net fit, `min_cor` and the region cap, which depend on `z` alone, are
-the same in both. Only the SE inputs differ, by a bounded factor, and a bounded factor
-moves a finite positive SE neither to overflow nor to underflow: every stored SE is at most
-65,504 (`SE_FLOAT16_MAX`; larger ones are left out and counted under every plan, spec §15, #338) and
-positive. So admissibility cannot differ between the two releases, and such a cell is
-always a difference, in every structure that holds it.
+**An imputed cell one release fills and the other does not** *(#522 fix rounds 5 and 6)*.
+Two filters decide whether a candidate fill is kept. `admissible(z, se)`
+(`admission/cells.py`) asks only that `z` be finite and the SE finite and positive. Both
+releases read the same observed `z` (its plan and codes are pinned equal), so the
+elastic-net fit, `min_cor` and the region cap, which depend on `z` alone, are the same in
+both, and a bounded factor moves a finite positive SE to neither overflow nor underflow:
+`admissible` never differs. The second filter is `storable`
+(`completion/fill_shards.py`, `_without_se_out_of_range`), which leaves out a fill whose SE
+is above 65,504 (`SE_FLOAT16_MAX`) and counts it in `completion.se_out_of_range.imputed`.
+An imputed SE is `median(se·√het)/√het_ref`, which can exceed every one of its inputs, so
+where it lies within both releases' bounds of 65,504 one release can keep the fill and the
+other leave it out. That is **permitted difference 10**, and nothing else is: any other
+cell one release filled and the other did not is a difference, in every structure.
 
 **`se` on an imputed cell** *(#522 fix rounds 4 and 5)*. An imputed SE is not coded from a
 source value but computed, per LD block, from its Analysis's observed SEs there:
@@ -681,14 +685,14 @@ of the block that imputed it: a boundary variant two blocks share belongs to the
 starts there (ruling, 5 Nov 2026), so a neighbour's differing inputs never widen a block
 whose own agree *(#522 fix round 6)*.
 
-**SEs above `float16`'s range** *(#522 fix round 5)*. An SE above 65,504
-(`SE_FLOAT16_MAX`) is left out and counted (`n_missing_se_out_of_range`) by `storable`
+**SEs above `float16`'s range** *(#522 fix rounds 5 and 6)*. An observed SE above 65,504
+is left out and counted (`n_missing_se_out_of_range`) by `storable`
 (`encoding/association_codec.py`), which every encoder's caller runs before any plan is
 applied, under `float16` and `int8_residual` alike (spec §15, #338;
 `tests/test_se_out_of_range.py`, `test_the_codec_stores_such_an_association_as_missing_under_every_plan`).
-So the union, whatever its plan, holds no such cell that the Increment does not also leave
-out, no exception holds one, and an imputed median loses the same inputs in both. No
-permitted difference is needed for them.
+So the union, whatever its plan, holds no observed cell that the Increment leaves out, and
+an imputed median loses the same inputs in both. Fills are judged by the same rule after
+imputation, which is difference 10.
 
 **`eaf` in the comparison** *(#522)*. A coded cell is compared as a float64 logit,
 `logit(baseline) + code·step`, with half its release's step. An exact exception compares
