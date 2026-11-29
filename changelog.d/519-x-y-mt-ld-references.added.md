@@ -43,8 +43,9 @@
     - A new validation rule, `provenance.ploidy`, holds that record to the chromosomes the store
       holds.
     - A build from a converted Y or MT fileset records the conversion's counts, its effective
-      keep's SHA-256 and its samples' hash under `variant_filters.ploidy.conversions`; a fileset
-      converted for other samples than the build keeps is refused.
+      keep's SHA-256 and its samples' hash under `variant_filters.ploidy.conversions`. A Y or MT
+      fileset with no conversion record is refused, naming the file, and so is a fileset
+      converted for other samples than the build keeps.
     - A store whose psam gives no sex (an MT build, which needs none) records `males` and
       `females` null, not 0.
     - The LD Store format version is unchanged.

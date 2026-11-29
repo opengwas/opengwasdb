@@ -15,8 +15,10 @@ from typing import Any
 import numpy as np
 import pytest
 import zarr
-from clump_stores import LD_STORE, copied
+from clump_stores import LD_STORE, Record, Row, _batch, copied, panel_rows, set_ancestry
+from dense_sources import build_dense_from_records
 
+from opengwasdb.clumps import ABSENT, clump_store
 from opengwasdb.model.analyses import write_analysis_columns
 from opengwasdb.store.arrays import create_array, open_group
 from opengwasdb.store_reader.analyses import read_analyses
@@ -307,6 +309,76 @@ def test_a_clumped_y_row_without_a_y_store_is_a_problem_and_an_absent_one_is_not
     assert unstored_y(with_y, None) is not None and "Y row clumped" in unstored_y(with_y, None)
     assert unstored_y(with_y, {"r2": 0.2}) is None
     assert unstored_y(np.array(["22", "X"], dtype=object), None) is None
+
+
+#: A Y variant outside Y's PARs, at a z that clears 5e-8 and is the slice's strongest.
+Y_ROW = Row("Y", 7_000_000, "A", "G", 99.0)
+
+
+@pytest.fixture(scope="module")
+def y_clumped(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A Dense Store of one EUR Analysis, the Test Panel's rows and `Y_ROW`, clumped against
+    the Test Panel's LD Store with no Y Store: its Y row is absent. Never written to."""
+    store = tmp_path_factory.mktemp("y-clumped") / "y.opengwasdb"
+    records = [Record("a", row) for row in [*panel_rows(), Y_ROW]]
+    build_dense_from_records(records, store, batch=_batch, store_id="clumps-y",
+                             release_id="clumps-y-obs", reference_assembly="GRCh38")
+    set_ancestry(store, {"a": "EUR"})
+    clump_store(store, {"EUR": LD_STORE})
+    return store
+
+
+def _y_offset(store: Path) -> int:
+    """`Y_ROW`'s offset in the 5e-8 tier, asserted to be its only Y row, and absent."""
+    from opengwasdb.store import open_store
+
+    tier = zarr.open_group(str(store / "data.zarr/top_hits/p_5e_08"), mode="r")
+    axis = open_store(store).variant_axis(aliases=False)
+    found = axis.identity_by_indices(np.asarray(tier["variant_index"][:], dtype=np.int64))
+    axis.close()
+    (offset,) = np.flatnonzero(found["chromosome"] == "Y")
+    assert int(found["position"][offset]) == Y_ROW.pos
+    assert int(_arrays(store)["lead"][offset]) == ABSENT, "with no Y Store a Y row is absent"
+    return int(offset)
+
+
+def _count_as_a_locus(store: Path) -> None:
+    """Analysis `a`'s counts and EUR's `rows_absent` with one absent row made a locus, so
+    `clumps.counts` agrees with the arrays."""
+    (row,) = read_analyses(store / "analyses.tsv").rows
+    write_analysis_columns(store / "analyses.tsv", {
+        "n_loci_5e8": [str(int(row["n_loci_5e8"]) + 1)],
+        "n_unclumped_5e8": [str(int(row["n_unclumped_5e8"]) - 1)],
+    })
+    group = zarr.open_group(str(store / CLUMPS), mode="r+")
+    attribute = dict(group.attrs["clumps"])
+    eur = dict(attribute["ld_stores"]["EUR"])
+    eur["rows_absent"] -= 1
+    attribute["ld_stores"] = {**attribute["ld_stores"], "EUR": eur}
+    group.attrs["clumps"] = attribute
+
+
+@pytest.mark.parametrize("y_stores", [None, {}], ids=["published-shape", "engine-written"])
+def test_a_y_row_clumped_where_its_ancestry_records_no_y_store_fails_greedy(
+    y_clumped: Path, tmp_path: Path, y_stores: dict[str, Any] | None
+) -> None:
+    """The Y row is made a lead of its own, with r +r_scale: every other check passes it, so
+    only the Y Store check can see that the LD Store, which holds no Y, could not have clumped
+    it (#519 spec review, item 2). `ld_stores_y` absent (a published Store) or empty."""
+    store = copied(y_clumped, tmp_path)
+    _set_y_stores(store, y_stores)
+    assert _failed(store) == set(), "the clumped fixture is valid before the Y row is clumped"
+    offset = _y_offset(store)
+    arrays = _arrays(store)
+    scale = int(zarr.open_group(str(store / CLUMPS), mode="r").attrs["clumps"]["ld_stores"]
+                ["EUR"]["r_scale"])
+    arrays["lead"][offset] = offset
+    arrays["r"][offset] = scale
+    _count_as_a_locus(store)
+    result = validate_store(store, rules=CLUMP_RULES)
+    assert set(result.failed()) == {"clumps.greedy"}
+    messages = " ".join(f.message for f in result.of("clumps.greedy"))
+    assert "a Y row clumped where its ancestry records no Y Store" in messages
 
 
 # ── clumps.ancestry ──────────────────────────────────────────────────────────

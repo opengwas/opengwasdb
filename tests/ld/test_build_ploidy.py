@@ -72,7 +72,18 @@ def write(
     codes = sex or ["1" if male else "2" for male in MALES]
     out = [psam[0]] + [f"{line.split()[0]}\t{codes[i]}" for i, line in enumerate(psam[1:])]
     prefix.with_name(prefix.name + ".psam").write_text("\n".join(out) + "\n")
+    if chrom in ("Y", "MT"):
+        converted(pgen, default_samples(chrom), chrom)
     return pgen
+
+
+def default_samples(chrom: str) -> str:
+    """The `samples_sha256` of the keep a Y (the males, `males_keep`) or MT (the panel's keep)
+    fileset is built with in these tests, which its conversion record names."""
+    if chrom == "Y":
+        iids = [line.split()[0] for line in testdata.panel().psam.read_text().splitlines()[1:]]
+        return Samples(tuple(i for i, m in zip(iids, MALES, strict=True) if m)).sha256()
+    return Samples(tuple(read_keep(testdata.panel().keep, fx.PANEL_ID))).sha256()
 
 
 def x_calls() -> npt.NDArray[np.int8]:
@@ -327,8 +338,9 @@ CONVERSION: dict[str, Any] = {
 }
 
 
-def converted(pgen: Path, samples_sha256: str) -> dict[str, Any]:
-    record = {**CONVERSION, "samples_sha256": samples_sha256}
+def converted(pgen: Path, samples_sha256: str, chromosome: str = "MT") -> dict[str, Any]:
+    """`pgen`'s conversion record, as `haploid.convert` writes it beside the fileset."""
+    record = {**CONVERSION, "chromosome": chromosome, "samples_sha256": samples_sha256}
     pgen.with_suffix(".conversion.json").write_text(json.dumps({"provenance": record}))
     return record
 
@@ -351,6 +363,21 @@ def test_a_fileset_converted_for_other_samples_than_the_build_s_is_refused(tmp_p
     converted(pgen, "0" * 64)
     with pytest.raises(opengwasdb.ld.InputError, match="not the build's; build it with its"):
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
+
+
+@pytest.mark.parametrize("chrom", ["Y", "MT"])
+def test_a_y_or_mt_fileset_without_its_conversion_record_is_refused_naming_it(
+    tmp_path: Path, chrom: str
+) -> None:
+    """A Y or MT fileset made any way but `opengwasdb ld convert` has no record of the owner's
+    rule or its drops, so it is refused rather than built with none (#519 spec review, item 1)."""
+    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
+    positions = mt_positions() if chrom == "MT" else None
+    pgen = write(tmp_path / "h", chrom, calls, positions=positions)
+    pgen.with_suffix(".conversion.json").unlink(missing_ok=True)
+    keep = males_keep(tmp_path) if chrom == "Y" else testdata.panel().keep
+    with pytest.raises(opengwasdb.ld.InputError, match=r"h\.pgen holds .* no h\.conversion\.json"):
+        opengwasdb.ld.build(fx.inputs(pgen, keep=keep), tmp_path / "store")
 
 
 def test_an_mt_build_whose_psam_gives_no_sex_records_its_sexes_unknown(tmp_path: Path) -> None:

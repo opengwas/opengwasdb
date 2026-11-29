@@ -666,7 +666,8 @@ MT alone may lack, and for an `ld_matrix` source whose producer publishes no spl
 a homozygote), `x_pars_grch38` (`[[10001, 2781479], [155701383, 156030895]]`) and `mac_min_haploid`
 (int, the MAC floor on Y and MT). An import also records `male_x_coding_evidence`: why the
 producer's X is the 0/2 coding (for Pan-UKB, what its published code does, against its page). A
-build from a Y or MT fileset that `opengwasdb ld convert` made records `conversions`: by each such
+build from a Y or MT fileset records `conversions` (a Y or MT fileset that `opengwasdb ld convert`
+did not make has no conversion record, and its build is refused, naming the file): by each such
 pgen's file name, what its conversion did (`opengwasdb.ld.format.Conversion`: the `chromosome`,
 `rule`, `mac_min`, `site_missing_max` and `male_missing_max` (strings such as `"5%"`, null for MT),
 then in the rule's order the counts `records`, `not_passing`, `below_mac_across_all_samples`,

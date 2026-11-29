@@ -185,8 +185,10 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
      and `mac_min_haploid`. The sex counts are null, not 0, when the psam does not give every
      kept sample's sex: a build of MT needs none, and 0 would read as "no males".
    - for a fileset made by the Y or MT conversion (decision 13), `variant_filters.ploidy.
-     conversions`: its counts and hashes by the pgen's name. A fileset converted for other
-     samples than the build keeps is refused.
+     conversions`: its counts and hashes by the pgen's name. A Y or MT fileset with no
+     conversion record is refused, naming the file: made any other way, it carries no record of
+     the owner's rule or its drops. A fileset converted for other samples than the build keeps
+     is refused.
 
    The record's keys are defined once, as the `Ploidy` TypedDict in `opengwasdb.ld.format`, which
    the builder writes, `provenance.ploidy` checks and `opengwasdb.clumps` reads. It is there, not

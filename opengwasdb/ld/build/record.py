@@ -40,6 +40,8 @@ from opengwasdb.version import __version__
 #: A Y or MT conversion's record beside its fileset (`haploid.convert`), and its key holding
 #: what the build's provenance records of it.
 CONVERSION_SUFFIX: Final = ".conversion.json"
+#: The chromosomes a fileset holds only as `haploid.convert` made it, by the owner's rule.
+CONVERTED: Final = ("Y", "MT")
 CONVERSION_KEY: Final = "provenance"
 _STATUS: Final = Path("/proc/self/status")
 _CLEAR_REFS: Final = Path("/proc/self/clear_refs")
@@ -146,14 +148,19 @@ def conversion_record(pgen: Path) -> Path:
     return pgen.with_suffix(CONVERSION_SUFFIX)
 
 
-def conversions(pgens: list[Path], samples_sha256: str, panel: str) -> dict[str, Conversion]:
+def conversions(
+    pgens: list[Path], converted: set[Path], samples_sha256: str, panel: str
+) -> dict[str, Conversion]:
     """Each fileset's conversion record (its `provenance` key), by the pgen's name, for those
-    that have one. A fileset converted for other samples than the build keeps is refused: its
-    drops were counted over them."""
+    that have one. A fileset in `converted` (it holds Y or MT) without one is refused: it was
+    made some other way than by the owner's rule, and its drops would reach no record. A
+    fileset converted for other samples than the build keeps is refused: its drops were
+    counted over them."""
     found: dict[str, Conversion] = {}
     for pgen in pgens:
         path = conversion_record(pgen)
         if not path.is_file():
+            _refuse_unconverted(pgen, path, converted, panel)
             continue
         made = json.loads(path.read_text()).get(CONVERSION_KEY)
         if not isinstance(made, dict) or set(made) != Conversion.__required_keys__:
@@ -165,6 +172,15 @@ def conversions(pgens: list[Path], samples_sha256: str, panel: str) -> dict[str,
             )
         found[pgen.name] = cast(Conversion, made)
     return found
+
+
+def _refuse_unconverted(pgen: Path, path: Path, converted: set[Path], panel: str) -> None:
+    if pgen in converted:
+        raise InputError(
+            f"panel {panel}: {pgen.name} holds {' or '.join(CONVERTED)} but has no {path.name}: "
+            f"make it with `opengwasdb ld convert`, which applies the owner's rule and records "
+            f"its drops (ADR 0109)"
+        )
 
 
 def adjustment(

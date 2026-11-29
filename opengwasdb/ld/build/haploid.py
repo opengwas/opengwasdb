@@ -65,7 +65,7 @@ from opengwasdb.ld.build.inputs import (
     records,
 )
 from opengwasdb.ld.build.mt_calls import UNCOVERED, counts_path
-from opengwasdb.ld.build.record import CONVERSION_KEY, conversion_record, sha256
+from opengwasdb.ld.build.record import CONVERSION_KEY, CONVERTED, conversion_record, sha256
 from opengwasdb.ld.build.variant_set import PASSING_FILTERS
 from opengwasdb.ld.format import Conversion
 from opengwasdb.ld.genotypes import Genotypes
@@ -80,7 +80,7 @@ SITE_MISSING_MAX: Final = Fraction(5, 100)
 MALE_MISSING_MAX: Final = Fraction(2, 100)
 #: pgenlib's code for a missing hard call.
 MISSING: Final = -9
-CHROMOSOMES: Final = ("Y", "MT")
+CHROMOSOMES: Final = CONVERTED
 Y_RULE: Final = (
     "owner rulings on #519, 28 November 2026: the keep file's males; universe = PASS records with "
     "MAC >= 10 (minor haploid count) across all of them; (1) drop sites missing in > 5% of those "

@@ -444,7 +444,8 @@ pruning window. The regions also define "outside the excluded regions" for ogld#
   Y or MT Store is built with; every step's drops are in its conversion record beside the
   fileset (`opengwasdb.ld.build.haploid`), whose counts and hashes reach the built Store's
   provenance (`variant_filters.ploidy.conversions`, ld-store §7).
-  A build of a converted fileset with other samples than its effective keep is refused.
+  A build of a Y or MT fileset with no conversion record beside it is refused, naming the file,
+  and so is a build of a converted fileset with other samples than its effective keep.
   - **Y**: `chrY.vcf.bgz`, the keep file's males by the sex file (a kept sample of unknown sex
     is refused), with `--update-sex` and `--set-invalid-haploid-missing`, so a heterozygous male
     call is missing. Then, in this order (owner rulings of 28 November 2026): the universe is the
