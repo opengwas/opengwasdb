@@ -3,63 +3,28 @@
 from __future__ import annotations
 
 import gzip
-import hashlib
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
 import numpy as np
 
+from opengwasdb.ld.build.conversion import run_plink2
+from opengwasdb.ld.build.record import sha256
 from test_panel.params import Params
 
-
-def conversion_args(source: str | Path, keep: Path | None, out: Path) -> list[str]:
-    """The VCF/BCF-to-pgen conversion `docs/spec/build-inputs.md` documents, for hard calls.
-
-    - `--bcf` for a `.bcf`, else `--vcf`; no `dosage=`, because the HGDP+1kGP callsets carry GT
-      only, so the pgen holds hard calls.
-    - `--keep` is optional: a fileset may hold more samples than one panel.
-    - `--max-alleles 2` drops a record that is still multi-allelic; these sources are split.
-    - `--set-all-var-ids @:#:$r:$a` names every variant `chrom:pos:REF:ALT`: v2's ID column is
-      `.`, and plink2's own outputs (pruning lists, clumps) name variants by ID. A REF or ALT
-      over 1,000 bases stops the conversion rather than truncating an ID into a duplicate.
-    - `pvar-cols=filter` writes CHROM, POS, ID, REF, ALT and always FILTER, even when every
-      value is `.` (v2's are). A build that requires PASS refuses a pvar without the column, so
-      it must be there to say the source had nothing to filter. No INFO: the builder reads none
-      from a sequenced panel, and gnomAD's runs to several kB a record.
-    """
-    flag = "--bcf" if str(source).endswith(".bcf") else "--vcf"
-    keep_args = ["--keep", str(keep)] if keep is not None else []
-    return [
-        flag,
-        str(source),
-        *keep_args,
-        "--max-alleles",
-        "2",
-        "--set-all-var-ids",
-        "@:#:$r:$a",
-        "--new-id-max-allele-len",
-        "1000",
-        "--make-pgen",
-        "pvar-cols=filter",
-        "--out",
-        str(out),
-    ]
-
-
-def run(cmd: list[str], log: Path) -> str:
-    log.parent.mkdir(parents=True, exist_ok=True)
-    done = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    log.write_text(" ".join(cmd) + "\n\n" + done.stdout + done.stderr)
-    if done.returncode != 0:
-        raise SystemExit(f"failed ({done.returncode}): {' '.join(cmd)}\n{done.stderr[-2000:]}")
-    return done.stdout
-
-
-def run_plink2(binary: Path, args: list[str], log: Path, threads: int, memory_mb: int) -> str:
-    return run([str(binary), *args, "--threads", str(threads), "--memory", str(memory_mb)], log)
+__all__ = [
+    "BLAS_ONE_THREAD",
+    "bim_positions",
+    "export_rows",
+    "plink2",
+    "read_bed",
+    "relatedness",
+    "single_threaded_blas",
+    "stamp_digest",
+    "write_rowid_pvar",
+]
 
 
 def plink2(params: Params, args: list[str], log_name: str) -> None:
@@ -86,55 +51,9 @@ def single_threaded_blas() -> None:
         os.execve(sys.executable, [sys.executable, *sys.argv], {**os.environ, **BLAS_ONE_THREAD})
 
 
-def stamp_matches(target: Path, inputs: dict[str, str]) -> bool:
-    """A cached `target` is reused only when the inputs recorded beside it are today's."""
-    stamp = Path(f"{target}.stamp.json")
-    return stamp.exists() and json.loads(stamp.read_text()) == inputs
-
-
-def write_stamp(target: Path, inputs: dict[str, str]) -> None:
-    Path(f"{target}.stamp.json").write_text(json.dumps(inputs, indent=1, sort_keys=True) + "\n")
-
-
 def stamp_digest(target: Path) -> str:
     """The hash of `target`'s stamp, which a cache built from `target` records as its input."""
     return sha256(Path(f"{target}.stamp.json"))
-
-
-def source_checksum(path: Path) -> str:
-    """A downloaded source's verified checksum (`.complete`, ADR 0088), or its SHA-256."""
-    complete = Path(f"{path}.complete")
-    if complete.exists():
-        return "crc32c:" + str(json.loads(complete.read_text())["crc32c"])
-    return "sha256:" + sha256(path)
-
-
-def conversion_inputs(
-    binary: Path, args: list[str], source: Path, keep: Path | None
-) -> dict[str, str]:
-    """What a conversion's output depends on: the command, the source, the samples, plink2."""
-    return {
-        "command": " ".join(args),
-        "source": source_checksum(source),
-        "keep": sha256(keep) if keep is not None else "",
-        "plink2": version(binary),
-    }
-
-
-def version(binary: Path) -> str:
-    out = subprocess.run([str(binary), "--version"], capture_output=True, text=True, check=False)
-    text = (out.stdout or out.stderr).strip()
-    if out.returncode != 0 or not text:
-        raise SystemExit(f"{binary} --version failed ({out.returncode}): {out.stderr[-500:]}")
-    return text.splitlines()[0].strip()
-
-
-def sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def write_rowid_pvar(pvar: Path, out: Path) -> int:

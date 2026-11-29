@@ -12,13 +12,15 @@ from typing import Any
 
 import numpy as np
 
+from opengwasdb.ld.build.conversion import version
+from opengwasdb.ld.build.record import sha256
 from test_panel import pcs as pc_file
 from test_panel import readme
 from test_panel.answers import Answers
 from test_panel.assemble import Panel
 from test_panel.params import Params
 from test_panel.roots import portable
-from test_panel.tools import plink2, sha256, version
+from test_panel.tools import plink2
 
 
 def write_data(

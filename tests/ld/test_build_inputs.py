@@ -95,13 +95,15 @@ def test_a_pvar_without_its_columns_is_refused(tmp_path: Path) -> None:
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
 
 
-@pytest.mark.parametrize("label", ["X", "chrX", "23", "MT", "chrY", "HLA-A"])
-def test_a_record_off_the_autosomes_is_refused(tmp_path: Path, label: str) -> None:
+@pytest.mark.parametrize("label", ["HLA-A", "chrUn_KI270302v1", "chrEBV"])
+def test_a_record_off_the_built_chromosomes_is_refused(tmp_path: Path, label: str) -> None:
+    """X, Y and MT are built with their ploidy (ADR 0109; `test_build_ploidy.py`); any other
+    label is refused, naming the record."""
     rows = chr22()
     last = int(rows[-1])
     record = fields(last)
     pgen = fx.write_fileset(tmp_path / "x", rows, lines=edited(rows, {last: [label, *record[1:]]}))
-    with pytest.raises(opengwasdb.ld.InputError, match="only autosomes") as refused:
+    with pytest.raises(opengwasdb.ld.InputError, match="autosomes, X, Y and MT only") as refused:
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
     assert record[2] in str(refused.value)
 

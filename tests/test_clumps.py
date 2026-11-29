@@ -398,7 +398,7 @@ def test_a_completed_store_whose_tier_has_no_imputed_is_refused(
     opened = open_ld_stores(EUR, reference_assembly="GRCh38")
     try:
         with pytest.raises(ClumpRefusal, match=r"p_5e_08.*no `imputed` array"):
-            compute_clumps(open_store(store), opened)
+            compute_clumps(open_store(store), opened, y_stores={})
     finally:
         for mapped in opened.values():
             mapped.store.close()

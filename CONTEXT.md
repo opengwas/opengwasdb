@@ -201,7 +201,7 @@ The Store-wide union of canonical variants referenced by its Analyses. Each vari
 A compact Store-local reference to a row in the Store Variant Table. It has no identity or stability guarantee outside its Store Release.
 
 **Variant Axis**:
-The Store Reader's view of a Store Release's variants: the Store Variant Table's rows by Variant Index, by identifier (CPRA from 0.4.0, ALID before, or rsID) and by position, answered from the **CPRA Search Index** (the **ALID Search Index** before 0.4.0), the rsID index and, from format 0.3.0, the position sidecar and the **`source_cpra` Sidecar** (the `source_alid` sidecar before 0.4.0), so from 0.3.0 a query reads no Variant Table (ADR 0105 §7). Every variant question a query asks goes through it (`opengwasdb.store_reader.variant_axis.VariantAxis`). A Hybrid release has one, shared: its **Dense Component** names its rows by `dense_to_shared.npy` into it (#472).
+The Store Reader's view of a Store Release's variants: the Store Variant Table's rows by Variant Index, by identifier (CPRA from 0.4.0, ALID before, or rsID) and by position, answered from the **CPRA Search Index** (the **ALID Search Index** before 0.4.0), the **rsid Index** and **Alias Index** (from 0.4.0; the string rsID index before), and, from format 0.3.0, the position sidecar and the **`source_cpra` Sidecar** (the `source_alid` sidecar before 0.4.0), so from 0.3.0 a query reads no Variant Table (ADR 0105 §7). Every variant question a query asks goes through it (`opengwasdb.store_reader.variant_axis.VariantAxis`). A Hybrid release has one, shared: its **Dense Component** names its rows by `dense_to_shared.npy` into it (#472).
 _Avoid_: Variant list, variant table (the **Store Variant Table** is the file).
 
 **CPRA Search Index**:
@@ -209,6 +209,18 @@ The sorted index a 0.4.0 Store Release keeps so a CPRA is found without a scan: 
 
 **ALID Search Index**:
 The sorted index a Store Release of the 0.3 series or earlier keeps so an ALID is found without a scan, with the Store Variant Table row each key names. From format 0.3.0 it is the variable-length ALID sidecar, which holds every ALID however long: each row's ALID whole, and a sorted prefix key per ALID with an exact compare on the full bytes, so a miss means "absent" (ADR 0105, #467). The 0.2 series kept fixed-width keys, each ALID NUL-padded to 32 bytes, and left out a wider ALID (only an indel can be one), which a reader then found by an exact scan of the Variant Table; `opengwasdb.store_reader.alid.is_indexable_alid` is that series' rule (issue #127). An LD Store keeps a fixed-width index over its own **Variant Set** (**ALID Index**, in the LD Stores section). Not the **Variant Index**, which is a row reference.
+
+**dbSNP rsid**:
+From format 0.4.0 a variant's rsid is the one **dbSNP** gives its CPRA, and no other (#524, ADR 0110; spec §4.0). A build joins each CPRA exactly to one dbSNP release's derived table (`opengwasdb derive-dbsnp-rsids`, `opengwasdb.variants.dbsnp`), whose rows are dbSNP's (site, ALT) pairs given their CPRAs by `to_cpra`. A variant dbSNP does not name has no rsid; a source's name is never read. A CPRA dbSNP gives two current rsids is a **dispute**: withheld, so the variant has none, and counted. The dbSNP release is a recorded build input, named in each 0.4.0 manifest as `provenance.dbsnp`, as the **Byte Genome** is. In the 0.3 series a build harvested its sources' names instead (ADR 0066).
+_Avoid_: source rsid, harvested name, for a 0.4.0 release; SNP id.
+
+**rsid Index**:
+The sorted index a 0.4.0 Store Release keeps so an rsid finds its rows by one binary search over integers: every named row's rs number as a uint32 (`rs1235` is 1235), non-decreasing, with its **Variant Index** beside it (`variant_rsid_index.npy`, `variant_rsid_index_rows.npy`, spec §4.0). Every named row is in it once, so inverted it is the record of each row's rsid. One rsid may name several rows, a multi-allelic site's. The 0.3 series kept a 24-byte string index instead (`variant_rsid_bytes.npy`, `variant_rsid_rows.npy`).
+_Avoid_: rsID alias index, for this one (the **Alias Index** is the merged names).
+
+**Alias Index**:
+A 0.4.0 Store Release's dbSNP merged → current rsid pairs, as integers sorted by the merged one, kept only where the current rsid is in the release's **rsid Index** (`variant_rsid_alias_merged.npy`, `variant_rsid_alias_current.npy`, spec §4.0). An rsid query the rsid Index misses does one search here, then one of the rsid Index, and the answer reports the translation (`RsidAlias`). A merge chain is followed to its end when the table is derived, so an alias is one search. The 0.2 series' `variant_aliases` table in `index.sqlite` is another thing.
+_Avoid_: synonym, old rsid; alias, for an rsid that names a row itself.
 
 **`source_cpra` Sidecar**:
 Each Store Variant Table row's `source_cpra`, kept beside the table from format 0.4.0 so no query reads the table for it (`variant_source_cpra_*.npy`, spec §4.0). A row its source observed on GRCh38 names its own CPRA; a lifted row names its source locus, `chrom:pos:R:A` on the source's assembly as the source spelt it, which is not normalised and is not a CPRA. It stores a one-byte state per row, as the 0.3 series' `source_alid` sidecar did: none (a panel row Reference Completion added, or two source variants that collided onto one row), the row's own key, or another value, whose text is held for those rows alone. In the 0.3 series the sidecar is the `source_alid` sidecar: each row's `source_alid`, the ALID its source spelt it by on the source's Reference Assembly, before liftover (ADR 0105 §8, #470). The 0.2 series keeps `source_alid` only in the table's eighth column.
@@ -300,6 +312,26 @@ An LD Store holds linkage disequilibrium (LD) per ancestry, in a form that can b
 **LD Store**:
 The published LD of one **Source Panel** on one **Reference Assembly**, after **PC Adjustment**: its **Near Band**, its **Far Pairs**, its **Partner Rows** (0.2.0), its **Variant Set**, its **ALID Index** and its provenance, one per (Source Panel, Reference Assembly) (ADR 0087). It holds no individual-level data. Its aggregate statistics, such as A1 frequencies beside the sample count, carry some risk of membership inference, which the decision to publish LD accepts (ADR 0087).
 _Avoid_: LD panel, LD Reference Panel — the engine's **LD Reference Panel** is the resource reference completion reads to impute, which an LD Store is not; LD matrix, which is one read of an LD Store.
+
+**Y Store**:
+An **LD Store** or a **Genotype Store** of chromosome Y alone, built from one ancestry's males, since only males carry Y and a store has one sample axis and one n (ADR 0109, decisions 5 and 14; HGDP+1kGP's ship as Genotype Stores). Clumping gives an Analysis's Y rows to its ancestry's Y Store and every other row to its ancestry's LD Store (`opengwasdb clump --ld-store-y`; store-format §18.1).
+_Avoid_: male LD Store, chrY panel.
+
+**Ploidy Zone**:
+How many copies of a position each sample carries, from the position alone: diploid (the autosomes and X's PARs, two in everyone), X-hemizygous (X outside its PARs: two in a female, one in a male), Y (Y outside its PARs: one, in males only) and MT (one in everyone). `opengwasdb.variants.ploidy` is the one owner of the zones and their GRCh38 bounds; the builder counts alleles over each zone's copies, so a male's X ALT counts once, and a completion block that crosses a zone boundary is refused (ADR 0109, decision 2).
+_Avoid_: ploidy region, sex chromosome mode.
+
+**Ploidy Record**:
+An LD Store's or Genotype Store's `variant_filters.ploidy`: the non-autosomes it holds, its males and females (null when any kept sample's sex is unknown), the male X coding (`"0/2"`), the X PARs, the haploid MAC floor and, for a converted Y or MT fileset, its **Conversion Record**'s counts (`conversions`). An autosomal store has none. Its keys are the `Ploidy` TypedDict (`opengwasdb.ld.format`); `provenance.ploidy` holds it to the chromosomes the store holds, and a **Y Store** is judged by it (ld-store §7, ADR 0109, decision 8).
+_Avoid_: sex record, ploidy metadata.
+
+**Conversion Record**:
+What `opengwasdb ld convert` writes beside a Y or MT fileset, `<prefix>.conversion.json`: the owner's rule and its thresholds, every step's drops (records by count, variants by ID, samples by IID) and the **Effective Keep** with its SHA-256. A build of the fileset copies its counts and hashes, never an IID, into the **Ploidy Record**, and refuses a Y or MT fileset that has none, or one converted for other samples (ADR 0109, decision 13).
+_Avoid_: conversion log — plink2's logs are not the record.
+
+**Effective Keep**:
+The samples a converted Y or MT fileset holds after the owner's rule, `<prefix>.keep`: for Y, the keep file's males less those the 2% male cut drops; for MT, the keep file less the samples with no chrM call. The Y or MT store is built with it, and a build with any other samples is refused, since the drops were counted over these (ADR 0109, decision 13).
+_Avoid_: the keep file — that is the panel's unrelated keep the conversion starts from.
 
 **Genotype Store**:
 A public Source Panel's existing pgen filesets plus a local sidecar holding its Variant Set, PC-adjustment data and provenance. LD is computed on the host with the same Pair Answers and Refusals as an LD Store; publishing the genotypes is a separate decision (owner, opengwas/ogld#18, 20–21 November 2026; ADR 0100). ogquery reads one, behind its `genotype` extra and from a local path only (opengwas/ogquery#11); opengwasdb builds and validates it, and `opengwasdb[ld-build]` installs that extra.

@@ -588,6 +588,15 @@ _VALIDATE_LD_STORE_OPTION = typer.Option(
     help=_LD_STORE_HELP + " Given, the clumps.reclump rule re-clumps a seeded sample.",
 )
 _CLUMP_LD_STORE_OPTION = typer.Option(..., "--ld-store", help=_LD_STORE_HELP)
+# ADR 0109: an ancestry's Y Store, the males-only LD or Genotype Store its Analyses' Y rows
+# are clumped against. Without one, Y rows are absent from the ancestry's LD Store and marked
+# so.
+_LD_STORE_Y_HELP = (
+    "ANCESTRY=PATH: the Y Store (a males-only LD Store or Genotype Store of chromosome Y) the Y "
+    "rows of the Analyses whose assigned_ancestry is ANCESTRY are clumped against; ANCESTRY "
+    "must also have an --ld-store (ADR 0109). Without one, their Y rows are marked absent."
+)
+_LD_STORE_Y_OPTION = typer.Option(None, "--ld-store-y", help=_LD_STORE_Y_HELP)
 _VALIDATE_SEED_OPTION = typer.Option(
     0,
     "--fidelity-seed",
@@ -598,30 +607,37 @@ _VALIDATE_SEED_OPTION = typer.Option(
 )
 
 
-def _ld_store_mapping(values: list[str] | None) -> dict[str, str]:
+def _ld_store_mapping(values: list[str] | None, option: str = "--ld-store") -> dict[str, str]:
     """`--ld-store ANCESTRY=PATH` values as a mapping; a malformed or repeated one is refused."""
     mapping: dict[str, str] = {}
     for value in values or []:
         ancestry, separator, location = value.partition("=")
         if not separator or not ancestry.strip() or not location.strip():
-            raise typer.BadParameter(f"--ld-store {value!r} is not ANCESTRY=PATH")
+            raise typer.BadParameter(f"{option} {value!r} is not ANCESTRY=PATH")
         if ancestry in mapping:
-            raise typer.BadParameter(f"--ld-store names {ancestry!r} twice")
+            raise typer.BadParameter(f"{option} names {ancestry!r} twice")
         mapping[ancestry] = location
     return mapping
+
+
+def _given_mapping(values: list[str] | None, option: str) -> dict[str, str] | None:
+    """`_ld_store_mapping`, or None when the option was not given."""
+    return _ld_store_mapping(values, option) or None
 
 
 @app.command("clump")
 def clump_command(
     store_path: Path,
     ld_store: list[str] = _CLUMP_LD_STORE_OPTION,
+    ld_store_y: list[str] | None = _LD_STORE_Y_OPTION,
 ) -> None:
     """Clump a 0.3.0 Store Release's 5e-8 tier in place: the Clumps, n_loci_5e8 and
     n_unclumped_5e8 (spec §18.1, ADR 0106). Prints what it did as JSON."""
     from opengwasdb.clumps import ClumpRefusal, clump_store
 
+    y_stores = _ld_store_mapping(ld_store_y, "--ld-store-y")
     try:
-        run = clump_store(store_path, _ld_store_mapping(ld_store))
+        run = clump_store(store_path, _ld_store_mapping(ld_store), y_stores)
     except ClumpRefusal as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
@@ -635,13 +651,14 @@ def validate_command(
     n_workers: int = _VALIDATE_WORKERS_OPTION,
     ld_store: list[str] | None = _VALIDATE_LD_STORE_OPTION,
     fidelity_seed: int = _VALIDATE_SEED_OPTION,
+    ld_store_y: list[str] | None = _LD_STORE_Y_OPTION,
 ) -> None:
     """Validate a local Store Release."""
 
     from opengwasdb.validation import validate_store
     result = validate_store(
-        store_path, n_workers=n_workers, ld_stores=_ld_store_mapping(ld_store) or None,
-        fidelity_seed=fidelity_seed,
+        store_path, n_workers=n_workers, ld_stores=_given_mapping(ld_store, "--ld-store"),
+        fidelity_seed=fidelity_seed, ld_stores_y=_given_mapping(ld_store_y, "--ld-store-y"),
     )
     if output_format is ReportFormat.json:
         # `findings` names the rule behind each record, and the skips beside the
@@ -2227,6 +2244,56 @@ def build_indexed_subset_command(
             "resolved_count": result.resolved_count,
             "absent_count": result.absent_count,
             "overflow_only": result.overflow_only.as_dict(),
+        }
+    )
+
+
+@app.command("derive-dbsnp-rsids")
+def derive_dbsnp_rsids_command(
+    vcf: Annotated[Path, typer.Argument(help="dbSNP's GRCh38 VCF (bgzipped, with its .tbi)")],
+    merged_json: Annotated[Path, typer.Argument(help="dbSNP's refsnp-merged.json.bz2")],
+    output: Annotated[Path, typer.Argument(help="The derived table's directory; must not exist")],
+    byte_genome: Annotated[
+        Path, typer.Option("--byte-genome", help="The GRCh38 byte genome CPRAs are formed on")
+    ],
+    workers: Annotated[int, typer.Option(help="Processes: one primary contig each")] = 8,
+) -> None:
+    """Derive the CPRA → rsid table and merged → current pairs a 0.4.0 build joins on (#524).
+
+    Each dbSNP row on GRCh38's 25 primary contigs is given its CPRA by ogquery's `to_cpra`
+    against BYTE_GENOME, one row per ALT; a CPRA dbSNP gives two current rsids is withheld
+    and listed, and a row that forms no CPRA, or one dbSNP spelt otherwise, is counted and
+    listed (ADR 0110). The table's provenance names the dbSNP files' checksums (the VCF's
+    index among them), the byte genome's sequence digest, the records dropped on each
+    contig that is not primary, each output file's SHA-256 and the commit that derived it.
+    An existing OUTPUT is never overwritten.
+    """
+    import shlex
+
+    from ogquery.genome import ByteGenomeError
+
+    from opengwasdb.store.convert import installed_commit
+    from opengwasdb.variants.dbsnp import DbsnpError, derive_dbsnp_rsids
+
+    arguments = [str(vcf), str(merged_json), str(output), "--byte-genome", str(byte_genome)]
+    command = shlex.join(
+        ["opengwasdb", "derive-dbsnp-rsids", *arguments, "--workers", str(workers)]
+    )
+    try:
+        derived = derive_dbsnp_rsids(
+            vcf, merged_json, byte_genome, output, command=command, version=__version__,
+            commit=installed_commit(), workers=workers,
+        )
+    except (FileExistsError, DbsnpError, ByteGenomeError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    provenance = derived.provenance
+    _echo_summary(
+        {
+            "path": str(derived.path),
+            "rows": provenance["rows"],
+            "disputes": provenance["derivation"]["counts"].get("disputes", 0),
+            "seconds": provenance["seconds"],
         }
     )
 

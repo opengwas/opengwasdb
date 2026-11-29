@@ -22,6 +22,7 @@ from opengwasdb.ld.format import NEAR_BP
 from opengwasdb.ld.store import layout
 from opengwasdb.store_reader.identity import AUTOSOMES, VariantNormalisationError
 from opengwasdb.variants.axis import alid_sort_key
+from opengwasdb.variants.ploidy import Zone, zones
 from opengwasdb.variants.sorted_spelling import sorted_identity
 from opengwasdb.variants.span_lift import CONTIG_OR_STRAND, reverse_complement, span_target
 
@@ -37,6 +38,10 @@ class SourceVariant:
     ref: str
     alt: str
     af: float
+
+
+#: The chromosomes Pan-UKB published LD for: the autosomes and non-PAR X (ADR 0101, ADR 0109).
+_IMPORTED = frozenset(AUTOSOMES) | {"X"}
 
 
 def text_input(path: Path) -> TextIO:
@@ -59,7 +64,7 @@ def _variant_rows(path: Path) -> Iterator[SourceVariant]:
     with text_input(path) as stream:
         for row in csv.DictReader(stream, delimiter="\t"):
             chrom, position = row["locus"].split(":")
-            if chrom not in AUTOSOMES:
+            if chrom not in _IMPORTED:
                 raise ValueError(f"{path}: unsupported chromosome {chrom}")
             alleles = json.loads(row["alleles"])
             if len(alleles) != 2:
@@ -185,6 +190,10 @@ def _target(row: SourceVariant, lift: Any, reference: str) -> LiftedVariant | st
     if isinstance(mapped, str):
         return mapped
     target, strand = mapped
+    if row.chrom == "X" and zones("X", [target + 1])[0] == Zone.DIPLOID:
+        # The source's X is non-PAR, its r hemizygous in males: never put it on a diploid PAR
+        # variant (ADR 0109).
+        return "liftover_into_par"
     alleles = _target_alleles(row, strand, target, reference)
     if isinstance(alleles, str):
         return alleles

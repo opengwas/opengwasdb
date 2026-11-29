@@ -79,8 +79,12 @@ variant_source_cpra_utf8.npy             (from 0.4.0)
 variant_source_cpra_offsets.npy          (from 0.4.0)
 variant_alid_bytes.npy     (0.2 and 0.1 only)
 variant_alid_rows.npy      (0.2 and 0.1 only)
-variant_rsid_bytes.npy     (to 0.3.0; 0.4.0's rsid indexes are #524's, §4.0)
+variant_rsid_bytes.npy     (to 0.3.0)
 variant_rsid_rows.npy      (to 0.3.0)
+variant_rsid_index.npy           (from 0.4.0: dbSNP's integer rsid index, §4.0)
+variant_rsid_index_rows.npy      (from 0.4.0)
+variant_rsid_alias_merged.npy    (from 0.4.0: the alias index, §4.0)
+variant_rsid_alias_current.npy   (from 0.4.0)
 regions.tsv            (Ragged only, optional)
 ```
 
@@ -113,8 +117,10 @@ genomic range, which the 0.2 and 0.1 series answer through the tabix index, the
 `source_alid` sidecar (from 0.3.0; §4) naming each row's pre-liftover ALID, which
 the 0.2 and 0.1 series hold in the table's `source_alid` column alone, and
 `variant_rsid_bytes.npy`/`variant_rsid_rows.npy` supporting rsid lookup
-(issue #109). The rsid pair is written by every layout and MAY be empty — a
-source that names no variants indexes none — but a release whose
+(issue #109), which from 0.4.0 are dbSNP's integer rsid index and the alias index
+(`variant_rsid_index*.npy`, `variant_rsid_alias_*.npy`, §4.0). The rsid files are
+written by every layout and MAY be empty — a source that names no variants, or from
+0.4.0 a release dbSNP names none of, indexes none — but a release whose
 `variants.tsv.gz` carries rsids and whose index does not is invalid (§20):
 every rsid lookup against such a release returns an empty result
 indistinguishable from a real absence.
@@ -136,7 +142,9 @@ ALID omitted this way stays reachable, resolved by exact scan over its position;
 an rsid omitted this way is not resolvable by name, which is why the widths are
 chosen from measured data and the omission is reported at build time. From 0.3.0
 the ALID index is the variable-length sidecar (§4), which indexes every ALID,
-however long, and omits none.
+however long, and omits none. From 0.4.0 the rsid index holds integers, and an rs
+number too wide for its uint32 is refused when dbSNP's table is derived, so no named
+row is ever left out of it (§4.0).
 
 A Ragged release MAY carry `regions.tsv`, the region table its build recorded:
 one row per region it kept rows for, of four kinds, of which only `cis` and
@@ -197,10 +205,11 @@ decisions (epic #450). The ticket that moved a component to its class is in the 
 | `data.zarr` `top_hits/<tier>/` `variant_index`, `analysis_index`, `analysis_offsets`, `z`, `se`, `eaf`, `imputed` (Top-Hit Index) | every release | Store Reader | read (accelerator) | — |
 | `data.zarr` `indexed_subsets/<name>/` | Dense, optional | Store Reader | read (accelerator, optional; §10b) | — |
 | `data.zarr` `rho/` | Dense, optional; a Hybrid's Dense Component, optional (`dense/data.zarr/rho`, with `overflow_only`); no release carries one | Store Reader | read, optional: ships only once the Store Reader reads it | #496 |
-| `data.zarr` `top_hits/p_5e_08/clumps/default/` `lead`, `r` (the Clumps, §18.1) | every layout, optional, from 0.3.0; no release carries them yet | validation, through the Store Reader's `TopHitTier.clumps` (#418); no query yet: the Top-Hit Query from #419 | read (accelerator, optional, with the LD Store it needs recorded; ADR 0106 §11): ships only once a query reads it (#419) | #418, #419, #420 |
+| `data.zarr` `top_hits/p_5e_08/clumps/default/` `lead`, `r` (the Clumps, §18.1) | every layout, optional, from 0.3.0; 15 published Stores carry them (OGS-00006, 00009, 00011–00017, 00024–00027, 00032 and 00033), clumped before #519 and so without `ld_stores_y`, which means their Y rows are absent (§18.1, ADR 0109 decision 5) | validation, through the Store Reader's `TopHitTier.clumps` (#418); no query yet: the Top-Hit Query from #419 | read (accelerator, optional, with the LD Store it needs recorded; ADR 0106 §11): ships only once a query reads it (#419) | #418, #419, #420 |
 | `data.zarr` `on_panel` (Reference Panel Membership) | Dense Reference-Completed | validator only | provenance | — |
 | `data.zarr` `top_hits/<tier>/abs_z`, `p_value` | every 0.2 release; none from 0.3.0 | validator only (0.2: `top_hits.abs_z` holds them to what `z` implies) | dropped: the validator recomputes them from `z` | #471 |
-| `variant_rsid_bytes.npy`, `variant_rsid_rows.npy` | every release | Store Reader (rsID lookup; from 0.3.0, inverted, a row's rsID) | read (and inverted, for the rsID of a row) | #469 |
+| `variant_rsid_bytes.npy`, `variant_rsid_rows.npy` | every release of the 0.3 series and earlier; none from 0.4.0 | Store Reader (rsID lookup; from 0.3.0, inverted, a row's rsID) | read (and inverted, for the rsID of a row) | #469 |
+| `variant_rsid_index.npy`, `variant_rsid_index_rows.npy` (the rsid index), `variant_rsid_alias_merged.npy`, `variant_rsid_alias_current.npy` (the alias index; §4.0) | every release from 0.4.0, in place of the string files; a Hybrid's root, not its Dense Component | no reader yet: specified for ogquery's 0.4.0 reader | read (the rsid index also inverted, for the rsid of a row) | #524 |
 | `variant_alid_bytes.npy`, `variant_alid_rows.npy` | every 0.2 release; none from 0.3.0 | Store Reader (0.2.x); validator | dropped: replaced by the variable-length ALID sidecar, which is read | #467 |
 | `variant_alid_utf8.npy`, `variant_alid_offsets.npy`, `variant_alid_keys.npy`, `variant_alid_order.npy` (the variable-length ALID sidecar, §4) | every release from 0.3.0 | Store Reader (`by_alid`, `lookup`, `identity_by_indices`); validator | read | #467 |
 | `variant_position.npy`, `variant_position_chromosomes.npy`, `variant_position_chromosome_offsets.npy` (the position sidecar, §4) | every release from 0.3.0 | Store Reader (`range_phewas`, `range`); validator | read | #468 |
@@ -265,12 +274,15 @@ gives, every value a JSON string unless the table says otherwise; none is ever `
 release of an earlier format MUST NOT carry `cpra_normal_form`: the key is absent, not
 `null`, and the release's form is derived from its stamp (§21.2). A Hybrid release
 declares `cpra_normal_form`, `provenance.reference_sequence` and `provenance.admission`
-in both manifests, its root's and its Dense Component's, each equal in the two.
+in both manifests, its root's and its Dense Component's, each equal in the two;
+`provenance.dbsnp` it declares in its root manifest alone, since its Dense Component
+carries no Variant Table (§16).
 
 | Field | Meaning |
 |---|---|
 | `cpra_normal_form` | `{"alleles": "ref_alt", "signed_for": "alt", "indels": "left_aligned", "sequence": {"assembly": "GRCh38", "digest": <sequence digest>}}`: three strings and `sequence`, an object of two strings. A 0.4.0 release holds exactly these values: its keys are CPRAs (§4.0), its statistics are signed for ALT (§5), and its indels are left-aligned against the sequence named. `sequence.assembly` equals `reference_assembly`. `sequence.digest` is the **sequence digest** defined below, 64 lower-case hex characters |
 | `provenance.reference_sequence` | The Byte Genome the build read (ogquery's `ogquery.genome`, ogquery ADR 0003), seven keys: `assembly`, equal to `reference_assembly`; `digest`, the sequence digest, equal to `cpra_normal_form.sequence.digest`; `sha256`, the lower-case hex SHA-256 of the Byte Genome's data file, its sidecar's `data_sha256`; `format` and `format_version`, the sidecar's, `"ogquery-byte-genome"` and `"1.0"` (a string, not a number); `path`, the data file as the build was given it, which is information, not identity; and `source`, an object, the sidecar's `provenance` copied whole (the FASTA it was derived from, with that file's SHA-256, who derived it and when) |
+| `provenance.dbsnp` | The dbSNP release the release's rsids were joined from (§4.0, ADR 0110), a recorded build input as `provenance.reference_sequence` is: an object of exactly seven keys, `build`, `reference`, `vcf`, `merged`, `table`, `variants` and `aliases`, whose types and values §4.0 defines. A Hybrid's root manifest carries it and its Dense Component's does not |
 | `provenance.admission` | The build's Association Admission totals (ADR 0072), so the release itself says what forming its CPRAs dropped: `{"rules": <string>, "dropped": {<reason>: <integer>, …}}`. `rules` names the rule set the build applied, `"admission/17"` or a later one. `dropped` has one key per reason of that rule set and no other, each a JSON integer of at least `0`: the rows dropped for that reason, summed over every Analysis. The full record stays beside the release (ADR 0072, D8); this restates its totals. A Reference Completion keeps its source's |
 
 **The sequence digest** (ADR 0108 §9) is the SHA-256, in lower-case hex, of one ASCII
@@ -494,15 +506,110 @@ source reached, #261), or one two lifted loci collided onto, has none: state 0 i
 sidecar, `.` in the Variant Table and a resolved row, `None` in `variants_table()`, as
 0.3.0's `source_alid` (§4.1).
 
-**rsids.** 0.4.0's rsid index and its alias index are specified by #524, in the same
-format step: a variant's rsid is dbSNP's, joined on its CPRA, held as an integer, and a
-merged rsid finds its variant through the alias index. This section's 0.3.0 rsid text
-(the 24-byte `variant_rsid_bytes.npy`/`variant_rsid_rows.npy` and the harvest of the
-sources' names, §4.1) stands for 0.3.0 and is being replaced by #524's.
+**rsids** (issue #524, [ADR 0110](../adr/0110-rsids-come-from-dbsnp-joined-on-the-cpra.md)).
+A 0.4.0 release names each variant by the rsid **dbSNP** gives its CPRA, and by no
+other. It replaces 0.3.0's harvest of the sources' names and its 24-byte string index
+(§1, §4.1), which stand for 0.3.0 alone.
+
+- **The join.** A build joins each variant's CPRA, exactly, to one dbSNP release: the
+  table `opengwasdb derive-dbsnp-rsids` derives from dbSNP's GRCh38 VCF and its
+  `refsnp-merged.json.bz2`, given by `--dbsnp PATH` (`opengwasdb.variants.dbsnp` is the
+  one owner of the join). The table has one row per dbSNP (site, ALT) on the 25 primary
+  contigs, each CPRA formed by `to_cpra` with dbSNP's REF declared, against the Byte
+  Genome, so a CPRA dbSNP spells another way (a multi-allelic record's shared padding,
+  a delins's padding base) meets the Store's CPRA. A variant whose CPRA the table holds
+  takes its rsid; one it does not hold has **no rsid**. A source's name (a GWAS-VCF
+  `ID`, a Column Map's `rsid`, FinnGen's `rsids`) and a Variant Reference's are never
+  read for it: one rule, and no name that is not dbSNP's.
+- **A dispute.** A CPRA dbSNP gives two current rsids names no variant. The table
+  withholds it and lists it; the variant has no rsid, and the build counts it
+  (`provenance.dbsnp.variants.disputed`, below).
+- **One dbSNP release per release.** Every build that writes 0.4.0, and every
+  `complete-*`, MUST be given the table, and MUST refuse to run without it before
+  reading a source, naming the option. Each MUST refuse a table whose provenance names
+  a sequence digest other than the Byte Genome's (§2), naming both. A Reference
+  Completion MUST refuse a table whose dbSNP files' SHA-256s are not its source's
+  `provenance.dbsnp`'s, so every row of a release is named from one dbSNP release.
+
+**The rsid index** gives each named row by its rs number, as an integer (`rs1235` is
+1235). Two files, always both, one-dimensional arrays of one length, which MAY be zero:
+
+| File | dtype | Holds |
+|---|---|---|
+| `variant_rsid_index.npy` | `<u4` (uint32) | one rs number per named row, non-decreasing |
+| `variant_rsid_index_rows.npy` | `<i4` (int32) | each entry's Store-local Variant Index; rising among the entries of one rs number |
+
+Every row that has an rsid is in the index exactly once, and a row that has none is
+not. The index is the one record of a row's rsid: the Variant Table's `rsid` column,
+`variants_table()` and resolved rows give it as `rsN`, and a row the index does not
+name as `.` (`None` in `variants_table()`); a reader inverts the index to name rows as
+0.3.0's reader does (§4.1). One rsid MAY name several rows, a multi-allelic site's, and
+§4.1's two contracts for that hold. The width is uint32 (ADR 0110): dbSNP 157's largest
+rs number, 2,552,305,714, is 59% of uint32's 4,294,967,295. A larger rs number is
+refused when the table is derived (`RsidTooWide`), never truncated; widening the index
+is a format change.
+
+**The alias index** lets an rsid dbSNP has merged find its variant. Two files, always
+both, one-dimensional arrays of one length, which MAY be zero:
+
+| File | dtype | Holds |
+|---|---|---|
+| `variant_rsid_alias_merged.npy` | `<u4` | merged rs numbers, each at least 1, strictly rising |
+| `variant_rsid_alias_current.npy` | `<u4` | each one's current rs number, at least 1 |
+
+The pairs are dbSNP's merged → current pairs, each merge chain followed to the rsid it
+ends at (`a → b → c` is held as `a → c` and `b → c`; a chain that branches, cycles or
+passes through a record naming other than one target, or naming rs0, is refused when the
+table is derived; a chain of any length that ends is followed to its end; ADR 0110), kept
+exactly where the current rsid is in this release's rsid
+index. No merged rs number is itself in the rsid index: dbSNP's VCF names it live, so it
+is a name, and the table drops the pair.
+
+**An rsid query.** An identifier that is not a CPRA is an rsid when it is `rs` and a
+decimal number with no leading zero, as dbSNP spells one; any other is refused as
+`MalformedIdentity`, naming it. An rsid is looked up by integer, never by string:
+
+1. One binary search of `variant_rsid_index.npy`. Where it finds the number, the
+   answer is its rows.
+2. Otherwise one binary search of `variant_rsid_alias_merged.npy`. Where it finds the
+   number, its current rs number is searched in the rsid index (which, by
+   `variant_table.rsid_alias_index`, holds it) and the answer is that number's rows,
+   **with the translation reported**.
+3. Otherwise there is no row and no diagnostic (an absent rsid, above). A number past
+   uint32's range is absent.
+
+A translation is reported as an `RsidAlias` record of three fields: `identifier` (`str`,
+as asked), `rsid` (`str`, `rsM`, the current rsid answered) and `release_id` (`str`).
+An `Associations` answer carries its translations as `aliases`, a tuple in the order
+asked, empty when there are none. `variants()` issues each as an `RsidAliasWarning`, a
+`UserWarning` subclass holding the record as `alias`, through `warnings.warn` and the
+log. The CLI's resolved output prints each to stderr, one line naming its three fields;
+`query --format json` keeps §19's stdout, the array of associations, and prints each to
+stderr as one JSON object, `{"kind": "rsid_alias", "identifier": …, "rsid": …,
+"release_id": …}`, in the shape §19 gives for every 0.4.0 diagnostic. A row answered
+carries its current rsid, never the merged one asked.
+
+**`provenance.dbsnp`.** A 0.4.0 release's manifest names the dbSNP release it was named
+from, as a recorded build input, as `provenance.reference_sequence` names the Byte
+Genome (§2). An object of exactly seven keys, none `null`:
+
+| Key | Holds |
+|---|---|
+| `build` | string: dbSNP's build, its VCF header's `##dbSNP_BUILD_ID` (`"157"`) |
+| `reference` | string: its VCF header's `##reference` (`"GRCh38.p14"`) |
+| `vcf` | object: `name` (the file's name, `"GCF_000001405.40.gz"`), `bytes` (integer), `md5` and `sha256` (lower-case hex) |
+| `merged` | object: the same four keys for `refsnp-merged.json.bz2` |
+| `table` | object: `format` (`"opengwasdb-dbsnp-rsids"`), `format_version` (integer, `1`) and `sequence_digest`, equal to `cpra_normal_form.sequence.digest` |
+| `variants` | object: `named`, `absent` and `disputed`, integers of at least `0` summing to the release's variant count; `named` is the rsid index's length |
+| `aliases` | integer: the alias index's length |
+
+A Hybrid declares it in its root manifest; its Dense Component, which carries no
+Variant Table (§16), declares none.
 
 **A Variant Reference** for a 0.4.0 build is declared `#opengwasdb-variant-reference`,
 a tab, `2`: every key in it is a CPRA. An artifact's columns are version 1's with
-`alid` as `cpra` and `a1`, `a2` as `ref`, `alt` (#524 states its `rsid` column); its
+`alid` as `cpra` and `a1`, `a2` as `ref`, `alt`, and no `rsid` column, since a 0.4.0
+build names its variants from dbSNP (above); its
 `reoriented_keys` lists the routed source keys whose statistics, as their source signs
 them, are for the CPRA's REF, so a build routed by it flips them (§5). A reader refuses
 a version-2 key that is not normal by shape, naming its row. A 0.4.0 build
@@ -538,7 +645,8 @@ align their own tables to CPRA first, with #518's tool. On a 0.4.0 release:
   order asked, empty when there are none. `variants()` keeps its `dict` answer (§19) and
   issues each as a `VariantMissWarning`, a `UserWarning` subclass holding the record as
   `miss`, through `warnings.warn` and the log. The CLI's resolved output prints each to
-  stderr, one line naming its six fields, and its JSON output lists them as `misses`.
+  stderr, one line naming its six fields; `query --format json` prints each to stderr as
+  one JSON object of `kind` `"variant_miss"`, in the shape §19 gives.
 
 **Reading §4.1 for 0.4.0.** §4.1 is the 0.3 series' text. Its rules hold for 0.4.0 under
 these names: ALID is CPRA, `source_alid` is `source_cpra`, and each `variant_alid_*` and
@@ -976,9 +1084,9 @@ a single variant MUST resolve to the lowest Store-local Variant Index among
 them. Neither may silently pick an arbitrary one.
 
 Where a build obtains the `rsid` column, and what wins when inputs disagree,
-is part of the contract (issue #255). *This is the 0.3 series' rule, being replaced
-by #524's for 0.4.0* (§4.0): there a variant's rsid is dbSNP's, joined on its CPRA,
-and no source's name is harvested.
+is part of the contract (issue #255). *This is the 0.3 series' rule; 0.4.0 replaces it*
+(§4.0, ADR 0110): there a variant's rsid is dbSNP's, joined on its CPRA, and no source's
+name is harvested.
 
 - A build that reads its sources (a two-pass build, or a single-pass build
   whose reference names no variants) takes the **first non-empty** rsid a
@@ -2912,6 +3020,17 @@ If EAF is emitted for imputed associations, the LD Reference Panel MUST provide 
 
 The Store Release reference assembly MUST match the LD Reference Panel reference assembly.
 
+**X, Y and MT blocks** (ADR 0109). A panel MAY hold blocks under `ld_dir/{ancestry}/X/`, `Y/` and
+`MT/`. Each block MUST lie in one ploidy zone (`opengwasdb.variants.ploidy`): GRCh38's PAR1
+(X:10,001–2,781,479) and PAR2 (X:155,701,383–156,030,895) each in their own blocks, apart from
+non-PAR X. A completion MUST refuse, when it reads it, a block whose extent crosses a PAR boundary,
+or a Y block whose extent holds one of Y's PARs (Y:10,001–2,781,479, Y:56,887,903–57,217,415), whose
+variants are on X, naming the block: the SE model scales by 2·EAF·(1 − EAF), a factor that cancels within a block only
+when every variant in it carries one ploidy model. A PAR variant is on `X`, never under a PAR label.
+A block's `EAF` on X, Y or MT is the frequency over allele copies — a male's non-PAR X counts once,
+every Y and MT copy once — and its LD is computed with a male's one X copy coded 0/2. A Y block is
+estimated from males alone.
+
 **Completing a 0.4.0 release** (*introduced in 0.4.0*, ADR 0108 §7–§8): every panel
 row's key is formed by `to_cpra` against the Byte Genome the release names (§2), its
 `REF` column or indel-reference table as the declared reference, so a panel SNV whose
@@ -3263,6 +3382,17 @@ to `LDStore.clump` (`ogquery.ld.query.ldstore`, ld-store §9) against its ancest
 Store, at r2 equal to that store's recorded `t_far` and kb 10,000 (W = 10,000,000 bp): a row
 joins a lead at r̂² > r2 and d < W, plink2's edges.
 
+- **Y Store.** The mapping may also give an ancestry a Y Store (`opengwasdb clump --ld-store-y
+  ANCESTRY=PATH`; ADR 0109 decisions 5 and 14): a males-only LD Store **or Genotype Store**
+  holding chromosome Y alone, since a store has one sample axis and one n (HGDP+1kGP's Y Stores
+  are Genotype Stores). `ld_stores_y` records its `kind`. Its Analyses' chromosome Y rows are given to the Y Store,
+  at r2 equal to its `t_far`, and every other row to the ancestry's LD Store; a clump never
+  crosses a chromosome, so the two never meet. The step refuses a Y Store for an ancestry it maps
+  no LD Store to, one whose `variant_filters.ploidy` does not record chromosomes `["Y"]` and no
+  female (ld-store §7), and one whose `r_scale` is not its ancestry's LD Store's, so an Analysis's
+  r codes keep one scale (*`r`*, below). Without a Y Store, Y rows are absent from the LD Store,
+  which holds no Y, and are marked −1.
+
 - **Order.** |z| descending, ties by Store Variant Index ascending; never raw p, which
   underflows to 0 past |z| ≈ 38. A 0.3.0 tier stores `z` and no `abs_z` (§18), so |z| is taken
   from `z` through `top_hits.recomputed_abs_z_and_p` (`opengwasdb/top_hits.py`), the |z|
@@ -3309,7 +3439,7 @@ joins a lead at r̂² > r2 and d < W, plink2's edges.
 | value | meaning |
 |---|---|
 | k ≥ 0 | the offset of the row's Clump Lead in its Analysis's clump slice; its own offset when the row is a Clump Lead |
-| −1 | **absent**: an observed row of a clumped Analysis whose variant the LD Store does not hold (an Absent variant, ld-store §8), off its Variant Set or not a variant it spells; chromosome X, Y and MT rows of an autosomal LD Store among them |
+| −1 | **absent**: an observed row of a clumped Analysis whose variant the LD Store does not hold (an Absent variant, ld-store §8), off its Variant Set or not a variant it spells; chromosome X, Y and MT rows of an autosomal LD Store among them, and the Y rows of an ancestry with no Y Store |
 | −2 | **imputed**: an imputed row of a clumped Analysis; never clumped, since an imputed z comes from the observed ones through LD |
 | −3 | **ambiguous**: an observed row whose identity is ambiguous (above) |
 | −4 | **not clumped**: every row, observed or imputed, of an Analysis that was not clumped |
@@ -3343,6 +3473,7 @@ Hybrid's two components each record their own rows' counts.
 | `join` | string | `"r2_gt_distance_lt"`: r̂² > r2 and d < W (ld-store §9) |
 | `markers` | object | `{"absent": -1, "imputed": -2, "ambiguous": -3, "not_clumped": -4}` |
 | `ld_stores` | object | one entry per Assigned Ancestry clumped, keyed by its `assigned_ancestry` value (below) |
+| `ld_stores_y` | object, optional | one entry per ancestry given a Y Store, keyed as `ld_stores` is: the Y Store's identity (below); `{}` where none was given. The step always writes it (from #519). A group without it, as the 15 Stores clumped before #519 are, was clumped with no Y Store: its Y rows are absent, which `clumps.greedy` holds (ADR 0109, decision 5) |
 | `not_clumped` | object | the Analyses not clumped, by reason: `no_assigned_ancestry` (int, a blank `assigned_ancestry`) and `no_ld_store` (object: per `assigned_ancestry` value the mapping did not hold, the count of its Analyses, an int) |
 | `opengwasdb` | string | the package version that wrote the component, the LD engine included |
 | `created_at` | string | ISO 8601 UTC |
@@ -3372,6 +3503,10 @@ itself; LD Stores have no release id (ADR 0106 §4).
 | `rows_absent` | int | of those, rows marked −1 |
 | `rows_ambiguous` | int | rows of this component marked −3 |
 | `indel_rows_by_sorted_spelling` | int | of `rows_clumped`, indel rows looked up by a sorted spelling an insertion and a deletion share |
+
+An `ld_stores_y` entry holds the keys of an `ld_stores` entry from `name` to `r2`, read the same
+way from the Y Store, and no row counts: the ancestry's `ld_stores` entry counts every row of its
+Analyses, the Y rows among them. Its `r2` is the r² its Y rows were clumped at, its own `t_far`.
 
 **Reading.** The Store Reader reads the Clumps, `TopHitTier.clumps` beside `TopHitTier.read`
 (`ogquery/top_hits.py`), which reads the tier they are parallel to: `lead`, `r`
@@ -3474,6 +3609,24 @@ The output is RFC 8259 JSON, so it never holds `NaN` or `Infinity` as a bare
 token. A cell that is not there is `null`, and ±inf is the string `"Infinity"`
 or `"-Infinity"`, because an infinite value is a value (§15) and a `null`
 would be indistinguishable from the missing cell beside it (issue #394).
+
+**A 0.4.0 query's diagnostics in JSON** (issues #517, #524). `query --format json`
+prints the same stdout on a 0.4.0 release as on every other: the array above, one object
+per association, `[]` when there is none. A diagnostic is not an association, so it is
+never an element of that array, and the answer has no other top-level shape. Each
+`RsidAlias` and `VariantMiss` (§4.0) is printed to **stderr** as one line holding one
+JSON object, in the order the identifiers were asked, aliases and misses interleaved as
+they arose:
+
+| `kind` | The other keys, in this order |
+|---|---|
+| `"rsid_alias"` | `identifier` (string, as asked), `rsid` (string, `rsM`), `release_id` (string) |
+| `"variant_miss"` | `identifier` (string), `release_id` (string), `reason` (string, `"swapped_alleles"` or `"indel_absent"`), `cpra` (string or `null`), `variant_index` (integer or `null`), `cpra_normal_form` (the release's `cpra_normal_form` object, §2) |
+
+Every key is present on every line; a `null` is a field §4.0 gives as `None`. A line that
+is not such an object is the log's, never a diagnostic. A query with no diagnostic
+prints none. The resolved TSV prints the same diagnostics to stderr as text (§4.0). A
+release of the 0.3 series or earlier gives neither diagnostic.
 
 A `null` `eaf` therefore says the frequency is not available, not that the
 association is: `association_status` says the association is `missing`. An
@@ -3823,12 +3976,12 @@ change to this table, which the test suite holds to the registry, in its order.
 | `top_hits.eaf` | grid, sequence | fold | every tier cell's EAF equals the decoded plane's |
 | `top_hits.complete` | grid, sequence | fold | a tier holds every cell whose \|z\| clears its cutoff |
 | `clumps.declared` | release | check | the manifest declares `clumps` exactly when a 5e-8 tier holds `clumps/default/`, in each component of a Hybrid alike; `default` is the only configuration; the release is 0.3.0; `analyses.tsv` has `n_loci_5e8` and `n_unclumped_5e8` exactly when it declares `clumps`. Catches the group an interrupted step leaves undeclared, columns without the arrays they count, and Clumps on a release of a format no clumping step writes |
-| `clumps.structure` | grid, sequence | check | `lead` is `int32` and `r` `int16`, each as long as the tier and its attribute's `tier_rows` (a rewritten tier takes `clumps/` with it, `write_index`; this rule catches arrays copied in beside a tier of another length); the `clumps` attribute holds every key §18.1 requires, `kb` 10000, the markers §18.1 lists, and each `ld_stores` entry's `r2` equal to its `t_far` and its `reference_assembly` equal to the release's. Catches a dropped row, a tier rewritten under old arrays, and a threshold, window or assembly other than the configuration's |
+| `clumps.structure` | grid, sequence | check | `lead` is `int32` and `r` `int16`, each as long as the tier and its attribute's `tier_rows` (a rewritten tier takes `clumps/` with it, `write_index`; this rule catches arrays copied in beside a tier of another length); the `clumps` attribute holds every key §18.1 requires, `kb` 10000, the markers §18.1 lists, and each `ld_stores` entry's `r2` equal to its `t_far` and its `reference_assembly` equal to the release's; `ld_stores_y`, where it is there, is an object, and each of its entries holds an `ld_stores` entry's identity keys, with `r2` equal to its `t_far`, the release's assembly, an `ld_stores` entry for its ancestry and that entry's `r_scale` (ADR 0109). Catches a dropped row, a tier rewritten under old arrays, a threshold, window or assembly other than the configuration's, and a Y Store that could not have clumped its ancestry's Y rows |
 | `clumps.markers` | grid, sequence | check | within each clumped Analysis, −2 exactly on the tier's imputed rows; −3 exactly on the rows whose variant is an indel sharing its sorted spelling with another variant of the shared Variant Axis; `r` is −32768 exactly where `lead` is negative, and within ±`r_scale` elsewhere. Catches an imputed row clumped, an ambiguous indel looked up, and a marked row given an r |
-| `clumps.greedy` | release | check | every row with lead L ≥ 0 names a row L of its Analysis's clump slice (across both components of a Hybrid, so a release rule) with `lead[L] = L`, observed, preceding it by \|z\| (from `z`) descending then shared Store Variant Index, on its chromosome and less than 10,000,000 bp away; a lead's `r` is +`r_scale`; a member's (`r` / `r_scale`)² exceeds its entry's `r2`. Catches a lead weaker than its member, which ordering by raw p gives where p underflows, and a member outside the window or under r2 |
+| `clumps.greedy` | release | check | every row with lead L ≥ 0 names a row L of its Analysis's clump slice (across both components of a Hybrid, so a release rule) with `lead[L] = L`, observed, preceding it by \|z\| (from `z`) descending then shared Store Variant Index, on its chromosome and less than 10,000,000 bp away; a lead's `r` is +`r_scale`; a member's (`r` / `r_scale`)² exceeds its entry's `r2`, on Y its ancestry's `ld_stores_y` entry's where it has one; and no Y row is clumped (lead ≥ 0) for an ancestry with no `ld_stores_y` entry, `ld_stores_y` absent included. Catches a lead weaker than its member, which ordering by raw p gives where p underflows, and a member outside the window or under r2 |
 | `clumps.ancestry` | release | check | an Analysis's rows are all −4 exactly when its `assigned_ancestry` is blank or not a key of `ld_stores`, and its `n_loci_5e8` and `n_unclumped_5e8` are blank exactly then; `not_clumped` counts those Analyses by reason. Catches an Analysis with no LD Store counted as 0, and one with an LD Store left unclumped |
 | `clumps.counts` | release | check | for each clumped Analysis, `n_loci_5e8` equals its rows whose `lead` is their own offset and `n_unclumped_5e8` its rows marked −1 or −3, both non-negative integers with `n_loci_5e8 + n_unclumped_5e8 ≤ n_hits_5e8`; a Hybrid's, in its one `analyses.tsv`, count both components' rows; each entry's `rows_absent` and `rows_ambiguous` equal the markers' counts. Catches counts that disagree with the arrays they count, imputed rows counted as unclumped, a Hybrid that counts one component, and more loci than hits |
-| `clumps.reclump` | grid, sequence | check | runs only when `validate` is given the LD Stores (`--ld-store ANCESTRY=PATH`), and is recorded as not run otherwise, which is not a pass. Each given store's recomputed `provenance_sha256` equals its entry's; and for a seeded sample of clumped Analyses (at most 25 of those whose ancestry was given, drawn with the run's fidelity seed, `validate --fidelity-seed`, 0 unless given), clumped again from that LD Store as §18.1 says, `lead` and `r` agree row for row. The finding names the seed and the sample. It re-clumps with the step's own code (`opengwasdb.clumps.compute_clumps`), so it catches arrays changed after they were written, or clumped against another LD Store, not a defect in the step itself, which would write and re-derive the same wrong arrays; `clumps.greedy` and the tests' independent re-clump are the checks of the step. Catches the wrong LD Store, an absent row made its own lead, a present row marked absent, and a sign not flipped where a translated indel's A1 swaps |
+| `clumps.reclump` | grid, sequence | check | runs only when `validate` is given the LD Stores (`--ld-store ANCESTRY=PATH`, and each recorded Y Store with `--ld-store-y ANCESTRY=PATH`), and is recorded as not run otherwise, which is not a pass. An ancestry whose recorded Y Store is not given is not re-clumped, and the finding says so. Each given store's recomputed `provenance_sha256` equals its entry's; and for a seeded sample of clumped Analyses (at most 25 of those whose ancestry was given, drawn with the run's fidelity seed, `validate --fidelity-seed`, 0 unless given), clumped again from that LD Store as §18.1 says, `lead` and `r` agree row for row. The finding names the seed and the sample. It re-clumps with the step's own code (`opengwasdb.clumps.compute_clumps`), so it catches arrays changed after they were written, or clumped against another LD Store, not a defect in the step itself, which would write and re-derive the same wrong arrays; `clumps.greedy` and the tests' independent re-clump are the checks of the step. Catches the wrong LD Store, an absent row made its own lead, a present row marked absent, and a sign not flipped where a translated indel's A1 swaps |
 | `by_variant.sample` | sequence | check | sampled index cells hold the codes and exact values the sequence holds |
 | `completion.quality_table` | grid, sequence | check | the `completion_quality` table is complete and names real Analyses |
 | `completion.n_missing_column` | grid, sequence | check | `analyses.tsv` carries `completion_n_imputed_total` and `completion_n_missing_total`; the rules judging each total skip a table without it |
@@ -3899,13 +4052,18 @@ Variant Table (§16), is judged by the `manifest.*` rules alone.
 | `variant_table.source_cpra` | release | fold | a release whose manifest records a lift has at least one row with a `source_cpra`, as `variant_table.source_alid` requires of 0.3.0; and a release whose manifest records no lift has no state-2 row, since a GRCh38 source's row names its own CPRA (§4.0). In place of `variant_table.source_alid` |
 | `variant_table.ref_alt` | release | check | runs only when `validate --byte-genome PATH` names a Byte Genome whose computed sequence digest is the release's `cpra_normal_form.sequence.digest`; one with another digest fails the rule, naming both; without one it is recorded as not run, which is not a pass. For a sample of rows drawn with the run's fidelity seed (`validate --fidelity-seed`; every row of a release of up to 1,000,000, else 1,000,000), each row's REF is the bases the sequence carries at its position. Witnesses `ref_mismatch`, `allele_not_reference`, `indel_reference_mismatch` and `lift_reference_mismatch` |
 | `variant_table.indel_left_aligned` | release | check | runs exactly when `variant_table.ref_alt` runs, after it. For a sample of indel rows drawn with the same seed (every indel row of a release of up to 100,000, else 100,000), `normalise_indel` returns each row's CPRA unchanged: no indel can shift further left |
+| `manifest.dbsnp` | release | check | `provenance.dbsnp` (§4.0) is present and holds exactly its seven keys, each of its JSON type, the checksums 32 (`md5`) and 64 (`sha256`) lower-case hex characters; `table.sequence_digest` equals `cpra_normal_form.sequence.digest`; `variants`' `named`, `absent` and `disputed` and `aliases` are each a JSON integer of at least `0` (a negative count fails even where the three sum right), the three sum to the release's variant count, `named` equals `variant_rsid_index.npy`'s length and `aliases` equals `variant_rsid_alias_merged.npy`'s. On a Hybrid's Dense Component the entry's absence passes, and carrying it fails the rule. After `manifest.cpra_normal_form` |
+| `variant_table.rsid_integer_index` | release | fold | **the index is sorted and complete** (§4.0): both files present, one-dimensional, `<u4` and `<i4`, of one length; the rs numbers non-decreasing, each at least 1, and the rows strictly rising within one rs number; every row a Variant Index of the release, none twice; and the index, inverted, names each row by the rsid the Variant Table gives it (`rsN`) and a row the table gives none (`.`) by none. A failure names the first entry or row out of place. In place of `variant_table.rsid_index` and `variant_table.rsid_rows`, which are not judged on 0.4.0 |
+| `variant_table.rsid_alias_index` | release | fold | both files present, one-dimensional, `<u4`, of one length; the merged rs numbers strictly rising, and every merged and current rs number at least 1, since rs0 is no rsid and §4.0's query spells none; **every alias's current rsid is in the Store**: each current rs number is in `variant_rsid_index.npy`, so an alias always finds a row; and no merged rs number is in it, so a name is never also an alias. A failure names the pair |
+| `variant_table.rsid_dbsnp` | release | check | runs only when `validate --dbsnp PATH` names a derived table whose `vcf` and `merged` SHA-256s and sequence digest are `provenance.dbsnp`'s; another table fails the rule, naming both; without one it is recorded as not run, which is not a pass. For a sample of rows drawn with the run's fidelity seed (every row of a release of up to 1,000,000, else 1,000,000), each row's rsid is the table's for its CPRA, and none where the table holds none or withholds it; and the alias index is exactly the table's pairs whose current rsid is in the rsid index. Witnesses a name that is not dbSNP's |
 
 Two registered rules change what they judge from 0.4.0: `manifest.format_stamp` fails a
 release stamped 0.4.0 without `cpra_normal_form`, and one of an earlier stamp that
 carries it (ADR 0108 §8), which is the one check that a release before 0.4.0 carries
 none; `clumps.declared` accepts a 0.4.0 release as it accepts a 0.3.0 one
 (§18.1). `variant_table.alid_index`, `variant_table.rsid_index` and
-`variant_table.rsid_rows` are 0.3's; #524 states the rsid rules of 0.4.0.
+`variant_table.rsid_rows` are 0.3's; the four rsid rules above are 0.4.0's (issue #524,
+ADR 0110).
 
 ### 20.1 Validation and inspection CLI interface
 
@@ -4687,7 +4845,7 @@ command is renamed.
 | `variant_source_alid_state.npy` | `variant_source_cpra_state.npy` | the `source_cpra` sidecar |
 | `variant_source_alid_utf8.npy` | `variant_source_cpra_utf8.npy` | the `source_cpra` sidecar |
 | `variant_source_alid_offsets.npy` | `variant_source_cpra_offsets.npy` | the `source_cpra` sidecar |
-| `variant_rsid_bytes.npy`, `variant_rsid_rows.npy` | #524's integer rsid index and alias index | rsid lookup (§4.0) |
+| `variant_rsid_bytes.npy`, `variant_rsid_rows.npy`; Validation Rules `variant_table.rsid_index`, `variant_table.rsid_rows` | `variant_rsid_index.npy`, `variant_rsid_index_rows.npy` (dbSNP's integer rsid index) and `variant_rsid_alias_merged.npy`, `variant_rsid_alias_current.npy` (the alias index); the manifest's `provenance.dbsnp`; Validation Rules `variant_table.rsid_integer_index`, and the new `variant_table.rsid_alias_index`, `variant_table.rsid_dbsnp` and `manifest.dbsnp` | rsid lookup (§4.0, ADR 0110). **Meaning changes**: a row's rsid is dbSNP's for its CPRA, not its sources', and a merged rsid finds its variant through the alias index, which the answer reports |
 | `variant_table.alid_sidecar` | `variant_table.cpra_sidecar` | Validation Rule (§20.0a) |
 | `variant_table.source_alid_sidecar` | `variant_table.source_cpra_sidecar` | Validation Rule |
 | `variant_table.source_alid` | `variant_table.source_cpra` | Validation Rule |

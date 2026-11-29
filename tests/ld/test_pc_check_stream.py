@@ -210,7 +210,7 @@ def test_the_build_s_pass_reads_windows_and_finds_the_whole_scan(
 
     monkeypatch.setattr(Genotypes, "rows", spy)
     settings = Settings("test-panel", 20, None, True, threads=3)
-    found = variant_set(plan.filesets, settings, plan.samples.n)
+    found = variant_set(plan.filesets, settings, plan.sexes)
     assert asked, "the pass read no window"
     assert max(asked) <= thin
     # The expected scan: every kept variant's genotypes in memory, in the Variant Set's order.
