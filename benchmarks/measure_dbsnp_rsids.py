@@ -13,12 +13,14 @@ every other Store's indel names its reference first, ADR 0079), exactly as
 gives it, through ogquery's owner rather than `measure_ref_alt`'s classification:
 
 - an SNV or substitution: `to_cpra` with no reference declared (the ALID's alleles are
-  sorted); SNVs in bulk, one `ByteGenome.bases` gather per contig, which is the verdict
-  `to_cpra` gives;
+  sorted); SNVs in bulk, by `to_cpra_snvs`, which gives `to_cpra`'s verdict row for row;
 - an indel in a reference-first Store: `to_cpra` with A1 declared;
 - an indel in a sorted Store: the allele GRCh38 carries at the position is declared, as
-  `measure_ref_alt.classify_indels` reads it; an indel both or neither of whose alleles
-  fit forms none (`indel_unsettled`, `indel_neither`);
+  `measure_ref_alt.classify_indels` reads it, found by asking `to_cpra` with each allele
+  declared; an indel both or neither of whose alleles the genome carries forms none
+  (`indel_unsettled`, `indel_neither`);
+
+The script reads no reference base and spells no CPRA itself: ogquery does both.
 - a row off the 25 primary contigs forms none (`contig_not_primary`).
 
 Each CPRA is joined to the derived dbSNP table (`opengwasdb.variants.dbsnp.DbsnpRsids`,
@@ -68,11 +70,18 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 import numpy as np
-from ogquery.cpra import PositionOutsideContig, to_cpra
+from ogquery.cpra import (
+    DECLARED_REF_CODES,
+    CpraResult,
+    CpraStatus,
+    to_cpra,
+    to_cpra_snvs,
+)
 from ogquery.genome import ByteGenome
+from ogquery.identity import VALID_BASES
 
 from benchmarks._artifact import artifact_header, labelled_stores, write_artifact
 from opengwasdb.variants.dbsnp import (
@@ -130,24 +139,36 @@ class Tally:
 # --- each row's CPRA, as option C gives it -------------------------------------------
 
 
-def _fits(genome: ByteGenome, chrom: str, pos: int, allele: str) -> bool:
-    try:
-        return genome.fetch(chrom, pos - 1, pos - 1 + len(allele)) == allele
-    except PositionOutsideContig:
-        return False
-
-
-def _indel_declared(genome: ByteGenome, record: Any, sorted_spelling: bool) -> str | None:
-    """Which allele the Store declares the reference, as `measure_ref_alt` reads it."""
+def _indel_reading(
+    record: Any, genome: ByteGenome, sorted_spelling: bool
+) -> tuple[str, CpraResult | None]:
+    """Which allele the Store declares the reference, as `measure_ref_alt` reads it, and
+    `to_cpra`'s answer with it declared. A reference-first Store's A1 is its reference
+    (ADR 0079). A sorted Store's indel declares none, so this projection asks `to_cpra`
+    with each allele declared and takes the one GRCh38 carries: ``"neither"`` where both
+    are refused as not the genome's, ``"both"`` where both form."""
     if not sorted_spelling:
-        return "a1"  # a reference-first Store's A1 is its reference (ADR 0079)
-    a1, a2 = record.effect_allele, record.other_allele
-    fits = [
-        name
-        for name, allele in (("a1", a1), ("a2", a2))
-        if _fits(genome, record.chromosome, record.position, allele)
-    ]
-    return fits[0] if len(fits) == 1 else ("neither" if not fits else "both")
+        return "a1", _to_cpra(record, genome, "a1")
+    answers = {side: _to_cpra(record, genome, side) for side in ("a1", "a2")}
+    fits = [side for side, result in answers.items() if result.status not in _NOT_CARRIED]
+    if len(fits) == 1:
+        return fits[0], answers[fits[0]]
+    return ("neither" if not fits else "both"), None
+
+
+#: The statuses that say a declared allele is not what GRCh38 carries at the position.
+_NOT_CARRIED: Final = frozenset({CpraStatus.REF_MISMATCH, CpraStatus.OFF_SEQUENCE})
+
+
+def _to_cpra(record: Any, genome: ByteGenome, declared: Literal["a1", "a2"] | None) -> CpraResult:
+    return to_cpra(
+        record.chromosome,
+        record.position,
+        record.effect_allele,
+        record.other_allele,
+        sequence=genome,
+        declared_ref=declared,
+    )
 
 
 def form_cpras(
@@ -161,7 +182,7 @@ def form_cpras(
         a1, a2 = record.effect_allele, record.other_allele
         if record.chromosome not in held:
             tally.add("no_cpra.contig_not_primary")
-        elif len(a1) == 1 and len(a2) == 1:
+        elif len(a1) == 1 and len(a2) == 1 and {a1, a2} <= VALID_BASES and a1 != a2:
             snvs[record.chromosome].append(i)
         else:
             cpras[i] = _form_one(record, genome, sorted_spelling, tally)
@@ -171,21 +192,18 @@ def form_cpras(
 
 
 def _form_one(record: Any, genome: ByteGenome, sorted_spelling: bool, tally: Tally) -> str | None:
-    a1, a2 = record.effect_allele, record.other_allele
-    declared: Literal["a1", "a2"] | None = None
-    if len(a1) != len(a2):
-        reading = _indel_declared(genome, record, sorted_spelling)
-        if reading not in ("a1", "a2"):
+    if len(record.effect_allele) == len(record.other_allele):
+        result = _to_cpra(record, genome, None)
+    else:
+        reading, answer = _indel_reading(record, genome, sorted_spelling)
+        if answer is None:
             tally.add(f"no_cpra.indel_{'neither' if reading == 'neither' else 'unsettled'}")
             return None
-        declared = "a1" if reading == "a1" else "a2"
         if sorted_spelling:
-            # §4.0 forms no CPRA for an indel none declared; this projection reads the
+            # §4.0 forms no CPRA for an indel none declared; this projection takes the
             # allele GRCh38 carries as declared, as measure_ref_alt does.
             tally.add("cpra.indel_reference_inferred")
-    result = to_cpra(
-        record.chromosome, record.position, a1, a2, sequence=genome, declared_ref=declared
-    )
+        result = answer
     if result.cpra is None:
         tally.add(f"no_cpra.{result.status}")
     return result.cpra
@@ -199,23 +217,21 @@ def _form_snvs(
     cpras: list[str | None],
     tally: Tally,
 ) -> None:
-    """SNVs with no reference declared, from one gather: REF is the allele the genome
-    carries, and a row neither of whose alleles it carries is `allele_not_reference`."""
-    pos = np.array([r.position for r in rows], dtype=np.int64)
-    carried = np.full(len(rows), ord("N"), dtype=np.uint8)
-    inside = (pos >= 1) & (pos <= genome.length(chrom))
-    carried[inside] = genome.bases(chrom, pos[inside])
-    for i, record, base in zip(which, rows, carried.tobytes().decode("ascii"), strict=True):
-        a1, a2 = record.effect_allele, record.other_allele
-        # TODO(#524): ogquery to_cpra_snvs after the core merge
-        if base == a1:
-            cpras[i] = f"{chrom}:{record.position}:{a1}:{a2}"
-        elif base == a2:
-            cpras[i] = f"{chrom}:{record.position}:{a2}:{a1}"
-        else:
-            tally.add(
-                "no_cpra.off_sequence" if base not in "ACGT" else "no_cpra.allele_not_reference"
-            )
+    """SNVs with no reference declared, by ogquery's `to_cpra_snvs`: REF is the allele
+    the genome carries, and a row neither of whose alleles it carries is
+    `allele_not_reference`; each CPRA is spelt by ogquery."""
+    answer = to_cpra_snvs(
+        chrom,
+        np.array([r.position for r in rows], dtype=np.int64),
+        np.frombuffer("".join(r.effect_allele for r in rows).encode("ascii"), dtype=np.uint8),
+        np.frombuffer("".join(r.other_allele for r in rows).encode("ascii"), dtype=np.uint8),
+        np.full(len(rows), DECLARED_REF_CODES[None], dtype=np.uint8),
+        genome=genome,
+    )
+    for i, cpra, status in zip(which, answer.cpra.tolist(), answer.status.tolist(), strict=True):
+        if cpra is None:
+            tally.add(f"no_cpra.{status}")
+        cpras[i] = cpra
 
 
 # --- the names, against the Store's own -----------------------------------------------
