@@ -393,3 +393,22 @@ def test_a_drop_takes_over_budget_again_over_the_kept(seed: Path, tmp_path: Path
         "provenance"]["completion"]["se_exceptions"]
     assert [e["analysis_id"] for e in record["analyses"]] == ["b", "c", "d", "e"]
     assert record["over_budget"] == ["c"] and record["budget"] == SE_EXCEPTION_BUDGET
+
+
+def test_an_added_analysis_its_owner_cannot_fit_is_refused_by_name() -> None:
+    """Cells the owner's fit cannot solve, two at one frequency (no spread) for `y` and a
+    single cell for `z`, are refused by name; `x`, fitted, is not named."""
+    from opengwasdb.encoding.se import fit_each_analysis
+    from opengwasdb.layouts.hybrid.splice_add import AddRefused
+    from opengwasdb.layouts.hybrid.splice_se import _refuse_unfittable
+
+    se = np.array([0.05, 0.07, 0.04, 0.06, 0.09])
+    eaf = np.array([0.1, 0.3, 0.2, 0.2, 0.4], np.float32)
+    analyses = np.array([0, 0, 1, 1, 2])
+    fits = fit_each_analysis([(se, eaf, analyses, None)], 3)
+    assert fits.fitted.tolist() == [True, False, False]
+    with pytest.raises(AddRefused) as refused:
+        _refuse_unfittable(["x", "y", "z"], fits)
+    message = str(refused.value)
+    assert "y: its SEs cannot be fitted" in message and "z: its SEs cannot be fitted" in message
+    assert "x:" not in message
