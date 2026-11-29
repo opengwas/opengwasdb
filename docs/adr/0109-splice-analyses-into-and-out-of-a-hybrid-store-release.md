@@ -36,6 +36,11 @@ Where each decision comes from:
   - **§3 pins the build rules** (the Admission rule set and the build's own rule versions,
     #410, #510, #257, #325): an Increment built under other rules than SOURCE's is refused.
   - **ogquery 0.8.0's `eaf_logit_tolerance`** is D2's comparison (§5, §13).
+- **The owner's ruling 10** (29 Nov 2026), marked *(owner: ruling 10)*: an add into a
+  release whose `se` is `int8_residual` is coded rather than refused. Each added Analysis is
+  fitted its own `se_coefficients` and must pass the SE gates under the release's frozen
+  range, or the add is refused by name; kept Analyses are untouched, and a `float16`
+  release is unchanged (§3, §4, §5, §8a).
 - **The orchestrator's rulings in the orchestration of #508** (28 Nov 2026), marked
   *(ruling)*:
   - **F1:** a release carrying `provenance.lineage` stays at 0.3.0 (§9).
@@ -341,7 +346,7 @@ Splice:
 | Variant Reference | `build_inputs.variant_reference_sha256`. A release built before #522 records none (`provenance.variant_reference` is a path): the attested `variant_reference_sha256` | its sha256, recorded when #522's build reads it | digest equality. The completed Dense axes are also compared ALID for ALID, through `dense_to_shared` and the shared ALID sidecar, as a consistency check |
 | Reference-panel selection (`build.py:744`) | `build_inputs.reference_panel_sha256`. Before #522: the attested `reference_panel_sha256` (OGS-00011's would be `null`: its build took no `--reference-panel`, argv) | its sha256, or `null`, recorded by #522 | equality. This fixes which Dense rows are reference rows and which completion added, which decides imputation inputs and crossover placement |
 | LD panel | `provenance.completion.ld_panel_digest` (#327, on main since #515). A release completed before it: the attested `ld_panel_digest` | `ld_panel_digest` (#327). An Increment completion that records none is refused (Consequences) | digest equality, plus equality of `ancestry`, `method`, `min_cor` and `pca_thresh`, and a bitwise-equal `eaf_reference` and `on_panel` as consistency checks |
-| Store Encoding: `z` kind and scale, `se` kind | `manifest.encoding` | the same | equality. The Increment must carry `eaf` exactly (`float32`, or `absent` when no added Analysis has EAF), so splice quantises each new cell once, under the release's plan (§5) |
+| Store Encoding: `z` kind and scale | `manifest.encoding` | the same; `se` and `eaf` exact | `z`: equality. The Increment must carry `eaf` exactly (`float32`, or `absent` when no added Analysis has EAF) and `se` exactly (`float16`), so splice codes each new cell once, under the release's plan (§5): into an `int8_residual` `se`, with each added Analysis's own fit *(owner: ruling 10, 29 Nov 2026)* |
 | Reference assembly, chain file, Association Coverage | `reference_assembly`, `provenance.chain_file`, `association_coverage` | the same | equality |
 | Effective source assembly, per Analysis | not recorded. For OGS-00011: the attested `source_assembly`, `hg38`, which applies to every row because the work manifest has no `source_assembly` column and the CLI default was `hg38` | each added Analysis's effective assembly, from its manifest row or the default, recorded per row by #522 at admission | every SOURCE and every added Analysis must have the Store's reference assembly as its effective assembly. Otherwise splice refuses: a union build drops a key declared under two assemblies (`key_table.py:448`), and a splice cannot find such keys afterwards. `--source-assembly` alone is a default, not a per-row record, so it is never accepted as one |
 | `format_version` | `format_version` | the same | both 0.3.0, the version splice writes (§9) |
@@ -395,11 +400,15 @@ Splice also refuses:
 - an `--add` id already held and not also dropped, or a duplicate id;
 - a `--drop` id that SOURCE does not hold;
 - a splice that would leave no Analysis;
-- an `--add` into a release whose `se` is `int8_residual`. Its codes are residuals against each
-  cell's EAF and the Analysis's `se_coefficients`, and an added Analysis without EAF cannot be
-  coded into the plane (ADR 0037 §3). A drop into such a release is allowed: it codes no new
-  cell. No published Hybrid has such a plane today. OGS-00004, OGS-00005, OGS-00011, OGS-00032
-  and OGS-00033 are all `float16` (measured, their manifests, 28 Nov 2026);
+- *(owner: ruling 10, 29 Nov 2026, replacing the outright refusal of an add into an
+  `int8_residual` `se`)* an added Analysis that cannot be coded into such a release's plane,
+  or fails a build's per-Analysis SE gate under its frozen range, by name, with the gate and
+  the measured value (§5): one with an SE at a cell that has no EAF, since a residual is
+  coded and decoded against the cell's EAF (ADR 0037 §3); one too few or degenerate cells
+  fit; one whose exact exceptions exceed `SE_EXCEPTION_BUDGET` of its SEs; or one whose worst
+  relative SE error exceeds `SE_RELATIVE_ERROR_BUDGET`. The owner's real-data base proved the
+  case: its builder chose `int8_residual` at 1.0 for a 20-Analysis B, which the outright
+  refusal turned away. A `float16` release is unchanged: an added SE is carried exactly;
 - a release whose `eaf` is `absent` when the Increment carries EAF, which would otherwise be
   dropped silently.
 
@@ -415,7 +424,8 @@ new Analysis count. "Carried" means the kept bytes are copied without decoding.
 | Dense `eaf_baseline` | Carried at every row (§5), **NaN where SOURCE's is NaN** *(amended by #522, 29 Nov 2026)*. On a panel-added row that matches the union, as union completion leaves it (`dense/complete.py:1579`), and an added cell there is an exact exception. On a reference row SOURCE leaves undefined, a union build computes a baseline from the Increment's frequencies there; splice holds each added cell there exactly instead, within half a step of the union's decoded value: permitted difference 2. The ADR first had splice compute that baseline, on the premise that the pinned reference-panel selection tells the two kinds of row apart; nothing a release records does (no completed Dense row says completion added it; `source_alid` is the ALID on both, measured on the Trial Store), so the row cannot be classified, and holding the value exactly is the one choice that is never a guess |
 | Panel crossovers in the Increment | **Match the union.** An Increment observation on a panel-added row is coded as union completion's fold codes it (`hybrid/complete.py:803`, `:844`): an observed cell against the Dense baseline, which is NaN there, so its `eaf` is an exact exception |
 | `eaf_reference`, `on_panel` | Carried unchanged. They are proven equal to the Increment's (§3) |
-| `se_coefficients[n, 2]` | Rows filtered and appended. Absent under `float16` |
+| `se_coefficients[n, 2]`, both components | Kept rows filtered, byte for byte; each added Analysis's row appended, fitted at the splice from its own cells (§5, ruling 10). Absent under `float16` |
+| `se` under `int8_residual`, and `se_exception_*` | Kept codes carried and kept keys re-keyed, as for every plane. An added cell is coded once, at the splice, from the Increment's exact `float16`, against the EAF the spliced release decodes there (its code under SOURCE's baseline and step, or on an imputed cell the panel's, `eaf_reference`) and its Analysis's new row; an out-of-range residual is an exact exception, merged into the table in key order. The Dense manifest's `completion.se_exceptions` record gains each added Analysis's entry, counted from those codes, and its `over_budget` is taken again over every entry (ruling 10) |
 | Overflow CSR `offsets`, `variant_index`, `z`, `se`, `eaf` (spec §11) | Segment surgery: kept segments in `A` order, with `variant_index` → `S(v)`; then the Increment's segments with `increment_shared_map`. Exception tables re-keyed by the new ordinals |
 | Overflow `eaf_baseline` | Moved onto the new axis through `S`, as `_remapped_overflow_baseline` does (`layouts/hybrid/complete.py:1047`). A row where SOURCE's is NaN, including every off-panel variant only the Increment observes, takes the baseline computed from the Increment's exact Overflow `eaf` there, which is what a union build computes. A row left with no Overflow association after a drop becomes NaN |
 | `ragged/by_variant/` (spec §11.1) | Rebuilt from the new CSR by its owner, `layouts/ragged/by_variant.py:480` `build_variant_index`. It is derived and variant-ordered, and a rebuild is simpler than a merge (13 m 29 s on OGS-00011's completion, measured, stderr 16:03:57 → 16:17:26) |
@@ -449,7 +459,32 @@ The cost is that a later splice's D1 has no baseline at such a row, as SOURCE ha
   re-encode of both components (`Encode eaf: done in 1h42m` for the Dense plane at OGS-00011's
   build, measured, `build.json` stderr).
 - **Completion already made this decision** for the same reason: it carries the baseline and
-  never refits `se_coefficients` (ADR 0037 §3, ADR 0078).
+  never refits a kept Analysis's `se_coefficients` (ADR 0037 §3, ADR 0078).
+- **An added Analysis's `se`, into an `int8_residual` release** *(owner: ruling 10, 29 Nov
+  2026)*. The plane is the release's and its `residual_range` is frozen, never chosen again;
+  only the new Analysis's own model is new. Its `se_coefficients` row is fitted by the
+  build's owner (`encoding.se.fit_each_analysis`: the build's per-Analysis sums and
+  `solve_log_se`) from its own Dense and Overflow cells: the Increment's exact SE against the
+  EAF the spliced release decodes at each cell. The fit is at the splice, not in the
+  Increment build, because that EAF first exists there: it is the code splice makes under
+  SOURCE's baseline and step, and an Increment build has only the exact value, which no
+  reader of the spliced release decodes. The Analysis must pass a build's per-Analysis
+  tests under the frozen range (ogquery's constants): its exact exceptions within
+  `SE_EXCEPTION_BUDGET` (2%) of its SEs, and its worst relative SE error, each decoded SE
+  against the Increment's exact one, within `SE_RELATIVE_ERROR_BUDGET` (1%). Under any range
+  a build chooses the second holds by construction (at most `expm1(r/254)`, 0.79% at 2.0);
+  it is measured and recorded all the same. The plane-wide byte comparison against
+  `float16` does not apply: the plane exists. A failure is refused before anything is
+  written (§3). Each added Analysis's row, its SE count, exceptions, exception fraction and
+  worst relative error go into the splice report and the lineage entry's `se_fit` (§9).
+- **The `se` bound** *(ruling 10)*. An added SE decodes within **half the release's `se`
+  step in log** (`r/254`) of the Increment's exact value, plus the decoded `float32`'s own
+  spacing: the codec's half step, not the gate's 1%. The half step is what the coder
+  guarantees for every coded cell, so a wrong coefficient row or code fails it; 1% would
+  admit an error several steps wide. Both proofs use it (§8b): the cell proof on every
+  added cell (`codec.decoded_se_differs`), and the answer proof on `se` and on `beta`
+  (``z · se``, with its own rounding). An exact exception decodes to the Increment's value
+  exactly.
 - **The bound, and why it counts as equivalent** *(owner, review: D2 = A)*. Kept Analyses'
   answers never change. A new `eaf` cell is within half a residual step of its exact value,
   as in any build. A union build may code the same value against another baseline, and under
@@ -558,6 +593,7 @@ produces it, and the test asserts the difference is exactly the one named.
 | 6 | names: two names that agree within opposite allele orders are withheld, and a SOURCE blank stays blank (§7) | one opposite-order pair, one blank in B that I names and no B source named, one dispute recorded by I's build against a name in B, and one I blank that is not a dispute |
 | 7 | `release_id`, `created_at`, `lineage` | every run |
 | 8 | (drop only) off-panel orphans: a pruned variant a rebuild keeps, and a carried orphan a rebuild drops (§6) | a variant observed only by D and routed without admission by a kept Analysis, and an association-less variant routed only by D |
+| 9 | *(owner: ruling 10)* `se`, where either release's is `int8_residual`: decoded SEs within **both releases' SE error bounds** in log, so `se_coefficients` and codes may differ, an added Analysis's and a kept one's (whose cells decode against each release's EAF). A release's bound is its residual half step (`r/254`), plus the `float16` rounding an added SE took in the Increment, plus each decoded `float32`'s spacing; a `float16` plane's own rounding. The union's `se` plan may differ too, another range or `float16`: permitted, and recorded. Kept SE stays `R_B`'s byte for byte | R_B `int8_residual`, SEs that follow the EAF; the union chooses its own plan (on the Trial, as on the owner's real data, the same kind and range) |
 
 **Cases where splice matches the union, and how:**
 
@@ -600,8 +636,9 @@ The fixtures add a reversed indel observed only by D, which changes a kept row's
 both releases.
 
 **Covered only by the real-data run** *(#522)*: the Trial Store reaches a union
-`residual_range` other than `R_B`'s (2.0 against 0.5), but not Rho products that block
-differently, difference 5's gate cases, a Dense reference row only I observes with an EAF,
+`residual_range` other than `R_B`'s (2.0 against 0.5) and difference 9 under one `se` plan,
+but not a union `se` plan other than `R_B`'s (compared by the same rule and recorded), Rho
+products that block differently, difference 5's gate cases, a Dense reference row only I observes with an EAF,
 or the opposite-allele-order pair; the equivalence module names each, and its real-data
 mode compares the owner's run exhaustively and records which it reached
 (`SPLICE_EQUIVALENCE_REACH`). Difference 4 states no real-data bound: the module reports
@@ -625,8 +662,10 @@ B ∪ I from scratch; compared as above. The owner launches it from a dedicated 
 1. **The cell proof, exhaustive.**
    - Every kept Analysis decodes to the same values in every plane, cell for cell, under
      `A` and the identity Dense map. The same holds for its Overflow segment under `S`.
-   - Every added Analysis decodes to the Increment's values: `z`, `se` and `imputed`
-     exactly, `eaf` within half the release's step of the Increment's exact `float32`.
+   - Every added Analysis decodes to the Increment's values: `z` and `imputed` exactly,
+     `eaf` within half the release's step of the Increment's exact `float32`, and `se`
+     exactly, or, into an `int8_residual` release, within half its `se` step in log (§5,
+     ruling 10).
    - Every kept Rho pair's `float16` and `n_null` bytes equal SOURCE's, under `A`.
    - Every pair involving an added Analysis is recomputed from the spliced planes by `rho.py`'s
      estimator and must equal the stored bytes. Such a pair crosses the two releases, so no
@@ -641,7 +680,8 @@ B ∪ I from scratch; compared as above. The owner launches it from a dedicated 
      filtered after truncation (`facade.py:983`), because filtering cannot recover a hit that
      an added Analysis displaced.
    - **Numbers are compared before hashing**, as decoded arrays: exactly for a kept Analysis,
-     and for an added or replaced one against the Increment, with `eaf` within the step. A
+     and for an added or replaced one against the Increment, with `eaf` within the step and,
+     into an `int8_residual` release, `se` and `beta` within the `se` bound (§5). A
      digest is taken only of what has already been compared.
    - **Names are compared separately from numbers.** A kept variant's rsID and `source_alid`
      must equal SOURCE's, except at the variants splice listed (§7). Each listed variant
