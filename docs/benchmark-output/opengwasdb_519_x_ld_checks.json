@@ -6,14 +6,14 @@
       "docs/benchmark-output/opengwasdb_519_x_ld_checks.json"
     ],
     "host_load_start": {
-      "load_1m": 50.22,
-      "load_5m": 56.39,
-      "load_15m": 61.73,
+      "load_1m": 46.23,
+      "load_5m": 54.2,
+      "load_15m": 59.76,
       "cpus": 224
     },
     "worktree_clean": true,
-    "commit": "80763049",
-    "measured_at": "2026-11-29T20:48:57.983671+00:00",
+    "commit": "c8cb978b",
+    "measured_at": "2026-11-29T20:56:09.283753+00:00",
     "opengwasdb_path": "/data/opengwasdb/work/orchestrate/opengwasdb-526/worktrees/x-checks/opengwasdb",
     "opengwasdb_fingerprint": "6fa733c28a65c52d5f7b2199279b2c6056a0b76901ed6baa61909bb0323804d4"
   },
@@ -284,7 +284,7 @@
         "absent_from_ld_store": 4236,
         "absent_share": 0.17938511052765307,
         "clumps": 116,
-        "clump_seconds_total": 0.204
+        "clump_seconds_total": 0.206
       },
       "OGS-00005": {
         "format": "0.2.2",
@@ -316,7 +316,7 @@
         "absent_from_ld_store": 5698,
         "absent_share": 0.03996437012982459,
         "clumps": 669,
-        "clump_seconds_total": 0.878
+        "clump_seconds_total": 0.823
       },
       "OGS-00017": {
         "format": "0.3.0",
@@ -446,49 +446,136 @@
       ]
     }
   },
-  "x_absent_split_ogs00011": {
-    "classification_of_absent_non_par": {
-      "source_rows": 791246,
-      "source_rows_not_lifted": 7250,
-      "source_loss_reasons": {
-        "allele_mismatch": 5334,
-        "liftover_missing_or_ambiguous": 1862,
-        "liftover_chromosome_or_strand": 17,
-        "liftover_allele_span": 33,
-        "invalid_frequency": 4
+  "x_absent_split": {
+    "OGS-00011": {
+      "reference_assembly": "GRCh38",
+      "classification_of_absent_non_par": {
+        "source_rows": 791246,
+        "source_rows_not_lifted": 7250,
+        "source_loss_reasons": {
+          "allele_mismatch": 5334,
+          "liftover_missing_or_ambiguous": 1862,
+          "liftover_chromosome_or_strand": 17,
+          "liftover_allele_span": 33,
+          "invalid_frequency": 4
+        },
+        "absent_non_par_hits": 1263,
+        "categories": {
+          "not_in_panukb_list": 673,
+          "lifted_row_other_alleles": 42,
+          "in_list_dropped_by_lift": 545,
+          "list_position_other_alleles": 3
+        },
+        "dropped_by_lift_reasons": {
+          "liftover_missing_or_ambiguous": 69,
+          "allele_mismatch": 476
+        }
       },
-      "absent_non_par_hits": 1263,
-      "categories": {
-        "not_in_panukb_list": 673,
-        "lifted_row_other_alleles": 42,
-        "in_list_dropped_by_lift": 545,
-        "list_position_other_alleles": 3
-      },
-      "dropped_by_lift_reasons": {
-        "liftover_missing_or_ambiguous": 69,
-        "allele_mismatch": 476
-      }
-    },
-    "x_variants": 22999,
-    "in_par": 336,
-    "absent": 1599,
-    "absent_in_par": 336,
-    "absent_non_par": 1263,
-    "absent_non_par_position_not_held": 1221,
-    "absent_non_par_5mb_bins_top3": [
-      [
-        55,
-        229
-      ],
-      [
-        150,
-        222
-      ],
-      [
-        75,
-        162
+      "x_variants": 22999,
+      "in_par": 336,
+      "absent": 1599,
+      "absent_in_par": 336,
+      "absent_non_par": 1263,
+      "absent_non_par_position_not_held": 1221,
+      "absent_non_par_5mb_bins_top3": [
+        [
+          55,
+          229
+        ],
+        [
+          150,
+          222
+        ],
+        [
+          75,
+          162
+        ]
       ]
-    ]
+    },
+    "OGS-00003": {
+      "reference_assembly": "GRCh38",
+      "classification_of_absent_non_par": {
+        "source_rows": 791246,
+        "source_rows_not_lifted": 7250,
+        "source_loss_reasons": {
+          "allele_mismatch": 5334,
+          "liftover_missing_or_ambiguous": 1862,
+          "liftover_chromosome_or_strand": 17,
+          "liftover_allele_span": 33,
+          "invalid_frequency": 4
+        },
+        "absent_non_par_hits": 3219,
+        "categories": {
+          "not_in_panukb_list": 2224,
+          "lifted_row_other_alleles": 96,
+          "in_list_dropped_by_lift": 887,
+          "list_position_other_alleles": 12
+        },
+        "dropped_by_lift_reasons": {
+          "allele_mismatch": 693,
+          "liftover_missing_or_ambiguous": 194
+        }
+      },
+      "x_variants": 17661,
+      "in_par": 60,
+      "absent": 3279,
+      "absent_in_par": 60,
+      "absent_non_par": 3219,
+      "absent_non_par_position_not_held": 3123,
+      "absent_non_par_5mb_bins_top3": [
+        [
+          75,
+          1597
+        ],
+        [
+          80,
+          467
+        ],
+        [
+          70,
+          201
+        ]
+      ]
+    },
+    "OGS-00005": {
+      "reference_assembly": "GRCh38",
+      "classification_of_absent_non_par": {
+        "source_rows": 791246,
+        "source_rows_not_lifted": 7250,
+        "source_loss_reasons": {
+          "allele_mismatch": 5334,
+          "liftover_missing_or_ambiguous": 1862,
+          "liftover_chromosome_or_strand": 17,
+          "liftover_allele_span": 33,
+          "invalid_frequency": 4
+        },
+        "absent_non_par_hits": 3,
+        "categories": {
+          "not_in_panukb_list": 3
+        },
+        "dropped_by_lift_reasons": {}
+      },
+      "x_variants": 4,
+      "in_par": 0,
+      "absent": 3,
+      "absent_in_par": 0,
+      "absent_non_par": 3,
+      "absent_non_par_position_not_held": 3,
+      "absent_non_par_5mb_bins_top3": [
+        [
+          35,
+          1
+        ],
+        [
+          50,
+          1
+        ],
+        [
+          70,
+          1
+        ]
+      ]
+    }
   },
   "par_and_ploidy": {
     "ploidy_record": {
@@ -549,56 +636,56 @@
     }
   },
   "cost": {
-    "X_matrix_ms_per_query_warm_median": 0.91,
-    "X_matrix_ms_per_query_warm_p90": 1.12,
-    "X_proxies_ms_per_query_warm_median": 3.17,
-    "X_proxies_ms_per_query_warm_p90": 7.03,
-    "X_clump_ms_per_query_warm_median": 0.68,
-    "X_clump_ms_per_query_warm_p90": 0.88,
+    "X_matrix_ms_per_query_warm_median": 0.92,
+    "X_matrix_ms_per_query_warm_p90": 1.08,
+    "X_proxies_ms_per_query_warm_median": 4.03,
+    "X_proxies_ms_per_query_warm_p90": 9.35,
+    "X_clump_ms_per_query_warm_median": 1.02,
+    "X_clump_ms_per_query_warm_p90": 1.31,
     "X_sets": 40,
-    "autosomes_matrix_ms_per_query_warm_median": 1.07,
-    "autosomes_matrix_ms_per_query_warm_p90": 1.72,
-    "autosomes_proxies_ms_per_query_warm_median": 4.27,
-    "autosomes_proxies_ms_per_query_warm_p90": 6.33,
-    "autosomes_clump_ms_per_query_warm_median": 1.29,
-    "autosomes_clump_ms_per_query_warm_p90": 1.54,
+    "autosomes_matrix_ms_per_query_warm_median": 0.55,
+    "autosomes_matrix_ms_per_query_warm_p90": 0.77,
+    "autosomes_proxies_ms_per_query_warm_median": 3.26,
+    "autosomes_proxies_ms_per_query_warm_p90": 4.97,
+    "autosomes_clump_ms_per_query_warm_median": 1.07,
+    "autosomes_clump_ms_per_query_warm_p90": 1.27,
     "autosomes_sets": 40,
     "variants_per_query": 20
   },
   "load_samples": [
     {
       "seconds": 0.0,
-      "load_1m": 50.22,
-      "load_5m": 56.39,
-      "load_15m": 61.73,
+      "load_1m": 46.23,
+      "load_5m": 54.2,
+      "load_15m": 59.76,
       "cpus": 224
     },
     {
       "seconds": 60.0,
-      "load_1m": 73.17,
-      "load_5m": 61.74,
-      "load_15m": 63.23,
+      "load_1m": 48.65,
+      "load_5m": 53.04,
+      "load_15m": 58.98,
       "cpus": 224
     },
     {
       "seconds": 120.0,
-      "load_1m": 60.04,
-      "load_5m": 60.28,
-      "load_15m": 62.65,
+      "load_1m": 64.22,
+      "load_5m": 56.68,
+      "load_15m": 59.86,
       "cpus": 224
     },
     {
       "seconds": 180.0,
-      "load_1m": 59.27,
-      "load_5m": 59.91,
-      "load_15m": 62.36,
+      "load_1m": 60.25,
+      "load_5m": 57.35,
+      "load_15m": 59.92,
       "cpus": 224
     },
     {
-      "seconds": 218.3,
-      "load_1m": 73.27,
-      "load_5m": 63.29,
-      "load_15m": 63.39,
+      "seconds": 225.2,
+      "load_1m": 67.63,
+      "load_5m": 59.38,
+      "load_15m": 60.47,
       "cpus": 224
     }
   ]

@@ -135,6 +135,11 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
     position, with other alleles. None is a variant Pan-UKB listed, the lift kept and the
     Store lacks. A first count, by inverting the chain, said 745 in no row; it could not invert
     a position outside every chain block, and the reviewer's recount corrected it.
+  - OGS-00003 (GRCh38, as OGS-00011 is), whose X hits are 18.3% absent against OGS-00011's
+    5.5% non-PAR, classifies the same way: of 3,219 absent non-PAR variants, 2,224 are in no
+    Pan-UKB row, 887 in a row the lift dropped (693 `allele_mismatch`, 194
+    `liftover_missing_or_ambiguous`), 96 at a lifted row's position and 12 at a Pan-UKB
+    position, with other alleles; none lifted and kept. OGS-00005's 3 absent rows are in no row.
   - The Pan-UKB Stores refuse `opengwasdb clump`'s fixed kb 10,000 (`window_over_far`: far_bp
     is 8,032,456; ADR 0106 §2). It is a pre-existing limit of panukb-EUR-k15, a loud refusal,
     and no published Clumps group maps either Store. The JSON's kb 8,000 clumps are a
