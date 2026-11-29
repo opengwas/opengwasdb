@@ -71,7 +71,7 @@ from opengwasdb.store import open_store
 from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store.query_digests import array_differences, projected_arrays, reference_of
 from opengwasdb.store_reader.analyses import read_analyses
-from opengwasdb.store_reader.encoding.plan import EAF_EXCEPTION
+from opengwasdb.store_reader.encoding.plan import EAF_CODE_MAX, EAF_CODE_MIN, EAF_EXCEPTION
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.manifest import release_spaces
 from opengwasdb.store_reader.release import release_arrays
@@ -214,31 +214,38 @@ Crossovers = dict[str, frozenset[int]]
 
 
 def _crossovers(observed: Path, completed: Path, ids: Any = None) -> Crossovers:
-    """Each Analysis's crossover Dense rows: the variants its observed build held in the
-    Overflow that the completed release holds as Dense rows (ADR 0109 Context), for `ids`
-    only where given: an added Analysis's cells came exact from the Increment."""
-    from ogquery.associations.cells import Cells
-    from ogquery.associations.csr import CsrReader
-
+    """Each Analysis's crossover Dense rows: the variants its observed build stored in the
+    Overflow as a residual code (an exception there was exact, and stays exact), which the
+    completed release holds as Dense rows (ADR 0109 Context); for `ids` only where given."""
+    group = release_arrays(observed)["ragged"]
+    residual = open_store(observed).manifest.encoding.eaf.is_residual and "eaf" in group
+    offsets = np.asarray(group["offsets"][:], np.int64)
+    variants = np.asarray(group["variant_index"][:], np.int64)
+    codes = np.asarray(group["eaf"][:]).astype(np.int64) if residual else None
     rows = {str(alid): i for i, alid in enumerate(_dense_alids(completed))}
-    reader = CsrReader.open(observed, open_store(observed).manifest.encoding,
-                            source=str(observed), requires_mask=False)
     alids = _alids(observed)
     out: Crossovers = {}
     for i, aid in enumerate(_order(observed)):
         if ids is not None and aid not in ids:
             continue
-        found = reader.read(Cells.analysis(i), expect_spaces=release_spaces(observed))
-        out[aid] = frozenset(rows[str(alids[v])] for v in found.variant_index
-                             if str(alids[v]) in rows)
+        lo, hi = int(offsets[i]), int(offsets[i + 1])
+        coded = (np.zeros(hi - lo, dtype=bool) if codes is None else
+                 (codes[lo:hi] >= EAF_CODE_MIN) & (codes[lo:hi] <= EAF_CODE_MAX))
+        out[aid] = frozenset(rows[str(a)] for a in alids[variants[lo:hi][coded]]
+                             if str(a) in rows)
     return out
+
+
+def _kept_ids(releases: dict[str, Path]) -> set[str]:
+    """The splice's kept Analyses: R_B's, less every id the Increment holds, a replaced
+    one included, whose cells are the Increment's."""
+    return set(_rows(releases["b"])) - set(_rows(releases["increment"]))
 
 
 def _crossings(releases: dict[str, Path]) -> tuple[Crossovers, Crossovers]:
     """The splice's crossovers (its kept Analyses', from R_B's observed build) and the
     union's."""
-    kept = set(_rows(releases["b"]))
-    return (_crossovers(releases["b_observed"], releases["splice"], kept),
+    return (_crossovers(releases["b_observed"], releases["splice"], _kept_ids(releases)),
             _crossovers(releases["union_observed"], releases["union"]))
 
 
@@ -415,58 +422,78 @@ def _finite(value: Any) -> float | None:
     return float(value) if np.isfinite(value) else None
 
 
-def tier_differences(splice: Path, union: Path, delta: float) -> list[str]:
-    """Every Top-Hit tier row of both components, with its Clump assignment (the lead
-    offset or marker, and r), keyed by tier, `analysis_id` and ALID; a tier `eaf` is
-    decoded `float32`, so within δ plus each value's own rounding."""
+def tier_differences(
+    splice: Path, union: Path, crossings: tuple[Crossovers, Crossovers]
+) -> list[str]:
+    """Every Top-Hit tier row of both components, with its Clump assignment (each named
+    group's lead offset or marker, and r), keyed by tier, `analysis_id` and ALID. A tier
+    `eaf` is its grid cell decoded to `float32`: within the two cells' allowances, as the
+    cell comparison classifies them (coded or exact, crossover or not), plus each
+    value's own rounding."""
     found = []
     for component in ("dense", "ragged"):
-        want, got = _tier(union, component), _tier(splice, component)
+        want = _tier(union, component, _cell_allowances(union, component, crossings[1]))
+        got = _tier(splice, component, _cell_allowances(splice, component, crossings[0]))
         for key in sorted(set(want) | set(got)):
             a, b = want.get(key), got.get(key)
-            if a is None or b is None or a[:-1] != b[:-1] or not _tier_eaf_agree(
-                    a[-1], b[-1], delta):
+            if a is None or b is None or a[:-2] != b[:-2] or not _tier_eaf_agree(a, b):
                 found.append(f"tier {component}: {key} is {b}, the union's {a}")
     return found
 
 
-def _tier_eaf_agree(a: float, b: float, delta: float) -> bool:
-    pa, pb = np.array([a], np.float32), np.array([b], np.float32)
-    return bool(eaf_logits_agree(exact_eaf_logits(pa), exact_eaf_allowance(pa) + delta / 2,
-                                 exact_eaf_logits(pb), exact_eaf_allowance(pb) + delta / 2)[0])
+def _cell_allowances(
+    release: Path, component: str, crossovers: Crossovers
+) -> dict[tuple[str, int], float]:
+    """Each grid cell's eaf allowance, by `analysis_id` and the tier's own index (a Dense
+    row, or a shared row for the Overflow)."""
+    if component == "dense":
+        return {(aid, row): float(allowance) for aid, cells in _dense(release, crossovers).items()
+                for row, allowance in enumerate(cells["allowance"])}
+    rows = {str(alid): i for i, alid in enumerate(_alids(release))}
+    return {(aid, rows[alid]): cell[4] for aid, cells in _overflow(release).items()
+            for alid, cell in cells.items()}
 
 
-def _tier(release: Path, component: str) -> dict[tuple[str, ...], tuple[Any, ...]]:
+def _tier_eaf_agree(a: tuple[Any, ...], b: tuple[Any, ...]) -> bool:
+    pa, pb = np.array([a[-2]], np.float32), np.array([b[-2]], np.float32)
+    return bool(eaf_logits_agree(exact_eaf_logits(pa), exact_eaf_allowance(pa) + a[-1],
+                                 exact_eaf_logits(pb), exact_eaf_allowance(pb) + b[-1])[0])
+
+
+def _tier(release: Path, component: str, allowances: dict[tuple[str, int], float]
+          ) -> dict[tuple[str, ...], tuple[Any, ...]]:
     group = release_arrays(release / "dense" if component == "dense" else release)["top_hits"]
     alids = _dense_alids(release) if component == "dense" else _alids(release)
     order = _order(release)
     out: dict[tuple[str, ...], tuple[Any, ...]] = {}
     for tier in group.group_keys():
         t = group[tier]
-        variants = alids[np.asarray(t["variant_index"][:], np.int64)]
+        index = np.asarray(t["variant_index"][:], np.int64)
         analyses = np.asarray(t["analysis_index"][:], np.int64)
-        lead, r = _clumps(t)
+        names, lead, r = _clumps(t)
         columns = {name: np.asarray(t[name][:]) for name in ("z", "se", "imputed", "eaf")
                    if name in t}
-        for k in range(len(variants)):
-            a = int(analyses[k])
+        for k in range(len(index)):
+            aid = order[int(analyses[k])]
             # The lead is an offset into the Analysis's own clump slice, whose rows are
             # the union's in the same order once the tiers match: compared as stored.
-            out[(tier, order[a], str(variants[k]))] = (
+            out[(tier, aid, str(alids[index[k]]))] = (
                 float(columns["z"][k]), float(columns["se"][k]),
-                int(columns["imputed"][k]) if "imputed" in columns else None,
+                int(columns["imputed"][k]) if "imputed" in columns else None, names,
                 None if lead is None else tuple(lead[k].tolist()),
                 None if r is None else tuple(r[k].tolist()),
-                float(columns["eaf"][k]))
+                float(columns["eaf"][k]), allowances.get((aid, int(index[k])), 0.0))
     return out
 
 
-def _clumps(tier: Any) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Every Clump group's leads and r, side by side per tier row, in group-name order."""
+def _clumps(tier: Any) -> tuple[tuple[str, ...], np.ndarray | None, np.ndarray | None]:
+    """Every Clump group's name, then its leads and r side by side per tier row, in
+    group-name order: a group is compared by its name, then by its values."""
     if "clumps" not in tier:
-        return None, None
-    groups = [tier["clumps"][name] for name in sorted(tier["clumps"].group_keys())]
-    return (np.stack([np.asarray(g["lead"][:]) for g in groups], axis=1),
+        return (), None, None
+    names = tuple(sorted(tier["clumps"].group_keys()))
+    groups = [tier["clumps"][name] for name in names]
+    return (names, np.stack([np.asarray(g["lead"][:]) for g in groups], axis=1),
             np.stack([np.asarray(g["r"][:]) for g in groups], axis=1))
 
 
@@ -591,7 +618,7 @@ def test_every_tier_row_and_clump_assignment_is_the_unions(releases: dict[str, P
     splice, union = releases["splice"], releases["union"]
     tiers = release_arrays(union / "dense")["top_hits"]
     assert any("clumps" in tiers[t] for t in tiers.group_keys())
-    assert tier_differences(splice, union, _delta(splice, union)) == []
+    assert tier_differences(splice, union, _crossings(releases)) == []
 
 
 def test_rho_is_the_unions_within_adr_8as_bound(releases: dict[str, Path]) -> None:
@@ -776,3 +803,55 @@ def test_an_exact_added_crossover_gets_no_allowance(
     group["eaf_exception_value"][:] = values
     assert dense_differences(copy, releases["union"], _crossings(releases)) == [
         f"dense eaf: b row {row}"]
+
+
+@trial_only
+def test_an_exact_overflow_cell_that_became_dense_gets_no_allowance(
+    releases: dict[str, Path], tmp_path: Path
+) -> None:
+    """A crossover is a cell the observed build stored as a residual code; one it stored as
+    an exception was exact, and stays exact. Turning one coded crossover of the union's
+    observed build into an exception takes it out of the crossovers: classifying by
+    Overflow membership alone would keep it."""
+    import shutil
+
+    import zarr
+
+    observed = Path(shutil.copytree(releases["union_observed"], tmp_path / "obs.opengwasdb"))
+    before = _crossovers(observed, releases["union"])
+    aid = next(a for a in sorted(before) if before[a])
+    row = min(before[aid])
+    alid = _dense_alids(releases["union"])[row]
+    group = zarr.open_group(str(observed / "data.zarr" / "ragged"), mode="r+")
+    offsets = np.asarray(group["offsets"][:])
+    i = _order(observed).index(aid)
+    alids = _alids(observed)
+    segment = np.asarray(group["variant_index"][offsets[i]:offsets[i + 1]])
+    at = int(offsets[i]) + int(np.flatnonzero(alids[segment] == alid)[0])
+    codes = np.asarray(group["eaf"][:])
+    codes[at] = EAF_EXCEPTION
+    group["eaf"][:] = codes
+    after = _crossovers(observed, releases["union"])
+    assert row not in after[aid] and after[aid] == before[aid] - {row}
+
+
+@trial_only
+def test_a_replaced_id_is_not_kept(splice_seed: Path, splice_increment: Path) -> None:
+    """The Increment re-adds `a`: its cells are the Increment's, never SOURCE's, so it
+    inherits none of SOURCE's crossover allowances."""
+    assert _kept_ids({"b": splice_seed, "increment": splice_increment}) == {"b", "c", "d", "e"}
+
+
+@trial_only
+def test_a_renamed_clump_group_is_a_difference(
+    releases: dict[str, Path], tmp_path: Path
+) -> None:
+    """Clump groups are compared by name, then by value: the same assignments under another
+    name are a difference, as a named query would see."""
+    import shutil
+
+    copy = Path(shutil.copytree(releases["splice"], tmp_path / "copy.opengwasdb"))
+    clumps = copy / "dense" / "data.zarr" / "top_hits" / "p_5e_08" / "clumps"
+    (clumps / "default").rename(clumps / "renamed")
+    found = tier_differences(copy, releases["union"], _crossings(releases))
+    assert found and all("p_5e_08" in d for d in found)
