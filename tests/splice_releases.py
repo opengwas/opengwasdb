@@ -89,13 +89,16 @@ def _cell(analysis_id: str, i: int, row: Row) -> str:
     return f"{row.z}:1:{_eaf(analysis_id, row.pos)}"
 
 
-def build_observed(root: Path) -> Path:
-    """The Observed-Only Hybrid of the five Analyses: panel every other SNV."""
+def build_observed(root: Path, ids: tuple[str, ...] | None = None) -> Path:
+    """The Observed-Only Hybrid of the five Analyses, or of `ids` among them: panel every
+    other SNV."""
     from test_hybrid_build import make_manifest, make_vcf
 
     root.mkdir(parents=True, exist_ok=True)
     entries = []
     for analysis_id, rows in sorted(splice_rows().items()):
+        if ids is not None and analysis_id not in ids:
+            continue
         lines = [
             f"{r.chrom}\t{r.pos}\t.\t{r.ref}\t{r.alt}\t.\tPASS\t.\tES:SE:AF"
             f"\t{_cell(analysis_id, i, r)}\n"
@@ -110,7 +113,7 @@ def build_observed(root: Path) -> Path:
         make_manifest(root, entries), store, reference_panel=panel, store_id="splice",
         release_id="splice-obs", source_assembly="GRCh38",
     )
-    set_ancestry(store, ANCESTRY)
+    set_ancestry(store, {aid: ANCESTRY[aid] for aid in ANCESTRY if ids is None or aid in ids})
     return store
 
 
@@ -122,9 +125,10 @@ def subset_list(root: Path) -> Path:
     return path
 
 
-def build_published(root: Path) -> Path:
-    """The release a splice reads: completed, clumped, with Rho and an Indexed Subset."""
-    observed = build_observed(root / "observed")
+def build_published(root: Path, ids: tuple[str, ...] | None = None) -> Path:
+    """The release a splice reads: completed, clumped, with Rho and an Indexed Subset; of
+    `ids` only, for the equivalence test's R_B (ADR 0109 §8a)."""
+    observed = build_observed(root / "observed", ids)
     release = root / "release.opengwasdb"
     complete_hybrid_store(
         observed, release, PanelSource(completion_panel(root / "ld_panel"), ancestry="EUR"),
