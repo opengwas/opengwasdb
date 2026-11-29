@@ -1,0 +1,4145 @@
+{
+  "tool": "benchmarks/measure_dbsnp_rsids.py",
+  "argv": [
+    "--derived",
+    "/data/opengwasdb/reference/dbsnp/157/derived/cpra-rsids-v3",
+    "--byte-genome",
+    "/data/opengwasdb/reference/grch38/GRCh38.primary.bytes",
+    "--scan-398",
+    "OGS-00011=/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/398/reduce_4.json",
+    "--store",
+    "OGS-00013=/data/opengwasdb/stores/OGS-00013/store.opengwasdb",
+    "--store",
+    "OGS-00014=/data/opengwasdb/stores/OGS-00014/store.opengwasdb",
+    "--store",
+    "OGS-00016=/data/opengwasdb/stores/OGS-00016/store.opengwasdb",
+    "--store",
+    "OGS-00004=/data/opengwasdb/stores/OGS-00004/store.opengwasdb",
+    "--store",
+    "OGS-00017=/data/opengwasdb/stores/OGS-00017/store.opengwasdb",
+    "--store",
+    "OGS-00009=/data/opengwasdb/stores/OGS-00009/store.opengwasdb",
+    "--store",
+    "OGS-00005=/data/opengwasdb/stores/OGS-00005/store.opengwasdb",
+    "--store",
+    "OGS-00011=/data/opengwasdb/stores/OGS-00011/store.opengwasdb",
+    "--store",
+    "OGS-00012=/data/opengwasdb/stores/OGS-00012/store.opengwasdb",
+    "--store",
+    "OGS-00015=/data/opengwasdb/stores/OGS-00015/store.opengwasdb",
+    "--store",
+    "OGS-00003=/data/opengwasdb/stores/OGS-00003/store.opengwasdb",
+    "--store",
+    "OGS-00033=/data/opengwasdb/stores/OGS-00033/store.opengwasdb",
+    "--store",
+    "OGS-00032=/data/opengwasdb/stores/OGS-00032/store.opengwasdb",
+    "--store",
+    "OGS-00024=/data/opengwasdb/stores/OGS-00024/store.opengwasdb",
+    "--store",
+    "OGS-00006=/data/opengwasdb/stores/OGS-00006/store.opengwasdb",
+    "--store",
+    "OGS-00027=/data/opengwasdb/stores/OGS-00027/store.opengwasdb",
+    "--store",
+    "OGS-00025=/data/opengwasdb/stores/OGS-00025/store.opengwasdb",
+    "--store",
+    "OGS-00026=/data/opengwasdb/stores/OGS-00026/store.opengwasdb",
+    "--store",
+    "OGS-00001=/data/opengwasdb/stores/OGS-00001/store.opengwasdb",
+    "--store",
+    "OGS-00007=/data/opengwasdb/stores/OGS-00007/store.opengwasdb",
+    "--workers",
+    "7"
+  ],
+  "host_load_start": {
+    "load_1m": 138.67,
+    "load_5m": 124.06,
+    "load_15m": 123.35,
+    "cpus": 224
+  },
+  "worktree_clean": true,
+  "commit": "1a0878a7",
+  "measured_at": "2026-11-29T07:47:29.622640+00:00",
+  "opengwasdb_path": "/data/opengwasdb/work/orchestrate/opengwasdb-525/scratch/524-a/derive-tree/opengwasdb",
+  "opengwasdb_fingerprint": "8bcc379b85439a211e58efc32d6d945d6874d130df8b8058cd80ec5524dd382c",
+  "inputs": {
+    "derived": "/data/opengwasdb/reference/dbsnp/157/derived/cpra-rsids-v3",
+    "dbsnp": {
+      "dbSNP_BUILD_ID": "157",
+      "reference": "GRCh38.p14",
+      "vcf": {
+        "bytes": 29552227779,
+        "md5": "6a6f313e92a39c337571174dad12cfe1",
+        "path": "/data/opengwasdb/reference/dbsnp/157/GCF_000001405.40.gz",
+        "sha256": "43bb897b69177555a8e9edeb7d8c8ea3e581dddaefadfafe29f36bed0d870574"
+      },
+      "merged": {
+        "bytes": 813797312,
+        "md5": "5d9c56c9b8c3412eb0195a63f12e1ebf",
+        "path": "/data/opengwasdb/reference/dbsnp/157/refsnp-merged.json.bz2",
+        "sha256": "3ea8d75ecd89d87c571784a74ba09099806ec817eff9dd015a6c3874048dafee"
+      }
+    },
+    "byte_genome": {
+      "path": "/data/opengwasdb/reference/grch38/GRCh38.primary.bytes",
+      "sequence_digest": "263979d2475a76b5396c58dbeee0138d3548cf5011f53f2189662466c789e258"
+    },
+    "derived_rows": {
+      "live_rsids": 1171181792,
+      "merged_pairs": 20577878,
+      "named_rsids": 1171032896,
+      "other_rows": 147368103,
+      "snv_rows": 1243885610
+    },
+    "scan_398": {
+      "OGS-00011": "/data/opengwasdb/work/orchestrate/opengwasdb-367/scratch/398/reduce_4.json"
+    }
+  },
+  "workers": 7,
+  "seconds": 707.3,
+  "size_basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+  "summary": [
+    {
+      "store": "OGS-00011",
+      "variants": 47920732,
+      "dbsnp_named": 47159884,
+      "dbsnp_absent": 223134,
+      "disputed": 8941,
+      "no_cpra": 528773,
+      "names_kept": 44287157,
+      "names_changed": 1436713,
+      "names_changed_merged": 1134047,
+      "names_gained": 1436014,
+      "names_lost": 220616,
+      "rsid_index_mb_uint32": 377.3,
+      "rsid_index_mb_uint64": 565.9,
+      "rsid_index_mb_0_3": 1301.2,
+      "alias_pairs": 16104621,
+      "alias_index_mb_uint32": 128.84,
+      "join_seconds": 239.97,
+      "read_and_form_seconds": 492.1
+    },
+    {
+      "store": "OGS-00013",
+      "variants": 40200979,
+      "dbsnp_named": 36564364,
+      "dbsnp_absent": 9185,
+      "disputed": 5972,
+      "no_cpra": 3621458,
+      "names_kept": 35504623,
+      "names_changed": 2435,
+      "names_changed_merged": 70,
+      "names_gained": 1057306,
+      "names_lost": 3962,
+      "rsid_index_mb_uint32": 292.5,
+      "rsid_index_mb_uint64": 438.8,
+      "rsid_index_mb_0_3": 1035.0,
+      "alias_pairs": 6621894,
+      "alias_index_mb_uint32": 52.98,
+      "join_seconds": 112.87,
+      "read_and_form_seconds": 325.4
+    },
+    {
+      "store": "OGS-00033",
+      "variants": 35073658,
+      "dbsnp_named": 35014747,
+      "dbsnp_absent": 27493,
+      "disputed": 6926,
+      "no_cpra": 24492,
+      "names_kept": 30841257,
+      "names_changed": 625915,
+      "names_changed_merged": 517785,
+      "names_gained": 3547575,
+      "names_lost": 15543,
+      "rsid_index_mb_uint32": 280.1,
+      "rsid_index_mb_uint64": 420.2,
+      "rsid_index_mb_0_3": 882.2,
+      "alias_pairs": 15856260,
+      "alias_index_mb_uint32": 126.85,
+      "join_seconds": 206.48,
+      "read_and_form_seconds": 382.2
+    },
+    {
+      "store": "OGS-00014",
+      "variants": 30380465,
+      "dbsnp_named": 27346852,
+      "dbsnp_absent": 7658,
+      "disputed": 4033,
+      "no_cpra": 3021922,
+      "names_kept": 26568624,
+      "names_changed": 2170,
+      "names_changed_merged": 46,
+      "names_gained": 776058,
+      "names_lost": 2872,
+      "rsid_index_mb_uint32": 218.8,
+      "rsid_index_mb_uint64": 328.2,
+      "rsid_index_mb_0_3": 780.1,
+      "alias_pairs": 6465564,
+      "alias_index_mb_uint32": 51.72,
+      "join_seconds": 94.8,
+      "read_and_form_seconds": 255.4
+    },
+    {
+      "store": "OGS-00016",
+      "variants": 27929380,
+      "dbsnp_named": 26628513,
+      "dbsnp_absent": 145,
+      "disputed": 2784,
+      "no_cpra": 1297938,
+      "names_kept": 26626329,
+      "names_changed": 2184,
+      "names_changed_merged": 46,
+      "names_gained": 0,
+      "names_lost": 2929,
+      "rsid_index_mb_uint32": 213.0,
+      "rsid_index_mb_uint64": 319.5,
+      "rsid_index_mb_0_3": 782.0,
+      "alias_pairs": 6185413,
+      "alias_index_mb_uint32": 49.48,
+      "join_seconds": 79.08,
+      "read_and_form_seconds": 207.1
+    },
+    {
+      "store": "OGS-00004",
+      "variants": 23726262,
+      "dbsnp_named": 23706944,
+      "dbsnp_absent": 14644,
+      "disputed": 4666,
+      "no_cpra": 8,
+      "names_kept": 19875775,
+      "names_changed": 126817,
+      "names_changed_merged": 101527,
+      "names_gained": 3704352,
+      "names_lost": 5885,
+      "rsid_index_mb_uint32": 189.7,
+      "rsid_index_mb_uint64": 284.5,
+      "rsid_index_mb_0_3": 560.2,
+      "alias_pairs": 14087617,
+      "alias_index_mb_uint32": 112.7,
+      "join_seconds": 158.13,
+      "read_and_form_seconds": 268.1
+    },
+    {
+      "store": "OGS-00017",
+      "variants": 21549493,
+      "dbsnp_named": 19688327,
+      "dbsnp_absent": 97912,
+      "disputed": 2771,
+      "no_cpra": 1760483,
+      "names_kept": 19392042,
+      "names_changed": 3,
+      "names_changed_merged": 3,
+      "names_gained": 296282,
+      "names_lost": 3901,
+      "rsid_index_mb_uint32": 157.5,
+      "rsid_index_mb_uint64": 236.3,
+      "rsid_index_mb_0_3": 572.1,
+      "alias_pairs": 5961972,
+      "alias_index_mb_uint32": 47.7,
+      "join_seconds": 61.14,
+      "read_and_form_seconds": 169.4
+    },
+    {
+      "store": "OGS-00003",
+      "variants": 21327043,
+      "dbsnp_named": 21222230,
+      "dbsnp_absent": 101882,
+      "disputed": 2931,
+      "no_cpra": 0,
+      "names_kept": 20428766,
+      "names_changed": 490,
+      "names_changed_merged": 490,
+      "names_gained": 792974,
+      "names_lost": 4181,
+      "rsid_index_mb_uint32": 169.8,
+      "rsid_index_mb_uint64": 254.7,
+      "rsid_index_mb_0_3": 572.1,
+      "alias_pairs": 9213660,
+      "alias_index_mb_uint32": 73.71,
+      "join_seconds": 82.37,
+      "read_and_form_seconds": 178.4
+    },
+    {
+      "store": "OGS-00012",
+      "variants": 20548967,
+      "dbsnp_named": 19340765,
+      "dbsnp_absent": 1171,
+      "disputed": 2173,
+      "no_cpra": 1204858,
+      "names_kept": 19172614,
+      "names_changed": 1502,
+      "names_changed_merged": 40,
+      "names_gained": 166649,
+      "names_lost": 2100,
+      "rsid_index_mb_uint32": 154.7,
+      "rsid_index_mb_uint64": 232.1,
+      "rsid_index_mb_0_3": 563.9,
+      "alias_pairs": 6010420,
+      "alias_index_mb_uint32": 48.08,
+      "join_seconds": 58.95,
+      "read_and_form_seconds": 157.5
+    },
+    {
+      "store": "OGS-00032",
+      "variants": 18286586,
+      "dbsnp_named": 18257038,
+      "dbsnp_absent": 16044,
+      "disputed": 3943,
+      "no_cpra": 9561,
+      "names_kept": 15654512,
+      "names_changed": 390970,
+      "names_changed_merged": 294794,
+      "names_gained": 2211556,
+      "names_lost": 6950,
+      "rsid_index_mb_uint32": 146.1,
+      "rsid_index_mb_uint64": 219.1,
+      "rsid_index_mb_0_3": 449.7,
+      "alias_pairs": 13734855,
+      "alias_index_mb_uint32": 109.88,
+      "join_seconds": 131.59,
+      "read_and_form_seconds": 225.7
+    },
+    {
+      "store": "OGS-00005",
+      "variants": 18483436,
+      "dbsnp_named": 18464241,
+      "dbsnp_absent": 15370,
+      "disputed": 3821,
+      "no_cpra": 4,
+      "names_kept": 14091038,
+      "names_changed": 66413,
+      "names_changed_merged": 52743,
+      "names_gained": 4306790,
+      "names_lost": 5422,
+      "rsid_index_mb_uint32": 147.7,
+      "rsid_index_mb_uint64": 221.6,
+      "rsid_index_mb_0_3": 396.6,
+      "alias_pairs": 13691062,
+      "alias_index_mb_uint32": 109.53,
+      "join_seconds": 137.83,
+      "read_and_form_seconds": 227.8
+    },
+    {
+      "store": "OGS-00006",
+      "variants": 12058872,
+      "dbsnp_named": 12055566,
+      "dbsnp_absent": 1673,
+      "disputed": 1633,
+      "no_cpra": 0,
+      "names_kept": 11486720,
+      "names_changed": 1973,
+      "names_changed_merged": 1253,
+      "names_gained": 566873,
+      "names_lost": 3147,
+      "rsid_index_mb_uint32": 96.4,
+      "rsid_index_mb_uint64": 144.7,
+      "rsid_index_mb_0_3": 321.8,
+      "alias_pairs": 5783891,
+      "alias_index_mb_uint32": 46.27,
+      "join_seconds": 41.86,
+      "read_and_form_seconds": 88.4
+    },
+    {
+      "store": "OGS-00015",
+      "variants": 11650615,
+      "dbsnp_named": 9663526,
+      "dbsnp_absent": 6901,
+      "disputed": 2139,
+      "no_cpra": 1978049,
+      "names_kept": 8770510,
+      "names_changed": 729,
+      "names_changed_merged": 6,
+      "names_gained": 892287,
+      "names_lost": 803,
+      "rsid_index_mb_uint32": 77.3,
+      "rsid_index_mb_uint64": 116.0,
+      "rsid_index_mb_0_3": 261.4,
+      "alias_pairs": 5606650,
+      "alias_index_mb_uint32": 44.85,
+      "join_seconds": 39.55,
+      "read_and_form_seconds": 106.7
+    },
+    {
+      "store": "OGS-00024",
+      "variants": 12703501,
+      "dbsnp_named": 12690096,
+      "dbsnp_absent": 10916,
+      "disputed": 2489,
+      "no_cpra": 0,
+      "names_kept": 6752937,
+      "names_changed": 668,
+      "names_changed_merged": 405,
+      "names_gained": 5936491,
+      "names_lost": 1750,
+      "rsid_index_mb_uint32": 101.5,
+      "rsid_index_mb_uint64": 152.3,
+      "rsid_index_mb_0_3": 189.2,
+      "alias_pairs": 11158849,
+      "alias_index_mb_uint32": 89.27,
+      "join_seconds": 84.13,
+      "read_and_form_seconds": 140.0
+    },
+    {
+      "store": "OGS-00027",
+      "variants": 8925496,
+      "dbsnp_named": 8923420,
+      "dbsnp_absent": 1010,
+      "disputed": 1030,
+      "no_cpra": 36,
+      "names_kept": 8780287,
+      "names_changed": 140856,
+      "names_changed_merged": 139526,
+      "names_gained": 2277,
+      "names_lost": 2038,
+      "rsid_index_mb_uint32": 71.4,
+      "rsid_index_mb_uint64": 107.1,
+      "rsid_index_mb_0_3": 249.9,
+      "alias_pairs": 5173158,
+      "alias_index_mb_uint32": 41.39,
+      "join_seconds": 28.18,
+      "read_and_form_seconds": 61.3
+    },
+    {
+      "store": "OGS-00009",
+      "variants": 11191070,
+      "dbsnp_named": 10577115,
+      "dbsnp_absent": 1286,
+      "disputed": 1156,
+      "no_cpra": 611513,
+      "names_kept": 9840209,
+      "names_changed": 1971,
+      "names_changed_merged": 1365,
+      "names_gained": 734935,
+      "names_lost": 2109,
+      "rsid_index_mb_uint32": 84.6,
+      "rsid_index_mb_uint64": 126.9,
+      "rsid_index_mb_0_3": 275.7,
+      "alias_pairs": 5594573,
+      "alias_index_mb_uint32": 44.76,
+      "join_seconds": 34.24,
+      "read_and_form_seconds": 82.8
+    },
+    {
+      "store": "OGS-00026",
+      "variants": 2746673,
+      "dbsnp_named": 2743393,
+      "dbsnp_absent": 2882,
+      "disputed": 398,
+      "no_cpra": 0,
+      "names_kept": 1282600,
+      "names_changed": 146,
+      "names_changed_merged": 132,
+      "names_gained": 1460647,
+      "names_lost": 419,
+      "rsid_index_mb_uint32": 21.9,
+      "rsid_index_mb_uint64": 32.9,
+      "rsid_index_mb_0_3": 35.9,
+      "alias_pairs": 3202037,
+      "alias_index_mb_uint32": 25.62,
+      "join_seconds": 22.38,
+      "read_and_form_seconds": 31.9
+    },
+    {
+      "store": "OGS-00025",
+      "variants": 2293885,
+      "dbsnp_named": 2290718,
+      "dbsnp_absent": 2484,
+      "disputed": 683,
+      "no_cpra": 0,
+      "names_kept": 1129065,
+      "names_changed": 134,
+      "names_changed_merged": 120,
+      "names_gained": 1161519,
+      "names_lost": 243,
+      "rsid_index_mb_uint32": 18.3,
+      "rsid_index_mb_uint64": 27.5,
+      "rsid_index_mb_0_3": 31.6,
+      "alias_pairs": 2694985,
+      "alias_index_mb_uint32": 21.56,
+      "join_seconds": 19.84,
+      "read_and_form_seconds": 27.4
+    },
+    {
+      "store": "OGS-00007",
+      "variants": 159816,
+      "dbsnp_named": 159811,
+      "dbsnp_absent": 0,
+      "disputed": 0,
+      "no_cpra": 5,
+      "names_kept": 159774,
+      "names_changed": 37,
+      "names_changed_merged": 36,
+      "names_gained": 0,
+      "names_lost": 0,
+      "rsid_index_mb_uint32": 1.3,
+      "rsid_index_mb_uint64": 1.9,
+      "rsid_index_mb_0_3": 4.5,
+      "alias_pairs": 150054,
+      "alias_index_mb_uint32": 1.2,
+      "join_seconds": 2.35,
+      "read_and_form_seconds": 0.8
+    },
+    {
+      "store": "OGS-00001",
+      "variants": 118103,
+      "dbsnp_named": 118023,
+      "dbsnp_absent": 78,
+      "disputed": 1,
+      "no_cpra": 1,
+      "names_kept": 71336,
+      "names_changed": 14983,
+      "names_changed_merged": 14975,
+      "names_gained": 31704,
+      "names_lost": 0,
+      "rsid_index_mb_uint32": 0.9,
+      "rsid_index_mb_uint64": 1.4,
+      "rsid_index_mb_0_3": 2.4,
+      "alias_pairs": 143777,
+      "alias_index_mb_uint32": 1.15,
+      "join_seconds": 2.94,
+      "read_and_form_seconds": 1.7
+    }
+  ],
+  "stores": [
+    {
+      "label": "OGS-00011",
+      "path": "/data/opengwasdb/stores/OGS-00011/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "counts": {
+        "dbsnp_absent": 223134,
+        "dbsnp_named": 47159884,
+        "disputed": 8941,
+        "names.changed": 1436713,
+        "names.changed_store_name_merged_into_dbsnps": 1134047,
+        "names.gained": 1436014,
+        "names.kept": 44287157,
+        "names.lost_absent": 212200,
+        "names.lost_disputed": 8416,
+        "names.no_cpra_store_named": 528568,
+        "names.no_cpra_unnamed": 205,
+        "names.none_absent": 10934,
+        "names.none_disputed": 525,
+        "no_cpra.allele_not_reference": 527050,
+        "no_cpra.off_sequence": 1713,
+        "no_cpra.ref_mismatch": 10,
+        "variants": 47920732
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:10037:T:C",
+            "rs553396639",
+            "rs1639542418"
+          ],
+          [
+            "1:10049:T:C",
+            "rs142075934",
+            "rs1639543533"
+          ],
+          [
+            "1:10352:T:C",
+            "rs150218945",
+            "rs866100747"
+          ],
+          [
+            "1:10523:T:C",
+            "rs531209772",
+            "rs1639563719"
+          ],
+          [
+            "1:12999:C:T",
+            "rs571578404",
+            "rs1639583104"
+          ],
+          [
+            "1:13323:C:T",
+            "rs79206619",
+            "rs749471528"
+          ],
+          [
+            "1:13335:T:C",
+            "rs543857153",
+            "rs1290819433"
+          ],
+          [
+            "1:13508:T:C",
+            "rs193033518",
+            "rs4951868"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:10016:C:T",
+            "rs1639541071"
+          ],
+          [
+            "1:13079:C:G",
+            "rs78890234"
+          ],
+          [
+            "1:13752:T:C",
+            "rs796817765"
+          ],
+          [
+            "1:13757:G:A",
+            "rs879805273"
+          ],
+          [
+            "1:14397:CTGT:C",
+            "rs756427959"
+          ],
+          [
+            "1:14542:A:G",
+            "rs1045833"
+          ],
+          [
+            "1:14590:G:A",
+            "rs707679"
+          ],
+          [
+            "1:14948:G:A",
+            "rs201855936"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:10203:C:A",
+            "rs556945825"
+          ],
+          [
+            "1:10266:C:T",
+            "rs188776774"
+          ],
+          [
+            "1:10294:C:G",
+            "rs573026104"
+          ],
+          [
+            "1:10374:C:G",
+            "rs540079214"
+          ],
+          [
+            "1:10416:C:T",
+            "rs561777582"
+          ],
+          [
+            "1:10517:C:T",
+            "rs565820112"
+          ],
+          [
+            "1:10577:C:T",
+            "rs528656076"
+          ],
+          [
+            "1:10793:G:T",
+            "rs371219630"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:629482:T:C",
+            "rs1988726"
+          ],
+          [
+            "1:629506:T:C",
+            "rs573434751"
+          ],
+          [
+            "1:629540:T:C",
+            "rs577613042"
+          ],
+          [
+            "1:629556:T:C",
+            "rs573847428"
+          ],
+          [
+            "1:629622:T:C",
+            "rs370421824"
+          ],
+          [
+            "1:629624:T:A",
+            "rs550622325"
+          ],
+          [
+            "1:629626:T:C",
+            "rs1856864"
+          ],
+          [
+            "1:629634:G:A",
+            "rs57660636"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 47159884,
+        "rsid_index_entries_sharing_a_cpra": 6702,
+        "rsid_index_bytes_uint32": 377279328,
+        "rsid_index_bytes_uint64": 565918864,
+        "alias_pairs": 16104621,
+        "alias_index_bytes_uint32": 128837224,
+        "alias_index_bytes_uint64": 257674192,
+        "rsid_index_bytes_0_3": 1301246104,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": true,
+        "case_1": {
+          "alids": 6503,
+          "outcomes": {
+            "dbsnp_disputed": 14,
+            "dbsnp_names_another": 520,
+            "dbsnp_names_none": 82,
+            "dbsnp_names_one_of_the_sources": 5628,
+            "no_cpra": 259
+          }
+        },
+        "case_2": {
+          "alids": 5505,
+          "outcomes": {
+            "dbsnp_disputed": 14,
+            "dbsnp_names_another": 43,
+            "dbsnp_names_none": 88,
+            "dbsnp_names_one_of_the_sources": 5103,
+            "no_cpra": 257
+          }
+        }
+      },
+      "seconds": {
+        "alias_filter": 47.01,
+        "form_cpra": 68.96,
+        "join_lookup": 184.32,
+        "join_total": 239.97,
+        "rsid_index_sort": 8.65,
+        "total": 492.11
+      }
+    },
+    {
+      "label": "OGS-00013",
+      "path": "/data/opengwasdb/stores/OGS-00013/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "sorted",
+      "counts": {
+        "cpra.indel_reference_inferred": 394548,
+        "dbsnp_absent": 9185,
+        "dbsnp_named": 36564364,
+        "disputed": 5972,
+        "names.changed": 2435,
+        "names.changed_store_name_merged_into_dbsnps": 70,
+        "names.gained": 1057306,
+        "names.kept": 35504623,
+        "names.lost_absent": 428,
+        "names.lost_disputed": 3534,
+        "names.no_cpra_store_named": 1453956,
+        "names.no_cpra_unnamed": 2167502,
+        "names.none_absent": 8757,
+        "names.none_disputed": 2438,
+        "no_cpra.indel_neither": 21,
+        "no_cpra.indel_unsettled": 3621437,
+        "variants": 40200979
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:1667424:T:TAAAATA",
+            "rs76187963",
+            "rs35902057"
+          ],
+          [
+            "1:1735008:G:GGTTT",
+            "rs34869725",
+            "rs1553179954"
+          ],
+          [
+            "1:2416398:G:GGGACA",
+            "rs55744642",
+            "rs70954601"
+          ],
+          [
+            "1:5499526:A:AAGAT",
+            "rs370395142",
+            "rs55854427"
+          ],
+          [
+            "1:5945903:T:TG",
+            "rs70977997",
+            "rs1553185052"
+          ],
+          [
+            "1:5956063:G:GGC",
+            "rs575700485",
+            "rs1553190508"
+          ],
+          [
+            "1:7733671:C:CAAAAAAAT",
+            "rs71567312",
+            "rs1553269828"
+          ],
+          [
+            "1:8289646:C:CTTTCTTTCTTTCT",
+            "rs199963479",
+            "rs35623324"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:16103:T:G",
+            "rs78376469"
+          ],
+          [
+            "1:16125:T:G",
+            "rs80224649"
+          ],
+          [
+            "1:16257:G:C",
+            "rs11489794"
+          ],
+          [
+            "1:16280:T:C",
+            "rs866639523"
+          ],
+          [
+            "1:16288:C:G",
+            "rs113141985"
+          ],
+          [
+            "1:16298:C:T",
+            "rs2747966"
+          ],
+          [
+            "1:16378:T:C",
+            "rs148220436"
+          ],
+          [
+            "1:16495:G:C",
+            "rs3210724"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:8027004:C:CAG",
+            "rs112992564"
+          ],
+          [
+            "2:92090273:T:A",
+            "rs975601694"
+          ],
+          [
+            "2:92093097:A:G",
+            "rs902161391"
+          ],
+          [
+            "2:92094542:C:G",
+            "rs898830561"
+          ],
+          [
+            "2:92115738:T:C",
+            "rs941781322"
+          ],
+          [
+            "2:92115994:C:G",
+            "rs878992844"
+          ],
+          [
+            "2:92116017:G:A",
+            "rs929251929"
+          ],
+          [
+            "2:92116083:A:G",
+            "rs776967329"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:629543:T:C",
+            "rs543495092"
+          ],
+          [
+            "1:1251997:G:A",
+            "rs376389017"
+          ],
+          [
+            "1:1252013:G:A",
+            "rs556181764"
+          ],
+          [
+            "1:1252045:G:A",
+            "rs115584262"
+          ],
+          [
+            "1:1252046:T:C",
+            "rs183288694"
+          ],
+          [
+            "1:1252068:G:A",
+            "rs112615655"
+          ],
+          [
+            "1:1252092:G:A",
+            "rs149976756"
+          ],
+          [
+            "1:1252194:C:T",
+            "rs59462985"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 36564364,
+        "rsid_index_entries_sharing_a_cpra": 3,
+        "rsid_index_bytes_uint32": 292515168,
+        "rsid_index_bytes_uint64": 438772624,
+        "alias_pairs": 6621894,
+        "alias_index_bytes_uint32": 52975408,
+        "alias_index_bytes_uint64": 105950560,
+        "rsid_index_bytes_0_3": 1035019584,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 38.88,
+        "form_cpra": 74.05,
+        "join_lookup": 67.26,
+        "join_total": 112.87,
+        "rsid_index_sort": 6.73,
+        "total": 325.41
+      }
+    },
+    {
+      "label": "OGS-00033",
+      "path": "/data/opengwasdb/stores/OGS-00033/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "counts": {
+        "dbsnp_absent": 27493,
+        "dbsnp_named": 35014747,
+        "disputed": 6926,
+        "names.changed": 625915,
+        "names.changed_store_name_merged_into_dbsnps": 517785,
+        "names.gained": 3547575,
+        "names.kept": 30841257,
+        "names.lost_absent": 10916,
+        "names.lost_disputed": 4627,
+        "names.no_cpra_store_named": 24485,
+        "names.no_cpra_unnamed": 7,
+        "names.none_absent": 16577,
+        "names.none_disputed": 2299,
+        "no_cpra.allele_not_reference": 24223,
+        "no_cpra.off_sequence": 264,
+        "no_cpra.ref_mismatch": 5,
+        "variants": 35073658
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:55429:G:A",
+            "rs539685112",
+            "rs2521603056"
+          ],
+          [
+            "1:63735:CCTA:C",
+            "rs201888535",
+            "rs61158452"
+          ],
+          [
+            "1:79320:G:A",
+            "rs551753612",
+            "rs1640061437"
+          ],
+          [
+            "1:82133:CAA:C",
+            "rs550749506",
+            "rs201023701"
+          ],
+          [
+            "1:91551:G:GT",
+            "rs375085441",
+            "rs61483841"
+          ],
+          [
+            "1:95054:G:A",
+            "rs534537800",
+            "rs1640298716"
+          ],
+          [
+            "1:98992:G:A",
+            "rs553461780",
+            "rs1640383042"
+          ],
+          [
+            "1:129029:T:G",
+            "rs545921976",
+            "rs370553487"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:12894:G:T",
+            "rs1224074355"
+          ],
+          [
+            "1:12948:T:C",
+            "rs1199063229"
+          ],
+          [
+            "1:13079:C:G",
+            "rs78890234"
+          ],
+          [
+            "1:13302:C:T",
+            "rs75241669"
+          ],
+          [
+            "1:13417:C:CGAGA",
+            "rs777038595"
+          ],
+          [
+            "1:13418:G:A",
+            "rs75175547"
+          ],
+          [
+            "1:13528:C:G",
+            "rs748298247"
+          ],
+          [
+            "1:13613:T:A",
+            "rs879980801"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:10872:A:G",
+            "rs144434886"
+          ],
+          [
+            "1:11389:G:T",
+            "rs138684542"
+          ],
+          [
+            "1:12146:A:C",
+            "rs530336481"
+          ],
+          [
+            "1:15529:A:G",
+            "rs564725018"
+          ],
+          [
+            "1:17682:C:A",
+            "rs186767834"
+          ],
+          [
+            "1:18026:G:A",
+            "rs570727975"
+          ],
+          [
+            "1:21504:C:A",
+            "rs145424119"
+          ],
+          [
+            "1:22605:C:A",
+            "rs77156455"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:629482:T:C",
+            "rs1988726"
+          ],
+          [
+            "1:629540:T:C",
+            "rs577613042"
+          ],
+          [
+            "1:630773:C:T",
+            "rs555061792"
+          ],
+          [
+            "1:630943:G:A",
+            "rs572007875"
+          ],
+          [
+            "1:630991:A:G",
+            "rs1832731"
+          ],
+          [
+            "1:631010:T:C",
+            "rs7418044"
+          ],
+          [
+            "1:1252013:G:A",
+            "rs556181764"
+          ],
+          [
+            "1:1252017:C:A",
+            "rs1009187607"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 35014747,
+        "rsid_index_entries_sharing_a_cpra": 2131,
+        "rsid_index_bytes_uint32": 280118232,
+        "rsid_index_bytes_uint64": 420177220,
+        "alias_pairs": 15856260,
+        "alias_index_bytes_uint32": 126850336,
+        "alias_index_bytes_uint64": 253700416,
+        "rsid_index_bytes_0_3": 882201856,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 37.88,
+        "form_cpra": 53.89,
+        "join_lookup": 162.73,
+        "join_total": 206.48,
+        "rsid_index_sort": 5.87,
+        "total": 382.23
+      }
+    },
+    {
+      "label": "OGS-00014",
+      "path": "/data/opengwasdb/stores/OGS-00014/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "sorted",
+      "counts": {
+        "cpra.indel_reference_inferred": 341210,
+        "dbsnp_absent": 7658,
+        "dbsnp_named": 27346852,
+        "disputed": 4033,
+        "names.changed": 2170,
+        "names.changed_store_name_merged_into_dbsnps": 46,
+        "names.gained": 776058,
+        "names.kept": 26568624,
+        "names.lost_absent": 144,
+        "names.lost_disputed": 2728,
+        "names.no_cpra_store_named": 1286600,
+        "names.no_cpra_unnamed": 1735322,
+        "names.none_absent": 7514,
+        "names.none_disputed": 1305,
+        "no_cpra.indel_neither": 19,
+        "no_cpra.indel_unsettled": 3021903,
+        "variants": 30380465
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:1667424:T:TAAAATA",
+            "rs76187963",
+            "rs35902057"
+          ],
+          [
+            "1:1735008:G:GGTTT",
+            "rs34869725",
+            "rs1553179954"
+          ],
+          [
+            "1:2416398:G:GGGACA",
+            "rs55744642",
+            "rs70954601"
+          ],
+          [
+            "1:5499526:A:AAGAT",
+            "rs370395142",
+            "rs55854427"
+          ],
+          [
+            "1:5945903:T:TG",
+            "rs70977997",
+            "rs1553185052"
+          ],
+          [
+            "1:5956063:G:GGC",
+            "rs575700485",
+            "rs1553190508"
+          ],
+          [
+            "1:7733671:C:CAAAAAAAT",
+            "rs71567312",
+            "rs1553269828"
+          ],
+          [
+            "1:8289646:C:CTTTCTTTCTTTCT",
+            "rs199963479",
+            "rs35623324"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:16257:G:C",
+            "rs11489794"
+          ],
+          [
+            "1:16487:T:C",
+            "rs373516660"
+          ],
+          [
+            "1:16571:G:A",
+            "rs12405900"
+          ],
+          [
+            "1:16682:G:A",
+            "rs12405913"
+          ],
+          [
+            "1:16823:G:A",
+            "rs760093957"
+          ],
+          [
+            "1:16841:G:T",
+            "rs62636368"
+          ],
+          [
+            "1:16856:A:G",
+            "rs3891260"
+          ],
+          [
+            "1:16957:G:T",
+            "rs200658479"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:8027004:C:CAG",
+            "rs112992564"
+          ],
+          [
+            "2:219846136:C:CTCTA",
+            "rs138693498"
+          ],
+          [
+            "6:26726385:T:C",
+            "rs530169642"
+          ],
+          [
+            "6:26727052:G:A",
+            "rs189825049"
+          ],
+          [
+            "6:26727053:C:A",
+            "rs544327975"
+          ],
+          [
+            "6:61469169:T:G",
+            "rs989318995"
+          ],
+          [
+            "6:61472301:C:T",
+            "rs999525156"
+          ],
+          [
+            "6:61485259:G:A",
+            "rs879561638"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:1252045:G:A",
+            "rs115584262"
+          ],
+          [
+            "1:1252046:T:C",
+            "rs183288694"
+          ],
+          [
+            "1:1252068:G:A",
+            "rs112615655"
+          ],
+          [
+            "1:1252092:G:A",
+            "rs149976756"
+          ],
+          [
+            "1:1252136:C:T",
+            "rs1287589089"
+          ],
+          [
+            "1:1252194:C:T",
+            "rs59462985"
+          ],
+          [
+            "1:1252223:G:T",
+            "rs190755574"
+          ],
+          [
+            "1:1252261:C:T",
+            "rs74491544"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 27346852,
+        "rsid_index_entries_sharing_a_cpra": 3,
+        "rsid_index_bytes_uint32": 218775072,
+        "rsid_index_bytes_uint64": 328162480,
+        "alias_pairs": 6465564,
+        "alias_index_bytes_uint32": 51724768,
+        "alias_index_bytes_uint64": 103449280,
+        "rsid_index_bytes_0_3": 780087704,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 35.51,
+        "form_cpra": 60.81,
+        "join_lookup": 54.4,
+        "join_total": 94.8,
+        "rsid_index_sort": 4.89,
+        "total": 255.39
+      }
+    },
+    {
+      "label": "OGS-00016",
+      "path": "/data/opengwasdb/stores/OGS-00016/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "sorted",
+      "counts": {
+        "cpra.indel_reference_inferred": 94286,
+        "dbsnp_absent": 145,
+        "dbsnp_named": 26628513,
+        "disputed": 2784,
+        "names.changed": 2184,
+        "names.changed_store_name_merged_into_dbsnps": 46,
+        "names.kept": 26626329,
+        "names.lost_absent": 145,
+        "names.lost_disputed": 2784,
+        "names.no_cpra_store_named": 1297938,
+        "no_cpra.indel_neither": 20,
+        "no_cpra.indel_unsettled": 1297918,
+        "variants": 27929380
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:1667424:T:TAAAATA",
+            "rs76187963",
+            "rs35902057"
+          ],
+          [
+            "1:1735008:G:GGTTT",
+            "rs34869725",
+            "rs1553179954"
+          ],
+          [
+            "1:2416398:G:GGGACA",
+            "rs55744642",
+            "rs70954601"
+          ],
+          [
+            "1:5499526:A:AAGAT",
+            "rs370395142",
+            "rs55854427"
+          ],
+          [
+            "1:5945903:T:TG",
+            "rs70977997",
+            "rs1553185052"
+          ],
+          [
+            "1:5956063:G:GGC",
+            "rs575700485",
+            "rs1553190508"
+          ],
+          [
+            "1:7733671:C:CAAAAAAAT",
+            "rs71567312",
+            "rs1553269828"
+          ],
+          [
+            "1:8289646:C:CTTTCTTTCTTTCT",
+            "rs199963479",
+            "rs35623324"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:8027004:C:CAG",
+            "rs112992564"
+          ],
+          [
+            "2:219846136:C:CTCTA",
+            "rs138693498"
+          ],
+          [
+            "6:26726385:T:C",
+            "rs530169642"
+          ],
+          [
+            "6:26727052:G:A",
+            "rs189825049"
+          ],
+          [
+            "6:26727053:C:A",
+            "rs544327975"
+          ],
+          [
+            "6:61469169:T:G",
+            "rs989318995"
+          ],
+          [
+            "6:61472301:C:T",
+            "rs999525156"
+          ],
+          [
+            "6:61485259:G:A",
+            "rs879561638"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:1252045:G:A",
+            "rs115584262"
+          ],
+          [
+            "1:1252046:T:C",
+            "rs183288694"
+          ],
+          [
+            "1:1252068:G:A",
+            "rs112615655"
+          ],
+          [
+            "1:1252092:G:A",
+            "rs149976756"
+          ],
+          [
+            "1:1252194:C:T",
+            "rs59462985"
+          ],
+          [
+            "1:1252223:G:T",
+            "rs190755574"
+          ],
+          [
+            "1:1252261:C:T",
+            "rs74491544"
+          ],
+          [
+            "1:1252487:C:A",
+            "rs112905538"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 26628513,
+        "rsid_index_entries_sharing_a_cpra": 0,
+        "rsid_index_bytes_uint32": 213028360,
+        "rsid_index_bytes_uint64": 319542412,
+        "alias_pairs": 6185413,
+        "alias_index_bytes_uint32": 49483560,
+        "alias_index_bytes_uint64": 98966864,
+        "rsid_index_bytes_0_3": 782022896,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 31.95,
+        "form_cpra": 36.09,
+        "join_lookup": 42.76,
+        "join_total": 79.08,
+        "rsid_index_sort": 4.37,
+        "total": 207.05
+      }
+    },
+    {
+      "label": "OGS-00004",
+      "path": "/data/opengwasdb/stores/OGS-00004/store.opengwasdb",
+      "format_version": "0.2.2",
+      "indel_spelling": "reference_first",
+      "counts": {
+        "dbsnp_absent": 14644,
+        "dbsnp_named": 23706944,
+        "disputed": 4666,
+        "names.changed": 126817,
+        "names.changed_store_name_merged_into_dbsnps": 101527,
+        "names.gained": 3704352,
+        "names.kept": 19875775,
+        "names.lost_absent": 3106,
+        "names.lost_disputed": 2779,
+        "names.no_cpra_store_named": 3,
+        "names.no_cpra_unnamed": 5,
+        "names.none_absent": 11538,
+        "names.none_disputed": 1887,
+        "no_cpra.allele_not_reference": 8,
+        "variants": 23726262
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:63735:CCTA:C",
+            "rs201888535",
+            "rs61158452"
+          ],
+          [
+            "1:82133:CAA:C",
+            "rs550749506",
+            "rs201023701"
+          ],
+          [
+            "1:814583:T:TAA",
+            "rs529266287",
+            "rs56197012"
+          ],
+          [
+            "1:842922:C:CCT",
+            "rs112119688",
+            "rs58115377"
+          ],
+          [
+            "1:851703:T:TGGATACATCTTGCGTAATGA",
+            "rs376433631",
+            "rs375749221"
+          ],
+          [
+            "1:861746:GTAAT:G",
+            "rs140389426",
+            "rs55744324"
+          ],
+          [
+            "1:878991:GTGTT:G",
+            "rs150353320",
+            "rs60732832"
+          ],
+          [
+            "1:886224:T:TGCCCTTTGGCAGAGCAGGTGTGCTGTGCTG",
+            "rs149920886",
+            "rs55706811"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:13079:C:G",
+            "rs78890234"
+          ],
+          [
+            "1:13417:C:CGAGA",
+            "rs777038595"
+          ],
+          [
+            "1:13613:T:A",
+            "rs879980801"
+          ],
+          [
+            "1:13649:G:C",
+            "rs879707275"
+          ],
+          [
+            "1:13668:G:A",
+            "rs2691328"
+          ],
+          [
+            "1:13752:T:C",
+            "rs796817765"
+          ],
+          [
+            "1:13757:G:A",
+            "rs879805273"
+          ],
+          [
+            "1:13868:A:G",
+            "rs796086906"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:1310876:CGGCTCTGGGTCACAGGT:C",
+            "rs142589758"
+          ],
+          [
+            "1:8027004:C:CAG",
+            "rs112992564"
+          ],
+          [
+            "1:9244919:CCCCAGGCA:C",
+            "rs139855605"
+          ],
+          [
+            "1:12757361:CT:C",
+            "rs149372556"
+          ],
+          [
+            "1:12764754:AGATACATGTGACCATAT:A",
+            "rs551143025"
+          ],
+          [
+            "1:13129964:G:C",
+            "rs879538965"
+          ],
+          [
+            "1:13133629:C:T",
+            "rs530911877"
+          ],
+          [
+            "1:13134962:C:T",
+            "rs529469281"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:629482:T:C",
+            "rs1988726"
+          ],
+          [
+            "1:1252025:A:C",
+            "rs191911813"
+          ],
+          [
+            "1:1252045:G:A",
+            "rs115584262"
+          ],
+          [
+            "1:1252048:G:A",
+            "rs572105059"
+          ],
+          [
+            "1:1252068:G:A",
+            "rs112615655"
+          ],
+          [
+            "1:1252261:C:T",
+            "rs74491544"
+          ],
+          [
+            "1:1252487:C:A",
+            "rs112905538"
+          ],
+          [
+            "1:1252557:C:T",
+            "rs566360690"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 23706944,
+        "rsid_index_entries_sharing_a_cpra": 572,
+        "rsid_index_bytes_uint32": 189655808,
+        "rsid_index_bytes_uint64": 284483584,
+        "alias_pairs": 14087617,
+        "alias_index_bytes_uint32": 112701192,
+        "alias_index_bytes_uint64": 225402128,
+        "rsid_index_bytes_0_3": 560237696,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 30.36,
+        "form_cpra": 35.01,
+        "join_lookup": 123.69,
+        "join_total": 158.13,
+        "rsid_index_sort": 4.08,
+        "total": 268.11
+      }
+    },
+    {
+      "label": "OGS-00017",
+      "path": "/data/opengwasdb/stores/OGS-00017/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "sorted",
+      "counts": {
+        "cpra.indel_reference_inferred": 168485,
+        "dbsnp_absent": 97912,
+        "dbsnp_named": 19688327,
+        "disputed": 2771,
+        "names.changed": 3,
+        "names.changed_store_name_merged_into_dbsnps": 3,
+        "names.gained": 296282,
+        "names.kept": 19392042,
+        "names.lost_absent": 1157,
+        "names.lost_disputed": 2744,
+        "names.no_cpra_store_named": 1037424,
+        "names.no_cpra_unnamed": 723059,
+        "names.none_absent": 96755,
+        "names.none_disputed": 27,
+        "no_cpra.indel_unsettled": 1760483,
+        "variants": 21549493
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:110024854:G:C",
+            "rs2100482585",
+            "rs1454589326"
+          ],
+          [
+            "8:125680212:C:A",
+            "rs2116783942",
+            "rs1029327263"
+          ],
+          [
+            "11:1827482:C:A",
+            "rs2119679021",
+            "rs1015084140"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:752833:T:G",
+            "rs879846651"
+          ],
+          [
+            "1:821054:G:C",
+            "rs61768170"
+          ],
+          [
+            "1:821532:A:G",
+            "rs6699990"
+          ],
+          [
+            "1:839801:A:G",
+            "rs61768182"
+          ],
+          [
+            "1:839898:C:T",
+            "rs143489794"
+          ],
+          [
+            "1:855380:A:G",
+            "rs80164748"
+          ],
+          [
+            "1:880276:T:G",
+            "rs557970564"
+          ],
+          [
+            "1:883937:T:C",
+            "rs190872293"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:1642211:A:G",
+            "rs1640423553"
+          ],
+          [
+            "1:2759916:C:A",
+            "rs1311791402"
+          ],
+          [
+            "1:4151845:C:G",
+            "rs1263801531"
+          ],
+          [
+            "1:4216053:C:T",
+            "rs1639474605"
+          ],
+          [
+            "1:9081962:A:G",
+            "rs1642358530"
+          ],
+          [
+            "1:9160498:T:G",
+            "rs1639577209"
+          ],
+          [
+            "1:9866687:A:C",
+            "rs1638754315"
+          ],
+          [
+            "1:13027659:C:T",
+            "rs1641998431"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:629634:G:A",
+            "rs57660636"
+          ],
+          [
+            "1:1252053:C:T",
+            "rs531785912"
+          ],
+          [
+            "1:1252068:G:A",
+            "rs112615655"
+          ],
+          [
+            "1:1252195:G:A",
+            "rs1327528309"
+          ],
+          [
+            "1:1252261:C:T",
+            "rs74491544"
+          ],
+          [
+            "1:1252331:A:C",
+            "rs916084471"
+          ],
+          [
+            "1:1252487:C:A",
+            "rs112905538"
+          ],
+          [
+            "1:1252557:C:T",
+            "rs566360690"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 19688327,
+        "rsid_index_entries_sharing_a_cpra": 0,
+        "rsid_index_bytes_uint32": 157506872,
+        "rsid_index_bytes_uint64": 236260180,
+        "alias_pairs": 5961972,
+        "alias_index_bytes_uint32": 47696032,
+        "alias_index_bytes_uint64": 95391808,
+        "rsid_index_bytes_0_3": 572134616,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 23.81,
+        "form_cpra": 36.93,
+        "join_lookup": 33.95,
+        "join_total": 61.14,
+        "rsid_index_sort": 3.38,
+        "total": 169.43
+      }
+    },
+    {
+      "label": "OGS-00003",
+      "path": "/data/opengwasdb/stores/OGS-00003/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "counts": {
+        "dbsnp_absent": 101882,
+        "dbsnp_named": 21222230,
+        "disputed": 2931,
+        "names.changed": 490,
+        "names.changed_store_name_merged_into_dbsnps": 490,
+        "names.gained": 792974,
+        "names.kept": 20428766,
+        "names.lost_absent": 1288,
+        "names.lost_disputed": 2893,
+        "names.none_absent": 100594,
+        "names.none_disputed": 38,
+        "variants": 21327043
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:16040925:CT:C",
+            "rs2100237932",
+            "rs71574153"
+          ],
+          [
+            "1:16043683:A:AGCTCT",
+            "rs2100238901",
+            "rs3085862"
+          ],
+          [
+            "1:17305170:A:AGT",
+            "rs2100239839",
+            "rs1553139907"
+          ],
+          [
+            "1:17305170:AGT:A",
+            "rs2100239844",
+            "rs1553139907"
+          ],
+          [
+            "1:21504778:C:CTATT",
+            "rs2100242029",
+            "rs35262124"
+          ],
+          [
+            "1:21504778:CTATTTATT:C",
+            "rs2100242033",
+            "rs35262124"
+          ],
+          [
+            "1:21504953:AT:A",
+            "rs2100400045",
+            "rs369635458"
+          ],
+          [
+            "1:28734871:CT:C",
+            "rs2100244451",
+            "rs33914074"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:758213:AT:A",
+            "rs775538350"
+          ],
+          [
+            "1:770950:A:AG",
+            "rs370650309"
+          ],
+          [
+            "1:775324:A:AAGAG",
+            "rs916007028"
+          ],
+          [
+            "1:788418:CAG:C",
+            "rs34882115"
+          ],
+          [
+            "1:788804:A:ATGGAG",
+            "rs1553148227"
+          ],
+          [
+            "1:788915:TGGAAC:T",
+            "rs576948690"
+          ],
+          [
+            "1:812311:TA:T",
+            "rs796767268"
+          ],
+          [
+            "1:827587:G:GGGGCC",
+            "rs755160762"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:908918:ACCGGGTCAGGCCCCCCGGGCGCACCGTTGCTGGTATATGCGGTGATCGGGGTCAGGCCCCCGGGCGCACCTTTGCTGGTATATGCGGGGGTCGGGGTCAGGCCCCCGGGCGCACCGTTGCTGGTATATGCGGGGGTCGGGGTCAGGCCCCCGGGCGCACCGTTGCTGGTATATGCGGTGGT:A",
+            "rs1640450083"
+          ],
+          [
+            "1:1631023:GGGGGGGC:G",
+            "rs1462403548"
+          ],
+          [
+            "1:1642211:A:G",
+            "rs1640423553"
+          ],
+          [
+            "1:2757296:ACAGCACCCACACCCCCAGGCGAGGATCGGACAGCCTGGAGCAGCACCCTACACCCCCAGGGGAGCATCCGACAGCCTGGAG:A",
+            "rs1641537359"
+          ],
+          [
+            "1:2759916:C:A",
+            "rs1311791402"
+          ],
+          [
+            "1:4151845:C:G",
+            "rs1263801531"
+          ],
+          [
+            "1:4216053:C:T",
+            "rs1639474605"
+          ],
+          [
+            "1:6127891:GGGAGGGCGGGGCTGCGGCTGGAGGGCGGGGTCACAGCTTGGAGGGCTGGCTGCGGCGGGAGGGCGGGGTCACAGTGGAAGGCGTGGACACAGTGGGGGGCGGGGCTGCGGAT:G",
+            "rs1666586828"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:629634:G:A",
+            "rs57660636"
+          ],
+          [
+            "1:1252053:C:T",
+            "rs531785912"
+          ],
+          [
+            "1:1252068:G:A",
+            "rs112615655"
+          ],
+          [
+            "1:1252195:G:A",
+            "rs1327528309"
+          ],
+          [
+            "1:1252261:C:T",
+            "rs74491544"
+          ],
+          [
+            "1:1252331:A:C",
+            "rs916084471"
+          ],
+          [
+            "1:1252487:C:A",
+            "rs112905538"
+          ],
+          [
+            "1:1252557:C:T",
+            "rs566360690"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 21222230,
+        "rsid_index_entries_sharing_a_cpra": 0,
+        "rsid_index_bytes_uint32": 169778096,
+        "rsid_index_bytes_uint64": 254667016,
+        "alias_pairs": 9213660,
+        "alias_index_bytes_uint32": 73709536,
+        "alias_index_bytes_uint64": 147418816,
+        "rsid_index_bytes_0_3": 572136492,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 25.73,
+        "form_cpra": 26.15,
+        "join_lookup": 52.81,
+        "join_total": 82.37,
+        "rsid_index_sort": 3.83,
+        "total": 178.43
+      }
+    },
+    {
+      "label": "OGS-00012",
+      "path": "/data/opengwasdb/stores/OGS-00012/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "sorted",
+      "counts": {
+        "cpra.indel_reference_inferred": 89494,
+        "dbsnp_absent": 1171,
+        "dbsnp_named": 19340765,
+        "disputed": 2173,
+        "names.changed": 1502,
+        "names.changed_store_name_merged_into_dbsnps": 40,
+        "names.gained": 166649,
+        "names.kept": 19172614,
+        "names.lost_absent": 105,
+        "names.lost_disputed": 1995,
+        "names.no_cpra_store_named": 961691,
+        "names.no_cpra_unnamed": 243167,
+        "names.none_absent": 1066,
+        "names.none_disputed": 178,
+        "no_cpra.indel_neither": 12,
+        "no_cpra.indel_unsettled": 1204846,
+        "variants": 20548967
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:1667424:T:TAAAATA",
+            "rs76187963",
+            "rs35902057"
+          ],
+          [
+            "1:1735008:G:GGTTT",
+            "rs34869725",
+            "rs1553179954"
+          ],
+          [
+            "1:2416398:G:GGGACA",
+            "rs55744642",
+            "rs70954601"
+          ],
+          [
+            "1:5945903:T:TG",
+            "rs70977997",
+            "rs1553185052"
+          ],
+          [
+            "1:7733671:C:CAAAAAAAT",
+            "rs71567312",
+            "rs1553269828"
+          ],
+          [
+            "1:8289646:C:CTTTCTTTCTTTCT",
+            "rs199963479",
+            "rs35623324"
+          ],
+          [
+            "1:11071603:T:TTCCCCCCC",
+            "rs35010059",
+            "rs1553164617"
+          ],
+          [
+            "1:11827316:T:TGAGGGG",
+            "rs55749208",
+            "rs1553119790"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:727242:G:A",
+            "rs61769339"
+          ],
+          [
+            "1:752833:T:G",
+            "rs879846651"
+          ],
+          [
+            "1:758351:A:G",
+            "rs12238997"
+          ],
+          [
+            "1:782676:G:A",
+            "rs761832497"
+          ],
+          [
+            "1:792093:C:G",
+            "rs530261924"
+          ],
+          [
+            "1:796652:A:C",
+            "rs61770163"
+          ],
+          [
+            "1:797429:T:C",
+            "rs12131618"
+          ],
+          [
+            "1:802843:T:C",
+            "rs138388092"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:8027004:C:CAG",
+            "rs112992564"
+          ],
+          [
+            "2:219846136:C:CTCTA",
+            "rs138693498"
+          ],
+          [
+            "6:26727052:G:A",
+            "rs189825049"
+          ],
+          [
+            "6:26727053:C:A",
+            "rs544327975"
+          ],
+          [
+            "11:1951515:C:T",
+            "rs1018753859"
+          ],
+          [
+            "14:71216695:G:A",
+            "rs8023180"
+          ],
+          [
+            "14:71216783:T:C",
+            "rs567661627"
+          ],
+          [
+            "14:71216917:A:C",
+            "rs143544945"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:1252025:A:C",
+            "rs191911813"
+          ],
+          [
+            "1:1252045:G:A",
+            "rs115584262"
+          ],
+          [
+            "1:1252053:C:T",
+            "rs531785912"
+          ],
+          [
+            "1:1252068:G:A",
+            "rs112615655"
+          ],
+          [
+            "1:1252261:C:T",
+            "rs74491544"
+          ],
+          [
+            "1:1252487:C:A",
+            "rs112905538"
+          ],
+          [
+            "1:1252517:T:A",
+            "rs11260567"
+          ],
+          [
+            "1:1252557:C:T",
+            "rs566360690"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 19340765,
+        "rsid_index_entries_sharing_a_cpra": 0,
+        "rsid_index_bytes_uint32": 154726376,
+        "rsid_index_bytes_uint64": 232089436,
+        "alias_pairs": 6010420,
+        "alias_index_bytes_uint32": 48083616,
+        "alias_index_bytes_uint64": 96166976,
+        "rsid_index_bytes_0_3": 563861652,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 22.98,
+        "form_cpra": 30.1,
+        "join_lookup": 32.81,
+        "join_total": 58.95,
+        "rsid_index_sort": 3.17,
+        "total": 157.52
+      }
+    },
+    {
+      "label": "OGS-00032",
+      "path": "/data/opengwasdb/stores/OGS-00032/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "counts": {
+        "dbsnp_absent": 16044,
+        "dbsnp_named": 18257038,
+        "disputed": 3943,
+        "names.changed": 390970,
+        "names.changed_store_name_merged_into_dbsnps": 294794,
+        "names.gained": 2211556,
+        "names.kept": 15654512,
+        "names.lost_absent": 4469,
+        "names.lost_disputed": 2481,
+        "names.no_cpra_store_named": 9556,
+        "names.no_cpra_unnamed": 5,
+        "names.none_absent": 11575,
+        "names.none_disputed": 1462,
+        "no_cpra.allele_not_reference": 9456,
+        "no_cpra.off_sequence": 104,
+        "no_cpra.ref_mismatch": 1,
+        "variants": 18286586
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:63735:CCTA:C",
+            "rs201888535",
+            "rs61158452"
+          ],
+          [
+            "1:82133:CAA:C",
+            "rs550749506",
+            "rs201023701"
+          ],
+          [
+            "1:83829:GAGAAAGAAAGAAAGAAAGAAAGAA:G",
+            "rs1259486156",
+            "rs200327217"
+          ],
+          [
+            "1:121269:CTT:C",
+            "rs1346253135",
+            "rs71218815"
+          ],
+          [
+            "1:788757:TAATGGAATGGAATGGAATGGAATGG:T",
+            "rs1353217938",
+            "rs60031760"
+          ],
+          [
+            "1:791344:G:GGAATGGAATGGAATC",
+            "rs1254476410",
+            "rs1553148731"
+          ],
+          [
+            "1:799200:T:TAA",
+            "rs1359471733",
+            "rs1170361933"
+          ],
+          [
+            "1:814583:T:TAA",
+            "rs529266287",
+            "rs56197012"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:13079:C:G",
+            "rs78890234"
+          ],
+          [
+            "1:13417:C:CGAGA",
+            "rs777038595"
+          ],
+          [
+            "1:13613:T:A",
+            "rs879980801"
+          ],
+          [
+            "1:13752:T:C",
+            "rs796817765"
+          ],
+          [
+            "1:13868:A:G",
+            "rs796086906"
+          ],
+          [
+            "1:14354:C:A",
+            "rs1302711714"
+          ],
+          [
+            "1:14522:G:A",
+            "rs1441808061"
+          ],
+          [
+            "1:14542:A:G",
+            "rs1045833"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:92067:T:A",
+            "rs373178029"
+          ],
+          [
+            "1:120015:A:G",
+            "rs371067909"
+          ],
+          [
+            "1:1310876:CGGCTCTGGGTCACAGGT:C",
+            "rs142589758"
+          ],
+          [
+            "1:1433055:AC:A",
+            "rs879875466"
+          ],
+          [
+            "1:1955061:GC:G",
+            "rs1379767413"
+          ],
+          [
+            "1:2121514:AC:A",
+            "rs1175917015"
+          ],
+          [
+            "1:2155598:GA:G",
+            "rs1204036195"
+          ],
+          [
+            "1:2981050:TG:T",
+            "rs1322229007"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:629482:T:C",
+            "rs1988726"
+          ],
+          [
+            "1:629556:T:C",
+            "rs573847428"
+          ],
+          [
+            "1:629564:C:T",
+            "rs75638530"
+          ],
+          [
+            "1:1252068:G:A",
+            "rs112615655"
+          ],
+          [
+            "1:1252216:T:C",
+            "rs145203875"
+          ],
+          [
+            "1:1252261:C:T",
+            "rs74491544"
+          ],
+          [
+            "1:1252487:C:A",
+            "rs112905538"
+          ],
+          [
+            "1:1252613:C:G",
+            "rs6603786"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 18257038,
+        "rsid_index_entries_sharing_a_cpra": 2341,
+        "rsid_index_bytes_uint32": 146056560,
+        "rsid_index_bytes_uint64": 219084712,
+        "alias_pairs": 13734855,
+        "alias_index_bytes_uint32": 109879096,
+        "alias_index_bytes_uint64": 219757936,
+        "rsid_index_bytes_0_3": 449735920,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 21.89,
+        "form_cpra": 30.77,
+        "join_lookup": 106.94,
+        "join_total": 131.59,
+        "rsid_index_sort": 2.75,
+        "total": 225.71
+      }
+    },
+    {
+      "label": "OGS-00005",
+      "path": "/data/opengwasdb/stores/OGS-00005/store.opengwasdb",
+      "format_version": "0.2.2",
+      "indel_spelling": "reference_first",
+      "counts": {
+        "dbsnp_absent": 15370,
+        "dbsnp_named": 18464241,
+        "disputed": 3821,
+        "names.changed": 66413,
+        "names.changed_store_name_merged_into_dbsnps": 52743,
+        "names.gained": 4306790,
+        "names.kept": 14091038,
+        "names.lost_absent": 3699,
+        "names.lost_disputed": 1723,
+        "names.no_cpra_unnamed": 4,
+        "names.none_absent": 11671,
+        "names.none_disputed": 2098,
+        "no_cpra.allele_not_reference": 3,
+        "no_cpra.ref_mismatch": 1,
+        "variants": 18483436
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:839876:T:TAAAG",
+            "rs200893107",
+            "rs56361749"
+          ],
+          [
+            "1:861746:GTAAT:G",
+            "rs140389426",
+            "rs55744324"
+          ],
+          [
+            "1:1037603:C:T",
+            "rs9442390",
+            "rs1553174014"
+          ],
+          [
+            "1:1069009:T:TC",
+            "rs138373747",
+            "rs70949549"
+          ],
+          [
+            "1:1134095:AAAAAAAG:A",
+            "rs201930395",
+            "rs57309011"
+          ],
+          [
+            "1:1231710:CCCCCGGGAA:C",
+            "rs112603604",
+            "rs57672822"
+          ],
+          [
+            "1:1282558:C:CCA",
+            "rs77709654",
+            "rs35647244"
+          ],
+          [
+            "1:1562261:TTTTC:T",
+            "rs148029734",
+            "rs35885836"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:13079:C:G",
+            "rs78890234"
+          ],
+          [
+            "1:13273:G:C",
+            "rs531730856"
+          ],
+          [
+            "1:13417:C:CGAGA",
+            "rs777038595"
+          ],
+          [
+            "1:13550:G:A",
+            "rs554008981"
+          ],
+          [
+            "1:13613:T:A",
+            "rs879980801"
+          ],
+          [
+            "1:13649:G:C",
+            "rs879707275"
+          ],
+          [
+            "1:13668:G:A",
+            "rs2691328"
+          ],
+          [
+            "1:13752:T:C",
+            "rs796817765"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:9244919:CCCCAGGCA:C",
+            "rs139855605"
+          ],
+          [
+            "1:13129385:CAGAG:C",
+            "rs200716390"
+          ],
+          [
+            "1:13130193:G:A",
+            "rs185201790"
+          ],
+          [
+            "1:13132108:T:TG",
+            "rs200477632"
+          ],
+          [
+            "1:13133387:A:C",
+            "rs879874856"
+          ],
+          [
+            "1:13133616:C:T",
+            "rs149687906"
+          ],
+          [
+            "1:13137518:A:AC",
+            "rs199729860"
+          ],
+          [
+            "1:13138070:C:A",
+            "rs879713646"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:1252068:G:A",
+            "rs112615655"
+          ],
+          [
+            "1:1252261:C:T",
+            "rs74491544"
+          ],
+          [
+            "1:1252262:G:A",
+            "rs550891841"
+          ],
+          [
+            "1:1252487:C:A",
+            "rs112905538"
+          ],
+          [
+            "1:1252557:C:T",
+            "rs566360690"
+          ],
+          [
+            "1:1252613:C:G",
+            "rs6603786"
+          ],
+          [
+            "1:1252845:G:T",
+            "rs6603787"
+          ],
+          [
+            "1:1252926:C:A",
+            "rs6690960"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 18464241,
+        "rsid_index_entries_sharing_a_cpra": 0,
+        "rsid_index_bytes_uint32": 147714184,
+        "rsid_index_bytes_uint64": 221571148,
+        "alias_pairs": 13691062,
+        "alias_index_bytes_uint32": 109528752,
+        "alias_index_bytes_uint64": 219057248,
+        "rsid_index_bytes_0_3": 396560700,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 22.92,
+        "form_cpra": 31.1,
+        "join_lookup": 112.1,
+        "join_total": 137.83,
+        "rsid_index_sort": 2.81,
+        "total": 227.84
+      }
+    },
+    {
+      "label": "OGS-00006",
+      "path": "/data/opengwasdb/stores/OGS-00006/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "counts": {
+        "dbsnp_absent": 1673,
+        "dbsnp_named": 12055566,
+        "disputed": 1633,
+        "names.changed": 1973,
+        "names.changed_store_name_merged_into_dbsnps": 1253,
+        "names.gained": 566873,
+        "names.kept": 11486720,
+        "names.lost_absent": 1605,
+        "names.lost_disputed": 1542,
+        "names.none_absent": 68,
+        "names.none_disputed": 91,
+        "variants": 12058872
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:1037603:C:T",
+            "rs9442390",
+            "rs1553174014"
+          ],
+          [
+            "1:1578879:A:T",
+            "rs9331750",
+            "rs1553133709"
+          ],
+          [
+            "1:2624686:C:T",
+            "rs7368072",
+            "rs1553146179"
+          ],
+          [
+            "1:2625109:C:T",
+            "rs7368105",
+            "rs1553146235"
+          ],
+          [
+            "1:2625270:G:A",
+            "rs7364820",
+            "rs1553146256"
+          ],
+          [
+            "1:12880574:T:C",
+            "rs61781962",
+            "rs61781720"
+          ],
+          [
+            "1:12901506:G:A",
+            "rs1009758065",
+            "rs2020225"
+          ],
+          [
+            "1:13076300:G:A",
+            "rs1327664022",
+            "rs1043242141"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:821054:G:C",
+            "rs61768170"
+          ],
+          [
+            "1:824220:AGT:A",
+            "rs545998451"
+          ],
+          [
+            "1:833758:CAT:C",
+            "rs59306077"
+          ],
+          [
+            "1:847601:C:T",
+            "rs6594026"
+          ],
+          [
+            "1:854133:GA:G",
+            "rs200509509"
+          ],
+          [
+            "1:855378:GTA:G",
+            "rs3039191"
+          ],
+          [
+            "1:855380:A:G",
+            "rs80164748"
+          ],
+          [
+            "1:873251:G:A",
+            "rs11240779"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:120443561:C:T",
+            "rs142607672"
+          ],
+          [
+            "1:189266456:A:T",
+            "rs78572387"
+          ],
+          [
+            "1:189266540:C:T",
+            "rs114033784"
+          ],
+          [
+            "1:189266838:G:A",
+            "rs1592208"
+          ],
+          [
+            "1:189266913:C:T",
+            "rs191048694"
+          ],
+          [
+            "1:189267161:G:A",
+            "rs182552635"
+          ],
+          [
+            "1:189267186:C:T",
+            "rs554496877"
+          ],
+          [
+            "1:189267223:C:A",
+            "rs114247154"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:1252048:G:A",
+            "rs572105059"
+          ],
+          [
+            "1:1252068:G:A",
+            "rs112615655"
+          ],
+          [
+            "1:1252261:C:T",
+            "rs74491544"
+          ],
+          [
+            "1:1252487:C:A",
+            "rs112905538"
+          ],
+          [
+            "1:1252557:C:T",
+            "rs566360690"
+          ],
+          [
+            "1:1252613:C:G",
+            "rs6603786"
+          ],
+          [
+            "1:1252616:G:A",
+            "rs192437860"
+          ],
+          [
+            "1:1252661:C:G",
+            "rs570455334"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 12055566,
+        "rsid_index_entries_sharing_a_cpra": 0,
+        "rsid_index_bytes_uint32": 96444784,
+        "rsid_index_bytes_uint64": 144667048,
+        "alias_pairs": 5783891,
+        "alias_index_bytes_uint32": 46271384,
+        "alias_index_bytes_uint64": 92542512,
+        "rsid_index_bytes_0_3": 321771776,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 17.08,
+        "form_cpra": 11.18,
+        "join_lookup": 23.12,
+        "join_total": 41.86,
+        "rsid_index_sort": 1.66,
+        "total": 88.39
+      }
+    },
+    {
+      "label": "OGS-00015",
+      "path": "/data/opengwasdb/stores/OGS-00015/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "sorted",
+      "counts": {
+        "cpra.indel_reference_inferred": 254590,
+        "dbsnp_absent": 6901,
+        "dbsnp_named": 9663526,
+        "disputed": 2139,
+        "names.changed": 729,
+        "names.changed_store_name_merged_into_dbsnps": 6,
+        "names.gained": 892287,
+        "names.kept": 8770510,
+        "names.lost_absent": 41,
+        "names.lost_disputed": 762,
+        "names.no_cpra_store_named": 563867,
+        "names.no_cpra_unnamed": 1414182,
+        "names.none_absent": 6860,
+        "names.none_disputed": 1377,
+        "no_cpra.indel_neither": 8,
+        "no_cpra.indel_unsettled": 1978041,
+        "variants": 11650615
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:1667424:T:TAAAATA",
+            "rs76187963",
+            "rs35902057"
+          ],
+          [
+            "1:1735008:G:GGTTT",
+            "rs34869725",
+            "rs1553179954"
+          ],
+          [
+            "1:2416398:G:GGGACA",
+            "rs55744642",
+            "rs70954601"
+          ],
+          [
+            "1:11071603:T:TTCCCCCCC",
+            "rs35010059",
+            "rs1553164617"
+          ],
+          [
+            "1:11827316:T:TGAGGGG",
+            "rs55749208",
+            "rs1553119790"
+          ],
+          [
+            "1:11880757:C:CAAAAAAAT",
+            "rs35479841",
+            "rs1553126409"
+          ],
+          [
+            "1:11921082:C:CAG",
+            "rs34556195",
+            "rs1553130167"
+          ],
+          [
+            "1:14450120:G:GCCCCCTC",
+            "rs35933063",
+            "rs1553174033"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:16103:T:G",
+            "rs78376469"
+          ],
+          [
+            "1:16125:T:G",
+            "rs80224649"
+          ],
+          [
+            "1:16257:G:C",
+            "rs11489794"
+          ],
+          [
+            "1:16288:C:G",
+            "rs113141985"
+          ],
+          [
+            "1:16298:C:T",
+            "rs2747966"
+          ],
+          [
+            "1:16378:T:C",
+            "rs148220436"
+          ],
+          [
+            "1:16487:T:C",
+            "rs373516660"
+          ],
+          [
+            "1:16534:C:T",
+            "rs15642"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:8027004:C:CAG",
+            "rs112992564"
+          ],
+          [
+            "10:120371492:G:GTTTTTTTTTTTTT",
+            "rs576029581"
+          ],
+          [
+            "14:71216695:G:A",
+            "rs8023180"
+          ],
+          [
+            "14:71216939:G:A",
+            "rs12588587"
+          ],
+          [
+            "14:71217566:C:A",
+            "rs143686295"
+          ],
+          [
+            "14:71217939:C:T",
+            "rs7146169"
+          ],
+          [
+            "14:71218394:C:T",
+            "rs11850277"
+          ],
+          [
+            "14:71218488:T:A",
+            "rs11158898"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:1252261:C:T",
+            "rs74491544"
+          ],
+          [
+            "1:1252487:C:A",
+            "rs112905538"
+          ],
+          [
+            "1:1252613:C:G",
+            "rs6603786"
+          ],
+          [
+            "1:1252845:G:T",
+            "rs6603787"
+          ],
+          [
+            "1:20480481:C:A",
+            "rs118070973"
+          ],
+          [
+            "1:20480580:G:T",
+            "rs75810319"
+          ],
+          [
+            "1:20481779:C:T",
+            "rs189556082"
+          ],
+          [
+            "2:71435164:G:A",
+            "rs79091419"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 9663526,
+        "rsid_index_entries_sharing_a_cpra": 1,
+        "rsid_index_bytes_uint32": 77308464,
+        "rsid_index_bytes_uint64": 115962568,
+        "alias_pairs": 5606650,
+        "alias_index_bytes_uint32": 44853456,
+        "alias_index_bytes_uint64": 89706656,
+        "rsid_index_bytes_0_3": 261405708,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 14.19,
+        "form_cpra": 32.11,
+        "join_lookup": 24.11,
+        "join_total": 39.55,
+        "rsid_index_sort": 1.25,
+        "total": 106.72
+      }
+    },
+    {
+      "label": "OGS-00024",
+      "path": "/data/opengwasdb/stores/OGS-00024/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "counts": {
+        "dbsnp_absent": 10916,
+        "dbsnp_named": 12690096,
+        "disputed": 2489,
+        "names.changed": 668,
+        "names.changed_store_name_merged_into_dbsnps": 405,
+        "names.gained": 5936491,
+        "names.kept": 6752937,
+        "names.lost_absent": 1028,
+        "names.lost_disputed": 722,
+        "names.none_absent": 9888,
+        "names.none_disputed": 1767,
+        "variants": 12703501
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:2624686:C:T",
+            "rs7368072",
+            "rs1553146179"
+          ],
+          [
+            "1:2625109:C:T",
+            "rs7368105",
+            "rs1553146235"
+          ],
+          [
+            "1:2625270:G:A",
+            "rs7364820",
+            "rs1553146256"
+          ],
+          [
+            "1:13150472:G:A",
+            "rs3925860",
+            "rs1553179167"
+          ],
+          [
+            "1:83396564:C:T",
+            "rs80285593",
+            "rs71221470"
+          ],
+          [
+            "1:91468505:G:A",
+            "rs74956769",
+            "rs71585129"
+          ],
+          [
+            "1:119251243:T:C",
+            "rs75848765",
+            "rs71577109"
+          ],
+          [
+            "1:120341978:T:G",
+            "rs3009829",
+            "rs1553236282"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:16103:T:G",
+            "rs78376469"
+          ],
+          [
+            "1:16125:T:G",
+            "rs80224649"
+          ],
+          [
+            "1:16257:G:C",
+            "rs11489794"
+          ],
+          [
+            "1:16280:T:C",
+            "rs866639523"
+          ],
+          [
+            "1:16288:C:G",
+            "rs113141985"
+          ],
+          [
+            "1:16298:C:T",
+            "rs2747966"
+          ],
+          [
+            "1:16378:T:C",
+            "rs148220436"
+          ],
+          [
+            "1:16495:G:C",
+            "rs3210724"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:13203186:C:A",
+            "rs527251478"
+          ],
+          [
+            "1:146486148:C:T",
+            "rs61486100"
+          ],
+          [
+            "1:150131665:T:C",
+            "rs78245067"
+          ],
+          [
+            "1:189266456:A:T",
+            "rs78572387"
+          ],
+          [
+            "1:189266838:G:A",
+            "rs1592208"
+          ],
+          [
+            "1:189267585:C:G",
+            "rs60017079"
+          ],
+          [
+            "1:189267697:G:A",
+            "rs9783105"
+          ],
+          [
+            "1:189268081:A:G",
+            "rs1578704"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:1252261:C:T",
+            "rs74491544"
+          ],
+          [
+            "1:1252613:C:G",
+            "rs6603786"
+          ],
+          [
+            "1:1252750:C:T",
+            "rs6688457"
+          ],
+          [
+            "1:1252845:G:T",
+            "rs6603787"
+          ],
+          [
+            "1:1252926:C:A",
+            "rs6690960"
+          ],
+          [
+            "1:20480580:G:T",
+            "rs75810319"
+          ],
+          [
+            "1:20481117:C:T",
+            "rs141422871"
+          ],
+          [
+            "2:130376371:C:T",
+            "rs73960318"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 12690096,
+        "rsid_index_entries_sharing_a_cpra": 0,
+        "rsid_index_bytes_uint32": 101521024,
+        "rsid_index_bytes_uint64": 152281408,
+        "alias_pairs": 11158849,
+        "alias_index_bytes_uint32": 89271048,
+        "alias_index_bytes_uint64": 178541840,
+        "rsid_index_bytes_0_3": 189150196,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 17.73,
+        "form_cpra": 20.17,
+        "join_lookup": 64.64,
+        "join_total": 84.13,
+        "rsid_index_sort": 1.75,
+        "total": 140.03
+      }
+    },
+    {
+      "label": "OGS-00027",
+      "path": "/data/opengwasdb/stores/OGS-00027/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "counts": {
+        "dbsnp_absent": 1010,
+        "dbsnp_named": 8923420,
+        "disputed": 1030,
+        "names.changed": 140856,
+        "names.changed_store_name_merged_into_dbsnps": 139526,
+        "names.gained": 2277,
+        "names.kept": 8780287,
+        "names.lost_absent": 1009,
+        "names.lost_disputed": 1029,
+        "names.no_cpra_store_named": 36,
+        "names.none_absent": 1,
+        "names.none_disputed": 1,
+        "no_cpra.allele_not_reference": 21,
+        "no_cpra.off_sequence": 15,
+        "variants": 8925496
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:96150:G:A",
+            "rs138493612",
+            "rs1337598604"
+          ],
+          [
+            "1:96305:C:T",
+            "rs141446631",
+            "rs1223351472"
+          ],
+          [
+            "1:271038:T:G",
+            "rs147589465",
+            "rs71222827"
+          ],
+          [
+            "1:683083:G:A",
+            "rs114496243",
+            "rs4108074"
+          ],
+          [
+            "1:758351:A:G",
+            "rs61769350",
+            "rs12238997"
+          ],
+          [
+            "1:770988:A:G",
+            "rs55727773",
+            "rs12029736"
+          ],
+          [
+            "1:771265:A:C",
+            "rs148085246",
+            "rs74879860"
+          ],
+          [
+            "1:779059:G:A",
+            "rs139182182",
+            "rs74707816"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:1048126:C:T",
+            "rs139294803"
+          ],
+          [
+            "1:1184927:G:A",
+            "rs7539911"
+          ],
+          [
+            "1:1244005:A:G",
+            "rs199525665"
+          ],
+          [
+            "1:1455924:T:C",
+            "rs1695873"
+          ],
+          [
+            "1:1478691:G:A",
+            "rs200314338"
+          ],
+          [
+            "1:1480978:G:A",
+            "rs199506445"
+          ],
+          [
+            "1:1482624:T:C",
+            "rs819972"
+          ],
+          [
+            "1:1486199:T:C",
+            "rs142840431"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:12915613:T:C",
+            "rs61778314"
+          ],
+          [
+            "1:13133616:C:T",
+            "rs149687906"
+          ],
+          [
+            "1:13144652:G:A",
+            "rs187869592"
+          ],
+          [
+            "1:13144768:A:G",
+            "rs145948553"
+          ],
+          [
+            "1:13145532:G:A",
+            "rs183767330"
+          ],
+          [
+            "1:13409731:G:T",
+            "rs146768790"
+          ],
+          [
+            "1:120293444:C:G",
+            "rs2799210"
+          ],
+          [
+            "1:120302631:C:T",
+            "rs146423654"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:1252068:G:A",
+            "rs112615655"
+          ],
+          [
+            "1:1252261:C:T",
+            "rs74491544"
+          ],
+          [
+            "1:1252487:C:A",
+            "rs112905538"
+          ],
+          [
+            "1:1252613:C:G",
+            "rs6603786"
+          ],
+          [
+            "1:1252750:C:T",
+            "rs6688457"
+          ],
+          [
+            "1:1252845:G:T",
+            "rs6603787"
+          ],
+          [
+            "1:1252926:C:A",
+            "rs6690960"
+          ],
+          [
+            "1:1253564:T:G",
+            "rs112743287"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 8923420,
+        "rsid_index_entries_sharing_a_cpra": 0,
+        "rsid_index_bytes_uint32": 71387616,
+        "rsid_index_bytes_uint64": 107081296,
+        "alias_pairs": 5173158,
+        "alias_index_bytes_uint32": 41385520,
+        "alias_index_bytes_uint64": 82770784,
+        "rsid_index_bytes_0_3": 249850332,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 12.0,
+        "form_cpra": 6.1,
+        "join_lookup": 15.07,
+        "join_total": 28.18,
+        "rsid_index_sort": 1.11,
+        "total": 61.27
+      }
+    },
+    {
+      "label": "OGS-00009",
+      "path": "/data/opengwasdb/stores/OGS-00009/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "sorted",
+      "counts": {
+        "cpra.indel_reference_inferred": 38253,
+        "dbsnp_absent": 1286,
+        "dbsnp_named": 10577115,
+        "disputed": 1156,
+        "names.changed": 1971,
+        "names.changed_store_name_merged_into_dbsnps": 1365,
+        "names.gained": 734935,
+        "names.kept": 9840209,
+        "names.lost_absent": 1122,
+        "names.lost_disputed": 987,
+        "names.no_cpra_store_named": 1371,
+        "names.no_cpra_unnamed": 610142,
+        "names.none_absent": 164,
+        "names.none_disputed": 169,
+        "no_cpra.allele_not_reference": 88,
+        "no_cpra.contig_not_primary": 1271,
+        "no_cpra.indel_unsettled": 610139,
+        "no_cpra.off_sequence": 15,
+        "variants": 11191070
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:1037603:C:T",
+            "rs9442390",
+            "rs1553174014"
+          ],
+          [
+            "1:1578879:A:T",
+            "rs9331750",
+            "rs1553133709"
+          ],
+          [
+            "1:1715391:G:C",
+            "rs142739440",
+            "rs569949876"
+          ],
+          [
+            "1:1715983:G:A",
+            "rs4648606",
+            "rs113808317"
+          ],
+          [
+            "1:2551556:T:G",
+            "rs377440806",
+            "rs3748824"
+          ],
+          [
+            "1:2784980:C:T",
+            "rs371068661",
+            "rs931299087"
+          ],
+          [
+            "1:7528841:T:G",
+            "rs74053100",
+            "rs1880806"
+          ],
+          [
+            "1:12822696:G:A",
+            "rs55798331",
+            "rs4113158"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:727242:G:A",
+            "rs61769339"
+          ],
+          [
+            "1:752833:T:G",
+            "rs879846651"
+          ],
+          [
+            "1:758443:G:C",
+            "rs61769351"
+          ],
+          [
+            "1:782676:G:A",
+            "rs761832497"
+          ],
+          [
+            "1:792093:C:G",
+            "rs530261924"
+          ],
+          [
+            "1:796652:A:C",
+            "rs61770163"
+          ],
+          [
+            "1:797429:T:C",
+            "rs12131618"
+          ],
+          [
+            "1:802843:T:C",
+            "rs138388092"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:120288148:G:A",
+            "rs149442192"
+          ],
+          [
+            "1:120296644:T:C",
+            "rs371343238"
+          ],
+          [
+            "1:120312678:G:A",
+            "rs143982061"
+          ],
+          [
+            "1:120317313:C:T",
+            "rs2863341"
+          ],
+          [
+            "1:143883552:A:C",
+            "rs149651017"
+          ],
+          [
+            "1:143903956:G:A",
+            "rs141760612"
+          ],
+          [
+            "1:143943803:A:G",
+            "rs146627141"
+          ],
+          [
+            "1:143956445:A:G",
+            "rs56354646"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:1252068:G:A",
+            "rs112615655"
+          ],
+          [
+            "1:1252261:C:T",
+            "rs74491544"
+          ],
+          [
+            "1:1252487:C:A",
+            "rs112905538"
+          ],
+          [
+            "1:1252613:C:G",
+            "rs6603786"
+          ],
+          [
+            "1:1252845:G:T",
+            "rs6603787"
+          ],
+          [
+            "1:1252926:C:A",
+            "rs6690960"
+          ],
+          [
+            "1:1253564:T:G",
+            "rs112743287"
+          ],
+          [
+            "1:20480580:G:T",
+            "rs75810319"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 10577115,
+        "rsid_index_entries_sharing_a_cpra": 0,
+        "rsid_index_bytes_uint32": 84617176,
+        "rsid_index_bytes_uint64": 126925636,
+        "alias_pairs": 5594573,
+        "alias_index_bytes_uint32": 44756840,
+        "alias_index_bytes_uint64": 89513424,
+        "rsid_index_bytes_0_3": 275678736,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 14.16,
+        "form_cpra": 15.01,
+        "join_lookup": 18.72,
+        "join_total": 34.24,
+        "rsid_index_sort": 1.36,
+        "total": 82.81
+      }
+    },
+    {
+      "label": "OGS-00026",
+      "path": "/data/opengwasdb/stores/OGS-00026/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "counts": {
+        "dbsnp_absent": 2882,
+        "dbsnp_named": 2743393,
+        "disputed": 398,
+        "names.changed": 146,
+        "names.changed_store_name_merged_into_dbsnps": 132,
+        "names.gained": 1460647,
+        "names.kept": 1282600,
+        "names.lost_absent": 223,
+        "names.lost_disputed": 196,
+        "names.none_absent": 2659,
+        "names.none_disputed": 202,
+        "variants": 2746673
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:1037603:C:T",
+            "rs9442390",
+            "rs1553174014"
+          ],
+          [
+            "1:1578879:A:T",
+            "rs9331750",
+            "rs1553133709"
+          ],
+          [
+            "1:91468505:G:A",
+            "rs74956769",
+            "rs71585129"
+          ],
+          [
+            "1:119251243:T:C",
+            "rs75848765",
+            "rs71577109"
+          ],
+          [
+            "1:161555823:A:T",
+            "rs3002600",
+            "rs1553202762"
+          ],
+          [
+            "1:161562826:C:T",
+            "rs366209",
+            "rs1553203756"
+          ],
+          [
+            "1:206388231:A:C",
+            "rs1383978839",
+            "rs77850769"
+          ],
+          [
+            "1:206390689:G:A",
+            "rs1473848492",
+            "rs74954033"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:16257:G:C",
+            "rs11489794"
+          ],
+          [
+            "1:16288:C:G",
+            "rs113141985"
+          ],
+          [
+            "1:16298:C:T",
+            "rs2747966"
+          ],
+          [
+            "1:16378:T:C",
+            "rs148220436"
+          ],
+          [
+            "1:16487:T:C",
+            "rs373516660"
+          ],
+          [
+            "1:16495:G:C",
+            "rs3210724"
+          ],
+          [
+            "1:16534:C:T",
+            "rs15642"
+          ],
+          [
+            "1:16571:G:A",
+            "rs12405900"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "4:41197091:C:A",
+            "rs56220742"
+          ],
+          [
+            "6:32663247:A:C",
+            "rs2854267"
+          ],
+          [
+            "6:32663254:T:C",
+            "rs17613592"
+          ],
+          [
+            "7:75123826:G:A",
+            "rs58720530"
+          ],
+          [
+            "7:75127010:A:C",
+            "rs55857460"
+          ],
+          [
+            "12:132405478:C:G",
+            "rs28620230"
+          ],
+          [
+            "12:132405528:A:G",
+            "rs28399785"
+          ],
+          [
+            "12:132405618:G:A",
+            "rs28372378"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:1252261:C:T",
+            "rs74491544"
+          ],
+          [
+            "1:1252487:C:A",
+            "rs112905538"
+          ],
+          [
+            "1:1252613:C:G",
+            "rs6603786"
+          ],
+          [
+            "1:1252845:G:T",
+            "rs6603787"
+          ],
+          [
+            "5:102233841:A:G",
+            "rs1469104"
+          ],
+          [
+            "9:133279294:T:G",
+            "rs495828"
+          ],
+          [
+            "9:133279427:T:C",
+            "rs635634"
+          ],
+          [
+            "9:133279490:C:T",
+            "rs12683493"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 2743393,
+        "rsid_index_entries_sharing_a_cpra": 0,
+        "rsid_index_bytes_uint32": 21947400,
+        "rsid_index_bytes_uint64": 32920972,
+        "alias_pairs": 3202037,
+        "alias_index_bytes_uint32": 25616552,
+        "alias_index_bytes_uint64": 51232848,
+        "rsid_index_bytes_0_3": 35928876,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 6.69,
+        "form_cpra": 4.59,
+        "join_lookup": 15.4,
+        "join_total": 22.38,
+        "rsid_index_sort": 0.29,
+        "total": 31.9
+      }
+    },
+    {
+      "label": "OGS-00025",
+      "path": "/data/opengwasdb/stores/OGS-00025/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "counts": {
+        "dbsnp_absent": 2484,
+        "dbsnp_named": 2290718,
+        "disputed": 683,
+        "names.changed": 134,
+        "names.changed_store_name_merged_into_dbsnps": 120,
+        "names.gained": 1161519,
+        "names.kept": 1129065,
+        "names.lost_absent": 17,
+        "names.lost_disputed": 226,
+        "names.none_absent": 2467,
+        "names.none_disputed": 457,
+        "variants": 2293885
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:2624686:C:T",
+            "rs7368072",
+            "rs1553146179"
+          ],
+          [
+            "1:2625109:C:T",
+            "rs7368105",
+            "rs1553146235"
+          ],
+          [
+            "1:2625270:G:A",
+            "rs7364820",
+            "rs1553146256"
+          ],
+          [
+            "1:149102843:C:T",
+            "rs141646152",
+            "rs1553245087"
+          ],
+          [
+            "1:210673971:T:A",
+            "rs867143999",
+            "rs35841615"
+          ],
+          [
+            "1:217531079:T:A",
+            "rs114181809",
+            "rs1553337255"
+          ],
+          [
+            "1:229933526:C:G",
+            "rs4373768",
+            "rs1553299297"
+          ],
+          [
+            "2:23284167:C:T",
+            "rs73919304",
+            "rs71418290"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:1071751:C:A",
+            "rs115908330"
+          ],
+          [
+            "1:1075707:CG:C",
+            "rs60561655"
+          ],
+          [
+            "1:1077137:C:T",
+            "rs79860808"
+          ],
+          [
+            "1:1079225:T:A",
+            "rs12145337"
+          ],
+          [
+            "1:1079336:C:T",
+            "rs375737918"
+          ],
+          [
+            "1:1081644:C:CG",
+            "rs113385670"
+          ],
+          [
+            "1:1085543:A:AG",
+            "rs70949550"
+          ],
+          [
+            "1:1089921:T:C",
+            "rs9442400"
+          ]
+        ],
+        "names.lost_absent": [
+          [
+            "1:228489123:C:T",
+            "rs12034519"
+          ],
+          [
+            "1:228489259:G:T",
+            "rs12027280"
+          ],
+          [
+            "1:228491226:A:G",
+            "rs12026004"
+          ],
+          [
+            "1:228491827:T:C",
+            "rs6698324"
+          ],
+          [
+            "1:228492664:C:T",
+            "rs71650387"
+          ],
+          [
+            "1:228493494:C:T",
+            "rs3795816"
+          ],
+          [
+            "1:228494048:C:T",
+            "rs3795817"
+          ],
+          [
+            "1:228495438:A:G",
+            "rs10916331"
+          ]
+        ],
+        "names.lost_disputed": [
+          [
+            "1:1252261:C:T",
+            "rs74491544"
+          ],
+          [
+            "1:1252487:C:A",
+            "rs112905538"
+          ],
+          [
+            "1:1252613:C:G",
+            "rs6603786"
+          ],
+          [
+            "1:1252845:G:T",
+            "rs6603787"
+          ],
+          [
+            "5:140831031:G:A",
+            "rs10038174"
+          ],
+          [
+            "5:140831175:T:C",
+            "rs10053586"
+          ],
+          [
+            "5:140831489:T:A",
+            "rs201504089"
+          ],
+          [
+            "5:140831641:G:A",
+            "rs10060640"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 2290718,
+        "rsid_index_entries_sharing_a_cpra": 0,
+        "rsid_index_bytes_uint32": 18326000,
+        "rsid_index_bytes_uint64": 27488872,
+        "alias_pairs": 2694985,
+        "alias_index_bytes_uint32": 21560136,
+        "alias_index_bytes_uint64": 43120016,
+        "rsid_index_bytes_0_3": 31624632,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 6.15,
+        "form_cpra": 3.81,
+        "join_lookup": 13.46,
+        "join_total": 19.84,
+        "rsid_index_sort": 0.23,
+        "total": 27.36
+      }
+    },
+    {
+      "label": "OGS-00007",
+      "path": "/data/opengwasdb/stores/OGS-00007/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "counts": {
+        "dbsnp_named": 159811,
+        "names.changed": 37,
+        "names.changed_store_name_merged_into_dbsnps": 36,
+        "names.kept": 159774,
+        "names.no_cpra_store_named": 5,
+        "no_cpra.allele_not_reference": 5,
+        "variants": 159816
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "2:171980874:T:A",
+            "rs150730768",
+            "rs2083853"
+          ],
+          [
+            "6:31268092:T:C",
+            "rs1013240747",
+            "rs1131114"
+          ],
+          [
+            "6:31271323:A:G",
+            "rs1131114",
+            "rs1554181495"
+          ],
+          [
+            "6:31442449:G:C",
+            "rs28500654",
+            "rs6928544"
+          ],
+          [
+            "6:31507986:G:A",
+            "rs71552062",
+            "rs34795056"
+          ],
+          [
+            "6:31555244:T:C",
+            "rs151092566",
+            "rs71556913"
+          ],
+          [
+            "6:32400659:A:T",
+            "rs28366192",
+            "rs28359862"
+          ],
+          [
+            "6:32662626:A:G",
+            "rs281863882",
+            "rs67509916"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 159811,
+        "rsid_index_entries_sharing_a_cpra": 0,
+        "rsid_index_bytes_uint32": 1278744,
+        "rsid_index_bytes_uint64": 1917988,
+        "alias_pairs": 150054,
+        "alias_index_bytes_uint32": 1200688,
+        "alias_index_bytes_uint64": 2401120,
+        "rsid_index_bytes_0_3": 4475104,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 2.11,
+        "form_cpra": 0.09,
+        "join_lookup": 0.23,
+        "join_total": 2.35,
+        "rsid_index_sort": 0.01,
+        "total": 0.84
+      }
+    },
+    {
+      "label": "OGS-00001",
+      "path": "/data/opengwasdb/stores/OGS-00001/store.opengwasdb",
+      "format_version": "0.3.0",
+      "indel_spelling": "reference_first",
+      "counts": {
+        "dbsnp_absent": 78,
+        "dbsnp_named": 118023,
+        "disputed": 1,
+        "names.changed": 14983,
+        "names.changed_store_name_merged_into_dbsnps": 14975,
+        "names.gained": 31704,
+        "names.kept": 71336,
+        "names.no_cpra_store_named": 1,
+        "names.none_absent": 78,
+        "names.none_disputed": 1,
+        "no_cpra.allele_not_reference": 1,
+        "variants": 118103
+      },
+      "examples": {
+        "names.changed": [
+          [
+            "1:108360407:A:G",
+            "rs147143666",
+            "rs9728595"
+          ],
+          [
+            "1:108360985:G:C",
+            "rs138226166",
+            "rs9662901"
+          ],
+          [
+            "1:108361041:C:G",
+            "rs115885475",
+            "rs12745221"
+          ],
+          [
+            "1:108361822:C:T",
+            "rs148890286",
+            "rs12034801"
+          ],
+          [
+            "1:108363696:G:T",
+            "rs144388618",
+            "rs28883369"
+          ],
+          [
+            "1:108364082:C:T",
+            "rs148743423",
+            "rs113126264"
+          ],
+          [
+            "1:108371161:A:G",
+            "rs142613403",
+            "rs28871881"
+          ],
+          [
+            "1:108427109:A:G",
+            "rs139075672",
+            "rs61797094"
+          ]
+        ],
+        "names.gained": [
+          [
+            "1:108354473:T:TAC",
+            "rs78568454"
+          ],
+          [
+            "1:108354932:CTT:C",
+            "rs34054268"
+          ],
+          [
+            "1:108355577:T:TA",
+            "rs147481132"
+          ],
+          [
+            "1:108355789:T:TC",
+            "rs141868803"
+          ],
+          [
+            "1:108356827:TC:T",
+            "rs142389941"
+          ],
+          [
+            "1:108358271:TTATATATATATATATATATATATATATA:T",
+            "rs56214232"
+          ],
+          [
+            "1:108358282:TA:T",
+            "rs770819287"
+          ],
+          [
+            "1:108358284:TATATATATATATATATATATATATATATATA:T",
+            "rs747031382"
+          ]
+        ]
+      },
+      "sizes": {
+        "basis": "projection from the 0.3 Variant Table's rows, not 0.4.0 CPRAs: each named row is one entry, so two rows that spell one 0.4.0 variant are counted twice (rsid_index_entries_sharing_a_cpra), and a sorted Store's indel is given the allele GRCh38 carries as its declared reference (counts cpra.indel_reference_inferred), where spec 4.0 forms no CPRA for an indel none declared",
+        "rsid_index_entries": 118023,
+        "rsid_index_entries_sharing_a_cpra": 0,
+        "rsid_index_bytes_uint32": 944440,
+        "rsid_index_bytes_uint64": 1416532,
+        "alias_pairs": 143777,
+        "alias_index_bytes_uint32": 1150472,
+        "alias_index_bytes_uint64": 2300688,
+        "rsid_index_bytes_0_3": 2417216,
+        "rows_dtype": "int32"
+      },
+      "case_398": {
+        "measured": false,
+        "why": "#398's scan (reduce_4.json, every 4th source) covered OGS-00011 only, so its case ALIDs were measured there and nowhere else"
+      },
+      "seconds": {
+        "alias_filter": 2.16,
+        "form_cpra": 0.28,
+        "join_lookup": 0.77,
+        "join_total": 2.94,
+        "rsid_index_sort": 0.01,
+        "total": 1.71
+      }
+    }
+  ]
+}
