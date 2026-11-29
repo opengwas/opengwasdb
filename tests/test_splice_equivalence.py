@@ -1513,3 +1513,33 @@ def test_a_block_whose_inputs_agree_is_not_widened_through_shared_boundary_rows(
         bounds = _imputed_bounds(release, cells, observed, differ, blocks, False)
         assert bounds[1] > 0, release
         assert bounds[3] == 0 and bounds[5] == 0, release
+
+
+@trial_only
+def test_input_bounds_widen_a_kept_cell_only_where_its_block_inputs_differ(
+    releases: dict[str, Path], tmp_path: Path
+) -> None:
+    """Through `_input_bounds` itself: a kept Analysis (`a`) given an imputed cell in a
+    copy of R_splice. Against an identical copy every input agrees, and the cell carries
+    no input bound; against a copy where another of its observed SEs in the block differs,
+    it does. The Trial's kept Analyses impute nothing, so the cell is planted."""
+    import shutil
+
+    import zarr
+
+    def copied(source: Path, name: str) -> Path:
+        return Path(shutil.copytree(source, tmp_path / name))
+
+    splice = releases["splice"]
+    block = next(rows for rows in _ld_blocks(splice) if len(rows) >= 3)
+    row, other, col = int(block[1]), int(block[2]), _order(splice).index("a")
+    assert _dense(splice, {})["a"]["imputed"][[row, other]].tolist() == [0, 0]
+    flagged = copied(splice, "flagged.opengwasdb")
+    zarr.open_group(str(flagged / "dense" / "data.zarr"), mode="r+")["imputed"][row, col] = 1
+    same, moved = copied(flagged, "same.opengwasdb"), copied(flagged, "moved.opengwasdb")
+    dense = zarr.open_group(str(moved / "dense" / "data.zarr"), mode="r+")
+    held = float(_dense(flagged, {})["a"]["se"][other])
+    _put_exception(dense, "se", (other, col), other * int(dense["imputed"].shape[1]) + col,
+                   held * 1.1)
+    assert _input_bounds(flagged, same)[flagged]["a"][row] == 0
+    assert _input_bounds(flagged, moved)[flagged]["a"][row] > 0
