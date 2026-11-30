@@ -174,8 +174,9 @@ recorded in these places:
     `variant_table.cpra_shape`, the read that finds them. No rule runs after it.
   - `variant_table.rsid_alias_index`: alias membership cannot be judged after the
     integer index rule has reported a fault in the readable index (#525).
-    `variant_table.rsid_dbsnp` needs both indexes. When the alias rule runs alone
-    and finds a malformed integer index, it reports the failure itself.
+    `variant_table.rsid_dbsnp` needs both indexes. When the alias rule runs alone,
+    it reports malformed integer indexes and integer indexes that name different
+    rsids than the Variant Table.
   - `variant_table.rsid_dbsnp`, "not run": `validate` was given no derived dbSNP table
     (`--dbsnp`), as above (#524). No rule runs after it.
 

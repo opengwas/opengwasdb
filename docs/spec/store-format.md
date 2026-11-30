@@ -3900,7 +3900,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `manifest.cpra_normal_form` | release | check | the manifest's `cpra_normal_form` (§2) is present, holds exactly `alleles` `ref_alt`, `signed_for` `alt` and `indels` `left_aligned`, and `sequence` with `assembly` equal to `reference_assembly` and `digest` 64 lower-case hex characters; a Hybrid's root and Dense Component declare equal values. After `manifest.format_stamp` |
 | `manifest.reference_sequence` | release | check | `provenance.reference_sequence` (§2) holds exactly §2's seven keys, each of §2's JSON type; its `assembly` and `digest` equal `cpra_normal_form.sequence`'s; its `sha256` is 64 lower-case hex characters; its `format` and `format_version` name a Byte Genome format ogquery reads. a Hybrid's root and Dense Component declare equal values (§2). After `manifest.cpra_normal_form` |
 | `manifest.cpra_admission` | release | check | `provenance.admission` (§2) is present, an object holding `rules` and `dropped` alone. `rules` is a string naming a rule set the validator implements, `admission/17` or later: a rule set before `admission/17` fails the rule, and so does one the validator does not know, since it cannot say which reasons that set holds; either failure names the rule set. `dropped` is an object with exactly one key for each reason of that rule set, the five §4.0 adds among them, and no other key, each value a JSON integer of at least `0`; a failure names each missing, extra or ill-typed key. a Hybrid's root and Dense Component declare equal values (§2). After `manifest.cpra_normal_form` |
-| `manifest.dbsnp` | release | check | `provenance.dbsnp` (§4.0) is present and holds exactly its seven keys, each of its JSON type, the checksums 32 (`md5`) and 64 (`sha256`) lower-case hex characters; `table.sequence_digest` equals `cpra_normal_form.sequence.digest`; `variants`' `named`, `absent` and `disputed` and `aliases` are each a JSON integer of at least `0` (a negative count fails even where the three sum right), the three sum to the release's variant count, `named` equals `variant_rsid_index.npy`'s length and `aliases` equals `variant_rsid_alias_merged.npy`'s. On a Hybrid's Dense Component the entry's absence passes, and carrying it fails the rule. After `manifest.reference_sequence`, which judges the sequence its `table.sequence_digest` is compared with |
+| `manifest.dbsnp` | release | check | `provenance.dbsnp` (§4.0) passes the Store Reader's declaration check. It holds exactly its seven keys with their required JSON types, non-negative file sizes and counts, and checksums of 32 (`md5`) and 64 (`sha256`) lower-case hex characters. The table declares `opengwasdb-dbsnp-rsids` format version `1` as a JSON integer, and `table.sequence_digest` equals `cpra_normal_form.sequence.digest`. The counts of named, absent and disputed variants sum to the release's variant count. Where the sidecar lengths are readable, `named` equals `variant_rsid_index.npy`'s length and `aliases` equals `variant_rsid_alias_merged.npy`'s. On a Hybrid's Dense Component the entry's absence passes, and carrying it fails the rule. After `manifest.reference_sequence`, which judges the sequence its `table.sequence_digest` is compared with |
 | `manifest.converted_from` | release | check | a release converted by `--convert-legacy` (§21.4) lists in `provenance.converted_from.deviations` only rules a conversion records, each for the reason its record gives: `variant_table.indel_order` from a `source_format_version` before `0.2.2`, `variant_table.source_alid` where `lifted` is true, `side_tables.se_exceptions_rounded` with its counts `se_exceptions_rounded` and `se_exceptions`, `variant_table.lifted_contig` where `lifted` is true, `variant_table.source_alid` is listed and `lifted_contig_unjudged` is a positive count; any other entry fails, and is not lowered |
 | `sqlite.analyses_table` | release | check | `index.sqlite` holds no `analyses` table; not judged on a release that carries no `index.sqlite` |
 | `sqlite.provenance_only` | release | check | from format 0.3.0, `index.sqlite` holds no table but `completion_quality`: no `metadata`, no `variant_aliases` (ADR 0102) |
@@ -3948,7 +3948,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `csr.analyses` | sequence | check | `analyses.tsv` has one row per segment `offsets` bounds |
 | `csr.observed_only` | sequence | check | an Overflow holds no imputed array |
 | `hybrid.dense_to_shared` | release | check | `dense_to_shared` against the shared variant axis: it names only rows of the shared variant table, in strictly ascending order, so no row twice; each fault is reported by itself (§16) |
-| `hybrid.component` | release | check | the Dense Component opens, as a Dense release |
+| `hybrid.component` | release | check | the Dense Component opens as a Dense release. In 0.4.0 its own dbSNP declaration or rsid sidecars prevent it from opening. Faults in the shared rsid files or their root declaration are judged by the root's rules |
 | `hybrid.plan` | release | check | both components declare one statistic encoding |
 | `hybrid.coverage` | release | check | `dense_to_shared` against the Dense side: it names one shared row for each Dense Component row, and each Dense row's shared row holds its variant. From format 0.3.0 the Dense side is only the panel, the rows of its grid, as the component carries no variant of its own (§16, #472); before it, the component's Variant Table, whose representative rows' ALIDs are compared |
 | `encoding.dtypes` | grid, sequence | check | each plane has the dtype its declared encoding stores |
@@ -4079,11 +4079,13 @@ Hybrid's Dense Component, which carries no Variant Table (§16), is judged by th
 
 Validation can read the Variant Table and CPRA sidecars after the query reader refuses
 an rsid declaration or sidecar. `manifest.dbsnp` checks the declaration and compares
-counts where a sidecar length is readable. The two rsid index rules report missing and
-malformed sidecars. Alias membership checks skip a readable integer index whose rule
-has reported a fault. They report an absent or unreadable integer index when aliases
-require it, and report a malformed integer index when the alias rule runs on its own.
-The dbSNP sample requires both index rules and the declaration rule to pass.
+counts against readable sidecar headers. A forbidden Dense Component declaration also
+fails `hybrid.component`. The two rsid index rules report missing and malformed sidecars.
+Alias membership checks skip a readable integer index whose rule has reported a fault.
+They report an absent or unreadable integer index when aliases require it. When the
+alias rule runs on its own, it checks the integer index against the Variant Table
+before judging membership. The dbSNP sample requires both index rules and the
+declaration rule to pass.
 
 Two registered rules change what they judge from 0.4.0: `manifest.format_stamp` fails a
 release stamped 0.4.0 without `cpra_normal_form`, and one of an earlier stamp that

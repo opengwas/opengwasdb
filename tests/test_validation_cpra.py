@@ -21,9 +21,10 @@ import numpy as np
 import pysam
 import pytest
 from ogquery import format as reader_format
-from ogquery.release import open_release
+from ogquery.release import StoreRelease, open_release
 from ogquery.rsid_index import MalformedRsidIndex, MissingRsidIndex
 
+from opengwasdb.store.open import open_store_for_validation
 from opengwasdb.validation import RULES, validate_store
 from opengwasdb.validation.rule import Severity, ValidationResult
 from opengwasdb.variants.axis import CPRA_AXIS, write_variant_axis
@@ -106,13 +107,19 @@ def _dbsnp(digest: str, named: int = 0, aliases: int = 0) -> dict[str, Any]:
 
 
 def _write_rsid_files(
-    store: Path, numbers: list[int], rows: list[int], merged: list[int], current: list[int]
+    store: Path,
+    numbers: list[int],
+    rows: list[int],
+    merged: list[int],
+    current: list[int],
+    *,
+    n_variants: int = N_VARIANTS,
 ) -> None:
     np.save(store / "variant_rsid_index.npy", np.array(numbers, dtype="<u4"))
     np.save(store / "variant_rsid_index_rows.npy", np.array(rows, dtype="<i4"))
     np.save(store / "variant_rsid_alias_merged.npy", np.array(merged, dtype="<u4"))
     np.save(store / "variant_rsid_alias_current.npy", np.array(current, dtype="<u4"))
-    _declare_rsid_counts(store, named=len(numbers), aliases=len(merged))
+    _declare_rsid_counts(store, named=len(numbers), aliases=len(merged), n_variants=n_variants)
 
 
 def _declare_rsid_counts(
@@ -603,6 +610,24 @@ def test_selecting_only_the_alias_rule_still_fails_with_an_unsorted_integer_inde
     assert "malformed" in messages(result, "variant_table.rsid_alias_index")[0]
 
 
+def test_selecting_only_the_alias_rule_checks_the_integer_index_against_the_table(
+    release: Path,
+) -> None:
+    integer, alias = "variant_table.rsid_integer_index", "variant_table.rsid_alias_index"
+    _release_naming(release, {1: 5}, [(2, 5)])
+    assert validate_store(release, rules=[alias]).ok
+    _write_rsid_files(release, [5], [0], [2], [5])
+
+    mismatch = "row 0: the index names rs5, variants.tsv.gz None"
+    single = validate_store(release, rules=[alias])
+    assert single.failed() == {alias}
+    assert mismatch in messages(single, alias)[0]
+    both = validate_store(release, rules=[integer, alias])
+    assert both.failed() == {integer}
+    assert mismatch in messages(both, integer)[0]
+    assert both.skipped[alias] == (integer,)
+
+
 def _index_zero(store: Path) -> None:
     _write_rsid_files(store, [0], [0], [], [])
 
@@ -858,6 +883,52 @@ def test_a_reference_sequence_fault_does_not_fail_manifest_dbsnp_with_its_messag
     assert verdict(result, "manifest.dbsnp") == "skip"
 
 
+@pytest.mark.parametrize(
+    ("section", "field", "value", "message"),
+    [
+        ("table", "format_version", 2, "format_version must be the integer 1"),
+        ("table", "format_version", True, "format_version must be the integer 1"),
+        ("table", "format", "other", "format must be 'opengwasdb-dbsnp-rsids'"),
+        ("vcf", "bytes", -1, "vcf.bytes must be a JSON integer of at least 0"),
+        ("merged", "bytes", -1, "merged.bytes must be a JSON integer of at least 0"),
+    ],
+)
+def test_manifest_dbsnp_rejects_the_same_declarations_as_the_reader(
+    release: Path, section: str, field: str, value: object, message: str
+) -> None:
+    rule = "manifest.dbsnp"
+    assert validate_store(release, rules=[rule]).ok
+    manifest = _read_manifest(release)
+    manifest["provenance"]["dbsnp"][section][field] = value
+    _write_manifest(release, manifest)
+    if DBSNP_REFUSAL is not None:
+        with pytest.raises(DBSNP_REFUSAL, match=message):
+            with open_release(release).query():
+                pass
+    result = validate_store(release, rules=[rule])
+    assert result.failed() == {rule}
+    assert message in messages(result, rule)[0]
+
+
+def test_manifest_dbsnp_compares_lengths_without_mapping_the_rsid_arrays(
+    release: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _declare_rsid_counts(release, named=2, aliases=0)
+    original = np.lib.format.open_memmap
+
+    def open_other_sidecar(filename: str | Path, *args: Any, **kwargs: Any) -> np.memmap:
+        assert not Path(filename).name.startswith("variant_rsid_")
+        return original(filename, *args, **kwargs)
+
+    monkeypatch.setattr(np.lib.format, "open_memmap", open_other_sidecar)
+    rule = "manifest.dbsnp"
+    result = validate_store(release, rules=[rule])
+    assert result.failed() == {rule}
+    assert messages(result, rule) == [
+        "provenance.dbsnp.variants.named is 2, but variant_rsid_index.npy holds 0 entries"
+    ]
+
+
 def _repeat_across_blocks(store: Path) -> None:
     """70,000 distinct CPRAs, three of them at one position (rows 65,534 to 65,536), then
     row 65,536 given row 65,534's CPRA: a repeat that neither sits beside its twin nor shares
@@ -1052,3 +1123,114 @@ def test_rsid_dbsnp_fails_a_missing_alias_and_another_dbsnp_release(
 )
 def test_a_hybrids_declarations_are_equal_in_both_manifests() -> None:
     raise AssertionError("plant unequal declarations on a copied 0.4.0 Hybrid, once one exists")
+
+
+@pytest.fixture
+def cpra_hybrid(built: Path, tmp_path: Path) -> Path:
+    """Restamp a contract Hybrid and rewrite its shared axis while the writer is gated."""
+    contract = Path(__file__).parent / "store_reader_contract" / "releases" / "hybrid_observed"
+    store = tmp_path / "hybrid"
+    shutil.copytree(contract, store)
+    rows = rows_of(store)[1:]
+    cpras = [
+        ":".join((chrom, pos, a2, a1) if len(a1) == len(a2) else (chrom, pos, a1, a2))
+        for chrom, pos, _, a1, a2, *_ in rows
+    ]
+    renamed = {row[5]: cpra for row, cpra in zip(rows, cpras, strict=True)}
+    sources = [None if row[7] == "." else renamed.get(row[7], row[7]) for row in rows]
+    rewrite_axis(store, cpras, sources)
+    for pattern in ("variant_*alid_*.npy", "variant_rsid_*.npy"):
+        for path in store.glob(pattern):
+            path.unlink()
+
+    template = _read_manifest(built)
+    for path in (store, store / "dense"):
+        manifest = _read_manifest(path)
+        manifest.update(format_version="0.4.0", cpra_normal_form=template["cpra_normal_form"])
+        for key in ("reference_sequence", "admission"):
+            manifest["provenance"][key] = template["provenance"][key]
+        if path == store:
+            manifest["provenance"]["dbsnp"] = _dbsnp(_digest(built))
+        _write_manifest(path, manifest)
+        for subset in (path / "data.zarr" / "indexed_subsets").glob("*/zarr.json"):
+            metadata = json.loads(subset.read_text())
+            metadata["attributes"]["source_format_version"] = "0.4.0"
+            subset.write_text(json.dumps(metadata))
+    _write_rsid_files(store, [], [], [], [], n_variants=len(rows))
+    return store
+
+
+def test_a_healthy_cpra_hybrid_validates_its_dense_grid(cpra_hybrid: Path) -> None:
+    with open_release(cpra_hybrid).query():
+        pass
+    result = validate_store(cpra_hybrid, rules=["grid.planes", "hybrid.component"])
+    assert result.ok, result.errors
+    assert not result.skipped
+    result = validate_store(cpra_hybrid)
+    assert result.ok, result.errors
+
+
+def test_a_cpra_hybrid_checks_dense_grid_rows_with_a_malformed_shared_rsid_index(
+    cpra_hybrid: Path,
+) -> None:
+    index = cpra_hybrid / "variant_rsid_index_rows.npy"
+    index.unlink()
+    index.mkdir()
+    if DBSNP_REFUSAL is not None:
+        with pytest.raises(MalformedRsidIndex, match=index.name):
+            open_release(cpra_hybrid)
+
+    rule = "grid.planes"
+    result = validate_store(cpra_hybrid, rules=[rule, "hybrid.component"])
+    assert result.ok, result.errors
+    assert not result.skipped
+
+    plane = cpra_hybrid / "dense" / "data.zarr" / "eaf" / "zarr.json"
+    metadata = json.loads(plane.read_text())
+    assert metadata["shape"] == [200, 2]
+    metadata["shape"][0] = 199
+    plane.write_text(json.dumps(metadata))
+    result = validate_store(cpra_hybrid, rules=[rule, "variant_table.rsid_integer_index"])
+    assert result.failed() == {rule, "variant_table.rsid_integer_index"}
+    assert messages(result, rule) == ["eaf shape (199, 2) does not match (200, 2)"]
+
+
+def test_a_cpra_hybrid_opens_its_panel_map_before_its_validation_axis(
+    cpra_hybrid: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    component = open_store_for_validation(cpra_hybrid / "dense")
+    (component.path / "dense_to_shared.npy").unlink()
+
+    def unopened(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("a missing panel map must fail before the shared Variant Axis opens")
+
+    monkeypatch.setattr(StoreRelease, "own_variant_axis", unopened)
+    with pytest.raises(FileNotFoundError, match="dense_to_shared.npy"):
+        component.validation_variant_axis()
+
+
+def test_a_cpra_hybrid_component_must_open_without_its_own_dbsnp(
+    cpra_hybrid: Path,
+) -> None:
+    component = cpra_hybrid / "dense"
+    rule = "hybrid.component"
+    assert validate_store(cpra_hybrid, rules=[rule]).ok
+    manifest = _read_manifest(component)
+    manifest["provenance"]["dbsnp"] = _read_manifest(cpra_hybrid)["provenance"]["dbsnp"]
+    _write_manifest(component, manifest)
+    if DBSNP_REFUSAL is not None:
+        with pytest.raises(DBSNP_REFUSAL, match="belongs in the root manifest"):
+            open_release(cpra_hybrid)
+    result = validate_store(cpra_hybrid, rules=[rule])
+    assert result.failed() == {rule}
+    assert "belongs in the root manifest" in messages(result, rule)[0]
+    result = validate_store(cpra_hybrid, rules=["manifest.dbsnp"])
+    [finding] = result.findings
+    assert (finding.rule, finding.severity, finding.target) == (
+        "manifest.dbsnp", Severity.ERROR, "dense"
+    )
+
+    rows = rows_of(cpra_hybrid)
+    rewrite_table(cpra_hybrid, rows[:-1])
+    result = validate_store(cpra_hybrid, rules=[rule, "variant_table.rows"])
+    assert result.failed() == {rule, "variant_table.rows"}

@@ -134,8 +134,9 @@ def release_targets(store: OpenGWASDBStore, options: ValidationOptions) -> list[
     A Dense release is a release and its grid; a Ragged one, a release and its
     association sequence. A Hybrid release is its outer release, its Ragged
     Overflow, and its Dense Component, which is a nested Store Release (spec §16)
-    judged as one, by the same rules, when it opens as a Dense release; when it
-    does not, the Hybrid rules say why and nothing is judged against it.
+    judged as one by the same rules. The component's manifest can still be
+    judged for a forbidden rsid declaration while `hybrid.component` reports
+    the refusal to open it.
     """
     release = Target(Kind.RELEASE, ".", store, options=options)
     layout = store.manifest.primary_layout
@@ -145,7 +146,9 @@ def release_targets(store: OpenGWASDBStore, options: ValidationOptions) -> list[
     if layout is PrimaryStorageLayout.RAGGED:
         return [release, sequence]
     targets = [release, sequence]
-    component = _load_manifest(dense_component_path(store.path), [])
+    component = _load_manifest(
+        dense_component_path(store.path), [], judge_component_declaration=True
+    )
     if component is not None and component.manifest.primary_layout is PrimaryStorageLayout.DENSE:
         nested = Target(Kind.RELEASE, "dense", component, parent=release, options=options)
         grid = Target(Kind.GRID, "dense/data.zarr", component, parent=nested, options=options)
@@ -296,9 +299,13 @@ RULES: tuple[Rule, ...] = check_registry(
 )
 
 
-def _load_manifest(store_path: Path, errors: list[str]) -> OpenGWASDBStore | None:
+def _load_manifest(
+    store_path: Path, errors: list[str], *, judge_component_declaration: bool = False
+) -> OpenGWASDBStore | None:
     try:
-        return open_store_for_validation(store_path)
+        return open_store_for_validation(
+            store_path, judge_component_declaration=judge_component_declaration
+        )
     except UnsupportedFormatVersion as exc:
         errors.append(str(exc))
     except KeyError as exc:
