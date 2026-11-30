@@ -10,7 +10,7 @@ from typing import BinaryIO
 import numpy as np
 import pytest
 from ogquery.release import open_release
-from typer.testing import CliRunner
+from typer.testing import CliRunner, Result
 
 from opengwasdb.admission import admission_record_for
 from opengwasdb.admission.rules import Reason
@@ -29,6 +29,7 @@ from opengwasdb.variants.routing import extract, route
 from opengwasdb.variants.routing.cpra import CpraSettlement
 from tests.cpra_genome import write_genome
 from tests.cpra_stores import (
+    assert_subset,
     assert_values,
     dropped,
     harmonised_ssf,
@@ -109,10 +110,9 @@ def test_extraction_freezes_the_source_effect_orientation(
     assert held.reoriented == {("1", 100_009, "A", "G")}
 
 
-@pytest.mark.parametrize("axis_flag", ["--variant-reference", "--reference-panel"])
-def test_hybrid_cli_writes_both_axes_from_the_same_cpras(
-    tmp_path: Path, study: tuple[Path, Path, Path, Path], axis_flag: str,
-) -> None:
+def _build_hybrid(
+    tmp_path: Path, study: tuple[Path, Path, Path, Path], axis_flag: str = "--variant-reference",
+) -> Path:
     genome, manifest, reference, _ = study
     store = tmp_path / "hybrid.opengwasdb"
     result = CliRunner().invoke(app, [
@@ -121,10 +121,89 @@ def test_hybrid_cli_writes_both_axes_from_the_same_cpras(
         "--admission-record", str(admission_record_for(store)),
     ])
     assert result.exit_code == 0, (result.output, result.exception)
+    return store
+
+
+@pytest.mark.parametrize("axis_flag", ["--variant-reference", "--reference-panel"])
+def test_hybrid_cli_writes_both_axes_from_the_same_cpras(
+    tmp_path: Path, study: tuple[Path, Path, Path, Path], axis_flag: str,
+) -> None:
+    store = _build_hybrid(tmp_path, study, axis_flag)
     assert_values(values(store), _PANEL | _OVERFLOW)
     assert dropped(store) == _DROPS
     assert source_cpras(store) == {cpra: cpra for cpra in _PANEL | _OVERFLOW}
-    _assert_panel_and_manifests(store, genome)
+    _assert_panel_and_manifests(store, study[0])
+
+
+def _build_subset(store: Path, name: str, path: Path, *flags: str) -> Result:
+    return CliRunner().invoke(app, [
+        "build-indexed-subset", str(store), name, "--variant-list", str(path),
+        "--reference-assembly", "GRCh38", *flags,
+    ])
+
+
+def test_indexed_subset_hybrid_classifies_requests_on_the_owning_axis(
+    tmp_path: Path, study: tuple[Path, Path, Path, Path],
+) -> None:
+    store = _build_hybrid(tmp_path, study)
+    assert_values(values(store), _PANEL | _OVERFLOW)
+    on_panel, overflow, absent = "1:100003:T:C", "1:100011:C:T", "1:100003:T:G"
+    path = tmp_path / "panel.txt"
+    path.write_text(f"{on_panel}\n", encoding="utf-8")
+    result = _build_subset(store, "panel", path)
+    assert result.exit_code == 0, result.output
+    stats = ([5.0], [0.1], [0.2])
+    subset = assert_subset(store, "panel", [on_panel], 0, stats)
+    assert subset.store_path == store / "dense"
+    assert (subset.requested_count, subset.resolved_count, subset.absent_count) == (1, 1, 0)
+    before = {p: p.read_bytes() for p in subset.path.rglob("*") if p.is_file()}
+
+    path.write_text(f"{on_panel}\n{overflow}\n{absent}\n", encoding="utf-8")
+    result = _build_subset(store, "panel", path, "--overwrite")
+    assert result.exit_code == 1, result.output
+    assert "shared/overflow" in result.output and overflow in result.output
+    assert {p: p.read_bytes() for p in subset.path.rglob("*") if p.is_file()} == before
+
+    result = _build_subset(store, "skip", path, "--overflow-only", "skip")
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output.strip().splitlines()[-1])
+    assert (
+        summary["requested_count"], summary["resolved_count"], summary["absent_count"]
+    ) == (3, 1, 1)
+    assert summary["overflow_only"] == {
+        "policy": "skip", "n_overflow_only": 1, "sample": [overflow],
+    }
+    skipped = assert_subset(store, "skip", [on_panel], 0, stats)
+    assert skipped.overflow_only_sample == (overflow,)
+    assert (skipped.requested_count, skipped.resolved_count, skipped.absent_count) == (3, 1, 1)
+    assert skipped.n_overflow_only == 1
+
+
+@pytest.mark.parametrize(("swapped", "canonical"), [
+    ("1:100003:C:T", "1:100003:T:C"),
+    ("1:100011:T:C", "1:100011:C:T"),
+])
+def test_indexed_subset_hybrid_refuses_swapped_cpras_even_under_skip(
+    tmp_path: Path, study: tuple[Path, Path, Path, Path], swapped: str, canonical: str,
+) -> None:
+    store = _build_hybrid(tmp_path, study)
+    assert_values(values(store), _PANEL | _OVERFLOW)
+    on_panel = "1:100009:G:A"
+    path = tmp_path / "swapped.txt"
+    path.write_text(f"{on_panel}\n{swapped}\n", encoding="utf-8")
+    result = _build_subset(store, "swapped", path, "--overflow-only", "skip")
+    assert result.exit_code == 1, result.output
+    assert f"{path}:2:" in result.output and canonical in result.output
+    assert not (store / "dense" / "data.zarr" / "indexed_subsets").exists()
+
+    if canonical in _OVERFLOW:
+        dense = store / "dense"
+        path.write_text(f"{on_panel}\n{swapped}\n{canonical}\n", encoding="utf-8")
+        result = _build_subset(dense, "direct", path)
+        assert result.exit_code == 0, result.output
+        subset = assert_subset(dense, "direct", [on_panel], 1, ([-4], [0.1], [0.8]))
+        assert (subset.requested_count, subset.resolved_count, subset.absent_count) == (3, 1, 2)
+        assert subset.n_overflow_only == 0
 
 
 def _assert_panel_and_manifests(store: Path, genome: Path) -> None:

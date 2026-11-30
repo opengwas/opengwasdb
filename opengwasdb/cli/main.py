@@ -2171,16 +2171,17 @@ _INDEXED_SUBSET_VARIANT_LIST_OPTION = typer.Option(
     ...,
     "--variant-list",
     help=(
-        "Path to a file of canonical ALIDs, one per nonblank line. Absent ALIDs are "
-        "permitted and counted; malformed or duplicate ones fail the build."
+        "One variant key per nonblank line. Use canonical ALIDs through Store format 0.3 "
+        "and normalized chrom:pos:REF:ALT CPRAs from 0.4. Genuine misses are counted. "
+        "Malformed or duplicate keys and swapped CPRAs that would name a Store row fail."
     ),
 )
 _INDEXED_SUBSET_ASSEMBLY_OPTION = typer.Option(
     ...,
     "--reference-assembly",
     help=(
-        "The variant list's Reference Assembly (e.g. GRCh38). Required: cross-store "
-        "Variant Identity is assembly plus ALID, and a mismatch fails the build."
+        "The variant list's Reference Assembly (e.g. GRCh38). It must match the Store's "
+        "Reference Assembly."
     ),
 )
 _INDEXED_SUBSET_OVERWRITE_OPTION = typer.Option(
@@ -2199,12 +2200,10 @@ _INDEXED_SUBSET_OVERFLOW_ONLY_OPTION = Annotated[
     typer.Option(
         "--overflow-only",
         help=(
-            "What to do with a requested ALID that only a Hybrid release's "
-            "shared/Overflow axis carries (#324). refuse fails the build and names "
-            "them; skip leaves them out of the Dense Component's index and records "
-            "how many, beside the absent count. Accepted on a Dense root, where it "
-            "has no effect: a Dense release has no Overflow axis. The count and the "
-            "first 20 skipped ALIDs are always printed under overflow_only."
+            "How to handle requested keys that only a Hybrid release's shared/Overflow "
+            "axis carries (#324). refuse fails the build and names those keys. skip leaves "
+            "them out of the Dense Component's index and reports their count and the first "
+            "20 skipped keys under overflow_only. Accepted with no effect on a Dense root."
         ),
     ),
 ]
@@ -2225,7 +2224,7 @@ def build_indexed_subset_command(
     A Hybrid root is accepted and targets its self-contained Dense Component:
     the index is stored under ``<root>/dense/data.zarr/indexed_subsets`` and
     indexes only that component's on-panel variants (issue #271).
-    --overflow-only decides an ALID only the Overflow carries (#324).
+    --overflow-only decides how to handle keys only the Overflow carries (#324).
     """
     try:
         result = build_indexed_subset(

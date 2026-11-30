@@ -1,7 +1,7 @@
 """Indexed Variant Subsets for Dense stores (ADR 0061, issue #264).
 
 An **Indexed Variant Subset** is a named, optional, rebuildable query index over
-a caller-supplied set of canonical ALIDs.  It holds every Analysis's full
+a caller-supplied set of canonical variant keys.  It holds every Analysis's full
 available statistics -- Z, SE and EAF with each plane's exception/overflow
 dependencies -- laid out Analysis-major so a single-Analysis read is a
 sequential run of chunks.  It is *derived, non-authoritative* data: deleting it
@@ -49,9 +49,9 @@ index does not need, and neither may be inferred from another Analysis:
    it through the same codec the primary plane uses, so an imputed cell reads
    the panel's value and an observed cell whose source reported none stays NaN
    -- never the panel's (ADR 0037 §4).
-6. **A Hybrid root's Overflow-only ALIDs are refused by default and counted
+6. **A Hybrid root's Overflow-only requests are refused by default and counted
    when skipped.**  An Indexed Variant Subset indexes the Dense Component, so an
-   ALID only the shared/Overflow axis carries cannot be resolved; under
+   identifier only the shared/Overflow axis carries cannot be indexed; under
    ``--overflow-only skip`` it is left out and its count and a sample are
    recorded beside the absent count, never folded into it (issue #324, ADR 0065).
 """
@@ -68,6 +68,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -76,6 +77,7 @@ from typing import Any
 
 import numpy as np
 import zarr
+from ogquery.cpra_query import SWAPPED_ALLELES, VariantMiss, parse_cpra
 
 from opengwasdb.encoding import StoreCodec
 from opengwasdb.encoding.codec import write_exact_table
@@ -111,7 +113,7 @@ from opengwasdb.store_reader.encoding.codec import (
 from opengwasdb.store_reader.encoding.plan import SE_MISSING, StoreEncoding
 from opengwasdb.store_reader.encoding.planes import DenseEafPlane, DenseSePlane, DenseZPlane
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
-from opengwasdb.store_reader.format import zarr_format_for_version
+from opengwasdb.store_reader.format import carries_cpra, zarr_format_for_version
 from opengwasdb.store_reader.hybrid import dense_component_path
 from opengwasdb.store_reader.indexed import (
     _IMPUTED_MASK,
@@ -255,7 +257,7 @@ class ResolvedVariantList:
     """A variant list resolved against one Store Release's Variant Index.
 
     ``variant_index`` is sorted and unique in Store order regardless of the
-    input order.  ``absent`` counts requested ALIDs the store does not carry;
+    input order.  ``absent`` counts requested keys the store does not carry;
     they are never treated as matches.
     """
 
@@ -266,10 +268,10 @@ class ResolvedVariantList:
 
 
 class OverflowOnlyPolicy(StrEnum):
-    """What a Hybrid-root build does with an ALID only the Overflow axis carries.
+    """What a Hybrid-root build does with a key only the Overflow axis carries.
 
     An Indexed Variant Subset indexes the Dense Component's on-panel variants
-    (#271), and an ALID present in the shared union table but absent from that
+    (#271), and a key present in the shared union table but absent from that
     component is a request the index cannot answer.  ``refuse`` fails the build
     and names them, which is what this project does with a request whose
     plausible answer would be an incomplete one; ``skip`` leaves them out and
@@ -283,9 +285,9 @@ class OverflowOnlyPolicy(StrEnum):
 
 @dataclass(frozen=True)
 class OverflowOnly:
-    """The requested ALIDs one build left out because only the Overflow carries them.
+    """The requested keys one build left out because only the Overflow carries them.
 
-    ``alids`` is every skipped ALID, in variant-list order; ``sample`` is the
+    ``alids`` holds every skipped key in variant-list order. ``sample`` is the
     deterministic first `OVERFLOW_ONLY_SAMPLE_SIZE` of them, which is what the
     group records and the command reports.  ``refuse`` skips nothing, and a
     Dense root has no Overflow axis, so both record a count of 0 -- a count that
@@ -387,7 +389,7 @@ class _SubsetPlan:
     store_path: Path
     name: str
     manifest: StoreManifest
-    variant_list: VariantList
+    input_sha256: str
     resolved: ResolvedVariantList
     overflow_only: OverflowOnly
     root: Any
@@ -411,33 +413,34 @@ def _is_staging_name(name: str) -> bool:
 
 
 def read_variant_list(path: str | Path) -> VariantList:
-    """Parse one canonical ALID per nonblank line, rejecting malformed or repeated.
-
-    The rejected line and its number are named, because "malformed ALID" without
-    a line is not something a caller can act on.
-    """
+    """Read a legacy list of canonical ALIDs, retaining the digest of its bytes."""
     list_path = Path(path)
-    raw = list_path.read_bytes()
-    alids: list[str] = []
-    seen: set[str] = set()
+    sha256, lines = _read_variant_keys(list_path, "ALID")
+    return VariantList(path=list_path, sha256=sha256, alids=tuple(lines))
+
+
+def _read_variant_keys(path: Path, identity: str) -> tuple[str, dict[str, int]]:
+    """Read canonical keys in file order, retaining line numbers for lookup failures."""
+    raw = path.read_bytes()
+    lines: dict[str, int] = {}
     for number, line in enumerate(raw.decode("utf-8").splitlines(), start=1):
         candidate = line.strip()
         if not candidate:
             continue
-        canonical = _canonical_alid_or_none(candidate)
-        if canonical is None:
-            raise VariantListError(
-                f"{list_path}:{number}: {candidate!r} is not a canonical ALID"
+        try:
+            canonical = (
+                parse_cpra(candidate).cpra
+                if identity == "CPRA"
+                else _canonical_alid_or_none(candidate)
             )
-        if canonical in seen:
-            raise VariantListError(f"{list_path}:{number}: duplicate ALID {canonical!r}")
-        seen.add(canonical)
-        alids.append(canonical)
-    return VariantList(
-        path=list_path,
-        sha256=hashlib.sha256(raw).hexdigest(),
-        alids=tuple(alids),
-    )
+        except ValueError as exc:
+            raise VariantListError(f"{path}:{number}: {exc}") from exc
+        if canonical is None:
+            raise VariantListError(f"{path}:{number}: {candidate!r} is not a canonical ALID")
+        if canonical in lines:
+            raise VariantListError(f"{path}:{number}: duplicate {identity} {canonical!r}")
+        lines[canonical] = number
+    return hashlib.sha256(raw).hexdigest(), lines
 
 
 def _canonical_alid_or_none(candidate: str) -> str | None:
@@ -462,17 +465,17 @@ def resolve_variant_list(
     Store order, because the Variant Index is the store's axis and the index's
     arrays are written against the store's order.
     """
-    axis = open_store(store_path).variant_axis(aliases=False)
-    try:
-        resolved = axis.indices_by_identifiers(list(alids))
-    finally:
-        axis.close()
-    unique = np.unique(np.asarray(resolved, dtype=np.int64))
+    with closing(open_store(store_path).variant_axis(aliases=False)) as axis:
+        return _resolved_variant_list(len(alids), axis.indices_by_identifiers(alids))
+
+
+def _resolved_variant_list(requested: int, indices: np.ndarray) -> ResolvedVariantList:
+    unique = np.unique(np.asarray(indices, dtype=np.int64))
     return ResolvedVariantList(
-        variant_index=unique.astype(np.int64),
-        requested=len(alids),
-        resolved=int(len(unique)),
-        absent=int(len(alids) - len(unique)),
+        variant_index=unique,
+        requested=requested,
+        resolved=len(unique),
+        absent=requested - len(unique),
     )
 
 
@@ -931,7 +934,7 @@ def _check_layout(manifest: StoreManifest, root: Any) -> None:
 def _build_attributes(
     name: str,
     manifest: StoreManifest,
-    variant_list: VariantList,
+    input_sha256: str,
     resolved: ResolvedVariantList,
     n_analyses: int,
     n_subset: int,
@@ -948,7 +951,7 @@ def _build_attributes(
         ATTR_SOURCE_FORMAT_VERSION: manifest.format_version,
         ATTR_N_ANALYSES: int(n_analyses),
         ATTR_N_SUBSET_VARIANTS: int(n_subset),
-        ATTR_INPUT_SHA256: variant_list.sha256,
+        ATTR_INPUT_SHA256: input_sha256,
         ATTR_REQUESTED_COUNT: int(resolved.requested),
         ATTR_RESOLVED_COUNT: int(resolved.resolved),
         ATTR_ABSENT_COUNT: int(resolved.absent),
@@ -965,7 +968,7 @@ def _resolve_build_target(store_path: Path) -> tuple[Path, StoreManifest, Path |
 
     A Dense release is its own target.  A Hybrid release's target is its
     self-contained Dense Component (``<root>/dense``), returned with the root so
-    the variant-list check can distinguish an overflow-only ALID from one truly
+    the variant-list check can distinguish an overflow-only key from one truly
     absent from the shared union table (issue #271).  A Ragged release is
     returned unchanged and refused by `_check_layout` with the existing
     Dense-only message.
@@ -984,105 +987,92 @@ def _resolve_build_target(store_path: Path) -> tuple[Path, StoreManifest, Path |
     return store_path, release.manifest, None
 
 
-def _matched_alids(axis: AnyVariantAxis, variant_index: np.ndarray) -> set[str]:
-    """The canonical ALIDs of `variant_index` in `axis`, without a table scan.
+def _matched_keys(axis: AnyVariantAxis, variant_index: np.ndarray) -> set[str]:
+    """Read canonical keys back in the axis that resolved their Variant Indices.
 
-    `identity_by_indices` reads the mmap'd ALID index when the store carries
-    one; a store built before issue 029 has none, so per-row `by_indices` is
-    the fallback.
+    The Store Reader knows the axis's identity column and handles legacy
+    rows that require a table read.
     """
     if len(variant_index) == 0:
         return set()
     identity = axis.identity_by_indices(
         np.asarray(variant_index, dtype=np.int64), expect_space=axis.index_space
     )
+    key = "cpra" if axis.keys_are_cpra else "alid"
     if identity is not None:
-        return {str(alid) for alid in identity["alid"]}
+        return {str(identifier) for identifier in identity[key]}
     return {
-        record.alid
+        str(record[key])
         for record in axis.by_indices(variant_index, expect_space=axis.index_space).values()
     }
 
 
 def _off_panel_candidates(
-    dense_path: Path, alids: tuple[str, ...], dense_resolved: ResolvedVariantList
+    axis: AnyVariantAxis, dense_path: Path, keys: list[str], dense_resolved: ResolvedVariantList,
 ) -> list[str]:
-    """Requested ALIDs the Dense Component does not carry.
+    """Requested keys the Dense Component does not carry, in variant-list order.
 
-    A count mismatch between the resolved Variant Indices and the ALIDs read
-    back from them means the two axes disagree about what a row is; refusing to
-    guess keeps an on-panel ALID from being mislabelled overflow-only.
+    A count mismatch would make the Overflow receipt unreliable.
     """
-    if dense_resolved.resolved == 0:
-        return list(alids)
-    dense_axis = open_store(dense_path).variant_axis(aliases=False)
-    try:
-        dense_alids = _matched_alids(dense_axis, dense_resolved.variant_index)
-    finally:
-        dense_axis.close()
-    if len(dense_alids) != int(dense_resolved.resolved):
+    dense_keys = _matched_keys(axis, dense_resolved.variant_index)
+    if len(dense_keys) != dense_resolved.resolved:
         raise IndexedSubsetError(
             f"internal error resolving the variant list against Dense Component "
             f"{dense_path}: {dense_resolved.resolved} Variant Indices resolved but "
-            f"{len(dense_alids)} distinct ALIDs were read back; refusing to guess "
-            "which requested ALIDs are on-panel"
+            f"{len(dense_keys)} distinct keys were read back; refusing to guess "
+            "which requested variants are on-panel"
         )
-    return [alid for alid in alids if alid not in dense_alids]
+    return [key for key in keys if key not in dense_keys]
 
 
-def _overflow_only_alids(hybrid_root: Path, candidates: list[str]) -> list[str]:
-    """The candidates present in the shared union table -- off-panel, not absent.
+def _refuse_swapped_alleles(
+    misses: tuple[VariantMiss, ...], list_path: Path, lines: Mapping[str, int],
+) -> None:
+    """Catch a REF-second legacy spelling before it can be counted as absent (§10b)."""
+    for miss in misses:
+        if miss.reason == SWAPPED_ALLELES:
+            raise VariantListError(
+                f"{list_path}:{lines[miss.identifier]}: {miss.identifier!r} has swapped "
+                f"REF and ALT. The Store row is {miss.cpra!r}; align the list to CPRA first."
+            )
 
-    One batched pass short-circuits the common all-absent case; only when
-    something is present does the per-ALID pass pay for names to report.  The
-    result keeps the candidate order, which is the variant list's order.
+
+def _resolve_on_axes(
+    dense_path: Path, hybrid_root: Path | None, list_path: Path, lines: Mapping[str, int],
+) -> tuple[ResolvedVariantList, tuple[str, ...]]:
+    """Resolve panel-local membership and use the owning axis to classify misses.
+
+    A Hybrid root owns the shared axis, including variants only the Overflow
+    holds. A direct nested-Dense build owns only the panel-local scope.
     """
-    shared_axis = open_store(hybrid_root).variant_axis(aliases=False)
-    try:
-        if len(shared_axis.indices_by_identifiers(candidates)) == 0:
-            return []
-        return [alid for alid in candidates if shared_axis.by_identifier(alid) is not None]
-    finally:
-        shared_axis.close()
-
-
-def _overflow_only_request(
-    hybrid_root: Path,
-    dense_path: Path,
-    alids: tuple[str, ...],
-    dense_resolved: ResolvedVariantList,
-    policy: OverflowOnlyPolicy,
-) -> tuple[str, ...]:
-    """The requested ALIDs that exist only on a Hybrid release's overflow axis.
-
-    An Indexed Variant Subset built from a Hybrid root indexes its Dense
-    Component only (ADR 0061, issue #271).  An off-panel ALID is present in the
-    shared union table but has no Dense row, so resolving against the Dense
-    Component alone would count it as "absent from this Store Release" and drop
-    it silently -- the plausible-wrong-answer class this project refuses.  The
-    shared union table makes the distinction observable, so the existing absent
-    handling is preserved only for an ALID absent from *both* axes.
-
-    Under `refuse` a non-empty result fails the build, naming the ALIDs.  Under
-    `skip` the caller leaves them out and records them; this function only
-    classifies them (issue #324).
-    """
-    candidates = _off_panel_candidates(dense_path, alids, dense_resolved)
+    keys = list(lines)
+    with closing(open_store(dense_path).variant_axis(aliases=False)) as axis:
+        lookup = axis.resolve_identifiers(keys)
+        resolved = _resolved_variant_list(len(keys), lookup.indices)
+        if hybrid_root is None:
+            _refuse_swapped_alleles(lookup.misses, list_path, lines)
+            return resolved, ()
+        candidates = _off_panel_candidates(axis, dense_path, keys, resolved)
     if not candidates:
-        return ()
-    overflow = _overflow_only_alids(hybrid_root, candidates)
-    if overflow and policy is OverflowOnlyPolicy.REFUSE:
-        preview = ", ".join(repr(alid) for alid in overflow[:5])
-        suffix = f" (and {len(overflow) - 5} more)" if len(overflow) > 5 else ""
-        raise IndexedSubsetError(
-            f"{len(overflow)} requested canonical ALID(s) belong only to the shared/overflow "
-            f"axis of Hybrid release {hybrid_root} and cannot be indexed by its Dense "
-            f"Component's Indexed Variant Subset: {preview}{suffix}. An Indexed Variant "
-            "Subset indexes the Dense Component's on-panel variants only; remove these "
-            "ALIDs, pass --overflow-only skip to leave them out and count them, or query "
-            "them through the ordinary hybrid association path"
-        )
-    return tuple(overflow)
+        return resolved, ()
+    with closing(open_store(hybrid_root).variant_axis(aliases=False)) as shared_axis:
+        lookup = shared_axis.resolve_identifiers(candidates)
+        _refuse_swapped_alleles(lookup.misses, list_path, lines)
+        overflow = _matched_keys(shared_axis, lookup.indices)
+    return resolved, tuple(key for key in candidates if key in overflow)
+
+
+def _refuse_overflow(hybrid_root: Path | None, overflow: tuple[str, ...], identity: str) -> None:
+    preview = ", ".join(repr(key) for key in overflow[:5])
+    suffix = f" (and {len(overflow) - 5} more)" if len(overflow) > 5 else ""
+    raise IndexedSubsetError(
+        f"{len(overflow)} requested canonical {identity}(s) belong only to the shared/overflow "
+        f"axis of Hybrid release {hybrid_root} and cannot be indexed by its Dense "
+        f"Component's Indexed Variant Subset: {preview}{suffix}. An Indexed Variant "
+        "Subset indexes the Dense Component's on-panel variants only; remove these "
+        f"{identity}s, pass --overflow-only skip to leave them out and count them, or query "
+        "them through the ordinary hybrid association path"
+    )
 
 
 def _resolve_inputs(
@@ -1092,53 +1082,48 @@ def _resolve_inputs(
     reference_assembly: str,
     hybrid_root: Path | None,
     overflow_only: OverflowOnlyPolicy,
-) -> tuple[VariantList, ResolvedVariantList, OverflowOnly]:
+) -> tuple[str, ResolvedVariantList, OverflowOnly]:
     """Check the assembly and resolve the list against the owning release.
 
     On a Hybrid root the list is resolved against the nested Dense Component and
-    any requested ALID that belongs only to the shared/overflow axis is refused,
+    any requested key that belongs only to the shared/overflow axis is refused,
     or under ``overflow_only=skip`` left out and counted separately (#271,
-    #324).  An ALID absent from the shared union table is still counted and
+    #324).  A key absent from the shared union table is still counted and
     recorded as absent, because the shared table makes that distinction
     observable; the skipped count is recorded beside it, never folded into it.
     """
     _check_assembly(manifest, reference_assembly)
-    variant_list = read_variant_list(variant_list_path)
-    resolved = resolve_variant_list(target_path, variant_list.alids)
-    overflow = OverflowOnly(overflow_only)
-    if hybrid_root is not None:
-        skipped = _overflow_only_request(
-            hybrid_root, target_path, variant_list.alids, resolved, overflow_only
-        )
-        if skipped:
-            if len(skipped) > resolved.absent:
-                raise IndexedSubsetError(
-                    f"internal error resolving the variant list against Dense Component "
-                    f"{target_path}: {len(skipped)} ALIDs were classified as "
-                    f"overflow-only but only {resolved.absent} of the requested ALIDs "
-                    "were not resolved; refusing to guess which counts they belong to"
-                )
-            resolved = replace(resolved, absent=resolved.absent - len(skipped))
-            overflow = OverflowOnly(overflow_only, skipped)
-            log.warning(
-                "%d of %d requested ALIDs belong only to the shared/overflow axis and "
-                "were not indexed (--overflow-only skip)",
-                len(skipped),
-                resolved.requested,
+    identity = "CPRA" if carries_cpra(manifest.format_version) else "ALID"
+    list_path = Path(variant_list_path)
+    sha256, lines = _read_variant_keys(list_path, identity)
+    resolved, overflow = _resolve_on_axes(target_path, hybrid_root, list_path, lines)
+    if overflow:
+        if overflow_only is OverflowOnlyPolicy.REFUSE:
+            _refuse_overflow(hybrid_root, overflow, identity)
+        if len(overflow) > resolved.absent:
+            raise IndexedSubsetError(
+                f"internal error resolving the variant list against Dense Component "
+                f"{target_path}: {len(overflow)} {identity}s were classified as "
+                f"overflow-only but only {resolved.absent} of the requested {identity}s "
+                "were not resolved; refusing to guess which counts they belong to"
             )
+        resolved = replace(resolved, absent=resolved.absent - len(overflow))
+        log.warning(
+            "%d of %d requested %ss belong only to the shared/overflow axis and "
+            "were not indexed (--overflow-only skip)",
+            len(overflow), resolved.requested, identity,
+        )
     if resolved.resolved == 0:
         raise VariantListError(
-            f"variant list {variant_list.path} names no Store variants; an Indexed "
+            f"variant list {list_path} names no Store variants; an Indexed "
             "Variant Subset with no variants is not a valid index"
         )
     if resolved.absent:
         log.warning(
-            "%d of %d requested ALIDs are absent from this Store Release and were not "
-            "indexed",
-            resolved.absent,
-            resolved.requested,
+            "%d of %d requested %ss are absent from this Store Release and were not indexed",
+            resolved.absent, resolved.requested, identity,
         )
-    return variant_list, resolved, overflow
+    return sha256, resolved, OverflowOnly(overflow_only, overflow)
 
 
 def _prepare_subset(
@@ -1155,7 +1140,7 @@ def _prepare_subset(
     if band_cells <= 0:
         raise IndexedSubsetError(f"band_cells must be positive, got {band_cells}")
     target_path, manifest, hybrid_root = _resolve_build_target(store_path)
-    variant_list, resolved, overflow = _resolve_inputs(
+    input_sha256, resolved, overflow = _resolve_inputs(
         target_path,
         manifest,
         variant_list_path,
@@ -1170,7 +1155,7 @@ def _prepare_subset(
     attrs = _build_attributes(
         name,
         manifest,
-        variant_list,
+        input_sha256,
         resolved,
         n_analyses,
         len(resolved.variant_index),
@@ -1180,7 +1165,7 @@ def _prepare_subset(
         store_path=target_path,
         name=name,
         manifest=manifest,
-        variant_list=variant_list,
+        input_sha256=input_sha256,
         resolved=resolved,
         overflow_only=overflow,
         root=root,
@@ -1275,7 +1260,7 @@ def _published_build(
         resolved_count=plan.resolved.resolved,
         absent_count=plan.resolved.absent,
         overflow_only=plan.overflow_only,
-        input_sha256=plan.variant_list.sha256,
+        input_sha256=plan.input_sha256,
         write_seconds=write_seconds,
         validate_seconds=validate_seconds,
         validation_mode=VALIDATION_MODE_SAMPLED,
@@ -1307,16 +1292,17 @@ def build_indexed_subset(
     `store_path` is a Dense release or a Hybrid release. For a Hybrid release
     the target is its self-contained Dense Component, so the index is stored at
     `<root>/dense/data.zarr/indexed_subsets/<name>` and covers only that
-    component's on-panel variants; a requested ALID that exists only on the
+    component's on-panel variants; a requested key that exists only on the
     shared/overflow axis is refused (issue #271).
 
     ``overflow_only`` decides that last case: ``refuse`` (the default) fails the
-    build and names the ALIDs; ``skip`` leaves them out and records their count
+    build and names the keys; ``skip`` leaves them out and records their count
     and a sample beside the absent count (issue #324).  A Dense release has no
     overflow axis, so the option is accepted there and changes nothing.
 
-    The input contract (canonical ALIDs, an explicit matching Reference
-    Assembly, a nonempty match) is enforced before any group is created; the
+    The input contract (canonical ALIDs through 0.3, normalized REF:ALT
+    CPRAs from 0.4, an explicit matching Reference Assembly, a nonempty match)
+    is enforced before any group is created; the
     build then stages a unique sibling, validates it against the primary planes,
     and publishes it under the namespace's advisory lock (ADR 0043).
     """

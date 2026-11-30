@@ -9,14 +9,17 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
-from ogquery.release import open_release
+from ogquery.indexed import IndexedSubset, open_indexed_subset
+from ogquery.release import open_release, release_arrays
 
 from opengwasdb.admission import admission_record_for
+from opengwasdb.layouts.dense.indexed_subsets import validate_indexed_subsets
 
 #: A GWAS-SSF row: (chromosome, position, other allele, effect allele, beta, SE, EAF).
 SsfRow = tuple[str, int, str, str, float, float, float]
@@ -53,6 +56,31 @@ def assert_values(got: dict[str, tuple[str, float, float]], want: dict[str, Any]
         assert got[cpra][0] == analysis, cpra
         assert got[cpra][1] == pytest.approx(z, abs=1e-3), cpra
         assert got[cpra][2] == pytest.approx(eaf, abs=1e-3), cpra
+
+
+def assert_subset(
+    store: Path, name: str, members: list[str], analysis: int,
+    statistics: tuple[list[float], list[float], list[float]],
+) -> IndexedSubset:
+    """Check panel-local member identities and decoded Z/SE/EAF, then audit every cell."""
+    subset = open_indexed_subset(store, name)
+    dense = open_release(subset.store_path)
+    with closing(dense.variant_axis(aliases=False)) as axis:
+        identity = axis.identity_by_indices(subset.variant_index, expect_space=axis.index_space)
+        assert identity["cpra"].tolist() == members
+        n_variants = axis.n_variants
+    decoded = subset.decode_analysis(analysis, expect_space=subset.index_space)
+    np.testing.assert_allclose(
+        [decoded.z, decoded.se, decoded.eaf], statistics, atol=1e-3, rtol=0,
+    )
+    errors: list[str] = []
+    arrays = release_arrays(dense.path)
+    validate_indexed_subsets(
+        dense.path, arrays, dense.manifest, n_variants, arrays["z"].shape[1], errors,
+        exhaustive=True,
+    )
+    assert errors == []
+    return subset
 
 
 def source_cpras(store: Path) -> dict[str, str | None]:

@@ -9,16 +9,28 @@ and read back through ogquery's 0.4.0 reader.
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 from pathlib import Path
 
 import pytest
+from ogquery.genome import write_byte_genome
+from ogquery.indexed import list_indexed_subsets
+from typer.testing import CliRunner, Result
 
 from opengwasdb.build.cpra_build import ByteGenomeRefused
 from opengwasdb.build.eaf_orientation import DEFAULT_MIN_OVERLAP, EafOrientationError
 from opengwasdb.build.observed import build_dense_observed_from_manifest
+from opengwasdb.cli.main import app
 from tests.cpra_genome import BACKGROUND, write_genome
-from tests.cpra_stores import assert_values, dropped, manifest_drops, source_cpras, values
+from tests.cpra_stores import (
+    assert_subset,
+    assert_values,
+    dropped,
+    manifest_drops,
+    source_cpras,
+    values,
+)
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 
@@ -93,6 +105,93 @@ def _build(tmp: Path, genome: Path | None, assembly: str = "GRCh38") -> Path:
 @pytest.fixture(scope="module")
 def dense(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
     return _build(tmp_path_factory.mktemp("dense"), genome)
+
+
+_HM3 = ["X:16007829:G:A", "X:16021005:G:C", "X:16022568:G:C", "X:16029456:C:T"]
+_HM3_SUBSTITUTION = "X:16029460:TG:AC"
+
+
+@pytest.fixture(scope="module")
+def hm3_dense(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Recreate the #566 handoff's four identities on synthetic GRCh38 sequence."""
+    tmp = tmp_path_factory.mktemp("dense-hm3")
+    genome = tmp / "grch38.bytes"
+    bases = bytearray(b"T" * 16_029_461)
+    for pos, ref in [
+        (16_007_829, b"G"), (16_021_005, b"G"), (16_022_568, b"G"),
+        (16_029_456, b"C"), (16_029_460, b"TG"),
+    ]:
+        bases[pos - 1:pos - 1 + len(ref)] = ref
+    write_byte_genome(
+        genome, [("X", [bases.decode("ascii")])], assembly="GRCh38",
+        provenance={"source": {"path": "synthetic #566 handoff fixture"}},
+    )
+    rows = {"a": [
+        ("X", 16_007_829, "G", "A", 0.2, 0.1, 0.25),
+        ("X", 16_021_005, "G", "C", 0.6, 0.2, 0.3),
+        ("X", 16_022_568, "C", "G", 0.4, 0.1, 0.4),
+        ("X", 16_029_456, "T", "C", 38.2712, 1.0, 0.25),
+        ("X", 16_029_460, "AC", "TG", 0.2, 0.1, 0.2),
+    ]}
+    store = tmp / "dense.opengwasdb"
+    build_dense_observed_from_manifest(
+        _manifest(tmp, rows), store, store_id="cpra", release_id="hm3",
+        reference_assembly="GRCh38", byte_genome=genome,
+    )
+    assert_values(values(store), {
+        "X:16007829:G:A": ("a", -2, 0.75),
+        "X:16021005:G:C": ("a", -3, 0.7),
+        "X:16022568:G:C": ("a", 4, 0.4),
+        "X:16029456:C:T": ("a", 38.2712, 0.25),
+        _HM3_SUBSTITUTION: ("a", 2, 0.2),
+    })
+    return store
+
+
+def _build_subset(store: Path, path: Path, name: str, content: str) -> Result:
+    path.write_text(content, encoding="utf-8")
+    return CliRunner().invoke(app, [
+        "build-indexed-subset", str(store), name, "--variant-list", str(path),
+        "--reference-assembly", "GRCh38",
+    ])
+
+
+def test_indexed_subset_build_resolves_all_four_handoff_cpras(
+    hm3_dense: Path, tmp_path: Path,
+) -> None:
+    path = tmp_path / "hm3.txt"
+    content = "\n".join([_HM3[-1], "", *_HM3[:3], "X:16007829:G:T", "X:16029460:TG:T"]) + "\n"
+    result = _build_subset(hm3_dense, path, "hm3", content)
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output.strip().splitlines()[-1])
+    assert (
+        summary["requested_count"], summary["resolved_count"], summary["absent_count"]
+    ) == (6, 4, 2)
+    assert summary["overflow_only"] == {"policy": "refuse", "n_overflow_only": 0, "sample": []}
+    subset = assert_subset(hm3_dense, "hm3", _HM3, 0, (
+        [-2, -3, 4, 38.2712], [0.1, 0.2, 0.1, 1], [0.75, 0.7, 0.4, 0.25],
+    ))
+    assert subset.input_sha256 == hashlib.sha256(content.encode()).hexdigest()
+    assert (subset.requested_count, subset.resolved_count, subset.absent_count) == (6, 4, 2)
+    assert subset.n_overflow_only == 0
+
+
+@pytest.mark.parametrize(("content", "diagnostic"), [
+    ("X:16007829:A:G\nX:16021005:C:G\nX:16022568:C:G", "X:16007829:G:A"),
+    ("X:16029460:AC:TG", _HM3_SUBSTITUTION),
+    ("X:16029456:CT:TT", "'X:16029456:C:T'"),
+    ("X:016029456:C:T", "no leading zero"),
+    ("chrX:16029456:c:t", "duplicate CPRA"),
+])
+def test_indexed_subset_invalid_cpra_list_fails_with_line(
+    hm3_dense: Path, tmp_path: Path, content: str, diagnostic: str,
+) -> None:
+    path = tmp_path / "bad.txt"
+    result = _build_subset(hm3_dense, path, "bad", f"{_HM3[-1]}\n\n{content}\n")
+    assert result.exit_code == 1, result.output
+    assert f"{path}:3:" in result.output
+    assert diagnostic in result.output
+    assert "bad" not in list_indexed_subsets(hm3_dense)
 
 
 def test_build_dense_reads_back_as_cpras_signed_for_alt(dense: Path) -> None:
