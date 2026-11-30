@@ -23,6 +23,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import zarr
 from clump_stores import LD_STORE, panel_rows
 from splice_increments import (
     FLIPPED,
@@ -351,6 +352,75 @@ def replaced(
     ])
     assert result.exit_code == 0, result.output
     return {"path": destination, "report": json.loads(result.stdout)}
+
+
+def _replace_all_args(source: Path, destination: Path, increment: Path) -> list[str]:
+    return [
+        "splice-release", str(source), str(destination), "--drop", ",".join(IDS),
+        "--add", str(increment), "--ld-store", f"EUR={LD_STORE}", *_subsets(source.parent),
+    ]
+
+
+@pytest.fixture(scope="module")
+def replaced_all(
+    splice_seed: Path, splice_increment: Path, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    destination = tmp_path_factory.mktemp("replace_all") / "spliced.opengwasdb"
+    result = CliRunner().invoke(app, _replace_all_args(splice_seed, destination, splice_increment))
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["proof"]["kept_analyses"] == 0
+    assert report["proof"]["added_analyses"] == len(ADDED)
+    return destination
+
+
+@pytest.mark.parametrize("damaged", ["missing", "different list digest"])
+def test_prove_only_requires_the_rebuilt_subset_even_without_kept_analyses(
+    splice_seed: Path, splice_increment: Path, replaced_all: Path, tmp_path: Path, damaged: str,
+) -> None:
+    destination = copied(replaced_all, tmp_path)
+    subsets = zarr.open_group(str(destination / "dense/data.zarr/indexed_subsets"), mode="r+")
+    assert int(subsets[SUBSET].attrs["resolved_count"]) > 0
+    if damaged == "missing":
+        del subsets[SUBSET]
+    else:
+        assert subsets[SUBSET].attrs["input_sha256"] != "0" * 64
+        subsets[SUBSET].attrs["input_sha256"] = "0" * 64
+
+    result = CliRunner().invoke(
+        app, [*_replace_all_args(splice_seed, destination, splice_increment), "--prove-only"]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "Indexed Variant Subset" in result.stderr and SUBSET in result.stderr
+    if damaged == "different list digest":
+        assert "input_sha256" in result.stderr
+
+
+def test_prove_only_refuses_a_differently_identified_increment_with_the_same_answers(
+    splice_seed: Path, splice_increment: Path, replaced_all: Path, tmp_path: Path,
+) -> None:
+    new_id = "same-answers-new-release"
+
+    def restamp(manifest: dict[str, Any]) -> None:
+        assert manifest["release_id"] != new_id
+        manifest["release_id"] = new_id
+
+    other = _edited(splice_increment, tmp_path, restamp)
+    expected = _answer(splice_increment, "f")
+    assert expected
+    assert _answer(other, "f") == expected
+    assert _manifest(replaced_all)["provenance"]["lineage"][-1]["increment_release_id"] == (
+        _manifest(splice_increment)["release_id"]
+    )
+
+    result = CliRunner().invoke(
+        app, [*_replace_all_args(splice_seed, replaced_all, other), "--prove-only"]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "increment_release_id" in result.stderr
+    assert "last lineage entry is not this request's" in result.stderr
 
 
 def _ids(release: Path) -> list[str]:

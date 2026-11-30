@@ -3764,13 +3764,19 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   as unknown, every removed variant is absent, and `validate` passes with all the
   clumping reference maps used to rebuild the Clumps. Before validation, the splice
   checks that DESTINATION has Clumps exactly when SOURCE does, with the same pinned
-  reference identities.
-  `--reason` or `--source-record` with `--prove-only` is refused: nothing is recorded to
-  carry either. The proof holds the spliced shared axis to SOURCE's under the map before
-  it opens the spliced release for any query, and refuses a mismatch there.
+  reference identities. DESTINATION must also carry exactly SOURCE's Indexed Variant
+  Subsets, with each list's pinned `input_sha256` and counts consistent with its
+  `--overflow-only` policy.
+  `--prove-only` refuses `--reason` because a proof writes no lineage. A drop-only proof
+  refuses `--source-record`. An add or replacement proof uses it to check the
+  Increment's pins when SOURCE needs an attestation. The proof holds the spliced shared
+  axis to SOURCE's under the map before it opens the spliced release for any query.
+  It refuses a mismatch there.
   With `--prove-only` DESTINATION is a release the same request already spliced from
-  SOURCE (its last `provenance.lineage` entry says so). The splice checks the same
-  pins on both releases, then runs those proofs and `validate` again with all clumping reference maps.
+  SOURCE. DESTINATION's last `provenance.lineage` entry must also match the requested
+  Increment's `release_id` for an add or replacement. The splice checks the same
+  pins on both releases, then runs those proofs and `validate` again with all clumping
+  reference maps.
   It prints one JSON object without writing to either release. `--plan` checks every
   refusal and prints one JSON object without writing: the maps (`analysis_map`, by `analysis_id`; `shared_map`, its
   `n_before`, `n_after` and `n_removed`), the variants removed, and `phases`, each with

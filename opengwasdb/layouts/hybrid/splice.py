@@ -452,7 +452,7 @@ def plan_splice(
                                    "completion_n_imputed_total"),
         n_failed_dropped=_failed_dropped(path, ids, np.flatnonzero(~keep)),
         rho_overflow_only=_carried_rho(path, analysis_map),
-        clumped=root.manifest.clumps is not None,
+        clumped=_declares_clumping(root),
         subsets=tuple(sorted(_held_subsets(path))),
         source_spaces=release_spaces(path),
         source_collisions=source_collisions,
@@ -673,7 +673,7 @@ def _carried_rho(path: Path, analysis_map: IndexMap) -> tuple[int, ...] | None:
 
 
 def _held_subsets(path: Path) -> dict[str, Any]:
-    """The Indexed Variant Subsets SOURCE carries, by name."""
+    """The Hybrid release's Indexed Variant Subsets, by name."""
     group = release_arrays(path / "dense")
     return dict(group["indexed_subsets"].groups()) if "indexed_subsets" in group else {}
 
@@ -891,6 +891,7 @@ class PostInputs:
     ld_stores_y: dict[str, str] | None = None
     ld_stores_mt: dict[str, str] | None = None
     clump_pins: _ClumpPins | None = None
+    subset_sha256: dict[str, str] = field(default_factory=dict)
 
 
 def refuse_post_inputs(
@@ -918,20 +919,32 @@ def refuse_post_inputs(
         pins = _resolve_clumping_identities(
             root.manifest.reference_assembly, recorded, genome, haploid
         )
+    subsets = dict(indexed_subsets or {})
     return PostInputs(
         ld_stores=genome if recorded is not None else None,
-        subsets=_subset_inputs(root, dict(indexed_subsets or {})),
+        subsets=subsets,
         ld_stores_y=haploid[HAPLOID_Y.chromosome] or None,
         ld_stores_mt=haploid[HAPLOID_MT.chromosome] or None,
         clump_pins=pins,
+        subset_sha256=_subset_input_sha256s(root, subsets),
     )
+
+
+def _declares_clumping(root: OpenGWASDBStore, *, role: str = "SOURCE") -> bool:
+    declares = root.manifest.clumps is not None
+    if declares != (root.dense_component().manifest.clumps is not None):
+        raise SpliceError(
+            f"{root.path}: {role}'s Dense Component and Ragged Overflow disagree on Clumps "
+            "declarations"
+        )
+    return declares
 
 
 def _recorded_clumping(
     root: OpenGWASDBStore, *, role: str = "SOURCE",
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """Read the two Clumps configurations and check that they share ancestry keys."""
-    if root.manifest.clumps is None:
+    if not _declares_clumping(root, role=role):
         return None
     dense = _component_clump_attribute(root.path / "dense", role)
     overflow = _component_clump_attribute(root.path, role)
@@ -1085,13 +1098,40 @@ def _require_destination_clump_map(
             )
 
 
-def _subset_inputs(root: OpenGWASDBStore, given: dict[str, SubsetInput]) -> dict[str, SubsetInput]:
-    """Each subset's input, once every subset the source carries has one whose list is the
-    recorded `input_sha256` and whose policy can rebuild it (§4)."""
+def _require_destination_post_steps(destination: Path, inputs: PostInputs) -> None:
+    _require_destination_clump_pins(destination, inputs.clump_pins)
+    _require_destination_subsets(destination, inputs)
+
+
+def _require_destination_subsets(destination: Path, inputs: PostInputs) -> None:
+    """Added-only proof must hold the rebuilt subsets to SOURCE's pins too."""
+    held = _held_subsets(destination)
+    if held.keys() != inputs.subsets.keys():
+        raise SpliceError(
+            f"{destination}: Indexed Variant Subsets differ from SOURCE "
+            f"(expected {sorted(inputs.subsets)}, found {sorted(held)})"
+        )
+    where = f"{destination}: Indexed Variant Subset"
+    for name, subset in held.items():
+        attrs = dict(subset.attrs)
+        expected = inputs.subset_sha256[name]
+        if attrs.get("input_sha256") != expected:
+            raise SpliceError(
+                f"{where} {name} records input_sha256 {attrs.get('input_sha256')!r}, "
+                f"expected {expected}"
+            )
+        _refuse_policy(name, inputs.subsets[name].overflow_only, attrs, where=where)
+
+
+def _subset_input_sha256s(
+    root: OpenGWASDBStore, given: Mapping[str, SubsetInput],
+) -> dict[str, str]:
+    """Keep the verified list digest so proof can check each rebuilt subset (§4)."""
     from opengwasdb.layouts.dense.indexed_subsets import read_variant_list
 
     held = _held_subsets(root.path)
     _refuse_unmatched_subsets(sorted(held), sorted(given))
+    verified = {}
     for name, subset in held.items():
         attrs = dict(subset.attrs)
         _refuse_policy(name, given[name].overflow_only, attrs)
@@ -1102,10 +1142,13 @@ def _subset_inputs(root: OpenGWASDBStore, given: dict[str, SubsetInput]) -> dict
                 f"{listed.sha256}, not the input_sha256 {attrs['input_sha256']} the subset "
                 "recorded when it was built"
             )
-    return given
+        verified[name] = listed.sha256
+    return verified
 
 
-def _refuse_policy(name: str, given: str, attrs: Mapping[str, Any]) -> None:
+def _refuse_policy(
+    name: str, given: str, attrs: Mapping[str, Any], *, where: str = "--indexed-subset",
+) -> None:
     """Refuse an overflow-only policy that is not one, or that could not have built the
     subset SOURCE holds, naming the subset."""
     from opengwasdb.layouts.dense.indexed_subsets import OverflowOnlyPolicy
@@ -1114,12 +1157,12 @@ def _refuse_policy(name: str, given: str, attrs: Mapping[str, Any]) -> None:
         policy = OverflowOnlyPolicy(given)
     except ValueError as exc:
         raise SpliceError(
-            f"--indexed-subset {name}: overflow-only policy {given!r} is not one of "
+            f"{where} {name}: overflow-only policy {given!r} is not one of "
             f"{', '.join(p.value for p in OverflowOnlyPolicy)}"
         ) from exc
     if policy is OverflowOnlyPolicy.REFUSE and int(attrs.get("overflow_only_count", 0)):
         raise SpliceError(
-            f"--indexed-subset {name}: policy refuse, but the subset was built skipping "
+            f"{where} {name}: policy refuse, but the subset was built skipping "
             f"{attrs['overflow_only_count']} overflow-only ALIDs, so it was not built so"
         )
 
@@ -1991,7 +2034,7 @@ def splice_release(
         added = _surgery(plan, staged.path, release_id, entry, phases)
         post = _post_steps(staged.path, inputs, n_workers, phases)
         with phases.phase("proof"):
-            _require_destination_clump_pins(staged.path, inputs.clump_pins)
+            _require_destination_post_steps(staged.path, inputs)
             proof = prove_splice(plan, staged.path, ReleaseIdentity(plan.store_id, release_id))
         with phases.phase("validate"):
             verdict = require_valid_staged_release(
@@ -2028,7 +2071,7 @@ def prove_staged(
     identity = _spliced_by(plan, destination_path)
     phases = _Phases(plan)
     with phases.phase("proof"):
-        _require_destination_clump_pins(destination_path, inputs.clump_pins)
+        _require_destination_post_steps(destination_path, inputs)
         proof = prove_splice(plan, destination_path, identity)
     with phases.phase("validate"):
         verdict = _validated(destination_path, inputs, n_workers)
@@ -2042,10 +2085,15 @@ def prove_staged(
 
 def _spliced_by(plan: SplicePlan, destination: Path) -> ReleaseIdentity:
     """The identity of the release at `destination`, once its last lineage entry is the
-    one this plan's splice wrote: SOURCE's `release_id` and fingerprint, the same drop."""
+    one this plan's splice wrote, with the same sources and Analysis changes."""
     manifest, entry = _last_lineage(destination)
-    wanted = {"source_release_id": plan.source_release_id, "added": list(plan.added_ids),
-              "source_fingerprint": plan.source_fingerprint, "dropped": list(plan.dropped)}
+    wanted = {
+        "source_release_id": plan.source_release_id,
+        "source_fingerprint": plan.source_fingerprint,
+        "increment_release_id": None if plan.add is None else plan.add.release_id,
+        "added": list(plan.added_ids),
+        "dropped": list(plan.dropped),
+    }
     differing = sorted(key for key, value in wanted.items() if entry.get(key) != value)
     if differing or manifest.get("store_id") != plan.store_id:
         raise SpliceError(
