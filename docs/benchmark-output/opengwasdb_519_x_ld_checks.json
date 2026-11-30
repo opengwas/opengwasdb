@@ -1,0 +1,692 @@
+{
+  "header": {
+    "tool": "benchmark_519_x_ld_checks.py",
+    "argv": [
+      "--output",
+      "docs/benchmark-output/opengwasdb_519_x_ld_checks.json"
+    ],
+    "host_load_start": {
+      "load_1m": 46.23,
+      "load_5m": 54.2,
+      "load_15m": 59.76,
+      "cpus": 224
+    },
+    "worktree_clean": true,
+    "commit": "c8cb978b",
+    "measured_at": "2026-11-29T20:56:09.283753+00:00",
+    "opengwasdb_path": "/data/opengwasdb/work/orchestrate/opengwasdb-526/worktrees/x-checks/opengwasdb",
+    "opengwasdb_fingerprint": "6fa733c28a65c52d5f7b2199279b2c6056a0b76901ed6baa61909bb0323804d4"
+  },
+  "seed": 519,
+  "new": "/data/opengwasdb/ld-stores/panukb-EUR-X-k15/panukb-EUR-X-k15.store",
+  "source": "/data/opengwasdb/ld-stores/panukb-EUR-k15/panukb-EUR-k15.store",
+  "refusal_at_engine_kb": {
+    "new": "Refusal: refused (window_over_far): a 10,000,000 bp window reaches past 8,032,456 bp, where pairs are Not Measured",
+    "source": "Refusal: refused (window_over_far): a 10,000,000 bp window reaches past 8,032,456 bp, where pairs are Not Measured"
+  },
+  "clump_kb_used": 8000,
+  "clump_kb_note": "kb 8000 is a measurement window, not `opengwasdb clump`'s fixed 10,000, which both Stores refuse (window_over_far; ADR 0106 section 2)",
+  "new_n_variants_x": 783987,
+  "autosomal_pairs": {
+    "pairs": 1000,
+    "request_sets": 37,
+    "far_pairs_in_sets": 450,
+    "pairs_unstored_in_both": 427,
+    "pairs_unstored_in_new": 427,
+    "pairs_differing": 0,
+    "seed_sets_first": [
+      [
+        "4:92344741:G:T",
+        "4:92569834:A:G",
+        "4:92579490:C:G",
+        "4:92630544:A:G",
+        "4:93004671:C:T"
+      ],
+      [
+        "1:51208362:C:CA",
+        "1:51234606:A:G",
+        "1:51432670:A:G",
+        "1:51822694:A:G",
+        "1:51839992:A:G",
+        "1:56039311:C:T",
+        "1:56327434:C:G",
+        "1:56357007:C:T",
+        "1:56442048:A:G",
+        "1:56612988:C:T"
+      ]
+    ]
+  },
+  "autosomal_proxies": {
+    "queries": 200,
+    "proxy_rows_new": 9428,
+    "proxy_rows_source": 9428,
+    "absent": 0,
+    "identical": true
+  },
+  "store_scan": {
+    "OGS-00001": {
+      "format": "0.3.0",
+      "analyses": 10,
+      "assigned_ancestries": {
+        "": 10
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00003": {
+      "format": "0.3.0",
+      "analyses": 10,
+      "assigned_ancestries": {
+        "EUR": 10
+      },
+      "x_distinct_variants": 17661,
+      "x_tier_rows_by_assigned_ancestry": {
+        "EUR": 23919
+      }
+    },
+    "OGS-00004": {
+      "format": "0.2.2",
+      "analyses": 9,
+      "assigned_ancestries": {
+        "EUR": 9
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00005": {
+      "format": "0.2.2",
+      "analyses": 10,
+      "assigned_ancestries": {
+        "EUR": 10
+      },
+      "x_distinct_variants": 4,
+      "x_tier_rows_by_assigned_ancestry": {
+        "EUR": 4
+      }
+    },
+    "OGS-00006": {
+      "format": "0.3.0",
+      "analyses": 1400,
+      "assigned_ancestries": {
+        "EUR": 1400
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00007": {
+      "format": "0.3.0",
+      "analyses": 10,
+      "assigned_ancestries": {
+        "EUR": 10
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00008": {
+      "format": "0.1.0",
+      "analyses": 10,
+      "assigned_ancestries": {
+        "EUR": 10
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00009": {
+      "format": "0.3.0",
+      "analyses": 2514,
+      "assigned_ancestries": {
+        "EUR": 2514
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00011": {
+      "format": "0.3.0",
+      "analyses": 3245,
+      "assigned_ancestries": {
+        "EUR": 3245
+      },
+      "x_distinct_variants": 22999,
+      "x_tier_rows_by_assigned_ancestry": {
+        "EUR": 142693
+      }
+    },
+    "OGS-00012": {
+      "format": "0.3.0",
+      "analyses": 1669,
+      "assigned_ancestries": {
+        "EUR": 1669
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00013": {
+      "format": "0.3.0",
+      "analyses": 1368,
+      "assigned_ancestries": {
+        "AFR": 1368
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00014": {
+      "format": "0.3.0",
+      "analyses": 1053,
+      "assigned_ancestries": {
+        "AMR": 850,
+        "": 203
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00015": {
+      "format": "0.3.0",
+      "analyses": 241,
+      "assigned_ancestries": {
+        "EAS": 241
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00016": {
+      "format": "0.3.0",
+      "analyses": 1691,
+      "assigned_ancestries": {
+        "": 1691
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00017": {
+      "format": "0.3.0",
+      "analyses": 2754,
+      "assigned_ancestries": {
+        "": 2754
+      },
+      "x_distinct_variants": 24025,
+      "x_tier_rows_by_assigned_ancestry": {
+        "": 55057
+      }
+    },
+    "OGS-00024": {
+      "format": "0.3.0",
+      "analyses": 1034,
+      "assigned_ancestries": {
+        "AFR": 1034
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00025": {
+      "format": "0.3.0",
+      "analyses": 1038,
+      "assigned_ancestries": {
+        "EAS": 1038
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00026": {
+      "format": "0.3.0",
+      "analyses": 971,
+      "assigned_ancestries": {
+        "SAS": 971
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00027": {
+      "format": "0.3.0",
+      "analyses": 19250,
+      "assigned_ancestries": {
+        "EUR": 19250
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00032": {
+      "format": "0.3.0",
+      "analyses": 369,
+      "assigned_ancestries": {
+        "EAS": 369
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    },
+    "OGS-00033": {
+      "format": "0.3.0",
+      "analyses": 193,
+      "assigned_ancestries": {
+        "AFR": 193
+      },
+      "x_distinct_variants": 0,
+      "x_tier_rows_by_assigned_ancestry": {}
+    }
+  },
+  "eur_stores_with_x": [
+    "OGS-00003",
+    "OGS-00005",
+    "OGS-00011"
+  ],
+  "x_clumping": {
+    "stores": {
+      "OGS-00003": {
+        "format": "0.3.0",
+        "x_identities": 17661,
+        "ancestries": [
+          "EUR"
+        ],
+        "clumped": true,
+        "analyses_with_x_rows": 9,
+        "x_rows": 23919,
+        "imputed": 0,
+        "ambiguous": 305,
+        "absent_from_ld_store": 4236,
+        "absent_share": 0.17938511052765307,
+        "clumps": 116,
+        "clump_seconds_total": 0.206
+      },
+      "OGS-00005": {
+        "format": "0.2.2",
+        "x_identities": 4,
+        "ancestries": [
+          "EUR"
+        ],
+        "clumped": true,
+        "analyses_with_x_rows": 1,
+        "x_rows": 4,
+        "imputed": 0,
+        "ambiguous": 0,
+        "absent_from_ld_store": 3,
+        "absent_share": 0.75,
+        "clumps": 1,
+        "clump_seconds_total": 0.001
+      },
+      "OGS-00011": {
+        "format": "0.3.0",
+        "x_identities": 22999,
+        "ancestries": [
+          "EUR"
+        ],
+        "clumped": true,
+        "analyses_with_x_rows": 92,
+        "x_rows": 142693,
+        "imputed": 0,
+        "ambiguous": 116,
+        "absent_from_ld_store": 5698,
+        "absent_share": 0.03996437012982459,
+        "clumps": 669,
+        "clump_seconds_total": 0.823
+      },
+      "OGS-00017": {
+        "format": "0.3.0",
+        "x_identities": 24025,
+        "ancestries": [
+          ""
+        ],
+        "clumped": false,
+        "why": "Assigned Ancestry is not EUR throughout"
+      }
+    },
+    "policy": "a Store is clumped only when every Analysis has Assigned Ancestry EUR; a mixed or unassigned Store holding X is skipped whole, not clumped by part",
+    "spot_checks": {
+      "pairs": 371,
+      "clump_r_differs_from_matrix_r": 0,
+      "min_r2": 0.0010395662841638687,
+      "sample": [
+        {
+          "store": "OGS-00003",
+          "analysis": 0,
+          "lead": "X:56867198:C:CT",
+          "member": "X:56445505:A:G",
+          "r_clump": 0.7772349780166097,
+          "r_matrix": 0.7772349780166097,
+          "r2": 0.6040942110524797
+        },
+        {
+          "store": "OGS-00003",
+          "analysis": 0,
+          "lead": "X:56867198:C:CT",
+          "member": "X:56022117:C:G",
+          "r_clump": 0.7288715192965315,
+          "r_matrix": 0.7288715192965315,
+          "r2": 0.531253691641634
+        },
+        {
+          "store": "OGS-00003",
+          "analysis": 0,
+          "lead": "X:118769547:A:G",
+          "member": "X:118670047:G:T",
+          "r_clump": 0.7425500732779677,
+          "r_matrix": 0.7425500732779677,
+          "r2": 0.5513806113251153
+        },
+        {
+          "store": "OGS-00003",
+          "analysis": 0,
+          "lead": "X:110586953:C:G",
+          "member": "X:110634414:A:C",
+          "r_clump": 0.9643380556912555,
+          "r_matrix": 0.9643380556912555,
+          "r2": 0.929947885654391
+        },
+        {
+          "store": "OGS-00003",
+          "analysis": 1,
+          "lead": "X:56719210:C:G",
+          "member": "X:56222815:A:C",
+          "r_clump": 0.8514899853444065,
+          "r_matrix": 0.8514899853444065,
+          "r2": 0.7250351951418175
+        },
+        {
+          "store": "OGS-00003",
+          "analysis": 1,
+          "lead": "X:101367905:C:G",
+          "member": "X:103700304:A:T",
+          "r_clump": 0.071323888617489,
+          "r_matrix": 0.071323888617489,
+          "r2": 0.005087097087519978
+        },
+        {
+          "store": "OGS-00003",
+          "analysis": 1,
+          "lead": "X:105946447:A:G",
+          "member": "X:102686865:A:C",
+          "r_clump": 0.03224230581338544,
+          "r_matrix": 0.03224230581338544,
+          "r2": 0.0010395662841638687
+        },
+        {
+          "store": "OGS-00003",
+          "analysis": 1,
+          "lead": "X:79402196:C:T",
+          "member": "X:78920145:A:G",
+          "r_clump": 0.18221787982413287,
+          "r_matrix": 0.18221787982413287,
+          "r2": 0.03320335572760213
+        },
+        {
+          "store": "OGS-00003",
+          "analysis": 2,
+          "lead": "X:50471778:C:T",
+          "member": "X:50488723:A:G",
+          "r_clump": 0.9804592085979482,
+          "r_matrix": 0.9804592085979482,
+          "r2": 0.9613002597245149
+        },
+        {
+          "store": "OGS-00003",
+          "analysis": 2,
+          "lead": "X:102984873:G:T",
+          "member": "X:103291265:C:CT",
+          "r_clump": 0.5681485100146556,
+          "r_matrix": 0.5681485100146556,
+          "r2": 0.3227927294318732
+        }
+      ]
+    },
+    "absent_reasons_sample": {
+      "note": "the first 50 absent rows of each Analysis, not all of them",
+      "n": 2339,
+      "position_held_other_alleles": 27,
+      "position_not_held": 2312,
+      "in_par": 219,
+      "first": [
+        "X:24458021:T:TCAAA",
+        "X:24490437:C:CA",
+        "X:31849215:C:CATTT",
+        "X:46472252:A:T",
+        "X:46603538:A:T",
+        "X:46634430:G:T",
+        "X:46955076:G:T",
+        "X:53352900:C:T",
+        "X:53353479:A:AAATAATAATAATAAT",
+        "X:53353617:A:C"
+      ]
+    }
+  },
+  "x_absent_split": {
+    "OGS-00011": {
+      "reference_assembly": "GRCh38",
+      "classification_of_absent_non_par": {
+        "source_rows": 791246,
+        "source_rows_not_lifted": 7250,
+        "source_loss_reasons": {
+          "allele_mismatch": 5334,
+          "liftover_missing_or_ambiguous": 1862,
+          "liftover_chromosome_or_strand": 17,
+          "liftover_allele_span": 33,
+          "invalid_frequency": 4
+        },
+        "absent_non_par_hits": 1263,
+        "categories": {
+          "not_in_panukb_list": 673,
+          "lifted_row_other_alleles": 42,
+          "in_list_dropped_by_lift": 545,
+          "list_position_other_alleles": 3
+        },
+        "dropped_by_lift_reasons": {
+          "liftover_missing_or_ambiguous": 69,
+          "allele_mismatch": 476
+        }
+      },
+      "x_variants": 22999,
+      "in_par": 336,
+      "absent": 1599,
+      "absent_in_par": 336,
+      "absent_non_par": 1263,
+      "absent_non_par_position_not_held": 1221,
+      "absent_non_par_5mb_bins_top3": [
+        [
+          55,
+          229
+        ],
+        [
+          150,
+          222
+        ],
+        [
+          75,
+          162
+        ]
+      ]
+    },
+    "OGS-00003": {
+      "reference_assembly": "GRCh38",
+      "classification_of_absent_non_par": {
+        "source_rows": 791246,
+        "source_rows_not_lifted": 7250,
+        "source_loss_reasons": {
+          "allele_mismatch": 5334,
+          "liftover_missing_or_ambiguous": 1862,
+          "liftover_chromosome_or_strand": 17,
+          "liftover_allele_span": 33,
+          "invalid_frequency": 4
+        },
+        "absent_non_par_hits": 3219,
+        "categories": {
+          "not_in_panukb_list": 2224,
+          "lifted_row_other_alleles": 96,
+          "in_list_dropped_by_lift": 887,
+          "list_position_other_alleles": 12
+        },
+        "dropped_by_lift_reasons": {
+          "allele_mismatch": 693,
+          "liftover_missing_or_ambiguous": 194
+        }
+      },
+      "x_variants": 17661,
+      "in_par": 60,
+      "absent": 3279,
+      "absent_in_par": 60,
+      "absent_non_par": 3219,
+      "absent_non_par_position_not_held": 3123,
+      "absent_non_par_5mb_bins_top3": [
+        [
+          75,
+          1597
+        ],
+        [
+          80,
+          467
+        ],
+        [
+          70,
+          201
+        ]
+      ]
+    },
+    "OGS-00005": {
+      "reference_assembly": "GRCh38",
+      "classification_of_absent_non_par": {
+        "source_rows": 791246,
+        "source_rows_not_lifted": 7250,
+        "source_loss_reasons": {
+          "allele_mismatch": 5334,
+          "liftover_missing_or_ambiguous": 1862,
+          "liftover_chromosome_or_strand": 17,
+          "liftover_allele_span": 33,
+          "invalid_frequency": 4
+        },
+        "absent_non_par_hits": 3,
+        "categories": {
+          "not_in_panukb_list": 3
+        },
+        "dropped_by_lift_reasons": {}
+      },
+      "x_variants": 4,
+      "in_par": 0,
+      "absent": 3,
+      "absent_in_par": 0,
+      "absent_non_par": 3,
+      "absent_non_par_position_not_held": 3,
+      "absent_non_par_5mb_bins_top3": [
+        [
+          35,
+          1
+        ],
+        [
+          50,
+          1
+        ],
+        [
+          70,
+          1
+        ]
+      ]
+    }
+  },
+  "par_and_ploidy": {
+    "ploidy_record": {
+      "chromosomes": [
+        "X"
+      ],
+      "male_x_coding": "0/2",
+      "x_pars_grch38": [
+        [
+          10001,
+          2781479
+        ],
+        [
+          155701383,
+          156030895
+        ]
+      ]
+    },
+    "variants_in_par1_par2": [
+      0,
+      0
+    ],
+    "variants_nonpar_x": [
+      783987
+    ],
+    "par_proxies": {
+      "par1": {
+        "queried": 0,
+        "absent": null,
+        "proxy_rows": null
+      },
+      "par2": {
+        "queried": 0,
+        "absent": null,
+        "proxy_rows": null
+      }
+    },
+    "neighbours_x_nonpar": {
+      "pairs": 300,
+      "median_abs_r": 0.919638495359062,
+      "share_abs_r_gt_0.9": 0.54,
+      "share_abs_r_gt_0.5": 0.82,
+      "max_abs_r": 1.0
+    },
+    "neighbours_autosomal_chr6": {
+      "pairs": 300,
+      "median_abs_r": 0.7459697117733268,
+      "share_abs_r_gt_0.9": 0.3933333333333333,
+      "share_abs_r_gt_0.5": 0.6766666666666666,
+      "max_abs_r": 1.0
+    },
+    "neighbours_autosomal_chr11": {
+      "pairs": 300,
+      "median_abs_r": 0.6807523204689789,
+      "share_abs_r_gt_0.9": 0.35,
+      "share_abs_r_gt_0.5": 0.63,
+      "max_abs_r": 1.0
+    }
+  },
+  "cost": {
+    "X_matrix_ms_per_query_warm_median": 0.92,
+    "X_matrix_ms_per_query_warm_p90": 1.08,
+    "X_proxies_ms_per_query_warm_median": 4.03,
+    "X_proxies_ms_per_query_warm_p90": 9.35,
+    "X_clump_ms_per_query_warm_median": 1.02,
+    "X_clump_ms_per_query_warm_p90": 1.31,
+    "X_sets": 40,
+    "autosomes_matrix_ms_per_query_warm_median": 0.55,
+    "autosomes_matrix_ms_per_query_warm_p90": 0.77,
+    "autosomes_proxies_ms_per_query_warm_median": 3.26,
+    "autosomes_proxies_ms_per_query_warm_p90": 4.97,
+    "autosomes_clump_ms_per_query_warm_median": 1.07,
+    "autosomes_clump_ms_per_query_warm_p90": 1.27,
+    "autosomes_sets": 40,
+    "variants_per_query": 20
+  },
+  "load_samples": [
+    {
+      "seconds": 0.0,
+      "load_1m": 46.23,
+      "load_5m": 54.2,
+      "load_15m": 59.76,
+      "cpus": 224
+    },
+    {
+      "seconds": 60.0,
+      "load_1m": 48.65,
+      "load_5m": 53.04,
+      "load_15m": 58.98,
+      "cpus": 224
+    },
+    {
+      "seconds": 120.0,
+      "load_1m": 64.22,
+      "load_5m": 56.68,
+      "load_15m": 59.86,
+      "cpus": 224
+    },
+    {
+      "seconds": 180.0,
+      "load_1m": 60.25,
+      "load_5m": 57.35,
+      "load_15m": 59.92,
+      "cpus": 224
+    },
+    {
+      "seconds": 225.2,
+      "load_1m": 67.63,
+      "load_5m": 59.38,
+      "load_15m": 60.47,
+      "cpus": 224
+    }
+  ]
+}

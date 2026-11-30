@@ -95,6 +95,15 @@ def _info_min(text: str | None) -> dict[str, Any]:
         ) from None
 
 
+_PcCheckFrom = Annotated[
+    Path | None,
+    typer.Option(
+        help="the ancestry's main Store, whose passed PC Check a build of Y or MT alone records "
+        "in place of running one (ADR 0109, D5)",
+    ),
+]
+
+
 @ld_app.command("build")
 @_exits("build")
 def build_command(
@@ -133,6 +142,7 @@ def build_command(
     ] = None,
     info_min: Annotated[str | None, typer.Option(help="a number, or none")] = None,
     threads: Annotated[int | None, typer.Option()] = None,
+    pc_check_from: _PcCheckFrom = None,
 ) -> int:
     """Build an LD Store from a Source Panel (docs/spec/build-inputs.md)."""
     inputs = BuildInputs(
@@ -147,6 +157,7 @@ def build_command(
         t_partner=t_partner,
         byte_genome=byte_genome,
         **_given(k=k, k_min=k_min, mac_min=mac_min, mac_min_haploid=mac_min_haploid),
+        **_given(pc_check_from=pc_check_from),
         **_info_min(info_min),
     )
     builder = build_genotypes if genotypes else build
@@ -187,6 +198,13 @@ _DeleteParts = Annotated[
 ]
 _DownloadWorkers = Annotated[
     int | None, typer.Option(help="parts of a chromosome downloaded at once", **_THREADS)
+]
+_JoinOnto = Annotated[
+    Path | None,
+    typer.Option(
+        help="a published or joined Store to join this import onto, read only, into OUT: its "
+        "chromosomes and the imported ones (ADR 0109, #519 R3)",
+    ),
 ]
 _PlanOnly = Annotated[
     bool,
@@ -231,6 +249,7 @@ def import_command(
     far_target_bp: _FarTarget = None,
     displaced_cap: _DisplacedCap = None,
     plan_only: _PlanOnly = False,
+    join_onto: _JoinOnto = None,
 ) -> int:
     """Import Pan-UKB published LD (ADR 0101)."""
     from opengwasdb.ld.build.importing.run import ImportInputs
@@ -249,6 +268,7 @@ def import_command(
             download_workers=download_workers,
             far_target_bp=far_target_bp,
             displaced_cap=displaced_cap,
+            join_onto=join_onto,
         ),
     )
     try:

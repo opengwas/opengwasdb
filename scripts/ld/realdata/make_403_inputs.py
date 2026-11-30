@@ -211,9 +211,12 @@ def keep_sha256(keep: Path) -> str:
 
 
 def provenance_sha256(provenance: Any) -> str:
-    """A hash of a store's provenance as recorded: it names the build, not just the panel."""
-    text = json.dumps(dict(provenance), sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(text.encode()).hexdigest()
+    """A hash of a store's provenance as recorded: it names the build, not just the panel. The one
+    owner's (`opengwasdb.ld.format.provenance_sha256`); this script's own copy, before #529,
+    escaped non-ASCII, so inputs made before then pin another hash of a non-ASCII record."""
+    from opengwasdb.ld.format import provenance_sha256 as owner
+
+    return owner(dict(provenance))
 
 
 def check_pins(provenance: dict[str, Any], genotypes: Path, keep: Path) -> dict[str, str]:

@@ -53,7 +53,8 @@ def inputs(fileset: Path, k: int = 0, **overrides: Any) -> opengwasdb.ld.BuildIn
     }
     merged = {**fields, **overrides}
     # The Byte Genome the fileset's own records imply (`panel_genome`): CI has no GRCh38.
-    merged.setdefault("byte_genome", panel_genome.genome_for(merged["pgen"]))
+    if "byte_genome" not in merged:
+        merged["byte_genome"] = panel_genome.genome_for(merged["pgen"])
     return opengwasdb.ld.BuildInputs(**merged)
 
 

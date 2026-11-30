@@ -10,11 +10,12 @@ maps to, through `opengwasdb.ld` (`LDStore.clump`, plink2's greedy), and writes,
 3. the manifest's `clumps` entry, last, in each manifest of a Hybrid (§2).
 
 The mapping from Assigned Ancestry to LD Store is an input: the engine has no default LD Store
-(ADR 0106 §2). An ancestry may also map to a **Y Store**, the males-only LD Store or Genotype
-Store its Analyses' chromosome Y rows are clumped against (ADR 0109, decisions 5 and 14): a Y
-Store holds Y alone, built from a males-only keep file, since a store has one sample axis and
-one n. Without one, Y rows are
-absent from the ancestry's LD Store, which holds no Y, and are marked absent. Each mapped store
+(ADR 0106 §2). A store has one sample axis and one n, so each haploid chromosome sits in a store
+of its own (`HaploidChromosome`; ADR 0109, decisions 5 and 14), which an ancestry may also map
+to: a **Y Store**, the males-only LD Store or Genotype Store its Analyses' chromosome Y rows are
+clumped against, and an **MT Store**, the LD Store or Genotype Store of MT's own keep (either
+sex) its MT rows are clumped against. A Y or MT row goes to that store alone: without one, it is
+marked absent, never given to the ancestry's LD Store. Each mapped store
 answers at r2 = its own t_far and kb = 10,000; one that refuses that, or whose reference
 assembly is not the release's, fails the step before anything is written, as does a release of
 any format but 0.3.0, one with no 5e-8 tier, and a Reference-Completed one whose tier has no
@@ -28,15 +29,13 @@ written, through the Store Reader (`TopHitTier.clumps`), for the validation rule
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar, cast
 
 import numpy as np
 from ogquery.format import CpraNormalFormMismatch
@@ -46,7 +45,7 @@ from ogquery.ld.query.ldstore import LDStore
 from ogquery.ld.query.ldstore import open as open_ld_store
 from ogquery.opening import GenotypeExtraMissing
 
-from opengwasdb.ld.format import Ploidy, REncoding
+from opengwasdb.ld.format import Ploidy, REncoding, provenance_sha256
 from opengwasdb.model.analyses import N_LOCI_5E8, N_UNCLUMPED_5E8, write_analysis_columns
 from opengwasdb.overview import write_overview_html
 from opengwasdb.store.arrays import (
@@ -75,13 +74,17 @@ from opengwasdb.store_reader.top_hits import (
     threshold_key,
 )
 from opengwasdb.top_hits import TOP_HIT_CHUNK_SIZE, recomputed_abs_z_and_p
+from opengwasdb.variants.ploidy import OWN_STORE
 from opengwasdb.variants.sorted_spelling import SortedLookup, sorted_lookup
+from opengwasdb.version import installed_version
 
 if TYPE_CHECKING:
     from ogquery.format import CpraNormalForm
-from opengwasdb.version import installed_version
 
 log = logging.getLogger(__name__)
+
+#: A haploid chromosome's store as `_haploid_stores` groups it: opened, or its location.
+_Store = TypeVar("_Store")
 
 #: The tier clumped, and its group's name (§18.1).
 THRESHOLD: Final = 5e-8
@@ -251,18 +254,21 @@ class MappedLDStore:
         return float(self.identity["r2"])
 
 
-def provenance_sha256(record: Mapping[str, Any]) -> str:
-    """The SHA-256 of an LD Store's root provenance record, canonical JSON (ADR 0106 §4)."""
-    text = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-                      allow_nan=False)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
 class _HasForm(Protocol):
     @property
     def cpra_normal_form(self) -> CpraNormalForm: ...
     @property
     def release_id(self) -> str: ...
+
+
+def require_joinable_store(release: _HasForm, mapped: MappedLDStore) -> None:
+    """Refuse (`ClumpRefusal`) an LD Store whose variants `release`'s may not be looked up in:
+    `ogquery.ld.format.require_ld_joinable`, naming both forms (ADR 0108 §9; #462)."""
+    try:
+        require_ld_joinable(release, mapped.store)
+    except CpraNormalFormMismatch as mismatch:
+        where = f"LD Store {mapped.location} (for {mapped.ancestry})"
+        raise ClumpRefusal(f"{where}: {mismatch}") from mismatch
 
 
 def open_ld_stores(
@@ -282,6 +288,7 @@ def open_ld_stores(
     try:
         for ancestry, location in locations.items():
             opened[ancestry] = _open_mapped(ancestry, str(location), reference_assembly)
+            _refuse_haploid_held(opened[ancestry])
             if release is not None:
                 require_joinable_store(release, opened[ancestry])
     except BaseException:
@@ -290,23 +297,84 @@ def open_ld_stores(
     return opened
 
 
-def open_y_ld_stores(
+def _refuse_haploid_held(mapped: MappedLDStore) -> None:
+    """An LD Store whose ploidy record names Y or MT is refused: those rows clump only against
+    their own store (decision 5), so given as the LD Store they would all be marked absent, where
+    0.29.0 clumped them. Failing loudly beats a larger `rows_absent` (ADR 0109)."""
+    recorded = dict(mapped.store.provenance).get("variant_filters")
+    ploidy = recorded.get("ploidy") if isinstance(recorded, Mapping) else None
+    held = ploidy.get("chromosomes", []) if isinstance(ploidy, Mapping) else []
+    for haploid in HAPLOID:
+        if haploid.chromosome in held:
+            raise ClumpRefusal(
+                f"LD Store {mapped.location} (for {mapped.ancestry}) holds {haploid.chromosome}, "
+                f"whose rows clump only against {haploid.named}: give it with {haploid.option} "
+                f"{mapped.ancestry}=PATH, and an LD Store without {haploid.chromosome} with "
+                "--ld-store (ADR 0109, decision 5)"
+            )
+
+
+# ── the haploid chromosomes' own stores ──────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class HaploidChromosome:
+    """A chromosome clumped against a store of its own beside its ancestry's LD Store, since a
+    store has one sample axis and one n (ADR 0109, decision 5): what the step, the `clumps`
+    attribute (§18.1) and validation call its stores. Y's is built from the ancestry's males;
+    MT's from MT's own keep, the unrelated keep less the samples with no chrM call, of either
+    sex (owner's ruling, 28 November 2026)."""
+
+    chromosome: str
+    #: The `clumps` attribute's key recording these stores, and `ValidationOptions`' field.
+    key: str
+    #: The CLI option that maps an ancestry to one (`clump`, `validate`).
+    option: str
+    #: The article its noun takes: "a Y Store", "an MT Store".
+    article: str
+    males_only: bool
+
+    @property
+    def noun(self) -> str:
+        return f"{self.chromosome} Store"
+
+    @property
+    def named(self) -> str:
+        """The noun with its article: "a Y Store", "an MT Store"."""
+        return f"{self.article} {self.noun}"
+
+
+HAPLOID_Y: Final = HaploidChromosome("Y", "ld_stores_y", "--ld-store-y", "a", males_only=True)
+HAPLOID_MT: Final = HaploidChromosome("MT", "ld_stores_mt", "--ld-store-mt", "an",
+                                      males_only=False)
+_DEFINED: Final = {h.chromosome: h for h in (HAPLOID_Y, HAPLOID_MT)}
+if set(_DEFINED) != set(OWN_STORE):
+    raise ImportError("clumps defines a store of its own for other chromosomes than OWN_STORE")
+#: Every chromosome with a store of its own (`variants.ploidy.OWN_STORE`), in its order, the order
+#: the step opens them.
+HAPLOID: Final = tuple(_DEFINED[name] for name in OWN_STORE)
+HAPLOID_BY_NAME: Final = {h.chromosome: h for h in HAPLOID}
+
+
+def open_haploid_ld_stores(
+    haploid: HaploidChromosome,
     locations: Mapping[str, str | Path],
     ld_stores: Mapping[str, MappedLDStore],
     *,
     reference_assembly: str,
     release: _HasForm | None = None,
 ) -> dict[str, MappedLDStore]:
-    """Open each ancestry's Y Store (module docstring) and judge it as `open_ld_stores` does,
-    and as a Y Store: its ancestry also maps to an LD Store, it holds Y and nothing else, from
-    males alone, and it codes r at that LD Store's `r_scale`, so an Analysis's r codes share one
-    scale (§18.1, `r`)."""
+    """Open each ancestry's store of `haploid` (module docstring) and judge it as
+    `open_ld_stores` does, and as that chromosome's store: its ancestry also maps to an LD
+    Store, its ploidy record holds that chromosome and nothing else (and, for Y, no female),
+    and it codes r at that LD Store's `r_scale`, so an Analysis's r codes share one scale
+    (§18.1, `r`)."""
     opened: dict[str, MappedLDStore] = {}
     try:
         for ancestry, location in locations.items():
             mapped = _open_mapped(ancestry, str(location), reference_assembly)
             opened[ancestry] = mapped
-            _judge_y(mapped, ld_stores.get(ancestry))
+            _judge_haploid(haploid, mapped, ld_stores.get(ancestry))
             if release is not None:
                 require_joinable_store(release, mapped)
     except BaseException:
@@ -315,30 +383,73 @@ def open_y_ld_stores(
     return opened
 
 
-def require_joinable_store(release: _HasForm, mapped: MappedLDStore) -> None:
-    """Refuse (`ClumpRefusal`) an LD Store whose variants `release`'s may not be looked up in:
-    `ogquery.ld.format.require_ld_joinable`, naming both forms (ADR 0108 §9; #462)."""
+# Kept for compatibility: released in v0.29.0; the step calls `open_haploid_ld_stores`.
+def open_y_ld_stores(
+    locations: Mapping[str, str | Path],
+    ld_stores: Mapping[str, MappedLDStore],
+    *,
+    reference_assembly: str,
+    release: _HasForm | None = None,
+) -> dict[str, MappedLDStore]:
+    """Each ancestry's Y Store, opened and judged (`open_haploid_ld_stores` for Y)."""
+    return open_haploid_ld_stores(HAPLOID_Y, locations, ld_stores,
+                                  reference_assembly=reference_assembly, release=release)
+
+
+def open_all_haploid_ld_stores(
+    locations: Mapping[str, Mapping[str, str | Path]],
+    ld_stores: Mapping[str, MappedLDStore],
+    *,
+    reference_assembly: str,
+    release: _HasForm | None = None,
+) -> dict[str, dict[str, MappedLDStore]]:
+    """Every haploid chromosome's stores, by chromosome then ancestry, opened and judged
+    (`open_haploid_ld_stores`); `locations` maps a chromosome to its ancestries' stores, and a
+    chromosome it leaves out has none. On a refusal, the ones already open are closed."""
+    opened: dict[str, dict[str, MappedLDStore]] = {}
     try:
-        require_ld_joinable(release, mapped.store)
-    except CpraNormalFormMismatch as mismatch:
-        where = f"LD Store {mapped.location} (for {mapped.ancestry})"
-        raise ClumpRefusal(f"{where}: {mismatch}") from mismatch
+        for haploid in HAPLOID:
+            opened[haploid.chromosome] = open_haploid_ld_stores(
+                haploid, locations.get(haploid.chromosome, {}), ld_stores,
+                reference_assembly=reference_assembly, release=release,
+            )
+    except BaseException:
+        close_haploid_ld_stores(opened)
+        raise
+    return opened
 
 
-def _judge_y(mapped: MappedLDStore, genome: MappedLDStore | None) -> None:
-    where = f"Y Store {mapped.location} (for {mapped.ancestry})"
+def close_haploid_ld_stores(opened: Mapping[str, Mapping[str, MappedLDStore]]) -> None:
+    for stores in opened.values():
+        close_ld_stores(stores)
+
+
+def _holds_alone(haploid: HaploidChromosome, recorded: Any) -> bool:
+    """Whether a ploidy record holds `haploid`'s chromosome and nothing else, and, for Y, no
+    female (ld-store §7)."""
+    ploidy = cast(Ploidy, recorded) if isinstance(recorded, Mapping) else None
+    if ploidy is None or list(ploidy.get("chromosomes", [])) != [haploid.chromosome]:
+        return False
+    return not haploid.males_only or ploidy.get("females") == 0
+
+
+def _judge_haploid(
+    haploid: HaploidChromosome, mapped: MappedLDStore, genome: MappedLDStore | None
+) -> None:
+    where = f"{haploid.noun} {mapped.location} (for {mapped.ancestry})"
+    named = haploid.named
     if genome is None:
         raise ClumpRefusal(
-            f"{where} is given without an LD Store for {mapped.ancestry}; a Y Store clumps the Y "
-            "rows of an ancestry whose other rows its LD Store clumps (ADR 0109)"
+            f"{where} is given without an LD Store for {mapped.ancestry}; {named} clumps the "
+            f"{haploid.chromosome} rows of an ancestry whose other rows its LD Store clumps "
+            "(ADR 0109)"
         )
     recorded = _recorded(dict(mapped.store.provenance), where, "variant_filters", "ploidy")
-    ploidy = cast(Ploidy, recorded) if isinstance(recorded, Mapping) else None
-    if ploidy is None or list(ploidy.get("chromosomes", [])) != ["Y"] or \
-            ploidy.get("females") != 0:
+    if not _holds_alone(haploid, recorded):
+        sexes = ", from males only" if haploid.males_only else ""
         raise ClumpRefusal(
-            f"{where} records variant_filters.ploidy {recorded!r}; a Y Store holds chromosome Y "
-            "alone, from males only (ld-store §7, ADR 0109)"
+            f"{where} records variant_filters.ploidy {recorded!r}; {named} holds chromosome "
+            f"{haploid.chromosome} alone{sexes} (ld-store §7, ADR 0109)"
         )
     if mapped.identity["r_scale"] != genome.identity["r_scale"]:
         raise ClumpRefusal(
@@ -635,14 +746,16 @@ def compute_clumps(
     ld_stores: Mapping[str, MappedLDStore],
     *,
     y_stores: Mapping[str, MappedLDStore],
+    mt_stores: Mapping[str, MappedLDStore],
     tiers: Tiers | None = None,
     analyses: Sequence[int] | None = None,
 ) -> ClumpResult:
     """Clump each Analysis's 5e-8 rows as §18.1 says, writing nothing.
 
-    `y_stores` are the ancestries' Y Stores (`open_y_ld_stores`), required (empty when there is
-    none), so a caller cannot leave them out: an Analysis's Y rows are clumped against its
-    ancestry's, when it has one. `tiers` is the release's tiers already
+    `y_stores` and `mt_stores` are the ancestries' Y and MT Stores (`open_haploid_ld_stores`),
+    required (empty when there is none), so a caller cannot leave them out: an Analysis's Y or
+    MT rows are clumped against its ancestry's store of that chromosome, when it has one, and
+    are absent otherwise. `tiers` is the release's tiers already
     read (`Tiers.read`); they are read here if not. `analyses` restricts the work to those
     Analyses (validation's seeded re-clump); every other Analysis's rows are left −4 and its
     counts None, and are not counted. The format is not judged here (`refuse_format`), so a 0.2
@@ -650,7 +763,7 @@ def compute_clumps(
     assigned = ancestries(release)
     # The join guard, before any key is looked up (ADR 0108 §9): every caller, the step and
     # validation's re-clump alike, compares keys only in a store its release joins.
-    for mapped in (*ld_stores.values(), *y_stores.values()):
+    for mapped in (*ld_stores.values(), *y_stores.values(), *mt_stores.values()):
         require_joinable_store(release, mapped)
     if tiers is None:
         tiers = Tiers.read(release, tier_components(release, len(assigned)))
@@ -662,16 +775,24 @@ def compute_clumps(
         {NO_ASSIGNED_ANCESTRY: 0, NO_LD_STORE: {}},
     )
     wanted = range(len(assigned)) if analyses is None else sorted(set(analyses))
+    haploid = _haploid_stores(y_stores, mt_stores)
     for done, index in enumerate(wanted):
-        _clump_analysis(result, tiers, ld_stores, assigned[index], index, y_stores)
+        _clump_analysis(result, tiers, ld_stores, assigned[index], index, haploid)
         if (done + 1) % 500 == 0:
             log.info("clumped %d of %d Analyses", done + 1, len(wanted))
     return result
 
 
+def _haploid_stores(
+    y_stores: Mapping[str, _Store], mt_stores: Mapping[str, _Store]
+) -> dict[str, Mapping[str, _Store]]:
+    """The Y and MT Stores (opened, or their locations) by chromosome, then ancestry."""
+    return {HAPLOID_Y.chromosome: y_stores, HAPLOID_MT.chromosome: mt_stores}
+
+
 def _clump_analysis(
     result: ClumpResult, tiers: Tiers, ld_stores: Mapping[str, MappedLDStore], ancestry: str,
-    index: int, y_stores: Mapping[str, MappedLDStore],
+    index: int, haploid: Mapping[str, Mapping[str, MappedLDStore]],
 ) -> None:
     """Clump Analysis `index` into `result`, or count it among those not clumped."""
     mapped = ld_stores.get(ancestry) if ancestry else None
@@ -679,7 +800,8 @@ def _clump_analysis(
         _count_not_clumped(result.not_clumped, ancestry)
         return
     part = tiers.slice(index)
-    lead, r = _clump_slice(part, tiers.identity, mapped, y_stores.get(ancestry))
+    own = {chromosome: stores.get(ancestry) for chromosome, stores in haploid.items()}
+    lead, r = _clump_routed(part, tiers.identity, mapped, own)
     result.n_loci[index] = int((lead == np.arange(len(part))).sum())
     result.n_unclumped[index] = int(np.isin(lead, (ABSENT, AMBIGUOUS)).sum())
     _scatter(part, lead, r, tiers.identity, result.clumps, ancestry)
@@ -702,11 +824,24 @@ def clump_order(abs_z: np.ndarray, shared: np.ndarray) -> np.ndarray:
     return (len(order) - rank).astype(np.float64)
 
 
+# Kept for compatibility: v0.29.0's form, Y alone; the step calls `_clump_routed`.
 def _clump_slice(
     part: Slice, identity: Identity, mapped: MappedLDStore, y_mapped: MappedLDStore | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
-    """One clumped Analysis's `lead` and `r`, by offset in its clump slice. Its Y rows go to
-    `y_mapped` when given; a clump never crosses a chromosome, so the two never meet."""
+    """One clumped Analysis's `lead` and `r`, by offset in its clump slice, its Y rows routed
+    to `y_mapped` (`_clump_routed`)."""
+    return _clump_routed(part, identity, mapped, {HAPLOID_Y.chromosome: y_mapped})
+
+
+def _clump_routed(
+    part: Slice, identity: Identity, mapped: MappedLDStore,
+    own: Mapping[str, MappedLDStore | None],
+) -> tuple[np.ndarray, np.ndarray]:
+    """One clumped Analysis's `lead` and `r`, by offset in its clump slice. A row on a haploid
+    chromosome goes to its store in `own` (by chromosome) when given, and is absent otherwise:
+    never to `mapped`, so no Y or MT row is clumped where the group records no store of its
+    chromosome (`clumps.greedy`). A clump never crosses a chromosome, so the stores never
+    meet."""
     n = len(part)
     lead = np.full(n, ABSENT, dtype=np.int32)
     r = np.full(n, NO_R, dtype=np.int16)
@@ -714,12 +849,12 @@ def _clump_slice(
     ambiguous = ~part.imputed & identity.ambiguous[part.identity]
     lead[ambiguous] = AMBIGUOUS
     given = np.flatnonzero(~part.imputed & ~ambiguous)
-    on_y = identity.chromosome[part.identity[given]] == "Y"
-    if y_mapped is None:
-        _clump_rows(part, identity, mapped, given, lead, r)
-    else:
-        _clump_rows(part, identity, mapped, given[~on_y], lead, r)
-        _clump_rows(part, identity, y_mapped, given[on_y], lead, r)
+    chromosome = identity.chromosome[part.identity[given]]
+    on_haploid = np.isin(chromosome, list(HAPLOID_BY_NAME))
+    _clump_rows(part, identity, mapped, given[~on_haploid], lead, r)
+    for name, store in own.items():
+        if store is not None:
+            _clump_rows(part, identity, store, given[chromosome == name], lead, r)
     return lead, r
 
 
@@ -777,14 +912,12 @@ def _scatter(
 def group_attribute(
     component: TierComponent, clumps: ComponentClumps, result: ClumpResult,
     ld_stores: Mapping[str, MappedLDStore], created_at: str,
-    y_stores: Mapping[str, MappedLDStore],
+    y_stores: Mapping[str, MappedLDStore], mt_stores: Mapping[str, MappedLDStore],
 ) -> dict[str, Any]:
-    """The `clumps` attribute of one component's group (§18.1). `ld_stores_y` is always written,
-    `{}` when no Y Store was given."""
+    """The `clumps` attribute of one component's group (§18.1). `ld_stores_y` and
+    `ld_stores_mt` are always written, `{}` where no store of that chromosome was given."""
     return {
-        "ld_stores_y": {
-            ancestry: dict(mapped.identity) for ancestry, mapped in sorted(y_stores.items())
-        },
+        **_haploid_entries(_haploid_stores(y_stores, mt_stores)),
         **CONFIGURATION_ATTRIBUTE,
         "markers": dict(MARKERS),
         "tier_rows": component.n_rows,
@@ -795,6 +928,17 @@ def group_attribute(
         "not_clumped": result.not_clumped,
         "opengwasdb": installed_version(),
         "created_at": created_at,
+    }
+
+
+def _haploid_entries(
+    haploid: Mapping[str, Mapping[str, MappedLDStore]],
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Each haploid chromosome's stores' identities by ancestry, under its attribute key."""
+    return {
+        h.key: {ancestry: dict(mapped.identity)
+                for ancestry, mapped in sorted(haploid[h.chromosome].items())}
+        for h in HAPLOID
     }
 
 
@@ -832,7 +976,7 @@ def _count_column(counts: Sequence[int | None]) -> list[str]:
 
 def write_clumps(
     release: OpenGWASDBStore, result: ClumpResult, ld_stores: Mapping[str, MappedLDStore],
-    y_stores: Mapping[str, MappedLDStore],
+    y_stores: Mapping[str, MappedLDStore], mt_stores: Mapping[str, MappedLDStore],
 ) -> None:
     """Write `result` into `release` in place, in §18.1's order. Every manifest stops
     declaring any earlier Clumps first, so a step interrupted anywhere leaves a group no
@@ -844,7 +988,8 @@ def write_clumps(
     created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     for component, clumps in zip(result.components, result.clumps, strict=True):
         _write_group(component, clumps,
-                     group_attribute(component, clumps, result, ld_stores, created_at, y_stores))
+                     group_attribute(component, clumps, result, ld_stores, created_at, y_stores,
+                                     mt_stores))
     write_analysis_columns(release.analyses_path, {
         N_LOCI_5E8: _count_column(result.n_loci),
         N_UNCLUMPED_5E8: _count_column(result.n_unclumped),
@@ -873,6 +1018,7 @@ class ClumpRun:
     not_clumped: dict[str, Any]
     ld_stores: dict[str, dict[str, Any]]
     ld_stores_y: dict[str, dict[str, Any]]
+    ld_stores_mt: dict[str, dict[str, Any]]
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -880,7 +1026,7 @@ class ClumpRun:
             "clumped": self.clumped, "n_loci_5e8": self.n_loci_5e8,
             "n_unclumped_5e8": self.n_unclumped_5e8, "markers": self.markers,
             "not_clumped": self.not_clumped, "ld_stores": self.ld_stores,
-            "ld_stores_y": self.ld_stores_y,
+            "ld_stores_y": self.ld_stores_y, "ld_stores_mt": self.ld_stores_mt,
         }
 
 
@@ -888,11 +1034,13 @@ def clump_store(
     store_path: str | Path,
     ld_stores: Mapping[str, str | Path],
     y_stores: Mapping[str, str | Path] | None = None,
+    mt_stores: Mapping[str, str | Path] | None = None,
 ) -> ClumpRun:
-    """Clump the 5e-8 tier of the 0.3.0 or 0.4.0 Store Release at `store_path` in place, each
-    Analysis against the LD Store its Assigned Ancestry maps to in `ld_stores` (ADR 0106, §18.1),
-    and its Y rows against its ancestry's Y Store in `y_stores`, where it has one (ADR 0109).
-    Each store must be one the release joins (`require_joinable_store`; ADR 0108 §9).
+    """Clump the 5e-8 tier of a 0.3.0 or 0.4.0 Store Release at `store_path` in place, each
+    Analysis against its Assigned Ancestry's LD Store in `ld_stores` (ADR 0106, §18.1), its Y
+    rows against its ancestry's Y Store in `y_stores` and its MT rows against its ancestry's MT
+    Store in `mt_stores`, where it has one (ADR 0109). None maps no ancestry. Every mapped
+    store must be joinable with the release (ADR 0108 §9).
 
     Every refusal comes before anything is written. Running the step again replaces the
     Clumps, the two columns, `overview.html` and the manifest entry whole."""
@@ -904,34 +1052,59 @@ def clump_store(
     refuse_format(release)
     n_analyses = len(ancestries(release))
     components = tier_components(release, n_analyses)
+    opened, haploid = _open_every_store(
+        ld_stores, _haploid_stores(y_stores or {}, mt_stores or {}), release
+    )
+    y_opened, mt_opened = haploid[HAPLOID_Y.chromosome], haploid[HAPLOID_MT.chromosome]
+    try:
+        tiers = Tiers.read(release, components)
+        result = compute_clumps(release, opened, y_stores=y_opened, mt_stores=mt_opened,
+                                tiers=tiers)
+        write_clumps(release, result, opened, y_opened, mt_opened)
+        return _ran(release, started, n_analyses, result, opened, haploid)
+    finally:
+        close_haploid_ld_stores(haploid)
+        close_ld_stores(opened)
+
+
+def _ran(
+    release: StoreRelease, started: float, n_analyses: int, result: ClumpResult,
+    opened: Mapping[str, MappedLDStore], haploid: Mapping[str, Mapping[str, MappedLDStore]],
+) -> ClumpRun:
+    """What `clump_store` did, once it has written it."""
+    def identities(stores: Mapping[str, MappedLDStore]) -> dict[str, dict[str, Any]]:
+        return {a: m.identity for a, m in stores.items()}
+
+    return ClumpRun(
+        store=str(release.path),
+        seconds=time.perf_counter() - started,
+        analyses=n_analyses,
+        clumped=sum(n is not None for n in result.n_loci),
+        n_loci_5e8=_total(result.n_loci),
+        n_unclumped_5e8=_total(result.n_unclumped),
+        markers=result.markers(),
+        not_clumped=result.not_clumped,
+        ld_stores=identities(opened),
+        ld_stores_y=identities(haploid[HAPLOID_Y.chromosome]),
+        ld_stores_mt=identities(haploid[HAPLOID_MT.chromosome]),
+    )
+
+
+def _open_every_store(
+    ld_stores: Mapping[str, str | Path], haploid: Mapping[str, Mapping[str, str | Path]],
+    release: StoreRelease,
+) -> tuple[dict[str, MappedLDStore], dict[str, dict[str, MappedLDStore]]]:
+    """The LD Stores and each haploid chromosome's stores, opened and judged; on a refusal,
+    every one already open is closed."""
     assembly = release.manifest.reference_assembly
     opened = open_ld_stores(ld_stores, reference_assembly=assembly, release=release)
     try:
-        y_opened = open_y_ld_stores(
-            y_stores or {}, opened, reference_assembly=assembly, release=release
+        return opened, open_all_haploid_ld_stores(
+            haploid, opened, reference_assembly=assembly, release=release
         )
     except BaseException:
         close_ld_stores(opened)
         raise
-    try:
-        tiers = Tiers.read(release, components)
-        result = compute_clumps(release, opened, y_stores=y_opened, tiers=tiers)
-        write_clumps(release, result, opened, y_opened)
-        return ClumpRun(
-            store=str(release.path),
-            seconds=time.perf_counter() - started,
-            analyses=n_analyses,
-            clumped=sum(n is not None for n in result.n_loci),
-            n_loci_5e8=_total(result.n_loci),
-            n_unclumped_5e8=_total(result.n_unclumped),
-            markers=result.markers(),
-            not_clumped=result.not_clumped,
-            ld_stores={a: m.identity for a, m in opened.items()},
-            ld_stores_y={a: m.identity for a, m in y_opened.items()},
-        )
-    finally:
-        close_ld_stores(y_opened)
-        close_ld_stores(opened)
 
 
 def _total(counts: Sequence[int | None]) -> int | None:

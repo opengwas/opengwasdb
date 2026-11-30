@@ -33,7 +33,7 @@ from ogquery.ld.format import (
 
 from opengwasdb.ld.build.alleles import Sexes
 from opengwasdb.ld.build.variant_set import PASSING_FILTERS
-from opengwasdb.ld.format import Conversion, CpraNormalFormEntry, Ploidy, Sourced
+from opengwasdb.ld.format import Conversion, CpraNormalFormEntry, PcCheckFrom, Ploidy, Sourced
 from opengwasdb.variants.ploidy import MALE_X_CODING, NON_AUTOSOMES, X_PARS
 from opengwasdb.version import __version__
 
@@ -189,9 +189,11 @@ def adjustment(
     k_min: int,
     pc_file: tuple[str, str] | None,
     pc_check: PcCheck | None,
+    pc_check_from: PcCheckFrom | None = None,
 ) -> Adjustment:
     """`adjustment`. With no PC File read (k = 0), `k_min`, `pc_file` and `pc_check` are null:
-    the minimum applies only when PCs are used (ld-store §7)."""
+    the minimum applies only when PCs are used (ld-store §7). A build that borrowed its check adds
+    `pc_check_from`, the Store that ran it (ADR 0109, D5)."""
     if pc_file is None:
         return {
             "covariates": [],
@@ -202,7 +204,7 @@ def adjustment(
             "pc_check": None,
         }
     digest, declared = pc_file
-    return {
+    made: Adjustment = {
         "covariates": list(covariates),
         "k": len(covariates),
         "k_target": k_target,
@@ -210,6 +212,10 @@ def adjustment(
         "pc_file": {"sha256": digest, "source": declared},
         "pc_check": pc_check,
     }
+    if pc_check_from is None:
+        return made
+    # ogquery's Adjustment has no `pc_check_from`: readers ignore a key they do not read.
+    return cast(Adjustment, {**made, "pc_check_from": dict(pc_check_from)})
 
 
 @dataclass(frozen=True)

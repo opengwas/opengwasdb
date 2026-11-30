@@ -107,8 +107,10 @@ class ValidationOptions:
     #: The Assigned Ancestry -> LD Store mapping `clumps.reclump` re-clumps a sample
     #: against (ADR 0106, spec §20.0); without it that rule is recorded as not run.
     ld_stores: Mapping[str, str | Path] | None = None
-    #: Each ancestry's Y Store (ADR 0109), re-clumped with `ld_stores`.
+    #: Each ancestry's Y Store and MT Store (ADR 0109), re-clumped with `ld_stores`. Each
+    #: field is named by its `clumps` attribute key (`opengwasdb.clumps.HaploidChromosome`).
     ld_stores_y: Mapping[str, str | Path] | None = None
+    ld_stores_mt: Mapping[str, str | Path] | None = None
     #: The Byte Genome `variant_table.ref_alt` and `variant_table.indel_left_aligned` read
     #: a sample of the release's REFs and indels against (spec §20.0a, §20.1); without it
     #: both are recorded as not run. `validate` reads no reference otherwise.

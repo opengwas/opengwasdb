@@ -78,6 +78,7 @@ def validate_store(
     n_workers: int = 1,
     ld_stores: Mapping[str, str | Path] | None = None,
     ld_stores_y: Mapping[str, str | Path] | None = None,
+    ld_stores_mt: Mapping[str, str | Path] | None = None,
     byte_genome: str | Path | None = None,
     dbsnp: str | Path | None = None,
 ) -> ValidationResult:
@@ -97,7 +98,8 @@ def validate_store(
     ``ld_stores`` maps an Assigned Ancestry to the LD Store its Analyses were clumped
     against; given, `clumps.reclump` re-clumps a seeded sample of them (ADR 0106).
     ``ld_stores_y`` maps an ancestry to its Y Store, which its Analyses' Y rows were
-    clumped against (ADR 0109); the re-clump uses it too.
+    clumped against (ADR 0109); the re-clump uses it too. ``ld_stores_mt`` maps an ancestry
+    to its MT Store, for its MT rows, as ``ld_stores_y`` does for Y.
 
     ``n_workers`` spreads the bands of each Dense grid's association scan across
     that many forked workers (issue #315); the report is the one a single process
@@ -115,7 +117,7 @@ def validate_store(
         raise ValueError(f"n_workers must be at least 1, got {n_workers}")
     options = ValidationOptions(
         source, fidelity_samples, fidelity_seed, source_assembly, chain_file, n_workers,
-        ld_stores, ld_stores_y, byte_genome, dbsnp,
+        ld_stores, ld_stores_y, ld_stores_mt, byte_genome, dbsnp,
     )
     errors: list[str] = []
     store = _load_manifest(Path(path), errors)

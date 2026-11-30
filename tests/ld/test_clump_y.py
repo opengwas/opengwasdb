@@ -71,10 +71,16 @@ def mapped(stores: dict[str, Path]) -> Iterator[dict[str, MappedLDStore]]:
 def _slice(stores: dict[str, Path]) -> tuple[Slice, Identity]:
     """A clump slice of the first `ROWS` X variants and the first `ROWS` Y variants, X first,
     strongest first within each."""
-    x = table(stores["genome"])
-    y = table(stores["y"])
-    names = [*x.keys.tolist()[:ROWS], *y.keys.tolist()[:ROWS]]
-    chrom = np.array(["X"] * ROWS + ["Y"] * ROWS, dtype=object)
+    return slice_of(stores["genome"], "X", stores["y"], "Y")
+
+
+def slice_of(first: Path, first_chrom: str, second: Path, chrom: str) -> tuple[Slice, Identity]:
+    """A clump slice of the first `ROWS` `first_chrom` variants of `first` and the first `ROWS`
+    `chrom` variants of `second`, in that order, strongest first within each."""
+    x = [a for a in table(first).keys.tolist() if a.startswith(f"{first_chrom}:")]
+    y = [a for a in table(second).keys.tolist() if a.startswith(f"{chrom}:")]
+    names = [*x[:ROWS], *y[:ROWS]]
+    chromosome = np.array([first_chrom] * ROWS + [chrom] * ROWS, dtype=object)
     position = np.array([int(a.split(":")[1]) for a in names], dtype=np.int64)
     n = len(names)
     part = Slice(
@@ -85,7 +91,7 @@ def _slice(stores: dict[str, Path]) -> tuple[Slice, Identity]:
         identity=np.arange(n, dtype=np.int64),
     )
     identity = Identity(
-        chromosome=chrom,
+        chromosome=chromosome,
         position=position,
         key=np.array(names, dtype=object),
         swapped=np.zeros(n, dtype=bool),
@@ -223,23 +229,31 @@ def test_a_males_only_genotype_store_is_a_y_store(
 def _dense_of_x_and_y(stores: dict[str, Path], path: Path) -> Path:
     """A Dense Store of one EUR Analysis holding `_slice`'s X and Y rows at a z that clears
     5e-8, strongest first."""
+    _, identity = _slice(stores)
+    return dense_of(identity, path, _assembly(stores["y"]))
+
+
+def dense_of(
+    identity: Identity, path: Path, assembly: str, *, byte_genome: Path | None = None
+) -> Path:
+    """A Dense Store of one EUR Analysis holding the rows of a slice's `identity` at a z that
+    clears 5e-8, strongest first."""
     from clump_stores import Record, Row, _batch, set_ancestry
     from dense_sources import build_dense_from_records
 
-    _, identity = _slice(stores)
     z = np.linspace(40.0, 6.0, len(identity.key))
     rows = []
-    for alid, value in zip(identity.key, z, strict=True):
-        chrom, pos, a, b = str(alid).split(":")
-        rows.append(Row(chrom, int(pos), a, b, float(value)))
-    build_dense_from_records(
-        [Record("a", row) for row in rows],
-        path,
-        batch=_batch,
-        store_id="clump-y",
-        release_id="clump-y-obs",
-        reference_assembly=_assembly(stores["y"]),
-    )
+    for key, value in zip(identity.key, z, strict=True):
+        chrom, pos, ref, alt = str(key).split(":")
+        rows.append(Row(chrom, int(pos), ref, alt, float(value)))
+    if byte_genome is None:
+        build_dense_from_records(
+            [Record("a", row) for row in rows], path, batch=_batch,
+            store_id=f"clump-{path.stem}", release_id=f"clump-{path.stem}-obs",
+            reference_assembly=assembly,
+        )
+    else:
+        _build_dense_cpra(rows, path, byte_genome)
     set_ancestry(path, {"a": "EUR"})
     return path
 
@@ -264,3 +278,22 @@ def test_clump_refuses_a_0_3_store_against_cpra_ld_stores_naming_both_forms(
     assert "signed_for=a1" in done.output and "signed_for=alt" in done.output, done.output
     assert "cannot look up release" in done.output
     assert read_clumps(open_store(store))[0].clumps is None, "nothing was written"
+
+
+def _build_dense_cpra(rows: list, path: Path, genome: Path) -> None:
+    from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
+    from tests.pass2_fixtures import write_vcf
+
+    source = write_vcf(
+        path.with_suffix(".vcf"),
+        [(row.chrom, row.pos, row.ref, row.alt, row.z, 1.0, 0.25) for row in rows],
+    )
+    manifest = path.with_suffix(".tsv")
+    manifest.write_text(
+        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+        "\tsource_assembly\n"
+        f"a\t{source}\tA\t10000\tsd\tdeclared_standardised\thg38\n"
+    )
+    build_dense_from_vcf_manifest(
+        manifest, path, byte_genome=genome, store_id="clump-cpra", release_id=path.stem
+    )
