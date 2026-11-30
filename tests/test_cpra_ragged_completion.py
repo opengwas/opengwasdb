@@ -8,13 +8,16 @@ from pathlib import Path
 
 import pytest
 from ogquery.cpra_query import RsidAliasWarning
+from ogquery.genome import ByteGenome
 from ogquery.release import open_release
 from region_tables import write_region_table
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
 from opengwasdb.completion.checkpoint import CPRA_CHECKPOINT_FORMAT, checkpoint_dir_for
+from opengwasdb.completion.regions import region_blocks
 from opengwasdb.layouts.ragged import complete
+from opengwasdb.model.regions import read_store_regions
 from opengwasdb.validation.observed_view import ObservedViewRefused
 from opengwasdb.validation.validate import validate_store
 from opengwasdb.variants.dbsnp import PROVENANCE, DbsnpError
@@ -121,10 +124,18 @@ def test_cli_preserves_observed_rows_and_adds_only_retained_cpras(
     assert validation.ok, validation.findings
     assert not {
         "variant_table.ref_alt", "variant_table.indel_left_aligned", "variant_table.rsid_dbsnp",
-    } & validation.skipped
+    } & validation.skipped.keys()
     assert (inputs.source / "regions.tsv").read_bytes() == (
         inputs.destination / "regions.tsv"
     ).read_bytes()
+    table = read_store_regions(inputs.source)
+    assert table is not None
+    cis = tuple(region for region in table.regions["a"] if region.kind == "cis")
+    assert len(cis) == 1 and cis[0].end == 100_004
+    with ByteGenome.open(inputs.genome) as genome:
+        left = region_blocks({0: cis}, inputs.panel, "EUR", genome=genome)
+    assert not left.uncovered
+    assert [block.block_id for block in left.blocks[0]] == ["1/100005-100022"]
 
 
 def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
@@ -171,8 +182,9 @@ def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
     assert set(values(inputs.destination)) - set(values(inputs.source)) == {_LEFT, _NAMED}
 
 
-def test_ragged_observed_view_refuses_a_different_panel_digest(
-    inputs: _Inputs, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("changed", ["panel", "genome"])
+def test_ragged_observed_view_refuses_a_different_reference(
+    inputs: _Inputs, monkeypatch: pytest.MonkeyPatch, changed: str,
 ) -> None:
     from opengwasdb.validation.observed_view import check_observed_view
 

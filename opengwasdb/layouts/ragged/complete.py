@@ -127,6 +127,7 @@ from opengwasdb.store_reader.associations import Associations, Cells, CsrReader
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.manifest import StoreManifest
+from opengwasdb.store_reader.panel_axis import AnyVariantAxis
 from opengwasdb.store_reader.stored import eaf_baseline, se_coefficients, sequence_arrays
 from opengwasdb.variants.axis import write_variant_axis
 from opengwasdb.variants.dbsnp_build import BuildDbsnp
@@ -230,7 +231,9 @@ def _warn_observed_duplicates(
         )
 
 
-def _observed_alid_maps(obs: Associations, src_alids: list[str]) -> _ObservedAlidMaps:
+def _observed_alid_maps(
+    obs: Associations, src_alids: list[str] | dict[int, str],
+) -> _ObservedAlidMaps:
     """Map one Analysis's observed CSR rows onto ``{alid: z/se/eaf}``. Observed
     EAF is carried across the rebuild (ADR 0036): Reference Completion adds
     panel rows to an Analysis; it does not change what the source reported for
@@ -242,6 +245,7 @@ def _observed_alid_maps(obs: Associations, src_alids: list[str]) -> _ObservedAli
     obs_alid_to_z: dict[str, float] = {}
     obs_alid_to_se: dict[str, float] = {}
     obs_alid_to_eaf: dict[str, float] = {}
+    key_of = src_alids.get if isinstance(src_alids, dict) else src_alids.__getitem__
     for vi_old, z_val, se_val, eaf_val in zip(
         obs.variant_index.tolist(),
         obs.z.tolist(),
@@ -249,7 +253,9 @@ def _observed_alid_maps(obs: Associations, src_alids: list[str]) -> _ObservedAli
         obs.eaf.tolist(),
         strict=True,
     ):
-        alid = src_alids[vi_old]
+        alid = key_of(vi_old)
+        if alid is None:
+            continue
         obs_alid_to_z[alid] = float(z_val)
         obs_alid_to_se[alid] = float(se_val)
         obs_alid_to_eaf[alid] = float(eaf_val)
@@ -266,6 +272,17 @@ def _open_source_sequence(src: Path) -> CsrReader:
     return CsrReader.open(src, source=f"complete-ragged's source {src}")
 
 
+def _block_source_keys(
+    axis: AnyVariantAxis, block_keys: list[str | None],
+) -> list[str] | dict[int, str]:
+    """A CPRA worker needs only the source indices its panel block names."""
+    if not axis.keys_are_cpra:
+        return [v.key for v in source_records(axis, cpra=False)]
+    keys = [key for key in block_keys if key is not None]
+    rows = axis.alid_index.search(keys).tolist()
+    return {int(row): key for row, key in zip(rows, keys, strict=True) if row >= 0}
+
+
 def _make_reader(task: _BlockTask):
     """ragged's half of the ``run_block`` seam: read one Analysis's observed
     z/se at a time from its CSR row, since (unlike dense's `gwas`-coverage
@@ -276,7 +293,7 @@ def _make_reader(task: _BlockTask):
     def make_reader(block, canonical_alids: list[str | None]):
         source = _open_source_sequence(task.source_path)
         with closing(open_store(task.source_path).variant_axis(aliases=False)) as axis:
-            src_alids = [v.key for v in source_records(axis, cpra=axis.keys_are_cpra)]
+            src_alids = _block_source_keys(axis, canonical_alids)
 
         def read(ai: int) -> tuple[np.ndarray, np.ndarray]:
             obs = source.read(Cells.analysis(ai), expect_spaces=source.spaces)
@@ -1055,7 +1072,9 @@ def _run_pending_blocks(
                     checkpoint_path=ckpt_path,
                     chromosome=plan.block_chromosome[block_id],
                     regions={i: plan.regions[i] for i in plan.block_to_analyses[block_id]},
-                    placement=plan.block_placement.get(tsv_path),
+                    placement=(
+                        plan.block_placement[tsv_path] if plan.prepared_dir is None else None
+                    ),
                     ceded=plan.ceded(block_id),
                     prepared_path=None if plan.prepared_dir is None else prepared_block_path(
                         plan.prepared_dir, tsv_path
