@@ -25,7 +25,10 @@ arithmetic on the panel, never what the completion computed:
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
 import shutil
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -565,11 +568,7 @@ def test_dense_resume_refuses_artifacts_from_a_panel_replaced_after_hashing(
         with pytest.raises((RuntimeError, ValueError), match="interrupted|LD panel changed"):
             _complete(source, dst, panel, genome, options=CompletionOptions(overwrite=True))
     assert json.loads((checkpoint / "build_params.json").read_text())["ld_panel_digest"] == expected
-    [prepared] = (checkpoint / PREPARED_PANEL_DIR).glob("*/*.npz")
-    with np.load(prepared, allow_pickle=False) as saved:
-        assert len(json.loads(saved["keys"].item())) == len(_PANEL) - 1
-    assert list((checkpoint / "blocks").glob("*.npz"))
-    if entry != "chained-link":
+    if saved_entry.exists() or saved_entry.is_symlink():
         restore()
     assert panel_digest(panel, "EUR") == expected
     before = _checkpoint_bytes(checkpoint)
@@ -577,6 +576,289 @@ def test_dense_resume_refuses_artifacts_from_a_panel_replaced_after_hashing(
         resume_dense_completion(checkpoint)
     assert _checkpoint_bytes(checkpoint) == before
     assert (dst / "previous-release").read_bytes() == b"published"
+
+
+@pytest.mark.parametrize("linked_entry", ["EUR", "1"])
+@pytest.mark.parametrize("resume", [False, True])
+def test_dense_refuses_a_restored_intermediate_panel_directory(
+    linked_entry: str, resume: bool, source: Path, panel: Path, genome: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.layouts.dense import complete
+
+    other = tmp_path / "other"
+    _write_panel_block(other, _BLOCK, _PANEL[:-1])
+    link = panel / "EUR" if linked_entry == "EUR" else panel / "EUR" / "1"
+    other_entry = other / link.relative_to(panel)
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    other_entry.rename(replacement / linked_entry)
+    current = tmp_path / "panels" / "current"
+    current.mkdir(parents=True)
+    link.rename(current / linked_entry)
+    link.symlink_to(current / linked_entry, target_is_directory=True)
+    digest = panel_digest(panel, "EUR")
+    saved = current.with_name("saved")
+    dst = _old_destination(tmp_path / "published")
+    checkpoint = checkpoint_dir_for(dst)
+    before = _checkpoint_bytes(dst)
+    _project_on_the_first_eigenvector(monkeypatch)
+
+    def run():
+        return _complete(source, dst, panel, genome, options=CompletionOptions(overwrite=True))
+
+    build_axis = complete._build_union_axis
+    stream = complete._stream_completed_arrays
+
+    def swap(*args: Any, **kwargs: Any):
+        current.rename(saved)
+        replacement.rename(current)
+        return build_axis(*args, **kwargs)
+
+    def finish_reads(*args: Any, **kwargs: Any):
+        assert list((checkpoint / "blocks").glob("*.npz"))
+        [prepared] = (checkpoint / PREPARED_PANEL_DIR).glob("*/*.npz")
+        with np.load(prepared, allow_pickle=False) as snapshot:
+            assert len(json.loads(snapshot["keys"].item())) == len(_PANEL) - 1
+        result = stream(*args, **kwargs)
+        restore()
+        return result
+
+    def restore() -> None:
+        current.rename(replacement)
+        saved.rename(current)
+
+    if resume:
+        with monkeypatch.context() as patch:
+            def stop_before_reads(*args: Any, **kwargs: Any) -> None:
+                raise RuntimeError("interrupted before planning")
+
+            patch.setattr(complete, "_build_union_axis", stop_before_reads)
+            with pytest.raises(RuntimeError, match="interrupted before planning"):
+                run()
+    with monkeypatch.context() as patch:
+        patch.setattr(complete, "_build_union_axis", swap)
+        patch.setattr(complete, "_stream_completed_arrays", finish_reads)
+        try:
+            with pytest.raises(ValueError, match="LD panel changed"):
+                resume_dense_completion(checkpoint) if resume else run()
+        finally:
+            if saved.exists():
+                restore()
+    assert panel_digest(panel, "EUR") == digest
+    assert _checkpoint_bytes(dst) == before
+    artifacts = _checkpoint_bytes(checkpoint)
+    with pytest.raises(ValueError, match="LD panel changed"):
+        resume_dense_completion(checkpoint)
+    assert _checkpoint_bytes(checkpoint) == artifacts
+    assert _checkpoint_bytes(dst) == before
+
+
+def test_dense_worker_rejects_a_matrix_opened_from_the_replacement_directory(
+    source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.layouts.dense import complete
+
+    current = tmp_path / "current"
+    chrom = panel / "EUR" / "1"
+    current.mkdir()
+    chrom.rename(current / "1")
+    chrom.symlink_to(current / "1", target_is_directory=True)
+    replacement = tmp_path / "replacement"
+    shutil.copytree(current, replacement)
+    matrix = replacement / "1" / f"{_BLOCK}.ldeig.npz"
+    assert matrix.read_bytes() == (chrom / matrix.name).read_bytes()
+    saved = tmp_path / "original"
+    complete_blocks = complete._complete_pending_blocks
+
+    def swap_during_worker_reads(*args: Any, **kwargs: Any):
+        current.rename(saved)
+        replacement.rename(current)
+        try:
+            return complete_blocks(*args, **kwargs)
+        finally:
+            current.rename(replacement)
+            saved.rename(current)
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    monkeypatch.setattr(complete, "_complete_pending_blocks", swap_during_worker_reads)
+    dst = _old_destination(tmp_path / "published")
+    before = _checkpoint_bytes(dst)
+    with pytest.raises(ValueError, match=r"LD panel changed at .*\.ldeig\.npz"):
+        _complete(
+            source, dst, panel, genome, options=CompletionOptions(overwrite=True, n_workers=2),
+        )
+    checkpoint = checkpoint_dir_for(dst)
+    assert list((checkpoint / PREPARED_PANEL_DIR).glob("*/*.npz"))
+    assert not list((checkpoint / "blocks").glob("*.npz"))
+    assert _checkpoint_bytes(dst) == before
+
+
+@pytest.mark.parametrize("with_fills", [False, True])
+def test_dense_refuses_pre_guard_format_five_artifacts(
+    with_fills: bool, source: Path, panel: Path, genome: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.layouts.dense import complete
+
+    other = tmp_path / "replacement"
+    replacement_eaf = 0.4
+    alt = ("1:100021:A:G", 100_021, "G", replacement_eaf, "")
+    _write_panel_block(other, _BLOCK, [*_PANEL[:4], alt, _PANEL[-1]])
+    digest = panel_digest(panel, "EUR")
+    assert panel_digest(other, "EUR") != digest
+    dst = _old_destination(tmp_path / "published")
+    checkpoint = checkpoint_dir_for(dst)
+    before = _checkpoint_bytes(dst)
+    _project_on_the_first_eigenvector(monkeypatch)
+    saved = tmp_path / "original"
+    build_axis = complete._build_union_axis
+
+    def swap(*args: Any, **kwargs: Any):
+        panel.rename(saved)
+        other.rename(panel)
+        return build_axis(*args, **kwargs)
+
+    def interrupt(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("pre-guard interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(complete, "bound_panel_inputs", lambda inputs: nullcontext(), raising=False)
+        patch.setattr(
+            complete, "protect_panel_reads", lambda *args, **kwargs: nullcontext(), raising=False,
+        )
+        patch.setattr(complete, "_build_union_axis", swap)
+        stop_at = "_stream_completed_arrays" if with_fills else "write_block_checkpoint"
+        patch.setattr(complete, stop_at, interrupt)
+        with pytest.raises(RuntimeError, match="pre-guard interruption"):
+            _complete(source, dst, panel, genome, options=CompletionOptions(overwrite=True))
+    panel.rename(other)
+    saved.rename(panel)
+    params = json.loads((checkpoint / "build_params.json").read_text())
+    assert params["checkpoint_format"] == 5
+    assert params["ld_panel_digest"] == panel_digest(panel, "EUR") == digest
+    assert not (checkpoint / "panel-read-version").exists()
+    [prepared] = (checkpoint / PREPARED_PANEL_DIR).glob("*/*.npz")
+    with np.load(prepared, allow_pickle=False) as snapshot:
+        assert snapshot["oriented_eaf"][4] == pytest.approx(replacement_eaf)
+    assert bool(list((checkpoint / "blocks").glob("*.npz"))) == with_fills
+    artifacts = _checkpoint_bytes(checkpoint)
+    with pytest.raises(ValueError, match="guard attestation"):
+        resume_dense_completion(checkpoint)
+    assert _checkpoint_bytes(checkpoint) == artifacts
+    assert _checkpoint_bytes(dst) == before
+
+
+@pytest.mark.parametrize("with_digest", [False, True])
+def test_an_empty_pre_guard_checkpoint_can_resume(
+    with_digest: bool, source: Path, panel: Path, genome: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.layouts.dense import complete
+
+    dst = tmp_path / "empty"
+    checkpoint = checkpoint_dir_for(dst)
+    _project_on_the_first_eigenvector(monkeypatch)
+
+    def interrupt(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("stopped after writing parameters")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(complete, "_run_completion", interrupt)
+        with pytest.raises(RuntimeError, match="stopped after writing parameters"):
+            _complete(source, dst, panel, genome)
+    params_path = checkpoint / "build_params.json"
+    params = json.loads(params_path.read_text())
+    assert params["checkpoint_format"] == 5
+    assert set(_checkpoint_bytes(checkpoint)) == {Path("build_params.json"), Path("blocks")}
+    if not with_digest:
+        del params["ld_panel_digest"]
+        params_path.write_text(json.dumps(params))
+    resume_dense_completion(checkpoint)
+    assert not checkpoint.exists()
+    assert {cpra for cpra, cell in _cells(dst).items() if cell[4]} == set(_IMPUTED)
+
+
+@pytest.mark.parametrize("change_panel", [False, True])
+def test_dense_resume_checks_the_marker_left_by_an_abrupt_exit(
+    change_panel: bool, source: Path, panel: Path, genome: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.layouts.dense import complete
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    dst = _old_destination(tmp_path / "interrupted")
+    before = _checkpoint_bytes(dst)
+    checkpoint = checkpoint_dir_for(dst)
+
+    def terminate(*args: Any, **kwargs: Any) -> None:
+        os._exit(73)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(complete, "_stream_completed_arrays", terminate)
+        child = multiprocessing.get_context("fork").Process(
+            target=_complete, args=(source, dst, panel, genome),
+            kwargs={"options": CompletionOptions(overwrite=True)},
+        )
+        child.start()
+        child.join(timeout=20)
+        if child.is_alive():
+            child.kill()
+            child.join()
+        assert child.exitcode == 73
+    assert _checkpoint_bytes(dst) == before
+    assert list((checkpoint / PREPARED_PANEL_DIR).glob("*/*.npz"))
+    assert list((checkpoint / "blocks").glob("*.npz"))
+    marker = (checkpoint / "panel-read-version").read_text().strip()
+    assert marker.startswith("bound-inputs-v1:") and len(marker.split(":")[1]) == 64
+    if change_panel:
+        digest = panel_digest(panel, "EUR")
+        table = panel / "EUR" / "1" / f"{_BLOCK}.tsv"
+        replacement = tmp_path / "identical.tsv"
+        replacement.write_bytes(table.read_bytes())
+        replacement.replace(table)
+        assert panel_digest(panel, "EUR") == digest
+        artifacts = _checkpoint_bytes(checkpoint)
+        with pytest.raises(ValueError, match="LD panel changed"):
+            resume_dense_completion(checkpoint)
+        assert _checkpoint_bytes(checkpoint) == artifacts
+        assert _checkpoint_bytes(dst) == before
+    else:
+        def unexpected_block(*args: Any, **kwargs: Any) -> None:
+            pytest.fail("resume discarded a guarded fill")
+
+        monkeypatch.setattr(complete, "_run_block", unexpected_block)
+        resume_dense_completion(checkpoint)
+        assert not checkpoint.exists()
+        assert {cpra for cpra, cell in _cells(dst).items() if cell[4]} == set(_IMPUTED)
+
+
+def test_dense_guard_ignores_writes_outside_the_panel_inventory(
+    source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.layouts.dense import complete
+
+    current = tmp_path / "panels" / "current"
+    current.mkdir(parents=True)
+    chrom = panel / "EUR" / "1"
+    chrom.rename(current / "1")
+    chrom.symlink_to(current / "1", target_is_directory=True)
+    digest = panel_digest(panel, "EUR")
+    build_axis = complete._build_union_axis
+
+    def write_unrelated_files(*args: Any, **kwargs: Any):
+        (chrom / "run.log").write_bytes(b"new log")
+        (current / "notes.txt").write_bytes(b"outside the chromosome")
+        (panel / "AFR").mkdir()
+        (tmp_path / "other-run").mkdir()
+        return build_axis(*args, **kwargs)
+
+    monkeypatch.setattr(complete, "_build_union_axis", write_unrelated_files)
+    _project_on_the_first_eigenvector(monkeypatch)
+    dst = tmp_path / "completed"
+    _complete(source, dst, panel, genome)
+    assert _manifest(dst)["provenance"]["completion"]["ld_panel_digest"] == digest
+    assert {cpra for cpra, cell in _cells(dst).items() if cell[4]} == set(_IMPUTED)
 
 
 def test_a_second_completion_reads_replaced_indel_evidence(

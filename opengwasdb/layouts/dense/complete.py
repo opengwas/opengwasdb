@@ -132,7 +132,7 @@ from opengwasdb.model.analyses import (
     read_analysis_records,
     reset_top_hit_counts,
 )
-from opengwasdb.model.ld_panel_files import list_chromosomes
+from opengwasdb.model.ld_panel_files import PanelInputs, bound_panel_inputs, list_chromosomes
 from opengwasdb.store.arrays import compressor, create_array
 from opengwasdb.store.open import (
     OpenGWASDBStore,
@@ -399,19 +399,20 @@ def _start_dense_completion(
         "byte_genome": None,
         **({} if genome is None else cpra_checkpoint_inputs(src, source.manifest, genome)),
     }
-    start_checkpoint(checkpoint_dir, build_params, panel, read_from=ld_dir)
-
-    result = _run_completion(
-        src,
-        dst,
-        ld_dir,
-        ancestry=ancestry,
-        panel_version=panel_version,
-        options=options,
-        checkpoint_dir=checkpoint_dir,
-        impute_analysis_ids=impute_analysis_ids,
-        genome=genome,
-    )
+    with bound_panel_inputs(panel_version):
+        check_panel_has_chromosomes(ld_dir, ancestry)
+        start_checkpoint(checkpoint_dir, build_params, panel, read_from=ld_dir)
+        result = _run_completion(
+            src,
+            dst,
+            ld_dir,
+            ancestry=ancestry,
+            panel_version=panel_version,
+            options=options,
+            checkpoint_dir=checkpoint_dir,
+            impute_analysis_ids=impute_analysis_ids,
+            genome=genome,
+        )
     shutil.rmtree(checkpoint_dir)
     return result
 
@@ -438,18 +439,22 @@ def resume_dense_completion(
         manifest, params.get("byte_genome"), source=f"source release {src}"
     ) as genome:
         require_same_cpra_inputs(params, src, manifest, genome)
-        panel_version = checked_panel_version(checkpoint_dir, ld_dir, params["ancestry"])
-        require_same_panel(checkpoint_dir, params)
-        result = _resume_dense_completion(
-            checkpoint_dir, params, src, genome, n_workers, panel_version
+        panel_version = checked_panel_version(
+            checkpoint_dir, ld_dir, params["ancestry"],
+            require_attestation=genome is not None and bool(params.get("ld_panel_digest")),
         )
+        with bound_panel_inputs(panel_version):
+            require_same_panel(checkpoint_dir, params)
+            result = _resume_dense_completion(
+                checkpoint_dir, params, src, genome, n_workers, panel_version
+            )
     shutil.rmtree(checkpoint_dir)
     return result
 
 
 def _resume_dense_completion(
     checkpoint_dir: Path, params: dict[str, Any], src: Path, genome: CompletionGenome | None,
-    n_workers: int, panel_version: str,
+    n_workers: int, panel_version: PanelInputs,
 ) -> CompletionResult:
     impute_ids = params.get("impute_analysis_ids")
     return _run_completion(
@@ -1170,7 +1175,7 @@ def _finalise_release(
 
 @contextmanager
 def _staged_completion(
-    dst: Path, checkpoint_dir: Path, ld_dir: Path, ancestry: str, panel_version: str,
+    dst: Path, checkpoint_dir: Path, ld_dir: Path, ancestry: str, panel_version: PanelInputs,
 ) -> Iterator[StagedRelease]:
     """Settle checkpoint eligibility before the staging context publishes the release."""
     with (
@@ -1186,7 +1191,7 @@ def _run_completion(
     ld_dir: Path,
     *,
     ancestry: str,
-    panel_version: str,
+    panel_version: PanelInputs,
     options: CompletionOptions,
     checkpoint_dir: Path,
     impute_analysis_ids: set[str] | None = None,

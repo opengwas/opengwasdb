@@ -25,7 +25,12 @@ from opengwasdb.completion.ld_panel import (
 )
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.files import write_atomically
-from opengwasdb.model.ld_panel_files import panel_input_version
+from opengwasdb.model.ld_panel_files import (
+    PanelInputChanged,
+    PanelInputs,
+    changed_panel,
+    scan_panel_inputs,
+)
 from opengwasdb.store_reader.manifest import StoreManifest
 
 #: Most ALIDs are short (chr:pos:a1:a2), and a fixed-width byte string holds
@@ -183,9 +188,7 @@ def require_same_panel(checkpoint_dir: Path, params: dict[str, Any]) -> None:
     )
     check_panel_has_chromosomes(params["ld_dir"], source.ancestry)
     if not expected:
-        fills = (checkpoint_dir / "blocks").glob("*.npz")
-        prepared = (checkpoint_dir / PREPARED_PANEL_DIR).glob("*/*.npz")
-        if any(fills) or any(prepared):
+        if _has_panel_artifacts(checkpoint_dir):
             raise ValueError(
                 "this checkpoint records no digest of its LD panel and holds prepared "
                 "snapshots or completed blocks, so it cannot be shown to "
@@ -202,55 +205,95 @@ def require_same_panel(checkpoint_dir: Path, params: dict[str, Any]) -> None:
         )
 
 
-_PANEL_READ_VERSION = "panel-read-version"
-
-
-def _changed_panel(ld_dir: Path, ancestry: str) -> ValueError:
-    return ValueError(
-        f"LD panel changed at {ld_dir / ancestry} during Dense completion. "
-        "The checkpoint may hold results from different panels. Restart with --overwrite"
+def _has_panel_artifacts(checkpoint_dir: Path) -> bool:
+    return any((checkpoint_dir / "blocks").glob("*.npz")) or any(
+        (checkpoint_dir / PREPARED_PANEL_DIR).glob("*/*.npz")
     )
 
 
-def checked_panel_version(checkpoint_dir: Path, ld_dir: Path, ancestry: str) -> str:
+_PANEL_READ_VERSION = "panel-read-version"
+# Pre-attestation checkpoints can have the same block format and digest. Only this
+# protocol records that inventory binding was active before any artifacts were made.
+_READING = "bound-inputs-v1:"
+_VERIFIED = "bound-inputs-v1:verified"
+
+
+def checked_panel_version(
+    checkpoint_dir: Path, ld_dir: Path, ancestry: str, *, require_attestation: bool = False,
+) -> PanelInputs:
     """Capture the input version before hashing and check any interrupted read."""
-    marker = checkpoint_dir / _PANEL_READ_VERSION
+    state = _eligible_panel_read_state(checkpoint_dir, ld_dir / ancestry, require_attestation)
+    legacy = bool(state) and not state.startswith(_READING)
     try:
-        version = panel_input_version(ld_dir, ancestry)
+        inputs = scan_panel_inputs(ld_dir, ancestry, legacy=legacy)
     except (OSError, RuntimeError) as exc:
-        if not marker.exists():
+        if not state:
             check_panel_has_chromosomes(ld_dir, ancestry)
             raise
-        raise _changed_panel(ld_dir, ancestry) from exc
-    if marker.exists() and marker.read_text(encoding="utf-8").strip() != version:
-        raise _changed_panel(ld_dir, ancestry)
-    return version
+        raise changed_panel(ld_dir / ancestry) from exc
+    if state and state not in (_VERIFIED, _READING + inputs.version, inputs.legacy_version):
+        raise changed_panel(ld_dir / ancestry)
+    return inputs
+
+
+def _panel_read_state(checkpoint_dir: Path) -> str:
+    marker = checkpoint_dir / _PANEL_READ_VERSION
+    return marker.read_text(encoding="utf-8").strip() if marker.exists() else ""
+
+
+def _eligible_panel_read_state(
+    checkpoint_dir: Path, ancestry_dir: Path, require_attestation: bool,
+) -> str:
+    state = _panel_read_state(checkpoint_dir)
+    if state == "changed":
+        raise changed_panel(ancestry_dir)
+    if state.startswith(_READING):
+        return state
+    if not _has_panel_artifacts(checkpoint_dir):
+        return ""
+    if require_attestation:
+        raise ValueError(
+            "This checkpoint holds prepared snapshots or completed blocks without Dense "
+            "panel guard attestation. Restart the completion with --overwrite"
+        )
+    return state
 
 
 @contextmanager
 def protect_panel_reads(
-    checkpoint_dir: Path, ld_dir: Path, ancestry: str, hashed_version: str,
+    checkpoint_dir: Path, ld_dir: Path, ancestry: str, hashed_version: PanelInputs,
 ) -> Iterator[None]:
     """Allow Dense to retain its artifacts only while its hashed inputs are current.
 
-    A normal exit or a handled interruption can confirm the read and clear the
-    marker. A hard interruption leaves the checked version for resume to verify.
+    A normal exit or a handled interruption can attest that the read was checked.
+    A hard interruption leaves the bound version for resume to verify.
     A detected change stays recorded even after the original panel returns.
     """
-    if checked_panel_version(checkpoint_dir, ld_dir, ancestry) != hashed_version:
-        raise _changed_panel(ld_dir, ancestry)
+    if checked_panel_version(checkpoint_dir, ld_dir, ancestry).version != hashed_version.version:
+        raise changed_panel(ld_dir / ancestry)
     marker = checkpoint_dir / _PANEL_READ_VERSION
-    write_atomically(marker, hashed_version + "\n")
+    write_atomically(marker, _READING + hashed_version.version + "\n")
     try:
         yield
-    finally:
-        try:
-            if checked_panel_version(checkpoint_dir, ld_dir, ancestry) != hashed_version:
-                raise _changed_panel(ld_dir, ancestry)
-        except ValueError:
-            write_atomically(marker, "changed\n")
-            raise
-        marker.unlink()
+    except PanelInputChanged:
+        write_atomically(marker, "changed\n")
+        raise
+    except BaseException:
+        _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version.version)
+        raise
+    else:
+        _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version.version)
+
+
+def _attest_panel_reads(checkpoint_dir: Path, ld_dir: Path, ancestry: str, version: str) -> None:
+    marker = checkpoint_dir / _PANEL_READ_VERSION
+    try:
+        if checked_panel_version(checkpoint_dir, ld_dir, ancestry).version != version:
+            raise changed_panel(ld_dir / ancestry)
+    except PanelInputChanged:
+        write_atomically(marker, "changed\n")
+        raise
+    write_atomically(marker, _VERIFIED + "\n")
 
 
 def checkpoint_blocks_dir(

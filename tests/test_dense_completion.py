@@ -41,6 +41,7 @@ from opengwasdb.layouts.dense.complete import (
     resume_dense_completion,
 )
 from opengwasdb.model.analyses import write_analyses
+from opengwasdb.model.ld_panel_files import scan_panel_inputs
 from opengwasdb.query import query_store
 from opengwasdb.store.arrays import compressor, create_array
 from opengwasdb.store.open import OpenGWASDBStore, open_store
@@ -979,8 +980,9 @@ class TestResume:
         resumed_payload = json.loads(resumed.output.strip().splitlines()[-1])
         assert resumed_payload["association_coverage"] == "gwas"
 
+    @pytest.mark.parametrize("old_marker", ["absent", "active"])
     def test_resume_completes_after_simulated_crash(
-        self, tmp_path, observed_store, ld_panel, monkeypatch
+        self, tmp_path, observed_store, ld_panel, monkeypatch, old_marker
     ):
         dst = tmp_path / "resumed.opengwasdb"
         _complete_until_the_crash(monkeypatch, observed_store, dst, ld_panel)
@@ -991,6 +993,15 @@ class TestResume:
         assert list(dst.parent.glob(f".{dst.name}.tmp*")) == []
         checkpointed = list((checkpoint_dir / "blocks").glob("*.npz"))
         assert len(checkpointed) == 1  # exactly one block finished before the crash
+        with np.load(checkpointed[0], allow_pickle=False) as saved:
+            assert saved["format"].item() == 3
+        marker = checkpoint_dir / "panel-read-version"
+        if old_marker == "absent":
+            marker.unlink()
+        else:
+            legacy = scan_panel_inputs(Path(ld_panel).resolve(), "EUR", legacy=True).legacy_version
+            assert legacy is not None
+            marker.write_text(legacy + "\n", encoding="utf-8")
 
         monkeypatch.undo()
         result = resume_dense_completion(checkpoint_dir)

@@ -8,9 +8,14 @@ sits in `model` so that the EAF reader, which sits below completion, can use it.
 from __future__ import annotations
 
 import hashlib
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from stat import S_ISLNK
+from stat import S_ISDIR, S_ISLNK
 
 #: The indel-reference table and its provenance, beside a panel's blocks in
 #: ``ld_dir/{ancestry}``: bgzipped and tabix-indexed, one row per panel indel
@@ -19,9 +24,20 @@ INDEL_REFERENCE_TABLE = "indel_reference.tsv.gz"
 INDEL_REFERENCE_PROVENANCE = "indel_reference.json"
 
 
+def indel_reference_index(table: Path) -> Path:
+    return table.with_name(table.name + ".tbi")
+
+
 def list_chromosomes(ld_dir: str | Path, ancestry: str) -> list[str]:
     """Return the chromosome names present in the panel for *ancestry*."""
     ancestry_dir = Path(ld_dir) / ancestry
+    if (inputs := _BOUND_INPUTS.get()) is not None:
+        inputs.check_directory(ancestry_dir)
+        return inputs.chromosomes
+    return _list_chromosomes(ancestry_dir)
+
+
+def _list_chromosomes(ancestry_dir: Path) -> list[str]:
     if not ancestry_dir.is_dir():
         return []
     return sorted(
@@ -33,7 +49,11 @@ def list_chromosomes(ld_dir: str | Path, ancestry: str) -> list[str]:
 def chromosome_tables(ld_dir: str | Path, ancestry: str, chrom: str) -> list[Path]:
     """Every block table (``*.tsv``) in one chromosome directory, sorted. Whether a table is
     a loadable block is `load_block`'s to say; the EAF reader reads them all."""
-    return sorted((Path(ld_dir) / ancestry / chrom).glob("*.tsv"))
+    directory = Path(ld_dir) / ancestry / chrom
+    if (inputs := _BOUND_INPUTS.get()) is not None:
+        inputs.check_directory(directory)
+        return inputs.tables[chrom]
+    return sorted(directory.glob("*.tsv"))
 
 
 def block_matrix_files(table: Path) -> list[Path]:
@@ -41,7 +61,7 @@ def block_matrix_files(table: Path) -> list[Path]:
     eigendecomposition, then the LD matrix. A table with neither is not a loadable block."""
     return [
         path for path in (table.with_suffix(".ldeig.npz"), table.with_suffix(".unphased.vcor1.gz"))
-        if path.exists()
+        if panel_input_exists(path)
     ]
 
 
@@ -54,44 +74,162 @@ def panel_input_files(ld_dir: str | Path, ancestry: str) -> list[Path]:
     under the directory is an input: a stray ``.rds`` or log changes nothing completion does.
     """
     root = Path(ld_dir) / ancestry
+    if (inputs := _BOUND_INPUTS.get()) is not None:
+        inputs.check_directory(root)
+        return list(inputs.files)
+    return _input_files(root, _chromosome_tables(root))
+
+
+def _chromosome_tables(root: Path) -> dict[str, list[Path]]:
+    return {chrom: sorted((root / chrom).glob("*.tsv")) for chrom in _list_chromosomes(root)}
+
+
+def _input_files(root: Path, tables: dict[str, list[Path]]) -> list[Path]:
     files: list[Path] = []
-    for chrom in list_chromosomes(ld_dir, ancestry):
-        for table in chromosome_tables(ld_dir, ancestry, chrom):
+    for paths in tables.values():
+        for table in paths:
             files += [table, *block_matrix_files(table)]
     reference = root / INDEL_REFERENCE_TABLE
     files += [
         path for path in (
-            reference, reference.with_name(INDEL_REFERENCE_TABLE + ".tbi"),
+            reference, indel_reference_index(reference),
             reference.with_name(INDEL_REFERENCE_PROVENANCE),
         ) if path.exists()
     ]
     return files
 
 
-def panel_input_version(ld_dir: Path, ancestry: str) -> str:
-    """Track replacements across one run, including a directory moved away and restored.
+class PanelInputChanged(ValueError):
+    """A Dense completion encountered a panel input outside its captured version."""
 
-    The content digest remains the portable identity. This stamp also tracks the
-    directories and symlinks traversed to read those bytes, whose change times can
-    reveal a replacement even when the original files are back in place.
-    """
-    ld_dir = ld_dir.absolute()
-    root = ld_dir / ancestry
-    paths = (
-        root, *(root / chrom for chrom in list_chromosomes(ld_dir, ancestry)),
-        *panel_input_files(ld_dir, ancestry),
+
+def changed_panel(path: Path) -> PanelInputChanged:
+    return PanelInputChanged(
+        f"LD panel changed at {path} during Dense completion. "
+        "The checkpoint may hold results from different panels. Restart with --overwrite"
     )
+
+
+def _stamp(stat: os.stat_result) -> tuple[int, ...]:
+    identity = (stat.st_dev, stat.st_ino)
+    if S_ISDIR(stat.st_mode):
+        # Directory times also change when an unrelated sibling is created.
+        # Guard the directory's identity at traversal and the file at open.
+        return identity
+    return (*identity, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+@dataclass(frozen=True)
+class PanelInputs:
+    """One inventory, shared by hashing, preparation and forked workers."""
+
+    version: str
+    tables: dict[str, list[Path]]
+    directories: dict[Path, tuple[int, ...]]
+    files: dict[Path, tuple[int, ...]]
+    legacy_version: str | None
+
+    @property
+    def chromosomes(self) -> list[str]:
+        return list(self.tables)
+
+    def check_directory(self, path: Path) -> None:
+        if self.directories.get(path) != _stamp_path(path):
+            raise changed_panel(path)
+
+
+_BOUND_INPUTS: ContextVar[PanelInputs | None] = ContextVar("_BOUND_INPUTS", default=None)
+
+
+@contextmanager
+def bound_panel_inputs(inputs: PanelInputs) -> Iterator[None]:
+    token = _BOUND_INPUTS.set(inputs)
+    try:
+        yield
+    finally:
+        _BOUND_INPUTS.reset(token)
+
+
+def _stamp_path(path: Path) -> tuple[int, ...]:
+    try:
+        return _stamp(path.stat())
+    except OSError as exc:
+        raise changed_panel(path) from exc
+
+
+def panel_input_exists(path: Path) -> bool:
+    inputs = _BOUND_INPUTS.get()
+    return path.exists() if inputs is None else path in inputs.files
+
+
+def panel_input_size(path: Path) -> int:
+    inputs = _BOUND_INPUTS.get()
+    return path.stat().st_size if inputs is None else inputs.files[path][2]
+
+
+def bound_panel_version() -> str | None:
+    inputs = _BOUND_INPUTS.get()
+    return None if inputs is None else inputs.version
+
+
+def panel_file_opener(name: str, flags: int) -> int:
+    """Check the opened file itself so a directory swap cannot race path validation."""
+    path = Path(name)
+    inputs = _BOUND_INPUTS.get()
+    if inputs is None:
+        return os.open(path, flags)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise changed_panel(path) from exc
+    try:
+        if inputs.files.get(path) != _stamp(os.fstat(fd)):
+            raise changed_panel(path)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+@contextmanager
+def panel_input_path(path: Path) -> Iterator[str]:
+    """Bind libraries that accept only a filename to the same checked file."""
+    if _BOUND_INPUTS.get() is None:
+        yield str(path)
+    else:
+        with open(path, "rb", opener=panel_file_opener) as handle:
+            yield f"/proc/self/fd/{handle.fileno()}"
+
+
+def scan_panel_inputs(ld_dir: Path, ancestry: str, *, legacy: bool = False) -> PanelInputs:
+    """Capture the names and file identities of precisely the inputs completion reads."""
+    root = ld_dir / ancestry
+    tables = _chromosome_tables(root)
+    directories = (root, *(root / chrom for chrom in tables))
+    # Rescan the live inventory even while a bound inventory is in use.
+    token = _BOUND_INPUTS.set(None)
+    try:
+        files = _input_files(root, tables)
+    finally:
+        _BOUND_INPUTS.reset(token)
+    entries, resolved, legacy_entries = _versioned_entries((ld_dir, *directories, *files))
     version = hashlib.sha256()
-    stat = ld_dir.stat()
-    version.update(f"{stat.st_dev}:{stat.st_ino}\n".encode())
-    for path, stamp in _versioned_entries(paths).items():
+    for path, stamp in entries.items():
         version.update(f"{path}\n{stamp}\n".encode())
-    return version.hexdigest()
+    return PanelInputs(
+        version.hexdigest(), tables,
+        {path: entries[resolved[path]] for path in directories},
+        {path: entries[resolved[path]] for path in files},
+        _legacy_panel_version(ld_dir, legacy_entries) if legacy else None,
+    )
 
 
-def _versioned_entries(paths: tuple[Path, ...]) -> dict[Path, tuple[int, ...]]:
+def _versioned_entries(
+    paths: tuple[Path, ...],
+) -> tuple[dict[Path, tuple[int, ...]], dict[Path, Path], dict[Path, os.stat_result]]:
     """Follow link chains while retaining the identity of each link traversed."""
-    entries: dict[Path, tuple[int, ...]] = {}
+    entries: dict[Path, os.stat_result] = {}
+    legacy_entries: dict[Path, os.stat_result] = {}
 
     @cache
     def follow(path: Path) -> Path:
@@ -101,17 +239,27 @@ def _versioned_entries(paths: tuple[Path, ...]) -> dict[Path, tuple[int, ...]]:
         if path.name == "..":
             return parent.parent
         entry = parent / path.name
-        if S_ISLNK(entry.lstat().st_mode):
+        stat = entry.lstat()
+        entries[entry] = stat
+        if S_ISLNK(stat.st_mode):
+            legacy_entries[entry] = stat
             path.resolve(strict=True)  # Report a missing target or a link loop as pathlib does.
-            entries[entry] = stamp(entry)
             return follow(parent / entry.readlink())
         return entry
 
-    def stamp(entry: Path) -> tuple[int, ...]:
-        stat = entry.lstat()
-        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    root, *members = paths
+    resolved: dict[Path, Path] = {root: follow(root)}
+    for path in members:
+        resolved[path] = entry = follow(path)
+        legacy_entries[entry] = entries[entry]
+    return {path: _stamp(stat) for path, stat in entries.items()}, resolved, legacy_entries
 
-    for path in paths:
-        entry = follow(path)
-        entries[entry] = stamp(entry)
-    return entries
+
+def _legacy_panel_version(ld_dir: Path, entries: dict[Path, os.stat_result]) -> str:
+    """Verify a format-3 read interrupted before the bound-input protocol."""
+    root_stat = ld_dir.stat()
+    version = hashlib.sha256(f"{root_stat.st_dev}:{root_stat.st_ino}\n".encode())
+    for path, stat in entries.items():
+        stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        version.update(f"{path}\n{stamp}\n".encode())
+    return version.hexdigest()
