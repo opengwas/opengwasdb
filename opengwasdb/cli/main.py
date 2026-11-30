@@ -1153,6 +1153,10 @@ def build_hybrid_command(
     on_rsid_conflict: _ON_RSID_CONFLICT_OPTION = RsidConflictPolicy.REFUSE,
     admission_record: Path = _ADMISSION_RECORD_OPTION,
     byte_genome: Path | None = _BYTE_GENOME_OPTION,
+    dbsnp: Annotated[
+        Path | None,
+        typer.Option("--dbsnp", help="Derived dbSNP rsid table, required with --byte-genome."),
+    ] = None,
 ) -> None:
     """Build a Hybrid store (Dense Component + Ragged Overflow) from a VCF manifest.
 
@@ -1173,6 +1177,8 @@ def build_hybrid_command(
     Association Admission's record goes (#357).
     """
     from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
+    if (byte_genome is None) != (dbsnp is None):
+        raise typer.BadParameter("--dbsnp and --byte-genome must be supplied together")
     res = build_hybrid_from_vcf_manifest(
         manifest_path, output_path, reference_panel=reference_panel,
         variant_reference=variant_reference, association_coverage=association_coverage,
@@ -1182,7 +1188,7 @@ def build_hybrid_command(
         source_reader_capability=capability, source_assembly=assembly,
         checkpoint=checkpoint, resume=resume, column_map=column_map,
         on_rsid_conflict=on_rsid_conflict, admission_record=admission_record,
-        byte_genome=byte_genome,
+        byte_genome=byte_genome, dbsnp=dbsnp,
     )
     _echo_hybrid_result(res)
 

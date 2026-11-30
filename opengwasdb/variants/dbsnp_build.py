@@ -20,7 +20,8 @@ _LOOKUP_ROWS = 50_000
 def dbsnp_input_paths(path: str | Path) -> dict[str, Path]:
     """The files the writer's lookup consumes, for checkpoint input identity."""
     root = Path(path)
-    return {f"dbsnp/{name}": root / name for name in (dbsnp.PROVENANCE, *dbsnp.TABLE_DTYPES, dbsnp.DISPUTES)}
+    names = (dbsnp.PROVENANCE, *dbsnp.TABLE_DTYPES, dbsnp.DISPUTES)
+    return {f"dbsnp/{name}": root / name for name in names}
 
 
 def _object(value: Any, label: str, path: Path) -> Mapping[str, Any]:
@@ -40,7 +41,9 @@ def _file_identity(value: Any, role: str, path: Path) -> dict[str, Any]:
         digest = record.get(key)
         if not isinstance(digest, str) or re.fullmatch(f"[0-9a-f]{{{width}}}", digest) is None:
             raise dbsnp.DbsnpError(f"{path}: {label} has an invalid {key} checksum")
-    return {"name": Path(name).name, "bytes": size, "md5": record["md5"], "sha256": record["sha256"]}
+    return {
+        "name": Path(name).name, "bytes": size, "md5": record["md5"], "sha256": record["sha256"],
+    }
 
 
 def _identity(table: dbsnp.DbsnpRsids, sequence_digest: str) -> dict[str, Any]:
@@ -100,7 +103,9 @@ class BuildDbsnp:
         try:
             table = dbsnp.DbsnpRsids(resource)
         except (AttributeError, EOFError, OSError, TypeError) as error:
-            raise dbsnp.DbsnpError(f"{resource}: cannot read the derived dbSNP table: {error}") from error
+            raise dbsnp.DbsnpError(
+                f"{resource}: cannot read the derived dbSNP table: {error}"
+            ) from error
         identity = _identity(table, sequence_digest)
         if source_provenance is not None:
             _require_source_identity(source_provenance, identity, resource)

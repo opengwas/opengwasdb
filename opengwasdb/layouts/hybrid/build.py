@@ -220,6 +220,7 @@ from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
 from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, sorted_alids
 from opengwasdb.variants.cpra import require_axis_cpras
+from opengwasdb.variants.dbsnp_build import BuildDbsnp, dbsnp_input_paths
 from opengwasdb.variants.reference import iter_reference_alids, require_reference_version
 from opengwasdb.variants.routing import (
     FromReference,
@@ -606,6 +607,8 @@ class _BuildOptions:
     admission_record: Path
     byte_genome: str | Path | None = None
     cpra: CpraBuild | None = None
+    dbsnp: str | Path | None = None
+    dbsnp_input: BuildDbsnp | None = None
 
 
 @dataclass(frozen=True)
@@ -2679,8 +2682,17 @@ def _write_shared_metadata(
     """Phase - the shared union table and shared metadata: the Hybrid
     manifest (again before analyses.tsv), then the root variant axis
     and analyses.tsv whose Top-Hit Counts are the Dense Component's and Ragged
-    Overflow's counts summed (ADR 0032) -- the two partition an Analysis's
-    associations disjointly, so neither alone is the whole picture."""
+    Overflow's counts summed (ADR 0032). Write the shared axis first so its
+    dbSNP counts and input identity accompany the manifest before any reader
+    opens the release."""
+    dbsnp_provenance = write_variant_table(
+        prepared.staged.path,
+        prepared.partition.shared_sorted,
+        prepared.hg38_to_source,
+        prepared.names.rsid_by_alid,
+        cpras=components.cpra is not None,
+        dbsnp=options.dbsnp_input,
+    )
     _write_hybrid_manifest(
         prepared.staged,
         options.store_id,
@@ -2703,17 +2715,11 @@ def _write_shared_metadata(
         column_map=column_map_provenance(prepared.manifest_rows),
         association_coverage=options.association_coverage,
         cpra=components.cpra,
+        dbsnp_provenance=dbsnp_provenance,
     )
     dense_counted = add_hit_counts(prepared.dense_dir, components.analyses)
     shared_analyses = add_hit_counts(prepared.staged.path, dense_counted)
     write_analyses_tsv(prepared.staged.path, shared_analyses)
-    write_variant_table(
-        prepared.staged.path,
-        prepared.partition.shared_sorted,
-        prepared.hg38_to_source,
-        prepared.names.rsid_by_alid,
-        cpras=components.cpra is not None,
-    )
     # The table just written must be the table the resolved map describes: a
     # partial harvest loss, an off-reference row dropped from the write, or a
     # table written from a stale map fails here, on the bytes a query reads,
@@ -3138,6 +3144,7 @@ def build_hybrid_from_vcf_manifest(
     association_coverage: AssociationCoverage | str = AssociationCoverage.GWAS,
     admission_record: str | Path | None = None,
     byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> HybridBuildResult:
     """Build a Hybrid store from a manifest of GWAS-VCF files and a reference
     panel or precomputed variant reference. A thin orchestrator over three deep
@@ -3152,7 +3159,9 @@ def build_hybrid_from_vcf_manifest(
     axis is the Variant Reference, narrowed by a compatible ``reference_panel``
     if supplied. With only a panel, the two-pass build forms its union from the
     sources. Admitted variants outside the Dense axis go to Ragged Overflow.
-    In 0.3.0 a single-pass build also harvests source names (#255, #258), with
+    A derived dbSNP table names the shared CPRA axis and supplies its integer
+    and alias indexes. In 0.3.0 a single-pass build harvests source names
+    (#255, #258), with
     conflicts governed by ``on_rsid_conflict`` (#306).
 
     ``checkpoint=True`` opts the build into phase-granularity resume; ``resume=True``
@@ -3173,7 +3182,7 @@ def build_hybrid_from_vcf_manifest(
         eaf_reference=eaf_reference, eaf_reference_ancestry=eaf_reference_ancestry,
         allow_unverified_eaf=allow_unverified_eaf, association_coverage=association_coverage,
         on_rsid_conflict=on_rsid_conflict, admission_record=admission_record,
-        byte_genome=byte_genome,
+        byte_genome=byte_genome, dbsnp=dbsnp,
     )
     defaults = _ManifestDefaults(source_reader_capability, source_assembly,
                                  as_column_map(column_map))
@@ -3199,6 +3208,7 @@ def _new_build_options(
     on_rsid_conflict: str,
     admission_record: str | Path | None = None,
     byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> _BuildOptions:
     """The build's options, refusing a coverage no Hybrid release can carry.
 
@@ -3230,6 +3240,7 @@ def _new_build_options(
         ),
         admission_record=admission_record_for(output_path, admission_record),
         byte_genome=byte_genome,
+        dbsnp=dbsnp,
     )
 
 
@@ -3264,7 +3275,16 @@ def _checked_build_options(options: _BuildOptions) -> _BuildOptions:
     if options.reference_panel is not None:
         require_reference_version(options.reference_panel, cpras=options.byte_genome is not None)
     cpra = switched_build(options.byte_genome, options.variant_reference)
-    return replace(options, cpra=cpra)
+    if options.dbsnp is None:
+        return replace(options, cpra=cpra)
+    if cpra is None:
+        raise ValueError("--dbsnp requires --byte-genome")
+    try:
+        dbsnp_input = BuildDbsnp.open(options.dbsnp, sequence_digest=cpra.digest)
+    except BaseException:
+        cpra.genome.close()
+        raise
+    return replace(options, cpra=cpra, dbsnp_input=dbsnp_input)
 
 
 def _run_checkpointed_build(
@@ -3710,6 +3730,7 @@ def _build_params(
         "reference_panel": _text(options.reference_panel),
         "variant_reference": _text(options.variant_reference),
         "byte_genome": _text(options.byte_genome),
+        "dbsnp": _text(options.dbsnp),
         "chain_file": _text(options.chain_file),
         "liftover_failure_threshold": options.liftover_failure_threshold,
         "chunk_shape": list(options.chunk_shape),
@@ -3738,6 +3759,7 @@ def _build_params(
                 "byte_genome_sidecar": (
                     None if options.byte_genome is None else sidecar_path(options.byte_genome)
                 ),
+                **({} if options.dbsnp is None else dbsnp_input_paths(options.dbsnp)),
             }
         ),
     }
@@ -3769,6 +3791,7 @@ def _options_from_params(params: Mapping[str, Any], n_workers: int | None) -> _B
         association_coverage=AssociationCoverage(params["association_coverage"]),
         admission_record=Path(params["admission_record"]),
         byte_genome=params.get("byte_genome"),
+        dbsnp=params.get("dbsnp"),
     )
 
 
@@ -3850,12 +3873,12 @@ def write_variant_table(
     rsid_by_alid: dict[str, str],
     *,
     cpras: bool = False,
-) -> None:
-    """Write one component's Store Variant Table.
+    dbsnp: BuildDbsnp | None = None,
+) -> dict[str, Any] | None:
+    """Write the shared Variant Table and return the dbSNP manifest provenance.
 
-    `rsid_by_alid` spans the whole build; each component writes the subset its
-    own `alids` cover, so the Dense Component and the shared table agree on
-    every row's identifier without either recomputing it (issue #109).
+    Legacy builds pass their source's names. CPRA builds supply the prepared
+    dbSNP input and write names on the root shared axis.
     """
     canonical = [
         CanonicalVariant(chromosome=chrom, position=int(pos), effect_allele=a1, other_allele=a2)
@@ -3863,8 +3886,9 @@ def write_variant_table(
         for chrom, pos, a1, a2 in [alid.split(":")]
     ]
     source_alids = [hg38_to_source.get(alid) for alid in alids]
-    write_variant_axis(
-        store_path, canonical, rsid_by_alid, source_alids, series=CPRA_AXIS if cpras else ALID_AXIS,
+    return write_variant_axis(
+        store_path, canonical, rsid_by_alid, source_alids,
+        series=CPRA_AXIS if cpras else ALID_AXIS, dbsnp=dbsnp,
     )
 
 
@@ -3950,6 +3974,7 @@ def _write_hybrid_manifest(
     variant_reference: str | None = None,
     column_map: dict[str, str] | None = None,
     cpra: CpraDeclarations | None = None,
+    dbsnp_provenance: dict[str, Any] | None = None,
 ) -> None:
     provenance: dict[str, Any] = {
         "builder": (
@@ -3972,6 +3997,7 @@ def _write_hybrid_manifest(
     optional_blocks = {
         "eaf_orientation": eaf_provenance, "info_score": info_score, "maf": maf,
         "variant_reference": variant_reference, "column_map": column_map,
+        "dbsnp": dbsnp_provenance,
     }
     provenance.update({key: value for key, value in optional_blocks.items() if value is not None})
     block = recorded_provenance(staged.path)

@@ -37,6 +37,7 @@ from tests.cpra_stores import (
     unharmonised_ssf,
     values,
 )
+from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.extraction_fixtures import extract_from_manifest
 from tests.liftover_fixtures import STRAND_CHAIN_SIZE, write_collision_chain, write_two_strand_chain
 from tests.pass2_fixtures import write_vcf
@@ -65,7 +66,7 @@ def _row(trait: str, path: Path, capability: str, assembly: str = "hg38") -> str
 
 @pytest.fixture
 def study(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
-    genome = write_genome(tmp_path / "grch38.bytes")
+    genome = primary_genome(tmp_path / "grch38.bytes")
     vcf = write_vcf(tmp_path / "panel.vcf", [
         ("1", 100_003, "T", "C", 0.5, 0.1, 0.2),
         ("1", 100_007, "AA", "A", 0.1, 0.05, 0.3),
@@ -115,9 +116,11 @@ def _build_hybrid(
 ) -> Path:
     genome, manifest, reference, _ = study
     store = tmp_path / "hybrid.opengwasdb"
+    table = dbsnp_writer_table(tmp_path / "dbsnp", genome)
     result = CliRunner().invoke(app, [
         "build-hybrid", str(manifest), str(store), axis_flag, str(reference),
-        "--byte-genome", str(genome), "--store-id", "s", "--release-id", "r",
+        "--byte-genome", str(genome), "--dbsnp", str(table),
+        "--store-id", "s", "--release-id", "r",
         "--admission-record", str(admission_record_for(store)),
     ])
     assert result.exit_code == 0, (result.output, result.exception)
