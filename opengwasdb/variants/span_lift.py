@@ -23,7 +23,7 @@ with `reverse_complement`. `span_target`'s positions are whatever base the calle
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Container, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from itertools import pairwise
@@ -37,7 +37,12 @@ from ogquery.cpra import (
     ShortReferenceRead,
     to_cpra,
 )
-from ogquery.identity import VALID_BASES, is_primary_contig, normalise_chromosome
+from ogquery.identity import (
+    VALID_BASES,
+    VariantNormalisationError,
+    is_primary_contig,
+    normalise_chromosome,
+)
 
 #: One lifted base: ``(target contig, position, strand)``.
 MappedBase = tuple[str, int, str]
@@ -260,13 +265,35 @@ def _anchor_base(seq: ReferenceSequence, chrom: str, start1: int) -> str | None:
     return base if base in VALID_BASES else None
 
 
+def chain_contig(chrom: str, keys: Container[str]) -> str:
+    """Use canonical primary labels for the chain, with two mitochondrial spellings.
+
+    UCSC uses ``chrM`` and custom chains can use ``chrMT``. If both occur, their blocks
+    may differ, so an input that names one keeps that mapping. Other primary aliases
+    keep their canonical key even when the chain also has a key such as ``chr23``.
+    """
+    exact = f"chr{chrom[3:] if chrom.lower().startswith('chr') else chrom}"
+    try:
+        label = normalise_chromosome(chrom)
+    except VariantNormalisationError:
+        return exact
+    if label != "MT":
+        return f"chr{label}"
+    if exact in keys:
+        return exact
+    if chrom in keys:
+        return chrom
+    return "chrM" if "chrM" in keys else "chrMT"
+
+
 def pyliftover_blocks(engine: Any) -> BlockLookup:
     """A `BlockLookup` over a ``pyliftover.LiftOver``'s chain index: the highest-scoring
     block holding the position, as `convert_coordinate` takes it."""
 
+    chain_file = engine.chain_file
+
     def lookup(chrom: str, position0: int) -> ChainBlock | None:
-        bare = chrom[3:] if chrom.lower().startswith("chr") else chrom
-        found = engine.chain_file.query(f"chr{bare}", position0) or []
+        found = chain_file.query(chain_contig(chrom, chain_file.chain_index), position0) or []
         best = max(found, key=lambda hit: hit[2][1].score, default=None)
         if best is None:
             return None

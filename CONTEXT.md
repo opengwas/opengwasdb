@@ -194,6 +194,10 @@ _Avoid_: A1, for a 0.4.0 release.
 The Reference Assembly's sequence as one memory-mapped file of uint8, one byte per base of GRCh38's 25 primary contigs, with a JSON sidecar holding its contig table, its **sequence digest** and the data file's SHA-256 (ogquery's `ogquery.genome`, ogquery ADR 0003; ADR 0108 §7). Builds, ogquery and the Data API read the same file, so all three spell a CPRA from one byte-identical reference. A command is given it by `--byte-genome PATH`, and a 0.4.0 build or Reference Completion refuses to run without it. A 0.4.0 manifest names its sequence digest in `cpra_normal_form` and the file in `provenance.reference_sequence` (spec §2). The sequence digest names the sequence, not a file: a FASTA and the Byte Genome derived from it give one.
 _Avoid_: FASTA, for the file a build reads; reference, unqualified (an **LD Reference Panel** and a Variant Reference are other things).
 
+**Alignment Tool**:
+`opengwasdb to-cpra`, with `opengwasdb.variants.naming.to_cpra` and ogquery's `align` beneath it (#518): it spells a user's table of variants (chromosome, position, `a1` the user's effect allele, `a2`, optionally a REF) as a Store spells them, giving each row its CPRA, REF, ALT, `effect_is_alt` (whether `a1` is ALT, the sign its statistics need) and a status, or the status alone: ogquery's `ok`, `ref_mismatch`, `allele_not_reference`, `indel_unresolved`, `off_sequence`, `contig_not_primary` (as Admission's) and `invalid_allele`, and `lift_failed` for a GRCh37 row its lift drops. It never guesses and never complements. It forms no CPRA of its own. It spells each row as a Store would spell that site; whether a build keeps the row also depends on the other rows the build sees (lift collisions, §4.0).
+_Avoid_: harmoniser, liftover tool (it lifts only to read GRCh37 positions).
+
 **Store Variant Table**:
 The Store-wide union of canonical variants referenced by its Analyses. Each variant occurs once in a Store Release, independently of how many Analyses report it.
 

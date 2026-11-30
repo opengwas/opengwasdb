@@ -20,7 +20,7 @@ import logging
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeVar
 
 from ogquery.cpra import ReferenceSequence
 
@@ -29,11 +29,13 @@ from opengwasdb.store_reader.alid import parse_canonical_alid
 
 # Re-exported: opengwasdb-stores imports `normalise_build` from here.
 from opengwasdb.store_reader.assembly import normalise_build as normalise_build
+from opengwasdb.store_reader.identity import is_primary_contig
 from opengwasdb.variants.normalise import canonical_alid, ref_is_a1
 from opengwasdb.variants.reference import iter_reference_alids
 from opengwasdb.variants.span_lift import (
     PlacedIndel,
     SpanDrop,
+    chain_contig,
     place_indel_span,
     pyliftover_blocks,
     reverse_complement,
@@ -265,6 +267,16 @@ def _liftover_engine(from_build: str, to_build: str, chain_file: str | Path | No
     return engine
 
 
+_Key = TypeVar("_Key")
+
+
+def off_primary_keys(rows: Mapping[_Key, LiftedRow]) -> list[_Key]:
+    """The keys, in row order, of the lifted ``rows`` the chain put on a contig that is not primary: an alt,
+    random or unplaced contig (#376), where no Store row can be. The one place the lifted
+    target's contig is judged, for routing's split and for the alignment tool alike."""
+    return [key for key, row in rows.items() if not is_primary_contig(row.chromosome)]
+
+
 class LiftBatch(NamedTuple):
     """`lift_batch`'s result: the rows it placed, how many sites it tried and how many
     the chain placed nowhere (the failure rate's terms), and, on a CPRA build (given a
@@ -391,8 +403,8 @@ def _place_span(engine: Any, chrom: str, pos: int, length: int) -> tuple[str, in
 def _place(engine: Any, chrom: str, pos: int) -> tuple[str, int, str] | None:
     """Where the chain puts one 1-based position: ``(bare chrom, 1-based pos, strand)``,
     or ``None`` when it places it nowhere. The one place a position is converted."""
-    bare = chrom[3:] if chrom.lower().startswith("chr") else chrom
-    mapped = engine.convert_coordinate(f"chr{bare}", pos - 1)  # 1-based → 0-based
+    key = chain_contig(chrom, engine.chain_file.chain_index)
+    mapped = engine.convert_coordinate(key, pos - 1)  # 1-based → 0-based
     if not mapped:
         return None
     new_bare: str = mapped[0][0]

@@ -14,6 +14,7 @@ import typer
 
 from opengwasdb.build.eaf_orientation import DEFAULT_SAMPLE_SITES
 from opengwasdb.build.phenotype_sd import DEFAULT_EVIDENCE_SAMPLE, AfSource
+from opengwasdb.cli.to_cpra import to_cpra_command
 from opengwasdb.layouts.dense.constants import (
     DEFAULT_CHUNK_SHAPE,
     DEFAULT_RHO_MIN_NULLS,
@@ -74,6 +75,7 @@ logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, datefmt=LOG_DATE_FORM
 
 app = typer.Typer(no_args_is_help=True)
 app.add_typer(ld_app, name="ld")
+app.command("to-cpra")(to_cpra_command)
 
 
 class OutputFormat(StrEnum):
