@@ -1220,7 +1220,7 @@ def build_hybrid_from_catalogue_command(
     catalogue_path: Path,
     output_path: Path,
     association_coverage: AssociationCoverage = GWAS_ONLY_COVERAGE_OPTION,
-    reference_panel: Path = typer.Option(..., help="Dense Component axis: reference-panel ALIDs"),
+    reference_panel: Path = typer.Option(..., help="Dense Component Variant Reference"),
     store_id: str = typer.Option(...),
     release_id: str = typer.Option(...),
     stored_effect_scale: str = typer.Option(
@@ -1251,13 +1251,12 @@ def build_hybrid_from_catalogue_command(
     allow_unverified_eaf: bool = typer.Option(False, help=_ALLOW_UNVERIFIED_HELP),
     column_map: _COLUMN_MAP_OPTION = None,
     admission_record: Path = _ADMISSION_RECORD_OPTION,
+    byte_genome: Path | None = _BYTE_GENOME_OPTION,
+    dbsnp: _BUILD_DBSNP_OPTION = None,
 ) -> None:
-    """Subset the Catalogue to one ancestry and build a Hybrid store from it.
+    """Build a Hybrid release from Catalogue rows with the requested Assigned Ancestry.
 
-    Row-filters the Catalogue to ``assigned_ancestry == ANCESTRY`` (a manifest the
-    unchanged build reads, plus STORED_EFFECT_SCALE and ORIGINAL_SD_METHOD/ORIGINAL_SD
-    stamped onto every kept row, issues #17/#18), runs build-hybrid, and records
-    per-Analysis Assigned Ancestry + Catalogue provenance in the sidecar.
+    Supply --byte-genome and its derived --dbsnp table together for format 0.4.0.
     """
     from opengwasdb.ancestry.subset import build_hybrid_from_catalogue
 
@@ -1270,20 +1269,18 @@ def build_hybrid_from_catalogue_command(
         eaf_reference=eaf_reference, eaf_reference_ancestry=eaf_reference_ancestry,
         allow_unverified_eaf=allow_unverified_eaf, column_map=column_map,
         association_coverage=association_coverage, admission_record=admission_record,
+        byte_genome=byte_genome, dbsnp=dbsnp,
     )
-    typer.echo(
-        json.dumps(
-            {
-                "output_path": str(output_path),
-                "association_coverage": _written_association_coverage(output_path),
-                "ancestry": subset.ancestry,
-                "subset_filter": subset.subset_filter,
-                "n_total": subset.n_total,
-                "n_kept": subset.n_kept,
-                "catalogue_version": subset.catalogue_version,
-            },
-            sort_keys=True,
-        )
+    _echo_summary(
+        {
+            "output_path": str(output_path),
+            "association_coverage": _written_association_coverage(output_path),
+            "ancestry": subset.ancestry,
+            "subset_filter": subset.subset_filter,
+            "n_total": subset.n_total,
+            "n_kept": subset.n_kept,
+            "catalogue_version": subset.catalogue_version,
+        }
     )
 
 
