@@ -28,6 +28,7 @@ import errno
 import json
 import multiprocessing
 import os
+import resource
 import shutil
 from contextlib import nullcontext
 from pathlib import Path
@@ -50,11 +51,21 @@ from opengwasdb.completion.genome import (
     OlderSourceRefused,
     completion_genome,
 )
-from opengwasdb.completion.ld_panel import PanelSource, panel_digest
+from opengwasdb.completion.ld_panel import (
+    PanelSource,
+    load_block,
+    load_ld_eigenvectors,
+    panel_digest,
+)
 from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.layouts.dense.complete import complete_dense_store, resume_dense_completion
 from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
 from opengwasdb.layouts.ragged.complete import complete_ragged_store, resume_ragged_completion
+from opengwasdb.model.ld_panel_files import (
+    PanelInputUnavailable,
+    bound_panel_inputs,
+    scan_panel_inputs,
+)
 from opengwasdb.store.open import open_store
 from opengwasdb.validation.validate import validate_store
 from tests.cpra_genome import contig, write_genome
@@ -780,9 +791,9 @@ def test_an_empty_pre_guard_checkpoint_can_resume(
     assert {cpra for cpra, cell in _cells(dst).items() if cell[4]} == set(_IMPUTED)
 
 
-@pytest.mark.parametrize("change_panel", [False, True])
+@pytest.mark.parametrize("change_panel", ["stable", "file", "move-and-restore"])
 def test_dense_resume_checks_the_marker_left_by_an_abrupt_exit(
-    change_panel: bool, source: Path, panel: Path, genome: Path, tmp_path: Path,
+    change_panel: str, source: Path, panel: Path, genome: Path, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from opengwasdb.layouts.dense import complete
@@ -812,26 +823,49 @@ def test_dense_resume_checks_the_marker_left_by_an_abrupt_exit(
     assert list((checkpoint / "blocks").glob("*.npz"))
     marker = (checkpoint / "panel-read-version").read_text().strip()
     assert marker.startswith("bound-inputs-v1:") and len(marker.split(":")[1]) == 64
-    if change_panel:
+    if change_panel != "stable":
         digest = panel_digest(panel, "EUR")
-        table = panel / "EUR" / "1" / f"{_BLOCK}.tsv"
-        replacement = tmp_path / "identical.tsv"
-        replacement.write_bytes(table.read_bytes())
-        replacement.replace(table)
-        assert panel_digest(panel, "EUR") == digest
+        chrom = panel / "EUR" / "1"
+        moved = tmp_path / "moved-chromosome"
+        if change_panel == "file":
+            table = chrom / f"{_BLOCK}.tsv"
+            replacement = tmp_path / "identical.tsv"
+            replacement.write_bytes(table.read_bytes())
+            replacement.replace(table)
+            assert panel_digest(panel, "EUR") == digest
+        else:
+            chrom.rename(moved)
         artifacts = _checkpoint_bytes(checkpoint)
+        try:
+            with pytest.raises(ValueError, match="LD panel changed"):
+                resume_dense_completion(checkpoint)
+        finally:
+            if moved.exists():
+                moved.rename(chrom)
+        if change_panel == "move-and-restore":
+            assert panel_digest(panel, "EUR") == digest
+            assert marker == "bound-inputs-v1:" + scan_panel_inputs(panel, "EUR").version
         with pytest.raises(ValueError, match="LD panel changed"):
             resume_dense_completion(checkpoint)
+        artifacts[Path("panel-read-version")] = b"changed\n"
         assert _checkpoint_bytes(checkpoint) == artifacts
         assert _checkpoint_bytes(dst) == before
     else:
-        def unexpected_block(*args: Any, **kwargs: Any) -> None:
-            pytest.fail("resume discarded a guarded fill")
+        _resume_without_recomputing_fills(checkpoint, dst, monkeypatch)
 
-        monkeypatch.setattr(complete, "_run_block", unexpected_block)
-        resume_dense_completion(checkpoint)
-        assert not checkpoint.exists()
-        assert {cpra for cpra, cell in _cells(dst).items() if cell[4]} == set(_IMPUTED)
+
+def _resume_without_recomputing_fills(
+    checkpoint: Path, dst: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.layouts.dense import complete
+
+    def unexpected_block(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("resume discarded a guarded fill")
+
+    monkeypatch.setattr(complete, "_run_block", unexpected_block)
+    resume_dense_completion(checkpoint)
+    assert not checkpoint.exists()
+    assert {cpra for cpra, cell in _cells(dst).items() if cell[4]} == set(_IMPUTED)
 
 
 def test_dense_guard_ignores_writes_outside_the_panel_inventory(
@@ -938,6 +972,138 @@ def _inject_panel_io_failure(
         patch.setattr(os, "open", open_matrix)
     else:
         patch.setattr(Path, "lstat", lstat_matrix)
+
+
+def test_dense_retries_eio_at_the_npz_zip_end_record(
+    source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.completion import ld_panel
+    from opengwasdb.layouts.dense import complete
+
+    second = "100023-100024"
+    _write_panel_block(panel, second, [("1:100023:A:G", 100_023, "G", 0.2, "")])
+    table = panel / "EUR" / "1" / f"{second}.tsv"
+    archive = table.with_suffix(".ldeig.npz")
+    # #566's one-eigenpair NPZ has its ZIP end-of-central-directory record at offset 506.
+    np.savez(archive, values=np.array([1.0]), vectors=np.array([[1.0]]))
+    assert archive.read_bytes()[506:510] == b"PK\x05\x06"
+    with bound_panel_inputs(scan_panel_inputs(panel, "EUR")):
+        block = load_block(table)
+        assert block is not None and block.ld_path is None
+        values, vectors = load_ld_eigenvectors(block, 0.99)
+    np.testing.assert_array_equal(values, [1.0])
+    np.testing.assert_array_equal(vectors, [[1.0]])
+
+    dst = _old_destination(tmp_path / "published")
+    old = _checkpoint_bytes(dst)
+    checkpoint = checkpoint_dir_for(dst)
+    first_fill = checkpoint / "blocks" / f"1__{_BLOCK}.npz"
+    failed_fill = checkpoint / "blocks" / f"1__{second}.npz"
+    _project_on_the_first_eigenvector(monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(ld_panel, "open", _fail_zip_end_read(archive, first_fill), raising=False)
+        with pytest.raises(PanelInputUnavailable) as interrupted:
+            _complete(source, dst, panel, genome, options=CompletionOptions(overwrite=True))
+    assert interrupted.value.errno == errno.EIO
+    assert interrupted.value.filename == str(archive)
+    assert _checkpoint_bytes(dst) == old
+    assert first_fill.stat().st_size > 0 and not failed_fill.exists()
+    assert len(list((checkpoint / PREPARED_PANEL_DIR).glob("*/*.npz"))) == 2
+    assert (checkpoint / "panel-read-version").read_text().strip() == (
+        "bound-inputs-v1:" + scan_panel_inputs(panel, "EUR").version
+    )
+
+    run_block = complete._run_block
+
+    def retry_failed_block(task: Any) -> None:
+        assert task.checkpoint_path == failed_fill
+        run_block(task)
+        with np.load(failed_fill) as fill:
+            np.testing.assert_array_equal(fill["q_ai"], [0, 1])
+
+    monkeypatch.setattr(complete, "_run_block", retry_failed_block)
+    resume_dense_completion(checkpoint)
+    assert not checkpoint.exists()
+    assert {cpra for cpra, cell in _cells(dst).items() if cell[4]} == set(_IMPUTED)
+
+
+def _fail_zip_end_read(archive: Path, first_fill: Path):
+    def open_npz(path: Path, *args: Any, **kwargs: Any):
+        handle = open(path, *args, **kwargs)
+        if path == archive:
+            read = handle.read
+
+            def read_or_fail(size: int = -1) -> bytes:
+                if handle.tell() == 506:
+                    assert size == 22 and first_fill.is_file()
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+                return read(size)
+
+            handle.read = read_or_fail
+        return handle
+
+    return open_npz
+
+
+def test_dense_retries_a_native_tabix_reopen_without_errno(
+    source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.completion import ld_panel
+    from opengwasdb.layouts.dense import complete
+
+    _write_panel_block(panel, _BLOCK, _PANEL, with_ref=False)
+    _write_indel_evidence(panel / "EUR", "AA", "settled_agree")
+    _project_on_the_first_eigenvector(monkeypatch)
+    dst = _old_destination(tmp_path / "published")
+    old = _checkpoint_bytes(dst)
+    checkpoint = checkpoint_dir_for(dst)
+    def interrupt_after_fill(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("interrupted after fill")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(complete, "_stream_completed_arrays", interrupt_after_fill)
+        with pytest.raises(RuntimeError, match="interrupted after fill"):
+            _complete(source, dst, panel, genome, options=CompletionOptions(overwrite=True))
+    artifacts = _checkpoint_bytes(checkpoint)
+    assert list((checkpoint / "blocks").glob("*.npz"))
+    assert list((checkpoint / PREPARED_PANEL_DIR).glob("*/*.npz"))
+
+    table = panel / "EUR" / "indel_reference.tsv.gz"
+    with monkeypatch.context() as patch:
+        patch.setattr(ld_panel.pysam, "TabixFile", _exhaust_tabix_descriptors(table))
+        with pytest.raises(PanelInputUnavailable) as interrupted:
+            resume_dense_completion(checkpoint)
+    assert interrupted.value.errno is None
+    assert interrupted.value.filename == str(table)
+    assert str(interrupted.value.__cause__).startswith("could not open file")
+    artifacts[Path("panel-read-version")] = (
+        "bound-inputs-v1:" + scan_panel_inputs(panel, "EUR").version + "\n"
+    ).encode()
+    assert _checkpoint_bytes(checkpoint) == artifacts
+    assert _checkpoint_bytes(dst) == old
+
+    _resume_without_recomputing_fills(checkpoint, dst, monkeypatch)
+
+
+def _exhaust_tabix_descriptors(table: Path):
+    from opengwasdb.completion import ld_panel
+
+    native_tabix = ld_panel.pysam.TabixFile
+
+    def reopen(path: str, *, index: str):
+        assert Path(path).parent == Path(index).parent == Path("/proc/self/fd")
+        assert Path(os.readlink(path)) == table
+        assert Path(os.readlink(index)) == table.with_suffix(".gz.tbi")
+        free_fd = os.open(os.devnull, os.O_RDONLY)
+        os.close(free_fd)
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (free_fd, limits[1]))
+        try:
+            return native_tabix(path, index=index)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+
+    return reopen
 
 
 def test_a_second_completion_reads_replaced_indel_evidence(

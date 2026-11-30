@@ -45,6 +45,7 @@ from opengwasdb.completion.checkpoint import (
     checkpointed_panel,
     cpra_checkpoint_inputs,
     protect_panel_reads,
+    record_panel_changes,
     require_fresh_destination,
     require_same_cpra_inputs,
     require_same_panel,
@@ -435,9 +436,11 @@ def resume_dense_completion(
     src = Path(params["source_path"])
     ld_dir = Path(params["ld_dir"])
     manifest = open_store(src).manifest
-    with completion_genome(
-        manifest, params.get("byte_genome"), source=f"source release {src}"
-    ) as genome:
+    source = f"source release {src}"
+    with (
+        completion_genome(manifest, params.get("byte_genome"), source=source) as genome,
+        record_panel_changes(checkpoint_dir),
+    ):
         require_same_cpra_inputs(params, src, manifest, genome)
         panel_version = checked_panel_version(
             checkpoint_dir, ld_dir, params["ancestry"],

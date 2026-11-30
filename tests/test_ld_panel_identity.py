@@ -167,20 +167,24 @@ def _open_after_worker_failure(path: Path | None) -> None:
 
 
 @pytest.mark.parametrize("guarded", [True, False])
-def test_block_pool_preserves_a_late_panel_change(tmp_path: Path, monkeypatch, guarded: bool):
+@pytest.mark.parametrize("interrupt", [False, True], ids=["worker-error", "interrupt"])
+def test_block_pool_preserves_a_late_panel_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guarded: bool, interrupt: bool,
+):
     panel = _tiny_panel(tmp_path / "panel")
     current = panel / "EUR"
     matrix = current / "1" / "b1.ldeig.npz"
     replacement = tmp_path / "replacement"
     shutil.copytree(current, replacement)
     inputs = scan_panel_inputs(panel, "EUR")
-    observed = _replace_on_second_result(monkeypatch, matrix, current, replacement)
+    observed = _replace_on_second_result(monkeypatch, matrix, current, replacement, interrupt)
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     guard = protect_panel_reads(checkpoint, panel, "EUR", inputs) if guarded else nullcontext()
     bound = bound_panel_inputs(inputs) if guarded else nullcontext()
-    expected = PanelInputChanged if guarded else RuntimeError
-    with pytest.raises((RuntimeError, PanelInputChanged)) as raised, bound, guard:
+    first_error = KeyboardInterrupt if interrupt else RuntimeError
+    expected = PanelInputChanged if guarded else first_error
+    with pytest.raises((first_error, PanelInputChanged)) as raised, bound, guard:
         parallel.run_block_tasks([None, matrix], 2, _open_after_worker_failure)
     assert scan_panel_inputs(panel, "EUR").version == inputs.version
     [later] = observed
@@ -191,10 +195,14 @@ def test_block_pool_preserves_a_late_panel_change(tmp_path: Path, monkeypatch, g
         assert (checkpoint / "panel-read-version").read_text() == "changed\n"
     else:
         assert isinstance(later, LookupError)
-        assert str(raised.value) == "first worker failed"
+        message = "completion interrupted" if interrupt else "first worker failed"
+        assert str(raised.value) == message
 
 
-def _replace_on_second_result(monkeypatch, matrix: Path, current: Path, replacement: Path):
+def _replace_on_second_result(
+    monkeypatch: pytest.MonkeyPatch, matrix: Path, current: Path, replacement: Path,
+    interrupt: bool,
+):
     first_delivered = multiprocessing.get_context("fork").Event()
     observed: list[BaseException | None] = []
     original_open = os.open
@@ -218,6 +226,9 @@ def _replace_on_second_result(monkeypatch, matrix: Path, current: Path, replacem
 
         def first_result():
             try:
+                if interrupt:
+                    assert isinstance(first.exception(timeout=10), RuntimeError)
+                    raise KeyboardInterrupt("completion interrupted")
                 return result(timeout=10)
             finally:
                 first_delivered.set()

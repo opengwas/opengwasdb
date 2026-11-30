@@ -171,10 +171,11 @@ def _stamp_path(path: Path) -> tuple[int, ...]:
     except OSError as exc:
         if panel_path_lost(exc):
             raise changed_panel(path) from exc
-        raise _unavailable(path, exc) from exc
+        raise unavailable_panel_input(path, exc) from exc
 
 
-def _unavailable(path: Path, error: OSError) -> PanelInputUnavailable:
+def unavailable_panel_input(path: Path, error: OSError) -> PanelInputUnavailable:
+    """Report the original panel path in place of a library's descriptor path."""
     return PanelInputUnavailable(error.errno, error.strerror or str(error), str(path))
 
 
@@ -188,7 +189,7 @@ def panel_input_io(path: Path) -> Iterator[None]:
             _BOUND_INPUTS.get() is not None and exc.errno is not None
             and not isinstance(exc, PanelInputUnavailable)
         ):
-            raise _unavailable(path, exc) from exc
+            raise unavailable_panel_input(path, exc) from exc
         raise
 
 
@@ -218,7 +219,7 @@ def panel_file_opener(name: str, flags: int) -> int:
     except OSError as exc:
         if panel_path_lost(exc):
             raise changed_panel(path) from exc
-        raise _unavailable(path, exc) from exc
+        raise unavailable_panel_input(path, exc) from exc
     try:
         with panel_input_io(path):
             if inputs.files.get(path) != _stamp(os.fstat(fd)):

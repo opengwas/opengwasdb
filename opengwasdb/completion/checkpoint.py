@@ -264,6 +264,17 @@ def _eligible_panel_read_state(
 
 
 @contextmanager
+def record_panel_changes(checkpoint_dir: Path) -> Iterator[None]:
+    """Remember positive replacement evidence across retries, even after restoration."""
+    try:
+        yield
+    except PanelInputChanged:
+        if _panel_read_state(checkpoint_dir) != "changed":
+            write_atomically(checkpoint_dir / _PANEL_READ_VERSION, "changed\n")
+        raise
+
+
+@contextmanager
 def protect_panel_reads(
     checkpoint_dir: Path, ld_dir: Path, ancestry: str, hashed_version: PanelInputs,
 ) -> Iterator[None]:
@@ -273,34 +284,28 @@ def protect_panel_reads(
     A hard interruption leaves the bound version for resume to verify.
     A detected change stays recorded even after the original panel returns.
     """
-    if checked_panel_version(checkpoint_dir, ld_dir, ancestry).version != hashed_version.version:
-        raise changed_panel(ld_dir / ancestry)
-    marker = checkpoint_dir / _PANEL_READ_VERSION
-    write_atomically(marker, _READING + hashed_version.version + "\n")
-    try:
-        yield
-    except PanelInputChanged:
-        write_atomically(marker, "changed\n")
-        raise
-    except PanelInputUnavailable:
-        # A retry must still verify the active inventory before reusing any artifacts.
-        raise
-    except BaseException:
-        _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version.version)
-        raise
-    else:
-        _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version.version)
+    with record_panel_changes(checkpoint_dir):
+        current = checked_panel_version(checkpoint_dir, ld_dir, ancestry)
+        if current.version != hashed_version.version:
+            raise changed_panel(ld_dir / ancestry)
+        marker = checkpoint_dir / _PANEL_READ_VERSION
+        write_atomically(marker, _READING + hashed_version.version + "\n")
+        try:
+            yield
+        except (PanelInputChanged, PanelInputUnavailable):
+            # Unavailability keeps the active version for a retry to verify.
+            raise
+        except BaseException:
+            _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version.version)
+            raise
+        else:
+            _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version.version)
 
 
 def _attest_panel_reads(checkpoint_dir: Path, ld_dir: Path, ancestry: str, version: str) -> None:
-    marker = checkpoint_dir / _PANEL_READ_VERSION
-    try:
-        if checked_panel_version(checkpoint_dir, ld_dir, ancestry).version != version:
-            raise changed_panel(ld_dir / ancestry)
-    except PanelInputChanged:
-        write_atomically(marker, "changed\n")
-        raise
-    write_atomically(marker, _VERIFIED + "\n")
+    if checked_panel_version(checkpoint_dir, ld_dir, ancestry).version != version:
+        raise changed_panel(ld_dir / ancestry)
+    write_atomically(checkpoint_dir / _PANEL_READ_VERSION, _VERIFIED + "\n")
 
 
 def checkpoint_blocks_dir(

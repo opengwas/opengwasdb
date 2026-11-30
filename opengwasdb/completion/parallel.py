@@ -61,7 +61,7 @@ def run_block_tasks(
                     log_progress(log, label, i + 1, total, started, every=every)
         except PanelInputChanged:
             raise
-        except Exception:
+        except (Exception, KeyboardInterrupt):
             if bound_panel_version() is not None:
                 _raise_detected_panel_change(futures)
             raise
@@ -70,5 +70,7 @@ def run_block_tasks(
 def _raise_detected_panel_change(futures: list[Future[Any]]) -> None:
     """After shutdown, preserve changes the workers saw before the panel was restored."""
     for future in futures:
-        if not future.cancelled() and isinstance(error := future.exception(), PanelInputChanged):
+        if not future.done() or future.cancelled():
+            continue
+        if isinstance(error := future.exception(), PanelInputChanged):
             raise error

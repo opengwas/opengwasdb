@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from decimal import Context, Decimal, localcontext
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import BinaryIO, Literal
 
 import numpy as np
 import pysam
@@ -61,6 +61,7 @@ from opengwasdb.model.ld_panel_files import (
     panel_input_io,
     panel_input_path,
     panel_input_size,
+    unavailable_panel_input,
 )
 from opengwasdb.store_reader.identity import (
     VariantNormalisationError,
@@ -302,7 +303,11 @@ def _panel_tabix(table: Path) -> pysam.TabixFile:
     if not panel_input_exists(index):
         raise OSError(f"index `{index}` not found")
     with panel_input_path(table) as tabix_path, panel_input_path(index) as index_path:
-        return pysam.TabixFile(tabix_path, index=index_path)
+        try:
+            return pysam.TabixFile(tabix_path, index=index_path)
+        except OSError as exc:
+            # HTSlib reopens the checked descriptors and pysam can omit the errno.
+            raise unavailable_panel_input(table, exc) from exc
 
 
 class _IndelReferenceCache(threading.local):
@@ -1273,6 +1278,40 @@ def list_all_blocks(
     return blocks
 
 
+class _NpzReadError(Exception):
+    """Carry a file read error past zipfile's OSError-to-BadZipFile conversion."""
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
+class _GuardedNpzReader:
+    def __init__(self, handle: BinaryIO) -> None:
+        self._handle = handle
+        self.seek = handle.seek
+        self.seekable = handle.seekable
+        self.tell = handle.tell
+
+    def read(self, size: int = -1) -> bytes:
+        try:
+            return self._handle.read(size)
+        except OSError as exc:
+            raise _NpzReadError(exc) from exc
+
+
+def _read_ld_npz(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    try:
+        with panel_input_io(path), open(path, "rb", opener=panel_file_opener) as handle:
+            reader = handle if bound_panel_version() is None else _GuardedNpzReader(handle)
+            with np.load(reader) as data:
+                values: np.ndarray = data["values"].astype(np.float64)
+                vectors: np.ndarray = data["vectors"].astype(np.float64)
+    except _NpzReadError as exc:
+        raise unavailable_panel_input(path, exc.error) from exc.error
+    return values, vectors
+
+
 def load_ld_eigenvectors(
     block: LDBlock,
     thresh: float = 0.9,
@@ -1287,15 +1326,9 @@ def load_ld_eigenvectors(
     would mean imputing against less variance than the caller asked for, with the
     shortfall visible only as degraded results (spec §13.1).
     """
-    if block.ldeig_npz_path is not None:
+    if (path := block.ldeig_npz_path) is not None:
         try:
-            with (
-                panel_input_io(block.ldeig_npz_path),
-                open(block.ldeig_npz_path, "rb", opener=panel_file_opener) as handle,
-                np.load(handle) as data,
-            ):
-                vals: np.ndarray = data["values"].astype(np.float64)
-                vecs: np.ndarray = data["vectors"].astype(np.float64)
+            vals, vecs = _read_ld_npz(path)
             clamped = np.maximum(vals, 0)
             total = float(clamped.sum()) or 1.0
             cumvar = np.cumsum(clamped) / total
@@ -1315,7 +1348,7 @@ def load_ld_eigenvectors(
         except Exception as exc:  # noqa: BLE001
             log.warning(
                 "Could not load %s: %s — falling back to LD matrix",
-                block.ldeig_npz_path, exc,
+                path, exc,
             )
 
     return _load_from_ld_matrix(block, thresh)

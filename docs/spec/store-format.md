@@ -2988,10 +2988,12 @@ Measured with 16 reading threads: the HGDP+1kGP EUR panel (37 GB, 2,717 files) t
 Dense resolves the supplied panel root once and uses that root for hashing and
 all block reads. Dense also checks that the inputs and the directories it
 traverses keep the same file identity from hashing through the last panel
-read. The checkpoint records this check while reads are in progress. If it
-finds a change, the checkpoint must be restarted even if the original panel is
-restored. After an abrupt interruption, resume requires the recorded file
-identity as well as the content digest before reusing any results.
+read. The checkpoint records this check while reads are in progress. A change
+detected during completion or its resume checks requires restarting the
+checkpoint even if the original panel is restored. An inconclusive panel I/O
+failure retains the active check. After such a failure or an abrupt
+interruption, resume requires the recorded file identity as well as the
+content digest before reusing any results.
 
 The `build_params.json` of a Dense or Ragged checkpoint is written first, and
 the digest is added to it atomically once computed. Resume verifies the

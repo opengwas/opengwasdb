@@ -133,9 +133,11 @@
   older than 0.4.0 (rebuild it at 0.4.0) are refused before anything is written
   (`completion.genome`). `complete-dense-resume` verifies the genome and checks the recorded
   source identity, sequence digest and panel digest before reusing 0.4.0 snapshots or
-  fills. Dense rejects checkpoint reuse after a panel change during its reads,
-  including a retargeted ancestry or chromosome link. Repeated ALT frequencies
-  that agree at float32 precision retain their reference EAF, including frequencies
+  fills. Dense rejects checkpoint reuse after detecting a panel change during
+  completion or resume, including a retargeted ancestry or chromosome link.
+  Transient LD archive or Tabix I/O errors retain the active panel identity
+  check for a retry. Repeated ALT frequencies that agree at float32 precision
+  retain their reference EAF, including frequencies
   expressed as exact decimal REF complements.
   Reference Completion retains its existing imputation method. Under ALT orientation,
   the cubic rescaler can change imputed z even after aligning both releases to the
