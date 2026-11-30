@@ -169,8 +169,8 @@ RAW_GROUP_READERS = {
         "the CSR's structure: offsets, lengths, a mask's presence"
     ),
     "opengwasdb/validation/rules/se_exact.py": (
-        "an Increment's se_exact against its float16 se plane as stored, compared by the "
-        "codec's own float16 rounding"
+        "an Increment's se_exact: its presence, dtype and shape against se's as stored; its "
+        "values come from the association scan's blocks"
     ),
     "opengwasdb/validation/rules/side_tables.py": (
         "the exception and overflow tables as stored, read through the Store Reader's tables"

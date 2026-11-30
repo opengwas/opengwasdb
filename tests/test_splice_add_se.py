@@ -584,6 +584,13 @@ def _validation_errors(release: Path) -> list[str]:
     return errors
 
 
+def _failed(release: Path) -> frozenset[str]:
+    """The rules `validate` fails `release` on, by name."""
+    from opengwasdb.validation import validate_store
+
+    return validate_store(release, ld_stores=EUR, n_workers=1).failed()
+
+
 def _with_exact(release: Path, directory: Path, edit: Any) -> Path:
     """A copy of `release` with `edit(dense_group, ragged_group)` applied to its arrays."""
     import shutil
@@ -606,31 +613,80 @@ def test_exact_se_is_refused_outside_an_increment(seed: Path, tmp_path: Path) ->
         create_array(dense, SE_EXACT, ArrayRole.DENSE_STATISTIC_PLANE,
                      data=np.full(dense["z"].shape, np.nan, np.float32), dtype="float32")
 
-    errors = _validation_errors(_with_exact(seed, tmp_path, planted))
-    assert any("se_exact" in e and "increment_of" in e for e in errors), errors
+    # The seed's `se` is int8_residual, beside which exact SEs mean nothing: the plane
+    # rule says so, and the cell-for-cell rules do not run on its codes.
+    assert _failed(_with_exact(seed, tmp_path, planted)) == {
+        "se_exact.increment_only", "se_exact.rounds_to_se"}
 
 
-@pytest.mark.parametrize(("component", "change", "words"), [
-    ("dense", "value", "is not the float16 of se_exact"),
-    ("ragged", "value", "is not the float16 of se_exact"),
-    ("dense", "missing", "se_exact and se do not hold an SE at the same cells"),
-    ("ragged", "missing", "se_exact and se do not hold an SE at the same cells"),
+@pytest.mark.parametrize(("component", "change", "rule"), [
+    ("dense", "value", "se_exact.rounds_to_se"),
+    ("ragged", "value", "se_exact.rounds_to_se"),
+    ("dense", "missing", "se_exact.missingness"),
+    ("ragged", "missing", "se_exact.missingness"),
+    ("dense", "infinite", "se_exact.finite"),
+    ("ragged", "infinite", "se_exact.finite"),
 ])
 def test_exact_se_that_the_se_plane_does_not_round_from_is_refused(
-    increment: Path, tmp_path: Path, component: str, change: str, words: str
+    increment: Path, tmp_path: Path, component: str, change: str, rule: str
 ) -> None:
-    """`se` is `float16(se_exact)` bit for bit, at exactly the cells both hold an SE:
-    one exact SE moved past its `float16`, or emptied where `se` holds one, is refused."""
+    """`se` is `float16(se_exact)` bit for bit, at exactly the cells both hold an SE, and
+    an exact SE is finite: one exact SE moved past its `float16`, emptied where `se` holds
+    one, or made infinite, is refused by its rule alone (#522 fix round 8, 4)."""
+    replaced = {"value": lambda v: v * np.float32(1.01), "missing": lambda _v: np.nan,
+                "infinite": lambda _v: np.inf}[change]
+
     def moved(dense: Any, ragged: Any) -> None:
         group = dense if component == "dense" else ragged
         values = np.asarray(group["se_exact"][:])
         flat = values.reshape(-1)
         at = int(np.flatnonzero(np.isfinite(flat))[0])
-        flat[at] = np.nan if change == "missing" else flat[at] * 1.01
+        flat[at] = replaced(flat[at])
         group["se_exact"][...] = values
 
-    errors = _validation_errors(_with_exact(increment, tmp_path, moved))
-    assert any(words in e for e in errors), errors
+    assert _failed(_with_exact(increment, tmp_path, moved)) == {rule}
+
+
+@pytest.mark.parametrize("component", ["dense", "ragged"])
+def test_exact_se_held_as_float16_is_refused(
+    increment: Path, tmp_path: Path, component: str
+) -> None:
+    """A `float16` copy of `se` is `se_exact`'s every cell rounded already, which would
+    pass each value rule and hand a splice #355's rounding: its dtype is refused."""
+    from opengwasdb.store.arrays import SE_EXACT, create_array
+    from opengwasdb.store_reader.layout import ArrayRole
+
+    role = {"dense": ArrayRole.DENSE_STATISTIC_PLANE,
+            "ragged": ArrayRole.ASSOCIATION_SEQUENCE}[component]
+
+    def halved(dense: Any, ragged: Any) -> None:
+        group = dense if component == "dense" else ragged
+        values = np.asarray(group["se"][:])
+        del group[SE_EXACT]
+        create_array(group, SE_EXACT, role, data=values, dtype="float16")
+
+    assert _failed(_with_exact(increment, tmp_path, halved)) == {"se_exact.dtype"}
+
+
+@pytest.mark.parametrize("component", ["dense", "ragged"])
+def test_exact_se_of_another_shape_is_reported_not_raised(
+    increment: Path, tmp_path: Path, component: str
+) -> None:
+    """One exact SE short of `se`'s cells: read band by band it would raise, or pair a cell
+    with another's SE; it is a finding, and the value rules stand behind it."""
+    from opengwasdb.store.arrays import SE_EXACT, create_array
+    from opengwasdb.store_reader.layout import ArrayRole
+
+    role = {"dense": ArrayRole.DENSE_STATISTIC_PLANE,
+            "ragged": ArrayRole.ASSOCIATION_SEQUENCE}[component]
+
+    def short(dense: Any, ragged: Any) -> None:
+        group = dense if component == "dense" else ragged
+        values = np.asarray(group[SE_EXACT][:])
+        del group[SE_EXACT]
+        create_array(group, SE_EXACT, role, data=values[:-1], dtype="float32")
+
+    assert _failed(_with_exact(increment, tmp_path, short)) == {"se_exact.shape"}
 
 
 def test_dense_completion_refuses_exact_se_missing_where_se_is_held(
