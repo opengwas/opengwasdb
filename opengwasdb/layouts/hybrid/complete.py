@@ -36,7 +36,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -848,9 +848,17 @@ def _fold_panel_crossovers(
         count=len(crossover_idx),
     )
     col_idx = assoc_ai[crossover_idx].astype(np.int64)
-    values = tuple(src[crossover_idx].astype(np.float32) for src in (src_z, src_se, src_eaf))
+    values = _Crossed(*(src[crossover_idx].astype(np.float32) for src in (src_z, src_se, src_eaf)))
     encoded_se = _write_crossover_cells(dense_dir, dense_encoding, row_idx, col_idx, values)
     return _fold_se_counts(encoded_se, col_idx, n_analyses, dense_encoding)
+
+
+class _Crossed(NamedTuple):
+    """The crossover observations' values, one per cell, each `float32`."""
+
+    z: np.ndarray
+    se: np.ndarray
+    eaf: np.ndarray
 
 
 def _write_crossover_cells(
@@ -858,11 +866,10 @@ def _write_crossover_cells(
     dense_encoding: StoreEncoding,
     row_idx: np.ndarray,
     col_idx: np.ndarray,
-    values: tuple[np.ndarray, ...],
+    values: _Crossed,
 ) -> np.ndarray:
-    """Encode the crossover observations (`values`: z, SE and EAF) at their Dense cells,
-    write them and an Increment's exact SEs with them, and return the SE codes."""
-    z_vals, se_vals, eaf_vals = values
+    """Encode the crossover observations at their Dense cells, write them and an
+    Increment's exact SEs with them, and return the SE codes."""
     root = open_group_for_write(dense_dir / "data.zarr", "a")
     # One encode under the Dense Component's own plan, and every side table
     # rewritten with its plane. The crossed-over cell's EAF moves with its z/se
@@ -872,9 +879,9 @@ def _write_crossover_cells(
     # (`imputed=0`) and so the panel's frequency never stands in for it.
     encoded = AssociationCodec.of_component(root, dense_encoding).encode(
         CellValues(
-            z_vals,
-            se_vals,
-            eaf_vals if "eaf" in root else None,
+            values.z,
+            values.se,
+            values.eaf if "eaf" in root else None,
             imputed=np.zeros(len(row_idx), dtype=np.uint8),
         ),
         Placement.pairs(row_idx, col_idx, int(root["z"].shape[1])),
@@ -884,7 +891,7 @@ def _write_crossover_cells(
     )
     _refuse_unjudged_crossovers(encoded.storable.se_out_of_range)
     write_dense_cells(root, dense_encoding, row_idx, col_idx, encoded)
-    _fold_exact_se(root, row_idx, col_idx, se_vals)
+    _fold_exact_se(root, row_idx, col_idx, values.se)
     se_codes: np.ndarray = encoded.se
     return se_codes
 

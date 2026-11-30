@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
@@ -43,6 +43,9 @@ from opengwasdb.store_reader.encoding.plan import (
 )
 from opengwasdb.store_reader.encoding.planes import DenseEafPlane
 from opengwasdb.store_reader.layout import ArrayRole
+
+if TYPE_CHECKING:
+    import zarr
 
 log = logging.getLogger(__name__)
 
@@ -1676,7 +1679,7 @@ def optimise_dense_se_joint(
 class _JointPlane:
     """The Dense SE plane, its decoded EAF view and the Overflow's cells, opened once."""
 
-    source: Any
+    source: zarr.Array
     eaf_plane: DenseEafPlane
     overflow: OverflowCellBatches | None
 
@@ -1718,7 +1721,7 @@ def _select_and_rewrite(
 
 def _joint_se_plane(
     group: Any, encoding: StoreEncoding, overflow: OverflowCells | OverflowCellBatches | None
-) -> tuple[Any, DenseEafPlane, OverflowCellBatches | None]:
+) -> tuple[zarr.Array, DenseEafPlane, OverflowCellBatches | None]:
     """Open the Dense SE plane and its decoded EAF view, and check the width.
 
     The two components partition one Analysis's associations, so a Hybrid fit
