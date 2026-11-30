@@ -28,7 +28,9 @@ from opengwasdb.model.files import write_atomically
 from opengwasdb.model.ld_panel_files import (
     PanelInputChanged,
     PanelInputs,
+    PanelInputUnavailable,
     changed_panel,
+    panel_path_lost,
     scan_panel_inputs,
 )
 from opengwasdb.store_reader.manifest import StoreManifest
@@ -226,7 +228,9 @@ def checked_panel_version(
     legacy = bool(state) and not state.startswith(_READING)
     try:
         inputs = scan_panel_inputs(ld_dir, ancestry, legacy=legacy)
-    except (OSError, RuntimeError) as exc:
+    except OSError as exc:
+        if not panel_path_lost(exc):
+            raise
         if not state:
             check_panel_has_chromosomes(ld_dir, ancestry)
             raise
@@ -277,6 +281,9 @@ def protect_panel_reads(
         yield
     except PanelInputChanged:
         write_atomically(marker, "changed\n")
+        raise
+    except PanelInputUnavailable:
+        # A retry must still verify the active inventory before reusing any artifacts.
         raise
     except BaseException:
         _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version.version)

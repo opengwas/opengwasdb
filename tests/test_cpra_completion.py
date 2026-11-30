@@ -24,6 +24,7 @@ arithmetic on the panel, never what the completion computed:
 
 from __future__ import annotations
 
+import errno
 import json
 import multiprocessing
 import os
@@ -859,6 +860,84 @@ def test_dense_guard_ignores_writes_outside_the_panel_inventory(
     _complete(source, dst, panel, genome)
     assert _manifest(dst)["provenance"]["completion"]["ld_panel_digest"] == digest
     assert {cpra for cpra, cell in _cells(dst).items() if cell[4]} == set(_IMPUTED)
+
+
+@pytest.mark.parametrize(("failure", "workers"), [("open", 1), ("open", 2), ("scan", 1)])
+def test_dense_retries_inconclusive_panel_io_after_a_fill(
+    failure: str, workers: int, source: Path, panel: Path, genome: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.layouts.dense import complete
+
+    second = "100023-100024"
+    _write_panel_block(panel, second, [("1:100023:A:G", 100_023, "G", 0.2, "")])
+    matrix = panel / "EUR" / "1" / f"{second}.ldeig.npz"
+    dst = _old_destination(tmp_path / "published")
+    old = _checkpoint_bytes(dst)
+    checkpoint = checkpoint_dir_for(dst)
+    saved_fill = checkpoint / "blocks" / f"1__{_BLOCK}.npz"
+    _project_on_the_first_eigenvector(monkeypatch)
+    with monkeypatch.context() as patch:
+        _inject_panel_io_failure(patch, matrix, saved_fill, failure)
+        with pytest.raises(OSError) as interrupted:
+            _complete(source, dst, panel, genome, options=CompletionOptions(
+                overwrite=True, n_workers=workers,
+            ))
+    assert interrupted.value.errno == errno.EMFILE
+    assert _checkpoint_bytes(dst) == old
+    marker = (checkpoint / "panel-read-version").read_text().strip()
+    assert marker.startswith("bound-inputs-v1:") and len(marker.split(":")[1]) == 64
+    assert saved_fill.stat().st_size > 0
+    run_block = complete._run_block
+
+    def pending_block(task: Any) -> None:
+        assert task.checkpoint_path != saved_fill, "resume recomputed a saved fill"
+        run_block(task)
+
+    monkeypatch.setattr(complete, "_run_block", pending_block)
+    resume_dense_completion(checkpoint)
+    assert not checkpoint.exists()
+    assert {cpra for cpra, cell in _cells(dst).items() if cell[4]} == set(_IMPUTED)
+
+
+def _inject_panel_io_failure(
+    patch: pytest.MonkeyPatch, matrix: Path, saved_fill: Path, failure: str,
+) -> None:
+    from opengwasdb.layouts.dense import complete
+
+    parent = os.getpid()
+    filled = multiprocessing.get_context("fork").Event()
+    write = complete.write_block_checkpoint
+
+    def save_fill(path: Path, *args: Any, **kwargs: Any) -> None:
+        write(path, *args, **kwargs)
+        if path == saved_fill:
+            filled.set()
+
+    def fail_after_fill(path: Path) -> None:
+        if path != matrix:
+            return
+        if os.getpid() != parent:
+            assert filled.wait(10), "the first worker failed to save its fill"
+        if filled.is_set():
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), str(path))
+
+    original_open = os.open
+    original_lstat = Path.lstat
+
+    def open_matrix(path: Any, *args: Any, **kwargs: Any) -> int:
+        fail_after_fill(path)
+        return original_open(path, *args, **kwargs)
+
+    def lstat_matrix(path: Path) -> os.stat_result:
+        fail_after_fill(path)
+        return original_lstat(path)
+
+    patch.setattr(complete, "write_block_checkpoint", save_fill)
+    if failure == "open":
+        patch.setattr(os, "open", open_matrix)
+    else:
+        patch.setattr(Path, "lstat", lstat_matrix)
 
 
 def test_a_second_completion_reads_replaced_indel_evidence(

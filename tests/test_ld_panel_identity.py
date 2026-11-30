@@ -6,16 +6,28 @@ these tests state what that is by hand and then change one thing at a time.
 
 from __future__ import annotations
 
+import multiprocessing
 import os
+import shutil
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 
+from opengwasdb.completion import parallel
+from opengwasdb.completion.checkpoint import protect_panel_reads
 from opengwasdb.completion.ld_panel import (
     PanelIdentity,
     PanelSource,
     panel_digest,
     panel_input_files,
+)
+from opengwasdb.model.ld_panel_files import (
+    PanelInputChanged,
+    _versioned_entries,
+    bound_panel_inputs,
+    panel_file_opener,
+    scan_panel_inputs,
 )
 
 #: The digest of `_tiny_panel`, from `sha256sum` over the text below it: one record per
@@ -133,3 +145,87 @@ def test_the_path_is_kept_as_given_and_a_blank_name_is_refused(tmp_path: Path, m
     assert PanelIdentity.read(PanelSource("panel", name="mine")).panel_id == "mine"
     with pytest.raises(ValueError, match="empty"):
         PanelSource("panel", name="  ")
+
+
+def test_a_member_resolving_to_the_filesystem_root_is_stamped(tmp_path: Path) -> None:
+    root = Path(tmp_path.anchor)
+    member = tmp_path / "1"
+    member.symlink_to(root, target_is_directory=True)
+    entries, resolved, legacy = _versioned_entries((tmp_path, member))
+    stat = root.stat()
+    assert resolved[member] == root
+    assert entries[root] == (stat.st_dev, stat.st_ino)
+    assert legacy[root].st_ino == stat.st_ino
+
+
+def _open_after_worker_failure(path: Path | None) -> None:
+    if path is None:
+        raise RuntimeError("first worker failed")
+    with open(path, "rb", opener=panel_file_opener) as handle:
+        assert handle.read() == b"npz-one"
+    raise LookupError("second worker failed")
+
+
+@pytest.mark.parametrize("guarded", [True, False])
+def test_block_pool_preserves_a_late_panel_change(tmp_path: Path, monkeypatch, guarded: bool):
+    panel = _tiny_panel(tmp_path / "panel")
+    current = panel / "EUR"
+    matrix = current / "1" / "b1.ldeig.npz"
+    replacement = tmp_path / "replacement"
+    shutil.copytree(current, replacement)
+    inputs = scan_panel_inputs(panel, "EUR")
+    observed = _replace_on_second_result(monkeypatch, matrix, current, replacement)
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    guard = protect_panel_reads(checkpoint, panel, "EUR", inputs) if guarded else nullcontext()
+    bound = bound_panel_inputs(inputs) if guarded else nullcontext()
+    expected = PanelInputChanged if guarded else RuntimeError
+    with pytest.raises((RuntimeError, PanelInputChanged)) as raised, bound, guard:
+        parallel.run_block_tasks([None, matrix], 2, _open_after_worker_failure)
+    assert scan_panel_inputs(panel, "EUR").version == inputs.version
+    [later] = observed
+    assert isinstance(raised.value, expected), (raised.value, later)
+    if guarded:
+        assert isinstance(later, PanelInputChanged)
+        assert str(matrix) in str(raised.value)
+        assert (checkpoint / "panel-read-version").read_text() == "changed\n"
+    else:
+        assert isinstance(later, LookupError)
+        assert str(raised.value) == "first worker failed"
+
+
+def _replace_on_second_result(monkeypatch, matrix: Path, current: Path, replacement: Path):
+    first_delivered = multiprocessing.get_context("fork").Event()
+    observed: list[BaseException | None] = []
+    original_open = os.open
+    saved = current.with_name("original")
+
+    def open_replacement(path, flags, *args, **kwargs):
+        if path != matrix:
+            return original_open(path, flags, *args, **kwargs)
+        assert first_delivered.wait(10), "parent did not receive the first worker error"
+        current.rename(saved)
+        replacement.rename(current)
+        try:
+            return original_open(path, flags, *args, **kwargs)
+        finally:
+            current.rename(replacement)
+            saved.rename(current)
+
+    def first_error_then_second(futures):
+        first, second = futures
+        result = first.result
+
+        def first_result():
+            try:
+                return result(timeout=10)
+            finally:
+                first_delivered.set()
+
+        first.result = first_result
+        second.add_done_callback(lambda future: observed.append(future.exception()))
+        yield from futures
+
+    monkeypatch.setattr(os, "open", open_replacement)
+    monkeypatch.setattr(parallel, "as_completed", first_error_then_second)
+    return observed

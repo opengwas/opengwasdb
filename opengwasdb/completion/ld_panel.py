@@ -49,6 +49,7 @@ from opengwasdb.model.ld_panel_files import (
     INDEL_REFERENCE_PROVENANCE,
     INDEL_REFERENCE_TABLE,
     PanelInputChanged,
+    PanelInputUnavailable,
     block_matrix_files,
     bound_panel_version,
     chromosome_tables,
@@ -57,6 +58,7 @@ from opengwasdb.model.ld_panel_files import (
     panel_file_opener,
     panel_input_exists,
     panel_input_files,
+    panel_input_io,
     panel_input_path,
     panel_input_size,
 )
@@ -250,7 +252,7 @@ class _IndelReference:
 
 
 def _sha256(path: Path) -> str:
-    with open(path, "rb", opener=panel_file_opener) as fh:
+    with panel_input_io(path), open(path, "rb", opener=panel_file_opener) as fh:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
@@ -260,26 +262,37 @@ def _read_indel_reference(path: str) -> _IndelReference:
     evidence settled it, or is not the table its provenance describes, would
     place indels by a reference nothing vouches for."""
     table = Path(path)
+    provenance = _read_indel_provenance(table)
+    digest = _sha256(table)
+    if provenance["table_sha256"] != digest:
+        provenance_path = table.with_name(INDEL_REFERENCE_PROVENANCE)
+        raise IndelReferenceTableError(
+            f"{table} has sha256 {digest}, but {provenance_path} records table_sha256 "
+            f"{provenance['table_sha256']}: the table is not the one its provenance describes"
+        )
+    return _IndelReference(_panel_tabix(table), digest, provenance)
+
+
+def _read_indel_provenance(table: Path) -> dict[str, object]:
     provenance_path = table.with_name(INDEL_REFERENCE_PROVENANCE)
-    if not panel_input_exists(provenance_path) or not provenance_path.is_file():
+    if not panel_input_exists(provenance_path) or (
+        bound_panel_version() is None and not provenance_path.is_file()
+    ):
         raise IndelReferenceTableError(
             f"{table} has no {INDEL_REFERENCE_PROVENANCE} beside it, so nothing says "
             "what evidence settled its indels; completion does not read it (ADR 0079)"
         )
-    with open(provenance_path, encoding="utf-8", opener=panel_file_opener) as handle:
+    with (
+        panel_input_io(provenance_path),
+        open(provenance_path, encoding="utf-8", opener=panel_file_opener) as handle,
+    ):
         provenance = json.load(handle)
     if not isinstance(provenance, dict):
         raise IndelReferenceTableError(f"{provenance_path} is not a JSON object")
     missing = [key for key in _PROVENANCE_KEYS if provenance.get(key) is None]
     if missing:
         raise IndelReferenceTableError(f"{provenance_path} records no {', '.join(missing)}")
-    digest = _sha256(table)
-    if provenance["table_sha256"] != digest:
-        raise IndelReferenceTableError(
-            f"{table} has sha256 {digest}, but {provenance_path} records table_sha256 "
-            f"{provenance['table_sha256']}: the table is not the one its provenance describes"
-        )
-    return _IndelReference(_panel_tabix(table), digest, provenance)
+    return provenance
 
 
 def _panel_tabix(table: Path) -> pysam.TabixFile:
@@ -292,17 +305,27 @@ def _panel_tabix(table: Path) -> pysam.TabixFile:
         return pysam.TabixFile(tabix_path, index=index_path)
 
 
-# Legacy completion reads its panel in the block pool. A pool forks after the parent has
-# read the table, and a child reading through the parent's handle shares one file
-# offset with the parent and every other child, so their fetches read each other's
-# bytes: a fetch fails, splits a line, or ends early and leaves indels unplaced.
-@lru_cache(maxsize=8)
-def _open_indel_reference(path: str, panel_version: str | None = None) -> _IndelReference:
-    # Bind legacy Dense cache hits to the current inventory as well as the path.
-    return _read_indel_reference(path)
+class _IndelReferenceCache(threading.local):
+    """Keep a Tabix cursor private to the thread making its fetches."""
+
+    def __init__(self) -> None:
+        @lru_cache(maxsize=8)
+        def read(path: str, panel_version: str | None) -> _IndelReference:
+            return _read_indel_reference(path)
+
+        self.read = read
+
+    def clear(self) -> None:
+        self.read.cache_clear()
 
 
-os.register_at_fork(after_in_child=_open_indel_reference.cache_clear)
+_indel_references = _IndelReferenceCache()
+# A fork also inherits the calling thread's handles, which would share file offsets.
+os.register_at_fork(after_in_child=_indel_references.clear)
+
+
+def _open_indel_reference(path: str) -> _IndelReference:
+    return _indel_references.read(path, bound_panel_version())
 
 
 class PanelIndelReference:
@@ -354,7 +377,7 @@ def indel_reference_rows(table: Path) -> Iterator[tuple[str, str, str, str, str,
     """Every row of an indel-reference table, contig by contig, as its six fields:
     chromosome, position, the two alleles, the reference (`.` when unsettled) and the
     outcome. Read only once its provenance vouches for it (ADR 0079 §6)."""
-    tabix = _open_indel_reference(str(table), bound_panel_version()).tabix
+    tabix = _open_indel_reference(str(table)).tabix
     for contig in tabix.contigs:
         for line in tabix.fetch(contig):
             chromosome, pos, allele1, allele2, reference, outcome = line.split("\t")
@@ -505,7 +528,7 @@ def indel_reference_record(
     """What a completion records of the indel-reference table it read: its path,
     checksum, counts and revision, once its provenance vouches for it."""
     opened = (
-        _open_indel_reference(str(table), bound_panel_version())
+        _open_indel_reference(str(table))
         if indel_reference is None else indel_reference.read()
     )
     return {
@@ -566,7 +589,7 @@ def _optional_column(rows: list[dict[str, str]], names: set[str], name: str) -> 
 
 def _read_block_tsv(tsv_path: Path) -> _BlockTable:
     """Parse a block TSV."""
-    with open(tsv_path, opener=panel_file_opener) as fh:
+    with panel_input_io(tsv_path), open(tsv_path, opener=panel_file_opener) as fh:
         reader = csv.DictReader(fh, delimiter="\t")
         names = set(reader.fieldnames or ())
         rows = list(reader)
@@ -646,7 +669,7 @@ def _block_alleles(
     source = _reference_source(table, indel_table)
     settled: Mapping[IndelKey, str] = {}
     if source == "table" and indel_table is not None:
-        tabix = _open_indel_reference(str(indel_table), bound_panel_version()).tabix
+        tabix = _open_indel_reference(str(indel_table)).tabix
         settled = _table_references(tabix, chrom, table.min_bp, table.max_bp)
     return _tallied([_place_row(table, i, settled) for i in range(len(table.snp_ids))], source)
 
@@ -896,7 +919,7 @@ def load_block(
 
     try:
         table = _read_block_tsv(tsv_path)
-    except PanelInputChanged:
+    except (PanelInputChanged, PanelInputUnavailable):
         raise
     except Exception as exc:  # noqa: BLE001
         log.warning("Could not read %s: %s — skipping", tsv_path, exc)
@@ -1239,7 +1262,7 @@ def list_all_blocks(
     reference panel's entire block list rather than a per-analysis cis window.
     """
     panel_dir = Path(ld_dir) / ancestry / chrom
-    if not panel_dir.is_dir():
+    if bound_panel_version() is None and not panel_dir.is_dir():
         return []
 
     blocks: list[LDBlock] = []
@@ -1267,6 +1290,7 @@ def load_ld_eigenvectors(
     if block.ldeig_npz_path is not None:
         try:
             with (
+                panel_input_io(block.ldeig_npz_path),
                 open(block.ldeig_npz_path, "rb", opener=panel_file_opener) as handle,
                 np.load(handle) as data,
             ):
@@ -1286,7 +1310,7 @@ def load_ld_eigenvectors(
                     float(cumvar[k - 1]) if k else 0.0,
                 )
             return vals[:k], vecs[:, :k]
-        except PanelInputChanged:
+        except (PanelInputChanged, PanelInputUnavailable):
             raise
         except Exception as exc:  # noqa: BLE001
             log.warning(
@@ -1305,12 +1329,15 @@ def _load_from_ld_matrix(block: LDBlock, thresh: float) -> tuple[np.ndarray, np.
         )
     import pandas as pd
     try:
-        with open(block.ld_path, "rb", opener=panel_file_opener) as handle:
+        with (
+            panel_input_io(block.ld_path),
+            open(block.ld_path, "rb", opener=panel_file_opener) as handle,
+        ):
             compression = "gzip" if block.ld_path.suffix == ".gz" else None
             full = pd.read_csv(
                 handle, header=None, delimiter="\t", compression=compression,
             ).values.astype(np.float64)
-    except PanelInputChanged:
+    except (PanelInputChanged, PanelInputUnavailable):
         raise
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"Cannot load LD matrix {block.ld_path}: {exc}") from exc

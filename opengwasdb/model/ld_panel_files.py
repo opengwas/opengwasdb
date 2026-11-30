@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from errno import ELOOP, ENOENT, ENOTDIR
 from functools import cache
 from pathlib import Path
 from stat import S_ISDIR, S_ISLNK
@@ -59,10 +60,11 @@ def chromosome_tables(ld_dir: str | Path, ancestry: str, chrom: str) -> list[Pat
 def block_matrix_files(table: Path) -> list[Path]:
     """The files beside a block table that carry its LD, those that exist: the stored
     eigendecomposition, then the LD matrix. A table with neither is not a loadable block."""
-    return [
-        path for path in (table.with_suffix(".ldeig.npz"), table.with_suffix(".unphased.vcor1.gz"))
-        if panel_input_exists(path)
-    ]
+    return [path for path in _matrix_paths(table) if panel_input_exists(path)]
+
+
+def _matrix_paths(table: Path) -> tuple[Path, Path]:
+    return table.with_suffix(".ldeig.npz"), table.with_suffix(".unphased.vcor1.gz")
 
 
 def panel_input_files(ld_dir: str | Path, ancestry: str) -> list[Path]:
@@ -84,23 +86,36 @@ def _chromosome_tables(root: Path) -> dict[str, list[Path]]:
     return {chrom: sorted((root / chrom).glob("*.tsv")) for chrom in _list_chromosomes(root)}
 
 
-def _input_files(root: Path, tables: dict[str, list[Path]]) -> list[Path]:
+def _input_files(
+    root: Path, tables: dict[str, list[Path]], exists: Callable[[Path], bool] = Path.exists,
+) -> list[Path]:
     files: list[Path] = []
     for paths in tables.values():
         for table in paths:
-            files += [table, *block_matrix_files(table)]
+            files += [table, *(path for path in _matrix_paths(table) if exists(path))]
     reference = root / INDEL_REFERENCE_TABLE
     files += [
         path for path in (
             reference, indel_reference_index(reference),
             reference.with_name(INDEL_REFERENCE_PROVENANCE),
-        ) if path.exists()
+        ) if exists(path)
     ]
     return files
 
 
 class PanelInputChanged(ValueError):
     """A Dense completion encountered a panel input outside its captured version."""
+
+
+class PanelInputUnavailable(OSError):
+    """An I/O failure prevented reading a Dense input whose identity is inconclusive."""
+
+
+def panel_path_lost(error: OSError) -> bool:
+    """Whether a path definitively fails to reach its input."""
+    return isinstance(error, (FileNotFoundError, NotADirectoryError)) or error.errno in (
+        ENOENT, ENOTDIR, ELOOP,
+    )
 
 
 def changed_panel(path: Path) -> PanelInputChanged:
@@ -154,7 +169,27 @@ def _stamp_path(path: Path) -> tuple[int, ...]:
     try:
         return _stamp(path.stat())
     except OSError as exc:
-        raise changed_panel(path) from exc
+        if panel_path_lost(exc):
+            raise changed_panel(path) from exc
+        raise _unavailable(path, exc) from exc
+
+
+def _unavailable(path: Path, error: OSError) -> PanelInputUnavailable:
+    return PanelInputUnavailable(error.errno, error.strerror or str(error), str(path))
+
+
+@contextmanager
+def panel_input_io(path: Path) -> Iterator[None]:
+    """Keep guarded read errors distinct from unreadable block formats."""
+    try:
+        yield
+    except OSError as exc:
+        if (
+            _BOUND_INPUTS.get() is not None and exc.errno is not None
+            and not isinstance(exc, PanelInputUnavailable)
+        ):
+            raise _unavailable(path, exc) from exc
+        raise
 
 
 def panel_input_exists(path: Path) -> bool:
@@ -181,10 +216,13 @@ def panel_file_opener(name: str, flags: int) -> int:
     try:
         fd = os.open(path, flags)
     except OSError as exc:
-        raise changed_panel(path) from exc
+        if panel_path_lost(exc):
+            raise changed_panel(path) from exc
+        raise _unavailable(path, exc) from exc
     try:
-        if inputs.files.get(path) != _stamp(os.fstat(fd)):
-            raise changed_panel(path)
+        with panel_input_io(path):
+            if inputs.files.get(path) != _stamp(os.fstat(fd)):
+                raise changed_panel(path)
     except BaseException:
         os.close(fd)
         raise
@@ -201,17 +239,39 @@ def panel_input_path(path: Path) -> Iterator[str]:
             yield f"/proc/self/fd/{handle.fileno()}"
 
 
+def _stat_if_present(path: Path) -> os.stat_result | None:
+    try:
+        return path.stat()
+    except OSError as exc:
+        if panel_path_lost(exc):
+            return None
+        raise
+
+
+def _present(path: Path) -> bool:
+    return _stat_if_present(path) is not None
+
+
+def _scan_chromosome_tables(root: Path) -> dict[str, list[Path]]:
+    # Path predicates and glob can suppress I/O failures, making a partial inventory
+    # look complete. Read the live directory and distinguish absent paths explicitly.
+    chromosomes = sorted(
+        (p.name for p in root.iterdir()
+         if (info := _stat_if_present(p)) is not None and S_ISDIR(info.st_mode)),
+        key=lambda c: (len(c), c),
+    )
+    return {
+        chrom: sorted(path for path in (root / chrom).iterdir() if path.name.endswith(".tsv"))
+        for chrom in chromosomes
+    }
+
+
 def scan_panel_inputs(ld_dir: Path, ancestry: str, *, legacy: bool = False) -> PanelInputs:
     """Capture the names and file identities of precisely the inputs completion reads."""
     root = ld_dir / ancestry
-    tables = _chromosome_tables(root)
+    tables = _scan_chromosome_tables(root)
     directories = (root, *(root / chrom for chrom in tables))
-    # Rescan the live inventory even while a bound inventory is in use.
-    token = _BOUND_INPUTS.set(None)
-    try:
-        files = _input_files(root, tables)
-    finally:
-        _BOUND_INPUTS.reset(token)
+    files = _input_files(root, tables, _present)
     entries, resolved, legacy_entries = _versioned_entries((ld_dir, *directories, *files))
     version = hashlib.sha256()
     for path, stamp in entries.items():
@@ -243,7 +303,7 @@ def _versioned_entries(
         entries[entry] = stat
         if S_ISLNK(stat.st_mode):
             legacy_entries[entry] = stat
-            path.resolve(strict=True)  # Report a missing target or a link loop as pathlib does.
+            path.stat()  # Report a missing target or link loop before following the chain.
             return follow(parent / entry.readlink())
         return entry
 
@@ -251,6 +311,9 @@ def _versioned_entries(
     resolved: dict[Path, Path] = {root: follow(root)}
     for path in members:
         resolved[path] = entry = follow(path)
+        if entry not in entries:
+            # Traversal normally omits the filesystem root. Stamp it if selected as an input.
+            entries[entry] = entry.lstat()
         legacy_entries[entry] = entries[entry]
     return {path: _stamp(stat) for path, stat in entries.items()}, resolved, legacy_entries
 

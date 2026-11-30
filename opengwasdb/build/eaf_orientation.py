@@ -67,7 +67,12 @@ import numpy as np
 from opengwasdb.encoding.timing import log_phase
 from opengwasdb.model.analyses import Analysis
 from opengwasdb.model.enums import EafOrientationMethod, EafOrientationOutcome
-from opengwasdb.model.ld_panel_files import chromosome_tables, list_chromosomes, panel_file_opener
+from opengwasdb.model.ld_panel_files import (
+    chromosome_tables,
+    list_chromosomes,
+    panel_file_opener,
+    panel_input_io,
+)
 from opengwasdb.store_reader.identity import VariantNormalisationError
 from opengwasdb.variants.cpra import panel_view
 from opengwasdb.variants.normalise import orient_to_canonical
@@ -401,7 +406,10 @@ def _iter_panel_directory(
             return
         raise EafReferenceError(f"EAF reference {ancestry_dir} contains no block tables")
     for path in block_files:
-        with open(path, newline="", encoding="utf-8", opener=panel_file_opener) as handle:
+        with (
+            panel_input_io(path),
+            open(path, newline="", encoding="utf-8", opener=panel_file_opener) as handle,
+        ):
             reader = csv.DictReader(handle, delimiter="\t")
             fields = reader.fieldnames or ()
             missing = [c for c in _PANEL_BLOCK_COLUMNS if c not in fields]

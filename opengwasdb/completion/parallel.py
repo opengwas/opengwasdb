@@ -14,11 +14,12 @@ from __future__ import annotations
 
 import logging
 import time
-from concurrent.futures import as_completed
+from concurrent.futures import Future, as_completed
 from typing import Any
 
 from opengwasdb.build.ordered_pool import single_threaded_fork_pool
 from opengwasdb.encoding.timing import log_progress
+from opengwasdb.model.ld_panel_files import PanelInputChanged, bound_panel_version
 
 log = logging.getLogger(__name__)
 
@@ -51,8 +52,23 @@ def run_block_tasks(
         # BLAS and OpenMP on one thread a worker, set before the workers fork
         # (`single_threaded_fork_pool` says why not in each worker): one block
         # a worker gives process-level parallelism that scales with n_workers.
-        with single_threaded_fork_pool(n_workers) as pool:
-            futures = [pool.submit(run_block, task) for task in pending]
-            for i, fut in enumerate(as_completed(futures)):
-                fut.result()  # propagate worker errors; result is on disk
-                log_progress(log, label, i + 1, total, started, every=every)
+        futures: list[Future[Any]] = []
+        try:
+            with single_threaded_fork_pool(n_workers) as pool:
+                futures.extend(pool.submit(run_block, task) for task in pending)
+                for i, fut in enumerate(as_completed(futures)):
+                    fut.result()  # propagate worker errors; result is on disk
+                    log_progress(log, label, i + 1, total, started, every=every)
+        except PanelInputChanged:
+            raise
+        except Exception:
+            if bound_panel_version() is not None:
+                _raise_detected_panel_change(futures)
+            raise
+
+
+def _raise_detected_panel_change(futures: list[Future[Any]]) -> None:
+    """After shutdown, preserve changes the workers saw before the panel was restored."""
+    for future in futures:
+        if not future.cancelled() and isinstance(error := future.exception(), PanelInputChanged):
+            raise error
