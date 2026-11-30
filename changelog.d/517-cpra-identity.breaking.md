@@ -132,8 +132,9 @@
   sequence digest is not the source's (naming both), and, with `--byte-genome`, a source
   older than 0.4.0 (rebuild it at 0.4.0) are refused before anything is written
   (`completion.genome`). `complete-dense-resume` verifies the genome and checks the recorded
-  source identity and sequence digest before reusing 0.4.0 checkpoints. Repeated ALT
-  frequencies that agree at float32 precision retain their reference EAF.
+  source identity, sequence digest and panel digest before reusing 0.4.0 snapshots or
+  fills. Repeated ALT frequencies that agree at float32 precision retain their
+  reference EAF, including frequencies expressed as exact decimal REF complements.
   Reference Completion retains its existing imputation method. Under ALT orientation,
   the cubic rescaler can change imputed z even after aligning both releases to the
   same allele. In a 100-cell OGS-00003 comparison, the largest observed change was

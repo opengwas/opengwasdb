@@ -95,11 +95,20 @@ every one of them is a deletion. 60,343 of its 119,632 variants have their A1 as
    it. Completion verifies the genome before touching the checkpoint and requires the
    source's `cpra_normal_form` digest (spec §2). The planner atomically saves one snapshot
    per CPRA-keyed block with the keys, ALT orientation and frequencies, and placement counts.
-   Workers reopen their snapshots by path, and the reference EAF writer reads them block
-   by block. Repeated ALT frequencies agree if they round to the same float32. A CPRA with
-   conflicting frequencies carries no reference EAF. Resume verifies the genome, source
-   identity and panel digest before reusing snapshots or fills. `complete-ragged`, Ragged
+   Workers reopen their snapshots by path, and the reference EAF writer reads the keys
+   and ALT frequencies block by block. The planner owns the indel-reference handle used
+   for both placement and provenance. It complements EA frequencies from their decimal
+   spelling before rounding to binary floats. Repeated ALT frequencies agree if they
+   round to the same float32. A CPRA with conflicting frequencies carries no reference EAF.
+   Resume verifies the genome, source identity and panel digest before reusing snapshots
+   or fills. An interrupted panel digest can be recorded while the checkpoint is empty of
+   prepared blocks and completed fills. `complete-ragged`, Ragged
    resume and `complete-hybrid` refuse a 0.4.0 source until their 0.4.0 completion paths exist.
+
+   **Method ruling (owner, 30 Nov 2026, epic #525).** Format 0.4.0 retains the existing
+   imputation method. The cubic rescaler's even terms can shift z after ALT orientation.
+   OGS-00003 imputed the same 2,916,759 cells across both formats. Among 100 sampled cells
+   aligned to ALT, the largest absolute z shift was 0.058 and one z near zero crossed zero.
 
    **This refines ADR 0108 §7's "spelt once, at panel build"** (orchestrator's ruling, round 1).
    A panel row is now spelt **once per completion, by the one owner (`to_cpra` against the

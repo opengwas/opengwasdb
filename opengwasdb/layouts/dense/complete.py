@@ -24,7 +24,7 @@ import logging
 import shutil
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -37,6 +37,7 @@ from opengwasdb.completion.block import REGION_CAP_BP, read_as_planned, run_bloc
 from opengwasdb.completion.checkpoint import (
     CHECKPOINT_FORMAT,
     CPRA_CHECKPOINT_FORMAT,
+    PREPARED_PANEL_DIR,
     BlockCompletionResult,
     checkpoint_blocks_dir,
     checkpoint_dir_for,
@@ -65,12 +66,15 @@ from opengwasdb.completion.genome import CompletionGenome, completion_genome
 from opengwasdb.completion.keys import SourceVariant, axis_series, source_records
 from opengwasdb.completion.ld_panel import (
     BlockPlacement,
+    LDBlock,
     PanelIdentity,
+    PanelIndelReference,
     PanelPlacement,
     PanelSource,
     ceded_at_end,
     check_panel_has_chromosomes,
     list_all_blocks,
+    open_panel_indel_reference,
     panel_key_variant,
 )
 from opengwasdb.completion.manifest import (
@@ -369,8 +373,7 @@ def _start_dense_completion(
     src = source.path
     checkpoint_dir = checkpoint_dir_for(dst)
     require_fresh_destination(dst, checkpoint_dir, options.overwrite, "resume_dense_completion")
-    ld_dir, ancestry = Path(panel.path), panel.ancestry
-    resolved_ld_dir = ld_dir.resolve()
+    ld_dir, ancestry = Path(panel.path).resolve(), panel.ancestry
     check_panel_has_chromosomes(ld_dir, ancestry)
 
     if impute_analysis_ids is None:
@@ -382,7 +385,7 @@ def _start_dense_completion(
     build_params = {
         "source_path": str(src.resolve()),
         "dest_path": str(dst.resolve()),
-        "ld_dir": str(resolved_ld_dir),
+        "ld_dir": str(ld_dir),
         "ancestry": ancestry,
         "min_cor": options.min_cor,
         "thresh": options.thresh,
@@ -393,12 +396,12 @@ def _start_dense_completion(
         "byte_genome": None,
         **({} if genome is None else cpra_checkpoint_inputs(src, source.manifest, genome)),
     }
-    start_checkpoint(checkpoint_dir, build_params, panel)
+    start_checkpoint(checkpoint_dir, build_params, panel, read_from=ld_dir)
 
     result = _run_completion(
         src,
         dst,
-        ld_dir if genome is None else resolved_ld_dir,
+        ld_dir,
         ancestry=ancestry,
         options=options,
         checkpoint_dir=checkpoint_dir,
@@ -573,6 +576,20 @@ class _CpraPanel(NamedTuple):
     genome: CompletionGenome
 
 
+def _blocks_by_chromosome(
+    ld_dir: Path, ancestry: str, prepared: _CpraPanel | None,
+    indel_reference: PanelIndelReference | None,
+) -> Iterator[list[LDBlock]]:
+    for chrom in list_chromosomes(ld_dir, ancestry):
+        if prepared is None:
+            yield list_all_blocks(ld_dir, ancestry, chrom)
+        else:
+            yield list(cpra_blocks(
+                prepared.directory, ld_dir, ancestry, chrom, prepared.genome.handle,
+                indel_reference=indel_reference,
+            ))
+
+
 def _enumerate_panel(
     ld_dir: Path, ancestry: str, prepared: _CpraPanel | None = None
 ) -> _Panel:
@@ -584,28 +601,26 @@ def _enumerate_panel(
     panel_alids: set[str] = set()
     ceded: dict[Path, frozenset[str]] = {}
     placement = PanelPlacement(cpra=prepared is not None)
-    for chrom in list_chromosomes(ld_dir, ancestry):
-        blocks = (
-            list_all_blocks(ld_dir, ancestry, chrom)
-            if prepared is None
-            else list(cpra_blocks(
-                prepared.directory, ld_dir, ancestry, chrom, prepared.genome.handle
-            ))
-        )
-        for block in blocks:
-            tsv_paths.append(block.tsv_path)
-            panel_alids.update(alid for alid in block.alids if alid is not None)
-            placement.add(block)
-        at_end = ceded_at_end(blocks)
-        ceded.update(
-            (block.tsv_path, at_end[block.block_id]) for block in blocks if block.block_id in at_end
-        )
+    with (
+        nullcontext() if prepared is None else open_panel_indel_reference(ld_dir / ancestry)
+    ) as indel_reference:
+        for blocks in _blocks_by_chromosome(ld_dir, ancestry, prepared, indel_reference):
+            for block in blocks:
+                tsv_paths.append(block.tsv_path)
+                panel_alids.update(alid for alid in block.alids if alid is not None)
+                placement.add(block)
+            at_end = ceded_at_end(blocks)
+            ceded.update(
+                (block.tsv_path, at_end[block.block_id]) for block in blocks
+                if block.block_id in at_end
+            )
+        record = placement.record(indel_reference)
     print(
         f"LD panel: {len(tsv_paths):,} blocks, {len(panel_alids):,} panel variants, "
         f"{sum(map(len, ceded.values())):,} at an endpoint two blocks share"
     )
     placement.log(ld_dir, ancestry)
-    return _Panel(tsv_paths, panel_alids, ceded, placement.record(), placement.blocks)
+    return _Panel(tsv_paths, panel_alids, ceded, record, placement.blocks)
 
 
 def _union_variant_table(
@@ -802,8 +817,8 @@ def _reference_eaf(axis: _UnionAxis, ld_dir: Path, ancestry: str) -> np.ndarray 
     directory = axis.prepared_dir
     if directory is None:
         return panel_reference_eaf(ld_dir, ancestry, axis.merged_variants)
-    blocks = (read_prepared_block(prepared_block_path(directory, tsv)) for tsv in axis.tsv_paths)
-    return available_reference_eaf(cpra_reference_eaf(axis.new_alid_to_idx, blocks))
+    snapshots = (prepared_block_path(directory, tsv) for tsv in axis.tsv_paths)
+    return available_reference_eaf(cpra_reference_eaf(axis.new_alid_to_idx, snapshots))
 
 
 def _merge_checkpoint_fills(
@@ -1170,7 +1185,9 @@ def _run_completion(
         source_format_version = _checked_dense_source(manifest, src)
         print(f"Source store: {manifest.store_id} / {manifest.release_id}")
 
-        prepared = None if genome is None else _CpraPanel(checkpoint_dir / "cpra-panel", genome)
+        prepared = (
+            None if genome is None else _CpraPanel(checkpoint_dir / PREPARED_PANEL_DIR, genome)
+        )
         with _completion_phase(timer, AXIS_PHASE):
             axis = _build_union_axis(src, staged, ld_dir, ancestry, impute_analysis_ids, prepared)
         src_root = source.arrays(mode="r")

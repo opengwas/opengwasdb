@@ -32,7 +32,9 @@ import queue
 import threading
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from decimal import Context, Decimal, localcontext
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -244,8 +246,7 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
-@lru_cache(maxsize=8)
-def _open_indel_reference(path: str) -> _IndelReference:
+def _read_indel_reference(path: str) -> _IndelReference:
     """The table at ``path``, once its provenance is found and its checksum
     matches the one the provenance records. A table that cannot say what
     evidence settled it, or is not the table its provenance describes, would
@@ -272,19 +273,48 @@ def _open_indel_reference(path: str) -> _IndelReference:
     return _IndelReference(pysam.TabixFile(path), digest, provenance)
 
 
-# An opened table is its process's own. A block pool forks after the parent has
+# Legacy completion reads its panel in the block pool. A pool forks after the parent has
 # read the table, and a child reading through the parent's handle shares one file
 # offset with the parent and every other child, so their fetches read each other's
 # bytes: a fetch fails, splits a line, or ends early and leaves indels unplaced.
+_open_indel_reference = lru_cache(maxsize=8)(_read_indel_reference)
 os.register_at_fork(after_in_child=_open_indel_reference.cache_clear)
 
 
+class PanelIndelReference:
+    """One CPRA preparation's indel-reference table, opened only if a block uses it."""
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self._opened: _IndelReference | None = None
+
+    def read(self) -> _IndelReference:
+        if self._opened is None:
+            assert self.path is not None
+            self._opened = _read_indel_reference(str(self.path))
+        return self._opened
+
+    def close(self) -> None:
+        if self._opened is not None:
+            self._opened.tabix.close()
+            self._opened = None
+
+
+@contextmanager
+def open_panel_indel_reference(ancestry_dir: Path) -> Iterator[PanelIndelReference]:
+    """Keep placement and provenance on one handle even if a path is reused between runs."""
+    reference = PanelIndelReference(indel_reference_table(ancestry_dir))
+    try:
+        yield reference
+    finally:
+        reference.close()
+
+
 def _table_references(
-    table: Path, chrom: str, start_bp: int, end_bp: int
+    tabix: pysam.TabixFile, chrom: str, start_bp: int, end_bp: int
 ) -> dict[IndelKey, str]:
     """``key -> reference`` for the settled indels the table holds in one
     block's extent."""
-    tabix = _open_indel_reference(str(table)).tabix
     if chrom not in tabix.contigs:
         return {}
     settled: dict[IndelKey, str] = {}
@@ -400,7 +430,9 @@ class PanelPlacement:
         self.unplaced_indels.update(block.unplaced_indels)
         self.unplaced_snvs.update(block.unplaced_snvs)
 
-    def record(self) -> dict[str, dict[str, object]]:
+    def record(
+        self, indel_reference: PanelIndelReference | None = None
+    ) -> dict[str, dict[str, object]]:
         """The completion record's two entries. ``panel_indels``: where the
         references came from, each table read (with its checksum and
         provenance), the indels read and placed, and, per reason, those not
@@ -412,7 +444,9 @@ class PanelPlacement:
         return {
             "panel_indels": {
                 "reference_from": source,
-                "tables": [indel_reference_record(table) for table in sorted(self.tables)],
+                "tables": [
+                    indel_reference_record(table, indel_reference) for table in sorted(self.tables)
+                ],
                 "n_indels": self.n_indels,
                 "n_placed": self.n_placed,
                 "unplaced": dict(self.unplaced_indels),
@@ -441,10 +475,14 @@ class PanelPlacement:
             )
 
 
-def indel_reference_record(table: Path) -> dict[str, object]:
+def indel_reference_record(
+    table: Path, indel_reference: PanelIndelReference | None = None
+) -> dict[str, object]:
     """What a completion records of the indel-reference table it read: its path,
     checksum, counts and revision, once its provenance vouches for it."""
-    opened = _open_indel_reference(str(table))
+    opened = (
+        _open_indel_reference(str(table)) if indel_reference is None else indel_reference.read()
+    )
     return {
         "path": str(table),
         "sha256": opened.sha256,
@@ -473,6 +511,7 @@ class _BlockTable:
 
     snp_ids: list[str]
     eaf: np.ndarray
+    eaf_text: list[str]
     min_bp: int
     max_bp: int
     effect: list[str] | None
@@ -507,9 +546,11 @@ def _read_block_tsv(tsv_path: Path) -> _BlockTable:
         names = set(reader.fieldnames or ())
         rows = list(reader)
     bps = [_int_or_zero(row.get("BP")) for row in rows] or [0]
+    eaf_text = [row.get("EAF") or "" for row in rows]
     return _BlockTable(
         snp_ids=[row["SNP"] for row in rows],
-        eaf=np.array([_float_or_nan(row.get("EAF")) for row in rows], dtype=np.float64),
+        eaf=np.array([_float_or_nan(cell) for cell in eaf_text], dtype=np.float64),
+        eaf_text=eaf_text,
         min_bp=min(bps),
         max_bp=max(bps),
         effect=_optional_column(rows, names, "EA"),
@@ -580,12 +621,13 @@ def _block_alleles(
     source = _reference_source(table, indel_table)
     settled: Mapping[IndelKey, str] = {}
     if source == "table" and indel_table is not None:
-        settled = _table_references(indel_table, chrom, table.min_bp, table.max_bp)
+        tabix = _open_indel_reference(str(indel_table)).tabix
+        settled = _table_references(tabix, chrom, table.min_bp, table.max_bp)
     return _tallied([_place_row(table, i, settled) for i in range(len(table.snp_ids))], source)
 
 
 def cpra_block_alleles(
-    table: _BlockTable, chrom: str, indel_table: Path | None, genome: ReferenceSequence
+    table: _BlockTable, chrom: str, indel_reference: PanelIndelReference, genome: ReferenceSequence
 ) -> _BlockAlleles:
     """Each row's CPRA, and whether its `EA` is its CPRA's REF (`_cpra_row`): the panel keys a
     0.4.0 source is completed with (store-format §13, "Completing a 0.4.0 release"; ADR 0108 §7,
@@ -594,10 +636,12 @@ def cpra_block_alleles(
     complemented (`LDBlock.oriented_eigenvectors`, `eaf_for_a1`), so both are for ALT, as a
     0.4.0 Store's statistics are. One indel spelt two ways, by the panel and a source, is one
     CPRA, so completion unions it and never imputes it beside the observed one."""
-    source = _reference_source(table, indel_table)
+    source = _reference_source(table, indel_reference.path)
     settled: Mapping[IndelKey, str] = {}
-    if source == "table" and indel_table is not None:
-        settled = _table_references(indel_table, chrom, table.min_bp, table.max_bp)
+    if source == "table":
+        settled = _table_references(
+            indel_reference.read().tabix, chrom, table.min_bp, table.max_bp
+        )
     rows = [_cpra_row(table, i, settled, genome) for i in range(len(table.snp_ids))]
     return _tallied(rows, source, (CPRA_INDEL_UNPLACED_REASONS, CPRA_SNV_UNPLACED_REASONS))
 
@@ -798,7 +842,10 @@ def panel_indel_frequencies(ld_dir: str | Path, ancestry: str) -> dict[str, floa
     return frequencies
 
 
-def load_block(tsv_path: Path, *, genome: ReferenceSequence | None = None) -> LDBlock | None:
+def load_block(
+    tsv_path: Path, *, genome: ReferenceSequence | None = None,
+    indel_reference: PanelIndelReference | None = None,
+) -> LDBlock | None:
     """Load one LD block from its TSV path. Returns None if unreadable/incomplete.
 
     With a `genome` (the Byte Genome a 0.4.0 source names), each row is keyed by its CPRA and
@@ -830,12 +877,7 @@ def load_block(tsv_path: Path, *, genome: ReferenceSequence | None = None) -> LD
 
     chrom = tsv_path.parent.name
     _one_ploidy_zone(tsv_path, chrom, table)
-    indel_table = indel_reference_table(tsv_path.parent.parent)
-    alleles = (
-        _block_alleles(table, chrom, indel_table)
-        if genome is None
-        else cpra_block_alleles(table, chrom, indel_table, genome)
-    )
+    alleles = _settle_block(table, tsv_path, genome, indel_reference)
     return LDBlock(
         block_id=f"{chrom}/{tsv_path.stem}",
         chrom=chrom,
@@ -854,10 +896,38 @@ def load_block(tsv_path: Path, *, genome: ReferenceSequence | None = None) -> LD
         n_indels_placed=alleles.n_placed,
         unplaced_indels=alleles.unplaced_indels,
         unplaced_snvs=alleles.unplaced_snvs,
-        oriented_eaf=(
-            None if genome is None else np.where(alleles.flipped, 1.0 - table.eaf, table.eaf)
-        ),
+        oriented_eaf=None if genome is None else _cpra_alt_eaf(table, alleles.flipped),
     )
+
+
+def _settle_block(
+    table: _BlockTable, path: Path, genome: ReferenceSequence | None,
+    indel_reference: PanelIndelReference | None,
+) -> _BlockAlleles:
+    chrom = path.parent.name
+    ancestry_dir = path.parent.parent
+    if genome is None:
+        return _block_alleles(table, chrom, indel_reference_table(ancestry_dir))
+    with (
+        open_panel_indel_reference(ancestry_dir)
+        if indel_reference is None else nullcontext(indel_reference)
+    ) as reference:
+        return cpra_block_alleles(table, chrom, reference, genome)
+
+
+def _cpra_alt_eaf(table: _BlockTable, flipped: np.ndarray) -> np.ndarray:
+    # Binary subtraction near 1 can round a rare ALT differently from the
+    # same ALT written directly in another block. Complement the input text first.
+    eaf = np.where(flipped, 1.0 - table.eaf, table.eaf)
+    rows = np.flatnonzero(flipped & np.isfinite(table.eaf) & (table.eaf != 0))
+    # Leave room for the leading fractional places of a binary64-sized correction
+    # when the TSV spells the frequency in scientific notation.
+    precision = max(28, max(map(len, table.eaf_text), default=0) + 17)
+    with localcontext(Context(prec=precision)):
+        one = Decimal(1)
+        for row in rows:
+            eaf[row] = float(one - Decimal(table.eaf_text[row]))
+    return eaf
 
 
 def _one_ploidy_zone(tsv_path: Path, chrom: str, table: _BlockTable) -> None:

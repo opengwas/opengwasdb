@@ -2985,14 +2985,13 @@ samples, whose archives carry the time they were written, takes a new one.
 Measured with 16 reading threads: the HGDP+1kGP EUR panel (37 GB, 2,717 files) takes
 5 s with its files cached, and the UKB EUR panel (337 GB, 4,074 files) 42 s.
 
-Completion records the panel before it reads it: `build_params.json` of a Dense
-or Ragged checkpoint is written first, and the digest is added to it atomically
-once computed. A resumed completion reads the panel again and refuses where its
-digest is not the checkpoint's. A checkpoint with no digest was written before
-#327 or interrupted while the panel was read: it is refused where it holds a
-completed block, which no panel can be shown to have produced, and otherwise
-(no block done, so nothing to mix) the resume reads the panel and records its
-digest. A Hybrid keeps no checkpoint of its own.
+Dense resolves the supplied panel root once and uses that root for hashing and
+all block reads. The `build_params.json` of a Dense or Ragged checkpoint is
+written first, and the digest is added to it atomically once computed. Resume
+verifies the recorded digest against the panel. A checkpoint with no digest
+can recover by hashing and recording the panel while it contains neither
+prepared CPRA snapshots nor completed fills. Either artifact needs the digest
+of the panel that produced it. A Hybrid keeps no checkpoint of its own.
 
 `completion.ld_panel` (§20.0) judges the fields on a completed release.
 

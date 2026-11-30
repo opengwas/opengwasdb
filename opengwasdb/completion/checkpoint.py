@@ -56,9 +56,11 @@ def is_long(encoded: bytes) -> bool:
 #: each such fill was for, and cannot be read right.
 CHECKPOINT_FORMAT = 3
 
-#: CPRA fills require the verified sequence, immutable source identity and
-#: panel digest under which the prepared block files and fills were written.
-CPRA_CHECKPOINT_FORMAT = 4
+#: Format 5 stores the prepared CPRA keys separately from other block metadata.
+#: Format 4 could settle indels through a stale cached table and subtract rounded
+#: frequencies. A panel digest alone cannot verify those earlier results.
+CPRA_CHECKPOINT_FORMAT = 5
+PREPARED_PANEL_DIR = "cpra-panel"
 
 
 def cpra_checkpoint_inputs(
@@ -86,7 +88,7 @@ def require_same_cpra_inputs(
     genome: CompletionGenome | None,
 ) -> None:
     """Refuse old CPRA checkpoints and mismatched sources before resuming any writes."""
-    if genome is None and params.get("checkpoint_format") != CPRA_CHECKPOINT_FORMAT:
+    if genome is None and "checkpoint_format" not in params:
         return
     if genome is None or params.get("checkpoint_format") != CPRA_CHECKPOINT_FORMAT:
         raise ValueError(
@@ -170,11 +172,7 @@ def checkpointed_panel(checkpoint_dir: Path) -> PanelIdentity:
 
 
 def require_same_panel(checkpoint_dir: Path, params: dict[str, Any]) -> None:
-    """Refuse to resume a checkpoint against any panel but the one it was started
-    with: whose digest is not the panel's now, or that recorded none while blocks were
-    completed under a panel it cannot name. Blocks completed under one panel must not be
-    resumed beside blocks of another. A run interrupted while it read the panel has
-    completed no block, so there is nothing to mix: the digest is read and recorded now."""
+    """Verify the recorded panel or repair its digest if preparation has yet to start."""
     expected = params.get("ld_panel_digest")
     recorded = "ld_panel_path" in params  # a checkpoint before #327 names no panel but ld_dir
     source = PanelSource(
@@ -183,10 +181,12 @@ def require_same_panel(checkpoint_dir: Path, params: dict[str, Any]) -> None:
     )
     check_panel_has_chromosomes(params["ld_dir"], source.ancestry)
     if not expected:
-        if any((Path(checkpoint_dir) / "blocks").glob("*.npz")):
+        fills = (checkpoint_dir / "blocks").glob("*.npz")
+        prepared = (checkpoint_dir / PREPARED_PANEL_DIR).glob("*/*.npz")
+        if any(fills) or any(prepared):
             raise ValueError(
-                "this checkpoint records no digest of its LD panel (one written before the "
-                "panel was recorded) and holds completed blocks, so it cannot be shown to "
+                "this checkpoint records no digest of its LD panel and holds prepared "
+                "snapshots or completed blocks, so it cannot be shown to "
                 "resume against the same panel. Restart the completion with --overwrite"
             )
         start_checkpoint(checkpoint_dir, params, source, read_from=params["ld_dir"])

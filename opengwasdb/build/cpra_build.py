@@ -103,10 +103,13 @@ def open_cpra_build(path: str | Path) -> CpraBuild:
             f"formed on {CPRA_ASSEMBLY} only (spec §4.0)"
         )
     log.info("Byte Genome %s: verifying its bytes against its sidecar", path)
-    genome.verify()
-    # The hashes of the bytes just verified, from the handle: never a second read of the
-    # sidecar, which could have changed since the handle read it.
-    return CpraBuild(genome, Path(path), genome.digest(), genome.data_sha256())
+    try:
+        genome.verify()
+        # The verified handle owns the hashes. Reading the sidecar again might see a replacement.
+        return CpraBuild(genome, Path(path), genome.digest(), genome.data_sha256())
+    except BaseException:
+        genome.close()
+        raise
 
 
 def admission_entry(counts: Iterable[AdmissionCounts]) -> dict[str, Any]:

@@ -34,7 +34,11 @@ import pytest
 from ogquery.genome import ByteGenome, ByteGenomeMismatch, sidecar_path, write_byte_genome
 from ogquery.release import open_release
 
-from opengwasdb.completion.checkpoint import checkpoint_dir_for
+from opengwasdb.completion.checkpoint import (
+    CPRA_CHECKPOINT_FORMAT,
+    PREPARED_PANEL_DIR,
+    checkpoint_dir_for,
+)
 from opengwasdb.completion.genome import (
     ByteGenomeNotTheSources,
     ByteGenomeRequired,
@@ -42,7 +46,7 @@ from opengwasdb.completion.genome import (
     OlderSourceRefused,
     completion_genome,
 )
-from opengwasdb.completion.ld_panel import PanelSource
+from opengwasdb.completion.ld_panel import PanelSource, panel_digest
 from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.layouts.dense.complete import complete_dense_store, resume_dense_completion
 from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
@@ -51,6 +55,7 @@ from opengwasdb.store.open import open_store
 from opengwasdb.validation.validate import validate_store
 from tests.cpra_genome import contig, write_genome
 from tests.test_cpra_builds import _EXPECTED, _HG19_ROWS, build_study
+from tests.test_panel_indels import _compress_and_index
 from tests.test_validation_cpra import _unaligned_indel, _wrong_ref, messages
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
@@ -78,14 +83,16 @@ def write_panel(root: Path) -> Path:
 
 
 def _write_panel_block(
-    root: Path, name: str, rows: list[tuple[str, int, str, float, str]]
+    root: Path, name: str, rows: list[tuple[str, int, str, float | str, str]],
+    *, with_ref: bool = True,
 ) -> None:
     block_dir = root / "EUR" / "1"
     block_dir.mkdir(parents=True, exist_ok=True)
-    lines = ["CHR\tSNP\tOA\tEA\tEAF\tBP\tREF"]
+    lines = ["CHR\tSNP\tOA\tEA\tEAF\tBP" + ("\tREF" if with_ref else "")]
     for snp, bp, ea, eaf, ref in rows:
         a, b = snp.split(":")[2:]
-        lines.append(f"1\t{snp}\t{b if ea == a else a}\t{ea}\t{eaf}\t{bp}\t{ref}")
+        line = f"1\t{snp}\t{b if ea == a else a}\t{ea}\t{eaf}\t{bp}"
+        lines.append(line + (f"\t{ref}" if with_ref else ""))
     (block_dir / f"{name}.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
     values, vectors = np.linalg.eigh(np.ones((len(rows), len(rows))))
     np.savez_compressed(
@@ -278,10 +285,11 @@ def test_a_resumed_0_4_0_completion_verifies_its_genome_again_and_writes_the_sam
         (checkpoint.checkpoint_dir_for(dst) / "build_params.json").read_text(encoding="utf-8")
     )
     assert params["byte_genome"] == str(genome.resolve())
-    assert params["checkpoint_format"] == 4
+    assert params["checkpoint_format"] == CPRA_CHECKPOINT_FORMAT
     expected_digest = _manifest(source)["cpra_normal_form"]["sequence"]["digest"]
     assert params["byte_genome_digest"] == expected_digest
     assert params["source_identity"]["release_id"] == _manifest(source)["release_id"]
+    _assert_old_checkpoint_refused(checkpoint.checkpoint_dir_for(dst), params)
     monkeypatch.setattr("opengwasdb.layouts.dense.complete.write_block_checkpoint", original)
     monkeypatch.chdir(tmp_path.parent)
     resume_dense_completion(checkpoint.checkpoint_dir_for(dst))
@@ -290,6 +298,17 @@ def test_a_resumed_0_4_0_completion_verifies_its_genome_again_and_writes_the_sam
     for cpra, (z, se, eaf) in _IMPUTED.items():
         assert cells[cpra][1:4] == pytest.approx((z, se, eaf), abs=2e-3), cpra
     assert _manifest(dst)["format_version"] == "0.4.0"
+
+
+def _assert_old_checkpoint_refused(checkpoint: Path, params: dict[str, Any]) -> None:
+    path = checkpoint / "build_params.json"
+    original = path.read_bytes()
+    path.write_text(json.dumps({**params, "checkpoint_format": 4}))
+    before = _checkpoint_bytes(checkpoint)
+    with pytest.raises(ValueError, match="current CPRA checkpoint format"):
+        resume_dense_completion(checkpoint)
+    assert _checkpoint_bytes(checkpoint) == before
+    path.write_bytes(original)
 
 
 def test_a_0_4_0_source_without_a_byte_genome_is_refused_before_anything_is_written(
@@ -440,22 +459,147 @@ def test_a_second_completion_cannot_close_the_first_completions_mapping(
         assert first.handle.fetch("1", 100_002, 100_003) == "T"
 
 
-def test_shared_cpras_keep_only_unambiguous_alt_frequencies(
+def test_failed_genome_verification_closes_the_mapping(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    invalid, _ = _bad_genome("invalid", genome, tmp_path)
+    assert invalid is not None
+    with ByteGenome.open(invalid) as opened:
+        assert opened.fetch("1", 100_002, 100_003) == "T"
+        monkeypatch.setattr(ByteGenome, "open", staticmethod(lambda path: opened))
+        with (
+            pytest.raises(ByteGenomeMismatch) as failed,
+            completion_genome(open_store(source).manifest, invalid, source="source"),
+        ):
+            pytest.fail("verification accepted bytes written for another sidecar")
+        assert failed.value.__traceback__ is not None
+        with pytest.raises(ValueError, match="byte genome is closed"):
+            opened.fetch("1", 100_002, 100_003)
+
+
+def test_fresh_completion_hashes_the_resolved_panel_even_if_the_link_moves(
     source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Both copies of 100021 imply ALT EAF 0.2 (EA=G at 0.2, EA=A at 0.8).
+    from opengwasdb.layouts.dense import complete
+
+    other = tmp_path / "other-panel"
+    _write_panel_block(other, _BLOCK, _PANEL[:-1])
+    expected = panel_digest(panel, "EUR")
+    assert panel_digest(other, "EUR") != expected
+    link = tmp_path / "ld-panel"
+    link.symlink_to(panel, target_is_directory=True)
+    check = complete.check_panel_has_chromosomes
+
+    def retarget(ld_dir, ancestry):
+        link.unlink()
+        link.symlink_to(other, target_is_directory=True)
+        check(ld_dir, ancestry)
+
+    monkeypatch.setattr(complete, "check_panel_has_chromosomes", retarget)
+    monkeypatch.chdir(tmp_path)
+    _project_on_the_first_eigenvector(monkeypatch)
+    dst = tmp_path / "linked"
+    panel_source = PanelSource("./ld-panel/", "EUR")
+    complete_dense_store(source, dst, panel_source, byte_genome=genome)
+    provenance = _manifest(dst)["provenance"]["completion"]
+    assert provenance["panel_snvs_unplaced"]["allele_not_reference"] == 1
+    assert provenance["ld_panel_path"] == "./ld-panel/"
+    assert provenance["ld_panel_digest"] == expected
+
+
+def test_a_second_completion_reads_replaced_indel_evidence(
+    source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _project_on_the_first_eigenvector(monkeypatch)
+    _write_panel_block(panel, _BLOCK, _PANEL, with_ref=False)
+    published = panel / "EUR"
+    _write_indel_evidence(published, "AA", "settled_agree")
+    first = tmp_path / "first"
+    _complete(source, first, panel, genome)
+    first_record = _manifest(first)["provenance"]["completion"]
+    assert first_record["panel_indels"]["n_placed"] == 1
+    [old_table] = first_record["panel_indels"]["tables"]
+
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    _write_indel_evidence(replacement, ".", "no_evidence")
+    for file in replacement.iterdir():
+        file.replace(published / file.name)
+    second = tmp_path / "second"
+    _complete(source, second, panel, genome)
+    second_record = _manifest(second)["provenance"]["completion"]
+    assert second_record["ld_panel_digest"] != first_record["ld_panel_digest"]
+    [new_table] = second_record["panel_indels"]["tables"]
+    assert new_table["sha256"] != old_table["sha256"]
+    assert second_record["panel_indels"]["n_placed"] == 0
+    assert second_record["panel_indels"]["unplaced"]["no_reference"] == 1
+
+
+def _write_indel_evidence(directory: Path, ref: str, outcome: str) -> None:
+    plain = directory / "indel_reference.tsv"
+    plain.write_text(f"1\t100005\tA\tAA\t{ref}\t{outcome}\n")
+    _compress_and_index(plain)
+
+
+@pytest.mark.parametrize(("alt", "ref"), [(0.2, 0.8), ("0.0000000001", "0.9999999999")])
+def test_shared_cpras_keep_only_unambiguous_alt_frequencies(
+    alt: float | str, ref: float | str, source: Path, panel: Path, genome: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Both copies of 100021 imply the same ALT EAF in the input text.
     # At 100016 the first block implies ALT EAF 0.8 and this one 0.6.
+    _write_panel_block(panel, _BLOCK, [
+        (snp, bp, ea, alt if bp == 100_021 else eaf, reference)
+        for snp, bp, ea, eaf, reference in _PANEL
+    ])
     _write_panel_block(panel, "100016-100021", [
         ("1:100016:A:G", 100_016, "G", 0.6, ""),
-        ("1:100021:A:G", 100_021, "A", 0.8, ""),
+        ("1:100021:A:G", 100_021, "A", ref, ""),
     ])
     _project_on_the_first_eigenvector(monkeypatch)
     dst = tmp_path / "shared"
     _complete(source, dst, panel, genome, options=CompletionOptions(n_workers=2))
     cells = _cells(dst)
-    assert cells["1:100021:A:G"][3:] == pytest.approx((0.2, 1))
+    assert cells["1:100021:A:G"][3:] == (float(np.float32(alt)), 1)
     assert cells["1:100016:A:G"][4] == 1
     assert np.isnan(cells["1:100016:A:G"][3])
+
+
+@pytest.mark.parametrize("with_fills", [False, True])
+def test_missing_panel_digest_refuses_recovery_of_prepared_or_completed_blocks(
+    with_fills: bool, source: Path, panel: Path, genome: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _project_on_the_first_eigenvector(monkeypatch)
+    dst = _old_destination(tmp_path / "recover")
+    checkpoint = checkpoint_dir_for(dst)
+    stop_at = "_stream_completed_arrays" if with_fills else "write_block_checkpoint"
+
+    def interrupt(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("interrupted completion")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(f"opengwasdb.layouts.dense.complete.{stop_at}", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted completion"):
+            _complete(source, dst, panel, genome, options=CompletionOptions(overwrite=True))
+    assert list((checkpoint / PREPARED_PANEL_DIR).glob("*/*.npz"))
+    assert bool(list((checkpoint / "blocks").glob("*.npz"))) == with_fills
+    path = checkpoint / "build_params.json"
+    params = json.loads(path.read_text())
+    del params["ld_panel_digest"]
+    path.write_text(json.dumps(params))
+    before = _checkpoint_bytes(checkpoint)
+    with pytest.raises(ValueError, match="records no digest"):
+        resume_dense_completion(checkpoint)
+    assert _checkpoint_bytes(checkpoint) == before
+    assert (dst / "previous-release").read_bytes() == b"published"
+
+
+def _checkpoint_bytes(directory: Path) -> dict[Path, bytes | None]:
+    return {
+        path.relative_to(directory): path.read_bytes() if path.is_file() else None
+        for path in directory.rglob("*")
+    }
 
 
 def test_the_panel_settles_each_row_once_across_worker_reads_and_resume(
