@@ -832,14 +832,17 @@ def chained(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict
     SOURCE's blank (`blank`) may be a dispute its build withheld, and the row SOURCE and I1
     name two ways (`twice`) is withheld by the first merge: a union of B, I1 and I2 never
     takes I2's name at either (it withholds the first, and keeps B's first-come name at
-    the second, against which a blank is difference 6 and I2's name is wrong). I2 names
-    both."""
+    the second, against which a blank is difference 6 and I2's name is wrong). I1 also
+    leaves a known blank and records two collisions, one at an I1-only ALID that a
+    drop of `f` prunes."""
     from splice_increments import build_increment
 
     from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
 
     root = tmp_path_factory.mktemp("chained")
     blank, twice = list(NAMED)[1], panel_rows()[12].alid
+    known_blank, pruned = (r.alid for r in I_ONLY)
+    collision = panel_rows()[-2].alid
     recorded = _manifest(splice_seed)["provenance"]["build_inputs"]
     source = _renamed(splice_seed, root / "b", {twice: "rs800000001"})
     _make_legacy(source)
@@ -848,20 +851,24 @@ def chained(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict
         "attested_by": "the owner", "evidence": ["records/build.json"]}
     subsets = {SUBSET: SubsetInput(subset_list(splice_seed.parent), "skip")}
     names, chain = {blank: "rs900000002", twice: "rs800000002"}, source
-    increments = []
-    for step, analysis_id in enumerate(("f", "m"), start=1):
-        increments.append(build_increment(
-            root / f"i{step}", chain, {analysis_id: increment_rows()["f"]},
-            ancestry={analysis_id: "EUR"},
-            names={(analysis_id, alid): name for alid, name in names.items()},
-            on_rsid_conflict="drop", source_record=attested))
-        if step == 1:
-            chain = root / "s1.opengwasdb"
-            splice_release(source, chain, add=increments[0], ld_stores=EUR,
-                           indexed_subsets=subsets, source_record=attested)
-    return {"s1": chain, "i2": increments[1], "blank": blank, "twice": twice,
+    rows = increment_rows()
+    i1 = build_increment(
+        root / "i1", source, {"f": rows["f"], "g": [r for r in rows["g"] if r.alid != pruned]},
+        ancestry={"f": "EUR", "g": "EUR"},
+        names={("f", alid): name for alid, name in names.items()},
+        on_rsid_conflict="drop", source_record=attested)
+    i1 = _planted_collisions(i1, root / "recorded-i1", {collision, pruned}, blank=known_blank)
+    chain = root / "s1.opengwasdb"
+    splice_release(source, chain, add=i1, ld_stores=EUR,
+                   indexed_subsets=subsets, source_record=attested)
+    i2 = build_increment(
+        root / "i2", chain, {"m": rows["f"]}, ancestry={"m": "EUR"},
+        names={("m", alid): name for alid, name in names.items()},
+        on_rsid_conflict="drop", source_record=attested)
+    return {"s1": chain, "i1": i1, "i2": i2, "blank": blank, "twice": twice,
+            "known_blank": known_blank, "collision": collision, "pruned": pruned,
             "splice": lambda destination: splice_release(
-                chain, destination, add=increments[1], ld_stores=EUR,
+                chain, destination, add=i2, ld_stores=EUR,
                 indexed_subsets=subsets, source_record=attested),
             "drop": lambda destination, ids: splice_release(
                 chain, destination, drop=ids, ld_stores=EUR, indexed_subsets=subsets)}
@@ -877,12 +884,33 @@ def test_a_chained_splice_keeps_what_a_legacy_source_could_not_tell_apart(
 
     disputes = _manifest(chained["s1"])["provenance"]["build_inputs"]["rsid_disputes"]
     assert disputes == {"n_keys": None, "alids": [chained["twice"]], "kept_unknown": True}
+    _check_chained_collision_inputs(chained)
     spliced = tmp_path / "s2.opengwasdb"
     chained["splice"](spliced)
     with closing(open_store(spliced).variant_axis(aliases=False)) as axis:
         held = {record.alid: record.rsid for record in axis.records()}
     assert (held[chained["blank"]], held[chained["twice"]]) == (None, None)
     assert _manifest(spliced)["provenance"]["build_inputs"]["rsid_disputes"] == disputes
+    source_names = _source_names(spliced)
+    assert source_names[chained["known_blank"]] == chained["known_blank"]
+    assert source_names[chained["collision"]] is None
+    assert source_names[chained["pruned"]] is None
+
+
+def _check_chained_collision_inputs(chained: dict[str, Any]) -> None:
+    """The first add carried I1's nonempty record, and I2 offers a name at each blank."""
+    i1, i2, source = (chained[key] for key in ("i1", "i2", "s1"))
+    blank, collision, pruned = (chained[key] for key in ("known_blank", "collision", "pruned"))
+    i1_record, source_record = _record(i1), _record(source)
+    assert _record_alids(i1, i1_record.collided) == {collision, pruned}
+    assert _record_alids(source, source_record.collided) == {collision, pruned}
+    assert source_record.known is not None
+    assert _record_alids(source, source_record.known) == {blank, pruned}
+    assert _source_names(source)[blank] is None
+    offered = _source_names(i2)
+    assert [offered[alid] for alid in (blank, collision, pruned)] == [blank, collision, pruned]
+    # This is an off-panel association, so it records an observation for f.
+    assert blank in _answer(source, "f")
 
 
 def test_a_drop_keeps_a_records_unknown_kept_rows(
@@ -891,9 +919,17 @@ def test_a_drop_keeps_a_records_unknown_kept_rows(
     """A drop changes no name, so the record it writes says what SOURCE's said: its
     variants, and that its kept rows' disputes are unknown; only the key count is
     unknown too (#522 fix round 9, 3)."""
-    run = chained["drop"](tmp_path / "dropped.opengwasdb", ["f"])
+    run = chained["drop"](tmp_path / "dropped.opengwasdb", ["e", "f"])
     assert _manifest(run.destination)["provenance"]["build_inputs"]["rsid_disputes"] == {
         "n_keys": None, "alids": [chained["twice"]], "kept_unknown": True}
+    assert chained["pruned"] in run.report["variants_removed"]
+    record = _record(run.destination)
+    assert record.known is not None
+    assert _record_alids(run.destination, record.known) == {chained["known_blank"]}
+    assert _record_alids(run.destination, record.collided) == {chained["collision"]}
+    before = _record(chained["s1"])
+    assert _record_alids(chained["s1"], before.known[:1]) == {chained["known_blank"]}
+    assert before.known[0] != record.known[0], "the kept known row must move"
 
 
 def test_a_merge_that_reads_an_incomplete_record_as_complete_fails_the_proof(
@@ -1294,6 +1330,13 @@ def _record_alids(release: Path, rows: Any) -> set[str]:
         return {r.alid for r in axis.records() if r.variant_index in held}
 
 
+def _source_names(release: Path) -> dict[str, str | None]:
+    from opengwasdb.store import open_store
+
+    with closing(open_store(release).variant_axis(aliases=False)) as axis:
+        return {r.alid: r.source_alid for r in axis.records()}
+
+
 def _rewritten_sources(release: Path, directory: Path,
                        sources: dict[str, str | None]) -> tuple[Path, list[Any]]:
     """A copy of `release` whose rows of `sources` name those source_alids, through the
@@ -1313,12 +1356,15 @@ def _rewritten_sources(release: Path, directory: Path,
     return copy, records
 
 
-def _planted_collisions(release: Path, directory: Path, alids: set[str]) -> Path:
+def _planted_collisions(
+    release: Path, directory: Path, alids: set[str], *, blank: str | None = None,
+) -> Path:
     """A copy of `release` whose sources collided at `alids`: each written with no
     source_alid, and recorded (the sidecar and its count), as a build records them."""
     from opengwasdb.store.collisions import CollisionRecord
 
-    copy, records = _rewritten_sources(release, directory, dict.fromkeys(alids))
+    missing = alids if blank is None else alids | {blank}
+    copy, records = _rewritten_sources(release, directory, dict.fromkeys(missing))
     record = CollisionRecord.of([r.variant_index for r in records if r.alid in alids])
     record.write(copy)
     manifest = _manifest(copy)
@@ -1331,20 +1377,26 @@ def test_completion_carries_the_collision_record(splice_seed: Path, tmp_path: Pa
     """A build records its collided rows and its completion carries them, renumbered
     onto the completed axis by ALID (#522 fix rounds 10 and 11): two collisions planted
     in the seed's observed build come out at the same variants."""
-    from clump_stores import completion_panel
+    from clump_stores import Row, completion_panel
 
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.completion.options import CompletionOptions
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
 
-    alids = {panel_rows()[5].alid, panel_rows()[40].alid}
+    alids = {panel_rows()[5].alid, panel_rows()[-2].alid}
     observed = _planted_collisions(splice_seed.parent / "observed" / "observed.opengwasdb",
                                    tmp_path / "observed", alids)
-    assert _record_alids(observed, _record(observed).collided) == alids
+    original = _record(observed).collided
+    assert _record_alids(observed, original) == alids
+    extra = Row("21", 100, "A", "C", 0.0)
+    assert extra.alid not in _source_names(observed)
+    panel = completion_panel(tmp_path / "ld_panel", extra=extra)
     completed = tmp_path / "completed.opengwasdb"
     complete_hybrid_store(observed, completed,
-                          PanelSource(completion_panel(tmp_path / "ld_panel"), ancestry="EUR"),
+                          PanelSource(panel, ancestry="EUR"),
                           CompletionOptions(min_cor=0.0, release_id="carried"))
+    assert extra.alid in _source_names(completed)
+    assert _record_alids(completed, original) != alids, "a collided row must move"
     record = _record(completed)
     assert record.known is None and _record_alids(completed, record.collided) == alids
     assert _manifest(completed)["provenance"]["build_inputs"]["source_alid_collisions"] == {
