@@ -537,7 +537,7 @@ def format_stamp(target: Target) -> list[str]:
     features of 0.3.0. A newer remainder receives an upgrade warning (`_FormatStamp`).
     """
     try:
-        check_release_format_stamp(target.store)
+        check_release_format_stamp(target.store, check_collision_files=False)
     except UnsupportedFormatVersion as exc:
         return [str(exc)]
     return []
