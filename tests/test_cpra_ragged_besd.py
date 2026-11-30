@@ -12,12 +12,20 @@ import json
 from pathlib import Path
 
 import pytest
+from ogquery.cpra_query import RsidAliasWarning
+from ogquery.release import open_release
 
+from opengwasdb.admission.record import admission_record_for
 from opengwasdb.layouts.ragged.build_besd import build_ragged_from_besd
 from tests.admission_helpers import lift_collision_ledger
 from tests.besd_fixtures import write_besd_sparse_3f, write_epi, write_esi
-from tests.cpra_genome import write_genome
 from tests.cpra_stores import assert_values, dropped, manifest_drops, source_cpras, values
+from tests.dbsnp_writer_fixtures import (
+    assert_named_axis_validates,
+    dbsnp_writer_table,
+    run_ragged_writer,
+)
+from tests.dbsnp_writer_fixtures import genome as genome
 from tests.liftover_fixtures import write_collision_chain, write_two_strand_chain
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
@@ -55,18 +63,15 @@ def _file_set(directory: Path, rows: list) -> Path:
 
 def _build(tmp: Path, genome: Path | None, rows: list, build: str = "hg38") -> Path:
     store = tmp / "besd.opengwasdb"
-    build_ragged_from_besd(
-        _file_set(tmp / "source", rows), store, store_id="cpra", release_id="r1",
-        association_coverage="cis", source_build=build, store_esi_eaf=True,
-        allow_unverified_eaf=True, chain_file=write_two_strand_chain(tmp / "two.chain"),
-        byte_genome=genome,
-    )
+    args = [
+        "build-ragged-besd", str(_file_set(tmp / "source", rows)), str(store),
+        "--admission-record", str(admission_record_for(store)),
+        "--store-id", "cpra", "--release-id", "r1", "--association-coverage", "cis",
+        "--source-build", build, "--store-esi-eaf", "--allow-unverified-eaf",
+        "--chain-file", str(write_two_strand_chain(tmp / "two.chain")),
+    ]
+    run_ragged_writer(args, genome, tmp / "dbsnp")
     return store
-
-
-@pytest.fixture(scope="module")
-def genome(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return write_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
 
 
 @pytest.fixture(scope="module")
@@ -91,12 +96,25 @@ def test_a_besd_build_counts_each_row_that_forms_no_cpra(besd: Path) -> None:
     assert manifest_drops(besd) == {"allele_not_reference": 1}
 
 
-def test_a_besd_build_stamps_0_4_0_and_writes_no_0_3_name(besd: Path) -> None:
+def test_a_besd_build_stamps_0_4_0_and_uses_dbsnp_names(besd: Path, genome: Path) -> None:
     manifest = json.loads((besd / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["format_version"] == "0.4.0"
     names = {path.name for path in besd.iterdir()}
     assert {"variant_cpra_utf8.npy", "variant_source_cpra_state.npy"} <= names
-    assert not {n for n in names if "alid" in n or "rsid" in n}
+    assert not {n for n in names if "alid" in n}
+    assert names.isdisjoint({"variant_rsid_bytes.npy", "variant_rsid_rows.npy"})
+    assert manifest["provenance"]["dbsnp"]["variants"] == {
+        "named": 1, "absent": 1, "disputed": 1,
+    }
+    with open_release(besd).query() as query:
+        current = query.variants(["rs14"])
+        with pytest.warns(RsidAliasWarning, match="identifier=rs101 rsid=rs14"):
+            assert query.variants(["rs101"]) == current
+        assert query.variants(["rs1", "rs2", "rs4", "rs12", "rs13"]) == {}
+    assert [(row["cpra"], row["rsid"]) for row in current.values()] == [
+        ("1:100013:C:T", "rs14"),
+    ]
+    assert_named_axis_validates(besd, genome, besd.parent / "dbsnp" / "table")
 
 
 def test_a_lifted_besd_row_names_its_source_locus(genome: Path, tmp_path: Path) -> None:
@@ -119,7 +137,7 @@ def test_a_besd_collision_ledger_names_the_ref_second_target_as_cpra(
     build_ragged_from_besd(
         prefix, store, store_id="cpra", release_id="r1", association_coverage="cis",
         source_build="hg19", chain_file=write_collision_chain(tmp_path / "collision.chain"),
-        byte_genome=genome,
+        byte_genome=genome, dbsnp=dbsnp_writer_table(tmp_path / "dbsnp", genome),
     )
     assert set(values(store)) == {"1:6001:T:G"}
     assert dropped(store) == {"p1": {"lift_collision": 2}}

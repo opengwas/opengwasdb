@@ -17,15 +17,19 @@ What the routing settles against is the routing's own (`CpraSettlement.noted`).
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ogquery.genome import FORMAT_NAME, FORMAT_VERSION, ByteGenome
 
 from opengwasdb.admission.record import ADMISSION_RULES
 from opengwasdb.admission.rules import AdmissionCounts, Reason
+
+if TYPE_CHECKING:
+    from opengwasdb.variants.dbsnp_build import BuildDbsnp
 
 log = logging.getLogger(__name__)
 
@@ -107,8 +111,37 @@ def switched_build(
 
     cpra = None if byte_genome is None else open_cpra_build(byte_genome)
     if variant_reference is not None:
-        require_reference_version(variant_reference, cpras=cpra is not None)
+        try:
+            require_reference_version(variant_reference, cpras=cpra is not None)
+        except BaseException:
+            if cpra is not None:
+                cpra.genome.close()
+            raise
     return cpra
+
+
+@contextmanager
+def named_build(
+    byte_genome: str | Path | None,
+    dbsnp: str | Path | None,
+    variant_reference: str | Path | None = None,
+) -> Iterator[tuple[CpraBuild | None, BuildDbsnp | None]]:
+    """Keep a verified 0.4.0 build reference pair open for the build (ADR 0110).
+
+    Both inputs are required together. With neither supplied, retain the
+    transitional 0.3.0 path and its Variant Reference version check.
+    """
+    from opengwasdb.variants.dbsnp import DbsnpError
+    from opengwasdb.variants.dbsnp_build import BuildDbsnp
+
+    if (byte_genome is None) != (dbsnp is None):
+        raise DbsnpError("--dbsnp and --byte-genome must be supplied together")
+    cpra = switched_build(byte_genome, variant_reference)
+    if cpra is None or dbsnp is None:
+        yield None, None
+    else:
+        with cpra.genome:
+            yield cpra, BuildDbsnp.open(dbsnp, sequence_digest=cpra.digest)
 
 
 def open_cpra_build(path: str | Path) -> CpraBuild:

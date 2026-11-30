@@ -13,12 +13,18 @@ import json
 from pathlib import Path
 
 import pytest
-from ogquery.genome import write_byte_genome
+from ogquery.release import open_release
 
-from tests.cpra_genome import write_genome
+from opengwasdb.admission.record import admission_record_for
 from tests.cpra_stores import assert_values, dropped, manifest_drops, source_cpras, values
+from tests.dbsnp_writer_fixtures import (
+    assert_named_axis_validates,
+    primary_genome,
+    run_ragged_writer,
+)
+from tests.dbsnp_writer_fixtures import genome as genome
 from tests.liftover_fixtures import STRAND_CHAIN_SIZE, write_two_strand_chain
-from tests.ssf_builds import build_ragged_from_ssf
+from tests.ssf_builds import declare_scale
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 
@@ -91,22 +97,22 @@ def _build(tmp: Path, genome: Path | None, analyses: dict[str, tuple[str, list]]
     manifest = tmp / "manifest.tsv"
     manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
     store = tmp / "ragged.opengwasdb"
-    build_ragged_from_ssf(
-        manifest, source_dir, store, store_id="cpra", release_id="r1",
-        association_coverage="cis_and_signals", allow_unverified_eaf=True,
-        chain_file=write_two_strand_chain(tmp / "two_strand.chain"), byte_genome=genome,
-    )
+    declare_scale(manifest)
+    chain = write_two_strand_chain(tmp / "two_strand.chain")
+    args = [
+        "build-ragged-ssf", str(manifest), str(source_dir), str(store),
+        "--admission-record", str(admission_record_for(store)),
+        "--store-id", "cpra", "--release-id", "r1", "--association-coverage", "cis_and_signals",
+        "--allow-unverified-eaf", "--chain-file", str(chain),
+    ]
+    run_ragged_writer(args, genome, tmp / "dbsnp")
     return store
 
 
 @pytest.fixture(scope="module")
-def genome(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return write_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
-
-
-@pytest.fixture(scope="module")
 def ragged(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return _build(tmp_path_factory.mktemp("ragged"), genome, {"a": ("hg38", _A), "b": ("hg19", _B)})
+    tmp = tmp_path_factory.mktemp("ragged")
+    return _build(tmp, genome, {"a": ("hg38", _A), "b": ("hg19", _B)})
 
 
 def test_a_ragged_ssf_build_reads_back_as_cpras_signed_for_alt(ragged: Path) -> None:
@@ -123,13 +129,25 @@ def test_a_ragged_ssf_build_records_each_source_cpra(ragged: Path) -> None:
     assert source_cpras(ragged) == _SOURCE
 
 
-def test_a_ragged_ssf_build_stamps_0_4_0_and_writes_no_0_3_name(ragged: Path) -> None:
+def test_a_ragged_ssf_build_stamps_0_4_0_and_uses_dbsnp_names(ragged: Path, genome: Path) -> None:
     manifest = json.loads((ragged / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["format_version"] == "0.4.0"
     assert manifest["cpra_normal_form"]["signed_for"] == "alt"
     names = {path.name for path in ragged.iterdir()}
     assert {"variant_cpra_utf8.npy", "variant_source_cpra_state.npy"} <= names
-    assert not {n for n in names if "alid" in n or "rsid" in n}
+    assert not {n for n in names if "alid" in n}
+    assert names.isdisjoint({"variant_rsid_bytes.npy", "variant_rsid_rows.npy"})
+    assert manifest["provenance"]["dbsnp"]["variants"] == {
+        "named": 3, "absent": 5, "disputed": 1,
+    }
+    with open_release(ragged).query() as query:
+        names_by_cpra = {
+            row["cpra"]: row["rsid"] for row in query.variants(list(_EXPECTED)).values()
+        }
+    assert names_by_cpra == dict.fromkeys(_EXPECTED) | {
+        "1:100003:T:C": "rs10", "1:100003:T:G": "rs10", "1:100013:C:T": "rs14",
+    }
+    assert_named_axis_validates(ragged, genome, ragged.parent / "dbsnp" / "table")
 
 
 def test_without_a_byte_genome_a_ragged_ssf_build_writes_0_3_0(tmp_path: Path) -> None:
@@ -144,8 +162,7 @@ def _reverse_genome(path: Path) -> Path:
     complemented): `C` but for `T` at 999,001 (hg19 1,000) and `A` at 998,001 (hg19 2,000)."""
     bases = bytearray(b"C" * STRAND_CHAIN_SIZE)
     bases[999_000], bases[998_000] = ord("T"), ord("A")
-    write_byte_genome(path, [("2", [bytes(bases)])], assembly="GRCh38", provenance={})
-    return path
+    return primary_genome(path, chr2=bytes(bases))
 
 
 def test_a_reverse_strand_lift_is_signed_for_alt_once(tmp_path: Path) -> None:
