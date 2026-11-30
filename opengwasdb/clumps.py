@@ -956,7 +956,7 @@ class ClumpRun:
     def as_dict(self) -> dict[str, Any]:
         return {
             "store": self.store, "seconds": round(self.seconds, 3), "analyses": self.analyses,
-            "clumped": self.clumped, "n_loci_5e8": self.n_loci_5e8,
+            "clumped": self.clumped, "kb": KB, "n_loci_5e8": self.n_loci_5e8,
             "n_unclumped_5e8": self.n_unclumped_5e8, "markers": self.markers,
             "not_clumped": self.not_clumped, "ld_stores": self.ld_stores,
             "ld_stores_y": self.ld_stores_y, "ld_stores_mt": self.ld_stores_mt,

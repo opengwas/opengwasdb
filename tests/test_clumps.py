@@ -22,6 +22,7 @@ from clump_stores import (
     LD_STORE,
     OFF_PANEL,
     REVERSED_INDEL,
+    build_dense,
     completion_panel,
     copied,
     require_meaningful,
@@ -491,20 +492,20 @@ def test_a_hybrid_declares_the_clumps_in_both_manifests(clumped: dict[str, Path]
 # ── the CLI ──────────────────────────────────────────────────────────────────
 
 
-def test_the_clump_command_prints_what_it_did_and_refuses_by_name(
-    built: dict[str, Path], tmp_path: Path
-) -> None:
+def test_the_clump_command_prints_what_it_did_and_refuses_by_name(tmp_path: Path) -> None:
     from typer.testing import CliRunner
 
     from opengwasdb.cli.main import app
 
-    store = copied(built["dense"], tmp_path)
+    store = build_dense(tmp_path / "dense.opengwasdb")
     done = CliRunner().invoke(app, ["clump", str(store), "--ld-store", f"EUR={LD_STORE}"])
     assert done.exit_code == 0, done.output
     run = json.loads(done.stdout)
     assert (run["analyses"], run["clumped"]) == (4, 2)
+    assert run["kb"] == SPEC_KB
     assert run["not_clumped"] == {"no_assigned_ancestry": 1, "no_ld_store": {"AFR": 1}}
     assert run["n_loci_5e8"] > 0 and run["ld_stores"]["EUR"]["kind"] == "ld_store"
+    assert run["ld_stores_mt"] == {}
 
 
 def test_the_clump_command_prints_no_total_when_nothing_was_clumped(
