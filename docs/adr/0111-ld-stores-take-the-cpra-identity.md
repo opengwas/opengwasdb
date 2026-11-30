@@ -105,8 +105,10 @@ every one of them is a deletion. 60,343 of its 119,632 variants have their A1 as
    (spec §12.1). A change, including a retargeted ancestry or chromosome link, bars reuse
    of that checkpoint even after the original panel returns. An interrupted panel digest
    can be recorded while the checkpoint is empty of prepared blocks and completed fills.
-   `complete-ragged`, Ragged
-   resume and `complete-hybrid` refuse a 0.4.0 source until their 0.4.0 completion paths exist.
+   `complete-hybrid` uses the same verified genome for Dense Component completion and
+   rebuilds the shared Variant Axis and Overflow mapping by CPRA. The shared manifest records
+   the Dense Component's panel placement counts. `complete-ragged` and Ragged resume still
+   refuse a 0.4.0 source.
 
    **Method ruling (owner, 30 Nov 2026, epic #525).** Format 0.4.0 retains the existing
    imputation method. The cubic rescaler's even terms can shift z after ALT orientation.

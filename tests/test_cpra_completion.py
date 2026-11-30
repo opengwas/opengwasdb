@@ -62,7 +62,6 @@ from opengwasdb.completion.ld_panel import (
 )
 from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.layouts.dense.complete import complete_dense_store, resume_dense_completion
-from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
 from opengwasdb.layouts.ragged.complete import complete_ragged_store, resume_ragged_completion
 from opengwasdb.model.ld_panel_files import (
     PanelInputChanged,
@@ -1417,7 +1416,7 @@ def test_a_0_3_source_under_a_0_4_completion_is_refused_by_its_format_version(
     assert not dst.exists()
 
 
-def test_ragged_and_hybrid_refuse_the_byte_genome_for_a_0_3_source_and_any_0_4_0_source(
+def test_ragged_refuses_the_byte_genome_for_a_0_3_source_and_any_0_4_0_source(
     source: Path, genome: Path, panel: Path, tmp_path: Path
 ) -> None:
     older = build_study(tmp_path / "older", None, hg19_rows=_HG19_ROWS[1:])
@@ -1426,13 +1425,12 @@ def test_ragged_and_hybrid_refuse_the_byte_genome_for_a_0_3_source_and_any_0_4_0
     saved = _saved_params(dst, saved="previous checkpoint")
     before = saved.read_bytes()
     overwrite = CompletionOptions(overwrite=True)
-    for complete in (complete_ragged_store, complete_hybrid_store):
-        with pytest.raises(OlderSourceRefused):
-            complete(older, dst, panel_source, overwrite, byte_genome=genome)
-        with pytest.raises(ByteGenomeRequired):
-            complete(source, dst, panel_source, overwrite, byte_genome=None)
-        with pytest.raises(CpraCompletionNotBuilt, match="0.4.0 Dense release only"):
-            complete(source, dst, panel_source, overwrite, byte_genome=genome)
+    with pytest.raises(OlderSourceRefused):
+        complete_ragged_store(older, dst, panel_source, overwrite, byte_genome=genome)
+    with pytest.raises(ByteGenomeRequired):
+        complete_ragged_store(source, dst, panel_source, overwrite, byte_genome=None)
+    with pytest.raises(CpraCompletionNotBuilt, match="Ragged completion of 0.4.0"):
+        complete_ragged_store(source, dst, panel_source, overwrite, byte_genome=genome)
     assert saved.read_bytes() == before
     assert (dst / "previous-release").read_bytes() == b"published"
 

@@ -121,13 +121,10 @@ def refuse_cpra_layout(
     manifest: StoreManifest, byte_genome: str | Path | None, *, source: str, layout: str
 ) -> None:
     """The series refusals of `completion_genome` for a layout that completes only the 0.3
-    series yet (Ragged, Hybrid), and the refusal of a 0.4.0 source given its Byte Genome:
-    only Dense completes one. TEMPORARY (epic #525): no builder writes a 0.4.0 Ragged or
-    Hybrid release yet (#517's builders slice, part 2), so there is none to build and test
-    their completion of 0.4.0 against."""
+    series yet, and the refusal of a 0.4.0 source given its Byte Genome. The format 0.4.0
+    Ragged completion path is tracked separately (#525)."""
     if _completes_cpra(manifest, byte_genome, source=source):
         raise CpraCompletionNotBuilt(
-            f"{source} is a format 0.4.0 {layout} release: this build completes a 0.4.0 Dense "
-            f"release only. {layout} completion of 0.4.0 lands with the 0.4.0 {layout} builder "
-            "(#517, epic #525)"
+            f"{source} is a format 0.4.0 {layout} release, and {layout} completion "
+            "of 0.4.0 is unavailable (#517, epic #525)"
         )

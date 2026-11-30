@@ -10,6 +10,7 @@ axis writer names the columns according to the source series.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import NamedTuple
 
 import numpy as np
@@ -34,35 +35,30 @@ class SourceVariant(NamedTuple):
     source_key: str | None
 
 
-def source_records(axis: AnyVariantAxis, *, cpra: bool) -> list[SourceVariant]:
+def source_records(axis: AnyVariantAxis, *, cpra: bool) -> Iterator[SourceVariant]:
     """Read source rows through the reader's sidecars. At 0.4.0 the reader
     does not name rsids yet (#524), so only the CPRA and source CPRA are asked."""
     if not cpra:
-        return [
-            SourceVariant(
+        for v in map(alid_record, axis.records()):
+            yield SourceVariant(
                 v.variant_index, v.alid, v.chromosome, v.position,
                 v.effect_allele, v.other_allele, v.rsid, v.source_alid,
             )
-            for v in map(alid_record, axis.records())
-        ]
+        return
     if not axis.keys_are_cpra:
         raise WrongSeriesAxis(
             f"{axis.store_path} is keyed by ALID, where a 0.4.0 source is keyed by CPRA"
         )
-    records: list[SourceVariant] = []
     for start in range(0, axis.n_variants, _WINDOW):
         rows = np.arange(start, min(start + _WINDOW, axis.n_variants), dtype=np.int64)
         identity = axis.identity_by_indices(rows, expect_space=axis.index_space)
         sources = axis.source_alids_by_indices(rows, expect_space=axis.index_space)
         positions = identity["position"].tolist()
-        records.extend(
-            SourceVariant(
+        for k, row in enumerate(rows.tolist()):
+            yield SourceVariant(
                 row, identity["cpra"][k], identity["chromosome"][k], positions[k],
                 identity["ref"][k], identity["alt"][k], None, sources[k],
             )
-            for k, row in enumerate(rows.tolist())
-        )
-    return records
 
 
 class WrongSeriesAxis(TypeError):

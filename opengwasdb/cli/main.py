@@ -1756,7 +1756,7 @@ CompleteByteGenome = Annotated[
             "required to complete a 0.4.0 source, whose panel rows are then keyed by CPRA and "
             "signed for ALT, and the completed release is 0.4.0. Refused with a source older "
             "than 0.4.0 (rebuild it at 0.4.0), and when its sequence digest is not the "
-            "source's. Dense only completes a 0.4.0 source yet."
+            "source's. Format 0.4.0 completion supports Dense and Hybrid sources."
         ),
     ),
 ]

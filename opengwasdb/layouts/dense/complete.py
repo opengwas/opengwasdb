@@ -364,15 +364,16 @@ def complete_dense_store(
     where = f"source release {src}"
     check_writable_format_version(source.manifest.format_version, source=where)
     with completion_genome(source.manifest, byte_genome, source=where) as genome:
-        return _start_dense_completion(
+        return start_dense_completion(
             source, Path(dest_path), panel, options, impute_analysis_ids, genome
         )
 
 
-def _start_dense_completion(
+def start_dense_completion(
     source: OpenGWASDBStore, dst: Path, panel: PanelSource, options: CompletionOptions,
     impute_analysis_ids: set[str] | None, genome: CompletionGenome | None,
 ) -> CompletionResult:
+    """Run the Dense writer with a verified Byte Genome shared by its Hybrid caller."""
     src = source.path
     checkpoint_dir = checkpoint_dir_for(dst)
     require_fresh_destination(dst, checkpoint_dir, options.overwrite, "resume_dense_completion")
@@ -556,8 +557,10 @@ def _read_source_axis(
     # variants in its own panel rows (#472): `open_store` says where.
     source = open_store(src)
     src_variant_axis = source.variant_axis(aliases=False)
-    src_variants = source_records(src_variant_axis, cpra=cpra)
-    src_variant_axis.close()
+    try:
+        src_variants = list(source_records(src_variant_axis, cpra=cpra))
+    finally:
+        src_variant_axis.close()
     src_alid_to_idx = {v.key: v.variant_index for v in src_variants}
 
     src_analyses = sorted(

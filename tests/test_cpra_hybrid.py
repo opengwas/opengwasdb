@@ -580,3 +580,117 @@ def test_hybrid_refuses_incompatible_versions_before_reading_sources(
             tmp_path / "missing.tsv", tmp_path / "s.opengwasdb", **{axis: ref},
             byte_genome=genome, store_id="s", release_id="r",
         )
+
+
+def _completed_cells(store: Path, keys: list[str]) -> dict[tuple[int, int], tuple[float, ...]]:
+    with open_release(store).query() as query:
+        analyses = [a["analysis_id"] for a in query.analyses_table().values()]
+        hits = query.lookup(keys, analyses)
+    return {
+        (int(hits["variant_index"][i]), int(hits["analysis_index"][i])): (
+            float(hits["z"][i]), float(hits["se"][i]), float(hits["eaf"][i]),
+        )
+        for i in range(hits.count)
+    }
+
+
+def test_hybrid_cli_completes_the_shared_cpra_axis(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.validation.observed_view import check_observed_view
+    from opengwasdb.validation.validate import validate_store
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector, write_panel
+
+    write_vcf(tmp_path / "overflow.vcf", [
+        ("1", 100_011, "C", "T", -0.2, 0.1, 0.7),
+        ("1", 100_015, "C", "A", 0.3, 0.1, 0.45),
+    ])
+    src = _build_hybrid(tmp_path, study)
+    genome = study[0]
+    original = _PANEL | _OVERFLOW | {"1:100015:C:A": ("extra", 3.0, 0.45)}
+    assert_values(values(src), original)
+    panel = write_panel(tmp_path / "ld-panel")
+    _project_on_the_first_eigenvector(monkeypatch)
+
+    dest = tmp_path / "completed"
+    completed = CliRunner().invoke(app, [
+        "complete-hybrid", str(src), str(dest), "--ld-panel", str(panel),
+        "--byte-genome", str(genome), "--release-id", "completed",
+    ])
+    assert completed.exit_code == 0, (completed.output, completed.exception)
+
+    source_keys = list(source_cpras(src))
+    completed_keys = source_cpras(dest)
+    added = {"1:100016:A:G", "1:100021:A:G"}
+    assert set(completed_keys) == set(source_keys) | added
+    assert {k: completed_keys[k] for k in source_keys} == source_cpras(src)
+    assert all(completed_keys[k] is None for k in added)
+    keys = list(completed_keys)
+    observed = _completed_cells(src, source_keys)
+    found = _completed_cells(dest, keys)
+    for (row, analysis), cells in observed.items():
+        assert found[keys.index(source_keys[row]), analysis] == cells
+    # The panel reports A as EA at 100016 and G as EA at 100021. Both have
+    # ALT G, so the LD sign reverses only at the first site.
+    for key, sign, eaf in [("1:100016:A:G", -1, 0.8), ("1:100021:A:G", 1, 0.2)]:
+        z, _se, actual_eaf = found[keys.index(key), 0]
+        assert np.sign(z) == sign
+        assert actual_eaf == pytest.approx(eaf, abs=1e-3)
+
+    root, dense = [json.loads((p / "manifest.json").read_text()) for p in (dest, dest / "dense")]
+    assert root["release_id"] == dense["release_id"] == "completed"
+    assert root["format_version"] == dense["format_version"] == "0.4.0"
+    assert root["cpra_normal_form"] == dense["cpra_normal_form"]
+    for key in ("reference_sequence", "admission"):
+        assert root["provenance"][key] == dense["provenance"][key]
+    for manifest in (root, dense):
+        assert manifest["provenance"]["source_release_id"] == "r"
+    root_completion = root["provenance"]["completion"]
+    dense_completion = dense["provenance"]["completion"]
+    for key in ("ld_panel_digest", "panel_indels", "panel_snvs_unplaced"):
+        assert root_completion[key] == dense_completion[key]
+    assert root_completion["panel_snvs_unplaced"]["allele_not_reference"] == 1
+    assert root["provenance"]["hybrid"]["n_overflow_associations"] == 1
+    mapped = np.load(dest / "dense" / "dense_to_shared.npy")
+    panel_keys = [keys[row] for row in mapped]
+    assert "1:100011:C:T" in panel_keys and "1:100015:C:A" not in panel_keys
+    imputed = open_release(dest / "dense").arrays()["imputed"]
+    assert int(imputed[panel_keys.index("1:100011:C:T"), 2]) == 0
+    assert all(int(imputed[panel_keys.index(key), 0]) == 1 for key in added)
+    assert not list((dest / "dense").glob("variant_*.npy"))
+    assert not (dest / "dense" / "variants.tsv.gz").exists()
+    check = check_observed_view(src, dest, seed=2)
+    assert check.passed, check.failures()
+    # Real Stage B writes are a separate lane. At this baseline these three
+    # rules must expose the missing release-side dbSNP receipt and indexes.
+    verdict = validate_store(dest, byte_genome=genome)
+    assert {f.rule for f in verdict.findings if f.severity == "error"} == {
+        "manifest.dbsnp", "variant_table.rsid_integer_index", "variant_table.rsid_alias_index",
+    }
+
+
+
+@pytest.mark.parametrize("provide_genome", [False, True], ids=["missing", "wrong-sequence"])
+def test_hybrid_completion_refuses_the_wrong_genome_before_replacing_a_release(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path, provide_genome: bool,
+) -> None:
+    from opengwasdb.completion.genome import ByteGenomeNotTheSources, ByteGenomeRequired
+    from tests.test_cpra_completion import _different_genome
+
+    src = _build_hybrid(tmp_path, study)
+    dest = tmp_path / "existing"
+    dest.mkdir()
+    previous = dest / "previous"
+    previous.write_bytes(b"previous release")
+    args = ["complete-hybrid", str(src), str(dest), "--ld-panel", str(tmp_path / "unused")]
+    args.append("--overwrite")
+    if provide_genome:
+        args.extend(("--byte-genome", str(_different_genome(tmp_path / "different.bytes"))))
+
+    before = set(tmp_path.iterdir())
+    result = CliRunner().invoke(app, args)
+    expected = ByteGenomeNotTheSources if provide_genome else ByteGenomeRequired
+    assert isinstance(result.exception, expected)
+    assert previous.read_bytes() == b"previous release"
+    assert before == set(tmp_path.iterdir())
+    assert_values(values(src), _PANEL | _OVERFLOW)

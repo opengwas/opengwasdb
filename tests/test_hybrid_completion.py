@@ -208,6 +208,7 @@ def test_cli_complete_hybrid_reports_the_sources_coverage(tmp_path: Path) -> Non
     from typer.testing import CliRunner
 
     from opengwasdb.cli.main import app
+    from opengwasdb.completion.genome import OlderSourceRefused
 
     source = _build_source(tmp_path)
     panel = _make_ld_panel(tmp_path)
@@ -225,6 +226,14 @@ def test_cli_complete_hybrid_reports_the_sources_coverage(tmp_path: Path) -> Non
     payload = json.loads(result.output.strip().splitlines()[-1])
     assert payload["association_coverage"] == "gwas"
     assert StoreManifest.load(out).association_coverage.value == "gwas"
+
+    previous = (out / "manifest.json").read_bytes()
+    refused = CliRunner().invoke(app, [
+        "complete-hybrid", str(source), str(out), "--ld-panel", str(panel),
+        "--overwrite", "--byte-genome", str(tmp_path / "unused.bytes"),
+    ])
+    assert isinstance(refused.exception, OlderSourceRefused)
+    assert (out / "manifest.json").read_bytes() == previous
 
 
 def test_completion_keeps_a_populated_dense_overflow_table(tmp_path):
