@@ -102,10 +102,7 @@ from opengwasdb.store_reader.top_hits import TOP_HIT_THRESHOLDS
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
 from opengwasdb.variants.axis import CPRA_AXIS
-from opengwasdb.variants.reference import VariantReference, read_variant_reference
 from opengwasdb.variants.routing import (
-    FromReference,
-    LiftedUnion,
     RouteTable,
     VariantRouting,
     require_observed_provenance,
@@ -121,6 +118,7 @@ from opengwasdb.variants.routing.lift import (
     lifted_away,
 )
 from opengwasdb.variants.routing.provenance import require_observed_source_cpras
+from opengwasdb.variants.routing.route import routing_authority
 
 log = logging.getLogger(__name__)
 
@@ -220,9 +218,9 @@ def build_dense_from_vcf_manifest(
     `read_manifest`; ``chain_file`` and ``liftover_failure_threshold`` with the
     hg19→hg38 lift (issue #85); ``eaf_reference``/``eaf_reference_ancestry``/
     ``allow_unverified_eaf`` with EAF orientation verification (issue #115, ADR 0037 §6).
-    ``variant_reference`` (issue #185) supplies a precomputed axis
-    (``*.variant-ref.tsv.gz``, an ALID list, or a store ``variants.tsv.gz``);
-    Pass 1 and liftover are bypassed save its rsid harvest (#255). ``column_map`` reads
+    ``variant_reference`` (issue #185) supplies a precomputed axis. For a 0.4.0 build,
+    Pass 1 checks its frozen routes against the source sites' CPRA settlement. Legacy
+    builds harvest source rsids (#255). ``column_map`` reads
     ``opengwasdb.column-map`` rows (#281). ``association_coverage`` is a build input
     (issue #298) and a Dense matrix can carry only ``gwas``, its default (ADR 0064).
     ``admission_record`` is Association Admission's record (#357), beside the Store.
@@ -434,38 +432,6 @@ def _write_axis(
     write_variant_axis(staged.path, canonical_variants, rsid_by_alid, source_alids)
 
 
-def _routing_authority(
-    chain_file: str | Path | None,
-    liftover_failure_threshold: float,
-    variant_reference: str | Path | None,
-) -> LiftedUnion | FromReference:
-    """The manifest's own lifted union, or the precomputed reference (issue #185)."""
-    if variant_reference is None:
-        return LiftedUnion(chain_file, liftover_failure_threshold)
-    return FromReference(
-        _load_variant_reference(variant_reference),
-        chain_file,
-        liftover_failure_threshold,
-    )
-
-
-def _load_variant_reference(variant_reference: str | Path) -> VariantReference:
-    """Read the reference that is this build's axis.
-
-    An identity reference (a plain ALID list or a store ``variants.tsv.gz``)
-    carries no source-key mapping, so it routes only a GRCh38 row; with an hg19
-    source in the manifest the routing lifts every site as Pass 1 does and the
-    reference stays the axis (issue #260, `route_variants`).
-    """
-    reference = read_variant_reference(variant_reference)
-    log.info(
-        "Single-pass build: variant axis loaded from %s (%d variants)",
-        variant_reference,
-        len(reference.alids),
-    )
-    return reference
-
-
 def _prepare_axis(
     staged: StagedRelease,
     out: Path,
@@ -487,7 +453,9 @@ def _prepare_axis(
     it was written from, and the route table is built -- consuming the
     routing's site map before any worker forks (issue 043).
     """
-    authority = _routing_authority(chain_file, liftover_failure_threshold, variant_reference)
+    authority = routing_authority(
+        variant_reference, chain_file, liftover_failure_threshold, cpras=cpra is not None,
+    )
     routing = route_variants(
         [row.source for row in manifest_rows], authority, n_workers=n_workers,
         cpra=None if cpra is None else CpraSettlement.noted(cpra.genome),

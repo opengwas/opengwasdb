@@ -177,15 +177,15 @@ def test_each_row_is_stored_signed_for_alt(genome: ByteGenome, tmp_path: Path) -
     assert _stored(axis, table, "reverse_alt") == {"2:998001:A:G": (2.0, 0.3)}
 
 
-def test_a_cpra_routing_refuses_a_variant_reference(genome: ByteGenome) -> None:
-    from opengwasdb.variants.reference import VariantReference
+def test_a_cpra_routing_refuses_a_version_1_variant_reference(genome: ByteGenome) -> None:
+    from opengwasdb.variants.reference import UnsupportedReferenceVersion, VariantReference
     from opengwasdb.variants.routing import FromReference
 
     reference = VariantReference(
         ["1:9:A:G"], {("1", 9, "A", "G"): "1:9:A:G"}, {}, explicit_source_keys=True,
         reoriented=frozenset(),
     )
-    with pytest.raises(ValueError, match="version-2 Variant Reference .* is not built yet"):
+    with pytest.raises(UnsupportedReferenceVersion, match="requires Variant Reference version 2"):
         route_variants(
             [], FromReference(reference),
             cpra=CpraSettlement(genome, SiteDeclarations()),

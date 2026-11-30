@@ -72,7 +72,7 @@
   and refused (`DeclaredReference.by_row`, `said_by_row`). **Temporary (epic #525):** without `--byte-genome` the build
   writes 0.3.0 as before, byte for byte; this is a recorded deviation from spec §21.3
   and §2, and the epic's last engine slice retires 0.3.0 writing and makes the option
-  required. `build-hybrid` does not take it yet, and writes 0.3.0.
+  required.
 - **`build-dense --byte-genome PATH` writes format 0.4.0 (issue #517, spec §4.0).**
   The genome is verified before a source is read, and `--reference-assembly` must then
   be GRCh38. After each row's gate has judged it (its position first), every site the
@@ -109,7 +109,7 @@
 - **`variants.axis.alid_record`** narrows ogquery's `VariantRecord | CpraVariantRecord`
   to the 0.3 series' record at each caller that reads an ALID, refusing a 0.4.0 record
   (`NotAnAlidRecord`) rather than reading a CPRA as one.
-- **Variant Reference version 2 is read (issue #517, spec §4.0).** An input whose first
+- **Variant Reference version 2 is written and read (issue #517, spec §4.0).** An input whose first
   line is `#opengwasdb-variant-reference	2` (`reference.CPRA_MARKER`) keys every row by a
   CPRA: an artifact's columns are version 1's with `alid` as `cpra` and `a1`, `a2` as
   `ref`, `alt`, and no `rsid`; a plain list holds one CPRA a line. Each key must be well
@@ -118,9 +118,14 @@
   `iter_reference_alids` and `require_reference_version` take `cpras`: a 0.4.0 build
   reads version 2 alone and refuses version 1 and an undeclared input (a plain list or
   a Store Variant Table) as `UnsupportedReferenceVersion`; a 0.3 build refuses version
-  2. `build-dense-vcf --byte-genome` checks its `--variant-reference`'s version before
-  reading a source. Routing by a version-2 reference is not built yet: a 0.4.0 build
-  given one is refused by the routing (`FromReference` under a CPRA settlement).
+  2. `extract-variant-reference --byte-genome` writes the settled source routes with
+  `reoriented_keys` naming the source effects that are REF. Dense VCF and Hybrid verify
+  recorded routes against their own source declarations and retain the reference axis.
+- **`build-hybrid --byte-genome PATH` writes format 0.4.0.** A version-2 Variant Reference
+  or panel supplies its Dense axis. Usable off-panel associations reach the shared axis
+  in Ragged Overflow. Both manifests declare the same CPRA normal form, reference sequence
+  and Admission totals. A checkpoint records the Byte Genome and its sidecar and retains
+  the Overflow spills until publication, so an interrupted finalisation can resume.
 - **`build-ragged-ssf --byte-genome PATH` writes format 0.4.0 (issue #517, spec §4.0,
   §5).** The genome is verified before a source is read. Each Analysis's admitted rows
   (after the lift, which now places an hg19 indel by its span against the genome) are

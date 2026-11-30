@@ -1,10 +1,13 @@
 """Variant Reference extraction: a lifted union, frozen as an artifact (issue #187).
 
-`extract_variant_reference` runs Pass 1 over a build's sources and writes the
-routing a `LiftedUnion` would build -- each ALID with its source keys and its
-first-named rsid -- as the ``*.variant-ref.tsv.gz`` artifact a single-pass
-build reads back as a `FromReference` authority. It shares Pass 1's union core
-and never holds the union: on an all-hg38 union each final window shard is
+`extract_variant_reference` freezes a `LiftedUnion` as the ``*.variant-ref.tsv.gz``
+artifact a single-pass build reads back as a `FromReference` authority. Version 2
+uses the build's CPRA settlement and groups by the final key after normalisation,
+which can shift a site outside its source window. It records source-effect
+orientation for each route.
+
+Version 1 records each ALID with its source keys and first-named rsid. On an
+all-hg38 union each final window shard is
 compressed into its own gzip member by a worker (issue #196); otherwise each
 pre-lift window is lifted in a worker, re-bucketed by post-lift window, merged
 and compressed (issue #197). The members concatenate in genomic order behind
@@ -47,12 +50,14 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple, TypeVar
 
+from opengwasdb.build.cpra_build import open_cpra_build
 from opengwasdb.build.liftover import LiftoverFailureError, lifted_rows, statistics_swap
 from opengwasdb.build.ordered_pool import fork_pool
 from opengwasdb.readers.registry import SourceSpec, open_source
 from opengwasdb.variants.axis import alid_sort_key
 from opengwasdb.variants.normalise import canonical_alid
 from opengwasdb.variants.reference import ARTIFACT_HEADER, artifact_line
+from opengwasdb.variants.routing.cpra import CpraSettlement
 from opengwasdb.variants.routing.keys import SourceKey, raw_site_key, routing_key
 from opengwasdb.variants.routing.lift import (
     DroppedSource,
@@ -64,6 +69,7 @@ from opengwasdb.variants.routing.lift import (
     split_lifted,
 )
 from opengwasdb.variants.routing.names import refuse_disputed_names
+from opengwasdb.variants.routing.route import LiftedUnion, route_variants
 from opengwasdb.variants.routing.union import (
     Pass1Stats,
     ReaderFactory,
@@ -214,17 +220,14 @@ def extract_variant_reference(
     n_workers: int = 1,
     union: UnionOptions | None = None,
     readers: ReaderFactory = open_source,
+    byte_genome: str | Path | None = None,
 ) -> VariantReferenceExtraction:
     """Freeze the sources' lifted union as a ``*.variant-ref.tsv.gz`` artifact.
 
-    The standalone form of Pass 1 (issue #187): every source is read once, hg19
-    sites are lifted to GRCh38, and the union -- each ALID with its source keys
-    and first-named rsid, by the rules a `LiftedUnion` routing follows -- is
-    written as the artifact ``--variant-reference`` reads back as a
-    `FromReference` authority, so the two-stage Store matches the one-command
-    build. The union is never held in memory: each window is written by a
-    worker and the members are concatenated in genomic order (issues
-    #196/#197).
+    The standalone form of Pass 1 (issue #187). With ``byte_genome``, use a
+    verified Byte Genome and group the settled union by CPRA for a version-2
+    artifact. Version 1 writes each window in a worker and concatenates the
+    members in genomic order (issues #196/#197).
 
     ``union`` shapes the windowed tree-reduce and never changes the artifact
     (issues #188, #194); an unusable value fails before any source is read.
@@ -245,6 +248,8 @@ def extract_variant_reference(
         Pass1Stats(),
         readers,
     )
+    if byte_genome is not None:
+        return run.write_cpra(byte_genome, LiftedUnion(chain_file, failure_threshold))
     if all(source.assembly == "hg38" for source in sources):
         # Already GRCh38: per-window compression, then ordered concatenation.
         return run.write(
@@ -274,6 +279,26 @@ class _Extraction:
     stats: Pass1Stats
     readers: ReaderFactory
 
+    def write_cpra(
+        self, byte_genome: str | Path, authority: LiftedUnion,
+    ) -> VariantReferenceExtraction:
+        """Group the settled union by its final CPRA, which can cross input windows."""
+        cpra = open_cpra_build(byte_genome)
+        try:
+            routing = route_variants(
+                self.sources, authority, n_workers=self.n_workers, union=self.union,
+                readers=self.readers, cpra=CpraSettlement.noted(cpra.genome),
+            )
+        finally:
+            cpra.genome.close()
+        if not routing.cpras:
+            raise EmptyReferenceError("the sources yielded no hg38 variants to reference")
+        start = time.monotonic()
+        n_keys = routing.write_cpra_reference(self.output_path, self.union.window_size_mb)
+        return self.result(_StreamedArtifact(
+            len(routing.cpras), n_keys, 0, time.monotonic() - start, routing.lift_drops.sources,
+        ), routing.stats)
+
     def write(
         self, consume: Callable[[WindowShards], _StreamedArtifact]
     ) -> VariantReferenceExtraction:
@@ -292,7 +317,9 @@ class _Extraction:
         )
         if streamed.n_variants == 0:
             raise EmptyReferenceError("the sources yielded no hg38 variants to reference")
-        stats = self.stats
+        return self.result(streamed, self.stats)
+
+    def result(self, streamed: _StreamedArtifact, stats: Pass1Stats) -> VariantReferenceExtraction:
         return VariantReferenceExtraction(
             output_path=self.output_path,
             n_variants=streamed.n_variants,

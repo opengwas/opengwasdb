@@ -67,7 +67,8 @@ from opengwasdb.store_reader.alid import parse_canonical_alid
 from opengwasdb.store_reader.variant_axis import variant_table_path
 from opengwasdb.variants.axis import alid_sort_key
 from opengwasdb.variants.legacy_table import iter_variant_records
-from opengwasdb.variants.normalise import canonical_alid
+from opengwasdb.variants.normalise import SourceKey as SourceKey
+from opengwasdb.variants.normalise import canonical_alid, folded_site
 from opengwasdb.variants.windows import DEFAULT_WINDOW_SIZE_MB, window_key, window_size_bp
 
 log = logging.getLogger(__name__)
@@ -88,9 +89,6 @@ __all__ = [
     "require_written_rsids_match",
     "write_variant_reference",
 ]
-
-#: A source's own variant identity, exactly as a SourceReader streams it.
-SourceKey = tuple[str, int, str, str]
 
 #: Columns the artifact writer emits; the reader requires every one but
 #: ``rsid`` (a source that named no rsid writes it blank).
@@ -119,6 +117,9 @@ _CPRA_COLUMNS = {"cpra": "alid", "ref": "a1", "alt": "a2"}
 ARTIFACT_HEADER = (
     REFERENCE_FIRST_MARKER
     + "#alid\tchromosome\tposition\ta1\ta2\trsid\trouted_source_keys\treoriented_keys\n"
+)
+CPRA_ARTIFACT_HEADER = (
+    CPRA_MARKER + "#cpra\tchromosome\tposition\tref\talt\trouted_source_keys\treoriented_keys\n"
 )
 
 
@@ -434,6 +435,7 @@ def write_variant_reference(
     *,
     reoriented: Collection[SourceKey],
     window_size_mb: float = DEFAULT_WINDOW_SIZE_MB,
+    cpras: bool = False,
 ) -> None:
     """Write the artifact the inline two-pass Pass 1 would otherwise recompute.
 
@@ -460,11 +462,13 @@ def write_variant_reference(
     rsids = rsid_by_alid or {}
     # Ordered before the file is opened, so an ALID that cannot be placed in a
     # window leaves no partial artifact behind.
-    ordered = list(_in_windowed_order(alids, window_size_bp(window_size_mb)))
     out = Path(path)
+    if cpras:
+        _require_cpra_artifact(out, alids, rsids)
+    ordered = list(_in_windowed_order(alids, window_size_bp(window_size_mb)))
     out.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(out, "wt", encoding="utf-8") as handle:
-        handle.write(ARTIFACT_HEADER)
+        handle.write(CPRA_ARTIFACT_HEADER if cpras else ARTIFACT_HEADER)
         for alid in ordered:
             handle.write(
                 artifact_line(
@@ -472,8 +476,16 @@ def write_variant_reference(
                     keys_by_alid.get(alid, ()),
                     rsids.get(alid, ""),
                     reoriented_by_alid.get(alid, ()),
+                    cpras=cpras,
                 )
             )
+
+
+def _require_cpra_artifact(path: Path, cpras: Sequence[str], rsids: Mapping[str, str]) -> None:
+    if any(rsids.values()):
+        raise ValueError("a version-2 Variant Reference carries no rsid column")
+    for cpra in cpras:
+        _normal_cpra(cpra, path)
 
 
 def _require_routed(
@@ -501,15 +513,15 @@ def _in_windowed_order(alids: Sequence[str], size_bp: int) -> Iterator[str]:
 
 
 def artifact_line(
-    alid: str, source_keys: Sequence[str], rsid: str, reoriented_keys: Sequence[str]
+    alid: str, source_keys: Sequence[str], rsid: str, reoriented_keys: Sequence[str],
+    *, cpras: bool = False,
 ) -> str:
     """One artifact row: the ALID, its coordinate, its rsid, its source keys,
     and those of them the lift re-oriented."""
     chrom, position, a1, a2 = alid.split(":")
-    return (
-        f"{alid}\t{chrom}\t{position}\t{a1}\t{a2}\t{rsid}\t{';'.join(source_keys)}"
-        f"\t{';'.join(reoriented_keys)}\n"
-    )
+    name = "" if cpras else f"{rsid}\t"
+    return (f"{alid}\t{chrom}\t{position}\t{a1}\t{a2}\t{name}{';'.join(source_keys)}"
+            f"\t{';'.join(reoriented_keys)}\n")
 
 
 # ── reading ──────────────────────────────────────────────────────────────────
@@ -827,9 +839,12 @@ def _reference_from_artifact(
         alid = _artifact_alid(path, header, fields, version)
         _append_alid(path, alid, seen, alids)
         source_keys = _field(fields, header.index("routed_source_keys"), path)
-        keys = _add_source_keys(path, source_keys, alid, source_lookup)
         reoriented_keys = _field(fields, header.index("reoriented_keys"), path)
-        reoriented.update(_reoriented_keys(path, reoriented_keys, alid, keys))
+        if version == 2:
+            _bind_cpra_routes(path, alid, source_keys, reoriented_keys, source_lookup, reoriented)
+        else:
+            keys = _add_source_keys(path, source_keys, alid, source_lookup)
+            reoriented.update(_reoriented_keys(path, reoriented_keys, alid, keys))
         _record_rsid(path, fields, rsid_col, alid, rsid_by_alid)
     _require_alids(alids, path)
     return VariantReference(
@@ -840,6 +855,23 @@ def _reference_from_artifact(
         reoriented=frozenset(reoriented),
         version=version,
     )
+
+
+def _bind_cpra_routes(
+    path: Path, cpra: str, raw_keys: str, raw_flips: str,
+    lookup: dict[SourceKey, str], reoriented: set[SourceKey],
+) -> None:
+    """Keep CPRA routes case-insensitive, checking both the key and its sign."""
+    keys = [_parse_source_key(path, token)
+            for token in _key_list(path, raw_keys, cpra, "routed_source_keys")]
+    flips = set(_reoriented_keys(path, raw_flips, cpra, keys))
+    for raw in keys:
+        key, flip = folded_site(raw), raw in flips
+        if key in lookup and (key in reoriented) != flip:
+            raise ValueError(f"variant reference {path}: source key {key!r} has two orientations")
+        _bind_source_key(path, key, cpra, lookup)
+        if flip:
+            reoriented.add(key)
 
 
 def _artifact_alid(

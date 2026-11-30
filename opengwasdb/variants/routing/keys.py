@@ -26,10 +26,9 @@ from opengwasdb.store_reader.identity import (
     identity_allele,
     normalise_chromosome,
 )
+from opengwasdb.variants.normalise import SourceKey as SourceKey
 from opengwasdb.variants.normalise import canonical_alid, identity_alleles
-
-#: A source's own variant identity, exactly as a SourceReader streams it.
-SourceKey = tuple[str, int, str, str]
+from opengwasdb.variants.normalise import folded_site as folded_site
 
 #: Hashes a Routing Key's bytes. Only the low `_HASH_BITS` bits of what it
 #: returns reach the integer key.
@@ -40,14 +39,6 @@ def routing_key(site: SourceKey) -> str:
     """``site`` as a ``chrom:pos:ref:alt`` routing key."""
     chrom, pos, ref, alt = site
     return f"{chrom}:{pos}:{identity_allele(ref)}:{identity_allele(alt)}"
-
-
-def folded_site(site: SourceKey) -> SourceKey:
-    """``site`` with its alleles spelt as `routing_key` spells them: the tuple a lookup
-    keyed by identity alleles (a plain reference's) holds it under, so a dict lookup
-    matches a site exactly when Pass 2's Routing Key does."""
-    chrom, pos, ref, alt = site
-    return chrom, int(pos), identity_allele(ref), identity_allele(alt)
 
 
 def contig_label(label: str) -> str:

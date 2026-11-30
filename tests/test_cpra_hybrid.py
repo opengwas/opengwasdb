@@ -1,0 +1,259 @@
+"""Extraction, routing and Hybrid axes agree on CPRA and ALT-signed values (#517)."""
+
+from __future__ import annotations
+
+import gzip
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+from ogquery.release import open_release
+from typer.testing import CliRunner
+
+from opengwasdb.admission import admission_record_for
+from opengwasdb.admission.rules import Reason
+from opengwasdb.cli.main import app
+from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
+from opengwasdb.layouts.hybrid import build as hybrid
+from opengwasdb.variants.reference import (
+    CPRA_MARKER,
+    REFERENCE_FIRST_MARKER,
+    UnsupportedReferenceVersion,
+    read_variant_reference,
+)
+from tests.cpra_genome import write_genome
+from tests.cpra_stores import assert_values, dropped, source_cpras, unharmonised_ssf, values
+from tests.extraction_fixtures import extract_from_manifest
+from tests.liftover_fixtures import write_two_strand_chain
+from tests.pass2_fixtures import write_vcf
+
+pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
+
+_PANEL = {
+    "1:100003:T:C": ("vcf", 5.0, 0.2),
+    "1:100004:CA:C": ("vcf", 2.0, 0.3),
+    "1:100009:G:A": ("ssf", -4.0, 0.8),
+    "1:100013:C:T": ("vcf", 2.0, 0.1),
+}
+_OVERFLOW = {"1:100011:C:T": ("extra", -2.0, 0.7)}
+_DROPS = {"vcf": {"ref_mismatch": 2}, "ssf": {"allele_not_reference": 1}, "extra": {}}
+_HEADER = (
+    "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+    "\tsource_reader_capability\tsource_assembly\n"
+)
+_VCF = "opengwasdb.gwas-vcf"
+_SSF = "opengwasdb.gwas-ssf"
+
+
+def _row(trait: str, path: Path, capability: str, assembly: str = "hg38") -> str:
+    return f"{trait}\t{path}\t{trait}\t10000\tsd\tdeclared_standardised\t{capability}\t{assembly}\n"
+
+
+@pytest.fixture
+def study(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    genome = write_genome(tmp_path / "grch38.bytes")
+    vcf = write_vcf(tmp_path / "panel.vcf", [
+        ("1", 100_003, "T", "C", 0.5, 0.1, 0.2),
+        ("1", 100_007, "AA", "A", 0.1, 0.05, 0.3),
+        # The SSF declares nothing at these same two tuples. The genome is G at both.
+        ("1", 100_009, "A", "G", 0.4, 0.1, 0.2),
+        ("1", 100_017, "C", "T", 0.3, 0.1, 0.5),
+        ("1", 100_013, "CA", "TA", 0.4, 0.2, 0.1),
+    ])
+    ssf = unharmonised_ssf(tmp_path / "panel.tsv", [
+        ("1", 100_009, "A", "G", 0.4, 0.1, 0.2),
+        ("1", 100_017, "C", "T", 0.3, 0.1, 0.5),
+    ])
+    extra = write_vcf(tmp_path / "overflow.vcf", [("1", 100_011, "C", "T", -0.2, 0.1, 0.7)])
+    rows = _HEADER + _row("vcf", vcf, _VCF) + _row("ssf", ssf, _SSF)
+    extraction_manifest = tmp_path / "extract.tsv"
+    extraction_manifest.write_text(rows, encoding="utf-8")
+    manifest = tmp_path / "build.tsv"
+    manifest.write_text(rows + _row("extra", extra, _VCF), encoding="utf-8")
+    reference = tmp_path / "panel.variant-ref.tsv.gz"
+    result = CliRunner().invoke(app, [
+        "extract-variant-reference", str(extraction_manifest), "--output-path", str(reference),
+        "--byte-genome", str(genome),
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    return genome, manifest, reference, extraction_manifest
+
+
+def test_extraction_freezes_the_source_effect_orientation(
+    study: tuple[Path, Path, Path, Path],
+) -> None:
+    _genome, _manifest, reference, _ = study
+    with gzip.open(reference, "rt", encoding="utf-8") as handle:
+        assert handle.readline() == CPRA_MARKER
+        assert handle.readline().strip().split("\t") == [
+            "#cpra", "chromosome", "position", "ref", "alt",
+            "routed_source_keys", "reoriented_keys",
+        ]
+    held = read_variant_reference(reference, cpras=True)
+    assert held.alids == list(_PANEL)
+    assert held.source_lookup[("1", 100_007, "AA", "A")] == "1:100004:CA:C"
+    assert held.source_lookup[("1", 100_013, "CA", "TA")] == "1:100013:C:T"
+    assert held.reoriented == {("1", 100_009, "A", "G")}
+
+
+@pytest.mark.parametrize("axis_flag", ["--variant-reference", "--reference-panel"])
+def test_hybrid_cli_writes_both_axes_from_the_same_cpras(
+    tmp_path: Path, study: tuple[Path, Path, Path, Path], axis_flag: str,
+) -> None:
+    genome, manifest, reference, _ = study
+    store = tmp_path / "hybrid.opengwasdb"
+    result = CliRunner().invoke(app, [
+        "build-hybrid", str(manifest), str(store), axis_flag, str(reference),
+        "--byte-genome", str(genome), "--store-id", "s", "--release-id", "r",
+        "--admission-record", str(admission_record_for(store)),
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert_values(values(store), _PANEL | _OVERFLOW)
+    assert dropped(store) == _DROPS
+    assert source_cpras(store) == {cpra: cpra for cpra in _PANEL | _OVERFLOW}
+    _assert_panel_and_manifests(store, genome)
+
+
+def _assert_panel_and_manifests(store: Path, genome: Path) -> None:
+    shared = open_release(store).variant_axis(aliases=False)
+    dense = open_release(store / "dense").variant_axis(aliases=False)
+    mapped = np.load(store / "dense" / "dense_to_shared.npy")
+    assert dense.n_variants == len(mapped) == len(_PANEL) < shared.n_variants
+    dense_rows = dense.identity_by_indices(np.arange(len(mapped)), expect_space=dense.index_space)
+    shared_rows = shared.identity_by_indices(mapped, expect_space=shared.index_space)
+    assert {key: col.tolist() for key, col in dense_rows.items()} == {
+        key: col.tolist() for key, col in shared_rows.items()
+    }
+    assert dense_rows["cpra"].tolist() == list(_PANEL)
+
+    root, component = [
+        json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+        for path in (store, store / "dense")
+    ]
+    assert root["format_version"] == component["format_version"] == "0.4.0"
+    assert root["cpra_normal_form"] == component["cpra_normal_form"]
+    assert root["cpra_normal_form"]["signed_for"] == "alt"
+    for key in ("reference_sequence", "admission"):
+        assert root["provenance"][key] == component["provenance"][key]
+    sequence = root["provenance"]["reference_sequence"]
+    assert sequence["path"] == str(genome)
+    assert sequence["digest"] == root["cpra_normal_form"]["sequence"]["digest"]
+    assert root["provenance"]["admission"] == {
+        "rules": "admission/17",
+        "dropped": {str(reason): {"ref_mismatch": 2, "allele_not_reference": 1}.get(str(reason), 0)
+                    for reason in Reason},
+    }
+    assert (store / "variant_cpra_utf8.npy").is_file()
+    assert (store / "variant_source_cpra_state.npy").is_file()
+    assert not (store / "variant_alid_utf8.npy").exists()
+    assert not (store / "dense" / "variant_cpra_utf8.npy").exists()
+
+
+def test_dense_vcf_uses_the_same_v2_routes_but_only_the_reference_axis(
+    tmp_path: Path, study: tuple[Path, Path, Path, Path],
+) -> None:
+    genome, manifest, reference, _ = study
+    store = tmp_path / "dense.opengwasdb"
+    build_dense_from_vcf_manifest(
+        manifest, store, variant_reference=reference, byte_genome=genome,
+        store_id="s", release_id="r",
+    )
+    assert_values(values(store), _PANEL)
+    assert dropped(store) == {**_DROPS, "extra": {"off_axis": 1}}
+
+
+def test_a_v2_plain_reference_keeps_an_unobserved_panel_cpra(
+    tmp_path: Path, study: tuple[Path, Path, Path, Path],
+) -> None:
+    genome, manifest, _reference, _ = study
+    unobserved = "1:100015:C:A"
+    panel = tmp_path / "panel.txt"
+    panel.write_text(CPRA_MARKER + "\n".join([*_PANEL, unobserved]) + "\n", encoding="utf-8")
+    store = tmp_path / "s.opengwasdb"
+    result = hybrid.build_hybrid_from_vcf_manifest(
+        manifest, store, variant_reference=panel, byte_genome=genome,
+        store_id="s", release_id="r",
+    )
+    assert result.n_panel == 5 and result.n_off_panel == result.n_overflow == 1
+    assert_values(values(store), _PANEL | _OVERFLOW)
+    assert source_cpras(store) == ({cpra: cpra for cpra in _PANEL | _OVERFLOW} | {unobserved: None})
+
+
+def test_a_frozen_source_effect_orientation_must_agree_with_settlement(
+    tmp_path: Path, study: tuple[Path, Path, Path, Path],
+) -> None:
+    genome, manifest, reference, _ = study
+    with gzip.open(reference, "rt", encoding="utf-8") as handle:
+        original = handle.read()
+    text = original.replace("\t1:100009:A:G\t1:100009:A:G\n", "\t1:100009:A:G\t\n")
+    assert text != original
+    with gzip.open(reference, "wt", encoding="utf-8") as handle:
+        handle.write(text)
+    store = tmp_path / "s.opengwasdb"
+    with pytest.raises(ValueError, match="route for 1:100009:A:G disagrees.*flip=True"):
+        hybrid.build_hybrid_from_vcf_manifest(
+            manifest, store, variant_reference=reference, byte_genome=genome,
+            store_id="s", release_id="r",
+        )
+    assert not store.exists()
+
+
+def test_a_v2_reference_keeps_a_lifted_indels_source_locus(tmp_path: Path) -> None:
+    genome = write_genome(tmp_path / "grch38.bytes")
+    chain = write_two_strand_chain(tmp_path / "fixture.chain")
+    vcf = write_vcf(tmp_path / "lift.vcf", [("3", 100_007, "AA", "A", 0.2, 0.1, 0.6)])
+    manifest = tmp_path / "study.tsv"
+    manifest.write_text(_HEADER + _row("lifted", vcf, _VCF, "hg19"), encoding="utf-8")
+    reference = tmp_path / "lift.variant-ref.tsv.gz"
+    result = extract_from_manifest(manifest, reference, byte_genome=genome, chain_file=chain)
+    assert result.n_variants == result.n_source_keys == 1
+    assert read_variant_reference(reference, cpras=True).source_lookup == {
+        ("3", 100_007, "AA", "A"): "3:100004:CA:C",
+    }
+    store = tmp_path / "lifted.opengwasdb"
+    hybrid.build_hybrid_from_vcf_manifest(
+        manifest, store, variant_reference=reference, byte_genome=genome,
+        chain_file=chain, store_id="s", release_id="r",
+    )
+    assert_values(values(store), {"3:100004:CA:C": ("lifted", 2.0, 0.6)})
+    assert source_cpras(store) == {"3:100004:CA:C": "3:100007:AA:A"}
+
+
+def test_cpra_hybrid_resume_reuses_the_recorded_axis_and_admission(
+    tmp_path: Path, study: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    genome, manifest, reference, _ = study
+    store = tmp_path / "resumed.opengwasdb"
+
+    def interrupted(*_args: object) -> None:
+        raise RuntimeError("interrupted before publication")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hybrid, "_finalise_store", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted before publication"):
+            hybrid.build_hybrid_from_vcf_manifest(
+                manifest, store, variant_reference=reference, byte_genome=genome,
+                store_id="s", release_id="r", checkpoint=True,
+            )
+    hybrid.resume_hybrid_build(hybrid.checkpoint_dir_for(store))
+    assert_values(values(store), _PANEL | _OVERFLOW)
+    _assert_panel_and_manifests(store, genome)
+
+
+@pytest.mark.parametrize("axis", ["reference_panel", "variant_reference"])
+@pytest.mark.parametrize("version", [1, 2])
+def test_hybrid_refuses_incompatible_versions_before_reading_sources(
+    tmp_path: Path, axis: str, version: int,
+) -> None:
+    genome = write_genome(tmp_path / "grch38.bytes") if version == 1 else None
+    ref = tmp_path / "ref.txt"
+    ref.write_text(
+        (REFERENCE_FIRST_MARKER if version == 1 else CPRA_MARKER) + "1:100003:T:C\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(UnsupportedReferenceVersion, match=f"version {version}"):
+        hybrid.build_hybrid_from_vcf_manifest(
+            tmp_path / "missing.tsv", tmp_path / "s.opengwasdb", **{axis: ref},
+            byte_genome=genome, store_id="s", release_id="r",
+        )

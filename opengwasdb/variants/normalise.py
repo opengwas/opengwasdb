@@ -134,6 +134,16 @@ class Orientation:
     flipped: bool
 
 
+#: A source reader's own coordinate in (chromosome, position, other, effect) order.
+SourceKey = tuple[str, int, str, str]
+
+
+def folded_site(site: SourceKey) -> SourceKey:
+    """Spell the site's alleles as identity does, keeping the source's order."""
+    chrom, pos, ref, alt = site
+    return chrom, int(pos), identity_allele(ref), identity_allele(alt)
+
+
 def identity_alleles(alleles: Iterable[str]) -> list[str]:
     """`identity_allele` over a batch."""
     return list(map(identity_allele, alleles))
