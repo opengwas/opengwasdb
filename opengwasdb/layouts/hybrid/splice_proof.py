@@ -35,6 +35,7 @@ from opengwasdb.layouts.hybrid.splice_add import recorded_disputes, source_dispu
 from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.guard import CellSpaces, ReleaseIdentity
+from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.manifest import release_spaces
 from opengwasdb.store_reader.release import release_arrays
 
@@ -561,25 +562,79 @@ def _expected_names(plan: SplicePlan) -> list[tuple[str, str | None]]:
             sides[row][side] = held
     withheld = set() if plan.add is None else recorded_disputes(open_store(plan.add.path))
     source_withheld = source_disputes(open_store(plan.source))
-    return [_section_7(theirs, mine, withheld, source_withheld) for theirs, mine in sides]
+    collided = _collisions(sides, [path for path, _ in maps])
+    return [_section_7(theirs, mine, withheld, source_withheld, row in collided)
+            for row, (theirs, mine) in enumerate(sides)]
 
 
-def _named_rows(path: Path, image: np.ndarray) -> Iterator[tuple[int, tuple[str, str, Any]]]:
-    """Each row of `path`'s axis with an image: where, and its ALID, name, source_alid."""
+def _named_rows(path: Path, image: np.ndarray) -> Iterator[tuple[int, tuple[str, str, Any, int]]]:
+    """Each row of `path`'s axis with an image: where, and its ALID, name, source_alid and
+    row on `path`'s own axis."""
     with closing(open_store(path).variant_axis(aliases=False)) as axis:
         for record in axis.records():
             if image[record.variant_index] >= 0:
                 yield int(image[record.variant_index]), (
-                    record.alid, record.rsid or "", record.source_alid or None)
+                    record.alid, record.rsid or "", record.source_alid or None,
+                    int(record.variant_index))
+
+
+#: Dense rows `_dense_observed` reads at a time.
+_OBSERVED_BATCH = 65_536
+
+
+def _collisions(sides: list[list[Any]], paths: list[Path]) -> set[int]:
+    """The spliced rows both releases hold where one holds a `source_alid` and the other
+    none at a row its own record says it observed (`_observed`): a collision (§7)."""
+    present = np.array([[held is not None for held in pair] for pair in sides], dtype=bool)
+    valued = np.array([[held is not None and held[2] is not None for held in pair]
+                       for pair in sides], dtype=bool)
+    found: set[int] = set()
+    for side, path in enumerate(paths):
+        rows = np.flatnonzero(present.all(axis=1) & valued[:, 1 - side] & ~valued[:, side])
+        own = np.array([sides[int(row)][side][3] for row in rows], dtype=np.int64)
+        found.update(int(row) for row in rows[_observed(path, own)])
+    return found
+
+
+def _observed(path: Path, rows: np.ndarray) -> np.ndarray:
+    """Whether `path` observed each of `rows` of its shared axis, read from its record:
+    an Overflow association there (the `by_variant` counts), or a Dense cell held and not
+    imputed (`_dense_observed`)."""
+    if not rows.size:
+        return np.zeros(0, dtype=bool)
+    offsets = release_arrays(path)["ragged"]["by_variant"]["offsets"]
+    bounds = np.asarray(offsets.get_coordinate_selection(np.concatenate([rows, rows + 1])))
+    seen = bounds[len(rows):] > bounds[:len(rows)]
+    shared = np.load(dense_to_shared_path(path))
+    where = np.searchsorted(shared, rows)
+    on = where < len(shared)
+    on[on] = shared[where[on]] == rows[on]
+    seen[on] |= _dense_observed(path, where[on])
+    return seen
+
+
+def _dense_observed(path: Path, rows: np.ndarray) -> np.ndarray:
+    """Whether a cell of each Dense row of `rows` (ascending) is held and not imputed,
+    read a batch of rows at a time."""
+    grid = release_arrays(path / "dense")
+    codec = StoreCodec(open_store(path / "dense").manifest.encoding)
+    out = np.zeros(len(rows), dtype=bool)
+    for lo in range(0, len(rows), _OBSERVED_BATCH):
+        part = (rows[lo : lo + _OBSERVED_BATCH], slice(None))
+        held = ~codec.missing_mask(grid["z"].get_orthogonal_selection(part))
+        if "imputed" in grid:
+            held &= np.asarray(grid["imputed"].get_orthogonal_selection(part)) == 0
+        out[lo : lo + _OBSERVED_BATCH] = held.any(axis=1)
+    return out
 
 
 def _section_7(theirs: Any, mine: Any, withheld: AbstractSet[str],
-               source_withheld: AbstractSet[str] | None) -> tuple[str, Any]:
+               source_withheld: AbstractSet[str] | None, collided: bool) -> tuple[str, Any]:
     if theirs is None or mine is None:
-        _, name, source_alid = theirs if theirs is not None else mine
-        return name, source_alid
+        held = theirs if theirs is not None else mine
+        return held[1], held[2]
     return (_table_name(theirs[0], theirs[1], mine[1], withheld, source_withheld),
-            _table_source_alid(theirs[2], mine[2]))
+            _table_source_alid(theirs[2], mine[2], collided))
 
 
 def _table_name(alid: str, source: str, increment: str, withheld: AbstractSet[str],
@@ -602,12 +657,17 @@ def _no_source_dispute(alid: str, source_withheld: AbstractSet[str] | None) -> b
     return source_withheld is not None and alid not in source_withheld
 
 
-def _table_source_alid(source: str | None, increment: str | None) -> str | None:
-    """ADR 0109 §7's `source_alid` for a row both releases hold: the one either holds,
-    none only where both hold one and they differ (collided, ADR 0105 §8)."""
-    if source is None or increment is None:
-        return source if increment is None else increment
-    return source if source == increment else None
+def _table_source_alid(source: str | None, increment: str | None,
+                       collided: bool) -> str | None:
+    """ADR 0109 §7's `source_alid` table for a row both releases hold, one row of it per
+    branch: the same value stands; two values, or a value against a none where that
+    release observed the row (`collided`), are none (ADR 0105 §8); a value against a none
+    at a panel-only row stands."""
+    if source == increment:
+        return source
+    if collided or (source is not None and increment is not None):
+        return None
+    return source if increment is None else increment
 
 
 def _prove_rho(plan: SplicePlan, staged: Path) -> Iterator[str]:

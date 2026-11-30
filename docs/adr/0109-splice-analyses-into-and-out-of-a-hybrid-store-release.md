@@ -563,7 +563,7 @@ So splice decides per variant, by ALID:
 | `rsA` | blank, not a recorded dispute | `rsA` | the same: the union's harvest takes the first non-empty name |
 | `rsA` | blank, a dispute the Increment's build recorded | blank (both built under `drop`; an Increment built under `refuse` has no disputes) | the same: the key is disputed in the union too |
 | `rsA` | `rsB` | blank under `drop`; refused under `refuse` | the same, unless the two names came through opposite allele orders that each agree internally, where the union keeps the first name: permitted difference 6 |
-| blank | `rsA` | `rsA`, unless SOURCE's build recorded a dispute reaching the variant; blank for a SOURCE that records no disputes (built before #522) *(#522, real-data round 1)* | the same: a SOURCE blank no recorded dispute reached is one no SOURCE source named, and the union names it. A SOURCE that records none cannot tell its blanks apart, so its blank stays: permitted difference 6 |
+| blank | `rsA` | `rsA`, unless SOURCE's record lists a dispute reaching the variant; blank for a SOURCE that records no disputes (built before #522), or whose record says its kept rows' disputes are unknown *(#522, real-data round 1; fix round 8)* | the same: a SOURCE blank no recorded dispute reached is one no SOURCE source named, and the union names it. A SOURCE that records none cannot tell its blanks apart, so its blank stays: permitted difference 6 |
 | (variant new to the release) | `rsA` or blank | the Increment's | the same: only the Increment's sources name it |
 
 **The asymmetry is deliberate** *(ruling, review round 2)*. Against an Increment blank,
@@ -578,12 +578,41 @@ see allele orders, so it withholds that name. And it fills a SOURCE blank only w
 build recorded which of its blanks were disputes (#522): a SOURCE that records none keeps
 its blank, which may be a withheld dispute. Both lose a name and never give a disputed one.
 
-**`source_alid`.** If both releases hold one and the two differ, the row becomes "none: two
-source variants collided onto one row", the sidecar's existing state (ADR 0105 §8). A value
-against none is no collision: the release that observed the variant names its source, as
-the union does *(#522, real-data round 1: a merge that called it a collision blanked
-1,069,999 rows of the real-data splice, every one a variant one release observed and the
-other held only as a panel row)*.
+**The splice's own dispute record** *(#522, fix round 8)*. A spliced release is a later
+splice's SOURCE, so its `rsid_disputes` must answer the same question a build's does: which
+of its blanks may be a withheld name. It lists every variant SOURCE's record and the
+Increment's list, and every row this merge withheld a name at (`rsA` against `rsB`): a
+union of all three builds withholds or names those first-come, and never takes a later
+Increment's name there. Where SOURCE recorded no disputes, the record says so
+(`kept_unknown`), and a later splice keeps the kept rows' blanks exactly as it keeps a
+legacy SOURCE's. Without that flag the record would read as complete, and a second splice
+would fill a legacy release's withheld disputes with a disputed name.
+
+**`source_alid`.** None means one of two things: the release did not observe the variant
+(a panel row only), or two source variants collided onto it (ADR 0105 §8; `note_origin`).
+They are told apart by what the release records: a release observed a row if it holds a
+Dense cell there that completion did not impute, or an Overflow association there.
+*(#522, fix round 8.)*
+
+| SOURCE's `source_alid` | The Increment's | Splice writes |
+|---|---|---|
+| `x` | `x` | `x` |
+| `x` | `y` | none: two source variants collided |
+| `x` | none, at a row the Increment observed | none: its sources collided there, and so do the union's |
+| `x` | none, at a row the Increment did not observe | `x` |
+| none, at a row SOURCE observed | `x` | none: SOURCE's sources collided there |
+| none, at a row SOURCE did not observe | `x` | `x`, listed as a change |
+| none | none | none |
+
+A value against an unobserved none is no collision: the release that observed the variant
+names its source, as the union does *(real-data round 1: a merge that called it a collision
+blanked 1,069,999 rows of the real-data splice)*. Counted on those releases (fix round 8),
+every one of the 1,069,999 is a panel-only none: 535,594 where R_B is none, 534,405 where the
+Increment is, and none observed. One case is not decided right: a release whose sources
+collide at a variant whose every cell was then dropped (QC, the MAF floor) records the
+collision without an observation, so the other side's value is taken. The union keeps it
+none. It is not reached on the real data above, and §8a's union comparison is what would
+catch it.
 
 **A drop cannot undo a withheld or collided state.** A name that a now-dropped Analysis's
 source made ambiguous stays absent, for the reason above.
@@ -613,7 +642,7 @@ produces it, and the test asserts the difference is exactly the one named.
 | 3 | the `eaf` plan, where the union measures another `residual_range`. Splice keeps `R_B`'s. (`z`'s scale is fixed, `ogquery/encoding/plan.py:429`, so it cannot differ) | an I whose EAF residuals make the union's measured range differ from `R_B`'s, with the two ranges recorded |
 | 4 | Rho values of pairs involving an added Analysis, and of kept pairs, against `R_union`: within a bound of **0, bitwise**, on the Trial Store and on real data *(orchestrator's ruling, 29 Nov 2026: measured on the owner's real-data run at `80f65772`, B = 20 OGS-00011 Analyses and I = 5, 0 pairs differ and the largest difference is 0.0; a real-data difference fails and reopens it)*. `n_null` exact. The estimator is a nonlinear minimiser over float64 products (`rho.py:127`, `:236`), so no ulp bound follows from summation order. Kept pairs equal `R_B`'s byte for byte | B wide enough that the union's products block differently |
 | 5 | EAF-orientation evidence: `analyses.tsv`'s `eaf_orientation`, `eaf_orientation_r`, `eaf_orientation_n`, and `provenance.eaf_orientation`, for every Analysis. An added Analysis's verdict may differ through the overlap gate, the variance gate or the sign (§3). Kept Analyses keep `R_B`'s | an I whose overlap with `R_B`'s baselines clears `min_overlap` while its leave-one-out overlap in the union does not, and one where the variance gate decides |
-| 6 | names: two names that agree within opposite allele orders are withheld, and the blank of a SOURCE that records no disputes stays blank (§7) | one opposite-order pair, one dispute recorded by I's build against a name in B, and one I blank that is not a dispute; a blank in B that I names and no B source named is named, as in the union, since R_B records its disputes (#522), and so are the one-sided rows of `source_alid` and name, each observed and named on one side only |
+| 6 | names: two names that agree within opposite allele orders are withheld, and the blank of a SOURCE that records no disputes stays blank (§7) | one opposite-order pair, one dispute recorded by I's build against a name in B, and one I blank that is not a dispute; a blank in B that I names and no B source named is named, as in the union, since R_B records its disputes (#522), and so are the one-sided rows of `source_alid` and name, each observed and named on one side only. A row B and I name two ways, which the union names first-come, is withheld and must be on the splice's dispute record; a `source_alid` none at a row the release observed (a collision, planted in copies, since a GRCh38 build cannot reach one) stays none *(#522 fix round 8)* |
 | 7 | `release_id`, `created_at`, `lineage` | every run |
 | 8 | (drop only) off-panel orphans: a pruned variant a rebuild keeps, and a carried orphan a rebuild drops (§6) | a variant observed only by D and routed without admission by a kept Analysis, and an association-less variant routed only by D |
 | 9 | *(owner: ruling 10)* `se`, where either release's is `int8_residual`: decoded SEs within **both releases' SE error bounds** in log (an imputed cell's with each release's input bound where the inputs differ, below), so `se_coefficients` and codes may differ, an added Analysis's and a kept one's (whose cells decode against each release's EAF). A release's bound is its residual half step (`r/254`), plus each decoded `float32`'s spacing (an added SE is coded from `se_exact`, #522, so no `float16` rounding enters it); a `float16` plane's own rounding. The union's `se` plan may differ too, another range or `float16`: permitted, and recorded. Kept SE stays `R_B`'s byte for byte | R_B `int8_residual`, SEs that follow the EAF; the union chooses its own plan (on the Trial, as on the owner's real data, the same kind and range) |

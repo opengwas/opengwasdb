@@ -367,7 +367,8 @@ def merge_axes(
                 if image[record.variant_index] >= 0:
                     rows[int(image[record.variant_index])][side] = record
     merged = MergedAxis([], {}, [], [], [])
-    for theirs, mine in rows:
+    collided = _collided(rows, (source, increment))
+    for at, (theirs, mine) in enumerate(rows):
         held = theirs if theirs is not None else mine
         merged.variants.append(CanonicalVariant(held.chromosome, held.position,
                                                 held.effect_allele, held.other_allele))
@@ -375,8 +376,73 @@ def merge_axes(
                             source_disputed)
         if name:
             merged.rsids[held.alid] = name
-        merged.source_alids.append(_merged_source_alid(theirs, mine, merged))
+        merged.source_alids.append(_merged_source_alid(theirs, mine, merged, at in collided))
     return merged
+
+
+def _collided(rows: Sequence[Sequence[Any]], paths: tuple[Path, Path]) -> set[int]:
+    """The union rows where one release holds a `source_alid` and the other none at a row
+    it observed (`observed_at`): its sources collided there (§7)."""
+    found: set[int] = set()
+    for side, path in enumerate(paths):
+        at = [i for i, pair in enumerate(rows) if _alone_without(pair, side)]
+        if at:
+            seen = observed_at(path, np.asarray([rows[i][side].variant_index for i in at]))
+            found.update(i for i, flag in zip(at, seen, strict=True) if flag)
+    return found
+
+
+def _alone_without(pair: Sequence[Any], side: int) -> bool:
+    """Whether both releases hold the row and only `side`'s `source_alid` is none."""
+    if pair[0] is None or pair[1] is None:
+        return False
+    return _source_alid(pair[side]) is None and _source_alid(pair[1 - side]) is not None
+
+
+def observed_at(path: Path, rows: np.ndarray) -> np.ndarray:
+    """For each of `rows` of `path`'s shared axis, whether the release observed the
+    variant (§7): an Overflow association there (its `by_variant` index), or a Dense cell
+    it holds and did not impute. An Overflow holds no imputed cell (spec §2c)."""
+    rows = np.asarray(rows, dtype=np.int64)
+    offsets = release_arrays(path)["ragged"]["by_variant"]["offsets"]
+    starts = np.asarray(offsets.get_coordinate_selection(rows))
+    ends = np.asarray(offsets.get_coordinate_selection(rows + 1))
+    return (ends > starts) | _dense_observes(path, rows)
+
+
+def _dense_observes(path: Path, rows: np.ndarray) -> np.ndarray:
+    """For each of `rows` (shared), whether a Dense cell there is held and not imputed:
+    the rows read a stored band at a time, only the bands that hold one."""
+    from opengwasdb.encoding.codec import StoreCodec
+
+    dense = _dense_rows_of(np.load(dense_to_shared_path(path)), rows)
+    out = np.zeros(len(rows), dtype=bool)
+    order = np.flatnonzero(dense >= 0)
+    if not order.size:
+        return out
+    grid = release_arrays(path / "dense")
+    missing = StoreCodec(open_store(path / "dense").manifest.encoding).missing_mask
+    z, imputed = grid["z"], grid["imputed"] if "imputed" in grid else None
+    step = int(z.shards[0] if z.shards else z.chunks[0])
+    order = order[np.argsort(dense[order], kind="stable")]
+    bands = dense[order] // step
+    for group in np.split(order, np.flatnonzero(np.diff(bands)) + 1):
+        r0 = int(dense[group[0]] // step) * step
+        local = dense[group] - r0
+        r1 = r0 + int(local.max()) + 1
+        seen = ~missing(np.asarray(z[r0:r1])[local])
+        if imputed is not None:
+            seen &= np.asarray(imputed[r0:r1])[local] == 0
+        out[group] = seen.any(axis=1)
+    return out
+
+
+def _dense_rows_of(dense_to_shared: np.ndarray, rows: np.ndarray) -> np.ndarray:
+    """Each shared row's Dense row, or -1 where the Dense axis does not hold it."""
+    size = int(max(dense_to_shared.max(initial=-1), rows.max(initial=-1))) + 1
+    inverse = np.full(size, -1, dtype=np.int64)
+    inverse[dense_to_shared] = np.arange(len(dense_to_shared), dtype=np.int64)
+    return inverse[rows]
 
 
 def _merged_name(theirs: Any, mine: Any, disputed: bool, refuse: bool, merged: MergedAxis,
@@ -435,26 +501,30 @@ def _withheld(alid: str, before: str, offered: str, refuse: bool) -> str:
     return "the Increment names it otherwise"
 
 
-def _merged_source_alid(theirs: Any, mine: Any, merged: MergedAxis) -> str | None:
-    """One row's `source_alid` (§7): the one either release holds; none only where both
-    hold one and the two differ, the sidecar's collided state (ADR 0105 §8). A value
-    against none is no collision: the release that observed the variant names its source,
-    as a union build does, and a change from SOURCE's none is listed."""
+def _merged_source_alid(theirs: Any, mine: Any, merged: MergedAxis,
+                        collided: bool) -> str | None:
+    """One row's `source_alid` (§7's second table). Two values that differ, or a value
+    against a none at a row that release observed (`collided`), are the sidecar's collided
+    state (ADR 0105 §8), as in the union. A value against a none at a row that release
+    holds only as a panel row is no collision: the release that observed the variant names
+    its source, as a union build does. A change from SOURCE's is listed."""
     if theirs is None or mine is None:
         return _source_alid(_held(theirs, mine))
     before, offered = _source_alid(theirs), _source_alid(mine)
-    if offered is None or before == offered:
+    if before == offered:
         return before
+    if collided or (before is not None and offered is not None):
+        if before is not None:
+            merged.changes.append({"alid": theirs.alid, "field": "source_alid",
+                                   "before": before, "after": None, "increment": offered,
+                                   "reason": "two source variants collided onto one row"})
+        return None
     if before is None:
         merged.changes.append({"alid": theirs.alid, "field": "source_alid", "before": None,
                                "after": offered, "increment": offered,
                                "reason": "only the Increment's sources observed it"})
         return offered
-    merged.changes.append({"alid": theirs.alid, "field": "source_alid",
-                           "before": theirs.source_alid, "after": None,
-                           "increment": mine.source_alid,
-                           "reason": "two source variants collided onto one row"})
-    return None
+    return before
 
 
 def _source_alid(record: Any) -> str | None:

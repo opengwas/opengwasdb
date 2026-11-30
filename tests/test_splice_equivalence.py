@@ -12,6 +12,8 @@ merge is exercised: a blank in B that I names (permitted difference 6), a name I
 blank, a name both give, and one site its sources name two ways, which every build here
 names first-come (the engine finds a dispute between spellings of one routing key, not
 between two sources at one site: see the #522 report), so splice and union agree.
+A `source_alid` collision, which a GRCh38 build cannot reach, is planted in copies, in the
+release and the union alike (`_with_collision`).
 
 Every structure is compared keyed by `analysis_id` and ALID, exhaustively, each in one
 `*_differences` function that every test, the planted difference included, goes through:
@@ -1775,6 +1777,71 @@ def test_a_fill_left_out_above_65504_is_permitted_only_per_cell_from_the_record(
     assert (answers == []) is permitted, answers
 
 
+def _collided_alid() -> str:
+    """A reference-panel row both B's sources and I's observe (`a` and `d` observe every
+    panel row), outside the LD block and named by neither: where a collision is planted."""
+    from clump_stores import _block_ld, panel_rows
+
+    snvs = [r for r in panel_rows() if len(r.ref) == len(r.alt) == 1]
+    taken = set(_block_ld()[0]) | set(_named_alids()) | set(_one_sided_alids())
+    return next(r.alid for r in snvs[::2][10:] if r.alid not in taken)
+
+
+def _with_collision(release: Path, alid: str, directory: Path) -> Path:
+    """A copy of `release` whose `source_alid` is none at `alid`, through the axis's one
+    writer: what its sources leave there when two origins reach the variant
+    (`note_origin`). A GRCh38 Trial build cannot reach that state, since it needs a
+    liftover or a second assembly and §3's pins refuse a mix, so it is planted, in the
+    release and in the union alike, as the union's sources would collide there too."""
+    from splice_releases import copied
+
+    from opengwasdb.variants.axis import write_variant_axis
+    from opengwasdb.variants.normalise import CanonicalVariant
+
+    copy = copied(release, directory)
+    records = _records(copy)
+    write_variant_axis(
+        copy, [CanonicalVariant(r.chromosome, r.position, r.effect_allele, r.other_allele)
+               for r in records], {r.alid: r.rsid for r in records if r.rsid},
+        [None if r.alid == alid else r.source_alid for r in records])
+    return copy
+
+
+def _spliced_copy(releases: dict[str, Path], destination: Path) -> Path:
+    """`releases`' Increment spliced into their R_B, as the module's splice is."""
+    from clump_stores import LD_STORE
+    from splice_releases import SUBSET, subset_list
+
+    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+
+    splice_release(releases["b"], destination, add=releases["increment"],
+                   ld_stores={"EUR": str(LD_STORE)},
+                   indexed_subsets={SUBSET: SubsetInput(subset_list(releases["b"].parent),
+                                                        "skip")})
+    return destination
+
+
+@trial_only
+@pytest.mark.parametrize("collided", ["b", "increment"])
+def test_a_source_alid_none_at_an_observed_row_stays_a_collision(
+    releases: dict[str, Path], tmp_path: Path, collided: str
+) -> None:
+    """A none where the release observed the variant is a collision (#522 fix round 8,
+    2): its sources reached the row from two origins, as the union's do, so the splice
+    keeps it none whatever the other release holds. Its counterpart, a none at a row the
+    release holds only as a panel row, takes the other side's value: the one-sided rows
+    `test_every_name_is_the_unions_but_difference_6` compares (`_one_sided_alids`)."""
+    alid = _collided_alid()
+    held = [{r.alid: r.source_alid for r in _records(releases[k])} for k in ("b", "increment")]
+    assert held[0][alid] == held[1][alid] == alid
+    planted = {**releases,
+               collided: _with_collision(releases[collided], alid, tmp_path / collided),
+               "union": _with_collision(releases["union"], alid, tmp_path / "union")}
+    spliced = _spliced_copy(planted, tmp_path / "spliced.opengwasdb")
+    assert {r.alid: r.source_alid for r in _records(spliced)}[alid] is None
+    assert name_differences(spliced, planted["union"], _permitted_names(planted)) == []
+
+
 @trial_only
 def test_a_merge_that_blanks_a_one_sided_source_alid_fails_the_proof(
     releases: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1789,7 +1856,7 @@ def test_a_merge_that_blanks_a_one_sided_source_alid_fails_the_proof(
     from opengwasdb.layouts.hybrid import splice_add
     from opengwasdb.layouts.hybrid.splice import SpliceProofError, SubsetInput, splice_release
 
-    def collided(theirs: Any, mine: Any, merged: Any) -> str | None:
+    def collided(theirs: Any, mine: Any, merged: Any, _observed_none: bool) -> str | None:
         if theirs is None or mine is None:
             return (theirs or mine).source_alid or None
         if (theirs.source_alid or None) == (mine.source_alid or None):
