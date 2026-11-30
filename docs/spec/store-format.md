@@ -3742,8 +3742,12 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   (§12, ADR 0028), a Rho Matrix estimated under another `grid_n` or `method` or whose
   `overflow_only` record the reader refuses (#496), a kept Analysis whose
   `completion_n_missing_total` is blank, and every missing or mismatched input of a post
-  step: `--ld-store ANCESTRY=PATH` for each ancestry SOURCE's Clumps mapped and no other,
-  each matching the identity the Clumps recorded (§18.1), and `--indexed-subset
+  step: `--ld-store ANCESTRY=PATH`, `--ld-store-y ANCESTRY=PATH` and
+  `--ld-store-mt ANCESTRY=PATH` for the exact ancestries recorded in each of SOURCE's
+  Clumps maps `ld_stores`, `ld_stores_y` and `ld_stores_mt`, respectively. Each Store
+  must match its recorded identity (§18.1). An absent Y or MT map requires no flags for
+  that chromosome. SOURCE's Dense Component and Ragged Overflow must agree on the Y
+  and MT maps. The splice also requires `--indexed-subset
   NAME=PATH,POLICY` for each Indexed Variant Subset SOURCE carries, whose list's sha256 is
   the recorded `input_sha256` and whose POLICY is an `--overflow-only` policy (§10b). A
   drop uses no `--source-record` attestation: its lineage entry's `source_record` is
@@ -3757,22 +3761,24 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   question set asked of both releases and projected through the maps answers the same,
   exactly (`eaf` included: a drop carries every kept code byte for byte), after the
   spliced shared axis is found to be SOURCE's under the map, every dropped id is refused
-  as unknown, every removed variant is absent, and `validate`, run with the `--ld-store`
-  mapping, passes.
+  as unknown, every removed variant is absent, and `validate` passes with all the
+  clumping reference maps used to rebuild the Clumps.
   `--reason` or `--source-record` with `--prove-only` is refused: nothing is recorded to
   carry either. The proof holds the spliced shared axis to SOURCE's under the map before
   it opens the spliced release for any query, and refuses a mismatch there.
   With `--prove-only` DESTINATION is a release the same request already spliced from
-  SOURCE (its last `provenance.lineage` entry says so): those proofs and `validate` run on
-  it again, nothing is written, and the same one JSON object is printed. `--plan` checks every refusal and prints one JSON object,
-  writing nothing: the maps (`analysis_map`, by `analysis_id`; `shared_map`, its
+  SOURCE (its last `provenance.lineage` entry says so). The splice checks the same
+  pins, then runs those proofs and `validate` again with all clumping reference maps.
+  It prints one JSON object without writing to either release. `--plan` checks every
+  refusal and prints one JSON object without writing: the maps (`analysis_map`, by `analysis_id`; `shared_map`, its
   `n_before`, `n_after` and `n_removed`), the variants removed, and `phases`, each with
   its `name` and the `work` it will do. Otherwise stdout is one JSON object: the plan's
   keys, `release_id`, the `validate` verdict as `validate --format json` gives it, the
   post-step counts (`n_associations`, every Dense cell holding a value and every Overflow
   association; `n_top_hits`; and with Clumps `n_loci_5e8` and `n_unclumped_5e8`), the
   proof's counts, `elapsed_s`, and `phases`, each with its `seconds`. Progress goes to
-  stderr. `--add` (#522) is refused.
+  stderr. `--add INCREMENT` adds or replaces Analyses under the same post-step input
+  rules with the additional pins and proofs specified in ADR 0112 §3, §8 and §11.
 
 ### 20.2 Phenotype-SD estimation CLI interface
 

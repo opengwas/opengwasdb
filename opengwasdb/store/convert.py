@@ -56,7 +56,7 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, TextIO, TypedDict, Unpack
 
 import numpy as np
 
@@ -1157,6 +1157,14 @@ def copy_path(source: Path, destination: Path) -> None:
     )
 
 
+class _ClumpingReferences(TypedDict, total=False):
+    """The reference maps forwarded to every staged validation."""
+
+    ld_stores: Mapping[str, str | Path] | None
+    ld_stores_y: Mapping[str, str | Path] | None
+    ld_stores_mt: Mapping[str, str | Path] | None
+
+
 def require_valid_staged_release(
     staged_path: Path,
     destination: Path,
@@ -1164,8 +1172,8 @@ def require_valid_staged_release(
     error: type[Exception] = ConversionError,
     what: str = "converted",
     n_workers: int = 1,
-    ld_stores: Mapping[str, str] | None = None,
     stream: TextIO | None = None,
+    **clumping: Unpack[_ClumpingReferences],
 ) -> dict[str, Any]:
     """Publish only a staged copy that validates with no errors (issue #164), and return
     the verdict as `validate --format json` prints it (`ValidationResult.verdict`).
@@ -1173,12 +1181,13 @@ def require_valid_staged_release(
     Shared with the rewrite to 0.3.0 (`opengwasdb.store.rewrite`) and splice
     (`layouts.hybrid.splice`), which raise their own `error` and name themselves as
     `what`. `n_workers` is `validate --n-workers`: the report is the same at any size.
-    `ld_stores` is `validate --ld-store`, for a release whose Clumps are judged against
-    them; splice reports the verdict, so the registry runs no second `validate` (ADR 0112
+    The LD, Y and MT maps are `validate`'s clumping references. Splice reports the
+    verdict, so the registry runs no second `validate` (ADR 0112
     §12). Each error is printed to `stream`, stdout when None.
     """
-    verdict = validation_verdict(staged_path, n_workers=n_workers, ld_stores=ld_stores,
-                                 stream=stream)
+    verdict = validation_verdict(
+        staged_path, n_workers=n_workers, stream=stream, **clumping
+    )
     if not verdict["ok"]:
         raise error(
             f"the {what} release has {len(verdict['errors'])} validation error(s); a release "
@@ -1192,14 +1201,14 @@ def validation_verdict(
     release: Path,
     *,
     n_workers: int = 1,
-    ld_stores: Mapping[str, str] | None = None,
     stream: TextIO | None = None,
+    **clumping: Unpack[_ClumpingReferences],
 ) -> dict[str, Any]:
     """`validate` of `release`, in full, as `validate --format json` prints its verdict
     (`ValidationResult.verdict`), each error printed to `stream` (stdout when None). The
     judging both a publish gate (`require_valid_staged_release`) and splice's
     `--prove-only` share; each refuses a failing verdict with its own words."""
-    result = validate_store(release, n_workers=n_workers, ld_stores=ld_stores)
+    result = validate_store(release, n_workers=n_workers, **clumping)
     for message in result.errors:
         print(f"  ERROR {message}", file=stream, flush=True)
     return result.verdict()

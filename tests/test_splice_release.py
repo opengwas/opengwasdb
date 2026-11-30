@@ -610,6 +610,26 @@ def test_a_drop_without_a_collision_record_keeps_030(
     assert not any((destination / name).exists() for name in COLLISION_FILENAMES)
 
 
+def test_a_drop_accepts_source_clumps_from_before_y_and_mt(
+    splice_seed: Path, tmp_path: Path,
+) -> None:
+    source = copied(splice_seed, tmp_path / "legacy")
+    for component in ("data.zarr", "dense/data.zarr"):
+        path = source / component / "top_hits/p_5e_08/clumps/default"
+        attrs = zarr.open_group(str(path), mode="r+").attrs
+        clumps = dict(attrs["clumps"])
+        assert clumps.pop("ld_stores_y") == {}
+        assert clumps.pop("ld_stores_mt") == {}
+        attrs["clumps"] = clumps
+
+    destination = tmp_path / "drop"
+    run = CliRunner().invoke(app, _command(source, destination))
+    assert run.exit_code == 0, run.output
+    assert json.loads(run.stdout)["validate"]["ok"]
+    counts = _rows(destination)["b"]
+    assert counts["n_loci_5e8"] == _rows(source)["b"]["n_loci_5e8"] != "0"
+
+
 def test_a_drop_records_no_attestation_it_did_not_use(spliced: dict[str, Any]) -> None:
     """A drop builds nothing against SOURCE's Variant Reference, so it uses none of the
     `--source-record` it was handed, and its lineage records none (ADR 0112 §9, §12)."""

@@ -36,7 +36,7 @@ What a drop does, in one staged pass (`splice_release`):
    releases; every dropped id is refused by the reader, never answered empty; every pruned
    ALID is absent. An index read from SOURCE is read in SOURCE's spaces and its image in
    the new release's (ogquery#13).
-   Then `validate`, in full, with the `--ld-store` mapping
+   Then `validate`, in full, with all the clumping reference maps
    (`store.convert.require_valid_staged_release`). Any failure discards the staging
    directory; the source is never written. Progress goes to stderr: a caller's stdout is
    the report's alone.
@@ -51,8 +51,8 @@ import json
 import sys
 import time
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from collections.abc import Iterator, Mapping, Sequence, Set
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -60,6 +60,16 @@ from typing import Any
 
 import numpy as np
 
+from opengwasdb.clumps import (
+    HAPLOID,
+    HAPLOID_MT,
+    HAPLOID_Y,
+    ClumpRefusal,
+    close_haploid_ld_stores,
+    close_ld_stores,
+    open_all_haploid_ld_stores,
+    open_ld_stores,
+)
 from opengwasdb.completion.ancestry_filter import imputes_every_analysis
 from opengwasdb.encoding.codec import write_exact_table
 from opengwasdb.layouts.dense.indexed_subsets import flat_column, flat_key, flat_row
@@ -383,13 +393,13 @@ def _phase_work(plan: SplicePlan) -> dict[str, str]:
                   "the lineage entry",
         "tiers": "rebuild both components' Top-Hit tiers",
         "recount": "recount the Top-Hit Counts",
-        "clumps": "re-clump the 5e-8 tier against the --ld-store mapping",
+        "clumps": "re-clump the 5e-8 tier against SOURCE's pinned LD, Y and MT Stores",
         "indexed_subsets": f"rebuild {', '.join(plan.subsets)} from each --indexed-subset",
         "overview": "write overview.html",
         "proof": "decode every kept cell against SOURCE's"
                  + (" and every added one against the Increment's" if n_added else "")
                  + "; refuse each dropped id; look up each pruned ALID",
-        "validate": "validate the staged release in full, with the --ld-store mapping",
+        "validate": "validate the staged release in full, with all clumping reference maps",
     }
     left_out = {"rho": plan.rho_overflow_only is None, "clumps": not plan.clumped,
                 "indexed_subsets": not plan.subsets}
@@ -441,7 +451,7 @@ def plan_splice(
                                    "completion_n_imputed_total"),
         n_failed_dropped=_failed_dropped(path, ids, np.flatnonzero(~keep)),
         rho_overflow_only=_carried_rho(path, analysis_map),
-        clumped=_recorded_ld_stores(root) is not None,
+        clumped=root.manifest.clumps is not None,
         subsets=tuple(sorted(_held_subsets(path))),
         source_spaces=release_spaces(path),
         source_collisions=source_collisions,
@@ -677,6 +687,8 @@ class SpliceRequest:
     source_record: Mapping[str, Any] | None = None
     ld_stores: Mapping[str, str | Path] | None = None
     indexed_subsets: Mapping[str, SubsetInput] | None = None
+    ld_stores_y: Mapping[str, str | Path] | None = None
+    ld_stores_mt: Mapping[str, str | Path] | None = None
 
 
 def preflight(
@@ -690,7 +702,10 @@ def preflight(
     plan = plan_splice(
         source_path, add=request.add, drop=request.drop, source_record=request.source_record
     )
-    return plan, refuse_post_inputs(source_path, request.ld_stores, request.indexed_subsets)
+    return plan, refuse_post_inputs(
+        source_path, request.ld_stores, request.indexed_subsets,
+        ld_stores_y=request.ld_stores_y, ld_stores_mt=request.ld_stores_mt,
+    )
 
 
 def _refuse_source(path: Path) -> OpenGWASDBStore:
@@ -863,85 +878,139 @@ def _kept_observes(by_variant: Any, rows: np.ndarray, analysis_map: IndexMap) ->
 # ── the post steps' inputs: refused before anything is staged (§3, §4) ────────
 
 
-#: The identity a Clumps group records for each LD Store, compared with the one given.
-_LD_IDENTITY_KEYS = (
-    "name", "kind", "format_version", "samples_sha256", "provenance_sha256",
-    "reference_assembly", "n", "k", "t_far", "t_partner", "near_bp", "far_bp", "r_scale", "r2",
-)
-
-
 @dataclass(frozen=True)
 class PostInputs:
-    """What the post steps need that the release does not record: the clumping LD Stores
-    (None where the source has no Clumps) and each subset's list and policy."""
+    """The paths resolved against SOURCE's Clumps and each subset's list and policy."""
 
     ld_stores: dict[str, str] | None
     subsets: dict[str, SubsetInput]
+    ld_stores_y: dict[str, str] | None = None
+    ld_stores_mt: dict[str, str] | None = None
 
 
 def refuse_post_inputs(
     source: str | Path,
     ld_stores: Mapping[str, str | Path] | None,
     indexed_subsets: Mapping[str, SubsetInput] | None,
+    *,
+    ld_stores_y: Mapping[str, str | Path] | None = None,
+    ld_stores_mt: Mapping[str, str | Path] | None = None,
 ) -> PostInputs:
-    """Refuse a missing or mismatched `--ld-store` or `--indexed-subset` (§3, §4)."""
+    """Require exactly SOURCE's reference maps and indexed subsets (§3, §4)."""
     root = open_store(Path(source))
+    recorded = _recorded_clumping(root)
+    genome = _clumping_paths(recorded, "ld_stores", ld_stores, "--ld-store", "LD Store")
+    given_haploid = {HAPLOID_Y.chromosome: ld_stores_y, HAPLOID_MT.chromosome: ld_stores_mt}
+    haploid = {
+        h.chromosome: _clumping_paths(
+            recorded, h.key, given_haploid[h.chromosome], h.option, h.noun
+        )
+        for h in HAPLOID
+    }
+    if recorded is not None:
+        _refuse_clumping_identities(root.manifest.reference_assembly, recorded, genome, haploid)
     return PostInputs(
-        ld_stores=_clumping_stores(root, {k: str(v) for k, v in (ld_stores or {}).items()}),
+        ld_stores=genome if recorded is not None else None,
         subsets=_subset_inputs(root, dict(indexed_subsets or {})),
+        ld_stores_y=haploid[HAPLOID_Y.chromosome] or None,
+        ld_stores_mt=haploid[HAPLOID_MT.chromosome] or None,
     )
 
 
-def _recorded_ld_stores(root: OpenGWASDBStore) -> dict[str, dict[str, Any]] | None:
-    """The `ld_stores` the source's Clumps record, or None where it has no Clumps."""
-    manifest = json.loads((root.path / "manifest.json").read_text(encoding="utf-8"))
-    if "clumps" not in manifest:
+def _recorded_clumping(root: OpenGWASDBStore) -> dict[str, Any] | None:
+    """The Dense configuration used for re-clumping, with the same Y/MT pins as Overflow."""
+    if root.manifest.clumps is None:
         return None
-    tier = release_arrays(root.path / "dense")
-    attrs = dict(tier["top_hits"]["p_5e_08"]["clumps"]["default"].attrs)["clumps"]
-    return dict(attrs["ld_stores"])
+    dense = _component_clump_attribute(root.path / "dense")
+    overflow = _component_clump_attribute(root.path)
+    for h in HAPLOID:
+        if dense.get(h.key, {}) != overflow.get(h.key, {}):
+            raise SpliceError(
+                f"{root.path}: SOURCE's Dense Component and Ragged Overflow Clumps "
+                f"disagree on {h.key}"
+            )
+    return dense
 
 
-def _clumping_stores(root: OpenGWASDBStore, given: dict[str, str]) -> dict[str, str] | None:
-    """The `--ld-store` mapping, once each recorded ancestry has one whose identity is the
-    recorded one, and no other ancestry is mapped: a kept row is clumped again against
-    exactly what the source's Clumps were (ADR 0106 §4)."""
-    from opengwasdb.clumps import close_ld_stores, open_ld_stores
-
-    recorded = _recorded_ld_stores(root)
-    if recorded is None:
-        if given:
-            raise SpliceError(f"--ld-store {', '.join(given)}: the source has no Clumps")
-        return None
-    missing = sorted(set(recorded) - set(given))
-    if missing:
-        raise SpliceError(
-            f"the source's Clumps were made against an LD Store for {', '.join(missing)}; give "
-            + " ".join(f"--ld-store {a}=PATH" for a in missing)
-        )
-    extra = sorted(set(given) - set(recorded))
-    if extra:
-        raise SpliceError(
-            f"--ld-store {', '.join(extra)}: the source's Clumps mapped no LD Store for it, so "
-            "a re-clump with it would not be the source's clumping"
-        )
-    opened = open_ld_stores(given, reference_assembly=root.manifest.reference_assembly)
+def _component_clump_attribute(path: Path) -> dict[str, Any]:
+    arrays = release_arrays(path)
     try:
-        for ancestry, mapped in opened.items():
-            _refuse_other_identity(ancestry, recorded[ancestry], mapped.identity)
-    finally:
-        close_ld_stores(opened)
-    return given
+        config = arrays["top_hits"]["p_5e_08"]["clumps"]["default"].attrs["clumps"]
+    except KeyError as exc:
+        raise SpliceError(f"{path}: SOURCE declares Clumps but lacks their configuration") from exc
+    if not isinstance(config, dict):
+        raise SpliceError(f"{path}: SOURCE's Clumps configuration must be an object")
+    return config
 
 
-def _refuse_other_identity(
-    ancestry: str, recorded: Mapping[str, Any], given: Mapping[str, Any]
+def _clumping_paths(
+    recorded: Mapping[str, Any] | None, key: str,
+    given: Mapping[str, str | Path] | None, option: str, noun: str,
+) -> dict[str, str]:
+    """Require the exact ancestry keys before opening the referenced Stores."""
+    paths = {ancestry: str(path) for ancestry, path in (given or {}).items()}
+    if recorded is None:
+        if paths:
+            raise SpliceError(f"{option} {', '.join(paths)}: the source has no Clumps")
+        return paths
+    ancestries = recorded.get(key, {} if key != "ld_stores" else None)
+    if not isinstance(ancestries, dict):
+        raise SpliceError(f"the source's Clumps must record {key} as an object")
+    _refuse_unmatched_ancestries(ancestries.keys(), paths.keys(), option, noun)
+    return paths
+
+
+def _refuse_unmatched_ancestries(
+    recorded: Set[str], given: Set[str], option: str, noun: str
 ) -> None:
-    differing = [key for key in _LD_IDENTITY_KEYS if recorded.get(key) != given.get(key)]
+    missing = sorted(recorded - given)
+    if missing:
+        need = " ".join(f"{option} {a}=PATH" for a in missing)
+        raise SpliceError(f"the source's Clumps record {noun} inputs for {', '.join(missing)}; "
+                          f"give {need}")
+    extra = sorted(given - recorded)
+    if extra:
+        raise SpliceError(f"{option} {', '.join(extra)}: the source's Clumps mapped no "
+                          f"{noun} for these ancestries")
+
+
+def _refuse_clumping_identities(
+    assembly: str, recorded: Mapping[str, Any],
+    genome: Mapping[str, str], haploid: Mapping[str, Mapping[str, str]],
+) -> None:
+    """Use clumping's own opening rules and recomputed identities, before staging."""
+    try:
+        with ExitStack() as stack:
+            opened = open_ld_stores(genome, reference_assembly=assembly)
+            stack.callback(close_ld_stores, opened)
+            for ancestry, mapped in opened.items():
+                _refuse_other_identity("--ld-store", ancestry, recorded["ld_stores"][ancestry],
+                                       mapped.identity)
+
+            opened_haploid = open_all_haploid_ld_stores(
+                haploid, opened, reference_assembly=assembly
+            )
+            stack.callback(close_haploid_ld_stores, opened_haploid)
+            for h in HAPLOID:
+                for ancestry, mapped in opened_haploid[h.chromosome].items():
+                    _refuse_other_identity(h.option, ancestry, recorded[h.key][ancestry],
+                                           mapped.identity)
+    except ClumpRefusal as exc:
+        raise SpliceError(str(exc)) from exc
+
+
+def _refuse_other_identity(option: str, ancestry: str, recorded: Any,
+                           given: Mapping[str, Any]) -> None:
+    """A location can change when a pinned Store is mirrored."""
+    location = f"{option} {ancestry}={given['location']}"
+    if not isinstance(recorded, dict):
+        raise SpliceError(f"{location}: the source's Clumps hold no identity object for {ancestry}")
+    differing = [key for key, value in given.items()
+                 if key != "location" and (key not in recorded or recorded[key] != value)]
     if differing:
         raise SpliceError(
-            f"--ld-store {ancestry}={given.get('location')} is not the LD Store the source's "
-            f"Clumps recorded for {ancestry}: {', '.join(differing)} differ (ADR 0106 §4)"
+            f"{location} is not the Store the source's Clumps recorded for {ancestry}: "
+            f"{', '.join(differing)} differ (ADR 0106 §4)"
         )
 
 
@@ -1829,6 +1898,8 @@ def splice_release(
     drop: Sequence[str] = (),
     source_record: Mapping[str, Any] | None = None,
     ld_stores: Mapping[str, str | Path] | None = None,
+    ld_stores_y: Mapping[str, str | Path] | None = None,
+    ld_stores_mt: Mapping[str, str | Path] | None = None,
     indexed_subsets: Mapping[str, SubsetInput] | None = None,
     reason: str | None = None,
     n_workers: int = 1,
@@ -1840,7 +1911,7 @@ def splice_release(
     destination_path = Path(destination).resolve()
     plan, inputs = preflight(source, destination_path, SpliceRequest(
         drop=drop, add=add, source_record=source_record, ld_stores=ld_stores,
-        indexed_subsets=indexed_subsets,
+        indexed_subsets=indexed_subsets, ld_stores_y=ld_stores_y, ld_stores_mt=ld_stores_mt,
     ))
     phases = _Phases(plan)
     with OpenGWASDBStore.staging(destination_path) as staged:
@@ -1853,7 +1924,8 @@ def splice_release(
         with phases.phase("validate"):
             verdict = require_valid_staged_release(
                 staged.path, destination_path, error=SpliceError, what="spliced",
-                n_workers=n_workers, ld_stores=inputs.ld_stores, stream=sys.stderr,
+                n_workers=n_workers, ld_stores=inputs.ld_stores, ld_stores_y=inputs.ld_stores_y,
+                ld_stores_mt=inputs.ld_stores_mt, stream=sys.stderr,
             )
     report = {
         **plan.as_dict(), "release_id": release_id, "destination": str(destination_path),
@@ -1877,7 +1949,10 @@ def prove_staged(
     plan = plan_splice(
         source, add=request.add, drop=request.drop, source_record=request.source_record
     )
-    inputs = refuse_post_inputs(plan.source, request.ld_stores, request.indexed_subsets)
+    inputs = refuse_post_inputs(
+        plan.source, request.ld_stores, request.indexed_subsets,
+        ld_stores_y=request.ld_stores_y, ld_stores_mt=request.ld_stores_mt,
+    )
     identity = _spliced_by(plan, destination_path)
     phases = _Phases(plan)
     with phases.phase("proof"):
@@ -1921,13 +1996,14 @@ def _last_lineage(destination: Path) -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 def _validated(release: Path, inputs: PostInputs, n_workers: int) -> dict[str, Any]:
-    """`validate`, in full, with the `--ld-store` mapping (`validation_verdict`); its
+    """`validate`, in full, with all clumping reference maps (`validation_verdict`); its
     verdict, or a refusal naming the count, each error on stderr. Not a publish gate: the
     release is already there, so nothing is said to be removed."""
     from opengwasdb.store.convert import validation_verdict
 
     verdict = validation_verdict(
-        release, ld_stores=inputs.ld_stores, n_workers=n_workers, stream=sys.stderr
+        release, n_workers=n_workers, ld_stores=inputs.ld_stores, ld_stores_y=inputs.ld_stores_y,
+        ld_stores_mt=inputs.ld_stores_mt, stream=sys.stderr,
     )
     if not verdict["ok"]:
         raise SpliceError(f"{release} has {len(verdict['errors'])} validation error(s)")
@@ -2036,7 +2112,9 @@ def _post_steps(
     clumped = None
     if inputs.ld_stores is not None:
         with phases.phase("clumps"):
-            clumped = clump_store(staged, inputs.ld_stores)
+            clumped = clump_store(
+                staged, inputs.ld_stores, y_stores=inputs.ld_stores_y, mt_stores=inputs.ld_stores_mt
+            )
     if inputs.subsets:
         with phases.phase("indexed_subsets"):
             assembly = open_store(staged).manifest.reference_assembly

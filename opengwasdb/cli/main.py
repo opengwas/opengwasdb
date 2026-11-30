@@ -2378,6 +2378,14 @@ _SPLICE_LD_STORE_OPTION = typer.Option(
     "--ld-store",
     help=_LD_STORE_HELP + " Required for each ancestry SOURCE's Clumps name, and no other.",
 )
+_SPLICE_LD_STORE_Y_OPTION = typer.Option(
+    None, "--ld-store-y",
+    help="ANCESTRY=PATH: the Y Store for each ancestry in SOURCE's ld_stores_y, and no other.",
+)
+_SPLICE_LD_STORE_MT_OPTION = typer.Option(
+    None, "--ld-store-mt",
+    help="ANCESTRY=PATH: the MT Store for each ancestry in SOURCE's ld_stores_mt, and no other.",
+)
 _SPLICE_SUBSET_OPTION = typer.Option(
     None,
     "--indexed-subset",
@@ -2435,6 +2443,8 @@ def splice_release_command(
     add: Path | None = _SPLICE_ADD_OPTION,
     source_record: Path | None = _SPLICE_SOURCE_RECORD_OPTION,
     ld_store: list[str] | None = _SPLICE_LD_STORE_OPTION,
+    ld_store_y: list[str] | None = _SPLICE_LD_STORE_Y_OPTION,
+    ld_store_mt: list[str] | None = _SPLICE_LD_STORE_MT_OPTION,
     indexed_subset: list[str] | None = _SPLICE_SUBSET_OPTION,
     reason: str | None = _SPLICE_REASON_OPTION,
     plan: bool = _SPLICE_PLAN_OPTION,
@@ -2453,7 +2463,9 @@ def splice_release_command(
     record = None if source_record is None else json.loads(source_record.read_text("utf-8"))
     inputs: dict[str, Any] = {
         "add": add, "drop": _splice_ids(drop), "source_record": record,
-        "ld_stores": _ld_store_mapping(ld_store) or None,
+        "ld_stores": _given_mapping(ld_store, "--ld-store"),
+        "ld_stores_y": _given_mapping(ld_store_y, "--ld-store-y"),
+        "ld_stores_mt": _given_mapping(ld_store_mt, "--ld-store-mt"),
         "indexed_subsets": _splice_subsets(indexed_subset),
     }
     _refuse_splice_modes(plan, prove_only, reason, source_record, adding=add is not None)

@@ -230,7 +230,9 @@ opengwasdb splice-release SOURCE DESTINATION
     [--add INCREMENT]                 a Reference-Completed Hybrid built and completed for SOURCE (§3)
     [--drop ID[,ID…]]                 analysis_ids to remove
     [--source-record FILE]            the registry's attestation of facts SOURCE did not record (§3)
-    [--ld-store ANCESTRY=PATH …]      one per ancestry SOURCE's Clumps name; required when it has Clumps (§4)
+    [--ld-store ANCESTRY=PATH …]      exactly the ancestries in SOURCE's ld_stores (§4)
+    [--ld-store-y ANCESTRY=PATH …]    exactly the ancestries in SOURCE's ld_stores_y (§4)
+    [--ld-store-mt ANCESTRY=PATH …]   exactly the ancestries in SOURCE's ld_stores_mt (§4)
     [--indexed-subset NAME=PATH,POLICY …]  one per subset SOURCE carries: its variant list and overflow policy (§4)
     [--reason TEXT]                   recorded in the lineage entry, e.g. "erratum: stores#532"
     [--plan]                          check every refusal and print the maps and the work; write nothing
@@ -246,6 +248,8 @@ def splice_release(
     drop: Sequence[str] = (),
     source_record: SourceRecord | None = None,
     ld_stores: Mapping[str, str | Path] | None = None,
+    ld_stores_y: Mapping[str, str | Path] | None = None,
+    ld_stores_mt: Mapping[str, str | Path] | None = None,
     indexed_subsets: Mapping[str, SubsetInput] | None = None,
     reason: str | None = None,
     n_workers: int = 1,
@@ -358,7 +362,7 @@ Splice:
 | EAF orientation | `provenance.eaf_orientation` (`min_overlap`, `min_variance`, `allow_unverified`) | the same settings | equality of the settings. Each added Analysis is verified against SOURCE's EAF Baselines (D1, below), so the Increment's `method` is `reference_panel` with `reference_id: release:<id>`, never SOURCE's `consensus` |
 | The release built for | — | `provenance.increment_of` (`store_id`, `release_id`), written by `--increment-of` | its `release_id` is SOURCE's: D1 verified the Increment against that release's baselines |
 | Ancestry filter | each row's `assigned_ancestry` | the same | **refused when the add or the drop changes whether the fallback applies** (below) |
-| Clumping LD Stores | the Clumps group's `clumps` attribute: `ld_stores`, each identified by what a reader can recompute (ADR 0106 §4) | none needed | each `--ld-store` must match the identity recorded for its ancestry |
+| Clumping references | the Clumps group's `clumps` attribute: `ld_stores` and optional `ld_stores_y` and `ld_stores_mt` (ADRs 0106 §4 and 0109 §5) | none needed | the `--ld-store`, `--ld-store-y` and `--ld-store-mt` maps must supply exactly the ancestries and identities SOURCE recorded for each. An omitted Y or MT key records no Stores of that kind |
 | Rho settings | `rho` attributes (`window_bp`, `z_thresh`, `min_nulls`) | none needed | not inputs: splice reads them from SOURCE |
 | MAF and INFO floors | per Analysis, `provenance.maf.analyses[]` and `provenance.info_score.analyses[]` | per Analysis | not pinned. They are per Analysis (Context). Each added Analysis's comes from its own manifest row, which is what a union build would apply. Splice carries the entries |
 
@@ -435,7 +439,7 @@ new Analysis count. "Carried" means the kept bytes are copied without decoding.
 | Shared axis: `variants.tsv.gz` and `.tbi`, ALID, position and `source_alid` sidecars, rsID index (ADR 0105) | Rewritten for the new axis (§2) by `variants/axis.py:118` `write_variant_axis`. Names merged by §7 |
 | `dense_to_shared.npy` | Values remapped through `S`. Still strictly ascending, because `S` is monotone |
 | Top-Hit Index tiers, both components (spec §18) | Rebuilt from the spliced planes by their owners: `layouts/dense/top_hits.py:307` `build_top_hit_indexes` and `layouts/ragged/top_hits.py:155` `build_ragged_top_hit_indexes`. The tier writer regenerates `analysis_offsets` from the rows it writes (`opengwasdb/top_hits.py:148`), so no offset is remapped. A tier is a function of each Analysis's own cells, so every kept Analysis's slice comes out identical under `A` and `S`. An added Analysis's tier `eaf` is the value the spliced plane decodes. The single-worker Dense rescan after the fold took 1 h 16 m in OGS-00011's completion, so splice runs it with workers |
-| Clumps (spec §18.1) | **Every Analysis is clumped again**, kept and added alike, by `clumps.compute_clumps` (`clumps.py:522`) against the `--ld-store` mapping. A kept row cannot be carried, because its ambiguity depends on the whole shared axis (Context). Clumping all of OGS-00011 took 591 s (measured, `completion-clump.json`). The tier writer replaces the whole tier group, and the Clumps with it (spec §18.1), so this runs after the tiers. The `clumps` manifest entry is written last, as ADR 0106 §10 requires |
+| Clumps (spec §18.1) | **Every Analysis is clumped again**, kept and added alike, by `clumps.clump_store` against the pinned LD Stores and any recorded Y and MT Stores. A kept row cannot be carried, because its ambiguity depends on the whole shared axis (Context). Clumping all of OGS-00011 took 591 s (measured, `completion-clump.json`). The tier writer replaces the whole tier group, and the Clumps with it (spec §18.1), so this runs after the tiers. The `clumps` manifest entry is written last, as ADR 0106 §10 requires |
 | Rho Matrix (`dense/data.zarr/rho`) | **Kept pairs are carried byte for byte**: the packed `float16` triangle and `n_null` are re-packed to the kept rows and columns, without decoding. The proof compares those bytes with SOURCE's (§8b). Pairs involving an added Analysis are estimated by `rho.py`'s estimator at the release's thinned rows and appended. That reads every kept Analysis's `z` at those rows. `overflow_only` is remapped through `A`, plus the added Analyses that have no Dense observation. It is not a full rebuild, so no kept pair is re-estimated |
 | Indexed Variant Subsets (spec §10b) | Rebuilt by `build_indexed_subset` (`layouts/dense/indexed_subsets.py:1290`) from the spliced grid, with the release's variant list and overflow policy. The subset records only `input_sha256`, its counts and a 20-ALID sample of the overflow-only ALIDs (`:951`). It does not record the list's path or the `--overflow-only` policy. Those are in the registry's step record. For OGS-00011, `completion-indexed-subset-hm3.json` argv gives `--variant-list /data/opengwasdb/reference/hapmap3-hg38/hm3.grch38.alid.txt --overflow-only skip`. Each `--indexed-subset` supplies both. Splice refuses a list whose sha256 is not the recorded `input_sha256`, which was taken at build time. It also refuses a `refuse` policy where the subset recorded overflow-only ALIDs (`overflow_only_count` > 0; 10,820 for OGS-00011's `hm3`). A subset plane is a re-keyed copy of the grid's codes (`:560`), so kept rows come out identical |
 | `completion_quality` (`dense/index.sqlite`) | Kept rows renumbered through `A`, the Increment's rows inserted with their new index. PK `(analysis_index, block_id)` (`completion/schema.py:27`) |
@@ -1134,7 +1138,7 @@ OGS-00011's increment is superseded when the Store is rebuilt at 0.4.0 (ruling 1
    final membership's, which is the one case where that rule would differ from the
    final membership's.
 3. **`splice-release SOURCE DESTINATION [--add INCREMENT] [--drop …] [--source-record FILE]
-   [--ld-store …] [--indexed-subset …] [--reason …]`**. Run it with `--plan` first. It prints
+   [--ld-store …] [--ld-store-y …] [--ld-store-mt …] [--indexed-subset …] [--reason …]`**. Run it with `--plan` first. It prints
    one JSON object:
    - `source_release_id`, `release_id`, `increment_release_id`;
    - `added`, `replaced` and `dropped` ids, `n_analyses_before` and `n_analyses_after`;
@@ -1144,7 +1148,8 @@ OGS-00011's increment is superseded when the Store is rebuilt at 0.4.0 (ruling 1
    - the proof's question counts;
    - `source_fingerprint` (§9);
    - **the `validate` verdict** of the staged release, as `validate --format json` gives it
-     (status, checks, warnings, errors), run with the splice's `--ld-store` pairs. The
+     (status, checks, warnings, errors), run with all the splice's clumping reference maps.
+     Proof-only validation uses the same maps. The
      registry records it as the release's validation and runs no second `validate` (§9).
      This is #521;
    - **the post-step counts** of the new release: `n_associations`, `n_top_hits`, and, where
@@ -1157,8 +1162,8 @@ OGS-00011's increment is superseded when the Store is rebuilt at 0.4.0 (ruling 1
    and `validation.yaml`. It may also attest `build_rules` (§3). Without it, the add refuses
    any SOURCE that recorded no digest. (OGS-00011 0.3.0 is not spliced at all, 29 Nov.)
    The requirement is the add's: a drop builds nothing against SOURCE's Variant Reference,
-   reference panel or LD panel, so it needs no attestation beyond the `--ld-store` and
-   `--indexed-subset` pins it already checks. A drop uses none of a `--source-record` it
+   reference panel or LD panel. It checks the clumping reference maps and `--indexed-subset`
+   pins against SOURCE's records without requiring an attestation. A drop uses none of a `--source-record` it
    is handed, and its lineage entry's `source_record` is `null`: lineage records only the
    attestations a splice used (§9). *(Qualified by #521's review, round 1.)*
 5. **`info --format json` prints `provenance` and `n_analyses`** (#521). Today it prints
@@ -1222,10 +1227,11 @@ above left a choice to the code:
   whose `overflow_only` record ogquery's `recorded_overflow_only` refuses, missing
   included: the kept Overflow-only Analyses are read through it and renumbered, never
   taken as none.
-- **An `--ld-store` for an ancestry SOURCE's Clumps did not map is refused**, as is a
-  mapped one whose identity differs (ADR 0106 §4): a re-clump against it would not be
-  SOURCE's clumping. So is an `--indexed-subset` whose policy is not an `--overflow-only`
-  policy, naming the subset.
+- **Splice requires SOURCE's exact LD Store, Y Store and MT Store pins.** For each map,
+  preflight refuses missing and extra ancestries or mismatched Store identities (ADR 0106
+  §4). SOURCE's two components must agree on their Y and MT maps. Rebuilding the Clumps
+  and both final and proof-only validation use all three maps.
+  Preflight also checks that each `--indexed-subset` gives a valid `--overflow-only` policy.
 - **`--plan` is `preflight`, the refusals a splice runs before staging**, in full: the
   destination, SOURCE, the drop, the fallback, Rho, the completion counts and the
   post-step inputs. It prints the maps, `shared_map`'s counts and the phases, each with
@@ -1242,7 +1248,7 @@ above left a choice to the code:
   a drop included: the variants are the builds' records merged, and keys are not counted
   across builds. Spec §2c documents `null` as unknown; no reader treats it as 0.
 - **Splice calls its primitives where they live**, each made importable in place:
-  `store.convert.require_valid_staged_release` (now taking the `--ld-store` mapping and
+  `store.convert.require_valid_staged_release` (taking all clumping reference maps and
   returning the verdict), `store.rewrite.write_completion_quality` and `stamp_manifests`,
   `layouts.ragged.zarr_csr.analyses_spanning`, `layouts.hybrid.complete.scatter_onto_axis`,
   `layouts.dense.indexed_subsets.flat_row`, `flat_column` and `flat_key`, and

@@ -56,3 +56,7 @@
   compares two releases' `eaf` within a bound in logit, ADR 0112 §5's D2, which a splice's
   proof of an added Analysis uses. 0.8 carries 0.7's Genotype Store ploidy
   (opengwas/ogquery#21).
+- `splice-release` requires each Y and MT Store recorded in SOURCE's Clumps, using
+  `--ld-store-y ANCESTRY=PATH` and `--ld-store-mt ANCESTRY=PATH` alongside
+  `--ld-store`. It checks the pinned identities before staging and uses the same
+  references to rebuild Clumps and validate the splice, including with `--prove-only`.
