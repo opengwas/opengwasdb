@@ -39,10 +39,12 @@ from opengwasdb.completion.checkpoint import (
     CPRA_CHECKPOINT_FORMAT,
     PREPARED_PANEL_DIR,
     BlockCompletionResult,
+    checked_panel_version,
     checkpoint_blocks_dir,
     checkpoint_dir_for,
     checkpointed_panel,
     cpra_checkpoint_inputs,
+    protect_panel_reads,
     require_fresh_destination,
     require_same_cpra_inputs,
     require_same_panel,
@@ -381,6 +383,7 @@ def _start_dense_completion(
             read_analyses(source.analyses_path).rows, ancestry
         )
 
+    panel_version = checked_panel_version(checkpoint_dir, ld_dir, ancestry)
     (checkpoint_dir / "blocks").mkdir(parents=True)
     build_params = {
         "source_path": str(src.resolve()),
@@ -403,6 +406,7 @@ def _start_dense_completion(
         dst,
         ld_dir,
         ancestry=ancestry,
+        panel_version=panel_version,
         options=options,
         checkpoint_dir=checkpoint_dir,
         impute_analysis_ids=impute_analysis_ids,
@@ -428,20 +432,24 @@ def resume_dense_completion(
     checkpoint_dir = Path(checkpoint_dir)
     params = json.loads((checkpoint_dir / "build_params.json").read_text(encoding="utf-8"))
     src = Path(params["source_path"])
+    ld_dir = Path(params["ld_dir"])
     manifest = open_store(src).manifest
     with completion_genome(
         manifest, params.get("byte_genome"), source=f"source release {src}"
     ) as genome:
         require_same_cpra_inputs(params, src, manifest, genome)
+        panel_version = checked_panel_version(checkpoint_dir, ld_dir, params["ancestry"])
         require_same_panel(checkpoint_dir, params)
-        result = _resume_dense_completion(checkpoint_dir, params, src, genome, n_workers)
+        result = _resume_dense_completion(
+            checkpoint_dir, params, src, genome, n_workers, panel_version
+        )
     shutil.rmtree(checkpoint_dir)
     return result
 
 
 def _resume_dense_completion(
     checkpoint_dir: Path, params: dict[str, Any], src: Path, genome: CompletionGenome | None,
-    n_workers: int,
+    n_workers: int, panel_version: str,
 ) -> CompletionResult:
     impute_ids = params.get("impute_analysis_ids")
     return _run_completion(
@@ -449,6 +457,7 @@ def _resume_dense_completion(
         Path(params["dest_path"]),
         Path(params["ld_dir"]),
         ancestry=params["ancestry"],
+        panel_version=panel_version,
         options=CompletionOptions(
             min_cor=params["min_cor"], thresh=params["thresh"],
             release_id=params["release_id"], n_workers=n_workers,
@@ -1159,12 +1168,25 @@ def _finalise_release(
     return result
 
 
+@contextmanager
+def _staged_completion(
+    dst: Path, checkpoint_dir: Path, ld_dir: Path, ancestry: str, panel_version: str,
+) -> Iterator[StagedRelease]:
+    """Settle checkpoint eligibility before the staging context publishes the release."""
+    with (
+        OpenGWASDBStore.staging(dst, overwrite=True) as staged,
+        protect_panel_reads(checkpoint_dir, ld_dir, ancestry, panel_version),
+    ):
+        yield staged
+
+
 def _run_completion(
-    source_path: Path,
-    dest_path: Path,
+    src: Path,
+    dst: Path,
     ld_dir: Path,
     *,
     ancestry: str,
+    panel_version: str,
     options: CompletionOptions,
     checkpoint_dir: Path,
     impute_analysis_ids: set[str] | None = None,
@@ -1175,11 +1197,9 @@ def _run_completion(
     a failure leaves no half-written store behind (resume reads the per-block
     checkpoints Phase 2 left)."""
     min_cor, thresh, n_workers = options.min_cor, options.thresh, options.n_workers
-    src = Path(source_path)
-    dst = Path(dest_path)
     timer = PhaseTimer()
     started = time.monotonic()
-    with OpenGWASDBStore.staging(dst, overwrite=True) as staged:
+    with _staged_completion(dst, checkpoint_dir, ld_dir, ancestry, panel_version) as staged:
         source = open_store(src)
         manifest = source.manifest
         source_format_version = _checked_dense_source(manifest, src)

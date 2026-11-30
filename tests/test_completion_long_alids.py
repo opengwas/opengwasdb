@@ -44,8 +44,7 @@ OBSERVED = [
 
 
 def _panel(root: Path, alids: dict[str, str]) -> Path:
-    import test_panel_indels as panel_fixture
-    from ld_blocks import write_ld_block
+    from ld_blocks import compress_indel_reference, write_ld_block
 
     panel = root / "ld_panel"
     write_ld_block(
@@ -68,7 +67,7 @@ def _panel(root: Path, alids: dict[str, str]) -> Path:
         _chrom, pos, a1, a2 = alid.split(":")
         lines.append(f"1\t{pos}\t{a1}\t{a2}\t{a1}\tsettled_agree")
     table.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    panel_fixture._compress_and_index(table)
+    compress_indel_reference(table)
     return panel
 
 

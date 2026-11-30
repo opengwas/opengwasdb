@@ -9,7 +9,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -24,6 +25,7 @@ from opengwasdb.completion.ld_panel import (
 )
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.files import write_atomically
+from opengwasdb.model.ld_panel_files import panel_input_version
 from opengwasdb.store_reader.manifest import StoreManifest
 
 #: Most ALIDs are short (chr:pos:a1:a2), and a fixed-width byte string holds
@@ -198,6 +200,57 @@ def require_same_panel(checkpoint_dir: Path, params: dict[str, Any]) -> None:
             f"checkpoint was started against {expected}: resuming would mix blocks completed "
             "under two panels. Restore the panel, or restart the completion with --overwrite"
         )
+
+
+_PANEL_READ_VERSION = "panel-read-version"
+
+
+def _changed_panel(ld_dir: Path, ancestry: str) -> ValueError:
+    return ValueError(
+        f"LD panel changed at {ld_dir / ancestry} during Dense completion. "
+        "The checkpoint may hold results from different panels. Restart with --overwrite"
+    )
+
+
+def checked_panel_version(checkpoint_dir: Path, ld_dir: Path, ancestry: str) -> str:
+    """Capture the input version before hashing and check any interrupted read."""
+    marker = checkpoint_dir / _PANEL_READ_VERSION
+    try:
+        version = panel_input_version(ld_dir, ancestry)
+    except (OSError, RuntimeError) as exc:
+        if not marker.exists():
+            check_panel_has_chromosomes(ld_dir, ancestry)
+            raise
+        raise _changed_panel(ld_dir, ancestry) from exc
+    if marker.exists() and marker.read_text(encoding="utf-8").strip() != version:
+        raise _changed_panel(ld_dir, ancestry)
+    return version
+
+
+@contextmanager
+def protect_panel_reads(
+    checkpoint_dir: Path, ld_dir: Path, ancestry: str, hashed_version: str,
+) -> Iterator[None]:
+    """Allow Dense to retain its artifacts only while its hashed inputs are current.
+
+    A normal exit or a handled interruption can confirm the read and clear the
+    marker. A hard interruption leaves the checked version for resume to verify.
+    A detected change stays recorded even after the original panel returns.
+    """
+    if checked_panel_version(checkpoint_dir, ld_dir, ancestry) != hashed_version:
+        raise _changed_panel(ld_dir, ancestry)
+    marker = checkpoint_dir / _PANEL_READ_VERSION
+    write_atomically(marker, hashed_version + "\n")
+    try:
+        yield
+    finally:
+        try:
+            if checked_panel_version(checkpoint_dir, ld_dir, ancestry) != hashed_version:
+                raise _changed_panel(ld_dir, ancestry)
+        except ValueError:
+            write_atomically(marker, "changed\n")
+            raise
+        marker.unlink()
 
 
 def checkpoint_blocks_dir(

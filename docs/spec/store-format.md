@@ -2986,12 +2986,19 @@ Measured with 16 reading threads: the HGDP+1kGP EUR panel (37 GB, 2,717 files) t
 5 s with its files cached, and the UKB EUR panel (337 GB, 4,074 files) 42 s.
 
 Dense resolves the supplied panel root once and uses that root for hashing and
-all block reads. The `build_params.json` of a Dense or Ragged checkpoint is
-written first, and the digest is added to it atomically once computed. Resume
-verifies the recorded digest against the panel. A checkpoint with no digest
-can recover by hashing and recording the panel while it contains neither
-prepared CPRA snapshots nor completed fills. Either artifact needs the digest
-of the panel that produced it. A Hybrid keeps no checkpoint of its own.
+all block reads. Dense also checks that the inputs and the directories it
+traverses keep the same file identity from hashing through the last panel
+read. The checkpoint records this check while reads are in progress. If it
+finds a change, the checkpoint must be restarted even if the original panel is
+restored. After an abrupt interruption, resume requires the recorded file
+identity as well as the content digest before reusing any results.
+
+The `build_params.json` of a Dense or Ragged checkpoint is written first, and
+the digest is added to it atomically once computed. Resume verifies the
+recorded digest against the panel. A checkpoint with no digest can recover by
+hashing and recording the panel while it contains neither prepared CPRA
+snapshots nor completed fills. Either artifact needs the digest of the panel
+that produced it. A Hybrid keeps no checkpoint of its own.
 
 `completion.ld_panel` (§20.0) judges the fields on a completed release.
 

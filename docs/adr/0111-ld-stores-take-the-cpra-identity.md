@@ -101,8 +101,11 @@ every one of them is a deletion. 60,343 of its 119,632 variants have their A1 as
    spelling before rounding to binary floats. Repeated ALT frequencies agree if they
    round to the same float32. A CPRA with conflicting frequencies carries no reference EAF.
    Resume verifies the genome, source identity and panel digest before reusing snapshots
-   or fills. An interrupted panel digest can be recorded while the checkpoint is empty of
-   prepared blocks and completed fills. `complete-ragged`, Ragged
+   or fills. Dense also checks the file identity of the panel inputs throughout a run
+   (spec §12.1). A change, including a retargeted ancestry or chromosome link, bars reuse
+   of that checkpoint even after the original panel returns. An interrupted panel digest
+   can be recorded while the checkpoint is empty of prepared blocks and completed fills.
+   `complete-ragged`, Ragged
    resume and `complete-hybrid` refuse a 0.4.0 source until their 0.4.0 completion paths exist.
 
    **Method ruling (owner, 30 Nov 2026, epic #525).** Format 0.4.0 retains the existing

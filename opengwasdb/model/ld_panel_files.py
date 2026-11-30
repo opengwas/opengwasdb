@@ -7,7 +7,10 @@ sits in `model` so that the EAF reader, which sits below completion, can use it.
 
 from __future__ import annotations
 
+import hashlib
+from functools import cache
 from pathlib import Path
+from stat import S_ISLNK
 
 #: The indel-reference table and its provenance, beside a panel's blocks in
 #: ``ld_dir/{ancestry}``: bgzipped and tabix-indexed, one row per panel indel
@@ -63,3 +66,52 @@ def panel_input_files(ld_dir: str | Path, ancestry: str) -> list[Path]:
         ) if path.exists()
     ]
     return files
+
+
+def panel_input_version(ld_dir: Path, ancestry: str) -> str:
+    """Track replacements across one run, including a directory moved away and restored.
+
+    The content digest remains the portable identity. This stamp also tracks the
+    directories and symlinks traversed to read those bytes, whose change times can
+    reveal a replacement even when the original files are back in place.
+    """
+    ld_dir = ld_dir.absolute()
+    root = ld_dir / ancestry
+    paths = (
+        root, *(root / chrom for chrom in list_chromosomes(ld_dir, ancestry)),
+        *panel_input_files(ld_dir, ancestry),
+    )
+    version = hashlib.sha256()
+    stat = ld_dir.stat()
+    version.update(f"{stat.st_dev}:{stat.st_ino}\n".encode())
+    for path, stamp in _versioned_entries(paths).items():
+        version.update(f"{path}\n{stamp}\n".encode())
+    return version.hexdigest()
+
+
+def _versioned_entries(paths: tuple[Path, ...]) -> dict[Path, tuple[int, ...]]:
+    """Follow link chains while retaining the identity of each link traversed."""
+    entries: dict[Path, tuple[int, ...]] = {}
+
+    @cache
+    def follow(path: Path) -> Path:
+        if path == path.parent:
+            return path
+        parent = follow(path.parent)
+        if path.name == "..":
+            return parent.parent
+        entry = parent / path.name
+        if S_ISLNK(entry.lstat().st_mode):
+            path.resolve(strict=True)  # Report a missing target or a link loop as pathlib does.
+            entries[entry] = stamp(entry)
+            return follow(parent / entry.readlink())
+        return entry
+
+    def stamp(entry: Path) -> tuple[int, ...]:
+        stat = entry.lstat()
+        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+    for path in paths:
+        entry = follow(path)
+        entries[entry] = stamp(entry)
+    return entries

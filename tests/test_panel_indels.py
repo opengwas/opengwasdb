@@ -20,11 +20,11 @@ from pathlib import Path
 import numpy as np
 import pysam
 import pytest
+from ld_blocks import compress_indel_reference
 
 from opengwasdb.completion.block import run_block
 from opengwasdb.completion.ld_panel import (
     INDEL_REFERENCE_PROVENANCE,
-    INDEL_REFERENCE_TABLE,
     IndelReferenceTableError,
     PanelPlacement,
     load_block,
@@ -105,29 +105,7 @@ def _write_table(root: Path, reference: str, outcome: str = "settled_agree") -> 
         f"1\t2500\tG\tGGGGCC\t{reference}\t{outcome}\n",
         encoding="utf-8",
     )
-    _compress_and_index(path)
-
-
-def _compress_and_index(path: Path) -> None:
-    """Bgzip and tabix-index a plain table as `indel_reference.tsv.gz` beside it,
-    with the provenance completion requires of it."""
-    import hashlib
-
-    table = path.with_name(INDEL_REFERENCE_TABLE)
-    pysam.tabix_compress(str(path), str(table), force=True)
-    path.unlink()
-    pysam.tabix_index(
-        str(table), seq_col=0, start_col=1, end_col=1, meta_char="#", zerobased=False,
-        force=True,
-    )
-    path.with_name(INDEL_REFERENCE_PROVENANCE).write_text(
-        json.dumps({
-            "table_sha256": hashlib.sha256(table.read_bytes()).hexdigest(),
-            "counts": {"settled_agree": 1},
-            "revision": {"commit": None, "script_modified": None},
-        }),
-        encoding="utf-8",
-    )
+    compress_indel_reference(path)
 
 
 def _fills(tsv: Path) -> dict[str, float]:

@@ -54,8 +54,8 @@ from opengwasdb.layouts.ragged.complete import complete_ragged_store, resume_rag
 from opengwasdb.store.open import open_store
 from opengwasdb.validation.validate import validate_store
 from tests.cpra_genome import contig, write_genome
+from tests.ld_blocks import compress_indel_reference
 from tests.test_cpra_builds import _EXPECTED, _HG19_ROWS, build_study
-from tests.test_panel_indels import _compress_and_index
 from tests.test_validation_cpra import _unaligned_indel, _wrong_ref, messages
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
@@ -507,6 +507,78 @@ def test_fresh_completion_hashes_the_resolved_panel_even_if_the_link_moves(
     assert provenance["ld_panel_digest"] == expected
 
 
+@pytest.mark.parametrize(
+    "entry", ["ancestry-link", "chromosome-link", "ancestry-directory", "chained-link"],
+)
+def test_dense_resume_refuses_artifacts_from_a_panel_replaced_after_hashing(
+    entry: str, source: Path, panel: Path, genome: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.layouts.dense import complete
+
+    other = tmp_path / "replacement"
+    _write_panel_block(other, _BLOCK, _PANEL[:-1])
+    target = panel / "EUR"
+    replacement = other / "EUR"
+    if entry == "chromosome-link":
+        target, replacement = target / "1", replacement / "1"
+    original = tmp_path / "original"
+    linked = entry != "ancestry-directory"
+    if linked:
+        target.rename(original)
+        if entry == "chained-link":
+            alias = tmp_path / "ancestry-alias"
+            target.symlink_to(alias, target_is_directory=True)
+            target = alias
+        target.symlink_to(original, target_is_directory=True)
+    expected = panel_digest(panel, "EUR")
+    assert panel_digest(other, "EUR") != expected
+    saved_entry = tmp_path / "saved-panel-entry"
+    build_axis = complete._build_union_axis
+
+    def swap_after_hash(*args: Any, **kwargs: Any):
+        target.rename(saved_entry)
+        if linked:
+            target.symlink_to(replacement, target_is_directory=True)
+        else:
+            replacement.rename(target)
+        return build_axis(*args, **kwargs)
+
+    def restore() -> None:
+        if linked:
+            target.unlink()
+        else:
+            target.rename(replacement)
+        saved_entry.rename(target)
+
+    def stop_before_publish(*args: Any, **kwargs: Any) -> None:
+        if entry == "chained-link":
+            restore()
+        raise RuntimeError("interrupted after writing fills")
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    dst = _old_destination(tmp_path / "panel-changed")
+    checkpoint = checkpoint_dir_for(dst)
+    with monkeypatch.context() as patch:
+        patch.setattr(complete, "_build_union_axis", swap_after_hash)
+        patch.setattr(complete, "_stream_completed_arrays", stop_before_publish)
+        with pytest.raises((RuntimeError, ValueError), match="interrupted|LD panel changed"):
+            _complete(source, dst, panel, genome, options=CompletionOptions(overwrite=True))
+    assert json.loads((checkpoint / "build_params.json").read_text())["ld_panel_digest"] == expected
+    [prepared] = (checkpoint / PREPARED_PANEL_DIR).glob("*/*.npz")
+    with np.load(prepared, allow_pickle=False) as saved:
+        assert len(json.loads(saved["keys"].item())) == len(_PANEL) - 1
+    assert list((checkpoint / "blocks").glob("*.npz"))
+    if entry != "chained-link":
+        restore()
+    assert panel_digest(panel, "EUR") == expected
+    before = _checkpoint_bytes(checkpoint)
+    with pytest.raises(ValueError, match="LD panel changed"):
+        resume_dense_completion(checkpoint)
+    assert _checkpoint_bytes(checkpoint) == before
+    assert (dst / "previous-release").read_bytes() == b"published"
+
+
 def test_a_second_completion_reads_replaced_indel_evidence(
     source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -538,7 +610,7 @@ def test_a_second_completion_reads_replaced_indel_evidence(
 def _write_indel_evidence(directory: Path, ref: str, outcome: str) -> None:
     plain = directory / "indel_reference.tsv"
     plain.write_text(f"1\t100005\tA\tAA\t{ref}\t{outcome}\n")
-    _compress_and_index(plain)
+    compress_indel_reference(plain)
 
 
 @pytest.mark.parametrize(("alt", "ref"), [(0.2, 0.8), ("0.0000000001", "0.9999999999")])

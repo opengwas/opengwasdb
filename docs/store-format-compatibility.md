@@ -13,11 +13,12 @@ package release may move neither, one, or both numbers.
 | the release #307's integration branch merges as (0.10.0), to 0.12.0 | 0.2.2 from every builder and from completion, with or without `regions.tsv`, since every build spells an indel reference first (#381); 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2 |
 | the release epic #347's second run merges as (after 0.12.0, a `changed` fragment) | 0.2.3 from every builder and from completion, a 0.2.2 source's completion included, since each records `n_missing_se_out_of_range` (#338, ADR 0068); 0.2.0 from the converter, which refuses a source holding an SE above 65,504 | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3 |
 | the release epic #450 merges as (after 0.16.1, `breaking` fragments) | 0.3.0 from every builder and from completion, a 0.2.2 or 0.2.3 source's completion included, and from `ogdb rewrite-release` of a 0.2.3 release (#467-#472, ADR 0105, ADR 0102); 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0 |
-| epic #525's integration branch, unreleased (#517's builders and completion slices) | 0.4.0 from `build-dense-vcf --byte-genome` (CPRA keys, ALT-signed statistics, spec §4.0, §5) and from `complete-dense --byte-genome` of a 0.4.0 source with a verified matching genome (§21.4, ADR 0111 §6); 0.3.0 from every other builder, from `build-dense-vcf` without `--byte-genome`, from completion of an older source without it and from `ogdb rewrite-release`; 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0, 0.4.0 (through ogquery's 0.4.0 reader) |
+| epic #525's integration branch, unreleased (#517's builders and completion slices) | 0.4.0 from `build-dense-vcf`, `build-dense`, `build-hybrid`, `build-ragged-ssf` and `build-ragged-besd` with `--byte-genome` (CPRA keys, ALT-signed statistics, spec §4.0, §5), and from `complete-dense --byte-genome` of a 0.4.0 source with a verified matching genome (§21.4, ADR 0111 §6); 0.3.0 from these builders without `--byte-genome`, from completion of an older source and from `ogdb rewrite-release`; 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0, 0.4.0 (through ogquery's 0.4.0 reader) |
 
-Dense 0.4.0 completion resumes from format 4 block checkpoints with a recorded
-source identity and verified sequence digest. Older CPRA checkpoints require
-a fresh completion. The 0.3 series continues to use format 3 block checkpoints.
+Dense 0.4.0 completion reuses format 5 block checkpoints after verifying the
+source identity, Byte Genome sequence digest and LD Reference Panel digest.
+Older CPRA checkpoints require a fresh completion. The 0.3 series continues
+to use format 3 block checkpoints.
 
 The two `format_version` values in that table are different formats despite
 reading alike: `0.1` is the pre-release format 0.2.0 wrote, and `0.1.0` is the
