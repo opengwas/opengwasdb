@@ -69,6 +69,8 @@ from opengwasdb.store_reader.rsid_index import MalformedRsidIndex, MissingRsidIn
 from opengwasdb.store_reader.source_alid_sidecar import SOURCE_ALID_SIDECAR_FILENAMES
 from opengwasdb.store_reader.variant_axis import VARIANT_OFFSETS_FILENAME, source_sidecar_kind
 from opengwasdb.variants.legacy_table import open_legacy_variant_table
+from opengwasdb.variants.rsid_files import RSID_ALIAS_FILES as RSID_ALIAS_FILES
+from opengwasdb.variants.rsid_files import RSID_INDEX_FILES as RSID_INDEX_FILES
 
 if TYPE_CHECKING:
     import sqlite3
@@ -459,14 +461,6 @@ def _source_alid_sidecar_at(format_version: str) -> frozenset[str]:
 #: (spec §4.0, #524).
 _RSID_STRING_FILENAMES = frozenset({"variant_rsid_bytes.npy", "variant_rsid_rows.npy"})
 
-#: From 0.4.0, dbSNP's integer rsid index and the alias index (spec §4.0): a release's own,
-#: so a Hybrid's root holds them and its Dense Component does not. The one place the names
-#: are written; the validator's rules (`validation/rules/cpra_rsid.py`) read them from here.
-RSID_INDEX_FILES: tuple[str, str] = ("variant_rsid_index.npy", "variant_rsid_index_rows.npy")
-RSID_ALIAS_FILES: tuple[str, str] = (
-    "variant_rsid_alias_merged.npy",
-    "variant_rsid_alias_current.npy",
-)
 RSID_INTEGER_FILENAMES: frozenset[str] = frozenset({*RSID_INDEX_FILES, *RSID_ALIAS_FILES})
 
 

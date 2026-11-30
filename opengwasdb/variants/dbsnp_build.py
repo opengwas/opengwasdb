@@ -11,8 +11,8 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
-from opengwasdb.store.open import RSID_ALIAS_FILES, RSID_INDEX_FILES
 from opengwasdb.variants import dbsnp
+from opengwasdb.variants.rsid_files import RSID_ALIAS_FILES, RSID_INDEX_FILES
 
 _LOOKUP_ROWS = 50_000
 

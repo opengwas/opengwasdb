@@ -267,7 +267,7 @@ def test_a_v2_plain_reference_keeps_an_unobserved_panel_cpra(
     store = tmp_path / "s.opengwasdb"
     result = hybrid.build_hybrid_from_vcf_manifest(
         manifest, store, variant_reference=panel, byte_genome=genome,
-        store_id="s", release_id="r",
+        store_id="s", release_id="r", dbsnp=dbsnp_writer_table(tmp_path / "dbsnp", genome),
     )
     assert result.n_panel == 5 and result.n_off_panel == result.n_overflow == 1
     assert_values(values(store), _PANEL | _OVERFLOW)
@@ -292,8 +292,11 @@ def test_build_refuses_an_unobserved_cpra_that_is_not_normal(
     panel.write_text(CPRA_MARKER + "\n".join([*_PANEL, key]) + "\n", encoding="utf-8")
     assert key in read_variant_reference(panel, cpras=True).alids
     store = tmp_path / "s.opengwasdb"
+    options = {axis: panel}
+    if builder is hybrid.build_hybrid_from_vcf_manifest:
+        options["dbsnp"] = dbsnp_writer_table(tmp_path / "dbsnp", genome)
     with pytest.raises(ValueError, match=f"{key}.*{detail}"):
-        builder(manifest, store, byte_genome=genome, store_id="s", release_id="r", **{axis: panel})
+        builder(manifest, store, byte_genome=genome, store_id="s", release_id="r", **options)
     assert not store.exists()
 
 
@@ -495,13 +498,13 @@ def test_a_frozen_source_effect_orientation_must_agree_with_settlement(
     with pytest.raises(ValueError, match="route for 1:100009:A:G disagrees.*flip=True"):
         hybrid.build_hybrid_from_vcf_manifest(
             manifest, store, variant_reference=reference, byte_genome=genome,
-            store_id="s", release_id="r",
+            store_id="s", release_id="r", dbsnp=dbsnp_writer_table(tmp_path / "dbsnp", genome),
         )
     assert not store.exists()
 
 
 def test_a_v2_reference_keeps_a_lifted_indels_source_locus(tmp_path: Path) -> None:
-    genome = write_genome(tmp_path / "grch38.bytes")
+    genome = primary_genome(tmp_path / "grch38.bytes")
     chain = write_two_strand_chain(tmp_path / "fixture.chain")
     vcf = write_vcf(tmp_path / "lift.vcf", [("3", 100_007, "AA", "A", 0.2, 0.1, 0.6)])
     manifest = tmp_path / "study.tsv"
@@ -516,6 +519,7 @@ def test_a_v2_reference_keeps_a_lifted_indels_source_locus(tmp_path: Path) -> No
     hybrid.build_hybrid_from_vcf_manifest(
         manifest, store, variant_reference=reference, byte_genome=genome,
         chain_file=chain, store_id="s", release_id="r",
+        dbsnp=dbsnp_writer_table(tmp_path / "dbsnp", genome),
     )
     assert_values(values(store), {"3:100004:CA:C": ("lifted", 2.0, 0.6)})
     assert source_cpras(store) == {"3:100004:CA:C": "3:100007:AA:A"}
@@ -526,6 +530,7 @@ def test_cpra_hybrid_resume_reuses_the_recorded_axis_and_admission(
 ) -> None:
     genome, manifest, reference, _ = study
     store = tmp_path / "resumed.opengwasdb"
+    table = dbsnp_writer_table(tmp_path / "dbsnp", genome)
 
     def interrupted(*_args: object) -> None:
         raise RuntimeError("interrupted before publication")
@@ -535,7 +540,7 @@ def test_cpra_hybrid_resume_reuses_the_recorded_axis_and_admission(
         with pytest.raises(RuntimeError, match="interrupted before publication"):
             hybrid.build_hybrid_from_vcf_manifest(
                 manifest, store, variant_reference=reference, byte_genome=genome,
-                store_id="s", release_id="r", checkpoint=True,
+                store_id="s", release_id="r", checkpoint=True, dbsnp=table,
             )
     hybrid.resume_hybrid_build(hybrid.checkpoint_dir_for(store))
     assert_values(values(store), _PANEL | _OVERFLOW)
@@ -550,6 +555,7 @@ def test_cpra_hybrid_resume_refuses_an_unchecked_recorded_axis(
     wrong_ref = "1:100015:A:C"
     panel.write_text(CPRA_MARKER + "\n".join([*_PANEL, wrong_ref]) + "\n", encoding="utf-8")
     store = tmp_path / "resumed.opengwasdb"
+    table = dbsnp_writer_table(tmp_path / "dbsnp", genome)
 
     def interrupted(*_args: object) -> None:
         raise RuntimeError("interrupted before publication")
@@ -560,7 +566,7 @@ def test_cpra_hybrid_resume_refuses_an_unchecked_recorded_axis(
         with pytest.raises(RuntimeError, match="interrupted before publication"):
             hybrid.build_hybrid_from_vcf_manifest(
                 manifest, store, variant_reference=panel, byte_genome=genome,
-                store_id="s", release_id="r", checkpoint=True,
+                store_id="s", release_id="r", checkpoint=True, dbsnp=table,
             )
     with pytest.raises(ValueError, match=f"{wrong_ref}.*ref_mismatch"):
         hybrid.resume_hybrid_build(hybrid.checkpoint_dir_for(store))
@@ -572,7 +578,8 @@ def test_cpra_hybrid_resume_refuses_an_unchecked_recorded_axis(
 def test_hybrid_refuses_incompatible_versions_before_reading_sources(
     tmp_path: Path, axis: str, version: int,
 ) -> None:
-    genome = write_genome(tmp_path / "grch38.bytes") if version == 1 else None
+    genome = primary_genome(tmp_path / "grch38.bytes") if version == 1 else None
+    table = dbsnp_writer_table(tmp_path / "dbsnp", genome) if genome is not None else None
     ref = tmp_path / "ref.txt"
     ref.write_text(
         (REFERENCE_FIRST_MARKER if version == 1 else CPRA_MARKER) + "1:100003:T:C\n",
@@ -581,5 +588,5 @@ def test_hybrid_refuses_incompatible_versions_before_reading_sources(
     with pytest.raises(UnsupportedReferenceVersion, match=f"version {version}"):
         hybrid.build_hybrid_from_vcf_manifest(
             tmp_path / "missing.tsv", tmp_path / "s.opengwasdb", **{axis: ref},
-            byte_genome=genome, store_id="s", release_id="r",
+            byte_genome=genome, store_id="s", release_id="r", dbsnp=table,
         )

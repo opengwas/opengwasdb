@@ -220,6 +220,7 @@ from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
 from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, sorted_alids
 from opengwasdb.variants.cpra import require_axis_cpras
+from opengwasdb.variants.dbsnp import DbsnpError
 from opengwasdb.variants.dbsnp_build import BuildDbsnp, dbsnp_input_paths
 from opengwasdb.variants.reference import iter_reference_alids, require_reference_version
 from opengwasdb.variants.routing import (
@@ -3159,10 +3160,10 @@ def build_hybrid_from_vcf_manifest(
     axis is the Variant Reference, narrowed by a compatible ``reference_panel``
     if supplied. With only a panel, the two-pass build forms its union from the
     sources. Admitted variants outside the Dense axis go to Ragged Overflow.
-    A derived dbSNP table names the shared CPRA axis and supplies its integer
-    and alias indexes. In 0.3.0 a single-pass build harvests source names
-    (#255, #258), with
-    conflicts governed by ``on_rsid_conflict`` (#306).
+    A CPRA build requires a derived dbSNP table to name its shared Variant
+    Axis and supply its integer and alias indexes. In 0.3.0 a single-pass
+    build harvests source names (#255, #258) and resolves conflicts under
+    ``on_rsid_conflict`` (#306).
 
     ``checkpoint=True`` opts the build into phase-granularity resume; ``resume=True``
     continues one from the checkpoint this call's ``output_path`` implies (issue #227;
@@ -3265,20 +3266,28 @@ def _dispatch_build(
     """Start a resumed, checkpointed or ordinary build from the same options."""
     _require_axis_source(options)
     if resume:
+        _require_dbsnp_option(options.byte_genome, options.dbsnp)
         return _resume_requested(manifest_path, options, defaults, overwrite)
     options = _checked_build_options(options)
     return _run_checkpointed_build(manifest_path, options, defaults, overwrite, checkpoint)
 
 
+def _require_dbsnp_option(
+    byte_genome: str | Path | None, dbsnp: str | Path | None,
+) -> None:
+    """Refuse a CPRA route without the naming input, including an old checkpoint."""
+    if (byte_genome is None) != (dbsnp is None):
+        raise DbsnpError("a 0.4.0 Hybrid build requires --dbsnp with --byte-genome")
+
+
 def _checked_build_options(options: _BuildOptions) -> _BuildOptions:
-    """Check both axis inputs before opening an Analysis, on build and resume."""
+    """Check the axis and naming inputs before opening an Analysis."""
+    _require_dbsnp_option(options.byte_genome, options.dbsnp)
     if options.reference_panel is not None:
         require_reference_version(options.reference_panel, cpras=options.byte_genome is not None)
     cpra = switched_build(options.byte_genome, options.variant_reference)
-    if options.dbsnp is None:
+    if cpra is None or options.dbsnp is None:
         return replace(options, cpra=cpra)
-    if cpra is None:
-        raise ValueError("--dbsnp requires --byte-genome")
     try:
         dbsnp_input = BuildDbsnp.open(options.dbsnp, sequence_digest=cpra.digest)
     except BaseException:
@@ -3472,6 +3481,7 @@ def _read_params(checkpoint_dir: Path) -> dict[str, Any]:
     """
     params = read_build_params(checkpoint_dir)
     params.setdefault("on_rsid_conflict", RsidConflictPolicy.REFUSE.value)
+    _require_dbsnp_option(params.get("byte_genome"), params.get("dbsnp"))
     return params
 
 
