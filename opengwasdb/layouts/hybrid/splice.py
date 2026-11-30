@@ -78,6 +78,7 @@ from opengwasdb.layouts.hybrid.splice_add import (
     merge_axes,
     merged_entries,
     plan_add,
+    recorded_collisions,
     recorded_disputes,
     refuse_fallback,
     source_disputes,
@@ -259,6 +260,10 @@ class SplicePlan:
     #: kept against an Increment name (§7, §12.3).
     name_changes: tuple[dict[str, Any], ...] = ()
     kept_blanks: tuple[dict[str, Any], ...] = ()
+    #: How the merge told a collided `source_alid` from a panel-only none (§7): from both
+    #: builds' records ("recorded"), or for a SOURCE without one by observation
+    #: ("inferred"); None for a drop, which merges no names.
+    collisions: str | None = None
     #: The Increment's completion totals the manifests add to the kept ones.
     increment_counts: Mapping[str, int | None] = field(default_factory=dict)
     #: Each added Analysis's `se_coefficients` row and SE gate measurements, for an add into
@@ -332,7 +337,8 @@ class SplicePlan:
             },
             "variants_added": list(self.added_alids),
             "variants_removed": list(self.removed_alids),
-            "names": {"changed": list(self.name_changes), "kept_blank": list(self.kept_blanks)},
+            "names": {"changed": list(self.name_changes), "kept_blank": list(self.kept_blanks),
+                      **({} if self.collisions is None else {"collisions": self.collisions})},
             "phases": self.phases(),
         }
 
@@ -483,14 +489,27 @@ def _union(path: Path, shared_map: IndexMap, side: AddSide) -> dict[str, Any]:
             path, side.path, union, disputed=recorded_disputes(open_store(side.path)),
             source_disputed=source_disputes(open_store(path)),
             refuse=side.pins.values["rsid_conflict_policy"] == "refuse",
+            collisions=_collision_records(path, side.path),
         )
     )
+    source_recorded = recorded_collisions(open_store(path)) is not None
     return {
+        "collisions": "recorded" if source_recorded else "inferred",
         "shared_map": IndexMap(union.source_map), "increment_map": union.increment_map,
         "n_variants_after": union.n_after, "added_alids": union.added_alids,
         "name_changes": tuple(merged.changes), "kept_blanks": tuple(merged.kept_blanks),
         "increment_counts": _increment_counts(side),
     }
+
+
+def _collision_records(source: Path, increment: Path) -> tuple[frozenset[str] | None,
+                                                               frozenset[str]]:
+    """SOURCE's collision record (None where it records none) and the Increment's, which
+    `plan_add` has already required (§7)."""
+    mine = recorded_collisions(open_store(increment))
+    if mine is None:
+        raise SpliceError(f"{increment}: build_inputs records no source_alid_collisions")
+    return recorded_collisions(open_store(source)), mine
 
 
 def _with_added(kept: int | None, side: AddSide | None, column: str) -> int | None:
@@ -1372,6 +1391,7 @@ def _write_union_axis(plan: SplicePlan, staged: Path) -> None:
         plan.source, plan.add.path, union, disputed=recorded_disputes(open_store(plan.add.path)),
         source_disputed=source_disputes(open_store(plan.source)),
         refuse=plan.add.pins.values["rsid_conflict_policy"] == "refuse",
+        collisions=_collision_records(plan.source, plan.add.path),
     ))
     if tuple(merged.changes) != plan.name_changes:
         raise SpliceError("the names at the merge differ from the plan's; nothing is written "
@@ -1578,6 +1598,40 @@ def _dropped_disputes(provenance: dict[str, Any], plan: SplicePlan) -> None:
     if isinstance(inputs, dict) and isinstance(inputs.get("rsid_disputes"), dict):
         inputs["rsid_disputes"] = spliced_disputes(
             SourceDisputes.of(open_store(plan.source)), frozenset(), ())
+    if isinstance(inputs, dict):
+        _write_collisions(inputs, plan)
+
+
+def _write_collisions(inputs: dict[str, Any], plan: SplicePlan) -> None:
+    """The spliced release's collision record (§7, spec §2c): SOURCE's kept rows', with an
+    add's Increment's and the merge's own collisions (`splice_add.spliced_collisions`).
+    Where SOURCE records none, so its collisions were inferred, the release records none
+    either, and a later splice infers them too."""
+    from opengwasdb.layouts.hybrid.increment import COLLISIONS
+    from opengwasdb.layouts.hybrid.splice_add import spliced_collisions
+
+    kept = _kept_collisions(plan)
+    if kept is None:
+        inputs.pop(COLLISIONS, None)
+    elif plan.add is None:
+        inputs[COLLISIONS] = sorted(kept)
+    else:
+        mine = _collision_records(plan.source, plan.add.path)[1]
+        inputs[COLLISIONS] = spliced_collisions(kept, mine, plan.name_changes)
+
+
+def _kept_collisions(plan: SplicePlan) -> frozenset[str] | None:
+    """SOURCE's recorded collisions at the rows the splice keeps (`shared_map`), or None
+    where SOURCE records none."""
+    record = recorded_collisions(open_store(plan.source))
+    if not record:
+        return record
+    alids = sorted(record)
+    with closing(open_store(plan.source).variant_axis(aliases=False)) as axis:
+        rows = np.asarray(axis.alid_index.search(alids), dtype=np.int64)
+    kept = plan.shared_map.old_to_new
+    return frozenset(a for a, row in zip(alids, rows.tolist(), strict=True)
+                     if row >= 0 and kept[row] >= 0)
 
 
 def _unknown_dispute_count(provenance: dict[str, Any]) -> None:
@@ -1617,6 +1671,7 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
         SourceDisputes.of(open_store(plan.source)),
         recorded_disputes(open_store(plan.add.path)),
         plan.name_changes)
+    _write_collisions(out[BUILD_INPUTS], plan)
     return out
 
 

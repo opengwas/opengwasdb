@@ -2730,12 +2730,7 @@ def _write_shared_metadata(
         column_map=column_map_provenance(prepared.manifest_rows),
         association_coverage=options.association_coverage,
         records={
-            BUILD_INPUTS: _build_inputs(
-                options, prepared.manifest_rows, prepared.names,
-                # The map the shared table is written from below, so the record names
-                # exactly the rows it writes with no source_alid for a collision.
-                collided_alids(prepared.partition.shared_sorted, prepared.hg38_to_source),
-            ),
+            BUILD_INPUTS: _recorded_inputs(prepared, options),
             INCREMENT_OF: (
                 None if options.increment_of is None else options.increment_of.as_record()
             ),
@@ -3429,6 +3424,14 @@ def _build_inputs(
         disputed_alids=() if names is None else names.reached_by_dispute,
         collided_alids=collided,
     )
+
+
+def _recorded_inputs(prepared: _PreparedBuild, options: _BuildOptions) -> dict[str, Any]:
+    """The routed build's `build_inputs`: its disputes, and its collided rows read from
+    the map the shared table is written from, so the record names exactly the rows that
+    table writes with no source_alid for a collision."""
+    collided = collided_alids(prepared.partition.shared_sorted, prepared.hg38_to_source)
+    return _build_inputs(options, prepared.manifest_rows, prepared.names, collided)
 
 
 def _chain_label(chain_file: str | Path | None) -> str:

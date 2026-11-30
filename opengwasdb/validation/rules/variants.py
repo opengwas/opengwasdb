@@ -860,8 +860,6 @@ def collisions_recorded(target: Target) -> Iterator[str]:
     """`build_inputs.source_alid_collisions` is a strictly sorted list of ALIDs the axis
     holds, each at a row the sidecar names no `source_alid` for: a collision is written
     as none (ADR 0105 §8), so a recorded one that names a source contradicts itself."""
-    from opengwasdb.store_reader.source_alid_sidecar import NONE
-
     record = target.store.manifest.provenance[_BUILD_INPUTS][_COLLISIONS]
     label = f"provenance.{_BUILD_INPUTS}.{_COLLISIONS}"
     if not isinstance(record, list) or not all(isinstance(a, str) for a in record):
@@ -870,6 +868,13 @@ def collisions_recorded(target: Target) -> Iterator[str]:
     unsorted = [b for a, b in zip(record, record[1:], strict=False) if not a < b]
     if unsorted:
         yield f"{label} is not strictly sorted (first out of order: {unsorted[0]!r})"
+    yield from _collisions_on_axis(target, record, label)
+
+
+def _collisions_on_axis(target: Target, record: list[str], label: str) -> Iterator[str]:
+    """Each recorded collision is an ALID the axis holds, at a row named no source_alid."""
+    from opengwasdb.store_reader.source_alid_sidecar import NONE
+
     rows = np.asarray(target.variant_axis.alid_index.search(record), dtype=np.int64)
     absent = [alid for alid, row in zip(record, rows.tolist(), strict=True) if row < 0]
     if absent:

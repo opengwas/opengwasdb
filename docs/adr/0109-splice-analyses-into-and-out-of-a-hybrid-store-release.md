@@ -590,50 +590,50 @@ would fill a legacy release's withheld disputes with a disputed name.
 
 **`source_alid`.** None means one of two things: the release did not observe the variant
 (a panel row only), or two source variants collided onto it (ADR 0105 §8; `note_origin`).
-They are told apart by what the release records: a release observed a row if it holds a
-Dense cell there that completion did not impute, or an Overflow association there.
-*(#522, fix round 8.)*
+The sidecar writes both as `NONE`, so **every build records its collided rows**
+(`build_inputs.source_alid_collisions`, spec §2c) *(orchestrator's ruling, 30 Nov 2026;
+#522 fix round 10)*: the variants its routing reached from two different origins, read from
+the map the shared table is written from, so it names exactly the rows written none for
+that reason. A resumed build records the same rows, and completion carries the record. The
+merge and the names proof read it, each by its own path:
 
 | SOURCE's `source_alid` | The Increment's | Splice writes |
 |---|---|---|
 | `x` | `x` | `x` |
 | `x` | `y` | none: two source variants collided |
-| `x` | none, at a row the Increment observed | none: its sources collided there, and so do the union's |
-| `x` | none, at a row the Increment did not observe | `x` |
-| none, at a row SOURCE observed | `x` | none: SOURCE's sources collided there |
-| none, at a row SOURCE did not observe | `x` | `x`, listed as a change |
+| `x` | none, a collision the Increment recorded | none: its sources collided there, and so do the union's |
+| `x` | none, not recorded | `x` |
+| none, a collision SOURCE recorded | `x` | none: SOURCE's sources collided there |
+| none, not recorded | `x` | `x`, listed as a change |
 | none | none | none |
 
-A value against an unobserved none is no collision: the release that observed the variant
+A value against an unrecorded none is no collision: the release that observed the variant
 names its source, as the union does *(real-data round 1: a merge that called it a collision
-blanked 1,069,999 rows of the real-data splice)*.
+blanked 1,069,999 rows of the real-data splice)*. A recorded collision stays none even where
+QC then dropped its every cell, which leaves no observation behind: that is the case the
+record exists for (fix round 8 review).
 
-**One case is not decided right, and nothing in a release can show it** *(fix round 8
-review)*. A release whose sources collide at a variant whose every cell was then dropped
-(QC, the MAF floor) holds a none there and no observation, so the merge reads it as
-panel-only and takes the other side's value; the union keeps it none. A build does not
-record its collisions: it knows them while it builds (`hg38_to_source`, where
-`note_origin` blanked a value), but writes only the sidecar's `NONE`, the state a
-panel-only row also has. So neither the merge nor the proof can tell the two apart, and in
-a production splice, which builds no union, nothing would catch the wrong value.
+**An Increment must carry the record**, and the splice refuses one without it by name
+before anything is written, as for `se_exact` and `rsid_disputes`. The spliced release
+records SOURCE's kept rows', the Increment's, and every row the merge itself collided, so
+the next splice reads a record too; a drop keeps the kept rows'.
 
-What is shown, and what is not:
+**A SOURCE built before the record** falls back to inference from observation: a none at a
+row it observed (a Dense cell it holds and did not impute, or an Overflow association) is
+a collision, and a none at a row it holds only as a panel row is not. The splice report
+records which (`names.collisions`: `"inferred"`, else `"recorded"`), and a release spliced
+onto such a SOURCE records no collisions, so a later splice infers them too. **The
+inference has one named limit:** a legacy SOURCE whose sources collided at a variant whose
+every cell was then dropped holds a none there with no observation, so the merge reads it as
+panel-only and takes the Increment's value where the union keeps none; nothing in such a
+release can show it. A collision needs a lifted source (an unlifted site names its own
+ALID). The owner's real pair has none: its 25 Analyses record `hg38`, and neither release's
+sidecar holds a single `OTHER` row (R_B: 12,589,480 own and 3,597,577 none; the Increment:
+11,756,759 own and 3,596,388 none; `diag/sidecar_states.py`), so no collision of either kind
+is possible there. That is an argument from the recorded states, not a union comparison;
+the real-data §8a comparison's `source_alid` result is to be added here when the run at
+`15a0dcfb` finishes.
 
-- **Where a collision can arise.** An unlifted site names its own ALID, so two origins can
-  meet at one row only where some source was lifted (a liftover collapse, or two
-  assemblies). The owner's real pair has none: its 25 Analyses record `hg38`, and neither
-  release's sidecar holds a single `OTHER` row (R_B: 12,589,480 own and 3,597,577 none; the
-  Increment: 11,756,759 own and 3,596,388 none; `diag/sidecar_states.py`). Every observed
-  site there names its own ALID, so no collision of either kind is possible on that pair.
-  This is an argument from the recorded states, not a comparison against a union.
-- **Not shown:** the case on a release with lifted Analyses, where it can occur. No Trial
-  release reaches it, since a GRCh38 Trial cannot collide at all.
-- **The real-data §8a comparison's `source_alid` result** is to be added here when the run
-  at `15a0dcfb` finishes.
-
-Closing it would need the build to record its collided rows, a per-row list beside
-`rsid_disputes` that the merge and the proof would read instead of inferring from
-observation. That is an open decision, not part of this ADR's add.
 **A drop cannot undo a withheld or collided state.** A name that a now-dropped Analysis's
 source made ambiguous stays absent, for the reason above.
 

@@ -29,7 +29,7 @@ resemblance.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -242,18 +242,23 @@ def missing_inputs(inputs: Mapping[str, Any], ids: Sequence[str]) -> list[str]:
     found = [f"build_inputs records no {key}" for key in REQUIRED_INPUTS if key not in inputs]
     if found:
         return found
-    disputes = inputs["rsid_disputes"]
-    if not (isinstance(disputes, Mapping) and isinstance(disputes.get("alids"), list)):
-        found.append("build_inputs records no rsid_disputes alids")
-    elif "n_keys" not in disputes:
-        found.append("build_inputs records no rsid_disputes n_keys")
-    if not isinstance(inputs[COLLISIONS], list):
-        found.append(f"build_inputs records no {COLLISIONS} list")
+    found.extend(_name_record_faults(inputs))
     named = _assembly_ids(inputs["source_assembly"])
     if sorted(named) != sorted(ids):
         found.append(f"build_inputs holds {len(named)} source_assembly record(s) for "
                      f"{len(ids)} Analyses: one source_assembly record per Analysis")
     return found
+
+
+def _name_record_faults(inputs: Mapping[str, Any]) -> Iterator[str]:
+    """What the dispute and collision records lack (`missing_inputs`)."""
+    disputes = inputs["rsid_disputes"]
+    if not (isinstance(disputes, Mapping) and isinstance(disputes.get("alids"), list)):
+        yield "build_inputs records no rsid_disputes alids"
+    elif "n_keys" not in disputes:
+        yield "build_inputs records no rsid_disputes n_keys"
+    if not isinstance(inputs[COLLISIONS], list):
+        yield f"build_inputs records no {COLLISIONS} list"
 
 
 def _assembly_ids(records: Any) -> list[Any]:

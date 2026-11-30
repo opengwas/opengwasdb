@@ -1826,10 +1826,11 @@ def _collided_alid() -> str:
 
 def _with_collision(release: Path, alid: str, directory: Path) -> Path:
     """A copy of `release` whose `source_alid` is none at `alid`, through the axis's one
-    writer: what its sources leave there when two origins reach the variant
-    (`note_origin`). A GRCh38 Trial build cannot reach that state, since it needs a
-    liftover or a second assembly and §3's pins refuse a mix, so it is planted, in the
-    release and in the union alike, as the union's sources would collide there too."""
+    writer, and whose build record lists the collision: what a build leaves when two
+    origins reach the variant (`note_origin`, `build_inputs.source_alid_collisions`). A
+    GRCh38 Trial build cannot reach that state, since it needs a liftover or a second
+    assembly and §3's pins refuse a mix, so it is planted, in the release and in the
+    union alike, as the union's sources would collide there too."""
     from splice_releases import copied
 
     from opengwasdb.variants.axis import write_variant_axis
@@ -1841,7 +1842,16 @@ def _with_collision(release: Path, alid: str, directory: Path) -> Path:
         copy, [CanonicalVariant(r.chromosome, r.position, r.effect_allele, r.other_allele)
                for r in records], {r.alid: r.rsid for r in records if r.rsid},
         [None if r.alid == alid else r.source_alid for r in records])
-    return copy
+    return _recorded(copy, alid)
+
+
+def _recorded(release: Path, alid: str) -> Path:
+    """`release` with `alid` added to its build's collision record, in place."""
+    manifest = _manifest(release)
+    inputs = manifest["provenance"]["build_inputs"]
+    inputs["source_alid_collisions"] = sorted({*inputs["source_alid_collisions"], alid})
+    (release / "manifest.json").write_text(json.dumps(manifest))
+    return release
 
 
 def _spliced_copy(releases: dict[str, Path], destination: Path) -> Path:
@@ -1877,6 +1887,30 @@ def test_a_source_alid_none_at_an_observed_row_stays_a_collision(
     spliced = _spliced_copy(planted, tmp_path / "spliced.opengwasdb")
     assert {r.alid: r.source_alid for r in _records(spliced)}[alid] is None
     assert name_differences(spliced, planted["union"], _permitted_names(planted)) == []
+
+
+@trial_only
+@pytest.mark.parametrize("collided", ["b", "increment"])
+def test_a_recorded_collision_whose_cells_qc_dropped_stays_none(
+    releases: dict[str, Path], tmp_path: Path, collided: str
+) -> None:
+    """A collision whose every cell QC then dropped leaves a none at a row the release
+    never observed, which inference reads as panel-only (#522 fix round 10). Recorded by
+    the build, it stays none, as the union's: here at the one-sided row the collided
+    release holds only as a panel row, in R_B and in the Increment."""
+    from splice_releases import copied
+
+    only_i, only_b = _one_sided_alids()
+    alid = only_i if collided == "b" else only_b
+    held = {r.alid: r.source_alid for r in _records(releases[collided])}
+    assert held[alid] is None, "the collided release holds the row unobserved"
+    planted = {**releases,
+               collided: _recorded(copied(releases[collided], tmp_path / collided), alid),
+               "union": _with_collision(releases["union"], alid, tmp_path / "union")}
+    spliced = _spliced_copy(planted, tmp_path / "spliced.opengwasdb")
+    assert {r.alid: r.source_alid for r in _records(spliced)}[alid] is None
+    assert name_differences(spliced, planted["union"], _permitted_names(planted)) == []
+    assert alid in _manifest(spliced)["provenance"]["build_inputs"]["source_alid_collisions"]
 
 
 @trial_only

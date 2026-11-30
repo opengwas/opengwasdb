@@ -619,14 +619,37 @@ def _named_rows(path: Path, image: np.ndarray) -> Iterator[tuple[int, tuple[str,
 
 def _collisions(sides: list[list[Any]], paths: list[Path]) -> set[int]:
     """The spliced rows both releases hold where one holds a `source_alid` and the other
-    none at a row its own record says it observed (`_observed`): a collision (§7)."""
+    a none that is a collision (§7): one its build recorded (`_recorded_collided`), or,
+    for a SOURCE that records none, one at a row its record says it observed
+    (`_observed`)."""
     present, valued = _held_flags(sides)
     found: set[int] = set()
     for side, path in enumerate(paths):
         rows = np.flatnonzero(present.all(axis=1) & valued[:, 1 - side] & ~valued[:, side])
-        own = np.array([sides[int(row)][side][3] for row in rows], dtype=np.int64)
-        found.update(int(row) for row in rows[_observed(path, own)])
+        found.update(_collided_rows(sides, rows, side, path))
     return found
+
+
+def _collided_rows(sides: list[list[Any]], rows: np.ndarray, side: int,
+                   path: Path) -> list[int]:
+    """Of `rows`, those whose none on `side` is a collision (`_collisions`)."""
+    recorded = _recorded_collided(path)
+    if recorded is not None:
+        return [int(row) for row in rows if sides[int(row)][side][0] in recorded]
+    own = np.array([sides[int(row)][side][3] for row in rows], dtype=np.int64)
+    return [int(row) for row in rows[_observed(path, own)]]
+
+
+def _recorded_collided(path: Path) -> frozenset[str] | None:
+    """The variants `path`'s build recorded two origins colliding onto, read from its
+    manifest (spec §2c); None where it records none (built before the record)."""
+    value = open_store(path).manifest.provenance.get(BUILD_INPUTS, {}).get(
+        "source_alid_collisions")
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise SpliceError(f"{path}: build_inputs.source_alid_collisions is not a list")
+    return frozenset(value)
 
 
 def _held_flags(sides: list[list[Any]]) -> tuple[np.ndarray, np.ndarray]:

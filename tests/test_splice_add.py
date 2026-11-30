@@ -1277,3 +1277,19 @@ def test_completion_carries_the_collision_record(splice_seed: Path) -> None:
     built = _manifest(observed)["provenance"]["build_inputs"]["source_alid_collisions"]
     assert isinstance(built, list)
     assert _manifest(splice_seed)["provenance"]["build_inputs"]["source_alid_collisions"] == built
+
+
+def test_a_recorded_source_merges_by_the_records(replaced: dict[str, Any]) -> None:
+    """Both builds record their collisions, so the merge reads them, says so, and the
+    spliced release records its own for the next splice (#522 fix round 10)."""
+    assert replaced["report"]["names"]["collisions"] == "recorded"
+    record = _manifest(replaced["path"])["provenance"]["build_inputs"]["source_alid_collisions"]
+    assert isinstance(record, list)
+
+
+def test_a_legacy_source_reports_its_collisions_inferred(legacy: dict[str, Any]) -> None:
+    """A SOURCE built before the collision record (here, no build_inputs at all) is merged
+    by inference from observation; the report says so, and the spliced release records
+    no collisions, so a later splice infers them too (#522 fix round 10)."""
+    assert legacy["report"]["names"]["collisions"] == "inferred"
+    assert "source_alid_collisions" not in _manifest(legacy["path"])["provenance"]["build_inputs"]
