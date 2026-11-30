@@ -269,7 +269,10 @@ def _judge_alias(target: Target, total: _Naming) -> Iterator[str]:
     faults = list(_alias_order_faults(*pair))
     if faults:
         yield from faults
-    elif total.differing or len(pair[0]):
+        return
+    index = rsid_index(target)
+    readable_index_fault = index.numbers is not None and bool(index.faults)
+    if total.differing or len(pair[0]) or readable_index_fault:
         yield from _alias_membership_faults(target, *pair, total)
 
 

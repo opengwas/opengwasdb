@@ -598,16 +598,22 @@ def test_an_unsorted_integer_index_does_not_stop_independent_validation(
     assert verdict(result, "variant_table.cpra_sidecar") == "pass"
 
 
+@pytest.mark.parametrize("has_aliases", [False, True], ids=["empty", "merged"])
 def test_selecting_only_the_alias_rule_still_fails_with_an_unsorted_integer_index(
-    release: Path,
+    release: Path, has_aliases: bool,
 ) -> None:
     _index_unsorted(release)
-    _write_rsid_files_alias_only(release)
-    _declare_rsid_counts(release, named=2, aliases=1)
+    if has_aliases:
+        _write_rsid_files_alias_only(release)
+        _declare_rsid_counts(release, named=2, aliases=1)
 
-    result = validate_store(release, rules=["variant_table.rsid_alias_index"])
-    assert result.failed() == {"variant_table.rsid_alias_index"}
-    assert "malformed" in messages(result, "variant_table.rsid_alias_index")[0]
+    integer, alias = "variant_table.rsid_integer_index", "variant_table.rsid_alias_index"
+    result = validate_store(release, rules=[alias])
+    assert result.failed() == {alias}
+    assert "malformed" in messages(result, alias)[0]
+    both = validate_store(release, rules=[integer, alias])
+    assert both.failed() == {integer}
+    assert both.skipped[alias] == (integer,)
 
 
 @pytest.mark.parametrize("aliases", [[], [(2, 5)]], ids=["empty", "merged"])
