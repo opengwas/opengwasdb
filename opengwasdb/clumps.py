@@ -12,7 +12,7 @@ maps to, through `opengwasdb.ld` (`LDStore.clump`, plink2's greedy), and writes,
 The mapping from Assigned Ancestry to LD Store is an input: the engine has no default LD Store
 (ADR 0106 §2). Each mapped store answers at r2 = its own t_far and kb = 10,000; one that refuses
 that, or whose reference assembly is not the release's, fails the step before anything is
-written, as does a release of any format but 0.3.0, one with no 5e-8 tier, and a
+written, as does a release outside the implemented 0.3 formats, one with no 5e-8 tier, and a
 Reference-Completed one whose tier has no `imputed` array (§18.1, *Refusals*).
 
 `compute_clumps` is the compute path without the writes and without the format refusal, so the
@@ -49,10 +49,18 @@ from opengwasdb.store.arrays import (
     open_group_for_write,
     refuse_under_consolidated_metadata,
 )
-from opengwasdb.store.open import OpenGWASDBStore, open_store, staged_named_group
+from opengwasdb.store.open import (
+    COLLISION_RECORD_FORMAT_VERSION,
+    OpenGWASDBStore,
+    open_store,
+    staged_named_group,
+)
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
-from opengwasdb.store_reader.format import UnsupportedFormatVersion
+from opengwasdb.store_reader.format import (
+    ALID_SIDECAR_FORMAT_VERSION,
+    UnsupportedFormatVersion,
+)
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.store_reader.release import StoreRelease
@@ -80,8 +88,8 @@ TIER: Final = threshold_key(THRESHOLD)
 #: The one stored Clumping Configuration's window: kb, and W in bp (ADR 0106 §2).
 KB: Final = 10_000
 WINDOW_BP: Final = KB * 1_000
-#: The formats a release carrying Clumps may be (ADR 0106 §9, §10).
-CLUMPS_FORMAT_VERSIONS: Final = ("0.3.0",)
+#: The formats a release carrying Clumps may be (ADR 0106 §10, ADR 0112 §9).
+CLUMPS_FORMAT_VERSIONS: Final = (ALID_SIDECAR_FORMAT_VERSION, COLLISION_RECORD_FORMAT_VERSION)
 
 #: The markers a negative `lead` holds (§18.1), decided in this order of precedence.
 NOT_CLUMPED: Final = -4
@@ -212,7 +220,7 @@ def _tier_component(
 
 
 def refuse_format(release: StoreRelease) -> None:
-    """Refuse a release of any format but 0.3.0, its Hybrid Dense Component's included,
+    """Refuse a release outside the implemented 0.3 formats, its Dense Component included,
     naming its `format_version` (§18.1, *Refusals*; ADR 0106 §10)."""
     for _label, each in component_releases(release):
         version = each.manifest.format_version
@@ -220,7 +228,7 @@ def refuse_format(release: StoreRelease) -> None:
             raise ClumpRefusal(
                 f"{each.path} is format_version {version}; the Clumps are a component of "
                 f"format {', '.join(CLUMPS_FORMAT_VERSIONS)} alone (ADR 0106 §10). Rebuild "
-                "the Store at 0.3.0, then clump it"
+                "the Store in a supported format, then clump it"
             )
 
 
@@ -746,7 +754,7 @@ class ClumpRun:
 
 
 def clump_store(store_path: str | Path, ld_stores: Mapping[str, str | Path]) -> ClumpRun:
-    """Clump the 5e-8 tier of the 0.3.0 Store Release at `store_path` in place, each Analysis
+    """Clump the 5e-8 tier of the Store Release at `store_path` in place, each Analysis
     against the LD Store its Assigned Ancestry maps to in `ld_stores` (ADR 0106, §18.1).
 
     Every refusal comes before anything is written. Running the step again replaces the

@@ -26,18 +26,13 @@ import zarr
 from opengwasdb.model.files import replace_durably
 from opengwasdb.model.manifest import normalise_coverage
 from opengwasdb.store.arrays import STORE_ZARR_FORMAT, open_group
-from opengwasdb.store.collisions import COLLISION_FILENAMES
+from opengwasdb.store.collisions import COLLISION_FILENAMES, COLLISIONS, declares_record, has_record
 from opengwasdb.store_reader.alid_index import ALID_INDEX_FILENAMES, alid_index_kind
 from opengwasdb.store_reader.alid_sidecar import AlidSidecar
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
-
-# The version tables and the read check are the Store Reader's (#464); what a writer
-# stamps and refuses builds on them. Re-exported: opengwasdb-stores probes
-# CURRENT_FORMAT_VERSION here.
-from opengwasdb.store_reader.format import CURRENT_FORMAT_VERSION as CURRENT_FORMAT_VERSION
 from opengwasdb.store_reader.format import (
+    ALID_SIDECAR_FORMAT_VERSION,
     LAST_0_2_FORMAT_VERSION,
-    WRITTEN_FORMAT_VERSIONS,
     UnsupportedFormatVersion,
     carries_alid_sidecar,
     carries_index_metadata,
@@ -46,12 +41,17 @@ from opengwasdb.store_reader.format import (
     carries_variant_offsets,
     check_format_version,
     dense_component_shares_axis,
-    format_version_for,
     indels_reference_first,
     parse_format_version,
     split_format_version,
     zarr_format_for_version,
 )
+
+# The Store Reader owns read compatibility (#464). The registry probes the default
+# stamp here, which stays at 0.3.0 for releases without a collision record.
+from opengwasdb.store_reader.format import CURRENT_FORMAT_VERSION as CURRENT_FORMAT_VERSION
+from opengwasdb.store_reader.format import WRITTEN_FORMAT_VERSIONS as _READER_WRITTEN_FORMATS
+from opengwasdb.store_reader.format import format_version_for as _base_format_version_for
 from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.position_sidecar import POSITION_SIDECAR_FILENAMES
 from opengwasdb.store_reader.release import (
@@ -68,6 +68,33 @@ if TYPE_CHECKING:
     import sqlite3
 
 
+#: A Hybrid's manifest-declared collision record along its shared Variant Axis (spec §2c).
+COLLISION_RECORD_FORMAT_VERSION = "0.3.1"
+WRITTEN_FORMAT_VERSIONS = (*_READER_WRITTEN_FORMATS, COLLISION_RECORD_FORMAT_VERSION)
+
+
+def format_version_for(
+    *,
+    carries_regions: bool,
+    reference_first_indels: bool,
+    records_se_out_of_range: bool = True,
+    alid_sidecar: bool = True,
+    carries_collision_record: bool = False,
+) -> str:
+    """The lowest format that represents the files and features a release carries."""
+    base = _base_format_version_for(
+        carries_regions=carries_regions,
+        reference_first_indels=reference_first_indels,
+        records_se_out_of_range=records_se_out_of_range,
+        alid_sidecar=alid_sidecar,
+    )
+    if not carries_collision_record:
+        return base
+    if base != ALID_SIDECAR_FORMAT_VERSION:
+        raise ValueError("a collision record needs 0.3.0's Variant Axis (spec §2c)")
+    return COLLISION_RECORD_FORMAT_VERSION
+
+
 #: The first `format_version` whose `analyses.tsv` must record
 #: `n_missing_se_out_of_range` on every row (ADR 0068, issue #338). Below it the
 #: column may be absent or blank, which reads as unknown, never 0.
@@ -80,7 +107,9 @@ def records_se_out_of_range(version: str) -> bool:
     return parse_format_version(version) >= SE_OUT_OF_RANGE_COUNTED_SINCE
 
 
-def completed_format_version(source_version: str, *, carries_regions: bool) -> str:
+def completed_format_version(
+    source_version: str, *, carries_regions: bool, carries_collision_record: bool = False,
+) -> str:
     """The `format_version` a Reference Completion of a ``source_version`` release is
     stamped: its source's features, and the count every completion records.
 
@@ -91,16 +120,19 @@ def completed_format_version(source_version: str, *, carries_regions: bool) -> s
     source completes to 0.3.0.
     The source must already be one this build completes (`check_writable_format_version`).
     """
-    check_format_version_stamp(source_version, carries_regions=carries_regions)
+    check_format_version_stamp(source_version, carries_regions=carries_regions,
+                               carries_collision_record=carries_collision_record)
     return format_version_for(
         carries_regions=carries_regions,
         reference_first_indels=indels_reference_first(source_version),
         records_se_out_of_range=True,
+        carries_collision_record=carries_collision_record,
     )
 
 
 def check_format_version_stamp(
-    version: str, *, carries_regions: bool, source: str = "release"
+    version: str, *, carries_regions: bool, carries_collision_record: bool = False,
+    source: str = "release",
 ) -> str:
     """Return `version` if it is the stamp a release with these features gets
     (`format_version_for`); raise otherwise.
@@ -119,19 +151,58 @@ def check_format_version_stamp(
     """
     if newer_than_written(version):
         raise UnsupportedFormatVersion(newer_than_written_text(version, source=source))
+    alid_sidecar = carries_alid_sidecar(version)
+    if carries_collision_record and not alid_sidecar:
+        raise UnsupportedFormatVersion(
+            f"{source} is stamped {version}, but {COLLISIONS} needs "
+            f"{COLLISION_RECORD_FORMAT_VERSION} (spec §21.3)"
+        )
     stamp = format_version_for(
         carries_regions=carries_regions,
         reference_first_indels=indels_reference_first(version),
         records_se_out_of_range=records_se_out_of_range(version),
-        alid_sidecar=carries_alid_sidecar(version),
+        alid_sidecar=alid_sidecar,
+        carries_collision_record=carries_collision_record,
     )
     if version != stamp:
-        carried = "regions.tsv" if carries_regions else "no region table"
+        carried = _stamp_evidence(version, carries_regions, carries_collision_record)
         raise UnsupportedFormatVersion(
             f"{source} is stamped {version}, but a release carrying {carried} is {stamp} "
             "(spec §21.3)"
         )
     return version
+
+
+def _stamp_evidence(version: str, carries_regions: bool, carries_collision_record: bool) -> str:
+    if carries_collision_record:
+        return COLLISIONS
+    if version == COLLISION_RECORD_FORMAT_VERSION:
+        return f"no {COLLISIONS} record"
+    return "regions.tsv" if carries_regions else "no region table"
+
+
+def check_release_format_stamp(release: StoreRelease, *, source: str = "release") -> str:
+    """Hold manifest and on-disk feature placement to the stamp (spec §21.3)."""
+    manifest = release.manifest
+    carrier = manifest.primary_layout is PrimaryStorageLayout.HYBRID
+    if not carrier and has_record(release):
+        raise UnsupportedFormatVersion(
+            f"{source}: {COLLISIONS} belongs to the shared Variant Axis of a Hybrid release "
+            "(spec §2c)"
+        )
+    return check_format_version_stamp(
+        manifest.format_version,
+        carries_regions=manifest.regions is not None,
+        carries_collision_record=declares_record(manifest.provenance),
+        source=source,
+    )
+
+
+def check_writable_release_format(release: StoreRelease) -> str:
+    """A completion can carry every feature of its source, in the format it writes."""
+    where = f"source release {release.path}"
+    check_writable_format_version(release.manifest.format_version, source=where)
+    return check_release_format_stamp(release, source=where)
 
 
 def newer_than_written(version: str) -> bool:
@@ -393,10 +464,11 @@ def _source_alid_sidecar_at(format_version: str) -> frozenset[str]:
 
 def _collision_record_at(layout: PrimaryStorageLayout, format_version: str) -> frozenset[str]:
     """The collision record's files (`store.collisions`), beside a Hybrid's shared table
-    from 0.3.0: a build records its collided rows there, which the `source_alid` sidecar
-    cannot tell from rows no source observed (#522). Optional, as a release built before
-    the record holds none."""
-    held = layout is PrimaryStorageLayout.HYBRID and carries_source_alid_sidecar(format_version)
+    from 0.3.1. The codec requires the files the manifest declares (#522)."""
+    held = layout is PrimaryStorageLayout.HYBRID and (
+        parse_format_version(format_version)
+        >= parse_format_version(COLLISION_RECORD_FORMAT_VERSION)
+    )
     return frozenset(COLLISION_FILENAMES) if held else frozenset()
 
 

@@ -1,5 +1,5 @@
 """The `source_alid` collision record: the shared rows two source origins collided onto
-(spec §2c, ADR 0109 §7, #522).
+(spec §2c, ADR 0112 §7, #522).
 
 The `source_alid` sidecar writes a collided row and a row no source observed alike, as
 `NONE`, so every build records its collided rows itself. They are a sidecar beside the
@@ -127,9 +127,14 @@ def _file_error(path: Path, message: str) -> CollisionRecordError:
 
 def has_record(store: StoreRelease) -> bool:
     """Whether a release has a manifest entry or either file, even if incomplete."""
-    inputs = store.manifest.provenance.get("build_inputs")
-    return (isinstance(inputs, Mapping) and COLLISIONS in inputs
+    return (declares_record(store.manifest.provenance)
             or any(_exists(store.path / name) for name in COLLISION_FILENAMES))
+
+
+def declares_record(provenance: Mapping[str, Any]) -> bool:
+    """The manifest states the feature even when its entry needs to be refused."""
+    inputs = provenance.get("build_inputs")
+    return isinstance(inputs, Mapping) and COLLISIONS in inputs
 
 
 def recorded(store: StoreRelease) -> CollisionRecord | None:

@@ -10,7 +10,12 @@ import numpy as np
 import plane_edits
 import pytest
 from dense_sources import build_dense_from_records
-from format_0_2_3 import as_0_2_3, follow_stamp, write_fixed_width_alid_index
+from format_0_2_3 import (
+    as_0_2_3,
+    follow_stamp,
+    remove_collision_record,
+    write_fixed_width_alid_index,
+)
 from residual_fixtures import model_se
 
 from opengwasdb.layouts.dense.build import NormalisedAssociation
@@ -44,7 +49,9 @@ def test_a_release_stamped_0_2_1_without_a_region_table_fails_its_stamp(request,
 
     store = request.getfixturevalue(fixture)
     assert validate_store(store).ok, "the fixture must validate before it is restamped"
-    assert open_store(store).manifest.format_version == "0.3.0"
+    stamp = "0.3.1" if fixture == "hybrid_store_path" else "0.3.0"
+    assert open_store(store).manifest.format_version == stamp
+    remove_collision_record(store)
     edit_manifest(store, lambda manifest: {**manifest, "format_version": "0.2.1"})
 
     result = validate_store(store)
@@ -72,6 +79,7 @@ def test_a_release_stamped_newer_than_this_build_writes_is_told_to_upgrade(
 
     store = request.getfixturevalue(fixture)
     assert validate_store(store).ok, "the fixture must validate before it is restamped"
+    remove_collision_record(store)
     edit_manifest(store, lambda manifest: {**manifest, "format_version": "0.2.4"})
 
     with caplog.at_level(logging.WARNING):

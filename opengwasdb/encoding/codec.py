@@ -872,7 +872,7 @@ def write_exact_table(
         )
 
 
-# ── `eaf` in logit space, computed in float64 (ADR 0109 §5, #522) ────────────
+# ── `eaf` in logit space, computed in float64 (ADR 0112 §5, #522) ────────────
 #
 # A residual-coded cell is `logit(baseline) + code * step`. Its decoded `float32`
 # frequency rounds that: near 0 and 1 one representable frequency spans several codes,
@@ -949,7 +949,7 @@ def stored_eaf_logits(
     """A residual plane's cells as float64 logits and allowances: a coded cell's from
     its code (`coded_eaf_logits`), half a step; an exception's from its exact `float32`
     value (`exceptions`, aligned with `codes`), with none: two builds hold one source
-    value as the same `float32`, so exceptions compare equal (ADR 0109 §8a); absent NaN."""
+    value as the same `float32`, so exceptions compare equal (ADR 0112 §8a); absent NaN."""
     c = np.asarray(codes).astype(np.int64)
     coded = coded_eaf_logits(c, baseline, step)
     exact = np.asarray(exceptions, dtype=np.float32)
@@ -966,7 +966,7 @@ def coded_cells_differ(
     """Each cell of a residual plane that does not hold `values`, the exact frequencies
     it was coded from: absent where the value is not, an exception other than the exact
     `float32` value, or a code more than 0.5 from `residual_quotients`, the number the
-    coder rounds. Exact, with no rounding term (ADR 0109 §8b, #522)."""
+    coder rounds. Exact, with no rounding term (ADR 0112 §8b, #522)."""
     v = np.asarray(values, dtype=np.float32)
     c = np.asarray(codes).astype(np.int64)
     bad = (c == EAF_ABSENT) != np.isnan(v)
@@ -983,7 +983,7 @@ def decoded_se_allowance(decoded: np.ndarray, half_step: Any) -> np.ndarray:
     """A decoded SE's allowance against the exact SE it was coded from, in log: the
     residual plane's half step (`half_step`, 0 for an exact plane; per cell where an
     array), the most the coder's rounding to a code moves it, plus the decoded `float32`'s
-    own spacing relative to it, the most the reader's rounding of `exp` moves it (ADR 0109
+    own spacing relative to it, the most the reader's rounding of `exp` moves it (ADR 0112
     §5, ruling 10)."""
     d = np.abs(np.asarray(decoded, dtype=np.float32))
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -996,7 +996,7 @@ def decoded_se_allowance(decoded: np.ndarray, half_step: Any) -> np.ndarray:
 def decoded_se_differs(exact: np.ndarray, decoded: np.ndarray, half_step: Any) -> np.ndarray:
     """Each decoded SE that does not hold `exact`, the value it was coded from: absent
     where the other is present, or, both present and unequal, further apart in log than
-    `decoded_se_allowance` (ADR 0109 §5, ruling 10)."""
+    `decoded_se_allowance` (ADR 0112 §5, ruling 10)."""
     e = np.asarray(exact, dtype=np.float64)
     d = np.asarray(decoded, dtype=np.float32).astype(np.float64)
     absent = np.isnan(e) | np.isnan(d)

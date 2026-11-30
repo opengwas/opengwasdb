@@ -493,13 +493,13 @@ def _regions_line(regions: dict[str, Any]) -> str:
     )
 
 
-# ADR 0109 §9, §12: the registry reads a release's content fingerprint through `info`
+# ADR 0112 §9, §12: the registry reads a release's content fingerprint through `info`
 # (stores ADR 0023), to check a splice's parent at publication.
 _INFO_FINGERPRINT_OPTION = typer.Option(
     False,
     "--fingerprint",
     help=(
-        "With --format json, also print the release's content fingerprint (ADR 0109 §9): "
+        "With --format json, also print the release's content fingerprint (ADR 0112 §9): "
         "a sha256 over every file's path and size and every metadata file's content."
     ),
 )
@@ -566,7 +566,7 @@ def info(
 
 
 def _info_provenance(store: Any, fingerprint: bool) -> dict[str, Any]:
-    """What `info --format json` adds for the registry (ADR 0109 §12): the manifest's
+    """What `info --format json` adds for the registry (ADR 0112 §12): the manifest's
     `provenance` (its `lineage` names a splice's parent), the Analysis count, and with
     `--fingerprint` the release's content fingerprint."""
     from opengwasdb.store.fingerprint import release_fingerprint
@@ -1048,12 +1048,12 @@ def build_dense_vcf_command(
     })
 
 
-# ADR 0109 §3, §12.1: an Increment of a published Hybrid. Module-level, so no B008.
+# ADR 0112 §3, §12.1: an Increment of a published Hybrid. Module-level, so no B008.
 _INCREMENT_OF_OPTION = typer.Option(
     None, "--increment-of",
     help=(
         "Build an Increment of this Reference-Completed Hybrid release, pinned to it "
-        "(ADR 0109 §3): eaf exact, z and se SOURCE's, orientation against its EAF Baselines."
+        "(ADR 0112 §3): eaf exact, z and se SOURCE's, orientation against its EAF Baselines."
     ),
 )
 _INCREMENT_SOURCE_RECORD_OPTION = typer.Option(
@@ -1105,7 +1105,7 @@ def build_hybrid_command(
     --association-coverage states what the release retains: a Hybrid release can carry only
     `gwas`, its default (issue #298). --admission-record names where Association Admission's
     record goes (#357). --increment-of builds an Increment for `splice-release --add`,
-    --source-record attesting what that release did not record (ADR 0109 §3, #522).
+    --source-record attesting what that release did not record (ADR 0112 §3, #522).
     """
     from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
     res = _pin_refused(lambda: build_hybrid_from_vcf_manifest(
@@ -1123,7 +1123,7 @@ def build_hybrid_command(
 
 
 def _pin_refused(build: Callable[[], "HybridBuildResult"]) -> "HybridBuildResult":
-    """`build()`, an Increment it refuses as not pinned to its release (ADR 0109 §3) an
+    """`build()`, an Increment it refuses as not pinned to its release (ADR 0112 §3) an
     error and exit 1."""
     from opengwasdb.layouts.hybrid.increment import PinError
 
@@ -1775,7 +1775,7 @@ def ld_panel_digest_command(
 ) -> None:
     """Print the digest a completion against this panel records as
     `provenance.completion.ld_panel_digest`, by the function completion records it with
-    (ADR 0109 §12.6). The registry attests it in a splice's `--source-record`; it is
+    (ADR 0112 §12.6). The registry attests it in a splice's `--source-record`; it is
     never a build-time record. A panel with no chromosome directories is refused."""
     from opengwasdb.completion.ld_panel import (
         LdPanelNotFoundError,
@@ -2330,18 +2330,18 @@ def rewrite_release_command(
         raise typer.Exit(1) from exc
 
 
-# ADR 0109 §1: splice-release's inputs. Module-level singletons, so they add no B008.
+# ADR 0112 §1: splice-release's inputs. Module-level singletons, so they add no B008.
 _SPLICE_DROP_OPTION = typer.Option(
     None, "--drop", help="analysis_id(s) to remove, comma-separated or repeated."
 )
 _SPLICE_ADD_OPTION = typer.Option(
     None, "--add",
-    help="An Increment to add (#522, ADR 0109 §3): built with build-hybrid --increment-of.",
+    help="An Increment to add (#522, ADR 0112 §3): built with build-hybrid --increment-of.",
 )
 _SPLICE_SOURCE_RECORD_OPTION = typer.Option(
     None,
     "--source-record",
-    help="JSON: the registry's attestation of facts SOURCE did not record (ADR 0109 §3).",
+    help="JSON: the registry's attestation of facts SOURCE did not record (ADR 0112 §3).",
 )
 _SPLICE_LD_STORE_OPTION = typer.Option(
     None,
@@ -2412,7 +2412,7 @@ def splice_release_command(
     n_workers: int = _VALIDATE_WORKERS_OPTION,
 ) -> None:
     """Write a new Store Release of SOURCE's Store at DESTINATION less the --drop Analyses
-    and with the --add Increment's, renumbered and proven (ADR 0109). SOURCE is never
+    and with the --add Increment's, renumbered and proven (ADR 0112). SOURCE is never
     written and DESTINATION must not exist. Prints one JSON object to stdout: the plan
     with --plan, else the splice's report, with the staged release's validate verdict and
     its post-step counts.
@@ -2443,7 +2443,7 @@ def _refuse_splice_modes(
 ) -> None:
     """Refuse an option the run would drop. Every other option takes part in --prove-only:
     the request and its pins are what the release is proven against, and --n-workers is
-    validate's. An ordinary drop accepts --source-record unused (ADR 0109 §12); a drop's
+    validate's. An ordinary drop accepts --source-record unused (ADR 0112 §12); a drop's
     proof uses none, while an add's plans its pins with it, so it is taken there."""
     if plan and prove_only:
         raise typer.BadParameter("--plan and --prove-only are two different runs; give one")

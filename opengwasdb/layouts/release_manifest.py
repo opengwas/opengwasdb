@@ -1,9 +1,8 @@
 """One construction of an Observed-Only Store Release's manifest, per layout.
 
 Each layout's ``manifest.json`` is the same contract whichever builder writes
-it: same layout, same completion state, and -- for the Dense and Ragged cases
-here -- the same cast of fields. The Hybrid release's own manifest differs
-enough to stay with the builder that writes it.
+it: the layout, completion state and format stamp all describe that release's
+features. Each layout's builder supplies its own provenance.
 
 Three copies of one literal is three places for a field to be added to two of
 them, which has already happened in this repository (the `eaf_orientation`
@@ -15,9 +14,10 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
+from opengwasdb.store.collisions import declares_record
+from opengwasdb.store.open import format_version_for
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, CompletionState, PrimaryStorageLayout
-from opengwasdb.store_reader.format import format_version_for
 from opengwasdb.store_reader.manifest import RegionsEntry, StoreManifest
 
 
@@ -41,7 +41,9 @@ def observed_only_release_manifest(
         release_id=release_id,
         # Every build spells an indel's ALID reference first (ADR 0079).
         format_version=format_version_for(
-            carries_regions=regions is not None, reference_first_indels=True
+            carries_regions=regions is not None,
+            reference_first_indels=True,
+            carries_collision_record=declares_record(provenance),
         ),
         primary_layout=layout,
         association_coverage=association_coverage,

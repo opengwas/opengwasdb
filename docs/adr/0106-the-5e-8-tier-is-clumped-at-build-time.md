@@ -256,6 +256,8 @@ ALIDs (ADR 0079) to the LD Store's sorted spelling at lookup, through
 `sorted_spelling`). The sign of r flips where A1 swaps, once for each of the row and its lead.
 A 0.3.0 Store keeps 0.2.2's reference-first indels (ADR 0105), and the step clumps only 0.3.0
 Stores (decision 10), so every indel ALID it reads is spelt reference first and is translated.
+The 0.3.1 Hybrid collision record (ADR 0112 §9, #522) retains those identities and
+extends the same clumping step and validation to 0.3.1 Hybrid roots.
 
 An insertion and a deletion of one sequence at one position share a sorted spelling: `T:TA`
 spells both `T>TA` and `TA>T`. A 0.3.0 Store may hold both, and both would look up one LD

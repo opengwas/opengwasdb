@@ -1,4 +1,4 @@
-"""`eaf` compared in logit space, in float64, from codes (ADR 0109 §5, D2; #522 fix 4).
+"""`eaf` compared in logit space, in float64, from codes (ADR 0112 §5, D2; #522 fix 4).
 
 A residual-coded cell is `logit(baseline) + code * step`; its decoded `float32` frequency
 rounds that, and near 0 and 1 one representable frequency spans several codes. Comparing

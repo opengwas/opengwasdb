@@ -76,10 +76,9 @@ from opengwasdb.store.arrays import (
     role_for_array_path,
     sharded_compressor,
 )
-from opengwasdb.store.open import OpenGWASDBStore
+from opengwasdb.store.open import WRITTEN_FORMAT_VERSIONS, OpenGWASDBStore, format_version_for
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.encoding.codec import SE_EXCEPTION_INDEX, SE_EXCEPTION_VALUE
-from opengwasdb.store_reader.format import WRITTEN_FORMAT_VERSIONS, format_version_for
 from opengwasdb.store_reader.layout import (
     DENSE_CHUNK_SHAPE,
     DENSE_SHARD_SHAPE,
@@ -1175,7 +1174,7 @@ def require_valid_staged_release(
     (`layouts.hybrid.splice`), which raise their own `error` and name themselves as
     `what`. `n_workers` is `validate --n-workers`: the report is the same at any size.
     `ld_stores` is `validate --ld-store`, for a release whose Clumps are judged against
-    them; splice reports the verdict, so the registry runs no second `validate` (ADR 0109
+    them; splice reports the verdict, so the registry runs no second `validate` (ADR 0112
     §12). Each error is printed to `stream`, stdout when None.
     """
     verdict = validation_verdict(staged_path, n_workers=n_workers, ld_stores=ld_stores,

@@ -1,4 +1,4 @@
-"""`splice-release --add` into a release whose `se` is `int8_residual` (ADR 0109 §3-§5,
+"""`splice-release --add` into a release whose `se` is `int8_residual` (ADR 0112 §3-§5,
 owner ruling 10, #522).
 
 The release is `splice_releases`' seed built with `residual_se()`, its SEs `varied_se`'s, so
@@ -450,7 +450,7 @@ def test_the_increment_of_a_residual_release_carries_each_se_exactly(
 ) -> None:
     """Every observed SE is the source's own `float32`, bit for bit, in both components,
     where the Increment's `se` plane holds its `float16`; every imputed one is a `float32`
-    whose `float16` the plane holds (#355, ADR 0109 §3)."""
+    whose `float16` the plane holds (#355, ADR 0112 §3)."""
     exact, source = _exact_se(increment, analysis_id), _source_se(analysis_id)
     stored = analysis_answer(increment, analysis_id)
     assert set(source) <= set(exact) and len(source) > 400

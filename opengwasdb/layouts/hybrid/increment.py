@@ -1,4 +1,4 @@
-"""What an Increment is pinned to (ADR 0109 §3, §12, #522).
+"""What an Increment is pinned to (ADR 0112 §3, §12, #522).
 
 Every `build-hybrid` records `provenance.build_inputs`, the facts a later splice pins an
 Increment to, each taken when the build read its input, never later:
@@ -12,12 +12,12 @@ Increment to, each taken when the build read its input, never later:
 - `source_assembly`: each Analysis's effective assembly, its manifest row's or the CLI
   default, one record per Analysis;
 - `rsid_disputes`: how many routing keys the sources named two ways, and every variant
-  those keys reach (ADR 0109 §7), which splice withholds a name at;
+  those keys reach (ADR 0112 §7), which splice withholds a name at;
 - `source_alid_collisions`: the presence and count of the build's collision record, the
   shared rows two source origins collided onto, whose `source_alid` it therefore wrote as
   none (ADR 0105 §8). The rows are a sidecar beside the Variant Table
   (`store.collisions`), never a manifest list: the sidecar's none is also a row no source
-  observed, and splice's merge tells the two apart by this record (ADR 0109 §7).
+  observed, and splice's merge tells the two apart by this record (ADR 0112 §7).
 
 `build-hybrid --increment-of SOURCE` records `provenance.increment_of`, the release it was
 built for, and refuses at its start every pin `pin_mismatches` names. Splice checks them
@@ -43,13 +43,21 @@ from opengwasdb.admission.record import ADMISSION_RULES
 from opengwasdb.build.eaf_orientation import EafReference
 from opengwasdb.build.effect_consistency import EFFECT_CONSISTENCY_RULES
 from opengwasdb.layouts.hybrid.unassociated import UNASSOCIATED_RULES
-from opengwasdb.store.collisions import COLLISIONS, entry_fault
+from opengwasdb.store.collisions import COLLISIONS, CollisionRecordError, entry_fault, recorded
 from opengwasdb.store.fingerprint import release_fingerprint
-from opengwasdb.store.open import open_store
+from opengwasdb.store.open import (
+    COLLISION_RECORD_FORMAT_VERSION,
+    check_release_format_stamp,
+    open_store,
+)
 from opengwasdb.store_reader.assembly import normalise_build
 from opengwasdb.store_reader.encoding.plan import EafEncoding, SeEncoding, StoreEncoding
+from opengwasdb.store_reader.format import (
+    ALID_SIDECAR_FORMAT_VERSION,
+    UnsupportedFormatVersion,
+)
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
-from opengwasdb.store_reader.release import release_arrays
+from opengwasdb.store_reader.release import StoreRelease, release_arrays
 
 __all__ = [
     "ATTESTABLE",
@@ -189,7 +197,7 @@ def _refuse_partial(records: Sequence[Mapping[str, Any]], ids: Sequence[str] | N
     if ids is not None and sorted(named) != sorted(ids):
         raise PinError(
             f"SOURCE's build_inputs holds {len(named)} source_assembly record(s) for "
-            f"{len(ids)} Analyses: one per Analysis, or no record to pin to (ADR 0109 §3)"
+            f"{len(ids)} Analyses: one per Analysis, or no record to pin to (ADR 0112 §3)"
         )
 
 
@@ -206,7 +214,7 @@ def _anchored(key: str, recorded: Mapping[str, Any], record: Mapping[str, Any]) 
             raise PinError(
                 f"--source-record attests {key} {record[key]!r}, and SOURCE records "
                 f"{recorded[key]!r}: an attestation stands only for a fact SOURCE did not "
-                "record (ADR 0109 §3)"
+                "record (ADR 0112 §3)"
             )
         return recorded[key], False
     if key in record:
@@ -214,7 +222,7 @@ def _anchored(key: str, recorded: Mapping[str, Any], record: Mapping[str, Any]) 
     raise PinError(
         f"SOURCE records no {key}, and no --source-record attests it: an Increment's "
         "pins are compared with SOURCE's own record or an attestation, never assumed "
-        "(ADR 0109 §3)"
+        "(ADR 0112 §3)"
     )
 
 
@@ -227,7 +235,7 @@ def _attestation_identity(record: Mapping[str, Any]) -> dict[str, Any]:
     if not record.get("attested_by"):
         raise PinError(
             "the --source-record names no attested_by: an attestation records who "
-            "accepted it (ADR 0109 §3, §9)"
+            "accepted it (ADR 0112 §3, §9)"
         )
     return {"attested_by": record["attested_by"], "evidence": record.get("evidence")}
 
@@ -300,8 +308,29 @@ def pin_mismatches(
     return found
 
 
-#: What an Increment's release must be, and what it writes (ADR 0109 §9, §11).
-INCREMENT_FORMAT_VERSION = "0.3.0"
+#: The Hybrid root formats that share splice's identity and sign rules (ADR 0112 §11).
+SPLICE_FORMAT_VERSIONS = (ALID_SIDECAR_FORMAT_VERSION, COLLISION_RECORD_FORMAT_VERSION)
+
+
+def require_splice_formats(root: StoreRelease) -> None:
+    """Splice only joins the two implemented 0.3 stamps on the same Variant Axis format."""
+    version = root.manifest.format_version
+    if version not in SPLICE_FORMAT_VERSIONS:
+        raise PinError(
+            f"{root.manifest_path}: format_version {version}; splice supports "
+            f"{' or '.join(SPLICE_FORMAT_VERSIONS)} (ADR 0112 §11)"
+        )
+    dense = root.dense_component()
+    for component in (root, dense):
+        try:
+            check_release_format_stamp(component, source=str(component.manifest_path))
+        except UnsupportedFormatVersion as exc:
+            raise PinError(str(exc)) from exc
+    if dense.manifest.format_version != ALID_SIDECAR_FORMAT_VERSION:
+        raise PinError(
+            f"{dense.manifest_path}: format_version {dense.manifest.format_version}; splice's "
+            f"Dense Component requires {ALID_SIDECAR_FORMAT_VERSION} (ADR 0112 §11)"
+        )
 
 
 @dataclass(frozen=True)
@@ -327,7 +356,7 @@ class IncrementTarget:
 
     @classmethod
     def open(cls, path: str | Path, record: Mapping[str, Any] | None = None) -> IncrementTarget:
-        """SOURCE, after refusing anything but a Reference-Completed Hybrid at 0.3.0,
+        """SOURCE, after refusing anything but a supported Reference-Completed Hybrid
         and a pin neither its record nor `record` anchors. The LD panel is the
         completion's to pin, so it is checked at the splice, not here."""
         root = open_store(Path(path).resolve())
@@ -338,15 +367,13 @@ class IncrementTarget:
             raise PinError(
                 f"--increment-of {root.path}: a {manifest.completion_state.value} "
                 f"{manifest.primary_layout.value} release; an Increment is built for a "
-                "Reference-Completed Hybrid only (ADR 0109 §1)"
+                "Reference-Completed Hybrid only (ADR 0112 §1)"
             )
-        for component in (root, root.dense_component()):
-            if component.manifest.format_version != INCREMENT_FORMAT_VERSION:
-                raise PinError(
-                    f"--increment-of {component.path / 'manifest.json'}: format_version "
-                    f"{component.manifest.format_version}; an Increment is built for, and "
-                    f"is, {INCREMENT_FORMAT_VERSION} (ADR 0109 §11)"
-                )
+        require_splice_formats(root)
+        try:
+            recorded(root)
+        except CollisionRecordError as exc:
+            raise PinError(str(exc)) from exc
         provenance = manifest.provenance
         return cls(
             path=root.path, store_id=manifest.store_id, release_id=manifest.release_id,
@@ -407,7 +434,7 @@ class IncrementTarget:
             found.append(
                 f"eaf: SOURCE's plan is {self.encoding.eaf.kind}, which keeps no EAF Baselines, "
                 "so an added Analysis's orientation cannot be verified against the "
-                "release's (ADR 0109 §3, D1)"
+                "release's (ADR 0112 §3, D1)"
             )
         return found
 
@@ -416,7 +443,7 @@ class IncrementTarget:
         """Whether an Increment of this release must carry its exact SEs (`se_exact`)
         beside its `float16` plane: for a release whose `se` is `int8_residual`, whose
         splice codes each added SE from the value a union build codes from, never a
-        `float16` rounding (ADR 0109 §3, #355). Whether one does is
+        `float16` rounding (ADR 0112 §3, #355). Whether one does is
         `splice_add.carries_exact_se`."""
         return bool(self.encoding.se.is_residual)
 
@@ -441,7 +468,7 @@ class IncrementTarget:
             raise PinError(
                 f"--increment-of {self.path}: its eaf plan is {self.encoding.eaf.kind}, "
                 "which keeps no EAF Baselines, so an added Analysis's orientation cannot "
-                "be verified against the release's (ADR 0109 §3, D1)"
+                "be verified against the release's (ADR 0112 §3, D1)"
             )
         baselines, checksum = self._baselines()
         with closing(open_store(self.path).variant_axis(aliases=False)) as axis:

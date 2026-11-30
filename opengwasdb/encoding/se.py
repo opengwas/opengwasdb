@@ -1293,7 +1293,7 @@ def _solve_each(acc: _FitAccumulators) -> list[tuple[np.ndarray, bool]]:
 class AnalysisFits:
     """Each Analysis's own `log(se)` model, from the owner's sums (`_add_fit_sums`) and
     `solve_log_se`, never a second spelling of either: what splice fits an Analysis it
-    adds to an `int8_residual` release with (ADR 0109 §5, ruling 10, #522).
+    adds to an `int8_residual` release with (ADR 0112 §5, ruling 10, #522).
 
     Unlike a build's plane, which one unfittable Analysis sends to `float16` whole, each
     Analysis here is its own verdict, so a refusal can name the ones that fail.
@@ -1632,7 +1632,7 @@ def optimise_dense_se_joint(
 ) -> tuple[StoreEncoding, np.ndarray | None]:
     """Select and rewrite Dense SE, optionally fitting a shared CSR component.
     ``residual=False`` keeps `float16` unfitted: an Increment's, its exact SEs kept as
-    `se_exact` too with ``keep_exact`` (ADR 0109 §3).
+    `se_exact` too with ``keep_exact`` (ADR 0112 §3).
 
     The Dense plane is read one physical row chunk at a time; `overflow`'s flat
     CSR cells join the same pass and every selection gate, while each component's
@@ -1758,7 +1758,7 @@ def _narrow_dense_se_to_float16(
     the encoding the manifest declares, so it is narrowed here rather than
     left wider than its own declaration. ``keep_exact`` keeps the scratch itself
     as `se_exact` rather than deleting it: an Increment of a release whose `se` is
-    `int8_residual` carries its exact SEs for splice to code (ADR 0109 §3, #522).
+    `int8_residual` carries its exact SEs for splice to code (ADR 0112 §3, #522).
 
     The copy logs its start, elapsed time and row-chunk progress, and is charged
     as ``rewrite.narrow`` when a timer is supplied (issue #221). It is left

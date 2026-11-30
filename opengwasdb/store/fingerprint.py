@@ -1,4 +1,4 @@
-"""A Store Release's content fingerprint: what a splice read, checked at publication (ADR 0109 §9).
+"""A Store Release's content fingerprint: what a splice read, checked at publication (ADR 0112 §9).
 
 A splice records the fingerprint of the release it read as `source_fingerprint` in its lineage
 entry (spec §2b), and the registry refuses to publish the spliced release unless the live

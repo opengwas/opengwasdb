@@ -1,6 +1,6 @@
-"""A 0.2.3 Store Release made from a 0.3.0 build, for the tests that hold the 0.2 path.
+"""A 0.2.3 Store Release made from a 0.3 build, for the tests that hold the 0.2 path.
 
-From #467 every build and completion writes format 0.3.0. The 0.2 series is still
+From #467 builds and completion write the 0.3 series. The 0.2 series is still
 read, and `ogdb rewrite-release` turns a 0.2.3 release into a 0.3.0 one, so the tests
 need 0.2.3 releases. A 0.3.0 release differs from the 0.2.3 one the same build would
 have written in five things: it carries the variable-length ALID sidecar where 0.2.3
@@ -177,8 +177,13 @@ def with_fixed_width_alid_index(directory: Path) -> None:
         (directory / name).unlink()
     for name in (*POSITION_SIDECAR_FILENAMES, *SOURCE_ALID_SIDECAR_FILENAMES):
         (directory / name).unlink()
-    # A Hybrid's collision record (#522) is 0.3.0's too; a release built before it has
-    # neither its files nor its manifest entry.
+    remove_collision_record(directory)
+    write_fixed_width_alid_index(directory, alids)
+    write_variant_offsets(directory)
+
+
+def remove_collision_record(directory: Path) -> None:
+    """Give a read fixture the envelope of a release built before the collision record."""
     for name in COLLISION_FILENAMES:
         (directory / name).unlink(missing_ok=True)
     manifest_path = directory / "manifest.json"
@@ -186,8 +191,6 @@ def with_fixed_width_alid_index(directory: Path) -> None:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest.get("provenance", {}).get("build_inputs", {}).pop(COLLISIONS, None) is not None:
             manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    write_fixed_width_alid_index(directory, alids)
-    write_variant_offsets(directory)
 
 
 def follow_stamp(directory: Path) -> None:
@@ -301,8 +304,12 @@ def component_as_0_2_3(directory: Path) -> Path:
 
 
 def _restamp(path: Path, key: str) -> None:
-    """Re-spell `path`'s one `"<key>": "0.3.0"` as 0.2.3, byte for byte otherwise."""
+    """Re-spell one 0.3 format stamp as 0.2.3, byte for byte otherwise."""
     text = path.read_text(encoding="utf-8")
-    stamp = f'"{key}": "0.3.0"'
-    assert text.count(stamp) == 1, f"{path} does not record {key} 0.3.0 once"
-    path.write_text(text.replace(stamp, f'"{key}": "0.2.3"'), encoding="utf-8")
+    stamps = [f'"{key}": "{version}"' for version in ("0.3.0", "0.3.1")]
+    assert sum(text.count(stamp) for stamp in stamps) == 1, (
+        f"{path} does not record {key} as an implemented 0.3 format once"
+    )
+    for stamp in stamps:
+        text = text.replace(stamp, f'"{key}": "0.2.3"')
+    path.write_text(text, encoding="utf-8")

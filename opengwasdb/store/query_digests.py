@@ -8,7 +8,7 @@ refused for want of a Store Variant Table reader; opengwasdb has one. `release_a
 (`variants.legacy_table`), and this is the only place that knows the default: the rewrite
 proof (`store.rewrite`) and the tests that digest a 0.2.3 release call these.
 
-It also holds the splice proof's two probes (ADR 0109 §8b, #521), which ogquery's question
+It also holds the splice proof's two probes (ADR 0112 §8b, #521), which ogquery's question
 set does not pose: `refused_analysis_ids`, that a dropped Analysis is refused as unknown and
 never answered empty, and `present_alids`, that a pruned variant is absent.
 """
@@ -86,7 +86,7 @@ def refused_analysis_ids(
 ) -> list[str]:
     """Those of `analysis_ids` the release refuses as unknown, by `analysis()` and by
     `top_hits()`: a splice's probe that a dropped Analysis is refused and never answered
-    empty (ADR 0109 §8b). An id either question answers is left out."""
+    empty (ADR 0112 §8b). An id either question answers is left out."""
     from ogquery.analyses import UnknownAnalysisError
 
     refused = []
@@ -115,7 +115,7 @@ def _refused_as_unknown(ask: Any, unknown: type[Exception]) -> bool:
 def present_alids(path: str | Path, alids: list[str]) -> list[str]:
     """Those of `alids` the release's shared axis holds, found in one vectorised search of
     its ALID index: a splice's probe that every pruned variant is absent, never present with
-    no association (ADR 0109 §8b)."""
+    no association (ADR 0112 §8b)."""
     from opengwasdb.store import open_store
 
     with closing(open_store(path).variant_axis(aliases=False)) as axis:

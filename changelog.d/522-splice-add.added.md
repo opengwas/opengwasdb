@@ -1,11 +1,14 @@
 - **`opengwasdb ld-panel-digest PATH --ancestry ANCESTRY` prints an LD panel's digest**
-  (issue #522, ADR 0109 §12.6): the one a completion against that panel records as
+  (issue #522, ADR 0112 §12.6): the one a completion against that panel records as
   `provenance.completion.ld_panel_digest`, from the same function, so the two always agree.
   The registry attests it in a splice's `--source-record` for a release completed before
   completion recorded it; it is never a build-time record. A panel with no chromosome
   directories for the ancestry is refused rather than digested as nothing.
+- Hybrid roots with a collision record use Store format **0.3.1**. A 0.3.0 Hybrid
+  without a collision record can receive a 0.3.1 Increment and keeps 0.3.0 after a
+  drop. The nested Dense Component remains 0.3.0. (Issue #522, ADR 0112.)
 - **Add Analyses to a published Hybrid release without rebuilding it** (issue #522, ADR
-  0109). Build the new Analyses as an Increment of that release, complete it against the
+  0112). Build the new Analyses as an Increment of that release, complete it against the
   release's LD panel, then splice it in:
 
   ```
@@ -30,7 +33,7 @@
   that recorded none, so a later splice into it keeps those names blank; a `source_alid`
   one release left empty at a variant it observed stays empty, a collision.
 
-  A release whose `se` is `int8_residual` takes an add too (ADR 0109, ruling 10): each
+  A release whose `se` is `int8_residual` takes an add too (ADR 0112, ruling 10): each
   added Analysis gets its own `se_coefficients` row, fitted from its own cells, and must
   pass a build's SE gates under the release's range (exceptions within 2% of its SEs, worst
   relative SE error within 1%), or the add is refused before anything is written, naming
@@ -50,6 +53,6 @@
   infers them for that release's rows, keeps the Increment's, and its report says
   `"inferred"`.
 - **`ogquery>=0.8,<0.9`** (issue #522): ogquery 0.8.0's `array_differences(eaf_logit_tolerance=)`
-  compares two releases' `eaf` within a bound in logit, ADR 0109 §5's D2, which a splice's
+  compares two releases' `eaf` within a bound in logit, ADR 0112 §5's D2, which a splice's
   proof of an added Analysis uses. 0.8 carries 0.7's Genotype Store ploidy
   (opengwas/ogquery#21).

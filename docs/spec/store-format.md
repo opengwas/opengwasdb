@@ -69,8 +69,8 @@ variant_position_chromosome_offsets.npy  (0.3.0)
 variant_source_alid_state.npy            (0.3.0: the source_alid sidecar, §4)
 variant_source_alid_utf8.npy             (0.3.0)
 variant_source_alid_offsets.npy          (0.3.0)
-variant_source_alid_collisions.npy       (0.3.0 Hybrid, optional: the collision record, §2c)
-variant_source_alid_collisions_known.npy (0.3.0 Hybrid, a partial record only)
+variant_source_alid_collisions.npy       (0.3.1 Hybrid root: the collision record, §2c)
+variant_source_alid_collisions_known.npy (0.3.1 Hybrid root, a partial record only)
 variant_alid_bytes.npy     (0.2 and 0.1 only)
 variant_alid_rows.npy      (0.2 and 0.1 only)
 variant_rsid_bytes.npy
@@ -236,7 +236,7 @@ release that carries none MUST NOT have the field:
 |---|---|
 | `regions` | The region table: `{"path": "regions.tsv", "sha256": <hex SHA-256 of the file's bytes>}`. A Reference-Completed release declares its source's entry unchanged, since it carries the file byte for byte |
 
-A 0.3.0 release that carries the Clumps of its 5e-8 tier (§18.1, ADR 0106) MUST also
+A 0.3.0 or 0.3.1 release that carries the Clumps of its 5e-8 tier (§18.1, ADR 0106) MUST also
 declare them, and a release that carries none MUST NOT have the field. No earlier format
 carries them. A Hybrid release declares them in both manifests, its root's and its Dense
 Component's:
@@ -285,7 +285,7 @@ declare any of the four. Validators reject a release outside this rule (ADR
 
 ### 2b. Release lineage (`provenance.lineage`)
 
-A release written by `opengwasdb splice-release` (ADR 0109; #521, #522) is a new release
+A release written by `opengwasdb splice-release` (ADR 0112; #521, #522) is a new release
 of the same Store. It has a fresh `release_id` and `created_at`, and it records in
 `provenance.lineage` the releases it derives from: a list, oldest first, with one entry
 per splice. The first splice of a release starts the list, and each later splice copies
@@ -295,33 +295,34 @@ release that was never spliced has no `lineage` key.
 | Key of an entry | Meaning |
 |---|---|
 | `source_release_id` | the release this splice read |
-| `source_fingerprint` | that release's content as the splice read it: `algorithm` (`opengwasdb-release-fingerprint-v1`), `sha256` over every file's relative path and size and the content of every `manifest.json`, `analyses.tsv`, `zarr.json` and `index.sqlite`, and `n_files` (ADR 0109 §9) |
+| `source_fingerprint` | that release's content as the splice read it: `algorithm` (`opengwasdb-release-fingerprint-v1`), `sha256` over every file's relative path and size and the content of every `manifest.json`, `analyses.tsv`, `zarr.json` and `index.sqlite`, and `n_files` (ADR 0112 §9) |
 | `increment_release_id` | the Increment whose Analyses it added, or `null` when it only dropped |
 | `added`, `dropped` | `analysis_id` lists; an id in both was replaced |
 | `n_analyses_before`, `n_analyses_after` | Analysis counts of the source and of this release |
-| `source_record` | `null`, or an object of key → value pairs: the facts the source did not record that the splice used, attested by the registry and accepted by the owner (ADR 0109 §3); `null` for a drop, which uses none (ADR 0109 §12). Keys: `rsid_conflict_policy`, `source_assembly`, `variant_reference_sha256`, `reference_panel_sha256` (`null` when the build took none), `ld_panel_digest`, `indexed_subsets` (name → `variant_list_path`, `overflow_only`), `attested_by`, `evidence` (the records each value was read from) |
-| `se_fit` | *(optional: an entry written before ADR 0109's ruling 10 has none, and `manifest.lineage` does not require it)* `null`, or, for an add into a release whose `se` is `int8_residual` (ADR 0109 §5, ruling 10): `residual_range` (the release's, frozen), `exception_budget` and `relative_error_budget` (the gates it was held to), and `analyses`, one record per added Analysis: `analysis_id`, its `se_coefficients` row as fitted, `se_cells` (its SEs), `se_exceptions`, `se_exception_fraction` and `se_worst_relative_error` (each decoded SE against the Increment's exact one) |
+| `source_record` | `null`, or an object of key → value pairs: the facts the source did not record that the splice used, attested by the registry and accepted by the owner (ADR 0112 §3); `null` for a drop, which uses none (ADR 0112 §12). Keys: `rsid_conflict_policy`, `source_assembly`, `variant_reference_sha256`, `reference_panel_sha256` (`null` when the build took none), `ld_panel_digest`, `indexed_subsets` (name → `variant_list_path`, `overflow_only`), `attested_by`, `evidence` (the records each value was read from) |
+| `se_fit` | *(optional: an entry written before ADR 0112's ruling 10 has none, and `manifest.lineage` does not require it)* `null`, or, for an add into a release whose `se` is `int8_residual` (ADR 0112 §5, ruling 10): `residual_range` (the release's, frozen), `exception_budget` and `relative_error_budget` (the gates it was held to), and `analyses`, one record per added Analysis: `analysis_id`, its `se_coefficients` row as fitted, `se_cells` (its SEs), `se_exceptions`, `se_exception_fraction` and `se_worst_relative_error` (each decoded SE against the Increment's exact one) |
 | `reason` | the operator's free text, e.g. a Release Erratum's reference, or `null` |
 | `at`, `tool`, `opengwasdb_version`, `opengwasdb_git_hash` | when and by what the splice ran |
 
 `lineage` lives in `provenance`, not at the top level. Some writers rewrite a manifest
 through the Store Reader's manifest model, which drops top-level keys it does not know, and
-`provenance` is carried whole (ADR 0109 §9). `analysis_index` and `variant_index` are per
-release (ADR 0002, ADR 0109 §2): no entry records an index, and an Analysis is followed
+`provenance` is carried whole (ADR 0112 §9). `analysis_index` and `variant_index` are per
+release (ADR 0002, ADR 0112 §2): no entry records an index, and an Analysis is followed
 across releases by `analysis_id`, and an index is valid only with the `release_id` it came
-from. `lineage` records only how a release was made, so a release carrying it stays at
-0.3.0 (§21.1, *A record of how a release was made*; ADR 0109 §9). The last entry's `source_release_id` and
+from. `lineage` records how a release was made and leaves the format stamp to its
+other features (§21.1, *A record of how a release was made*, ADR 0112 §9).
+The last entry's `source_release_id` and
 `source_fingerprint` together name the release a publication must still find live: the
-`release_id` alone does not, since an in-place post addition keeps it (ADR 0109 §9). The rule
+`release_id` alone does not, since an in-place post addition keeps it (ADR 0112 §9). The rule
 `manifest.lineage`, added with #521, holds the last entry to the release:
 `n_analyses_after` equals `n_analyses_before − |dropped| + |added|` and the row count of
 `analyses.tsv`, every added id is a row, and no dropped id that was not re-added is.
 
 ### 2c. Build inputs (`provenance.build_inputs`)
 
-From #522 every Hybrid build records the facts a splice pins an Increment to (ADR 0109 §3),
-each taken when the build read its input. Like `lineage` it only records how a release was
-made (§21.1), and completion carries it.
+From #522 every Hybrid build records the facts a splice pins an Increment to (ADR 0112 §3),
+each taken when the build read its input. Reference Completion carries this provenance.
+The collision record declares separate files and determines the Hybrid root's stamp (§21.3).
 
 | Key | Meaning |
 |---|---|
@@ -329,11 +330,18 @@ made (§21.1), and completion carries it.
 | `rsid_conflict_policy` | `refuse` or `drop` (ADR 0066) |
 | `build_rules` | the rule sets that decide what a build admits: `admission`, `effect_consistency`, `unassociated_off_panel`, each a versioned name |
 | `source_assembly` | one record per Analysis: `analysis_id`, its effective `source_assembly` |
-| `rsid_disputes` | `alids`: every variant a disputed routing key reached, whose name the build withheld; `n_keys`: how many routing keys its sources disputed, or **`null`, unknown**. A splice that changes membership, a drop included, writes `null`: its variants are the builds' records merged, and keys are not counted across builds. A reader MUST NOT read `null` as 0. An add's record lists SOURCE's variants (whatever SOURCE's `kept_unknown` says), the Increment's, and every row the merge withheld a name at (two names), and carries `kept_unknown`: `true` where SOURCE recorded no disputes or its own record says `true`, so the kept rows' blanks cannot be told apart and a later splice MUST keep them; `false` otherwise. A build's record carries no `kept_unknown`; any value other than `true` or `false` is refused (ADR 0109 §7) |
-| `source_alid_collisions` | the collision record's entry: `{"n_rows", "kept_unknown"}`, and `"n_known"` where `kept_unknown`. The rows are not here: they are `variant_source_alid_collisions.npy` beside the Variant Table, `<u4`, strictly ascending, the shared rows two source origins collided onto (a liftover collapse, two assemblies), which the build wrote with no `source_alid` for that reason (ADR 0105 §8); a mixed-assembly build can collide millions. The sidecar's none is also a row no source observed; this record tells the two apart, and splice's merge reads it (ADR 0109 §7). A *partial* record (`kept_unknown: true`) also holds `variant_source_alid_collisions_known.npy`, the rows whose status it decides; every other row's is unknown and inferred from observation. Every build writes a whole record; completion carries it, renumbered by ALID. An add's record is SOURCE's at the rows it keeps, the Increment's, and every row the merge itself collided, partial where SOURCE's kept rows are unknown (SOURCE records none, or a partial record): it then decides the rows only the Increment brought. A drop keeps the kept rows'. Absent, the release records none (built before it); present and `null` or malformed, it is refused, never read as absent. An Increment without a whole record is refused |
+| `rsid_disputes` | `alids`: every variant a disputed routing key reached, whose name the build withheld; `n_keys`: how many routing keys its sources disputed, or **`null`, unknown**. A splice that changes membership, a drop included, writes `null`: its variants are the builds' records merged, and keys are not counted across builds. A reader MUST NOT read `null` as 0. An add's record lists SOURCE's variants (whatever SOURCE's `kept_unknown` says), the Increment's, and every row the merge withheld a name at (two names), and carries `kept_unknown`: `true` where SOURCE recorded no disputes or its own record says `true`, so the kept rows' blanks cannot be told apart and a later splice MUST keep them; `false` otherwise. A build's record carries no `kept_unknown`; any value other than `true` or `false` is refused (ADR 0112 §7) |
+| `source_alid_collisions` | the collision record's entry: `{"n_rows", "kept_unknown"}`, and `"n_known"` where `kept_unknown`. The rows are not here: they are `variant_source_alid_collisions.npy` beside the Variant Table, `<u4`, strictly ascending, the shared rows two source origins collided onto (a liftover collapse, two assemblies), which the build wrote with no `source_alid` for that reason (ADR 0105 §8); a mixed-assembly build can collide millions. The sidecar's none is also a row no source observed; this record tells the two apart, and splice's merge reads it (ADR 0112 §7). A *partial* record (`kept_unknown: true`) also holds `variant_source_alid_collisions_known.npy`, the rows whose status it decides; every other row's is unknown and inferred from observation. Every build writes a whole record; completion carries it, renumbered by ALID. An add's record is SOURCE's at the rows it keeps, the Increment's, and every row the merge itself collided, partial where SOURCE's kept rows are unknown (SOURCE records none, or a partial record): it then decides the rows only the Increment brought. A drop keeps the kept rows'. Absent, the release records none (built before it); present and `null` or malformed, it is refused, never read as absent. An Increment without a whole record is refused |
 
 An Increment (`build-hybrid --increment-of`) also records `increment_of`: the `store_id` and
 `release_id` of the release it was built for.
+
+A 0.3.1 Hybrid root MUST declare the collision record and hold exactly the files its
+entry names. Both arrays are one-dimensional `<u4`, strictly ascending, with rows in
+the shared Variant Axis and sizes equal to their manifest counts. A recorded collision
+has no `source_alid`. A legacy 0.3.0 Hybrid has neither the entry nor either file. The
+entry and files belong to the Hybrid root alone. The nested Dense Component remains
+0.3.0 and uses the shared axis through `dense_to_shared.npy`.
 
 An Increment of a release whose `se` is `int8_residual` also carries **`se_exact`**: every
 SE at the source's `float32` (§6a, #355), NaN where `se` holds none, beside its `float16`
@@ -341,7 +349,7 @@ SE at the source's `float32` (§6a, #355), NaN where `se` holds none, beside its
 (variant × Analysis, the Dense plane's role and layout) and `data.zarr/ragged/se_exact`
 (one per association, an association sequence's), written by the build from the values it
 holds until its plan is chosen and carried by its completion, a kept fill at its `float32`
-(ADR 0109 §3, §5). A splice codes each added SE from it, and refuses an Increment of such a
+(ADR 0112 §3, §5). A splice codes each added SE from it, and refuses an Increment of such a
 release that carries none; a splice writes none into the release it publishes, and no
 other release holds it. A reader ignores it: `se` is the plane the plan declares.
 It is `float32`, the shape of `se`, and never infinite. Validation holds it to all of this
@@ -1716,7 +1724,7 @@ not the whole-file canonical-row counts `resolve-analyses` reports separately:
 under a positive threshold. After a splice adds an Analysis whose build declared a policy
 into a release whose build declared none, each kept Analysis's entry is reconstructed
 from what the absent block meant (`legacy_absent`, no threshold) with every count
-**null, unknown** (ADR 0109 §4, #522), and the same holds the other way round for the
+**null, unknown** (ADR 0112 §4, #522), and the same holds the other way round for the
 added Analyses: the arithmetic above holds only among known counts, and an aggregate
 over any unknown count is unknown, never the known counts summed. The whole block MUST be absent when no
 build-input row declared a policy — an absent block means the manifest declared
@@ -3442,9 +3450,9 @@ change to this table, which the test suite holds to the registry, in its order.
 | `envelope.required` | release | check | every entry the layout requires is present |
 | `envelope.closed` | release | check | no entry the layout does not produce is present |
 | `manifest.coverage` | release | check | the declared association coverage is one the layout can carry |
-| `manifest.format_stamp` | release | check | a 0.2 release is stamped the lowest `format_version` its features use: 0.2.2 when its indels are spelt reference first, whether or not it declares `regions.tsv`; otherwise 0.2.1 when it declares `regions.tsv`, 0.2.0 when it does not (§21.3); a release newer than 0.2.2 is not judged, and the rule warns that the package must be upgraded (§21.2) |
+| `manifest.format_stamp` | release | check | each implemented release series uses the lowest stamp for its features (§21.3). The Hybrid root uses 0.3.1 where it declares a collision record. The nested Dense Component and other non-carriers refuse that entry and its files. A newer remainder of a writable series produces an upgrade warning (§21.2) |
 | `manifest.converted_from` | release | check | a release converted by `--convert-legacy` (§21.4) lists in `provenance.converted_from.deviations` only rules a conversion records, each for the reason its record gives: `variant_table.indel_order` from a `source_format_version` before `0.2.2`, `variant_table.source_alid` where `lifted` is true, `side_tables.se_exceptions_rounded` with its counts `se_exceptions_rounded` and `se_exceptions`, `variant_table.lifted_contig` where `lifted` is true, `variant_table.source_alid` is listed and `lifted_contig_unjudged` is a positive count; any other entry fails, and is not lowered |
-| `manifest.lineage` | release | check | a spliced release's last `provenance.lineage` entry (§2b) records every key §2b names but the optional `se_fit`, its counts as integers and its `added` and `dropped` as lists of `analysis_id` strings (a malformed one is a finding that names it); its `n_analyses_after` equals the row count of `analyses.tsv`, and `n_analyses_before` less the number of `dropped` ids plus the number of `added` ones; every `added` id is a row, and no `dropped` id that is not also `added` is (ADR 0109 §9, #521) |
+| `manifest.lineage` | release | check | a spliced release's last `provenance.lineage` entry (§2b) records every key §2b names but the optional `se_fit`, its counts as integers and its `added` and `dropped` as lists of `analysis_id` strings (a malformed one is a finding that names it); its `n_analyses_after` equals the row count of `analyses.tsv`, and `n_analyses_before` less the number of `dropped` ids plus the number of `added` ones; every `added` id is a row, and no `dropped` id that is not also `added` is (ADR 0112 §9, #521) |
 | `sqlite.analyses_table` | release | check | `index.sqlite` holds no `analyses` table; not judged on a release that carries no `index.sqlite` |
 | `sqlite.provenance_only` | release | check | from format 0.3.0, `index.sqlite` holds no table but `completion_quality`: no `metadata`, no `variant_aliases` (ADR 0102) |
 | `variant_table.rows` | release | fold | the Store Variant Table has as many rows as the release counts variants: the rows of the ALID sidecar from format 0.3.0, the entries of `variant_offsets.npy` on an earlier release (#469) |
@@ -3547,7 +3555,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `top_hits.imputed` | grid, sequence | fold | every tier cell's imputed flag equals the mask's |
 | `top_hits.eaf` | grid, sequence | fold | every tier cell's EAF equals the decoded plane's |
 | `top_hits.complete` | grid, sequence | fold | a tier holds every cell whose \|z\| clears its cutoff |
-| `clumps.declared` | release | check | the manifest declares `clumps` exactly when a 5e-8 tier holds `clumps/default/`, in each component of a Hybrid alike; `default` is the only configuration; the release is 0.3.0; `analyses.tsv` has `n_loci_5e8` and `n_unclumped_5e8` exactly when it declares `clumps`. Catches the group an interrupted step leaves undeclared, columns without the arrays they count, and Clumps on a release of a format no clumping step writes |
+| `clumps.declared` | release | check | the manifest declares `clumps` exactly when a 5e-8 tier holds `clumps/default/`, in each component of a Hybrid alike; `default` is the only configuration; the release is 0.3.0 or 0.3.1; `analyses.tsv` has `n_loci_5e8` and `n_unclumped_5e8` exactly when it declares `clumps`. Catches the group an interrupted step leaves undeclared, columns without the arrays they count, and Clumps on a release of a format no clumping step writes |
 | `clumps.structure` | grid, sequence | check | `lead` is `int32` and `r` `int16`, each as long as the tier and its attribute's `tier_rows` (a rewritten tier takes `clumps/` with it, `write_index`; this rule catches arrays copied in beside a tier of another length); the `clumps` attribute holds every key §18.1 requires, `kb` 10000, the markers §18.1 lists, and each `ld_stores` entry's `r2` equal to its `t_far` and its `reference_assembly` equal to the release's. Catches a dropped row, a tier rewritten under old arrays, and a threshold, window or assembly other than the configuration's |
 | `clumps.markers` | grid, sequence | check | within each clumped Analysis, −2 exactly on the tier's imputed rows; −3 exactly on the rows whose variant is an indel sharing its sorted spelling with another variant of the shared Variant Axis; `r` is −32768 exactly where `lead` is negative, and within ±`r_scale` elsewhere. Catches an imputed row clumped, an ambiguous indel looked up, and a marked row given an r |
 | `clumps.greedy` | release | check | every row with lead L ≥ 0 names a row L of its Analysis's clump slice (across both components of a Hybrid, so a release rule) with `lead[L] = L`, observed, preceding it by \|z\| (from `z`) descending then shared Store Variant Index, on its chromosome and less than 10,000,000 bp away; a lead's `r` is +`r_scale`; a member's (`r` / `r_scale`)² exceeds its entry's `r2`. Catches a lead weaker than its member, which ordering by raw p gives where p underflows, and a member outside the window or under r2 |
@@ -3668,14 +3676,14 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   ```
   It also carries `provenance`, the manifest's `provenance` object as it is (a spliced
   release's `lineage` among it, §2b), and `n_analyses`, the row count of the release's
-  `analyses.tsv` (ADR 0109 §12). With `--fingerprint` it adds `fingerprint`, the
+  `analyses.tsv` (ADR 0112 §12). With `--fingerprint` it adds `fingerprint`, the
   release's content fingerprint, `{"algorithm": "opengwasdb-release-fingerprint-v1",
   "sha256": …, "n_files": …}`, the value a splice records as `source_fingerprint` (§2b,
-  ADR 0109 §9), so a registry can compare a live release with a splice's parent through
+  ADR 0112 §9), so a registry can compare a live release with a splice's parent through
   `info` alone. The text output is unchanged.
 - `ogdb splice-release SOURCE DESTINATION --drop ID[,ID…]` writes a new Store Release of
   SOURCE's Store at DESTINATION without the named Analyses, physically and renumbered
-  (ADR 0109; #521). SOURCE must be a Reference-Completed Hybrid at `0.3.0`; it is never
+  (ADR 0112; #521). SOURCE must be a Reference-Completed Hybrid at `0.3.0`; it is never
   written, and DESTINATION must not exist. Before anything is staged it refuses, by name,
   a DESTINATION that is SOURCE, lies inside it or exists, an id SOURCE does not hold, one
   named twice, a drop that leaves no Analysis or switches the ancestry filter's fallback
@@ -3687,7 +3695,7 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   NAME=PATH,POLICY` for each Indexed Variant Subset SOURCE carries, whose list's sha256 is
   the recorded `input_sha256` and whose POLICY is an `--overflow-only` policy (§10b). A
   drop uses no `--source-record` attestation: its lineage entry's `source_record` is
-  `null` (ADR 0109 §12). An off-panel variant that only dropped Analyses
+  `null` (ADR 0112 §12). An off-panel variant that only dropped Analyses
   observe leaves the shared axis, and every sidecar, `dense_to_shared.npy` and Overflow
   `variant_index` are renumbered with it. Kept Dense columns and Overflow segments are
   carried code for code; the tiers, Top-Hit Counts, Clumps, `by_variant`, each subset and
@@ -4198,11 +4206,11 @@ The distinction is defined by **what a reader that does not know about the chang
 |---|---|
 | a new optional array (e.g. `eaf`, ADR 0036) | patch |
 | a new `analyses.tsv` column | patch |
-| a new optional, manifest-declared sidecar (`regions.tsv`, 0.2.1, issue #430) | patch |
+| a new optional, manifest-declared sidecar (`regions.tsv`, 0.2.1, issue #430, or the Hybrid collision record, 0.3.1, issue #522) | patch |
 | an indel's ALID spelt reference first, its statistic signed for that allele (0.2.2, issue #381, ADR 0079) | patch |
 | `analyses.tsv`'s `n_missing_se_out_of_range`, and no SE above 65,504 stored (0.2.3, issue #338, ADR 0068) | patch |
 | the Clumps of the 5e-8 tier, with `n_loci_5e8` and `n_unclumped_5e8` (§18.1, ADR 0106, issue #417) | none: derived and rebuildable, below |
-| a `provenance` block that only records how a release was made: `converted_from` (issue #492, ADR 0105) and `lineage` (§2b, ADR 0109) | none: a record of how a release was made, below |
+| a `provenance` block that only records how a release was made: `converted_from` (issue #492, ADR 0105) and `lineage` (§2b, ADR 0112) | none: a record of how a release was made, below |
 | a required column removed or renamed (ADR 0034) | **minor** |
 | the encoding of `z`, `se` or `eaf` changes (ADR 0037) | **minor** |
 | the fixed-width ALID index replaced by the variable-length ALID sidecar (0.3.0, issue #467, ADR 0105) | **minor** |
@@ -4249,7 +4257,7 @@ stricter on such a release, never laxer. Its completion treats
 the release as it would without the block. Moving the remainder would buy nothing a reader
 lacks. It would make every older package's `validate` fail the release wherever a
 component is tied to one version: the Clumps' rule, for one, fails a clumped 0.3.1 release. There are two instances: `provenance.converted_from` (issue #492, ADR 0105),
-written on 0.3.0 with no move, and `provenance.lineage` (§2b, ADR 0109 §9). A block that a
+written on 0.3.0 with no move, and `provenance.lineage` (§2b, ADR 0112 §9). A block that a
 reader must interpret to read the release correctly is not this class, and still moves the
 remainder. This narrows ADR 0038 §1's "a new `provenance` block", as the subset paragraph
 above narrows its "optional array, index, or sidecar" (the orchestrator's ruling on #520,
@@ -4274,6 +4282,11 @@ This build reads three series, `0.1` (Zarr v2, readable but no longer written), 
 
 `0.3.0` moves the series. A 0.2 reader looks up an ALID in `variant_alid_bytes.npy`, which a 0.3.0 release does not carry: it would find no ALID index, and answer every ALID lookup from a scan, or not at all, while the release read as one it fully understood. So a package without the 0.3 series refuses a 0.3.0 release by name, as ADR 0041 requires (`… declares format_version='0.3.0', a release series this build does not implement`); a 0.3 reader reads a 0.2 release's fixed-width pair as before.
 
+`0.3.1` adds the Hybrid collision record as a compatible remainder. The record informs
+later splices. The 0.3 Store Reader reads the release's existing values and names, and
+may warn about the newer remainder. A package upgrades its validator and writers to
+handle the record and its sidecars.
+
 `0.2.3` moves the remainder too. A reader that knows only `0.2.2` reads a `0.2.3` release's data as written: an association the release left out for an SE above 65,504 is a missing cell or an absent row, as any other is, and `n_missing_se_out_of_range` is a column it does not know, which it ignores (ADR 0034's superset rule). What it does not know is that such a release holds no SE above 65,504 and that its `analyses.tsv` counts the ones it left out; a completion run by it would carry `+inf` through and not count it, so only a build that knows `0.2.3` completes one. It warns that the release is newer.
 
 A reader meeting a feature it does not implement — an encoding kind, an index type, or a value in a controlled vocabulary it does not know — MUST reject the release rather than guess or fall back. Before `1.0.0` that refusal is exactly what a §21.0 vocabulary change produces in an older package: the "MUST accept a newer remainder" rows above govern a release whose *content* a reader understands, and §21.0 is the pre-release substitute for the version bump those rows would otherwise require.
@@ -4291,11 +4304,24 @@ Future format versions may add fields, arrays, or indexes, but MUST preserve exp
 | `0.2.1` | a Ragged release's optional `regions.tsv`, declared by the manifest's `regions` entry (§1, §2, §17; issue #430) | no release this build writes: package 0.9.0's, for a Ragged release carrying one |
 | `0.2.2` | an indel's ALID spelt reference first (§4, ADR 0079; issue #381), `regions.tsv` still optional | no release this build writes: package 0.11's, and earlier builds since #381 |
 | `0.2.3` | `analyses.tsv`'s `n_missing_se_out_of_range` on every row, and no association whose SE is above 65,504 (§7a, §15; ADR 0068, issue #338), on 0.2.2's features | no release this build writes: every build and completion from #338 to #467 |
-| `0.3.0` | the variable-length ALID sidecar in place of the fixed-width ALID index (§4; ADR 0105, issue #467), the position sidecar a range is answered from (§4; ADR 0105 §6, issue #468), and no `variant_offsets.npy`: no query reads the Variant Table (§4; ADR 0105 §7, issue #469), the `source_alid` sidecar (§4; ADR 0105 §8, issue #470), on 0.2.3's features; `index.sqlite` only beside `completion_quality`, and no `metadata`, `variant_aliases`, or tier `abs_z` and `p_value` (§1, §18; ADR 0102, issue #471); a Hybrid Dense Component without its own copy of the shared variants and Analyses, read through `dense_to_shared.npy` (§16; ADR 0102 §4, issue #472) | every release this build builds, completes or rewrites from `0.2.3` (§21.4) |
+| `0.3.0` | the variable-length ALID sidecar in place of the fixed-width ALID index (§4; ADR 0105, issue #467), the position sidecar a range is answered from (§4; ADR 0105 §6, issue #468), and no `variant_offsets.npy`: no query reads the Variant Table (§4; ADR 0105 §7, issue #469), the `source_alid` sidecar (§4; ADR 0105 §8, issue #470), on 0.2.3's features; `index.sqlite` only beside `completion_quality`, and no `metadata`, `variant_aliases`, or tier `abs_z` and `p_value` (§1, §18; ADR 0102, issue #471); a Hybrid Dense Component without its own copy of the shared variants and Analyses, read through `dense_to_shared.npy` (§16; ADR 0102 §4, issue #472) | Dense and Ragged releases, a Hybrid's Dense Component, and Hybrid roots without a collision record |
+| `0.3.1` | the Hybrid collision record declared by `provenance.build_inputs.source_alid_collisions` (§2c; ADR 0112 §9, issue #522) | a Hybrid root carrying a collision record |
 
 A package before 0.2.1 reads a 0.2.1 release, warned that it is newer than it fully understands (§21.2), and ignores the `regions` entry; its `validate` refuses `regions.tsv` as an entry outside the envelope, and its completion refuses the release, whose format it reads but cannot write (§21.4), so it cannot complete one outside its regions or drop its table (`docs/store-format-compatibility.md`). A package before 0.2.2 reads a 0.2.2 release the same way, warned, and its completion refuses it too, so it cannot spell its panel's indels sorted beside the release's reference-first ones. Package 0.9.0's `validate` also fails a 0.2.2 release, on its stamp rule (§21.2): upgrade the package, do not re-stamp the release. A package before 0.2.3 reads a 0.2.3 release, warned, and its completion refuses it. Its `validate` does not judge the newer stamp: packages 0.10.0 to 0.12.0 warn that the package must be upgraded (§21.2), and 0.9.0, whose stamp rule judges every 0.2 release, fails it, as it fails a 0.2.2 one (`docs/store-format-compatibility.md`). The remedy is again to upgrade, not to re-stamp.
 
-**Since #467**, every builder and Reference Completion write `0.3.0` (`CURRENT_FORMAT_VERSION`): `write_variant_axis`, which every build and completion path calls, writes the ALID sidecar and, since #468 and #470, the position and `source_alid` sidecars, so a completion of a `0.2.2` or `0.2.3` source is `0.3.0` too. 0.3.0 carries every feature of 0.2.3, so a release with the sidecar whose indels are sorted, or whose `analyses.tsv` does not count what it left out, is no version, and `format_version_for` refuses to stamp one. The converter still writes `0.2.0`, and copies its source's fixed-width pair. A release newer than this build writes *in its series* (a `0.2.4` one) is still not judged by its stamp rule (§21.2).
+**Since #522** (owner ruling, 30 Nov 2026), the Hybrid builder stamps 0.3.1 on its root,
+Reference Completion carries that stamp with the record, and splice stamps 0.3.1 if it
+writes a record. A drop of a 0.3.0 Hybrid preserves 0.3.0. A 0.3.0 SOURCE can take a
+0.3.1 Increment pinned to it (ADR 0112 §11). The default stamp
+`CURRENT_FORMAT_VERSION` stays at 0.3.0, and the engine's
+`WRITTEN_FORMAT_VERSIONS` includes 0.3.1.
+
+**From #467 to #522**, every builder and Reference Completion wrote `0.3.0`. The
+Variant Axis writer adds the ALID, position and `source_alid` sidecars, so a completion
+of a `0.2.2` or `0.2.3` source is `0.3.0` too. A release with the ALID sidecar
+also needs 0.2.3's reference-first indels and count of SEs left out. The converter
+writes `0.2.0` and copies its source's fixed-width pair. Validation warns about a
+remainder newer than the engine writes in the same series (§21.2).
 
 **From #338 to #467**, every builder and Reference Completion wrote `0.2.3`: 0.2.3 is 0.2.2 with the count, so a release is stamped it exactly when its indels are spelt reference first, and a completion of a `0.2.2` source is stamped `0.2.3` -- it carries every feature its source has, and adds the count, which it records for every Analysis (§12). The converter is unchanged: its copy of a `0.1.0` source sorts its indels, so it is `0.2.0`, whose `analyses.tsv` need not carry the count, and it carries none. It refuses a source holding an SE above 65,504, naming each Analysis and array, because it copies stored codes and cannot leave an association out (§21.4).
 
@@ -4316,7 +4342,7 @@ Store Releases are immutable. Reference Completion, re-indexing and migration al
   recomputable from the Store and a named LD Store** (ADR 0106 §10, on the
   owner's plan of 23 Nov 2026 on #62, narrowing ADR 0038 §4–§5 and widening ADR
   0061). That is the Clumps of the 5e-8 tier (§18.1), with `n_loci_5e8` and
-  `n_unclumped_5e8`, which are Analytical Metadata. They are added to a 0.3.0
+  `n_unclumped_5e8`, which are Analytical Metadata. They are added to a 0.3.0 or 0.3.1
   release beside every existing value and change none, its `format_version`
   included (§21.1). They are written by one step with the manifest's `clumps` entry
   last, and are replaced whole when the step runs again. An

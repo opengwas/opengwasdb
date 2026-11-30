@@ -1,4 +1,4 @@
-"""Splice's proof (ADR 0109 §8b): the spliced axis held to SOURCE's and the Increment's, the
+"""Splice's proof (ADR 0112 §8b): the spliced axis held to SOURCE's and the Increment's, the
 cell proof of every kept and added Analysis, Rho, the §7 names, the dropped-id and
 pruned-ALID probes, and the answer proof. `splice.py` runs it before it publishes, and
 `--prove-only` runs it again on a release a splice wrote; it reads both releases and
@@ -24,7 +24,7 @@ from opengwasdb.encoding.codec import (
     decoded_se_differs,
     exception_values,
 )
-from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS
+from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS, PinError, require_splice_formats
 from opengwasdb.layouts.hybrid.splice import (
     IndexMap,
     SpliceError,
@@ -38,6 +38,7 @@ from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.arrays import inner_chunk_of
+from opengwasdb.store_reader.format import UnsupportedFormatVersion
 from opengwasdb.store_reader.guard import CellSpaces, ReleaseIdentity
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.manifest import release_spaces
@@ -153,7 +154,7 @@ def _answer_proof(
     SOURCE and the spliced release asked SOURCE's question set, each answer projected
     before any limit (`ogquery.digests.projected_arrays`) and compared as decoded arrays
     (`array_differences`). Exactly, `eaf` included: no encoding plan is re-derived, so
-    every kept code is carried byte for byte (ADR 0109 §13). Names apart: a kept variant's
+    every kept code is carried byte for byte (ADR 0112 §13). Names apart: a kept variant's
     must be SOURCE's except at the rows the merge listed, in the state it listed (§7). The
     Clump counts are left to validation. An add's Analyses are asked the Increment's
     questions (`_added_answer_proof`). Its counts, and every difference."""
@@ -229,7 +230,7 @@ def _added_answer_proof(
     Increment's own answer holds (`_se_held`, ruling 10); never as SOURCE did. Names are
     judged by the merge (§7), not here. The `eaf` tolerance is
     ogquery 0.8's `eaf_logit_tolerance`, the Increment's `eaf` being exact; `eaf_tolerance`
-    is in frequency units, and is never given a logit bound (ADR 0109 §13)."""
+    is in frequency units, and is never given a logit bound (ADR 0112 §13)."""
     from opengwasdb.query import query_store
     from opengwasdb.store.query_digests import array_differences, projected_arrays
 
@@ -381,7 +382,7 @@ def _require_axis(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> 
     is not SOURCE's under `shared_map`, naming the first row that differs. The projection
     keeps only SOURCE's keys, so an ALID only the spliced axis holds, with no association,
     would otherwise answer no question and pass unseen; and a release whose axis and
-    arrays disagree would be refused on open, masking which row (ADR 0109 §2, §13)."""
+    arrays disagree would be refused on open, masking which row (ADR 0112 §2, §13)."""
     found = _axis_difference(plan, staged, identity)
     if found is not None:
         raise SpliceProofError(
@@ -546,7 +547,7 @@ _ProofInput = tuple[Path, np.ndarray, CollisionRecord | None]
 
 
 def _prove_names(plan: SplicePlan, staged: Path) -> Iterator[str]:
-    """Apply ADR 0109 §7 independently to the names and records on disk. The plan
+    """Apply ADR 0112 §7 independently to the names and records on disk. The plan
     supplies the maps; the proof reads the records again."""
     inputs = _proof_inputs(plan)
     got_record = _proof_record(staged)
@@ -580,8 +581,10 @@ def _proof_inputs(plan: SplicePlan) -> list[_ProofInput]:
 
 def _proof_record(path: Path) -> CollisionRecord | None:
     try:
-        return recorded(open_store(path))
-    except CollisionRecordError as exc:
+        root = open_store(path)
+        require_splice_formats(root)
+        return recorded(root)
+    except (CollisionRecordError, PinError, UnsupportedFormatVersion) as exc:
         raise SpliceError(str(exc)) from exc
 
 
@@ -770,7 +773,7 @@ def _section_7(theirs: Any, mine: Any, withheld: AbstractSet[str],
 
 def _table_name(alid: str, source: str, increment: str, withheld: AbstractSet[str],
                 source_withheld: AbstractSet[str] | None) -> str:
-    """ADR 0109 §7's table for a row both releases hold, one row of it per branch: both
+    """ADR 0112 §7's table for a row both releases hold, one row of it per branch: both
     name it, the same name stands and two names are withheld; only SOURCE names it, its
     name stands unless the Increment's build recorded a dispute reaching it; only the
     Increment names it, its name stands unless SOURCE's build recorded a dispute reaching
@@ -790,7 +793,7 @@ def _no_source_dispute(alid: str, source_withheld: AbstractSet[str] | None) -> b
 
 def _table_source_alid(source: str | None, increment: str | None,
                        collided: bool) -> str | None:
-    """ADR 0109 §7's `source_alid` table for a row both releases hold, one row of it per
+    """ADR 0112 §7's `source_alid` table for a row both releases hold, one row of it per
     branch: the same value stands; two values, or a value against a none where that
     release observed the row (`collided`), are none (ADR 0105 §8); a value against a none
     at a panel-only row stands."""

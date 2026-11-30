@@ -1,8 +1,8 @@
-"""Splice: Analyses leave a published Hybrid Store Release, renumbered and proven (ADR 0109).
+"""Splice: Analyses leave a published Hybrid Store Release, renumbered and proven (ADR 0112).
 
 `opengwasdb splice-release SOURCE DESTINATION --drop ID[,ID...]` writes a **new** Store Release
 of the same Store without the named Analyses: physically, with `analysis_index` renumbered and
-no tombstone (ADR 0109 ruling 3). This module is the one owner of splice; the add direction
+no tombstone (ADR 0112 ruling 3). This module is the one owner of splice; the add direction
 (#522) extends it, and calls the same surgery.
 
 What a drop does, in one staged pass (`splice_release`):
@@ -95,7 +95,7 @@ from opengwasdb.layouts.hybrid.splice_se import (
 from opengwasdb.layouts.ragged.zarr_csr import analyses_spanning
 from opengwasdb.model.analyses import write_analyses
 from opengwasdb.store import arrays as store_arrays
-from opengwasdb.store.collisions import COLLISIONS, CollisionRecord
+from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, declares_record
 from opengwasdb.store.collisions import written as collisions_written
 from opengwasdb.store.convert import (
     installed_commit,
@@ -103,7 +103,7 @@ from opengwasdb.store.convert import (
     require_valid_staged_release,
 )
 from opengwasdb.store.fingerprint import release_fingerprint
-from opengwasdb.store.open import INDEX_FILENAME, OpenGWASDBStore, open_store
+from opengwasdb.store.open import INDEX_FILENAME, OpenGWASDBStore, format_version_for, open_store
 from opengwasdb.store.rewrite import copy_release, stamp_manifests, write_completion_quality
 from opengwasdb.store_reader.analyses import AnalysesTable, read_analyses
 from opengwasdb.store_reader.encoding.codec import (
@@ -113,6 +113,7 @@ from opengwasdb.store_reader.encoding.codec import (
     ZOverflowTable,
 )
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
+from opengwasdb.store_reader.format import ALID_SIDECAR_FORMAT_VERSION
 from opengwasdb.store_reader.guard import (
     ANALYSIS,
     VARIANT,
@@ -126,8 +127,8 @@ from opengwasdb.store_reader.manifest import release_spaces
 from opengwasdb.store_reader.release import release_arrays
 from opengwasdb.version import __version__
 
-#: The one `format_version` splice reads and writes (ADR 0109 §9, §11).
-SPLICE_FORMAT_VERSION = "0.3.0"
+#: The base `format_version` splice supports (ADR 0112 §9, §11).
+SPLICE_FORMAT_VERSION = ALID_SIDECAR_FORMAT_VERSION
 
 #: What the lineage entry names as the tool (spec §2b).
 TOOL = "opengwasdb splice-release"
@@ -484,7 +485,7 @@ def _added(
     """The Increment, after every refusal it meets before anything is staged: the version
     gate and its panel identity (`_refuse_increment`), then the id rules and the pins
     (`splice_add.plan_add`)."""
-    added = _refuse_increment(increment)
+    added = _refuse_increment(increment, source_version=root.manifest.format_version)
     _refuse_unheld(tuple(row["analysis_id"] for row in table.rows), tuple(drop), adding=True)
     side: AddSide = _as_refusal(plan_add, root, table.rows, added, _analyses_in_order(added),
                                 drop, record)
@@ -693,8 +694,10 @@ def preflight(
 
 
 def _refuse_source(path: Path) -> OpenGWASDBStore:
-    """The source, opened, after refusing anything but a Reference-Completed Hybrid whose
-    two manifests are both `SPLICE_FORMAT_VERSION` (§1 *Scope*, §9)."""
+    """The source, opened, after refusing anything but a supported Reference-Completed
+    Hybrid (§1, §11)."""
+    from opengwasdb.layouts.hybrid.increment import PinError, require_splice_formats
+
     if not (path / "manifest.json").is_file():
         raise SpliceError(f"{path}: no manifest.json; this is not a Store Release")
     root = open_store(path)
@@ -702,36 +705,36 @@ def _refuse_source(path: Path) -> OpenGWASDBStore:
     if manifest.primary_layout is not PrimaryStorageLayout.HYBRID:
         raise SpliceError(
             f"{path} is a {manifest.primary_layout.value} release; splice takes a Hybrid "
-            "release only (ADR 0109 §1)"
+            "release only (ADR 0112 §1)"
         )
     if manifest.completion_state.value != "reference_completed":
         raise SpliceError(
             f"{path} is {manifest.completion_state.value}; splice takes a Reference-Completed "
-            "Hybrid only (ADR 0109 §1)"
+            "Hybrid only (ADR 0112 §1)"
         )
-    for component in (root, root.dense_component()):
-        version = component.manifest.format_version
-        if version != SPLICE_FORMAT_VERSION:
-            raise SpliceError(
-                f"{component.path / 'manifest.json'}: format_version {version}; splice reads "
-                f"and writes {SPLICE_FORMAT_VERSION} only (ADR 0109 §9, §11)"
-            )
+    try:
+        require_splice_formats(root)
+    except PinError as exc:
+        raise SpliceError(str(exc)) from exc
     return root
 
 
-def _refuse_increment(path: Path) -> OpenGWASDBStore:
+def _refuse_increment(path: Path, *, source_version: str) -> OpenGWASDBStore:
     """The Increment, opened, after the version gate and the refusals any SOURCE meets:
-    a Reference-Completed Hybrid at `SPLICE_FORMAT_VERSION` (§1, §11), whose completion
+    a supported Reference-Completed Hybrid (§1, §11), whose completion
     records the panel it read (Consequences)."""
+    from opengwasdb.layouts.hybrid.increment import SPLICE_FORMAT_VERSIONS
+
     for name in ("manifest.json", "dense/manifest.json"):
         manifest = path / name
         version = _manifest(manifest).get("format_version") if manifest.is_file() else None
-        if version is not None and version != SPLICE_FORMAT_VERSION:
+        if version is not None and version not in SPLICE_FORMAT_VERSIONS:
             raise SpliceError(
                 f"{manifest}: the Increment is format_version {version}, and SOURCE is "
-                f"{SPLICE_FORMAT_VERSION}: a release never takes an Increment of another "
-                "format, whose statistics may be signed for other alleles, a silent sign "
-                "error (ADR 0109 §11, #517)"
+                f"{source_version}; splice supports {' or '.join(SPLICE_FORMAT_VERSIONS)}. "
+                "A release never takes an Increment of another series, "
+                "whose statistics may be signed for other alleles, a silent sign "
+                "error (ADR 0112 §11, #517)"
             )
     root = _refuse_source(path)
     for component in (root, root.dense_component()):
@@ -740,7 +743,7 @@ def _refuse_increment(path: Path) -> OpenGWASDBStore:
             raise SpliceError(
                 f"{component.path / 'manifest.json'}: the Increment's completion records no "
                 "ld_panel_digest, so the panel it read cannot be pinned to SOURCE's; neither "
-                "ld_panel_id nor matching ALIDs or panel EAF stand in for it (ADR 0109 §3, "
+                "ld_panel_id nor matching ALIDs or panel EAF stand in for it (ADR 0112 §3, "
                 "Consequences)"
             )
     return root
@@ -801,7 +804,7 @@ def _refuse_fallback_change(rows: Sequence[Mapping[str, str]], keep: np.ndarray)
             "the drop switches the ancestry filter's fallback "
             f"({'on' if after else 'off'}): {'none' if after else 'some'} of the kept "
             "Analyses carry assigned_ancestry, so a rebuild of them would impute a different "
-            "set of Analyses than the source did (ADR 0109 §3)"
+            "set of Analyses than the source did (ADR 0112 §3)"
         )
 
 
@@ -1201,7 +1204,7 @@ def _write_table(
     group: Any, index_name: str, keys: np.ndarray, values: np.ndarray, role: Any
 ) -> None:
     """`keys` and `values` are `_rekeyed`'s int64 and float32 buffers, written as they are:
-    no copy, so the table is held once (ADR 0109 §13)."""
+    no copy, so the table is held once (ADR 0112 §13)."""
     write_exact_table(_EXACT_TABLES[index_name](index=keys, value=values), group, role=role)
 
 
@@ -1573,6 +1576,11 @@ def _stamp_manifests(
         _unknown_dispute_count(provenance)
         if path == staged / "manifest.json":
             _stated_collisions(provenance, staged)
+            data["format_version"] = format_version_for(
+                carries_regions="regions" in data,
+                reference_first_indels=True,
+                carries_collision_record=declares_record(provenance),
+            )
             _root_counts(provenance, plan, counts)
         else:
             _dense_counts(provenance, counts)

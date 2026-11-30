@@ -999,7 +999,7 @@ def test_two_assemblies_colliding_on_one_hg38_alid_record_no_source_origin(tmp_p
     # Unambiguous origin survives the build.
     assert shared_rows[HG38_ALID_3].source_alid == "1:1500000:A:G"
     # The build records the collision itself, beside its rsID disputes: the sidecar's
-    # none cannot tell it from a row no source observed (#522, ADR 0109 §7). The manifest
+    # none cannot tell it from a row no source observed (#522, ADR 0112 §7). The manifest
     # holds the count, the rows a sidecar.
     inputs = json.loads((store_path / "manifest.json").read_text())["provenance"]
     assert inputs["build_inputs"]["source_alid_collisions"] == {"n_rows": 1,
@@ -1049,6 +1049,34 @@ def collision_build(tmp_path_factory: pytest.TempPathFactory) -> Path:
                                    store_id="s", release_id="r")
     assert validate_store(store).ok
     return store
+
+
+def test_the_collision_build_stamps_its_shared_axis_only(collision_build: Path) -> None:
+    root = open_store(collision_build)
+    assert root.manifest.format_version == "0.3.1"
+    assert root.dense_component().manifest.format_version == "0.3.0"
+
+
+@pytest.mark.parametrize(("version", "missing", "rules"), [
+    ("0.3.0", "nothing", {"manifest.format_stamp", "envelope.closed"}),
+    ("0.3.1", "record", {"manifest.format_stamp"}),
+    ("0.3.1", "sidecar", {"variant_table.collisions_recorded"}),
+])
+def test_validate_refuses_a_hybrid_collision_stamp_mismatch(
+    collision_build: Path, tmp_path: Path, version: str, missing: str, rules: set[str],
+) -> None:
+    from opengwasdb.store.collisions import COLLIDED_FILENAME, COLLISIONS
+
+    store = Path(shutil.copytree(collision_build, tmp_path / collision_build.name))
+    path = store / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["format_version"] = version
+    if missing == "record":
+        del manifest["provenance"]["build_inputs"][COLLISIONS]
+    if missing != "nothing":
+        (store / COLLIDED_FILENAME).unlink()
+    path.write_text(json.dumps(manifest))
+    assert validate_store(store).failed() == rules
 
 
 def _row_of(store: Path, alid: str) -> int:

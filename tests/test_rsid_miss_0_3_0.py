@@ -63,7 +63,8 @@ def test_an_unknown_rsid_is_a_miss_without_sqlite_on_0_3_0(
     rsid_releases: dict[str, Path], name: str
 ):
     release = rsid_releases[name]
-    assert json.loads((release / "manifest.json").read_text())["format_version"] == "0.3.0"
+    stamp = "0.3.1" if name.startswith("hybrid") else "0.3.0"
+    assert json.loads((release / "manifest.json").read_text())["format_version"] == stamp
     answer = _ask(release)
     # Fixture asserted meaningful: the known rsID names a row, so a miss is the
     # release's answer for the unknown ones, not an rsID path that finds nothing.

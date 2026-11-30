@@ -493,7 +493,7 @@ def estimate_added_pairs(
     triangle's order after the pairs before it, estimated as `build_dense_rho` estimates
     every pair, at the matrix's own `thinned_rows`; their `n_null`; and those of them that
     are Overflow-only. A splice appends these to the kept pairs it carries byte for byte,
-    so no kept pair is re-estimated (ADR 0109 §4, #522)."""
+    so no kept pair is re-estimated (ADR 0112 §4, #522)."""
     release, _ = _rho_component(store_path)
     root = release.arrays()
     return _estimated_pairs(

@@ -114,7 +114,7 @@ def test_the_ruff_ignore_covers_the_re_exports_and_nothing_else() -> None:
 #: The two functions the wrapper overrides to default `query=`.
 OVERRIDDEN_DIGESTS = {"release_answers", "release_digests"}
 
-#: The splice proof's probes the engine adds beside the digests (ADR 0109 §8b, #521), which
+#: The splice proof's probes the engine adds beside the digests (ADR 0112 §8b, #521), which
 #: open a release with `query_store` as the overrides do. ogquery has none of them.
 ENGINE_PROBES = {"present_alids", "refused_analysis_ids"}
 

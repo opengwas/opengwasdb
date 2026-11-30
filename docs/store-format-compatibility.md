@@ -13,6 +13,7 @@ package release may move neither, one, or both numbers.
 | the release #307's integration branch merges as (0.10.0), to 0.12.0 | 0.2.2 from every builder and from completion, with or without `regions.tsv`, since every build spells an indel reference first (#381); 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2 |
 | the release epic #347's second run merges as (after 0.12.0, a `changed` fragment) | 0.2.3 from every builder and from completion, a 0.2.2 source's completion included, since each records `n_missing_se_out_of_range` (#338, ADR 0068); 0.2.0 from the converter, which refuses a source holding an SE above 65,504 | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3 |
 | the release epic #450 merges as (after 0.16.1, `breaking` fragments) | 0.3.0 from every builder and from completion, a 0.2.2 or 0.2.3 source's completion included, and from `ogdb rewrite-release` of a 0.2.3 release (#467-#472, ADR 0105, ADR 0102); 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0 |
+| the release epic #508 merges as (issue #522, ADR 0112) | 0.3.1 at a Hybrid root carrying a collision record; 0.3.0 for the nested Dense Component and for other releases already at 0.3.0; 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0, 0.3.1 |
 
 The two `format_version` values in that table are different formats despite
 reading alike: `0.1` is the pre-release format 0.2.0 wrote, and `0.1.0` is the
@@ -216,7 +217,7 @@ each component with a 5e-8 tier. It declares them in `manifest.json` as `"clumps
 and `n_unclumped_5e8` (spec §2, §7a, §18.1). The table above is unchanged: no package writes
 or reads a different version for them, and a clumped and an unclumped release are both 0.3.0.
 
-The step supports only 0.3.0 releases and refuses any other format by name. No 0.2 or 0.1.0
+At #417 the step supports 0.3.0 releases and refuses other formats by name. No 0.2 or 0.1.0
 release carries Clumps, and none is converted to gain them. #420 adds them in place to the
 registered Stores once opengwas/opengwasdb-stores#498 has rebuilt them at 0.3.0 (the owner,
 25 Nov 2026) and once a query reads the Clumps, #419's Top-Hit Query (spec §1.1, ADR 0106 §11),
@@ -232,6 +233,18 @@ does with a clumped 0.3.0 release was measured on main's fixtures on 25 Nov 2026
   validates clean, and the Store Release Build clumps it again.
 
 Nothing is misread or half-carried. That is why this is not a patch move, unlike #430's 0.2.1.
+
+**#522 adds 0.3.1 for the Hybrid collision record** (owner ruling, 30 Nov 2026,
+ADR 0112 §9). A Hybrid root declares `source_alid_collisions` and holds the sidecar
+files beside its shared Variant Table. Its Dense Component retains 0.3.0. The builder
+writes the record, completion carries it, and splice maintains it. A 0.3.0 Hybrid
+without a record still validates and can receive a 0.3.1 Increment. A drop of such a
+Hybrid keeps 0.3.0. Clumping accepts either implemented 0.3 stamp and preserves it.
+
+The installed `ogquery` 0.8 reader reads 0.3.1 as a compatible remainder and warns
+that it is newer. Engine writers and validation recognise both stamps. The registry's
+default-format probe returns 0.3.0 and the engine's writable-version list includes
+0.3.1. `opengwasdb info` reports the actual stamp of each release.
 
 ## Keeping this page true
 

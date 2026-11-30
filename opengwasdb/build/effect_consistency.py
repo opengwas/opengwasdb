@@ -107,7 +107,7 @@ __all__ = [
     "verify_effect_consistency",
 ]
 
-#: The check's rule set, recorded in every Hybrid build's `build_inputs` (ADR 0109 §3):
+#: The check's rule set, recorded in every Hybrid build's `build_inputs` (ADR 0112 §3):
 #: each change to what it refuses or how it stamps `analyses.tsv` moves it (#510).
 EFFECT_CONSISTENCY_RULES = "effect_consistency/1"
 

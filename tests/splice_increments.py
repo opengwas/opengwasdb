@@ -1,4 +1,4 @@
-"""Increments of `splice_releases`' release, for `splice-release --add` (#522, ADR 0109 §3).
+"""Increments of `splice_releases`' release, for `splice-release --add` (#522, ADR 0112 §3).
 
 Each is built as a registry builds one: `build-hybrid --increment-of SOURCE` from VCF rows,
 with the release's reference panel, its Assigned Ancestries recorded, then completed
@@ -6,7 +6,7 @@ against the release's own LD panel. The Analyses:
 
 - `f`: the panel's rows at a z of its own and EAFs near the release's, plus `I_ONLY`:
   off-panel variants no SOURCE Analysis observes, one of which sorts between two of
-  `E_ONLY`'s (ADR 0109 §8a "an off-panel variant that only I observes");
+  `E_ONLY`'s (ADR 0112 §8a "an off-panel variant that only I observes");
 - `g`: the release's off-panel rows only, so it has no Dense observation: an
   Overflow-only Analysis, with Rho's `overflow_only` record (§4);
 - `a`: a new version of SOURCE's `a`, for a replace (`--drop a --add`), whose z differs

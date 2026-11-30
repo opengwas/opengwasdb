@@ -339,7 +339,7 @@ def test_conflict_free_build_is_identical_under_both_policies(tmp_path):
     expected = {CONFLICT_ON: "rs1", AGREED: "rs3", CONFLICT_OFF: "rs4"}
     assert _hybrid_axis_rsids(refused) == expected
     assert_hybrid_stores_match(refused, dropped)
-    # The one difference: each records the policy it was built under (ADR 0109 §3).
+    # The one difference: each records the policy it was built under (ADR 0112 §3).
     _assert_manifests_match(refused, dropped, inputs={"rsid_conflict_policy": ("refuse", "drop")})
     for name in ("variant_rsid_bytes.npy", "variant_rsid_rows.npy"):
         assert (refused / name).read_bytes() == (dropped / name).read_bytes(), name
@@ -505,7 +505,7 @@ class TestCheckpointedConflicts:
         self, tmp_path, monkeypatch
     ):
         """`build_inputs.rsid_disputes` names the variants a disputed key reached, which a
-        splice withholds a name at (ADR 0109 §7): a run resumed after the fold harvests
+        splice withholds a name at (ADR 0112 §7): a run resumed after the fold harvests
         nothing again, so the checkpoint keeps them, or the disputed blank would read as
         an ordinary one."""
         manifest, reference = _conflict_fixture(tmp_path, CONFLICT_ON)

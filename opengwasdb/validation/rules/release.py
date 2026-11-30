@@ -19,7 +19,8 @@ from typing import Any, Generic
 from opengwasdb.index.release_index import ReleaseIndex
 from opengwasdb.model.enums import COVERAGES_BY_LAYOUT
 from opengwasdb.store.open import (
-    check_format_version_stamp,
+    WRITTEN_FORMAT_VERSIONS,
+    check_release_format_stamp,
     envelope_at,
     newer_than_written,
     newer_than_written_text,
@@ -28,7 +29,6 @@ from opengwasdb.store.open import (
 from opengwasdb.store_reader.alid_index import alid_index_kind
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.format import (
-    WRITTEN_FORMAT_VERSIONS,
     UnsupportedFormatVersion,
     carries_index_metadata,
     carries_position_sidecar,
@@ -531,17 +531,13 @@ def _provenance_only(target: Target) -> bool:
 
 
 def format_stamp(target: Target) -> list[str]:
-    """The release is stamped the lowest `format_version` its features use (spec §21.3):
-    0.2.2 when its indels are spelt reference first, which its stamp declares, the table
-    or not; otherwise 0.2.1 when its manifest declares `regions.tsv`, 0.2.0 when it does
-    not. One stamped otherwise disagrees with itself: an older reader takes a 0.2.0 one as
-    fully understood, and no writer stamps a 0.2.1 one without the table. A release
-    newer than this build writes is not judged here (`_FormatStamp`)."""
-    manifest = target.store.manifest
+    """Each release uses the lowest stamp for its own declared features (spec §21.3).
+
+    A Hybrid root's collision record needs 0.3.1. Its Dense Component carries the
+    features of 0.3.0. A newer remainder receives an upgrade warning (`_FormatStamp`).
+    """
     try:
-        check_format_version_stamp(
-            manifest.format_version, carries_regions=manifest.regions is not None
-        )
+        check_release_format_stamp(target.store)
     except UnsupportedFormatVersion as exc:
         return [str(exc)]
     return []
@@ -590,7 +586,7 @@ _LINEAGE_KEYS = (
 
 
 def lineage(target: Target) -> list[str]:
-    """The last `provenance.lineage` entry holds to the release (spec §2b, ADR 0109 §9): its
+    """The last `provenance.lineage` entry holds to the release (spec §2b, ADR 0112 §9): its
     `n_analyses_after` is `analyses.tsv`'s row count and `n_analyses_before − |dropped| +
     |added|`, every added id is a row, and no dropped id that was not re-added is."""
     from opengwasdb.store_reader.analyses import read_analyses

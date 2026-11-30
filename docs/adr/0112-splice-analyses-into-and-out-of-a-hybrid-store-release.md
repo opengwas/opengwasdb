@@ -41,9 +41,12 @@ Where each decision comes from:
   fitted its own `se_coefficients` and must pass the SE gates under the release's frozen
   range, or the add is refused by name; kept Analyses are untouched, and a `float16`
   release is unchanged (§3, §4, §5, §8a).
+- **The owner's ruling of 30 Nov 2026** in the #508 orchestration, “Ship 0.3.1 in #508.”
+  A Hybrid root with the manifest-declared collision record takes format 0.3.1. A root
+  without that record and the nested Dense Component retain 0.3.0 (§9, §11).
 - **The orchestrator's rulings in the orchestration of #508** (28 Nov 2026), marked
   *(ruling)*:
-  - **F1:** a release carrying `provenance.lineage` stays at 0.3.0 (§9).
+  - **F1:** `provenance.lineage` leaves the format stamp to the release's features (§9).
   - **Review round 2:**
     - the ancestry-filter refusal (§3);
     - source pins by build-time digest or attestation (§3);
@@ -265,8 +268,8 @@ def plan_splice(source, *, add=None, drop=(), source_record=None) -> SplicePlan:
   - `require_valid_staged_release`, a full `validate`.
 
   It does not reuse rewrite's proof, which requires every answer unchanged. It has its own
-  (§8). It does not reuse `_refuse_version` either: splice accepts exactly 0.3.0, the
-  version it writes (§9, §11).
+  (§8). Splice has its own version gate and stamps the two manifests for the features
+  each carries (§9, §11).
 - **Never in place.** The previous release stays where it is. Moving it to
   `replaced/<UTC>/` and putting the new one at the published path is the registry's job
   (ruling 2, stores#546).
@@ -349,7 +352,7 @@ Splice:
 | Store Encoding: `z` kind and scale | `manifest.encoding` | the same; `se` and `eaf` exact | `z`: equality. The Increment must carry `eaf` exactly (`float32`, or `absent` when no added Analysis has EAF) and `se` exactly: its `se` plane is `float16`, which a `float16` release stores as it is, and for a release whose `se` is `int8_residual` it carries **`se_exact`** beside it, `float32`, in the Dense Component and the Overflow, the value a union build codes from (*#522, after the real-data splice failed #355's rule*: a `float16` value is not exact). So splice codes each new cell once, under the release's plan (§5): into an `int8_residual` `se`, from `se_exact`, with each added Analysis's own fit *(owner: ruling 10, 29 Nov 2026)*. Splice refuses an Increment of such a release that carries no `se_exact` |
 | Reference assembly, chain file, Association Coverage | `reference_assembly`, `provenance.chain_file`, `association_coverage` | the same | equality |
 | Effective source assembly, per Analysis | not recorded. For OGS-00011: the attested `source_assembly`, `hg38`, which applies to every row because the work manifest has no `source_assembly` column and the CLI default was `hg38` | each added Analysis's effective assembly, from its manifest row or the default, recorded per row by #522 at admission | every SOURCE and every added Analysis must have the Store's reference assembly as its effective assembly. Otherwise splice refuses: a union build drops a key declared under two assemblies (`key_table.py:448`), and a splice cannot find such keys afterwards. `--source-assembly` alone is a default, not a per-row record, so it is never accepted as one |
-| `format_version` | `format_version` | the same | both 0.3.0, the version splice writes (§9) |
+| `format_version` | 0.3.0 without a collision record or 0.3.1 with the record | 0.3.1 with a whole collision record | both are in the 0.3 series, and each Dense Component is 0.3.0 (§9, §11) |
 | Build rules *(owner, 29 Nov)* | `build_inputs.build_rules`: the Admission rule set (`admission/16`, which moves with every Admission rule, #410's assembly gaps and #325's lift collisions among them) and the build's own rule versions (`effect_consistency/1`, #510; `unassociated_off_panel/1`, #257). Before #522: the attested `build_rules` | the same, recorded by #522 | equality. A release built before a rule moved is spliced only with an attestation of the rules it was built under, and never into a release built under others: the two would admit or drop different rows and not be one build's. Splice carries no rule for old debt |
 | rsID conflict policy (ADR 0066) | `build_inputs.rsid_conflict_policy`. Before #522: the attested `rsid_conflict_policy` | the same, with the count of disputed keys and every variant they reach (§7) | equality |
 | EAF orientation | `provenance.eaf_orientation` (`min_overlap`, `min_variance`, `allow_unverified`) | the same settings | equality of the settings. Each added Analysis is verified against SOURCE's EAF Baselines (D1, below), so the Increment's `method` is `reference_panel` with `reference_id: release:<id>`, never SOURCE's `consensus` |
@@ -952,7 +955,7 @@ which costs about 35 min (§10).
 ADR 0043's lock serialises the commit of a staging directory, not the choice of parent, so it
 cannot prevent a stale-parent publication on its own.
 
-**A release carrying `lineage` stays at 0.3.0, and spec §21.1 is amended to say why**
+**Lineage leaves the stamp to the release's features**
 *(ruling, F1: the orchestrator, 28 Nov 2026, in the orchestration of #508)*. Before the
 amendment, §21.1 classed "a new `provenance` block" as a compatible change that moves the
 remainder, which would have made a spliced release 0.3.1. The ruling keeps 0.3.0 instead, on
@@ -979,8 +982,16 @@ lowers the rules it names to warnings and has its own rule
 (`validation/rules/release.py:545–552`). So an older package's `validate` can be stricter on
 such a release, never laxer. A block that a reader must interpret still moves the remainder.
 §21.0 says explicitly that it is a different rule: §21.0 edits values already in published
-Stores, while this class appears only in releases written from then on. `format_version_for`,
-`WRITTEN_FORMAT_VERSIONS` and `docs/store-format-compatibility.md` are unchanged.
+Stores, while this class appears only in releases written from then on.
+
+**A Hybrid collision record moves the root to 0.3.1** *(owner, 30 Nov 2026)*. Its
+entry declares separate files beside the shared Variant Table (§7, spec §2c). Readers
+of 0.3.0 can still use every existing array and name. An older validator sees the
+newer stamp and can identify the additional files as outside its known envelope.
+Build and Reference Completion select the minimum stamp per manifest. Splice applies
+the same rule. An add writes a record, a drop from a recorded source retains the
+record for kept rows, and a drop from a legacy source has no record. The Dense
+Component keeps 0.3.0 and reads the Hybrid's shared axis through its map.
 
 **The Validation Record and `build_elapsed_s` are the registry's** (stores ADR 0004, amended
 by stores#546). The engine's position, for that ADR:
@@ -1098,9 +1109,10 @@ that owner's tie order (A1, A2 → REF, ALT), and splice follows it without chan
   manifest;
 - splice's version gate.
 
-A 0.3.0 release can never take a 0.4.0 Increment: the two sign their statistics for different
-alleles, a silent sign error (#517). The gate refuses it by name. OGS-00011's increment is
-superseded when the Store is rebuilt at 0.4.0 (ruling 1).
+A 0.3.0 or 0.3.1 release can take a 0.3.1 Increment pinned to its identity and build
+rules. The collision record adds no allele-identity or signing change. A 0.4.0
+Increment is refused by name because it signs statistics for different alleles (#517).
+OGS-00011's increment is superseded when the Store is rebuilt at 0.4.0 (ruling 1).
 
 ### 12. What the engine gives the registry *(this ADR, for stores#546)*
 
@@ -1339,10 +1351,9 @@ above left a choice to the code:
   owner accepts (stores#546).
 - ogquery gains a projected, limit-free form of its question set and the `release_id` guard
   (§2, §8), a cross-repository change that #521 needs before it can publish.
-- A spliced release is 0.3.0 (§9), read and validated by every 0.3.0 package, which ignores
-  `provenance.lineage`. `docs/store-format-compatibility.md` gains no row. Spec §21.1 now
-  states the class of provenance block that moves nothing, so a later one is judged by that
-  rule and is not a silent exception.
+- A splice writes 0.3.1 at the Hybrid root when it carries a collision record. A drop
+  without a record and the nested Dense Component retain 0.3.0. See §9 and
+  `docs/store-format-compatibility.md`.
 - The Increment's `eaf` is `float32`, which `--increment-of` must be able to force. Today
   the plan is measured (`build.py:2066` `_plan_joint_encoding`). A resumed build already
   loads a frozen plan instead (`build.py:2686` `_recorded_plan`), and that is the seam #522

@@ -1,4 +1,4 @@
-"""A Reference-Completed Hybrid with every post step, for `splice-release` (#521, ADR 0109).
+"""A Reference-Completed Hybrid with every post step, for `splice-release` (#521, ADR 0112).
 
 Built with the package's own builders from Test Panel rows (`clump_stores`), so it carries
 what a published Hybrid carries: a Dense Component and an Overflow, a completion that imputes,
@@ -8,7 +8,7 @@ an Indexed Variant Subset. Five Analyses:
 - `a`, `b`, `c`, `d` are `clump_stores`' (`b` leaves two rows out, which completion imputes;
   `c` has no Assigned Ancestry and `d` is AFR);
 - `e` observes every third row, and also `E_ONLY`, three off-panel variants no other
-  Analysis observes: a drop of `e` prunes them from the shared axis (ADR 0109 §6).
+  Analysis observes: a drop of `e` prunes them from the shared axis (ADR 0112 §6).
 
 Every row carries an EAF. Every `OUTLIER_EVERY`th row of `c` and `e` carries a z beyond the
 `int16_fixed` range and an EAF far from the other Analyses', so both components' exception

@@ -1,5 +1,5 @@
 """Rules that hold an Increment's exact SEs, `se_exact`, to what they are (spec §2c,
-ADR 0109 §3, #522).
+ADR 0112 §3, #522).
 
 `se_exact` exists so a splice can code each added SE into an `int8_residual` release from
 the value a union build codes from, never a `float16` rounding (#355). It is right only

@@ -689,8 +689,7 @@ def _recover_interrupted_install(ragged: Path) -> None:
 
 def _augment_target(store_path: str | Path, force: bool) -> tuple[Any, Path, Path]:
     """Open the release and settle the preconditions for an in-place augment."""
-    from opengwasdb.store import open_store
-    from opengwasdb.store_reader.format import WRITTEN_FORMAT_VERSIONS
+    from opengwasdb.store import WRITTEN_FORMAT_VERSIONS, open_store
 
     store = open_store(store_path)
     # Any release this build writes: 0.2.1 adds a region table and 0.2.2 spells an

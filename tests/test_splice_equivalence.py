@@ -1,4 +1,4 @@
-"""ADR 0109 §8a: an add spliced in equals a from-scratch build of the union, except the
+"""ADR 0112 §8a: an add spliced in equals a from-scratch build of the union, except the
 permitted differences, each asserted to be exactly the one named (#522).
 
 1. `R_B`: `splice_releases`' Trial Store of B = {a, c, e}, completed, with every post step.
@@ -301,7 +301,7 @@ def _se_agree(a: np.ndarray, allow_a: np.ndarray, b: np.ndarray, allow_b: np.nda
 
 def _input_bound(release: Path, inputs: np.ndarray, from_increment: bool) -> float:
     """The most any of `inputs`, an imputed SE's observed SEs as `release` holds them, moved
-    from its exact value, in log: what the median of them can move by (ADR 0109 §8a).
+    from its exact value, in log: what the median of them can move by (ADR 0112 §8a).
 
     Each input's own bound, at that input: a residual plane's half step (completion keeps
     its source's plan); a `float16` value's rounding, half its `float16` spacing,
@@ -429,7 +429,7 @@ def _inputs_differ(mine: dict[str, np.ndarray], theirs: dict[str, np.ndarray],
     this Analysis at one of its rows, differs between the releases, bit for bit. Decided
     from that block's rows alone, so a neighbour's differing inputs never reach it
     through the boundary rows the two share. An input is a cell observed and finite in
-    both: a cell one release left empty is a difference of its own (ADR 0109 §8a)."""
+    both: a cell one release left empty is a difference of its own (ADR 0112 §8a)."""
     differs = _observed_in_both(mine, theirs) & (_bits(mine["se"]) != _bits(theirs["se"]))
     return np.array([bool(len(rows)) and bool(differs[rows].any()) for rows in blocks],
                     dtype=bool)
@@ -459,7 +459,7 @@ Crossovers = dict[str, frozenset[int]]
 def _crossovers(observed: Path, completed: Path, ids: Any = None) -> Crossovers:
     """Each Analysis's crossover Dense rows: the variants its observed build stored in the
     Overflow as a residual code (an exception there was exact, and stays exact), which the
-    completed release holds as Dense rows (ADR 0109 Context); for `ids` only where given."""
+    completed release holds as Dense rows (ADR 0112 Context); for `ids` only where given."""
     group = release_arrays(observed)["ragged"]
     residual = open_store(observed).manifest.encoding.eaf.is_residual and "eaf" in group
     offsets = np.asarray(group["offsets"][:], np.int64)
@@ -592,7 +592,7 @@ def dense_differences(
     (`_se_agree`, difference 9), an imputed cell's with each release's input bound where
     the inputs differ (`_input_bounds`); eaf absent where the union's is, then within each
     side's allowance in float64 logit (`codec.eaf_logits_agree`). A one-sided fill is
-    reported as a difference (ADR 0109 §8a)."""
+    reported as a difference (ADR 0112 §8a)."""
     got, want = _dense(splice, crossings[0]), _dense(union, crossings[1])
     bounds = _input_bounds(splice, union)
     found = []
@@ -991,7 +991,7 @@ def test_every_tier_row_and_clump_assignment_is_the_unions(releases: dict[str, P
 
 def test_rho_is_the_unions_within_adr_8as_bound(releases: dict[str, Path]) -> None:
     """Permitted difference 4, held to its bound, 0 (bitwise), on the Trial Store and on
-    real data alike (ADR 0109 §8a; the orchestrator's ruling of 29 Nov 2026, measured on
+    real data alike (ADR 0112 §8a; the orchestrator's ruling of 29 Nov 2026, measured on
     the real-data run at 80f65772: 0 pairs differ, the largest difference 0.0). A real-data
     difference fails, naming each pair, and reopens the ruling."""
     assert rho_differences(releases["splice"], releases["union"], RHO_TOLERANCE) == []
@@ -1322,7 +1322,7 @@ def test_a_cell_only_one_release_filled_is_a_difference(
     releases: dict[str, Path], tmp_path: Path
 ) -> None:
     """One of `b`'s imputed cells emptied in a copy of R_splice: a cell one release filled
-    and the other did not is never permitted (ADR 0109 §8a), and the comparison names it."""
+    and the other did not is never permitted (ADR 0112 §8a), and the comparison names it."""
     import shutil
 
     import zarr
@@ -1696,7 +1696,7 @@ def test_a_one_sided_fill_is_reported_without_a_cell_level_record(
     releases: dict[str, Path], tmp_path: Path, case: str
 ) -> None:
     """A near-cutoff SE and an unrelated out-of-range count for the same Analysis
-    must not hide an unexplained hole in any comparison (ADR 0109 §8a)."""
+    must not hide an unexplained hole in any comparison (ADR 0112 §8a)."""
     splice, union = releases["splice"], releases["union"]
     probe = np.array([SE_STORED_MAX], np.float32)
     row0 = int(np.flatnonzero(_dense(splice, {})["b"]["imputed"] == 1)[0])
@@ -1880,7 +1880,7 @@ def test_a_merge_that_forgets_a_recorded_collision_fails_the_proof(
 def test_a_merge_that_blanks_a_one_sided_source_alid_fails_the_proof(
     releases: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The splice proof's names come from ADR 0109 §7's table, read from each release's
+    """The splice proof's names come from ADR 0112 §7's table, read from each release's
     own record, never from the merge: a merge that calls a value against nothing a
     collision, as 80f65772's did, writes the plan it listed and is refused by the proof at
     the one-sided rows."""

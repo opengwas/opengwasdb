@@ -1,4 +1,4 @@
-"""`opengwasdb ld-panel-digest PATH --ancestry ANCESTRY` (ADR 0109 §12.6, #522).
+"""`opengwasdb ld-panel-digest PATH --ancestry ANCESTRY` (ADR 0112 §12.6, #522).
 
 It prints the digest a completion records as `provenance.completion.ld_panel_digest`, so
 the registry can attest SOURCE's panel in `--source-record` (§3). The expected digest is

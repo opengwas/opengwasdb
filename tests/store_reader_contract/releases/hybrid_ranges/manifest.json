@@ -18,6 +18,26 @@
   "format_version": "0.3.0",
   "primary_layout": "hybrid",
   "provenance": {
+    "build_inputs": {
+      "build_rules": {
+        "admission": "admission/16",
+        "effect_consistency": "effect_consistency/1",
+        "unassociated_off_panel": "unassociated_off_panel/1"
+      },
+      "reference_panel_sha256": "02f49c5101774103f40efb5d675778f35497c064a49cecb0402f5b65a47c655f",
+      "rsid_conflict_policy": "refuse",
+      "rsid_disputes": {
+        "alids": [],
+        "n_keys": 0
+      },
+      "source_assembly": [
+        {
+          "analysis_id": "bmi_irn",
+          "source_assembly": "hg38"
+        }
+      ],
+      "variant_reference_sha256": null
+    },
     "builder": "opengwasdb.v0.1_hybrid_vcf",
     "chain_file": "pyliftover_builtin_hg19_hg38",
     "eaf_orientation": {

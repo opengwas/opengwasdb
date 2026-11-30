@@ -734,7 +734,7 @@ if os.environ.get(_ENFORCE_WHOLE_SHARD_WRITES_ENV) == "1":
 #: planes read it (#464); the role maps below read it here.
 SE_COEFFICIENTS = ArrayRole.SE_COEFFICIENTS.value
 
-#: An Increment's exact SEs (ADR 0109 §3, #522): `float32`, beside its `float16` `se`
+#: An Increment's exact SEs (ADR 0112 §3, #522): `float32`, beside its `float16` `se`
 #: plane, in the Dense Component (variant x Analysis) and the Overflow (one per
 #: association), NaN where `se` holds none. Written only by `build-hybrid
 #: --increment-of` a release whose `se` is `int8_residual`, and carried by its

@@ -80,7 +80,7 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
     written = tmp_path / "panel-only.variant-ref.tsv.gz"
     if written.exists():
         # Written once: a second write differs in its gzip header, and a build records
-        # the digest of the reference it read (`build_inputs`, ADR 0109 §3).
+        # the digest of the reference it read (`build_inputs`, ADR 0112 §3).
         return manifest, written
     return manifest, _write_reference_artifact(tmp_path, manifest, panel_only=True)
 

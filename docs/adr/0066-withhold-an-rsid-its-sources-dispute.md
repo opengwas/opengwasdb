@@ -1,6 +1,6 @@
 # Withhold an rsid its sources dispute, and read compound ids as their rs identifier
 
-> **Superseded in part, for a splice only, by [ADR 0109](0109-splice-analyses-into-and-out-of-a-hybrid-store-release.md) §7**
+> **Superseded in part, for a splice only, by [ADR 0112](0112-splice-analyses-into-and-out-of-a-hybrid-store-release.md) §7**
 > (issue #520). A splice has each release's final names, not routing keys, plus the
 > Increment build's record of every key it found disputed. It compares names per
 > variant, by ALID:

@@ -1,4 +1,4 @@
-"""The validation rule `manifest.lineage` (spec §2b, §20.0; ADR 0109 §9, #521).
+"""The validation rule `manifest.lineage` (spec §2b, §20.0; ADR 0112 §9, #521).
 
 The release under test is a copy of `splice_releases`' seed with a lineage entry written by
 hand: one that says the release is its parent less `x` and `y`, which it never held. Every

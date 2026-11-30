@@ -663,7 +663,7 @@ class RaggedCSRWriter:
 
         ``exact_se`` writes the held `float32` SEs beside a `float16` plane as
         `se_exact`: an Increment of a release whose `se` is `int8_residual` carries
-        them for splice to code (ADR 0109 §3, #522).
+        them for splice to code (ADR 0112 §3, #522).
         """
         plane = self._plane(root, "se", total, encoding.se.dtype)
         if not encoding.se.is_residual:

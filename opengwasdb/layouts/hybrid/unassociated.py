@@ -49,7 +49,7 @@ __all__ = [
     "remap_overflow_spills",
 ]
 
-#: The drop's rule, recorded in every Hybrid build's `build_inputs` (ADR 0109 §3): it
+#: The drop's rule, recorded in every Hybrid build's `build_inputs` (ADR 0112 §3): it
 #: moves when what leaves the axis changes (#257).
 UNASSOCIATED_RULES = "unassociated_off_panel/1"
 

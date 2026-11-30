@@ -115,7 +115,7 @@ from opengwasdb.store.arrays import SE_EXACT, compressor, create_array
 from opengwasdb.store.open import (
     OpenGWASDBStore,
     StagedRelease,
-    check_writable_format_version,
+    check_writable_release_format,
     open_store,
 )
 from opengwasdb.store_reader.alid import parse_canonical_alid
@@ -318,9 +318,7 @@ def complete_dense_store(
     checkpoint_dir = checkpoint_dir_for(dst)
     require_fresh_destination(dst, checkpoint_dir, options.overwrite, "resume_dense_completion")
     source = open_store(source_path)
-    check_writable_format_version(
-        source.manifest.format_version, source=f"source release {Path(source_path)}"
-    )
+    check_writable_release_format(source)
     ld_dir, ancestry = panel.path, panel.ancestry
     check_panel_has_chromosomes(ld_dir, ancestry)
 
@@ -847,7 +845,7 @@ def _completed_arrays(
     )
 
 
-def _checked_dense_source(manifest: StoreManifest, src: Path) -> str:
+def _checked_dense_source(source: OpenGWASDBStore) -> str:
     """The source preconditions, checked with the other source preconditions
     rather than at manifest-write time: a completion that cannot honour its
     source's format should fail before it spends an hour imputing (ADR 0038
@@ -855,9 +853,8 @@ def _checked_dense_source(manifest: StoreManifest, src: Path) -> str:
     Observed-Only, GWAS Coverage source: completion fills the cells a source
     left missing, and only `gwas` makes every such cell mean \"the source did
     not report this\" rather than \"this was filtered out\" (issue #298)."""
-    source_format_version = check_writable_format_version(
-        manifest.format_version, source=f"source release {src}"
-    )
+    manifest = source.manifest
+    source_format_version = check_writable_release_format(source)
     if manifest.primary_layout is not PrimaryStorageLayout.DENSE:
         raise ValueError(f"source store is not Dense (primary_layout={manifest.primary_layout})")
     if manifest.completion_state is not CompletionState.OBSERVED_ONLY:
@@ -1055,7 +1052,7 @@ def _run_completion(
     with OpenGWASDBStore.staging(dst, overwrite=True) as staged:
         source = open_store(src)
         manifest = source.manifest
-        source_format_version = _checked_dense_source(manifest, src)
+        source_format_version = _checked_dense_source(source)
         print(f"Source store: {manifest.store_id} / {manifest.release_id}")
 
         with _completion_phase(timer, AXIS_PHASE):
@@ -1300,7 +1297,7 @@ class _BandPlan:
     #: Whether the source's frequencies are carried into the `eaf` plane.
     carries_eaf: bool
     #: The source's exact SEs (`se_exact`), which an Increment of a release whose
-    #: `se` is `int8_residual` carries (ADR 0109 §3), or None: its observed cells
+    #: `se` is `int8_residual` carries (ADR 0112 §3), or None: its observed cells
     #: are seeded from them, and every SE the band keeps is written exact beside
     #: the plan's plane.
     exact: zarr.Array | None = None
@@ -1387,7 +1384,7 @@ def _seed_band(plan: _BandPlan, r0: int, r1: int) -> CellValues:
 def _exact_rows(exact: zarr.Array, rows: np.ndarray, decoded: np.ndarray) -> np.ndarray:
     """Source rows `rows` of `se_exact`, refused where they disagree with the decoded
     `se` on which cells hold an SE: seeded in its place, an exact NaN would replace a
-    held SE with nothing (ADR 0109 §3, #522)."""
+    held SE with nothing (ADR 0112 §3, #522)."""
     held = np.asarray(exact.get_orthogonal_selection((rows, slice(None))), dtype=np.float32)
     if not np.array_equal(np.isnan(held), np.isnan(decoded)):
         raise ValueError(
@@ -1700,7 +1697,7 @@ def _exact_se_plane(
 ) -> zarr.Array | None:
     """The source's `se_exact`, after creating the completed release's beside it, where
     the source carries one: an Increment's exact SEs are carried through its completion,
-    observed cells as they are and each kept fill at its `float32` (ADR 0109 §3, #522).
+    observed cells as they are and each kept fill at its `float32` (ADR 0112 §3, #522).
     None for every other source."""
     if SE_EXACT not in src_root:
         return None

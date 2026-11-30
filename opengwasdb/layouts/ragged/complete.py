@@ -95,8 +95,7 @@ from opengwasdb.model.regions import REGIONS_FILE, Region, RegionTable, read_sto
 from opengwasdb.store.open import (
     OpenGWASDBStore,
     StagedRelease,
-    check_format_version_stamp,
-    check_writable_format_version,
+    check_writable_release_format,
     open_store,
 )
 from opengwasdb.store_reader.associations import Associations, Cells, CsrReader
@@ -673,11 +672,7 @@ def _open_source(src: Path) -> tuple[StoreManifest, str]:
     source = open_store(src)
     manifest = source.manifest
     # See the dense path: refused before the work, not after it (ADR 0038 §4).
-    source_format_version = check_format_version_stamp(
-        check_writable_format_version(manifest.format_version, source=f"source release {src}"),
-        carries_regions=manifest.regions is not None,
-        source=f"source release {src}",
-    )
+    source_format_version = check_writable_release_format(source)
     print(f"Source store: {manifest.store_id} / {manifest.release_id}")
     print(f"  completion_state: {manifest.completion_state}")
     return manifest, source_format_version

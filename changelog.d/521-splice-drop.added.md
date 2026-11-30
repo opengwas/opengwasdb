@@ -1,5 +1,5 @@
 - **`opengwasdb splice-release SOURCE DESTINATION --drop ID[,ID…]` removes Analyses from a
-  published Hybrid Store Release (issue #521, ADR 0109).** It writes a new release of the
+  published Hybrid Store Release (issue #521, ADR 0112).** It writes a new release of the
   same Store, with a fresh `release_id` and a `provenance.lineage` entry naming the source
   and its content fingerprint (spec §2b). Dropped Analyses leave physically:
   `analysis_index` is renumbered, Dense columns and Overflow segments are carried code for
@@ -21,7 +21,7 @@
   one JSON object, the report the registry records; progress goes to stderr. `--add` is
   #522's and is refused.
 - **`opengwasdb info --format json` prints `provenance` and `n_analyses`, and with
-  `--fingerprint` the release's content fingerprint** (ADR 0109 §9, §12), so the registry
+  `--fingerprint` the release's content fingerprint** (ADR 0112 §9, §12), so the registry
   can check a splice's parent through `info` alone.
 - **A new validation rule, `manifest.lineage`,** holds a spliced release's last lineage
   entry to its `analyses.tsv`, and names a malformed count or id list (spec §20.0).

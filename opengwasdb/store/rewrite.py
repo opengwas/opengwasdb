@@ -69,6 +69,7 @@ from opengwasdb.store.open import (
     INDEX_FILENAME,
     OpenGWASDBStore,
     connect_index,
+    format_version_for,
     open_store,
     ships_index,
 )
@@ -83,7 +84,6 @@ from opengwasdb.store_reader.format import (
     UnsupportedFormatVersion,
     carries_alid_sidecar,
     check_format_version,
-    format_version_for,
 )
 from opengwasdb.store_reader.hybrid import (
     check_dense_to_shared,
@@ -1009,7 +1009,7 @@ def copy_release(source: Path, staged: Path, left_out: frozenset[Path] = frozens
     """Copy every entry but `left_out` (paths relative to `source`); a reflink where the
     filesystem can share the blocks. A directory holding a left-out path is recreated,
     its entries copied one by one and then its mode and times, as `cp -a` does; every
-    other entry is copied whole. A splice stages its copy with it too (ADR 0109 §1)."""
+    other entry is copied whole. A splice stages its copy with it too (ADR 0112 §1)."""
     staged.mkdir(parents=True, exist_ok=True)
     for entry in sorted(source.iterdir()):
         if Path(entry.name) in left_out:

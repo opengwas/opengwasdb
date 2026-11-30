@@ -1,4 +1,4 @@
-"""`splice-release --add`: an Increment's Analyses enter a release (ADR 0109 §1-§5, §7, §8b,
+"""`splice-release --add`: an Increment's Analyses enter a release (ADR 0112 §1-§5, §7, §8b,
 §11, #522).
 
 The release is `splice_releases`' seed; the Increment is `splice_increments`' (`f`, `g`, and
@@ -72,10 +72,15 @@ def _manifest(release: Path, name: str = "manifest.json") -> dict[str, Any]:
     return data
 
 
+def _format_stamps(release: Path) -> tuple[str, str]:
+    return (_manifest(release)["format_version"],
+            _manifest(release, "dense/manifest.json")["format_version"])
+
+
 # ── the refusals before anything is staged (§1, §3, §11) ─────────────────────
 
 
-def test_a_0_4_0_increment_into_a_0_3_0_release_is_refused_by_name(
+def test_a_0_4_0_increment_into_a_0_3_release_is_refused_by_name(
     splice_seed: Path, splice_increment: Path, tmp_path: Path
 ) -> None:
     """§11: the two sign their statistics for different alleles, a silent sign error. The
@@ -154,8 +159,12 @@ def test_an_increment_that_omits_a_pin_is_refused_by_name(
     (fix round 10): each is refused by name before anything is written."""
     def omit(manifest: dict[str, Any]) -> None:
         del manifest["provenance"]["build_inputs"][key]
+        if key == "source_alid_collisions":
+            manifest["format_version"] = "0.3.0"
 
     increment = _edited_one(splice_increment, tmp_path, "manifest.json", omit)
+    if key == "source_alid_collisions":
+        (increment / COLLIDED_FILENAME).unlink()
     with pytest.raises(SpliceError, match=rf"build_inputs records no {key}"):
         plan_splice(splice_seed, add=increment, drop=["a"])
 
@@ -249,6 +258,7 @@ def test_a_source_that_recorded_no_pins_needs_an_attestation(
 
     def unrecorded(manifest: dict[str, Any]) -> None:
         manifest["provenance"].pop("build_inputs", None)
+        manifest["format_version"] = "0.3.0"
 
     source = _edited(splice_seed, tmp_path, unrecorded)
     for name in COLLISION_FILENAMES:
@@ -727,7 +737,7 @@ def test_added_rho_is_proven_under_sources_settings(
 
 
 def test_an_add_with_no_new_entries_keeps_the_kept_buffers() -> None:
-    """The one-buffer re-key (ADR 0109 §13) stays one buffer when nothing is added."""
+    """The one-buffer re-key (ADR 0112 §13) stays one buffer when nothing is added."""
     from opengwasdb.layouts.hybrid.splice_add import merged_entries
 
     keys, values = np.array([1, 5, 9], np.int64), np.array([0.1, 0.5, 0.9], np.float32)
@@ -826,6 +836,25 @@ def test_an_attested_legacy_add_is_proven_again_over_its_attestation(
     assert run.report["validate"]["ok"] is True
 
 
+def test_a_legacy_030_add_uses_031_only_for_the_shared_collision_record(
+    legacy: dict[str, Any], caplog: pytest.LogCaptureFixture,
+) -> None:
+    source, increment, result = (legacy[k] for k in ("source", "increment", "path"))
+    assert _format_stamps(source) == ("0.3.0", "0.3.0")
+    assert _format_stamps(increment) == ("0.3.1", "0.3.0")
+    assert _format_stamps(result) == ("0.3.1", "0.3.0")
+    info = CliRunner().invoke(app, ["info", str(result), "--format", "json"])
+    assert info.exit_code == 0, info.output
+    assert json.loads(info.stdout)["format_version"] == "0.3.1"
+    with caplog.at_level("WARNING", logger="ogquery.format"):
+        mine, theirs = _answer(result, "b"), _answer(source, "b")
+        assert mine.keys() == theirs.keys()
+        for alid, cells in theirs.items():
+            np.testing.assert_array_equal(list(mine[alid].values()), list(cells.values()))
+    assert any("0.3.1" in entry.message and "not visible here" in entry.message
+               for entry in caplog.records)
+
+
 @pytest.fixture(scope="module")
 def chained(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """I1 spliced into a legacy SOURCE, and I2 built for the result (#522 fix round 8, 1).
@@ -895,6 +924,16 @@ def test_a_chained_splice_keeps_what_a_legacy_source_could_not_tell_apart(
     assert source_names[chained["known_blank"]] == chained["known_blank"]
     assert source_names[chained["collision"]] is None
     assert source_names[chained["pruned"]] is None
+
+
+def test_the_chained_increment_and_splice_keep_the_shared_format_stamp(
+    chained: dict[str, Any], tmp_path: Path,
+) -> None:
+    assert _format_stamps(chained["s1"]) == ("0.3.1", "0.3.0")
+    assert _format_stamps(chained["i2"]) == ("0.3.1", "0.3.0")
+    destination = tmp_path / "chain.opengwasdb"
+    chained["splice"](destination)
+    assert _format_stamps(destination) == ("0.3.1", "0.3.0")
 
 
 def _check_chained_collision_inputs(chained: dict[str, Any]) -> None:
@@ -1309,6 +1348,7 @@ def test_the_observation_readers_hold_past_their_first_band(
 def _make_legacy(release: Path) -> None:
     manifest = _manifest(release)
     del manifest["provenance"]["build_inputs"]
+    manifest["format_version"] = "0.3.0"
     (release / "manifest.json").write_text(json.dumps(manifest))
     for name in COLLISION_FILENAMES:
         (release / name).unlink(missing_ok=True)
@@ -1397,10 +1437,28 @@ def test_completion_carries_the_collision_record(splice_seed: Path, tmp_path: Pa
                           CompletionOptions(min_cor=0.0, release_id="carried"))
     assert extra.alid in _source_names(completed)
     assert _record_alids(completed, original) != alids, "a collided row must move"
+    assert _format_stamps(completed) == ("0.3.1", "0.3.0")
     record = _record(completed)
     assert record.known is None and _record_alids(completed, record.collided) == alids
     assert _manifest(completed)["provenance"]["build_inputs"]["source_alid_collisions"] == {
         "n_rows": 2, "kept_unknown": False}
+
+
+def test_a_legacy_hybrid_completion_keeps_030(splice_seed: Path, tmp_path: Path) -> None:
+    from clump_stores import completion_panel
+
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.completion.options import CompletionOptions
+    from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+
+    source = copied(splice_seed.parent / "observed" / "observed.opengwasdb", tmp_path / "legacy")
+    _make_legacy(source)
+    completed = tmp_path / "completed.opengwasdb"
+    complete_hybrid_store(source, completed,
+                          PanelSource(completion_panel(tmp_path / "ld_panel"), ancestry="EUR"),
+                          CompletionOptions(min_cor=0.0, release_id="legacy"))
+    assert _format_stamps(completed) == ("0.3.0", "0.3.0")
+    assert _record(completed) is None
 
 
 def test_a_recorded_source_merges_by_the_records(replaced: dict[str, Any]) -> None:
@@ -1550,8 +1608,39 @@ def test_the_proof_detects_a_well_formed_release_missing_its_collision_record(
     (staged / COLLIDED_FILENAME).unlink()
     plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
     manifest = _manifest(staged)
+    manifest["format_version"] = "0.3.0"
+    (staged / "manifest.json").write_text(json.dumps(manifest))
     with pytest.raises(SpliceProofError, match="source_alid_collisions"):
         prove_splice(plan, staged, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
+
+
+@pytest.mark.parametrize(("side", "artifact"), [
+    ("source", "file"), ("increment", "entry"), ("staged", "file"), ("staged", "entry")
+])
+def test_splice_refuses_a_collision_record_misplaced_in_the_dense_component(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
+    side: str, artifact: str,
+) -> None:
+    source, increment, staged = splice_seed, splice_increment, replaced["path"]
+    damaged = copied({"source": source, "increment": increment, "staged": staged}[side], tmp_path)
+    dense = damaged / "dense"
+    if artifact == "file":
+        np.save(dense / COLLIDED_FILENAME, np.array([], dtype="<u4"))
+    else:
+        manifest = _manifest(dense)
+        manifest["provenance"].setdefault("build_inputs", {})["source_alid_collisions"] = {
+            "n_rows": 0, "kept_unknown": False,
+        }
+        (dense / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(SpliceError, match="dense.*source_alid_collisions.*Hybrid"):
+        if side == "staged":
+            plan = plan_splice(source, add=increment, drop=["a"])
+            manifest = _manifest(damaged)
+            identity = ReleaseIdentity(manifest["store_id"], manifest["release_id"])
+            prove_splice(plan, damaged, identity)
+        else:
+            plan_splice(damaged if side == "source" else source,
+                        add=damaged if side == "increment" else increment, drop=["a"])
 
 
 def test_a_legacy_source_reports_its_collisions_inferred(legacy: dict[str, Any]) -> None:

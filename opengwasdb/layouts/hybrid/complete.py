@@ -72,13 +72,14 @@ from opengwasdb.model.analyses import (
     reset_top_hit_counts,
     with_se_out_of_range,
 )
-from opengwasdb.store import check_format_version_stamp, completed_format_version
+from opengwasdb.store import completed_format_version
 from opengwasdb.store.arrays import SE_EXACT, open_group_for_write
+from opengwasdb.store.collisions import CollisionRecord, declares_record, recorded
 from opengwasdb.store.open import (
     COMPLETED_DENSE_COMPONENT_COPIES,
     OpenGWASDBStore,
     StagedRelease,
-    check_writable_format_version,
+    check_writable_release_format,
     open_store,
 )
 from opengwasdb.store_reader.associations import Cells, CsrReader, DenseGridReader, Status
@@ -167,17 +168,13 @@ class _SharedAxis:
     n_imputed: int
 
 
-def _open_observed_hybrid_source(source_path: Path) -> StoreManifest:
+def _open_observed_hybrid_source(source_path: Path) -> OpenGWASDBStore:
     """Open the source release and refuse anything but an Observed-Only
     Hybrid in a writable format, stamped as its features give -- before any
     work begins (ADR 0038 §4, spec §21.3)."""
-    src_manifest = open_store(source_path).manifest
-    where = f"source release {source_path}"
-    check_format_version_stamp(
-        check_writable_format_version(src_manifest.format_version, source=where),
-        carries_regions=src_manifest.regions is not None,
-        source=where,
-    )
+    source = open_store(source_path)
+    src_manifest = source.manifest
+    check_writable_release_format(source)
     if src_manifest.primary_layout is not PrimaryStorageLayout.HYBRID:
         raise ValueError(
             f"source store is not Hybrid (primary_layout={src_manifest.primary_layout})"
@@ -187,7 +184,7 @@ def _open_observed_hybrid_source(source_path: Path) -> StoreManifest:
             "source hybrid store is not Observed-Only "
             f"(completion_state={src_manifest.completion_state})"
         )
-    return src_manifest
+    return source
 
 
 def complete_hybrid_store(
@@ -200,7 +197,9 @@ def complete_hybrid_store(
     Hybrid source (ADR 0026, issue #058)."""
     src = Path(source_path)
     dst = Path(dest_path)
-    src_manifest = _open_observed_hybrid_source(src)
+    source = _open_observed_hybrid_source(src)
+    src_manifest = source.manifest
+    collision_record = recorded(source)
     # The four phases below run inside the staging context, so a failure in
     # any of them leaves no partial release at `dst` (atomic staging).
     with OpenGWASDBStore.staging(dst, overwrite=options.overwrite) as staged:
@@ -219,7 +218,7 @@ def complete_hybrid_store(
         # overflow CSR rebuilt on the remapped indices.
         analyses = _read_analyses(dense.dir)
         n_overflow, overflow_left_out = _write_shared_tables_and_overflow(
-            staged, src, src_manifest, dense, axis, overflow
+            staged, src, src_manifest, dense, axis, overflow, collision_record
         )
         # Phase 4: manifest, overflow top hits and the shared rollups.
         _finalize_completed_hybrid(
@@ -315,7 +314,7 @@ def _read_overflow_columns(
 
 def _exact_overflow_se(src: Path, se: np.ndarray) -> np.ndarray | None:
     """The source Overflow's exact SEs (`ragged/se_exact`), which an Increment of a
-    release whose `se` is `int8_residual` carries (ADR 0109 §3, #522), in place of the
+    release whose `se` is `int8_residual` carries (ADR 0112 §3, #522), in place of the
     decoded `float16` ones, refused where they disagree with the plane on which cells
     hold an SE; None for every other source."""
     group = release_arrays(src)["ragged"]
@@ -627,17 +626,15 @@ def _reclaimed(
 # ── Phase 3: shared tables + overflow rebuild ───────────────────────────────
 
 
-def _carry_collisions(src: Path, staged: Path, axis: _SharedAxis) -> None:
+def _carry_collisions(
+    src: Path, staged: Path, axis: _SharedAxis, record: CollisionRecord | None,
+) -> None:
     """The source's collision record (`store.collisions`) on the completed axis, carried
     by ALID: completion adds panel rows, so a row's number moves and its variant does not.
     A source that records none leaves none (spec §2c)."""
-    from opengwasdb.store.collisions import CollisionRecord, recorded
-
-    store = open_store(src)
-    record = recorded(store)
     if record is None:
         return
-    with closing(store.variant_axis(aliases=False)) as held:
+    with closing(open_store(src).variant_axis(aliases=False)) as held:
         space = release_spaces(src).variant
 
         def moved(rows: np.ndarray) -> list[int]:
@@ -655,6 +652,7 @@ def _write_shared_tables_and_overflow(
     dense: _CompletedDense,
     axis: _SharedAxis,
     overflow: _SourceOverflow,
+    collision_record: CollisionRecord | None,
 ) -> tuple[int, np.ndarray]:
     """Write the shared variant table and dense_to_shared map on the
     completed axis, then rebuild the overflow CSR on its remapped shared
@@ -670,7 +668,7 @@ def _write_shared_tables_and_overflow(
     """
     source_by_alid = {a: overflow.source_alid_by_alid.get(a) for a in axis.alids}
     write_variant_table(staged.path, axis.alids, source_by_alid, overflow.rsid_by_alid)
-    _carry_collisions(src, staged.path, axis)
+    _carry_collisions(src, staged.path, axis, collision_record)
     dense_to_shared = np.array([axis.index[a] for a in axis.dense_alids], dtype=np.int32)
     np.save(dense_to_shared_path(staged.path), dense_to_shared)
 
@@ -1021,7 +1019,9 @@ def _write_completed_manifest(
         # checked it writable before any work began -- and the count every
         # completion records: a 0.2.2 source completes to 0.2.3 (issue #338).
         format_version=completed_format_version(
-            src_manifest.format_version, carries_regions=src_manifest.regions is not None
+            src_manifest.format_version,
+            carries_regions=src_manifest.regions is not None,
+            carries_collision_record=declares_record(src_manifest.provenance),
         ),
         primary_layout=PrimaryStorageLayout.HYBRID,
         # Preserved, not re-decided: a completion fills the Dense Component's

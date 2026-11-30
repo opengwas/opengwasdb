@@ -1,4 +1,4 @@
-"""Splice's add direction: an Increment's Analyses enter a release (ADR 0109 §1-§5, §7, #522).
+"""Splice's add direction: an Increment's Analyses enter a release (ADR 0112 §1-§5, §7, #522).
 
 `splice.py` owns the operation and its drop; this module is what an add brings to it:
 
@@ -19,7 +19,7 @@
 A Dense row SOURCE leaves without an `eaf_baseline` keeps none: no record a release holds
 tells a reference row from one completion added, so an added cell there is held exactly,
 as an exception, which is what a union build holds on a panel-added row and within half a
-step of what it holds on a reference row (ADR 0109 §4, amended by #522). An Overflow row
+step of what it holds on a reference row (ADR 0112 §4, amended by #522). An Overflow row
 SOURCE leaves without one takes the median of the Increment's frequencies there, which is
 the union's (§4).
 """
@@ -102,7 +102,7 @@ def plan_add(
     found.extend(_columns(source_rows, increment_table))
     if found:
         raise AddRefused(
-            f"{increment.path} is not an Increment of {source.path} (ADR 0109 §3): "
+            f"{increment.path} is not an Increment of {source.path} (ADR 0112 §3): "
             + "; ".join(found)
         )
     return AddSide(
@@ -124,7 +124,7 @@ def _refuse_unnamed_replace(ids: Sequence[str], held: set[str], drop: Sequence[s
     if clashing:
         raise AddRefused(
             f"the source already holds {', '.join(map(repr, clashing))}: an added Analysis "
-            "whose analysis_id it holds is a replace, which --drop must name too (ADR 0109 §1)"
+            "whose analysis_id it holds is a replace, which --drop must name too (ADR 0112 §1)"
         )
 
 
@@ -190,7 +190,7 @@ def _settings(
 
 
 def carries_exact_se(increment: Path) -> bool:
-    """Whether an Increment does carry `se_exact` in both its components (ADR 0109 §3);
+    """Whether an Increment does carry `se_exact` in both its components (ADR 0112 §3);
     whether it must is `IncrementTarget.owes_exact_se`."""
     return SE_EXACT in release_arrays(increment / "dense") and SE_EXACT in release_arrays(
         increment)["ragged"]
@@ -284,7 +284,7 @@ def refuse_fallback(
         raise AddRefused(
             f"the splice switches the ancestry filter's fallback ({detail}): a union build "
             "would impute a different set of Analyses than SOURCE's and the Increment's "
-            "completions did (ADR 0109 §3)"
+            "completions did (ADR 0112 §3)"
         )
 
 
@@ -397,7 +397,7 @@ def _collided(rows: Sequence[Sequence[Any]], paths: tuple[Path, Path],
     """The union rows where one release holds a `source_alid` and the other none, and
     that none is a collision: one its build recorded, or, for a SOURCE that records none
     (built before the record), one at a row it observed (`observed_at`), the inference
-    whose limit ADR 0109 §7 names (§7)."""
+    whose limit ADR 0112 §7 names (§7)."""
     found: set[int] = set()
     for side, path in enumerate(paths):
         at = [i for i, pair in enumerate(rows) if _alone_without(pair, side)]
@@ -530,7 +530,7 @@ def _withheld(alid: str, before: str, offered: str, refuse: bool) -> str:
     if refuse:
         raise AddRefused(
             f"{alid} is {before} in SOURCE and {offered} in the Increment, both built "
-            "under --on-rsid-conflict refuse: a union build would refuse it (ADR 0109 §7)"
+            "under --on-rsid-conflict refuse: a union build would refuse it (ADR 0112 §7)"
         )
     return "the Increment names it otherwise"
 
@@ -780,7 +780,7 @@ def _reconstructed(
             return []
         raise AddRefused(
             f"provenance {'.'.join(path)} holds per-Analysis records in one release and "
-            f"none in {side}, and they cannot be reconstructed (ADR 0109 §4)"
+            f"none in {side}, and they cannot be reconstructed (ADR 0112 §4)"
         )
     template = other[0] if other else {"analysis_id": None}
     state, value = absent
@@ -820,7 +820,7 @@ def _refuse_unknown_records(value: Any, path: tuple[str, ...]) -> None:
     if path not in _KNOWN and follows_membership(value):
         raise AddRefused(
             f"provenance {'/'.join(path)} holds per-Analysis records splice does not know "
-            "how to carry for an add; it is refused rather than left short (ADR 0109 §4)"
+            "how to carry for an add; it is refused rather than left short (ADR 0112 §4)"
         )
 
 
@@ -966,7 +966,7 @@ class AddedDense:
 
     def se_values(self, r0: int, r1: int) -> np.ndarray:
         """Rows `[r0, r1)`'s SEs as the Increment carries them exactly: its `se_exact`,
-        where it carries one (into an `int8_residual` release, ADR 0109 §3), else its
+        where it carries one (into an `int8_residual` release, ADR 0112 §3), else its
         `float16` plane, which a `float16` release stores as it is."""
         name = SE_EXACT if SE_EXACT in self.held else "se"
         return np.asarray(self.held[name][r0:r1], dtype=np.float64)
@@ -1023,7 +1023,7 @@ def merged_entries(
     row by row. Either side empty, the other is the table, as given, never copied. Else
     both arrive sorted and are merged into one output pair, each side placed a bounded
     chunk at a time (`_place`), so the scratch is one chunk's, never a table-length mask
-    or position array (ADR 0109 §13's one-buffer re-key). The keys never tie: the two
+    or position array (ADR 0112 §13's one-buffer re-key). The keys never tie: the two
     sides hold different columns."""
     if not len(added[0]):
         return kept

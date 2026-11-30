@@ -1,6 +1,6 @@
 """`splice-release --drop`: Analyses leave a Hybrid Store Release, renumbered and proven (#521).
 
-ADR 0109 §1-§9. The fixture is `splice_releases`' completed, clumped Hybrid with Rho and an
+ADR 0112 §1-§9. The fixture is `splice_releases`' completed, clumped Hybrid with Rho and an
 Indexed Variant Subset. One splice, run once through the command line for the module, drops
 `a` (index 0, the worst case for the Dense planes: every column after it moves) and `e` (the
 last index, and the only Analysis observing `E_ONLY`'s off-panel variants, which the drop
@@ -67,7 +67,7 @@ def spliced(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict
     """The seed with `a` and `e` dropped, through the command line, once for the module: the
     published path, the one JSON object it printed, and what it logged.
 
-    It is handed an attestation, which a drop uses none of (ADR 0109 §12)."""
+    It is handed an attestation, which a drop uses none of (ADR 0112 §12)."""
     root = tmp_path_factory.mktemp("spliced")
     record = root / "source-record.json"
     record.write_text(json.dumps({"rsid_conflict_policy": "drop", "attested_by": "test"}))
@@ -570,10 +570,10 @@ def test_the_overview_names_the_new_release(spliced: dict[str, Any]) -> None:
 def test_lineage_records_the_source_and_its_fingerprint(
     splice_seed: Path, spliced: dict[str, Any]
 ) -> None:
-    for name in ("manifest.json", "dense/manifest.json"):
+    for name, version in (("manifest.json", "0.3.1"), ("dense/manifest.json", "0.3.0")):
         manifest = json.loads((spliced["path"] / name).read_text())
         assert manifest["release_id"] not in ("splice-rel", "")
-        assert manifest["format_version"] == "0.3.0"
+        assert manifest["format_version"] == version
         (entry,) = manifest["provenance"]["lineage"]
         assert entry["source_release_id"] == "splice-rel"
         assert entry["source_fingerprint"] == spliced["fingerprint_before"]
@@ -586,9 +586,33 @@ def test_lineage_records_the_source_and_its_fingerprint(
     assert release_fingerprint(splice_seed) == spliced["fingerprint_before"]
 
 
+def test_a_drop_without_a_collision_record_keeps_030(
+    splice_seed: Path, tmp_path: Path,
+) -> None:
+    from opengwasdb.store.collisions import COLLISION_FILENAMES, COLLISIONS
+
+    source = copied(splice_seed, tmp_path / "legacy")
+    path = source / "manifest.json"
+    manifest = json.loads(path.read_text())
+    del manifest["provenance"]["build_inputs"][COLLISIONS]
+    manifest["format_version"] = "0.3.0"
+    path.write_text(json.dumps(manifest))
+    for name in COLLISION_FILENAMES:
+        (source / name).unlink(missing_ok=True)
+    destination = tmp_path / "drop.opengwasdb"
+    run = CliRunner().invoke(app, _command(source, destination))
+    assert run.exit_code == 0, run.output
+    assert json.loads(run.stdout)["validate"]["ok"]
+    for name in ("manifest.json", "dense/manifest.json"):
+        held = json.loads((destination / name).read_text())
+        assert held["format_version"] == "0.3.0"
+        assert COLLISIONS not in held["provenance"].get("build_inputs", {})
+    assert not any((destination / name).exists() for name in COLLISION_FILENAMES)
+
+
 def test_a_drop_records_no_attestation_it_did_not_use(spliced: dict[str, Any]) -> None:
     """A drop builds nothing against SOURCE's Variant Reference, so it uses none of the
-    `--source-record` it was handed, and its lineage records none (ADR 0109 §9, §12)."""
+    `--source-record` it was handed, and its lineage records none (ADR 0112 §9, §12)."""
     for name in ("manifest.json", "dense/manifest.json"):
         manifest = json.loads((spliced["path"] / name).read_text())
         assert manifest["provenance"]["lineage"][-1]["source_record"] is None
@@ -751,7 +775,7 @@ def test_the_proof_compares_panel_eaf_where_no_eaf_plane_is_stored(
     splice_seed: Path, spliced: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A component with no `eaf` plane still answers an imputed cell with the panel's EAF
-    (`eaf_reference`), so the cell proof compares it there too (ADR 0109 §8b)."""
+    (`eaf_reference`), so the cell proof compares it there too (ADR 0112 §8b)."""
     _without_the_answer_proof(monkeypatch)
     source = copied(splice_seed, tmp_path / "source")
     got = copied(spliced["path"], tmp_path / "got")
@@ -863,7 +887,7 @@ def test_the_answer_proof_refuses_one_kept_eaf_code_moved(
 ) -> None:
     """A drop re-derives no encoding plan, so every kept `eaf` code is carried byte for byte
     and its answer is compared exactly: one code moved, within any half-step, fails the
-    answer proof (ADR 0109 §13)."""
+    answer proof (ADR 0112 §13)."""
     got = copied(spliced["path"], tmp_path)
     plane = zarr.open_array(str(got / "dense" / "data.zarr" / "eaf"), mode="r+")
     codes = np.asarray(plane[:, 0]).astype(np.int64)
@@ -911,7 +935,7 @@ def test_the_answer_proof_refuses_an_extra_alid_on_the_spliced_axis(
 ) -> None:
     """The projection keeps only SOURCE's keys, so an ALID the spliced axis holds and no
     association names would pass unseen: the axis is held to SOURCE's under `shared_map`
-    first, length and every ALID (ADR 0109 §2). Its `by_variant` is left as it was, so a
+    first, length and every ALID (ADR 0112 §2). Its `by_variant` is left as it was, so a
     reader of the release would refuse it on open: the axis check names it first."""
     got = copied(spliced["path"], tmp_path)
     _rewrite_axis(got, lambda variants: [*variants, _moved_on(variants[-1], 1_000)])
@@ -994,7 +1018,7 @@ def test_prove_only_refuses_a_source_record(
     splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
 ) -> None:
     """A proof uses no attestation and records none, so `--source-record` is refused with
-    `--prove-only`; an ordinary drop still accepts it unused (ADR 0109 §12)."""
+    `--prove-only`; an ordinary drop still accepts it unused (ADR 0112 §12)."""
     record = tmp_path / "source-record.json"
     record.write_text(json.dumps({"attested_by": "test"}))
     result = CliRunner().invoke(app, _command(

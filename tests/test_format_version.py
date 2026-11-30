@@ -80,6 +80,16 @@ def test_the_version_this_build_completes_is_writable():
     assert store_open.check_writable_format_version("0.2.3") == "0.2.3"
 
 
+def test_registry_writer_probe_distinguishes_the_default_from_supported_stamps() -> None:
+    from opengwasdb.store import WRITTEN_FORMAT_VERSIONS
+
+    assert store_open.CURRENT_FORMAT_VERSION == "0.3.0"
+    assert "0.3.1" in WRITTEN_FORMAT_VERSIONS
+    assert store_open.check_writable_format_version("0.3.1") == "0.3.1"
+    with pytest.raises(store_format.UnsupportedFormatVersion, match="reads but cannot write"):
+        store_open.check_writable_format_version("0.3.2")
+
+
 def test_the_converter_stamps_by_the_builders_rule_and_keeps_sorted_indels():
     """#247 made the converter's target the builders' version, and #430 stamps both by
     one rule (`format_version_for`). #381 parts their output: the converter reads
@@ -90,7 +100,7 @@ def test_the_converter_stamps_by_the_builders_rule_and_keeps_sorted_indels():
     """
     from opengwasdb.store import convert
 
-    assert convert.format_version_for is store_format.format_version_for
+    assert convert.format_version_for is store_open.format_version_for
     assert convert.SOURCE_FORMAT_VERSION == "0.1.0"
 
 

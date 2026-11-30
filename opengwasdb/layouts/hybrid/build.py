@@ -27,7 +27,6 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import mkdtemp
 from typing import TYPE_CHECKING, Any
@@ -219,8 +218,7 @@ from opengwasdb.store_reader.encoding.plan import (
     EncodingMeasurements,
     StoreEncoding,
 )
-from opengwasdb.store_reader.enums import AssociationCoverage, CompletionState, PrimaryStorageLayout
-from opengwasdb.store_reader.format import format_version_for
+from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
 from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.hybrid import (
     DENSE_SUBDIR,
@@ -229,7 +227,6 @@ from opengwasdb.store_reader.hybrid import (
     dense_to_shared_path,
     misnamed_panel_rows,
 )
-from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
 from opengwasdb.variants.axis import sorted_alids
@@ -615,9 +612,9 @@ class _BuildOptions:
     association_coverage: AssociationCoverage
     admission_record: Path
     #: The sha256 of the Variant Reference and reference panel as the build read them,
-    #: None for one it was not given: `provenance.build_inputs` records them (ADR 0109 §3).
+    #: None for one it was not given: `provenance.build_inputs` records them (ADR 0112 §3).
     input_sha256: Mapping[str, str | None] = field(default_factory=dict)
-    #: The release this build is an Increment of (`--increment-of`, ADR 0109 §3).
+    #: The release this build is an Increment of (`--increment-of`, ADR 0112 §3).
     increment_of: IncrementTarget | None = None
 
 
@@ -2190,7 +2187,7 @@ def _drop_unassociated(
 
 def _record_disputes(state: CheckpointState, names: RoutedNames) -> None:
     """What the harvest found disputed, for a run resumed after the fold, which harvests
-    nothing again: the counts, and the variants the disputed keys reached (ADR 0109 §7)."""
+    nothing again: the counts, and the variants the disputed keys reached (ADR 0112 §7)."""
     write_json(state.path / RSID_CONFLICTS, names.conflicts.as_dict())
     write_json(state.path / RSID_DISPUTED, {"alids": sorted(names.reached_by_dispute)})
 
@@ -2332,7 +2329,7 @@ def _orientation_report(
     observations: Mapping[str, Mapping[str, float]], options: _BuildOptions
 ) -> EafOrientationReport:
     """The orientation check, against `--eaf-reference` or the build's consensus; an
-    Increment's against its release's EAF Baselines (ADR 0109 §3, D1)."""
+    Increment's against its release's EAF Baselines (ADR 0112 §3, D1)."""
     target = options.increment_of
     if target is None:
         return verify_eaf_orientation(
@@ -2394,7 +2391,7 @@ def _plan_joint_encoding(
     encoding = (
         StoreEncoding.decide(EncodingMeasurements(n_analyses=prepared.n_analyses, eaf=measured))
         if options.increment_of is None
-        # An Increment's plan is its release's, `eaf` exact (ADR 0109 §3, §5).
+        # An Increment's plan is its release's, `eaf` exact (ADR 0112 §3, §5).
         else options.increment_of.encoding_for(measured.has_eaf)
     )
     log.info("Encoding plan: %s", encoding.to_manifest())
@@ -3215,7 +3212,7 @@ def build_hybrid_from_vcf_manifest(
     ``gwas``, its default, because its missing cells already mean the source did not report
     the association and are what completion imputes (ADR 0064). Any other value is refused
     before a source is read. ``increment_of`` builds an Increment of that release, with
-    ``source_record`` (ADR 0109 §3, `IncrementTarget`)."""
+    ``source_record`` (ADR 0112 §3, `IncrementTarget`)."""
     options = _new_build_options(
         output_path=output_path, reference_panel=reference_panel, n_workers=n_workers,
         variant_reference=variant_reference, store_id=store_id, release_id=release_id,
@@ -3289,7 +3286,7 @@ def _input_sha256(
     variant_reference: str | Path | None, reference_panel: str | Path | None
 ) -> dict[str, str | None]:
     """The digests `provenance.build_inputs` records, taken as the build starts: the
-    files it reads, before it reads them (ADR 0109 §3)."""
+    files it reads, before it reads them (ADR 0112 §3)."""
     return {
         name: None if path is None else str(input_identity(path)["sha256"])
         for name, path in (("variant_reference", variant_reference),
@@ -3311,7 +3308,7 @@ def _increment_target(
     if eaf_reference is not None:
         raise ValueError(
             f"--eaf-reference {eaf_reference}: an Increment's EAF orientation is verified "
-            "against the release's EAF Baselines (ADR 0109 §3, D1), never another reference"
+            "against the release's EAF Baselines (ADR 0112 §3, D1), never another reference"
         )
     return IncrementTarget.open(increment_of, source_record)
 
@@ -3398,7 +3395,7 @@ def _run_checkpointed_build(
 
 def _refuse_increment_pins(options: _BuildOptions, manifest_rows: Sequence[ManifestRow]) -> None:
     """Refuse, before a source is read, an Increment build that would not be pinned to
-    its release (ADR 0109 §3): every build-time pin, setting and plan it does not share."""
+    its release (ADR 0112 §3): every build-time pin, setting and plan it does not share."""
     target = options.increment_of
     if target is None:
         return
@@ -3414,7 +3411,7 @@ def _refuse_increment_pins(options: _BuildOptions, manifest_rows: Sequence[Manif
     if found:
         raise PinError(
             f"--increment-of {target.path}: this build would not be pinned to it "
-            f"(ADR 0109 §3): {'; '.join(found)}"
+            f"(ADR 0112 §3): {'; '.join(found)}"
         )
 
 
@@ -4145,17 +4142,13 @@ def _write_hybrid_manifest(
     block = recorded_provenance(staged.path)
     if block is not None:
         provenance["ragged"] = {**provenance.get("ragged", {}), "by_variant": block}
-    manifest = StoreManifest(
+    manifest = observed_only_release_manifest(
+        PrimaryStorageLayout.HYBRID,
         encoding=encoding,
         store_id=store_id,
         release_id=release_id,
-        # No region table; indels reference first, as every build (§21.3, ADR 0079).
-        format_version=format_version_for(carries_regions=False, reference_first_indels=True),
-        primary_layout=PrimaryStorageLayout.HYBRID,
         association_coverage=association_coverage,
-        completion_state=CompletionState.OBSERVED_ONLY,
         reference_assembly=_REFERENCE_ASSEMBLY,
-        created_at=datetime.now(UTC).isoformat(),
         provenance=provenance,
     )
     staged.write_manifest(manifest)

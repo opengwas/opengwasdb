@@ -1,4 +1,4 @@
-"""Splice's `se` for an add into an `int8_residual` release (ADR 0109 §3-§5, ruling 10, #522).
+"""Splice's `se` for an add into an `int8_residual` release (ADR 0112 §3-§5, ruling 10, #522).
 
 An added Analysis is coded into SOURCE's residual SE plane rather than refused. The
 Increment carries each SE exactly, as `se_exact` (`float32`, the source's own value, beside
@@ -107,7 +107,7 @@ def se_exception_entries(record: Any) -> list[dict[str, Any]]:
         raise AddRefused(
             "provenance completion.se_exceptions is malformed: its analyses is not a list of "
             f"entries with an analysis_id and {', '.join(_COUNTED)} ({str(entries)[:80]}), so "
-            "a splice cannot carry it (ADR 0109 §4)")
+            "a splice cannot carry it (ADR 0112 §4)")
     return entries
 
 
@@ -147,7 +147,7 @@ def _refuse_unfittable(ids: Sequence[str], fits: AnalysisFits) -> None:
               if not ok and not n]
     if found:
         raise AddRefused("the release's se is int8_residual, and an added Analysis cannot "
-                         "be coded into it (ADR 0109 §3, ruling 10): " + "; ".join(found))
+                         "be coded into it (ADR 0112 §3, ruling 10): " + "; ".join(found))
 
 
 @dataclass(frozen=True)
@@ -229,7 +229,7 @@ def _refuse_gates(ids: Sequence[str], measured: _Measured, residual_range: float
     if found:
         raise AddRefused(
             f"the release's se is int8_residual at its frozen residual_range {residual_range}, "
-            "and an added Analysis fails a build's SE gate under it (ADR 0109 §3, ruling 10): "
+            "and an added Analysis fails a build's SE gate under it (ADR 0112 §3, ruling 10): "
             + "; ".join(found))
 
 
