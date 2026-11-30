@@ -103,7 +103,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026c-h151e31d_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/zarr-3.4.2-pyhc364b38_0.conda
       - pypi: ./
-      - pypi: git+https://github.com/opengwas/ogquery.git?branch=orch%2F525-cpra#52ab8b61b0e6a26ff25a024729ad3ec2622e54f9
+      - pypi: git+https://github.com/opengwas/ogquery.git?branch=orch%2F525-cpra#ac35b70325c8480bc0cc51ecb7f3c7434b527a07
       - pypi: https://files.pythonhosted.org/packages/55/0f/e7f1ff3a1cabc6c4486a7ee1b0506aedf2f5f8329760ac1f4e8032feef2b/pysam-0.24.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/b1/b2/c05ee2e07e80816548e993bfa9813208ba528d74f9de2dca9abc1343b74e/pgenlib-0.95.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
   dev:
@@ -226,7 +226,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026c-h151e31d_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/zarr-3.4.2-pyhc364b38_0.conda
       - pypi: ./
-      - pypi: git+https://github.com/opengwas/ogquery.git?branch=orch%2F525-cpra#52ab8b61b0e6a26ff25a024729ad3ec2622e54f9
+      - pypi: git+https://github.com/opengwas/ogquery.git?branch=orch%2F525-cpra#ac35b70325c8480bc0cc51ecb7f3c7434b527a07
       - pypi: https://files.pythonhosted.org/packages/55/0f/e7f1ff3a1cabc6c4486a7ee1b0506aedf2f5f8329760ac1f4e8032feef2b/pysam-0.24.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/b1/b2/c05ee2e07e80816548e993bfa9813208ba528d74f9de2dca9abc1343b74e/pgenlib-0.95.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
   report:
@@ -465,7 +465,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/wcwidth-0.8.2-pyhd8ed1ab_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/zarr-3.4.2-pyhc364b38_0.conda
       - pypi: ./
-      - pypi: git+https://github.com/opengwas/ogquery.git?branch=orch%2F525-cpra#52ab8b61b0e6a26ff25a024729ad3ec2622e54f9
+      - pypi: git+https://github.com/opengwas/ogquery.git?branch=orch%2F525-cpra#ac35b70325c8480bc0cc51ecb7f3c7434b527a07
       - pypi: https://files.pythonhosted.org/packages/55/0f/e7f1ff3a1cabc6c4486a7ee1b0506aedf2f5f8329760ac1f4e8032feef2b/pysam-0.24.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/b1/b2/c05ee2e07e80816548e993bfa9813208ba528d74f9de2dca9abc1343b74e/pgenlib-0.95.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
 packages:
@@ -4389,9 +4389,9 @@ packages:
   - ogquery[genotype]>=0.8.2.dev0,<0.9 ; extra == 'ld-build'
   - lz4>=4 ; extra == 'ld-import'
   requires_python: '>=3.12'
-- pypi: git+https://github.com/opengwas/ogquery.git?branch=orch%2F525-cpra#52ab8b61b0e6a26ff25a024729ad3ec2622e54f9
+- pypi: git+https://github.com/opengwas/ogquery.git?branch=orch%2F525-cpra#ac35b70325c8480bc0cc51ecb7f3c7434b527a07
   name: ogquery
-  version: 0.8.2.dev19+g52ab8b61b
+  version: 0.8.2.dev25+gac35b7032
   requires_dist:
   - numcodecs>=0.17
   - numpy>=2.0,<2.5

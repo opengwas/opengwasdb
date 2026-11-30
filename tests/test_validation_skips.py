@@ -29,6 +29,11 @@ RAISED = {
     ("validation/rules/associations.py", "_judge_eaf_range"): "associations.eaf_range",
     ("validation/rules/by_variant.py", "present"): "by_variant.present",
     ("validation/rules/clumps.py", "reclump"): "clumps.reclump",
+    ("validation/rules/cpra_reference.py", "ref_alt"): "variant_table.ref_alt",
+    ("validation/rules/cpra_reference.py", "indel_left_aligned"): (
+        "variant_table.indel_left_aligned"
+    ),
+    ("validation/rules/cpra_rsid.py", "_dbsnp_table"): "variant_table.rsid_dbsnp",
     ("validation/rules/variants.py", "_require_a_gap_table"): "variant_table.assembly_gap",
     ("validation/rules/variants.py", "variant_aliases"): "sqlite.variant_aliases",
 }
@@ -46,6 +51,8 @@ STOPPED = {
     "by_variant.provenance",
     "by_variant.sample",
     "hybrid.overflow_associated",
+    # `variant_table.ref_alt` not run (no Byte Genome): the indel rule runs exactly when it does.
+    "variant_table.indel_left_aligned",
 }
 
 

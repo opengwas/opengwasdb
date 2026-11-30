@@ -12,7 +12,6 @@ import pytest
 from pyliftover import LiftOver
 
 from opengwasdb.build.liftover import lifted_rows
-from opengwasdb.ld.build.importing.lift import SourceVariant, _mapped
 from opengwasdb.variants.span_lift import (
     ALLELE_SPAN,
     CONTIG_OR_STRAND,
@@ -101,11 +100,12 @@ def test_a_span_across_two_chain_blocks_is_not_placed(tmp_path: Path) -> None:
     assert list(lifted) == [inside]
     assert lifted[inside].position == 1_100
 
-    rows = [SourceVariant(0, "1", 999, "A" * 9, "C" * 9, 0.1),
-            SourceVariant(1, "1", 1_100, "AC", "GT", 0.1)]
-    # The LD import's span is 0-based, and an unmapped base names no place.
-    assert _mapped(rows[0], engine) == "liftover_missing_or_ambiguous"
-    assert _mapped(rows[1], engine) == (1_099, "+")
+    # The LD import places a span by the same block rule (#462): both ends in one block.
+    from opengwasdb.variants.span_lift import pyliftover_blocks, span_in_one_block
+
+    blocks = pyliftover_blocks(engine)
+    assert span_in_one_block(blocks, "chr1", 999, 9) is None
+    assert span_in_one_block(blocks, "chr1", 1_100, 2) == ("1", 1_100, "+")
 
 
 @pytest.mark.parametrize(

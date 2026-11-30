@@ -101,6 +101,15 @@ def oriented() -> tuple[npt.NDArray[np.str_], npt.NDArray[np.float64]]:
     return names, np.array([1.0 if o.a1_is_alt else -1.0 for o in found])
 
 
+def cpras(rows: npt.ArrayLike) -> list[str]:
+    """Each Test Panel row's CPRA: its pvar's `chrom:pos:REF:ALT`, since every record of the Test
+    Panel is already normal and its REF is GRCh38's (and the panel genome's, `panel_genome`). A
+    build at LD Store format 0.3.0 keys it so, and signs r for ALT, the reference r's own sign."""
+    v = panel_data().variants()
+    at = np.atleast_1d(np.asarray(rows, dtype=np.int64))
+    return [f"{v.chrom[i]}:{v.pos[i]}:{v.ref[i]}:{v.alt[i]}" for i in at]
+
+
 def alids(rows: npt.ArrayLike) -> list[str]:
     names, _ = oriented()
     return [str(name) for name in names[np.atleast_1d(np.asarray(rows, dtype=np.int64))]]
@@ -132,19 +141,28 @@ class Pairs:
 
 
 @cache
-def reference(k: int = K) -> Pairs:
+def reference(k: int = K, *, signed_for: str = "a1") -> Pairs:
+    """The reference pairs at k, r signed for each row's A1 (a sorted store's sign, the Test
+    Store's) or, with `signed_for="alt"`, for its ALT (a CPRA store's, every build's)."""
     ref = panel_data().reference_r(k)
     _, sign = oriented()
+    if signed_for == "alt":
+        sign = np.ones_like(sign)
+    elif signed_for != "a1":
+        raise ValueError(f"signed_for is 'a1' or 'alt', not {signed_for!r}")
     pos = panel_data().variants().pos.astype(np.int64)
     i, j = ref.row_i.astype(np.int64), ref.row_j.astype(np.int64)
     return Pairs(i, j, pos[j] - pos[i], ref.r * sign[i] * sign[j])
 
 
 @cache
-def reference_matrix(k: int, rows: tuple[int, ...]) -> npt.NDArray[np.float64]:
+def reference_matrix(
+    k: int, rows: tuple[int, ...], signed_for: str = "a1"
+) -> npt.NDArray[np.float64]:
     """The reference r among Test Panel `rows`, in that order: 1 on the diagonal, NaN for a
-    pair the reference does not hold (more than 10 Mb apart, or across chromosomes)."""
-    ref = reference(k)
+    pair the reference does not hold (more than 10 Mb apart, or across chromosomes); signed as
+    `reference` signs it."""
+    ref = reference(k, signed_for=signed_for)
     where = np.full(len(panel_data().variants().pos), -1, dtype=np.int64)
     where[list(rows)] = np.arange(len(rows))
     a, b = where[ref.row_i], where[ref.row_j]

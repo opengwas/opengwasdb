@@ -2,6 +2,11 @@
 
 Formerly ogld ADR 0003.
 
+> **Superseded for LD Store format 0.3.0 by [ADR 0111](0111-ld-stores-take-the-cpra-identity.md)
+> (29 Nov 2026, #462).** A build or import now keys a variant by its CPRA, formed by ogquery's
+> `to_cpra`, and signs r for ALT; the sorted spelling below stays the identity of LD Stores 0.1.0
+> and 0.2.0, which are still read and validated by it.
+
 > **Superseded in part by [ADR 0108](0108-indel-alids-are-normalised-against-the-release-assembly.md)
 > (27–28 Nov 2026, issues #479 and #517).** The section "Trimming and left alignment:
 > the engine does neither" is superseded: under ADR 0108 an indel's key is trimmed and

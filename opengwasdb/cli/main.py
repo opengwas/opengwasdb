@@ -604,7 +604,29 @@ _VALIDATE_SEED_OPTION = typer.Option(
     "--fidelity-seed",
     help=(
         "Seed of the sample of Analyses clumps.reclump re-clumps, given --ld-store "
-        "(spec §20.0); 0 unless given."
+        "(spec §20.0), of the rows variant_table.ref_alt and variant_table.indel_left_aligned "
+        "read against --byte-genome, and of those variant_table.rsid_dbsnp reads against "
+        "--dbsnp (§20.0a); 0 unless given."
+    ),
+)
+_VALIDATE_BYTE_GENOME_OPTION = typer.Option(
+    None,
+    "--byte-genome",
+    help=(
+        "The Byte Genome a 0.4.0 release's CPRAs were formed against (spec §20.1): given, "
+        "variant_table.ref_alt checks a sample of the release's REFs against it and "
+        "variant_table.indel_left_aligned a sample of its indels; without it both are "
+        "recorded as not run. A Byte Genome whose sequence digest is not the release's "
+        "fails the rule. A release before 0.4.0 is not judged by either."
+    ),
+)
+_VALIDATE_DBSNP_OPTION = typer.Option(
+    None,
+    "--dbsnp",
+    help=(
+        "The derived dbSNP table (`derive-dbsnp-rsids`) a 0.4.0 release's rsids were joined "
+        "from (spec §20.0a): given, variant_table.rsid_dbsnp checks a sample of them "
+        "against it; without it the rule is recorded as not run."
     ),
 )
 
@@ -654,6 +676,8 @@ def validate_command(
     ld_store: list[str] | None = _VALIDATE_LD_STORE_OPTION,
     fidelity_seed: int = _VALIDATE_SEED_OPTION,
     ld_store_y: list[str] | None = _LD_STORE_Y_OPTION,
+    byte_genome: Path | None = _VALIDATE_BYTE_GENOME_OPTION,
+    dbsnp: Path | None = _VALIDATE_DBSNP_OPTION,
 ) -> None:
     """Validate a local Store Release."""
 
@@ -661,6 +685,7 @@ def validate_command(
     result = validate_store(
         store_path, n_workers=n_workers, ld_stores=_given_mapping(ld_store, "--ld-store"),
         fidelity_seed=fidelity_seed, ld_stores_y=_given_mapping(ld_store_y, "--ld-store-y"),
+        byte_genome=byte_genome, dbsnp=dbsnp,
     )
     if output_format is ReportFormat.json:
         # `findings` names the rule behind each record, and the skips beside the

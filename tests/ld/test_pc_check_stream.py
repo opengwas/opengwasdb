@@ -14,8 +14,10 @@ from typing import Final
 
 import numpy as np
 import numpy.typing as npt
+import panel_genome
 import pytest
 import testdata
+from ogquery.genome import ByteGenome
 
 from opengwasdb.ld.build import passes, pc_check
 from opengwasdb.ld.build.variant_set import Settings, variant_set
@@ -209,7 +211,8 @@ def test_the_build_s_pass_reads_windows_and_finds_the_whole_scan(
         return real(self, rows)
 
     monkeypatch.setattr(Genotypes, "rows", spy)
-    settings = Settings("test-panel", 20, None, True, threads=3)
+    genome = ByteGenome.open(panel_genome.genome_for((panel.pgen,)))
+    settings = Settings("test-panel", 20, None, True, threads=3, genome=genome)
     found = variant_set(plan.filesets, settings, plan.sexes)
     assert asked, "the pass read no window"
     assert max(asked) <= thin

@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from fasta_genome import fasta_genome
+
 FIXTURE = Path(__file__).parent / "data" / "panukb"
 
 
@@ -18,6 +20,6 @@ def required_import_args(out: Path, work: Path) -> list[str]:
         str(FIXTURE / "variants.tsv"),
         "--chain",
         str(FIXTURE / "identity.chain"),
-        "--fasta",
-        str(FIXTURE / "reference.fa.gz"),
+        "--byte-genome",
+        str(fasta_genome(FIXTURE / "reference.fa.gz")),
     ]

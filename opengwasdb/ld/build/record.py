@@ -33,7 +33,7 @@ from ogquery.ld.format import (
 
 from opengwasdb.ld.build.alleles import Sexes
 from opengwasdb.ld.build.variant_set import PASSING_FILTERS
-from opengwasdb.ld.format import Conversion, Ploidy, Sourced
+from opengwasdb.ld.format import Conversion, CpraNormalFormEntry, Ploidy, Sourced
 from opengwasdb.variants.ploidy import MALE_X_CODING, NON_AUTOSOMES, X_PARS
 from opengwasdb.version import __version__
 
@@ -111,9 +111,8 @@ def variant_filters(mac_min: int, info_min: float | None, ploidy: Ploidy | None)
     }
     if ploidy is None:
         return filters
-    # ogquery's pinned VariantFilters (<0.6) has no `ploidy`; v0.7.0's has. Drop this cast when
-    # the pin moves to >= 0.7 with epic #508's run (`opengwasdb.ld.format.Ploidy`'s follow-up).
-    return cast(VariantFilters, {**filters, "ploidy": ploidy})
+    filters["ploidy"] = ploidy
+    return filters
 
 
 def ploidy_record(
@@ -228,6 +227,8 @@ class Made:
 
     dropped: dict[str, int]
     diagnostic: PcDiagnostic | None
+    #: The `cpra_normal_form` the store records: the Byte Genome's sequence digest (#462).
+    form: CpraNormalFormEntry
 
 
 def software() -> dict[str, str]:
@@ -253,4 +254,5 @@ def sourced(head: Head, adjusted: Adjustment, made: Made, build: Build) -> Sourc
         "pc_diagnostic": made.diagnostic,
         "software": software(),
         "build": build,
+        "cpra_normal_form": made.form,
     }

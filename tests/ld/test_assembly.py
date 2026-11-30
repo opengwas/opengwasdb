@@ -801,17 +801,19 @@ def test_finish_adds_what_the_store_derives_to_what_the_producer_knows(tmp_path:
         "partner_code_floor": PARTNER_FLOOR,
     }
     assert {key: written[key] for key in given} == given
+    # A sorted table's store (0.2.0) records no `cpra_normal_form`, the one key a CPRA store
+    # adds (ld-store §7; #462).
     top = list(dict.fromkeys(key.split(".")[0] for key in REQUIRED_KEYS))
-    assert list(written) == top, "ld-store §7's order"
+    assert list(written) == [key for key in top if key != "cpra_normal_form"], "§7's order"
     stored = StoreReader.open(tmp_path / "s").provenance
     assert stored == written
 
 
 def test_sourced_and_the_derived_keys_are_provenance_split_in_two() -> None:
     top = {key.split(".")[0] for key in REQUIRED_KEYS}
-    producer = set(Sourced.__required_keys__)
+    producer = set(Sourced.__required_keys__) | set(Sourced.__optional_keys__)
     assert producer.isdisjoint(DERIVED)
-    assert producer | DERIVED == top == set(Provenance.__required_keys__)
+    assert producer | DERIVED == top == set(Provenance.__annotations__)
 
 
 def test_cuts_never_change_with_the_threads_that_made_them(tmp_path: Path) -> None:

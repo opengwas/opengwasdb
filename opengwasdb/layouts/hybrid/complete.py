@@ -78,6 +78,7 @@ from opengwasdb.store.open import (
     OpenGWASDBStore,
     StagedRelease,
     check_writable_format_version,
+    declares_cpra_normal_form,
     open_store,
 )
 from opengwasdb.store_reader.associations import Cells, CsrReader, DenseGridReader, Status
@@ -176,6 +177,7 @@ def _open_observed_hybrid_source(source_path: Path) -> StoreManifest:
         check_writable_format_version(src_manifest.format_version, source=where),
         carries_regions=src_manifest.regions is not None,
         source=where,
+        carries_cpra_normal_form=declares_cpra_normal_form(src_manifest),
     )
     if src_manifest.primary_layout is not PrimaryStorageLayout.HYBRID:
         raise ValueError(

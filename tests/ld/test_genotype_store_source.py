@@ -25,10 +25,11 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+import build_fixtures
 import genotype_fixture as fixture
 import numpy as np
+import panel_genome
 import zarr
-from store_copies import arrays
 from test_store_k0_source import blob_id
 
 from opengwasdb.ld.cli import main
@@ -155,45 +156,36 @@ def _recipe_arguments(tree: Path) -> list[str]:
     return arguments
 
 
-def test_this_repository_s_build_writes_the_committed_store(tmp_path: Path) -> None:
-    """Built from the inputs at their recorded mtime, with the recipe's own command: the same files,
-    the same bytes in each (the ALID companion's manifest apart, which hashes the root document),
-    the same arrays in the compressed chunks, and the same root document but for the run's
-    record."""
+def test_this_repository_s_build_writes_the_committed_store_at_the_cpra_identity(
+    tmp_path: Path,
+) -> None:
+    """Built from the inputs at their recorded mtime, with the recipe's own command and the Byte
+    Genome its records imply: the committed store is Genotype Store 0.1.0, keyed by sorted ALID
+    with r signed for A1, and a build now writes 0.2.0, keyed by CPRA with r signed for ALT
+    (#462). So the two hold the same genotype arrays but `sign`, which is +1 for every row here and
+    each row's A1 sign there, and the same rows, whose keys are the committed ALIDs' CPRAs."""
     for name in fixture.BUILT_FROM:
         shutil.copy2(fixture.TEST_PANEL / name, tmp_path / name)
     fixture.pin_mtimes(tmp_path, fixture.recorded_mtime_ns(fixture.COMMITTED))
-    assert main(_recipe_arguments(tmp_path)) == 0
+    genome = panel_genome.genome_for((tmp_path / "panel.pgen",))
+    assert main([*_recipe_arguments(tmp_path), "--byte-genome", str(genome)]) == 0
 
     committed, built = fixture.COMMITTED, tmp_path / fixture.COMMITTED.name
-    was, now = _companion(committed).name, _companion(built).name
-    assert {f.replace(was, now) for f in _files(committed)} == _files(built), "the same files"
-
-    for name in sorted(_files(committed) - {"zarr.json"}):
-        other = built / name.replace(was, now)
-        if name.endswith(f"alid_mmap/{was}/manifest.json") or "/c/" in name:
-            continue  # the companion's manifest hashes the root; chunks are compared as arrays
-        if name.startswith("genotypes/") and name.endswith(".npy"):
-            _same_array(np.load(committed / name), np.load(other), name)
-        else:
-            assert (committed / name).read_bytes() == other.read_bytes(), name
-    mine, yours = (dict(arrays(zarr.open_group(root, mode="r"))) for root in (committed, built))
-    assert mine.keys() == yours.keys() and mine, "the same arrays, and some"
-    for key in mine:
-        _same_array(np.asarray(mine[key][...]), np.asarray(yours[key][...]), key)
-    documents = [json.loads((root / "zarr.json").read_text("utf-8")) for root in (committed, built)]
-    _same_document(documents[0], documents[1])
-    # What the rebuilt root records for each float64 array is that array's own SHA-256.
-    for name in FLOAT_ARRAYS:
-        recorded = documents[1]["attributes"]["genotype_store"]["arrays"][name]["sha256"]
-        assert (
-            recorded
-            == hashlib.sha256((built / "genotypes" / f"{name}.npy").read_bytes()).hexdigest()
+    record = json.loads((built / "zarr.json").read_text("utf-8"))["attributes"]["genotype_store"]
+    assert record["format_version"] == "0.2.0"
+    assert record["cpra_normal_form"]["signed_for"] == "alt"
+    for name in ("pgen_row", "fileset", "projection", "norm", "basis"):
+        _same_array(
+            np.load(committed / "genotypes" / f"{name}.npy"),
+            np.load(built / "genotypes" / f"{name}.npy"),
+            name,
         )
-    manifests = [
-        json.loads((_companion(root) / "manifest.json").read_text("utf-8"))
-        for root in (committed, built)
-    ]
-    for manifest in manifests:
-        manifest.pop("sources")
-    assert manifests[0] == manifests[1]
+    was = np.load(committed / "genotypes" / "sign.npy")
+    now = np.load(built / "genotypes" / "sign.npy")
+    assert (was < 0).sum() > 100, "the committed store negates the rows whose A1 is REF"
+    assert (now == 1).all(), "a CPRA store negates nothing: the dosages count ALT"
+    rows = np.load(committed / "genotypes" / "pgen_row.npy")
+    keys = zarr.open_group(built, mode="r")["variants/cpra"]
+    assert np.asarray(keys[...]).tolist() == build_fixtures.cpras(rows)
+    assert (built / "variants" / "cpra_index").is_dir()
+    assert (built / "variants" / "cpra_mmap").is_dir()

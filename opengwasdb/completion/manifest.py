@@ -21,7 +21,7 @@ from typing import Any
 
 from opengwasdb.completion.block import COMPLETION_METHOD
 from opengwasdb.completion.ld_panel import PanelIdentity
-from opengwasdb.store.open import completed_format_version
+from opengwasdb.store.open import completed_manifest_version
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.enums import CompletionState
 from opengwasdb.store_reader.manifest import StoreManifest
@@ -124,9 +124,7 @@ def completed_release_manifest(
         release_id=release_id or f"{source_manifest.release_id}-completed",
         # The source's features and the count every completion records: a 0.2.2
         # source completes to 0.2.3 (issue #338, ADR 0068).
-        format_version=completed_format_version(
-            source_format_version, carries_regions=source_manifest.regions is not None
-        ),
+        format_version=completed_manifest_version(source_format_version, source_manifest),
         primary_layout=source_manifest.primary_layout,
         association_coverage=source_manifest.association_coverage,
         completion_state=CompletionState.REFERENCE_COMPLETED,
