@@ -549,16 +549,17 @@ def _sorted_deletion(line: str, *, source_alid: str | None = None) -> str:
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
-def test_a_build_is_0_2_3_and_passes_the_indel_order_rule(tmp_path, layout: str) -> None:
-    """Every build spells an indel reference first, so stamps 0.2.2 or later -- 0.2.3,
-    as it also counts what it left out for an SE above 65,504 (spec §21.3) -- and is
-    held to the rule (ADR 0079)."""
+def test_a_build_uses_the_minimum_0_3_stamp_and_passes_the_indel_order_rule(
+    tmp_path, layout: str,
+) -> None:
+    """Both 0.3 formats spell indels reference first and are held to ADR 0079's rule."""
     from opengwasdb.store.open import open_store
     from opengwasdb.validation.validate import validate_store
 
     store = _observed_deletion_store(tmp_path, layout)
     assert DELETION_AT_950000 in _alids_at_950000(store), "the fixture must hold the deletion"
-    assert open_store(store).manifest.format_version == "0.3.0"
+    stamp = "0.3.1" if layout == "hybrid" else "0.3.0"
+    assert open_store(store).manifest.format_version == stamp
 
     result = validate_store(store, rules={"variant_table.indel_order"})
 
