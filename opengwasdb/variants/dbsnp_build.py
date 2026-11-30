@@ -85,6 +85,13 @@ def _require_source_identity(
                 f"but source provenance.dbsnp names {recorded!r}"
             )
 
+    for field in ("build", "reference", "table"):
+        if source.get(field) != identity[field]:
+            raise dbsnp.DbsnpError(
+                f"{path}: the dbSNP table's {field} is {identity[field]!r}, "
+                f"but source provenance.dbsnp names {source.get(field)!r}"
+            )
+
 
 @dataclass(frozen=True)
 class BuildDbsnp:

@@ -240,6 +240,10 @@ _BYTE_GENOME_OPTION: Any = typer.Option(
         "verifies the genome before reading a source. Without it the build writes 0.3.0."
     ),
 )
+_BUILD_DBSNP_OPTION = Annotated[
+    Path | None,
+    typer.Option("--dbsnp", help="Derived dbSNP rsid table, required with --byte-genome."),
+]
 _BUILD_DENSE_MANIFEST_OPTION: Any = typer.Option(
     ..., help="Build manifest: one row per Analysis, naming its association TSV"
 )
@@ -1153,10 +1157,7 @@ def build_hybrid_command(
     on_rsid_conflict: _ON_RSID_CONFLICT_OPTION = RsidConflictPolicy.REFUSE,
     admission_record: Path = _ADMISSION_RECORD_OPTION,
     byte_genome: Path | None = _BYTE_GENOME_OPTION,
-    dbsnp: Annotated[
-        Path | None,
-        typer.Option("--dbsnp", help="Derived dbSNP rsid table, required with --byte-genome."),
-    ] = None,
+    dbsnp: _BUILD_DBSNP_OPTION = None,
 ) -> None:
     """Build a Hybrid store (Dense Component + Ragged Overflow) from a VCF manifest.
 

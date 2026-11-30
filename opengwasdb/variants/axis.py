@@ -203,14 +203,34 @@ def write_variant_axis(
     # index alone (#469), so an rsID the index cannot hold would be lost from every
     # answer while the table still showed it; a 0.4.0 axis holds no source's rsID at all.
     _refuse_rsids(series, keys, variants, rsid_by_alid)
-    if dbsnp is not None and series != CPRA_AXIS:
+    if dbsnp is None:
+        _write_axis_files(store, variants, keys, rsid_by_alid, source_alids, series)
+        if series.rsid_index:
+            _write_rsid_index(store, variants, rsid_by_alid)
+        return None
+    if series != CPRA_AXIS:
         raise ValueError("dbSNP rsids require a 0.4.0 Variant Axis")
-    names, disputed = dbsnp.lookup(keys) if dbsnp is not None else (None, 0)
+    names, disputed = dbsnp.lookup(keys)
+    _write_axis_files(store, variants, keys, rsid_by_alid, source_alids, series, dbsnp_rsids=names)
+    return dbsnp.write_indexes(store, names, disputed)
+
+
+def _write_axis_files(
+    store: Path,
+    variants: list[CanonicalVariant],
+    keys: list[str],
+    rsid_by_alid: Mapping[str, str],
+    source_alids: Sequence[str | None] | None,
+    series: AxisSeries,
+    *,
+    dbsnp_rsids: npt.NDArray[np.uint32] | None = None,
+) -> None:
+    """Write the table and key, source and position sidecars for either series."""
     sources: list[str | None] = (
         list(source_alids) if source_alids is not None else [None] * len(variants)
     )
     _write_key_sidecars(store, series, keys, sources, lambda: _write_table(
-        store, variants, rsid_by_alid, source_alids, series.header, dbsnp_rsids=names
+        store, variants, rsid_by_alid, source_alids, series.header, dbsnp_rsids=dbsnp_rsids
     ))
     # The position sidecar (format 0.3.0, #468, ADR 0105 §6): every row's position and
     # each chromosome's rows, which answer a range without tabix. It refuses rows out
@@ -221,11 +241,6 @@ def write_variant_axis(
         [variant.position for variant in variants],
         chromosome_key=chromosome_sort_key,
     )
-    if series.rsid_index:
-        _write_rsid_index(store, variants, rsid_by_alid)
-    if dbsnp is not None and names is not None:
-        return dbsnp.write_indexes(store, names, disputed)
-    return None
 
 
 def _write_key_sidecars(
