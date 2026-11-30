@@ -18,14 +18,17 @@ import os
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import zarr
+from ogquery.genome import ByteGenome
 from ogquery.ld.format import Adjustment, InputError, Provenance
+from ogquery.ld.format.identity import cpra_entry
 from threadpoolctl import threadpool_limits
 
 from opengwasdb.ld.build import diagnostic, passes, pc_check, record
 from opengwasdb.ld.build.variant_set import Chromosome, Pass, Settings, variant_set
-from opengwasdb.ld.format import FAR_BP, NEAR_BP, REncoding
+from opengwasdb.ld.format import FAR_BP, NEAR_BP, CpraNormalFormEntry, REncoding
 from opengwasdb.ld.store import StoreWriter
 
 
@@ -85,6 +88,8 @@ class BuildInputs:
       owner's ruling of 28 November 2026 (#519, D6), recorded in provenance.
     - `info_min`: the INFO floor; a pgen that carries no INFO with it set is refused,
       so a sequenced panel passes None explicitly rather than skip a filter quietly.
+    - `byte_genome`: the GRCh38 Byte Genome every record's CPRA is formed against (ADR 0108 §7),
+      with no default; its sequence digest is recorded in `cpra_normal_form` (ld-store §7).
     """
 
     pgen: tuple[Path, ...]
@@ -96,6 +101,7 @@ class BuildInputs:
     genotype_source: str
     r_scale: int
     t_partner: float
+    byte_genome: Path
     k: int = pc_check.K_TARGET
     k_min: int = pc_check.K_MIN
     mac_min: int = 20
@@ -140,6 +146,17 @@ def _check_pc_counts(k: int, k_min: int) -> None:
         raise InputError(f"k_min = {k_min} cannot exceed the target k = {k}")
 
 
+def open_genome(path: Path) -> ByteGenome:
+    """The Byte Genome at `path`, checked against its sidecar (`ByteGenome.verify`) and refused
+    unless it is GRCh38's: an LD build forms its CPRAs against it, and records its digest
+    (ld-store §2, §7; ADR 0108 §7)."""
+    genome = ByteGenome.open(path)
+    if genome.assembly != "GRCh38":
+        raise InputError(f"{path} is a Byte Genome of {genome.assembly}; an LD build needs GRCh38")
+    genome.verify()
+    return genome
+
+
 @dataclass(frozen=True)
 class _Prepared:
     """What both builders read before they write: the plan, the Variant Set, the PC Check and
@@ -149,6 +166,8 @@ class _Prepared:
     found: Pass
     chosen: passes.Choice
     chromosomes: list[Chromosome]
+    #: The `cpra_normal_form` the store records: the Byte Genome's sequence digest (ld-store §7).
+    form: CpraNormalFormEntry
 
 
 def _target(out: str | os.PathLike[str], *, threads: int) -> Path:
@@ -163,6 +182,7 @@ def _target(out: str | os.PathLike[str], *, threads: int) -> Path:
 
 def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
     """The passes an LD Store and a Genotype Store build share, in their one order."""
+    genome = open_genome(inputs.byte_genome)
     plan = passes.plan(inputs.pgen, inputs.keep, inputs.pcs if inputs.k else None, inputs.panel_id)
     settings = Settings(
         inputs.panel_id,
@@ -171,11 +191,13 @@ def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
         bool(inputs.k),
         threads,
         mac_min_haploid=inputs.mac_min_haploid,
+        genome=genome,
     )
     found = variant_set(plan.filesets, settings, plan.sexes)
     chosen = passes.choose(plan, found, inputs.k, inputs.k_min)
     chromosomes = passes.drop_flat(plan, found, chosen.covariates)
-    return _Prepared(plan, found, chosen, chromosomes)
+    form = cast(CpraNormalFormEntry, cpra_entry(genome.digest()))
+    return _Prepared(plan, found, chosen, chromosomes, form)
 
 
 def build(inputs: BuildInputs, out: str | os.PathLike[str], *, threads: int = 1) -> Provenance:
@@ -213,7 +235,7 @@ def _build(inputs: BuildInputs, target: Path, threads: int, cost: record.Cost) -
     rates = passes.chance(plan, chromosomes, chosen.covariates)
     writer = StoreWriter.create(
         target,
-        variants=passes.variants_table(chromosomes),
+        variants=passes.cpra_variants_table(chromosomes),
         encoding=inputs.encoding(),
         near_bp=NEAR_BP,
         far_bp=FAR_BP,
@@ -223,7 +245,11 @@ def _build(inputs: BuildInputs, target: Path, threads: int, cost: record.Cost) -
         compress_workers=threads,
     )
     change = passes.write_ld(writer, plan, chromosomes, chosen.covariates, threads)
-    made = record.Made(found.dropped, diagnostic.pc_diagnostic(rates, plan.samples.n, k, change))
+    made = record.Made(
+        found.dropped,
+        diagnostic.pc_diagnostic(rates, plan.samples.n, k, change),
+        prepared.form,
+    )
     return writer.finish(
         record.sourced(
             _head(inputs, plan, chromosomes),
@@ -288,7 +314,7 @@ def build_genotypes(
         chromosomes = prepared.chromosomes
         writer = SidecarWriter(
             target,
-            passes.variants_table(chromosomes),
+            passes.cpra_variants_table(chromosomes),
             chosen.covariates,
             inputs.encoding(),
             near_bp=NEAR_BP,
@@ -302,13 +328,13 @@ def build_genotypes(
                     block = prepare(
                         genotypes.rows(rows),
                         chosen.covariates,
-                        chromosome.a1_is_alt[first : first + len(rows)],
+                        chromosome.alt_sign[first : first + len(rows)],
                     )
                     writer.write(rows, chromosome.fileset, block)
         sourced = record.sourced(
             _head(inputs, plan, chromosomes),
             _adjustment(inputs, plan, chosen),
-            record.Made(found.dropped, None),
+            record.Made(found.dropped, None, prepared.form),
             cost.record(threads),
         )
         filesets = [fileset_record(f, f.pvar, target) for f in plan.filesets]

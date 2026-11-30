@@ -95,6 +95,10 @@ def v2_slice(name: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
     return _SLICES[name]
 
 
+#: The installed GRCh38 Byte Genome (#517's core slice), which every build forms CPRAs against.
+GRCH38_BYTES = Path("/data/opengwasdb/reference/grch38/GRCh38.primary.bytes")
+
+
 def pvar_rows(path: Path) -> list[list[str]]:
     lines = path.read_text().splitlines()
     return [line.split("\t") for line in lines if not line.startswith("#")]
@@ -113,6 +117,7 @@ def inputs(
         genotype_source=source,
         r_scale=r_scale,
         t_partner=0.01,
+        byte_genome=GRCH38_BYTES,
         k=10 if pcs else 0,
         info_min=None,
     )

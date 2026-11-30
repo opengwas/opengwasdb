@@ -199,3 +199,24 @@ def test_a_writer_reads_the_layout_from_the_series_not_the_current_version():
 #: The version tables as they were before #467: the package that does not know 0.3.
 _BEFORE_0_3 = {(0, 1): (0,), (0, 2): (3,)}
 
+
+
+def test_completion_of_a_0_4_0_source_is_refused_for_its_true_reason():
+    """A valid 0.4.0 release is refused by completion because completion of it is not built
+    (epic #525), never with a stamp complaint that is false of it: it does declare
+    `cpra_normal_form`."""
+    refused = pytest.raises(store_format.UnsupportedFormatVersion, match="not complete a 0.4.0")
+    with refused as raised:
+        store_open.check_writable_format_version("0.4.0", source="source release X")
+    assert "carries no cpra_normal_form" not in str(raised.value)
+    with pytest.raises(store_format.UnsupportedFormatVersion, match="not complete a 0.4.0"):
+        store_open.completed_format_version(
+            "0.4.0", carries_regions=False, carries_cpra_normal_form=True
+        )
+    # the stamp check, given the real flag, calls a 0.4.0 stamp that declares its form right
+    assert (
+        store_open.check_format_version_stamp(
+            "0.4.0", carries_regions=False, carries_cpra_normal_form=True
+        )
+        == "0.4.0"
+    )

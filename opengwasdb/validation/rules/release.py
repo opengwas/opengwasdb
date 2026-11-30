@@ -20,6 +20,7 @@ from opengwasdb.index.release_index import ReleaseIndex
 from opengwasdb.model.enums import COVERAGES_BY_LAYOUT
 from opengwasdb.store.open import (
     check_format_version_stamp,
+    declares_cpra_normal_form,
     envelope_at,
     newer_than_written,
     newer_than_written_text,
@@ -30,6 +31,7 @@ from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.format import (
     WRITTEN_FORMAT_VERSIONS,
     UnsupportedFormatVersion,
+    carries_cpra,
     carries_index_metadata,
     carries_position_sidecar,
     carries_source_alid_sidecar,
@@ -44,8 +46,8 @@ from opengwasdb.store_reader.rsid_index import (
     VARIANT_RSID_BYTES_FILENAME,
     VARIANT_RSID_ROWS_FILENAME,
 )
-from opengwasdb.store_reader.source_alid_sidecar import SOURCE_ALID_SIDECAR_FILENAMES
 from opengwasdb.store_reader.variant_axis import (
+    source_sidecar_kind,
     variant_offsets_path,
     variant_tabix_path,
     variant_table_path,
@@ -298,14 +300,17 @@ def _position_sidecar_entries(target: Target) -> list[tuple[str, Path]]:
 
 
 def _source_alid_sidecar_entries(target: Target) -> list[tuple[str, Path]]:
-    """The `source_alid` sidecar's files, from 0.3.0 (#470): a 0.3.0 release names each
-    row's `source_alid` from them, and one without them is refused, never read as none."""
-    if not carries_source_alid_sidecar(target.store.manifest.format_version):
+    """The `source_alid` sidecar's files, from 0.3.0 (#470), and from 0.4.0 the
+    `source_cpra` sidecar's under their own names (spec §21.5): a release names each row's
+    source from them, and one without them is refused, never read as none."""
+    version = target.store.manifest.format_version
+    if not carries_source_alid_sidecar(version):
         return []
     path = target.store.path
+    what = "source_cpra" if carries_cpra(version) else "source_alid"
     return [
-        (f"missing {name} — rebuild the store to generate the source_alid sidecar", path / name)
-        for name in SOURCE_ALID_SIDECAR_FILENAMES
+        (f"missing {name} — rebuild the store to generate the {what} sidecar", path / name)
+        for name in source_sidecar_kind(version).FILENAMES
     ]
 
 
@@ -352,9 +357,12 @@ def _shared_axis_entries(target: Target) -> list[tuple[str, Path]]:
     names = (
         *alid_index_kind(version).FILENAMES,
         *(POSITION_SIDECAR_FILENAMES if carries_position_sidecar(version) else ()),
-        *(SOURCE_ALID_SIDECAR_FILENAMES if carries_source_alid_sidecar(version) else ()),
-        VARIANT_RSID_BYTES_FILENAME,
-        VARIANT_RSID_ROWS_FILENAME,
+        *(source_sidecar_kind(version).FILENAMES if carries_source_alid_sidecar(version) else ()),
+        *(
+            ()
+            if carries_cpra(version)
+            else (VARIANT_RSID_BYTES_FILENAME, VARIANT_RSID_ROWS_FILENAME)
+        ),
     )
     return [
         (f"missing {name} in the Hybrid release, whose variant axis the Dense Component "
@@ -540,7 +548,9 @@ def format_stamp(target: Target) -> list[str]:
     manifest = target.store.manifest
     try:
         check_format_version_stamp(
-            manifest.format_version, carries_regions=manifest.regions is not None
+            manifest.format_version,
+            carries_regions=manifest.regions is not None,
+            carries_cpra_normal_form=declares_cpra_normal_form(manifest),
         )
     except UnsupportedFormatVersion as exc:
         return [str(exc)]

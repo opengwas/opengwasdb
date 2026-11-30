@@ -146,3 +146,25 @@
 - **One switch.** `build.cpra_build.switched_build(byte_genome, variant_reference)` opens
   and verifies the genome and checks the reference's version for every builder, and
   carries the one `TEMPORARY (epic #525)` marker (`build_vcf._switch` is gone).
+- **`validate` judges a 0.4.0 release** by spec §20.0a, which now sits in §20.0's table:
+  `manifest.cpra_normal_form`, `.reference_sequence`, `.cpra_admission` and `.dbsnp`, and
+  `variant_table.cpra_sidecar`, `.source_cpra_sidecar`, `.cpra_shape`, `.cpra_unique`,
+  `.source_cpra`, `.ref_alt`, `.indel_left_aligned` and #524's `.rsid_integer_index`,
+  `.rsid_alias_index` and `.rsid_dbsnp`. The 0.3 rules that name an ALID, a `source_alid` or
+  a string rsID are not judged on 0.4.0; 0.2 and 0.3 releases are judged as before. A 0.4.0
+  release's closed envelope holds the `variant_cpra_*` and `variant_source_cpra_*` files
+  and never the ALID names. `validate --byte-genome PATH` runs the sampled REF and
+  left-alignment checks (1,000,000 rows, 100,000 indels, seeded by `--fidelity-seed`);
+  `validate --dbsnp PATH` runs `variant_table.rsid_dbsnp`; without either, its rules are
+  recorded as not run. The validator opens a release without the Store Reader's refusal of
+  its `cpra_normal_form` declarations, so each fault is reported by its own rule rather than
+  by `manifest.loads`. A release stamped 0.4.0 without `cpra_normal_form`, or an earlier one
+  carrying it, fails `manifest.format_stamp`. A 0.4.0 release the builders write today, with
+  no rsid index yet, fails `manifest.dbsnp`, `variant_table.rsid_integer_index` and
+  `variant_table.rsid_alias_index` until #524's stage B writes it.
+- **`validate` review fixes (round 1).** `manifest.cpra_normal_form` is ogquery's parser's
+  verdict, so a 0.4.0 manifest on GRCh37 fails it; `variant_table.cpra_unique` is exact over
+  the whole table, not per block; `variant_table.rsid_alias_index` fails when the rsid index
+  it checks against is absent; `manifest.dbsnp` runs after `manifest.reference_sequence`.
+  Reference Completion of a 0.4.0 source is refused saying it is not built yet, not with a
+  false stamp complaint. Spec §20.1 gains `--dbsnp` and drops "specified for 0.4.0".

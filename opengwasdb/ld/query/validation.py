@@ -42,4 +42,4 @@ def _validate(location: str | os.PathLike[str], *, threads: int) -> dict[str, li
                 ]
             }
         return genotypes.validate_sidecar(Path(location), root, record, threads=threads)
-    return validate_group(root, kinded.record(), threads=threads)
+    return validate_group(root, kinded.record(), threads=threads, kind=kinded.kind)
