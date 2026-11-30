@@ -57,10 +57,12 @@ from opengwasdb.completion.ld_panel import (
     BlockPlacement,
     LDBlock,
     PanelIdentity,
+    PanelIndelReference,
     PanelPlacement,
     PanelSource,
     SharedEndpoint,
     check_panel_has_chromosomes,
+    open_panel_indel_reference,
     panel_key_variant,
     shared_endpoints,
 )
@@ -165,7 +167,7 @@ class _BlockTask:
     #: Each assigned Analysis's regions: only its variants inside one are filled or counted.
     regions: dict[int, tuple[Region, ...]]
     #: How the plan's read of the block placed its rows, which the worker's must repeat.
-    placement: BlockPlacement
+    placement: BlockPlacement | None
     #: Per Analysis, the variants at this block's end the next block owns.
     ceded: dict[int, frozenset[str]] = field(default_factory=dict)
     prepared_path: Path | None = None
@@ -313,9 +315,11 @@ def _run_block(task: _BlockTask) -> checkpoint.BlockCompletionResult | None:
     """Complete one LD block for the Analyses one of whose regions it overlaps."""
     prepared = None if task.prepared_path is None else read_prepared_block(task.prepared_path)
     regional = None if prepared is None else block_region_positions(prepared)
+    reader = _make_reader(task)
+    if task.placement is not None:
+        reader = read_as_planned(task.placement, reader)
     result = run_block(
-        task.tsv_path, task.thresh, task.min_cor, task.region_cap_bp,
-        read_as_planned(task.placement, _make_reader(task)),
+        task.tsv_path, task.thresh, task.min_cor, task.region_cap_bp, reader,
         ceded=lambda analysis: task.ceded.get(analysis, frozenset()),
         outside=lambda analysis, positions: _outside(
             task, analysis, positions if regional is None else regional
@@ -837,6 +841,7 @@ def _scan_block_maps(
     blocks_of: dict[int, list[LDBlock]],
     ld_dir: Path,
     ancestry: str,
+    indel_reference: PanelIndelReference | None,
 ) -> _BlockPlan:
     """Map every imputable Analysis to the LD blocks its regions overlap and build
     the `_BlockPlan` Phase 2 runs and Phase 3 resolves: the block -> Analysis
@@ -883,15 +888,16 @@ def _scan_block_maps(
         ),
         endpoints=shared_endpoints(planned),
         block_placement=placement.blocks,
-        panel_placement=_logged_placement(placement, ld_dir, ancestry),
+        panel_placement=_logged_placement(placement, ld_dir, ancestry, indel_reference),
     )
 
 
 def _logged_placement(
-    placement: PanelPlacement, ld_dir: Path, ancestry: str
+    placement: PanelPlacement, ld_dir: Path, ancestry: str,
+    indel_reference: PanelIndelReference | None,
 ) -> dict[str, dict[str, object]]:
     placement.log(ld_dir, ancestry)
-    return placement.record()
+    return placement.record(indel_reference)
 
 
 def _region_panel_alids(
@@ -934,11 +940,13 @@ def _plan_blocks(
         f"impute; {n_imputable - len(regions):,} have none and are carried observed-only"
     )
     print("Scanning the LD blocks the regions overlap + new panel variants...")
-    found = region_blocks(
-        regions, ld_dir, ancestry, genome=None if genome is None else genome.handle,
-        prepared_dir=prepared_dir,
-    )
-    plan = _scan_block_maps(state, source, regions, found.blocks, ld_dir, ancestry)
+    reference = nullcontext() if genome is None else open_panel_indel_reference(ld_dir / ancestry)
+    with reference as indels:
+        found = region_blocks(
+            regions, ld_dir, ancestry, genome=None if genome is None else genome.handle,
+            prepared_dir=prepared_dir, indel_reference=indels,
+        )
+        plan = _scan_block_maps(state, source, regions, found.blocks, ld_dir, ancestry, indels)
     plan.uncovered = tuple(r.region_id for r in found.uncovered)
     plan.prepared_dir = prepared_dir
     print(_uncovered_line(plan.uncovered))
@@ -1047,7 +1055,7 @@ def _run_pending_blocks(
                     checkpoint_path=ckpt_path,
                     chromosome=plan.block_chromosome[block_id],
                     regions={i: plan.regions[i] for i in plan.block_to_analyses[block_id]},
-                    placement=plan.block_placement[tsv_path],
+                    placement=plan.block_placement.get(tsv_path),
                     ceded=plan.ceded(block_id),
                     prepared_path=None if plan.prepared_dir is None else prepared_block_path(
                         plan.prepared_dir, tsv_path

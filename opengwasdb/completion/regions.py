@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,7 +39,12 @@ import numpy as np
 from ogquery.cpra import ReferenceSequence
 
 from opengwasdb.completion.block import panel_positions
-from opengwasdb.completion.ld_panel import LDBlock, list_all_blocks, open_panel_indel_reference
+from opengwasdb.completion.ld_panel import (
+    LDBlock,
+    PanelIndelReference,
+    list_all_blocks,
+    open_panel_indel_reference,
+)
 from opengwasdb.completion.prepared_panel import cpra_blocks
 from opengwasdb.model.analyses import Analysis
 from opengwasdb.model.ld_panel_files import list_chromosomes
@@ -252,6 +258,7 @@ class RegionBlocks:
 def region_blocks(
     regions: Mapping[int, Sequence[Region]], ld_dir: str | Path, ancestry: str,
     *, genome: ReferenceSequence | None = None, prepared_dir: Path | None = None,
+    indel_reference: PanelIndelReference | None = None,
 ) -> RegionBlocks:
     """Per Analysis, the LD blocks whose extent overlaps one of its regions, in panel order.
 
@@ -264,7 +271,11 @@ def region_blocks(
         return _region_blocks(regions, ld_dir, ancestry, lambda chrom: list_all_blocks(
             ld_dir, ancestry, chrom,
         ))
-    with open_panel_indel_reference(Path(ld_dir) / ancestry) as indels:
+    reference = (
+        open_panel_indel_reference(Path(ld_dir) / ancestry)
+        if indel_reference is None else nullcontext(indel_reference)
+    )
+    with reference as indels:
         return _region_blocks(regions, ld_dir, ancestry, lambda chrom: cpra_blocks(
             prepared_dir, Path(ld_dir), ancestry, chrom, genome, indel_reference=indels,
         ))
