@@ -691,13 +691,10 @@ def test_hybrid_completion_refuses_the_wrong_genome_before_replacing_a_release(
     study: tuple[Path, Path, Path, Path], tmp_path: Path, provide_genome: bool,
 ) -> None:
     from opengwasdb.completion.genome import ByteGenomeNotTheSources, ByteGenomeRequired
-    from tests.test_cpra_completion import _different_genome
+    from tests.test_cpra_completion import _different_genome, _old_destination
 
     src = _build_hybrid(tmp_path, study)
-    dest = tmp_path / "existing"
-    dest.mkdir()
-    previous = dest / "previous"
-    previous.write_bytes(b"previous release")
+    dest = _old_destination(tmp_path / "existing")
     args = ["complete-hybrid", str(src), str(dest), "--ld-panel", str(tmp_path / "unused")]
     args.append("--overwrite")
     if provide_genome:
@@ -707,7 +704,7 @@ def test_hybrid_completion_refuses_the_wrong_genome_before_replacing_a_release(
     result = CliRunner().invoke(app, args)
     expected = ByteGenomeNotTheSources if provide_genome else ByteGenomeRequired
     assert isinstance(result.exception, expected)
-    assert previous.read_bytes() == b"previous release"
+    assert (dest / "previous-release").read_bytes() == b"published"
     assert before == set(tmp_path.iterdir())
     assert_values(values(src), _PANEL | _OVERFLOW)
 
@@ -717,12 +714,10 @@ def test_hybrid_completion_requires_the_sources_dbsnp_table(
     study: tuple[Path, Path, Path, Path], tmp_path: Path,
 ) -> None:
     from tests.dbsnp_writer_fixtures import dbsnp_writer_table
+    from tests.test_cpra_completion import _old_destination
 
     src = _build_hybrid(tmp_path, study)
-    dest = tmp_path / "existing"
-    dest.mkdir()
-    previous = dest / "previous"
-    previous.write_bytes(b"previous release")
+    dest = _old_destination(tmp_path / "existing")
     args = [
         "complete-hybrid", str(src), str(dest), "--ld-panel", str(tmp_path / "unused"),
         "--byte-genome", str(study[0]), "--overwrite",
@@ -736,6 +731,6 @@ def test_hybrid_completion_requires_the_sources_dbsnp_table(
     message = " ".join(mismatched.output.replace("│", " ").split())
     assert mismatched.exit_code == 2 and "source provenance.dbsnp" in message
     assert "merged SHA-256" in message
-    assert previous.read_bytes() == b"previous release"
+    assert (dest / "previous-release").read_bytes() == b"published"
     assert set(tmp_path.iterdir()) == before
     assert_values(values(src), _PANEL | _OVERFLOW)
