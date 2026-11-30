@@ -136,6 +136,25 @@ height_eur	Height EUR pilot	rs222	1	200	1:200:C:T	C	T	-6	0.119995	-0.719971	1.97
 ldl_eur	LDL EUR pilot	rs111	1	100	1:100:A:G	A	G	-6	0.199951	-1.19971	1.97e-09	.	observed
 ```
 
+For a Store Release with stored Clumps for the selected Analysis, query them with
+`opengwasdb query-top-hits STORE --analysis-id ID --clump`. With other settings, the reader
+can compute Clumps using `--ld-store LOCATION` or repeated
+`--default-ld-store ANCESTRY=LOCATION` options. `--r2` sets the r² threshold and `--kb`
+sets the window in kilobases. With `--clump`, `--limit` counts whole Clumps and
+individual rows without a lead. Results stay in genomic order.
+
+The output adds `lead_variant_index`, signed `r`, `clump_status`, `source`
+(`stored` or `computed`), and `ld_store`. TSV also includes the hit's `variant_index`
+and uses the Store format's identity columns. In format 0.4.0 it reports `ref`, `alt`
+and `cpra`, with statistics and signed r relative to ALT. Earlier formats report `alid`,
+`effect_allele` and `other_allele`.
+Both indices use the Store Release's Variant Axis, shared by both Hybrid components.
+`clump_status` is `lead`, `member`, `absent`, `ambiguous` or `imputed`. A missing lead,
+r or LD Store identity appears as `null` in JSON and `.` in TSV. The LD Store identity
+contains its name, kind, format version, sample and provenance SHA-256 digests,
+r² threshold and window in kilobases. TSV represents that identity as a JSON value
+within the field.
+
 ## Indexed Variant Subsets (fast repeated extraction)
 
 An **Indexed Variant Subset** is an optional, rebuildable Dense query index over

@@ -2397,16 +2397,45 @@ def query_top_hits_command(
     limit: int | None = typer.Option(None),
     output_format: OutputFormat = _FORMAT_OPTION,
     include_variant_info: bool = _VARIANT_INFO_OPTION,
+    analysis_id: str | None = typer.Option(None, help="Restrict the query to this Analysis"),
+    clump: bool = typer.Option(False, help="Include Clump membership for each Top Hit"),
+    ld_store: str | None = typer.Option(None, help="Explicit LD Store path or URL"),
+    default_ld_store: Annotated[
+        list[str] | None,
+        typer.Option(help="Assigned Ancestry default as ANCESTRY=LOCATION. Repeat per ancestry."),
+    ] = None,
+    r2: float | None = typer.Option(None, help="Clumping r-squared threshold"),
+    kb: float | None = typer.Option(None, help="Clumping window in kilobases"),
 ) -> None:
     """Return top-hit associations in genomic order (analysis, then variant)."""
 
+    if not clump:
+        for option, value in (
+            ("--ld-store", ld_store), ("--default-ld-store", default_ld_store or None),
+            ("--r2", r2), ("--kb", kb),
+        ):
+            if value is not None:
+                raise typer.BadParameter(f"{option} requires --clump")
+
+    defaults = _ld_store_mapping(default_ld_store, "--default-ld-store")
     query = query_store(store_path)
     try:
-        result = query.top_hits(threshold=threshold, limit=limit)
-    except UnstoredThresholdError as refused:
+        if clump:
+            from opengwasdb.cli.clumped_top_hits import emit_clumped, query_clumps
+
+            clumped = query_clumps(
+                query, analysis_id=analysis_id, threshold=threshold, limit=limit,
+                location=ld_store, defaults=defaults, r2=r2, kb=kb,
+            )
+            emit_clumped(query, clumped, output_format, include_variant_info)
+        else:
+            result = query.top_hits(
+                analysis_id=analysis_id, threshold=threshold, limit=limit,
+            )
+            _emit(query, result, output_format, include_variant_info)
+    except (UnstoredThresholdError, UnknownAnalysisError) as refused:
         typer.echo(str(refused), err=True)
         raise typer.Exit(code=1) from refused
-    _emit(query, result, output_format, include_variant_info)
 
 
 QueryFacade = StoreQuery | RaggedStoreQuery | HybridStoreQuery
