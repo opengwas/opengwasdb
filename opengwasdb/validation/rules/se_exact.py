@@ -4,10 +4,11 @@ ADR 0109 §3, #522).
 `se_exact` exists so a splice can code each added SE into an `int8_residual` release from
 the value a union build codes from, never a `float16` rounding (#355). It is right only
 where each of these holds, each a rule: only an Increment carries it (a release recording
-`provenance.increment_of`); it is `float32`, and the shape of `se`; it holds no infinite
-value; the `se` plane is its `float16` rounding, bit for bit; and the two hold an SE at
-exactly the same cells. The first three read metadata and are checks, registered before
-the association scan so its folds stand on them; the rest fold over that scan's blocks
+`provenance.increment_of`); it is `float32`, and the shape of `se`; `se` is a `float16`
+plane; it holds no infinite value; the `se` plane is its `float16` rounding, bit for bit;
+and the two hold an SE at exactly the same cells. The first four read metadata and are
+checks, registered before the association scan so its folds stand on them, each after
+only what it reads; the rest fold over that scan's blocks
 (`Block.se_exact`), so `se_exact` is read once, a block at a time, under the scan's budget.
 """
 
@@ -102,11 +103,17 @@ def _pair(block: Block) -> tuple[np.ndarray, np.ndarray]:
     return np.asarray(block.se_codes).ravel(), np.asarray(exact).ravel()
 
 
+def se_plane(target: Target) -> list[str]:
+    """`se_exact` sits beside a `float16` `se` plane only: beside a residual plane's codes
+    its cells mean nothing. Read from the declared plan alone."""
+    if not target.encoding.se.is_residual:
+        return []
+    return [f"{plan_label(target)}/{SE_EXACT}: exact SEs sit beside a float16 se plane "
+            "only, and this one is int8_residual"]
+
+
 def _not_rounded(target: Target, block: Block) -> Apart:
-    """Cells where `se` is not `float16(se_exact)`, bit for bit; none beside a residual
-    plane, which `_judge_rounded` reports whole."""
-    if target.encoding.se.is_residual:
-        return Apart()
+    """Cells where `se` is not `float16(se_exact)`, bit for bit."""
     se, exact = _pair(block)
     held = np.flatnonzero(np.isfinite(exact))
     rounded = StoreCodec(target.encoding).float16_se(exact[held]).view(np.uint16)
@@ -115,9 +122,6 @@ def _not_rounded(target: Target, block: Block) -> Apart:
 
 def _judge_rounded(target: Target, apart: Apart) -> list[str]:
     """`se` is `float16(se_exact)` wherever `se_exact` holds an SE."""
-    if target.encoding.se.is_residual:
-        return [f"{plan_label(target)}/{SE_EXACT}: exact SEs sit beside a float16 se plane "
-                "only, and this one is int8_residual"]
     if not apart.count:
         return []
     return [f"{plan_label(target)}/se: {apart.count} cell(s) where it is not the float16 of "
@@ -162,11 +166,13 @@ CHECKS: tuple[Rule, ...] = (
     # before the scan's pass would have it read alone, a second read of what it reads.
     Check(name=SHAPE, kinds=_KINDS, after=(REQUIRED, ARRAYS), when=_carries, run=shape),
     Check(name=DTYPE, kinds=_KINDS, after=(REQUIRED, ARRAYS), when=_carries, run=dtype),
+    Check(name="se_exact.se_plane", kinds=_KINDS, after=(REQUIRED,), when=_carries,
+          run=se_plane),
 )
 
 #: The value rules, folds over the association scan.
 FOLDS: tuple[Rule, ...] = (
-    Fold(name="se_exact.rounds_to_se", kinds=_KINDS, after=_FOLDS_AFTER, when=_carries,
+    Fold(name="se_exact.rounds_to_se", kinds=_KINDS, after=_FOLDS_AFTER, when=_beside_float16,
          scan=ASSOCIATIONS, zero=Apart(), measure=_not_rounded, judge=_judge_rounded),
     Fold(name="se_exact.missingness", kinds=_KINDS, after=_FOLDS_AFTER, when=_beside_float16,
          scan=ASSOCIATIONS, zero=Apart(), measure=_held_apart, judge=_judge_missingness),

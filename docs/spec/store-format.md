@@ -341,7 +341,8 @@ holds until its plan is chosen and carried by its completion, a kept fill at its
 release that carries none; a splice writes none into the release it publishes, and no
 other release holds it. A reader ignores it: `se` is the plane the plan declares.
 It is `float32`, the shape of `se`, and never infinite. Validation holds it to all of this
-(`se_exact.increment_only`, `se_exact.shape`, `se_exact.dtype`, `se_exact.rounds_to_se`,
+(`se_exact.increment_only`, `se_exact.shape`, `se_exact.dtype`, `se_exact.se_plane`,
+`se_exact.rounds_to_se`,
 `se_exact.missingness`, `se_exact.finite`, §20.0), the cell rules folding over the shared
 association scan, and a completion refuses a source whose `se_exact` and
 `se` disagree on which cells hold an SE, before it seeds a cell from it.
@@ -3501,6 +3502,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `se_exact.increment_only` | grid, sequence | check | `se_exact` appears only in an Increment, a release recording `provenance.increment_of` (§2c) |
 | `se_exact.shape` | grid, sequence | check | `se_exact` has `se`'s shape; a mismatch is reported, and the `se_exact` folds do not run (§2c) |
 | `se_exact.dtype` | grid, sequence | check | `se_exact` is `float32` (§2c) |
+| `se_exact.se_plane` | grid, sequence | check | `se_exact` sits beside a `float16` `se` plane only, read from the declared plan (§2c) |
 | `csr.segment_order` | sequence | fold | `variant_index` strictly increases within every Analysis's segment |
 | `csr.shared_rows` | sequence | fold | an Overflow's `variant_index` addresses rows of the shared variant table |
 | `hybrid.partition` | sequence | fold | no Overflow association is at a Dense Component variant |
@@ -3525,7 +3527,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `side_tables.eaf_exceptions` | grid, sequence | fold | the `eaf` exception table describes exactly the exception cells, and a plane that cannot be decoded is reported |
 | `side_tables.se_exceptions` | grid, sequence | fold | the `se` exception table describes exactly the exception cells |
 | `side_tables.se_exceptions_rounded` | grid, sequence | check | no more than 1% of the `se` exception table is a value a `float16` plane stores, which is what a plane rounded before its plan was chosen holds; an error from `format_version` 0.2.2 and a warning before it, 0.9.0's 0.2.1 included |
-| `se_exact.rounds_to_se` | grid, sequence | fold | where `se_exact` appears, `se` is a `float16` plane and each of its cells is `float16(se_exact)`, bit for bit, wherever `se_exact` is finite (§2c) |
+| `se_exact.rounds_to_se` | grid, sequence | fold | where `se_exact` appears beside a `float16` `se`, each of its cells is `float16(se_exact)`, bit for bit, wherever `se_exact` is finite (§2c) |
 | `se_exact.missingness` | grid, sequence | fold | where `se_exact` appears beside a `float16` `se`, the two hold an SE at exactly the same cells (§2c) |
 | `se_exact.finite` | grid, sequence | fold | `se_exact` holds no `±inf` (§2c) |
 | `sample_size.codes` | sequence | fold | every `n` code is a sample size or the missing code, and some cell holds a size |

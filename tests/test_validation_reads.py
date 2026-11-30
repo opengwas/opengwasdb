@@ -67,7 +67,7 @@ def _each_plane_read_once(
 
 #: The rules that hold an Increment's `se_exact`, the cell rules folds on the same scan.
 SE_EXACT_RULES = {
-    "se_exact.increment_only", "se_exact.shape", "se_exact.dtype",
+    "se_exact.increment_only", "se_exact.shape", "se_exact.dtype", "se_exact.se_plane",
     "se_exact.rounds_to_se", "se_exact.missingness", "se_exact.finite",
 }
 

@@ -614,9 +614,29 @@ def test_exact_se_is_refused_outside_an_increment(seed: Path, tmp_path: Path) ->
                      data=np.full(dense["z"].shape, np.nan, np.float32), dtype="float32")
 
     # The seed's `se` is int8_residual, beside which exact SEs mean nothing: the plane
-    # rule says so, and the cell-for-cell rules do not run on its codes.
+    # check says so, and the cell-for-cell rules do not run on its codes.
     assert _failed(_with_exact(seed, tmp_path, planted)) == {
-        "se_exact.increment_only", "se_exact.rounds_to_se"}
+        "se_exact.increment_only", "se_exact.se_plane"}
+
+
+def test_exact_se_beside_a_residual_plane_is_refused_whatever_else_fails(
+    seed: Path, tmp_path: Path
+) -> None:
+    """The plane verdict reads only the declared plan, so a defect the value rules stand
+    behind (here an `eaf_baseline` one row short) does not stop it (#522 fix round 9, 6)."""
+    from opengwasdb.store.arrays import SE_EXACT, create_array
+    from opengwasdb.store_reader.layout import ArrayRole
+
+    def planted(dense: Any, _ragged: Any) -> None:
+        create_array(dense, SE_EXACT, ArrayRole.DENSE_STATISTIC_PLANE,
+                     data=np.full(dense["z"].shape, np.nan, np.float32), dtype="float32")
+        baseline = np.asarray(dense["eaf_baseline"][:])
+        del dense["eaf_baseline"]
+        create_array(dense, "eaf_baseline", ArrayRole.PER_VARIANT, data=baseline[:-1])
+
+    failed = _failed(_with_exact(seed, tmp_path, planted))
+    assert "grid.eaf_side_lengths" in failed, failed
+    assert {"se_exact.increment_only", "se_exact.se_plane"} <= failed, failed
 
 
 @pytest.mark.parametrize(("component", "change", "rule"), [
