@@ -1033,7 +1033,7 @@ def _collided_alids(store: Path) -> list[str]:
     from opengwasdb.store.collisions import recorded
 
     opened = open_store(store)
-    record = recorded(store, opened.manifest.provenance)
+    record = recorded(opened)
     assert record is not None and record.known is None
     return [r.alid for r in opened.variant_axis(aliases=False).records()
             if r.variant_index in set(record.collided.tolist())]

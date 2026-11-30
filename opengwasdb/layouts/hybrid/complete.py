@@ -633,10 +633,11 @@ def _carry_collisions(src: Path, staged: Path, axis: _SharedAxis) -> None:
     A source that records none leaves none (spec §2c)."""
     from opengwasdb.store.collisions import CollisionRecord, recorded
 
-    record = recorded(src, open_store(src).manifest.provenance)
+    store = open_store(src)
+    record = recorded(store)
     if record is None:
         return
-    with closing(open_store(src).variant_axis(aliases=False)) as held:
+    with closing(store.variant_axis(aliases=False)) as held:
         space = release_spaces(src).variant
 
         def moved(rows: np.ndarray) -> list[int]:

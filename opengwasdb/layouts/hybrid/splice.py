@@ -269,9 +269,10 @@ class SplicePlan:
     #: ("inferred"), or for the kept rows a partial record leaves unknown ("partly
     #: inferred"); None for a drop, which merges no names.
     collisions: str | None = None
-    #: SOURCE's collision record (None where it records none) and the Increment's, read
-    #: once for the splice; None for a drop.
-    collision_records: tuple[CollisionRecord | None, CollisionRecord] | None = None
+    #: The input collision records, checked while planning. SOURCE may predate the
+    #: record, and an Increment always has a whole record.
+    source_collisions: CollisionRecord | None = None
+    increment_collisions: CollisionRecord | None = None
     #: The Increment's completion totals the manifests add to the kept ones.
     increment_counts: Mapping[str, int | None] = field(default_factory=dict)
     #: Each added Analysis's `se_coefficients` row and SE gate measurements, for an add into
@@ -410,6 +411,7 @@ def plan_splice(
     fingerprint = release_fingerprint(path)
     root = _refuse_source(path)
     _refuse_malformed_se_exceptions(path)
+    source_collisions = _as_refusal(recorded_collisions, root)
     table = _analyses_in_order(root)
     ids = tuple(row["analysis_id"] for row in table.rows)
     side = None if add is None else _added(root, table, Path(add).resolve(), drop, source_record)
@@ -421,7 +423,7 @@ def plan_splice(
         _as_refusal(refuse_fallback, table.rows, keep, side.table.rows)
     analysis_map = IndexMap.keeping(keep)
     shared_map, removed = _shared_map(root, analysis_map, None if side is None else side.path)
-    union = {} if side is None else _union(path, shared_map, side)
+    union = {} if side is None else _union(path, shared_map, side, source_collisions)
     plan = SplicePlan(
         source=path,
         source_release_id=root.manifest.release_id,
@@ -441,6 +443,7 @@ def plan_splice(
         clumped=_recorded_ld_stores(root) is not None,
         subsets=tuple(sorted(_held_subsets(path))),
         source_spaces=release_spaces(path),
+        source_collisions=source_collisions,
         n_variants_after=union.pop("n_variants_after", shared_map.n_after),
         add=side,
         **union,
@@ -488,37 +491,30 @@ def _added(
     return side
 
 
-def _union(path: Path, shared_map: IndexMap, side: AddSide) -> dict[str, Any]:
+def _union(path: Path, shared_map: IndexMap, side: AddSide,
+           source_collisions: CollisionRecord | None) -> dict[str, Any]:
     """The spliced axis after an add (§2), each side's map onto it, and the names at the
     merge (§7), whose refusals are the plan's."""
+    increment_collisions = _as_refusal(recorded_collisions, open_store(side.path))
+    if increment_collisions is None or increment_collisions.partial:
+        raise SpliceError(f"{side.path}: build_inputs records no whole source_alid_collisions")
     union = union_axis(path, shared_map.old_to_new >= 0, side.path)
-    records = _collision_records(path, side.path)
     merged = _as_refusal(
         lambda: merge_axes(
             path, side.path, union, disputed=recorded_disputes(open_store(side.path)),
             source_disputed=source_disputes(open_store(path)),
             refuse=side.pins.values["rsid_conflict_policy"] == "refuse",
-            collisions=records,
+            collisions=(source_collisions, increment_collisions),
         )
     )
     return {
-        "collisions": _collisions_label(records[0]), "collision_records": records,
+        "collisions": _collisions_label(source_collisions),
+        "increment_collisions": increment_collisions,
         "shared_map": IndexMap(union.source_map), "increment_map": union.increment_map,
         "n_variants_after": union.n_after, "added_alids": union.added_alids,
         "name_changes": tuple(merged.changes), "kept_blanks": tuple(merged.kept_blanks),
         "increment_counts": _increment_counts(side),
     }
-
-
-def _collision_records(source: Path, increment: Path) -> tuple[CollisionRecord | None,
-                                                               CollisionRecord]:
-    """SOURCE's collision record (None where it records none) and the Increment's, which
-    `plan_add` has already required whole (§7), each read once for the splice."""
-    theirs = _as_refusal(lambda: recorded_collisions(open_store(source)))
-    mine = _as_refusal(lambda: recorded_collisions(open_store(increment)))
-    if mine is None or mine.partial:
-        raise SpliceError(f"{increment}: build_inputs records no whole source_alid_collisions")
-    return theirs, mine
 
 
 def _collisions_label(source: CollisionRecord | None) -> str:
@@ -1391,9 +1387,8 @@ def _write_shared_axis(plan: SplicePlan, source: Path, staged: Path) -> None:
         raise SpliceError(f"{source}: the shared axis read {len(variants)} kept rows, the map "
                           f"{plan.shared_map.n_after}")
     write_variant_axis(staged, variants, rsids, source_alids)
-    theirs = _as_refusal(lambda: recorded_collisions(open_store(source)))
-    if theirs is not None:
-        kept_record(theirs, mapped).write(staged)
+    if plan.source_collisions is not None:
+        kept_record(plan.source_collisions, mapped).write(staged)
     dense_to_shared = np.load(dense_to_shared_path(source))
     np.save(dense_to_shared_path(staged), mapped[dense_to_shared].astype(dense_to_shared.dtype))
 
@@ -1406,13 +1401,13 @@ def _write_union_axis(plan: SplicePlan, staged: Path) -> None:
     assert plan.add is not None and plan.increment_map is not None
     union = UnionAxis(plan.shared_map.old_to_new, plan.increment_map, plan.n_variants_after,
                       plan.added_alids)
-    assert plan.collision_records is not None
-    theirs, mine = plan.collision_records
+    theirs, mine = plan.source_collisions, plan.increment_collisions
+    assert mine is not None
     merged = _as_refusal(lambda: merge_axes(
         plan.source, plan.add.path, union, disputed=recorded_disputes(open_store(plan.add.path)),
         source_disputed=source_disputes(open_store(plan.source)),
         refuse=plan.add.pins.values["rsid_conflict_policy"] == "refuse",
-        collisions=plan.collision_records,
+        collisions=(theirs, mine),
     ))
     if tuple(merged.changes) != plan.name_changes:
         raise SpliceError("the names at the merge differ from the plan's; nothing is written "

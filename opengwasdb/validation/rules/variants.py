@@ -21,14 +21,7 @@ from functools import lru_cache
 import numpy as np
 
 from opengwasdb.index.release_index import ReleaseIndex
-from opengwasdb.store.collisions import (
-    COLLIDED_FILENAME,
-    COLLISION_FILENAMES,
-    COLLISIONS,
-    KNOWN_FILENAME,
-    ROW_DTYPE,
-    entry_fault,
-)
+from opengwasdb.store.collisions import CollisionRecordError, has_record, recorded
 from opengwasdb.store_reader.alid import RSID_WIDTH, is_indexable_alid, is_indexable_rsid
 from opengwasdb.store_reader.assembly import normalise_build
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
@@ -853,77 +846,17 @@ def variant_aliases(target: Target) -> Iterator[str]:
             yield f"alias {alias!r} points to missing variant {variant_index}"
 
 
-#: Rows of a collision record read at a time: its check holds no more of it than this.
-_COLLISION_CHUNK = 1 << 20
-
-
 def _records_collisions(target: Target) -> bool:
-    """Whether the release records collisions, or holds a record's file without saying
-    so: either is judged."""
-    if not carries_source_alid_sidecar(target.store.manifest.format_version):
-        return False
-    inputs = target.store.manifest.provenance.get("build_inputs")
-    named = isinstance(inputs, dict) and COLLISIONS in inputs
-    return named or any((target.store.path / name).exists() for name in COLLISION_FILENAMES)
+    return (carries_source_alid_sidecar(target.store.manifest.format_version)
+            and has_record(target.store))
 
 
 def collisions_recorded(target: Target) -> Iterator[str]:
-    """`build_inputs.source_alid_collisions` names the collision record (spec §2c): an
-    entry of counts, and files that agree with it, each strictly ascending rows of the
-    axis; every collided row is one the `source_alid` sidecar names none for (a
-    collision is written as none, ADR 0105 §8). Read a chunk of rows at a time."""
-    inputs = target.store.manifest.provenance.get("build_inputs")
-    label = f"provenance.build_inputs.{COLLISIONS}"
-    if not isinstance(inputs, dict) or COLLISIONS not in inputs:
-        yield f"{label} is not recorded, and the release holds its file(s)"
-        return
-    entry = inputs[COLLISIONS]
-    fault = entry_fault(entry)
-    if fault:
-        yield f"{label} {fault}"
-        return
-    yield from _collision_rows(target, COLLIDED_FILENAME, entry["n_rows"], none_only=True)
-    if entry["kept_unknown"]:
-        yield from _collision_rows(target, KNOWN_FILENAME, entry["n_known"], none_only=False)
-    elif (target.store.path / KNOWN_FILENAME).exists():
-        yield f"{KNOWN_FILENAME}: held, and {label} is a whole record"
-
-
-def _collision_rows(target: Target, name: str, n_rows: int, *,
-                    none_only: bool) -> Iterator[str]:
-    """One record file against its count and the axis (`collisions_recorded`)."""
-    path = target.store.path / name
-    if not path.exists():
-        yield f"{name}: the collision record names it, and it is missing"
-        return
-    rows = np.load(path, mmap_mode="r")
-    if rows.dtype != ROW_DTYPE or rows.ndim != 1 or len(rows) != n_rows:
-        yield f"{name}: {rows.dtype} {rows.shape}, and the record names {n_rows} {ROW_DTYPE} rows"
-        return
-    state = np.asarray(_source_alid_sidecar(target).state) if none_only else None
-    yield from _judged_rows(name, rows, target.variant_axis.n_variants, state)
-
-
-def _judged_rows(name: str, rows: np.ndarray, n_variants: int,
-                 state: np.ndarray | None) -> Iterator[str]:
-    """Strictly ascending, in range, and (with `state`) at rows named no `source_alid`."""
-    from opengwasdb.store_reader.source_alid_sidecar import NONE
-
-    last, unsorted, beyond, named = -1, 0, 0, 0
-    for lo in range(0, len(rows), _COLLISION_CHUNK):
-        part = np.asarray(rows[lo : lo + _COLLISION_CHUNK], dtype=np.int64)
-        unsorted += int((np.diff(np.concatenate([[last], part])) <= 0).sum())
-        inside = part[part < n_variants]
-        beyond += len(part) - len(inside)
-        if state is not None:
-            named += int((state[inside] != NONE).sum())
-        last = int(part[-1])
-    if unsorted:
-        yield f"{name}: {unsorted} row(s) out of strictly ascending order"
-    if beyond:
-        yield f"{name}: {beyond} row(s) beyond the axis's {n_variants}"
-    if named:
-        yield f"{name}: {named} recorded collision(s) at rows whose source_alid is named"
+    """The collision record is judged by the same codec as completion and splice."""
+    try:
+        recorded(target.store)
+    except CollisionRecordError as exc:
+        yield str(exc)
 
 
 def _own_table_only(rule: Rule) -> Rule:

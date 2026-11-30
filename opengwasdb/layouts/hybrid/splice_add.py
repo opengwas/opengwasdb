@@ -626,7 +626,7 @@ def recorded_collisions(store: OpenGWASDBStore) -> CollisionRecord | None:
     records none: a release built before the record, whose collisions the merge infers.
     A present entry that is not one, `null` included, is refused, never read as absent."""
     try:
-        return recorded(store.path, store.manifest.provenance)
+        return recorded(store)
     except CollisionRecordError as exc:
         raise AddRefused(str(exc)) from exc
 

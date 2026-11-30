@@ -1756,7 +1756,7 @@ def _recorded(release: Path, alid: str) -> Path:
     from opengwasdb.store.collisions import CollisionRecord, recorded
 
     manifest = _manifest(release)
-    record = recorded(release, manifest["provenance"])
+    record = recorded(open_store(release))
     assert record is not None and record.known is None
     row = next(r.variant_index for r in _records(release) if r.alid == alid)
     grown = CollisionRecord.of([*record.collided.tolist(), row])
@@ -1770,7 +1770,7 @@ def _collided_alids(release: Path) -> set[str]:
     """The ALIDs of the rows `release`'s collision record holds."""
     from opengwasdb.store.collisions import recorded
 
-    record = recorded(release, _manifest(release)["provenance"])
+    record = recorded(open_store(release))
     assert record is not None
     rows = set(record.collided.tolist())
     return {r.alid for r in _records(release) if r.variant_index in rows}

@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,7 @@ from opengwasdb.layouts.hybrid.splice import (
 )
 from opengwasdb.layouts.hybrid.splice_proof import prove_splice
 from opengwasdb.model.analyses import write_analyses
+from opengwasdb.store.collisions import COLLIDED_FILENAME, COLLISION_FILENAMES, KNOWN_FILENAME
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.guard import ReleaseIdentity
 
@@ -249,6 +251,8 @@ def test_a_source_that_recorded_no_pins_needs_an_attestation(
         manifest["provenance"].pop("build_inputs", None)
 
     source = _edited(splice_seed, tmp_path, unrecorded)
+    for name in COLLISION_FILENAMES:
+        (source / name).unlink(missing_ok=True)
     with pytest.raises(SpliceError, match=r"SOURCE records no variant_reference_sha256.*attests"):
         plan_splice(source, add=splice_increment, drop=["a"])
     attested = {key: recorded[key] for key in PINNED} | {
@@ -754,9 +758,7 @@ def legacy(
     root = tmp_path_factory.mktemp("legacy")
     recorded = _manifest(splice_seed)["provenance"]["build_inputs"]
     source = copied(splice_seed, root)
-    manifest = _manifest(source)
-    del manifest["provenance"]["build_inputs"]
-    (source / "manifest.json").write_text(json.dumps(manifest))
+    _make_legacy(source)
     attested = {key: recorded[key] for key in PINNED} | {
         "source_assembly": "hg38", "attested_by": "the owner", "evidence": ["records/build.json"],
     }
@@ -840,9 +842,7 @@ def chained(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict
     blank, twice = list(NAMED)[1], panel_rows()[12].alid
     recorded = _manifest(splice_seed)["provenance"]["build_inputs"]
     source = _renamed(splice_seed, root / "b", {twice: "rs800000001"})
-    manifest = _manifest(source)
-    del manifest["provenance"]["build_inputs"]
-    (source / "manifest.json").write_text(json.dumps(manifest))
+    _make_legacy(source)
     attested = {key: recorded[key] for key in PINNED} | {
         "rsid_conflict_policy": "drop", "source_assembly": "hg38",
         "attested_by": "the owner", "evidence": ["records/build.json"]}
@@ -1270,10 +1270,19 @@ def test_the_observation_readers_hold_past_their_first_band(
     assert read(unobserved_edges, rows).tolist() == want[rows].tolist()
 
 
+def _make_legacy(release: Path) -> None:
+    manifest = _manifest(release)
+    del manifest["provenance"]["build_inputs"]
+    (release / "manifest.json").write_text(json.dumps(manifest))
+    for name in COLLISION_FILENAMES:
+        (release / name).unlink(missing_ok=True)
+
+
 def _record(release: Path) -> Any:
+    from opengwasdb.store import open_store
     from opengwasdb.store.collisions import recorded
 
-    return recorded(release, _manifest(release)["provenance"])
+    return recorded(open_store(release))
 
 
 def _record_alids(release: Path, rows: Any) -> set[str]:
@@ -1386,19 +1395,110 @@ def test_a_drop_keeps_the_kept_rows_collisions(splice_seed: Path, tmp_path: Path
     assert _record_alids(destination, _record(destination).collided) == {kept}
 
 
-def test_a_null_collision_record_is_refused_not_read_as_absent(
-    splice_seed: Path, splice_increment: Path, tmp_path: Path
-) -> None:
-    """Absent means a release built before the record; present and null is refused by
-    the merge's reader and by the proof's, never merged by inference (#522 fix round 11)."""
-    def blanked(manifest: dict[str, Any]) -> None:
-        manifest["provenance"]["build_inputs"]["source_alid_collisions"] = None
+def _break_collision_record(release: Path, fault: str, rows: Any = None) -> None:
+    manifest = _manifest(release)
+    inputs = manifest["provenance"]["build_inputs"]
+    entry = inputs["source_alid_collisions"]
+    path = release / COLLIDED_FILENAME
+    if fault == "orphan":
+        del inputs["source_alid_collisions"]
+    elif fault == "null":
+        inputs["source_alid_collisions"] = None
+    elif fault == "no count":
+        del entry["n_rows"]
+    elif fault == "false count":
+        entry["n_rows"] = True
+    elif fault == "wrong count":
+        entry["n_rows"] += 1
+    elif fault == "missing file":
+        path.unlink()
+    elif fault == "unreadable":
+        path.write_text("this is not a NumPy array")
+    elif fault == "unexpected known":
+        np.save(release / KNOWN_FILENAME, np.array([], dtype="<u4"))
+    elif fault == "missing known":
+        entry.update(kept_unknown=True, n_known=0)
+    else:
+        assert rows is not None
+        np.save(path, rows)
+        entry["n_rows"] = len(rows)
+    (release / "manifest.json").write_text(json.dumps(manifest))
 
-    source = _edited_one(splice_seed, tmp_path, "manifest.json", blanked)
+
+@pytest.mark.parametrize(("fault", "rows"), [
+    ("orphan", None),
+    ("null", None),
+    ("no count", None),
+    ("false count", None),
+    ("wrong count", None),
+    ("missing file", None),
+    ("unreadable", None),
+    ("unexpected known", None),
+    ("missing known", None),
+    ("shape", np.array([[0]], dtype="<u4")),
+    ("dtype", np.array([], dtype=">u4")),
+    ("descending", np.array([1, 0], dtype="<u4")),
+    ("duplicate", np.array([0, 0], dtype="<u4")),
+    ("outside axis", np.array([2**32 - 1], dtype="<u4")),
+])
+def test_a_drop_plan_refuses_a_malformed_collision_record(
+    splice_seed: Path, tmp_path: Path, fault: str, rows: Any,
+) -> None:
+    source = copied(splice_seed, tmp_path)
+    _break_collision_record(source, fault, rows)
     with pytest.raises(SpliceError, match="source_alid_collisions"):
-        plan_splice(source, add=splice_increment, drop=["a"])
+        plan_splice(source, drop=["a"])
+
+
+@pytest.mark.parametrize("side", ["source", "increment"])
+def test_an_add_plan_refuses_duplicate_collision_rows(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path, side: str
+) -> None:
+    source, increment = splice_seed, splice_increment
+    if side == "source":
+        source = damaged = copied(source, tmp_path)
+    else:
+        increment = damaged = copied(increment, tmp_path)
+    _break_collision_record(damaged, "duplicate", np.array([0, 0], dtype="<u4"))
     with pytest.raises(SpliceError, match="source_alid_collisions"):
-        splice_proof._recorded_collided(source, np.arange(3))
+        plan_splice(source, add=increment, drop=["a"])
+
+
+@pytest.mark.parametrize(("side", "fault"), [
+    ("source", "orphan"),
+    ("increment", "no count"),
+    ("staged", "wrong count"),
+])
+def test_the_proof_refuses_malformed_collision_records_it_reads_from_disk(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
+    side: str, fault: str,
+) -> None:
+    source, increment, staged = splice_seed, splice_increment, replaced["path"]
+    plan = plan_splice(source, add=increment, drop=["a"])
+    damaged = copied({"source": source, "increment": increment, "staged": staged}[side], tmp_path)
+    if side == "source":
+        plan = replace(plan, source=damaged)
+    elif side == "increment":
+        assert plan.add is not None
+        plan = replace(plan, add=replace(plan.add, path=damaged))
+    else:
+        staged = damaged
+    _break_collision_record(damaged, fault)
+    manifest = _manifest(staged)
+    with pytest.raises(SpliceError, match="source_alid_collisions"):
+        prove_splice(plan, staged, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
+
+
+def test_the_proof_detects_a_well_formed_release_missing_its_collision_record(
+    replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    staged = copied(replaced["path"], tmp_path)
+    _break_collision_record(staged, "orphan")
+    (staged / COLLIDED_FILENAME).unlink()
+    plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
+    manifest = _manifest(staged)
+    with pytest.raises(SpliceProofError, match="source_alid_collisions"):
+        prove_splice(plan, staged, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
 
 
 def test_a_legacy_source_reports_its_collisions_inferred(legacy: dict[str, Any]) -> None:
