@@ -338,14 +338,20 @@ def test_splice_refuses_an_unpinned_haploid_store(
 
 
 @pytest.mark.timeout(30)
-def test_splice_refuses_disagreement_between_components_haploid_pins(
-    haploid_source: Path, stores: dict[str, Path], tmp_path: Path,
+@pytest.mark.parametrize("key", ["ld_stores", "ld_stores_mt"])
+def test_splice_refuses_disagreement_between_components_clump_pins(
+    haploid_source: Path, stores: dict[str, Path], tmp_path: Path, key: str,
 ) -> None:
     source = copied(haploid_source, tmp_path)
     path = source / "data.zarr/top_hits/p_5e_08/clumps/default"
     attrs = zarr.open_group(str(path), mode="r+").attrs
     clumps = dict(attrs["clumps"])
-    assert set(clumps.pop("ld_stores_mt")) == {"EUR"}
+    assert set(clumps[key]) == {"EUR"}
+    if key == "ld_stores":
+        assert clumps[key]["EUR"]["provenance_sha256"] != "0" * 64
+        clumps[key]["EUR"]["provenance_sha256"] = "0" * 64
+    else:
+        del clumps[key]
     attrs["clumps"] = clumps
     destination = tmp_path / "destination"
     args = [
@@ -357,7 +363,7 @@ def test_splice_refuses_disagreement_between_components_haploid_pins(
     refused = CliRunner().invoke(app, args)
 
     assert refused.exit_code == 1, refused.output
-    assert "ld_stores_mt" in refused.stderr
+    assert key in refused.stderr
     assert "Dense Component and Ragged Overflow" in refused.stderr
     assert not destination.exists()
 

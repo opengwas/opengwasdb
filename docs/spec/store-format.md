@@ -3746,8 +3746,8 @@ Command-line validation (`ogdb validate`) and inspection (`ogdb info`) provide b
   `--ld-store-mt ANCESTRY=PATH` for the exact ancestries recorded in each of SOURCE's
   Clumps maps `ld_stores`, `ld_stores_y` and `ld_stores_mt`, respectively. Each Store
   must match its recorded identity (§18.1). An absent Y or MT map requires no flags for
-  that chromosome. SOURCE's Dense Component and Ragged Overflow must agree on the Y
-  and MT maps. The splice also requires `--indexed-subset
+  that chromosome. SOURCE's Dense Component and Ragged Overflow must agree on the
+  ancestries and Store identities in all three maps. The splice also requires `--indexed-subset
   NAME=PATH,POLICY` for each Indexed Variant Subset SOURCE carries, whose list's sha256 is
   the recorded `input_sha256` and whose POLICY is an `--overflow-only` policy (§10b). A
   drop uses no `--source-record` attestation: its lineage entry's `source_record` is

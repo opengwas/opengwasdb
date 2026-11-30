@@ -65,6 +65,7 @@ from opengwasdb.clumps import (
     HAPLOID_MT,
     HAPLOID_Y,
     ClumpRefusal,
+    MappedLDStore,
     close_haploid_ld_stores,
     close_ld_stores,
     open_all_haploid_ld_stores,
@@ -899,11 +900,12 @@ def refuse_post_inputs(
     """Require exactly SOURCE's reference maps and indexed subsets (§3, §4)."""
     root = open_store(Path(source))
     recorded = _recorded_clumping(root)
-    genome = _clumping_paths(recorded, "ld_stores", ld_stores, "--ld-store", "LD Store")
+    dense = recorded[0] if recorded is not None else None
+    genome = _clumping_paths(dense, "ld_stores", ld_stores, "--ld-store", "LD Store")
     given_haploid = {HAPLOID_Y.chromosome: ld_stores_y, HAPLOID_MT.chromosome: ld_stores_mt}
     haploid = {
         h.chromosome: _clumping_paths(
-            recorded, h.key, given_haploid[h.chromosome], h.option, h.noun
+            dense, h.key, given_haploid[h.chromosome], h.option, h.noun
         )
         for h in HAPLOID
     }
@@ -917,19 +919,28 @@ def refuse_post_inputs(
     )
 
 
-def _recorded_clumping(root: OpenGWASDBStore) -> dict[str, Any] | None:
-    """The Dense configuration used for re-clumping, with the same Y/MT pins as Overflow."""
+def _recorded_clumping(
+    root: OpenGWASDBStore,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The two Clumps configurations share ancestry keys before any Stores are opened."""
     if root.manifest.clumps is None:
         return None
     dense = _component_clump_attribute(root.path / "dense")
     overflow = _component_clump_attribute(root.path)
-    for h in HAPLOID:
-        if dense.get(h.key, {}) != overflow.get(h.key, {}):
+    for key in ("ld_stores", *(h.key for h in HAPLOID)):
+        if _clump_map(dense, key).keys() != _clump_map(overflow, key).keys():
             raise SpliceError(
                 f"{root.path}: SOURCE's Dense Component and Ragged Overflow Clumps "
-                f"disagree on {h.key}"
+                f"record different ancestries in {key}"
             )
-    return dense
+    return dense, overflow
+
+
+def _clump_map(config: Mapping[str, Any], key: str) -> dict[str, Any]:
+    entries = config.get(key, {} if key != "ld_stores" else None)
+    if not isinstance(entries, dict):
+        raise SpliceError(f"the source's Clumps must record {key} as an object")
+    return entries
 
 
 def _component_clump_attribute(path: Path) -> dict[str, Any]:
@@ -953,10 +964,7 @@ def _clumping_paths(
         if paths:
             raise SpliceError(f"{option} {', '.join(paths)}: the source has no Clumps")
         return paths
-    ancestries = recorded.get(key, {} if key != "ld_stores" else None)
-    if not isinstance(ancestries, dict):
-        raise SpliceError(f"the source's Clumps must record {key} as an object")
-    _refuse_unmatched_ancestries(ancestries.keys(), paths.keys(), option, noun)
+    _refuse_unmatched_ancestries(_clump_map(recorded, key).keys(), paths.keys(), option, noun)
     return paths
 
 
@@ -975,7 +983,7 @@ def _refuse_unmatched_ancestries(
 
 
 def _refuse_clumping_identities(
-    assembly: str, recorded: Mapping[str, Any],
+    assembly: str, recorded: tuple[dict[str, Any], dict[str, Any]],
     genome: Mapping[str, str], haploid: Mapping[str, Mapping[str, str]],
 ) -> None:
     """Use clumping's own opening rules and recomputed identities, before staging."""
@@ -983,35 +991,46 @@ def _refuse_clumping_identities(
         with ExitStack() as stack:
             opened = open_ld_stores(genome, reference_assembly=assembly)
             stack.callback(close_ld_stores, opened)
-            for ancestry, mapped in opened.items():
-                _refuse_other_identity("--ld-store", ancestry, recorded["ld_stores"][ancestry],
-                                       mapped.identity)
+            for mapped in opened.values():
+                _refuse_other_identity("ld_stores", "--ld-store", recorded, mapped)
 
             opened_haploid = open_all_haploid_ld_stores(
                 haploid, opened, reference_assembly=assembly
             )
             stack.callback(close_haploid_ld_stores, opened_haploid)
             for h in HAPLOID:
-                for ancestry, mapped in opened_haploid[h.chromosome].items():
-                    _refuse_other_identity(h.option, ancestry, recorded[h.key][ancestry],
-                                           mapped.identity)
+                for mapped in opened_haploid[h.chromosome].values():
+                    _refuse_other_identity(h.key, h.option, recorded, mapped)
     except ClumpRefusal as exc:
         raise SpliceError(str(exc)) from exc
 
 
-def _refuse_other_identity(option: str, ancestry: str, recorded: Any,
-                           given: Mapping[str, Any]) -> None:
-    """A location can change when a pinned Store is mirrored."""
-    location = f"{option} {ancestry}={given['location']}"
-    if not isinstance(recorded, dict):
+def _refuse_other_identity(
+    key: str, option: str, recorded: tuple[dict[str, Any], dict[str, Any]], mapped: MappedLDStore
+) -> None:
+    """Compare both recorded pins with the Store's identity, without its path or row tallies."""
+    ancestry = mapped.ancestry
+    location = f"{option} {ancestry}={mapped.location}"
+    dense, overflow = (config[key][ancestry] for config in recorded)
+    if not isinstance(dense, dict) or not isinstance(overflow, dict):
         raise SpliceError(f"{location}: the source's Clumps hold no identity object for {ancestry}")
-    differing = [key for key, value in given.items()
-                 if key != "location" and (key not in recorded or recorded[key] != value)]
+    differing = _identity_differences(dense, mapped.identity)
     if differing:
         raise SpliceError(
             f"{location} is not the Store the source's Clumps recorded for {ancestry}: "
             f"{', '.join(differing)} differ (ADR 0106 §4)"
         )
+    differing = _identity_differences(overflow, mapped.identity)
+    if differing:
+        raise SpliceError(
+            f"{location}: SOURCE's Dense Component and Ragged Overflow disagree on "
+            f"{key} for {ancestry}: {', '.join(differing)} differ"
+        )
+
+
+def _identity_differences(recorded: Mapping[str, Any], identity: Mapping[str, Any]) -> list[str]:
+    return [key for key, value in identity.items()
+            if key != "location" and (key not in recorded or recorded[key] != value)]
 
 
 def _subset_inputs(root: OpenGWASDBStore, given: dict[str, SubsetInput]) -> dict[str, SubsetInput]:
