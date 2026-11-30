@@ -3104,7 +3104,8 @@ first removes the `clumps` entry from every manifest of the release, so a rerun 
 part-way leaves a group no manifest declares, which `clumps.declared` fails, rather than a
 declaration of columns and arrays the new run has not finished writing. The
 `release_id` and the `format_version` do not change. The command prints one JSON object of what it did: `store`, `seconds`,
-`analyses` (in `analyses.tsv`), `clumped` (Analyses clumped), `n_loci_5e8` and `n_unclumped_5e8`
+`analyses` (in `analyses.tsv`), `clumped` (Analyses clumped), `kb` (the configured clumping window
+in kilobases), `n_loci_5e8` and `n_unclumped_5e8`
 (totals over the clumped Analyses, `null` when none was clumped, never a 0 that would claim no
 locus), `markers` (rows holding each marker, every component together), `not_clumped` (as the
 attribute records it) and `ld_stores` (each mapped ancestry's entry, without its row counts). It
