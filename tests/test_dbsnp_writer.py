@@ -80,15 +80,23 @@ def _manifest(path: Path) -> dict[str, Any]:
     return json.loads((path / "manifest.json").read_text(encoding="utf-8"))
 
 
-def test_hybrid_writes_names_from_derived_dbsnp_on_shared_axis(
-    tmp_path: Path, inputs: tuple[Path, Path, Path, Path],
-) -> None:
+@pytest.fixture(scope="module")
+def named_source(
+    tmp_path_factory: pytest.TempPathFactory, inputs: tuple[Path, Path, Path, Path],
+) -> Path:
     genome, manifest, panel, table = inputs
-    target = tmp_path / "hybrid.opengwasdb"
+    target = tmp_path_factory.mktemp("named-source") / "hybrid.opengwasdb"
     args = _build_args(target, manifest, panel, genome)
     result = CliRunner().invoke(app, [*args, "--dbsnp", str(table)])
     assert result.exit_code == 0, (result.output, result.exception)
+    return target
 
+
+def test_hybrid_writes_names_from_derived_dbsnp_on_shared_axis(
+    named_source: Path, inputs: tuple[Path, Path, Path, Path],
+) -> None:
+    genome, _manifest_path, _panel, table = inputs
+    target = named_source
     metadata = _manifest(target)
     assert metadata["format_version"] == "0.4.0"
     dense = target / "dense"
@@ -173,14 +181,10 @@ def test_hybrid_refuses_a_table_derived_on_another_sequence_before_a_source(
 ])
 def test_completion_dbsnp_admission_compares_the_source_file_hashes(
     tmp_path: Path, inputs: tuple[Path, Path, Path, Path],
-    role: str, changes: dict[str, int],
+    named_source: Path, role: str, changes: dict[str, int],
 ) -> None:
-    genome, manifest, panel, table = inputs
-    target = tmp_path / "source.opengwasdb"
-    args = _build_args(target, manifest, panel, genome)
-    result = CliRunner().invoke(app, [*args, "--dbsnp", str(table)])
-    assert result.exit_code == 0, (result.output, result.exception)
-    source = _manifest(target)["provenance"]
+    genome, _manifest_path, _panel, table = inputs
+    source = _manifest(named_source)["provenance"]
     sequence_digest = source["reference_sequence"]["digest"]
     same = BuildDbsnp.open(table, sequence_digest=sequence_digest, source_provenance=source)
     assert same.identity[role]["sha256"] == source["dbsnp"][role]["sha256"]
@@ -195,6 +199,21 @@ def test_completion_dbsnp_admission_compares_the_source_file_hashes(
     assert expected in str(raised.value) and found in str(raised.value)
 
 
+def _interrupted_build(
+    args: list[str], target: Path, monkeypatch: pytest.MonkeyPatch,
+) -> Path:
+    def stop(*_args: object) -> None:
+        raise OSError("synthetic interruption before writing the shared axis")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hybrid, "_write_shared_metadata", stop)
+        result = CliRunner().invoke(app, [*args, "--checkpoint"])
+        assert isinstance(result.exception, OSError)
+    checkpoint = checkpoint_dir_for(target)
+    assert (checkpoint / "staged").is_dir()
+    return checkpoint
+
+
 def test_resuming_hybrid_checks_table_bytes_before_adopting_the_stage(
     tmp_path: Path, inputs: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -204,15 +223,8 @@ def test_resuming_hybrid_checks_table_bytes_before_adopting_the_stage(
     target = tmp_path / "resumed.opengwasdb"
     args = [*_build_args(target, manifest, panel, genome), "--dbsnp", str(copied)]
 
-    def stop(*args: Any) -> None:
-        raise OSError("synthetic interruption before writing the shared axis")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(hybrid, "_write_shared_metadata", stop)
-        result = CliRunner().invoke(app, [*args, "--checkpoint"])
-        assert isinstance(result.exception, OSError)
-    checkpoint = checkpoint_dir_for(target)
-    assert checkpoint.is_dir() and not target.exists()
+    checkpoint = _interrupted_build(args, target, monkeypatch)
+    assert not target.exists()
 
     payload = copied / SNV_RSID
     stat = payload.stat()
@@ -237,14 +249,10 @@ def test_resuming_hybrid_checks_table_bytes_before_adopting_the_stage(
 
 
 def test_completion_dbsnp_admission_refuses_changed_build_metadata(
-    tmp_path: Path, inputs: tuple[Path, Path, Path, Path],
+    tmp_path: Path, inputs: tuple[Path, Path, Path, Path], named_source: Path,
 ) -> None:
-    genome, manifest, panel, table = inputs
-    target = tmp_path / "source.opengwasdb"
-    args = _build_args(target, manifest, panel, genome)
-    result = CliRunner().invoke(app, [*args, "--dbsnp", str(table)])
-    assert result.exit_code == 0, (result.output, result.exception)
-    source = _manifest(target)["provenance"]
+    _genome, _manifest_path, _panel, table = inputs
+    source = _manifest(named_source)["provenance"]
     assert source["dbsnp"]["build"] == "157"
 
     copied = tmp_path / "dbsnp-copy"
@@ -258,3 +266,68 @@ def test_completion_dbsnp_admission_refuses_changed_build_metadata(
             copied, sequence_digest=source["reference_sequence"]["digest"],
             source_provenance=source,
         )
+
+
+def test_hybrid_library_refuses_missing_dbsnp_before_reading_source(
+    tmp_path: Path, inputs: tuple[Path, Path, Path, Path],
+) -> None:
+    genome, _manifest_path, panel, _table = inputs
+    target = tmp_path / "refused.opengwasdb"
+    with pytest.raises(DbsnpError, match="requires --dbsnp"):
+        hybrid.build_hybrid_from_vcf_manifest(
+            tmp_path / "absent.tsv", target, variant_reference=panel, byte_genome=genome,
+            store_id="test", release_id="stage-b", checkpoint=True,
+        )
+    assert not list(tmp_path.iterdir())
+
+
+def test_resume_refuses_pre_dbsnp_cpra_checkpoint_before_mutation(
+    tmp_path: Path, inputs: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    genome, manifest, panel, table = inputs
+    target = tmp_path / "s.opengwasdb"
+    target.mkdir()
+    marker = target / "previous"
+    marker.write_bytes(b"the previous destination")
+    args = _build_args(target, manifest, panel, genome)
+    checkpoint = _interrupted_build(
+        [*args, "--dbsnp", str(table), "--overwrite"], target, monkeypatch,
+    )
+    path = checkpoint / "build_params.json"
+    params = json.loads(path.read_text(encoding="utf-8"))
+    assert params.pop("dbsnp") == str(table)
+    params["inputs"] = {
+        key: frozen for key, frozen in params["inputs"].items() if not key.startswith("dbsnp/")
+    }
+    path.write_text(json.dumps(params), encoding="utf-8")
+    before = {file: file.read_bytes() for file in checkpoint.rglob("*") if file.is_file()}
+    assert len(before) > 1
+    with pytest.raises(DbsnpError, match="requires --dbsnp"):
+        hybrid.resume_hybrid_build(checkpoint)
+    assert {file: file.read_bytes() for file in checkpoint.rglob("*") if file.is_file()} == before
+    assert list(target.iterdir()) == [marker]
+    assert marker.read_bytes() == b"the previous destination"
+
+
+def test_resume_accepts_legacy_hybrid_checkpoint_without_dbsnp(
+    tmp_path: Path, inputs: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _genome, manifest, _panel, _table = inputs
+    panel = tmp_path / "legacy-panel.txt"
+    panel.write_text("1:100003:C:T\n1:100003:G:T\n1:100009:A:G\n", encoding="utf-8")
+    target = tmp_path / "legacy.opengwasdb"
+    args = [
+        "build-hybrid", str(manifest), str(target), "--variant-reference", str(panel),
+        "--store-id", "legacy", "--release-id", "legacy",
+        "--admission-record", str(target.with_suffix(".admission")),
+    ]
+    checkpoint = _interrupted_build(args, target, monkeypatch)
+    path = checkpoint / "build_params.json"
+    params = json.loads(path.read_text(encoding="utf-8"))
+    assert params.pop("dbsnp") is None
+    path.write_text(json.dumps(params), encoding="utf-8")
+    hybrid.resume_hybrid_build(checkpoint)
+    release = _manifest(target)
+    assert release["format_version"] == "0.3.0"
+    assert "dbsnp" not in release["provenance"]
+    assert not checkpoint.exists()
