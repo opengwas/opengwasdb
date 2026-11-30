@@ -27,7 +27,7 @@ from opengwasdb.admission import AdmissionRecord, AnalysisRules, admission_recor
 from opengwasdb.admission.declared import declared_rules
 from opengwasdb.admission.duplicates import record_duplicates
 from opengwasdb.admission.rules import AdmissionCounts
-from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, switched_build
+from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, named_build
 from opengwasdb.build.eaf_orientation import (
     DEFAULT_SAMPLE_SITES,
     EafOrientationReport,
@@ -103,6 +103,7 @@ from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
 from opengwasdb.variants.axis import CPRA_AXIS
 from opengwasdb.variants.cpra import require_axis_cpras
+from opengwasdb.variants.dbsnp_build import BuildDbsnp
 from opengwasdb.variants.routing import (
     FromReference,
     RouteTable,
@@ -209,6 +210,7 @@ def build_dense_from_vcf_manifest(
     association_coverage: AssociationCoverage | str = AssociationCoverage.GWAS,
     admission_record: str | Path | None = None,
     byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> DenseBuildResult:
     """Build a Dense Observed-Only Store from a manifest of GWAS-VCF files.
 
@@ -226,36 +228,36 @@ def build_dense_from_vcf_manifest(
     ``opengwasdb.column-map`` rows (#281). ``association_coverage`` is a build input
     (issue #298) and a Dense matrix can carry only ``gwas``, its default (ADR 0064).
     ``admission_record`` is Association Admission's record (#357), beside the Store.
-    ``byte_genome`` makes the release 0.4.0 (#517, `open_cpra_build`).
+    ``byte_genome`` and its derived ``dbsnp`` table make the release 0.4.0 (#517, #524).
     """
     coverage = coverage_for_layout(association_coverage, PrimaryStorageLayout.DENSE)
-    cpra = switched_build(byte_genome, variant_reference)  # before any source is read
-    manifest_rows, rules = _manifest_and_rules(
-        manifest_path, source_reader_capability, source_assembly, column_map
-    )
-    consistency = _verify_effect_consistency(manifest_path, manifest_rows, rules, n_workers)
-    out = Path(output_path)
-    with OpenGWASDBStore.staging(out, overwrite=overwrite) as staged:
-        prepared = _prepare_axis(
-            staged, out, manifest_rows, chain_file, liftover_failure_threshold,
-            n_workers, variant_reference, rules, cpra,
+    with named_build(byte_genome, dbsnp, variant_reference) as (cpra, naming):
+        manifest_rows, rules = _manifest_and_rules(
+            manifest_path, source_reader_capability, source_assembly, column_map
         )
-        # Phases 5-7 run inside one spill-dir lifetime: every spill is removed
-        # even when a phase fails, keeping the staged release atomic.
-        eaf_report, encoded = _spill_verify_and_encode(
-            staged, out, manifest_rows, prepared, n_workers, chunk_shape, dtype,
-            eaf_reference, eaf_reference_ancestry, allow_unverified_eaf,
-            admission_record_for(out, admission_record),
-        )
-        # Phase 8: top-hit indexes, manifest and analyses.tsv metadata.
-        _finalize_store(
-            staged, prepared, encoded, (eaf_report, consistency), store_id, release_id,
-            chain_file, chunk_shape, dtype, allow_unverified_eaf, n_workers, coverage,
-        )
-        log.info("Build complete: %d variants × %d analyses",
-                 len(prepared.axis.alids), len(prepared.axis.analyses))
+        consistency = _verify_effect_consistency(manifest_path, manifest_rows, rules, n_workers)
+        out = Path(output_path)
+        with OpenGWASDBStore.staging(out, overwrite=overwrite) as staged:
+            prepared = _prepare_axis(
+                staged, out, manifest_rows, chain_file, liftover_failure_threshold,
+                n_workers, variant_reference, rules, cpra, naming,
+            )
+            # Phases 5-7 run inside one spill-dir lifetime: every spill is removed
+            # even when a phase fails, keeping the staged release atomic.
+            eaf_report, encoded = _spill_verify_and_encode(
+                staged, out, manifest_rows, prepared, n_workers, chunk_shape, dtype,
+                eaf_reference, eaf_reference_ancestry, allow_unverified_eaf,
+                admission_record_for(out, admission_record),
+            )
+            # Phase 8: top-hit indexes, manifest and analyses.tsv metadata.
+            _finalize_store(
+                staged, prepared, encoded, (eaf_report, consistency), store_id, release_id,
+                chain_file, chunk_shape, dtype, allow_unverified_eaf, n_workers, coverage,
+            )
+            log.info("Build complete: %d variants × %d analyses",
+                     len(prepared.axis.alids), len(prepared.axis.analyses))
 
-    return DenseBuildResult(out, len(prepared.axis.alids), len(prepared.axis.analyses))
+        return DenseBuildResult(out, len(prepared.axis.alids), len(prepared.axis.analyses))
 
 
 def _manifest_and_rules(
@@ -286,6 +288,7 @@ class _AxisMetadata:
     alids: list[str]
     analysis_index: dict[str, int]
     analyses: list[Analysis]
+    dbsnp: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -368,14 +371,13 @@ def _axis_metadata(alids: list[str], manifest_rows: Sequence[ManifestRow]) -> _A
 
 def _written_axis(
     staged: StagedRelease, routing: VariantRouting, manifest_rows: Sequence[ManifestRow],
-    *, cpras: bool,
+    *, cpras: bool, dbsnp: BuildDbsnp | None,
 ) -> _AxisMetadata:
     """The store's axis, written: a 0.4.0 one of CPRAs (`_write_cpra_axis`), or a 0.3.0 one
     of ALIDs, checked against the names it was written from."""
     if cpras:
         axis = _axis_metadata(routing.cpras, manifest_rows)
-        _write_cpra_axis(staged, routing, axis)
-        return axis
+        return replace(axis, dbsnp=_write_cpra_axis(staged, routing, axis, dbsnp))
     axis = _axis_metadata(routing.alids, manifest_rows)
     _write_axis(staged, routing, axis, routing.names.rsid_by_alid)
     # The table just written must be the table the resolved map describes: a
@@ -385,10 +387,10 @@ def _written_axis(
     return axis
 
 
-def _write_cpra_axis(staged: StagedRelease, routing: VariantRouting, axis: _AxisMetadata) -> None:
-    """Write a 0.4.0 release's variant axis (`write_variant_axis`'s `CPRA_AXIS`): each
-    routed CPRA with its `source_cpra` (`VariantRouting.source_cpras`), and no rsid
-    (#524)."""
+def _write_cpra_axis(
+    staged: StagedRelease, routing: VariantRouting, axis: _AxisMetadata, dbsnp: BuildDbsnp | None,
+) -> dict[str, Any] | None:
+    """Write each routed CPRA's source locus and dbSNP name (spec §4.0)."""
     sources = routing.source_cpras()
     source_cpras = [sources.get(cpra) for cpra in axis.alids]
     del sources
@@ -397,7 +399,7 @@ def _write_cpra_axis(staged: StagedRelease, routing: VariantRouting, axis: _Axis
         where="build-dense-vcf",
     )
     variants = [CanonicalVariant(*split_raw_site_key(cpra)) for cpra in axis.alids]
-    write_variant_axis(staged.path, variants, {}, source_cpras, series=CPRA_AXIS)
+    return write_variant_axis(staged.path, variants, {}, source_cpras, series=CPRA_AXIS, dbsnp=dbsnp)
 
 
 def _write_axis(
@@ -444,6 +446,7 @@ def _prepare_axis(
     variant_reference: str | Path | None,
     rules: Mapping[str, AnalysisRules],
     cpra: CpraBuild | None = None,
+    dbsnp: BuildDbsnp | None = None,
 ) -> _PreparedBuild:
     """Phases 1-4: route, write the axis, and build the Pass 2 table.
 
@@ -467,7 +470,7 @@ def _prepare_axis(
             "the reference's own names winning",
             len(routing.names.rsid_by_alid),
         )
-    axis = _written_axis(staged, routing, manifest_rows, cpras=cpra is not None)
+    axis = _written_axis(staged, routing, manifest_rows, cpras=cpra is not None, dbsnp=dbsnp)
     return _PreparedBuild(
         axis=axis,
         # Its unmatched rows are kept by key so the gate can log them (D6).
@@ -921,6 +924,7 @@ def _finalize_store(
         column_map=prepared.column_map,
         association_coverage=association_coverage,
         cpra=None if prepared.cpra is None else prepared.cpra.declared(encoded.admission),
+        dbsnp=axis.dbsnp,
     )
     write_top_hit_indexes_for_store(
         staged.path, encoded.hits.rows, encoded.hits.cols, encoded.hits.z, encoded.hits.se,
@@ -1915,6 +1919,7 @@ def _write_manifest(
     variant_reference: str | None = None,
     column_map: dict[str, str] | None = None,
     cpra: CpraDeclarations | None = None,
+    dbsnp: dict[str, Any] | None = None,
 ) -> None:
     manifest = observed_only_release_manifest(
         PrimaryStorageLayout.DENSE,
@@ -1940,6 +1945,7 @@ def _write_manifest(
                 else {}
             ),
             **({"column_map": column_map} if column_map is not None else {}),
+            **({"dbsnp": dbsnp} if dbsnp is not None else {}),
         },
         store_id=store_id,
         release_id=release_id,

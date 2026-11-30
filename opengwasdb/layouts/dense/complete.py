@@ -84,6 +84,11 @@ from opengwasdb.completion.manifest import (
     build_completion_provenance,
     completed_release_manifest,
 )
+from opengwasdb.completion.naming import (
+    completion_dbsnp,
+    dbsnp_checkpoint_inputs,
+    resume_completion_dbsnp,
+)
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.parallel import run_block_tasks
 from opengwasdb.completion.prepared_panel import (
@@ -158,6 +163,7 @@ from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.panel_axis import AnyVariantAxis
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, chromosome_sort_key, write_variant_axis
+from opengwasdb.variants.dbsnp_build import BuildDbsnp
 
 log = logging.getLogger(__name__)
 
@@ -340,6 +346,7 @@ def complete_dense_store(
     *,
     impute_analysis_ids: set[str] | None = None,
     byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> CompletionResult:
     """Produce a Dense Reference-Completed Store Release from a `gwas`-coverage
     Dense Observed-Only source.
@@ -358,22 +365,33 @@ def complete_dense_store(
     byte_genome: the Byte Genome a 0.4.0 source's CPRAs were formed on (`--byte-genome`),
         required of one and refused for an older source (`completion_genome`): the
         completed release is 0.4.0, its panel rows keyed by CPRA and signed for ALT.
+    dbsnp: the source release's derived table, required at 0.4.0 to name the completed
+        Variant Axis, including variants introduced by the panel (spec §4.0).
     """
     src = Path(source_path)
     source = open_store(src)
     where = f"source release {src}"
     check_writable_format_version(source.manifest.format_version, source=where)
     with completion_genome(source.manifest, byte_genome, source=where) as genome:
+        naming = completion_dbsnp(source.manifest, genome, dbsnp, layout="Dense")
         return start_dense_completion(
-            source, Path(dest_path), panel, options, impute_analysis_ids, genome
+            source, Path(dest_path), panel, options, impute_analysis_ids, genome,
+            naming=naming, naming_checkpoint=dbsnp_checkpoint_inputs(naming),
         )
 
 
 def start_dense_completion(
     source: OpenGWASDBStore, dst: Path, panel: PanelSource, options: CompletionOptions,
     impute_analysis_ids: set[str] | None, genome: CompletionGenome | None,
+    *,
+    naming: BuildDbsnp | None = None,
+    naming_checkpoint: dict[str, Any] | None = None,
 ) -> CompletionResult:
-    """Run the Dense writer with a verified Byte Genome shared by its Hybrid caller."""
+    """Run the Dense writer with verified references shared by its Hybrid caller.
+
+    Standalone runs pin the named table for resume. A Hybrid's temporary Dense
+    Store is rebuilt as part of its enclosing atomic operation.
+    """
     src = source.path
     checkpoint_dir = checkpoint_dir_for(dst)
     require_fresh_destination(dst, checkpoint_dir, options.overwrite, "resume_dense_completion")
@@ -400,6 +418,7 @@ def start_dense_completion(
         else None,
         "byte_genome": None,
         **({} if genome is None else cpra_checkpoint_inputs(src, source.manifest, genome)),
+        **(naming_checkpoint or {}),
     }
     with bound_panel_inputs(panel_version):
         check_panel_has_chromosomes(ld_dir, ancestry)
@@ -414,6 +433,7 @@ def start_dense_completion(
             checkpoint_dir=checkpoint_dir,
             impute_analysis_ids=impute_analysis_ids,
             genome=genome,
+            naming=naming,
         )
     shutil.rmtree(checkpoint_dir)
     return result
@@ -430,7 +450,7 @@ def resume_dense_completion(
     loaded from the build_params.json written on the first run, so a resumed
     run can never silently apply a different parameter set than the one its
     existing per-block checkpoints were computed under. The Byte Genome it
-    recorded is verified again against the source (`completion_genome`).
+    recorded is verified again against the source, along with the pinned dbSNP table.
     """
     checkpoint_dir = Path(checkpoint_dir)
     params = json.loads((checkpoint_dir / "build_params.json").read_text(encoding="utf-8"))
@@ -443,6 +463,7 @@ def resume_dense_completion(
         record_panel_changes(checkpoint_dir),
     ):
         require_same_cpra_inputs(params, src, manifest, genome)
+        naming = resume_completion_dbsnp(manifest, genome, params, layout="Dense")
         panel_version = checked_panel_version(
             checkpoint_dir, ld_dir, params["ancestry"],
             require_attestation=genome is not None and bool(params.get("ld_panel_digest")),
@@ -450,7 +471,7 @@ def resume_dense_completion(
         with bound_panel_inputs(panel_version):
             require_same_panel(checkpoint_dir, params)
             result = _resume_dense_completion(
-                checkpoint_dir, params, src, genome, n_workers, panel_version
+                checkpoint_dir, params, src, genome, n_workers, panel_version, naming,
             )
     shutil.rmtree(checkpoint_dir)
     return result
@@ -458,7 +479,7 @@ def resume_dense_completion(
 
 def _resume_dense_completion(
     checkpoint_dir: Path, params: dict[str, Any], src: Path, genome: CompletionGenome | None,
-    n_workers: int, panel_version: PanelInputs,
+    n_workers: int, panel_version: PanelInputs, naming: BuildDbsnp | None,
 ) -> CompletionResult:
     impute_ids = params.get("impute_analysis_ids")
     return _run_completion(
@@ -474,6 +495,7 @@ def _resume_dense_completion(
         checkpoint_dir=checkpoint_dir,
         impute_analysis_ids=set(impute_ids) if impute_ids is not None else None,
         genome=genome,
+        naming=naming,
     )
 
 
@@ -520,6 +542,7 @@ class _UnionAxis:
     #: Per block's TSV, how the plan's read placed its rows (`BlockPlacement`).
     block_placement: dict[Path, BlockPlacement]
     prepared_dir: Path | None = None
+    dbsnp: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -690,13 +713,14 @@ def _union_variant_table(
 
 
 def _write_completed_axis(
-    dst: Path, source: list[SourceVariant], variants: list[CanonicalVariant], *, cpra: bool
-) -> None:
-    rsids = {row.key: row.rsid for row in source if row.rsid}
+    dst: Path, source: list[SourceVariant], variants: list[CanonicalVariant],
+    *, cpra: bool, naming: BuildDbsnp | None,
+) -> dict[str, Any] | None:
+    rsids = {} if cpra else {row.key: row.rsid for row in source if row.rsid}
     source_keys = {row.key: row.source_key for row in source if row.source_key}
-    write_variant_axis(
+    return write_variant_axis(
         dst, variants, rsids, [source_keys.get(v.alid) for v in variants],
-        series=axis_series(cpra=cpra),
+        series=axis_series(cpra=cpra), dbsnp=naming,
     )
 
 
@@ -709,13 +733,14 @@ def _write_union_axis_tables(
     panel_alids: set[str],
     n_variants: int,
     cpra: bool = False,
-) -> tuple[np.ndarray, np.ndarray]:
+    naming: BuildDbsnp | None = None,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any] | None]:
     """Persist the union axis: ``variants.tsv.gz`` with the source's rsids
     carried across (issue #109), the ``on_panel`` mask, the inverse
     output-row → source-row remap (z/se are seeded band-by-band during the
     write, issue 044), and an ``index.sqlite`` holding the completion-quality
-    table. A 0.4.0 axis (``cpra``) is written under 0.4.0's names, and names no
-    source's rsid (spec §4.0)."""
+    table. A 0.4.0 axis (``cpra``) gets names from dbSNP for every retained
+    CPRA, including those brought in by the panel (spec §4.0)."""
     on_panel = np.zeros(n_variants, dtype=bool)
     for alid in panel_alids:
         idx = new_alid_to_idx.get(alid)
@@ -723,7 +748,9 @@ def _write_union_axis_tables(
             on_panel[idx] = True
 
     print("Writing variants.tsv.gz...")
-    _write_completed_axis(staged.path, source_variants, merged_variants, cpra=cpra)
+    dbsnp = _write_completed_axis(
+        staged.path, source_variants, merged_variants, cpra=cpra, naming=naming,
+    )
 
     out_to_src = np.full(n_variants, -1, dtype=np.int64)
     for v in source_variants:
@@ -736,7 +763,7 @@ def _write_union_axis_tables(
         dst_db.commit()
         # analyses.tsv is written after the band write, once
         # n_missing_off_panel is known (issue 044; issue #22).
-    return on_panel, out_to_src
+    return on_panel, out_to_src, dbsnp
 
 
 def _build_union_axis(
@@ -746,6 +773,7 @@ def _build_union_axis(
     ancestry: str,
     impute_analysis_ids: set[str] | None,
     prepared: _CpraPanel | None = None,
+    naming: BuildDbsnp | None = None,
 ) -> _UnionAxis:
     """Phase 1 — axis union (ADR 0022): read the source, append the panel
     variants it lacks, and seed the staged store's variant tables from the
@@ -757,7 +785,7 @@ def _build_union_axis(
     merged_variants, new_canonical, new_alid_to_idx = _union_variant_table(
         source_axis.src_variants, source_axis.src_alid_to_idx, panel_alids, cpra=cpra
     )
-    on_panel, out_to_src = _write_union_axis_tables(
+    on_panel, out_to_src, dbsnp = _write_union_axis_tables(
         staged,
         source_variants=source_axis.src_variants,
         merged_variants=merged_variants,
@@ -765,6 +793,7 @@ def _build_union_axis(
         panel_alids=panel_alids,
         n_variants=len(merged_variants),
         cpra=cpra,
+        naming=naming,
     )
     return _UnionAxis(
         merged_variants=merged_variants,
@@ -781,6 +810,7 @@ def _build_union_axis(
         panel_placement=panel.placement,
         block_placement=panel.blocks,
         prepared_dir=None if prepared is None else prepared.directory,
+        dbsnp=dbsnp,
     )
 
 
@@ -1058,6 +1088,10 @@ def _write_completed_manifest(
             **_se_exceptions_entry(arrays, axis),
         ),
     )
+    if axis.dbsnp is not None:
+        completed_manifest = replace(
+            completed_manifest, provenance={**completed_manifest.provenance, "dbsnp": axis.dbsnp},
+        )
     staged.write_manifest(_record_effective_dense_chunk_shape(completed_manifest, staged))
 
 
@@ -1202,6 +1236,7 @@ def _run_completion(
     checkpoint_dir: Path,
     impute_analysis_ids: set[str] | None = None,
     genome: CompletionGenome | None = None,
+    naming: BuildDbsnp | None = None,
 ) -> CompletionResult:
     """The Dense Reference Completion pipeline (ADR 0022, ADR 0023): a thin
     orchestrator over the five phases above, all inside one staged release so
@@ -1220,7 +1255,9 @@ def _run_completion(
             None if genome is None else _CpraPanel(checkpoint_dir / PREPARED_PANEL_DIR, genome)
         )
         with _completion_phase(timer, AXIS_PHASE):
-            axis = _build_union_axis(src, staged, ld_dir, ancestry, impute_analysis_ids, prepared)
+            axis = _build_union_axis(
+                src, staged, ld_dir, ancestry, impute_analysis_ids, prepared, naming,
+            )
         src_root = source.arrays(mode="r")
         with _completion_phase(timer, BLOCK_PHASE):
             blocks_dir = _complete_pending_blocks(

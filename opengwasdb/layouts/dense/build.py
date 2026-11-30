@@ -75,6 +75,8 @@ from opengwasdb.variants import (
 )
 from opengwasdb.variants.assembly_gaps import site_arrays
 from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS
+from opengwasdb.variants.dbsnp import DbsnpError
+from opengwasdb.variants.dbsnp_build import BuildDbsnp
 from opengwasdb.variants.routing import SourceKey, collapse_duplicates, union_names
 from opengwasdb.variants.routing.cpra import SettledRows, settle_rows
 from opengwasdb.variants.routing.keys import folded_site, split_raw_site_key
@@ -160,6 +162,7 @@ def build_dense_observed_store(
     association_coverage: AssociationCoverage | str = AssociationCoverage.GWAS,
     admission_record: str | Path | None = None,
     cpra: CpraBuild | None = None,
+    dbsnp: BuildDbsnp | None = None,
 ) -> DenseBuildResult:
     """Write a Dense Observed-Only Store Release from its Analyses' associations.
 
@@ -177,6 +180,7 @@ def build_dense_observed_store(
     once (`settle_rows`), a row whose site forms none is dropped under its reason, and
     two spellings that meet at one CPRA are resolved as duplicates (spec §4.0).
     """
+    _require_naming(cpra, dbsnp)
     coverage = coverage_for_layout(association_coverage, PrimaryStorageLayout.DENSE)
 
     _refuse_unbuildable(sources)
@@ -194,13 +198,16 @@ def build_dense_observed_store(
         # The encoding plan is decided once, here, and read back from the
         # manifest by everything downstream (ADR 0037, issue #119).
         encoding, coefficients = _decide_encoding(z, se, eaf, chunk_shape)
+        dbsnp_provenance = _write_unlifted_axis(
+            staged.path, variants, admitted.rsid_by_alid, cpras=cpra is not None, dbsnp=dbsnp,
+        )
         _write_manifest(
             staged, store_id, release_id, reference_assembly, records,
             (len(variants), len(analyses)), chunk_shape, dtype, encoding, coverage,
             None if cpra is None else cpra.declared(admitted.counts),
             eaf_orientation=_eaf_provenance(records, orientation),
+            dbsnp=dbsnp_provenance,
         )
-        _write_unlifted_axis(staged.path, variants, admitted.rsid_by_alid, cpras=cpra is not None)
         _write_zarr(staged, (z, se, eaf), coefficients, chunk_shape, encoding)
         build_top_hit_indexes(staged.path, encoding=encoding)
         write_analyses_tsv(
@@ -209,18 +216,30 @@ def build_dense_observed_store(
         return DenseBuildResult(output_path=out, n_variants=len(variants), n_analyses=len(analyses))
 
 
+def _require_naming(cpra: CpraBuild | None, dbsnp: BuildDbsnp | None) -> None:
+    """A direct Dense write has the same reference pairing as the manifest entry point."""
+    if (cpra is None) != (dbsnp is None):
+        raise DbsnpError("--dbsnp and --byte-genome must be supplied together")
+    if cpra is not None and dbsnp is not None:
+        digest = dbsnp.identity["table"]["sequence_digest"]
+        if digest != cpra.digest:
+            raise DbsnpError(
+                f"dbSNP table {dbsnp.table.path} names Byte Genome {digest}, "
+                f"but this build's digest is {cpra.digest}"
+            )
+
+
 def _write_unlifted_axis(
     store: Path, variants: list[CanonicalVariant], rsid_by_alid: Mapping[str, str],
-    *, cpras: bool,
-) -> None:
+    *, cpras: bool, dbsnp: BuildDbsnp | None,
+) -> dict[str, Any] | None:
     """The Variant Axis of a build that lifts nothing: each source names its rows on the
     release's own assembly, so a row's `source_alid` is its own ALID, as every build
     writes an unlifted row's (#470; `build_vcf` takes the routing's, which a lift moves).
-    A 0.4.0 axis (``cpras``) is keyed by CPRA, each row its own `source_cpra`, with no
-    rsid (#524)."""
-    write_variant_axis(
+    A 0.4.0 axis (``cpras``) records each row's own `source_cpra` and dbSNP's rsid (#524)."""
+    return write_variant_axis(
         store, variants, rsid_by_alid, [variant.alid for variant in variants],
-        series=CPRA_AXIS if cpras else ALID_AXIS,
+        series=CPRA_AXIS if cpras else ALID_AXIS, dbsnp=dbsnp,
     )
 
 
@@ -639,6 +658,7 @@ def _write_manifest(
     cpra: CpraDeclarations | None = None,
     *,
     eaf_orientation: dict[str, Any],
+    dbsnp: dict[str, Any] | None,
 ) -> None:
     manifest = observed_only_release_manifest(
         PrimaryStorageLayout.DENSE,
@@ -651,6 +671,7 @@ def _write_manifest(
             "builder": "opengwasdb.v0.1_dense_observed",
             "source_record_count": len(records),
             "eaf_orientation": eaf_orientation,
+            **({"dbsnp": dbsnp} if dbsnp is not None else {}),
             "dense": {
                 **dense_provenance_block(shape, hint=chunk_shape, se_dtype=encoding.se.dtype),
                 "top_hit_thresholds": list(TOP_HIT_THRESHOLDS),

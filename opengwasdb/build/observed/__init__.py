@@ -4,7 +4,7 @@ from pathlib import Path
 
 from opengwasdb.admission.declared import declared_rules
 from opengwasdb.admission.rules import AnalysisRules
-from opengwasdb.build.cpra_build import CPRA_ASSEMBLY, ByteGenomeRefused, CpraBuild, switched_build
+from opengwasdb.build.cpra_build import CPRA_ASSEMBLY, ByteGenomeRefused, named_build
 from opengwasdb.layouts.build_manifest import ManifestRow, manifest_row_to_analysis, read_manifest
 from opengwasdb.layouts.dense import (
     DEFAULT_CHUNK_SHAPE,
@@ -31,6 +31,7 @@ def build_dense_observed_from_manifest(
     association_coverage: AssociationCoverage | str = AssociationCoverage.GWAS,
     admission_record: str | Path | None = None,
     byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> DenseBuildResult:
     """Build a Dense Observed-Only Store from a build manifest of association TSVs.
 
@@ -40,40 +41,39 @@ def build_dense_observed_from_manifest(
     row's source assembly must be ``reference_assembly``, which a row that omits
     the column takes.
 
-    ``byte_genome`` makes the release 0.4.0 (#517): it is opened and verified before any
-    source is read (`open_cpra_build`), and ``reference_assembly`` must then be GRCh38.
+    ``byte_genome`` and its derived ``dbsnp`` table make the release 0.4.0. Both are verified
+    before any source is read (`named_build`), and ``reference_assembly`` must then be GRCh38.
     """
-    cpra = _switch(byte_genome, reference_assembly)
-    reference_build = normalise_build(reference_assembly)
-    rows = read_manifest(
-        manifest_path,
-        default_source_reader_capability=ASSOCIATION_TSV_CAPABILITY,
-        default_source_assembly=reference_build,
-    )
-    _refuse_unreadable_rows(rows, reference_build, reference_assembly, manifest_path)
-    rules = declared_rules(
-        manifest_path, {row.trait_id: row.source_reader_capability for row in rows}
-    )
-    sources = [_read_analysis(row, rules[row.trait_id]) for row in rows]
-    return build_dense_observed_store(
-        sources,
-        output_path,
-        store_id=store_id,
-        release_id=release_id,
-        reference_assembly=reference_assembly,
-        chunk_shape=chunk_shape,
-        overwrite=overwrite,
-        association_coverage=association_coverage,
-        admission_record=admission_record,
-        cpra=cpra,
-    )
+    _require_reference_assembly(byte_genome, reference_assembly)
+    with named_build(byte_genome, dbsnp) as (cpra, naming):
+        reference_build = normalise_build(reference_assembly)
+        rows = read_manifest(
+            manifest_path,
+            default_source_reader_capability=ASSOCIATION_TSV_CAPABILITY,
+            default_source_assembly=reference_build,
+        )
+        _refuse_unreadable_rows(rows, reference_build, reference_assembly, manifest_path)
+        rules = declared_rules(
+            manifest_path, {row.trait_id: row.source_reader_capability for row in rows}
+        )
+        sources = [_read_analysis(row, rules[row.trait_id]) for row in rows]
+        return build_dense_observed_store(
+            sources,
+            output_path,
+            store_id=store_id,
+            release_id=release_id,
+            reference_assembly=reference_assembly,
+            chunk_shape=chunk_shape,
+            overwrite=overwrite,
+            association_coverage=association_coverage,
+            admission_record=admission_record,
+            cpra=cpra,
+            dbsnp=naming,
+        )
 
 
-def _switch(byte_genome: str | Path | None, reference_assembly: str) -> CpraBuild | None:
-    """The build's Byte Genome, opened and verified, or None: a 0.3.0 build.
-
-    `switched_build`, the switch. A 0.4.0 release's assembly is GRCh38 alone (spec
-    §4.0), refused otherwise before the genome or any source is read."""
+def _require_reference_assembly(byte_genome: str | Path | None, reference_assembly: str) -> None:
+    """Refuse a 0.4.0 release on any assembly other than GRCh38 (spec §4.0)."""
     if byte_genome is not None and normalise_build(reference_assembly) != normalise_build(
         CPRA_ASSEMBLY
     ):
@@ -81,7 +81,6 @@ def _switch(byte_genome: str | Path | None, reference_assembly: str) -> CpraBuil
             f"build-dense --reference-assembly {reference_assembly}: a 0.4.0 release's "
             f"CPRAs are formed on {CPRA_ASSEMBLY} only (spec §4.0)"
         )
-    return switched_build(byte_genome)
 
 
 def _refuse_unreadable_rows(

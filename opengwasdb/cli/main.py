@@ -934,6 +934,7 @@ def build_dense_command(
     overwrite: bool = typer.Option(False),
     admission_record: Path = _ADMISSION_RECORD_OPTION,
     byte_genome: Path | None = _BYTE_GENOME_OPTION,
+    dbsnp: _BUILD_DBSNP_OPTION = None,
 ) -> None:
     """Build a Dense Observed-Only store from a manifest of association TSVs.
 
@@ -956,7 +957,7 @@ def build_dense_command(
         overwrite=overwrite,
         admission_record=admission_record,
         association_coverage=association_coverage,
-        byte_genome=byte_genome,
+        byte_genome=byte_genome, dbsnp=dbsnp,
     )
     typer.echo(
         json.dumps(
@@ -1099,6 +1100,7 @@ def build_dense_vcf_command(
     column_map: _COLUMN_MAP_OPTION = None,
     admission_record: Path = _ADMISSION_RECORD_OPTION,
     byte_genome: Path | None = _BYTE_GENOME_OPTION,
+    dbsnp: _BUILD_DBSNP_OPTION = None,
 ) -> None:
     """Build a Dense Observed-Only store from a manifest of GWAS-VCF files.
 
@@ -1123,7 +1125,7 @@ def build_dense_vcf_command(
         allow_unverified_eaf=allow_unverified_eaf,
         source_reader_capability=source_reader_capability, source_assembly=source_assembly,
         variant_reference=variant_reference, column_map=column_map,
-        admission_record=admission_record, byte_genome=byte_genome,
+        admission_record=admission_record, byte_genome=byte_genome, dbsnp=dbsnp,
     )
     _echo_summary({
         "output_path": str(result.output_path),
@@ -2056,17 +2058,19 @@ def complete_dense_command(
     n_workers: int = typer.Option(1, help=_DENSE_WORKERS_HELP),
     overwrite: bool = typer.Option(False),
     byte_genome: CompleteByteGenome = None,
+    dbsnp: _BUILD_DBSNP_OPTION = None,
 ) -> None:
     """Produce a Reference-Completed Dense store from a `gwas`-coverage observed-only store.
 
-    A format 0.4.0 source needs --byte-genome, and completes to 0.4.0 (spec §2, §21.4)."""
+    A format 0.4.0 source needs its --byte-genome and --dbsnp table and completes to 0.4.0
+    (spec §2, §4.0, §21.4)."""
     from opengwasdb.layouts.dense.complete import complete_dense_store
 
     _echo_dense_completion_result(*_timed(
         complete_dense_store, source_path, dest_path,
         _panel_source(ld_panel, ancestry, ld_panel_id),
         _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
-        byte_genome=byte_genome,
+        byte_genome=byte_genome, dbsnp=dbsnp,
     ))
 
 
