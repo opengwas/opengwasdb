@@ -79,7 +79,6 @@ from opengwasdb.model.analyses import (
 from opengwasdb.store import check_format_version_stamp
 from opengwasdb.store.arrays import open_group_for_write
 from opengwasdb.store.open import (
-    RSID_INTEGER_FILENAMES,
     OpenGWASDBStore,
     StagedRelease,
     check_writable_format_version,
@@ -238,6 +237,7 @@ def _complete_hybrid(
             panel,
             options,
             genome,
+            naming,
         )
         # Phase 2: read the source overflow once, fold panel crossovers into
         # the completed component, and rebuild the shared union axis.
@@ -275,6 +275,7 @@ def _complete_dense_component(
     panel: PanelSource,
     options: CompletionOptions,
     genome: CompletionGenome | None,
+    naming: BuildDbsnp | None,
 ) -> _CompletedDense:
     """Run the dense reference-completion pipeline unchanged on the Dense
     Component, then read back the completed axis and plan it recorded.
@@ -292,6 +293,7 @@ def _complete_dense_component(
         replace(options, overwrite=True),
         None,
         genome,
+        naming=naming,
     )
     dense = open_store(dense_dir)
     with closing(dense.variant_axis(aliases=False)) as dense_axis:
@@ -829,8 +831,14 @@ def _drop_dense_copies(staged_path: Path, axis: _SharedAxis, version: str) -> No
     standalone = envelope_at(layout, version, state, dense_component=False)
     component = envelope_at(layout, version, state, dense_component=True)
     for name in sorted(standalone - component):
-        # The root Variant Axis alone receives dbSNP sidecars.
-        (dense_dir / name).unlink(missing_ok=name in RSID_INTEGER_FILENAMES)
+        (dense_dir / name).unlink()
+    if carries_cpra(version):
+        # Before embedding, the strict reader can open the temporary Dense
+        # Store on its own. Only the shared Variant Axis owns dbSNP in the result.
+        manifest = StoreManifest.load(dense_dir)
+        provenance = dict(manifest.provenance)
+        del provenance["dbsnp"]
+        StagedRelease(dense_dir).write_manifest(replace(manifest, provenance=provenance))
 
 
 def _fold_panel_crossovers(
