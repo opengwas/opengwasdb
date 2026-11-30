@@ -123,9 +123,11 @@
   2. `extract-variant-reference --byte-genome` writes the settled source routes with
   `reoriented_keys` naming the source effects that are REF. Extraction regroups settled
   sites in disk-backed windows so indels shifted across source windows share one artifact
-  row. Dense VCF and Hybrid verify routes against their own source declarations and
-  validate every retained supplied key against the Byte Genome, including panel rows
-  with no source observation. Hybrid also checks the recorded axis on checkpoint resume.
+  row. A completed V2 artifact replaces the destination atomically, preserving any
+  existing reference if extraction fails. Dense VCF and Hybrid verify routes against
+  their own source declarations and validate every retained supplied key against the
+  Byte Genome, including panel rows with no source observation. Hybrid also checks the
+  recorded axis on checkpoint resume.
 - **`build-hybrid --byte-genome PATH` writes format 0.4.0.** A version-2 Variant Reference
   or panel supplies its Dense axis. Usable off-panel associations reach the shared axis
   in Ragged Overflow. Both manifests declare the same CPRA normal form, reference sequence

@@ -618,7 +618,9 @@ of earlier releases included, since their SNV keys are sorted, not REF:ALT; a 0.
 build refuses version 2 as an unsupported version (§4.1).
 
 `extract-variant-reference --byte-genome PATH` writes a version-2 artifact from
-the manifest's sources. Extraction and builds share the lift and CPRA settlement.
+the manifest's sources. Extraction publishes the completed gzip file in one
+replacement after every member has closed. A failed extraction leaves any existing
+destination intact. Extraction and builds share the lift and CPRA settlement.
 The source `reoriented_keys` records orientation before any reader's A1 transform.
 For `build-dense-vcf` and `build-hybrid`, Pass 1 settles the source sites under
 their own declarations and checks that admitted routes recorded by the artifact

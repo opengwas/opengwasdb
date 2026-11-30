@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 import pytest
@@ -13,7 +14,9 @@ from typer.testing import CliRunner
 
 from opengwasdb.admission import admission_record_for
 from opengwasdb.admission.rules import Reason
+from opengwasdb.build.cpra_build import open_cpra_build
 from opengwasdb.cli.main import app
+from opengwasdb.layouts.build_manifest import read_manifest
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid import build as hybrid
 from opengwasdb.variants.reference import (
@@ -22,11 +25,19 @@ from opengwasdb.variants.reference import (
     UnsupportedReferenceVersion,
     read_variant_reference,
 )
-from opengwasdb.variants.routing import route
+from opengwasdb.variants.routing import extract, route
+from opengwasdb.variants.routing.cpra import CpraSettlement
 from tests.cpra_genome import write_genome
-from tests.cpra_stores import assert_values, dropped, source_cpras, unharmonised_ssf, values
+from tests.cpra_stores import (
+    assert_values,
+    dropped,
+    harmonised_ssf,
+    source_cpras,
+    unharmonised_ssf,
+    values,
+)
 from tests.extraction_fixtures import extract_from_manifest
-from tests.liftover_fixtures import write_collision_chain, write_two_strand_chain
+from tests.liftover_fixtures import STRAND_CHAIN_SIZE, write_collision_chain, write_two_strand_chain
 from tests.pass2_fixtures import write_vcf
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
@@ -254,6 +265,138 @@ def test_v2_extraction_drops_cross_window_lift_collisions(tmp_path: Path) -> Non
     assert {(row.alid, row.source_key) for row in result.lift_collisions} == {
         ("1:5501:T:C", "1:501:T:C"), ("1:5501:T:C", "1:1001:T:C"),
     }
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "overwrite"])
+def test_interrupted_v2_append_preserves_destination(
+    study: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch, existing: bool,
+) -> None:
+    genome, _manifest, reference, manifest = study
+    output = reference.with_name("replacement.tsv.gz")
+    previous = gzip.compress(gzip.decompress(reference.read_bytes()), mtime=0)
+    if existing:
+        output.write_bytes(previous)
+        output.chmod(0o640)
+    before = set(output.parent.iterdir())
+    copy = extract.shutil.copyfileobj
+    copied = False
+
+    def interrupt_second_member(source: BinaryIO, target: BinaryIO) -> None:
+        nonlocal copied
+        if copied:
+            target.flush()
+            assert read_variant_reference(Path(target.name), cpras=True).alids == ["1:100003:T:C"]
+            raise OSError("interrupted after one complete member")
+        copy(source, target)
+        copied = True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(extract.shutil, "copyfileobj", interrupt_second_member)
+        with pytest.raises(OSError, match="interrupted after one complete member"):
+            extract_from_manifest(manifest, output, byte_genome=genome, window_size_mb=0.000002)
+    assert (output.read_bytes() if output.exists() else None) == (previous if existing else None)
+    assert set(output.parent.iterdir()) == before
+
+    result = extract_from_manifest(manifest, output, byte_genome=genome, window_size_mb=0.000002)
+    assert result.output_path == output
+    assert output.read_bytes() != previous
+    assert gzip.decompress(output.read_bytes()) == gzip.decompress(previous)
+    if existing:
+        assert output.stat().st_mode & 0o777 == 0o640
+
+
+def test_failed_v2_compression_preserves_existing_reference(
+    study: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    genome, _manifest, reference, manifest = study
+    previous = reference.read_bytes()
+    before = set(reference.parent.iterdir())
+
+    def fail_compression(*_args: object, **_kwargs: object) -> None:
+        raise OSError("compression failed")
+
+    monkeypatch.setattr(extract, "_write_member", fail_compression)
+    with pytest.raises(OSError, match="compression failed"):
+        extract_from_manifest(manifest, reference, byte_genome=genome)
+    assert reference.read_bytes() == previous
+    assert set(reference.parent.iterdir()) == before
+
+
+@pytest.fixture
+def mixed_extraction(tmp_path: Path) -> tuple[Path, Path, Path]:
+    genome = write_genome(tmp_path / "grch38.bytes")
+    chain = write_collision_chain(tmp_path / "mixed.chain")
+    # The lifted deletions land at 100005 and 100007, on opposite sides of a
+    # 2 bp target window boundary. Both delete the same A from the chr3 repeat.
+    with chain.open("a", encoding="utf-8") as handle:
+        handle.write(
+            f"chain 1000 chr3 {STRAND_CHAIN_SIZE} + 0 200 "
+            f"chr3 {STRAND_CHAIN_SIZE} + 99950 100150 3\n200\n\n"
+        )
+    lifted = write_vcf(tmp_path / "lifted.vcf", [
+        ("1", 501, "T", "C", 0.2, 0.1, 0.6),
+        ("1", 1_001, "T", "C", 0.2, 0.1, 0.6),
+        ("3", 55, "AA", "A", 0.2, 0.1, 0.6),
+        ("3", 57, "AA", "A", 0.2, 0.1, 0.6),
+    ])
+    native = harmonised_ssf(tmp_path / "native.tsv", [
+        (("1", 5_501, "T", "C", 0.2, 0.1, 0.6), "10"),
+        (("3", 100_006, "AA", "A", 0.2, 0.1, 0.6), "10"),
+        (("3", 100_009, "A", "G", 0.2, 0.1, 0.6), "12"),
+    ])
+    manifest = tmp_path / "mixed.tsv"
+    manifest.write_text(
+        _HEADER + _row("lifted", lifted, _VCF, "hg19") + _row("native", native, _SSF),
+        encoding="utf-8",
+    )
+    return genome, chain, manifest
+
+
+@pytest.mark.parametrize(("width", "workers"), [(1.0, 1), (0.000002, 2)])
+def test_mixed_v2_extraction_matches_builder_routing_across_target_windows(
+    mixed_extraction: tuple[Path, Path, Path], width: float, workers: int,
+) -> None:
+    genome, chain, manifest = mixed_extraction
+    output = manifest.with_suffix(".tsv.gz")
+    result = extract_from_manifest(
+        manifest, output, byte_genome=genome, chain_file=chain,
+        window_size_mb=width, n_workers=workers,
+    )
+    assert set(result.lift_collisions) == {
+        ("1:5501:T:C", "1:501:T:C", ""), ("1:5501:T:C", "1:1001:T:C", ""),
+    }
+    assert (result.n_variants, result.n_source_keys) == (3, 5)
+    frozen = read_variant_reference(output, cpras=True)
+    assert frozen.source_lookup == {
+        ("1", 5_501, "T", "C"): "1:5501:T:C",
+        ("3", 55, "AA", "A"): "3:100004:CA:C",
+        ("3", 57, "AA", "A"): "3:100004:CA:C",
+        ("3", 100_006, "AA", "A"): "3:100004:CA:C",
+        ("3", 100_009, "A", "G"): "3:100009:G:A",
+    }
+    assert set(frozen.reoriented) == {("3", 100_009, "A", "G")}
+
+    sources = [row.source for row in read_manifest(manifest)]
+    cpra = open_cpra_build(genome)
+    try:
+        routing = route.route_variants(
+            sources, route.LiftedUnion(chain), cpra=CpraSettlement.noted(cpra.genome),
+            union=route.UnionOptions(window_size_mb=width), n_workers=workers,
+        )
+    finally:
+        cpra.genome.close()
+    assert set(result.lift_collisions) == set(routing.lift_drops.sources)
+    axis = routing.cpras
+    assert frozen.alids == axis
+    table = routing.table([axis])
+    assert len(table) == len(frozen.source_lookup)
+    for site, cpra_key in frozen.source_lookup.items():
+        entry = table.entry(site)
+        assert entry is not None
+        assert axis[entry.target] == cpra_key
+        assert entry.effect_is_alt == (site not in frozen.reoriented)
+    assert table.entry(("1", 501, "T", "C")) is None
+    assert table.entry(("1", 1_001, "T", "C")) is None
 
 
 def test_a_frozen_source_effect_orientation_must_agree_with_settlement(

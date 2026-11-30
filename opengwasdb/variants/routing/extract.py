@@ -43,11 +43,13 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
 from itertools import chain
 from pathlib import Path
+from stat import S_IMODE
 from types import MappingProxyType
 from typing import NamedTuple, TypeVar
 
@@ -301,17 +303,23 @@ class _Extraction:
     def write_cpra(
         self, byte_genome: str | Path, chain_file: str | Path | None, failure_threshold: float,
     ) -> VariantReferenceExtraction:
-        cpra = open_cpra_build(byte_genome)
-        try:
-            return self.write(partial(
-                _write_lifted_streaming_artifact,
-                output_path=self.output_path, n_workers=self.n_workers,
-                window_size_mb=self.union.window_size_mb,
-                chain_file=chain_file, liftover_failure_threshold=failure_threshold,
-                genome=cpra.genome,
-            ), require_declarations=True)
-        finally:
-            cpra.genome.close()
+        # A prefix ending at a member boundary is a readable but incomplete reference.
+        # A private directory on the destination filesystem keeps it out of view until rename.
+        out = _streaming_output_path(self.output_path.resolve())
+        with tempfile.TemporaryDirectory(dir=out.parent, prefix=".variantref.") as work:
+            staged = Path(work) / out.name
+            with closing(open_cpra_build(byte_genome).genome) as genome:
+                result = self.write(partial(
+                    _write_lifted_streaming_artifact,
+                    output_path=staged, n_workers=self.n_workers,
+                    window_size_mb=self.union.window_size_mb,
+                    chain_file=chain_file, liftover_failure_threshold=failure_threshold,
+                    genome=genome,
+                ), require_declarations=True)
+            with suppress(FileNotFoundError):
+                staged.chmod(S_IMODE(out.stat().st_mode))
+            staged.replace(out)
+        return result
 
     def write(
         self, consume: Callable[[WindowShards], _StreamedArtifact],
@@ -667,6 +675,8 @@ def _stage_liftover_window(genome: CpraGenome | None, task: _LiftStageTask) -> _
     shards = _write_bucket_shards(
         bucketed.buckets, Path(task.members_dir) / f"{task.index:06d}.lift",
     )
+    for _, path, _, _ in task.shards:
+        Path(path).unlink()
     return _StagedWindow(
         shards, batch.attempts, batch.failures, bucketed.collisions, bucketed.reoriented,
         bucketed.away,
@@ -821,9 +831,10 @@ def _settle_window(genome: CpraGenome, task: _CpraStageTask) -> _SettledWindow:
         DroppedSource(targets[r.alid], raw_site_key(r.site), r.rsid) for r in collided
     )
     buckets = _cpra_buckets(kept, settled.lookup, settled.effect_is_alt, task.size_bp)
-    return _SettledWindow(
-        _write_bucket_shards(buckets, task.prefix), dropped, len(settled.unformed),
-    )
+    shards = _write_bucket_shards(buckets, task.prefix)
+    for path in task.sub_shards:
+        Path(path).unlink()
+    return _SettledWindow(shards, dropped, len(settled.unformed))
 
 
 def _cpra_buckets(
@@ -855,6 +866,8 @@ def _compress_cpra_window(task: _LiftMergeTask) -> _WindowArtifact:
                 if flip == "1":
                     reoriented.setdefault(cpra, []).append(key)
     _write_member(task.member_path, {}, source_keys, reoriented, cpras=True)
+    for path in task.sub_shards:
+        Path(path).unlink()
     return _WindowArtifact(
         task.window, Path(task.member_path), len(source_keys),
         sum(len(keys) for keys in source_keys.values()), 0,
