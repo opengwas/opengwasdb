@@ -96,6 +96,8 @@ from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.release import release_arrays
 from opengwasdb.store_reader.stored import eaf_baseline, se_coefficients, sequence_arrays
 from opengwasdb.variants.axis import sorted_alids
+from opengwasdb.variants.dbsnp import DbsnpError
+from opengwasdb.variants.dbsnp_build import BuildDbsnp
 
 log = logging.getLogger(__name__)
 
@@ -204,18 +206,46 @@ def complete_hybrid_store(
     options: CompletionOptions = DEFAULT_OPTIONS,
     *,
     byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> HybridCompletionResult:
     """Produce a Reference-Completed Hybrid store from an Observed-Only
     Hybrid source (ADR 0026, issue #058). Format 0.4.0 requires its source's
     verified Byte Genome to key the completed axis by CPRA and sign for ALT
-    (spec §2, §21.4). The genome option is refused for an older source."""
+    (spec §2, §21.4). Its shared axis is named from the source's derived dbSNP
+    table. Both options are refused for an older source."""
     src = Path(source_path)
     dst = Path(dest_path)
     src_manifest = _open_observed_hybrid_source(src)
-    with (
-        completion_genome(src_manifest, byte_genome, source=f"source release {src}") as genome,
-        OpenGWASDBStore.staging(dst, overwrite=options.overwrite) as staged,
-    ):
+    with completion_genome(src_manifest, byte_genome, source=f"source release {src}") as genome:
+        naming = _completion_dbsnp(src_manifest, genome, dbsnp)
+        return _complete_hybrid(src, dst, src_manifest, panel, options, genome, naming)
+
+
+def _completion_dbsnp(
+    source: StoreManifest, genome: CompletionGenome | None, path: str | Path | None,
+) -> BuildDbsnp | None:
+    """Bind the completed shared axis to the source release's dbSNP table."""
+    if genome is None:
+        if path is not None:
+            raise DbsnpError(
+                f"--dbsnp applies to format 0.4.0, but the source is {source.format_version}"
+            )
+        return None
+    if path is None:
+        raise DbsnpError("completing a format 0.4.0 Hybrid requires --dbsnp PATH (spec §4.0)")
+    return BuildDbsnp.open(path, sequence_digest=genome.digest, source_provenance=source.provenance)
+
+
+def _complete_hybrid(
+    src: Path,
+    dst: Path,
+    src_manifest: StoreManifest,
+    panel: PanelSource,
+    options: CompletionOptions,
+    genome: CompletionGenome | None,
+    naming: BuildDbsnp | None,
+) -> HybridCompletionResult:
+    with OpenGWASDBStore.staging(dst, overwrite=options.overwrite) as staged:
         # Phase 1: complete the Dense Component via the dense pipeline.
         dense = _complete_dense_component(
             src,
@@ -231,14 +261,13 @@ def complete_hybrid_store(
         # Phase 3: shared variant table/dense_to_shared map, then the
         # overflow CSR rebuilt on the remapped indices.
         analyses = _read_analyses(dense.dir)
-        n_overflow, overflow_left_out = _write_shared_tables_and_overflow(
-            staged, src, src_manifest, dense, axis, overflow
+        written = _write_shared_tables_and_overflow(
+            staged, src, src_manifest, dense, axis, overflow, naming
         )
         # Phase 4: manifest, overflow top hits and the shared rollups.
         _finalize_completed_hybrid(
             staged, src_manifest, options.release_id,
-            _root_analyses(src, analyses, overflow_left_out), axis, overflow, n_overflow,
-            overflow_left_out,
+            _root_analyses(src, analyses, written.left_out), axis, overflow, written,
         )
 
     return HybridCompletionResult(
@@ -247,7 +276,7 @@ def complete_hybrid_store(
         n_analyses=overflow.n_analyses,
         n_panel=axis.n_panel,
         n_off_panel=axis.n_off_panel,
-        n_overflow=n_overflow,
+        n_overflow=written.n_associations,
         n_imputed=axis.n_imputed,
     )
 
@@ -623,6 +652,13 @@ def _reclaimed(
 # ── Phase 3: shared tables + overflow rebuild ───────────────────────────────
 
 
+@dataclass(frozen=True)
+class _OverflowWrite:
+    n_associations: int
+    left_out: np.ndarray
+    dbsnp: dict[str, Any] | None
+
+
 def _write_shared_tables_and_overflow(
     staged: StagedRelease,
     src: Path,
@@ -630,7 +666,8 @@ def _write_shared_tables_and_overflow(
     dense: _CompletedDense,
     axis: _SharedAxis,
     overflow: _SourceOverflow,
-) -> tuple[int, np.ndarray]:
+    naming: BuildDbsnp | None,
+) -> _OverflowWrite:
     """Write the shared variant table and dense_to_shared map on the
     completed axis, then rebuild the overflow CSR on its remapped shared
     indices minus the folded crossovers. Returns the overflow association
@@ -644,10 +681,12 @@ def _write_shared_tables_and_overflow(
     Analysis metadata is written, not a second provenance carry.
     """
     source_by_alid = {a: overflow.source_key_by_key.get(a) for a in axis.alids}
-    write_variant_table(
+    dbsnp_provenance = write_variant_table(
         staged.path, axis.alids, source_by_alid, overflow.rsid_by_alid,
-        cpras=carries_cpra(src_manifest.format_version),
+        cpras=carries_cpra(src_manifest.format_version), dbsnp=naming,
     )
+    if naming is not None and dbsnp_provenance is None:
+        raise HybridCompletionError("the completed shared axis did not record dbSNP provenance")
     dense_to_shared = np.array([axis.index[a] for a in axis.dense_alids], dtype=np.int32)
     np.save(dense_to_shared_path(staged.path), dense_to_shared)
 
@@ -674,7 +713,7 @@ def _write_shared_tables_and_overflow(
         se_coefficients=_shared_se_coefficients(dense.dir, src_manifest.encoding),
     )
     build_variant_index(staged.path, n_axis=axis.n_shared)
-    return csr.n_associations, csr.se_out_of_range
+    return _OverflowWrite(csr.n_associations, csr.se_out_of_range, dbsnp_provenance)
 
 
 def _remapped_analysis_arrays(
@@ -747,8 +786,7 @@ def _finalize_completed_hybrid(
     analyses: list[Analysis],
     axis: _SharedAxis,
     overflow: _SourceOverflow,
-    n_overflow: int,
-    overflow_left_out: np.ndarray,
+    written: _OverflowWrite,
 ) -> None:
     """Write the reference-completed Hybrid manifest, the overflow top-hit
     index, and the shared analyses.tsv rollup over both components."""
@@ -763,13 +801,12 @@ def _finalize_completed_hybrid(
         overflow.n_analyses,
         axis.n_panel,
         axis.n_off_panel,
-        n_overflow,
         axis.n_imputed,
         # Read back from the component that did the imputation rather than
         # re-stamped from this function's arguments (issue #116: one panel
         # per completed store, recorded in `manifest.json`).
         dense_completion=_dense_completion_provenance(staged.path),
-        overflow_left_out=overflow_left_out,
+        written=written,
     )
 
     build_ragged_top_hit_indexes(staged.path, encoding=src_manifest.encoding)
@@ -792,7 +829,7 @@ def _finalize_completed_hybrid(
         axis.n_panel,
         axis.n_off_panel,
         axis.n_imputed,
-        n_overflow,
+        written.n_associations,
     )
 
 
@@ -953,10 +990,9 @@ def _write_completed_manifest(
     n_analyses: int,
     n_panel: int,
     n_off_panel: int,
-    n_overflow: int,
     n_imputed: int,
     dense_completion: Mapping[str, Any],
-    overflow_left_out: np.ndarray,
+    written: _OverflowWrite,
 ) -> None:
     manifest = StoreManifest(
         # Preserved with the format version below: a completed release is
@@ -983,11 +1019,12 @@ def _write_completed_manifest(
             analyses=n_analyses,
             panel=n_panel,
             off_panel=n_off_panel,
-            overflow=n_overflow,
+            overflow=written.n_associations,
             imputed=n_imputed,
             dense_completion=dense_completion,
             left_out=LeftOut.from_provenance(dense_completion, n_analyses)
-            + LeftOut.of(overflow_left_out, np.zeros_like(overflow_left_out)),
+            + LeftOut.of(written.left_out, np.zeros_like(written.left_out)),
+            dbsnp=written.dbsnp,
         ),
         cpra_normal_form_entry=src_manifest.cpra_normal_form_entry,
     )
@@ -1006,12 +1043,14 @@ def _completed_hybrid_provenance(
     overflow: int,
     imputed: int,
     left_out: LeftOut,
+    dbsnp: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """A completed Hybrid release's provenance: the source's, restamped, with
     what the completion left out for an SE above `float16`'s range across both
     components: the Dense Component's parts and the rebuilt Overflow's (#338)."""
     return {
         **src_manifest.provenance,
+        **({"dbsnp": dbsnp} if dbsnp is not None else {}),
         "source_release_id": src_manifest.release_id,
         "hybrid": {
             **src_manifest.provenance.get("hybrid", {}),

@@ -597,6 +597,9 @@ def _completed_cells(store: Path, keys: list[str]) -> dict[tuple[int, int], tupl
 def test_hybrid_cli_completes_the_shared_cpra_axis(
     study: tuple[Path, Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from ogquery.cpra_query import RsidAliasWarning
+
+    from opengwasdb.store.open import RSID_INTEGER_FILENAMES
     from opengwasdb.validation.observed_view import check_observed_view
     from opengwasdb.validation.validate import validate_store
     from tests.test_cpra_completion import _project_on_the_first_eigenvector, write_panel
@@ -613,9 +616,10 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
     _project_on_the_first_eigenvector(monkeypatch)
 
     dest = tmp_path / "completed"
+    table = tmp_path / "dbsnp" / "table"
     completed = CliRunner().invoke(app, [
         "complete-hybrid", str(src), str(dest), "--ld-panel", str(panel),
-        "--byte-genome", str(genome), "--release-id", "completed",
+        "--byte-genome", str(genome), "--dbsnp", str(table), "--release-id", "completed",
     ])
     assert completed.exit_code == 0, (completed.output, completed.exception)
 
@@ -661,12 +665,21 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
     assert not (dest / "dense" / "variants.tsv.gz").exists()
     check = check_observed_view(src, dest, seed=2)
     assert check.passed, check.failures()
-    # Real Stage B writes are a separate lane. At this baseline these three
-    # rules must expose the missing release-side dbSNP receipt and indexes.
-    verdict = validate_store(dest, byte_genome=genome)
-    assert {f.rule for f in verdict.findings if f.severity == "error"} == {
-        "manifest.dbsnp", "variant_table.rsid_integer_index", "variant_table.rsid_alias_index",
-    }
+    verdict = validate_store(dest, byte_genome=genome, dbsnp=table)
+    assert verdict.ok, verdict.findings
+    assert "variant_table.rsid_dbsnp" not in verdict.skipped
+    assert RSID_INTEGER_FILENAMES <= {path.name for path in dest.iterdir()}
+    assert "dbsnp" not in dense["provenance"]
+    provenance = root["provenance"]["dbsnp"]
+    assert provenance["variants"] == {"named": 3, "disputed": 1, "absent": 4}
+    assert provenance["aliases"] == 3
+    with open_release(src).query() as source_query:
+        assert source_query.variants(["rs16"]) == {}
+    with open_release(dest).query() as query:
+        with pytest.warns(RsidAliasWarning, match="identifier=rs116 rsid=rs16"):
+            named = query.variants(["rs116"])
+        assert [(v["cpra"], v["rsid"]) for v in named.values()] == [("1:100016:A:G", "rs16")]
+        assert query.variants(["rs12", "rs13"]) == {}
 
 
 
@@ -693,4 +706,31 @@ def test_hybrid_completion_refuses_the_wrong_genome_before_replacing_a_release(
     assert isinstance(result.exception, expected)
     assert previous.read_bytes() == b"previous release"
     assert before == set(tmp_path.iterdir())
+    assert_values(values(src), _PANEL | _OVERFLOW)
+
+
+
+def test_hybrid_completion_requires_the_sources_dbsnp_table(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path,
+) -> None:
+    from tests.dbsnp_writer_fixtures import dbsnp_writer_table
+
+    src = _build_hybrid(tmp_path, study)
+    dest = tmp_path / "existing"
+    dest.mkdir()
+    previous = dest / "previous"
+    previous.write_bytes(b"previous release")
+    args = [
+        "complete-hybrid", str(src), str(dest), "--ld-panel", str(tmp_path / "unused"),
+        "--byte-genome", str(study[0]), "--overwrite",
+    ]
+    other = dbsnp_writer_table(tmp_path / "different-dbsnp", study[0], alias=999)
+    before = set(tmp_path.iterdir())
+    missing = CliRunner().invoke(app, args)
+    assert missing.exit_code != 0 and "requires --dbsnp PATH" in missing.output
+    mismatched = CliRunner().invoke(app, [*args, "--dbsnp", str(other)])
+    assert mismatched.exit_code != 0 and "source provenance.dbsnp" in mismatched.output
+    assert "merged SHA-256" in mismatched.output
+    assert previous.read_bytes() == b"previous release"
+    assert set(tmp_path.iterdir()) == before
     assert_values(values(src), _PANEL | _OVERFLOW)

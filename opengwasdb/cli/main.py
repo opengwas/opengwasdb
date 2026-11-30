@@ -1812,16 +1812,25 @@ def complete_hybrid_command(
     n_workers: int = typer.Option(1, help=_HYBRID_WORKERS_HELP),
     overwrite: bool = typer.Option(False),
     byte_genome: CompleteByteGenome = None,
+    dbsnp: Annotated[
+        Path | None,
+        typer.Option("--dbsnp", help="The 0.4.0 source's derived dbSNP rsid table."),
+    ] = None,
 ) -> None:
     """Reference-complete a Hybrid store — impute only the Dense Component."""
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+    from opengwasdb.variants.dbsnp import DbsnpError
 
-    result, elapsed = _timed(
-        complete_hybrid_store, source_path, dest_path,
-        _panel_source(ld_panel, ancestry, ld_panel_id),
-        _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
-        byte_genome=byte_genome,
-    )
+    try:
+        result, elapsed = _timed(
+            complete_hybrid_store, source_path, dest_path,
+            _panel_source(ld_panel, ancestry, ld_panel_id),
+            _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
+            byte_genome=byte_genome,
+            dbsnp=dbsnp,
+        )
+    except DbsnpError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--dbsnp") from exc
     typer.echo(
         json.dumps(
             {
