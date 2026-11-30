@@ -34,6 +34,7 @@ from ogquery.ld.format import (
 from opengwasdb.ld.build.alleles import Sexes
 from opengwasdb.ld.build.variant_set import PASSING_FILTERS
 from opengwasdb.ld.format import Conversion, PcCheckFrom, Ploidy, Sourced
+from opengwasdb.ld.format.provenance import BuildPloidy
 from opengwasdb.variants.ploidy import MALE_X_CODING, NON_AUTOSOMES, X_PARS
 from opengwasdb.version import __version__
 
@@ -109,11 +110,9 @@ def variant_filters(mac_min: int, info_min: float | None, ploidy: Ploidy | None)
         "info_min": info_min,
         "autosomes_only": ploidy is None,
     }
-    if ploidy is None:
-        return filters
-    # ogquery's pinned VariantFilters (<0.6) has no `ploidy`; v0.7.0's has. Drop this cast when
-    # the pin moves to >= 0.7 with epic #508's run (`opengwasdb.ld.format.Ploidy`'s follow-up).
-    return cast(VariantFilters, {**filters, "ploidy": ploidy})
+    if ploidy is not None:
+        filters["ploidy"] = ploidy
+    return filters
 
 
 def ploidy_record(
@@ -130,7 +129,7 @@ def ploidy_record(
     if not others:
         return None
     known = bool(sexes.known.all())
-    record: Ploidy = {
+    record: BuildPloidy = {
         "chromosomes": others,
         "sex_source": "psam SEX (1 male, 2 female)",
         "males": sexes.males if known else None,

@@ -32,7 +32,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Final, TypeGuard
+from typing import Any, Final, NotRequired, TypeGuard, get_origin, get_type_hints
 
 import numpy as np
 import numpy.typing as npt
@@ -851,7 +851,13 @@ _PLOIDY_KEYS: Final[dict[str, Callable[[object], bool]]] = {
     "x_pars_grch38": lambda v: isinstance(v, list),
     "mac_min_haploid": _is_int,
 }
-if set(_PLOIDY_KEYS) != Ploidy.__required_keys__:
+# ogquery postpones annotations, so TypedDict's runtime required-key set still
+# includes its NotRequired field until the annotations are resolved.
+_PLOIDY_REQUIRED_KEYS = {
+    key for key, annotation in get_type_hints(Ploidy, include_extras=True).items()
+    if get_origin(annotation) is not NotRequired
+}
+if _PLOIDY_KEYS.keys() != _PLOIDY_REQUIRED_KEYS:
     raise ImportError("provenance.ploidy checks other keys than Ploidy's (ld-store §7)")
 #: Where a store needs every kept sample's sex: a male's copies differ from a female's.
 _SEXED: Final = frozenset({"X", "Y"})

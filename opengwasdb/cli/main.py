@@ -660,7 +660,7 @@ def clump_command(
     ld_store_y: list[str] | None = _LD_STORE_Y_OPTION,
     ld_store_mt: list[str] | None = _LD_STORE_MT_OPTION,
 ) -> None:
-    """Clump a 0.3.0 Store Release's 5e-8 tier in place: the Clumps, n_loci_5e8 and
+    """Clump a 0.3.0 or 0.3.1 Store Release's 5e-8 tier in place. Write the Clumps, n_loci_5e8 and
     n_unclumped_5e8 (spec §18.1, ADR 0106). Prints what it did as JSON."""
     from opengwasdb.clumps import ClumpRefusal, clump_store
 
