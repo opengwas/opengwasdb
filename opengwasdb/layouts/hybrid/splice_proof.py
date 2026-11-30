@@ -23,6 +23,7 @@ from opengwasdb.encoding.codec import (
     coded_cells_differ,
     decoded_se_differs,
     exception_values,
+    float16_se_spacing,
 )
 from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS, PinError, require_splice_formats
 from opengwasdb.layouts.hybrid.splice import (
@@ -288,7 +289,7 @@ def _float16_rounding(values: np.ndarray, increment: StoreCodec) -> np.ndarray:
     owns the rounding (`StoreCodec.float16_se`)."""
     held = np.abs(np.asarray(values, dtype=np.float64))
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        half_spacing = np.spacing(increment.float16_se(held)).astype(np.float64) / 2.0
+        half_spacing = float16_se_spacing(increment.float16_se(held)) / 2.0
         out: np.ndarray = np.log1p(half_spacing / (held - half_spacing))
     return np.where(np.isfinite(out) & (held > 0), out, 0.0)
 
