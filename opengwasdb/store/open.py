@@ -26,7 +26,14 @@ import zarr
 from opengwasdb.model.files import replace_durably
 from opengwasdb.model.manifest import normalise_coverage
 from opengwasdb.store.arrays import STORE_ZARR_FORMAT, open_group
-from opengwasdb.store.collisions import COLLISION_FILENAMES, COLLISIONS, declares_record, has_record
+from opengwasdb.store.collisions import (
+    COLLISION_FILENAMES,
+    COLLISIONS,
+    CollisionRecordError,
+    check_record_files,
+    declares_record,
+    has_record,
+)
 from opengwasdb.store_reader.alid_index import ALID_INDEX_FILENAMES, alid_index_kind
 from opengwasdb.store_reader.alid_sidecar import AlidSidecar
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
@@ -181,21 +188,54 @@ def _stamp_evidence(version: str, carries_regions: bool, carries_collision_recor
     return "regions.tsv" if carries_regions else "no region table"
 
 
-def check_release_format_stamp(release: StoreRelease, *, source: str = "release") -> str:
-    """Hold manifest and on-disk feature placement to the stamp (spec §21.3)."""
-    manifest = release.manifest
-    carrier = manifest.primary_layout is PrimaryStorageLayout.HYBRID
-    if not carrier and has_record(release):
+def _check_collision_placement(release: StoreRelease, source: str) -> None:
+    for name in COLLISION_FILENAMES:
+        path = release.data_path / name
+        if path.exists() or path.is_symlink():
+            raise UnsupportedFormatVersion(
+                f"{source}: data.zarr/{name} belongs beside the Hybrid's Variant Table "
+                "(spec §2c)"
+            )
+    if release.manifest.primary_layout is not PrimaryStorageLayout.HYBRID and has_record(release):
         raise UnsupportedFormatVersion(
             f"{source}: {COLLISIONS} belongs to the shared Variant Axis of a Hybrid release "
             "(spec §2c)"
         )
-    return check_format_version_stamp(
+
+
+def check_release_format_stamp(
+    release: StoreRelease, *, source: str = "release", check_collision_files: bool = True,
+) -> str:
+    """Hold features to their stamp. Validation reports file-set faults in its collision rule."""
+    _check_collision_placement(release, source)
+    manifest = release.manifest
+    version = check_format_version_stamp(
         manifest.format_version,
         carries_regions=manifest.regions is not None,
         carries_collision_record=declares_record(manifest.provenance),
         source=source,
     )
+    if check_collision_files and manifest.primary_layout is PrimaryStorageLayout.HYBRID:
+        try:
+            check_record_files(release)
+        except CollisionRecordError as exc:
+            raise UnsupportedFormatVersion(f"{source}: {exc.diagnostic}") from exc
+    return version
+
+
+def check_hybrid_component_format(
+    hybrid: StoreRelease, dense: StoreRelease, *, source: str = "dense/manifest.json",
+) -> None:
+    """The implemented 0.3 Hybrid roots share their Variant Axis with a 0.3.0 component."""
+    outer = hybrid.manifest.format_version
+    inner = dense.manifest.format_version
+    if outer in (ALID_SIDECAR_FORMAT_VERSION, COLLISION_RECORD_FORMAT_VERSION) and (
+        inner != ALID_SIDECAR_FORMAT_VERSION
+    ):
+        raise UnsupportedFormatVersion(
+            f"{source}: Hybrid format {outer} requires a {ALID_SIDECAR_FORMAT_VERSION} "
+            f"Dense Component, found {inner} (spec §2c, §16)"
+        )
 
 
 def check_writable_release_format(release: StoreRelease) -> str:

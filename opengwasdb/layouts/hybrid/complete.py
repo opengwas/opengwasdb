@@ -79,6 +79,7 @@ from opengwasdb.store.open import (
     COMPLETED_DENSE_COMPONENT_COPIES,
     OpenGWASDBStore,
     StagedRelease,
+    check_hybrid_component_format,
     check_writable_release_format,
     open_store,
 )
@@ -184,6 +185,9 @@ def _open_observed_hybrid_source(source_path: Path) -> OpenGWASDBStore:
             "source hybrid store is not Observed-Only "
             f"(completion_state={src_manifest.completion_state})"
         )
+    dense = source.dense_component()
+    check_hybrid_component_format(source, dense, source=str(dense.manifest_path))
+    check_writable_release_format(dense)
     return source
 
 

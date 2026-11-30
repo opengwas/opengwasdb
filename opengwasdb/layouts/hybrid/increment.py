@@ -47,6 +47,7 @@ from opengwasdb.store.collisions import COLLISIONS, CollisionRecordError, entry_
 from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store.open import (
     COLLISION_RECORD_FORMAT_VERSION,
+    check_hybrid_component_format,
     check_release_format_stamp,
     open_store,
 )
@@ -321,16 +322,12 @@ def require_splice_formats(root: StoreRelease) -> None:
             f"{' or '.join(SPLICE_FORMAT_VERSIONS)} (ADR 0112 §11)"
         )
     dense = root.dense_component()
-    for component in (root, dense):
-        try:
+    try:
+        check_hybrid_component_format(root, dense, source=str(dense.manifest_path))
+        for component in (root, dense):
             check_release_format_stamp(component, source=str(component.manifest_path))
-        except UnsupportedFormatVersion as exc:
-            raise PinError(str(exc)) from exc
-    if dense.manifest.format_version != ALID_SIDECAR_FORMAT_VERSION:
-        raise PinError(
-            f"{dense.manifest_path}: format_version {dense.manifest.format_version}; splice's "
-            f"Dense Component requires {ALID_SIDECAR_FORMAT_VERSION} (ADR 0112 §11)"
-        )
+    except UnsupportedFormatVersion as exc:
+        raise PinError(str(exc)) from exc
 
 
 @dataclass(frozen=True)

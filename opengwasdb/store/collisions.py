@@ -140,6 +140,18 @@ def declares_record(provenance: Mapping[str, Any]) -> bool:
 def recorded(store: StoreRelease) -> CollisionRecord | None:
     """The release's record checked against its own axis and backed by its on-disk
     arrays. Only a release with neither an entry nor any file predates the record."""
+    entry = check_record_files(store)
+    if entry is None:
+        return None
+    record = _load_record(store.path, entry)
+    if len(record.collided) or (record.known is not None and len(record.known)):
+        with closing(store.own_variant_axis(aliases=False)) as axis:
+            _check_axis(store.path, axis, record)
+    return record
+
+
+def check_record_files(store: StoreRelease) -> Mapping[str, Any] | None:
+    """Check the entry and its file set without reading any rows."""
     inputs = store.manifest.provenance.get("build_inputs")
     label = f"provenance.build_inputs.{COLLISIONS}"
     if not isinstance(inputs, Mapping) or COLLISIONS not in inputs:
@@ -151,21 +163,19 @@ def recorded(store: StoreRelease) -> CollisionRecord | None:
     fault = entry_fault(entry)
     if fault:
         raise CollisionRecordError(f"{label} {fault}", store=store.path)
-    record = _load_record(store.path, label, entry)
-    if len(record.collided) or (record.known is not None and len(record.known)):
-        with closing(store.own_variant_axis(aliases=False)) as axis:
-            _check_axis(store.path, axis, record)
-    return record
-
-
-def _load_record(path: Path, label: str, entry: Mapping[str, Any]) -> CollisionRecord:
-    collided = _load(path / COLLIDED_FILENAME, entry["n_rows"])
-    known_path = path / KNOWN_FILENAME
-    known = None
+    assert isinstance(entry, Mapping)
+    _require_file(store.path / COLLIDED_FILENAME)
+    known = store.path / KNOWN_FILENAME
     if entry["kept_unknown"]:
-        known = _load(known_path, entry["n_known"])
-    elif _exists(known_path):
-        raise _file_error(known_path, f"held, and {label} is a whole record")
+        _require_file(known)
+    elif _exists(known):
+        raise _file_error(known, f"held, and {label} is a whole record")
+    return entry
+
+
+def _load_record(path: Path, entry: Mapping[str, Any]) -> CollisionRecord:
+    collided = _load(path / COLLIDED_FILENAME, entry["n_rows"])
+    known = _load(path / KNOWN_FILENAME, entry["n_known"]) if entry["kept_unknown"] else None
     return CollisionRecord(collided, known)
 
 
@@ -207,11 +217,14 @@ def _count(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _load(path: Path, n_rows: int) -> np.ndarray:
+def _require_file(path: Path) -> None:
     if not _exists(path):
         raise _file_error(path, "the collision record names it, and it is missing")
     if not path.is_file():
         raise _file_error(path, "the collision record must be a regular file")
+
+
+def _load(path: Path, n_rows: int) -> np.ndarray:
     try:
         rows = np.load(path, mmap_mode="r", allow_pickle=False)
     except (OSError, ValueError, EOFError, BadZipFile) as exc:
