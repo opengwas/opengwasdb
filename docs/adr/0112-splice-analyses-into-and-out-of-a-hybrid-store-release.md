@@ -1234,6 +1234,8 @@ above left a choice to the code:
   Before either validation, splice checks that DESTINATION has Clumps exactly when
   SOURCE does and that their pinned identities agree.
   Preflight also checks that each `--indexed-subset` gives a valid `--overflow-only` policy.
+  Before proof, DESTINATION must hold exactly those subsets. Each must record the pinned
+  `input_sha256` and a skipped-variant count consistent with its requested policy.
 - **`--plan` is `preflight`, the refusals a splice runs before staging**, in full: the
   destination, SOURCE, the drop, the fallback, Rho, the completion counts and the
   post-step inputs. It prints the maps, `shared_map`'s counts and the phases, each with
@@ -1296,11 +1298,11 @@ above left a choice to the code:
   `splice-release SOURCE DEST <the same request> --prove-only`** (`prove_staged`). It runs the
   cell and answer proofs and `validate` on DEST, against SOURCE. It refuses a DEST whose last
   lineage entry is not this request's over this SOURCE (`source_release_id`, the
-  fingerprint, `dropped`, `added`, `store_id`), and writes nothing. It is a flag rather than
-  a subcommand: it takes the splice's own inputs except two it refuses, `--reason` and
-  `--source-record`: a proof records nothing, so either would be dropped (an ordinary drop
-  still accepts an unused `--source-record`, §12). Its refusals of SOURCE are
-  `plan_splice`'s.
+  fingerprint, `increment_release_id`, `dropped`, `added`, `store_id`), and writes nothing.
+  Proof-only refuses `--reason` because it writes no lineage. A drop-only proof refuses
+  `--source-record`, while an add or replacement proof can use it to check the Increment's
+  pins against an attested SOURCE. An ordinary drop still accepts an unused attestation
+  (§12). Its refusals of SOURCE are `plan_splice`'s.
 - **`splice.py` is claimed by the `maintenance` component** (layer 4), beside
   `rewrite-release`, as `hybrid/complete.py` is by `completion`: it calls the Clumps,
   recount and validation owners, which a layer-3 module may not import.

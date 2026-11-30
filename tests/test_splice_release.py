@@ -229,6 +229,20 @@ def test_a_drop_the_adr_refuses_is_refused_by_name(
         plan_splice(splice_seed, drop=drop)
 
 
+@pytest.mark.parametrize("manifest_path", ["manifest.json", "dense/manifest.json"])
+def test_splice_plan_refuses_disagreement_between_source_clumps_declarations(
+    splice_seed: Path, tmp_path: Path, manifest_path: str,
+) -> None:
+    source = copied(splice_seed, tmp_path)
+    path = source / manifest_path
+    manifest = json.loads(path.read_text())
+    assert manifest.pop("clumps")
+    path.write_text(json.dumps(manifest))
+
+    with pytest.raises(SpliceError, match="Dense Component and Ragged Overflow disagree on Clumps"):
+        plan_splice(source, drop=DROPPED)
+
+
 def test_a_clumped_source_without_its_ld_store_is_refused(
     splice_seed: Path, tmp_path: Path
 ) -> None:
