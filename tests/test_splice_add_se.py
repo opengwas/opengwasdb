@@ -287,6 +287,39 @@ def test_the_answer_proof_holds_an_added_se_to_the_half_step(
     assert any(d.endswith("/se") for d in differences), differences
 
 
+@pytest.mark.parametrize(("decoded", "agrees"), [(65362.496, True), (65355.0, False)])
+def test_the_added_answer_proof_holds_float16_endpoint_rounding(
+    decoded: float, agrees: bool,
+) -> None:
+    from opengwasdb.encoding.codec import StoreCodec, decoded_se_differs
+    from opengwasdb.layouts.hybrid.splice_proof import _se_held
+    from opengwasdb.store_reader.encoding.plan import (
+        EafEncoding,
+        SeEncoding,
+        StoreEncoding,
+        ZEncoding,
+    )
+
+    codec = StoreCodec(StoreEncoding(ZEncoding("float16"), SeEncoding("float16"),
+                                     EafEncoding("float32")))
+    exact = np.array([65490.0], np.float32)
+    rounded = codec.float16_se(exact).astype(np.float32)
+    assert rounded[0] == 65504.0
+    result = np.array([decoded], np.float32)
+    half_step = 0.5 / 254
+    assert bool(decoded_se_differs(exact, result, half_step).any()) is (not agrees)
+    # The half step alone is insufficient once the Increment answers from float16.
+    assert abs(np.log(float(result[0]) / 65504.0)) > half_step
+
+    z = np.array([2.0], np.float32)
+    want = {"by_analysis": {"added": {"z": z, "se": rounded, "beta": z * rounded}}}
+    got = {"by_analysis": {"added": {"z": z, "se": result, "beta": z * result}}}
+    held = _se_held(want, got, half_step, codec)["by_analysis"]["added"]
+    expected = rounded if agrees else result
+    np.testing.assert_array_equal(held["se"], expected)
+    np.testing.assert_array_equal(held["beta"], z * expected)
+
+
 def _shallow_se(analysis_id: str, eaf: float, row: Any) -> float:
     """An SE flatter in its EAF than `varied_se` (slope -0.2 in `log(2f(1 - f))`), where an
     imputed SE, `median(se·√het)/√het`, lies on slope -1/2: imputed cells pull any fit that

@@ -89,6 +89,7 @@ from opengwasdb.encoding.codec import (
     exact_eaf_allowance,
     exact_eaf_logits,
     exception_values,
+    float16_se_spacing,
     stored_eaf_logits,
 )
 from opengwasdb.layouts.hybrid.splice import plan_splice
@@ -277,7 +278,7 @@ def _se_half(release: Path, decoded: np.ndarray) -> np.ndarray:
     if se.is_residual:
         return np.full(d.shape, float(se.step) / 2.0)
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        rounded = np.log1p(np.spacing(d.astype(np.float16)).astype(np.float64) / d)
+        rounded = np.log1p(float16_se_spacing(d.astype(np.float16)) / d)
     out: np.ndarray = np.where(np.isfinite(rounded), rounded, 0.0)
     return out
 
@@ -316,7 +317,7 @@ def _input_bound(release: Path, inputs: np.ndarray, from_increment: bool) -> flo
         return 0.0
     value = held.astype(np.float64)
     with np.errstate(over="ignore"):
-        rounding16 = np.spacing(held.astype(np.float16)).astype(np.float64)
+        rounding16 = float16_se_spacing(held.astype(np.float16))
     decoded = np.log1p(np.spacing(held).astype(np.float64) / 2.0 / value)
     se = open_store(release).manifest.encoding.se
     if from_increment:
@@ -1298,6 +1299,20 @@ def test_a_float16_plane_is_held_to_its_own_rounding(releases: dict[str, Path]) 
     for value, agrees in ((near, True), (far, False)):
         mine = _se_allowance(releases["b"], value)
         assert bool(_se_agree(se, allow[0], value, mine)[0]) is agrees
+
+
+@trial_only
+def test_float16_endpoint_has_finite_cell_and_input_bounds(releases: dict[str, Path]) -> None:
+    increment = releases["increment"]
+    endpoint = np.array([65504.0], np.float32)
+    # The preceding float16 value is 65,472 and the lower rounding boundary is 65,488.
+    # Float32 rounding contributes at most half its spacing, 1/512 here.
+    float32_half = np.log(1.0 + 1.0 / (512 * 65504.0))
+    assert _se_half(increment, endpoint)[0] == pytest.approx(np.log(65536.0 / 65504.0))
+    assert _input_bound(increment, endpoint, False) == pytest.approx(
+        np.log(65504.0 / 65488.0) + float32_half)
+    assert _input_bound(releases["splice"], endpoint, True) == pytest.approx(
+        np.log(65504.0 / 65472.0) + float32_half)
 
 
 @trial_only

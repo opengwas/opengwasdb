@@ -979,6 +979,17 @@ def coded_cells_differ(
     return out
 
 
+def float16_se_spacing(held: np.ndarray) -> np.ndarray:
+    """The spacing at each nonnegative `float16` SE, widened to `float64`.
+
+    At the largest finite SE the spacing is the gap to its finite predecessor.
+    """
+    maximum = np.float16(SE_FLOAT16_MAX)
+    predecessor = np.nextafter(maximum, np.float16(0))
+    out: np.ndarray = np.spacing(np.where(held == maximum, predecessor, held)).astype(np.float64)
+    return out
+
+
 def decoded_se_allowance(decoded: np.ndarray, half_step: Any) -> np.ndarray:
     """A decoded SE's allowance against the exact SE it was coded from, in log: the
     residual plane's half step (`half_step`, 0 for an exact plane; per cell where an
