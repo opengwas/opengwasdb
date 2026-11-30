@@ -397,6 +397,39 @@ def test_prove_only_requires_the_rebuilt_subset_even_without_kept_analyses(
         assert "input_sha256" in result.stderr
 
 
+def test_prove_only_refuses_a_subset_rebuilt_from_different_alids(
+    splice_seed: Path, splice_increment: Path, replaced_all: Path, tmp_path: Path,
+) -> None:
+    from opengwasdb.layouts.dense.indexed_subsets import build_indexed_subset
+
+    destination = copied(replaced_all, tmp_path)
+    group_path = destination / f"dense/data.zarr/indexed_subsets/{SUBSET}"
+    subset = zarr.open_group(str(group_path), mode="r")
+    original_index = np.asarray(subset["variant_index"][:])
+    expected_digest = subset.attrs["input_sha256"]
+
+    listing = tmp_path / "alternate.alid.txt"
+    alids = subset_list(splice_seed.parent).read_text().splitlines()
+    assert len(alids) > 1
+    listing.write_text("\n".join(alids[1:]) + "\n")
+    build_indexed_subset(
+        destination, SUBSET, listing, reference_assembly="GRCh38",
+        overwrite=True, overflow_only="skip",
+    )
+    rebuilt = zarr.open_group(str(group_path), mode="r+")
+    assert not np.array_equal(rebuilt["variant_index"][:], original_index)
+    assert rebuilt.attrs["input_sha256"] != expected_digest
+    rebuilt.attrs["input_sha256"] = expected_digest
+
+    result = CliRunner().invoke(
+        app, [*_replace_all_args(splice_seed, destination, splice_increment), "--prove-only"]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert f"Indexed Variant Subset {SUBSET}" in result.stderr
+    assert "variant_index differs from the pinned ALIDs" in result.stderr
+
+
 def test_prove_only_refuses_a_differently_identified_increment_with_the_same_answers(
     splice_seed: Path, splice_increment: Path, replaced_all: Path, tmp_path: Path,
 ) -> None:
@@ -421,6 +454,25 @@ def test_prove_only_refuses_a_differently_identified_increment_with_the_same_ans
     assert result.exit_code == 1, result.output
     assert "increment_release_id" in result.stderr
     assert "last lineage entry is not this request's" in result.stderr
+
+
+def test_prove_only_refuses_lineage_that_differs_between_destination_manifests(
+    splice_seed: Path, splice_increment: Path, replaced_all: Path, tmp_path: Path,
+) -> None:
+    destination = copied(replaced_all, tmp_path)
+    dense_path = destination / "dense/manifest.json"
+    dense = _manifest(destination, "dense/manifest.json")
+    lineage = dense["provenance"]["lineage"]
+    assert lineage == _manifest(destination)["provenance"]["lineage"]
+    lineage[-1]["increment_release_id"] = "different-increment"
+    dense_path.write_text(json.dumps(dense))
+
+    result = CliRunner().invoke(
+        app, [*_replace_all_args(splice_seed, destination, splice_increment), "--prove-only"]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "manifest.json and dense/manifest.json disagree on provenance.lineage" in result.stderr
 
 
 def _ids(release: Path) -> list[str]:

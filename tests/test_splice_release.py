@@ -243,6 +243,28 @@ def test_splice_plan_refuses_disagreement_between_source_clumps_declarations(
         plan_splice(source, drop=DROPPED)
 
 
+@pytest.mark.parametrize("remaining", [".", "dense"])
+def test_splice_plan_refuses_clumps_left_by_an_interrupted_rerun(
+    splice_seed: Path, tmp_path: Path, remaining: str,
+) -> None:
+    source = copied(splice_seed, tmp_path)
+    for component in (".", "dense"):
+        manifest_path = source / component / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        assert manifest.pop("clumps")
+        manifest_path.write_text(json.dumps(manifest))
+
+        tier_path = source / component / "data.zarr/top_hits/p_5e_08"
+        tier = zarr.open_group(str(tier_path), mode="r+")
+        assert "clumps" in tier
+        if component != remaining:
+            del tier["clumps"]
+
+    with pytest.raises(SpliceError, match="Clumps declaration and 5e-8 group disagree") as refused:
+        plan_splice(source, drop=DROPPED)
+    assert str(refused.value).startswith(f"{source / remaining}:")
+
+
 def test_a_clumped_source_without_its_ld_store_is_refused(
     splice_seed: Path, tmp_path: Path
 ) -> None:
