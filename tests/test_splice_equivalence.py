@@ -47,7 +47,9 @@ exact exception is its `float32` value, which both builds hold from the same sou
 value, so two exceptions compare equal and an exception against a coded cell within the
 coded side's half step. The one widening: a **crossover** cell, whose value completion
 took from a coded Overflow cell of the observed build (named by that build), carries its
-release's half step as well; an exact Increment cell carried into the splice does not.
+release's half step as well, plus the decoded `float32`'s own rounding (real-data round 1:
+368 Dense cells, each a crossover exception within it); an exact Increment cell carried
+into the splice does not.
 
 **Reached by the Trial build:** a union `residual_range` other than R_B's (2.0 against
 0.5, difference 3), and added and kept SEs that decode other than the union's (difference
@@ -466,13 +468,16 @@ def _eaf_cells(group: Any, codes: np.ndarray, baseline: np.ndarray, step: float,
                ) -> tuple[np.ndarray, np.ndarray]:
     """Coded `eaf` cells as float64 logits and allowances (`codec.stored_eaf_logits`). An
     exception in a `crossover` cell, whose value completion took from the observed
-    build's coded Overflow cell, carries this release's half step (module docstring)."""
+    build's coded Overflow cell, decoded and rounded to `float32`, carries this release's
+    half step and that value's own rounding (`codec.exact_eaf_allowance`; module
+    docstring)."""
     table = (np.asarray(group["eaf_exception_index"][:], np.int64),
              np.asarray(group["eaf_exception_value"][:], np.float32))
-    logits, allowance = stored_eaf_logits(codes, baseline, step, exception_values(*table, keys))
+    held = exception_values(*table, keys)
+    logits, allowance = stored_eaf_logits(codes, baseline, step, held)
     if crossover is not None:
         carried = (np.asarray(codes) == EAF_EXCEPTION) & crossover
-        allowance = allowance + np.where(carried, step / 2, 0.0)
+        allowance = allowance + np.where(carried, step / 2 + exact_eaf_allowance(held), 0.0)
     return logits, allowance
 
 
@@ -1801,3 +1806,46 @@ def test_a_merge_that_blanks_a_one_sided_source_alid_fails_the_proof(
     one_sided = set(_one_sided_alids())
     named = {d.split()[1] for d in refused.value.differences if d.startswith("names: ")}
     assert one_sided <= named, refused.value.differences
+
+
+def _crossover_pair() -> tuple[np.float32, np.float32, np.float32, float, int]:
+    """A crossover cell and its exact twin, built as the real-data run met them (round
+    1, item 2): the union's crossover holds `float32(expit(logit(b) + k·step))`, decoded
+    from the observed build's code, and the splice the exact source `float32` the code was
+    rounded from, its residual just under half a step, on the side away from the decoded
+    value's own rounding. Returns (baseline, union's value, splice's value, step, k)."""
+    step, b = 0.5 / 127, np.float32(0.99)
+    lb = float(np.log(b / (1 - b)))
+    for k in range(40, 127):
+        centre = lb + k * step
+        decoded = np.float32(1 / (1 + np.exp(-centre)))
+        rounding = float(exact_eaf_logits(np.array([decoded]))[0]) - centre
+        target = centre - np.sign(rounding) * (step / 2 - abs(rounding) / 10)
+        exact = np.float32(1 / (1 + np.exp(-target)))
+        residual = float(exact_eaf_logits(np.array([exact]))[0]) - centre
+        apart = abs(float(exact_eaf_logits(np.array([exact]))[0])
+                    - float(exact_eaf_logits(np.array([decoded]))[0]))
+        if abs(residual) <= step / 2 and apart > step / 2:
+            return b, decoded, exact, step, k
+    raise AssertionError("no crossover pair past the half step in the searched codes")
+
+
+def test_a_crossover_exception_carries_its_decoded_float32_rounding() -> None:
+    """A crossover's value was decoded from a code and rounded to `float32`: against its
+    exact twin it is off by the code's half step plus that rounding, which the half step
+    alone does not cover (all 368 of the real-data run's Dense cells past the bound, each
+    within it, the largest at 0.967 of it). Its allowance is both."""
+    from opengwasdb.store_reader.encoding.plan import EAF_EXCEPTION
+
+    b, decoded, exact, step, _ = _crossover_pair()
+    codes, baseline, keys = (np.array([EAF_EXCEPTION], np.int8), np.array([b], np.float32),
+                             np.array([0], np.int64))
+
+    def group(value: np.float32) -> dict[str, np.ndarray]:
+        return {"eaf_exception_index": np.array([0], np.int64),
+                "eaf_exception_value": np.array([value], np.float32)}
+
+    union = _eaf_cells(group(decoded), codes, baseline, step, keys, np.array([True]))
+    splice = _eaf_cells(group(exact), codes, baseline, step, keys, np.array([False]))
+    assert union[1][0] > step / 2  # the crossover's rounding, at its own value
+    assert eaf_logits_agree(union[0], union[1], splice[0], splice[1])[0]

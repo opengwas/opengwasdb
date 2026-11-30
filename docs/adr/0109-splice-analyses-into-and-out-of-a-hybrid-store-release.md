@@ -719,7 +719,12 @@ imputation, which is difference 10.
 `logit(baseline) + code·step`, with half its release's step. An exact exception compares
 equal: both builds hold the same source value as the same `float32`. One widening: a
 **crossover** cell, whose value completion took from a coded Overflow cell of the
-observed build (that build names it), carries its release's half step as well. An exact
+observed build (that build names it), carries its release's half step as well, and the
+`float32` rounding of the value it was decoded to, at that value: completion holds the
+decoded frequency, `expit(logit(b) + code·step)` rounded to `float32`, as the exception
+*(#522, real-data round 1: 368 Dense cells and the two subset cells they hold were past
+the half step alone, by 2e-8 to 5.7e-6 in logit, each crossover exception against its
+exact twin and each within that rounding, the largest at 0.967 of it)*. An exact
 Increment cell carried into the splice gets no widening.
 
 **Real data** *(owner, 29 Nov)*. The same three steps on a small real Hybrid built under
