@@ -31,6 +31,7 @@ import os
 import resource
 import shutil
 import threading
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -974,20 +975,25 @@ def test_dense_guard_ignores_writes_outside_the_panel_inventory(
     assert {cpra for cpra, cell in _cells(dst).items() if cell[4]} == set(_IMPUTED)
 
 
+@pytest.fixture
+def interrupted_dense_paths(tmp_path: Path) -> tuple[Path, Path, Path]:
+    dst = _old_destination(tmp_path / "published")
+    checkpoint = checkpoint_dir_for(dst)
+    return dst, checkpoint, checkpoint / "blocks" / f"1__{_BLOCK}.npz"
+
+
 @pytest.mark.parametrize(("failure", "workers"), [("open", 1), ("open", 2), ("scan", 1)])
 def test_dense_retries_inconclusive_panel_io_after_a_fill(
-    failure: str, workers: int, source: Path, panel: Path, genome: Path, tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    failure: str, workers: int, source: Path, panel: Path, genome: Path,
+    interrupted_dense_paths: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from opengwasdb.layouts.dense import complete
 
     second = "100023-100024"
     _write_panel_block(panel, second, [("1:100023:A:G", 100_023, "G", 0.2, "")])
     matrix = panel / "EUR" / "1" / f"{second}.ldeig.npz"
-    dst = _old_destination(tmp_path / "published")
+    dst, checkpoint, saved_fill = interrupted_dense_paths
     old = _checkpoint_bytes(dst)
-    checkpoint = checkpoint_dir_for(dst)
-    saved_fill = checkpoint / "blocks" / f"1__{_BLOCK}.npz"
     _project_on_the_first_eigenvector(monkeypatch)
     with monkeypatch.context() as patch:
         _inject_panel_io_failure(patch, matrix, saved_fill, failure)
@@ -1050,6 +1056,93 @@ def _inject_panel_io_failure(
         patch.setattr(os, "open", open_matrix)
     else:
         patch.setattr(Path, "lstat", lstat_matrix)
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["worker-error", "parent-interrupt"])
+def test_dense_retries_a_settled_worker_io_error(
+    interrupt: bool, source: Path, panel: Path, genome: Path,
+    interrupted_dense_paths: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.layouts.dense import complete
+
+    second = "100023-100024"
+    _write_panel_block(panel, second, [("1:100023:A:G", 100_023, "G", 0.2, "")])
+    table = panel / "EUR" / "1" / f"{second}.tsv"
+    matrix = table.with_suffix(".ldeig.npz")
+    expected_marker = f"bound-inputs-v1:{scan_panel_inputs(panel, 'EUR').version}\n"
+    dst, checkpoint, saved_fill = interrupted_dense_paths
+    old = _checkpoint_bytes(dst)
+    _project_on_the_first_eigenvector(monkeypatch)
+    with monkeypatch.context() as patch:
+        observed = _settle_worker_io_after_first_error(patch, saved_fill, matrix, interrupt)
+        with pytest.raises((RuntimeError, KeyboardInterrupt, PanelInputUnavailable)) as raised:
+            _complete(source, dst, panel, genome, options=CompletionOptions(
+                overwrite=True, n_workers=2,
+            ))
+    [later] = observed
+    assert isinstance(later, PanelInputUnavailable)
+    assert later.errno == errno.EIO and later.filename == str(matrix)
+    assert raised.value is later
+    assert (checkpoint / "panel-read-version").read_text() == expected_marker
+    assert _checkpoint_bytes(dst) == old
+    with np.load(saved_fill) as record:
+        assert record["f_z"].size == len(_IMPUTED)
+    run_block = complete._run_block
+
+    def retry_pending_block(task: Any) -> None:
+        assert task.tsv_path == table
+        run_block(task)
+
+    monkeypatch.setattr(complete, "_run_block", retry_pending_block)
+    resume_dense_completion(checkpoint)
+    assert not checkpoint.exists()
+    assert {cpra for cpra, cell in _cells(dst).items() if cell[4]} == set(_IMPUTED)
+
+
+def _settle_worker_io_after_first_error(
+    patch: pytest.MonkeyPatch, saved_fill: Path, matrix: Path, interrupt: bool,
+) -> list[BaseException | None]:
+    from opengwasdb.completion import parallel
+    from opengwasdb.layouts.dense import complete
+
+    fork = multiprocessing.get_context("fork")
+    second_started, joining = fork.Event(), fork.Event()
+    observed: list[BaseException | None] = []
+    write = complete.write_block_checkpoint
+    original_open = os.open
+    shutdown = ProcessPoolExecutor.shutdown
+    parent = os.getpid()
+
+    def save_then_fail(path: Path, *args: Any, **kwargs: Any) -> None:
+        assert path == saved_fill and os.getpid() != parent
+        assert second_started.wait(10), "the second worker must already be running"
+        write(path, *args, **kwargs)
+        raise RuntimeError("first worker failed after saving its fill")
+
+    def open_matrix(path: Any, *args: Any, **kwargs: Any) -> int:
+        if path == matrix and os.getpid() != parent:
+            second_started.set()
+            assert joining.wait(10), "parent did not start shutdown after the first failure"
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+        return original_open(path, *args, **kwargs)
+
+    def first_error_then_io(futures):
+        first, second = futures
+        second.add_done_callback(lambda future: observed.append(future.exception()))
+        if interrupt:
+            assert isinstance(first.exception(timeout=10), RuntimeError)
+            raise KeyboardInterrupt("completion interrupted")
+        yield from futures
+
+    def release_worker_at_shutdown(pool, *args, **kwargs):
+        joining.set()
+        return shutdown(pool, *args, **kwargs)
+
+    patch.setattr(complete, "write_block_checkpoint", save_then_fail)
+    patch.setattr(os, "open", open_matrix)
+    patch.setattr(parallel, "as_completed", first_error_then_io)
+    patch.setattr(ProcessPoolExecutor, "shutdown", release_worker_at_shutdown)
+    return observed
 
 
 @pytest.mark.parametrize("operation", ["read", "seek", "tell"])

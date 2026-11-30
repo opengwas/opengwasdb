@@ -40,6 +40,7 @@ from errno import EINVAL
 from functools import lru_cache
 from pathlib import Path
 from typing import BinaryIO, Literal
+from zipfile import BadZipFile
 
 import numpy as np
 import pysam
@@ -364,19 +365,30 @@ def open_panel_indel_reference(ancestry_dir: Path) -> Iterator[PanelIndelReferen
 
 
 def _table_references(
-    tabix: pysam.TabixFile, chrom: str, start_bp: int, end_bp: int
+    tabix: pysam.TabixFile, table: Path, chrom: str, start_bp: int, end_bp: int,
 ) -> dict[IndelKey, str]:
     """``key -> reference`` for the settled indels the table holds in one
     block's extent."""
     if chrom not in tabix.contigs:
         return {}
     settled: dict[IndelKey, str] = {}
-    for line in tabix.fetch(chrom, max(start_bp - 1, 0), end_bp):
+    lines = tabix.fetch(chrom, max(start_bp - 1, 0), end_bp)
+    for line in _tabix_lines(table, lines):
         chromosome, pos, allele1, allele2, reference, _outcome = line.split("\t")
         key = indel_key(chromosome, pos, allele1, allele2)
         if key is not None and reference != ".":
             settled[key] = reference
     return settled
+
+
+def _tabix_lines(table: Path, lines: Iterable[str]) -> Iterator[str]:
+    try:
+        yield from lines
+    except ValueError as exc:
+        if bound_panel_version() is None or str(exc) != "iteration failed (error code -2)":
+            raise
+        # Pysam drops the errno and gives native read/seek and record errors the same code.
+        raise PanelInputUnavailable(None, str(exc), str(table)) from exc
 
 
 def indel_reference_rows(table: Path) -> Iterator[tuple[str, str, str, str, str, str]]:
@@ -385,7 +397,7 @@ def indel_reference_rows(table: Path) -> Iterator[tuple[str, str, str, str, str,
     outcome. Read only once its provenance vouches for it (ADR 0079 §6)."""
     tabix = _open_indel_reference(str(table)).tabix
     for contig in tabix.contigs:
-        for line in tabix.fetch(contig):
+        for line in _tabix_lines(table, tabix.fetch(contig)):
             chromosome, pos, allele1, allele2, reference, outcome = line.split("\t")
             yield chromosome, pos, allele1, allele2, reference, outcome
 
@@ -676,7 +688,7 @@ def _block_alleles(
     settled: Mapping[IndelKey, str] = {}
     if source == "table" and indel_table is not None:
         tabix = _open_indel_reference(str(indel_table)).tabix
-        settled = _table_references(tabix, chrom, table.min_bp, table.max_bp)
+        settled = _table_references(tabix, indel_table, chrom, table.min_bp, table.max_bp)
     return _tallied([_place_row(table, i, settled) for i in range(len(table.snp_ids))], source)
 
 
@@ -690,11 +702,13 @@ def cpra_block_alleles(
     complemented (`LDBlock.oriented_eigenvectors`, `eaf_for_a1`), so both are for ALT, as a
     0.4.0 Store's statistics are. One indel spelt two ways, by the panel and a source, is one
     CPRA, so completion unions it and never imputes it beside the observed one."""
-    source = _reference_source(table, indel_reference.path)
+    path = indel_reference.path
+    source = _reference_source(table, path)
     settled: Mapping[IndelKey, str] = {}
     if source == "table":
+        assert path is not None
         settled = _table_references(
-            indel_reference.read().tabix, chrom, table.min_bp, table.max_bp
+            indel_reference.read().tabix, path, chrom, table.min_bp, table.max_bp,
         )
     rows = [_cpra_row(table, i, settled, genome) for i in range(len(table.snp_ids))]
     return _tallied(rows, source, (CPRA_INDEL_UNPLACED_REASONS, CPRA_SNV_UNPLACED_REASONS))
@@ -1318,6 +1332,9 @@ class _GuardedNpzReader:
             return self._handle.read(size)
 
     def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_SET and offset < 0:
+            # A malformed directory can point to a member before the archive starts.
+            raise BadZipFile(f"Negative ZIP member offset {offset}")
         with _preserve_npz_io(short_seek=whence == os.SEEK_END and offset < -self._size):
             return self._handle.seek(offset, whence)
 

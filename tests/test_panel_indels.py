@@ -125,6 +125,17 @@ def _fills(tsv: Path) -> dict[str, float]:
     return {result.alids[fill["local_index"]]: fill["z"] for fill in result.fills}
 
 
+def test_a_guarded_tabix_row_with_missing_fields_is_refused_as_format_error(tmp_path: Path):
+    tsv = _write_block(tmp_path)
+    plain = tmp_path / "EUR" / "indel_reference.tsv"
+    plain.write_text("1\t2500\tG\tGGGGCC\tGGGGCC\n")
+    compress_indel_reference(plain)
+
+    with bound_panel_inputs(scan_panel_inputs(tmp_path, "EUR")):
+        with pytest.raises(ValueError, match="not enough values to unpack"):
+            load_block(tsv)
+
+
 @pytest.mark.parametrize("declared_by", ["ref-column", "table"])
 def test_a_panel_deletion_is_imputed_for_its_reference_allele(tmp_path: Path, declared_by: str):
     """The deletion's A1, `GGGGCC`, is the other allele of its `EA`, so its LD with

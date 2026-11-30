@@ -136,10 +136,11 @@
   fills. Dense rejects checkpoint reuse after detecting a panel change during
   completion or resume, including a retargeted ancestry or chromosome link.
   Transient LD archive or Tabix I/O errors retain the active panel identity
-  check for a retry. An interrupted worker shutdown requires a restart if a
-  block worker's outcome is still unknown. Repeated ALT frequencies that agree
-  at float32 precision retain their reference EAF, including frequencies
-  expressed as exact decimal REF complements.
+  check for a retry, including errors reported by a worker during shutdown.
+  An interrupted shutdown requires a restart if a block worker's outcome is
+  still unknown. Malformed LD archives can fall back to a usable LD matrix.
+  Repeated ALT frequencies that agree at float32 precision retain their
+  reference EAF, including frequencies expressed as exact decimal REF complements.
   Reference Completion retains its existing imputation method. Under ALT orientation,
   the cubic rescaler can change imputed z even after aligning both releases to the
   same allele. In a 100-cell OGS-00003 comparison, the largest observed change was

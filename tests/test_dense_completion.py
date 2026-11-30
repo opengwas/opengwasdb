@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import logging
+import os
+import random
 import re
+import struct
 from pathlib import Path
 from shutil import copytree
+from zipfile import ZipFile
 
 import numpy as np
 import panel_identity_checks as checks
@@ -15,7 +20,7 @@ from completion_counts import declared_and_masked
 from completion_releases import assert_same_release
 from dense_sources import build_dense_fixture, write_dense_manifest
 from format_0_2_3 import follow_stamp
-from ld_blocks import write_ld_block
+from ld_blocks import compress_indel_reference, write_ld_block
 
 from benchmarks.compare_top_hits import compare_top_hits
 from opengwasdb.admission import NotAdmitted
@@ -41,7 +46,11 @@ from opengwasdb.layouts.dense.complete import (
     resume_dense_completion,
 )
 from opengwasdb.model.analyses import write_analyses
-from opengwasdb.model.ld_panel_files import bound_panel_inputs, scan_panel_inputs
+from opengwasdb.model.ld_panel_files import (
+    PanelInputUnavailable,
+    bound_panel_inputs,
+    scan_panel_inputs,
+)
 from opengwasdb.query import query_store
 from opengwasdb.store.arrays import compressor, create_array
 from opengwasdb.store.open import OpenGWASDBStore, open_store
@@ -934,6 +943,96 @@ def _complete_until_the_crash(monkeypatch, observed_store, dst, ld_panel):
         )
 
 
+def test_dense_retries_native_tabix_iterator_io(tmp_path, observed_store, ld_panel, monkeypatch):
+    from opengwasdb.completion import ld_panel as panel_module
+
+    panel = ld_panel
+    ancestry = panel / "EUR"
+    write_ld_block(
+        ancestry / "2", "1-500000", [("2:100000:A:AA", 0.2, 100_000)], write_npz=True,
+    )
+    plain = ancestry / "indel_reference.tsv"
+    rng = random.Random(517)
+    # Put the indexed row beyond the data HTSlib buffers during open.
+    comments = "".join(f"#{rng.randbytes(96).hex()}\n" for _ in range(2000))
+    plain.write_text(comments + "2\t100000\tA\tAA\tA\tsettled_agree\n")
+    compress_indel_reference(plain)
+    table = plain.with_suffix(".tsv.gz")
+    dst = tmp_path / "published"
+    dst.mkdir()
+    previous = dst / "previous"
+    previous.write_bytes(b"previous destination")
+    checkpoint = checkpoint_dir_for(dst)
+    expected_marker = f"bound-inputs-v1:{scan_panel_inputs(panel, 'EUR').version}\n"
+    _stub_fits(monkeypatch)
+
+    with monkeypatch.context() as patch:
+        _crash_on_the_second_block(patch)
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            complete_dense_store(
+                observed_store, dst, PanelSource(ld_panel),
+                CompletionOptions(min_cor=0.0, overwrite=True),
+            )
+    [fill] = (checkpoint / "blocks").glob("*.npz")
+    saved_fill = fill.read_bytes()
+    with np.load(fill) as record:
+        assert record["f_alid"].size > 0
+
+    panel_module._indel_references.clear()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(panel_module.pysam, "TabixFile", _unseekable_tabix_handle(table))
+            with pytest.raises((PanelInputUnavailable, ValueError)) as raised:
+                resume_dense_completion(checkpoint)
+    finally:
+        panel_module._indel_references.clear()
+    assert isinstance(raised.value, PanelInputUnavailable), raised.value
+    assert raised.value.errno is None and raised.value.filename == str(table)
+    assert str(raised.value.__cause__) == "iteration failed (error code -2)"
+    assert fill.read_bytes() == saved_fill
+    assert (checkpoint / "panel-read-version").read_text() == expected_marker
+    assert previous.read_bytes() == b"previous destination"
+
+    run_block = complete_module._run_block
+
+    def run_pending(task):
+        assert task.checkpoint_path != fill, "resume must reuse the saved fill"
+        run_block(task)
+
+    monkeypatch.setattr(complete_module, "_run_block", run_pending)
+    resume_dense_completion(checkpoint)
+    assert not checkpoint.exists()
+    assert int(open_store(dst).arrays(mode="r")["imputed"][:].sum()) == 1
+
+
+def _unseekable_tabix_handle(table: Path):
+    from opengwasdb.completion import ld_panel as panel_module
+
+    native_tabix = panel_module.pysam.TabixFile
+
+    def table_fds() -> set[int]:
+        return {
+            int(fd.name) for fd in Path("/proc/self/fd").iterdir()
+            if fd.is_symlink() and Path(os.readlink(fd)) == table
+        }
+
+    def open_then_break_seek(path: str, *, index: str):
+        assert Path(os.readlink(path)) == table
+        before = table_fds()
+        tabix = native_tabix(path, index=index)
+        assert tabix.contigs == ["2"]
+        [native_fd] = table_fds() - before
+        read_end, write_end = os.pipe()
+        os.close(write_end)
+        try:
+            os.dup2(read_end, native_fd)
+        finally:
+            os.close(read_end)
+        return tabix
+
+    return open_then_break_seek
+
+
 class TestResume:
     def test_cli_complete_dense_and_its_resume_report_the_coverage(
         self, tmp_path, observed_store, ld_panel, monkeypatch
@@ -1413,6 +1512,31 @@ class TestPanelArtifacts:
             values, vectors = load_ld_eigenvectors(block)
         np.testing.assert_array_equal(values, expected_values)
         np.testing.assert_array_equal(vectors, expected_vectors)
+
+    def test_guarded_negative_zip_member_seek_falls_back_to_matrix(self, tmp_path):
+        panel = tmp_path / "panel"
+        tsv = panel / "EUR" / "1" / "100000-100001.tsv"
+        tsv.parent.mkdir(parents=True)
+        tsv.write_text("CHR\tSNP\tOA\tEA\tEAF\tBP\tREF\n1\t1:100000:A:G\tA\tG\t0.2\t100000\tA\n")
+        matrix = tsv.with_suffix(".unphased.vcor1.gz")
+        with gzip.open(matrix, "wt") as output:
+            output.write("1\n")
+        archive = tsv.with_suffix(".ldeig.npz")
+        np.savez(archive, values=np.array([1.0]), vectors=np.array([[1.0]]))
+        content = bytearray(archive.read_bytes())
+        directory_offset = content.rindex(b"PK\x05\x06") + 16
+        (offset,) = struct.unpack_from("<I", content, directory_offset)
+        struct.pack_into("<I", content, directory_offset, offset + 8)
+        archive.write_bytes(content)
+        with ZipFile(archive) as broken:
+            assert broken.getinfo("values.npy").header_offset == -8
+
+        with bound_panel_inputs(scan_panel_inputs(panel, "EUR")):
+            block = load_block(tsv)
+            assert block is not None and block.ld_path == matrix and block.ldeig_npz_path == archive
+            values, vectors = load_ld_eigenvectors(block, 0.99)
+        np.testing.assert_array_equal(values, [1.0])
+        np.testing.assert_array_equal(np.abs(vectors), [[1.0]])
 
     def test_skips_when_neither_present(self, tmp_path):
         tsv = self._block(tmp_path, "blk", write_matrix=False, write_npz=False)

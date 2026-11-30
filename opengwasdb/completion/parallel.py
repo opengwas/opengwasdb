@@ -20,7 +20,11 @@ from typing import Any
 from opengwasdb.build.ordered_pool import single_threaded_fork_pool
 from opengwasdb.completion.checkpoint import PanelWorkerOutcomesUnknown
 from opengwasdb.encoding.timing import log_progress
-from opengwasdb.model.ld_panel_files import PanelInputChanged, bound_panel_version
+from opengwasdb.model.ld_panel_files import (
+    PanelInputChanged,
+    PanelInputUnavailable,
+    bound_panel_version,
+)
 
 log = logging.getLogger(__name__)
 
@@ -71,11 +75,20 @@ def run_block_tasks(
 def _check_panel_worker_outcomes(futures: list[Future[Any]]) -> None:
     """A restored panel cannot settle a replacement a worker saw during its read."""
     pending = False
+    unavailable: PanelInputUnavailable | None = None
     for future in futures:
         if not future.done():
             pending = True
-        elif not future.cancelled() and isinstance(error := future.exception(), PanelInputChanged):
+            continue
+        if future.cancelled():
+            continue
+        error = future.exception()
+        if isinstance(error, PanelInputChanged):
             raise error
+        if isinstance(error, PanelInputUnavailable):
+            unavailable = error
     if pending:
         # A Ctrl-C in the executor join may leave results in flight after the panel is restored.
         raise PanelWorkerOutcomesUnknown
+    if unavailable is not None:
+        raise unavailable
