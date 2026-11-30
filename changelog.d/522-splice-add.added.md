@@ -25,7 +25,10 @@
   none of these: give its facts as the registry's attestation, `--source-record FILE`, to
   both the Increment's build and the splice, and the new release records them as
   attested. The report lists every name the merge changed and each added Analysis's
-  EAF-orientation verdict and `eaf` exception share.
+  EAF-orientation verdict and `eaf` exception share. The new release records every
+  variant whose name may be a withheld dispute, and says so where it built on a release
+  that recorded none, so a later splice into it keeps those names blank; a `source_alid`
+  one release left empty at a variant it observed stays empty, a collision.
 
   A release whose `se` is `int8_residual` takes an add too (ADR 0109, ruling 10): each
   added Analysis gets its own `se_coefficients` row, fitted from its own cells, and must
