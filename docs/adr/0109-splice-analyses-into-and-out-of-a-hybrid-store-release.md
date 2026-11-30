@@ -677,7 +677,6 @@ produces it, and the test asserts the difference is exactly the one named.
 | 7 | `release_id`, `created_at`, `lineage` | every run |
 | 8 | (drop only) off-panel orphans: a pruned variant a rebuild keeps, and a carried orphan a rebuild drops (§6) | a variant observed only by D and routed without admission by a kept Analysis, and an association-less variant routed only by D |
 | 9 | *(owner: ruling 10)* `se`, where either release's is `int8_residual`: decoded SEs within **both releases' SE error bounds** in log (an imputed cell's with each release's input bound where the inputs differ, below), so `se_coefficients` and codes may differ, an added Analysis's and a kept one's (whose cells decode against each release's EAF). A release's bound is its residual half step (`r/254`), plus each decoded `float32`'s spacing (an added SE is coded from `se_exact`, #522, so no `float16` rounding enters it); a `float16` plane's own rounding. The union's `se` plan may differ too, another range or `float16`: permitted, and recorded. Kept SE stays `R_B`'s byte for byte | R_B `int8_residual`, SEs that follow the EAF; the union chooses its own plan (on the Trial, as on the owner's real data, the same kind and range) |
-| 10 | *(#522 fix round 6)* an imputed cell one release fills and the other leaves out for an SE above 65,504, **checked per cell**: the cell is imputed where it is held; its held SE lies within both releases' bounds of 65,504 (the holder's coding allowance, and each release's input bound from the block that imputes it), the only way the two can fall on opposite sides of the cutoff; and the release that left it out records at least as many out-of-range fills for that Analysis (`completion.se_out_of_range.imputed`) as it leaves such cells. The record counts per Analysis, not per cell, and a fill left out where a crossover later folds an observation is counted but leaves no empty cell, so the count is a lower bound, never an identity; the cell itself is identified by its SE. Held out of the Dense, subset, tier and answer comparisons alike, and counted in the reach record | none on the Trial (counted 0); planted: a cell held at an SE just under 65,504 by one release and recorded as left out by the other, and the same cell unrecorded, or held far below the cutoff, which are differences |
 
 **Cases where splice matches the union, and how:**
 
@@ -740,8 +739,12 @@ both, and a bounded factor moves a finite positive SE to neither overflow nor un
 is above 65,504 (`SE_FLOAT16_MAX`) and counts it in `completion.se_out_of_range.imputed`.
 An imputed SE is `median(se·√het)/√het_ref`, which can exceed every one of its inputs, so
 where it lies within both releases' bounds of 65,504 one release can keep the fill and the
-other leave it out. That is **permitted difference 10**, and nothing else is: any other
-cell one release filled and the other did not is a difference, in every structure.
+other leave it out. The manifest records a count per Analysis and `completion_quality`
+combines out-of-range fills with other missing cells. Neither identifies the omitted
+cell. A recorded count may also include a fill left out at a row where completion later
+folded an observation. The comparison therefore reports each one-sided fill in the
+Dense Component, Indexed Variant Subsets, Top-Hit tiers and answers. A cutoff exemption
+would require a record that identifies the omitted cell *(#522 fix round 12)*.
 
 **`se` on an imputed cell** *(#522 fix rounds 4 and 5)*. An imputed SE is not coded from a
 source value but computed, per LD block, from its Analysis's observed SEs there:
@@ -773,7 +776,7 @@ applied, under `float16` and `int8_residual` alike (spec §15, #338;
 `tests/test_se_out_of_range.py`, `test_the_codec_stores_such_an_association_as_missing_under_every_plan`).
 So the union, whatever its plan, holds no observed cell that the Increment leaves out, and
 an imputed median loses the same inputs in both. Fills are judged by the same rule after
-imputation, which is difference 10.
+imputation, with any one-sided fill reported as above.
 
 **`eaf` in the comparison** *(#522)*. A coded cell is compared as a float64 logit,
 `logit(baseline) + code·step`, with half its release's step. An exact exception compares
