@@ -23,7 +23,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from ogquery.cpra import ReferenceSequence
 
 from opengwasdb.admission.cells import admissible
 from opengwasdb.completion.checkpoint import BLOCK_FILL_DTYPE, BlockCompletionResult, QualityRow
@@ -210,13 +209,13 @@ def run_block(
     make_reader: BlockReaderFactory,
     ceded: CededAlids | None = None,
     outside: OutsideRegions | None = None,
-    genome: ReferenceSequence | None = None,
+    *,
+    prepared: LDBlock | None = None,
 ) -> BlockCompletionResult | None:
     """Complete one LD block for every Analysis its caller assigns to it.
 
-    ``genome`` is the Byte Genome a 0.4.0 source names: the block's rows are then keyed by
-    CPRA and signed for ALT (`ld_panel.load_block`), as the source's are. Without one they
-    are keyed by the 0.3 series' ALID.
+    Dense 0.4.0 completion supplies ``prepared``, the block the planner keyed
+    by CPRA. The legacy path reads and keys the block by ALID here.
 
     Returns ``None`` when the block itself cannot be loaded (caller writes no
     checkpoint in that case -- there is nothing to record). When the block's
@@ -228,8 +227,7 @@ def run_block(
     there owns (ADR 0072); ``outside`` marks its rows outside its regions (#430). The
     block fits both but fills and counts neither, so a ceded cell is counted once.
     """
-    # The 0.3 call unchanged: a 0.3 source's block is read as it always was.
-    block = load_block(tsv_path) if genome is None else load_block(Path(tsv_path), genome=genome)
+    block = load_block(tsv_path) if prepared is None else prepared
     if block is None:
         return None
 

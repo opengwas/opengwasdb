@@ -90,8 +90,13 @@ class LDBlock:
     unplaced_indels: dict[str, int]
     unplaced_snvs: dict[str, int]
 
+    #: For a prepared CPRA block, the ALT frequency already settled with the key.
+    oriented_eaf: np.ndarray | None = None
+
     def eaf_for_a1(self) -> np.ndarray:
-        """Each row's frequency of its ALID's A1."""
+        """Each row's frequency for its ALID's A1 or its CPRA's ALT."""
+        if self.oriented_eaf is not None:
+            return self.oriented_eaf
         return np.where(self.flipped, 1.0 - self.eaf, self.eaf)
 
     def oriented_eigenvectors(self, eigenvectors: np.ndarray) -> np.ndarray:
@@ -365,6 +370,7 @@ class PanelPlacement:
             if cpra
             else (INDEL_UNPLACED_REASONS, SNV_UNPLACED_REASONS)
         )
+        self.cpra = cpra
         self.sources: set[str] = set()
         self.tables: set[Path] = set()
         self.n_indels = 0
@@ -382,7 +388,8 @@ class PanelPlacement:
                 f"LD block {block.block_id} counts rows unplaced for {sorted(unknown)}, which "
                 "this completion's record does not hold: it was keyed by the other series"
             )
-        self.blocks[block.tsv_path] = BlockPlacement.of(block)
+        if not self.cpra:
+            self.blocks[block.tsv_path] = BlockPlacement.of(block)
         self.sources.add(block.indel_reference)
         if block.indel_reference == "table":
             table = indel_reference_table(block.tsv_path.parent.parent)
@@ -791,42 +798,6 @@ def panel_indel_frequencies(ld_dir: str | Path, ancestry: str) -> dict[str, floa
     return frequencies
 
 
-def panel_alt_frequencies(
-    ld_dir: str | Path, ancestry: str, genome: ReferenceSequence
-) -> dict[str, float]:
-    """``{CPRA: ALT frequency}`` of every row a 0.4.0 completion places (store-format §13,
-    "Completing a 0.4.0 release"): each block keyed by CPRA against ``genome``, its `EAF`, for
-    its `EA`, complemented where its `EA` is the CPRA's REF (`LDBlock.eaf_for_a1`), as its
-    eigenvector row is negated. A frequency outside ``[0, 1]`` is none.
-
-    Read from the blocks completion loads, so every CPRA it can fill has the frequency of the
-    row it was filled from. A CPRA two panel rows give two frequencies (one indel the panel
-    itself spells two ways) has none, and is logged: the release would otherwise carry one of
-    them for both."""
-    frequencies: dict[str, float] = {}
-    conflicting: set[str] = set()
-    for chrom in list_chromosomes(ld_dir, ancestry):
-        for block in list_all_blocks(ld_dir, ancestry, chrom, genome=genome):
-            _add_frequencies(frequencies, conflicting, block)
-    for cpra in conflicting:
-        del frequencies[cpra]
-    if conflicting:
-        log.warning(
-            "LD panel %s/%s: %d CPRAs have two ALT frequencies in the panel (e.g. %s) and "
-            "carry none",
-            ld_dir, ancestry, len(conflicting), sorted(conflicting)[0],
-        )
-    return frequencies
-
-
-def _add_frequencies(frequencies: dict[str, float], conflicting: set[str], block: LDBlock) -> None:
-    """One block's placed rows' frequencies, in ``[0, 1]``, into ``frequencies``; a key already
-    held at another value into ``conflicting``."""
-    for key, eaf in zip(block.alids, block.eaf_for_a1().tolist(), strict=True):
-        if key is not None and 0.0 <= eaf <= 1.0 and frequencies.setdefault(key, eaf) != eaf:
-            conflicting.add(key)
-
-
 def load_block(tsv_path: Path, *, genome: ReferenceSequence | None = None) -> LDBlock | None:
     """Load one LD block from its TSV path. Returns None if unreadable/incomplete.
 
@@ -883,6 +854,9 @@ def load_block(tsv_path: Path, *, genome: ReferenceSequence | None = None) -> LD
         n_indels_placed=alleles.n_placed,
         unplaced_indels=alleles.unplaced_indels,
         unplaced_snvs=alleles.unplaced_snvs,
+        oriented_eaf=(
+            None if genome is None else np.where(alleles.flipped, 1.0 - table.eaf, table.eaf)
+        ),
     )
 
 

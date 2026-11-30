@@ -1973,19 +1973,20 @@ def complete_ragged_command(
     with no region is carried observed-only; a region no LD block overlaps is
     listed in the summary (regions_without_block).
     """
-    import time
+    from opengwasdb.layouts.ragged.complete import CompletionResult, complete_ragged_store
 
-    from opengwasdb.layouts.ragged.complete import complete_ragged_store
+    def complete_with_coverage() -> tuple[CompletionResult, str]:
+        result = complete_ragged_store(
+            source_path,
+            dest_path,
+            _panel_source(ld_panel, ancestry, ld_panel_id),
+            _completion_options(min_cor, release_id, n_workers, overwrite),
+            cis_window_bp=cis_window_bp,
+            byte_genome=byte_genome,
+        )
+        return result, _written_association_coverage(result.output_path)
 
-    t0 = time.time()
-    result = complete_ragged_store(
-        source_path,
-        dest_path,
-        _panel_source(ld_panel, ancestry, ld_panel_id),
-        _completion_options(min_cor, release_id, n_workers, overwrite),
-        cis_window_bp=cis_window_bp,
-        byte_genome=byte_genome,
-    )
+    (result, coverage), elapsed = _timed(complete_with_coverage)
     _echo_summary(
         {
             "output_path": str(result.output_path),
@@ -1996,8 +1997,8 @@ def complete_ragged_command(
             "n_missing": result.n_missing,
             "n_regions_without_block": len(result.regions_without_block),
             "regions_without_block": list(result.regions_without_block),
-            "association_coverage": _written_association_coverage(result.output_path),
-            "elapsed_s": round(time.time() - t0, 1),
+            "association_coverage": coverage,
+            "elapsed_s": round(elapsed, 1),
         }
     )
 
@@ -2060,13 +2061,9 @@ def complete_dense_resume_command(
     Takes only the checkpoint directory path; all other build parameters are
     loaded from the build_params.json written by the original run.
     """
-    import time
-
     from opengwasdb.layouts.dense.complete import resume_dense_completion
 
-    t0 = time.time()
-    result = resume_dense_completion(checkpoint_dir, n_workers=n_workers)
-    elapsed = time.time() - t0
+    result, elapsed = _timed(resume_dense_completion, checkpoint_dir, n_workers=n_workers)
     _echo_dense_completion_result(result, elapsed)
 
 

@@ -23,6 +23,8 @@ completion and every older source refused.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,41 +48,19 @@ class OlderSourceRefused(UnsupportedFormatVersion):
     """A source older than 0.4.0 asked of a 0.4 completion (spec §21.4)."""
 
 
-def recorded_genome(genome: CompletionGenome | None) -> str | None:
-    """What a checkpoint's `build_params.json` records of ``genome``: its resolved path, which a
-    resumed completion verifies again (`completion_genome`); None for a 0.3 source."""
-    return None if genome is None else str(genome.path.resolve())
-
-
 @dataclass(frozen=True)
 class CompletionGenome:
-    """The Byte Genome a 0.4.0 completion keys its panel by: its path, as the caller gave it,
-    and the sequence digest computed from its bytes when it was verified.
+    """A run's verified mapping and the identity recorded in its checkpoint."""
 
-    A block worker opens it again by ``path`` (`opened`), since a memory-mapped genome cannot
-    be sent to a process; the block it reads is held to the plan's reading of the same block
-    (`BlockPlacement.require`), which keyed every row through the verified handle."""
-
+    handle: ByteGenome
     path: Path
     digest: str
 
-    def opened(self) -> ByteGenome:
-        """The handle `completion_genome` verified, which a forked block worker inherits (a
-        read-only mapping shares no file offset); one opened again by ``path`` in a process
-        that did not verify it, as a block worker started otherwise would be."""
-        handle = _OPENED.get(self.path)
-        if handle is None:
-            handle = _OPENED[self.path] = ByteGenome.open(self.path)
-        return handle
 
-
-#: The genomes this process has opened, by path: the verified handle first.
-_OPENED: dict[Path, ByteGenome] = {}
-
-
+@contextmanager
 def completion_genome(
     manifest: StoreManifest, byte_genome: str | Path | None, *, source: str
-) -> CompletionGenome | None:
+) -> Iterator[CompletionGenome | None]:
     """The Byte Genome a completion of the release ``manifest`` describes keys its panel by,
     verified, or None for a source older than 0.4.0 completed without one (the 0.3 path).
 
@@ -91,24 +71,20 @@ def completion_genome(
     # `_completes_cpra` first: it refuses a 0.4.0 source given no genome, and is True only
     # for one given a genome.
     if not _completes_cpra(manifest, byte_genome, source=source) or byte_genome is None:
-        return None
+        yield None
+        return
     wanted = cpra_normal_form(manifest).sequence
     if wanted is None:  # a 0.4.0 manifest's form always names one (`parse_cpra_normal_form`)
         raise ByteGenomeRequired(f"{source}'s cpra_normal_form names no sequence (spec §2)")
     build = open_cpra_build(byte_genome)
-    if build.digest != wanted.digest:
-        build.genome.close()
-        raise ByteGenomeNotTheSources(
-            f"{BYTE_GENOME_OPTION} {byte_genome} has sequence digest {build.digest}, but "
-            f"{source}'s CPRAs were formed on {wanted.digest} (its cpra_normal_form): a "
-            "panel keyed against it would not name the source's CPRAs (spec §2)"
-        )
-    path = Path(byte_genome)
-    stale = _OPENED.pop(path, None)
-    if stale is not None and stale is not build.genome:
-        stale.close()
-    _OPENED[path] = build.genome
-    return CompletionGenome(path, build.digest)
+    with build.genome:
+        if build.digest != wanted.digest:
+            raise ByteGenomeNotTheSources(
+                f"{BYTE_GENOME_OPTION} {byte_genome} has sequence digest {build.digest}, but "
+                f"{source}'s CPRAs were formed on {wanted.digest} (its cpra_normal_form): a "
+                "panel keyed against it would not name the source's CPRAs (spec §2)"
+            )
+        yield CompletionGenome(build.genome, build.path.resolve(), build.digest)
 
 
 def _completes_cpra(

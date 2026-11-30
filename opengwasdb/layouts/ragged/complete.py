@@ -338,10 +338,7 @@ def complete_ragged_store(
     byte_genome: `--byte-genome`, refused for a source older than 0.4.0; a 0.4.0 source is
         refused either way until Ragged completion of 0.4.0 is built (`refuse_cpra_layout`).
     """
-    refuse_cpra_layout(
-        StoreManifest.load(Path(source_path)), byte_genome,
-        source=f"source release {Path(source_path)}", layout="Ragged",
-    )
+    _refuse_cpra_source(Path(source_path), byte_genome)
     ld_dir, ancestry = panel.path, panel.ancestry
     table, impute_analysis_ids, resolved = _check_completion_inputs(
         Path(source_path), ld_dir, ancestry, cis_window_bp, impute_analysis_ids
@@ -384,6 +381,12 @@ def complete_ragged_store(
     return result
 
 
+def _refuse_cpra_source(source: Path, byte_genome: str | Path | None) -> None:
+    refuse_cpra_layout(
+        StoreManifest.load(source), byte_genome, source=f"source release {source}", layout="Ragged"
+    )
+
+
 def resume_ragged_completion(
     checkpoint_dir: str | Path,
     *,
@@ -401,6 +404,7 @@ def resume_ragged_completion(
     """
     checkpoint_dir = Path(checkpoint_dir)
     params = json.loads((checkpoint_dir / "build_params.json").read_text())
+    _refuse_cpra_source(Path(params["source_path"]), params.get("byte_genome"))
     checkpoint.require_same_panel(checkpoint_dir, params)
 
     impute_ids = params.get("impute_analysis_ids")

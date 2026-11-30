@@ -16,12 +16,15 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
+from opengwasdb.completion.genome import CompletionGenome
 from opengwasdb.completion.ld_panel import (
     PanelIdentity,
     PanelSource,
     check_panel_has_chromosomes,
 )
+from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.files import write_atomically
+from opengwasdb.store_reader.manifest import StoreManifest
 
 #: Most ALIDs are short (chr:pos:a1:a2), and a fixed-width byte string holds
 #: millions of them compactly. An ALID of more bytes than this (a long indel,
@@ -52,6 +55,51 @@ def is_long(encoded: bytes) -> bool:
 #: a checkpoint of it that holds a longer ALID has already lost which variant
 #: each such fill was for, and cannot be read right.
 CHECKPOINT_FORMAT = 3
+
+#: CPRA fills require the verified sequence, immutable source identity and
+#: panel digest under which the prepared block files and fills were written.
+CPRA_CHECKPOINT_FORMAT = 4
+
+
+def cpra_checkpoint_inputs(
+    source_path: Path, manifest: StoreManifest, genome: CompletionGenome
+) -> dict[str, object]:
+    """Identity of the immutable source release and the verified genome.
+
+    The source and genome paths are recorded separately for reopening. The
+    manifest hash also distinguishes replacements declaring the same IDs.
+    """
+    return {
+        "checkpoint_format": CPRA_CHECKPOINT_FORMAT,
+        "byte_genome": str(genome.path),
+        "byte_genome_digest": genome.digest,
+        "source_identity": {
+            "store_id": manifest.store_id,
+            "release_id": manifest.release_id,
+            "manifest_sha256": compute_file_sha256(source_path / "manifest.json"),
+        },
+    }
+
+
+def require_same_cpra_inputs(
+    params: dict[str, Any], source_path: Path, manifest: StoreManifest,
+    genome: CompletionGenome | None,
+) -> None:
+    """Refuse old CPRA checkpoints and mismatched sources before resuming any writes."""
+    if genome is None and params.get("checkpoint_format") != CPRA_CHECKPOINT_FORMAT:
+        return
+    if genome is None or params.get("checkpoint_format") != CPRA_CHECKPOINT_FORMAT:
+        raise ValueError(
+            "This checkpoint lacks a matching 0.4.0 source or current CPRA checkpoint format. "
+            "Restore the source, or restart the completion with --overwrite"
+        )
+    expected = cpra_checkpoint_inputs(source_path, manifest, genome)
+    for key in ("byte_genome_digest", "source_identity"):
+        if params.get(key) != expected[key]:
+            raise ValueError(
+                f"This checkpoint records {key}={params.get(key)!r}, but the verified input "
+                f"has {expected[key]!r}. Restore the input, or restart with --overwrite"
+            )
 
 
 def checkpoint_dir_for(dest_path: Path) -> Path:
@@ -152,16 +200,20 @@ def require_same_panel(checkpoint_dir: Path, params: dict[str, Any]) -> None:
         )
 
 
-def checkpoint_blocks_dir(checkpoint_dir: Path) -> Path:
+def checkpoint_blocks_dir(
+    checkpoint_dir: Path, *, format_version: int = CHECKPOINT_FORMAT
+) -> Path:
     """The directory a completion's block checkpoints live in, created, and
     the checkpoints a resumed run would keep checked (`require_current_checkpoints`)."""
     blocks_dir = Path(checkpoint_dir) / "blocks"
     blocks_dir.mkdir(parents=True, exist_ok=True)
-    require_current_checkpoints(checkpoint_dir)
+    require_current_checkpoints(checkpoint_dir, format_version=format_version)
     return blocks_dir
 
 
-def require_current_checkpoints(checkpoint_dir: Path) -> None:
+def require_current_checkpoints(
+    checkpoint_dir: Path, *, format_version: int = CHECKPOINT_FORMAT
+) -> None:
     """Refuse to resume from block checkpoints another format wrote.
 
     Called before a resumed completion schedules its blocks, so neither the
@@ -169,14 +221,18 @@ def require_current_checkpoints(checkpoint_dir: Path) -> None:
     directory and both ways out, as `require_fresh_destination` does.
     """
     written = sorted((Path(checkpoint_dir) / "blocks").glob("*.npz"))
-    stale = [path for path in written if _format_of(path) != CHECKPOINT_FORMAT]
+    stale = [path for path in written if _format_of(path) != format_version]
     if stale:
+        reason = (
+            "an older package wrote them, before a variant two LD blocks share had one owner "
+            "(ADR 0072) or before an ALID over 64 bytes was kept whole (#361)"
+            if format_version == CHECKPOINT_FORMAT
+            else "they lack the current CPRA checkpoint format"
+        )
         raise ValueError(
             f"The checkpoint directory {checkpoint_dir} holds {len(stale):,} of "
             f"{len(written):,} block checkpoint(s) not written in format "
-            f"{CHECKPOINT_FORMAT} (first {stale[0].name}): an older package wrote them, "
-            "before a variant two LD blocks share had one owner (ADR 0072) or before "
-            "an ALID over 64 bytes was kept whole (#361), and they cannot be resumed. "
+            f"{format_version} (first {stale[0].name}): {reason}, and they cannot be resumed. "
             "Restart the completion: delete it, or rerun the completion with "
             "--overwrite (overwrite=True) to discard it."
         )
@@ -228,11 +284,13 @@ class BlockCompletionResult:
     alids: list[str | None] = field(default_factory=list)
 
 
-def write_block_checkpoint(path: Path, result: BlockCompletionResult) -> None:
-    """Write one block's result to ``path`` atomically, in `CHECKPOINT_FORMAT`."""
+def write_block_checkpoint(
+    path: Path, result: BlockCompletionResult, *, format_version: int = CHECKPOINT_FORMAT
+) -> None:
+    """Write one block's result to ``path`` atomically, in the run's checkpoint format."""
     # Typed `Any` because `savez` takes `allow_pickle` beside the named arrays.
     arrays: dict[str, Any] = {
-        "format": np.array([CHECKPOINT_FORMAT], dtype=np.int32),
+        "format": np.array([format_version], dtype=np.int32),
         "block_id": np.array([result.block_id]),
         **_quality_arrays(result.quality_rows),
         **_fill_arrays(result),

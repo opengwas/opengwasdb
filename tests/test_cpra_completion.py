@@ -31,24 +31,27 @@ from typing import Any
 
 import numpy as np
 import pytest
-from ogquery.genome import write_byte_genome
+from ogquery.genome import ByteGenome, ByteGenomeMismatch, sidecar_path, write_byte_genome
 from ogquery.release import open_release
 
+from opengwasdb.completion.checkpoint import checkpoint_dir_for
 from opengwasdb.completion.genome import (
     ByteGenomeNotTheSources,
     ByteGenomeRequired,
     CpraCompletionNotBuilt,
     OlderSourceRefused,
+    completion_genome,
 )
 from opengwasdb.completion.ld_panel import PanelSource
+from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.layouts.dense.complete import complete_dense_store, resume_dense_completion
 from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
-from opengwasdb.layouts.ragged.complete import complete_ragged_store
+from opengwasdb.layouts.ragged.complete import complete_ragged_store, resume_ragged_completion
 from opengwasdb.store.open import open_store
-from opengwasdb.validation.rule import Severity
 from opengwasdb.validation.validate import validate_store
 from tests.cpra_genome import contig, write_genome
 from tests.test_cpra_builds import _EXPECTED, _HG19_ROWS, build_study
+from tests.test_validation_cpra import _unaligned_indel, _wrong_ref, messages
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 
@@ -70,18 +73,24 @@ _OBSERVED = _EXPECTED
 
 
 def write_panel(root: Path) -> Path:
+    _write_panel_block(root, _BLOCK, _PANEL)
+    return root
+
+
+def _write_panel_block(
+    root: Path, name: str, rows: list[tuple[str, int, str, float, str]]
+) -> None:
     block_dir = root / "EUR" / "1"
-    block_dir.mkdir(parents=True)
+    block_dir.mkdir(parents=True, exist_ok=True)
     lines = ["CHR\tSNP\tOA\tEA\tEAF\tBP\tREF"]
-    for snp, bp, ea, eaf, ref in _PANEL:
+    for snp, bp, ea, eaf, ref in rows:
         a, b = snp.split(":")[2:]
         lines.append(f"1\t{snp}\t{b if ea == a else a}\t{ea}\t{eaf}\t{bp}\t{ref}")
-    (block_dir / f"{_BLOCK}.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    values, vectors = np.linalg.eigh(np.ones((len(_PANEL), len(_PANEL))))
+    (block_dir / f"{name}.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    values, vectors = np.linalg.eigh(np.ones((len(rows), len(rows))))
     np.savez_compressed(
-        block_dir / f"{_BLOCK}.ldeig", values=values[::-1], vectors=vectors[:, ::-1]
+        block_dir / f"{name}.ldeig", values=values[::-1], vectors=vectors[:, ::-1]
     )
-    return root
 
 
 def _project_on_the_first_eigenvector(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -232,15 +241,21 @@ def test_the_completed_release_passes_validate_with_the_byte_genome_but_the_rsid
     assert result.failed() == {
         "manifest.dbsnp", "variant_table.rsid_integer_index", "variant_table.rsid_alias_index",
     }
-    # The genome's rules ran on it, not skipped: the REFs and the indel are the genome's.
-    for rule in ("variant_table.ref_alt", "variant_table.indel_left_aligned"):
-        assert rule in {f.rule for f in result.findings} or _ran(result, rule), rule
-        assert not [f for f in result.of(rule) if f.severity is Severity.SKIP], rule
 
 
-def _ran(result: Any, rule: str) -> bool:
-    """A rule that passed records nothing; one asked and skipped records a skip."""
-    return not result.of(rule)
+@pytest.mark.parametrize(
+    ("corrupt", "rule", "message"),
+    [
+        (_wrong_ref, "variant_table.ref_alt", "has REF 'G', but the sequence carries 'T'"),
+        (_unaligned_indel, "variant_table.indel_left_aligned", "normalises to 1:100004:CA:C"),
+    ],
+)
+def test_validate_finds_an_independent_axis_corruption_after_completion(
+    completed: Path, genome: Path, corrupt, rule: str, message: str
+) -> None:
+    corrupt(completed)
+    [finding] = messages(validate_store(completed, byte_genome=genome), rule)
+    assert message in finding
 
 
 def test_a_resumed_0_4_0_completion_verifies_its_genome_again_and_writes_the_same(
@@ -256,13 +271,19 @@ def test_a_resumed_0_4_0_completion_verifies_its_genome_again_and_writes_the_sam
         raise RuntimeError("crash after the axis")
 
     monkeypatch.setattr("opengwasdb.layouts.dense.complete.write_block_checkpoint", crash)
+    monkeypatch.chdir(tmp_path)
     with pytest.raises(RuntimeError, match="crash after the axis"):
-        _complete(source, dst, panel, genome)
+        _complete(source, dst, panel.relative_to(tmp_path), genome)
     params = json.loads(
         (checkpoint.checkpoint_dir_for(dst) / "build_params.json").read_text(encoding="utf-8")
     )
     assert params["byte_genome"] == str(genome.resolve())
+    assert params["checkpoint_format"] == 4
+    expected_digest = _manifest(source)["cpra_normal_form"]["sequence"]["digest"]
+    assert params["byte_genome_digest"] == expected_digest
+    assert params["source_identity"]["release_id"] == _manifest(source)["release_id"]
     monkeypatch.setattr("opengwasdb.layouts.dense.complete.write_block_checkpoint", original)
+    monkeypatch.chdir(tmp_path.parent)
     resume_dense_completion(checkpoint.checkpoint_dir_for(dst))
     cells = _cells(dst)
     assert {k for k, v in cells.items() if v[4]} == set(_IMPUTED)
@@ -280,27 +301,189 @@ def test_a_0_4_0_source_without_a_byte_genome_is_refused_before_anything_is_writ
     assert not dst.exists() and not (tmp_path / ".none.opengwasdb.checkpoint").exists()
 
 
-def test_a_byte_genome_of_another_sequence_is_refused_naming_both_digests(
-    source: Path, panel: Path, tmp_path: Path
-) -> None:
+def _different_genome(path: Path) -> Path:
     bases = contig()
-    other = write_byte_genome(
-        tmp_path / "other.bytes",
-        [("1", [bases[:-1] + "A" if bases[-1] != "A" else bases[:-1] + "C"]), ("3", [bases])],
-        assembly="GRCh38",
-        provenance={},
+    return write_byte_genome(
+        path, [("1", [bases[:-1] + ("A" if bases[-1] != "A" else "C")]), ("3", [bases])],
+        assembly="GRCh38", provenance={},
     )
-    from ogquery.genome import ByteGenome
 
-    with ByteGenome.open(other) as opened:
-        other_digest = opened.digest()
-    wanted = _manifest(source)["cpra_normal_form"]["sequence"]["digest"]
-    assert other_digest != wanted
-    dst = tmp_path / "other.opengwasdb"
-    with pytest.raises(ByteGenomeNotTheSources) as refused:
-        _complete(source, dst, panel, other)
-    assert other_digest in str(refused.value) and wanted in str(refused.value)
-    assert not dst.exists()
+
+def _bad_genome(kind: str, genome: Path, tmp_path: Path) -> tuple[Path | None, type[Exception]]:
+    if kind == "missing":
+        return None, ByteGenomeRequired
+    other = _different_genome(tmp_path / "other.bytes")
+    if kind == "mismatch":
+        return other, ByteGenomeNotTheSources
+    other.write_bytes(genome.read_bytes())
+    return other, ByteGenomeMismatch
+
+
+def _old_destination(dst: Path) -> Path:
+    dst.mkdir()
+    (dst / "previous-release").write_bytes(b"published")
+    return dst
+
+
+def _saved_params(dst: Path, **params: Any) -> Path:
+    checkpoint = checkpoint_dir_for(dst)
+    checkpoint.mkdir()
+    path = checkpoint / "build_params.json"
+    path.write_text(json.dumps({"dest_path": str(dst), **params}) + "\n")
+    return path
+
+
+@pytest.mark.parametrize("kind", ["missing", "invalid", "mismatch"])
+def test_overwrite_refuses_bad_genome_before_discarding_previous_work(
+    kind: str, source: Path, panel: Path, genome: Path, tmp_path: Path
+) -> None:
+    dst = _old_destination(tmp_path / "overwrite")
+    params = _saved_params(dst, saved="previous checkpoint")
+    before = params.read_bytes()
+    bad, error = _bad_genome(kind, genome, tmp_path)
+    with pytest.raises(error) as refused:
+        _complete(source, dst, panel, bad, options=CompletionOptions(overwrite=True))
+    assert params.read_bytes() == before
+    assert (dst / "previous-release").read_bytes() == b"published"
+    if kind == "mismatch":
+        assert bad is not None
+        with ByteGenome.open(bad) as opened:
+            assert opened.digest() in str(refused.value)
+        assert _manifest(source)["cpra_normal_form"]["sequence"]["digest"] in str(refused.value)
+
+
+@pytest.mark.parametrize("kind", ["missing", "invalid", "mismatch"])
+def test_dense_resume_verifies_genome_before_repairing_panel_identity(
+    kind: str, source: Path, panel: Path, genome: Path, tmp_path: Path
+) -> None:
+    dst = _old_destination(tmp_path / "resume")
+    bad, error = _bad_genome(kind, genome, tmp_path)
+    params = _saved_params(
+        dst, source_path=str(source), ld_dir=str(panel), ancestry="EUR",
+        byte_genome=None if bad is None else str(bad),
+    )
+    before = params.read_bytes()
+    with pytest.raises(error):
+        resume_dense_completion(params.parent)
+    assert params.read_bytes() == before
+    assert (dst / "previous-release").read_bytes() == b"published"
+
+
+@pytest.mark.parametrize("replace_genome", [False, True])
+def test_dense_resume_refuses_a_replacement_source_at_the_same_paths(
+    replace_genome: bool, source: Path, panel: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _project_on_the_first_eigenvector(monkeypatch)
+    dst = _old_destination(tmp_path / "resume")
+    source_copy = tmp_path / "source"
+    shutil.copytree(source, source_copy)
+    local_genome = write_genome(tmp_path / "genome.bytes")
+    with monkeypatch.context() as patch:
+        def stop_before_publish(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("stop after block checkpoints")
+
+        patch.setattr(
+            "opengwasdb.layouts.dense.complete._stream_completed_arrays", stop_before_publish
+        )
+        with pytest.raises(RuntimeError, match="stop after block checkpoints"):
+            _complete(
+                source_copy, dst, panel, local_genome, options=CompletionOptions(overwrite=True)
+            )
+
+    checkpoint = checkpoint_dir_for(dst)
+    params = (checkpoint / "build_params.json").read_bytes()
+    [block] = (checkpoint / "blocks").glob("*.npz")
+    fills = block.read_bytes()
+    if replace_genome:
+        new_genome = _different_genome(tmp_path / "replacement.bytes")
+        new_genome.replace(local_genome)
+        sidecar_path(new_genome).replace(sidecar_path(local_genome))
+        replacement = build_study(tmp_path / "replacement", local_genome)
+        shutil.rmtree(source_copy)
+        shutil.copytree(replacement, source_copy)
+    else:
+        manifest = _manifest(source_copy)
+        manifest["release_id"] += "-replacement"
+        (source_copy / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="checkpoint.*(source|genome)"):
+        resume_dense_completion(checkpoint)
+    assert (checkpoint / "build_params.json").read_bytes() == params
+    assert block.read_bytes() == fills
+    assert (dst / "previous-release").read_bytes() == b"published"
+
+
+@pytest.mark.parametrize("with_genome", [False, True])
+def test_ragged_resume_refuses_0_4_before_repairing_panel_identity(
+    with_genome: bool, source: Path, panel: Path, genome: Path, tmp_path: Path
+) -> None:
+    dst = _old_destination(tmp_path / "ragged-resume")
+    params = _saved_params(
+        dst, source_path=str(source), ld_dir=str(panel), ancestry="EUR",
+        byte_genome=str(genome) if with_genome else None,
+    )
+    before = params.read_bytes()
+    with pytest.raises(CpraCompletionNotBuilt if with_genome else ByteGenomeRequired):
+        resume_ragged_completion(params.parent)
+    assert params.read_bytes() == before
+    assert (dst / "previous-release").read_bytes() == b"published"
+
+
+def test_a_second_completion_cannot_close_the_first_completions_mapping(
+    source: Path, genome: Path
+) -> None:
+    manifest = open_store(source).manifest
+    with completion_genome(manifest, genome, source="first") as first:
+        assert first is not None
+        with completion_genome(manifest, genome, source="second") as second:
+            assert second is not None and second.handle is not first.handle
+        assert first.handle.fetch("1", 100_002, 100_003) == "T"
+
+
+def test_shared_cpras_keep_only_unambiguous_alt_frequencies(
+    source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Both copies of 100021 imply ALT EAF 0.2 (EA=G at 0.2, EA=A at 0.8).
+    # At 100016 the first block implies ALT EAF 0.8 and this one 0.6.
+    _write_panel_block(panel, "100016-100021", [
+        ("1:100016:A:G", 100_016, "G", 0.6, ""),
+        ("1:100021:A:G", 100_021, "A", 0.8, ""),
+    ])
+    _project_on_the_first_eigenvector(monkeypatch)
+    dst = tmp_path / "shared"
+    _complete(source, dst, panel, genome, options=CompletionOptions(n_workers=2))
+    cells = _cells(dst)
+    assert cells["1:100021:A:G"][3:] == pytest.approx((0.2, 1))
+    assert cells["1:100016:A:G"][4] == 1
+    assert np.isnan(cells["1:100016:A:G"][3])
+
+
+def test_the_panel_settles_each_row_once_across_worker_reads_and_resume(
+    source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from opengwasdb.completion import ld_panel
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    log = tmp_path / "settled"
+    settle = ld_panel.to_cpra
+
+    def record(*args: Any, **kwargs: Any) -> Any:
+        with log.open("a") as handle:
+            handle.write(f"{args[1]}\n")
+        return settle(*args, **kwargs)
+
+    monkeypatch.setattr(ld_panel, "to_cpra", record)
+    dst = tmp_path / "settled-release"
+    with monkeypatch.context() as patch:
+        def interrupt(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("interrupted before writing a block")
+
+        patch.setattr("opengwasdb.layouts.dense.complete.write_block_checkpoint", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted before writing a block"):
+            _complete(source, dst, panel, genome, options=CompletionOptions(n_workers=2))
+    resume_dense_completion(checkpoint_dir_for(dst), n_workers=2)
+    assert sorted(map(int, log.read_text().splitlines())) == sorted(bp for _, bp, *_ in _PANEL)
+    assert {cpra for cpra, cell in _cells(dst).items() if cell[4]} == set(_IMPUTED)
 
 
 def test_a_0_3_source_under_a_0_4_completion_is_refused_by_its_format_version(
@@ -319,14 +502,19 @@ def test_ragged_and_hybrid_refuse_the_byte_genome_for_a_0_3_source_and_any_0_4_0
 ) -> None:
     older = build_study(tmp_path / "older", None, hg19_rows=_HG19_ROWS[1:])
     panel_source = PanelSource(str(panel), "EUR")
+    dst = _old_destination(tmp_path / "x")
+    saved = _saved_params(dst, saved="previous checkpoint")
+    before = saved.read_bytes()
+    overwrite = CompletionOptions(overwrite=True)
     for complete in (complete_ragged_store, complete_hybrid_store):
         with pytest.raises(OlderSourceRefused):
-            complete(older, tmp_path / "x", panel_source, byte_genome=genome)
+            complete(older, dst, panel_source, overwrite, byte_genome=genome)
         with pytest.raises(ByteGenomeRequired):
-            complete(source, tmp_path / "x", panel_source, byte_genome=None)
+            complete(source, dst, panel_source, overwrite, byte_genome=None)
         with pytest.raises(CpraCompletionNotBuilt, match="0.4.0 Dense release only"):
-            complete(source, tmp_path / "x", panel_source, byte_genome=genome)
-    assert not (tmp_path / "x").exists()
+            complete(source, dst, panel_source, overwrite, byte_genome=genome)
+    assert saved.read_bytes() == before
+    assert (dst / "previous-release").read_bytes() == b"published"
 
 
 def test_the_cli_takes_byte_genome(

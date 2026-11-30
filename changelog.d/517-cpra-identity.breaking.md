@@ -119,8 +119,8 @@
   false stamp complaint. Spec §20.1 gains `--dbsnp` and drops "specified for 0.4.0".
 - **`complete-dense --byte-genome PATH` completes a 0.4.0 source to 0.4.0 (issue #517,
   spec §2, §13 "Completing a 0.4.0 release", §21.4).** The panel's rows are keyed by CPRA
-  against the Byte Genome (`load_block(genome=…)`, through `run_block`, the plan's block read
-  and the reference EAF), each placed for ALT: a row whose `EA` is its CPRA's REF has its
+  once against the Byte Genome and reused by the planner, workers and reference EAF writer.
+  Each row is placed for ALT: a row whose `EA` is its CPRA's REF has its
   eigenvector row negated and its frequency complemented, so imputed z, SE and EAF are for
   ALT. Completion unions CPRAs, so a panel indel spelt otherwise than a source's is the
   source's variant and is not imputed beside it (ADR 0108 §10). The completed release is
@@ -131,7 +131,9 @@
   `reference_not_an_allele`). A 0.4.0 source without `--byte-genome`, a Byte Genome whose
   sequence digest is not the source's (naming both), and, with `--byte-genome`, a source
   older than 0.4.0 (rebuild it at 0.4.0) are refused before anything is written
-  (`completion.genome`). `complete-dense-resume` verifies the recorded genome again.
+  (`completion.genome`). `complete-dense-resume` verifies the genome and checks the recorded
+  source identity and sequence digest before reusing 0.4.0 checkpoints. Repeated ALT
+  frequencies that agree at float32 precision retain their reference EAF.
   `refuse_completion_of_0_4_0` is gone. **Temporary (epic #525):** without `--byte-genome`
   a source older than 0.4.0 completes to 0.3.0 as before; `complete-ragged` and
   `complete-hybrid` take the option and refuse every 0.4.0 source until a 0.4.0 Ragged or
