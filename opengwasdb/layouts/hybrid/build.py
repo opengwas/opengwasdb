@@ -219,6 +219,7 @@ from opengwasdb.store_reader.hybrid import (
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
 from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, sorted_alids
+from opengwasdb.variants.cpra import require_axis_cpras
 from opengwasdb.variants.reference import iter_reference_alids, require_reference_version
 from opengwasdb.variants.routing import (
     FromReference,
@@ -827,7 +828,9 @@ def _panel_alids(options: _BuildOptions) -> set[str]:
     return panel_alids
 
 
-def _resolve_reference_panel(options: _BuildOptions, reference: VariantReference) -> set[str]:
+def _resolve_reference_panel(
+    options: _BuildOptions, reference: VariantReference,
+) -> tuple[set[str], str | Path]:
     """The Dense axis a ``--variant-reference`` build stores.
 
     The reference defines it. When ``--reference-panel`` is also supplied the two
@@ -837,8 +840,9 @@ def _resolve_reference_panel(options: _BuildOptions, reference: VariantReference
     instead, with a warning (issue #186).
     """
     reference_alids = set(reference.alids)
+    assert options.variant_reference is not None
     if options.reference_panel is None:
-        return reference_alids
+        return reference_alids, options.variant_reference
     panel_alids = _panel_alids(options)
     unknown = sorted_alids(panel_alids - reference_alids)
     if unknown:
@@ -849,8 +853,8 @@ def _resolve_reference_panel(options: _BuildOptions, reference: VariantReference
             options.variant_reference,
             unknown[0],
         )
-        return reference_alids
-    return panel_alids
+        return reference_alids, options.variant_reference
+    return panel_alids, options.reference_panel
 
 
 def _partition_variants(
@@ -972,11 +976,15 @@ def _route(
         cpras=cpra is not None,
     )
     if isinstance(authority, FromReference):
-        panel_alids = _resolve_reference_panel(options, authority.reference)
+        panel_alids, axis_path = _resolve_reference_panel(options, authority.reference)
         label = "Hybrid single-pass build"
     else:
         panel_alids = _panel_alids(options)
+        assert options.reference_panel is not None
+        axis_path = options.reference_panel
         label = "Hybrid two-pass build"
+    if cpra is not None:
+        require_axis_cpras(panel_alids, genome=cpra.genome, path=axis_path)
     routing = route_variants(
         [row.source for row in manifest_rows],
         authority,
@@ -3464,7 +3472,14 @@ def _resume_prepared(
     Dense rows and the Overflow plates are already keyed on that axis.
     """
     if state.has("fold"):
-        return _recorded_prepared(staged, manifest_rows, policies, state, consistency)
+        prepared = _recorded_prepared(staged, manifest_rows, policies, state, consistency)
+        # A checkpoint can predate the check of supplied axes in _route.
+        if options.cpra is not None:
+            require_axis_cpras(
+                prepared.partition.shared_sorted, genome=options.cpra.genome,
+                path=state.path / AXIS_SHARED,
+            )
+        return prepared
     return _prepare_build(
         staged, manifest_rows, policies, options, consistency, state.spill_dir
     )

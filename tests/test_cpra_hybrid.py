@@ -22,10 +22,11 @@ from opengwasdb.variants.reference import (
     UnsupportedReferenceVersion,
     read_variant_reference,
 )
+from opengwasdb.variants.routing import route
 from tests.cpra_genome import write_genome
 from tests.cpra_stores import assert_values, dropped, source_cpras, unharmonised_ssf, values
 from tests.extraction_fixtures import extract_from_manifest
-from tests.liftover_fixtures import write_two_strand_chain
+from tests.liftover_fixtures import write_collision_chain, write_two_strand_chain
 from tests.pass2_fixtures import write_vcf
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
@@ -180,6 +181,81 @@ def test_a_v2_plain_reference_keeps_an_unobserved_panel_cpra(
     assert source_cpras(store) == ({cpra: cpra for cpra in _PANEL | _OVERFLOW} | {unobserved: None})
 
 
+@pytest.mark.parametrize("builder,axis", [
+    (hybrid.build_hybrid_from_vcf_manifest, "variant_reference"),
+    (hybrid.build_hybrid_from_vcf_manifest, "reference_panel"),
+    (build_dense_from_vcf_manifest, "variant_reference"),
+])
+@pytest.mark.parametrize("key,detail", [
+    ("1:100015:A:C", "ref_mismatch"),
+    ("1:100007:AA:A", "1:100004:CA:C"),
+])
+def test_build_refuses_an_unobserved_cpra_that_is_not_normal(
+    tmp_path: Path, study: tuple[Path, Path, Path, Path], builder, axis: str,
+    key: str, detail: str,
+) -> None:
+    genome, manifest, _reference, _ = study
+    panel = tmp_path / "panel.txt"
+    panel.write_text(CPRA_MARKER + "\n".join([*_PANEL, key]) + "\n", encoding="utf-8")
+    assert key in read_variant_reference(panel, cpras=True).alids
+    store = tmp_path / "s.opengwasdb"
+    with pytest.raises(ValueError, match=f"{key}.*{detail}"):
+        builder(manifest, store, byte_genome=genome, store_id="s", release_id="r", **{axis: panel})
+    assert not store.exists()
+
+
+def test_v2_extraction_coalesces_indels_shifted_across_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse_global_union(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("V2 extraction materialised the genome-wide union")
+
+    monkeypatch.setattr(route, "materialize_site_union", refuse_global_union)
+    genome = write_genome(tmp_path / "grch38.bytes")
+    manifest = tmp_path / "study.tsv"
+    rows = []
+    for name, pos in (("a", 100_005), ("b", 100_007)):
+        vcf = write_vcf(tmp_path / f"{name}.vcf", [("1", pos, "AA", "A", 0.2, 0.1, 0.6)])
+        rows.append(_row(name, vcf, _VCF))
+    manifest.write_text(_HEADER + "".join(rows), encoding="utf-8")
+    readbacks = []
+    for workers, width, n_windows in ((1, 1.0, 0), (2, 0.000002, 2)):
+        path = tmp_path / f"extract-{workers}.tsv.gz"
+        result = extract_from_manifest(
+            manifest, path, byte_genome=genome, n_workers=workers, window_size_mb=width,
+        )
+        assert result.n_variants == 1 and result.n_source_keys == 2
+        assert result.n_windows == n_windows
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            readbacks.append(handle.read())
+    assert readbacks[0] == readbacks[1]
+    assert readbacks[1].splitlines()[-1].split("\t") == [
+        "1:100004:CA:C", "1", "100004", "CA", "C", "1:100005:AA:A;1:100007:AA:A", "",
+    ]
+
+
+def test_v2_extraction_drops_cross_window_lift_collisions(tmp_path: Path) -> None:
+    genome = write_genome(tmp_path / "grch38.bytes")
+    chain = write_collision_chain(tmp_path / "fixture.chain")
+    vcf = write_vcf(tmp_path / "lift.vcf", [
+        ("1", 501, "T", "C", 0.2, 0.1, 0.6),
+        ("1", 1_001, "T", "C", 0.2, 0.1, 0.6),
+        ("1", 1_501, "T", "G", 0.2, 0.1, 0.6),
+    ])
+    manifest = tmp_path / "study.tsv"
+    manifest.write_text(_HEADER + _row("lifted", vcf, _VCF, "hg19"), encoding="utf-8")
+    reference = tmp_path / "lift.variant-ref.tsv.gz"
+    result = extract_from_manifest(
+        manifest, reference, byte_genome=genome, chain_file=chain, window_size_mb=0.0005,
+    )
+    assert read_variant_reference(reference, cpras=True).source_lookup == {
+        ("1", 1_501, "T", "G"): "1:6001:T:G",
+    }
+    assert {(row.alid, row.source_key) for row in result.lift_collisions} == {
+        ("1:5501:T:C", "1:501:T:C"), ("1:5501:T:C", "1:1001:T:C"),
+    }
+
+
 def test_a_frozen_source_effect_orientation_must_agree_with_settlement(
     tmp_path: Path, study: tuple[Path, Path, Path, Path],
 ) -> None:
@@ -239,6 +315,31 @@ def test_cpra_hybrid_resume_reuses_the_recorded_axis_and_admission(
     hybrid.resume_hybrid_build(hybrid.checkpoint_dir_for(store))
     assert_values(values(store), _PANEL | _OVERFLOW)
     _assert_panel_and_manifests(store, genome)
+
+
+def test_cpra_hybrid_resume_refuses_an_unchecked_recorded_axis(
+    tmp_path: Path, study: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    genome, manifest, _reference, _ = study
+    panel = tmp_path / "unchecked.txt"
+    wrong_ref = "1:100015:A:C"
+    panel.write_text(CPRA_MARKER + "\n".join([*_PANEL, wrong_ref]) + "\n", encoding="utf-8")
+    store = tmp_path / "resumed.opengwasdb"
+
+    def interrupted(*_args: object) -> None:
+        raise RuntimeError("interrupted before publication")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hybrid, "require_axis_cpras", lambda *_args, **_kwargs: None)
+        patch.setattr(hybrid, "_finalise_store", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted before publication"):
+            hybrid.build_hybrid_from_vcf_manifest(
+                manifest, store, variant_reference=panel, byte_genome=genome,
+                store_id="s", release_id="r", checkpoint=True,
+            )
+    with pytest.raises(ValueError, match=f"{wrong_ref}.*ref_mismatch"):
+        hybrid.resume_hybrid_build(hybrid.checkpoint_dir_for(store))
+    assert not store.exists()
 
 
 @pytest.mark.parametrize("axis", ["reference_panel", "variant_reference"])

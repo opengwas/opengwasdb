@@ -103,6 +103,7 @@ from opengwasdb.variants import (
     write_variant_axis,
 )
 from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, alid_sort_key
+from opengwasdb.variants.cpra import CpraGenome, SourceSite, settle_sites
 from opengwasdb.variants.normalise import allele_fault, chromosome_fault, undeclared_reference
 from opengwasdb.variants.routing import collapse_duplicates
 from opengwasdb.variants.routing.cpra import HeldSettlement, SettledRows
@@ -116,7 +117,7 @@ from opengwasdb.variants.routing.lift import (
     drop_lift_collisions,
     split_lifted,
 )
-from opengwasdb.variants.routing.route import source_locus
+from opengwasdb.variants.routing.route import source_locus, target_cpra
 
 log = logging.getLogger(__name__)
 
@@ -403,8 +404,8 @@ class _EsiAxis:
     ``malformed`` names each ESI row whose identity no ALID can spell, and why
     (#365): it is neither lifted nor placed; the probes' reader names their
     rows at it. ``away`` holds each ESI row the lift placed where no Store row can
-    be, with its Admission reason (`split_lifted`: an alt, random or unplaced contig,
-    #376, or where GRCh38 has no sequence, #410): it is off the axis, and counted
+    be, and each 0.4.0 site that formed no CPRA, with their Admission reasons
+    (`split_lifted`, `_cpra_candidates`). These rows are off the axis and counted
     apart from the rows no lift reached. ``lift_collided`` holds each ESI row a lift
     collision dropped (#325, `drop_lift_collisions`): off the axis, counted as
     `lift_collision`, and named in the Admission record's ledger (``lift_drops``).
@@ -422,12 +423,9 @@ class _EsiAxis:
     eaf_by_esi: np.ndarray | None = None
     snp_ids: list[str] | None = None
     malformed: dict[int, str] = field(default_factory=dict)
-    away: dict[int, LiftedAwayReason] = field(default_factory=dict)
+    away: dict[int, str] = field(default_factory=dict)
     lift_collided: frozenset[int] = frozenset()
     lift_drops: LiftDrops = field(default_factory=LiftDrops)
-    #: On a 0.4.0 build, each ESI row whose site forms no CPRA, with its Admission
-    #: reason (`_cpra_candidates`, #517): off the axis, its rows counted under it.
-    unformed: dict[int, str] = field(default_factory=dict)
 
     def place(self, esi_rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Each ESI row's ``(variant index, flipped)`` on the axis; ``-1`` off it."""
@@ -455,7 +453,7 @@ def _esi_axis(
     usable = [snp for snp in snps if snp.row_idx not in malformed] if malformed else snps
     lift = _lifted_coordinates(
         usable, source_build, chain_file=chain_file, variant_reference=variant_reference,
-        cpras=settlement is not None,
+        genome=None if settlement is None else settlement.genome,
     )
     lifted, away_rows, lift_provenance = lift.orientations, lift.away_rows, lift.provenance
     usable = _on_sequence(usable, source_build)
@@ -486,10 +484,9 @@ def _esi_axis(
         ),
         snp_ids=snp_ids,
         malformed=malformed,
-        away=away_rows,
+        away={**away_rows, **canonical.unformed},
         lift_collided=lift.collided_rows,
         lift_drops=lift.drops,
-        unformed=canonical.unformed,
     )
 
 
@@ -643,7 +640,7 @@ def _lifted_coordinates(
     *,
     chain_file: str | Path | None = None,
     variant_reference: str | Path | None = None,
-    cpras: bool = False,
+    genome: CpraGenome | None = None,
 ) -> _Lift:
     """Lift every ESI row and return its orientation, the rows it placed where no Store
     row can be, and the lift's record (`_Lift`).
@@ -687,12 +684,12 @@ def _lifted_coordinates(
     )
     split = split_lifted(lifted_by_source)
     away_rows = _away_esi_rows(rows, split.away)
-    collided = _EsiLiftCollisions.dropped_from(split.primary, rows, snps)
+    collided = _EsiLiftCollisions.dropped_from(split.primary, rows, snps, genome=genome)
     lifted = _orient_lifted_rows(rows, collided.primary)
     _report_lift(source_build, len(snps), len(rows) - len(lifted), away_rows, collided.rows)
     provenance = _lift_provenance(
         source_build, chain_file, variant_reference, split.primary, away=split.away,
-        cpras=cpras,
+        cpras=genome is not None,
     )
     return _Lift(
         lifted, away_rows, provenance, collided.rows, collided.drops, collided.collisions
@@ -727,18 +724,43 @@ class _EsiLiftCollisions(NamedTuple):
         primary: Mapping[tuple[str, int, str, str], LiftedRow],
         rows: list[tuple[int, str, int, str, str]],
         snps: list[SnpRecord],
+        *,
+        genome: CpraGenome | None = None,
     ) -> _EsiLiftCollisions:
         """Apply `drop_lift_collisions` to the lifted sites: one locus's two allele orders
         are not a collision. Each dropped source is named by its first ESI row's rsid."""
         placed = {key: row.alid for key, row in primary.items()}
         collisions = drop_lift_collisions(placed, set())
         collided = collided_sites(collisions)
+        targets = collisions
+        if genome is not None and collisions:
+            targets = _esi_collision_cpras(collisions, primary, genome)
         return cls(
             {key: row for key, row in primary.items() if key in placed},
             frozenset(row for row, *site in rows if tuple(site) in collided),
-            LiftDrops.of(collisions, _esi_rsids(snps)),
+            LiftDrops.of(targets, _esi_rsids(snps)),
             collisions,
         )
+
+
+def _esi_collision_cpras(
+    collisions: LiftCollisions, primary: Mapping[SourceKey, LiftedRow], genome: CpraGenome,
+) -> LiftCollisions:
+    """The ledger names collided placements under their settled CPRA (§21.5)."""
+    sites = {}
+    for group in collisions.values():
+        for key in group:
+            row = primary[key]
+            sites[key] = SourceSite(
+                row.chromosome, row.position, row.effect_allele, row.other_allele,
+                declared=None, lifted=True,
+            )
+    verdicts = settle_sites(sites.values(), genome=genome)
+    formed = {key: cpra for key, site in sites.items() if (cpra := verdicts[site].cpra) is not None}
+    targets: dict[str, list[SourceKey]] = {}
+    for alid, group in collisions.items():
+        targets.setdefault(target_cpra(alid, group, formed), []).extend(group)
+    return {target: tuple(keys) for target, keys in targets.items()}
 
 
 def _esi_rsids(snps: list[SnpRecord]) -> Callable[[tuple[str, int, str, str]], str]:
@@ -1508,7 +1530,7 @@ def _count_off_axis(batch: ReaderBatch, axis: _EsiAxis, gate: Gate, off_axis: np
     rows = batch.source_row[off_axis].tolist()
     # A row whose `.esi` site forms no CPRA (#517) is counted under its reason, as one
     # a lift placed away is.
-    away, collided = {**axis.away, **axis.unformed}, axis.lift_collided
+    away, collided = axis.away, axis.lift_collided
     gate.unplaced_off_axis(
         keys,
         {key: away[row] for key, row in zip(keys, rows, strict=True) if row in away}

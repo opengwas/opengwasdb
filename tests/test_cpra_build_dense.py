@@ -8,14 +8,16 @@ and read back through ogquery's 0.4.0 reader.
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 
 import pytest
 
 from opengwasdb.build.cpra_build import ByteGenomeRefused
+from opengwasdb.build.eaf_orientation import DEFAULT_MIN_OVERLAP, EafOrientationError
 from opengwasdb.build.observed import build_dense_observed_from_manifest
-from tests.cpra_genome import write_genome
+from tests.cpra_genome import BACKGROUND, write_genome
 from tests.cpra_stores import assert_values, dropped, manifest_drops, source_cpras, values
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
@@ -61,12 +63,12 @@ def genome(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return write_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
 
 
-def _manifest(tmp: Path) -> Path:
+def _manifest(tmp: Path, rows_by_analysis=_ROWS) -> Path:
     lines = [
         "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
         "\tsource_assembly"
     ]
-    for analysis, rows in _ROWS.items():
+    for analysis, rows in rows_by_analysis.items():
         source = tmp / f"{analysis}.tsv"
         source.write_text(
             "chromosome\tposition\teffect_allele\tother_allele\tbeta\tse\teaf\n"
@@ -136,3 +138,46 @@ def test_build_dense_without_a_byte_genome_writes_0_3_0(genome: Path, tmp_path: 
 def test_build_dense_refuses_a_0_4_0_release_off_grch38(genome: Path, tmp_path: Path) -> None:
     with pytest.raises(ByteGenomeRefused, match="GRCh37"):
         _build(tmp_path, genome, assembly="GRCh37")
+
+
+@pytest.mark.parametrize("inverted", [False, True])
+def test_dense_eaf_consensus_checks_alt_oriented_columns(
+    genome: Path, tmp_path: Path, inverted: bool,
+) -> None:
+    rows = {"a": [], "b": [], "c": []}
+    for i in range(DEFAULT_MIN_OVERLAP):
+        pos = 110_001 + i
+        ref = BACKGROUND[(pos - 1) % len(BACKGROUND)]
+        alt = "A" if ref != "A" else "C"
+        eaf = 0.12 + i / 1000
+        rows["a"].append(("1", pos, alt, ref, 0.2, 0.1, eaf))
+        rows["b"].append(("1", pos, ref, alt, -0.2, 0.1, 1 - eaf))
+        rows["c"].append(("1", pos, alt, ref, 0.2, 0.1, 1 - eaf if inverted else eaf))
+    manifest = _manifest(tmp_path, rows)
+    store = tmp_path / "dense.opengwasdb"
+    if inverted:
+        with pytest.raises(EafOrientationError, match="consensus.*c: r = -1.0000"):
+            build_dense_observed_from_manifest(
+                manifest, store, store_id="cpra", release_id="r1",
+                byte_genome=genome, reference_assembly="GRCh38",
+            )
+        assert not store.exists()
+        build_dense_observed_from_manifest(
+            manifest, store, store_id="legacy", release_id="r1", reference_assembly="GRCh38",
+        )
+    else:
+        build_dense_observed_from_manifest(
+            manifest, store, store_id="cpra", release_id="r1",
+            byte_genome=genome, reference_assembly="GRCh38",
+        )
+    provenance = json.loads((store / "manifest.json").read_text())["provenance"]
+    evidence = provenance["eaf_orientation"]
+    expected = "unverified" if inverted else "passed"
+    assert [a["outcome"] for a in evidence["analyses"]] == [expected] * 3
+    with (store / "analyses.tsv").open() as handle:
+        analyses = list(csv.DictReader(handle, delimiter="\t"))
+    assert [a["eaf_orientation"] for a in analyses] == [expected] * 3
+    if not inverted:
+        assert evidence["method"] == "consensus"
+        assert {a["eaf_orientation_n"] for a in analyses} == {str(DEFAULT_MIN_OVERLAP)}
+        assert {a["eaf_orientation_r"] for a in analyses} == {"1.000000"}

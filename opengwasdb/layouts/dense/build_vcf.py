@@ -102,7 +102,9 @@ from opengwasdb.store_reader.top_hits import TOP_HIT_THRESHOLDS
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
 from opengwasdb.variants.axis import CPRA_AXIS
+from opengwasdb.variants.cpra import require_axis_cpras
 from opengwasdb.variants.routing import (
+    FromReference,
     RouteTable,
     VariantRouting,
     require_observed_provenance,
@@ -453,12 +455,8 @@ def _prepare_axis(
     it was written from, and the route table is built -- consuming the
     routing's site map before any worker forks (issue 043).
     """
-    authority = routing_authority(
-        variant_reference, chain_file, liftover_failure_threshold, cpras=cpra is not None,
-    )
-    routing = route_variants(
-        [row.source for row in manifest_rows], authority, n_workers=n_workers,
-        cpra=None if cpra is None else CpraSettlement.noted(cpra.genome),
+    routing = _route_axis(
+        manifest_rows, chain_file, liftover_failure_threshold, n_workers, variant_reference, cpra,
     )
     if routing.names.pending:
         # A Dense build drops the associations the reference does not route, so
@@ -490,6 +488,23 @@ def _prepare_axis(
                 tuple(row.source for row in manifest_rows if row.source_assembly == "hg38"),
             )
         ),
+    )
+
+
+def _route_axis(
+    manifest_rows: Sequence[ManifestRow], chain_file: str | Path | None,
+    failure_threshold: float, n_workers: int, variant_reference: str | Path | None,
+    cpra: CpraBuild | None,
+) -> VariantRouting:
+    authority = routing_authority(
+        variant_reference, chain_file, failure_threshold, cpras=cpra is not None,
+    )
+    if cpra is not None and isinstance(authority, FromReference):
+        assert variant_reference is not None
+        require_axis_cpras(authority.reference.alids, genome=cpra.genome, path=variant_reference)
+    return route_variants(
+        [row.source for row in manifest_rows], authority, n_workers=n_workers,
+        cpra=None if cpra is None else CpraSettlement.noted(cpra.genome),
     )
 
 

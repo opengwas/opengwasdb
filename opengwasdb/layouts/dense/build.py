@@ -5,12 +5,20 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from opengwasdb import admission
 from opengwasdb.admission.rules import AdmissionCounts, AnalysisRules, Reason
 from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations
+from opengwasdb.build.eaf_orientation import (
+    EafOrientationReport,
+    apply_orientation_evidence,
+    sample_column,
+    site_hashes,
+    verify_eaf_orientation,
+)
 from opengwasdb.build.effect_consistency import (
     ConsistencySkip,
     apply_consistency_evidence,
@@ -46,6 +54,7 @@ from opengwasdb.model.analyses import (
 )
 from opengwasdb.model.enums import EafOrientationOutcome, EafScope, coverage_for_layout
 from opengwasdb.readers.interface import StreamTally, undeclared_rows
+from opengwasdb.readers.orientation import swap_one
 from opengwasdb.readers.rows import ReaderBatch
 from opengwasdb.store.arrays import compressor
 from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
@@ -180,6 +189,7 @@ def build_dense_observed_store(
         variants = _collect_variants(records)
         analyses = _collect_analyses(records, sources)
         z, se, eaf, left_out = _stored_grid(records, variants, analyses, sources)
+        analyses, orientation = _orient_analyses(variants, analyses, eaf, cpras=cpra is not None)
 
         # The encoding plan is decided once, here, and read back from the
         # manifest by everything downstream (ADR 0037, issue #119).
@@ -188,6 +198,7 @@ def build_dense_observed_store(
             staged, store_id, release_id, reference_assembly, records,
             (len(variants), len(analyses)), chunk_shape, dtype, encoding, coverage,
             None if cpra is None else cpra.declared(admitted.counts),
+            eaf_orientation=_eaf_provenance(records, orientation),
         )
         _write_unlifted_axis(staged.path, variants, admitted.rsid_by_alid, cpras=cpra is not None)
         _write_zarr(staged, (z, se, eaf), coefficients, chunk_shape, encoding)
@@ -462,14 +473,8 @@ def _signed_for_alt(
 ) -> NormalisedAssociation:
     """``record`` keyed by its ``cpra``, its z negated and its EAF complemented where
     ``flip`` (spec §5: its reader signed it for its A1, and its A1 is REF)."""
-    if not flip:
-        return replace(record, variant=CanonicalVariant(*split_raw_site_key(cpra)))
-    return replace(
-        record,
-        variant=CanonicalVariant(*split_raw_site_key(cpra)),
-        z=-record.z,
-        eaf=None if record.eaf is None else 1.0 - record.eaf,
-    )
+    z, eaf = swap_one(flip, record.z, record.eaf)
+    return replace(record, variant=CanonicalVariant(*split_raw_site_key(cpra)), z=z, eaf=eaf)
 
 
 def _resolved_duplicates(records: list[NormalisedAssociation], gate: admission.Gate) -> np.ndarray:
@@ -589,13 +594,7 @@ def _collect_variants(records: list[NormalisedAssociation]) -> list[CanonicalVar
 
 
 def _eaf_columns(reports_frequencies: bool) -> tuple[str, str]:
-    """`eaf_scope` and `eaf_orientation` for one Analysis of a general source.
-
-    `unverified`, never `passed`: this builder takes records straight from a
-    source and has no reference panel to check an orientation against, and a
-    frequency column that has never been checked is indistinguishable from one
-    reported against the other allele (spec §9.1, issue #115).
-    """
+    """Frequency scope and the legacy build's orientation outcome."""
     if not reports_frequencies:
         return EafScope.ABSENT.value, ""
     return EafScope.ASSOCIATION.value, EafOrientationOutcome.UNVERIFIED.value
@@ -638,6 +637,8 @@ def _write_manifest(
     encoding: StoreEncoding,
     association_coverage: AssociationCoverage,
     cpra: CpraDeclarations | None = None,
+    *,
+    eaf_orientation: dict[str, Any],
 ) -> None:
     manifest = observed_only_release_manifest(
         PrimaryStorageLayout.DENSE,
@@ -649,18 +650,7 @@ def _write_manifest(
         provenance={
             "builder": "opengwasdb.v0.1_dense_observed",
             "source_record_count": len(records),
-            "eaf_orientation": {
-                "analyses": [
-                    {
-                        "analysis_id": analysis_id,
-                        "outcome": EafOrientationOutcome.UNVERIFIED.value,
-                        "note": "general Dense source supplied no orientation reference",
-                    }
-                    for analysis_id in sorted(
-                        {record.analysis_id for record in records if record.eaf is not None}
-                    )
-                ]
-            },
+            "eaf_orientation": eaf_orientation,
             "dense": {
                 **dense_provenance_block(shape, hint=chunk_shape, se_dtype=encoding.se.dtype),
                 "top_hit_thresholds": list(TOP_HIT_THRESHOLDS),
@@ -674,6 +664,41 @@ def _write_manifest(
         cpra=cpra,
     )
     staged.write_manifest(manifest)
+
+
+def _orient_analyses(
+    variants: Sequence[CanonicalVariant], analyses: list[Analysis], eaf: np.ndarray,
+    *, cpras: bool,
+) -> tuple[list[Analysis], EafOrientationReport | None]:
+    """Sample and check the admitted ALT frequencies the 0.4 grid will store (§9.1)."""
+    if not cpras:
+        return analyses, None
+    keys = [variant.alid for variant in variants]
+    hashes = site_hashes(keys)
+    observations = {}
+    for col, analysis in enumerate(analyses):
+        column = eaf[:, col]
+        rows = np.flatnonzero(np.isfinite(column))
+        observations[analysis.analysis_id] = sample_column(rows, column[rows], keys, hashes)
+    report = verify_eaf_orientation(observations, keys_are_cpras=True)
+    return apply_orientation_evidence(analyses, report), report
+
+
+def _eaf_provenance(
+    records: Sequence[NormalisedAssociation], report: EafOrientationReport | None,
+) -> dict[str, Any]:
+    if report is not None:
+        return report.provenance()
+    return {
+        "analyses": [
+            {
+                "analysis_id": analysis_id,
+                "outcome": EafOrientationOutcome.UNVERIFIED.value,
+                "note": "general Dense source supplied no orientation reference",
+            }
+            for analysis_id in sorted({row.analysis_id for row in records if row.eaf is not None})
+        ],
+    }
 
 
 def _write_zarr(

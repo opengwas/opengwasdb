@@ -626,7 +626,10 @@ agree in CPRA and orientation. Pass 2 reads the association values once. A Dense
 build retains the reference axis. A Hybrid uses the reference for its Dense axis
 and places usable off-panel associations on the shared axis in Ragged Overflow.
 With `--reference-panel` alone, a Hybrid build forms the source union and uses
-that version-2 input for its Dense axis.
+that version-2 input for its Dense axis. Every retained key supplied by a
+reference or panel, including an unobserved key, MUST agree exactly with
+settlement against the Byte Genome with its REF declared. A build refuses
+the supplied axis if any retained key fails that check.
 
 **Queries** name a variant by rsid or by CPRA (and ranges by position, §4.1). Users
 align their own tables to CPRA first, with #518's tool. On a 0.4.0 release:

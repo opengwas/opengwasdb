@@ -14,10 +14,11 @@ from pathlib import Path
 import pytest
 
 from opengwasdb.layouts.ragged.build_besd import build_ragged_from_besd
+from tests.admission_helpers import lift_collision_ledger
 from tests.besd_fixtures import write_besd_sparse_3f, write_epi, write_esi
 from tests.cpra_genome import write_genome
 from tests.cpra_stores import assert_values, dropped, manifest_drops, source_cpras, values
-from tests.liftover_fixtures import write_two_strand_chain
+from tests.liftover_fixtures import write_collision_chain, write_two_strand_chain
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 
@@ -102,6 +103,31 @@ def test_a_lifted_besd_row_names_its_source_locus(genome: Path, tmp_path: Path) 
     store = _build(tmp_path, genome, _HG19, build="hg19")
     assert_values(values(store), {"3:100009:G:A": ("p1", 3.0, 0.5)})
     assert source_cpras(store) == {"3:100009:G:A": "3:100009:G:A"}
+
+
+def test_a_besd_collision_ledger_names_the_ref_second_target_as_cpra(
+    genome: Path, tmp_path: Path,
+) -> None:
+    # The chain puts 501 and 1001 at 5501, where the Byte Genome has T.
+    prefix = _file_set(tmp_path / "source", [
+        (("1", 501, "C", "T", "0.4"), (0.2, 0.1)),
+        (("1", 1_001, "C", "T", "0.6"), (0.2, 0.1)),
+        (("1", 1_501, "G", "T", "0.7"), (0.3, 0.1)),
+    ])
+    write_epi(prefix.with_suffix(".epi"), [{"chr": "1", "probe_id": "p1", "bp": 501}])
+    store = tmp_path / "besd.opengwasdb"
+    build_ragged_from_besd(
+        prefix, store, store_id="cpra", release_id="r1", association_coverage="cis",
+        source_build="hg19", chain_file=write_collision_chain(tmp_path / "collision.chain"),
+        byte_genome=genome,
+    )
+    assert set(values(store)) == {"1:6001:T:G"}
+    assert dropped(store) == {"p1": {"lift_collision": 2}}
+    assert lift_collision_ledger(store) == [
+        "target_cpra\tsource_key\trsid",
+        "1:5501:T:C\t1:501:C:T\trs1",
+        "1:5501:T:C\t1:1001:C:T\trs2",
+    ]
 
 
 def test_without_a_byte_genome_a_besd_build_writes_0_3_0(tmp_path: Path) -> None:

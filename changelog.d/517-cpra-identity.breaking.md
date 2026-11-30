@@ -82,8 +82,10 @@
   and an indel forms nothing); a row whose site forms no CPRA is dropped under its
   `admission/17` reason, and the rest are re-keyed by CPRA and signed for ALT before
   their duplicates are resolved, so two spellings of one variant meet. Each row is its
-  own `source_cpra`; the manifest declares the three 0.4.0 entries. Without the option
-  it writes 0.3.0 as before (the same temporary switch).
+  own `source_cpra`; the manifest declares the three 0.4.0 entries. The release checks
+  ALT frequencies against peer consensus when at least three Analyses carry EAF and
+  records the result (§9.1). Without the option it writes 0.3.0 as before (the same
+  temporary switch).
 - **A CPRA build lifts an indel by its span (issue #517, ADR 0108 §3).**
   `span_lift.project_indel_span` places an indel's REF span in one chain block, both
   ends, reverse-complements it on a reverse-strand block and re-anchors it on the base
@@ -119,8 +121,11 @@
   reads version 2 alone and refuses version 1 and an undeclared input (a plain list or
   a Store Variant Table) as `UnsupportedReferenceVersion`; a 0.3 build refuses version
   2. `extract-variant-reference --byte-genome` writes the settled source routes with
-  `reoriented_keys` naming the source effects that are REF. Dense VCF and Hybrid verify
-  recorded routes against their own source declarations and retain the reference axis.
+  `reoriented_keys` naming the source effects that are REF. Extraction regroups settled
+  sites in disk-backed windows so indels shifted across source windows share one artifact
+  row. Dense VCF and Hybrid verify routes against their own source declarations and
+  validate every retained supplied key against the Byte Genome, including panel rows
+  with no source observation. Hybrid also checks the recorded axis on checkpoint resume.
 - **`build-hybrid --byte-genome PATH` writes format 0.4.0.** A version-2 Variant Reference
   or panel supplies its Dense axis. Usable off-panel associations reach the shared axis
   in Ragged Overflow. Both manifests declare the same CPRA normal form, reference sequence
@@ -146,7 +151,8 @@
   reason. The axis is keyed by CPRA in spec §4.0's order, and its flip is
   `readers.orientation.flipped_for_alt`, so every probe's z and the stored `.esi`
   frequency (`besd_eaf`, checked against the reference's ALT frequency) are signed for
-  ALT. A lifted row's `source_cpra` is its `.esi` locus, REF's allele first. A
+  ALT. A lifted row's `source_cpra` is its `.esi` locus, REF's allele first, and
+  the lift-collision ledger names settled targets as CPRAs. A
   `--variant-reference` must be version 2, and the lift's allele check reads it so.
 - **One switch.** `build.cpra_build.switched_build(byte_genome, variant_reference)` opens
   and verifies the genome and checks the reference's version for every builder, and

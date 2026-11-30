@@ -329,19 +329,6 @@ class VariantRouting:
             out.setdefault(cpra, source_locus(site, effect_is_alt=effect_is_alt[site]))
         return out
 
-    def write_cpra_reference(self, path: Path, window_size_mb: float) -> int:
-        """Freeze CPRA placements and source-effect orientation in a version-2 artifact."""
-        from opengwasdb.variants.reference import write_variant_reference
-
-        self._kind(True, "write_cpra_reference")
-        sites = self._sites()
-        write_variant_reference(
-            path, self.cpras, sites, cpras=True, window_size_mb=window_size_mb,
-            reoriented=[site for site, is_alt in (self._effect_is_alt or {}).items()
-                        if flipped_for_alt(is_alt)],
-        )
-        return len(sites)
-
     def table(
         self, axes: Sequence[Sequence[str]], *, keep_unmatched: bool = False
     ) -> RouteTable:

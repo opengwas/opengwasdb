@@ -24,6 +24,8 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from itertools import batched
+from pathlib import Path
 from typing import Literal, Protocol, assert_never
 
 import numpy as np
@@ -163,6 +165,26 @@ def settle_sites(
         if site not in settled:
             settled[site] = _settle(site, genome)
     return {site: settled[site] for site in distinct}
+
+
+def require_axis_cpras(keys: Iterable[str], *, genome: CpraGenome, path: str | Path) -> None:
+    """Check a supplied axis, including its unobserved rows, before retaining its keys.
+
+    The Variant Reference reader has already checked the shape. The build treats
+    REF as declared and refuses a key whose sequence or normalised spelling differs
+    (spec §4.0). Changing it here would change the supplied axis.
+    """
+    for batch in batched(keys, 8192):
+        sites = []
+        for key in batch:
+            chrom, pos, ref, alt = key.split(":")
+            sites.append(SourceSite(chrom, int(pos), alt, ref, declared="other", lifted=False))
+        verdicts = settle_sites(sites, genome=genome)
+        for key, site in zip(batch, sites, strict=True):
+            verdict = verdicts[site]
+            if verdict.cpra != key:
+                detail = verdict.reason if verdict.cpra is None else f"normalises to {verdict.cpra}"
+                raise ValueError(f"{path}: axis CPRA {key}: {detail}")
 
 
 def _settle(
