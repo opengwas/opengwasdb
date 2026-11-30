@@ -18,6 +18,7 @@ from concurrent.futures import Future, as_completed
 from typing import Any
 
 from opengwasdb.build.ordered_pool import single_threaded_fork_pool
+from opengwasdb.completion.checkpoint import PanelWorkerOutcomesUnknown
 from opengwasdb.encoding.timing import log_progress
 from opengwasdb.model.ld_panel_files import PanelInputChanged, bound_panel_version
 
@@ -63,14 +64,18 @@ def run_block_tasks(
             raise
         except (Exception, KeyboardInterrupt):
             if bound_panel_version() is not None:
-                _raise_detected_panel_change(futures)
+                _check_panel_worker_outcomes(futures)
             raise
 
 
-def _raise_detected_panel_change(futures: list[Future[Any]]) -> None:
-    """After shutdown, preserve changes the workers saw before the panel was restored."""
+def _check_panel_worker_outcomes(futures: list[Future[Any]]) -> None:
+    """A restored panel cannot settle a replacement a worker saw during its read."""
+    pending = False
     for future in futures:
-        if not future.done() or future.cancelled():
-            continue
-        if isinstance(error := future.exception(), PanelInputChanged):
+        if not future.done():
+            pending = True
+        elif not future.cancelled() and isinstance(error := future.exception(), PanelInputChanged):
             raise error
+    if pending:
+        # A Ctrl-C in the executor join may leave results in flight after the panel is restored.
+        raise PanelWorkerOutcomesUnknown

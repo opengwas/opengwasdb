@@ -218,6 +218,17 @@ _PANEL_READ_VERSION = "panel-read-version"
 # protocol records that inventory binding was active before any artifacts were made.
 _READING = "bound-inputs-v1:"
 _VERIFIED = "bound-inputs-v1:verified"
+_UNVERIFIED = "unverified"
+
+
+class PanelWorkerOutcomesUnknown(ValueError):
+    """A guarded pool shut down before the parent received every worker's result."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Dense completion could not establish every LD block worker's outcome. "
+            "Restart the completion with --overwrite"
+        )
 
 
 def checked_panel_version(
@@ -251,6 +262,8 @@ def _eligible_panel_read_state(
     state = _panel_read_state(checkpoint_dir)
     if state == "changed":
         raise changed_panel(ancestry_dir)
+    if state == _UNVERIFIED:
+        raise PanelWorkerOutcomesUnknown
     if state.startswith(_READING):
         return state
     if not _has_panel_artifacts(checkpoint_dir):
@@ -282,7 +295,8 @@ def protect_panel_reads(
 
     A normal exit or a handled interruption can attest that the read was checked.
     A hard interruption leaves the bound version for resume to verify.
-    A detected change stays recorded even after the original panel returns.
+    A detected change or an unresolved worker outcome rules out reuse even
+    after the original panel returns.
     """
     with record_panel_changes(checkpoint_dir):
         current = checked_panel_version(checkpoint_dir, ld_dir, ancestry)
@@ -292,6 +306,9 @@ def protect_panel_reads(
         write_atomically(marker, _READING + hashed_version.version + "\n")
         try:
             yield
+        except PanelWorkerOutcomesUnknown:
+            write_atomically(marker, _UNVERIFIED + "\n")
+            raise
         except (PanelInputChanged, PanelInputUnavailable):
             # Unavailability keeps the active version for a retry to verify.
             raise

@@ -136,8 +136,9 @@
   fills. Dense rejects checkpoint reuse after detecting a panel change during
   completion or resume, including a retargeted ancestry or chromosome link.
   Transient LD archive or Tabix I/O errors retain the active panel identity
-  check for a retry. Repeated ALT frequencies that agree at float32 precision
-  retain their reference EAF, including frequencies
+  check for a retry. An interrupted worker shutdown requires a restart if a
+  block worker's outcome is still unknown. Repeated ALT frequencies that agree
+  at float32 precision retain their reference EAF, including frequencies
   expressed as exact decimal REF complements.
   Reference Completion retains its existing imputation method. Under ALT orientation,
   the cubic rescaler can change imputed z even after aligning both releases to the

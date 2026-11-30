@@ -9,13 +9,14 @@ from __future__ import annotations
 import multiprocessing
 import os
 import shutil
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 
 from opengwasdb.completion import parallel
-from opengwasdb.completion.checkpoint import protect_panel_reads
+from opengwasdb.completion.checkpoint import checked_panel_version, protect_panel_reads
 from opengwasdb.completion.ld_panel import (
     PanelIdentity,
     PanelSource,
@@ -166,30 +167,39 @@ def _open_after_worker_failure(path: Path | None) -> None:
     raise LookupError("second worker failed")
 
 
-@pytest.mark.parametrize("guarded", [True, False])
-@pytest.mark.parametrize("interrupt", [False, True], ids=["worker-error", "interrupt"])
-def test_block_pool_preserves_a_late_panel_change(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guarded: bool, interrupt: bool,
-):
+@pytest.fixture
+def pool_panel(tmp_path: Path) -> tuple[Path, Path, Path]:
     panel = _tiny_panel(tmp_path / "panel")
     current = panel / "EUR"
-    matrix = current / "1" / "b1.ldeig.npz"
-    replacement = tmp_path / "replacement"
-    shutil.copytree(current, replacement)
+    replacement = shutil.copytree(current, tmp_path / "replacement")
+    return panel, current / "1" / "b1.ldeig.npz", replacement
+
+
+@pytest.mark.parametrize(("guarded", "interrupt", "replace"), [
+    (True, False, True), (False, False, True),
+    (True, True, True), (False, True, True), (True, True, False),
+])
+def test_block_pool_preserves_a_late_panel_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guarded: bool, interrupt: bool, replace: bool,
+    pool_panel: tuple[Path, Path, Path],
+):
+    panel, matrix, replacement = pool_panel
     inputs = scan_panel_inputs(panel, "EUR")
-    observed = _replace_on_second_result(monkeypatch, matrix, current, replacement, interrupt)
+    observed = _replace_on_second_result(
+        monkeypatch, matrix, replacement if replace else None, interrupt,
+    )
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     guard = protect_panel_reads(checkpoint, panel, "EUR", inputs) if guarded else nullcontext()
     bound = bound_panel_inputs(inputs) if guarded else nullcontext()
     first_error = KeyboardInterrupt if interrupt else RuntimeError
-    expected = PanelInputChanged if guarded else first_error
+    expected = PanelInputChanged if guarded and replace else first_error
     with pytest.raises((first_error, PanelInputChanged)) as raised, bound, guard:
         parallel.run_block_tasks([None, matrix], 2, _open_after_worker_failure)
     assert scan_panel_inputs(panel, "EUR").version == inputs.version
     [later] = observed
     assert isinstance(raised.value, expected), (raised.value, later)
-    if guarded:
+    if guarded and replace:
         assert isinstance(later, PanelInputChanged)
         assert str(matrix) in str(raised.value)
         assert (checkpoint / "panel-read-version").read_text() == "changed\n"
@@ -197,19 +207,94 @@ def test_block_pool_preserves_a_late_panel_change(
         assert isinstance(later, LookupError)
         message = "completion interrupted" if interrupt else "first worker failed"
         assert str(raised.value) == message
+        if guarded:
+            assert (checkpoint / "panel-read-version").read_text() == "bound-inputs-v1:verified\n"
+
+
+@pytest.mark.parametrize("guarded", [True, False])
+def test_block_pool_interrupted_while_joining_pending_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guarded: bool,
+    pool_panel: tuple[Path, Path, Path],
+) -> None:
+    panel, matrix, replacement = pool_panel
+    inputs = scan_panel_inputs(panel, "EUR")
+    observed = _replace_on_second_result(monkeypatch, matrix, replacement, False)
+    shutdown = ProcessPoolExecutor.shutdown
+    outcome_known, deliver, join_interrupted = _interrupt_pool_join(monkeypatch, observed)
+    opener = panel_file_opener
+
+    def delay_open_result(name: str, flags: int) -> int:
+        try:
+            return opener(name, flags)
+        finally:
+            outcome_known.set()
+            assert deliver.wait(10), "parent did not release the pending result"
+
+    monkeypatch.setattr(f"{__name__}.panel_file_opener", delay_open_result)
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    guard = protect_panel_reads(checkpoint, panel, "EUR", inputs) if guarded else nullcontext()
+    bound = bound_panel_inputs(inputs) if guarded else nullcontext()
+    try:
+        with pytest.raises((KeyboardInterrupt, ValueError)) as raised, bound, guard:
+            parallel.run_block_tasks([None, matrix], 2, _open_after_worker_failure)
+    finally:
+        deliver.set()
+        for executor in join_interrupted:
+            shutdown(executor)
+
+    assert join_interrupted
+    assert scan_panel_inputs(panel, "EUR").version == inputs.version
+    [later] = observed
+    if guarded:
+        assert isinstance(later, PanelInputChanged)
+        assert str(matrix) in str(later)
+        assert (checkpoint / "panel-read-version").read_text() == "unverified\n"
+        with pytest.raises(ValueError, match="worker.*--overwrite"):
+            checked_panel_version(checkpoint, panel, "EUR")
+        assert "Restart" in str(raised.value)
+    else:
+        assert isinstance(later, LookupError)
+        assert type(raised.value) is KeyboardInterrupt
+        assert str(raised.value) == "executor join interrupted"
+
+
+def _interrupt_pool_join(monkeypatch: pytest.MonkeyPatch, observed):
+    ctx = multiprocessing.get_context("fork")
+    outcome_known, deliver = ctx.Event(), ctx.Event()
+    join_interrupted: list[ProcessPoolExecutor] = []
+    shutdown = ProcessPoolExecutor.shutdown
+
+    def interrupt_shutdown(executor, *args, **kwargs):
+        manager = executor._executor_manager_thread
+        assert manager is not None
+
+        def interrupt_join() -> None:
+            assert outcome_known.wait(10), "the second worker did not check the panel"
+            assert not observed, "the second result must still be pending"
+            join_interrupted.append(executor)
+            raise KeyboardInterrupt("executor join interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(manager, "join", interrupt_join)
+            shutdown(executor, *args, **kwargs)
+
+    monkeypatch.setattr(ProcessPoolExecutor, "shutdown", interrupt_shutdown)
+    return outcome_known, deliver, join_interrupted
 
 
 def _replace_on_second_result(
-    monkeypatch: pytest.MonkeyPatch, matrix: Path, current: Path, replacement: Path,
+    monkeypatch: pytest.MonkeyPatch, matrix: Path, replacement: Path | None,
     interrupt: bool,
 ):
     first_delivered = multiprocessing.get_context("fork").Event()
     observed: list[BaseException | None] = []
     original_open = os.open
+    current = matrix.parent.parent
     saved = current.with_name("original")
 
     def open_replacement(path, flags, *args, **kwargs):
-        if path != matrix:
+        if path != matrix or replacement is None:
             return original_open(path, flags, *args, **kwargs)
         assert first_delivered.wait(10), "parent did not receive the first worker error"
         current.rename(saved)

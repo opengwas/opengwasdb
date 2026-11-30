@@ -41,7 +41,7 @@ from opengwasdb.layouts.dense.complete import (
     resume_dense_completion,
 )
 from opengwasdb.model.analyses import write_analyses
-from opengwasdb.model.ld_panel_files import scan_panel_inputs
+from opengwasdb.model.ld_panel_files import bound_panel_inputs, scan_panel_inputs
 from opengwasdb.query import query_store
 from opengwasdb.store.arrays import compressor, create_array
 from opengwasdb.store.open import OpenGWASDBStore, open_store
@@ -1397,6 +1397,22 @@ class TestPanelArtifacts:
         block = load_block(tsv)
         assert block is not None
         assert block.ld_path is not None and block.ldeig_npz_path is not None
+
+    @pytest.mark.parametrize("tail", [b"", bytes(22)], ids=["short", "invalid"])
+    def test_guarded_invalid_zip_falls_back_to_matrix(self, tmp_path, tail):
+        tsv = self._block(tmp_path, "blk", write_matrix=True, write_npz=True)
+        archive = tsv.with_suffix(".ldeig.npz")
+        archive.unlink()
+        block = load_block(tsv)
+        assert block is not None and block.ld_path is not None
+        expected_values, expected_vectors = load_ld_eigenvectors(block)
+        archive.write_bytes(b"PK\x03\x04" + tail)
+        with bound_panel_inputs(scan_panel_inputs(tmp_path / "panel", "EUR")):
+            block = load_block(tsv)
+            assert block is not None and block.ldeig_npz_path == archive
+            values, vectors = load_ld_eigenvectors(block)
+        np.testing.assert_array_equal(values, expected_values)
+        np.testing.assert_array_equal(vectors, expected_vectors)
 
     def test_skips_when_neither_present(self, tmp_path):
         tsv = self._block(tmp_path, "blk", write_matrix=False, write_npz=False)

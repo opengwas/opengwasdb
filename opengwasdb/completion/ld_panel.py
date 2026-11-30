@@ -36,6 +36,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass
 from decimal import Context, Decimal, localcontext
+from errno import EINVAL
 from functools import lru_cache
 from pathlib import Path
 from typing import BinaryIO, Literal
@@ -1160,8 +1161,17 @@ def _sha256_each(paths: Sequence[Path]) -> list[str]:
         while thread.is_alive():
             thread.join(0.5)
     if errors:
-        raise errors[0]
+        _raise_hash_error(errors)
     return [_hashed(digest) for digest in digests]
+
+
+def _raise_hash_error(errors: list[Exception]) -> None:
+    if bound_panel_version() is not None:
+        # Another in-flight hash may have confirmed replacement after the first error.
+        for error in errors:
+            if isinstance(error, PanelInputChanged):
+                raise error
+    raise errors[0]
 
 
 def _hashed(digest: str | None) -> str:
@@ -1278,36 +1288,55 @@ def list_all_blocks(
     return blocks
 
 
-class _NpzReadError(Exception):
-    """Carry a file read error past zipfile's OSError-to-BadZipFile conversion."""
+class _NpzIOError(Exception):
+    """Carry a file I/O error past zipfile's OSError-to-BadZipFile conversion."""
 
     def __init__(self, error: OSError) -> None:
         super().__init__(str(error))
         self.error = error
 
 
+@contextmanager
+def _preserve_npz_io(*, short_seek: bool = False) -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        if short_seek and exc.errno == EINVAL:
+            # ZIP probes for its end record even in a file shorter than the record.
+            raise
+        raise _NpzIOError(exc) from exc
+
+
 class _GuardedNpzReader:
-    def __init__(self, handle: BinaryIO) -> None:
+    def __init__(self, handle: BinaryIO, size: int) -> None:
         self._handle = handle
-        self.seek = handle.seek
+        self._size = size
         self.seekable = handle.seekable
-        self.tell = handle.tell
 
     def read(self, size: int = -1) -> bytes:
-        try:
+        with _preserve_npz_io():
             return self._handle.read(size)
-        except OSError as exc:
-            raise _NpzReadError(exc) from exc
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        with _preserve_npz_io(short_seek=whence == os.SEEK_END and offset < -self._size):
+            return self._handle.seek(offset, whence)
+
+    def tell(self) -> int:
+        with _preserve_npz_io():
+            return self._handle.tell()
 
 
 def _read_ld_npz(path: Path) -> tuple[np.ndarray, np.ndarray]:
     try:
         with panel_input_io(path), open(path, "rb", opener=panel_file_opener) as handle:
-            reader = handle if bound_panel_version() is None else _GuardedNpzReader(handle)
+            reader = (
+                handle if bound_panel_version() is None
+                else _GuardedNpzReader(handle, panel_input_size(path))
+            )
             with np.load(reader) as data:
                 values: np.ndarray = data["values"].astype(np.float64)
                 vectors: np.ndarray = data["vectors"].astype(np.float64)
-    except _NpzReadError as exc:
+    except _NpzIOError as exc:
         raise unavailable_panel_input(path, exc.error) from exc.error
     return values, vectors
 

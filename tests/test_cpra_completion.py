@@ -30,6 +30,7 @@ import multiprocessing
 import os
 import resource
 import shutil
+import threading
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -56,12 +57,14 @@ from opengwasdb.completion.ld_panel import (
     load_block,
     load_ld_eigenvectors,
     panel_digest,
+    panel_input_files,
 )
 from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.layouts.dense.complete import complete_dense_store, resume_dense_completion
 from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
 from opengwasdb.layouts.ragged.complete import complete_ragged_store, resume_ragged_completion
 from opengwasdb.model.ld_panel_files import (
+    PanelInputChanged,
     PanelInputUnavailable,
     bound_panel_inputs,
     scan_panel_inputs,
@@ -868,6 +871,81 @@ def _resume_without_recomputing_fills(
     assert {cpra for cpra, cell in _cells(dst).items() if cell[4]} == set(_IMPUTED)
 
 
+def test_dense_resume_preserves_a_late_hash_change(
+    source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.layouts.dense import complete
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    dst = _old_destination(tmp_path / "published")
+    before = _checkpoint_bytes(dst)
+    checkpoint = checkpoint_dir_for(dst)
+
+    def stop_after_fill(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("stopped after writing fills")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(complete, "_stream_completed_arrays", stop_after_fill)
+        with pytest.raises(RuntimeError, match="stopped after writing fills"):
+            _complete(source, dst, panel, genome, options=CompletionOptions(overwrite=True))
+    artifacts = _checkpoint_bytes(checkpoint)
+    assert artifacts[Path("panel-read-version")] == b"bound-inputs-v1:verified\n"
+    assert list((checkpoint / "blocks").glob("*.npz"))
+    assert list((checkpoint / PREPARED_PANEL_DIR).glob("*/*.npz"))
+
+    inputs = scan_panel_inputs(panel, "EUR")
+    [table, archive] = panel_input_files(panel, "EUR")
+    replacement = shutil.copytree(archive.parent, tmp_path / "replacement")
+    attempts: list[Path] = []
+    with monkeypatch.context() as patch:
+        _fail_two_resume_hash_opens(patch, table, archive, replacement, attempts)
+        with pytest.raises(PanelInputChanged, match=archive.name):
+            resume_dense_completion(checkpoint)
+    assert sorted(attempts) == sorted([table, archive])
+    assert scan_panel_inputs(panel, "EUR").version == inputs.version
+    with pytest.raises(PanelInputChanged, match="LD panel changed"):
+        resume_dense_completion(checkpoint)
+    artifacts[Path("panel-read-version")] = b"changed\n"
+    assert _checkpoint_bytes(checkpoint) == artifacts
+    assert _checkpoint_bytes(dst) == before
+
+
+def _fail_two_resume_hash_opens(
+    patch: pytest.MonkeyPatch, table: Path, archive: Path, replacement: Path,
+    attempts: list[Path],
+) -> None:
+    first_started = threading.Event()
+    second_started = threading.Event()
+    first: list[threading.Thread] = []
+    original_open = os.open
+    chrom = archive.parent
+    saved = replacement.with_name("original")
+
+    def open_panel(path: Path, *args: Any, **kwargs: Any) -> int:
+        if path == table:
+            attempts.append(path)
+            first.append(threading.current_thread())
+            first_started.set()
+            assert second_started.wait(10)
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), str(path))
+        if path == archive:
+            attempts.append(path)
+            second_started.set()
+            assert first_started.wait(10)
+            first[0].join(10)
+            assert not first[0].is_alive(), "the transient error must arrive first"
+            chrom.rename(saved)
+            replacement.rename(chrom)
+            try:
+                return original_open(path, *args, **kwargs)
+            finally:
+                chrom.rename(replacement)
+                saved.rename(chrom)
+        return original_open(path, *args, **kwargs)
+
+    patch.setattr(os, "open", open_panel)
+
+
 def test_dense_guard_ignores_writes_outside_the_panel_inventory(
     source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -974,8 +1052,10 @@ def _inject_panel_io_failure(
         patch.setattr(Path, "lstat", lstat_matrix)
 
 
+@pytest.mark.parametrize("operation", ["read", "seek", "tell"])
 def test_dense_retries_eio_at_the_npz_zip_end_record(
     source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    operation: str,
 ) -> None:
     from opengwasdb.completion import ld_panel
     from opengwasdb.layouts.dense import complete
@@ -1001,7 +1081,8 @@ def test_dense_retries_eio_at_the_npz_zip_end_record(
     failed_fill = checkpoint / "blocks" / f"1__{second}.npz"
     _project_on_the_first_eigenvector(monkeypatch)
     with monkeypatch.context() as patch:
-        patch.setattr(ld_panel, "open", _fail_zip_end_read(archive, first_fill), raising=False)
+        patch.setattr(ld_panel, "open", _fail_zip_end_io(archive, first_fill, operation),
+                      raising=False)
         with pytest.raises(PanelInputUnavailable) as interrupted:
             _complete(source, dst, panel, genome, options=CompletionOptions(overwrite=True))
     assert interrupted.value.errno == errno.EIO
@@ -1027,19 +1108,22 @@ def test_dense_retries_eio_at_the_npz_zip_end_record(
     assert {cpra for cpra, cell in _cells(dst).items() if cell[4]} == set(_IMPUTED)
 
 
-def _fail_zip_end_read(archive: Path, first_fill: Path):
+def _fail_zip_end_io(archive: Path, first_fill: Path, operation: str):
     def open_npz(path: Path, *args: Any, **kwargs: Any):
         handle = open(path, *args, **kwargs)
         if path == archive:
-            read = handle.read
+            io = getattr(handle, operation)
+            at_end_record = {"read": (22,), "seek": (-22, os.SEEK_END), "tell": ()}
+            position = {"read": 506, "seek": 528, "tell": 528}
 
-            def read_or_fail(size: int = -1) -> bytes:
-                if handle.tell() == 506:
-                    assert size == 22 and first_fill.is_file()
+            def fail_at_end_record(*args: int):
+                if args == at_end_record[operation] and handle_position() == position[operation]:
+                    assert first_fill.stat().st_size > 0
                     raise OSError(errno.EIO, os.strerror(errno.EIO))
-                return read(size)
+                return io(*args)
 
-            handle.read = read_or_fail
+            handle_position = handle.tell
+            setattr(handle, operation, fail_at_end_record)
         return handle
 
     return open_npz

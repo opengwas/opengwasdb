@@ -2993,7 +2993,9 @@ detected during completion or its resume checks requires restarting the
 checkpoint even if the original panel is restored. An inconclusive panel I/O
 failure retains the active check. After such a failure or an abrupt
 interruption, resume requires the recorded file identity as well as the
-content digest before reusing any results.
+content digest before reusing any results. If executor shutdown is interrupted
+and a block worker's outcome is still unknown, Dense requires a restart
+because that worker may already have detected a replacement.
 
 The `build_params.json` of a Dense or Ragged checkpoint is written first, and
 the digest is added to it atomically once computed. Resume verifies the
