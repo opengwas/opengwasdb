@@ -730,10 +730,12 @@ def test_hybrid_completion_requires_the_sources_dbsnp_table(
     other = dbsnp_writer_table(tmp_path / "different-dbsnp", study[0], alias=999)
     before = set(tmp_path.iterdir())
     missing = CliRunner().invoke(app, args)
-    assert missing.exit_code != 0 and "requires --dbsnp PATH" in missing.output
+    message = " ".join(missing.output.replace("│", " ").split())
+    assert missing.exit_code == 2 and "requires --dbsnp PATH" in message
     mismatched = CliRunner().invoke(app, [*args, "--dbsnp", str(other)])
-    assert mismatched.exit_code != 0 and "source provenance.dbsnp" in mismatched.output
-    assert "merged SHA-256" in mismatched.output
+    message = " ".join(mismatched.output.replace("│", " ").split())
+    assert mismatched.exit_code == 2 and "source provenance.dbsnp" in message
+    assert "merged SHA-256" in message
     assert previous.read_bytes() == b"previous release"
     assert set(tmp_path.iterdir()) == before
     assert_values(values(src), _PANEL | _OVERFLOW)
