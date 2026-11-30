@@ -403,7 +403,8 @@ def _place_span(engine: Any, chrom: str, pos: int, length: int) -> tuple[str, in
 def _place(engine: Any, chrom: str, pos: int) -> tuple[str, int, str] | None:
     """Where the chain puts one 1-based position: ``(bare chrom, 1-based pos, strand)``,
     or ``None`` when it places it nowhere. The one place a position is converted."""
-    mapped = engine.convert_coordinate(chain_contig(chrom), pos - 1)  # 1-based → 0-based
+    key = chain_contig(chrom, engine.chain_file.chain_index)
+    mapped = engine.convert_coordinate(key, pos - 1)  # 1-based → 0-based
     if not mapped:
         return None
     new_bare: str = mapped[0][0]

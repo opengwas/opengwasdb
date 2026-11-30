@@ -23,7 +23,7 @@ with `reverse_complement`. `span_target`'s positions are whatever base the calle
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Container, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from itertools import pairwise
@@ -265,24 +265,34 @@ def _anchor_base(seq: ReferenceSequence, chrom: str, start1: int) -> str | None:
     return base if base in VALID_BASES else None
 
 
-def chain_contig(chrom: str) -> str:
-    """``chrom`` as the UCSC chain names its contig: ``chrX``, ``chrM``. Every spelling of
-    a primary contig (``23``, ``x``, ``chrMT``, ``26``) is the one the canonical label
-    names (`normalise_chromosome`); a label that names no primary contig (an alt or
-    unplaced contig of the source's own assembly) is looked up as written."""
+def chain_contig(chrom: str, keys: Container[str]) -> str:
+    """Choose the supplied chain's contig key, preferring the historical `chr` spelling.
+
+    UCSC uses ``chrM`` and custom chains can use ``chrMT``. If both occur, their blocks
+    may differ, so an input that names one must keep that mapping.
+    """
+    exact = f"chr{chrom[3:] if chrom.lower().startswith('chr') else chrom}"
+    if exact in keys:
+        return exact
+    if chrom in keys:
+        return chrom
     try:
         label = normalise_chromosome(chrom)
     except VariantNormalisationError:
-        return f"chr{chrom[3:] if chrom.lower().startswith('chr') else chrom}"
-    return "chrM" if label == "MT" else f"chr{label}"
+        return exact
+    if label == "MT" and "chrM" in keys:
+        return "chrM"
+    return f"chr{label}"
 
 
 def pyliftover_blocks(engine: Any) -> BlockLookup:
     """A `BlockLookup` over a ``pyliftover.LiftOver``'s chain index: the highest-scoring
     block holding the position, as `convert_coordinate` takes it."""
 
+    chain_file = engine.chain_file
+
     def lookup(chrom: str, position0: int) -> ChainBlock | None:
-        found = engine.chain_file.query(chain_contig(chrom), position0) or []
+        found = chain_file.query(chain_contig(chrom, chain_file.chain_index), position0) or []
         best = max(found, key=lambda hit: hit[2][1].score, default=None)
         if best is None:
             return None

@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 from ogquery.genome import ByteGenome, write_byte_genome
 
@@ -39,7 +40,7 @@ def genome(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ByteGenome]:
     path = write_byte_genome(
         tmp_path_factory.mktemp("genome") / "t.bytes",
         [("1", [CONTIG_1]), ("2", [CONTIG_2])],
-        assembly="test",
+        assembly="GRCh38",
         provenance={"source": "test_naming"},
     )
     with ByteGenome.open(path) as held:
@@ -187,6 +188,48 @@ def test_assemblies(genome: ByteGenome, chain: Path) -> None:
         to_cpra(genome, ["1", "1"], [1, 2], ["A"], ["G", "C"], assembly="GRCh37", chain_file=chain)
 
 
+@pytest.mark.parametrize("assembly", ["GRCh38", "GRCh37"])
+def test_the_library_refuses_a_grch37_target_before_alignment_or_lift(
+    tmp_path: Path, assembly: str,
+) -> None:
+    path = write_byte_genome(
+        tmp_path / "grch37.bytes", [("1", [CONTIG_1])], assembly="GRCh37", provenance={},
+    )
+    chain_file = tmp_path / "absent.chain" if assembly == "GRCh37" else None
+    with ByteGenome.open(path) as genome:
+        assert genome.fetch("1", 0, 1) == "G"  # would otherwise yield an ok CPRA
+        with pytest.raises(ValueError, match="target genome.*GRCh37.*GRCh38"):
+            to_cpra(genome, ["1"], [1], ["A"], ["G"], assembly=assembly, chain_file=chain_file)
+
+
+class _MemoryGenome:
+    def __init__(self, assembly: str) -> None:
+        self.assembly = assembly
+
+    def fetch(self, chrom: str, start: int, end: int) -> str:
+        return CONTIG_1[start:end]
+
+    def digest(self) -> str:
+        return "fixture"
+
+    def length(self, chrom: str) -> int:
+        return len(CONTIG_1)
+
+    def bases(self, chrom: str, positions: npt.ArrayLike) -> npt.NDArray[np.uint8]:
+        return np.frombuffer(CONTIG_1.encode("ascii"), dtype=np.uint8)[np.asarray(positions) - 1]
+
+
+def test_an_in_memory_reader_must_declare_grch38() -> None:
+    genome = _MemoryGenome("GRCh38")
+    assert to_cpra(genome, ["1"], [1], ["A"], ["G"]).cpra.tolist() == ["1:1:G:A"]
+    genome.assembly = "GRCh37"
+    with pytest.raises(ValueError, match="target genome.*GRCh37.*GRCh38"):
+        to_cpra(genome, ["1"], [1], ["A"], ["G"])
+    del genome.assembly
+    with pytest.raises(ValueError, match="target genome must declare GRCh38"):
+        to_cpra(genome, ["1"], [1], ["A"], ["G"])
+
+
 # --- Review round 1 (#518): labels, alleles before the lift, the one primary filter -------------
 
 SEX_CONTIGS = ("X", "MT")
@@ -197,7 +240,7 @@ def sex_genome(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ByteGenome]
     path = write_byte_genome(
         tmp_path_factory.mktemp("sexgenome") / "t.bytes",
         [("1", [CONTIG_1]), ("X", [CONTIG_1]), ("MT", [CONTIG_1])],
-        assembly="test",
+        assembly="GRCh38",
         provenance={"source": "test_naming"},
     )
     with ByteGenome.open(path) as held:
@@ -224,12 +267,35 @@ def test_every_spelling_of_x_is_lifted_alike(
     assert _lift(sex_genome, sex_chain, label, 7, "AA", "A", "AA")[0] == "ok"
 
 
+@pytest.mark.parametrize("chain_label", ["chrM", "chrMT"])
 @pytest.mark.parametrize("label", ["MT", "M", "chrM", "chrMT", "mt", "26"])
 def test_every_spelling_of_the_mitochondrion_is_lifted_alike(
-    sex_genome: ByteGenome, sex_chain: Path, label: str
+    sex_genome: ByteGenome, tmp_path: Path, chain_label: str, label: str,
 ) -> None:
-    assert _lift(sex_genome, sex_chain, label, 1, "A", "G") == ("ok", "MT:1:G:A", "G", "A", True)
-    assert _lift(sex_genome, sex_chain, label, 7, "AA", "A", "AA")[0] == "ok"
+    chain = tmp_path / "mitochondrial.chain"
+    chain.write_text(
+        f"chain 1000 {chain_label} {SIZE} + 0 {SIZE} chrM {SIZE} + 0 {SIZE} 1\n{SIZE}\n\n",
+        encoding="utf-8",
+    )
+    assert _lift(sex_genome, chain, label, 1, "A", "G") == ("ok", "MT:1:G:A", "G", "A", True)
+    assert _lift(sex_genome, chain, label, 7, "AA", "A", "AA") == (
+        "ok", "MT:4:CA:C", "CA", "C", False,
+    )
+
+
+@pytest.mark.parametrize(("label", "target"), [("chrMT", "2"), ("chrM", "1")])
+def test_an_exact_chain_key_takes_precedence(tmp_path: Path, label: str, target: str) -> None:
+    from opengwasdb.build.liftover import LiftedRow, lift_batch
+
+    chain = tmp_path / "both.chain"
+    chain.write_text(
+        f"chain 1000 chrM {SIZE} + 0 {SIZE} chr1 {SIZE} + 0 {SIZE} 1\n{SIZE}\n\n"
+        f"chain 1000 chrMT {SIZE} + 0 {SIZE} chr2 {SIZE} + 0 {SIZE} 2\n{SIZE}\n\n",
+        encoding="utf-8",
+    )
+    rows = [(label, 1, "A", "G"), (label, 1, "AG", "GT")]
+    lifted = lift_batch(rows, from_build="hg19", to_build="hg38", chain_file=chain, sequence=None)
+    assert lifted.rows == {row: LiftedRow(target, 1, row[2], row[3], "+") for row in rows}
 
 
 @pytest.mark.parametrize(

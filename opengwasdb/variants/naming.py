@@ -28,7 +28,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Protocol
 
 import numpy as np
 import numpy.typing as npt
@@ -56,7 +56,25 @@ Refs = Sequence[str | None] | npt.NDArray[np.object_] | None
 
 
 class UnsupportedAssembly(ValueError):
-    """An assembly this tool does not align from."""
+    """A reference assembly this tool does not align from or to."""
+
+
+class AlignmentGenome(AlignGenome, Protocol):
+    """An alignment reader that declares the reference assembly of its sequence."""
+
+    @property
+    def assembly(self) -> str:
+        """The target assembly, including for an in-memory reader."""
+        ...
+
+
+def require_grch38_target(genome: AlignmentGenome) -> None:
+    """Validate the target independently of the input table's assembly."""
+    assembly = getattr(genome, "assembly", None)
+    if assembly is None:
+        raise UnsupportedAssembly("the target genome must declare GRCh38 as its assembly")
+    if assembly != "GRCh38":
+        raise UnsupportedAssembly(f"the target genome declares {assembly!r}; expected GRCh38")
 
 
 class StatusTally:
@@ -87,7 +105,7 @@ def status_counts(alignment: Alignment) -> dict[str, int]:
 
 
 def to_cpra(
-    genome: AlignGenome,
+    genome: AlignmentGenome,
     chrom: Column,
     pos: npt.ArrayLike,
     a1: Column,
@@ -97,13 +115,16 @@ def to_cpra(
     assembly: str = "GRCh38",
     chain_file: str | Path | None = None,
 ) -> Alignment:
-    """Align a table to ``genome`` (the GRCh38 byte genome): `ogquery.align.align`'s
-    answer for ``assembly="GRCh38"``, with `LIFT_FAILED` for a GRCh37 row the lift drops.
+    """Align a table to ``genome``: `ogquery.align.align`'s answer for a GRCh38 table,
+    with `LIFT_FAILED` for a GRCh37 row the lift drops. The genome must declare
+    ``assembly="GRCh38"``, whether it is a Byte Genome or another `AlignmentGenome`.
+    The ``assembly`` argument describes the input table's coordinates.
 
     ``chain_file`` is the hg19→hg38 chain a GRCh37 lift reads (pyliftover's builtin where
     None). It is refused for GRCh38, where nothing is lifted."""
     if assembly not in ASSEMBLIES:
         raise UnsupportedAssembly(f"{assembly!r}: this tool aligns {' or '.join(ASSEMBLIES)}")
+    require_grch38_target(genome)
     if assembly == "GRCh38":
         if chain_file is not None:
             raise ValueError("a chain file lifts GRCh37; GRCh38 is not lifted")

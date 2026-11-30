@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 
 import pytest
-from ogquery.genome import write_byte_genome
+from ogquery.genome import ByteGenome, write_byte_genome
 from typer.testing import CliRunner, Result
 
 from opengwasdb.cli.main import app
@@ -155,7 +155,9 @@ def test_the_byte_genome_is_required_and_must_be_grch38(tmp_path: Path, genome_p
     other = write_byte_genome(tmp_path / "o.bytes", [("1", [CONTIG_1])], assembly="GRCh37",
                               provenance={})
     result = _run(str(table), "--byte-genome", str(other))
-    assert result.exit_code == 1 and "not GRCh38" in result.stderr
+    assert result.exit_code == 1
+    assert result.stderr == "error: the target genome declares 'GRCh37'; expected GRCh38\n"
+    assert result.stdout == ""
 
 
 def test_grch37_lifts(tmp_path: Path, genome_path: Path) -> None:
@@ -229,11 +231,107 @@ def test_the_chunk_size_changes_nothing(tmp_path: Path, genome_path: Path) -> No
     assert sum(summaries[1000].values()) == 40
 
 
-def test_a_bad_row_after_a_chunk_leaves_no_output(tmp_path: Path, genome_path: Path) -> None:
-    table = _table(tmp_path / "in.tsv", ["chr", "pos", "a1", "a2"],
-                   [("1", "1", "A", "G"), ("1", "1", "A", "G"), ("1", "x", "A", "G")])
+def test_a_bad_row_after_a_chunk_leaves_no_named_output(
+    tmp_path: Path, genome_path: Path,
+) -> None:
+    table = _table(tmp_path / "in.tsv", rows=[*ROWS[:2], ("1", "x", "A", "G", "", "bad")])
+    unrelated = tmp_path / ".to-cpra-unrelated"
+    unrelated.write_text("someone else's work")
+    before = set(tmp_path.iterdir())
     out = tmp_path / "out.tsv"
+    summary = tmp_path / "summary.json"
     result = _run(str(table), "--byte-genome", str(genome_path), "--chunk-rows", "2",
-                  "--output", str(out))
-    assert result.exit_code == 1 and "in.tsv:4" in result.stderr
-    assert not out.exists()
+                  "--output", str(out), "--json", str(summary))
+    assert result.exit_code == 1
+    assert result.stderr == f"error: {table}:4: position 'x' is not an integer\n"
+    assert result.stdout == ""
+    assert set(tmp_path.iterdir()) == before
+    assert unrelated.read_text() == "someone else's work"
+
+
+def test_a_bad_row_after_a_chunk_reports_a_failure_on_stdout_mode(
+    tmp_path: Path, genome_path: Path,
+) -> None:
+    table = _table(tmp_path / "in.tsv", rows=[*ROWS[:2], ("1", "x", "A", "G", "", "bad")])
+    result = _run(str(table), "--byte-genome", str(genome_path), "--chunk-rows", "2",
+                  "--ref-column", "REF", "--prefix", "aligned_")
+    assert result.exit_code == 1
+    assert result.stderr == f"error: {table}:4: position 'x' is not an integer\n"
+    header, first, second = result.stdout.splitlines()
+    assert header.endswith("\taligned_status")
+    assert first.endswith("\t1:1:G:A\tG\tA\ttrue\tok")
+    assert second.endswith("\t1:4:CA:C\tCA\tC\tfalse\tok")
+
+
+@pytest.mark.parametrize("destination", ["out.tsv", "summary.json"])
+def test_a_concurrent_writer_keeps_its_destination(
+    tmp_path: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch, destination: str,
+) -> None:
+    table = _table(tmp_path / "in.tsv")
+    out, summary = tmp_path / "out.tsv", tmp_path / "summary.json"
+    winner = tmp_path / destination
+    open_genome = ByteGenome.open
+
+    def open_after_competing_write(path: Path) -> ByteGenome:
+        with winner.open("x") as handle:
+            handle.write("another writer's result")
+        return open_genome(path)
+
+    monkeypatch.setattr(ByteGenome, "open", open_after_competing_write)
+    result = _run(str(table), "--byte-genome", str(genome_path), "--output", str(out),
+                  "--json", str(summary))
+    assert result.exit_code == 1
+    assert winner.read_text() == "another writer's result"
+    assert set(tmp_path.iterdir()) == {table, winner}
+    assert "never overwritten" in result.stderr
+
+
+@pytest.mark.parametrize("destination", ["out.tsv", "summary.json"])
+def test_a_dangling_destination_symlink_is_preserved(
+    tmp_path: Path, genome_path: Path, destination: str,
+) -> None:
+    table = _table(tmp_path / "in.tsv")
+    out, summary = tmp_path / "out.tsv", tmp_path / "summary.json"
+    link, missing = tmp_path / destination, tmp_path / "missing-target"
+    link.symlink_to(missing)
+    result = _run(str(table), "--byte-genome", str(genome_path), "--output", str(out),
+                  "--json", str(summary))
+    assert result.exit_code != 0
+    assert link.readlink() == missing
+    assert set(tmp_path.iterdir()) == {table, link}
+    assert "never overwritten" in result.output
+
+
+def test_named_outputs_must_resolve_to_different_destinations(
+    tmp_path: Path, genome_path: Path,
+) -> None:
+    table = _table(tmp_path / "in.tsv")
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    result = _run(str(table), "--byte-genome", str(genome_path),
+                  "--output", str(tmp_path / "aligned"), "--json", str(alias / "aligned"))
+    assert result.exit_code != 0
+    assert "--output and --json must name different destinations" in result.output
+    assert set(tmp_path.iterdir()) == {table, alias}
+
+
+def test_an_invalid_summary_destination_leaves_no_tsv(tmp_path: Path, genome_path: Path) -> None:
+    table = _table(tmp_path / "in.tsv")
+    summary = tmp_path / "missing-directory" / "summary.json"
+    result = _run(str(table), "--byte-genome", str(genome_path),
+                  "--output", str(tmp_path / "out.tsv"), "--json", str(summary))
+    assert result.exit_code == 1
+    assert "missing-directory" in result.stderr
+    assert set(tmp_path.iterdir()) == {table}
+
+
+def test_tsv_and_summary_publish_together(tmp_path: Path, genome_path: Path) -> None:
+    table = _table(tmp_path / "in.tsv")
+    out, summary = tmp_path / "out.tsv", tmp_path / "summary.json"
+    result = _run(str(table), "--byte-genome", str(genome_path), "--output", str(out),
+                  "--json", str(summary), "--ref-column", "REF", "--prefix", "aligned_")
+    assert result.exit_code == 0, result.output
+    assert result.stdout == ""
+    assert out.read_text().splitlines()[1].endswith("\t1:1:G:A\tG\tA\ttrue\tok")
+    assert json.loads(summary.read_text())["output"] == str(out)
+    assert set(tmp_path.iterdir()) == {table, out, summary}

@@ -10,6 +10,8 @@ complemented. The per-status counts go to stderr, and to ``--json``.
 The table is read, aligned and written in chunks of ``--chunk-rows`` rows, so memory
 follows the chunk and not the table; the per-status counts are tallied as the chunks go.
 A row's answer depends on that row alone, so the chunk size changes nothing in the output.
+Named outputs are published after the table succeeds. Stdout streams before the full table
+has been read, so callers consuming stdout must check the exit status.
 
 Nothing heavy is imported until the command runs, so registering it costs `main` nothing.
 """
@@ -20,10 +22,12 @@ import csv
 import gzip
 import io
 import json
+import os
 import sys
+import tempfile
 import time
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, NoReturn, TextIO
@@ -31,9 +35,9 @@ from typing import TYPE_CHECKING, Annotated, Any, NoReturn, TextIO
 import typer
 
 if TYPE_CHECKING:
-    from ogquery.align import AlignGenome, Alignment
+    from ogquery.align import Alignment
 
-    from opengwasdb.variants.naming import StatusTally
+    from opengwasdb.variants.naming import AlignmentGenome, StatusTally
 
 #: The columns the command adds, in order; ``--prefix`` goes before each.
 ADDED_COLUMNS = ("cpra", "ref", "alt", "effect_is_alt", "status")
@@ -43,7 +47,7 @@ ADDED_COLUMNS = ("cpra", "ref", "alt", "effect_is_alt", "status")
 #: an empty string only, and judges `.` or `NA` a REF that is neither allele (`invalid_allele`).
 _NO_REF = frozenset({"", ".", "NA"})
 
-#: Rows aligned and written at a time: a few hundred MB, however long the table.
+#: Rows aligned and written at a time. The 21.3-million-row FinnGen benchmark peaked at 7.7 GB RSS.
 CHUNK_ROWS = 1_000_000
 
 
@@ -118,6 +122,9 @@ def to_cpra_command(
     Each row is spelt as a Store would spell that site. Whether a build keeps it also
     depends on the other rows the build sees (two source sites a lift puts on one GRCh38
     site are judged together, spec section 4.0), which a table alone cannot tell.
+
+    Named outputs are published only after the whole table succeeds. Stdout streams in
+    chunks and may contain earlier rows after a late parse error. Check the exit status.
     """
     columns = {"chr": chr_column, "pos": pos_column, "a1": a1_column, "a2": a2_column}
     _run(
@@ -140,24 +147,30 @@ def _run(
 ) -> None:
     from ogquery.genome import ByteGenome, ByteGenomeError
 
+    from opengwasdb.variants.naming import require_grch38_target
+
     started = time.perf_counter()
-    out_path = _refuse_existing(output, "--output")
-    json_target = _refuse_existing(json_path, "--json")
+    _check_destinations(output, json_path)
     try:
         genome = ByteGenome.open(byte_genome)
     except (ByteGenomeError, OSError) as exc:
         _fail(f"{byte_genome}: {exc}")
-    with genome:
-        if genome.assembly != "GRCh38":
-            _fail(f"{byte_genome} is {genome.assembly!r}, not GRCh38: align on GRCh38's")
-        try:
-            tally = _stream(
-                table, columns, ref_column, out_path, genome, assembly, chain_file, prefix,
-                chunk_rows,
-            )
-        except (TableError, OSError) as exc:
-            _fail(str(exc))
-    _summarise(tally, table, out_path, assembly, time.perf_counter() - started, json_target)
+    try:
+        with genome, ExitStack() as stack:
+            require_grch38_target(genome)
+            staged = _stage_outputs(stack, json_path, output)
+            with _open_output(staged[output] if output is not None else None) as sink:
+                tally = _stream(
+                    table, columns, ref_column, sink, genome, assembly, chain_file, prefix,
+                    chunk_rows,
+                )
+            seconds = time.perf_counter() - started
+            if json_path is not None:
+                _write_summary(staged[json_path], tally, table, output, assembly, seconds)
+            _publish_outputs(staged)
+    except (OSError, ValueError, csv.Error) as exc:
+        _fail(str(exc))
+    _echo_summary(tally, assembly, seconds)
 
 
 def _fail(message: str) -> NoReturn:
@@ -165,10 +178,53 @@ def _fail(message: str) -> NoReturn:
     raise typer.Exit(code=1)
 
 
-def _refuse_existing(path: Path | None, option: str) -> Path | None:
-    if path is not None and path.exists():
-        raise typer.BadParameter(f"{path} exists; it is never overwritten", param_hint=option)
-    return path
+def _check_destinations(output: Path | None, json_path: Path | None) -> None:
+    for path, option in ((output, "--output"), (json_path, "--json")):
+        if path is not None and os.path.lexists(path):
+            raise typer.BadParameter(f"{path} exists; it is never overwritten", param_hint=option)
+    if output is None or json_path is None:
+        return
+    try:
+        same_destination = output.resolve() == json_path.resolve()
+    except (OSError, RuntimeError) as exc:
+        _fail(str(exc))
+    if same_destination:
+        raise typer.BadParameter("--output and --json must name different destinations")
+
+
+def _stage_outputs(stack: ExitStack, *paths: Path | None) -> dict[Path, Path]:
+    """Create private sibling directories so hard links can publish on each filesystem."""
+    return {
+        path: Path(stack.enter_context(
+            tempfile.TemporaryDirectory(dir=path.parent, prefix=".to-cpra-"),
+        )) / "staged"
+        for path in paths if path is not None
+    }
+
+
+def _publish_outputs(staged: dict[Path, Path]) -> None:
+    """Publish completed files in order, with the summary before the TSV if requested."""
+    published: list[Path] = []
+    try:
+        for path, temporary in staged.items():
+            try:
+                os.link(temporary, path)
+            except FileExistsError as exc:
+                raise FileExistsError(f"{path} exists; it is never overwritten") from exc
+            published.append(path)
+    except BaseException:
+        for path in published:
+            _remove_published(path, staged[path])
+        raise
+
+
+def _remove_published(path: Path, staged: Path) -> None:
+    try:
+        # Compare directory entries so a symlink replacing our link is left alone.
+        if os.path.samestat(path.lstat(), staged.stat()):
+            path.unlink()
+    except FileNotFoundError:
+        pass
 
 
 class _Rows:
@@ -269,12 +325,11 @@ def _added_names(header: list[str], prefix: str) -> list[str]:
 
 
 def _stream(
-    path: Path, columns: dict[str, str], ref_column: str | None, output: Path | None,
-    genome: AlignGenome, assembly: Assembly, chain_file: Path | None, prefix: str,
+    path: Path, columns: dict[str, str], ref_column: str | None, sink: TextIO,
+    genome: AlignmentGenome, assembly: Assembly, chain_file: Path | None, prefix: str,
     chunk_rows: int,
 ) -> StatusTally:
-    """Read ``path`` in chunks, align each, write it, and tally its statuses. A table that
-    fails part way leaves no output file: a half-annotated table is not an answer."""
+    """Read ``path`` in chunks, align each, write it to the sink and tally its statuses."""
     from opengwasdb.variants.naming import StatusTally
 
     tally = StatusTally()
@@ -285,20 +340,14 @@ def _stream(
             raise TableError(f"{path}: the table is empty (no header row)")
         index = _column_indexes(path, header, columns, ref_column)
         names = _added_names(header, prefix)
-        try:
-            with _open_output(output) as sink:
-                writer = csv.writer(sink, delimiter="\t", lineterminator="\n",
-                                    quoting=csv.QUOTE_NONE, quotechar=None)
-                writer.writerow([*header, *names])
-                with_ref = ref_column is not None
-                for rows in _chunks(reader, path, header, index, chunk_rows, with_ref):
-                    alignment = _align(genome, rows, assembly, chain_file)
-                    _write(writer, rows.original, alignment)
-                    tally.add(alignment)
-        except BaseException:
-            if output is not None:
-                output.unlink(missing_ok=True)
-            raise
+        writer = csv.writer(sink, delimiter="\t", lineterminator="\n",
+                            quoting=csv.QUOTE_NONE, quotechar=None)
+        writer.writerow([*header, *names])
+        with_ref = ref_column is not None
+        for rows in _chunks(reader, path, header, index, chunk_rows, with_ref):
+            alignment = _align(genome, rows, assembly, chain_file)
+            _write(writer, rows.original, alignment)
+            tally.add(alignment)
     return tally
 
 
@@ -309,7 +358,7 @@ def _open_output(path: Path | None) -> AbstractContextManager[TextIO]:
 
 
 def _align(
-    genome: AlignGenome, rows: _Rows, assembly: Assembly, chain_file: Path | None
+    genome: AlignmentGenome, rows: _Rows, assembly: Assembly, chain_file: Path | None
 ) -> Alignment:
     import numpy as np
 
@@ -333,20 +382,20 @@ def _write(writer: Any, original: list[list[str]], alignment: Alignment) -> None
         ])
 
 
-def _summarise(
-    tally: StatusTally, table: Path, output: Path | None, assembly: Assembly, seconds: float,
-    json_path: Path | None,
+def _write_summary(
+    staged: Path, tally: StatusTally, table: Path, output: Path | None, assembly: Assembly,
+    seconds: float,
 ) -> None:
-    counts = tally.counts()
-    total = tally.rows
-    typer.echo(f"to-cpra: {total} rows ({assembly.value}) in {seconds:.1f}s", err=True)
-    for status, n in counts.items():
+    summary = {
+        "table": str(table), "output": None if output is None else str(output),
+        "assembly": assembly.value, "rows": tally.rows, "status": tally.counts(),
+        "seconds": round(seconds, 3),
+    }
+    with staged.open("x", encoding="utf-8") as handle:
+        handle.write(json.dumps(summary, sort_keys=True) + "\n")
+
+
+def _echo_summary(tally: StatusTally, assembly: Assembly, seconds: float) -> None:
+    typer.echo(f"to-cpra: {tally.rows} rows ({assembly.value}) in {seconds:.1f}s", err=True)
+    for status, n in tally.counts().items():
         typer.echo(f"  {status:<22}{n:>12}", err=True)
-    if json_path is not None:
-        summary = {
-            "table": str(table), "output": None if output is None else str(output),
-            "assembly": assembly.value, "rows": total, "status": counts,
-            "seconds": round(seconds, 3),
-        }
-        with json_path.open("x", encoding="utf-8") as handle:
-            handle.write(json.dumps(summary, sort_keys=True) + "\n")
