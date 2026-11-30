@@ -10,8 +10,9 @@ complemented. The per-status counts go to stderr, and to ``--json``.
 The table is read, aligned and written in chunks of ``--chunk-rows`` rows, so memory
 follows the chunk and not the table; the per-status counts are tallied as the chunks go.
 A row's answer depends on that row alone, so the chunk size changes nothing in the output.
-Named outputs are published after the table succeeds. Stdout streams before the full table
-has been read, so callers consuming stdout must check the exit status.
+Named outputs are published after the table succeeds. With both named outputs, the JSON
+summary is published first and can remain after TSV publication fails. Stdout streams before
+the full table has been read, so callers consuming stdout must check the exit status.
 
 Nothing heavy is imported until the command runs, so registering it costs `main` nothing.
 """
@@ -123,8 +124,9 @@ def to_cpra_command(
     depends on the other rows the build sees (two source sites a lift puts on one GRCh38
     site are judged together, spec section 4.0), which a table alone cannot tell.
 
-    Named outputs are published only after the whole table succeeds. Stdout streams in
-    chunks and may contain earlier rows after a late parse error. Check the exit status.
+    Named outputs are published after the whole table succeeds. If TSV publication fails
+    after the JSON summary is published, the summary stays in place. Stdout streams in chunks
+    and may contain earlier rows after a late parse error. Check the exit status.
     """
     columns = {"chr": chr_column, "pos": pos_column, "a1": a1_column, "a2": a2_column}
     _run(
@@ -203,28 +205,25 @@ def _stage_outputs(stack: ExitStack, *paths: Path | None) -> dict[Path, Path]:
 
 
 def _publish_outputs(staged: dict[Path, Path]) -> None:
-    """Publish completed files in order, with the summary before the TSV if requested."""
-    published: list[Path] = []
-    try:
-        for path, temporary in staged.items():
-            try:
-                os.link(temporary, path)
-            except FileExistsError as exc:
-                raise FileExistsError(f"{path} exists; it is never overwritten") from exc
-            published.append(path)
-    except BaseException:
-        for path in published:
-            _remove_published(path, staged[path])
-        raise
-
-
-def _remove_published(path: Path, staged: Path) -> None:
-    try:
-        # Compare directory entries so a symlink replacing our link is left alone.
-        if os.path.samestat(path.lstat(), staged.stat()):
-            path.unlink()
-    except FileNotFoundError:
-        pass
+    """Publish the summary first so an error there stops the run before the named TSV."""
+    published = None
+    for path, temporary in staged.items():
+        try:
+            os.link(temporary, path)
+        except OSError as exc:
+            if isinstance(exc, FileExistsError):
+                reason = "destination exists and is never overwritten"
+            else:
+                reason = exc.strerror or str(exc)
+            message = f"could not publish {path}: {reason}"
+            if published is not None:
+                # The directory entry can change after linking. Leave public paths alone.
+                message += (
+                    f". This run already published the JSON summary at {published}. "
+                    "To retry, choose unused paths for --output and --json."
+                )
+            raise OSError(message) from exc
+        published = path
 
 
 class _Rows:

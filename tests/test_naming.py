@@ -284,7 +284,7 @@ def test_every_spelling_of_the_mitochondrion_is_lifted_alike(
 
 
 @pytest.mark.parametrize(("label", "target"), [("chrMT", "2"), ("chrM", "1")])
-def test_an_exact_chain_key_takes_precedence(tmp_path: Path, label: str, target: str) -> None:
+def test_an_exact_mt_chain_key_takes_precedence(tmp_path: Path, label: str, target: str) -> None:
     from opengwasdb.build.liftover import LiftedRow, lift_batch
 
     chain = tmp_path / "both.chain"
@@ -296,6 +296,26 @@ def test_an_exact_chain_key_takes_precedence(tmp_path: Path, label: str, target:
     rows = [(label, 1, "A", "G"), (label, 1, "AG", "GT")]
     lifted = lift_batch(rows, from_build="hg19", to_build="hg38", chain_file=chain, sequence=None)
     assert lifted.rows == {row: LiftedRow(target, 1, row[2], row[3], "+") for row in rows}
+
+
+@pytest.mark.parametrize("label", ["23", "chr23", "X"])
+@pytest.mark.parametrize(("ref", "alt"), [("A", "G"), ("AG", "GT")], ids=["point", "span"])
+def test_x_aliases_prefer_the_canonical_key_in_a_dual_key_chain(
+    tmp_path: Path, label: str, ref: str, alt: str,
+) -> None:
+    from opengwasdb.build.liftover import LiftedRow, lift_batch
+
+    # The two keys cover the same source interval with different targets and offsets.
+    path = tmp_path / "x-alias.chain"
+    path.write_text(
+        "chain 100 chr23 12 + 0 12 chr1 24 + 12 24 1\n12\n\n"
+        "chain 100 chrX 12 + 0 12 chrX 24 + 5 17 2\n12\n\n",
+        encoding="utf-8",
+    )
+    row = (label, 2, ref, alt)
+    lifted = lift_batch([row], from_build="hg19", to_build="hg38", chain_file=path, sequence=None)
+    assert (lifted.attempts, lifted.failures) == (1, 0)
+    assert lifted.rows[row] == LiftedRow("X", 7, ref, alt, "+")
 
 
 @pytest.mark.parametrize(

@@ -158,10 +158,12 @@ A row that cannot be aligned has a `status` other than `ok` and empty cells: not
 and nothing is complemented. The per-status counts go to stderr, and to `--json`. The table is
 read, aligned and written `--chunk-rows` rows at a time (default 1,000,000), so memory follows the
 chunk and the output is the same at any size. The default peaked at 7.7 GB RSS on a 21.3 million
-row FinnGen table. Use fewer rows per chunk to reduce memory use. If the table fails to parse,
-the command publishes neither `--output` nor `--json`. Stdout streams each chunk and can
-contain earlier rows after a late parse error. Check the exit status before using stdout as a
-complete table.
+row FinnGen table. Use fewer rows per chunk to reduce memory use. The command stages named
+outputs and publishes each complete file exclusively after the table succeeds. When both paths
+are requested, it publishes the JSON summary first. If TSV publication then fails, the command
+leaves the summary in place and reports both destinations. Retry with unused paths for
+`--output` and `--json`. Stdout streams each chunk and can contain earlier rows after a late
+parse error. Check the exit status before using stdout as a complete table.
 
 The tool spells each row as a Store would spell that site. Whether a build keeps the row also
 depends on the other rows the build sees: two source sites a lift puts on one GRCh38 site are

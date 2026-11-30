@@ -266,23 +266,24 @@ def _anchor_base(seq: ReferenceSequence, chrom: str, start1: int) -> str | None:
 
 
 def chain_contig(chrom: str, keys: Container[str]) -> str:
-    """Choose the supplied chain's contig key, preferring the historical `chr` spelling.
+    """Use canonical primary labels for the chain, with two mitochondrial spellings.
 
     UCSC uses ``chrM`` and custom chains can use ``chrMT``. If both occur, their blocks
-    may differ, so an input that names one must keep that mapping.
+    may differ, so an input that names one keeps that mapping. Other primary aliases
+    keep their canonical key even when the chain also has a key such as ``chr23``.
     """
     exact = f"chr{chrom[3:] if chrom.lower().startswith('chr') else chrom}"
-    if exact in keys:
-        return exact
-    if chrom in keys:
-        return chrom
     try:
         label = normalise_chromosome(chrom)
     except VariantNormalisationError:
         return exact
-    if label == "MT" and "chrM" in keys:
-        return "chrM"
-    return f"chr{label}"
+    if label != "MT":
+        return f"chr{label}"
+    if exact in keys:
+        return exact
+    if chrom in keys:
+        return chrom
+    return "chrM" if "chrM" in keys else "chrMT"
 
 
 def pyliftover_blocks(engine: Any) -> BlockLookup:

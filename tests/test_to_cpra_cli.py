@@ -6,7 +6,9 @@ The genome is the ogquery test genome; every cell is worked by hand.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -282,8 +284,78 @@ def test_a_concurrent_writer_keeps_its_destination(
                   "--json", str(summary))
     assert result.exit_code == 1
     assert winner.read_text() == "another writer's result"
-    assert set(tmp_path.iterdir()) == {table, winner}
+    expected_files = {table, winner}
+    if winner == out:
+        assert json.loads(summary.read_text())["rows"] == len(ROWS)
+        expected_files.add(summary)
+    assert set(tmp_path.iterdir()) == expected_files
     assert "never overwritten" in result.stderr
+
+
+def test_a_failed_tsv_publication_leaves_the_completed_summary(
+    tmp_path: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = _table(tmp_path / "in.tsv")
+    out, summary = tmp_path / "out.tsv", tmp_path / "summary.json"
+    link = os.link
+
+    def fail_tsv_link(source: Path, dest: Path) -> None:
+        if dest == out:
+            assert json.loads(summary.read_text())["rows"] == len(ROWS)
+            raise PermissionError(errno.EACCES, "Permission denied")
+        link(source, dest)
+
+    monkeypatch.setattr(os, "link", fail_tsv_link)
+    result = _run(str(table), "--byte-genome", str(genome_path), "--output", str(out),
+                  "--json", str(summary))
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert set(tmp_path.iterdir()) == {table, summary}
+    assert json.loads(summary.read_text())["output"] == str(out)
+    assert result.stderr == (
+        f"error: could not publish {out}: Permission denied. "
+        f"This run already published the JSON summary at {summary}. "
+        "To retry, choose unused paths for --output and --json.\n"
+    )
+
+
+@pytest.mark.parametrize("during_link", [False, True], ids=["old-rollback-window", "tsv-link"])
+def test_a_competing_summary_replacement_is_preserved(
+    tmp_path: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch, during_link: bool,
+) -> None:
+    table = _table(tmp_path / "in.tsv")
+    out, summary = tmp_path / "out.tsv", tmp_path / "summary.json"
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text('{"owner": "competing writer"}\n')
+    link, lstat = os.link, Path.lstat
+
+    def claim_tsv_before_link(source: Path, dest: Path) -> None:
+        if dest == out:
+            out.write_text("another writer's TSV")
+            if during_link:
+                replacement.replace(summary)
+        link(source, dest)
+
+    def replace_after_inode_check(path: Path) -> os.stat_result:
+        stat = lstat(path)
+        if path == summary and not during_link:
+            # Yield the old inode, as if the competing writer ran just after lstat.
+            replacement.replace(summary)
+        return stat
+
+    monkeypatch.setattr(os, "link", claim_tsv_before_link)
+    monkeypatch.setattr(Path, "lstat", replace_after_inode_check)
+    result = _run(str(table), "--byte-genome", str(genome_path), "--output", str(out),
+                  "--json", str(summary))
+    assert result.exit_code == 1
+    # Without a public inode check the replacement has yet to move. Either writer's
+    # complete summary must survive at the destination if it reached that path.
+    actual = json.loads(summary.read_text())
+    if replacement.is_file():
+        assert actual["rows"] == len(ROWS)
+    else:
+        assert actual == {"owner": "competing writer"}
+    assert out.read_text() == "another writer's TSV"
 
 
 @pytest.mark.parametrize("destination", ["out.tsv", "summary.json"])
@@ -325,7 +397,7 @@ def test_an_invalid_summary_destination_leaves_no_tsv(tmp_path: Path, genome_pat
     assert set(tmp_path.iterdir()) == {table}
 
 
-def test_tsv_and_summary_publish_together(tmp_path: Path, genome_path: Path) -> None:
+def test_success_publishes_both_tsv_and_summary(tmp_path: Path, genome_path: Path) -> None:
     table = _table(tmp_path / "in.tsv")
     out, summary = tmp_path / "out.tsv", tmp_path / "summary.json"
     result = _run(str(table), "--byte-genome", str(genome_path), "--output", str(out),
