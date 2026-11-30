@@ -123,19 +123,31 @@ def test_clump_options_require_clumping(tmp_path: Path, option: str, value: str)
     assert "requires --clump" in result.output, result.output
 
 
-def test_haploid_options_open_the_repeatable_ancestry_mappings(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(("analysis_id", "explicit"), [
+    pytest.param(None, False, id="unscoped"),
+    pytest.param("a1", False, id="scoped-default"),
+    pytest.param("a1", True, id="scoped-explicit"),
+])
+def test_clumped_query_opens_only_locations_for_its_analyses(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, analysis_id: str | None, explicit: bool,
 ) -> None:
     from ogquery.clumped_top_hits import ClumpedTopHits, TopHitClumpOptions
 
     location = Path(__file__).parent / "ld/data/test-panel/store"
     assert location.is_dir()
+    unused = tmp_path / "unused"
+    analyses = {
+        0: {"analysis_id": "a1", "assigned_ancestry": " EUR "},
+        1: {"analysis_id": "a2", "assigned_ancestry": "AFR"},
+    }
 
-    def top_hits(*, clump_options: TopHitClumpOptions, **_: object) -> ClumpedTopHits:
-        assert clump_options.ld_store is not None
-        assert set(clump_options.ld_stores) == {"EUR"}
-        assert set(clump_options.ld_stores_y) == {"EUR", "AFR"}
-        assert set(clump_options.ld_stores_mt) == {"EUR", "EAS"}
+    def top_hits(*, clump_options: TopHitClumpOptions, **scope: object) -> ClumpedTopHits:
+        ancestries = {"EUR", "AFR"} if analysis_id is None else {"EUR"}
+        assert scope["analysis_id"] == analysis_id
+        assert (clump_options.ld_store is not None) == explicit
+        assert set(clump_options.ld_stores) == (set() if explicit else ancestries)
+        assert set(clump_options.ld_stores_y) == ancestries
+        assert set(clump_options.ld_stores_mt) == ancestries
         assert (clump_options.r2, clump_options.kb) == (0.5, 5000)
         assert all(
             store.provenance["panel"]["id"]
@@ -145,13 +157,55 @@ def test_haploid_options_open_the_repeatable_ancestry_mappings(
         empty = np.empty(0)
         return ClumpedTopHits(Associations.empty(), empty, empty, empty, empty, ())
 
-    monkeypatch.setattr(cli, "query_store", lambda _: SimpleNamespace(top_hits=top_hits))
+    query = SimpleNamespace(top_hits=top_hits, analyses_table=lambda: analyses)
+    monkeypatch.setattr(cli, "query_store", lambda _: query)
+    primary = unused if explicit else location
+    afr = location if analysis_id is None else unused
+    scope = [] if analysis_id is None else ["--analysis-id", analysis_id]
+    override = ["--ld-store", str(location)] if explicit else []
     result = CliRunner().invoke(cli.app, [
         "query-top-hits", str(tmp_path), "--clump", "--format", "json",
-        "--ld-store", str(location), "--default-ld-store", f"EUR={location}",
-        "--ld-store-y", f"EUR={location}", "--ld-store-y", f"AFR={location}",
-        "--ld-store-mt", f"EUR={location}", "--ld-store-mt", f"EAS={location}",
+        *scope, *override,
+        "--default-ld-store", f"EUR={primary}", "--default-ld-store", f"AFR={afr}",
+        "--default-ld-store", f"EAS={unused}",
+        "--ld-store-y", f"EUR={location}", "--ld-store-y", f"AFR={afr}",
+        "--ld-store-y", f"EAS={unused}",
+        "--ld-store-mt", f"EUR={location}", "--ld-store-mt", f"AFR={afr}",
+        "--ld-store-mt", f"EAS={unused}",
         "--r2", "0.5", "--kb", "5000",
     ])
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout) == []
+
+
+def test_unknown_analysis_takes_precedence_over_an_unusable_ld_store(
+    dense_fixture_store: Path, tmp_path: Path,
+) -> None:
+    from opengwasdb.store_reader.analyses import UnknownAnalysisError
+
+    result = CliRunner().invoke(cli.app, [
+        "query-top-hits", str(dense_fixture_store), "--analysis-id", "unknown", "--clump",
+        "--ld-store", str(tmp_path / "unused"), "--format", "json",
+    ])
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr == f"{UnknownAnalysisError('unknown')}\n"
+
+
+def test_clumped_query_prints_the_original_cpra_mismatch_on_stderr(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from ogquery.format import CpraNormalFormMismatch
+
+    diagnostic = "fixture Store and LD Store name different CPRA reference sequences"
+
+    def top_hits(**_: object) -> None:
+        raise CpraNormalFormMismatch(diagnostic)
+
+    monkeypatch.setattr(cli, "query_store", lambda _: SimpleNamespace(top_hits=top_hits))
+    result = CliRunner().invoke(cli.app, [
+        "query-top-hits", str(tmp_path), "--clump", "--format", "json",
+    ])
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr == f"{diagnostic}\n"

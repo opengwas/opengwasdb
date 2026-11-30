@@ -48,22 +48,28 @@ def query_clumps(
     from ogquery.clumped_top_hits import ClumpUnavailable, TopHitClumpOptions
     from ogquery.top_hits import MalformedClumps
 
+    if location is not None:
+        defaults = {}
     try:
         with ExitStack() as stores:
             options = None
             if any((location is not None, defaults, defaults_y, defaults_mt,
                     r2 is not None, kb is not None)):
-                explicit = (
-                    stores.enter_context(open_ld_store(location)) if location is not None else None
-                )
-                options = TopHitClumpOptions(
-                    ld_store=explicit,
-                    ld_stores=_open_by_ancestry(stores, defaults),
-                    ld_stores_y=_open_by_ancestry(stores, defaults_y),
-                    ld_stores_mt=_open_by_ancestry(stores, defaults_mt),
-                    r2=r2,
-                    kb=kb,
-                )
+                ancestries = _assigned_ancestries(query, analysis_id)
+                # Let top_hits diagnose a missing Analysis before opening any LD Store.
+                if ancestries:
+                    explicit = (
+                        stores.enter_context(open_ld_store(location))
+                        if location is not None else None
+                    )
+                    options = TopHitClumpOptions(
+                        ld_store=explicit,
+                        ld_stores=_open_by_ancestry(stores, defaults, ancestries),
+                        ld_stores_y=_open_by_ancestry(stores, defaults_y, ancestries),
+                        ld_stores_mt=_open_by_ancestry(stores, defaults_mt, ancestries),
+                        r2=r2,
+                        kb=kb,
+                    )
             return query.top_hits(
                 analysis_id=analysis_id, threshold=threshold, limit=limit,
                 clump=True, clump_options=options,
@@ -75,10 +81,21 @@ def query_clumps(
         raise typer.Exit(1) from refused
 
 
-def _open_by_ancestry(stores: ExitStack, locations: dict[str, str]) -> dict[str, LDStore]:
+def _assigned_ancestries(query: QueryFacade, analysis_id: str | None) -> set[str]:
+    return {
+        row.get("assigned_ancestry", "").strip()
+        for row in query.analyses_table().values()
+        if analysis_id is None or row["analysis_id"] == analysis_id
+    }
+
+
+def _open_by_ancestry(
+    stores: ExitStack, locations: dict[str, str], ancestries: set[str]
+) -> dict[str, LDStore]:
     return {
         ancestry: stores.enter_context(open_ld_store(path))
         for ancestry, path in locations.items()
+        if ancestry in ancestries
     }
 
 
