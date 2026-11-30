@@ -314,14 +314,15 @@ def _counts_faults(where: str, entry: Any, keys: tuple[str, ...]) -> Iterator[st
             yield f"{where}.{key} must be a JSON integer of at least 0; this one is {entry[key]!r}"
 
 
-def _npy_length(path: Path) -> int | str:
-    """The length of one array file, or the words that say why it has none."""
+def _npy_length(path: Path) -> int | None:
+    """The length, where readable. The rsid rules attribute unreadable sidecars."""
     if not path.is_file():
-        return f"{path.name} is missing"
+        return None
     try:
-        return int(np.load(path, mmap_mode="r").shape[0])
-    except (OSError, ValueError, IndexError) as exc:
-        return f"{path.name} cannot be read: {exc}"
+        array = np.lib.format.open_memmap(path, mode="r")
+    except (OSError, ValueError, EOFError):
+        return None
+    return len(array) if array.ndim == 1 else None
 
 
 def _dbsnp_agrees(target: Target, where: str, entry: Mapping[str, Any]) -> Iterator[str]:
@@ -347,9 +348,7 @@ def _dbsnp_agrees(target: Target, where: str, entry: Mapping[str, Any]) -> Itera
         ("aliases", RSID_ALIAS_FILES[0], entry["aliases"]),
     ):
         length = _npy_length(path / name)
-        if isinstance(length, str):
-            yield f"{where}.{key} is {claimed}, but {length}"
-        elif length != claimed:
+        if length is not None and length != claimed:
             yield f"{where}.{key} is {claimed}, but {name} holds {length} entries"
 
 

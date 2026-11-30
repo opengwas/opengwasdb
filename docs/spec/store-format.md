@@ -4077,6 +4077,14 @@ Hybrid's Dense Component, which carries no Variant Table (§16), is judged by th
 (`variant_table.alid_sidecar`, `.source_alid_sidecar`, `.rsid_index`, `.rsid_rows`,
 `.indel_order`, `.source_alid`) judge 0.3.0 and earlier alone.
 
+Validation can read the Variant Table and CPRA sidecars after the query reader refuses
+an rsid declaration or sidecar. `manifest.dbsnp` checks the declaration and compares
+counts where a sidecar length is readable. The two rsid index rules report missing and
+malformed sidecars. Alias membership checks skip a readable integer index whose rule
+has reported a fault. They report an absent or unreadable integer index when aliases
+require it, and report a malformed integer index when the alias rule runs on its own.
+The dbSNP sample requires both index rules and the declaration rule to pass.
+
 Two registered rules change what they judge from 0.4.0: `manifest.format_stamp` fails a
 release stamped 0.4.0 without `cpra_normal_form`, and one of an earlier stamp that
 carries it (ADR 0108 §8), which is the one check that a release before 0.4.0 carries

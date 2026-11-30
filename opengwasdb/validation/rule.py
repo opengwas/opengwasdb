@@ -270,7 +270,7 @@ class Target:
     @cached_property
     def variant_axis(self) -> AnyVariantAxis:
         """The release's Variant Axis, opened on first use and closed by `close`."""
-        return self.store.variant_axis(aliases=False)
+        return self.store.validation_variant_axis()
 
     def close(self) -> None:
         """Release what this target opened for its rules."""

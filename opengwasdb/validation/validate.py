@@ -19,7 +19,7 @@ from opengwasdb.encoding import (
     StoreCodec,
 )
 from opengwasdb.encoding.sd_units import PhenotypeSd
-from opengwasdb.store.open import OpenGWASDBStore, open_store
+from opengwasdb.store.open import OpenGWASDBStore, open_store, open_store_for_validation
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.associations import Cells, DenseGridReader
 from opengwasdb.store_reader.associations import present as present_cells
@@ -298,7 +298,7 @@ RULES: tuple[Rule, ...] = check_registry(
 
 def _load_manifest(store_path: Path, errors: list[str]) -> OpenGWASDBStore | None:
     try:
-        return open_store(store_path, refuse_declarations=False)
+        return open_store_for_validation(store_path)
     except UnsupportedFormatVersion as exc:
         errors.append(str(exc))
     except KeyError as exc:

@@ -20,6 +20,9 @@ from typing import Any
 import numpy as np
 import pysam
 import pytest
+from ogquery import format as reader_format
+from ogquery.release import open_release
+from ogquery.rsid_index import MalformedRsidIndex, MissingRsidIndex
 
 from opengwasdb.validation import RULES, validate_store
 from opengwasdb.validation.rule import Severity, ValidationResult
@@ -67,6 +70,7 @@ AXIS_READERS = {
 }
 N_VARIANTS = 6
 DIGEST = "a" * 64
+DBSNP_REFUSAL: type[Exception] | None = getattr(reader_format, "MalformedDbsnpProvenance", None)
 
 
 @pytest.fixture(scope="module")
@@ -108,6 +112,17 @@ def _write_rsid_files(
     np.save(store / "variant_rsid_index_rows.npy", np.array(rows, dtype="<i4"))
     np.save(store / "variant_rsid_alias_merged.npy", np.array(merged, dtype="<u4"))
     np.save(store / "variant_rsid_alias_current.npy", np.array(current, dtype="<u4"))
+    _declare_rsid_counts(store, named=len(numbers), aliases=len(merged))
+
+
+def _declare_rsid_counts(
+    store: Path, *, named: int, aliases: int, n_variants: int = N_VARIANTS
+) -> None:
+    manifest = _read_manifest(store)
+    dbsnp = manifest["provenance"]["dbsnp"]
+    dbsnp["variants"].update(named=named, absent=n_variants - named)
+    dbsnp["aliases"] = aliases
+    _write_manifest(store, manifest)
 
 
 @pytest.fixture(scope="module")
@@ -548,12 +563,6 @@ def test_a_release_whose_index_names_rows_the_table_names_passes(
     _name_a_row(
         release, numbers=[5, 5, 9], rows=[0, 3, 2], table_rows={0: "rs5", 3: "rs5", 2: "rs9"}
     )
-    manifest = _read_manifest(release)
-    manifest["provenance"]["dbsnp"] = _dbsnp(DIGEST, named=3)
-    manifest["provenance"]["dbsnp"]["table"]["sequence_digest"] = manifest["cpra_normal_form"][
-        "sequence"
-    ]["digest"]
-    _write_manifest(release, manifest)
     result = judge(release, genome)
     assert verdict(result, "variant_table.rsid_integer_index") == "pass"
     assert verdict(result, "manifest.dbsnp") == "pass"
@@ -561,6 +570,37 @@ def test_a_release_whose_index_names_rows_the_table_names_passes(
 
 def _index_unsorted(store: Path) -> None:
     _write_rsid_files(store, [9, 5], [0, 1], [], [])
+
+
+def test_an_unsorted_integer_index_does_not_stop_independent_validation(
+    release: Path, genome: Path
+) -> None:
+    _index_unsorted(release)
+    _write_rsid_files_alias_only(release)
+    _declare_rsid_counts(release, named=2, aliases=1)
+    if DBSNP_REFUSAL is not None:
+        with pytest.raises(MalformedRsidIndex, match="must be sorted"):
+            open_release(release).query()
+
+    result = judge(release, genome)
+    assert result.failed() == {"variant_table.rsid_integer_index"}
+    assert result.skipped["variant_table.rsid_alias_index"] == (
+        "variant_table.rsid_integer_index",
+    )
+    assert "variant_table.rsid_integer_index" in result.skipped["variant_table.rsid_dbsnp"]
+    assert verdict(result, "variant_table.cpra_sidecar") == "pass"
+
+
+def test_selecting_only_the_alias_rule_still_fails_with_an_unsorted_integer_index(
+    release: Path,
+) -> None:
+    _index_unsorted(release)
+    _write_rsid_files_alias_only(release)
+    _declare_rsid_counts(release, named=2, aliases=1)
+
+    result = validate_store(release, rules=["variant_table.rsid_alias_index"])
+    assert result.failed() == {"variant_table.rsid_alias_index"}
+    assert "malformed" in messages(result, "variant_table.rsid_alias_index")[0]
 
 
 def _index_zero(store: Path) -> None:
@@ -581,6 +621,34 @@ def _index_names_a_row_the_table_does_not(store: Path) -> None:
 
 def _index_missing(store: Path) -> None:
     (store / "variant_rsid_index_rows.npy").unlink()
+
+
+def test_missing_dbsnp_with_sidecars_is_attributed_to_the_manifest_rule(
+    release: Path, genome: Path
+) -> None:
+    _manifest_fault(_dbsnp_absent)(release)
+    if DBSNP_REFUSAL is not None:
+        with pytest.raises(DBSNP_REFUSAL, match="must declare provenance.dbsnp"):
+            open_release(release)
+    result = judge(release, genome)
+    assert result.failed() == {"manifest.dbsnp"}
+    assert verdict(result, "variant_table.rows") == "pass"
+    assert result.skipped["variant_table.rsid_dbsnp"] == ("manifest.dbsnp",)
+
+
+def test_missing_alias_sidecar_is_attributed_to_the_alias_rule(
+    release: Path, genome: Path
+) -> None:
+    (release / "variant_rsid_alias_merged.npy").unlink()
+    if DBSNP_REFUSAL is not None:
+        with pytest.raises(MissingRsidIndex, match="variant_rsid_alias_merged.npy"):
+            open_release(release)
+    result = judge(release, genome)
+    assert result.failed() == {"variant_table.rsid_alias_index"}
+    assert messages(result, "variant_table.rsid_alias_index") == [
+        "variant_rsid_alias_merged.npy is missing"
+    ]
+    assert result.skipped["variant_table.rsid_dbsnp"] == ("variant_table.rsid_alias_index",)
 
 
 def _index_rows_tied_falling(store: Path) -> None:
@@ -606,7 +674,7 @@ def test_the_rsid_integer_index_fails_each_planted_fault(
 ) -> None:
     plant(release)
     result = judge(release, genome)
-    assert verdict(result, "variant_table.rsid_integer_index") == "fail"
+    assert result.failed() == {"variant_table.rsid_integer_index"}
     assert any(words in m for m in messages(result, "variant_table.rsid_integer_index"))
 
 
@@ -635,6 +703,7 @@ def test_the_alias_index_passes_when_every_current_rsid_is_in_the_store(
     _name_a_row(release, numbers=[5], rows=[0], table_rows={0: "rs5"})
     _write_rsid_files(release, [5], [0], [2, 3], [5, 5])
     result = judge(release, genome)
+    assert result.ok
     assert verdict(result, "variant_table.rsid_alias_index") == "pass"
 
 
@@ -681,7 +750,7 @@ def test_the_rsid_alias_index_fails_each_planted_fault(
 ) -> None:
     plant(release)
     result = judge(release, genome)
-    assert verdict(result, "variant_table.rsid_alias_index") == "fail"
+    assert result.failed() == {"variant_table.rsid_alias_index"}
     assert any(words in m for m in messages(result, "variant_table.rsid_alias_index"))
 
 
@@ -798,6 +867,7 @@ def _repeat_across_blocks(store: Path) -> None:
     cpras += [f"1:{site}:A:{alt}" for alt in "CGT"]
     cpras += [f"1:{site + 1 + i}:A:C" for i in range(70_000 - len(cpras))]
     rewrite_axis(store, cpras, [None] * len(cpras))
+    _declare_rsid_counts(store, named=0, aliases=0, n_variants=len(cpras))
     rows = rows_of(store)
     assert len({row[5] for row in rows[1:]}) == 70_000, "distinct before the plant"
     rows[65_537] = [*rows[65_535][:2], rows[65_537][2], *rows[65_535][3:]]
@@ -817,8 +887,13 @@ def test_an_alias_whose_index_is_absent_fails_the_alias_rule(release: Path, geno
     for name in ("variant_rsid_index.npy", "variant_rsid_index_rows.npy"):
         (release / name).unlink()
     _write_rsid_files_alias_only(release)
+    _declare_rsid_counts(release, named=0, aliases=1)
     result = judge(release, genome)
-    assert verdict(result, "variant_table.rsid_alias_index") == "fail"
+    assert [f.rule for f in result.findings if f.severity is Severity.ERROR] == [
+        "variant_table.rsid_integer_index",
+        "variant_table.rsid_integer_index",
+        "variant_table.rsid_alias_index",
+    ]
     assert any(
         "absent or unreadable" in m for m in messages(result, "variant_table.rsid_alias_index")
     )
