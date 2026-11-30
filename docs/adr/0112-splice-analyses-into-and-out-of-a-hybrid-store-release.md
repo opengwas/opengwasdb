@@ -1231,6 +1231,8 @@ above left a choice to the code:
   preflight refuses missing and extra ancestries or mismatched Store identities (ADR 0106
   §4). SOURCE's two components must agree on all three maps' ancestries and Store identities.
   Rebuilding the Clumps and both final and proof-only validation use all three maps.
+  Before either validation, splice checks that DESTINATION has Clumps exactly when
+  SOURCE does and that their pinned identities agree.
   Preflight also checks that each `--indexed-subset` gives a valid `--overflow-only` policy.
 - **`--plan` is `preflight`, the refusals a splice runs before staging**, in full: the
   destination, SOURCE, the drop, the fallback, Rho, the completion counts and the

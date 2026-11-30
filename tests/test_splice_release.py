@@ -36,7 +36,7 @@ from opengwasdb.layouts.hybrid.splice import (
 from opengwasdb.layouts.hybrid.splice_proof import prove_answers, prove_splice
 from opengwasdb.query import query_store
 from opengwasdb.store.fingerprint import release_fingerprint
-from opengwasdb.store_reader.analyses import read_analyses
+from opengwasdb.store_reader.analyses import AnalysesTable, read_analyses
 from opengwasdb.store_reader.guard import ReleaseIdentity
 
 DROPPED = ["a", "e"]
@@ -610,17 +610,11 @@ def test_a_drop_without_a_collision_record_keeps_030(
     assert not any((destination / name).exists() for name in COLLISION_FILENAMES)
 
 
-def test_a_drop_accepts_source_clumps_from_before_y_and_mt(
+def test_splice_and_proof_accept_clumps_from_before_y_and_mt(
     splice_seed: Path, tmp_path: Path,
 ) -> None:
     source = copied(splice_seed, tmp_path / "legacy")
-    for component in ("data.zarr", "dense/data.zarr"):
-        path = source / component / "top_hits/p_5e_08/clumps/default"
-        attrs = zarr.open_group(str(path), mode="r+").attrs
-        clumps = dict(attrs["clumps"])
-        assert clumps.pop("ld_stores_y") == {}
-        assert clumps.pop("ld_stores_mt") == {}
-        attrs["clumps"] = clumps
+    _omit_empty_haploid_maps(source)
 
     destination = tmp_path / "drop"
     run = CliRunner().invoke(app, _command(source, destination))
@@ -628,6 +622,21 @@ def test_a_drop_accepts_source_clumps_from_before_y_and_mt(
     assert json.loads(run.stdout)["validate"]["ok"]
     counts = _rows(destination)["b"]
     assert counts["n_loci_5e8"] == _rows(source)["b"]["n_loci_5e8"] != "0"
+
+    _omit_empty_haploid_maps(destination)
+    proof = CliRunner().invoke(app, _command(source, destination, "--prove-only"))
+    assert proof.exit_code == 0, proof.output
+    assert json.loads(proof.stdout)["validate"]["ok"]
+
+
+def _omit_empty_haploid_maps(store: Path) -> None:
+    for component in ("data.zarr", "dense/data.zarr"):
+        path = store / component / "top_hits/p_5e_08/clumps/default"
+        attrs = zarr.open_group(str(path), mode="r+").attrs
+        clumps = dict(attrs["clumps"])
+        assert clumps.pop("ld_stores_y") == {}
+        assert clumps.pop("ld_stores_mt") == {}
+        attrs["clumps"] = clumps
 
 
 def test_a_drop_records_no_attestation_it_did_not_use(spliced: dict[str, Any]) -> None:
@@ -890,6 +899,35 @@ def test_prove_only_proves_a_published_splice_and_writes_nothing(
     assert report["release_id"] == spliced["report"]["release_id"]
     assert [phase["name"] for phase in report["phases"]] == ["proof", "validate"]
     assert release_fingerprint(spliced["path"]) == before
+
+
+def test_prove_only_refuses_a_destination_missing_source_clumps(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path,
+) -> None:
+    from opengwasdb.model.analyses import write_analyses
+
+    destination = copied(spliced["path"], tmp_path)
+    for component in (destination, destination / "dense"):
+        manifest_path = component / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        assert manifest.pop("clumps")
+        manifest_path.write_text(json.dumps(manifest))
+        tier = zarr.open_group(str(component / "data.zarr/top_hits/p_5e_08"), mode="r+")
+        del tier["clumps"]
+    analyses = destination / "analyses.tsv"
+    table = read_analyses(analyses)
+    counts = {"n_loci_5e8", "n_unclumped_5e8"}
+    assert counts <= set(table.fieldnames)
+    kept_columns = [name for name in table.fieldnames if name not in counts]
+    retained = [{name: row[name] for name in kept_columns} for row in table.rows]
+    write_analyses(analyses, AnalysesTable(fieldnames=kept_columns, rows=retained))
+    before = release_fingerprint(destination)
+
+    refused = CliRunner().invoke(app, _command(splice_seed, destination, "--prove-only"))
+
+    assert refused.exit_code == 1, refused.output
+    assert "SOURCE carries Clumps" in refused.stderr
+    assert release_fingerprint(destination) == before
 
 
 def test_prove_only_refuses_a_release_spliced_by_another_request(

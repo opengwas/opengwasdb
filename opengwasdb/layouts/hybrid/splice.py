@@ -879,6 +879,9 @@ def _kept_observes(by_variant: Any, rows: np.ndarray, analysis_map: IndexMap) ->
 # ── the post steps' inputs: refused before anything is staged (§3, §4) ────────
 
 
+_ClumpPins = dict[str, dict[str, dict[str, Any]]]
+
+
 @dataclass(frozen=True)
 class PostInputs:
     """The paths resolved against SOURCE's Clumps and each subset's list and policy."""
@@ -887,6 +890,7 @@ class PostInputs:
     subsets: dict[str, SubsetInput]
     ld_stores_y: dict[str, str] | None = None
     ld_stores_mt: dict[str, str] | None = None
+    clump_pins: _ClumpPins | None = None
 
 
 def refuse_post_inputs(
@@ -909,48 +913,52 @@ def refuse_post_inputs(
         )
         for h in HAPLOID
     }
+    pins = None
     if recorded is not None:
-        _refuse_clumping_identities(root.manifest.reference_assembly, recorded, genome, haploid)
+        pins = _resolve_clumping_identities(
+            root.manifest.reference_assembly, recorded, genome, haploid
+        )
     return PostInputs(
         ld_stores=genome if recorded is not None else None,
         subsets=_subset_inputs(root, dict(indexed_subsets or {})),
         ld_stores_y=haploid[HAPLOID_Y.chromosome] or None,
         ld_stores_mt=haploid[HAPLOID_MT.chromosome] or None,
+        clump_pins=pins,
     )
 
 
 def _recorded_clumping(
-    root: OpenGWASDBStore,
+    root: OpenGWASDBStore, *, role: str = "SOURCE",
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """The two Clumps configurations share ancestry keys before any Stores are opened."""
+    """Read the two Clumps configurations and check that they share ancestry keys."""
     if root.manifest.clumps is None:
         return None
-    dense = _component_clump_attribute(root.path / "dense")
-    overflow = _component_clump_attribute(root.path)
+    dense = _component_clump_attribute(root.path / "dense", role)
+    overflow = _component_clump_attribute(root.path, role)
     for key in ("ld_stores", *(h.key for h in HAPLOID)):
-        if _clump_map(dense, key).keys() != _clump_map(overflow, key).keys():
+        if _clump_map(dense, key, role).keys() != _clump_map(overflow, key, role).keys():
             raise SpliceError(
-                f"{root.path}: SOURCE's Dense Component and Ragged Overflow Clumps "
+                f"{root.path}: {role}'s Dense Component and Ragged Overflow Clumps "
                 f"record different ancestries in {key}"
             )
     return dense, overflow
 
 
-def _clump_map(config: Mapping[str, Any], key: str) -> dict[str, Any]:
+def _clump_map(config: Mapping[str, Any], key: str, role: str = "SOURCE") -> dict[str, Any]:
     entries = config.get(key, {} if key != "ld_stores" else None)
     if not isinstance(entries, dict):
-        raise SpliceError(f"the source's Clumps must record {key} as an object")
+        raise SpliceError(f"{role}'s Clumps must record {key} as an object")
     return entries
 
 
-def _component_clump_attribute(path: Path) -> dict[str, Any]:
+def _component_clump_attribute(path: Path, role: str) -> dict[str, Any]:
     arrays = release_arrays(path)
     try:
         config = arrays["top_hits"]["p_5e_08"]["clumps"]["default"].attrs["clumps"]
     except KeyError as exc:
-        raise SpliceError(f"{path}: SOURCE declares Clumps but lacks their configuration") from exc
+        raise SpliceError(f"{path}: {role} declares Clumps but lacks their configuration") from exc
     if not isinstance(config, dict):
-        raise SpliceError(f"{path}: SOURCE's Clumps configuration must be an object")
+        raise SpliceError(f"{path}: {role}'s Clumps configuration must be an object")
     return config
 
 
@@ -982,27 +990,36 @@ def _refuse_unmatched_ancestries(
                           f"{noun} for these ancestries")
 
 
-def _refuse_clumping_identities(
+def _resolve_clumping_identities(
     assembly: str, recorded: tuple[dict[str, Any], dict[str, Any]],
     genome: Mapping[str, str], haploid: Mapping[str, Mapping[str, str]],
-) -> None:
-    """Use clumping's own opening rules and recomputed identities, before staging."""
+) -> _ClumpPins:
+    """Close every Store after resolving SOURCE's pins for the staged release's check."""
     try:
         with ExitStack() as stack:
             opened = open_ld_stores(genome, reference_assembly=assembly)
             stack.callback(close_ld_stores, opened)
-            for mapped in opened.values():
-                _refuse_other_identity("ld_stores", "--ld-store", recorded, mapped)
-
+            pins = {"ld_stores": _resolve_pins("ld_stores", "--ld-store", recorded, opened)}
             opened_haploid = open_all_haploid_ld_stores(
                 haploid, opened, reference_assembly=assembly
             )
             stack.callback(close_haploid_ld_stores, opened_haploid)
             for h in HAPLOID:
-                for mapped in opened_haploid[h.chromosome].values():
-                    _refuse_other_identity(h.key, h.option, recorded, mapped)
+                pins[h.key] = _resolve_pins(h.key, h.option, recorded, opened_haploid[h.chromosome])
+            return pins
     except ClumpRefusal as exc:
         raise SpliceError(str(exc)) from exc
+
+
+def _resolve_pins(
+    key: str, option: str, recorded: tuple[dict[str, Any], dict[str, Any]],
+    opened: Mapping[str, MappedLDStore],
+) -> dict[str, dict[str, Any]]:
+    pins = {}
+    for ancestry, mapped in opened.items():
+        _refuse_other_identity(key, option, recorded, mapped)
+        pins[ancestry] = mapped.identity
+    return pins
 
 
 def _refuse_other_identity(
@@ -1031,6 +1048,41 @@ def _refuse_other_identity(
 def _identity_differences(recorded: Mapping[str, Any], identity: Mapping[str, Any]) -> list[str]:
     return [key for key, value in identity.items()
             if key != "location" and (key not in recorded or recorded[key] != value)]
+
+
+def _require_destination_clump_pins(destination: Path, expected: _ClumpPins | None) -> None:
+    """Validation alone can pass a release with all its Clumps removed."""
+    recorded = _recorded_clumping(open_store(destination), role="DESTINATION")
+    if expected is None:
+        if recorded is not None:
+            raise SpliceError(f"{destination}: DESTINATION declares Clumps but SOURCE has none")
+        return
+    if recorded is None:
+        raise SpliceError(f"{destination}: SOURCE carries Clumps, but DESTINATION declares none")
+    for config in recorded:
+        for key, identities in expected.items():
+            _require_destination_clump_map(
+                destination, key, _clump_map(config, key, "DESTINATION"), identities
+            )
+
+
+def _require_destination_clump_map(
+    destination: Path, key: str, recorded: Mapping[str, Any],
+    expected: Mapping[str, Mapping[str, Any]],
+) -> None:
+    if recorded.keys() != expected.keys():
+        raise SpliceError(f"{destination}: DESTINATION and SOURCE record different ancestries "
+                          f"in {key}")
+    for ancestry, identity in expected.items():
+        entry = recorded[ancestry]
+        if not isinstance(entry, dict):
+            raise SpliceError(f"{destination}: DESTINATION's {key} has no identity for {ancestry}")
+        differing = _identity_differences(entry, identity)
+        if differing:
+            raise SpliceError(
+                f"{destination}: DESTINATION's {key} for {ancestry} differs from SOURCE on "
+                f"{', '.join(differing)}"
+            )
 
 
 def _subset_inputs(root: OpenGWASDBStore, given: dict[str, SubsetInput]) -> dict[str, SubsetInput]:
@@ -1939,6 +1991,7 @@ def splice_release(
         added = _surgery(plan, staged.path, release_id, entry, phases)
         post = _post_steps(staged.path, inputs, n_workers, phases)
         with phases.phase("proof"):
+            _require_destination_clump_pins(staged.path, inputs.clump_pins)
             proof = prove_splice(plan, staged.path, ReleaseIdentity(plan.store_id, release_id))
         with phases.phase("validate"):
             verdict = require_valid_staged_release(
@@ -1975,6 +2028,7 @@ def prove_staged(
     identity = _spliced_by(plan, destination_path)
     phases = _Phases(plan)
     with phases.phase("proof"):
+        _require_destination_clump_pins(destination_path, inputs.clump_pins)
         proof = prove_splice(plan, destination_path, identity)
     with phases.phase("validate"):
         verdict = _validated(destination_path, inputs, n_workers)
