@@ -134,9 +134,8 @@ def release_targets(store: OpenGWASDBStore, options: ValidationOptions) -> list[
     A Dense release is a release and its grid; a Ragged one, a release and its
     association sequence. A Hybrid release is its outer release, its Ragged
     Overflow, and its Dense Component, which is a nested Store Release (spec §16)
-    judged as one by the same rules. The component's manifest can still be
-    judged for a forbidden rsid declaration while `hybrid.component` reports
-    the refusal to open it.
+    judged as one by the same rules. A refused rsid declaration on the component
+    leaves its manifest available to judge. Its grid requires an openable component.
     """
     release = Target(Kind.RELEASE, ".", store, options=options)
     layout = store.manifest.primary_layout
@@ -146,13 +145,16 @@ def release_targets(store: OpenGWASDBStore, options: ValidationOptions) -> list[
     if layout is PrimaryStorageLayout.RAGGED:
         return [release, sequence]
     targets = [release, sequence]
-    component = _load_manifest(
-        dense_component_path(store.path), [], judge_component_declaration=True
-    )
+    path = dense_component_path(store.path)
+    opened = _load_manifest(path, [])
+    component = opened or _load_manifest(path, [], judge_component_declaration=True)
     if component is not None and component.manifest.primary_layout is PrimaryStorageLayout.DENSE:
         nested = Target(Kind.RELEASE, "dense", component, parent=release, options=options)
-        grid = Target(Kind.GRID, "dense/data.zarr", component, parent=nested, options=options)
-        targets += [nested, grid]
+        targets.append(nested)
+        if opened is not None:
+            targets.append(
+                Target(Kind.GRID, "dense/data.zarr", opened, parent=nested, options=options)
+            )
     return targets
 
 

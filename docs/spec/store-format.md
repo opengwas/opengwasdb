@@ -4080,11 +4080,13 @@ Hybrid's Dense Component, which carries no Variant Table (§16), is judged by th
 Validation can read the Variant Table and CPRA sidecars after the query reader refuses
 an rsid declaration or sidecar. `manifest.dbsnp` checks the declaration and compares
 counts against readable sidecar headers. A forbidden Dense Component declaration also
-fails `hybrid.component`. The two rsid index rules report missing and malformed sidecars.
+fails `hybrid.component` and prevents targeting the component's grid. A fault in the
+shared root's rsid data leaves an otherwise valid Dense grid available for validation.
+The two rsid index rules report missing and malformed sidecars.
 Alias membership checks skip a readable integer index whose rule has reported a fault.
 They report an absent or unreadable integer index when aliases require it. When the
 alias rule runs on its own, it checks the integer index against the Variant Table
-before judging membership. The dbSNP sample requires both index rules and the
+even if the Alias Index is empty. The dbSNP sample requires both index rules and the
 declaration rule to pass.
 
 Two registered rules change what they judge from 0.4.0: `manifest.format_stamp` fails a

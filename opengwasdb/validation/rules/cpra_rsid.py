@@ -224,8 +224,6 @@ def _in(values: _Array, held: _Array) -> npt.NDArray[np.bool_]:
 def _alias_membership_faults(
     target: Target, merged: _Array, current: _Array, total: _Naming
 ) -> Iterator[str]:
-    if not len(merged):
-        return
     index = rsid_index(target)
     if index.numbers is None:
         yield (
@@ -271,7 +269,7 @@ def _judge_alias(target: Target, total: _Naming) -> Iterator[str]:
     faults = list(_alias_order_faults(*pair))
     if faults:
         yield from faults
-    else:
+    elif total.differing or len(pair[0]):
         yield from _alias_membership_faults(target, *pair, total)
 
 

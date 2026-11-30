@@ -15,8 +15,9 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable, Iterator, Mapping
+from io import BytesIO
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, BinaryIO, Final
 
 import numpy as np
 from ogquery.format import (
@@ -344,6 +345,16 @@ def _counts_faults(where: str, entry: Any, keys: tuple[str, ...]) -> Iterator[st
             yield f"{where}.{key} must be a JSON integer of at least 0; this one is {entry[key]!r}"
 
 
+def _bounded_npy_header(stream: BinaryIO, field_size: int) -> BytesIO:
+    # NumPy checks its default 10,000-byte limit after reading the declared length.
+    # Give it the bounded header already read from the file.
+    field = stream.read(field_size)
+    size = int.from_bytes(field, "little")
+    if len(field) != field_size or size > 10_000:
+        raise ValueError("invalid NumPy header length")
+    return BytesIO(field + stream.read(size))
+
+
 def _npy_length(path: Path) -> int | None:
     """Read the length from the header alone. The rsid rules judge the arrays."""
     if not path.is_file():
@@ -352,11 +363,13 @@ def _npy_length(path: Path) -> int | None:
         with path.open("rb") as stream:
             version = np.lib.format.read_magic(stream)
             if version == (1, 0):
-                shape, _, dtype = np.lib.format.read_array_header_1_0(stream)
+                header = _bounded_npy_header(stream, 2)
+                shape, _, dtype = np.lib.format.read_array_header_1_0(header)
             elif version in ((2, 0), (3, 0)):
                 # Versions 2 and 3 use the same header size field. The numeric
                 # rsid dtype descriptors are ASCII in both.
-                shape, _, dtype = np.lib.format.read_array_header_2_0(stream)
+                header = _bounded_npy_header(stream, 4)
+                shape, _, dtype = np.lib.format.read_array_header_2_0(header)
             else:
                 return None
             remaining = os.fstat(stream.fileno()).st_size - stream.tell()

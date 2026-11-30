@@ -15,7 +15,7 @@ import json
 import shutil
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 import pysam
@@ -610,13 +610,16 @@ def test_selecting_only_the_alias_rule_still_fails_with_an_unsorted_integer_inde
     assert "malformed" in messages(result, "variant_table.rsid_alias_index")[0]
 
 
+@pytest.mark.parametrize("aliases", [[], [(2, 5)]], ids=["empty", "merged"])
 def test_selecting_only_the_alias_rule_checks_the_integer_index_against_the_table(
-    release: Path,
+    release: Path, aliases: list[tuple[int, int]],
 ) -> None:
     integer, alias = "variant_table.rsid_integer_index", "variant_table.rsid_alias_index"
-    _release_naming(release, {1: 5}, [(2, 5)])
+    empty = validate_store(release, rules=[integer, alias])
+    assert empty.ok and not empty.skipped
+    _release_naming(release, {1: 5}, aliases)
     assert validate_store(release, rules=[alias]).ok
-    _write_rsid_files(release, [5], [0], [2], [5])
+    np.save(release / "variant_rsid_index_rows.npy", np.array([0], dtype="<i4"))
 
     mismatch = "row 0: the index names rs5, variants.tsv.gz None"
     single = validate_store(release, rules=[alias])
@@ -910,10 +913,13 @@ def test_manifest_dbsnp_rejects_the_same_declarations_as_the_reader(
     assert message in messages(result, rule)[0]
 
 
+@pytest.mark.parametrize("version", [(1, 0), (2, 0), (3, 0)])
 def test_manifest_dbsnp_compares_lengths_without_mapping_the_rsid_arrays(
-    release: Path, monkeypatch: pytest.MonkeyPatch
+    release: Path, monkeypatch: pytest.MonkeyPatch, version: tuple[int, int]
 ) -> None:
     _declare_rsid_counts(release, named=2, aliases=0)
+    with (release / "variant_rsid_index.npy").open("wb") as stream:
+        np.lib.format.write_array(stream, np.array([], dtype="<u4"), version=version)
     original = np.lib.format.open_memmap
 
     def open_other_sidecar(filename: str | Path, *args: Any, **kwargs: Any) -> np.memmap:
@@ -927,6 +933,33 @@ def test_manifest_dbsnp_compares_lengths_without_mapping_the_rsid_arrays(
     assert messages(result, rule) == [
         "provenance.dbsnp.variants.named is 2, but variant_rsid_index.npy holds 0 entries"
     ]
+
+
+def test_manifest_dbsnp_bounds_the_header_read(
+    release: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sidecar = release / "variant_rsid_index.npy"
+    sidecar.write_bytes(np.lib.format.magic(2, 0) + (2**32 - 1).to_bytes(4, "little"))
+    opened = Path.open
+    reads = []
+
+    def guard(path: Path, *args: Any, **kwargs: Any) -> BinaryIO:
+        stream = opened(path, *args, **kwargs)
+        if path == sidecar:
+            read = stream.read
+
+            def bounded(size: int = -1) -> bytes:
+                reads.append(size)
+                assert 0 <= size <= 10_000, f"requested {size} bytes from the rsid sidecar"
+                return read(size)
+
+            monkeypatch.setattr(stream, "read", bounded)
+        return stream
+
+    monkeypatch.setattr(Path, "open", guard)
+    result = validate_store(release, rules=["manifest.dbsnp"])
+    assert reads
+    assert result.ok, result.errors
 
 
 def _repeat_across_blocks(store: Path) -> None:
@@ -1185,11 +1218,7 @@ def test_a_cpra_hybrid_checks_dense_grid_rows_with_a_malformed_shared_rsid_index
     assert result.ok, result.errors
     assert not result.skipped
 
-    plane = cpra_hybrid / "dense" / "data.zarr" / "eaf" / "zarr.json"
-    metadata = json.loads(plane.read_text())
-    assert metadata["shape"] == [200, 2]
-    metadata["shape"][0] = 199
-    plane.write_text(json.dumps(metadata))
+    _shorten_dense_eaf_plane(cpra_hybrid)
     result = validate_store(cpra_hybrid, rules=[rule, "variant_table.rsid_integer_index"])
     assert result.failed() == {rule, "variant_table.rsid_integer_index"}
     assert messages(result, rule) == ["eaf shape (199, 2) does not match (200, 2)"]
@@ -1234,3 +1263,28 @@ def test_a_cpra_hybrid_component_must_open_without_its_own_dbsnp(
     rewrite_table(cpra_hybrid, rows[:-1])
     result = validate_store(cpra_hybrid, rules=[rule, "variant_table.rows"])
     assert result.failed() == {rule, "variant_table.rows"}
+
+
+def test_a_cpra_hybrid_with_a_forbidden_component_declaration_has_no_grid_target(
+    cpra_hybrid: Path,
+) -> None:
+    grid = "grid.planes"
+    component = cpra_hybrid / "dense"
+    _shorten_dense_eaf_plane(cpra_hybrid)
+    assert validate_store(cpra_hybrid, rules=[grid]).failed() == {grid}
+
+    manifest = _read_manifest(component)
+    manifest["provenance"]["dbsnp"] = _read_manifest(cpra_hybrid)["provenance"]["dbsnp"]
+    _write_manifest(component, manifest)
+    rules = [grid, "hybrid.component", "manifest.dbsnp"]
+    result = validate_store(cpra_hybrid, rules=rules)
+    assert result.failed() == {"hybrid.component", "manifest.dbsnp"}
+    assert all(f.target != "dense/data.zarr" for f in result.findings)
+
+
+def _shorten_dense_eaf_plane(hybrid: Path) -> None:
+    plane = hybrid / "dense" / "data.zarr" / "eaf" / "zarr.json"
+    metadata = json.loads(plane.read_text())
+    assert metadata["shape"] == [200, 2]
+    metadata["shape"][0] = 199
+    plane.write_text(json.dumps(metadata))
