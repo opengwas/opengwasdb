@@ -141,6 +141,16 @@ def record_catalogue_provenance(store_path: str | Path, subset: SubsetResult) ->
     })
 
 
+def _require_catalogue_reference_pair(
+    byte_genome: str | Path | None, dbsnp: str | Path | None,
+) -> None:
+    """Refuse an unpaired input before the Catalogue filter writes a manifest."""
+    if (byte_genome is None) != (dbsnp is None):
+        from opengwasdb.variants.dbsnp import DbsnpError
+
+        raise DbsnpError("--dbsnp and --byte-genome must be supplied together")
+
+
 def build_hybrid_from_catalogue(
     catalogue_path: str | Path,
     output_path: str | Path,
@@ -162,28 +172,21 @@ def build_hybrid_from_catalogue(
     column_map: ColumnMap | str | Path | None = None,
     association_coverage: AssociationCoverage | str = AssociationCoverage.GWAS,
     admission_record: str | Path | None = None,
+    byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> SubsetResult:
-    """Subset the Catalogue to ``ancestry`` and build a Hybrid store from it.
+    """Build a Hybrid release from Catalogue rows with the requested Assigned Ancestry.
 
-    ``stored_effect_scale`` and ``original_sd_method``/``original_sd`` apply
-    uniformly to every kept Analysis (issues #17, #18) -- this entry point is
-    for a single Source Collection release where that is expected to hold; a
-    release mixing scales or SD methods per Analysis needs a manifest built
-    some other way.
-    Uses the unchanged ``build_hybrid_from_vcf_manifest`` on the row-filtered
-    manifest -- Assigned Ancestry rides through into ``analyses.tsv`` as part
-    of the build itself -- then folds release-level Catalogue provenance into
-    ``manifest.json``.
-
-    ``column_map`` reads a tabular Source Collection through its declared map
-    (issue #281). The EAF options pass through to its orientation check (issue
-    #115), as required by the `gwas-catalog-eur-hybrid` pilot build path.
+    A single effect scale and SD method apply to every kept Analysis (#17, #18).
+    Assigned Ancestry travels through the filtered manifest into analyses.tsv.
+    The build uses the supplied Column Map and EAF check options (#281, #115).
+    Format 0.4.0 requires the Byte Genome and its derived dbSNP table (ADR 0110).
     """
-    # Imported here to keep the ancestry package importable without the heavy
-    # build stack (and to avoid a build → ancestry → build import cycle).
+    # Keep the ancestry package importable without the Hybrid build stack.
     from opengwasdb.layouts.dense.constants import DEFAULT_CHUNK_SHAPE
     from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
 
+    _require_catalogue_reference_pair(byte_genome, dbsnp)
     output_path = Path(output_path)
     # The filtered manifest sits beside the store unless the caller names one.
     manifest_path = Path(manifest_path or output_path.with_suffix(".manifest.tsv"))
@@ -209,6 +212,7 @@ def build_hybrid_from_catalogue(
         column_map=column_map,
         association_coverage=association_coverage,
         admission_record=admission_record,  # beside the Store unless named (#357)
+        byte_genome=byte_genome, dbsnp=dbsnp,
     )
     record_catalogue_provenance(output_path, subset)
     return subset
