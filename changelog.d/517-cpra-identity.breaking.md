@@ -134,6 +134,10 @@
   (`completion.genome`). `complete-dense-resume` verifies the genome and checks the recorded
   source identity and sequence digest before reusing 0.4.0 checkpoints. Repeated ALT
   frequencies that agree at float32 precision retain their reference EAF.
+  Reference Completion retains its existing imputation method. Under ALT orientation,
+  the cubic rescaler can change imputed z even after aligning both releases to the
+  same allele. In a 100-cell OGS-00003 comparison, the largest observed change was
+  0.058 and one z near zero crossed zero. The two builds imputed the same 2,916,759 cells.
   `refuse_completion_of_0_4_0` is gone. **Temporary (epic #525):** without `--byte-genome`
   a source older than 0.4.0 completes to 0.3.0 as before; `complete-ragged` and
   `complete-hybrid` take the option and refuse every 0.4.0 source until a 0.4.0 Ragged or
