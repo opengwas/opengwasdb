@@ -64,6 +64,7 @@ from opengwasdb.clumps import (
     HAPLOID,
     HAPLOID_MT,
     HAPLOID_Y,
+    TIER,
     ClumpRefusal,
     MappedLDStore,
     close_haploid_ld_stores,
@@ -73,7 +74,13 @@ from opengwasdb.clumps import (
 )
 from opengwasdb.completion.ancestry_filter import imputes_every_analysis
 from opengwasdb.encoding.codec import write_exact_table
-from opengwasdb.layouts.dense.indexed_subsets import flat_column, flat_key, flat_row
+from opengwasdb.layouts.dense.indexed_subsets import (
+    VariantList,
+    flat_column,
+    flat_key,
+    flat_row,
+    resolve_variant_list,
+)
 from opengwasdb.layouts.dense.rho import packed_pair_index, packed_pairs
 from opengwasdb.layouts.hybrid.complete import scatter_onto_axis
 from opengwasdb.layouts.hybrid.splice_add import (
@@ -891,7 +898,7 @@ class PostInputs:
     ld_stores_y: dict[str, str] | None = None
     ld_stores_mt: dict[str, str] | None = None
     clump_pins: _ClumpPins | None = None
-    subset_sha256: dict[str, str] = field(default_factory=dict)
+    subset_lists: dict[str, VariantList] = field(default_factory=dict)
 
 
 def refuse_post_inputs(
@@ -926,17 +933,24 @@ def refuse_post_inputs(
         ld_stores_y=haploid[HAPLOID_Y.chromosome] or None,
         ld_stores_mt=haploid[HAPLOID_MT.chromosome] or None,
         clump_pins=pins,
-        subset_sha256=_subset_input_sha256s(root, subsets),
+        subset_lists=_pinned_subset_lists(root, subsets),
     )
 
 
 def _declares_clumping(root: OpenGWASDBStore, *, role: str = "SOURCE") -> bool:
     declares = root.manifest.clumps is not None
-    if declares != (root.dense_component().manifest.clumps is not None):
+    dense = root.dense_component()
+    if declares != (dense.manifest.clumps is not None):
         raise SpliceError(
             f"{root.path}: {role}'s Dense Component and Ragged Overflow disagree on Clumps "
             "declarations"
         )
+    for component in (dense, root):
+        tier = component.top_hit_tiers().by_key(TIER)
+        if declares != (tier is not None and tier.has_clumps()):
+            raise SpliceError(
+                f"{component.path}: {role}'s Clumps declaration and 5e-8 group disagree"
+            )
     return declares
 
 
@@ -1114,19 +1128,24 @@ def _require_destination_subsets(destination: Path, inputs: PostInputs) -> None:
     where = f"{destination}: Indexed Variant Subset"
     for name, subset in held.items():
         attrs = dict(subset.attrs)
-        expected = inputs.subset_sha256[name]
-        if attrs.get("input_sha256") != expected:
+        listing = inputs.subset_lists[name]
+        if attrs.get("input_sha256") != listing.sha256:
             raise SpliceError(
                 f"{where} {name} records input_sha256 {attrs.get('input_sha256')!r}, "
-                f"expected {expected}"
+                f"expected {listing.sha256}"
             )
         _refuse_policy(name, inputs.subsets[name].overflow_only, attrs, where=where)
+        resolved = resolve_variant_list(destination / "dense", listing.alids)
+        if "variant_index" not in subset or not np.array_equal(
+            subset["variant_index"][:], resolved.variant_index
+        ):
+            raise SpliceError(f"{where} {name}'s variant_index differs from the pinned ALIDs")
 
 
-def _subset_input_sha256s(
+def _pinned_subset_lists(
     root: OpenGWASDBStore, given: Mapping[str, SubsetInput],
-) -> dict[str, str]:
-    """Keep the verified list digest so proof can check each rebuilt subset (§4)."""
+) -> dict[str, VariantList]:
+    """Keep each parsed list after verifying its identity against SOURCE (§4)."""
     from opengwasdb.layouts.dense.indexed_subsets import read_variant_list
 
     held = _held_subsets(root.path)
@@ -1142,7 +1161,7 @@ def _subset_input_sha256s(
                 f"{listed.sha256}, not the input_sha256 {attrs['input_sha256']} the subset "
                 "recorded when it was built"
             )
-        verified[name] = listed.sha256
+        verified[name] = listed
     return verified
 
 
@@ -2034,6 +2053,7 @@ def splice_release(
         added = _surgery(plan, staged.path, release_id, entry, phases)
         post = _post_steps(staged.path, inputs, n_workers, phases)
         with phases.phase("proof"):
+            _last_lineage(staged.path)
             _require_destination_post_steps(staged.path, inputs)
             proof = prove_splice(plan, staged.path, ReleaseIdentity(plan.store_id, release_id))
         with phases.phase("validate"):
@@ -2104,7 +2124,7 @@ def _spliced_by(plan: SplicePlan, destination: Path) -> ReleaseIdentity:
 
 
 def _last_lineage(destination: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The manifest at `destination` and its last lineage entry; refused where it has none."""
+    """Return the root and last lineage entry once both manifests agree on lineage."""
     if not (destination / "manifest.json").is_file():
         raise SpliceError(f"{destination}: no manifest.json; --prove-only proves a release a "
                           "splice wrote")
@@ -2113,6 +2133,14 @@ def _last_lineage(destination: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     entry = entries[-1] if isinstance(entries, list) else None
     if not isinstance(entry, dict):
         raise SpliceError(f"{destination} records no provenance.lineage: no splice wrote it")
+    dense_path = destination / "dense/manifest.json"
+    if not dense_path.is_file():
+        raise SpliceError(f"{destination}: no dense/manifest.json to check splice lineage")
+    dense_entries = _manifest(dense_path).get("provenance", {}).get("lineage")
+    if dense_entries != entries:
+        raise SpliceError(
+            f"{destination}: manifest.json and dense/manifest.json disagree on provenance.lineage"
+        )
     return manifest, entry
 
 
