@@ -28,18 +28,19 @@ def prepared_block_path(directory: Path, table: Path) -> Path:
 
 
 def cpra_blocks(
-    directory: Path, ld_dir: Path, ancestry: str, chrom: str, genome: ReferenceSequence,
+    directory: Path | None, ld_dir: Path, ancestry: str, chrom: str, genome: ReferenceSequence,
     *, indel_reference: PanelIndelReference | None = None,
 ) -> Iterator[LDBlock]:
-    """Key each block once and atomically save it before using its rows."""
+    """Key each block once and save it when the caller supplies a checkpoint directory."""
     for table in chromosome_tables(ld_dir, ancestry, chrom):
-        path = prepared_block_path(directory, table)
-        if path.exists():
+        path = prepared_block_path(directory, table) if directory is not None else None
+        if path is not None and path.exists():
             yield read_prepared_block(path)
         elif (block := load_block(
             table, genome=genome, indel_reference=indel_reference,
         )) is not None:
-            _save_block(path, block)
+            if path is not None:
+                _save_block(path, block)
             yield block
 
 
@@ -101,7 +102,9 @@ def _add_frequencies(
     for key, eaf in zip(keys, eafs, strict=True):
         if key is None or not 0 <= eaf <= 1:
             continue
-        row = outputs[key]
+        row = outputs.get(key)
+        if row is None:
+            continue  # A Ragged region may admit only part of this block.
         previous = reference[row]
         value = np.float32(eaf)
         if np.isnan(previous):

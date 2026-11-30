@@ -243,8 +243,6 @@ def check_observed_view(
     # The layout dispatch: one entry per layout. A layout's own module is
     # imported here, not at the top, because it imports this one's helpers.
     if layout is PrimaryStorageLayout.RAGGED:
-        if carries_cpra(parent.manifest.format_version):
-            raise ObservedViewRefused("the 0.4.0 Ragged Observed-View Check requires CPRA regions")
         from opengwasdb.validation.observed_view_ragged import check_ragged
 
         return check_ragged(

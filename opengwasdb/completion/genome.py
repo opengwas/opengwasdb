@@ -111,20 +111,3 @@ def _completes_cpra(
             "panel's rows by (spec §2)"
         )
     return True
-
-
-class CpraCompletionNotBuilt(UnsupportedFormatVersion):
-    """A 0.4.0 source of a layout whose completion of 0.4.0 is not built (#517)."""
-
-
-def refuse_cpra_layout(
-    manifest: StoreManifest, byte_genome: str | Path | None, *, source: str, layout: str
-) -> None:
-    """The series refusals of `completion_genome` for a layout that completes only the 0.3
-    series yet, and the refusal of a 0.4.0 source given its Byte Genome. The format 0.4.0
-    Ragged completion path is tracked separately (#525)."""
-    if _completes_cpra(manifest, byte_genome, source=source):
-        raise CpraCompletionNotBuilt(
-            f"{source} is a format 0.4.0 {layout} release, and {layout} completion "
-            "of 0.4.0 is unavailable (#517, epic #525)"
-        )

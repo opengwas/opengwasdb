@@ -4498,14 +4498,13 @@ pairing fails the axis or cell checks.
 `check-observed-view SOURCE TARGET --seed N --output verdict.json --ld-panel DIR [--ancestry EUR]
 [--n-random 1000]` also checks an Observed-Only **Ragged** release `SOURCE` against the
 `complete-ragged` output `TARGET` (issue #296). A Ragged release has no grid to sample, and
-completion rebuilds the union variant axis, so every comparison is by variant identity (ALID),
-never by index. The exit codes, the required `--seed` and the verdict's `seed`, `n_random`,
+completion rebuilds the union variant axis, so every comparison is by variant identity (ALID in the 0.3 series, CPRA from 0.4.0). The exit codes, the required `--seed` and the verdict's `seed`, `n_random`,
 `source`, `target`, `analyses`, `failures`, `passed` and `seconds` are those of the Dense check.
 
-- **Axis.** The exact `SOURCE` -> `TARGET` ALID map of the Dense check; an unmapped source
+- **Axis.** The exact `SOURCE` -> `TARGET` variant-key map of the Dense check; an unmapped source
   variant (`parent_rows_unmapped`) or differing Analyses fail the check and skip the sample.
   Order is not required: `axis.order_preserved` is reported, not failed, because the associations
-  are compared by ALID.
+  are compared by variant key.
 - **Sample.** Whole Analyses, each compared completely: `--n-random` drawn uniformly with
   `numpy.random.default_rng(--seed)` (a store with fewer is sampled whole), plus the strata
   `non_admitted` (every Analysis the ancestry filter did not admit, up to 100, drawn with
@@ -4535,7 +4534,11 @@ never by index. The exit codes, the required `--seed` and the verdict's `seed`, 
   given) is therefore required for a Ragged pair, and `--ancestry` must equal
   `provenance.completion.ancestry` when given. There is no panel-free fallback. A
   `completion_quality` block the rebuilt regions lack is `quality_blocks_not_in_regions`, so a
-  panel other than the one used is noticed. The verdict's `regions` names `SOURCE`'s
+  panel other than the one used is noticed. For 0.4.0, the checker verifies the recorded
+  LD panel digest and opens the Byte Genome at `provenance.completion.byte_genome`.
+  Its verified sequence must agree with both releases. Membership is tested at each
+  placed CPRA's canonical position, including indels shifted beyond the panel's original
+  block boundaries, as in Ragged completion. The verdict's `regions` names `SOURCE`'s
   `regions.tsv` and its SHA-256, or is `null`. `--ld-panel` for a Dense or Hybrid pair is
   refused.
 - **Totals.** `observed_in_source`, `imputed`, `nan_rows`, `regions` (retained

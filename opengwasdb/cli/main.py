@@ -1981,7 +1981,12 @@ def complete_ragged_command(
     release_id: str = typer.Option(None),
     n_workers: int = typer.Option(1, help=_RAGGED_WORKERS_HELP),
     overwrite: bool = typer.Option(False),
-    byte_genome: CompleteByteGenome = None,
+    byte_genome: Annotated[
+        Path | None, typer.Option("--byte-genome", help="The 0.4.0 source's GRCh38 Byte Genome."),
+    ] = None,
+    dbsnp: Annotated[
+        Path | None, typer.Option("--dbsnp", help="The 0.4.0 source's derived dbSNP rsid table."),
+    ] = None,
 ) -> None:
     """Produce a Reference-Completed ragged store from an observed-only store.
 
@@ -1992,20 +1997,37 @@ def complete_ragged_command(
     with no region is carried observed-only; a region no LD block overlaps is
     listed in the summary (regions_without_block).
     """
-    from opengwasdb.layouts.ragged.complete import CompletionResult, complete_ragged_store
+    from opengwasdb.layouts.ragged.complete import complete_ragged_store
+    from opengwasdb.variants.dbsnp import DbsnpError
 
-    def complete_with_coverage() -> tuple[CompletionResult, str]:
-        result = complete_ragged_store(
-            source_path,
-            dest_path,
+    try:
+        result, elapsed = _timed(
+            complete_ragged_store, source_path, dest_path,
             _panel_source(ld_panel, ancestry, ld_panel_id),
             _completion_options(min_cor, release_id, n_workers, overwrite),
-            cis_window_bp=cis_window_bp,
-            byte_genome=byte_genome,
+            cis_window_bp=cis_window_bp, byte_genome=byte_genome, dbsnp=dbsnp,
         )
-        return result, _written_association_coverage(result.output_path)
+    except DbsnpError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--dbsnp") from exc
+    _echo_ragged_completion_result(result, elapsed)
 
-    (result, coverage), elapsed = _timed(complete_with_coverage)
+
+@app.command("complete-ragged-resume")
+def complete_ragged_resume_command(
+    checkpoint_dir: Path, n_workers: int = typer.Option(1, help=_RAGGED_WORKERS_HELP),
+) -> None:
+    """Resume Ragged completion with the input identities recorded in CHECKPOINT_DIR."""
+    from opengwasdb.layouts.ragged.complete import resume_ragged_completion
+    from opengwasdb.variants.dbsnp import DbsnpError
+
+    try:
+        result, elapsed = _timed(resume_ragged_completion, checkpoint_dir, n_workers=n_workers)
+    except DbsnpError as exc:
+        raise typer.BadParameter(str(exc), param_hint="checkpoint_dir") from exc
+    _echo_ragged_completion_result(result, elapsed)
+
+
+def _echo_ragged_completion_result(result: Any, elapsed: float) -> None:
     _echo_summary(
         {
             "output_path": str(result.output_path),
@@ -2016,7 +2038,7 @@ def complete_ragged_command(
             "n_missing": result.n_missing,
             "n_regions_without_block": len(result.regions_without_block),
             "regions_without_block": list(result.regions_without_block),
-            "association_coverage": coverage,
+            "association_coverage": _written_association_coverage(result.output_path),
             "elapsed_s": round(elapsed, 1),
         }
     )
