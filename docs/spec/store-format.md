@@ -4298,10 +4298,13 @@ release `SOURCE` with the Reference-Completed Dense release `TARGET` completed f
 confirms every observed association survived completion unchanged. Reference completion
 replaces its Store under the same id, so this check gates the swap.
 
-- **Exhaustive axis check.** Every `SOURCE` variant is mapped to `TARGET` by its ALID, and the
+- **Exhaustive axis check.** Every `SOURCE` variant is mapped to `TARGET` by its key, and the
   map must be complete and strictly increasing (order preserved). Both releases must list the
   same Analyses in the same order (compared by `analysis_id`, not by every column, since
-  completion rewrites `analyses.tsv`). The map is exact: the mmap'd ALID index is used where
+  completion rewrites `analyses.tsv`). For 0.4.0 Dense and Hybrid releases the checker requires
+  equal CPRA normal forms (§21.2), including the Byte Genome sequence digest. It reads exact
+  CPRAs from the memory-mapped sidecars and refuses an unreadable or structurally invalid sidecar.
+  For earlier formats the mmap'd ALID index is used where
   it covers a row, and an ALID wider than its key (§1, issue #127), or a release with no index,
   is read from the variant table, so a long indel is mapped and never reported unmapped. A
   row recovered from the table is searched against both the other release's index and its
@@ -4410,16 +4413,17 @@ replaces its Store under the same id, so this check gates the swap.
   Dense Component, folds each `SOURCE` Overflow association at a variant the LD panel added to
   the Dense axis into the Dense Component as an observed cell (`imputed == 0`), and rebuilds the
   Overflow on the completed shared axis without it (a **crossover**, issue #99). So the check
-  compares the observed view across both components, by ALID:
+  compares the observed view across both components using the release's variant keys.
   - *Axes, exhaustively.* The Dense Components' axes and the shared axes are each mapped as
     above, and every `TARGET` Dense row must be on `TARGET`'s shared axis. Every `SOURCE` Dense
     row must be mapped, but a `SOURCE` shared row need not be. Completion may leave out a shared
     row that no Analysis observes (stores#478), and such a row is **dropped**: it is counted
-    (`parent_rows_unmapped`), and the first 1,000 are named (`dropped_alids`). Every Analysis
+    (`parent_rows_unmapped`), and the first 1,000 are named (`dropped_cpras` from 0.4.0,
+    `dropped_alids` before it). Every Analysis
     is then read, and an association on a dropped row fails the check
     (`all_analyses.associations_on_dropped_rows`).
   - *Every crossover.* `complete-hybrid` records none, so they are derived from the axes: a
-    `SOURCE` Overflow association whose ALID is a `TARGET` Dense row. Each must be an observed
+    `SOURCE` Overflow association whose key identifies a `TARGET` Dense row. Each must be an observed
     Dense cell, not marked imputed, whose decoded Z, SE and EAF equal the `SOURCE` value encoded
     and decoded with the `TARGET` Dense Component's own codec: Z, then EAF against that row's
     `eaf_baseline`, then SE against that EAF, as the fold writes it. A crossover is coded against
@@ -4444,7 +4448,7 @@ replaces its Store under the same id, so this check gates the swap.
   | key | meaning |
   |---|---|
   | `components.dense` | the Dense verdict's `axis`, `geometry`, `bands_checked`, `bands_by_stratum`, `bands`, `bands_with_mismatch`, `totals` and `max_abs_diff`, over the Dense Components; `totals.crossover_cells` (informational) counts the crossover cells set aside in the sampled spans |
-  | `components.overflow` | `axis` (the shared-axis map, with `child_dense_rows_unshared`, `child_dense_order_preserved` and `dropped_alids`), `n_parent_associations`, `n_child_associations`, `analyses_checked`, `analyses`, `analyses_with_mismatch`, `totals`, `max_abs_diff`, `all_analyses` |
+  | `components.overflow` | `axis` (the shared-axis map, with `child_dense_rows_unshared`, `child_dense_order_preserved` and `dropped_cpras` or `dropped_alids`), `n_parent_associations`, `n_child_associations`, `analyses_checked`, `analyses`, `analyses_with_mismatch`, `totals`, `max_abs_diff`, `all_analyses` |
   | `crossovers` | `n` associations on `rows` Dense rows (null when the comparison was skipped), `totals`, `max_abs_diff` (`TARGET` against the round trip) and `reencoding_max_abs_diff` (the round trip against `SOURCE`; informational) |
 
   `components.overflow.totals` sums over the sampled Analyses, each side's cells counted as
