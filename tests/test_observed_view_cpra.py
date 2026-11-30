@@ -14,7 +14,7 @@ from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.layouts.dense.complete import complete_dense_store
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.encoding.planes import DenseZPlane
-from tests.cpra_genome import write_genome
+from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
 from tests.test_cpra_builds import build_study
 from tests.test_cpra_completion import _cells, _different_genome, write_panel
 
@@ -24,12 +24,12 @@ pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalF
 @pytest.fixture(scope="module")
 def cpra_pair(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
     work = tmp_path_factory.mktemp("cpra-observed-view")
-    observed = build_study(work / "observed", write_genome(work / "grch38.bytes"))
+    observed = build_study(work / "observed", primary_genome(work / "grch38.bytes"))
     panel = write_panel(work / "panel")
     completed = work / "completed.opengwasdb"
     complete_dense_store(
         observed, completed, PanelSource(panel, "EUR"), CompletionOptions(min_cor=0),
-        byte_genome=work / "grch38.bytes",
+        byte_genome=work / "grch38.bytes", dbsnp=study_dbsnp(work / "grch38.bytes"),
     )
     return observed, completed
 

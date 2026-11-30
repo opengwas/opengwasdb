@@ -115,4 +115,5 @@ def test_a_0_4_0_build_refuses_a_version_1_reference_before_reading_a_source(
         build_dense_from_vcf_manifest(
             manifest, tmp_path / "s.opengwasdb", store_id="s", release_id="r",
             byte_genome=genome, variant_reference=reference,
+            dbsnp=tmp_path / "unused-dbsnp",
         )

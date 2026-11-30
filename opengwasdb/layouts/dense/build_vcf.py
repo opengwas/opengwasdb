@@ -223,12 +223,11 @@ def build_dense_from_vcf_manifest(
     hg19→hg38 lift (issue #85); ``eaf_reference``/``eaf_reference_ancestry``/
     ``allow_unverified_eaf`` with EAF orientation verification (issue #115, ADR 0037 §6).
     ``variant_reference`` (issue #185) supplies a precomputed axis. For a 0.4.0 build,
-    Pass 1 checks its frozen routes against the source sites' CPRA settlement. Legacy
-    builds harvest source rsids (#255). ``column_map`` reads
-    ``opengwasdb.column-map`` rows (#281). ``association_coverage`` is a build input
-    (issue #298) and a Dense matrix can carry only ``gwas``, its default (ADR 0064).
-    ``admission_record`` is Association Admission's record (#357), beside the Store.
-    ``byte_genome`` and its derived ``dbsnp`` table make the release 0.4.0 (#517, #524).
+    Pass 1 checks its frozen routes against source CPRA settlement. Legacy builds
+    harvest source rsids (#255). ``column_map`` reads ``opengwasdb.column-map`` rows
+    (#281). Dense matrices support only ``gwas`` coverage (ADR 0064, #298).
+    ``admission_record`` records Association Admission (#357) beside the Store.
+    ``byte_genome`` and its derived ``dbsnp`` table select 0.4.0 (#517, #524).
     """
     coverage = coverage_for_layout(association_coverage, PrimaryStorageLayout.DENSE)
     with named_build(byte_genome, dbsnp, variant_reference) as (cpra, naming):
@@ -399,7 +398,9 @@ def _write_cpra_axis(
         where="build-dense-vcf",
     )
     variants = [CanonicalVariant(*split_raw_site_key(cpra)) for cpra in axis.alids]
-    return write_variant_axis(staged.path, variants, {}, source_cpras, series=CPRA_AXIS, dbsnp=dbsnp)
+    return write_variant_axis(
+        staged.path, variants, {}, source_cpras, series=CPRA_AXIS, dbsnp=dbsnp,
+    )
 
 
 def _write_axis(

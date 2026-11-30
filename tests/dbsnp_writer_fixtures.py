@@ -57,3 +57,13 @@ def dbsnp_writer_table(
         zipped, merged, genome, output, command="test", version="test", commit="test", workers=1
     )
     return output
+
+
+
+def study_dbsnp(genome: Path) -> Path:
+    """Derive the named study table once beside its immutable fixture Genome."""
+    directory = genome.with_suffix(".test-dbsnp")
+    table = directory / "table"
+    if table.exists():
+        return table
+    return dbsnp_writer_table(directory, genome)

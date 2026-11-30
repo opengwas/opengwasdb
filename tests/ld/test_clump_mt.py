@@ -66,7 +66,11 @@ def stores(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     x = write(root / "x", "X", x_calls())
     mt = write(root / "mt", "MT", _mt_calls(), positions=mt_positions())
     y = write(root / "y", "Y", _mt_calls())
-    genome = panel_genome.genome_for((x, mt, y))
+    placed = panel_genome.records((x, mt, y))
+    held = {chrom for chrom, _, _ in placed}
+    primary = (*map(str, range(1, 23)), "X", "Y", "MT")
+    other_contigs = [(chrom, 1, "A") for chrom in primary if chrom not in held]
+    genome = panel_genome.write_genome(root / "genome.bytes", [*placed, *other_contigs])
     opengwasdb.ld.build(fx.inputs(x, byte_genome=genome), root / "genome")
     opengwasdb.ld.build(fx.inputs(x, pgen=(x, mt), byte_genome=genome), root / "genome_mt")
     opengwasdb.ld.build(fx.inputs(mt, byte_genome=genome), root / "mt_store")

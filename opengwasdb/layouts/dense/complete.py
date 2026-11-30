@@ -384,7 +384,7 @@ def start_dense_completion(
     source: OpenGWASDBStore, dst: Path, panel: PanelSource, options: CompletionOptions,
     impute_analysis_ids: set[str] | None, genome: CompletionGenome | None,
     *,
-    naming: BuildDbsnp | None = None,
+    naming: BuildDbsnp | None,
     naming_checkpoint: dict[str, Any] | None = None,
 ) -> CompletionResult:
     """Run the Dense writer with verified references shared by its Hybrid caller.
@@ -1055,11 +1055,9 @@ def _write_completed_manifest(
     axis: _UnionAxis,
     arrays: _CompletedArrays,
     *,
-    release_id: str | None,
+    options: CompletionOptions,
     panel: PanelIdentity,
     ancestry: str,
-    min_cor: float,
-    thresh: float,
 ) -> None:
     """Phase 4a — the completed release's manifest and provenance. Written
     before analyses.tsv/overview.html below, because overview.html reads
@@ -1071,13 +1069,13 @@ def _write_completed_manifest(
     completed_manifest = completed_release_manifest(
         manifest,
         encoding=arrays.encoding,
-        release_id=release_id,
+        release_id=options.release_id,
         source_format_version=source_format_version,
         completion_provenance=build_completion_provenance(
             ld_panel=panel,
             ancestry=ancestry,
-            min_cor=min_cor,
-            thresh=thresh,
+            min_cor=options.min_cor,
+            thresh=options.thresh,
             n_variants_total=axis.n_variants,
             n_variants_new=axis.n_variants_new,
             n_imputed=arrays.total_imputed,
@@ -1273,11 +1271,9 @@ def _run_completion(
             source_format_version,
             axis,
             arrays,
-            release_id=options.release_id,
+            options=options,
             panel=checkpointed_panel(checkpoint_dir),
             ancestry=ancestry,
-            min_cor=min_cor,
-            thresh=thresh,
         )
         dst_analyses = _completed_analysis_rows(
             staged, axis, arrays, ancestry=ancestry, source=f"source release {src}",

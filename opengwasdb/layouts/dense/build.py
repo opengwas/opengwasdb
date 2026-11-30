@@ -166,19 +166,13 @@ def build_dense_observed_store(
 ) -> DenseBuildResult:
     """Write a Dense Observed-Only Store Release from its Analyses' associations.
 
-    The Store's columns are the ``sources``, in order. ``association_coverage``
-    is a build input (issue #298), and a Dense matrix can carry only ``gwas``:
-    every cell it holds is a (variant, Analysis) the source either reported or
-    did not, so a narrower coverage has no representation here
-    (`coverage_for_layout`, ADR 0064). Each Analysis's records pass its
-    Admission gate, which writes ``admission_record`` (beside the Store unless
-    named, #357), and logs there the rows its reader left out as malformed
-    (#365).
+    The Store's columns follow ``sources`` in order, and Dense arrays support
+    only ``gwas`` coverage (ADR 0064). Association Admission records omissions
+    in ``admission_record`` beside the Store unless given a different path (#357, #365).
 
-    ``cpra``, a 0.4.0 build's verified Byte Genome (`open_cpra_build`, #517), keys the
-    release by CPRA and signs it for ALT: each site the admitted rows name is settled
-    once (`settle_rows`), a row whose site forms none is dropped under its reason, and
-    two spellings that meet at one CPRA are resolved as duplicates (spec §4.0).
+    For 0.4.0, ``cpra`` settles each reported site against the verified Byte Genome,
+    signs effects for ALT, and resolves duplicate CPRAs (spec §4.0). The paired
+    ``dbsnp`` table names the resulting Variant Axis.
     """
     _require_naming(cpra, dbsnp)
     coverage = coverage_for_layout(association_coverage, PrimaryStorageLayout.DENSE)

@@ -252,6 +252,7 @@ def test_dense_vcf_uses_the_same_v2_routes_but_only_the_reference_axis(
     build_dense_from_vcf_manifest(
         manifest, store, variant_reference=reference, byte_genome=genome,
         store_id="s", release_id="r",
+        dbsnp=dbsnp_writer_table(tmp_path / "dbsnp", genome),
     )
     assert_values(values(store), _PANEL)
     assert dropped(store) == {**_DROPS, "extra": {"off_axis": 1}}
@@ -292,9 +293,7 @@ def test_build_refuses_an_unobserved_cpra_that_is_not_normal(
     panel.write_text(CPRA_MARKER + "\n".join([*_PANEL, key]) + "\n", encoding="utf-8")
     assert key in read_variant_reference(panel, cpras=True).alids
     store = tmp_path / "s.opengwasdb"
-    options = {axis: panel}
-    if builder is hybrid.build_hybrid_from_vcf_manifest:
-        options["dbsnp"] = dbsnp_writer_table(tmp_path / "dbsnp", genome)
+    options = {axis: panel, "dbsnp": dbsnp_writer_table(tmp_path / "dbsnp", genome)}
     with pytest.raises(ValueError, match=f"{key}.*{detail}"):
         builder(manifest, store, byte_genome=genome, store_id="s", release_id="r", **options)
     assert not store.exists()

@@ -19,8 +19,8 @@ from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.model.enums import StoredEffectScale
 from opengwasdb.readers.gwas_ssf import GwasSsfReader
 from opengwasdb.readers.interface import batched
-from tests.cpra_genome import write_genome
 from tests.cpra_stores import assert_values, dropped, harmonised_ssf, manifest_drops, values
+from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 
@@ -43,7 +43,7 @@ _DECLARED = [True, True, False, True]
 
 @pytest.fixture(scope="module")
 def genome(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return write_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
+    return primary_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
 
 
 @pytest.mark.parametrize("undecided", [False, True], ids=["columns", "undecided"])
@@ -87,7 +87,8 @@ def test_a_harmonised_ssf_build_admits_each_row_under_its_own_hm_code(
     )
     store = tmp_path / "dense.opengwasdb"
     build_dense_from_vcf_manifest(
-        manifest, store, store_id="cpra", release_id="r1", byte_genome=genome,
+        manifest, store, store_id="cpra", release_id="r1",
+        byte_genome=genome, dbsnp=study_dbsnp(genome),
     )
     assert_values(
         values(store),

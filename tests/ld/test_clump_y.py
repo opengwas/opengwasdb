@@ -282,6 +282,7 @@ def test_clump_refuses_a_0_3_store_against_cpra_ld_stores_naming_both_forms(
 
 def _build_dense_cpra(rows: list, path: Path, genome: Path) -> None:
     from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
+    from tests.dbsnp_writer_fixtures import study_dbsnp
     from tests.pass2_fixtures import write_vcf
 
     source = write_vcf(
@@ -295,5 +296,6 @@ def _build_dense_cpra(rows: list, path: Path, genome: Path) -> None:
         f"a\t{source}\tA\t10000\tsd\tdeclared_standardised\thg38\n"
     )
     build_dense_from_vcf_manifest(
-        manifest, path, byte_genome=genome, store_id="clump-cpra", release_id=path.stem
+        manifest, path, byte_genome=genome, dbsnp=study_dbsnp(genome),
+        store_id="clump-cpra", release_id=path.stem
     )

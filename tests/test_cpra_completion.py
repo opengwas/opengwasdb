@@ -38,7 +38,8 @@ from typing import Any
 
 import numpy as np
 import pytest
-from ogquery.genome import ByteGenome, ByteGenomeMismatch, sidecar_path, write_byte_genome
+from ogquery.cpra_query import RsidAliasWarning
+from ogquery.genome import ByteGenome, ByteGenomeMismatch, sidecar_path
 from ogquery.release import open_release
 
 from opengwasdb.completion.checkpoint import (
@@ -71,7 +72,9 @@ from opengwasdb.model.ld_panel_files import (
 )
 from opengwasdb.store.open import open_store
 from opengwasdb.validation.validate import validate_store
-from tests.cpra_genome import contig, write_genome
+from opengwasdb.variants.dbsnp import MERGED_RSID, DbsnpError
+from tests.cpra_genome import contig
+from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome, study_dbsnp
 from tests.ld_blocks import compress_indel_reference
 from tests.test_cpra_builds import _EXPECTED, _HG19_ROWS, build_study
 from tests.test_validation_cpra import _unaligned_indel, _wrong_ref, messages
@@ -132,7 +135,7 @@ def _project_on_the_first_eigenvector(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(scope="module")
 def genome(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return write_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
+    return primary_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
 
 
 @pytest.fixture(scope="module")
@@ -146,8 +149,10 @@ def panel(tmp_path: Path) -> Path:
 
 
 def _complete(source: Path, dst: Path, panel: Path, genome: Path | None, **kw: Any) -> Any:
+    sequence = _manifest(source)["provenance"].get("reference_sequence")
+    table = None if sequence is None else study_dbsnp(Path(sequence["path"]))
     return complete_dense_store(
-        source, dst, PanelSource(str(panel), "EUR"), byte_genome=genome, **kw
+        source, dst, PanelSource(str(panel), "EUR"), byte_genome=genome, dbsnp=table, **kw
     )
 
 
@@ -226,9 +231,13 @@ def test_a_panel_indel_respelt_is_the_sources_variant_not_imputed_beside_it(
     ]
     # carried as the source observed it, with its `source_cpra`
     assert [row[7] for row in rows if row[5] == "1:100004:CA:C"] == ["1:100004:CA:C"]
-    # a row the panel added has no `source_cpra`, and no row names an rsid of its own
+    # A row the panel added has no source locus, but dbSNP can name it.
     assert [row[7] for row in rows if row[5] in _IMPUTED] == [".", "."]
-    assert {row[6] for row in rows} == {"."}
+    names = {row[5]: row[6] for row in rows}
+    assert names["1:100003:T:C"] == "rs10"
+    assert names["1:100011:C:T"] == "."
+    assert names["1:100016:A:G"] == "rs16"
+    assert names["1:100021:A:G"] == "."
 
 
 def _table(store: Path) -> list[str]:
@@ -258,14 +267,25 @@ def test_the_completed_manifest_keeps_the_sources_declarations(
     assert completion["panel_indels"]["unplaced"]["reference_not_an_allele"] == 0
 
 
-def test_the_completed_release_passes_validate_with_the_byte_genome_but_the_rsid_rules(
-    completed: Path, genome: Path
+def test_the_completed_release_passes_full_validation_and_reads_new_alias(
+    source: Path, completed: Path, genome: Path,
 ) -> None:
-    result = validate_store(completed, byte_genome=genome)
-    # The builders write no dbSNP rsid index until #524 stage B; the spec fails its absence.
-    assert result.failed() == {
-        "manifest.dbsnp", "variant_table.rsid_integer_index", "variant_table.rsid_alias_index",
-    }
+    result = validate_store(completed, byte_genome=genome, dbsnp=study_dbsnp(genome))
+    assert not result.failed(), result.errors
+    assert "variant_table.rsid_dbsnp" not in result.skipped
+    observed, finished = [_manifest(store)["provenance"]["dbsnp"] for store in (source, completed)]
+    assert observed["variants"] == {"named": 2, "absent": 3, "disputed": 1}
+    assert finished["variants"] == {"named": 3, "absent": 4, "disputed": 1}
+    assert (observed["aliases"], finished["aliases"]) == (2, 3)
+    with open_release(completed).query() as query:
+        with pytest.warns(RsidAliasWarning, match="identifier=rs116 rsid=rs16"):
+            named = query.variants(["rs116"])
+        assert [(row["cpra"], row["rsid"]) for row in named.values()] == [
+            ("1:100016:A:G", "rs16")
+        ]
+        assert query.lookup(["1:100016:A:G"], ["a"])["z"].tolist() == pytest.approx(
+            [-3.0], abs=2e-3,
+        )
 
 
 @pytest.mark.parametrize(
@@ -339,11 +359,7 @@ def test_a_0_4_0_source_without_a_byte_genome_is_refused_before_anything_is_writ
 
 
 def _different_genome(path: Path) -> Path:
-    bases = contig()
-    return write_byte_genome(
-        path, [("1", [bases[:-1] + ("A" if bases[-1] != "A" else "C")]), ("3", [bases])],
-        assembly="GRCh38", provenance={},
-    )
+    return primary_genome(path, changed=True)
 
 
 def _bad_genome(kind: str, genome: Path, tmp_path: Path) -> tuple[Path | None, type[Exception]]:
@@ -415,7 +431,7 @@ def test_dense_resume_refuses_a_replacement_source_at_the_same_paths(
     dst = _old_destination(tmp_path / "resume")
     source_copy = tmp_path / "source"
     shutil.copytree(source, source_copy)
-    local_genome = write_genome(tmp_path / "genome.bytes")
+    local_genome = primary_genome(tmp_path / "genome.bytes")
     with monkeypatch.context() as patch:
         def stop_before_publish(*args: Any, **kwargs: Any) -> None:
             raise RuntimeError("stop after block checkpoints")
@@ -518,7 +534,7 @@ def test_fresh_completion_hashes_the_resolved_panel_even_if_the_link_moves(
     _project_on_the_first_eigenvector(monkeypatch)
     dst = tmp_path / "linked"
     panel_source = PanelSource("./ld-panel/", "EUR")
-    complete_dense_store(source, dst, panel_source, byte_genome=genome)
+    complete_dense_store(source, dst, panel_source, byte_genome=genome, dbsnp=study_dbsnp(genome))
     provenance = _manifest(dst)["provenance"]["completion"]
     assert provenance["panel_snvs_unplaced"]["allele_not_reference"] == 1
     assert provenance["ld_panel_path"] == "./ld-panel/"
@@ -1377,6 +1393,76 @@ def _checkpoint_bytes(directory: Path) -> dict[Path, bytes | None]:
     }
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_dense_completion_refuses_incompatible_dbsnp_before_changing_destination(
+    changed: bool, source: Path, genome: Path, panel: Path, tmp_path: Path,
+) -> None:
+    dst = _old_destination(tmp_path / "dense")
+    checkpoint = _saved_params(dst, note="previous checkpoint").parent
+    before = _checkpoint_bytes(checkpoint), _checkpoint_bytes(dst)
+    table = dbsnp_writer_table(tmp_path / "other-dbsnp", genome, alias=999) if changed else None
+    with pytest.raises(DbsnpError, match="merged SHA-256" if changed else "requires --dbsnp"):
+        complete_dense_store(
+            source, dst, PanelSource(str(panel), "EUR"), CompletionOptions(overwrite=True),
+            byte_genome=genome, dbsnp=table,
+        )
+
+    assert (_checkpoint_bytes(checkpoint), _checkpoint_bytes(dst)) == before
+
+
+def test_dense_resume_pins_the_consumed_dbsnp_arrays(
+    source: Path, genome: Path, panel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dst = _old_destination(tmp_path / "resume-dbsnp")
+    _project_on_the_first_eigenvector(monkeypatch)
+    table = dbsnp_writer_table(tmp_path / "dbsnp", genome)
+    with monkeypatch.context() as patch:
+        def interrupt(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("stop after completed blocks")
+
+        patch.setattr("opengwasdb.layouts.dense.complete._stream_completed_arrays", interrupt)
+        with pytest.raises(RuntimeError, match="stop after completed blocks"):
+            complete_dense_store(
+                source, dst, PanelSource(str(panel), "EUR"), CompletionOptions(overwrite=True),
+                byte_genome=genome, dbsnp=table,
+            )
+    checkpoint = checkpoint_dir_for(dst)
+    params = checkpoint / "build_params.json"
+    current_params = params.read_bytes()
+    document = json.loads(current_params)
+    assert document["dbsnp"] == str(table) and document["dbsnp_inputs"]
+    assert list((checkpoint / "blocks").glob("*.npz"))
+    previous = _checkpoint_bytes(dst)
+
+    # A pre-Stage-B checkpoint omitted both dbSNP fields. Its completed blocks
+    # must stay available to inspect, but cannot seed a 0.4.0 published Store.
+    del document["dbsnp"], document["dbsnp_inputs"]
+    params.write_text(json.dumps(document))
+    before = _checkpoint_bytes(checkpoint)
+    with pytest.raises(DbsnpError, match="requires --dbsnp"):
+        resume_dense_completion(checkpoint)
+    assert _checkpoint_bytes(checkpoint) == before and _checkpoint_bytes(dst) == previous
+    params.write_bytes(current_params)
+
+    # Change a valid alias number without touching provenance or the byte count.
+    aliases = table / MERGED_RSID
+    original = aliases.read_bytes()
+    altered = np.load(aliases)
+    assert altered[-1] == 116
+    altered[-1] += 1
+    np.save(aliases, altered)
+    assert len(aliases.read_bytes()) == len(original)
+    before = _checkpoint_bytes(checkpoint)
+    with pytest.raises(DbsnpError, match=f"dbSNP files changed: dbsnp/{MERGED_RSID}"):
+        resume_dense_completion(checkpoint)
+    assert _checkpoint_bytes(checkpoint) == before and _checkpoint_bytes(dst) == previous
+
+    aliases.write_bytes(original)
+    resume_dense_completion(checkpoint)
+    assert not checkpoint.exists()
+    assert validate_store(dst, byte_genome=genome, dbsnp=table).ok
+
+
 def test_the_panel_settles_each_row_once_across_worker_reads_and_resume(
     source: Path, panel: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1452,7 +1538,7 @@ def test_the_cli_takes_byte_genome(
         app,
         [
             "complete-dense", str(source), str(dst), "--ld-panel", str(panel),
-            "--byte-genome", str(genome),
+            "--byte-genome", str(genome), "--dbsnp", str(study_dbsnp(genome)),
         ],
     )
     assert done.exit_code == 0, done.output

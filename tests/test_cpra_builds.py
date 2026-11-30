@@ -22,9 +22,9 @@ from opengwasdb.admission.rules import Reason
 from opengwasdb.build.cpra_build import ByteGenomeRefused, CpraDeclarations, open_cpra_build
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.release_manifest import observed_only_release_manifest
+from opengwasdb.store.open import RSID_INTEGER_FILENAMES
 from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
-from tests.cpra_genome import write_genome
 from tests.cpra_stores import (
     assert_values,
     dropped,
@@ -32,6 +32,7 @@ from tests.cpra_stores import (
     unharmonised_ssf,
     values,
 )
+from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
 from tests.liftover_fixtures import write_two_strand_chain
 from tests.pass2_fixtures import write_vcf
 
@@ -39,7 +40,7 @@ pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalF
 
 @pytest.fixture(scope="module")
 def genome(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return write_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
+    return primary_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
 
 
 #: Analysis "a", on GRCh38. GWAS-VCF declares REF, and its effect allele is ALT (`ES`).
@@ -110,6 +111,7 @@ def build_study(
     build_dense_from_vcf_manifest(
         manifest, store, store_id="cpra", release_id="r1",
         chain_file=write_two_strand_chain(tmp / "two_strand.chain"), byte_genome=genome,
+        dbsnp=None if genome is None else study_dbsnp(genome),
     )
     return store
 
@@ -161,10 +163,11 @@ def test_a_0_4_0_manifest_declares_its_form_reference_and_admission(
     assert form == CpraNormalForm("ref_alt", "alt", "left_aligned", CpraSequence("GRCh38", digest))
 
 
-def test_a_0_4_0_release_carries_no_0_3_name_and_no_rsid_index(dense_vcf: Path) -> None:
+def test_a_0_4_0_release_has_cpra_names_and_integer_rsid_indexes(dense_vcf: Path) -> None:
     names = {path.name for path in dense_vcf.iterdir()}
     assert {"variant_cpra_utf8.npy", "variant_source_cpra_state.npy"} <= names
-    assert not {n for n in names if "alid" in n or "rsid" in n}
+    assert {name for name in names if "rsid" in name} == RSID_INTEGER_FILENAMES
+    assert not {name for name in names if "alid" in name}
 
 
 def test_the_byte_genome_is_the_switch_and_each_side_writes_one_series(
@@ -180,7 +183,9 @@ def test_the_byte_genome_is_the_switch_and_each_side_writes_one_series(
     new_store = build_study(tmp_path / "new", genome, snv_only)
     new_names = {path.name for path in new_store.iterdir()}
     assert {"variant_cpra_utf8.npy", "variant_source_cpra_state.npy"} <= new_names
-    assert not {n for n in new_names if "alid" in n or "rsid" in n}
+    assert "variant_rsid_index.npy" in new_names
+    assert "variant_rsid_bytes.npy" not in new_names
+    assert not {n for n in new_names if "alid" in n}
     names = {path.name for path in old.iterdir()}
     assert {"variant_alid_utf8.npy", "variant_source_alid_state.npy"} <= names
     assert {"variant_rsid_bytes.npy", "variant_rsid_rows.npy"} <= names
@@ -244,7 +249,8 @@ def declared_and_not(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> 
     )
     store = tmp / "dense.opengwasdb"
     build_dense_from_vcf_manifest(
-        manifest, store, store_id="cpra", release_id="r1", byte_genome=genome,
+        manifest, store, store_id="cpra", release_id="r1",
+        byte_genome=genome, dbsnp=study_dbsnp(genome),
     )
     return store
 
@@ -269,6 +275,16 @@ def test_each_source_is_admitted_or_dropped_under_its_own_declaration(
     }
 
 
+def _build_lifted_dense(tmp_path: Path, manifest: Path, genome: Path) -> Path:
+    store = tmp_path / "dense.opengwasdb"
+    build_dense_from_vcf_manifest(
+        manifest, store, store_id="cpra", release_id="r1",
+        byte_genome=genome, dbsnp=study_dbsnp(genome),
+        chain_file=write_two_strand_chain(tmp_path / "two_strand.chain"),
+    )
+    return store
+
+
 def test_a_lifted_cpra_s_source_cpra_is_the_first_in_rank_then_site_order(
     genome: Path, tmp_path: Path
 ) -> None:
@@ -286,11 +302,7 @@ def test_a_lifted_cpra_s_source_cpra_is_the_first_in_rank_then_site_order(
         f"late\t{late}\tLate\t10000\tsd\tdeclared_standardised\thg19\n",
         encoding="utf-8",
     )
-    store = tmp_path / "dense.opengwasdb"
-    build_dense_from_vcf_manifest(
-        manifest, store, store_id="cpra", release_id="r1", byte_genome=genome,
-        chain_file=write_two_strand_chain(tmp_path / "two_strand.chain"),
-    )
+    store = _build_lifted_dense(tmp_path, manifest, genome)
     axis = open_release(store).variant_axis(aliases=False)
     rows = np.arange(axis.n_variants, dtype=np.int64)
     identity = axis.identity_by_indices(rows, expect_space=axis.index_space)
@@ -324,11 +336,7 @@ def test_source_cpra_is_the_first_admitted_placement_by_its_own_declaration(
         f"last\t{last}\tL\t10000\tsd\tdeclared_standardised\topengwasdb.gwas-ssf\thg19\n",
         encoding="utf-8",
     )
-    store = tmp_path / "dense.opengwasdb"
-    build_dense_from_vcf_manifest(
-        manifest, store, store_id="cpra", release_id="r1", byte_genome=genome,
-        chain_file=write_two_strand_chain(tmp_path / "two_strand.chain"),
-    )
+    store = _build_lifted_dense(tmp_path, manifest, genome)
     assert dropped(store) == {
         "first": {"lift_reference_mismatch": 1}, "middle": {}, "last": {},
     }
@@ -417,7 +425,7 @@ def test_a_byte_genome_unlike_its_sidecar_is_refused_before_any_source_is_read(
     with pytest.raises(ByteGenomeMismatch, match="sequence digest"):
         build_dense_from_vcf_manifest(
             manifest, tmp_path / "s.opengwasdb", store_id="s", release_id="r",
-            byte_genome=tampered,
+            byte_genome=tampered, dbsnp=study_dbsnp(genome),
         )
 
 
@@ -488,7 +496,8 @@ def test_a_0_4_0_lift_collision_ledger_names_its_target_cpra(
     store = tmp_path / "dense.opengwasdb"
     build_dense_from_vcf_manifest(
         vcf_manifest(tmp_path, vcfs, assembly="hg19"), store, store_id="s", release_id="r",
-        chain_file=write_collision_chain(tmp_path / "forward.chain"), byte_genome=genome,
+        chain_file=write_collision_chain(tmp_path / "forward.chain"),
+        byte_genome=genome, dbsnp=study_dbsnp(genome),
     )
     assert list(values(store)) == ["1:6001:T:G"]
     ledger = lift_collision_ledger(store)

@@ -22,7 +22,7 @@ from opengwasdb.build.cpra_build import ByteGenomeRefused
 from opengwasdb.build.eaf_orientation import DEFAULT_MIN_OVERLAP, EafOrientationError
 from opengwasdb.build.observed import build_dense_observed_from_manifest
 from opengwasdb.cli.main import app
-from tests.cpra_genome import BACKGROUND, write_genome
+from tests.cpra_genome import BACKGROUND, contig
 from tests.cpra_stores import (
     assert_subset,
     assert_values,
@@ -31,6 +31,7 @@ from tests.cpra_stores import (
     source_cpras,
     values,
 )
+from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 
@@ -72,7 +73,7 @@ _EXPECTED = {
 
 @pytest.fixture(scope="module")
 def genome(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return write_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
+    return primary_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
 
 
 def _manifest(tmp: Path, rows_by_analysis=_ROWS) -> Path:
@@ -98,6 +99,7 @@ def _build(tmp: Path, genome: Path | None, assembly: str = "GRCh38") -> Path:
     build_dense_observed_from_manifest(
         _manifest(tmp), store, store_id="cpra", release_id="r1",
         reference_assembly=assembly, byte_genome=genome,
+        dbsnp=None if genome is None else study_dbsnp(genome),
     )
     return store
 
@@ -123,8 +125,10 @@ def hm3_dense(tmp_path_factory: pytest.TempPathFactory) -> Path:
     ]:
         bases[pos - 1:pos - 1 + len(ref)] = ref
     write_byte_genome(
-        genome, [("X", [bases.decode("ascii")])], assembly="GRCh38",
-        provenance={"source": {"path": "synthetic #566 handoff fixture"}},
+        genome,
+        [("1", [contig()]), *((str(chrom), ["ACGT"]) for chrom in range(2, 23)),
+         ("X", [bases.decode("ascii")]), ("Y", ["ACGT"]), ("MT", ["ACGT"])],
+        assembly="GRCh38", provenance={"source": {"path": "synthetic #566 handoff fixture"}},
     )
     rows = {"a": [
         ("X", 16_007_829, "G", "A", 0.2, 0.1, 0.25),
@@ -136,7 +140,7 @@ def hm3_dense(tmp_path_factory: pytest.TempPathFactory) -> Path:
     store = tmp / "dense.opengwasdb"
     build_dense_observed_from_manifest(
         _manifest(tmp, rows), store, store_id="cpra", release_id="hm3",
-        reference_assembly="GRCh38", byte_genome=genome,
+        reference_assembly="GRCh38", byte_genome=genome, dbsnp=study_dbsnp(genome),
     )
     assert_values(values(store), {
         "X:16007829:G:A": ("a", -2, 0.75),
@@ -222,7 +226,9 @@ def test_build_dense_stamps_0_4_0_and_writes_no_0_3_name(dense: Path) -> None:
     assert manifest["provenance"]["admission"]["rules"] == "admission/17"
     names = {path.name for path in dense.iterdir()}
     assert {"variant_cpra_utf8.npy", "variant_source_cpra_state.npy"} <= names
-    assert not {n for n in names if "alid" in n or "rsid" in n}
+    assert "variant_rsid_index.npy" in names
+    assert "variant_rsid_bytes.npy" not in names
+    assert not {n for n in names if "alid" in n}
 
 
 def test_build_dense_without_a_byte_genome_writes_0_3_0(genome: Path, tmp_path: Path) -> None:
@@ -258,7 +264,7 @@ def test_dense_eaf_consensus_checks_alt_oriented_columns(
         with pytest.raises(EafOrientationError, match="consensus.*c: r = -1.0000"):
             build_dense_observed_from_manifest(
                 manifest, store, store_id="cpra", release_id="r1",
-                byte_genome=genome, reference_assembly="GRCh38",
+                byte_genome=genome, dbsnp=study_dbsnp(genome), reference_assembly="GRCh38",
             )
         assert not store.exists()
         build_dense_observed_from_manifest(
@@ -267,7 +273,7 @@ def test_dense_eaf_consensus_checks_alt_oriented_columns(
     else:
         build_dense_observed_from_manifest(
             manifest, store, store_id="cpra", release_id="r1",
-            byte_genome=genome, reference_assembly="GRCh38",
+            byte_genome=genome, dbsnp=study_dbsnp(genome), reference_assembly="GRCh38",
         )
     provenance = json.loads((store / "manifest.json").read_text())["provenance"]
     evidence = provenance["eaf_orientation"]
