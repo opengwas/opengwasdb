@@ -1270,26 +1270,144 @@ def test_the_observation_readers_hold_past_their_first_band(
     assert read(unobserved_edges, rows).tolist() == want[rows].tolist()
 
 
-def test_completion_carries_the_collision_record(splice_seed: Path) -> None:
-    """A build records its collided rows and its completion carries them unchanged (#522
-    fix round 10): the published seed's record is its observed build's."""
-    observed = splice_seed.parent / "observed" / "observed.opengwasdb"
-    built = _manifest(observed)["provenance"]["build_inputs"]["source_alid_collisions"]
-    assert isinstance(built, list)
-    assert _manifest(splice_seed)["provenance"]["build_inputs"]["source_alid_collisions"] == built
+def _record(release: Path) -> Any:
+    from opengwasdb.store.collisions import recorded
+
+    return recorded(release, _manifest(release)["provenance"])
+
+
+def _record_alids(release: Path, rows: Any) -> set[str]:
+    """The ALIDs of `rows` of `release`'s shared axis."""
+    from opengwasdb.store import open_store
+
+    held = set(np.asarray(rows).tolist())
+    with closing(open_store(release).variant_axis(aliases=False)) as axis:
+        return {r.alid for r in axis.records() if r.variant_index in held}
+
+
+def _rewritten_sources(release: Path, directory: Path,
+                       sources: dict[str, str | None]) -> tuple[Path, list[Any]]:
+    """A copy of `release` whose rows of `sources` name those source_alids, through the
+    axis's one writer; with the copy's records as they were."""
+    from opengwasdb.store import open_store
+    from opengwasdb.variants.axis import write_variant_axis
+    from opengwasdb.variants.normalise import CanonicalVariant
+
+    copy = copied(release, directory)
+    with closing(open_store(copy).variant_axis(aliases=False)) as axis:
+        records = list(axis.records())
+    write_variant_axis(
+        copy, [CanonicalVariant(r.chromosome, r.position, r.effect_allele, r.other_allele)
+               for r in records], {r.alid: r.rsid for r in records if r.rsid},
+        [sources[r.alid] if r.alid in sources else r.source_alid
+         for r in records])
+    return copy, records
+
+
+def _planted_collisions(release: Path, directory: Path, alids: set[str]) -> Path:
+    """A copy of `release` whose sources collided at `alids`: each written with no
+    source_alid, and recorded (the sidecar and its count), as a build records them."""
+    from opengwasdb.store.collisions import CollisionRecord
+
+    copy, records = _rewritten_sources(release, directory, dict.fromkeys(alids))
+    record = CollisionRecord.of([r.variant_index for r in records if r.alid in alids])
+    record.write(copy)
+    manifest = _manifest(copy)
+    manifest["provenance"]["build_inputs"]["source_alid_collisions"] = record.entry()
+    (copy / "manifest.json").write_text(json.dumps(manifest))
+    return copy
+
+
+def test_completion_carries_the_collision_record(splice_seed: Path, tmp_path: Path) -> None:
+    """A build records its collided rows and its completion carries them, renumbered
+    onto the completed axis by ALID (#522 fix rounds 10 and 11): two collisions planted
+    in the seed's observed build come out at the same variants."""
+    from clump_stores import completion_panel
+
+    from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.completion.options import CompletionOptions
+    from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+
+    alids = {panel_rows()[5].alid, panel_rows()[40].alid}
+    observed = _planted_collisions(splice_seed.parent / "observed" / "observed.opengwasdb",
+                                   tmp_path / "observed", alids)
+    assert _record_alids(observed, _record(observed).collided) == alids
+    completed = tmp_path / "completed.opengwasdb"
+    complete_hybrid_store(observed, completed,
+                          PanelSource(completion_panel(tmp_path / "ld_panel"), ancestry="EUR"),
+                          CompletionOptions(min_cor=0.0, release_id="carried"))
+    record = _record(completed)
+    assert record.known is None and _record_alids(completed, record.collided) == alids
+    assert _manifest(completed)["provenance"]["build_inputs"]["source_alid_collisions"] == {
+        "n_rows": 2, "kept_unknown": False}
 
 
 def test_a_recorded_source_merges_by_the_records(replaced: dict[str, Any]) -> None:
     """Both builds record their collisions, so the merge reads them, says so, and the
-    spliced release records its own for the next splice (#522 fix round 10)."""
+    spliced release records its own for the next splice (#522 fix round 10): none here,
+    since neither build collided."""
     assert replaced["report"]["names"]["collisions"] == "recorded"
-    record = _manifest(replaced["path"])["provenance"]["build_inputs"]["source_alid_collisions"]
-    assert isinstance(record, list)
+    record = _record(replaced["path"])
+    assert record.collided.tolist() == [] and record.known is None
+
+
+def test_the_merge_records_the_collisions_it_makes(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    """Two builds that name one variant's source two ways collide at the merge: the row
+    is none, and the spliced record holds it, though neither build's record does (#522
+    fix round 11)."""
+    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+
+    alid = panel_rows()[5].alid
+    increment, _ = _rewritten_sources(splice_increment, tmp_path / "i", {alid: "21:1:A:C"})
+    destination = tmp_path / "spliced.opengwasdb"
+    splice_release(splice_seed, destination, add=increment, drop=["a"], ld_stores=EUR,
+                   indexed_subsets={SUBSET: SubsetInput(subset_list(splice_seed.parent),
+                                                        "skip")})
+    assert _record(splice_seed).collided.tolist() == _record(increment).collided.tolist() == []
+    assert _record_alids(destination, _record(destination).collided) == {alid}
+
+
+def test_a_drop_keeps_the_kept_rows_collisions(splice_seed: Path, tmp_path: Path) -> None:
+    """A drop's record is SOURCE's at the rows it keeps, renumbered: a collision at a row
+    only the dropped Analysis observed goes with the row (#522 fix round 11)."""
+    from splice_releases import E_ONLY
+
+    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+
+    kept, pruned = panel_rows()[40].alid, E_ONLY[0].alid
+    source = _planted_collisions(splice_seed, tmp_path / "b", {kept, pruned})
+    destination = tmp_path / "dropped.opengwasdb"
+    run = splice_release(source, destination, drop=["e"], ld_stores=EUR,
+                         indexed_subsets={SUBSET: SubsetInput(subset_list(splice_seed.parent),
+                                                              "skip")})
+    assert pruned in run.report["variants_removed"]
+    assert _record_alids(destination, _record(destination).collided) == {kept}
+
+
+def test_a_null_collision_record_is_refused_not_read_as_absent(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path
+) -> None:
+    """Absent means a release built before the record; present and null is refused by
+    the merge's reader and by the proof's, never merged by inference (#522 fix round 11)."""
+    def blanked(manifest: dict[str, Any]) -> None:
+        manifest["provenance"]["build_inputs"]["source_alid_collisions"] = None
+
+    source = _edited_one(splice_seed, tmp_path, "manifest.json", blanked)
+    with pytest.raises(SpliceError, match="source_alid_collisions"):
+        plan_splice(source, add=splice_increment, drop=["a"])
+    with pytest.raises(SpliceError, match="source_alid_collisions"):
+        splice_proof._recorded_collided(source, np.arange(3))
 
 
 def test_a_legacy_source_reports_its_collisions_inferred(legacy: dict[str, Any]) -> None:
     """A SOURCE built before the collision record (here, no build_inputs at all) is merged
-    by inference from observation; the report says so, and the spliced release records
-    no collisions, so a later splice infers them too (#522 fix round 10)."""
+    by inference from observation, and the report says so. The spliced record keeps the
+    Increment's collisions and decides the rows only it brought, leaving SOURCE's kept
+    rows unknown, so a later splice infers only for those (#522 fix round 11)."""
     assert legacy["report"]["names"]["collisions"] == "inferred"
-    assert "source_alid_collisions" not in _manifest(legacy["path"])["provenance"]["build_inputs"]
+    record = _record(legacy["path"])
+    assert record.collided.tolist() == [] and record.known is not None
+    assert _record_alids(legacy["path"], record.known) == set(legacy["report"]["variants_added"])
+    assert len(record.known) > 0
