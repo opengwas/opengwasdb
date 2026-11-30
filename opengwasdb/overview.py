@@ -273,6 +273,16 @@ _FILE_DESCRIPTIONS: dict[str, tuple[str, str]] = {
         "internal",
         "Where each lifted row's pre-liftover ALID starts (source_alid sidecar).",
     ),
+    "variant_source_alid_collisions.npy": (
+        "internal",
+        "The rows two source variants collided onto, which therefore have no pre-liftover "
+        "ALID (collision record).",
+    ),
+    "variant_source_alid_collisions_known.npy": (
+        "internal",
+        "In a release spliced onto one built before the collision record: the rows the "
+        "record decides (collision record).",
+    ),
     "data.zarr": (
         "internal",
         "Association statistics (Z/SE) and top-hit indexes, chunked and compressed. "

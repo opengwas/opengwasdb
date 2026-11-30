@@ -244,8 +244,13 @@ def test_a_rewrite_drops_exactly_what_0_3_0_does_not_carry(
             rows = _quality_rows(staged / "index.sqlite")
             assert rows and rows == _quality_rows(directory / "index.sqlite")
     # What a 0.3.0 build writes, file for file: the rewrite and the builders agree on
-    # what the format carries.
-    assert set(_files(destination)) == set(_files(built[name]))
+    # what the format carries. But a build's collision record (#522): a 0.2.3 source's
+    # blank source_alid cannot say whether two origins collided there, so the rewrite
+    # records none, and a later splice infers them (ADR 0109 §7).
+    from opengwasdb.store.collisions import COLLISION_FILENAMES
+
+    assert set(_files(destination)) == set(_files(built[name])) - set(COLLISION_FILENAMES)
+    assert not any((destination / f).exists() for f in COLLISION_FILENAMES)
 
 
 @pytest.mark.parametrize("layout", ["dense", "ragged", "hybrid"])

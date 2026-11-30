@@ -55,6 +55,7 @@ import numpy as np
 from opengwasdb import top_hits
 from opengwasdb.index.sqlite import initialise_schema, set_metadata
 from opengwasdb.store import arrays as store_arrays
+from opengwasdb.store.collisions import COLLISION_FILENAMES, COLLISIONS
 from opengwasdb.store_reader.alid import ALID_DTYPE, is_indexable_alid
 from opengwasdb.store_reader.alid_sidecar import (
     ALID_SIDECAR_FILENAMES,
@@ -176,6 +177,15 @@ def with_fixed_width_alid_index(directory: Path) -> None:
         (directory / name).unlink()
     for name in (*POSITION_SIDECAR_FILENAMES, *SOURCE_ALID_SIDECAR_FILENAMES):
         (directory / name).unlink()
+    # A Hybrid's collision record (#522) is 0.3.0's too; a release built before it has
+    # neither its files nor its manifest entry.
+    for name in COLLISION_FILENAMES:
+        (directory / name).unlink(missing_ok=True)
+    manifest_path = directory / "manifest.json"
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("provenance", {}).get("build_inputs", {}).pop(COLLISIONS, None) is not None:
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     write_fixed_width_alid_index(directory, alids)
     write_variant_offsets(directory)
 
