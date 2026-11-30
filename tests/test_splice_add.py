@@ -36,7 +36,7 @@ from typer.testing import CliRunner
 
 from opengwasdb.build.eaf_orientation import EafOrientationError
 from opengwasdb.cli.main import app
-from opengwasdb.layouts.hybrid import splice, splice_proof
+from opengwasdb.layouts.hybrid import splice, splice_add, splice_proof
 from opengwasdb.layouts.hybrid.increment import PINNED, PinError
 from opengwasdb.layouts.hybrid.splice import (
     SpliceError,
@@ -1200,3 +1200,69 @@ def test_a_literal_dotted_key_is_an_unknown_record() -> None:
     dotted = {"build_inputs.source_assembly": [{"analysis_id": "f", "source_assembly": "hg38"}]}
     with pytest.raises(AddRefused, match=r"provenance build_inputs\.source_assembly holds"):
         appended_provenance({}, dotted, Membership(("b",), ("f",)))
+
+
+# ── observation readers past their first band (#522 fix round 9, 4) ──────────
+
+#: The Dense rows one band holds under the shrunk budget.
+OBSERVATION_BAND = 7
+
+
+@pytest.fixture(scope="module")
+def unobserved_edges(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The seed with every Dense cell emptied at alternate band edges' rows (the last row
+    of a band and the first of the next, every other band), so a row either side of an
+    edge is unobserved and its neighbour observed."""
+    import zarr
+
+    from opengwasdb.store_reader.encoding.plan import Z_MISSING
+
+    copy = copied(splice_seed, tmp_path_factory.mktemp("edges"))
+    z = zarr.open_group(str(copy / "dense" / "data.zarr"), mode="r+")["z"]
+    assert np.dtype(z.dtype).kind == "i", "the seed's z is fixed-point"
+    for edge in range(OBSERVATION_BAND, int(z.shape[0]), 4 * OBSERVATION_BAND):
+        z[edge - 1 : edge + 1] = Z_MISSING
+    return copy
+
+
+def _observed_oracle(release: Path) -> np.ndarray:
+    """Whether the release observed each shared row, from whole planes read at once."""
+    from opengwasdb.encoding.codec import StoreCodec
+    from opengwasdb.store import open_store
+    from opengwasdb.store_reader.hybrid import dense_to_shared_path
+    from opengwasdb.store_reader.release import release_arrays
+
+    grid = release_arrays(release / "dense")
+    codec = StoreCodec(open_store(release / "dense").manifest.encoding)
+    held = ~codec.missing_mask(np.asarray(grid["z"][:])) & (np.asarray(grid["imputed"][:]) == 0)
+    want = np.diff(np.asarray(release_arrays(release)["ragged"]["by_variant"]["offsets"][:])) > 0
+    want[np.load(dense_to_shared_path(release))] |= held.any(axis=1)
+    return want
+
+
+@pytest.mark.parametrize("reader", ["merge", "proof"])
+@pytest.mark.parametrize("asked", ["every row", "band edges"])
+def test_the_observation_readers_hold_past_their_first_band(
+    unobserved_edges: Path, monkeypatch: pytest.MonkeyPatch, reader: str, asked: str
+) -> None:
+    """The merge's and the proof's readers (`observed_at`, `_observed`) against a
+    whole-plane oracle, the decoded-band budget shrunk so each reads many bands: every
+    row, and only the rows either side of each band edge."""
+    from opengwasdb.encoding import banding
+    from opengwasdb.store_reader.arrays import inner_chunk_of
+    from opengwasdb.store_reader.hybrid import dense_to_shared_path
+    from opengwasdb.store_reader.release import release_arrays
+
+    want = _observed_oracle(unobserved_edges)
+    shared = np.load(dense_to_shared_path(unobserved_edges))
+    z = release_arrays(unobserved_edges / "dense")["z"]
+    monkeypatch.setattr(banding, "DECODED_BAND_BYTES",
+                        banding.BYTES_PER_CELL * int(z.shape[1]) * OBSERVATION_BAND)
+    assert banding.band_rows(int(z.shape[1]), inner_chunk_of(z)[0]) == OBSERVATION_BAND
+    assert len(shared) > 20 * OBSERVATION_BAND
+    edges = np.arange(OBSERVATION_BAND, len(shared), OBSERVATION_BAND)
+    rows = (np.arange(len(want)) if asked == "every row"
+            else shared[np.sort(np.concatenate([edges - 1, edges]))])
+    assert want[rows].any() and not want[rows].all(), "the edges hold both answers"
+    read = splice_add.observed_at if reader == "merge" else splice_proof._observed
+    assert read(unobserved_edges, rows).tolist() == want[rows].tolist()
