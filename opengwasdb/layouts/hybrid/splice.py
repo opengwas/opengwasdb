@@ -1579,7 +1579,11 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
     entries appended (§4), and the variants either build recorded a dispute reaching
     (§7): a later splice withholds a name at them too."""
     from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS
-    from opengwasdb.layouts.hybrid.splice_add import Membership, appended_provenance
+    from opengwasdb.layouts.hybrid.splice_add import (
+        Membership,
+        appended_provenance,
+        spliced_disputes,
+    )
 
     assert plan.add is not None
     theirs = _with_added_se(_manifest(plan.add.path / name).get("provenance", {}), plan,
@@ -1592,13 +1596,9 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
     ))
     if BUILD_INPUTS not in theirs:
         return out
-    inputs = out.setdefault(BUILD_INPUTS, {})
-    held = inputs.get("rsid_disputes") if isinstance(inputs.get("rsid_disputes"), dict) else {}
-    # A SOURCE that recorded no disputes still gains the Increment's: the variants a later
-    # splice must withhold a name at, with no key count across builds (spec §2c).
-    alids = {*held.get("alids", ()),
-             *theirs.get(BUILD_INPUTS, {}).get("rsid_disputes", {}).get("alids", ())}
-    inputs["rsid_disputes"] = {"n_keys": None, "alids": sorted(alids)}
+    out.setdefault(BUILD_INPUTS, {})["rsid_disputes"] = spliced_disputes(
+        source_disputes(open_store(plan.source)), recorded_disputes(open_store(plan.add.path)),
+        plan.name_changes)
     return out
 
 

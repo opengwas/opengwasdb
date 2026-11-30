@@ -788,9 +788,10 @@ def test_an_attested_legacy_add_publishes_and_records_the_attestation_as_such(
                for aid in ["b", "c", "d", "e"])
     assert all("attested" not in records[aid] for aid in ADDED)
     assert provenance["lineage"][-1]["source_record"] == legacy["record"]
-    # SOURCE recorded no disputes: the Increment's are kept, their key count unknown.
+    # SOURCE recorded no disputes: the Increment's are kept, their key count unknown, and
+    # the kept rows' disputes are recorded as unknown.
     assert provenance["build_inputs"]["rsid_disputes"] == {
-        "n_keys": None, "alids": [legacy["disputed"]]}
+        "n_keys": None, "alids": [legacy["disputed"]], "kept_unknown": True}
 
 
 def test_a_legacy_sources_blank_stays_blank_against_an_increment_name(
@@ -819,6 +820,79 @@ def test_an_attested_legacy_add_is_proven_again_over_its_attestation(
         drop=["a"], add=legacy["increment"], source_record=legacy["record"], ld_stores=EUR,
         indexed_subsets=_legacy_subsets(legacy)))
     assert run.report["validate"]["ok"] is True
+
+
+def test_a_chained_splice_keeps_what_a_legacy_source_could_not_tell_apart(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    """I1 into a legacy SOURCE, then I2 into the result (#522 fix round 8, 1). SOURCE's
+    blank may be a dispute its build withheld, and the row SOURCE and I1 name two ways is
+    withheld by the first merge: a union of B, I1 and I2 never takes I2's name at either
+    (it withholds the first, and keeps B's first-come name at the second, against which a
+    blank is difference 6 and I2's name is wrong). So the first splice's record says its
+    kept rows' disputes are unknown and lists the row it withheld, and the second keeps
+    both blank against I2's names."""
+    from splice_increments import build_increment
+
+    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+    from opengwasdb.store import open_store
+
+    blank, twice = list(NAMED)[1], panel_rows()[12].alid
+    recorded = _manifest(splice_seed)["provenance"]["build_inputs"]
+    source = _renamed(splice_seed, tmp_path / "b", {twice: "rs800000001"})
+    manifest = _manifest(source)
+    del manifest["provenance"]["build_inputs"]
+    (source / "manifest.json").write_text(json.dumps(manifest))
+    attested = {key: recorded[key] for key in PINNED} | {
+        "rsid_conflict_policy": "drop", "source_assembly": "hg38",
+        "attested_by": "the owner", "evidence": ["records/build.json"]}
+    rows = increment_rows()["f"]
+    subsets = {SUBSET: SubsetInput(subset_list(splice_seed.parent), "skip")}
+    chain, names = source, {blank: "rs900000002", twice: "rs800000002"}
+    for step, analysis_id in enumerate(("f", "m"), start=1):
+        increment = build_increment(
+            tmp_path / f"i{step}", chain, {analysis_id: rows}, ancestry={analysis_id: "EUR"},
+            names={(analysis_id, alid): name for alid, name in names.items()},
+            on_rsid_conflict="drop", source_record=attested)
+        spliced = tmp_path / f"s{step}.opengwasdb"
+        splice_release(chain, spliced, add=increment, ld_stores=EUR, indexed_subsets=subsets,
+                       source_record=attested)
+        chain = spliced
+        if step == 1:
+            disputes = _manifest(chain)["provenance"]["build_inputs"]["rsid_disputes"]
+            assert disputes == {"n_keys": None, "alids": [twice], "kept_unknown": True}
+    with closing(open_store(chain).variant_axis(aliases=False)) as axis:
+        held = {record.alid: record.rsid for record in axis.records()}
+    assert (held[blank], held[twice]) == (None, None)
+
+
+def test_a_spliced_dispute_record_lists_every_withheld_row() -> None:
+    """SOURCE's variants, the Increment's, and each row whose name the merge withheld (an
+    rsID change to none), and no other change; `kept_unknown` only where SOURCE recorded
+    none (#522 fix round 8, 1)."""
+    from opengwasdb.layouts.hybrid.splice_add import spliced_disputes
+
+    changes = [{"alid": "21:1:A:G", "field": "rsid", "after": None},
+               {"alid": "21:2:A:G", "field": "rsid", "after": "rs1"},
+               {"alid": "21:3:A:G", "field": "source_alid", "after": None}]
+    assert spliced_disputes(frozenset({"21:9:A:G"}), frozenset({"21:8:A:G"}), changes) == {
+        "n_keys": None, "alids": ["21:1:A:G", "21:8:A:G", "21:9:A:G"], "kept_unknown": False}
+    assert spliced_disputes(None, frozenset(), changes) == {
+        "n_keys": None, "alids": ["21:1:A:G"], "kept_unknown": True}
+
+
+@pytest.mark.parametrize("value", ["yes", None, 1])
+def test_a_kept_unknown_that_is_not_true_or_false_is_refused(value: Any) -> None:
+    """Read any other way it would decide which blanks a splice fills by guesswork."""
+    from types import SimpleNamespace
+
+    from opengwasdb.layouts.hybrid.splice_add import AddRefused, source_disputes
+
+    record = {"n_keys": None, "alids": [], "kept_unknown": value}
+    store = SimpleNamespace(path=Path("source"), manifest=SimpleNamespace(
+        provenance={"build_inputs": {"rsid_disputes": record}}))
+    with pytest.raises(AddRefused, match="kept_unknown is"):
+        source_disputes(store)  # type: ignore[arg-type]
 
 
 def _legacy_subsets(legacy: dict[str, Any]) -> dict[str, Any]:
