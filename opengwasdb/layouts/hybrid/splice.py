@@ -1527,6 +1527,8 @@ def _stamp_manifests(
         provenance = _kept_provenance(data.get("provenance", {}), plan, kept_ids)
         if plan.add is not None:
             provenance = _added_provenance(provenance, plan, path.relative_to(staged))
+        else:
+            _dropped_disputes(provenance, plan)
         _retake_se_exceptions(provenance)
         provenance["n_analyses"] = plan.n_analyses_after
         provenance["lineage"] = [*provenance.get("lineage", []), entry]
@@ -1562,6 +1564,20 @@ def _indexed(values: Any, plan: SplicePlan) -> list[Any]:
             f"{plan.analysis_map.n_before} Analyses; it is not filtered by guesswork"
         )
     return [values[int(i)] for i in plan.analysis_map.kept]
+
+
+def _dropped_disputes(provenance: dict[str, Any], plan: SplicePlan) -> None:
+    """A drop's dispute record (§7, spec §2c), restated by its one owner from SOURCE's:
+    a drop changes no name, so it lists SOURCE's variants and says what SOURCE said of
+    its kept rows, `kept_unknown` included, with the key count unknown. A manifest that
+    records none is left without one, as SOURCE is."""
+    from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS
+    from opengwasdb.layouts.hybrid.splice_add import SourceDisputes, spliced_disputes
+
+    inputs = provenance.get(BUILD_INPUTS)
+    if isinstance(inputs, dict) and isinstance(inputs.get("rsid_disputes"), dict):
+        inputs["rsid_disputes"] = spliced_disputes(
+            SourceDisputes.of(open_store(plan.source)), frozenset(), ())
 
 
 def _unknown_dispute_count(provenance: dict[str, Any]) -> None:

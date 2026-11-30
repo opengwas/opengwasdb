@@ -860,7 +860,9 @@ def chained(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict
     return {"s1": chain, "i2": increments[1], "blank": blank, "twice": twice,
             "splice": lambda destination: splice_release(
                 chain, destination, add=increments[1], ld_stores=EUR,
-                indexed_subsets=subsets, source_record=attested)}
+                indexed_subsets=subsets, source_record=attested),
+            "drop": lambda destination, ids: splice_release(
+                chain, destination, drop=ids, ld_stores=EUR, indexed_subsets=subsets)}
 
 
 def test_a_chained_splice_keeps_what_a_legacy_source_could_not_tell_apart(
@@ -879,6 +881,17 @@ def test_a_chained_splice_keeps_what_a_legacy_source_could_not_tell_apart(
         held = {record.alid: record.rsid for record in axis.records()}
     assert (held[chained["blank"]], held[chained["twice"]]) == (None, None)
     assert _manifest(spliced)["provenance"]["build_inputs"]["rsid_disputes"] == disputes
+
+
+def test_a_drop_keeps_a_records_unknown_kept_rows(
+    chained: dict[str, Any], tmp_path: Path
+) -> None:
+    """A drop changes no name, so the record it writes says what SOURCE's said: its
+    variants, and that its kept rows' disputes are unknown; only the key count is
+    unknown too (#522 fix round 9, 3)."""
+    run = chained["drop"](tmp_path / "dropped.opengwasdb", ["f"])
+    assert _manifest(run.destination)["provenance"]["build_inputs"]["rsid_disputes"] == {
+        "n_keys": None, "alids": [chained["twice"]], "kept_unknown": True}
 
 
 def test_a_merge_that_reads_an_incomplete_record_as_complete_fails_the_proof(
