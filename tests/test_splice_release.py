@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 import pytest
 import zarr
+from cli_output import normalize_cli_output
 from clump_stores import LD_STORE
 from ogquery.analyses import UnknownAnalysisError
 from splice_releases import E_ONLY, SUBSET, copied, subset_list
@@ -984,8 +985,9 @@ def test_prove_only_refuses_a_reason(splice_seed: Path, spliced: dict[str, Any])
     """A proof records nothing, so a `--reason` for it would be dropped: it is refused."""
     result = CliRunner().invoke(
         app, _command(splice_seed, spliced["path"], "--prove-only", "--reason", "rerun"))
-    assert result.exit_code != 0
-    assert "--reason" in result.output and "rerun" in result.output
+    assert result.exit_code == 2
+    plain = normalize_cli_output(result.output)
+    assert "--reason 'rerun': --prove-only writes nothing" in plain
 
 
 def test_prove_only_refuses_a_source_record(
@@ -997,8 +999,10 @@ def test_prove_only_refuses_a_source_record(
     record.write_text(json.dumps({"attested_by": "test"}))
     result = CliRunner().invoke(app, _command(
         splice_seed, spliced["path"], "--prove-only", "--source-record", str(record)))
-    assert result.exit_code != 0
-    assert "--source-record" in result.output and "prove-only" in result.output
+    assert result.exit_code == 2
+    plain = normalize_cli_output(result.output)
+    assert "--source-record" in plain
+    assert "--prove-only uses no attestation and records none" in plain
 
 
 def test_a_drop_leaves_the_dispute_count_unknown(
