@@ -52,11 +52,13 @@ release's half step as well; an exact Increment cell carried into the splice doe
 **Reached by the Trial build:** a union `residual_range` other than R_B's (2.0 against
 0.5, difference 3), and added and kept SEs that decode other than the union's (difference
 9). A union `se` plan other than R_B's is compared by the same rule (tested against the
-Increment's `float16` plane) and recorded, not reached. **Not reached, so covered only by
-the real-data run:** Rho products that block differently (every pair here is bitwise the
-union's); difference 5's two gate cases (an overlap or variance gate deciding one reference
-and not the other: B's Analyses observe every panel row, so both overlaps are full); a
-Dense reference row only I observes with an EAF; and §7's opposite-allele-order pair.
+Increment's `float16` plane) and recorded, not reached; and a Dense reference row only I
+observes with an EAF, one of the two one-sided rows §7's names are tested at
+(`_one_sided_alids`). **Not reached, so covered only by the real-data run:** Rho products
+that block differently (every pair here is bitwise the union's); difference 5's two gate
+cases (an overlap or variance gate deciding one reference and not the other: B's Analyses
+observe nearly every panel row, so both overlaps are full); and §7's opposite-allele-order
+pair.
 """
 
 from __future__ import annotations
@@ -112,15 +114,36 @@ def _named_alids() -> tuple[str, ...]:
     return tuple(rows[i].alid for i in NAMED_ROWS)
 
 
+def _one_sided_alids() -> tuple[str, str]:
+    """Two reference-panel rows outside the LD block, so both releases' Dense axes hold
+    them and completion imputes neither: the first only I's sources observe, the second
+    only B's (`_left_out`). Each is named only on its side: a value against nothing is no
+    collision, and the union names it (§7)."""
+    from clump_stores import _block_ld, panel_rows
+
+    snvs = [r for r in panel_rows() if len(r.ref) == len(r.alt) == 1]
+    taken = set(_block_ld()[0]) | set(_named_alids())
+    picks = [r.alid for r in snvs[::2][35:] if r.alid not in taken]
+    return picks[0], picks[1]
+
+
+def _left_out() -> dict[str, frozenset[str]]:
+    """Each source's rows left out, so `_one_sided_alids` are each observed on one side."""
+    only_i, only_b = _one_sided_alids()
+    return {**dict.fromkeys(B, frozenset({only_i})), **dict.fromkeys(ADDED, frozenset({only_b}))}
+
+
 def _trial_names() -> dict[tuple[str, str], str]:
     """Each `(analysis_id, ALID)` source row's rsID (module docstring)."""
     kept_blank, named_twice, i_blank, agreed = _named_alids()
+    only_i, only_b = _one_sided_alids()
     return {
         ("b", kept_blank): "rs700000001",
         ("a", named_twice): "rs700000002", ("b", named_twice): "rs700000002",
         ("d", named_twice): "rs700000003",
         ("a", i_blank): "rs700000004",
         ("a", agreed): "rs700000005", ("b", agreed): "rs700000005",
+        ("b", only_i): "rs700000006", ("a", only_b): "rs700000007",
     }
 
 #: `analyses.tsv`'s columns permitted to differ, by the difference that permits them.
@@ -152,11 +175,14 @@ def _trial_releases(root: Path) -> dict[str, Path]:
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
     from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
 
-    names = _trial_names()
-    r_b = build_published(root / "b", B, names, "drop", se=varied_se, residual=True)
-    union = build_published(root / "union", None, names, "drop", se=varied_se)
+    names, left_out = _trial_names(), _left_out()
+    r_b = build_published(root / "b", B, names, "drop", se=varied_se, residual=True,
+                          left_out=left_out)
+    union = build_published(root / "union", None, names, "drop", se=varied_se,
+                            left_out=left_out)
     rows = analysis_rows()
-    observed = build_increment_observed(root / "i", r_b, {aid: rows[aid] for aid in ADDED},
+    observed = build_increment_observed(root / "i", r_b, {
+        aid: [r for r in rows[aid] if r.alid not in left_out[aid]] for aid in ADDED},
                                         ancestry={"b": "EUR", "d": "AFR"}, names=names,
                                         on_rsid_conflict="drop", se=varied_se)
     increment = root / "i" / "increment.opengwasdb"
@@ -855,6 +881,13 @@ def test_the_trial_store_reaches_the_cases_it_names(releases: dict[str, Path]) -
     names = {r.alid: r.rsid for r in _records(releases["union"])}
     assert tuple(names[alid] for alid in _named_alids()) == (
         "rs700000001", "rs700000002", "rs700000004", "rs700000005")
+    # Each one-sided row is on both releases' axes, observed (so with a source_alid) on
+    # one side only, and named by the union.
+    only_i, only_b = _one_sided_alids()
+    held = [{r.alid: r.source_alid for r in _records(releases[k])} for k in ("b", "increment")]
+    assert (held[0][only_i], held[1][only_b]) == (None, None)
+    assert (held[1][only_i], held[0][only_b]) == (only_i, only_b)
+    assert (names[only_i], names[only_b]) == ("rs700000006", "rs700000007")
     crossings = _crossings(releases)
     assert sum(len(rows) for rows in crossings[1].values()) > 0
 
@@ -864,20 +897,23 @@ def test_the_axis_is_the_unions(releases: dict[str, Path]) -> None:
 
 
 def _permitted_names(releases: dict[str, Path]) -> set[str]:
-    """Difference 6's rows: SOURCE blanks kept against a name only I gave, and names
-    withheld because the Increment names the variant otherwise (an opposite-order pair the
-    union may keep)."""
+    """Difference 6's rows: SOURCE blanks kept against a name only I gave (a dispute
+    SOURCE's build recorded, or a SOURCE that records none), and names withheld because
+    the Increment names the variant otherwise (an opposite-order pair the union may keep).
+    A change that takes the Increment's name is no difference: the union names it too."""
     plan = plan_splice(releases["b"], add=releases["increment"])
     return {item["alid"] for item in plan.kept_blanks} | {
         item["alid"] for item in plan.name_changes
-        if item["field"] == "rsid" and item["increment"] is not None}
+        if item["field"] == "rsid" and item["increment"] is not None and item["after"] is None}
 
 
 def test_every_name_is_the_unions_but_difference_6(releases: dict[str, Path]) -> None:
     permitted = _permitted_names(releases)
     assert name_differences(releases["splice"], releases["union"], permitted) == []
     if TRIAL:
-        assert permitted == {_named_alids()[0]}
+        # R_B records its disputes, so its blanks are told apart: a blank no B source
+        # named takes the Increment's name, as the union does, and none is kept.
+        assert permitted == set()
 
 
 def test_every_dense_cell_is_the_unions_but_eaf_within_the_bound(
@@ -1163,8 +1199,9 @@ def test_the_plan_lineage_and_timestamps(releases: dict[str, Path]) -> None:
 def test_the_cases_left_to_real_data_are_counted(releases: dict[str, Path]) -> None:
     """Which of the cases only real data can reach this pair reached, with counts, written
     to `SPLICE_EQUIVALENCE_REACH` when it is set (module docstring). The Trial Store
-    reaches unequal ranges (R_B measures 2.0, the union 0.5: difference 3) and none of
-    the others; the two `se` plans are recorded (difference 9), equal here."""
+    reaches unequal ranges (R_B measures 2.0, the union 0.5: difference 3) and one
+    reference row only I observes (`_one_sided_alids`), and none of the others; the two
+    `se` plans are recorded (difference 9), equal here."""
     reach = _reach(releases)
     target = os.environ.get("SPLICE_EQUIVALENCE_REACH")
     if target:
@@ -1182,7 +1219,7 @@ def test_the_cases_left_to_real_data_are_counted(releases: dict[str, Path]) -> N
         assert reach["fills_left_out_out_of_range"] == 0
         assert reach["unequal_ranges"] is True and reach["rho_pairs_differing"] == 0
         assert reach["opposite_order_withheld"] == 0
-        assert reach["reference_rows_only_i_observes"] == 0
+        assert reach["reference_rows_only_i_observes"] == 1
 
 
 def _gate(record: dict[str, Any]) -> str | None:
@@ -1257,7 +1294,8 @@ def _reach(releases: dict[str, Path]) -> dict[str, Any]:
             (np.isnan(baselines[0]) & np.isfinite(baselines[1])).sum()),
         "opposite_order_withheld": sum(
             1 for item in plan.name_changes
-            if item["field"] == "rsid" and item["increment"] and named.get(item["alid"])),
+            if item["field"] == "rsid" and item["increment"] and item["after"] is None
+            and named.get(item["alid"])),
     }
 
 
@@ -1728,3 +1766,38 @@ def test_a_fill_left_out_above_65504_is_permitted_only_per_cell_from_the_record(
     assert (tiers == []) is permitted, tiers
     answers = answer_differences({**releases, "splice": mine, "union": theirs})
     assert (answers == []) is permitted, answers
+
+
+@trial_only
+def test_a_merge_that_blanks_a_one_sided_source_alid_fails_the_proof(
+    releases: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The splice proof's names come from ADR 0109 §7's table, read from each release's
+    own record, never from the merge: a merge that calls a value against nothing a
+    collision, as 80f65772's did, writes the plan it listed and is refused by the proof at
+    the one-sided rows."""
+    from clump_stores import LD_STORE
+    from splice_releases import SUBSET, subset_list
+
+    from opengwasdb.layouts.hybrid import splice_add
+    from opengwasdb.layouts.hybrid.splice import SpliceProofError, SubsetInput, splice_release
+
+    def collided(theirs: Any, mine: Any, merged: Any) -> str | None:
+        if theirs is None or mine is None:
+            return (theirs or mine).source_alid or None
+        if (theirs.source_alid or None) == (mine.source_alid or None):
+            return theirs.source_alid or None
+        merged.changes.append({"alid": theirs.alid, "field": "source_alid",
+                               "before": theirs.source_alid, "after": None,
+                               "increment": mine.source_alid, "reason": "collided"})
+        return None
+
+    monkeypatch.setattr(splice_add, "_merged_source_alid", collided)
+    with pytest.raises(SpliceProofError) as refused:
+        splice_release(releases["b"], tmp_path / "spliced.opengwasdb", add=releases["increment"],
+                       ld_stores={"EUR": str(LD_STORE)},
+                       indexed_subsets={SUBSET: SubsetInput(subset_list(releases["b"].parent),
+                                                            "skip")})
+    one_sided = set(_one_sided_alids())
+    named = {d.split()[1] for d in refused.value.differences if d.startswith("names: ")}
+    assert one_sided <= named, refused.value.differences

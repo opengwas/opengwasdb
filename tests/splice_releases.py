@@ -138,10 +138,11 @@ def residual_se() -> Iterator[None]:
 def build_observed(
     root: Path, ids: tuple[str, ...] | None = None,
     names: Mapping[tuple[str, str], str] | None = None, on_rsid_conflict: str = "refuse",
-    se: SeOf | None = None,
+    se: SeOf | None = None, left_out: Mapping[str, frozenset[str]] | None = None,
 ) -> Path:
     """The Observed-Only Hybrid of the five Analyses, or of `ids` among them: panel every
-    other SNV. `names` gives an rsID to an `(analysis_id, ALID)` row's source."""
+    other SNV. `names` gives an rsID to an `(analysis_id, ALID)` row's source; `left_out`
+    leaves an Analysis's rows at those ALIDs out of its source."""
     from test_hybrid_build import make_manifest, make_vcf
 
     root.mkdir(parents=True, exist_ok=True)
@@ -149,6 +150,8 @@ def build_observed(
     for analysis_id, rows in sorted(splice_rows().items()):
         if ids is not None and analysis_id not in ids:
             continue
+        omit = (left_out or {}).get(analysis_id, frozenset())
+        rows = [r for r in rows if r.alid not in omit]
         lines = [
             f"{r.chrom}\t{r.pos}\t{(names or {}).get((analysis_id, r.alid), '.')}\t{r.ref}"
             f"\t{r.alt}\t.\tPASS\t.\tES:SE:AF\t{_cell(analysis_id, i, r, se)}\n"
@@ -179,13 +182,14 @@ def build_published(
     root: Path, ids: tuple[str, ...] | None = None,
     names: Mapping[tuple[str, str], str] | None = None, on_rsid_conflict: str = "refuse",
     *, se: SeOf | None = None, residual: bool = False,
+    left_out: Mapping[str, frozenset[str]] | None = None,
 ) -> Path:
     """The release a splice reads: completed, clumped, with Rho and an Indexed Subset; of
     `ids` only, named by `names`, for the equivalence test's R_B and R_union (§8a); its
     SEs `se`'s, and its `se` plan `int8_residual` where `residual` (`residual_se`)."""
     release = root / "release.opengwasdb"
     with residual_se() if residual else nullcontext():
-        observed = build_observed(root / "observed", ids, names, on_rsid_conflict, se)
+        observed = build_observed(root / "observed", ids, names, on_rsid_conflict, se, left_out)
         complete_hybrid_store(
             observed, release, PanelSource(completion_panel(root / "ld_panel"), ancestry="EUR"),
             CompletionOptions(min_cor=0.0, release_id="splice-rel"),

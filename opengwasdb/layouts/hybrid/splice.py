@@ -80,6 +80,7 @@ from opengwasdb.layouts.hybrid.splice_add import (
     plan_add,
     recorded_disputes,
     refuse_fallback,
+    source_disputes,
     union_axis,
 )
 from opengwasdb.layouts.hybrid.splice_se import (
@@ -480,6 +481,7 @@ def _union(path: Path, shared_map: IndexMap, side: AddSide) -> dict[str, Any]:
     merged = _as_refusal(
         lambda: merge_axes(
             path, side.path, union, disputed=recorded_disputes(open_store(side.path)),
+            source_disputed=source_disputes(open_store(path)),
             refuse=side.pins.values["rsid_conflict_policy"] == "refuse",
         )
     )
@@ -1368,6 +1370,7 @@ def _write_union_axis(plan: SplicePlan, staged: Path) -> None:
                       plan.added_alids)
     merged = _as_refusal(lambda: merge_axes(
         plan.source, plan.add.path, union, disputed=recorded_disputes(open_store(plan.add.path)),
+        source_disputed=source_disputes(open_store(plan.source)),
         refuse=plan.add.pins.values["rsid_conflict_policy"] == "refuse",
     ))
     if tuple(merged.changes) != plan.name_changes:

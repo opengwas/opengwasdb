@@ -399,18 +399,20 @@ def test_new_variants_join_the_axis_in_its_order(
 
 
 def test_names_at_the_merge(replaced: dict[str, Any]) -> None:
-    """§7: a variant new to the release takes the Increment's name; a SOURCE blank stays
-    blank against an Increment name, and is listed."""
+    """§7: a variant new to the release takes the Increment's name; a SOURCE blank no
+    dispute of SOURCE's build reached takes the Increment's name too, as the union does,
+    and is listed as a change; none is kept blank."""
     from opengwasdb.store import open_store
 
     new, blank = (alid for alid in NAMED)
     with closing(open_store(replaced["path"]).variant_axis(aliases=False)) as axis:
         names = {record.alid: record.rsid for record in axis.records()}
     assert names[new] == NAMED[new]
-    assert names[blank] is None
-    assert replaced["report"]["names"]["kept_blank"] == [
-        {"alid": blank, "increment": NAMED[blank]}
-    ]
+    assert names[blank] == NAMED[blank]
+    assert replaced["report"]["names"]["kept_blank"] == []
+    assert {"alid": blank, "field": "rsid", "before": None, "after": NAMED[blank],
+            "increment": NAMED[blank], "reason": "only the Increment's sources named it"
+            } in replaced["report"]["names"]["changed"]
 
 
 def test_rho_carries_the_kept_pairs_and_records_the_overflow_only_added(
@@ -673,17 +675,19 @@ def _renamed(release: Path, directory: Path, names: dict[str, str | None]) -> Pa
     return copy
 
 
-@pytest.mark.parametrize("case", ["kept blank named", "new name withheld", "unchanged named"])
+@pytest.mark.parametrize("case", ["source blank left blank", "new name withheld",
+                                  "unchanged named"])
 def test_the_proof_holds_every_row_to_section_7s_names(
     replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
     case: str,
 ) -> None:
-    """A SOURCE blank the Increment names stays blank; a variant only the Increment
-    holds takes its name; a row neither names stays unnamed. Each written otherwise is
-    refused, unchanged rows and Increment-only rows included."""
+    """A SOURCE blank the Increment names, no dispute of SOURCE's reaching it, takes the
+    Increment's name; a variant only the Increment holds takes its name; a row neither
+    names stays unnamed. Each written otherwise is refused, unchanged rows and
+    Increment-only rows included."""
     new, blank = (alid for alid in NAMED)
     unnamed = panel_rows()[20].alid
-    names = {"kept blank named": {blank: NAMED[blank]}, "new name withheld": {new: None},
+    names = {"source blank left blank": {blank: None}, "new name withheld": {new: None},
              "unchanged named": {unnamed: "rs1"}}[case]
     copy = _renamed(replaced["path"], tmp_path, names)
     plan = plan_splice(splice_seed, add=splice_increment, drop=["a"])
@@ -787,6 +791,21 @@ def test_an_attested_legacy_add_publishes_and_records_the_attestation_as_such(
     # SOURCE recorded no disputes: the Increment's are kept, their key count unknown.
     assert provenance["build_inputs"]["rsid_disputes"] == {
         "n_keys": None, "alids": [legacy["disputed"]]}
+
+
+def test_a_legacy_sources_blank_stays_blank_against_an_increment_name(
+    legacy: dict[str, Any]
+) -> None:
+    """A SOURCE that records no disputes (built before #522) cannot say whether its blank
+    was a withheld dispute or a variant no source named, so its blank stays blank against
+    the Increment's name, listed, never filled (§7)."""
+    from opengwasdb.store import open_store
+
+    blank = list(NAMED)[1]
+    with closing(open_store(legacy["path"]).variant_axis(aliases=False)) as axis:
+        names = {record.alid: record.rsid for record in axis.records()}
+    assert names[blank] is None
+    assert legacy["report"]["names"]["kept_blank"] == [{"alid": blank, "increment": NAMED[blank]}]
 
 
 def test_an_attested_legacy_add_is_proven_again_over_its_attestation(
@@ -964,7 +983,7 @@ def test_the_proof_refuses_a_source_name_kept_where_the_increment_recorded_a_dis
     source = _renamed(splice_seed, tmp_path / "s", {alid: "rs555"})
     increment = _edited_one(splice_increment, tmp_path / "i", "manifest.json", disputed)
     plan = plan_splice(source, add=increment, drop=["a"])
-    assert {c["alid"] for c in plan.name_changes} == {alid}
+    assert {c["alid"] for c in plan.name_changes if c["after"] is None} == {alid}
     kept = _renamed(replaced["path"], tmp_path / "kept", {alid: "rs555"})
     found = list(splice_proof._prove_names(plan, kept))
     assert len(found) == 1 and found[0].startswith(f"names: {alid}"), found

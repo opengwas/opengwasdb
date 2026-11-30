@@ -31,7 +31,7 @@ from opengwasdb.layouts.hybrid.splice import (
     kept_pairs,
     spliced_spaces,
 )
-from opengwasdb.layouts.hybrid.splice_add import recorded_disputes
+from opengwasdb.layouts.hybrid.splice_add import recorded_disputes, source_disputes
 from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.guard import CellSpaces, ReleaseIdentity
@@ -537,11 +537,9 @@ def _overflow_reader(release: Path) -> Any:
 
 
 def _prove_names(plan: SplicePlan, staged: Path) -> Iterator[str]:
-    """Every spliced row's rsID and `source_alid` against §7's result, from each
-    release's own record and the Increment's withholding list, not from the merge that
-    wrote them: a row only one release holds keeps that release's; a row both hold keeps
-    SOURCE's name unless the Increment names it otherwise or its dispute reached it, then
-    is blank, and keeps SOURCE's blank; a `source_alid` the two disagree on is none."""
+    """Every spliced row's rsID and `source_alid` against ADR 0109 §7's table, read row by
+    row from each release's own record and each build's dispute record, never from the
+    merge that wrote them (`_table_name`, `_table_source_alid`)."""
     expected = _expected_names(plan)
     with closing(open_store(staged).variant_axis(aliases=False)) as axis:
         for record in axis.records():
@@ -562,7 +560,8 @@ def _expected_names(plan: SplicePlan) -> list[tuple[str, str | None]]:
         for row, held in _named_rows(path, image):
             sides[row][side] = held
     withheld = set() if plan.add is None else recorded_disputes(open_store(plan.add.path))
-    return [_section_7(theirs, mine, withheld) for theirs, mine in sides]
+    source_withheld = source_disputes(open_store(plan.source))
+    return [_section_7(theirs, mine, withheld, source_withheld) for theirs, mine in sides]
 
 
 def _named_rows(path: Path, image: np.ndarray) -> Iterator[tuple[int, tuple[str, str, Any]]]:
@@ -574,19 +573,41 @@ def _named_rows(path: Path, image: np.ndarray) -> Iterator[tuple[int, tuple[str,
                     record.alid, record.rsid or "", record.source_alid or None)
 
 
-def _section_7(theirs: Any, mine: Any, withheld: AbstractSet[str]) -> tuple[str, Any]:
+def _section_7(theirs: Any, mine: Any, withheld: AbstractSet[str],
+               source_withheld: AbstractSet[str] | None) -> tuple[str, Any]:
     if theirs is None or mine is None:
         _, name, source_alid = theirs if theirs is not None else mine
         return name, source_alid
-    return _kept_name(theirs[0], theirs[1], mine[1], withheld), (
-        theirs[2] if theirs[2] == mine[2] else None)
+    return (_table_name(theirs[0], theirs[1], mine[1], withheld, source_withheld),
+            _table_source_alid(theirs[2], mine[2]))
 
 
-def _kept_name(alid: str, before: str, offered: str, withheld: AbstractSet[str]) -> str:
-    """SOURCE's name where the Increment names it the same, or leaves it blank and no
-    dispute of its reached it; blank otherwise, and a SOURCE blank stays blank (§7)."""
-    keeps = offered == before or (not offered and alid not in withheld)
-    return before if before and keeps else ""
+def _table_name(alid: str, source: str, increment: str, withheld: AbstractSet[str],
+                source_withheld: AbstractSet[str] | None) -> str:
+    """ADR 0109 §7's table for a row both releases hold, one row of it per branch: both
+    name it, the same name stands and two names are withheld; only SOURCE names it, its
+    name stands unless the Increment's build recorded a dispute reaching it; only the
+    Increment names it, its name stands unless SOURCE's build recorded a dispute reaching
+    it, or SOURCE records no disputes at all (its blank may be one); neither, blank."""
+    if source and increment:
+        return source if source == increment else ""
+    if source:
+        return "" if alid in withheld else source
+    return increment if increment and _no_source_dispute(alid, source_withheld) else ""
+
+
+def _no_source_dispute(alid: str, source_withheld: AbstractSet[str] | None) -> bool:
+    """Whether SOURCE's build recorded its disputes and none reached `alid`: only then is
+    its blank one no SOURCE source named (§7)."""
+    return source_withheld is not None and alid not in source_withheld
+
+
+def _table_source_alid(source: str | None, increment: str | None) -> str | None:
+    """ADR 0109 §7's `source_alid` for a row both releases hold: the one either holds,
+    none only where both hold one and they differ (collided, ADR 0105 §8)."""
+    if source is None or increment is None:
+        return source if increment is None else increment
+    return source if source == increment else None
 
 
 def _prove_rho(plan: SplicePlan, staged: Path) -> Iterator[str]:

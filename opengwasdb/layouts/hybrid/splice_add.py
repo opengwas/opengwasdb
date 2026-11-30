@@ -349,12 +349,14 @@ class MergedAxis:
 
 
 def merge_axes(
-    source: Path, increment: Path, union: UnionAxis, *, disputed: frozenset[str], refuse: bool
+    source: Path, increment: Path, union: UnionAxis, *, disputed: frozenset[str],
+    source_disputed: frozenset[str] | None, refuse: bool,
 ) -> MergedAxis:
     """Each row of the union axis, named as §7's table says: decided per ALID from each
-    release's final name and the Increment's record of the variants its disputes reached
-    (`disputed`). Under `refuse`, two names for one variant are refused, as the union
-    build would refuse them."""
+    release's final name and each build's record of the variants its disputes reached
+    (`disputed`, the Increment's; `source_disputed`, SOURCE's, None where SOURCE records
+    none). Under `refuse`, two names for one variant are refused, as the union build would
+    refuse them."""
     from opengwasdb.variants.normalise import CanonicalVariant
 
     rows: list[list[Any]] = [[None, None] for _ in range(union.n_after)]
@@ -369,22 +371,23 @@ def merge_axes(
         held = theirs if theirs is not None else mine
         merged.variants.append(CanonicalVariant(held.chromosome, held.position,
                                                 held.effect_allele, held.other_allele))
-        name = _merged_name(theirs, mine, held.alid in disputed, refuse, merged)
+        name = _merged_name(theirs, mine, held.alid in disputed, refuse, merged,
+                            source_disputed)
         if name:
             merged.rsids[held.alid] = name
         merged.source_alids.append(_merged_source_alid(theirs, mine, merged))
     return merged
 
 
-def _merged_name(theirs: Any, mine: Any, disputed: bool, refuse: bool, merged: MergedAxis) -> str:
+def _merged_name(theirs: Any, mine: Any, disputed: bool, refuse: bool, merged: MergedAxis,
+                 source_disputed: frozenset[str] | None) -> str:
     """One row's name (§7's table); a change from SOURCE's, and a SOURCE blank kept
     against an Increment name, are listed on `merged`."""
     if theirs is None or mine is None:
         return _name(_held(theirs, mine))
     before, offered = _name(theirs), _name(mine)
     if not before:
-        _kept_blank(theirs.alid, offered, merged)
-        return ""
+        return _source_blank(theirs.alid, offered, source_disputed, merged)
     if offered == before or not (offered or disputed):
         return before
     reason = _withheld(theirs.alid, before, offered, refuse)
@@ -402,10 +405,21 @@ def _name(record: Any) -> str:
     return str(record.rsid or "")
 
 
-def _kept_blank(alid: str, offered: str, merged: MergedAxis) -> None:
-    """A SOURCE blank stays blank against an Increment name, and is listed (§7)."""
-    if offered:
+def _source_blank(alid: str, offered: str, source_disputed: frozenset[str] | None,
+                  merged: MergedAxis) -> str:
+    """A SOURCE blank against the Increment's name (§7). A blank against a name is no
+    conflict: where SOURCE's build recorded no dispute reaching the variant, no SOURCE
+    source named it, and the Increment's name stands, as a union build's harvest takes it;
+    listed as a change. Where SOURCE recorded one, or records none at all (a release built
+    before #522, whose blanks cannot be told apart), the blank stays, and is listed."""
+    if not offered:
+        return ""
+    if source_disputed is None or alid in source_disputed:
         merged.kept_blanks.append({"alid": alid, "increment": offered})
+        return ""
+    merged.changes.append({"alid": alid, "field": "rsid", "before": None, "after": offered,
+                           "increment": offered, "reason": "only the Increment's sources named it"})
+    return offered
 
 
 def _withheld(alid: str, before: str, offered: str, refuse: bool) -> str:
@@ -422,12 +436,20 @@ def _withheld(alid: str, before: str, offered: str, refuse: bool) -> str:
 
 
 def _merged_source_alid(theirs: Any, mine: Any, merged: MergedAxis) -> str | None:
-    """One row's `source_alid`: none where the two releases disagree, the sidecar's
-    collided state (ADR 0105 §8)."""
+    """One row's `source_alid` (§7): the one either release holds; none only where both
+    hold one and the two differ, the sidecar's collided state (ADR 0105 §8). A value
+    against none is no collision: the release that observed the variant names its source,
+    as a union build does, and a change from SOURCE's none is listed."""
     if theirs is None or mine is None:
         return _source_alid(_held(theirs, mine))
-    if _source_alid(theirs) == _source_alid(mine):
-        return _source_alid(theirs)
+    before, offered = _source_alid(theirs), _source_alid(mine)
+    if offered is None or before == offered:
+        return before
+    if before is None:
+        merged.changes.append({"alid": theirs.alid, "field": "source_alid", "before": None,
+                               "after": offered, "increment": offered,
+                               "reason": "only the Increment's sources observed it"})
+        return offered
     merged.changes.append({"alid": theirs.alid, "field": "source_alid",
                            "before": theirs.source_alid, "after": None,
                            "increment": mine.source_alid,
@@ -437,6 +459,16 @@ def _merged_source_alid(theirs: Any, mine: Any, merged: MergedAxis) -> str | Non
 
 def _source_alid(record: Any) -> str | None:
     return record.source_alid or None
+
+
+def source_disputes(source: OpenGWASDBStore) -> frozenset[str] | None:
+    """The variants SOURCE's build recorded a dispute reaching (§7, spec §2c), or None
+    where SOURCE records none: a release built before #522, whose blanks cannot be told
+    apart (a withheld dispute or a variant no source named)."""
+    disputes = source.manifest.provenance.get(BUILD_INPUTS, {}).get("rsid_disputes")
+    if not isinstance(disputes, Mapping) or not isinstance(disputes.get("alids"), list):
+        return None
+    return frozenset(disputes["alids"])
 
 
 def recorded_disputes(increment: OpenGWASDBStore) -> frozenset[str]:
