@@ -5,11 +5,20 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from opengwasdb import admission
-from opengwasdb.admission.rules import AnalysisRules
+from opengwasdb.admission.rules import AdmissionCounts, AnalysisRules, Reason
+from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations
+from opengwasdb.build.eaf_orientation import (
+    EafOrientationReport,
+    apply_orientation_evidence,
+    sample_column,
+    site_hashes,
+    verify_eaf_orientation,
+)
 from opengwasdb.build.effect_consistency import (
     ConsistencySkip,
     apply_consistency_evidence,
@@ -44,7 +53,8 @@ from opengwasdb.model.analyses import (
     write_analyses,
 )
 from opengwasdb.model.enums import EafOrientationOutcome, EafScope, coverage_for_layout
-from opengwasdb.readers.interface import StreamTally
+from opengwasdb.readers.interface import StreamTally, undeclared_rows
+from opengwasdb.readers.orientation import swap_one
 from opengwasdb.readers.rows import ReaderBatch
 from opengwasdb.store.arrays import compressor
 from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
@@ -64,7 +74,10 @@ from opengwasdb.variants import (
     write_variant_axis,
 )
 from opengwasdb.variants.assembly_gaps import site_arrays
+from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS
 from opengwasdb.variants.routing import SourceKey, collapse_duplicates, union_names
+from opengwasdb.variants.routing.cpra import SettledRows, settle_rows
+from opengwasdb.variants.routing.keys import folded_site, split_raw_site_key
 from opengwasdb.variants.rsid import RsidConflictPolicy
 
 #: What the rsid harvest's refusal calls this build (ADR 0066).
@@ -128,6 +141,10 @@ class AnalysisSource:
     se_divisor: float
     batches: Sequence[ReaderBatch]
     tally: StreamTally
+    #: Whether its reader declares every row's `ref` the reference
+    #: (`interface.reader_declaration`), which a 0.4.0 build settles its sites under
+    #: (#517); None where the reader does not say, which a 0.4.0 build refuses.
+    declared: bool | None = None
 
 
 def build_dense_observed_store(
@@ -142,6 +159,7 @@ def build_dense_observed_store(
     overwrite: bool = False,
     association_coverage: AssociationCoverage | str = AssociationCoverage.GWAS,
     admission_record: str | Path | None = None,
+    cpra: CpraBuild | None = None,
 ) -> DenseBuildResult:
     """Write a Dense Observed-Only Store Release from its Analyses' associations.
 
@@ -153,6 +171,11 @@ def build_dense_observed_store(
     Admission gate, which writes ``admission_record`` (beside the Store unless
     named, #357), and logs there the rows its reader left out as malformed
     (#365).
+
+    ``cpra``, a 0.4.0 build's verified Byte Genome (`open_cpra_build`, #517), keys the
+    release by CPRA and signs it for ALT: each site the admitted rows name is settled
+    once (`settle_rows`), a row whose site forms none is dropped under its reason, and
+    two spellings that meet at one CPRA are resolved as duplicates (spec §4.0).
     """
     coverage = coverage_for_layout(association_coverage, PrimaryStorageLayout.DENSE)
 
@@ -161,27 +184,23 @@ def build_dense_observed_store(
     out = Path(output_path)
     with OpenGWASDBStore.staging(out, overwrite=overwrite) as staged:
         directory = admission.admission_record_for(out, admission_record)
-        records, rsid_by_alid = _admitted_records(sources, directory, reference_assembly)
+        admitted = _admitted_records(sources, directory, reference_assembly, cpra)
+        records = admitted.records
         variants = _collect_variants(records)
         analyses = _collect_analyses(records, sources)
         z, se, eaf, left_out = _stored_grid(records, variants, analyses, sources)
+        analyses, orientation = _orient_analyses(variants, analyses, eaf, cpras=cpra is not None)
 
         # The encoding plan is decided once, here, and read back from the
         # manifest by everything downstream (ADR 0037, issue #119).
         encoding, coefficients = _decide_encoding(z, se, eaf, chunk_shape)
         _write_manifest(
-            staged,
-            store_id,
-            release_id,
-            reference_assembly,
-            records,
-            (len(variants), len(analyses)),
-            chunk_shape,
-            dtype,
-            encoding,
-            coverage,
+            staged, store_id, release_id, reference_assembly, records,
+            (len(variants), len(analyses)), chunk_shape, dtype, encoding, coverage,
+            None if cpra is None else cpra.declared(admitted.counts),
+            eaf_orientation=_eaf_provenance(records, orientation),
         )
-        _write_unlifted_axis(staged.path, variants, rsid_by_alid)
+        _write_unlifted_axis(staged.path, variants, admitted.rsid_by_alid, cpras=cpra is not None)
         _write_zarr(staged, (z, se, eaf), coefficients, chunk_shape, encoding)
         build_top_hit_indexes(staged.path, encoding=encoding)
         write_analyses_tsv(
@@ -191,12 +210,18 @@ def build_dense_observed_store(
 
 
 def _write_unlifted_axis(
-    store: Path, variants: list[CanonicalVariant], rsid_by_alid: Mapping[str, str]
+    store: Path, variants: list[CanonicalVariant], rsid_by_alid: Mapping[str, str],
+    *, cpras: bool,
 ) -> None:
     """The Variant Axis of a build that lifts nothing: each source names its rows on the
     release's own assembly, so a row's `source_alid` is its own ALID, as every build
-    writes an unlifted row's (#470; `build_vcf` takes the routing's, which a lift moves)."""
-    write_variant_axis(store, variants, rsid_by_alid, [variant.alid for variant in variants])
+    writes an unlifted row's (#470; `build_vcf` takes the routing's, which a lift moves).
+    A 0.4.0 axis (``cpras``) is keyed by CPRA, each row its own `source_cpra`, with no
+    rsid (#524)."""
+    write_variant_axis(
+        store, variants, rsid_by_alid, [variant.alid for variant in variants],
+        series=CPRA_AXIS if cpras else ALID_AXIS,
+    )
 
 
 def _stored_grid(
@@ -263,9 +288,22 @@ def _records_of(source: AnalysisSource) -> list[NormalisedAssociation]:
     return records
 
 
+@dataclass(frozen=True)
+class _Admitted:
+    """The records Admission keeps, the names they give their variants, and the Admission
+    Record's counts by Analysis, which a 0.4.0 manifest restates (#517)."""
+
+    records: list[NormalisedAssociation]
+    rsid_by_alid: dict[str, str]
+    counts: Mapping[str, AdmissionCounts]
+
+
 def _admitted_records(
-    sources: Sequence[AnalysisSource], directory: Path, reference_assembly: str
-) -> tuple[list[NormalisedAssociation], dict[str, str]]:
+    sources: Sequence[AnalysisSource],
+    directory: Path,
+    reference_assembly: str,
+    cpra: CpraBuild | None = None,
+) -> _Admitted:
     """The records each Analysis's Admission gate keeps, in source order, as
     their sources give them, and the names those records give their variants
     (`_harvested_names`). Their SEs are standardised where the grid is judged
@@ -278,8 +316,15 @@ def _admitted_records(
     Analysis's records for one variant resolve as routing resolves an axis's
     (`collapse_duplicates`): agreeing ones collapse to the first, conflicting ones
     are all dropped and logged.
+
+    On a 0.4.0 build (``cpra``) every record's site is settled once, and after a row's
+    gate has judged it (its position first, #410), a row whose site forms no CPRA under
+    its own declaration is dropped under its reason; the rest are re-keyed by CPRA and
+    signed for ALT before their duplicates are resolved, so two spellings of one variant
+    meet (spec §4.0). No source's rsid is read for a 0.4.0 release (#524).
     """
     records, positions = _gathered(sources)
+    settled = None if cpra is None else _settled(sources, records, cpra)
     record_ = admission.AdmissionRecord.open(
         directory, [source.analysis.analysis_id for source in sources], command="build-dense"
     )
@@ -288,11 +333,27 @@ def _admitted_records(
         with record_.gate(source.rules.judging_positions_on(reference_assembly)) as gate:
             gate.streamed(source.tally)
             if at:
-                keep[at] = _admitted(records, at, gate)
-    record_.finish()
+                keep[at] = _admitted(records, at, gate, settled)
+    counts = record_.finish().counts
     kept_at = np.flatnonzero(keep).tolist()
-    names = _harvested_names(sources, records, kept_at)
-    return [records[i] for i in kept_at], names
+    names = {} if cpra is not None else _harvested_names(sources, records, kept_at)
+    return _Admitted([records[i] for i in kept_at], names, counts)
+
+
+def _settled(
+    sources: Sequence[AnalysisSource], records: list[NormalisedAssociation], cpra: CpraBuild
+) -> SettledRows:
+    """Every record's site settled to its CPRA (`settle_rows`), each under its reader's
+    declaration; a reader that gives none is refused (`UndeclaredRows`, #517)."""
+    sites: list[SourceKey] = []
+    declared: list[bool] = []
+    for source in sources:
+        own = _source_sites(source)
+        sites.extend(own)
+        declared.extend([bool(source.declared)] * len(own))
+    if len(sites) != len(records):
+        raise ValueError(f"{len(sites)} source sites for {len(records)} records")
+    return settle_rows(sites, [r.variant.alid for r in records], declared, cpra.genome)
 
 
 def _harvested_names(
@@ -346,15 +407,74 @@ def _gathered(
     return records, positions
 
 
+def _source_sites(source: AnalysisSource) -> list[SourceKey]:
+    """Each of ``source``'s rows as its source site: the chromosome and position its ALID
+    is at, and its alleles as its reader spells them (`folded_site`). A reader that
+    declares nothing of its rows is refused (`UndeclaredRows`, #517)."""
+    rows = [
+        (alid, ref, alt)
+        for batch in source.batches
+        for alid, ref, alt in zip(
+            batch.alid.tolist(), batch.ref.tolist(), batch.alt.tolist(), strict=True
+        )
+    ]
+    if source.declared is None and rows:
+        raise undeclared_rows(f"Analysis {source.analysis.analysis_id}'s reader", rows[0][0])
+    return [
+        folded_site((alid.split(":")[0], int(alid.split(":")[1]), ref, alt))
+        for alid, ref, alt in rows
+    ]
+
+
 def _admitted(
-    records: list[NormalisedAssociation], positions: list[int], gate: admission.Gate
+    records: list[NormalisedAssociation],
+    positions: list[int],
+    gate: admission.Gate,
+    settled: SettledRows | None = None,
 ) -> np.ndarray:
     """Which of one Analysis's records, at ``positions``, its gate and its
-    duplicates' resolution keep."""
+    duplicates' resolution keep; on a 0.4.0 build (``settled``), only those whose site
+    forms a CPRA, each then re-keyed by it and signed for ALT in ``records``."""
     keep = gate.source_rows(_source_rows([records[i] for i in positions]))
+    if settled is not None:
+        keep[keep] = _formed(records, positions, keep, gate, settled)
     kept = [position for position, judged in zip(positions, keep.tolist(), strict=True) if judged]
     keep[keep] = _resolved_duplicates([records[i] for i in kept], gate)
     return keep
+
+
+def _formed(
+    records: list[NormalisedAssociation],
+    positions: list[int],
+    keep: np.ndarray,
+    gate: admission.Gate,
+    settled: SettledRows,
+) -> np.ndarray:
+    """Of the kept records at ``positions``, those whose site forms a CPRA under their own
+    declaration, each replaced in ``records`` by its CPRA's, its z negated and its EAF
+    complemented where `settle_rows` flips it (spec §5); each of the rest is dropped by
+    ``gate`` under its reason (spec §4.0), named by its source site."""
+    judged = [position for position, kept in zip(positions, keep.tolist(), strict=True) if kept]
+    formed = np.array([settled.cpra[i] is not None for i in judged], dtype=bool)
+    by_reason: dict[Reason, list[str]] = {}
+    for i in judged:
+        cpra = settled.cpra[i]
+        if cpra is None:
+            by_reason.setdefault(Reason(str(settled.reason[i])), []).append(settled.key(i))
+        else:
+            records[i] = _signed_for_alt(records[i], cpra, flip=bool(settled.flip[i]))
+    for reason, keys in by_reason.items():
+        gate.unplaced(reason, keys)
+    return formed
+
+
+def _signed_for_alt(
+    record: NormalisedAssociation, cpra: str, *, flip: bool
+) -> NormalisedAssociation:
+    """``record`` keyed by its ``cpra``, its z negated and its EAF complemented where
+    ``flip`` (spec §5: its reader signed it for its A1, and its A1 is REF)."""
+    z, eaf = swap_one(flip, record.z, record.eaf)
+    return replace(record, variant=CanonicalVariant(*split_raw_site_key(cpra)), z=z, eaf=eaf)
 
 
 def _resolved_duplicates(records: list[NormalisedAssociation], gate: admission.Gate) -> np.ndarray:
@@ -474,13 +594,7 @@ def _collect_variants(records: list[NormalisedAssociation]) -> list[CanonicalVar
 
 
 def _eaf_columns(reports_frequencies: bool) -> tuple[str, str]:
-    """`eaf_scope` and `eaf_orientation` for one Analysis of a general source.
-
-    `unverified`, never `passed`: this builder takes records straight from a
-    source and has no reference panel to check an orientation against, and a
-    frequency column that has never been checked is indistinguishable from one
-    reported against the other allele (spec §9.1, issue #115).
-    """
+    """Frequency scope and the legacy build's orientation outcome."""
     if not reports_frequencies:
         return EafScope.ABSENT.value, ""
     return EafScope.ASSOCIATION.value, EafOrientationOutcome.UNVERIFIED.value
@@ -522,6 +636,9 @@ def _write_manifest(
     dtype: str,
     encoding: StoreEncoding,
     association_coverage: AssociationCoverage,
+    cpra: CpraDeclarations | None = None,
+    *,
+    eaf_orientation: dict[str, Any],
 ) -> None:
     manifest = observed_only_release_manifest(
         PrimaryStorageLayout.DENSE,
@@ -533,18 +650,7 @@ def _write_manifest(
         provenance={
             "builder": "opengwasdb.v0.1_dense_observed",
             "source_record_count": len(records),
-            "eaf_orientation": {
-                "analyses": [
-                    {
-                        "analysis_id": analysis_id,
-                        "outcome": EafOrientationOutcome.UNVERIFIED.value,
-                        "note": "general Dense source supplied no orientation reference",
-                    }
-                    for analysis_id in sorted(
-                        {record.analysis_id for record in records if record.eaf is not None}
-                    )
-                ]
-            },
+            "eaf_orientation": eaf_orientation,
             "dense": {
                 **dense_provenance_block(shape, hint=chunk_shape, se_dtype=encoding.se.dtype),
                 "top_hit_thresholds": list(TOP_HIT_THRESHOLDS),
@@ -555,8 +661,44 @@ def _write_manifest(
                 },
             },
         },
+        cpra=cpra,
     )
     staged.write_manifest(manifest)
+
+
+def _orient_analyses(
+    variants: Sequence[CanonicalVariant], analyses: list[Analysis], eaf: np.ndarray,
+    *, cpras: bool,
+) -> tuple[list[Analysis], EafOrientationReport | None]:
+    """Sample and check the admitted ALT frequencies the 0.4 grid will store (§9.1)."""
+    if not cpras:
+        return analyses, None
+    keys = [variant.alid for variant in variants]
+    hashes = site_hashes(keys)
+    observations = {}
+    for col, analysis in enumerate(analyses):
+        column = eaf[:, col]
+        rows = np.flatnonzero(np.isfinite(column))
+        observations[analysis.analysis_id] = sample_column(rows, column[rows], keys, hashes)
+    report = verify_eaf_orientation(observations, keys_are_cpras=True)
+    return apply_orientation_evidence(analyses, report), report
+
+
+def _eaf_provenance(
+    records: Sequence[NormalisedAssociation], report: EafOrientationReport | None,
+) -> dict[str, Any]:
+    if report is not None:
+        return report.provenance()
+    return {
+        "analyses": [
+            {
+                "analysis_id": analysis_id,
+                "outcome": EafOrientationOutcome.UNVERIFIED.value,
+                "note": "general Dense source supplied no orientation reference",
+            }
+            for analysis_id in sorted({row.analysis_id for row in records if row.eaf is not None})
+        ],
+    }
 
 
 def _write_zarr(

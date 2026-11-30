@@ -16,7 +16,7 @@ import itertools
 import logging
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -35,6 +35,7 @@ from opengwasdb.readers.interface import (
 )
 from opengwasdb.readers.registry import SourceSpec, open_source
 from opengwasdb.variants.assembly_gaps import grch38
+from opengwasdb.variants.routing.keys import SourceKey
 from opengwasdb.variants.routing.names import SiteNames
 from opengwasdb.variants.windows import (
     DEFAULT_MAP_SPILL_RECORDS,
@@ -793,7 +794,7 @@ def materialize_site_union(
             if rsid:
                 ranked.append((spec.rank, site, rsid, key[0]))
     ranked.sort()
-    outside = _off_sequence(tuples_by_assembly.get("hg38", set()))
+    outside = off_sequence_sites(tuples_by_assembly.get("hg38", set()))
     if outside:
         tuples_by_assembly["hg38"] -= outside
     return tuples_by_assembly, _site_names(ranked, tuples_by_assembly, outside)
@@ -821,7 +822,9 @@ def _site_names(
     return SiteNames(rsid_by_site, hg19_names)
 
 
-def _off_sequence(sites: set[tuple[str, int, str, str]]) -> set[tuple[str, int, str, str]]:
+def off_sequence_sites(
+    sites: Collection[SourceKey],
+) -> set[SourceKey]:
     """The GRCh38 ``sites`` GRCh38 has no sequence at: one in an assembly gap or past its
     contig's end names no variant, and Admission drops its rows (#410), so the union
     gives it no place on an axis."""

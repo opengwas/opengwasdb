@@ -64,12 +64,28 @@
   `(rank, site)` order. The EAF orientation check is ALT-oriented: the release's
   frequencies are correlated as they are, with each other and with the Reference EAF's
   frequency of each CPRA's ALT (spec §9.1). Every row is admitted or dropped under its
-  own reader's declaration; a reader that gives none is refused, by name, so a
-  harmonised GWAS-SSF source is refused on 0.4.0 until its rows carry `hm_code`
-  declarations in Pass 2. **Temporary (epic #525):** without `--byte-genome` the build
+  own reader's declaration; a reader that gives none is refused, by name. A harmonised
+  GWAS-SSF file says each Pass 2 row's own, by its `hm_code` (10 or 11 declare its
+  `other_allele` the reference, any other code nothing): `SourceRow.declared` and
+  `ReaderAssociation.declared` carry it on the per-row reader, `columnar.Columns` on the
+  columns, and `interface.batched` onto the batch, a row that says nothing kept as None
+  and refused (`DeclaredReference.by_row`, `said_by_row`). **Temporary (epic #525):** without `--byte-genome` the build
   writes 0.3.0 as before, byte for byte; this is a recorded deviation from spec §21.3
   and §2, and the epic's last engine slice retires 0.3.0 writing and makes the option
-  required. The Hybrid, Ragged and association-TSV builders do not take it yet.
+  required.
+- **`build-dense --byte-genome PATH` writes format 0.4.0 (issue #517, spec §4.0).**
+  The genome is verified before a source is read, and `--reference-assembly` must then
+  be GRCh38. After each row's gate has judged it (its position first), every site the
+  rows name is settled once through the core's owner
+  (`variants.routing.cpra.settle_rows`, over `settle_placement`), each row under its
+  own reader's declaration (an association TSV declares none, so REF is the genome's
+  and an indel forms nothing); a row whose site forms no CPRA is dropped under its
+  `admission/17` reason, and the rest are re-keyed by CPRA and signed for ALT before
+  their duplicates are resolved, so two spellings of one variant meet. Each row is its
+  own `source_cpra`; the manifest declares the three 0.4.0 entries. The release checks
+  ALT frequencies against peer consensus when at least three Analyses carry EAF and
+  records the result (§9.1). Without the option it writes 0.3.0 as before (the same
+  temporary switch).
 - **A CPRA build lifts an indel by its span (issue #517, ADR 0108 §3).**
   `span_lift.project_indel_span` places an indel's REF span in one chain block, both
   ends, reverse-complements it on a reverse-strand block and re-anchors it on the base
@@ -95,6 +111,54 @@
 - **`variants.axis.alid_record`** narrows ogquery's `VariantRecord | CpraVariantRecord`
   to the 0.3 series' record at each caller that reads an ALID, refusing a 0.4.0 record
   (`NotAnAlidRecord`) rather than reading a CPRA as one.
+- **Variant Reference version 2 is written and read (issue #517, spec §4.0).** An input whose first
+  line is `#opengwasdb-variant-reference	2` (`reference.CPRA_MARKER`) keys every row by a
+  CPRA: an artifact's columns are version 1's with `alid` as `cpra` and `a1`, `a2` as
+  `ref`, `alt`, and no `rsid`; a plain list holds one CPRA a line. Each key must be well
+  formed and normal by shape (`ogquery.cpra_query.parse_cpra`), or the input is refused
+  naming its row; an SNV keeps its REF:ALT order. `read_variant_reference`,
+  `iter_reference_alids` and `require_reference_version` take `cpras`: a 0.4.0 build
+  reads version 2 alone and refuses version 1 and an undeclared input (a plain list or
+  a Store Variant Table) as `UnsupportedReferenceVersion`; a 0.3 build refuses version
+  2. `extract-variant-reference --byte-genome` writes the settled source routes with
+  `reoriented_keys` naming the source effects that are REF. Extraction regroups settled
+  sites in disk-backed windows so indels shifted across source windows share one artifact
+  row. A completed V2 artifact replaces the destination atomically, preserving any
+  existing reference if extraction fails. Dense VCF and Hybrid verify routes against
+  their own source declarations and validate every retained supplied key against the
+  Byte Genome, including panel rows with no source observation. Hybrid also checks the
+  recorded axis on checkpoint resume.
+- **`build-hybrid --byte-genome PATH` writes format 0.4.0.** A version-2 Variant Reference
+  or panel supplies its Dense axis. Usable off-panel associations reach the shared axis
+  in Ragged Overflow. Both manifests declare the same CPRA normal form, reference sequence
+  and Admission totals. A checkpoint records the Byte Genome and its sidecar and retains
+  the Overflow spills until publication, so an interrupted finalisation can resume.
+- **`build-ragged-ssf --byte-genome PATH` writes format 0.4.0 (issue #517, spec §4.0,
+  §5).** The genome is verified before a source is read. Each Analysis's admitted rows
+  (after the lift, which now places an hg19 indel by its span against the genome) are
+  settled through the core's owner, each distinct row once across the build
+  (`variants.routing.cpra.HeldSettlement`, over `settle_rows`), each under its own
+  row's declaration (`ReaderBatch.declared`, a harmonised file's `hm_code`, else its
+  reader's): a row that forms no CPRA is dropped under its `admission/17` reason, the
+  rest are keyed by CPRA and signed for ALT, a lifted row's reverse-strand re-orientation
+  counted once (`layouts.ragged.cpra_rows`), before duplicates are resolved. A GRCh38
+  row's `source_cpra` is its own CPRA, a lifted one's its source locus, REF's allele
+  first, the first in `(rank, site)` order; `lift_collisions.tsv` names `target_cpra`.
+  The EAF check is ALT-oriented (`eaf_orientation.load_check_reference`). Without the
+  option it writes 0.3.0 (the temporary switch).
+- **`build-ragged-besd --byte-genome PATH` writes format 0.4.0 (issue #517, spec §4.0,
+  §5).** Each ESI row that reaches the axis is settled once, on GRCh38's strand after
+  any lift, undeclared (a `.esi`'s A1 and A2 name no reference); a row that forms no
+  CPRA leaves the axis and every probe's row at it is counted under its `admission/17`
+  reason. The axis is keyed by CPRA in spec §4.0's order, and its flip is
+  `readers.orientation.flipped_for_alt`, so every probe's z and the stored `.esi`
+  frequency (`besd_eaf`, checked against the reference's ALT frequency) are signed for
+  ALT. A lifted row's `source_cpra` is its `.esi` locus, REF's allele first, and
+  the lift-collision ledger names settled targets as CPRAs. A
+  `--variant-reference` must be version 2, and the lift's allele check reads it so.
+- **One switch.** `build.cpra_build.switched_build(byte_genome, variant_reference)` opens
+  and verifies the genome and checks the reference's version for every builder, and
+  carries the one `TEMPORARY (epic #525)` marker (`build_vcf._switch` is gone).
 - **`validate` judges a 0.4.0 release** by spec §20.0a, which now sits in §20.0's table:
   `manifest.cpra_normal_form`, `.reference_sequence`, `.cpra_admission` and `.dbsnp`, and
   `variant_table.cpra_sidecar`, `.source_cpra_sidecar`, `.cpra_shape`, `.cpra_unique`,

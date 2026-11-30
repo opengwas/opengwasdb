@@ -378,7 +378,7 @@ def _tabular_row(
             else parse_imputation_score(row.get(score_column), declared=True)
         ),
         _rsid(row.get("rsid"), row.get("variant_id")),
-        p_value,
+        p_value, declaration.said_by_row(row),
     )
 
 
@@ -392,12 +392,15 @@ def _built_row(
     score: ImputationScore,
     rsid: str,
     p_value: float | None,
+    declared: bool | None,
 ) -> SourceRow:
     """One parsed row's `SourceRow`, built without its frozen ``__init__``.
 
     Every value is parsed and checked already, and a genome-wide file builds
     millions of these, so one dictionary update sets exactly the values the
-    ``__init__`` would. ``alleles`` is the row's ``(other, effect)``.
+    ``__init__`` would. ``alleles`` is the row's ``(other, effect)``, and
+    ``declared`` whether the row declares its other allele the reference
+    (`DeclaredReference.said_by_row`, #517).
     """
     variant = ori.variant
     built = object.__new__(SourceRow)
@@ -422,6 +425,7 @@ def _built_row(
             "rsid": rsid,
             "z": None,
             "source_id": "",
+            "declared": declared,
         },
     )
     return built
@@ -905,6 +909,9 @@ class _Block:
             where=decided & ~np.isnan(beta) & ~np.isnan(se),
         )
         columns = self.identity.columns(reported, se, af, decided)
+        if fmt.declaration.by_row:
+            # Each row's own declaration, by its `hm_code` (spec §4.0, #517).
+            columns.declared = self.declared.copy()
         if fmt.score_column:
             # A block the columns do not decide holds no score array; each of its
             # rows then takes its score from `_tabular_row`.
@@ -1210,9 +1217,9 @@ class GwasSsfReader:
         none, an unharmonised file of none, and a harmonised layout row by row, by
         `hm_code` (None: each row says its own)."""
         declaration = _declaration(self.path)
-        if declaration.every_row:
-            return True
-        return False if declaration.column is None else None
+        if declaration.by_row:
+            return None
+        return declaration.every_row
 
     def stream_variants(self) -> Iterator[SourceVariant]:
         yield from _iter_variants(self.path)

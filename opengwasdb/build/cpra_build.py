@@ -89,6 +89,28 @@ class CpraBuild:
         )
 
 
+def switched_build(
+    byte_genome: str | Path | None, variant_reference: str | Path | None = None
+) -> CpraBuild | None:
+    """A build's Byte Genome, opened and verified (`open_cpra_build`), or None: a 0.3.0
+    build. Its ``variant_reference``'s version is checked here too, before any source is
+    read: a 0.4.0 build reads version 2 alone, a 0.3.0 build refuses it
+    (`require_reference_version`, spec §4.0). Every builder calls it first.
+
+    TEMPORARY (epic #525): `--byte-genome` is the switch, and without it the build writes
+    0.3.0, a recorded deviation from spec §21.3 ("no facility for writing an older
+    format") and §2's refusal to run without it. The epic's last engine slice retires
+    0.3.0 writing and makes the option required."""
+    # On use: the reference reader is a builder's, and this module's manifest types are
+    # imported by every release manifest.
+    from opengwasdb.variants.reference import require_reference_version
+
+    cpra = None if byte_genome is None else open_cpra_build(byte_genome)
+    if variant_reference is not None:
+        require_reference_version(variant_reference, cpras=cpra is not None)
+    return cpra
+
+
 def open_cpra_build(path: str | Path) -> CpraBuild:
     """Open the Byte Genome ``path`` for a 0.4.0 build and verify it, once.
 

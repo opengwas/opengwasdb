@@ -1027,6 +1027,22 @@ def alt_reference(reference: EafReference, cpras: Iterable[str]) -> EafReference
     return replace(reference, eaf=dict(zip((c for c, *_ in held), alt.tolist(), strict=True)))
 
 
+def load_check_reference(
+    path: str | Path,
+    sites: Sequence[str],
+    *,
+    ancestry: str | None,
+    keys_are_cpras: bool = False,
+) -> EafReference:
+    """The reference EAFs a check compares ``sites`` with: by ALID, its A1 frequencies; by
+    CPRA (``keys_are_cpras``, a 0.4.0 build's), each CPRA's ALT frequency
+    (`alt_reference`, spec §9.1)."""
+    if not keys_are_cpras:
+        return load_eaf_reference(path, sites, ancestry=ancestry)
+    alids = sorted({panel_view(cpra)[0] for cpra in sites})
+    return alt_reference(load_eaf_reference(path, alids, ancestry=ancestry), sites)
+
+
 def verify_eaf_orientation(
     observations: Mapping[str, Mapping[str, float]],
     *,
@@ -1051,14 +1067,13 @@ def verify_eaf_orientation(
     ALT frequencies (`alt_reference`), never turned to A1 first (spec §9.1).
     """
     sites = sorted({key for observed in observations.values() for key in observed})
-    alids = sorted({panel_view(cpra)[0] for cpra in sites}) if keys_are_cpras else sites
     reference = (
         None
         if eaf_reference is None
-        else load_eaf_reference(eaf_reference, alids, ancestry=eaf_reference_ancestry)
+        else load_check_reference(
+            eaf_reference, sites, ancestry=eaf_reference_ancestry, keys_are_cpras=keys_are_cpras
+        )
     )
-    if reference is not None and keys_are_cpras:
-        reference = alt_reference(reference, sites)
     with log_phase(log, "EAF orientation verification"):
         report = check_eaf_orientation(
             observations,

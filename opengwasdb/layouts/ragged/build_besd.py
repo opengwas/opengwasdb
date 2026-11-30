@@ -27,6 +27,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from opengwasdb.admission import (
+    AdmissionCounts,
     AdmissionRecord,
     AnalysisRules,
     Gate,
@@ -34,6 +35,7 @@ from opengwasdb.admission import (
     admission_record_for,
 )
 from opengwasdb.admission.declared import declared_rules
+from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, switched_build
 from opengwasdb.build.eaf_orientation import EafOrientationReport, apply_orientation_evidence
 from opengwasdb.build.effect_consistency import (
     ConsistencySkip,
@@ -71,9 +73,14 @@ from opengwasdb.model.analyses import Analysis, PassthroughMetadata, write_analy
 from opengwasdb.model.enums import EafScope, SampleSizeScope, coverage_for_layout
 from opengwasdb.model.maf_policy import MafState
 from opengwasdb.model.manifest_columns import manifest_column
-from opengwasdb.readers.besd import BESD_CAPABILITY, BesdSource, load_besd_source
+from opengwasdb.readers.besd import (
+    BESD_CAPABILITY,
+    BesdProbeReader,
+    BesdSource,
+    load_besd_source,
+)
 from opengwasdb.readers.interface import SourceReader, StreamTally
-from opengwasdb.readers.orientation import a1_frequencies, swap
+from opengwasdb.readers.orientation import a1_frequencies, flipped_for_alt, swap
 from opengwasdb.readers.registry import SourceSpec, open_source
 from opengwasdb.readers.rows import ReaderBatch
 from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
@@ -95,8 +102,12 @@ from opengwasdb.variants import (
     orient_to_canonical,
     write_variant_axis,
 )
+from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, alid_sort_key
+from opengwasdb.variants.cpra import CpraGenome, SourceSite, settle_sites
 from opengwasdb.variants.normalise import allele_fault, chromosome_fault, undeclared_reference
 from opengwasdb.variants.routing import collapse_duplicates
+from opengwasdb.variants.routing.cpra import HeldSettlement, SettledRows
+from opengwasdb.variants.routing.keys import SourceKey, split_raw_site_key
 from opengwasdb.variants.routing.lift import (
     LiftCollisions,
     LiftDrops,
@@ -106,6 +117,7 @@ from opengwasdb.variants.routing.lift import (
     drop_lift_collisions,
     split_lifted,
 )
+from opengwasdb.variants.routing.route import source_locus, target_cpra
 
 log = logging.getLogger(__name__)
 
@@ -135,7 +147,7 @@ def build_ragged_from_besd(
     eaf_reference: str | Path | None = None,
     eaf_reference_ancestry: str | None = None,
     allow_unverified_eaf: bool = False,
-    admission_record: str | Path | None = None,
+    admission_record: str | Path | None = None, byte_genome: str | Path | None = None,
 ) -> RaggedBuildResult:
     """Build a Ragged Observed-Only Store from BESD files.
 
@@ -162,18 +174,18 @@ def build_ragged_from_besd(
     store_esi_eaf: store the `.esi` frequency per association (opt-in, ADR 0067);
         eaf_reference, eaf_reference_ancestry, allow_unverified_eaf: what it is
         checked against, once -- refused without the flag.
-    admission_record: Association Admission's record (#357), beside the Store.
+    admission_record: Association Admission's record (#357); byte_genome: 0.4.0 (#517).
     """
+    cpra = switched_build(byte_genome, variant_reference)
     request = _BesdBuildRequest(
-        store_id=store_id, release_id=release_id,
+        cpra=cpra, store_id=store_id, release_id=release_id,
         coverage=coverage_for_layout(association_coverage, PrimaryStorageLayout.RAGGED),
         analyses_path=analyses_path, tissue=tissue, source_build=source_build,
         chain_file=chain_file, variant_reference=variant_reference,
         sample_size_table=sample_size_table, store_esi_eaf=store_esi_eaf,
         eaf_reference=eaf_reference, eaf_reference_ancestry=eaf_reference_ancestry,
         allow_unverified_eaf=allow_unverified_eaf,
-        admission_record=admission_record_for(output_path, admission_record),
-    )
+        admission_record=admission_record_for(output_path, admission_record))
     with OpenGWASDBStore.staging(Path(output_path), overwrite=overwrite) as staged:
         axis, csr = _build_besd_release(staged, Path(besd_prefix), request)
         return _summarise(Path(output_path), axis, csr.n_associations, request.coverage)
@@ -197,6 +209,8 @@ class _BesdBuildRequest:
     eaf_reference: str | Path | None = None
     eaf_reference_ancestry: str | None = None
     allow_unverified_eaf: bool = False
+    #: A 0.4.0 build's verified Byte Genome (#517); None for a 0.3.0 build.
+    cpra: CpraBuild | None = None
 
     def __post_init__(self) -> None:
         """An orientation option without the frequency it orients is refused.
@@ -220,13 +234,15 @@ class _BesdBuildRequest:
             )
 
 
-def _write_axis(store_path: Path, axis: _EsiAxis) -> None:
-    """The Store Variant Table, each row's `source_alid` with it (#449)."""
+def _write_axis(store_path: Path, axis: _EsiAxis, *, cpras: bool = False) -> None:
+    """The Store Variant Table, each row's `source_alid` with it (#449); a 0.4.0 one's
+    keys CPRAs, each row's `source_cpra`, and no rsid (#524)."""
     write_variant_axis(
         store_path,
         axis.variants,
         axis.rsid_by_alid,
         [axis.source_alid_by_alid.get(v.alid) for v in axis.variants],
+        series=CPRA_AXIS if cpras else ALID_AXIS,
     )
 
 
@@ -244,11 +260,12 @@ def _build_besd_release(
         variant_reference=request.variant_reference,
         keep_snp_ids=request.sample_size_table is not None,
         frequencies=load_besd_source(prefix) if request.store_esi_eaf else None,
+        settlement=None if request.cpra is None else HeldSettlement(request.cpra.genome),
     )
     # Checked before anything is written: a build that is going to fail on a
     # flipped `.esi` fails before it spends the ingest (issue #115).
     eaf_report = _verify_eaf(axis, request)
-    _write_axis(staged.path, axis)
+    _write_axis(staged.path, axis, cpras=request.cpra is not None)
     # Phase 3 — Analysis metadata from the EPI records (optional manifest overlay).
     positions, trait_lift = _trait_positions(axis, request)
     analyses, se_divisors = _analysis_records(
@@ -264,9 +281,9 @@ def _build_besd_release(
         command="build-ragged-besd",
     )
     write_unlifted(trait_lift, record.directory)
-    record.write_lift_collisions(axis.lift_drops.sources)
+    record.write_lift_collisions(axis.lift_drops.sources, cpra_keys=request.cpra is not None)
     rules = _sequence_rules(request, analyses, axis)
-    csr, encoding, scopes = _ingest_besd(
+    csr, encoding, scopes, counts = _ingest_besd(
         _ProbeSources(prefix, request.source_build), axis, staged.path, sample_sizes,
         record, rules, se_divisors,
     )
@@ -274,11 +291,8 @@ def _build_besd_release(
     # Phase 5 — indexes and manifest output.
     _write_besd_outputs(staged, csr.counted(analyses), encoding, request)
     _write_manifest(
-        staged,
-        request.store_id,
-        request.release_id,
-        n_variants=len(axis.variants),
-        n_analyses=len(axis.probes),
+        staged, request.store_id, request.release_id,
+        n_variants=len(axis.variants), n_analyses=len(axis.probes),
         n_associations=csr.n_associations,
         besd_prefix=str(prefix),
         source_build=request.source_build,
@@ -287,6 +301,7 @@ def _build_besd_release(
         lift=axis.lift,
         collisions=axis.collisions,
         annotations=_annotation_provenance(eaf_report, request, sample_sizes),
+        cpra=None if request.cpra is None else request.cpra.declared(counts),
     )
     return axis, csr
 
@@ -369,6 +384,8 @@ class _CanonicalAxis:
     esi_to_variant: dict[int, tuple[int, bool]]
     collisions: _VariantCollisions
     source_alid_by_alid: dict[str, str | None] = field(default_factory=dict)
+    #: On a 0.4.0 build, each ESI row whose site forms no CPRA, with its reason (#517).
+    unformed: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -387,8 +404,8 @@ class _EsiAxis:
     ``malformed`` names each ESI row whose identity no ALID can spell, and why
     (#365): it is neither lifted nor placed; the probes' reader names their
     rows at it. ``away`` holds each ESI row the lift placed where no Store row can
-    be, with its Admission reason (`split_lifted`: an alt, random or unplaced contig,
-    #376, or where GRCh38 has no sequence, #410): it is off the axis, and counted
+    be, and each 0.4.0 site that formed no CPRA, with their Admission reasons
+    (`split_lifted`, `_cpra_candidates`). These rows are off the axis and counted
     apart from the rows no lift reached. ``lift_collided`` holds each ESI row a lift
     collision dropped (#325, `drop_lift_collisions`): off the axis, counted as
     `lift_collision`, and named in the Admission record's ledger (``lift_drops``).
@@ -406,7 +423,7 @@ class _EsiAxis:
     eaf_by_esi: np.ndarray | None = None
     snp_ids: list[str] | None = None
     malformed: dict[int, str] = field(default_factory=dict)
-    away: dict[int, LiftedAwayReason] = field(default_factory=dict)
+    away: dict[int, str] = field(default_factory=dict)
     lift_collided: frozenset[int] = frozenset()
     lift_drops: LiftDrops = field(default_factory=LiftDrops)
 
@@ -423,21 +440,24 @@ def _esi_axis(
     variant_reference: str | Path | None,
     keep_snp_ids: bool = False,
     frequencies: BesdSource | None = None,
+    settlement: HeldSettlement | None = None,
 ) -> _EsiAxis:
     """Read one file set's `.esi`/`.epi` and canonicalise the ESI rows.
 
     ``frequencies``, given, is the file set's `BesdSource`, whose `.esi`
-    frequencies the axis holds on its own A1 for a build that stores them.
+    frequencies the axis holds on its own A1 for a build that stores them; a 0.4.0
+    build's (``settlement``) axis is of CPRAs, its frequencies its ALT's.
     """
     snps, probes = _read_sources(prefix)
     malformed = _malformed_esi_rows(snps)
     usable = [snp for snp in snps if snp.row_idx not in malformed] if malformed else snps
     lift = _lifted_coordinates(
-        usable, source_build, chain_file=chain_file, variant_reference=variant_reference
+        usable, source_build, chain_file=chain_file, variant_reference=variant_reference,
+        genome=None if settlement is None else settlement.genome,
     )
     lifted, away_rows, lift_provenance = lift.orientations, lift.away_rows, lift.provenance
     usable = _on_sequence(usable, source_build)
-    canonical = _canonical_variants(usable, lifted, lift)
+    canonical = _canonical_variants(usable, lifted, lift, settlement)
     canonical.collisions.report()
     print(f"Canonical variants: {len(canonical.variants)} (from {len(snps)} ESI entries)")
     lift_provenance = canonical.collisions.record(lift_provenance)
@@ -464,7 +484,7 @@ def _esi_axis(
         ),
         snp_ids=snp_ids,
         malformed=malformed,
-        away=away_rows,
+        away={**away_rows, **canonical.unformed},
         lift_collided=lift.collided_rows,
         lift_drops=lift.drops,
     )
@@ -572,6 +592,7 @@ def _verify_eaf(axis: _EsiAxis, request: _BesdBuildRequest) -> EafOrientationRep
         eaf_reference=request.eaf_reference,
         eaf_reference_ancestry=request.eaf_reference_ancestry,
         allow_unverified=request.allow_unverified_eaf,
+        keys_are_cpras=request.cpra is not None,
     )
 
 
@@ -619,6 +640,7 @@ def _lifted_coordinates(
     *,
     chain_file: str | Path | None = None,
     variant_reference: str | Path | None = None,
+    genome: CpraGenome | None = None,
 ) -> _Lift:
     """Lift every ESI row and return its orientation, the rows it placed where no Store
     row can be, and the lift's record (`_Lift`).
@@ -662,11 +684,12 @@ def _lifted_coordinates(
     )
     split = split_lifted(lifted_by_source)
     away_rows = _away_esi_rows(rows, split.away)
-    collided = _EsiLiftCollisions.dropped_from(split.primary, rows, snps)
+    collided = _EsiLiftCollisions.dropped_from(split.primary, rows, snps, genome=genome)
     lifted = _orient_lifted_rows(rows, collided.primary)
     _report_lift(source_build, len(snps), len(rows) - len(lifted), away_rows, collided.rows)
     provenance = _lift_provenance(
-        source_build, chain_file, variant_reference, split.primary, away=split.away
+        source_build, chain_file, variant_reference, split.primary, away=split.away,
+        cpras=genome is not None,
     )
     return _Lift(
         lifted, away_rows, provenance, collided.rows, collided.drops, collided.collisions
@@ -701,18 +724,43 @@ class _EsiLiftCollisions(NamedTuple):
         primary: Mapping[tuple[str, int, str, str], LiftedRow],
         rows: list[tuple[int, str, int, str, str]],
         snps: list[SnpRecord],
+        *,
+        genome: CpraGenome | None = None,
     ) -> _EsiLiftCollisions:
         """Apply `drop_lift_collisions` to the lifted sites: one locus's two allele orders
         are not a collision. Each dropped source is named by its first ESI row's rsid."""
         placed = {key: row.alid for key, row in primary.items()}
         collisions = drop_lift_collisions(placed, set())
         collided = collided_sites(collisions)
+        targets = collisions
+        if genome is not None and collisions:
+            targets = _esi_collision_cpras(collisions, primary, genome)
         return cls(
             {key: row for key, row in primary.items() if key in placed},
             frozenset(row for row, *site in rows if tuple(site) in collided),
-            LiftDrops.of(collisions, _esi_rsids(snps)),
+            LiftDrops.of(targets, _esi_rsids(snps)),
             collisions,
         )
+
+
+def _esi_collision_cpras(
+    collisions: LiftCollisions, primary: Mapping[SourceKey, LiftedRow], genome: CpraGenome,
+) -> LiftCollisions:
+    """The ledger names collided placements under their settled CPRA (§21.5)."""
+    sites = {}
+    for group in collisions.values():
+        for key in group:
+            row = primary[key]
+            sites[key] = SourceSite(
+                row.chromosome, row.position, row.effect_allele, row.other_allele,
+                declared=None, lifted=True,
+            )
+    verdicts = settle_sites(sites.values(), genome=genome)
+    formed = {key: cpra for key, site in sites.items() if (cpra := verdicts[site].cpra) is not None}
+    targets: dict[str, list[SourceKey]] = {}
+    for alid, group in collisions.items():
+        targets.setdefault(target_cpra(alid, group, formed), []).extend(group)
+    return {target: tuple(keys) for target, keys in targets.items()}
 
 
 def _esi_rsids(snps: list[SnpRecord]) -> Callable[[tuple[str, int, str, str]], str]:
@@ -788,8 +836,10 @@ def _lift_provenance(
     lifted_by_source: dict[tuple[str, int, str, str], LiftedRow],
     *,
     away: Mapping[tuple[str, int, str, str], LiftedAwayReason],
+    cpras: bool = False,
 ) -> dict[str, object]:
-    """What the lift was performed with, and what its allele check found.
+    """What the lift was performed with, and what its allele check found (against a
+    version-2 reference on a 0.4.0 build, ``cpras``).
 
     `reference: null` is the record of an unchecked lift; `n_reference_absent`
     counts the lifted variants the reference says nothing about, so a reference
@@ -813,7 +863,9 @@ def _lift_provenance(
             source_build,
         )
         return provenance
-    check = require_lifted_alleles_match_reference(lifted_by_source, variant_reference)
+    check = require_lifted_alleles_match_reference(
+        lifted_by_source, variant_reference, cpras=cpras
+    )
     provenance["n_alleles_verified"] = check.n_verified
     provenance["n_reference_other_variant"] = check.n_other_variant
     provenance["n_reference_absent"] = check.n_absent
@@ -894,7 +946,10 @@ def _contested_variants(
 
 
 def _canonical_variants(
-    snps: list[SnpRecord], lifted: dict[int, Orientation] | None, lift: _Lift | None = None
+    snps: list[SnpRecord],
+    lifted: dict[int, Orientation] | None,
+    lift: _Lift | None = None,
+    settlement: HeldSettlement | None = None,
 ) -> _CanonicalAxis:
     """Canonicalise ESI rows onto a position-ordered variant axis, dropping collisions.
 
@@ -913,6 +968,8 @@ def _canonical_variants(
     at stake rather than the chain's.
     """
     candidate = _axis_candidates(snps, lifted)
+    settled = _settled_candidates(candidate, snps, settlement, lifted=lifted is not None)
+    candidate = candidate if settled is None else settled.candidates
     contested, collisions = _contested_variants(candidate, lift)
     survivors = [entry for entry in candidate if entry[2].alid not in contested]
     return _CanonicalAxis(
@@ -920,8 +977,118 @@ def _canonical_variants(
         rsid_by_alid={entry[2].alid: entry[4] for entry in survivors if entry[4]},
         esi_to_variant={entry[1]: (idx, entry[3]) for idx, entry in enumerate(survivors)},
         collisions=collisions,
-        source_alid_by_alid=_source_alids(snps, survivors, lifted is not None),
+        source_alid_by_alid=_origins(snps, survivors, lifted is not None, settled),
+        unformed=_unformed(settled),
     )
+
+
+def _settled_candidates(
+    candidate: list[_Candidate], snps: list[SnpRecord], settlement: HeldSettlement | None,
+    *, lifted: bool,
+) -> _CpraCandidates | None:
+    """``candidate`` settled to CPRAs on a 0.4.0 build (`_cpra_candidates`), else None."""
+    if settlement is None:
+        return None
+    return _cpra_candidates(candidate, snps, settlement, lifted=lifted)
+
+
+def _unformed(settled: _CpraCandidates | None) -> dict[int, str]:
+    return {} if settled is None else settled.unformed
+
+
+def _origins(
+    snps: list[SnpRecord], survivors: list[_Candidate], lifted: bool,
+    settled: _CpraCandidates | None,
+) -> dict[str, str | None]:
+    """Each surviving variant's `source_alid` (`_source_alids`), or on a 0.4.0 build its
+    `source_cpra` (`_cpra_candidates`)."""
+    if settled is None:
+        return _source_alids(snps, survivors, lifted)
+    return {entry[2].alid: settled.source_cpra[entry[1]] for entry in survivors}
+
+
+class _CpraCandidates(NamedTuple):
+    """`_cpra_candidates`' result: the entries that form a CPRA, each keyed by it and
+    with the flip that signs its statistics for ALT, in spec §4.0's order; each other
+    entry's ESI row with its Admission reason; and each kept row's `source_cpra`."""
+
+    candidates: list[_Candidate]
+    unformed: dict[int, str]
+    source_cpra: dict[int, str]
+
+
+def _cpra_candidates(
+    candidate: list[_Candidate],
+    snps: list[SnpRecord],
+    settlement: HeldSettlement,
+    *,
+    lifted: bool,
+) -> _CpraCandidates:
+    """A 0.4.0 build's axis entries: each ESI row's site, on GRCh38's strand, settled once
+    through the core's owner (`HeldSettlement`, spec §4.0). A `.esi`'s A1 and A2 declare
+    no reference (`BesdProbeReader.reference_declared`), so REF is the genome's. A row's
+    statistics are for its `a1`, the effect allele, so its flip is `flipped_for_alt`, the
+    one orientation rule; its `.esi` frequency follows it (`_axis_frequencies`). No
+    source's rsid is kept (#524)."""
+    settled = _settled_entries(candidate, settlement, lifted=lifted)
+    from_site = _lifted_from(snps) if lifted else None
+    out = _CpraCandidates([], {}, {})
+    for entry, cpra, reason, is_alt in zip(
+        candidate, settled.cpra, settled.reason, settled.effect_is_alt, strict=True
+    ):
+        if cpra is None or is_alt is None:
+            out.unformed[entry[1]] = str(reason)
+        else:
+            _keep_cpra(out, entry, cpra, is_alt, None if from_site is None else from_site[entry[1]])
+    out.candidates.sort(key=lambda entry: alid_sort_key(entry[2].alid))
+    return out
+
+
+def _settled_entries(
+    candidate: list[_Candidate], settlement: HeldSettlement, *, lifted: bool
+) -> SettledRows:
+    """Each axis entry's site on GRCh38's strand (`_projected_site`) settled, undeclared."""
+    sites = [_projected_site(entry[2], entry[3]) for entry in candidate]
+    return settlement.rows(
+        sites, [entry[2].alid for entry in candidate],
+        [BesdProbeReader.reference_declared] * len(candidate), lifted=sites if lifted else (),
+    )
+
+
+def _lifted_from(snps: list[SnpRecord]) -> dict[int, SourceKey]:
+    """Each ESI row's own site, by its row (`_esi_site`), for a lifted file set."""
+    return {snp.row_idx: _esi_site(snp) for snp in snps if snp.a1 is not None}
+
+
+def _keep_cpra(
+    out: _CpraCandidates, entry: _Candidate, cpra: str, effect_is_alt: bool,
+    lifted_from: SourceKey | None,
+) -> None:
+    """Keep one axis entry at ``cpra``, flipped where its effect allele is REF, and its
+    `source_cpra`: its own, or the locus it was ``lifted_from``."""
+    row = entry[1]
+    out.candidates.append(
+        (entry[0], row, CanonicalVariant(*split_raw_site_key(cpra)),
+         flipped_for_alt(effect_is_alt), None)
+    )
+    out.source_cpra[row] = (
+        cpra if lifted_from is None else source_locus(lifted_from, effect_is_alt=effect_is_alt)
+    )
+
+
+def _projected_site(variant: CanonicalVariant, flipped: bool) -> SourceKey:
+    """An axis entry's site on GRCh38's strand, ``(chrom, pos, other, effect)``: its
+    effect allele is its ALID's A2 where ``flipped``."""
+    a1, a2 = variant.effect_allele, variant.other_allele
+    other, effect = (a1, a2) if flipped else (a2, a1)
+    return variant.chromosome, variant.position, other, effect
+
+
+def _esi_site(snp: SnpRecord) -> SourceKey:
+    """An ESI row's own site, ``(chrom, pos, a2, a1)``: its `a1` is the effect allele."""
+    if snp.a1 is None or snp.a2 is None:
+        raise ValueError(f"ESI row {snp.row_idx} reached the axis with no alleles of its own")
+    return normalise_chromosome(snp.chromosome), snp.bp, snp.a2, snp.a1
 
 
 def _source_alids(
@@ -1361,6 +1528,8 @@ def _count_off_axis(batch: ReaderBatch, axis: _EsiAxis, gate: Gate, off_axis: np
     ESI row (#325; every row of a lifted file set was lifted), else `off_axis`."""
     keys = batch.keys_at(off_axis)
     rows = batch.source_row[off_axis].tolist()
+    # A row whose `.esi` site forms no CPRA (#517) is counted under its reason, as one
+    # a lift placed away is.
     away, collided = axis.away, axis.lift_collided
     gate.unplaced_off_axis(
         keys,
@@ -1530,7 +1699,7 @@ def _ingest_besd(
     record: AdmissionRecord,
     rules: Mapping[str, AnalysisRules],
     se_divisors: Mapping[str, float],
-) -> tuple[RaggedCSRWriter, StoreEncoding, list[_ProbeScopes]]:
+) -> tuple[RaggedCSRWriter, StoreEncoding, list[_ProbeScopes], Mapping[str, AdmissionCounts]]:
     """Stream the BESD file into a CSR store under ``staged_path``.
 
     Returns the writer (for association counts), the encoding plan the flush
@@ -1555,7 +1724,7 @@ def _ingest_besd(
         if (probe.row_idx + 1) % 1000 == 0:
             print(f"  Processed {probe.row_idx + 1} / {len(axis.probes)} probes")
     _require_a_matching_table(sample_sizes)
-    record.finish()
+    counts = record.finish().counts
 
     encoding = _decide_encoding(csr, len(axis.probes), n_plane=sample_sizes is not None)
     print(f"Flushing zarr CSR ({csr.n_associations:,} associations) ...")
@@ -1564,7 +1733,7 @@ def _ingest_besd(
 
     if skipped_probes:
         print(f"  {skipped_probes} probes had no valid associations after filtering")
-    return csr, encoding, scopes
+    return csr, encoding, scopes, counts
 
 
 def _require_a_matching_table(sample_sizes: SampleSizeTable | None) -> None:
@@ -1688,6 +1857,7 @@ def _write_manifest(
     lift: dict[str, object] | None = None,
     collisions: _VariantCollisions | None = None,
     annotations: dict[str, object] | None = None,
+    cpra: CpraDeclarations | None = None,
 ) -> None:
     provenance: dict[str, object] = {
         "builder": "opengwasdb.v0.1_ragged_observed_besd",
@@ -1718,5 +1888,6 @@ def _write_manifest(
             release_id=release_id,
             encoding=encoding,
             association_coverage=association_coverage,
+            cpra=cpra,
         )
     )

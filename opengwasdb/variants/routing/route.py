@@ -25,12 +25,17 @@ from pathlib import Path
 from ogquery.cpra import ReferenceSequence
 
 from opengwasdb.build.liftover import lifted_positions
+from opengwasdb.readers.orientation import flipped_for_alt
 from opengwasdb.readers.registry import SourceSpec, open_source
 from opengwasdb.store_reader.identity import (
     is_primary_contig,
 )
 from opengwasdb.variants.axis import sorted_alids
-from opengwasdb.variants.reference import VariantReference
+from opengwasdb.variants.reference import (
+    UnsupportedReferenceVersion,
+    VariantReference,
+    read_variant_reference,
+)
 from opengwasdb.variants.routing.cpra import (
     ADMITS,
     CpraSettlement,
@@ -75,7 +80,7 @@ from opengwasdb.variants.routing.union import (
     consume_shards,
     materialize_site_union,
 )
-from opengwasdb.variants.rsid import RsidConflictPolicy
+from opengwasdb.variants.rsid import RsidConflictPolicy, RsidConflicts
 
 log = logging.getLogger(__name__)
 
@@ -114,6 +119,23 @@ class FromReference:
     reference: VariantReference
     chain_file: str | Path | None = None
     failure_threshold: float = 0.01
+
+
+def routing_authority(
+    path: str | Path | None,
+    chain_file: str | Path | None,
+    failure_threshold: float,
+    *,
+    cpras: bool,
+) -> LiftedUnion | FromReference:
+    """Load the reference in the build's format, or route by the sources' union."""
+    if path is None:
+        return LiftedUnion(chain_file, failure_threshold)
+    reference = read_variant_reference(path, cpras=cpras)
+    log.info(
+        "Single-pass build: variant axis loaded from %s (%d variants)", path, len(reference.alids)
+    )
+    return FromReference(reference, chain_file, failure_threshold)
 
 
 class VariantRouting:
@@ -233,7 +255,7 @@ class VariantRouting:
         """Every CPRA a CPRA routing routes to, unique and in genomic order. A 0.3
         routing's keys are ALIDs, and it refuses to call them CPRAs."""
         self._kind(True, "cpras")
-        return sorted_alids(self._reached)
+        return sorted_alids(self._axis if self._axis is not None else self._reached)
 
     @property
     def reached_alids(self) -> frozenset[str]:
@@ -304,7 +326,7 @@ class VariantRouting:
         out = {cpra: cpra for cpra in own}
         effect_is_alt = self._effect_is_alt or {}
         for cpra, site in lifted.items():
-            out.setdefault(cpra, _source_locus(site, effect_is_alt=effect_is_alt[site]))
+            out.setdefault(cpra, source_locus(site, effect_is_alt=effect_is_alt[site]))
         return out
 
     def table(
@@ -370,7 +392,7 @@ def _observed_by_lift(
     return own, {cpra: site for cpra, (_rank, site) in first.items()}
 
 
-def _source_locus(site: SourceKey, *, effect_is_alt: bool) -> str:
+def source_locus(site: SourceKey, *, effect_is_alt: bool) -> str:
     """A lifted site's `source_cpra`: its locus as its source spelt it, upper-cased, the
     allele whose projection is REF first (spec §4.0)."""
     chrom, pos, other, effect = site
@@ -400,8 +422,8 @@ def route_variants(
     ``cpra``, given, routes to CPRAs (format 0.4.0, #517): every placed site is settled
     once against its genome (`settle_placement`), each routed key carries the flip
     that signs its rows for ALT, and a site that forms no CPRA is dropped and counted
-    under its reason, as a lift's drops are. It routes by the sources' own union only:
-    a Variant Reference of version 2 is not read yet, so `FromReference` refuses it.
+    under its reason, as a lift's drops are. A version-2 Variant Reference fixes the
+    reference axis and its recorded routes must agree with the settled placements.
 
     Raises `LiftoverFailureError` when more of the hg19 group fails the lift
     than the threshold allows, and ``ValueError`` when one routing key spells
@@ -412,26 +434,24 @@ def route_variants(
     union_pass = _UnionPass(
         sources, n_workers, union if union is not None else UnionOptions(), Pass1Stats(), readers
     )
-    _refuse_reference_under_cpra(authority, cpra)
-    if isinstance(authority, FromReference) and not _needs_lift_or_refuses(
-        authority.reference, sources
-    ):
-        return _route_by_reference(
-            union_pass, authority, on_rsid_conflict, label or HARVEST_LABEL
-        )
+    if isinstance(authority, FromReference):
+        _require_matching_version(authority.reference, cpra)
+        if cpra is None and not _needs_lift_or_refuses(authority.reference, sources):
+            return _route_by_reference(
+                union_pass, authority, on_rsid_conflict, label or HARVEST_LABEL
+            )
     default = HARVEST_LABEL if isinstance(authority, FromReference) else UNION_LABEL
     return _route_by_union(union_pass, authority, on_rsid_conflict, label or default, cpra)
 
 
-def _refuse_reference_under_cpra(
-    authority: LiftedUnion | FromReference, cpra: CpraSettlement | None
+def _require_matching_version(
+    reference: VariantReference, cpra: CpraSettlement | None
 ) -> None:
-    """A CPRA routing is the sources' own union: a Variant Reference's keys are 0.3 ALIDs,
-    and a version-2 reference (spec §4.0) is not read yet (#517)."""
-    if cpra is not None and isinstance(authority, FromReference):
-        raise ValueError(
-            "a CPRA build routes by its sources' own union: a Variant Reference's keys are "
-            "0.3 ALIDs, and a version-2 reference is not read yet (#517)"
+    supported = (2,) if cpra is not None else (0, 1)
+    if reference.version not in supported:
+        version = "version 2" if cpra is not None else "version 0 or 1"
+        raise UnsupportedReferenceVersion(
+            f"this routing requires Variant Reference {version}, got version {reference.version}"
         )
 
 
@@ -479,19 +499,21 @@ def _route_by_union(
         None if cpra is None else cpra.declarations,
         ranks,
     )
+    reference = authority.reference if isinstance(authority, FromReference) else None
     verdicts, lift_ranks = None, None
     if cpra is not None:
         placed = _settled(placed, cpra)
         verdicts = declaration_verdicts(cpra.declarations, placed.blocked)
         lift_ranks = _admitted_ranks(placed.lifted, ranks, verdicts)
-    reference = authority.reference if isinstance(authority, FromReference) else None
-    names = union_names(
-        rsid_by_site.without(placed.dropped, collided_sites(placed.collisions)),
-        placed.lookup,
-        policy=policy,
-        label=label,
-        named=NO_REFERENCE_NAMES if reference is None else reference.rsid_by_alid,
-    )
+        if reference is not None:
+            _check_cpra_routes(reference, placed)
+        names = RoutedNames({}, RsidConflicts(policy, None))
+    else:
+        names = union_names(
+            rsid_by_site.without(placed.dropped, collided_sites(placed.collisions)),
+            placed.lookup, policy=policy, label=label,
+            named=NO_REFERENCE_NAMES if reference is None else reference.rsid_by_alid,
+        )
     return VariantRouting(
         placed.lookup, placed.reoriented,
         axis=None if reference is None else reference.alids,
@@ -506,6 +528,28 @@ def _route_by_union(
         verdicts=verdicts,
         lift_ranks=lift_ranks,
     )
+
+
+def _check_cpra_routes(reference: VariantReference, placed: UnionPlacement) -> None:
+    """An artifact freezes a key and its source-effect orientation, but does not say
+    which declarations admit it. Compare the admitted routes before Pass 2 uses them.
+    Sites the reference never saw still use the common settlement for Hybrid Overflow.
+    """
+    if not reference.explicit_source_keys:
+        return
+    effect_is_alt = placed.effect_is_alt or {}
+    for site, cpra in placed.lookup.items():
+        key = folded_site(site)
+        frozen = reference.source_lookup.get(key)
+        if frozen is None:
+            continue
+        flip = flipped_for_alt(effect_is_alt[site])
+        if (frozen, key in reference.reoriented) != (cpra, flip):
+            raise ValueError(
+                f"version-2 Variant Reference route for {raw_site_key(key)} disagrees "
+                f"with CPRA settlement: reference {frozen} (flip={key in reference.reoriented}), "
+                f"settled {cpra} (flip={flip})"
+            )
 
 
 def _place_union_pass(
@@ -579,12 +623,12 @@ def _collision_targets(placed: UnionPlacement, cpra: CpraSettlement) -> LiftColl
     )
     out: dict[str, tuple[SourceKey, ...]] = {}
     for alid, group in placed.collisions.items():
-        target = _target_cpra(alid, group, settled.lookup)
+        target = target_cpra(alid, group, settled.lookup)
         out[target] = (*out.get(target, ()), *group)
     return out
 
 
-def _target_cpra(alid: str, group: Sequence[SourceKey], formed: Mapping[SourceKey, str]) -> str:
+def target_cpra(alid: str, group: Sequence[SourceKey], formed: Mapping[SourceKey, str]) -> str:
     """The one CPRA a collision's sites form at its placement ``alid``, or `NO_TARGET_CPRA`;
     two would be one placement forming two, which is refused."""
     cpras = {formed[site] for site in group if site in formed}

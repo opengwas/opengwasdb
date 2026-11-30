@@ -368,7 +368,7 @@ def test_a_besd_build_drops_and_counts_them_too(tmp_path: Path) -> None:
 def _release_holding(directory: Path, monkeypatch: pytest.MonkeyPatch, rows: list[str]) -> Path:
     """A 0.3.0 release a build that judged no position wrote: what OGS-00011 is."""
     monkeypatch.setattr(assembly_gaps, "sequence_of", lambda _assembly: None)
-    monkeypatch.setattr(union, "_off_sequence", lambda _sites: set())
+    monkeypatch.setattr(union, "off_sequence_sites", lambda _sites: set())
     return _grch38_vcf_build(directory, rows)
 
 

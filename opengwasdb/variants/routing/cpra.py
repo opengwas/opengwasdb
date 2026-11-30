@@ -36,7 +36,7 @@ reason Pass 2 counts its rows under, as a lift's drops do (`LiftedAway`).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -359,3 +359,157 @@ def _collect_snvs(
             into.dropped(key, was_declared, reason)
             continue
         into.formed(key, was_declared, cpra, is_alt)
+
+
+@dataclass(frozen=True)
+class SettledRows:
+    """Rows a builder holds settled to CPRAs, one entry a row (`settle_rows`): its CPRA, or
+    None where its site forms none under its own declaration; whether its A1-signed
+    statistics are flipped to sign them for ALT (``flip``, spec §5); and the Admission
+    reason of a row that forms none (``reason``), with ``sites``, the rows' source sites.
+    """
+
+    sites: Sequence[SourceKey]
+    cpra: list[str | None]
+    flip: np.ndarray
+    reason: list[CpraDrop | None]
+    #: Whether each formed row's effect allele is ALT (None where it forms no CPRA): which
+    #: of a lifted row's alleles its `source_cpra` names first (spec §4.0).
+    effect_is_alt: list[bool | None]
+
+    def key(self, row: int) -> str:
+        """Row ``row``'s routing key, as its drop is logged by (`routing_key`)."""
+        return routing_key(self.sites[row])
+
+
+def settle_rows(
+    sites: Sequence[SourceKey],
+    alids: Sequence[str],
+    declared: Sequence[bool],
+    genome: CpraGenome,
+    *,
+    lifted: Collection[SourceKey] = (),
+    reoriented: Collection[SourceKey] = (),
+) -> SettledRows:
+    """Settle the rows of a build that holds them, not a Pass 1 union (build-dense, a
+    Ragged build's admitted rows; spec §4.0, "Once per site, on the union").
+
+    Each row is its source ``site`` (`folded_site` spelling, its reader's ``ref`` and
+    ``alt``), the 0.3 ALID it reaches on GRCh38 (``alids``, signed for its A1, as a reader
+    signs it) and its own declaration (``declared``). ``lifted`` and ``reoriented`` are the
+    sites a lift placed and those whose lift swapped their A1, as `settle_placement` takes
+    them. Each distinct site is settled once per declaration it was read under, through
+    `settle_placement`, and each row then takes its own declaration's verdict only: a
+    site one declaration admits and another drops is admitted for the first's rows and
+    dropped, under its own reason, for the second's (#517)."""
+    lookup, noted = _held_sites(sites, alids, declared)
+    settled = settle_placement(
+        lookup, reoriented, lifted=lifted, settlement=CpraSettlement(genome, noted)
+    )
+    verdicts = [
+        _row_verdict(settled, site, said) for site, said in zip(sites, declared, strict=True)
+    ]
+    cpras = [cpra for cpra, _ in verdicts]
+    flip = np.fromiter(
+        (cpra is not None and site in settled.reoriented
+         for site, cpra in zip(sites, cpras, strict=True)),
+        dtype=bool, count=len(sites),
+    )
+    return SettledRows(
+        sites, cpras, flip, [reason for _, reason in verdicts],
+        [None if cpra is None else settled.effect_is_alt[site]
+         for site, cpra in zip(sites, cpras, strict=True)],
+    )
+
+
+def _held_sites(
+    sites: Sequence[SourceKey], alids: Sequence[str], declared: Sequence[bool]
+) -> tuple[dict[SourceKey, str], SiteDeclarations]:
+    """Each distinct site's ALID, and the declarations its rows were read under."""
+    if not len(sites) == len(alids) == len(declared):
+        raise ValueError(f"{len(sites)} sites, {len(alids)} ALIDs, {len(declared)} declarations")
+    noted = SiteDeclarations()
+    lookup: dict[SourceKey, str] = {}
+    for site, alid, said in zip(sites, alids, declared, strict=True):
+        noted.note(site, declared=said)
+        if lookup.setdefault(site, alid) != alid:
+            raise ValueError(f"{raw_site_key(site)} reaches two ALIDs, {lookup[site]} and {alid}")
+    return lookup, noted
+
+
+def _row_verdict(
+    settled: SettledSites, site: SourceKey, declared: bool
+) -> tuple[str | None, CpraDrop | None]:
+    """One row's CPRA, or the reason its own declaration drops its site: never another
+    declaration's verdict (`SettledSites.blocked`, #517)."""
+    if site in settled.lookup and (site, declared) not in settled.blocked:
+        return settled.lookup[site], None
+    return None, settled.drops_by_declaration[(routing_key(site), declared)]
+
+
+#: One held row's settlement key: its site, the ALID it reaches, its declaration, and
+#: whether a lift placed it and swapped its A1 (`settle_placement`'s inputs for one row).
+_HeldKey = tuple[SourceKey, str, bool, bool, bool]
+
+
+class HeldSettlement:
+    """`settle_rows` for a build that settles its held rows a part at a time (a Ragged
+    build reads one Analysis at a time): each distinct row key (`_HeldKey`) is settled
+    once, however many parts hold it, so a site is settled once per declaration on the
+    build's admitted rows (spec §4.0, "Once per site"), and a row takes its own
+    declaration's verdict only."""
+
+    def __init__(self, genome: CpraGenome) -> None:
+        self.genome = genome
+        self._known: dict[_HeldKey, tuple[str | None, bool, CpraDrop | None, bool | None]] = {}
+
+    def rows(
+        self,
+        sites: Sequence[SourceKey],
+        alids: Sequence[str],
+        declared: Sequence[bool],
+        *,
+        lifted: Collection[SourceKey] = (),
+        reoriented: Collection[SourceKey] = (),
+    ) -> SettledRows:
+        """``sites``' rows settled (`settle_rows`'s arguments), each row key once."""
+        keys = _held_keys(sites, alids, declared, frozenset(lifted), frozenset(reoriented))
+        self._settle([key for key in dict.fromkeys(keys) if key not in self._known])
+        known = [self._known[key] for key in keys]
+        return SettledRows(
+            sites, [k[0] for k in known], np.array([k[1] for k in known], dtype=bool),
+            [k[2] for k in known], [k[3] for k in known],
+        )
+
+    def _settle(self, keys: Sequence[_HeldKey]) -> None:
+        if not keys:
+            return
+        sites, alids, declared, lifted, reoriented = zip(*keys, strict=True)
+        settled = settle_rows(
+            sites, alids, declared, self.genome,
+            lifted=_where(sites, lifted), reoriented=_where(sites, reoriented),
+        )
+        verdicts = zip(
+            settled.cpra, settled.flip.tolist(), settled.reason, settled.effect_is_alt,
+            strict=True,
+        )
+        self._known.update(zip(keys, verdicts, strict=True))
+
+
+def _held_keys(
+    sites: Sequence[SourceKey],
+    alids: Sequence[str],
+    declared: Sequence[bool],
+    lifted: frozenset[SourceKey],
+    reoriented: frozenset[SourceKey],
+) -> list[_HeldKey]:
+    """Each row's `_HeldKey`."""
+    return [
+        (site, alid, bool(said), site in lifted, site in reoriented)
+        for site, alid, said in zip(sites, alids, declared, strict=True)
+    ]
+
+
+def _where(sites: Sequence[SourceKey], flags: Sequence[bool]) -> set[SourceKey]:
+    """The sites whose flag is set."""
+    return {site for site, flag in zip(sites, flags, strict=True) if flag}

@@ -152,27 +152,10 @@ _SOURCE_ASSEMBLY_HELP = (
     "(hg19/GRCh37 or hg38/GRCh38, default: hg19)"
 )
 _VARIANT_REFERENCE_HELP = (
-    "Build against a precomputed variant axis instead of Pass 1's union: a "
-    "*.variant-ref.tsv.gz artifact, a plain ALID list, or a store variants.tsv.gz. "
-    "Source variants absent from the reference are dropped; reference variants "
-    "no study observes are stored as NaN. A plain list or a store table names no "
-    "source coordinates, so it routes a GRCh38 source by identity; with an hg19 "
-    "source in the manifest, Pass 1 lifts every source site as the two-pass build "
-    "does, with its chain and liftover failure threshold, and the reference stays "
-    "the axis: a Hybrid build is then the --reference-panel build with that list. "
-    "Pass 1 still reads every source for its rsids, lifting hg19 sources under the "
-    "liftover failure threshold, which can refuse the build (about 30% of an "
-    "OGS-00004-scale build), and rekeys "
-    "them through this build's routing, so the names are the two-pass build's for "
-    "every variant both axes carry, and the build fails rather than publish an rsid "
-    "the sources did not name for its variant. Where the reference names a variant, "
-    "its own name wins, and the variants it names differently from its sources are "
-    "counted in a warning; every variant it leaves unnamed, Overflow rows included, "
-    "takes the sources' name (#258), and a dispute among the sources refuses under "
-    "--on-rsid-conflict refuse even where the reference names the variant. Neither "
-    "this build nor a two-pass --reference-panel build keeps an off-reference "
-    "variant with no usable association (SE 0, a blank effect or SE) on its axis "
-    "(#257), so both write the same Store from the same sources and panel."
+    "Precomputed variant axis. With --byte-genome, give a version-2 CPRA artifact "
+    "or list. For 0.3.0, give a version-1 artifact, an ALID list, or a Store Variant "
+    "Table. A Dense build drops variants outside this axis. A Hybrid build sends "
+    "usable off-axis associations to Ragged Overflow."
 )
 
 
@@ -218,8 +201,8 @@ _REFERENCE_PANEL_OPTION = Annotated[
     Path | None,
     typer.Option(
         help=(
-            "Dense Component axis: reference-panel ALIDs (legacy; see "
-            "--variant-reference). An off-panel variant no Analysis holds a usable "
+            "Dense Component axis: a version-2 CPRA panel with --byte-genome, or "
+            "a legacy ALID panel for 0.3.0. An off-panel variant no Analysis holds a usable "
             "association of is dropped from the axis after Pass 2 and counted in "
             "n_off_panel_without_association (#257)."
         )
@@ -933,6 +916,7 @@ def build_dense_command(
     ),
     overwrite: bool = typer.Option(False),
     admission_record: Path = _ADMISSION_RECORD_OPTION,
+    byte_genome: Path | None = _BYTE_GENOME_OPTION,
 ) -> None:
     """Build a Dense Observed-Only store from a manifest of association TSVs.
 
@@ -955,6 +939,7 @@ def build_dense_command(
         overwrite=overwrite,
         admission_record=admission_record,
         association_coverage=association_coverage,
+        byte_genome=byte_genome,
     )
     typer.echo(
         json.dumps(
@@ -978,6 +963,7 @@ def _extract_manifest_reference(
     failure_threshold: float,
     n_workers: int,
     union: "UnionOptions",
+    byte_genome: Path | None,
 ) -> "VariantReferenceExtraction":
     """Extract the Variant Reference of a manifest's sources, naming the manifest
     when there is none.
@@ -999,6 +985,7 @@ def _extract_manifest_reference(
         return extract_variant_reference(
             [row.source for row in rows], output_path, chain_file=chain_file,
             failure_threshold=failure_threshold, n_workers=n_workers, union=union,
+            byte_genome=byte_genome,
         )
     except EmptyReferenceError as exc:
         raise ValueError(f"manifest {manifest_path} yielded no hg38 variants to reference") from exc
@@ -1042,19 +1029,18 @@ def extract_variant_reference_command(
         ),
     ] = DEFAULT_MAP_SPILL_RECORDS,
     column_map: _COLUMN_MAP_OPTION = None,
+    byte_genome: Annotated[Path | None, typer.Option(
+        help="Verify this GRCh38 Byte Genome and extract a version-2 CPRA Variant Reference."
+    )] = None,
 ) -> None:
-    """Extract, lift and canonicalise a manifest's variant axis (#187) into the
-    *.variant-ref.tsv.gz artifact `build-dense-vcf --variant-reference`
-    consumes. --window-size-mb and --reduction-batch-size shape the parallel
-    genomic tree-reduce (issue #188) and never change the artifact.
-    --map-spill-records bounds a worker's peak memory (issue #194).
-    """
+    """Extract a manifest's variant axis as *.variant-ref.tsv.gz (#187)."""
     from opengwasdb.variants.routing import UnionOptions
     result = _extract_manifest_reference(
         manifest_path, output_path,
         defaults=(source_reader_capability, source_assembly, column_map),
         chain_file=chain_file, failure_threshold=liftover_failure_threshold, n_workers=n_workers,
         union=UnionOptions(window_size_mb, reduction_batch_size, map_spill_records),
+        byte_genome=byte_genome,
     )
     _echo_summary(
         {
@@ -1103,9 +1089,9 @@ def build_dense_vcf_command(
     stored_effect_scale (issue #17), original_sd_method, and original_sd (issue #18).
     VCF files are hg19 by default; liftover to hg38 is applied inline.
     --source-reader-capability and --source-assembly supply per-release defaults (#174).
-    --variant-reference supplies a precomputed axis, bypassing Pass 1's union (#185);
-    Pass 1 still harvests rsids, filling every variant the reference leaves
-    unnamed, the reference's own names winning (#255, #258).
+    --variant-reference supplies a precomputed axis (#185). With --byte-genome,
+    Pass 1 verifies its recorded routes under each source's REF declarations.
+    A 0.3.0 build still harvests rsids for rows the reference leaves unnamed (#255, #258).
     --column-map reads opengwasdb.column-map rows through a Column Map (#281).
     --association-coverage states what the release retains: a Dense release can
     carry only `gwas`, its default (issue #298). --admission-record names where
@@ -1153,18 +1139,19 @@ def build_hybrid_command(
     column_map: _COLUMN_MAP_OPTION = None,
     on_rsid_conflict: _ON_RSID_CONFLICT_OPTION = RsidConflictPolicy.REFUSE,
     admission_record: Path = _ADMISSION_RECORD_OPTION,
+    byte_genome: Path | None = _BYTE_GENOME_OPTION,
 ) -> None:
     """Build a Hybrid store (Dense Component + Ragged Overflow) from a VCF manifest.
 
     MANIFEST_PATH is a TSV with columns: trait_id, file_path, trait_name, n,
     stored_effect_scale (issue #17), original_sd_method, and original_sd (issue #18).
     On-panel variants fill the Dense Component; off-panel variants go to Ragged
-    Overflow. --variant-reference supplies a precomputed axis and source map,
-    bypassing Pass 1's union (#186); Pass 1's harvest still runs, keeping the
-    names the two-pass build gives every variant both axes carry (#255), save
-    where the reference names a variant itself, whose name wins (#258). Either way an
-    off-panel variant with no usable association is on no axis (#257). --source-reader-capability and --source-assembly supply
-    per-release defaults (#174). --checkpoint keeps a resumable record of each
+    Overflow. --variant-reference supplies a precomputed axis and source map (#186).
+    With --byte-genome, Pass 1 verifies its recorded routes under each source's REF
+    declarations. Give --reference-panel alone for a two-pass build. An off-panel
+    variant with no usable association is dropped from the axis (#257).
+    --source-reader-capability and --source-assembly supply per-release defaults (#174).
+    --checkpoint keeps a resumable record of each
     phase (#227), and --resume continues the build for OUTPUT_PATH from one.
     --column-map reads opengwasdb.column-map rows through a Column Map (#281).
     --on-rsid-conflict decides a variant its sources name differently (#306).
@@ -1182,6 +1169,7 @@ def build_hybrid_command(
         source_reader_capability=capability, source_assembly=assembly,
         checkpoint=checkpoint, resume=resume, column_map=column_map,
         on_rsid_conflict=on_rsid_conflict, admission_record=admission_record,
+        byte_genome=byte_genome,
     )
     _echo_hybrid_result(res)
 
@@ -1839,6 +1827,7 @@ def build_ragged_besd_command(
     eaf_reference_ancestry: str | None = typer.Option(None, help=_EAF_ANCESTRY_HELP),
     allow_unverified_eaf: bool = typer.Option(False, help=_ALLOW_UNVERIFIED_HELP),
     admission_record: Path = _ADMISSION_RECORD_OPTION,
+    byte_genome: Path | None = _BYTE_GENOME_OPTION,
 ) -> None:
     """Build a Ragged Observed-Only store from BESD files.
 
@@ -1870,6 +1859,7 @@ def build_ragged_besd_command(
         eaf_reference_ancestry=eaf_reference_ancestry,
         allow_unverified_eaf=allow_unverified_eaf,
         admission_record=admission_record,
+        byte_genome=byte_genome,
     )
     _echo_ragged_summary(result)
 
@@ -1891,6 +1881,7 @@ def build_ragged_ssf_command(
     liftover_failure_threshold: _LIFTOVER_FAILURE_THRESHOLD_OPTION = 0.01,
     regions: Annotated[Path | None, typer.Option(help=_BUILD_RAGGED_REGIONS_HELP)] = None,
     n_workers: int = typer.Option(1, help=_BUILD_SSF_WORKERS_HELP),
+    byte_genome: Path | None = _BYTE_GENOME_OPTION,
 ) -> None:
     """Build a Ragged Observed-Only store from filtered GWAS-SSF files.
 
@@ -1926,7 +1917,7 @@ def build_ragged_ssf_command(
         eaf_reference_ancestry=eaf_reference_ancestry, allow_unverified_eaf=allow_unverified_eaf,
         admission_record=admission_record, chain_file=chain_file,
         liftover_failure_threshold=liftover_failure_threshold, regions=regions,
-        n_workers=n_workers,
+        n_workers=n_workers, byte_genome=byte_genome,
     )
     _echo_ragged_summary(result)
 

@@ -617,6 +617,22 @@ refuses a version-1 input and an undeclared one, SNV-only lists and Store Varian
 of earlier releases included, since their SNV keys are sorted, not REF:ALT; a 0.3
 build refuses version 2 as an unsupported version (§4.1).
 
+`extract-variant-reference --byte-genome PATH` writes a version-2 artifact from
+the manifest's sources. Extraction publishes the completed gzip file in one
+replacement after every member has closed. A failed extraction leaves any existing
+destination intact. Extraction and builds share the lift and CPRA settlement.
+The source `reoriented_keys` records orientation before any reader's A1 transform.
+For `build-dense-vcf` and `build-hybrid`, Pass 1 settles the source sites under
+their own declarations and checks that admitted routes recorded by the artifact
+agree in CPRA and orientation. Pass 2 reads the association values once. A Dense
+build retains the reference axis. A Hybrid uses the reference for its Dense axis
+and places usable off-panel associations on the shared axis in Ragged Overflow.
+With `--reference-panel` alone, a Hybrid build forms the source union and uses
+that version-2 input for its Dense axis. Every retained key supplied by a
+reference or panel, including an unobserved key, MUST agree exactly with
+settlement against the Byte Genome with its REF declared. A build refuses
+the supplied axis if any retained key fails that check.
+
 **Queries** name a variant by rsid or by CPRA (and ranges by position, §4.1). Users
 align their own tables to CPRA first, with #518's tool. On a 0.4.0 release:
 
