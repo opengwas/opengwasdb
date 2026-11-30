@@ -606,14 +606,34 @@ Dense cell there that completion did not impute, or an Overflow association ther
 
 A value against an unobserved none is no collision: the release that observed the variant
 names its source, as the union does *(real-data round 1: a merge that called it a collision
-blanked 1,069,999 rows of the real-data splice)*. Counted on those releases (fix round 8),
-every one of the 1,069,999 is a panel-only none: 535,594 where R_B is none, 534,405 where the
-Increment is, and none observed. One case is not decided right: a release whose sources
-collide at a variant whose every cell was then dropped (QC, the MAF floor) records the
-collision without an observation, so the other side's value is taken. The union keeps it
-none. It is not reached on the real data above, and §8a's union comparison is what would
-catch it.
+blanked 1,069,999 rows of the real-data splice)*.
 
+**One case is not decided right, and nothing in a release can show it** *(fix round 8
+review)*. A release whose sources collide at a variant whose every cell was then dropped
+(QC, the MAF floor) holds a none there and no observation, so the merge reads it as
+panel-only and takes the other side's value; the union keeps it none. A build does not
+record its collisions: it knows them while it builds (`hg38_to_source`, where
+`note_origin` blanked a value), but writes only the sidecar's `NONE`, the state a
+panel-only row also has. So neither the merge nor the proof can tell the two apart, and in
+a production splice, which builds no union, nothing would catch the wrong value.
+
+What is shown, and what is not:
+
+- **Where a collision can arise.** An unlifted site names its own ALID, so two origins can
+  meet at one row only where some source was lifted (a liftover collapse, or two
+  assemblies). The owner's real pair has none: its 25 Analyses record `hg38`, and neither
+  release's sidecar holds a single `OTHER` row (R_B: 12,589,480 own and 3,597,577 none; the
+  Increment: 11,756,759 own and 3,596,388 none; `diag/sidecar_states.py`). Every observed
+  site there names its own ALID, so no collision of either kind is possible on that pair.
+  This is an argument from the recorded states, not a comparison against a union.
+- **Not shown:** the case on a release with lifted Analyses, where it can occur. No Trial
+  release reaches it, since a GRCh38 Trial cannot collide at all.
+- **The real-data §8a comparison's `source_alid` result** is to be added here when the run
+  at `15a0dcfb` finishes.
+
+Closing it would need the build to record its collided rows, a per-row list beside
+`rsid_disputes` that the merge and the proof would read instead of inferring from
+observation. That is an open decision, not part of this ADR's add.
 **A drop cannot undo a withheld or collided state.** A name that a now-dropped Analysis's
 source made ambiguous stays absent, for the reason above.
 
