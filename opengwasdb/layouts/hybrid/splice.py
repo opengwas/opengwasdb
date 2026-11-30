@@ -1581,6 +1581,7 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
     from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS
     from opengwasdb.layouts.hybrid.splice_add import (
         Membership,
+        SourceDisputes,
         appended_provenance,
         spliced_disputes,
     )
@@ -1597,7 +1598,8 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
     if BUILD_INPUTS not in theirs:
         return out
     out.setdefault(BUILD_INPUTS, {})["rsid_disputes"] = spliced_disputes(
-        source_disputes(open_store(plan.source)), recorded_disputes(open_store(plan.add.path)),
+        SourceDisputes.of(open_store(plan.source)),
+        recorded_disputes(open_store(plan.add.path)),
         plan.name_changes)
     return out
 

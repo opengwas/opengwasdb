@@ -542,33 +542,48 @@ def _source_alid(record: Any) -> str | None:
 KEPT_UNKNOWN = "kept_unknown"
 
 
+@dataclass(frozen=True)
+class SourceDisputes:
+    """What SOURCE's dispute record says (§7, spec §2c): the variants it lists, and
+    whether its kept rows' disputes are unknown (no record, or `kept_unknown`)."""
+
+    listed: frozenset[str]
+    unknown: bool
+
+    @classmethod
+    def of(cls, source: OpenGWASDBStore) -> SourceDisputes:
+        """SOURCE's record, read; a `kept_unknown` other than true or false is refused."""
+        disputes = source.manifest.provenance.get(BUILD_INPUTS, {}).get("rsid_disputes")
+        if not isinstance(disputes, Mapping) or not isinstance(disputes.get("alids"), list):
+            return cls(frozenset(), True)
+        unknown = disputes.get(KEPT_UNKNOWN, False)
+        if not isinstance(unknown, bool):
+            raise AddRefused(f"{source.path}: build_inputs.rsid_disputes.{KEPT_UNKNOWN} is "
+                             f"{unknown!r}, neither true nor false")
+        return cls(frozenset(disputes["alids"]), unknown)
+
+
 def source_disputes(source: OpenGWASDBStore) -> frozenset[str] | None:
     """The variants SOURCE's builds recorded a dispute reaching (§7, spec §2c), or None
     where its blanks cannot be told apart (a withheld dispute or a variant no source
     named): a release built before #522, which records none, or one spliced onto such a
     release, whose record says its kept rows' disputes are unknown."""
-    disputes = source.manifest.provenance.get(BUILD_INPUTS, {}).get("rsid_disputes")
-    if not isinstance(disputes, Mapping) or not isinstance(disputes.get("alids"), list):
-        return None
-    unknown = disputes.get(KEPT_UNKNOWN, False)
-    if not isinstance(unknown, bool):
-        raise AddRefused(f"{source.path}: build_inputs.rsid_disputes.{KEPT_UNKNOWN} is "
-                         f"{unknown!r}, neither true nor false")
-    return None if unknown else frozenset(disputes["alids"])
+    record = SourceDisputes.of(source)
+    return None if record.unknown else record.listed
 
 
 def spliced_disputes(
-    source: frozenset[str] | None, increment: frozenset[str],
-    changes: Sequence[Mapping[str, Any]],
+    source: SourceDisputes, increment: frozenset[str], changes: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """The spliced release's dispute record (§7, spec §2c): every variant SOURCE's builds
-    and the Increment's recorded a dispute reaching, and every row this merge withheld a
-    name at, so a later splice withholds there too; and, where SOURCE recorded none
-    (`source` None), that its kept rows' disputes are unknown, so a later splice keeps
-    their blanks as it keeps a legacy SOURCE's. No key count spans two builds."""
+    """The spliced release's dispute record (§7, spec §2c): every variant SOURCE's record
+    lists, whatever it says of its kept rows, every variant the Increment's build recorded
+    a dispute reaching, and every row this merge withheld a name at, so a later splice
+    withholds there too; and, where SOURCE's kept rows' disputes are unknown, that this
+    release's are too, so a later splice keeps their blanks as it keeps a legacy
+    SOURCE's. No key count spans two builds."""
     withheld = {c["alid"] for c in changes if c["field"] == "rsid" and c["after"] is None}
-    return {"n_keys": None, "alids": sorted({*(source or ()), *increment, *withheld}),
-            KEPT_UNKNOWN: source is None}
+    return {"n_keys": None, "alids": sorted({*source.listed, *increment, *withheld}),
+            KEPT_UNKNOWN: source.unknown}
 
 
 def recorded_disputes(increment: OpenGWASDBStore) -> frozenset[str]:

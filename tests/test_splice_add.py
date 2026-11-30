@@ -867,7 +867,8 @@ def test_a_chained_splice_keeps_what_a_legacy_source_could_not_tell_apart(
     chained: dict[str, Any], tmp_path: Path
 ) -> None:
     """The first splice's record says its kept rows' disputes are unknown and lists the
-    row it withheld; the second keeps both blank against I2's names."""
+    row it withheld; the second keeps both blank against I2's names, and its record keeps
+    the first's variants and its flag (#522 fix round 9, 2)."""
     from opengwasdb.store import open_store
 
     disputes = _manifest(chained["s1"])["provenance"]["build_inputs"]["rsid_disputes"]
@@ -877,6 +878,7 @@ def test_a_chained_splice_keeps_what_a_legacy_source_could_not_tell_apart(
     with closing(open_store(spliced).variant_axis(aliases=False)) as axis:
         held = {record.alid: record.rsid for record in axis.records()}
     assert (held[chained["blank"]], held[chained["twice"]]) == (None, None)
+    assert _manifest(spliced)["provenance"]["build_inputs"]["rsid_disputes"] == disputes
 
 
 def test_a_merge_that_reads_an_incomplete_record_as_complete_fails_the_proof(
@@ -899,17 +901,22 @@ def test_a_merge_that_reads_an_incomplete_record_as_complete_fails_the_proof(
 
 def test_a_spliced_dispute_record_lists_every_withheld_row() -> None:
     """SOURCE's variants, the Increment's, and each row whose name the merge withheld (an
-    rsID change to none), and no other change; `kept_unknown` only where SOURCE recorded
-    none (#522 fix round 8, 1)."""
-    from opengwasdb.layouts.hybrid.splice_add import spliced_disputes
+    rsID change to none), and no other change; `kept_unknown` where SOURCE recorded none
+    or says its own kept rows are unknown, whose listed variants are kept all the same
+    (#522 fix rounds 8 and 9)."""
+    from opengwasdb.layouts.hybrid.splice_add import SourceDisputes, spliced_disputes
 
     changes = [{"alid": "21:1:A:G", "field": "rsid", "after": None},
                {"alid": "21:2:A:G", "field": "rsid", "after": "rs1"},
                {"alid": "21:3:A:G", "field": "source_alid", "after": None}]
-    assert spliced_disputes(frozenset({"21:9:A:G"}), frozenset({"21:8:A:G"}), changes) == {
+    listed = frozenset({"21:9:A:G"})
+    assert spliced_disputes(SourceDisputes(listed, False), frozenset({"21:8:A:G"}),
+                            changes) == {
         "n_keys": None, "alids": ["21:1:A:G", "21:8:A:G", "21:9:A:G"], "kept_unknown": False}
-    assert spliced_disputes(None, frozenset(), changes) == {
+    assert spliced_disputes(SourceDisputes(frozenset(), True), frozenset(), changes) == {
         "n_keys": None, "alids": ["21:1:A:G"], "kept_unknown": True}
+    assert spliced_disputes(SourceDisputes(listed, True), frozenset(), changes) == {
+        "n_keys": None, "alids": ["21:1:A:G", "21:9:A:G"], "kept_unknown": True}
 
 
 @pytest.mark.parametrize("value", ["yes", None, 1])
