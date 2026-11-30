@@ -51,27 +51,24 @@ from pathlib import Path
 import numpy as np
 from test_panel import checkout
 from test_panel.roots import META_NAME, portable, root, tool
-from test_panel.tools import (
-    bim_positions,
+from test_panel.tools import bim_positions, read_bed, relatedness, single_threaded_blas
+
+from opengwasdb.ld.build import pc_check
+from opengwasdb.ld.build.conversion import (
     conversion_args,
     conversion_inputs,
-    read_bed,
-    relatedness,
     run,
     run_plink2,
-    sha256,
-    single_threaded_blas,
     stamp_matches,
     version,
     write_stamp,
 )
-
-from opengwasdb.ld.build import pc_check
 from opengwasdb.ld.build.diagnostic import (
     REGIONS_FILE,
     long_range_ld_regions,
     long_range_ld_regions_file,
 )
+from opengwasdb.ld.build.record import sha256
 
 ROOT = Path(__file__).resolve().parents[2]
 BCF = "hgdp1kgp_chr{chrom}.filtered.SNV_INDEL.phased.shapeit5.bcf"

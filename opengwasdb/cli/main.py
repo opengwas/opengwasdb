@@ -607,6 +607,24 @@ _VALIDATE_LD_STORE_OPTION = typer.Option(
     help=_LD_STORE_HELP + " Given, the clumps.reclump rule re-clumps a seeded sample.",
 )
 _CLUMP_LD_STORE_OPTION = typer.Option(..., "--ld-store", help=_LD_STORE_HELP)
+# ADR 0109: an ancestry's Y Store, the males-only LD or Genotype Store its Analyses' Y rows
+# are clumped against. Without one, Y rows are absent from the ancestry's LD Store and marked
+# so.
+_LD_STORE_Y_HELP = (
+    "ANCESTRY=PATH: the Y Store (a males-only LD Store or Genotype Store of chromosome Y) the Y "
+    "rows of the Analyses whose assigned_ancestry is ANCESTRY are clumped against; ANCESTRY "
+    "must also have an --ld-store (ADR 0109). Without one, their Y rows are marked absent."
+)
+_LD_STORE_Y_OPTION = typer.Option(None, "--ld-store-y", help=_LD_STORE_Y_HELP)
+# An ancestry's MT Store, the LD or Genotype Store of MT alone built from MT's own keep (the
+# unrelated keep less the samples with no chrM call), routed as the Y Store is.
+_LD_STORE_MT_HELP = (
+    "ANCESTRY=PATH: the MT Store (an LD Store or Genotype Store of chromosome MT alone, of either "
+    "sex) the MT rows of the Analyses whose assigned_ancestry is ANCESTRY are clumped against; "
+    "ANCESTRY must also have an --ld-store (ADR 0109). Without one, their MT rows are marked "
+    "absent."
+)
+_LD_STORE_MT_OPTION = typer.Option(None, "--ld-store-mt", help=_LD_STORE_MT_HELP)
 _VALIDATE_SEED_OPTION = typer.Option(
     0,
     "--fidelity-seed",
@@ -617,30 +635,39 @@ _VALIDATE_SEED_OPTION = typer.Option(
 )
 
 
-def _ld_store_mapping(values: list[str] | None) -> dict[str, str]:
+def _ld_store_mapping(values: list[str] | None, option: str = "--ld-store") -> dict[str, str]:
     """`--ld-store ANCESTRY=PATH` values as a mapping; a malformed or repeated one is refused."""
     mapping: dict[str, str] = {}
     for value in values or []:
         ancestry, separator, location = value.partition("=")
         if not separator or not ancestry.strip() or not location.strip():
-            raise typer.BadParameter(f"--ld-store {value!r} is not ANCESTRY=PATH")
+            raise typer.BadParameter(f"{option} {value!r} is not ANCESTRY=PATH")
         if ancestry in mapping:
-            raise typer.BadParameter(f"--ld-store names {ancestry!r} twice")
+            raise typer.BadParameter(f"{option} names {ancestry!r} twice")
         mapping[ancestry] = location
     return mapping
+
+
+def _given_mapping(values: list[str] | None, option: str) -> dict[str, str] | None:
+    """`_ld_store_mapping`, or None when the option was not given."""
+    return _ld_store_mapping(values, option) or None
 
 
 @app.command("clump")
 def clump_command(
     store_path: Path,
     ld_store: list[str] = _CLUMP_LD_STORE_OPTION,
+    ld_store_y: list[str] | None = _LD_STORE_Y_OPTION,
+    ld_store_mt: list[str] | None = _LD_STORE_MT_OPTION,
 ) -> None:
     """Clump a 0.3.0 Store Release's 5e-8 tier in place: the Clumps, n_loci_5e8 and
     n_unclumped_5e8 (spec §18.1, ADR 0106). Prints what it did as JSON."""
     from opengwasdb.clumps import ClumpRefusal, clump_store
 
+    y_stores = _ld_store_mapping(ld_store_y, "--ld-store-y")
+    mt_stores = _ld_store_mapping(ld_store_mt, "--ld-store-mt")
     try:
-        run = clump_store(store_path, _ld_store_mapping(ld_store))
+        run = clump_store(store_path, _ld_store_mapping(ld_store), y_stores, mt_stores)
     except ClumpRefusal as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
@@ -654,13 +681,16 @@ def validate_command(
     n_workers: int = _VALIDATE_WORKERS_OPTION,
     ld_store: list[str] | None = _VALIDATE_LD_STORE_OPTION,
     fidelity_seed: int = _VALIDATE_SEED_OPTION,
+    ld_store_y: list[str] | None = _LD_STORE_Y_OPTION,
+    ld_store_mt: list[str] | None = _LD_STORE_MT_OPTION,
 ) -> None:
     """Validate a local Store Release."""
 
     from opengwasdb.validation import validate_store
     result = validate_store(
-        store_path, n_workers=n_workers, ld_stores=_ld_store_mapping(ld_store) or None,
-        fidelity_seed=fidelity_seed,
+        store_path, n_workers=n_workers, ld_stores=_given_mapping(ld_store, "--ld-store"),
+        fidelity_seed=fidelity_seed, ld_stores_y=_given_mapping(ld_store_y, "--ld-store-y"),
+        ld_stores_mt=_given_mapping(ld_store_mt, "--ld-store-mt"),
     )
     if output_format is ReportFormat.json:
         # `findings` names the rule behind each record, and the skips beside the

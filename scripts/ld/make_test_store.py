@@ -258,7 +258,7 @@ def provenance_inputs(k: int) -> dict[str, object]:
             "samples_sha256": hashlib.sha256(("\n".join(iids) + "\n").encode()).hexdigest(),
         },
         "reference_assembly": "GRCh38",
-        "variant_filters": record.variant_filters(20, None),
+        "variant_filters": record.variant_filters(20, None, None),
     }
 
 

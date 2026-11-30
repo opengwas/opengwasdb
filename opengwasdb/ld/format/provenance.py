@@ -7,12 +7,20 @@ each to its table, so neither can drift from the spec silently.
 
 The provenance types a reader reads are ogquery's (`ogquery.ld.format.provenance`;
 opengwas/ogquery#2), re-exported here by name. This module keeps what only a producer and
-validation need: `Sourced`, `REQUIRED_KEYS` and `VALIDATION_RULES`.
+validation need: `Sourced`, `REQUIRED_KEYS` and `VALIDATION_RULES`; and, until ogquery's pin
+carries them, `Ploidy` (`variant_filters.ploidy`) and `Conversion`, its record of a Y or MT
+fileset's conversion (ADR 0109; #519). ogquery's lane adds `ogquery.ld.format.Ploidy` with the
+same name and keys, without `conversions`; when the pin moves, this one is imported from there.
+They live here, not in `opengwasdb.ld.build.record`, because validation (`opengwasdb.ld.store`,
+a lower layer) reads them too.
 """
 
-from __future__ import annotations
-
-from typing import Final, TypedDict
+# No `from __future__ import annotations`: `Ploidy`'s NotRequired keys must be seen at runtime,
+# where `provenance.ploidy` reads `Ploidy.__required_keys__`.
+import hashlib
+import json
+from collections.abc import Mapping
+from typing import Any, Final, NotRequired, TypedDict
 
 from ogquery.ld.format.provenance import (
     FORMAT_VERSION as FORMAT_VERSION,
@@ -76,6 +84,78 @@ from ogquery.ld.format.provenance import (
 from ogquery.ld.format.provenance import (
     release_of as release_of,
 )
+
+
+class Conversion(TypedDict):
+    """What a Y or MT fileset's conversion did (`opengwasdb.ld.build.haploid`; ld-store §7):
+    counts and hashes only, never a sample identifier. In the rule's order, `records` read,
+    those `not_passing` FILTER, those `below_mac_across_all_samples`, the `universe` left, the
+    sites cut (`site_cut`, Y), the males cut (`male_cut`, Y), the samples with no chrM call left
+    out of the keep (`uncovered`, MT; None for Y), the `incomplete` variants (`--geno 0`) and
+    those `below_mac` over the samples kept; then the fileset's `variants` and `samples`, its
+    effective keep's `keep_sha256` and its `samples_sha256` (as `panel.samples_sha256`)."""
+
+    chromosome: str
+    rule: str
+    mac_min: int
+    site_missing_max: str | None
+    male_missing_max: str | None
+    records: int
+    not_passing: int
+    below_mac_across_all_samples: int
+    universe: int
+    site_cut: int
+    male_cut: int
+    uncovered: int | None
+    incomplete: int
+    below_mac: int
+    variants: int
+    samples: int
+    keep_sha256: str
+    samples_sha256: str
+
+
+# Follow-up, when the engine's pin moves to ogquery >= 0.7 with epic #508's run (0.6.0 is #508's
+# breaking index-space release, so not before): re-export ogquery's `Ploidy`, which has these
+# keys but `conversions`, adding `conversions` as NotRequired (a subclass or upstream); keep
+# `Conversion`; and drop the cast in `record.variant_filters`.
+class Ploidy(TypedDict):
+    """`variant_filters.ploidy`: how a store holding X, Y or MT counted their copies (ld-store §7,
+    ADR 0109). The one definition of its keys: the builder writes it, `provenance.ploidy` checks
+    it and `opengwasdb.clumps` reads a Y Store's.
+
+    `chromosomes` are the X, Y and MT held, in order; `males` and `females` the kept samples'
+    counts, both None when the psam does not give every kept sample's sex (a store of MT, which
+    needs none) or, for an import, when the producer publishes no split; `male_x_coding` is
+    `"0/2"`; `x_pars_grch38` GRCh38's PARs; `mac_min_haploid` the floor on Y and MT. An import
+    adds `male_x_coding_evidence`; a build from converted Y or MT filesets adds `conversions`,
+    each fileset's `Conversion` by its pgen's name."""
+
+    chromosomes: list[str]
+    sex_source: str
+    males: int | None
+    females: int | None
+    male_x_coding: str
+    x_pars_grch38: list[list[int]]
+    mac_min_haploid: int
+    male_x_coding_evidence: NotRequired[str]
+    conversions: NotRequired[dict[str, Conversion]]
+
+
+class PcCheckFrom(TypedDict):
+    """`adjustment.pc_check_from`: the Store whose passed PC Check a build of Y or MT alone
+    records in place of running one (ADR 0109, D5; owner ruling of 29 November 2026). Written only
+    by such a build: absent, the Store ran its own check or none. The Store is named by its
+    `kind` (`ld_store` or `genotype_store`), `panel_id`, `ancestry`, `samples_sha256` and
+    `format_version`, and identified by `provenance_sha256`, its record's canonical SHA-256
+    (`provenance_sha256`)."""
+
+    kind: str
+    panel_id: str
+    ancestry: str
+    samples_sha256: str
+    format_version: str
+    provenance_sha256: str
 
 
 class Sourced(TypedDict):
@@ -155,6 +235,7 @@ VALIDATION_RULES: Final = (
     "provenance.encoding",
     "provenance.distances",
     "provenance.threshold",
+    "provenance.ploidy",
     "variants.chromosomes",
     "variants.order",
     "variants.identity",
@@ -180,3 +261,35 @@ VALIDATION_RULES: Final = (
     "partners.far",
     "provenance.partner_threshold",
 )
+
+
+def provenance_sha256(record: Mapping[str, Any]) -> str:
+    """The SHA-256 of a Store's root provenance record as canonical JSON (ADR 0106 §4): how a
+    Store that names another, a clumping's `ld_stores` entry or a borrowed PC Check's
+    `adjustment.pc_check_from` (ADR 0109, D5), says which one it names."""
+    text = json.dumps(
+        record, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class _Missing:
+    """The one value `lookup` gives for a key a record does not hold: never None, which a record
+    may hold, and shown as "missing" in a refusal."""
+
+    def __repr__(self) -> str:
+        return "missing"
+
+
+MISSING: Final = _Missing()
+
+
+def lookup(record: object, key: str) -> Any:
+    """The value at dotted `key` of a provenance record (`"adjustment.pc_file.sha256"`), or
+    `MISSING`: the one walker validation, the borrowed PC Check and the join read records by."""
+    node: Any = record
+    for part in key.split("."):
+        if not isinstance(node, Mapping) or part not in node:
+            return MISSING
+        node = node[part]
+    return node

@@ -38,7 +38,7 @@ than guessed into a physical chromosome. Numeric labels outside the enumerated
 Every reader path, including projected hot paths, applies the same mapping
 before constructing an ALID.
 
-Pseudoautosomal regions are out of scope. The package has no separate `PAR`,
+Pseudoautosomal regions are out of scope. (Narrowed by [ADR 0109](0109-x-y-and-mt-in-ld-references.md): the LD Store builder refuses a pgen's numeric `25`, plink's XY, rather than read it as MT, and keeps a PAR variant on `X`.) The package has no separate `PAR`,
 `PAR1`, or `PAR2` identity model; an X-coordinate remains on canonical `X` and
 this decision does not remap coordinates between assemblies or chromosome
 names.

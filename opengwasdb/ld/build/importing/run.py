@@ -1,4 +1,10 @@
-"""Chromosome-bounded, restartable Pan-UKB import through StoreWriter (ADR 0101)."""
+"""Chromosome-bounded, restartable Pan-UKB import through StoreWriter (ADR 0101).
+
+With `join_onto`, an import is joined onto a published or joined Store, read only, into a new
+Store that holds both (ADR 0109, #519 R3: Pan-UKB's X onto its published autosomes). The import
+is written at that Store's far_bp, which each chromosome it adds must reach; its `variant_filters`
+are reconciled over every chromosome held; and the Store's component files are hard-linked, never
+written."""
 
 from __future__ import annotations
 
@@ -17,7 +23,7 @@ from typing import Any, Final, cast
 
 import numpy as np
 import zarr
-from ogquery.ld.format import Provenance
+from ogquery.ld.format import Adjustment, Panel, Provenance, VariantFilters
 from ogquery.ld.format.geometry import stop_within
 from ogquery.ld.store import Variants
 
@@ -40,13 +46,28 @@ from opengwasdb.ld.build.importing.lift import (
 from opengwasdb.ld.build.importing.matrix import IntArray, MatrixSource, correlation, diagonal_mask
 from opengwasdb.ld.build.importing.policy import DISPLACED_CAP, FAR_TARGET_BP
 from opengwasdb.ld.build.record import sha256
-from opengwasdb.ld.format import NEAR_BP, REncoding, Sourced
+from opengwasdb.ld.format import NEAR_BP, REncoding, Sourced, provenance_sha256, t_far
 from opengwasdb.ld.store import StoreWriter
+from opengwasdb.ld.store.joining import shared_problem, source_problem
+from opengwasdb.ld.store.layout import chromosomes_listed
 from opengwasdb.variants.normalise import chromosome_rank
+from opengwasdb.variants.ploidy import MALE_X_CODING, X_PARS
 from opengwasdb.version import __version__
 
 # The source policy, not an encoding default (owner opengwas/ogld#88; ADR 0101).
 PANUKB_SCALE: Final = 2047
+#: Pan-UKB EUR's panel and covariates, as every import of it records them (ADR 0101).
+PANUKB_N: Final = 420542
+PANUKB_PANEL: Final[Panel] = {
+    "id": "Pan-UKB-EUR",
+    "ancestry": "EUR",
+    "n": PANUKB_N,
+    "samples_sha256": None,
+}
+PANUKB_COVARIATES: Final = ["age", "sex", "age*sex", "age^2", "age^2*sex"] + [
+    f"PC{i}" for i in range(1, 11)
+]
+PANUKB_T_PARTNER: Final = 0.001
 
 
 @dataclass(frozen=True)
@@ -63,6 +84,78 @@ class ImportInputs:
     download_workers: int = 8
     far_target_bp: int = FAR_TARGET_BP
     displaced_cap: int = DISPLACED_CAP
+    #: A published or joined Store whose closed chromosomes this import is joined onto, read
+    #: only, into a new Store at `out` (ADR 0109, #519 R3): Pan-UKB's X onto its autosomes.
+    join_onto: Path | None = None
+
+
+@dataclass(frozen=True)
+class JoinedOnto:
+    """The Store an import is joined onto: its path, record, chromosomes and identity."""
+
+    path: Path
+    record: dict[str, Any]
+    chromosomes: list[str]
+    provenance_sha256: str
+
+
+def joined_onto(inputs: ImportInputs) -> JoinedOnto | None:
+    """The Store `inputs.join_onto` names, opened read-only and judged before anything is
+    planned, by the join's own rule (`joining.shared_problem`, `joining.source_problem`)
+    against the record this import writes: one assembly, n, k, r_scale, covariates, encoding,
+    distances, thresholds, panel, adjustment and source kind, and `variant_filters` that differ
+    only as ruled. Each mismatch is refused naming the field and both values."""
+    if inputs.join_onto is None:
+        return None
+    path = inputs.join_onto
+    root = zarr.open_group(str(path), mode="r")
+    record = root.attrs.get("ld_store")
+    if not isinstance(record, dict):
+        raise ValueError(f"{path}: not an LD Store, so nothing is joined onto it")
+    table = root["variants"]
+    assert isinstance(table, zarr.Group)
+    chromosomes = [name for name, _, _ in chromosomes_listed(table.attrs["chromosomes"])]
+    expected = _written(record.get("far_bp"), chromosomes)
+    sides = ("the Store", "the import")
+    problem = shared_problem(record, expected, sides) or source_problem(record, expected, sides)
+    if problem is not None:
+        raise ValueError(
+            f"{path}: it disagrees with this import on {problem}; an import is joined only onto "
+            "a Store it matches (ADR 0101)"
+        )
+    return JoinedOnto(path, dict(record), chromosomes, provenance_sha256(record))
+
+
+def _written(far_bp: object, chromosomes: list[str]) -> dict[str, Any]:
+    """What an import of Pan-UKB writes of what the join compares: its store's encoding, distances
+    and thresholds at `far_bp`, and its provenance's panel, adjustment, assembly, source kind and
+    `variant_filters` over `chromosomes`."""
+    encoding = REncoding(PANUKB_SCALE)
+    return {
+        "reference_assembly": "GRCh38",
+        "panel": PANUKB_PANEL.copy(),
+        "adjustment": _adjustment(),
+        "encoding": encoding.record(),
+        "near_bp": NEAR_BP,
+        "far_bp": far_bp,
+        "t_far": t_far(PANUKB_N, len(PANUKB_COVARIATES)),
+        "t_partner": PANUKB_T_PARTNER,
+        "source": {"kind": "ld_matrix"},
+        "variant_filters": import_variant_filters(chromosomes),
+    }
+
+
+def _adjustment() -> Adjustment:
+    """Pan-UKB's covariates, as every import of it records them: an imported matrix's, with no
+    target, minimum, PC File or PC Check (ld-store §7)."""
+    return {
+        "covariates": list(PANUKB_COVARIATES),
+        "k": len(PANUKB_COVARIATES),
+        "k_target": None,
+        "k_min": None,
+        "pc_file": None,
+        "pc_check": None,
+    }
 
 
 def _save(path: Path, table: Lifted) -> None:
@@ -93,11 +186,11 @@ def load_lifted(path: Path) -> Lifted:
         )
 
 
-def _identity(inputs: ImportInputs, out: Path) -> dict[str, Any]:
+def _identity(inputs: ImportInputs, out: Path, onto: JoinedOnto | None) -> dict[str, Any]:
     pins = {
         name: sha256(getattr(inputs, name)) for name in ("metadata", "variants", "chain", "fasta")
     }
-    return {
+    identity: dict[str, Any] = {
         "inputs": pins,
         "ledger_sha256": sha256(inputs.ledger) if inputs.ledger else None,
         "out": str(out.resolve()),
@@ -105,6 +198,13 @@ def _identity(inputs: ImportInputs, out: Path) -> dict[str, Any]:
         "displaced_cap": inputs.displaced_cap,
         "schema": 2,
     }
+    if onto is not None:
+        # Only a joined import carries the key, so every earlier work directory still resumes.
+        identity["join_onto"] = {
+            "path": str(onto.path.resolve()),
+            "provenance_sha256": onto.provenance_sha256,
+        }
+    return identity
 
 
 def _saved_plan(plan_path: Path, identity: dict[str, Any]) -> dict[str, Any] | None:
@@ -155,29 +255,84 @@ def _plan_path(inputs: ImportInputs) -> Path:
 
 
 def _new_plan(
-    inputs: ImportInputs, metadata: dict[str, Any], identity: dict[str, Any]
+    inputs: ImportInputs,
+    metadata: dict[str, Any],
+    identity: dict[str, Any],
+    onto: JoinedOnto | None,
 ) -> dict[str, Any]:
     source = MatrixSource(inputs.work, metadata)
     chromosomes: dict[str, Any] = {}
     for name, rows in variant_chromosomes(inputs.variants):
+        if onto is not None and name in onto.chromosomes:
+            raise ValueError(f"{onto.path} already holds {name}: an import adds chromosomes only")
         chromosomes[name] = _plan_chromosome(inputs, source, name, rows)
     if not chromosomes:
         raise ValueError("variant TSV is empty")
     plan = {
         "identity": identity,
         "chromosomes": chromosomes,
-        "far_bp": min(chrom["far_bp"] for chrom in chromosomes.values()),
+        "far_bp": _far_bp(chromosomes, onto),
     }
     atomic_json(_plan_path(inputs), plan)
     return plan
 
 
-def _plan(inputs: ImportInputs, out: Path, metadata: dict[str, Any]) -> dict[str, Any]:
-    identity = _identity(inputs, out)
+def _far_bp(chromosomes: dict[str, Any], onto: JoinedOnto | None) -> int:
+    """The store's far_bp: the least radius its chromosomes reach; joined onto a Store, that
+    Store's, which every chromosome imported must reach (one far_bp per store, ld-store §7)."""
+    if onto is None:
+        return min(int(chrom["far_bp"]) for chrom in chromosomes.values())
+    far = int(onto.record["far_bp"])
+    for name, chrom in chromosomes.items():
+        if chrom["far_bp"] < far:
+            raise ValueError(
+                f"chromosome {name}: liftover reaches {chrom['far_bp']:,} bp, below the far_bp "
+                f"{far:,} of {onto.path}, which it is joined onto"
+            )
+    return far
+
+
+def _plan(
+    inputs: ImportInputs, out: Path, metadata: dict[str, Any], onto: JoinedOnto | None = None
+) -> dict[str, Any]:
+    identity = _identity(inputs, out, onto)
     saved = _saved_plan(_plan_path(inputs), identity)
     if saved is not None:
         return saved
-    return _new_plan(inputs, metadata, identity)
+    return _new_plan(inputs, metadata, identity, onto)
+
+
+#: Why Pan-UKB's chrX LD is the 0/2 coding (ADR 0109): what its code does, not what its page says.
+_PANUKB_X_EVIDENCE: Final = (
+    "atgu/ukbb_pan_ancestry compute_ld_matrix.py L242-258 unions chrX's UKB v3 imputed BGEN "
+    "dosages, in which males are diploid (Hail's import_bgen admits only ploidy 2), unchanged into "
+    "the matrix, and regresses out sex, age, age2, age*sex, age2*sex and PC1-10; Pan-UKB's LD page "
+    "(website/docs/ld.md L19) says males are coded 0/1, which no published code implements"
+)
+
+
+def import_variant_filters(chromosomes: list[str]) -> VariantFilters:
+    """An import's `variant_filters`: Pan-UKB's own QC, and, when it holds X, the `ploidy`
+    record `provenance.ploidy` holds it to (ld-store §7, ADR 0109). Pan-UKB publishes no sex
+    split, so `males` and `females` are null; its MAC floor of 20 is every chromosome's."""
+    filters: dict[str, object] = {
+        "filter": ["PASS", "."],
+        "mac_min": 20,
+        "info_min": 0.8,
+        "autosomes_only": "X" not in chromosomes,
+    }
+    if "X" in chromosomes:
+        filters["ploidy"] = {
+            "chromosomes": ["X"],
+            "sex_source": "Pan-UKB: UKB sex, regressed out as a covariate; counts unpublished",
+            "males": None,
+            "females": None,
+            "male_x_coding": MALE_X_CODING,
+            "male_x_coding_evidence": _PANUKB_X_EVIDENCE,
+            "x_pars_grch38": [list(par) for par in X_PARS],
+            "mac_min_haploid": 20,
+        }
+    return cast(VariantFilters, filters)
 
 
 def _sourced(
@@ -210,28 +365,15 @@ def _sourced(
             "description": json.dumps(description, sort_keys=True),
             "sha256": {**plan["identity"]["inputs"], **hashes},
         },
-        "panel": {"id": "Pan-UKB-EUR", "ancestry": "EUR", "n": 420542, "samples_sha256": None},
+        "panel": PANUKB_PANEL.copy(),
         "reference_assembly": "GRCh38",
-        "variant_filters": {
-            "filter": ["PASS", "."],
-            "mac_min": 20,
-            "info_min": 0.8,
-            "autosomes_only": True,
-        },
+        "variant_filters": import_variant_filters(list(plan["chromosomes"])),
         "variants_dropped": {
             "zero_variance": losses.get("nonpositive_diagonal", 0),
             "duplicate_reversed_indel": 0,
             **losses,
         },
-        "adjustment": {
-            "covariates": ["age", "sex", "age*sex", "age^2", "age^2*sex"]
-            + [f"PC{i}" for i in range(1, 11)],
-            "k": 15,
-            "k_target": None,
-            "k_min": None,
-            "pc_file": None,
-            "pc_check": None,
-        },
+        "adjustment": _adjustment(),
         "pc_diagnostic": None,
         "software": {"ogld": __version__, "numpy": np.__version__, "zarr": zarr.__version__},
         "build": {
@@ -241,6 +383,50 @@ def _sourced(
             "threads": inputs.threads,
         },
     }
+
+
+def _onto_sourced(sourced: Sourced, plan: dict[str, Any], onto: JoinedOnto) -> Sourced:
+    """The joined Store's provenance: the import's, with the Store it was joined onto merged in.
+
+    `variant_filters` are over every chromosome held. The source's pins and description are that
+    Store's, with the import's added: its per-chromosome radii and losses beside the others', and
+    any pin or setting whose value differs from that Store's keyed `<key>:<chromosomes>`, so
+    neither is lost. `joined_onto` names that Store, and its losses are added to the import's."""
+    label = ",".join(plan["chromosomes"])
+    theirs = onto.record["source"]
+    own = json.loads(sourced["source"]["description"])
+    description = _merged(json.loads(theirs["description"]), own, label)
+    description["joined_onto"] = {
+        "provenance_sha256": onto.provenance_sha256,
+        "chromosomes": onto.chromosomes,
+    }
+    dropped = Counter(onto.record["variants_dropped"])
+    dropped.update(sourced["variants_dropped"])
+    return {
+        **sourced,
+        "source": {
+            "kind": sourced["source"]["kind"],
+            "description": json.dumps(description, sort_keys=True),
+            "sha256": _merged(dict(theirs["sha256"]), dict(sourced["source"]["sha256"]), label),
+        },
+        "variant_filters": import_variant_filters([*onto.chromosomes, *plan["chromosomes"]]),
+        "variants_dropped": dict(dropped),
+    }
+
+
+_BY_CHROMOSOME: Final = ("far_bp_by_chromosome", "displaced_by_chromosome")
+
+
+def _merged(theirs: dict[str, Any], mine: dict[str, Any], label: str) -> dict[str, Any]:
+    merged = dict(theirs)
+    for key, value in mine.items():
+        if key in _BY_CHROMOSOME:
+            merged[key] = {**theirs.get(key, {}), **value}
+        elif key in theirs and theirs[key] != value:
+            merged[f"{key}:{label}"] = value
+        else:
+            merged[key] = value
+    return merged
 
 
 def _write(
@@ -265,9 +451,9 @@ def _write(
         encoding=REncoding(PANUKB_SCALE),
         near_bp=NEAR_BP,
         far_bp=plan["far_bp"],
-        n=420542,
-        k=15,
-        t_partner=0.001,
+        n=PANUKB_N,
+        k=len(PANUKB_COVARIATES),
+        t_partner=PANUKB_T_PARTNER,
         compress_workers=inputs.threads,
     )
     positions = table.variants.position
@@ -342,7 +528,7 @@ def plan_panukb(inputs: ImportInputs, out: Path) -> dict[str, Any]:
     (opengwas/opengwasdb-stores#542).
     """
     with _owned_work(inputs, out):
-        return _plan(inputs, out, json.loads(inputs.metadata.read_text()))
+        return _plan(inputs, out, json.loads(inputs.metadata.read_text()), joined_onto(inputs))
 
 
 def _closed_chromosome(
@@ -379,16 +565,15 @@ def _publish(
     paths: list[Path],
     losses: Counter[str],
     start: float,
+    onto: JoinedOnto | None,
 ) -> Provenance:
     assembled = inputs.work / "assembled.store"
     if assembled.exists():
         shutil.rmtree(assembled)
-    made = StoreWriter.join(
-        assembled,
-        paths,
-        _sourced(inputs, plan, parts.hashes, dict(losses), time.monotonic() - start),
-        threads=inputs.threads,
-    )
+    sourced = _sourced(inputs, plan, parts.hashes, dict(losses), time.monotonic() - start)
+    if onto is not None:
+        sourced, paths = _onto_sourced(sourced, plan, onto), [onto.path, *paths]
+    made = StoreWriter.join(assembled, paths, sourced, threads=inputs.threads)
     out.parent.mkdir(parents=True, exist_ok=True)
     assembled.rename(out)
     return made
@@ -428,14 +613,15 @@ def _import(
 ) -> Provenance:
     start = time.monotonic()
     metadata = json.loads(inputs.metadata.read_text())
-    plan = _plan(inputs, out, metadata)
+    onto = joined_onto(inputs)
+    plan = _plan(inputs, out, metadata, onto)
     ledger = json.loads(inputs.ledger.read_text()) if inputs.ledger else inventory(fetch)
     cache = inputs.work / "parts"
     parts = Parts(cache, ledger, local=inputs.parts, fetch=fetch)
     paths, losses, kept = _close_chromosomes_releasing_parts(
         inputs, plan, metadata, parts, start, on_chromosome
     )
-    made = _publish(inputs, out, plan, parts, paths, losses, start)
+    made = _publish(inputs, out, plan, parts, paths, losses, start, onto)
     if kept:
         print(f"kept {kept} unowned {'part' if kept == 1 else 'parts'}")
     return made

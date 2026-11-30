@@ -234,6 +234,52 @@ does with a clumped 0.3.0 release was measured on main's fixtures on 25 Nov 2026
 
 Nothing is misread or half-carried. That is why this is not a patch move, unlike #430's 0.2.1.
 
+**#519 adds `ld_stores_y` to the `clumps` attribute, and `format_version` does not move (spec
+§18.1, ADR 0109 decision 5).** The step always writes it, each ancestry's Y Store by identity,
+`{}` when none was given; it is optional when read, so the 15 Stores clumped before #519, which
+lack it, stay valid. What package 0.28.0, which knows nothing of it, does with a Store clumped
+with a Y Store was measured on this package's fixture (a Dense release of X and Y rows clumped
+with a males-only Genotype Store as its Y Store, #519 round 8):
+- its clumps rules without `--ld-store` pass: the key is ignored;
+- its `validate --ld-store` fails `clumps.reclump` ("lead and r differ from a re-clump"): it
+  re-clumps the Y rows against the LD Store alone, which holds no Y, and finds them changed.
+
+The fix is to upgrade the package and give `validate --ld-store-y` the Y Store the group
+records. A Store clumped with no Y Store (`ld_stores_y` `{}`) clumps its Y rows absent either
+way.
+
+**#519, part 2, adds `ld_stores_mt` the same way, and `format_version` does not move.** The
+step always writes it, each ancestry's MT Store by identity, `{}` when none was given; it is
+optional when read. What package 0.29.0, which knows `ld_stores_y` and nothing of
+`ld_stores_mt`, does with a Store clumped with an MT Store was measured on 29 Nov 2026 (a Dense
+release of 30 X and 30 MT rows, clumped against an X LD Store with an MT LD Store of both sexes
+as its MT Store; `fffc46a5`):
+- its clumps rules without `--ld-store` pass: the key is ignored;
+- its `validate --ld-store` fails `clumps.reclump` ("a: lead and r differ from a re-clump"): it
+  re-clumps the MT rows against the LD Store alone and finds them changed.
+
+The fix is the same: upgrade, and give `validate --ld-store-mt` the MT Store the group records;
+the package at this change passes that Store with `--ld-store` and `--ld-store-mt`. A Store
+clumped with no MT Store clumps its MT rows absent either way, but only because no LD Store
+holds MT: all six under `/data/opengwasdb/ld-stores/` hold chromosomes 1–22 alone (verified 29
+November 2026). 0.29.0 would clump the MT rows of an LD Store holding MT; this package refuses
+such an `--ld-store`, naming `--ld-store-mt`.
+
+**#519, part 2, also adds two LD Store provenance records, and the LD Store `format_version` does
+not move:** a borrowed PC Check's `adjustment.pc_check_from` (ld-store §7), and a joined Store's
+merged `source.description` (`joined_onto`, `far_bp_by_chromosome` with X) and `source.sha256`
+(`variants:X` beside the autosomes' pins). What package 0.29.0 (`45053133`) does with them was
+measured on 29 Nov 2026, with `opengwasdb ld validate --threads 4` from its tree:
+- the real EUR Y Store borrowing a chr22 main Store's check (`scratch/519-mt/r2/eur-y.store`):
+  all 31 rules ok, exit 0;
+- a joined fixture Store (the Pan-UKB fixture's chromosomes 1 and 2 with an X import joined onto
+  them, `tests/ld/test_import_join.py`): all 31 rules ok, exit 0.
+
+This package reports the same on both. 0.29.0 neither refuses nor misreads them: it ignores
+`pc_check_from`, and reads `source.description` as the string it is. It does not check
+`pc_check_from`'s shape, so a malformed borrowed record passes it, and only this package's
+`provenance.complete` reports it.
+
 **#522 adds 0.3.1 for the Hybrid collision record** (owner ruling, 30 Nov 2026,
 ADR 0112 §9). A Hybrid root declares `source_alid_collisions` and holds the sidecar
 files beside its shared Variant Table. Its Dense Component retains 0.3.0. The builder
