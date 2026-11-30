@@ -5,6 +5,8 @@ import json
 import logging
 import math
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
@@ -1855,6 +1857,17 @@ def complete_hybrid_command(
     )
 
 
+@contextmanager
+def _ragged_dbsnp_errors() -> Iterator[None]:
+    """Present a Ragged writer reference refusal as an option error."""
+    from opengwasdb.variants.dbsnp import DbsnpError
+
+    try:
+        yield
+    except DbsnpError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--dbsnp") from exc
+
+
 @app.command("build-ragged-besd")
 def build_ragged_besd_command(
     besd_prefix: Path,
@@ -1877,6 +1890,7 @@ def build_ragged_besd_command(
     allow_unverified_eaf: bool = typer.Option(False, help=_ALLOW_UNVERIFIED_HELP),
     admission_record: Path = _ADMISSION_RECORD_OPTION,
     byte_genome: Path | None = _BYTE_GENOME_OPTION,
+    dbsnp: _BUILD_DBSNP_OPTION = None,
 ) -> None:
     """Build a Ragged Observed-Only store from BESD files.
 
@@ -1888,28 +1902,32 @@ def build_ragged_besd_command(
     --store-esi-eaf stores the .esi frequency per association, checked once
     against --eaf-reference (ADR 0067). --admission-record names where
     Association Admission's record goes (#357).
+    For format 0.4.0, supply --byte-genome and its derived --dbsnp table together.
     """
     from opengwasdb.layouts.ragged.build_besd import build_ragged_from_besd
-    result = build_ragged_from_besd(
-        besd_prefix,
-        output_path,
-        store_id=store_id,
-        release_id=release_id,
-        association_coverage=association_coverage,
-        analyses_path=analyses,
-        tissue=tissue or None,
-        source_build=source_build,
-        overwrite=overwrite,
-        chain_file=chain_file,
-        variant_reference=variant_reference,
-        sample_size_table=sample_size_table,
-        store_esi_eaf=store_esi_eaf,
-        eaf_reference=eaf_reference,
-        eaf_reference_ancestry=eaf_reference_ancestry,
-        allow_unverified_eaf=allow_unverified_eaf,
-        admission_record=admission_record,
-        byte_genome=byte_genome,
-    )
+
+    with _ragged_dbsnp_errors():
+        result = build_ragged_from_besd(
+            besd_prefix,
+            output_path,
+            store_id=store_id,
+            release_id=release_id,
+            association_coverage=association_coverage,
+            analyses_path=analyses,
+            tissue=tissue or None,
+            source_build=source_build,
+            overwrite=overwrite,
+            chain_file=chain_file,
+            variant_reference=variant_reference,
+            sample_size_table=sample_size_table,
+            store_esi_eaf=store_esi_eaf,
+            eaf_reference=eaf_reference,
+            eaf_reference_ancestry=eaf_reference_ancestry,
+            allow_unverified_eaf=allow_unverified_eaf,
+            admission_record=admission_record,
+            byte_genome=byte_genome,
+            dbsnp=dbsnp,
+        )
     _echo_ragged_summary(result)
 
 
@@ -1931,6 +1949,7 @@ def build_ragged_ssf_command(
     regions: Annotated[Path | None, typer.Option(help=_BUILD_RAGGED_REGIONS_HELP)] = None,
     n_workers: int = typer.Option(1, help=_BUILD_SSF_WORKERS_HELP),
     byte_genome: Path | None = _BYTE_GENOME_OPTION,
+    dbsnp: _BUILD_DBSNP_OPTION = None,
 ) -> None:
     """Build a Ragged Observed-Only store from filtered GWAS-SSF files.
 
@@ -1957,17 +1976,21 @@ def build_ragged_ssf_command(
     decided what the release retains, and the manifest cannot recover it (#298).
     --admission-record names where Association Admission's record goes (#357).
     --regions is the bundle's region table, written as regions.tsv (#430).
+    For format 0.4.0, supply --byte-genome and its derived --dbsnp table together.
     """
     from opengwasdb.layouts.ragged.build_ssf import build_ragged_from_ssf
-    result = build_ragged_from_ssf(
-        manifest_path, filtered_dir, output_path,
-        store_id=store_id, release_id=release_id, association_coverage=association_coverage,
-        overwrite=overwrite, eaf_reference=eaf_reference,
-        eaf_reference_ancestry=eaf_reference_ancestry, allow_unverified_eaf=allow_unverified_eaf,
-        admission_record=admission_record, chain_file=chain_file,
-        liftover_failure_threshold=liftover_failure_threshold, regions=regions,
-        n_workers=n_workers, byte_genome=byte_genome,
-    )
+
+    with _ragged_dbsnp_errors():
+        result = build_ragged_from_ssf(
+            manifest_path, filtered_dir, output_path,
+            store_id=store_id, release_id=release_id, association_coverage=association_coverage,
+            overwrite=overwrite, eaf_reference=eaf_reference,
+            eaf_reference_ancestry=eaf_reference_ancestry,
+            allow_unverified_eaf=allow_unverified_eaf,
+            admission_record=admission_record, chain_file=chain_file,
+            liftover_failure_threshold=liftover_failure_threshold, regions=regions,
+            n_workers=n_workers, byte_genome=byte_genome, dbsnp=dbsnp,
+        )
     _echo_ragged_summary(result)
 
 
@@ -1983,7 +2006,12 @@ def complete_ragged_command(
     release_id: str = typer.Option(None),
     n_workers: int = typer.Option(1, help=_RAGGED_WORKERS_HELP),
     overwrite: bool = typer.Option(False),
-    byte_genome: CompleteByteGenome = None,
+    byte_genome: Annotated[
+        Path | None, typer.Option("--byte-genome", help="The 0.4.0 source's GRCh38 Byte Genome."),
+    ] = None,
+    dbsnp: Annotated[
+        Path | None, typer.Option("--dbsnp", help="The 0.4.0 source's derived dbSNP rsid table."),
+    ] = None,
 ) -> None:
     """Produce a Reference-Completed ragged store from an observed-only store.
 
@@ -1994,20 +2022,37 @@ def complete_ragged_command(
     with no region is carried observed-only; a region no LD block overlaps is
     listed in the summary (regions_without_block).
     """
-    from opengwasdb.layouts.ragged.complete import CompletionResult, complete_ragged_store
+    from opengwasdb.layouts.ragged.complete import complete_ragged_store
+    from opengwasdb.variants.dbsnp import DbsnpError
 
-    def complete_with_coverage() -> tuple[CompletionResult, str]:
-        result = complete_ragged_store(
-            source_path,
-            dest_path,
+    try:
+        result, elapsed = _timed(
+            complete_ragged_store, source_path, dest_path,
             _panel_source(ld_panel, ancestry, ld_panel_id),
             _completion_options(min_cor, release_id, n_workers, overwrite),
-            cis_window_bp=cis_window_bp,
-            byte_genome=byte_genome,
+            cis_window_bp=cis_window_bp, byte_genome=byte_genome, dbsnp=dbsnp,
         )
-        return result, _written_association_coverage(result.output_path)
+    except DbsnpError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--dbsnp") from exc
+    _echo_ragged_completion_result(result, elapsed)
 
-    (result, coverage), elapsed = _timed(complete_with_coverage)
+
+@app.command("complete-ragged-resume")
+def complete_ragged_resume_command(
+    checkpoint_dir: Path, n_workers: int = typer.Option(1, help=_RAGGED_WORKERS_HELP),
+) -> None:
+    """Resume Ragged completion with the input identities recorded in CHECKPOINT_DIR."""
+    from opengwasdb.layouts.ragged.complete import resume_ragged_completion
+    from opengwasdb.variants.dbsnp import DbsnpError
+
+    try:
+        result, elapsed = _timed(resume_ragged_completion, checkpoint_dir, n_workers=n_workers)
+    except DbsnpError as exc:
+        raise typer.BadParameter(str(exc), param_hint="checkpoint_dir") from exc
+    _echo_ragged_completion_result(result, elapsed)
+
+
+def _echo_ragged_completion_result(result: Any, elapsed: float) -> None:
     _echo_summary(
         {
             "output_path": str(result.output_path),
@@ -2018,7 +2063,7 @@ def complete_ragged_command(
             "n_missing": result.n_missing,
             "n_regions_without_block": len(result.regions_without_block),
             "regions_without_block": list(result.regions_without_block),
-            "association_coverage": coverage,
+            "association_coverage": _written_association_coverage(result.output_path),
             "elapsed_s": round(elapsed, 1),
         }
     )

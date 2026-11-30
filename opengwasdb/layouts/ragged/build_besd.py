@@ -35,7 +35,7 @@ from opengwasdb.admission import (
     admission_record_for,
 )
 from opengwasdb.admission.declared import declared_rules
-from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, switched_build
+from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, named_build
 from opengwasdb.build.eaf_orientation import EafOrientationReport, apply_orientation_evidence
 from opengwasdb.build.effect_consistency import (
     ConsistencySkip,
@@ -104,6 +104,7 @@ from opengwasdb.variants import (
 )
 from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, alid_sort_key
 from opengwasdb.variants.cpra import CpraGenome, SourceSite, settle_sites
+from opengwasdb.variants.dbsnp_build import BuildDbsnp
 from opengwasdb.variants.normalise import allele_fault, chromosome_fault, undeclared_reference
 from opengwasdb.variants.routing import collapse_duplicates
 from opengwasdb.variants.routing.cpra import HeldSettlement, SettledRows
@@ -147,7 +148,9 @@ def build_ragged_from_besd(
     eaf_reference: str | Path | None = None,
     eaf_reference_ancestry: str | None = None,
     allow_unverified_eaf: bool = False,
-    admission_record: str | Path | None = None, byte_genome: str | Path | None = None,
+    admission_record: str | Path | None = None,
+    byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> RaggedBuildResult:
     """Build a Ragged Observed-Only Store from BESD files.
 
@@ -164,31 +167,29 @@ def build_ragged_from_besd(
     When analyses_path is supplied, Analytical and Attribution Metadata are overlaid
     onto the EPI-derived analyses while keeping BESD coordinates authoritative (issue #173).
 
-    ``association_coverage`` has no default (issue #298): a BESD file set is the
-    eQTLGen-style cis case as often as it is a genome-wide one, so the layout
-    cannot tell which (ADR 0064).
+    BESD files do not record the retained Association Coverage. Callers must
+    supply ``association_coverage`` (#298, ADR 0064).
 
-    sample_size_table: per-pair N (`probe_id`, `snp_id`, `n`, grouped by probe in
-        `.epi` order) stored as an `n` plane; a pair it omits is missing, never
-        estimated (`sample_size_table` module, ADR 0067). None writes no plane.
-    store_esi_eaf: store the `.esi` frequency per association (opt-in, ADR 0067);
-        eaf_reference, eaf_reference_ancestry, allow_unverified_eaf: what it is
-        checked against, once -- refused without the flag.
-    admission_record: Association Admission's record (#357); byte_genome: 0.4.0 (#517).
+    sample_size_table: per-pair N (`probe_id`, `snp_id`, `n`, in `.epi` probe order).
+        Omitted pairs are missing. None omits the `n` plane (ADR 0067).
+    store_esi_eaf: store the `.esi` frequency per association (ADR 0067). The
+        EAF reference and verification options require this flag.
+    admission_record: Association Admission's record (#357). For a 0.4.0 build,
+    supply byte_genome and the dbSNP table derived against it together (ADR 0110).
     """
-    cpra = switched_build(byte_genome, variant_reference)
-    request = _BesdBuildRequest(
-        cpra=cpra, store_id=store_id, release_id=release_id,
-        coverage=coverage_for_layout(association_coverage, PrimaryStorageLayout.RAGGED),
-        analyses_path=analyses_path, tissue=tissue, source_build=source_build,
-        chain_file=chain_file, variant_reference=variant_reference,
-        sample_size_table=sample_size_table, store_esi_eaf=store_esi_eaf,
-        eaf_reference=eaf_reference, eaf_reference_ancestry=eaf_reference_ancestry,
-        allow_unverified_eaf=allow_unverified_eaf,
-        admission_record=admission_record_for(output_path, admission_record))
-    with OpenGWASDBStore.staging(Path(output_path), overwrite=overwrite) as staged:
-        axis, csr = _build_besd_release(staged, Path(besd_prefix), request)
-        return _summarise(Path(output_path), axis, csr.n_associations, request.coverage)
+    with named_build(byte_genome, dbsnp, variant_reference) as (cpra, dbsnp_input):
+        request = _BesdBuildRequest(
+            cpra=cpra, dbsnp=dbsnp_input, store_id=store_id, release_id=release_id,
+            coverage=coverage_for_layout(association_coverage, PrimaryStorageLayout.RAGGED),
+            analyses_path=analyses_path, tissue=tissue, source_build=source_build,
+            chain_file=chain_file, variant_reference=variant_reference,
+            sample_size_table=sample_size_table, store_esi_eaf=store_esi_eaf,
+            eaf_reference=eaf_reference, eaf_reference_ancestry=eaf_reference_ancestry,
+            allow_unverified_eaf=allow_unverified_eaf,
+            admission_record=admission_record_for(output_path, admission_record))
+        with OpenGWASDBStore.staging(Path(output_path), overwrite=overwrite) as staged:
+            axis, csr = _build_besd_release(staged, Path(besd_prefix), request)
+            return _summarise(Path(output_path), axis, csr.n_associations, request.coverage)
 
 
 @dataclass(frozen=True)
@@ -211,6 +212,7 @@ class _BesdBuildRequest:
     allow_unverified_eaf: bool = False
     #: A 0.4.0 build's verified Byte Genome (#517); None for a 0.3.0 build.
     cpra: CpraBuild | None = None
+    dbsnp: BuildDbsnp | None = None
 
     def __post_init__(self) -> None:
         """An orientation option without the frequency it orients is refused.
@@ -234,15 +236,17 @@ class _BesdBuildRequest:
             )
 
 
-def _write_axis(store_path: Path, axis: _EsiAxis, *, cpras: bool = False) -> None:
-    """The Store Variant Table, each row's `source_alid` with it (#449); a 0.4.0 one's
-    keys CPRAs, each row's `source_cpra`, and no rsid (#524)."""
-    write_variant_axis(
+def _write_axis(
+    store_path: Path, axis: _EsiAxis, dbsnp: BuildDbsnp | None,
+) -> dict[str, Any] | None:
+    """Keep the source placements and return the naming provenance of a CPRA axis."""
+    return write_variant_axis(
         store_path,
         axis.variants,
         axis.rsid_by_alid,
         [axis.source_alid_by_alid.get(v.alid) for v in axis.variants],
-        series=CPRA_AXIS if cpras else ALID_AXIS,
+        series=CPRA_AXIS if dbsnp is not None else ALID_AXIS,
+        dbsnp=dbsnp,
     )
 
 
@@ -265,7 +269,7 @@ def _build_besd_release(
     # Checked before anything is written: a build that is going to fail on a
     # flipped `.esi` fails before it spends the ingest (issue #115).
     eaf_report = _verify_eaf(axis, request)
-    _write_axis(staged.path, axis, cpras=request.cpra is not None)
+    dbsnp_provenance = _write_axis(staged.path, axis, request.dbsnp)
     # Phase 3 — Analysis metadata from the EPI records (optional manifest overlay).
     positions, trait_lift = _trait_positions(axis, request)
     analyses, se_divisors = _analysis_records(
@@ -302,6 +306,7 @@ def _build_besd_release(
         collisions=axis.collisions,
         annotations=_annotation_provenance(eaf_report, request, sample_sizes),
         cpra=None if request.cpra is None else request.cpra.declared(counts),
+        dbsnp=dbsnp_provenance,
     )
     return axis, csr
 
@@ -1858,6 +1863,7 @@ def _write_manifest(
     collisions: _VariantCollisions | None = None,
     annotations: dict[str, object] | None = None,
     cpra: CpraDeclarations | None = None,
+    dbsnp: dict[str, Any] | None = None,
 ) -> None:
     provenance: dict[str, object] = {
         "builder": "opengwasdb.v0.1_ragged_observed_besd",
@@ -1869,6 +1875,8 @@ def _write_manifest(
         **(annotations or {}),
         "ragged": ragged_provenance(staged.path, encoding),
     }
+    if dbsnp is not None:
+        provenance["dbsnp"] = dbsnp
     if lift is not None:
         # Only a build that lifted carries it: a same-assembly release has no
         # lift to describe, and inventing an empty record would say it had one.

@@ -7,20 +7,24 @@ import json
 from pathlib import Path
 
 import pysam
+import pytest
 from ogquery.genome import write_byte_genome
 
+from opengwasdb.validation.validate import validate_store
 from opengwasdb.variants.dbsnp import derive_dbsnp_rsids
 from tests.cpra_genome import contig
 
 
-def primary_genome(path: Path, *, changed: bool = False) -> Path:
+def primary_genome(
+    path: Path, *, changed: bool = False, chr2: str | bytes = "ACGT",
+) -> Path:
     bases = contig()
     if changed:
         bases = "C" + bases[1:]
     return write_byte_genome(
         path,
         [
-            ("1", [bases]), ("2", ["ACGT"]), ("3", [contig()]),
+            ("1", [bases]), ("2", [chr2]), ("3", [contig()]),
             *((contig_name, ["ACGT"]) for contig_name in [*map(str, range(4, 23)), "X", "Y", "MT"]),
         ],
         assembly="GRCh38",
@@ -59,7 +63,6 @@ def dbsnp_writer_table(
     return output
 
 
-
 def study_dbsnp(genome: Path) -> Path:
     """Derive the named study table once beside its immutable fixture Genome."""
     directory = genome.with_suffix(".test-dbsnp")
@@ -67,3 +70,33 @@ def study_dbsnp(genome: Path) -> Path:
     if table.exists():
         return table
     return dbsnp_writer_table(directory, genome)
+
+
+def assert_named_axis_validates(store: Path, genome: Path, table: Path) -> None:
+    """Check the writer's exact relation and persisted indexes against both inputs."""
+    result = validate_store(
+        store, byte_genome=genome, dbsnp=table,
+        rules=[
+            "manifest.dbsnp", "variant_table.rsid_integer_index", "variant_table.rsid_alias_index",
+            "variant_table.rsid_dbsnp",
+        ],
+    )
+    assert result.ok and not result.skipped, result.findings
+
+
+def run_ragged_writer(args: list[str], genome: Path | None, table_root: Path) -> None:
+    """Exercise the real CLI with the matching naming input when the fixture is CPRA."""
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+
+    if genome is not None:
+        table = dbsnp_writer_table(table_root, genome)
+        args += ["--byte-genome", str(genome), "--dbsnp", str(table)]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+
+
+@pytest.fixture(scope="module")
+def genome(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return primary_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")

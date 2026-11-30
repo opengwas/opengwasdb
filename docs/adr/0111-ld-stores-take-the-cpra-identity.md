@@ -107,8 +107,13 @@ every one of them is a deletion. 60,343 of its 119,632 variants have their A1 as
    can be recorded while the checkpoint is empty of prepared blocks and completed fills.
    `complete-hybrid` uses the same verified genome for Dense Component completion and
    rebuilds the shared Variant Axis and Overflow mapping by CPRA. The shared manifest records
-   the Dense Component's panel placement counts. `complete-ragged` and Ragged resume still
-   refuse a 0.4.0 source.
+   the Dense Component's panel placement counts.
+
+   *Note (30 Nov 2026, #517 and #524):* Ragged completion uses the same prepared blocks
+   and tests retained-region membership on canonical CPRA coordinates. Its resume verifies
+   the source, Byte Genome, LD panel and derived dbSNP table before reusing any block results.
+   The Ragged Observed-View Check verifies the recorded genome and panel, then uses the same
+   retained-region geometry.
 
    **Method ruling (owner, 30 Nov 2026, epic #525).** Format 0.4.0 retains the existing
    imputation method. The cubic rescaler's even terms can shift z after ALT orientation.

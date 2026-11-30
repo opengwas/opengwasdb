@@ -28,7 +28,7 @@ from numpy.typing import DTypeLike
 
 from opengwasdb import admission
 from opengwasdb.admission.declared import declared_rules
-from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, switched_build
+from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, named_build
 from opengwasdb.build.eaf_orientation import (
     EafOrientationReport,
     check_eaf_orientation,
@@ -90,6 +90,7 @@ from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.manifest import RegionsEntry
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, alid_sort_key, write_variant_axis
+from opengwasdb.variants.dbsnp_build import BuildDbsnp
 from opengwasdb.variants.normalise import (
     CanonicalVariant,
     chromosome_sort_key,
@@ -390,6 +391,7 @@ def build_ragged_from_ssf(
     regions: str | Path | None = None,
     n_workers: int = 1,
     byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> RaggedBuildResult:
     """Build a Ragged Observed-Only Store from filtered GWAS-SSF inputs.
 
@@ -409,26 +411,26 @@ def build_ragged_from_ssf(
     at a time. ``regions``, the bundle's region table, is refused whole before
     anything is built and written into the Store as `regions.tsv` (issue #430).
     ``n_workers``: sources the effect-consistency check reads at once (#510).
-    ``byte_genome`` makes the release 0.4.0 (#517, `cpra_rows`, `switched_build`).
+    A 0.4.0 build requires both ``byte_genome`` and its derived ``dbsnp`` table (ADR 0110).
     """
-    cpra = switched_build(byte_genome)
-    coverage = coverage_for_layout(association_coverage, PrimaryStorageLayout.RAGGED)
-    table = None if regions is None else read_region_table(regions, RAGGED_REFERENCE_ASSEMBLY)
-    out = Path(output_path)
-    with OpenGWASDBStore.staging(out, overwrite=overwrite) as staged:
-        return _build_ssf_release(
-            staged, out, (manifest_path, filtered_dir),
-            _SsfBuildRequest(
-                store_id=store_id, release_id=release_id, coverage=coverage,
-                eaf_reference=eaf_reference, eaf_reference_ancestry=eaf_reference_ancestry,
-                allow_unverified_eaf=allow_unverified_eaf,
-                admission_record=admission.admission_record_for(out, admission_record),
-                lift=LiftOptions(
-                    None if chain_file is None else Path(chain_file), liftover_failure_threshold
+    with named_build(byte_genome, dbsnp) as (cpra, dbsnp_input):
+        coverage = coverage_for_layout(association_coverage, PrimaryStorageLayout.RAGGED)
+        table = None if regions is None else read_region_table(regions, RAGGED_REFERENCE_ASSEMBLY)
+        out = Path(output_path)
+        with OpenGWASDBStore.staging(out, overwrite=overwrite) as staged:
+            return _build_ssf_release(
+                staged, out, (manifest_path, filtered_dir),
+                _SsfBuildRequest(
+                    store_id=store_id, release_id=release_id, coverage=coverage,
+                    eaf_reference=eaf_reference, eaf_reference_ancestry=eaf_reference_ancestry,
+                    allow_unverified_eaf=allow_unverified_eaf,
+                    admission_record=admission.admission_record_for(out, admission_record),
+                    lift=LiftOptions(
+                        None if chain_file is None else Path(chain_file), liftover_failure_threshold
+                    ),
+                    regions=table, n_workers=n_workers, cpra=cpra, dbsnp=dbsnp_input,
                 ),
-                regions=table, n_workers=n_workers, cpra=cpra,
-            ),
-        )
+            )
 
 
 @dataclass(frozen=True)
@@ -449,6 +451,7 @@ class _SsfBuildRequest:
     n_workers: int = 1
     #: A 0.4.0 build's verified Byte Genome (#517); None for a 0.3.0 build.
     cpra: CpraBuild | None = None
+    dbsnp: BuildDbsnp | None = None
 
 
 def _build_ssf_release(
@@ -474,12 +477,13 @@ def _build_ssf_release(
         allow_unverified_eaf=request.allow_unverified_eaf,
         keys_are_cpras=request.cpra is not None,
     )
-    variants, alid_to_idx = _build_variant_axis(
+    alid_to_idx, dbsnp_provenance = _build_variant_axis(
         staged, ingested.alid_variant, ingested.rsid_by_alid, ingested.source_alid_by_alid,
-        cpras=request.cpra is not None,
+        dbsnp=request.dbsnp,
     )
+    n_variants = len(alid_to_idx)
     csr, encoding, eaf_scopes = _encode_ssf_csr(
-        ingested.per_analysis, alid_to_idx, len(analytes), len(variants), staged.path,
+        ingested.per_analysis, alid_to_idx, len(analytes), n_variants, staged.path,
         [a.se_divisor for a in analytes],
     )
     _write_indexes_and_metadata(
@@ -493,7 +497,7 @@ def _build_ssf_release(
         regions = store_regions(staged.path, request.regions)
     _write_manifest(
         staged, request.store_id, request.release_id,
-        n_variants=len(variants), n_analyses=len(analytes), n_associations=csr.n_associations,
+        n_variants=n_variants, n_analyses=len(analytes), n_associations=csr.n_associations,
         manifest_path=str(manifest_path),
         stored_effect_scale=",".join(sorted({a.stored_effect_scale.value for a in analytes})),
         association_coverage=request.coverage,
@@ -505,9 +509,10 @@ def _build_ssf_release(
         lift=ingested.lift,
         regions=regions,
         cpra=None if request.cpra is None else request.cpra.declared(ingested.admission),
+        dbsnp=dbsnp_provenance,
     )
     return _finalise_result(
-        out, len(variants), len(analytes), csr.n_associations, request.coverage
+        out, n_variants, len(analytes), csr.n_associations, request.coverage
     )
 
 
@@ -1072,8 +1077,8 @@ def _build_variant_axis(
     rsid_by_alid: dict[str, str],
     source_alid_by_alid: dict[str, str | None],
     *,
-    cpras: bool = False,
-) -> tuple[list[CanonicalVariant], dict[str, int]]:
+    dbsnp: BuildDbsnp | None = None,
+) -> tuple[dict[str, int], dict[str, Any] | None]:
     """Sort the unique canonical variants into the axis and index the store.
 
     No `analyses` table (ADR 0034, issue #69): analyses.tsv is the sole
@@ -1084,16 +1089,17 @@ def _build_variant_axis(
     # A 0.4.0 axis is in spec §4.0's order, REF and ALT after the position.
     variants = sorted(
         alid_variant.values(),
-        key=(lambda v: alid_sort_key(v.alid)) if cpras
+        key=(lambda v: alid_sort_key(v.alid)) if dbsnp is not None
         else (lambda v: (chromosome_sort_key(v.chromosome), v.position)),
     )
     alid_to_idx = {v.alid: i for i, v in enumerate(variants)}
     print(f"Canonical variants: {len(variants):,}")
-    write_variant_axis(
+    dbsnp_provenance = write_variant_axis(
         staged.path, variants, rsid_by_alid, [source_alid_by_alid.get(v.alid) for v in variants],
-        series=CPRA_AXIS if cpras else ALID_AXIS,
+        series=CPRA_AXIS if dbsnp is not None else ALID_AXIS,
+        dbsnp=dbsnp,
     )
-    return variants, alid_to_idx
+    return alid_to_idx, dbsnp_provenance
 
 
 def _encode_ssf_csr(
@@ -1256,6 +1262,7 @@ def _write_manifest(
     lift: dict[str, object] | None = None,
     regions: RegionsEntry | None = None,
     cpra: CpraDeclarations | None = None,
+    dbsnp: dict[str, Any] | None = None,
 ) -> None:
     staged.write_manifest(
         observed_only_release_manifest(
@@ -1277,6 +1284,7 @@ def _write_manifest(
                 **({"eaf_orientation": eaf_orientation} if eaf_orientation is not None else {}),
                 **({"lift": lift} if lift is not None else {}),
                 "ragged": ragged_provenance(staged.path, encoding),
+                **({"dbsnp": dbsnp} if dbsnp is not None else {}),
             },
             cpra=cpra,
         )

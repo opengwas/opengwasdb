@@ -50,7 +50,6 @@ from opengwasdb.completion.checkpoint import (
 from opengwasdb.completion.genome import (
     ByteGenomeNotTheSources,
     ByteGenomeRequired,
-    CpraCompletionNotBuilt,
     OlderSourceRefused,
     completion_genome,
 )
@@ -467,7 +466,7 @@ def test_dense_resume_refuses_a_replacement_source_at_the_same_paths(
 
 
 @pytest.mark.parametrize("with_genome", [False, True])
-def test_ragged_resume_refuses_0_4_before_repairing_panel_identity(
+def test_ragged_resume_refuses_an_unbound_cpra_checkpoint(
     with_genome: bool, source: Path, panel: Path, genome: Path, tmp_path: Path
 ) -> None:
     dst = _old_destination(tmp_path / "ragged-resume")
@@ -476,7 +475,9 @@ def test_ragged_resume_refuses_0_4_before_repairing_panel_identity(
         byte_genome=str(genome) if with_genome else None,
     )
     before = params.read_bytes()
-    with pytest.raises(CpraCompletionNotBuilt if with_genome else ByteGenomeRequired):
+    failure = ValueError if with_genome else ByteGenomeRequired
+    message = "current CPRA checkpoint format" if with_genome else "--byte-genome"
+    with pytest.raises(failure, match=message):
         resume_ragged_completion(params.parent)
     assert params.read_bytes() == before
     assert (dst / "previous-release").read_bytes() == b"published"
@@ -1502,7 +1503,7 @@ def test_a_0_3_source_under_a_0_4_completion_is_refused_by_its_format_version(
     assert not dst.exists()
 
 
-def test_ragged_refuses_the_byte_genome_for_a_0_3_source_and_any_0_4_0_source(
+def test_ragged_completion_requires_reference_inputs_of_the_right_series(
     source: Path, genome: Path, panel: Path, tmp_path: Path
 ) -> None:
     older = build_study(tmp_path / "older", None, hg19_rows=_HG19_ROWS[1:])
@@ -1515,7 +1516,7 @@ def test_ragged_refuses_the_byte_genome_for_a_0_3_source_and_any_0_4_0_source(
         complete_ragged_store(older, dst, panel_source, overwrite, byte_genome=genome)
     with pytest.raises(ByteGenomeRequired):
         complete_ragged_store(source, dst, panel_source, overwrite, byte_genome=None)
-    with pytest.raises(CpraCompletionNotBuilt, match="Ragged completion of 0.4.0"):
+    with pytest.raises(DbsnpError, match="Ragged requires --dbsnp PATH"):
         complete_ragged_store(source, dst, panel_source, overwrite, byte_genome=genome)
     assert saved.read_bytes() == before
     assert (dst / "previous-release").read_bytes() == b"published"
