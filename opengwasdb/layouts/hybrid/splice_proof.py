@@ -542,15 +542,18 @@ def _overflow_reader(release: Path) -> Any:
     )
 
 
+_ProofInput = tuple[Path, np.ndarray, CollisionRecord | None]
+
+
 def _prove_names(plan: SplicePlan, staged: Path) -> Iterator[str]:
     """Apply ADR 0109 §7 independently to the names and records on disk. The plan
     supplies the maps; the proof reads the records again."""
-    maps, records = _proof_records(plan)
+    inputs = _proof_inputs(plan)
     got_record = _proof_record(staged)
-    sides = _sides(plan.n_variants_after, maps)
+    sides = _sides(plan.n_variants_after, inputs)
     withheld = frozenset() if plan.add is None else _recorded_withheld(plan.add.path)
     source_withheld = _source_withheld(plan.source)
-    collided = _collisions(sides, maps, records)
+    collided = _collisions(sides, inputs)
     with closing(open_store(staged).variant_axis(aliases=False)) as axis:
         for record in axis.records():
             row = record.variant_index
@@ -560,22 +563,19 @@ def _prove_names(plan: SplicePlan, staged: Path) -> Iterator[str]:
             if got != want:
                 yield (f"names: {record.alid} holds {got}, and §7 gives {want} from "
                        "SOURCE's, the Increment's and its withholding list")
-    expected = _expected_collision_record(maps, records, sides, collided)
+    expected = _expected_collision_record(inputs, sides, collided)
     if not _same_collision_record(got_record, expected):
         yield f"{COLLISIONS}: the spliced record differs from the input records under §7"
 
 
-def _proof_records(plan: SplicePlan) -> tuple[list[tuple[Path, np.ndarray]],
-                                              list[CollisionRecord | None]]:
-    maps = [(plan.source, plan.shared_map.old_to_new)]
-    records = [_proof_record(plan.source)]
+def _proof_inputs(plan: SplicePlan) -> list[_ProofInput]:
+    inputs = [(plan.source, plan.shared_map.old_to_new, _proof_record(plan.source))]
     if plan.add is not None and plan.increment_map is not None:
         increment = _proof_record(plan.add.path)
         if increment is None or increment.partial:
             raise SpliceError(f"{plan.add.path}: build_inputs records no whole {COLLISIONS}")
-        maps.append((plan.add.path, plan.increment_map))
-        records.append(increment)
-    return maps, records
+        inputs.append((plan.add.path, plan.increment_map, increment))
+    return inputs
 
 
 def _proof_record(path: Path) -> CollisionRecord | None:
@@ -590,19 +590,17 @@ def _different_origins(theirs: Any, mine: Any) -> bool:
 
 
 def _expected_collision_record(
-    maps: list[tuple[Path, np.ndarray]], records: list[CollisionRecord | None],
-    sides: list[list[Any]], collisions: set[int],
+    inputs: list[_ProofInput], sides: list[list[Any]], collisions: set[int],
 ) -> CollisionRecord | None:
     """The proof's §7 record, from the mapped input records and its own name decisions."""
-    source = records[0]
-    if len(maps) == 1 and source is None:
+    _, source_map, source = inputs[0]
+    if len(inputs) == 1 and source is None:
         return None
     collided = np.concatenate([
         np.fromiter(collisions, dtype=np.int64),
-        *(image[record.collided] for (_, image), record in zip(maps, records, strict=True)
-          if record is not None),
+        *(image[record.collided] for _, image, record in inputs if record is not None),
     ])
-    known = _expected_known_rows(maps[0][1], source, sides)
+    known = _expected_known_rows(source_map, source, sides)
     return CollisionRecord.of(collided[collided >= 0], known)
 
 
@@ -628,10 +626,10 @@ def _same_collision_record(got: CollisionRecord | None, want: CollisionRecord | 
     return np.array_equal(got.known, want.known)
 
 
-def _sides(n_rows: int, maps: list[tuple[Path, np.ndarray]]) -> list[list[Any]]:
+def _sides(n_rows: int, inputs: list[_ProofInput]) -> list[list[Any]]:
     """Each spliced row's record on each side (`_named_rows`), None where a side lacks it."""
     sides: list[list[Any]] = [[None, None] for _ in range(n_rows)]
-    for side, (path, image) in enumerate(maps):
+    for side, (path, image, _) in enumerate(inputs):
         for row, held in _named_rows(path, image):
             sides[row][side] = held
     return sides
@@ -676,15 +674,12 @@ def _named_rows(path: Path, image: np.ndarray) -> Iterator[tuple[int, tuple[str,
                     int(record.variant_index))
 
 
-def _collisions(
-    sides: list[list[Any]], maps: list[tuple[Path, np.ndarray]],
-    records: list[CollisionRecord | None],
-) -> set[int]:
+def _collisions(sides: list[list[Any]], inputs: list[_ProofInput]) -> set[int]:
     """The new §7 collisions: competing values, or a value meeting a blank that
     the other release recorded as collided or that its observations suggest."""
     present, valued = _held_flags(sides)
     found = {row for row, (theirs, mine) in enumerate(sides) if _different_origins(theirs, mine)}
-    for side, ((path, _), record) in enumerate(zip(maps, records, strict=True)):
+    for side, (path, _, record) in enumerate(inputs):
         rows = np.flatnonzero(present.all(axis=1) & valued[:, 1 - side] & ~valued[:, side])
         found.update(_collided_rows(sides, rows, side, path, record))
     return found

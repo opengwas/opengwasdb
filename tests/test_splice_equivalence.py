@@ -1838,14 +1838,14 @@ def test_a_recorded_collision_whose_cells_qc_dropped_stays_none(
 
 
 @trial_only
-def test_a_merge_blind_to_observation_fails_the_proof(
+def test_a_merge_that_forgets_a_recorded_collision_fails_the_proof(
     releases: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The proof reads each release's observations itself: a merge that takes the other
-    side's value at every none, as 15a0dcfb's did, names a collision's source, and the
-    proof refuses it at that row (#522 fix round 8, 3)."""
-    from opengwasdb.layouts.hybrid import splice_add
+    """A merge that names a collided row and omits it from its collision record leaves
+    a structurally valid release. The proof still detects the wrong name and record."""
+    from opengwasdb.layouts.hybrid import splice, splice_add
     from opengwasdb.layouts.hybrid.splice import SpliceProofError
+    from opengwasdb.store.collisions import CollisionRecord
 
     def blind(theirs: Any, mine: Any, merged: Any, _collided: bool) -> str | None:
         if theirs is None or mine is None:
@@ -1857,11 +1857,23 @@ def test_a_merge_blind_to_observation_fails_the_proof(
 
     alid = _collided_alid()
     planted = {**releases, "b": _with_collision(releases["b"], alid, tmp_path / "b")}
+    row = next(r.variant_index for r in _records(planted["b"]) if r.alid == alid)
+    record = splice.spliced_record
+
+    def forget(source: Any, increment: Any, source_map: np.ndarray,
+               increment_map: np.ndarray, merged: Any) -> CollisionRecord:
+        got = record(source, increment, source_map, increment_map, merged)
+        collision = source_map[row]
+        assert collision in got.collided
+        return CollisionRecord.of(got.collided[got.collided != collision], got.known)
+
     monkeypatch.setattr(splice_add, "_merged_source_alid", blind)
+    monkeypatch.setattr(splice, "spliced_record", forget)
     with pytest.raises(SpliceProofError) as refused:
         _spliced_copy(planted, tmp_path / "spliced.opengwasdb")
     named = {d.split()[1] for d in refused.value.differences if d.startswith("names: ")}
     assert named == {alid}, refused.value.differences
+    assert any(d.startswith("source_alid_collisions: ") for d in refused.value.differences)
 
 
 @trial_only

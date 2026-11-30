@@ -1079,7 +1079,13 @@ def test_a_collision_record_that_is_not_the_axis_s_is_refused(
     else:
         entry["source_alid_collisions"]["n_rows"] = 2
     (store / "manifest.json").write_text(json.dumps(written))
-    assert validate_store(store).failed() == {"variant_table.collisions_recorded"}
+    result = validate_store(store)
+    assert result.failed() == {"variant_table.collisions_recorded"}
+    (message,) = [f.message for f in result.findings
+                  if f.rule == "variant_table.collisions_recorded"]
+    assert message.startswith(("variant_source_alid_collisions.npy:",
+                               "provenance.build_inputs.source_alid_collisions "))
+    assert str(store) not in message
 
 
 def test_a_resumed_build_keeps_its_collision_record(tmp_path, monkeypatch):

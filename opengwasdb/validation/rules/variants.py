@@ -856,7 +856,7 @@ def collisions_recorded(target: Target) -> Iterator[str]:
     try:
         recorded(target.store)
     except CollisionRecordError as exc:
-        yield str(exc)
+        yield exc.diagnostic
 
 
 def _own_table_only(rule: Rule) -> Rule:

@@ -1498,7 +1498,8 @@ def test_a_drop_plan_refuses_a_malformed_collision_record(
 ) -> None:
     source = copied(splice_seed, tmp_path)
     _break_collision_record(source, fault, rows)
-    with pytest.raises(SpliceError, match="source_alid_collisions"):
+    detail = ".*strictly ascending order" if fault in {"descending", "duplicate"} else ""
+    with pytest.raises(SpliceError, match=f"source_alid_collisions{detail}"):
         plan_splice(source, drop=["a"])
 
 
@@ -1512,7 +1513,7 @@ def test_an_add_plan_refuses_duplicate_collision_rows(
     else:
         increment = damaged = copied(increment, tmp_path)
     _break_collision_record(damaged, "duplicate", np.array([0, 0], dtype="<u4"))
-    with pytest.raises(SpliceError, match="source_alid_collisions"):
+    with pytest.raises(SpliceError, match="source_alid_collisions.*strictly ascending order"):
         plan_splice(source, add=increment, drop=["a"])
 
 

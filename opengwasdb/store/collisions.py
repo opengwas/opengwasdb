@@ -56,6 +56,10 @@ _ROW_BATCH = 1 << 20
 class CollisionRecordError(ValueError):
     """A collision record that cannot be read as one: refused, never read as absent."""
 
+    def __init__(self, diagnostic: str, *, store: Path | None = None) -> None:
+        self.diagnostic = diagnostic
+        super().__init__(diagnostic if store is None else f"{store}: {diagnostic}")
+
 
 @dataclass(frozen=True)
 class CollisionRecord:
@@ -117,6 +121,10 @@ def _exists(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
 
+def _file_error(path: Path, message: str) -> CollisionRecordError:
+    return CollisionRecordError(f"{path.name}: {message}", store=path.parent)
+
+
 def has_record(store: StoreRelease) -> bool:
     """Whether a release has a manifest entry or either file, even if incomplete."""
     inputs = store.manifest.provenance.get("build_inputs")
@@ -128,16 +136,16 @@ def recorded(store: StoreRelease) -> CollisionRecord | None:
     """The release's record checked against its own axis and backed by its on-disk
     arrays. Only a release with neither an entry nor any file predates the record."""
     inputs = store.manifest.provenance.get("build_inputs")
-    label = f"{store.path}: provenance.build_inputs.{COLLISIONS}"
+    label = f"provenance.build_inputs.{COLLISIONS}"
     if not isinstance(inputs, Mapping) or COLLISIONS not in inputs:
         if has_record(store):
             raise CollisionRecordError(
-                f"{label} is not recorded, and the release holds its file(s)")
+                f"{label} is not recorded, and the release holds its file(s)", store=store.path)
         return None
     entry = inputs[COLLISIONS]
     fault = entry_fault(entry)
     if fault:
-        raise CollisionRecordError(f"{label} {fault}")
+        raise CollisionRecordError(f"{label} {fault}", store=store.path)
     record = _load_record(store.path, label, entry)
     if len(record.collided) or (record.known is not None and len(record.known)):
         with closing(store.own_variant_axis(aliases=False)) as axis:
@@ -152,7 +160,7 @@ def _load_record(path: Path, label: str, entry: Mapping[str, Any]) -> CollisionR
     if entry["kept_unknown"]:
         known = _load(known_path, entry["n_known"])
     elif _exists(known_path):
-        raise CollisionRecordError(f"{known_path}: held, and {label} is a whole record")
+        raise _file_error(known_path, f"held, and {label} is a whole record")
     return CollisionRecord(collided, known)
 
 
@@ -160,7 +168,7 @@ def _check_axis(path: Path, axis: VariantAxis, record: CollisionRecord) -> None:
     """A collision is always written as none in the source ALID sidecar (ADR 0105 §8)."""
     sidecar = axis.source_alid_sidecar if len(record.collided) else None
     if len(record.collided) and sidecar is None:
-        raise CollisionRecordError(f"{path / COLLIDED_FILENAME}: missing its source ALID sidecar")
+        raise _file_error(path / COLLIDED_FILENAME, "missing its source ALID sidecar")
     state = None if sidecar is None else sidecar.state
     _check_rows(path / COLLIDED_FILENAME, record.collided, axis.n_variants, state)
     if record.known is not None:
@@ -196,19 +204,20 @@ def _count(value: Any) -> bool:
 
 def _load(path: Path, n_rows: int) -> np.ndarray:
     if not _exists(path):
-        raise CollisionRecordError(f"{path}: the collision record names it, and it is missing")
+        raise _file_error(path, "the collision record names it, and it is missing")
     if not path.is_file():
-        raise CollisionRecordError(f"{path}: the collision record must be a regular file")
+        raise _file_error(path, "the collision record must be a regular file")
     try:
         rows = np.load(path, mmap_mode="r", allow_pickle=False)
     except (OSError, ValueError, EOFError, BadZipFile) as exc:
-        raise CollisionRecordError(f"{path}: cannot read the collision record: {exc}") from exc
+        detail = str(exc).replace(str(path), path.name)
+        raise _file_error(path, f"cannot read the collision record: {detail}") from exc
     if not isinstance(rows, np.ndarray):
         rows.close()
-        raise CollisionRecordError(f"{path}: the collision record must be a NumPy array")
+        raise _file_error(path, "the collision record must be a NumPy array")
     if rows.dtype != ROW_DTYPE or rows.ndim != 1 or len(rows) != n_rows:
-        raise CollisionRecordError(
-            f"{path}: {rows.dtype} {rows.shape}, and the record names {n_rows} {ROW_DTYPE} rows")
+        raise _file_error(
+            path, f"{rows.dtype} {rows.shape}, and the record names {n_rows} {ROW_DTYPE} rows")
     return rows
 
 
@@ -218,9 +227,12 @@ def _check_rows(path: Path, rows: np.ndarray, n_variants: int,
     for lo in range(0, len(rows), _ROW_BATCH):
         part = rows[lo : lo + _ROW_BATCH]
         if int(part[0]) <= last or (part[1:] <= part[:-1]).any():
-            raise CollisionRecordError(f"{path}: rows are out of strictly ascending order")
+            raise _file_error(path, "rows are out of strictly ascending order")
         last = int(part[-1])
         if last >= n_variants:
-            raise CollisionRecordError(f"{path}: row {last} is beyond the axis's {n_variants}")
-        if state is not None and (state[part] != NONE).any():
-            raise CollisionRecordError(f"{path}: recorded collision at a named source_alid")
+            raise _file_error(path, f"row {last} is beyond the axis's {n_variants}")
+        if state is not None:
+            named = state[part] != NONE
+            if named.any():
+                row = int(part[named.argmax()])
+                raise _file_error(path, f"recorded collision at row {row} with a named source_alid")
