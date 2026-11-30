@@ -56,6 +56,7 @@ from opengwasdb.store.arrays import (
 from opengwasdb.store.open import (
     COLLISION_RECORD_FORMAT_VERSION,
     OpenGWASDBStore,
+    check_release_format_stamp,
     open_store,
     staged_named_group,
 )
@@ -238,6 +239,10 @@ def refuse_format(release: StoreRelease) -> None:
                 f"format {', '.join(CLUMPS_FORMAT_VERSIONS)} alone (ADR 0106 §10). Rebuild "
                 "the Store in a supported format, then clump it"
             )
+        try:
+            check_release_format_stamp(each, source=f"release {each.path}")
+        except UnsupportedFormatVersion as exc:
+            raise ClumpRefusal(str(exc)) from exc
 
 
 # ── the LD Stores ────────────────────────────────────────────────────────────

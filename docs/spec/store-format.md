@@ -3088,7 +3088,8 @@ joins a lead at r̂² > r2 and d < W, plink2's edges.
 - **Refusals.** An LD Store that refuses the configuration (ld-store §9: a recorded `far_bp`
   under 10,000,000, say), or whose `reference_assembly` is not the release's, fails the step,
   naming the store; its Analyses are never silently left unclumped. So does a release outside
-  the implemented formats 0.3.0 and 0.3.1, named by its `format_version`; one with no 5e-8 tier; and a
+  the implemented formats 0.3.0 and 0.3.1, a Store or Dense Component whose stamp disagrees
+  with its features (§21.3), a release with no 5e-8 tier, and a
   Reference-Completed one whose 5e-8 tier has no `imputed` array.
 
 **`lead`.** Per tier row:
