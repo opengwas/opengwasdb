@@ -152,7 +152,9 @@ def _trial_names() -> dict[tuple[str, str], str]:
 ORIENTATION = ("eaf_orientation", "eaf_orientation_r", "eaf_orientation_n")  # 5
 INDEX = ("analysis_index",)  # 1
 
-#: Permitted difference 4's tolerance, measured on the Trial Store on 29 Nov 2026: 0.0.
+#: Permitted difference 4's bound, 0 (bitwise): measured on the Trial Store on 29 Nov 2026,
+#: and on the owner's real data at 80f65772 (0 of the pairs differ, the largest difference
+#: 0.0), which the orchestrator ruled the real-data bound (29 Nov 2026).
 RHO_TOLERANCE = 0.0
 
 
@@ -1001,21 +1003,11 @@ def test_every_tier_row_and_clump_assignment_is_the_unions(releases: dict[str, P
 
 
 def test_rho_is_the_unions_within_adr_8as_bound(releases: dict[str, Path]) -> None:
-    """Permitted difference 4. On the Trial Store, its measured tolerance (0.0). ADR 0109
-    §8a states no bound for real data, so on real data the largest difference is
-    written to the reach record and the test fails, naming it, until a bound is ruled."""
-    differences = rho_differences(releases["splice"], releases["union"], RHO_TOLERANCE)
-    if TRIAL:
-        assert differences == []
-    else:
-        pytest.fail(f"ADR 0109 §8a states no real-data Rho bound; the largest difference "
-                    f"here is {_rho_largest(releases)}: {len(differences)} pairs exceed 0")
-
-
-def _rho_largest(releases: dict[str, Path]) -> float:
-    got, want = _rho(releases["splice"]), _rho(releases["union"])
-    return max((abs(want[k][0] - got[k][0]) for k in want
-                if np.isfinite(want[k][0]) and np.isfinite(got[k][0])), default=0.0)
+    """Permitted difference 4, held to its bound, 0 (bitwise), on the Trial Store and on
+    real data alike (ADR 0109 §8a; the orchestrator's ruling of 29 Nov 2026, measured on
+    the real-data run at 80f65772: 0 pairs differ, the largest difference 0.0). A real-data
+    difference fails, naming each pair, and reopens the ruling."""
+    assert rho_differences(releases["splice"], releases["union"], RHO_TOLERANCE) == []
 
 
 def test_analyses_tsv_is_the_unions_but_the_index_and_the_orientation(
@@ -1849,3 +1841,12 @@ def test_a_crossover_exception_carries_its_decoded_float32_rounding() -> None:
     splice = _eaf_cells(group(exact), codes, baseline, step, keys, np.array([False]))
     assert union[1][0] > step / 2  # the crossover's rounding, at its own value
     assert eaf_logits_agree(union[0], union[1], splice[0], splice[1])[0]
+
+
+def test_rho_holds_real_data_to_the_ruled_bound(
+    releases: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In real-data mode the Rho comparison holds the pair to difference 4's ruled bound,
+    0 (bitwise), as on the Trial, rather than failing until a bound is ruled."""
+    monkeypatch.setattr(sys.modules[__name__], "TRIAL", False)
+    test_rho_is_the_unions_within_adr_8as_bound(releases)

@@ -611,7 +611,7 @@ produces it, and the test asserts the difference is exactly the one named.
 | 1 | `analysis_index` order: the union orders by manifest row, splice appends | I's manifest rows interleaved with B's |
 | 2 | `eaf` codes, and therefore exception-table membership: decoded values within `r_splice/254 + r_union/254` (§5), with both ranges read from the releases. The same applies to `eaf` in tiers and Indexed Variant Subsets, and to the Dense `eaf_baseline` at a reference row SOURCE leaves undefined (§4, #522) | a variant where I's EAFs move the union median; a reference row only I observes with EAF |
 | 3 | the `eaf` plan, where the union measures another `residual_range`. Splice keeps `R_B`'s. (`z`'s scale is fixed, `ogquery/encoding/plan.py:429`, so it cannot differ) | an I whose EAF residuals make the union's measured range differ from `R_B`'s, with the two ranges recorded |
-| 4 | Rho values of pairs involving an added Analysis, and of kept pairs, against `R_union`: within a tolerance measured on the fixture and recorded with the test. `n_null` exact. The estimator is a nonlinear minimiser over float64 products (`rho.py:127`, `:236`), so no ulp bound follows from summation order. Kept pairs equal `R_B`'s byte for byte | B wide enough that the union's products block differently |
+| 4 | Rho values of pairs involving an added Analysis, and of kept pairs, against `R_union`: within a bound of **0, bitwise**, on the Trial Store and on real data *(orchestrator's ruling, 29 Nov 2026: measured on the owner's real-data run at `80f65772`, B = 20 OGS-00011 Analyses and I = 5, 0 pairs differ and the largest difference is 0.0; a real-data difference fails and reopens it)*. `n_null` exact. The estimator is a nonlinear minimiser over float64 products (`rho.py:127`, `:236`), so no ulp bound follows from summation order. Kept pairs equal `R_B`'s byte for byte | B wide enough that the union's products block differently |
 | 5 | EAF-orientation evidence: `analyses.tsv`'s `eaf_orientation`, `eaf_orientation_r`, `eaf_orientation_n`, and `provenance.eaf_orientation`, for every Analysis. An added Analysis's verdict may differ through the overlap gate, the variance gate or the sign (§3). Kept Analyses keep `R_B`'s | an I whose overlap with `R_B`'s baselines clears `min_overlap` while its leave-one-out overlap in the union does not, and one where the variance gate decides |
 | 6 | names: two names that agree within opposite allele orders are withheld, and the blank of a SOURCE that records no disputes stays blank (§7) | one opposite-order pair, one dispute recorded by I's build against a name in B, and one I blank that is not a dispute; a blank in B that I names and no B source named is named, as in the union, since R_B records its disputes (#522), and so are the one-sided rows of `source_alid` and name, each observed and named on one side only |
 | 7 | `release_id`, `created_at`, `lineage` | every run |
@@ -666,8 +666,8 @@ products that block differently, difference 5's gate cases, or the opposite-alle
 pair (from #522's real-data round 1 it reaches a Dense reference row only I observes with
 an EAF, at one of §7's one-sided rows); the equivalence module names each, and its real-data
 mode compares the owner's run exhaustively and records which it reached
-(`SPLICE_EQUIVALENCE_REACH`). Difference 4 states no real-data bound: the module reports
-the largest difference and fails until one is ruled.
+(`SPLICE_EQUIVALENCE_REACH`). Difference 4's real-data bound is ruled, 0 (bitwise), from
+that run's measurement, and the module holds real data to it as it holds the Trial.
 
 **An imputed cell one release fills and the other does not** *(#522 fix rounds 5 and 6)*.
 Two filters decide whether a candidate fill is kept. `admissible(z, se)`
