@@ -517,9 +517,19 @@ def _kept_ids(releases: dict[str, Path]) -> set[str]:
 
 def _crossings(releases: dict[str, Path]) -> tuple[Crossovers, Crossovers]:
     """The splice's crossovers (its kept Analyses', from R_B's observed build) and the
-    union's."""
-    return (_crossovers(releases["b_observed"], releases["splice"], _kept_ids(releases)),
-            _crossovers(releases["union_observed"], releases["union"]))
+    union's, read once per set of releases (`_crossings_of`)."""
+    return _crossings_of(*(releases[k] for k in (
+        "b", "increment", "b_observed", "splice", "union_observed", "union")))
+
+
+@functools.cache
+def _crossings_of(b: Path, increment: Path, b_observed: Path, splice: Path,
+                  union_observed: Path, union: Path) -> tuple[Crossovers, Crossovers]:
+    """`_crossings`, cached by the releases' paths: reading both observed builds' Overflow
+    took 336 s a call on the owner's real data, and three tests ask (real-data round 1,
+    item 5). Nothing writes a release this module reads, so a path names one content."""
+    kept = _kept_ids({"b": b, "increment": increment})
+    return (_crossovers(b_observed, splice, kept), _crossovers(union_observed, union))
 
 
 def _dense(release: Path, crossovers: Crossovers) -> dict[str, dict[str, np.ndarray]]:
