@@ -107,7 +107,9 @@ def completed_format_version(
     source's stamp declares (ADR 0038 §4), and adds `n_missing_se_out_of_range`,
     which it counts as it writes (issue #338), and the variable-length ALID sidecar,
     which `write_variant_axis` writes for the completed axis (#467): a 0.2.2 or 0.2.3
-    source completes to 0.3.0.
+    source completes to 0.3.0. A 0.4.0 source, keyed by CPRA and signed for ALT,
+    completes to 0.4.0 (spec §21.4, #517): its panel rows are keyed by CPRA and signed
+    for ALT as its own are (`completion.genome`).
     The source must already be one this build completes (`check_writable_format_version`).
     """
     check_format_version_stamp(
@@ -115,11 +117,13 @@ def completed_format_version(
         carries_regions=carries_regions,
         carries_cpra_normal_form=carries_cpra_normal_form,
     )
-    refuse_completion_of_0_4_0(source_version)
+    cpra = carries_cpra(source_version)
     return format_version_for(
         carries_regions=carries_regions,
         reference_first_indels=indels_reference_first(source_version),
         records_se_out_of_range=True,
+        cpra_keys=cpra,
+        signed_for_alt=cpra,
     )
 
 
@@ -270,19 +274,6 @@ class DestinationExistsError(FileExistsError):
     """
 
 
-def refuse_completion_of_0_4_0(version: str, *, source: str = "source release") -> None:
-    """Refuse a 0.4.0 source: this build reads it but does not complete it yet. Completion
-    keeps its source's features and writes 0.3.0's, so a 0.4.0 source would come back
-    stamped 0.3.0 over CPRA keys, which is the failure this project exists to avoid
-    (epic #525: Reference Completion of a 0.4.0 release is a later slice)."""
-    if carries_cpra(version):
-        raise UnsupportedFormatVersion(
-            f"{source} is format_version={version!r}, which this build reads but does not "
-            "complete a 0.4.0 release of yet (epic #525's completion slice): complete the "
-            "0.3.0 release it was built beside, or wait for that slice"
-        )
-
-
 def check_writable_format_version(version: str, *, source: str = "release") -> str:
     """Return `version` if this build can write it; raise otherwise (ADR 0038 §4).
 
@@ -303,7 +294,6 @@ def check_writable_format_version(version: str, *, source: str = "release") -> s
     the sorted spelling), before it is completed.
     """
     check_format_version(version, source=source)
-    refuse_completion_of_0_4_0(version, source=source)
     if not indels_reference_first(version):
         # A completion would add panel ALIDs spelt by ADR 0079 to a Store whose
         # own deletions are spelt like insertions: one deletion, two ALIDs.

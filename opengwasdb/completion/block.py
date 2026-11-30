@@ -34,6 +34,7 @@ from opengwasdb.completion.ld_panel import (
     load_ld_eigenvectors,
 )
 from opengwasdb.completion.ld_panel import snp_position as _snp_position
+from opengwasdb.model.ld_panel_files import PanelInputChanged, PanelInputUnavailable
 
 log = logging.getLogger(__name__)
 
@@ -209,8 +210,13 @@ def run_block(
     make_reader: BlockReaderFactory,
     ceded: CededAlids | None = None,
     outside: OutsideRegions | None = None,
+    *,
+    prepared: LDBlock | None = None,
 ) -> BlockCompletionResult | None:
     """Complete one LD block for every Analysis its caller assigns to it.
+
+    Dense 0.4.0 completion supplies ``prepared``, the block the planner keyed
+    by CPRA. The legacy path reads and keys the block by ALID here.
 
     Returns ``None`` when the block itself cannot be loaded (caller writes no
     checkpoint in that case -- there is nothing to record). When the block's
@@ -222,12 +228,14 @@ def run_block(
     there owns (ADR 0072); ``outside`` marks its rows outside its regions (#430). The
     block fits both but fills and counts neither, so a ceded cell is counted once.
     """
-    block = load_block(tsv_path)
+    block = load_block(tsv_path) if prepared is None else prepared
     if block is None:
         return None
 
     try:
         eigenvalues, eigenvectors = load_ld_eigenvectors(block, thresh)
+    except (PanelInputChanged, PanelInputUnavailable):
+        raise
     except Exception as exc:  # noqa: BLE001
         log.warning("Block %s: cannot load eigenvectors (%s) — skipping", block.block_id, exc)
         return BlockCompletionResult(block_id=block.block_id, quality_rows=[])

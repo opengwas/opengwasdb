@@ -84,14 +84,34 @@ every one of them is a deletion. 60,343 of its 119,632 variants have their A1 as
      one mapping.
    - `--byte-genome` is required on `ld build` and `ld import`, and `--fasta` is gone.
 6. **Completion panels** keep their files. The panel loader **can** key each panel row by
-   `to_cpra` against the Byte Genome (`ld_panel.load_block(genome=…)`); `complete-*` wires it,
-   passing the release's Byte Genome, when completion of a 0.4.0 source lands (no production
-   caller passes a genome yet, and completion refuses a 0.4.0 source until then). The declared reference
+   `to_cpra` against the Byte Genome (`ld_panel.load_block(genome=…)`). The declared reference
    is the block's `REF` column or the indel-reference table. A row whose `EA` is its CPRA's REF
    is flipped: its eigenvector row is negated and its EAF complemented. An SNV whose alleles
    miss the genome's base is unplaced (`allele_not_reference`). A declared reference that is
    neither allele is unplaced too (`reference_not_an_allele`), never read as no declaration.
    Without a genome, a 0.3 source's completion keys rows by ALID, as before.
+
+   *Note (29 Nov 2026, #517's completion slice):* `complete-dense --byte-genome PATH` now wires
+   it. Completion verifies the genome before touching the checkpoint and requires the
+   source's `cpra_normal_form` digest (spec §2). The planner atomically saves one snapshot
+   per CPRA-keyed block with the keys, ALT orientation and frequencies, and placement counts.
+   Workers reopen their snapshots by path, and the reference EAF writer reads the keys
+   and ALT frequencies block by block. The planner owns the indel-reference handle used
+   for both placement and provenance. It complements EA frequencies from their decimal
+   spelling before rounding to binary floats. Repeated ALT frequencies agree if they
+   round to the same float32. A CPRA with conflicting frequencies carries no reference EAF.
+   Resume verifies the genome, source identity and panel digest before reusing snapshots
+   or fills. Dense also checks the file identity of the panel inputs throughout a run
+   (spec §12.1). A change, including a retargeted ancestry or chromosome link, bars reuse
+   of that checkpoint even after the original panel returns. An interrupted panel digest
+   can be recorded while the checkpoint is empty of prepared blocks and completed fills.
+   `complete-ragged`, Ragged
+   resume and `complete-hybrid` refuse a 0.4.0 source until their 0.4.0 completion paths exist.
+
+   **Method ruling (owner, 30 Nov 2026, epic #525).** Format 0.4.0 retains the existing
+   imputation method. The cubic rescaler's even terms can shift z after ALT orientation.
+   OGS-00003 imputed the same 2,916,759 cells across both formats. Among 100 sampled cells
+   aligned to ALT, the largest absolute z shift was 0.058 and one z near zero crossed zero.
 
    **This refines ADR 0108 §7's "spelt once, at panel build"** (orchestrator's ruling, round 1).
    A panel row is now spelt **once per completion, by the one owner (`to_cpra` against the

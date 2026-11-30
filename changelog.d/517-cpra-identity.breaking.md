@@ -181,3 +181,35 @@
   it checks against is absent; `manifest.dbsnp` runs after `manifest.reference_sequence`.
   Reference Completion of a 0.4.0 source is refused saying it is not built yet, not with a
   false stamp complaint. Spec §20.1 gains `--dbsnp` and drops "specified for 0.4.0".
+- **`complete-dense --byte-genome PATH` completes a 0.4.0 source to 0.4.0 (issue #517,
+  spec §2, §13 "Completing a 0.4.0 release", §21.4).** The panel's rows are keyed by CPRA
+  once against the Byte Genome and reused by the planner, workers and reference EAF writer.
+  Each row is placed for ALT: a row whose `EA` is its CPRA's REF has its
+  eigenvector row negated and its frequency complemented, so imputed z, SE and EAF are for
+  ALT. Completion unions CPRAs, so a panel indel spelt otherwise than a source's is the
+  source's variant and is not imputed beside it (ADR 0108 §10). The completed release is
+  stamped 0.4.0, written under 0.4.0's names (`CPRA_AXIS`, no rsid), and keeps its source's
+  `cpra_normal_form`, `provenance.reference_sequence` and `provenance.admission`;
+  `provenance.completion.panel_snvs_unplaced` and `panel_indels.unplaced` count the 0.4.0
+  reasons (`allele_not_reference`, `ref_mismatch`, `off_sequence`,
+  `reference_not_an_allele`). A 0.4.0 source without `--byte-genome`, a Byte Genome whose
+  sequence digest is not the source's (naming both), and, with `--byte-genome`, a source
+  older than 0.4.0 (rebuild it at 0.4.0) are refused before anything is written
+  (`completion.genome`). `complete-dense-resume` verifies the genome and checks the recorded
+  source identity, sequence digest and panel digest before reusing 0.4.0 snapshots or
+  fills. Dense rejects checkpoint reuse after detecting a panel change during
+  completion or resume, including a retargeted ancestry or chromosome link.
+  Transient LD archive or Tabix I/O errors retain the active panel identity
+  check for a retry, including errors reported by a worker during shutdown.
+  An interrupted shutdown requires a restart if a block worker's outcome is
+  still unknown. Malformed LD archives can fall back to a usable LD matrix.
+  Repeated ALT frequencies that agree at float32 precision retain their
+  reference EAF, including frequencies expressed as exact decimal REF complements.
+  Reference Completion retains its existing imputation method. Under ALT orientation,
+  the cubic rescaler can change imputed z even after aligning both releases to the
+  same allele. In a 100-cell OGS-00003 comparison, the largest observed change was
+  0.058 and one z near zero crossed zero. The two builds imputed the same 2,916,759 cells.
+  `refuse_completion_of_0_4_0` is gone. **Temporary (epic #525):** without `--byte-genome`
+  a source older than 0.4.0 completes to 0.3.0 as before; `complete-ragged` and
+  `complete-hybrid` take the option and refuse every 0.4.0 source until a 0.4.0 Ragged or
+  Hybrid builder exists to complete (`CpraCompletionNotBuilt`).

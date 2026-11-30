@@ -1746,6 +1746,22 @@ LdPanelName = Annotated[
 ]
 
 
+#: `--byte-genome` on `complete-dense`, `complete-ragged` and `complete-hybrid` (spec §2).
+CompleteByteGenome = Annotated[
+    Path | None,
+    typer.Option(
+        "--byte-genome",
+        help=(
+            "The GRCh38 Byte Genome a format 0.4.0 source's CPRAs were formed on (spec §2): "
+            "required to complete a 0.4.0 source, whose panel rows are then keyed by CPRA and "
+            "signed for ALT, and the completed release is 0.4.0. Refused with a source older "
+            "than 0.4.0 (rebuild it at 0.4.0), and when its sequence digest is not the "
+            "source's. Dense only completes a 0.4.0 source yet."
+        ),
+    ),
+]
+
+
 def _panel_source(ld_panel: str, ancestry: str, ld_panel_id: str | None) -> "PanelSource":
     """The LD panel a completion command was asked for. Imported here: reading the panel's
     module loads pysam and scipy, which no query command may."""
@@ -1769,6 +1785,14 @@ def _completion_options(
     )
 
 
+def _timed(complete: Any, *args: Any, **kwargs: Any) -> tuple[Any, float]:
+    """``complete(*args, **kwargs)`` and the seconds it took: a completion command's run."""
+    import time
+
+    started = time.time()
+    return complete(*args, **kwargs), time.time() - started
+
+
 def _with_thresh(options: "CompletionOptions", thresh: float) -> "CompletionOptions":
     from dataclasses import replace
 
@@ -1787,20 +1811,17 @@ def complete_hybrid_command(
     release_id: str = typer.Option(None),
     n_workers: int = typer.Option(1, help=_HYBRID_WORKERS_HELP),
     overwrite: bool = typer.Option(False),
+    byte_genome: CompleteByteGenome = None,
 ) -> None:
     """Reference-complete a Hybrid store — impute only the Dense Component."""
-    import time
-
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
 
-    t0 = time.time()
-    result = complete_hybrid_store(
-        source_path,
-        dest_path,
+    result, elapsed = _timed(
+        complete_hybrid_store, source_path, dest_path,
         _panel_source(ld_panel, ancestry, ld_panel_id),
         _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
+        byte_genome=byte_genome,
     )
-    elapsed = time.time() - t0
     typer.echo(
         json.dumps(
             {
@@ -1947,6 +1968,7 @@ def complete_ragged_command(
     release_id: str = typer.Option(None),
     n_workers: int = typer.Option(1, help=_RAGGED_WORKERS_HELP),
     overwrite: bool = typer.Option(False),
+    byte_genome: CompleteByteGenome = None,
 ) -> None:
     """Produce a Reference-Completed ragged store from an observed-only store.
 
@@ -1957,18 +1979,20 @@ def complete_ragged_command(
     with no region is carried observed-only; a region no LD block overlaps is
     listed in the summary (regions_without_block).
     """
-    import time
+    from opengwasdb.layouts.ragged.complete import CompletionResult, complete_ragged_store
 
-    from opengwasdb.layouts.ragged.complete import complete_ragged_store
+    def complete_with_coverage() -> tuple[CompletionResult, str]:
+        result = complete_ragged_store(
+            source_path,
+            dest_path,
+            _panel_source(ld_panel, ancestry, ld_panel_id),
+            _completion_options(min_cor, release_id, n_workers, overwrite),
+            cis_window_bp=cis_window_bp,
+            byte_genome=byte_genome,
+        )
+        return result, _written_association_coverage(result.output_path)
 
-    t0 = time.time()
-    result = complete_ragged_store(
-        source_path,
-        dest_path,
-        _panel_source(ld_panel, ancestry, ld_panel_id),
-        _completion_options(min_cor, release_id, n_workers, overwrite),
-        cis_window_bp=cis_window_bp,
-    )
+    (result, coverage), elapsed = _timed(complete_with_coverage)
     _echo_summary(
         {
             "output_path": str(result.output_path),
@@ -1979,8 +2003,8 @@ def complete_ragged_command(
             "n_missing": result.n_missing,
             "n_regions_without_block": len(result.regions_without_block),
             "regions_without_block": list(result.regions_without_block),
-            "association_coverage": _written_association_coverage(result.output_path),
-            "elapsed_s": round(time.time() - t0, 1),
+            "association_coverage": coverage,
+            "elapsed_s": round(elapsed, 1),
         }
     )
 
@@ -2018,21 +2042,19 @@ def complete_dense_command(
     ld_panel_id: LdPanelName = None,
     n_workers: int = typer.Option(1, help=_DENSE_WORKERS_HELP),
     overwrite: bool = typer.Option(False),
+    byte_genome: CompleteByteGenome = None,
 ) -> None:
-    """Produce a Reference-Completed Dense store from a `gwas`-coverage observed-only store."""
-    import time
+    """Produce a Reference-Completed Dense store from a `gwas`-coverage observed-only store.
 
+    A format 0.4.0 source needs --byte-genome, and completes to 0.4.0 (spec §2, §21.4)."""
     from opengwasdb.layouts.dense.complete import complete_dense_store
 
-    t0 = time.time()
-    result = complete_dense_store(
-        source_path,
-        dest_path,
+    _echo_dense_completion_result(*_timed(
+        complete_dense_store, source_path, dest_path,
         _panel_source(ld_panel, ancestry, ld_panel_id),
         _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
-    )
-    elapsed = time.time() - t0
-    _echo_dense_completion_result(result, elapsed)
+        byte_genome=byte_genome,
+    ))
 
 
 @app.command("complete-dense-resume")
@@ -2045,13 +2067,9 @@ def complete_dense_resume_command(
     Takes only the checkpoint directory path; all other build parameters are
     loaded from the build_params.json written by the original run.
     """
-    import time
-
     from opengwasdb.layouts.dense.complete import resume_dense_completion
 
-    t0 = time.time()
-    result = resume_dense_completion(checkpoint_dir, n_workers=n_workers)
-    elapsed = time.time() - t0
+    result, elapsed = _timed(resume_dense_completion, checkpoint_dir, n_workers=n_workers)
     _echo_dense_completion_result(result, elapsed)
 
 

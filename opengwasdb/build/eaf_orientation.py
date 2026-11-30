@@ -67,7 +67,12 @@ import numpy as np
 from opengwasdb.encoding.timing import log_phase
 from opengwasdb.model.analyses import Analysis
 from opengwasdb.model.enums import EafOrientationMethod, EafOrientationOutcome
-from opengwasdb.model.ld_panel_files import chromosome_tables, list_chromosomes
+from opengwasdb.model.ld_panel_files import (
+    chromosome_tables,
+    list_chromosomes,
+    panel_file_opener,
+    panel_input_io,
+)
 from opengwasdb.store_reader.identity import VariantNormalisationError
 from opengwasdb.variants.cpra import panel_view
 from opengwasdb.variants.normalise import orient_to_canonical
@@ -383,7 +388,8 @@ def _iter_panel_directory(
     reference and one that holds no frequencies is not one.
     """
     ancestry_dir = root / ancestry
-    if not ancestry_dir.is_dir():
+    chromosomes = list_chromosomes(root, ancestry)
+    if not chromosomes and not ancestry_dir.is_dir():
         if not required:
             return
         raise EafReferenceError(
@@ -391,7 +397,7 @@ def _iter_panel_directory(
             f"present: {sorted(p.name for p in root.iterdir() if p.is_dir())}"
         )
     block_files = sorted(
-        (table for chrom in list_chromosomes(root, ancestry)
+        (table for chrom in chromosomes
          for table in chromosome_tables(root, ancestry, chrom)),
         key=lambda p: (p.parent.name, p.name),
     )
@@ -400,7 +406,10 @@ def _iter_panel_directory(
             return
         raise EafReferenceError(f"EAF reference {ancestry_dir} contains no block tables")
     for path in block_files:
-        with open(path, newline="", encoding="utf-8") as handle:
+        with (
+            panel_input_io(path),
+            open(path, newline="", encoding="utf-8", opener=panel_file_opener) as handle,
+        ):
             reader = csv.DictReader(handle, delimiter="\t")
             fields = reader.fieldnames or ()
             missing = [c for c in _PANEL_BLOCK_COLUMNS if c not in fields]
