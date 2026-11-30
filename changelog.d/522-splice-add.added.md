@@ -42,11 +42,13 @@
   Increment made before this version, which the splice refuses.
 - **Every `build-hybrid` records `provenance.build_inputs`** (spec §2c): the digests of
   the inputs it read, its rsID policy and build rules, each Analysis's assembly, the
-  variants its rsID disputes reached, and the variants two source origins collided onto
-  (`source_alid_collisions`), which `validate` holds to the axis. Nothing a release
-  answers changes. A splice reads the collision record to tell a collided `source_alid`
-  from one no source observed; onto a release built before it, the splice infers them
-  and its report says `"inferred"`.
+  variants its rsID disputes reached, and the count of rows two source origins collided
+  onto (`source_alid_collisions`), whose rows a new sidecar beside the Variant Table holds
+  (`variant_source_alid_collisions.npy`) and `validate` holds to the axis. Nothing a
+  release answers changes. A splice reads the collision record to tell a collided
+  `source_alid` from one no source observed; onto a release built before it, the splice
+  infers them for that release's rows, keeps the Increment's, and its report says
+  `"inferred"`.
 - **`ogquery>=0.8,<0.9`** (issue #522): ogquery 0.8.0's `array_differences(eaf_logit_tolerance=)`
   compares two releases' `eaf` within a bound in logit, ADR 0109 §5's D2, which a splice's
   proof of an added Analysis uses. 0.8 carries 0.7's Genotype Store ploidy
