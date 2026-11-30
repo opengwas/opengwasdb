@@ -15,6 +15,12 @@ package release may move neither, one, or both numbers.
 | the release epic #450 merges as (after 0.16.1, `breaking` fragments) | 0.3.0 from every builder and from completion, a 0.2.2 or 0.2.3 source's completion included, and from `ogdb rewrite-release` of a 0.2.3 release (#467-#472, ADR 0105, ADR 0102); 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0 |
 | epic #525's integration branch, unreleased (#517 and #524) | `build-dense`, `build-dense-vcf`, `build-hybrid`, `build-ragged-ssf` and `build-ragged-besd` write 0.4.0 with both `--byte-genome` and `--dbsnp`. `complete-dense`, `complete-hybrid` and `complete-ragged` write 0.4.0 from a 0.4.0 source using its verified Byte Genome and derived dbSNP table (§21.4, ADRs 0110 and 0111). Dense and Ragged resume reopen their recorded inputs. The builders and completion of supported older sources still write 0.3.0 without reference flags, as does `ogdb rewrite-release`. The converter writes 0.2.0 | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0, 0.4.0 (through ogquery's 0.4.0 reader) |
 
+The engine advertises 0.4.0 at `opengwasdb.store.open.CURRENT_FORMAT_VERSION`
+for the Stores runtime pin. The supported 0.4.0 workflow requires the paired
+Byte Genome and derived dbSNP inputs and an Observed-Only 0.4.0 completion
+parent. Standalone commands retain their existing feature-based format stamps.
+The legacy rewrite still targets 0.3.0.
+
 Dense 0.4.0 completion reuses format 5 block checkpoints after verifying the
 source identity, Byte Genome sequence digest and LD Reference Panel digest.
 Older CPRA checkpoints require a fresh completion. The 0.3 series continues

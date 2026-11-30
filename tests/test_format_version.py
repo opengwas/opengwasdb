@@ -221,3 +221,18 @@ def test_a_0_4_0_source_is_completed_to_0_4_0():
         )
         == "0.4.0"
     )
+
+
+def test_the_engine_advertises_cpra_activation_without_changing_the_legacy_format():
+    """The Stores pin probe advertises the newest writer before rollout selection."""
+    from opengwasdb import store
+    from opengwasdb.store.rewrite import TARGET_FORMAT_VERSION
+
+    assert store_open.CURRENT_FORMAT_VERSION == "0.4.0"
+    assert store.CURRENT_FORMAT_VERSION == store_open.CURRENT_FORMAT_VERSION
+    legacy_stamp = store_format.format_version_for(
+        carries_regions=False, reference_first_indels=True
+    )
+    assert legacy_stamp == "0.3.0"
+    assert TARGET_FORMAT_VERSION == "0.3.0"
+    assert store_open.completed_format_version("0.3.0", carries_regions=False) == "0.3.0"

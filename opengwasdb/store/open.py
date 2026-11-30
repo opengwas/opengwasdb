@@ -33,6 +33,8 @@ from opengwasdb.store_reader.alid_sidecar import AlidSidecar
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.format import (
     ABSENT,
+    ALID_SIDECAR_FORMAT_VERSION,
+    CPRA_FORMAT_VERSION,
     LAST_0_2_FORMAT_VERSION,
     WRITTEN_FORMAT_VERSIONS,
     UnsupportedFormatVersion,
@@ -50,11 +52,6 @@ from opengwasdb.store_reader.format import (
     split_format_version,
     zarr_format_for_version,
 )
-
-# The version tables and the read check are the Store Reader's (#464); what a writer
-# stamps and refuses builds on them. Re-exported: opengwasdb-stores probes
-# CURRENT_FORMAT_VERSION here.
-from opengwasdb.store_reader.format import CURRENT_FORMAT_VERSION as CURRENT_FORMAT_VERSION
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.panel_axis import AnyVariantAxis, PanelVariantAxis
@@ -74,6 +71,13 @@ from opengwasdb.variants.rsid_files import RSID_INDEX_FILES as RSID_INDEX_FILES
 
 if TYPE_CHECKING:
     import sqlite3
+
+
+#: The source-build format advertised by the engine for the Stores release pin.
+#: The Builders still stamp their actual features, and Reference Completion
+#: preserves the parent's series. Stores selects this format with the paired
+#: Byte Genome and dbSNP options.
+CURRENT_FORMAT_VERSION = CPRA_FORMAT_VERSION
 
 
 # The development lock predates integer rsid support. That reader's CPRA axis
@@ -301,7 +305,7 @@ def check_writable_format_version(version: str, *, source: str = "release") -> s
         # own deletions are spelt like insertions: one deletion, two ALIDs.
         raise UnsupportedFormatVersion(
             f"{source} is format_version={version!r}, which this build reads but does "
-            f"not complete (it completes {CURRENT_FORMAT_VERSION!r} releases). A "
+            "not complete. A "
             f"{version} Store sorts an indel's alleles, so a deletion in it is spelt "
             "like the insertion of the same sequence; this build spells an indel "
             "reference first (ADR 0079) and cannot tell which of its source's indels "
@@ -519,14 +523,14 @@ def _component_envelope(format_version: str, *, dense_component: bool) -> frozen
 #: the rewrite leaves out of a 0.2.3 component.
 DENSE_COMPONENT_COPIES: frozenset[str] = _component_envelope(
     LAST_0_2_FORMAT_VERSION, dense_component=True
-) - _component_envelope(CURRENT_FORMAT_VERSION, dense_component=True)
+) - _component_envelope(ALID_SIDECAR_FORMAT_VERSION, dense_component=True)
 
 #: What the unchanged Dense completion writes for a completed Dense Component, as for
 #: a standalone 0.3.0 Dense release, and a 0.3.0 Dense Component does not carry: the
 #: copies Hybrid completion drops once the shared table and the map are written (#472).
 COMPLETED_DENSE_COMPONENT_COPIES: frozenset[str] = _component_envelope(
-    CURRENT_FORMAT_VERSION, dense_component=False
-) - _component_envelope(CURRENT_FORMAT_VERSION, dense_component=True)
+    ALID_SIDECAR_FORMAT_VERSION, dense_component=False
+) - _component_envelope(ALID_SIDECAR_FORMAT_VERSION, dense_component=True)
 
 
 @contextmanager

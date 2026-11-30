@@ -78,7 +78,7 @@ from opengwasdb.store_reader.alid_sidecar import AlidSidecar, write_alid_sidecar
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.format import (
-    CURRENT_FORMAT_VERSION,
+    ALID_SIDECAR_FORMAT_VERSION,
     LAST_0_2_FORMAT_VERSION,
     UnsupportedFormatVersion,
     carries_alid_sidecar,
@@ -117,7 +117,7 @@ if TYPE_CHECKING:
 SOURCE_FORMAT_VERSION = LAST_0_2_FORMAT_VERSION
 
 #: The `format_version` it writes: 0.2.3's features with every step's change.
-TARGET_FORMAT_VERSION = CURRENT_FORMAT_VERSION
+TARGET_FORMAT_VERSION = ALID_SIDECAR_FORMAT_VERSION
 
 #: How many differences a refused proof prints; it counts them all.
 _SHOWN_DIFFERENCES = 20
