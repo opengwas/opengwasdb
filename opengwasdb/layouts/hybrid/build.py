@@ -144,6 +144,7 @@ from opengwasdb.layouts.hybrid.increment import (
     IncrementTarget,
     PinError,
     build_inputs_record,
+    collided_alids,
 )
 from opengwasdb.layouts.hybrid.key_runs import (
     HG19,
@@ -2729,7 +2730,12 @@ def _write_shared_metadata(
         column_map=column_map_provenance(prepared.manifest_rows),
         association_coverage=options.association_coverage,
         records={
-            BUILD_INPUTS: _build_inputs(options, prepared.manifest_rows, prepared.names),
+            BUILD_INPUTS: _build_inputs(
+                options, prepared.manifest_rows, prepared.names,
+                # The map the shared table is written from below, so the record names
+                # exactly the rows it writes with no source_alid for a collision.
+                collided_alids(prepared.partition.shared_sorted, prepared.hg38_to_source),
+            ),
             INCREMENT_OF: (
                 None if options.increment_of is None else options.increment_of.as_record()
             ),
@@ -3407,10 +3413,13 @@ def _refuse_increment_pins(options: _BuildOptions, manifest_rows: Sequence[Manif
 
 
 def _build_inputs(
-    options: _BuildOptions, manifest_rows: Sequence[ManifestRow], names: RoutedNames | None
+    options: _BuildOptions,
+    manifest_rows: Sequence[ManifestRow],
+    names: RoutedNames | None,
+    collided: Sequence[str] = (),
 ) -> dict[str, Any]:
     """The `provenance.build_inputs` block (`increment.build_inputs_record`); with no
-    `names` yet, before routing, it records no dispute."""
+    `names` yet, before routing, it records no dispute and, with no axis, no collision."""
     return build_inputs_record(
         variant_reference_sha256=options.input_sha256.get("variant_reference"),
         reference_panel_sha256=options.input_sha256.get("reference_panel"),
@@ -3418,6 +3427,7 @@ def _build_inputs(
         assemblies=[(row.trait_id, row.source_assembly) for row in manifest_rows],
         disputed_keys=None if names is None else names.conflicts.n_keys,
         disputed_alids=() if names is None else names.reached_by_dispute,
+        collided_alids=collided,
     )
 
 

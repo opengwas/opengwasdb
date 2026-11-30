@@ -12,7 +12,11 @@ Increment to, each taken when the build read its input, never later:
 - `source_assembly`: each Analysis's effective assembly, its manifest row's or the CLI
   default, one record per Analysis;
 - `rsid_disputes`: how many routing keys the sources named two ways, and every variant
-  those keys reach (ADR 0109 §7), which splice withholds a name at.
+  those keys reach (ADR 0109 §7), which splice withholds a name at;
+- `source_alid_collisions`: every stored variant two source origins collided onto, sorted,
+  whose `source_alid` the build therefore wrote as none (ADR 0105 §8): the sidecar's none
+  is also a row no source observed, and splice's merge tells the two apart by this record
+  (ADR 0109 §7).
 
 `build-hybrid --increment-of SOURCE` records `provenance.increment_of`, the release it was
 built for, and refuses at its start every pin `pin_mismatches` names. Splice checks them
@@ -88,6 +92,16 @@ class PinError(ValueError):
     """A pin no record anchors, or an attestation that contradicts SOURCE's record."""
 
 
+#: The `build_inputs` key a build records its collided variants under (module docstring).
+COLLISIONS = "source_alid_collisions"
+
+
+def collided_alids(alids: Iterable[str], source_of: Mapping[str, str | None]) -> list[str]:
+    """Each of `alids` whose source origin `source_of` holds as none: two origins
+    collided there (`note_origin`). A variant no source observed has no entry at all."""
+    return [alid for alid in alids if alid in source_of and source_of[alid] is None]
+
+
 def build_inputs_record(
     *,
     variant_reference_sha256: str | None,
@@ -96,6 +110,7 @@ def build_inputs_record(
     assemblies: Sequence[tuple[str, str]],
     disputed_keys: int | None,
     disputed_alids: Iterable[str],
+    collided_alids: Iterable[str],
 ) -> dict[str, Any]:
     """The `build_inputs` block (module docstring). `assemblies` is each Analysis's id and
     effective assembly, in Manifest Row order."""
@@ -109,6 +124,7 @@ def build_inputs_record(
             for analysis_id, assembly in assemblies
         ],
         "rsid_disputes": {"n_keys": disputed_keys, "alids": sorted(disputed_alids)},
+        COLLISIONS: sorted(collided_alids),
     }
 
 
@@ -216,7 +232,7 @@ def _attestation_identity(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 #: Every key an Increment's `build_inputs` must hold (§3, §7): absent is not null.
-REQUIRED_INPUTS = (*PINNED, "source_assembly", "rsid_disputes")
+REQUIRED_INPUTS = (*PINNED, "source_assembly", "rsid_disputes", COLLISIONS)
 
 
 def missing_inputs(inputs: Mapping[str, Any], ids: Sequence[str]) -> list[str]:
@@ -231,6 +247,8 @@ def missing_inputs(inputs: Mapping[str, Any], ids: Sequence[str]) -> list[str]:
         found.append("build_inputs records no rsid_disputes alids")
     elif "n_keys" not in disputes:
         found.append("build_inputs records no rsid_disputes n_keys")
+    if not isinstance(inputs[COLLISIONS], list):
+        found.append(f"build_inputs records no {COLLISIONS} list")
     named = _assembly_ids(inputs["source_assembly"])
     if sorted(named) != sorted(ids):
         found.append(f"build_inputs holds {len(named)} source_assembly record(s) for "

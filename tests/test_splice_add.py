@@ -141,13 +141,15 @@ def _edited_one(release: Path, directory: Path, name: str,
     return copy
 
 
-@pytest.mark.parametrize("key", [*PINNED, "rsid_disputes", "source_assembly"])
+@pytest.mark.parametrize("key", [*PINNED, "rsid_disputes", "source_assembly",
+                                 "source_alid_collisions"])
 def test_an_increment_that_omits_a_pin_is_refused_by_name(
     splice_seed: Path, splice_increment: Path, tmp_path: Path, key: str
 ) -> None:
     """An absent pin is not a recorded null (SOURCE's `reference_panel_sha256` is null
-    here), absent dispute evidence is not "no disputes", and absent assembly records are
-    not an empty list (#522 fix 2)."""
+    here), absent dispute evidence is not "no disputes", absent assembly records are not
+    an empty list (#522 fix 2), and an absent collision record is not "none collided"
+    (fix round 10): each is refused by name before anything is written."""
     def omit(manifest: dict[str, Any]) -> None:
         del manifest["provenance"]["build_inputs"][key]
 
@@ -1266,3 +1268,12 @@ def test_the_observation_readers_hold_past_their_first_band(
     assert want[rows].any() and not want[rows].all(), "the edges hold both answers"
     read = splice_add.observed_at if reader == "merge" else splice_proof._observed
     assert read(unobserved_edges, rows).tolist() == want[rows].tolist()
+
+
+def test_completion_carries_the_collision_record(splice_seed: Path) -> None:
+    """A build records its collided rows and its completion carries them unchanged (#522
+    fix round 10): the published seed's record is its observed build's."""
+    observed = splice_seed.parent / "observed" / "observed.opengwasdb"
+    built = _manifest(observed)["provenance"]["build_inputs"]["source_alid_collisions"]
+    assert isinstance(built, list)
+    assert _manifest(splice_seed)["provenance"]["build_inputs"]["source_alid_collisions"] == built

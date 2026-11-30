@@ -845,6 +845,42 @@ def variant_aliases(target: Target) -> Iterator[str]:
             yield f"alias {alias!r} points to missing variant {variant_index}"
 
 
+#: Where a build records the variants two source origins collided onto (spec §2c,
+#: `layouts.hybrid.increment.COLLISIONS`), spelt here because validation reads a release.
+_BUILD_INPUTS, _COLLISIONS = "build_inputs", "source_alid_collisions"
+
+
+def _records_collisions(target: Target) -> bool:
+    inputs = target.store.manifest.provenance.get(_BUILD_INPUTS)
+    return (isinstance(inputs, dict) and _COLLISIONS in inputs
+            and carries_source_alid_sidecar(target.store.manifest.format_version))
+
+
+def collisions_recorded(target: Target) -> Iterator[str]:
+    """`build_inputs.source_alid_collisions` is a strictly sorted list of ALIDs the axis
+    holds, each at a row the sidecar names no `source_alid` for: a collision is written
+    as none (ADR 0105 §8), so a recorded one that names a source contradicts itself."""
+    from opengwasdb.store_reader.source_alid_sidecar import NONE
+
+    record = target.store.manifest.provenance[_BUILD_INPUTS][_COLLISIONS]
+    label = f"provenance.{_BUILD_INPUTS}.{_COLLISIONS}"
+    if not isinstance(record, list) or not all(isinstance(a, str) for a in record):
+        yield f"{label} is not a list of ALIDs"
+        return
+    unsorted = [b for a, b in zip(record, record[1:], strict=False) if not a < b]
+    if unsorted:
+        yield f"{label} is not strictly sorted (first out of order: {unsorted[0]!r})"
+    rows = np.asarray(target.variant_axis.alid_index.search(record), dtype=np.int64)
+    absent = [alid for alid, row in zip(record, rows.tolist(), strict=True) if row < 0]
+    if absent:
+        yield f"{label} names {len(absent)} ALID(s) the axis does not hold (first {absent[0]!r})"
+    held = rows[rows >= 0]
+    named = held[np.asarray(_source_alid_sidecar(target).state)[held] != NONE]
+    if named.size:
+        yield (f"{label} records {named.size} collision(s) at rows whose source_alid is "
+               f"named (first row {int(named[0])})")
+
+
 def _own_table_only(rule: Rule) -> Rule:
     """`rule`, judging only a release that carries its own Variant Table: never a 0.3.0
     Dense Component, whose rows the shared table names (#472); `hybrid.dense_to_shared`
@@ -982,6 +1018,13 @@ _RULES: tuple[Rule, ...] = (
         zero=_SourceAlidRows(),
         measure=_source_alid_rows,
         judge=_judge_source_alid_rows,
+    ),
+    Check(
+        name="variant_table.collisions_recorded",
+        kinds=Kind.RELEASE,
+        when=_records_collisions,
+        after=(REQUIRED, "variant_table.alid_sidecar", "variant_table.source_alid_sidecar"),
+        run=collisions_recorded,
     ),
     Check(
         name="sqlite.variant_aliases",
