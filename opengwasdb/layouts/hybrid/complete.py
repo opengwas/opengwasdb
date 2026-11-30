@@ -47,6 +47,7 @@ from opengwasdb.completion.genome import CompletionGenome, completion_genome
 from opengwasdb.completion.keys import source_records
 from opengwasdb.completion.ld_panel import PanelSource
 from opengwasdb.completion.manifest import PANEL_FIELDS, panel_fields
+from opengwasdb.completion.naming import completion_dbsnp
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.reference_eaf import eaf_scope_holding
 from opengwasdb.completion.se_exceptions import corrected_se_exception_record, report_se_exceptions
@@ -96,7 +97,6 @@ from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.release import release_arrays
 from opengwasdb.store_reader.stored import eaf_baseline, se_coefficients, sequence_arrays
 from opengwasdb.variants.axis import sorted_alids
-from opengwasdb.variants.dbsnp import DbsnpError
 from opengwasdb.variants.dbsnp_build import BuildDbsnp
 
 log = logging.getLogger(__name__)
@@ -217,23 +217,8 @@ def complete_hybrid_store(
     dst = Path(dest_path)
     src_manifest = _open_observed_hybrid_source(src)
     with completion_genome(src_manifest, byte_genome, source=f"source release {src}") as genome:
-        naming = _completion_dbsnp(src_manifest, genome, dbsnp)
+        naming = completion_dbsnp(src_manifest, genome, dbsnp, layout="Hybrid")
         return _complete_hybrid(src, dst, src_manifest, panel, options, genome, naming)
-
-
-def _completion_dbsnp(
-    source: StoreManifest, genome: CompletionGenome | None, path: str | Path | None,
-) -> BuildDbsnp | None:
-    """Bind the completed shared axis to the source release's dbSNP table."""
-    if genome is None:
-        if path is not None:
-            raise DbsnpError(
-                f"--dbsnp applies to format 0.4.0, but the source is {source.format_version}"
-            )
-        return None
-    if path is None:
-        raise DbsnpError("completing a format 0.4.0 Hybrid requires --dbsnp PATH (spec §4.0)")
-    return BuildDbsnp.open(path, sequence_digest=genome.digest, source_provenance=source.provenance)
 
 
 def _complete_hybrid(
