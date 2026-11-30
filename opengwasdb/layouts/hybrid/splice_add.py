@@ -407,7 +407,7 @@ def observed_at(path: Path, rows: np.ndarray) -> np.ndarray:
     offsets = release_arrays(path)["ragged"]["by_variant"]["offsets"]
     starts = np.asarray(offsets.get_coordinate_selection(rows))
     ends = np.asarray(offsets.get_coordinate_selection(rows + 1))
-    return (ends > starts) | _dense_observes(path, rows)
+    return np.asarray((ends > starts) | _dense_observes(path, rows), dtype=bool)
 
 
 def _dense_observes(path: Path, rows: np.ndarray) -> np.ndarray:
@@ -442,7 +442,7 @@ def _dense_rows_of(dense_to_shared: np.ndarray, rows: np.ndarray) -> np.ndarray:
     size = int(max(dense_to_shared.max(initial=-1), rows.max(initial=-1))) + 1
     inverse = np.full(size, -1, dtype=np.int64)
     inverse[dense_to_shared] = np.arange(len(dense_to_shared), dtype=np.int64)
-    return inverse[rows]
+    return np.asarray(inverse[rows], dtype=np.int64)
 
 
 def _merged_name(theirs: Any, mine: Any, disputed: bool, refuse: bool, merged: MergedAxis,
@@ -514,10 +514,7 @@ def _merged_source_alid(theirs: Any, mine: Any, merged: MergedAxis,
     if before == offered:
         return before
     if collided or (before is not None and offered is not None):
-        if before is not None:
-            merged.changes.append({"alid": theirs.alid, "field": "source_alid",
-                                   "before": before, "after": None, "increment": offered,
-                                   "reason": "two source variants collided onto one row"})
+        _collision(theirs.alid, before, offered, merged)
         return None
     if before is None:
         merged.changes.append({"alid": theirs.alid, "field": "source_alid", "before": None,
@@ -525,6 +522,15 @@ def _merged_source_alid(theirs: Any, mine: Any, merged: MergedAxis,
                                "reason": "only the Increment's sources observed it"})
         return offered
     return before
+
+
+def _collision(alid: str, before: str | None, offered: str | None,
+               merged: MergedAxis) -> None:
+    """A collided row's `source_alid`, none; a change from SOURCE's value is listed."""
+    if before is not None:
+        merged.changes.append({"alid": alid, "field": "source_alid", "before": before,
+                               "after": None, "increment": offered,
+                               "reason": "two source variants collided onto one row"})
 
 
 def _source_alid(record: Any) -> str | None:

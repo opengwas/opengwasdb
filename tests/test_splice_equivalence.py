@@ -11,7 +11,9 @@ All three are built under `--on-rsid-conflict drop` with named rows (`NAMES`), s
 merge is exercised: a blank in B that I names (permitted difference 6), a name I leaves
 blank, a name both give, and one site its sources name two ways, which every build here
 names first-come (the engine finds a dispute between spellings of one routing key, not
-between two sources at one site: see the #522 report), so splice and union agree.
+between two sources at one site: see the #522 report), so splice and union agree. One row
+B names one way and I another (`TWO_NAMES_ROW`): the splice withholds it and the union
+names it first-come (permitted difference 6), so the splice's dispute record must list it.
 A `source_alid` collision, which a GRCh38 build cannot reach, is planted in copies, in the
 release and the union alike (`_with_collision`).
 
@@ -109,6 +111,17 @@ ADDED = ("b", "d")
 #: The Trial's named rows, by panel row: kept blank, named twice, I blank, agreed.
 NAMED_ROWS = (30, 40, 50, 60)
 
+#: The panel row B's sources name one way and I's another (`rs700000008`, `rs700000009`):
+#: the splice withholds it (§7) and the union names it first-come, so the splice's
+#: dispute record must list it (#522 fix round 8, 1).
+TWO_NAMES_ROW = 80
+
+
+def _two_names_alid() -> str:
+    from clump_stores import panel_rows
+
+    return panel_rows()[TWO_NAMES_ROW].alid
+
 
 def _named_alids() -> tuple[str, ...]:
     """The Trial's named rows' ALIDs, read from its panel when a Trial test asks."""
@@ -126,7 +139,7 @@ def _one_sided_alids() -> tuple[str, str]:
     from clump_stores import _block_ld, panel_rows
 
     snvs = [r for r in panel_rows() if len(r.ref) == len(r.alt) == 1]
-    taken = set(_block_ld()[0]) | set(_named_alids())
+    taken = set(_block_ld()[0]) | set(_named_alids()) | {_two_names_alid()}
     picks = [r.alid for r in snvs[::2][35:] if r.alid not in taken]
     return picks[0], picks[1]
 
@@ -148,6 +161,7 @@ def _trial_names() -> dict[tuple[str, str], str]:
         ("a", i_blank): "rs700000004",
         ("a", agreed): "rs700000005", ("b", agreed): "rs700000005",
         ("b", only_i): "rs700000006", ("a", only_b): "rs700000007",
+        ("a", _two_names_alid()): "rs700000008", ("b", _two_names_alid()): "rs700000009",
     }
 
 #: `analyses.tsv`'s columns permitted to differ, by the difference that permits them.
@@ -931,8 +945,28 @@ def test_every_name_is_the_unions_but_difference_6(releases: dict[str, Path]) ->
     assert name_differences(releases["splice"], releases["union"], permitted) == []
     if TRIAL:
         # R_B records its disputes, so its blanks are told apart: a blank no B source
-        # named takes the Increment's name, as the union does, and none is kept.
-        assert permitted == set()
+        # named takes the Increment's name, as the union does, and none is kept. The one
+        # permitted row is the one B and I name two ways, which the union names first-come.
+        assert permitted == {_two_names_alid()}
+
+
+def test_every_blank_the_union_names_is_on_the_splices_dispute_record(
+    releases: dict[str, Path]
+) -> None:
+    """A row the splice leaves blank and the union names (difference 6) may be a withheld
+    dispute, so a later splice must keep it blank: the spliced release's dispute record
+    lists it, or says its kept rows' disputes are unknown (#522 fix round 8, 1). Read
+    against the union, not the merge, so a record both the merge and the proof misread
+    still fails."""
+    union = {r.alid: r.rsid for r in _records(releases["union"])}
+    blanks = {r.alid for r in _records(releases["splice"]) if not r.rsid and union.get(r.alid)}
+    record = _manifest(releases["splice"])["provenance"]["build_inputs"]["rsid_disputes"]
+    if TRIAL:
+        assert blanks == {_two_names_alid()}
+    assert record.get("kept_unknown") is True or blanks <= set(record["alids"]), (
+        sorted(blanks - set(record["alids"]))[:20])
+    if TRIAL:
+        assert record["kept_unknown"] is False
 
 
 def test_every_dense_cell_is_the_unions_but_eaf_within_the_bound(
@@ -1227,7 +1261,9 @@ def test_the_cases_left_to_real_data_are_counted(releases: dict[str, Path]) -> N
             assert widened["kept"] == cells["kept"] == 0, key
         assert reach["fills_left_out_out_of_range"] == 0
         assert reach["unequal_ranges"] is True and reach["rho_pairs_differing"] == 0
-        assert reach["opposite_order_withheld"] == 0
+        # The one withheld name is `TWO_NAMES_ROW`, two sources at one site, which the
+        # union names first-come; §7's opposite-allele-order pair is not reached.
+        assert reach["opposite_order_withheld"] == 1
         assert reach["reference_rows_only_i_observes"] == 1
 
 
@@ -1783,7 +1819,8 @@ def _collided_alid() -> str:
     from clump_stores import _block_ld, panel_rows
 
     snvs = [r for r in panel_rows() if len(r.ref) == len(r.alt) == 1]
-    taken = set(_block_ld()[0]) | set(_named_alids()) | set(_one_sided_alids())
+    taken = (set(_block_ld()[0]) | set(_named_alids()) | set(_one_sided_alids())
+             | {_two_names_alid()})
     return next(r.alid for r in snvs[::2][10:] if r.alid not in taken)
 
 
@@ -1840,6 +1877,33 @@ def test_a_source_alid_none_at_an_observed_row_stays_a_collision(
     spliced = _spliced_copy(planted, tmp_path / "spliced.opengwasdb")
     assert {r.alid: r.source_alid for r in _records(spliced)}[alid] is None
     assert name_differences(spliced, planted["union"], _permitted_names(planted)) == []
+
+
+@trial_only
+def test_a_merge_blind_to_observation_fails_the_proof(
+    releases: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The proof reads each release's observations itself: a merge that takes the other
+    side's value at every none, as 15a0dcfb's did, names a collision's source, and the
+    proof refuses it at that row (#522 fix round 8, 3)."""
+    from opengwasdb.layouts.hybrid import splice_add
+    from opengwasdb.layouts.hybrid.splice import SpliceProofError
+
+    def blind(theirs: Any, mine: Any, merged: Any, _collided: bool) -> str | None:
+        if theirs is None or mine is None:
+            return (theirs or mine).source_alid or None
+        before, offered = theirs.source_alid or None, mine.source_alid or None
+        if offered is None or before == offered:
+            return before
+        return offered if before is None else None
+
+    alid = _collided_alid()
+    planted = {**releases, "b": _with_collision(releases["b"], alid, tmp_path / "b")}
+    monkeypatch.setattr(splice_add, "_merged_source_alid", blind)
+    with pytest.raises(SpliceProofError) as refused:
+        _spliced_copy(planted, tmp_path / "spliced.opengwasdb")
+    named = {d.split()[1] for d in refused.value.differences if d.startswith("names: ")}
+    assert named == {alid}, refused.value.differences
 
 
 @trial_only

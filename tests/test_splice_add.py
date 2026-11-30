@@ -822,48 +822,79 @@ def test_an_attested_legacy_add_is_proven_again_over_its_attestation(
     assert run.report["validate"]["ok"] is True
 
 
-def test_a_chained_splice_keeps_what_a_legacy_source_could_not_tell_apart(
-    splice_seed: Path, tmp_path: Path
-) -> None:
-    """I1 into a legacy SOURCE, then I2 into the result (#522 fix round 8, 1). SOURCE's
-    blank may be a dispute its build withheld, and the row SOURCE and I1 name two ways is
-    withheld by the first merge: a union of B, I1 and I2 never takes I2's name at either
-    (it withholds the first, and keeps B's first-come name at the second, against which a
-    blank is difference 6 and I2's name is wrong). So the first splice's record says its
-    kept rows' disputes are unknown and lists the row it withheld, and the second keeps
-    both blank against I2's names."""
+@pytest.fixture(scope="module")
+def chained(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """I1 spliced into a legacy SOURCE, and I2 built for the result (#522 fix round 8, 1).
+    SOURCE's blank (`blank`) may be a dispute its build withheld, and the row SOURCE and I1
+    name two ways (`twice`) is withheld by the first merge: a union of B, I1 and I2 never
+    takes I2's name at either (it withholds the first, and keeps B's first-come name at
+    the second, against which a blank is difference 6 and I2's name is wrong). I2 names
+    both."""
     from splice_increments import build_increment
 
     from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
-    from opengwasdb.store import open_store
 
+    root = tmp_path_factory.mktemp("chained")
     blank, twice = list(NAMED)[1], panel_rows()[12].alid
     recorded = _manifest(splice_seed)["provenance"]["build_inputs"]
-    source = _renamed(splice_seed, tmp_path / "b", {twice: "rs800000001"})
+    source = _renamed(splice_seed, root / "b", {twice: "rs800000001"})
     manifest = _manifest(source)
     del manifest["provenance"]["build_inputs"]
     (source / "manifest.json").write_text(json.dumps(manifest))
     attested = {key: recorded[key] for key in PINNED} | {
         "rsid_conflict_policy": "drop", "source_assembly": "hg38",
         "attested_by": "the owner", "evidence": ["records/build.json"]}
-    rows = increment_rows()["f"]
     subsets = {SUBSET: SubsetInput(subset_list(splice_seed.parent), "skip")}
-    chain, names = source, {blank: "rs900000002", twice: "rs800000002"}
+    names, chain = {blank: "rs900000002", twice: "rs800000002"}, source
+    increments = []
     for step, analysis_id in enumerate(("f", "m"), start=1):
-        increment = build_increment(
-            tmp_path / f"i{step}", chain, {analysis_id: rows}, ancestry={analysis_id: "EUR"},
+        increments.append(build_increment(
+            root / f"i{step}", chain, {analysis_id: increment_rows()["f"]},
+            ancestry={analysis_id: "EUR"},
             names={(analysis_id, alid): name for alid, name in names.items()},
-            on_rsid_conflict="drop", source_record=attested)
-        spliced = tmp_path / f"s{step}.opengwasdb"
-        splice_release(chain, spliced, add=increment, ld_stores=EUR, indexed_subsets=subsets,
-                       source_record=attested)
-        chain = spliced
+            on_rsid_conflict="drop", source_record=attested))
         if step == 1:
-            disputes = _manifest(chain)["provenance"]["build_inputs"]["rsid_disputes"]
-            assert disputes == {"n_keys": None, "alids": [twice], "kept_unknown": True}
-    with closing(open_store(chain).variant_axis(aliases=False)) as axis:
+            chain = root / "s1.opengwasdb"
+            splice_release(source, chain, add=increments[0], ld_stores=EUR,
+                           indexed_subsets=subsets, source_record=attested)
+    return {"s1": chain, "i2": increments[1], "blank": blank, "twice": twice,
+            "splice": lambda destination: splice_release(
+                chain, destination, add=increments[1], ld_stores=EUR,
+                indexed_subsets=subsets, source_record=attested)}
+
+
+def test_a_chained_splice_keeps_what_a_legacy_source_could_not_tell_apart(
+    chained: dict[str, Any], tmp_path: Path
+) -> None:
+    """The first splice's record says its kept rows' disputes are unknown and lists the
+    row it withheld; the second keeps both blank against I2's names."""
+    from opengwasdb.store import open_store
+
+    disputes = _manifest(chained["s1"])["provenance"]["build_inputs"]["rsid_disputes"]
+    assert disputes == {"n_keys": None, "alids": [chained["twice"]], "kept_unknown": True}
+    spliced = tmp_path / "s2.opengwasdb"
+    chained["splice"](spliced)
+    with closing(open_store(spliced).variant_axis(aliases=False)) as axis:
         held = {record.alid: record.rsid for record in axis.records()}
-    assert (held[blank], held[twice]) == (None, None)
+    assert (held[chained["blank"]], held[chained["twice"]]) == (None, None)
+
+
+def test_a_merge_that_reads_an_incomplete_record_as_complete_fails_the_proof(
+    chained: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The proof reads each dispute record itself, never through the merge's reader: a
+    merge that ignores `kept_unknown` fills both rows with I2's names, and the proof
+    refuses them."""
+    from opengwasdb.layouts.hybrid.splice import SpliceProofError
+
+    def complete(source: Any) -> frozenset[str]:
+        return frozenset(source.manifest.provenance["build_inputs"]["rsid_disputes"]["alids"])
+
+    monkeypatch.setattr(splice, "source_disputes", complete)
+    with pytest.raises(SpliceProofError) as refused:
+        chained["splice"](tmp_path / "s2.opengwasdb")
+    named = {d.split()[1] for d in refused.value.differences if d.startswith("names: ")}
+    assert named == {chained["blank"]}, refused.value.differences
 
 
 def test_a_spliced_dispute_record_lists_every_withheld_row() -> None:
@@ -882,17 +913,19 @@ def test_a_spliced_dispute_record_lists_every_withheld_row() -> None:
 
 
 @pytest.mark.parametrize("value", ["yes", None, 1])
-def test_a_kept_unknown_that_is_not_true_or_false_is_refused(value: Any) -> None:
+def test_a_kept_unknown_that_is_not_true_or_false_is_refused(
+    splice_seed: Path, tmp_path: Path, value: Any
+) -> None:
     """Read any other way it would decide which blanks a splice fills by guesswork."""
-    from types import SimpleNamespace
-
     from opengwasdb.layouts.hybrid.splice_add import AddRefused, source_disputes
+    from opengwasdb.store import open_store
 
-    record = {"n_keys": None, "alids": [], "kept_unknown": value}
-    store = SimpleNamespace(path=Path("source"), manifest=SimpleNamespace(
-        provenance={"build_inputs": {"rsid_disputes": record}}))
+    def unknown(manifest: dict[str, Any]) -> None:
+        manifest["provenance"]["build_inputs"]["rsid_disputes"]["kept_unknown"] = value
+
+    source = _edited_one(splice_seed, tmp_path, "manifest.json", unknown)
     with pytest.raises(AddRefused, match="kept_unknown is"):
-        source_disputes(store)  # type: ignore[arg-type]
+        source_disputes(open_store(source))
 
 
 def _legacy_subsets(legacy: dict[str, Any]) -> dict[str, Any]:

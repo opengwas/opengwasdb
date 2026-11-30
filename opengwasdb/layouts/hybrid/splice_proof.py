@@ -22,6 +22,7 @@ from opengwasdb.encoding.codec import (
     decoded_se_differs,
     exception_values,
 )
+from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS
 from opengwasdb.layouts.hybrid.splice import (
     IndexMap,
     SpliceError,
@@ -31,7 +32,6 @@ from opengwasdb.layouts.hybrid.splice import (
     kept_pairs,
     spliced_spaces,
 )
-from opengwasdb.layouts.hybrid.splice_add import recorded_disputes, source_disputes
 from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.guard import CellSpaces, ReleaseIdentity
@@ -553,18 +553,52 @@ def _prove_names(plan: SplicePlan, staged: Path) -> Iterator[str]:
 
 def _expected_names(plan: SplicePlan) -> list[tuple[str, str | None]]:
     """§7's `(rsID, source_alid)` for each spliced row (`_prove_names`)."""
-    sides: list[list[Any]] = [[None, None] for _ in range(plan.n_variants_after)]
     maps = [(plan.source, plan.shared_map.old_to_new)]
     if plan.add is not None and plan.increment_map is not None:
         maps.append((plan.add.path, plan.increment_map))
-    for side, (path, image) in enumerate(maps):
-        for row, held in _named_rows(path, image):
-            sides[row][side] = held
-    withheld = set() if plan.add is None else recorded_disputes(open_store(plan.add.path))
-    source_withheld = source_disputes(open_store(plan.source))
+    sides = _sides(plan.n_variants_after, maps)
+    withheld = frozenset() if plan.add is None else _recorded_withheld(plan.add.path)
+    source_withheld = _source_withheld(plan.source)
     collided = _collisions(sides, [path for path, _ in maps])
     return [_section_7(theirs, mine, withheld, source_withheld, row in collided)
             for row, (theirs, mine) in enumerate(sides)]
+
+
+def _sides(n_rows: int, maps: list[tuple[Path, np.ndarray]]) -> list[list[Any]]:
+    """Each spliced row's record on each side (`_named_rows`), None where a side lacks it."""
+    sides: list[list[Any]] = [[None, None] for _ in range(n_rows)]
+    for side, (path, image) in enumerate(maps):
+        for row, held in _named_rows(path, image):
+            sides[row][side] = held
+    return sides
+
+
+def _dispute_record(path: Path) -> Mapping[str, Any] | None:
+    """`build_inputs.rsid_disputes` as `path` records it (spec §2c), or None where it
+    holds no list of variants."""
+    record = open_store(path).manifest.provenance.get(BUILD_INPUTS, {}).get("rsid_disputes")
+    if isinstance(record, Mapping) and isinstance(record.get("alids"), list):
+        return record
+    return None
+
+
+def _recorded_withheld(increment: Path) -> frozenset[str]:
+    """The variants the Increment's build recorded a dispute reaching: a build always
+    records them, so a record without them is a failed proof, never "none"."""
+    record = _dispute_record(increment)
+    if record is None:
+        raise SpliceError(f"{increment}: build_inputs records no rsid_disputes alids")
+    return frozenset(record["alids"])
+
+
+def _source_withheld(source: Path) -> frozenset[str] | None:
+    """The variants SOURCE's record lists a dispute reaching, or None where its blanks
+    cannot be told apart: no record (built before #522), or one whose kept rows'
+    disputes are unknown (`kept_unknown`, a splice onto such a release)."""
+    record = _dispute_record(source)
+    if record is None or record.get("kept_unknown", False) is not False:
+        return None
+    return frozenset(record["alids"])
 
 
 def _named_rows(path: Path, image: np.ndarray) -> Iterator[tuple[int, tuple[str, str, Any, int]]]:
@@ -585,15 +619,21 @@ _OBSERVED_BATCH = 65_536
 def _collisions(sides: list[list[Any]], paths: list[Path]) -> set[int]:
     """The spliced rows both releases hold where one holds a `source_alid` and the other
     none at a row its own record says it observed (`_observed`): a collision (§7)."""
-    present = np.array([[held is not None for held in pair] for pair in sides], dtype=bool)
-    valued = np.array([[held is not None and held[2] is not None for held in pair]
-                       for pair in sides], dtype=bool)
+    present, valued = _held_flags(sides)
     found: set[int] = set()
     for side, path in enumerate(paths):
         rows = np.flatnonzero(present.all(axis=1) & valued[:, 1 - side] & ~valued[:, side])
         own = np.array([sides[int(row)][side][3] for row in rows], dtype=np.int64)
         found.update(int(row) for row in rows[_observed(path, own)])
     return found
+
+
+def _held_flags(sides: list[list[Any]]) -> tuple[np.ndarray, np.ndarray]:
+    """Per row and side: whether the side holds the row, and whether with a `source_alid`."""
+    present = np.array([[held is not None for held in pair] for pair in sides], dtype=bool)
+    valued = np.array([[held is not None and held[2] is not None for held in pair]
+                       for pair in sides], dtype=bool)
+    return present.reshape(-1, 2), valued.reshape(-1, 2)
 
 
 def _observed(path: Path, rows: np.ndarray) -> np.ndarray:
