@@ -594,8 +594,11 @@ The sidecar writes both as `NONE`, so **every build records its collided rows**
 (`build_inputs.source_alid_collisions`, spec §2c) *(orchestrator's ruling, 30 Nov 2026;
 #522 fix round 10)*: the variants its routing reached from two different origins, read from
 the map the shared table is written from, so it names exactly the rows written none for
-that reason. A resumed build records the same rows, and completion carries the record. The
-merge and the names proof read it, each by its own path:
+that reason. The rows are a sidecar beside the Variant Table, the manifest holding only its
+count *(fix round 11: a mixed-assembly build can collide millions of rows, which a
+manifest list would carry into every `open_store`)*. A resumed build records the same rows,
+and completion carries the record, renumbered by ALID. The merge and the names proof read
+it, each by its own path, the merge loading it once per splice:
 
 | SOURCE's `source_alid` | The Increment's | Splice writes |
 |---|---|---|
@@ -613,26 +616,34 @@ blanked 1,069,999 rows of the real-data splice)*. A recorded collision stays non
 QC then dropped its every cell, which leaves no observation behind: that is the case the
 record exists for (fix round 8 review).
 
-**An Increment must carry the record**, and the splice refuses one without it by name
-before anything is written, as for `se_exact` and `rsid_disputes`. The spliced release
-records SOURCE's kept rows', the Increment's, and every row the merge itself collided, so
-the next splice reads a record too; a drop keeps the kept rows'.
+**An Increment must carry a whole record**, and the splice refuses one without it by name
+before anything is written, as for `se_exact` and `rsid_disputes`. A present record that is
+`null` or malformed is refused too, never read as absent. The spliced release records
+SOURCE's collisions at the rows it keeps, the Increment's, and every row the merge itself
+collided (two values), so the next splice reads a record too; a drop keeps the kept rows'.
 
-**A SOURCE built before the record** falls back to inference from observation: a none at a
-row it observed (a Dense cell it holds and did not impute, or an Overflow association) is
-a collision, and a none at a row it holds only as a panel row is not. The splice report
-records which (`names.collisions`: `"inferred"`, else `"recorded"`), and a release spliced
-onto such a SOURCE records no collisions, so a later splice infers them too. **The
-inference has one named limit:** a legacy SOURCE whose sources collided at a variant whose
-every cell was then dropped holds a none there with no observation, so the merge reads it as
-panel-only and takes the Increment's value where the union keeps none; nothing in such a
-release can show it. A collision needs a lifted source (an unlifted site names its own
-ALID). The owner's real pair has none: its 25 Analyses record `hg38`, and neither release's
-sidecar holds a single `OTHER` row (R_B: 12,589,480 own and 3,597,577 none; the Increment:
-11,756,759 own and 3,596,388 none; `diag/sidecar_states.py`), so no collision of either kind
-is possible there. That is an argument from the recorded states, not a union comparison;
-the real-data §8a comparison's `source_alid` result is to be added here when the run at
-`15a0dcfb` finishes.
+**A SOURCE built before the record** falls back to inference from observation for its own
+rows: a none at a row it observed (a Dense cell it holds and did not impute, or an Overflow
+association) is a collision, and a none at a row it holds only as a panel row is not. The
+splice report records which (`names.collisions`: `"inferred"`, `"partly inferred"` for a
+partial record, else `"recorded"`). The release it makes keeps the Increment's record and
+the merge's own collisions, and marks SOURCE's kept rows unknown (a *partial* record, like
+`kept_unknown` for disputes): the rows only the Increment brought, and every recorded
+collision, stay decided by the record, and a later splice infers only for SOURCE's kept
+rows *(fix round 11)*.
+
+**The inference has one named limit, and it is SOURCE's:** where a legacy SOURCE's sources
+collided at a variant whose every cell was then dropped, it holds a none with no
+observation there, so the merge reads it as panel-only and takes the Increment's value
+where the union keeps none; nothing in such a release can show it. Those rows of SOURCE
+stay inferred, in every release spliced from it, until SOURCE is rebuilt, and nothing
+more: an Increment's collisions are recorded, and kept, whatever SOURCE is. A collision
+needs a lifted source (an unlifted site names its own ALID). The owner's real pair has
+none: its 25 Analyses record `hg38`, and neither release's sidecar holds a single `OTHER`
+row (R_B: 12,589,480 own and 3,597,577 none; the Increment: 11,756,759 own and 3,596,388
+none; `diag/sidecar_states.py`), so no collision of either kind is possible there. That is
+an argument from the recorded states, not a union comparison; the real-data §8a
+comparison's `source_alid` result is to be added here when the run finishes.
 
 **A drop cannot undo a withheld or collided state.** A name that a now-dropped Analysis's
 source made ambiguous stays absent, for the reason above.

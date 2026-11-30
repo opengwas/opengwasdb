@@ -26,6 +26,7 @@ import zarr
 from opengwasdb.model.files import replace_durably
 from opengwasdb.model.manifest import normalise_coverage
 from opengwasdb.store.arrays import STORE_ZARR_FORMAT, open_group
+from opengwasdb.store.collisions import COLLISION_FILENAMES
 from opengwasdb.store_reader.alid_index import ALID_INDEX_FILENAMES, alid_index_kind
 from opengwasdb.store_reader.alid_sidecar import AlidSidecar
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
@@ -364,6 +365,7 @@ def envelope_at(
         | set(alid_index_kind(format_version).FILENAMES)
         | _position_sidecar_at(format_version)
         | _source_alid_sidecar_at(format_version)
+        | _collision_record_at(layout, format_version)
         | _variant_offsets_at(format_version)
         | ({INDEX_FILENAME} if ships else set())
     )
@@ -387,6 +389,15 @@ def _source_alid_sidecar_at(format_version: str) -> frozenset[str]:
     them (#470); a 0.2 release holds `source_alid` in its Variant Table alone."""
     carried = carries_source_alid_sidecar(format_version)
     return frozenset(SOURCE_ALID_SIDECAR_FILENAMES) if carried else frozenset()
+
+
+def _collision_record_at(layout: PrimaryStorageLayout, format_version: str) -> frozenset[str]:
+    """The collision record's files (`store.collisions`), beside a Hybrid's shared table
+    from 0.3.0: a build records its collided rows there, which the `source_alid` sidecar
+    cannot tell from rows no source observed (#522). Optional, as a release built before
+    the record holds none."""
+    held = layout is PrimaryStorageLayout.HYBRID and carries_source_alid_sidecar(format_version)
+    return frozenset(COLLISION_FILENAMES) if held else frozenset()
 
 
 def _position_sidecar_at(format_version: str) -> frozenset[str]:

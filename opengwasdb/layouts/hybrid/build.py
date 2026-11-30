@@ -144,7 +144,7 @@ from opengwasdb.layouts.hybrid.increment import (
     IncrementTarget,
     PinError,
     build_inputs_record,
-    collided_alids,
+    collided_rows,
 )
 from opengwasdb.layouts.hybrid.key_runs import (
     HG19,
@@ -211,6 +211,7 @@ from opengwasdb.model.p_value_test import PValueTest
 from opengwasdb.readers.column_map import ColumnMap, as_column_map, load_column_map
 from opengwasdb.readers.interface import StreamTally
 from opengwasdb.readers.registry import open_source
+from opengwasdb.store.collisions import CollisionRecord
 from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
 from opengwasdb.store_reader.alid_sidecar import AlidSidecar
 from opengwasdb.store_reader.encoding.plan import (
@@ -2704,10 +2705,14 @@ def _write_shared_metadata(
     n_overflow: int,
 ) -> None:
     """Phase - the shared union table and shared metadata: the Hybrid
-    manifest (again before analyses.tsv), then the root variant axis
-    and analyses.tsv whose Top-Hit Counts are the Dense Component's and Ragged
+    manifest (again before analyses.tsv), then the root variant axis, its collision
+    record, and analyses.tsv whose Top-Hit Counts are the Dense Component's and Ragged
     Overflow's counts summed (ADR 0032) -- the two partition an Analysis's
     associations disjointly, so neither alone is the whole picture."""
+    # The rows of the map the shared table is written from below, so the record names
+    # exactly the rows it writes with no source_alid for a collision.
+    collisions = CollisionRecord.of(
+        collided_rows(prepared.partition.shared_sorted, prepared.hg38_to_source))
     _write_hybrid_manifest(
         prepared.staged,
         options.store_id,
@@ -2730,7 +2735,7 @@ def _write_shared_metadata(
         column_map=column_map_provenance(prepared.manifest_rows),
         association_coverage=options.association_coverage,
         records={
-            BUILD_INPUTS: _recorded_inputs(prepared, options),
+            BUILD_INPUTS: _routed_build_inputs(prepared, options, collisions),
             INCREMENT_OF: (
                 None if options.increment_of is None else options.increment_of.as_record()
             ),
@@ -2739,12 +2744,18 @@ def _write_shared_metadata(
     dense_counted = add_hit_counts(prepared.dense_dir, components.analyses)
     shared_analyses = add_hit_counts(prepared.staged.path, dense_counted)
     write_analyses_tsv(prepared.staged.path, shared_analyses)
+    _write_root_axis(prepared, collisions)
+
+
+def _write_root_axis(prepared: _PreparedBuild, collisions: CollisionRecord) -> None:
+    """The shared Variant Table, its collision record, and the checks that read them back."""
     write_variant_table(
         prepared.staged.path,
         prepared.partition.shared_sorted,
         prepared.hg38_to_source,
         prepared.names.rsid_by_alid,
     )
+    collisions.write(prepared.staged.path)
     # The table just written must be the table the resolved map describes: a
     # partial harvest loss, an off-reference row dropped from the write, or a
     # table written from a stale map fails here, on the bytes a query reads,
@@ -3399,7 +3410,7 @@ def _refuse_increment_pins(options: _BuildOptions, manifest_rows: Sequence[Manif
         "min_variance": DEFAULT_MIN_VARIANCE,
         "allow_unverified": bool(options.allow_unverified_eaf),
     }
-    found = target.refusals(_build_inputs(options, manifest_rows, None), settings)
+    found = target.refusals(_build_inputs(options, manifest_rows, None, None), settings)
     if found:
         raise PinError(
             f"--increment-of {target.path}: this build would not be pinned to it "
@@ -3411,10 +3422,10 @@ def _build_inputs(
     options: _BuildOptions,
     manifest_rows: Sequence[ManifestRow],
     names: RoutedNames | None,
-    collided: Sequence[str] = (),
+    collisions: CollisionRecord | None,
 ) -> dict[str, Any]:
     """The `provenance.build_inputs` block (`increment.build_inputs_record`); with no
-    `names` yet, before routing, it records no dispute and, with no axis, no collision."""
+    `names` and no `collisions` yet, before routing, it records neither."""
     return build_inputs_record(
         variant_reference_sha256=options.input_sha256.get("variant_reference"),
         reference_panel_sha256=options.input_sha256.get("reference_panel"),
@@ -3422,16 +3433,15 @@ def _build_inputs(
         assemblies=[(row.trait_id, row.source_assembly) for row in manifest_rows],
         disputed_keys=None if names is None else names.conflicts.n_keys,
         disputed_alids=() if names is None else names.reached_by_dispute,
-        collided_alids=collided,
+        collisions=None if collisions is None else collisions.entry(),
     )
 
 
-def _recorded_inputs(prepared: _PreparedBuild, options: _BuildOptions) -> dict[str, Any]:
-    """The routed build's `build_inputs`: its disputes, and its collided rows read from
-    the map the shared table is written from, so the record names exactly the rows that
-    table writes with no source_alid for a collision."""
-    collided = collided_alids(prepared.partition.shared_sorted, prepared.hg38_to_source)
-    return _build_inputs(options, prepared.manifest_rows, prepared.names, collided)
+def _routed_build_inputs(
+    prepared: _PreparedBuild, options: _BuildOptions, collisions: CollisionRecord
+) -> dict[str, Any]:
+    """The routed build's `build_inputs`: its disputes, and its collision record's entry."""
+    return _build_inputs(options, prepared.manifest_rows, prepared.names, collisions)
 
 
 def _chain_label(chain_file: str | Path | None) -> str:

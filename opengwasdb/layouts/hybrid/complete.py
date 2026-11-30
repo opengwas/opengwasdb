@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -84,7 +85,7 @@ from opengwasdb.store_reader.associations import Cells, CsrReader, DenseGridRead
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.hybrid import DENSE_SUBDIR, dense_component_path, dense_to_shared_path
-from opengwasdb.store_reader.manifest import StoreManifest
+from opengwasdb.store_reader.manifest import StoreManifest, release_spaces
 from opengwasdb.store_reader.release import release_arrays
 from opengwasdb.store_reader.stored import eaf_baseline, se_coefficients, sequence_arrays
 from opengwasdb.store_reader.variant_axis import VariantRecord
@@ -626,6 +627,26 @@ def _reclaimed(
 # ── Phase 3: shared tables + overflow rebuild ───────────────────────────────
 
 
+def _carry_collisions(src: Path, staged: Path, axis: _SharedAxis) -> None:
+    """The source's collision record (`store.collisions`) on the completed axis, carried
+    by ALID: completion adds panel rows, so a row's number moves and its variant does not.
+    A source that records none leaves none (spec §2c)."""
+    from opengwasdb.store.collisions import CollisionRecord, recorded
+
+    record = recorded(src, open_store(src).manifest.provenance)
+    if record is None:
+        return
+    with closing(open_store(src).variant_axis(aliases=False)) as held:
+        space = release_spaces(src).variant
+
+        def moved(rows: np.ndarray) -> list[int]:
+            alids = held.alid_index.alids(rows, expect_space=space)
+            return [axis.index[str(alid)] for alid in alids]
+
+        known = None if record.known is None else moved(record.known)
+        CollisionRecord.of(moved(record.collided), known).write(staged)
+
+
 def _write_shared_tables_and_overflow(
     staged: StagedRelease,
     src: Path,
@@ -648,6 +669,7 @@ def _write_shared_tables_and_overflow(
     """
     source_by_alid = {a: overflow.source_alid_by_alid.get(a) for a in axis.alids}
     write_variant_table(staged.path, axis.alids, source_by_alid, overflow.rsid_by_alid)
+    _carry_collisions(src, staged.path, axis)
     dense_to_shared = np.array([axis.index[a] for a in axis.dense_alids], dtype=np.int32)
     np.save(dense_to_shared_path(staged.path), dense_to_shared)
 

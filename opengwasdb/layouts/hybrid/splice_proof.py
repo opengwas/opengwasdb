@@ -35,6 +35,7 @@ from opengwasdb.layouts.hybrid.splice import (
     spliced_spaces,
 )
 from opengwasdb.store.arrays import SE_EXACT
+from opengwasdb.store.collisions import COLLIDED_FILENAME, COLLISIONS, KNOWN_FILENAME
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.guard import CellSpaces, ReleaseIdentity
@@ -632,24 +633,32 @@ def _collisions(sides: list[list[Any]], paths: list[Path]) -> set[int]:
 
 def _collided_rows(sides: list[list[Any]], rows: np.ndarray, side: int,
                    path: Path) -> list[int]:
-    """Of `rows`, those whose none on `side` is a collision (`_collisions`)."""
-    recorded = _recorded_collided(path)
-    if recorded is not None:
-        return [int(row) for row in rows if sides[int(row)][side][0] in recorded]
+    """Of `rows`, those whose none on `side` is a collision (`_collisions`): the record's
+    where it decides the row; else, for a SOURCE without one or a row its partial record
+    leaves unknown, inferred from observation."""
     own = np.array([sides[int(row)][side][3] for row in rows], dtype=np.int64)
-    return [int(row) for row in rows[_observed(path, own)]]
+    collided, decided = _recorded_collided(path, own)
+    unknown = ~decided
+    if unknown.any():
+        collided[unknown] = _observed(path, own[unknown])
+    return [int(row) for row, flag in zip(rows, collided.tolist(), strict=True) if flag]
 
 
-def _recorded_collided(path: Path) -> frozenset[str] | None:
-    """The variants `path`'s build recorded two origins colliding onto, read from its
-    manifest (spec §2c); None where it records none (built before the record)."""
-    value = open_store(path).manifest.provenance.get(BUILD_INPUTS, {}).get(
-        "source_alid_collisions")
-    if value is None:
-        return None
-    if not isinstance(value, list):
-        raise SpliceError(f"{path}: build_inputs.source_alid_collisions is not a list")
-    return frozenset(value)
+def _recorded_collided(path: Path, own: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """For each of `own` (rows of `path`'s axis), whether its collision record holds a
+    collision there, and whether the record decides the row: read from the release's
+    files by the proof's own path (spec §2c, the names `store.collisions` gives). No
+    record decides nothing; a present entry that is not one is refused."""
+    inputs = open_store(path).manifest.provenance.get(BUILD_INPUTS, {})
+    if COLLISIONS not in inputs:
+        return np.zeros(len(own), dtype=bool), np.zeros(len(own), dtype=bool)
+    entry = inputs[COLLISIONS]
+    if not isinstance(entry, Mapping) or not isinstance(entry.get("kept_unknown"), bool):
+        raise SpliceError(f"{path}: build_inputs.{COLLISIONS} is {entry!r:.80}")
+    collided = np.isin(own, np.load(path / COLLIDED_FILENAME, mmap_mode="r"))
+    if not entry["kept_unknown"]:
+        return collided, np.ones(len(own), dtype=bool)
+    return collided, collided | np.isin(own, np.load(path / KNOWN_FILENAME, mmap_mode="r"))
 
 
 def _held_flags(sides: list[list[Any]]) -> tuple[np.ndarray, np.ndarray]:

@@ -999,9 +999,12 @@ def test_two_assemblies_colliding_on_one_hg38_alid_record_no_source_origin(tmp_p
     # Unambiguous origin survives the build.
     assert shared_rows[HG38_ALID_3].source_alid == "1:1500000:A:G"
     # The build records the collision itself, beside its rsID disputes: the sidecar's
-    # none cannot tell it from a row no source observed (#522, ADR 0109 §7).
+    # none cannot tell it from a row no source observed (#522, ADR 0109 §7). The manifest
+    # holds the count, the rows a sidecar.
     inputs = json.loads((store_path / "manifest.json").read_text())["provenance"]
-    assert inputs["build_inputs"]["source_alid_collisions"] == [HG38_ALID_2]
+    assert inputs["build_inputs"]["source_alid_collisions"] == {"n_rows": 1,
+                                                                 "kept_unknown": False}
+    assert _collided_alids(store_path) == [HG38_ALID_2]
 
     dense_rows = {r.alid: r for r in _dense_records(store_path)}
     assert set(dense_rows) == {HG38_ALID_3}
@@ -1025,19 +1028,56 @@ def test_two_assemblies_colliding_on_one_hg38_alid_record_no_source_origin(tmp_p
     assert vt[int(clean_result["variant_index"][0])]["alid"] == HG38_ALID_3
 
 
-@pytest.mark.parametrize("record", [[HG38_ALID_3], ["1:5:A:G"], [HG38_ALID_2, HG38_ALID_2],
-                                    HG38_ALID_2])
-def test_a_collision_record_that_is_not_the_axis_s_is_refused(tmp_path, record):
-    """`variant_table.collisions_recorded`: a strictly sorted list of ALIDs on the axis,
-    each written with no source_alid. Here: a row that names its source, an ALID the
-    axis lacks, a duplicate, and a record that is not a list (#522)."""
-    manifest, panel = _two_assembly_collision(tmp_path)
-    store = tmp_path / "store.opengwasdb"
+def _collided_alids(store: Path) -> list[str]:
+    """The ALIDs of the rows the release's collision record holds."""
+    from opengwasdb.store.collisions import recorded
+
+    opened = open_store(store)
+    record = recorded(store, opened.manifest.provenance)
+    assert record is not None and record.known is None
+    return [r.alid for r in opened.variant_axis(aliases=False).records()
+            if r.variant_index in set(record.collided.tolist())]
+
+
+@pytest.fixture(scope="module")
+def collision_build(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The two-assembly collision build, once for the module's record checks."""
+    root = tmp_path_factory.mktemp("collision")
+    manifest, panel = _two_assembly_collision(root)
+    store = root / "store.opengwasdb"
     build_hybrid_from_vcf_manifest(manifest, store, reference_panel=panel,
                                    store_id="s", release_id="r")
     assert validate_store(store).ok
+    return store
+
+
+def _row_of(store: Path, alid: str) -> int:
+    return next(r.variant_index for r in open_store(store).variant_axis(aliases=False).records()
+                if r.alid == alid)
+
+
+@pytest.mark.parametrize("case", ["names its source", "beyond the axis", "duplicate",
+                                  "entry null", "count wrong"])
+def test_a_collision_record_that_is_not_the_axis_s_is_refused(
+    collision_build: Path, tmp_path: Path, case: str
+) -> None:
+    """`variant_table.collisions_recorded`: the entry is counts, and the sidecar strictly
+    ascending rows of the axis, each written with no source_alid (#522)."""
+    from opengwasdb.store.collisions import COLLIDED_FILENAME, ROW_DTYPE
+
+    store = Path(shutil.copytree(collision_build, tmp_path / collision_build.name))
+    collided, named = _row_of(store, HG38_ALID_2), _row_of(store, HG38_ALID_3)
+    rows = {"names its source": [named], "beyond the axis": [collided, 10**6],
+            "duplicate": [collided, collided]}.get(case)
     written = json.loads((store / "manifest.json").read_text())
-    written["provenance"]["build_inputs"]["source_alid_collisions"] = record
+    entry = written["provenance"]["build_inputs"]
+    if rows is not None:
+        np.save(store / COLLIDED_FILENAME, np.asarray(rows, dtype=ROW_DTYPE))
+        entry["source_alid_collisions"]["n_rows"] = len(rows)
+    elif case == "entry null":
+        entry["source_alid_collisions"] = None
+    else:
+        entry["source_alid_collisions"]["n_rows"] = 2
     (store / "manifest.json").write_text(json.dumps(written))
     assert validate_store(store).failed() == {"variant_table.collisions_recorded"}
 
@@ -1061,8 +1101,7 @@ def test_a_resumed_build_keeps_its_collision_record(tmp_path, monkeypatch):
     monkeypatch.undo()
     assert not store.exists() and checkpoint_dir_for(store).exists()
     resume_hybrid_build(checkpoint_dir_for(store))
-    provenance = json.loads((store / "manifest.json").read_text())["provenance"]
-    assert provenance["build_inputs"]["source_alid_collisions"] == [HG38_ALID_2]
+    assert _collided_alids(store) == [HG38_ALID_2]
 
 
 def test_analysis_with_frequencies_only_in_overflow_is_stamped_association(tmp_path):

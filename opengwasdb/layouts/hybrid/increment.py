@@ -13,10 +13,11 @@ Increment to, each taken when the build read its input, never later:
   default, one record per Analysis;
 - `rsid_disputes`: how many routing keys the sources named two ways, and every variant
   those keys reach (ADR 0109 §7), which splice withholds a name at;
-- `source_alid_collisions`: every stored variant two source origins collided onto, sorted,
-  whose `source_alid` the build therefore wrote as none (ADR 0105 §8): the sidecar's none
-  is also a row no source observed, and splice's merge tells the two apart by this record
-  (ADR 0109 §7).
+- `source_alid_collisions`: the presence and count of the build's collision record, the
+  shared rows two source origins collided onto, whose `source_alid` it therefore wrote as
+  none (ADR 0105 §8). The rows are a sidecar beside the Variant Table
+  (`store.collisions`), never a manifest list: the sidecar's none is also a row no source
+  observed, and splice's merge tells the two apart by this record (ADR 0109 §7).
 
 `build-hybrid --increment-of SOURCE` records `provenance.increment_of`, the release it was
 built for, and refuses at its start every pin `pin_mismatches` names. Splice checks them
@@ -42,6 +43,7 @@ from opengwasdb.admission.record import ADMISSION_RULES
 from opengwasdb.build.eaf_orientation import EafReference
 from opengwasdb.build.effect_consistency import EFFECT_CONSISTENCY_RULES
 from opengwasdb.layouts.hybrid.unassociated import UNASSOCIATED_RULES
+from opengwasdb.store.collisions import COLLISIONS, entry_fault
 from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.assembly import normalise_build
@@ -92,14 +94,11 @@ class PinError(ValueError):
     """A pin no record anchors, or an attestation that contradicts SOURCE's record."""
 
 
-#: The `build_inputs` key a build records its collided variants under (module docstring).
-COLLISIONS = "source_alid_collisions"
-
-
-def collided_alids(alids: Iterable[str], source_of: Mapping[str, str | None]) -> list[str]:
-    """Each of `alids` whose source origin `source_of` holds as none: two origins
+def collided_rows(alids: Sequence[str], source_of: Mapping[str, str | None]) -> np.ndarray:
+    """The rows of `alids` whose source origin `source_of` holds as none: two origins
     collided there (`note_origin`). A variant no source observed has no entry at all."""
-    return [alid for alid in alids if alid in source_of and source_of[alid] is None]
+    return np.asarray([row for row, alid in enumerate(alids)
+                       if alid in source_of and source_of[alid] is None], dtype=np.int64)
 
 
 def build_inputs_record(
@@ -110,7 +109,7 @@ def build_inputs_record(
     assemblies: Sequence[tuple[str, str]],
     disputed_keys: int | None,
     disputed_alids: Iterable[str],
-    collided_alids: Iterable[str],
+    collisions: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """The `build_inputs` block (module docstring). `assemblies` is each Analysis's id and
     effective assembly, in Manifest Row order."""
@@ -124,7 +123,9 @@ def build_inputs_record(
             for analysis_id, assembly in assemblies
         ],
         "rsid_disputes": {"n_keys": disputed_keys, "alids": sorted(disputed_alids)},
-        COLLISIONS: sorted(collided_alids),
+        # The collision record's entry, its rows a sidecar (`store.collisions`); None
+        # before routing, which knows no axis yet.
+        COLLISIONS: None if collisions is None else dict(collisions),
     }
 
 
@@ -257,8 +258,11 @@ def _name_record_faults(inputs: Mapping[str, Any]) -> Iterator[str]:
         yield "build_inputs records no rsid_disputes alids"
     elif "n_keys" not in disputes:
         yield "build_inputs records no rsid_disputes n_keys"
-    if not isinstance(inputs[COLLISIONS], list):
-        yield f"build_inputs records no {COLLISIONS} list"
+    fault = entry_fault(inputs[COLLISIONS])
+    if fault:
+        yield f"build_inputs records no {COLLISIONS} entry: it {fault}"
+    elif inputs[COLLISIONS]["kept_unknown"]:
+        yield f"build_inputs.{COLLISIONS} is partial, and a build's record is whole"
 
 
 def _assembly_ids(records: Any) -> list[Any]:

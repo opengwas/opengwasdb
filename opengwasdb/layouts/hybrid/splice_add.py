@@ -30,7 +30,7 @@ import logging
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +39,6 @@ import numpy as np
 from opengwasdb.completion.ancestry_filter import imputes_every_analysis
 from opengwasdb.layouts.hybrid.increment import (
     BUILD_INPUTS,
-    COLLISIONS,
     INCREMENT_OF,
     SourcePins,
     missing_inputs,
@@ -47,6 +46,7 @@ from opengwasdb.layouts.hybrid.increment import (
     source_pins,
 )
 from opengwasdb.store.arrays import SE_EXACT
+from opengwasdb.store.collisions import CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store_reader.analyses import AnalysesTable
 from opengwasdb.store_reader.arrays import inner_chunk_of
@@ -353,12 +353,14 @@ class MergedAxis:
     source_alids: list[str | None]
     changes: list[dict[str, Any]]
     kept_blanks: list[dict[str, Any]]
+    #: The rows the merge wrote none for a collision, by row of the spliced axis.
+    collided: list[int] = field(default_factory=list)
 
 
 def merge_axes(
     source: Path, increment: Path, union: UnionAxis, *, disputed: frozenset[str],
     source_disputed: frozenset[str] | None, refuse: bool,
-    collisions: tuple[frozenset[str] | None, frozenset[str]],
+    collisions: tuple[CollisionRecord | None, CollisionRecord],
 ) -> MergedAxis:
     """Each row of the union axis, named as §7's table says: decided per ALID from each
     release's final name and each build's record of the variants its disputes reached
@@ -391,7 +393,7 @@ def merge_axes(
 
 
 def _collided(rows: Sequence[Sequence[Any]], paths: tuple[Path, Path],
-              collisions: tuple[frozenset[str] | None, frozenset[str]]) -> set[int]:
+              collisions: tuple[CollisionRecord | None, CollisionRecord]) -> set[int]:
     """The union rows where one release holds a `source_alid` and the other none, and
     that none is a collision: one its build recorded, or, for a SOURCE that records none
     (built before the record), one at a row it observed (`observed_at`), the inference
@@ -404,14 +406,18 @@ def _collided(rows: Sequence[Sequence[Any]], paths: tuple[Path, Path],
 
 
 def _side_collided(rows: Sequence[Sequence[Any]], at: list[int], side: int, path: Path,
-                   record: frozenset[str] | None) -> list[int]:
-    """Of the rows `at`, those whose none on `side` is a collision (`_collided`)."""
+                   record: CollisionRecord | None) -> list[int]:
+    """Of the rows `at`, those whose none on `side` is a collision (`_collided`): the
+    record's where it decides the row, else inferred from observation (a SOURCE without
+    a record, or the kept rows a partial record leaves unknown)."""
     if not at:
         return []
-    if record is not None:
-        return [i for i in at if rows[i][side].alid in record]
-    seen = observed_at(path, np.asarray([rows[i][side].variant_index for i in at]))
-    return [i for i, flag in zip(at, seen, strict=True) if flag]
+    own = np.asarray([rows[i][side].variant_index for i in at], dtype=np.int64)
+    collided = np.zeros(len(at), dtype=bool) if record is None else record.collided_at(own)
+    unknown = np.ones(len(at), dtype=bool) if record is None else ~record.decides(own)
+    if unknown.any():
+        collided[unknown] = observed_at(path, own[unknown])
+    return [i for i, flag in zip(at, collided.tolist(), strict=True) if flag]
 
 
 def _alone_without(pair: Sequence[Any], side: int) -> bool:
@@ -555,6 +561,7 @@ def _merged_source_alid(theirs: Any, mine: Any, merged: MergedAxis,
 def _collision(alid: str, before: str | None, offered: str | None,
                merged: MergedAxis) -> None:
     """A collided row's `source_alid`, none; a change from SOURCE's value is listed."""
+    merged.collided.append(len(merged.source_alids))
     if before is not None:
         merged.changes.append({"alid": alid, "field": "source_alid", "before": before,
                                "after": None, "increment": offered,
@@ -614,27 +621,46 @@ def spliced_disputes(
             KEPT_UNKNOWN: source.unknown}
 
 
-def recorded_collisions(store: OpenGWASDBStore) -> frozenset[str] | None:
-    """The variants `store`'s build recorded two source origins colliding onto (§7, spec
-    §2c), or None where it records none: a release built before the record, whose
-    collisions the merge infers. An Increment always records them (`missing_inputs`)."""
-    value = store.manifest.provenance.get(BUILD_INPUTS, {}).get(COLLISIONS)
-    if value is None:
-        return None
-    if not isinstance(value, list):
-        raise AddRefused(f"{store.path}: build_inputs.{COLLISIONS} is {value!r:.80}, "
-                         "not a list of ALIDs")
-    return frozenset(value)
+def recorded_collisions(store: OpenGWASDBStore) -> CollisionRecord | None:
+    """`store`'s collision record (§7, spec §2c, `store.collisions`), or None where it
+    records none: a release built before the record, whose collisions the merge infers.
+    A present entry that is not one, `null` included, is refused, never read as absent."""
+    try:
+        return recorded(store.path, store.manifest.provenance)
+    except CollisionRecordError as exc:
+        raise AddRefused(str(exc)) from exc
 
 
-def spliced_collisions(
-    source: frozenset[str], increment: frozenset[str], changes: Sequence[Mapping[str, Any]],
-) -> list[str]:
-    """The spliced release's collision record (§7, spec §2c): SOURCE's kept rows' (the
-    caller restricts it), the Increment's, and every row the merge itself collided (two
-    values, or a value against a recorded none)."""
-    merged = {c["alid"] for c in changes if c["field"] == "source_alid" and c["after"] is None}
-    return sorted(source | increment | merged)
+def spliced_record(
+    source: CollisionRecord | None, increment: CollisionRecord, source_map: np.ndarray,
+    increment_map: np.ndarray, merged: Sequence[int],
+) -> CollisionRecord:
+    """The spliced release's collision record (§7, spec §2c), on its axis: SOURCE's at
+    the rows it keeps, the Increment's, and every row the merge itself collided. Where
+    SOURCE's kept rows are unknown (it records none, or a partial record), so are they
+    here: the record decides only the rows only the Increment brought, those SOURCE's
+    partial record already decided, and every collision it holds."""
+    collided = [*_mapped(increment.collided, increment_map), *merged]
+    if source is not None:
+        collided += _mapped(source.collided, source_map)
+    if source is not None and source.known is None:
+        return CollisionRecord.of(collided)
+    brought = np.setdiff1d(increment_map[increment_map >= 0], source_map[source_map >= 0])
+    known = [*brought.tolist(), *([] if source is None or source.known is None
+                                  else _mapped(source.known, source_map))]
+    return CollisionRecord.of(collided, known)
+
+
+def kept_record(source: CollisionRecord, source_map: np.ndarray) -> CollisionRecord:
+    """A drop's collision record: SOURCE's at the rows it keeps, renumbered (§7)."""
+    known = None if source.known is None else _mapped(source.known, source_map)
+    return CollisionRecord.of(_mapped(source.collided, source_map), known)
+
+
+def _mapped(rows: np.ndarray, image: np.ndarray) -> list[int]:
+    """`rows` through `image` onto the spliced axis, the rows it drops left out."""
+    moved = image[np.asarray(rows, dtype=np.int64)]
+    return [int(row) for row in moved[moved >= 0]]
 
 
 def recorded_disputes(increment: OpenGWASDBStore) -> frozenset[str]:
