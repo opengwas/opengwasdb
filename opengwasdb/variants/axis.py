@@ -14,9 +14,10 @@ import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import numpy.typing as npt
 
 from opengwasdb.store_reader import variant_axis as reader_axis
 from opengwasdb.store_reader.alid import (
@@ -56,6 +57,8 @@ from opengwasdb.variants.normalise import CanonicalVariant, chromosome_sort_key
 if TYPE_CHECKING:
     import sqlite3
 
+    from opengwasdb.variants.dbsnp_build import BuildDbsnp
+
 log = logging.getLogger(__name__)
 
 VARIANT_AXIS_FORMAT = "tabix_tsv_v1"
@@ -75,7 +78,7 @@ class AxisSeries:
     """What a format series' variant axis is called and holds (spec §21.5): the Variant
     Table's header, the key sidecar's and the source sidecar's files (each one layout,
     under each series' names), and whether it writes 0.3's rsid index. A 0.4.0 axis
-    (`CPRA_AXIS`) writes none (#524 writes dbSNP's), so its every rsid cell is ``.``, and
+    (`CPRA_AXIS`) writes dbSNP's integer and alias indexes when supplied, and
     its keys must be unique and in spec §4.0's order."""
 
     header: str
@@ -88,7 +91,7 @@ class AxisSeries:
 ALID_AXIS = AxisSeries(
     VARIANT_HEADER, ALID_SIDECAR_FILENAMES, SOURCE_ALID_SIDECAR_FILENAMES, rsid_index=True
 )
-#: Format 0.4.0's axis: CPRAs and `source_cpra`, and no rsid index (spec §4.0, §21.5).
+#: Format 0.4.0's axis: CPRAs and `source_cpra`, and dbSNP rsids (spec §4.0, §21.5).
 CPRA_AXIS = AxisSeries(
     CPRA_VARIANT_HEADER, CPRA_SIDECAR_FILENAMES, SOURCE_CPRA_SIDECAR_FILENAMES, rsid_index=False
 )
@@ -163,7 +166,8 @@ def write_variant_axis(
     source_alids: Sequence[str | None] | None = None,
     *,
     series: AxisSeries = ALID_AXIS,
-) -> None:
+    dbsnp: BuildDbsnp | None = None,
+) -> dict[str, Any] | None:
     """Write the Store Variant Table, its tabix index, and the sidecars beside it: the
     ALID sidecar (`opengwasdb.store_reader.alid_sidecar`), the position sidecar
     (`opengwasdb.store_reader.position_sidecar`), the `source_alid` sidecar
@@ -184,7 +188,9 @@ def write_variant_axis(
     ``series`` is the format series' axis (`AxisSeries`): a 0.4.0 build passes
     `CPRA_AXIS`, each variant's alleles its REF and ALT (so its key is its CPRA) and each
     ``source_alids`` entry its `source_cpra`, and the same files are written under
-    §21.5's names, with no rsid index.
+    §21.5's names. A supplied ``dbsnp`` names that axis and gives the caller its
+    manifest provenance. Until all #524 callers have migrated, a CPRA axis
+    without that input writes an unnamed Variant Table without rsid sidecars.
     """
 
     if source_alids is not None and len(source_alids) != len(variants):
@@ -197,11 +203,14 @@ def write_variant_axis(
     # index alone (#469), so an rsID the index cannot hold would be lost from every
     # answer while the table still showed it; a 0.4.0 axis holds no source's rsID at all.
     _refuse_rsids(series, keys, variants, rsid_by_alid)
+    if dbsnp is not None and series != CPRA_AXIS:
+        raise ValueError("dbSNP rsids require a 0.4.0 Variant Axis")
+    names, disputed = dbsnp.lookup(keys) if dbsnp is not None else (None, 0)
     sources: list[str | None] = (
         list(source_alids) if source_alids is not None else [None] * len(variants)
     )
     _write_key_sidecars(store, series, keys, sources, lambda: _write_table(
-        store, variants, rsid_by_alid, source_alids, series.header
+        store, variants, rsid_by_alid, source_alids, series.header, dbsnp_rsids=names
     ))
     # The position sidecar (format 0.3.0, #468, ADR 0105 §6): every row's position and
     # each chromosome's rows, which answer a range without tabix. It refuses rows out
@@ -214,6 +223,9 @@ def write_variant_axis(
     )
     if series.rsid_index:
         _write_rsid_index(store, variants, rsid_by_alid)
+    if dbsnp is not None and names is not None:
+        return dbsnp.write_indexes(store, names, disputed)
+    return None
 
 
 def _write_key_sidecars(
@@ -296,6 +308,8 @@ def _write_table(
     rsid_by_alid: Mapping[str, str],
     source_alids: Sequence[str | None] | None,
     header: str = VARIANT_HEADER,
+    *,
+    dbsnp_rsids: npt.NDArray[np.uint32] | None = None,
 ) -> None:
     """`variants.tsv.gz` and its tabix index, both written with htslib, under ``header``
     (a 0.4.0 table's columns stand where 0.3's do, §21.5).
@@ -304,10 +318,16 @@ def _write_table(
     sidecars, for tabix, bedtools and R (spec §1.1). The 0.2 series' `variant_offsets.npy`,
     each row's BGZF offset, is not written.
     """
+    def rsid_cell(i: int, variant: CanonicalVariant) -> str:
+        if dbsnp_rsids is None:
+            return rsid_by_alid.get(variant.alid) or "."
+        number = int(dbsnp_rsids[i])
+        return f"rs{number}" if number else "."
+
     rows = (
         f"{variant.chromosome}\t{variant.position}\t{variant_index}\t"
         f"{variant.effect_allele}\t{variant.other_allele}\t{variant.alid}\t"
-        f"{rsid_by_alid.get(variant.alid) or '.'}\t"
+        f"{rsid_cell(variant_index, variant)}\t"
         f"{(source_alids[variant_index] if source_alids is not None else None) or '.'}\n"
         for variant_index, variant in enumerate(variants)
     )
