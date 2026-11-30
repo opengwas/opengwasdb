@@ -2404,20 +2404,29 @@ def query_top_hits_command(
         list[str] | None,
         typer.Option(help="Assigned Ancestry default as ANCESTRY=LOCATION. Repeat per ancestry."),
     ] = None,
+    ld_store_y: Annotated[
+        list[str] | None, typer.Option(help="Y Store as ANCESTRY=LOCATION. Repeat per ancestry.")
+    ] = None,
+    ld_store_mt: Annotated[
+        list[str] | None, typer.Option(help="MT Store as ANCESTRY=LOCATION. Repeat per ancestry.")
+    ] = None,
     r2: float | None = typer.Option(None, help="Clumping r-squared threshold"),
     kb: float | None = typer.Option(None, help="Clumping window in kilobases"),
 ) -> None:
     """Return top-hit associations in genomic order (analysis, then variant)."""
 
     if not clump:
-        for option, value in (
-            ("--ld-store", ld_store), ("--default-ld-store", default_ld_store or None),
-            ("--r2", r2), ("--kb", kb),
+        for option, supplied in (
+            ("--ld-store", ld_store is not None),
+            ("--default-ld-store", bool(default_ld_store)),
+            ("--ld-store-y", bool(ld_store_y)),
+            ("--ld-store-mt", bool(ld_store_mt)),
+            ("--r2", r2 is not None),
+            ("--kb", kb is not None),
         ):
-            if value is not None:
+            if supplied:
                 raise typer.BadParameter(f"{option} requires --clump")
 
-    defaults = _ld_store_mapping(default_ld_store, "--default-ld-store")
     query = query_store(store_path)
     try:
         if clump:
@@ -2425,7 +2434,10 @@ def query_top_hits_command(
 
             clumped = query_clumps(
                 query, analysis_id=analysis_id, threshold=threshold, limit=limit,
-                location=ld_store, defaults=defaults, r2=r2, kb=kb,
+                location=ld_store, r2=r2, kb=kb,
+                defaults=_ld_store_mapping(default_ld_store, "--default-ld-store"),
+                defaults_y=_ld_store_mapping(ld_store_y, "--ld-store-y"),
+                defaults_mt=_ld_store_mapping(ld_store_mt, "--ld-store-mt"),
             )
             emit_clumped(query, clumped, output_format, include_variant_info)
         else:

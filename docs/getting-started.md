@@ -140,7 +140,10 @@ For a Store Release with stored Clumps for the selected Analysis, query them wit
 `opengwasdb query-top-hits STORE --analysis-id ID --clump`. With other settings, the reader
 can compute Clumps using `--ld-store LOCATION` or repeated
 `--default-ld-store ANCESTRY=LOCATION` options. `--r2` sets the r² threshold and `--kb`
-sets the window in kilobases. With `--clump`, `--limit` counts whole Clumps and
+sets the window in kilobases. For on-demand clumping on Y or MT, supply the matching
+ancestry's Y Store or MT Store with repeatable `--ld-store-y ANCESTRY=LOCATION` or
+`--ld-store-mt ANCESTRY=LOCATION`, alongside the primary LD Store.
+With `--clump`, `--limit` counts whole Clumps and
 individual rows without a lead. Results stay in genomic order.
 
 The output adds `lead_variant_index`, signed `r`, `clump_status`, `source`

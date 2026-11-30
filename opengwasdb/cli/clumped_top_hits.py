@@ -11,7 +11,7 @@ from contextlib import ExitStack
 from typing import TYPE_CHECKING, cast
 
 import typer
-from ogquery.format import carries_cpra
+from ogquery.format import CpraNormalFormMismatch, carries_cpra
 
 from opengwasdb.cli.main import (
     OutputFormat,
@@ -19,12 +19,15 @@ from opengwasdb.cli.main import (
     _format_p,
     _json_cell,
 )
+from opengwasdb.ld import InputError, Refusal
+from opengwasdb.ld import open as open_ld_store
 from opengwasdb.store_reader.associations import statistics_of
 
 if TYPE_CHECKING:
     from ogquery.clumped_top_hits import ClumpedTopHits
 
     from opengwasdb.cli.main import QueryFacade
+    from opengwasdb.ld import LDStore
 
 _CLUMP_COLUMNS = ("variant_index", "lead_variant_index", "r", "clump_status", "source", "ld_store")
 
@@ -37,34 +40,46 @@ def query_clumps(
     limit: int | None,
     location: str | None,
     defaults: dict[str, str],
+    defaults_y: dict[str, str],
+    defaults_mt: dict[str, str],
     r2: float | None,
     kb: float | None,
 ) -> ClumpedTopHits:
     from ogquery.clumped_top_hits import ClumpUnavailable, TopHitClumpOptions
     from ogquery.top_hits import MalformedClumps
 
-    from opengwasdb.ld import InputError, Refusal
-    from opengwasdb.ld import open as open_ld_store
-
     try:
         with ExitStack() as stores:
             options = None
-            if any(value is not None for value in (location, defaults or None, r2, kb)):
+            if any((location is not None, defaults, defaults_y, defaults_mt,
+                    r2 is not None, kb is not None)):
                 explicit = (
                     stores.enter_context(open_ld_store(location)) if location is not None else None
                 )
-                by_ancestry = {
-                    ancestry: stores.enter_context(open_ld_store(path))
-                    for ancestry, path in defaults.items()
-                }
-                options = TopHitClumpOptions(ld_store=explicit, ld_stores=by_ancestry, r2=r2, kb=kb)
+                options = TopHitClumpOptions(
+                    ld_store=explicit,
+                    ld_stores=_open_by_ancestry(stores, defaults),
+                    ld_stores_y=_open_by_ancestry(stores, defaults_y),
+                    ld_stores_mt=_open_by_ancestry(stores, defaults_mt),
+                    r2=r2,
+                    kb=kb,
+                )
             return query.top_hits(
                 analysis_id=analysis_id, threshold=threshold, limit=limit,
                 clump=True, clump_options=options,
             )
-    except (ClumpUnavailable, InputError, MalformedClumps, OSError, Refusal) as refused:
+    except (
+        ClumpUnavailable, CpraNormalFormMismatch, InputError, MalformedClumps, OSError, Refusal
+    ) as refused:
         typer.echo(str(refused), err=True)
         raise typer.Exit(1) from refused
+
+
+def _open_by_ancestry(stores: ExitStack, locations: dict[str, str]) -> dict[str, LDStore]:
+    return {
+        ancestry: stores.enter_context(open_ld_store(path))
+        for ancestry, path in locations.items()
+    }
 
 
 def _clump_rows(result: ClumpedTopHits) -> Iterator[tuple[object, ...]]:

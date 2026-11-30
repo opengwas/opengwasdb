@@ -32,9 +32,11 @@ def test_clumped_json_reports_the_shared_lead_index_and_absence(
     ld_store = SimpleNamespace(**identity)
 
     def top_hits(
-        *, analysis_id: str, clump: bool, limit: int, threshold: float, **_: object
+        *, analysis_id: str, clump: bool, limit: int, threshold: float,
+        clump_options: object,
     ) -> SimpleNamespace:
         assert (analysis_id, clump, limit, threshold) == ("a3", True, 2, 5e-8)
+        assert clump_options is None
         return SimpleNamespace(
             associations=associations,
             lead_variant_index=np.array([4, 4, -1]),
@@ -110,6 +112,8 @@ def test_clumped_tsv_identifies_a_hit_and_its_lead(
 @pytest.mark.parametrize(("option", "value"), [
     ("--ld-store", "ld.zarr"),
     ("--default-ld-store", "EUR=ld.zarr"),
+    ("--ld-store-y", "EUR=y.zarr"),
+    ("--ld-store-mt", "EUR=mt.zarr"),
     ("--r2", "0"),
     ("--kb", "0"),
 ])
@@ -117,3 +121,37 @@ def test_clump_options_require_clumping(tmp_path: Path, option: str, value: str)
     result = CliRunner().invoke(cli.app, ["query-top-hits", str(tmp_path), option, value])
     assert result.exit_code == 2, result.output
     assert "requires --clump" in result.output, result.output
+
+
+def test_haploid_options_open_the_repeatable_ancestry_mappings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from ogquery.clumped_top_hits import ClumpedTopHits, TopHitClumpOptions
+
+    location = Path(__file__).parent / "ld/data/test-panel/store"
+    assert location.is_dir()
+
+    def top_hits(*, clump_options: TopHitClumpOptions, **_: object) -> ClumpedTopHits:
+        assert clump_options.ld_store is not None
+        assert set(clump_options.ld_stores) == {"EUR"}
+        assert set(clump_options.ld_stores_y) == {"EUR", "AFR"}
+        assert set(clump_options.ld_stores_mt) == {"EUR", "EAS"}
+        assert (clump_options.r2, clump_options.kb) == (0.5, 5000)
+        assert all(
+            store.provenance["panel"]["id"]
+            for stores in (clump_options.ld_stores_y, clump_options.ld_stores_mt)
+            for store in stores.values()
+        )
+        empty = np.empty(0)
+        return ClumpedTopHits(Associations.empty(), empty, empty, empty, empty, ())
+
+    monkeypatch.setattr(cli, "query_store", lambda _: SimpleNamespace(top_hits=top_hits))
+    result = CliRunner().invoke(cli.app, [
+        "query-top-hits", str(tmp_path), "--clump", "--format", "json",
+        "--ld-store", str(location), "--default-ld-store", f"EUR={location}",
+        "--ld-store-y", f"EUR={location}", "--ld-store-y", f"AFR={location}",
+        "--ld-store-mt", f"EUR={location}", "--ld-store-mt", f"EAS={location}",
+        "--r2", "0.5", "--kb", "5000",
+    ])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == []
