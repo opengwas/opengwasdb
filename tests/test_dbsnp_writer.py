@@ -234,3 +234,27 @@ def test_resuming_hybrid_checks_table_bytes_before_adopting_the_stage(
     named = _manifest(target)["provenance"]["dbsnp"]["variants"]
     assert named == {"named": 2, "absent": 1, "disputed": 1}
     assert not checkpoint.exists()
+
+
+def test_completion_dbsnp_admission_refuses_changed_build_metadata(
+    tmp_path: Path, inputs: tuple[Path, Path, Path, Path],
+) -> None:
+    genome, manifest, panel, table = inputs
+    target = tmp_path / "source.opengwasdb"
+    args = _build_args(target, manifest, panel, genome)
+    result = CliRunner().invoke(app, [*args, "--dbsnp", str(table)])
+    assert result.exit_code == 0, (result.output, result.exception)
+    source = _manifest(target)["provenance"]
+    assert source["dbsnp"]["build"] == "157"
+
+    copied = tmp_path / "dbsnp-copy"
+    shutil.copytree(table, copied)
+    path = copied / "provenance.json"
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    metadata["dbsnp"]["dbSNP_BUILD_ID"] = "158"
+    path.write_text(json.dumps(metadata), encoding="utf-8")
+    with pytest.raises(DbsnpError, match="build is '158'.*names '157'"):
+        BuildDbsnp.open(
+            copied, sequence_digest=source["reference_sequence"]["digest"],
+            source_provenance=source,
+        )
