@@ -607,12 +607,19 @@ def test_selecting_only_the_alias_rule_still_fails_with_an_unsorted_integer_inde
         _write_rsid_files_alias_only(release)
         _declare_rsid_counts(release, named=2, aliases=1)
 
+    assert np.load(release / "variant_rsid_index.npy").tolist() == [9, 5]
+    alias_count = int(has_aliases)
+    assert np.load(release / "variant_rsid_alias_merged.npy").size == alias_count
+    assert np.load(release / "variant_rsid_alias_current.npy").size == alias_count
+
     integer, alias = "variant_table.rsid_integer_index", "variant_table.rsid_alias_index"
+    inversion = "falls at entry 1: rs5 after rs9"
     result = validate_store(release, rules=[alias])
     assert result.failed() == {alias}
-    assert "malformed" in messages(result, alias)[0]
+    assert inversion in messages(result, alias)[0]
     both = validate_store(release, rules=[integer, alias])
     assert both.failed() == {integer}
+    assert inversion in messages(both, integer)[0]
     assert both.skipped[alias] == (integer,)
 
 
