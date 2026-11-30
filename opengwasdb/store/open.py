@@ -183,6 +183,13 @@ def _stamp_evidence(version: str, carries_regions: bool, carries_collision_recor
 
 def check_release_format_stamp(release: StoreRelease, *, source: str = "release") -> str:
     """Hold manifest and on-disk feature placement to the stamp (spec §21.3)."""
+    for name in COLLISION_FILENAMES:
+        path = release.data_path / name
+        if path.exists() or path.is_symlink():
+            raise UnsupportedFormatVersion(
+                f"{source}: data.zarr/{name} belongs beside the Hybrid's Variant Table "
+                "(spec §2c)"
+            )
     manifest = release.manifest
     carrier = manifest.primary_layout is PrimaryStorageLayout.HYBRID
     if not carrier and has_record(release):
@@ -196,6 +203,21 @@ def check_release_format_stamp(release: StoreRelease, *, source: str = "release"
         carries_collision_record=declares_record(manifest.provenance),
         source=source,
     )
+
+
+def check_hybrid_component_format(
+    hybrid: StoreRelease, dense: StoreRelease, *, source: str = "dense/manifest.json",
+) -> None:
+    """The implemented 0.3 Hybrid roots share their Variant Axis with a 0.3.0 component."""
+    outer = hybrid.manifest.format_version
+    inner = dense.manifest.format_version
+    if outer in (ALID_SIDECAR_FORMAT_VERSION, COLLISION_RECORD_FORMAT_VERSION) and (
+        inner != ALID_SIDECAR_FORMAT_VERSION
+    ):
+        raise UnsupportedFormatVersion(
+            f"{source}: Hybrid format {outer} requires a {ALID_SIDECAR_FORMAT_VERSION} "
+            f"Dense Component, found {inner} (spec §2c, §16)"
+        )
 
 
 def check_writable_release_format(release: StoreRelease) -> str:

@@ -848,6 +848,7 @@ def test_a_legacy_030_add_uses_031_only_for_the_shared_collision_record(
     assert json.loads(info.stdout)["format_version"] == "0.3.1"
     with caplog.at_level("WARNING", logger="ogquery.format"):
         mine, theirs = _answer(result, "b"), _answer(source, "b")
+        assert theirs, "the kept Analysis must have associations"
         assert mine.keys() == theirs.keys()
         for alid, cells in theirs.items():
             np.testing.assert_array_equal(list(mine[alid].values()), list(cells.values()))
@@ -1615,24 +1616,31 @@ def test_the_proof_detects_a_well_formed_release_missing_its_collision_record(
 
 
 @pytest.mark.parametrize(("side", "artifact"), [
-    ("source", "file"), ("increment", "entry"), ("staged", "file"), ("staged", "entry")
+    ("source", "file"), ("increment", "entry"), ("staged", "file"), ("staged", "entry"),
+    ("source", "root data"), ("increment", "dense data"),
+    ("staged", "root data"), ("staged", "dense data"),
 ])
-def test_splice_refuses_a_collision_record_misplaced_in_the_dense_component(
+def test_splice_refuses_a_collision_record_misplaced_outside_the_hybrid_root(
     replaced: dict[str, Any], splice_seed: Path, splice_increment: Path, tmp_path: Path,
     side: str, artifact: str,
 ) -> None:
     source, increment, staged = splice_seed, splice_increment, replaced["path"]
     damaged = copied({"source": source, "increment": increment, "staged": staged}[side], tmp_path)
     dense = damaged / "dense"
+    where = "dense"
     if artifact == "file":
         np.save(dense / COLLIDED_FILENAME, np.array([], dtype="<u4"))
+    elif artifact.endswith("data"):
+        holder = damaged if artifact == "root data" else dense
+        np.save(holder / "data.zarr" / COLLIDED_FILENAME, np.array([], dtype="<u4"))
+        where = "data.zarr/"
     else:
         manifest = _manifest(dense)
         manifest["provenance"].setdefault("build_inputs", {})["source_alid_collisions"] = {
             "n_rows": 0, "kept_unknown": False,
         }
         (dense / "manifest.json").write_text(json.dumps(manifest))
-    with pytest.raises(SpliceError, match="dense.*source_alid_collisions.*Hybrid"):
+    with pytest.raises(SpliceError, match=f"{where}.*source_alid_collisions.*Hybrid"):
         if side == "staged":
             plan = plan_splice(source, add=increment, drop=["a"])
             manifest = _manifest(damaged)
@@ -1641,6 +1649,20 @@ def test_splice_refuses_a_collision_record_misplaced_in_the_dense_component(
         else:
             plan_splice(damaged if side == "source" else source,
                         add=damaged if side == "increment" else increment, drop=["a"])
+
+
+@pytest.mark.parametrize("component", ["", "dense"])
+def test_validation_refuses_collision_files_under_data_zarr(
+    splice_seed: Path, tmp_path: Path, component: str,
+) -> None:
+    from opengwasdb.validation import validate_store
+
+    source = copied(splice_seed, tmp_path)
+    path = source / component / "data.zarr" / COLLIDED_FILENAME
+    np.save(path, np.array([], dtype="<u4"))
+    result = validate_store(source)
+    assert result.failed() == {"manifest.format_stamp"}
+    assert any(f"data.zarr/{COLLIDED_FILENAME}" in error for error in result.errors)
 
 
 def test_a_legacy_source_reports_its_collisions_inferred(legacy: dict[str, Any]) -> None:

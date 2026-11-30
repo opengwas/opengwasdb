@@ -199,6 +199,31 @@ def test_a_hybrid_stamped_0_2_1_without_a_region_table_is_refused(
     assert not dst.exists()
 
 
+@pytest.mark.parametrize("operation", ["validation", "completion"])
+def test_a_hybrid_with_legacy_dense_format_is_refused(
+    completed_hybrid: tuple[Path, Path, HybridCompletionResult], tmp_path: Path, operation: str,
+) -> None:
+    from format_0_2_3 import component_as_0_2_3
+
+    from opengwasdb.store_reader.format import UnsupportedFormatVersion
+
+    source, _, _ = completed_hybrid
+    dense = component_as_0_2_3(source / "dense")
+    assert StoreManifest.load(source).format_version == "0.3.1"
+    assert StoreManifest.load(dense).format_version == "0.2.3"
+    assert (dense / "variants.tsv.gz").is_file()
+    if operation == "validation":
+        result = validate_store(source)
+        assert any("requires a 0.3.0 Dense Component" in error for error in result.errors)
+    else:
+        destination = tmp_path / "mismatched.opengwasdb"
+        with pytest.raises(
+            UnsupportedFormatVersion, match="requires a 0.3.0 Dense Component"
+        ):
+            complete_hybrid_store(source, destination, PanelSource(_make_ld_panel(tmp_path)))
+        assert not destination.exists()
+
+
 def test_cli_complete_hybrid_reports_the_sources_coverage(tmp_path: Path) -> None:
     """#294's `register` reads `association_coverage` off the completion's stdout
     JSON, so the command prints the value the completed release carries (#298).

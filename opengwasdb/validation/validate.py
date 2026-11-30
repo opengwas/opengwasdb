@@ -19,7 +19,7 @@ from opengwasdb.encoding import (
     StoreCodec,
 )
 from opengwasdb.encoding.sd_units import PhenotypeSd
-from opengwasdb.store.open import OpenGWASDBStore, open_store
+from opengwasdb.store.open import OpenGWASDBStore, check_hybrid_component_format, open_store
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.associations import Cells, DenseGridReader
 from opengwasdb.store_reader.associations import present as present_cells
@@ -152,17 +152,22 @@ def _source_given(target: Target) -> bool:
 
 
 def _component_opens(target: Target) -> Iterator[str]:
-    """A Hybrid release's Dense Component opens, as a Dense release (ADR 0026)."""
+    """The Hybrid's Dense Component opens in a compatible format (ADR 0026, spec §16)."""
     errors: list[str] = []
     dense_store = _load_manifest(dense_component_path(target.store.path), errors)
     yield from errors
-    if dense_store is not None and dense_store.manifest.primary_layout is not (
-        PrimaryStorageLayout.DENSE
-    ):
+    if dense_store is None:
+        return
+    if dense_store.manifest.primary_layout is not PrimaryStorageLayout.DENSE:
         yield (
             f"Dense Component manifest must be primary_layout=dense "
             f"(got {dense_store.manifest.primary_layout.value})"
         )
+        return
+    try:
+        check_hybrid_component_format(target.store, dense_store)
+    except UnsupportedFormatVersion as exc:
+        yield str(exc)
 
 
 def _top_level_dense_grid(target: Target) -> bool:
