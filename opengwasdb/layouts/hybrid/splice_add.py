@@ -26,6 +26,8 @@ the union's (§4).
 
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -46,6 +48,7 @@ from opengwasdb.layouts.hybrid.increment import (
 from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store_reader.analyses import AnalysesTable
+from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.manifest import release_spaces
 from opengwasdb.store_reader.release import release_arrays
@@ -55,6 +58,9 @@ _COMPLETION_SETTINGS = ("ancestry", "method", "min_cor", "pca_thresh")
 
 #: The orientation check's settings an Increment's must equal (§3).
 _ORIENTATION_SETTINGS = ("min_overlap", "min_variance", "allow_unverified")
+
+
+log = logging.getLogger(__name__)
 
 
 class AddRefused(ValueError):
@@ -403,16 +409,22 @@ def observed_at(path: Path, rows: np.ndarray) -> np.ndarray:
     """For each of `rows` of `path`'s shared axis, whether the release observed the
     variant (§7): an Overflow association there (its `by_variant` index), or a Dense cell
     it holds and did not impute. An Overflow holds no imputed cell (spec §2c)."""
+    started = time.perf_counter()
     rows = np.asarray(rows, dtype=np.int64)
     offsets = release_arrays(path)["ragged"]["by_variant"]["offsets"]
     starts = np.asarray(offsets.get_coordinate_selection(rows))
     ends = np.asarray(offsets.get_coordinate_selection(rows + 1))
-    return np.asarray((ends > starts) | _dense_observes(path, rows), dtype=bool)
+    seen = np.asarray((ends > starts) | _dense_observes(path, rows), dtype=bool)
+    log.info("names: whether %s observed %d row(s), read in %.1f s (%d observed)",
+             path.name, len(rows), time.perf_counter() - started, int(seen.sum()))
+    return seen
 
 
 def _dense_observes(path: Path, rows: np.ndarray) -> np.ndarray:
     """For each of `rows` (shared), whether a Dense cell there is held and not imputed:
-    the rows read a stored band at a time, only the bands that hold one."""
+    read a band at a time under the decoded-band budget (`band_rows`), only the bands
+    that hold one, and of each only up to its last such row."""
+    from opengwasdb.encoding.banding import band_rows
     from opengwasdb.encoding.codec import StoreCodec
 
     dense = _dense_rows_of(np.load(dense_to_shared_path(path)), rows)
@@ -423,7 +435,7 @@ def _dense_observes(path: Path, rows: np.ndarray) -> np.ndarray:
     grid = release_arrays(path / "dense")
     missing = StoreCodec(open_store(path / "dense").manifest.encoding).missing_mask
     z, imputed = grid["z"], grid["imputed"] if "imputed" in grid else None
-    step = int(z.shards[0] if z.shards else z.chunks[0])
+    step = band_rows(int(z.shape[1]), inner_chunk_of(z)[0])
     order = order[np.argsort(dense[order], kind="stable")]
     bands = dense[order] // step
     for group in np.split(order, np.flatnonzero(np.diff(bands)) + 1):

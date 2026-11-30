@@ -7,6 +7,8 @@ writes nothing.
 
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from contextlib import closing
@@ -34,10 +36,13 @@ from opengwasdb.layouts.hybrid.splice import (
 )
 from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store.open import open_store
+from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.guard import CellSpaces, ReleaseIdentity
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.manifest import release_spaces
 from opengwasdb.store_reader.release import release_arrays
+
+log = logging.getLogger(__name__)
 
 # ── the proof (§8b) ───────────────────────────────────────────────────────────
 
@@ -612,10 +617,6 @@ def _named_rows(path: Path, image: np.ndarray) -> Iterator[tuple[int, tuple[str,
                     int(record.variant_index))
 
 
-#: Dense rows `_dense_observed` reads at a time.
-_OBSERVED_BATCH = 65_536
-
-
 def _collisions(sides: list[list[Any]], paths: list[Path]) -> set[int]:
     """The spliced rows both releases hold where one holds a `source_alid` and the other
     none at a row its own record says it observed (`_observed`): a collision (§7)."""
@@ -642,6 +643,7 @@ def _observed(path: Path, rows: np.ndarray) -> np.ndarray:
     imputed (`_dense_observed`)."""
     if not rows.size:
         return np.zeros(0, dtype=bool)
+    started = time.perf_counter()
     offsets = release_arrays(path)["ragged"]["by_variant"]["offsets"]
     bounds = np.asarray(offsets.get_coordinate_selection(np.concatenate([rows, rows + 1])))
     seen = bounds[len(rows):] > bounds[:len(rows)]
@@ -650,21 +652,26 @@ def _observed(path: Path, rows: np.ndarray) -> np.ndarray:
     on = where < len(shared)
     on[on] = shared[where[on]] == rows[on]
     seen[on] |= _dense_observed(path, where[on])
+    log.info("proof: whether %s observed %d row(s), read in %.1f s (%d observed)",
+             path.name, len(rows), time.perf_counter() - started, int(seen.sum()))
     return seen
 
 
 def _dense_observed(path: Path, rows: np.ndarray) -> np.ndarray:
     """Whether a cell of each Dense row of `rows` (ascending) is held and not imputed,
-    read a batch of rows at a time."""
+    read as many rows at a time as the decoded-band budget holds (`band_rows`)."""
+    from opengwasdb.encoding.banding import band_rows
+
     grid = release_arrays(path / "dense")
     codec = StoreCodec(open_store(path / "dense").manifest.encoding)
+    batch = band_rows(int(grid["z"].shape[1]), inner_chunk_of(grid["z"])[0])
     out = np.zeros(len(rows), dtype=bool)
-    for lo in range(0, len(rows), _OBSERVED_BATCH):
-        part = (rows[lo : lo + _OBSERVED_BATCH], slice(None))
+    for lo in range(0, len(rows), batch):
+        part = (rows[lo : lo + batch], slice(None))
         held = ~codec.missing_mask(grid["z"].get_orthogonal_selection(part))
         if "imputed" in grid:
             held &= np.asarray(grid["imputed"].get_orthogonal_selection(part)) == 0
-        out[lo : lo + _OBSERVED_BATCH] = held.any(axis=1)
+        out[lo : lo + batch] = held.any(axis=1)
     return out
 
 
