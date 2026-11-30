@@ -1838,21 +1838,18 @@ def complete_hybrid_command(
         )
     except DbsnpError as exc:
         raise typer.BadParameter(str(exc), param_hint="--dbsnp") from exc
-    typer.echo(
-        json.dumps(
-            {
-                "output_path": str(result.output_path),
-                "n_variants": result.n_variants,
-                "n_analyses": result.n_analyses,
-                "n_panel": result.n_panel,
-                "n_off_panel": result.n_off_panel,
-                "n_overflow": result.n_overflow,
-                "n_imputed": result.n_imputed,
-                "association_coverage": _written_association_coverage(result.output_path),
-                "elapsed_s": round(elapsed, 1),
-            },
-            sort_keys=True,
-        )
+    _echo_summary(
+        {
+            "output_path": str(result.output_path),
+            "n_variants": result.n_variants,
+            "n_analyses": result.n_analyses,
+            "n_panel": result.n_panel,
+            "n_off_panel": result.n_off_panel,
+            "n_overflow": result.n_overflow,
+            "n_imputed": result.n_imputed,
+            "association_coverage": _written_association_coverage(result.output_path),
+            "elapsed_s": round(elapsed, 1),
+        },
     )
 
 
