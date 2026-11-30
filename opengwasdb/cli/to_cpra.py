@@ -11,8 +11,9 @@ The table is read, aligned and written in chunks of ``--chunk-rows`` rows, so me
 follows the chunk and not the table; the per-status counts are tallied as the chunks go.
 A row's answer depends on that row alone, so the chunk size changes nothing in the output.
 Named outputs are published after the table succeeds. With both named outputs, the JSON
-summary is published first and can remain after TSV publication fails. Stdout streams before
-the full table has been read, so callers consuming stdout must check the exit status.
+summary is published first and can remain after TSV publication fails. Its ``output`` field
+records the requested TSV path or null for stdout. Stdout streams before the full table has
+been read. Callers must check the exit status in either output mode.
 
 Nothing heavy is imported until the command runs, so registering it costs `main` nothing.
 """
@@ -125,8 +126,9 @@ def to_cpra_command(
     site are judged together, spec section 4.0), which a table alone cannot tell.
 
     Named outputs are published after the whole table succeeds. If TSV publication fails
-    after the JSON summary is published, the summary stays in place. Stdout streams in chunks
-    and may contain earlier rows after a late parse error. Check the exit status.
+    after the JSON summary is published, the summary stays in place. Its output field records
+    the requested TSV path or null for stdout. Stdout streams in chunks and may contain
+    earlier rows after a late parse error. Check the exit status in either output mode.
     """
     columns = {"chr": chr_column, "pos": pos_column, "a1": a1_column, "a2": a2_column}
     _run(
@@ -169,7 +171,7 @@ def _run(
             seconds = time.perf_counter() - started
             if json_path is not None:
                 _write_summary(staged[json_path], tally, table, output, assembly, seconds)
-            _publish_outputs(staged)
+            _publish_outputs(staged, stack)
     except (OSError, ValueError, csv.Error) as exc:
         _fail(str(exc))
     _echo_summary(tally, assembly, seconds)
@@ -204,7 +206,7 @@ def _stage_outputs(stack: ExitStack, *paths: Path | None) -> dict[Path, Path]:
     }
 
 
-def _publish_outputs(staged: dict[Path, Path]) -> None:
+def _publish_outputs(staged: dict[Path, Path], stack: ExitStack) -> None:
     """Publish the summary first so an error there stops the run before the named TSV."""
     published = None
     for path, temporary in staged.items():
@@ -222,6 +224,11 @@ def _publish_outputs(staged: dict[Path, Path]) -> None:
                     f". This run already published the JSON summary at {published}. "
                     "To retry, choose unused paths for --output and --json."
                 )
+            # Report staging cleanup alongside the publication failure it would mask.
+            try:
+                stack.close()
+            except OSError as cleanup_error:
+                message += f" Staging cleanup failed: {cleanup_error}"
             raise OSError(message) from exc
         published = path
 

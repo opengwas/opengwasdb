@@ -292,30 +292,49 @@ def test_a_concurrent_writer_keeps_its_destination(
     assert "never overwritten" in result.stderr
 
 
+@pytest.mark.parametrize("cleanup_fails", [False, True], ids=["cleaned", "cleanup-fails"])
 def test_a_failed_tsv_publication_leaves_the_completed_summary(
-    tmp_path: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup_fails: bool,
 ) -> None:
     table = _table(tmp_path / "in.tsv")
     out, summary = tmp_path / "out.tsv", tmp_path / "summary.json"
-    link = os.link
+    link, rmdir = os.link, os.rmdir
+    tsv_staging: Path | None = None
 
     def fail_tsv_link(source: Path, dest: Path) -> None:
+        nonlocal tsv_staging
         if dest == out:
             assert json.loads(summary.read_text())["rows"] == len(ROWS)
+            tsv_staging = source.parent
             raise PermissionError(errno.EACCES, "Permission denied")
         link(source, dest)
 
+    def fail_staging_rmdir(path: str, *, dir_fd: int | None = None) -> None:
+        if path == str(tsv_staging):
+            raise OSError(errno.EIO, "Input/output error", path)
+        rmdir(path, dir_fd=dir_fd)
+
     monkeypatch.setattr(os, "link", fail_tsv_link)
+    if cleanup_fails:
+        monkeypatch.setattr(os, "rmdir", fail_staging_rmdir)
     result = _run(str(table), "--byte-genome", str(genome_path), "--output", str(out),
                   "--json", str(summary))
     assert result.exit_code == 1
     assert result.stdout == ""
-    assert set(tmp_path.iterdir()) == {table, summary}
+    assert tsv_staging is not None
+    expected_paths = {table, summary}
+    cleanup_diagnostic = ""
+    if cleanup_fails:
+        expected_paths.add(tsv_staging)
+        cleanup_diagnostic = (
+            f" Staging cleanup failed: [Errno 5] Input/output error: '{tsv_staging}'"
+        )
+    assert set(tmp_path.iterdir()) == expected_paths
     assert json.loads(summary.read_text())["output"] == str(out)
     assert result.stderr == (
         f"error: could not publish {out}: Permission denied. "
         f"This run already published the JSON summary at {summary}. "
-        "To retry, choose unused paths for --output and --json.\n"
+        f"To retry, choose unused paths for --output and --json.{cleanup_diagnostic}\n"
     )
 
 

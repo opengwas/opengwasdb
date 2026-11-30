@@ -161,9 +161,11 @@ chunk and the output is the same at any size. The default peaked at 7.7 GB RSS o
 row FinnGen table. Use fewer rows per chunk to reduce memory use. The command stages named
 outputs and publishes each complete file exclusively after the table succeeds. When both paths
 are requested, it publishes the JSON summary first. If TSV publication then fails, the command
-leaves the summary in place and reports both destinations. Retry with unused paths for
-`--output` and `--json`. Stdout streams each chunk and can contain earlier rows after a late
-parse error. Check the exit status before using stdout as a complete table.
+leaves the summary in place and reports both destinations, along with any staging cleanup error.
+Retry with unused paths for `--output` and `--json`. The JSON `output` field records the requested
+TSV path, or `null` when the TSV is written to stdout. Stdout streams each chunk and can contain
+earlier rows after a late parse error. Check the exit status before using the results in either
+output mode.
 
 The tool spells each row as a Store would spell that site. Whether a build keeps the row also
 depends on the other rows the build sees: two source sites a lift puts on one GRCh38 site are
