@@ -60,6 +60,10 @@ MALE_X_CODING: Final = "0/2"
 #: The canonical labels off the autosomes, each with a ploidy of its own: what a build holds
 #: beyond 1-22, what `variant_filters.ploidy` names, and where a panel block must keep one zone.
 NON_AUTOSOMES: Final = ("X", "Y", "MT")
+#: The non-autosomes that get a Store of their own, holding one alone (ADR 0109, decision 5 and
+#: D5): Y and MT. Each clumps against its own store beside the ancestry's LD Store, and a build of
+#: either alone borrows the main Store's PC Check. X is in the ancestry's LD Store.
+OWN_STORE: Final = ("Y", "MT")
 
 
 class PloidyError(ValueError):

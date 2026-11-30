@@ -12,7 +12,7 @@ pair to be present (§20.0a); it is not skipped.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Final
 
@@ -42,10 +42,12 @@ _Array = npt.NDArray[np.integer]
 def _load(path: Path, dtype: np.dtype[np.generic]) -> _Array | str:
     """One of a pair's files, or the words that say why it is not what §4.0 gives."""
     if not path.is_file():
+        if path.exists() or path.is_symlink():
+            return f"{path.name} is not a regular file"
         return f"{path.name} is missing"
     try:
-        array = np.load(path, mmap_mode="r", allow_pickle=False)
-    except (OSError, ValueError) as exc:
+        array = np.lib.format.open_memmap(path, mode="r")
+    except (OSError, ValueError, EOFError) as exc:
         return f"{path.name} cannot be read: {exc}"
     if array.ndim != 1:
         return f"{path.name} has {array.ndim} dimensions, not one"
@@ -112,8 +114,11 @@ class _Index:
     numbers: _Array | None = None
     rows: _Array | None = None
     faults: list[str] = field(default_factory=list)
+    reported_fault: bool = False
     #: Each row's rs number, 0 for a row the index does not name; only where it is sound.
     inverse: npt.NDArray[np.uint32] | None = None
+    #: Both folds measure each block in turn, so they can share its comparison.
+    last_naming: tuple[int, _Naming] | None = None
 
 
 def rsid_index(target: Target) -> _Index:
@@ -165,8 +170,14 @@ def _naming(target: Target, block: TableBlock) -> _Naming:
     index = rsid_index(target)
     if index.inverse is None:
         return _Naming()
-    held = max(min(len(block.records), len(index.inverse) - block.start), 0)
-    named = index.inverse[block.start : block.start + held].astype(np.int64)
+    if index.last_naming is None or index.last_naming[0] != block.start:
+        index.last_naming = (block.start, _compare_naming(index.inverse, block))
+    return index.last_naming[1]
+
+
+def _compare_naming(inverse: npt.NDArray[np.uint32], block: TableBlock) -> _Naming:
+    held = max(min(len(block.records), len(inverse) - block.start), 0)
+    named = inverse[block.start : block.start + held].astype(np.int64)
     wrong = np.flatnonzero(named != _table_numbers(block)[:held])
     if not len(wrong):
         return _Naming()
@@ -180,7 +191,12 @@ def _naming(target: Target, block: TableBlock) -> _Naming:
 
 def _judge_index(target: Target, total: _Naming) -> Iterator[str]:
     index = rsid_index(target)
+    index.reported_fault = bool(index.faults or total.differing)
     yield from index.faults
+    yield from _naming_faults(total)
+
+
+def _naming_faults(total: _Naming) -> Iterator[str]:
     if total.differing:
         yield (
             f"the rsid index, inverted, names {total.differing} row(s) otherwise than "
@@ -188,12 +204,7 @@ def _judge_index(target: Target, total: _Naming) -> Iterator[str]:
         )
 
 
-def _alias_faults(target: Target) -> Iterator[str]:
-    pair, faults = _pair(target.store.path, ALIAS_FILES, _ALIAS_DTYPES)
-    yield from faults
-    if pair is None:
-        return
-    merged, current = pair
+def _alias_order_faults(merged: _Array, current: _Array) -> Iterator[str]:
     for name, values in zip(ALIAS_FILES, (merged, current), strict=True):
         if len(values) and int(values.min()) < 1:
             yield f"entry {_first(values < 1)} of {name} is rs0, which is no rsid"
@@ -204,14 +215,15 @@ def _alias_faults(target: Target) -> Iterator[str]:
             f"variant_rsid_alias_merged.npy does not strictly rise at entry {at}: "
             f"rs{int(merged[at])} after rs{int(merged[at - 1])}"
         )
-    yield from _alias_membership_faults(target, merged, current)
 
 
 def _in(values: _Array, held: _Array) -> npt.NDArray[np.bool_]:
     return np.isin(np.asarray(values), np.asarray(held))
 
 
-def _alias_membership_faults(target: Target, merged: _Array, current: _Array) -> Iterator[str]:
+def _alias_membership_faults(
+    target: Target, merged: _Array, current: _Array, total: _Naming
+) -> Iterator[str]:
     index = rsid_index(target)
     if index.numbers is None:
         yield (
@@ -219,6 +231,19 @@ def _alias_membership_faults(target: Target, merged: _Array, current: _Array) ->
             f"absent or unreadable ({INDEX_FILES[0]} and {INDEX_FILES[1]}: see "
             "variant_table.rsid_integer_index): every alias's current rsid must be in it"
         )
+        return
+    # A selected alias rule can run on its own. Skip only when the integer rule
+    # already reported the defect, so the selection cannot accept a broken index.
+    if index.reported_fault:
+        raise Skip(RSID_INTEGER_INDEX)
+    if index.faults:
+        yield (
+            "alias membership cannot be checked against a malformed rsid index: "
+            f"{index.faults[0]}"
+        )
+        return
+    if total.differing:
+        yield from _naming_faults(total)
         return
     unheld = ~_in(current, index.numbers)
     if unheld.any():
@@ -236,13 +261,19 @@ def _alias_membership_faults(target: Target, merged: _Array, current: _Array) ->
         )
 
 
-def _judge_alias(target: Target, _total: int) -> Iterator[str]:
-    yield from _alias_faults(target)
-
-
-def _zero(_target: Target, _block: TableBlock) -> int:
-    """The alias index is judged whole, not by row: its fold takes the read's turn only."""
-    return 0
+def _judge_alias(target: Target, total: _Naming) -> Iterator[str]:
+    pair, faults = _pair(target.store.path, ALIAS_FILES, _ALIAS_DTYPES)
+    if pair is None:
+        yield from faults
+        return
+    faults = list(_alias_order_faults(*pair))
+    if faults:
+        yield from faults
+        return
+    index = rsid_index(target)
+    readable_index_fault = index.numbers is not None and bool(index.faults)
+    if total.differing or len(pair[0]) or readable_index_fault:
+        yield from _alias_membership_faults(target, *pair, total)
 
 
 def _dbsnp_table(target: Target) -> tuple[DbsnpRsids | None, list[str]]:
@@ -337,27 +368,20 @@ def _alias_pairs_in(target: Target, table: DbsnpRsids, index: _Index) -> Iterato
         )
 
 
+_INTEGER_INDEX_RULE = Fold(
+    name=RSID_INTEGER_INDEX,
+    kinds=Kind.RELEASE,
+    when=own_0_4_0_table,
+    after=(REQUIRED,),
+    scan=VARIANT_TABLE,
+    zero=_Naming(),
+    measure=_naming,
+    judge=_judge_index,
+)
+
 RULES: dict[str, Rule] = {
-    RSID_INTEGER_INDEX: Fold(
-        name=RSID_INTEGER_INDEX,
-        kinds=Kind.RELEASE,
-        when=own_0_4_0_table,
-        after=(REQUIRED,),
-        scan=VARIANT_TABLE,
-        zero=_Naming(),
-        measure=_naming,
-        judge=_judge_index,
-    ),
-    RSID_ALIAS_INDEX: Fold(
-        name=RSID_ALIAS_INDEX,
-        kinds=Kind.RELEASE,
-        when=own_0_4_0_table,
-        after=(REQUIRED,),
-        scan=VARIANT_TABLE,
-        zero=0,
-        measure=_zero,
-        judge=_judge_alias,
-    ),
+    RSID_INTEGER_INDEX: _INTEGER_INDEX_RULE,
+    RSID_ALIAS_INDEX: replace(_INTEGER_INDEX_RULE, name=RSID_ALIAS_INDEX, judge=_judge_alias),
     "variant_table.rsid_dbsnp": Check(
         name="variant_table.rsid_dbsnp",
         kinds=Kind.RELEASE,

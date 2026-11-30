@@ -7,15 +7,17 @@ the spec gives it, and none reads the others' verdicts but where a rule says it 
 (`after`): so a planted fault in one entry fails that rule and no other. ogquery owns what a
 reader relies on, and refuses it at open (`cpra_normal_form`); each verdict here is ogquery's
 (`parse_cpra_normal_form`, `_declaration_refusal`), and what ogquery does not read (the Byte
-Genome format, the admission rule set and its reasons, `provenance.dbsnp`) is judged here.
+Genome format and the admission rule set and its reasons) is judged here.
 """
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable, Iterator, Mapping
+from io import BytesIO
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, BinaryIO, Final
 
 import numpy as np
 from ogquery.format import (
@@ -28,7 +30,12 @@ from ogquery.genome import FORMAT_NAME, FORMAT_VERSION, SHA256_HEX
 
 from opengwasdb.admission.rules import Reason
 from opengwasdb.store.open import RSID_ALIAS_FILES, RSID_INDEX_FILES
-from opengwasdb.store_reader.format import ABSENT, UnsupportedCpraNormalForm
+from opengwasdb.store_reader import format as reader_format
+from opengwasdb.store_reader.format import (
+    ABSENT,
+    UnsupportedCpraNormalForm,
+    UnsupportedFormatVersion,
+)
 from opengwasdb.validation.rule import Check, Kind, Rule, Target
 from opengwasdb.validation.rules.release import REQUIRED
 from opengwasdb.validation.rules.variants import is_0_4_0
@@ -38,6 +45,7 @@ CPRA_NORMAL_FORM = "manifest.cpra_normal_form"
 
 _MD5: Final = re.compile(r"[0-9a-f]{32}")
 _RULE_SET: Final = re.compile(r"admission/(?P<number>[0-9]+)")
+_DBSNP_COUNTS = getattr(reader_format, "dbsnp_counts", None)
 
 #: The rule sets this validator implements, and the reasons each holds. A rule set it does
 #: not know is refused, since it cannot say which reasons that set holds (spec §20.0a).
@@ -47,9 +55,9 @@ ADMISSION_RULE_SETS: Final[Mapping[str, frozenset[str]]] = {
 _FIRST_RULE_SET: Final = 17
 
 
-def _is_int(value: object) -> bool:
-    """A JSON integer: Python's `bool` is an `int`, and no JSON integer is `true`."""
-    return isinstance(value, int) and not isinstance(value, bool)
+def _is_count(value: object) -> bool:
+    """A non-negative JSON integer. In Python, `bool` is also an `int`."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def _declared(target: Target) -> Any:
@@ -233,10 +241,33 @@ def dbsnp(target: Target) -> Iterator[str]:
     if entry is ABSENT:
         yield f"manifest.json declares no {where}, which a 0.4.0 release must (spec §4.0)"
         return
-    faults = list(_dbsnp_shape(where, entry))
+    faults = list(_dbsnp_declaration_faults(target, where, entry))
     yield from faults
     if not faults:
         yield from _dbsnp_agrees(target, where, entry)
+
+
+def _dbsnp_declaration_faults(target: Target, where: str, entry: Any) -> Iterator[str]:
+    manifest = target.store.manifest
+    if _DBSNP_COUNTS is not None:
+        try:
+            _DBSNP_COUNTS(manifest, _form_of(manifest))
+        except UnsupportedFormatVersion as exc:
+            yield str(exc)
+        return
+
+    # The development lock predates the reader's dbSNP declaration check.
+    faults = list(_dbsnp_shape(where, entry))
+    yield from faults
+    if faults:
+        return
+    digest = _form_sequence(target).get("digest")
+    if entry["table"]["sequence_digest"] != digest:
+        yield (
+            f"{where}.table.sequence_digest is {entry['table']['sequence_digest']!r}, not "
+            f"cpra_normal_form.sequence.digest {digest!r}: the table was derived against "
+            "another sequence"
+        )
 
 
 def _dbsnp_shape(where: str, entry: Any) -> Iterator[str]:
@@ -249,7 +280,7 @@ def _dbsnp_shape(where: str, entry: Any) -> Iterator[str]:
         return
     yield from _dbsnp_values(where, entry)
     yield from _counts_faults(f"{where}.variants", entry["variants"], _VARIANT_KEYS)
-    if not _is_int(entry["aliases"]) or entry["aliases"] < 0:
+    if not _is_count(entry["aliases"]):
         yield (
             f"{where}.aliases must be a JSON integer of at least 0; this one is "
             f"{entry['aliases']!r}"
@@ -275,8 +306,8 @@ def _file_faults(where: str, entry: Any) -> Iterator[str]:
         return
     if not isinstance(entry["name"], str):
         yield f"{where}.name must be a string; this one is {entry['name']!r}"
-    if not _is_int(entry["bytes"]):
-        yield f"{where}.bytes must be a JSON integer; this one is {entry['bytes']!r}"
+    if not _is_count(entry["bytes"]):
+        yield f"{where}.bytes must be a JSON integer of at least 0; this one is {entry['bytes']!r}"
     for key, pattern, width in (("md5", _MD5, 32), ("sha256", SHA256_HEX, 64)):
         value = entry[key]
         if not isinstance(value, str) or not pattern.fullmatch(value):
@@ -291,11 +322,11 @@ def _table_faults(where: str, entry: Any) -> Iterator[str]:
             f"{entry!r}"
         )
         return
-    if not isinstance(entry["format"], str):
-        yield f"{where}.format must be a string; this one is {entry['format']!r}"
-    if not _is_int(entry["format_version"]):
+    if entry["format"] != "opengwasdb-dbsnp-rsids":
+        yield f"{where}.format must be 'opengwasdb-dbsnp-rsids'; this one is {entry['format']!r}"
+    if not _is_count(entry["format_version"]) or entry["format_version"] != 1:
         yield (
-            f"{where}.format_version must be a JSON integer; this one is "
+            f"{where}.format_version must be the integer 1; this one is "
             f"{entry['format_version']!r}"
         )
     if not isinstance(entry["sequence_digest"], str):
@@ -310,28 +341,46 @@ def _counts_faults(where: str, entry: Any, keys: tuple[str, ...]) -> Iterator[st
         )
         return
     for key in keys:
-        if not _is_int(entry[key]) or entry[key] < 0:
+        if not _is_count(entry[key]):
             yield f"{where}.{key} must be a JSON integer of at least 0; this one is {entry[key]!r}"
 
 
-def _npy_length(path: Path) -> int | str:
-    """The length of one array file, or the words that say why it has none."""
+def _bounded_npy_header(stream: BinaryIO, field_size: int) -> BytesIO:
+    # NumPy checks its default 10,000-byte limit after reading the declared length.
+    # Give it the bounded header already read from the file.
+    field = stream.read(field_size)
+    size = int.from_bytes(field, "little")
+    if len(field) != field_size or size > 10_000:
+        raise ValueError("invalid NumPy header length")
+    return BytesIO(field + stream.read(size))
+
+
+def _npy_length(path: Path) -> int | None:
+    """Read the length from the header alone. The rsid rules judge the arrays."""
     if not path.is_file():
-        return f"{path.name} is missing"
+        return None
     try:
-        return int(np.load(path, mmap_mode="r").shape[0])
-    except (OSError, ValueError, IndexError) as exc:
-        return f"{path.name} cannot be read: {exc}"
+        with path.open("rb") as stream:
+            version = np.lib.format.read_magic(stream)
+            if version == (1, 0):
+                header = _bounded_npy_header(stream, 2)
+                shape, _, dtype = np.lib.format.read_array_header_1_0(header)
+            elif version in ((2, 0), (3, 0)):
+                # Versions 2 and 3 use the same header size field. The numeric
+                # rsid dtype descriptors are ASCII in both.
+                header = _bounded_npy_header(stream, 4)
+                shape, _, dtype = np.lib.format.read_array_header_2_0(header)
+            else:
+                return None
+            remaining = os.fstat(stream.fileno()).st_size - stream.tell()
+    except (OSError, ValueError, EOFError):
+        return None
+    if len(shape) == 1 and not dtype.hasobject and 0 <= shape[0] * dtype.itemsize <= remaining:
+        return shape[0]
+    return None
 
 
 def _dbsnp_agrees(target: Target, where: str, entry: Mapping[str, Any]) -> Iterator[str]:
-    digest = _form_sequence(target).get("digest")
-    if entry["table"]["sequence_digest"] != digest:
-        yield (
-            f"{where}.table.sequence_digest is {entry['table']['sequence_digest']!r}, not "
-            f"cpra_normal_form.sequence.digest {digest!r}: the table was derived against "
-            "another sequence"
-        )
     variants = entry["variants"]
     total = sum(variants[key] for key in _VARIANT_KEYS)
     n_variants = target.variant_axis.n_variants
@@ -347,9 +396,7 @@ def _dbsnp_agrees(target: Target, where: str, entry: Mapping[str, Any]) -> Itera
         ("aliases", RSID_ALIAS_FILES[0], entry["aliases"]),
     ):
         length = _npy_length(path / name)
-        if isinstance(length, str):
-            yield f"{where}.{key} is {claimed}, but {length}"
-        elif length != claimed:
+        if length is not None and length != claimed:
             yield f"{where}.{key} is {claimed}, but {name} holds {length} entries"
 
 

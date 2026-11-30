@@ -156,6 +156,9 @@ EXEMPT = {
     # `len(self.indptr) - 1`: `Partners`, a writer's table, counts its rows as ogquery's
     # `PartnerFrames.rows` counts its own; two classes over their own CSR, not one function twice.
     "store/tables.py:__len__": "Partners' own row count, as PartnerFrames.rows counts its own",
+    # `raise error`: os.walk's onerror for the join's `_link_tree`; ogquery's copy is the private
+    # `ld.store.layout._source_walk_error`, and its walker follows symlinks the join refuses.
+    "store/joining.py:_raise": "ogquery's copy is private (`_source_walk_error`); no public walk",
 }
 
 

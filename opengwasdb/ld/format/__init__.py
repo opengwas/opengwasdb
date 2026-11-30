@@ -54,18 +54,23 @@ from ogquery.ld.format.semantics import (
 
 from opengwasdb.ld.format.encoding import FAR_BP, NEAR_BP, T_FAR_MIN, T_FAR_Q, REncoding, t_far
 from opengwasdb.ld.format.provenance import (
+    MISSING,
     REQUIRED_KEYS,
     VALIDATION_RULES,
     Conversion,
     CpraNormalFormEntry,
+    PcCheckFrom,
     Ploidy,
     Sourced,
+    lookup,
+    provenance_sha256,
 )
 
 __all__ = [
     "CpraNormalFormEntry",
     "FAR_BP",
     "FORMAT_VERSION",
+    "MISSING",
     "NEAR_BP",
     "PARTNER_ROWS_SINCE",
     "READABLE_FORMATS",
@@ -95,6 +100,7 @@ __all__ = [
     "SourceKind",
     "Sourced",
     "Conversion",
+    "PcCheckFrom",
     "Ploidy",
     "VariantFilters",
     "answer_kind",
@@ -104,7 +110,9 @@ __all__ = [
     "judge_region",
     "judge_request",
     "judge_window",
+    "lookup",
     "near_row_lengths",
+    "provenance_sha256",
     "release_of",
     "t_far",
 ]

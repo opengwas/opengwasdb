@@ -33,6 +33,7 @@ RAISED = {
     ("validation/rules/cpra_reference.py", "indel_left_aligned"): (
         "variant_table.indel_left_aligned"
     ),
+    ("validation/rules/cpra_rsid.py", "_alias_membership_faults"): "variant_table.rsid_alias_index",
     ("validation/rules/cpra_rsid.py", "_dbsnp_table"): "variant_table.rsid_dbsnp",
     ("validation/rules/variants.py", "_require_a_gap_table"): "variant_table.assembly_gap",
     ("validation/rules/variants.py", "variant_aliases"): "sqlite.variant_aliases",
@@ -53,6 +54,8 @@ STOPPED = {
     "hybrid.overflow_associated",
     # `variant_table.ref_alt` not run (no Byte Genome): the indel rule runs exactly when it does.
     "variant_table.indel_left_aligned",
+    # An alias membership skip leaves the dbSNP comparison without a checked alias index.
+    "variant_table.rsid_dbsnp",
 }
 
 

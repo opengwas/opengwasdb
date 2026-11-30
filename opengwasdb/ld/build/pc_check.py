@@ -347,10 +347,19 @@ def check(
     rng = np.random.default_rng(SEED)
     observed = _shares(w, pcs)
     scan = [_scan_one(w, observed[:, i], pcs[:, i], labels[i], rng) for i in range(len(labels))]
+    covariates, kept = choose(scan, k_target=k_target, k_min=k_min)
+    return Checked(_record(w, scan), covariates, kept, k_target, k_min)
+
+
+def choose(scan: Sequence[PcScan], *, k_target: int, k_min: int) -> tuple[list[str], int]:
+    """The rule a check passes by, its one owner (build-inputs §8): at least `k_min` PCs kept,
+    and the covariates the first up to `k_target` kept, in order. Returns them and how many were
+    kept; fewer than `k_min` is refused, naming the dropped PCs. A borrowed check is judged by it
+    too (`opengwasdb.ld.build.borrowed`)."""
     kept = [s["pc"] for s in scan if not s["local"]]
     if len(kept) < k_min:
-        raise _refusal(scan, len(kept), k_min)
-    return Checked(_record(w, scan), kept[:k_target], len(kept), k_target, k_min)
+        raise _refusal(list(scan), len(kept), k_min)
+    return kept[:k_target], len(kept)
 
 
 def _record(w: Windows, scan: list[PcScan]) -> PcCheck:
@@ -375,6 +384,7 @@ __all__ = [
     "Checked",
     "Windows",
     "check",
+    "choose",
     "common",
     "is_local",
     "merge",

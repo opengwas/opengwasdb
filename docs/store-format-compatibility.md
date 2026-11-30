@@ -248,6 +248,38 @@ The fix is to upgrade the package and give `validate --ld-store-y` the Y Store t
 records. A Store clumped with no Y Store (`ld_stores_y` `{}`) clumps its Y rows absent either
 way.
 
+**#519, part 2, adds `ld_stores_mt` the same way, and `format_version` does not move.** The
+step always writes it, each ancestry's MT Store by identity, `{}` when none was given; it is
+optional when read. What package 0.29.0, which knows `ld_stores_y` and nothing of
+`ld_stores_mt`, does with a Store clumped with an MT Store was measured on 29 Nov 2026 (a Dense
+release of 30 X and 30 MT rows, clumped against an X LD Store with an MT LD Store of both sexes
+as its MT Store; `fffc46a5`):
+- its clumps rules without `--ld-store` pass: the key is ignored;
+- its `validate --ld-store` fails `clumps.reclump` ("a: lead and r differ from a re-clump"): it
+  re-clumps the MT rows against the LD Store alone and finds them changed.
+
+The fix is the same: upgrade, and give `validate --ld-store-mt` the MT Store the group records;
+the package at this change passes that Store with `--ld-store` and `--ld-store-mt`. A Store
+clumped with no MT Store clumps its MT rows absent either way, but only because no LD Store
+holds MT: all six under `/data/opengwasdb/ld-stores/` hold chromosomes 1–22 alone (verified 29
+November 2026). 0.29.0 would clump the MT rows of an LD Store holding MT; this package refuses
+such an `--ld-store`, naming `--ld-store-mt`.
+
+**#519, part 2, also adds two LD Store provenance records, and the LD Store `format_version` does
+not move:** a borrowed PC Check's `adjustment.pc_check_from` (ld-store §7), and a joined Store's
+merged `source.description` (`joined_onto`, `far_bp_by_chromosome` with X) and `source.sha256`
+(`variants:X` beside the autosomes' pins). What package 0.29.0 (`45053133`) does with them was
+measured on 29 Nov 2026, with `opengwasdb ld validate --threads 4` from its tree:
+- the real EUR Y Store borrowing a chr22 main Store's check (`scratch/519-mt/r2/eur-y.store`):
+  all 31 rules ok, exit 0;
+- a joined fixture Store (the Pan-UKB fixture's chromosomes 1 and 2 with an X import joined onto
+  them, `tests/ld/test_import_join.py`): all 31 rules ok, exit 0.
+
+The #529 package reports the same on both. 0.29.0 ignores
+`pc_check_from`, and reads `source.description` as the string it is. It does not check
+`pc_check_from`'s shape, so a malformed borrowed record passes it, and only this package's
+`provenance.complete` reports it.
+
 ## LD Stores and Genotype Stores
 
 An LD Store's `format_version` is its own series (`docs/spec/ld-store.md` §13), as is a Genotype
@@ -259,7 +291,13 @@ Store's (`docs/spec/genotype-store.md`). Neither moves with a Store Release's.
 | from epic #525's #462 (the release epic #525 merges as) | 0.3.0 / 0.2.0, keyed by CPRA, r for ALT, with `cpra_normal_form` (ADR 0111) | 0.1.0, 0.2.0, 0.3.0 / 0.1.0, 0.2.0 | a sorted store: 0.2.x to 0.3.x; a CPRA store: 0.4.0 on its sequence. Any other pair is refused (`require_ld_joinable`, ADR 0108 §9) |
 
 A package from #462 on cannot clump a 0.3 Store Release against an LD Store it builds, nor a 0.4.0
-release against a published (sorted) one: rebuild the LD Store at 0.3.0, or the release at 0.4.0.
+release against a published (sorted) one. Use a sorted LD Store with a 0.3 Store Release or a
+CPRA LD Store with a 0.4.0 Store Release on the same sequence. The rule applies to every mapped
+store, including Y and MT.
+
+A CPRA Pan-UKB import can use `--join-onto` with a CPRA LD Store on the same Byte Genome
+sequence. To extend the published sorted autosomes with a CPRA X import, first rebuild the
+autosomes at LD Store format 0.3.0. The published autosomes remain readable in their own format.
 
 ## Keeping this page true
 

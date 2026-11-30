@@ -19,7 +19,7 @@ from opengwasdb.encoding import (
     StoreCodec,
 )
 from opengwasdb.encoding.sd_units import PhenotypeSd
-from opengwasdb.store.open import OpenGWASDBStore, open_store
+from opengwasdb.store.open import OpenGWASDBStore, open_store, open_store_for_validation
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.associations import Cells, DenseGridReader
 from opengwasdb.store_reader.associations import present as present_cells
@@ -78,6 +78,7 @@ def validate_store(
     n_workers: int = 1,
     ld_stores: Mapping[str, str | Path] | None = None,
     ld_stores_y: Mapping[str, str | Path] | None = None,
+    ld_stores_mt: Mapping[str, str | Path] | None = None,
     byte_genome: str | Path | None = None,
     dbsnp: str | Path | None = None,
 ) -> ValidationResult:
@@ -97,7 +98,8 @@ def validate_store(
     ``ld_stores`` maps an Assigned Ancestry to the LD Store its Analyses were clumped
     against; given, `clumps.reclump` re-clumps a seeded sample of them (ADR 0106).
     ``ld_stores_y`` maps an ancestry to its Y Store, which its Analyses' Y rows were
-    clumped against (ADR 0109); the re-clump uses it too.
+    clumped against (ADR 0109); the re-clump uses it too. ``ld_stores_mt`` maps an ancestry
+    to its MT Store, for its MT rows, as ``ld_stores_y`` does for Y.
 
     ``n_workers`` spreads the bands of each Dense grid's association scan across
     that many forked workers (issue #315); the report is the one a single process
@@ -115,7 +117,7 @@ def validate_store(
         raise ValueError(f"n_workers must be at least 1, got {n_workers}")
     options = ValidationOptions(
         source, fidelity_samples, fidelity_seed, source_assembly, chain_file, n_workers,
-        ld_stores, ld_stores_y, byte_genome, dbsnp,
+        ld_stores, ld_stores_y, ld_stores_mt, byte_genome, dbsnp,
     )
     errors: list[str] = []
     store = _load_manifest(Path(path), errors)
@@ -132,8 +134,8 @@ def release_targets(store: OpenGWASDBStore, options: ValidationOptions) -> list[
     A Dense release is a release and its grid; a Ragged one, a release and its
     association sequence. A Hybrid release is its outer release, its Ragged
     Overflow, and its Dense Component, which is a nested Store Release (spec §16)
-    judged as one, by the same rules, when it opens as a Dense release; when it
-    does not, the Hybrid rules say why and nothing is judged against it.
+    judged as one by the same rules. A refused rsid declaration on the component
+    leaves its manifest available to judge. Its grid requires an openable component.
     """
     release = Target(Kind.RELEASE, ".", store, options=options)
     layout = store.manifest.primary_layout
@@ -143,11 +145,16 @@ def release_targets(store: OpenGWASDBStore, options: ValidationOptions) -> list[
     if layout is PrimaryStorageLayout.RAGGED:
         return [release, sequence]
     targets = [release, sequence]
-    component = _load_manifest(dense_component_path(store.path), [])
+    path = dense_component_path(store.path)
+    opened = _load_manifest(path, [])
+    component = opened or _load_manifest(path, [], judge_component_declaration=True)
     if component is not None and component.manifest.primary_layout is PrimaryStorageLayout.DENSE:
         nested = Target(Kind.RELEASE, "dense", component, parent=release, options=options)
-        grid = Target(Kind.GRID, "dense/data.zarr", component, parent=nested, options=options)
-        targets += [nested, grid]
+        targets.append(nested)
+        if opened is not None:
+            targets.append(
+                Target(Kind.GRID, "dense/data.zarr", opened, parent=nested, options=options)
+            )
     return targets
 
 
@@ -294,9 +301,13 @@ RULES: tuple[Rule, ...] = check_registry(
 )
 
 
-def _load_manifest(store_path: Path, errors: list[str]) -> OpenGWASDBStore | None:
+def _load_manifest(
+    store_path: Path, errors: list[str], *, judge_component_declaration: bool = False
+) -> OpenGWASDBStore | None:
     try:
-        return open_store(store_path, refuse_declarations=False)
+        return open_store_for_validation(
+            store_path, judge_component_declaration=judge_component_declaration
+        )
     except UnsupportedFormatVersion as exc:
         errors.append(str(exc))
     except KeyError as exc:

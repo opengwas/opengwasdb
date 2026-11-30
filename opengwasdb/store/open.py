@@ -21,11 +21,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import zarr
 
 from opengwasdb.model.files import replace_durably
 from opengwasdb.model.manifest import normalise_coverage
 from opengwasdb.store.arrays import STORE_ZARR_FORMAT, open_group
+from opengwasdb.store_reader import format as reader_format
 from opengwasdb.store_reader.alid_index import ALID_INDEX_FILENAMES, alid_index_kind
 from opengwasdb.store_reader.alid_sidecar import AlidSidecar
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
@@ -53,7 +55,9 @@ from opengwasdb.store_reader.format import (
 # stamps and refuses builds on them. Re-exported: opengwasdb-stores probes
 # CURRENT_FORMAT_VERSION here.
 from opengwasdb.store_reader.format import CURRENT_FORMAT_VERSION as CURRENT_FORMAT_VERSION
+from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.manifest import StoreManifest
+from opengwasdb.store_reader.panel_axis import AnyVariantAxis, PanelVariantAxis
 from opengwasdb.store_reader.position_sidecar import POSITION_SIDECAR_FILENAMES
 from opengwasdb.store_reader.release import (
     ReleasePaths,
@@ -61,12 +65,24 @@ from opengwasdb.store_reader.release import (
     open_release,
     release_paths,
 )
+from opengwasdb.store_reader.rsid_index import MalformedRsidIndex, MissingRsidIndex
 from opengwasdb.store_reader.source_alid_sidecar import SOURCE_ALID_SIDECAR_FILENAMES
 from opengwasdb.store_reader.variant_axis import VARIANT_OFFSETS_FILENAME, source_sidecar_kind
 from opengwasdb.variants.legacy_table import open_legacy_variant_table
 
 if TYPE_CHECKING:
     import sqlite3
+
+
+# The development lock predates integer rsid support. That reader's CPRA axis
+# already ignores rsid files. The reconciled reader supplies the typed refusals
+# and the release state for a CPRA-only axis.
+_DBSNP_REFUSAL: type[UnsupportedFormatVersion] | None = getattr(
+    reader_format, "MalformedDbsnpProvenance", None
+)
+_RSID_ENVELOPE_REFUSALS = (
+    () if _DBSNP_REFUSAL is None else (_DBSNP_REFUSAL, MissingRsidIndex, MalformedRsidIndex)
+)
 
 
 #: The first `format_version` whose `analyses.tsv` must record
@@ -751,6 +767,24 @@ class OpenGWASDBStore(StoreRelease):
         self._require_hybrid()
         return open_store(self.path / "dense")
 
+    def validation_variant_axis(self) -> AnyVariantAxis:
+        """The axis used by validation, whose CPRA rsid rules inspect their own files."""
+        if not carries_cpra(self.manifest.format_version):
+            return self.variant_axis(aliases=False)
+        shared = self.shared_root
+        path = shared if shared is not None else self.path
+        manifest = self.manifest if shared is None else StoreManifest.load(path)
+        reader = StoreRelease(path, manifest, legacy=open_legacy_variant_table)
+        # Use the reader's CPRA-only state on this private handle. The release
+        # shared with other callers still opens its query axis strictly.
+        if _DBSNP_REFUSAL is not None:
+            object.__setattr__(reader, "_rsid_support", False)
+        if shared is None:
+            return reader.own_variant_axis(aliases=False)
+        # Read the panel map first so a failed map open leaves no shared axis to close.
+        panel = np.load(dense_to_shared_path(shared), mmap_mode="r")
+        return PanelVariantAxis(reader.own_variant_axis(aliases=False), panel)
+
     # ---- array / table access -----------------------------------------
 
     def arrays(self, mode: str = "r") -> zarr.Group:
@@ -951,3 +985,42 @@ def open_store(path: str | Path, *, refuse_declarations: bool = True) -> OpenGWA
     return OpenGWASDBStore(
         path=release.path, manifest=release.manifest, legacy=open_legacy_variant_table
     )
+
+
+def open_store_for_validation(
+    path: Path, *, judge_component_declaration: bool = False
+) -> OpenGWASDBStore:
+    """Open a release for validation, with a metadata path for component declaration rules."""
+    try:
+        store = open_store(path, refuse_declarations=False)
+    except _RSID_ENVELOPE_REFUSALS:
+        # The outer release can still diagnose its shared rsid files and open its
+        # Dense Component separately. A component's own envelope has a separate check.
+        store = OpenGWASDBStore(path, StoreManifest.load(path), legacy=open_legacy_variant_table)
+        if not judge_component_declaration:
+            _require_component_without_rsid(store)
+    else:
+        if _DBSNP_REFUSAL is None and not judge_component_declaration:
+            _require_component_without_rsid(store)
+    return store
+
+
+def _require_component_without_rsid(store: OpenGWASDBStore) -> None:
+    """Distinguish a forbidden component envelope from faults in the shared rsid files."""
+    if not carries_cpra(store.manifest.format_version) or store.shared_root is None:
+        return
+    refusal = _DBSNP_REFUSAL or UnsupportedFormatVersion
+    if "dbsnp" in store.manifest.provenance:
+        raise refusal(
+            f"{store.manifest_path} is a Hybrid's Dense Component; provenance.dbsnp "
+            "belongs in the root manifest (spec §2)"
+        )
+    present = [
+        name for name in (*RSID_INDEX_FILES, *RSID_ALIAS_FILES)
+        if os.path.lexists(store.path / name)
+    ]
+    if present:
+        raise refusal(
+            f"{store.path} is a Hybrid's Dense Component, which shares the root's rsid index "
+            f"files (spec §2, §16); found {', '.join(present)} in the component"
+        )

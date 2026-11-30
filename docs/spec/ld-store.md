@@ -793,6 +793,20 @@ region the rest of the genome also explains, such as EUR's north–south axis th
 needs a few hundred samples: every HGDP+1kGP panel keeps at least 341, AMR's unrelated samples
 (ADR 0088, decision 11), well above the about 100 below which no ratio reaches 0.05.
 
+**A Store of Y or MT alone borrows the main Store's check** (owner, 29 November 2026; ADR 0109,
+D5). It has no autosomal window, so the PC Check cannot run on it, yet it regresses out the same
+autosomal PCs. A build whose Variant Set is exactly Y or exactly MT may be given the ancestry's main Store
+(`docs/spec/build-inputs.md` §8) and then records that Store's passed check, never a fresh one:
+`adjustment.pc_check` is the main Store's record, `adjustment.covariates` the PCs it chose,
+`adjustment.pc_file` this build's PC File (the same file, by SHA-256), and one further key,
+written by such a build alone, names the Store:
+
+- `adjustment.pc_check_from` (object): `kind` (`ld_store` or `genotype_store`), `panel_id`,
+  `ancestry`, `samples_sha256` and `format_version`, each a string, and `provenance_sha256`, the
+  SHA-256 of that Store's provenance record as canonical JSON (sorted keys, no spaces; as a
+  clumping's `ld_stores` entry records it). `provenance.complete` checks these types, and that
+  `pc_check` and `pc_file` beside it are objects. Absent, the store ran its own check, or none.
+
 **Genotypes are complete.** The builds read the phased HGDP+1kGP v2 callset, which has no missing
 calls, and a build refuses any input with one. So there is no imputation of missing calls and no
 call-rate filter, and with k = 0 the Near Band is exactly the r `plink2 --r-unphased` computes, to
