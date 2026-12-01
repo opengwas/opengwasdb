@@ -1,4 +1,4 @@
-"""A Store Release's content fingerprint (`store.fingerprint`, ADR 0109 §9, #521)."""
+"""A Store Release's content fingerprint (`store.fingerprint`, ADR 0112 §9, #521)."""
 
 from __future__ import annotations
 

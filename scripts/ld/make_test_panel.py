@@ -33,14 +33,9 @@ from test_panel import answers, assemble, extract, outputs, sites, summary
 from test_panel import pcs as pc_file
 from test_panel.params import Params, parse
 from test_panel.select import select
-from test_panel.tools import (
-    export_rows,
-    single_threaded_blas,
-    stamp_digest,
-    stamp_matches,
-    write_rowid_pvar,
-    write_stamp,
-)
+from test_panel.tools import export_rows, single_threaded_blas, stamp_digest, write_rowid_pvar
+
+from opengwasdb.ld.build.conversion import stamp_matches, write_stamp
 
 K_TARGET = 10
 

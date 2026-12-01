@@ -7,12 +7,20 @@ each to its table, so neither can drift from the spec silently.
 
 The provenance types a reader reads are ogquery's (`ogquery.ld.format.provenance`;
 opengwas/ogquery#2), re-exported here by name. This module keeps what only a producer and
-validation need: `Sourced`, `REQUIRED_KEYS` and `VALIDATION_RULES`.
+validation need: `Sourced`, `REQUIRED_KEYS` and `VALIDATION_RULES`, and `Conversion`, a Y or MT
+fileset's conversion record (ADR 0109; #519), which `Ploidy.conversions` holds by pgen name.
+`Ploidy` (`variant_filters.ploidy`) is ogquery's, re-exported: its `conversions` is NotRequired
+there, a mapping of records whose keys `Conversion` names. `Conversion` lives here, not in
+`opengwasdb.ld.build.record`, because validation (`opengwasdb.ld.store`, a lower layer) reads it
+too.
 """
 
-from __future__ import annotations
-
-from typing import Final, TypedDict
+# No `from __future__ import annotations`: `Sourced`'s NotRequired keys must be seen at runtime,
+# where the writer reads `Sourced.__optional_keys__`.
+import hashlib
+import json
+from collections.abc import Mapping
+from typing import Any, Final, NotRequired, TypedDict
 
 from ogquery.ld.format.provenance import (
     FORMAT_VERSION as FORMAT_VERSION,
@@ -33,6 +41,9 @@ from ogquery.ld.format.provenance import (
 )
 from ogquery.ld.format.provenance import (
     Counts as Counts,
+)
+from ogquery.ld.format.provenance import (
+    CpraNormalFormEntry as CpraNormalFormEntry,
 )
 from ogquery.ld.format.provenance import (
     Encoding as Encoding,
@@ -59,6 +70,9 @@ from ogquery.ld.format.provenance import (
     PcScan as PcScan,
 )
 from ogquery.ld.format.provenance import (
+    Ploidy as Ploidy,
+)
+from ogquery.ld.format.provenance import (
     Provenance as Provenance,
 )
 from ogquery.ld.format.provenance import (
@@ -76,6 +90,51 @@ from ogquery.ld.format.provenance import (
 from ogquery.ld.format.provenance import (
     release_of as release_of,
 )
+
+
+class Conversion(TypedDict):
+    """What a Y or MT fileset's conversion did (`opengwasdb.ld.build.haploid`; ld-store §7):
+    counts and hashes only, never a sample identifier. In the rule's order, `records` read,
+    those `not_passing` FILTER, those `below_mac_across_all_samples`, the `universe` left, the
+    sites cut (`site_cut`, Y), the males cut (`male_cut`, Y), the samples with no chrM call left
+    out of the keep (`uncovered`, MT; None for Y), the `incomplete` variants (`--geno 0`) and
+    those `below_mac` over the samples kept; then the fileset's `variants` and `samples`, its
+    effective keep's `keep_sha256` and its `samples_sha256` (as `panel.samples_sha256`)."""
+
+    chromosome: str
+    rule: str
+    mac_min: int
+    site_missing_max: str | None
+    male_missing_max: str | None
+    records: int
+    not_passing: int
+    below_mac_across_all_samples: int
+    universe: int
+    site_cut: int
+    male_cut: int
+    uncovered: int | None
+    incomplete: int
+    below_mac: int
+    variants: int
+    samples: int
+    keep_sha256: str
+    samples_sha256: str
+
+
+class PcCheckFrom(TypedDict):
+    """`adjustment.pc_check_from`: the Store whose passed PC Check a build of Y or MT alone
+    records in place of running one (ADR 0109, D5; owner ruling of 29 November 2026). Written only
+    by such a build: absent, the Store ran its own check or none. The Store is named by its
+    `kind` (`ld_store` or `genotype_store`), `panel_id`, `ancestry`, `samples_sha256` and
+    `format_version`, and identified by `provenance_sha256`, its record's canonical SHA-256
+    (`provenance_sha256`)."""
+
+    kind: str
+    panel_id: str
+    ancestry: str
+    samples_sha256: str
+    format_version: str
+    provenance_sha256: str
 
 
 class Sourced(TypedDict):
@@ -98,6 +157,10 @@ class Sourced(TypedDict):
     pc_diagnostic: PcDiagnostic | None
     software: dict[str, str]
     build: Build
+    #: A CPRA store's form, exactly a 0.4.0 Store Release's entry, given by a producer that
+    #: formed its keys against a Byte Genome (`ogquery.ld.format.identity.cpra_entry`); absent
+    #: for a sorted table (ld-store §7, format 0.3.0; ADR 0111).
+    cpra_normal_form: NotRequired[CpraNormalFormEntry]
 
 
 #: Every key ld-store §7 requires, dotted where it is nested. `provenance.complete` checks them.
@@ -137,12 +200,14 @@ REQUIRED_KEYS: Final = (
     "counts.far_pairs",
     "counts.partner_entries",
     "counts.alids_left_out",
+    "counts.cpras_left_out",
     "software",
     "software.zstd",
     "build.created_at",
     "build.wall_seconds",
     "build.peak_memory_bytes",
     "build.threads",
+    "cpra_normal_form",
 )
 
 
@@ -155,10 +220,12 @@ VALIDATION_RULES: Final = (
     "provenance.encoding",
     "provenance.distances",
     "provenance.threshold",
+    "provenance.ploidy",
     "variants.chromosomes",
     "variants.order",
     "variants.identity",
     "variants.frequency",
+    "provenance.cpra_normal_form",
     "alid_index.rows",
     "alid_index.order",
     "alid_index.keys",
@@ -180,3 +247,35 @@ VALIDATION_RULES: Final = (
     "partners.far",
     "provenance.partner_threshold",
 )
+
+
+def provenance_sha256(record: Mapping[str, Any]) -> str:
+    """The SHA-256 of a Store's root provenance record as canonical JSON (ADR 0106 §4): how a
+    Store that names another, a clumping's `ld_stores` entry or a borrowed PC Check's
+    `adjustment.pc_check_from` (ADR 0109, D5), says which one it names."""
+    text = json.dumps(
+        record, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class _Missing:
+    """The one value `lookup` gives for a key a record does not hold: never None, which a record
+    may hold, and shown as "missing" in a refusal."""
+
+    def __repr__(self) -> str:
+        return "missing"
+
+
+MISSING: Final = _Missing()
+
+
+def lookup(record: object, key: str) -> Any:
+    """The value at dotted `key` of a provenance record (`"adjustment.pc_file.sha256"`), or
+    `MISSING`: the one walker validation, the borrowed PC Check and the join read records by."""
+    node: Any = record
+    for part in key.split("."):
+        if not isinstance(node, Mapping) or part not in node:
+            return MISSING
+        node = node[part]
+    return node

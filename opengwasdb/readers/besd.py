@@ -23,6 +23,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 
@@ -300,6 +301,9 @@ class BesdProbeReader:
     refuses to stream without one rather than assume it.
     """
 
+    #: Whether the source declares every row's `ref` the reference (`reader_declaration`,
+    #: #517): a BESD file set's A1 and A2 name no reference allele.
+    reference_declared: ClassVar[bool] = False
     prefix: str | Path
     probe_id: str
     stored_effect_scale: StoredEffectScale | None = None

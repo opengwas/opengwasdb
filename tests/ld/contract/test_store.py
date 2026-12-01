@@ -644,6 +644,10 @@ BREAKERS: dict[str, Callable[[Path], None]] = {
     "provenance.distances": edit_provenance(lambda p: p.update(far_bp=12_000_000)),
     # records t_far 0.02 for n = 771, k = 10
     "provenance.threshold": edit_provenance(lambda p: p.update(t_far=0.02)),
+    # an autosome store that says it is not autosomes-only (ADR 0109)
+    "provenance.ploidy": edit_provenance(
+        lambda p: p["variant_filters"].update(autosomes_only=False)
+    ),
     # gives chr22's range a gap
     "variants.chromosomes": lambda store: edit_json(
         store,
@@ -656,6 +660,17 @@ BREAKERS: dict[str, Callable[[Path], None]] = {
     "variants.identity": reverse_an_alid,
     # sets one a1_frequency to 0
     "variants.frequency": set_element("variants/a1_frequency", 7, 0.0),
+    # records a CPRA form on a sorted store (#462)
+    "provenance.cpra_normal_form": edit_provenance(
+        lambda p: p.update(
+            cpra_normal_form={
+                "alleles": "ref_alt",
+                "signed_for": "alt",
+                "indels": "left_aligned",
+                "sequence": {"assembly": "GRCh38", "digest": "0" * 64},
+            }
+        )
+    ),
     # drops an entry, so the row it named has none
     "alid_index.rows": drop_an_index_entry,
     # puts two entries in each other's place, so the keys do not ascend

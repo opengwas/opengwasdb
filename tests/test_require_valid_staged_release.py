@@ -33,13 +33,17 @@ def test_it_validates_with_the_ld_stores_and_returns_the_verdict(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """The verdict is what `validate --format json` prints, so a caller that reports it
-    (splice, ADR 0109 §12) runs no second `validate`."""
+    (splice, ADR 0112 §12) runs no second `validate`."""
     warning = Finding(rule="r", target="t", severity=Severity.WARNING, message="careful")
     asked = _validated(monkeypatch, ValidationResult(findings=(warning,)))
     verdict = convert.require_valid_staged_release(
-        tmp_path, tmp_path / "out", ld_stores={"EUR": "ld"}, n_workers=3
+        tmp_path, tmp_path / "out", ld_stores={"EUR": "ld"}, ld_stores_y={"EUR": "y"},
+        ld_stores_mt={"EUR": "mt"}, n_workers=3
     )
-    assert asked == {"path": tmp_path, "ld_stores": {"EUR": "ld"}, "n_workers": 3}
+    assert asked == {
+        "path": tmp_path, "ld_stores": {"EUR": "ld"}, "ld_stores_y": {"EUR": "y"},
+        "ld_stores_mt": {"EUR": "mt"}, "n_workers": 3,
+    }
     assert verdict == {"ok": True, "errors": [], "warnings": ["careful"],
                        "findings": [warning.as_dict()]}
 

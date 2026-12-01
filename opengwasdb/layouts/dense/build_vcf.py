@@ -26,6 +26,8 @@ import numpy as np
 from opengwasdb.admission import AdmissionRecord, AnalysisRules, admission_record_for
 from opengwasdb.admission.declared import declared_rules
 from opengwasdb.admission.duplicates import record_duplicates
+from opengwasdb.admission.rules import AdmissionCounts
+from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, named_build
 from opengwasdb.build.eaf_orientation import (
     DEFAULT_SAMPLE_SITES,
     EafOrientationReport,
@@ -99,16 +101,18 @@ from opengwasdb.store_reader.stats import z_critical
 from opengwasdb.store_reader.top_hits import TOP_HIT_THRESHOLDS
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
-from opengwasdb.variants.reference import VariantReference, read_variant_reference
+from opengwasdb.variants.axis import CPRA_AXIS
+from opengwasdb.variants.cpra import require_axis_cpras
+from opengwasdb.variants.dbsnp_build import BuildDbsnp
 from opengwasdb.variants.routing import (
     FromReference,
-    LiftedUnion,
     RouteTable,
     VariantRouting,
     require_observed_provenance,
     route_variants,
 )
-from opengwasdb.variants.routing.keys import routing_key
+from opengwasdb.variants.routing.cpra import CpraSettlement
+from opengwasdb.variants.routing.keys import routing_key, split_raw_site_key
 from opengwasdb.variants.routing.lift import (
     NO_LIFTED_AWAY,
     LiftDrops,
@@ -116,6 +120,8 @@ from opengwasdb.variants.routing.lift import (
     LiftedAwayReason,
     lifted_away,
 )
+from opengwasdb.variants.routing.provenance import require_observed_source_cpras
+from opengwasdb.variants.routing.route import routing_authority
 
 log = logging.getLogger(__name__)
 
@@ -203,6 +209,8 @@ def build_dense_from_vcf_manifest(
     variant_reference: str | Path | None = None, column_map: ColumnMap | str | Path | None = None,
     association_coverage: AssociationCoverage | str = AssociationCoverage.GWAS,
     admission_record: str | Path | None = None,
+    byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> DenseBuildResult:
     """Build a Dense Observed-Only Store from a manifest of GWAS-VCF files.
 
@@ -214,43 +222,41 @@ def build_dense_from_vcf_manifest(
     `read_manifest`; ``chain_file`` and ``liftover_failure_threshold`` with the
     hg19→hg38 lift (issue #85); ``eaf_reference``/``eaf_reference_ancestry``/
     ``allow_unverified_eaf`` with EAF orientation verification (issue #115, ADR 0037 §6).
-    ``variant_reference`` (issue #185) supplies a precomputed axis
-    (``*.variant-ref.tsv.gz``, an ALID list, or a store ``variants.tsv.gz``);
-    Pass 1 and liftover are bypassed save its rsid harvest (#255). ``column_map`` reads
-    ``opengwasdb.column-map`` rows (#281). ``association_coverage`` is a build input
-    (issue #298) and a Dense matrix can carry only ``gwas``, its default (ADR 0064).
-    ``admission_record`` is Association Admission's record (#357), beside the Store.
+    ``variant_reference`` (issue #185) supplies a precomputed axis. For a 0.4.0 build,
+    Pass 1 checks its frozen routes against source CPRA settlement. Legacy builds
+    harvest source rsids (#255). ``column_map`` reads ``opengwasdb.column-map`` rows
+    (#281). Dense matrices support only ``gwas`` coverage (ADR 0064, #298).
+    ``admission_record`` records Association Admission (#357) beside the Store.
+    ``byte_genome`` and its derived ``dbsnp`` table select 0.4.0 (#517, #524).
     """
     coverage = coverage_for_layout(association_coverage, PrimaryStorageLayout.DENSE)
-    manifest_rows, rules = _manifest_and_rules(
-        manifest_path, source_reader_capability, source_assembly, column_map
-    )
-    consistency = _verify_effect_consistency(manifest_path, manifest_rows, rules, n_workers)
+    with named_build(byte_genome, dbsnp, variant_reference) as (cpra, naming):
+        manifest_rows, rules = _manifest_and_rules(
+            manifest_path, source_reader_capability, source_assembly, column_map
+        )
+        consistency = _verify_effect_consistency(manifest_path, manifest_rows, rules, n_workers)
+        out = Path(output_path)
+        with OpenGWASDBStore.staging(out, overwrite=overwrite) as staged:
+            prepared = _prepare_axis(
+                staged, out, manifest_rows, chain_file, liftover_failure_threshold,
+                n_workers, variant_reference, rules, cpra, naming,
+            )
+            # Phases 5-7 run inside one spill-dir lifetime: every spill is removed
+            # even when a phase fails, keeping the staged release atomic.
+            eaf_report, encoded = _spill_verify_and_encode(
+                staged, out, manifest_rows, prepared, n_workers, chunk_shape, dtype,
+                eaf_reference, eaf_reference_ancestry, allow_unverified_eaf,
+                admission_record_for(out, admission_record),
+            )
+            # Phase 8: top-hit indexes, manifest and analyses.tsv metadata.
+            _finalize_store(
+                staged, prepared, encoded, (eaf_report, consistency), store_id, release_id,
+                chain_file, chunk_shape, dtype, allow_unverified_eaf, n_workers, coverage,
+            )
+            log.info("Build complete: %d variants × %d analyses",
+                     len(prepared.axis.alids), len(prepared.axis.analyses))
 
-    out = Path(output_path)
-    with OpenGWASDBStore.staging(out, overwrite=overwrite) as staged:
-        prepared = _prepare_axis(
-            staged, out, manifest_rows, chain_file, liftover_failure_threshold,
-            n_workers, variant_reference, rules,
-        )
-        # Phases 5-7 run inside one spill-dir lifetime: every spill is removed
-        # even when a phase fails, keeping the staged release atomic.
-        eaf_report, encoded = _spill_verify_and_encode(
-            staged, out, manifest_rows, prepared, n_workers, chunk_shape, dtype,
-            eaf_reference, eaf_reference_ancestry, allow_unverified_eaf,
-            admission_record_for(out, admission_record),
-        )
-        # Phase 8: top-hit indexes, manifest and analyses.tsv metadata.
-        _finalize_store(
-            staged, prepared, encoded, (eaf_report, consistency), store_id, release_id,
-            chain_file, chunk_shape, dtype, allow_unverified_eaf, n_workers, coverage,
-        )
-        log.info(
-            "Build complete: %d variants × %d analyses",
-            len(prepared.axis.alids), len(prepared.axis.analyses),
-        )
-
-    return DenseBuildResult(out, len(prepared.axis.alids), len(prepared.axis.analyses))
+        return DenseBuildResult(out, len(prepared.axis.alids), len(prepared.axis.analyses))
 
 
 def _manifest_and_rules(
@@ -281,6 +287,7 @@ class _AxisMetadata:
     alids: list[str]
     analysis_index: dict[str, int]
     analyses: list[Analysis]
+    dbsnp: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -306,6 +313,8 @@ class _EncodedBands:
     #: Per Analysis, the associations Pass 2 left out for an SE above
     #: `float16`'s range (issue #338); empty until the spill phase sets it.
     se_out_of_range: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))
+    #: The Admission Record's counts by Analysis, which a 0.4.0 manifest restates (#517).
+    admission: Mapping[str, AdmissionCounts] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -338,6 +347,11 @@ class _PreparedBuild:
     #: The Column Map mapped rows were read through, as `column_map_provenance`
     #: records it, so the store names it as a Resolution Record does (#281).
     column_map: dict[str, str] | None = None
+    #: A 0.4.0 build's Byte Genome and declarations (#517); None for a 0.3.0 build.
+    cpra: CpraBuild | None = None
+    #: On a 0.4.0 build, each site that forms no CPRA by routing key and declaration,
+    #: with the reason its rows are counted under (`VariantRouting.drops_by_declaration`).
+    cpra_drops: Mapping[tuple[str, bool], str] = field(default_factory=dict)
 
 
 def _axis_metadata(alids: list[str], manifest_rows: Sequence[ManifestRow]) -> _AxisMetadata:
@@ -351,6 +365,41 @@ def _axis_metadata(alids: list[str], manifest_rows: Sequence[ManifestRow]) -> _A
         alids=alids,
         analysis_index={row.trait_id: i for i, row in enumerate(manifest_rows)},
         analyses=[manifest_row_to_analysis(row) for row in manifest_rows],
+    )
+
+
+def _written_axis(
+    staged: StagedRelease, routing: VariantRouting, manifest_rows: Sequence[ManifestRow],
+    *, cpras: bool, dbsnp: BuildDbsnp | None,
+) -> _AxisMetadata:
+    """The store's axis, written: a 0.4.0 one of CPRAs (`_write_cpra_axis`), or a 0.3.0 one
+    of ALIDs, checked against the names it was written from."""
+    if cpras:
+        axis = _axis_metadata(routing.cpras, manifest_rows)
+        return replace(axis, dbsnp=_write_cpra_axis(staged, routing, axis, dbsnp))
+    axis = _axis_metadata(routing.alids, manifest_rows)
+    _write_axis(staged, routing, axis, routing.names.rsid_by_alid)
+    # The table just written must be the table the resolved map describes: a
+    # partial harvest loss, an off-reference row dropped from the write, or a
+    # table written from a stale map fails here, on the bytes (issue #255).
+    routing.names.require_written(staged.path, axis.alids)
+    return axis
+
+
+def _write_cpra_axis(
+    staged: StagedRelease, routing: VariantRouting, axis: _AxisMetadata, dbsnp: BuildDbsnp | None,
+) -> dict[str, Any] | None:
+    """Write each routed CPRA's source locus and dbSNP name (spec §4.0)."""
+    sources = routing.source_cpras()
+    source_cpras = [sources.get(cpra) for cpra in axis.alids]
+    del sources
+    require_observed_source_cpras(
+        dict(zip(axis.alids, source_cpras, strict=True)), routing.supplied,
+        where="build-dense-vcf",
+    )
+    variants = [CanonicalVariant(*split_raw_site_key(cpra)) for cpra in axis.alids]
+    return write_variant_axis(
+        staged.path, variants, {}, source_cpras, series=CPRA_AXIS, dbsnp=dbsnp,
     )
 
 
@@ -388,38 +437,6 @@ def _write_axis(
     write_variant_axis(staged.path, canonical_variants, rsid_by_alid, source_alids)
 
 
-def _routing_authority(
-    chain_file: str | Path | None,
-    liftover_failure_threshold: float,
-    variant_reference: str | Path | None,
-) -> LiftedUnion | FromReference:
-    """The manifest's own lifted union, or the precomputed reference (issue #185)."""
-    if variant_reference is None:
-        return LiftedUnion(chain_file, liftover_failure_threshold)
-    return FromReference(
-        _load_variant_reference(variant_reference),
-        chain_file,
-        liftover_failure_threshold,
-    )
-
-
-def _load_variant_reference(variant_reference: str | Path) -> VariantReference:
-    """Read the reference that is this build's axis.
-
-    An identity reference (a plain ALID list or a store ``variants.tsv.gz``)
-    carries no source-key mapping, so it routes only a GRCh38 row; with an hg19
-    source in the manifest the routing lifts every site as Pass 1 does and the
-    reference stays the axis (issue #260, `route_variants`).
-    """
-    reference = read_variant_reference(variant_reference)
-    log.info(
-        "Single-pass build: variant axis loaded from %s (%d variants)",
-        variant_reference,
-        len(reference.alids),
-    )
-    return reference
-
-
 def _prepare_axis(
     staged: StagedRelease,
     out: Path,
@@ -429,6 +446,8 @@ def _prepare_axis(
     n_workers: int,
     variant_reference: str | Path | None,
     rules: Mapping[str, AnalysisRules],
+    cpra: CpraBuild | None = None,
+    dbsnp: BuildDbsnp | None = None,
 ) -> _PreparedBuild:
     """Phases 1-4: route, write the axis, and build the Pass 2 table.
 
@@ -440,9 +459,8 @@ def _prepare_axis(
     it was written from, and the route table is built -- consuming the
     routing's site map before any worker forks (issue 043).
     """
-    authority = _routing_authority(chain_file, liftover_failure_threshold, variant_reference)
-    routing = route_variants(
-        [row.source for row in manifest_rows], authority, n_workers=n_workers
+    routing = _route_axis(
+        manifest_rows, chain_file, liftover_failure_threshold, n_workers, variant_reference, cpra,
     )
     if routing.names.pending:
         # A Dense build drops the associations the reference does not route, so
@@ -453,12 +471,7 @@ def _prepare_axis(
             "the reference's own names winning",
             len(routing.names.rsid_by_alid),
         )
-    axis = _axis_metadata(routing.alids, manifest_rows)
-    _write_axis(staged, routing, axis, routing.names.rsid_by_alid)
-    # The table just written must be the table the resolved map describes: a
-    # partial harvest loss, an off-reference row dropped from the write, or a
-    # table written from a stale map fails here, on the bytes (issue #255).
-    routing.names.require_written(staged.path, axis.alids)
+    axis = _written_axis(staged, routing, manifest_rows, cpras=cpra is not None, dbsnp=dbsnp)
     return _PreparedBuild(
         axis=axis,
         # Its unmatched rows are kept by key so the gate can log them (D6).
@@ -466,6 +479,8 @@ def _prepare_axis(
         variant_reference=str(variant_reference) if variant_reference is not None else None,
         column_map=column_map_provenance(manifest_rows),
         rules=rules,
+        cpra=cpra,
+        cpra_drops=routing.drops_by_declaration,
         lifted_away=routing.lifted_away,
         lift_drops=routing.lift_drops,
         # A routing that placed every site knows where its lifts landed already.
@@ -477,6 +492,23 @@ def _prepare_axis(
                 tuple(row.source for row in manifest_rows if row.source_assembly == "hg38"),
             )
         ),
+    )
+
+
+def _route_axis(
+    manifest_rows: Sequence[ManifestRow], chain_file: str | Path | None,
+    failure_threshold: float, n_workers: int, variant_reference: str | Path | None,
+    cpra: CpraBuild | None,
+) -> VariantRouting:
+    authority = routing_authority(
+        variant_reference, chain_file, failure_threshold, cpras=cpra is not None,
+    )
+    if cpra is not None and isinstance(authority, FromReference):
+        assert variant_reference is not None
+        require_axis_cpras(authority.reference.alids, genome=cpra.genome, path=variant_reference)
+    return route_variants(
+        [row.source for row in manifest_rows], authority, n_workers=n_workers,
+        cpra=None if cpra is None else CpraSettlement.noted(cpra.genome),
     )
 
 
@@ -493,6 +525,7 @@ class _Pass2Context:
     lifted_away: LiftedAway = NO_LIFTED_AWAY
     unmatched_lift: UnmatchedLift | None = None
     lift_collided: frozenset[str] = frozenset()
+    cpra_drops: Mapping[tuple[str, bool], str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -554,7 +587,7 @@ def _unmatched_lifted_away(
     return {key: reason for key, reason in candidates.items() if key not in declared}
 
 
-def _known_among(keys: Sequence[str], known: LiftedAway) -> dict[str, LiftedAwayReason]:
+def _known_among(keys: Sequence[str], known: LiftedAway) -> dict[str, str]:
     """The ``keys`` the routing already knows a lift placed where no row can be."""
     return {key: known[key] for key in keys if key in known}
 
@@ -595,6 +628,7 @@ def _route_and_spill(
             _unmatched_lifted_away(routed.unmatched.keys, row, context),
             context.lift_collided,
             lifted=row.source_assembly == "hg19",
+            cpra_drops=context.cpra_drops,
         )
         collided = gate.lift_collided_rows
         where = f"build-dense-vcf, Analysis {row.trait_id}"
@@ -631,11 +665,11 @@ def _spill_columns(
     admission_record: Path,
     n_workers: int,
     pass2_start: float,
-) -> np.ndarray:
+) -> tuple[np.ndarray, Mapping[str, AdmissionCounts]]:
     """Pass 2: route and spill one column per Analysis, here or in a fork pool,
     each through its Admission gate, then finish the record the gates wrote.
     Returns, per column, the associations left out for an SE above `float16`'s
-    range (issue #338).
+    range (issue #338), and the record's counts by Analysis.
 
     With ``n_workers <= 1`` each column is routed in this process, one Analysis
     at a time, so peak memory is one routed column; with more, the workers
@@ -656,6 +690,7 @@ def _spill_columns(
     context = _Pass2Context(
         prepared.table, spill_dir, record, prepared.axis.alids, prepared.rules,
         prepared.lifted_away, prepared.unmatched_lift, prepared.lift_drops.keys,
+        prepared.cpra_drops,
     )
     left_out = np.zeros(len(prepared.axis.analyses), dtype=np.int64)
     columns = fork_each(_route_and_spill, context, tasks, n_workers)
@@ -672,9 +707,10 @@ def _spill_columns(
             every=25,
         )
     # Named by what Pass 2 really dropped, not by what the harvest found to collide.
-    record.write_lift_collisions(prepared.lift_drops.among(seen))
-    record.finish()
-    return left_out
+    record.write_lift_collisions(
+        prepared.lift_drops.among(seen), cpra_keys=prepared.cpra is not None
+    )
+    return left_out, record.finish().counts
 
 
 def _verify_effect_consistency(
@@ -710,6 +746,7 @@ def _survey_and_verify_eaf(
     eaf_reference_ancestry: str | None,
     allow_unverified_eaf: bool,
     n_workers: int,
+    keys_are_cpras: bool = False,
 ) -> tuple[EafSpillSurvey, EafOrientationReport]:
     """Sample each Analysis's stored frequencies and verify their orientation.
 
@@ -719,17 +756,21 @@ def _survey_and_verify_eaf(
     here rather than after an hour of band-writing. The survey also measures
     the frequency spread the encoding plan reads, so both answer in one pass.
     ``allow_unverified_eaf`` records Analyses the supplied reference could not
-    verify in the store's provenance instead of rejecting them.
+    verify in the store's provenance instead of rejecting them. A 0.4.0 axis
+    (``keys_are_cpras``) holds ALT-oriented frequencies by CPRA, which are checked in ALT
+    (`verify_eaf_orientation`'s ``keys_are_cpras``, spec §9.1).
     """
     id_by_col = {axis.analysis_index[row.trait_id]: row.trait_id for row in manifest_rows}
     with log_phase(log, "EAF site hashes"):
         hashes = site_hashes(axis.alids)
     eaf_survey = survey_eaf_spills(spill_dir, id_by_col, axis.alids, hashes, n_workers=n_workers)
+    observations = eaf_survey.observations
     eaf_report = verify_eaf_orientation(
-        eaf_survey.observations,
+        observations,
         eaf_reference=eaf_reference,
         eaf_reference_ancestry=eaf_reference_ancestry,
         allow_unverified=allow_unverified_eaf,
+        keys_are_cpras=keys_are_cpras,
     )
     return eaf_survey, eaf_report
 
@@ -811,7 +852,7 @@ def _spill_verify_and_encode(
     )
     try:
         pass2_start = time.monotonic()
-        left_out = _spill_columns(
+        left_out, admission = _spill_columns(
             manifest_rows,
             spill_dir,
             prepared,
@@ -828,6 +869,7 @@ def _spill_verify_and_encode(
                 eaf_reference_ancestry=eaf_reference_ancestry,
                 allow_unverified_eaf=allow_unverified_eaf,
                 n_workers=n_workers,
+                keys_are_cpras=prepared.cpra is not None,
             )
         encoded = _write_encoded_bands(
             staged,
@@ -841,7 +883,7 @@ def _spill_verify_and_encode(
         )
     finally:
         shutil.rmtree(spill_dir, ignore_errors=True)
-    return eaf_report, replace(encoded, se_out_of_range=left_out)
+    return eaf_report, replace(encoded, se_out_of_range=left_out, admission=admission)
 
 
 def _finalize_store(
@@ -882,6 +924,8 @@ def _finalize_store(
         variant_reference=prepared.variant_reference,
         column_map=prepared.column_map,
         association_coverage=association_coverage,
+        cpra=None if prepared.cpra is None else prepared.cpra.declared(encoded.admission),
+        dbsnp=axis.dbsnp,
     )
     write_top_hit_indexes_for_store(
         staged.path, encoded.hits.rows, encoded.hits.cols, encoded.hits.z, encoded.hits.se,
@@ -1875,6 +1919,8 @@ def _write_manifest(
     eaf_orientation: dict[str, Any] | None = None,
     variant_reference: str | None = None,
     column_map: dict[str, str] | None = None,
+    cpra: CpraDeclarations | None = None,
+    dbsnp: dict[str, Any] | None = None,
 ) -> None:
     manifest = observed_only_release_manifest(
         PrimaryStorageLayout.DENSE,
@@ -1900,11 +1946,13 @@ def _write_manifest(
                 else {}
             ),
             **({"column_map": column_map} if column_map is not None else {}),
+            **({"dbsnp": dbsnp} if dbsnp is not None else {}),
         },
         store_id=store_id,
         release_id=release_id,
         encoding=encoding,
         association_coverage=association_coverage,
         reference_assembly="GRCh38",
+        cpra=cpra,
     )
     staged.write_manifest(manifest)

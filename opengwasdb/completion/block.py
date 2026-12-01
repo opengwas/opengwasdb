@@ -34,6 +34,7 @@ from opengwasdb.completion.ld_panel import (
     load_ld_eigenvectors,
 )
 from opengwasdb.completion.ld_panel import snp_position as _snp_position
+from opengwasdb.model.ld_panel_files import PanelInputChanged, PanelInputUnavailable
 
 log = logging.getLogger(__name__)
 
@@ -209,8 +210,13 @@ def run_block(
     make_reader: BlockReaderFactory,
     ceded: CededAlids | None = None,
     outside: OutsideRegions | None = None,
+    *,
+    prepared: LDBlock | None = None,
 ) -> BlockCompletionResult | None:
     """Complete one LD block for every Analysis its caller assigns to it.
+
+    Dense 0.4.0 completion supplies ``prepared``, the block the planner keyed
+    by CPRA. The legacy path reads and keys the block by ALID here.
 
     Returns ``None`` when the block itself cannot be loaded (caller writes no
     checkpoint in that case -- there is nothing to record). When the block's
@@ -222,12 +228,14 @@ def run_block(
     there owns (ADR 0072); ``outside`` marks its rows outside its regions (#430). The
     block fits both but fills and counts neither, so a ceded cell is counted once.
     """
-    block = load_block(tsv_path)
+    block = load_block(tsv_path) if prepared is None else prepared
     if block is None:
         return None
 
     try:
         eigenvalues, eigenvectors = load_ld_eigenvectors(block, thresh)
+    except (PanelInputChanged, PanelInputUnavailable):
+        raise
     except Exception as exc:  # noqa: BLE001
         log.warning("Block %s: cannot load eigenvectors (%s) — skipping", block.block_id, exc)
         return BlockCompletionResult(block_id=block.block_id, quality_rows=[])
@@ -248,12 +256,13 @@ def _complete_loaded_block(
     outside: OutsideRegions | None,
 ) -> BlockCompletionResult:
     """Prepare and own each assigned Analysis's fills on the loaded panel axis."""
-    # Canonical ALID per block variant (None where it names none); the LD
-    # eigenvectors are indexed by block position, so every block SNP keeps
-    # its slot even when unmatched. A panel codes its LD and EAF on each row's
-    # EA, and the Store signs a statistic for its ALID's A1, so a row whose A1
-    # is not its EA -- a panel deletion, spelt reference first -- is re-signed
-    # (ADR 0079).
+    # Each block variant's key (None where it names none): its ALID for a 0.3
+    # source, its CPRA for a 0.4.0 one (`ld_panel.load_block`'s genome). The LD
+    # eigenvectors are indexed by block position, so every block SNP keeps its
+    # slot even when unmatched. A panel codes its LD and EAF on each row's EA,
+    # and the Store signs a statistic for its key's A1 (0.3) or ALT (0.4.0), so
+    # a row flipped by its key -- a 0.3 panel deletion, spelt reference first
+    # (ADR 0079), or a 0.4.0 row whose EA is its REF (#462) -- is re-signed.
     canonical_alids = block.alids
     eigenvectors = block.oriented_eigenvectors(eigenvectors)
     eaf = block.eaf_for_a1()

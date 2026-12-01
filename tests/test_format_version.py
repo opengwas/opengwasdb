@@ -80,6 +80,17 @@ def test_the_version_this_build_completes_is_writable():
     assert store_open.check_writable_format_version("0.2.3") == "0.2.3"
 
 
+def test_registry_writer_probe_distinguishes_the_default_from_supported_stamps() -> None:
+    from opengwasdb.store import WRITTEN_FORMAT_VERSIONS
+
+    # The Stores runtime probe is the source-build format (#525); 0.3.1 is written beside it.
+    assert store_open.CURRENT_FORMAT_VERSION == "0.4.0"
+    assert "0.3.1" in WRITTEN_FORMAT_VERSIONS
+    assert store_open.check_writable_format_version("0.3.1") == "0.3.1"
+    with pytest.raises(store_format.UnsupportedFormatVersion, match="reads but cannot write"):
+        store_open.check_writable_format_version("0.3.2")
+
+
 def test_the_converter_stamps_by_the_builders_rule_and_keeps_sorted_indels():
     """#247 made the converter's target the builders' version, and #430 stamps both by
     one rule (`format_version_for`). #381 parts their output: the converter reads
@@ -90,7 +101,7 @@ def test_the_converter_stamps_by_the_builders_rule_and_keeps_sorted_indels():
     """
     from opengwasdb.store import convert
 
-    assert convert.format_version_for is store_format.format_version_for
+    assert convert.format_version_for is store_open.format_version_for
     assert convert.SOURCE_FORMAT_VERSION == "0.1.0"
 
 
@@ -199,3 +210,40 @@ def test_a_writer_reads_the_layout_from_the_series_not_the_current_version():
 #: The version tables as they were before #467: the package that does not know 0.3.
 _BEFORE_0_3 = {(0, 1): (0,), (0, 2): (3,)}
 
+
+
+def test_a_0_4_0_source_is_completed_to_0_4_0():
+    """A valid 0.4.0 release is one this build completes, to 0.4.0 (spec §21.4, #517): it keeps
+    its CPRA keys and ALT signs, so the completed stamp is 0.4.0 with or without regions."""
+    assert store_open.check_writable_format_version("0.4.0", source="source release X") == "0.4.0"
+    for regions in (False, True):
+        assert (
+            store_open.completed_format_version(
+                "0.4.0", carries_regions=regions, carries_cpra_normal_form=True
+            )
+            == "0.4.0"
+        )
+    # a 0.4.0 stamp without its form is still refused for the stamp, never completed
+    with pytest.raises(store_format.UnsupportedFormatVersion, match="carries no cpra_normal_form"):
+        store_open.completed_format_version("0.4.0", carries_regions=False)
+    assert (
+        store_open.check_format_version_stamp(
+            "0.4.0", carries_regions=False, carries_cpra_normal_form=True
+        )
+        == "0.4.0"
+    )
+
+
+def test_the_engine_advertises_cpra_activation_without_changing_the_legacy_format():
+    """The Stores pin probe advertises the newest writer before rollout selection."""
+    from opengwasdb import store
+    from opengwasdb.store.rewrite import TARGET_FORMAT_VERSION
+
+    assert store_open.CURRENT_FORMAT_VERSION == "0.4.0"
+    assert store.CURRENT_FORMAT_VERSION == store_open.CURRENT_FORMAT_VERSION
+    legacy_stamp = store_format.format_version_for(
+        carries_regions=False, reference_first_indels=True
+    )
+    assert legacy_stamp == "0.3.0"
+    assert TARGET_FORMAT_VERSION == "0.3.0"
+    assert store_open.completed_format_version("0.3.0", carries_regions=False) == "0.3.0"

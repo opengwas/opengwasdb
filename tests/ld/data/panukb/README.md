@@ -16,16 +16,17 @@ data. It pins the native decoder without Hail in CI and costs under 100 B.
 covariance alone would not catch a decoder transposing storage order.
 
 The end-to-end fixture uses a different worked covariance for chromosome 2:
-`part-1` is `[[16, 2, 2], [2, 4, -1], [2, -1, 1]]`. Its correlations before A1
-orientation are 1/4, 1/2 and −1/2; flipping the middle variant's A1 gives
-−1/4, 1/2 and 1/2, hence ×2047 codes
-`[[2047, -512, 1024], [-512, 2047, 1024], [1024, 1024, 2047]]`.
+`part-1` is `[[16, 2, 2], [2, 4, -1], [2, -1, 1]]`. Its correlations are 1/4,
+1/2 and −1/2, signed for each variant's ALT as Pan-UKB publishes them, hence
+×2047 codes `[[2047, 512, 1024], [512, 2047, -1024], [1024, -1024, 2047]]` in a
+CPRA store (LD Store 0.3.0, #462). A 0.2.0 import signed r for each sorted
+A1, the REF of `A>C` and the ALT of `G>A`, and stored −1/4, 1/2 and 1/2.
 `metadata.json` allocates the two diagonal blocks in a 6×6 matrix, and
 `ledger.json` pins their different bytes. `variants.tsv`
 places three variants per chromosome at positions 1, 2 and 4,000,001, so both
 the Near Band and Far Pairs are nonempty. `identity.chain` preserves their
-coordinates. The gzip FASTA has A everywhere except G at position 2, allowing
-the middle variant's ALT to be A1 and exercising sign flips. The uncompressed
+coordinates. The gzip FASTA has A everywhere except G at position 2, so the middle
+variant's REF is G: its CPRA is `2:2:G:A`, where the sorted ALID was `2:2:A:G`. The uncompressed
 FASTA is repetitive; its committed compressed size is under 8 KB.
 `tiny.chain` and `tiny.fa` independently exercise chain gaps, negative strands
 and allele mismatch.

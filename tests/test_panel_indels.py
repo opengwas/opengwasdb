@@ -15,21 +15,25 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
+from threading import Barrier, Event, get_ident
 
 import numpy as np
 import pysam
 import pytest
+from ld_blocks import compress_indel_reference
 
 from opengwasdb.completion.block import run_block
 from opengwasdb.completion.ld_panel import (
     INDEL_REFERENCE_PROVENANCE,
-    INDEL_REFERENCE_TABLE,
     IndelReferenceTableError,
     PanelPlacement,
     load_block,
     panel_indel_frequencies,
 )
+from opengwasdb.model.ld_panel_files import bound_panel_inputs, scan_panel_inputs
 
 #: One block: four SNPs observed, and at 1:2500 an indel whose `EA` is the short
 #: allele `G`. Its LD is coded on that `EA`: r = +0.8 with the first SNP.
@@ -105,29 +109,7 @@ def _write_table(root: Path, reference: str, outcome: str = "settled_agree") -> 
         f"1\t2500\tG\tGGGGCC\t{reference}\t{outcome}\n",
         encoding="utf-8",
     )
-    _compress_and_index(path)
-
-
-def _compress_and_index(path: Path) -> None:
-    """Bgzip and tabix-index a plain table as `indel_reference.tsv.gz` beside it,
-    with the provenance completion requires of it."""
-    import hashlib
-
-    table = path.with_name(INDEL_REFERENCE_TABLE)
-    pysam.tabix_compress(str(path), str(table), force=True)
-    path.unlink()
-    pysam.tabix_index(
-        str(table), seq_col=0, start_col=1, end_col=1, meta_char="#", zerobased=False,
-        force=True,
-    )
-    path.with_name(INDEL_REFERENCE_PROVENANCE).write_text(
-        json.dumps({
-            "table_sha256": hashlib.sha256(table.read_bytes()).hexdigest(),
-            "counts": {"settled_agree": 1},
-            "revision": {"commit": None, "script_modified": None},
-        }),
-        encoding="utf-8",
-    )
+    compress_indel_reference(path)
 
 
 def _fills(tsv: Path) -> dict[str, float]:
@@ -141,6 +123,17 @@ def _fills(tsv: Path) -> dict[str, float]:
     result = run_block(tsv, 0.99, 0.0, None, make_reader)
     assert result is not None
     return {result.alids[fill["local_index"]]: fill["z"] for fill in result.fills}
+
+
+def test_a_guarded_tabix_row_with_missing_fields_is_refused_as_format_error(tmp_path: Path):
+    tsv = _write_block(tmp_path)
+    plain = tmp_path / "EUR" / "indel_reference.tsv"
+    plain.write_text("1\t2500\tG\tGGGGCC\tGGGGCC\n")
+    compress_indel_reference(plain)
+
+    with bound_panel_inputs(scan_panel_inputs(tmp_path, "EUR")):
+        with pytest.raises(ValueError, match="not enough values to unpack"):
+            load_block(tsv)
 
 
 @pytest.mark.parametrize("declared_by", ["ref-column", "table"])
@@ -391,8 +384,9 @@ def _reads_through_its_own_handle(tsv: Path) -> bool:
     return ld_panel._open_indel_reference(str(table)).tabix.opened_by == os.getpid()
 
 
+@pytest.mark.parametrize("guarded", [False, True])
 def test_a_forked_worker_reads_the_table_through_its_own_handle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guarded: bool,
 ):
     """A block pool forks after the parent has read the table (Dense's panel
     enumeration loads every block, Ragged's region scan the blocks it plans). A
@@ -410,8 +404,11 @@ def test_a_forked_worker_reads_the_table_through_its_own_handle(
     class Recorded:
         """A table handle that remembers the process that opened it."""
 
-        def __init__(self, path: str) -> None:
-            self._file = opened(path)
+        def __init__(self, path: str, *, index: str | None = None) -> None:
+            if guarded:
+                assert index is not None
+                assert Path(path).parent == Path(index).parent == Path("/proc/self/fd")
+            self._file = opened(path, index=index)
             self.contigs = self._file.contigs
             self.opened_by = os.getpid()
 
@@ -419,13 +416,53 @@ def test_a_forked_worker_reads_the_table_through_its_own_handle(
             return self._file.fetch(*args)
 
     monkeypatch.setattr(ld_panel.pysam, "TabixFile", Recorded)
-    ld_panel._open_indel_reference.cache_clear()
+    ld_panel._indel_references.clear()
     try:
-        load_block(tsv)
-        table = str(ld_panel.indel_reference_table(tsv.parent.parent))
-        assert ld_panel._open_indel_reference(table).tabix.opened_by == os.getpid()
-        fork = multiprocessing.get_context("fork")
-        with ProcessPoolExecutor(max_workers=1, mp_context=fork) as pool:
-            assert pool.submit(_reads_through_its_own_handle, tsv).result()
+        bound = bound_panel_inputs(scan_panel_inputs(tmp_path, "EUR")) if guarded else nullcontext()
+        with bound:
+            load_block(tsv)
+            table = str(ld_panel.indel_reference_table(tsv.parent.parent))
+            assert ld_panel._open_indel_reference(table).tabix.opened_by == os.getpid()
+            fork = multiprocessing.get_context("fork")
+            with ProcessPoolExecutor(max_workers=1, mp_context=fork) as pool:
+                assert pool.submit(_reads_through_its_own_handle, tsv).result()
     finally:
-        ld_panel._open_indel_reference.cache_clear()
+        ld_panel._indel_references.clear()
+
+
+def test_concurrent_legacy_loads_reuse_only_their_own_tabix_cursor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.completion import ld_panel
+
+    tsv = _write_block(tmp_path)
+    _write_table(tmp_path, "GGGGCC")
+    inputs = scan_panel_inputs(tmp_path, "EUR")
+    warmed = Event()
+    both_reading = Barrier(2, timeout=10)
+    cursors: dict[int, list[pysam.TabixFile]] = {}
+    references = ld_panel._table_references
+
+    def record(tabix: pysam.TabixFile, *args):
+        cursors.setdefault(get_ident(), []).append(tabix)
+        return references(tabix, *args)
+
+    def read_twice(first: bool) -> int:
+        with bound_panel_inputs(inputs):
+            if not first:
+                assert warmed.wait(10)
+            for _ in range(2):
+                block = load_block(tsv)
+                assert block is not None and block.alids[INDEL] == DELETION
+                warmed.set()
+                both_reading.wait()
+            return get_ident()
+
+    monkeypatch.setattr(ld_panel, "_table_references", record)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(read_twice, True)
+        second = pool.submit(read_twice, False)
+        cursor_a, reused_a = cursors[first.result()]
+        cursor_b, reused_b = cursors[second.result()]
+    assert cursor_a is reused_a and cursor_b is reused_b
+    assert cursor_a is not cursor_b

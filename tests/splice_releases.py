@@ -1,4 +1,4 @@
-"""A Reference-Completed Hybrid with every post step, for `splice-release` (#521, ADR 0109).
+"""A Reference-Completed Hybrid with every post step, for `splice-release` (#521, ADR 0112).
 
 Built with the package's own builders from Test Panel rows (`clump_stores`), so it carries
 what a published Hybrid carries: a Dense Component and an Overflow, a completion that imputes,
@@ -8,17 +8,24 @@ an Indexed Variant Subset. Five Analyses:
 - `a`, `b`, `c`, `d` are `clump_stores`' (`b` leaves two rows out, which completion imputes;
   `c` has no Assigned Ancestry and `d` is AFR);
 - `e` observes every third row, and also `E_ONLY`, three off-panel variants no other
-  Analysis observes: a drop of `e` prunes them from the shared axis (ADR 0109 §6).
+  Analysis observes: a drop of `e` prunes them from the shared axis (ADR 0112 §6).
 
 Every row carries an EAF. Every `OUTLIER_EVERY`th row of `c` and `e` carries a z beyond the
 `int16_fixed` range and an EAF far from the other Analyses', so both components' exception
 tables hold entries of a kept and of a dropped Analysis. A test copies the release before
 writing into it.
+
+Every SE is 1 unless a builder is given `se`, a function of the Analysis, the cell's EAF and
+the row (`varied_se`); `residual_se()` builds a release whose `se` is `int8_residual`
+(ruling 10's case).
 """
 
 from __future__ import annotations
 
+import math
 import shutil
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from clump_stores import (
@@ -81,24 +88,73 @@ def _eaf(analysis_id: str, position: int) -> float:
     return round(base + 0.007 * (ord(analysis_id) - 99), 4)
 
 
-def _cell(analysis_id: str, i: int, row: Row) -> str:
-    """One VCF row's `ES:SE:AF` values: an outlier on every `OUTLIER_EVERY`th row of
-    `OUTLIERS` (module docstring)."""
-    if analysis_id in OUTLIERS and i % OUTLIER_EVERY == 0:
-        return f"{OUTLIER_Z}:1:{OUTLIER_EAF}"
-    return f"{row.z}:1:{_eaf(analysis_id, row.pos)}"
+#: An SE for a VCF row: of its Analysis, the cell's EAF and the row.
+SeOf = Callable[[str, float, Row], float]
 
 
-def build_observed(root: Path) -> Path:
-    """The Observed-Only Hybrid of the five Analyses: panel every other SNV."""
+def varied_se(analysis_id: str, eaf: float, row: Row) -> float:
+    """An SE that follows its EAF as a real Analysis's does, ``c / sqrt(2f(1 - f))``, with
+    a per-row wobble of up to 15% and a scale per Analysis: a residual plane's fit has a
+    slope to find, and its cells sit off it, within any candidate range."""
+    wobble = 1.0 + 0.15 * (((row.pos // 11) % 13) / 6.0 - 1.0)
+    scale = 0.02 + 0.002 * (ord(analysis_id) - ord("a"))
+    return round(scale / math.sqrt(2.0 * eaf * (1.0 - eaf)) * wobble, 6)
+
+
+def cell(analysis_id: str, i: int, row: Row, eaf: float, se: SeOf | None, *,
+         outlier: bool) -> str:
+    """One VCF row's `ES:SE:AF` values: `OUTLIER_Z` and `OUTLIER_EAF` where `outlier`, an
+    SE of 1 unless `se` gives one, the effect `z * se` so the stored z is the row's, and
+    `.` for an EAF that is NaN."""
+    z, f = (OUTLIER_Z, eaf if math.isnan(eaf) else OUTLIER_EAF) if outlier else (row.z, eaf)
+    if se is None or math.isnan(f):
+        return f"{z}:1:{'.' if math.isnan(f) else f}"
+    s = se(analysis_id, f, row)
+    return f"{z * s!r}:{s}:{f}"
+
+
+def _cell(analysis_id: str, i: int, row: Row, se: SeOf | None = None) -> str:
+    """One VCF row's values: an outlier on every `OUTLIER_EVERY`th row of `OUTLIERS`
+    (module docstring)."""
+    return cell(analysis_id, i, row, _eaf(analysis_id, row.pos), se,
+                outlier=analysis_id in OUTLIERS and i % OUTLIER_EVERY == 0)
+
+
+@contextmanager
+def residual_se() -> Iterator[None]:
+    """Builds inside choose `int8_residual` SE wherever a build's gates pass it: a Trial
+    release's few cells never save bytes against `float16`, which a release at scale does
+    (the owner's 20-Analysis base chose range 1.0), so only that comparison is set aside.
+    The fit, the gates and the rewrite are the build's own."""
+    from unittest import mock
+
+    import opengwasdb.encoding.se as se_module
+
+    with mock.patch.object(se_module, "_charged_jointly",
+                           lambda dense, overflow, **_: dense + overflow):
+        yield
+
+
+def build_observed(
+    root: Path, ids: tuple[str, ...] | None = None,
+    names: Mapping[tuple[str, str], str] | None = None, on_rsid_conflict: str = "refuse",
+    se: SeOf | None = None, left_out: Mapping[str, frozenset[str]] | None = None,
+) -> Path:
+    """The Observed-Only Hybrid of the five Analyses, or of `ids` among them: panel every
+    other SNV. `names` gives an rsID to an `(analysis_id, ALID)` row's source; `left_out`
+    leaves an Analysis's rows at those ALIDs out of its source."""
     from test_hybrid_build import make_manifest, make_vcf
 
     root.mkdir(parents=True, exist_ok=True)
     entries = []
     for analysis_id, rows in sorted(splice_rows().items()):
+        if ids is not None and analysis_id not in ids:
+            continue
+        omit = (left_out or {}).get(analysis_id, frozenset())
+        rows = [r for r in rows if r.alid not in omit]
         lines = [
-            f"{r.chrom}\t{r.pos}\t.\t{r.ref}\t{r.alt}\t.\tPASS\t.\tES:SE:AF"
-            f"\t{_cell(analysis_id, i, r)}\n"
+            f"{r.chrom}\t{r.pos}\t{(names or {}).get((analysis_id, r.alid), '.')}\t{r.ref}"
+            f"\t{r.alt}\t.\tPASS\t.\tES:SE:AF\t{_cell(analysis_id, i, r, se)}\n"
             for i, r in enumerate(rows)
         ]
         entries.append((analysis_id, make_vcf(root, analysis_id, lines), analysis_id))
@@ -108,9 +164,9 @@ def build_observed(root: Path) -> Path:
     store = root / "observed.opengwasdb"
     build_hybrid_from_vcf_manifest(
         make_manifest(root, entries), store, reference_panel=panel, store_id="splice",
-        release_id="splice-obs", source_assembly="GRCh38",
+        release_id="splice-obs", source_assembly="GRCh38", on_rsid_conflict=on_rsid_conflict,
     )
-    set_ancestry(store, ANCESTRY)
+    set_ancestry(store, {aid: ANCESTRY[aid] for aid in ANCESTRY if ids is None or aid in ids})
     return store
 
 
@@ -122,14 +178,22 @@ def subset_list(root: Path) -> Path:
     return path
 
 
-def build_published(root: Path) -> Path:
-    """The release a splice reads: completed, clumped, with Rho and an Indexed Subset."""
-    observed = build_observed(root / "observed")
+def build_published(
+    root: Path, ids: tuple[str, ...] | None = None,
+    names: Mapping[tuple[str, str], str] | None = None, on_rsid_conflict: str = "refuse",
+    *, se: SeOf | None = None, residual: bool = False,
+    left_out: Mapping[str, frozenset[str]] | None = None,
+) -> Path:
+    """The release a splice reads: completed, clumped, with Rho and an Indexed Subset; of
+    `ids` only, named by `names`, for the equivalence test's R_B and R_union (§8a); its
+    SEs `se`'s, and its `se` plan `int8_residual` where `residual` (`residual_se`)."""
     release = root / "release.opengwasdb"
-    complete_hybrid_store(
-        observed, release, PanelSource(completion_panel(root / "ld_panel"), ancestry="EUR"),
-        CompletionOptions(min_cor=0.0, release_id="splice-rel"),
-    )
+    with residual_se() if residual else nullcontext():
+        observed = build_observed(root / "observed", ids, names, on_rsid_conflict, se, left_out)
+        complete_hybrid_store(
+            observed, release, PanelSource(completion_panel(root / "ld_panel"), ancestry="EUR"),
+            CompletionOptions(min_cor=0.0, release_id="splice-rel"),
+        )
     build_dense_rho(release, window_bp=RHO_WINDOW_BP, min_nulls=RHO_MIN_NULLS)
     build_indexed_subset(
         release, SUBSET, subset_list(root), reference_assembly="GRCh38", overflow_only="skip"

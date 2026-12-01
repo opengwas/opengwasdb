@@ -11,17 +11,19 @@ from __future__ import annotations
 import datetime
 import hashlib
 import importlib.metadata
+import json
 import resource
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 import numpy as np
 import zarr
 from ogquery.ld.format import (
     Adjustment,
     Build,
+    InputError,
     Panel,
     PcCheck,
     PcDiagnostic,
@@ -29,10 +31,18 @@ from ogquery.ld.format import (
     VariantFilters,
 )
 
+from opengwasdb.ld.build.alleles import Sexes
 from opengwasdb.ld.build.variant_set import PASSING_FILTERS
-from opengwasdb.ld.format import Sourced
+from opengwasdb.ld.format import Conversion, CpraNormalFormEntry, PcCheckFrom, Ploidy, Sourced
+from opengwasdb.variants.ploidy import MALE_X_CODING, NON_AUTOSOMES, X_PARS
 from opengwasdb.version import __version__
 
+#: A Y or MT conversion's record beside its fileset (`haploid.convert`), and its key holding
+#: what the build's provenance records of it.
+CONVERSION_SUFFIX: Final = ".conversion.json"
+#: The chromosomes a fileset holds only as `haploid.convert` made it, by the owner's rule.
+CONVERTED: Final = ("Y", "MT")
+CONVERSION_KEY: Final = "provenance"
 _STATUS: Final = Path("/proc/self/status")
 _CLEAR_REFS: Final = Path("/proc/self/clear_refs")
 
@@ -90,13 +100,87 @@ def source(description: str, files: list[Path]) -> Source:
     }
 
 
-def variant_filters(mac_min: int, info_min: float | None) -> VariantFilters:
-    return {
+def variant_filters(mac_min: int, info_min: float | None, ploidy: Ploidy | None) -> VariantFilters:
+    """The filters a build applied; for a build holding X, Y or MT (`ploidy` from
+    `ploidy_record`), not `autosomes_only`, and how it counted their copies (ld-store §7)."""
+    filters: VariantFilters = {
         "filter": list(PASSING_FILTERS),
         "mac_min": mac_min,
         "info_min": info_min,
-        "autosomes_only": True,
+        "autosomes_only": ploidy is None,
     }
+    if ploidy is None:
+        return filters
+    filters["ploidy"] = ploidy
+    return filters
+
+
+def ploidy_record(
+    chromosomes: list[str],
+    sexes: Sexes,
+    mac_min_haploid: int,
+    conversions: dict[str, Conversion],
+) -> Ploidy | None:
+    """`variant_filters.ploidy` for a build whose Variant Set holds X, Y or MT, else None: the
+    non-autosomes built, the sexes counted, the male X coding, the PARs, the haploid floor and
+    each converted fileset's `Conversion`. The sexes are None, not 0, when any kept sample's is
+    unknown: a build of MT needs none, and 0 would say there are no males."""
+    others = [c for c in chromosomes if c in NON_AUTOSOMES]
+    if not others:
+        return None
+    known = bool(sexes.known.all())
+    record: Ploidy = {
+        "chromosomes": others,
+        "sex_source": "psam SEX (1 male, 2 female)",
+        "males": sexes.males if known else None,
+        "females": sexes.females if known else None,
+        "male_x_coding": MALE_X_CODING,
+        "x_pars_grch38": [list(par) for par in X_PARS],
+        "mac_min_haploid": mac_min_haploid,
+    }
+    if conversions:
+        record["conversions"] = conversions
+    return record
+
+
+def conversion_record(pgen: Path) -> Path:
+    """Where a Y or MT conversion records itself beside its fileset (`haploid.convert`)."""
+    return pgen.with_suffix(CONVERSION_SUFFIX)
+
+
+def conversions(
+    pgens: list[Path], converted: set[Path], samples_sha256: str, panel: str
+) -> dict[str, Conversion]:
+    """Each fileset's conversion record (its `provenance` key), by the pgen's name, for those
+    that have one. A fileset in `converted` (it holds Y or MT) without one is refused: it was
+    made some other way than by the owner's rule, and its drops would reach no record. A
+    fileset converted for other samples than the build keeps is refused: its drops were
+    counted over them."""
+    found: dict[str, Conversion] = {}
+    for pgen in pgens:
+        path = conversion_record(pgen)
+        if not path.is_file():
+            _refuse_unconverted(pgen, path, converted, panel)
+            continue
+        made = json.loads(path.read_text()).get(CONVERSION_KEY)
+        if not isinstance(made, dict) or set(made) != Conversion.__required_keys__:
+            raise InputError(f"panel {panel}: {path.name} holds no conversion record")
+        if made["samples_sha256"] != samples_sha256:
+            raise InputError(
+                f"panel {panel}: {pgen.name} was converted for {made['samples']} samples that are "
+                f"not the build's; build it with its effective keep, {pgen.stem}.keep (ADR 0109)"
+            )
+        found[pgen.name] = cast(Conversion, made)
+    return found
+
+
+def _refuse_unconverted(pgen: Path, path: Path, converted: set[Path], panel: str) -> None:
+    if pgen in converted:
+        raise InputError(
+            f"panel {panel}: {pgen.name} holds {' or '.join(CONVERTED)} but has no {path.name}: "
+            f"make it with `opengwasdb ld convert`, which applies the owner's rule and records "
+            f"its drops (ADR 0109)"
+        )
 
 
 def adjustment(
@@ -105,9 +189,11 @@ def adjustment(
     k_min: int,
     pc_file: tuple[str, str] | None,
     pc_check: PcCheck | None,
+    pc_check_from: PcCheckFrom | None = None,
 ) -> Adjustment:
     """`adjustment`. With no PC File read (k = 0), `k_min`, `pc_file` and `pc_check` are null:
-    the minimum applies only when PCs are used (ld-store §7)."""
+    the minimum applies only when PCs are used (ld-store §7). A build that borrowed its check adds
+    `pc_check_from`, the Store that ran it (ADR 0109, D5)."""
     if pc_file is None:
         return {
             "covariates": [],
@@ -118,7 +204,7 @@ def adjustment(
             "pc_check": None,
         }
     digest, declared = pc_file
-    return {
+    made: Adjustment = {
         "covariates": list(covariates),
         "k": len(covariates),
         "k_target": k_target,
@@ -126,6 +212,10 @@ def adjustment(
         "pc_file": {"sha256": digest, "source": declared},
         "pc_check": pc_check,
     }
+    if pc_check_from is None:
+        return made
+    # ogquery's Adjustment has no `pc_check_from`: readers ignore a key they do not read.
+    return cast(Adjustment, {**made, "pc_check_from": dict(pc_check_from)})
 
 
 @dataclass(frozen=True)
@@ -143,6 +233,8 @@ class Made:
 
     dropped: dict[str, int]
     diagnostic: PcDiagnostic | None
+    #: The `cpra_normal_form` the store records: the Byte Genome's sequence digest (#462).
+    form: CpraNormalFormEntry
 
 
 def software() -> dict[str, str]:
@@ -168,4 +260,5 @@ def sourced(head: Head, adjusted: Adjustment, made: Made, build: Build) -> Sourc
         "pc_diagnostic": made.diagnostic,
         "software": software(),
         "build": build,
+        "cpra_normal_form": made.form,
     }

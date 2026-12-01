@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from opengwasdb.variants.axis import VariantAxis as VariantAxis
     from opengwasdb.variants.axis import write_variant_axis as write_variant_axis
     from opengwasdb.variants.legacy_table import iter_variant_records as iter_variant_records
+    from opengwasdb.variants.naming import to_cpra as to_cpra
     from opengwasdb.variants.normalise import CanonicalVariant as CanonicalVariant
     from opengwasdb.variants.normalise import Orientation as Orientation
     from opengwasdb.variants.normalise import chromosome_sort_key as chromosome_sort_key
@@ -95,6 +96,7 @@ _EXPORTS = {
         "variant_alid_bytes_path",
         "variant_alid_rows_path",
     ),
+    "opengwasdb.variants.naming": ("to_cpra",),
     "opengwasdb.variants.normalise": (
         "CanonicalVariant",
         "Orientation",

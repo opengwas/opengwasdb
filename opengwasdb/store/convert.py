@@ -56,7 +56,7 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, TextIO, TypedDict, Unpack
 
 import numpy as np
 
@@ -76,10 +76,9 @@ from opengwasdb.store.arrays import (
     role_for_array_path,
     sharded_compressor,
 )
-from opengwasdb.store.open import OpenGWASDBStore
+from opengwasdb.store.open import WRITTEN_FORMAT_VERSIONS, OpenGWASDBStore, format_version_for
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.encoding.codec import SE_EXCEPTION_INDEX, SE_EXCEPTION_VALUE
-from opengwasdb.store_reader.format import WRITTEN_FORMAT_VERSIONS, format_version_for
 from opengwasdb.store_reader.layout import (
     DENSE_CHUNK_SHAPE,
     DENSE_SHARD_SHAPE,
@@ -1158,6 +1157,16 @@ def copy_path(source: Path, destination: Path) -> None:
     )
 
 
+class _ValidationReferences(TypedDict, total=False):
+    """The LD and naming references forwarded to staged validation."""
+
+    ld_stores: Mapping[str, str | Path] | None
+    ld_stores_y: Mapping[str, str | Path] | None
+    ld_stores_mt: Mapping[str, str | Path] | None
+    byte_genome: str | Path | None
+    dbsnp: str | Path | None
+
+
 def require_valid_staged_release(
     staged_path: Path,
     destination: Path,
@@ -1165,8 +1174,8 @@ def require_valid_staged_release(
     error: type[Exception] = ConversionError,
     what: str = "converted",
     n_workers: int = 1,
-    ld_stores: Mapping[str, str] | None = None,
     stream: TextIO | None = None,
+    **clumping: Unpack[_ValidationReferences],
 ) -> dict[str, Any]:
     """Publish only a staged copy that validates with no errors (issue #164), and return
     the verdict as `validate --format json` prints it (`ValidationResult.verdict`).
@@ -1174,12 +1183,13 @@ def require_valid_staged_release(
     Shared with the rewrite to 0.3.0 (`opengwasdb.store.rewrite`) and splice
     (`layouts.hybrid.splice`), which raise their own `error` and name themselves as
     `what`. `n_workers` is `validate --n-workers`: the report is the same at any size.
-    `ld_stores` is `validate --ld-store`, for a release whose Clumps are judged against
-    them; splice reports the verdict, so the registry runs no second `validate` (ADR 0109
+    The LD, Y and MT maps are `validate`'s clumping references. Splice reports the
+    verdict, so the registry runs no second `validate` (ADR 0112
     §12). Each error is printed to `stream`, stdout when None.
     """
-    verdict = validation_verdict(staged_path, n_workers=n_workers, ld_stores=ld_stores,
-                                 stream=stream)
+    verdict = validation_verdict(
+        staged_path, n_workers=n_workers, stream=stream, **clumping
+    )
     if not verdict["ok"]:
         raise error(
             f"the {what} release has {len(verdict['errors'])} validation error(s); a release "
@@ -1193,14 +1203,14 @@ def validation_verdict(
     release: Path,
     *,
     n_workers: int = 1,
-    ld_stores: Mapping[str, str] | None = None,
     stream: TextIO | None = None,
+    **clumping: Unpack[_ValidationReferences],
 ) -> dict[str, Any]:
     """`validate` of `release`, in full, as `validate --format json` prints its verdict
     (`ValidationResult.verdict`), each error printed to `stream` (stdout when None). The
     judging both a publish gate (`require_valid_staged_release`) and splice's
     `--prove-only` share; each refuses a failing verdict with its own words."""
-    result = validate_store(release, n_workers=n_workers, ld_stores=ld_stores)
+    result = validate_store(release, n_workers=n_workers, **clumping)
     for message in result.errors:
         print(f"  ERROR {message}", file=stream, flush=True)
     return result.verdict()
@@ -1212,23 +1222,26 @@ def refuse_destination(
     *,
     error: type[Exception] = ConversionError,
     named: str = "--into",
+    source_named: str = "source release",
 ) -> None:
     """Refuse a destination that is the source, lies inside it, or already exists.
 
     A derived release never writes its source and never replaces an existing release
     (spec §21.4). Both paths are resolved by the caller. Shared with the rewrite to
-    0.3.0 (`opengwasdb.store.rewrite`), which raises its own `error`; `named` is how the
-    caller's command line spells the destination.
+    0.3.0 (`opengwasdb.store.rewrite`) and splice, which raise their own `error`; `named`
+    is how the caller's command line spells the destination, `source_named` the input
+    (splice asks it of SOURCE and of the Increment, ADR 0112 §1).
     """
     if source == destination:
+        who = "source" if source_named == "source release" else f"the {source_named}"
         raise error(
-            f"source and {named} are the same path ({source}); a derived release cannot "
+            f"{who} and {named} are the same path ({source}); a derived release cannot "
             "be written into the one it was given (spec §21.4)"
         )
     if source in destination.parents:
         raise error(
-            f"{destination} lies inside the source release {source}; a derived release "
-            "never writes inside its source (spec §21.4)"
+            f"{destination} lies inside the {source_named} {source}; a derived release "
+            "never writes inside its inputs (spec §21.4)"
         )
     if destination.exists():
         raise error(

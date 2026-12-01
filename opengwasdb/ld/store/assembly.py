@@ -54,11 +54,13 @@ import numpy.typing as npt
 import zarr
 from ogquery.ld.format import (
     FORMAT_VERSION,
+    PARTNER_ROWS_SINCE,
     Codes,
     Counts,
     InputError,
     Provenance,
     claims_partner_rows,
+    release_of,
 )
 from ogquery.ld.format.geometry import (
     blocks,
@@ -78,7 +80,9 @@ from opengwasdb.ld.store import frames, layout
 from opengwasdb.ld.store.validation import (
     PARTNER_RULES,
     ValidationFailed,
+    index_names_of,
     require_alid_mmap,
+    store_form,
     validate_group,
 )
 
@@ -786,6 +790,18 @@ def derive_far_pairs(
 
 
 def derive_alid_index(variants: zarr.Group, index: zarr.Group) -> int:
+    """`derive_key_index` for a sorted store's ALID index, `variants/alid_index` (0.1.0, 0.2.0).
+    A CPRA store has no `alid` column; it is refused by name, pointing at `derive_key_index`."""
+    if layout.SORTED_INDEX.key_column not in variants:
+        raise ValueError(
+            "derive_alid_index builds a sorted store's ALID index, and this variant table has "
+            "no `alid` column: a CPRA store's index is derive_key_index's, with "
+            "layout.CPRA_INDEX (ADR 0111)"
+        )
+    return derive_key_index(variants, index, layout.SORTED_INDEX)
+
+
+def derive_key_index(variants: zarr.Group, index: zarr.Group, names: layout.IndexNames) -> int:
     """Write the ALID search index into `index` from `variants`' own ALID column (ld-store §2, §6;
     ADR 0096), and return how many ALIDs are too wide for its slot, counted from that column.
 
@@ -800,7 +816,9 @@ def derive_alid_index(variants: zarr.Group, index: zarr.Group) -> int:
     never `n_variants` less the keys' length: a count inferred from the index would agree with any
     index, including one with an entry too many (ld-store §7; ogld#42's review).
     """
-    alid = variants["alid"]
+    # The key column: `cpra` in a CPRA store, `alid` in a sorted one (ld-store §2), as the
+    # caller's version-selected `names` say. The index is built the same way from either.
+    alid = variants[names.key_column]
     assert isinstance(alid, zarr.Array)
     rows = int(alid.shape[0])
     keys: list[npt.NDArray[np.uint8]] = []
@@ -816,7 +834,7 @@ def derive_alid_index(variants: zarr.Group, index: zarr.Group) -> int:
         np.concatenate(keys) if keys else np.empty((0, layout.ALID_INDEX_WIDTH), np.uint8),
         np.concatenate(at) if at else np.empty(0, np.int64),
     )
-    layout.put_alid_index(index, ordered, entries)
+    layout.put_alid_index(index, ordered, entries, names.key_column)
     return wide
 
 
@@ -845,14 +863,17 @@ class Tally:
         self.far_candidates += cut.far_candidates
         self.far_pairs += cut.far_pairs
 
-    def counts(self, alids_left_out: int = 0) -> Counts:
-        return {
+    def counts(self, left_out: int = 0, *, names: layout.IndexNames) -> Counts:
+        """The store's counts; the keys too wide for the index under the name its form gives
+        (`alids_left_out` or `cpras_left_out`, ld-store §7)."""
+        counts: dict[str, int] = {
             "near_pairs": self.near_pairs,
             "far_candidates": self.far_candidates,
             "far_pairs": self.far_pairs,
             "partner_entries": self.partner_entries,
-            "alids_left_out": alids_left_out,
+            names.left_out: left_out,
         }
+        return cast(Counts, counts)
 
 
 class Chromosome:
@@ -892,6 +913,10 @@ class Chromosome:
 
 
 _PRODUCER_KEYS: Final = frozenset(Sourced.__required_keys__)
+#: What a producer gives for one identity only: a CPRA store's `cpra_normal_form` (ld-store §7).
+_PRODUCER_OPTIONAL: Final = frozenset(Sourced.__optional_keys__)
+#: The version a sorted store is written at: the Partner Rows', the last before CPRA keys.
+SORTED_FORMAT_VERSION: Final = ".".join(str(part) for part in PARTNER_ROWS_SINCE)
 
 
 def _only_what_the_producer_knows(sourced: Sourced) -> dict[str, Any]:
@@ -899,14 +924,14 @@ def _only_what_the_producer_knows(sourced: Sourced) -> dict[str, Any]:
     store derives is refused, because the store would record its own instead, and one no reader
     knows is refused, because it would be stored unread and unchecked (ld-store §7)."""
     given: dict[str, Any] = dict(sourced)
-    derived_keys = set(Provenance.__required_keys__) - _PRODUCER_KEYS
+    derived_keys = set(Provenance.__required_keys__) - _PRODUCER_KEYS - _PRODUCER_OPTIONAL
     ours = sorted(set(given) & derived_keys)
     if ours:
         raise ValueError(
             f"{', '.join(ours)}: the store derives these itself; a producer gives only "
             f"{sorted(_PRODUCER_KEYS)} (ld-store §7)"
         )
-    unknown = sorted(set(given) - _PRODUCER_KEYS)
+    unknown = sorted(set(given) - _PRODUCER_KEYS - _PRODUCER_OPTIONAL)
     if unknown:
         raise ValueError(
             f"{', '.join(unknown)}: not a key of `Sourced`; ld-store §7 lets a store hold other "
@@ -931,8 +956,33 @@ def _with_zstd(software: object) -> dict[str, str]:
     return told
 
 
+def _require_agreement(
+    given: dict[str, Any], cpra: bool, sourced: Sourced, cutter: Cutter
+) -> None:
+    """Refuse a producer whose `sourced` disagrees with the store: a `cpra_normal_form` given
+    exactly for a CPRA table (ld-store §7), and the n and k the store thresholded with (§3)."""
+    if cpra != ("cpra_normal_form" in given):
+        raise ValueError(
+            "a CPRA table's producer gives a cpra_normal_form, and a sorted table's none "
+            f"(ld-store §7): this table is {'CPRA' if cpra else 'sorted'}, and the producer "
+            f"{'gives none' if cpra else 'gives one'}"
+        )
+    said = (sourced["panel"]["n"], sourced["adjustment"]["k"])
+    if said != (cutter.n, cutter.k):
+        raise ValueError(
+            f"provenance records n = {said[0]} and k = {said[1]}, but the store was "
+            f"thresholded at t_far for n = {cutter.n} and k = {cutter.k} (ld-store §3)"
+        )
+
+
 def provenance(
-    sourced: Sourced, cutter: Cutter, n_variants: int, tally: Tally, *, alids_left_out: int = 0
+    sourced: Sourced,
+    cutter: Cutter,
+    n_variants: int,
+    tally: Tally,
+    *,
+    names: layout.IndexNames,
+    left_out: int = 0,
 ) -> Provenance:
     """The store's provenance, in ld-store §7's order. It is the producer's `sourced` plus what the
     store derives from itself: `format_version`, `encoding`, `n_variants`, `near_bp`, `far_bp`,
@@ -945,17 +995,18 @@ def provenance(
     key `Sourced` does not name is refused, whether it is one the store derives, which a producer
     may not give, or one no reader knows, which would otherwise be stored unread and unchecked. A
     `sourced` that lacks a key of the producer's, or records an n or k other than the threshold's,
-    is refused too."""
+    is refused too.
+
+    `names` are the writer's, chosen by the table it wrote (`layout.index_names`): they set the
+    version, 0.3.0 for a CPRA table and 0.2.0 for a sorted one, and the producer's `sourced` must
+    agree, giving a `cpra_normal_form` exactly for a CPRA table, or it is refused."""
     given = _only_what_the_producer_knows(sourced)
-    said = (sourced["panel"]["n"], sourced["adjustment"]["k"])
-    if said != (cutter.n, cutter.k):
-        raise ValueError(
-            f"provenance records n = {said[0]} and k = {said[1]}, but the store was "
-            f"thresholded at t_far for n = {cutter.n} and k = {cutter.k} (ld-store §3)"
-        )
+    cpra = names == layout.CPRA_INDEX
+    _require_agreement(given, cpra, sourced, cutter)
     given["software"] = _with_zstd(given["software"])
     derived: dict[str, Any] = {
-        "format_version": FORMAT_VERSION,
+        # The writer's table sets the version: a CPRA table is 0.3.0, a sorted one 0.2.0.
+        "format_version": FORMAT_VERSION if cpra else SORTED_FORMAT_VERSION,
         "encoding": cutter.encoding.record(),
         "n_variants": n_variants,
         "near_bp": cutter.near_bp,
@@ -965,9 +1016,9 @@ def provenance(
         "far_code_floor": cutter.floor,
         "t_partner": cutter.t_partner,
         "partner_code_floor": cutter.partner_floor,
-        "counts": tally.counts(alids_left_out),
+        "counts": tally.counts(left_out, names=names),
     }
-    order = Provenance.__annotations__
+    order = [key for key in Provenance.__annotations__ if key in derived or key in given]
     return cast(Provenance, {key: derived.get(key, given.get(key)) for key in order})
 
 
@@ -1495,7 +1546,10 @@ def _claimed(plan: _Plan, t_partner: float) -> dict[str, Any]:
     0.2.0's four keys, the count over every chromosome's own `entries`, and no other change
     (partner-rows §5.3; ld-store §7)."""
     made = dict(plan.recorded)
-    made["format_version"] = FORMAT_VERSION
+    # A 0.1.0 store gains its Partner Rows at 0.2.0; a later one keeps its version (and its
+    # identity: claiming Partner Rows never re-keys a store).
+    if (release_of(made.get("format_version")) or (0,)) < PARTNER_ROWS_SINCE:
+        made["format_version"] = SORTED_FORMAT_VERSION
     made["t_partner"] = t_partner
     made["partner_code_floor"] = plan.floor
     made["counts"] = {
@@ -1568,7 +1622,8 @@ def _drop_index(root: zarr.Group, store: Path, recorded: Provenance) -> Provenan
 
 
 def derive_alid_mmap(path: Path) -> int:
-    """Publish the LD Store's optional local companion (ADR 0098)."""
+    """Publish the LD Store's optional local companion (ADR 0098), under the names of its
+    form: `cpra_mmap` for a CPRA store, `alid_mmap` for a sorted one (`store_form`)."""
     return derive_variant_companion(path, provenance_key="ld_store")
 
 
@@ -1579,31 +1634,44 @@ def derive_variant_companion(path: Path, *, provenance_key: str) -> int:
     generation rename; replacing root metadata publishes the pointer last. A retry cleans a
     partial or validates/reuses a complete generation, never overwrites a published one.
     """
-    directory = path / layout.ALID_MMAP
+    # The names are the store's form's (ADR 0111 §2), never the directories present: its
+    # provenance is written before its companion is derived. A store whose form cannot be read
+    # is refused before anything, a companion directory included, is created.
+    record = zarr.open_group(path, mode="r").attrs.get(provenance_key)
+    try:
+        form = store_form(record, kind=provenance_key, location=str(path))
+    except InputError as refused:
+        unknown = f"{path}: no companion for a store whose form is unknown"
+        raise ValueError(f"{unknown}: {refused}") from refused
+    names = index_names_of(form)
+    directory = path / names.mmap
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / ".lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _derive_alid_mmap(path, directory, provenance_key)
+        return _derive_alid_mmap(path, directory, provenance_key, names)
 
 
-def _derive_alid_mmap(path: Path, directory: Path, provenance_key: str) -> int:
+def _derive_alid_mmap(
+    path: Path, directory: Path, provenance_key: str, names: layout.IndexNames
+) -> int:
     root = zarr.open_group(path, mode="r")
     rules = ("alid_index.count", "alid_index.rows", "alid_index.order", "alid_index.keys")
-    findings = validate_group(root, root.attrs.get(provenance_key), rules=rules)
+    record = root.attrs.get(provenance_key)
+    findings = validate_group(root, record, rules=rules, kind=provenance_key)
     if any(findings.values()):
         raise ValidationFailed(findings)
-    existing = layout.alid_companion(root)
+    existing = layout.alid_companion(root, names)
     if existing is not None:
         return existing.count
-    sources = layout.alid_mmap_sources(path)
+    sources = layout.alid_mmap_sources(path, names)
     partial = directory / ".partial"
     if partial.exists():
         shutil.rmtree(partial)
     partial.mkdir()
-    count = _write_alid_payloads(root, partial)
+    count = _write_alid_payloads(root, partial, names)
     payloads = {
         name: layout.file_sha256(partial / name)
-        for name in (payload.name for payload in layout.ALID_MMAP_PAYLOADS)
+        for name in (payload.name for payload in names.payloads)
     }
     raw = layout.json_bytes(layout.alid_mmap_manifest(count, sources, payloads))
     _durable_bytes(partial / layout.ALID_MMAP_MANIFEST, raw)
@@ -1612,7 +1680,7 @@ def _derive_alid_mmap(path: Path, directory: Path, provenance_key: str) -> int:
     destination = directory / layout.alid_mmap_generation(pointer)
     _install_alid_generation(partial, destination, payloads)
     _sync_directory(directory)
-    changed = layout.alid_mmap_source_change(sources, layout.alid_mmap_sources(path))
+    changed = layout.alid_mmap_source_change(sources, layout.alid_mmap_sources(path, names))
     if changed is not None:
         raise layout.alid_mmap_error(
             destination / layout.ALID_MMAP_MANIFEST,
@@ -1622,7 +1690,7 @@ def _derive_alid_mmap(path: Path, directory: Path, provenance_key: str) -> int:
     # `alid_index.count`'s, and must pass before the publication point (ADR 0098, round 2).
     require_alid_mmap(root, destination, count)
     document = json.loads((path / "zarr.json").read_bytes())
-    document["attributes"][layout.ALID_MMAP_ATTR] = pointer
+    document["attributes"][names.mmap_attr] = pointer
     temporary = path / ".alid-mmap-root.partial"
     _durable_bytes(temporary, layout.json_bytes(document))
     os.replace(temporary, path / "zarr.json")
@@ -1640,11 +1708,11 @@ def _install_alid_generation(partial: Path, destination: Path, payloads: dict[st
         partial.rename(destination)
 
 
-def _write_alid_payloads(root: zarr.Group, partial: Path) -> int:
-    rows = root[layout.ALID_INDEX_ROW]
+def _write_alid_payloads(root: zarr.Group, partial: Path, names: layout.IndexNames) -> int:
+    rows = root[names.row]
     assert isinstance(rows, zarr.Array)
     count = int(rows.shape[0])
-    for payload in layout.ALID_MMAP_PAYLOADS:
+    for payload in names.payloads:
         array = root[payload.source]
         assert isinstance(array, zarr.Array)
         with (partial / payload.name).open("wb") as stream:

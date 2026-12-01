@@ -18,6 +18,38 @@
   "format_version": "0.3.0",
   "primary_layout": "hybrid",
   "provenance": {
+    "build_inputs": {
+      "build_rules": {
+        "admission": "admission/17",
+        "effect_consistency": "effect_consistency/1",
+        "unassociated_off_panel": "unassociated_off_panel/1"
+      },
+      "reference_panel_sha256": "b679efb685dbedc5546fe03d052d34a3183ec1b2118290d1f39363f9f3de3f3a",
+      "rsid_conflict_policy": "refuse",
+      "rsid_disputes": {
+        "alids": [],
+        "n_keys": 0
+      },
+      "source_assembly": [
+        {
+          "analysis_id": "trait_a",
+          "source_assembly": "hg38"
+        },
+        {
+          "analysis_id": "trait_b",
+          "source_assembly": "hg38"
+        },
+        {
+          "analysis_id": "trait_c",
+          "source_assembly": "hg38"
+        },
+        {
+          "analysis_id": "trait_d",
+          "source_assembly": "hg38"
+        }
+      ],
+      "variant_reference_sha256": null
+    },
     "builder": "opengwasdb.v0.1_hybrid_vcf",
     "chain_file": "pyliftover_builtin_hg19_hg38",
     "eaf_orientation": {

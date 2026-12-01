@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import zarr
+from fasta_genome import fasta_genome
 
 import opengwasdb.ld
 from opengwasdb.ld.build.importing.run import ImportInputs, import_panukb
@@ -15,18 +16,23 @@ from opengwasdb.ld.build.importing.run import ImportInputs, import_panukb
 FIXTURE = Path(__file__).parent / "data" / "panukb"
 
 
-@pytest.fixture(scope="module")
-def complete_import(tmp_path_factory):
-    root = tmp_path_factory.mktemp("complete-import")
-    inputs = ImportInputs(
+def fixture_inputs(work: Path) -> ImportInputs:
+    """The worked Pan-UKB fixture's import (chromosomes 1 and 2), its work directory `work`."""
+    return ImportInputs(
         metadata=FIXTURE / "metadata.json",
         variants=FIXTURE / "variants.tsv",
         chain=FIXTURE / "identity.chain",
-        fasta=FIXTURE / "reference.fa.gz",
+        byte_genome=fasta_genome(FIXTURE / "reference.fa.gz"),
         ledger=FIXTURE / "ledger.json",
         parts=FIXTURE,
-        work=root / "work",
+        work=work,
     )
+
+
+@pytest.fixture(scope="module")
+def complete_import(tmp_path_factory):
+    root = tmp_path_factory.mktemp("complete-import")
+    inputs = fixture_inputs(root / "work")
     import_panukb(inputs, root / "complete.store")
     return inputs, root / "complete.store"
 

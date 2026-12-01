@@ -13,11 +13,13 @@ from functools import cache
 
 import numpy as np
 import numpy.typing as npt
+import panel_genome
 import pytest
 import testdata
 import zarr
 from contract.support import TEST_STORE
 from ld_script_modules import load_script
+from ogquery.genome import ByteGenome
 from ogquery.ld.store import StoreReader
 
 import opengwasdb.ld
@@ -70,14 +72,24 @@ def test_the_script_forms_the_committed_variant_set() -> None:
         assert np.array_equal(getattr(table, name), column), name
 
 
-def test_the_build_s_pass_forms_the_committed_variant_set() -> None:
+def test_the_build_s_pass_forms_the_committed_variant_set_by_cpra() -> None:
+    # The pass keys each record by its CPRA now (#462), so it holds the committed 0.2.0 store's
+    # variants, each spelt REF:ALT where the committed store sorted its alleles.
     panel = testdata.panel()
     plan = passes.plan((panel.pgen,), panel.keep, panel.pcs, "test-panel")
-    found = variant_set(plan.filesets, Settings("test-panel", 20, None, False), plan.samples.n)
+    genome = ByteGenome.open(panel_genome.genome_for((panel.pgen,)))
+    settings = Settings("test-panel", 20, None, False, genome=genome)
+    found = variant_set(plan.filesets, settings, plan.sexes)
     oriented = [o for c in found.chromosomes for o in c.oriented]
-    assert [o.alid for o in oriented] == committed()["alid"].tolist()
-    assert [o.a1 for o in oriented] == committed()["a1"].tolist()
-    assert [o.a2 for o in oriented] == committed()["a2"].tolist()
+    table = committed()
+    held = sorted(
+        (int(a.split(":")[1]), frozenset((x, y)))
+        for a, x, y in zip(table["alid"].tolist(), table["a1"], table["a2"], strict=True)
+    )
+    assert sorted((o.position, frozenset((o.ref, o.alt))) for o in oriented) == held
+    assert all(o.cpra == f"{o.chrom}:{o.position}:{o.ref}:{o.alt}" for o in oriented)
+    swapped = sum(o.cpra not in set(table["alid"].tolist()) for o in oriented)
+    assert swapped > 100, "many records' REF sorts after their ALT, so their keys differ"
 
 
 @pytest.fixture(scope="module")

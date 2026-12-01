@@ -220,6 +220,14 @@ def a_far_pair_exactly_near_bp_apart(store: Path) -> None:
 
 
 #: One edit per way a rule says a store breaks it, and what that rule's finding then says.
+#: A CPRA store's form, on a digest no genome need have: what a sorted store must not record.
+CPRA_FORM = {
+    "alleles": "ref_alt",
+    "signed_for": "alt",
+    "indels": "left_aligned",
+    "sequence": {"assembly": "GRCh38", "digest": "0" * 64},
+}
+
 WAYS: dict[str, tuple[str, Callable[[Path], None], str]] = {
     "a null where none is allowed": (
         "provenance.complete",
@@ -313,8 +321,8 @@ WAYS: dict[str, tuple[str, Callable[[Path], None], str]] = {
     ),
     "a format version this ogld does not read": (
         "provenance.encoding",
-        edit_ld_store(lambda p: p.update(format_version="0.3.0")),
-        "'0.3.0': this opengwasdb.ld reads 0.1.0 and 0.2.0 only",
+        edit_ld_store(lambda p: p.update(format_version="0.4.0")),
+        "'0.4.0': this opengwasdb.ld reads 0.1.0 and 0.2.0 and 0.3.0 only",
     ),
     "n_variants one short of the variant table": (
         "envelope.arrays",
@@ -497,6 +505,26 @@ WAYS: dict[str, tuple[str, Callable[[Path], None], str]] = {
         "provenance.partner_threshold",
         edit_ld_store(lambda p: p.update(t_partner=p["t_far"] + 0.001)),
         "is above t_far",
+    ),
+    "an autosome store that says autosomes_only false": (
+        "provenance.ploidy",
+        edit_ld_store(lambda p: p["variant_filters"].update(autosomes_only=False)),
+        "holds the autosomes only, so autosomes_only is true",
+    ),
+    "an autosome store with a ploidy record": (
+        "provenance.ploidy",
+        edit_ld_store(lambda p: p["variant_filters"].update(ploidy={"chromosomes": ["X"]})),
+        "holds the autosomes only, so it records no ploidy",
+    ),
+    "a sorted store that records a CPRA form": (
+        "provenance.cpra_normal_form",
+        edit_ld_store(lambda p: p.update(cpra_normal_form=CPRA_FORM)),
+        "which only a CPRA store carries",
+    ),
+    "a CPRA store that records no form": (
+        "provenance.cpra_normal_form",
+        edit_ld_store(lambda p: p.update(format_version="0.3.0")),
+        "must be an object of exactly",
     ),
     "a Partner Floor one too high": (
         "provenance.partner_threshold",

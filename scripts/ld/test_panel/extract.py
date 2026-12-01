@@ -11,9 +11,10 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+from opengwasdb.ld.build.conversion import conversion_args
 from test_panel.params import Params
 from test_panel.sites import Sites
-from test_panel.tools import conversion_args, plink2
+from test_panel.tools import plink2
 
 
 def write_vcf(params: Params, chosen: list[tuple[Sites, list[int]]], out: Path) -> int:

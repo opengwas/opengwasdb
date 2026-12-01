@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
@@ -24,7 +24,7 @@ from opengwasdb.encoding.codec import (
 from opengwasdb.encoding.measure import packed_chunk_bytes, solve_log_se
 from opengwasdb.encoding.planes import write_se_coefficients
 from opengwasdb.encoding.timing import PhaseTimer, log_phase, log_progress
-from opengwasdb.store.arrays import compressor, create_array, move_in_group
+from opengwasdb.store.arrays import SE_EXACT, compressor, create_array, move_in_group
 from opengwasdb.store_reader.encoding.codec import (
     SE_EXCEPTION_INDEX,
     SE_EXCEPTION_VALUE,
@@ -43,6 +43,9 @@ from opengwasdb.store_reader.encoding.plan import (
 )
 from opengwasdb.store_reader.encoding.planes import DenseEafPlane
 from opengwasdb.store_reader.layout import ArrayRole
+
+if TYPE_CHECKING:
+    import zarr
 
 log = logging.getLogger(__name__)
 
@@ -295,7 +298,7 @@ def _add_fit_sums(
     finite = np.isfinite(values)
     count = np.zeros(n_analyses, dtype=np.int64)
     sx, sy, sxx, sxy = (np.zeros(n_analyses) for _ in range(4))
-    without_eaf = np.bincount(analyses[finite & ~np.isfinite(frequencies)], minlength=n_analyses)
+    without_eaf = _without_eaf(values, frequencies, analyses, n_analyses)
     use = finite & (values > 0) & (frequencies > 0) & (frequencies < 1)
     if np.any(use):
         x = np.log(2 * frequencies[use] * (1 - frequencies[use]))
@@ -307,6 +310,17 @@ def _add_fit_sums(
         sxx += np.bincount(selected, weights=x * x, minlength=n_analyses)
         sxy += np.bincount(selected, weights=x * y, minlength=n_analyses)
     return _FitSums(without_eaf, count, sx, sy, sxx, sxy)
+
+
+def _without_eaf(
+    se: np.ndarray, eaf: np.ndarray, analysis_index: np.ndarray, n_analyses: int
+) -> np.ndarray:
+    """Per Analysis, the cells with a finite SE and no frequency (#229's first trigger)."""
+    values = np.asarray(se, dtype=np.float64).ravel()
+    frequencies = np.asarray(eaf, dtype=np.float64).ravel()
+    analyses = np.asarray(analysis_index, dtype=np.int64).ravel()
+    return np.bincount(analyses[np.isfinite(values) & ~np.isfinite(frequencies)],
+                       minlength=n_analyses)
 
 
 def _candidate_codes(
@@ -1258,16 +1272,67 @@ def _unfittable_count(acc: _FitAccumulators) -> int:
     one spelling of "cannot be fitted", and the cost is one trivial solve per
     Analysis on the fallback path only.
     """
-    return sum(
-        not solve_log_se(
+    return sum(not solved for _, solved in _solve_each(acc))
+
+
+def _solve_each(acc: _FitAccumulators) -> list[tuple[np.ndarray, bool]]:
+    """`solve_log_se` asked of each Analysis's sums alone: its row and whether it solved."""
+    return [
+        solve_log_se(
             acc.count[i : i + 1].astype(np.float64),
             acc.sx[i : i + 1],
             acc.sy[i : i + 1],
             acc.sxx[i : i + 1],
             acc.sxy[i : i + 1],
-        )[1]
+        )
         for i in range(len(acc.count))
-    )
+    ]
+
+
+@dataclass(frozen=True)
+class AnalysisFits:
+    """Each Analysis's own `log(se)` model, from the owner's sums (`_add_fit_sums`) and
+    `solve_log_se`, never a second spelling of either: what splice fits an Analysis it
+    adds to an `int8_residual` release with (ADR 0112 §5, ruling 10, #522).
+
+    Unlike a build's plane, which one unfittable Analysis sends to `float16` whole, each
+    Analysis here is its own verdict, so a refusal can name the ones that fail.
+    """
+
+    #: `(n_analyses, 2)` `float32`, as `write_se_coefficients` stores them; NaN where an
+    #: Analysis could not be fitted.
+    coefficients: np.ndarray
+    #: Per Analysis: whether `solve_log_se` fitted it.
+    fitted: np.ndarray
+    #: Per Analysis: its cells with a finite SE and no frequency (#229's first trigger).
+    without_eaf: np.ndarray
+
+
+#: One batch of cells to fit: SEs, the frequency a reader decodes at each, each cell's
+#: Analysis, and the cells the model is fitted on (None: every one).
+FitBatch = tuple[np.ndarray, np.ndarray, np.ndarray, "np.ndarray | None"]
+
+
+def fit_each_analysis(batches: Iterable[FitBatch], n_analyses: int) -> AnalysisFits:
+    """Fit every Analysis from `(se, eaf, analysis_index, fitted)` batches, whose sums are
+    added in the order given, as a build adds its bands. `eaf` is the frequency a reader
+    decodes at each cell, which is what a residual cell is coded and decoded against.
+
+    `fitted` marks the cells the model is fitted on. A build fits the cells it observed,
+    and completion never refits (ADR 0037 §3, ADR 0078), so an imputed cell is never in a
+    build's fit: a caller fitting a completed Analysis passes its observed cells. Every
+    cell given counts towards `without_eaf`, fitted or not, since every one is coded."""
+    acc = _FitAccumulators.zeros(n_analyses)
+    for se, eaf, analysis_index, fitted in batches:
+        used = se if fitted is None else np.where(fitted, se, np.nan)
+        sums = _add_fit_sums(used, eaf, analysis_index, n_analyses)
+        acc.add_band(sums if fitted is None else sums._replace(
+            without_eaf=_without_eaf(se, eaf, analysis_index, n_analyses)))
+    solved = _solve_each(acc)
+    coefficients = (np.concatenate([row for row, _ in solved]) if solved
+                    else np.empty((0, 2), dtype=np.float32))
+    return AnalysisFits(coefficients, np.array([ok for _, ok in solved], dtype=bool),
+                        acc.without_eaf.copy())
 
 
 def _aligned(counts: np.ndarray, n_analyses: int) -> np.ndarray:
@@ -1389,7 +1454,7 @@ def _float16_se_plan(encoding: StoreEncoding) -> StoreEncoding:
 
 
 def _fall_back_to_float16(
-    group: Any, encoding: StoreEncoding, timer: PhaseTimer
+    group: Any, encoding: StoreEncoding, timer: PhaseTimer, *, keep_exact: bool = False
 ) -> tuple[StoreEncoding, np.ndarray | None]:
     """Narrow the scratch plane, report the timing, and report no coefficients.
 
@@ -1401,7 +1466,7 @@ def _fall_back_to_float16(
     timing report is emitted after the narrowing so the SE total is complete
     (issue #221).
     """
-    _narrow_dense_se_to_float16(group, timer)
+    _narrow_dense_se_to_float16(group, timer, keep_exact=keep_exact)
     log.info("SE phase timings:\n%s", timer.format_report())
     return encoding, None
 
@@ -1562,8 +1627,12 @@ def optimise_dense_se_joint(
     overflow_chunk: int = 200_000,
     timer: PhaseTimer | None = None,
     n_workers: int = 1,
+    residual: bool = True,
+    keep_exact: bool = False,
 ) -> tuple[StoreEncoding, np.ndarray | None]:
     """Select and rewrite Dense SE, optionally fitting a shared CSR component.
+    ``residual=False`` keeps `float16` unfitted: an Increment's, its exact SEs kept as
+    `se_exact` too with ``keep_exact`` (ADR 0112 §3).
 
     The Dense plane is read one physical row chunk at a time; `overflow`'s flat
     CSR cells join the same pass and every selection gate, while each component's
@@ -1583,21 +1652,57 @@ def optimise_dense_se_joint(
     pool; the chosen encoding and every written array are the serial path's
     (issue #221).
     """
+    if keep_exact and residual and not encoding.eaf.is_absent:
+        raise ValueError("keep_exact keeps an Increment's exact SEs where its plane is narrowed "
+                         "to float16; a plane that may be residual-coded keeps none")
     timer = timer or PhaseTimer()
-    if encoding.eaf.is_absent:
-        return _fall_back_to_float16(group, encoding, timer)
+    if encoding.eaf.is_absent or not residual:
+        return _fall_back_to_float16(group, encoding, timer, keep_exact=keep_exact)
     source, eaf_plane, overflow = _joint_se_plane(group, encoding, overflow)
     sums = _accumulate_shared_sums(source, eaf_plane, overflow, timer, n_workers)
     gate = _se_eligibility(sums)
     if not gate.eligible:
         return _refuse_residual(group, encoding, gate, timer)
-    coefficients = _fit_shared_coefficients(sums)
+    return _select_and_rewrite(
+        group,
+        encoding,
+        _JointPlane(source, eaf_plane, overflow),
+        _fit_shared_coefficients(sums),
+        timer,
+        n_workers,
+        overflow_compressor=overflow_compressor,
+        overflow_chunk=overflow_chunk,
+    )
+
+
+@dataclass(frozen=True)
+class _JointPlane:
+    """The Dense SE plane, its decoded EAF view and the Overflow's cells, opened once."""
+
+    source: zarr.Array
+    eaf_plane: DenseEafPlane
+    overflow: OverflowCellBatches | None
+
+
+def _select_and_rewrite(
+    group: Any,
+    encoding: StoreEncoding,
+    plane: _JointPlane,
+    coefficients: np.ndarray,
+    timer: PhaseTimer,
+    n_workers: int,
+    *,
+    overflow_compressor: Any,
+    overflow_chunk: int,
+) -> tuple[StoreEncoding, np.ndarray | None]:
+    """Measure every candidate range for a fitted plane, pick one, and rewrite the plane
+    under it, or fall back to `float16` where no candidate earns its bytes."""
     selected = _measure_candidates(
         encoding,
-        source,
-        eaf_plane,
+        plane.source,
+        plane.eaf_plane,
         coefficients,
-        overflow,
+        plane.overflow,
         timer,
         n_workers,
         overflow_compressor=overflow_compressor,
@@ -1607,14 +1712,16 @@ def optimise_dense_se_joint(
     log.info("SE phase timings:\n%s", timer.format_report())
     if not selected.se.is_residual:
         return _fall_back_to_float16(group, selected, timer)
-    _rewrite_selected(group, source, eaf_plane, coefficients, selected, timer, n_workers)
+    _rewrite_selected(
+        group, plane.source, plane.eaf_plane, coefficients, selected, timer, n_workers
+    )
     log.info("SE phase timings:\n%s", timer.format_report())
     return selected, coefficients
 
 
 def _joint_se_plane(
     group: Any, encoding: StoreEncoding, overflow: OverflowCells | OverflowCellBatches | None
-) -> tuple[Any, DenseEafPlane, OverflowCellBatches | None]:
+) -> tuple[zarr.Array, DenseEafPlane, OverflowCellBatches | None]:
     """Open the Dense SE plane and its decoded EAF view, and check the width.
 
     The two components partition one Analysis's associations, so a Hybrid fit
@@ -1640,14 +1747,18 @@ def _format_solution(coefficients: np.ndarray, selected: StoreEncoding) -> str:
     )
 
 
-def _narrow_dense_se_to_float16(group: Any, timer: PhaseTimer | None = None) -> None:
+def _narrow_dense_se_to_float16(
+    group: Any, timer: PhaseTimer | None = None, *, keep_exact: bool = False
+) -> None:
     """Bring a `float32` scratch plane down to the declared `float16`.
 
     Builders keep the scratch in `float32` so an exact exception is the
     source's own value rather than one already rounded (spec §6a). When the
     measured decision is `float16` after all, the plane still has to end up in
     the encoding the manifest declares, so it is narrowed here rather than
-    left wider than its own declaration.
+    left wider than its own declaration. ``keep_exact`` keeps the scratch itself
+    as `se_exact` rather than deleting it: an Increment of a release whose `se` is
+    `int8_residual` carries its exact SEs for splice to code (ADR 0112 §3, #522).
 
     The copy logs its start, elapsed time and row-chunk progress, and is charged
     as ``rewrite.narrow`` when a timer is supplied (issue #221). It is left
@@ -1690,7 +1801,10 @@ def _narrow_dense_se_to_float16(group: Any, timer: PhaseTimer | None = None) -> 
                     started,
                     every=max(1, len(starts) // 20),
                 )
-    del group["se"]
+    if keep_exact:
+        move_in_group(group, "se", SE_EXACT)
+    else:
+        del group["se"]
     move_in_group(group, "se_pending", "se")
 
 

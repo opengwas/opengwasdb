@@ -24,10 +24,10 @@ a deletion at one position reach two places.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -39,8 +39,13 @@ from opengwasdb.readers.interface import (
     StreamTally,
     association_batches,
     batched,
+    declared_batches,
+    reader_declaration,
+    reader_label,
+    said_declarations,
 )
 from opengwasdb.variants.routing import keys as routing_keys
+from opengwasdb.variants.routing.cpra import ADMITS, DROPS
 from opengwasdb.variants.routing.keys import (
     IntegerKeyCodec,
     IntegerKeys,
@@ -121,11 +126,14 @@ class Unmatched:
     position: Sequence[int]
     ref: Sequence[str]
     alt: Sequence[str]
+    #: Each row's declaration, where its batch said it (`AssociationBatch.declared`):
+    #: what a 0.4.0 build counts a dropped row of a tuple routed per declaration by.
+    declared: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         # A row's statistics read against another row's coordinate would
         # spill an association under the wrong key, so a ragged one is refused.
-        lengths = {len(values) for values in vars(self).values()}
+        lengths = {len(values) for values in vars(self).values() if values is not None}
         if len(lengths) != 1:
             raise ValueError(f"unmatched rows hold {sorted(lengths)} values across their fields")
 
@@ -186,6 +194,7 @@ class Unmatched:
             position=[self.position[row] for row in picked],
             ref=[self.ref[row] for row in picked],
             alt=[self.alt[row] for row in picked],
+            declared=None if self.declared is None else self.declared[rows],
         )
 
 
@@ -310,8 +319,11 @@ class _Collected:
             _chained([getattr(batch, name) for batch in rows])
             for name in ("chromosome", "position", "ref", "alt")
         )
+        said = [batch.declared for batch in rows if batch.declared is not None]
+        declared = np.concatenate(said).astype(bool) if said and len(said) == len(rows) else None
         unmatched = Unmatched(
-            z, se, eaf, chromosome=chromosome, position=position, ref=ref, alt=alt
+            z, se, eaf, chromosome=chromosome, position=position, ref=ref, alt=alt,
+            declared=declared,
         )
         return RoutedColumn(placed=placed, unmatched=unmatched, n_unmatched=self.n_unmatched)
 
@@ -445,6 +457,31 @@ class _KeyIndex:
         at[rows] = place
 
 
+class RouteEntry(NamedTuple):
+    """One routing entry: the place its rows go (``target`` on axis ``axis``), whether
+    Pass 2 flips them (``swap``), and, on a CPRA routing, whether the source's effect
+    allele is its CPRA's ALT (``effect_is_alt``, spec §5; None on a 0.3 routing)."""
+
+    target: int
+    axis: int
+    swap: bool
+    effect_is_alt: bool | None
+
+
+def _effect_is_alt_of(
+    sites: Sequence[SourceKey], effect_is_alt: Mapping[SourceKey, bool]
+) -> np.ndarray:
+    """Each placed site's ``effect_is_alt``, in ``sites``' order; a site without one is a
+    routing that lost it, refused."""
+    missing = [site for site in sites if site not in effect_is_alt]
+    if missing:
+        raise ValueError(
+            f"{len(missing)} routed site(s) carry no effect_is_alt (first: {missing[0]}); "
+            "every entry of a CPRA routing carries one (spec §5)"
+        )
+    return np.fromiter((effect_is_alt[site] for site in sites), dtype=bool, count=len(sites))
+
+
 class RouteTable:
     """Source routing keys -> a place on one of a build's axes.
 
@@ -461,11 +498,15 @@ class RouteTable:
         *,
         n_axes: int,
         keep_unmatched: bool,
+        effect_is_alt: np.ndarray | None = None,
+        verdicts: np.ndarray | None = None,
     ) -> None:
         self._keys = keys
+        self._verdicts = verdicts
         self._target = target
         self._axis = axis
         self._swaps = swaps
+        self._effect_is_alt = effect_is_alt
         self._n_axes = n_axes
         self._keep_unmatched = keep_unmatched
 
@@ -477,8 +518,19 @@ class RouteTable:
         axes: Sequence[Sequence[str]],
         *,
         keep_unmatched: bool,
+        effect_is_alt: Mapping[SourceKey, bool] | None = None,
+        verdicts: Callable[[SourceKey], int] | None = None,
     ) -> RouteTable:
         """Place every routed site on the first axis that holds its ALID.
+
+        ``verdicts``, on a CPRA routing (#517), gives each site's verdict under each
+        declaration it was sighted under (`declaration_verdicts`): a row is placed only
+        where its own declaration admits its site, one its declaration drops matches
+        nothing and is counted under its own reason, and one whose declaration Pass 1
+        never read there is refused.
+
+        ``effect_is_alt``, on a CPRA routing (#517), says for each site whether its
+        effect allele is its CPRA's ALT; each entry carries it beside its flip (spec §5).
 
         A site whose ALID no axis holds is left out, so its associations are
         unmatched. Two sites one routing key spells -- one site written in two
@@ -493,11 +545,20 @@ class RouteTable:
         sites, targets, axis_ids, swapped = _placed_sites(site_alid, reoriented, indices)
         del indices
         keys, order = _indexed(sites, routing_keys.key_hash)
+        alt = None if effect_is_alt is None else _effect_is_alt_of(sites, effect_is_alt)[order]
         target, axis, swaps = _in_key_order(order, targets, axis_ids, swapped)
-        _refuse_folded_conflicts(
-            keys, target, axis, swaps, lambda at: routing_key(sites[order[at]]).encode()
+
+        def key_at(at: int) -> bytes:
+            return routing_key(sites[order[at]]).encode()
+
+        _refuse_folded_conflicts(keys, target, axis, swaps, key_at)
+        table = cls(
+            keys, target, axis, swaps, n_axes=len(axes), keep_unmatched=keep_unmatched,
+            effect_is_alt=alt,
+            verdicts=None if verdicts is None else _folded_verdicts(
+                keys, _verdict_column(sites, order, verdicts), key_at
+            ),
         )
-        table = cls(keys, target, axis, swaps, n_axes=len(axes), keep_unmatched=keep_unmatched)
         hashed = int(hash_tagged(keys.values).sum())
         log.info(
             "Pass 2 lookup: %d variant keys, %d of them hashed and matched on the full key, "
@@ -510,6 +571,20 @@ class RouteTable:
 
     def __len__(self) -> int:
         return len(self._keys)
+
+    def entry(self, site: SourceKey) -> RouteEntry | None:
+        """The routing entry Pass 2 finds ``site``'s rows by, or None where it has none."""
+        chrom, pos, ref, alt = site
+        found, at = self._keys.find(self._keys.codec.encode([chrom], [pos], [ref], [alt]))
+        if not found[0]:
+            return None
+        place = int(at[0])
+        return RouteEntry(
+            int(self._target[place]),
+            0 if self._axis is None else int(self._axis[place]),
+            bool(self._swaps[place]),
+            None if self._effect_is_alt is None else bool(self._effect_is_alt[place]),
+        )
 
     def route_reader(
         self,
@@ -528,12 +603,14 @@ class RouteTable:
         """
         batches = association_batches(reader, tally)
         if batches is None:
-            return self.route_column(
-                reader.stream_associations(tally),
-                admit=admit,
-                imputation_scores=imputation_scores,
+            batches = batched(
+                reader.stream_associations(tally), rows=_RESOLVE_BATCH,
+                scores=admit is not None and imputation_scores,
             )
-        return self.route_batches(batches, admit=admit)
+        require = None if self._verdicts is None else reader_label(reader)
+        return self.route_batches(
+            declared_batches(batches, reader_declaration(reader), require=require), admit=admit
+        )
 
     def route_column(
         self,
@@ -568,6 +645,8 @@ class RouteTable:
         """
         collected = _Collected(self._n_axes, self._keep_unmatched)
         for batch in batches:
+            if self._verdicts is not None:  # a 0.4.0 table: each row says its own (#517)
+                batch = said_declarations(batch, "this batch's reader")
             if admit is not None and len(batch):
                 batch = batch.take(_admitted(admit, batch))
             if len(batch):
@@ -582,6 +661,8 @@ class RouteTable:
             position = _empty_index()
         else:
             matched, place = self._keys.find(self._keys.codec.encode(chroms, poss, refs, alts))
+            if self._verdicts is not None:
+                matched &= self._admitted(batch, matched, place)
             position = place[matched]
         z = batch.z.astype(np.float32)
         se = batch.se.astype(np.float32)
@@ -621,6 +702,86 @@ class RouteTable:
             collected.add_placed(
                 axis_id, (target[on_axis], z[on_axis], se[on_axis], eaf[on_axis])
             )
+
+
+    def _admitted(
+        self, batch: AssociationBatch, matched: np.ndarray, place: np.ndarray
+    ) -> np.ndarray:
+        """The matched rows whose own declaration admits the site their key routes (#517).
+        A row its declaration drops is left unmatched, to be counted under its own
+        reason; a row whose reader does not say its declaration, or whose declaration
+        Pass 1 never read at its site, is refused: no row takes another's verdict."""
+        def key(row: int) -> str:
+            chrom, pos = batch.chromosome[row], batch.position[row]
+            return raw_site_key((chrom, pos, batch.ref[row], batch.alt[row]))
+
+        at = np.flatnonzero(matched)
+        said = np.where(np.asarray(batch.declared)[at], ADMITS[True], ADMITS[False])
+        verdict = self._verdicts[place[at]] if self._verdicts is not None else said
+        admits = (verdict & said) != 0
+        unread = ~admits & ((verdict & (said << 2)) == 0)
+        if unread.any():
+            row = int(at[np.flatnonzero(unread)[0]])
+            raise ValueError(
+                f"{key(row)}: no source was read under this row's declaration at its site "
+                "in Pass 1, so it has no verdict of its own; Pass 1 and Pass 2 read one "
+                "declaration per row (spec §4.0, #517)"
+            )
+        kept = matched.copy()
+        kept[at[~admits]] = False
+        return kept
+
+
+def _verdict_column(
+    sites: Sequence[SourceKey], order: np.ndarray, verdicts: Callable[[SourceKey], int]
+) -> np.ndarray:
+    """Each table position's site's verdicts (`declaration_verdicts`), in key order."""
+    return np.fromiter(
+        (verdicts(sites[i]) for i in order.tolist()), dtype=np.uint8, count=len(order)
+    )
+
+
+def _folded_verdicts(
+    keys: _KeyIndex, column: np.ndarray, key_at: Callable[[int], bytes]
+) -> np.ndarray:
+    """``column`` with each Routing Key's verdicts combined across its spellings (#517).
+
+    Two sites one key spells after case folding are one entry to a lookup, which finds
+    either; each declaration's verdict is the union of theirs, so the row's own verdict
+    does not depend on which is found. One spelling that admits a declaration and another
+    that drops it cannot both stand: refused, as `_refuse_folded_conflicts` refuses two
+    places."""
+    for group in _folded_groups(keys):
+        combined = int(np.bitwise_or.reduce(column[group]))
+        if (combined & ADMITS[True]) and (combined & DROPS[True]) or (
+            (combined & ADMITS[False]) and (combined & DROPS[False])
+        ):
+            key = key_at(int(group[0])).decode()
+            raise ValueError(
+                f"source key {key} has conflicting verdicts after case folding: one spelling "
+                "admits a declaration another drops (spec §4.0, #517)"
+            )
+        column[group] = combined
+    return column
+
+
+def _folded_groups(keys: _KeyIndex) -> Iterator[np.ndarray]:
+    """The table positions of each Routing Key two or more entries spell: adjacent equal
+    integers that spell their alleles exactly, and, within a run of equal hashed integers,
+    the entries whose full keys are equal."""
+    values = keys.values
+    same = np.flatnonzero(values[1:] == values[:-1])
+    for run in np.split(same, np.flatnonzero(np.diff(same) != 1) + 1):
+        if not len(run):
+            continue
+        at = np.arange(int(run[0]), int(run[-1]) + 2)
+        if not hash_tagged(values[at[:1]])[0]:
+            yield at
+            continue
+        by_key: dict[bytes, list[int]] = {}
+        for position, key in zip(at.tolist(), keys.full_keys(at), strict=True):
+            by_key.setdefault(key, []).append(position)
+        yield from (np.asarray(group) for group in by_key.values() if len(group) > 1)
 
 
 def _in_key_order(

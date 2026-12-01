@@ -127,16 +127,14 @@ def test_dosages_give_pearson_r_of_the_dosages(tmp_path: Path) -> None:
     reader.close()
     assert np.abs(held - np.rint(held)).max() > 0.1, "the fixture must hold fractional dosages"
     opengwasdb.ld.build(made.inputs(pgen), tmp_path / "store")
-    sign = made.a1_signs()[rows]
-    expected = np.corrcoef(held) * sign[:, None] * sign[None, :]
+    # A build signs r for ALT, which the dosages count (LD Store 0.3.0): no sign to apply.
+    expected = np.corrcoef(held)
     ours = made.stored_r(tmp_path / "store", rows)
     pos = v.pos[rows]
     near = np.abs(pos[:, None] - pos[None, :]) <= 3_000_000
     assert np.abs(ours[near] - expected[near]).max() <= made.HALF_STEP + made.SLACK
     assert (
-        np.abs(
-            expected[near] - np.corrcoef(calls)[near] * (sign[:, None] * sign[None, :])[near]
-        ).max()
+        np.abs(expected[near] - np.corrcoef(calls)[near]).max()
         > 0.01
     )
 
@@ -256,7 +254,7 @@ def test_a_variant_the_covariates_span_is_dropped_and_counted(tmp_path: Path) ->
     assert provenance["variants_dropped"]["zero_variance"] == 1
     assert provenance["n_variants"] == int(passing.sum()) - 1
     reader = StoreReader.open(tmp_path / "s")
-    assert reader.rows_of(made.alids([row]))[0] == -1
+    assert reader.rows_of(made.cpras([row]))[0] == -1
 
 
 def test_flat_is_a_float_error_bar_not_a_variance_floor() -> None:

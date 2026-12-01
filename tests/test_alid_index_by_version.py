@@ -48,7 +48,7 @@ def test_a_0_3_0_release_missing_its_sidecar_is_refused(dense_store_path, missin
     for name in names:
         (dense_store_path / name).unlink()
     refused = FileNotFoundError if missing != "all" else MissingAlidIndex
-    with pytest.raises(refused, match="ALID sidecar is incomplete|carries an ALID index"):
+    with pytest.raises(refused, match="ALID sidecar is incomplete|carries an? ALID index"):
         with query_store(dense_store_path) as q:
             q.phewas("1:1:A:C")
 

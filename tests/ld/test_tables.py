@@ -80,6 +80,7 @@ def build_inputs(**overrides: Any) -> opengwasdb.ld.BuildInputs:
         "genotype_source": "gnomAD v3.1.2 HGDP+1kG",
         "r_scale": 511,
         "t_partner": 0.01,
+        "byte_genome": Path("GRCh38.primary.bytes"),
     }
     return opengwasdb.ld.BuildInputs(**{**fields, **overrides})
 
@@ -140,6 +141,8 @@ def test_the_cli_refuses_a_build_it_cannot_run(capsys: pytest.CaptureFixture[str
         "511",
         "--t-partner",
         "0.01",
+        "--byte-genome",
+        "g.bytes",
     ]
     status = cli.main([*argv, "--ancestry", "EUR", "--genotype-source", "g"])
     assert status == 2
@@ -161,7 +164,7 @@ def test_the_cli_reports_each_rule_and_fails_on_any_finding(
 
 BUILD_ARGS = ["build", "out", "--pgen", "x.pgen", "--keep", "k", "--pcs", "p.eigenvec"]
 BUILD_ARGS += ["--pc-source", "s", "--panel-id", "p", "--ancestry", "EUR", "--genotype-source", "g"]
-BUILD_ARGS += ["--r-scale", "511", "--t-partner", "0.01"]
+BUILD_ARGS += ["--r-scale", "511", "--t-partner", "0.01", "--byte-genome", "g.bytes"]
 
 
 def test_the_cli_s_defaults_are_build_inputs_own(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -178,6 +181,7 @@ def test_the_cli_s_defaults_are_build_inputs_own(monkeypatch: pytest.MonkeyPatch
         genotype_source="g",
         r_scale=511,
         t_partner=0.01,
+        byte_genome=Path("g.bytes"),
     )
     assert seen == [expected]
 

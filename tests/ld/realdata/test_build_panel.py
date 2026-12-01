@@ -75,7 +75,7 @@ def section_3_conversion(source: Path, out: Path) -> list[str]:
     script spells it, so the flags live in one place."""
     if str(SCRIPTS) not in sys.path:
         sys.path.insert(0, str(SCRIPTS))
-    from test_panel.tools import conversion_args
+    from opengwasdb.ld.build.conversion import conversion_args
 
     args: list[str] = conversion_args(source, eur_keep(), out)
     return args
@@ -93,6 +93,10 @@ def v2_slice(name: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
             plink2("--pfile", wide, *NARROW, "--make-pgen", "pvar-cols=filter", "--out", out)
         _SLICES[name] = out
     return _SLICES[name]
+
+
+#: The installed GRCh38 Byte Genome (#517's core slice), which every build forms CPRAs against.
+GRCH38_BYTES = Path("/data/opengwasdb/reference/grch38/GRCh38.primary.bytes")
 
 
 def pvar_rows(path: Path) -> list[list[str]]:
@@ -113,6 +117,7 @@ def inputs(
         genotype_source=source,
         r_scale=r_scale,
         t_partner=0.01,
+        byte_genome=GRCH38_BYTES,
         k=10 if pcs else 0,
         info_min=None,
     )

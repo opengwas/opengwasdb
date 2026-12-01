@@ -32,8 +32,10 @@ field is recorded in the store's provenance (`ld-store.md` §7).
 | `r_scale` | int | — | the scale of the store's encoding of r, r̂ = code / r_scale, a whole number from 1 to 32767 (`ld-store.md` §3): 511 for the HGDP+1kGP panels, 2047 for UK Biobank EUR (ADR 0090). There is no default: a build without one is refused, naming it. Provenance records it as `encoding.r_scale` |
 | `k` | int | 10 | the target: the first `k` PCs the PC Check keeps are regressed out (§8). If fewer survive, the build uses those. Provenance records it as `k_target` |
 | `k_min` | int | 5 | the fewest kept PCs a build accepts; below it the build is refused, naming the dropped PCs (§8). Provenance records it, and `k`, the number used, which is t_far's k. It applies only when PCs are used: with `k` = 0 no PC File is read, nothing is refused for want of PCs, and provenance records k = 0 and `k_min` as null |
-| `mac_min` | int | 20 | the minor allele count floor (§6) |
+| `mac_min` | int | 20 | the minor allele count floor (§6), on the autosomes and X |
+| `mac_min_haploid` | int | 10 | the minor allele count floor on Y and MT, where every sample carries one copy (§6; owner, 28 November 2026, #519 D6). Provenance records it in `variant_filters.ploidy` |
 | `info_min` | float or None | 0.8 | the INFO floor (§6); None for a sequenced panel, explicitly |
+| `pc_check_from` | path or None | None | the ancestry's main Store, LD or Genotype, whose passed PC Check a build of Y or MT alone records in place of running one (§8; owner, 29 November 2026, ADR 0109 D5). Refused at k = 0, and on any build but one of exactly Y or exactly MT (X alone included) |
 | `t_partner` | float | — | **From format 0.2.0**, the r² a pair within `near_bp` (3 Mb) must reach to be in the store's **Partner Rows**: the **Partner Threshold** (`ld-store.md` §5, §7; `docs/spec/partner-rows.md` §3). There is no default: a build without one is refused, naming it. It MUST be ≤ t_far, and a build given a larger one is refused, naming both values. 0.01 for the five HGDP+1kGP panels; 0.001 for UK Biobank EUR, where it equals t_far. Provenance records it as `t_partner` |
 
 There is **no call-rate field**: genotypes must be complete (§7). A missing call is a refusal,
@@ -69,11 +71,24 @@ A build reads PLINK 2 pgen filesets only (ADR 0088, decision 1).
   pgen holds them.
   A record with `*`, a symbolic allele or `.` is refused.
 - **Chromosome names.** `#CHROM` is mapped to the engine's labels: a leading `chr` (any case) is
-  removed; `1`–`22` are kept. **Only autosomes are built** (owner, 8 November 2026,
-  epic opengwas/ogld#1). A record on `X`, `Y`, `XY`, a PAR, `M`/`MT` (or plink2's codes `23`–`26`) is refused,
-  naming the chromosome. The reason: a male's X and Y genotypes are hemizygous, and the diploid
-  dosage model has no rule for coding them, and the HGDP+1kGP psam files carry no sex to apply one.
-  `ld-store.md` already names `X`, `Y` and `MT`, so the format is ready when the owner rules.
+  removed; `1`–`22`, `X` (and `23`), `Y` (and `24`) and `MT` (`M`, `26`) are built
+  ([ADR 0109](../adr/0109-x-y-and-mt-in-ld-references.md), superseding ADR 0088 decision 9). A
+  pseudoautosomal label — plink's `XY` or numeric `25`, plink2's `--split-par` `PAR1`/`PAR2` — is
+  refused, naming the record: **a PAR variant is kept on `X`** with its X position. Any other label
+  is refused.
+- **Ploidy.** Each record's copies per sample come from its position
+  (`opengwasdb.variants.ploidy`): two in everyone on an autosome and in X's PARs (GRCh38 PAR1
+  X:10,001–2,781,479, PAR2 X:155,701,383–156,030,895); outside them on X two in a female and one in
+  a male; one in everyone on MT; one on Y, which **MUST** be built from a keep file of males only
+  (an LD Store has one sample axis). A one-copy sample MUST hold dosage 0 or 2 — it is written as a
+  homozygote, the 0/2 coding the owner ruled (D1) — and any other dosage is refused, naming the
+  record and the sample. r is computed on those dosages unchanged; the MAC filter and
+  `a1_frequency` count alleles over the samples' copies (a male's X ALT counts once). A Y PAR
+  position is refused (the PAR is kept on X). The PCs stay autosomal: the PC Check scans the
+  autosomes only (D5).
+- **Sex.** X outside the PARs and Y need every kept sample's sex, from a psam `SEX` column (`1`
+  male, `2` female); a sample with none (`0`, `NA`), or two psams that disagree, is refused,
+  naming it. Convert with plink2 `--update-sex` (§3).
 - **Columns.** The `.pvar` (plain, or zstd-compressed as plink2's `.pvar.zst`) MUST have
   `#CHROM POS ID REF ALT FILTER`, found by name, with one record per pgen variant; INFO is read
   only when `info_min` is set (§6). The FILTER column MUST be present even when every value is
@@ -105,6 +120,22 @@ plink2 --bcf hgdp1kgp_chr22.filtered.SNV_INDEL.phased.shapeit5.bcf \
 ```
 
 Use `--vcf` for a `.vcf.gz`. Without `dosage=`, plink2 imports GT as hard calls.
+
+**X** ([ADR 0109](../adr/0109-x-y-and-mt-in-ld-references.md) D3) is converted in three steps
+(`opengwasdb.ld.build.conversion.x_steps`), since plink2 refuses a chrX source holding PAR
+variants without `--split-par`:
+
+```bash
+plink2 --bcf chrX.bcf --keep K --update-sex sex.tsv --split-par hg38 \
+       --max-alleles 2 --set-all-var-ids '@:#:$r:$a' --new-id-max-allele-len 1000 \
+       --make-pgen pvar-cols=filter --out P.x1
+plink2 --pfile P.x1 --set-invalid-haploid-missing --make-pgen pvar-cols=filter --out P.x2
+plink2 --pfile P.x2 --merge-par --make-pgen pvar-cols=filter --out P
+```
+
+A male's heterozygote is set missing while the PARs are split off, so only one outside them is
+(and the build then refuses it, §7); `--merge-par` puts the PARs back on `X` with their X
+positions, so the build never sees a `PAR1`/`PAR2` label (§2).
 
 **Imputed VCF** (dosages): add `dosage=DS` (Minimac's DS; `dosage=HDS` for phased dosages) and
 keep INFO, `--make-pgen pvar-cols=filter,info`. plink2 regenerates hard calls from the dosages; the
@@ -164,17 +195,32 @@ outside the Test Panel.
 Applied in this order on the keep-file samples; a dropped variant is counted under the first one
 it fails, in `variants_dropped.<reason>`. Every setting is in `variant_filters` (`ld-store.md` §7):
 `filter` (`["PASS", "."]`), `mac_min`, `info_min` (null when none was applied), and
-`autosomes_only`, for §2's chromosome rule, which refuses a record rather than drop it.
+`autosomes_only`, true when the Variant Set is the autosomes alone. A build that holds X, Y or MT
+records `autosomes_only` false and a `ploidy` object (`ld-store.md` §7).
 
 | order | filter | default | reason recorded |
 |---|---|---|---|
 | 1 | FILTER is `PASS` or `.` | always | `filter` |
-| 2 | MAC ≥ `mac_min`, counted on the kept samples | 20 | `mac` |
+| 2 | MAC ≥ `mac_min` (`mac_min_haploid` on Y and MT), counted over the kept samples' allele copies (§2, Ploidy) | 20 (10) | `mac` |
 | 3 | INFO > `info_min`, from the pvar INFO subfield `R2` (Minimac) or `INFO` (IMPUTE); a pgen with neither, with `info_min` set, is refused; with both, refused | 0.8, or None | `info` |
 | 4 | nonzero genotype variance on the kept samples (after PC Adjustment, nonzero residual variance: a residual sum of squares above 10⁻¹² of the centred dosages', judged once the PC Check has chosen the covariates, so after filter 5) | always | `zero_variance` |
-| 5 | one record per ALID: of a reversed-indel pair, the record whose REF the ALID spells first | always | `duplicate_reversed_indel` |
+| 5 | each record's CPRA, formed by `to_cpra` against `BuildInputs.byte_genome` with the pvar's REF declared; one record per CPRA | always | `ref_mismatch`, `off_sequence`; two records of one CPRA are refused |
 
 Biallelic records are the conversion's job (§3). There is no call-rate filter (§7).
+
+**The CPRA (filter 5; LD Store 0.3.0, #462, ADR 0111).** A build keys each record by its CPRA:
+`to_cpra` (SNVs in bulk by `to_cpra_snvs`) against the GRCh38 Byte Genome named by
+`BuildInputs.byte_genome` (`--byte-genome`, no default), the pvar's REF the declared reference,
+so the record's ALT is the CPRA's ALT and the pgen's ALT dosages give r for ALT with nothing
+negated; `alt_frequency` is the ALT count over the kept samples' allele copies. A record whose REF
+the genome does not carry is dropped as `ref_mismatch`, one whose span leaves the genome's A, C,
+G, T as `off_sequence`; an indel is left-aligned. An insertion and a deletion at one position are
+two CPRAs, so filter 5's reversed-indel rule below retires; two records that form one CPRA (a
+duplicated record, or one indel spelt two ways) are refused as a malformed input, naming both.
+The build records the genome's sequence digest in `cpra_normal_form` (ld-store §7). On HGDP+1kGP
+EUR chr22 it keeps 120,713 variants where the sorted build kept 119,632: the 1,081 deletions the
+reversed-indel rule dropped. The rest of this section is the rule of the sorted builds, LD Store
+0.1.0 and 0.2.0.
 
 **Reversed indels (filter 5).** An insertion and a deletion at one position form one ALID, because
 the ALID sorts its alleles: `T/TA` and `TA/T` are both `22:16029124:T:TA`, with opposite
@@ -243,6 +289,22 @@ it holds no missing or unphased call (§10).
 The builder runs the PC Check on every PC File before PC Adjustment, so it judges any PC File,
 whatever made it (ADR 0088, decision 5). It asks whether a PC is a **local** axis, one stretch
 of genome such as an inversion or the MHC, rather than ancestry.
+
+**A build of Y or MT alone borrows the check** (owner, 29 November 2026; ADR 0109, D5). It has no
+autosomal window, so the check cannot run on it: a real EUR Y build was refused, "the PC Check
+found no 4 Mb window". Given `pc_check_from`, the ancestry's main Store, such a build runs no
+check: it regresses out the covariates that Store's check chose, read from its own PC File, and
+records that check and the Store it came from (`ld-store.md` §7, `adjustment.pc_check_from`).
+It is refused, naming the field, when the main Store's `adjustment.pc_file.sha256`,
+`adjustment.k_target`, `adjustment.k_min` or `panel.ancestry` is not this build's; and refused
+when that Store ran no check (k = 0, or an import), when its recorded check did not pass (fewer
+than `k_min` PCs kept, or covariates other than the first up to `k_target` kept), and when its
+check is itself borrowed. "Passed" is the check's own rule (`pc_check.choose`): at least `k_min`
+PCs kept, the covariates the first up to `k_target` of them. Only a Variant Set of exactly Y or
+exactly MT borrows: any other, X alone included, runs its own check and is refused a borrowed
+one. On real EUR (29 November 2026), a Genotype Store of chr22 alone at k = 10
+passed the check over 21 windows, dropping no PC, and the EUR Y Store (264 males, 905 variants)
+borrowed it.
 
 **The rule** (the owner's, 7 November 2026). PC j is local, and dropped from the covariates,
 when all three hold:
@@ -417,7 +479,36 @@ pruning window. The regions also define "outside the excluded regions" for ogld#
   (`$OPENGWASDB_LD_PCS`) and, beside it, the PC Check's JSON report, which names that file by its
   root variable and its SHA-256; declared source "scripts/ld/make_pcs.py on HGDP+1kGP v2" with its
   commit.
-- **Conversion:** §3's BCF command, one fileset per chromosome.
+- **Conversion:** §3's BCF command, one fileset per chromosome (`scripts/ld/build_hgdp1kgp.py`),
+  X from v2's PAR1, non-PAR and PAR2 BCFs concatenated, by §3's three X steps with
+  `--update-sex`. On EUR's PAR1 BCF every one of its 102,148 records is kept on `X` with its X
+  position, and its males' PAR heterozygotes are kept.
+- **Y and MT** (ADR 0109, decision 13): v2 has neither, so they come from gnomAD v3.1.2's unphased
+  callset, which has missing calls (§7). One owner converts both, `opengwasdb.ld.build.haploid`,
+  run as `opengwasdb ld convert Y|MT --source S --keep K --out P --panel A [--sex F]`
+  (`scripts/ld/build_hgdp1kgp.py` and opengwasdb-stores call it). plink2 converts every record
+  with §3's command; the owner's rule is applied to those calls; a second plink2 pass writes the
+  kept variants and samples, with `--geno 0 --mac 10` again, and must keep exactly what the rule
+  kept. No value is filled in. The fileset's samples are its effective keep, `P.keep`, which the
+  Y or MT Store is built with; every step's drops are in its conversion record beside the
+  fileset (`opengwasdb.ld.build.haploid`), whose counts and hashes reach the built Store's
+  provenance (`variant_filters.ploidy.conversions`, ld-store §7).
+  A build of a Y or MT fileset with no conversion record beside it is refused, naming the file,
+  and so is a build of a converted fileset with other samples than its effective keep.
+  - **Y**: `chrY.vcf.bgz`, the keep file's males by the sex file (a kept sample of unknown sex
+    is refused), with `--update-sex` and `--set-invalid-haploid-missing`, so a heterozygous male
+    call is missing. Then, in this order (owner rulings of 28 November 2026): the universe is the
+    PASS sites with MAC ≥ 10 (the minor haploid count) across all those males; a site missing in
+    more than 5% of them is dropped; a male missing more than 2% of the remaining sites is
+    dropped; then complete variants with MAC ≥ 10 over the males kept. plink2's `--geno`/`--mind`
+    cannot do this, since `--mind` runs first. EUR: 905 variants from 264 of 333 males.
+  - **MT**: haploid hard calls from the sparse MatrixTable's reads (`export_mt_dense_vcf.py`,
+    then `opengwasdb ld mt-calls`): ALT at alt fraction ≥ 0.95, REF at ≤ 0.05, at depth ≥ 10; a
+    reference block of depth ≥ 10 is REF; any other entry is missing. A record whose FORMAT lacks
+    `GT`, `AD` or `DP` is refused, naming it. 949 of the callset's 4,151
+    samples have no chrM call at all (`samples_without_any_call`, beside the calls), so MT's keep
+    is the keep file less them; then complete variants with MAC ≥ 10. EUR: 94 variants from 514
+    samples.
 
 ## 11. The Test Panel
 
@@ -439,7 +530,7 @@ reads it.
 ## 12. Published LD import inputs
 
 `opengwasdb ld import OUT --work WORK --metadata metadata.json --variants variants.tsv.bgz
---chain hg19ToHg38.over.chain.gz --fasta GRCh38.fa.gz` imports Pan-UKB EUR
+--chain hg19ToHg38.over.chain.gz --byte-genome GRCh38.primary.bytes` imports Pan-UKB EUR
 (ADR 0101). Its dependencies are `opengwasdb[ld-import]`, not Hail. The fixed source is
 `https://pan-ukb-us-east-1.s3.us-east-1.amazonaws.com/ld_release/UKBB.EUR.ldadj.bm`.
 
@@ -453,16 +544,29 @@ reads it.
   Chromosomes are contiguous, as in Hail's locus-keyed export, so planning
   holds only one chromosome's row objects at a time; duplicate global indices
   and a chromosome returning after it closed are refused.
-- `--chain` maps GRCh37 to GRCh38. REF and ALT are reverse-complemented on
-  negative-strand mappings, and REF must match the chromosome in `--fasta`
-  (plain or gzip). Unmapped/ambiguous loci, chromosome/strand or allele-span
-  failures, allele mismatch/identity, invalid frequency (the AF oriented to A1 and
-  cast to the store's float32 is not both finite and inside (0, 1)) and every member of
-  an identity collision are dropped under named loss classes, as in opengwas/ogld#89.
+- **Chromosomes:** the autosomes and X, whose Pan-UKB LD is non-PAR ([ADR 0109](../adr/0109-x-y-and-mt-in-ld-references.md),
+  decision 11); any other is refused, naming the file. X is recorded with the 0/2 male coding and
+  its evidence (`variant_filters.ploidy.male_x_coding_evidence`, ld-store §7). An X variant that
+  lifts into a GRCh38 PAR is dropped under the loss class `liftover_into_par`: its r is
+  hemizygous in males and is never put on a diploid PAR variant.
+- `--chain` maps GRCh37 to GRCh38, each row by its REF span (`opengwasdb.variants.span_lift`,
+  ADR 0108 §3; #462): an indel by `project_indel_span` (both ends in one chain block, re-anchored
+  on a `-` block, REF checked, left-aligned), an SNV or substitution by `span_in_one_block`, its
+  alleles reverse-complemented on a `-` block, then `to_cpra` with Pan-UKB's REF declared, both
+  against the Byte Genome `--byte-genome` names (opened and verified once per import). Losses,
+  each counted under its name: a span any base of which several chains place
+  (`liftover_ambiguous`, never settled by the highest-scoring chain); a span the
+  chain does not hold in one block (`lift_unmapped`), on a non-primary contig
+  (`lift_off_primary`), whose projected REF GRCh38 does not carry (`lift_reference_mismatch`) or
+  off the genome's A/C/G/T (`allele_not_reference`); one landing on another chromosome
+  (`liftover_other_chromosome`); an invalid frequency (the AF, ALT's, cast to the store's float32
+  is not both finite and inside (0, 1)); and every member of a CPRA collision
+  (`liftover_identity_collision`), as in opengwas/ogld#89. The CPRA's ALT is Pan-UKB's ALT, so AF
+  and r are for ALT as published.
 - A non-finite or non-positive covariance diagonal drops its variant, counted
-  separately. Surviving covariance is divided by sqrt(C_ii C_jj), then signed
-  with `opengwasdb.variants.sorted_spelling.sorted_identity`. The existing writer alone quantises at ×2047
-  and emits Near Band, Far Pairs, Partner Rows and the ALID companion.
+  separately. Surviving covariance is divided by sqrt(C_ii C_jj), for ALT as published,
+  and negated nowhere. The existing writer alone quantises at ×2047 and emits Near Band, Far
+  Pairs, Partner Rows and the key companion, at LD Store format 0.3.0 (ADR 0111).
 - The largest complete target radius is measured after liftover per
   chromosome; the store records their minimum, and provenance records all
   radii. A radius no larger than the mandatory Near Band is refused.
@@ -496,7 +600,8 @@ reads it.
   error after the connect leaves it in use and the attempt is retried. If every
   address is dead and none has answered, the dead marks are cleared. TLS connects to the chosen address but verifies the
   bucket's hostname.
-- `WORK` is exclusively locked and pins the metadata, TSV, chain and FASTA by
+- `WORK` is exclusively locked and pins the metadata, TSV, chain and Byte Genome (its sidecar,
+  which records the data file's SHA-256 and sequence digest) by
   SHA-256, the radius target and displaced cap, plus the supplied ledger's SHA-256 and the output path. Repeat the same command to resume. A complete
   single-chromosome store in WORK is the checkpoint; an unfinished chromosome
   is rebuilt, never finished over. Retained input parts are re-hashed; deleted
@@ -534,6 +639,33 @@ reads it.
   store is validated and atomically renamed to OUT, which must not exist.
   WORK and OUT must be on the same filesystem. Keep WORK until publication
   succeeds; afterwards its staging stores may be removed without harming OUT.
+- `--join-onto STORE` joins the import onto a published or joined LD Store, read only, into
+  a new Store at OUT holding that Store's chromosomes and the imported ones (owner, 29 November
+  2026: Pan-UKB EUR's X onto the published autosomes; ADR 0109, decision 11). Before anything
+  is planned, STORE is judged by the join's own rule against what the import writes: its
+  `reference_assembly`, `panel.n`, `adjustment.k`, `encoding.r_scale`, `adjustment.covariates`,
+  `encoding`, `near_bp`, `t_far`, `t_partner`, `panel`, `adjustment` and `source.kind` must be
+  the import's, and its `variant_filters` may differ only as below; each mismatch is refused
+  naming the field (a `variant_filters` sub-field included) and both values; an imported
+  chromosome STORE already holds is refused. Every chromosome is imported at STORE's `far_bp`,
+  not at its own radius, and one whose radius falls short is refused (one far_bp per store).
+  STORE's path and `provenance_sha256` join WORK's identity. The join reads STORE's closed
+  chromosomes, several to one store, copying their variant rows and hard-linking their
+  component files into directories it makes new, at the default mode: no directory mode is
+  copied and no linked file is `chmod`-ed, so a retry can remove a failed join's output and
+  STORE's modes and bytes never change. A symlink in a source, file or directory, is refused by
+  path, and a directory the join cannot read raises rather than being skipped. A refusal names
+  which side holds which value ("the Store has 10, the import 20"). STORE and OUT must be on one
+  filesystem. A
+  closed store's `variant_filters` may differ from the joined one only in `autosomes_only` and
+  in `ploidy`'s `chromosomes`, and only as the chromosomes held say (a store of the autosomes
+  alone has no `ploidy` and says true; one with a `ploidy` says false), so the autosomes'
+  `autosomes_only` true joins X's `ploidy`; the
+  joined record is over every chromosome held, and `provenance.ploidy` holds it to the store.
+  The joined provenance keeps STORE's `source.sha256` and `source.description` and adds the
+  import's: per-chromosome radii and losses merged, a pin or setting whose value differs keyed
+  `<key>:<chromosomes>` (such as `variants:X`), and `joined_onto`, STORE's `provenance_sha256`
+  and chromosomes. `variants_dropped` and the counts are STORE's plus the import's.
 
 Provenance records `source.kind = ld_matrix`. Its `source.description` is a
 JSON object naming the source URL, licence, producer commit, transformation,

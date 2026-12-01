@@ -147,7 +147,7 @@ recorded in these places:
 - `_Pass.unreadable`, behind the fold that reports an undecodable plane as an
   error. That fold is the first reader, or `side_tables.eaf_exceptions`, which
   reports every band it measured that could not be decoded.
-- `_contained`, where a rule raises `Skip` before reporting anything. Six do:
+- `_contained`, where a rule raises `Skip` before reporting anything:
   - `associations.eaf_range`, "no frequencies": the component has no `eaf`
     plane and no reference panel.
   - `by_variant.present`: a format 0.1.0 Ragged component without the
@@ -166,6 +166,19 @@ recorded in these places:
     this package reads, so no position can be judged against a gap table (#410).
     A release on another readable assembly is declined by its `when`: GRCh38 is
     the only assembly with a table. No rule runs after it.
+  - `variant_table.ref_alt`, "not run": `validate` was given no Byte Genome
+    (`--byte-genome`), which spec §20.0a records as not run, never a pass (#517).
+    `variant_table.indel_left_aligned` runs exactly when it does, so it is skipped
+    behind it.
+  - `variant_table.indel_left_aligned`: the release's indel rows were not listed by
+    `variant_table.cpra_shape`, the read that finds them. No rule runs after it.
+  - `variant_table.rsid_alias_index`: alias membership cannot be judged after the
+    integer index rule has reported a fault in the readable index (#525).
+    `variant_table.rsid_dbsnp` needs both indexes. When the alias rule runs alone,
+    it reports malformed integer indexes and integer indexes that name different
+    rsids than the Variant Table.
+  - `variant_table.rsid_dbsnp`, "not run": `validate` was given no derived dbSNP table
+    (`--dbsnp`), as above (#524). No rule runs after it.
 
 A `when` that declines a target records no skip: the target is not one the rule
 judges. `fidelity.source` is stopped only by a failure, not by a skip. A

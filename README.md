@@ -38,7 +38,7 @@ version**, noted by its `changelog.d/` fragments.
 
 `pip install opengwasdb` installs the library and CLI on Linux; see
 [docs/install.md](./docs/install.md). [docs/getting-started.md](./docs/getting-started.md)
-builds, validates and queries a tiny Store Release.
+builds, validates and queries a tiny Store Release, and spells your variants as a Store would (`opengwasdb to-cpra`).
 
 ## Development
 
@@ -47,9 +47,9 @@ All Python dependencies and native tooling (bcftools) are managed by
 fresh checkout needs only Pixi installed:
 
 ```bash
-pixi run -e dev test        # pytest
-pixi run -e dev lint        # ruff check .
-pixi run -e dev typecheck   # mypy opengwasdb
+pixi run -e dev test
+pixi run -e dev lint
+pixi run -e dev typecheck
 ```
 
 For a script or REPL, use `pixi run -e dev python` rather than invoking a bare interpreter.

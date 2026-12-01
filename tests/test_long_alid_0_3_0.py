@@ -97,7 +97,8 @@ def test_lookup_and_phewas_by_a_long_alid_return_its_row_without_pysam(
     tmp_path: Path, layout: str
 ) -> None:
     store = LAYOUTS[layout](tmp_path)
-    assert json.loads((store / "manifest.json").read_text())["format_version"] == "0.3.0"
+    stamp = "0.3.1" if layout.startswith("hybrid") else "0.3.0"
+    assert json.loads((store / "manifest.json").read_text())["format_version"] == stamp
     found = _probe(store)
     assert found.pop("pysam") is False
     rows = {alid: found[alid]["lookup"][0] for alid in LONG_ALIDS}

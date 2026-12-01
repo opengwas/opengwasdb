@@ -33,7 +33,7 @@ from collections.abc import Generator, Iterable, Iterator, KeysView, Sequence
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from typing import TextIO
+from typing import ClassVar, TextIO
 
 from opengwasdb.model.enums import StoredEffectScale
 from opengwasdb.readers import interface
@@ -640,7 +640,10 @@ def _variants_of(
         if position is None or identity_allele(ref) == identity_allele(alt):
             continue
         rsid = id_field if id_field.startswith("rs") else ""
-        yield SourceVariant(chromosome=chrom, position=position, ref=ref, alt=alt, rsid=rsid)
+        # GWAS-VCF's REF column is the genome's reference by the format (spec §4.0).
+        yield SourceVariant(
+            chromosome=chrom, position=position, ref=ref, alt=alt, rsid=rsid, declared=True
+        )
 
 
 @dataclass(frozen=True)
@@ -672,6 +675,9 @@ class GwasVcfReader:
     file's own assembly, and Variant Routing lifts them.
     """
 
+    #: Whether the source declares every row's `ref` the reference (`reader_declaration`,
+    #: #517): GWAS-VCF's REF column is the genome's reference, by the format.
+    reference_declared: ClassVar[bool] = True
     path: str | Path
     stored_effect_scale: StoredEffectScale = StoredEffectScale.SD
     liftover: object | None = None

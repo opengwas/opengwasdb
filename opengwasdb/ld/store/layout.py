@@ -67,6 +67,9 @@ from ogquery.ld.store.layout import (
     CHROMOSOME_KEYS as CHROMOSOME_KEYS,
 )
 from ogquery.ld.store.layout import (
+    CPRA_INDEX as CPRA_INDEX,
+)
+from ogquery.ld.store.layout import (
     FRAMES as FRAMES,
 )
 from ogquery.ld.store.layout import (
@@ -76,10 +79,16 @@ from ogquery.ld.store.layout import (
     PARTNERS as PARTNERS,
 )
 from ogquery.ld.store.layout import (
+    SORTED_INDEX as SORTED_INDEX,
+)
+from ogquery.ld.store.layout import (
     AlidCompanion as AlidCompanion,
 )
 from ogquery.ld.store.layout import (
     AlidPayload as AlidPayload,
+)
+from ogquery.ld.store.layout import (
+    IndexNames as IndexNames,
 )
 
 # The read side of this module is ogquery's (opengwas/ogquery#2): re-exported by name.
@@ -124,6 +133,9 @@ from ogquery.ld.store.layout import (
 )
 from ogquery.ld.store.layout import (
     file_sha256 as file_sha256,
+)
+from ogquery.ld.store.layout import (
+    index_names as index_names,
 )
 from ogquery.ld.store.layout import (
     json_bytes as json_bytes,
@@ -238,11 +250,15 @@ def alid_index(
 
 
 def put_alid_index(
-    index: zarr.Group, keys: npt.NDArray[np.uint8], rows: npt.NDArray[np.int64]
+    index: zarr.Group,
+    keys: npt.NDArray[np.uint8],
+    rows: npt.NDArray[np.int64],
+    key_column: str = SORTED_INDEX.key_column,
 ) -> None:
-    """Write the index's two arrays into the group `index`: the keys' bytes, and each entry's
-    Variant Set row (ld-store §6)."""
-    put_numbers(index, "alid", keys.reshape(-1), ALID_KEY_FILL, ALID_KEYS)
+    """Write the index's two arrays into the group `index`: the keys' bytes, under the store's
+    key column name (`alid`, or `cpra` in a CPRA store), and each entry's Variant Set row
+    (ld-store §6)."""
+    put_numbers(index, key_column, keys.reshape(-1), ALID_KEY_FILL, ALID_KEYS)
     put_numbers(index, "row", rows.astype(np.int32), ALID_ROW_FILL, ALID_ROWS)
 
 

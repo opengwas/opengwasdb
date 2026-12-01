@@ -18,14 +18,17 @@ import os
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import zarr
+from ogquery.genome import ByteGenome
 from ogquery.ld.format import Adjustment, InputError, Provenance
+from ogquery.ld.format.identity import cpra_entry
 from threadpoolctl import threadpool_limits
 
-from opengwasdb.ld.build import diagnostic, passes, pc_check, record
+from opengwasdb.ld.build import borrowed, diagnostic, passes, pc_check, record
 from opengwasdb.ld.build.variant_set import Chromosome, Pass, Settings, variant_set
-from opengwasdb.ld.format import FAR_BP, NEAR_BP, REncoding
+from opengwasdb.ld.format import FAR_BP, NEAR_BP, CpraNormalFormEntry, REncoding
 from opengwasdb.ld.store import StoreWriter
 
 
@@ -79,9 +82,19 @@ class BuildInputs:
       records it beside `k_target` and `k_min`. `k_min` applies only when PCs are used:
       with k = 0 no PC File is read, the build is not refused, and provenance records
       k = 0 and `k_min` as null.
-    - `mac_min`: the minor allele count floor, counted on the kept samples.
+    - `mac_min`: the minor allele count floor, counted on the kept samples' allele copies: a
+      male outside X's pseudoautosomal regions carries one (ADR 0109).
+    - `mac_min_haploid`: the floor on Y and MT, where every sample carries one copy: 10 by the
+      owner's ruling of 28 November 2026 (#519, D6), recorded in provenance.
     - `info_min`: the INFO floor; a pgen that carries no INFO with it set is refused,
       so a sequenced panel passes None explicitly rather than skip a filter quietly.
+    - `byte_genome`: the GRCh38 Byte Genome every record's CPRA is formed against (ADR 0108 §7),
+      with no default; its sequence digest is recorded in `cpra_normal_form` (ld-store §7).
+    - `pc_check_from`: the ancestry's main Store, whose passed PC Check a build of Y or MT alone
+      records in place of running one, regressing out the covariates it chose (ADR 0109, D5;
+      owner, 29 November 2026). Its PC File SHA-256, k, k_min and ancestry must be this
+      build's. Only a build of exactly Y or exactly MT may borrow: any other, X alone included,
+      is refused it, as is a build at k = 0.
     """
 
     pgen: tuple[Path, ...]
@@ -93,10 +106,13 @@ class BuildInputs:
     genotype_source: str
     r_scale: int
     t_partner: float
+    byte_genome: Path
     k: int = pc_check.K_TARGET
     k_min: int = pc_check.K_MIN
     mac_min: int = 20
     info_min: float | None = 0.8
+    mac_min_haploid: int = 10
+    pc_check_from: Path | None = None
 
     def __post_init__(self) -> None:
         if not self.pgen:
@@ -107,6 +123,10 @@ class BuildInputs:
         if self.k > 0 and (self.pcs is None or self.pc_source is None):
             raise InputError(
                 f"k = {self.k} needs a PC File and its declared source; only k = 0 runs without"
+            )
+        if self.pc_check_from is not None and self.k == 0:
+            raise InputError(
+                f"k = 0 regresses out no PCs, so it borrows no PC Check from {self.pc_check_from}"
             )
 
     def encoding(self) -> REncoding:
@@ -136,6 +156,17 @@ def _check_pc_counts(k: int, k_min: int) -> None:
         raise InputError(f"k_min = {k_min} cannot exceed the target k = {k}")
 
 
+def open_genome(path: Path) -> ByteGenome:
+    """The Byte Genome at `path`, checked against its sidecar (`ByteGenome.verify`) and refused
+    unless it is GRCh38's: an LD build forms its CPRAs against it, and records its digest
+    (ld-store §2, §7; ADR 0108 §7)."""
+    genome = ByteGenome.open(path)
+    if genome.assembly != "GRCh38":
+        raise InputError(f"{path} is a Byte Genome of {genome.assembly}; an LD build needs GRCh38")
+    genome.verify()
+    return genome
+
+
 @dataclass(frozen=True)
 class _Prepared:
     """What both builders read before they write: the plan, the Variant Set, the PC Check and
@@ -145,6 +176,8 @@ class _Prepared:
     found: Pass
     chosen: passes.Choice
     chromosomes: list[Chromosome]
+    #: The `cpra_normal_form` the store records: the Byte Genome's sequence digest (ld-store §7).
+    form: CpraNormalFormEntry
 
 
 def _target(out: str | os.PathLike[str], *, threads: int) -> Path:
@@ -159,12 +192,35 @@ def _target(out: str | os.PathLike[str], *, threads: int) -> Path:
 
 def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
     """The passes an LD Store and a Genotype Store build share, in their one order."""
+    genome = open_genome(inputs.byte_genome)
     plan = passes.plan(inputs.pgen, inputs.keep, inputs.pcs if inputs.k else None, inputs.panel_id)
-    settings = Settings(inputs.panel_id, inputs.mac_min, inputs.info_min, bool(inputs.k), threads)
-    found = variant_set(plan.filesets, settings, plan.samples.n)
-    chosen = passes.choose(plan, found, inputs.k, inputs.k_min)
+    lent = _borrowed(inputs, plan)
+    settings = Settings(
+        inputs.panel_id,
+        inputs.mac_min,
+        inputs.info_min,
+        bool(inputs.k),
+        threads,
+        mac_min_haploid=inputs.mac_min_haploid,
+        genome=genome,
+    )
+    found = variant_set(plan.filesets, settings, plan.sexes)
+    if lent is None:
+        chosen = passes.choose(plan, found, inputs.k, inputs.k_min)
+    else:
+        chosen = passes.lend(plan, found, lent, inputs.k, inputs.k_min)
     chromosomes = passes.drop_flat(plan, found, chosen.covariates)
-    return _Prepared(plan, found, chosen, chromosomes)
+    form = cast(CpraNormalFormEntry, cpra_entry(genome.digest()))
+    return _Prepared(plan, found, chosen, chromosomes, form)
+
+
+def _borrowed(inputs: BuildInputs, plan: passes.Plan) -> borrowed.Borrowed | None:
+    """The main Store's check, judged before the genotypes are read, when the build borrows one."""
+    if inputs.pc_check_from is None:
+        return None
+    assert plan.pcs is not None, "BuildInputs refuses a borrowed check at k = 0"
+    asked = borrowed.Asked(plan.pcs.sha256, inputs.k, inputs.k_min, inputs.ancestry)
+    return borrowed.borrow(inputs.pc_check_from, asked, inputs.panel_id)
 
 
 def build(inputs: BuildInputs, out: str | os.PathLike[str], *, threads: int = 1) -> Provenance:
@@ -202,7 +258,7 @@ def _build(inputs: BuildInputs, target: Path, threads: int, cost: record.Cost) -
     rates = passes.chance(plan, chromosomes, chosen.covariates)
     writer = StoreWriter.create(
         target,
-        variants=passes.variants_table(chromosomes),
+        variants=passes.cpra_variants_table(chromosomes),
         encoding=inputs.encoding(),
         near_bp=NEAR_BP,
         far_bp=FAR_BP,
@@ -212,16 +268,28 @@ def _build(inputs: BuildInputs, target: Path, threads: int, cost: record.Cost) -
         compress_workers=threads,
     )
     change = passes.write_ld(writer, plan, chromosomes, chosen.covariates, threads)
-    made = record.Made(found.dropped, diagnostic.pc_diagnostic(rates, plan.samples.n, k, change))
+    made = record.Made(
+        found.dropped,
+        diagnostic.pc_diagnostic(rates, plan.samples.n, k, change),
+        prepared.form,
+    )
     return writer.finish(
         record.sourced(
-            _head(inputs, plan), _adjustment(inputs, plan, chosen), made, cost.record(threads)
+            _head(inputs, plan, chromosomes),
+            _adjustment(inputs, plan, chosen),
+            made,
+            cost.record(threads),
         ),
         threads=threads,
     )
 
 
-def _head(inputs: BuildInputs, plan: passes.Plan) -> record.Head:
+def _head(inputs: BuildInputs, plan: passes.Plan, chromosomes: list[Chromosome]) -> record.Head:
+    pgens = [f.pgen for f in plan.filesets]
+    haploid = {plan.filesets[c.fileset].pgen for c in chromosomes if c.name in record.CONVERTED}
+    converted = record.conversions(pgens, haploid, plan.samples.sha256(), inputs.panel_id)
+    names = [c.name for c in chromosomes]
+    ploidy = record.ploidy_record(names, plan.sexes, inputs.mac_min_haploid, converted)
     files = [path for f in plan.filesets for path in (f.pgen, f.pvar, f.psam)]
     return record.Head(
         record.source(inputs.genotype_source, [*files, inputs.keep]),
@@ -231,7 +299,7 @@ def _head(inputs: BuildInputs, plan: passes.Plan) -> record.Head:
             "n": plan.samples.n,
             "samples_sha256": plan.samples.sha256(),
         },
-        record.variant_filters(inputs.mac_min, inputs.info_min),
+        record.variant_filters(inputs.mac_min, inputs.info_min, ploidy),
     )
 
 
@@ -245,6 +313,7 @@ def _adjustment(inputs: BuildInputs, plan: passes.Plan, chosen: passes.Choice) -
         inputs.k_min,
         (plan.pcs.sha256, inputs.pc_source),
         chosen.checked.record,
+        chosen.origin,
     )
 
 
@@ -269,7 +338,7 @@ def build_genotypes(
         chromosomes = prepared.chromosomes
         writer = SidecarWriter(
             target,
-            passes.variants_table(chromosomes),
+            passes.cpra_variants_table(chromosomes),
             chosen.covariates,
             inputs.encoding(),
             near_bp=NEAR_BP,
@@ -283,13 +352,13 @@ def build_genotypes(
                     block = prepare(
                         genotypes.rows(rows),
                         chosen.covariates,
-                        chromosome.a1_is_alt[first : first + len(rows)],
+                        chromosome.alt_sign[first : first + len(rows)],
                     )
                     writer.write(rows, chromosome.fileset, block)
         sourced = record.sourced(
-            _head(inputs, plan),
+            _head(inputs, plan, chromosomes),
             _adjustment(inputs, plan, chosen),
-            record.Made(found.dropped, None),
+            record.Made(found.dropped, None, prepared.form),
             cost.record(threads),
         )
         filesets = [fileset_record(f, f.pvar, target) for f in plan.filesets]

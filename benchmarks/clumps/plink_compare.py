@@ -45,7 +45,9 @@ def store_rows(store: str, analyses: list[dict[str, Any]], location: str,
         opened["EUR"].identity["r2"] = r2
     try:
         wanted = [ids[a["analysis"]["analysis_id"]] for a in analyses]
-        result = clumps.compute_clumps(release, opened, tiers=tiers, analyses=wanted)
+        result = clumps.compute_clumps(
+            release, opened, y_stores={}, mt_stores={}, tiers=tiers, analyses=wanted
+        )
     finally:
         clumps.close_ld_stores(opened)
     rows = []

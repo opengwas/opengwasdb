@@ -81,7 +81,7 @@ def _matches(assigned: str, ancestry: str) -> bool:
 
 def imputes_every_analysis(analyses_rows: Any) -> bool:
     """Whether the filter falls back to imputing every Analysis: no row carries an
-    `assigned_ancestry`. A splice refuses to change this (ADR 0109 §3)."""
+    `assigned_ancestry`. A splice refuses to change this (ADR 0112 §3)."""
     return not any(row.get("assigned_ancestry") for row in analyses_rows)
 
 

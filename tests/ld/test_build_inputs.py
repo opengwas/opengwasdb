@@ -14,9 +14,10 @@ from pathlib import Path
 import build_fixtures as fx
 import numpy as np
 import numpy.typing as npt
+import panel_genome
 import pytest
 import testdata
-from ogquery.ld.store import StoreReader
+from ogquery.ld.store import CpraVariants, StoreReader
 
 import opengwasdb.ld
 
@@ -95,13 +96,15 @@ def test_a_pvar_without_its_columns_is_refused(tmp_path: Path) -> None:
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
 
 
-@pytest.mark.parametrize("label", ["X", "chrX", "23", "MT", "chrY", "HLA-A"])
-def test_a_record_off_the_autosomes_is_refused(tmp_path: Path, label: str) -> None:
+@pytest.mark.parametrize("label", ["HLA-A", "chrUn_KI270302v1", "chrEBV"])
+def test_a_record_off_the_built_chromosomes_is_refused(tmp_path: Path, label: str) -> None:
+    """X, Y and MT are built with their ploidy (ADR 0109; `test_build_ploidy.py`); any other
+    label is refused, naming the record."""
     rows = chr22()
     last = int(rows[-1])
     record = fields(last)
     pgen = fx.write_fileset(tmp_path / "x", rows, lines=edited(rows, {last: [label, *record[1:]]}))
-    with pytest.raises(opengwasdb.ld.InputError, match="only autosomes") as refused:
+    with pytest.raises(opengwasdb.ld.InputError, match="autosomes, X, Y and MT only") as refused:
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
     assert record[2] in str(refused.value)
 
@@ -122,7 +125,7 @@ def test_a_chr_prefix_is_the_engine_s_label(tmp_path: Path) -> None:
     pgen = fx.write_fileset(tmp_path / "chr", rows, lines=lines)
     opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
     reader = StoreReader.open(tmp_path / "store")
-    assert (reader.rows_of(fx.alids(passing22())) >= 0).all()
+    assert (reader.rows_of(fx.cpras(passing22())) >= 0).all()
 
 
 @pytest.mark.parametrize(("ref", "alt"), [("N", "A"), ("A", "*"), ("A", "<DEL>"), ("A", ".")])
@@ -145,15 +148,15 @@ def test_lower_case_alleles_are_the_engine_s_upper_case(tmp_path: Path) -> None:
     opengwasdb.ld.build(
         fx.inputs(fx.write_fileset(tmp_path / "lower", rows, lines=lines)), tmp_path / "store"
     )
-    assert StoreReader.open(tmp_path / "store").rows_of(fx.alids([row]))[0] >= 0
+    assert StoreReader.open(tmp_path / "store").rows_of(fx.cpras([row]))[0] >= 0
 
 
-def test_two_snvs_sharing_an_alid_are_refused_naming_both(tmp_path: Path) -> None:
+def test_two_snvs_sharing_a_cpra_are_refused_naming_both(tmp_path: Path) -> None:
     rows = passing22()[:2]
     one = fields(int(rows[0]))
     lines = edited(rows, {int(rows[1]): [one[0], one[1], "copy", one[3], one[4], one[5]]})
     pgen = fx.write_fileset(tmp_path / "twice", rows, lines=lines)
-    with pytest.raises(opengwasdb.ld.InputError, match="not a reversed-indel pair") as refused:
+    with pytest.raises(opengwasdb.ld.InputError, match="one record per CPRA") as refused:
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
     assert one[2] in str(refused.value)
     assert "copy" in str(refused.value)
@@ -206,7 +209,7 @@ def test_each_dropped_record_is_counted_under_the_first_filter_it_fails(tmp_path
     assert dropped["zero_variance"] == 1
     assert dropped["info"] == 0
     assert provenance["n_variants"] == len(good) - 2
-    found = StoreReader.open(tmp_path / "store").rows_of(fx.alids([lowqual, het, int(good[2])]))
+    found = StoreReader.open(tmp_path / "store").rows_of(fx.cpras([lowqual, het, int(good[2])]))
     assert found.tolist()[:2] == [-1, -1]
     assert found[2] >= 0
 
@@ -221,8 +224,8 @@ def test_mac_is_counted_on_the_kept_samples(tmp_path: Path) -> None:
     pgen = fx.write_fileset(tmp_path / "mac", rows)
     at = opengwasdb.ld.build(fx.inputs(pgen, mac_min=mac), tmp_path / "at")
     above = opengwasdb.ld.build(fx.inputs(pgen, mac_min=mac + 1), tmp_path / "above")
-    assert StoreReader.open(tmp_path / "at").rows_of(fx.alids([row]))[0] >= 0
-    assert StoreReader.open(tmp_path / "above").rows_of(fx.alids([row]))[0] == -1
+    assert StoreReader.open(tmp_path / "at").rows_of(fx.cpras([row]))[0] >= 0
+    assert StoreReader.open(tmp_path / "above").rows_of(fx.cpras([row]))[0] == -1
     assert above["variant_filters"]["mac_min"] == mac + 1
     assert above["variants_dropped"]["mac"] > at["variants_dropped"]["mac"]
     assert v.chrom[row] == "22"
@@ -244,7 +247,7 @@ def test_an_info_floor_drops_and_counts_what_is_at_or_below_it(tmp_path: Path) -
     provenance = opengwasdb.ld.build(fx.inputs(pgen, info_min=0.8), tmp_path / "store")
     assert provenance["variants_dropped"]["info"] == 2, "INFO > info_min: 0.8 itself fails"
     assert provenance["variant_filters"]["info_min"] == 0.8
-    found = StoreReader.open(tmp_path / "store").rows_of(fx.alids(good[:3]))
+    found = StoreReader.open(tmp_path / "store").rows_of(fx.cpras(good[:3]))
     assert found.tolist()[:2] == [-1, -1]
     assert found[2] >= 0
 
@@ -262,9 +265,11 @@ def test_an_info_score_must_be_one_number(tmp_path: Path, info: str, says: str) 
     assert fields(row)[2] in str(refused.value)
 
 
-def test_a_reversed_indel_pair_keeps_the_record_whose_ref_is_a1(tmp_path: Path) -> None:
-    # `TA/T` then `T/TA` at one position share ALID T:TA (A1 = T). The engine keeps the record
-    # whose REF is A1, the second, so the store's A1 frequency is that record's REF frequency.
+def test_a_deletion_and_an_insertion_at_one_site_each_keep_their_alt_frequency(
+    tmp_path: Path,
+) -> None:
+    # `TA>T` then `T>TA` at one position shared the sorted ALID T:TA, and a 0.2.0 build kept only
+    # the insertion (#462). As CPRAs they are two variants, each with its own ALT frequency.
     rows = chr22()
     first, second = (int(r) for r in passing22()[:2])
     chrom, position = fields(first)[0], fields(first)[1]
@@ -277,16 +282,15 @@ def test_a_reversed_indel_pair_keeps_the_record_whose_ref_is_a1(tmp_path: Path) 
     )
     pgen = fx.write_fileset(tmp_path / "indel", rows, lines=lines)
     provenance = opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
-    assert provenance["variants_dropped"]["duplicate_reversed_indel"] == 1
+    assert "duplicate_reversed_indel" not in provenance["variants_dropped"]
     reader = StoreReader.open(tmp_path / "store")
-    row = reader.rows_of([f"{chrom}:{position}:T:TA"])
-    stored = float(reader.variants(row).a1_frequency[0])
-    ref_frequency = 1 - fx.hard_calls()[second].mean() / 2
-    other = 1 - fx.hard_calls()[first].mean() / 2
-    assert abs(ref_frequency - other) > 0.01, (
-        "the two records must differ for this to mean anything"
-    )
-    assert stored == pytest.approx(ref_frequency, abs=1e-6)
+    found = reader.rows_of([f"{chrom}:{position}:TA:T", f"{chrom}:{position}:T:TA"])
+    assert (found >= 0).all(), "the deletion and the insertion are both in the Variant Set"
+    stored = reader.variants(found)
+    assert isinstance(stored, CpraVariants)
+    deletion, insertion = (fx.hard_calls()[row].mean() / 2 for row in (first, second))
+    assert abs(deletion - insertion) > 0.01, "the two records must differ for this to mean anything"
+    assert stored.alt_frequency.tolist() == pytest.approx([deletion, insertion], abs=1e-6)
 
 
 # -------------------------------------------------------------------------- keep and PC File
@@ -439,6 +443,7 @@ def test_ogld_build_prints_the_provenance_and_exits_2_on_a_refusal(
     argv += ["--keep", str(testdata.panel().keep), "--panel-id", fx.PANEL_ID, "--ancestry", "EUR"]
     argv += ["--genotype-source", "Test Panel", "--k", "0", "--info-min", "none", "--threads", "2"]
     argv += ["--r-scale", str(fx.R_SCALE), "--t-partner", str(fx.T_PARTNER)]
+    argv += ["--byte-genome", str(panel_genome.genome_for((pgen,)))]
     assert cli.main(argv) == 0
     printed = json.loads(capsys.readouterr().out)
     assert printed["panel"]["id"] == fx.PANEL_ID

@@ -318,8 +318,7 @@ def _complete_an_observed_deletion(tmp_path, *, reference: str | None):
     indel-reference table settling it as ``reference``, or by nothing.
     Returns the observed and completed Stores."""
     import test_indel_pairs as pair
-    import test_panel_indels as panel_fixture
-    from ld_blocks import write_ld_block
+    from ld_blocks import compress_indel_reference, write_ld_block
 
     from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
     from opengwasdb.layouts.dense.complete import complete_dense_store
@@ -354,7 +353,7 @@ def _complete_an_observed_deletion(tmp_path, *, reference: str | None):
             f"1\t950000\tG\tGGGGCC\t{reference}\tsettled_agree\n",
             encoding="utf-8",
         )
-        panel_fixture._compress_and_index(table)
+        compress_indel_reference(table)
     completed = tmp_path / "completed.opengwasdb"
     complete_dense_store(
         observed, completed, PanelSource(panel, ancestry="EUR"),
@@ -549,16 +548,17 @@ def _sorted_deletion(line: str, *, source_alid: str | None = None) -> str:
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
-def test_a_build_is_0_2_3_and_passes_the_indel_order_rule(tmp_path, layout: str) -> None:
-    """Every build spells an indel reference first, so stamps 0.2.2 or later -- 0.2.3,
-    as it also counts what it left out for an SE above 65,504 (spec §21.3) -- and is
-    held to the rule (ADR 0079)."""
+def test_a_build_uses_the_minimum_0_3_stamp_and_passes_the_indel_order_rule(
+    tmp_path, layout: str,
+) -> None:
+    """Both 0.3 formats spell indels reference first and are held to ADR 0079's rule."""
     from opengwasdb.store.open import open_store
     from opengwasdb.validation.validate import validate_store
 
     store = _observed_deletion_store(tmp_path, layout)
     assert DELETION_AT_950000 in _alids_at_950000(store), "the fixture must hold the deletion"
-    assert open_store(store).manifest.format_version == "0.3.0"
+    stamp = "0.3.1" if layout == "hybrid" else "0.3.0"
+    assert open_store(store).manifest.format_version == stamp
 
     result = validate_store(store, rules={"variant_table.indel_order"})
 

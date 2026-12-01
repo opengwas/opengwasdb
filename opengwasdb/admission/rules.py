@@ -57,6 +57,12 @@ assembly drops the rows of a site its chain places nowhere (`lift_unmapped`),
 and of a Routing Key that both a lifted source and a source already on the
 Store's assembly declare (`lift_ambiguous`).
 
+From `admission/17` (#517, spec §4.0) a build that forms CPRAs drops the rows of a
+site that forms none, under the reason its CPRA owner (`opengwasdb.variants.cpra`)
+names: `ref_mismatch`, `allele_not_reference`, `indel_reference_mismatch`,
+`lift_reference_mismatch` or `contig_not_primary`. Routing counts them as it counts
+a lift's drops, by the site's Routing Key.
+
 A row dropped by a declared filter, or collapsed into its first, is counted
 only; a row dropped for any other reason is also logged, by its source key,
 because nothing but the source can say which rows those were.
@@ -83,7 +89,7 @@ from opengwasdb.build.info_score_filter import (
 from opengwasdb.model.info_score_policy import InfoScorePolicy
 from opengwasdb.model.maf_policy import MafPolicy, MafState
 from opengwasdb.store_reader.identity import InvalidAllele, MissingChromosome
-from opengwasdb.variants import assembly_gaps
+from opengwasdb.variants import assembly_gaps, cpra
 from opengwasdb.variants.assembly_gaps import AssemblySequence
 from opengwasdb.variants.normalise import (
     HmCodeIndel,
@@ -167,6 +173,20 @@ class Reason(StrEnum):
     #: The same, past its contig's last base (#410). A lifted source's row is dropped
     #: under either reason where its lift lands there.
     PAST_CONTIG_END = assembly_gaps.PAST_CONTIG_END
+    # `admission/17` (#517, spec §4.0): a site that forms no CPRA. Appended, in the
+    # spec's order, since a reason's code is its position. The strings are the CPRA
+    # owner's (`opengwasdb.variants.cpra`), which names each site's reason.
+    #: SNVs and substitutions whose source declares a REF GRCh38 does not carry.
+    REF_MISMATCH = cpra.REF_MISMATCH
+    #: Alleles neither of which is GRCh38's base there, a span holding an `N` or leaving
+    #: its contig: never complemented (ADR 0108 §4).
+    ALLELE_NOT_REFERENCE = cpra.ALLELE_NOT_REFERENCE
+    #: An indel whose declared REF GRCh38 does not carry (ADR 0108 §3).
+    INDEL_REFERENCE_MISMATCH = cpra.INDEL_REFERENCE_MISMATCH
+    #: A lifted site of any shape whose declared REF, projected, GRCh38 does not carry.
+    LIFT_REFERENCE_MISMATCH = cpra.LIFT_REFERENCE_MISMATCH
+    #: A GRCh38 source's site on a contig off the 25 primary ones (`chrUn_…`, alt, random).
+    CONTIG_NOT_PRIMARY = cpra.CONTIG_NOT_PRIMARY
 
 
 #: The reasons whose rows are logged by source key, not only counted. A declared
@@ -193,6 +213,11 @@ LOGGED: frozenset[Reason] = frozenset(
         Reason.HM_UNPLACED,
         Reason.IN_ASSEMBLY_GAP,
         Reason.PAST_CONTIG_END,
+        Reason.REF_MISMATCH,
+        Reason.ALLELE_NOT_REFERENCE,
+        Reason.INDEL_REFERENCE_MISMATCH,
+        Reason.LIFT_REFERENCE_MISMATCH,
+        Reason.CONTIG_NOT_PRIMARY,
     }
 )
 

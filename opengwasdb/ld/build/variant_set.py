@@ -6,31 +6,44 @@ One pass over every record of every fileset, in pgen order, block by block:
    anything else is judged, and they are counted over the whole input, so the refusal names
    their number, the first variant by ID and the panel (build-inputs §7). Once one is found the
    rest of the input is only counted.
-2. **Record rules.** Autosomes only (a record on X, Y, MT or any other label is refused, naming
-   it); REF and ALT of A, C, G, T only; a chromosome in one fileset, contiguously.
+2. **Record rules.** The autosomes, X, Y and MT (ADR 0109); any other label is refused, naming
+   it, and a PAR label (`XY`, `PAR1`, `PAR2`, plink's numeric `25`) with it, since a PAR variant
+   is kept on X; REF and ALT of A, C, G, T only; a chromosome in one fileset, contiguously.
 3. **Filters**, in order, each dropped record counted under the first it fails: FILTER `PASS` or
-   `.`; MAC ≥ `mac_min` on the kept samples; INFO > `info_min` when it is set; nonzero variance.
-4. **Per chromosome:** the engine's identity in the sorted spelling an LD Store keeps until #462
-   (`opengwasdb.variants.sorted_spelling.sorted_identity`), one record per ALID by that
-   spelling's reversed-indel rule, and the engine's variant order (ld-store §2).
+   `.`; MAC ≥ `mac_min` (`mac_min_haploid` on Y and MT) counted over the kept samples' allele
+   copies (`opengwasdb.ld.build.alleles`: a male outside X's PARs carries one); INFO > `info_min`
+   when it is set; nonzero variance.
+4. **Per chromosome:** each record's CPRA, formed by ogquery's `to_cpra` (SNVs in bulk by
+   `to_cpra_snvs`) against the Byte Genome, with the pvar's REF declared the reference (ld-store
+   §2, format 0.3.0; ADR 0108 §7, ADR 0111). A record whose REF the genome does not carry is
+   dropped and counted as `ref_mismatch`, and one whose span leaves the genome's A/C/G/T as
+   `off_sequence`. Two records with one CPRA are refused, naming them: no split of one site gives
+   them, and there is no rule for which genotypes to keep. Then the engine's variant order.
 
-A record's REF and ALT are passed unchanged to the identity function, which neither trims nor
-left-aligns (ADR 0089).
+The pgen counts ALT, and a CPRA's ALT is the record's ALT (REF is declared), so r computed from
+the dosages is r for ALT as it stands, and the frequency is ALT's: nothing is negated.
 """
 
 from __future__ import annotations
 
 import re
-from collections import defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import Final
+from typing import Final, cast
 
 import numpy as np
 import numpy.typing as npt
+from ogquery.cpra import (
+    DECLARED_REF_CODES,
+    CpraResult,
+    CpraSnvs,
+    CpraStatus,
+    to_cpra,
+    to_cpra_snvs,
+)
 from ogquery.ld.format import InputError
 
-from opengwasdb.ld.build import pc_check
+from opengwasdb.ld.build import alleles, pc_check
 from opengwasdb.ld.build.inputs import Fileset, Records, records
 from opengwasdb.ld.genotypes import Genotypes
 from opengwasdb.store_reader.identity import (
@@ -39,19 +52,25 @@ from opengwasdb.store_reader.identity import (
     normalise_chromosome,
 )
 from opengwasdb.variants.axis import alid_sort_key
+from opengwasdb.variants.cpra import CpraGenome
 from opengwasdb.variants.normalise import chromosome_rank
-from opengwasdb.variants.sorted_spelling import (
-    SortedIdentity,
-    resolve_sorted_reversed_indels,
-    sorted_identity,
-)
+from opengwasdb.variants.ploidy import NON_AUTOSOMES, PloidyError, Zone, zones
 
 PASSING_FILTERS: Final = ("PASS", ".")
+#: Why a record forms no CPRA, by `to_cpra`'s status: its REF is not the genome's, or its span
+#: leaves the genome's A, C, G, T. With REF declared, no other status arises.
+CPRA_REASONS: Final = (CpraStatus.REF_MISMATCH.value, CpraStatus.OFF_SEQUENCE.value)
 #: The reasons a record that passed the record rules is dropped, in the order they are judged.
-REASONS: Final = ("filter", "mac", "info", "zero_variance", "duplicate_reversed_indel")
+REASONS: Final = ("filter", "mac", "info", "zero_variance", *CPRA_REASONS)
 _ALLELE = re.compile(r"[ACGTacgt]+")
 _ALLELES = re.compile(r"[ACGTacgt]+(?:\t[ACGTacgt]+)*")
 _INFO_KEYS: Final = ("R2", "INFO")
+#: The chromosomes a build holds (ADR 0109): the autosomes, X, Y and MT.
+BUILT: Final = frozenset((*AUTOSOMES, *NON_AUTOSOMES))
+#: Labels that name a pseudoautosomal region apart from X: plink's `XY` (numeric `25`) and
+#: plink2's `--split-par` `PAR1`/`PAR2`. A PAR variant is kept on X (ADR 0109, D3).
+_PAR_LABELS: Final = frozenset({"XY", "PAR1", "PAR2", "25", "chrXY", "chr25"})
+_HAPLOID: Final = (int(Zone.Y_MALE), int(Zone.MT))
 
 
 @dataclass(frozen=True)
@@ -64,27 +83,43 @@ class Settings:
     #: Scan each chromosome for the PC Check's windows (k > 0), on this many threads.
     scan: bool
     threads: int = 1
+    #: The MAC floor on Y and MT, where every sample carries one copy (ADR 0109, D6).
+    mac_min_haploid: int = 10
+    #: The Byte Genome every CPRA is formed against (ADR 0108 §7): required, with no default.
+    genome: CpraGenome = field(kw_only=True)
+
+
+@dataclass(frozen=True)
+class CpraIdentity:
+    """A record's CPRA (ld-store §2, format 0.3.0): its chromosome, the CPRA's position, the
+    CPRA, and its REF and ALT. The Variant Set is ordered by the CPRA."""
+
+    chrom: str
+    position: int
+    cpra: str
+    ref: str
+    alt: str
 
 
 @dataclass(frozen=True)
 class Chromosome:
     """One chromosome's Variant Set, in the engine's order: where each variant is in its pgen,
-    its identity, and A1's frequency."""
+    its CPRA, and ALT's frequency. `alt_sign` is +1 for every variant: the dosages count ALT,
+    which is the allele r is signed for (ld-store §3), so the build negates nothing."""
 
     name: str
     fileset: int
     rows: npt.NDArray[np.int64]
     ids: list[str]
-    oriented: list[SortedIdentity]
-    a1_frequency: npt.NDArray[np.float64]
+    oriented: list[CpraIdentity]
+    alt_frequency: npt.NDArray[np.float64]
     position: npt.NDArray[np.int64] = field(init=False)
-    a1_is_alt: npt.NDArray[np.bool_] = field(init=False)
+    alt_sign: npt.NDArray[np.bool_] = field(init=False)
 
     def __post_init__(self) -> None:
         position = np.array([o.position for o in self.oriented], dtype=np.int64)
         object.__setattr__(self, "position", position)
-        is_alt = np.array([o.a1_is_alt for o in self.oriented], dtype=np.bool_)
-        object.__setattr__(self, "a1_is_alt", is_alt)
+        object.__setattr__(self, "alt_sign", np.ones(len(self.oriented), dtype=np.bool_))
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -98,7 +133,7 @@ class Chromosome:
             self.rows[keep],
             [self.ids[i] for i in keep],
             [self.oriented[i] for i in keep],
-            self.a1_frequency[keep],
+            self.alt_frequency[keep],
         )
 
 
@@ -112,6 +147,8 @@ class _Pending:
     ids: list[str] = field(default_factory=list)
     alleles: list[tuple[str, int, str, str]] = field(default_factory=list)
     alt_sum: list[npt.NDArray[np.float64]] = field(default_factory=list)
+    #: Each kept record's allele total: the kept samples' copies (`alleles.counts`).
+    total: list[npt.NDArray[np.float64]] = field(default_factory=list)
     #: Which kept records are common (`pc_check.common`), all the PC Check keeps of their
     #: genotypes: they are re-read per window (ogld#25), when the build scans.
     common: list[npt.NDArray[np.bool_]] = field(default_factory=list)
@@ -122,7 +159,6 @@ class Pass:
     """The pass's running state: what it found, and what it dropped."""
 
     settings: Settings
-    samples: int
     dropped: dict[str, int] = field(default_factory=lambda: dict.fromkeys(REASONS, 0))
     missing_calls: int = 0
     first_missing: str = ""
@@ -132,17 +168,25 @@ class Pass:
     pending: _Pending | None = None
     #: The fileset being read, open: the PC Check re-reads its windows' genotypes from it.
     reader: Genotypes | None = None
+    #: The kept samples by IID, in the sample order, with their sex.
+    sexes: alleles.Sexes = field(kw_only=True)
 
     @property
     def panel(self) -> str:
         return self.settings.panel
 
+    @property
+    def samples(self) -> int:
+        """The kept samples' count."""
+        return len(self.sexes.iids)
 
-def variant_set(filesets: list[Fileset], settings: Settings, samples: int) -> Pass:
+
+def variant_set(filesets: list[Fileset], settings: Settings, samples: alleles.Sexes) -> Pass:
     """Judge every record of `filesets` and return the Variant Set, chromosome by chromosome
-    in the engine's order, with the counts of what was dropped. Refuses a missing call, after
-    counting them all."""
-    state = Pass(settings, samples)
+    in the engine's order, with the counts of what was dropped. `samples` are the kept samples
+    by IID, in the sample order, with their sex: X outside the PARs and Y count copies by it,
+    and a refusal names a sample by its IID. Refuses a missing call, after counting them all."""
+    state = Pass(settings, sexes=samples)
     for index, fileset in enumerate(filesets):
         with Genotypes(fileset) as genotypes:
             state.reader = genotypes
@@ -199,15 +243,23 @@ def _refuse_missing_calls(state: Pass) -> None:
 
 
 def _chromosome(label: str, record: str, panel: str) -> str:
-    """The engine's label of a record's chromosome, which must be an autosome (build-inputs §2)."""
+    """The engine's label of a record's chromosome: an autosome, X, Y or MT (build-inputs §2;
+    ADR 0109). A PAR label is refused before the label is normalised: plink's numeric `25` is XY,
+    which ADR 0052's alias table would otherwise read as MT."""
+    if label in _PAR_LABELS:
+        raise InputError(
+            f"panel {panel}: record {record} is on chromosome {label}, a pseudoautosomal label; "
+            "a PAR variant is kept on X with its X position (ADR 0109, D3): convert without "
+            "plink2's --split-par, and with chromosome names, not plink's numeric codes"
+        )
     try:
         name = normalise_chromosome(label)
     except VariantNormalisationError as refused:
         raise InputError(f"panel {panel}: record {record}: {refused}") from refused
-    if name not in AUTOSOMES:
+    if name not in BUILT:
         raise InputError(
-            f"panel {panel}: record {record} is on chromosome {label}; only autosomes are built "
-            "(build-inputs §2; a male's X and Y genotypes have no diploid dosage rule)"
+            f"panel {panel}: record {record} is on chromosome {label}; a build holds the "
+            "autosomes, X, Y and MT only (build-inputs §2)"
         )
     return name
 
@@ -235,6 +287,8 @@ def _enter(state: Pass, name: str) -> _Pending:
             "records must be one contiguous run of one fileset (build-inputs §2)"
         )
     _close_pending(state)
+    if name == "Y":
+        alleles.require_males(state.sexes, state.panel)
     state.seen.add(name)
     state.pending = _Pending(name, -1)
     return state.pending
@@ -253,15 +307,23 @@ def _judge(
     genotypes are `run`, and keep those that pass in `pending`."""
     pending.fileset = index
     _check_alleles(block, start, stop, state.panel)
-    picked = np.flatnonzero(_filters(state, block, run, start, stop))
+    passed, alt, total = _filters(state, block, run, start, stop, pending.name)
+    picked = np.flatnonzero(passed)
     pending.rows.append(block.first + start + picked.astype(np.int64))
     for i in picked:
         at = start + int(i)
         pending.ids.append(block.ids[at])
         pending.alleles.append((pending.name, int(block.pos[at]), block.ref[at], block.alt[at]))
-    pending.alt_sum.append(run[picked].sum(axis=1))
-    if state.settings.scan:
+    pending.alt_sum.append(alt[picked])
+    pending.total.append(total[picked])
+    if _scans(state, pending.name):
         pending.common.append(pc_check.common(run[picked]))
+
+
+def _scans(state: Pass, name: str) -> bool:
+    """Whether the PC Check scans chromosome `name`: the autosomes only, since PCs stay
+    autosomal (ADR 0109, D5)."""
+    return state.settings.scan and name in AUTOSOMES
 
 
 def _check_alleles(block: Records, start: int, stop: int, panel: str) -> None:
@@ -277,15 +339,29 @@ def _check_alleles(block: Records, start: int, stop: int, panel: str) -> None:
             )
 
 
+def _zones(state: Pass, block: Records, start: int, stop: int, name: str) -> npt.NDArray[np.int8]:
+    """Each record's ploidy zone; a record outside X's PARs needs every kept sample's sex."""
+    try:
+        found = zones(name, block.pos[start:stop])
+    except PloidyError as refused:
+        raise InputError(f"panel {state.panel}: record {block.ids[start]}…: {refused}") from refused
+    if (found == Zone.X_HEMIZYGOUS).any():
+        alleles.require_known(state.sexes, name, state.panel)
+    return found
+
+
 def _filters(
-    state: Pass, block: Records, g: npt.NDArray[np.float64], start: int, stop: int
-) -> npt.NDArray[np.bool_]:
-    """Which records pass filters 1–4, counting each dropped one under the first it fails."""
+    state: Pass, block: Records, g: npt.NDArray[np.float64], start: int, stop: int, name: str
+) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Which records pass filters 1–4, counting each dropped one under the first it fails; and
+    each record's ALT allele count and allele total (`alleles.counts`)."""
     s = state.settings
-    alt_sum = g.sum(axis=1)
+    zone = _zones(state, block, start, stop, name)
+    alt, total = alleles.counts(zone, g, state.sexes, block.ids[start:stop], s.panel)
+    floor = np.where(np.isin(zone, _HAPLOID), s.mac_min_haploid, s.mac_min)
     tests: list[tuple[str, Callable[[], npt.NDArray[np.bool_]]]] = [
         ("filter", lambda: _filter_column(block, start, stop, s.panel)),
-        ("mac", lambda: np.minimum(alt_sum, 2 * state.samples - alt_sum) >= s.mac_min),
+        ("mac", lambda: np.minimum(alt, total - alt) >= floor),
         ("info", lambda: _info(block, start, stop, s)),
         ("zero_variance", lambda: _varies(g, keep)),
     ]
@@ -294,7 +370,7 @@ def _filters(
         passed = test()
         state.dropped[reason] += int((keep & ~passed).sum())
         keep &= passed
-    return keep
+    return keep, alt, total
 
 
 def _varies(g: npt.NDArray[np.float64], keep: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
@@ -350,20 +426,79 @@ def _number(text: str, what: str, panel: str) -> float:
 
 
 def _close_pending(state: Pass) -> None:
-    """Turn the chromosome being read into its Variant Set (identity, one record per ALID,
-    the engine's order) and add it, with its PC Check windows when the build scans."""
+    """Turn the chromosome being read into its Variant Set (each record's CPRA, one record per
+    CPRA, the engine's order) and add it, with its PC Check windows when the build scans."""
     pending, state.pending = state.pending, None
     if pending is None or not pending.ids:
         return
-    oriented = [
-        _orient(record, i, pending, state.panel) for i, record in enumerate(pending.alleles)
-    ]
-    kept = _one_per_alid(pending, oriented, state)
-    order = sorted(kept, key=lambda i: alid_sort_key(oriented[i].alid))
-    found = _chromosome_of(pending, oriented, order, state.samples)
+    formed = _cpras(pending, state)
+    kept = [i for i, o in enumerate(formed) if o is not None]
+    _refuse_shared(pending, formed, kept, state.panel)
+    identities = cast(list[CpraIdentity], formed)
+    order = sorted(kept, key=lambda i: alid_sort_key(identities[i].cpra))
+    found = _chromosome_of(pending, identities, order)
     state.chromosomes.append(found)
-    if state.settings.scan:
+    if _scans(state, pending.name):
         _scan(state, pending, found, order)
+
+
+def _cpras(pending: _Pending, state: Pass) -> list[CpraIdentity | None]:
+    """Each pending record's CPRA, or None where it forms none, counted under its status (ld-store
+    §2; ADR 0111). SNVs go to `to_cpra_snvs` at once; every other record to `to_cpra`, both with
+    the pvar's REF declared, so the record's ALT is the CPRA's ALT."""
+    genome = state.settings.genome
+    out: list[CpraIdentity | None] = [None] * len(pending.alleles)
+    snvs = [i for i, (_, _, ref, alt) in enumerate(pending.alleles) if len(ref) == len(alt) == 1]
+    if snvs:
+        answer = _snvs(pending, snvs, genome)
+        for at, i in enumerate(snvs):
+            out[i] = _identity(answer.result(at), state)
+    rest = sorted(set(range(len(pending.alleles))) - set(snvs))
+    for i in rest:
+        chrom, position, ref, alt = pending.alleles[i]
+        result = to_cpra(chrom, position, ref, alt, sequence=genome, declared_ref="a1")
+        out[i] = _identity(result, state)
+    return out
+
+
+def _snvs(pending: _Pending, snvs: list[int], genome: CpraGenome) -> CpraSnvs:
+    """`to_cpra_snvs`' answer for the pending records `snvs`, each REF declared."""
+    pos = np.array([pending.alleles[i][1] for i in snvs], dtype=np.int64)
+    refs = np.frombuffer("".join(pending.alleles[i][2] for i in snvs).encode(), np.uint8)
+    alts = np.frombuffer("".join(pending.alleles[i][3] for i in snvs).encode(), np.uint8)
+    declared = np.full(len(snvs), DECLARED_REF_CODES["a1"], dtype=np.int64)
+    return to_cpra_snvs(pending.name, pos, refs, alts, declared, genome=genome)
+
+
+def _identity(result: CpraResult, state: Pass) -> CpraIdentity | None:
+    """A formed CPRA as the Variant Set holds it, or None, counted under the status, for one that
+    did not form."""
+    if result.status is not CpraStatus.OK:
+        state.dropped[result.status.value] += 1
+        return None
+    assert result.cpra and result.chrom and result.pos and result.ref and result.alt
+    if result.a1_is_alt:  # pragma: no cover - REF is declared as a1, so a1 is never ALT
+        raise RuntimeError(f"{result.cpra}: the declared REF came back as ALT")
+    return CpraIdentity(result.chrom, result.pos, result.cpra, result.ref, result.alt)
+
+
+def _refuse_shared(
+    pending: _Pending, formed: list[CpraIdentity | None], kept: list[int], panel: str
+) -> None:
+    """Refuse two records with one CPRA, naming them: an insertion and a deletion are two CPRAs,
+    so only a duplicated record, or two spellings of one indel, can share one, and nothing says
+    which genotypes are the variant's (build-inputs §6)."""
+    seen: dict[str, int] = {}
+    for i in kept:
+        identity = formed[i]
+        assert identity is not None
+        if identity.cpra in seen:
+            raise InputError(
+                f"panel {panel}: records {pending.ids[seen[identity.cpra]]} and {pending.ids[i]} "
+                f"are both {identity.cpra} once normalised against the Byte Genome; a Variant Set "
+                "holds one record per CPRA (build-inputs §6)"
+            )
+        seen[identity.cpra] = i
 
 
 def _scan(state: Pass, pending: _Pending, found: Chromosome, order: list[int]) -> None:
@@ -388,52 +523,16 @@ def _scan(state: Pass, pending: _Pending, found: Chromosome, order: list[int]) -
 
 
 def _chromosome_of(
-    pending: _Pending, oriented: list[SortedIdentity], order: list[int], samples: int
+    pending: _Pending, oriented: list[CpraIdentity], order: list[int]
 ) -> Chromosome:
-    """The records `order` picks, in that order, as a chromosome's Variant Set."""
-    frequency = np.concatenate(pending.alt_sum)[order] / (2 * samples)
-    is_alt = np.array([oriented[i].a1_is_alt for i in order], dtype=np.bool_)
+    """The records `order` picks, in that order, as a chromosome's Variant Set; ALT's frequency
+    is over the kept samples' allele copies (ADR 0109)."""
+    frequency = np.concatenate(pending.alt_sum)[order] / np.concatenate(pending.total)[order]
     return Chromosome(
         pending.name,
         pending.fileset,
         np.concatenate(pending.rows)[order].astype(np.int64),
         [pending.ids[i] for i in order],
         [oriented[i] for i in order],
-        np.where(is_alt, frequency, 1 - frequency),
+        frequency,
     )
-
-
-def _orient(
-    record: tuple[str, int, str, str], i: int, pending: _Pending, panel: str
-) -> SortedIdentity:
-    try:
-        return sorted_identity(*record)
-    except VariantNormalisationError as refused:
-        raise InputError(f"panel {panel}: record {pending.ids[i]}: {refused}") from refused
-
-
-def _one_per_alid(pending: _Pending, oriented: list[SortedIdentity], state: Pass) -> list[int]:
-    """The records kept when several share a sorted ALID: of a reversed-indel pair, the one
-    whose REF the ALID spells first (`resolve_sorted_reversed_indels`, the sorted spelling's rule;
-    build-inputs §6), the other counted as `duplicate_reversed_indel`. Any other sharing is
-    refused, naming them."""
-    groups: dict[str, list[int]] = defaultdict(list)
-    for i, o in enumerate(oriented):
-        groups[o.alid].append(i)
-    shared = [(alid, members) for alid, members in groups.items() if len(members) > 1]
-    dropped = {i for alid, members in shared for i in _resolve(alid, members, pending, state)}
-    state.dropped["duplicate_reversed_indel"] += len(dropped)
-    return [i for i in range(len(oriented)) if i not in dropped]
-
-
-def _resolve(alid: str, members: list[int], pending: _Pending, state: Pass) -> list[int]:
-    """Which of `members`, records sharing `alid`, the sorted spelling's rule drops."""
-    try:
-        _, lost = resolve_sorted_reversed_indels([pending.alleles[i] for i in members])
-    except VariantNormalisationError as refused:
-        names = ", ".join(pending.ids[i] for i in members)
-        raise InputError(
-            f"panel {state.panel}: records {names} share ALID {alid} and are not a "
-            f"reversed-indel pair: {refused} (build-inputs §6)"
-        ) from refused
-    return [members[i] for i in lost]

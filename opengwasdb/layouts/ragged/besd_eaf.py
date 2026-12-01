@@ -31,7 +31,7 @@ from opengwasdb.build.eaf_orientation import (
     OrientationEvidence,
     check_eaf_orientation,
     enforce_eaf_orientation,
-    load_eaf_reference,
+    load_check_reference,
     select_sites,
 )
 from opengwasdb.model.enums import EafOrientationMethod, EafOrientationOutcome
@@ -53,6 +53,7 @@ def verify_esi_orientation(
     eaf_reference: str | Path | None,
     eaf_reference_ancestry: str | None,
     allow_unverified: bool,
+    keys_are_cpras: bool = False,
 ) -> EafOrientationReport:
     """Check the stored `.esi` frequencies once, before anything is written.
 
@@ -60,14 +61,17 @@ def verify_esi_orientation(
     frequency, and the values are the ones the store will hold, so the check
     is of what a query reads back. A `failed` outcome stops the build, as does
     an `unverified` one against a supplied reference unless `allow_unverified`
-    (`enforce_eaf_orientation`).
+    (`enforce_eaf_orientation`). A 0.4.0 axis's (``keys_are_cpras``) frequencies are its
+    ALT's, checked against the reference's ALT frequency (`load_check_reference`, §9.1).
     """
     observations = sampled_frequencies(variants, esi_to_variant, eaf_by_esi)
     sites = list(observations)
     if eaf_reference is None:
         report = _unreferenced(len(sites))
     else:
-        reference = load_eaf_reference(eaf_reference, sites, ancestry=eaf_reference_ancestry)
+        reference = load_check_reference(
+            eaf_reference, sites, ancestry=eaf_reference_ancestry, keys_are_cpras=keys_are_cpras
+        )
         report = check_eaf_orientation(
             {_ESI_KEY: observations}, reference=reference, n_sites=len(sites)
         )

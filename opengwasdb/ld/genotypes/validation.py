@@ -8,11 +8,11 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 import zarr
-from ogquery.ld.genotypes.layout import ARRAYS, VERSION, check_input, mapped_arrays
+from ogquery.ld.genotypes.layout import ARRAYS, READABLE, check_input, mapped_arrays
 
 from opengwasdb.ld.format import VALIDATION_RULES, REncoding
 from opengwasdb.ld.store import Finding, layout
-from opengwasdb.ld.store.validation import validate_group
+from opengwasdb.ld.store.validation import borrowed_problems, validate_group
 
 _VARIANT_RULES = tuple(
     name
@@ -20,6 +20,7 @@ _VARIANT_RULES = tuple(
     if name.startswith(("variants.", "alid_index."))
     or name
     in (
+        "provenance.cpra_normal_form",
         "provenance.encoding",
         "provenance.distances",
         "provenance.threshold",
@@ -32,7 +33,9 @@ def validate_sidecar(
     path: Path, root: zarr.Group, record: dict[str, Any], *, threads: int = 1
 ) -> dict[str, list[Finding]]:
     """Validate an unpublished candidate using the same checks as on-demand validation."""
-    findings = validate_group(root, record, threads=threads, rules=_VARIANT_RULES)
+    findings = validate_group(
+        root, record, threads=threads, rules=_VARIANT_RULES, kind="genotype_store"
+    )
     checks = {
         "genotypes.provenance": _metadata,
         "genotypes.inputs": _inputs,
@@ -50,7 +53,7 @@ def validate_sidecar(
 def _metadata(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:
     if root.metadata.zarr_format != 3 or "ld_store" in root.attrs:
         raise ValueError(f"{path}: needs Zarr v3 and only the genotype_store kind")
-    if record["format_version"] != VERSION:
+    if record["format_version"] not in READABLE:
         raise ValueError(f"{path}: unsupported Genotype Store version")
     for key in (
         "source",
@@ -69,11 +72,18 @@ def _metadata(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:
             raise ValueError(f"{path}: invalid provenance {key}")
     if not record["filesets"]:
         raise ValueError(f"{path}: no pgen filesets recorded")
+    _borrowed(path, record)
     floor = REncoding.of(record.get("encoding")).partner_code_floor(
         record["t_partner"], record["t_far"]
     )
     if record["partner_code_floor"] != floor:
         raise ValueError(f"{path}: partner_code_floor differs from the recorded thresholds")
+
+
+def _borrowed(path: Path, record: dict[str, Any]) -> None:
+    """A borrowed PC Check's record, held to its shape as an LD Store's is (ADR 0109, D5)."""
+    for key, problem in borrowed_problems(record):
+        raise ValueError(f"{path}: provenance {key}: {problem}")
 
 
 def _inputs(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:

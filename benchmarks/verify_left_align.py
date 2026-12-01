@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any
 
 import pysam
+from ogquery.cpra import ReferenceAlleleMismatch, normalise_indel
 
 from benchmarks._artifact import artifact_header, labelled_stores, write_artifact
 from benchmarks.measure_indel_normalisation import (
@@ -59,7 +60,6 @@ from opengwasdb.store_reader.identity import (
     normalise_chromosome,
 )
 from opengwasdb.variants.fasta_sequence import FastaSequence
-from opengwasdb.variants.left_align import ReferenceAlleleMismatch, normalise_indel
 
 DEFAULT_OUTPUT = Path("docs/benchmark-output/opengwasdb_479_left_align_verification.json")
 EXAMPLES = 8

@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
@@ -36,6 +37,8 @@ from typing import Any, Final, TypeGuard
 import numpy as np
 import numpy.typing as npt
 import zarr
+from ogquery.cpra import format_cpra, trim_alleles
+from ogquery.format import CpraNormalForm
 from ogquery.ld.format.encoding import Codes
 from ogquery.ld.format.geometry import (
     blocks,
@@ -45,6 +48,13 @@ from ogquery.ld.format.geometry import (
     windows,
     within,
 )
+from ogquery.ld.format.identity import (
+    CPRA_COLUMNS,
+    SORTED_FORM,
+    KeyColumns,
+    form_of_root,
+    key_columns,
+)
 from ogquery.ld.format.provenance import READABLE_FORMATS, claims_partner_rows, release_of
 from ogquery.ld.format.semantics import InputError
 from ogquery.ld.store.frames import Frame, FrameCache, PartnerFrames, open_partner_frames
@@ -53,12 +63,14 @@ from ogquery.ld.store.location import frame_source, open_group
 from zarr.core.sync import sync
 from zarr.storage import LocalStore
 
+from opengwasdb.ld.format import MISSING, Conversion, PcCheckFrom, Ploidy, lookup
 from opengwasdb.ld.format.encoding import FAR_BP, NEAR_BP, T_FAR_Q, REncoding, t_far
 from opengwasdb.ld.format.geometry import near_pair_of
 from opengwasdb.ld.format.provenance import VALIDATION_RULES
 from opengwasdb.ld.store import layout
 from opengwasdb.store_reader.identity import VariantNormalisationError
 from opengwasdb.variants.normalise import chromosome_rank
+from opengwasdb.variants.ploidy import MALE_X_CODING, NON_AUTOSOMES, X_PARS
 from opengwasdb.variants.sorted_spelling import sorted_alid_locus, sorted_identity
 
 #: Elements of a Near Band a rule reads at once: 8 Mi codes are 16 MiB.
@@ -138,13 +150,16 @@ def validate_group(
     rules: Sequence[str] = VALIDATION_RULES,
     *,
     threads: int = 1,
+    kind: str = "ld_store",
 ) -> dict[str, list[Finding]]:
-    """The `rules` against the hierarchy `root`, judged with `provenance` as its `ld_store`.
+    """The `rules` against the hierarchy `root`, judged with `provenance` as its `kind` record:
+    an LD Store's `ld_store`, or a Genotype Store's `genotype_store`, whose variant rules these
+    are too.
     With `threads` above 1, the pass over the Near Band, the Far Pairs and the Partner Rows
     reads and checks that many blocks at once, and holds no more (ld-store §12)."""
     if threads < 1:
         raise ValueError(f"validation needs at least one thread, not {threads}")
-    store = _Store(root, provenance, threads)
+    store = _Store(root, provenance, threads, kind=kind)
     found = {rule: _run(rule, store) for rule in rules if rule in _RULES}
     found.update(_scan(store, [rule for rule in rules if rule in _SCANNED]))
     return {rule: found[rule] for rule in rules}
@@ -198,9 +213,6 @@ def _finding(rule: str, stopped: _Unchecked) -> Finding:
 #: guarded, so a fault in a rule itself still propagates.
 _READ_ERRORS: Final = (RuntimeError, ValueError, TypeError, IndexError, KeyError, OSError)
 
-_MISSING: Final = object()
-
-
 def _is_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -209,33 +221,64 @@ def _is_number(value: object) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool)
 
 
-def _lookup(provenance: object, key: str) -> Any:
-    """The value at dotted `key`, or `_MISSING`."""
-    node: Any = provenance
-    for part in key.split("."):
-        if not isinstance(node, dict) or part not in node:
-            return _MISSING
-        node = node[part]
-    return node
+def store_form(record: object, *, kind: str, location: str) -> CpraNormalForm:
+    """The form of the store whose `kind` record (`ld_store` or `genotype_store`) is `record`:
+    ogquery's `form_of_root`, the one selector of a written store's identity, so validation,
+    assembly and the reader choose by the same rule (ADR 0111 §2). Raises `InputError` for a
+    record whose form cannot be read: an absent record, or a `cpra_normal_form` the version
+    requires or forbids."""
+    return form_of_root({kind: record}, location)
+
+
+def index_names_of(form: CpraNormalForm) -> layout.IndexNames:
+    """The names a store of `form` gives its key index, count and companion: CPRA's for a CPRA
+    store, sorted ones for a sorted store (`layout.index_names`)."""
+    return layout.index_names(form != SORTED_FORM)
 
 
 class _Store:
     """The hierarchy under validation and its provenance; what rules share is read once."""
 
-    def __init__(self, root: zarr.Group, provenance: object, threads: int = 1) -> None:
-        self.root, self.threads = root, threads
+    def __init__(
+        self, root: zarr.Group, provenance: object, threads: int = 1, *, kind: str = "ld_store"
+    ) -> None:
+        self.root, self.threads, self.kind = root, threads, kind
         # A round trip through JSON, so a check on write judges exactly what is stored.
         self.provenance = json.loads(json.dumps(provenance)) if provenance is not None else None
         self._kept: dict[str, npt.NDArray[np.int64]] = {}
         self._arrays: dict[str, zarr.Array[Any] | None] = {}
         self._nodes: dict[str, zarr.Array[Any] | zarr.Group | None] = {}
 
+    @property
+    def form(self) -> CpraNormalForm:
+        """The store's form (`store_form`), or `_Unchecked` where it cannot be read: a rule that
+        reads the variant table or the index by name cannot judge a store whose identity is
+        unknown, and `provenance.cpra_normal_form` reports why (ld-store §12)."""
+        try:
+            return store_form(self.provenance, kind=self.kind, location="the store")
+        except InputError as refused:
+            raise _Unchecked(
+                "cpra_normal_form", f"{refused} (provenance.cpra_normal_form)"
+            ) from None
+
+    @property
+    def keys(self) -> KeyColumns:
+        """The variant table's identity columns, as the store's form names them (ld-store §2,
+        §13): CPRA's for a CPRA store, the sorted spelling's for a sorted one."""
+        return key_columns(self.form)
+
+    @property
+    def index(self) -> layout.IndexNames:
+        """Where the key index, its count and its companion are, by the same form."""
+        return index_names_of(self.form)
+
+
     def value(self, key: str) -> Any:
         """The provenance value at dotted `key`, or `_Unchecked`."""
         if not isinstance(self.provenance, dict):
             raise _Unchecked("ld_store", "the root group has no ld_store provenance (ld-store §7)")
-        found = _lookup(self.provenance, key)
-        if found is _MISSING:
+        found = lookup(self.provenance, key)
+        if found is MISSING:
             raise _Unchecked(key, f"provenance has no {key} (provenance.complete)")
         return found
 
@@ -388,13 +431,15 @@ _FAR: Final = _Component("far", "far_partner", "far_code", "far_owner")
 _COMPONENTS: Final = (_FAR,)
 _PARTNERS: Final = _Component("partners", "partner", "code", "row")
 
-_VARIANT_DTYPES: Final = {
-    "position": "int32",
-    "alid": "string",
-    "a1": "string",
-    "a2": "string",
-    "a1_frequency": "float32",
-}
+def _variant_dtypes(keys: KeyColumns) -> dict[str, str]:
+    """The variant table's arrays and their dtypes (ld-store §2), named by the store's form."""
+    return {
+        "position": "int32",
+        keys.key: "string",
+        keys.first: "string",
+        keys.second: "string",
+        keys.frequency: "float32",
+    }
 
 #: The ALID search index's two arrays (ld-store §1, §6; ADR 0096). The keys are bytes, not the
 #: variable-length strings `variants/alid` holds, so a search compares them as they lie.
@@ -425,8 +470,8 @@ def _last(store: _Store, path: str) -> int | None:
 
 def _arrays(store: _Store) -> Iterator[str]:
     """The path of every array ld-store §1 names, for the store's chromosomes."""
-    yield from (f"variants/{name}" for name in _VARIANT_DTYPES)
-    yield from (f"{layout.ALID_INDEX}/{name}" for name in _ALID_INDEX_DTYPES)
+    yield from (f"variants/{name}" for name in _variant_dtypes(store.keys))
+    yield from (store.index.key, store.index.row)
     for chrom, _, _ in store.chromosomes():
         yield from (f"near/{chrom}/{name}" for name in ("indptr", "r"))
         for k in _COMPONENTS:
@@ -435,7 +480,7 @@ def _arrays(store: _Store) -> Iterator[str]:
 
 def _counted(store: _Store, rows: int) -> _Problems:
     """`n_variants` against the variant table, when provenance records it as a number."""
-    recorded = _lookup(store.provenance, "n_variants")
+    recorded = lookup(store.provenance, "n_variants")
     if _is_int(recorded) and recorded != rows:
         yield "n_variants", f"provenance records {recorded:,}, but variants/ holds {rows:,} rows"
 
@@ -444,10 +489,10 @@ def _index_shapes(store: _Store) -> _Problems:
     """The ALID index's two arrays (ld-store §6, §1): its keys are 32 bytes an entry, and it has as
     many entries as its `row` array holds. `alid_index.count` holds their lengths to the Variant
     Set's."""
-    held = store.find(layout.ALID_INDEX_ROW)
+    held = store.find(store.index.row)
     keys = held.shape[0] * layout.ALID_INDEX_WIDTH if held is not None else None
-    yield from _shape(store, f"{layout.ALID_INDEX}/alid", _ALID_INDEX_DTYPES["alid"], keys)
-    yield from _shape(store, f"{layout.ALID_INDEX}/row", _ALID_INDEX_DTYPES["row"], None)
+    yield from _shape(store, store.index.key, _ALID_INDEX_DTYPES["alid"], keys)
+    yield from _shape(store, store.index.row, _ALID_INDEX_DTYPES["row"], None)
 
 
 @_rule("envelope.arrays")
@@ -457,7 +502,7 @@ def _envelope_arrays(store: _Store) -> _Problems:
         return
     ranges = store.chromosomes()
     size = ranges[-1][2] if ranges else 0
-    for name, dtype in _VARIANT_DTYPES.items():
+    for name, dtype in _variant_dtypes(store.keys).items():
         yield from _shape(store, f"variants/{name}", dtype, size)
     yield from _index_shapes(store)
     yield from _counted(store, size)
@@ -560,6 +605,7 @@ _SCHEMA: Final = {
     "counts.far_pairs": "int",
     "counts.partner_entries": "int",
     "counts.alids_left_out": "int",
+    "counts.cpras_left_out": "int",
     "software": "object",
     "software.ogld": "str",
     "software.numpy": "str",
@@ -569,17 +615,34 @@ _SCHEMA: Final = {
     "build.wall_seconds": "number",
     "build.peak_memory_bytes": "int",
     "build.threads": "int",
+    "cpra_normal_form": "object",
 }
 
 #: The keys a format version adds, and the version that added them: required from it on, and
 #: checked whenever they are there. A 0.1.0 store has no Partner Rows, so it has none of their
 #: keys, and an older one that carries one anyway is still held to its type (ld-store §7, §13).
 _VERSIONED: Final = {
+    "cpra_normal_form": "0.3.0",
+    "counts.cpras_left_out": "0.3.0",
     "t_partner": "0.2.0",
     "partner_code_floor": "0.2.0",
     "counts.partner_entries": "0.2.0",
     "software.zstd": "0.2.0",
 }
+
+#: `adjustment.pc_check_from`, which only a build of Y or MT alone that borrowed the main
+#: Store's PC Check records (ld-store §7; ADR 0109, D5): checked whenever it is there. The keys
+#: are `PcCheckFrom`'s, its one definition, and the assert below holds the two together.
+_BORROWED: Final = {
+    "adjustment.pc_check_from.kind": "store_kind",
+    "adjustment.pc_check_from.panel_id": "str",
+    "adjustment.pc_check_from.ancestry": "str",
+    "adjustment.pc_check_from.samples_sha256": "str",
+    "adjustment.pc_check_from.format_version": "str",
+    "adjustment.pc_check_from.provenance_sha256": "sha256",
+}
+if {key.rpartition(".")[2] for key in _BORROWED} != PcCheckFrom.__required_keys__:
+    raise ImportError("provenance.complete checks other pc_check_from keys than PcCheckFrom's")
 
 #: Each entry of the PC Check's `scan`, one per PC of the PC File (ld-store §7).
 _SCAN_ENTRY: Final = {
@@ -606,6 +669,8 @@ _TYPES: Final[dict[str, Callable[[object], bool]]] = {
     "strings": lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v),
     "hashes": lambda v: isinstance(v, dict) and all(isinstance(x, str) for x in v.values()),
     "kind": lambda v: v in ("genotypes", "ld_matrix"),
+    "store_kind": lambda v: v in ("ld_store", "genotype_store"),
+    "sha256": lambda v: isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) is not None,
 }
 
 
@@ -613,7 +678,7 @@ def _within_null(provenance: dict[str, Any], key: str) -> bool:
     """True when an enclosing key of the schema is null or absent: its own row reports it."""
     parts = key.split(".")
     enclosing = (".".join(parts[:i]) for i in range(1, len(parts)))
-    return any(not isinstance(_lookup(provenance, e), dict) for e in enclosing if e in _SCHEMA)
+    return any(not isinstance(lookup(provenance, e), dict) for e in enclosing if e in _SCHEMA)
 
 
 @dataclass(frozen=True)
@@ -636,7 +701,7 @@ def _null_problem(nullable: str, only: str, context: _Context) -> str | None:
 
 def _key_problem(kind: str, value: object, context: _Context) -> str | None:
     base, nullable, only = kind.partition("?")
-    if value is _MISSING:
+    if value is MISSING:
         return "missing (ld-store §7)"
     if value is None:
         return _null_problem(nullable, only, context)
@@ -652,20 +717,42 @@ def _key_problem(kind: str, value: object, context: _Context) -> str | None:
 
 def _scan_problems(provenance: dict[str, Any]) -> _Problems:
     """The fields §7 names in each entry of the PC Check's `scan`."""
-    scan = _lookup(provenance, "adjustment.pc_check.scan")
+    scan = lookup(provenance, "adjustment.pc_check.scan")
     for i, entry in enumerate(scan if isinstance(scan, list) else []):
         fields = entry if isinstance(entry, dict) else {}
         for key, kind in _SCAN_ENTRY.items():
-            problem = _key_problem(kind, fields.get(key, _MISSING), _Context())
+            problem = _key_problem(kind, fields.get(key, MISSING), _Context())
             if problem is not None:
                 yield f"adjustment.pc_check.scan[{i}].{key}", problem
 
 
+def borrowed_problems(provenance: dict[str, Any]) -> _Problems:
+    """A borrowed PC Check's record (ld-store §7; ADR 0109, D5): `pc_check_from` an object of its
+    six keys, and beside it the check it names and the PC File it judged, never null."""
+    origin = lookup(provenance, "adjustment.pc_check_from")
+    if origin is MISSING:
+        return
+    if not isinstance(origin, dict):
+        yield "adjustment.pc_check_from", f"{origin!r:.80} is not an object (ld-store §7)"
+        return
+    for key, kind in _BORROWED.items():
+        problem = _key_problem(kind, lookup(provenance, key), _Context())
+        if problem is not None:
+            yield key, problem
+    for key in ("adjustment.pc_check", "adjustment.pc_file"):
+        if not isinstance(lookup(provenance, key), dict):
+            yield (
+                key,
+                "not an object, but adjustment.pc_check_from says the check was borrowed: it is "
+                "recorded with the check and the PC File it judged (ld-store §7)",
+            )
+
+
 def _quantile_problems(provenance: dict[str, Any]) -> _Problems:
     """The five quantiles §7 names in `pc_diagnostic.near_100kb_change`."""
-    change = _lookup(provenance, "pc_diagnostic.near_100kb_change")
+    change = lookup(provenance, "pc_diagnostic.near_100kb_change")
     for q in _QUANTILES if isinstance(change, dict) else ():
-        problem = _key_problem("number", change.get(q, _MISSING), _Context())
+        problem = _key_problem("number", change.get(q, MISSING), _Context())
         if problem is not None:
             yield f"pc_diagnostic.near_100kb_change[{q}]", problem
 
@@ -673,6 +760,21 @@ def _quantile_problems(provenance: dict[str, Any]) -> _Problems:
 def _release(version: object) -> tuple[int, ...] | None:
     """A `MAJOR.MINOR.PATCH` version as numbers, or None for one that is not that (§13)."""
     return release_of(version)
+
+
+#: The keys a format version retired, and the version that retired them: required before it, and
+#: checked whenever they are there. A CPRA store (0.3.0) has no reversed indels to drop: an
+#: insertion and a deletion are two CPRAs (ld-store §7, §13; #462).
+_RETIRED: Final = {
+    "variants_dropped.duplicate_reversed_indel": "0.3.0",
+    "counts.alids_left_out": "0.3.0",
+}
+
+
+def _retired(key: str, version: object) -> bool:
+    """Whether `key` left §7 at or before the recorded `version`, so a store of it has none."""
+    gone, told = _RETIRED.get(key), _release(version)
+    return gone is not None and told is not None and told >= (_release(gone) or told)
 
 
 def _added_later(key: str, version: object) -> bool:
@@ -692,18 +794,20 @@ def _provenance_complete(store: _Store) -> _Problems:
         yield "ld_store", "the root group has no ld_store provenance object (ld-store §7)"
         return
     context = _Context(
-        _lookup(provenance, "source.kind"), _lookup(provenance, "pc_diagnostic.pairs.n_pairs")
+        lookup(provenance, "source.kind"), lookup(provenance, "pc_diagnostic.pairs.n_pairs")
     )
-    version = _lookup(provenance, "format_version")
+    version = lookup(provenance, "format_version")
     for key, kind in _SCHEMA.items():
-        if _lookup(provenance, key) is _MISSING and _added_later(key, version):
+        absent = lookup(provenance, key) is MISSING
+        if absent and (_added_later(key, version) or _retired(key, version)):
             continue
         if not _within_null(provenance, key):
-            problem = _key_problem(kind, _lookup(provenance, key), context)
+            problem = _key_problem(kind, lookup(provenance, key), context)
             if problem is not None:
                 yield key, problem
     yield from _scan_problems(provenance)
     yield from _quantile_problems(provenance)
+    yield from borrowed_problems(provenance)
 
 
 @_rule("provenance.encoding")
@@ -811,6 +915,112 @@ def _provenance_threshold(store: _Store) -> _Problems:
     yield from _t_far_records(store)
 
 
+#: What a ploidy record holds (ld-store §7, ADR 0109), each key with its check: the keys are
+#: `Ploidy`'s, its one definition, and the assert below holds the two together.
+_PLOIDY_KEYS: Final[dict[str, Callable[[object], bool]]] = {
+    "chromosomes": lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v),
+    "sex_source": lambda v: isinstance(v, str),
+    "males": lambda v: _is_int(v) or v is None,
+    "females": lambda v: _is_int(v) or v is None,
+    "male_x_coding": lambda v: isinstance(v, str),
+    "x_pars_grch38": lambda v: isinstance(v, list),
+    "mac_min_haploid": _is_int,
+}
+if set(_PLOIDY_KEYS) != Ploidy.__required_keys__:
+    raise ImportError("provenance.ploidy checks other keys than Ploidy's (ld-store §7)")
+#: Where a store needs every kept sample's sex: a male's copies differ from a female's.
+_SEXED: Final = frozenset({"X", "Y"})
+
+
+def _conversions_typed(value: object) -> bool:
+    """`conversions`: each fileset's `Conversion`, with exactly its keys."""
+    return isinstance(value, dict) and all(
+        isinstance(c, dict) and set(c) == Conversion.__required_keys__ for c in value.values()
+    )
+
+
+@_rule("provenance.ploidy")
+def _provenance_ploidy(store: _Store) -> _Problems:
+    """`variant_filters` says what the store holds: `autosomes_only` true and no `ploidy` for
+    the autosomes alone; `autosomes_only` false and a `ploidy` record naming exactly the X, Y and
+    MT it holds, with the 0/2 male X coding, GRCh38's PARs, and no female when it holds Y
+    (ld-store §7, ADR 0109). A store of X built by diploid arithmetic would pass every other
+    rule, its frequencies and MACs silently wrong; this is the rule that names it."""
+    filters = store.value("variant_filters")
+    if not isinstance(filters, dict):
+        raise _Unchecked("variant_filters", "provenance variant_filters is not an object")
+    held = [name for name, _, _ in store.chromosomes() if name in NON_AUTOSOMES]
+    ploidy = filters.get("ploidy", MISSING)
+    if not held:
+        yield from _autosome_problems(filters.get("autosomes_only"), ploidy)
+        return
+    if filters.get("autosomes_only") is not False:
+        yield (
+            "variant_filters.autosomes_only",
+            (f"the store holds {', '.join(held)}, so autosomes_only is false (ld-store §7)"),
+        )
+    if not isinstance(ploidy, dict):
+        yield (
+            "variant_filters.ploidy",
+            (
+                f"the store holds {', '.join(held)} and records how it counted their copies in no "
+                "ploidy object (ld-store §7, ADR 0109)"
+            ),
+        )
+        return
+    yield from _ploidy_types(ploidy, lookup(store.provenance, "source.kind"), held)
+    yield from _ploidy_values(ploidy, held)
+
+
+def _autosome_problems(autosomes_only: object, ploidy: object) -> _Problems:
+    if autosomes_only is not True:
+        yield (
+            "variant_filters.autosomes_only",
+            ("the store holds the autosomes only, so autosomes_only is true (ld-store §7)"),
+        )
+    if ploidy is not MISSING:
+        yield (
+            "variant_filters.ploidy",
+            ("the store holds the autosomes only, so it records no ploidy (ld-store §7)"),
+        )
+
+
+def _ploidy_types(ploidy: dict[str, Any], source: object, held: list[str]) -> _Problems:
+    """Every key typed. A build of X or Y counts its sexes; a build of MT alone may not know
+    them (null, never 0), and neither may an import."""
+    for key, check in _PLOIDY_KEYS.items():
+        if key not in ploidy or not check(ploidy[key]):
+            yield f"variant_filters.ploidy.{key}", f"{ploidy.get(key)!r} is missing or mistyped"
+    if source != "ld_matrix" and _SEXED & set(held):
+        yield from _sexes_counted(ploidy)
+    if "conversions" in ploidy and not _conversions_typed(ploidy["conversions"]):
+        yield "variant_filters.ploidy.conversions", "not a Conversion per fileset (ld-store §7)"
+
+
+def _sexes_counted(ploidy: dict[str, Any]) -> _Problems:
+    for key in ("males", "females"):
+        if key in ploidy and ploidy[key] is None:
+            yield (
+                f"variant_filters.ploidy.{key}",
+                ("null: a build of X or Y counts its kept samples' sexes (ld-store §7)"),
+            )
+
+
+def _ploidy_values(ploidy: dict[str, Any], held: list[str]) -> _Problems:
+    """The values the store and the rulings fix: its chromosomes, the coding, the PARs, and no
+    female in a store of Y."""
+    expected: dict[str, tuple[object, str]] = {
+        "chromosomes": (held, f"the store holds {held}"),
+        "male_x_coding": (MALE_X_CODING, f"a male's one X copy is coded {MALE_X_CODING} (D1)"),
+        "x_pars_grch38": ([list(par) for par in X_PARS], "not GRCh38's PARs"),
+    }
+    if "Y" in held:
+        expected["females"] = (0, "a store holding Y is built from males only")
+    for key, (value, why) in expected.items():
+        if ploidy.get(key) != value:
+            yield f"variant_filters.ploidy.{key}", f"{ploidy.get(key)!r}: {why} (ADR 0109)"
+
+
 @_rule("provenance.partner_threshold")
 def _provenance_partner_threshold(store: _Store) -> _Problems:
     """t_partner is never above t_far, and `partner_code_floor` is its floor at the recorded
@@ -874,7 +1084,7 @@ def _variants_order(store: _Store) -> _Problems:
         carry_alid = np.empty(0, dtype=np.str_)
         for lo, hi in windows(start, stop, _ROWS):
             pos = np.concatenate([carry_pos, store.read("variants/position", lo, hi)])
-            alid = np.concatenate([carry_alid, _strings(store, "alid", lo, hi)])
+            alid = np.concatenate([carry_alid, _strings(store, store.keys.key, lo, hi)])
             after = (pos[1:] > pos[:-1]) | ((pos[1:] == pos[:-1]) & (alid[1:] > alid[:-1]))
             first = lo - len(carry_pos) + 1
             yield from _flag(f"variants rows (chromosome {chrom})", ~after, first, "out of order")
@@ -889,28 +1099,64 @@ def _engine_alid(chrom: str, position: int, a1: str, a2: str) -> tuple[str, str,
     return o.alid, o.a1, o.a2
 
 
+_BASES: Final = frozenset("ACGT")
+
+
+def _cpra_of(chrom: str, position: int, ref: str, alt: str) -> str | None:
+    """The CPRA a row of `position`, `ref` and `alt` must carry, or None where it can carry
+    none: alleles over A, C, G, T that differ, and normal by shape, so `trim_alleles` leaves them
+    unchanged (store-format §4.0). Whether REF is the genome's needs the Byte Genome, which
+    validation does not read: the build formed every key through `to_cpra` against it."""
+    if not (ref and alt and ref != alt and _BASES.issuperset(ref) and _BASES.issuperset(alt)):
+        return None
+    if trim_alleles(position, ref, alt) != (position, ref, alt):
+        return None
+    return format_cpra(chrom, position, ref, alt)
+
+
 @_rule("variants.identity")
 def _variants_identity(store: _Store) -> _Problems:
+    k = store.keys
+    cpra = k == CPRA_COLUMNS
     for chrom, start, stop in store.chromosomes():
         for lo, hi in windows(start, stop, _ROWS):
             pos = store.read("variants/position", lo, hi)
-            alid, a1, a2 = (_strings(store, name, lo, hi) for name in ("alid", "a1", "a2"))
-            rows = zip(pos, alid, a1, a2, strict=True)
-            bad = np.array(
-                [_engine_alid(chrom, int(p), x, y) != (s, x, y) for p, s, x, y in rows], dtype=bool
-            )
-            yield from _flag(
-                "variants/alid", bad, lo, "not the engine's ALID of its position, a1 and a2"
-            )
+            key, a1, a2 = (_strings(store, name, lo, hi) for name in (k.key, k.first, k.second))
+            rows = zip(pos, key, a1, a2, strict=True)
+            if cpra:
+                bad = np.array(
+                    [_cpra_of(chrom, int(p), x, y) != s for p, s, x, y in rows], dtype=bool
+                )
+                what = "not the normal CPRA of its position, ref and alt (store-format §4.0)"
+            else:
+                bad = np.array(
+                    [_engine_alid(chrom, int(p), x, y) != (s, x, y) for p, s, x, y in rows],
+                    dtype=bool,
+                )
+                what = "not the engine's ALID of its position, a1 and a2"
+            yield from _flag(f"variants/{k.key}", bad, lo, what)
 
 
 @_rule("variants.frequency")
 def _variants_frequency(store: _Store) -> _Problems:
-    for lo, hi in windows(0, store.array("variants/a1_frequency").shape[0], _ROWS):
-        f = store.read("variants/a1_frequency", lo, hi).astype(np.float64)
+    path = f"variants/{store.keys.frequency}"
+    for lo, hi in windows(0, store.array(path).shape[0], _ROWS):
+        f = store.read(path, lo, hi).astype(np.float64)
         with np.errstate(invalid="ignore"):
             bad = ~(np.isfinite(f) & (f > 0) & (f < 1))
-        yield from _flag("variants/a1_frequency", bad, lo, "not finite and in (0, 1)")
+        yield from _flag(path, bad, lo, "not finite and in (0, 1)")
+
+
+@_rule("provenance.cpra_normal_form")
+def _provenance_cpra_normal_form(store: _Store) -> _Problems:
+    """A CPRA store records exactly a 0.4.0 release's `cpra_normal_form`, on GRCh38; a sorted
+    store records none (ld-store §7, §13; ADR 0108 §9). The reader refuses either at open."""
+    if not isinstance(store.provenance, dict):
+        return
+    try:
+        store_form(store.provenance, kind=store.kind, location="the store")
+    except InputError as refused:
+        yield "cpra_normal_form", str(refused)
 
 
 # ------------------------------------------------------------------ the ALID index
@@ -918,7 +1164,7 @@ def _variants_frequency(store: _Store) -> _Problems:
 
 def _index_rows(store: _Store) -> npt.NDArray[np.int64]:
     """The Variant Set row each entry of the ALID index names, whole."""
-    return store.read(layout.ALID_INDEX_ROW).astype(np.int64)
+    return store.read(store.index.row).astype(np.int64)
 
 
 def _index_keys(store: _Store) -> npt.NDArray[Any]:
@@ -929,11 +1175,11 @@ def _index_keys(store: _Store) -> npt.NDArray[Any]:
     rather than failing on an array too short for the entries it names (ld-store §12; ogld#42's fix
     round 3)."""
     width = layout.ALID_INDEX_WIDTH
-    values = store.read(layout.ALID_INDEX_ALID)
-    entries = int(store.array(layout.ALID_INDEX_ROW).shape[0])
+    values = store.read(store.index.key)
+    entries = int(store.array(store.index.row).shape[0])
     if values.size != entries * width:
         raise _Unchecked(
-            layout.ALID_INDEX_ALID,
+            store.index.key,
             f"holds {values.size:,} bytes, not {entries:,} keys of {width}: one key an entry "
             "(alid_index.count)",
         )
@@ -957,7 +1203,7 @@ def _table_alids(
     store: _Store, lo: int, hi: int
 ) -> tuple[npt.NDArray[np.str_], npt.NDArray[np.bool_]]:
     """Rows [lo, hi)'s ALIDs, and whether each fits the index's slot (ld-store §2; ADR 0096)."""
-    alids = _strings(store, "alid", lo, hi)
+    alids = _strings(store, store.keys.key, lo, hi)
     return alids, layout.alid_fits(alids)
 
 
@@ -965,7 +1211,7 @@ def _table_alids(
 def _alid_index_rows(store: _Store) -> _Problems:
     """One entry a variant: each names a row of the Variant Set, none of them twice, and every
     ALID that fits the slot is named by one (ld-store §2, §6; ADR 0096)."""
-    path = layout.ALID_INDEX_ROW
+    path = store.index.row
     rows = _index_rows(store)
     size = store.array("variants/position").shape[0]
     yield from _flag(path, (rows < 0) | (rows >= size), 0, "is not a row of the Variant Set")
@@ -979,7 +1225,10 @@ def _alid_index_rows(store: _Store) -> _Problems:
     for lo, hi in windows(0, size, _ROWS):
         _, fits = _table_alids(store, lo, hi)
         yield from _flag(
-            "variants/alid", fits & (by_row[lo:hi] < 0), lo, "has no entry in the ALID index"
+            f"variants/{store.keys.key}",
+            fits & (by_row[lo:hi] < 0),
+            lo,
+            "has no entry in the ALID index",
         )
 
 
@@ -987,9 +1236,9 @@ def _alid_index_rows(store: _Store) -> _Problems:
 def _alid_index_order(store: _Store) -> _Problems:
     """The keys ascend bytewise: the order every search over them depends on (ld-store §2; ADR
     0096)."""
-    path = layout.ALID_INDEX_ALID
+    path = store.index.key
     width = layout.ALID_INDEX_WIDTH
-    count = int(store.array(layout.ALID_INDEX_ALID).shape[0]) // width
+    count = int(store.array(store.index.key).shape[0]) // width
     carry = np.empty(0, dtype=f"|S{width}")
     for lo, hi in windows(0, count, _ROWS):
         keys = store.read(path, lo * width, hi * width).reshape(-1, width)
@@ -1006,7 +1255,7 @@ def _alid_index_keys(store: _Store) -> _Problems:
     fits the slot, no key was truncated into it, and none is a key no variant has. One variant
     answering to another's name is what the width exists to prevent (ld-store §2; ADR 0096;
     opengwasdb issue #127)."""
-    path = layout.ALID_INDEX_ALID
+    path = store.index.key
     width = layout.ALID_INDEX_WIDTH
     keys = _index_keys(store)
     by_row = _entries_by_row(store)
@@ -1031,19 +1280,19 @@ def _alid_index_count(store: _Store) -> _Problems:
     ALIDs wider than the slot (ld-store §2, §6, §7; ADR 0096)."""
     width = layout.ALID_INDEX_WIDTH
     size = store.array("variants/position").shape[0]
-    entries = int(store.array(layout.ALID_INDEX_ROW).shape[0])
-    held = int(store.array(layout.ALID_INDEX_ALID).shape[0])
+    entries = int(store.array(store.index.row).shape[0])
+    held = int(store.array(store.index.key).shape[0])
     if held != entries * width:
         yield (
-            layout.ALID_INDEX_ALID,
+            store.index.key,
             f"holds {held:,} bytes, not {entries:,} keys of {width}: one key an entry "
             "(ld-store §6)",
         )
     wide = sum(int((~_table_alids(store, lo, hi)[1]).sum()) for lo, hi in windows(0, size, _ROWS))
-    recorded = store.integer("counts.alids_left_out")
+    recorded = store.integer(f"counts.{store.index.left_out}")
     if recorded != wide:
         yield (
-            "counts.alids_left_out",
+            f"counts.{store.index.left_out}",
             f"records {recorded:,} left out, but {wide:,} of the {size:,} ALIDs are wider than "
             "the slot: the count is the table's (ld-store §7)",
         )
@@ -1053,9 +1302,9 @@ def _alid_index_count(store: _Store) -> _Problems:
 def _alid_mmap(store: _Store) -> _Problems:
     """Optional local bytes must exactly reproduce the canonical arrays (ADR 0098)."""
     try:
-        companion = layout.alid_companion(store.root)
+        companion = layout.alid_companion(store.root, store.index)
     except InputError as invalid:
-        yield layout.ALID_MMAP, str(invalid)
+        yield store.index.mmap, str(invalid)
         return
     if companion is None:
         return
@@ -1068,7 +1317,8 @@ def require_alid_mmap(root: zarr.Group, directory: Path, count: int) -> None:
     Publication and `alid_index.count` use one check; lookup deliberately checks integrity
     and content binding only, under the trusted-producer model (ADR 0098).
     """
-    store = _Store(root, root.attrs.get("ld_store"))
+    kind = "ld_store" if "ld_store" in root.attrs else "genotype_store"
+    store = _Store(root, root.attrs.get(kind), kind=kind)
     try:
         problems = list(_alid_mmap_contents(store, directory, count))
     except _Unchecked as stopped:
@@ -1080,10 +1330,10 @@ def require_alid_mmap(root: zarr.Group, directory: Path, count: int) -> None:
 
 
 def _alid_mmap_contents(store: _Store, directory: Path, count: int) -> _Problems:
-    entries = int(store.array(layout.ALID_INDEX_ROW).shape[0])
+    entries = int(store.array(store.index.row).shape[0])
     if count != entries:
         yield (
-            layout.ALID_MMAP,
+            store.index.mmap,
             str(
                 layout.alid_mmap_error(
                     directory / layout.ALID_MMAP_MANIFEST,
@@ -1092,7 +1342,7 @@ def _alid_mmap_contents(store: _Store, directory: Path, count: int) -> _Problems
             ),
         )
         return
-    for payload in layout.ALID_MMAP_PAYLOADS:
+    for payload in store.index.payloads:
         with (directory / payload.name).open("rb") as stream:
             for lo, hi in windows(0, entries, _ROWS):
                 canonical = store.read(
@@ -1100,7 +1350,7 @@ def _alid_mmap_contents(store: _Store, directory: Path, count: int) -> _Problems
                 ).astype(payload.dtype, copy=False)
                 if stream.read(canonical.nbytes) != canonical.tobytes():
                     yield (
-                        layout.ALID_MMAP,
+                        store.index.mmap,
                         str(
                             layout.alid_mmap_error(
                                 directory / payload.name,
@@ -1112,7 +1362,7 @@ def _alid_mmap_contents(store: _Store, directory: Path, count: int) -> _Problems
             else:
                 if stream.read(1):
                     yield (
-                        layout.ALID_MMAP,
+                        store.index.mmap,
                         str(
                             layout.alid_mmap_error(
                                 directory / payload.name, "trailing payload bytes"

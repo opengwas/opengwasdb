@@ -24,9 +24,10 @@ import numpy as np
 import numpy.typing as npt
 from ogquery.ld.format import InputError
 from ogquery.ld.format.geometry import chromosome_index, local_rows, windows
-from ogquery.ld.store import Variants
+from ogquery.ld.store import CpraVariants, Variants
 
-from opengwasdb.ld.build import pc_check, tiles
+from opengwasdb.ld.build import alleles, pc_check, tiles
+from opengwasdb.ld.build.borrowed import Borrowed
 from opengwasdb.ld.build.diagnostic import (
     CHANGE_BP,
     ChanceRates,
@@ -46,11 +47,12 @@ from opengwasdb.ld.build.inputs import (
     read_keep,
     read_pc_file,
 )
-from opengwasdb.ld.build.variant_set import Chromosome, Pass
+from opengwasdb.ld.build.variant_set import Chromosome, CpraIdentity, Pass
+from opengwasdb.ld.format import PcCheckFrom
 from opengwasdb.ld.format.geometry import chromosome_ranges
 from opengwasdb.ld.genotypes import Covariates, Genotypes, covariates, prepare, r, residuals
 from opengwasdb.ld.store import StoreWriter
-from opengwasdb.variants.sorted_spelling import SortedIdentity
+from opengwasdb.variants.ploidy import OWN_STORE
 
 STRINGS: Final = np.dtypes.StringDType()
 
@@ -63,6 +65,8 @@ class Plan:
     samples: Samples
     filesets: list[Fileset]
     pcs: PcFile | None
+    #: The kept samples' sex, from the psams' SEX column: X outside the PARs, and Y, need it.
+    sexes: alleles.Sexes
 
 
 def plan(pgens: tuple[Path, ...], keep: Path, pcs: Path | None, panel: str) -> Plan:
@@ -76,15 +80,19 @@ def plan(pgens: tuple[Path, ...], keep: Path, pcs: Path | None, panel: str) -> P
     if len(set(names)) != len(names):
         raise InputError(f"panel {panel}: two pgens share a file name: {', '.join(names)}")
     samples = Samples(tuple(order))
-    return Plan(panel, samples, sets, None if pcs is None else read_pc_file(pcs, samples, panel))
+    sexes = alleles.sexes([s.psam for s in sets], samples.iids, panel)
+    pc_file = None if pcs is None else read_pc_file(pcs, samples, panel)
+    return Plan(panel, samples, sets, pc_file, sexes)
 
 
 @dataclass(frozen=True)
 class Choice:
-    """The covariates PC Adjustment regresses out, and the PC Check that chose them."""
+    """The covariates PC Adjustment regresses out, and the PC Check that chose them; `origin`
+    names the Store that ran that check when it was borrowed (ADR 0109, D5)."""
 
     covariates: Covariates
     checked: pc_check.Checked | None
+    origin: PcCheckFrom | None = None
 
 
 def choose(the_plan: Plan, found: Pass, k_target: int, k_min: int) -> Choice:
@@ -92,7 +100,10 @@ def choose(the_plan: Plan, found: Pass, k_target: int, k_min: int) -> Choice:
     n = the_plan.samples.n
     if the_plan.pcs is None:
         return Choice(covariates([], None, n), None)
-    windows = pc_check.merge([found.windows[c.name] for c in found.chromosomes])
+    # PCs stay autosomal (ADR 0109, D5): only the autosomes were scanned.
+    windows = pc_check.merge(
+        [found.windows[c.name] for c in found.chromosomes if c.name in found.windows]
+    )
     try:
         checked = pc_check.check(
             windows, the_plan.pcs.values, names=the_plan.pcs.names, k_target=k_target, k_min=k_min
@@ -101,6 +112,30 @@ def choose(the_plan: Plan, found: Pass, k_target: int, k_min: int) -> Choice:
         raise InputError(f"panel {the_plan.panel}: {refused}") from refused
     columns = [the_plan.pcs.names.index(name) for name in checked.covariates]
     return Choice(covariates(checked.covariates, the_plan.pcs.values[:, columns], n), checked)
+
+
+#: The Variant Sets a borrowed PC Check is for: each chromosome with a Store of its own, alone (Y
+#: alone, MT alone), by the owner's ruling of 29 November 2026 (ADR 0109, D5).
+_BORROWERS: Final = tuple([name] for name in OWN_STORE)
+
+
+def lend(the_plan: Plan, found: Pass, borrowed: Borrowed, k_target: int, k_min: int) -> Choice:
+    """The borrowed check's covariates, for a Variant Set of Y alone or MT alone; any other build,
+    X alone included, is refused one, naming what it holds (ADR 0109, D5). The covariates are read
+    from this build's PC File, which `borrow` matched by SHA-256."""
+    held = [c.name for c in found.chromosomes]
+    if held not in _BORROWERS:
+        raise InputError(
+            f"panel {the_plan.panel}: the build holds {', '.join(held)}; a PC Check is borrowed "
+            "only by a Store of Y alone or MT alone, which has no autosomal window: any other "
+            "runs its own (ADR 0109, D5)"
+        )
+    assert the_plan.pcs is not None, "BuildInputs refuses a borrowed check at k = 0"
+    names = borrowed.covariates
+    columns = [the_plan.pcs.names.index(name) for name in names]
+    checked = pc_check.Checked(borrowed.check, names, borrowed.kept, k_target, k_min)
+    values = the_plan.pcs.values[:, columns]
+    return Choice(covariates(names, values, the_plan.samples.n), checked, borrowed.origin)
 
 
 def _blocks(
@@ -131,19 +166,30 @@ def drop_flat(the_plan: Plan, found: Pass, chosen: Covariates) -> list[Chromosom
 
 
 def variants_table(chromosomes: list[Chromosome]) -> Variants:
-    """The store's variant table (ld-store §2): the chromosomes in order, strings of any length."""
-    oriented = [o for c in chromosomes for o in c.oriented]
-    return Variants(
-        chrom=_strings(oriented, "chrom"),
-        position=np.concatenate([c.position for c in chromosomes]),
-        alid=_strings(oriented, "alid"),
-        a1=_strings(oriented, "a1"),
-        a2=_strings(oriented, "a2"),
-        a1_frequency=np.concatenate([c.a1_frequency for c in chromosomes]),
+    """Deprecated, and refused: a build no longer forms a sorted variant table (LD Store 0.2.0).
+    It keys every variant by CPRA, r for ALT (LD Store 0.3.0; #462, ADR 0111), and its table is
+    `cpra_variants_table`'s. Kept so a caller of the old name fails loudly, never reading a CPRA
+    table as a sorted one."""
+    raise TypeError(
+        "passes.variants_table formed a sorted (LD Store 0.2.0) variant table, which no build "
+        "writes since #462; call passes.cpra_variants_table, which returns CpraVariants"
     )
 
 
-def _strings(oriented: list[SortedIdentity], name: str) -> npt.NDArray[np.str_]:
+def cpra_variants_table(chromosomes: list[Chromosome]) -> CpraVariants:
+    """The store's variant table (ld-store §2): the chromosomes in order, strings of any length."""
+    oriented = [o for c in chromosomes for o in c.oriented]
+    return CpraVariants(
+        chrom=_strings(oriented, "chrom"),
+        position=np.concatenate([c.position for c in chromosomes]),
+        cpra=_strings(oriented, "cpra"),
+        ref=_strings(oriented, "ref"),
+        alt=_strings(oriented, "alt"),
+        alt_frequency=np.concatenate([c.alt_frequency for c in chromosomes]),
+    )
+
+
+def _strings(oriented: list[CpraIdentity], name: str) -> npt.NDArray[np.str_]:
     """One identity column as numpy's variable-width strings: a fixed-width array would give
     every one of millions of ALIDs the width of the longest, an indel of up to 1,000 bases."""
     column: npt.NDArray[np.str_] = np.array([getattr(o, name) for o in oriented], dtype=STRINGS)
@@ -182,7 +228,7 @@ def _chance_calls(
         mine = local_rows(rows[own], ranges[i][0])
         picked = c.without(~np.isin(np.arange(len(c)), mine))
         calls.extend(dosages for _, dosages in _blocks(the_plan, picked))
-        signs.append(picked.a1_is_alt)
+        signs.append(picked.alt_sign)
     return np.concatenate(calls), np.concatenate(signs)
 
 
@@ -221,7 +267,7 @@ def _genotype_blocks(
     Adjustment by `chosen`, and at k > 0 also unadjusted, for the PC Diagnostic."""
     plain = covariates([], None, the_plan.samples.n) if chosen.k else None
     for first, dosages in _blocks(the_plan, chromosome, tiles.BLOCK_ROWS):
-        a1_is_alt = chromosome.a1_is_alt[first : first + len(dosages)]
-        adjusted = prepare(dosages, chosen, a1_is_alt)
-        unadjusted = None if plain is None else prepare(dosages, plain, a1_is_alt)
+        alt_sign = chromosome.alt_sign[first : first + len(dosages)]
+        adjusted = prepare(dosages, chosen, alt_sign)
+        unadjusted = None if plain is None else prepare(dosages, plain, alt_sign)
         yield first, adjusted, unadjusted

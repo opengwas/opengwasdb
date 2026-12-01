@@ -1,6 +1,6 @@
 # Store format versioning, reader obligations, and migration expectations
 
-> **§1 narrowed by [ADR 0109](0109-splice-analyses-into-and-out-of-a-hybrid-store-release.md) §9**
+> **§1 narrowed by [ADR 0112](0112-splice-analyses-into-and-out-of-a-hybrid-store-release.md) §9**
 > (issue #520; the orchestrator's ruling of 28 Nov 2026): a `provenance` block that only
 > records how a release was made, which no reader needs to decode or answer anything, is
 > compatible and moves no `format_version`. `provenance.converted_from` (#492) and

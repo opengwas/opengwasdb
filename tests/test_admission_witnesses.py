@@ -24,6 +24,9 @@ WITNESSES = {
     "completion.mask_binary",
     "csr.segment_order",
     "associations.se_negative",
+    # From admission/17 (#517, spec §20.0a): the CPRA rules witness the five reasons it adds.
+    "variant_table.cpra_shape",
+    "variant_table.ref_alt",
 }
 
 

@@ -1,6 +1,6 @@
 """`splice-release --drop`: Analyses leave a Hybrid Store Release, renumbered and proven (#521).
 
-ADR 0109 §1-§9. The fixture is `splice_releases`' completed, clumped Hybrid with Rho and an
+ADR 0112 §1-§9. The fixture is `splice_releases`' completed, clumped Hybrid with Rho and an
 Indexed Variant Subset. One splice, run once through the command line for the module, drops
 `a` (index 0, the worst case for the Dense planes: every column after it moves) and `e` (the
 last index, and the only Analysis observing `E_ONLY`'s off-panel variants, which the drop
@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 import pytest
 import zarr
+from cli_output import normalize_cli_output
 from clump_stores import LD_STORE
 from ogquery.analyses import UnknownAnalysisError
 from splice_releases import E_ONLY, SUBSET, copied, subset_list
@@ -30,13 +31,12 @@ from opengwasdb.layouts.hybrid.splice import (
     SpliceProofError,
     SubsetInput,
     plan_splice,
-    prove_answers,
-    prove_splice,
     splice_release,
 )
+from opengwasdb.layouts.hybrid.splice_proof import prove_answers, prove_splice
 from opengwasdb.query import query_store
 from opengwasdb.store.fingerprint import release_fingerprint
-from opengwasdb.store_reader.analyses import read_analyses
+from opengwasdb.store_reader.analyses import AnalysesTable, read_analyses
 from opengwasdb.store_reader.guard import ReleaseIdentity
 
 DROPPED = ["a", "e"]
@@ -45,7 +45,7 @@ EUR = {"EUR": str(LD_STORE)}
 
 #: Every phase a splice of the fixture runs, in order: it has Rho, Clumps and a subset.
 PHASES = [
-    "copy", "dense", "overflow", "shared_axis", "by_variant", "rho", "tables", "tiers",
+    "copy", "dense", "overflow", "shared_axis", "by_variant", "tables", "rho", "tiers",
     "recount", "clumps", "indexed_subsets", "overview", "proof", "validate",
 ]
 
@@ -67,7 +67,7 @@ def spliced(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict
     """The seed with `a` and `e` dropped, through the command line, once for the module: the
     published path, the one JSON object it printed, and what it logged.
 
-    It is handed an attestation, which a drop uses none of (ADR 0109 §12)."""
+    It is handed an attestation, which a drop uses none of (ADR 0112 §12)."""
     root = tmp_path_factory.mktemp("spliced")
     record = root / "source-record.json"
     record.write_text(json.dumps({"rsid_conflict_policy": "drop", "attested_by": "test"}))
@@ -229,6 +229,42 @@ def test_a_drop_the_adr_refuses_is_refused_by_name(
         plan_splice(splice_seed, drop=drop)
 
 
+@pytest.mark.parametrize("manifest_path", ["manifest.json", "dense/manifest.json"])
+def test_splice_plan_refuses_disagreement_between_source_clumps_declarations(
+    splice_seed: Path, tmp_path: Path, manifest_path: str,
+) -> None:
+    source = copied(splice_seed, tmp_path)
+    path = source / manifest_path
+    manifest = json.loads(path.read_text())
+    assert manifest.pop("clumps")
+    path.write_text(json.dumps(manifest))
+
+    with pytest.raises(SpliceError, match="Dense Component and Ragged Overflow disagree on Clumps"):
+        plan_splice(source, drop=DROPPED)
+
+
+@pytest.mark.parametrize("remaining", [".", "dense"])
+def test_splice_plan_refuses_clumps_left_by_an_interrupted_rerun(
+    splice_seed: Path, tmp_path: Path, remaining: str,
+) -> None:
+    source = copied(splice_seed, tmp_path)
+    for component in (".", "dense"):
+        manifest_path = source / component / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        assert manifest.pop("clumps")
+        manifest_path.write_text(json.dumps(manifest))
+
+        tier_path = source / component / "data.zarr/top_hits/p_5e_08"
+        tier = zarr.open_group(str(tier_path), mode="r+")
+        assert "clumps" in tier
+        if component != remaining:
+            del tier["clumps"]
+
+    with pytest.raises(SpliceError, match="Clumps declaration and 5e-8 group disagree") as refused:
+        plan_splice(source, drop=DROPPED)
+    assert str(refused.value).startswith(f"{source / remaining}:")
+
+
 def test_a_clumped_source_without_its_ld_store_is_refused(
     splice_seed: Path, tmp_path: Path
 ) -> None:
@@ -267,11 +303,6 @@ def test_an_existing_destination_is_refused(splice_seed: Path, tmp_path: Path) -
     with pytest.raises(SpliceError, match="already exists"):
         splice_release(splice_seed, tmp_path / "out", drop=["e"], ld_stores=EUR,
                        indexed_subsets=_subsets(splice_seed))
-
-
-def test_the_add_direction_is_refused_until_it_exists(splice_seed: Path) -> None:
-    with pytest.raises(SpliceError, match="#522"):
-        plan_splice(splice_seed, add=splice_seed, drop=["e"])
 
 
 def _rho_attrs(release: Path) -> Any:
@@ -503,6 +534,65 @@ def test_the_crossover_record_keeps_the_kept_analyses(
     }
 
 
+#: The fixture's imputation-failed cells, by Analysis: on-panel cells its Dense planes hold
+#: missing, counted once by hand from the seed's planes (`e`'s 9 attempts, 1 overwritten).
+FAILED_HELD = {"a": 0, "b": 0, "c": 0, "d": 0, "e": 8}
+
+
+def _completion(release: Path) -> dict[str, Any]:
+    manifest = json.loads((release / "dense" / "manifest.json").read_text())
+    completion: dict[str, Any] = manifest["provenance"]["completion"]
+    return completion
+
+
+def test_imputation_failed_is_restated_as_a_delta(
+    splice_seed: Path, spliced: dict[str, Any]
+) -> None:
+    """`n_missing_imputation_failed` is SOURCE's total less what the dropped Analyses hold,
+    counted from their own Dense columns (owner's ruling, #522)."""
+    assert _completion(splice_seed)["n_missing_imputation_failed"] == sum(FAILED_HELD.values())
+    assert _completion(spliced["path"])["n_missing_imputation_failed"] == sum(
+        FAILED_HELD[aid] for aid in KEPT)
+
+
+def test_imputation_failed_is_not_the_kept_quality_rows(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    """`c` and `d` have no quality row, yet a crossover overwrote 6 missing attempts of
+    each, and `e`'s row counts one overwritten attempt: the kept rows' sum (9) is not the
+    cells the kept Analyses hold (8)."""
+    dropped = ["c", "d"]
+    rows = _quality(splice_seed)
+    kept_rows = sum(int(row["n_missing"]) for key, row in rows.items() if key[0] not in dropped)
+    held = sum(n for aid, n in FAILED_HELD.items() if aid not in dropped)
+    assert {key[0] for key in rows}.isdisjoint(dropped)
+    assert kept_rows != held
+    out = tmp_path / "spliced.opengwasdb"
+    splice_release(splice_seed, out, drop=dropped, ld_stores=EUR,
+                   indexed_subsets=_subsets(splice_seed))
+    assert _completion(out)["n_missing_imputation_failed"] == held
+
+
+def test_a_dropped_analysis_with_observed_cells_left_out_is_refused(
+    splice_seed: Path, tmp_path: Path
+) -> None:
+    """An observed cell left out for its SE (#338) is missing in the planes like an
+    imputation-failed one, and nothing records which of them is on a panel row: the delta
+    cannot be taken, so the drop is refused, never guessed."""
+    copy = copied(splice_seed, tmp_path)
+    path = copy / "dense" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    record = manifest["provenance"]["completion"]["se_out_of_range"]
+    record["observed"][_index(splice_seed)["e"]] = 1
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(SpliceError, match=r"'e'.*se_out_of_range"):
+        plan_splice(copy, drop=DROPPED)
+
+
+def _index(release: Path) -> dict[str, int]:
+    return {aid: int(r["analysis_index"]) for aid, r in _rows(release).items()}
+
+
 def test_the_overview_names_the_new_release(spliced: dict[str, Any]) -> None:
     manifest = json.loads((spliced["path"] / "manifest.json").read_text())
     page = (spliced["path"] / "overview.html").read_text(encoding="utf-8")
@@ -516,10 +606,10 @@ def test_the_overview_names_the_new_release(spliced: dict[str, Any]) -> None:
 def test_lineage_records_the_source_and_its_fingerprint(
     splice_seed: Path, spliced: dict[str, Any]
 ) -> None:
-    for name in ("manifest.json", "dense/manifest.json"):
+    for name, version in (("manifest.json", "0.3.1"), ("dense/manifest.json", "0.3.0")):
         manifest = json.loads((spliced["path"] / name).read_text())
         assert manifest["release_id"] not in ("splice-rel", "")
-        assert manifest["format_version"] == "0.3.0"
+        assert manifest["format_version"] == version
         (entry,) = manifest["provenance"]["lineage"]
         assert entry["source_release_id"] == "splice-rel"
         assert entry["source_fingerprint"] == spliced["fingerprint_before"]
@@ -532,9 +622,62 @@ def test_lineage_records_the_source_and_its_fingerprint(
     assert release_fingerprint(splice_seed) == spliced["fingerprint_before"]
 
 
+def test_a_drop_without_a_collision_record_keeps_030(
+    splice_seed: Path, tmp_path: Path,
+) -> None:
+    from opengwasdb.store.collisions import COLLISION_FILENAMES, COLLISIONS
+
+    source = copied(splice_seed, tmp_path / "legacy")
+    path = source / "manifest.json"
+    manifest = json.loads(path.read_text())
+    del manifest["provenance"]["build_inputs"][COLLISIONS]
+    manifest["format_version"] = "0.3.0"
+    path.write_text(json.dumps(manifest))
+    for name in COLLISION_FILENAMES:
+        (source / name).unlink(missing_ok=True)
+    destination = tmp_path / "drop.opengwasdb"
+    run = CliRunner().invoke(app, _command(source, destination))
+    assert run.exit_code == 0, run.output
+    assert json.loads(run.stdout)["validate"]["ok"]
+    for name in ("manifest.json", "dense/manifest.json"):
+        held = json.loads((destination / name).read_text())
+        assert held["format_version"] == "0.3.0"
+        assert COLLISIONS not in held["provenance"].get("build_inputs", {})
+    assert not any((destination / name).exists() for name in COLLISION_FILENAMES)
+
+
+def test_splice_and_proof_accept_clumps_from_before_y_and_mt(
+    splice_seed: Path, tmp_path: Path,
+) -> None:
+    source = copied(splice_seed, tmp_path / "legacy")
+    _omit_empty_haploid_maps(source)
+
+    destination = tmp_path / "drop"
+    run = CliRunner().invoke(app, _command(source, destination))
+    assert run.exit_code == 0, run.output
+    assert json.loads(run.stdout)["validate"]["ok"]
+    counts = _rows(destination)["b"]
+    assert counts["n_loci_5e8"] == _rows(source)["b"]["n_loci_5e8"] != "0"
+
+    _omit_empty_haploid_maps(destination)
+    proof = CliRunner().invoke(app, _command(source, destination, "--prove-only"))
+    assert proof.exit_code == 0, proof.output
+    assert json.loads(proof.stdout)["validate"]["ok"]
+
+
+def _omit_empty_haploid_maps(store: Path) -> None:
+    for component in ("data.zarr", "dense/data.zarr"):
+        path = store / component / "top_hits/p_5e_08/clumps/default"
+        attrs = zarr.open_group(str(path), mode="r+").attrs
+        clumps = dict(attrs["clumps"])
+        assert clumps.pop("ld_stores_y") == {}
+        assert clumps.pop("ld_stores_mt") == {}
+        attrs["clumps"] = clumps
+
+
 def test_a_drop_records_no_attestation_it_did_not_use(spliced: dict[str, Any]) -> None:
     """A drop builds nothing against SOURCE's Variant Reference, so it uses none of the
-    `--source-record` it was handed, and its lineage records none (ADR 0109 §9, §12)."""
+    `--source-record` it was handed, and its lineage records none (ADR 0112 §9, §12)."""
     for name in ("manifest.json", "dense/manifest.json"):
         manifest = json.loads((spliced["path"] / name).read_text())
         assert manifest["provenance"]["lineage"][-1]["source_record"] is None
@@ -630,6 +773,7 @@ def test_plan_prints_the_maps_and_the_work_and_writes_nothing(
         (splice_seed / "manifest.json").read_text())["provenance"]["n_variants"]
     assert plan["shared_map"] == {
         "n_before": n_variants, "n_after": n_variants - len(E_ONLY), "n_removed": len(E_ONLY),
+        "n_added": 0,
     }
     assert [phase["name"] for phase in plan["phases"]] == PHASES
     assert all(phase["work"] for phase in plan["phases"])
@@ -658,9 +802,9 @@ def test_plan_refuses_a_rho_matrix_it_cannot_carry(splice_seed: Path, tmp_path: 
 def _without_the_answer_proof(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stand the answer proof down where the cell proof is what a test proves: it is proven
     on the module's splice and by its own mutations, and costs seconds a run."""
-    from opengwasdb.layouts.hybrid import splice
+    from opengwasdb.layouts.hybrid import splice_proof
 
-    monkeypatch.setattr(splice, "_answer_proof", lambda *_args: ({}, []))
+    monkeypatch.setattr(splice_proof, "_answer_proof", lambda *_args: ({}, []))
 
 
 def test_the_proof_refuses_broken_surgery_and_publishes_nothing(
@@ -672,8 +816,8 @@ def test_the_proof_refuses_broken_surgery_and_publishes_nothing(
 
     real = splice.rekey_flat_table
 
-    def doubled(*args: Any) -> tuple[np.ndarray, np.ndarray]:
-        keys, values = real(*args)
+    def doubled(*args: Any, **kwargs: Any) -> tuple[np.ndarray, np.ndarray]:
+        keys, values = real(*args, **kwargs)
         return keys, values * 2
 
     def unmoved(values: np.ndarray, old_to_new: np.ndarray, n_after: int,
@@ -696,7 +840,7 @@ def test_the_proof_compares_panel_eaf_where_no_eaf_plane_is_stored(
     splice_seed: Path, spliced: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A component with no `eaf` plane still answers an imputed cell with the panel's EAF
-    (`eaf_reference`), so the cell proof compares it there too (ADR 0109 §8b)."""
+    (`eaf_reference`), so the cell proof compares it there too (ADR 0112 §8b)."""
     _without_the_answer_proof(monkeypatch)
     source = copied(splice_seed, tmp_path / "source")
     got = copied(spliced["path"], tmp_path / "got")
@@ -763,7 +907,7 @@ def test_prove_only_proves_a_published_splice_and_writes_nothing(
     already wrote, the plan of SOURCE and the same request, and the identity its manifest
     records, with no surgery, and prints their report. Recording stubs stand in for both:
     the proof itself is proven on the module's splice."""
-    from opengwasdb.layouts.hybrid import splice
+    from opengwasdb.layouts.hybrid import splice, splice_proof
 
     calls: dict[str, Any] = {}
 
@@ -775,7 +919,7 @@ def test_prove_only_proves_a_published_splice_and_writes_nothing(
         calls["validate"] = (release, inputs.ld_stores, n_workers)
         return {"ok": True}
 
-    monkeypatch.setattr(splice, "prove_splice", proof)
+    monkeypatch.setattr(splice_proof, "prove_splice", proof)
     monkeypatch.setattr(splice, "_validated", validated)
     before = release_fingerprint(spliced["path"])
     result = CliRunner().invoke(
@@ -793,6 +937,35 @@ def test_prove_only_proves_a_published_splice_and_writes_nothing(
     assert release_fingerprint(spliced["path"]) == before
 
 
+def test_prove_only_refuses_a_destination_missing_source_clumps(
+    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path,
+) -> None:
+    from opengwasdb.model.analyses import write_analyses
+
+    destination = copied(spliced["path"], tmp_path)
+    for component in (destination, destination / "dense"):
+        manifest_path = component / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        assert manifest.pop("clumps")
+        manifest_path.write_text(json.dumps(manifest))
+        tier = zarr.open_group(str(component / "data.zarr/top_hits/p_5e_08"), mode="r+")
+        del tier["clumps"]
+    analyses = destination / "analyses.tsv"
+    table = read_analyses(analyses)
+    counts = {"n_loci_5e8", "n_unclumped_5e8"}
+    assert counts <= set(table.fieldnames)
+    kept_columns = [name for name in table.fieldnames if name not in counts]
+    retained = [{name: row[name] for name in kept_columns} for row in table.rows]
+    write_analyses(analyses, AnalysesTable(fieldnames=kept_columns, rows=retained))
+    before = release_fingerprint(destination)
+
+    refused = CliRunner().invoke(app, _command(splice_seed, destination, "--prove-only"))
+
+    assert refused.exit_code == 1, refused.output
+    assert "SOURCE carries Clumps" in refused.stderr
+    assert release_fingerprint(destination) == before
+
+
 def test_prove_only_refuses_a_release_spliced_by_another_request(
     splice_seed: Path, spliced: dict[str, Any]
 ) -> None:
@@ -808,7 +981,7 @@ def test_the_answer_proof_refuses_one_kept_eaf_code_moved(
 ) -> None:
     """A drop re-derives no encoding plan, so every kept `eaf` code is carried byte for byte
     and its answer is compared exactly: one code moved, within any half-step, fails the
-    answer proof (ADR 0109 §13)."""
+    answer proof (ADR 0112 §13)."""
     got = copied(spliced["path"], tmp_path)
     plane = zarr.open_array(str(got / "dense" / "data.zarr" / "eaf"), mode="r+")
     codes = np.asarray(plane[:, 0]).astype(np.int64)
@@ -856,7 +1029,7 @@ def test_the_answer_proof_refuses_an_extra_alid_on_the_spliced_axis(
 ) -> None:
     """The projection keeps only SOURCE's keys, so an ALID the spliced axis holds and no
     association names would pass unseen: the axis is held to SOURCE's under `shared_map`
-    first, length and every ALID (ADR 0109 §2). Its `by_variant` is left as it was, so a
+    first, length and every ALID (ADR 0112 §2). Its `by_variant` is left as it was, so a
     reader of the release would refuse it on open: the axis check names it first."""
     got = copied(spliced["path"], tmp_path)
     _rewrite_axis(got, lambda variants: [*variants, _moved_on(variants[-1], 1_000)])
@@ -887,12 +1060,15 @@ def test_an_axis_mismatch_opens_the_spliced_release_for_no_query(
 ) -> None:
     """The axis check gates the whole proof: on a mismatch neither the dropped-id probe
     nor the projector runs (recording stubs), in `prove_splice` as `--prove-only` runs it."""
+    from opengwasdb.layouts.hybrid import splice_proof
     from opengwasdb.store import query_digests
 
     called: list[str] = []
-    for name in ("refused_analysis_ids", "present_alids", "projected_arrays"):
+    for module, name in ((splice_proof, "_refused_analysis_ids"),
+                         (splice_proof, "_present_alids"),
+                         (query_digests, "projected_arrays")):
         monkeypatch.setattr(
-            query_digests, name, lambda *_a, _name=name, **_k: called.append(_name)
+            module, name, lambda *_a, _name=name, **_k: called.append(_name)
         )
     got = copied(spliced["path"], tmp_path)
     _rewrite_axis(got, lambda variants: [*variants[:-1], _moved_on(variants[-1], 1_000)])
@@ -905,7 +1081,7 @@ def test_an_axis_mismatch_opens_the_spliced_release_for_no_query(
 def test_a_missing_alid_on_both_sides_is_a_difference() -> None:
     """Two rows that name no ALID do not agree: a missing ALID, on either side, differs
     (`ogquery.hybrid.misnamed_panel_rows`'s rule)."""
-    from opengwasdb.layouts.hybrid.splice import _first_misnamed
+    from opengwasdb.layouts.hybrid.splice_proof import _first_misnamed
 
     kept = np.array([0, 2, 3])
     assert _first_misnamed(kept, ["a", "c", "d"], ["a", "c", "d"]) is None
@@ -918,7 +1094,7 @@ def test_the_pruned_probes_span_every_pruned_alid() -> None:
     """Of 39 pruned ALIDs, the 20 asked span them all, both ends included (§8b)."""
     from types import SimpleNamespace
 
-    from opengwasdb.layouts.hybrid.splice import _pruned_spread
+    from opengwasdb.layouts.hybrid.splice_proof import _pruned_spread
 
     alids = tuple(f"1:{i}:A:C" for i in range(39))
     spread = _pruned_spread(SimpleNamespace(removed_alids=alids))
@@ -930,18 +1106,37 @@ def test_prove_only_refuses_a_reason(splice_seed: Path, spliced: dict[str, Any])
     """A proof records nothing, so a `--reason` for it would be dropped: it is refused."""
     result = CliRunner().invoke(
         app, _command(splice_seed, spliced["path"], "--prove-only", "--reason", "rerun"))
-    assert result.exit_code != 0
-    assert "--reason" in result.output and "rerun" in result.output
+    assert result.exit_code == 2
+    plain = normalize_cli_output(result.output)
+    assert "--reason 'rerun': --prove-only writes nothing" in plain
 
 
 def test_prove_only_refuses_a_source_record(
     splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
 ) -> None:
     """A proof uses no attestation and records none, so `--source-record` is refused with
-    `--prove-only`; an ordinary drop still accepts it unused (ADR 0109 §12)."""
+    `--prove-only`; an ordinary drop still accepts it unused (ADR 0112 §12)."""
     record = tmp_path / "source-record.json"
     record.write_text(json.dumps({"attested_by": "test"}))
     result = CliRunner().invoke(app, _command(
         splice_seed, spliced["path"], "--prove-only", "--source-record", str(record)))
-    assert result.exit_code != 0
-    assert "--source-record" in result.output and "prove-only" in result.output
+    assert result.exit_code == 2
+    plain = normalize_cli_output(result.output)
+    assert "--source-record" in plain
+    assert "--prove-only uses no attestation and records none" in plain
+
+
+def test_a_drop_leaves_the_dispute_count_unknown(
+    spliced: dict[str, Any], splice_seed: Path
+) -> None:
+    """`rsid_disputes.n_keys` counts a build's disputed keys; after a splice that changes
+    membership it is null, unknown, never SOURCE's count carried; the record is restated,
+    its variants and `kept_unknown` SOURCE's (spec §2c, #522)."""
+    def disputes(release: Path) -> dict[str, Any]:
+        manifest = json.loads((release / "manifest.json").read_text())
+        found: dict[str, Any] = manifest["provenance"]["build_inputs"]["rsid_disputes"]
+        return found
+
+    assert disputes(splice_seed)["n_keys"] == 0
+    assert disputes(spliced["path"]) == {
+        "n_keys": None, "alids": disputes(splice_seed)["alids"], "kept_unknown": False}

@@ -23,7 +23,9 @@ from opengwasdb.variants import CanonicalVariant
 
 
 def panel_reference_eaf(
-    ld_dir: str | Path, ancestry: str, variants: Sequence[CanonicalVariant]
+    ld_dir: str | Path,
+    ancestry: str,
+    variants: Sequence[CanonicalVariant],
 ) -> np.ndarray | None:
     """One A1-oriented panel frequency per variant of the completed axis.
 
@@ -55,6 +57,11 @@ def panel_reference_eaf(
     reference = np.fromiter(
         (panel.get(v.alid, np.nan) for v in variants), dtype=np.float32, count=len(variants)
     )
+    return available_reference_eaf(reference)
+
+
+def available_reference_eaf(reference: np.ndarray) -> np.ndarray | None:
+    """Report coverage and omit the plane when the panel gave no frequencies."""
     if not np.any(np.isfinite(reference)):
         return None
     print(
