@@ -11,10 +11,11 @@ The contract below is unchanged. A Genotype Store is read from a local path only
 
 ## Container and shared data
 
-A local Zarr v3 root has `genotype_store` provenance, format `0.2.0` (a build's: keyed by CPRA,
+A local Zarr v3 root has `genotype_store` provenance, format `0.3.0` (a build's: keyed by CPRA,
 r signed for ALT, its `sign` array all +1, with `cpra_normal_form`, as an LD Store of 0.3.0;
-#462, ADR 0111) or `0.1.0` (sorted, still read), and no
-`ld_store` attribute. Opening it as an LD Store is refused; opening an LD Store
+#462, ADR 0111; and each chromosome read from its own sample mask, §Sample masks; #538,
+ADR 0113), `0.2.0` (the same, one sample axis for every chromosome; still read) or `0.1.0`
+(sorted, one axis; still read), and no `ld_store` attribute. Opening it as an LD Store is refused; opening an LD Store
 as a Genotype Store is refused. `ogquery.ld.open` (`opengwasdb.ld.open`) dispatches by the root key.
 
 `variants/`, its chromosome ranges, ALID Index and companion are exactly
@@ -35,12 +36,55 @@ n the kept sample count and k the covariate count.
 | `fileset.npy` | little-endian int32 | V |
 | `projection.npy` | little-endian float64 | V × (k + 1) |
 | `norm.npy`, `sign.npy` | little-endian float64 | V |
-| `basis.npy` | little-endian float64 | n × (k + 1) |
+| `basis.npy` | little-endian float64 | (Σ mask n) × (k + 1); n × (k + 1) before 0.3.0 |
 
 Calls are not stored or cached. `adjust.prepare` writes the projection, norm
 and sign; `adjust.r` alone computes correlation. Sign is +1 for A1=ALT, −1
 otherwise. Sample selections and optional reorder arrays are persisted for
 each fileset, together with its original sample count and panel name.
+
+## Sample masks (format 0.3.0)
+
+One Genotype Store per ancestry holds the autosomes, X (with its PARs), Y and MT (#538,
+ADR 0113). Its **sample axis** is the keep file's samples, n = `panel.n`, in the order of the
+first fileset that holds them all. Each fileset, and every chromosome it holds, is read from a
+**sample mask** of that axis:
+
+| chromosome | mask |
+|---|---|
+| autosomes, X | every kept sample |
+| Y | the males its conversion kept: its Effective Keep (`<stem>.keep`) |
+| MT | the kept samples its conversion kept: the keep less those with no chrM call |
+
+A Y or MT fileset whose Conversion Record's `samples_sha256` is not the keep file's is read for
+its Effective Keep, which must sit beside it, hash to that `samples_sha256` and hold only kept
+samples; without it the build is refused, naming it. Only Y and MT are read from fewer samples
+than the axis holds, a fileset of every kept sample must set the axis, and an LD Store build
+refuses any mask but the whole axis (an LD Store keeps one sample axis and one n).
+
+A chromosome is computed over its mask alone. Its covariates are the intercept and the Store's
+PCs (chosen by the PC Check on the autosomes; ADR 0109, D5) restricted to the mask's rows, with
+an orthonormal basis of their own; the whole-axis mask's is the Store's. Its n is the mask's
+count, and its t_far = t_far(n, k), with the far and Partner Floors from it. A sample outside a
+chromosome's mask is never read as a genotype: its pgen is read for the mask's samples, and no
+value stands in for the others.
+
+Provenance records, beside the Store's own n, t_far and floors (the whole axis's):
+
+- `sample_masks`, a list, one per distinct mask, in the order a fileset first reads it: `n`,
+  `samples` (the mask's positions on the axis, ascending), `samples_sha256` (as
+  `panel.samples_sha256` hashes a keep) and `basis_rows` ([start, stop) of `basis.npy`, which
+  stacks each mask's basis in this order);
+- `chromosomes`, by name, each chromosome the variant table holds: `mask` (its index in
+  `sample_masks`), `n`, `males` and `females` of the mask (null when any of its samples' sex is
+  unknown), `t_far`, `far_code_floor` and `partner_code_floor`;
+- in each `filesets` entry, `mask`: the index of the mask it is read for.
+
+A reader reads a chromosome's r from its mask's samples and keeps its pairs at that chromosome's
+floors. It refuses at open a fileset read for more or fewer samples than its mask holds, or for
+other samples (their SHA-256), naming the fileset and the mask; and a request whose rows lie in
+a fileset of another mask than their chromosome's. A store before 0.3.0 has one mask, the whole
+axis, for every chromosome.
 
 ## Provenance and input paths
 
@@ -66,8 +110,14 @@ The shared variant/chromosome/ALID and applicable provenance rules judge the
 canonical shared data. `genotypes.provenance` checks the genotype envelope,
 `genotypes.inputs` checks every external pin including SHA-256, and
 `genotypes.arrays` checks all array descriptors/hashes, dimensions against n/k/V,
-finite projections, positive finite norms, A1 signs, basis orthonormality and
-nonnegative row/in-range fileset mappings. A missing prerequisite is a finding,
+finite projections, positive finite norms, A1 signs, each mask's basis orthonormal and
+nonnegative row/in-range fileset mappings. From 0.3.0, `genotypes.masks` checks the sample
+masks: each mask's samples are distinct ascending positions of the axis, n of them, its basis
+rows follow the previous mask's, and one mask is the whole axis (`panel.samples_sha256`); the
+store records exactly its variant table's chromosomes, each with its mask's n, t_far = t_far(n,
+k) and both floors from it; only Y and MT are read from fewer samples, Y from no female; each
+fileset's psam IIDs, as it selects and orders them, are the axis's at its mask's positions; and
+every row of a chromosome is in a fileset of that chromosome's mask. A missing prerequisite is a finding,
 not a passed rule. Input/array content is immutable during reading; hashes are
 integrity pins, not producer authentication.
 

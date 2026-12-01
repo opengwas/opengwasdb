@@ -1,0 +1,16 @@
+- **One Genotype Store per ancestry holds the autosomes, X, Y and MT: Genotype Store format
+  0.3.0 (#538, ADR 0113, superseding ADR 0109 decisions 5 and 14 for Genotype Stores).**
+  `opengwasdb ld build --genotypes` given the main pgens and the Y and MT filesets
+  `opengwasdb ld convert` made, with the ancestry's unrelated keep, writes one Store. Its sample
+  axis is the keep; each chromosome is read from its own sample mask -- every kept sample for the
+  autosomes and X, the Y and MT conversions' Effective Keeps for Y and MT -- with its own
+  covariate basis (the Store's autosomal PCs restricted to the mask; ADR 0109, D5), n and t_far.
+  Provenance records `sample_masks` and `chromosomes`, each fileset its `mask`, and `basis.npy`
+  stacks one basis per mask. A new rule, `genotypes.masks`, holds them to the store. On the Test
+  Panel fixture, LD on Y and MT from the one Store equals LD from today's separate Y and MT
+  Stores code for code, and the autosomes' equals the main Store's. An LD Store build refuses a
+  fileset read for fewer samples than its keep. Genotype Stores of 0.1.0 and 0.2.0, the interim
+  EUR main, Y and MT Stores included, still read, validate and clump. Needs ogquery's 0.3.0
+  Genotype Store reader. **Breaking:** a package before this one refuses a 0.3.0 Genotype Store;
+  `record.conversions` takes each pgen's `samples_sha256`, `SidecarWriter` takes `masks` and
+  `chromosome_masks`, and `layout.fileset_record` takes `mask`.

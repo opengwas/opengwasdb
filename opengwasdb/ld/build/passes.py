@@ -15,6 +15,7 @@ windows.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,7 +27,7 @@ from ogquery.ld.format import InputError
 from ogquery.ld.format.geometry import chromosome_index, local_rows, windows
 from ogquery.ld.store import CpraVariants, Variants
 
-from opengwasdb.ld.build import alleles, pc_check, tiles
+from opengwasdb.ld.build import alleles, pc_check, record, tiles
 from opengwasdb.ld.build.borrowed import Borrowed
 from opengwasdb.ld.build.diagnostic import (
     CHANGE_BP,
@@ -51,6 +52,7 @@ from opengwasdb.ld.build.variant_set import Chromosome, CpraIdentity, Pass
 from opengwasdb.ld.format import PcCheckFrom
 from opengwasdb.ld.format.geometry import chromosome_ranges
 from opengwasdb.ld.genotypes import Covariates, Genotypes, covariates, prepare, r, residuals
+from opengwasdb.ld.genotypes.mask import SampleMask, masked_covariates
 from opengwasdb.ld.store import StoreWriter
 from opengwasdb.variants.ploidy import OWN_STORE
 
@@ -67,22 +69,93 @@ class Plan:
     pcs: PcFile | None
     #: The kept samples' sex, from the psams' SEX column: X outside the PARs, and Y, need it.
     sexes: alleles.Sexes
+    #: Each fileset's sample mask, in `filesets`' order: the samples of the axis it is read for
+    #: (#538, ADR 0113). Every kept sample but for a Y or MT fileset converted for fewer.
+    masks: list[SampleMask]
+
+    def masked_pgens(self) -> list[str]:
+        """The pgens read for fewer than every kept sample, by name: none for an LD Store, which
+        has one sample axis and one n."""
+        n = self.samples.n
+        return [f.pgen.name for f, m in zip(self.filesets, self.masks, strict=True)
+                if not m.covers(n)]
+
+    def sexes_of(self, index: int) -> alleles.Sexes:
+        """The sexes of fileset `index`'s mask, in the sample order."""
+        at = self.masks[index].samples
+        s = self.sexes
+        return alleles.Sexes(tuple(s.iids[i] for i in at), s.male[at], s.known[at])
 
 
 def plan(pgens: tuple[Path, ...], keep: Path, pcs: Path | None, panel: str) -> Plan:
-    """The build's inputs, read and checked; `pcs` is None when no PC File is read (k = 0)."""
+    """The build's inputs, read and checked; `pcs` is None when no PC File is read (k = 0).
+
+    The sample axis is the keep file's samples, in the order of the first fileset that holds
+    them all; a Y or MT fileset converted for fewer (its conversion's effective keep) is read for
+    those alone, its mask (`masks_of`)."""
     kept = read_keep(keep, panel)
-    first = fileset(pgens[0], kept, None, panel)
+    wanted = [_converted_for(p, kept, panel) for p in pgens]
+    whole = next((i for i, w in enumerate(wanted) if w is None), None)
+    if whole is None:
+        raise InputError(
+            f"panel {panel}: every fileset was converted for fewer samples than the keep file "
+            "lists, so none sets the sample axis; build a Y or MT fileset alone with its "
+            "effective keep, or with a fileset of every kept sample (#538)"
+        )
+    first = fileset(pgens[whole], kept, None, panel)
     iids = psam_iids(first.psam, panel)
     order = [iids[i] for i in first.subset]
-    sets = [first, *(fileset(p, kept, order, panel) for p in pgens[1:])]
+    at = {iid: i for i, iid in enumerate(order)}
+    sets, masks = [], []
+    for index, pgen in enumerate(pgens):
+        chosen = wanted[index]
+        held = set(order) if chosen is None else set(chosen)
+        mine = [iid for iid in order if iid in held]
+        sets.append(first if index == whole else fileset(pgen, mine, mine, panel))
+        positions = np.array([at[iid] for iid in mine], dtype=np.int64)
+        masks.append(SampleMask(positions, Samples(tuple(mine)).sha256()))
     names = [s.pgen.name for s in sets]
     if len(set(names)) != len(names):
         raise InputError(f"panel {panel}: two pgens share a file name: {', '.join(names)}")
     samples = Samples(tuple(order))
     sexes = alleles.sexes([s.psam for s in sets], samples.iids, panel)
     pc_file = None if pcs is None else read_pc_file(pcs, samples, panel)
-    return Plan(panel, samples, sets, pc_file, sexes)
+    return Plan(panel, samples, sets, pc_file, sexes, masks)
+
+
+def _converted_for(pgen: Path, kept: list[str], panel: str) -> list[str] | None:
+    """The samples a fileset is read for when its conversion kept fewer than the keep file
+    lists: its effective keep, `<stem>.keep` beside it (`haploid.convert`), which must hold the
+    samples its record hashes and only kept ones. None for a fileset read for every kept sample:
+    one with no conversion record, or one converted for exactly the keep file's samples."""
+    path = record.conversion_record(pgen)
+    if not path.is_file():
+        return None
+    made = json.loads(path.read_text()).get(record.CONVERSION_KEY)
+    if not isinstance(made, dict) or "samples_sha256" not in made:
+        raise InputError(f"panel {panel}: {path.name} holds no conversion record")
+    if made["samples_sha256"] == Samples(tuple(kept)).sha256():
+        return None
+    effective = pgen.with_suffix(".keep")
+    if not effective.is_file():
+        raise InputError(
+            f"panel {panel}: {pgen.name} was converted for {made.get('samples')} samples that are "
+            f"not the build's; build it with its effective keep, {pgen.stem}.keep (ADR 0109), "
+            "or beside a fileset of every kept sample with that keep beside it (#538)"
+        )
+    mine = read_keep(effective, panel)
+    if Samples(tuple(mine)).sha256() != made["samples_sha256"]:
+        raise InputError(
+            f"panel {panel}: {effective.name} is not the samples {path.name} records its "
+            "conversion kept (their SHA-256 differs)"
+        )
+    outside = sorted(set(mine) - set(kept))
+    if outside:
+        raise InputError(
+            f"panel {panel}: {effective.name} keeps {len(outside)} sample(s) the keep file does "
+            f"not, such as {', '.join(outside[:3])}: a fileset is read only for kept samples"
+        )
+    return mine
 
 
 @dataclass(frozen=True)
@@ -147,16 +220,31 @@ def _blocks(
             yield first, genotypes.rows(chromosome.rows[first:stop])
 
 
+def fileset_covariates(the_plan: Plan, chosen: Covariates) -> list[Covariates]:
+    """`chosen`'s covariates over each fileset's mask, in `filesets`' order: `chosen` itself for
+    a fileset of every kept sample, and the same PCs restricted to the mask's samples for one of
+    fewer (`mask.masked_covariates`; the PCs stay autosomal, ADR 0109 D5)."""
+    values = None
+    if chosen.k:
+        assert the_plan.pcs is not None, "covariates beyond the intercept come from the PC File"
+        columns = [the_plan.pcs.names.index(name) for name in chosen.names]
+        values = the_plan.pcs.values[:, columns]
+    n = the_plan.samples.n
+    return [masked_covariates(chosen, mask, n, values) for mask in the_plan.masks]
+
+
 def drop_flat(the_plan: Plan, found: Pass, chosen: Covariates) -> list[Chromosome]:
     """The Variant Set without the variants PC Adjustment leaves no variance in, counted as
-    `zero_variance` (build-inputs §6, filter 4)."""
+    `zero_variance` (build-inputs §6, filter 4). Each chromosome is adjusted over its mask."""
     if not chosen.k:
         return found.chromosomes
+    by_fileset = fileset_covariates(the_plan, chosen)
     kept = []
     for chromosome in found.chromosomes:
         flat = np.zeros(len(chromosome), dtype=np.bool_)
+        mine = by_fileset[chromosome.fileset]
         for first, dosages in _blocks(the_plan, chromosome):
-            flat[first : first + len(dosages)] = residuals(dosages, chosen)[1]
+            flat[first : first + len(dosages)] = residuals(dosages, mine)[1]
         found.dropped["zero_variance"] += int(flat.sum())
         if not flat.all():
             kept.append(chromosome.without(flat))

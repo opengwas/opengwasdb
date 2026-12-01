@@ -14,6 +14,7 @@ import importlib.metadata
 import json
 import resource
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, cast
@@ -149,13 +150,14 @@ def conversion_record(pgen: Path) -> Path:
 
 
 def conversions(
-    pgens: list[Path], converted: set[Path], samples_sha256: str, panel: str
+    pgens: list[Path], converted: set[Path], samples_sha256: Mapping[Path, str], panel: str
 ) -> dict[str, Conversion]:
     """Each fileset's conversion record (its `provenance` key), by the pgen's name, for those
     that have one. A fileset in `converted` (it holds Y or MT) without one is refused: it was
     made some other way than by the owner's rule, and its drops would reach no record. A
-    fileset converted for other samples than the build keeps is refused: its drops were
-    counted over them."""
+    fileset converted for other samples than the build reads it for (`samples_sha256`, by pgen:
+    the build's keep, or the fileset's sample mask in a one-Store build, #538) is refused: its
+    drops were counted over them."""
     found: dict[str, Conversion] = {}
     for pgen in pgens:
         path = conversion_record(pgen)
@@ -165,7 +167,7 @@ def conversions(
         made = json.loads(path.read_text()).get(CONVERSION_KEY)
         if not isinstance(made, dict) or set(made) != Conversion.__required_keys__:
             raise InputError(f"panel {panel}: {path.name} holds no conversion record")
-        if made["samples_sha256"] != samples_sha256:
+        if made["samples_sha256"] != samples_sha256[pgen]:
             raise InputError(
                 f"panel {panel}: {pgen.name} was converted for {made['samples']} samples that are "
                 f"not the build's; build it with its effective keep, {pgen.stem}.keep (ADR 0109)"

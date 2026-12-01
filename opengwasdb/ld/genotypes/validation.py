@@ -8,11 +8,20 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 import zarr
-from ogquery.ld.genotypes.layout import ARRAYS, READABLE, check_input, mapped_arrays
+from ogquery.ld.genotypes.layout import (
+    ARRAYS,
+    READABLE,
+    check_input,
+    chromosome_samples,
+    mapped_arrays,
+    psam_iids,
+    samples_sha256,
+)
 
-from opengwasdb.ld.format import VALIDATION_RULES, REncoding
+from opengwasdb.ld.format import VALIDATION_RULES, REncoding, t_far
 from opengwasdb.ld.store import Finding, layout
 from opengwasdb.ld.store.validation import borrowed_problems, validate_group
+from opengwasdb.variants.ploidy import OWN_STORE
 
 _VARIANT_RULES = tuple(
     name
@@ -40,6 +49,7 @@ def validate_sidecar(
         "genotypes.provenance": _metadata,
         "genotypes.inputs": _inputs,
         "genotypes.arrays": _arrays,
+        "genotypes.masks": _masks,
     }
     for name, check in checks.items():
         findings[name] = []
@@ -96,17 +106,19 @@ def _inputs(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:
 
 def _arrays(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:
     arrays = mapped_arrays(path, record["arrays"])
-    n, k, count = record["panel"]["n"], record["adjustment"]["k"], record["n_variants"]
-    shapes = {"basis": (n, k + 1), "projection": (count, k + 1)}
+    k, count = record["adjustment"]["k"], record["n_variants"]
+    blocks = _basis_blocks(record)
+    shapes = {"basis": (blocks[-1][1], k + 1), "projection": (count, k + 1)}
     for name in ARRAYS:
         file = path / "genotypes" / f"{name}.npy"
         if arrays[name].shape != shapes.get(name, (count,)):
             raise ValueError(f"{file}: shape does not match n, k and the Variant Set")
         if layout.file_sha256(file) != record["arrays"][name]["sha256"]:
             raise ValueError(f"{file}: SHA-256 changed")
-    q = arrays["basis"]
-    if not np.isfinite(q).all() or not np.allclose(q.T @ q, np.eye(k + 1), atol=1e-12):
-        raise ValueError(f"{path}: invalid covariate basis")
+    for start, stop in blocks:
+        q = arrays["basis"][start:stop]
+        if not np.isfinite(q).all() or not np.allclose(q.T @ q, np.eye(k + 1), atol=1e-12):
+            raise ValueError(f"{path}: invalid covariate basis (rows {start} to {stop})")
     for first in range(0, count, 8192):
         block = {name: array[first : first + 8192] for name, array in arrays.items()}
         _values(path, block, len(record["filesets"]))
@@ -125,3 +137,122 @@ def _values(path: Path, block: dict[str, npt.NDArray[Any]], filesets: int) -> No
         raise ValueError(f"{path}: invalid fileset index")
     if (block["pgen_row"] < 0).any():
         raise ValueError(f"{path}: invalid pgen row")
+
+
+def _basis_blocks(record: dict[str, Any]) -> list[tuple[int, int]]:
+    """The rows of `basis.npy` each mask's basis takes, in order: one block of n rows for a
+    store before 0.3.0, whose one axis every chromosome is read from (#538)."""
+    n = int(record["panel"]["n"])
+    if chromosome_samples(record) is None:
+        return [(0, n)]
+    blocks = [(int(m["basis_rows"][0]), int(m["basis_rows"][1])) for m in record["sample_masks"]]
+    if not any(stop - start == n for start, stop in blocks):
+        raise ValueError(f"no sample mask's basis holds the axis's n = {n} rows")
+    return blocks
+
+
+def _masks(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:
+    """A 0.3.0 store's sample masks and chromosomes (#538, ADR 0113), held to what it is:
+
+    - each mask's samples are distinct positions on the axis, ascending, n of them, and its
+      basis rows follow the one before; one mask is the whole axis, `panel.samples_sha256`'s;
+    - it records exactly the chromosomes its variant table holds, each with its mask's n, and
+      t_far = t_far(n, k) and both floors from it; only Y and MT are read from fewer samples, and
+      Y from no female;
+    - each fileset is read for its mask's samples, in the axis's order: its psam's IIDs, as it
+      selects and orders them, are the axis's at the mask's positions (the axis being the
+      selection of a fileset of the whole mask);
+    - every row on a chromosome is in a fileset of that chromosome's mask.
+    """
+    held = chromosome_samples(record)
+    if held is None:
+        return
+    n_axis, k = int(record["panel"]["n"]), int(record["adjustment"]["k"])
+    masks = record["sample_masks"]
+    _mask_shapes(path, masks, n_axis, record["panel"]["samples_sha256"])
+    tables = [c["name"] for c in root["variants"].attrs["chromosomes"]]
+    if set(held) != set(tables):
+        raise ValueError(f"{path}: chromosomes recorded {sorted(held)}, held {sorted(tables)}")
+    encoding = REncoding.of(record.get("encoding"))
+    for name, chromosome in held.items():
+        threshold = t_far(chromosome.n, k)
+        floors = (
+            encoding.far_code_floor(threshold),
+            encoding.partner_code_floor(record["t_partner"], threshold),
+        )
+        if chromosome.t_far != threshold or (
+            chromosome.far_code_floor, chromosome.partner_code_floor
+        ) != floors:
+            raise ValueError(
+                f"{path}: chromosome {name}'s t_far or floors are not those of its n "
+                f"{chromosome.n} and k {k}: recorded {chromosome.t_far}, t_far(n, k) {threshold}"
+            )
+        if chromosome.n != n_axis and name not in OWN_STORE:
+            raise ValueError(f"{path}: chromosome {name} is read from {chromosome.n} of the "
+                             f"{n_axis} samples; only Y and MT are read from a mask")
+        if name == "Y" and chromosome.females != 0:
+            raise ValueError(f"{path}: chromosome Y's mask records {chromosome.females} females")
+    _fileset_masks(path, record, masks)
+    _row_masks(path, root, record, {name: c.mask for name, c in held.items()})
+
+
+def _mask_shapes(path: Path, masks: list[dict[str, Any]], n_axis: int, axis_sha: str) -> None:
+    at = 0
+    for index, mask in enumerate(masks):
+        samples = np.asarray(mask["samples"], dtype=np.int64)
+        ordered = len(samples) < 2 or bool((np.diff(samples) > 0).all())
+        inside = not len(samples) or (samples.min() >= 0 and samples.max() < n_axis)
+        if len(samples) != mask["n"] or not len(samples) or not ordered or not inside:
+            raise ValueError(f"{path}: sample mask {index}'s samples are not {mask['n']} distinct "
+                             f"positions of the {n_axis}-sample axis, ascending")
+        if list(mask["basis_rows"]) != [at, at + len(samples)]:
+            raise ValueError(f"{path}: sample mask {index}'s basis rows do not follow the last's")
+        at += len(samples)
+    if not any(m["n"] == n_axis and m["samples_sha256"] == axis_sha for m in masks):
+        raise ValueError(f"{path}: no sample mask is the whole axis, panel.samples_sha256's")
+
+
+def _read_iids(path: Path, fileset: dict[str, Any]) -> list[str]:
+    """The IIDs a fileset is read for, in the order its columns are read (subset, then order)."""
+    iids = psam_iids(path / str(fileset["psam"]["path"]))
+    read = [iids[int(at)] for at in fileset["subset"]]
+    order = fileset["order"]
+    return read if order is None else [read[int(at)] for at in order]
+
+
+def _fileset_masks(path: Path, record: dict[str, Any], masks: list[dict[str, Any]]) -> None:
+    filesets = record["filesets"]
+    for fileset in filesets:
+        mask = masks[int(fileset["mask"])]
+        read = _read_iids(path, fileset)
+        if len(read) != mask["n"] or samples_sha256(read) != mask["samples_sha256"]:
+            raise ValueError(
+                f"{path}: {Path(fileset['pgen']['path']).name} is read for {len(read)} samples "
+                f"that are not its sample mask {fileset['mask']}'s {mask['n']}: a sample outside "
+                "a chromosome's mask is never read as a genotype"
+            )
+    whole = [f for f in filesets if masks[int(f["mask"])]["n"] == record["panel"]["n"]]
+    if not whole:
+        raise ValueError(f"{path}: no fileset is read for the whole sample axis")
+    axis = _read_iids(path, whole[0])
+    for fileset in filesets:
+        mask = masks[int(fileset["mask"])]
+        if _read_iids(path, fileset) != [axis[int(at)] for at in mask["samples"]]:
+            raise ValueError(
+                f"{path}: {Path(fileset['pgen']['path']).name} reads its samples in another "
+                f"order, or other samples, than the axis holds at sample mask {fileset['mask']}"
+            )
+
+
+def _row_masks(
+    path: Path, root: zarr.Group, record: dict[str, Any], mask_of: dict[str, int]
+) -> None:
+    rows = mapped_arrays(path, record["arrays"])["fileset"]
+    of_fileset = np.array([int(f["mask"]) for f in record["filesets"]], dtype=np.int64)
+    for chromosome in root["variants"].attrs["chromosomes"]:
+        used = np.unique(rows[chromosome["row_start"] : chromosome["row_stop"]])
+        if ((used < 0) | (used >= len(of_fileset))).any():
+            raise ValueError(f"{path}: invalid fileset index on chromosome {chromosome['name']}")
+        if (of_fileset[used] != mask_of[chromosome["name"]]).any():
+            raise ValueError(f"{path}: a row of chromosome {chromosome['name']} is in a fileset "
+                             "read for another sample mask")

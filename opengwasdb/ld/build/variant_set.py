@@ -27,7 +27,7 @@ the dosages is r for ALT as it stands, and the frequency is ALT's: nothing is ne
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Final, cast
 
@@ -181,13 +181,23 @@ class Pass:
         return len(self.sexes.iids)
 
 
-def variant_set(filesets: list[Fileset], settings: Settings, samples: alleles.Sexes) -> Pass:
+def variant_set(
+    filesets: list[Fileset],
+    settings: Settings,
+    samples: alleles.Sexes,
+    *,
+    masked: Sequence[alleles.Sexes] | None = None,
+) -> Pass:
     """Judge every record of `filesets` and return the Variant Set, chromosome by chromosome
     in the engine's order, with the counts of what was dropped. `samples` are the kept samples
     by IID, in the sample order, with their sex: X outside the PARs and Y count copies by it,
-    and a refusal names a sample by its IID. Refuses a missing call, after counting them all."""
+    and a refusal names a sample by its IID. Refuses a missing call, after counting them all.
+
+    `masked` gives each fileset's own samples, in `filesets`' order, where a fileset is read for
+    a mask of them (`passes.Plan.masks`; #538): its records are judged over those alone."""
     state = Pass(settings, sexes=samples)
     for index, fileset in enumerate(filesets):
+        state.sexes = samples if masked is None else masked[index]
         with Genotypes(fileset) as genotypes:
             state.reader = genotypes
             read = _read_fileset(state, index, fileset, genotypes)

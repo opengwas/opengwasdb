@@ -29,6 +29,8 @@ from threadpoolctl import threadpool_limits
 from opengwasdb.ld.build import borrowed, diagnostic, passes, pc_check, record
 from opengwasdb.ld.build.variant_set import Chromosome, Pass, Settings, variant_set
 from opengwasdb.ld.format import FAR_BP, NEAR_BP, CpraNormalFormEntry, REncoding
+from opengwasdb.ld.genotypes.adjust import Covariates
+from opengwasdb.ld.genotypes.mask import MaskedSamples
 from opengwasdb.ld.store import StoreWriter
 
 
@@ -204,7 +206,9 @@ def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
         mac_min_haploid=inputs.mac_min_haploid,
         genome=genome,
     )
-    found = variant_set(plan.filesets, settings, plan.sexes)
+    masked = [plan.sexes_of(index) for index in range(len(plan.filesets))]
+    found = variant_set(plan.filesets, settings, plan.sexes, masked=masked)
+    _require_masked_haploid(plan, found)
     if lent is None:
         chosen = passes.choose(plan, found, inputs.k, inputs.k_min)
     else:
@@ -212,6 +216,21 @@ def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
     chromosomes = passes.drop_flat(plan, found, chosen.covariates)
     form = cast(CpraNormalFormEntry, cpra_entry(genome.digest()))
     return _Prepared(plan, found, chosen, chromosomes, form)
+
+
+def _require_masked_haploid(plan: passes.Plan, found: Pass) -> None:
+    """A fileset read for fewer than every kept sample holds Y or MT alone (#538): the autosomes,
+    whose windows choose the PCs, and X are read from the whole sample axis."""
+    for chromosome in found.chromosomes:
+        if chromosome.name not in record.CONVERTED and not plan.masks[
+            chromosome.fileset
+        ].covers(plan.samples.n):
+            raise InputError(
+                f"panel {plan.panel}: {plan.filesets[chromosome.fileset].pgen.name} is read for "
+                f"{plan.masks[chromosome.fileset].n} of the {plan.samples.n} kept samples and "
+                f"holds chromosome {chromosome.name}; only Y and MT are read from a mask of the "
+                "sample axis (#538, ADR 0113)"
+            )
 
 
 def _borrowed(inputs: BuildInputs, plan: passes.Plan) -> borrowed.Borrowed | None:
@@ -253,6 +272,14 @@ def _build(inputs: BuildInputs, target: Path, threads: int, cost: record.Cost) -
     prepared = _prepare(inputs, threads)
     plan, found, chosen = prepared.plan, prepared.found, prepared.chosen
     chromosomes = prepared.chromosomes
+    masked = plan.masked_pgens()
+    if masked:
+        raise InputError(
+            f"panel {plan.panel}: an LD Store has one sample axis and one n, and "
+            f"{', '.join(masked)} is read for fewer samples than the keep file lists; build it "
+            "alone with its effective keep, or build a Genotype Store, which reads each "
+            "chromosome from its own mask (ADR 0109 decision 5, ADR 0113)"
+        )
     diagnostic.require_change_pairs([(c.name, c.position) for c in chromosomes], plan.panel)
     k = chosen.covariates.k
     rates = passes.chance(plan, chromosomes, chosen.covariates)
@@ -287,7 +314,8 @@ def _build(inputs: BuildInputs, target: Path, threads: int, cost: record.Cost) -
 def _head(inputs: BuildInputs, plan: passes.Plan, chromosomes: list[Chromosome]) -> record.Head:
     pgens = [f.pgen for f in plan.filesets]
     haploid = {plan.filesets[c.fileset].pgen for c in chromosomes if c.name in record.CONVERTED}
-    converted = record.conversions(pgens, haploid, plan.samples.sha256(), inputs.panel_id)
+    masks = {f.pgen: m.sha256 for f, m in zip(plan.filesets, plan.masks, strict=True)}
+    converted = record.conversions(pgens, haploid, masks, inputs.panel_id)
     names = [c.name for c in chromosomes]
     ploidy = record.ploidy_record(names, plan.sexes, inputs.mac_min_haploid, converted)
     files = [path for f in plan.filesets for path in (f.pgen, f.pvar, f.psam)]
@@ -336,6 +364,8 @@ def build_genotypes(
         prepared = _prepare(inputs, threads)
         plan, found, chosen = prepared.plan, prepared.found, prepared.chosen
         chromosomes = prepared.chromosomes
+        by_fileset = passes.fileset_covariates(plan, chosen.covariates)
+        masks, mask_of = _masks(plan, by_fileset)
         writer = SidecarWriter(
             target,
             passes.cpra_variants_table(chromosomes),
@@ -344,6 +374,8 @@ def build_genotypes(
             near_bp=NEAR_BP,
             far_bp=FAR_BP,
             t_partner=inputs.t_partner,
+            masks=masks,
+            chromosome_masks={c.name: mask_of[c.fileset] for c in chromosomes},
         )
         for chromosome in chromosomes:
             with Genotypes(plan.filesets[chromosome.fileset]) as genotypes:
@@ -351,7 +383,7 @@ def build_genotypes(
                     rows = chromosome.rows[first : first + 1024]
                     block = prepare(
                         genotypes.rows(rows),
-                        chosen.covariates,
+                        by_fileset[chromosome.fileset],
                         chromosome.alt_sign[first : first + len(rows)],
                     )
                     writer.write(rows, chromosome.fileset, block)
@@ -361,11 +393,38 @@ def build_genotypes(
             record.Made(found.dropped, None, prepared.form),
             cost.record(threads),
         )
-        filesets = [fileset_record(f, f.pvar, target) for f in plan.filesets]
+        filesets = [
+            fileset_record(f, f.pvar, target, mask=mask_of[i]) for i, f in enumerate(plan.filesets)
+        ]
         pins = [input_pin(inputs.keep, target)]
         if inputs.k and inputs.pcs is not None:
             pins.append(input_pin(inputs.pcs, target))
         return writer.finish(sourced, filesets, pins)
+
+
+def _masks(
+    plan: passes.Plan, by_fileset: list[Covariates]
+) -> tuple[list[MaskedSamples], list[int]]:
+    """The distinct sample masks the filesets are read for, in the order a fileset first reads
+    each, with its covariates and sexes; and each fileset's index into them (#538)."""
+    masks: list[MaskedSamples] = []
+    seen: dict[str, int] = {}
+    mask_of = []
+    for index, mask in enumerate(plan.masks):
+        if mask.sha256 not in seen:
+            sexes = plan.sexes_of(index)
+            known = bool(sexes.known.all())
+            seen[mask.sha256] = len(masks)
+            masks.append(
+                MaskedSamples(
+                    mask,
+                    by_fileset[index],
+                    sexes.males if known else None,
+                    sexes.females if known else None,
+                )
+            )
+        mask_of.append(seen[mask.sha256])
+    return masks, mask_of
 
 
 __all__ = ["BuildInputs", "build", "build_genotypes"]

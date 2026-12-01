@@ -431,9 +431,11 @@ def test_y_with_a_missing_call_is_refused(tmp_path: Path) -> None:
 
 
 def test_y_with_a_female_kept_is_refused(tmp_path: Path) -> None:
+    """Y converted for the males, built with a keep of both sexes and no effective keep beside
+    it to read Y for (#538): refused, naming the keep it needs, before a female is read."""
     calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
     pgen = write(tmp_path / "y", "Y", calls)
-    with pytest.raises(opengwasdb.ld.InputError, match="males only"):
+    with pytest.raises(opengwasdb.ld.InputError, match="not the build's; build it with its"):
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
 
 
