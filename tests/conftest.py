@@ -164,8 +164,15 @@ def dense_store_path(tmp_path: Path, dense_fixture_store: Path) -> Path:
 
 
 @pytest.fixture
-def ragged_store_path(tmp_path):
-    """A minimal Ragged Observed-Only store (SSF ingestion path)."""
+def ragged_store_path(tmp_path: Path, _ragged_seed: Path) -> Path:
+    """A private copy of a minimal Ragged Observed-Only store (SSF ingestion path)."""
+    return Path(copytree(_ragged_seed, tmp_path / "ragged.opengwasdb"))
+
+
+@pytest.fixture(scope="session")
+def _ragged_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """`ragged_store_path`'s Store, built once per session and never written to."""
+    tmp_path = tmp_path_factory.mktemp("ragged-seed")
     header = [
         "chromosome", "base_pair_location", "effect_allele", "other_allele",
         "beta", "standard_error", "rsid",
@@ -200,9 +207,16 @@ def ragged_store_path(tmp_path):
 
 
 @pytest.fixture
-def hybrid_store_path(tmp_path):
-    """A minimal Hybrid store: two on-panel analyses, so its Dense Component
-    (dense_component_path) is where index.sqlite/analyses.tsv actually live."""
+def hybrid_store_path(tmp_path: Path, _hybrid_seed: Path) -> Path:
+    """A private copy of a minimal Hybrid store: two on-panel analyses, so its Dense
+    Component (dense_component_path) is where index.sqlite/analyses.tsv actually live."""
+    return Path(copytree(_hybrid_seed, tmp_path / "hybrid.opengwasdb"))
+
+
+@pytest.fixture(scope="session")
+def _hybrid_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """`hybrid_store_path`'s Store, built once per session and never written to."""
+    tmp_path = tmp_path_factory.mktemp("hybrid-seed")
     header = (
         "##fileformat=VCFv4.2\n"
         "##FORMAT=<ID=ES,Number=A,Type=Float,Description=\"Effect size\">\n"
