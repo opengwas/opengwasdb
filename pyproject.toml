@@ -319,7 +319,7 @@ opengwasdb = { path = ".", editable = true }
 # Test Panel's fixtures and every Genotype Store test need.
 #
 # Draft pin tested against the writer-created Dense and Hybrid pilots.
-ogquery = { git = "https://github.com/opengwas/ogquery.git", rev = "99eb12e52c98b4c52e60c3b824ad43975abd17a2", extras = ["genotype"] }
+ogquery = { git = "https://github.com/opengwas/ogquery.git", rev = "00d41bfb8c8e0a3b8fc3082518e082378d1bac1c", extras = ["genotype"] }
 
 [tool.pixi.dependencies]
 # zarr 3.4 requires python >=3.12 and numpy >=2 (#244); ogquery, the Store
