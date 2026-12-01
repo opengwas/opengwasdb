@@ -1196,44 +1196,49 @@ def build_hybrid_command(
     """Build a Hybrid store (Dense Component + Ragged Overflow) from a VCF manifest.
 
     MANIFEST_PATH is a TSV with columns: trait_id, file_path, trait_name, n,
-    stored_effect_scale (issue #17), original_sd_method, and original_sd (issue #18).
-    On-panel variants fill the Dense Component; off-panel variants go to Ragged
-    Overflow. --variant-reference supplies a precomputed axis and source map (#186).
-    With --byte-genome, Pass 1 verifies its recorded routes under each source's REF
-    declarations. Give --reference-panel alone for a two-pass build. An off-panel
-    variant with no usable association is dropped from the axis (#257).
+    stored_effect_scale (#17), original_sd_method, and original_sd (#18). On-panel variants
+    fill the Dense Component; off-panel variants go to Ragged Overflow, and one with no usable
+    association is dropped from the axis (#257). --variant-reference supplies a precomputed
+    axis and source map (#186); with --byte-genome, Pass 1 verifies its recorded routes under
+    each source's REF declarations. Give --reference-panel alone for a two-pass build.
     --source-reader-capability and --source-assembly supply per-release defaults (#174).
-    --checkpoint keeps a resumable record of each
-    phase (#227), and --resume continues the build for OUTPUT_PATH from one.
-    --column-map reads opengwasdb.column-map rows through a Column Map (#281).
-    --on-rsid-conflict decides a variant its sources name differently (#306).
-    --association-coverage states what the release retains: a Hybrid release can
-    carry only `gwas`, its default (issue #298). --admission-record names where
-    Association Admission's record goes (#357).
+    --checkpoint keeps a resumable record of each phase (#227); --resume continues it.
+    --column-map reads opengwasdb.column-map rows (#281). --on-rsid-conflict decides a
+    variant its sources name differently (#306). A Hybrid release carries only `gwas`
+    coverage (#298). --admission-record names Association Admission's record (#357).
+    --increment-of builds an Increment for `splice-release --add`, pinned by --source-record
+    (ADR 0112 §3).
     """
+    if (byte_genome is None) != (dbsnp is None):
+        raise typer.BadParameter("--dbsnp and --byte-genome must be supplied together")
+    res = _hybrid_build_or_refuse(
+        manifest_path, output_path, reference_panel=reference_panel,
+        variant_reference=variant_reference, association_coverage=association_coverage,
+        store_id=store_id, release_id=release_id, overwrite=overwrite, n_workers=n_workers,
+        chunk_shape=(chunk_variants, chunk_analyses), eaf_reference=eaf_reference,
+        eaf_reference_ancestry=eaf_reference_ancestry, allow_unverified_eaf=allow_unverified_eaf,
+        source_reader_capability=capability, source_assembly=assembly, checkpoint=checkpoint,
+        resume=resume, column_map=column_map, on_rsid_conflict=on_rsid_conflict,
+        admission_record=admission_record, byte_genome=byte_genome, dbsnp=dbsnp,
+        increment_of=increment_of,
+        source_record=None if source_record is None else json.loads(source_record.read_text()),
+    )
+    _echo_hybrid_result(res)
+
+
+def _hybrid_build_or_refuse(
+    manifest_path: Path, output_path: Path, **options: Any
+) -> "HybridBuildResult":
+    """`build_hybrid_from_vcf_manifest`, an unpinned Increment or a dbSNP input it refuses
+    reported as a bad parameter."""
     from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
     from opengwasdb.layouts.hybrid.increment import PinError
     from opengwasdb.variants.dbsnp import DbsnpError
-    if (byte_genome is None) != (dbsnp is None):
-        raise typer.BadParameter("--dbsnp and --byte-genome must be supplied together")
+
     try:
-        res = build_hybrid_from_vcf_manifest(
-            manifest_path, output_path, reference_panel=reference_panel,
-            variant_reference=variant_reference, association_coverage=association_coverage,
-            store_id=store_id, release_id=release_id, overwrite=overwrite, n_workers=n_workers,
-            chunk_shape=(chunk_variants, chunk_analyses), eaf_reference=eaf_reference,
-            eaf_reference_ancestry=eaf_reference_ancestry,
-            allow_unverified_eaf=allow_unverified_eaf,
-            source_reader_capability=capability, source_assembly=assembly,
-            checkpoint=checkpoint, resume=resume, column_map=column_map,
-            on_rsid_conflict=on_rsid_conflict, admission_record=admission_record,
-            byte_genome=byte_genome, dbsnp=dbsnp,
-            increment_of=increment_of,
-            source_record=None if source_record is None else json.loads(source_record.read_text()),
-        )
+        return build_hybrid_from_vcf_manifest(manifest_path, output_path, **options)
     except (PinError, DbsnpError) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    _echo_hybrid_result(res)
 
 
 def _echo_hybrid_result(res: "HybridBuildResult") -> None:

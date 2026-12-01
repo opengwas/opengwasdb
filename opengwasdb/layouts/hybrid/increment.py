@@ -336,22 +336,13 @@ def _sha256_digest(value: Any) -> bool:
 def _cpra_source_pins(
     root: StoreRelease, record: Mapping[str, Any] | None, fingerprint: Mapping[str, Any],
 ) -> SourcePins:
+    """SOURCE's CPRA pins, each attested value held to what SOURCE records (ADR 0112 §11)."""
     if not isinstance(record, Mapping):
         raise PinError("a format 0.4.0 Increment requires a CPRA --source-record")
     manifest = root.manifest
     provenance = manifest.provenance
-    completion = provenance.get("completion", {})
-    digest = completion.get("ld_panel_digest")
-    dense = root.dense_component().manifest.provenance.get("completion", {})
-    ancestry = completion.get("ancestry")
-    if (not _sha256_digest(digest) or digest != dense.get("ld_panel_digest")
-            or not ancestry or ancestry != dense.get("ancestry")):
-        raise PinError("SOURCE's root and Dense Completion must pin the same LD panel and ancestry")
-    byte_sha = provenance.get("reference_sequence", {}).get("sha256")
-    if not _sha256_digest(byte_sha):
-        raise PinError("SOURCE's Reference Sequence must pin its Byte Genome SHA-256")
-    if provenance.get("admission", {}).get("rules") != ADMISSION_RULES:
-        raise PinError("SOURCE's CPRA Admission rules differ from this writer's rules")
+    digest, ancestry = _cpra_completion_pins(root)
+    byte_sha = _cpra_reference_pins(provenance)
     mirrors = {
         "format_version": CPRA_FORMAT_VERSION,
         "store_id": manifest.store_id,
@@ -367,30 +358,70 @@ def _cpra_source_pins(
     if not record.get("evidence"):
         raise PinError("CPRA --source-record must name the accepted evidence")
     attribution = _attestation_identity(record)
-    if record.get("source_assembly") != manifest.reference_assembly:
-        raise PinError("CPRA --source-record source_assembly differs from SOURCE assembly")
-    for name in ("variant_reference", "reference_panel"):
-        key = f"{name}_sha256"
-        value = record.get(key)
-        if key not in record or (value is not None and not _sha256_digest(value)):
-            raise PinError(f"CPRA --source-record must give {key} as SHA-256 or explicit null")
-        if (name == "variant_reference" or name in provenance) and (
-            bool(provenance.get(name)) != (value is not None)
-        ):
-            raise PinError(f"CPRA --source-record {key} contradicts SOURCE's {name} declaration")
-    files = record.get("dbsnp_inputs")
-    if (not isinstance(files, Mapping) or files.keys() != dbsnp_input_paths(Path(".")).keys()
-            or not all(_sha256_digest(value) for value in files.values())):
-        raise PinError("CPRA --source-record dbsnp_inputs must pin every consumed dbSNP file")
-    recorded = provenance.get(BUILD_INPUTS, {})
-    for key in CPRA_FILE_PINS:
-        if key in recorded and recorded[key] != record[key]:
-            raise PinError(f"CPRA --source-record {key} differs from SOURCE's build_inputs")
+    _require_cpra_record_inputs(record, manifest.reference_assembly, provenance)
     attested = {key: record[key] for key in (*CPRA_FILE_PINS, "source_assembly")}
     return SourcePins({
         **mirrors, **attested, "byte_genome_sha256": byte_sha, "ld_ancestry": ancestry,
         "source_assembly": normalise_build(record["source_assembly"]),
     }, {**mirrors, **attested, **attribution})
+
+
+def _cpra_completion_pins(root: StoreRelease) -> tuple[str, str]:
+    """The LD panel digest and ancestry SOURCE's root and Dense Completion both record."""
+    completion = root.manifest.provenance.get("completion", {})
+    digest = completion.get("ld_panel_digest")
+    dense = root.dense_component().manifest.provenance.get("completion", {})
+    ancestry = completion.get("ancestry")
+    if (not _sha256_digest(digest) or digest != dense.get("ld_panel_digest")
+            or not ancestry or ancestry != dense.get("ancestry")):
+        raise PinError("SOURCE's root and Dense Completion must pin the same LD panel and ancestry")
+    return digest, ancestry
+
+
+def _cpra_reference_pins(provenance: Mapping[str, Any]) -> str:
+    """SOURCE's Byte Genome SHA-256, after its Admission rules are found to be this
+    writer's."""
+    byte_sha = provenance.get("reference_sequence", {}).get("sha256")
+    if not _sha256_digest(byte_sha):
+        raise PinError("SOURCE's Reference Sequence must pin its Byte Genome SHA-256")
+    if provenance.get("admission", {}).get("rules") != ADMISSION_RULES:
+        raise PinError("SOURCE's CPRA Admission rules differ from this writer's rules")
+    return str(byte_sha)
+
+
+def _require_cpra_record_inputs(
+    record: Mapping[str, Any], assembly: str, provenance: Mapping[str, Any],
+) -> None:
+    """The record's assembly, axis input digests and consumed dbSNP files, each held to
+    SOURCE's declarations."""
+    if record.get("source_assembly") != assembly:
+        raise PinError("CPRA --source-record source_assembly differs from SOURCE assembly")
+    for name in ("variant_reference", "reference_panel"):
+        _require_cpra_input_digest(record, name, provenance)
+    _require_cpra_dbsnp_inputs(record.get("dbsnp_inputs"))
+    recorded = provenance.get(BUILD_INPUTS, {})
+    for key in CPRA_FILE_PINS:
+        if key in recorded and recorded[key] != record[key]:
+            raise PinError(f"CPRA --source-record {key} differs from SOURCE's build_inputs")
+
+
+def _require_cpra_dbsnp_inputs(files: object) -> None:
+    if (not isinstance(files, Mapping) or files.keys() != dbsnp_input_paths(Path(".")).keys()
+            or not all(_sha256_digest(value) for value in files.values())):
+        raise PinError("CPRA --source-record dbsnp_inputs must pin every consumed dbSNP file")
+
+
+def _require_cpra_input_digest(
+    record: Mapping[str, Any], name: str, provenance: Mapping[str, Any],
+) -> None:
+    key = f"{name}_sha256"
+    value = record.get(key)
+    if key not in record or (value is not None and not _sha256_digest(value)):
+        raise PinError(f"CPRA --source-record must give {key} as SHA-256 or explicit null")
+    if (name == "variant_reference" or name in provenance) and (
+        bool(provenance.get(name)) != (value is not None)
+    ):
+        raise PinError(f"CPRA --source-record {key} contradicts SOURCE's {name} declaration")
 
 
 #: The Hybrid root formats that share splice's identity and sign rules (ADR 0112 §11).

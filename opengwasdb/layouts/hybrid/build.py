@@ -2760,14 +2760,7 @@ def _write_shared_metadata(
         cpras=components.cpra is not None,
         dbsnp=options.dbsnp_input,
     )
-    collisions = None
-    if components.cpra is None:
-        # Every 0.3-series build records its collided rows, none included, so a splice
-        # reads the record rather than inferring a collision (spec §2c, ADR 0112 §7).
-        # The rows are those of the map the shared table was just written from.
-        collisions = CollisionRecord.of(
-            collided_rows(prepared.partition.shared_sorted, prepared.hg38_to_source))
-        collisions.write(prepared.staged.path)
+    collisions = _write_collision_record(prepared, components)
     _write_hybrid_manifest(
         prepared.staged,
         options.store_id,
@@ -2796,14 +2789,32 @@ def _write_shared_metadata(
     dense_counted = add_hit_counts(prepared.dense_dir, components.analyses)
     shared_analyses = add_hit_counts(prepared.staged.path, dense_counted)
     write_analyses_tsv(prepared.staged.path, shared_analyses)
-    # The table just written must be the table the resolved map describes: a
-    # partial harvest loss, an off-reference row dropped from the write, or a
-    # table written from a stale map fails here, on the bytes a query reads,
-    # rather than being trusted from the map that produced them (issue #255).
+    _require_written_axes(prepared, components)
+
+
+def _write_collision_record(
+    prepared: _PreparedBuild, components: _ComponentResult
+) -> CollisionRecord | None:
+    """Every 0.3-series build records its collided rows, none included, so a splice reads
+    the record rather than inferring a collision (spec §2c, ADR 0112 §7); a 0.4.0 build
+    records none. The rows are those of the map the shared table was just written from."""
+    if components.cpra is not None:
+        return None
+    collisions = CollisionRecord.of(
+        collided_rows(prepared.partition.shared_sorted, prepared.hg38_to_source))
+    collisions.write(prepared.staged.path)
+    return collisions
+
+
+def _require_written_axes(prepared: _PreparedBuild, components: _ComponentResult) -> None:
+    """The table just written must be the table the resolved map describes: a partial
+    harvest loss, an off-reference row dropped from the write, or a table written from a
+    stale map fails here, on the bytes a query reads, rather than being trusted from the
+    map that produced them (issue #255). The Dense Component names its rows through
+    `dense_to_shared` alone (#472): each must reach the shared row of its own panel
+    variant."""
     if components.cpra is None:
         prepared.names.require_written(prepared.staged.path, prepared.partition.shared_sorted)
-    # The Dense Component names its rows through `dense_to_shared` alone (#472):
-    # each must reach the shared row of its own panel variant.
     require_panel_mapped(
         prepared.staged.path, prepared.dense_to_shared, prepared.partition.panel_sorted,
         cpras=components.cpra is not None,
@@ -3448,13 +3459,7 @@ def _run_checkpointed_build(
         default_source_assembly=defaults.source_assembly,
         column_map=defaults.column_map,
     )
-    # Every pin before anything is discarded (#522).
-    _refuse_increment_pins(options, manifest_rows)
-    if options.cpra is not None and options.increment_of is not None and overwrite:
-        _require_same_cpra_checkpoint(options)
-    # A build that is not continuing a checkpoint must not orphan one in
-    # silence: refusing is the default, --overwrite the explicit discard.
-    _require_clear_checkpoint(options.out, overwrite)
+    _refuse_before_discarding(options, manifest_rows, overwrite)
     consistency = _verify_effect_consistency(manifest_rows, policies, options.n_workers)
     state = None
     if checkpoint:
@@ -3485,6 +3490,18 @@ def _run_checkpointed_build(
     return result
 
 
+def _refuse_before_discarding(
+    options: _BuildOptions, manifest_rows: Sequence[ManifestRow], overwrite: bool
+) -> None:
+    """Every Increment pin before anything is discarded (#522). A build that is not
+    continuing a checkpoint must not orphan one in silence: refusing is the default,
+    --overwrite the explicit discard."""
+    _refuse_increment_pins(options, manifest_rows)
+    if options.cpra is not None and options.increment_of is not None and overwrite:
+        _require_same_cpra_checkpoint(options)
+    _require_clear_checkpoint(options.out, overwrite)
+
+
 def _require_same_cpra_checkpoint(options: _BuildOptions) -> None:
     checkpoint = checkpoint_dir_for(options.out)
     if not checkpoint.exists():
@@ -3503,11 +3520,9 @@ def _refuse_increment_pins(options: _BuildOptions, manifest_rows: Sequence[Manif
     target = options.increment_of
     if target is None:
         return
-    out = options.out.resolve()
-    admission = options.admission_record.resolve()
-    if (out.is_relative_to(target.path) or target.path.is_relative_to(out)
-            or admission.is_relative_to(target.path) or target.path.is_relative_to(admission)):
-        raise PinError("Increment output and Admission Record must be outside its SOURCE")
+    for written in (options.out.resolve(), options.admission_record.resolve()):
+        if written.is_relative_to(target.path) or target.path.is_relative_to(written):
+            raise PinError("Increment output and Admission Record must be outside its SOURCE")
     if options.cpra is not None and options.store_id != target.store_id:
         raise PinError("a CPRA Increment must use its SOURCE's Store ID")
     settings = {
@@ -3683,17 +3698,7 @@ def resume_hybrid_build(
         column_map=defaults.column_map,
     )
     _refuse_increment_pins(options, rows)
-    state = CheckpointState(path=path, params=params, completed=completed_phases(path))
-    if not state.staged_dir.exists():
-        raise FileNotFoundError(
-            f"The checkpoint at {path} holds no staged release to resume: "
-            f"{state.staged_dir} is absent, so the Dense Component it had written "
-            f"is gone. Start the build again with --checkpoint."
-        )
-    _require_intact_plates(state, len(rows))
-    if state.has("fold"):
-        # Before the staged release is adopted: a lost record is refused, not resumed.
-        _recorded_disputed(state, _recorded_rsid_conflicts(state))
+    state = _resumable_state(path, params, len(rows))
     consistency = _resumed_consistency(state, rows, policies, options.n_workers)
     try:
         with OpenGWASDBStore.staging(
@@ -3709,6 +3714,23 @@ def resume_hybrid_build(
         raise
     state.discard()
     return result
+
+
+def _resumable_state(path: Path, params: dict[str, Any], n_rows: int) -> CheckpointState:
+    """The checkpoint's state, refused before its staged release is adopted when that
+    release, a phase's plates or (after the fold) its dispute record is missing: a lost
+    record is refused, not resumed."""
+    state = CheckpointState(path=path, params=params, completed=completed_phases(path))
+    if not state.staged_dir.exists():
+        raise FileNotFoundError(
+            f"The checkpoint at {path} holds no staged release to resume: "
+            f"{state.staged_dir} is absent, so the Dense Component it had written "
+            f"is gone. Start the build again with --checkpoint."
+        )
+    _require_intact_plates(state, n_rows)
+    if state.has("fold"):
+        _recorded_disputed(state, _recorded_rsid_conflicts(state))
+    return state
 
 
 def _read_params(checkpoint_dir: Path) -> dict[str, Any]:
@@ -4032,25 +4054,34 @@ def _build_params(
         "source_reader_capability": defaults.source_reader_capability,
         "source_assembly": defaults.source_assembly,
         "column_map": _column_map_param(defaults.column_map),
-        "increment_of": None if options.increment_of is None else str(options.increment_of.path),
-        "increment_of_identity": (
-            None if options.increment_of is None else options.increment_of.identity()
+        **_increment_params(options.increment_of),
+        "inputs": input_identities(_input_paths(manifest_path, options)),
+    }
+
+
+def _increment_params(target: IncrementTarget | None) -> dict[str, Any]:
+    """The SOURCE an Increment build is pinned to, as its checkpoint records it."""
+    if target is None:
+        return {"increment_of": None, "increment_of_identity": None, "source_record": None}
+    return {"increment_of": str(target.path), "increment_of_identity": target.identity(),
+            "source_record": target.record}
+
+
+def _input_paths(
+    manifest_path: str | Path, options: _BuildOptions
+) -> dict[str, str | Path | None]:
+    """Every external input a checkpoint records the identity of."""
+    return {
+        "manifest": manifest_path,
+        "variant_reference": options.variant_reference,
+        "reference_panel": options.reference_panel,
+        "chain_file": options.chain_file,
+        "eaf_reference": options.eaf_reference,
+        "byte_genome": options.byte_genome,
+        "byte_genome_sidecar": (
+            None if options.byte_genome is None else sidecar_path(options.byte_genome)
         ),
-        "source_record": None if options.increment_of is None else options.increment_of.record,
-        "inputs": input_identities(
-            {
-                "manifest": manifest_path,
-                "variant_reference": options.variant_reference,
-                "reference_panel": options.reference_panel,
-                "chain_file": options.chain_file,
-                "eaf_reference": options.eaf_reference,
-                "byte_genome": options.byte_genome,
-                "byte_genome_sidecar": (
-                    None if options.byte_genome is None else sidecar_path(options.byte_genome)
-                ),
-                **({} if options.dbsnp is None else dbsnp_input_paths(options.dbsnp)),
-            }
-        ),
+        **({} if options.dbsnp is None else dbsnp_input_paths(options.dbsnp)),
     }
 
 
@@ -4308,6 +4339,24 @@ def _write_hybrid_manifest(
         **(records or {}),
     }
     provenance.update({key: value for key, value in optional_blocks.items() if value is not None})
+    _write_stamped_manifest(
+        staged, provenance, encoding=encoding, store_id=store_id, release_id=release_id,
+        association_coverage=association_coverage, cpra=cpra,
+    )
+
+
+def _write_stamped_manifest(
+    staged: StagedRelease,
+    provenance: dict[str, Any],
+    *,
+    encoding: StoreEncoding,
+    store_id: str,
+    release_id: str,
+    association_coverage: AssociationCoverage,
+    cpra: CpraDeclarations | None,
+) -> None:
+    """The Hybrid root's manifest, with its by_variant record, stamped 0.3.1 where its
+    provenance declares a collision record (spec §2c, §21.3)."""
     block = recorded_provenance(staged.path)
     if block is not None:
         provenance["ragged"] = {**provenance.get("ragged", {}), "by_variant": block}
@@ -4321,6 +4370,6 @@ def _write_hybrid_manifest(
         provenance=provenance,
         cpra=cpra,
     )
-    if records is not None and declares_record(records):
+    if declares_record(provenance):
         manifest = replace(manifest, format_version=COLLISION_RECORD_FORMAT_VERSION)
     staged.write_manifest(manifest)

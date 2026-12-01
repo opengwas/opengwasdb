@@ -240,11 +240,20 @@ def _check_increment_completion(
     genome: CompletionGenome | None, naming: BuildDbsnp | None,
     increment_of: str | Path | None,
 ) -> None:
-    record = manifest.provenance.get(INCREMENT_SOURCE)
     if genome is None or INCREMENT_OF not in manifest.provenance:
         if increment_of is not None:
             raise PinError("--increment-of on complete-hybrid applies only to a CPRA Increment")
         return
+    target = _increment_source(manifest, destination, increment_of)
+    _check_increment_inputs(manifest, panel, options, genome, naming, target)
+
+
+def _increment_source(
+    manifest: StoreManifest, destination: Path, increment_of: str | Path | None,
+) -> IncrementTarget:
+    """The completed SOURCE a CPRA Increment was built for: `--increment-of`, or the
+    path its build recorded, reopened against the build's pinned evidence."""
+    record = manifest.provenance.get(INCREMENT_SOURCE)
     if not isinstance(record, Mapping):
         raise PinError("a CPRA Increment Completion requires pinned build evidence")
     base_path = increment_of or record.get("source_path")
@@ -254,6 +263,14 @@ def _check_increment_completion(
     out = destination.resolve()
     if out.is_relative_to(target.path) or target.path.is_relative_to(out):
         raise PinError("Completion output must be outside the Increment's SOURCE")
+    return target
+
+
+def _check_increment_inputs(
+    manifest: StoreManifest, panel: PanelSource, options: CompletionOptions,
+    genome: CompletionGenome, naming: BuildDbsnp | None, target: IncrementTarget,
+) -> None:
+    """The Increment's completion reads SOURCE's references, panel and settings."""
     if manifest.provenance[INCREMENT_OF] != target.as_record():
         raise PinError("the Increment's provenance.increment_of differs from the completed SOURCE")
     if manifest.cpra_normal_form_entry != target.pins.values["cpra_normal_form"]:
@@ -262,6 +279,13 @@ def _check_increment_completion(
         raise PinError("the Byte Genome SHA-256 differs from the Increment's SOURCE")
     if dbsnp_checkpoint_inputs(naming).get("dbsnp_inputs") != target.pins.values["dbsnp_inputs"]:
         raise PinError("the consumed dbSNP files differ from the Increment's source record")
+    _check_increment_panel(panel, options, target)
+
+
+def _check_increment_panel(
+    panel: PanelSource, options: CompletionOptions, target: IncrementTarget,
+) -> None:
+    """The Increment completes against SOURCE's LD panel, ancestry, min-cor and thresh."""
     if (panel.ancestry != target.pins.values["ld_ancestry"]
             or panel_digest(panel.path, panel.ancestry) != target.pins.values["ld_panel_digest"]):
         raise PinError("the Completion LD panel or ancestry differs from the Increment's SOURCE")
