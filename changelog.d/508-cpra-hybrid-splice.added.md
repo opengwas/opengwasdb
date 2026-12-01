@@ -8,7 +8,8 @@
   dbSNP on the resulting CPRA axis to rebuild the rsID and alias indexes, rebuild the
   Clumps and Indexed Variant Subsets, and record the Increment's fingerprint for
   `--prove-only`. An Increment must be of its SOURCE's series: a 0.3-series one is refused
-  by a 0.4.0 SOURCE, and the other way about.
+  by a 0.4.0 SOURCE, and the other way about. `--plan` refuses a 0.4.0 drop or add
+  without the reference pair, as the write and `--prove-only` do.
 - A 0.4.0 Hybrid build writes a compact, checksummed summary of Association Admission's
   rejection counts by Analysis. Completion preserves it, and a splice and `--prove-only`
   hold the resulting release's totals to it and to both manifests. A partial removal from

@@ -767,13 +767,16 @@ def preflight(
 ) -> tuple[SplicePlan, PostInputs]:
     """Every refusal a splice meets, before anything is staged, and its plan (§1): a
     destination that is the source, lies in it or exists, then `plan_splice`, then the
-    post steps' inputs. `--plan` prints the plan and stops here."""
+    post steps' inputs, a 0.4.0 SOURCE's reference pair among them in either direction.
+    `--plan` prints the plan and stops here; `plan_splice` alone is the map-only plan."""
     source_path, destination_path = Path(source).resolve(), Path(destination).resolve()
     refuse_destination(source_path, destination_path, error=SpliceError, named="DESTINATION")
     plan = plan_splice(
         source_path, add=request.add, drop=request.drop, source_record=request.source_record
     )
-    return plan, _request_post_inputs(plan, request)
+    inputs = _request_post_inputs(plan, request)
+    _require_executable_plan(plan, inputs)
+    return plan, inputs
 
 
 def _refuse_source(path: Path) -> OpenGWASDBStore:
@@ -2242,7 +2245,6 @@ def splice_release(
         indexed_subsets=indexed_subsets, ld_stores_y=ld_stores_y, ld_stores_mt=ld_stores_mt,
         byte_genome=byte_genome, dbsnp=dbsnp,
     ))
-    _require_executable_plan(plan, inputs)
     phases = _Phases(plan)
     with OpenGWASDBStore.staging(destination_path) as staged:
         release_id = str(uuid.uuid4())

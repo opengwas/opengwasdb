@@ -188,6 +188,14 @@ def test_native_cpra_splice_restates_admission_for_current_membership(
     assert (increment / "admission-counts.json").read_bytes() == (
         tmp_path / "increment.observed" / "admission-counts.json"
     ).read_bytes()
+    for addition in ([], ["--add", str(increment), "--source-record", str(record)]):
+        # `--plan` refuses, as the write does, without SOURCE's reference pair (ADR 0112 §1).
+        unplanned = tmp_path / "unplanned"
+        refused = CliRunner().invoke(app, ["splice-release", str(source), str(unplanned),
+                                           "--drop", "base-1", *addition, "--plan"])
+        assert refused.exit_code == 1, refused.output
+        assert "requires --byte-genome and --dbsnp" in refused.output
+        assert not unplanned.exists()
     for name, addition, count in (
         ("drop", [], 0),
         ("mixed", ["--add", str(increment), "--source-record", str(record)], 1),

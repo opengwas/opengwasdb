@@ -123,6 +123,13 @@ def test_cpra_remove_write_and_proof_require_both_reference_inputs(
         splice_release(completed_hybrid, destination, drop=("extra",))
     with pytest.raises(SpliceError, match="requires --byte-genome and --dbsnp"):
         prove_staged(completed_hybrid, destination, SpliceRequest(drop=("extra",)))
+    # `--plan` checks every refusal the write meets (ADR 0112 §1), the reference pair too;
+    # the map-only `plan_splice` still plans without them.
+    plan = CliRunner().invoke(app, ["splice-release", str(completed_hybrid), str(destination),
+                                    "--drop", "extra", "--plan"])
+    assert plan.exit_code == 1, plan.output
+    assert "requires --byte-genome and --dbsnp" in plan.output
+    assert plan_splice(completed_hybrid, drop=("extra",)).dropped_only == ("extra",)
     assert not destination.exists()
 
 
@@ -237,7 +244,7 @@ def test_cpra_remove_plan_refuses_a_newer_04_stamp(completed_hybrid: Path) -> No
 
 
 def test_cpra_preflight_uses_the_writer_subset_list_and_preserves_its_pin(
-    completed_hybrid: Path, tmp_path: Path,
+    completed_hybrid: Path, study: tuple[Path, Path, Path, Path], tmp_path: Path,
 ) -> None:
     listing = tmp_path / "hm3.cpra"
     keys = ("1:100003:T:C", "1:100011:C:T")
@@ -250,7 +257,12 @@ def test_cpra_preflight_uses_the_writer_subset_list_and_preserves_its_pin(
     assert result.exit_code == 0, (result.output, result.exception)
     destination = tmp_path / "unwritten"
     subsets = {"hm3": SubsetInput(listing, "skip")}
-    request = SpliceRequest(drop=("extra",), indexed_subsets=subsets)
+    references = {"byte_genome": study[0], "dbsnp": tmp_path / "dbsnp" / "table"}
+    request = SpliceRequest(drop=("extra",), indexed_subsets=subsets, **references)
+    # Preflight checks the reference pair as the write does (ADR 0112 §1).
+    with pytest.raises(SpliceError, match="requires --byte-genome and --dbsnp"):
+        preflight(completed_hybrid, destination,
+                  SpliceRequest(drop=("extra",), indexed_subsets=subsets))
 
     plan, inputs = preflight(completed_hybrid, destination, request)
 
