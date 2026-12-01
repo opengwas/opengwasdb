@@ -133,9 +133,14 @@ plink2 --pfile P.x1 --set-invalid-haploid-missing --make-pgen pvar-cols=filter -
 plink2 --pfile P.x2 --merge-par --make-pgen pvar-cols=filter --out P
 ```
 
-A male's heterozygote is set missing while the PARs are split off, so only one outside them is
-(and the build then refuses it, §7); `--merge-par` puts the PARs back on `X` with their X
-positions, so the build never sees a `PAR1`/`PAR2` label (§2).
+A male's heterozygote is set missing while the PARs are split off, so only one outside them is.
+`convert_x` finds the variants that call was newly missing at (plink2 `--missing` of P.x1 and
+P.x2), lists them in `P.x3.exclude`, and the last step is `--merge-par ... --exclude
+P.x3.exclude`: **a non-PAR X variant with a heterozygous male among the kept samples is dropped**
+(owner ruling 1 Dec 2026), every sample stays, and no call is filled. The sites and the males
+that caused them, with the count, are in the record beside the fileset (`conversion.x_male_het_record`; zero when there are none). A call
+missing in the source stays missing, and the build refuses it (§7). `--merge-par` puts the PARs
+back on `X` with their X positions, so the build never sees a `PAR1`/`PAR2` label (§2).
 
 **Imputed VCF** (dosages): add `dosage=DS` (Minimac's DS; `dosage=HDS` for phased dosages) and
 keep INFO, `--make-pgen pvar-cols=filter,info`. plink2 regenerates hard calls from the dosages; the

@@ -10,11 +10,12 @@ value is read back by plink2's own `--export A`, not by the engine's reader.
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
 
-from opengwasdb.ld.build.conversion import Plink2, convert_x
+from opengwasdb.ld.build.conversion import Plink2, convert_x, x_male_het_record
 from opengwasdb.variants.ploidy import X_PARS
 
 #: The dev environment's plink2 (pyproject's dev feature); without it these tests fail, not skip.
@@ -93,22 +94,72 @@ def test_x_keeps_its_pars_on_x_and_a_male_s_par_heterozygote(tmp_path: Path) -> 
     )
     assert pvar(out) == [
         ["X", "100000", "X:100000:A:G"],
-        ["X", "3000000", "X:3000000:A:G"],
         ["X", "3000100", "X:3000100:A:G"],
         ["X", "155800000", "X:155800000:A:G"],
-    ], "every variant, the PARs' too, is on X at its X position with its own ID"
+    ], "the PARs' variants are on X at their X positions; M1's non-PAR heterozygote's is dropped"
     calls = exported(out, tmp_path)
-    assert calls["M1"] == ["1", "NA", "2", "1"], "M1's PAR heterozygotes stay; non-PAR is missing"
-    assert calls["M2"] == ["0", "0", "0", "2"]
-    assert calls["F1"] == ["1", "1", "0", "2"] and calls["F2"] == ["2", "2", "1", "0"]
+    assert calls["M1"] == ["1", "2", "1"], "M1's PAR heterozygotes stay; no call is missing"
+    assert calls["M2"] == ["0", "0", "2"]
+    assert calls["F1"] == ["1", "0", "2"] and calls["F2"] == ["2", "1", "0"]
     assert not list(out.parent.glob("chrX.x?.*")), "the intermediate filesets are removed"
 
 
 def test_plink2_s_par_bounds_are_the_engine_s(tmp_path: Path) -> None:
     """A male's heterozygous call survives exactly inside `X_PARS`: at each PAR's first and
-    last base, and is missing one base outside PAR1's end and PAR2's start."""
+    last base, and its site is dropped one base outside PAR1's end and PAR2's start."""
     positions = [A1, B1, B1 + 1, A2 - 1, A2, B2]
     out = convert(tmp_path, [(p, ["0/1", "1/1", "0/0", "0/1"]) for p in positions])
-    assert [row[1] for row in pvar(out)] == [str(p) for p in positions]
-    inside = [A1 <= p <= B1 or A2 <= p <= B2 for p in positions]
-    assert [call == "1" for call in exported(out, tmp_path)["M1"]] == inside
+    inside = [p for p in positions if A1 <= p <= B1 or A2 <= p <= B2]
+    assert [row[1] for row in pvar(out)] == [str(p) for p in inside]
+    assert set(exported(out, tmp_path)["M1"]) == {"1"}, "every call kept is M1's heterozygote"
+    record = json.loads(x_male_het_record(out).read_text())
+    assert [site["id"] for site in record["sites"]] == [f"X:{B1 + 1}:A:G", f"X:{A2 - 1}:A:G"]
+
+
+def test_a_male_s_non_par_heterozygote_drops_its_site_and_is_recorded(tmp_path: Path) -> None:
+    """Owner ruling, 1 Dec 2026 (ADR 0109): a non-PAR X variant with a heterozygous male among the
+    kept samples is dropped, and the drop is recorded with the males that caused it. A female's
+    heterozygote, a male's PAR heterozygote and a call missing in the source change nothing."""
+    out = convert(
+        tmp_path,
+        [
+            (100_000, ["0/1", "0/0", "0/1", "1/1"]),  # PAR1: M1 heterozygous, kept
+            (3_000_000, ["0/1", "0/0", "0/0", "1/1"]),  # M1 heterozygous: dropped
+            (3_000_100, ["0/0", "0/0", "0/1", "1/1"]),  # only F1 heterozygous: kept
+            (3_000_200, ["0/1", "1|0", "1/1", "0/0"]),  # M1 and M2: dropped, both named
+            (3_000_300, ["./.", "1/1", "0/0", "0/0"]),  # missing in the source: kept, not filled
+        ],
+    )
+    assert [row[1] for row in pvar(out)] == ["100000", "3000100", "3000300"]
+    calls = exported(out, tmp_path)
+    assert calls["M1"] == ["1", "0", "NA"], (
+        "the source's own missing call is neither filled nor hidden"
+    )
+    assert calls["F1"] == ["1", "1", "0"]
+    assert set(calls) == {"M1", "M2", "F1", "F2"}, "every sample stays on X"
+    assert json.loads(x_male_het_record(out).read_text()) == {
+        "chromosome": "X",
+        "rule": (
+            "a non-PAR X variant with a heterozygous male among the kept samples is dropped "
+            "(ADR 0109, owner ruling 1 Dec 2026)"
+        ),
+        "dropped": 2,
+        "sites": [
+            {"id": "X:3000000:A:G", "iids": ["M1"]},
+            {"id": "X:3000200:A:G", "iids": ["M1", "M2"]},
+        ],
+    }
+
+
+def test_no_male_heterozygote_records_zero_drops(tmp_path: Path) -> None:
+    out = convert(
+        tmp_path,
+        [
+            (100_000, ["0/1", "0/0", "0/1", "1/1"]),
+            (3_000_100, ["1/1", "0/0", "0/1", "0/1"]),
+        ],
+    )
+    assert len(pvar(out)) == 2
+    record = json.loads(x_male_het_record(out).read_text())
+    assert record["dropped"] == 0 and record["sites"] == []
+    assert not list(out.parent.glob("chrX.x?.*")), "no intermediate file is left"

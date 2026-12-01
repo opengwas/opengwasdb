@@ -37,6 +37,7 @@ ids=$(tail -n +2 "$keep" | cut -f1)
 printf '#IID\\tSEX\\n' > "$out.psam"
 echo "$ids" | while read -r i; do printf '%s\\tNA\\n' "$i" >> "$out.psam"; done
 echo pvar > "$out.pvar"
+printf '#CHROM\\tID\\tMISSING_CT\\tOBS_CT\\tF_MISS\\n' > "$out.vmiss"
 [ "$FAKE_PLINK2" = fail ] && exit 3
 [ "$FAKE_PLINK2" = nopgen ] && exit 0
 echo pgen > "$out.pgen"
@@ -246,7 +247,9 @@ def test_x_is_converted_from_par1_non_par_and_par2_concatenated_with_sex(x_world
     assert concat[:3] == ["concat", "-Ob", "-o"] and concat[4:] == sources
     assert recipe.X_BCFS[0].startswith("hgdp1kgp_chrX_par1")
     assert recipe.X_BCFS[2].startswith("hgdp1kgp_chrX_par2")
-    first, haploid, merge = (line.split() for line in (tmp_path / "argv").read_text().splitlines())
+    calls = [line.split() for line in (tmp_path / "argv").read_text().splitlines()]
+    first, haploid, merge = calls[0], calls[1], calls[-1]
+    assert len(calls) == 5, "the two --missing counts that find a male's heterozygote sit between"
     at = first.index("--update-sex")
     assert first[at + 1] == str(tmp_path / "keep" / "sex.tsv")
     assert first[first.index("--split-par") + 1] == "hg38"
@@ -295,3 +298,18 @@ def test_y_and_mt_are_converted_by_the_package_s_rule(world, tmp_path, monkeypat
     assert mt.source == tmp_path / "reference" / recipe.MT_CALLS
     assert y.keep == mt.keep == tmp_path / "keep" / "AFR.keep"
     assert y.out == recipe.prefix("AFR", "Y") and plink2.threads == 4
+
+
+def test_an_x_fileset_stamped_by_the_steps_before_the_het_site_rule_is_converted_again(
+    x_world, tmp_path
+):
+    """Owner ruling 1 Dec 2026: the stamp of an X conversion made by the old three steps, whose
+    last was a bare `--merge-par`, is no longer today's, so the fileset is made again."""
+    out = recipe.prefix("AFR", "X")
+    recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    stamp = json.loads(Path(f"{out}.stamp.json").read_text())
+    old_last = f"--pfile {out}.x2 --merge-par --make-pgen pvar-cols=filter --out {out}"
+    assert stamp["then"].endswith(" ; " + old_last) is False, "today's last step excludes sites"
+    stamp["then"] = stamp["then"].rsplit(" ; ", 1)[0] + " ; " + old_last
+    Path(f"{out}.stamp.json").write_text(json.dumps(stamp))
+    assert "converted" in recipe.convert_one(x_world, "AFR", "X", 4, 1000)
