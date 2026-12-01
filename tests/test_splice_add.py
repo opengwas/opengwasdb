@@ -106,6 +106,24 @@ def test_an_increment_completion_with_no_panel_identity_is_refused_by_name(
         plan_splice(splice_seed, add=increment, drop=["a"])
 
 
+@pytest.mark.parametrize("mode", [["--plan"], []], ids=["plan", "write"])
+def test_a_destination_inside_the_increment_is_refused_before_anything_is_made(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path, mode: list[str]
+) -> None:
+    """§1: a splice never writes inside its inputs. DEST under a missing directory of the
+    Increment is refused, by --plan and by the write, before any parent is made."""
+    increment = copied(splice_increment, tmp_path)
+    destination = increment / "missing" / "spliced.opengwasdb"
+    result = CliRunner().invoke(app, [
+        "splice-release", str(splice_seed), str(destination), "--drop", "a",
+        "--add", str(increment), "--ld-store", f"EUR={LD_STORE}",
+        *_subsets(splice_seed.parent), *mode,
+    ])
+    assert result.exit_code == 1, result.output
+    assert "lies inside the Increment" in result.output
+    assert not (increment / "missing").exists()
+
+
 def test_an_added_id_already_held_and_not_dropped_is_refused(
     splice_seed: Path, splice_increment: Path
 ) -> None:

@@ -1222,23 +1222,26 @@ def refuse_destination(
     *,
     error: type[Exception] = ConversionError,
     named: str = "--into",
+    source_named: str = "source release",
 ) -> None:
     """Refuse a destination that is the source, lies inside it, or already exists.
 
     A derived release never writes its source and never replaces an existing release
     (spec §21.4). Both paths are resolved by the caller. Shared with the rewrite to
-    0.3.0 (`opengwasdb.store.rewrite`), which raises its own `error`; `named` is how the
-    caller's command line spells the destination.
+    0.3.0 (`opengwasdb.store.rewrite`) and splice, which raise their own `error`; `named`
+    is how the caller's command line spells the destination, `source_named` the input
+    (splice asks it of SOURCE and of the Increment, ADR 0112 §1).
     """
     if source == destination:
+        who = "source" if source_named == "source release" else f"the {source_named}"
         raise error(
-            f"source and {named} are the same path ({source}); a derived release cannot "
+            f"{who} and {named} are the same path ({source}); a derived release cannot "
             "be written into the one it was given (spec §21.4)"
         )
     if source in destination.parents:
         raise error(
-            f"{destination} lies inside the source release {source}; a derived release "
-            "never writes inside its source (spec §21.4)"
+            f"{destination} lies inside the {source_named} {source}; a derived release "
+            "never writes inside its inputs (spec §21.4)"
         )
     if destination.exists():
         raise error(

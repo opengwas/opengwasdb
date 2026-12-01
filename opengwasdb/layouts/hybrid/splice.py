@@ -771,6 +771,9 @@ def preflight(
     `--plan` prints the plan and stops here; `plan_splice` alone is the map-only plan."""
     source_path, destination_path = Path(source).resolve(), Path(destination).resolve()
     refuse_destination(source_path, destination_path, error=SpliceError, named="DESTINATION")
+    if request.add is not None:
+        refuse_destination(Path(request.add).resolve(), destination_path, error=SpliceError,
+                           named="DESTINATION", source_named="Increment")
     plan = plan_splice(
         source_path, add=request.add, drop=request.drop, source_record=request.source_record
     )

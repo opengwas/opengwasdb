@@ -175,6 +175,25 @@ def _prove_refuses_tampering(args: list[str], increment: Path, destination: Path
     assert "per-Analysis Admission counts differ from totals" in changed_totals.output
 
 
+@pytest.mark.parametrize("mode", [["--plan"], []], ids=["plan", "write"])
+def test_native_cpra_destination_inside_the_increment_is_refused_before_anything_is_made(
+    completed_pair: tuple[Path, Path, Path, list[str]], mode: list[str],
+) -> None:
+    """ADR 0112 §1: DEST under a missing directory of the Increment is refused, by --plan
+    and by the write, before any parent is made; neither input changes."""
+    source, increment, record, references = completed_pair
+    before = release_fingerprint(source), release_fingerprint(increment)
+    destination = increment / "missing" / "spliced"
+    result = CliRunner().invoke(app, [
+        "splice-release", str(source), str(destination), *references, "--drop", "base-1",
+        "--add", str(increment), "--source-record", str(record), *mode,
+    ])
+    assert result.exit_code == 1, result.output
+    assert "lies inside the Increment" in result.output
+    assert not (increment / "missing").exists()
+    assert before == (release_fingerprint(source), release_fingerprint(increment))
+
+
 def test_native_cpra_splice_restates_admission_for_current_membership(
     completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
 ) -> None:
