@@ -161,9 +161,10 @@ def test_this_repository_s_build_writes_the_committed_store_at_the_cpra_identity
 ) -> None:
     """Built from the inputs at their recorded mtime, with the recipe's own command and the Byte
     Genome its records imply: the committed store is Genotype Store 0.1.0, keyed by sorted ALID
-    with r signed for A1, and a build now writes 0.2.0, keyed by CPRA with r signed for ALT
-    (#462). So the two hold the same genotype arrays but `sign`, which is +1 for every row here and
-    each row's A1 sign there, and the same rows, whose keys are the committed ALIDs' CPRAs."""
+    with r signed for A1, and a build now writes 0.3.0, keyed by CPRA with r signed for ALT
+    (#462), its one fileset read for one sample mask, the whole axis (#538). So the two hold the
+    same genotype arrays but `sign`, which is +1 for every row here and each row's A1 sign there,
+    and the same rows, whose keys are the committed ALIDs' CPRAs."""
     for name in fixture.BUILT_FROM:
         shutil.copy2(fixture.TEST_PANEL / name, tmp_path / name)
     fixture.pin_mtimes(tmp_path, fixture.recorded_mtime_ns(fixture.COMMITTED))
@@ -172,8 +173,11 @@ def test_this_repository_s_build_writes_the_committed_store_at_the_cpra_identity
 
     committed, built = fixture.COMMITTED, tmp_path / fixture.COMMITTED.name
     record = json.loads((built / "zarr.json").read_text("utf-8"))["attributes"]["genotype_store"]
-    assert record["format_version"] == "0.2.0"
+    assert record["format_version"] == "0.3.0"
     assert record["cpra_normal_form"]["signed_for"] == "alt"
+    (mask,) = record["sample_masks"]
+    assert mask["n"] == record["panel"]["n"] == 771 and mask["basis_rows"] == [0, 771]
+    assert {c["mask"] for c in record["chromosomes"].values()} == {0}
     for name in ("pgen_row", "fileset", "projection", "norm", "basis"):
         _same_array(
             np.load(committed / "genotypes" / f"{name}.npy"),
