@@ -16,9 +16,11 @@ provenance records its digest, each binding's and the parts used (ld-store §7).
 from __future__ import annotations
 
 import json
+import multiprocessing
 import shutil
 import time
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
@@ -53,6 +55,8 @@ class ConvertInputs:
     parts: tuple[Path, ...]
     far_bp: int
     chromosomes: tuple[str, ...] | None = None
+    #: Chromosomes written at once, each in its own process; every chromosome is independent.
+    workers: int = 1
 
 
 def convert_panukb(inputs: ConvertInputs, out: Path) -> Provenance:
@@ -71,7 +75,7 @@ def convert_panukb(inputs: ConvertInputs, out: Path) -> Provenance:
         ledger = _ledger(importing)
         conversion = _conversion(inputs, importing, donor, plan, matrix, ledger)
         hashes = _verify(inputs, donor, matrix, ledger, conversion["parts"])
-        paths, losses = _closed_chromosomes(inputs, importing, donor, plan, conversion, matrix)
+        paths, losses = _closed_chromosomes(inputs, importing, plan, conversion, matrix)
         return _publish(inputs, importing, out, plan, conversion, hashes, paths, losses, start)
 
 
@@ -328,42 +332,67 @@ def _pair_blocks(blocks: IntArray, pairs: IntArray) -> set[tuple[int, int]]:
 # --- writing -------------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _Job:
+    """One chromosome to write, as a worker process receives it: plain values, so the donor
+    and the source are reopened there, the source's parts by their verified paths."""
+
+    inputs: ConvertInputs
+    importing: run.ImportInputs
+    name: str
+    plan: dict[str, Any]
+    conversion: dict[str, Any]
+    paths: dict[str, Path]
+    destination: Path
+
+
 def _closed_chromosomes(
     inputs: ConvertInputs,
     importing: run.ImportInputs,
-    donor: Donor,
     plan: dict[str, Any],
     conversion: dict[str, Any],
     matrix: MatrixSource,
 ) -> tuple[list[Path], Counter[str]]:
-    paths: list[Path] = []
-    losses: Counter[str] = Counter()
-    for name in sorted(plan["chromosomes"], key=chromosome_rank):
-        destination = importing.work / f"{name}.converted.store"
+    """Write each unclosed chromosome, on `inputs.workers` processes, and return every
+    chromosome's Store in rank order with the losses of all of them. A closed one is reused."""
+    names = sorted(plan["chromosomes"], key=chromosome_rank)
+    paths = [importing.work / f"{name}.converted.store" for name in names]
+    jobs = []
+    for name, destination in zip(names, paths, strict=True):
         if run._closed(destination) is None:
             if destination.exists():
                 shutil.rmtree(destination)
-            _write(inputs, importing, donor, name, plan, conversion, matrix, destination)
-        paths.append(destination)
+            jobs.append(_Job(inputs, importing, name, plan, conversion, matrix.paths, destination))
+    _run(jobs, inputs.workers)
+    losses: Counter[str] = Counter()
+    for name in names:
         losses.update(plan["chromosomes"][name]["losses"])
         losses.update(conversion["chromosomes"][name]["losses"])
     return paths, losses
 
 
-def _write(
-    inputs: ConvertInputs,
-    importing: run.ImportInputs,
-    donor: Donor,
-    name: str,
-    plan: dict[str, Any],
-    conversion: dict[str, Any],
-    matrix: MatrixSource,
-    destination: Path,
-) -> Provenance:
-    chromosome = donor.chromosome(name)
+def _run(jobs: list[_Job], workers: int) -> None:
+    """Each job in this process, or on up to `workers` spawned ones (never forked: a forked
+    zarr reader pool can hang)."""
+    if workers > 1 and len(jobs) > 1:
+        spawn = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(min(workers, len(jobs)), mp_context=spawn) as pool:
+            list(pool.map(_write, jobs))
+        return
+    for job in jobs:
+        _write(job)
+
+
+def _write(job: _Job) -> Provenance:
+    inputs, importing, name = job.inputs, job.importing, job.name
+    chromosome = Donor(inputs.donor).chromosome(name)
     table = run.load_lifted(importing.work / f"{name}.converted.npz")
     donor_row, sign = bind(chromosome, Binding.load(_binding_path(inputs, name)), table)
-    planned = np.asarray(conversion["chromosomes"][name]["source_pairs"], dtype=np.int64)
+    planned = np.asarray(job.conversion["chromosomes"][name]["source_pairs"], dtype=np.int64)
+    matrix = MatrixSource(
+        Path("/nonexistent-parts"), json.loads(importing.metadata.read_text()), cache_blocks=8
+    )
+    matrix.paths.update(job.paths)
     recoder = Recoder(
         Recoding(
             table.variants.position,
@@ -377,8 +406,8 @@ def _write(
             inputs.far_bp,
         )
     )
-    writer = run.write_rows(destination, table, inputs.far_bp, importing.threads, recoder.block)
-    sourced = _sourced(inputs, importing, plan, conversion, {}, Counter(), 0.0)
+    writer = run.write_rows(job.destination, table, inputs.far_bp, importing.threads, recoder.block)
+    sourced = _sourced(inputs, importing, job.plan, job.conversion, {}, Counter(), 0.0)
     return writer.finish(sourced, threads=importing.threads)
 
 

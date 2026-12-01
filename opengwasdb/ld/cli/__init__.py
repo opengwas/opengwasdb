@@ -279,37 +279,45 @@ def import_command(
     return 0
 
 
+_Donor = Annotated[Path, typer.Option(help="the legacy A1-signed 0.2.0 Pan-UKB Store, read only")]
+_Bindings = Annotated[
+    Path,
+    typer.Option(
+        help="directory of <chrom>.binding.npz: each donor row's source row, sign, position"
+    ),
+]
+_KeptFar = Annotated[
+    int, typer.Option(help="the donor's radius, which the conversion keeps", min=NEAR_BP + 1)
+]
+_VerifiedParts = Annotated[
+    list[Path], typer.Option(help="read-only directory of verified source parts; repeatable")
+]
+_Chromosomes = Annotated[
+    str | None, typer.Option(help="comma-separated donor chromosomes (default: all)")
+]
+_Workers = Annotated[
+    int | None, typer.Option(help="chromosomes written at once, one process each", **_THREADS)
+]
+
+
 @ld_app.command("convert-legacy")
 @_exits("convert-legacy")
 def convert_legacy_command(
     out: Annotated[Path, typer.Argument(help="the CPRA Store to write; it must not exist")],
     *,
-    donor: Annotated[
-        Path, typer.Option(help="the legacy A1-signed 0.2.0 Pan-UKB Store, read only")
-    ],
-    bindings: Annotated[
-        Path,
-        typer.Option(
-            help="directory of <chrom>.binding.npz: each donor row's source row, sign and position"
-        ),
-    ],
-    far_bp: Annotated[
-        int, typer.Option(help="the donor's radius, which the conversion keeps", min=NEAR_BP + 1)
-    ],
+    donor: _Donor,
+    bindings: _Bindings,
+    far_bp: _KeptFar,
     metadata: Annotated[Path, typer.Option()],
     variants: Annotated[Path, typer.Option()],
     chain: Annotated[Path, typer.Option()],
     byte_genome: _ByteGenome,
     work: Annotated[Path, typer.Option()],
     ledger: Annotated[Path, typer.Option(help="part listing: the size of every part")],
-    parts: Annotated[
-        list[Path],
-        typer.Option(help="read-only directory of verified source parts; repeatable"),
-    ],
-    chromosomes: Annotated[
-        str | None, typer.Option(help="comma-separated donor chromosomes (default: all)")
-    ] = None,
+    parts: _VerifiedParts,
+    chromosomes: _Chromosomes = None,
     threads: Annotated[int | None, typer.Option(**_THREADS)] = None,
+    workers: _Workers = None,
 ) -> int:
     """Convert a legacy Pan-UKB LD Store to a CPRA Store once, re-signed for ALT (#532)."""
     from opengwasdb.ld.build.importing.converting import ConvertInputs, convert_panukb
@@ -331,6 +339,7 @@ def convert_legacy_command(
         parts=tuple(parts),
         far_bp=far_bp,
         chromosomes=tuple(chromosomes.split(",")) if chromosomes else None,
+        **_given(workers=workers),
     )
     try:
         made = convert_panukb(inputs, out)

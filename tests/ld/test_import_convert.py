@@ -79,18 +79,24 @@ def hail_part(matrix: np.ndarray) -> bytes:
     return struct.pack("<ii", len(payload) + 4, len(raw)) + payload
 
 
-def write_source(where: Path, variance: np.ndarray = VARIANCE) -> dict[str, Any]:
-    """The source BlockMatrix, ledger, export, chain and Byte Genome; their paths."""
+def write_source(
+    where: Path, variance: np.ndarray = VARIANCE, chromosomes: tuple[str, ...] = ("1",)
+) -> dict[str, Any]:
+    """The source BlockMatrix, ledger, export, chain and Byte Genome; their paths. Each
+    chromosome holds the six rows again, source rows 6c…6c + 5, blocks 3c…3c + 2; only blocks
+    within one chromosome are allocated, as Pan-UKB's are."""
     where.mkdir(parents=True, exist_ok=True)
     parts = where / "parts"
     parts.mkdir()
     covariance = R * np.sqrt(np.outer(variance, variance))
-    n = (len(R) + BLOCK - 1) // BLOCK
+    each = (len(R) + BLOCK - 1) // BLOCK
+    n = each * len(chromosomes)
     names, filtered, ledger = [], [], []
     for row in range(n):
-        for col in range(row, n):
+        for col in range(row, (row // each + 1) * each):
             name = f"part-{row}-{col}"
-            block = covariance[row * BLOCK : (row + 1) * BLOCK, col * BLOCK : (col + 1) * BLOCK]
+            r, c = row % each, col % each
+            block = covariance[r * BLOCK : (r + 1) * BLOCK, c * BLOCK : (c + 1) * BLOCK]
             (parts / name).write_bytes(hail_part(block))
             data = (parts / name).read_bytes()
             names.append(name)
@@ -98,17 +104,24 @@ def write_source(where: Path, variance: np.ndarray = VARIANCE) -> dict[str, Any]
             ledger.append(
                 {"name": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
             )
-    metadata = {"blockSize": BLOCK, "nRows": len(R), "nCols": len(R)}
+    rows = len(R) * len(chromosomes)
+    metadata = {"blockSize": BLOCK, "nRows": rows, "nCols": rows}
     metadata.update({"maybeFiltered": filtered, "partFiles": names})
     (where / "metadata.json").write_text(json.dumps(metadata))
     (where / "ledger.json").write_text(json.dumps(ledger))
     lines = [
-        f'{c}:{p}\t["{ref}", "{alt}"]\t{af}\t{i}' for i, (c, p, ref, alt, af) in enumerate(SOURCE)
+        f'{chrom}:{p}\t["{ref}", "{alt}"]\t{af}\t{k * len(SOURCE) + i}'
+        for k, chrom in enumerate(chromosomes)
+        for i, (_, p, ref, alt, af) in enumerate(SOURCE)
     ]
     (where / "variants.tsv").write_text("locus\talleles\tAF\tidx\n" + "\n".join(lines) + "\n")
     length = 8_000_013
     (where / "identity.chain").write_text(
-        f"chain 100 chr1 {length} + 0 {length} chr1 {length} + 0 {length} 1\n{length}\n\n"
+        "".join(
+            f"chain 100 chr{c} {length} + 0 {length} chr{c} {length} + 0 {length} {k + 1}\n"
+            f"{length}\n\n"
+            for k, c in enumerate(chromosomes)
+        )
     )
     bases = bytearray(b"G" * length)
     bases[9] = ord("C")
@@ -117,11 +130,17 @@ def write_source(where: Path, variance: np.ndarray = VARIANCE) -> dict[str, Any]
     bases[8_000_010] = ord("A")
     genome = write_byte_genome(
         where / "genome.bytes",
-        [("1", [bases.decode()])],
+        [(c, [bases.decode()]) for c in chromosomes],
         assembly="GRCh38",
         provenance={"test": "convert"},
     )
-    return {"where": where, "genome": genome, "ledger": ledger, "variance": variance}
+    return {
+        "where": where,
+        "genome": genome,
+        "ledger": ledger,
+        "variance": variance,
+        "chromosomes": chromosomes,
+    }
 
 
 def import_inputs(source: dict[str, Any], work: Path) -> ImportInputs:
@@ -139,19 +158,22 @@ def import_inputs(source: dict[str, Any], work: Path) -> ImportInputs:
 
 
 def write_donor(source: dict[str, Any], out: Path, bindings: Path) -> None:
-    """The legacy import of the five rows: sorted ALIDs at GRCh37 positions, r for A1."""
+    """The legacy import of the five rows of each chromosome: sorted ALIDs at GRCh37
+    positions, r for A1."""
+    chromosomes = source["chromosomes"]
     identities = [
         sorted_identity(c, p, ref, alt) for c, p, ref, alt, _ in (SOURCE[i] for i in LEGACY)
     ]
     sign = np.array([1 if row.a1_is_alt else -1 for row in identities])
     af = np.array([SOURCE[i][4] for i in LEGACY])
+    each = len(LEGACY)
     variants = Variants(
-        np.array(["1"] * len(LEGACY)),
-        np.array([row.position for row in identities]),
-        np.array([row.alid for row in identities]),
-        np.array([row.a1 for row in identities]),
-        np.array([row.a2 for row in identities]),
-        np.where(sign > 0, af, 1.0 - af),
+        np.repeat(np.array(chromosomes), each),
+        np.tile([row.position for row in identities], len(chromosomes)),
+        np.array([f"{c}{row.alid[1:]}" for c in chromosomes for row in identities]),
+        np.tile([row.a1 for row in identities], len(chromosomes)),
+        np.tile([row.a2 for row in identities], len(chromosomes)),
+        np.tile(np.where(sign > 0, af, 1.0 - af), len(chromosomes)),
     )
     variance = source["variance"]
     covariance = R * np.sqrt(np.outer(variance, variance))
@@ -167,15 +189,16 @@ def write_donor(source: dict[str, Any], out: Path, bindings: Path) -> None:
         k=len(run.PANUKB_COVARIATES),
         t_partner=run.PANUKB_T_PARTNER,
     )
-    writer.write(writer.cut(0, r))
-    writer.finish(legacy_sourced(source))
     bindings.mkdir(parents=True, exist_ok=True)
-    np.savez(
-        bindings / "1.binding.npz",
-        source_row=np.array(LEGACY),
-        sign=sign,
-        position=variants.position,
-    )
+    for k, chrom in enumerate(chromosomes):
+        writer.write(writer.cut(k * each, r))
+        np.savez(
+            bindings / f"{chrom}.binding.npz",
+            source_row=np.array(LEGACY) + k * len(SOURCE),
+            sign=sign,
+            position=variants.position[:each],
+        )
+    writer.finish(legacy_sourced(source))
 
 
 def legacy_sourced(source: dict[str, Any]) -> Any:
@@ -189,7 +212,10 @@ def legacy_sourced(source: dict[str, Any]) -> Any:
             },
             "byte_genome_digest": "0" * 64,
         },
-        "chromosomes": {"1": {"far_bp": RADIUS, "losses": {"liftover_displaced": 0}}},
+        "chromosomes": {
+            c: {"far_bp": RADIUS, "losses": {"liftover_displaced": 0}}
+            for c in source["chromosomes"]
+        },
     }
     hashes = {row["name"]: row["sha256"] for row in source["ledger"]}
     sourced = run._sourced(inputs, plan, hashes, {"duplicate_reversed_indel": 0}, 0.0)
@@ -221,12 +247,12 @@ def convert_inputs(fixture: dict[str, Any], work: Path, **changes: Any) -> Conve
     return replace(inputs, **changes)
 
 
-def converted_and_imported(fixture: dict[str, Any]) -> tuple[Path, Path]:
+def converted_and_imported(fixture: dict[str, Any], **changes: Any) -> tuple[Path, Path]:
     """The converted Store and a source import of the same rows at the donor's radius: the
     import's own plan, its far_bp set to the donor's before the import resumes from it."""
     root = fixture["root"]
     converted = root / "converted.store"
-    convert_panukb(convert_inputs(fixture, root / "convert-work"), converted)
+    convert_panukb(convert_inputs(fixture, root / "convert-work", **changes), converted)
     inputs = import_inputs(fixture["source"], root / "import-work")
     plan = plan_panukb(inputs, root / "imported.store")
     assert plan["far_bp"] == 10_000_000, "the lift reaches the source band; the donor keeps less"
@@ -451,7 +477,18 @@ def test_the_command_line_converts_as_the_function_does(
         str(tmp_path / "empty"),
         "--parts",
         str(where / "parts"),
+        "--workers",
+        "1",
     ]
     (tmp_path / "empty").mkdir()
     assert main(args) == 0
     assert files(out) == files(stores[0])
+
+
+def test_chromosomes_written_on_worker_processes_are_the_import(tmp_path: Path) -> None:
+    source = write_source(tmp_path / "source", chromosomes=("1", "2"))
+    write_donor(source, tmp_path / "donor.store", tmp_path / "bindings")
+    converted, imported = converted_and_imported({"root": tmp_path, "source": source}, workers=2)
+    with StoreReader.open(converted) as reader:
+        assert reader.provenance["n_variants"] == 12
+    assert files(converted) == files(imported)
