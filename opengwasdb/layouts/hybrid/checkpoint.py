@@ -277,10 +277,18 @@ def input_identity(path: str | Path) -> dict[str, Any]:
     }
 
 
-def input_identities(paths: Mapping[str, str | Path | None]) -> dict[str, Any]:
-    """`input_identity` for each named input that this build actually has."""
+def input_identities(
+    paths: Mapping[str, str | Path | None],
+    known: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """`input_identity` for each named input that this build actually has; one in
+    `known`, taken earlier in the same build from the same path, is reused rather than
+    hashed again."""
+    taken = known or {}
     return {
-        name: input_identity(path) for name, path in sorted(paths.items()) if path is not None
+        name: (dict(taken[name]) if name in taken and taken[name]["path"] == str(Path(path))
+               else input_identity(path))
+        for name, path in sorted(paths.items()) if path is not None
     }
 
 

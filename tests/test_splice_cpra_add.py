@@ -175,6 +175,29 @@ def _prove_refuses_tampering(args: list[str], increment: Path, destination: Path
     assert "per-Analysis Admission counts differ from totals" in changed_totals.output
 
 
+def test_an_attested_axis_digest_is_held_to_sources_recorded_one(
+    completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
+) -> None:
+    """SOURCE's build recorded its Variant Reference's SHA-256 (ADR 0112 §3), so an
+    attestation giving another is refused before the Increment build reads a source."""
+    source, _increment, record, references = completed_pair
+    recorded = open_release(source).manifest.provenance["build_inputs"]
+    attested = json.loads(record.read_text())
+    assert recorded["variant_reference_sha256"] == attested["variant_reference_sha256"]
+    wrong = tmp_path / "wrong.json"
+    wrong.write_text(json.dumps({**attested, "variant_reference_sha256": "0" * 64}))
+    output = tmp_path / "refused.observed"
+    result = CliRunner().invoke(app, [
+        "build-hybrid", str(tmp_path / "increment.tsv"), str(output), *references,
+        "--variant-reference", str(tmp_path / "axis.tsv.gz"), "--store-id", "fixture",
+        "--release-id", "refused", "--admission-record", str(tmp_path / "refused-admission"),
+        "--increment-of", str(source), "--source-record", str(wrong),
+    ])
+    assert result.exit_code != 0
+    assert "variant_reference_sha256 differs from SOURCE's build_inputs" in result.output
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("mode", [["--plan"], []], ids=["plan", "write"])
 def test_native_cpra_destination_inside_the_increment_is_refused_before_anything_is_made(
     completed_pair: tuple[Path, Path, Path, list[str]], mode: list[str],

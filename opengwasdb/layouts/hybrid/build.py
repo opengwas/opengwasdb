@@ -638,6 +638,9 @@ class _BuildOptions:
     #: The sha256 of the Variant Reference and reference panel as the build read them,
     #: None for one it was not given: `provenance.build_inputs` records them (ADR 0112 §3).
     input_sha256: Mapping[str, str | None] = field(default_factory=dict)
+    #: The identities those digests came from, which a checkpoint records without hashing
+    #: the two files again; empty on a resume, which reads them from the checkpoint.
+    input_identity: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     dbsnp_sha256: Mapping[str, str] = field(default_factory=dict)
     #: The release this build is an Increment of (`--increment-of`, ADR 0112 §3).
     increment_of: IncrementTarget | None = None
@@ -3343,20 +3346,26 @@ def _new_build_options(
         admission_record=admission_record_for(output_path, admission_record),
         byte_genome=byte_genome,
         dbsnp=dbsnp,
-        input_sha256=_input_sha256(variant_reference, reference_panel),
+        **_axis_input_identities(variant_reference, reference_panel),
         increment_of=_increment_target(increment_of, source_record, eaf_reference, byte_genome),
     )
 
 
-def _input_sha256(
+def _axis_input_identities(
     variant_reference: str | Path | None, reference_panel: str | Path | None
-) -> dict[str, str | None]:
-    """The digests `provenance.build_inputs` records, taken as the build starts: the
-    files it reads, before it reads them (ADR 0112 §3)."""
+) -> dict[str, Any]:
+    """The digests `provenance.build_inputs` records on every fresh build (ADR 0112 §3),
+    taken once as the build starts, before it reads the files, with the identities they
+    came from for a checkpoint to reuse."""
+    identities = input_identities(
+        {"variant_reference": variant_reference, "reference_panel": reference_panel}
+    )
     return {
-        name: None if path is None else str(input_identity(path)["sha256"])
-        for name, path in (("variant_reference", variant_reference),
-                           ("reference_panel", reference_panel))
+        "input_sha256": {
+            name: identities[name]["sha256"] if name in identities else None
+            for name in ("variant_reference", "reference_panel")
+        },
+        "input_identity": identities,
     }
 
 
@@ -3579,7 +3588,12 @@ def _build_records(
 ) -> dict[str, Any]:
     target = options.increment_of
     if options.cpra is not None and target is None:
-        return {}
+        # Every fresh build records its axis inputs' digests (ADR 0112 §3), which an
+        # Increment's attestation is held to; no other pin is taken for it.
+        return {BUILD_INPUTS: {
+            "variant_reference_sha256": options.input_sha256["variant_reference"],
+            "reference_panel_sha256": options.input_sha256["reference_panel"],
+        }}
     build_inputs = _build_inputs(options, prepared.manifest_rows, prepared.names, collisions)
     if collisions is None:
         build_inputs.pop(COLLISIONS, None)
@@ -4055,7 +4069,7 @@ def _build_params(
         "source_assembly": defaults.source_assembly,
         "column_map": _column_map_param(defaults.column_map),
         **_increment_params(options.increment_of),
-        "inputs": input_identities(_input_paths(manifest_path, options)),
+        "inputs": input_identities(_input_paths(manifest_path, options), options.input_identity),
     }
 
 

@@ -14,3 +14,7 @@
   rejection counts by Analysis. Completion preserves it, and a splice and `--prove-only`
   hold the resulting release's totals to it and to both manifests. A partial removal from
   a release whose counts are unknown requires rebuilding that release first.
+- Every 0.4.0 Hybrid build records its Variant Reference and reference panel SHA-256 in
+  `provenance.build_inputs` (ADR 0112 §3), hashed once as it starts and reused by its
+  checkpoint; an Increment's attested digests are held to them. A 0.4.0 release built
+  before this keeps the attestation in their place.
