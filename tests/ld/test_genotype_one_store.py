@@ -40,6 +40,10 @@ import opengwasdb.ld
 from opengwasdb.ld.build import build_genotypes
 from opengwasdb.ld.build.inputs import Samples, read_keep
 
+#: The module builds five Stores once, two with a k = 10 PC Check: about 3.5 s alone, inside its
+#: first test, and past ogld's 5 s under a loaded node.
+pytestmark = pytest.mark.timeout(30)
+
 K = 10
 NEAR_BP = 3_000_000
 
