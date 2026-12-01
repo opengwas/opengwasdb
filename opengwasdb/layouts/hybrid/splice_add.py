@@ -36,20 +36,30 @@ from typing import Any
 
 import numpy as np
 
+from opengwasdb.admission.record import ADMISSION_RULES
 from opengwasdb.completion.ancestry_filter import imputes_every_analysis
 from opengwasdb.layouts.hybrid.increment import (
     BUILD_INPUTS,
+    CPRA_BUILD_PINS,
     INCREMENT_OF,
+    INCREMENT_SOURCE,
+    IncrementTarget,
     SourcePins,
+    cpra_dbsnp_identity,
     missing_inputs,
     pin_mismatches,
     source_pins,
 )
 from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store.collisions import CollisionRecord, CollisionRecordError, recorded
+from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store_reader.analyses import AnalysesTable
 from opengwasdb.store_reader.arrays import inner_chunk_of
+from opengwasdb.store_reader.format import (
+    CPRA_FORMAT_VERSION,
+    require_joinable,
+)
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.manifest import release_spaces
 from opengwasdb.store_reader.release import release_arrays
@@ -80,6 +90,7 @@ class AddSide:
     replaced: tuple[str, ...]
     pins: SourcePins
     table: AnalysesTable
+    fingerprint: Mapping[str, Any] | None = None
 
 
 def plan_add(
@@ -96,9 +107,11 @@ def plan_add(
     ids = tuple(row["analysis_id"] for row in increment_table.rows)
     held = {row["analysis_id"] for row in source_rows}
     _refuse_unnamed_replace(ids, held, drop)
-    pins = _source_pins(source, record, [row["analysis_id"] for row in source_rows])
-    found = _recorded_inputs(increment, ids)
-    found += [*_pins(source, increment, pins), *_planes(source, increment)] if not found else []
+    is_cpra = source.manifest.format_version == CPRA_FORMAT_VERSION
+    pins, found = _input_pins(source, increment, record, source_rows, ids, is_cpra=is_cpra)
+    if not found:
+        found.extend(_pins(source, increment, pins, is_cpra=is_cpra))
+        found.extend(_planes(source, increment))
     found.extend(_columns(source_rows, increment_table))
     if found:
         raise AddRefused(
@@ -108,7 +121,19 @@ def plan_add(
     return AddSide(
         path=increment.path, release_id=increment.manifest.release_id, ids=ids,
         replaced=tuple(aid for aid in ids if aid in held), pins=pins, table=increment_table,
+        fingerprint=release_fingerprint(increment.path) if is_cpra else None,
     )
+
+
+def _input_pins(
+    source: OpenGWASDBStore, increment: OpenGWASDBStore, record: Mapping[str, Any] | None,
+    source_rows: Sequence[Mapping[str, str]], ids: Sequence[str], *, is_cpra: bool,
+) -> tuple[SourcePins, list[str]]:
+    """Check the build evidence each format's writer actually records."""
+    if is_cpra:
+        pins = _cpra_pins(source, increment, record)
+        return pins, _recorded_cpra_inputs(increment, pins, ids, source.manifest.reference_assembly)
+    return _source_pins(source, record, source_rows), _recorded_inputs(increment, ids)
 
 
 def _recorded_inputs(increment: OpenGWASDBStore, ids: Sequence[str]) -> list[str]:
@@ -117,6 +142,76 @@ def _recorded_inputs(increment: OpenGWASDBStore, ids: Sequence[str]) -> list[str
     if not isinstance(inputs, Mapping):
         return ["the Increment records no build_inputs: it was not built for a splice"]
     return missing_inputs(inputs, ids)
+
+
+def _cpra_pins(
+    source: OpenGWASDBStore, increment: OpenGWASDBStore, record: Mapping[str, Any] | None,
+) -> SourcePins:
+    """Use the same source attestation as Build and Completion before joining any CPRAs."""
+    if increment.manifest.store_id != source.manifest.store_id:
+        raise AddRefused("the CPRA Increment's store_id differs from SOURCE")
+    try:
+        require_joinable(source, increment)
+        require_joinable(source.dense_component(), increment.dense_component())
+        return IncrementTarget.open(source.path, record, cpra=True).pins
+    except (KeyError, ValueError) as exc:
+        raise AddRefused(str(exc)) from exc
+
+
+def _recorded_cpra_inputs(
+    increment: OpenGWASDBStore, pins: SourcePins, ids: Sequence[str], assembly: str,
+) -> list[str]:
+    """The completed Increment's writer evidence for its source, references and Analyses."""
+    p = increment.manifest.provenance
+    inputs = p.get(BUILD_INPUTS)
+    if not isinstance(inputs, Mapping):
+        return ["the Increment records no build_inputs: it was not built for a splice"]
+    expected = p.get(INCREMENT_SOURCE)
+    if not isinstance(expected, Mapping):
+        return ["the Increment records no CPRA increment_source evidence"]
+    found = [f"increment_source.{key}: differs from the source record" for key, value in
+             pins.attested.items() if expected.get(key) != value]
+    build_faults = list(_cpra_build_faults(p, inputs, pins, ids))
+    build_faults.extend(
+        f"build_inputs records no {key}" for key in CPRA_BUILD_PINS if key not in inputs
+    )
+    if not build_faults:
+        found.extend(pin_mismatches(pins, inputs, reference_assembly=assembly,
+                                    keys=CPRA_BUILD_PINS))
+    return [*found, *build_faults]
+
+
+def _cpra_build_faults(
+    provenance: Mapping[str, Any], inputs: Mapping[str, Any],
+    pins: SourcePins, ids: Sequence[str],
+) -> Iterator[str]:
+    rows = inputs.get("source_assembly")
+    if not isinstance(rows, list) or not all(
+        isinstance(row, Mapping) and isinstance(row.get("source_assembly"), str) for row in rows
+    ):
+        yield "build_inputs records no source_assembly entries"
+    elif [row.get("analysis_id") for row in rows] != list(ids):
+        yield "build_inputs source_assembly must name each Increment Analysis in order"
+    expected = pins.values
+    completion = provenance.get("completion", {})
+    orientation = provenance.get("eaf_orientation", {})
+    yield from _equal("", {
+        "admission.rules": (provenance.get("admission", {}).get("rules"), ADMISSION_RULES),
+        "dbsnp": (_increment_dbsnp_identity(provenance), expected["dbsnp"]),
+        "reference_sequence.sha256": (provenance.get("reference_sequence", {}).get("sha256"),
+                                      expected["byte_genome_sha256"]),
+        "completion.ancestry": (completion.get("ancestry"), expected["ld_ancestry"]),
+        "eaf_orientation.reference_id": (orientation.get("reference_id"),
+                                         f"release:{expected['release_id']}"),
+        "eaf_orientation.method": (orientation.get("method"), "reference_panel"),
+    })
+
+
+def _increment_dbsnp_identity(provenance: Mapping[str, Any]) -> dict[str, Any] | None:
+    try:
+        return cpra_dbsnp_identity(provenance["dbsnp"])
+    except (KeyError, TypeError):
+        return None
 
 
 def _refuse_unnamed_replace(ids: Sequence[str], held: set[str], drop: Sequence[str]) -> None:
@@ -129,20 +224,24 @@ def _refuse_unnamed_replace(ids: Sequence[str], held: set[str], drop: Sequence[s
 
 
 def _source_pins(
-    source: OpenGWASDBStore, record: Mapping[str, Any] | None, ids: Sequence[str]
+    source: OpenGWASDBStore, record: Mapping[str, Any] | None,
+    rows: Sequence[Mapping[str, str]],
 ) -> SourcePins:
     try:
-        return source_pins(source.manifest.provenance, record, ids=ids)
+        return source_pins(source.manifest.provenance, record,
+                           ids=[row["analysis_id"] for row in rows])
     except ValueError as exc:
         raise AddRefused(str(exc)) from exc
 
 
-def _pins(source: OpenGWASDBStore, increment: OpenGWASDBStore, pins: SourcePins) -> list[str]:
+def _pins(
+    source: OpenGWASDBStore, increment: OpenGWASDBStore, pins: SourcePins, *, is_cpra: bool,
+) -> list[str]:
     """§3's recorded pins: the build's (`pin_mismatches`), the panel's, the plan's and
     the release the Increment names as its own."""
     mine, theirs = increment.manifest, source.manifest
-    found = pin_mismatches(pins, mine.provenance[BUILD_INPUTS],
-                           reference_assembly=theirs.reference_assembly)
+    found = [] if is_cpra else pin_mismatches(pins, mine.provenance[BUILD_INPUTS],
+                                             reference_assembly=theirs.reference_assembly)
     named = mine.provenance.get(INCREMENT_OF, {})
     if named.get("release_id") != theirs.release_id:
         found.append(

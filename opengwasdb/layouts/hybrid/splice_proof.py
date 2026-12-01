@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from contextlib import closing
 from dataclasses import dataclass
@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 
+from opengwasdb.admission.membership import AdmissionMembershipError, read_membership_counts
 from opengwasdb.encoding.codec import (
     StoreCodec,
     coded_cells_differ,
@@ -35,15 +37,18 @@ from opengwasdb.layouts.hybrid.splice import (
     kept_pairs,
     spliced_spaces,
 )
+from opengwasdb.layouts.hybrid.splice_cpra import cpra_union_rows
 from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.open import open_store
+from opengwasdb.store_reader.analyses import UnknownAnalysisError
 from opengwasdb.store_reader.arrays import inner_chunk_of
-from opengwasdb.store_reader.format import UnsupportedFormatVersion
+from opengwasdb.store_reader.format import CPRA_FORMAT_VERSION, UnsupportedFormatVersion
 from opengwasdb.store_reader.guard import CellSpaces, ReleaseIdentity
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.manifest import release_spaces
 from opengwasdb.store_reader.release import release_arrays
+from opengwasdb.variants.axis import alid_record
 
 log = logging.getLogger(__name__)
 
@@ -57,6 +62,7 @@ def prove_splice(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> d
     spliced release's, as splice minted it. Returns the counts."""
     _require_axis(plan, staged, identity)
     found = list(_prove_names(plan, staged))
+    found.extend(_prove_admission(plan, staged))
     cells = _prove_dense(plan, staged, found)
     found.extend(_prove_overflow(plan, staged, spliced_spaces(identity)))
     if plan.add is not None:
@@ -77,6 +83,18 @@ def prove_splice(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> d
     }
 
 
+def _prove_admission(plan: SplicePlan, staged: Path) -> Iterator[str]:
+    if plan.admission is None:
+        return
+    try:
+        actual = read_membership_counts(open_store(staged), plan.new_ids)
+    except AdmissionMembershipError as exc:
+        yield str(exc)
+        return
+    if (actual.totals, actual.rows) != (plan.admission.totals, plan.admission.rows):
+        yield "Admission counts differ from the planned Analysis membership"
+
+
 def _refuse_differences(found: list[str]) -> None:
     if found:
         raise SpliceProofError(
@@ -88,13 +106,40 @@ def _refuse_differences(found: list[str]) -> None:
 def _probe_dropped_and_pruned(plan: SplicePlan, staged: Path) -> Iterator[str]:
     """Each dropped id refused as unknown, never answered empty; each pruned ALID absent
     from the spliced axis, in one vectorised lookup (§8b)."""
-    from opengwasdb.store.query_digests import present_alids, refused_analysis_ids
-
-    refused = refused_analysis_ids(staged, list(plan.dropped_only))
+    refused = _refused_analysis_ids(staged, plan.dropped_only)
     yield from (f"{aid}: answered, not refused" for aid in plan.dropped_only
                 if aid not in refused)
-    present = present_alids(staged, list(plan.removed_alids))
+    present = _present_alids(staged, list(plan.removed_alids))
     yield from (f"{alid}: pruned, but present" for alid in present)
+
+
+def _refused_analysis_ids(path: Path, analysis_ids: tuple[str, ...]) -> set[str]:
+    """IDs that both the Analysis and Top-Hit Queries refuse as unknown (§8b)."""
+    refused = set()
+    with open_store(path).query() as query:
+        for analysis_id in analysis_ids:
+            asks = (
+                lambda aid=analysis_id: query.analysis(aid),
+                lambda aid=analysis_id: query.top_hits(analysis_id=aid),
+            )
+            if all(_refused_as_unknown(ask) for ask in asks):
+                refused.add(analysis_id)
+    return refused
+
+
+def _refused_as_unknown(ask: Callable[[], object]) -> bool:
+    try:
+        ask()
+    except UnknownAnalysisError:
+        return True
+    return False
+
+
+def _present_alids(path: Path, alids: list[str]) -> list[str]:
+    """ALIDs still on the shared Variant Axis, whether or not they have associations."""
+    with closing(open_store(path).variant_axis(aliases=False)) as axis:
+        rows = axis.alid_index.search(alids) if alids else np.empty(0, dtype=np.int64)
+    return [alid for alid, row in zip(alids, rows, strict=True) if row >= 0]
 
 
 #: Pruned ALIDs asked as PheWAS questions, in a deterministic spread (§8b).
@@ -189,7 +234,8 @@ def _name_differences(
     found: list[str] = []
     for key, columns in want.get("names", {}).items():
         section, name = key.split("/", 1)
-        alids = want[section][name].get("alid")
+        key_column = "cpra" if plan.source_format_version == CPRA_FORMAT_VERSION else "alid"
+        alids = want[section][name].get(key_column)
         theirs = got.get("names", {}).get(key, {})
         for column, values in columns.items():
             found.extend(_column_names(key, column, alids, values, theirs.get(column), listed))
@@ -384,6 +430,12 @@ def _require_axis(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> 
     keeps only SOURCE's keys, so an ALID only the spliced axis holds, with no association,
     would otherwise answer no question and pass unseen; and a release whose axis and
     arrays disagree would be refused on open, masking which row (ADR 0112 §2, §13)."""
+    if plan.source_format_version == CPRA_FORMAT_VERSION:
+        source_dense = np.load(dense_to_shared_path(plan.source))
+        spliced_dense = np.load(dense_to_shared_path(staged))
+        if not np.array_equal(plan.shared_map.old_to_new[source_dense], spliced_dense):
+            raise SpliceProofError("the spliced Dense Component map differs from SOURCE's",
+                                   ["dense_to_shared: differs under shared_map"])
     found = _axis_difference(plan, staged, identity)
     if found is not None:
         raise SpliceProofError(
@@ -550,6 +602,9 @@ _ProofInput = tuple[Path, np.ndarray, CollisionRecord | None]
 def _prove_names(plan: SplicePlan, staged: Path) -> Iterator[str]:
     """Apply ADR 0112 §7 independently to the names and records on disk. The plan
     supplies the maps; the proof reads the records again."""
+    if plan.source_format_version == CPRA_FORMAT_VERSION:
+        yield from _prove_cpra_names(plan, staged)
+        return
     inputs = _proof_inputs(plan)
     got_record = _proof_record(staged)
     sides = _sides(plan.n_variants_after, inputs)
@@ -557,7 +612,8 @@ def _prove_names(plan: SplicePlan, staged: Path) -> Iterator[str]:
     source_withheld = _source_withheld(plan.source)
     collided = _collisions(sides, inputs)
     with closing(open_store(staged).variant_axis(aliases=False)) as axis:
-        for record in axis.records():
+        for any_record in axis.records():
+            record = alid_record(any_record)
             row = record.variant_index
             theirs, mine = sides[row]
             want = _section_7(theirs, mine, withheld, source_withheld, row in collided)
@@ -568,6 +624,68 @@ def _prove_names(plan: SplicePlan, staged: Path) -> Iterator[str]:
     expected = _expected_collision_record(inputs, sides, collided)
     if not _same_collision_record(got_record, expected):
         yield f"{COLLISIONS}: the spliced record differs from the input records under §7"
+
+
+def _prove_cpra_names(plan: SplicePlan, staged: Path) -> Iterator[str]:
+    """Check retained naming and source loci, and the extended alias index (spec §4.0)."""
+    if plan.add is not None:
+        assert plan.increment_map is not None
+        yield from _prove_cpra_union_names(plan, staged, plan.add.path, plan.increment_map)
+        return
+    mapped = plan.shared_map.old_to_new
+    with (closing(open_store(plan.source).variant_axis(aliases=False)) as source,
+          closing(open_store(staged).variant_axis(aliases=False)) as spliced):
+        kept = (record for record in source.records() if mapped[record.variant_index] >= 0)
+        for before, after in zip(kept, spliced.records(), strict=True):
+            if (before.rsid != after.rsid or before["source_cpra"] != after["source_cpra"]):
+                yield f"names: {before['cpra']} differs from SOURCE in rsID or source_cpra"
+    yield from _prove_cpra_aliases((plan.source,), staged)
+
+
+def _prove_cpra_union_names(
+    plan: SplicePlan, staged: Path, increment: Path, increment_map: npt.NDArray[np.int64],
+) -> Iterator[str]:
+    merged = cpra_union_rows(plan.source, plan.shared_map.old_to_new, increment, increment_map,
+                            plan.n_variants_after)
+    with closing(open_store(staged).variant_axis(aliases=False)) as axis:
+        for record in axis.records():
+            expected = merged.origins[record.variant_index]
+            if record["source_cpra"] != expected:
+                yield (f"names: {record['cpra']} has source_cpra {record['source_cpra']!r}, "
+                       f"expected {expected!r}")
+    yield from _prove_cpra_rsids(plan.source, staged, plan.shared_map.old_to_new)
+    yield from _prove_cpra_rsids(increment, staged, increment_map)
+    yield from _prove_cpra_aliases((plan.source, increment), staged)
+
+
+def _prove_cpra_rsids(
+    source: Path, staged: Path, image: npt.NDArray[np.int64],
+) -> Iterator[str]:
+    """Project each input's canonical rsIDs through the same CPRA map as its cells."""
+    from opengwasdb.variants.rsid_files import RSID_INDEX_FILES
+
+    source_vals, source_rows = [np.load(source / name) for name in RSID_INDEX_FILES]
+    spliced_vals, spliced_rows = [np.load(staged / name) for name in RSID_INDEX_FILES]
+    kept = image[source_rows] >= 0
+    wanted = np.column_stack((source_vals[kept], image[source_rows[kept]]))
+    present = np.isin(spliced_rows, image[image >= 0])
+    actual = np.column_stack((spliced_vals[present], spliced_rows[present]))
+    if not np.array_equal(wanted, actual):
+        yield f"rsID index: canonical rsIDs differ from {source.name}'s under its map"
+
+
+def _prove_cpra_aliases(sources: tuple[Path, ...], staged: Path) -> Iterator[str]:
+    from opengwasdb.variants.dbsnp import alias_index
+    from opengwasdb.variants.rsid_files import RSID_ALIAS_FILES, RSID_INDEX_FILES
+
+    pairs = [np.column_stack([np.load(source / name) for name in RSID_ALIAS_FILES])
+             for source in sources]
+    combined = pairs[0] if len(pairs) == 1 else np.unique(np.concatenate(pairs), axis=0)
+    merged, current = combined.T
+    live = np.load(staged / RSID_INDEX_FILES[0])
+    for name, expected in zip(RSID_ALIAS_FILES, alias_index(merged, current, live), strict=True):
+        if not np.array_equal(np.load(staged / name), expected):
+            yield f"{name}: the alias pairs differ from the input releases' live aliases"
 
 
 def _proof_inputs(plan: SplicePlan) -> list[_ProofInput]:
@@ -671,7 +789,8 @@ def _named_rows(path: Path, image: np.ndarray) -> Iterator[tuple[int, tuple[str,
     """Each row of `path`'s axis with an image: where, and its ALID, name, source_alid and
     row on `path`'s own axis."""
     with closing(open_store(path).variant_axis(aliases=False)) as axis:
-        for record in axis.records():
+        for any_record in axis.records():
+            record = alid_record(any_record)
             if image[record.variant_index] >= 0:
                 yield int(image[record.variant_index]), (
                     record.alid, record.rsid or "", record.source_alid or None,

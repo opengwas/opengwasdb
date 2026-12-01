@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 from opengwasdb.lazy_exports import exported_names, lazy_hooks
 
 if TYPE_CHECKING:
+    from opengwasdb.store.open import CURRENT_FORMAT_VERSION as CURRENT_FORMAT_VERSION
     from opengwasdb.store.open import WRITTEN_FORMAT_VERSIONS as WRITTEN_FORMAT_VERSIONS
     from opengwasdb.store.open import DestinationExistsError as DestinationExistsError
     from opengwasdb.store.open import OpenGWASDBStore as OpenGWASDBStore
@@ -33,7 +34,6 @@ if TYPE_CHECKING:
     from opengwasdb.store.open import format_version_for as format_version_for
     from opengwasdb.store.open import open_store as open_store
     from opengwasdb.store.open import staged_named_group as staged_named_group
-    from opengwasdb.store_reader.format import CURRENT_FORMAT_VERSION as CURRENT_FORMAT_VERSION
     from opengwasdb.store_reader.format import (
         PRE_RESET_FORMAT_VERSIONS as PRE_RESET_FORMAT_VERSIONS,
     )
@@ -50,7 +50,6 @@ if TYPE_CHECKING:
 
 _EXPORTS = {
     "opengwasdb.store_reader.format": (
-        "CURRENT_FORMAT_VERSION",
         "PRE_RESET_FORMAT_VERSIONS",
         "SUPPORTED_FORMAT_VERSIONS",
         "ZARR_FORMAT_BY_SERIES",
@@ -62,6 +61,7 @@ _EXPORTS = {
         "zarr_format_for_version",
     ),
     "opengwasdb.store.open": (
+        "CURRENT_FORMAT_VERSION",
         "DestinationExistsError",
         "OpenGWASDBStore",
         "StagedRelease",

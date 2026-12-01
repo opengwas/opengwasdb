@@ -35,7 +35,7 @@ import json
 import logging
 import shutil
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -48,29 +48,51 @@ from opengwasdb.completion import checkpoint, fill_shards
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.block import (
     REGION_CAP_BP,
-    panel_positions,
     read_as_planned,
     run_block,
 )
+from opengwasdb.completion.genome import CompletionGenome, completion_genome
+from opengwasdb.completion.keys import SourceVariant, axis_series, source_records
 from opengwasdb.completion.ld_panel import (
     BlockPlacement,
     LDBlock,
     PanelIdentity,
+    PanelIndelReference,
     PanelPlacement,
     PanelSource,
     SharedEndpoint,
     check_panel_has_chromosomes,
-    panel_variant,
+    open_panel_indel_reference,
+    panel_key_variant,
     shared_endpoints,
 )
 from opengwasdb.completion.manifest import (
     build_completion_provenance,
     completed_release_manifest,
 )
+from opengwasdb.completion.naming import (
+    completion_dbsnp,
+    dbsnp_checkpoint_inputs,
+    resume_completion_dbsnp,
+)
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.parallel import run_block_tasks
-from opengwasdb.completion.reference_eaf import completed_eaf_scope, panel_reference_eaf
-from opengwasdb.completion.regions import analysis_regions, inside, region_blocks
+from opengwasdb.completion.prepared_panel import (
+    cpra_reference_eaf,
+    prepared_block_path,
+    read_prepared_block,
+)
+from opengwasdb.completion.reference_eaf import (
+    available_reference_eaf,
+    completed_eaf_scope,
+    panel_reference_eaf,
+)
+from opengwasdb.completion.regions import (
+    analysis_regions,
+    block_region_positions,
+    inside,
+    region_blocks,
+)
 from opengwasdb.completion.schema import completion_quality_rollup, create_completion_quality_table
 from opengwasdb.completion.se_exceptions import report_se_exceptions, se_exception_record
 from opengwasdb.completion.se_out_of_range import PROVENANCE_KEY as SE_OUT_OF_RANGE_KEY
@@ -91,19 +113,24 @@ from opengwasdb.model.analyses import (
     reset_top_hit_counts,
     write_analysis_records,
 )
+from opengwasdb.model.ld_panel_files import PanelInputs, bound_panel_inputs
 from opengwasdb.model.regions import REGIONS_FILE, Region, RegionTable, read_store_regions
 from opengwasdb.store.open import (
     OpenGWASDBStore,
     StagedRelease,
-    check_writable_release_format,
+    check_format_version_stamp,
+    check_writable_format_version,
+    declares_cpra_normal_form,
     open_store,
 )
 from opengwasdb.store_reader.associations import Associations, Cells, CsrReader
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
+from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.manifest import StoreManifest
+from opengwasdb.store_reader.panel_axis import AnyVariantAxis
 from opengwasdb.store_reader.stored import eaf_baseline, se_coefficients, sequence_arrays
-from opengwasdb.store_reader.variant_axis import VariantRecord
-from opengwasdb.variants.axis import carried_source_alids, write_variant_axis
+from opengwasdb.variants.axis import write_variant_axis
+from opengwasdb.variants.dbsnp_build import BuildDbsnp
 from opengwasdb.variants.normalise import CanonicalVariant, chromosome_sort_key
 from opengwasdb.variants.routing import Duplicates, collapse_duplicates
 
@@ -141,9 +168,10 @@ class _BlockTask:
     #: Each assigned Analysis's regions: only its variants inside one are filled or counted.
     regions: dict[int, tuple[Region, ...]]
     #: How the plan's read of the block placed its rows, which the worker's must repeat.
-    placement: BlockPlacement
+    placement: BlockPlacement | None
     #: Per Analysis, the variants at this block's end the next block owns.
     ceded: dict[int, frozenset[str]] = field(default_factory=dict)
+    prepared_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -203,7 +231,9 @@ def _warn_observed_duplicates(
         )
 
 
-def _observed_alid_maps(obs: Associations, src_alids: list[str]) -> _ObservedAlidMaps:
+def _observed_alid_maps(
+    obs: Associations, src_alids: list[str] | dict[int, str],
+) -> _ObservedAlidMaps:
     """Map one Analysis's observed CSR rows onto ``{alid: z/se/eaf}``. Observed
     EAF is carried across the rebuild (ADR 0036): Reference Completion adds
     panel rows to an Analysis; it does not change what the source reported for
@@ -215,6 +245,7 @@ def _observed_alid_maps(obs: Associations, src_alids: list[str]) -> _ObservedAli
     obs_alid_to_z: dict[str, float] = {}
     obs_alid_to_se: dict[str, float] = {}
     obs_alid_to_eaf: dict[str, float] = {}
+    key_of = src_alids.get if isinstance(src_alids, dict) else src_alids.__getitem__
     for vi_old, z_val, se_val, eaf_val in zip(
         obs.variant_index.tolist(),
         obs.z.tolist(),
@@ -222,7 +253,9 @@ def _observed_alid_maps(obs: Associations, src_alids: list[str]) -> _ObservedAli
         obs.eaf.tolist(),
         strict=True,
     ):
-        alid = src_alids[vi_old]
+        alid = key_of(vi_old)
+        if alid is None:
+            continue
         obs_alid_to_z[alid] = float(z_val)
         obs_alid_to_se[alid] = float(se_val)
         obs_alid_to_eaf[alid] = float(eaf_val)
@@ -239,6 +272,17 @@ def _open_source_sequence(src: Path) -> CsrReader:
     return CsrReader.open(src, source=f"complete-ragged's source {src}")
 
 
+def _block_source_keys(
+    axis: AnyVariantAxis, block_keys: list[str | None],
+) -> list[str] | dict[int, str]:
+    """A CPRA worker needs only the source indices its panel block names."""
+    if not axis.keys_are_cpra:
+        return [v.key for v in source_records(axis, cpra=False)]
+    keys = [key for key in block_keys if key is not None]
+    rows = axis.alid_index.search(keys).tolist()
+    return {int(row): key for row, key in zip(rows, keys, strict=True) if row >= 0}
+
+
 def _make_reader(task: _BlockTask):
     """ragged's half of the ``run_block`` seam: read one Analysis's observed
     z/se at a time from its CSR row, since (unlike dense's `gwas`-coverage
@@ -248,11 +292,8 @@ def _make_reader(task: _BlockTask):
 
     def make_reader(block, canonical_alids: list[str | None]):
         source = _open_source_sequence(task.source_path)
-        src_variant_axis = open_store(task.source_path).variant_axis(aliases=False)
-        try:
-            src_alids = [v.alid for v in src_variant_axis.all()]
-        finally:
-            src_variant_axis.close()
+        with closing(open_store(task.source_path).variant_axis(aliases=False)) as axis:
+            src_alids = _block_source_keys(axis, canonical_alids)
 
         def read(ai: int) -> tuple[np.ndarray, np.ndarray]:
             obs = source.read(Cells.analysis(ai), expect_spaces=source.spaces)
@@ -289,15 +330,24 @@ def _outside(task: _BlockTask, analysis: int, positions: np.ndarray) -> np.ndarr
 
 def _run_block(task: _BlockTask) -> checkpoint.BlockCompletionResult | None:
     """Complete one LD block for the Analyses one of whose regions it overlaps."""
+    prepared = None if task.prepared_path is None else read_prepared_block(task.prepared_path)
+    regional = None if prepared is None else block_region_positions(prepared)
+    reader = _make_reader(task)
+    if task.placement is not None:
+        reader = read_as_planned(task.placement, reader)
     result = run_block(
-        task.tsv_path, task.thresh, task.min_cor, task.region_cap_bp,
-        read_as_planned(task.placement, _make_reader(task)),
+        task.tsv_path, task.thresh, task.min_cor, task.region_cap_bp, reader,
         ceded=lambda analysis: task.ceded.get(analysis, frozenset()),
-        outside=lambda analysis, positions: _outside(task, analysis, positions),
+        outside=lambda analysis, positions: _outside(
+            task, analysis, positions if regional is None else regional
+        ),
+        prepared=prepared,
     )
     if result is None:
         return None
-    checkpoint.write_block_checkpoint(task.checkpoint_path, result)
+    checkpoint.write_block_checkpoint(
+        task.checkpoint_path, result, format_version=_checkpoint_format(prepared is not None),
+    )
     # Fills stay on disk (the checkpoint); the parent reads them back in Phase 3
     # (mirrors dense — see issue 044).
     return checkpoint.BlockCompletionResult(block_id=result.block_id, quality_rows=[])
@@ -315,6 +365,8 @@ def complete_ragged_store(
     cis_window_bp: int = 1_000_000,
     impute_analysis_ids: set[str] | None = None,
     region_cap_bp: int | None = REGION_CAP_BP,
+    byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> CompletionResult:
     """Produce a Reference-Completed Store Release from an observed-only ragged store.
 
@@ -331,22 +383,54 @@ def complete_ragged_store(
         when it is not (no behaviour change for sources with no ancestry
         information).
     The regions are the source's `regions.tsv` (`completion.regions`, issue #430).
+    byte_genome and dbsnp are the two reference inputs required for a 0.4.0 source.
+    They verify the source's sequence and reuse the source's derived naming table.
     """
-    ld_dir, ancestry = panel.path, panel.ancestry
-    table, impute_analysis_ids, resolved = _check_completion_inputs(
-        Path(source_path), ld_dir, ancestry, cis_window_bp, impute_analysis_ids
-    )
-    dst = Path(dest_path)
-    checkpoint_dir = checkpoint.checkpoint_dir_for(dst)
-    checkpoint.require_fresh_destination(
-        dst, checkpoint_dir, options.overwrite, "resume_ragged_completion"
-    )
+    src, dst = Path(source_path), Path(dest_path)
+    manifest = StoreManifest.load(src)
+    with completion_genome(manifest, byte_genome, source=f"source release {src}") as genome:
+        naming = completion_dbsnp(manifest, genome, dbsnp, layout="Ragged")
+        return _start_completion(
+            src, dst, panel, options, cis_window_bp, impute_analysis_ids, region_cap_bp,
+            genome, naming,
+        )
 
-    (checkpoint_dir / "blocks").mkdir(parents=True)
+
+@dataclass(frozen=True)
+class _CpraRun:
+    genome: CompletionGenome
+    naming: BuildDbsnp
+    panel: PanelInputs
+
+
+def _cpra_run(
+    checkpoint_dir: Path, ld_dir: Path, ancestry: str,
+    genome: CompletionGenome | None, naming: BuildDbsnp | None, *, resume: bool = False,
+) -> _CpraRun | None:
+    if genome is None:
+        return None
+    assert naming is not None
+    version = checkpoint.checked_panel_version(
+        checkpoint_dir, ld_dir, ancestry, require_attestation=resume,
+    )
+    return _CpraRun(genome, naming, version)
+
+
+def _start_completion(
+    src: Path, dst: Path, panel: PanelSource, options: CompletionOptions,
+    cis_window_bp: int, impute_analysis_ids: set[str] | None, region_cap_bp: int | None,
+    genome: CompletionGenome | None, naming: BuildDbsnp | None,
+) -> CompletionResult:
+    """Check resources before claiming the destination or discarding an older checkpoint."""
+    ld_dir, ancestry = Path(panel.path).resolve(), panel.ancestry
+    manifest, _ = _open_source(src)
+    table, impute_analysis_ids, resolved = _check_completion_inputs(
+        src, ld_dir, ancestry, cis_window_bp, impute_analysis_ids
+    )
     build_params = {
-        "source_path": str(Path(source_path).resolve()),
+        "source_path": str(src.resolve()),
         "dest_path": str(dst.resolve()),
-        "ld_dir": str(Path(ld_dir).resolve()),
+        "ld_dir": str(ld_dir),
         "ancestry": ancestry,
         "cis_window_bp": cis_window_bp,
         "min_cor": options.min_cor,
@@ -355,21 +439,22 @@ def complete_ragged_store(
         "impute_analysis_ids": None if impute_analysis_ids is None else sorted(impute_analysis_ids),
         "region_cap_bp": region_cap_bp,
         **_region_params(table),
+        **({} if genome is None else checkpoint.cpra_checkpoint_inputs(src, manifest, genome)),
+        **dbsnp_checkpoint_inputs(naming),
     }
-    checkpoint.start_checkpoint(checkpoint_dir, build_params, panel)
-
-    result = _run_completion(
-        Path(source_path),
-        dst,
-        Path(ld_dir),
-        ancestry=ancestry,
-        cis_window_bp=cis_window_bp,
-        options=options,
-        checkpoint_dir=checkpoint_dir,
-        impute_analysis_ids=impute_analysis_ids,
-        region_cap_bp=region_cap_bp,
-        regions=resolved,
+    checkpoint_dir = checkpoint.checkpoint_dir_for(dst)
+    checkpoint.require_fresh_destination(
+        dst, checkpoint_dir, options.overwrite, "resume_ragged_completion"
     )
+    cpra = _cpra_run(checkpoint_dir, ld_dir, ancestry, genome, naming)
+    (checkpoint_dir / "blocks").mkdir(parents=True)
+    with (nullcontext() if cpra is None else bound_panel_inputs(cpra.panel)):
+        checkpoint.start_checkpoint(checkpoint_dir, build_params, panel, read_from=ld_dir)
+        result = _run_completion(
+            src, dst, ld_dir, ancestry=ancestry, cis_window_bp=cis_window_bp, options=options,
+            checkpoint_dir=checkpoint_dir, impute_analysis_ids=impute_analysis_ids,
+            region_cap_bp=region_cap_bp, regions=resolved, cpra=cpra,
+        )
     shutil.rmtree(checkpoint_dir)
     return result
 
@@ -391,31 +476,44 @@ def resume_ragged_completion(
     """
     checkpoint_dir = Path(checkpoint_dir)
     params = json.loads((checkpoint_dir / "build_params.json").read_text())
-    checkpoint.require_same_panel(checkpoint_dir, params)
+    src, ld_dir = Path(params["source_path"]), Path(params["ld_dir"])
+    manifest = StoreManifest.load(src)
+    where = f"source release {src}"
+    with completion_genome(manifest, params.get("byte_genome"), source=where) as genome:
+        checkpoint.require_same_cpra_inputs(params, src, manifest, genome)
+        naming = resume_completion_dbsnp(manifest, genome, params, layout="Ragged")
+        result = _resume_checked(checkpoint_dir, params, src, ld_dir, genome, naming, n_workers)
+    shutil.rmtree(checkpoint_dir)
+    return result
 
+
+def _resume_checked(
+    checkpoint_dir: Path, params: dict[str, Any], src: Path, ld_dir: Path,
+    genome: CompletionGenome | None, naming: BuildDbsnp | None, n_workers: int,
+) -> CompletionResult:
+    _open_source(src)
     impute_ids = params.get("impute_analysis_ids")
     impute_ids = set(impute_ids) if impute_ids is not None else None
     regions = _resolve_regions(
-        Path(params["source_path"]), _resumed_regions(checkpoint_dir, params),
-        params["cis_window_bp"], impute_ids,
+        src, _resumed_regions(checkpoint_dir, params), params["cis_window_bp"], impute_ids,
     )
-    result = _run_completion(
-        Path(params["source_path"]),
-        Path(params["dest_path"]),
-        Path(params["ld_dir"]),
-        ancestry=params["ancestry"],
-        cis_window_bp=params["cis_window_bp"],
-        options=CompletionOptions(
-            min_cor=params["min_cor"], thresh=params["thresh"],
-            release_id=params["release_id"], n_workers=n_workers,
-        ),
-        checkpoint_dir=checkpoint_dir,
-        impute_analysis_ids=impute_ids,
-        region_cap_bp=params.get("region_cap_bp"),
-        regions=regions,
-    )
-    shutil.rmtree(checkpoint_dir)
-    return result
+    with checkpoint.record_panel_changes(checkpoint_dir):
+        cpra = _cpra_run(
+            checkpoint_dir, ld_dir, params["ancestry"], genome, naming,
+            resume=bool(params.get("ld_panel_digest")),
+        )
+        with (nullcontext() if cpra is None else bound_panel_inputs(cpra.panel)):
+            checkpoint.require_same_panel(checkpoint_dir, params)
+            return _run_completion(
+                src, Path(params["dest_path"]), ld_dir,
+                ancestry=params["ancestry"], cis_window_bp=params["cis_window_bp"],
+                options=CompletionOptions(
+                    min_cor=params["min_cor"], thresh=params["thresh"],
+                    release_id=params["release_id"], n_workers=n_workers,
+                ),
+                checkpoint_dir=checkpoint_dir, impute_analysis_ids=impute_ids,
+                region_cap_bp=params.get("region_cap_bp"), regions=regions, cpra=cpra,
+            )
 
 
 def _region_params(table: RegionTable | None) -> dict[str, str | None]:
@@ -476,11 +574,12 @@ class _SourceState:
     ancestry-match impute mask (ADR 0028)."""
 
     src: Path
-    src_variants: list[VariantRecord]
+    src_variants: list[SourceVariant]
     src_alids: list[str]
     src_analyses: list[Analysis]
     n_analyses: int
     impute_mask: np.ndarray | None
+    cpra: bool = False
 
 
 @dataclass
@@ -510,6 +609,7 @@ class _BlockPlan:
     uncovered: tuple[str, ...] = ()
     #: Per planned block's TSV, how the plan's read placed its rows (`BlockPlacement`).
     block_placement: dict[Path, BlockPlacement] = field(default_factory=dict)
+    prepared_dir: Path | None = None
 
     def ceded(self, block_id: str) -> dict[int, frozenset[str]]:
         """Per Analysis, the variants at ``block_id``'s end the next block owns.
@@ -671,22 +771,30 @@ def _open_source(src: Path) -> tuple[StoreManifest, str]:
     _refuse_sample_size_source(src)
     source = open_store(src)
     manifest = source.manifest
+    if manifest.primary_layout is not PrimaryStorageLayout.RAGGED:
+        raise ValueError(f"source release {src} is not Ragged")
+    if manifest.completion_state is not CompletionState.OBSERVED_ONLY:
+        raise ValueError(f"source release {src} is not Observed-Only")
     # See the dense path: refused before the work, not after it (ADR 0038 §4).
-    source_format_version = check_writable_release_format(source)
+    source_format_version = check_format_version_stamp(
+        check_writable_format_version(manifest.format_version, source=f"source release {src}"),
+        carries_regions=manifest.regions is not None,
+        source=f"source release {src}",
+        carries_cpra_normal_form=declares_cpra_normal_form(manifest),
+    )
     print(f"Source store: {manifest.store_id} / {manifest.release_id}")
     print(f"  completion_state: {manifest.completion_state}")
     return manifest, source_format_version
 
 
 def _read_source_state(
-    src: Path, impute_analysis_ids: set[str] | None
+    src: Path, impute_analysis_ids: set[str] | None, *, cpra: bool = False,
 ) -> _SourceState:
     """Phase 1 read: the source's variant axis and Analytical Metadata (ADR
     0034), and the per-Analysis ancestry-match impute mask derived from it."""
-    src_variant_axis = open_store(src).variant_axis(aliases=False)
-    src_variants = src_variant_axis.all()
-    src_variant_axis.close()
-    src_alids = [v.alid for v in src_variants]
+    with closing(open_store(src).variant_axis(aliases=False)) as axis:
+        src_variants = list(source_records(axis, cpra=cpra))
+    src_alids = [v.key for v in src_variants]
 
     src_analyses, impute_mask = _source_analyses(src, impute_analysis_ids)
     n_analyses = len(src_analyses)
@@ -702,6 +810,7 @@ def _read_source_state(
         src_analyses=src_analyses,
         n_analyses=n_analyses,
         impute_mask=impute_mask,
+        cpra=cpra,
     )
 
 
@@ -749,6 +858,7 @@ def _scan_block_maps(
     blocks_of: dict[int, list[LDBlock]],
     ld_dir: Path,
     ancestry: str,
+    indel_reference: PanelIndelReference | None,
 ) -> _BlockPlan:
     """Map every imputable Analysis to the LD blocks its regions overlap and build
     the `_BlockPlan` Phase 2 runs and Phase 3 resolves: the block -> Analysis
@@ -763,7 +873,7 @@ def _scan_block_maps(
     block_positions: dict[str, np.ndarray] = {}
     analysis_to_blocks: dict[int, list[str]] = {}
     planned: list[LDBlock] = []
-    placement = PanelPlacement()
+    placement = PanelPlacement(cpra=state.cpra)
 
     for i, _a in _imputable_analyses(state):
         blocks = blocks_of.get(i, [])
@@ -775,7 +885,7 @@ def _scan_block_maps(
             block_to_tsv[block.block_id] = block.tsv_path
             block_chromosome[block.block_id] = block.chrom
             block_canonical_alids[block.block_id] = block.alids
-            block_positions[block.block_id] = panel_positions(block)
+            block_positions[block.block_id] = block_region_positions(block)
             planned.append(block)
             placement.add(block)
 
@@ -795,15 +905,16 @@ def _scan_block_maps(
         ),
         endpoints=shared_endpoints(planned),
         block_placement=placement.blocks,
-        panel_placement=_logged_placement(placement, ld_dir, ancestry),
+        panel_placement=_logged_placement(placement, ld_dir, ancestry, indel_reference),
     )
 
 
 def _logged_placement(
-    placement: PanelPlacement, ld_dir: Path, ancestry: str
+    placement: PanelPlacement, ld_dir: Path, ancestry: str,
+    indel_reference: PanelIndelReference | None,
 ) -> dict[str, dict[str, object]]:
     placement.log(ld_dir, ancestry)
-    return placement.record()
+    return placement.record(indel_reference)
 
 
 def _region_panel_alids(
@@ -831,7 +942,8 @@ def _region_panel_alids(
 
 
 def _plan_blocks(
-    state: _SourceState, ld_dir: Path, ancestry: str, regions: dict[int, tuple[Region, ...]]
+    state: _SourceState, ld_dir: Path, ancestry: str, regions: dict[int, tuple[Region, ...]],
+    genome: CompletionGenome | None, prepared_dir: Path | None,
 ) -> _BlockPlan:
     """Phase 1: the LD blocks each imputable Analysis's regions overlap
     (`completion.regions`, issue #430), and the plan Phase 2 runs and Phase 3
@@ -845,9 +957,15 @@ def _plan_blocks(
         f"impute; {n_imputable - len(regions):,} have none and are carried observed-only"
     )
     print("Scanning the LD blocks the regions overlap + new panel variants...")
-    found = region_blocks(regions, ld_dir, ancestry)
-    plan = _scan_block_maps(state, source, regions, found.blocks, ld_dir, ancestry)
+    reference = nullcontext() if genome is None else open_panel_indel_reference(ld_dir / ancestry)
+    with reference as indels:
+        found = region_blocks(
+            regions, ld_dir, ancestry, genome=None if genome is None else genome.handle,
+            prepared_dir=prepared_dir, indel_reference=indels,
+        )
+        plan = _scan_block_maps(state, source, regions, found.blocks, ld_dir, ancestry, indels)
     plan.uncovered = tuple(r.region_id for r in found.uncovered)
+    plan.prepared_dir = prepared_dir
     print(_uncovered_line(plan.uncovered))
     print(f"New LD panel variants: {len(plan.new_alids):,}")
     print(f"LD blocks touched: {len(plan.block_to_tsv):,}")
@@ -858,14 +976,14 @@ def _sort_key(v: CanonicalVariant) -> tuple[Any, int, str, str]:
     return (chromosome_sort_key(v.chromosome), v.position, v.effect_allele, v.other_allele)
 
 
-def _as_canonical(v: VariantRecord) -> CanonicalVariant:
+def _as_canonical(v: SourceVariant) -> CanonicalVariant:
     """A source axis row as a CanonicalVariant: the four fields the merged
     table is sorted and written by (a store axis is already canonical)."""
     return CanonicalVariant(
         chromosome=v.chromosome,
         position=v.position,
-        effect_allele=v.effect_allele,
-        other_allele=v.other_allele,
+        effect_allele=v.first_allele,
+        other_allele=v.second_allele,
     )
 
 
@@ -877,7 +995,7 @@ def _merged_axis(state: _SourceState, new_alids: set[str]) -> _MergedAxis:
     source_alids = set(state.src_alids)
     new_variants: list[CanonicalVariant] = []
     for alid in new_alids:
-        variant = panel_variant(alid)
+        variant = panel_key_variant(alid, cpra=state.cpra)
         if variant is not None and variant.alid not in source_alids:
             new_variants.append(variant)
     new_variants.sort(key=_sort_key)
@@ -889,7 +1007,7 @@ def _merged_axis(state: _SourceState, new_alids: set[str]) -> _MergedAxis:
     new_alid_to_idx = {v.alid: i for i, v in enumerate(variants)}
     src_idx_remap = np.zeros(len(state.src_alids), dtype=np.int64)
     for v in state.src_variants:
-        src_idx_remap[v.variant_index] = new_alid_to_idx[v.alid]
+        src_idx_remap[v.variant_index] = new_alid_to_idx[v.key]
     return _MergedAxis(
         variants=variants,
         new_variants=new_variants,
@@ -898,25 +1016,21 @@ def _merged_axis(state: _SourceState, new_alids: set[str]) -> _MergedAxis:
     )
 
 
-def _write_variant_axis(store_path: Path, state: _SourceState, axis: _MergedAxis) -> None:
-    """Write variants.tsv.gz for the merged axis, carrying the observed
-    release's rsids across (issue #109)."""
+def _write_variant_axis(
+    store_path: Path, state: _SourceState, axis: _MergedAxis, naming: BuildDbsnp | None,
+) -> dict[str, Any] | None:
+    """Write the final axis, preserving source keys and carrying legacy rsids."""
     print("Writing variants.tsv.gz...")
-    # Carry the observed store's rsids across (issue #109). Passing {} here
-    # silently blanked the rsid column of every Reference-Completed Ragged
-    # store: the eqtlgen-cis pilot had 49,967 rsids in 50,000 observed rows
-    # and none at all in its completed sibling. Reference-Completed rows get
-    # no rsid -- they are positions the reference panel supplies, which the
-    # source never named.
-    rsid_by_alid = {v.alid: v.rsid for v in state.src_variants if v.rsid}
-    # Observed rows keep the ALID the build lifted them from; panel-added rows stay "."
-    # and a blank source row stays blank (#449).
-    write_variant_axis(
-        store_path,
-        axis.variants,
-        rsid_by_alid,
-        carried_source_alids(state.src_variants, axis.variants),
+    rsids = {v.key: v.rsid for v in state.src_variants if v.rsid}
+    sources = {v.key: v.source_key for v in state.src_variants}
+    return write_variant_axis(
+        store_path, axis.variants, rsids, [sources.get(v.alid) for v in axis.variants],
+        series=axis_series(cpra=state.cpra), dbsnp=naming,
     )
+
+
+def _checkpoint_format(cpra: bool) -> int:
+    return checkpoint.CPRA_CHECKPOINT_FORMAT if cpra else checkpoint.CHECKPOINT_FORMAT
 
 
 def _run_pending_blocks(
@@ -936,7 +1050,9 @@ def _run_pending_blocks(
         f"Running reference completion across {len(plan.block_to_tsv):,} LD blocks "
         f"(n_workers={n_workers})..."
     )
-    blocks_dir = checkpoint.checkpoint_blocks_dir(checkpoint_dir)
+    blocks_dir = checkpoint.checkpoint_blocks_dir(
+        checkpoint_dir, format_version=_checkpoint_format(plan.state.cpra),
+    )
 
     pending: list[_BlockTask] = []
     n_existing = 0
@@ -956,8 +1072,13 @@ def _run_pending_blocks(
                     checkpoint_path=ckpt_path,
                     chromosome=plan.block_chromosome[block_id],
                     regions={i: plan.regions[i] for i in plan.block_to_analyses[block_id]},
-                    placement=plan.block_placement[tsv_path],
+                    placement=(
+                        plan.block_placement[tsv_path] if plan.prepared_dir is None else None
+                    ),
                     ceded=plan.ceded(block_id),
+                    prepared_path=None if plan.prepared_dir is None else prepared_block_path(
+                        plan.prepared_dir, tsv_path
+                    ),
                 )
             )
 
@@ -1380,6 +1501,7 @@ def _encode_plan(
     manifest: StoreManifest,
     axis: _MergedAxis,
     n_analyses: int,
+    plan: _BlockPlan,
 ) -> _EncodePlan:
     """The completed release's encoding: its source's plan, since completion
     writes into the source's arrays (ADR 0038 §4) -- with `eaf_reference`
@@ -1391,7 +1513,7 @@ def _encode_plan(
     # those cells have the panel's frequency (issue #113). It gets an
     # `eaf_reference` array and no `eaf` plane -- NaN on every observed
     # cell, the panel's value on every imputed one.
-    eaf_reference = panel_reference_eaf(ld_dir, ancestry, axis.variants)
+    eaf_reference = _panel_eaf(ld_dir, ancestry, axis, plan)
     encoding = manifest.encoding.with_eaf_reference(eaf_reference is not None)
     src_baseline = _source_eaf_baseline(src)
     out_baseline = None
@@ -1406,6 +1528,16 @@ def _encode_plan(
             _source_se_coefficients(src, n_analyses) if encoding.se.is_residual else None
         ),
     )
+
+
+def _panel_eaf(
+    ld_dir: Path, ancestry: str, axis: _MergedAxis, plan: _BlockPlan,
+) -> np.ndarray | None:
+    directory = plan.prepared_dir
+    if directory is None:
+        return panel_reference_eaf(ld_dir, ancestry, axis.variants)
+    snapshots = (prepared_block_path(directory, path) for path in plan.block_to_tsv.values())
+    return available_reference_eaf(cpra_reference_eaf(axis.new_alid_to_idx, snapshots))
 
 
 def _write_completed_zarr(
@@ -1550,11 +1682,13 @@ def _completed_manifest(
     csr: _CompletedCsr,
     encode_plan: _EncodePlan,
     se_exceptions: dict[str, Any] | None,
+    genome: CompletionGenome | None,
+    dbsnp: dict[str, Any] | None,
 ) -> StoreManifest:
     """Phase 6 finalization: the completed release's manifest, with its
     provenance recording what completion added to its source -- and, for a
     residual SE plane, each Analysis's exception share (issue #301)."""
-    return completed_release_manifest(
+    completed = completed_release_manifest(
         manifest,
         encoding=encode_plan.encoding,
         release_id=release_id,
@@ -1571,10 +1705,16 @@ def _completed_manifest(
             n_missing=csr.total_missing,
             **{SE_OUT_OF_RANGE_KEY: csr.left_out.provenance()},
             **panel_placement,
+            **({} if genome is None else {"byte_genome": str(genome.path)}),
             **({} if se_exceptions is None else {"se_exceptions": se_exceptions}),
         ),
         by_variant=recorded_provenance(staged.path),
     )
+    if genome is None:
+        return completed
+    if dbsnp is None:
+        raise ValueError("the completed Ragged Variant Axis did not record dbSNP provenance")
+    return replace(completed, provenance={**completed.provenance, "dbsnp": dbsnp})
 
 
 def _uncovered_line(uncovered: tuple[str, ...]) -> str:
@@ -1618,6 +1758,7 @@ def _run_completion(
     impute_analysis_ids: set[str] | None,
     region_cap_bp: int | None,
     regions: dict[int, tuple[Region, ...]],
+    cpra: _CpraRun | None,
 ) -> CompletionResult:
     """The shared core: block discovery, checkpointed LD-block completion and
     CSR assembly, encoding, metadata and manifest, sequenced inside the
@@ -1625,12 +1766,17 @@ def _run_completion(
     min_cor, thresh, n_workers = options.min_cor, options.thresh, options.n_workers
     manifest, source_format_version = _open_source(src)
 
-    with OpenGWASDBStore.staging(dst, overwrite=True) as staged:
-        state = _read_source_state(src, impute_analysis_ids)
-        plan = _plan_blocks(state, ld_dir, ancestry, regions)
+    genome = None if cpra is None else cpra.genome
+    prepared = None if cpra is None else checkpoint_dir / checkpoint.PREPARED_PANEL_DIR
+    guard = nullcontext() if cpra is None else checkpoint.protect_panel_reads(
+        checkpoint_dir, ld_dir, ancestry, cpra.panel,
+    )
+    with OpenGWASDBStore.staging(dst, overwrite=True) as staged, guard:
+        state = _read_source_state(src, impute_analysis_ids, cpra=cpra is not None)
+        plan = _plan_blocks(state, ld_dir, ancestry, regions, genome, prepared)
         axis = _merged_axis(state, plan.new_alids)
-        _write_variant_axis(staged.path, state, axis)
-        encode_plan = _encode_plan(src, ld_dir, ancestry, manifest, axis, state.n_analyses)
+        dbsnp = _write_variant_axis(staged.path, state, axis, None if cpra is None else cpra.naming)
+        encode_plan = _encode_plan(src, ld_dir, ancestry, manifest, axis, state.n_analyses, plan)
         csr = _checkpoint_and_assemble(
             staged, plan, axis,
             checkpoint_dir=checkpoint_dir,
@@ -1650,7 +1796,7 @@ def _run_completion(
                 ancestry=ancestry,
                 min_cor=min_cor, thresh=thresh, cis_window_bp=cis_window_bp, axis=axis,
                 panel_placement=plan.panel_placement, csr=csr, encode_plan=encode_plan,
-                se_exceptions=se_exceptions,
+                se_exceptions=se_exceptions, genome=genome, dbsnp=dbsnp,
             )
         )
         _write_top_hits_and_analyses(

@@ -6,12 +6,14 @@ from typing import Any
 
 import numpy as np
 import pytest
-from ogquery.ld.store import Variants
+from fasta_genome import fasta_genome
+from ogquery.genome import ByteGenome
+from ogquery.ld.store import CpraVariants
 
 from opengwasdb.ld.build.importing.lift import (
     Lifted,
     SourceVariant,
-    _a1_frequency,
+    _alt_frequency,
     drop_displaced,
     far_distance,
     lift_variants,
@@ -22,11 +24,16 @@ from opengwasdb.ld.format import NEAR_BP
 FIXTURE = Path(__file__).parent / "data" / "panukb"
 
 
+def tiny() -> ByteGenome:
+    """`tiny.fa`, A at every base of chr22's 200, as the Byte Genome the import reads."""
+    return ByteGenome.open(fasta_genome(FIXTURE / "tiny.fa"))
+
+
 def lifted(source: list[int], target: list[int]) -> Lifted:
     positions = np.array(target, dtype=np.int64)
     count = len(positions)
     return Lifted(
-        Variants(
+        CpraVariants(
             np.array(["1"] * count),
             positions,
             np.array([f"1:{position}:A:C" for position in positions]),
@@ -54,7 +61,7 @@ def test_displaced_segment_is_dropped_to_reach_target() -> None:
     assert far_distance(kept.source_position, kept.variants.position) >= 8_000_000
 
 
-def test_lift_allele_mismatch_unmapped_and_collision_are_counted() -> None:
+def test_lift_reference_mismatch_unmapped_and_collision_are_counted() -> None:
     rows = [
         SourceVariant(0, "22", 1, "A", "C", 0.25),
         SourceVariant(1, "22", 2, "A", "G", 0.1),
@@ -63,20 +70,43 @@ def test_lift_allele_mismatch_unmapped_and_collision_are_counted() -> None:
         SourceVariant(4, "22", 101, "A", "C", 0.1),  # reverse REF = T, not A
         SourceVariant(5, "22", 102, "T", "G", 0.1),  # reverse REF = A
     ]
-    table, losses = lift_variants(rows, FIXTURE / "tiny.chain", FIXTURE / "tiny.fa")
+    table, losses = lift_variants(rows, FIXTURE / "tiny.chain", tiny())
     assert len(table) == 2
     assert losses == {
         "liftover_identity_collision": 2,
-        "liftover_missing_or_ambiguous": 1,
-        "allele_mismatch": 1,
+        "lift_unmapped": 1,
+        "lift_reference_mismatch": 1,
     }
-    assert table.alid.tolist() == ["22:1:A:C", "22:59:A:C"]
-    assert table.sign.tolist() == [-1, -1]
+    # Keyed by CPRA, REF first: the reverse-strand row's REF T reads A on GRCh38's strand.
+    assert table.cpra.tolist() == ["22:1:A:C", "22:59:A:C"]
+    # r and AF are for ALT as published (#462): a 0.2.0 import keyed these by A1 = A, the REF,
+    # negated r (sign −1) and stored 1 − AF; a CPRA import negates nothing.
+    assert table.sign.tolist() == [1, 1]
     assert table.negative_strand.tolist() == [False, True]
     assert table.index.tolist() == [0, 5]
     assert table.source_position.tolist() == [1, 102]
     assert table.variants.position.tolist() == [1, 59]
-    assert table.variants.a1_frequency.tolist() == [0.75, 0.9]
+    assert table.variants.alt_frequency.tolist() == [0.25, 0.1]
+
+
+def test_a_deletion_lifts_by_its_span_and_is_keyed_reference_first_and_left_aligned() -> None:
+    # #462's defect case: a deletion a 0.2.0 import keyed as the sorted `22:1:A:AA`, the insertion's
+    # spelling too. Lifted by its whole REF span and normalised against the genome, it is the CPRA
+    # `22:1:AA:A`: REF first, and shifted left through the run of A's to the contig's start.
+    rows = [SourceVariant(0, "22", 10, "AA", "A", 0.3), SourceVariant(1, "22", 20, "A", "AC", 0.2)]
+    table, losses = lift_variants(rows, FIXTURE / "tiny.chain", tiny())
+    assert losses == {"liftover_identity_collision": 0}
+    assert table.cpra.tolist() == ["22:1:AA:A", "22:20:A:AC"]
+    assert table.sign.tolist() == [1, 1]
+    assert table.variants.alt_frequency.tolist() == [0.3, 0.2]
+
+
+def test_a_deletion_whose_span_crosses_a_chain_gap_is_unmapped() -> None:
+    # The REF span 49–50 ends at the first block's last base, and 50–51 crosses into the gap.
+    rows = [SourceVariant(0, "22", 50, "AA", "A", 0.3)]
+    table, losses = lift_variants(rows, FIXTURE / "tiny.chain", tiny())
+    assert len(table) == 0
+    assert losses["lift_unmapped"] == 1
 
 
 def test_tsv_liftover_input_streams_one_chromosome_before_later_bad_row(tmp_path) -> None:
@@ -164,26 +194,18 @@ def test_complete_radius_uses_lifted_not_source_distances() -> None:
     assert far_distance(np.array([1, 10_000_002]), np.array([1, 9_000_002])) == 9_000_000
 
 
-def test_frequency_rounding_to_one_in_float32_is_dropped_when_a1_is_ref() -> None:
-    assert np.float32(1 - 4.6625e-09) == 1.0
+def test_tiny_alt_frequency_is_kept() -> None:
     rows = [SourceVariant(0, "22", 1, "A", "C", 4.6625e-09)]
-    table, losses = lift_variants(rows, FIXTURE / "tiny.chain", FIXTURE / "tiny.fa")
-    assert len(table) == 0
-    assert losses.get("invalid_frequency", 0) == 1
-
-
-def test_tiny_frequency_is_kept_when_a1_is_alt() -> None:
-    rows = [SourceVariant(0, "22", 1, "AA", "A", 4.6625e-09)]
-    table, losses = lift_variants(rows, FIXTURE / "tiny.chain", FIXTURE / "tiny.fa")
+    table, losses = lift_variants(rows, FIXTURE / "tiny.chain", tiny())
     assert losses.get("invalid_frequency", 0) == 0
-    assert table.alid.tolist() == ["22:1:A:AA"]
-    assert np.float32(table.variants.a1_frequency[0]) == np.float32(4.6625e-09)
+    assert table.cpra.tolist() == ["22:1:A:C"]
+    assert np.float32(table.variants.alt_frequency[0]) == np.float32(4.6625e-09)
 
 
-def test_frequency_just_below_one_is_dropped_when_a1_is_alt() -> None:
+def test_an_alt_frequency_rounding_to_one_in_float32_is_dropped() -> None:
     assert np.float32(1 - 4.6625e-09) == 1.0
     rows = [SourceVariant(0, "22", 1, "AA", "A", 1 - 4.6625e-09)]
-    table, losses = lift_variants(rows, FIXTURE / "tiny.chain", FIXTURE / "tiny.fa")
+    table, losses = lift_variants(rows, FIXTURE / "tiny.chain", tiny())
     assert len(table) == 0
     assert losses.get("invalid_frequency", 0) == 1
 
@@ -191,17 +213,16 @@ def test_frequency_just_below_one_is_dropped_when_a1_is_alt() -> None:
 @pytest.mark.parametrize("af", [float("nan"), 0.0, 1.0, -0.1])
 def test_regression_guard_unusable_frequency_is_still_invalid(af: float) -> None:
     rows = [SourceVariant(0, "22", 1, "A", "C", af)]
-    table, losses = lift_variants(rows, FIXTURE / "tiny.chain", FIXTURE / "tiny.fa")
+    table, losses = lift_variants(rows, FIXTURE / "tiny.chain", tiny())
     assert len(table) == 0
     assert losses["invalid_frequency"] == 1
 
 
-@pytest.mark.parametrize("a1_is_alt", [True, False])
-def test_out_of_range_float64_is_refused_before_the_cast_without_a_warning(a1_is_alt: bool) -> None:
+def test_out_of_range_float64_is_refused_before_the_cast_without_a_warning() -> None:
     # float32(1e300) overflows with a RuntimeWarning; the float64 range check must refuse it first.
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert _a1_frequency(1e300, a1_is_alt) == "invalid_frequency"
+        assert _alt_frequency(1e300) == "invalid_frequency"
 
 
 # ------------------------------------------------------------------ chrX (#519, ADR 0109)
@@ -227,8 +248,9 @@ def test_an_x_variant_lifts_and_one_lifted_into_a_par_is_lost(tmp_path) -> None:
         SourceVariant(0, "X", 2_699_510, "A", "C", 0.2),  # -> 2,781,460, inside PAR1
         SourceVariant(1, "X", 2_699_590, "A", "G", 0.3),  # -> 2,781,540, non-PAR
     ]
-    table, losses = lift_variants(rows, *x_inputs(tmp_path))
-    assert table.alid.tolist() == ["X:2781540:A:G"]
+    chain, fasta = x_inputs(tmp_path)
+    table, losses = lift_variants(rows, chain, ByteGenome.open(fasta_genome(fasta)))
+    assert table.cpra.tolist() == ["X:2781540:A:G"]
     assert losses["liftover_into_par"] == 1
 
 
@@ -254,3 +276,20 @@ def test_an_import_holding_x_records_its_ploidy_and_the_producer_s_coding() -> N
     assert ploidy["male_x_coding"] == "0/2"
     assert ploidy["males"] is None and ploidy["females"] is None, "Pan-UKB publishes no split"
     assert "compute_ld_matrix.py" in ploidy["male_x_coding_evidence"]
+
+
+def test_a_position_two_chains_place_is_an_ambiguous_named_loss(tmp_path: Path) -> None:
+    # ADR 0101: an ambiguous mapping is a named loss, never the highest-scoring chain's. Two
+    # chains place GRCh37 chr22:1-50, one onto 1-50 and one onto 101-150 of a contig of A's.
+    chain = tmp_path / "two.chain"
+    chain.write_text(
+        "chain 100 chr22 200 + 0 50 chr22 200 + 0 50 1\n50\n\n"
+        "chain 90 chr22 200 + 0 50 chr22 200 + 100 150 2\n50\n\n"
+    )
+    rows = [
+        SourceVariant(0, "22", 10, "A", "C", 0.2),
+        SourceVariant(1, "22", 20, "AA", "A", 0.3),
+    ]
+    table, losses = lift_variants(rows, chain, tiny())
+    assert len(table) == 0
+    assert losses["liftover_ambiguous"] == 2

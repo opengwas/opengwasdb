@@ -58,18 +58,18 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from ogquery.cpra import (
+    ReferenceAlleleMismatch,
+    UnreadableReferenceBase,
+    normalise_indel,
+    trim_alleles,
+)
 
 from benchmarks._artifact import artifact_header, labelled_stores, write_artifact
 from benchmarks.measure_indel_normalisation import pooled_store_args, prepare_reference
 from opengwasdb.ld.build.record import sha256
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.variants.fasta_sequence import FastaSequence
-from opengwasdb.variants.left_align import (
-    ReferenceAlleleMismatch,
-    UnreadableReferenceBase,
-    normalise_indel,
-    trim_alleles,
-)
 from opengwasdb.variants.legacy_table import iter_variant_records
 from opengwasdb.variants.span_lift import reverse_complement
 

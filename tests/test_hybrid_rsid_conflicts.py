@@ -25,7 +25,6 @@ import pytest
 from extraction_fixtures import extract_from_manifest
 from store_assertions import assert_hybrid_stores_match
 from test_hybrid_build import _hybrid_axis_rsids
-from test_hybrid_checkpoint import _assert_manifests_match
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
@@ -320,7 +319,7 @@ def _agreeing_fixture(tmp_path: Path) -> tuple[Path, Path]:
     return _manifest(tmp_path, [("upper", upper), ("lower", lower)]), _reference(tmp_path)
 
 
-def test_conflict_free_build_is_identical_under_both_policies(tmp_path):
+def test_conflict_free_build_keeps_data_identical_and_records_each_policy(tmp_path):
     manifest, reference = _agreeing_fixture(tmp_path)
     refused = tmp_path / "refuse.opengwasdb"
     dropped = tmp_path / "drop.opengwasdb"
@@ -339,8 +338,18 @@ def test_conflict_free_build_is_identical_under_both_policies(tmp_path):
     expected = {CONFLICT_ON: "rs1", AGREED: "rs3", CONFLICT_OFF: "rs4"}
     assert _hybrid_axis_rsids(refused) == expected
     assert_hybrid_stores_match(refused, dropped)
-    # The one difference: each records the policy it was built under (ADR 0112 §3).
-    _assert_manifests_match(refused, dropped, inputs={"rsid_conflict_policy": ("refuse", "drop")})
+    # Splice checks the policy recorded by the root build even when there were no disputes.
+    for name in ("manifest.json", "dense/manifest.json"):
+        refuse_manifest = json.loads((refused / name).read_text(encoding="utf-8"))
+        drop_manifest = json.loads((dropped / name).read_text(encoding="utf-8"))
+        refuse_manifest.pop("created_at")
+        drop_manifest.pop("created_at")
+        if name == "manifest.json":
+            refuse_inputs = refuse_manifest["provenance"]["build_inputs"]
+            drop_inputs = drop_manifest["provenance"]["build_inputs"]
+            assert refuse_inputs.pop("rsid_conflict_policy") == "refuse"
+            assert drop_inputs.pop("rsid_conflict_policy") == "drop"
+        assert refuse_manifest == drop_manifest, name
     for name in ("variant_rsid_bytes.npy", "variant_rsid_rows.npy"):
         assert (refused / name).read_bytes() == (dropped / name).read_bytes(), name
 

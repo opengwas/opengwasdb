@@ -58,6 +58,7 @@ from opengwasdb.ld.format.provenance import (
     REQUIRED_KEYS,
     VALIDATION_RULES,
     Conversion,
+    CpraNormalFormEntry,
     PcCheckFrom,
     Ploidy,
     Sourced,
@@ -66,6 +67,7 @@ from opengwasdb.ld.format.provenance import (
 )
 
 __all__ = [
+    "CpraNormalFormEntry",
     "FAR_BP",
     "FORMAT_VERSION",
     "MISSING",

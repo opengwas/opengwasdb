@@ -75,17 +75,20 @@ def joined_store(tmp_path_factory):
 
 
 def test_joined_chromosome_two_has_literal_signed_codes(joined_store) -> None:
+    # r for ALT as published (#462): part-1's correlations 1/4, 1/2 and -1/2 unchanged. A 0.2.0
+    # import keyed the middle variant `2:2:A:G` (A1 = A, its ALT) and negated the other two (A1 =
+    # A, their REF), giving -1/4, 1/2 and 1/2.
     with opengwasdb.ld.open(joined_store) as store:
-        result = store.matrix(["2:1:A:C", "2:2:A:G", "2:4000001:A:G"])
+        result = store.matrix(["2:1:A:C", "2:2:G:A", "2:4000001:A:G"])
         np.testing.assert_array_equal(
             result.r * 2047,
-            [[2047, -512, 1024], [-512, 2047, 1024], [1024, 1024, 2047]],
+            [[2047, 512, 1024], [512, 2047, -1024], [1024, -1024, 2047]],
         )
 
 
 def test_joined_cross_chromosome_pairs_are_not_measured(joined_store) -> None:
     with opengwasdb.ld.open(joined_store) as store:
-        result = store.matrix(["1:1:A:C", "2:2:A:G"])
+        result = store.matrix(["1:1:A:C", "2:2:G:A"])
         np.testing.assert_array_equal(result.r, [[1, np.nan], [np.nan, 1]])
         np.testing.assert_array_equal(
             result.kinds(), [["stored", "not_measured"], ["not_measured", "stored"]]
@@ -109,7 +112,7 @@ def test_joined_component_counts_are_literal_sums(joined_store) -> None:
             "far_candidates": 4,
             "far_pairs": 4,
             "partner_entries": 12,
-            "alids_left_out": 0,
+            "cpras_left_out": 0,
         }
 
 
@@ -151,21 +154,28 @@ def test_cli_import_writes_literal_signed_codes_and_complete_provenance(tmp_path
     assert main(["validate", str(out)]) == 0
     with opengwasdb.ld.open(out) as store:
         assert store.provenance["n_variants"] == 6
-        got = store.matrix(["1:1:A:C", "1:2:A:G", "1:4000001:A:G"]).r
+        # part-0's correlations 1/2, -1/2 and 1/4, for ALT as published (#462).
+        got = store.matrix(["1:1:A:C", "1:2:G:A", "1:4000001:A:G"]).r
         np.testing.assert_array_equal(
-            got * 2047, [[2047, -1024, -1024], [-1024, 2047, -512], [-1024, -512, 2047]]
+            got * 2047, [[2047, 1024, -1024], [1024, 2047, 512], [-1024, 512, 2047]]
         )
         record = store.provenance
+    assert record["format_version"] == "0.3.0"
     for dotted in REQUIRED_KEYS:
+        if dotted == "counts.alids_left_out":
+            continue  # a CPRA store counts `cpras_left_out` in its place (ld-store §7)
         value = record
         for key in dotted.split("."):
             value = value[key]
     source = json.loads(record["source"]["description"])
     assert source["producer_commit"] == "ca9a04cd4c95ebcd6eb92b2096281508b8becf86"
     assert source["far_bp_by_chromosome"] == {"1": 10_000_000, "2": 10_000_000}
-    assert source["transformation"] == "r_ij = C_ij / sqrt(C_ii * C_jj); oriented to engine A1"
+    assert source["transformation"] == (
+        "r_ij = C_ij / sqrt(C_ii * C_jj); signed for ALT, the source's ALT"
+    )
     assert source["url"].startswith("https://pan-ukb")
-    assert len(record["source"]["sha256"]) == 6  # metadata, TSV, chain, FASTA and two parts
+    # metadata, TSV, chain, the Byte Genome's sidecar and two parts
+    assert len(record["source"]["sha256"]) == 6
     assert record["far_code_floor"] == 65
     assert record["t_far"] == record["t_partner"] == 0.001
     assert "ok  " in capsys.readouterr().out

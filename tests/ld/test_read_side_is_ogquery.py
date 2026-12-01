@@ -82,7 +82,7 @@ GENOTYPE_NAMES = {
     "opengwasdb.ld.genotypes.sidecar": ("ogquery.ld.genotypes.adjust", ("Block",)),
     "opengwasdb.ld.genotypes.validation": (
         "ogquery.ld.genotypes.layout",
-        ("ARRAYS", "VERSION", "check_input", "mapped_arrays"),
+        ("ARRAYS", "READABLE", "check_input", "mapped_arrays"),
     ),
 }
 

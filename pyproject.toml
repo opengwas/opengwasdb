@@ -43,9 +43,8 @@ dependencies = [
   # 0.5 the Genotype Store read (opengwas/ogquery#11), behind ogquery's `genotype` extra.
   # 0.6 the index-space guard (opengwas/ogquery#13): every index-taking read names the
   # space it was made in (`expect_space=`), and `digests.projected_arrays` (#521).
-  # 0.7 Genotype Store ploidy (opengwas/ogquery#21); 0.8 `array_differences`'
-  # `eaf_logit_tolerance` (opengwas/ogquery#24), the logit bound of an added cell (#522).
-  "ogquery>=0.8,<0.9",
+  # The 0.4.0 reader supplies CPRA, ALT orientation and integer dbSNP indexes (#525).
+  "ogquery>=0.10,<0.11",
   "numpy>=2.0,<2.5",
   "zarr>=3.4,<4",
   # 0.17 is the first numcodecs that locks Blosc's global context on decompress
@@ -72,7 +71,7 @@ dependencies = [
 # ogquery's reader. Both import pgenlib inside those paths only, so `import opengwasdb.ld` and
 # every LD Store read work without it; a build or a Genotype Store read without it raises
 # ogquery's `GenotypeExtraMissing`, naming `ogquery[genotype]`, which this extra installs.
-ld-build = ["ogquery[genotype]>=0.8,<0.9"]
+ld-build = ["ogquery[genotype]>=0.10,<0.11"]
 # Importing a producer's LD (Pan-UKB's LD matrices, opengwasdb.ld.build.importing).
 # ogld's extra also carried pyliftover, which is a dependency of the package
 # itself here (above), so the extra is lz4 alone.
@@ -95,7 +94,7 @@ dev = [
   "pyyaml>=6",
   "pytest-timeout>=2.3",
   "hypothesis>=6.100",
-  "ogquery[genotype]>=0.8,<0.9",
+  "ogquery[genotype]>=0.10,<0.11",
   "lz4>=4",
 ]
 
@@ -219,6 +218,7 @@ select = ["E", "F", "I", "UP", "B"]
 "opengwasdb/store_reader/analyses.py" = ["F401", "F403"]
 "opengwasdb/store_reader/arrays.py" = ["F401", "F403"]
 "opengwasdb/store_reader/assembly.py" = ["F401", "F403"]
+"opengwasdb/store_reader/cpra_sidecar.py" = ["F401", "F403"]
 "opengwasdb/store_reader/associations/__init__.py" = ["F401", "F403"]
 "opengwasdb/store_reader/associations/cells.py" = ["F401", "F403"]
 "opengwasdb/store_reader/associations/csr.py" = ["F401", "F403"]
@@ -313,11 +313,11 @@ platforms = ["linux-64"]
 # pip. Declaring it via conda too installs the same compiled extension twice
 # into one environment (see opengwasdb-stores' pixi.toml for the same note).
 opengwasdb = { path = ".", editable = true }
-# ogquery is on PyPI only; the editable install above would pull it in, but
+# ogquery is on PyPI, not conda; the editable install above would pull it in, but
 # naming it keeps the pin visible beside the conda dependencies (#475).
 # The `genotype` extra gives the dev and test environments pgenlib and threadpoolctl, which the
 # Test Panel's fixtures and every Genotype Store test need.
-ogquery = { version = ">=0.8,<0.9", extras = ["genotype"] }
+ogquery = { version = ">=0.10,<0.11", extras = ["genotype"] }
 
 [tool.pixi.dependencies]
 # zarr 3.4 requires python >=3.12 and numpy >=2 (#244); ogquery, the Store

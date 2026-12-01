@@ -49,7 +49,7 @@ def test_a_companion_copied_from_identical_metadata_cannot_change_rows(
     pointer = root_a["attributes"].pop("alid_mmap")
     del root_b["attributes"]["alid_mmap"]
     assert root_a == root_b, "only canonical content and the companion differ"
-    with patch.object(layout, "alid_companion", lambda root: None):
+    with patch.object(layout, "alid_companion", lambda root, names: None):
         canonical = StoreReader.open(b)
         assert canonical.rows_of(["22:200:A:C", "22:200:A:T"]).tolist() == [-1, 2]
         # Witness: the reader read the patched lookup and attached no companion, so this answer
@@ -263,7 +263,8 @@ def test_validation_rejects_self_consistent_wrong_rows(tmp_path: Path) -> None:
     republish(store, manifest)
     from opengwasdb.ld.store import layout
 
-    assert layout.alid_companion(zarr.open_group(store, mode="r")) is not None, (
+    root = zarr.open_group(store, mode="r")
+    assert layout.alid_companion(root, layout.SORTED_INDEX) is not None, (
         "integrity/content binding do not prove correspondence for a hand-forged generation"
     )
     findings = validate(store)
@@ -446,8 +447,8 @@ def test_a_source_change_during_derivation_names_the_store_generation_and_file(
     shutil.rmtree(store / "variants/alid_mmap")
     write = assembly._write_alid_payloads
 
-    def changing(root, partial):
-        count = write(root, partial)
+    def changing(root, partial, names):
+        count = write(root, partial, names)
         array = zarr.open_array(store / "variants/alid_index/row", mode="r+")
         array.attrs["changed"] = True
         return count
@@ -485,8 +486,8 @@ def test_a_noncanonical_builder_never_publishes_a_pointer(
         prior = (store / "zarr.json").read_bytes()
     build_payloads = assembly._write_alid_payloads
 
-    def corrupted(root, partial):
-        count = build_payloads(root, partial)
+    def corrupted(root, partial, names):
+        count = build_payloads(root, partial, names)
         payload = partial / "rows.i32le"
         rows = np.frombuffer(payload.read_bytes(), dtype="<i4").copy()
         assert len(set(rows)) == 3, "permutation must exchange real, distinct canonical rows"
@@ -546,11 +547,11 @@ def test_failed_publication_is_unpublished_and_restartable(
             raise OSError("publication interrupted")
         return real_write(path, raw)
 
-    def fail_payloads(root, partial):
+    def fail_payloads(root, partial, names):
         if stage == "keys.bin":
             (partial / "keys.bin").write_bytes(b"partial")
             raise OSError("publication interrupted")
-        return real_payloads(root, partial)
+        return real_payloads(root, partial, names)
 
     def fail_replace(source, destination):
         if stage == "replace":

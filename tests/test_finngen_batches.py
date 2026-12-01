@@ -165,6 +165,7 @@ def _rows(associations: list[ReaderAssociation]) -> dict[str, list[object]]:
             for a in associations
         ],
         "imputation_status": [a.imputation_score.status for a in associations],
+        "declared": [a.declared for a in associations],
     }
 
 
@@ -184,6 +185,11 @@ def _columns(batches: list[AssociationBatch]) -> dict[str, list[object]]:
         **{name: [_bits(float(v)) for v in joined(name)] for name in
            ("z", "se", "eaf", "imputation_score")},
         "imputation_status": joined("imputation_status"),
+        # Each row's own declaration, where the batch says one (#517).
+        "declared": [
+            value for batch in batches
+            for value in ([None] * len(batch) if batch.declared is None else batch.declared)
+        ],
     }
 
 

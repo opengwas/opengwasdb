@@ -114,10 +114,6 @@ def test_the_ruff_ignore_covers_the_re_exports_and_nothing_else() -> None:
 #: The two functions the wrapper overrides to default `query=`.
 OVERRIDDEN_DIGESTS = {"release_answers", "release_digests"}
 
-#: The splice proof's probes the engine adds beside the digests (ADR 0112 §8b, #521), which
-#: open a release with `query_store` as the overrides do. ogquery has none of them.
-ENGINE_PROBES = {"present_alids", "refused_analysis_ids"}
-
 
 def test_the_digests_default_to_query_store_and_nothing_else_knows_it() -> None:
     from ogquery import digests as theirs
@@ -131,6 +127,4 @@ def test_the_digests_default_to_query_store_and_nothing_else_knows_it() -> None:
     # Explicit exports: every name ogquery's `__all__` has is listed, so a name it adds is
     # missed here loudly, not silently dropped as a star import would not.
     assert set(theirs.__all__) - set(ours.__all__) == set()
-    assert not ENGINE_PROBES & set(dir(theirs))
-    added = OVERRIDDEN_DIGESTS | ENGINE_PROBES
-    assert not_the_same_object(ours, theirs, set(ours.__all__) - added) == []
+    assert not_the_same_object(ours, theirs, set(ours.__all__) - OVERRIDDEN_DIGESTS) == []

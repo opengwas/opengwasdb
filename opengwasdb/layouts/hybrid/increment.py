@@ -30,6 +30,7 @@ resemblance.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -55,10 +56,12 @@ from opengwasdb.store_reader.assembly import normalise_build
 from opengwasdb.store_reader.encoding.plan import EafEncoding, SeEncoding, StoreEncoding
 from opengwasdb.store_reader.format import (
     ALID_SIDECAR_FORMAT_VERSION,
+    CPRA_FORMAT_VERSION,
     UnsupportedFormatVersion,
 )
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.release import StoreRelease, release_arrays
+from opengwasdb.variants.dbsnp_build import dbsnp_input_paths
 
 __all__ = [
     "ATTESTABLE",
@@ -79,6 +82,12 @@ BUILD_INPUTS = "build_inputs"
 
 #: The provenance block an Increment build writes: the release it was built for.
 INCREMENT_OF = "increment_of"
+
+#: Native pin and attestation record carried from Increment build through Completion.
+INCREMENT_SOURCE = "increment_source"
+
+CPRA_FILE_PINS = ("variant_reference_sha256", "reference_panel_sha256", "dbsnp_inputs")
+CPRA_BUILD_PINS = (*CPRA_FILE_PINS, "cpra_normal_form", "dbsnp", "byte_genome_sha256")
 
 #: The rule sets that decide what a build admits, drops or stamps, by name and version.
 #: `admission` moves with every Admission rule, #410's assembly gaps and #325's lift
@@ -309,14 +318,94 @@ def pin_mismatches(
     return found
 
 
+def cpra_dbsnp_identity(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """The naming inputs, independent of release axis counts or paths (spec §4.0)."""
+    return {
+        "build": entry["build"],
+        "reference": entry["reference"],
+        "table": entry["table"],
+        "vcf_sha256": entry["vcf"]["sha256"],
+        "merged_sha256": entry["merged"]["sha256"],
+    }
+
+
+def _sha256_digest(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _cpra_source_pins(
+    root: StoreRelease, record: Mapping[str, Any] | None, fingerprint: Mapping[str, Any],
+) -> SourcePins:
+    if not isinstance(record, Mapping):
+        raise PinError("a format 0.4.0 Increment requires a CPRA --source-record")
+    manifest = root.manifest
+    provenance = manifest.provenance
+    completion = provenance.get("completion", {})
+    digest = completion.get("ld_panel_digest")
+    dense = root.dense_component().manifest.provenance.get("completion", {})
+    ancestry = completion.get("ancestry")
+    if (not _sha256_digest(digest) or digest != dense.get("ld_panel_digest")
+            or not ancestry or ancestry != dense.get("ancestry")):
+        raise PinError("SOURCE's root and Dense Completion must pin the same LD panel and ancestry")
+    byte_sha = provenance.get("reference_sequence", {}).get("sha256")
+    if not _sha256_digest(byte_sha):
+        raise PinError("SOURCE's Reference Sequence must pin its Byte Genome SHA-256")
+    if provenance.get("admission", {}).get("rules") != ADMISSION_RULES:
+        raise PinError("SOURCE's CPRA Admission rules differ from this writer's rules")
+    mirrors = {
+        "format_version": CPRA_FORMAT_VERSION,
+        "store_id": manifest.store_id,
+        "release_id": manifest.release_id,
+        "source_fingerprint": dict(fingerprint),
+        "cpra_normal_form": manifest.cpra_normal_form_entry,
+        "dbsnp": cpra_dbsnp_identity(provenance["dbsnp"]),
+        "ld_panel_digest": digest,
+    }
+    for key, value in mirrors.items():
+        if record.get(key) != value:
+            raise PinError(f"CPRA --source-record {key} differs from SOURCE")
+    if not record.get("evidence"):
+        raise PinError("CPRA --source-record must name the accepted evidence")
+    attribution = _attestation_identity(record)
+    if record.get("source_assembly") != manifest.reference_assembly:
+        raise PinError("CPRA --source-record source_assembly differs from SOURCE assembly")
+    for name in ("variant_reference", "reference_panel"):
+        key = f"{name}_sha256"
+        value = record.get(key)
+        if key not in record or (value is not None and not _sha256_digest(value)):
+            raise PinError(f"CPRA --source-record must give {key} as SHA-256 or explicit null")
+        if (name == "variant_reference" or name in provenance) and (
+            bool(provenance.get(name)) != (value is not None)
+        ):
+            raise PinError(f"CPRA --source-record {key} contradicts SOURCE's {name} declaration")
+    files = record.get("dbsnp_inputs")
+    if (not isinstance(files, Mapping) or files.keys() != dbsnp_input_paths(Path(".")).keys()
+            or not all(_sha256_digest(value) for value in files.values())):
+        raise PinError("CPRA --source-record dbsnp_inputs must pin every consumed dbSNP file")
+    recorded = provenance.get(BUILD_INPUTS, {})
+    for key in CPRA_FILE_PINS:
+        if key in recorded and recorded[key] != record[key]:
+            raise PinError(f"CPRA --source-record {key} differs from SOURCE's build_inputs")
+    attested = {key: record[key] for key in (*CPRA_FILE_PINS, "source_assembly")}
+    return SourcePins({
+        **mirrors, **attested, "byte_genome_sha256": byte_sha, "ld_ancestry": ancestry,
+        "source_assembly": normalise_build(record["source_assembly"]),
+    }, {**mirrors, **attested, **attribution})
+
+
 #: The Hybrid root formats that share splice's identity and sign rules (ADR 0112 §11).
 SPLICE_FORMAT_VERSIONS = (ALID_SIDECAR_FORMAT_VERSION, COLLISION_RECORD_FORMAT_VERSION)
 
 
-def require_splice_formats(root: StoreRelease) -> None:
-    """Splice only joins the two implemented 0.3 stamps on the same Variant Axis format."""
+def require_splice_formats(root: StoreRelease, *, cpra_drop_plan: bool = False) -> None:
+    """Check the root and component stamps before reading splice inputs.
+
+    CPRA is opt-in for paths equipped to use its key and sign rules (ADR 0112 §11).
+    """
     version = root.manifest.format_version
-    if version not in SPLICE_FORMAT_VERSIONS:
+    if version not in SPLICE_FORMAT_VERSIONS and not (
+        cpra_drop_plan and version == CPRA_FORMAT_VERSION
+    ):
         raise PinError(
             f"{root.manifest_path}: format_version {version}; splice supports "
             f"{' or '.join(SPLICE_FORMAT_VERSIONS)} (ADR 0112 §11)"
@@ -350,12 +439,16 @@ class IncrementTarget:
     #: SOURCE's content fingerprint when the build opened it (`release_fingerprint`): a
     #: checkpoint records it, so a resume refuses another release at the same path.
     fingerprint: Mapping[str, Any] | None = None
+    format_version: str = ALID_SIDECAR_FORMAT_VERSION
 
     @classmethod
-    def open(cls, path: str | Path, record: Mapping[str, Any] | None = None) -> IncrementTarget:
+    def open(
+        cls, path: str | Path, record: Mapping[str, Any] | None = None, *,
+        cpra: bool | None = None,
+    ) -> IncrementTarget:
         """SOURCE, after refusing anything but a supported Reference-Completed Hybrid
-        and a pin neither its record nor `record` anchors. The LD panel is the
-        completion's to pin, so it is checked at the splice, not here."""
+        or a pin neither its manifest nor `record` anchors. For CPRA, the
+        attested LD panel must agree with both SOURCE manifests."""
         root = open_store(Path(path).resolve())
         manifest = root.manifest
         if (manifest.primary_layout.value, manifest.completion_state.value) != (
@@ -366,20 +459,30 @@ class IncrementTarget:
                 f"{manifest.primary_layout.value} release; an Increment is built for a "
                 "Reference-Completed Hybrid only (ADR 0112 §1)"
             )
-        require_splice_formats(root)
-        try:
-            recorded(root)
-        except CollisionRecordError as exc:
-            raise PinError(str(exc)) from exc
+        is_cpra = manifest.format_version == CPRA_FORMAT_VERSION
+        if cpra is not None and cpra != is_cpra:
+            raise PinError(
+                f"--increment-of {root.path}: a build cannot cross the ALID and CPRA series "
+                f"(SOURCE is format {manifest.format_version})"
+            )
+        require_splice_formats(root, cpra_drop_plan=is_cpra)
         provenance = manifest.provenance
+        fingerprint = release_fingerprint(root.path)
+        if is_cpra:
+            pins = _cpra_source_pins(root, record, fingerprint)
+        else:
+            try:
+                recorded(root)
+            except CollisionRecordError as exc:
+                raise PinError(str(exc)) from exc
+            pins = source_pins(provenance, record, keys=(*PINNED, "source_assembly"),
+                               ids=_ids(root))
         return cls(
             path=root.path, store_id=manifest.store_id, release_id=manifest.release_id,
-            pins=source_pins(provenance, record, keys=(*PINNED, "source_assembly"),
-                             ids=_ids(root)),
-            encoding=manifest.encoding, provenance=provenance,
+            pins=pins, encoding=manifest.encoding, provenance=provenance,
             reference_assembly=manifest.reference_assembly,
             association_coverage=manifest.association_coverage.value, record=record,
-            fingerprint=release_fingerprint(root.path),
+            fingerprint=fingerprint, format_version=manifest.format_version,
         )
 
     def as_record(self) -> dict[str, Any]:
@@ -416,7 +519,10 @@ class IncrementTarget:
     ) -> list[str]:
         """Every pin the build's own `build_inputs` (less what only its end knows) and
         `settings` do not share with SOURCE: the §3 table's build-time rows."""
-        found = pin_mismatches(self.pins, inputs, reference_assembly=self.reference_assembly)
+        keys = CPRA_BUILD_PINS if self.format_version == CPRA_FORMAT_VERSION else PINNED
+        found = pin_mismatches(
+            self.pins, inputs, reference_assembly=self.reference_assembly, keys=keys,
+        )
         held = {
             "chain_file": self.provenance.get("chain_file"),
             "association_coverage": self.association_coverage,

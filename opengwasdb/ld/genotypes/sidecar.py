@@ -12,7 +12,7 @@ import zarr
 from ogquery.ld.format import InputError, Provenance
 from ogquery.ld.genotypes.adjust import Block
 from ogquery.ld.genotypes.layout import ARRAYS, KEY, VERSION
-from ogquery.ld.store.tables import Variants
+from ogquery.ld.store.tables import CpraVariants, VariantRows
 
 from opengwasdb.ld.format import REncoding, Sourced
 from opengwasdb.ld.format.geometry import chromosome_ranges
@@ -22,7 +22,7 @@ from opengwasdb.ld.store import layout
 from opengwasdb.ld.store.assembly import (
     Cutter,
     Tally,
-    derive_alid_index,
+    derive_key_index,
     derive_variant_companion,
     provenance,
 )
@@ -40,7 +40,7 @@ class SidecarWriter:
     def __init__(
         self,
         root: Path,
-        variants: Variants,
+        variants: VariantRows,
         cov: Covariates,
         encoding: REncoding,
         *,
@@ -60,6 +60,7 @@ class SidecarWriter:
             t_partner=t_partner,
         )
         self.root = write_variant_table(root, variants, ranges)
+        self.index = layout.index_names(isinstance(variants, CpraVariants))
         self.root.create_group("genotypes")
         self.count = len(variants.position)
         shapes = {
@@ -101,20 +102,22 @@ class SidecarWriter:
             }
         group = self.root["variants"]
         assert isinstance(group, zarr.Group)
-        left = derive_alid_index(group, group.create_group("alid_index"))
+        names = self.index
+        left = derive_key_index(group, group.create_group(names.index.split("/")[-1]), names)
         made: dict[str, Any] = dict(
-            provenance(sourced, self.cutter, self.count, Tally(), alids_left_out=left)
+            provenance(sourced, self.cutter, self.count, Tally(), names=names, left_out=left)
         )
         made.update(
             {
-                "format_version": VERSION,
+                # 0.2.0 holds CPRA keys and records their form; a sorted table is 0.1.0's.
+                "format_version": VERSION if "cpra_normal_form" in made else "0.1.0",
                 "filesets": filesets,
                 "inputs": inputs,
                 "arrays": descriptors,
             }
         )
         # Counts describe materialised data only; no fictitious zero count of measured pairs.
-        made["counts"] = {"alids_left_out": left}
+        made["counts"] = {names.left_out: left}
         findings = validate_sidecar(self.path, self.root, made)
         if any(findings.values()):
             raise ValidationFailed(findings)

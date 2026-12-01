@@ -38,6 +38,7 @@ from opengwasdb.validation.rule import Check, Kind, Rule, Target
 from opengwasdb.validation.rules.release import REQUIRED
 from opengwasdb.validation.rules.variants import representative_variant_indices
 from opengwasdb.validation.scans import release_rows
+from opengwasdb.variants.axis import alid_record
 
 #: The rule every rule reading the Dense Component's place in the shared space runs after.
 DENSE_TO_SHARED = "hybrid.dense_to_shared"
@@ -95,7 +96,8 @@ def plan(target: Target) -> Iterator[str]:
 
 
 def component_format(target: Target) -> Iterator[str]:
-    """The 0.3 Hybrid's Dense Component has the shared-axis format (spec §16)."""
+    """The Dense Component has the format its Hybrid root shares its Variant Axis with
+    (spec §16)."""
     try:
         check_hybrid_component_format(target.store, component(target).store)
     except UnsupportedFormatVersion as exc:
@@ -142,7 +144,7 @@ def _alids(axis: AnyVariantAxis, rows: list[int]) -> list[str | None]:
     series, from the ALID sidecar on 0.3.0, whose Store Reader reads no table (#469)."""
     if axis.reads_table:
         records = [axis.by_index(row, expect_space=axis.index_space) for row in rows]
-        return [None if record is None else record.alid for record in records]
+        return [None if record is None else alid_record(record).alid for record in records]
     alids: list[str | None] = axis.alid_index.alids(
         np.asarray(rows, dtype=np.int64), expect_space=axis.index_space
     ).tolist()

@@ -1,10 +1,13 @@
 """Variant Reference extraction: a lifted union, frozen as an artifact (issue #187).
 
-`extract_variant_reference` runs Pass 1 over a build's sources and writes the
-routing a `LiftedUnion` would build -- each ALID with its source keys and its
-first-named rsid -- as the ``*.variant-ref.tsv.gz`` artifact a single-pass
-build reads back as a `FromReference` authority. It shares Pass 1's union core
-and never holds the union: on an all-hg38 union each final window shard is
+`extract_variant_reference` freezes a `LiftedUnion` as the ``*.variant-ref.tsv.gz``
+artifact a single-pass build reads back as a `FromReference` authority. Version 2
+uses the build's CPRA settlement and groups by the final key after normalisation,
+which can shift a site outside its source window. It records source-effect
+orientation for each route.
+
+Version 1 records each ALID with its source keys and first-named rsid. On an
+all-hg38 union each final window shard is
 compressed into its own gzip member by a worker (issue #196); otherwise each
 pre-lift window is lifted in a worker, re-bucketed by post-lift window, merged
 and compressed (issue #197). The members concatenate in genomic order behind
@@ -40,23 +43,30 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
+from itertools import chain
 from pathlib import Path
+from stat import S_IMODE
 from types import MappingProxyType
 from typing import NamedTuple, TypeVar
 
-from opengwasdb.build.liftover import LiftoverFailureError, lifted_rows, statistics_swap
-from opengwasdb.build.ordered_pool import fork_pool
+from opengwasdb.build.cpra_build import open_cpra_build
+from opengwasdb.build.liftover import LiftBatch, LiftoverFailureError, lift_batch, statistics_swap
+from opengwasdb.build.ordered_pool import ordered_map
+from opengwasdb.readers.orientation import flipped_for_alt
 from opengwasdb.readers.registry import SourceSpec, open_source
 from opengwasdb.variants.axis import alid_sort_key
+from opengwasdb.variants.cpra import CpraGenome
 from opengwasdb.variants.normalise import canonical_alid
-from opengwasdb.variants.reference import ARTIFACT_HEADER, artifact_line
+from opengwasdb.variants.reference import ARTIFACT_HEADER, CPRA_ARTIFACT_HEADER, artifact_line
+from opengwasdb.variants.routing.cpra import CpraSettlement, SiteDeclarations, settle_placement
 from opengwasdb.variants.routing.keys import SourceKey, raw_site_key, routing_key
 from opengwasdb.variants.routing.lift import (
     DroppedSource,
-    LiftedAwayReason,
+    LiftCollisions,
     collided_sites,
     cross_assembly_collisions,
     find_lift_collisions,
@@ -64,6 +74,7 @@ from opengwasdb.variants.routing.lift import (
     split_lifted,
 )
 from opengwasdb.variants.routing.names import refuse_disputed_names
+from opengwasdb.variants.routing.route import target_cpra
 from opengwasdb.variants.routing.union import (
     Pass1Stats,
     ReaderFactory,
@@ -71,14 +82,16 @@ from opengwasdb.variants.routing.union import (
     UnionOptions,
     WindowShards,
     consume_shards,
+    iter_declared_shard,
     iter_shard,
+    off_sequence_sites,
 )
 from opengwasdb.variants.windows import WindowKey, window_key, window_size_bp
 
 log = logging.getLogger(__name__)
 
 #: The empty `_bucket_lifted_records` ``away``.
-NO_LIFTED_SITES: Mapping[SourceKey, LiftedAwayReason] = MappingProxyType({})
+NO_LIFTED_SITES: Mapping[SourceKey, str] = MappingProxyType({})
 
 
 #: What extraction's refusal of a disputed name calls it.
@@ -177,7 +190,7 @@ class _StagedWindow:
     failures: int
     collisions: int
     reoriented: int
-    away: Counter[LiftedAwayReason] = field(default_factory=Counter)
+    away: Counter[str] = field(default_factory=Counter)
 
 
 @dataclass(frozen=True)
@@ -205,6 +218,20 @@ class _LiftMergeTask:
     member_path: str
 
 
+@dataclass(frozen=True)
+class _CpraStageTask:
+    sub_shards: tuple[str, ...]
+    prefix: Path
+    size_bp: int
+
+
+@dataclass(frozen=True)
+class _SettledWindow:
+    buckets: tuple[_LiftedBucket, ...]
+    dropped: tuple[DroppedSource, ...]
+    unformed: int
+
+
 def extract_variant_reference(
     sources: Sequence[SourceSpec],
     output_path: str | Path,
@@ -214,17 +241,14 @@ def extract_variant_reference(
     n_workers: int = 1,
     union: UnionOptions | None = None,
     readers: ReaderFactory = open_source,
+    byte_genome: str | Path | None = None,
 ) -> VariantReferenceExtraction:
     """Freeze the sources' lifted union as a ``*.variant-ref.tsv.gz`` artifact.
 
-    The standalone form of Pass 1 (issue #187): every source is read once, hg19
-    sites are lifted to GRCh38, and the union -- each ALID with its source keys
-    and first-named rsid, by the rules a `LiftedUnion` routing follows -- is
-    written as the artifact ``--variant-reference`` reads back as a
-    `FromReference` authority, so the two-stage Store matches the one-command
-    build. The union is never held in memory: each window is written by a
-    worker and the members are concatenated in genomic order (issues
-    #196/#197).
+    The standalone form of Pass 1 (issue #187). With ``byte_genome``, use a
+    verified Byte Genome and group the settled union by CPRA for a version-2
+    artifact. Version 1 writes each window in a worker and concatenates the
+    members in genomic order (issues #196/#197).
 
     ``union`` shapes the windowed tree-reduce and never changes the artifact
     (issues #188, #194); an unusable value fails before any source is read.
@@ -245,6 +269,8 @@ def extract_variant_reference(
         Pass1Stats(),
         readers,
     )
+    if byte_genome is not None:
+        return run.write_cpra(byte_genome, chain_file, failure_threshold)
     if all(source.assembly == "hg38" for source in sources):
         # Already GRCh38: per-window compression, then ordered concatenation.
         return run.write(
@@ -274,8 +300,30 @@ class _Extraction:
     stats: Pass1Stats
     readers: ReaderFactory
 
+    def write_cpra(
+        self, byte_genome: str | Path, chain_file: str | Path | None, failure_threshold: float,
+    ) -> VariantReferenceExtraction:
+        # A prefix ending at a member boundary is a readable but incomplete reference.
+        # A private directory on the destination filesystem keeps it out of view until rename.
+        out = _streaming_output_path(self.output_path.resolve())
+        with tempfile.TemporaryDirectory(dir=out.parent, prefix=".variantref.") as work:
+            staged = Path(work) / out.name
+            with closing(open_cpra_build(byte_genome).genome) as genome:
+                result = self.write(partial(
+                    _write_lifted_streaming_artifact,
+                    output_path=staged, n_workers=self.n_workers,
+                    window_size_mb=self.union.window_size_mb,
+                    chain_file=chain_file, liftover_failure_threshold=failure_threshold,
+                    genome=genome,
+                ), require_declarations=True)
+            with suppress(FileNotFoundError):
+                staged.chmod(S_IMODE(out.stat().st_mode))
+            staged.replace(out)
+        return result
+
     def write(
-        self, consume: Callable[[WindowShards], _StreamedArtifact]
+        self, consume: Callable[[WindowShards], _StreamedArtifact],
+        *, require_declarations: bool = False,
     ) -> VariantReferenceExtraction:
         """Run the union core and hand its shards to a streaming writer.
 
@@ -289,10 +337,13 @@ class _Extraction:
             options=self.union,
             stats=self.stats,
             readers=self.readers,
+            require_declarations=require_declarations,
         )
         if streamed.n_variants == 0:
             raise EmptyReferenceError("the sources yielded no hg38 variants to reference")
-        stats = self.stats
+        return self.result(streamed, self.stats)
+
+    def result(self, streamed: _StreamedArtifact, stats: Pass1Stats) -> VariantReferenceExtraction:
         return VariantReferenceExtraction(
             output_path=self.output_path,
             n_variants=streamed.n_variants,
@@ -314,6 +365,8 @@ def _write_member(
     rsid_by_alid: Mapping[str, str],
     source_keys_by_alid: Mapping[str, list[str]],
     reoriented_by_alid: Mapping[str, list[str]],
+    *,
+    cpras: bool = False,
 ) -> None:
     """Write one window's ALIDs, sorted by ``alid_sort_key``, as a gzip member."""
     with gzip.open(member_path, "wt", encoding="utf-8") as handle:
@@ -322,7 +375,9 @@ def _write_member(
             source_keys.sort()
             reoriented = sorted(reoriented_by_alid.get(alid, ()))
             handle.write(
-                artifact_line(alid, source_keys, rsid_by_alid.get(alid, ""), reoriented)
+                artifact_line(
+                    alid, source_keys, rsid_by_alid.get(alid, ""), reoriented, cpras=cpras,
+                )
             )
 
 
@@ -368,9 +423,7 @@ def _run_pooled(tasks: Sequence[_T], worker: Callable[[_T], _R], n_workers: int)
     workers = min(n_workers, len(tasks))
     if workers <= 1:
         return [worker(task) for task in tasks]
-    with fork_pool(workers) as pool:
-        futures = [pool.submit(worker, task) for task in tasks]
-        return [future.result() for future in futures]
+    return list(ordered_map(worker, tasks, workers))
 
 
 def _concatenate_window_members(
@@ -391,7 +444,8 @@ def _streaming_output_path(output_path: str | Path) -> Path:
 
 
 def _finish_members(
-    out: Path, artifacts: Sequence[_WindowArtifact], write_start: float
+    out: Path, artifacts: Sequence[_WindowArtifact], write_start: float,
+    *, cpras: bool = False, lift_collisions: tuple[DroppedSource, ...] = (),
 ) -> _StreamedArtifact:
     """Write the header member, append the window members, summarise the counts.
 
@@ -399,20 +453,23 @@ def _finish_members(
     an empty reference, indistinguishable from a real answer, and the caller's
     ``n_variants == 0`` guard must see no artifact on disk (issue #197 review).
     """
-    dropped = tuple(source for artifact in artifacts for source in artifact.lift_collisions)
-    if not any(artifact.n_alids for artifact in artifacts):
-        # A window may hold only sites written nowhere (a lift collision's), so the
-        # members, not their number, say whether there is anything to reference.
-        return _StreamedArtifact(0, 0, 0, time.monotonic() - write_start, dropped)
-    with gzip.open(out, "wt", encoding="utf-8") as handle:
-        handle.write(ARTIFACT_HEADER)
-    _concatenate_window_members(out, artifacts)
+    dropped = list(lift_collisions)
+    n_variants = n_keys = n_rsids = 0
+    for artifact in artifacts:
+        n_variants += artifact.n_alids
+        n_keys += artifact.n_source_keys
+        n_rsids += artifact.n_rsids
+        dropped.extend(artifact.lift_collisions)
+    if n_variants:
+        with gzip.open(out, "wt", encoding="utf-8") as handle:
+            handle.write(CPRA_ARTIFACT_HEADER if cpras else ARTIFACT_HEADER)
+        _concatenate_window_members(out, artifacts)
     return _StreamedArtifact(
-        n_variants=sum(artifact.n_alids for artifact in artifacts),
-        n_source_keys=sum(artifact.n_source_keys for artifact in artifacts),
-        n_rsids=sum(artifact.n_rsids for artifact in artifacts),
+        n_variants=n_variants,
+        n_source_keys=n_keys,
+        n_rsids=n_rsids,
         write_seconds=time.monotonic() - write_start,
-        lift_collisions=dropped,
+        lift_collisions=tuple(dropped),
     )
 
 
@@ -460,32 +517,34 @@ class _RecordKind(Enum):
 
 
 def _lifted_line(
-    rank: tuple[int, int],
-    pre_site: tuple[str, int, str, str],
+    source: _SourceRecord,
+    pre_site: SourceKey,
     alid: str,
     reoriented: bool,
-    rsid: str,
     kind: _RecordKind = _RecordKind.NATIVE,
 ) -> str:
     """One intermediate record: rank, pre-lift site, post-lift ALID, whether the
     lift re-oriented the site, its rsid, and its kind."""
-    chunk, spill = rank
+    chunk, spill = source.rank
     chrom, pos, ref, alt = pre_site
     return (
-        f"{chunk}\t{spill}\t{chrom}\t{pos}\t{ref}\t{alt}\t{alid}\t{int(reoriented)}\t{rsid}"
-        f"\t{kind.value}\n"
+        f"{chunk}\t{spill}\t{chrom}\t{pos}\t{ref}\t{alt}\t{alid}\t{int(reoriented)}"
+        f"\t{source.rsid}\t{kind.value}\t{source.declarations}\n"
     )
+
+
+class _SourceRecord(NamedTuple):
+    rank: tuple[int, int]
+    rsid: str
+    declarations: int
 
 
 def _read_assembly_records(
     shards: Sequence[tuple[str, str, int, int]],
-) -> tuple[
-    dict[tuple[str, int, str, str], tuple[tuple[int, int], str]],
-    dict[tuple[str, int, str, str], tuple[tuple[int, int], str]],
-]:
+) -> tuple[dict[SourceKey, _SourceRecord], dict[SourceKey, _SourceRecord]]:
     """Read one pre-lift window's final shards into per-assembly site records."""
-    hg38_records: dict[tuple[str, int, str, str], tuple[tuple[int, int], str]] = {}
-    hg19_records: dict[tuple[str, int, str, str], tuple[tuple[int, int], str]] = {}
+    hg38_records: dict[SourceKey, _SourceRecord] = {}
+    hg19_records: dict[SourceKey, _SourceRecord] = {}
     for assembly, path, chunk, spill in shards:
         if assembly == "hg38":
             target = hg38_records
@@ -493,9 +552,8 @@ def _read_assembly_records(
             target = hg19_records
         else:
             raise ValueError(f"unhandled source_assembly value {assembly!r} in window shards")
-        rank = (chunk, spill)
-        for site, rsid in iter_shard(Path(path)):
-            target[site] = (rank, rsid)
+        for site, rsid, bits, _ranks in iter_declared_shard(Path(path)):
+            target[site] = _SourceRecord((chunk, spill), rsid, bits)
     return hg38_records, hg19_records
 
 
@@ -507,16 +565,16 @@ class _Buckets(NamedTuple):
     buckets: dict[WindowKey, list[str]]
     collisions: int
     reoriented: int
-    away: Counter[LiftedAwayReason]
+    away: Counter[str]
 
 
 def _bucket_lifted_records(
-    hg38_records: Mapping[tuple[str, int, str, str], tuple[tuple[int, int], str]],
-    hg19_records: Mapping[tuple[str, int, str, str], tuple[tuple[int, int], str]],
-    lifted: Mapping[tuple[str, int, str, str], str],
+    hg38_records: Mapping[SourceKey, _SourceRecord],
+    hg19_records: Mapping[SourceKey, _SourceRecord],
+    lifted: Mapping[SourceKey, str],
     reoriented: AbstractSet[SourceKey],
     size_bp: int,
-    away: Mapping[SourceKey, LiftedAwayReason] = NO_LIFTED_SITES,
+    away: Mapping[SourceKey, str] = NO_LIFTED_SITES,
 ) -> _Buckets:
     """Drop cross-assembly ambiguous tuples, then bucket survivors by post-lift window.
 
@@ -537,13 +595,13 @@ def _bucket_lifted_records(
     buckets: dict[WindowKey, list[str]] = {}
     n_reoriented = 0
     n_away = _left_out(away, collisions)
-    for site, (rank, rsid) in hg38_records.items():
+    for site, source in hg38_records.items():
         if site in collisions:
             continue
         buckets.setdefault(window_key(site[0], site[1], size_bp), []).append(
-            _lifted_line(rank, site, canonical_alid(*site), False, rsid)
+            _lifted_line(source, site, canonical_alid(*site), False)
         )
-    for site, (rank, rsid) in hg19_records.items():
+    for site, source in hg19_records.items():
         alid = lifted.get(site)
         if alid is None:
             continue
@@ -551,20 +609,20 @@ def _bucket_lifted_records(
         post_chrom, post_pos, _a1, _a2 = alid.split(":")
         n_reoriented += kind is _RecordKind.LIFTED and site in reoriented
         buckets.setdefault(window_key(post_chrom, int(post_pos), size_bp), []).append(
-            _lifted_line(rank, site, alid, site in reoriented, rsid, kind)
+            _lifted_line(source, site, alid, site in reoriented, kind)
         )
     return _Buckets(buckets, n_tuples, n_reoriented, n_away)
 
 
 def _left_out(
-    away: Mapping[SourceKey, LiftedAwayReason], collisions: AbstractSet[SourceKey]
-) -> Counter[LiftedAwayReason]:
+    away: Mapping[SourceKey, str], collisions: AbstractSet[SourceKey]
+) -> Counter[str]:
     """How many of ``away`` are left out, by reason: those not already dropped as
     spelling an identity both assemblies declare."""
     return Counter(reason for site, reason in away.items() if site not in collisions)
 
 
-def _log_lifted_away(counts: Counter[LiftedAwayReason]) -> None:
+def _log_lifted_away(counts: Counter[str]) -> None:
     """Say how many source keys the lift placed where no Store row can be, by reason,
     which the Variant Reference leaves out."""
     if counts:
@@ -589,7 +647,7 @@ def _colliding_sites(
     }
 
 
-def _stage_liftover_window(task: _LiftStageTask) -> _StagedWindow:
+def _stage_liftover_window(genome: CpraGenome | None, task: _LiftStageTask) -> _StagedWindow:
     """Lift one pre-lift window and re-bucket the survivors by post-lift window.
 
     Both assemblies' final shards are read once, the hg19 rows are lifted with a
@@ -600,27 +658,41 @@ def _stage_liftover_window(task: _LiftStageTask) -> _StagedWindow:
     counted; only bucket paths and counts cross back (issues #197, #354).
     """
     hg38_records, hg19_records = _read_assembly_records(task.shards)
-    rows, attempts, failures = lifted_rows(
-        hg19_records, chain_file=task.chain_file, from_build="hg19", to_build="hg38"
-    )
-    split = split_lifted(rows)
+    if genome is not None:
+        for site in off_sequence_sites(hg38_records.keys()):
+            del hg38_records[site]
+    batch = lift_batch(
+        hg19_records, chain_file=task.chain_file, from_build="hg19", to_build="hg38",
+        sequence=genome,
+    ) if hg19_records else LiftBatch({}, 0, 0, {})
+    split = split_lifted(batch.rows)
     lifted = {key: row.alid for key, row in split.primary.items()}
     reoriented = {key for key, row in split.primary.items() if statistics_swap(key, row)}
     bucketed = _bucket_lifted_records(
-        hg38_records, hg19_records, lifted, reoriented, task.size_bp, split.away
+        hg38_records, hg19_records, lifted, reoriented, task.size_bp,
+        {**split.away, **batch.dropped},
     )
-    buckets = bucketed.buckets
-    members_dir = Path(task.members_dir)
+    shards = _write_bucket_shards(
+        bucketed.buckets, Path(task.members_dir) / f"{task.index:06d}.lift",
+    )
+    for _, path, _, _ in task.shards:
+        Path(path).unlink()
+    return _StagedWindow(
+        shards, batch.attempts, batch.failures, bucketed.collisions, bucketed.reoriented,
+        bucketed.away,
+    )
+
+
+def _write_bucket_shards(
+    buckets: Mapping[WindowKey, list[str]], prefix: Path,
+) -> tuple[_LiftedBucket, ...]:
     specs: list[_LiftedBucket] = []
     for index, (post_window, lines) in enumerate(buckets.items()):
-        sub_shard_path = members_dir / f"{task.index:06d}.{index:03d}.lift.tsv"
+        sub_shard_path = Path(f"{prefix}.{index:03d}.tsv")
         with open(sub_shard_path, "w", encoding="utf-8") as handle:
             handle.writelines(lines)
         specs.append(_LiftedBucket(post_window, sub_shard_path))
-    return _StagedWindow(
-        tuple(specs), attempts, failures, bucketed.collisions, bucketed.reoriented,
-        bucketed.away,
-    )
+    return tuple(specs)
 
 
 class _LiftedRecord(NamedTuple):
@@ -636,6 +708,7 @@ class _LiftedRecord(NamedTuple):
     reoriented: bool
     rsid: str
     kind: _RecordKind
+    declarations: int
 
     @property
     def order(self) -> tuple[int, int, SourceKey]:
@@ -649,7 +722,7 @@ def _read_lifted_records(paths: Sequence[str]) -> list[_LiftedRecord]:
     for path in paths:
         with open(path, encoding="utf-8") as handle:
             for line in handle:
-                chunk, spill, chrom, pos, ref, alt, alid, reoriented, rsid, kind = (
+                chunk, spill, chrom, pos, ref, alt, alid, reoriented, rsid, kind, bits = (
                     line.rstrip("\n").split("\t")
                 )
                 records.append(
@@ -661,6 +734,7 @@ def _read_lifted_records(paths: Sequence[str]) -> list[_LiftedRecord]:
                         reoriented == "1",
                         rsid,
                         _RecordKind(kind),
+                        int(bits),
                     )
                 )
     return records
@@ -714,19 +788,90 @@ def _without_lift_collisions(
     A partner record -- a lifted site the both-assemblies rule dropped -- collides
     like any lifted site and is never written itself."""
     ordered = sorted(records, key=lambda record: record.order)
-    collided = collided_sites(
-        find_lift_collisions(
-            {r.site: r.alid for r in ordered if r.kind is not _RecordKind.NATIVE}
-        )
+    kept, collided, _groups = _split_lift_collisions(ordered)
+    return kept, tuple(DroppedSource(r.alid, raw_site_key(r.site), r.rsid) for r in collided)
+
+
+def _split_lift_collisions(
+    records: Sequence[_LiftedRecord],
+) -> tuple[list[_LiftedRecord], list[_LiftedRecord], LiftCollisions]:
+    groups = find_lift_collisions(
+        {r.site: r.alid for r in records if r.kind is not _RecordKind.NATIVE}
     )
+    collided = collided_sites(groups)
     kept: list[_LiftedRecord] = []
-    dropped: list[DroppedSource] = []
-    for record in ordered:
+    dropped: list[_LiftedRecord] = []
+    for record in records:
         if record.kind is not _RecordKind.NATIVE and record.site in collided:
-            dropped.append(DroppedSource(record.alid, raw_site_key(record.site), record.rsid))
+            dropped.append(record)
         elif record.kind is not _RecordKind.PARTNER:
             kept.append(record)
-    return kept, tuple(dropped)
+    return kept, dropped, groups
+
+
+def _settle_window(genome: CpraGenome, task: _CpraStageTask) -> _SettledWindow:
+    """Judge collisions at their lifted placements, then regroup by the normalised key."""
+    kept, collided, groups = _split_lift_collisions(_read_lifted_records(task.sub_shards))
+    placements: dict[SourceKey, str] = {}
+    lifted: set[SourceKey] = set()
+    swapped: set[SourceKey] = set()
+    declarations = SiteDeclarations()
+    for record in chain(kept, collided):
+        placements[record.site] = record.alid
+        declarations.note_bits(record.site, record.declarations)
+        if record.kind is not _RecordKind.NATIVE:
+            lifted.add(record.site)
+        if record.reoriented:
+            swapped.add(record.site)
+    settled = settle_placement(
+        placements, swapped, lifted=lifted, settlement=CpraSettlement(genome, declarations),
+    )
+    targets = {alid: target_cpra(alid, group, settled.lookup) for alid, group in groups.items()}
+    dropped = tuple(
+        DroppedSource(targets[r.alid], raw_site_key(r.site), r.rsid) for r in collided
+    )
+    buckets = _cpra_buckets(kept, settled.lookup, settled.effect_is_alt, task.size_bp)
+    shards = _write_bucket_shards(buckets, task.prefix)
+    for path in task.sub_shards:
+        Path(path).unlink()
+    return _SettledWindow(shards, dropped, len(settled.unformed))
+
+
+def _cpra_buckets(
+    records: Sequence[_LiftedRecord], lookup: Mapping[SourceKey, str],
+    effect_is_alt: Mapping[SourceKey, bool], size_bp: int,
+) -> dict[WindowKey, list[str]]:
+    buckets: dict[WindowKey, list[str]] = {}
+    for record in records:
+        cpra = lookup.get(record.site)
+        if cpra is None:
+            continue
+        chrom, pos, _ref, _alt = cpra.split(":")
+        flipped = flipped_for_alt(effect_is_alt[record.site])
+        buckets.setdefault(window_key(chrom, int(pos), size_bp), []).append(
+            f"{cpra}\t{raw_site_key(record.site)}\t{int(flipped)}\n"
+        )
+    return buckets
+
+
+def _compress_cpra_window(task: _LiftMergeTask) -> _WindowArtifact:
+    """A CPRA's normalized window receives all its spellings, including shifted indels."""
+    source_keys: dict[str, list[str]] = {}
+    reoriented: dict[str, list[str]] = {}
+    for path in task.sub_shards:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                cpra, key, flip = line.rstrip("\n").split("\t")
+                source_keys.setdefault(cpra, []).append(key)
+                if flip == "1":
+                    reoriented.setdefault(cpra, []).append(key)
+    _write_member(task.member_path, {}, source_keys, reoriented, cpras=True)
+    for path in task.sub_shards:
+        Path(path).unlink()
+    return _WindowArtifact(
+        task.window, Path(task.member_path), len(source_keys),
+        sum(len(keys) for keys in source_keys.values()), 0,
+    )
 
 
 def _stage_all_windows(
@@ -735,6 +880,7 @@ def _stage_all_windows(
     n_workers: int,
     chain_file: str | None,
     work_dir: str,
+    genome: CpraGenome | None,
 ) -> list[_StagedWindow]:
     """Step A: one lift-and-rebucket task per pre-lift window, in parallel."""
     by_window: dict[WindowKey, list[tuple[str, str, int, int]]] = {}
@@ -753,7 +899,9 @@ def _stage_all_windows(
         )
         for index, (window, specs) in enumerate(sorted(by_window.items()))
     ]
-    return _run_pooled(tasks, _stage_liftover_window, n_workers)
+    return list(ordered_map(
+        _stage_liftover_window, tasks, min(n_workers, len(tasks)), shared=genome,
+    ))
 
 
 def _enforce_liftover_threshold(staged: Sequence[_StagedWindow], threshold: float) -> None:
@@ -781,19 +929,46 @@ def _merge_lifted_windows(
     staged: Sequence[_StagedWindow], n_workers: int, work_dir: str
 ) -> list[_WindowArtifact]:
     """Step B: merge each post-lift window's sub-shards and compress it."""
+    tasks = _member_tasks(_bucket_paths(staged), work_dir)
+    return _run_pooled(tasks, _compress_lifted_window, n_workers)
+
+
+def _bucket_paths(
+    staged: Sequence[_StagedWindow | _SettledWindow],
+) -> dict[WindowKey, list[str]]:
     buckets_by_post: dict[WindowKey, list[str]] = {}
     for stage in staged:
         for bucket in stage.buckets:
             buckets_by_post.setdefault(bucket.post_window, []).append(str(bucket.path))
-    tasks = [
+    return buckets_by_post
+
+
+def _member_tasks(
+    paths_by_window: Mapping[WindowKey, list[str]], work_dir: str,
+) -> list[_LiftMergeTask]:
+    return [
         _LiftMergeTask(
             window=window,
             sub_shards=tuple(paths),
             member_path=str(Path(work_dir) / f"member.{index:06d}.tsv.gz"),
         )
-        for index, (window, paths) in enumerate(sorted(buckets_by_post.items()))
+        for index, (window, paths) in enumerate(sorted(paths_by_window.items()))
     ]
-    return _run_pooled(tasks, _compress_lifted_window, n_workers)
+
+
+def _write_cpra_members(
+    staged: Sequence[_StagedWindow], genome: CpraGenome, n_workers: int,
+    work_dir: str, size_bp: int,
+) -> tuple[list[_WindowArtifact], tuple[DroppedSource, ...]]:
+    tasks = [
+        _CpraStageTask(tuple(paths), Path(work_dir) / f"{index:06d}.cpra", size_bp)
+        for index, (_window, paths) in enumerate(sorted(_bucket_paths(staged).items()))
+    ]
+    settled = list(ordered_map(_settle_window, tasks, min(n_workers, len(tasks)), shared=genome))
+    log.info("CPRA settlement left %d sites without a CPRA", sum(s.unformed for s in settled))
+    members = _member_tasks(_bucket_paths(settled), work_dir)
+    drops = tuple(sorted(row for stage in settled for row in stage.dropped))
+    return _run_pooled(members, _compress_cpra_window, n_workers), drops
 
 
 def _write_lifted_streaming_artifact(
@@ -804,6 +979,7 @@ def _write_lifted_streaming_artifact(
     window_size_mb: float,
     chain_file: str | Path | None,
     liftover_failure_threshold: float,
+    genome: CpraGenome | None = None,
 ) -> _StreamedArtifact:
     """Lift, re-window and concatenate every pre-lift window's records.
 
@@ -811,8 +987,11 @@ def _write_lifted_streaming_artifact(
     counts and enforces the threshold before any post-lift member is written,
     and logs how many keys the lift re-oriented (issue #354). Step B merges the
     intermediate sub-shards per post-lift window and compresses each; step C
-    writes the header and appends the post-lift members in genomic order. No
-    step reads a row or builds a site set in the parent (issue #197).
+    writes the header and appends the post-lift members in genomic order. V2
+    settles each window after lifting, then regroups by the normalised CPRA's
+    window before compression so left shifts and trimming can cross windows.
+    Each task holds one window's records. The coordinator holds shard paths,
+    counts and the collision ledger (issue #197).
     """
     size_bp = window_size_bp(window_size_mb)
     write_start = time.monotonic()
@@ -822,16 +1001,22 @@ def _write_lifted_streaming_artifact(
     out = _streaming_output_path(output_path)
     with tempfile.TemporaryDirectory(prefix=".variantreflift.") as work_dir:
         chain_file_str = str(chain_file) if chain_file is not None else None
-        staged = _stage_all_windows(shards, size_bp, n_workers, chain_file_str, work_dir)
+        staged = _stage_all_windows(shards, size_bp, n_workers, chain_file_str, work_dir, genome)
         log_cross_assembly_drop(sum(stage.collisions for stage in staged))
         _enforce_liftover_threshold(staged, liftover_failure_threshold)
-        log.info(
-            "Liftover re-oriented %d source key(s), recorded in reoriented_keys",
-            sum(stage.reoriented for stage in staged),
-        )
         _log_lifted_away(sum((stage.away for stage in staged), Counter()))
-        artifacts = _merge_lifted_windows(staged, n_workers, work_dir)
-        streamed = _finish_members(out, artifacts, write_start)
+        if genome is None:
+            log.info(
+                "Liftover re-oriented %d source key(s), recorded in reoriented_keys",
+                sum(stage.reoriented for stage in staged),
+            )
+            artifacts = _merge_lifted_windows(staged, n_workers, work_dir)
+            streamed = _finish_members(out, artifacts, write_start)
+        else:
+            artifacts, dropped = _write_cpra_members(staged, genome, n_workers, work_dir, size_bp)
+            streamed = _finish_members(
+                out, artifacts, write_start, cpras=True, lift_collisions=dropped,
+            )
     _log_lift_collisions(streamed.lift_collisions)
     return streamed
 

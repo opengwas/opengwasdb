@@ -1115,8 +1115,31 @@ that owner's tie order (A1, A2 → REF, ALT), and splice follows it without chan
 
 A 0.3.0 or 0.3.1 release can take a 0.3.1 Increment pinned to its identity and build
 rules. The collision record adds no allele-identity or signing change. A 0.4.0
-Increment is refused by name because it signs statistics for different alleles (#517).
+Increment is refused by name by a 0.3-series release, and a 0.3-series Increment by a
+0.4.0 one, because the two sign statistics for different alleles (#517).
 OGS-00011's increment is superseded when the Store is rebuilt at 0.4.0 (ruling 1).
+
+**Implemented at 0.4.0** (#508, reconciled with the released CPRA writer and ogquery 0.10,
+1 Dec 2026). A Reference-Completed 0.4.0 Hybrid takes `--drop` and `--add` of a native
+0.4.0 Increment and stays 0.4.0. The rework above lands as follows:
+
+- *Pins.* The CPRA source record and `SourcePins` hold the Increment to SOURCE's
+  `cpra_normal_form` (the same Byte Genome sequence digest), its recorded Byte Genome
+  SHA-256, the projected identity of its derived dbSNP table and the files it consumed,
+  its Admission rules and the completion's LD panel digest (`increment.source_pins`,
+  `cpra_dbsnp_identity`). A changed Variant Reference, dbSNP file, SOURCE fingerprint or
+  LD panel is refused before anything is written. Build, completion, the splice and
+  `--prove-only` each reopen the verified `--byte-genome` and `--dbsnp`.
+- *Names.* §7's name merge and the collision record are 0.3-series only. A 0.4.0
+  splice writes the merged CPRA axis through the released Variant Axis writer, which
+  names it by joining the pinned dbSNP table on each CPRA and rebuilds the rsID and alias
+  indexes (ADR 0110); the proof checks the names and aliases against that table.
+- *Admission.* A 0.4.0 Hybrid carries its Admission rejection counts per Analysis
+  (`admission-counts.json`, spec §2). The splice keeps the kept Analyses' rows, appends
+  the Increment's, and holds both manifests' totals to the file; a partial removal from
+  a release without the file is refused.
+- *Proofs.* §8's cell, answer and validation proofs run unchanged on the CPRA axis, with
+  Clumps rebuilt against the CPRA LD Stores (`require_ld_joinable`, ADR 0108 §9).
 
 ### 12. What the engine gives the registry *(this ADR, for stores#546)*
 

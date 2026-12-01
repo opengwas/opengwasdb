@@ -17,8 +17,8 @@ clumped against, and an **MT Store**, the LD Store or Genotype Store of MT's own
 sex) its MT rows are clumped against. A Y or MT row goes to that store alone: without one, it is
 marked absent, never given to the ancestry's LD Store. Each mapped store
 answers at r2 = its own t_far and kb = 10,000; one that refuses that, or whose reference
-assembly is not the release's, fails the step before anything is written, as does a release
-outside the implemented 0.3 formats, one with no 5e-8 tier, and a Reference-Completed one whose tier has no
+assembly is not the release's, fails the step before anything is written, as does a release of
+any format but 0.3.0, one with no 5e-8 tier, and a Reference-Completed one whose tier has no
 `imputed` array (§18.1, *Refusals*).
 
 `compute_clumps` is the compute path without the writes and without the format refusal, so the
@@ -35,10 +35,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar, cast
 
 import numpy as np
-from ogquery.ld.format import InputError, Refusal
+from ogquery.format import CpraNormalFormMismatch
+from ogquery.ld.format import InputError, Refusal, require_ld_joinable
 from ogquery.ld.query.kind import open_kind
 from ogquery.ld.query.ldstore import LDStore
 from ogquery.ld.query.ldstore import open as open_ld_store
@@ -64,6 +65,7 @@ from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.format import (
     ALID_SIDECAR_FORMAT_VERSION,
+    CPRA_FORMAT_VERSION,
     UnsupportedFormatVersion,
 )
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
@@ -86,6 +88,9 @@ from opengwasdb.variants.ploidy import OWN_STORE
 from opengwasdb.variants.sorted_spelling import SortedLookup, sorted_lookup
 from opengwasdb.version import installed_version
 
+if TYPE_CHECKING:
+    from ogquery.format import CpraNormalForm
+
 log = logging.getLogger(__name__)
 
 #: A haploid chromosome's store as `_haploid_stores` groups it: opened, or its location.
@@ -98,7 +103,11 @@ TIER: Final = threshold_key(THRESHOLD)
 KB: Final = 10_000
 WINDOW_BP: Final = KB * 1_000
 #: The formats a release carrying Clumps may be (ADR 0106 §10, ADR 0112 §9).
-CLUMPS_FORMAT_VERSIONS: Final = (ALID_SIDECAR_FORMAT_VERSION, COLLISION_RECORD_FORMAT_VERSION)
+CLUMPS_FORMAT_VERSIONS: Final = (
+    ALID_SIDECAR_FORMAT_VERSION,
+    COLLISION_RECORD_FORMAT_VERSION,
+    CPRA_FORMAT_VERSION,
+)
 
 #: The markers a negative `lead` holds (§18.1), decided in this order of precedence.
 NOT_CLUMPED: Final = -4
@@ -229,20 +238,21 @@ def _tier_component(
 
 
 def refuse_format(release: StoreRelease) -> None:
-    """Refuse a release outside the implemented 0.3 formats, its Dense Component included,
-    naming its `format_version` (§18.1, *Refusals*; ADR 0106 §10)."""
+    """Check the release and its Hybrid Dense Component against the Clumps format contract
+    (§18.1, ADR 0106 §10). The 0.3.1 Hybrid must carry a collision record (ADR 0112 §9)."""
     for _label, each in component_releases(release):
         version = each.manifest.format_version
         if version not in CLUMPS_FORMAT_VERSIONS:
             raise ClumpRefusal(
                 f"{each.path} is format_version {version}; the Clumps are a component of "
                 f"format {', '.join(CLUMPS_FORMAT_VERSIONS)} alone (ADR 0106 §10). Rebuild "
-                "the Store in a supported format, then clump it"
+                "the Store at 0.4.0, then clump it"
             )
-        try:
-            check_release_format_stamp(each, source=f"release {each.path}")
-        except UnsupportedFormatVersion as exc:
-            raise ClumpRefusal(str(exc)) from exc
+        if version == COLLISION_RECORD_FORMAT_VERSION:
+            try:
+                check_release_format_stamp(each, source=f"release {each.path}")
+            except UnsupportedFormatVersion as exc:
+                raise ClumpRefusal(str(exc)) from exc
 
 
 # ── the LD Stores ────────────────────────────────────────────────────────────
@@ -263,18 +273,43 @@ class MappedLDStore:
         return float(self.identity["r2"])
 
 
+class _HasForm(Protocol):
+    @property
+    def cpra_normal_form(self) -> CpraNormalForm: ...
+    @property
+    def release_id(self) -> str: ...
+
+
+def require_joinable_store(release: _HasForm, mapped: MappedLDStore) -> None:
+    """Refuse (`ClumpRefusal`) an LD Store whose variants `release`'s may not be looked up in:
+    `ogquery.ld.format.require_ld_joinable`, naming both forms (ADR 0108 §9; #462)."""
+    try:
+        require_ld_joinable(release, mapped.store)
+    except CpraNormalFormMismatch as mismatch:
+        where = f"LD Store {mapped.location} (for {mapped.ancestry})"
+        raise ClumpRefusal(f"{where}: {mismatch}") from mismatch
+
+
 def open_ld_stores(
-    locations: Mapping[str, str | Path], *, reference_assembly: str
+    locations: Mapping[str, str | Path],
+    *,
+    reference_assembly: str,
+    release: _HasForm | None = None,
 ) -> dict[str, MappedLDStore]:
     """Open each mapped LD Store and judge it before anything is clumped: its reference
     assembly must be the release's, it must record every value §18.1's entry copies, and it
-    must answer r2 = its t_far at kb 10,000 (ADR 0106 §2). A refusal names the store and the
-    ancestry that maps to it."""
+    must answer r2 = its t_far at kb 10,000 (ADR 0106 §2). Given the `release`, its variants
+    must be joinable with the store's (`require_ld_joinable`, ADR 0108 §9): a 0.4.0 release
+    joins a CPRA LD Store on its sequence, a 0.3 one a sorted LD Store. `compute_clumps` judges
+    the same before it looks a key up, for a caller that opened the stores without the release.
+    A refusal names the store and the ancestry that maps to it."""
     opened: dict[str, MappedLDStore] = {}
     try:
         for ancestry, location in locations.items():
             opened[ancestry] = _open_mapped(ancestry, str(location), reference_assembly)
             _refuse_haploid_held(opened[ancestry])
+            if release is not None:
+                require_joinable_store(release, opened[ancestry])
     except BaseException:
         close_ld_stores(opened)
         raise
@@ -346,6 +381,7 @@ def open_haploid_ld_stores(
     ld_stores: Mapping[str, MappedLDStore],
     *,
     reference_assembly: str,
+    release: _HasForm | None = None,
 ) -> dict[str, MappedLDStore]:
     """Open each ancestry's store of `haploid` (module docstring) and judge it as
     `open_ld_stores` does, and as that chromosome's store: its ancestry also maps to an LD
@@ -358,6 +394,8 @@ def open_haploid_ld_stores(
             mapped = _open_mapped(ancestry, str(location), reference_assembly)
             opened[ancestry] = mapped
             _judge_haploid(haploid, mapped, ld_stores.get(ancestry))
+            if release is not None:
+                require_joinable_store(release, mapped)
     except BaseException:
         close_ld_stores(opened)
         raise
@@ -370,10 +408,11 @@ def open_y_ld_stores(
     ld_stores: Mapping[str, MappedLDStore],
     *,
     reference_assembly: str,
+    release: _HasForm | None = None,
 ) -> dict[str, MappedLDStore]:
     """Each ancestry's Y Store, opened and judged (`open_haploid_ld_stores` for Y)."""
     return open_haploid_ld_stores(HAPLOID_Y, locations, ld_stores,
-                                  reference_assembly=reference_assembly)
+                                  reference_assembly=reference_assembly, release=release)
 
 
 def open_all_haploid_ld_stores(
@@ -381,6 +420,7 @@ def open_all_haploid_ld_stores(
     ld_stores: Mapping[str, MappedLDStore],
     *,
     reference_assembly: str,
+    release: _HasForm | None = None,
 ) -> dict[str, dict[str, MappedLDStore]]:
     """Every haploid chromosome's stores, by chromosome then ancestry, opened and judged
     (`open_haploid_ld_stores`); `locations` maps a chromosome to its ancestries' stores, and a
@@ -390,7 +430,7 @@ def open_all_haploid_ld_stores(
         for haploid in HAPLOID:
             opened[haploid.chromosome] = open_haploid_ld_stores(
                 haploid, locations.get(haploid.chromosome, {}), ld_stores,
-                reference_assembly=reference_assembly,
+                reference_assembly=reference_assembly, release=release,
             )
     except BaseException:
         close_haploid_ld_stores(opened)
@@ -574,12 +614,18 @@ class ClumpResult:
 @dataclass(frozen=True)
 class Identity:
     """Each distinct shared Store Variant Index of the tiers, looked up once: its chromosome
-    and position, its sorted spelling, whether that swaps A1, whether it is an indel, and
-    whether its sorted spelling is also another variant's of the shared Variant Axis."""
+    and position, the key it is looked up by in the LD Store, whether that swaps the allele r
+    is signed for, whether it is an indel, and whether its key is also another variant's of the
+    shared Variant Axis.
+
+    For a 0.3 release the key is its sorted spelling (ADR 0106 §6), which swaps A1 for a
+    deletion whose REF sorts after its ALT and is shared by an insertion and a deletion of one
+    sequence. For a 0.4.0 release it is the CPRA itself, looked up in a CPRA LD Store, where r
+    is signed for ALT on both sides: nothing swaps and no key is shared (#462)."""
 
     chromosome: np.ndarray
     position: np.ndarray
-    sorted_alid: np.ndarray
+    key: np.ndarray
     swapped: np.ndarray
     indel: np.ndarray
     ambiguous: np.ndarray
@@ -593,6 +639,8 @@ def identities(release: StoreRelease, shared: np.ndarray) -> Identity:
         found = axis.identity_by_indices(
             np.asarray(shared, dtype=np.int64), expect_space=axis.index_space
         )
+        if "cpra" in found:
+            return _cpra_identity(found)
         lookups = [sorted_lookup(str(alid)) for alid in found["alid"]]
         ambiguous = _shares_its_spelling(axis.alid_index, lookups)
     finally:
@@ -600,10 +648,29 @@ def identities(release: StoreRelease, shared: np.ndarray) -> Identity:
     return Identity(
         chromosome=np.asarray(found["chromosome"], dtype=object),
         position=np.asarray(found["position"], dtype=np.int64),
-        sorted_alid=np.array([lookup.alid for lookup in lookups], dtype=object),
+        key=np.array([lookup.alid for lookup in lookups], dtype=object),
         swapped=np.array([lookup.swapped for lookup in lookups], dtype=bool),
         indel=np.array([lookup.reversed_indel is not None for lookup in lookups], dtype=bool),
         ambiguous=ambiguous,
+    )
+
+
+def _cpra_identity(found: Mapping[str, np.ndarray]) -> Identity:
+    """A 0.4.0 release's identity: each row looked up by its CPRA, untranslated (spec §18.1,
+    *Identity*; ADR 0108 §9)."""
+    keys = np.asarray(found["cpra"], dtype=object)
+    n = len(keys)
+    indel = np.array(
+        [len(ref) != len(alt) for ref, alt in zip(found["ref"], found["alt"], strict=True)],
+        dtype=bool,
+    )
+    return Identity(
+        chromosome=np.asarray(found["chromosome"], dtype=object),
+        position=np.asarray(found["position"], dtype=np.int64),
+        key=keys,
+        swapped=np.zeros(n, dtype=bool),
+        indel=indel,
+        ambiguous=np.zeros(n, dtype=bool),
     )
 
 
@@ -713,6 +780,10 @@ def compute_clumps(
     counts None, and are not counted. The format is not judged here (`refuse_format`), so a 0.2
     Store's tier can be measured too."""
     assigned = ancestries(release)
+    # The join guard, before any key is looked up (ADR 0108 §9): every caller, the step and
+    # validation's re-clump alike, compares keys only in a store its release joins.
+    for mapped in (*ld_stores.values(), *y_stores.values(), *mt_stores.values()):
+        require_joinable_store(release, mapped)
     if tiers is None:
         tiers = Tiers.read(release, tier_components(release, len(assigned)))
     result = ClumpResult(
@@ -813,10 +884,10 @@ def _clump_rows(
     """Clump the slice's rows `given` against `mapped`, into `lead` and `r`."""
     if len(given) == 0:
         return
-    names = identity.sorted_alid[part.identity[given]]
+    names = identity.key[part.identity[given]]
     if len(set(names)) != len(names):
         raise ValueError(
-            "two rows of one clump slice share a sorted spelling and neither is ambiguous: "
+            "two rows of one clump slice share a lookup key and neither is ambiguous: "
             f"{sorted({n for n in names if list(names).count(n) > 1})[:5]}"
         )
     score = clump_order(part.abs_z[given], part.shared[given])
@@ -984,10 +1055,11 @@ def clump_store(
     y_stores: Mapping[str, str | Path] | None = None,
     mt_stores: Mapping[str, str | Path] | None = None,
 ) -> ClumpRun:
-    """Clump the 5e-8 tier of the Store Release at `store_path` in place, each Analysis
-    against the LD Store its Assigned Ancestry maps to in `ld_stores` (ADR 0106, §18.1), its Y
+    """Clump the 5e-8 tier of a supported Store Release at `store_path` in place, each
+    Analysis against its Assigned Ancestry's LD Store in `ld_stores` (ADR 0106, §18.1), its Y
     rows against its ancestry's Y Store in `y_stores` and its MT rows against its ancestry's MT
-    Store in `mt_stores`, where it has one (ADR 0109). None maps no ancestry.
+    Store in `mt_stores`, where it has one (ADR 0109). None maps no ancestry. Every mapped
+    store must be joinable with the release (ADR 0108 §9).
 
     Every refusal comes before anything is written. Running the step again replaces the
     Clumps, the two columns, `overview.html` and the manifest entry whole."""
@@ -999,8 +1071,9 @@ def clump_store(
     refuse_format(release)
     n_analyses = len(ancestries(release))
     components = tier_components(release, n_analyses)
-    opened, haploid = _open_every_store(ld_stores, _haploid_stores(y_stores or {}, mt_stores or {}),
-                                        release.manifest.reference_assembly)
+    opened, haploid = _open_every_store(
+        ld_stores, _haploid_stores(y_stores or {}, mt_stores or {}), release
+    )
     y_opened, mt_opened = haploid[HAPLOID_Y.chromosome], haploid[HAPLOID_MT.chromosome]
     try:
         tiers = Tiers.read(release, components)
@@ -1038,13 +1111,16 @@ def _ran(
 
 def _open_every_store(
     ld_stores: Mapping[str, str | Path], haploid: Mapping[str, Mapping[str, str | Path]],
-    assembly: str,
+    release: StoreRelease,
 ) -> tuple[dict[str, MappedLDStore], dict[str, dict[str, MappedLDStore]]]:
     """The LD Stores and each haploid chromosome's stores, opened and judged; on a refusal,
     every one already open is closed."""
-    opened = open_ld_stores(ld_stores, reference_assembly=assembly)
+    assembly = release.manifest.reference_assembly
+    opened = open_ld_stores(ld_stores, reference_assembly=assembly, release=release)
     try:
-        return opened, open_all_haploid_ld_stores(haploid, opened, reference_assembly=assembly)
+        return opened, open_all_haploid_ld_stores(
+            haploid, opened, reference_assembly=assembly, release=release
+        )
     except BaseException:
         close_ld_stores(opened)
         raise

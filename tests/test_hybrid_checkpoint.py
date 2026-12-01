@@ -141,14 +141,15 @@ def _crash_second_fold_column(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _failed_checkpointed_build(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, name: str = "resumed.opengwasdb"
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, name: str = "resumed.opengwasdb",
+    inputs: tuple[Path, Path] | None = None,
 ) -> Path:
     """Build the fixture with --checkpoint until the joint SE fit fails.
 
     Returns the store path the failed run never published, with the injected
     failure undone so the caller can resume the real build.
     """
-    manifest, reference = _fixture(tmp_path)
+    manifest, reference = inputs if inputs is not None else _fixture(tmp_path)
     store = tmp_path / name
     _crashing_fit(monkeypatch)
     with pytest.raises(RuntimeError, match="simulated crash in the joint SE fit"):
@@ -216,7 +217,8 @@ class TestCheckpointedBuild:
         plain = tmp_path / "plain.opengwasdb"
         _build(manifest, reference, plain)
 
-        store = _failed_checkpointed_build(tmp_path, monkeypatch)
+        # Use the same compressed artifact, including its gzip header.
+        store = _failed_checkpointed_build(tmp_path, monkeypatch, inputs=(manifest, reference))
         checkpoint_dir = checkpoint_dir_for(store)
         assert checkpoint_dir.exists()
         assert (checkpoint_dir / "pass2.done").exists()

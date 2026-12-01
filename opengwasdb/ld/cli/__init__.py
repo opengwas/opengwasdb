@@ -133,6 +133,7 @@ def build_command(
             "no default, and never above t_far (partner-rows §3)",
         ),
     ],
+    byte_genome: _ByteGenome,
     k: Annotated[int | None, typer.Option()] = None,
     k_min: Annotated[int | None, typer.Option()] = None,
     mac_min: Annotated[int | None, typer.Option()] = None,
@@ -154,6 +155,7 @@ def build_command(
         genotype_source=genotype_source,
         r_scale=r_scale,
         t_partner=t_partner,
+        byte_genome=byte_genome,
         **_given(k=k, k_min=k_min, mac_min=mac_min, mac_min_haploid=mac_min_haploid),
         **_given(pc_check_from=pc_check_from),
         **_info_min(info_min),
@@ -184,6 +186,11 @@ _DisplacedCap = Annotated[
 ]
 
 
+#: The GRCh38 Byte Genome a build or an import forms each CPRA against (ADR 0108 §7; #462).
+_ByteGenome = Annotated[
+    Path,
+    typer.Option(help="the GRCh38 Byte Genome each CPRA is formed against (ADR 0108 §7)"),
+]
 _Ledger = Annotated[Path | None, typer.Option(help="supplied part listing/SHA-256 ledger")]
 _Parts = Annotated[Path | None, typer.Option(help="read-only directory of existing parts")]
 _DeleteParts = Annotated[
@@ -232,7 +239,7 @@ def import_command(
     metadata: Annotated[Path, typer.Option()],
     variants: Annotated[Path, typer.Option()],
     chain: Annotated[Path, typer.Option()],
-    fasta: Annotated[Path, typer.Option()],
+    byte_genome: _ByteGenome,
     work: Annotated[Path, typer.Option()],
     ledger: _Ledger = None,
     parts: _Parts = None,
@@ -251,7 +258,7 @@ def import_command(
         metadata=metadata,
         variants=variants,
         chain=chain,
-        fasta=fasta,
+        byte_genome=byte_genome,
         work=work,
         **_given(
             ledger=ledger,

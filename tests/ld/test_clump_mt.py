@@ -19,6 +19,7 @@ from typing import Any
 
 import build_fixtures as fx
 import numpy as np
+import panel_genome
 import pytest
 import zarr
 from clump_stores import LD_STORE, Row, completion_panel, set_ancestry
@@ -76,14 +77,22 @@ def stores(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     root = tmp_path_factory.mktemp("clump_mt")
     x = write(root / "x", "X", x_calls())
     mt = write(root / "mt", "MT", _mt_calls(), positions=mt_positions())
-    opengwasdb.ld.build(fx.inputs(x), root / "genome")
-    opengwasdb.ld.build(fx.inputs(x, pgen=(x, mt)), root / "genome_mt")
-    opengwasdb.ld.build(fx.inputs(mt), root / "mt_store")
-    build_genotypes(fx.inputs(mt), root / "mt_genotypes")
     y = write(root / "y", "Y", _mt_calls())
-    opengwasdb.ld.build(fx.inputs(y, keep=males_keep(root)), root / "y_store")
-    return {name: root / name
-            for name in ("genome", "genome_mt", "mt_store", "mt_genotypes", "y_store")}
+    placed = panel_genome.records((x, mt, y))
+    held = {chrom for chrom, _, _ in placed}
+    primary = (*map(str, range(1, 23)), "X", "Y", "MT")
+    other_contigs = [(chrom, 1, "A") for chrom in primary if chrom not in held]
+    genome = panel_genome.write_genome(root / "genome.bytes", [*placed, *other_contigs])
+    opengwasdb.ld.build(fx.inputs(x, byte_genome=genome), root / "genome")
+    opengwasdb.ld.build(fx.inputs(x, pgen=(x, mt), byte_genome=genome), root / "genome_mt")
+    opengwasdb.ld.build(fx.inputs(mt, byte_genome=genome), root / "mt_store")
+    build_genotypes(fx.inputs(mt, byte_genome=genome), root / "mt_genotypes")
+    opengwasdb.ld.build(fx.inputs(y, keep=males_keep(root), byte_genome=genome), root / "y_store")
+    return {
+        **{name: root / name
+           for name in ("genome", "genome_mt", "mt_store", "mt_genotypes", "y_store")},
+        "byte_genome": genome,
+    }
 
 
 def _assembly(store: Path) -> str:
@@ -105,7 +114,7 @@ def _open_mt(location: Path, mapped: dict[str, MappedLDStore]) -> dict[str, Mapp
 
 
 def _chromosomes(store: Path) -> set[str]:
-    return {a.split(":")[0] for a in table(store).alid.tolist()}
+    return {a.split(":")[0] for a in table(store).keys.tolist()}
 
 
 def test_the_fixture_holds_mt_in_its_own_store_of_both_sexes(stores: dict[str, Path]) -> None:
@@ -138,7 +147,7 @@ def test_an_ld_store_holding_y_or_mt_is_refused_as_an_ld_store(
     those rows marked absent where 0.29.0 clumped them: it is refused, naming the store, the
     chromosome and the option that takes it (standards review 1, round 1)."""
     with StoreReader.open(stores[which]) as reader:
-        alids = reader.variants(np.arange(reader.provenance["n_variants"], dtype=np.int64)).alid
+        alids = reader.variants(np.arange(reader.provenance["n_variants"], dtype=np.int64)).keys
     names = [a for a in alids.tolist() if a.startswith(f"{chromosome}:")]
     with open_ld_store(stores[which]) as ld:
         found = ld.clump(names[:ROWS], np.arange(ROWS, 0, -1, dtype=np.float64), r2=ld.t_far,
@@ -168,7 +177,7 @@ def test_with_an_mt_store_the_mt_rows_clump_against_it(
     finally:
         close_ld_stores(mt_opened)
     assert (lead[:ROWS] >= 0).all() and (lead[:ROWS] < ROWS).all(), "X leads stay on X"
-    names = list(identity.sorted_alid[ROWS:])
+    names = list(identity.key[ROWS:])
     with open_ld_store(stores[which]) as ld:
         found = ld.clump(names, np.arange(ROWS, 0, -1, dtype=np.float64), r2=ld.t_far, kb=KB)
     offset = {name: ROWS + k for k, name in enumerate(names)}
@@ -225,7 +234,10 @@ def test_clump_takes_an_mt_store_through_ld_store_mt_and_validates(
     from opengwasdb.validation.rules.clumps import RULES
 
     _, identity = slice_of(stores["genome"], "X", stores["mt_store"], "MT")
-    store = dense_of(identity, tmp_path / "xmt.opengwasdb", _assembly(stores["genome"]))
+    store = dense_of(
+        identity, tmp_path / "xmt.opengwasdb", _assembly(stores["genome"]),
+        byte_genome=stores["byte_genome"],
+    )
     genome, mt = f"EUR={stores['genome']}", f"EUR={stores['mt_store']}"
     done = CliRunner().invoke(app, ["clump", str(store), "--ld-store", genome,
                                     "--ld-store-mt", mt])
@@ -254,11 +266,44 @@ def test_clump_takes_an_mt_store_through_ld_store_mt_and_validates(
     ]
 
 
+def test_an_mt_store_on_another_sequence_is_refused_in_clumping_and_validation(
+    stores: dict[str, Path], tmp_path: Path
+) -> None:
+    from opengwasdb.validation import validate_store
+
+    def wrong_sequence(provenance: dict[str, Any]) -> None:
+        provenance["cpra_normal_form"]["sequence"]["digest"] = "a" * 64
+
+    mt = stores["mt_store"]
+    other = _rewritten(mt, tmp_path / "other", wrong_sequence)
+    _, identity = slice_of(stores["genome"], "X", mt, "MT")
+    release = dense_of(
+        identity, tmp_path / "xmt.opengwasdb", _assembly(stores["genome"]),
+        byte_genome=stores["byte_genome"],
+    )
+    genome = f"EUR={stores['genome']}"
+    args = ["clump", str(release), "--ld-store", genome, "--ld-store-mt"]
+    refused = CliRunner().invoke(app, [*args, f"EUR={other}"])
+    assert refused.exit_code == 1 and str(other) in refused.output
+    assert "cannot look up release" in refused.output
+    assert CliRunner().invoke(app, [*args, f"EUR={mt}"]).exit_code == 0
+    result = validate_store(
+        release, rules=["clumps.reclump"], ld_stores={ANCESTRY: stores["genome"]},
+        ld_stores_mt={ANCESTRY: other},
+    )
+    assert result.failed() == {"clumps.reclump"}
+    (finding,) = result.of("clumps.reclump")
+    assert str(other) in finding.message and "cannot look up release" in finding.message
+
+
 def test_clump_refuses_ld_store_mt_without_an_ld_store_for_its_ancestry(
     stores: dict[str, Path], tmp_path: Path
 ) -> None:
     _, identity = slice_of(stores["genome"], "X", stores["mt_store"], "MT")
-    store = dense_of(identity, tmp_path / "xmt.opengwasdb", _assembly(stores["genome"]))
+    store = dense_of(
+        identity, tmp_path / "xmt.opengwasdb", _assembly(stores["genome"]),
+        byte_genome=stores["byte_genome"],
+    )
     done = CliRunner().invoke(app, ["clump", str(store), "--ld-store", f"AFR={stores['genome']}",
                                     "--ld-store-mt", f"EUR={stores['mt_store']}"])
     assert done.exit_code == 1, done.output

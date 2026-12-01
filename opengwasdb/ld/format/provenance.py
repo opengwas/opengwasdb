@@ -6,11 +6,17 @@ mypy holds the builder (ogld#5), the writer (ogld#4) and validation to one shape
 each to its table, so neither can drift from the spec silently.
 
 The provenance types a reader reads are ogquery's (`ogquery.ld.format.provenance`;
-opengwas/ogquery#2), re-exported here by name. This module keeps what producers and validation
-need, including `Sourced`, `REQUIRED_KEYS` and `VALIDATION_RULES`. `BuildPloidy` extends ogquery's
-`Ploidy` with the Y or MT conversion record (ADR 0109, #519).
+opengwas/ogquery#2), re-exported here by name. This module keeps what only a producer and
+validation need: `Sourced`, `REQUIRED_KEYS` and `VALIDATION_RULES`, and `Conversion`, a Y or MT
+fileset's conversion record (ADR 0109; #519), which `Ploidy.conversions` holds by pgen name.
+`Ploidy` (`variant_filters.ploidy`) is ogquery's, re-exported: its `conversions` is NotRequired
+there, a mapping of records whose keys `Conversion` names. `Conversion` lives here, not in
+`opengwasdb.ld.build.record`, because validation (`opengwasdb.ld.store`, a lower layer) reads it
+too.
 """
 
+# No `from __future__ import annotations`: `Sourced`'s NotRequired keys must be seen at runtime,
+# where the writer reads `Sourced.__optional_keys__`.
 import hashlib
 import json
 from collections.abc import Mapping
@@ -35,6 +41,9 @@ from ogquery.ld.format.provenance import (
 )
 from ogquery.ld.format.provenance import (
     Counts as Counts,
+)
+from ogquery.ld.format.provenance import (
+    CpraNormalFormEntry as CpraNormalFormEntry,
 )
 from ogquery.ld.format.provenance import (
     Encoding as Encoding,
@@ -112,12 +121,6 @@ class Conversion(TypedDict):
     samples_sha256: str
 
 
-class BuildPloidy(Ploidy):
-    """A build adds the `Conversion` of each Y or MT fileset, keyed by its pgen's name."""
-
-    conversions: NotRequired[dict[str, Conversion]]
-
-
 class PcCheckFrom(TypedDict):
     """`adjustment.pc_check_from`: the Store whose passed PC Check a build of Y or MT alone
     records in place of running one (ADR 0109, D5; owner ruling of 29 November 2026). Written only
@@ -154,6 +157,10 @@ class Sourced(TypedDict):
     pc_diagnostic: PcDiagnostic | None
     software: dict[str, str]
     build: Build
+    #: A CPRA store's form, exactly a 0.4.0 Store Release's entry, given by a producer that
+    #: formed its keys against a Byte Genome (`ogquery.ld.format.identity.cpra_entry`); absent
+    #: for a sorted table (ld-store §7, format 0.3.0; ADR 0111).
+    cpra_normal_form: NotRequired[CpraNormalFormEntry]
 
 
 #: Every key ld-store §7 requires, dotted where it is nested. `provenance.complete` checks them.
@@ -193,12 +200,14 @@ REQUIRED_KEYS: Final = (
     "counts.far_pairs",
     "counts.partner_entries",
     "counts.alids_left_out",
+    "counts.cpras_left_out",
     "software",
     "software.zstd",
     "build.created_at",
     "build.wall_seconds",
     "build.peak_memory_bytes",
     "build.threads",
+    "cpra_normal_form",
 )
 
 
@@ -216,6 +225,7 @@ VALIDATION_RULES: Final = (
     "variants.order",
     "variants.identity",
     "variants.frequency",
+    "provenance.cpra_normal_form",
     "alid_index.rows",
     "alid_index.order",
     "alid_index.keys",

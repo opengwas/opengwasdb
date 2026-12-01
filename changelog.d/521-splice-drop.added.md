@@ -25,7 +25,7 @@
   can check a splice's parent through `info` alone.
 - **A new validation rule, `manifest.lineage`,** holds a spliced release's last lineage
   entry to its `analyses.tsv`, and names a malformed count or id list (spec §20.0).
-- **`ogquery>=0.6,<0.7`** (opengwas/ogquery#13): every engine read that takes an index names
-  the index space it came from, so an index cached from another release is refused rather
-  than read as whichever Analysis or variant holds it there. `opengwasdb.store_reader.guard`
-  re-exports ogquery's guard.
+- Every engine read that takes an index names the index space it came from (ogquery's
+  index-space guard, opengwas/ogquery#13), so an index cached from another release is
+  refused rather than read as whichever Analysis or variant holds it there.
+  `opengwasdb.store_reader.guard` re-exports ogquery's guard.

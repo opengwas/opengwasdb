@@ -204,9 +204,23 @@ records `autosomes_only` false and a `ploidy` object (`ld-store.md` §7).
 | 2 | MAC ≥ `mac_min` (`mac_min_haploid` on Y and MT), counted over the kept samples' allele copies (§2, Ploidy) | 20 (10) | `mac` |
 | 3 | INFO > `info_min`, from the pvar INFO subfield `R2` (Minimac) or `INFO` (IMPUTE); a pgen with neither, with `info_min` set, is refused; with both, refused | 0.8, or None | `info` |
 | 4 | nonzero genotype variance on the kept samples (after PC Adjustment, nonzero residual variance: a residual sum of squares above 10⁻¹² of the centred dosages', judged once the PC Check has chosen the covariates, so after filter 5) | always | `zero_variance` |
-| 5 | one record per ALID: of a reversed-indel pair, the record whose REF the ALID spells first | always | `duplicate_reversed_indel` |
+| 5 | each record's CPRA, formed by `to_cpra` against `BuildInputs.byte_genome` with the pvar's REF declared; one record per CPRA | always | `ref_mismatch`, `off_sequence`; two records of one CPRA are refused |
 
 Biallelic records are the conversion's job (§3). There is no call-rate filter (§7).
+
+**The CPRA (filter 5; LD Store 0.3.0, #462, ADR 0111).** A build keys each record by its CPRA:
+`to_cpra` (SNVs in bulk by `to_cpra_snvs`) against the GRCh38 Byte Genome named by
+`BuildInputs.byte_genome` (`--byte-genome`, no default), the pvar's REF the declared reference,
+so the record's ALT is the CPRA's ALT and the pgen's ALT dosages give r for ALT with nothing
+negated; `alt_frequency` is the ALT count over the kept samples' allele copies. A record whose REF
+the genome does not carry is dropped as `ref_mismatch`, one whose span leaves the genome's A, C,
+G, T as `off_sequence`; an indel is left-aligned. An insertion and a deletion at one position are
+two CPRAs, so filter 5's reversed-indel rule below retires; two records that form one CPRA (a
+duplicated record, or one indel spelt two ways) are refused as a malformed input, naming both.
+The build records the genome's sequence digest in `cpra_normal_form` (ld-store §7). On HGDP+1kGP
+EUR chr22 it keeps 120,713 variants where the sorted build kept 119,632: the 1,081 deletions the
+reversed-indel rule dropped. The rest of this section is the rule of the sorted builds, LD Store
+0.1.0 and 0.2.0.
 
 **Reversed indels (filter 5).** An insertion and a deletion at one position form one ALID, because
 the ALID sorts its alleles: `T/TA` and `TA/T` are both `22:16029124:T:TA`, with opposite
@@ -516,7 +530,7 @@ reads it.
 ## 12. Published LD import inputs
 
 `opengwasdb ld import OUT --work WORK --metadata metadata.json --variants variants.tsv.bgz
---chain hg19ToHg38.over.chain.gz --fasta GRCh38.fa.gz` imports Pan-UKB EUR
+--chain hg19ToHg38.over.chain.gz --byte-genome GRCh38.primary.bytes` imports Pan-UKB EUR
 (ADR 0101). Its dependencies are `opengwasdb[ld-import]`, not Hail. The fixed source is
 `https://pan-ukb-us-east-1.s3.us-east-1.amazonaws.com/ld_release/UKBB.EUR.ldadj.bm`.
 
@@ -535,16 +549,24 @@ reads it.
   its evidence (`variant_filters.ploidy.male_x_coding_evidence`, ld-store §7). An X variant that
   lifts into a GRCh38 PAR is dropped under the loss class `liftover_into_par`: its r is
   hemizygous in males and is never put on a diploid PAR variant.
-- `--chain` maps GRCh37 to GRCh38. REF and ALT are reverse-complemented on
-  negative-strand mappings, and REF must match the chromosome in `--fasta`
-  (plain or gzip). Unmapped/ambiguous loci, chromosome/strand or allele-span
-  failures, allele mismatch/identity, invalid frequency (the AF oriented to A1 and
-  cast to the store's float32 is not both finite and inside (0, 1)) and every member of
-  an identity collision are dropped under named loss classes, as in opengwas/ogld#89.
+- `--chain` maps GRCh37 to GRCh38, each row by its REF span (`opengwasdb.variants.span_lift`,
+  ADR 0108 §3; #462): an indel by `project_indel_span` (both ends in one chain block, re-anchored
+  on a `-` block, REF checked, left-aligned), an SNV or substitution by `span_in_one_block`, its
+  alleles reverse-complemented on a `-` block, then `to_cpra` with Pan-UKB's REF declared, both
+  against the Byte Genome `--byte-genome` names (opened and verified once per import). Losses,
+  each counted under its name: a span any base of which several chains place
+  (`liftover_ambiguous`, never settled by the highest-scoring chain); a span the
+  chain does not hold in one block (`lift_unmapped`), on a non-primary contig
+  (`lift_off_primary`), whose projected REF GRCh38 does not carry (`lift_reference_mismatch`) or
+  off the genome's A/C/G/T (`allele_not_reference`); one landing on another chromosome
+  (`liftover_other_chromosome`); an invalid frequency (the AF, ALT's, cast to the store's float32
+  is not both finite and inside (0, 1)); and every member of a CPRA collision
+  (`liftover_identity_collision`), as in opengwas/ogld#89. The CPRA's ALT is Pan-UKB's ALT, so AF
+  and r are for ALT as published.
 - A non-finite or non-positive covariance diagonal drops its variant, counted
-  separately. Surviving covariance is divided by sqrt(C_ii C_jj), then signed
-  with `opengwasdb.variants.sorted_spelling.sorted_identity`. The existing writer alone quantises at ×2047
-  and emits Near Band, Far Pairs, Partner Rows and the ALID companion.
+  separately. Surviving covariance is divided by sqrt(C_ii C_jj), for ALT as published,
+  and negated nowhere. The existing writer alone quantises at ×2047 and emits Near Band, Far
+  Pairs, Partner Rows and the key companion, at LD Store format 0.3.0 (ADR 0111).
 - The largest complete target radius is measured after liftover per
   chromosome; the store records their minimum, and provenance records all
   radii. A radius no larger than the mandatory Near Band is refused.
@@ -578,7 +600,8 @@ reads it.
   error after the connect leaves it in use and the attempt is retried. If every
   address is dead and none has answered, the dead marks are cleared. TLS connects to the chosen address but verifies the
   bucket's hostname.
-- `WORK` is exclusively locked and pins the metadata, TSV, chain and FASTA by
+- `WORK` is exclusively locked and pins the metadata, TSV, chain and Byte Genome (its sidecar,
+  which records the data file's SHA-256 and sequence digest) by
   SHA-256, the radius target and displaced cap, plus the supplied ledger's SHA-256 and the output path. Repeat the same command to resume. A complete
   single-chromosome store in WORK is the checkpoint; an unfinished chromosome
   is rebuilt, never finished over. Retained input parts are re-hashed; deleted

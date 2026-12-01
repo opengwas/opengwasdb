@@ -12,7 +12,7 @@ metadata rewritten, changes it:
 1. a sorted listing of every regular file under the release, nested Dense Component
    included, each with its relative path and byte size;
 2. the sha256 of the content of every metadata file: each `manifest.json`, `analyses.tsv`,
-   `index.sqlite`, and every `zarr.json` under a `data.zarr` tree.
+   `index.sqlite`, `admission-counts.json` and every `zarr.json` under a `data.zarr` tree.
 
 It does not hash the planes: a rewrite that keeps every path and size and touches no metadata
 file is not seen, and the registry's check that the published directory is unchanged since the
@@ -27,12 +27,16 @@ import os
 from pathlib import Path
 from typing import Any
 
+from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
+
 #: The algorithm's name, recorded beside the digest so a later one can be told apart.
 ALGORITHM = "opengwasdb-release-fingerprint-v1"
 
 #: Metadata files hashed by content, by name: every one is small, and every in-place post
 #: addition (Rho, Clumps, an Indexed Variant Subset, a recount) rewrites one of them.
-_METADATA_NAMES = frozenset({"manifest.json", "analyses.tsv", "index.sqlite"})
+_METADATA_NAMES = frozenset({
+    "manifest.json", "analyses.tsv", "index.sqlite", ADMISSION_COUNTS_FILE,
+})
 _ZARR_METADATA = "zarr.json"
 
 class FingerprintError(ValueError):

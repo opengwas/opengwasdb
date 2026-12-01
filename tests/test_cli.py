@@ -363,6 +363,8 @@ def test_cli_info_and_validate_format_json(tmp_path, source_path):
         "association_coverage", "completion_state", "reference_assembly", "encoding",
         "opengwasdb_version", "provenance", "n_analyses",
     }
+    assert info_data["n_analyses"] == 2
+    assert isinstance(info_data["provenance"], dict)
     assert info_data["store_id"] == "cf"
     assert info_data["release_id"] == "ov1"
     assert info_data["format_version"] == "0.3.0"

@@ -33,8 +33,7 @@ from ogquery.ld.format import (
 
 from opengwasdb.ld.build.alleles import Sexes
 from opengwasdb.ld.build.variant_set import PASSING_FILTERS
-from opengwasdb.ld.format import Conversion, PcCheckFrom, Ploidy, Sourced
-from opengwasdb.ld.format.provenance import BuildPloidy
+from opengwasdb.ld.format import Conversion, CpraNormalFormEntry, PcCheckFrom, Ploidy, Sourced
 from opengwasdb.variants.ploidy import MALE_X_CODING, NON_AUTOSOMES, X_PARS
 from opengwasdb.version import __version__
 
@@ -110,8 +109,9 @@ def variant_filters(mac_min: int, info_min: float | None, ploidy: Ploidy | None)
         "info_min": info_min,
         "autosomes_only": ploidy is None,
     }
-    if ploidy is not None:
-        filters["ploidy"] = ploidy
+    if ploidy is None:
+        return filters
+    filters["ploidy"] = ploidy
     return filters
 
 
@@ -129,7 +129,7 @@ def ploidy_record(
     if not others:
         return None
     known = bool(sexes.known.all())
-    record: BuildPloidy = {
+    record: Ploidy = {
         "chromosomes": others,
         "sex_source": "psam SEX (1 male, 2 female)",
         "males": sexes.males if known else None,
@@ -233,6 +233,8 @@ class Made:
 
     dropped: dict[str, int]
     diagnostic: PcDiagnostic | None
+    #: The `cpra_normal_form` the store records: the Byte Genome's sequence digest (#462).
+    form: CpraNormalFormEntry
 
 
 def software() -> dict[str, str]:
@@ -258,4 +260,5 @@ def sourced(head: Head, adjusted: Adjustment, made: Made, build: Build) -> Sourc
         "pc_diagnostic": made.diagnostic,
         "software": software(),
         "build": build,
+        "cpra_normal_form": made.form,
     }

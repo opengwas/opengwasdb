@@ -136,6 +136,51 @@ height_eur	Height EUR pilot	rs222	1	200	1:200:C:T	C	T	-6	0.119995	-0.719971	1.97
 ldl_eur	LDL EUR pilot	rs111	1	100	1:100:A:G	A	G	-6	0.199951	-1.19971	1.97e-09	.	observed
 ```
 
+## Spell your own variant table as a Store does
+
+`to-cpra` aligns a TSV of variants (chromosome, position, `a1` the effect allele, `a2`, and
+optionally the table's REF) to GRCh38 and adds five columns: `cpra`, `ref`, `alt`,
+`effect_is_alt` (whether `a1` is ALT: where it is `false`, a statistic signed for `a1` must be negated to match a Store's ALT-signed one) and `status`. The CPRA is the string a 0.4.0 Store is
+keyed by (ADR 0108), formed by ogquery from the byte genome that `derive-byte-genome` writes.
+
+```bash
+pixi run -e dev opengwasdb to-cpra table.tsv \
+  --byte-genome GRCh38.bytes \
+  --chr-column CHROM --pos-column BP --a1-column EA --a2-column OA --ref-column REF \
+  --output aligned.tsv --json summary.json
+```
+
+Name the columns with the `--*-column` options (the defaults are `chr`, `pos`, `a1`, `a2`; a
+missing column is refused, naming the ones the table has). Without `--ref-column` an indel
+cannot be aligned (`indel_unresolved`). `--assembly GRCh37` lifts the table first (with
+`--chain-file`, or pyliftover's builtin chain) and gives a row the lift drops `lift_failed`.
+A row that cannot be aligned has a `status` other than `ok` and empty cells: nothing is guessed
+and nothing is complemented. The per-status counts go to stderr, and to `--json`. The table is
+read, aligned and written `--chunk-rows` rows at a time (default 1,000,000), so memory follows the
+chunk and the output is the same at any size. The default peaked at 7.7 GB RSS on a 21.3 million
+row FinnGen table. Use fewer rows per chunk to reduce memory use. The command stages named
+outputs and publishes each complete file exclusively after the table succeeds. When both paths
+are requested, it publishes the JSON summary first. If TSV publication then fails, the command
+leaves the summary in place and reports both destinations, along with any staging cleanup error.
+Retry with unused paths for `--output` and `--json`. The JSON `output` field records the requested
+TSV path, or `null` when the TSV is written to stdout. Stdout streams each chunk and can contain
+earlier rows after a late parse error. Check the exit status before using the results in either
+output mode.
+
+The tool spells each row as a Store would spell that site. Whether a build keeps the row also
+depends on the other rows the build sees: two source sites a lift puts on one GRCh38 site are
+judged together (spec §4.0), which a table alone cannot show. In the table, an empty cell, `.`
+or `NA` in the REF column declares nothing; the library takes `None` or an empty string only,
+and a REF of `.` or `NA` there is `invalid_allele`.
+The library's `assembly` argument describes the input table. Its target genome, including
+an in-memory reader, must declare `assembly="GRCh38"`.
+
+The statuses: `ok`; `ref_mismatch` (the declared REF is not the genome's);
+`allele_not_reference` (neither allele is the genome's); `indel_unresolved` (an indel with no
+declared REF); `off_sequence` (an `N`, or off the contig); `contig_not_primary` (not 1-22, X, Y
+or MT); `invalid_allele` (empty, not A/C/G/T, two alike, or a REF that is neither allele);
+`lift_failed` (GRCh37 only).
+
 ## Indexed Variant Subsets (fast repeated extraction)
 
 An **Indexed Variant Subset** is an optional, rebuildable Dense query index over

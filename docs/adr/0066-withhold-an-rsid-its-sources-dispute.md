@@ -1,6 +1,13 @@
 # Withhold an rsid its sources dispute, and read compound ids as their rs identifier
 
-> **Superseded in part, for a splice only, by [ADR 0112](0112-splice-analyses-into-and-out-of-a-hybrid-store-release.md) §7**
+> **Superseded for format 0.4.0 by [ADR 0110](0110-rsids-come-from-dbsnp-joined-on-the-cpra.md)**
+> (28 Nov 2026, the owner's decision on
+> [#524](https://github.com/opengwas/opengwasdb/issues/524)). From 0.4.0 a variant's rsid
+> is the one dbSNP gives its CPRA, and no source's name is read, so there is nothing to
+> harvest, dispute or withhold among the sources. This ADR stands for the 0.3 series and
+> earlier, and every build that writes them.
+
+> **Superseded in part, for a splice of a 0.3-series release only, by [ADR 0112](0112-splice-analyses-into-and-out-of-a-hybrid-store-release.md) §7**
 > (issue #520). A splice has each release's final names, not routing keys, plus the
 > Increment build's record of every key it found disputed. It compares names per
 > variant, by ALID:

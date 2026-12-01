@@ -1,0 +1,197 @@
+"""Reference-complete a real Ragged 0.4.0 build inside its retained regions."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+from ogquery.cpra_query import RsidAliasWarning
+from ogquery.genome import ByteGenome
+from ogquery.release import open_release
+from region_tables import write_region_table
+from typer.testing import CliRunner
+
+from opengwasdb.cli.main import app
+from opengwasdb.completion.checkpoint import CPRA_CHECKPOINT_FORMAT, checkpoint_dir_for
+from opengwasdb.completion.regions import region_blocks
+from opengwasdb.layouts.ragged import complete
+from opengwasdb.model.regions import read_store_regions
+from opengwasdb.validation.observed_view import ObservedViewRefused
+from opengwasdb.validation.validate import validate_store
+from opengwasdb.variants.dbsnp import PROVENANCE, DbsnpError
+from tests.cpra_stores import assert_values, source_cpras, values
+from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
+from tests.test_cpra_completion import _project_on_the_first_eigenvector, _write_panel_block
+from tests.test_cpra_ragged_ssf import _A, _source
+
+_LEFT = "1:100004:CAA:C"
+_NAMED = "1:100016:A:G"
+_OUTSIDE = "1:100021:A:G"
+
+
+@dataclass(frozen=True)
+class _Inputs:
+    genome: Path
+    dbsnp: Path
+    panel: Path
+    source: Path
+    destination: Path
+
+    def complete_args(self) -> list[str]:
+        return [
+            "complete-ragged", str(self.source), str(self.destination),
+            "--ld-panel", str(self.panel), "--byte-genome", str(self.genome),
+            "--dbsnp", str(self.dbsnp), "--release-id", "completed",
+        ]
+
+
+@pytest.fixture
+def inputs(tmp_path: Path) -> _Inputs:
+    genome = primary_genome(tmp_path / "genome.bytes")
+    dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome)
+    panel = tmp_path / "panel"
+    _write_panel_block(panel, "100005-100022", [
+        ("1:100005:A:AA", 100_005, "A", 0.2, "AA"),
+        ("1:100006:A:AAA", 100_006, "A", 0.3, "AAA"),
+        ("1:100009:A:G", 100_009, "G", 0.4, ""),
+        ("1:100011:C:T", 100_011, "C", 0.8, ""),
+        ("1:100013:C:T", 100_013, "T", 0.1, ""),
+        ("1:100016:A:G", 100_016, "A", 0.2, ""),
+        ("1:100021:A:G", 100_021, "G", 0.2, ""),
+        ("1:100022:A:G", 100_022, "A", 0.2, ""),
+    ])
+    _source(tmp_path / "a.tsv.gz", _A)
+    manifest = tmp_path / "analyses.tsv"
+    manifest.write_text(
+        "analysis_index\tanalysis_id\tfiltered_file\tsource_genome_build"
+        "\tstored_effect_scale\toriginal_sd_method\n"
+        "0\ta\ta.tsv.gz\thg38\tsd\tdeclared_standardised\n",
+        encoding="utf-8",
+    )
+    regions = write_region_table(tmp_path / "regions.tsv", [
+        ("a", "cis", "1", 100_004, 100_004),
+        ("a", "significant_trans", "1", 100_013, 100_016),
+    ])
+    source = tmp_path / "observed"
+    built = CliRunner().invoke(app, [
+        "build-ragged-ssf", str(manifest), str(tmp_path), str(source),
+        "--store-id", "s", "--release-id", "observed",
+        "--association-coverage", "cis_and_signals", "--allow-unverified-eaf",
+        "--regions", str(regions), "--admission-record", str(tmp_path / "admission"),
+        "--byte-genome", str(genome), "--dbsnp", str(dbsnp),
+    ])
+    assert built.exit_code == 0, (built.output, built.exception)
+    return _Inputs(genome, dbsnp, panel, source, tmp_path / "completed")
+
+
+def test_cli_preserves_observed_rows_and_adds_only_retained_cpras(
+    inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _project_on_the_first_eigenvector(monkeypatch)
+    runner = CliRunner()
+    result = runner.invoke(app, inputs.complete_args())
+    assert result.exit_code == 0, (result.output, result.exception)
+    summary = json.loads(result.output.splitlines()[-1])
+    assert summary["regions_without_block"] == []
+    assert summary["association_coverage"] == "cis_and_signals"
+
+    observed, completed = values(inputs.source), values(inputs.destination)
+    assert len(observed) == 6
+    assert_values({k: completed[k] for k in observed}, observed)
+    assert set(completed) - set(observed) == {_LEFT, _NAMED}
+    assert _OUTSIDE not in completed
+    assert completed[_NAMED][1] < 0
+    assert completed[_NAMED][2] == pytest.approx(0.8, abs=1e-3)
+    origins = source_cpras(inputs.destination)
+    assert {k: origins[k] for k in observed} == source_cpras(inputs.source)
+    assert origins[_LEFT] is None and origins[_NAMED] is None
+
+    with open_release(inputs.destination).query() as query:
+        with pytest.warns(RsidAliasWarning, match="identifier=rs116 rsid=rs16"):
+            rows = query.variants(["rs116"])
+        assert [(row["cpra"], row["rsid"]) for row in rows.values()] == [(_NAMED, "rs16")]
+        assert query.variants(["rs12", "rs13"]) == {}
+    verdict_path = tmp_path / "observed-view.json"
+    checked = runner.invoke(app, [
+        "check-observed-view", str(inputs.source), str(inputs.destination), "--seed", "2",
+        "--output", str(verdict_path), "--ld-panel", str(inputs.panel),
+    ])
+    assert checked.exit_code == 0, (checked.output, checked.exception)
+    assert json.loads(verdict_path.read_text())["passed"]
+    validation = validate_store(inputs.destination, byte_genome=inputs.genome, dbsnp=inputs.dbsnp)
+    assert validation.ok, validation.findings
+    assert not {
+        "variant_table.ref_alt", "variant_table.indel_left_aligned", "variant_table.rsid_dbsnp",
+    } & validation.skipped.keys()
+    assert (inputs.source / "regions.tsv").read_bytes() == (
+        inputs.destination / "regions.tsv"
+    ).read_bytes()
+    table = read_store_regions(inputs.source)
+    assert table is not None
+    cis = tuple(region for region in table.regions["a"] if region.kind == "cis")
+    assert len(cis) == 1 and cis[0].end == 100_004
+    with ByteGenome.open(inputs.genome) as genome:
+        left = region_blocks({0: cis}, inputs.panel, "EUR", genome=genome)
+    assert not left.uncovered
+    assert [block.block_id for block in left.blocks[0]] == ["1/100005-100022"]
+
+
+def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
+    inputs: _Inputs, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _project_on_the_first_eigenvector(monkeypatch)
+    inputs.destination.mkdir()
+    previous = inputs.destination / "previous"
+    previous.write_bytes(b"previous release")
+
+    def interrupted(*args, **kwargs):
+        raise RuntimeError("stopped after block checkpoints")
+
+    runner = CliRunner()
+    with monkeypatch.context() as patched:
+        patched.setattr(complete, "_write_completed_zarr", interrupted)
+        stopped = runner.invoke(app, [*inputs.complete_args(), "--overwrite"])
+    assert isinstance(stopped.exception, RuntimeError)
+    assert "stopped after block checkpoints" in str(stopped.exception)
+    checkpoint = checkpoint_dir_for(inputs.destination)
+    saved = (checkpoint / "build_params.json").read_bytes()
+    assert json.loads(saved)["checkpoint_format"] == CPRA_CHECKPOINT_FORMAT
+    blocks = {path: path.read_bytes() for path in (checkpoint / "blocks").glob("*.npz")}
+    assert len(blocks) == 1
+    names = inputs.dbsnp / PROVENANCE
+    original = names.read_bytes()
+    names.write_bytes(original + b"\n")
+    try:
+        with pytest.raises(DbsnpError, match="checkpoint's dbSNP files changed"):
+            complete.resume_ragged_completion(checkpoint)
+    finally:
+        names.write_bytes(original)
+    assert previous.read_bytes() == b"previous release"
+    assert (checkpoint / "build_params.json").read_bytes() == saved
+    assert all(path.read_bytes() == payload for path, payload in blocks.items())
+
+    def must_reuse(*args, **kwargs):
+        raise AssertionError("resuming should reuse the already completed CPRA block")
+
+    monkeypatch.setattr(complete, "_run_block", must_reuse)
+    resumed = runner.invoke(app, ["complete-ragged-resume", str(checkpoint)])
+    assert resumed.exit_code == 0, (resumed.output, resumed.exception)
+    assert not checkpoint.exists()
+    assert set(values(inputs.destination)) - set(values(inputs.source)) == {_LEFT, _NAMED}
+
+
+@pytest.mark.parametrize("changed", ["panel", "genome"])
+def test_ragged_observed_view_refuses_a_different_reference(
+    inputs: _Inputs, monkeypatch: pytest.MonkeyPatch, changed: str,
+) -> None:
+    from opengwasdb.validation.observed_view import check_observed_view
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    result = CliRunner().invoke(app, inputs.complete_args())
+    assert result.exit_code == 0, (result.output, result.exception)
+    panel_table = inputs.panel / "EUR" / "1" / "100005-100022.tsv"
+    panel_table.write_bytes(panel_table.read_bytes() + b"\n")
+    with pytest.raises(ObservedViewRefused, match="recorded panel digest"):
+        check_observed_view(inputs.source, inputs.destination, seed=2, ld_panel=inputs.panel)

@@ -41,32 +41,37 @@ records the seed, the sample and the counts, so a pass is a measured zero; a ref
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
-from contextlib import closing
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from ogquery.cpra import ReferenceSequence
 
-from opengwasdb.completion.block import panel_positions
+from opengwasdb.completion.genome import completion_genome
 from opengwasdb.completion.ld_panel import (
     LDBlock,
     LdPanelNotFoundError,
     check_panel_has_chromosomes,
+    panel_digest,
 )
 from opengwasdb.completion.regions import (
     analysis_regions,
+    block_region_positions,
     has_trait_position,
     inside,
     region_blocks,
 )
 from opengwasdb.index.release_index import QUALITY_BLOCKS, ReleaseIndex, UnreadableIndex
 from opengwasdb.model.analyses import Analysis, read_analysis_records
+from opengwasdb.model.ld_panel_files import bound_panel_inputs, scan_panel_inputs
 from opengwasdb.model.regions import Region, RegionTable, RegionTableError, read_store_regions
 from opengwasdb.store.open import OpenGWASDBStore
 from opengwasdb.store_reader.associations import Cells, CsrReader, Inspection, State, Tally
-from opengwasdb.store_reader.enums import AssociationCoverage, CompletionState
+from opengwasdb.store_reader.enums import AssociationCoverage
+from opengwasdb.store_reader.format import carries_cpra
 from opengwasdb.store_reader.stored import sequence_arrays
 from opengwasdb.validation.observed_view import (
     SE_OUT_OF_RANGE_FAILING,
@@ -77,8 +82,9 @@ from opengwasdb.validation.observed_view import (
     _Cells,
     _map_axis,
     _observed,
-    _open_checked,
+    _open_pair_releases,
     _plane_difference,
+    _require_cpra_index,
     _store_record,
     above_the_bound,
     count_infinite_cells,
@@ -145,6 +151,13 @@ def check_ragged(
     pair = _open_pair(Path(source_path), Path(target_path))
     completion = _completion_provenance(pair.target, pair.target_path)
     panel = _open_panel(ld_panel, ancestry, completion, pair.source_path, pair.source)
+    with _verified_cpra_panel(panel, pair.source, completion) as verified:
+        return _compare_pair(pair, verified, seed, n_random, started)
+
+
+def _compare_pair(
+    pair: _Pair, panel: _Panel, seed: int, n_random: int, started: float,
+) -> ObservedViewVerdict:
     analyses = _analyses_record(pair)
     axis = _map_axis(pair.source_path, pair.target_path, pair.n_source_rows, pair.n_target_rows)
     record: dict[str, Any] = {
@@ -193,8 +206,10 @@ class _Pair:
 
 
 def _open_pair(source_path: Path, target_path: Path) -> _Pair:
-    source = _open_checked(source_path, "source", CompletionState.OBSERVED_ONLY)
-    target = _open_checked(target_path, "target", CompletionState.REFERENCE_COMPLETED)
+    source, target = _open_pair_releases(source_path, target_path)
+    if carries_cpra(source.manifest.format_version):
+        _require_cpra_index(source)
+        _require_cpra_index(target)
     if "imputed" not in _open_group(target_path, "target"):
         raise ObservedViewRefused(f"target store {target_path} has no `imputed` mask to check")
     rows = []
@@ -245,6 +260,7 @@ class _Panel:
     cis_window_bp: int
     table: RegionTable | None
     coverage: AssociationCoverage
+    genome: ReferenceSequence | None = None
 
 
 def _open_panel(
@@ -277,6 +293,35 @@ def _open_panel(
         Path(ld_panel), recorded, int(completion["cis_window_bp"]), table,
         source.manifest.association_coverage,
     )
+
+
+@contextmanager
+def _verified_cpra_panel(
+    panel: _Panel, source: OpenGWASDBStore, completion: dict[str, Any],
+) -> Iterator[_Panel]:
+    """Rebuild CPRA geometry only from the verified genome and the same panel."""
+    if not carries_cpra(source.manifest.format_version):
+        yield panel
+        return
+    path = completion.get("byte_genome")
+    if not isinstance(path, str) or not path:
+        raise ObservedViewRefused("target completion does not record its Byte Genome path")
+    try:
+        with completion_genome(source.manifest, path, source=str(source.path)) as genome:
+            assert genome is not None
+            inputs = scan_panel_inputs(panel.path, panel.ancestry)
+            with bound_panel_inputs(inputs):
+                if panel_digest(panel.path, panel.ancestry) != completion.get("ld_panel_digest"):
+                    raise ObservedViewRefused(
+                        f"LD panel {panel.path} differs from the target's recorded panel digest"
+                    )
+                yield replace(panel, genome=genome.handle)
+                if scan_panel_inputs(panel.path, panel.ancestry).version != inputs.version:
+                    raise ObservedViewRefused(f"LD panel {panel.path} changed during the check")
+    except (OSError, ValueError, KeyError, IndexError) as exc:
+        if isinstance(exc, ObservedViewRefused):
+            raise
+        raise ObservedViewRefused(f"cannot verify the CPRA Ragged inputs: {exc}") from exc
 
 
 def _analyses_record(pair: _Pair) -> dict[str, Any]:
@@ -358,7 +403,9 @@ def _retained(
         )
     except RegionTableError as exc:
         raise ObservedViewRefused(str(exc)) from exc
-    return _Retained(regions, region_blocks(regions, panel.path, panel.ancestry).blocks)
+    return _Retained(
+        regions, region_blocks(regions, panel.path, panel.ancestry, genome=panel.genome).blocks,
+    )
 
 
 class _RegionRows:
@@ -374,7 +421,7 @@ class _RegionRows:
         for block in blocks:
             if block.block_id not in self._by_block:
                 self._by_block[block.block_id] = (
-                    self._target_rows.rows_of(block.alids), panel_positions(block)
+                    self._target_rows.rows_of(block.alids), block_region_positions(block)
                 )
             rows, positions = self._by_block[block.block_id]
             parts.append(rows[inside(regions, block.chrom, positions) & (rows >= 0)])

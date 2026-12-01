@@ -20,6 +20,43 @@
   are renamed in #517's slices as each is touched. CPRA formation lives in **ogquery**,
   against a memory-mapped byte genome (§7).
 
+*Clarification, 28 Nov 2026 (#517's contract slice); the decision is unchanged.* Where
+Implementation item 1 says spec "§9 (signed for ALT)", it means spec **§5**, Allele
+orientation and signed statistics. Spec §9, EAF and INFO metadata, changes too, because
+EAF becomes ALT's frequency. Both are written in the spec, with §2, §4.0, §20.0a and §21.
+
+*Settled past this ADR, 28 Nov 2026 (#517's contract slice, on the owner's rulings).*
+The spec settles six points this ADR leaves open or states otherwise. Where the two
+differ, the spec holds.
+
+- **Resolved rows carry no `effect_allele`.** §9 item 4 and Implementation item 5
+  ("effect = ALT in `resolve_rows`") have every resolved row carry `effect_allele`, ALT
+  on a 0.4.0 release. The owner's query contract (above: "no per-row orientation
+  flag") rules otherwise. A 0.4.0 row carries `ref`, `alt` and `cpra`, and no
+  `effect_allele`. The release states ALT once, in `cpra_normal_form.signed_for`, and
+  an `Associations` answer carries that form (spec §19). A 0.3 release's rows keep
+  `effect_allele`.
+- **`variant_table.cpra_shape`, not `variant_table.indel_trimmed`** (§8). Trimming
+  applies to SNVs and substitutions too (§2), so the reference-free rule judges every
+  row and is named for that (spec §20.0a).
+- **One option, `--byte-genome PATH`.** §8's `validate --reference` is
+  `validate --byte-genome`. The same option gives the Byte Genome to every build, every
+  `complete-*` and #518's `to-cpra`. A reference is always a Byte Genome, so §8's "(or a
+  FASTA)" is withdrawn. A 0.4.0 build and every `complete-*` refuse to run without it
+  (spec §2).
+- **`lift_reference_mismatch` for lifted SNVs and substitutions.** Ruling 2 extends the
+  lifted indel's REF check to them. A lifted SNV or substitution whose declared REF,
+  projected, GRCh38 does not carry is dropped and counted as `lift_reference_mismatch`.
+  §3's `ref_mismatch` is for a native row.
+- **`contig_not_primary`** (owner, 28 Nov). A GRCh38 source row on a contig other than
+  the 25 primary ones (`chrUn_…`, alt or random) is dropped and counted under this new
+  Admission reason, logged as `allele_not_reference` is, because a CPRA exists only on
+  the primary contigs. So `admission/17` adds five reasons, not §8's four.
+- **A declared substitution is checked untrimmed** (§3: "nothing is kept unchecked").
+  Its whole declared REF is compared with GRCh38's span at its position, and only then
+  trimmed. `CC`/`TC` with `CC` declared, at a genome `CA`, is `ref_mismatch`. An
+  undeclared one is trimmed first (ruling 9).
+
 In this ADR, **ALID** names today's key, `chr:pos:A1:A2` (SNVs alphabetical, indels
 reference-first since 0.2.2), and **CPRA** the 0.4.0 key.
 
@@ -366,7 +403,10 @@ the alleles without reversing them. #479 changed both. A multi-base substitution
 placed by its span (`_place_span`, `ecbdd324`): every base on one contig and strand, each
 the next along in the strand's direction, so within one chain block, by
 `span_lift.span_target`, which the
-LD import shares (`5490c968`). On a reverse-strand block its alleles are
+LD import shares (`5490c968`). #517 moved the builders' lift onto the chain's blocks
+themselves (`span_lift.span_in_one_block`, both ends in one block of one chain), the
+rule its indel projection uses, since two chains meeting with no gap pass the per-base
+run but are not one block. On a reverse-strand block its alleles are
 reverse-complemented by the one projection every lift calls,
 `project_lifted_alleles`. An indel is refused until its projection is built
 (`IndelLiftRefused`, slice 4a). That projection must:

@@ -58,8 +58,8 @@ SURFACE: dict[str, tuple[Callable[..., Any], str]] = {
         opengwasdb.ld.BuildInputs,
         "(pgen: 'tuple[Path, ...]', keep: 'Path', pcs: 'Path | None', pc_source: 'str | None', "
         "panel_id: 'str', ancestry: 'str', genotype_source: 'str', r_scale: 'int', "
-        "t_partner: 'float', k: 'int' = 10, k_min: 'int' = 5, mac_min: 'int' = 20, "
-        "info_min: 'float | None' = 0.8, mac_min_haploid: 'int' = 10, "
+        "t_partner: 'float', byte_genome: 'Path', k: 'int' = 10, k_min: 'int' = 5, "
+        "mac_min: 'int' = 20, info_min: 'float | None' = 0.8, mac_min_haploid: 'int' = 10, "
         "pc_check_from: 'Path | None' = None) -> None",
     ),
     "opengwasdb.ld.Finding": (

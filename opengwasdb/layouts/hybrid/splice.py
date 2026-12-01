@@ -60,6 +60,15 @@ from typing import Any
 
 import numpy as np
 
+from opengwasdb.admission.membership import (
+    ADMISSION_MEMBERSHIP_PROVEN,
+    AdmissionMembershipError,
+    MembershipAdmission,
+    append_membership,
+    read_membership_counts,
+    retain_membership,
+    write_membership_counts,
+)
 from opengwasdb.clumps import (
     HAPLOID,
     HAPLOID_MT,
@@ -104,6 +113,13 @@ from opengwasdb.layouts.hybrid.splice_add import (
     spliced_record,
     union_axis,
 )
+from opengwasdb.layouts.hybrid.splice_cpra import (
+    CpraSpliceReferences,
+    CpraUnionRows,
+    cpra_union_rows,
+    open_splice_references,
+    write_cpra_axis,
+)
 from opengwasdb.layouts.hybrid.splice_se import (
     AddedSe,
     completion_se_exceptions,
@@ -112,6 +128,7 @@ from opengwasdb.layouts.hybrid.splice_se import (
 )
 from opengwasdb.layouts.ragged.zarr_csr import analyses_spanning
 from opengwasdb.model.analyses import write_analyses
+from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, ADMISSION_COUNTS_SHA256
 from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, declares_record
 from opengwasdb.store.collisions import written as collisions_written
@@ -131,7 +148,7 @@ from opengwasdb.store_reader.encoding.codec import (
     ZOverflowTable,
 )
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
-from opengwasdb.store_reader.format import ALID_SIDECAR_FORMAT_VERSION
+from opengwasdb.store_reader.format import ALID_SIDECAR_FORMAT_VERSION, CPRA_FORMAT_VERSION
 from opengwasdb.store_reader.guard import (
     ANALYSIS,
     VARIANT,
@@ -141,7 +158,7 @@ from opengwasdb.store_reader.guard import (
 )
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.layout import ArrayRole, shard_layout
-from opengwasdb.store_reader.manifest import release_spaces
+from opengwasdb.store_reader.manifest import StoreManifest, release_spaces
 from opengwasdb.store_reader.release import release_arrays
 from opengwasdb.version import __version__
 
@@ -249,6 +266,7 @@ class SplicePlan:
 
     source: Path
     source_release_id: str
+    source_format_version: str
     source_fingerprint: dict[str, Any]
     analysis_ids: tuple[str, ...]
     dropped: tuple[str, ...]
@@ -297,6 +315,7 @@ class SplicePlan:
     #: Each added Analysis's `se_coefficients` row and SE gate measurements, for an add into
     #: an `int8_residual` release (`splice_se`, ruling 10); None otherwise.
     added_se: AddedSe | None = None
+    admission: MembershipAdmission | None = None
 
     @property
     def added_se_coefficients(self) -> np.ndarray | None:
@@ -435,6 +454,7 @@ def plan_splice(
     ids = tuple(row["analysis_id"] for row in table.rows)
     side = None if add is None else _added(root, table, Path(add).resolve(), drop, source_record)
     dropped = _refuse_drop(ids, drop, adding=side is not None)
+    admission = _plan_admission(root, ids, dropped, side)
     keep = ~np.isin(np.array(ids, dtype=object), np.array(dropped, dtype=object))
     if side is None:
         _refuse_fallback_change(table.rows, keep)
@@ -442,10 +462,11 @@ def plan_splice(
         _as_refusal(refuse_fallback, table.rows, keep, side.table.rows)
     analysis_map = IndexMap.keeping(keep)
     shared_map, removed = _shared_map(root, analysis_map, None if side is None else side.path)
-    union = {} if side is None else _union(path, shared_map, side, source_collisions)
+    union = {} if side is None else _union(root, shared_map, side, source_collisions)
     plan = SplicePlan(
         source=path,
         source_release_id=root.manifest.release_id,
+        source_format_version=root.manifest.format_version,
         source_fingerprint=fingerprint,
         analysis_ids=ids,
         dropped=dropped,
@@ -465,9 +486,27 @@ def plan_splice(
         source_collisions=source_collisions,
         n_variants_after=union.pop("n_variants_after", shared_map.n_after),
         add=side,
+        admission=admission,
         **union,
     )
     return plan if side is None else replace(plan, added_se=_added_se(plan))
+
+
+def _plan_admission(
+    root: OpenGWASDBStore, ids: Sequence[str], dropped: Sequence[str], side: AddSide | None,
+) -> MembershipAdmission | None:
+    if root.manifest.format_version != CPRA_FORMAT_VERSION:
+        return None
+    drop_ids = set(dropped)
+    try:
+        before = read_membership_counts(root, ids)
+        kept = retain_membership(before, kept=[aid for aid in ids if aid not in drop_ids],
+                                 removed=dropped)
+        if side is None:
+            return kept
+        return append_membership(kept, read_membership_counts(open_store(side.path), side.ids))
+    except AdmissionMembershipError as exc:
+        raise SpliceError(str(exc)) from exc
 
 
 def _added_se(plan: SplicePlan) -> AddedSe | None:
@@ -510,14 +549,39 @@ def _added(
     return side
 
 
-def _union(path: Path, shared_map: IndexMap, side: AddSide,
+def _union(root: OpenGWASDBStore, shared_map: IndexMap, side: AddSide,
            source_collisions: CollisionRecord | None) -> dict[str, Any]:
     """The spliced axis after an add (§2), each side's map onto it, and the names at the
     merge (§7), whose refusals are the plan's."""
+    path = root.path
+    union = union_axis(path, shared_map.old_to_new >= 0, side.path)
+    result = {
+        "shared_map": IndexMap(union.source_map), "increment_map": union.increment_map,
+        "n_variants_after": union.n_after, "added_alids": union.added_alids,
+        "increment_counts": _increment_counts(side),
+    }
+    if root.manifest.format_version == CPRA_FORMAT_VERSION:
+        result["name_changes"] = tuple(_cpra_union(path, side.path, union).changes)
+        return result
+    return {**result, **_legacy_names(path, side, union, source_collisions)}
+
+
+def _cpra_union(source: Path, increment: Path, union: UnionAxis) -> CpraUnionRows:
+    from opengwasdb.variants.dbsnp import DbsnpError
+
+    try:
+        return cpra_union_rows(source, union.source_map, increment, union.increment_map,
+                               union.n_after)
+    except DbsnpError as exc:
+        raise SpliceError(str(exc)) from exc
+
+
+def _legacy_names(
+    path: Path, side: AddSide, union: UnionAxis, source_collisions: CollisionRecord | None,
+) -> dict[str, Any]:
     increment_collisions = _as_refusal(recorded_collisions, open_store(side.path))
     if increment_collisions is None or increment_collisions.partial:
         raise SpliceError(f"{side.path}: build_inputs records no whole source_alid_collisions")
-    union = union_axis(path, shared_map.old_to_new >= 0, side.path)
     merged = _as_refusal(
         lambda: merge_axes(
             path, side.path, union, disputed=recorded_disputes(open_store(side.path)),
@@ -529,10 +593,7 @@ def _union(path: Path, shared_map: IndexMap, side: AddSide,
     return {
         "collisions": _collisions_label(source_collisions),
         "increment_collisions": increment_collisions,
-        "shared_map": IndexMap(union.source_map), "increment_map": union.increment_map,
-        "n_variants_after": union.n_after, "added_alids": union.added_alids,
         "name_changes": tuple(merged.changes), "kept_blanks": tuple(merged.kept_blanks),
-        "increment_counts": _increment_counts(side),
     }
 
 
@@ -697,6 +758,8 @@ class SpliceRequest:
     indexed_subsets: Mapping[str, SubsetInput] | None = None
     ld_stores_y: Mapping[str, str | Path] | None = None
     ld_stores_mt: Mapping[str, str | Path] | None = None
+    byte_genome: str | Path | None = None
+    dbsnp: str | Path | None = None
 
 
 def preflight(
@@ -710,10 +773,7 @@ def preflight(
     plan = plan_splice(
         source_path, add=request.add, drop=request.drop, source_record=request.source_record
     )
-    return plan, refuse_post_inputs(
-        source_path, request.ld_stores, request.indexed_subsets,
-        ld_stores_y=request.ld_stores_y, ld_stores_mt=request.ld_stores_mt,
-    )
+    return plan, _request_post_inputs(plan, request)
 
 
 def _refuse_source(path: Path) -> OpenGWASDBStore:
@@ -736,7 +796,7 @@ def _refuse_source(path: Path) -> OpenGWASDBStore:
             "Hybrid only (ADR 0112 §1)"
         )
     try:
-        require_splice_formats(root)
+        require_splice_formats(root, cpra_drop_plan=True)
     except PinError as exc:
         raise SpliceError(str(exc)) from exc
     return root
@@ -748,13 +808,17 @@ def _refuse_increment(path: Path, *, source_version: str) -> OpenGWASDBStore:
     records the panel it read (Consequences)."""
     from opengwasdb.layouts.hybrid.increment import SPLICE_FORMAT_VERSIONS
 
+    supported = (CPRA_FORMAT_VERSION,) if source_version == CPRA_FORMAT_VERSION else (
+        SPLICE_FORMAT_VERSIONS
+    )
     for name in ("manifest.json", "dense/manifest.json"):
         manifest = path / name
         version = _manifest(manifest).get("format_version") if manifest.is_file() else None
-        if version is not None and version not in SPLICE_FORMAT_VERSIONS:
+        if version is not None and version not in supported:
             raise SpliceError(
                 f"{manifest}: the Increment is format_version {version}, and SOURCE is "
-                f"{source_version}; splice supports {' or '.join(SPLICE_FORMAT_VERSIONS)}. "
+                f"format_version {source_version}; splice supports {' or '.join(supported)} "
+                "for an Increment of this SOURCE. "
                 "A release never takes an Increment of another series, "
                 "whose statistics may be signed for other alleles, a silent sign "
                 "error (ADR 0112 §11, #517)"
@@ -847,7 +911,8 @@ def _shared_map(
     with closing(root.variant_axis(aliases=False)) as axis:
         n_shared = int(axis.n_variants)
         found = axis.identity_by_indices(pruned, expect_space=release_spaces(root.path).variant)
-        removed = tuple(str(a) for a in found["alid"])
+        key = "cpra" if axis.keys_are_cpra else "alid"
+        removed = tuple(str(a) for a in found[key])
     if increment is not None and removed:
         held = increment_holds(increment, removed)
         pruned, removed = pruned[~held], tuple(a for a, h in zip(removed, held, strict=True)
@@ -899,6 +964,7 @@ class PostInputs:
     ld_stores_mt: dict[str, str] | None = None
     clump_pins: _ClumpPins | None = None
     subset_lists: dict[str, VariantList] = field(default_factory=dict)
+    cpra: CpraSpliceReferences | None = None
 
 
 def refuse_post_inputs(
@@ -908,9 +974,12 @@ def refuse_post_inputs(
     *,
     ld_stores_y: Mapping[str, str | Path] | None = None,
     ld_stores_mt: Mapping[str, str | Path] | None = None,
+    byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> PostInputs:
     """Require exactly SOURCE's reference maps and indexed subsets (§3, §4)."""
     root = open_store(Path(source))
+    cpra = _open_reference_pair(root.manifest, byte_genome, dbsnp)
     recorded = _recorded_clumping(root)
     dense = recorded[0] if recorded is not None else None
     genome = _clumping_paths(dense, "ld_stores", ld_stores, "--ld-store", "LD Store")
@@ -934,7 +1003,17 @@ def refuse_post_inputs(
         ld_stores_mt=haploid[HAPLOID_MT.chromosome] or None,
         clump_pins=pins,
         subset_lists=_pinned_subset_lists(root, subsets),
+        cpra=cpra,
     )
+
+
+def _open_reference_pair(
+    manifest: StoreManifest, byte_genome: str | Path | None, dbsnp: str | Path | None,
+) -> CpraSpliceReferences | None:
+    try:
+        return open_splice_references(manifest, byte_genome, dbsnp)
+    except (OSError, ValueError) as exc:
+        raise SpliceError(str(exc)) from exc
 
 
 def _declares_clumping(root: OpenGWASDBStore, *, role: str = "SOURCE") -> bool:
@@ -1154,7 +1233,9 @@ def _pinned_subset_lists(
     for name, subset in held.items():
         attrs = dict(subset.attrs)
         _refuse_policy(name, given[name].overflow_only, attrs)
-        listed = read_variant_list(given[name].variant_list)
+        listed = read_variant_list(
+            given[name].variant_list, format_version=root.manifest.format_version,
+        )
         if listed.sha256 != attrs["input_sha256"]:
             raise SpliceError(
                 f"--indexed-subset {name}: {given[name].variant_list} has sha256 "
@@ -1561,26 +1642,71 @@ def _spliced_overflow_baseline(
     return values
 
 
-def _write_shared_axis(plan: SplicePlan, source: Path, staged: Path) -> None:
-    """The shared axis less the pruned rows, and with an add's new ones, every sidecar
-    written by the axis's one writer, and `dense_to_shared` moved through `shared_map`
-    (§4). A drop changes no name: each kept row keeps its rsID and `source_alid`; an add
-    names each row by §7's table (`splice_add.merge_axes`)."""
-    from opengwasdb.variants.axis import write_variant_axis
+def _write_shared_axis(
+    plan: SplicePlan, source: Path, staged: Path, cpra: CpraSpliceReferences | None,
+) -> dict[str, Any] | None:
+    """Rewrite the root axis and its Dense Component's map through shared_map (§4)."""
+    if cpra is not None:
+        provenance = _write_cpra_splice_axis(plan, staged, cpra)
+    else:
+        if plan.add is None:
+            _write_legacy_drop_axis(plan, source, staged)
+        else:
+            _write_union_axis(plan, staged)
+        provenance = None
+    dense_to_shared = np.load(dense_to_shared_path(source))
+    np.save(dense_to_shared_path(staged),
+            plan.shared_map.old_to_new[dense_to_shared].astype(dense_to_shared.dtype))
+    return provenance
+
+
+def _write_cpra_splice_axis(
+    plan: SplicePlan, staged: Path, cpra: CpraSpliceReferences,
+) -> dict[str, Any]:
+    from opengwasdb.variants.dbsnp import DbsnpError
+
+    if plan.add is None:
+        cpras, origins = _kept_cpra_rows(plan)
+    else:
+        assert plan.increment_map is not None
+        union = UnionAxis(plan.shared_map.old_to_new, plan.increment_map, plan.n_variants_after,
+                          plan.added_alids)
+        merged = _cpra_union(plan.source, plan.add.path, union)
+        if tuple(merged.changes) != plan.name_changes:
+            raise SpliceError("the source_cpra changes at the merge differ from the plan")
+        cpras, origins = merged.keys, merged.origins
+    try:
+        return write_cpra_axis(staged, cpras, origins, cpra.naming)
+    except DbsnpError as exc:
+        raise SpliceError(str(exc)) from exc
+
+
+def _kept_cpra_rows(plan: SplicePlan) -> tuple[list[str], list[str | None]]:
+    keys: list[str] = []
+    origins: list[str | None] = []
+    mapped = plan.shared_map.old_to_new
+    with closing(open_store(plan.source).variant_axis(aliases=False)) as axis:
+        for record in axis.records():
+            if mapped[record.variant_index] >= 0:
+                keys.append(str(record["cpra"]))
+                origins.append(record["source_cpra"])
+    if len(keys) != plan.n_variants_after:
+        raise SpliceError(f"{plan.source}: shared axis does not hold the planned kept rows")
+    return keys, origins
+
+
+def _write_legacy_drop_axis(plan: SplicePlan, source: Path, staged: Path) -> None:
+    """A drop changes no name: each kept legacy row keeps its rsID and source_alid (§7)."""
+    from opengwasdb.variants.axis import alid_record, write_variant_axis
     from opengwasdb.variants.normalise import CanonicalVariant
 
     mapped = plan.shared_map.old_to_new
-    if plan.add is not None:
-        _write_union_axis(plan, staged)
-        dense_to_shared = np.load(dense_to_shared_path(source))
-        np.save(dense_to_shared_path(staged),
-                mapped[dense_to_shared].astype(dense_to_shared.dtype))
-        return
     variants: list[CanonicalVariant] = []
     rsids: dict[str, str] = {}
     source_alids: list[str | None] = []
     with closing(open_store(source).variant_axis(aliases=False)) as axis:
-        for record in axis.records():
+        for any_record in axis.records():
+            record = alid_record(any_record)
             if mapped[record.variant_index] < 0:
                 continue
             variants.append(CanonicalVariant(record.chromosome, record.position,
@@ -1594,8 +1720,6 @@ def _write_shared_axis(plan: SplicePlan, source: Path, staged: Path) -> None:
     write_variant_axis(staged, variants, rsids, source_alids)
     if plan.source_collisions is not None:
         kept_record(plan.source_collisions, mapped).write(staged)
-    dense_to_shared = np.load(dense_to_shared_path(source))
-    np.save(dense_to_shared_path(staged), mapped[dense_to_shared].astype(dense_to_shared.dtype))
 
 
 def _write_union_axis(plan: SplicePlan, staged: Path) -> None:
@@ -1759,36 +1883,56 @@ class _Counts:
 
 
 def _stamp_manifests(
-    plan: SplicePlan, staged: Path, release_id: str, entry: dict[str, Any], counts: _Counts
+    plan: SplicePlan, staged: Path, release_id: str, entry: dict[str, Any], counts: _Counts,
+    dbsnp_provenance: dict[str, Any] | None,
 ) -> None:
     """Both manifests, by the rewrite's stamper (`stamp_manifests`): the new `release_id`
     and `created_at`, the counts recomputed, the per-Analysis provenance lists filtered,
     and the lineage entry appended (§4, §9)."""
     kept_ids = set(plan.kept_ids)
+    admission_digest = (
+        None if plan.admission is None else write_membership_counts(staged, plan.admission)
+    )
 
     def edit(path: Path, data: dict[str, Any]) -> None:
         provenance = _kept_provenance(data.get("provenance", {}), plan, kept_ids)
         if plan.add is not None:
             provenance = _added_provenance(provenance, plan, path.relative_to(staged))
-        else:
+        elif dbsnp_provenance is None:
             _dropped_disputes(provenance, plan)
+        if plan.admission is not None:
+            _stamp_admission(provenance, plan.admission, admission_digest)
         _retake_se_exceptions(provenance)
         provenance["n_analyses"] = plan.n_analyses_after
         provenance["lineage"] = [*provenance.get("lineage", []), entry]
-        _unknown_dispute_count(provenance)
+        if dbsnp_provenance is None:
+            _unknown_dispute_count(provenance)
         if path == staged / "manifest.json":
-            _stated_collisions(provenance, staged)
-            data["format_version"] = format_version_for(
-                carries_regions="regions" in data,
-                reference_first_indels=True,
-                carries_collision_record=declares_record(provenance),
-            )
+            if dbsnp_provenance is not None:
+                provenance["dbsnp"] = dbsnp_provenance
+            else:
+                _stated_collisions(provenance, staged)
+                data["format_version"] = format_version_for(
+                    carries_regions="regions" in data,
+                    reference_first_indels=True,
+                    carries_collision_record=declares_record(provenance),
+                )
             _root_counts(provenance, plan, counts)
         else:
             _dense_counts(provenance, counts)
         data["provenance"] = provenance
 
     stamp_manifests(staged, release_id, entry["at"], edit)
+
+
+def _stamp_admission(
+    provenance: dict[str, Any], admission: MembershipAdmission, digest: str | None,
+) -> None:
+    provenance["admission"] = admission.aggregate()
+    if digest is not None:
+        provenance[ADMISSION_COUNTS_SHA256] = digest
+    else:
+        provenance.pop(ADMISSION_COUNTS_SHA256, None)
 
 
 def _kept_provenance(
@@ -1857,7 +2001,7 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
     """`provenance` (SOURCE's, filtered to the kept) with the Increment's per-Analysis
     entries appended (§4), and the variants either build recorded a dispute reaching
     (§7): a later splice withholds a name at them too."""
-    from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS
+    from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS, CPRA_BUILD_PINS
     from opengwasdb.layouts.hybrid.splice_add import (
         Membership,
         SourceDisputes,
@@ -1875,6 +2019,11 @@ def _added_provenance(provenance: dict[str, Any], plan: SplicePlan, name: Path) 
         attested_assembly=plan.add.pins.attested.get("source_assembly"),
     ))
     if BUILD_INPUTS not in theirs:
+        return out
+    if plan.source_format_version == CPRA_FORMAT_VERSION:
+        out.setdefault(BUILD_INPUTS, {}).update(
+            {key: theirs[BUILD_INPUTS][key] for key in CPRA_BUILD_PINS}
+        )
         return out
     out.setdefault(BUILD_INPUTS, {})["rsid_disputes"] = spliced_disputes(
         SourceDisputes.of(open_store(plan.source)),
@@ -2023,6 +2172,50 @@ class _Phases:
         print(f"  {name}: {seconds:.1f}s", file=sys.stderr, flush=True)
 
 
+def _request_post_inputs(plan: SplicePlan, request: SpliceRequest) -> PostInputs:
+    inputs = refuse_post_inputs(
+        plan.source, request.ld_stores, request.indexed_subsets,
+        ld_stores_y=request.ld_stores_y, ld_stores_mt=request.ld_stores_mt,
+        byte_genome=request.byte_genome, dbsnp=request.dbsnp,
+    )
+    if plan.add is not None and plan.source_format_version == CPRA_FORMAT_VERSION:
+        _require_executable_plan(plan, inputs)
+        assert inputs.cpra is not None
+        hashes = {key: value for key, value in inputs.cpra.digests.items()
+                  if key.startswith("dbsnp/")}
+        if hashes != plan.add.pins.values["dbsnp_inputs"]:
+            raise SpliceError("the physical dbSNP files differ from the Increment's source record")
+    return inputs
+
+
+def _require_executable_plan(plan: SplicePlan, inputs: PostInputs) -> None:
+    if plan.source_format_version == CPRA_FORMAT_VERSION and inputs.cpra is None:
+        raise SpliceError(f"{plan.source}: format 0.4.0 splice requires --byte-genome and --dbsnp")
+
+
+def _require_unchanged_cpra_inputs(plan: SplicePlan, cpra: CpraSpliceReferences | None) -> None:
+    if cpra is None:
+        return
+    try:
+        cpra.require_unchanged()
+    except (OSError, ValueError) as exc:
+        raise SpliceError(str(exc)) from exc
+    if release_fingerprint(plan.source) != plan.source_fingerprint:
+        raise SpliceError(f"{plan.source}: SOURCE's fingerprint changed during the splice")
+    if plan.add is not None and release_fingerprint(plan.add.path) != plan.add.fingerprint:
+        raise SpliceError(f"{plan.add.path}: the Increment's fingerprint changed during the splice")
+
+
+def _cpra_lineage(plan: SplicePlan, references: CpraSpliceReferences) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "cpra_reference_inputs": references.digests, ADMISSION_MEMBERSHIP_PROVEN: True,
+    }
+    if plan.add is not None:
+        entry["increment_fingerprint"] = plan.add.fingerprint
+        entry["source_record"] = plan.add.pins.lineage_record()
+    return entry
+
+
 def splice_release(
     source: str | Path,
     destination: str | Path,
@@ -2036,6 +2229,8 @@ def splice_release(
     indexed_subsets: Mapping[str, SubsetInput] | None = None,
     reason: str | None = None,
     n_workers: int = 1,
+    byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> SpliceRun:
     """Write the release `source` less `drop` to `destination` (module docstring)."""
     from opengwasdb.layouts.hybrid.splice_proof import prove_splice
@@ -2045,12 +2240,16 @@ def splice_release(
     plan, inputs = preflight(source, destination_path, SpliceRequest(
         drop=drop, add=add, source_record=source_record, ld_stores=ld_stores,
         indexed_subsets=indexed_subsets, ld_stores_y=ld_stores_y, ld_stores_mt=ld_stores_mt,
+        byte_genome=byte_genome, dbsnp=dbsnp,
     ))
+    _require_executable_plan(plan, inputs)
     phases = _Phases(plan)
     with OpenGWASDBStore.staging(destination_path) as staged:
         release_id = str(uuid.uuid4())
         entry = lineage_entry(plan, reason=reason, at=datetime.now(UTC).isoformat())
-        added = _surgery(plan, staged.path, release_id, entry, phases)
+        if inputs.cpra is not None:
+            entry.update(_cpra_lineage(plan, inputs.cpra))
+        added = _surgery(plan, staged.path, release_id, entry, phases, inputs.cpra)
         post = _post_steps(staged.path, inputs, n_workers, phases)
         with phases.phase("proof"):
             _last_lineage(staged.path)
@@ -2061,7 +2260,10 @@ def splice_release(
                 staged.path, destination_path, error=SpliceError, what="spliced",
                 n_workers=n_workers, ld_stores=inputs.ld_stores, ld_stores_y=inputs.ld_stores_y,
                 ld_stores_mt=inputs.ld_stores_mt, stream=sys.stderr,
+                byte_genome=None if inputs.cpra is None else inputs.cpra.byte_genome,
+                dbsnp=None if inputs.cpra is None else inputs.cpra.naming.table.path,
             )
+        _require_unchanged_cpra_inputs(plan, inputs.cpra)
     report = {
         **plan.as_dict(), "release_id": release_id, "destination": str(destination_path),
         "added_analyses": added, "proof": proof, "validate": verdict, "post_steps": post,
@@ -2084,17 +2286,16 @@ def prove_staged(
     plan = plan_splice(
         source, add=request.add, drop=request.drop, source_record=request.source_record
     )
-    inputs = refuse_post_inputs(
-        plan.source, request.ld_stores, request.indexed_subsets,
-        ld_stores_y=request.ld_stores_y, ld_stores_mt=request.ld_stores_mt,
-    )
-    identity = _spliced_by(plan, destination_path)
+    inputs = _request_post_inputs(plan, request)
+    _require_executable_plan(plan, inputs)
+    identity = _spliced_by(plan, destination_path, inputs.cpra)
     phases = _Phases(plan)
     with phases.phase("proof"):
         _require_destination_post_steps(destination_path, inputs)
         proof = prove_splice(plan, destination_path, identity)
     with phases.phase("validate"):
         verdict = _validated(destination_path, inputs, n_workers)
+    _require_unchanged_cpra_inputs(plan, inputs.cpra)
     report = {
         **plan.as_dict(), "release_id": identity.release_id,
         "destination": str(destination_path), "proof": proof, "validate": verdict,
@@ -2103,7 +2304,9 @@ def prove_staged(
     return SpliceRun(destination_path, report)
 
 
-def _spliced_by(plan: SplicePlan, destination: Path) -> ReleaseIdentity:
+def _spliced_by(
+    plan: SplicePlan, destination: Path, cpra: CpraSpliceReferences | None = None,
+) -> ReleaseIdentity:
     """The identity of the release at `destination`, once its last lineage entry is the
     one this plan's splice wrote, with the same sources and Analysis changes."""
     manifest, entry = _last_lineage(destination)
@@ -2114,6 +2317,9 @@ def _spliced_by(plan: SplicePlan, destination: Path) -> ReleaseIdentity:
         "added": list(plan.added_ids),
         "dropped": list(plan.dropped),
     }
+    if cpra is not None:
+        _require_spliced_format(plan, destination, manifest)
+        wanted.update(_cpra_lineage(plan, cpra))
     differing = sorted(key for key, value in wanted.items() if entry.get(key) != value)
     if differing or manifest.get("store_id") != plan.store_id:
         raise SpliceError(
@@ -2121,6 +2327,13 @@ def _spliced_by(plan: SplicePlan, destination: Path) -> ReleaseIdentity:
             f"{', '.join(differing) or 'store_id'} differ"
         )
     return ReleaseIdentity(manifest["store_id"], manifest["release_id"])
+
+
+def _require_spliced_format(
+    plan: SplicePlan, destination: Path, manifest: Mapping[str, Any],
+) -> None:
+    if manifest.get("format_version") != plan.source_format_version:
+        raise SpliceError(f"{destination}: DESTINATION's format_version differs from SOURCE")
 
 
 def _last_lineage(destination: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -2153,6 +2366,8 @@ def _validated(release: Path, inputs: PostInputs, n_workers: int) -> dict[str, A
     verdict = validation_verdict(
         release, n_workers=n_workers, ld_stores=inputs.ld_stores, ld_stores_y=inputs.ld_stores_y,
         ld_stores_mt=inputs.ld_stores_mt, stream=sys.stderr,
+        byte_genome=None if inputs.cpra is None else inputs.cpra.byte_genome,
+        dbsnp=None if inputs.cpra is None else inputs.cpra.naming.table.path,
     )
     if not verdict["ok"]:
         raise SpliceError(f"{release} has {len(verdict['errors'])} validation error(s)")
@@ -2160,7 +2375,8 @@ def _validated(release: Path, inputs: PostInputs, n_workers: int) -> dict[str, A
 
 
 def _surgery(
-    plan: SplicePlan, staged: Path, release_id: str, entry: dict[str, Any], phases: _Phases
+    plan: SplicePlan, staged: Path, release_id: str, entry: dict[str, Any], phases: _Phases,
+    cpra: CpraSpliceReferences | None,
 ) -> dict[str, Any]:
     """Copy the source, and rewrite every structure through the maps (§4). Returns each
     added Analysis's `eaf` exception share and EAF-orientation verdict (§5, §12.3)."""
@@ -2174,7 +2390,7 @@ def _surgery(
     with phases.phase("overflow"):
         n_overflow = _splice_overflow(plan, plan.source, staged, share)
     with phases.phase("shared_axis"):
-        _write_shared_axis(plan, plan.source, staged)
+        dbsnp_provenance = _write_shared_axis(plan, plan.source, staged, cpra)
     with phases.phase("by_variant"):
         build_variant_index(staged, n_axis=plan.n_variants_after)
     with phases.phase("tables"):
@@ -2183,7 +2399,7 @@ def _surgery(
         counts = _Counts(n_overflow, plan.n_missing_off_panel, plan.n_imputed_held,
                          plan.n_failed_dropped,
                          plan.increment_counts.get("n_missing_imputation_failed", 0))
-        _stamp_manifests(plan, staged, release_id, entry, counts)
+        _stamp_manifests(plan, staged, release_id, entry, counts, dbsnp_provenance)
     # After the manifests: an add's pairs are estimated from the staged release, read as
     # the release it now is.
     if plan.rho_overflow_only is not None:
@@ -2233,6 +2449,7 @@ def _left_out(source: Path) -> frozenset[Path]:
     axis's files, each rewritten from the source."""
     ragged = source / "data.zarr" / "ragged"
     paths = {Path(p) for p in _REBUILT if (source / p).exists()}
+    paths.add(Path(ADMISSION_COUNTS_FILE))
     paths |= {Path("data.zarr/ragged") / e.name for e in ragged.iterdir() if e.is_dir()}
     paths |= {Path(e.name) for e in source.iterdir() if _axis_file(e)}
     return frozenset(paths)

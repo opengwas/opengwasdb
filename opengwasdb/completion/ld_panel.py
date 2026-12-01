@@ -32,21 +32,38 @@ import queue
 import threading
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
+from contextvars import copy_context
 from dataclasses import dataclass
+from decimal import Context, Decimal, localcontext
+from errno import EINVAL
 from functools import lru_cache
 from pathlib import Path
+from typing import BinaryIO, Literal
+from zipfile import BadZipFile
 
 import numpy as np
 import pysam
+from ogquery.cpra import CpraStatus, ReferenceSequence, to_cpra
 
 from opengwasdb.completion.impute import ld_pca, min_observed_points
 from opengwasdb.model.ld_panel_files import (
     INDEL_REFERENCE_PROVENANCE,
     INDEL_REFERENCE_TABLE,
+    PanelInputChanged,
+    PanelInputUnavailable,
     block_matrix_files,
+    bound_panel_version,
     chromosome_tables,
+    indel_reference_index,
     list_chromosomes,
+    panel_file_opener,
+    panel_input_exists,
     panel_input_files,
+    panel_input_io,
+    panel_input_path,
+    panel_input_size,
+    unavailable_panel_input,
 )
 from opengwasdb.store_reader.identity import (
     VariantNormalisationError,
@@ -88,8 +105,13 @@ class LDBlock:
     unplaced_indels: dict[str, int]
     unplaced_snvs: dict[str, int]
 
+    #: For a prepared CPRA block, the ALT frequency already settled with the key.
+    oriented_eaf: np.ndarray | None = None
+
     def eaf_for_a1(self) -> np.ndarray:
-        """Each row's frequency of its ALID's A1."""
+        """Each row's frequency for its ALID's A1 or its CPRA's ALT."""
+        if self.oriented_eaf is not None:
+            return self.oriented_eaf
         return np.where(self.flipped, 1.0 - self.eaf, self.eaf)
 
     def oriented_eigenvectors(self, eigenvectors: np.ndarray) -> np.ndarray:
@@ -168,6 +190,17 @@ def panel_variant(alid: str) -> CanonicalVariant | None:
         return None
 
 
+def panel_key_variant(key: str, *, cpra: bool) -> CanonicalVariant | None:
+    """The variant a panel row's key names: for a 0.4.0 completion (``cpra``) its CPRA's
+    chromosome, position, REF and ALT as `to_cpra` spelt them, the order a 0.4.0 Variant Table
+    holds them in (`variants.axis.CPRA_AXIS`), never re-sorted; for the 0.3 series its ALID's
+    (`panel_variant`)."""
+    if not cpra:
+        return panel_variant(key)
+    chrom, pos_s, ref, alt = key.split(":")
+    return CanonicalVariant(chrom, int(pos_s), ref, alt)
+
+
 #: An indel's key in an indel-reference table: its chromosome, its position,
 #: and its two alleles sorted, each as `identity_allele` spells it.
 IndelKey = tuple[str, int, str, str]
@@ -209,7 +242,7 @@ class IndelReferenceTableError(ValueError):
 def indel_reference_table(ancestry_dir: Path) -> Path | None:
     """The panel's indel-reference table, or None when it has none."""
     path = Path(ancestry_dir) / INDEL_REFERENCE_TABLE
-    return path if path.exists() else None
+    return path if panel_input_exists(path) else None
 
 
 @dataclass(frozen=True)
@@ -222,60 +255,140 @@ class _IndelReference:
 
 
 def _sha256(path: Path) -> str:
-    with open(path, "rb") as fh:
+    with panel_input_io(path), open(path, "rb", opener=panel_file_opener) as fh:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
-@lru_cache(maxsize=8)
-def _open_indel_reference(path: str) -> _IndelReference:
+def _read_indel_reference(path: str) -> _IndelReference:
     """The table at ``path``, once its provenance is found and its checksum
     matches the one the provenance records. A table that cannot say what
     evidence settled it, or is not the table its provenance describes, would
     place indels by a reference nothing vouches for."""
     table = Path(path)
+    provenance = _read_indel_provenance(table)
+    digest = _sha256(table)
+    if provenance["table_sha256"] != digest:
+        provenance_path = table.with_name(INDEL_REFERENCE_PROVENANCE)
+        raise IndelReferenceTableError(
+            f"{table} has sha256 {digest}, but {provenance_path} records table_sha256 "
+            f"{provenance['table_sha256']}: the table is not the one its provenance describes"
+        )
+    return _IndelReference(_panel_tabix(table), digest, provenance)
+
+
+def _read_indel_provenance(table: Path) -> dict[str, object]:
     provenance_path = table.with_name(INDEL_REFERENCE_PROVENANCE)
-    if not provenance_path.is_file():
+    if not panel_input_exists(provenance_path) or (
+        bound_panel_version() is None and not provenance_path.is_file()
+    ):
         raise IndelReferenceTableError(
             f"{table} has no {INDEL_REFERENCE_PROVENANCE} beside it, so nothing says "
             "what evidence settled its indels; completion does not read it (ADR 0079)"
         )
-    provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    with (
+        panel_input_io(provenance_path),
+        open(provenance_path, encoding="utf-8", opener=panel_file_opener) as handle,
+    ):
+        provenance = json.load(handle)
     if not isinstance(provenance, dict):
         raise IndelReferenceTableError(f"{provenance_path} is not a JSON object")
     missing = [key for key in _PROVENANCE_KEYS if provenance.get(key) is None]
     if missing:
         raise IndelReferenceTableError(f"{provenance_path} records no {', '.join(missing)}")
-    digest = _sha256(table)
-    if provenance["table_sha256"] != digest:
-        raise IndelReferenceTableError(
-            f"{table} has sha256 {digest}, but {provenance_path} records table_sha256 "
-            f"{provenance['table_sha256']}: the table is not the one its provenance describes"
-        )
-    return _IndelReference(pysam.TabixFile(path), digest, provenance)
+    return provenance
 
 
-# An opened table is its process's own. A block pool forks after the parent has
-# read the table, and a child reading through the parent's handle shares one file
-# offset with the parent and every other child, so their fetches read each other's
-# bytes: a fetch fails, splits a line, or ends early and leaves indels unplaced.
-os.register_at_fork(after_in_child=_open_indel_reference.cache_clear)
+def _panel_tabix(table: Path) -> pysam.TabixFile:
+    if bound_panel_version() is None:
+        return pysam.TabixFile(str(table))
+    index = indel_reference_index(table)
+    if not panel_input_exists(index):
+        raise OSError(f"index `{index}` not found")
+    with panel_input_path(table) as tabix_path, panel_input_path(index) as index_path:
+        try:
+            return pysam.TabixFile(tabix_path, index=index_path)
+        except OSError as exc:
+            # HTSlib reopens the checked descriptors and pysam can omit the errno.
+            raise unavailable_panel_input(table, exc) from exc
+
+
+class _IndelReferenceCache(threading.local):
+    """Keep a Tabix cursor private to the thread making its fetches."""
+
+    def __init__(self) -> None:
+        @lru_cache(maxsize=8)
+        def read(path: str, panel_version: str | None) -> _IndelReference:
+            return _read_indel_reference(path)
+
+        self.read = read
+
+    def clear(self) -> None:
+        self.read.cache_clear()
+
+
+_indel_references = _IndelReferenceCache()
+# A fork also inherits the calling thread's handles, which would share file offsets.
+os.register_at_fork(after_in_child=_indel_references.clear)
+
+
+def _open_indel_reference(path: str) -> _IndelReference:
+    return _indel_references.read(path, bound_panel_version())
+
+
+class PanelIndelReference:
+    """One CPRA preparation's indel-reference table, opened only if a block uses it."""
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self._opened: _IndelReference | None = None
+
+    def read(self) -> _IndelReference:
+        if self._opened is None:
+            assert self.path is not None
+            self._opened = _read_indel_reference(str(self.path))
+        return self._opened
+
+    def close(self) -> None:
+        if self._opened is not None:
+            self._opened.tabix.close()
+            self._opened = None
+
+
+@contextmanager
+def open_panel_indel_reference(ancestry_dir: Path) -> Iterator[PanelIndelReference]:
+    """Keep placement and provenance on one handle even if a path is reused between runs."""
+    reference = PanelIndelReference(indel_reference_table(ancestry_dir))
+    try:
+        yield reference
+    finally:
+        reference.close()
 
 
 def _table_references(
-    table: Path, chrom: str, start_bp: int, end_bp: int
+    tabix: pysam.TabixFile, table: Path, chrom: str, start_bp: int, end_bp: int,
 ) -> dict[IndelKey, str]:
     """``key -> reference`` for the settled indels the table holds in one
     block's extent."""
-    tabix = _open_indel_reference(str(table)).tabix
     if chrom not in tabix.contigs:
         return {}
     settled: dict[IndelKey, str] = {}
-    for line in tabix.fetch(chrom, max(start_bp - 1, 0), end_bp):
+    lines = tabix.fetch(chrom, max(start_bp - 1, 0), end_bp)
+    for line in _tabix_lines(table, lines):
         chromosome, pos, allele1, allele2, reference, _outcome = line.split("\t")
         key = indel_key(chromosome, pos, allele1, allele2)
         if key is not None and reference != ".":
             settled[key] = reference
     return settled
+
+
+def _tabix_lines(table: Path, lines: Iterable[str]) -> Iterator[str]:
+    try:
+        yield from lines
+    except ValueError as exc:
+        if bound_panel_version() is None or str(exc) != "iteration failed (error code -2)":
+            raise
+        # Pysam drops the errno and gives native read/seek and record errors the same code.
+        raise PanelInputUnavailable(None, str(exc), str(table)) from exc
 
 
 def indel_reference_rows(table: Path) -> Iterator[tuple[str, str, str, str, str, str]]:
@@ -284,7 +397,7 @@ def indel_reference_rows(table: Path) -> Iterator[tuple[str, str, str, str, str,
     outcome. Read only once its provenance vouches for it (ADR 0079 §6)."""
     tabix = _open_indel_reference(str(table)).tabix
     for contig in tabix.contigs:
-        for line in tabix.fetch(contig):
+        for line in _tabix_lines(table, tabix.fetch(contig)):
             chromosome, pos, allele1, allele2, reference, outcome = line.split("\t")
             yield chromosome, pos, allele1, allele2, reference, outcome
 
@@ -343,17 +456,35 @@ class PanelPlacement:
     is summed over LD blocks: an indel on a block boundary counts once per block.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, cpra: bool = False) -> None:
+        """``cpra``: the panel is keyed by CPRA (a 0.4.0 completion), so its record counts the
+        0.4.0 reasons too (`CPRA_INDEL_UNPLACED_REASONS`, `CPRA_SNV_UNPLACED_REASONS`), each
+        at 0 where no row was left out for it; the 0.3 record's reasons are fixed."""
+        indel_reasons, snv_reasons = (
+            (CPRA_INDEL_UNPLACED_REASONS, CPRA_SNV_UNPLACED_REASONS)
+            if cpra
+            else (INDEL_UNPLACED_REASONS, SNV_UNPLACED_REASONS)
+        )
+        self.cpra = cpra
         self.sources: set[str] = set()
         self.tables: set[Path] = set()
         self.n_indels = 0
         self.n_placed = 0
-        self.unplaced_indels = Counter({reason: 0 for reason in INDEL_UNPLACED_REASONS})
-        self.unplaced_snvs = Counter({reason: 0 for reason in SNV_UNPLACED_REASONS})
+        self.unplaced_indels = Counter({reason: 0 for reason in indel_reasons})
+        self.unplaced_snvs = Counter({reason: 0 for reason in snv_reasons})
         self.blocks: dict[Path, BlockPlacement] = {}
 
     def add(self, block: LDBlock) -> None:
-        self.blocks[block.tsv_path] = BlockPlacement.of(block)
+        unknown = (set(block.unplaced_indels) - set(self.unplaced_indels)) | (
+            set(block.unplaced_snvs) - set(self.unplaced_snvs)
+        )
+        if unknown:
+            raise ValueError(
+                f"LD block {block.block_id} counts rows unplaced for {sorted(unknown)}, which "
+                "this completion's record does not hold: it was keyed by the other series"
+            )
+        if not self.cpra:
+            self.blocks[block.tsv_path] = BlockPlacement.of(block)
         self.sources.add(block.indel_reference)
         if block.indel_reference == "table":
             table = indel_reference_table(block.tsv_path.parent.parent)
@@ -364,7 +495,9 @@ class PanelPlacement:
         self.unplaced_indels.update(block.unplaced_indels)
         self.unplaced_snvs.update(block.unplaced_snvs)
 
-    def record(self) -> dict[str, dict[str, object]]:
+    def record(
+        self, indel_reference: PanelIndelReference | None = None
+    ) -> dict[str, dict[str, object]]:
         """The completion record's two entries. ``panel_indels``: where the
         references came from, each table read (with its checksum and
         provenance), the indels read and placed, and, per reason, those not
@@ -376,7 +509,9 @@ class PanelPlacement:
         return {
             "panel_indels": {
                 "reference_from": source,
-                "tables": [indel_reference_record(table) for table in sorted(self.tables)],
+                "tables": [
+                    indel_reference_record(table, indel_reference) for table in sorted(self.tables)
+                ],
                 "n_indels": self.n_indels,
                 "n_placed": self.n_placed,
                 "unplaced": dict(self.unplaced_indels),
@@ -405,10 +540,15 @@ class PanelPlacement:
             )
 
 
-def indel_reference_record(table: Path) -> dict[str, object]:
+def indel_reference_record(
+    table: Path, indel_reference: PanelIndelReference | None = None
+) -> dict[str, object]:
     """What a completion records of the indel-reference table it read: its path,
     checksum, counts and revision, once its provenance vouches for it."""
-    opened = _open_indel_reference(str(table))
+    opened = (
+        _open_indel_reference(str(table))
+        if indel_reference is None else indel_reference.read()
+    )
     return {
         "path": str(table),
         "sha256": opened.sha256,
@@ -437,6 +577,7 @@ class _BlockTable:
 
     snp_ids: list[str]
     eaf: np.ndarray
+    eaf_text: list[str]
     min_bp: int
     max_bp: int
     effect: list[str] | None
@@ -466,14 +607,16 @@ def _optional_column(rows: list[dict[str, str]], names: set[str], name: str) -> 
 
 def _read_block_tsv(tsv_path: Path) -> _BlockTable:
     """Parse a block TSV."""
-    with open(tsv_path) as fh:
+    with panel_input_io(tsv_path), open(tsv_path, opener=panel_file_opener) as fh:
         reader = csv.DictReader(fh, delimiter="\t")
         names = set(reader.fieldnames or ())
         rows = list(reader)
     bps = [_int_or_zero(row.get("BP")) for row in rows] or [0]
+    eaf_text = [row.get("EAF") or "" for row in rows]
     return _BlockTable(
         snp_ids=[row["SNP"] for row in rows],
-        eaf=np.array([_float_or_nan(row.get("EAF")) for row in rows], dtype=np.float64),
+        eaf=np.array([_float_or_nan(cell) for cell in eaf_text], dtype=np.float64),
+        eaf_text=eaf_text,
         min_bp=min(bps),
         max_bp=max(bps),
         effect=_optional_column(rows, names, "EA"),
@@ -490,6 +633,25 @@ INDEL_UNPLACED_REASONS = (
     "no_reference", "no_effect_allele", "effect_allele_not_an_allele", "identity_invalid",
 )
 SNV_UNPLACED_REASONS = ("no_effect_allele", "effect_allele_not_an_allele", "identity_invalid")
+#: The reasons a row keyed by CPRA (a 0.4.0 source; `cpra_block_alleles`) is not placed: the
+#: 0.3 series' reasons, and why `to_cpra` formed no CPRA (store-format §13, "Completing a 0.4.0
+#: release"): its declared REF is not the genome's (`ref_mismatch`); an SNV or substitution with
+#: no declared REF neither of whose alleles is the genome's (`allele_not_reference`), never
+#: complemented; or a span off the genome's A, C, G, T (`off_sequence`).
+#: A row whose declared reference (its `REF` cell, or the indel-reference table's) is neither of
+#: its alleles is a bad declaration: counted as `reference_not_an_allele`, never read as no
+#: declaration and keyed from the genome's base instead.
+REFERENCE_NOT_AN_ALLELE = "reference_not_an_allele"
+CPRA_INDEL_UNPLACED_REASONS = (
+    *INDEL_UNPLACED_REASONS, REFERENCE_NOT_AN_ALLELE, "ref_mismatch", "off_sequence",
+)
+CPRA_SNV_UNPLACED_REASONS = (
+    *SNV_UNPLACED_REASONS,
+    REFERENCE_NOT_AN_ALLELE,
+    "allele_not_reference",
+    "ref_mismatch",
+    "off_sequence",
+)
 
 
 @dataclass(frozen=True)
@@ -525,16 +687,137 @@ def _block_alleles(
     source = _reference_source(table, indel_table)
     settled: Mapping[IndelKey, str] = {}
     if source == "table" and indel_table is not None:
-        settled = _table_references(indel_table, chrom, table.min_bp, table.max_bp)
+        tabix = _open_indel_reference(str(indel_table)).tabix
+        settled = _table_references(tabix, indel_table, chrom, table.min_bp, table.max_bp)
     return _tallied([_place_row(table, i, settled) for i in range(len(table.snp_ids))], source)
 
 
-def _tallied(rows: list[_Row], source: str) -> _BlockAlleles:
+def cpra_block_alleles(
+    table: _BlockTable, chrom: str, indel_reference: PanelIndelReference, genome: ReferenceSequence
+) -> _BlockAlleles:
+    """Each row's CPRA, and whether its `EA` is its CPRA's REF (`_cpra_row`): the panel keys a
+    0.4.0 source is completed with (store-format §13, "Completing a 0.4.0 release"; ADR 0108 §7,
+    §10). A row is keyed by `to_cpra` against `genome`, its `REF` column or the indel-reference
+    table as the declared reference; a flipped row's eigenvector row is negated and its EAF
+    complemented (`LDBlock.oriented_eigenvectors`, `eaf_for_a1`), so both are for ALT, as a
+    0.4.0 Store's statistics are. One indel spelt two ways, by the panel and a source, is one
+    CPRA, so completion unions it and never imputes it beside the observed one."""
+    path = indel_reference.path
+    source = _reference_source(table, path)
+    settled: Mapping[IndelKey, str] = {}
+    if source == "table":
+        assert path is not None
+        settled = _table_references(
+            indel_reference.read().tabix, path, chrom, table.min_bp, table.max_bp,
+        )
+    rows = [_cpra_row(table, i, settled, genome) for i in range(len(table.snp_ids))]
+    return _tallied(rows, source, (CPRA_INDEL_UNPLACED_REASONS, CPRA_SNV_UNPLACED_REASONS))
+
+
+def _cpra_row(
+    table: _BlockTable, row: int, settled: Mapping[IndelKey, str], genome: ReferenceSequence
+) -> _Row:
+    """One row keyed by CPRA: not placed without an `EA` that is one of its alleles, an indel
+    without a declared reference, or a row `to_cpra` forms no CPRA for (under its status)."""
+    parts = panel_id_parts(table.snp_ids[row])
+    if parts is None:
+        return _Row(None, False, False, None)
+    indel = len(parts[2]) != len(parts[3])
+    alleles = _row_alleles(table, row, parts, indel)
+    if isinstance(alleles, _Row):
+        return alleles
+    a, b, effect = alleles
+    reference, declared_badly = _declared_reference(table, row, parts, settled, indel=indel)
+    if declared_badly:
+        return _Row(None, False, indel, REFERENCE_NOT_AN_ALLELE)
+    if indel and reference is None:
+        return _Row(None, False, True, "no_reference")
+    declared: Literal["a1", "a2"] | None = (
+        None if reference is None else "a1" if reference == a else "a2"
+    )
+    return _keyed_row(parts, a, b, effect, declared, genome, indel)
+
+
+def _row_alleles(
+    table: _BlockTable, row: int, parts: tuple[str, str, str, str], indel: bool
+) -> tuple[str, str, str] | _Row:
+    """A row's two alleles and its `EA`, as identity spells them, or the unplaced row that says
+    why it has none: no `EA`, an allele outside the alphabet, or an `EA` that is neither."""
+    effect = _effect_allele(table, row)
+    if not effect:
+        return _Row(None, False, indel, "no_effect_allele")
+    try:
+        a, b = identity_allele(parts[2]), identity_allele(parts[3])
+    except VariantNormalisationError:
+        return _Row(None, False, indel, "identity_invalid")
+    if effect not in (a, b):
+        return _Row(None, False, indel, "effect_allele_not_an_allele")
+    return a, b, effect
+
+
+def _keyed_row(
+    parts: tuple[str, str, str, str],
+    a: str,
+    b: str,
+    effect: str,
+    declared: Literal["a1", "a2"] | None,
+    genome: ReferenceSequence,
+    indel: bool,
+) -> _Row:
+    """A row's CPRA from `to_cpra`, flipped where its `EA` is the CPRA's REF, or the unplaced row
+    naming the status that formed none."""
+    try:
+        formed = to_cpra(parts[0], int(parts[1]), a, b, sequence=genome, declared_ref=declared)
+    except (VariantNormalisationError, ValueError):
+        return _Row(None, False, indel, "identity_invalid")
+    if formed.status is not CpraStatus.OK or formed.cpra is None:
+        return _Row(None, False, indel, formed.status.value)
+    effect_is_alt = formed.a1_is_alt if effect == a else not formed.a1_is_alt
+    return _Row(formed.cpra, not effect_is_alt, indel, None)
+
+
+def _declared_reference(
+    table: _BlockTable,
+    row: int,
+    parts: tuple[str, str, str, str],
+    settled: Mapping[IndelKey, str],
+    *,
+    indel: bool,
+) -> tuple[str | None, bool]:
+    """The reference a row declares, and whether the declaration is bad: its `REF` cell where the
+    block has the column, for any row; else, for an indel, the table's. No declaration (no column
+    for an SNV, an empty cell, an indel the table does not settle) is ``(None, False)``, so
+    `to_cpra` reads the genome's base for an SNV; a declaration that is neither of the row's
+    alleles is ``(None, True)``, dropped and counted (store-format §13), never ignored."""
+    if table.reference is not None:
+        cell = table.reference[row].strip()
+    elif indel:
+        key = indel_key(*parts)
+        cell = (None if key is None else settled.get(key)) or ""
+    else:
+        return None, False
+    if cell in ("", "."):
+        return None, False
+    try:
+        reference = identity_allele(cell)
+    except VariantNormalisationError:
+        return None, True
+    alleles = {identity_allele(parts[2]), identity_allele(parts[3])}
+    return (reference, False) if reference in alleles else (None, True)
+
+
+def _tallied(
+    rows: list[_Row],
+    source: str,
+    reasons: tuple[tuple[str, ...], tuple[str, ...]] = (
+        INDEL_UNPLACED_REASONS, SNV_UNPLACED_REASONS,
+    ),
+) -> _BlockAlleles:
     """A block's rows, with its indels counted and its unplaced rows tallied by
     reason, indels apart from SNVs."""
     unplaced = {
-        True: Counter({reason: 0 for reason in INDEL_UNPLACED_REASONS}),
-        False: Counter({reason: 0 for reason in SNV_UNPLACED_REASONS}),
+        True: Counter({reason: 0 for reason in reasons[0]}),
+        False: Counter({reason: 0 for reason in reasons[1]}),
     }
     n_indels = n_placed = 0
     for row in rows:
@@ -571,7 +854,12 @@ def _place_row(table: _BlockTable, row: int, settled: Mapping[IndelKey, str]) ->
         return _Row(None, False, indel, "no_effect_allele")
     if not indel:
         return _oriented_row(canonical_panel_alid(snp_id), effect, indel=False)
-    reference = _row_reference(table, row, parts, settled)
+    # One reader of a row's declaration for both series (`_declared_reference`). A 0.3
+    # completion record's reasons are fixed (store-format §13's four; the golden completion stores
+    # and the contract bundle hold them), so a declared reference that is neither allele is
+    # counted there under `no_reference`, the row having no usable reference: counted, never
+    # ignored. A 0.4.0 completion counts it as `reference_not_an_allele` (`_cpra_row`).
+    reference, _declared_badly = _declared_reference(table, row, parts, settled, indel=True)
     if reference is None:
         return _Row(None, False, True, "no_reference")
     return _oriented_row(canonical_panel_alid(snp_id, reference), effect, indel=True)
@@ -603,23 +891,6 @@ def _reference_source(table: _BlockTable, indel_table: Path | None) -> str:
     return "none" if indel_table is None else "table"
 
 
-def _row_reference(
-    table: _BlockTable,
-    row: int,
-    parts: tuple[str, str, str, str],
-    settled: Mapping[IndelKey, str],
-) -> str | None:
-    """One indel row's declared reference: its `REF` cell, else the table's.
-    None where neither names one of the row's two alleles."""
-    if table.reference is not None:
-        reference: str | None = identity_allele(table.reference[row].strip())
-    else:
-        key = indel_key(*parts)
-        reference = None if key is None else settled.get(key)
-    alleles = {identity_allele(parts[2]), identity_allele(parts[3])}
-    return reference if reference in alleles else None
-
-
 def panel_indel_frequencies(ld_dir: str | Path, ancestry: str) -> dict[str, float]:
     """``{ALID: A1 frequency}`` of every indel the panel places (ADR 0079).
 
@@ -639,8 +910,16 @@ def panel_indel_frequencies(ld_dir: str | Path, ancestry: str) -> dict[str, floa
     return frequencies
 
 
-def load_block(tsv_path: Path) -> LDBlock | None:
+def load_block(
+    tsv_path: Path, *, genome: ReferenceSequence | None = None,
+    indel_reference: PanelIndelReference | None = None,
+) -> LDBlock | None:
     """Load one LD block from its TSV path. Returns None if unreadable/incomplete.
+
+    With a `genome` (the Byte Genome a 0.4.0 source names), each row is keyed by its CPRA and
+    flipped where its `EA` is its REF (`cpra_block_alleles`); without one, by the 0.3 series'
+    ALID, flipped where its `EA` is not its A1 (`_block_alleles`). `LDBlock.alids` holds the
+    keys either way, and `flipped` what re-signs a row for the allele its source signs for.
 
     A block is loadable when it can yield eigenvectors by either route: a stored
     eigendecomposition, or an LD matrix to derive one from. Requiring the matrix
@@ -660,13 +939,15 @@ def load_block(tsv_path: Path) -> LDBlock | None:
 
     try:
         table = _read_block_tsv(tsv_path)
+    except (PanelInputChanged, PanelInputUnavailable):
+        raise
     except Exception as exc:  # noqa: BLE001
         log.warning("Could not read %s: %s — skipping", tsv_path, exc)
         return None
 
     chrom = tsv_path.parent.name
     _one_ploidy_zone(tsv_path, chrom, table)
-    alleles = _block_alleles(table, chrom, indel_reference_table(tsv_path.parent.parent))
+    alleles = _settle_block(table, tsv_path, genome, indel_reference)
     return LDBlock(
         block_id=f"{chrom}/{tsv_path.stem}",
         chrom=chrom,
@@ -685,7 +966,38 @@ def load_block(tsv_path: Path) -> LDBlock | None:
         n_indels_placed=alleles.n_placed,
         unplaced_indels=alleles.unplaced_indels,
         unplaced_snvs=alleles.unplaced_snvs,
+        oriented_eaf=None if genome is None else _cpra_alt_eaf(table, alleles.flipped),
     )
+
+
+def _settle_block(
+    table: _BlockTable, path: Path, genome: ReferenceSequence | None,
+    indel_reference: PanelIndelReference | None,
+) -> _BlockAlleles:
+    chrom = path.parent.name
+    ancestry_dir = path.parent.parent
+    if genome is None:
+        return _block_alleles(table, chrom, indel_reference_table(ancestry_dir))
+    with (
+        open_panel_indel_reference(ancestry_dir)
+        if indel_reference is None else nullcontext(indel_reference)
+    ) as reference:
+        return cpra_block_alleles(table, chrom, reference, genome)
+
+
+def _cpra_alt_eaf(table: _BlockTable, flipped: np.ndarray) -> np.ndarray:
+    # Binary subtraction near 1 can round a rare ALT differently from the
+    # same ALT written directly in another block. Complement the input text first.
+    eaf = np.where(flipped, 1.0 - table.eaf, table.eaf)
+    rows = np.flatnonzero(flipped & np.isfinite(table.eaf) & (table.eaf != 0))
+    # Leave room for the leading fractional places of a binary64-sized correction
+    # when the TSV spells the frequency in scientific notation.
+    precision = max(28, max(map(len, table.eaf_text), default=0) + 17)
+    with localcontext(Context(prec=precision)):
+        one = Decimal(1)
+        for row in rows:
+            eaf[row] = float(one - Decimal(table.eaf_text[row]))
+    return eaf
 
 
 def _one_ploidy_zone(tsv_path: Path, chrom: str, table: _BlockTable) -> None:
@@ -851,7 +1163,10 @@ def _sha256_each(paths: Sequence[Path]) -> list[str]:
         pending.put(index)
     errors: list[Exception] = []
     threads = [
-        threading.Thread(target=_hash_from, args=(paths, pending, digests, errors), daemon=True)
+        threading.Thread(
+            target=copy_context().run, args=(_hash_from, paths, pending, digests, errors),
+            daemon=True,
+        )
         for _ in range(min(_HASH_WORKERS, len(paths)))
     ]
     for thread in threads:
@@ -860,8 +1175,17 @@ def _sha256_each(paths: Sequence[Path]) -> list[str]:
         while thread.is_alive():
             thread.join(0.5)
     if errors:
-        raise errors[0]
+        _raise_hash_error(errors)
     return [_hashed(digest) for digest in digests]
+
+
+def _raise_hash_error(errors: list[Exception]) -> None:
+    if bound_panel_version() is not None:
+        # Another in-flight hash may have confirmed replacement after the first error.
+        for error in errors:
+            if isinstance(error, PanelInputChanged):
+                raise error
+    raise errors[0]
 
 
 def _hashed(digest: str | None) -> str:
@@ -878,7 +1202,7 @@ def panel_digest(ld_dir: str | Path, ancestry: str) -> str:
     files = panel_input_files(ld_dir, ancestry)
     outer = hashlib.sha256()
     for path, digest in zip(files, _sha256_each(files), strict=True):
-        outer.update(f"{path.relative_to(root).as_posix()}\n{path.stat().st_size}\n{digest}\n".encode())
+        outer.update(f"{path.relative_to(root).as_posix()}\n{panel_input_size(path)}\n{digest}\n".encode())
     return outer.hexdigest()
 
 
@@ -957,22 +1281,81 @@ def check_panel_has_chromosomes(ld_dir: str | Path, ancestry: str) -> None:
         )
 
 
-def list_all_blocks(ld_dir: str | Path, ancestry: str, chrom: str) -> list[LDBlock]:
-    """Return every LD block for one chromosome, genome-wide (no region filter).
+def list_all_blocks(
+    ld_dir: str | Path, ancestry: str, chrom: str, *, genome: ReferenceSequence | None = None
+) -> list[LDBlock]:
+    """Return every LD block for one chromosome, genome-wide (no region filter), keyed by CPRA
+    against `genome` when one is given (`load_block`).
 
     Used for `gwas`-coverage Dense completion, where the block set is the
     reference panel's entire block list rather than a per-analysis cis window.
     """
     panel_dir = Path(ld_dir) / ancestry / chrom
-    if not panel_dir.is_dir():
+    if bound_panel_version() is None and not panel_dir.is_dir():
         return []
 
     blocks: list[LDBlock] = []
     for tsv_path in chromosome_tables(ld_dir, ancestry, chrom):
-        block = load_block(tsv_path)
+        block = load_block(tsv_path, genome=genome)
         if block is not None:
             blocks.append(block)
     return blocks
+
+
+class _NpzIOError(Exception):
+    """Carry a file I/O error past zipfile's OSError-to-BadZipFile conversion."""
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
+@contextmanager
+def _preserve_npz_io(*, short_seek: bool = False) -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        if short_seek and exc.errno == EINVAL:
+            # ZIP probes for its end record even in a file shorter than the record.
+            raise
+        raise _NpzIOError(exc) from exc
+
+
+class _GuardedNpzReader:
+    def __init__(self, handle: BinaryIO, size: int) -> None:
+        self._handle = handle
+        self._size = size
+        self.seekable = handle.seekable
+
+    def read(self, size: int = -1) -> bytes:
+        with _preserve_npz_io():
+            return self._handle.read(size)
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_SET and offset < 0:
+            # A malformed directory can point to a member before the archive starts.
+            raise BadZipFile(f"Negative ZIP member offset {offset}")
+        with _preserve_npz_io(short_seek=whence == os.SEEK_END and offset < -self._size):
+            return self._handle.seek(offset, whence)
+
+    def tell(self) -> int:
+        with _preserve_npz_io():
+            return self._handle.tell()
+
+
+def _read_ld_npz(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    try:
+        with panel_input_io(path), open(path, "rb", opener=panel_file_opener) as handle:
+            reader = (
+                handle if bound_panel_version() is None
+                else _GuardedNpzReader(handle, panel_input_size(path))
+            )
+            with np.load(reader) as data:
+                values: np.ndarray = data["values"].astype(np.float64)
+                vectors: np.ndarray = data["vectors"].astype(np.float64)
+    except _NpzIOError as exc:
+        raise unavailable_panel_input(path, exc.error) from exc.error
+    return values, vectors
 
 
 def load_ld_eigenvectors(
@@ -989,11 +1372,9 @@ def load_ld_eigenvectors(
     would mean imputing against less variance than the caller asked for, with the
     shortfall visible only as degraded results (spec §13.1).
     """
-    if block.ldeig_npz_path is not None:
+    if (path := block.ldeig_npz_path) is not None:
         try:
-            data = np.load(str(block.ldeig_npz_path))
-            vals: np.ndarray = data["values"].astype(np.float64)
-            vecs: np.ndarray = data["vectors"].astype(np.float64)
+            vals, vecs = _read_ld_npz(path)
             clamped = np.maximum(vals, 0)
             total = float(clamped.sum()) or 1.0
             cumvar = np.cumsum(clamped) / total
@@ -1008,10 +1389,12 @@ def load_ld_eigenvectors(
                     float(cumvar[k - 1]) if k else 0.0,
                 )
             return vals[:k], vecs[:, :k]
+        except (PanelInputChanged, PanelInputUnavailable):
+            raise
         except Exception as exc:  # noqa: BLE001
             log.warning(
                 "Could not load %s: %s — falling back to LD matrix",
-                block.ldeig_npz_path, exc,
+                path, exc,
             )
 
     return _load_from_ld_matrix(block, thresh)
@@ -1025,9 +1408,16 @@ def _load_from_ld_matrix(block: LDBlock, thresh: float) -> tuple[np.ndarray, np.
         )
     import pandas as pd
     try:
-        full = pd.read_csv(
-            block.ld_path, header=None, delimiter="\t"
-        ).values.astype(np.float64)
+        with (
+            panel_input_io(block.ld_path),
+            open(block.ld_path, "rb", opener=panel_file_opener) as handle,
+        ):
+            compression = "gzip" if block.ld_path.suffix == ".gz" else None
+            full = pd.read_csv(
+                handle, header=None, delimiter="\t", compression=compression,
+            ).values.astype(np.float64)
+    except (PanelInputChanged, PanelInputUnavailable):
+        raise
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"Cannot load LD matrix {block.ld_path}: {exc}") from exc
     return ld_pca(full, thresh)

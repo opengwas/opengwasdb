@@ -205,7 +205,7 @@ def test_dense_completion_leaves_a_blank_source_row_blank(tmp_path: Path) -> Non
 
 
 def test_hybrid_completion_keeps_the_shared_tables_source_alid(tmp_path: Path) -> None:
-    """A guard: the Hybrid already carries it (`complete.py`'s `source_alid_by_alid`).
+    """A guard: the Hybrid already carries it (`complete.py`'s `source_key_by_key`).
     Built from an hg19 source and lifted, so the observed rows' `source_alid` is real."""
     source = thc._build_source(tmp_path)
     completed = tmp_path / "dst.opengwasdb"

@@ -27,6 +27,7 @@ from opengwasdb.store_reader.assembly import normalise_build
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.format import (
     carries_alid_sidecar,
+    carries_cpra,
     carries_position_sidecar,
     carries_source_alid_sidecar,
     carries_variant_aliases,
@@ -36,6 +37,8 @@ from opengwasdb.store_reader.identity import is_primary_contig
 from opengwasdb.store_reader.position_sidecar import PositionSidecar
 from opengwasdb.store_reader.source_alid_sidecar import SourceAlidSidecar
 from opengwasdb.store_reader.variant_axis import (
+    AnyVariantRecord,
+    CpraVariantRecord,
     VariantRecord,
 )
 from opengwasdb.validation import rule as validation_rule
@@ -46,6 +49,7 @@ from opengwasdb.validation.rules.release import (
     current_builders_wrote,
 )
 from opengwasdb.variants.assembly_gaps import AssemblySequence, grch38
+from opengwasdb.variants.axis import alid_record
 from opengwasdb.variants.normalise import chromosome_sort_key
 
 #: Rows one block of the stream holds: enough to amortise the per-block work,
@@ -61,8 +65,31 @@ class TableBlock:
     """Consecutive rows of the Store Variant Table, and the row before them."""
 
     start: int
-    records: list[VariantRecord]
-    previous: VariantRecord | None
+    records: list[AnyVariantRecord]
+    previous: AnyVariantRecord | None
+
+
+def own_0_4_0_table(target: Target) -> bool:
+    """A 0.4.0 release that carries its own Variant Table: never a Hybrid's Dense Component,
+    whose rows the shared table names (#472). The one `when` of every rule that reads it."""
+    return is_0_4_0(target) and not target.shares_variant_axis
+
+
+def alid_records(block: TableBlock) -> list[VariantRecord]:
+    """The block's rows as 0.3 `VariantRecord`s, for the folds that read an ALID or a
+    `source_alid`: a 0.4.0 row is refused (`alid_record`), as those folds are not judged
+    on 0.4.0."""
+    return [alid_record(record) for record in block.records]
+
+
+def identity(record: AnyVariantRecord) -> str:
+    """The row's key: its CPRA on a 0.4.0 release, its ALID on an earlier one."""
+    return record.cpra if isinstance(record, CpraVariantRecord) else record.alid
+
+
+def source_of(record: AnyVariantRecord) -> str | None:
+    """The row's source locus: `source_cpra` on a 0.4.0 release, `source_alid` before."""
+    return record.source_cpra if isinstance(record, CpraVariantRecord) else record.source_alid
 
 
 def _block_limits(n_rows: int | None) -> Iterator[tuple[int, int]]:
@@ -97,14 +124,17 @@ def _blocks(target: Target) -> Iterator[TableBlock]:
 
     The table as it is written (`VariantAxis.written_table_records`), on every version:
     on 0.3.0 the axis names rows from the sidecars, which these rows are checked against.
+    A 0.4.0 row is a `CpraVariantRecord`; the 0.3-only folds below are not judged on it,
+    and the rest read its key through `identity`.
     """
+    cpra = carries_cpra(target.store.manifest.format_version)
     limits = _block_limits(None)
     limit = next(limits)
-    previous: VariantRecord | None = None
+    previous: AnyVariantRecord | None = None
     start = 0
-    records: list[VariantRecord] = []
+    records: list[AnyVariantRecord] = []
     for record in target.variant_axis.written_table_records():
-        records.append(record)
+        records.append(record if cpra else alid_record(record))
         if start + len(records) >= limit[1]:
             yield TableBlock(start, records, previous)
             previous, start, records = records[-1], start + len(records), []
@@ -130,7 +160,9 @@ def _judge_rows(target: Target, n_rows: int) -> Iterator[str]:
     """The table holds one row per variant the axis counts: `variant_offsets.npy`'s
     entries on the 0.2 series, the ALID sidecar's rows on 0.3.0 (#469)."""
     axis = target.variant_axis
-    counted_by = "variant_offsets.npy" if axis.reads_table else "the ALID sidecar"
+    version = target.store.manifest.format_version
+    sidecar = "the CPRA sidecar" if carries_cpra(version) else "the ALID sidecar"
+    counted_by = "variant_offsets.npy" if axis.reads_table else sidecar
     if axis.n_variants != n_rows:
         yield f"{counted_by} has {axis.n_variants} rows but variants.tsv.gz has {n_rows} rows"
 
@@ -138,7 +170,7 @@ def _judge_rows(target: Target, n_rows: int) -> Iterator[str]:
 def _indexable(_target: Target, block: TableBlock) -> Counter[str]:
     return Counter(
         rows=len(block.records),
-        indexable=sum(1 for record in block.records if is_indexable_alid(record.alid)),
+        indexable=sum(1 for record in block.records if is_indexable_alid(identity(record))),
     )
 
 
@@ -149,20 +181,20 @@ def _judge_alid_index(target: Target, counts: Counter[str]) -> Iterator[str]:
 
 
 @dataclass(frozen=True)
-class _SidecarRows:
+class SidecarRows:
     """How many table rows a block held, and the first whose sidecar ALID differs."""
 
     rows: int = 0
     differing: int = 0
     first: str = ""
 
-    def __add__(self, other: _SidecarRows) -> _SidecarRows:
-        return _SidecarRows(
+    def __add__(self, other: SidecarRows) -> SidecarRows:
+        return SidecarRows(
             self.rows + other.rows, self.differing + other.differing, self.first or other.first
         )
 
 
-def _sidecar_rows(target: Target, block: TableBlock) -> _SidecarRows:
+def sidecar_rows(target: Target, block: TableBlock) -> SidecarRows:
     """Each row's ALID in the index against the table's; a row past the index's end
     names none, and is counted by its row count (`_judge_alid_sidecar`)."""
     n_rows = len(block.records)
@@ -173,19 +205,19 @@ def _sidecar_rows(target: Target, block: TableBlock) -> _SidecarRows:
     differing = [
         k
         for k in range(n_rows)
-        if named[k] is not None and named[k] != block.records[k].alid
+        if named[k] is not None and named[k] != identity(block.records[k])
     ]
     first = ""
     if differing:
         k = differing[0]
         first = (
             f"row {block.start + k}: the sidecar names {named[k]!r}, "
-            f"variants.tsv.gz {block.records[k].alid!r}"
+            f"variants.tsv.gz {identity(block.records[k])!r}"
         )
-    return _SidecarRows(n_rows, len(differing), first)
+    return SidecarRows(n_rows, len(differing), first)
 
 
-def _judge_alid_sidecar(target: Target, total: _SidecarRows) -> Iterator[str]:
+def _judge_alid_sidecar(target: Target, total: SidecarRows) -> Iterator[str]:
     """The ALID sidecar names every row's ALID and indexes every one (format 0.3.0, ADR 0105)."""
     problems = list(target.variant_axis.alid_index.problems(total.rows, total.rows))
     yield from problems
@@ -197,11 +229,19 @@ def _judge_alid_sidecar(target: Target, total: _SidecarRows) -> Iterator[str]:
 
 
 def _carries_alid_sidecar(target: Target) -> bool:
-    return carries_alid_sidecar(target.store.manifest.format_version)
+    """A release of the 0.3 series: from 0.4.0 the CPRA sidecar stands in its place."""
+    version = target.store.manifest.format_version
+    return carries_alid_sidecar(version) and not carries_cpra(version)
 
 
 def _carries_fixed_width_alid_index(target: Target) -> bool:
-    return not _carries_alid_sidecar(target)
+    return not carries_alid_sidecar(target.store.manifest.format_version)
+
+
+def is_0_4_0(target: Target) -> bool:
+    """A release of the 0.4.0 series, which `cpra.RULES` judge and the 0.3 rules that
+    name an ALID, a `source_alid` or a string rsID do not (spec §20.0a)."""
+    return carries_cpra(target.store.manifest.format_version)
 
 
 def _carries_variant_aliases(target: Target) -> bool:
@@ -296,7 +336,7 @@ def _source_alid_sidecar_rows(target: Target, block: TableBlock) -> _SourceAlidS
     (`SourceAlidSidecar.differing`); a row past the sidecar's end is counted by its row
     count (`_judge_source_alid_sidecar`)."""
     sidecar = _source_alid_sidecar(target)
-    records = block.records
+    records = alid_records(block)
     differing = sidecar.differing(
         block.start, [r.source_alid for r in records], [r.alid for r in records],
         expect_space=sidecar.index_space,
@@ -327,7 +367,8 @@ def _judge_source_alid_sidecar(target: Target, total: _SourceAlidSidecarRows) ->
 
 
 def _carries_source_alid_sidecar(target: Target) -> bool:
-    return carries_source_alid_sidecar(target.store.manifest.format_version)
+    version = target.store.manifest.format_version
+    return carries_source_alid_sidecar(version) and not carries_cpra(version)
 
 
 def _named_rsids(_target: Target, block: TableBlock) -> int:
@@ -414,8 +455,22 @@ def _judge_rsid_rows(_target: Target, total: _RsidRows) -> Iterator[str]:
         )
 
 
-def _reads_rsids_from_index(target: Target) -> bool:
-    return not carries_variant_offsets(target.store.manifest.format_version)
+def _before_0_4_0(target: Target) -> bool:
+    return not is_0_4_0(target)
+
+
+def _judges_indel_order(target: Target) -> bool:
+    return current_builders_wrote(target) and not is_0_4_0(target)
+
+
+def _judges_source_alid_0_3(target: Target) -> bool:
+    return records_a_lift(target) and not is_0_4_0(target)
+
+
+def _reads_rsids_from_string_index(target: Target) -> bool:
+    return not carries_variant_offsets(target.store.manifest.format_version) and not is_0_4_0(
+        target
+    )
 
 
 @dataclass(frozen=True)
@@ -435,16 +490,16 @@ def _sequence(_target: Target, block: TableBlock) -> _FirstFault:
     It is written ALID-sorted, so a duplicate canonical variant sits beside its
     twin; the row before the block carries the comparison across its start.
     """
-    previous_alid = block.previous.alid if block.previous is not None else None
+    previous_alid = identity(block.previous) if block.previous is not None else None
     for offset, record in enumerate(block.records):
         expected = block.start + offset
         if record.variant_index != expected:
             return _FirstFault(
                 expected, f"variant table row {expected} has variant_index {record.variant_index}"
             )
-        if record.alid == previous_alid:
+        if identity(record) == previous_alid:
             return _FirstFault(expected, "duplicate canonical variants in variant table")
-        previous_alid = record.alid
+        previous_alid = identity(record)
     return _FirstFault()
 
 
@@ -470,7 +525,7 @@ def representative_variant_indices(n_variants: int) -> tuple[int, ...]:
 class _Picked:
     """The table's records at the representative rows."""
 
-    records: dict[int, VariantRecord] = field(default_factory=dict)
+    records: dict[int, AnyVariantRecord] = field(default_factory=dict)
 
     def __add__(self, other: _Picked) -> _Picked:
         return _Picked({**self.records, **other.records})
@@ -509,7 +564,7 @@ def _judge_representatives(target: Target, picked: _Picked) -> Iterator[str]:
                 yield f"variant offset for row {index} points to a different row"
                 return
         if record not in axis.tabix_range(record.chromosome, record.position, record.position):
-            yield f"tabix index cannot fetch variant {record.alid}"
+            yield f"tabix index cannot fetch variant {identity(record)}"
             return
 
 
@@ -535,7 +590,7 @@ def _indel_order(_target: Target, block: TableBlock) -> _IndelOrder:
     a lift complements an allele but never changes its length.
     """
     n_rows, first = 0, ""
-    for offset, record in enumerate(block.records):
+    for offset, record in enumerate(alid_records(block)):
         _chrom, _pos, a1, a2 = record.alid.split(":")
         if len(a1) == len(a2):
             continue
@@ -584,18 +639,18 @@ class _LiftedOffPrimary:
         )
 
 
-def unjudged_off_primary(record: VariantRecord) -> bool:
+def unjudged_off_primary(record: AnyVariantRecord) -> bool:
     """Whether `variant_table.lifted_contig` cannot judge `record`: a row on an alt,
     random or unplaced contig with no ``source_alid`` (no lift, a collision blanked it,
     or a lifted 0.2 release never kept it). The one test, which the rule counts by and a
     lifted legacy conversion records its deviation by (#504)."""
-    return record.source_alid is None and not is_primary_contig(record.chromosome)
+    return source_of(record) is None and not is_primary_contig(record.chromosome)
 
 
-def _lifted_onto_another_contig(record: VariantRecord) -> bool:
+def _lifted_onto_another_contig(record: AnyVariantRecord) -> bool:
     """Whether `record` is on an alt, random or unplaced contig and its ``source_alid``
     on another: a lift landed it there."""
-    source = record.source_alid
+    source = source_of(record)
     return (
         source is not None
         and not is_primary_contig(record.chromosome)
@@ -617,7 +672,9 @@ def _lifted_off_primary(_target: Target, block: TableBlock) -> _LiftedOffPrimary
             n_unjudged += 1
         elif _lifted_onto_another_contig(record):
             n_rows += 1
-            first = first or f"row {block.start + offset}: {record.alid} from {record.source_alid}"
+            first = first or (
+                f"row {block.start + offset}: {identity(record)} from {source_of(record)}"
+            )
     return _LiftedOffPrimary(n_rows, first, n_unjudged)
 
 
@@ -701,7 +758,7 @@ def _off_sequence(target: Target, block: TableBlock) -> _OffSequence:
     if not len(rows):
         return _OffSequence()
     first = int(rows[0])
-    return _OffSequence(len(rows), f"row {block.start + first}: {records[first].alid}")
+    return _OffSequence(len(rows), f"row {block.start + first}: {identity(records[first])}")
 
 
 def _not_another_assembly(target: Target) -> bool:
@@ -763,7 +820,7 @@ class _SourceAlidRows:
         return _SourceAlidRows(self.n_rows + other.n_rows, self.n_sourced + other.n_sourced)
 
 
-def _judges_source_alid(target: Target) -> bool:
+def records_a_lift(target: Target) -> bool:
     """Whether the release records a lift its own table must then show, and is not a
     Hybrid's Dense Component: that copy of the table is gone at 0.3.0 (#472), so a
     Hybrid is judged on its shared table alone.
@@ -786,7 +843,7 @@ def _judges_source_alid(target: Target) -> bool:
     return bool(provenance.get("chain_file"))
 
 
-def _unreadable_lift(target: Target) -> str | None:
+def unreadable_lift(target: Target) -> str | None:
     """Why a ``provenance.lift`` block cannot say whether it lifted, or ``None``."""
     lift = target.store.manifest.provenance.get("lift")
     if isinstance(lift, dict) and not isinstance(lift.get("n_lifted"), int):
@@ -806,7 +863,7 @@ def _source_alid_rows(target: Target, block: TableBlock) -> _SourceAlidRows:
         sidecar = _source_alid_sidecar(target)
         sourced = sidecar.sourced(start, stop, expect_space=sidecar.index_space)
         return _SourceAlidRows(len(block.records), sourced)
-    sourced = sum(1 for record in block.records if record.source_alid)
+    sourced = sum(1 for record in alid_records(block) if record.source_alid)
     return _SourceAlidRows(len(block.records), sourced)
 
 
@@ -817,7 +874,7 @@ def _judge_source_alid_rows(target: Target, found: _SourceAlidRows) -> Iterator[
     blanks its row, so one blank row is no fault. A table with *no* ``source_alid`` at
     all holds none on any observed row: the provenance was dropped (#449).
     """
-    unreadable = _unreadable_lift(target)
+    unreadable = unreadable_lift(target)
     if unreadable:
         yield unreadable
     elif found.n_rows and not found.n_sourced:
@@ -893,8 +950,8 @@ _RULES: tuple[Rule, ...] = (
         after=(REQUIRED,),
         when=_carries_alid_sidecar,
         scan=VARIANT_TABLE,
-        zero=_SidecarRows(),
-        measure=_sidecar_rows,
+        zero=SidecarRows(),
+        measure=sidecar_rows,
         judge=_judge_alid_sidecar,
     ),
     Fold(
@@ -921,6 +978,7 @@ _RULES: tuple[Rule, ...] = (
         name="variant_table.rsid_index",
         kinds=Kind.RELEASE,
         after=(REQUIRED,),
+        when=_before_0_4_0,
         scan=VARIANT_TABLE,
         zero=0,
         measure=_named_rsids,
@@ -930,7 +988,7 @@ _RULES: tuple[Rule, ...] = (
         name="variant_table.rsid_rows",
         kinds=Kind.RELEASE,
         after=(REQUIRED,),
-        when=_reads_rsids_from_index,
+        when=_reads_rsids_from_string_index,
         scan=VARIANT_TABLE,
         zero=_RsidRows(),
         measure=_rsid_rows,
@@ -959,7 +1017,7 @@ _RULES: tuple[Rule, ...] = (
         kinds=Kind.RELEASE,
         after=(REQUIRED,),
         # A Store before 0.2.2, 0.2.1 included, sorts its indels (ADR 0079).
-        when=current_builders_wrote,
+        when=_judges_indel_order,
         scan=VARIANT_TABLE,
         zero=_IndelOrder(),
         measure=_indel_order,
@@ -990,7 +1048,7 @@ _RULES: tuple[Rule, ...] = (
     Fold(
         name="variant_table.source_alid",
         kinds=Kind.RELEASE,
-        when=_judges_source_alid,
+        when=_judges_source_alid_0_3,
         after=(REQUIRED,),
         scan=VARIANT_TABLE,
         zero=_SourceAlidRows(),

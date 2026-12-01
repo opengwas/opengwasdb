@@ -174,16 +174,19 @@ def estimate_rho_cml(
 # ── Batched sufficient statistics over all pairs ─────────────────────────────
 
 
-def _grid_reader(release: OpenGWASDBStore, root: Any) -> DenseGridReader:
-    """The release's Dense grid, `root` (its `data.zarr`), through its Association
-    Reader: a Reference-Completed grid without its imputed mask is refused there, never
-    read as all-observed (spec §15)."""
-    return DenseGridReader.open(
+def _open_grid(release: OpenGWASDBStore) -> tuple[Any, DenseGridReader]:
+    """Open the Dense grid through the Store Reader and attach its Association Reader.
+
+    The Association Reader requires an imputed mask for Reference-Completed grids
+    (spec §15)."""
+    root = release.arrays()
+    reader = DenseGridReader.open(
         root,
         release.manifest.encoding,
         source=f"Dense grid of {release.path}",
         requires_mask=release.manifest.completion_state is CompletionState.REFERENCE_COMPLETED,
     )
+    return root, reader
 
 
 def _observed_z(reader: DenseGridReader, rows: np.ndarray) -> np.ndarray:
@@ -451,8 +454,7 @@ def build_dense_rho(
     through its own Variant Table on 0.2, and records its Overflow-only Analyses.
     """
     release, is_component = _rho_component(store_path)
-    root = release.arrays()
-    reader = _grid_reader(release, root)
+    root, reader = _open_grid(release)
     n_analyses = reader.n_analyses
 
     with closing(release.variant_axis(aliases=False)) as variant_axis:
@@ -495,9 +497,9 @@ def estimate_added_pairs(
     are Overflow-only. A splice appends these to the kept pairs it carries byte for byte,
     so no kept pair is re-estimated (ADR 0112 §4, #522)."""
     release, _ = _rho_component(store_path)
-    root = release.arrays()
+    root, reader = _open_grid(release)
     return _estimated_pairs(
-        _grid_reader(release, root), root, np.asarray(thinned_rows, dtype=np.int64),
+        reader, root, np.asarray(thinned_rows, dtype=np.int64),
         first_added, z_thresh=z_thresh, min_nulls=min_nulls, n_workers=n_workers,
     )
 

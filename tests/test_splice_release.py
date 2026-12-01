@@ -1060,12 +1060,15 @@ def test_an_axis_mismatch_opens_the_spliced_release_for_no_query(
 ) -> None:
     """The axis check gates the whole proof: on a mismatch neither the dropped-id probe
     nor the projector runs (recording stubs), in `prove_splice` as `--prove-only` runs it."""
+    from opengwasdb.layouts.hybrid import splice_proof
     from opengwasdb.store import query_digests
 
     called: list[str] = []
-    for name in ("refused_analysis_ids", "present_alids", "projected_arrays"):
+    for module, name in ((splice_proof, "_refused_analysis_ids"),
+                         (splice_proof, "_present_alids"),
+                         (query_digests, "projected_arrays")):
         monkeypatch.setattr(
-            query_digests, name, lambda *_a, _name=name, **_k: called.append(_name)
+            module, name, lambda *_a, _name=name, **_k: called.append(_name)
         )
     got = copied(spliced["path"], tmp_path)
     _rewrite_axis(got, lambda variants: [*variants[:-1], _moved_on(variants[-1], 1_000)])

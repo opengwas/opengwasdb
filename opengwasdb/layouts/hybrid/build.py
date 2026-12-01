@@ -32,6 +32,8 @@ from tempfile import mkdtemp
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from ogquery.cpra_sidecar import CpraSidecar
+from ogquery.genome import sidecar_path
 
 from opengwasdb.admission import (
     AdmissionCounts,
@@ -43,6 +45,8 @@ from opengwasdb.admission import (
 )
 from opengwasdb.admission.declared import declared_rules
 from opengwasdb.admission.duplicates import record_duplicates
+from opengwasdb.admission.membership import write_build_counts
+from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, switched_build
 from opengwasdb.build.eaf_orientation import (
     DEFAULT_MIN_OVERLAP,
     DEFAULT_MIN_VARIANCE,
@@ -140,10 +144,12 @@ from opengwasdb.layouts.hybrid.checkpoint import (
 from opengwasdb.layouts.hybrid.increment import (
     BUILD_INPUTS,
     INCREMENT_OF,
+    INCREMENT_SOURCE,
     IncrementTarget,
     PinError,
     build_inputs_record,
     collided_rows,
+    cpra_dbsnp_identity,
 )
 from opengwasdb.layouts.hybrid.key_runs import (
     HG19,
@@ -210,8 +216,12 @@ from opengwasdb.model.p_value_test import PValueTest
 from opengwasdb.readers.column_map import ColumnMap, as_column_map, load_column_map
 from opengwasdb.readers.interface import StreamTally
 from opengwasdb.readers.registry import open_source
-from opengwasdb.store.collisions import CollisionRecord
-from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
+from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, declares_record
+from opengwasdb.store.open import (
+    COLLISION_RECORD_FORMAT_VERSION,
+    OpenGWASDBStore,
+    StagedRelease,
+)
 from opengwasdb.store_reader.alid_sidecar import AlidSidecar
 from opengwasdb.store_reader.encoding.plan import (
     EafMeasurements,
@@ -229,11 +239,13 @@ from opengwasdb.store_reader.hybrid import (
 )
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
-from opengwasdb.variants.axis import sorted_alids
-from opengwasdb.variants.reference import iter_reference_alids, read_variant_reference
+from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, sorted_alids
+from opengwasdb.variants.cpra import require_axis_cpras
+from opengwasdb.variants.dbsnp import DbsnpError
+from opengwasdb.variants.dbsnp_build import BuildDbsnp, dbsnp_input_paths
+from opengwasdb.variants.reference import iter_reference_alids, require_reference_version
 from opengwasdb.variants.routing import (
     FromReference,
-    LiftedUnion,
     RoutedNames,
     RouteTable,
     SuppliedCoordinates,
@@ -243,6 +255,7 @@ from opengwasdb.variants.routing import (
     require_observed_provenance,
     route_variants,
 )
+from opengwasdb.variants.routing.cpra import CpraSettlement
 from opengwasdb.variants.routing.lift import (
     NO_LIFTED_AWAY,
     DroppedSource,
@@ -250,6 +263,8 @@ from opengwasdb.variants.routing.lift import (
     LiftedAway,
     LiftedAwayReason,
 )
+from opengwasdb.variants.routing.provenance import require_observed_source_cpras
+from opengwasdb.variants.routing.route import routing_authority
 from opengwasdb.variants.rsid import RsidConflictPolicy, RsidConflicts
 
 if TYPE_CHECKING:
@@ -291,14 +306,14 @@ class HybridBuildResult:
 # ── Reference panel input ────────────────────────────────────────────────────
 
 
-def read_reference_panel_alids(panel_path: str | Path) -> set[str]:
+def read_reference_panel_alids(panel_path: str | Path, *, cpras: bool = False) -> set[str]:
     """Read the reference-panel variant set as canonical hg38 ALIDs.
 
     Accepts either a plain-text file of one ``chr:pos:a1:a2`` ALID per line, or a
     Store Variant Table (``*.tsv.gz`` with an ``alid`` column). The panel defines
     the Dense Component axis (the imputable set).
     """
-    return set(iter_reference_alids(panel_path))
+    return set(iter_reference_alids(panel_path, cpras=cpras))
 
 _Component = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
 
@@ -345,6 +360,8 @@ def _resolve_column_hybrid(
     folds: bool,
     lifted_away: LiftedAway = NO_LIFTED_AWAY,
     lift_collided: frozenset[str] = frozenset(),
+    *,
+    cpra_drops: Mapping[tuple[str, bool], str] | None = None,
 ) -> tuple[_Component, Overflow, _OffReferenceSpill]:
     """Stream one study once, routing each association to the dense fill
     (on-panel), the ragged overflow (off-panel), or -- when the route table does
@@ -378,7 +395,9 @@ def _resolve_column_hybrid(
     if not folds:
         # A two-pass axis is the sources' whole union, so nothing folds an
         # unmatched row onto it later: it is dropped here, and logged.
-        gate.unplaced_unmatched(unmatched, lifted_away, lift_collided, lifted=lifted)
+        gate.unplaced_unmatched(
+            unmatched, lifted_away, lift_collided, lifted=lifted, cpra_drops=cpra_drops,
+        )
         unmatched = Unmatched.none()
     elif lift_collided:
         # The routing dropped these sources as a lift collision; a fold that met one
@@ -488,6 +507,7 @@ class _Pass2Context:
     folds: bool
     lifted_away: LiftedAway = NO_LIFTED_AWAY
     lift_collided: frozenset[str] = frozenset()
+    cpra_drops: Mapping[tuple[str, bool], str] = field(default_factory=dict)
 
 
 def _route_column(
@@ -519,7 +539,7 @@ def _route_and_spill_column(
     with context.record.gate(rules) as gate:
         dense, overflow, off_reference = _resolve_column_hybrid(
             context.table, row, gate, context.axes, context.folds, context.lifted_away,
-            context.lift_collided,
+            context.lift_collided, cpra_drops=context.cpra_drops,
         )
         parts, left_out = _stored_parts(
             row.trait_id, PhenotypeSd.dividing_by(row.se_divisor), dense, overflow, off_reference
@@ -611,9 +631,14 @@ class _BuildOptions:
     on_rsid_conflict: RsidConflictPolicy
     association_coverage: AssociationCoverage
     admission_record: Path
+    byte_genome: str | Path | None = None
+    cpra: CpraBuild | None = None
+    dbsnp: str | Path | None = None
+    dbsnp_input: BuildDbsnp | None = None
     #: The sha256 of the Variant Reference and reference panel as the build read them,
     #: None for one it was not given: `provenance.build_inputs` records them (ADR 0112 §3).
     input_sha256: Mapping[str, str | None] = field(default_factory=dict)
+    dbsnp_sha256: Mapping[str, str] = field(default_factory=dict)
     #: The release this build is an Increment of (`--increment-of`, ADR 0112 §3).
     increment_of: IncrementTarget | None = None
 
@@ -671,6 +696,7 @@ class _SourceAxis:
     #: The coordinates the sources supplied, recorded from the sites the routing read
     #: (`VariantRouting.supplied`): what the provenance written may name (#261).
     supplied: SuppliedCoordinates | None = None
+    cpra_drops: Mapping[tuple[str, bool], str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -712,6 +738,7 @@ class _PreparedBuild:
     #: `_SourceAxis.supplied`; None for a build resumed past the fold, whose map was
     #: checked before it was recorded.
     supplied: SuppliedCoordinates | None = None
+    cpra_drops: Mapping[tuple[str, bool], str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -809,6 +836,7 @@ class _ComponentResult:
     eaf_provenance: dict[str, Any]
     analyses: list[Analysis]
     info_counts: Mapping[str, AdmissionCounts] = field(default_factory=dict)
+    cpra: CpraDeclarations | None = None
 
 
 def _open_dense_component(staged: StagedRelease) -> tuple[Path, StagedRelease]:
@@ -823,17 +851,21 @@ def _open_dense_component(staged: StagedRelease) -> tuple[Path, StagedRelease]:
 
 
 def _panel_alids(options: _BuildOptions) -> set[str]:
-    """Read the legacy ``--reference-panel`` ALIDs, failing loudly when empty."""
+    """Read the panel in the build's key format, failing loudly when empty."""
     if options.reference_panel is None:
         raise ValueError("a variant reference or reference panel is required")
-    panel_alids = read_reference_panel_alids(options.reference_panel)
+    panel_alids = read_reference_panel_alids(
+        options.reference_panel, cpras=options.cpra is not None,
+    )
     if not panel_alids:
-        raise ValueError(f"reference panel {options.reference_panel} contained no ALIDs")
+        raise ValueError(f"reference panel {options.reference_panel} contained no variants")
     log.info("Reference panel: %d variants", len(panel_alids))
     return panel_alids
 
 
-def _resolve_reference_panel(options: _BuildOptions, reference: VariantReference) -> set[str]:
+def _resolve_reference_panel(
+    options: _BuildOptions, reference: VariantReference,
+) -> tuple[set[str], str | Path]:
     """The Dense axis a ``--variant-reference`` build stores.
 
     The reference defines it. When ``--reference-panel`` is also supplied the two
@@ -843,20 +875,21 @@ def _resolve_reference_panel(options: _BuildOptions, reference: VariantReference
     instead, with a warning (issue #186).
     """
     reference_alids = set(reference.alids)
+    assert options.variant_reference is not None
     if options.reference_panel is None:
-        return reference_alids
+        return reference_alids, options.variant_reference
     panel_alids = _panel_alids(options)
     unknown = sorted_alids(panel_alids - reference_alids)
     if unknown:
         log.warning(
-            "--reference-panel lists %d ALID(s) absent from variant reference %s "
+            "--reference-panel lists %d variant(s) absent from variant reference %s "
             "(e.g. %r); --variant-reference takes precedence",
             len(unknown),
             options.variant_reference,
             unknown[0],
         )
-        return reference_alids
-    return panel_alids
+        return reference_alids, options.variant_reference
+    return panel_alids, options.reference_panel
 
 
 def _partition_variants(
@@ -972,33 +1005,30 @@ def _route(
     and an ALID is upper-case, and a harvest compares the names a site's
     spellings carry under ``--on-rsid-conflict`` (issue #379).
     """
-    authority: LiftedUnion | FromReference
-    label = "Hybrid single-pass build"
-    if options.variant_reference is not None:
-        reference = read_variant_reference(options.variant_reference)
-        panel_alids = _resolve_reference_panel(options, reference)
-        # Whether Pass 1 runs is the routing's to say: to harvest names, or to lift
-        # every site when a reference with no source keys meets an hg19 source.
-        log.info(
-            "Single-pass build: variant axis loaded from %s (%d panel variants)",
-            options.variant_reference,
-            len(panel_alids),
-        )
-        authority = FromReference(
-            reference, options.chain_file, options.liftover_failure_threshold
-        )
+    cpra = options.cpra
+    authority = routing_authority(
+        options.variant_reference, options.chain_file, options.liftover_failure_threshold,
+        cpras=cpra is not None,
+    )
+    if isinstance(authority, FromReference):
+        panel_alids, axis_path = _resolve_reference_panel(options, authority.reference)
+        label = "Hybrid single-pass build"
     else:
         panel_alids = _panel_alids(options)
-        authority = LiftedUnion(options.chain_file, options.liftover_failure_threshold)
+        assert options.reference_panel is not None
+        axis_path = options.reference_panel
         label = "Hybrid two-pass build"
+    if cpra is not None:
+        require_axis_cpras(panel_alids, genome=cpra.genome, path=axis_path)
     routing = route_variants(
         [row.source for row in manifest_rows],
         authority,
         on_rsid_conflict=options.on_rsid_conflict,
         n_workers=options.n_workers,
         label=label,
+        cpra=None if cpra is None else CpraSettlement.noted(cpra.genome),
     )
-    if options.variant_reference is not None:
+    if isinstance(authority, FromReference) and cpra is None:
         # The routing drops the reference's ALIDs that only a lift onto an alt,
         # random or unplaced contig reaches (#376); the panel keeps none of them.
         panel_alids &= set(routing.alids)
@@ -1026,8 +1056,13 @@ def _lift_and_partition(
             "reference's own names winning",
             len(routing.names.rsid_by_alid),
         )
-    hg38_to_source = routing.source_alids()
-    partition = _partition_variants(routing.reached_alids, panel_alids, len(manifest_rows))
+    if routing.keys_cpras:
+        hg38_to_source: dict[str, str | None] = dict(routing.source_cpras())
+        reached = routing.reached_cpras
+    else:
+        hg38_to_source = routing.source_alids()
+        reached = routing.reached_alids
+    partition = _partition_variants(reached, panel_alids, len(manifest_rows))
     analyses: list[Analysis] = [manifest_row_to_analysis(row) for row in manifest_rows]
     # Building the table consumes the routing's site map, which is freed before Pass 2.
     table = routing.table(
@@ -1045,6 +1080,7 @@ def _lift_and_partition(
         lift_drops=routing.lift_drops,
         folds=not routing.placed_every_site,
         supplied=routing.supplied,
+        cpra_drops=routing.drops_by_declaration,
     )
 
 
@@ -1795,7 +1831,7 @@ def _finalise_reference_partition(
     """
     if not prepared.folds:
         _refuse_off_reference_spills(prepared.spill_dir)
-        _require_written_provenance(prepared, None)
+        _require_written_provenance(prepared, None, cpras=options.cpra is not None)
         _record_axis(state, prepared, None)
         return prepared
     recorded = _recorded_axis(state)
@@ -1810,7 +1846,9 @@ def _finalise_reference_partition(
     return _fold_under(prepared, options, state, fold)
 
 
-def _require_written_provenance(prepared: _PreparedBuild, fold: _FoldInputs | None) -> None:
+def _require_written_provenance(
+    prepared: _PreparedBuild, fold: _FoldInputs | None, *, cpras: bool = False,
+) -> None:
     """Refuse a ``source_alid`` map that names a coordinate no source supplied (#261).
 
     The map checked is the one the release writes: the fold's, which merges the
@@ -1825,7 +1863,8 @@ def _require_written_provenance(prepared: _PreparedBuild, fold: _FoldInputs | No
             "coordinates its sources supplied to be checked against (#261)"
         )
     if fold is None:
-        require_observed_provenance(
+        check = require_observed_source_cpras if cpras else require_observed_provenance
+        check(
             prepared.hg38_to_source, prepared.supplied, where="build-hybrid"
         )
         return
@@ -2251,6 +2290,7 @@ def _route_studies(
         folds=prepared.folds,
         lifted_away=prepared.lifted_away,
         lift_collided=prepared.lift_drops.keys,
+        cpra_drops=prepared.cpra_drops,
     )
     tasks = [(analysis_index[row.trait_id], row) for row in rows]
     left_out = _LeftOut.none(n_analyses)
@@ -2261,7 +2301,9 @@ def _route_studies(
         seen |= collided
         log_progress("Pass 2", i + 1, n_analyses, pass2_start, f"last: {id_by_col[col]}", every=25)
     # What Pass 2 really dropped; a fold adds the drops it resolves itself.
-    record.write_lift_collisions(prepared.lift_drops.among(seen))
+    record.write_lift_collisions(
+        prepared.lift_drops.among(seen), cpra_keys=options.cpra is not None,
+    )
     return _RoutedSpills(
         id_by_col=id_by_col,
         pass2_start=pass2_start,
@@ -2337,6 +2379,7 @@ def _orientation_report(
             eaf_reference=options.eaf_reference,
             eaf_reference_ancestry=options.eaf_reference_ancestry,
             allow_unverified=options.allow_unverified_eaf,
+            keys_are_cpras=options.cpra is not None,
         )
     sites = sorted({alid for observed in observations.values() for alid in observed})
     report = check_eaf_orientation(
@@ -2552,6 +2595,7 @@ def _finish_dense_component(
     encoding: StoreEncoding,
     evidence: _EafEvidence,
     options: _BuildOptions,
+    cpra: CpraDeclarations | None,
 ) -> dict[str, Any]:
     """Phase - finish the Dense Component: top-hit index (after the SE decision --
     the index carries the values a query reads back) and manifest.json. It writes
@@ -2579,6 +2623,7 @@ def _finish_dense_component(
         encoding=encoding,
         eaf_orientation=eaf_provenance,
         association_coverage=options.association_coverage,
+        cpra=cpra,
     )
     return eaf_provenance
 
@@ -2702,14 +2747,27 @@ def _write_shared_metadata(
     n_overflow: int,
 ) -> None:
     """Phase - the shared union table and shared metadata: the Hybrid
-    manifest (again before analyses.tsv), then the root variant axis, its collision
-    record, and analyses.tsv whose Top-Hit Counts are the Dense Component's and Ragged
-    Overflow's counts summed (ADR 0032) -- the two partition an Analysis's
-    associations disjointly, so neither alone is the whole picture."""
-    # The rows of the map the shared table is written from below, so the record names
-    # exactly the rows it writes with no source_alid for a collision.
-    collisions = CollisionRecord.of(
-        collided_rows(prepared.partition.shared_sorted, prepared.hg38_to_source))
+    manifest (again before analyses.tsv), then the root variant axis
+    and analyses.tsv whose Top-Hit Counts are the Dense Component's and Ragged
+    Overflow's counts summed (ADR 0032). Write the shared axis first so its
+    dbSNP counts and input identity accompany the manifest before any reader
+    opens the release."""
+    dbsnp_provenance = write_variant_table(
+        prepared.staged.path,
+        prepared.partition.shared_sorted,
+        prepared.hg38_to_source,
+        prepared.names.rsid_by_alid,
+        cpras=components.cpra is not None,
+        dbsnp=options.dbsnp_input,
+    )
+    collisions = None
+    if components.cpra is None:
+        # Every 0.3-series build records its collided rows, none included, so a splice
+        # reads the record rather than inferring a collision (spec §2c, ADR 0112 §7).
+        # The rows are those of the map the shared table was just written from.
+        collisions = CollisionRecord.of(
+            collided_rows(prepared.partition.shared_sorted, prepared.hg38_to_source))
+        collisions.write(prepared.staged.path)
     _write_hybrid_manifest(
         prepared.staged,
         options.store_id,
@@ -2731,37 +2789,24 @@ def _write_shared_metadata(
         ),
         column_map=column_map_provenance(prepared.manifest_rows),
         association_coverage=options.association_coverage,
-        records={
-            BUILD_INPUTS: _routed_build_inputs(prepared, options, collisions),
-            INCREMENT_OF: (
-                None if options.increment_of is None else options.increment_of.as_record()
-            ),
-        },
+        cpra=components.cpra,
+        dbsnp_provenance=dbsnp_provenance,
+        records=_build_records(prepared, options, collisions),
     )
     dense_counted = add_hit_counts(prepared.dense_dir, components.analyses)
     shared_analyses = add_hit_counts(prepared.staged.path, dense_counted)
     write_analyses_tsv(prepared.staged.path, shared_analyses)
-    _write_root_axis(prepared, collisions)
-
-
-def _write_root_axis(prepared: _PreparedBuild, collisions: CollisionRecord) -> None:
-    """The shared Variant Table, its collision record, and the checks that read them back."""
-    write_variant_table(
-        prepared.staged.path,
-        prepared.partition.shared_sorted,
-        prepared.hg38_to_source,
-        prepared.names.rsid_by_alid,
-    )
-    collisions.write(prepared.staged.path)
     # The table just written must be the table the resolved map describes: a
     # partial harvest loss, an off-reference row dropped from the write, or a
     # table written from a stale map fails here, on the bytes a query reads,
     # rather than being trusted from the map that produced them (issue #255).
-    prepared.names.require_written(prepared.staged.path, prepared.partition.shared_sorted)
+    if components.cpra is None:
+        prepared.names.require_written(prepared.staged.path, prepared.partition.shared_sorted)
     # The Dense Component names its rows through `dense_to_shared` alone (#472):
     # each must reach the shared row of its own panel variant.
     require_panel_mapped(
-        prepared.staged.path, prepared.dense_to_shared, prepared.partition.panel_sorted
+        prepared.staged.path, prepared.dense_to_shared, prepared.partition.panel_sorted,
+        cpras=components.cpra is not None,
     )
 
 
@@ -2812,6 +2857,7 @@ def _prepare_build(
         lift_drops=axis.lift_drops,
         folds=axis.folds,
         supplied=axis.supplied,
+        cpra_drops=axis.cpra_drops,
     )
 
 
@@ -2841,22 +2887,16 @@ def _build_components(
     repartitioned) prepared build alongside the components, because a
     variant-reference build learns its off-reference variants only here.
 
-    The spill directory is removed once the usable phases have read it, and the
-    store's files are only touched while the spills exist. A `None` state is a
-    build that did not ask for a checkpoint: its spills are removed whichever
-    phase fails, exactly as they always were. With a checkpoint they are kept
-    on failure -- they sit inside it, and the resumed build reads them (issue
-    #227).
+    An ordinary build removes its private spills here. A checkpoint owns its
+    spills until publication succeeds: the tail needs the Overflow plates again
+    if finalisation or the atomic commit fails (issue #227).
     """
     spill_dir = prepared.spill_dir
     try:
-        prepared, components = _run_build_phases(prepared, options, state)
-    except BaseException:
+        return _run_build_phases(prepared, options, state)
+    finally:
         if state is None:
             shutil.rmtree(spill_dir, ignore_errors=True)
-        raise
-    shutil.rmtree(spill_dir, ignore_errors=True)
-    return prepared, components
 
 
 def _run_build_phases(
@@ -3109,9 +3149,10 @@ def _tail_phase(
     left_out = routed.left_out
     # The Dense Component counts its own cells; the root both components, which
     # partition an Analysis's associations (issue #338, as ADR 0032's counts do).
+    cpra = _hybrid_cpra_declarations(options.cpra, prepared.staged.path, routed.info_counts)
     eaf_provenance = _finish_dense_component(
         prepared, dense, with_se_out_of_range(analyses, left_out.dense), encoding, evidence,
-        options,
+        options, cpra,
     )
     overflow_left_out = left_out.overflow + overflow.csr.se_out_of_range
     return prepared, _ComponentResult(
@@ -3121,7 +3162,16 @@ def _tail_phase(
         eaf_provenance=eaf_provenance,
         analyses=with_se_out_of_range(analyses, left_out.dense + overflow_left_out),
         info_counts=routed.info_counts,
+        cpra=cpra,
     )
+
+
+def _hybrid_cpra_declarations(
+    cpra: CpraBuild | None, path: Path, counts: Mapping[str, AdmissionCounts],
+) -> CpraDeclarations | None:
+    if cpra is None:
+        return None
+    return replace(cpra.declared(counts), admission_counts_sha256=write_build_counts(path, counts))
 
 
 def _finalise_store(
@@ -3177,7 +3227,10 @@ def build_hybrid_from_vcf_manifest(
     source_assembly: str | None = None, checkpoint: bool = False, resume: bool = False,
     column_map: ColumnMap | str | Path | None = None, on_rsid_conflict: str = "refuse",
     association_coverage: AssociationCoverage | str = AssociationCoverage.GWAS,
-    admission_record: str | Path | None = None, increment_of: str | Path | None = None,
+    admission_record: str | Path | None = None,
+    byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
+    increment_of: str | Path | None = None,
     source_record: Mapping[str, Any] | None = None,
 ) -> HybridBuildResult:
     """Build a Hybrid store from a manifest of GWAS-VCF files and a reference panel or
@@ -3188,20 +3241,16 @@ def build_hybrid_from_vcf_manifest(
     contracts hold: the staging context's atomicity, the collision/provenance rules, the
     disjoint-partition layout and the one encoding both components share (ADR 0037).
 
-    The Dense Component axis is exactly ``variant_reference``'s ALIDs (or, when both are
-    given, the ``--reference-panel`` subset, which the reference must carry; an inconsistent
-    panel defers to the reference). With a reference, its source-coordinate map routes
-    on-reference associations to the Dense Component and off-reference ones to the Ragged
-    Overflow during Pass 2 (single-pass, #186); with no source keys and an hg19 source, Pass
-    1's lift routes (#260). With only ``reference_panel``, the two-pass build reads every
-    source once and lifts hg19 rows. A reference runs Pass 1's harvest, rekeyed through this
-    build's routing, so its names are the two-pass build's for every variant both axes carry
-    (`RoutedNames.finish`, #255) unless it names the variant itself (#258); rows are assumed
-    hg19 and lifted inline unless the manifest declares ``source_assembly=hg38`` (#85);
-    ``source_reader_capability`` supplies the per-release default (#174), and
-    ``eaf_reference`` drives the orientation check. ``column_map`` reads
-    ``opengwasdb.column-map`` rows (#281); a checkpoint records it. ``on_rsid_conflict`` is
-    the policy for a key its sources name differently (#306).
+    ``byte_genome`` writes 0.4.0, keyed by CPRA and signed for ALT. The Dense
+    axis is the Variant Reference, narrowed by a compatible ``reference_panel``
+    if supplied. With only a panel, the two-pass build forms its union from the
+    sources. Admitted variants outside the Dense axis go to Ragged Overflow.
+    A CPRA build requires a derived dbSNP table to name its shared Variant
+    Axis and supply its integer and alias indexes. In 0.3.0 a single-pass
+    build harvests source names (#255, #258) and resolves conflicts under
+    ``on_rsid_conflict`` (#306).
+
+    An Increment uses its target's EAF Baselines and encoding.
 
     ``checkpoint=True`` opts the build into phase-granularity resume; ``resume=True``
     continues one from the checkpoint this call's ``output_path`` implies (issue #227;
@@ -3214,13 +3263,15 @@ def build_hybrid_from_vcf_manifest(
     before a source is read. ``increment_of`` builds an Increment of that release, with
     ``source_record`` (ADR 0112 §3, `IncrementTarget`)."""
     options = _new_build_options(
-        output_path=output_path, reference_panel=reference_panel, n_workers=n_workers,
+        output_path=output_path, reference_panel=reference_panel,
         variant_reference=variant_reference, store_id=store_id, release_id=release_id,
         chain_file=chain_file, liftover_failure_threshold=liftover_failure_threshold,
-        chunk_shape=chunk_shape, dtype=dtype, eaf_reference=eaf_reference,
-        eaf_reference_ancestry=eaf_reference_ancestry, allow_unverified_eaf=allow_unverified_eaf,
-        association_coverage=association_coverage, on_rsid_conflict=on_rsid_conflict,
-        admission_record=admission_record, increment_of=increment_of, source_record=source_record,
+        chunk_shape=chunk_shape, dtype=dtype, n_workers=n_workers,
+        eaf_reference=eaf_reference, eaf_reference_ancestry=eaf_reference_ancestry,
+        allow_unverified_eaf=allow_unverified_eaf, association_coverage=association_coverage,
+        on_rsid_conflict=on_rsid_conflict, admission_record=admission_record,
+        byte_genome=byte_genome, dbsnp=dbsnp,
+        increment_of=increment_of, source_record=source_record,
     )
     defaults = _ManifestDefaults(
         source_reader_capability, source_assembly, as_column_map(column_map))
@@ -3245,6 +3296,8 @@ def _new_build_options(
     association_coverage: AssociationCoverage | str,
     on_rsid_conflict: str,
     admission_record: str | Path | None = None,
+    byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
     increment_of: str | Path | None = None,
     source_record: Mapping[str, Any] | None = None,
 ) -> _BuildOptions:
@@ -3277,8 +3330,10 @@ def _new_build_options(
             association_coverage, PrimaryStorageLayout.HYBRID
         ),
         admission_record=admission_record_for(output_path, admission_record),
+        byte_genome=byte_genome,
+        dbsnp=dbsnp,
         input_sha256=_input_sha256(variant_reference, reference_panel),
-        increment_of=_increment_target(increment_of, source_record, eaf_reference),
+        increment_of=_increment_target(increment_of, source_record, eaf_reference, byte_genome),
     )
 
 
@@ -3298,6 +3353,7 @@ def _increment_target(
     increment_of: str | Path | None,
     source_record: Mapping[str, Any] | None,
     eaf_reference: str | Path | None,
+    byte_genome: str | Path | None,
 ) -> IncrementTarget | None:
     """The release an Increment is built for, or None. An `--eaf-reference` beside it is
     refused: an added Analysis is verified against SOURCE's EAF Baselines (D1)."""
@@ -3310,7 +3366,7 @@ def _increment_target(
             f"--eaf-reference {eaf_reference}: an Increment's EAF orientation is verified "
             "against the release's EAF Baselines (ADR 0112 §3, D1), never another reference"
         )
-    return IncrementTarget.open(increment_of, source_record)
+    return IncrementTarget.open(increment_of, source_record, cpra=byte_genome is not None)
 
 
 def _require_axis_source(options: _BuildOptions) -> None:
@@ -3334,8 +3390,42 @@ def _dispatch_build(
     """Start a resumed, checkpointed or ordinary build from the same options."""
     _require_axis_source(options)
     if resume:
+        _require_dbsnp_option(options.byte_genome, options.dbsnp)
         return _resume_requested(manifest_path, options, defaults, overwrite)
+    options = _checked_build_options(options)
     return _run_checkpointed_build(manifest_path, options, defaults, overwrite, checkpoint)
+
+
+def _require_dbsnp_option(
+    byte_genome: str | Path | None, dbsnp: str | Path | None,
+) -> None:
+    """Refuse a CPRA route without the naming input, including an old checkpoint."""
+    if (byte_genome is None) != (dbsnp is None):
+        raise DbsnpError("a 0.4.0 Hybrid build requires --dbsnp with --byte-genome")
+
+
+def _checked_build_options(options: _BuildOptions) -> _BuildOptions:
+    """Check the axis and naming inputs before opening an Analysis."""
+    _require_dbsnp_option(options.byte_genome, options.dbsnp)
+    if options.reference_panel is not None:
+        require_reference_version(options.reference_panel, cpras=options.byte_genome is not None)
+    cpra = switched_build(options.byte_genome, options.variant_reference)
+    if cpra is None or options.dbsnp is None:
+        return replace(options, cpra=cpra)
+    target = options.increment_of
+    try:
+        dbsnp_input = BuildDbsnp.open(
+            options.dbsnp, sequence_digest=cpra.digest,
+            source_provenance=None if target is None else target.provenance,
+        )
+        digests = {} if target is None else {
+            name: str(input_identity(path)["sha256"])
+            for name, path in dbsnp_input_paths(options.dbsnp).items()
+        }
+    except BaseException:
+        cpra.genome.close()
+        raise
+    return replace(options, cpra=cpra, dbsnp_input=dbsnp_input, dbsnp_sha256=digests)
 
 
 def _run_checkpointed_build(
@@ -3360,6 +3450,8 @@ def _run_checkpointed_build(
     )
     # Every pin before anything is discarded (#522).
     _refuse_increment_pins(options, manifest_rows)
+    if options.cpra is not None and options.increment_of is not None and overwrite:
+        _require_same_cpra_checkpoint(options)
     # A build that is not continuing a checkpoint must not orphan one in
     # silence: refusing is the default, --overwrite the explicit discard.
     _require_clear_checkpoint(options.out, overwrite)
@@ -3393,12 +3485,31 @@ def _run_checkpointed_build(
     return result
 
 
+def _require_same_cpra_checkpoint(options: _BuildOptions) -> None:
+    checkpoint = checkpoint_dir_for(options.out)
+    if not checkpoint.exists():
+        return
+    target = options.increment_of
+    assert target is not None
+    recorded = _read_params(checkpoint)
+    target.require_identity(recorded.get("increment_of_identity"))
+    if recorded.get("source_record") != target.record:
+        raise PinError("The existing CPRA Increment checkpoint pins a different source record")
+
+
 def _refuse_increment_pins(options: _BuildOptions, manifest_rows: Sequence[ManifestRow]) -> None:
     """Refuse, before a source is read, an Increment build that would not be pinned to
     its release (ADR 0112 §3): every build-time pin, setting and plan it does not share."""
     target = options.increment_of
     if target is None:
         return
+    out = options.out.resolve()
+    admission = options.admission_record.resolve()
+    if (out.is_relative_to(target.path) or target.path.is_relative_to(out)
+            or admission.is_relative_to(target.path) or target.path.is_relative_to(admission)):
+        raise PinError("Increment output and Admission Record must be outside its SOURCE")
+    if options.cpra is not None and options.store_id != target.store_id:
+        raise PinError("a CPRA Increment must use its SOURCE's Store ID")
     settings = {
         "chain_file": _chain_label(options.chain_file),
         "association_coverage": options.association_coverage.value,
@@ -3423,6 +3534,20 @@ def _build_inputs(
 ) -> dict[str, Any]:
     """The `provenance.build_inputs` block (`increment.build_inputs_record`); with no
     `names` and no `collisions` yet, before routing, it records neither."""
+    if options.cpra is not None:
+        assert options.dbsnp_input is not None
+        return {
+            "variant_reference_sha256": options.input_sha256["variant_reference"],
+            "reference_panel_sha256": options.input_sha256["reference_panel"],
+            "cpra_normal_form": options.cpra.declared({}).normal_form,
+            "byte_genome_sha256": options.cpra.data_sha256,
+            "dbsnp": cpra_dbsnp_identity(options.dbsnp_input.identity),
+            "dbsnp_inputs": dict(options.dbsnp_sha256),
+            "source_assembly": [
+                {"analysis_id": row.trait_id, "source_assembly": row.source_assembly}
+                for row in manifest_rows
+            ],
+        }
     return build_inputs_record(
         variant_reference_sha256=options.input_sha256.get("variant_reference"),
         reference_panel_sha256=options.input_sha256.get("reference_panel"),
@@ -3434,11 +3559,23 @@ def _build_inputs(
     )
 
 
-def _routed_build_inputs(
-    prepared: _PreparedBuild, options: _BuildOptions, collisions: CollisionRecord
+def _build_records(
+    prepared: _PreparedBuild, options: _BuildOptions, collisions: CollisionRecord | None,
 ) -> dict[str, Any]:
-    """The routed build's `build_inputs`: its disputes, and its collision record's entry."""
-    return _build_inputs(options, prepared.manifest_rows, prepared.names, collisions)
+    target = options.increment_of
+    if options.cpra is not None and target is None:
+        return {}
+    build_inputs = _build_inputs(options, prepared.manifest_rows, prepared.names, collisions)
+    if collisions is None:
+        build_inputs.pop(COLLISIONS, None)
+    records = {BUILD_INPUTS: build_inputs}
+    if target is not None:
+        records[INCREMENT_OF] = target.as_record()
+        if options.cpra is not None:
+            records[INCREMENT_SOURCE] = {
+                **target.pins.attested, "source_path": str(target.path),
+            }
+    return records
 
 
 def _chain_label(chain_file: str | Path | None) -> str:
@@ -3533,7 +3670,7 @@ def resume_hybrid_build(
     path = Path(checkpoint_dir)
     params = _read_params(path)
     _require_unchanged_inputs(params)
-    options = _options_from_params(params, n_workers)
+    options = _checked_build_options(_options_from_params(params, n_workers))
     defaults = _ManifestDefaults(
         params.get("source_reader_capability"),
         params.get("source_assembly"),
@@ -3545,6 +3682,7 @@ def resume_hybrid_build(
         default_source_assembly=defaults.source_assembly,
         column_map=defaults.column_map,
     )
+    _refuse_increment_pins(options, rows)
     state = CheckpointState(path=path, params=params, completed=completed_phases(path))
     if not state.staged_dir.exists():
         raise FileNotFoundError(
@@ -3583,6 +3721,7 @@ def _read_params(checkpoint_dir: Path) -> dict[str, Any]:
     """
     params = read_build_params(checkpoint_dir)
     params.setdefault("on_rsid_conflict", RsidConflictPolicy.REFUSE.value)
+    _require_dbsnp_option(params.get("byte_genome"), params.get("dbsnp"))
     return params
 
 
@@ -3603,7 +3742,14 @@ def _resume_prepared(
     Dense rows and the Overflow plates are already keyed on that axis.
     """
     if state.has("fold"):
-        return _recorded_prepared(staged, manifest_rows, policies, state, consistency)
+        prepared = _recorded_prepared(staged, manifest_rows, policies, state, consistency)
+        # A checkpoint can predate the check of supplied axes in _route.
+        if options.cpra is not None:
+            require_axis_cpras(
+                prepared.partition.shared_sorted, genome=options.cpra.genome,
+                path=state.path / AXIS_SHARED,
+            )
+        return prepared
     return _prepare_build(
         staged, manifest_rows, policies, options, consistency, state.spill_dir
     )
@@ -3867,6 +4013,8 @@ def _build_params(
         "release_id": options.release_id,
         "reference_panel": _text(options.reference_panel),
         "variant_reference": _text(options.variant_reference),
+        "byte_genome": _text(options.byte_genome),
+        "dbsnp": _text(options.dbsnp),
         "chain_file": _text(options.chain_file),
         "liftover_failure_threshold": options.liftover_failure_threshold,
         "chunk_shape": list(options.chunk_shape),
@@ -3896,6 +4044,11 @@ def _build_params(
                 "reference_panel": options.reference_panel,
                 "chain_file": options.chain_file,
                 "eaf_reference": options.eaf_reference,
+                "byte_genome": options.byte_genome,
+                "byte_genome_sidecar": (
+                    None if options.byte_genome is None else sidecar_path(options.byte_genome)
+                ),
+                **({} if options.dbsnp is None else dbsnp_input_paths(options.dbsnp)),
             }
         ),
     }
@@ -3926,6 +4079,8 @@ def _options_from_params(params: Mapping[str, Any], n_workers: int | None) -> _B
         on_rsid_conflict=RsidConflictPolicy(params["on_rsid_conflict"]),
         association_coverage=AssociationCoverage(params["association_coverage"]),
         admission_record=Path(params["admission_record"]),
+        byte_genome=params.get("byte_genome"),
+        dbsnp=params.get("dbsnp"),
         input_sha256={
             name: params["inputs"][name]["sha256"] if name in params["inputs"] else None
             for name in ("variant_reference", "reference_panel")
@@ -3938,7 +4093,8 @@ def _recorded_target(params: Mapping[str, Any]) -> IncrementTarget | None:
     """The release a checkpointed Increment build was for, reopened at its path and held
     to the identity the checkpoint recorded (`IncrementTarget.require_identity`)."""
     target = _increment_target(
-        params.get("increment_of"), params.get("source_record"), params["eaf_reference"]
+        params.get("increment_of"), params.get("source_record"), params["eaf_reference"],
+        params.get("byte_genome"),
     )
     if target is not None:
         target.require_identity(params.get("increment_of_identity"))
@@ -4021,12 +4177,14 @@ def write_variant_table(
     alids: list[str],
     hg38_to_source: dict[str, str | None],
     rsid_by_alid: dict[str, str],
-) -> None:
-    """Write one component's Store Variant Table.
+    *,
+    cpras: bool = False,
+    dbsnp: BuildDbsnp | None = None,
+) -> dict[str, Any] | None:
+    """Write the shared Variant Table and return the dbSNP manifest provenance.
 
-    `rsid_by_alid` spans the whole build; each component writes the subset its
-    own `alids` cover, so the Dense Component and the shared table agree on
-    every row's identifier without either recomputing it (issue #109).
+    Legacy builds pass their source's names. CPRA builds supply the prepared
+    dbSNP input and write names on the root shared axis.
     """
     canonical = [
         CanonicalVariant(chromosome=chrom, position=int(pos), effect_allele=a1, other_allele=a2)
@@ -4034,11 +4192,15 @@ def write_variant_table(
         for chrom, pos, a1, a2 in [alid.split(":")]
     ]
     source_alids = [hg38_to_source.get(alid) for alid in alids]
-    write_variant_axis(store_path, canonical, rsid_by_alid, source_alids)
+    return write_variant_axis(
+        store_path, canonical, rsid_by_alid, source_alids,
+        series=CPRA_AXIS if cpras else ALID_AXIS, dbsnp=dbsnp,
+    )
 
 
 def require_panel_mapped(
-    store_path: Path, dense_to_shared: np.ndarray, panel_alids: Sequence[str]
+    store_path: Path, dense_to_shared: np.ndarray, panel_alids: Sequence[str],
+    *, cpras: bool = False,
 ) -> None:
     """Refuse a Hybrid whose `dense_to_shared` does not name, for each Dense Component
     row, the written shared row holding that row's variant.
@@ -4047,9 +4209,9 @@ def require_panel_mapped(
     (#472), so it is read back against the shared ALID sidecar just written, as the
     shared table is against its names (issue #255).
     """
-    sidecar = AlidSidecar.open(store_path)
+    sidecar = (CpraSidecar if cpras else AlidSidecar).open(store_path)
     if sidecar is None:
-        raise ValueError(f"{store_path}: the shared ALID sidecar was not written")
+        raise ValueError(f"{store_path}: the shared variant sidecar was not written")
     mapped = np.asarray(dense_to_shared, dtype=np.int64)
     faults = check_dense_to_shared(mapped, sidecar.n_rows, len(panel_alids))
     if faults:
@@ -4074,6 +4236,7 @@ def _write_dense_manifest(
     encoding: StoreEncoding,
     association_coverage: AssociationCoverage,
     eaf_orientation: dict[str, Any] | None = None,
+    cpra: CpraDeclarations | None = None,
 ) -> None:
     manifest = observed_only_release_manifest(
         PrimaryStorageLayout.DENSE,
@@ -4092,6 +4255,7 @@ def _write_dense_manifest(
             ),
             **({"eaf_orientation": eaf_orientation} if eaf_orientation is not None else {}),
         },
+        cpra=cpra,
     )
     dense_staged.write_manifest(manifest)
 
@@ -4114,7 +4278,10 @@ def _write_hybrid_manifest(
     info_score: dict[str, Any] | None = None,
     maf: dict[str, Any] | None = None,
     variant_reference: str | None = None,
-    column_map: dict[str, str] | None = None, records: Mapping[str, Any] | None = None,
+    column_map: dict[str, str] | None = None,
+    cpra: CpraDeclarations | None = None,
+    dbsnp_provenance: dict[str, Any] | None = None,
+    records: Mapping[str, Any] | None = None,
 ) -> None:
     provenance: dict[str, Any] = {
         "builder": (
@@ -4136,7 +4303,9 @@ def _write_hybrid_manifest(
     }
     optional_blocks = {
         "eaf_orientation": eaf_provenance, "info_score": info_score, "maf": maf,
-        "variant_reference": variant_reference, "column_map": column_map, **(records or {}),
+        "variant_reference": variant_reference, "column_map": column_map,
+        "dbsnp": dbsnp_provenance,
+        **(records or {}),
     }
     provenance.update({key: value for key, value in optional_blocks.items() if value is not None})
     block = recorded_provenance(staged.path)
@@ -4150,5 +4319,8 @@ def _write_hybrid_manifest(
         association_coverage=association_coverage,
         reference_assembly=_REFERENCE_ASSEMBLY,
         provenance=provenance,
+        cpra=cpra,
     )
+    if records is not None and declares_record(records):
+        manifest = replace(manifest, format_version=COLLISION_RECORD_FORMAT_VERSION)
     staged.write_manifest(manifest)

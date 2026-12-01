@@ -234,8 +234,8 @@ def _pass_2_misses_the_collisions(patch: pytest.MonkeyPatch) -> None:
 
     real = hybrid_build._resolve_column_hybrid
 
-    def _unguarded(table, row, gate, axes, folds, off_primary, _lift_collided):
-        return real(table, row, gate, axes, folds, off_primary, frozenset())
+    def _unguarded(table, row, gate, axes, folds, off_primary, _lift_collided, **kwargs):
+        return real(table, row, gate, axes, folds, off_primary, frozenset(), **kwargs)
 
     patch.setattr(hybrid_build, "_resolve_column_hybrid", _unguarded)
 

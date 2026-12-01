@@ -383,10 +383,14 @@ def _unjudged_off_primary(store: OpenGWASDBStore) -> int:
     (`written_table_records`), read from the table the lifted conversion carries
     unchanged (#504)."""
     from opengwasdb.validation.rules.variants import unjudged_off_primary
+    from opengwasdb.variants.axis import alid_record
 
     axis = store.variant_axis(aliases=False)
     try:
-        return sum(1 for record in axis.written_table_records() if unjudged_off_primary(record))
+        return sum(
+            1 for record in axis.written_table_records()
+            if unjudged_off_primary(alid_record(record))
+        )
     finally:
         axis.close()
 

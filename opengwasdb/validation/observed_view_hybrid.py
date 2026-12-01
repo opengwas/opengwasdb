@@ -8,17 +8,17 @@ LD panel extends the Dense axis, an Overflow association at a variant the panel
 added moves into the Dense Component as an observed cell (`imputed == 0`) and
 leaves the Overflow: a **crossover** (issue #99). Neither component survives
 completion unchanged, so the two cannot be checked apart. This compares the
-Store's observed view across both, by ALID:
+Store's observed view across both by ALID or CPRA.
 
 * **Axes, exhaustively.** The Dense Components' axes and the shared axes are
   mapped as the Dense check maps one (`_map_axis`), and every completed Dense
   row must be on the completed shared axis. Every source Dense row must be
   mapped. A source shared row need not be: completion may leave out a row that
   no Analysis observes (stores#478). Such a row is **dropped**, the verdict
-  lists it (`dropped_alids`), and an association on one fails the check
+  lists it (`dropped_alids` or `dropped_cpras`), and an association on one fails the check
   (`associations_on_dropped_rows`).
 * **Every crossover.** `complete-hybrid` records none, so they are derived from
-  the axes: a source Overflow association whose ALID is a Dense row of the
+  the axes: a source Overflow association whose key identifies a Dense row of the
   completed Store. Each must be an observed, unflagged Dense cell holding what
   the Dense Component's own encoding gives for the source value -- the value
   encoded and decoded with that codec, which is exact and still differs from a
@@ -60,6 +60,7 @@ from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.associations import Cells, CsrReader, State
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
+from opengwasdb.store_reader.format import carries_cpra
 from opengwasdb.store_reader.hybrid import dense_component_path
 from opengwasdb.validation.observed_view import (
     _DIFF_PLANES,
@@ -149,7 +150,8 @@ def check_hybrid(
     geometry = (chunk_rows, band_rows)
     record = _header_record(pair.dense, seed, n_random, analyses, axes.dense, geometry)
     dense = {"axis": record.pop("axis"), "geometry": record.pop("geometry")}
-    overflow = {"axis": axes.overflow_record(), **pair.association_counts()}
+    cpras = carries_cpra(pair.dense.target.manifest.format_version)
+    overflow = {"axis": axes.overflow_record(cpras=cpras), **pair.association_counts()}
     axis_seconds = time.time() - started
     if axes.ok and analyses["identical"]:
         sides = _compare_both(pair, axes, geometry, seed, n_random)
@@ -278,14 +280,14 @@ def _open_overflow(store: OpenGWASDBStore, role: str) -> _Overflow:
 
 @dataclass(frozen=True)
 class _HybridAxes:
-    """The three exact ALID maps the comparison stands on.
+    """The three exact axis maps the comparison stands on.
 
     `dense`: source Dense rows into completed Dense rows. `shared`: source shared
     rows into completed shared rows, -1 for a dropped row. `dense_in_shared`:
     completed Dense rows into the completed shared axis, from which
     `dense_row_of_shared` (each completed shared row's Dense row, or -1) and
     `inserted` (completed Dense rows no source Dense row maps to) follow.
-    `dropped_alids` names the first `_DROPPED_LISTED` dropped shared rows.
+    `dropped_keys` names the first `_DROPPED_LISTED` dropped shared rows.
     """
 
     dense: _AxisMap
@@ -293,7 +295,7 @@ class _HybridAxes:
     dense_in_shared: _AxisMap
     dense_row_of_shared: np.ndarray
     inserted: np.ndarray
-    dropped_alids: list[str]
+    dropped_keys: list[str]
 
     @classmethod
     def map(cls, pair: _HybridPair) -> _HybridAxes:
@@ -310,7 +312,7 @@ class _HybridAxes:
         inserted = np.ones(n_child, dtype=bool)
         inserted[dense.source_to_target[dense.source_to_target >= 0]] = False
         return cls(dense, shared, dense_in_shared, dense_row_of_shared, inserted,
-                   _dropped_alids(source, shared))
+                   _dropped_keys(source, shared))
 
     @property
     def ok(self) -> bool:
@@ -327,24 +329,23 @@ class _HybridAxes:
         dense = np.where(shared >= 0, self.dense_row_of_shared[shared], -1)
         return shared, dense
 
-    def overflow_record(self) -> dict[str, Any]:
+    def overflow_record(self, *, cpras: bool) -> dict[str, Any]:
         record = self.shared.record(
             len(self.shared.source_to_target), len(self.dense_row_of_shared)
         )
         record["child_dense_rows_unshared"] = self.dense_in_shared.unmapped
         record["child_dense_order_preserved"] = self.dense_in_shared.order_preserved
-        record["dropped_alids"] = self.dropped_alids
+        record["dropped_cpras" if cpras else "dropped_alids"] = self.dropped_keys
         return record
 
 
-def _dropped_alids(source_path: Path, shared: _AxisMap) -> list[str]:
-    """The ALIDs of the first `_DROPPED_LISTED` source shared rows the completed axis lacks,
-    read as the axis map reads them: from the ALID index, else the Variant Table."""
+def _dropped_keys(source_path: Path, shared: _AxisMap) -> list[str]:
+    """The keys of the first `_DROPPED_LISTED` unmapped source shared rows."""
     rows = np.flatnonzero(shared.source_to_target < 0)[:_DROPPED_LISTED]
     if not rows.size:
         return []
     with _AxisRows(source_path, len(shared.source_to_target)) as axis:
-        return [str(alid) for alid in axis.alids(rows)]
+        return [str(key) for key in axis.keys(rows)]
 
 
 # --- the comparison ---------------------------------------------------------

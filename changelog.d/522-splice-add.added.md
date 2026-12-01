@@ -4,9 +4,10 @@
   The registry attests it in a splice's `--source-record` for a release completed before
   completion recorded it; it is never a build-time record. A panel with no chromosome
   directories for the ancestry is refused rather than digested as nothing.
-- Hybrid roots with a collision record use Store format **0.3.1**. A 0.3.0 Hybrid
-  without a collision record can receive a 0.3.1 Increment and keeps 0.3.0 after a
-  drop. The nested Dense Component remains 0.3.0. (Issue #522, ADR 0112.)
+- 0.3-series Hybrid roots carry a collision record and use Store format **0.3.1**. A
+  0.3.0 Hybrid without a collision record can receive a 0.3.1 Increment and keeps 0.3.0
+  after a drop. The nested Dense Component remains 0.3.0. Builds and completions of 0.4.0
+  are unchanged. (Issue #522, ADR 0112.)
 - **Add Analyses to a published Hybrid release without rebuilding it** (issue #522, ADR
   0112). Build the new Analyses as an Increment of that release, complete it against the
   release's LD panel, then splice it in:
@@ -43,7 +44,8 @@
   The Increment of such a release carries its SEs exactly (`se_exact`, beside its
   `float16` plane), so every added exception holds the source's value: rebuild an
   Increment made before this version, which the splice refuses.
-- **Every `build-hybrid` records `provenance.build_inputs`** (spec §2c): the digests of
+- **Every 0.3-series `build-hybrid` records `provenance.build_inputs`** (spec §2c), as does
+  every Increment build: the digests of
   the inputs it read, its rsID policy and build rules, each Analysis's assembly, the
   variants its rsID disputes reached, and the count of rows two source origins collided
   onto (`source_alid_collisions`), whose rows a new sidecar beside the Variant Table holds
@@ -52,10 +54,8 @@
   `source_alid` from one no source observed; onto a release built before it, the splice
   infers them for that release's rows, keeps the Increment's, and its report says
   `"inferred"`.
-- **`ogquery>=0.8,<0.9`** (issue #522): ogquery 0.8.0's `array_differences(eaf_logit_tolerance=)`
-  compares two releases' `eaf` within a bound in logit, ADR 0112 §5's D2, which a splice's
-  proof of an added Analysis uses. 0.8 carries 0.7's Genotype Store ploidy
-  (opengwas/ogquery#21).
+- A splice's proof of an added Analysis compares its `eaf` within a bound in logit (ADR 0112
+  §5's D2), through ogquery's `array_differences(eaf_logit_tolerance=)`.
 - `splice-release` requires each Y and MT Store recorded in SOURCE's Clumps, using
   `--ld-store-y ANCESTRY=PATH` and `--ld-store-mt ANCESTRY=PATH` alongside
   `--ld-store`. It checks the pinned identities before staging and uses the same

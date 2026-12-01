@@ -37,6 +37,7 @@ import numpy as np
 
 from opengwasdb.readers.orientation import swap
 from opengwasdb.readers.rows import ReaderBatch
+from opengwasdb.variants.routing.cpra import HeldSettlement
 from opengwasdb.variants.routing.keys import SourceKey, encode_routing_keys, routing_key
 from opengwasdb.variants.routing.lift import (
     LiftDrops,
@@ -47,6 +48,8 @@ from opengwasdb.variants.routing.lift import (
     log_cross_assembly_drop,
     place_sites,
 )
+from opengwasdb.variants.routing.lift import SitePlacement as RoutedPlacement
+from opengwasdb.variants.routing.route import target_cpra
 
 log = logging.getLogger(__name__)
 
@@ -103,6 +106,9 @@ class SitePlacement:
     n_unmapped: int
     away: Mapping[SourceKey, LiftedAwayReason] = field(default_factory=dict)
     collisions: LiftDrops = LiftDrops()
+    #: On a CPRA build, each lifted site its span projection dropped, with its Admission
+    #: reason (`SpanDrop`, #517): not Lifted Away, so not in ``away`` nor its counts.
+    span_drops: Mapping[SourceKey, str] = field(default_factory=dict)
 
     def provenance(self, chain_file: Path | None) -> dict[str, object]:
         """The `provenance.lift` block, as `build-ragged-besd` records its lift.
@@ -137,7 +143,7 @@ def _lifted_rsids(
     names: dict[SourceKey, str] = {}
     for lifted, batches in held if wanted else ():
         for batch in batches if lifted else ():
-            for site, rsid in zip(_sites(batch), batch.rsid.tolist(), strict=True):
+            for site, rsid in zip(source_sites(batch), batch.rsid.tolist(), strict=True):
                 if site in wanted and rsid:
                     names.setdefault(site, rsid)
     return names
@@ -146,23 +152,31 @@ def _lifted_rsids(
 def _lifted_sites(held: Sequence[tuple[bool, Sequence[ReaderBatch]]]) -> set[SourceKey]:
     """The source key of every row of every lifted Analysis."""
     return {
-        site for lifted, batches in held if lifted for batch in batches for site in _sites(batch)
+        site
+        for lifted, batches in held if lifted
+        for batch in batches
+        for site in source_sites(batch)
     }
 
 
 def place_held_sources(
-    held: Sequence[tuple[bool, Sequence[ReaderBatch]]], options: LiftOptions
+    held: Sequence[tuple[bool, Sequence[ReaderBatch]]],
+    options: LiftOptions,
+    cpra: CpraTargets | None = None,
 ) -> SitePlacement:
     """Place every lifted source's sites, and find the keys both builds declare.
 
     ``held`` is each Analysis's ``(lifted, admitted batches)`` in Manifest Row
     order. Raises `LiftoverFailureError` when the chain fails more of the lifted
-    sites than ``options.failure_threshold`` allows.
+    sites than ``options.failure_threshold`` allows. ``cpra``, on a 0.4.0 build
+    (#517), lifts an indel by its span against its genome, and names each lift
+    collision by the CPRA its placement forms (`CpraTargets`).
     """
     sites = _lifted_sites(held)
     placement = place_sites(
         {"hg19": sites}, chain_file=options.chain_file,
         failure_threshold=options.failure_threshold,
+        sequence=None if cpra is None else cpra.settlement.genome,
     )
     ambiguous = _both_builds_declare(
         [batches for lifted, batches in held if not lifted],
@@ -170,18 +184,83 @@ def place_held_sources(
     )
     log_cross_assembly_drop(len(ambiguous))
     names = _lifted_rsids(held, placement.collisions)
-    collisions = placement.drops(lambda site: names.get(site, ""))
+    collisions = LiftDrops.of(
+        placement.collisions if cpra is None else cpra.targets(placement, held),
+        lambda site: names.get(site, ""),
+    )
+    away, span_drops = _away_and_span_drops(placement.away, spans=cpra is not None)
     return SitePlacement(
         placement.alid,
         placement.reoriented,
         frozenset(ambiguous),
         len(sites) - len(placement.alid) - len(placement.away) - len(collisions.sources),
-        placement.away,
+        away,
         collisions,
+        span_drops,
     )
 
 
-def _sites(batch: ReaderBatch) -> list[SourceKey]:
+def _away_and_span_drops(
+    away: Mapping[SourceKey, str], *, spans: bool
+) -> tuple[dict[SourceKey, LiftedAwayReason], dict[SourceKey, str]]:
+    """A lift's drops split into the Lifted Away sites and, on a CPRA build (``spans``),
+    those its span projection dropped (`SpanDrop`). A lift without a sequence drops only
+    Lifted Away sites: a reason of any other kind is refused here, never miscounted."""
+    lifted_away = {reason.value for reason in LiftedAwayReason}
+    kept = {key: LiftedAwayReason(r) for key, r in away.items() if r in lifted_away or not spans}
+    return kept, {key: r for key, r in away.items() if r not in lifted_away and spans}
+
+
+@dataclass(frozen=True)
+class CpraTargets:
+    """What a 0.4.0 Ragged lift settles its collisions against: the build's settlement,
+    and each Analysis's reader's declaration of every row, parallel to the held sources
+    (`interface.reader_declaration`; None where its rows say their own, #517)."""
+
+    settlement: HeldSettlement
+    every_row: Sequence[bool | None]
+
+    def targets(
+        self, placement: RoutedPlacement, held: Sequence[tuple[bool, Sequence[ReaderBatch]]]
+    ) -> dict[str, tuple[SourceKey, ...]]:
+        """``placement``'s lift collisions keyed by the CPRA their placement forms, or
+        `NO_TARGET_CPRA` where it forms none (spec §21.5), each collided site settled under
+        the declarations its rows were read under (`HeldSettlement`)."""
+        rows = self._collided_rows(collided_sites(placement.collisions), held)
+        at = {site: alid for alid, group in placement.collisions.items() for site in group}
+        sites = [site for site, _ in rows]
+        settled = self.settlement.rows(
+            sites, [at[site] for site in sites], [declared for _, declared in rows],
+            lifted=sites, reoriented=placement.collided_reoriented,
+        )
+        formed = _formed(sites, settled.cpra)
+        out: dict[str, tuple[SourceKey, ...]] = {}
+        for alid, group in placement.collisions.items():
+            target = target_cpra(alid, group, formed)
+            out[target] = (*out.get(target, ()), *group)
+        return out
+
+    def _collided_rows(
+        self, wanted: AbstractSet[SourceKey], held: Sequence[tuple[bool, Sequence[ReaderBatch]]]
+    ) -> list[tuple[SourceKey, bool]]:
+        """Each collided site under each declaration a lifted source's rows read it."""
+        rows: dict[tuple[SourceKey, bool], None] = {}
+        for (lifted, batches), every_row in zip(held, self.every_row, strict=True):
+            for batch in batches if lifted else ():
+                said = batch.declarations(every_row, "a lifted source's reader").tolist()
+                rows.update(
+                    (pair, None)
+                    for pair in zip(source_sites(batch), said, strict=True) if pair[0] in wanted
+                )
+        return list(rows)
+
+
+def _formed(sites: Sequence[SourceKey], cpras: Sequence[str | None]) -> dict[SourceKey, str]:
+    """Each site that forms a CPRA, with it."""
+    return {site: cpra for site, cpra in zip(sites, cpras, strict=True) if cpra is not None}
+
+
+def source_sites(batch: ReaderBatch) -> list[SourceKey]:
     """The source key of each row of ``batch``: its site as the batch's one parser reads
     it (`ReaderBatch.sites`, #410) and its alleles as the source spells them."""
     chromosomes, positions = batch.sites()
@@ -212,7 +291,7 @@ def _both_builds_declare(
 
 def _sites_spelling(batch: ReaderBatch, wanted: np.ndarray) -> list[SourceKey]:
     """The sites of ``batch`` whose Routing Key is one of ``wanted``."""
-    sites = _sites(batch)
+    sites = source_sites(batch)
     keys = encode_routing_keys(
         [s[0] for s in sites], [s[1] for s in sites], [s[2] for s in sites], [s[3] for s in sites]
     )
@@ -234,7 +313,7 @@ class PlacedBatch:
     source_alid: np.ndarray
     unmapped: list[str]
     ambiguous: list[str]
-    away: dict[LiftedAwayReason, list[str]] = field(default_factory=dict)
+    away: dict[str, list[str]] = field(default_factory=dict)
     collided: list[str] = field(default_factory=list)
 
 
@@ -244,7 +323,7 @@ def place_batch(batch: ReaderBatch, lifted: bool, placement: SitePlacement) -> P
     untouched."""
     if not lifted and not placement.ambiguous:
         return PlacedBatch(batch, batch.alid, [], [], {}, [])
-    sites = _sites(batch)
+    sites = source_sites(batch)
     ambiguous, collided = _dropped_rows(sites, lifted, placement)
     moved = (
         _moves(sites, {*ambiguous, *collided}, placement) if lifted else _Moves({}, [], {})
@@ -297,7 +376,7 @@ class _Moves(NamedTuple):
 
     moves: dict[int, tuple[str, bool]]
     unmapped: list[int]
-    away: dict[LiftedAwayReason, list[int]]
+    away: dict[str, list[int]]
 
 
 def _moves(
@@ -308,12 +387,14 @@ def _moves(
     by reason. A row in ``skip`` is dropped already."""
     moves: dict[int, tuple[str, bool]] = {}
     unmapped: list[int] = []
-    away: dict[LiftedAwayReason, list[int]] = {}
+    away: dict[str, list[int]] = {}
     for i, site in enumerate(sites):
         if i in skip:
             continue
         moved = placement.alid.get(site)
-        reason = placement.away.get(site) if moved is None else None
+        reason = (
+            placement.away.get(site) or placement.span_drops.get(site) if moved is None else None
+        )
         if reason is not None:
             away.setdefault(reason, []).append(i)
         elif moved is None:

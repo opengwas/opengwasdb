@@ -1157,12 +1157,14 @@ def copy_path(source: Path, destination: Path) -> None:
     )
 
 
-class _ClumpingReferences(TypedDict, total=False):
-    """The reference maps forwarded to every staged validation."""
+class _ValidationReferences(TypedDict, total=False):
+    """The LD and naming references forwarded to staged validation."""
 
     ld_stores: Mapping[str, str | Path] | None
     ld_stores_y: Mapping[str, str | Path] | None
     ld_stores_mt: Mapping[str, str | Path] | None
+    byte_genome: str | Path | None
+    dbsnp: str | Path | None
 
 
 def require_valid_staged_release(
@@ -1173,7 +1175,7 @@ def require_valid_staged_release(
     what: str = "converted",
     n_workers: int = 1,
     stream: TextIO | None = None,
-    **clumping: Unpack[_ClumpingReferences],
+    **clumping: Unpack[_ValidationReferences],
 ) -> dict[str, Any]:
     """Publish only a staged copy that validates with no errors (issue #164), and return
     the verdict as `validate --format json` prints it (`ValidationResult.verdict`).
@@ -1202,7 +1204,7 @@ def validation_verdict(
     *,
     n_workers: int = 1,
     stream: TextIO | None = None,
-    **clumping: Unpack[_ClumpingReferences],
+    **clumping: Unpack[_ValidationReferences],
 ) -> dict[str, Any]:
     """`validate` of `release`, in full, as `validate --format json` prints its verdict
     (`ValidationResult.verdict`), each error printed to `stream` (stdout when None). The

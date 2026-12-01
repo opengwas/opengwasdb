@@ -26,6 +26,7 @@ import numpy as np
 
 from opengwasdb.index.release_index import ReleaseIndex
 from opengwasdb.store.open import OpenGWASDBStore, connect_index
+from opengwasdb.variants.axis import alid_record
 
 #: A block_id as completion writes it.
 _BLOCK = re.compile(r"^(?P<chrom>[^/]+)/(?P<start>\d+)-(?P<end>\d+)$")
@@ -55,7 +56,7 @@ def attribute(
         block = _block_of(blocks.get(analysis, []), record.chromosome, record.position)
         if block is None:
             raise UnattributableCell(
-                f"{store.path}: the cell at row {row} ({record.alid}), Analysis {analysis}, "
+                f"{store.path}: the cell at row {row} ({alid_record(record).alid}), Analysis {analysis}, "
                 "is masked on a panel row, and no one completion_quality block of that "
                 f"Analysis holds it ({len(blocks.get(analysis, []))} block(s)); its n_missing "
                 "would be wrong, so the release is rebuilt from source"

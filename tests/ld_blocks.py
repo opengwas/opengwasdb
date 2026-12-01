@@ -4,11 +4,16 @@ eigendecomposition, or both, in the panel's flat layout (`ld_dir/{ancestry}/{chr
 
 from __future__ import annotations
 
+import hashlib
+import json
 from gzip import GzipFile
 from io import BytesIO
 from pathlib import Path
 
 import numpy as np
+import pysam
+
+from opengwasdb.model.ld_panel_files import INDEL_REFERENCE_PROVENANCE, INDEL_REFERENCE_TABLE
 
 
 def write_gzipped_matrix(path: Path, ld: np.ndarray) -> None:
@@ -19,6 +24,25 @@ def write_gzipped_matrix(path: Path, ld: np.ndarray) -> None:
         for row in ld:
             gz.write(("\t".join(f"{v:.6f}" for v in row) + "\n").encode())
     path.write_bytes(buf.getvalue())
+
+
+def compress_indel_reference(path: Path) -> None:
+    """Write the panel's bgzipped indel-reference table, Tabix index and provenance."""
+    table = path.with_name(INDEL_REFERENCE_TABLE)
+    pysam.tabix_compress(str(path), str(table), force=True)
+    path.unlink()
+    pysam.tabix_index(
+        str(table), seq_col=0, start_col=1, end_col=1, meta_char="#", zerobased=False,
+        force=True,
+    )
+    path.with_name(INDEL_REFERENCE_PROVENANCE).write_text(
+        json.dumps({
+            "table_sha256": hashlib.sha256(table.read_bytes()).hexdigest(),
+            "counts": {"settled_agree": 1},
+            "revision": {"commit": None, "script_modified": None},
+        }),
+        encoding="utf-8",
+    )
 
 
 def write_ld_block(

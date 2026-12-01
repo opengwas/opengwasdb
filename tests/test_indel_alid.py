@@ -318,8 +318,7 @@ def _complete_an_observed_deletion(tmp_path, *, reference: str | None):
     indel-reference table settling it as ``reference``, or by nothing.
     Returns the observed and completed Stores."""
     import test_indel_pairs as pair
-    import test_panel_indels as panel_fixture
-    from ld_blocks import write_ld_block
+    from ld_blocks import compress_indel_reference, write_ld_block
 
     from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
     from opengwasdb.layouts.dense.complete import complete_dense_store
@@ -354,7 +353,7 @@ def _complete_an_observed_deletion(tmp_path, *, reference: str | None):
             f"1\t950000\tG\tGGGGCC\t{reference}\tsettled_agree\n",
             encoding="utf-8",
         )
-        panel_fixture._compress_and_index(table)
+        compress_indel_reference(table)
     completed = tmp_path / "completed.opengwasdb"
     complete_dense_store(
         observed, completed, PanelSource(panel, ancestry="EUR"),

@@ -95,8 +95,8 @@ EXEMPT_MODULES = {
 #: writing before it is a release.
 WRITER_FUNCTIONS = {
     ("opengwasdb/store/rewrite.py", "write_completion_quality"): (
-        "writes a staged release's index.sqlite, holding the completion_quality the rewrite "
-        "(#471) and splice (#521) read from their source through ReleaseIndex"
+        "creates completion_quality in the staged rewrite or splice index from rows "
+        "already read by the Store Reader, and inspects the schema it created (#471, #521)"
     ),
     ("opengwasdb/completion/fill_shards.py", "shard_checkpoint_fills"): (
         "writes the completion_quality rows of the release it is completing"
@@ -139,8 +139,7 @@ COMPLIANT_ARRAYS_CALLS = frozenset(
         ("opengwasdb/layouts/dense/complete.py", "_record_effective_dense_chunk_shape"),
         ("opengwasdb/layouts/dense/complete.py", "_run_completion"),
         ("opengwasdb/layouts/dense/complete.py", "_dense_shard_rows"),
-        ("opengwasdb/layouts/dense/rho.py", "build_dense_rho"),
-        ("opengwasdb/layouts/dense/rho.py", "estimate_added_pairs"),
+        ("opengwasdb/layouts/dense/rho.py", "_open_grid"),
         ("opengwasdb/layouts/hybrid/complete.py", "_Overwritten.read"),
         ("opengwasdb/store/legacy_conversion.py", "_grid"),
         ("opengwasdb/store/legacy_conversion.py", "_rounded_se"),

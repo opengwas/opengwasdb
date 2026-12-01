@@ -56,6 +56,7 @@ from opengwasdb.clumps import (
 from opengwasdb.model.analyses import CLUMP_COUNT_COLUMNS, N_LOCI_5E8, N_UNCLUMPED_5E8
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.manifest import StoreManifest
+from opengwasdb.store_reader.release import StoreRelease
 from opengwasdb.store_reader.top_hits import (
     CLUMPS_ATTRIBUTE,
     CLUMPS_CONFIGURATION,
@@ -80,10 +81,6 @@ STRUCTURE = "clumps.structure"
 #: `fidelity_seed`.
 RECLUMP_ANALYSES = 25
 
-#: The attribute's Y Stores, by ancestry (§18.1, ADR 0109). This and `Y_ENTRY_KEYS` are copies
-#: of what ogquery v0.7.0 defines; import its names instead when the engine's pin moves to
-#: >= 0.7 with epic #508's run (0.6.0 is #508's breaking index-space release). ogquery knows no
-#: `ld_stores_mt` yet (`HAPLOID_MT.key`).
 # Kept for compatibility: released in v0.29.0, no reader left; `HAPLOID_Y.key` is the owner.
 Y_STORES = HAPLOID_Y.key
 #: An `ld_stores_y` or `ld_stores_mt` entry's keys: an `ld_stores` entry's, without the row
@@ -640,8 +637,7 @@ def _reclumped(target: Target, view: _View) -> _Reclump:
     given = dict(target.options.ld_stores or {})
     problems = [f"--ld-store {a} has no ld_stores entry to check"
                 for a in given if a not in view.entries]
-    assembly = target.outer_release().store.manifest.reference_assembly
-    opened = _open_given(given, view, assembly, problems)
+    opened = _open_given(given, view, target.outer_release().store, problems)
     if opened is None:
         return _Reclump(problems, None, [], seed)
     try:
@@ -657,8 +653,7 @@ def _reclump_opened(
     Stores."""
     root = target.outer_release()
     seed = target.options.fidelity_seed
-    haploid = _open_given_haploid(target, view, opened, root.store.manifest.reference_assembly,
-                                  problems)
+    haploid = _open_given_haploid(target, view, opened, problems)
     if haploid is None:
         return _Reclump(problems, None, [], seed)
     try:
@@ -688,7 +683,7 @@ def _reclumpable(
 
 
 def _open_given_haploid(
-    target: Target, view: _View, opened: Mapping[str, MappedLDStore], assembly: str,
+    target: Target, view: _View, opened: Mapping[str, MappedLDStore],
     problems: list[str],
 ) -> dict[str, dict[str, MappedLDStore]] | None:
     """The given Y and MT Stores of ancestries given an LD Store, opened, by chromosome.
@@ -702,7 +697,10 @@ def _open_given_haploid(
         locations[h.chromosome] = {a: p for a, p in given.items()
                                    if a in recorded and a in opened}
     try:
-        return open_all_haploid_ld_stores(locations, opened, reference_assembly=assembly)
+        store = target.outer_release().store
+        return open_all_haploid_ld_stores(
+            locations, opened, reference_assembly=store.manifest.reference_assembly, release=store
+        )
     except ClumpRefusal as exc:
         problems.append(str(exc))
         return None
@@ -723,13 +721,15 @@ def _haploid_given_problems(
 
 
 def _open_given(
-    given: Mapping[str, str | Path], view: _View, assembly: str, problems: list[str]
+    given: Mapping[str, str | Path], view: _View, store: StoreRelease, problems: list[str]
 ) -> dict[str, MappedLDStore] | None:
     """The given LD Stores that have an entry, opened; None, with the refusal added to
     `problems`, when one is refused."""
     try:
-        return open_ld_stores({a: p for a, p in given.items() if a in view.entries},
-                              reference_assembly=assembly)
+        return open_ld_stores(
+            {a: p for a, p in given.items() if a in view.entries},
+            reference_assembly=store.manifest.reference_assembly, release=store,
+        )
     except ClumpRefusal as exc:
         problems.append(str(exc))
         return None

@@ -11,7 +11,9 @@ The contract below is unchanged. A Genotype Store is read from a local path only
 
 ## Container and shared data
 
-A local Zarr v3 root has `genotype_store` provenance, format `0.1.0`, and no
+A local Zarr v3 root has `genotype_store` provenance, format `0.2.0` (a build's: keyed by CPRA,
+r signed for ALT, its `sign` array all +1, with `cpra_normal_form`, as an LD Store of 0.3.0;
+#462, ADR 0111) or `0.1.0` (sorted, still read), and no
 `ld_store` attribute. Opening it as an LD Store is refused; opening an LD Store
 as a Genotype Store is refused. `ogquery.ld.open` (`opengwasdb.ld.open`) dispatches by the root key.
 
@@ -45,7 +47,8 @@ each fileset, together with its original sample count and panel name.
 Provenance records source hashes, panel n, assembly, filters, dropped counts,
 PC File hash/source, complete PC Check, k/covariate names, encoding, near/far
 distances, t_far and both code floors, t_partner, software and build cost.
-`counts` records only `alids_left_out`; it does not claim stored pair counts.
+`counts` records only `cpras_left_out` (`alids_left_out` at 0.1.0); it does not claim stored
+pair counts.
 `pc_diagnostic` is null because the sidecar computes no exhaustive pair pass.
 
 `filesets` contains pgen/psam/pvar pins plus sample selection. Each pin contains
