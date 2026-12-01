@@ -14,6 +14,7 @@ from opengwasdb.layouts.hybrid.increment import cpra_dbsnp_identity
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.variants.dbsnp_build import dbsnp_input_paths
+from tests.cli_output import normalize_cli_output
 from tests.cpra_genome import contig
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.pass2_fixtures import write_vcf
@@ -194,7 +195,10 @@ def test_an_attested_axis_digest_is_held_to_sources_recorded_one(
         "--increment-of", str(source), "--source-record", str(wrong),
     ])
     assert result.exit_code != 0
-    assert "variant_reference_sha256 differs from SOURCE's build_inputs" in result.output
+    # Rich boxes and wraps the usage error at the console's width, with colour on a CI
+    # terminal: the diagnostic is matched with ANSI and box framing collapsed.
+    diagnostic = "CPRA --source-record variant_reference_sha256 differs from SOURCE's build_inputs"
+    assert diagnostic in normalize_cli_output(result.output)
     assert not output.exists()
 
 
