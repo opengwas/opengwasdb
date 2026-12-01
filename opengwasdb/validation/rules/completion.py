@@ -481,11 +481,35 @@ def panel_consistent(target: Target) -> Iterator[str]:
     yield from _component_problems(target, record)
 
 
+def panel_genome(target: Target) -> Iterator[str]:
+    """A completion against a CPRA-native panel records the Byte Genome the panel was generated
+    on, and it is the release's own (ADR 0114): a panel on another genome names other CPRAs and
+    signs, so every fill it made is suspect. A completion against a panel keyed on read records
+    none, and this holds nothing of it."""
+    record = _panel_record(target)
+    if "ld_panel_sequence_digest" not in record:
+        return
+    recorded = record["ld_panel_sequence_digest"]
+    entry = target.store.manifest.cpra_normal_form_entry
+    sequence = entry.get("sequence") if isinstance(entry, dict) else None
+    own = sequence.get("digest") if isinstance(sequence, dict) else None
+    if recorded != own:
+        yield (
+            f"provenance.completion.ld_panel_sequence_digest is {recorded!r}, but this release's "
+            f"cpra_normal_form.sequence.digest is {own!r}: its panel was generated on another "
+            "Byte Genome (ADR 0114)"
+        )
+
+
 CHECKS: tuple[Rule, ...] = (
     Check(name=MASK, kinds=Kind.GRID | Kind.CSR, when=completed, after=(REQUIRED,), run=mask),
     Check(
         name="completion.ld_panel", kinds=Kind.RELEASE, when=release_completed,
         after=(REQUIRED,), run=panel_consistent,
+    ),
+    Check(
+        name="completion.ld_panel_genome", kinds=Kind.RELEASE, when=release_completed,
+        after=(REQUIRED,), run=panel_genome,
     ),
     Check(
         name="completion.ld_panel_unrecorded", kinds=Kind.RELEASE, when=release_completed,

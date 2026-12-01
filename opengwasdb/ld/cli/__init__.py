@@ -1,4 +1,4 @@
-"""The `opengwasdb ld` commands: `build`, `import`, `validate`, `info`, `derive-partners`,
+"""The `opengwasdb ld` commands: `build`, `import`, `validate`, `info`, `derive-partners`, `panel`,
 `convert` and `mt-calls` (layer 3).
 
 A thin shell over the public functions, so a job and a person run exactly what a caller of the
@@ -412,6 +412,48 @@ def mt_calls_command(
     """Call MT haploid from reads (ADR 0109, decision 12); counts to `OUT.counts.json`."""
     counts = mt_calls.write_mt_calls(dense, out)
     print(json.dumps({k: v for k, v in counts.items() if k != mt_calls.UNCOVERED}, indent=1))
+    return 0
+
+
+@ld_app.command("panel")
+@_exits("panel")
+def panel_command(
+    out: Annotated[Path, typer.Argument(help="the panel root; OUT/ANCESTRY must not exist")],
+    *,
+    genotypes: Annotated[Path, typer.Option(help="the CPRA Genotype Store (format 0.2.0)")],
+    blocks: Annotated[
+        list[Path],
+        typer.Option(help="a regions file (`chr start end`, optionally `ancestry`); repeat"),
+    ],
+    ancestry: Annotated[str, typer.Option()],
+    chromosomes: Annotated[
+        list[str] | None,
+        typer.Option("--chromosome", metavar="CHROM", help="only these; repeat; all by default"),
+    ] = None,
+    threads: Annotated[int, typer.Option(help="BLAS threads for each block's eigh", min=1)] = 4,
+) -> int:
+    """Generate a CPRA-native completion panel from a CPRA Genotype Store (ADR 0114).
+
+    Prints the panel's digest (#327), its genome's sequence digest and its block counts."""
+    from threadpoolctl import threadpool_limits
+
+    from opengwasdb.ld.build.cpra_panel import GenotypeStoreSource, generate_panel, read_blocks
+
+    spans = [
+        span for path in blocks for span in read_blocks(path, ancestry)
+        if not chromosomes or span.chrom in chromosomes
+    ]
+    with GenotypeStoreSource.open(genotypes) as source, threadpool_limits(limits=threads):
+        made = generate_panel(source, spans, out, ancestry=ancestry)
+    record = made.provenance
+    print(json.dumps({
+        "panel": str(out / ancestry),
+        "panel_digest": made.digest,
+        "sequence_digest": record["sequence_digest"],
+        "n_blocks": len(record["blocks"]),
+        "n_variants": sum(block["n_variants"] for block in record["blocks"].values()),
+        "empty_blocks": record["empty_blocks"],
+    }, indent=1))
     return 0
 
 

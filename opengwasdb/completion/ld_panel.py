@@ -39,7 +39,7 @@ from decimal import Context, Decimal, localcontext
 from errno import EINVAL
 from functools import lru_cache
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import Any, BinaryIO, Literal
 from zipfile import BadZipFile
 
 import numpy as np
@@ -47,6 +47,16 @@ import pysam
 from ogquery.cpra import CpraStatus, ReferenceSequence, to_cpra
 
 from opengwasdb.completion.impute import ld_pca, min_observed_points
+from opengwasdb.completion.panel_join import join_by_cpra, panel_keys
+from opengwasdb.ld.format.cpra_panel import (
+    PROVENANCE_FILE,
+    SIDECAR_ARRAYS,
+    TABLE_COLUMNS,
+    CpraPanelError,
+    PanelProvenance,
+    parse_provenance,
+)
+from opengwasdb.ld.format.cpra_panel import lineage as cpra_panel_lineage
 from opengwasdb.model.ld_panel_files import (
     INDEL_REFERENCE_PROVENANCE,
     INDEL_REFERENCE_TABLE,
@@ -929,6 +939,8 @@ def load_block(
     ld_dir/{ancestry}/{chr}/{block_name}.tsv layout.
     """
     tsv_path = Path(tsv_path)
+    if (provenance := cpra_panel_provenance(tsv_path.parent.parent)) is not None:
+        return _load_cpra_native(tsv_path, provenance, genome)
     matrices = block_matrix_files(tsv_path)
     if not matrices:
         return None
@@ -946,7 +958,7 @@ def load_block(
         return None
 
     chrom = tsv_path.parent.name
-    _one_ploidy_zone(tsv_path, chrom, table)
+    _one_ploidy_zone(tsv_path, chrom, table.min_bp, table.max_bp)
     alleles = _settle_block(table, tsv_path, genome, indel_reference)
     return LDBlock(
         block_id=f"{chrom}/{tsv_path.stem}",
@@ -968,6 +980,138 @@ def load_block(
         unplaced_snvs=alleles.unplaced_snvs,
         oriented_eaf=None if genome is None else _cpra_alt_eaf(table, alleles.flipped),
     )
+
+
+#: `LDBlock.indel_reference` for a CPRA-native block: every row is its CPRA, as generated.
+CPRA_NATIVE = "cpra"
+
+
+class PanelGenomeMismatch(ValueError):
+    """A CPRA-native panel generated on another Byte Genome than the one a completion keys by
+    (ADR 0114): its CPRAs and its signs are not the release's."""
+
+
+def cpra_panel_provenance(ancestry_dir: str | Path) -> PanelProvenance | None:
+    """The provenance of the CPRA-native panel in ``ancestry_dir``, or None for a panel keyed on
+    read (ADR 0111 §6). Read once per file version, and refused unless it is one this reads."""
+    path = Path(ancestry_dir) / PROVENANCE_FILE
+    if not panel_input_exists(path):
+        return None
+    version = bound_panel_version()
+    stamp = None
+    if version is None:
+        stat = path.stat()
+        stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    return _read_cpra_provenance(str(path), version, stamp)
+
+
+@lru_cache(maxsize=8)
+def _read_cpra_provenance(
+    path: str, version: str | None, stamp: tuple[int, ...] | None
+) -> PanelProvenance:
+    with (
+        panel_input_io(Path(path)),
+        open(path, encoding="utf-8", opener=panel_file_opener) as handle,
+    ):
+        document = json.load(handle)
+    return parse_provenance(document, path)
+
+
+def require_panel_genome(
+    provenance: PanelProvenance, genome: ReferenceSequence | None, where: str | Path
+) -> None:
+    """The one identity check a CPRA-native panel needs (ADR 0114): its Byte Genome's sequence
+    digest is the completion's. Refused, naming both, where it is not; and refused to a 0.3
+    completion, which keys rows by ALID and has no genome to compare."""
+    if genome is None:
+        raise CpraPanelError(
+            f"{where} is a CPRA-native panel, keyed by CPRA and signed for ALT: it completes a "
+            "0.4.0 source only, given --byte-genome, never a 0.3 one keyed by ALID (ADR 0114)"
+        )
+    ours = genome.digest()
+    if ours != provenance["sequence_digest"]:
+        raise PanelGenomeMismatch(
+            f"{where} was generated on the Byte Genome of sequence digest "
+            f"{provenance['sequence_digest']}, but this completion keys by {ours}: its CPRAs and "
+            "signs are not this release's, so it is refused (ADR 0114)"
+        )
+
+
+def _load_cpra_native(
+    tsv_path: Path, provenance: PanelProvenance, genome: ReferenceSequence | None
+) -> LDBlock:
+    """One block of a CPRA-native panel, read as written: its CPRAs, ALT frequencies and
+    ALT-signed LD, with no row flipped and none unplaced. A block whose table and key sidecar
+    disagree, or whose LD is missing, is refused, never skipped."""
+    require_panel_genome(provenance, genome, tsv_path.parent.parent)
+    npz_path = tsv_path.with_suffix(".ldeig.npz")
+    if not panel_input_exists(npz_path):
+        raise CpraPanelError(f"{tsv_path} has no {npz_path.name}: the block holds no LD")
+    chrom = tsv_path.parent.name
+    keys, positions, eaf = _read_cpra_table(tsv_path, chrom)
+    joined = join_by_cpra(keys, panel_keys(_read_npz_arrays(npz_path, SIDECAR_ARRAYS)))
+    if not np.array_equal(joined.rows, np.arange(len(keys))):
+        raise CpraPanelError(
+            f"{npz_path}'s key sidecar does not name {tsv_path.name}'s rows, row for row"
+        )
+    start_bp, end_bp = int(positions.min()), int(positions.max())
+    _one_ploidy_zone(tsv_path, chrom, start_bp, end_bp)
+    n_indels = sum(len(ref) != len(alt) for ref, alt in (key.split(":")[2:] for key in keys))
+    return LDBlock(
+        block_id=f"{chrom}/{tsv_path.stem}",
+        chrom=chrom,
+        start_bp=start_bp,
+        end_bp=end_bp,
+        tsv_path=tsv_path,
+        ld_path=None,
+        ldeig_npz_path=npz_path,
+        n_ld_snps=len(keys),
+        snp_ids=keys,
+        eaf=eaf,
+        alids=list(keys),
+        flipped=np.zeros(len(keys), dtype=bool),
+        indel_reference=CPRA_NATIVE,
+        n_indels=n_indels,
+        n_indels_placed=n_indels,
+        unplaced_indels=dict.fromkeys(CPRA_INDEL_UNPLACED_REASONS, 0),
+        unplaced_snvs=dict.fromkeys(CPRA_SNV_UNPLACED_REASONS, 0),
+        oriented_eaf=eaf,
+    )
+
+
+def _read_cpra_table(tsv_path: Path, chrom: str) -> tuple[list[str], np.ndarray, np.ndarray]:
+    """A CPRA-native block table's keys, positions and ALT frequencies, each row checked: its
+    key on the block's chromosome at its position, its frequency in [0, 1]."""
+    rows = _cpra_table_rows(tsv_path)
+    keys = [row[0] for row in rows]
+    positions = np.array([int(row[1]) for row in rows], dtype=np.int64)
+    eaf = np.array([float(row[2]) for row in rows], dtype=np.float64)
+    misplaced = _misplaced_key(keys, positions, chrom)
+    if misplaced is not None:
+        raise CpraPanelError(f"{tsv_path}: {misplaced} is not a CPRA on {chrom} at its position")
+    if not (np.isfinite(eaf) & (eaf >= 0) & (eaf <= 1)).all():
+        raise CpraPanelError(f"{tsv_path}: an ALT frequency is outside [0, 1]")
+    return keys, positions, eaf
+
+
+def _misplaced_key(keys: list[str], positions: np.ndarray, chrom: str) -> str | None:
+    """The first key that is not four fields on ``chrom`` at its row's position, if any."""
+    for key, pos in zip(keys, positions.tolist(), strict=True):
+        if key.count(":") != 3 or not key.startswith(f"{chrom}:{pos}:"):
+            return key
+    return None
+
+
+def _cpra_table_rows(tsv_path: Path) -> list[list[str]]:
+    """A CPRA-native block table's rows, once its header and every row's width are its own."""
+    with panel_input_io(tsv_path), open(tsv_path, opener=panel_file_opener) as handle:
+        lines = handle.read().splitlines()
+    if not lines or tuple(lines[0].split("\t")) != TABLE_COLUMNS:
+        raise CpraPanelError(f"{tsv_path}: a CPRA-native block's columns are {TABLE_COLUMNS}")
+    rows = [line.split("\t") for line in lines[1:]]
+    if not rows or any(len(row) != len(TABLE_COLUMNS) for row in rows):
+        raise CpraPanelError(f"{tsv_path}: every row needs {len(TABLE_COLUMNS)} fields")
+    return rows
 
 
 def _settle_block(
@@ -1000,7 +1144,7 @@ def _cpra_alt_eaf(table: _BlockTable, flipped: np.ndarray) -> np.ndarray:
     return eaf
 
 
-def _one_ploidy_zone(tsv_path: Path, chrom: str, table: _BlockTable) -> None:
+def _one_ploidy_zone(tsv_path: Path, chrom: str, start_bp: int, end_bp: int) -> None:
     """Refuse a block whose extent crosses a pseudoautosomal boundary (ADR 0109): the SE model
     (`completion.impute.scalar_n_se`) scales by 2·EAF·(1 − EAF), a factor that cancels inside a
     block only when every variant in it has one ploidy model."""
@@ -1011,7 +1155,7 @@ def _one_ploidy_zone(tsv_path: Path, chrom: str, table: _BlockTable) -> None:
     if name not in NON_AUTOSOMES:
         return
     try:
-        span_zone(name, table.min_bp, table.max_bp)
+        span_zone(name, start_bp, end_bp)
     except PloidyError as refused:
         raise PloidyError(f"panel block {tsv_path}: {refused}") from refused
 
@@ -1245,6 +1389,13 @@ class PanelIdentity:
         """The caller's name, else ``sha256:`` and the digest's first 16 digits."""
         return self.given_id or f"sha256:{self.digest[:16]}"
 
+    def lineage(self) -> dict[str, Any]:
+        """For a CPRA-native panel, what a completion record repeats of its provenance: its
+        format, its genome's sequence digest and its sources (ADR 0114); nothing for a panel
+        keyed on read. Read from the files the panel's digest covers."""
+        provenance = cpra_panel_provenance(self.ancestry_dir)
+        return {} if provenance is None else cpra_panel_lineage(provenance)
+
 
 class LdPanelNotFoundError(Exception):
     """``ld_dir``/``ancestry`` has no chromosome directories to read blocks from."""
@@ -1343,19 +1494,37 @@ class _GuardedNpzReader:
             return self._handle.tell()
 
 
-def _read_ld_npz(path: Path) -> tuple[np.ndarray, np.ndarray]:
+def _read_npz_arrays(path: Path, names: Sequence[str]) -> list[np.ndarray]:
+    """The arrays ``names`` of the archive at ``path``, read through the panel's checked opener."""
     try:
         with panel_input_io(path), open(path, "rb", opener=panel_file_opener) as handle:
             reader = (
                 handle if bound_panel_version() is None
                 else _GuardedNpzReader(handle, panel_input_size(path))
             )
-            with np.load(reader) as data:
-                values: np.ndarray = data["values"].astype(np.float64)
-                vectors: np.ndarray = data["vectors"].astype(np.float64)
+            with np.load(reader, allow_pickle=False) as data:
+                return [np.asarray(data[name]) for name in names]
     except _NpzIOError as exc:
         raise unavailable_panel_input(path, exc.error) from exc.error
-    return values, vectors
+
+
+def _read_ld_npz(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    values, vectors = _read_npz_arrays(path, ("values", "vectors"))
+    return values.astype(np.float64), vectors.astype(np.float64)
+
+
+def _cumulative_variance(values: np.ndarray) -> np.ndarray:
+    clamped = np.maximum(values, 0)
+    total = float(clamped.sum()) or 1.0
+    cumulative: np.ndarray = np.cumsum(clamped) / total
+    return cumulative
+
+
+def components_for(values: np.ndarray, thresh: float) -> int:
+    """How many leading eigenvectors hold ``thresh`` of a block's eigenvalue mass, its every
+    eigenvalue ``values`` (descending, negatives as zero): what a completion keeps at read, and
+    what a CPRA-native panel's generator stores for its own, higher, share (spec §13.1)."""
+    return int(np.searchsorted(_cumulative_variance(values), thresh)) + 1
 
 
 def load_ld_eigenvectors(
@@ -1375,10 +1544,8 @@ def load_ld_eigenvectors(
     if (path := block.ldeig_npz_path) is not None:
         try:
             vals, vecs = _read_ld_npz(path)
-            clamped = np.maximum(vals, 0)
-            total = float(clamped.sum()) or 1.0
-            cumvar = np.cumsum(clamped) / total
-            k_wanted = int(np.searchsorted(cumvar, thresh)) + 1
+            cumvar = _cumulative_variance(vals)
+            k_wanted = components_for(vals, thresh)
             k = min(k_wanted, vecs.shape[1])
             if k_wanted > vecs.shape[1]:
                 log.warning(

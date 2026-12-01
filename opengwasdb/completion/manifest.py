@@ -37,13 +37,15 @@ PANEL_FIELDS = (
 PANEL_FIELDS_SINCE_327 = PANEL_FIELDS[1:]
 
 
-def panel_provenance(panel: PanelIdentity) -> dict[str, str]:
+def panel_provenance(panel: PanelIdentity) -> dict[str, Any]:
+    """The five panel fields, and for a CPRA-native panel its genome and lineage (ADR 0114)."""
     return {
         "ld_panel_id": panel.panel_id,
         "ld_panel_id_source": "caller" if panel.given_id else "digest",
         "ld_panel_path": panel.path,
         "ld_panel_digest": panel.digest,
         "ld_panel_ancestry_dir": panel.ancestry_dir,
+        **panel.lineage(),
     }
 
 
