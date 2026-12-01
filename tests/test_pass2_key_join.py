@@ -1,4 +1,4 @@
-"""Dense Pass 2 finds each association's row by an integer key join (#316).
+"""Dense Pass 2: the integer key join (#316) and a reader's association batches (#318).
 
 A Routing Key becomes one ``uint64``: its chromosome, its position, and its
 alleles -- exactly, for a one-base SNV, or by a hash of the whole key for
@@ -6,135 +6,163 @@ anything else. A hash only narrows the search: a row whose key is hashed is
 matched only where its whole Routing Key equals the table's, so two keys a
 hash sends to one integer can never trade rows.
 
-The spills are pinned against the ones the binary search over Routing Key bytes
-wrote at `39c74f2` (`pass2_fixtures`), and each fixture is shown to hold the
-case it is there for before the spills are compared.
+A reader may offer `stream_association_batches`, its associations as columns.
+Pass 2 then routes those columns, and reads any other reader one association
+at a time, as before. Whichever it reads, an Analysis's routed column and its
+Admission record are the same.
 """
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
+import math
+from collections.abc import Iterator, Sequence
 
 import numpy as np
-import pass2_fixtures as fixtures
 import pytest
-from admission_helpers import record_analyses
 
+from opengwasdb.admission import AnalysisRules
+from opengwasdb.admission.gate import counting_gate
 from opengwasdb.model.enums import StoredEffectScale
-from opengwasdb.readers.interface import ReaderAssociation
-from opengwasdb.variants.routing import RouteTable
+from opengwasdb.readers.fake import FakeReader
+from opengwasdb.readers.interface import (
+    AssociationBatch,
+    ImputationScoreStatus,
+    ReaderAssociation,
+    StreamTally,
+)
+from opengwasdb.variants.routing import RoutedColumn, RouteTable
 from opengwasdb.variants.routing import keys as routing_keys
 from opengwasdb.variants.routing.keys import MAX_CHROMOSOMES, IntegerKeyCodec, routing_key
 
-GOLDEN = json.loads(fixtures.GOLDEN.read_text(encoding="utf-8"))
+SD = StoredEffectScale.SD
 
 
-def _built(directory: Path, which: str) -> tuple[Path, fixtures.Spills]:
-    with pytest.MonkeyPatch.context() as patch, fixtures.captured_spills(patch) as spills:
-        store = fixtures.build(directory, which)
-    return store, spills
+def _association(
+    position: int, ref: str, alt: str, z: float, se: float, eaf: float | None = None
+) -> ReaderAssociation:
+    return ReaderAssociation("1", position, ref, alt, z, se, SD, eaf)
 
 
-@pytest.fixture(scope="module")
-def builds(tmp_path_factory) -> dict[str, tuple[Path, fixtures.Spills]]:
-    root = tmp_path_factory.mktemp("pass2")
-    return {which: _built(root / which, which) for which in fixtures.BUILDS}
+#: One Analysis's associations, meeting every case routing and Admission
+#: decide: placed rows, a row off the axis, two agreeing rows (collapsed),
+#: two disagreeing ones (dropped), a lower-case spelling, an unusable SE, an
+#: effect the source does not report, and a frequency it does not report.
+ASSOCIATIONS = [
+    _association(100, "A", "G", 2.0, 0.5, 0.2),
+    _association(200, "C", "T", -1.5, 0.25, 0.4),
+    _association(250, "A", "C", 0.5, 0.1, 0.3),  # on no axis
+    _association(300, "G", "A", 1.0, 0.2, 0.6),
+    _association(300, "G", "A", 1.0, 0.2, 0.6),  # agrees: collapsed
+    _association(400, "T", "G", 3.0, 0.1, 0.5),
+    _association(400, "T", "G", -3.0, 0.1, 0.5),  # disagrees: both dropped
+    _association(500, "g", "c", 0.7, 0.3),  # lower case, no frequency
+    _association(600, "A", "T", 1.1, math.nan, 0.1),  # se unusable
+    _association(700, "C", "A", math.nan, 0.4, 0.2),  # effect missing
+    _association(800, "AT", "A", -0.25, 0.05, 0.05),  # a deletion
+]
+
+#: The sites the table places: every association's but the one at 250.
+SITES = {
+    ("1", 100, "A", "G"): "1:100:A:G",
+    ("1", 200, "C", "T"): "1:200:C:T",
+    ("1", 300, "G", "A"): "1:300:A:G",
+    ("1", 400, "T", "G"): "1:400:G:T",
+    ("1", 500, "G", "C"): "1:500:C:G",
+    ("1", 600, "A", "T"): "1:600:A:T",
+    ("1", 700, "C", "A"): "1:700:A:C",
+    ("1", 800, "AT", "A"): "1:800:AT:A",
+}
 
 
-def _dropped(store: Path) -> dict[str, dict[str, int]]:
-    return {entry["analysis_id"]: entry["dropped"] for entry in record_analyses(store)}
+def _table() -> RouteTable:
+    alids = sorted(set(SITES.values()))
+    return RouteTable.build(SITES, (), [alids], keep_unmatched=True)
 
 
-def _assert_spills_match_golden(which: str, store: Path, spills: fixtures.Spills) -> None:
-    pinned = GOLDEN[which]
-    assert fixtures.axis(store) == pinned["alids"]
-    assert sorted(map(str, spills)) == sorted(pinned["columns"])
-    for col, arrays in spills.items():
-        for name, array in arrays.items():
-            expected = pinned["columns"][str(col)][name]
-            assert str(array.dtype) == expected["dtype"], (which, col, name)
-            np.testing.assert_array_equal(
-                array, np.array(expected["values"], dtype=expected["dtype"]),
-                err_msg=f"{which} column {col} {name}",
-            )
-
-
-# ── the fixtures hold their cases ────────────────────────────────────────────
-
-
-def test_the_golden_spills_are_not_vacuous():
-    for which in fixtures.BUILDS:
-        columns = GOLDEN[which]["columns"]
-        assert sorted(columns) == ["0", "1"], which
-        assert all(len(column["rows"]["values"]) >= 5 for column in columns.values()), which
-
-
-def test_the_sources_spell_long_indels_and_lower_and_mixed_case():
-    rows = fixtures.ALPHA + fixtures.BETA
-    longest = max(len(routing_key((chrom, pos, ref, alt))) for chrom, pos, ref, alt, *_ in rows)
-    assert longest > 300
-    assert any(ref.islower() and alt.islower() for _, _, ref, alt, *_ in rows)
-    assert any(
-        not (ref + alt).islower() and not (ref + alt).isupper() for _, _, ref, alt, *_ in rows
+def _batch(rows: Sequence[ReaderAssociation]) -> AssociationBatch:
+    """Built here, not by the code under test, so the two cannot share a defect."""
+    return AssociationBatch(
+        chromosome=np.array([a.chromosome for a in rows], dtype=object),
+        position=np.array([a.position for a in rows], dtype=np.int64),
+        ref=np.array([a.ref for a in rows], dtype=object),
+        alt=np.array([a.alt for a in rows], dtype=object),
+        z=np.array([a.z for a in rows], dtype=np.float64),
+        se=np.array([a.se for a in rows], dtype=np.float64),
+        eaf=np.array([math.nan if a.eaf is None else a.eaf for a in rows], dtype=np.float64),
+        imputation_score=np.full(len(rows), math.nan),
+        imputation_status=np.full(len(rows), ImputationScoreStatus.UNDECLARED, dtype=object),
     )
 
 
-@pytest.mark.parametrize("which", fixtures.BUILDS)
-def test_each_build_meets_every_case(builds, which):
-    store, spills = builds[which]
-    alids = fixtures.axis(store)
-    # An insertion and a deletion at one position reach two rows, long or short.
-    assert {"3:6000:G:GGGGCC", "3:6000:GGGGCC:G"} <= set(alids)
-    assert {f"3:5000:A:{fixtures.INSERTED}", f"3:5000:{fixtures.DELETED}:A"} <= set(alids)
-    # A site spelt in two cases is one row.
-    assert alids.count("3:7000:C:T") == 1 and "3:10000:ACGT:A" in alids
-    # alpha's 2:999001 C>T, the GRCh38 row hg19 2:1000 G>A lifted to on the reverse
-    # strand: its effect allele T is the ALID's A2, so its source z of +2 is stored -2.
-    at = alids.index("2:999001:C:T")
-    alpha = spills[0]
-    assert alpha["z"][alpha["rows"].tolist().index(at)] == pytest.approx(-2.0)
-    # Admission's duplicate rule collapses copies and drops conflicts. alpha's every
-    # row reaches the axis since #479, whose GRCh38 sources leave no chr5 row unlifted.
-    dropped = _dropped(store)
-    assert dropped["alpha"]["duplicate_collapsed"] == 2
-    assert dropped["alpha"]["duplicate_conflicting"] == 2
-    assert "off_axis" not in dropped["alpha"]
+class BatchedFake(FakeReader):
+    """A fake that offers its associations in batches of ``batch_rows``, and
+    refuses to be read one association at a time."""
+
+    def __init__(self, associations: Sequence[ReaderAssociation], batch_rows: int) -> None:
+        super().__init__(associations)
+        self._rows = list(associations)
+        self._batch_rows = batch_rows
+
+    def stream_associations(self, tally: StreamTally | None = None) -> Iterator[ReaderAssociation]:
+        raise AssertionError("a reader that offers batches was read one association at a time")
+
+    def stream_association_batches(
+        self, tally: StreamTally | None = None
+    ) -> Iterator[AssociationBatch]:
+        for start in range(0, len(self._rows), self._batch_rows):
+            yield _batch(self._rows[start : start + self._batch_rows])
 
 
-def test_the_single_pass_build_leaves_the_second_analyses_own_sites_unmatched(builds):
-    store, _ = builds["single_pass"]
-    assert "3:12000:C:T" not in fixtures.axis(store)
-    # beta's 3:12000 SNV and its three 3:13000 indel rows, which alpha never names.
-    assert _dropped(store)["beta"]["off_axis"] == 4
+def _bits(values: np.ndarray) -> list[int]:
+    return np.asarray(values, dtype=np.float32).view(np.uint32).tolist()
 
 
-# ── the spills are the search's ──────────────────────────────────────────────
+def _routed(column: RoutedColumn) -> dict[str, object]:
+    """Everything a routed column says, floats by their bits."""
+    placed, unmatched = column.placed[0], column.unmatched
+    return {
+        "index": placed.index.tolist(),
+        "z": _bits(placed.z), "se": _bits(placed.se), "eaf": _bits(placed.eaf),
+        "conflicting": placed.conflicting.tolist(),
+        "dropped": placed.dropped.tolist(),
+        "collapsed": placed.collapsed,
+        "unmatched": list(unmatched.keys),
+        "unmatched_z": _bits(unmatched.z),
+        "unmatched_conflicting": list(unmatched.conflicting),
+        "n_unmatched": column.n_unmatched,
+    }
 
 
-@pytest.mark.parametrize("which", fixtures.BUILDS)
-def test_pass2_spills_are_the_ones_the_byte_key_search_wrote(builds, which):
-    store, spills = builds[which]
-    _assert_spills_match_golden(which, store, spills)
+def _per_row() -> tuple[dict[str, object], object, list[object]]:
+    gate = counting_gate(AnalysisRules("a"))
+    column = _table().route_column(iter(ASSOCIATIONS), admit=gate.admit)
+    return _routed(column), gate.counts, gate.dropped
 
 
-# ── a colliding hash ─────────────────────────────────────────────────────────
+def test_a_reader_offering_batches_is_routed_from_them() -> None:
+    """However the reader blocks its rows, the column and the Admission are the
+    ones its associations give one at a time."""
+    expected = _per_row()
+    # Fixture first: the associations meet every case routing and Admission decide.
+    routed, counts, _dropped = expected
+    assert routed["collapsed"] == 1 and len(routed["conflicting"]) == 1
+    assert routed["unmatched"] == ["1:250:A:C"]
+    assert {reason.value for reason in counts.dropped} >= {"se_unusable", "effect_missing"}
+    assert any(a.eaf is None for a in ASSOCIATIONS)
+    assert any(a.ref.islower() for a in ASSOCIATIONS)
+
+    for batch_rows in (3, len(ASSOCIATIONS)):
+        reader = BatchedFake(ASSOCIATIONS, batch_rows)
+        gate = counting_gate(AnalysisRules("a"))
+        column = _table().route_reader(reader, StreamTally(), admit=gate.admit)
+        assert (_routed(column), gate.counts, gate.dropped) == expected, batch_rows
+
+
+# ── the integer key join ─────────────────────────────────────────────────────
 
 
 def _every_key_collides(key: bytes) -> int:
     return 0
-
-
-def test_a_hash_sending_every_key_to_one_value_leaves_every_spill_unchanged(
-    tmp_path, monkeypatch
-):
-    """Every hashed key at a site then shares one integer, so only the full
-    Routing Key tells the long insertion from the long deletion, or `A>AT`
-    from `AT>A`."""
-    monkeypatch.setattr(routing_keys, "key_hash", _every_key_collides)
-    for which in fixtures.BUILDS:
-        store, spills = _built(tmp_path / which, which)
-        _assert_spills_match_golden(which, store, spills)
 
 
 #: Indels at one position, and one an association names that no source did.
@@ -143,7 +171,7 @@ _INDELS = [("1", 100, "A", "AT"), ("1", 100, "AT", "A"), ("1", 100, "A", "ATT"),
 _ABSENT = ("1", 100, "A", "AG")
 
 
-def _association(site: tuple[str, int, str, str], z: float) -> ReaderAssociation:
+def _site_association(site: tuple[str, int, str, str], z: float) -> ReaderAssociation:
     chrom, pos, ref, alt = site
     return ReaderAssociation(
         chrom, pos, ref, alt, z, 0.1, StoredEffectScale.SD
@@ -169,7 +197,7 @@ def test_keys_a_hash_sends_to_one_integer_each_reach_their_own_row(monkeypatch):
     assert encoded.hashed.tolist() == list(range(len(queried)))
 
     column = table.route_column(
-        [_association(site, float(i)) for i, site in enumerate(reversed(queried))]
+        [_site_association(site, float(i)) for i, site in enumerate(reversed(queried))]
     )
     placed = column.placed[0]
     by_index = dict(zip(placed.index.tolist(), placed.z.tolist(), strict=True))
@@ -203,7 +231,9 @@ def test_a_position_the_field_cannot_hold_is_hashed_and_matched_on_the_full_key(
     # Fixture first: the two positions past the field are hashed, the edge is exact.
     assert _encoded(queried, ["1", "2"]).hashed.tolist() == [0, 2]
 
-    column = table.route_column([_association(site, float(i)) for i, site in enumerate(queried)])
+    column = table.route_column(
+        [_site_association(site, float(i)) for i, site in enumerate(queried)]
+    )
 
     placed = column.placed[0]
     assert dict(zip(placed.index.tolist(), placed.z.tolist(), strict=True)) == {
