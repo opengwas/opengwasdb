@@ -17,8 +17,7 @@ I/O window. It copies the spellings rather than calling the emitters, so a
 change to an emitter would leave the parser matching nothing: `parser_suspects`
 counts, per record, the lines that look like a phase or progress line yet did
 not parse, and the artifact carries that count so an empty `phases` list is
-never mistaken for a real zero (see `tests/test_epic307_evidence.py`'s
-round-trip test, which emits through the real functions).
+never mistaken for a real zero.
 
 Times are compared on the log lines' own clock -- wall time in the Store host's
 explicitly declared zone, never the parser machine's zone -- and a record's UTC
