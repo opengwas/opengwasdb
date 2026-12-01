@@ -7,15 +7,19 @@ refused, naming its row.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from opengwasdb.cli.main import app
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.variants.reference import (
     CPRA_MARKER,
     REFERENCE_FIRST_MARKER,
     UnsupportedReferenceVersion,
+    convert_variant_reference,
     iter_reference_alids,
     read_variant_reference,
 )
@@ -117,3 +121,85 @@ def test_a_0_4_0_build_refuses_a_version_1_reference_before_reading_a_source(
             byte_genome=genome, variant_reference=reference,
             dbsnp=tmp_path / "unused-dbsnp",
         )
+
+
+# Conversion of a version-1 reference (stores#577): the window's bases are tests/cpra_genome.py's.
+_V1_KEYS = (
+    "1:100002:A:G\n"  # SNV, REF (A) first and already sorted: kept as it is
+    "1:100003:C:T\n"  # sorted SNV: the genome's base at 100003 is T, so REF is second
+    "1:100004:CA:C\n"  # a deletion already left-aligned
+    "1:100007:AA:A\n"  # the same deletion, spelt within the homopolymer: merges onto it
+    "1:100009:A:T\n"  # neither allele is the genome's G at 100009
+    "1:100003:G:GA\n"  # an insertion declaring REF G where the genome has T
+)
+
+
+def _convert(tmp_path: Path):
+    genome = write_genome(tmp_path / "grch38.bytes")
+    source = _write(tmp_path / "v1.txt", REFERENCE_FIRST_MARKER + _V1_KEYS)
+    out = tmp_path / "out" / "v2.cpra.txt.gz"
+    return source, out, genome, convert_variant_reference(source, out, byte_genome=genome)
+
+
+def test_a_version_1_reference_converts_to_a_version_2_list_that_reads_back(
+    tmp_path: Path,
+) -> None:
+    source, out, _genome, report = _convert(tmp_path)
+    reference = read_variant_reference(out, cpras=True)
+    assert reference.version == 2
+    assert reference.alids == ["1:100002:A:G", "1:100003:T:C", "1:100004:CA:C"]
+    assert (report.read, report.kept, report.respelt, report.merged) == (6, 3, 2, 1)
+    assert report.refused == {"allele_not_reference": 1, "ref_mismatch": 1}
+    assert report.per_chromosome == {"1": 3}
+    assert source.read_text().startswith(REFERENCE_FIRST_MARKER)  # the input is untouched
+
+
+def test_a_merge_and_each_refusal_is_listed_never_lost(tmp_path: Path) -> None:
+    _source, out, _genome, _report = _convert(tmp_path)
+    rows = (out.parent / (out.name + ".dispositions.tsv")).read_text().splitlines()
+    assert rows[0] == "disposition\tkey\tcpra\treason\tother_key"
+    assert sorted(rows[1:]) == [
+        "merged\t1:100007:AA:A\t1:100004:CA:C\tmultiple_keys_one_cpra\t1:100004:CA:C",
+        "refused\t1:100003:G:GA\t\tref_mismatch\t",
+        "refused\t1:100009:A:T\t\tallele_not_reference\t",
+    ]
+
+
+def test_the_conversion_records_its_inputs_and_counts(tmp_path: Path) -> None:
+    source, out, genome, _report = _convert(tmp_path)
+    provenance = json.loads((out.parent / (out.name + ".json")).read_text())
+    sidecar = json.loads(Path(str(genome) + ".json").read_text())
+    assert provenance["input"]["path"] == str(source)
+    assert provenance["input"]["bytes"] == source.stat().st_size
+    assert len(provenance["input"]["sha256"]) == 64
+    assert provenance["byte_genome"]["sequence_digest"] == sidecar["sequence_digest"]
+    assert provenance["counts"] == {
+        "read": 6, "kept": 3, "respelt": 2, "merged": 1, "refused": 2,
+        "refused_by_reason": {"allele_not_reference": 1, "ref_mismatch": 1},
+        "per_chromosome": {"1": 3},
+    }
+    assert {"opengwasdb", "ogquery"} <= set(provenance["versions"])
+
+
+def test_only_a_version_1_reference_converts(tmp_path: Path) -> None:
+    genome = write_genome(tmp_path / "grch38.bytes")
+    version_2 = _write(tmp_path / "v2.txt", CPRA_MARKER + "1:100003:T:C\n")
+    with pytest.raises(UnsupportedReferenceVersion):
+        convert_variant_reference(version_2, tmp_path / "out.txt.gz", byte_genome=genome)
+    assert not (tmp_path / "out.txt.gz").exists()
+
+
+def test_the_convert_command_writes_the_list_and_its_sidecars(tmp_path: Path) -> None:
+    genome = write_genome(tmp_path / "grch38.bytes")
+    source = _write(tmp_path / "v1.txt", REFERENCE_FIRST_MARKER + _V1_KEYS)
+    out = tmp_path / "v2.cpra.txt.gz"
+    result = CliRunner().invoke(
+        app, ["convert-variant-reference", str(source), str(out), "--byte-genome", str(genome)]
+    )
+    assert result.exit_code == 0, result.output
+    assert read_variant_reference(out, cpras=True).alids[1] == "1:100003:T:C"
+    assert Path(str(out) + ".dispositions.tsv").is_file() and Path(str(out) + ".json").is_file()
+    again = CliRunner().invoke(
+        app, ["convert-variant-reference", str(source), str(out), "--byte-genome", str(genome)]
+    )
+    assert again.exit_code == 1 and "exists" in again.output
