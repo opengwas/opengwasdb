@@ -12,5 +12,12 @@
   fileset read for fewer samples than its keep. Genotype Stores of 0.1.0 and 0.2.0, the interim
   EUR main, Y and MT Stores included, still read, validate and clump. Needs ogquery's 0.3.0
   Genotype Store reader. **Breaking:** a package before this one refuses a 0.3.0 Genotype Store;
-  `record.conversions` takes each pgen's `samples_sha256`, `SidecarWriter` takes `masks` and
-  `chromosome_masks`, and `layout.fileset_record` takes `mask`.
+  `record.conversions` takes each pgen's `samples_sha256`, and `SidecarWriter` takes `masks` and
+  `chromosome_masks`. New: `opengwasdb.ld.genotypes.mask`, `variant_set.masked_variant_set`,
+  `passes.Plan.masks`, `sexes_of` and `masked_pgens`, and `passes.fileset_covariates`.
+  Clumping reads Y and MT from the one Store: given as an ancestry's `--ld-store`, a 0.3.0
+  Genotype Store holding them clumps its Y and MT rows at each chromosome's t_far, and
+  `ld_stores_y` and `ld_stores_mt` record it with that chromosome's n and t_far
+  (`clumps.held_haploid`). `--ld-store-y` and `--ld-store-mt` stay for LD Stores and Genotype
+  Stores before 0.3.0; another store given beside a 0.3.0 Store holding that chromosome is
+  refused. A CLI help change for opengwasdb-stores' documentation.

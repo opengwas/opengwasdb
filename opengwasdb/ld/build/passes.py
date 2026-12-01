@@ -91,29 +91,11 @@ def plan(pgens: tuple[Path, ...], keep: Path, pcs: Path | None, panel: str) -> P
     """The build's inputs, read and checked; `pcs` is None when no PC File is read (k = 0).
 
     The sample axis is the keep file's samples, in the order of the first fileset that holds
-    them all; a Y or MT fileset converted for fewer (its conversion's effective keep) is read for
-    those alone, its mask (`masks_of`)."""
+    them all; a Y or MT fileset converted for fewer (its conversion's Effective Keep) is read for
+    those alone, its sample mask (#538, ADR 0113)."""
     kept = read_keep(keep, panel)
     wanted = [_converted_for(p, kept, panel) for p in pgens]
-    whole = next((i for i, w in enumerate(wanted) if w is None), None)
-    if whole is None:
-        raise InputError(
-            f"panel {panel}: every fileset was converted for fewer samples than the keep file "
-            "lists, so none sets the sample axis; build a Y or MT fileset alone with its "
-            "effective keep, or with a fileset of every kept sample (#538)"
-        )
-    first = fileset(pgens[whole], kept, None, panel)
-    iids = psam_iids(first.psam, panel)
-    order = [iids[i] for i in first.subset]
-    at = {iid: i for i, iid in enumerate(order)}
-    sets, masks = [], []
-    for index, pgen in enumerate(pgens):
-        chosen = wanted[index]
-        held = set(order) if chosen is None else set(chosen)
-        mine = [iid for iid in order if iid in held]
-        sets.append(first if index == whole else fileset(pgen, mine, mine, panel))
-        positions = np.array([at[iid] for iid in mine], dtype=np.int64)
-        masks.append(SampleMask(positions, Samples(tuple(mine)).sha256()))
+    sets, masks, order = _masked_filesets(pgens, wanted, kept, panel)
     names = [s.pgen.name for s in sets]
     if len(set(names)) != len(names):
         raise InputError(f"panel {panel}: two pgens share a file name: {', '.join(names)}")
@@ -121,6 +103,46 @@ def plan(pgens: tuple[Path, ...], keep: Path, pcs: Path | None, panel: str) -> P
     sexes = alleles.sexes([s.psam for s in sets], samples.iids, panel)
     pc_file = None if pcs is None else read_pc_file(pcs, samples, panel)
     return Plan(panel, samples, sets, pc_file, sexes, masks)
+
+
+def _masked_filesets(
+    pgens: tuple[Path, ...], wanted: list[list[str] | None], kept: list[str], panel: str
+) -> tuple[list[Fileset], list[SampleMask], list[str]]:
+    """Each pgen's fileset and sample mask, and the sample axis (`_axis`)."""
+    whole, first = _axis(pgens, wanted, kept, panel)
+    iids = psam_iids(first.psam, panel)
+    order = [iids[i] for i in first.subset]
+    sets, masks = [], []
+    for index, pgen in enumerate(pgens):
+        mine, mask = _mask_of(order, wanted[index])
+        sets.append(first if index == whole else fileset(pgen, mine, mine, panel))
+        masks.append(mask)
+    return sets, masks, order
+
+
+def _axis(
+    pgens: tuple[Path, ...], wanted: list[list[str] | None], kept: list[str], panel: str
+) -> tuple[int, Fileset]:
+    """The first fileset `wanted` reads for every kept sample (None), whose order is the sample
+    axis's, and its index; a build with none is refused."""
+    whole = next((i for i, w in enumerate(wanted) if w is None), None)
+    if whole is None:
+        raise InputError(
+            f"panel {panel}: every fileset was converted for fewer samples than the keep file "
+            "lists, so none sets the sample axis; build a Y or MT fileset alone with its "
+            "Effective Keep, or with a fileset of every kept sample (#538)"
+        )
+    return whole, fileset(pgens[whole], kept, None, panel)
+
+
+def _mask_of(order: list[str], wanted: list[str] | None) -> tuple[list[str], SampleMask]:
+    """The samples of the axis `order` a fileset is read for, in its order (all of them when
+    `wanted` is None), and their mask."""
+    held = set(order) if wanted is None else set(wanted)
+    mine = [iid for iid in order if iid in held]
+    at = {iid: i for i, iid in enumerate(order)}
+    positions = np.array([at[iid] for iid in mine], dtype=np.int64)
+    return mine, SampleMask(positions, Samples(tuple(mine)).sha256())
 
 
 def _converted_for(pgen: Path, kept: list[str], panel: str) -> list[str] | None:

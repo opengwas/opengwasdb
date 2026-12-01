@@ -181,23 +181,26 @@ class Pass:
         return len(self.sexes.iids)
 
 
-def variant_set(
-    filesets: list[Fileset],
-    settings: Settings,
-    samples: alleles.Sexes,
-    *,
-    masked: Sequence[alleles.Sexes] | None = None,
-) -> Pass:
+def variant_set(filesets: list[Fileset], settings: Settings, samples: alleles.Sexes) -> Pass:
     """Judge every record of `filesets` and return the Variant Set, chromosome by chromosome
     in the engine's order, with the counts of what was dropped. `samples` are the kept samples
     by IID, in the sample order, with their sex: X outside the PARs and Y count copies by it,
-    and a refusal names a sample by its IID. Refuses a missing call, after counting them all.
+    and a refusal names a sample by its IID. Refuses a missing call, after counting them all."""
+    return masked_variant_set(filesets, settings, samples, [samples] * len(filesets))
 
-    `masked` gives each fileset's own samples, in `filesets`' order, where a fileset is read for
-    a mask of them (`passes.Plan.masks`; #538): its records are judged over those alone."""
+
+def masked_variant_set(
+    filesets: list[Fileset],
+    settings: Settings,
+    samples: alleles.Sexes,
+    masked: Sequence[alleles.Sexes],
+) -> Pass:
+    """`variant_set`, each fileset's records judged over its own samples, `masked` in
+    `filesets`' order: a fileset read for a mask of the kept samples (`passes.Plan.masks`;
+    #538, ADR 0113) counts copies and refuses over that mask alone."""
     state = Pass(settings, sexes=samples)
     for index, fileset in enumerate(filesets):
-        state.sexes = samples if masked is None else masked[index]
+        state.sexes = masked[index]
         with Genotypes(fileset) as genotypes:
             state.reader = genotypes
             read = _read_fileset(state, index, fileset, genotypes)

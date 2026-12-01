@@ -27,7 +27,7 @@ from ogquery.ld.format.identity import cpra_entry
 from threadpoolctl import threadpool_limits
 
 from opengwasdb.ld.build import borrowed, diagnostic, passes, pc_check, record
-from opengwasdb.ld.build.variant_set import Chromosome, Pass, Settings, variant_set
+from opengwasdb.ld.build.variant_set import Chromosome, Pass, Settings, masked_variant_set
 from opengwasdb.ld.format import FAR_BP, NEAR_BP, CpraNormalFormEntry, REncoding
 from opengwasdb.ld.genotypes.adjust import Covariates
 from opengwasdb.ld.genotypes.mask import MaskedSamples
@@ -207,7 +207,7 @@ def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
         genome=genome,
     )
     masked = [plan.sexes_of(index) for index in range(len(plan.filesets))]
-    found = variant_set(plan.filesets, settings, plan.sexes, masked=masked)
+    found = masked_variant_set(plan.filesets, settings, plan.sexes, masked)
     _require_masked_haploid(plan, found)
     if lent is None:
         chosen = passes.choose(plan, found, inputs.k, inputs.k_min)
@@ -394,7 +394,8 @@ def build_genotypes(
             cost.record(threads),
         )
         filesets = [
-            fileset_record(f, f.pvar, target, mask=mask_of[i]) for i, f in enumerate(plan.filesets)
+            {**fileset_record(f, f.pvar, target), "mask": mask_of[i]}
+            for i, f in enumerate(plan.filesets)
         ]
         pins = [input_pin(inputs.keep, target)]
         if inputs.k and inputs.pcs is not None:
