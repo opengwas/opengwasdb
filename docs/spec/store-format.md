@@ -1,9 +1,14 @@
 # OpenGWASDB Store Format Specification
 
-Status: draft  
-Format version written: `0.3.0`, `0.2.3`'s features with the variable-length ALID sidecar, the position sidecar and the `source_alid` sidecar, and without `variant_offsets.npy` (§4, ADR 0105), what only the validator read (§1.1, ADR 0102, #471) or a Hybrid Dense Component's own copy of the shared variants and Analyses (§16, ADR 0102 §4, #472), which every build and completion writes and `ogdb rewrite-release` derives from a `0.2.3` release (§21.4); `0.3.1` at a Hybrid root carrying a source-ALID collision record (§2c, §21.3; ADR 0112 §9)  
-Also readable: `0.2.3`, `0.2.2`, `0.2.1` and `0.2.0` (Zarr v3 with sharding, §10a; the fixed-width ALID index; indels spelt reference first from `0.2.2`, sorted before it), and `0.1.0` (Zarr v2); nothing else (§21). Sections below that name no version describe `0.2.2` and every later one.  
-Specified, not yet written: `0.4.0` (epic #525, issue #517, [ADR 0108](../adr/0108-indel-alids-are-normalised-against-the-release-assembly.md)), 0.3.0's layout keyed by the **CPRA**, `chrom:pos:REF:ALT` normalised on GRCh38, with every statistic signed for ALT (§4.0, §5, §9), the manifest's `cpra_normal_form` and `provenance.reference_sequence` (§2), its names renamed from ALID to CPRA (§21.5) and dbSNP's integer rsid indexes (#524); §21 says who writes it.
+Status: draft
+
+Format versions written (§21.3):
+
+- `0.4.0` by every builder and Reference Completion given `--byte-genome` and `--dbsnp`, and by `splice-release` of a 0.4.0 Hybrid (epic #525, issue #517, [ADR 0108](../adr/0108-indel-alids-are-normalised-against-the-release-assembly.md), ADRs 0110, 0111 and 0112 §11): 0.3.0's layout keyed by the **CPRA**, `chrom:pos:REF:ALT` normalised on GRCh38, with every statistic signed for ALT (§4.0, §5, §9), the manifest's `cpra_normal_form` and `provenance.reference_sequence` (§2), its names renamed from ALID to CPRA (§21.5) and dbSNP's integer rsid indexes (#524).
+- `0.3.0`, `0.2.3`'s features with the variable-length ALID sidecar, the position sidecar and the `source_alid` sidecar, and without `variant_offsets.npy` (§4, ADR 0105), what only the validator read (§1.1, ADR 0102, #471) or a Hybrid Dense Component's own copy of the shared variants and Analyses (§16, ADR 0102 §4, #472), which builds and completions of a 0.3-series source without the reference flags write and `ogdb rewrite-release` derives from a `0.2.3` release (§21.4).
+- `0.3.1` at a 0.3-series Hybrid root carrying a source-ALID collision record (§2c, §21.3; ADR 0112 §9); its Dense Component stays `0.3.0`.
+
+Also readable: `0.2.3`, `0.2.2`, `0.2.1` and `0.2.0` (Zarr v3 with sharding, §10a; the fixed-width ALID index; indels spelt reference first from `0.2.2`, sorted before it), and `0.1.0` (Zarr v2); nothing else (§21). Sections below that name no version describe `0.2.2` and every later one.
 
 This document defines the contract for valid OpenGWASDB Store Releases.
 **0.3.0** adds the position and source-ALID sidecars and removes the variant row
@@ -441,6 +446,13 @@ The collision record declares separate files and determines the Hybrid root's st
 | `source_assembly` | one record per Analysis: `analysis_id`, its effective `source_assembly` |
 | `rsid_disputes` | `alids`: every variant a disputed routing key reached, whose name the build withheld; `n_keys`: how many routing keys its sources disputed, or **`null`, unknown**. A splice that changes membership, a drop included, writes `null`: its variants are the builds' records merged, and keys are not counted across builds. A reader MUST NOT read `null` as 0. An add's record lists SOURCE's variants (whatever SOURCE's `kept_unknown` says), the Increment's, and every row the merge withheld a name at (two names), and carries `kept_unknown`: `true` where SOURCE recorded no disputes or its own record says `true`, so the kept rows' blanks cannot be told apart and a later splice MUST keep them; `false` otherwise. A build's record carries no `kept_unknown`; any value other than `true` or `false` is refused (ADR 0112 §7) |
 | `source_alid_collisions` | the collision record's entry: `{"n_rows", "kept_unknown"}`, and `"n_known"` where `kept_unknown`. The rows are not here: they are `variant_source_alid_collisions.npy` beside the Variant Table, `<u4`, strictly ascending, the shared rows two source origins collided onto (a liftover collapse, two assemblies), which the build wrote with no `source_alid` for that reason (ADR 0105 §8); a mixed-assembly build can collide millions. The sidecar's none is also a row no source observed; this record tells the two apart, and splice's merge reads it (ADR 0112 §7). A *partial* record (`kept_unknown: true`) also holds `variant_source_alid_collisions_known.npy`, the rows whose status it decides; every other row's is unknown and inferred from observation. Every build writes a whole record; completion carries it, renumbered by ALID. An add's record is SOURCE's at the rows it keeps, the Increment's, and every row the merge itself collided, partial where SOURCE's kept rows are unknown (SOURCE records none, or a partial record): it then decides the rows only the Increment brought. A drop keeps the kept rows'. Absent, the release records none (built before it); present and `null` or malformed, it is refused, never read as absent. An Increment without a whole record is refused |
+
+A 0.4.0 Hybrid build records the two digests alone, `variant_reference_sha256` and
+`reference_panel_sha256`, taken once as it starts; the other keys are the 0.3 series' (its
+names come from the pinned dbSNP table, ADR 0110). A 0.4.0 Increment records the CPRA pins
+beside them: `cpra_normal_form`, `byte_genome_sha256`, `dbsnp`, `dbsnp_inputs` and
+`source_assembly` (ADR 0112 §11). A 0.4.0 release built before this records none, and an
+Increment's `--source-record` attests its digests in their place.
 
 An Increment (`build-hybrid --increment-of`) also records `increment_of`: the `store_id` and
 `release_id` of the release it was built for.
@@ -4955,16 +4967,17 @@ For a release at `M.m.p`, a reader that fully understands that release series up
 
 Accepting a newer remainder follows from the definition of a compatible change: if an older reader could not read it correctly, the change was incompatible and was classified wrong. The warning is what makes such a misclassification visible instead of silently returning partial data.
 
-This build reads three series, `0.1` (Zarr v2, readable but no longer written), `0.2` (Zarr v3 with sharding, §10a, what every builder wrote from #247 to #467), and `0.3` (what every builder and completion writes since epic #450, #467-#472). The 0.2 series has four releases, `0.2.0`, `0.2.1`, `0.2.2` and `0.2.3` (§21.3), and `0.1.0` is the only 0.1 release; another remainder in either series is a decision, not an accident. A 0.2 release is a different physical layout, not a different decoding: a reader decodes a 0.2 plane exactly as §6a says and gets the same values as the 0.1 release it was converted from.
+This build reads four series, `0.1` (Zarr v2, readable but no longer written), `0.2` (Zarr v3 with sharding, §10a, what every builder wrote from #247 to #467), `0.3` (what every builder and completion wrote from epic #450, #467-#472, and still writes for a 0.3-series source, `0.3.0` and `0.3.1`), and `0.4` (what every builder and completion writes with `--byte-genome` and `--dbsnp` since epic #525, read through ogquery's 0.4.0 reader). The 0.2 series has four releases, `0.2.0`, `0.2.1`, `0.2.2` and `0.2.3` (§21.3), and `0.1.0` is the only 0.1 release; another remainder in either series is a decision, not an accident. A 0.2 release is a different physical layout, not a different decoding: a reader decodes a 0.2 plane exactly as §6a says and gets the same values as the 0.1 release it was converted from.
 
 `0.2.2` moves the remainder, not the series. A reader that knows only `0.2.0` or `0.2.1` reads a `0.2.2` release's data as written — an ALID is a string it looks up as given, and a statistic is signed for the ALID's `A1` in all three — and warns that the release is newer. What such a reader does not know is how a `0.2.2` builder spells an indel: a completion run by it would spell its panel's indels sorted, beside the release's reference-first deletions. Only a build that knows `0.2.2` completes one. Nor does it know which stamp a `0.2.2` release's features give: package 0.9.0's `validate` fails every `0.2.2` release with one error, `release is stamped 0.2.2, but a release carrying no region table is 0.2.0` (`… carrying regions.tsv is 0.2.1` with the table). The remedy is to upgrade the package, never to re-stamp the release: re-stamped, it passes 0.9.0's `validate`, and 0.9.0 completes it. So this build does not judge the stamp of a release newer than every version it writes: `manifest.format_stamp` warns that the package must be upgraded (§20).
 
 `0.3.0` moves the series. A 0.2 reader looks up an ALID in `variant_alid_bytes.npy`, which a 0.3.0 release does not carry: it would find no ALID index, and answer every ALID lookup from a scan, or not at all, while the release read as one it fully understood. So a package without the 0.3 series refuses a 0.3.0 release by name, as ADR 0041 requires (`… declares format_version='0.3.0', a release series this build does not implement`); a 0.3 reader reads a 0.2 release's fixed-width pair as before.
 
 `0.3.1` adds the Hybrid collision record as a compatible remainder. The record informs
-later splices. The 0.3 Store Reader reads the release's existing values and names, and
-may warn about the newer remainder. A package upgrades its validator and writers to
-handle the record and its sidecars.
+later splices. The released Store Reader (ogquery 0.10), which knows the 0.3 series to
+`0.3.0`, reads a `0.3.1` release's existing values and names as written and warns that it
+is newer. This package's validator and writers know `0.3.1` and handle the record and its
+sidecars.
 
 `0.4.0` moves the series (*introduced in 0.4.0*; issue #517, ADR 0108 §8–§9). **A 0.3
 reader refuses a 0.4.0 release, because reading it would be a silent sign error.** A
@@ -5027,14 +5040,15 @@ Future format versions may add fields, arrays, or indexes, but MUST preserve exp
 | `0.2.1` | a Ragged release's optional `regions.tsv`, declared by the manifest's `regions` entry (§1, §2, §17; issue #430) | no release this build writes: package 0.9.0's, for a Ragged release carrying one |
 | `0.2.2` | an indel's ALID spelt reference first (§4, ADR 0079; issue #381), `regions.tsv` still optional | no release this build writes: package 0.11's, and earlier builds since #381 |
 | `0.2.3` | `analyses.tsv`'s `n_missing_se_out_of_range` on every row, and no association whose SE is above 65,504 (§7a, §15; ADR 0068, issue #338), on 0.2.2's features | no release this build writes: every build and completion from #338 to #467 |
-| `0.4.0` | every key a CPRA (§4.0) and every statistic and EAF signed for ALT (§5, §9); `cpra_normal_form`, `provenance.reference_sequence` and `provenance.admission` (§2); the CPRA and `source_cpra` sidecars in place of the ALID and `source_alid` ones, and the Variant Table's `ref`, `alt`, `cpra` and `source_cpra` columns (§21.5); dbSNP's rsid and alias indexes (#524); on 0.3.0's features otherwise (issue #517, ADR 0108; epic #525) | no release yet: every build and Reference Completion once epic #525's engine slices land |
+| `0.4.0` | every key a CPRA (§4.0) and every statistic and EAF signed for ALT (§5, §9); `cpra_normal_form`, `provenance.reference_sequence` and `provenance.admission` (§2); the CPRA and `source_cpra` sidecars in place of the ALID and `source_alid` ones, and the Variant Table's `ref`, `alt`, `cpra` and `source_cpra` columns (§21.5); dbSNP's rsid and alias indexes (#524); on 0.3.0's features otherwise (issue #517, ADR 0108; epic #525) | every build and Reference Completion given `--byte-genome` and `--dbsnp` (epic #525), and `splice-release` of a 0.4.0 Hybrid (ADR 0112 §11) |
 | `0.3.1` | the Hybrid collision record declared by `provenance.build_inputs.source_alid_collisions` (§2c; ADR 0112 §9, issue #522) | a Hybrid root carrying a collision record |
 | `0.3.0` | the variable-length ALID sidecar in place of the fixed-width ALID index (§4; ADR 0105, issue #467), the position sidecar a range is answered from (§4; ADR 0105 §6, issue #468), and no `variant_offsets.npy`: no query reads the Variant Table (§4; ADR 0105 §7, issue #469), the `source_alid` sidecar (§4; ADR 0105 §8, issue #470), on 0.2.3's features; `index.sqlite` only beside `completion_quality`, and no `metadata`, `variant_aliases`, or tier `abs_z` and `p_value` (§1, §18; ADR 0102, issue #471); a Hybrid Dense Component without its own copy of the shared variants and Analyses, read through `dense_to_shared.npy` (§16; ADR 0102 §4, issue #472) | every release this build builds, completes or rewrites from `0.2.3` (§21.4) |
 
 A package before 0.2.1 reads a 0.2.1 release, warned that it is newer than it fully understands (§21.2), and ignores the `regions` entry; its `validate` refuses `regions.tsv` as an entry outside the envelope, and its completion refuses the release, whose format it reads but cannot write (§21.4), so it cannot complete one outside its regions or drop its table (`docs/store-format-compatibility.md`). A package before 0.2.2 reads a 0.2.2 release the same way, warned, and its completion refuses it too, so it cannot spell its panel's indels sorted beside the release's reference-first ones. Package 0.9.0's `validate` also fails a 0.2.2 release, on its stamp rule (§21.2): upgrade the package, do not re-stamp the release. A package before 0.2.3 reads a 0.2.3 release, warned, and its completion refuses it. Its `validate` does not judge the newer stamp: packages 0.10.0 to 0.12.0 warn that the package must be upgraded (§21.2), and 0.9.0, whose stamp rule judges every 0.2 release, fails it, as it fails a 0.2.2 one (`docs/store-format-compatibility.md`). The remedy is again to upgrade, not to re-stamp.
 
-**Under epic #525**, every builder and Reference Completion will write `0.4.0` (ADR 0108
-§8), and only they: **a Store reaches 0.4.0 only by a rebuild from its sources.** A
+**Since epic #525**, every builder and Reference Completion given the reference inputs writes `0.4.0` (ADR 0108
+§8), as does a splice of a 0.4.0 Hybrid (ADR 0112 §11), and nothing else: **a Store reaches 0.4.0
+only by a rebuild from its sources.** A
 respelt key moves a row, a re-signed row's every statistic changes, and two spellings
 that meet become one row, which Association Admission must judge per Analysis from the
 source rows; no rewrite can do that from a 0.3 release. `ogdb rewrite-release` and the
