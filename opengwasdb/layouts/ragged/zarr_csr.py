@@ -44,6 +44,7 @@ from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.encoding.se_counts import SeExceptionCounts
 from opengwasdb.model.analyses import Analysis, with_se_out_of_range
 from opengwasdb.store import arrays as store_arrays
+from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store_reader import layout as store_layout
 from opengwasdb.store_reader.csr import RAGGED_ZARR_PATH
 from opengwasdb.store_reader.encoding.codec import (
@@ -103,6 +104,21 @@ def sequence_region_step(total: int, region_cells: int) -> int:
     )
     shards_per_region = max(1, -(-max(1, int(region_cells)) // shard))
     return shards_per_region * shard
+
+
+def analyses_spanning(
+    offsets: np.ndarray, lo: int, hi: int, n_analyses: int
+) -> Iterator[int]:
+    """Each segment of the CSR `offsets` (of `n_analyses` segments) holding a cell of the
+    flat range `[lo, hi)`, in order. The writer's regions read by it, and splice gathers
+    the kept segments of an output shard by it (#521)."""
+    first = int(np.searchsorted(offsets, lo, side="right")) - 1
+    for analysis in range(max(first, 0), n_analyses):
+        start, stop = int(offsets[analysis]), int(offsets[analysis + 1])
+        if start >= hi:
+            return
+        if min(hi, stop) > max(lo, start):
+            yield analysis
 
 
 @dataclass(frozen=True, eq=False)
@@ -610,13 +626,7 @@ class RaggedCSRWriter:
 
     def _analyses_spanning(self, offsets: np.ndarray, lo: int, hi: int) -> Iterator[int]:
         """Each Analysis contributing a cell to flat range `[lo, hi)`."""
-        first = int(np.searchsorted(offsets, lo, side="right")) - 1
-        for analysis in range(max(first, 0), self.n_analyses):
-            start, stop = int(offsets[analysis]), int(offsets[analysis + 1])
-            if start >= hi:
-                return
-            if min(hi, stop) > max(lo, start):
-                yield analysis
+        return analyses_spanning(offsets, lo, hi, self.n_analyses)
 
     def _region_analysis_indices(self, offsets: np.ndarray, lo: int, hi: int) -> np.ndarray:
         """The Analysis each cell of flat range `[lo, hi)` belongs to."""
@@ -639,6 +649,7 @@ class RaggedCSRWriter:
         se_coefficients: np.ndarray | None,
         total: int,
         region_cells: int,
+        exact_se: bool = False,
     ) -> SeExceptionCounts | None:
         """Encode `se` against the EAF plane just written, region by region.
 
@@ -649,11 +660,19 @@ class RaggedCSRWriter:
         both components share one fit; a Ragged build has only itself to fit
         against; a Reference Completion supplies its source's (issue #301).
         Returns each Analysis's exception counts under a residual plan.
+
+        ``exact_se`` writes the held `float32` SEs beside a `float16` plane as
+        `se_exact`: an Increment of a release whose `se` is `int8_residual` carries
+        them for splice to code (ADR 0112 §3, #522).
         """
         plane = self._plane(root, "se", total, encoding.se.dtype)
         if not encoding.se.is_residual:
+            exact = self._plane(root, SE_EXACT, total, "float32") if exact_se else None
             for lo, hi in self._flat_regions(total, region_cells):
-                plane[lo:hi] = codec.float16_se(self._gather_region(offsets, lo, hi)[2])
+                held = self._gather_region(offsets, lo, hi)[2]
+                plane[lo:hi] = codec.float16_se(held)
+                if exact is not None:
+                    exact[lo:hi] = np.asarray(held, dtype=np.float32)
             return None
         coefficients = (
             se_coefficients
@@ -862,8 +881,10 @@ class RaggedCSRWriter:
         *,
         se_coefficients: np.ndarray | None = None,
         region_cells: int = DEFAULT_FLUSH_REGION_CELLS,
+        exact_se: bool = False,
     ) -> SeExceptionCounts | None:
-        """Add the SE half to the group `write_eaf_plane` created.
+        """Add the SE half to the group `write_eaf_plane` created; with ``exact_se``,
+        its exact SEs too (`_write_se_streamed`).
 
         The residual has to predict from the frequencies a reader will get
         back, so this encodes against the `eaf` plane already written rather
@@ -876,13 +897,17 @@ class RaggedCSRWriter:
         `_encode_residual_regions`) and is marked completed; it reads the
         returned exception counts, and a build ignores them.
         """
+        if exact_se and encoding.se.is_residual:
+            raise ValueError(
+                "exact_se keeps an Increment's exact SEs beside a float16 se plane; this plan "
+                "is int8_residual, whose exceptions are exact already")
         out = Path(store_path) / RAGGED_ZARR_PATH
         root = store_arrays.open_group_for_write(out, "a")
         offsets_arr = np.asarray(self._offsets, dtype=np.int64)
         codec = StoreCodec(encoding)
         counts = self._write_se_streamed(
             root, codec, encoding, offsets_arr, se_coefficients, self.n_associations,
-            region_cells,
+            region_cells, exact_se,
         )
         self._mark_written(root)
         return counts
@@ -906,8 +931,10 @@ class RaggedCSRWriter:
         eaf_baseline: np.ndarray | None = None,
         se_coefficients: np.ndarray | None = None,
         region_cells: int = DEFAULT_FLUSH_REGION_CELLS,
+        exact_se: bool = False,
     ) -> SeExceptionCounts | None:
-        """Write the whole CSR: the frequency half, the `n` plane, then the SE half.
+        """Write the whole CSR: the frequency half, the `n` plane, then the SE half
+        (with ``exact_se``, `se_exact` too: `_write_se_streamed`).
 
         One call for callers that hold every cell already -- the standalone
         Ragged builders and Reference Completion's overflow rebuild -- for whom
@@ -926,7 +953,8 @@ class RaggedCSRWriter:
         )
         self._write_n_plane(store_path, encoding, region_cells)
         return self.flush_se(
-            store_path, encoding, se_coefficients=se_coefficients, region_cells=region_cells
+            store_path, encoding, se_coefficients=se_coefficients, region_cells=region_cells,
+            exact_se=exact_se,
         )
 
     def flush_regions(

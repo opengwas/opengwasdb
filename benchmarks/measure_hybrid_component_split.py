@@ -73,6 +73,20 @@ def ragged_counts(store: Path) -> np.ndarray:
     return np.diff(offsets.astype(np.int64))
 
 
+def retained_summary(
+    retained: dict[str, object], ids: list[str], stored: int
+) -> tuple[int | None, int | None]:
+    """The associations every Analysis's build retained, and how many of them the store
+    does not hold: both unknown (None) where any Analysis's count is unknown, a splice's
+    reconstructed record among them (spec §2c), never the known counts summed and set
+    against every Analysis's stored rows."""
+    counts = [retained.get(aid) for aid in ids]
+    if any(count is None for count in counts):
+        return None, None
+    total = sum(int(str(count)) for count in counts)
+    return total, total - stored
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--store", type=Path, required=True)
@@ -116,14 +130,15 @@ def main() -> None:
                           "" if expected is None else expected,
                           "" if expected is None else int(expected) - n_total])
 
-    retained_total = sum(int(v) for v in retained.values() if v is not None)
+    retained_total, not_stored = retained_summary(
+        retained, [row["analysis_id"] for row in analyses], int(dense.sum() + ragged.sum()))
     summary = {
         "store": str(args.store),
         "n_analyses": len(analyses),
         "n_dense_associations": int(dense.sum()),
         "n_ragged_associations": int(ragged.sum()),
         "n_retained_by_build": retained_total,
-        "n_not_stored": retained_total - int(dense.sum() + ragged.sum()),
+        "n_not_stored": not_stored,
         "n_stored_above_retained": len(invented),
         **provenance(),
     }

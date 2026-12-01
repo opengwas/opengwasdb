@@ -19,6 +19,7 @@ from opengwasdb.cli.main import app
 from opengwasdb.layouts.build_manifest import read_manifest
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid import build as hybrid
+from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.variants.reference import (
     CPRA_MARKER,
     REFERENCE_FIRST_MARKER,
@@ -133,6 +134,11 @@ def test_hybrid_cli_writes_both_axes_from_the_same_cpras(
     tmp_path: Path, study: tuple[Path, Path, Path, Path], axis_flag: str,
 ) -> None:
     store = _build_hybrid(tmp_path, study, axis_flag)
+    reference = study[2]
+    _assert_build_input_digests(
+        store, reference if axis_flag == "--variant-reference" else None,
+        reference if axis_flag == "--reference-panel" else None,
+    )
     assert_values(values(store), _PANEL | _OVERFLOW)
     assert dropped(store) == _DROPS
     assert source_cpras(store) == {cpra: cpra for cpra in _PANEL | _OVERFLOW}
@@ -545,6 +551,24 @@ def test_cpra_hybrid_resume_reuses_the_recorded_axis_and_admission(
     hybrid.resume_hybrid_build(hybrid.checkpoint_dir_for(store))
     assert_values(values(store), _PANEL | _OVERFLOW)
     _assert_panel_and_manifests(store, genome)
+    _assert_build_input_digests(store, reference, None)
+
+
+def _assert_build_input_digests(
+    store: Path, variant_reference: Path | None, reference_panel: Path | None,
+) -> None:
+    """Every fresh Hybrid build, an ordinary 0.4.0 one included, records the SHA-256 of
+    its Variant Reference and reference panel in `build_inputs` (ADR 0112 §3), which an
+    Increment's attestation is then held to."""
+    recorded = json.loads((store / "manifest.json").read_text())["provenance"]["build_inputs"]
+    assert recorded == {
+        "variant_reference_sha256": (
+            None if variant_reference is None else compute_file_sha256(variant_reference)
+        ),
+        "reference_panel_sha256": (
+            None if reference_panel is None else compute_file_sha256(reference_panel)
+        ),
+    }
 
 
 def test_cpra_hybrid_resume_refuses_an_unchecked_recorded_axis(

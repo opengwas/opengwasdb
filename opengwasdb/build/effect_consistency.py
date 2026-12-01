@@ -82,6 +82,7 @@ __all__ = [
     "DEFAULT_MAX_MEDIAN_DELTA",
     "DEFAULT_MIN_COMPARED_ROWS",
     "DEFAULT_EFFECT_CONSISTENCY_POLICY",
+    "EFFECT_CONSISTENCY_RULES",
     "MR_MEGA_REFUSAL",
     "ConsistencyEvidence",
     "ConsistencySkip",
@@ -105,6 +106,10 @@ __all__ = [
     "skipped_effect_consistency",
     "verify_effect_consistency",
 ]
+
+#: The check's rule set, recorded in every Hybrid build's `build_inputs` (ADR 0112 §3):
+#: each change to what it refuses or how it stamps `analyses.tsv` moves it (#510).
+EFFECT_CONSISTENCY_RULES = "effect_consistency/1"
 
 #: Refusal threshold on the median |Δ| (orders of magnitude of p). Chosen from
 #: measurement; see ADR 0069 for the calibration.

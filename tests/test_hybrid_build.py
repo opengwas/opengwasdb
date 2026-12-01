@@ -925,19 +925,10 @@ def test_analyses_table_reports_shared_not_dense_only_hit_counts(hybrid_store):
 # --- Phase-split seam locks (issue #130) --------------------------------------
 
 
-def test_two_assemblies_colliding_on_one_hg38_alid_record_no_source_origin(tmp_path):
-    """One hg38 variant reached by two manifest rows from *different* raw
-    tuples -- an hg19 row that lifts onto it and an already-hg38 row that
-    names it directly -- is one stored variant whose provenance is genuinely
-    ambiguous (issue #85): recording either origin would misattribute the
-    other's row, so the variant table must write no source_alid, while the
-    rows that did not collide keep theirs. This is the hybrid partition +
-    provenance seam the phase split must not move: the variant is stored
-    once, both Analyses' associations route to it, and the two component
-    variant tables agree.
-    """
-    from opengwasdb.variants.legacy_table import iter_variant_records
-
+def _two_assembly_collision(tmp_path: Path) -> tuple[Path, Path]:
+    """The manifest and panel of `test_two_assemblies_colliding_on_one_hg38_alid_...`:
+    an hg19 row lifting onto HG38_ALID_2, an hg38 row naming it directly, and an hg19
+    row lifting cleanly onto HG38_ALID_3, the one panel row."""
     # trait_vcf (hg19): 1:1000000 lifts onto 1:1064620 (HG38_ALID_2).
     # trait_ssf (hg38): a literal 1:1064620 row, no lift. The raw tuples
     # differ (1000000 vs 1064620), so this is a post-liftover provenance
@@ -968,6 +959,24 @@ def test_two_assemblies_colliding_on_one_hg38_alid_record_no_source_origin(tmp_p
     )
     panel = tmp_path / "panel.txt"
     panel.write_text(f"{HG38_ALID_3}\n", encoding="utf-8")
+
+    return manifest, panel
+
+
+def test_two_assemblies_colliding_on_one_hg38_alid_record_no_source_origin(tmp_path):
+    """One hg38 variant reached by two manifest rows from *different* raw
+    tuples -- an hg19 row that lifts onto it and an already-hg38 row that
+    names it directly -- is one stored variant whose provenance is genuinely
+    ambiguous (issue #85): recording either origin would misattribute the
+    other's row, so the variant table must write no source_alid, while the
+    rows that did not collide keep theirs. This is the hybrid partition +
+    provenance seam the phase split must not move: the variant is stored
+    once, both Analyses' associations route to it, and the two component
+    variant tables agree.
+    """
+    from opengwasdb.variants.legacy_table import iter_variant_records
+
+    manifest, panel = _two_assembly_collision(tmp_path)
     store_path = tmp_path / "store.opengwasdb"
 
     result = build_hybrid_from_vcf_manifest(
@@ -989,6 +998,13 @@ def test_two_assemblies_colliding_on_one_hg38_alid_record_no_source_origin(tmp_p
     assert shared_rows[HG38_ALID_2].source_alid is None
     # Unambiguous origin survives the build.
     assert shared_rows[HG38_ALID_3].source_alid == "1:1500000:A:G"
+    # The build records the collision itself, beside its rsID disputes: the sidecar's
+    # none cannot tell it from a row no source observed (#522, ADR 0112 §7). The manifest
+    # holds the count, the rows a sidecar.
+    inputs = json.loads((store_path / "manifest.json").read_text())["provenance"]
+    assert inputs["build_inputs"]["source_alid_collisions"] == {"n_rows": 1,
+                                                                 "kept_unknown": False}
+    assert _collided_alids(store_path) == [HG38_ALID_2]
 
     dense_rows = {r.alid: r for r in _dense_records(store_path)}
     assert set(dense_rows) == {HG38_ALID_3}
@@ -1010,6 +1026,116 @@ def test_two_assemblies_colliding_on_one_hg38_alid_record_no_source_origin(tmp_p
     assert vcf_result["variant_index"][0] == ssf_result["variant_index"][0]
     assert vt[int(vcf_result["variant_index"][0])]["alid"] == HG38_ALID_2
     assert vt[int(clean_result["variant_index"][0])]["alid"] == HG38_ALID_3
+
+
+def _collided_alids(store: Path) -> list[str]:
+    """The ALIDs of the rows the release's collision record holds."""
+    from opengwasdb.store.collisions import recorded
+
+    opened = open_store(store)
+    record = recorded(opened)
+    assert record is not None and record.known is None
+    return [r.alid for r in opened.variant_axis(aliases=False).records()
+            if r.variant_index in set(record.collided.tolist())]
+
+
+@pytest.fixture(scope="module")
+def collision_build(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The two-assembly collision build, once for the module's record checks."""
+    root = tmp_path_factory.mktemp("collision")
+    manifest, panel = _two_assembly_collision(root)
+    store = root / "store.opengwasdb"
+    build_hybrid_from_vcf_manifest(manifest, store, reference_panel=panel,
+                                   store_id="s", release_id="r")
+    assert validate_store(store).ok
+    return store
+
+
+def test_the_collision_build_stamps_its_shared_axis_only(collision_build: Path) -> None:
+    root = open_store(collision_build)
+    assert root.manifest.format_version == "0.3.1"
+    assert root.dense_component().manifest.format_version == "0.3.0"
+
+
+@pytest.mark.parametrize(("version", "missing", "rules"), [
+    ("0.3.0", "nothing", {"manifest.format_stamp", "envelope.closed"}),
+    ("0.3.1", "record", {"manifest.format_stamp"}),
+    ("0.3.1", "sidecar", {"variant_table.collisions_recorded"}),
+])
+def test_validate_refuses_a_hybrid_collision_stamp_mismatch(
+    collision_build: Path, tmp_path: Path, version: str, missing: str, rules: set[str],
+) -> None:
+    from opengwasdb.store.collisions import COLLIDED_FILENAME, COLLISIONS
+
+    store = Path(shutil.copytree(collision_build, tmp_path / collision_build.name))
+    path = store / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["format_version"] = version
+    if missing == "record":
+        del manifest["provenance"]["build_inputs"][COLLISIONS]
+    if missing != "nothing":
+        (store / COLLIDED_FILENAME).unlink()
+    path.write_text(json.dumps(manifest))
+    assert validate_store(store).failed() == rules
+
+
+def _row_of(store: Path, alid: str) -> int:
+    return next(r.variant_index for r in open_store(store).variant_axis(aliases=False).records()
+                if r.alid == alid)
+
+
+@pytest.mark.parametrize("case", ["names its source", "beyond the axis", "duplicate",
+                                  "entry null", "count wrong"])
+def test_a_collision_record_that_is_not_the_axis_s_is_refused(
+    collision_build: Path, tmp_path: Path, case: str
+) -> None:
+    """`variant_table.collisions_recorded`: the entry is counts, and the sidecar strictly
+    ascending rows of the axis, each written with no source_alid (#522)."""
+    from opengwasdb.store.collisions import COLLIDED_FILENAME, ROW_DTYPE
+
+    store = Path(shutil.copytree(collision_build, tmp_path / collision_build.name))
+    collided, named = _row_of(store, HG38_ALID_2), _row_of(store, HG38_ALID_3)
+    rows = {"names its source": [named], "beyond the axis": [collided, 10**6],
+            "duplicate": [collided, collided]}.get(case)
+    written = json.loads((store / "manifest.json").read_text())
+    entry = written["provenance"]["build_inputs"]
+    if rows is not None:
+        np.save(store / COLLIDED_FILENAME, np.asarray(rows, dtype=ROW_DTYPE))
+        entry["source_alid_collisions"]["n_rows"] = len(rows)
+    elif case == "entry null":
+        entry["source_alid_collisions"] = None
+    else:
+        entry["source_alid_collisions"]["n_rows"] = 2
+    (store / "manifest.json").write_text(json.dumps(written))
+    result = validate_store(store)
+    assert result.failed() == {"variant_table.collisions_recorded"}
+    (message,) = [f.message for f in result.findings
+                  if f.rule == "variant_table.collisions_recorded"]
+    assert message.startswith(("variant_source_alid_collisions.npy:",
+                               "provenance.build_inputs.source_alid_collisions "))
+    assert str(store) not in message
+
+
+def test_a_resumed_build_keeps_its_collision_record(tmp_path, monkeypatch):
+    """The collision record is the axis's, read from the provenance map the checkpoint
+    holds, so a build resumed after a crash records the same collided rows (#522)."""
+    from opengwasdb.layouts.hybrid.build import resume_hybrid_build
+    from opengwasdb.layouts.hybrid.checkpoint import checkpoint_dir_for
+
+    manifest, panel = _two_assembly_collision(tmp_path)
+    store = tmp_path / "resumed.opengwasdb"
+
+    def explode(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("simulated crash in the joint SE fit")
+
+    monkeypatch.setattr(hybrid_build, "_fit_joint_se", explode)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        build_hybrid_from_vcf_manifest(manifest, store, reference_panel=panel,
+                                       store_id="s", release_id="r", checkpoint=True)
+    monkeypatch.undo()
+    assert not store.exists() and checkpoint_dir_for(store).exists()
+    resume_hybrid_build(checkpoint_dir_for(store))
+    assert _collided_alids(store) == [HG38_ALID_2]
 
 
 def test_analysis_with_frequencies_only_in_overflow_is_stamped_association(tmp_path):

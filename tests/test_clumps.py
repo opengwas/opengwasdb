@@ -89,14 +89,12 @@ def _slices(store: Path) -> dict[str, dict[str, np.ndarray]]:
         parts = [(c, int(c.tier.offsets[index]), int(c.tier.offsets[index + 1]))
                  for c in components]
         shared = np.concatenate([c.tier.shared[a:b] for c, a, b in parts])
+        identity = axis.identity_by_indices(shared, expect_space=axis.index_space)
+        # A 0.4.0 release names its rows by CPRA (spec §21.5); "alid" here is the row's key.
+        keys = identity["cpra"] if "cpra" in identity else identity["alid"]
         out[analysis_id] = {
             "shared": shared,
-            "alid": np.array(
-                [
-                    str(a)
-                    for a in axis.identity_by_indices(shared, expect_space=axis.index_space)["alid"]
-                ]
-            ),
+            "alid": np.array([str(a) for a in keys]),
             "z": np.concatenate([c.tier.rows.z[a:b] for c, a, b in parts]),
             "imputed": np.concatenate([c.tier.imputed[a:b] for c, a, b in parts]),
             "lead": np.concatenate([_held(c).lead[a:b] for c, a, b in parts]),
@@ -510,6 +508,39 @@ def test_the_clump_command_prints_what_it_did_and_refuses_by_name(
     assert (run["analyses"], run["clumped"]) == (4, 2)
     assert run["not_clumped"] == {"no_assigned_ancestry": 1, "no_ld_store": {"AFR": 1}}
     assert run["n_loci_5e8"] > 0 and run["ld_stores"]["EUR"]["kind"] == "ld_store"
+
+
+@pytest.mark.parametrize(("layout", "manifest_path"), [
+    ("dense", "manifest.json"),
+    ("ragged", "manifest.json"),
+    ("hybrid", "dense/manifest.json"),
+])
+def test_the_clump_command_refuses_a_0_3_1_stamp_without_a_collision_record(
+    built: dict[str, Path], tmp_path: Path, layout: str, manifest_path: str
+) -> None:
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+    from opengwasdb.store.fingerprint import release_fingerprint
+    from opengwasdb.validation import validate_store
+
+    store = copied(built[layout], tmp_path)
+    manifest = store / manifest_path
+    assert validate_store(store).ok
+    record = json.loads(manifest.read_text())
+    assert record["format_version"] == "0.3.0"
+    record["format_version"] = "0.3.1"
+    manifest.write_text(json.dumps(record))
+    assert "manifest.format_stamp" in validate_store(store).failed()
+    before = release_fingerprint(store)
+
+    refused = CliRunner().invoke(app, ["clump", str(store), "--ld-store", f"EUR={LD_STORE}"])
+
+    assert refused.exit_code == 1, refused.output
+    assert str(manifest.parent) in refused.stderr
+    assert "stamped 0.3.1" in refused.stderr
+    assert "no source_alid_collisions record" in refused.stderr
+    assert release_fingerprint(store) == before
 
 
 def test_the_clump_command_prints_no_total_when_nothing_was_clumped(

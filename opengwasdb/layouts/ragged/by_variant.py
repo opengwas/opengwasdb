@@ -689,8 +689,14 @@ def _recover_interrupted_install(ragged: Path) -> None:
 
 def _augment_target(store_path: str | Path, force: bool) -> tuple[Any, Path, Path]:
     """Open the release and settle the preconditions for an in-place augment."""
-    from opengwasdb.store import open_store
-    from opengwasdb.store_reader.format import WRITTEN_FORMAT_VERSIONS
+    from opengwasdb.store.open import (
+        WRITTEN_FORMAT_VERSIONS,
+        check_hybrid_component_format,
+        check_release_format_stamp,
+        open_store,
+    )
+    from opengwasdb.store_reader.enums import PrimaryStorageLayout
+    from opengwasdb.store_reader.format import UnsupportedFormatVersion
 
     store = open_store(store_path)
     # Any release this build writes: 0.2.1 adds a region table and 0.2.2 spells an
@@ -701,6 +707,14 @@ def _augment_target(store_path: str | Path, force: bool) -> tuple[Any, Path, Pat
             f"is added to a release this build writes ({', '.join(WRITTEN_FORMAT_VERSIONS)}). "
             "Convert a 0.1.0 release first with scripts/convert_store_to_0_2_0.py."
         )
+    try:
+        check_release_format_stamp(store, source=str(store.manifest_path))
+        if store.manifest.primary_layout is PrimaryStorageLayout.HYBRID:
+            dense = store.dense_component()
+            check_hybrid_component_format(store, dense, source=str(dense.manifest_path))
+            check_release_format_stamp(dense, source=str(dense.manifest_path))
+    except UnsupportedFormatVersion as exc:
+        raise VariantIndexError(str(exc)) from exc
     ragged = store.data_path / "ragged"
     if not ragged.exists():
         raise VariantIndexError(f"{store_path}: the release has no Ragged component")

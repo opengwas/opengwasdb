@@ -576,6 +576,16 @@ class ValidationResult:
     def ok(self) -> bool:
         return not any(f.severity is Severity.ERROR for f in self.findings)
 
+    def verdict(self) -> dict[str, Any]:
+        """This run as the object `validate --format json` prints (spec §20.1): `ok`, the
+        errors and warnings, and every finding, a skip included."""
+        return {
+            "ok": self.ok,
+            "errors": self.errors,
+            "warnings": self.warnings,
+            "findings": [finding.as_dict() for finding in self.findings],
+        }
+
     def failed(self) -> frozenset[str]:
         """The names of the rules that reported an error."""
         return frozenset(f.rule for f in self.findings if f.severity is Severity.ERROR)

@@ -14,12 +14,23 @@ package release may move neither, one, or both numbers.
 | the release epic #347's second run merges as (after 0.12.0, a `changed` fragment) | 0.2.3 from every builder and from completion, a 0.2.2 source's completion included, since each records `n_missing_se_out_of_range` (#338, ADR 0068); 0.2.0 from the converter, which refuses a source holding an SE above 65,504 | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3 |
 | the release epic #450 merges as (after 0.16.1, `breaking` fragments) | 0.3.0 from every builder and from completion, a 0.2.2 or 0.2.3 source's completion included, and from `ogdb rewrite-release` of a 0.2.3 release (#467-#472, ADR 0105, ADR 0102); 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0 |
 | the release epic #525 merges as (#517 and #524) | `build-dense`, `build-dense-vcf`, `build-hybrid`, `build-ragged-ssf` and `build-ragged-besd` write 0.4.0 with both `--byte-genome` and `--dbsnp`. `complete-dense`, `complete-hybrid` and `complete-ragged` write 0.4.0 from a 0.4.0 source using its verified Byte Genome and derived dbSNP table (§21.4, ADRs 0110 and 0111). Dense and Ragged resume reopen their recorded inputs. The builders and completion of supported older sources still write 0.3.0 without reference flags, as does `ogdb rewrite-release`. The converter writes 0.2.0 | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0, 0.4.0 (through ogquery's 0.4.0 reader) |
+| the release epic #508 merges as (issues #522 and #508, ADR 0112) | 0.3.1 at a 0.3-series Hybrid root, which carries its collision record, from `build-hybrid`, `complete-hybrid` and `splice-release`; 0.3.0 for its nested Dense Component, for every other 0.3-series release and from `ogdb rewrite-release`; 0.4.0 as the release epic #525 writes it, a 0.4.0 Hybrid splice included; 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0, 0.3.1, 0.4.0 |
 
 The engine advertises 0.4.0 at `opengwasdb.store.open.CURRENT_FORMAT_VERSION`
 for the Stores runtime pin. The supported 0.4.0 workflow requires the paired
 Byte Genome and derived dbSNP inputs and an Observed-Only 0.4.0 completion
 parent. Standalone commands retain their existing feature-based format stamps.
 The legacy rewrite still targets 0.3.0.
+
+`splice-release --drop` and `--add` (ADR 0112) take a Reference-Completed Hybrid
+of the 0.3 series or of 0.4.0 and write a release of the same series; an Increment
+must be of its SOURCE's series. For a 0.4.0 SOURCE, the write and `--prove-only` take
+its verified `--byte-genome` and `--dbsnp` with its recorded Clumping and Indexed
+Variant Subset inputs, and an add supplies a native 0.4.0 Increment and the same
+`--source-record` used to build it. The new Release retains format 0.4.0, joins dbSNP
+on the resulting CPRA axis, and records the Increment's content fingerprint in its
+lineage. When the splice keeps every SOURCE Analysis, both manifests carry the sum of
+the two builds' Admission totals.
 
 Dense 0.4.0 completion reuses format 5 block checkpoints after verifying the
 source identity, Byte Genome sequence digest and LD Reference Panel digest.
@@ -228,7 +239,7 @@ each component with a 5e-8 tier. It declares them in `manifest.json` as `"clumps
 and `n_unclumped_5e8` (spec §2, §7a, §18.1). The table above is unchanged: no package writes
 or reads a different version for them, and a clumped and an unclumped release are both 0.3.0.
 
-The step supports only 0.3.0 releases and refuses any other format by name. No 0.2 or 0.1.0
+At #417 the step supports 0.3.0 releases and refuses other formats by name. No 0.2 or 0.1.0
 release carries Clumps, and none is converted to gain them. #420 adds them in place to the
 registered Stores once opengwas/opengwasdb-stores#498 has rebuilt them at 0.3.0 (the owner,
 25 Nov 2026) and once a query reads the Clumps, #419's Top-Hit Query (spec §1.1, ADR 0106 §11),
@@ -290,6 +301,20 @@ The #529 package reports the same on both. 0.29.0 ignores
 `pc_check_from`, and reads `source.description` as the string it is. It does not check
 `pc_check_from`'s shape, so a malformed borrowed record passes it, and only this package's
 `provenance.complete` reports it.
+
+**#522 adds 0.3.1 for the Hybrid collision record** (owner ruling, 30 Nov 2026,
+ADR 0112 §9). A Hybrid root declares `source_alid_collisions` and holds the sidecar
+files beside its shared Variant Table. Its Dense Component retains 0.3.0. The builder
+writes the record, completion carries it, and splice maintains it. A 0.3.0 Hybrid
+without a record still validates and can receive a 0.3.1 Increment. A drop of such a
+Hybrid keeps 0.3.0. Clumping accepts either implemented 0.3 stamp and preserves it.
+
+The locked `ogquery` 0.10 reader reads 0.3.1 as a compatible remainder of the 0.3
+series and warns that it is newer. Engine writers and validation recognise both 0.3
+stamps. The Stores runtime probe, `opengwasdb.store.open.CURRENT_FORMAT_VERSION`, stays
+0.4.0, the source-build format; the engine's writable-version list
+(`opengwasdb.store.WRITTEN_FORMAT_VERSIONS`) adds 0.3.1. `opengwasdb info` reports the
+actual stamp of each release.
 
 ## LD Stores and Genotype Stores
 

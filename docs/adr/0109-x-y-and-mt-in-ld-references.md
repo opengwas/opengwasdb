@@ -286,11 +286,9 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
      the owner's rule or its drops. A fileset converted for other samples than the build keeps
      is refused.
 
-   The record's keys are defined once, as the `Ploidy` TypedDict in `opengwasdb.ld.format`, which
-   the builder writes, `provenance.ploidy` checks and `opengwasdb.clumps` reads. It is there, not
-   in `ld/build/record.py`, because validation sits in a lower layer than the builder. ogquery's
-   lane defines `ogquery.ld.format.Ploidy` with the same name and keys; when the pin moves, the
-   engine's is imported from it, keeping `conversions`.
+   `opengwasdb.ld.format` re-exports `ogquery.ld.format.Ploidy`, which defines the
+   shared fields used by `provenance.ploidy` and clumping. The builder uses
+   `BuildPloidy`, which extends that type with the optional `conversions` record.
 
    `provenance.ploidy` holds the record to what the store holds. It is the rule that names an X
    counted by diploid arithmetic, which passes every other rule. Holding X, Y or MT is **not** an

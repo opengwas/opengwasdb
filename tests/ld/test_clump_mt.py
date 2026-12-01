@@ -21,8 +21,12 @@ import build_fixtures as fx
 import numpy as np
 import panel_genome
 import pytest
+import zarr
+from clump_stores import set_ancestry
 from ogquery.ld.query.ldstore import open as open_ld_store
 from ogquery.ld.store import StoreReader
+from pass2_fixtures import write_vcf
+from splice_releases import copied
 from test_build_ploidy import (
     N,
     chr22,
@@ -34,7 +38,9 @@ from test_build_ploidy import (
     x_calls,
 )
 from test_clump_y import ANCESTRY, ROWS, _rewritten, dense_of, slice_of
-from typer.testing import CliRunner
+from test_clumps import _slices
+from test_cpra_hybrid import _HEADER, _VCF, _row
+from typer.testing import CliRunner, Result
 
 import opengwasdb.ld
 from opengwasdb.cli.main import app
@@ -46,10 +52,13 @@ from opengwasdb.clumps import (
     MappedLDStore,
     _clump_routed,
     close_ld_stores,
+    clump_store,
     open_haploid_ld_stores,
     open_ld_stores,
 )
+from opengwasdb.layouts.hybrid.splice import SpliceError, splice_release
 from opengwasdb.ld.build import build_genotypes
+from opengwasdb.store.fingerprint import release_fingerprint
 
 
 def _mt_calls() -> np.ndarray:
@@ -297,3 +306,213 @@ def test_clump_refuses_ld_store_mt_without_an_ld_store_for_its_ancestry(
     assert done.exit_code == 1, done.output
     assert "without an LD Store for EUR" in done.output
     assert not (store / "data.zarr/top_hits/p_5e_08/clumps").exists(), "nothing is written"
+
+
+@pytest.fixture(scope="module")
+def haploid_source(stores: dict[str, Path], tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A Reference-Completed 0.4.0 Hybrid whose two EUR Analyses each have one X, one Y and
+    one MT hit its chromosome's CPRA Store holds, clumped against the X LD Store, the Y Store
+    and the MT Genotype Store. A 0.3 Hybrid cannot be: every LD Store a build writes is a
+    CPRA Store, which no 0.3 release joins (ADR 0108 §9, ADR 0112 §11)."""
+    root = tmp_path_factory.mktemp("splice_haploid")
+    genome = stores["byte_genome"]
+    keys = [_first_key(stores["genome"], "X"), _first_key(stores["y_store"], "Y"),
+            _first_key(stores["mt_store"], "MT")]
+    dbsnp = _haploid_dbsnp(root / "dbsnp", genome, keys[0])
+    rows = [(*key.split(":")[:1], int(key.split(":")[1]), *key.split(":")[2:]) for key in keys]
+    manifest = root / "source.tsv"
+    manifest.write_text(_HEADER + "".join(
+        _row(name, write_vcf(root / f"{name}.vcf", [
+            (chrom, pos, ref, alt, 8.0, 1.0, 0.3 + 0.01 * k) for chrom, pos, ref, alt in rows
+        ]), _VCF)
+        for k, name in enumerate(("a", "b"))
+    ), encoding="utf-8")
+    references = ["--byte-genome", str(genome), "--dbsnp", str(dbsnp)]
+    axis = root / "axis.tsv.gz"
+    observed, source = root / "observed", root / "source"
+    _ok("extract-variant-reference", str(manifest), "--output-path", str(axis),
+        *references[:2])
+    _ok("build-hybrid", str(manifest), str(observed), *references, "--variant-reference",
+        str(axis), "--store-id", "haploid-clumps", "--release-id", "haploid-observed",
+        "--admission-record", str(root / "admission"))
+    set_ancestry(observed, {"a": "EUR", "b": "EUR"})
+    _ok("complete-hybrid", str(observed), str(source), *references, "--ld-panel",
+        str(_x_panel(root / "ld_panel", rows[0])), "--min-cor", "0",
+        "--release-id", "haploid-completed")
+    clump_store(source, {"EUR": stores["genome"]}, {"EUR": stores["y_store"]},
+                {"EUR": stores["mt_genotypes"]})
+    return source
+
+
+def _ok(*args: str) -> None:
+    result = CliRunner().invoke(app, list(args))
+    assert result.exit_code == 0, (result.output, result.exception)
+
+
+def _first_key(store: Path, chrom: str) -> str:
+    return next(str(key) for key in table(store).keys.tolist() if key.startswith(f"{chrom}:"))
+
+
+def _haploid_dbsnp(directory: Path, genome: Path, named: str) -> Path:
+    """A derived dbSNP table on the stores' Byte Genome naming the X hit alone."""
+    import bz2
+
+    import pysam
+
+    from opengwasdb.variants.dbsnp import derive_dbsnp_rsids
+
+    directory.mkdir()
+    chrom, pos, ref, alt = named.split(":")
+    vcf = directory / "dbsnp.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n##dbSNP_BUILD_ID=157\n##reference=GRCh38.p14\n"
+        '##INFO=<ID=dbSNPBuildID,Number=1,Type=Integer,Description="First build">\n'
+        "##contig=<ID=NC_000023.11>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        f"NC_000023.11\t{pos}\trs1\t{ref}\t{alt}\t.\t.\tdbSNPBuildID=157\n",
+        encoding="utf-8",
+    )
+    zipped = Path(pysam.tabix_index(str(vcf), preset="vcf"))
+    merged = directory / "merged.json.bz2"
+    merged.write_bytes(bz2.compress(b""))
+    output = directory / "table"
+    derive_dbsnp_rsids(zipped, merged, genome, output, command="test", version="test",
+                       commit="test", workers=1)
+    return output
+
+
+def _x_panel(root: Path, row: tuple[Any, ...]) -> Path:
+    """A one-variant CPRA LD panel block on X holding the X hit, so completion runs."""
+    chrom, pos, ref, alt = row
+    block = root / "EUR" / chrom
+    block.mkdir(parents=True)
+    (block / f"{pos}-{pos}.tsv").write_text(
+        f"CHR\tSNP\tOA\tEA\tEAF\tBP\tREF\n{chrom}\t{chrom}:{pos}:{ref}:{alt}\t{ref}\t{alt}"
+        f"\t0.3\t{pos}\t{ref}\n", encoding="utf-8")
+    np.savez_compressed(block / f"{pos}-{pos}.ldeig", values=np.ones(1), vectors=np.ones((1, 1)))
+    return root
+
+
+def _splice_args(
+    source: Path, destination: Path, stores: dict[str, Path], built: Path | None = None,
+) -> list[str]:
+    """`--drop a` from `source`, with the references `built` (the fixture, by default
+    `source` itself) was built on."""
+    return ["splice-release", str(source), str(destination), "--drop", "a",
+            "--ld-store", f"EUR={stores['genome']}", *_references(stores, built or source)]
+
+
+def _references(stores: dict[str, Path], source: Path) -> list[str]:
+    return ["--byte-genome", str(stores["byte_genome"]),
+            "--dbsnp", str(source.parent / "dbsnp" / "table")]
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(("option", "other", "given"), [
+    ("--ld-store-y", None, None),
+    ("--ld-store-y", "--ld-store-mt", "mt_genotypes"),
+    ("--ld-store-mt", "--ld-store-y", "y_store"),
+])
+def test_splice_plan_requires_each_recorded_haploid_store(
+    haploid_source: Path, stores: dict[str, Path], tmp_path: Path,
+    option: str, other: str | None, given: str | None,
+) -> None:
+    args = [*_splice_args(haploid_source, tmp_path / "destination", stores), "--plan"]
+    if other is not None and given is not None:
+        args.extend((other, f"EUR={stores[given]}"))
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1, result.output
+    assert f"{option} EUR=PATH" in result.stderr
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("problem", ["different identity", "extra ancestry"])
+def test_splice_refuses_an_unpinned_haploid_store(
+    haploid_source: Path, stores: dict[str, Path], tmp_path: Path, problem: str
+) -> None:
+    mt = {"EUR": stores["mt_store"]}
+    match = r"--ld-store-mt EUR=.*(kind|provenance_sha256).*differ"
+    if problem == "extra ancestry":
+        mt = {"EUR": stores["mt_genotypes"], "AFR": stores["mt_genotypes"]}
+        match = r"--ld-store-mt AFR.*mapped no MT Store"
+    with pytest.raises(SpliceError, match=match):
+        splice_release(
+            haploid_source, tmp_path / "destination", drop=["a"],
+            ld_stores={"EUR": stores["genome"]}, ld_stores_y={"EUR": stores["y_store"]},
+            ld_stores_mt=mt, byte_genome=stores["byte_genome"],
+            dbsnp=haploid_source.parent / "dbsnp" / "table",
+        )
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("key", ["ld_stores", "ld_stores_mt"])
+def test_splice_refuses_disagreement_between_components_clump_pins(
+    haploid_source: Path, stores: dict[str, Path], tmp_path: Path, key: str,
+) -> None:
+    source = copied(haploid_source, tmp_path)
+    path = source / "data.zarr/top_hits/p_5e_08/clumps/default"
+    attrs = zarr.open_group(str(path), mode="r+").attrs
+    clumps = dict(attrs["clumps"])
+    assert set(clumps[key]) == {"EUR"}
+    if key == "ld_stores":
+        assert clumps[key]["EUR"]["provenance_sha256"] != "0" * 64
+        clumps[key]["EUR"]["provenance_sha256"] = "0" * 64
+    else:
+        del clumps[key]
+    attrs["clumps"] = clumps
+    destination = tmp_path / "destination"
+    args = [
+        *_splice_args(source, destination, stores, haploid_source), "--plan",
+        "--ld-store-y", f"EUR={stores['y_store']}",
+        "--ld-store-mt", f"EUR={stores['mt_genotypes']}",
+    ]
+
+    refused = CliRunner().invoke(app, args)
+
+    assert refused.exit_code == 1, refused.output
+    assert key in refused.stderr
+    assert "Dense Component and Ragged Overflow" in refused.stderr
+    assert not destination.exists()
+
+
+@pytest.mark.timeout(30)
+def test_splice_retains_haploid_assignments_and_reclumps_in_both_verdicts(
+    haploid_source: Path, stores: dict[str, Path], tmp_path: Path
+) -> None:
+    destination = tmp_path / "destination"
+    args = [
+        *_splice_args(haploid_source, destination, stores),
+        "--ld-store-y", f"EUR={stores['y_store']}",
+        "--ld-store-mt", f"EUR={stores['mt_genotypes']}",
+    ]
+    before = release_fingerprint(haploid_source)
+    source_clumps = _haploid_assignments(haploid_source)
+    result = CliRunner().invoke(app, args)
+    _assert_reclump_ran(result)
+    assert _haploid_assignments(destination) == source_clumps
+
+    published = release_fingerprint(destination)
+    proof = CliRunner().invoke(app, [*args, "--prove-only"])
+    _assert_reclump_ran(proof)
+    assert release_fingerprint(haploid_source) == before
+    assert release_fingerprint(destination) == published
+
+
+def _haploid_assignments(release: Path) -> dict[str, tuple[str, int]]:
+    rows = _slices(release)["b"]
+    assignments = {}
+    for label in ("Y", "MT"):
+        (i,) = [i for i, alid in enumerate(rows["alid"]) if alid.startswith(f"{label}:")]
+        lead = int(rows["lead"][i])
+        assert lead == i and rows["r"][i] > 0, f"{label}'s only row must be its own lead"
+        assignments[rows["alid"][i]] = (rows["alid"][lead], int(rows["r"][i]))
+    return assignments
+
+
+def _assert_reclump_ran(result: Result) -> None:
+    assert result.exit_code == 0, result.output
+    verdict = json.loads(result.stdout)["validate"]
+    assert verdict["ok"], verdict
+    findings = [f for f in verdict["findings"] if f["rule"] == "clumps.reclump"]
+    assert not findings, findings

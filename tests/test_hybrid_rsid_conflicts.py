@@ -25,7 +25,6 @@ import pytest
 from extraction_fixtures import extract_from_manifest
 from store_assertions import assert_hybrid_stores_match
 from test_hybrid_build import _hybrid_axis_rsids
-from test_hybrid_checkpoint import _assert_manifests_match
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
@@ -320,7 +319,7 @@ def _agreeing_fixture(tmp_path: Path) -> tuple[Path, Path]:
     return _manifest(tmp_path, [("upper", upper), ("lower", lower)]), _reference(tmp_path)
 
 
-def test_conflict_free_build_is_identical_under_both_policies(tmp_path):
+def test_conflict_free_build_keeps_data_identical_and_records_each_policy(tmp_path):
     manifest, reference = _agreeing_fixture(tmp_path)
     refused = tmp_path / "refuse.opengwasdb"
     dropped = tmp_path / "drop.opengwasdb"
@@ -339,7 +338,18 @@ def test_conflict_free_build_is_identical_under_both_policies(tmp_path):
     expected = {CONFLICT_ON: "rs1", AGREED: "rs3", CONFLICT_OFF: "rs4"}
     assert _hybrid_axis_rsids(refused) == expected
     assert_hybrid_stores_match(refused, dropped)
-    _assert_manifests_match(refused, dropped)
+    # Splice checks the policy recorded by the root build even when there were no disputes.
+    for name in ("manifest.json", "dense/manifest.json"):
+        refuse_manifest = json.loads((refused / name).read_text(encoding="utf-8"))
+        drop_manifest = json.loads((dropped / name).read_text(encoding="utf-8"))
+        refuse_manifest.pop("created_at")
+        drop_manifest.pop("created_at")
+        if name == "manifest.json":
+            refuse_inputs = refuse_manifest["provenance"]["build_inputs"]
+            drop_inputs = drop_manifest["provenance"]["build_inputs"]
+            assert refuse_inputs.pop("rsid_conflict_policy") == "refuse"
+            assert drop_inputs.pop("rsid_conflict_policy") == "drop"
+        assert refuse_manifest == drop_manifest, name
     for name in ("variant_rsid_bytes.npy", "variant_rsid_rows.npy"):
         assert (refused / name).read_bytes() == (dropped / name).read_bytes(), name
 
@@ -499,6 +509,61 @@ class TestCheckpointedConflicts:
 
         assert resumed.rsid_conflicts == plain.rsid_conflicts
         assert _hybrid_axis_rsids(store) == _hybrid_axis_rsids(plain_store)
+
+    def test_resume_after_the_fold_keeps_the_variants_its_disputes_reached(
+        self, tmp_path, monkeypatch
+    ):
+        """`build_inputs.rsid_disputes` names the variants a disputed key reached, which a
+        splice withholds a name at (ADR 0112 §7): a run resumed after the fold harvests
+        nothing again, so the checkpoint keeps them, or the disputed blank would read as
+        an ordinary one."""
+        manifest, reference = _conflict_fixture(tmp_path, CONFLICT_ON)
+        plain_store = tmp_path / "plain.opengwasdb"
+        _build(manifest, reference, plain_store, on_rsid_conflict="drop")
+        store = tmp_path / "resumed.opengwasdb"
+        _crash_after_the_fold(monkeypatch, manifest, reference, store, on_rsid_conflict="drop")
+
+        _build(manifest, reference, store, on_rsid_conflict="drop", checkpoint=True, resume=True)
+
+        def disputes(release: Path) -> dict:
+            manifest = json.loads((release / "manifest.json").read_text())
+            return manifest["provenance"]["build_inputs"]["rsid_disputes"]
+
+        assert disputes(plain_store) == {"n_keys": 1, "alids": [CONFLICT_ON]}
+        assert disputes(store) == disputes(plain_store)
+
+    def test_a_counted_dispute_without_its_variants_is_refused_before_staging(
+        self, tmp_path, monkeypatch
+    ):
+        """The checkpoint counted a disputed key and lost the variants it reached: refused
+        before the staged release is adopted (#522 fix round 2, 2)."""
+        from opengwasdb.store.open import OpenGWASDBStore
+
+        manifest, reference = _conflict_fixture(tmp_path, CONFLICT_ON)
+        store = tmp_path / "resumed.opengwasdb"
+        _crash_after_the_fold(monkeypatch, manifest, reference, store, on_rsid_conflict="drop")
+        (checkpoint_dir_for(store) / "rsid_disputed.json").unlink()
+
+        def staged(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("the staged release was adopted before the refusal")
+
+        monkeypatch.setattr(OpenGWASDBStore, "staging", staged)
+        with pytest.raises(FileNotFoundError, match=r"counted 1 disputed rsid key"):
+            _build(manifest, reference, store, on_rsid_conflict="drop", checkpoint=True,
+                   resume=True)
+
+    @pytest.mark.parametrize("record", [{"alids": []}, {"alids": "1:100000:A:G"}])
+    def test_a_torn_dispute_record_is_refused(self, tmp_path, monkeypatch, record):
+        """The count says a disputed key reached one stored variant: a record holding none,
+        or not a list of ALIDs at all, is refused, never read as no dispute or as a set of
+        characters (#522 fix round 3, 1)."""
+        manifest, reference = _conflict_fixture(tmp_path, CONFLICT_ON)
+        store = tmp_path / "resumed.opengwasdb"
+        _crash_after_the_fold(monkeypatch, manifest, reference, store, on_rsid_conflict="drop")
+        write_json(checkpoint_dir_for(store) / "rsid_disputed.json", record)
+        with pytest.raises(FileNotFoundError, match=r"rsid_disputed\.json"):
+            _build(manifest, reference, store, on_rsid_conflict="drop", checkpoint=True,
+                   resume=True)
 
     def test_resume_under_a_different_policy_is_refused(self, tmp_path, monkeypatch):
         manifest, reference = _conflict_fixture(tmp_path, CONFLICT_OFF)

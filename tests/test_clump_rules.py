@@ -18,9 +18,11 @@ import zarr
 from clump_stores import LD_STORE, Record, Row, _batch, copied, panel_rows, set_ancestry
 from dense_sources import build_dense_from_records
 
-from opengwasdb.clumps import ABSENT, clump_store
+from opengwasdb.clumps import ABSENT, ClumpRefusal, clump_store
 from opengwasdb.model.analyses import write_analysis_columns
 from opengwasdb.store.arrays import create_array, open_group
+from opengwasdb.store.collisions import COLLIDED_FILENAME, COLLISIONS, CollisionRecord
+from opengwasdb.store.open import COLLISION_RECORD_FORMAT_VERSION
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.validation import validate_store
@@ -81,6 +83,34 @@ def _set_counts(store: Path, analysis_id: str, n_loci: str) -> None:
 
 
 # ── a clean Store passes ─────────────────────────────────────────────────────
+
+
+def test_clumps_on_a_hybrid_with_a_collision_record(
+    clump_seeds: dict[str, Path], tmp_path: Path
+) -> None:
+    store = copied(clump_seeds["hybrid"], tmp_path)
+    manifest_path = store / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["format_version"] = COLLISION_RECORD_FORMAT_VERSION
+    record = CollisionRecord.of([])
+    manifest["provenance"].setdefault("build_inputs", {})[COLLISIONS] = record.entry()
+    manifest_path.write_text(json.dumps(manifest))
+    record.write(store)
+
+    result = clump_store(store, EUR)
+    assert result.n_loci_5e8 is not None and result.n_loci_5e8 > 0
+    assert not _failed(store, EUR)
+    stamp_and_envelope = ["manifest.format_stamp", "envelope.closed"]
+    assert validate_store(store, rules=stamp_and_envelope).ok
+
+    (store / COLLIDED_FILENAME).unlink()
+    # The collision rule, not the stamp rule, reports a missing record file (spec §2c).
+    fault = validate_store(store, rules=[*stamp_and_envelope, "variant_table.collisions_recorded"])
+    assert any(COLLIDED_FILENAME in error for error in fault.errors)
+    before = manifest_path.read_bytes()
+    with pytest.raises(ClumpRefusal, match=COLLIDED_FILENAME):
+        clump_store(store, EUR)
+    assert manifest_path.read_bytes() == before
 
 
 @pytest.mark.parametrize("name", ["completed", "hybrid"])

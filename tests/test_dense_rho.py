@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import json
 import math
 import shutil
 
 import numpy as np
 import pytest
-import zarr
+from completion_state import declare_reference_completed
 from conftest import SOURCE_HEADER
 from dense_sources import build_dense_fixture, build_dense_from_records
 from typer.testing import CliRunner
@@ -481,14 +480,7 @@ def test_a_rho_group_whose_arrays_do_not_pair_up_is_refused_and_writes_nothing(t
 def test_a_completed_release_without_its_imputed_mask_is_refused(rho_store_path):
     """Read without its mask, a Reference-Completed grid's imputed Z would pass for
     observed (spec §15): the build reads through the Association Reader, which refuses it."""
-    manifest_path = rho_store_path / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["completion_state"] = "reference_completed"
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-    # The store records its state too, and a reader refuses the two disagreeing (ogquery#13).
-    zarr.open_group(str(rho_store_path / "data.zarr"), mode="r+").attrs[
-        "completion_state"
-    ] = "reference_completed"
+    declare_reference_completed(rho_store_path)
     assert "imputed" not in open_store(rho_store_path).arrays()
 
     with pytest.raises(ValueError, match="imputed mask"):

@@ -69,6 +69,7 @@ from opengwasdb.store.open import (
     INDEX_FILENAME,
     OpenGWASDBStore,
     connect_index,
+    format_version_for,
     open_store,
     ships_index,
 )
@@ -83,7 +84,6 @@ from opengwasdb.store_reader.format import (
     UnsupportedFormatVersion,
     carries_alid_sidecar,
     check_format_version,
-    format_version_for,
 )
 from opengwasdb.store_reader.hybrid import (
     check_dense_to_shared,
@@ -556,14 +556,40 @@ def _write_provenance_index(context: RewriteContext) -> None:
             continue
         with ReleaseIndex(component.path) as index:
             schema, rows = index.completion_quality_copy()
-        staged_index = context.staged / component.relative / INDEX_FILENAME
-        with closing(connect_index(staged_index)) as staged:
-            for sql in schema:
-                staged.execute(sql)
-            if rows:
-                marks = ", ".join("?" * len(rows[0]))
-                staged.executemany(f"INSERT INTO completion_quality VALUES ({marks})", rows)
-            staged.commit()
+        write_completion_quality(context.staged / component.relative / INDEX_FILENAME, schema, rows)
+
+
+#: `write_completion_quality`'s `edit`: the table's column names and the rows read, to the
+#: rows written.
+QualityEdit = Callable[[list[str], list[tuple[Any, ...]]], list[tuple[Any, ...]]]
+
+
+def write_completion_quality(
+    index: Path,
+    schema: list[str],
+    rows: list[tuple[Any, ...]],
+    *,
+    edit: QualityEdit | None = None,
+) -> tuple[list[str], list[tuple[Any, ...]]]:
+    """Create `completion_quality` in the staged `index.sqlite` at `index` from `schema`
+    (`ReleaseIndex.completion_quality_copy`) and insert `rows`, passed through `edit` when
+    given: a splice renumbers them (#521). Returns the column names and the rows written.
+
+    The one writer of a copied `completion_quality`, shared by the rewrite and splice.
+    """
+    with closing(connect_index(index)) as staged:
+        for sql in schema:
+            staged.execute(sql)
+        columns = [
+            str(row[1]) for row in staged.execute("PRAGMA table_info(completion_quality)")
+        ]
+        if edit is not None:
+            rows = edit(columns, rows)
+        if rows:
+            marks = ", ".join("?" * len(rows[0]))
+            staged.executemany(f"INSERT INTO completion_quality VALUES ({marks})", rows)
+        staged.commit()
+    return columns, rows
 
 
 def _tiers_storing_p(component: Component) -> Iterator[tuple[str, Any, list[str]]]:
@@ -811,7 +837,7 @@ def rewrite_release(
         )
         started = time.perf_counter()
         left_out = _left_out(components, steps)
-        _copy_release(source, staged.path, left_out)
+        copy_release(source, staged.path, left_out)
         _log_phase(f"copied the source release, leaving out {len(left_out)} path(s)", started)
         for step in steps:
             started = time.perf_counter()
@@ -983,18 +1009,18 @@ def _left_out_within(name: str, left_out: frozenset[Path]) -> frozenset[Path]:
     )
 
 
-def _copy_release(source: Path, staged: Path, left_out: frozenset[Path] = frozenset()) -> None:
+def copy_release(source: Path, staged: Path, left_out: frozenset[Path] = frozenset()) -> None:
     """Copy every entry but `left_out` (paths relative to `source`); a reflink where the
     filesystem can share the blocks. A directory holding a left-out path is recreated,
     its entries copied one by one and then its mode and times, as `cp -a` does; every
-    other entry is copied whole."""
+    other entry is copied whole. A splice stages its copy with it too (ADR 0112 §1)."""
     staged.mkdir(parents=True, exist_ok=True)
     for entry in sorted(source.iterdir()):
         if Path(entry.name) in left_out:
             continue
         nested = _left_out_within(entry.name, left_out)
         if nested and entry.is_dir() and not entry.is_symlink():
-            _copy_release(entry, staged / entry.name, nested)
+            copy_release(entry, staged / entry.name, nested)
             shutil.copystat(entry, staged / entry.name)
         else:
             copy_path(entry, staged / entry.name)
@@ -1039,12 +1065,10 @@ def _stamp(
     validator rule name (`legacy_conversion.stamped`).
     """
     commit = installed_commit()
-    for path in manifest_paths(context.staged):
-        data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+
+    def edit(_path: Path, data: dict[str, Any]) -> None:
         source_release_id = str(data["release_id"])
         source_version = str(data["format_version"])
-        data["release_id"] = context.release_id
-        data["created_at"] = now
         data["format_version"] = _stamped_format_version(data)
         if plan is not None:
             from opengwasdb.store.legacy_conversion import stamped
@@ -1067,6 +1091,24 @@ def _stamp(
                 "note": _REWRITE_NOTE if plan is None else _CONVERSION_NOTE,
             },
         }
+
+    stamp_manifests(context.staged, context.release_id, now, edit)
+
+
+def stamp_manifests(
+    release: Path, release_id: str, now: str, edit: Callable[[Path, dict[str, Any]], None]
+) -> None:
+    """Stamp every manifest of the staged `release` as one new release: `edit` each, as
+    read, then give it `release_id` and `created_at` `now`, and write it back.
+
+    Every manifest gets the same `release_id`, so a Hybrid's nested Dense Component still
+    names the release that nests it. Shared by the rewrite and splice (#521).
+    """
+    for path in manifest_paths(release):
+        data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        edit(path, data)
+        data["release_id"] = release_id
+        data["created_at"] = now
         path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
@@ -1114,5 +1156,8 @@ __all__ = [
     "RewriteError",
     "RewriteStep",
     "RewriteVerificationError",
+    "copy_release",
     "rewrite_release",
+    "stamp_manifests",
+    "write_completion_quality",
 ]
