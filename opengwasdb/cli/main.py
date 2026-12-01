@@ -611,7 +611,9 @@ _CLUMP_LD_STORE_OPTION = typer.Option(..., "--ld-store", help=_LD_STORE_HELP)
 _LD_STORE_Y_HELP = (
     "ANCESTRY=PATH: the Y Store (a males-only LD Store or Genotype Store of chromosome Y) the Y "
     "rows of the Analyses whose assigned_ancestry is ANCESTRY are clumped against; ANCESTRY "
-    "must also have an --ld-store (ADR 0109). Without one, their Y rows are marked absent."
+    "must also have an --ld-store (ADR 0109). Without one, their Y rows are marked absent. Not "
+    "needed when ANCESTRY's --ld-store is a Genotype Store of format 0.3.0 holding Y: its Y rows "
+    "are clumped against it (ADR 0113)."
 )
 _LD_STORE_Y_OPTION = typer.Option(None, "--ld-store-y", help=_LD_STORE_Y_HELP)
 # An ancestry's MT Store, the LD or Genotype Store of MT alone built from MT's own keep (the
@@ -620,7 +622,8 @@ _LD_STORE_MT_HELP = (
     "ANCESTRY=PATH: the MT Store (an LD Store or Genotype Store of chromosome MT alone, of either "
     "sex) the MT rows of the Analyses whose assigned_ancestry is ANCESTRY are clumped against; "
     "ANCESTRY must also have an --ld-store (ADR 0109). Without one, their MT rows are marked "
-    "absent."
+    "absent. Not needed when ANCESTRY's --ld-store is a Genotype Store of format 0.3.0 holding "
+    "MT: its MT rows are clumped against it (ADR 0113)."
 )
 _LD_STORE_MT_OPTION = typer.Option(None, "--ld-store-mt", help=_LD_STORE_MT_HELP)
 _VALIDATE_SEED_OPTION = typer.Option(
