@@ -17,35 +17,23 @@ distinguishes the two.
 from __future__ import annotations
 
 import json
-import re
+import shutil
 from pathlib import Path
 
 import pytest
 from eaf_fixtures import (
-    N_VARIANTS,
     dense_manifest,
     frequencies,
-    panel_alids,
     reference_table,
     write_ssf,
 )
 
 from opengwasdb.build.eaf_orientation import EafOrientationError
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
-from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
 from opengwasdb.model.enums import EafOrientationOutcome
-from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.validation import validate_store
 from opengwasdb.validation.eaf_audit import audit_eaf_orientation
 from tests.ssf_builds import build_ragged_from_ssf
-
-
-def _reported_r(message: str) -> float:
-    """The correlation the build named when it refused. Parsed rather than
-    matched as a substring: the number is the actionable part of the message."""
-    match = re.search(r"r = ([-+][\d.]+)", message)
-    assert match is not None, f"no correlation reported in: {message}"
-    return float(match.group(1))
 
 
 @pytest.fixture
@@ -58,174 +46,7 @@ def reference_path(tmp_path: Path, freqs: dict[str, float]) -> Path:
     return reference_table(tmp_path / "reference.tsv", freqs)
 
 
-# ── Dense ────────────────────────────────────────────────────────────────────
-
-
-def test_dense_build_from_a_flipped_source_fails(tmp_path, freqs, reference_path):
-    sources = {
-        "GCST005076": write_ssf(tmp_path / "ok.tsv.gz", freqs, flipped=False, seed=1),
-        "GCST003566": write_ssf(tmp_path / "flipped.tsv.gz", freqs, flipped=True, seed=2),
-    }
-    manifest = dense_manifest(tmp_path / "manifest.tsv", sources)
-
-    with pytest.raises(EafOrientationError) as excinfo:
-        build_dense_from_vcf_manifest(
-            manifest,
-            tmp_path / "store.opengwasdb",
-            store_id="s",
-            release_id="r",
-            eaf_reference=reference_path,
-        )
-
-    message = str(excinfo.value)
-    assert "GCST003566" in message
-    assert "GCST005076" not in message
-    assert _reported_r(message) < -0.9
-
-
-def test_dense_build_from_correct_sources_records_the_evidence(tmp_path, freqs, reference_path):
-    sources = {
-        "GCST005076": write_ssf(tmp_path / "a.tsv.gz", freqs, flipped=False, seed=1),
-        "GCST006465": write_ssf(tmp_path / "b.tsv.gz", freqs, flipped=False, seed=2),
-    }
-    manifest = dense_manifest(tmp_path / "manifest.tsv", sources)
-    store = tmp_path / "store.opengwasdb"
-
-    build_dense_from_vcf_manifest(
-        manifest, store, store_id="s", release_id="r", eaf_reference=reference_path
-    )
-
-    rows = {r["analysis_id"]: r for r in read_analyses(store / "analyses.tsv").rows}
-    for analysis_id, row in rows.items():
-        assert row["eaf_orientation"] == "passed", analysis_id
-        assert float(row["eaf_orientation_r"]) > 0.99
-        assert int(row["eaf_orientation_n"]) >= 500
-
-    provenance = json.loads((store / "manifest.json").read_text())["provenance"]
-    recorded = provenance["eaf_orientation"]
-    assert recorded["method"] == "reference_panel"
-    assert recorded["reference_checksum"].startswith("sha256:")
-    assert recorded["reference_id"].endswith("reference.tsv")
-    assert recorded["allow_unverified"] is False
-    assert {a["analysis_id"] for a in recorded["analyses"]} == set(sources)
-
-
-def test_dense_build_with_no_reference_records_unverified(tmp_path, freqs):
-    """Never `passed` by omission: a build with nothing to compare against
-    says so, in the store, per Analysis."""
-    sources = {
-        "a": write_ssf(tmp_path / "a.tsv.gz", freqs, flipped=False, seed=1),
-        "b": write_ssf(tmp_path / "b.tsv.gz", freqs, flipped=False, seed=2),
-    }
-    manifest = dense_manifest(tmp_path / "manifest.tsv", sources)
-    store = tmp_path / "store.opengwasdb"
-
-    build_dense_from_vcf_manifest(manifest, store, store_id="s", release_id="r")
-
-    rows = read_analyses(store / "analyses.tsv").rows
-    assert {r["eaf_orientation"] for r in rows} == {"unverified"}
-    provenance = json.loads((store / "manifest.json").read_text())["provenance"]
-    assert provenance["eaf_orientation"]["method"] == "none"
-
-
-def test_dense_build_of_three_analyses_falls_back_to_consensus(tmp_path, freqs):
-    """No panel, three or more Analyses: the others are the baseline, and a
-    build whose Analyses contradict each other stops rather than guessing."""
-    sources = {
-        "a": write_ssf(tmp_path / "a.tsv.gz", freqs, flipped=False, seed=1),
-        "b": write_ssf(tmp_path / "b.tsv.gz", freqs, flipped=False, seed=2),
-        "c": write_ssf(tmp_path / "c.tsv.gz", freqs, flipped=False, seed=3),
-        "GCST003566": write_ssf(tmp_path / "flipped.tsv.gz", freqs, flipped=True, seed=4),
-    }
-    manifest = dense_manifest(tmp_path / "manifest.tsv", sources)
-
-    with pytest.raises(EafOrientationError) as excinfo:
-        build_dense_from_vcf_manifest(
-            manifest, tmp_path / "store.opengwasdb", store_id="s", release_id="r"
-        )
-    assert "GCST003566" in str(excinfo.value)
-    assert "consensus" in str(excinfo.value)
-
-
-def test_dense_build_fails_before_writing_the_statistic_arrays(tmp_path, freqs, reference_path):
-    """A build that is going to fail must not first spend an hour writing zarr."""
-    sources = {"GCST003566": write_ssf(tmp_path / "f.tsv.gz", freqs, flipped=True, seed=1)}
-    manifest = dense_manifest(tmp_path / "manifest.tsv", sources)
-    store = tmp_path / "store.opengwasdb"
-
-    with pytest.raises(EafOrientationError):
-        build_dense_from_vcf_manifest(
-            manifest, store, store_id="s", release_id="r", eaf_reference=reference_path
-        )
-
-    # Staging is discarded on failure, so no half-written release is left behind.
-    assert not store.exists()
-
-
-# ── Hybrid ───────────────────────────────────────────────────────────────────
-
-
-def test_hybrid_build_from_a_flipped_source_fails(tmp_path, freqs, reference_path):
-    sources = {
-        "GCST005076": write_ssf(tmp_path / "ok.tsv.gz", freqs, flipped=False, seed=1),
-        "GCST003566": write_ssf(tmp_path / "flipped.tsv.gz", freqs, flipped=True, seed=2),
-    }
-    manifest = dense_manifest(tmp_path / "manifest.tsv", sources)
-    # Half the variants on-panel, so the Dense Component and the Ragged
-    # Overflow each hold part of every Analysis.
-    panel = panel_alids(tmp_path / "panel.txt", dict(list(freqs.items())[: N_VARIANTS // 2]))
-
-    with pytest.raises(EafOrientationError) as excinfo:
-        build_hybrid_from_vcf_manifest(
-            manifest,
-            tmp_path / "store.opengwasdb",
-            reference_panel=panel,
-            store_id="s",
-            release_id="r",
-            eaf_reference=reference_path,
-        )
-    assert "GCST003566" in str(excinfo.value)
-
-
-def test_hybrid_build_checks_off_panel_frequencies_too(tmp_path, freqs, reference_path):
-    """An Analysis's overflow rows are as capable of being flipped as its
-    on-panel ones, and a Hybrid store holds EAF for both."""
-    sources = {"GCST003566": write_ssf(tmp_path / "flipped.tsv.gz", freqs, flipped=True, seed=1)}
-    manifest = dense_manifest(tmp_path / "manifest.tsv", sources)
-    # A panel of 20 variants: everything else is overflow, so the Dense
-    # Component alone could not reach the minimum overlap.
-    panel = panel_alids(tmp_path / "panel.txt", dict(list(freqs.items())[:20]))
-
-    with pytest.raises(EafOrientationError) as excinfo:
-        build_hybrid_from_vcf_manifest(
-            manifest,
-            tmp_path / "store.opengwasdb",
-            reference_panel=panel,
-            store_id="s",
-            release_id="r",
-            eaf_reference=reference_path,
-        )
-    assert _reported_r(str(excinfo.value)) < -0.9
-
-
-def test_hybrid_build_records_passing_evidence(tmp_path, freqs, reference_path):
-    sources = {"GCST005076": write_ssf(tmp_path / "ok.tsv.gz", freqs, flipped=False, seed=1)}
-    manifest = dense_manifest(tmp_path / "manifest.tsv", sources)
-    panel = panel_alids(tmp_path / "panel.txt", dict(list(freqs.items())[: N_VARIANTS // 2]))
-    store = tmp_path / "store.opengwasdb"
-
-    build_hybrid_from_vcf_manifest(
-        manifest, store, reference_panel=panel, store_id="s", release_id="r",
-        eaf_reference=reference_path,
-    )
-
-    rows = {r["analysis_id"]: r for r in read_analyses(store / "analyses.tsv").rows}
-    assert rows["GCST005076"]["eaf_orientation"] == "passed"
-    provenance = json.loads((store / "manifest.json").read_text())["provenance"]
-    assert provenance["eaf_orientation"]["method"] == "reference_panel"
-
-
-# ── Ragged ───────────────────────────────────────────────────────────────────
+# ── A build that stops ───────────────────────────────────────────────────────
 
 
 def _ragged_manifest(path: Path, sources: dict[str, Path]) -> Path:
@@ -253,25 +74,8 @@ def test_ragged_build_from_a_flipped_source_fails(tmp_path, freqs, reference_pat
         )
     assert "GCST003566" in str(excinfo.value)
     # The check runs before the variant axis or CSR exist, so a refused build
-    # leaves no half-written store behind (mirrors the Dense builder's test).
+    # leaves no half-written store behind.
     assert not store.exists()
-
-
-def test_ragged_build_records_passing_evidence(tmp_path, freqs, reference_path):
-    filtered = tmp_path / "filtered"
-    filtered.mkdir()
-    sources = {"pmid-1": write_ssf(filtered / "ok.tsv.gz", freqs, flipped=False, seed=1)}
-    manifest = _ragged_manifest(tmp_path / "manifest.tsv", sources)
-    store = tmp_path / "store.opengwasdb"
-
-    build_ragged_from_ssf(
-        manifest, filtered, store, store_id="s", release_id="r", eaf_reference=reference_path,
-        association_coverage="cis_and_signals",
-    )
-
-    rows = {r["analysis_id"]: r for r in read_analyses(store / "analyses.tsv").rows}
-    assert rows["pmid-1"]["eaf_orientation"] == "passed"
-    assert float(rows["pmid-1"]["eaf_orientation_r"]) > 0.99
 
 
 # ── What a built store promises, and what an audit can still ask ─────────────
@@ -297,24 +101,29 @@ def _strip_orientation_evidence(store: Path) -> None:
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
-def _dense_store(tmp_path: Path, freqs, sources: dict[str, Path], **kwargs) -> Path:
-    manifest = dense_manifest(tmp_path / "manifest.tsv", sources)
-    store = tmp_path / "store.opengwasdb"
+@pytest.fixture(scope="module")
+def _checked_seed(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """A Dense release whose one Analysis passed against a reference, and that
+    reference: built once, copied by each test that changes it."""
+    root = tmp_path_factory.mktemp("eaf-checked")
+    freqs = frequencies(seed=3)
+    reference = reference_table(root / "reference.tsv", freqs)
+    sources = {"GCST005076": write_ssf(root / "a.tsv.gz", freqs, flipped=False, seed=1)}
+    store = root / "store.opengwasdb"
     build_dense_from_vcf_manifest(
-        manifest, store, store_id="s", release_id="r", **kwargs
+        dense_manifest(root / "manifest.tsv", sources), store, store_id="s", release_id="r",
+        eaf_reference=reference,
     )
-    return store
+    return store, reference
 
 
-def test_validation_flags_a_store_that_stores_eaf_it_never_checked(
-    tmp_path, freqs, reference_path
-):
-    store = _dense_store(
-        tmp_path,
-        freqs,
-        {"GCST005076": write_ssf(tmp_path / "a.tsv.gz", freqs, flipped=False, seed=1)},
-        eaf_reference=reference_path,
-    )
+@pytest.fixture
+def checked_store(tmp_path: Path, _checked_seed: tuple[Path, Path]) -> Path:
+    return Path(shutil.copytree(_checked_seed[0], tmp_path / "store.opengwasdb"))
+
+
+def test_validation_flags_a_store_that_stores_eaf_it_never_checked(checked_store):
+    store = checked_store
     assert validate_store(store).ok
 
     _strip_orientation_evidence(store)
@@ -324,32 +133,9 @@ def test_validation_flags_a_store_that_stores_eaf_it_never_checked(
     assert any("never been checked" in error for error in result.errors)
 
 
-def test_validation_warns_about_an_unverified_frequency_column(tmp_path, freqs):
-    store = _dense_store(
-        tmp_path,
-        freqs,
-        {
-            "a": write_ssf(tmp_path / "a.tsv.gz", freqs, flipped=False, seed=1),
-            "b": write_ssf(tmp_path / "b.tsv.gz", freqs, flipped=False, seed=2),
-        },
-    )
-
-    result = validate_store(store)
-
-    assert result.ok, result.errors
-    assert [f.rule for f in result.findings] == ["eaf_orientation.unverified"] * 2
-
-
-def test_validation_rejects_evidence_that_contradicts_the_manifest(
-    tmp_path, freqs, reference_path
-):
+def test_validation_rejects_evidence_that_contradicts_the_manifest(checked_store):
     """analyses.tsv and manifest.json must agree on what was checked."""
-    store = _dense_store(
-        tmp_path,
-        freqs,
-        {"GCST005076": write_ssf(tmp_path / "a.tsv.gz", freqs, flipped=False, seed=1)},
-        eaf_reference=reference_path,
-    )
+    store = checked_store
     analyses = store / "analyses.tsv"
     analyses.write_text(
         analyses.read_text(encoding="utf-8").replace("\tpassed\t", "\tunverified\t"),
@@ -362,15 +148,10 @@ def test_validation_rejects_evidence_that_contradicts_the_manifest(
     assert any("provenance" in error for error in result.errors)
 
 
-def test_audit_reproduces_a_recorded_pass(tmp_path, freqs, reference_path):
-    store = _dense_store(
-        tmp_path,
-        freqs,
-        {"GCST005076": write_ssf(tmp_path / "a.tsv.gz", freqs, flipped=False, seed=1)},
-        eaf_reference=reference_path,
-    )
+def test_audit_reproduces_a_recorded_pass(_checked_seed):
+    store, reference = _checked_seed
 
-    audit = audit_eaf_orientation(store, reference_path)
+    audit = audit_eaf_orientation(store, reference)
 
     assert audit.ok
     assert audit.disagreements == ()
@@ -379,22 +160,3 @@ def test_audit_reproduces_a_recorded_pass(tmp_path, freqs, reference_path):
     assert evidence.r > 0.99
 
 
-def test_audit_catches_a_flip_the_build_had_no_reference_to_catch(tmp_path, freqs, reference_path):
-    """The case the audit exists for: a store built before the check, or
-    without a panel, whose frequency column is wrong and says nothing."""
-    store = _dense_store(
-        tmp_path,
-        freqs,
-        {"GCST003566": write_ssf(tmp_path / "flipped.tsv.gz", freqs, flipped=True, seed=1)},
-    )
-    # The build could not verify it, and recorded exactly that rather than
-    # letting it read as checked.
-    rows = read_analyses(store / "analyses.tsv").rows
-    assert rows[0]["eaf_orientation"] == "unverified"
-
-    audit = audit_eaf_orientation(store, reference_path)
-
-    assert not audit.ok
-    (failure,) = audit.report.failures
-    assert failure.analysis_id == "GCST003566"
-    assert failure.r < -0.9

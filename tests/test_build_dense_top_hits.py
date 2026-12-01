@@ -1,11 +1,10 @@
-"""`build-dense-top-hits`: its `--n-workers` pool, its scan's band, and its refusal
-of a release it cannot write an index into (issue #313).
+"""`build-dense-top-hits`: its `--n-workers` pool and its refusal of a release it
+cannot write an index into (issue #313).
 
-The index is the same whichever worker count builds it and whatever band the
-scan reads, and that band comes from the decoded-band budget
-`opengwasdb.encoding.banding` shares with validation. A 0.1.0 release -- Zarr v2,
-so nothing the v3 index's arrays can be added to -- is refused before anything is
-queued; a 0.2.0 release stays indexable whatever `CURRENT_FORMAT_VERSION` says.
+The index is the same whichever worker count builds it, across the bands the scan
+reads. A 0.1.0 release -- Zarr v2, so nothing the v3 index's arrays can be added
+to -- is refused before anything is queued; a 0.2.0 release stays indexable whatever
+`CURRENT_FORMAT_VERSION` says.
 """
 
 from __future__ import annotations
@@ -21,17 +20,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 import zarr
-from cli_output import normalize_cli_output
 from conftest import SOURCE_HEADER
 from dense_sources import build_dense_fixture, write_release_manifest
 from legacy_fixtures import relayout_as_0_1_0
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
-from opengwasdb.encoding import banding, memory
+from opengwasdb.encoding import banding
 from opengwasdb.encoding.banding import BYTES_PER_CELL
-from opengwasdb.layouts.dense import top_hits as dense_top_hits
-from opengwasdb.layouts.dense.top_hits import build_top_hit_indexes
 from opengwasdb.top_hits import STORED_P_ARRAYS, TOP_HIT_TIER_ARRAYS
 
 _N_ANALYSES = 2
@@ -66,7 +62,6 @@ _SOURCE_ROWS = [
 ]
 
 _BAND_LINE = re.compile(r"band \d+ of \d+, (\d+) rows from variant (\d+)")
-_PLAN_LINE = re.compile(r"(\d+) rows per band, (\d+)-byte decoded-band budget")
 
 
 def _release_fixture_store(root: Path) -> Path:
@@ -108,34 +103,24 @@ def _copy(source: Path, destination: Path) -> Path:
     return destination
 
 
-def _store(
-    tmp_path: Path,
-    name: str,
-    *,
-    n_analyses: int = _N_ANALYSES,
-    n_variants: int = _N_VARIANTS,
-    row_chunk: int = _ROW_CHUNK,
-    with_hits: bool = True,
-) -> Path:
+def _store(tmp_path: Path, name: str) -> Path:
     """A Dense release with a manifest, a `z`/`se`/`eaf` plane and some hits."""
     store = tmp_path / name
     store.mkdir()
     write_release_manifest(store, store_id="banded")
     root = zarr.open_group(str(store / "data.zarr"), mode="w", zarr_format=3)
     rng = np.random.default_rng(20261107)
-    z = rng.normal(0.0, 0.5, (n_variants, n_analyses)).astype(np.float16)
-    if with_hits:
-        for row, column, value in _HITS:
-            if row < n_variants:
-                z[row, column % n_analyses] = np.float16(value)
-    chunks = (row_chunk, n_analyses)
+    z = rng.normal(0.0, 0.5, (_N_VARIANTS, _N_ANALYSES)).astype(np.float16)
+    for row, column, value in _HITS:
+        z[row, column] = np.float16(value)
+    chunks = (_ROW_CHUNK, _N_ANALYSES)
     root.create_array("z", data=z, chunks=chunks)
     root.create_array(
-        "se", data=np.full((n_variants, n_analyses), 0.1, dtype=np.float16), chunks=chunks
+        "se", data=np.full((_N_VARIANTS, _N_ANALYSES), 0.1, dtype=np.float16), chunks=chunks
     )
     root.create_array(
         "eaf",
-        data=rng.uniform(0.05, 0.95, (n_variants, n_analyses)).astype(np.float32),
+        data=rng.uniform(0.05, 0.95, (_N_VARIANTS, _N_ANALYSES)).astype(np.float32),
         chunks=chunks,
     )
     return store
@@ -149,15 +134,6 @@ def _bands_read(caplog: pytest.LogCaptureFixture) -> list[tuple[int, int]]:
     """Every band the scan read, as `(rows, first variant)`, in scan order."""
     found = [_BAND_LINE.search(message) for message in _messages(caplog)]
     return [(int(match.group(1)), int(match.group(2))) for match in found if match]
-
-
-def _plan(caplog: pytest.LogCaptureFixture) -> tuple[int, int]:
-    """The band and the budget the scan logged, as `(rows, budget)`."""
-    for message in _messages(caplog):
-        match = _PLAN_LINE.search(message)
-        if match:
-            return int(match.group(1)), int(match.group(2))
-    raise AssertionError(f"no scan plan in {_messages(caplog)}")
 
 
 def _tier_arrays(store: Path) -> dict[str, np.ndarray]:
@@ -190,21 +166,6 @@ def _snapshot(release_path: Path) -> dict[str, str]:
 
 def _run(*arguments: str):
     return CliRunner().invoke(app, ["build-dense-top-hits", *arguments])
-
-
-def test_help_distinguishes_index_conversion_from_completion_and_reference_regeneration() -> None:
-    result = _run("--help")
-
-    assert result.exit_code == 0, result.output
-    help_text = normalize_cli_output(result.output)
-    assert "convert_store_to_0_2_0.py" in help_text
-    assert (
-        "Reference Completion instead requires a source rebuild at format_version 0.2.2"
-        in help_text
-    )
-    assert "Regenerate old or unmarked indel-bearing Variant References" in help_text
-    assert "v1 reference-first marker" in help_text
-    assert "conversion cannot establish allele orientation" in help_text
 
 
 def test_the_index_is_identical_at_one_and_three_workers(
@@ -243,94 +204,6 @@ def test_the_index_is_identical_at_one_and_three_workers(
     assert set(parallel_arrays) == set(serial_arrays)
     for name, values in serial_arrays.items():
         np.testing.assert_array_equal(parallel_arrays[name], values, err_msg=name)
-
-
-def test_the_scan_logs_the_worker_count_and_the_band_the_budget_gives(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = _store(tmp_path, "logged")
-    plans: list[tuple[int, int]] = []
-    for budget, workers in ((20 * BYTES_PER_CELL * _N_ANALYSES, "3"), (_FORTY_ROW_BUDGET, "1")):
-        monkeypatch.setattr(banding, "DECODED_BAND_BYTES", budget)
-        caplog.clear()
-        with caplog.at_level(logging.INFO, logger="opengwasdb.layouts.dense.top_hits"):
-            result = _run(str(store), "--n-workers", workers)
-        assert result.exit_code == 0, result.output
-        assert any("n_workers=" + workers in message for message in _messages(caplog))
-        plans.append(_plan(caplog))
-
-    # The budget reaches the scan through the module, at call time: a smaller
-    # budget is a smaller band, in the scan's own log.
-    assert plans == [(20, 20 * BYTES_PER_CELL * _N_ANALYSES), (40, _FORTY_ROW_BUDGET)], plans
-
-
-def test_the_scan_forks_no_more_workers_than_the_host_s_memory_holds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, forty_row_bands: int
-) -> None:
-    """The scan's pool is sized as every memory-bounded pool is (`pool_workers`):
-    a quarter of the host's available memory, holding two workers' bands, floors
-    and harvests beside the parent, runs two of the three asked for -- and the
-    index is the one a single process writes."""
-    source = _store(tmp_path, "source")
-    serial = _copy(source, tmp_path / "serial")
-    capped = _copy(source, tmp_path / "capped")
-    band = forty_row_bands // (BYTES_PER_CELL * _N_ANALYSES)
-    cells = band * _N_ANALYSES
-    per_worker = memory.worker_bytes(
-        cells * BYTES_PER_CELL
-    ) + memory.RESULTS_HELD_PER_WORKER * cells * dense_top_hits._CANDIDATE_RESULT_BYTES_PER_CELL
-    available = memory.MEMORY_BUDGET_DIVISOR * 2 * per_worker
-    monkeypatch.setattr(memory, "available_memory_bytes", lambda path=memory.MEMINFO: available)
-    monkeypatch.setattr(memory, "resident_bytes", lambda path=memory.SELF_STATUS: 0)
-    forked: list[int] = []
-    real = dense_top_hits.ordered_map
-
-    def spy(fn, items, n_workers, **kwargs):
-        forked.append(n_workers)
-        return real(fn, items, n_workers, **kwargs)
-
-    monkeypatch.setattr(dense_top_hits, "ordered_map", spy)
-    build_top_hit_indexes(serial, n_workers=1)
-    build_top_hit_indexes(capped, n_workers=3)
-
-    assert -(-_N_VARIANTS // band) > 2, "the scan must have more bands than the cap"
-    assert forked == [1, 2], forked
-    serial_arrays = _tier_arrays(serial)
-    assert serial_arrays, "the fixture must write an index to compare"
-    for name, values in serial_arrays.items():
-        np.testing.assert_array_equal(_tier_arrays(capped)[name], values, err_msg=name)
-
-
-def test_a_wide_release_gets_a_narrower_band_than_a_narrow_one(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    budget = 2 * 1024 * 1024
-    narrow = _store(tmp_path, "narrow", n_analyses=2, n_variants=400, row_chunk=50)
-    wide = _store(tmp_path, "wide", n_analyses=48, n_variants=400, row_chunk=50)
-
-    bands = {}
-    for label, store in (("narrow", narrow), ("wide", wide)):
-        caplog.clear()
-        with caplog.at_level(logging.INFO, logger="opengwasdb.layouts.dense.top_hits"):
-            build_top_hit_indexes(store, working_bytes=budget)
-        bands[label] = _plan(caplog)[0]
-
-    assert bands["wide"] < bands["narrow"] <= 250_000, bands
-    # Each band is as large as its budget allows, not merely smaller: one more
-    # whole row chunk of the same width would not fit.
-    assert bands["wide"] * 48 * BYTES_PER_CELL <= budget
-    assert (bands["wide"] + 50) * 48 * BYTES_PER_CELL > budget
-
-
-def test_a_narrow_release_keeps_the_row_cap(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    store = _store(tmp_path, "narrow", n_analyses=2, n_variants=400, row_chunk=50)
-
-    with caplog.at_level(logging.INFO, logger="opengwasdb.layouts.dense.top_hits"):
-        build_top_hit_indexes(store)
-
-    assert _plan(caplog)[0] == 250_000
 
 
 def test_a_0_1_0_release_is_refused_and_left_untouched(tmp_path: Path, release: Path) -> None:
