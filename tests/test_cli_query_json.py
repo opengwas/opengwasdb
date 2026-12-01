@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from test_ragged_residual_completion import RaggedResidualScenario
-from typer.testing import CliRunner
+from typer.testing import CliRunner, Result
 
 import opengwasdb.cli.main as cli
 from opengwasdb.cli.main import _emit_json, app
@@ -214,3 +214,120 @@ def test_a_nan_that_escapes_the_row_mapping_stops_the_output(
     }
     with pytest.raises(ValueError, match="Out of range float values"):
         _emit_json(result)
+
+
+# --- a 0.4.0 Store: misses and aliases are reported, and rows name the CPRA (#544) ---------
+
+#: Hand-worked from `test_cpra_build_dense._ROWS` and `dbsnp_writer_table`: Analysis `a`
+#: holds 1:100003:T:C (rs10), 1:100009:G:A (no rsid), 1:100011:C:T (rs12, rs13),
+#: 1:100013:C:T (rs14); `b` holds 1:100015:C:A. dbSNP merged rs101 into rs14.
+STORED_CPRAS = {
+    "1:100003:T:C", "1:100009:G:A", "1:100011:C:T", "1:100013:C:T", "1:100015:C:A",
+}
+
+
+@pytest.fixture(scope="module")
+def cpra_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    from test_cpra_build_dense import _build
+
+    from tests.dbsnp_writer_fixtures import primary_genome
+
+    tmp = tmp_path_factory.mktemp("cpra-query")
+    store = _build(tmp, primary_genome(tmp / "grch38.bytes"))
+    manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["format_version"].startswith("0.4"), manifest["format_version"]
+    return store
+
+
+def _run(*args: str, **kwargs: object) -> Result:
+    return CliRunner().invoke(app, [*args], **kwargs)
+
+
+def _diagnostics(stderr: str) -> list[dict[str, object]]:
+    lines = [line for line in stderr.splitlines() if line.strip()]
+    return [json.loads(line) for line in lines]
+
+
+@pytest.mark.parametrize(
+    ("asked", "reason", "cpra"),
+    [
+        ("1:100020:A:C", "cpra_absent", None),  # a SNV the Store lacks, in either spelling
+        ("1:100011:T:C", "swapped_alleles", "1:100011:C:T"),  # the stored row, REF-second
+        ("rs16", "rsid_absent", None),  # in dbSNP, but at a site this Store does not hold
+        ("rs99999999999", "rsid_absent", None),  # not an rsid dbSNP has
+    ],
+)
+def test_a_miss_is_named_on_stderr_and_the_command_fails(
+    cpra_store: Path, asked: str, reason: str, cpra: str | None
+) -> None:
+    result = _run("query-phewas", str(cpra_store), asked, "--format", "json")
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "[]"
+    [miss] = _diagnostics(result.stderr)
+    assert (miss["kind"], miss["identifier"], miss["reason"], miss["cpra"]) == (
+        "variant_miss", asked, reason, cpra,
+    )
+    assert miss["variant_index"] is None or reason == "swapped_alleles"
+    text = _run("query-phewas", str(cpra_store), asked)
+    assert text.exit_code == 1
+    assert asked in text.stderr and reason in text.stderr
+
+
+def test_a_partial_miss_answers_the_rest_and_exits_zero(cpra_store: Path) -> None:
+    result = _run("query-lookup", str(cpra_store), "rs10,rs16", "a", "--format", "json")
+    assert result.exit_code == 0, result.stderr
+    assert [row["variant_index"] for row in _strict(result.stdout)] == [
+        _strict(_run("query-phewas", str(cpra_store), "rs10", "--format", "json").stdout)[0][
+            "variant_index"
+        ]
+    ]
+    [miss] = _diagnostics(result.stderr)
+    assert (miss["identifier"], miss["reason"]) == ("rs16", "rsid_absent")
+
+
+def test_a_merged_rsid_is_answered_and_reported_as_an_alias(cpra_store: Path) -> None:
+    result = _run("query-phewas", str(cpra_store), "rs101", "--format", "json")
+    assert result.exit_code == 0, result.stderr
+    rows = _strict(result.stdout)
+    assert [(row["cpra"], row["rsid"]) for row in rows] == [("1:100013:C:T", "rs14")]
+    [alias] = _diagnostics(result.stderr)
+    assert alias == {
+        "kind": "rsid_alias", "identifier": "rs101", "rsid": "rs14",
+        "release_id": alias["release_id"],
+    }
+    assert alias["release_id"] == "r1"
+
+
+def test_a_found_variant_prints_no_diagnostic(cpra_store: Path) -> None:
+    result = _run("query-phewas", str(cpra_store), "1:100003:T:C", "--format", "json")
+    assert result.exit_code == 0 and result.stderr == ""
+    assert {row["cpra"] for row in _strict(result.stdout)} == {"1:100003:T:C"}
+
+
+def test_0_4_0_tsv_names_the_cpra_and_the_rsid(cpra_store: Path) -> None:
+    result = _run("query-phewas", str(cpra_store), "1:100003:T:C")
+    assert result.exit_code == 0, result.stderr
+    header, *rows = [line.split("\t") for line in result.stdout.strip("\n").split("\n")]
+    assert header == [
+        "analysis_id", "analysis_label", "rsid", "chromosome", "position", "cpra", "ref",
+        "alt", "z", "se", "beta", "p", "eaf", "association_status",
+    ]
+    [row] = rows
+    got = dict(zip(header, row, strict=True))
+    assert (got["rsid"], got["cpra"], got["ref"], got["alt"], got["analysis_id"]) == (
+        "rs10", "1:100003:T:C", "T", "C", "a",
+    )
+    assert float(got["z"]) == pytest.approx(5.0, abs=0.05)
+    # No rsid is `.`, the Variant Table's marker, as on 0.3.0.
+    [bare] = [
+        r for r in _run("query-phewas", str(cpra_store), "1:100009:G:A").stdout.splitlines()[1:]
+    ]
+    assert bare.split("\t")[2] == "."
+
+
+def test_0_4_0_json_rows_carry_the_cpra_and_the_rsid(cpra_store: Path) -> None:
+    rows = _rows("query-range-phewas", cpra_store, "1", "100000", "100020")
+    assert {row["cpra"] for row in rows} == STORED_CPRAS
+    assert all(set(row) == JSON_KEYS | {"cpra", "rsid"} for row in rows)
+    by_cpra = {row["cpra"]: row["rsid"] for row in rows}
+    assert by_cpra["1:100003:T:C"] == "rs10" and by_cpra["1:100009:G:A"] is None

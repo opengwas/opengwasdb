@@ -770,9 +770,9 @@ align their own tables to CPRA first, with #518's tool. On a 0.4.0 release:
   as a malformed ALID is today (`MalformedIdentity`, `UnsupportedChromosome`).
 - **An identifier the release lacks gives no row**, as §19 states for every release: no
   placeholder row, no `None` value, no error.
-- **Two misses are never bare.** Each also gives a diagnostic, a `VariantMiss` record of
+- **No miss is bare.** Each also gives a diagnostic, a `VariantMiss` record of
   six fields: `identifier` (`str`, as asked); `release_id` (`str`); `reason` (`str`, one
-  of the two below); `cpra` (`str` or `None`); `variant_index` (`int` or `None`); and
+  of the four below); `cpra` (`str` or `None`); `variant_index` (`int` or `None`); and
   `cpra_normal_form` (the release's `CpraNormalForm`, §21.2).
   - `swapped_alleles`: an absent SNV or substitution CPRA `chrom:pos:A:B` where
     `chrom:pos:B:A` names a row. `cpra` is that row's CPRA and `variant_index` its index:
@@ -782,9 +782,14 @@ align their own tables to CPRA first, with #518's tool. On a 0.4.0 release:
     `cpra_normal_form` says which normal form the release spells indels in. An indel's
     swapped spelling is not looked up: it is the other indel (an insertion for a
     deletion), which can be real at a repeat (§4.1).
+  - `cpra_absent`: an absent SNV or substitution CPRA whose swapped spelling names no row.
+    `cpra` and `variant_index` are `None`. The Store Reader of ogquery 0.10 records none; the
+    CLI names it (§19).
+  - `rsid_absent`: an rsID in neither the rsid index nor the alias index. It is dbSNP's
+    unknown rsid, one at a site the release does not hold (dropped, or moved by a lift), or
+    one the release withheld as disputed; the release cannot say which. `cpra` and
+    `variant_index` are `None`.
 
-  An absent rsid, and an absent SNV or substitution CPRA whose swap names no row, give
-  none.
   An `Associations` answer carries its misses' diagnostics as `misses`, a tuple in the
   order asked, empty when there are none. `variants()` keeps its `dict` answer (§19) and
   issues each as a `VariantMissWarning`, a `UserWarning` subclass holding the record as
@@ -3798,12 +3803,22 @@ they arose:
 | `kind` | The other keys, in this order |
 |---|---|
 | `"rsid_alias"` | `identifier` (string, as asked), `rsid` (string, `rsM`), `release_id` (string) |
-| `"variant_miss"` | `identifier` (string), `release_id` (string), `reason` (string, `"swapped_alleles"` or `"indel_absent"`), `cpra` (string or `null`), `variant_index` (integer or `null`), `cpra_normal_form` (the release's `cpra_normal_form` object, §2) |
+| `"variant_miss"` | `identifier` (string), `release_id` (string), `reason` (string, `"swapped_alleles"`, `"indel_absent"`, `"cpra_absent"` or `"rsid_absent"`), `cpra` (string or `null`), `variant_index` (integer or `null`), `cpra_normal_form` (the release's `cpra_normal_form` object, §2) |
 
 Every key is present on every line; a `null` is a field §4.0 gives as `None`. A line that
 is not such an object is the log's, never a diagnostic. A query with no diagnostic
 prints none. The resolved TSV prints the same diagnostics to stderr as text (§4.0). A
 release of the 0.3 series or earlier gives neither diagnostic.
+
+**Every identifier asked is answered, aliased or named** (#544). A query that names
+identifiers (`query-phewas`, `query-lookup`) on a 0.4.0 release never leaves one silent:
+each gave rows, or an `rsid_alias` line (rows, for the current rsid), or a `variant_miss`
+line. An empty answer for a variant the Store does not hold is a miss, never "no
+association". The command exits `1`
+only when **every** identifier asked is a miss, with the lines on stderr and `[]` (or the
+TSV header) on stdout; a partial miss exits `0`. The CLI finds `cpra_absent` and, with an
+ogquery that does not record it, `rsid_absent`, by asking the release's Variant Axis about
+each identifier no record accounts for.
 
 A `null` `eaf` therefore says the frequency is not available, not that the
 association is: `association_status` says the association is `missing`. An
@@ -3824,7 +3839,12 @@ tool joining two answers can call `require_joinable` (§21.2). A 0.4 reader answ
 release of the 0.3 series or earlier keeps that release's columns (`alid`,
 `effect_allele`, `other_allele`, `source_alid`), signed for A1, and its answer carries
 the form derived from its stamp. The CLI's resolved output prints the same columns
-(opengwasdb-stores' query walkthrough documents them). A miss is §4.0's: no row, and for
+(opengwasdb-stores' query walkthrough documents them): TSV `analysis_id`, `analysis_label`,
+`rsid`, `chromosome`, `position`, `cpra`, `ref`, `alt`, `z`, `se`, `beta`, `p`, `eaf`, `n`
+(where the release has it) and `association_status`, with `.` for an rsid the variant has
+none of, and `rsid` always present (`--variant-info` adds nothing); JSON rows add `cpra` and
+`rsid` (`null` for none) to the keys above. A release of the 0.3 series prints `alid`,
+`effect_allele` and `other_allele` as before. A miss is §4.0's: no row, and for
 the two misses that are never bare a `VariantMiss` diagnostic.
 
 Reference-Completed queries include imputed associations by default. Query APIs MUST provide an Observed-Only mode that excludes imputed associations.
