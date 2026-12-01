@@ -27,6 +27,7 @@ from opengwasdb.variants.reference import (
 )
 from opengwasdb.variants.routing import extract, route
 from opengwasdb.variants.routing.cpra import CpraSettlement
+from tests.cli_output import normalize_cli_output
 from tests.cpra_genome import write_genome
 from tests.cpra_stores import (
     assert_subset,
@@ -731,10 +732,10 @@ def test_hybrid_completion_requires_the_sources_dbsnp_table(
     other = dbsnp_writer_table(tmp_path / "different-dbsnp", study[0], alias=999)
     before = set(tmp_path.iterdir())
     missing = CliRunner().invoke(app, args)
-    message = " ".join(missing.output.replace("│", " ").split())
+    message = normalize_cli_output(missing.output)
     assert missing.exit_code == 2 and "requires --dbsnp PATH" in message
     mismatched = CliRunner().invoke(app, [*args, "--dbsnp", str(other)])
-    message = " ".join(mismatched.output.replace("│", " ").split())
+    message = normalize_cli_output(mismatched.output)
     assert mismatched.exit_code == 2 and "source provenance.dbsnp" in message
     assert "merged SHA-256" in message
     assert (dest / "previous-release").read_bytes() == b"published"

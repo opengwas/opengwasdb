@@ -3,9 +3,8 @@
 Every release below is a tiny 0.4.0 build, through `build-dense-vcf --byte-genome` on the
 test genome (`tests/cpra_genome.py`), with one array or manifest field then changed. Each
 rule has a release that passes it and a planted fault that fails it with the rule's own
-message; the plant is asserted before the verdict is. The builders do not yet write the rsid
-index (#524's stage B), so the passing release is given an empty one, which §4.0 allows
-(`MAY be zero`) and the manifest's `provenance.dbsnp` counts.
+message; the plant is asserted before the verdict is. The dbSNP fixture has one valid
+site outside the study axis so the real writer produces empty naming indexes (§4.0).
 """
 
 from __future__ import annotations
@@ -29,8 +28,10 @@ from opengwasdb.validation import RULES, validate_store
 from opengwasdb.validation.rule import Severity, ValidationResult
 from opengwasdb.variants.axis import CPRA_AXIS, write_variant_axis
 from opengwasdb.variants.normalise import CanonicalVariant
-from tests.cpra_genome import write_genome
+from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.test_cpra_builds import build_study
+from tests.test_cpra_hybrid import _build_hybrid
+from tests.test_cpra_hybrid import study as study
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 
@@ -76,7 +77,7 @@ DBSNP_REFUSAL: type[Exception] | None = getattr(reader_format, "MalformedDbsnpPr
 
 @pytest.fixture(scope="module")
 def genome(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return write_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
+    return primary_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
 
 
 def _read_manifest(store: Path) -> dict[str, Any]:
@@ -134,12 +135,13 @@ def _declare_rsid_counts(
 
 @pytest.fixture(scope="module")
 def built(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """A 0.4.0 release as the builders write it, plus the empty rsid index they do not yet."""
-    store = build_study(tmp_path_factory.mktemp("study"), genome)
-    manifest = _read_manifest(store)
-    manifest["provenance"]["dbsnp"] = _dbsnp(manifest["cpra_normal_form"]["sequence"]["digest"])
-    _write_manifest(store, manifest)
-    _write_rsid_files(store, [], [], [], [])
+    """A writer-native 0.4.0 release with a valid dbSNP table that names no study variant."""
+    directory = tmp_path_factory.mktemp("study")
+    table = dbsnp_writer_table(directory / "dbsnp", genome, include_study_sites=False)
+    store = build_study(directory, genome, dbsnp=table)
+    record = _read_manifest(store)["provenance"]["dbsnp"]
+    assert record["variants"] == {"named": 0, "absent": N_VARIANTS, "disputed": 0}
+    assert record["aliases"] == 0
     return store
 
 
@@ -1163,47 +1165,25 @@ def test_rsid_dbsnp_fails_a_missing_alias_and_another_dbsnp_release(
     assert any("sequence digest" in m for m in messages(result, "variant_table.rsid_dbsnp"))
 
 
-@pytest.mark.xfail(
-    reason="no 0.4.0 Hybrid fixture until #517's builders part 2 writes Hybrid 0.4.0",
-    strict=True,
-)
-def test_a_hybrids_declarations_are_equal_in_both_manifests() -> None:
-    raise AssertionError("plant unequal declarations on a copied 0.4.0 Hybrid, once one exists")
+def test_a_hybrids_declarations_are_equal_in_both_manifests(cpra_hybrid: Path) -> None:
+    rule = "manifest.cpra_admission"
+    assert validate_store(cpra_hybrid, rules=[rule]).ok
+    component = cpra_hybrid / "dense"
+    manifest = _read_manifest(component)
+    manifest["provenance"]["admission"]["dropped"]["ref_mismatch"] += 1
+    _write_manifest(component, manifest)
+    result = validate_store(cpra_hybrid, rules=[rule])
+    assert result.failed() == {"manifest.loads"}
+    [finding] = result.findings
+    assert str(cpra_hybrid / "manifest.json") in finding.message
+    assert str(component / "manifest.json") in finding.message
+    assert "provenance.admission must each be equal in its two manifests" in finding.message
 
 
 @pytest.fixture
-def cpra_hybrid(built: Path, tmp_path: Path) -> Path:
-    """Restamp a contract Hybrid and rewrite its shared axis while the writer is gated."""
-    contract = Path(__file__).parent / "store_reader_contract" / "releases" / "hybrid_observed"
-    store = tmp_path / "hybrid"
-    shutil.copytree(contract, store)
-    rows = rows_of(store)[1:]
-    cpras = [
-        ":".join((chrom, pos, a2, a1) if len(a1) == len(a2) else (chrom, pos, a1, a2))
-        for chrom, pos, _, a1, a2, *_ in rows
-    ]
-    renamed = {row[5]: cpra for row, cpra in zip(rows, cpras, strict=True)}
-    sources = [None if row[7] == "." else renamed.get(row[7], row[7]) for row in rows]
-    rewrite_axis(store, cpras, sources)
-    for pattern in ("variant_*alid_*.npy", "variant_rsid_*.npy"):
-        for path in store.glob(pattern):
-            path.unlink()
-
-    template = _read_manifest(built)
-    for path in (store, store / "dense"):
-        manifest = _read_manifest(path)
-        manifest.update(format_version="0.4.0", cpra_normal_form=template["cpra_normal_form"])
-        for key in ("reference_sequence", "admission"):
-            manifest["provenance"][key] = template["provenance"][key]
-        if path == store:
-            manifest["provenance"]["dbsnp"] = _dbsnp(_digest(built))
-        _write_manifest(path, manifest)
-        for subset in (path / "data.zarr" / "indexed_subsets").glob("*/zarr.json"):
-            metadata = json.loads(subset.read_text())
-            metadata["attributes"]["source_format_version"] = "0.4.0"
-            subset.write_text(json.dumps(metadata))
-    _write_rsid_files(store, [], [], [], [], n_variants=len(rows))
-    return store
+def cpra_hybrid(study: tuple[Path, Path, Path, Path], tmp_path: Path) -> Path:
+    """An actual CPRA Hybrid with the writer's shared axis and Dense manifest."""
+    return _build_hybrid(tmp_path, study)
 
 
 def test_a_healthy_cpra_hybrid_validates_its_dense_grid(cpra_hybrid: Path) -> None:
@@ -1231,10 +1211,10 @@ def test_a_cpra_hybrid_checks_dense_grid_rows_with_a_malformed_shared_rsid_index
     assert result.ok, result.errors
     assert not result.skipped
 
-    _shorten_dense_eaf_plane(cpra_hybrid)
+    mismatch = _shorten_dense_eaf_plane(cpra_hybrid)
     result = validate_store(cpra_hybrid, rules=[rule, "variant_table.rsid_integer_index"])
     assert result.failed() == {rule, "variant_table.rsid_integer_index"}
-    assert messages(result, rule) == ["eaf shape (199, 2) does not match (200, 2)"]
+    assert messages(result, rule) == [mismatch]
 
 
 def test_a_cpra_hybrid_opens_its_panel_map_before_its_validation_axis(
@@ -1295,9 +1275,11 @@ def test_a_cpra_hybrid_with_a_forbidden_component_declaration_has_no_grid_target
     assert all(f.target != "dense/data.zarr" for f in result.findings)
 
 
-def _shorten_dense_eaf_plane(hybrid: Path) -> None:
+def _shorten_dense_eaf_plane(hybrid: Path) -> str:
     plane = hybrid / "dense" / "data.zarr" / "eaf" / "zarr.json"
     metadata = json.loads(plane.read_text())
-    assert metadata["shape"] == [200, 2]
-    metadata["shape"][0] = 199
+    before = tuple(metadata["shape"])
+    assert before[0] > 1 and before[1] > 1
+    metadata["shape"][0] -= 1
     plane.write_text(json.dumps(metadata))
+    return f"eaf shape {tuple(metadata['shape'])} does not match {before}"

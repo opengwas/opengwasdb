@@ -16,6 +16,7 @@ from ogquery.genome import ByteGenome, write_byte_genome
 from typer.testing import CliRunner, Result
 
 from opengwasdb.cli.main import app
+from tests.cli_output import normalize_cli_output
 
 #: Contig 1 by 1-based position: 1 G 2 A 3 T 4 C 5 A 6 A 7 A 8 A 9 G 10 T ... 28 T.
 CONTIG_1 = "GATCAAAAGTCACACAGGTTACGTACGT"
@@ -402,7 +403,7 @@ def test_named_outputs_must_resolve_to_different_destinations(
     result = _run(str(table), "--byte-genome", str(genome_path),
                   "--output", str(tmp_path / "aligned"), "--json", str(alias / "aligned"))
     assert result.exit_code != 0
-    assert "--output and --json must name different destinations" in result.output
+    assert "--output and --json must name different destinations" in normalize_cli_output(result.output)
     assert set(tmp_path.iterdir()) == {table, alias}
 
 

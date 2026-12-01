@@ -1,7 +1,8 @@
 """The alignment tool's done-when (#518): its CPRAs are a built 0.4.0 Store's rows.
 
-A fixture study goes through #517's real Dense VCF build (`build-dense-vcf --byte-genome`,
-the genome and the two-reader manifest `tests/test_cpra_builds.py` uses). Then `to-cpra`'s
+A fixture study goes through #517's real Dense VCF build (`build-dense-vcf --byte-genome`
+and its derived dbSNP table, on the synthetic genome used by `tests/test_cpra_builds.py`).
+Then `to-cpra`'s
 `cpra` for each source row equals, by string, a row the Store holds, and `effect_is_alt`
 agrees with the stored sign: a statistic the source signs for its effect allele is stored as
 it is where that allele is ALT, and negated where it is REF.
@@ -26,6 +27,7 @@ from typer.testing import CliRunner
 from opengwasdb.cli.main import app
 from opengwasdb.variants.naming import to_cpra
 from tests.cpra_genome import write_genome
+from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.pass2_fixtures import write_vcf
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
@@ -75,7 +77,8 @@ def _stored(store: Path) -> dict[tuple[str, str], float]:
 
 
 def test_to_cpra_is_what_a_0_4_0_store_holds(tmp_path: Path) -> None:
-    genome_path = write_genome(tmp_path / "grch38.bytes")
+    genome_path = primary_genome(tmp_path / "grch38.bytes")
+    dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome_path)
     manifest = tmp_path / "manifest.tsv"
     manifest.write_text(
         "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
@@ -91,7 +94,7 @@ def test_to_cpra_is_what_a_0_4_0_store_holds(tmp_path: Path) -> None:
         app,
         ["build-dense-vcf", str(manifest), str(store), "--store-id", "round-trip",
          "--release-id", "v1", "--admission-record", f"{store}.admission",
-         "--byte-genome", str(genome_path)],
+         "--byte-genome", str(genome_path), "--dbsnp", str(dbsnp)],
     )
     assert built.exit_code == 0, built.output
     assert json.loads((store / "manifest.json").read_text())["format_version"] == "0.4.0"

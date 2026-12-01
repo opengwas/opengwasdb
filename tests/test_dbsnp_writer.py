@@ -24,6 +24,7 @@ from opengwasdb.validation.validate import validate_store
 from opengwasdb.variants.dbsnp import SNV_RSID, DbsnpError, DbsnpRsids
 from opengwasdb.variants.dbsnp_build import BuildDbsnp
 from opengwasdb.variants.reference import CPRA_MARKER
+from tests.cli_output import normalize_cli_output
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.pass2_fixtures import write_vcf
 
@@ -153,7 +154,8 @@ def test_hybrid_cli_refuses_missing_dbsnp_before_reading_source(
     args = _build_args(target, tmp_path / "absent.tsv", panel, genome)
     result = CliRunner().invoke(app, args)
     assert result.exit_code != 0
-    assert "--dbsnp" in result.output and "absent.tsv" not in result.output
+    message = normalize_cli_output(result.output)
+    assert "--dbsnp" in message and "absent.tsv" not in message
     assert not list(tmp_path.iterdir())
 
 

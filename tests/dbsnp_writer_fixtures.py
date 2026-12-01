@@ -34,18 +34,22 @@ def primary_genome(
 
 def dbsnp_writer_table(
     path: Path, genome: Path, *, alias: int = 100, current: int = 10,
+    include_study_sites: bool = True,
 ) -> Path:
     path.mkdir()
     vcf = path / "dbsnp.vcf"
-    vcf.write_text(
-        "##fileformat=VCFv4.2\n##dbSNP_BUILD_ID=157\n##reference=GRCh38.p14\n"
-        '##INFO=<ID=dbSNPBuildID,Number=1,Type=Integer,Description="First build">\n'
-        "##contig=<ID=NC_000001.11>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+    study_rows = (
         f"NC_000001.11\t100003\trs{current}\tT\tC,G\t.\t.\tdbSNPBuildID=157\n"
         "NC_000001.11\t100011\trs12\tC\tT\t.\t.\tdbSNPBuildID=157\n"
         "NC_000001.11\t100011\trs13\tC\tT\t.\t.\tdbSNPBuildID=157\n"
         "NC_000001.11\t100013\trs14\tC\tT\t.\t.\tdbSNPBuildID=157\n"
-        "NC_000001.11\t100016\trs16\tA\tG\t.\t.\tdbSNPBuildID=157\n",
+    )
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n##dbSNP_BUILD_ID=157\n##reference=GRCh38.p14\n"
+        '##INFO=<ID=dbSNPBuildID,Number=1,Type=Integer,Description="First build">\n'
+        "##contig=<ID=NC_000001.11>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        + (study_rows if include_study_sites else "")
+        + "NC_000001.11\t100016\trs16\tA\tG\t.\t.\tdbSNPBuildID=157\n",
         encoding="utf-8",
     )
     zipped = Path(pysam.tabix_index(str(vcf), preset="vcf"))
