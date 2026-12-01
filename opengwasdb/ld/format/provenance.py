@@ -7,16 +7,16 @@ each to its table, so neither can drift from the spec silently.
 
 The provenance types a reader reads are ogquery's (`ogquery.ld.format.provenance`;
 opengwas/ogquery#2), re-exported here by name. This module keeps what only a producer and
-validation need: `Sourced`, `REQUIRED_KEYS` and `VALIDATION_RULES`; and, until ogquery's pin
-carries them, `Ploidy` (`variant_filters.ploidy`) and `Conversion`, its record of a Y or MT
-fileset's conversion (ADR 0109; #519). ogquery's lane adds `ogquery.ld.format.Ploidy` with the
-same name and keys, without `conversions`; when the pin moves, this one is imported from there.
-They live here, not in `opengwasdb.ld.build.record`, because validation (`opengwasdb.ld.store`,
-a lower layer) reads them too.
+validation need: `Sourced`, `REQUIRED_KEYS` and `VALIDATION_RULES`, and `Conversion`, a Y or MT
+fileset's conversion record (ADR 0109; #519), which `Ploidy.conversions` holds by pgen name.
+`Ploidy` (`variant_filters.ploidy`) is ogquery's, re-exported: its `conversions` is NotRequired
+there, a mapping of records whose keys `Conversion` names. `Conversion` lives here, not in
+`opengwasdb.ld.build.record`, because validation (`opengwasdb.ld.store`, a lower layer) reads it
+too.
 """
 
-# No `from __future__ import annotations`: `Ploidy`'s NotRequired keys must be seen at runtime,
-# where `provenance.ploidy` reads `Ploidy.__required_keys__`.
+# No `from __future__ import annotations`: `Sourced`'s NotRequired keys must be seen at runtime,
+# where the writer reads `Sourced.__optional_keys__`.
 import hashlib
 import json
 from collections.abc import Mapping
@@ -43,6 +43,9 @@ from ogquery.ld.format.provenance import (
     Counts as Counts,
 )
 from ogquery.ld.format.provenance import (
+    CpraNormalFormEntry as CpraNormalFormEntry,
+)
+from ogquery.ld.format.provenance import (
     Encoding as Encoding,
 )
 from ogquery.ld.format.provenance import (
@@ -65,6 +68,9 @@ from ogquery.ld.format.provenance import (
 )
 from ogquery.ld.format.provenance import (
     PcScan as PcScan,
+)
+from ogquery.ld.format.provenance import (
+    Ploidy as Ploidy,
 )
 from ogquery.ld.format.provenance import (
     Provenance as Provenance,
@@ -115,33 +121,6 @@ class Conversion(TypedDict):
     samples_sha256: str
 
 
-# Follow-up, when the engine's pin moves to ogquery >= 0.7 with epic #508's run (0.6.0 is #508's
-# breaking index-space release, so not before): re-export ogquery's `Ploidy`, which has these
-# keys but `conversions`, adding `conversions` as NotRequired (a subclass or upstream); keep
-# `Conversion`; and drop the cast in `record.variant_filters`.
-class Ploidy(TypedDict):
-    """`variant_filters.ploidy`: how a store holding X, Y or MT counted their copies (ld-store §7,
-    ADR 0109). The one definition of its keys: the builder writes it, `provenance.ploidy` checks
-    it and `opengwasdb.clumps` reads a Y Store's.
-
-    `chromosomes` are the X, Y and MT held, in order; `males` and `females` the kept samples'
-    counts, both None when the psam does not give every kept sample's sex (a store of MT, which
-    needs none) or, for an import, when the producer publishes no split; `male_x_coding` is
-    `"0/2"`; `x_pars_grch38` GRCh38's PARs; `mac_min_haploid` the floor on Y and MT. An import
-    adds `male_x_coding_evidence`; a build from converted Y or MT filesets adds `conversions`,
-    each fileset's `Conversion` by its pgen's name."""
-
-    chromosomes: list[str]
-    sex_source: str
-    males: int | None
-    females: int | None
-    male_x_coding: str
-    x_pars_grch38: list[list[int]]
-    mac_min_haploid: int
-    male_x_coding_evidence: NotRequired[str]
-    conversions: NotRequired[dict[str, Conversion]]
-
-
 class PcCheckFrom(TypedDict):
     """`adjustment.pc_check_from`: the Store whose passed PC Check a build of Y or MT alone
     records in place of running one (ADR 0109, D5; owner ruling of 29 November 2026). Written only
@@ -178,6 +157,10 @@ class Sourced(TypedDict):
     pc_diagnostic: PcDiagnostic | None
     software: dict[str, str]
     build: Build
+    #: A CPRA store's form, exactly a 0.4.0 Store Release's entry, given by a producer that
+    #: formed its keys against a Byte Genome (`ogquery.ld.format.identity.cpra_entry`); absent
+    #: for a sorted table (ld-store §7, format 0.3.0; ADR 0111).
+    cpra_normal_form: NotRequired[CpraNormalFormEntry]
 
 
 #: Every key ld-store §7 requires, dotted where it is nested. `provenance.complete` checks them.
@@ -217,12 +200,14 @@ REQUIRED_KEYS: Final = (
     "counts.far_pairs",
     "counts.partner_entries",
     "counts.alids_left_out",
+    "counts.cpras_left_out",
     "software",
     "software.zstd",
     "build.created_at",
     "build.wall_seconds",
     "build.peak_memory_bytes",
     "build.threads",
+    "cpra_normal_form",
 )
 
 
@@ -240,6 +225,7 @@ VALIDATION_RULES: Final = (
     "variants.order",
     "variants.identity",
     "variants.frequency",
+    "provenance.cpra_normal_form",
     "alid_index.rows",
     "alid_index.order",
     "alid_index.keys",

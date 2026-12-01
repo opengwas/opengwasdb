@@ -350,7 +350,7 @@ def test_decoded_index_values_equal_the_primary_planes(indexed_store: Path) -> N
     se_plane = DenseSePlane.open(root, encoding)
 
     for analysis_index in range(N_ANALYSES):
-        decoded = subset.decode_analysis(analysis_index)
+        decoded = subset.decode_analysis(analysis_index, expect_space=subset.index_space)
         primary_se_values = eaf_plane.read_column(analysis_index).values
         primary_eaf = primary_se_values[subset.variant_index]
         primary_z = z_plane.column(analysis_index)[subset.variant_index]
@@ -706,7 +706,7 @@ def test_index_omits_eaf_and_se_side_tables_when_the_plan_has_none(tmp_path: Pat
     assert "se_coefficients" not in group and "se_exception_index" not in group
     subset = open_indexed_subset(store, "absent")
     assert subset.has_eaf is False
-    assert subset.decode_analysis(0).eaf is None
+    assert subset.decode_analysis(0, expect_space=subset.index_space).eaf is None
     assert validate_store(store).ok
 
 
@@ -750,7 +750,7 @@ def test_index_handles_a_float32_eaf_plane(tmp_path: Path) -> None:
     subset = open_indexed_subset(store, "eaf32")
     primary = DenseEafPlane.open(_root(store), encoding)
     for analysis_index in range(subset.n_analyses):
-        decoded = subset.decode_analysis(analysis_index)
+        decoded = subset.decode_analysis(analysis_index, expect_space=subset.index_space)
         np.testing.assert_array_equal(
             decoded.eaf, primary.read_column(analysis_index).values[subset.variant_index]
         )
@@ -793,6 +793,17 @@ def _big_variant_list(tmp_path: Path) -> Path:
     return path
 
 
+def _assert_the_subset_decodes_the_primary(store: Path) -> None:
+    """`big`'s first Analysis decodes to the primary plane at its variants, and validates."""
+    subset = open_indexed_subset(store, "big")
+    encoding = StoreManifest.load(store).encoding
+    primary = DenseZPlane.open(_root(store), encoding).column(0)
+    np.testing.assert_array_equal(
+        subset.decode_analysis(0, expect_space=subset.index_space).z, primary[subset.variant_index]
+    )
+    assert validate_store(store).ok
+
+
 def test_index_plane_spans_multiple_inner_chunks(tmp_path: Path, big_store: Path) -> None:
     store = shutil.copytree(big_store, tmp_path / "store.opengwasdb")
     _build(store, "big", _big_variant_list(tmp_path))
@@ -802,11 +813,7 @@ def test_index_plane_spans_multiple_inner_chunks(tmp_path: Path, big_store: Path
     assert tuple(group["z"].chunks) == (1, store_layout.INDEXED_SUBSET_CHUNK)
     assert group["z"].shape[1] > group["z"].chunks[1], "the fixture must span >1 chunk"
 
-    subset = open_indexed_subset(store, "big")
-    encoding = StoreManifest.load(store).encoding
-    primary = DenseZPlane.open(_root(store), encoding).column(0)
-    np.testing.assert_array_equal(subset.decode_analysis(0).z, primary[subset.variant_index])
-    assert validate_store(store).ok
+    _assert_the_subset_decodes_the_primary(store)
 
 
 def test_index_plane_splits_into_multiple_shards(
@@ -823,11 +830,7 @@ def test_index_plane_splits_into_multiple_shards(
     assert tuple(group["z"].shards) == (1, store_layout.INDEXED_SUBSET_CHUNK)
     assert group["z"].shape[1] > group["z"].shards[1], "the fixture must span >1 shard"
 
-    subset = open_indexed_subset(store, "big")
-    encoding = StoreManifest.load(store).encoding
-    primary = DenseZPlane.open(_root(store), encoding).column(0)
-    np.testing.assert_array_equal(subset.decode_analysis(0).z, primary[subset.variant_index])
-    assert validate_store(store).ok
+    _assert_the_subset_decodes_the_primary(store)
 
 
 # ── Output write amplification ──────────────────────────────────────────────

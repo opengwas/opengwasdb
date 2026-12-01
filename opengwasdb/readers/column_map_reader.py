@@ -499,6 +499,11 @@ class ColumnMapReader:
     def stream_batches(self, tally: StreamTally | None = None) -> Iterator[ReaderBatch]:
         yield from self._delegate.stream_batches(tally)
 
+    @property
+    def reference_declared(self) -> bool | None:
+        """The map's declaration of every row (`GwasSsfReader.reference_declared`)."""
+        return self._delegate.reference_declared
+
     def stream_variants(self) -> Iterator[SourceVariant]:
         separator = self.column_map.conventions.rsid_separator
         source = self._source()

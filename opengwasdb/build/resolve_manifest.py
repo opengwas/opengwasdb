@@ -73,6 +73,7 @@ from opengwasdb.build.resolve_besd import (
     measure_besd_source,
     resolve_besd_analysis,
 )
+from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.enums import OriginalSdMethod, StoredEffectScale
 from opengwasdb.model.info_score_policy import (
     INFO_SCORE_COLUMNS,
@@ -175,15 +176,6 @@ class ManifestResolutionSummary:
             "failed_analyses": list(self.failed_analyses),
             "index_path": str(self.index_path),
         }
-
-
-def compute_file_sha256(path: Path | str, chunk_size: int = 65536) -> str:
-    """Compute the SHA-256 hex digest of a file."""
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while chunk := fh.read(chunk_size):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def compute_fingerprint_digest(fp: dict[str, Any]) -> str:

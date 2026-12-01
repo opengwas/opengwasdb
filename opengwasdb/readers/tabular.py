@@ -198,6 +198,18 @@ class DeclaredReference:
     unplaced: frozenset[bytes] = frozenset()
 
     @property
+    def by_row(self) -> bool:
+        """Whether rows declare it one by one, by their ``column`` cell being one of
+        ``codes``; a reader says it of none or of every row otherwise
+        (`interface.reader_declaration`, #517)."""
+        return not self.every_row and self.column is not None and bool(self.codes)
+
+    def said_by_row(self, row: Mapping[str, str | None]) -> bool | None:
+        """`of_row`, for a format whose rows say it one by one (`by_row`); None where
+        the reader says it of every row instead."""
+        return self.of_row(row) if self.by_row else None
+
+    @property
     def column_name(self) -> str | None:
         """``column`` as a header name, or ``None``."""
         return None if self.column is None else self.column.decode("utf-8")
@@ -399,6 +411,8 @@ def project_source_variant(
             "ref": ref,
             "alt": alt,
             "rsid": rsid,
+            # The row's own declaration, which a 0.4.0 build settles its site under (#517).
+            "declared": other_is_reference,
         },
     )
     return variant

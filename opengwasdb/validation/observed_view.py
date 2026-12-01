@@ -11,7 +11,7 @@ from the two Stores' arrays.
 Two parts, as the ADR specifies:
 
 * **Exhaustive axis check.** Every source variant is found in the completed
-  axis by its ALID, in the same order, and both Stores list the same Analyses in
+  axis by its ALID or CPRA, in the same order, and both Stores list the same Analyses in
   the same order. Without that the cell comparison would line up the wrong rows.
 * **Sampled cell check.** Whole source chunk-rows across all Analyses, because a
   Dense read costs a whole chunk however few cells it uses. The sample is a
@@ -45,7 +45,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NamedTuple, assert_never
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -58,7 +58,10 @@ from opengwasdb.store_reader.alid_index import UNINDEXED, AlidIndex, open_alid_i
 from opengwasdb.store_reader.arrays import inner_chunk_of
 from opengwasdb.store_reader.associations import Cells, DenseGridReader, State, Tally, present
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
-from opengwasdb.store_reader.panel_axis import AnyVariantAxis
+from opengwasdb.store_reader.format import CpraNormalFormMismatch, carries_cpra, require_joinable
+from opengwasdb.store_reader.hybrid import check_dense_to_shared
+from opengwasdb.store_reader.panel_axis import AnyVariantAxis, PanelVariantAxis
+from opengwasdb.variants.axis import alid_record
 
 __all__ = [
     "FAILING_COUNTERS",
@@ -160,7 +163,9 @@ class _Planes:
 
         Every cell, invalid ones included: the check counts what a query would refuse.
         """
-        found = self.reader.inspect(Cells.variants(np.arange(r0, r1)))
+        found = self.reader.inspect(
+            Cells.variants(np.arange(r0, r1)), expect_spaces=self.reader.spaces
+        )
         shape = (r1 - r0, self.n_analyses)
         return _Cells(
             found.z.reshape(shape),
@@ -233,7 +238,8 @@ def check_observed_view(
     if n_random < 0:
         raise ValueError(f"n_random must be >= 0, got {n_random}")
     source, target = Path(source_path), Path(target_path)
-    layout = _pair_layout(source, target)
+    parent, child = _open_pair_releases(source, target)
+    layout = child.manifest.primary_layout
     # The layout dispatch: one entry per layout. A layout's own module is
     # imported here, not at the top, because it imports this one's helpers.
     if layout is PrimaryStorageLayout.RAGGED:
@@ -247,17 +253,39 @@ def check_observed_view(
             "--ld-panel and --ancestry are only for a Ragged pair, "
             f"not a {_LAYOUT_NAMES[layout]} one"
         )
-    if layout is PrimaryStorageLayout.DENSE:
-        return _check_dense(source, target, seed=seed, n_random=n_random)
-    if layout is PrimaryStorageLayout.HYBRID:
+    return _check_grid_pair(parent, child, seed=seed, n_random=n_random)
+
+
+def _check_grid_pair(
+    parent: OpenGWASDBStore, child: OpenGWASDBStore, *, seed: int, n_random: int
+) -> ObservedViewVerdict:
+    """Dispatch Dense and Hybrid checks with the same CPRA index preflight."""
+    cpras = carries_cpra(parent.manifest.format_version)
+    source, target = parent.path, child.path
+    try:
+        if cpras:
+            _require_cpra_index(parent)
+            _require_cpra_index(child)
+        if parent.manifest.primary_layout is PrimaryStorageLayout.DENSE:
+            return _check_dense(source, target, seed=seed, n_random=n_random)
+
         from opengwasdb.validation.observed_view_hybrid import check_hybrid
 
         return check_hybrid(source, target, seed=seed, n_random=n_random)
-    assert_never(layout)
+    except ObservedViewRefused:
+        raise
+    except (OSError, ValueError, KeyError, IndexError) as exc:
+        if not cpras:
+            raise
+        raise ObservedViewRefused(
+            f"cannot check the CPRA pair {source} and {target}: {exc}"
+        ) from exc
 
 
-def _pair_layout(source_path: Path, target_path: Path) -> PrimaryStorageLayout:
-    """The layout the two Stores share: a pair of two layouts has nothing to line up."""
+def _open_pair_releases(
+    source_path: Path, target_path: Path
+) -> tuple[OpenGWASDBStore, OpenGWASDBStore]:
+    """Refuse incompatible layouts or a CPRA join across different normal forms (§21.2)."""
     source = _open_checked(source_path, "source", CompletionState.OBSERVED_ONLY)
     target = _open_checked(target_path, "target", CompletionState.REFERENCE_COMPLETED)
     layout = target.manifest.primary_layout
@@ -267,7 +295,24 @@ def _pair_layout(source_path: Path, target_path: Path) -> PrimaryStorageLayout:
             f"(primary_layout={source.manifest.primary_layout.value}) as target store "
             f"{target_path} is; a mixed-layout pair cannot be checked"
         )
-    return layout
+    if any(carries_cpra(store.manifest.format_version) for store in (source, target)):
+        try:
+            require_joinable(source, target)
+        except CpraNormalFormMismatch as exc:
+            raise ObservedViewRefused(str(exc)) from exc
+    return source, target
+
+
+def _require_cpra_index(store: OpenGWASDBStore) -> None:
+    """Check the root index once before any component or row joins through it."""
+    try:
+        with closing(store.variant_axis(aliases=False)) as axis:
+            root = axis.shared if isinstance(axis, PanelVariantAxis) else axis
+            problem = next(root.alid_index.problems(root.n_variants, root.n_variants), None)
+    except (OSError, ValueError, KeyError, IndexError) as exc:
+        raise ObservedViewRefused(f"cannot read the CPRA sidecar of {store.path}: {exc}") from exc
+    if problem is not None:
+        raise ObservedViewRefused(f"invalid CPRA sidecar of {store.path}: {problem}")
 
 
 _LAYOUT_NAMES = {
@@ -384,6 +429,13 @@ def _refuse_if_incoherent(path: Path, planes: _Planes, role: str) -> None:
     """A Store whose planes and variant axis disagree cannot be mapped row for row."""
     with closing(open_store(path).variant_axis(aliases=False)) as axis:
         n_axis = axis.n_variants
+        if isinstance(axis, PanelVariantAxis) and axis.keys_are_cpra:
+            mapped = axis.dense_to_shared
+            if mapped.ndim != 1 or mapped.dtype != np.dtype("<i4"):
+                raise ObservedViewRefused(f"{path}: dense_to_shared must be a 1-d int32 map")
+            faults = check_dense_to_shared(mapped, axis.shared.n_variants, planes.n_rows)
+            if faults:
+                raise ObservedViewRefused(f"{path}: {'; '.join(faults)}")
     if n_axis != planes.n_rows:
         raise ObservedViewRefused(
             f"{role} store {path} lists {n_axis} variants but its z plane has "
@@ -428,14 +480,16 @@ def _shard_rows(z_array: Any) -> int:
 # --- the exhaustive axis map ------------------------------------------------
 
 
-#: Source rows mapped at a time: their ALIDs are Python strings while they are mapped.
+#: Source rows mapped at a time: their keys are Python strings while they are mapped.
 _MAP_WINDOW = 1_000_000
 
 
 class _AxisRows:
-    """One Store's axis, by ALID, exactly: the ALID index its `format_version` carries
-    first, and its Variant Table for the rows that index leaves out (a 0.2 ALID over 32
-    bytes, #127). Nothing is skipped, truncated or hashed."""
+    """One Store's exact keys, through the reader's versioned ALID or CPRA index.
+
+    Only the legacy fixed-width index can leave keys unindexed. Its Variant Table
+    supplies those ALIDs in full (#127).
+    """
 
     def __init__(self, path: Path, n_rows: int) -> None:
         self._path = path
@@ -444,7 +498,7 @@ class _AxisRows:
         # releases the index's memory maps, and a read after that raises (ogquery 0.2).
         self._axis: AnyVariantAxis | None = None
         if store.shared_root is not None:
-            # A 0.3.0 Dense Component: the shared index, in its panel rows (#472).
+            # From 0.3.0 the Dense Component sees the shared index in panel rows (#472).
             self._axis = store.variant_axis(aliases=False)
             self._index: AlidIndex = self._axis.alid_index
         else:
@@ -467,21 +521,22 @@ class _AxisRows:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def alids(self, rows: np.ndarray) -> np.ndarray:
-        """Each row's ALID: from the index, or from the table where the index has none."""
-        alids = self._index.alids(rows)
-        missing = [k for k, alid in enumerate(alids) if alid is None]
+    def keys(self, rows: np.ndarray) -> np.ndarray:
+        """The index's keys, with old unindexed ALIDs recovered from the Variant Table."""
+        # In ogquery the same index interface reads ALIDs or CPRAs by format.
+        keys = self._index.alids(rows, expect_space=self._index.index_space)
+        missing = [k for k, key in enumerate(keys) if key is None]
         if missing:
             scanned = self._scanned_alids()
-            alids[missing] = [scanned[int(rows[k])] for k in missing]
-        return alids
+            keys[missing] = [scanned[int(rows[k])] for k in missing]
+        return keys
 
-    def rows_of(self, alids: Sequence[str | None]) -> np.ndarray:
-        """Each ALID's row, or -1 where this axis holds none (or the ALID is None)."""
-        found = np.full(len(alids), -1, dtype=np.int64)
-        named = [k for k, alid in enumerate(alids) if alid is not None]
+    def rows_of(self, keys: Sequence[str | None]) -> np.ndarray:
+        """Each key's row, or -1 for an absent or unnamed key."""
+        found = np.full(len(keys), -1, dtype=np.int64)
+        named = [k for k, key in enumerate(keys) if key is not None]
         if named:
-            asked = [str(alids[k]) for k in named]
+            asked = [str(keys[k]) for k in named]
             found[np.asarray(named, dtype=np.int64)] = self._search(asked)
         return found
 
@@ -501,8 +556,10 @@ class _AxisRows:
             self._scanned = {}
             if self.unindexed.size:
                 with closing(open_store(self._path).variant_axis(aliases=False)) as axis:
-                    records = axis.by_indices(self.unindexed.tolist())
-                self._scanned = {row: record.alid for row, record in records.items()}
+                    records = axis.by_indices(
+                        self.unindexed.tolist(), expect_space=axis.index_space
+                    )
+                self._scanned = {row: alid_record(record).alid for row, record in records.items()}
         return self._scanned
 
 
@@ -513,9 +570,9 @@ def _map_axis(source_path: Path, target_path: Path, n_source: int, n_target: int
     with _AxisRows(source_path, n_source) as source, _AxisRows(target_path, n_target) as target:
         for start in range(0, n_source, _MAP_WINDOW):
             rows = np.arange(start, min(start + _MAP_WINDOW, n_source), dtype=np.int64)
-            alids = source.alids(rows)
-            mapped[rows] = target.rows_of(alids.tolist())
-            chromosome[rows] = [_chromosome_bytes(alid.partition(":")[0]) for alid in alids]
+            keys = source.keys(rows)
+            mapped[rows] = target.rows_of(keys.tolist())
+            chromosome[rows] = [_chromosome_bytes(key.partition(":")[0]) for key in keys]
         source_unindexed, target_unindexed = int(source.unindexed.size), int(target.unindexed.size)
     found = mapped >= 0
     return _AxisMap(

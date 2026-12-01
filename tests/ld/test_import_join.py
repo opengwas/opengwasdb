@@ -3,7 +3,7 @@ Store's autosomes, making a new Store Release with both.
 
 The published Store is the worked Pan-UKB fixture's import (`tests/ld/data/panukb`, its README):
 chromosomes 1 and 2 closed in one Store. X is imported alone from a BlockMatrix of its own one
-block, `part-1`'s worked covariance (README: codes ±512, 1024 and 2047 after A1 orientation),
+block, `part-1`'s worked covariance (README: codes ±512, ±1024 and 2047 signed for ALT),
 under the same panel, covariates and encoding. The published Store is made read-only for every
 join, as `/data/opengwasdb/ld-stores/` is, and hashed before and after.
 """
@@ -23,6 +23,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from fasta_genome import fasta_genome
 from ogquery.ld.store import StoreReader
 from test_import_resume import fixture_inputs
 
@@ -48,7 +49,7 @@ def _read_only(root: Path, writable: bool) -> None:
 def published(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
     """The autosomes, imported and closed in one Store, then read-only."""
     root = tmp_path_factory.mktemp("published")
-    inputs = fixture_inputs(root / "work")
+    inputs = replace(fixture_inputs(root / "work"), byte_genome=_join_genome(root))
     store = root / "panukb.store"
     import_panukb(inputs, store)
     with StoreReader.open(store) as reader:
@@ -78,21 +79,25 @@ def x_inputs(where: Path, published: Path) -> ImportInputs:
     (where / "x.chain").write_text(
         "chain 100 chrX 5000000 + 0 5000000 chrX 5000000 + 0 5000000 1\n5000000\n\n"
     )
-    sequence = "AG" + "A" * 4_000_010
-    with gzip.open(where / "x.fa.gz", "wt") as fasta:
-        fasta.write(">chrX\n")
-        for first in range(0, len(sequence), 80):
-            fasta.write(sequence[first : first + 80] + "\n")
     return ImportInputs(
         metadata=where / "metadata.json",
         variants=where / "variants-X.tsv",
         chain=where / "x.chain",
-        fasta=where / "x.fa.gz",
+        byte_genome=_join_genome(where),
         ledger=where / "ledger.json",
         parts=where / "parts",
         work=where / "work",
         join_onto=published,
     )
+
+
+def _join_genome(where: Path) -> Path:
+    """One Byte Genome for both the published autosomes and the new X import."""
+    fasta = where / "join.fa"
+    with gzip.open(FIXTURE / "reference.fa.gz", "rt") as source, fasta.open("w") as target:
+        shutil.copyfileobj(source, target)
+        target.write("\n>chrX\nAG" + "A" * 4_000_010 + "\n")
+    return fasta_genome(fasta)
 
 
 def file_hashes(root: Path) -> dict[str, str]:
@@ -136,17 +141,17 @@ def test_the_autosomes_are_byte_identical_and_hard_linked(joined: tuple[Path, Pa
     with StoreReader.open(out) as joined_reader, StoreReader.open(published) as source:
         rows = np.arange(6, dtype=np.int64)
         theirs, mine = source.variants(rows), joined_reader.variants(rows)
-        for column in ("alid", "position", "a1", "a2", "a1_frequency"):
+        for column in ("keys", "position", "ref", "alt", "alt_frequency"):
             assert np.array_equal(getattr(theirs, column), getattr(mine, column)), column
 
 
 def test_x_s_r_is_its_own_block_s(joined: tuple[Path, Path, dict]) -> None:
-    """`part-1`'s worked correlations (README): −1/4, 1/2 and 1/2 after A1 orientation."""
+    """`part-1`'s worked correlations (README): 1/4, 1/2 and −1/2 for the original ALT alleles."""
     out, _, _ = joined
-    alids = ["X:1:A:C", "X:2:A:G", "X:4000001:A:G"]
+    cpras = ["X:1:A:C", "X:2:G:A", "X:4000001:A:G"]
     with opengwasdb.ld.open(out) as store:
-        r = store.matrix(alids).r
-    expected = np.array([[2047, -512, 1024], [-512, 2047, 1024], [1024, 1024, 2047]]) / 2047
+        r = store.matrix(cpras).r
+    expected = np.array([[2047, 512, 1024], [512, 2047, -1024], [1024, -1024, 2047]]) / 2047
     np.testing.assert_allclose(r, expected)
 
 
@@ -273,8 +278,8 @@ def test_the_cli_takes_join_onto(
 
     inputs = x_inputs(tmp_path / "x", published)
     argv = ["import", str(tmp_path / "out.store"), "--plan-only"]
-    for name in ("metadata", "variants", "chain", "fasta", "work", "ledger", "parts"):
-        argv += [f"--{name}", str(getattr(inputs, name))]
+    for name in ("metadata", "variants", "chain", "byte_genome", "work", "ledger", "parts"):
+        argv += [f"--{name.replace('_', '-')}", str(getattr(inputs, name))]
     argv += ["--join-onto", str(published)]
     assert cli.main(argv) == 0
     printed = json.loads(capsys.readouterr().out)
@@ -345,6 +350,25 @@ def test_the_join_refuses_closed_stores_of_other_covariates(
 def test_the_join_refuses_a_chromosome_closed_twice(tmp_path: Path, published: Path) -> None:
     with pytest.raises(ValueError, match="chromosome 1 is also closed in"):
         StoreWriter.join(tmp_path / "j.store", [published, published], _sourced_of(published))
+
+
+@pytest.mark.parametrize("sorted_store", [True, False], ids=["sorted", "other-sequence"])
+def test_a_store_with_an_incompatible_form_is_refused_before_planning(
+    tmp_path: Path, published: Path, sorted_store: bool
+) -> None:
+    def incompatible(record: dict[str, Any]) -> None:
+        if sorted_store:
+            record["format_version"] = "0.2.0"
+            del record["cpra_normal_form"]
+        else:
+            record["cpra_normal_form"]["sequence"]["digest"] = "a" * 64
+
+    target = _edited_copy(published, tmp_path, incompatible)
+    inputs = x_inputs(tmp_path / "x", target)
+    with pytest.raises(ValueError, match=r"has the form .* and the import has") as refused:
+        plan_panukb(inputs, tmp_path / "out.store")
+    assert str(target) in str(refused.value)
+    assert not (inputs.work / "plan.json").exists()
 
 
 def test_one_path_with_another_record_is_another_work_identity(

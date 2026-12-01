@@ -14,7 +14,11 @@ from typing import Any, Final, cast
 
 import numpy as np
 import zarr
+from ogquery.format import CpraNormalForm
+from ogquery.ld.format import InputError
+from ogquery.ld.format.identity import LD_CPRA_SINCE, SORTED_FORM, stored_form
 from ogquery.ld.store.reader import StoreReader
+from ogquery.ld.store.tables import CpraVariants
 
 from opengwasdb.ld.format import REncoding, Sourced, lookup
 from opengwasdb.ld.format.geometry import chromosome_ranges, chromosome_ranges_from_counts
@@ -142,12 +146,49 @@ class _Closed:
     stop: int
 
 
+def _sourced_form(sourced: Sourced) -> CpraNormalForm:
+    """The form the joined store will record: its producer's `cpra_normal_form`, read by the one
+    parser a store's is (`stored_form`), or the sorted form where it gives none."""
+    entry = dict(sourced).get("cpra_normal_form")
+    if entry is None:
+        return SORTED_FORM
+    record = {
+        "format_version": ".".join(map(str, LD_CPRA_SINCE)),
+        "reference_assembly": sourced["reference_assembly"],
+        "cpra_normal_form": entry,
+    }
+    try:
+        return stored_form(record, since=LD_CPRA_SINCE, location="the joined store")
+    except InputError as refused:
+        raise ValueError(str(refused)) from refused
+
+
+def _forms_match(
+    output: CpraNormalForm, records: list[_Closed]
+) -> None:
+    """Every closed chromosome's form equals the joined store's (ADR 0108 §9; #462): keys and
+    signs from one normal form, on one sequence, or the join is refused naming the input. A
+    same-assembly chromosome formed against another genome, or a sorted one beside CPRA ones,
+    would otherwise be published under one digest."""
+    for closed in records:
+        try:
+            form = stored_form(closed.record, since=LD_CPRA_SINCE, location=str(closed.path))
+        except InputError as refused:
+            raise ValueError(str(refused)) from refused
+        if form != output:
+            raise ValueError(
+                f"{closed.path}: chromosome {closed.name} is of the form {form.describe()}, and "
+                f"the joined store's is {output.describe()}: a store holds one form (ADR 0108 §9)"
+            )
+
+
 def joined(
     location: Path,
     paths: Sequence[Path],
     sourced: Sourced,
-) -> tuple[zarr.Group, Cutter, dict[str, tuple[int, int]], Tally]:
-    """Retain chromosome-local component coordinates; only variant row ranges shift."""
+) -> tuple[zarr.Group, Cutter, dict[str, tuple[int, int]], Tally, layout.IndexNames]:
+    """Retain chromosome-local component coordinates; only variant row ranges shift. Every
+    input's form must be the one `sourced` records, before anything is copied."""
     if location.exists():
         raise FileExistsError(f"{location} exists: a store is never written over another")
     if not paths:
@@ -155,6 +196,7 @@ def joined(
     records = _records(paths)
     first = records[0].record
     _source_matches(sourced, records)
+    _forms_match(_sourced_form(sourced), records)
     # Import here avoids a writer/joining import cycle; all public entry is StoreWriter.join.
     from opengwasdb.ld.store.writer import write_variant_table
 
@@ -177,7 +219,7 @@ def joined(
         k=first["adjustment"]["k"],
         t_partner=first["t_partner"],
     )
-    return out, cutter, ranges_out, tally
+    return out, cutter, ranges_out, tally, layout.index_names(isinstance(variants, CpraVariants))
 
 
 def _link_chromosomes(

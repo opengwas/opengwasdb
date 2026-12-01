@@ -357,16 +357,21 @@ def test_a_0_3_0_hybrid_dense_component_answers_source_alid_from_the_shared_tabl
         with pytest.raises(DenseComponentSharesAxis, match="source_alid sidecar"):
             _ = dense.source_alid_sidecar  # the component has none of its own
         mapped = np.asarray(dense.dense_to_shared, dtype=np.int64)
-        expected = shared.source_alids_by_indices(mapped).tolist()
-        planted_on_panel = [values[a] for a in shared.identity_by_indices(mapped)["alid"]]
+        expected = shared.source_alids_by_indices(mapped, expect_space=shared.index_space).tolist()
+        planted_on_panel = [
+            values[a]
+            for a in shared.identity_by_indices(mapped, expect_space=shared.index_space)["alid"]
+        ]
         assert expected == planted_on_panel
         assert any(v and len(v) == 130 for v in expected), "a planted long value is on the panel"
         assert any(v is None for v in expected) and any(v for v in expected)
         rows = np.arange(dense.n_variants)
-        assert dense.source_alids_by_indices(rows).tolist() == expected
+        assert (
+            dense.source_alids_by_indices(rows, expect_space=dense.index_space).tolist() == expected
+        )
         assert [r["source_alid"] for _, r in sorted(dense.variants_table().items())] == expected
         assert [r.source_alid for r in dense.records()] == expected
-        by = dense.by_indices(rows.tolist())
+        by = dense.by_indices(rows.tolist(), expect_space=dense.index_space)
         assert [by[int(k)].source_alid for k in rows] == expected
         lifted = {v: int(k) for k, v in enumerate(expected) if v and v not in {None}}
         found = dense.indices_by_source_alid(set(lifted))
@@ -508,7 +513,7 @@ def _resave(release: Path, edit) -> None:
     assert sidecar is not None and alid_sidecar is not None
     rows = np.arange(sidecar.n_rows)
     values = sidecar.values(rows, alid_sidecar.alids).tolist()
-    alids = alid_sidecar.alids(rows).tolist()
+    alids = alid_sidecar.alids(rows, expect_space=alid_sidecar.index_space).tolist()
     write_source_alid_sidecar(release, *edit(values, alids))
 
 

@@ -111,6 +111,13 @@ class ValidationOptions:
     #: field is named by its `clumps` attribute key (`opengwasdb.clumps.HaploidChromosome`).
     ld_stores_y: Mapping[str, str | Path] | None = None
     ld_stores_mt: Mapping[str, str | Path] | None = None
+    #: The Byte Genome `variant_table.ref_alt` and `variant_table.indel_left_aligned` read
+    #: a sample of the release's REFs and indels against (spec §20.0a, §20.1); without it
+    #: both are recorded as not run. `validate` reads no reference otherwise.
+    byte_genome: str | Path | None = None
+    #: The derived dbSNP table `variant_table.rsid_dbsnp` reads a sample of the release's
+    #: rsids against (spec §20.0a); without it that rule is recorded as not run.
+    dbsnp: str | Path | None = None
 
 
 class Target:
@@ -263,7 +270,7 @@ class Target:
     @cached_property
     def variant_axis(self) -> AnyVariantAxis:
         """The release's Variant Axis, opened on first use and closed by `close`."""
-        return self.store.variant_axis(aliases=False)
+        return self.store.validation_variant_axis()
 
     def close(self) -> None:
         """Release what this target opened for its rules."""

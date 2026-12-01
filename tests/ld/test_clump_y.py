@@ -77,8 +77,8 @@ def _slice(stores: dict[str, Path]) -> tuple[Slice, Identity]:
 def slice_of(first: Path, first_chrom: str, second: Path, chrom: str) -> tuple[Slice, Identity]:
     """A clump slice of the first `ROWS` `first_chrom` variants of `first` and the first `ROWS`
     `chrom` variants of `second`, in that order, strongest first within each."""
-    x = [a for a in table(first).alid.tolist() if a.startswith(f"{first_chrom}:")]
-    y = [a for a in table(second).alid.tolist() if a.startswith(f"{chrom}:")]
+    x = [a for a in table(first).keys.tolist() if a.startswith(f"{first_chrom}:")]
+    y = [a for a in table(second).keys.tolist() if a.startswith(f"{chrom}:")]
     names = [*x[:ROWS], *y[:ROWS]]
     chromosome = np.array([first_chrom] * ROWS + [chrom] * ROWS, dtype=object)
     position = np.array([int(a.split(":")[1]) for a in names], dtype=np.int64)
@@ -93,7 +93,7 @@ def slice_of(first: Path, first_chrom: str, second: Path, chrom: str) -> tuple[S
     identity = Identity(
         chromosome=chromosome,
         position=position,
-        sorted_alid=np.array(names, dtype=object),
+        key=np.array(names, dtype=object),
         swapped=np.zeros(n, dtype=bool),
         indel=np.zeros(n, dtype=bool),
         ambiguous=np.zeros(n, dtype=bool),
@@ -102,8 +102,8 @@ def slice_of(first: Path, first_chrom: str, second: Path, chrom: str) -> tuple[S
 
 
 def test_the_fixture_holds_x_in_one_store_and_y_in_the_other(stores: dict[str, Path]) -> None:
-    assert {a.split(":")[0] for a in table(stores["genome"]).alid.tolist()} == {"X"}
-    assert {a.split(":")[0] for a in table(stores["y"]).alid.tolist()} == {"Y"}
+    assert {a.split(":")[0] for a in table(stores["genome"]).keys.tolist()} == {"X"}
+    assert {a.split(":")[0] for a in table(stores["y"]).keys.tolist()} == {"Y"}
     with open_ld_store(stores["y"]) as ld:
         assert ld.provenance["panel"]["n"] == int(MALES.sum())
 
@@ -131,7 +131,7 @@ def test_with_a_y_store_the_y_rows_clump_against_it(
     assert (lead[:ROWS] >= 0).all() and (lead[:ROWS] < ROWS).all(), "X leads stay on X"
     assert (lead[ROWS:] >= ROWS).all(), "every Y row is clumped, led by a Y row"
     # Independently: the Y rows given to the Y Store directly, strongest first.
-    names = list(identity.sorted_alid[ROWS:])
+    names = list(identity.key[ROWS:])
     with open_ld_store(stores["y"]) as ld:
         found = ld.clump(names, np.arange(ROWS, 0, -1, dtype=np.float64), r2=ld.t_far, kb=KB)
     offset = {name: ROWS + k for k, name in enumerate(names)}
@@ -216,7 +216,7 @@ def test_a_males_only_genotype_store_is_a_y_store(
     finally:
         close_ld_stores(y_opened)
     assert (lead[:ROWS] >= 0).all() and (lead[:ROWS] < ROWS).all(), "X leads stay on X"
-    names = list(identity.sorted_alid[ROWS:])
+    names = list(identity.key[ROWS:])
     with open_ld_store(stores["y_genotypes"]) as ld:
         found = ld.clump(names, np.arange(ROWS, 0, -1, dtype=np.float64), r2=ld.t_far, kb=KB)
     offset = {name: ROWS + k for k, name in enumerate(names)}
@@ -233,58 +233,69 @@ def _dense_of_x_and_y(stores: dict[str, Path], path: Path) -> Path:
     return dense_of(identity, path, _assembly(stores["y"]))
 
 
-def dense_of(identity: Identity, path: Path, assembly: str) -> Path:
+def dense_of(
+    identity: Identity, path: Path, assembly: str, *, byte_genome: Path | None = None
+) -> Path:
     """A Dense Store of one EUR Analysis holding the rows of a slice's `identity` at a z that
     clears 5e-8, strongest first."""
     from clump_stores import Record, Row, _batch, set_ancestry
     from dense_sources import build_dense_from_records
 
-    z = np.linspace(40.0, 6.0, len(identity.sorted_alid))
+    z = np.linspace(40.0, 6.0, len(identity.key))
     rows = []
-    for alid, value in zip(identity.sorted_alid, z, strict=True):
-        chrom, pos, a, b = str(alid).split(":")
-        rows.append(Row(chrom, int(pos), a, b, float(value)))
-    build_dense_from_records(
-        [Record("a", row) for row in rows],
-        path,
-        batch=_batch,
-        store_id=f"clump-{path.stem}",
-        release_id=f"clump-{path.stem}-obs",
-        reference_assembly=assembly,
-    )
+    for key, value in zip(identity.key, z, strict=True):
+        chrom, pos, ref, alt = str(key).split(":")
+        rows.append(Row(chrom, int(pos), ref, alt, float(value)))
+    if byte_genome is None:
+        build_dense_from_records(
+            [Record("a", row) for row in rows], path, batch=_batch,
+            store_id=f"clump-{path.stem}", release_id=f"clump-{path.stem}-obs",
+            reference_assembly=assembly,
+        )
+    else:
+        _build_dense_cpra(rows, path, byte_genome)
     set_ancestry(path, {"a": "EUR"})
     return path
 
 
-def test_clump_takes_a_genotype_store_through_ld_store_y_and_validates(
+def test_clump_refuses_a_0_3_store_against_cpra_ld_stores_naming_both_forms(
     stores: dict[str, Path], tmp_path: Path
 ) -> None:
-    """`opengwasdb clump --ld-store-y EUR=<Genotype Store>` clumps the Y rows, records the
-    Genotype Store in `ld_stores_y` (and prints it), and the Store's clumps rules pass, the
-    re-clump with the same Y Store included."""
+    """A 0.3 Store's rows are keyed by ALID with statistics for A1; a build's LD Store and
+    Genotype Store are CPRA stores, r for ALT (#462). `opengwasdb clump` refuses the pair before
+    it writes anything, naming both forms (ADR 0108 §9): looked up as they stand, the Store's SNVs
+    whose REF sorts second would read r for the other allele."""
     from typer.testing import CliRunner
 
     from opengwasdb.cli.main import app
     from opengwasdb.clumps import read_clumps
     from opengwasdb.store import open_store
-    from opengwasdb.validation import validate_store
-    from opengwasdb.validation.rules.clumps import RULES
 
     store = _dense_of_x_and_y(stores, tmp_path / "xy.opengwasdb")
     genome, y = f"EUR={stores['genome']}", f"EUR={stores['y_genotypes']}"
     done = CliRunner().invoke(app, ["clump", str(store), "--ld-store", genome, "--ld-store-y", y])
-    assert done.exit_code == 0, done.output
-    printed = json.loads(done.stdout)
-    assert printed["ld_stores_y"]["EUR"]["kind"] == "genotype_store"
-    assert printed["markers"]["absent"] == 0, "no Y row is absent: the Genotype Store holds them"
-    (component,) = read_clumps(open_store(store))
-    assert component.clumps is not None
-    assert (component.clumps.lead >= 0).all()
-    result = validate_store(
-        store,
-        rules=[rule.name for rule in RULES],
-        ld_stores={ANCESTRY: stores["genome"]},
-        ld_stores_y={ANCESTRY: stores["y_genotypes"]},
+    assert done.exit_code != 0
+    assert "signed_for=a1" in done.output and "signed_for=alt" in done.output, done.output
+    assert "cannot look up release" in done.output
+    assert read_clumps(open_store(store))[0].clumps is None, "nothing was written"
+
+
+def _build_dense_cpra(rows: list, path: Path, genome: Path) -> None:
+    from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
+    from tests.dbsnp_writer_fixtures import study_dbsnp
+    from tests.pass2_fixtures import write_vcf
+
+    source = write_vcf(
+        path.with_suffix(".vcf"),
+        [(row.chrom, row.pos, row.ref, row.alt, row.z, 1.0, 0.25) for row in rows],
     )
-    assert result.ok, [f.as_dict() for f in result.findings]
-    assert "clumps.reclump" not in result.skipped, "the re-clump ran, with the Y Store"
+    manifest = path.with_suffix(".tsv")
+    manifest.write_text(
+        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+        "\tsource_assembly\n"
+        f"a\t{source}\tA\t10000\tsd\tdeclared_standardised\thg38\n"
+    )
+    build_dense_from_vcf_manifest(
+        manifest, path, byte_genome=genome, dbsnp=study_dbsnp(genome),
+        store_id="clump-cpra", release_id=path.stem
+    )

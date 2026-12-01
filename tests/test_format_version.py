@@ -199,3 +199,40 @@ def test_a_writer_reads_the_layout_from_the_series_not_the_current_version():
 #: The version tables as they were before #467: the package that does not know 0.3.
 _BEFORE_0_3 = {(0, 1): (0,), (0, 2): (3,)}
 
+
+
+def test_a_0_4_0_source_is_completed_to_0_4_0():
+    """A valid 0.4.0 release is one this build completes, to 0.4.0 (spec §21.4, #517): it keeps
+    its CPRA keys and ALT signs, so the completed stamp is 0.4.0 with or without regions."""
+    assert store_open.check_writable_format_version("0.4.0", source="source release X") == "0.4.0"
+    for regions in (False, True):
+        assert (
+            store_open.completed_format_version(
+                "0.4.0", carries_regions=regions, carries_cpra_normal_form=True
+            )
+            == "0.4.0"
+        )
+    # a 0.4.0 stamp without its form is still refused for the stamp, never completed
+    with pytest.raises(store_format.UnsupportedFormatVersion, match="carries no cpra_normal_form"):
+        store_open.completed_format_version("0.4.0", carries_regions=False)
+    assert (
+        store_open.check_format_version_stamp(
+            "0.4.0", carries_regions=False, carries_cpra_normal_form=True
+        )
+        == "0.4.0"
+    )
+
+
+def test_the_engine_advertises_cpra_activation_without_changing_the_legacy_format():
+    """The Stores pin probe advertises the newest writer before rollout selection."""
+    from opengwasdb import store
+    from opengwasdb.store.rewrite import TARGET_FORMAT_VERSION
+
+    assert store_open.CURRENT_FORMAT_VERSION == "0.4.0"
+    assert store.CURRENT_FORMAT_VERSION == store_open.CURRENT_FORMAT_VERSION
+    legacy_stamp = store_format.format_version_for(
+        carries_regions=False, reference_first_indels=True
+    )
+    assert legacy_stamp == "0.3.0"
+    assert TARGET_FORMAT_VERSION == "0.3.0"
+    assert store_open.completed_format_version("0.3.0", carries_regions=False) == "0.3.0"

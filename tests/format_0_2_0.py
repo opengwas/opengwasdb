@@ -146,7 +146,7 @@ def round_se_exceptions(release: Path) -> int:
     store = open_store(release)
     completed = store.manifest.completion_state.value == "reference_completed"
     grid = DenseGridReader.open(store.arrays(), store.manifest.encoding, requires_mask=completed)
-    cells = grid.inspect(Cells.variants(np.arange(grid.n_variants)))
+    cells = grid.inspect(Cells.variants(np.arange(grid.n_variants)), expect_spaces=grid.spaces)
     present = np.isfinite(cells.se)
     positions = (
         cells.variant_index[present].astype(np.int64) * grid.n_analyses

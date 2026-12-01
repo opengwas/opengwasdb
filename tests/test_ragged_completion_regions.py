@@ -37,7 +37,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from ld_blocks import write_ld_block
+from ld_blocks import compress_indel_reference, write_ld_block
 from region_tables import edit_manifest, with_regions, write_region_table
 from stored_rows import stored_rows
 from test_ragged_completion import _write_ssf_manifest
@@ -156,7 +156,7 @@ class Rows:
 def completed_rows(store: Path, analysis: int, source: Path | None = None) -> Rows:
     rows = stored_rows(store, analysis)
     with closing(VariantAxis(store)) as axis:
-        records = axis.by_indices(rows.variant_index.tolist())
+        records = axis.by_indices(rows.variant_index.tolist(), expect_space=axis.index_space)
     alids = [records[int(v)].alid for v in rows.variant_index]
     flags = rows.flags if rows.flags is not None else np.zeros(len(alids), dtype=np.uint8)
     observed: frozenset[str] = frozenset()
@@ -340,8 +340,6 @@ def _add_indel_rows(panel: Path) -> Path:
     """`_write_panel`'s blocks with the unnamed, `DECLARED` and observed-deletion
     rows, in position order, each row's `EA` its id's first allele; and the panel's
     indel-reference table, which settles every one of them but the unnamed ones."""
-    import test_panel_indels as panel_fixture
-
     added: dict[str, list[str]] = {}
     for chromosome, bp in [*UNNAMED.items(), *UNNAMED_INSIDE.items()]:
         added.setdefault(chromosome, []).append(f"{chromosome}:{bp}:A:AT")
@@ -373,7 +371,7 @@ def _add_indel_rows(panel: Path) -> Path:
         ),
         encoding="utf-8",
     )
-    panel_fixture._compress_and_index(table)
+    compress_indel_reference(table)
     return panel
 
 

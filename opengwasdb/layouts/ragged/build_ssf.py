@@ -28,11 +28,12 @@ from numpy.typing import DTypeLike
 
 from opengwasdb import admission
 from opengwasdb.admission.declared import declared_rules
+from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, named_build
 from opengwasdb.build.eaf_orientation import (
     EafOrientationReport,
     check_eaf_orientation,
     enforce_eaf_orientation,
-    load_eaf_reference,
+    load_check_reference,
     select_sites,
 )
 from opengwasdb.build.effect_consistency import (
@@ -47,14 +48,18 @@ from opengwasdb.layouts.build_manifest import check_ragged_sd_scale, original_sd
 from opengwasdb.layouts.ragged import RAGGED_REFERENCE_ASSEMBLY, RaggedBuildResult, trait_positions
 from opengwasdb.layouts.ragged.analyses import molecular_analysis
 from opengwasdb.layouts.ragged.by_variant import build_variant_index
+from opengwasdb.layouts.ragged.cpra_rows import CpraHarvest, HeldRows, on_cpras
 from opengwasdb.layouts.ragged.provenance import ragged_provenance
 from opengwasdb.layouts.ragged.ssf_lift import (
     STORE_BUILD,
+    CpraTargets,
     LiftOptions,
+    PlacedBatch,
     SitePlacement,
     place_batch,
     place_held_sources,
     require_liftable,
+    source_sites,
 )
 from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
@@ -75,24 +80,23 @@ from opengwasdb.model.regions import (
 )
 from opengwasdb.readers.assembly import declared_build
 from opengwasdb.readers.gwas_ssf import GWAS_SSF_CAPABILITY
-from opengwasdb.readers.interface import (
-    StreamTally,
-)
+from opengwasdb.readers.interface import StreamTally, reader_declaration
 from opengwasdb.readers.registry import SourceSpec, open_source
 from opengwasdb.readers.rows import ReaderBatch
 from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
 from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
+from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.manifest import RegionsEntry
 from opengwasdb.top_hits import add_hit_counts
-from opengwasdb.variants.axis import (
-    write_variant_axis,
-)
+from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, alid_sort_key, write_variant_axis
+from opengwasdb.variants.dbsnp_build import BuildDbsnp
 from opengwasdb.variants.normalise import (
     CanonicalVariant,
     chromosome_sort_key,
 )
 from opengwasdb.variants.routing import SourceKey, collapse_duplicates, union_names
+from opengwasdb.variants.routing.cpra import HeldSettlement
 from opengwasdb.variants.routing.keys import note_origin
 from opengwasdb.variants.rsid import RsidConflictPolicy
 
@@ -263,13 +267,16 @@ class _Assoc(NamedTuple):
     eaf: float | None
 
 
-def _admitted_batches(a: AnalyteInput, gate: admission.Gate) -> list[ReaderBatch]:
+def _admitted_batches(
+    a: AnalyteInput, gate: admission.Gate
+) -> tuple[list[ReaderBatch], bool | None]:
     """One filtered file's rows that its Analysis's Admission gate keeps, in file order.
 
     Read by the GWAS-SSF Source Reader, oriented to A1. The gate judges them
     by the Analysis's declared INFO and MAF filters too (D2), from the
     declared score column and the file's own frequency, after the rows the
-    reader dropped for a malformed identity are named (#365).
+    reader dropped for a malformed identity are named (#365). With them, the reader's
+    declaration of every row (`reader_declaration`; None where each row says its own).
     """
     declaration = gate.rules.info.imputation_score_declaration
     reader = open_source(
@@ -282,7 +289,8 @@ def _admitted_batches(a: AnalyteInput, gate: admission.Gate) -> list[ReaderBatch
     tally = StreamTally()
     batches = list(reader.stream_batches(tally))
     gate.streamed(tally)
-    return [_kept(batch, gate, declared=declaration is not None) for batch in batches]
+    kept = [_kept(batch, gate, declared=declaration is not None) for batch in batches]
+    return kept, reader_declaration(reader)
 
 
 def _kept(batch: ReaderBatch, gate: admission.Gate, *, declared: bool) -> ReaderBatch:
@@ -382,6 +390,8 @@ def build_ragged_from_ssf(
     liftover_failure_threshold: float = 0.01,
     regions: str | Path | None = None,
     n_workers: int = 1,
+    byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> RaggedBuildResult:
     """Build a Ragged Observed-Only Store from filtered GWAS-SSF inputs.
 
@@ -401,28 +411,26 @@ def build_ragged_from_ssf(
     at a time. ``regions``, the bundle's region table, is refused whole before
     anything is built and written into the Store as `regions.tsv` (issue #430).
     ``n_workers``: sources the effect-consistency check reads at once (#510).
+    A 0.4.0 build requires both ``byte_genome`` and its derived ``dbsnp`` table (ADR 0110).
     """
-    coverage = coverage_for_layout(association_coverage, PrimaryStorageLayout.RAGGED)
-    table = None if regions is None else read_region_table(regions, RAGGED_REFERENCE_ASSEMBLY)
-    out = Path(output_path)
-    with OpenGWASDBStore.staging(out, overwrite=overwrite) as staged:
-        return _build_ssf_release(
-            staged, out, (manifest_path, filtered_dir),
-            _SsfBuildRequest(
-                store_id=store_id,
-                release_id=release_id,
-                coverage=coverage,
-                eaf_reference=eaf_reference,
-                eaf_reference_ancestry=eaf_reference_ancestry,
-                allow_unverified_eaf=allow_unverified_eaf,
-                admission_record=admission.admission_record_for(out, admission_record),
-                lift=LiftOptions(
-                    None if chain_file is None else Path(chain_file), liftover_failure_threshold
+    with named_build(byte_genome, dbsnp) as (cpra, dbsnp_input):
+        coverage = coverage_for_layout(association_coverage, PrimaryStorageLayout.RAGGED)
+        table = None if regions is None else read_region_table(regions, RAGGED_REFERENCE_ASSEMBLY)
+        out = Path(output_path)
+        with OpenGWASDBStore.staging(out, overwrite=overwrite) as staged:
+            return _build_ssf_release(
+                staged, out, (manifest_path, filtered_dir),
+                _SsfBuildRequest(
+                    store_id=store_id, release_id=release_id, coverage=coverage,
+                    eaf_reference=eaf_reference, eaf_reference_ancestry=eaf_reference_ancestry,
+                    allow_unverified_eaf=allow_unverified_eaf,
+                    admission_record=admission.admission_record_for(out, admission_record),
+                    lift=LiftOptions(
+                        None if chain_file is None else Path(chain_file), liftover_failure_threshold
+                    ),
+                    regions=table, n_workers=n_workers, cpra=cpra, dbsnp=dbsnp_input,
                 ),
-                regions=table,
-                n_workers=n_workers,
-            ),
-        )
+            )
 
 
 @dataclass(frozen=True)
@@ -441,6 +449,9 @@ class _SsfBuildRequest:
     regions: RegionTable | None = None
     #: Sources the effect-consistency check reads at once (#510).
     n_workers: int = 1
+    #: A 0.4.0 build's verified Byte Genome (#517); None for a 0.3.0 build.
+    cpra: CpraBuild | None = None
+    dbsnp: BuildDbsnp | None = None
 
 
 def _build_ssf_release(
@@ -464,29 +475,29 @@ def _build_ssf_release(
         eaf_reference=request.eaf_reference,
         eaf_reference_ancestry=request.eaf_reference_ancestry,
         allow_unverified_eaf=request.allow_unverified_eaf,
+        keys_are_cpras=request.cpra is not None,
     )
-    variants, alid_to_idx = _build_variant_axis(
-        staged, ingested.alid_variant, ingested.rsid_by_alid, ingested.source_alid_by_alid
+    alid_to_idx, dbsnp_provenance = _build_variant_axis(
+        staged, ingested.alid_variant, ingested.rsid_by_alid, ingested.source_alid_by_alid,
+        dbsnp=request.dbsnp,
     )
+    n_variants = len(alid_to_idx)
     csr, encoding, eaf_scopes = _encode_ssf_csr(
-        ingested.per_analysis, alid_to_idx, len(analytes), len(variants), staged.path,
+        ingested.per_analysis, alid_to_idx, len(analytes), n_variants, staged.path,
         [a.se_divisor for a in analytes],
     )
     _write_indexes_and_metadata(
         staged, analytes, eaf_scopes, encoding=encoding, eaf_report=eaf_report,
         consistency=consistency, csr=csr,
+        identity=ReleaseIdentity(request.store_id, request.release_id),
     )
     regions = None
     if request.regions is not None:
         print("Writing regions.tsv...")
         regions = store_regions(staged.path, request.regions)
     _write_manifest(
-        staged,
-        request.store_id,
-        request.release_id,
-        n_variants=len(variants),
-        n_analyses=len(analytes),
-        n_associations=csr.n_associations,
+        staged, request.store_id, request.release_id,
+        n_variants=n_variants, n_analyses=len(analytes), n_associations=csr.n_associations,
         manifest_path=str(manifest_path),
         stored_effect_scale=",".join(sorted({a.stored_effect_scale.value for a in analytes})),
         association_coverage=request.coverage,
@@ -497,9 +508,11 @@ def _build_ssf_release(
         ),
         lift=ingested.lift,
         regions=regions,
+        cpra=None if request.cpra is None else request.cpra.declared(ingested.admission),
+        dbsnp=dbsnp_provenance,
     )
     return _finalise_result(
-        out, len(variants), len(analytes), csr.n_associations, request.coverage
+        out, n_variants, len(analytes), csr.n_associations, request.coverage
     )
 
 
@@ -603,8 +616,10 @@ class _Ingested:
     alid_variant: dict[str, CanonicalVariant]
     rsid_by_alid: dict[str, str]
     lift: dict[str, object] | None = None
-    #: Each variant's `source_alid` (`_Harvest.origin`).
+    #: Each variant's `source_alid` (`_Harvest.origin`), or a 0.4.0 one's `source_cpra`.
     source_alid_by_alid: dict[str, str | None] = field(default_factory=dict)
+    #: The Admission Record's counts by Analysis, which a 0.4.0 manifest restates (#517).
+    admission: Mapping[str, admission.AdmissionCounts] = field(default_factory=dict)
 
 
 def _ingest_ssf_sources(
@@ -628,22 +643,61 @@ def _ingest_ssf_sources(
     build with a source to lift holds every Analysis's admitted rows until the
     lift has placed their sites together (`_ingest_lifted`).
     """
+    settled = None if request.cpra is None else _Settling(HeldSettlement(request.cpra.genome))
     if any(a.source_build != STORE_BUILD for a in analytes):
-        return _ingest_lifted(analytes, record, rules, request.lift)
+        return _ingest_lifted(analytes, record, rules, request.lift, settled)
     per_analysis: list[list[_Assoc]] = []
     harvest = _Harvest()
-    for a in analytes:
+    for rank, a in enumerate(analytes):
         with record.gate(rules[a.analysis_id].judging_positions_on(a.source_build)) as gate:
-            batches = _admitted_batches(a, gate)
-            for batch in batches:
-                harvest.add(batch)
+            batches, every_row = _admitted_batches(a, gate)
+            if settled is not None:
+                batches = settled.placed(batches, every_row, HeldRows([]), gate, rank)
+            else:
+                for batch in batches:
+                    harvest.add(batch)
             recs, n_consistent, n_conflicting = _dedupe_per_analysis(batches, gate)
         per_analysis.append(recs)
         _print_ingest_summary(a, recs, n_consistent, n_conflicting)
-    record.finish()
+    counts = record.finish().counts
+    found = harvest if settled is None else settled.harvest
     return _Ingested(
-        per_analysis, harvest.alid_variant, harvest.names(), source_alid_by_alid=harvest.origin
+        per_analysis, found.alid_variant, found.names(), source_alid_by_alid=found.origin,
+        admission=counts,
     )
+
+
+@dataclass
+class _Settling:
+    """A 0.4.0 build's settlement of its admitted rows (`cpra_rows.on_cpras`), and the
+    CPRAs they reach (`CpraHarvest`)."""
+
+    settlement: HeldSettlement
+    harvest: CpraHarvest = field(default_factory=CpraHarvest)
+
+    def placed(
+        self,
+        batches: list[ReaderBatch],
+        every_row: bool | None,
+        how: HeldRows,
+        gate: admission.Gate,
+        rank: int,
+        sources: list[np.ndarray] | None = None,
+    ) -> list[ReaderBatch]:
+        """``batches``, rows on GRCh38, settled: each row that forms no CPRA dropped by
+        ``gate``, the rest keyed by CPRA and signed for ALT. ``how`` says how they reached
+        GRCh38, and ``sources`` holds a lifted batch's source ALIDs, its sites' own."""
+        label = f"Analysis {gate.rules.analysis_id}'s reader"
+        out = []
+        for at, batch in enumerate(batches):
+            spelt = batch if sources is None else replace(batch, alid=sources[at])
+            held = replace(how, sites=source_sites(spelt))
+            rows = on_cpras(
+                batch, held, batch.declarations(every_row, label), gate, self.settlement
+            )
+            self.harvest.add(rows, held, rank)
+            out.append(rows.batch)
+        return out
 
 
 def _ingest_lifted(
@@ -651,6 +705,7 @@ def _ingest_lifted(
     record: admission.AdmissionRecord,
     rules: Mapping[str, admission.AnalysisRules],
     options: LiftOptions,
+    settled: _Settling | None = None,
 ) -> _Ingested:
     """`_ingest_ssf_sources` for a build with a source on another build.
 
@@ -659,33 +714,79 @@ def _ingest_lifted(
     Routing Key both builds declare is dropped from the Analyses of each, so
     neither can be settled one Analysis at a time. Every Analysis's rows are
     held until then, and are harvested after, in Manifest Row order, so a
-    variant's rsid is the one it would have had were every source on GRCh38.
+    variant's rsid is the one it would have had were every source on GRCh38. A 0.4.0
+    build (``settled``) lifts an indel by its span and settles the placed rows (#517).
     """
     with ExitStack() as stack:
         gates = [
             stack.enter_context(record.gate(rules[a.analysis_id].judging_positions_on(a.source_build)))
             for a in analytes
         ]
-        held = [_admitted_batches(a, g) for a, g in zip(analytes, gates, strict=True)]
+        held, every_row = _read_held(analytes, gates)
         lifted = [a.source_build != STORE_BUILD for a in analytes]
-        placement = place_held_sources(list(zip(lifted, held, strict=True)), options)
+        placement = place_held_sources(
+            list(zip(lifted, held, strict=True)), options, _targets(settled, every_row)
+        )
         harvest = _Harvest()
         per_analysis: list[list[_Assoc]] = []
         for index, (a, gate) in enumerate(zip(analytes, gates, strict=True)):
             batches, held[index] = held[index], []
+            into = _harvest_for(harvest, settled, every_row[index], index)
             recs, n_consistent, n_conflicting = _place_analysis(
-                batches, lifted[index], placement, gate, harvest
+                batches, lifted[index], placement, gate, into
             )
             per_analysis.append(recs)
             _print_ingest_summary(a, recs, n_consistent, n_conflicting)
     summary = record.finish()
-    record.write_lift_collisions(placement.collisions.sources)
-    if not harvest.alid_variant:
+    record.write_lift_collisions(placement.collisions.sources, cpra_keys=settled is not None)
+    found: _Harvest | CpraHarvest = harvest if settled is None else settled.harvest
+    if not found.alid_variant:
         raise ValueError(_nothing_placed(summary))
     return _Ingested(
-        per_analysis, harvest.alid_variant, harvest.names(),
-        placement.provenance(options.chain_file), harvest.origin,
+        per_analysis, found.alid_variant, found.names(),
+        placement.provenance(options.chain_file), found.origin, summary.counts,
     )
+
+
+def _read_held(
+    analytes: list[AnalyteInput], gates: list[admission.Gate]
+) -> tuple[list[list[ReaderBatch]], list[bool | None]]:
+    """Each Analysis's admitted batches, and its reader's declaration of every row."""
+    read = [_admitted_batches(a, g) for a, g in zip(analytes, gates, strict=True)]
+    return [batches for batches, _ in read], [said for _, said in read]
+
+
+def _targets(settled: _Settling | None, every_row: list[bool | None]) -> CpraTargets | None:
+    """What a 0.4.0 lift settles its collisions against; None for a 0.3.0 build."""
+    return None if settled is None else CpraTargets(settled.settlement, every_row)
+
+
+def _harvest_for(
+    harvest: _Harvest, settled: _Settling | None, every_row: bool | None, rank: int
+) -> _Harvest | _SettledAnalysis:
+    """Where one Analysis's placed rows go: the 0.3 harvest, or a 0.4.0 build's settlement."""
+    return harvest if settled is None else _SettledAnalysis(settled, every_row, rank)
+
+
+@dataclass(frozen=True)
+class _SettledAnalysis:
+    """One Analysis of a lifted 0.4.0 build, as `_place_analysis` settles its rows: the
+    build's settlement, its reader's declaration of every row, and its manifest rank."""
+
+    settled: _Settling
+    every_row: bool | None
+    rank: int
+
+    def kept(
+        self, placed: list[PlacedBatch], lifted: bool, placement: SitePlacement,
+        gate: admission.Gate,
+    ) -> list[ReaderBatch]:
+        """The Analysis's placed rows that form a CPRA, settled (`_Settling.placed`)."""
+        how = HeldRows([], lifted=lifted, reoriented=placement.reoriented if lifted else ())
+        return self.settled.placed(
+            [one.batch for one in placed], self.every_row, how, gate, self.rank,
+            [one.source_alid for one in placed],
+        )
 
 
 def _nothing_placed(summary: admission.AdmissionSummary) -> str:
@@ -714,22 +815,31 @@ def _place_analysis(
     lifted: bool,
     placement: SitePlacement,
     gate: admission.Gate,
-    harvest: _Harvest,
+    harvest: _Harvest | _SettledAnalysis,
 ) -> tuple[list[_Assoc], int, int]:
     """One Analysis's admitted rows on GRCh38: the lift's drops counted in its
-    gate, the rows that remain harvested and then deduplicated."""
+    gate, the rows that remain harvested and then deduplicated; on a 0.4.0 build
+    (`_SettledAnalysis`) settled to CPRAs first."""
     placed = [place_batch(batch, lifted, placement) for batch in batches]
     for one in placed:
-        gate.unplaced(admission.Reason.LIFT_UNMAPPED, one.unmapped)
-        gate.unplaced(admission.Reason.LIFT_AMBIGUOUS, one.ambiguous)
-        for reason, keys in one.away.items():
-            gate.unplaced(admission.Reason(reason), keys)
-        gate.unplaced(admission.Reason.LIFT_COLLISION, one.collided)
+        _count_lift_drops(one, gate)
+    if isinstance(harvest, _SettledAnalysis):
+        return _dedupe_per_analysis(harvest.kept(placed, lifted, placement, gate), gate)
+    for one in placed:
         if lifted:
             harvest.add_lifted(one.batch, one.source_alid)
         else:
             harvest.add(one.batch)
     return _dedupe_per_analysis([one.batch for one in placed], gate)
+
+
+def _count_lift_drops(one: PlacedBatch, gate: admission.Gate) -> None:
+    """Drop, in ``gate``, each row the lift could not place, under its reason."""
+    gate.unplaced(admission.Reason.LIFT_UNMAPPED, one.unmapped)
+    gate.unplaced(admission.Reason.LIFT_AMBIGUOUS, one.ambiguous)
+    for reason, keys in one.away.items():
+        gate.unplaced(admission.Reason(reason), keys)
+    gate.unplaced(admission.Reason.LIFT_COLLISION, one.collided)
 
 
 #: What the harvest's refusal calls this build (ADR 0066).
@@ -924,8 +1034,10 @@ def _verify_eaf_orientation(
     eaf_reference: str | Path | None,
     eaf_reference_ancestry: str | None,
     allow_unverified_eaf: bool,
+    keys_are_cpras: bool = False,
 ) -> EafOrientationReport:
-    """Check every analysis's A1-oriented EAF before anything is written.
+    """Check every analysis's A1-oriented EAF before anything is written; a 0.4.0
+    build's (``keys_are_cpras``) ALT-oriented, by CPRA (`load_check_reference`, §9.1).
 
     Each Analysis's stored-frequency observations are correlated against the
     reference, or -- with no reference and three or more Analyses -- against
@@ -940,7 +1052,10 @@ def _verify_eaf_orientation(
     reference = (
         None
         if eaf_reference is None
-        else load_eaf_reference(eaf_reference, eaf_sites, ancestry=eaf_reference_ancestry)
+        else load_check_reference(
+            eaf_reference, eaf_sites, ancestry=eaf_reference_ancestry,
+            keys_are_cpras=keys_are_cpras,
+        )
     )
     report = check_eaf_orientation(
         {
@@ -961,7 +1076,9 @@ def _build_variant_axis(
     alid_variant: dict[str, CanonicalVariant],
     rsid_by_alid: dict[str, str],
     source_alid_by_alid: dict[str, str | None],
-) -> tuple[list[CanonicalVariant], dict[str, int]]:
+    *,
+    dbsnp: BuildDbsnp | None = None,
+) -> tuple[dict[str, int], dict[str, Any] | None]:
     """Sort the unique canonical variants into the axis and index the store.
 
     No `analyses` table (ADR 0034, issue #69): analyses.tsv is the sole
@@ -969,16 +1086,20 @@ def _build_variant_axis(
     0.3.0 only a Reference-Completed release carries one, which completion
     creates to hold `completion_quality` (ADR 0102, #471).
     """
+    # A 0.4.0 axis is in spec §4.0's order, REF and ALT after the position.
     variants = sorted(
         alid_variant.values(),
-        key=lambda v: (chromosome_sort_key(v.chromosome), v.position),
+        key=(lambda v: alid_sort_key(v.alid)) if dbsnp is not None
+        else (lambda v: (chromosome_sort_key(v.chromosome), v.position)),
     )
     alid_to_idx = {v.alid: i for i, v in enumerate(variants)}
     print(f"Canonical variants: {len(variants):,}")
-    write_variant_axis(
-        staged.path, variants, rsid_by_alid, [source_alid_by_alid.get(v.alid) for v in variants]
+    dbsnp_provenance = write_variant_axis(
+        staged.path, variants, rsid_by_alid, [source_alid_by_alid.get(v.alid) for v in variants],
+        series=CPRA_AXIS if dbsnp is not None else ALID_AXIS,
+        dbsnp=dbsnp,
     )
-    return variants, alid_to_idx
+    return alid_to_idx, dbsnp_provenance
 
 
 def _encode_ssf_csr(
@@ -1079,6 +1200,7 @@ def _write_indexes_and_metadata(
     eaf_report: EafOrientationReport,
     consistency: EffectConsistencyReport,
     csr: RaggedCSRWriter,
+    identity: ReleaseIdentity,
 ) -> None:
     """Build the top-hit index and write analyses.tsv from the manifest.
 
@@ -1089,7 +1211,7 @@ def _write_indexes_and_metadata(
     are added from the just-built index, and `csr` counts what it left out of
     each (issue #338).
     """
-    build_ragged_top_hit_indexes(staged.path, encoding=encoding)
+    build_ragged_top_hit_indexes(staged.path, encoding=encoding, identity=identity)
 
     print("Writing analyses.tsv...")
     analyses = [
@@ -1139,6 +1261,8 @@ def _write_manifest(
     eaf_orientation: dict[str, Any] | None = None,
     lift: dict[str, object] | None = None,
     regions: RegionsEntry | None = None,
+    cpra: CpraDeclarations | None = None,
+    dbsnp: dict[str, Any] | None = None,
 ) -> None:
     staged.write_manifest(
         observed_only_release_manifest(
@@ -1160,6 +1284,8 @@ def _write_manifest(
                 **({"eaf_orientation": eaf_orientation} if eaf_orientation is not None else {}),
                 **({"lift": lift} if lift is not None else {}),
                 "ragged": ragged_provenance(staged.path, encoding),
+                **({"dbsnp": dbsnp} if dbsnp is not None else {}),
             },
+            cpra=cpra,
         )
     )

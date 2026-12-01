@@ -317,7 +317,7 @@ def test_the_cli_takes_pc_check_from(
     argv += ["--panel-id", fx.PANEL_ID, "--ancestry", "EUR", "--genotype-source", "Test Panel"]
     argv += ["--k", str(K), "--pcs", str(panel.pcs), "--pc-source", "Test Panel PCs"]
     argv += ["--info-min", "none", "--r-scale", str(fx.R_SCALE), "--t-partner", str(fx.T_PARTNER)]
-    argv += ["--pc-check-from", str(main_store)]
+    argv += ["--pc-check-from", str(main_store), "--byte-genome", str(fx.inputs(pgen).byte_genome)]
     assert cli.main(argv) == 0
     printed = json.loads(capsys.readouterr().out)
     assert printed["adjustment"]["pc_check_from"]["panel_id"] == fx.PANEL_ID

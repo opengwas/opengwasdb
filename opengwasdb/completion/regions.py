@@ -30,13 +30,22 @@ as the source holds it.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from ogquery.cpra import ReferenceSequence
 
-from opengwasdb.completion.ld_panel import LDBlock, list_all_blocks
+from opengwasdb.completion.block import panel_positions
+from opengwasdb.completion.ld_panel import (
+    LDBlock,
+    PanelIndelReference,
+    list_all_blocks,
+    open_panel_indel_reference,
+)
+from opengwasdb.completion.prepared_panel import cpra_blocks
 from opengwasdb.model.analyses import Analysis
 from opengwasdb.model.ld_panel_files import list_chromosomes
 from opengwasdb.model.regions import (
@@ -54,6 +63,7 @@ from opengwasdb.variants.normalise import chromosome_sort_key
 __all__ = [
     "RegionBlocks",
     "analysis_regions",
+    "block_region_positions",
     "has_trait_position",
     "inside",
     "region_blocks",
@@ -185,18 +195,45 @@ def inside(regions: Iterable[Region], chromosome: str, positions: np.ndarray) ->
     return found
 
 
-def _overlaps(block: LDBlock, region: Region) -> bool:
-    return not (block.end_bp < region.start or block.start_bp > region.end)
+def block_region_positions(block: LDBlock) -> np.ndarray:
+    """Positions a region tests, including the left-aligned positions of placed CPRAs."""
+    if block.oriented_eaf is None:
+        return panel_positions(block)
+    return np.array(
+        [0 if key is None else int(key.split(":")[1]) for key in block.alids],
+        dtype=np.int64,
+    )
 
 
-def _blocks_overlapping(blocks: Sequence[LDBlock], held: Sequence[Region]) -> list[LDBlock]:
+@dataclass(frozen=True)
+class _RegionalBlock:
+    block: LDBlock
+    start: int
+    end: int
+
+    @classmethod
+    def from_panel(cls, block: LDBlock) -> _RegionalBlock:
+        """Keep the panel interval and include any named CPRA shifted beyond it."""
+        start, end = block.start_bp, block.end_bp
+        if block.oriented_eaf is not None:
+            positions = block_region_positions(block)
+            placed = positions[positions > 0]
+            if placed.size:
+                start, end = min(start, int(placed.min())), max(end, int(placed.max()))
+        return cls(block, start, end)
+
+    def overlaps(self, region: Region) -> bool:
+        return self.start <= region.end and region.start <= self.end
+
+
+def _blocks_overlapping(blocks: Sequence[_RegionalBlock], held: Sequence[Region]) -> list[LDBlock]:
     """The blocks, in panel order, whose extent overlaps one of `held`."""
-    return [b for b in blocks if any(_overlaps(b, r) for r in held)]
+    return [b.block for b in blocks if any(b.overlaps(r) for r in held)]
 
 
-def _overlapping_none(held: Sequence[Region], blocks: Sequence[LDBlock]) -> list[Region]:
+def _overlapping_none(held: Sequence[Region], blocks: Sequence[_RegionalBlock]) -> list[Region]:
     """The regions no block's extent overlaps: nothing is completed in them."""
-    return [r for r in held if not any(_overlaps(b, r) for b in blocks)]
+    return [r for r in held if not any(b.overlaps(r) for b in blocks)]
 
 
 def _by_chromosome(
@@ -219,7 +256,9 @@ class RegionBlocks:
 
 
 def region_blocks(
-    regions: Mapping[int, Sequence[Region]], ld_dir: str | Path, ancestry: str
+    regions: Mapping[int, Sequence[Region]], ld_dir: str | Path, ancestry: str,
+    *, genome: ReferenceSequence | None = None, prepared_dir: Path | None = None,
+    indel_reference: PanelIndelReference | None = None,
 ) -> RegionBlocks:
     """Per Analysis, the LD blocks whose extent overlaps one of its regions, in panel order.
 
@@ -228,15 +267,32 @@ def region_blocks(
     overlaps, in a gap of the panel or on a chromosome it lacks, is completed nowhere:
     legitimately, so it is returned (`uncovered`) for the caller to report, not refused.
     """
+    if genome is None:
+        return _region_blocks(regions, ld_dir, ancestry, lambda chrom: list_all_blocks(
+            ld_dir, ancestry, chrom,
+        ))
+    reference = (
+        open_panel_indel_reference(Path(ld_dir) / ancestry)
+        if indel_reference is None else nullcontext(indel_reference)
+    )
+    with reference as indels:
+        return _region_blocks(regions, ld_dir, ancestry, lambda chrom: cpra_blocks(
+            prepared_dir, Path(ld_dir), ancestry, chrom, genome, indel_reference=indels,
+        ))
+
+
+def _region_blocks(
+    regions: Mapping[int, Sequence[Region]], ld_dir: str | Path, ancestry: str,
+    read_blocks: Callable[[str], Iterable[LDBlock]],
+) -> RegionBlocks:
     directory = {normalise_chromosome(c): c for c in list_chromosomes(ld_dir, ancestry)}
     found: dict[int, list[LDBlock]] = defaultdict(list)
     uncovered: list[Region] = []
     for chromosome, by_analysis in _by_chromosome(regions):
-        blocks = (
-            list_all_blocks(ld_dir, ancestry, directory[chromosome])
-            if chromosome in directory
-            else []
-        )
+        blocks = [
+            _RegionalBlock.from_panel(block)
+            for block in read_blocks(directory[chromosome])
+        ] if chromosome in directory else []
         for index, held in by_analysis.items():
             uncovered += _overlapping_none(held, blocks)
             found[index] += _blocks_overlapping(blocks, held)

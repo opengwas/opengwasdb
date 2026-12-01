@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
+import pytest
+from ogquery.release import open_release
 from typer.main import get_command
 from typer.testing import CliRunner
 
@@ -21,6 +24,11 @@ from opengwasdb.ancestry.subset import build_hybrid_from_catalogue, subset_catal
 from opengwasdb.cli.main import app
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.validation import validate_store
+from opengwasdb.variants.dbsnp import DbsnpError
+from opengwasdb.variants.dbsnp_build import BuildDbsnp
+from opengwasdb.variants.reference import CPRA_MARKER
+from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
+from tests.pass2_fixtures import write_vcf
 
 
 def _store_analysis_ids(store: Path) -> set[str]:
@@ -251,3 +259,78 @@ def test_build_hybrid_from_catalogue_cli(tmp_path):
     # The record is where the caller named it, and not beside the Store.
     assert (tmp_path / "admission" / "admission.json").is_file()
     assert not (tmp_path / "eur_cli.opengwasdb.admission").exists()
+
+
+def test_catalogue_cli_builds_a_named_cpra_release(tmp_path: Path) -> None:
+    source = write_vcf(tmp_path / "source.vcf", [
+        ("1", 100_003, "T", "C", 0.4, 0.1, 0.2),
+        ("1", 100_009, "G", "A", 0.3, 0.1, 0.7),
+        ("1", 100_011, "C", "T", -0.3, 0.1, 0.2),
+    ])
+    catalogue = tmp_path / "catalogue.tsv"
+    catalogue.write_text(
+        "trait_id\tfile_path\ttrait_name\tn\tassigned_ancestry"
+        "\tcatalogue_version\tancestry_reference_version\tsource_reader_capability"
+        "\tsource_assembly\n"
+        f"chosen\t{source}\tChosen\t10000\tEUR\tcat-v2\tpanel-v1\topengwasdb.gwas-vcf\thg38\n"
+        f"excluded\t{source}\tExcluded\t10000\tAFR\tcat-v2\tpanel-v1"
+        "\topengwasdb.gwas-vcf\thg38\n",
+        encoding="utf-8",
+    )
+    genome = primary_genome(tmp_path / "grch38.bytes")
+    table = dbsnp_writer_table(tmp_path / "dbsnp", genome)
+    panel = tmp_path / "panel.txt"
+    panel.write_text(CPRA_MARKER + "1:100003:T:C\n1:100009:G:A\n", encoding="utf-8")
+    out = tmp_path / "cpra.opengwasdb"
+    admission = tmp_path / "admission"
+    with patch.object(BuildDbsnp, "open", wraps=BuildDbsnp.open) as opened:
+        result = CliRunner().invoke(app, [
+            "build-hybrid-from-catalogue", str(catalogue), str(out),
+            "--reference-panel", str(panel), "--admission-record", str(admission),
+            "--store-id", "cpra", "--release-id", "r1", "--stored-effect-scale", "sd",
+            "--original-sd-method", "declared_standardised", "--byte-genome", str(genome),
+            "--dbsnp", str(table),
+        ])
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert opened.call_count == 1
+    assert (admission / "admission.json").is_file()
+    assert _ancestry_map(out) == {"chosen": "EUR"}
+    assert _ancestry_provenance(out) == {
+        "catalogue_version": "cat-v2", "subset_filter": "assigned_ancestry == EUR",
+        "ancestry_reference_version": "panel-v1", "n_analyses": 1,
+    }
+    release = open_release(out)
+    assert release.manifest.format_version == "0.4.0"
+    assert release.manifest.provenance["dbsnp"]["variants"] == {
+        "named": 1, "absent": 1, "disputed": 1,
+    }
+    with release.query() as query:
+        assert {row["cpra"]: row["rsid"] for row in query.variants(["rs10"]).values()} == {
+            "1:100003:T:C": "rs10",
+        }
+    validation = validate_store(out, byte_genome=genome, dbsnp=table)
+    assert validation.ok, validation.findings
+
+
+@pytest.mark.parametrize("reference", ["byte_genome", "dbsnp"])
+def test_unpaired_catalogue_reference_does_not_write_the_filtered_manifest(
+    tmp_path: Path, reference: str,
+) -> None:
+    out = tmp_path / "existing.opengwasdb"
+    out.mkdir()
+    previous = out / "previous"
+    previous.write_bytes(b"previous store")
+    manifest = out.with_suffix(".manifest.tsv")
+    manifest.write_bytes(b"previous manifest")
+
+    with pytest.raises(DbsnpError, match="--dbsnp.*--byte-genome"):
+        build_hybrid_from_catalogue(
+            tmp_path / "absent.tsv", out,
+            reference_panel=tmp_path / "panel.txt", store_id="cpra", release_id="r1",
+            stored_effect_scale="sd", original_sd_method="declared_standardised",
+            overwrite=True, **{reference: tmp_path / "reference"},
+        )
+    assert previous.read_bytes() == b"previous store"
+    assert manifest.read_bytes() == b"previous manifest"
+    assert sorted(tmp_path.iterdir()) == sorted([out, manifest])

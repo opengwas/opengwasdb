@@ -6,10 +6,13 @@ the dedicated reader reads" is an equality of values, not of approximations.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 
 from opengwasdb.readers.column_map_reader import ColumnMapReader
 from opengwasdb.readers.gwas_ssf import GwasSsfReader
+from opengwasdb.readers.interface import ReaderAssociation, reader_declaration
 from opengwasdb.readers.tabular import MetricsChunk
 
 _CHUNK_ARRAYS = (
@@ -40,10 +43,22 @@ def ssf_streams(reader: GwasSsfReader | ColumnMapReader) -> dict[str, object]:
     metrics = list(reader.stream_metrics())
     alids = [row.alid for row in metrics]
     return {
-        "associations": repr(list(reader.stream_associations())),
+        "associations": repr(_declared(reader, list(reader.stream_associations()))),
         "variants": repr(list(reader.stream_variants())),
         "metrics": repr(metrics),
         "chunks": chunk_bytes(list(reader.stream_metric_chunks())),
         "sites": repr(sorted(reader.extract_at_sites(alids).items())),
         "effect_kind": None if reader.effect_source is None else reader.effect_source.kind,
     }
+
+
+def _declared(
+    reader: GwasSsfReader | ColumnMapReader, associations: list[ReaderAssociation]
+) -> list[ReaderAssociation]:
+    """``associations``, each with the declaration it is read under: its own, where its row
+    says one (a harmonised layout's `hm_code`), else its reader's of every row (#517). A
+    row that says False and a reader that says False of every row read the same."""
+    every_row = reader_declaration(reader)
+    return [
+        a if a.declared is not None else replace(a, declared=every_row) for a in associations
+    ]

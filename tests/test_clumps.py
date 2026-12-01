@@ -91,7 +91,12 @@ def _slices(store: Path) -> dict[str, dict[str, np.ndarray]]:
         shared = np.concatenate([c.tier.shared[a:b] for c, a, b in parts])
         out[analysis_id] = {
             "shared": shared,
-            "alid": np.array([str(a) for a in axis.identity_by_indices(shared)["alid"]]),
+            "alid": np.array(
+                [
+                    str(a)
+                    for a in axis.identity_by_indices(shared, expect_space=axis.index_space)["alid"]
+                ]
+            ),
             "z": np.concatenate([c.tier.rows.z[a:b] for c, a, b in parts]),
             "imputed": np.concatenate([c.tier.imputed[a:b] for c, a, b in parts]),
             "lead": np.concatenate([_held(c).lead[a:b] for c, a, b in parts]),

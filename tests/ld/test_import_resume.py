@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import zarr
+from fasta_genome import fasta_genome
 
 import opengwasdb.ld
 from opengwasdb.ld.build.importing.run import ImportInputs, import_panukb
@@ -21,7 +22,7 @@ def fixture_inputs(work: Path) -> ImportInputs:
         metadata=FIXTURE / "metadata.json",
         variants=FIXTURE / "variants.tsv",
         chain=FIXTURE / "identity.chain",
-        fasta=FIXTURE / "reference.fa.gz",
+        byte_genome=fasta_genome(FIXTURE / "reference.fa.gz"),
         ledger=FIXTURE / "ledger.json",
         parts=FIXTURE,
         work=work,

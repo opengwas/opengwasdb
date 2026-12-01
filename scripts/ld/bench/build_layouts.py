@@ -55,6 +55,8 @@ CHROM: Final = 22
 #: HGDP+1kGP build gave them; `opengwasdb ld build` has no default scale or threshold.
 PANEL_SCALE: Final = 511
 PANEL_T_PARTNER: Final = 0.01
+#: The installed GRCh38 Byte Genome a build forms its CPRAs against (ADR 0108 §7; #462).
+BYTE_GENOME: Final = Path("/data/opengwasdb/reference/grch38/GRCh38.primary.bytes")
 K: Final = 10
 
 
@@ -85,6 +87,8 @@ def build_command(store: Path, threads: int) -> list[str]:
         str(PANEL_SCALE),
         "--t-partner",
         str(PANEL_T_PARTNER),
+        "--byte-genome",
+        str(BYTE_GENOME),
         "--info-min",
         "none",
         "--threads",

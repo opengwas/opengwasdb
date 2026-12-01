@@ -122,7 +122,9 @@ def oriented_locus(q: Any, alid: str, analysis_id: str, risk_allele: str) -> dic
     look = q.lookup([alid], [analysis_id])
     if not len(look["z"]):
         return None
-    record = q._variant_axis.by_index(int(look["variant_index"][0]))
+    record = q._variant_axis.by_index(
+        int(look["variant_index"][0]), expect_space=q._variant_axis.index_space
+    )
     z, se, eaf = float(look["z"][0]), float(look["se"][0]), float(look["eaf"][0])
     # The Store Reader's beta and log10_p (ADR 0104): log10_p stays exact where
     # this store's strongest hits (|z| near 38) take p below float64.

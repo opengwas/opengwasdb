@@ -1,11 +1,12 @@
 """The release assembly's sequence, read from an indexed FASTA (issue #479, ADR 0108 §9).
 
-`FastaSequence` is the `ReferenceSequence` that `normalise_indel` reads when the
-sequence is a FASTA, and defines a sequence's identity, `digest()`, in ADR 0108 §9's
-words. pysam is imported when a FASTA is opened, so importing this module loads no
-htslib. ADR 0108 §7 ships CPRA formation's reference as a memory-mapped byte genome
-read with numpy (#517); this reader is how the engine reads the FASTA it is derived
-from, and how the bcftools verification reads GRCh38.
+`FastaSequence` is the `ReferenceSequence` (`ogquery.cpra`) of an indexed FASTA, and
+defines a sequence's identity, `digest()`, in ADR 0108 §9's words; it raises ogquery's
+`ContigNotHeld` and `PositionOutsideContig`, as the byte genome does. pysam is imported
+when a FASTA is opened, so importing this module loads no htslib. ADR 0108 §7 ships CPRA
+formation's reference as a memory-mapped byte genome read with numpy (`ogquery.genome`,
+#517); this reader is how the engine reads the FASTA that genome is derived from
+(`opengwasdb byte-genome`), and how the bcftools verification reads GRCh38.
 """
 
 from __future__ import annotations
@@ -13,13 +14,14 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+from ogquery.cpra import ContigNotHeld, PositionOutsideContig
+
 from opengwasdb.store_reader.identity import (
     VariantNormalisationError,
     chromosome_sort_key,
     is_primary_contig,
     normalise_chromosome,
 )
-from opengwasdb.variants.left_align import ContigNotHeld, PositionOutsideContig
 
 #: How many bases `FastaSequence.digest` reads at a time.
 _DIGEST_CHUNK = 1 << 24
@@ -46,7 +48,7 @@ class FastaSequence:
                 f"{self.path}: no {self.path.name}.fai beside it; index the FASTA first "
                 "(`samtools faidx`, or `pysam.faidx`)"
             )
-        import pysam  # on use: importing this module, as `left_align`'s users do, loads no htslib
+        import pysam  # on use: importing this module loads no htslib
 
         self._fasta = pysam.FastaFile(str(self.path))
         self._names: dict[str, str] = {}

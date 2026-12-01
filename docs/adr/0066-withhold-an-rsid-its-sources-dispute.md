@@ -1,5 +1,12 @@
 # Withhold an rsid its sources dispute, and read compound ids as their rs identifier
 
+> **Superseded for format 0.4.0 by [ADR 0110](0110-rsids-come-from-dbsnp-joined-on-the-cpra.md)**
+> (28 Nov 2026, the owner's decision on
+> [#524](https://github.com/opengwas/opengwasdb/issues/524)). From 0.4.0 a variant's rsid
+> is the one dbSNP gives its CPRA, and no source's name is read, so there is nothing to
+> harvest, dispute or withhold among the sources. This ADR stands for the 0.3 series and
+> earlier, and every build that writes them.
+
 > **Clarified 5 November 2026** (issue
 > [#379](https://github.com/opengwas/opengwasdb/issues/379), the owner's ruling
 > "compare everywhere"). The rule below holds in every harvest, not only in a

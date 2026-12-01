@@ -78,7 +78,7 @@ from opengwasdb.store_reader.alid_sidecar import AlidSidecar, write_alid_sidecar
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.format import (
-    CURRENT_FORMAT_VERSION,
+    ALID_SIDECAR_FORMAT_VERSION,
     LAST_0_2_FORMAT_VERSION,
     UnsupportedFormatVersion,
     carries_alid_sidecar,
@@ -106,6 +106,7 @@ from opengwasdb.store_reader.variant_axis import (
     variant_table_path,
 )
 from opengwasdb.top_hits import STORED_P_ARRAYS, stored_p_agrees
+from opengwasdb.variants.axis import alid_record
 from opengwasdb.variants.legacy_table import iter_variant_records
 from opengwasdb.variants.normalise import chromosome_sort_key
 
@@ -116,7 +117,7 @@ if TYPE_CHECKING:
 SOURCE_FORMAT_VERSION = LAST_0_2_FORMAT_VERSION
 
 #: The `format_version` it writes: 0.2.3's features with every step's change.
-TARGET_FORMAT_VERSION = CURRENT_FORMAT_VERSION
+TARGET_FORMAT_VERSION = ALID_SIDECAR_FORMAT_VERSION
 
 #: How many differences a refused proof prints; it counts them all.
 _SHOWN_DIFFERENCES = 20
@@ -637,8 +638,11 @@ def _refuse_unmapped_dense_rows(component: Component) -> None:
         closing(component.store.variant_axis(aliases=False)) as dense_axis,
         closing(open_store(root).variant_axis(aliases=False)) as shared_axis,
     ):
-        dense = (_in_order(component, row, r).alid for row, r in enumerate(dense_axis.records()))
-        shared = ((r.variant_index, r.alid) for r in shared_axis.records())
+        dense = (
+            _in_order(component, row, alid_record(r)).alid
+            for row, r in enumerate(dense_axis.records())
+        )
+        shared = ((r.variant_index, alid_record(r).alid) for r in shared_axis.records())
         for row, alid, held in misnamed_panel_rows(mapped, dense, shared):
             raise RewriteError(
                 f"{dense_to_shared_path(root)} maps Dense Component row {row} ({alid}) to "

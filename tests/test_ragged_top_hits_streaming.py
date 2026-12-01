@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import zarr
+from bare_release import BARE
 from numcodecs import Blosc
 
 from opengwasdb import top_hits
@@ -41,6 +42,7 @@ from tests.ssf_builds import build_ragged_from_ssf
 _N_VARIANTS = 2_000
 
 _THRESHOLD_COLUMNS = dict(zip(TOP_HIT_THRESHOLDS, TOP_HIT_COUNT_COLUMNS, strict=True))
+
 
 
 def _writer(sizes, *, seed: int = 0, with_eaf: bool = True) -> RaggedCSRWriter:
@@ -102,9 +104,13 @@ def _whole_columns(store: Path, encoding: StoreEncoding) -> tuple[dict[str, np.n
     the top-hit phase held before issue #233, and the oracle the scan must equal.
     The imputed column is the mask as stored; `eaf` rides only when the component
     can report a frequency."""
-    reader = CsrReader.open(store, encoding)
+    reader = CsrReader.open(store, encoding, identity=BARE)
     every = Inspection.concat(
-        [reader.inspect(Cells.analysis(a)) for a in range(reader.n_analyses)], with_n=False
+        [
+            reader.inspect(Cells.analysis(a), expect_spaces=reader.spaces)
+            for a in range(reader.n_analyses)
+        ],
+        with_n=False,
     )
     columns = {
         "variant_index": every.variant_index,
@@ -217,7 +223,11 @@ def test_streamed_tiers_match_materialising_reference(
     reference_path = shutil.copytree(seed_reference, tmp_path / "ref.zarr")
     ref = zarr.open_group(str(reference_path), mode="r")[reader_top_hits.TOP_HIT_GROUP]
     build_ragged_top_hit_indexes(
-        store, thresholds=TOP_HIT_THRESHOLDS, encoding=encoding, slice_cells=slice_cells
+        store,
+        thresholds=TOP_HIT_THRESHOLDS,
+        encoding=encoding,
+        identity=BARE,
+        slice_cells=slice_cells,
     )
 
     built = zarr.open_group(str(store / "data.zarr"), mode="r")["top_hits"]
@@ -245,7 +255,7 @@ def test_mixed_empty_analyses_match_materialising_reference(tmp_path: Path):
         store, encoding, TOP_HIT_THRESHOLDS, tmp_path / "ref.zarr"
     )
     build_ragged_top_hit_indexes(
-        store, thresholds=TOP_HIT_THRESHOLDS, encoding=encoding, slice_cells=97
+        store, thresholds=TOP_HIT_THRESHOLDS, encoding=encoding, identity=BARE, slice_cells=97
     )
 
     built = zarr.open_group(str(store / "data.zarr"), mode="r")["top_hits"]
@@ -269,7 +279,7 @@ def test_empty_component_writes_zero_offsets_and_empty_tiers(tmp_path: Path):
     store = _flush_store(tmp_path, "empty", writer, encoding)
 
     build_ragged_top_hit_indexes(
-        store, thresholds=TOP_HIT_THRESHOLDS, encoding=encoding, slice_cells=97
+        store, thresholds=TOP_HIT_THRESHOLDS, encoding=encoding, identity=BARE, slice_cells=97
     )
 
     root = zarr.open_group(str(store / "data.zarr"), mode="r")["top_hits"]
@@ -305,7 +315,7 @@ def test_reference_completed_imputed_tiers_match_materialising(tmp_path: Path):
         store, encoding, TOP_HIT_THRESHOLDS, tmp_path / "ref.zarr"
     )
     build_ragged_top_hit_indexes(
-        store, thresholds=TOP_HIT_THRESHOLDS, encoding=encoding, slice_cells=97
+        store, thresholds=TOP_HIT_THRESHOLDS, encoding=encoding, identity=BARE, slice_cells=97
     )
 
     built = zarr.open_group(str(store / "data.zarr"), mode="r")["top_hits"]
@@ -332,7 +342,9 @@ def test_builder_never_decodes_whole_planes(tmp_path: Path, monkeypatch: pytest.
 
     monkeypatch.setattr(RaggedCSRReader, "z_slice", counted_z)
     monkeypatch.setattr(RaggedCSRReader, "se_slice", counted_se)
-    build_ragged_top_hit_indexes(store, thresholds=(5e-4,), encoding=encoding, slice_cells=97)
+    build_ragged_top_hit_indexes(
+        store, thresholds=(5e-4,), encoding=encoding, slice_cells=97, identity=BARE
+    )
     assert len(z_rows) > 1 and max(end - start for start, end in z_rows) <= 97
     covered = np.concatenate([np.arange(start, end) for start, end in z_rows])
     assert np.array_equal(covered, np.arange(writer.n_associations))
@@ -365,12 +377,12 @@ def test_scan_peak_does_not_follow_the_cell_count(tmp_path: Path):
 
     peak_small = _peak_bytes(
         lambda: build_ragged_top_hit_indexes(
-            small_store, encoding=encoding, slice_cells=slice_cells
+            small_store, encoding=encoding, identity=BARE, slice_cells=slice_cells
         )
     )
     peak_large = _peak_bytes(
         lambda: build_ragged_top_hit_indexes(
-            large_store, encoding=encoding, slice_cells=slice_cells
+            large_store, encoding=encoding, identity=BARE, slice_cells=slice_cells
         )
     )
 

@@ -5,6 +5,8 @@ import json
 import logging
 import math
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
@@ -14,6 +16,7 @@ import typer
 
 from opengwasdb.build.eaf_orientation import DEFAULT_SAMPLE_SITES
 from opengwasdb.build.phenotype_sd import DEFAULT_EVIDENCE_SAMPLE, AfSource
+from opengwasdb.cli.to_cpra import to_cpra_command
 from opengwasdb.layouts.dense.constants import (
     DEFAULT_CHUNK_SHAPE,
     DEFAULT_RHO_MIN_NULLS,
@@ -74,6 +77,7 @@ logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, datefmt=LOG_DATE_FORM
 
 app = typer.Typer(no_args_is_help=True)
 app.add_typer(ld_app, name="ld")
+app.command("to-cpra")(to_cpra_command)
 
 
 class OutputFormat(StrEnum):
@@ -150,27 +154,10 @@ _SOURCE_ASSEMBLY_HELP = (
     "(hg19/GRCh37 or hg38/GRCh38, default: hg19)"
 )
 _VARIANT_REFERENCE_HELP = (
-    "Build against a precomputed variant axis instead of Pass 1's union: a "
-    "*.variant-ref.tsv.gz artifact, a plain ALID list, or a store variants.tsv.gz. "
-    "Source variants absent from the reference are dropped; reference variants "
-    "no study observes are stored as NaN. A plain list or a store table names no "
-    "source coordinates, so it routes a GRCh38 source by identity; with an hg19 "
-    "source in the manifest, Pass 1 lifts every source site as the two-pass build "
-    "does, with its chain and liftover failure threshold, and the reference stays "
-    "the axis: a Hybrid build is then the --reference-panel build with that list. "
-    "Pass 1 still reads every source for its rsids, lifting hg19 sources under the "
-    "liftover failure threshold, which can refuse the build (about 30% of an "
-    "OGS-00004-scale build), and rekeys "
-    "them through this build's routing, so the names are the two-pass build's for "
-    "every variant both axes carry, and the build fails rather than publish an rsid "
-    "the sources did not name for its variant. Where the reference names a variant, "
-    "its own name wins, and the variants it names differently from its sources are "
-    "counted in a warning; every variant it leaves unnamed, Overflow rows included, "
-    "takes the sources' name (#258), and a dispute among the sources refuses under "
-    "--on-rsid-conflict refuse even where the reference names the variant. Neither "
-    "this build nor a two-pass --reference-panel build keeps an off-reference "
-    "variant with no usable association (SE 0, a blank effect or SE) on its axis "
-    "(#257), so both write the same Store from the same sources and panel."
+    "Precomputed variant axis. With --byte-genome, give a version-2 CPRA artifact "
+    "or list. For 0.3.0, give a version-1 artifact, an ALID list, or a Store Variant "
+    "Table. A Dense build drops variants outside this axis. A Hybrid build sends "
+    "usable off-axis associations to Ragged Overflow."
 )
 
 
@@ -216,8 +203,8 @@ _REFERENCE_PANEL_OPTION = Annotated[
     Path | None,
     typer.Option(
         help=(
-            "Dense Component axis: reference-panel ALIDs (legacy; see "
-            "--variant-reference). An off-panel variant no Analysis holds a usable "
+            "Dense Component axis: a version-2 CPRA panel with --byte-genome, or "
+            "a legacy ALID panel for 0.3.0. An off-panel variant no Analysis holds a usable "
             "association of is dropped from the axis after Pass 2 and counted in "
             "n_off_panel_without_association (#257)."
         )
@@ -244,6 +231,21 @@ _ON_RSID_CONFLICT_OPTION = Annotated[
 #: Required, with no default (#357): a default beside OUTPUT_PATH would follow a
 #: staging name such as `store.opengwasdb.partial`, and a release workflow that
 #: renames the Store into place would leave the record behind under that name.
+#: Every build's Byte Genome (spec §2, #517): given, the build writes format 0.4.0, its
+#: keys CPRAs formed against it and its statistics signed for ALT; without it, 0.3.0.
+_BYTE_GENOME_OPTION: Any = typer.Option(
+    None,
+    "--byte-genome",
+    help=(
+        "The GRCh38 Byte Genome (ogquery format, e.g. GRCh38.primary.bytes) to form CPRAs "
+        "against: the build writes format 0.4.0, keyed by CPRA and signed for ALT, and "
+        "verifies the genome before reading a source. Without it the build writes 0.3.0."
+    ),
+)
+_BUILD_DBSNP_OPTION = Annotated[
+    Path | None,
+    typer.Option("--dbsnp", help="Derived dbSNP rsid table, required with --byte-genome."),
+]
 _BUILD_DENSE_MANIFEST_OPTION: Any = typer.Option(
     ..., help="Build manifest: one row per Analysis, naming its association TSV"
 )
@@ -600,7 +602,29 @@ _VALIDATE_SEED_OPTION = typer.Option(
     "--fidelity-seed",
     help=(
         "Seed of the sample of Analyses clumps.reclump re-clumps, given --ld-store "
-        "(spec §20.0); 0 unless given."
+        "(spec §20.0), of the rows variant_table.ref_alt and variant_table.indel_left_aligned "
+        "read against --byte-genome, and of those variant_table.rsid_dbsnp reads against "
+        "--dbsnp (§20.0a); 0 unless given."
+    ),
+)
+_VALIDATE_BYTE_GENOME_OPTION = typer.Option(
+    None,
+    "--byte-genome",
+    help=(
+        "The Byte Genome a 0.4.0 release's CPRAs were formed against (spec §20.1): given, "
+        "variant_table.ref_alt checks a sample of the release's REFs against it and "
+        "variant_table.indel_left_aligned a sample of its indels; without it both are "
+        "recorded as not run. A Byte Genome whose sequence digest is not the release's "
+        "fails the rule. A release before 0.4.0 is not judged by either."
+    ),
+)
+_VALIDATE_DBSNP_OPTION = typer.Option(
+    None,
+    "--dbsnp",
+    help=(
+        "The derived dbSNP table (`derive-dbsnp-rsids`) a 0.4.0 release's rsids were joined "
+        "from (spec §20.0a): given, variant_table.rsid_dbsnp checks a sample of them "
+        "against it; without it the rule is recorded as not run."
     ),
 )
 
@@ -653,6 +677,8 @@ def validate_command(
     fidelity_seed: int = _VALIDATE_SEED_OPTION,
     ld_store_y: list[str] | None = _LD_STORE_Y_OPTION,
     ld_store_mt: list[str] | None = _LD_STORE_MT_OPTION,
+    byte_genome: Path | None = _VALIDATE_BYTE_GENOME_OPTION,
+    dbsnp: Path | None = _VALIDATE_DBSNP_OPTION,
 ) -> None:
     """Validate a local Store Release."""
 
@@ -661,6 +687,7 @@ def validate_command(
         store_path, n_workers=n_workers, ld_stores=_given_mapping(ld_store, "--ld-store"),
         fidelity_seed=fidelity_seed, ld_stores_y=_given_mapping(ld_store_y, "--ld-store-y"),
         ld_stores_mt=_given_mapping(ld_store_mt, "--ld-store-mt"),
+        byte_genome=byte_genome, dbsnp=dbsnp,
     )
     if output_format is ReportFormat.json:
         # `findings` names the rule behind each record, and the skips beside the
@@ -845,6 +872,56 @@ def check_observed_view_command(
     raise typer.Exit(1)
 
 
+@app.command("derive-byte-genome")
+def derive_byte_genome_command(
+    fasta: Annotated[
+        Path, typer.Argument(help="The indexed FASTA (plain, or bgzipped with its .gzi)")
+    ],
+    output: Annotated[
+        Path,
+        typer.Argument(help="The byte genome's data file; its sidecar is <output>.json"),
+    ],
+    assembly: Annotated[
+        str, typer.Option(help="The assembly the FASTA is, recorded in the sidecar")
+    ] = "GRCh38",
+) -> None:
+    """Derive the byte genome CPRA formation reads REF from (ogquery ADR 0003; #517).
+
+    Every primary contig of FASTA is written, upper-cased, by ogquery's
+    `write_byte_genome`, with a sidecar recording the FASTA's path, SHA-256 and sequence
+    digest, this command, the package version and the time. Nothing is published until
+    the digest computed from the written bytes is the FASTA's, and an existing file is
+    never overwritten. The output is what `--byte-genome PATH` names on a 0.4.0 build.
+    """
+    import shlex
+
+    from ogquery.genome import ByteGenomeError
+
+    from opengwasdb.variants.byte_genome import derive_byte_genome
+    from opengwasdb.variants.fasta_sequence import UnindexedFasta
+
+    # The derivation as asked, rebuilt from its arguments: the same however it was invoked.
+    command = shlex.join(
+        ["opengwasdb", "derive-byte-genome", str(fasta), str(output), "--assembly", assembly]
+    )
+    try:
+        derived = derive_byte_genome(fasta, output, command=command, assembly=assembly)
+    except (FileExistsError, UnindexedFasta, ByteGenomeError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    _echo_summary(
+        {
+            "path": str(derived.path),
+            "sidecar": str(derived.sidecar),
+            "sequence_digest": derived.sequence_digest,
+            "data_sha256": derived.data_sha256,
+            "source_sha256": derived.source_sha256,
+            "contigs": derived.contigs,
+            "bases": derived.bases,
+        }
+    )
+
+
 @app.command("build-dense")
 def build_dense_command(
     output_path: Path,
@@ -858,6 +935,8 @@ def build_dense_command(
     ),
     overwrite: bool = typer.Option(False),
     admission_record: Path = _ADMISSION_RECORD_OPTION,
+    byte_genome: Path | None = _BYTE_GENOME_OPTION,
+    dbsnp: _BUILD_DBSNP_OPTION = None,
 ) -> None:
     """Build a Dense Observed-Only store from a manifest of association TSVs.
 
@@ -880,6 +959,7 @@ def build_dense_command(
         overwrite=overwrite,
         admission_record=admission_record,
         association_coverage=association_coverage,
+        byte_genome=byte_genome, dbsnp=dbsnp,
     )
     typer.echo(
         json.dumps(
@@ -903,6 +983,7 @@ def _extract_manifest_reference(
     failure_threshold: float,
     n_workers: int,
     union: "UnionOptions",
+    byte_genome: Path | None,
 ) -> "VariantReferenceExtraction":
     """Extract the Variant Reference of a manifest's sources, naming the manifest
     when there is none.
@@ -924,6 +1005,7 @@ def _extract_manifest_reference(
         return extract_variant_reference(
             [row.source for row in rows], output_path, chain_file=chain_file,
             failure_threshold=failure_threshold, n_workers=n_workers, union=union,
+            byte_genome=byte_genome,
         )
     except EmptyReferenceError as exc:
         raise ValueError(f"manifest {manifest_path} yielded no hg38 variants to reference") from exc
@@ -967,19 +1049,18 @@ def extract_variant_reference_command(
         ),
     ] = DEFAULT_MAP_SPILL_RECORDS,
     column_map: _COLUMN_MAP_OPTION = None,
+    byte_genome: Annotated[Path | None, typer.Option(
+        help="Verify this GRCh38 Byte Genome and extract a version-2 CPRA Variant Reference."
+    )] = None,
 ) -> None:
-    """Extract, lift and canonicalise a manifest's variant axis (#187) into the
-    *.variant-ref.tsv.gz artifact `build-dense-vcf --variant-reference`
-    consumes. --window-size-mb and --reduction-batch-size shape the parallel
-    genomic tree-reduce (issue #188) and never change the artifact.
-    --map-spill-records bounds a worker's peak memory (issue #194).
-    """
+    """Extract a manifest's variant axis as *.variant-ref.tsv.gz (#187)."""
     from opengwasdb.variants.routing import UnionOptions
     result = _extract_manifest_reference(
         manifest_path, output_path,
         defaults=(source_reader_capability, source_assembly, column_map),
         chain_file=chain_file, failure_threshold=liftover_failure_threshold, n_workers=n_workers,
         union=UnionOptions(window_size_mb, reduction_batch_size, map_spill_records),
+        byte_genome=byte_genome,
     )
     _echo_summary(
         {
@@ -1020,6 +1101,8 @@ def build_dense_vcf_command(
     variant_reference: Annotated[Path | None, typer.Option(help=_VARIANT_REFERENCE_HELP)] = None,
     column_map: _COLUMN_MAP_OPTION = None,
     admission_record: Path = _ADMISSION_RECORD_OPTION,
+    byte_genome: Path | None = _BYTE_GENOME_OPTION,
+    dbsnp: _BUILD_DBSNP_OPTION = None,
 ) -> None:
     """Build a Dense Observed-Only store from a manifest of GWAS-VCF files.
 
@@ -1027,9 +1110,9 @@ def build_dense_vcf_command(
     stored_effect_scale (issue #17), original_sd_method, and original_sd (issue #18).
     VCF files are hg19 by default; liftover to hg38 is applied inline.
     --source-reader-capability and --source-assembly supply per-release defaults (#174).
-    --variant-reference supplies a precomputed axis, bypassing Pass 1's union (#185);
-    Pass 1 still harvests rsids, filling every variant the reference leaves
-    unnamed, the reference's own names winning (#255, #258).
+    --variant-reference supplies a precomputed axis (#185). With --byte-genome,
+    Pass 1 verifies its recorded routes under each source's REF declarations.
+    A 0.3.0 build still harvests rsids for rows the reference leaves unnamed (#255, #258).
     --column-map reads opengwasdb.column-map rows through a Column Map (#281).
     --association-coverage states what the release retains: a Dense release can
     carry only `gwas`, its default (issue #298). --admission-record names where
@@ -1044,7 +1127,7 @@ def build_dense_vcf_command(
         allow_unverified_eaf=allow_unverified_eaf,
         source_reader_capability=source_reader_capability, source_assembly=source_assembly,
         variant_reference=variant_reference, column_map=column_map,
-        admission_record=admission_record,
+        admission_record=admission_record, byte_genome=byte_genome, dbsnp=dbsnp,
     )
     _echo_summary({
         "output_path": str(result.output_path),
@@ -1077,18 +1160,20 @@ def build_hybrid_command(
     column_map: _COLUMN_MAP_OPTION = None,
     on_rsid_conflict: _ON_RSID_CONFLICT_OPTION = RsidConflictPolicy.REFUSE,
     admission_record: Path = _ADMISSION_RECORD_OPTION,
+    byte_genome: Path | None = _BYTE_GENOME_OPTION,
+    dbsnp: _BUILD_DBSNP_OPTION = None,
 ) -> None:
     """Build a Hybrid store (Dense Component + Ragged Overflow) from a VCF manifest.
 
     MANIFEST_PATH is a TSV with columns: trait_id, file_path, trait_name, n,
     stored_effect_scale (issue #17), original_sd_method, and original_sd (issue #18).
     On-panel variants fill the Dense Component; off-panel variants go to Ragged
-    Overflow. --variant-reference supplies a precomputed axis and source map,
-    bypassing Pass 1's union (#186); Pass 1's harvest still runs, keeping the
-    names the two-pass build gives every variant both axes carry (#255), save
-    where the reference names a variant itself, whose name wins (#258). Either way an
-    off-panel variant with no usable association is on no axis (#257). --source-reader-capability and --source-assembly supply
-    per-release defaults (#174). --checkpoint keeps a resumable record of each
+    Overflow. --variant-reference supplies a precomputed axis and source map (#186).
+    With --byte-genome, Pass 1 verifies its recorded routes under each source's REF
+    declarations. Give --reference-panel alone for a two-pass build. An off-panel
+    variant with no usable association is dropped from the axis (#257).
+    --source-reader-capability and --source-assembly supply per-release defaults (#174).
+    --checkpoint keeps a resumable record of each
     phase (#227), and --resume continues the build for OUTPUT_PATH from one.
     --column-map reads opengwasdb.column-map rows through a Column Map (#281).
     --on-rsid-conflict decides a variant its sources name differently (#306).
@@ -1097,6 +1182,8 @@ def build_hybrid_command(
     Association Admission's record goes (#357).
     """
     from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
+    if (byte_genome is None) != (dbsnp is None):
+        raise typer.BadParameter("--dbsnp and --byte-genome must be supplied together")
     res = build_hybrid_from_vcf_manifest(
         manifest_path, output_path, reference_panel=reference_panel,
         variant_reference=variant_reference, association_coverage=association_coverage,
@@ -1106,6 +1193,7 @@ def build_hybrid_command(
         source_reader_capability=capability, source_assembly=assembly,
         checkpoint=checkpoint, resume=resume, column_map=column_map,
         on_rsid_conflict=on_rsid_conflict, admission_record=admission_record,
+        byte_genome=byte_genome, dbsnp=dbsnp,
     )
     _echo_hybrid_result(res)
 
@@ -1132,7 +1220,7 @@ def build_hybrid_from_catalogue_command(
     catalogue_path: Path,
     output_path: Path,
     association_coverage: AssociationCoverage = GWAS_ONLY_COVERAGE_OPTION,
-    reference_panel: Path = typer.Option(..., help="Dense Component axis: reference-panel ALIDs"),
+    reference_panel: Path = typer.Option(..., help="Dense Component Variant Reference"),
     store_id: str = typer.Option(...),
     release_id: str = typer.Option(...),
     stored_effect_scale: str = typer.Option(
@@ -1163,13 +1251,12 @@ def build_hybrid_from_catalogue_command(
     allow_unverified_eaf: bool = typer.Option(False, help=_ALLOW_UNVERIFIED_HELP),
     column_map: _COLUMN_MAP_OPTION = None,
     admission_record: Path = _ADMISSION_RECORD_OPTION,
+    byte_genome: Path | None = _BYTE_GENOME_OPTION,
+    dbsnp: _BUILD_DBSNP_OPTION = None,
 ) -> None:
-    """Subset the Catalogue to one ancestry and build a Hybrid store from it.
+    """Build a Hybrid release from Catalogue rows with the requested Assigned Ancestry.
 
-    Row-filters the Catalogue to ``assigned_ancestry == ANCESTRY`` (a manifest the
-    unchanged build reads, plus STORED_EFFECT_SCALE and ORIGINAL_SD_METHOD/ORIGINAL_SD
-    stamped onto every kept row, issues #17/#18), runs build-hybrid, and records
-    per-Analysis Assigned Ancestry + Catalogue provenance in the sidecar.
+    Supply --byte-genome and its derived --dbsnp table together for format 0.4.0.
     """
     from opengwasdb.ancestry.subset import build_hybrid_from_catalogue
 
@@ -1182,20 +1269,18 @@ def build_hybrid_from_catalogue_command(
         eaf_reference=eaf_reference, eaf_reference_ancestry=eaf_reference_ancestry,
         allow_unverified_eaf=allow_unverified_eaf, column_map=column_map,
         association_coverage=association_coverage, admission_record=admission_record,
+        byte_genome=byte_genome, dbsnp=dbsnp,
     )
-    typer.echo(
-        json.dumps(
-            {
-                "output_path": str(output_path),
-                "association_coverage": _written_association_coverage(output_path),
-                "ancestry": subset.ancestry,
-                "subset_filter": subset.subset_filter,
-                "n_total": subset.n_total,
-                "n_kept": subset.n_kept,
-                "catalogue_version": subset.catalogue_version,
-            },
-            sort_keys=True,
-        )
+    _echo_summary(
+        {
+            "output_path": str(output_path),
+            "association_coverage": _written_association_coverage(output_path),
+            "ancestry": subset.ancestry,
+            "subset_filter": subset.subset_filter,
+            "n_total": subset.n_total,
+            "n_kept": subset.n_kept,
+            "catalogue_version": subset.catalogue_version,
+        }
     )
 
 
@@ -1669,6 +1754,22 @@ LdPanelName = Annotated[
 ]
 
 
+#: `--byte-genome` on `complete-dense`, `complete-ragged` and `complete-hybrid` (spec §2).
+CompleteByteGenome = Annotated[
+    Path | None,
+    typer.Option(
+        "--byte-genome",
+        help=(
+            "The GRCh38 Byte Genome a format 0.4.0 source's CPRAs were formed on (spec §2): "
+            "required to complete a 0.4.0 source, whose panel rows are then keyed by CPRA and "
+            "signed for ALT, and the completed release is 0.4.0. Refused with a source older "
+            "than 0.4.0 (rebuild it at 0.4.0), and when its sequence digest is not the "
+            "source's. Format 0.4.0 completion supports Dense and Hybrid sources."
+        ),
+    ),
+]
+
+
 def _panel_source(ld_panel: str, ancestry: str, ld_panel_id: str | None) -> "PanelSource":
     """The LD panel a completion command was asked for. Imported here: reading the panel's
     module loads pysam and scipy, which no query command may."""
@@ -1692,6 +1793,14 @@ def _completion_options(
     )
 
 
+def _timed(complete: Any, *args: Any, **kwargs: Any) -> tuple[Any, float]:
+    """``complete(*args, **kwargs)`` and the seconds it took: a completion command's run."""
+    import time
+
+    started = time.time()
+    return complete(*args, **kwargs), time.time() - started
+
+
 def _with_thresh(options: "CompletionOptions", thresh: float) -> "CompletionOptions":
     from dataclasses import replace
 
@@ -1710,36 +1819,50 @@ def complete_hybrid_command(
     release_id: str = typer.Option(None),
     n_workers: int = typer.Option(1, help=_HYBRID_WORKERS_HELP),
     overwrite: bool = typer.Option(False),
+    byte_genome: CompleteByteGenome = None,
+    dbsnp: Annotated[
+        Path | None,
+        typer.Option("--dbsnp", help="The 0.4.0 source's derived dbSNP rsid table."),
+    ] = None,
 ) -> None:
     """Reference-complete a Hybrid store — impute only the Dense Component."""
-    import time
-
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+    from opengwasdb.variants.dbsnp import DbsnpError
 
-    t0 = time.time()
-    result = complete_hybrid_store(
-        source_path,
-        dest_path,
-        _panel_source(ld_panel, ancestry, ld_panel_id),
-        _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
-    )
-    elapsed = time.time() - t0
-    typer.echo(
-        json.dumps(
-            {
-                "output_path": str(result.output_path),
-                "n_variants": result.n_variants,
-                "n_analyses": result.n_analyses,
-                "n_panel": result.n_panel,
-                "n_off_panel": result.n_off_panel,
-                "n_overflow": result.n_overflow,
-                "n_imputed": result.n_imputed,
-                "association_coverage": _written_association_coverage(result.output_path),
-                "elapsed_s": round(elapsed, 1),
-            },
-            sort_keys=True,
+    try:
+        result, elapsed = _timed(
+            complete_hybrid_store, source_path, dest_path,
+            _panel_source(ld_panel, ancestry, ld_panel_id),
+            _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
+            byte_genome=byte_genome,
+            dbsnp=dbsnp,
         )
+    except DbsnpError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--dbsnp") from exc
+    _echo_summary(
+        {
+            "output_path": str(result.output_path),
+            "n_variants": result.n_variants,
+            "n_analyses": result.n_analyses,
+            "n_panel": result.n_panel,
+            "n_off_panel": result.n_off_panel,
+            "n_overflow": result.n_overflow,
+            "n_imputed": result.n_imputed,
+            "association_coverage": _written_association_coverage(result.output_path),
+            "elapsed_s": round(elapsed, 1),
+        },
     )
+
+
+@contextmanager
+def _ragged_dbsnp_errors() -> Iterator[None]:
+    """Present a Ragged writer reference refusal as an option error."""
+    from opengwasdb.variants.dbsnp import DbsnpError
+
+    try:
+        yield
+    except DbsnpError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--dbsnp") from exc
 
 
 @app.command("build-ragged-besd")
@@ -1763,6 +1886,8 @@ def build_ragged_besd_command(
     eaf_reference_ancestry: str | None = typer.Option(None, help=_EAF_ANCESTRY_HELP),
     allow_unverified_eaf: bool = typer.Option(False, help=_ALLOW_UNVERIFIED_HELP),
     admission_record: Path = _ADMISSION_RECORD_OPTION,
+    byte_genome: Path | None = _BYTE_GENOME_OPTION,
+    dbsnp: _BUILD_DBSNP_OPTION = None,
 ) -> None:
     """Build a Ragged Observed-Only store from BESD files.
 
@@ -1774,27 +1899,32 @@ def build_ragged_besd_command(
     --store-esi-eaf stores the .esi frequency per association, checked once
     against --eaf-reference (ADR 0067). --admission-record names where
     Association Admission's record goes (#357).
+    For format 0.4.0, supply --byte-genome and its derived --dbsnp table together.
     """
     from opengwasdb.layouts.ragged.build_besd import build_ragged_from_besd
-    result = build_ragged_from_besd(
-        besd_prefix,
-        output_path,
-        store_id=store_id,
-        release_id=release_id,
-        association_coverage=association_coverage,
-        analyses_path=analyses,
-        tissue=tissue or None,
-        source_build=source_build,
-        overwrite=overwrite,
-        chain_file=chain_file,
-        variant_reference=variant_reference,
-        sample_size_table=sample_size_table,
-        store_esi_eaf=store_esi_eaf,
-        eaf_reference=eaf_reference,
-        eaf_reference_ancestry=eaf_reference_ancestry,
-        allow_unverified_eaf=allow_unverified_eaf,
-        admission_record=admission_record,
-    )
+
+    with _ragged_dbsnp_errors():
+        result = build_ragged_from_besd(
+            besd_prefix,
+            output_path,
+            store_id=store_id,
+            release_id=release_id,
+            association_coverage=association_coverage,
+            analyses_path=analyses,
+            tissue=tissue or None,
+            source_build=source_build,
+            overwrite=overwrite,
+            chain_file=chain_file,
+            variant_reference=variant_reference,
+            sample_size_table=sample_size_table,
+            store_esi_eaf=store_esi_eaf,
+            eaf_reference=eaf_reference,
+            eaf_reference_ancestry=eaf_reference_ancestry,
+            allow_unverified_eaf=allow_unverified_eaf,
+            admission_record=admission_record,
+            byte_genome=byte_genome,
+            dbsnp=dbsnp,
+        )
     _echo_ragged_summary(result)
 
 
@@ -1815,6 +1945,8 @@ def build_ragged_ssf_command(
     liftover_failure_threshold: _LIFTOVER_FAILURE_THRESHOLD_OPTION = 0.01,
     regions: Annotated[Path | None, typer.Option(help=_BUILD_RAGGED_REGIONS_HELP)] = None,
     n_workers: int = typer.Option(1, help=_BUILD_SSF_WORKERS_HELP),
+    byte_genome: Path | None = _BYTE_GENOME_OPTION,
+    dbsnp: _BUILD_DBSNP_OPTION = None,
 ) -> None:
     """Build a Ragged Observed-Only store from filtered GWAS-SSF files.
 
@@ -1841,17 +1973,21 @@ def build_ragged_ssf_command(
     decided what the release retains, and the manifest cannot recover it (#298).
     --admission-record names where Association Admission's record goes (#357).
     --regions is the bundle's region table, written as regions.tsv (#430).
+    For format 0.4.0, supply --byte-genome and its derived --dbsnp table together.
     """
     from opengwasdb.layouts.ragged.build_ssf import build_ragged_from_ssf
-    result = build_ragged_from_ssf(
-        manifest_path, filtered_dir, output_path,
-        store_id=store_id, release_id=release_id, association_coverage=association_coverage,
-        overwrite=overwrite, eaf_reference=eaf_reference,
-        eaf_reference_ancestry=eaf_reference_ancestry, allow_unverified_eaf=allow_unverified_eaf,
-        admission_record=admission_record, chain_file=chain_file,
-        liftover_failure_threshold=liftover_failure_threshold, regions=regions,
-        n_workers=n_workers,
-    )
+
+    with _ragged_dbsnp_errors():
+        result = build_ragged_from_ssf(
+            manifest_path, filtered_dir, output_path,
+            store_id=store_id, release_id=release_id, association_coverage=association_coverage,
+            overwrite=overwrite, eaf_reference=eaf_reference,
+            eaf_reference_ancestry=eaf_reference_ancestry,
+            allow_unverified_eaf=allow_unverified_eaf,
+            admission_record=admission_record, chain_file=chain_file,
+            liftover_failure_threshold=liftover_failure_threshold, regions=regions,
+            n_workers=n_workers, byte_genome=byte_genome, dbsnp=dbsnp,
+        )
     _echo_ragged_summary(result)
 
 
@@ -1867,6 +2003,12 @@ def complete_ragged_command(
     release_id: str = typer.Option(None),
     n_workers: int = typer.Option(1, help=_RAGGED_WORKERS_HELP),
     overwrite: bool = typer.Option(False),
+    byte_genome: Annotated[
+        Path | None, typer.Option("--byte-genome", help="The 0.4.0 source's GRCh38 Byte Genome."),
+    ] = None,
+    dbsnp: Annotated[
+        Path | None, typer.Option("--dbsnp", help="The 0.4.0 source's derived dbSNP rsid table."),
+    ] = None,
 ) -> None:
     """Produce a Reference-Completed ragged store from an observed-only store.
 
@@ -1877,18 +2019,37 @@ def complete_ragged_command(
     with no region is carried observed-only; a region no LD block overlaps is
     listed in the summary (regions_without_block).
     """
-    import time
-
     from opengwasdb.layouts.ragged.complete import complete_ragged_store
+    from opengwasdb.variants.dbsnp import DbsnpError
 
-    t0 = time.time()
-    result = complete_ragged_store(
-        source_path,
-        dest_path,
-        _panel_source(ld_panel, ancestry, ld_panel_id),
-        _completion_options(min_cor, release_id, n_workers, overwrite),
-        cis_window_bp=cis_window_bp,
-    )
+    try:
+        result, elapsed = _timed(
+            complete_ragged_store, source_path, dest_path,
+            _panel_source(ld_panel, ancestry, ld_panel_id),
+            _completion_options(min_cor, release_id, n_workers, overwrite),
+            cis_window_bp=cis_window_bp, byte_genome=byte_genome, dbsnp=dbsnp,
+        )
+    except DbsnpError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--dbsnp") from exc
+    _echo_ragged_completion_result(result, elapsed)
+
+
+@app.command("complete-ragged-resume")
+def complete_ragged_resume_command(
+    checkpoint_dir: Path, n_workers: int = typer.Option(1, help=_RAGGED_WORKERS_HELP),
+) -> None:
+    """Resume Ragged completion with the input identities recorded in CHECKPOINT_DIR."""
+    from opengwasdb.layouts.ragged.complete import resume_ragged_completion
+    from opengwasdb.variants.dbsnp import DbsnpError
+
+    try:
+        result, elapsed = _timed(resume_ragged_completion, checkpoint_dir, n_workers=n_workers)
+    except DbsnpError as exc:
+        raise typer.BadParameter(str(exc), param_hint="checkpoint_dir") from exc
+    _echo_ragged_completion_result(result, elapsed)
+
+
+def _echo_ragged_completion_result(result: Any, elapsed: float) -> None:
     _echo_summary(
         {
             "output_path": str(result.output_path),
@@ -1900,7 +2061,7 @@ def complete_ragged_command(
             "n_regions_without_block": len(result.regions_without_block),
             "regions_without_block": list(result.regions_without_block),
             "association_coverage": _written_association_coverage(result.output_path),
-            "elapsed_s": round(time.time() - t0, 1),
+            "elapsed_s": round(elapsed, 1),
         }
     )
 
@@ -1938,21 +2099,21 @@ def complete_dense_command(
     ld_panel_id: LdPanelName = None,
     n_workers: int = typer.Option(1, help=_DENSE_WORKERS_HELP),
     overwrite: bool = typer.Option(False),
+    byte_genome: CompleteByteGenome = None,
+    dbsnp: _BUILD_DBSNP_OPTION = None,
 ) -> None:
-    """Produce a Reference-Completed Dense store from a `gwas`-coverage observed-only store."""
-    import time
+    """Produce a Reference-Completed Dense store from a `gwas`-coverage observed-only store.
 
+    A format 0.4.0 source needs its --byte-genome and --dbsnp table and completes to 0.4.0
+    (spec §2, §4.0, §21.4)."""
     from opengwasdb.layouts.dense.complete import complete_dense_store
 
-    t0 = time.time()
-    result = complete_dense_store(
-        source_path,
-        dest_path,
+    _echo_dense_completion_result(*_timed(
+        complete_dense_store, source_path, dest_path,
         _panel_source(ld_panel, ancestry, ld_panel_id),
         _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
-    )
-    elapsed = time.time() - t0
-    _echo_dense_completion_result(result, elapsed)
+        byte_genome=byte_genome, dbsnp=dbsnp,
+    ))
 
 
 @app.command("complete-dense-resume")
@@ -1965,13 +2126,9 @@ def complete_dense_resume_command(
     Takes only the checkpoint directory path; all other build parameters are
     loaded from the build_params.json written by the original run.
     """
-    import time
-
     from opengwasdb.layouts.dense.complete import resume_dense_completion
 
-    t0 = time.time()
-    result = resume_dense_completion(checkpoint_dir, n_workers=n_workers)
-    elapsed = time.time() - t0
+    result, elapsed = _timed(resume_dense_completion, checkpoint_dir, n_workers=n_workers)
     _echo_dense_completion_result(result, elapsed)
 
 
@@ -2104,16 +2261,17 @@ _INDEXED_SUBSET_VARIANT_LIST_OPTION = typer.Option(
     ...,
     "--variant-list",
     help=(
-        "Path to a file of canonical ALIDs, one per nonblank line. Absent ALIDs are "
-        "permitted and counted; malformed or duplicate ones fail the build."
+        "One variant key per nonblank line. Use canonical ALIDs through Store format 0.3 "
+        "and normalized chrom:pos:REF:ALT CPRAs from 0.4. Genuine misses are counted. "
+        "Malformed or duplicate keys and swapped CPRAs that would name a Store row fail."
     ),
 )
 _INDEXED_SUBSET_ASSEMBLY_OPTION = typer.Option(
     ...,
     "--reference-assembly",
     help=(
-        "The variant list's Reference Assembly (e.g. GRCh38). Required: cross-store "
-        "Variant Identity is assembly plus ALID, and a mismatch fails the build."
+        "The variant list's Reference Assembly (e.g. GRCh38). It must match the Store's "
+        "Reference Assembly."
     ),
 )
 _INDEXED_SUBSET_OVERWRITE_OPTION = typer.Option(
@@ -2132,12 +2290,10 @@ _INDEXED_SUBSET_OVERFLOW_ONLY_OPTION = Annotated[
     typer.Option(
         "--overflow-only",
         help=(
-            "What to do with a requested ALID that only a Hybrid release's "
-            "shared/Overflow axis carries (#324). refuse fails the build and names "
-            "them; skip leaves them out of the Dense Component's index and records "
-            "how many, beside the absent count. Accepted on a Dense root, where it "
-            "has no effect: a Dense release has no Overflow axis. The count and the "
-            "first 20 skipped ALIDs are always printed under overflow_only."
+            "How to handle requested keys that only a Hybrid release's shared/Overflow "
+            "axis carries (#324). refuse fails the build and names those keys. skip leaves "
+            "them out of the Dense Component's index and reports their count and the first "
+            "20 skipped keys under overflow_only. Accepted with no effect on a Dense root."
         ),
     ),
 ]
@@ -2158,7 +2314,7 @@ def build_indexed_subset_command(
     A Hybrid root is accepted and targets its self-contained Dense Component:
     the index is stored under ``<root>/dense/data.zarr/indexed_subsets`` and
     indexes only that component's on-panel variants (issue #271).
-    --overflow-only decides an ALID only the Overflow carries (#324).
+    --overflow-only decides how to handle keys only the Overflow carries (#324).
     """
     try:
         result = build_indexed_subset(
@@ -2195,6 +2351,56 @@ def build_indexed_subset_command(
             "resolved_count": result.resolved_count,
             "absent_count": result.absent_count,
             "overflow_only": result.overflow_only.as_dict(),
+        }
+    )
+
+
+@app.command("derive-dbsnp-rsids")
+def derive_dbsnp_rsids_command(
+    vcf: Annotated[Path, typer.Argument(help="dbSNP's GRCh38 VCF (bgzipped, with its .tbi)")],
+    merged_json: Annotated[Path, typer.Argument(help="dbSNP's refsnp-merged.json.bz2")],
+    output: Annotated[Path, typer.Argument(help="The derived table's directory; must not exist")],
+    byte_genome: Annotated[
+        Path, typer.Option("--byte-genome", help="The GRCh38 byte genome CPRAs are formed on")
+    ],
+    workers: Annotated[int, typer.Option(help="Processes: one primary contig each")] = 8,
+) -> None:
+    """Derive the CPRA → rsid table and merged → current pairs a 0.4.0 build joins on (#524).
+
+    Each dbSNP row on GRCh38's 25 primary contigs is given its CPRA by ogquery's `to_cpra`
+    against BYTE_GENOME, one row per ALT; a CPRA dbSNP gives two current rsids is withheld
+    and listed, and a row that forms no CPRA, or one dbSNP spelt otherwise, is counted and
+    listed (ADR 0110). The table's provenance names the dbSNP files' checksums (the VCF's
+    index among them), the byte genome's sequence digest, the records dropped on each
+    contig that is not primary, each output file's SHA-256 and the commit that derived it.
+    An existing OUTPUT is never overwritten.
+    """
+    import shlex
+
+    from ogquery.genome import ByteGenomeError
+
+    from opengwasdb.store.convert import installed_commit
+    from opengwasdb.variants.dbsnp import DbsnpError, derive_dbsnp_rsids
+
+    arguments = [str(vcf), str(merged_json), str(output), "--byte-genome", str(byte_genome)]
+    command = shlex.join(
+        ["opengwasdb", "derive-dbsnp-rsids", *arguments, "--workers", str(workers)]
+    )
+    try:
+        derived = derive_dbsnp_rsids(
+            vcf, merged_json, byte_genome, output, command=command, version=__version__,
+            commit=installed_commit(), workers=workers,
+        )
+    except (FileExistsError, DbsnpError, ByteGenomeError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    provenance = derived.provenance
+    _echo_summary(
+        {
+            "path": str(derived.path),
+            "rows": provenance["rows"],
+            "disputes": provenance["derivation"]["counts"].get("disputes", 0),
+            "seconds": provenance["seconds"],
         }
     )
 

@@ -9,19 +9,31 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
 import numpy as np
 
+from opengwasdb.completion.genome import CompletionGenome
 from opengwasdb.completion.ld_panel import (
     PanelIdentity,
     PanelSource,
     check_panel_has_chromosomes,
 )
+from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.files import write_atomically
+from opengwasdb.model.ld_panel_files import (
+    PanelInputChanged,
+    PanelInputs,
+    PanelInputUnavailable,
+    changed_panel,
+    panel_path_lost,
+    scan_panel_inputs,
+)
+from opengwasdb.store_reader.manifest import StoreManifest
 
 #: Most ALIDs are short (chr:pos:a1:a2), and a fixed-width byte string holds
 #: millions of them compactly. An ALID of more bytes than this (a long indel,
@@ -52,6 +64,53 @@ def is_long(encoded: bytes) -> bool:
 #: a checkpoint of it that holds a longer ALID has already lost which variant
 #: each such fill was for, and cannot be read right.
 CHECKPOINT_FORMAT = 3
+
+#: Format 5 stores the prepared CPRA keys separately from other block metadata.
+#: Format 4 could settle indels through a stale cached table and subtract rounded
+#: frequencies. A panel digest alone cannot verify those earlier results.
+CPRA_CHECKPOINT_FORMAT = 5
+PREPARED_PANEL_DIR = "cpra-panel"
+
+
+def cpra_checkpoint_inputs(
+    source_path: Path, manifest: StoreManifest, genome: CompletionGenome
+) -> dict[str, object]:
+    """Identity of the immutable source release and the verified genome.
+
+    The source and genome paths are recorded separately for reopening. The
+    manifest hash also distinguishes replacements declaring the same IDs.
+    """
+    return {
+        "checkpoint_format": CPRA_CHECKPOINT_FORMAT,
+        "byte_genome": str(genome.path),
+        "byte_genome_digest": genome.digest,
+        "source_identity": {
+            "store_id": manifest.store_id,
+            "release_id": manifest.release_id,
+            "manifest_sha256": compute_file_sha256(source_path / "manifest.json"),
+        },
+    }
+
+
+def require_same_cpra_inputs(
+    params: dict[str, Any], source_path: Path, manifest: StoreManifest,
+    genome: CompletionGenome | None,
+) -> None:
+    """Refuse old CPRA checkpoints and mismatched sources before resuming any writes."""
+    if genome is None and "checkpoint_format" not in params:
+        return
+    if genome is None or params.get("checkpoint_format") != CPRA_CHECKPOINT_FORMAT:
+        raise ValueError(
+            "This checkpoint lacks a matching 0.4.0 source or current CPRA checkpoint format. "
+            "Restore the source, or restart the completion with --overwrite"
+        )
+    expected = cpra_checkpoint_inputs(source_path, manifest, genome)
+    for key in ("byte_genome_digest", "source_identity"):
+        if params.get(key) != expected[key]:
+            raise ValueError(
+                f"This checkpoint records {key}={params.get(key)!r}, but the verified input "
+                f"has {expected[key]!r}. Restore the input, or restart with --overwrite"
+            )
 
 
 def checkpoint_dir_for(dest_path: Path) -> Path:
@@ -122,11 +181,7 @@ def checkpointed_panel(checkpoint_dir: Path) -> PanelIdentity:
 
 
 def require_same_panel(checkpoint_dir: Path, params: dict[str, Any]) -> None:
-    """Refuse to resume a checkpoint against any panel but the one it was started
-    with: whose digest is not the panel's now, or that recorded none while blocks were
-    completed under a panel it cannot name. Blocks completed under one panel must not be
-    resumed beside blocks of another. A run interrupted while it read the panel has
-    completed no block, so there is nothing to mix: the digest is read and recorded now."""
+    """Verify the recorded panel or repair its digest if preparation has yet to start."""
     expected = params.get("ld_panel_digest")
     recorded = "ld_panel_path" in params  # a checkpoint before #327 names no panel but ld_dir
     source = PanelSource(
@@ -135,10 +190,10 @@ def require_same_panel(checkpoint_dir: Path, params: dict[str, Any]) -> None:
     )
     check_panel_has_chromosomes(params["ld_dir"], source.ancestry)
     if not expected:
-        if any((Path(checkpoint_dir) / "blocks").glob("*.npz")):
+        if _has_panel_artifacts(checkpoint_dir):
             raise ValueError(
-                "this checkpoint records no digest of its LD panel (one written before the "
-                "panel was recorded) and holds completed blocks, so it cannot be shown to "
+                "this checkpoint records no digest of its LD panel and holds prepared "
+                "snapshots or completed blocks, so it cannot be shown to "
                 "resume against the same panel. Restart the completion with --overwrite"
             )
         start_checkpoint(checkpoint_dir, params, source, read_from=params["ld_dir"])
@@ -152,16 +207,138 @@ def require_same_panel(checkpoint_dir: Path, params: dict[str, Any]) -> None:
         )
 
 
-def checkpoint_blocks_dir(checkpoint_dir: Path) -> Path:
+def _has_panel_artifacts(checkpoint_dir: Path) -> bool:
+    return any((checkpoint_dir / "blocks").glob("*.npz")) or any(
+        (checkpoint_dir / PREPARED_PANEL_DIR).glob("*/*.npz")
+    )
+
+
+_PANEL_READ_VERSION = "panel-read-version"
+# Pre-attestation checkpoints can have the same block format and digest. Only this
+# protocol records that inventory binding was active before any artifacts were made.
+_READING = "bound-inputs-v1:"
+_VERIFIED = "bound-inputs-v1:verified"
+_UNVERIFIED = "unverified"
+
+
+class PanelWorkerOutcomesUnknown(ValueError):
+    """A guarded pool shut down before the parent received every worker's result."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Dense completion could not establish every LD block worker's outcome. "
+            "Restart the completion with --overwrite"
+        )
+
+
+def checked_panel_version(
+    checkpoint_dir: Path, ld_dir: Path, ancestry: str, *, require_attestation: bool = False,
+) -> PanelInputs:
+    """Capture the input version before hashing and check any interrupted read."""
+    state = _eligible_panel_read_state(checkpoint_dir, ld_dir / ancestry, require_attestation)
+    legacy = bool(state) and not state.startswith(_READING)
+    try:
+        inputs = scan_panel_inputs(ld_dir, ancestry, legacy=legacy)
+    except OSError as exc:
+        if not panel_path_lost(exc):
+            raise
+        if not state:
+            check_panel_has_chromosomes(ld_dir, ancestry)
+            raise
+        raise changed_panel(ld_dir / ancestry) from exc
+    if state and state not in (_VERIFIED, _READING + inputs.version, inputs.legacy_version):
+        raise changed_panel(ld_dir / ancestry)
+    return inputs
+
+
+def _panel_read_state(checkpoint_dir: Path) -> str:
+    marker = checkpoint_dir / _PANEL_READ_VERSION
+    return marker.read_text(encoding="utf-8").strip() if marker.exists() else ""
+
+
+def _eligible_panel_read_state(
+    checkpoint_dir: Path, ancestry_dir: Path, require_attestation: bool,
+) -> str:
+    state = _panel_read_state(checkpoint_dir)
+    if state == "changed":
+        raise changed_panel(ancestry_dir)
+    if state == _UNVERIFIED:
+        raise PanelWorkerOutcomesUnknown
+    if state.startswith(_READING):
+        return state
+    if not _has_panel_artifacts(checkpoint_dir):
+        return ""
+    if require_attestation:
+        raise ValueError(
+            "This checkpoint holds prepared snapshots or completed blocks without Dense "
+            "panel guard attestation. Restart the completion with --overwrite"
+        )
+    return state
+
+
+@contextmanager
+def record_panel_changes(checkpoint_dir: Path) -> Iterator[None]:
+    """Remember positive replacement evidence across retries, even after restoration."""
+    try:
+        yield
+    except PanelInputChanged:
+        if _panel_read_state(checkpoint_dir) != "changed":
+            write_atomically(checkpoint_dir / _PANEL_READ_VERSION, "changed\n")
+        raise
+
+
+@contextmanager
+def protect_panel_reads(
+    checkpoint_dir: Path, ld_dir: Path, ancestry: str, hashed_version: PanelInputs,
+) -> Iterator[None]:
+    """Allow Dense to retain its artifacts only while its hashed inputs are current.
+
+    A normal exit or a handled interruption can attest that the read was checked.
+    A hard interruption leaves the bound version for resume to verify.
+    A detected change or an unresolved worker outcome rules out reuse even
+    after the original panel returns.
+    """
+    with record_panel_changes(checkpoint_dir):
+        current = checked_panel_version(checkpoint_dir, ld_dir, ancestry)
+        if current.version != hashed_version.version:
+            raise changed_panel(ld_dir / ancestry)
+        marker = checkpoint_dir / _PANEL_READ_VERSION
+        write_atomically(marker, _READING + hashed_version.version + "\n")
+        try:
+            yield
+        except PanelWorkerOutcomesUnknown:
+            write_atomically(marker, _UNVERIFIED + "\n")
+            raise
+        except (PanelInputChanged, PanelInputUnavailable):
+            # Unavailability keeps the active version for a retry to verify.
+            raise
+        except BaseException:
+            _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version.version)
+            raise
+        else:
+            _attest_panel_reads(checkpoint_dir, ld_dir, ancestry, hashed_version.version)
+
+
+def _attest_panel_reads(checkpoint_dir: Path, ld_dir: Path, ancestry: str, version: str) -> None:
+    if checked_panel_version(checkpoint_dir, ld_dir, ancestry).version != version:
+        raise changed_panel(ld_dir / ancestry)
+    write_atomically(checkpoint_dir / _PANEL_READ_VERSION, _VERIFIED + "\n")
+
+
+def checkpoint_blocks_dir(
+    checkpoint_dir: Path, *, format_version: int = CHECKPOINT_FORMAT
+) -> Path:
     """The directory a completion's block checkpoints live in, created, and
     the checkpoints a resumed run would keep checked (`require_current_checkpoints`)."""
     blocks_dir = Path(checkpoint_dir) / "blocks"
     blocks_dir.mkdir(parents=True, exist_ok=True)
-    require_current_checkpoints(checkpoint_dir)
+    require_current_checkpoints(checkpoint_dir, format_version=format_version)
     return blocks_dir
 
 
-def require_current_checkpoints(checkpoint_dir: Path) -> None:
+def require_current_checkpoints(
+    checkpoint_dir: Path, *, format_version: int = CHECKPOINT_FORMAT
+) -> None:
     """Refuse to resume from block checkpoints another format wrote.
 
     Called before a resumed completion schedules its blocks, so neither the
@@ -169,14 +346,18 @@ def require_current_checkpoints(checkpoint_dir: Path) -> None:
     directory and both ways out, as `require_fresh_destination` does.
     """
     written = sorted((Path(checkpoint_dir) / "blocks").glob("*.npz"))
-    stale = [path for path in written if _format_of(path) != CHECKPOINT_FORMAT]
+    stale = [path for path in written if _format_of(path) != format_version]
     if stale:
+        reason = (
+            "an older package wrote them, before a variant two LD blocks share had one owner "
+            "(ADR 0072) or before an ALID over 64 bytes was kept whole (#361)"
+            if format_version == CHECKPOINT_FORMAT
+            else "they lack the current CPRA checkpoint format"
+        )
         raise ValueError(
             f"The checkpoint directory {checkpoint_dir} holds {len(stale):,} of "
             f"{len(written):,} block checkpoint(s) not written in format "
-            f"{CHECKPOINT_FORMAT} (first {stale[0].name}): an older package wrote them, "
-            "before a variant two LD blocks share had one owner (ADR 0072) or before "
-            "an ALID over 64 bytes was kept whole (#361), and they cannot be resumed. "
+            f"{format_version} (first {stale[0].name}): {reason}, and they cannot be resumed. "
             "Restart the completion: delete it, or rerun the completion with "
             "--overwrite (overwrite=True) to discard it."
         )
@@ -228,11 +409,13 @@ class BlockCompletionResult:
     alids: list[str | None] = field(default_factory=list)
 
 
-def write_block_checkpoint(path: Path, result: BlockCompletionResult) -> None:
-    """Write one block's result to ``path`` atomically, in `CHECKPOINT_FORMAT`."""
+def write_block_checkpoint(
+    path: Path, result: BlockCompletionResult, *, format_version: int = CHECKPOINT_FORMAT
+) -> None:
+    """Write one block's result to ``path`` atomically, in the run's checkpoint format."""
     # Typed `Any` because `savez` takes `allow_pickle` beside the named arrays.
     arrays: dict[str, Any] = {
-        "format": np.array([CHECKPOINT_FORMAT], dtype=np.int32),
+        "format": np.array([format_version], dtype=np.int32),
         "block_id": np.array([result.block_id]),
         **_quality_arrays(result.quality_rows),
         **_fill_arrays(result),

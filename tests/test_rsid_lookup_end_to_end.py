@@ -98,7 +98,7 @@ def test_built_store_records_the_source_rsid(tmp_path: Path, layout: str):
     store = _build(tmp_path, layout)
     axis = VariantAxis(store)
     try:
-        record = axis.by_index(0)
+        record = axis.by_index(0, expect_space=axis.index_space)
         assert record is not None
         assert record.alid == _ALID
         assert record.rsid == _RSID

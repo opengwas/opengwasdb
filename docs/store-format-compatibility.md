@@ -13,6 +13,18 @@ package release may move neither, one, or both numbers.
 | the release #307's integration branch merges as (0.10.0), to 0.12.0 | 0.2.2 from every builder and from completion, with or without `regions.tsv`, since every build spells an indel reference first (#381); 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2 |
 | the release epic #347's second run merges as (after 0.12.0, a `changed` fragment) | 0.2.3 from every builder and from completion, a 0.2.2 source's completion included, since each records `n_missing_se_out_of_range` (#338, ADR 0068); 0.2.0 from the converter, which refuses a source holding an SE above 65,504 | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3 |
 | the release epic #450 merges as (after 0.16.1, `breaking` fragments) | 0.3.0 from every builder and from completion, a 0.2.2 or 0.2.3 source's completion included, and from `ogdb rewrite-release` of a 0.2.3 release (#467-#472, ADR 0105, ADR 0102); 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0 |
+| the release epic #525 merges as (#517 and #524) | `build-dense`, `build-dense-vcf`, `build-hybrid`, `build-ragged-ssf` and `build-ragged-besd` write 0.4.0 with both `--byte-genome` and `--dbsnp`. `complete-dense`, `complete-hybrid` and `complete-ragged` write 0.4.0 from a 0.4.0 source using its verified Byte Genome and derived dbSNP table (§21.4, ADRs 0110 and 0111). Dense and Ragged resume reopen their recorded inputs. The builders and completion of supported older sources still write 0.3.0 without reference flags, as does `ogdb rewrite-release`. The converter writes 0.2.0 | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0, 0.4.0 (through ogquery's 0.4.0 reader) |
+
+The engine advertises 0.4.0 at `opengwasdb.store.open.CURRENT_FORMAT_VERSION`
+for the Stores runtime pin. The supported 0.4.0 workflow requires the paired
+Byte Genome and derived dbSNP inputs and an Observed-Only 0.4.0 completion
+parent. Standalone commands retain their existing feature-based format stamps.
+The legacy rewrite still targets 0.3.0.
+
+Dense 0.4.0 completion reuses format 5 block checkpoints after verifying the
+source identity, Byte Genome sequence digest and LD Reference Panel digest.
+Older CPRA checkpoints require a fresh completion. The 0.3 series continues
+to use format 3 block checkpoints.
 
 The two `format_version` values in that table are different formats despite
 reading alike: `0.1` is the pre-release format 0.2.0 wrote, and `0.1.0` is the
@@ -274,10 +286,29 @@ measured on 29 Nov 2026, with `opengwasdb ld validate --threads 4` from its tree
 - a joined fixture Store (the Pan-UKB fixture's chromosomes 1 and 2 with an X import joined onto
   them, `tests/ld/test_import_join.py`): all 31 rules ok, exit 0.
 
-This package reports the same on both. 0.29.0 neither refuses nor misreads them: it ignores
+The #529 package reports the same on both. 0.29.0 ignores
 `pc_check_from`, and reads `source.description` as the string it is. It does not check
 `pc_check_from`'s shape, so a malformed borrowed record passes it, and only this package's
 `provenance.complete` reports it.
+
+## LD Stores and Genotype Stores
+
+An LD Store's `format_version` is its own series (`docs/spec/ld-store.md` §13), as is a Genotype
+Store's (`docs/spec/genotype-store.md`). Neither moves with a Store Release's.
+
+| package | writes (LD Store / Genotype Store) | reads | joins a Store Release of |
+|---|---|---|---|
+| until epic #525's #462 | 0.2.0 / 0.1.0, keyed by sorted ALID, r for A1 | 0.1.0, 0.2.0 / 0.1.0 | 0.2.x to 0.3.x (0.2.2 on by translating indels, ADR 0106 §6) |
+| from epic #525's #462 (the release epic #525 merges as) | 0.3.0 / 0.2.0, keyed by CPRA, r for ALT, with `cpra_normal_form` (ADR 0111) | 0.1.0, 0.2.0, 0.3.0 / 0.1.0, 0.2.0 | a sorted store: 0.2.x to 0.3.x; a CPRA store: 0.4.0 on its sequence. Any other pair is refused (`require_ld_joinable`, ADR 0108 §9) |
+
+A package from #462 on cannot clump a 0.3 Store Release against an LD Store it builds, nor a 0.4.0
+release against a published (sorted) one. Use a sorted LD Store with a 0.3 Store Release or a
+CPRA LD Store with a 0.4.0 Store Release on the same sequence. The rule applies to every mapped
+store, including Y and MT.
+
+A CPRA Pan-UKB import can use `--join-onto` with a CPRA LD Store on the same Byte Genome
+sequence. To extend the published sorted autosomes with a CPRA X import, first rebuild the
+autosomes at LD Store format 0.3.0. The published autosomes remain readable in their own format.
 
 ## Keeping this page true
 

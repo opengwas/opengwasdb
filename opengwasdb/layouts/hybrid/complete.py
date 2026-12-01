@@ -1,9 +1,10 @@
 """Hybrid Reference Completion — impute only the Dense Component (ADR 0026, issue 058).
 
 The Dense Component's axis is the LD reference panel, so completing it is exactly
-the dense completion problem: this reuses ``complete_dense_store`` **unchanged** on
-``<store>/dense``. The Ragged Overflow Component is off-panel (no LD structure) and
-is left observed-only — its associations are copied through untouched.
+the dense completion problem: this reuses the Dense writer on
+``<store>/dense`` with the same verified Byte Genome as the Hybrid root.
+The Ragged Overflow Component is off-panel (no LD structure) and is left
+observed-only — its associations are copied through untouched.
 
 Because dense completion may extend the panel axis (if the LD panel is a superset
 of the build panel), the shared union table and the ``dense_to_shared`` map are
@@ -33,6 +34,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,8 +43,11 @@ from typing import Any
 import numpy as np
 
 from opengwasdb import top_hits
+from opengwasdb.completion.genome import CompletionGenome, completion_genome
+from opengwasdb.completion.keys import source_records
 from opengwasdb.completion.ld_panel import PanelSource
 from opengwasdb.completion.manifest import PANEL_FIELDS, panel_fields
+from opengwasdb.completion.naming import completion_dbsnp
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.reference_eaf import eaf_scope_holding
 from opengwasdb.completion.se_exceptions import corrected_se_exception_record, report_se_exceptions
@@ -59,7 +64,7 @@ from opengwasdb.encoding.planes import write_dense_cells
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.encoding.se_counts import SeExceptionCounts
 from opengwasdb.layouts.dense.build import write_analyses_tsv
-from opengwasdb.layouts.dense.complete import complete_dense_store
+from opengwasdb.layouts.dense.complete import start_dense_completion
 from opengwasdb.layouts.dense.top_hits import build_top_hit_indexes as build_dense_top_hit_indexes
 from opengwasdb.layouts.hybrid.build import require_panel_mapped, write_variant_table
 from opengwasdb.layouts.ragged.by_variant import build_variant_index, with_variant_index
@@ -71,24 +76,27 @@ from opengwasdb.model.analyses import (
     reset_top_hit_counts,
     with_se_out_of_range,
 )
-from opengwasdb.store import check_format_version_stamp, completed_format_version
+from opengwasdb.store import check_format_version_stamp
 from opengwasdb.store.arrays import open_group_for_write
 from opengwasdb.store.open import (
-    COMPLETED_DENSE_COMPONENT_COPIES,
     OpenGWASDBStore,
     StagedRelease,
     check_writable_format_version,
+    completed_manifest_version,
+    declares_cpra_normal_form,
+    envelope_at,
     open_store,
 )
 from opengwasdb.store_reader.associations import Cells, CsrReader, DenseGridReader, Status
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
+from opengwasdb.store_reader.format import carries_cpra
 from opengwasdb.store_reader.hybrid import DENSE_SUBDIR, dense_component_path, dense_to_shared_path
 from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.release import release_arrays
 from opengwasdb.store_reader.stored import eaf_baseline, se_coefficients, sequence_arrays
-from opengwasdb.store_reader.variant_axis import VariantRecord
 from opengwasdb.variants.axis import sorted_alids
+from opengwasdb.variants.dbsnp_build import BuildDbsnp
 
 log = logging.getLogger(__name__)
 
@@ -130,8 +138,8 @@ class _SourceOverflow:
     once and shared by the crossover fold and the overflow rebuild.
 
     ``offsets`` partitions the flat association arrays (``variant_index``,
-    ``z``, ``se``, ``eaf``) by Analysis; ``vi_to_record`` maps each overflow
-    association's source shared-axis index to its record.
+    ``z``, ``se``, ``eaf``) by Analysis; ``vi_to_key`` maps each overflow
+    association's source shared-axis index to its key.
     """
 
     offsets: np.ndarray
@@ -140,8 +148,8 @@ class _SourceOverflow:
     se: np.ndarray
     eaf: np.ndarray
     n_analyses: int
-    vi_to_record: dict[int, VariantRecord]
-    source_alid_by_alid: dict[str, str | None]
+    vi_to_key: dict[int, str]
+    source_key_by_key: dict[str, str | None]
     rsid_by_alid: dict[str, str]
 
 
@@ -176,6 +184,7 @@ def _open_observed_hybrid_source(source_path: Path) -> StoreManifest:
         check_writable_format_version(src_manifest.format_version, source=where),
         carries_regions=src_manifest.regions is not None,
         source=where,
+        carries_cpra_normal_form=declares_cpra_normal_form(src_manifest),
     )
     if src_manifest.primary_layout is not PrimaryStorageLayout.HYBRID:
         raise ValueError(
@@ -194,14 +203,32 @@ def complete_hybrid_store(
     dest_path: str | Path,
     panel: PanelSource,
     options: CompletionOptions = DEFAULT_OPTIONS,
+    *,
+    byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> HybridCompletionResult:
     """Produce a Reference-Completed Hybrid store from an Observed-Only
-    Hybrid source (ADR 0026, issue #058)."""
+    Hybrid source (ADR 0026, issue #058). Format 0.4.0 requires its source's
+    verified Byte Genome to key the completed axis by CPRA and sign for ALT
+    (spec §2, §21.4). Its shared axis is named from the source's derived dbSNP
+    table. Both options are refused for an older source."""
     src = Path(source_path)
     dst = Path(dest_path)
     src_manifest = _open_observed_hybrid_source(src)
-    # The four phases below run inside the staging context, so a failure in
-    # any of them leaves no partial release at `dst` (atomic staging).
+    with completion_genome(src_manifest, byte_genome, source=f"source release {src}") as genome:
+        naming = completion_dbsnp(src_manifest, genome, dbsnp, layout="Hybrid")
+        return _complete_hybrid(src, dst, src_manifest, panel, options, genome, naming)
+
+
+def _complete_hybrid(
+    src: Path,
+    dst: Path,
+    src_manifest: StoreManifest,
+    panel: PanelSource,
+    options: CompletionOptions,
+    genome: CompletionGenome | None,
+    naming: BuildDbsnp | None,
+) -> HybridCompletionResult:
     with OpenGWASDBStore.staging(dst, overwrite=options.overwrite) as staged:
         # Phase 1: complete the Dense Component via the dense pipeline.
         dense = _complete_dense_component(
@@ -209,22 +236,23 @@ def complete_hybrid_store(
             staged.path,
             panel,
             options,
+            genome,
+            naming,
         )
         # Phase 2: read the source overflow once, fold panel crossovers into
         # the completed component, and rebuild the shared union axis.
-        overflow = _read_source_overflow(src)
+        overflow = _read_source_overflow(src, cpras=genome is not None)
         axis = _remap_shared_axis(dense, overflow, src, options.n_workers)
         # Phase 3: shared variant table/dense_to_shared map, then the
         # overflow CSR rebuilt on the remapped indices.
         analyses = _read_analyses(dense.dir)
-        n_overflow, overflow_left_out = _write_shared_tables_and_overflow(
-            staged, src, src_manifest, dense, axis, overflow
+        written = _write_shared_tables_and_overflow(
+            staged, src, src_manifest, dense, axis, overflow, naming
         )
         # Phase 4: manifest, overflow top hits and the shared rollups.
         _finalize_completed_hybrid(
             staged, src_manifest, options.release_id,
-            _root_analyses(src, analyses, overflow_left_out), axis, overflow, n_overflow,
-            overflow_left_out,
+            _root_analyses(src, analyses, written.left_out), axis, overflow, written,
         )
 
     return HybridCompletionResult(
@@ -233,7 +261,7 @@ def complete_hybrid_store(
         n_analyses=overflow.n_analyses,
         n_panel=axis.n_panel,
         n_off_panel=axis.n_off_panel,
-        n_overflow=n_overflow,
+        n_overflow=written.n_associations,
         n_imputed=axis.n_imputed,
     )
 
@@ -246,28 +274,30 @@ def _complete_dense_component(
     staged_path: Path,
     panel: PanelSource,
     options: CompletionOptions,
+    genome: CompletionGenome | None,
+    naming: BuildDbsnp | None,
 ) -> _CompletedDense:
     """Run the dense reference-completion pipeline unchanged on the Dense
     Component, then read back the completed axis and plan it recorded.
 
-    ``complete_dense_store`` derives the per-Analysis ancestry-match filter
+    ``start_dense_completion`` derives the per-Analysis ancestry-match filter
     (ADR 0028) itself from the component's own analyses.tsv, so the filter is
     applied uniformly regardless of which pipeline entry point is used.
     """
     log.info("Completing Dense Component via the dense reference-completion pipeline")
     dense_dir = dense_component_path(staged_path)
-    dense_result = complete_dense_store(
-        dense_component_path(src),
+    dense_result = start_dense_completion(
+        open_store(dense_component_path(src)),
         dense_dir,
         panel,
         replace(options, overwrite=True),
+        None,
+        genome,
+        naming=naming,
     )
     dense = open_store(dense_dir)
-    dense_axis = dense.variant_axis(aliases=False)
-    try:
-        dense_alids = [r.alid for r in dense_axis.all()]
-    finally:
-        dense_axis.close()
+    with closing(dense.variant_axis(aliases=False)) as dense_axis:
+        dense_alids = [row.key for row in source_records(dense_axis, cpra=genome is not None)]
     return _CompletedDense(
         dir=dense_dir,
         alids=dense_alids,
@@ -304,27 +334,28 @@ def _read_overflow_columns(
     for window in reader.windows():
         assert window.pos is not None
         rows = slice(int(window.pos[0]), int(window.pos[-1]) + 1)
-        found = reader.read(window)
+        found = reader.read(window, expect_spaces=reader.spaces)
         variant_index[rows], z[rows], se[rows], eaf[rows] = (
             found.variant_index, found.z, found.se, found.eaf
         )
     return reader.structure.offsets, variant_index, z, se, eaf
 
 
-def _read_source_overflow(src: Path) -> _SourceOverflow:
+def _read_source_overflow(src: Path, *, cpras: bool) -> _SourceOverflow:
     """Read the observed source's Ragged Overflow Component and shared axis
     once: the crossover fold and the overflow rebuild share these arrays."""
     offsets, variant_index, z, se, eaf = _read_overflow_columns(src)
-
-    src_shared_axis = open_store(src).variant_axis(aliases=False)
-    try:
-        vi_to_record = src_shared_axis.by_indices(np.unique(variant_index).tolist())
-        shared_all = src_shared_axis.all()
-    finally:
-        src_shared_axis.close()
-    # Carry the observed store's rsids into the completed one (issue #109):
-    # Reference Completion adds panel rows, it does not rename the rows the
-    # source already named; completed-only rows get no rsid.
+    used = set(np.unique(variant_index).tolist())
+    vi_to_key: dict[int, str] = {}
+    source_keys: dict[str, str | None] = {}
+    rsids: dict[str, str] = {}
+    with closing(open_store(src).variant_axis(aliases=False)) as axis:
+        for row in source_records(axis, cpra=cpras):
+            if row.variant_index in used:
+                vi_to_key[row.variant_index] = row.key
+            source_keys[row.key] = row.source_key
+            if row.rsid:
+                rsids[row.key] = row.rsid
     return _SourceOverflow(
         offsets=offsets,
         variant_index=variant_index,
@@ -332,9 +363,9 @@ def _read_source_overflow(src: Path) -> _SourceOverflow:
         se=se,
         eaf=eaf,
         n_analyses=len(offsets) - 1,
-        vi_to_record=vi_to_record,
-        source_alid_by_alid={r.alid: r.source_alid for r in shared_all},
-        rsid_by_alid={r.alid: r.rsid for r in shared_all if r.rsid},
+        vi_to_key=vi_to_key,
+        source_key_by_key=source_keys,
+        rsid_by_alid=rsids,
     )
 
 
@@ -347,7 +378,7 @@ def _remap_shared_axis(
     ``imputed=0``) and is excluded from the rebuilt overflow."""
     overflow_alids = (
         np.array(
-            [overflow.vi_to_record[int(v)].alid for v in overflow.variant_index],
+            [overflow.vi_to_key[int(v)] for v in overflow.variant_index],
             dtype=object,
         )
         if len(overflow.variant_index)
@@ -507,7 +538,8 @@ class _Overwritten:
         rows = np.asarray([dense.alid_to_row[alid] for alid in alids[selected]], dtype=np.int64)
         analyses = np.searchsorted(overflow.offsets[1:], selected, side="right")
         root = open_store(dense.dir).arrays(mode="r")
-        status = DenseGridReader.open(root, dense.encoding).read(Cells.pairs(rows, analyses)).status
+        grid = DenseGridReader.open(root, dense.encoding)
+        status = grid.read(Cells.pairs(rows, analyses), expect_spaces=grid.spaces).status
         imputed = status == Status.IMPUTED
         se = None
         if dense.encoding.se.is_residual:
@@ -607,6 +639,13 @@ def _reclaimed(
 # ── Phase 3: shared tables + overflow rebuild ───────────────────────────────
 
 
+@dataclass(frozen=True)
+class _OverflowWrite:
+    n_associations: int
+    left_out: np.ndarray
+    dbsnp: dict[str, Any] | None
+
+
 def _write_shared_tables_and_overflow(
     staged: StagedRelease,
     src: Path,
@@ -614,7 +653,8 @@ def _write_shared_tables_and_overflow(
     dense: _CompletedDense,
     axis: _SharedAxis,
     overflow: _SourceOverflow,
-) -> tuple[int, np.ndarray]:
+    naming: BuildDbsnp | None,
+) -> _OverflowWrite:
     """Write the shared variant table and dense_to_shared map on the
     completed axis, then rebuild the overflow CSR on its remapped shared
     indices minus the folded crossovers. Returns the overflow association
@@ -627,8 +667,13 @@ def _write_shared_tables_and_overflow(
     completed_against; writing it back at the shared root is the one place
     Analysis metadata is written, not a second provenance carry.
     """
-    source_by_alid = {a: overflow.source_alid_by_alid.get(a) for a in axis.alids}
-    write_variant_table(staged.path, axis.alids, source_by_alid, overflow.rsid_by_alid)
+    source_by_alid = {a: overflow.source_key_by_key.get(a) for a in axis.alids}
+    dbsnp_provenance = write_variant_table(
+        staged.path, axis.alids, source_by_alid, overflow.rsid_by_alid,
+        cpras=carries_cpra(src_manifest.format_version), dbsnp=naming,
+    )
+    if naming is not None and dbsnp_provenance is None:
+        raise HybridCompletionError("the completed shared axis did not record dbSNP provenance")
     dense_to_shared = np.array([axis.index[a] for a in axis.dense_alids], dtype=np.int32)
     np.save(dense_to_shared_path(staged.path), dense_to_shared)
 
@@ -640,7 +685,7 @@ def _write_shared_tables_and_overflow(
     # across the shared-axis remap (ADR 0037 §2): recomputing them from the
     # decoded frequencies would re-quantise every cell against a moved baseline.
     overflow_baseline = _remapped_overflow_baseline(
-        src, overflow.vi_to_record, axis.index, axis.n_shared
+        src, overflow.vi_to_key, axis.index, axis.n_shared
     )
     for ai in range(overflow.n_analyses):
         new_vi, z, se, eaf = _remapped_analysis_arrays(ai, overflow, axis)
@@ -655,7 +700,7 @@ def _write_shared_tables_and_overflow(
         se_coefficients=_shared_se_coefficients(dense.dir, src_manifest.encoding),
     )
     build_variant_index(staged.path, n_axis=axis.n_shared)
-    return csr.n_associations, csr.se_out_of_range
+    return _OverflowWrite(csr.n_associations, csr.se_out_of_range, dbsnp_provenance)
 
 
 def _remapped_analysis_arrays(
@@ -684,7 +729,7 @@ def _remapped_analysis_arrays(
     if not keep.any():
         return empty
     new_vi = np.array(
-        [axis.index[overflow.vi_to_record[int(v)].alid] for v in overflow.variant_index[s:e][keep]],
+        [axis.index[overflow.vi_to_key[int(v)]] for v in overflow.variant_index[s:e][keep]],
         dtype=np.int32,
     )
     order = np.argsort(new_vi, kind="stable")
@@ -728,8 +773,7 @@ def _finalize_completed_hybrid(
     analyses: list[Analysis],
     axis: _SharedAxis,
     overflow: _SourceOverflow,
-    n_overflow: int,
-    overflow_left_out: np.ndarray,
+    written: _OverflowWrite,
 ) -> None:
     """Write the reference-completed Hybrid manifest, the overflow top-hit
     index, and the shared analyses.tsv rollup over both components."""
@@ -744,13 +788,12 @@ def _finalize_completed_hybrid(
         overflow.n_analyses,
         axis.n_panel,
         axis.n_off_panel,
-        n_overflow,
         axis.n_imputed,
         # Read back from the component that did the imputation rather than
         # re-stamped from this function's arguments (issue #116: one panel
         # per completed store, recorded in `manifest.json`).
         dense_completion=_dense_completion_provenance(staged.path),
-        overflow_left_out=overflow_left_out,
+        written=written,
     )
 
     build_ragged_top_hit_indexes(staged.path, encoding=src_manifest.encoding)
@@ -763,7 +806,8 @@ def _finalize_completed_hybrid(
     # root manifest was written above, so from here `shared_axis_root` reads the
     # component as one that shares the axis: the copies go next, and nothing between
     # opens it (the order `shared_axis_root` names).
-    _drop_dense_copies(staged.path, axis)
+    version = completed_manifest_version(src_manifest.format_version, src_manifest)
+    _drop_dense_copies(staged.path, axis, version)
 
     log.info(
         "Hybrid completion complete: %d shared variants (%d panel + %d off-panel), "
@@ -772,26 +816,29 @@ def _finalize_completed_hybrid(
         axis.n_panel,
         axis.n_off_panel,
         axis.n_imputed,
-        n_overflow,
+        written.n_associations,
     )
 
 
-def _drop_dense_copies(staged_path: Path, axis: _SharedAxis) -> None:
-    """Drop what a 0.3.0 Dense Component does not carry (#472): the Variant Table, its
-    `.tbi`, the ALID, position and rsID sidecars, `analyses.tsv` and `overview.html`.
-
-    The unchanged Dense completion wrote them, as it does for a standalone Dense
-    release, and this completion read the completed panel from them. From here the
-    shared table names every row, so the map must reach, for each completed Dense row,
-    the shared row of its own variant; it is read back against the written shared
-    ALID sidecar before anything is dropped.
-    """
+def _drop_dense_copies(staged_path: Path, axis: _SharedAxis, version: str) -> None:
+    """Check the shared row map, then drop the Dense writer's standalone copies."""
     dense_dir = dense_component_path(staged_path)
     require_panel_mapped(
-        staged_path, np.load(dense_to_shared_path(staged_path)), axis.dense_alids
+        staged_path, np.load(dense_to_shared_path(staged_path)), axis.dense_alids,
+        cpras=carries_cpra(version),
     )
-    for name in sorted(COMPLETED_DENSE_COMPONENT_COPIES):
+    layout, state = PrimaryStorageLayout.DENSE, CompletionState.REFERENCE_COMPLETED
+    standalone = envelope_at(layout, version, state, dense_component=False)
+    component = envelope_at(layout, version, state, dense_component=True)
+    for name in sorted(standalone - component):
         (dense_dir / name).unlink()
+    if carries_cpra(version):
+        # Before embedding, the strict reader can open the temporary Dense
+        # Store on its own. Only the shared Variant Axis owns dbSNP in the result.
+        manifest = StoreManifest.load(dense_dir)
+        provenance = dict(manifest.provenance)
+        del provenance["dbsnp"]
+        StagedRelease(dense_dir).write_manifest(replace(manifest, provenance=provenance))
 
 
 def _fold_panel_crossovers(
@@ -936,10 +983,9 @@ def _write_completed_manifest(
     n_analyses: int,
     n_panel: int,
     n_off_panel: int,
-    n_overflow: int,
     n_imputed: int,
     dense_completion: Mapping[str, Any],
-    overflow_left_out: np.ndarray,
+    written: _OverflowWrite,
 ) -> None:
     manifest = StoreManifest(
         # Preserved with the format version below: a completed release is
@@ -950,9 +996,7 @@ def _write_completed_manifest(
         # The source's features -- see ADR 0038 §4 and the dense path, which
         # checked it writable before any work began -- and the count every
         # completion records: a 0.2.2 source completes to 0.2.3 (issue #338).
-        format_version=completed_format_version(
-            src_manifest.format_version, carries_regions=src_manifest.regions is not None
-        ),
+        format_version=completed_manifest_version(src_manifest.format_version, src_manifest),
         primary_layout=PrimaryStorageLayout.HYBRID,
         # Preserved, not re-decided: a completion fills the Dense Component's
         # missing cells, so it neither widens nor narrows what the release
@@ -968,12 +1012,14 @@ def _write_completed_manifest(
             analyses=n_analyses,
             panel=n_panel,
             off_panel=n_off_panel,
-            overflow=n_overflow,
+            overflow=written.n_associations,
             imputed=n_imputed,
             dense_completion=dense_completion,
             left_out=LeftOut.from_provenance(dense_completion, n_analyses)
-            + LeftOut.of(overflow_left_out, np.zeros_like(overflow_left_out)),
+            + LeftOut.of(written.left_out, np.zeros_like(written.left_out)),
+            dbsnp=written.dbsnp,
         ),
+        cpra_normal_form_entry=src_manifest.cpra_normal_form_entry,
     )
     staged.write_manifest(manifest)
 
@@ -990,12 +1036,14 @@ def _completed_hybrid_provenance(
     overflow: int,
     imputed: int,
     left_out: LeftOut,
+    dbsnp: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """A completed Hybrid release's provenance: the source's, restamped, with
     what the completion left out for an SE above `float16`'s range across both
     components: the Dense Component's parts and the rebuilt Overflow's (#338)."""
     return {
         **src_manifest.provenance,
+        **({"dbsnp": dbsnp} if dbsnp is not None else {}),
         "source_release_id": src_manifest.release_id,
         "hybrid": {
             **src_manifest.provenance.get("hybrid", {}),
@@ -1025,6 +1073,10 @@ def _completed_hybrid_provenance(
             "method": dense_completion["method"],
             **panel_fields(dense_completion),
             "ancestry": dense_completion["ancestry"],
+            **(
+                {key: dense_completion[key] for key in ("panel_indels", "panel_snvs_unplaced")}
+                if carries_cpra(src_manifest.format_version) else {}
+            ),
             "component_completed": "dense",
             "overflow_completion_state": "observed_only",
             "n_imputed_dense": imputed,
@@ -1052,7 +1104,7 @@ def _dense_component_layout(staged_path: Path) -> dict[str, Any]:
 
 def _remapped_overflow_baseline(
     source_path: Path,
-    vi_to_record: Mapping[int, VariantRecord],
+    vi_to_key: Mapping[int, str],
     new_shared_index: Mapping[str, int],
     n_shared: int,
 ) -> np.ndarray | None:
@@ -1065,8 +1117,8 @@ def _remapped_overflow_baseline(
     if src_baseline is None:
         return None
     out = np.full(int(n_shared), np.nan, dtype=np.float32)
-    for src_index, record in vi_to_record.items():
-        new_index = new_shared_index.get(record.alid)
+    for src_index, key in vi_to_key.items():
+        new_index = new_shared_index.get(key)
         if new_index is not None and 0 <= int(src_index) < len(src_baseline):
             out[new_index] = src_baseline[int(src_index)]
     return out

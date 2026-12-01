@@ -2612,8 +2612,8 @@ class TestVariantReferenceRsids:
         panel = _panel_file(tmp_path)
         real_write = hybrid_build.write_variant_table
 
-        def _blank_rsids(store_path, alids, hg38_to_source, rsid_by_alid):
-            real_write(store_path, alids, hg38_to_source, {})
+        def _blank_rsids(store_path, alids, hg38_to_source, rsid_by_alid, **kwargs):
+            real_write(store_path, alids, hg38_to_source, {}, **kwargs)
 
         monkeypatch.setattr(hybrid_build, "write_variant_table", _blank_rsids)
         with pytest.raises(ValueError, match="carries rsid"):

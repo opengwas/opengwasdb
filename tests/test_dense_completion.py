@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import logging
+import os
+import random
 import re
+import struct
 from pathlib import Path
 from shutil import copytree
+from zipfile import ZipFile
 
 import numpy as np
 import panel_identity_checks as checks
@@ -15,7 +20,7 @@ from completion_counts import declared_and_masked
 from completion_releases import assert_same_release
 from dense_sources import build_dense_fixture, write_dense_manifest
 from format_0_2_3 import follow_stamp
-from ld_blocks import write_ld_block
+from ld_blocks import compress_indel_reference, write_ld_block
 
 from benchmarks.compare_top_hits import compare_top_hits
 from opengwasdb.admission import NotAdmitted
@@ -41,6 +46,11 @@ from opengwasdb.layouts.dense.complete import (
     resume_dense_completion,
 )
 from opengwasdb.model.analyses import write_analyses
+from opengwasdb.model.ld_panel_files import (
+    PanelInputUnavailable,
+    bound_panel_inputs,
+    scan_panel_inputs,
+)
 from opengwasdb.query import query_store
 from opengwasdb.store.arrays import compressor, create_array
 from opengwasdb.store.open import OpenGWASDBStore, open_store
@@ -933,6 +943,96 @@ def _complete_until_the_crash(monkeypatch, observed_store, dst, ld_panel):
         )
 
 
+def test_dense_retries_native_tabix_iterator_io(tmp_path, observed_store, ld_panel, monkeypatch):
+    from opengwasdb.completion import ld_panel as panel_module
+
+    panel = ld_panel
+    ancestry = panel / "EUR"
+    write_ld_block(
+        ancestry / "2", "1-500000", [("2:100000:A:AA", 0.2, 100_000)], write_npz=True,
+    )
+    plain = ancestry / "indel_reference.tsv"
+    rng = random.Random(517)
+    # Put the indexed row beyond the data HTSlib buffers during open.
+    comments = "".join(f"#{rng.randbytes(96).hex()}\n" for _ in range(2000))
+    plain.write_text(comments + "2\t100000\tA\tAA\tA\tsettled_agree\n")
+    compress_indel_reference(plain)
+    table = plain.with_suffix(".tsv.gz")
+    dst = tmp_path / "published"
+    dst.mkdir()
+    previous = dst / "previous"
+    previous.write_bytes(b"previous destination")
+    checkpoint = checkpoint_dir_for(dst)
+    expected_marker = f"bound-inputs-v1:{scan_panel_inputs(panel, 'EUR').version}\n"
+    _stub_fits(monkeypatch)
+
+    with monkeypatch.context() as patch:
+        _crash_on_the_second_block(patch)
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            complete_dense_store(
+                observed_store, dst, PanelSource(ld_panel),
+                CompletionOptions(min_cor=0.0, overwrite=True),
+            )
+    [fill] = (checkpoint / "blocks").glob("*.npz")
+    saved_fill = fill.read_bytes()
+    with np.load(fill) as record:
+        assert record["f_alid"].size > 0
+
+    panel_module._indel_references.clear()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(panel_module.pysam, "TabixFile", _unseekable_tabix_handle(table))
+            with pytest.raises((PanelInputUnavailable, ValueError)) as raised:
+                resume_dense_completion(checkpoint)
+    finally:
+        panel_module._indel_references.clear()
+    assert isinstance(raised.value, PanelInputUnavailable), raised.value
+    assert raised.value.errno is None and raised.value.filename == str(table)
+    assert str(raised.value.__cause__) == "iteration failed (error code -2)"
+    assert fill.read_bytes() == saved_fill
+    assert (checkpoint / "panel-read-version").read_text() == expected_marker
+    assert previous.read_bytes() == b"previous destination"
+
+    run_block = complete_module._run_block
+
+    def run_pending(task):
+        assert task.checkpoint_path != fill, "resume must reuse the saved fill"
+        run_block(task)
+
+    monkeypatch.setattr(complete_module, "_run_block", run_pending)
+    resume_dense_completion(checkpoint)
+    assert not checkpoint.exists()
+    assert int(open_store(dst).arrays(mode="r")["imputed"][:].sum()) == 1
+
+
+def _unseekable_tabix_handle(table: Path):
+    from opengwasdb.completion import ld_panel as panel_module
+
+    native_tabix = panel_module.pysam.TabixFile
+
+    def table_fds() -> set[int]:
+        return {
+            int(fd.name) for fd in Path("/proc/self/fd").iterdir()
+            if fd.is_symlink() and Path(os.readlink(fd)) == table
+        }
+
+    def open_then_break_seek(path: str, *, index: str):
+        assert Path(os.readlink(path)) == table
+        before = table_fds()
+        tabix = native_tabix(path, index=index)
+        assert tabix.contigs == ["2"]
+        [native_fd] = table_fds() - before
+        read_end, write_end = os.pipe()
+        os.close(write_end)
+        try:
+            os.dup2(read_end, native_fd)
+        finally:
+            os.close(read_end)
+        return tabix
+
+    return open_then_break_seek
+
+
 class TestResume:
     def test_cli_complete_dense_and_its_resume_report_the_coverage(
         self, tmp_path, observed_store, ld_panel, monkeypatch
@@ -979,8 +1079,9 @@ class TestResume:
         resumed_payload = json.loads(resumed.output.strip().splitlines()[-1])
         assert resumed_payload["association_coverage"] == "gwas"
 
+    @pytest.mark.parametrize("old_marker", ["absent", "active"])
     def test_resume_completes_after_simulated_crash(
-        self, tmp_path, observed_store, ld_panel, monkeypatch
+        self, tmp_path, observed_store, ld_panel, monkeypatch, old_marker
     ):
         dst = tmp_path / "resumed.opengwasdb"
         _complete_until_the_crash(monkeypatch, observed_store, dst, ld_panel)
@@ -991,6 +1092,15 @@ class TestResume:
         assert list(dst.parent.glob(f".{dst.name}.tmp*")) == []
         checkpointed = list((checkpoint_dir / "blocks").glob("*.npz"))
         assert len(checkpointed) == 1  # exactly one block finished before the crash
+        with np.load(checkpointed[0], allow_pickle=False) as saved:
+            assert saved["format"].item() == 3
+        marker = checkpoint_dir / "panel-read-version"
+        if old_marker == "absent":
+            marker.unlink()
+        else:
+            legacy = scan_panel_inputs(Path(ld_panel).resolve(), "EUR", legacy=True).legacy_version
+            assert legacy is not None
+            marker.write_text(legacy + "\n", encoding="utf-8")
 
         monkeypatch.undo()
         result = resume_dense_completion(checkpoint_dir)
@@ -1386,6 +1496,47 @@ class TestPanelArtifacts:
         block = load_block(tsv)
         assert block is not None
         assert block.ld_path is not None and block.ldeig_npz_path is not None
+
+    @pytest.mark.parametrize("tail", [b"", bytes(22)], ids=["short", "invalid"])
+    def test_guarded_invalid_zip_falls_back_to_matrix(self, tmp_path, tail):
+        tsv = self._block(tmp_path, "blk", write_matrix=True, write_npz=True)
+        archive = tsv.with_suffix(".ldeig.npz")
+        archive.unlink()
+        block = load_block(tsv)
+        assert block is not None and block.ld_path is not None
+        expected_values, expected_vectors = load_ld_eigenvectors(block)
+        archive.write_bytes(b"PK\x03\x04" + tail)
+        with bound_panel_inputs(scan_panel_inputs(tmp_path / "panel", "EUR")):
+            block = load_block(tsv)
+            assert block is not None and block.ldeig_npz_path == archive
+            values, vectors = load_ld_eigenvectors(block)
+        np.testing.assert_array_equal(values, expected_values)
+        np.testing.assert_array_equal(vectors, expected_vectors)
+
+    def test_guarded_negative_zip_member_seek_falls_back_to_matrix(self, tmp_path):
+        panel = tmp_path / "panel"
+        tsv = panel / "EUR" / "1" / "100000-100001.tsv"
+        tsv.parent.mkdir(parents=True)
+        tsv.write_text("CHR\tSNP\tOA\tEA\tEAF\tBP\tREF\n1\t1:100000:A:G\tA\tG\t0.2\t100000\tA\n")
+        matrix = tsv.with_suffix(".unphased.vcor1.gz")
+        with gzip.open(matrix, "wt") as output:
+            output.write("1\n")
+        archive = tsv.with_suffix(".ldeig.npz")
+        np.savez(archive, values=np.array([1.0]), vectors=np.array([[1.0]]))
+        content = bytearray(archive.read_bytes())
+        directory_offset = content.rindex(b"PK\x05\x06") + 16
+        (offset,) = struct.unpack_from("<I", content, directory_offset)
+        struct.pack_into("<I", content, directory_offset, offset + 8)
+        archive.write_bytes(content)
+        with ZipFile(archive) as broken:
+            assert broken.getinfo("values.npy").header_offset == -8
+
+        with bound_panel_inputs(scan_panel_inputs(panel, "EUR")):
+            block = load_block(tsv)
+            assert block is not None and block.ld_path == matrix and block.ldeig_npz_path == archive
+            values, vectors = load_ld_eigenvectors(block, 0.99)
+        np.testing.assert_array_equal(values, [1.0])
+        np.testing.assert_array_equal(np.abs(vectors), [[1.0]])
 
     def test_skips_when_neither_present(self, tmp_path):
         tsv = self._block(tmp_path, "blk", write_matrix=False, write_npz=False)
@@ -1885,7 +2036,7 @@ class TestReaderSeam:
         axis = VariantAxis(observed_store)
         try:
             assert axis.n_variants >= 2, "fixture must hold enough variants"
-            present = axis.by_index(axis.n_variants - 1)
+            present = axis.by_index(axis.n_variants - 1, expect_space=axis.index_space)
             assert present is not None
         finally:
             axis.close()
@@ -1966,7 +2117,7 @@ def test_a_source_cell_with_one_of_z_and_se_missing_is_refused(
 def _seed_unjudged(zb, sb, eb, source, valid, rows):
     """Seed band rows from the source as completion does, judging none of its cells."""
     if len(valid):
-        cells = source.inspect(Cells.variants(rows))
+        cells = source.inspect(Cells.variants(rows), expect_spaces=source.spaces)
         zb[valid, :] = cells.z.reshape(len(rows), -1)
         sb[valid, :] = cells.se.reshape(len(rows), -1)
         if eb is not None:
@@ -2009,7 +2160,8 @@ def test_a_source_marker_other_than_the_canonical_nan_is_refused(
     row, a2 = 0, 1
     # Fixture first: a float16 SE plane, and a2 missing at row 0 in both planes.
     assert group["se"].dtype == np.float16
-    assert VariantAxis(observed_store).by_index(row).alid == "1:900000:A:G"
+    axis = VariantAxis(observed_store)
+    assert axis.by_index(row, expect_space=axis.index_space).alid == "1:900000:A:G"
     assert np.isnan(DenseZPlane.open(group, encoding).rows(np.array([row]))[0, a2])
     assert np.isnan(DenseSePlane.open(group, encoding).rows(np.array([row]))[0, a2])
     group["se"][row, a2] = np.array([0x7E01], np.uint16).view(np.float16)[0]

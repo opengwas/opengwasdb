@@ -62,6 +62,7 @@ def test_a_refusal_exits_2_and_names_the_command(capsys: pytest.CaptureFixture[s
     argv = [
         "build", "out", "--pgen", "x.pgen", "--keep", "k", "--panel-id", "p", "--ancestry", "a",
         "--genotype-source", "g", "--r-scale", "511", "--t-partner", "0.01",
+        "--byte-genome", "g.bytes",
     ]  # fmt: skip
     assert cli.main(argv) == 2
     assert capsys.readouterr().err.startswith("opengwasdb ld build: ")
@@ -87,6 +88,7 @@ def test_a_build_without_a_required_input_is_a_usage_error(
     argv = [
         "build", "out", "--pgen", "x.pgen", "--keep", "k", "--panel-id", "p", "--ancestry", "a",
         "--genotype-source", "g", "--r-scale", "511", "--t-partner", "0.01",
+        "--byte-genome", "g.bytes",
     ]  # fmt: skip
     at = argv.index(missing)
     del argv[at : at + 2]

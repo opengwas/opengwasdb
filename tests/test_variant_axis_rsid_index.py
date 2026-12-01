@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from bare_release import BARE
 from format_0_2_3 import with_fixed_width_alid_index
 
 from opengwasdb.store_reader.format import CURRENT_FORMAT_VERSION
@@ -41,7 +42,7 @@ def _axis(tmp_path: Path) -> VariantAxis:
             # variants[3] deliberately has no rsid
         },
     )
-    return VariantAxis(tmp_path, format_version=CURRENT_FORMAT_VERSION)
+    return VariantAxis(tmp_path, format_version=CURRENT_FORMAT_VERSION, identity=BARE)
 
 
 def test_rsid_resolves_to_its_variant(tmp_path: Path):
@@ -91,6 +92,6 @@ def test_axis_without_an_rsid_index_still_opens(tmp_path: Path):
     variant_rsid_rows_path(tmp_path).unlink()
     with_fixed_width_alid_index(tmp_path)
 
-    stale = VariantAxis(tmp_path, format_version="0.2.3")
+    stale = VariantAxis(tmp_path, format_version="0.2.3", identity=BARE)
     assert stale.by_identifier("1:100:A:G") is not None
     assert stale.by_identifier("rs1") is None

@@ -151,6 +151,9 @@ class ReaderAssociation:
     eaf: float | None = None
     # Present only with an independent provider-backed declaration (#175).
     imputation_score: ImputationScore = ImputationScore()
+    #: The row's own declaration (`SourceRow.declared`), which `batched` carries onto
+    #: its batch; None where the reader says it of every row or not at all (#517).
+    declared: bool | None = None
 
     def __post_init__(self) -> None:
         # An unusable `se` (NaN, not positive, not finite) is the source's, as
@@ -180,6 +183,11 @@ class SourceVariant:
     ref: str
     alt: str
     rsid: str = ""
+    #: Whether the source declares this row's `ref` the genome's reference (GWAS-VCF's
+    #: REF, FinnGen's `ref`, a harmonised GWAS-SSF row's `hm_code`), False where it
+    #: declares neither allele, and None where the reader has not said: a 0.4.0 build
+    #: refuses such a site rather than assume either (spec §4.0; #517).
+    declared: bool | None = None
 
     @property
     def site(self) -> tuple[str, int, str, str]:
@@ -300,11 +308,15 @@ class AssociationBatch:
     eaf: np.ndarray
     imputation_score: np.ndarray
     imputation_status: np.ndarray
+    #: Each row's declaration (`SourceVariant.declared`): whether its source declares its
+    #: `ref` the reference. None where the batch does not say, which a 0.4.0 build refuses
+    #: for a row of a tuple routed per declaration (#517), and nothing else reads.
+    declared: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         # One row filtered against another batch's mask either raises or, worse,
         # silently keeps the wrong rows, so a ragged batch is refused (stores #175).
-        lengths = {len(values) for values in vars(self).values()}
+        lengths = {len(values) for values in vars(self).values() if values is not None}
         if len(lengths) != 1:
             raise ValueError(
                 f"association batch columns hold {sorted(lengths)} row(s); every "
@@ -327,7 +339,77 @@ class AssociationBatch:
         return replace(self, **taken)
 
 
+def reader_declaration(reader: object) -> bool | None:
+    """Whether ``reader``'s source declares every row's `ref` the genome's reference
+    (`reference_declared`: GWAS-VCF's REF, FinnGen's `ref`, a Column Map's allele
+    convention), False where it declares none of them, and None where it says so row by
+    row or not at all: a 0.4.0 build then reads each row's own (`SourceVariant.declared`,
+    `AssociationBatch.declared`) and refuses a row that says nothing (#517)."""
+    declared = getattr(reader, "reference_declared", None)
+    if declared is not None and not isinstance(declared, bool):
+        raise TypeError(f"{type(reader).__name__}.reference_declared is {declared!r}, not a bool")
+    return declared
+
+
+class UndeclaredRows(ValueError):
+    """A 0.4.0 build read a row whose reader says nothing of its declaration: each row is
+    admitted or dropped under its own (spec §4.0, #517), never another source's."""
+
+
+def reader_label(reader: object) -> str:
+    """``reader`` as a refusal names it: its type, and its source where it holds one."""
+    path = getattr(reader, "path", None)
+    return type(reader).__name__ if path is None else f"{type(reader).__name__} ({path})"
+
+
+def undeclared_rows(label: str, key: str) -> UndeclaredRows:
+    """The refusal of a row ``label``'s reader gives no declaration (`UndeclaredRows`)."""
+    return UndeclaredRows(
+        f"{label} does not say whether {key}'s source declares its ref the reference; a "
+        "0.4.0 build admits or drops each row under its own reader's declaration and "
+        "never lends it another's (spec §4.0, #517)"
+    )
+
+
+def declared_batches(
+    batches: Iterable[AssociationBatch], declared: bool | None, *, require: str | None = None
+) -> Iterator[AssociationBatch]:
+    """``batches``, each saying its rows' declaration: its own, else ``declared``, the
+    reader's of every row (`reader_declaration`); None where neither says. ``require``,
+    on a 0.4.0 build, names the reader, and a batch neither says is refused
+    (`UndeclaredRows`)."""
+    for batch in batches:
+        if batch.declared is None and declared is not None:
+            batch = replace(batch, declared=np.full(len(batch), declared, dtype=bool))
+        yield batch if require is None else said_declarations(batch, require)
+
+
+def said_declarations(batch: AssociationBatch, label: str) -> AssociationBatch:
+    """``batch`` with each row's own declaration as a bool. A batch that says none, or a row
+    whose entry is None or not a bool, is refused (`UndeclaredRows`), naming ``label``'s
+    reader and the row: coercing it would read None as False, an undeclared source (#517)."""
+    if batch.declared is None:
+        if len(batch):
+            raise undeclared_rows(label, _row_key(batch, 0))
+        return batch
+    values = np.asarray(batch.declared)
+    if values.dtype == bool:
+        return batch
+    said = np.fromiter(
+        (isinstance(value, bool | np.bool_) for value in values.tolist()), bool, len(values)
+    )
+    if not said.all():
+        raise undeclared_rows(label, _row_key(batch, int(np.flatnonzero(~said)[0])))
+    return replace(batch, declared=values.astype(bool))
+
+
+def _row_key(batch: AssociationBatch, row: int) -> str:
+    return f"{batch.chromosome[row]}:{batch.position[row]}:{batch.ref[row]}:{batch.alt[row]}"
+
+
 def _taken(values: Any, keep: np.ndarray, at: np.ndarray) -> Any:
+    if values is None:
+        return None
     if isinstance(values, np.ndarray):
         return values[keep]
     return [values[index] for index in at.tolist()]
@@ -342,7 +424,8 @@ def batched(
     are lists, filled one association at a time; ``scores=False`` leaves each
     association's imputation score uncollected and the batch carries every
     row's as undeclared, which saves Pass 2 about a fifth of its per-row time
-    when the Analysis declared no score.
+    when the Analysis declared no score. Each row's own declaration
+    (`ReaderAssociation.declared`) rides on its batch (`row_declarations`).
     """
     chroms: list[str] = []
     poss: list[int] = []
@@ -353,7 +436,9 @@ def batched(
     eafs: list[float] = []
     values: list[float | None] = []
     statuses: list[ImputationScoreStatus] = []
+    said: list[bool | None] = []
     for assoc in associations:
+        said.append(assoc.declared)
         chroms.append(assoc.chromosome)
         poss.append(assoc.position)
         refs.append(assoc.ref)
@@ -365,11 +450,24 @@ def batched(
             values.append(assoc.imputation_score.value)
             statuses.append(assoc.imputation_score.status)
         if len(zs) >= rows:
-            yield _listed(chroms, poss, refs, alts, (zs, ses, eafs), values, statuses)
+            batch = _listed(chroms, poss, refs, alts, (zs, ses, eafs), values, statuses)
+            yield replace(batch, declared=row_declarations(said))
             chroms, poss, refs, alts, zs, ses, eafs = [], [], [], [], [], [], []
-            values, statuses = [], []
+            values, statuses, said = [], [], []
     if zs:
-        yield _listed(chroms, poss, refs, alts, (zs, ses, eafs), values, statuses)
+        batch = _listed(chroms, poss, refs, alts, (zs, ses, eafs), values, statuses)
+        yield replace(batch, declared=row_declarations(said))
+
+
+def row_declarations(said: Sequence[bool | None]) -> np.ndarray | None:
+    """A batch's declarations from its rows' own: None where no row says one (its reader
+    says it of every row, or nothing), else one entry a row, a row that says nothing kept
+    as None for `said_declarations` to refuse, never read as False (#517)."""
+    if all(value is None for value in said):
+        return None
+    if all(isinstance(value, bool) for value in said):
+        return np.asarray(said, dtype=bool)
+    return np.asarray(said, dtype=object)
 
 
 def _listed(
