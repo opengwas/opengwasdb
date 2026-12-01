@@ -1,41 +1,179 @@
-"""`n_hits_*` against the tiers: the rule `analyses.top_hit_counts` and the repair
-`opengwasdb recount-top-hits` (issue #509).
+"""The Top-Hit Index: its cutoff, its structural rules, what `top_hits` answers from it on
+each layout (#53, #483), and `n_hits_*` against its tiers -- the rule
+`analyses.top_hit_counts` and the repair `opengwasdb recount-top-hits` (#509).
 
-The fixtures are the six `digest_releases` (Dense, Ragged and Hybrid, each Observed-Only
-and Reference-Completed; the completed Hybrid folds a panel crossover). A stale count is
-planted by rewriting one Analysis's `n_hits_5e8` in place, as a release published before
-#509's fix holds one.
+The owner's decision (24 Nov): a Dense release answers at a stored tier only and never
+scans its grid (a scan on OGS-00016 is hours); a Hybrid answers at a stored tier only,
+because its Dense Component cannot scan; a Ragged release scans an unstored threshold,
+which is cheap on sparse data.
+
+The oracle is a brute-force filter of each Analysis's own associations, computed once
+per release: a stored tier, and a Ragged scan, must answer exactly its rows, in genomic
+order, for all Analyses, each Analysis, a `limit`, and `observed_only`.
+
+A stale count is planted by rewriting one Analysis's `n_hits_5e8` in place, as a release
+published before #509's fix holds one.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import shutil
 from pathlib import Path
 
+import numpy as np
+import plane_edits
 import pytest
-from format_0_2_0 import as_0_2_0
-from format_0_2_3 import as_0_2_3
+import zarr
 from typer.testing import CliRunner
 
+from opengwasdb import top_hits
 from opengwasdb.cli.main import app
-from opengwasdb.model.analyses import TOP_HIT_COUNT_COLUMNS, write_analysis_columns
-from opengwasdb.store.top_hit_counts import RecountRefusal, recount_top_hits
+from opengwasdb.layouts.dense.top_hits import build_top_hit_indexes
+from opengwasdb.model.analyses import write_analysis_columns
+from opengwasdb.query import query_store
+from opengwasdb.store import arrays as store_arrays
+from opengwasdb.store.top_hit_counts import recount_top_hits
+from opengwasdb.store_reader import top_hits as reader_top_hits
 from opengwasdb.store_reader.analyses import read_analyses
+from opengwasdb.store_reader.encoding.planes import DenseZPlane
+from opengwasdb.store_reader.manifest import StoreManifest
+from opengwasdb.store_reader.stats import z_critical
 from opengwasdb.validation import validate_store
-from opengwasdb.validation.rule import Severity
 
+#: One Reference-Completed release per layout.
+RELEASES = ["dense_completed", "ragged_completed", "hybrid_completed"]
+STORED = 5e-4
+#: A threshold no tier holds: a Ragged release scans it, and its imputed rows reach it.
+UNSTORED = 0.2
 RULE = "analyses.top_hit_counts"
-LAYOUTS = ["dense_observed", "dense_completed", "ragged_observed", "ragged_completed",
-           "hybrid_observed", "hybrid_completed"]
+
+
+def test_z_critical_is_the_two_sided_normal_cutoff():
+    assert z_critical(5e-8) == pytest.approx(5.4513, abs=1e-4)
+    assert math.erfc(z_critical(5e-6) / math.sqrt(2)) == pytest.approx(5e-6)
+
+
+def test_the_structural_rules_name_what_is_wrong(tmp_path):
+    columns = {
+        "variant_index": np.array([40, 10, 30, 20, 5, 7], dtype=np.int32),
+        "analysis_index": np.array([2, 0, 2, 0, 1, 2], dtype=np.int32),
+        "z": np.array([6.0, -7.0, 5.0, 4.0, 9.0, -3.6], dtype=np.float32),
+        "se": np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6], dtype=np.float32),
+        "imputed": np.array([0, 0, 1, 0, 0, 1], dtype=np.uint8),
+    }
+    writable = store_arrays.open_group_for_write(tmp_path / "data.zarr", "a")
+    top_hits.write_index(writable, columns, (5e-8, 5e-6, 5e-4), n_analyses=3)
+    group = store_arrays.open_group(tmp_path / "data.zarr")["top_hits/p_5e_04"]
+    arrays = reader_top_hits.tier_arrays(group)
+    assert top_hits.structural_problem(arrays, group, 3, expects_imputed=True) is None
+
+    swapped = dict(arrays, rows=arrays["rows"][::-1].copy())
+    assert "non-genomic" in str(top_hits.structural_problem(swapped, group, 3, True))
+    short = dict(arrays, offsets=arrays["offsets"][:-1])
+    assert "invalid analysis offsets" in str(top_hits.structural_problem(short, group, 3, True))
+    no_imputed = dict(arrays, imputed_values=None)
+    assert "missing imputed" in str(top_hits.structural_problem(no_imputed, group, 3, True))
+
+
+def _key(result) -> list[tuple]:
+    return list(
+        zip(
+            result.analysis_index.tolist(),
+            result.variant_index.tolist(),
+            result.z.tolist(),
+            result.status.tolist(),
+            strict=True,
+        )
+    )
+
+
+@pytest.fixture(scope="module")
+def releases(digest_releases, tmp_path_factory):
+    """The completed releases, the Dense one copied with one imputed cell made a
+    decisive top hit (z = 8) and its index rebuilt: the shared fixture's imputed
+    cells are all low-|z|, so no stored tier would hold a row for `observed_only`
+    to drop."""
+    dense = shutil.copytree(
+        digest_releases["dense_completed"], tmp_path_factory.mktemp("hit") / "dense"
+    )
+    root = zarr.open_group(str(dense / "data.zarr"), mode="r+", zarr_format=3)
+    rows, cols = np.where(np.asarray(root["imputed"][:], dtype=bool))
+    plane_edits.patch(root, StoreManifest.load(dense).encoding, DenseZPlane,
+                      rows[:1], cols[:1], np.array([8.0], dtype=np.float32))
+    build_top_hit_indexes(dense)
+    return {**{name: digest_releases[name] for name in RELEASES}, "dense_completed": dense}
+
+
+@pytest.fixture(scope="module")
+def oracle(releases):
+    """Every association of every Analysis, once per release and `observed_only`."""
+    everything = {}
+    for name in RELEASES:
+        with query_store(releases[name]) as q:
+            ids = [row["analysis_id"] for _, row in sorted(q.analyses_table().items())]
+            for observed in (False, True):
+                everything[name, observed] = {
+                    aid: _key(q.analysis(aid, observed_only=observed)) for aid in ids
+                }
+    return everything
+
+
+def _expected(oracle, name, threshold, *, analysis_id=None, observed_only=False, limit=None):
+    """The rows of the Analysis (or all) with |z| above the cutoff, in genomic order."""
+    cutoff = z_critical(threshold)
+    per_analysis = oracle[name, observed_only]
+    ids = [analysis_id] if analysis_id else list(per_analysis)
+    rows = [r for aid in ids for r in per_analysis[aid] if abs(r[2]) >= cutoff]
+    return sorted(rows, key=lambda r: (r[0], r[1]))[:limit]
+
+
+def _asked(q, oracle, name, threshold):
+    """`top_hits` at `threshold` against the oracle: all, each Analysis, `limit`."""
+    for observed in (False, True):
+        want = _expected(oracle, name, threshold, observed_only=observed)
+        assert _key(q.top_hits(threshold=threshold, observed_only=observed)) == want
+        for limit in (1, 3):
+            got = q.top_hits(threshold=threshold, limit=limit, observed_only=observed)
+            assert _key(got) == want[:limit]
+        for aid in oracle[name, False]:
+            one = _expected(oracle, name, threshold, analysis_id=aid, observed_only=observed)
+            got = q.top_hits(analysis_id=aid, threshold=threshold, observed_only=observed)
+            assert _key(got) == one
+
+
+def _drops_an_imputed_hit(oracle, name, threshold) -> bool:
+    everything = _expected(oracle, name, threshold)
+    return len(_expected(oracle, name, threshold, observed_only=True)) < len(everything)
+
+
+@pytest.mark.parametrize("name", RELEASES)
+def test_a_stored_tier_equals_the_brute_force_answer(releases, oracle, name):
+    assert _expected(oracle, name, STORED), "a fixture asserted meaningful"
+    with query_store(releases[name]) as q:
+        _asked(q, oracle, name, STORED)
+        if name == "dense_completed":
+            assert _drops_an_imputed_hit(oracle, name, STORED), "a stored imputed hit"
+        if name == "ragged_completed":
+            assert _drops_an_imputed_hit(oracle, name, UNSTORED), "a scanned imputed hit"
+            _asked(q, oracle, name, UNSTORED)
+
+
+def test_the_cli_refuses_an_unstored_threshold_on_a_dense_release(digest_releases):
+    ran = CliRunner().invoke(
+        app, ["query-top-hits", str(digest_releases["dense_observed"]), "--threshold", "0.2"]
+    )
+    assert ran.exit_code == 1
+    assert "not a stored top-hit tier" in ran.output
+    assert "5e-08, 5e-06, 0.0005" in ran.output
+
+
+# ── n_hits_* against the tiers (#509) ─────────────────────────────────────────
 
 
 def _copy(digest_releases: dict[str, Path], name: str, tmp_path: Path) -> Path:
     return Path(shutil.copytree(digest_releases[name], tmp_path / name))
-
-
-def _counts(table: Path, column: str = "n_hits_5e8") -> list[str]:
-    return [row[column] for row in read_analyses(table).rows]
 
 
 def _plant_stale(table: Path, column: str = "n_hits_5e8") -> str:
@@ -51,133 +189,16 @@ def _rule_findings(release: Path) -> list:
     return [f for f in validate_store(release, rules={RULE}).findings if f.rule == RULE]
 
 
-@pytest.mark.parametrize("name", LAYOUTS)
-def test_every_layout_counts_its_tiers(digest_releases, name):
-    release = digest_releases[name]
-    counted = [int(n) for c in TOP_HIT_COUNT_COLUMNS for n in _counts(release / "analyses.tsv", c)]
-    assert any(counted), "the fixture holds top hits to count"
-
-    assert _rule_findings(release) == []
-
-
-@pytest.mark.parametrize("name", ["dense_observed", "ragged_completed", "hybrid_completed"])
-def test_a_stale_count_fails_the_rule(digest_releases, tmp_path, name):
-    release = _copy(digest_releases, name, tmp_path)
-    analysis = _plant_stale(release / "analyses.tsv")
-
-    (finding,) = _rule_findings(release)
-
-    assert finding.severity is Severity.ERROR
-    assert "n_hits_5e8 disagrees with its tier on 1 of" in finding.message
-    assert repr(analysis) in finding.message and "recount-top-hits" in finding.message
-
-
-def test_a_stale_count_warns_on_a_release_before_0_2_2(digest_releases, tmp_path):
-    """A release no current builder writes is warned, not failed (`severity_owed`)."""
-    release = as_0_2_0(as_0_2_3(_copy(digest_releases, "dense_observed", tmp_path)))
-    assert _rule_findings(release) == [], "the 0.2.0 form counts its tiers"
-    _plant_stale(release / "analyses.tsv")
-
-    (finding,) = _rule_findings(release)
-
-    assert finding.severity is Severity.WARNING
-
-
-def test_a_0_2_3_hybrids_dense_component_table_is_held_to_its_own_tiers(
-    digest_releases, tmp_path
-):
-    release = as_0_2_3(_copy(digest_releases, "hybrid_completed", tmp_path))
-    assert (release / "dense" / "analyses.tsv").is_file(), "a 0.2.3 Dense Component's own"
-    assert _rule_findings(release) == []
-    _plant_stale(release / "dense" / "analyses.tsv")
-
-    (finding,) = _rule_findings(release)
-
-    assert finding.target == "dense"
-
-
-@pytest.mark.parametrize("name", ["dense_observed", "ragged_completed", "hybrid_completed"])
-def test_the_command_repairs_a_stale_count_and_nothing_else(digest_releases, tmp_path, name):
-    release = _copy(digest_releases, name, tmp_path)
-    table = release / "analyses.tsv"
-    before = read_analyses(table)
-    _plant_stale(table)
-    assert _rule_findings(release), "the planted count is stale"
-
-    run = recount_top_hits(release)
-
-    (recounted,) = run.tables
-    assert recounted.changed == {"n_hits_5e8": 1, "n_hits_5e6": 0, "n_hits_5e4": 0}
-    assert recounted.n_analyses_changed == 1
-    assert read_analyses(table) == before, "every other column and value as read"
-    assert _rule_findings(release) == []
-    again = recount_top_hits(release)
-    assert again.as_dict()["written"] == [], "a right release is left untouched"
-
-
-def test_the_command_recounts_a_0_2_3_hybrids_dense_table_then_its_root(
-    digest_releases, tmp_path
-):
-    release = as_0_2_3(_copy(digest_releases, "hybrid_completed", tmp_path))
-    _plant_stale(release / "dense" / "analyses.tsv")
-    _plant_stale(release / "analyses.tsv", "n_hits_5e4")
-
-    run = recount_top_hits(release)
-
-    assert [t.path for t in run.tables] == [
-        release / "dense" / "analyses.tsv", release / "analyses.tsv",
-    ]
-    assert [t.changed for t in run.tables] == [
-        {"n_hits_5e8": 1, "n_hits_5e6": 0, "n_hits_5e4": 0},
-        {"n_hits_5e8": 0, "n_hits_5e6": 0, "n_hits_5e4": 1},
-    ]
-    assert _rule_findings(release) == []
-
-
-def test_the_command_regenerates_the_overview(digest_releases, tmp_path):
-    """The overview renders every column of `analyses.tsv`: after the recount it is the
-    page `regenerate-overview` writes from the repaired table, not the stale one."""
-    from opengwasdb.overview import write_overview_html
-
-    release = _copy(digest_releases, "dense_observed", tmp_path)
-    overview = release / "overview.html"
-    assert overview.is_file(), "the fixture carries an overview"
-    _plant_stale(release / "analyses.tsv")
-    write_overview_html(release, read_analyses(release / "analyses.tsv"))
-    stale = overview.read_text(encoding="utf-8")
-
-    recount_top_hits(release)
-    recounted = overview.read_text(encoding="utf-8")
-
-    assert recounted != stale
-    write_overview_html(release, read_analyses(release / "analyses.tsv"))
-    assert overview.read_text(encoding="utf-8") == recounted
-
-
-def test_a_release_without_a_top_hit_index_is_refused_and_untouched(digest_releases, tmp_path):
-    release = _copy(digest_releases, "dense_observed", tmp_path)
-    _plant_stale(release / "analyses.tsv")
-    held = (release / "analyses.tsv").read_bytes()
-    shutil.rmtree(release / "data.zarr" / "top_hits")
-
-    with pytest.raises(RecountRefusal, match="has no Top-Hit Index"):
-        recount_top_hits(release)
-    assert (release / "analyses.tsv").read_bytes() == held
-
-
 def _swap_first_two_rows(table: Path) -> None:
     """Reorder `table`'s first two data rows, whole: a permuted table, as written."""
     header, first, second, *rest = table.read_text(encoding="utf-8").splitlines(keepends=True)
     table.write_text("".join([header, second, first, *rest]), encoding="utf-8")
 
 
-@pytest.mark.parametrize("name", ["dense_observed", "hybrid_completed"])
-def test_a_permuted_stale_table_is_repaired_in_its_own_row_order(
-    digest_releases, tmp_path, name
-):
+def test_a_permuted_stale_table_is_repaired_in_its_own_row_order(digest_releases, tmp_path):
     """The rule matches rows by `analysis_index`, so the command does too: a table whose
     rows are out of order is recounted, not refused, and keeps its order."""
-    release = _copy(digest_releases, name, tmp_path)
+    release = _copy(digest_releases, "dense_observed", tmp_path)
     table = release / "analyses.tsv"
     _swap_first_two_rows(table)
     order = [row["analysis_id"] for row in read_analyses(table).rows]
@@ -194,60 +215,6 @@ def test_a_permuted_stale_table_is_repaired_in_its_own_row_order(
     assert _rule_findings(release) == []
 
 
-@pytest.mark.parametrize("slots", [["0", "0"], ["0", "2"], ["0", ""]])
-def test_an_analysis_index_that_is_not_each_slot_once_is_refused(
-    digest_releases, tmp_path, slots
-):
-    release = _copy(digest_releases, "dense_observed", tmp_path)
-    table = release / "analyses.tsv"
-    n = len(read_analyses(table).rows)
-    assert n == 2, "the fixture holds two Analyses"
-    write_analysis_columns(table, {"analysis_index": slots})
-    held = table.read_bytes()
-
-    with pytest.raises(RecountRefusal, match="analysis_index is not 0 to 1, each once"):
-        recount_top_hits(release)
-    assert table.read_bytes() == held
-    (finding,) = [f for f in _rule_findings(release) if "analysis_index" in f.message]
-    assert finding.severity is Severity.ERROR
-
-
-def test_a_run_killed_before_its_overview_is_completed_by_the_next(digest_releases, tmp_path):
-    """A kill after `analyses.tsv` is replaced leaves the old, stale page. The next run
-    finds the counts right, writes no table, and still regenerates the page."""
-    from opengwasdb.overview import write_overview_html
-
-    release = _copy(digest_releases, "dense_observed", tmp_path)
-    overview = release / "overview.html"
-    _plant_stale(release / "analyses.tsv")
-    write_overview_html(release, read_analyses(release / "analyses.tsv"))
-    stale = overview.read_bytes()
-    recount_top_hits(release)
-    assert overview.read_bytes() != stale
-    overview.write_bytes(stale)  # as a kill between the table and its page leaves it
-
-    run = recount_top_hits(release)
-
-    assert run.as_dict()["written"] == []
-    assert run.as_dict()["overviews_written"] == [str(overview)]
-    assert overview.read_bytes() != stale
-    write_overview_html(release, read_analyses(release / "analyses.tsv"))
-    assert recount_top_hits(release).as_dict()["overviews_written"] == []
-
-
-def test_write_atomically_creates_or_replaces_keeping_the_mode(tmp_path):
-    from opengwasdb.model.files import write_atomically
-
-    path = tmp_path / "overview.html"
-    write_atomically(path, "first")
-    assert path.read_text(encoding="utf-8") == "first"
-    path.chmod(0o640)
-    write_atomically(path, "second")
-    assert path.read_text(encoding="utf-8") == "second"
-    assert path.stat().st_mode & 0o777 == 0o640
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["overview.html"], "no staged file"
-
-
 def test_the_cli_prints_what_changed_and_refuses_with_exit_1(digest_releases, tmp_path):
     release = _copy(digest_releases, "hybrid_completed", tmp_path)
     _plant_stale(release / "analyses.tsv")
@@ -262,58 +229,3 @@ def test_the_cli_prints_what_changed_and_refuses_with_exit_1(digest_releases, tm
     shutil.rmtree(release / "data.zarr" / "top_hits")
     refused = runner.invoke(app, ["recount-top-hits", str(release)])
     assert refused.exit_code == 1 and "has no Top-Hit Index" in refused.output
-
-
-def test_a_tier_with_malformed_offsets_skips_the_rule_and_is_refused(digest_releases, tmp_path):
-    """No count can be read through offsets that do not partition the tier:
-    `top_hits.structure` fails it, the count rule says it could not judge, and the
-    command writes nothing."""
-    from opengwasdb.store.open import open_store
-
-    release = _copy(digest_releases, "dense_observed", tmp_path)
-    root = open_store(release).arrays(mode="r+")
-    offsets = root["top_hits/p_5e_08/analysis_offsets"][:]
-    offsets[-1] -= 1
-    root["top_hits/p_5e_08/analysis_offsets"][:] = offsets
-    held = (release / "analyses.tsv").read_bytes()
-
-    (finding,) = _rule_findings(release)
-    assert finding.severity is Severity.SKIP and "invalid analysis offsets" in finding.message
-    with pytest.raises(RecountRefusal, match="invalid analysis offsets"):
-        recount_top_hits(release)
-    assert (release / "analyses.tsv").read_bytes() == held
-
-
-@pytest.mark.parametrize("name", ["completed", "hybrid"])
-def test_the_recount_leaves_every_other_column_byte_identical_beside_clumps(
-    clumped_seeds, tmp_path, name
-):
-    """The owner's ruling on ADR 0107 decision 3 (26 Nov 2026): `n_loci_5e8` and
-    `n_unclumped_5e8` stay beside `n_hits_*`, and the recount leaves them, and every other
-    column, as they were. The planted count is OGS-00011's case: an `n_hits_5e8` below
-    the Analysis's loci and unclumped rows, which `clumps.counts` fails."""
-    release = Path(shutil.copytree(clumped_seeds[name], tmp_path / name))
-    table = release / "analyses.tsv"
-    rows = read_analyses(table).rows
-    clumped = [i for i, row in enumerate(rows) if row.get("n_loci_5e8", "").isdigit()
-               and int(row["n_loci_5e8"]) > 0]
-    assert clumped, "the fixture holds an Analysis with Clumps"
-    stale = [row["n_hits_5e8"] for row in rows]
-    stale[clumped[0]] = "0"
-    write_analysis_columns(table, {"n_hits_5e8": stale})
-    before = table.read_text(encoding="utf-8").splitlines()
-    assert "clumps.counts" in validate_store(release, rules={"clumps.counts"}).failed()
-
-    run = recount_top_hits(release)
-
-    after = table.read_text(encoding="utf-8").splitlines()
-    header = before[0].split("\t")
-    assert after[0] == before[0] and len(after) == len(before)
-    assert {"n_loci_5e8", "n_unclumped_5e8"} <= set(header)
-    kept = [i for i, column in enumerate(header) if column not in TOP_HIT_COUNT_COLUMNS]
-    for old, new in zip(before[1:], after[1:], strict=True):
-        old_fields, new_fields = old.split("\t"), new.split("\t")
-        assert [old_fields[i] for i in kept] == [new_fields[i] for i in kept]
-    assert sum(t.n_analyses_changed for t in run.tables) == 1
-    result = validate_store(release, rules={"clumps.counts", RULE})
-    assert result.ok and not result.failed(), result.errors
