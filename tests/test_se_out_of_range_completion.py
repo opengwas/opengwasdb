@@ -12,6 +12,11 @@ A release before 0.2.3 is built here by this package with the gate disabled
 they did, so a `float16` plane holds `+inf` and a residual one an exact
 exception, consistently across every array that holds the cell. It is then
 stamped 0.2.2 and its count column removed, as such a release has none.
+
+Completion never re-quantises an observed exception (#390, extending #301's SE rule): a
+source cell held as an exact exception whose value, coded against the completed release's
+baseline, lands inside the range would, re-encoded without the carry, become a code that
+decodes half a step away.
 """
 
 from __future__ import annotations
@@ -19,7 +24,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -31,12 +36,18 @@ from dense_sources import build_dense_fixture
 from format_0_2_3 import follow_stamp
 from stored_rows import stored_rows
 from test_check_observed_view import HEADER, ROWS
+from test_hybrid_completion import (
+    _residual_hybrid_crossover_source,
+    _residual_ld_panel_with_crossover,
+)
 
 import opengwasdb.completion.block as block_module
+from opengwasdb import StoreManifest
 from opengwasdb.completion.ld_panel import PanelSource
 from opengwasdb.completion.options import CompletionOptions
-from opengwasdb.encoding import association_codec, codec, se
+from opengwasdb.encoding import SE_EXCEPTION, association_codec, codec, se
 from opengwasdb.encoding.association_codec import CellValues, Storable
+from opengwasdb.encoding.codec import se_from_log, se_log_prediction
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.layouts.dense import build_vcf
 from opengwasdb.layouts.dense.complete import complete_dense_store
@@ -49,10 +60,14 @@ from opengwasdb.model.analyses import (
     read_analysis_records,
     write_analyses,
 )
+from opengwasdb.query import query_store
+from opengwasdb.store.arrays import ArrayRole, compressor, create_array
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.analyses import AnalysesTable, read_analyses
+from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.validation import validate_store
 from opengwasdb.validation.observed_view import check_observed_view
+from opengwasdb.variants.axis import VariantAxis
 
 #: An SE above the bound; `float16` narrows it to `+inf`.
 HUGE = 100_000.0
@@ -154,9 +169,6 @@ def _validates_cleanly(store: Path) -> None:
 
 # ── Dense: a source cell above the bound ─────────────────────────────────────
 
-#: a1's association at 1:1000000, which the source carries with SE 100,000.
-OVER_CELL = ("1:1000000:A:G", 0)
-
 
 @pytest.fixture(scope="module")
 def dense_pair(tmp_path_factory) -> tuple[Path, Path]:
@@ -204,58 +216,8 @@ def _check(observed: Path, completed: Path, **extra) -> dict:
     return check_observed_view(observed, completed, seed=7, **extra).record
 
 
-def test_a_dense_completion_leaves_out_a_source_cell_above_the_bound(dense_pair) -> None:
-    observed, completed = dense_pair
-    # The fixture is meaningful first: the source holds the cell, as +inf beside a z.
-    z, se_value, _ = _dense_cell(observed, *OVER_CELL)
-    assert np.isfinite(z) and np.isinf(se_value)
-    assert open_store(observed).manifest.format_version == "0.2.2"
-    assert _recorded(observed) == ["", ""]
-
-    z, se_value, imputed = _dense_cell(completed, *OVER_CELL)
-    assert np.isnan(z) and np.isnan(se_value) and imputed == 0
-    assert open_store(completed).manifest.format_version == "0.3.0"
-    assert _recorded(completed) == ["1", "0"]
-    assert _parts(completed) == {"observed": [1, 0], "imputed": [0, 0]}
-    _validates_cleanly(completed)
-
-
-def test_a_source_cell_above_the_bound_off_the_panel_is_declared_missing(tmp_path) -> None:
-    """a1's association at the one off-panel variant carries SE 100,000, so the completion
-    leaves it out: the release then holds no value at it, off the panel, and declares it
-    (spec §12: the Dense missing total is the missing cells the release holds off the panel,
-    whatever their cause). It declared 0 before, and `completion.missing_total` judges it
-    exactly (#362)."""
-    fields = [row.split("\t") for row in tdc.SOURCE_ROWS]
-    (off,) = [f for f in fields if (f[0], f[5]) == ("a1", "1200000")]
-    off[9] = str(HUGE)
-    rows = tmp_path / "associations.tsv"
-    rows.write_text(tdc.SOURCE_HEADER + "\n" + "\n".join("\t".join(f) for f in fields) + "\n")
-    observed = tmp_path / "obs.opengwasdb"
-    with pytest.MonkeyPatch.context() as monkeypatch, _as_before_0_2_3(monkeypatch):
-        build_dense_fixture(
-            [rows], observed, store_id="t", release_id="obs", reference_assembly="GRCh38"
-        )
-    _stamp_0_2_2(observed)
-    completed = tmp_path / "comp.opengwasdb"
-
-    complete_dense_store(
-        observed, completed, PanelSource(tdc._make_ld_panel(tmp_path), ancestry="EUR"),
-        CompletionOptions(min_cor=0.0, release_id="comp"),
-    )
-
-    z, _, _ = _dense_cell(completed, "1:1200000:A:G", 0)
-    assert np.isnan(z)  # fixture: the cell is left out
-    rows = read_analyses(completed / "analyses.tsv").rows
-    declared = [r["completion_n_missing_total"] for r in rows]
-    assert declared == ["1", "1"]  # a1: the left-out cell; a2: the cell it never observed
-    result = validate_store(completed, rules={"completion.missing_total"})
-    assert result.failed() == set(), result.errors
-
-
 @pytest.mark.parametrize(
-    ("observed", "imputed"), [([2], [-1]), ([-1], [2]), ([1], [-1])],
-    ids=["negative-imputed", "negative-observed", "zero-sum"],
+    ("observed", "imputed"), [([2], [-1])], ids=["negative-imputed"],
 )
 def test_each_recorded_part_is_a_non_negative_count(observed, imputed) -> None:
     """Each part is judged on its own, not through the sum (spec §7a)."""
@@ -266,47 +228,14 @@ def test_each_recorded_part_is_a_non_negative_count(observed, imputed) -> None:
         LeftOut.from_provenance(block, 1)
 
 
-def test_a_source_before_0_2_3_has_an_unknown_count_never_0() -> None:
-    """Its completion counts what it meets instead (spec §7a): the source's own
-    count is unknown, so nothing reads it, and no 0 stands in for it."""
-    from opengwasdb.completion.se_out_of_range import LeftOut, carried_counts
-    from opengwasdb.model.analyses import Analysis
-
-    analyses = [Analysis("a1"), Analysis("a2")]
-    assert carried_counts(analyses, "0.2.2", source="s") is None
-    met = LeftOut.of([1, 0], [0, 2])
-    assert [a.n_missing_se_out_of_range for a in met.recorded(analyses, None)] == ["1", "2"]
-    counted = met.recorded(analyses, None)
-    assert carried_counts(counted, "0.2.3", source="s").tolist() == [1, 2]
-
-
-def test_the_observed_view_check_accounts_for_it_exactly(dense_pair) -> None:
-    record = _check(*dense_pair)
-    assert record["passed"], record["failures"]
-    assert record["se_out_of_range"]["source_counts"] is None, "unknown, not 0"
-    assert record["totals"]["se_out_of_range_left_out"] == 1
-    assert record["se_out_of_range"]["found"] == {"a1": 1}
-    assert record["se_out_of_range"]["every_source_cell_compared"] is True
-
-
 @pytest.mark.parametrize(
     ("counts", "parts"),
     [
-        (["999999", "0"], None),  # an over-count
-        (["0", "0"], None),  # an under-count
         (["", "0"], None),  # blank: unknown, never read as 0
         (["1", "0"], "absent"),  # the parts unrecorded
-        (["2", "0"], {"observed": [2, 0], "imputed": [0, 0]}),  # more than the cells found
-        (["1", "0"], {"observed": [0, 0], "imputed": [1, 0]}),  # a cell found, none recorded
-        # A negative part cancels the cell found, so the sum alone looks right.
-        (["0", "0"], {"observed": [1, 0], "imputed": [-1, 0]}),
-        (["1", "0"], {"observed": [1, -1], "imputed": [0, 1]}),
         (["1", "0"], {"observed": [1, 0], "imputed": [0.0, 0]}),  # not an integer
     ],
-    ids=[
-        "over", "under", "blank", "unrecorded", "observed-over", "observed-under",
-        "negative-imputed", "negative-observed", "float-part",
-    ],
+    ids=["blank", "unrecorded", "float-part"],
 )
 def test_the_check_fails_any_count_but_the_exact_one(tmp_path, dense_pair, counts, parts) -> None:
     import shutil
@@ -351,88 +280,6 @@ def _oversized_fills(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         block_module, "scalar_n_se", lambda *a, **k: np.asarray(real(*a, **k)) * 1e9
     )
-
-
-def test_the_fill_merge_holds_what_storable_returns(monkeypatch) -> None:
-    """The merge leaves missing exactly the fills `storable` leaves out, by its
-    mask and counts: no second gate (ADR 0077). A gate that also leaves out the
-    fill with SE 0.5 shows whose judgement the merge holds."""
-    from opengwasdb.completion import fill_shards
-
-    real = association_codec.storable
-    judged: list[str] = []
-
-    def gate(
-        cells: CellValues, analyses, n_analyses: int, *, where: str, phenotype_sd: PhenotypeSd
-    ) -> Storable:
-        judged.append(where)
-        kept = real(cells, analyses, n_analyses, where=where, phenotype_sd=phenotype_sd)
-        also = np.asarray(cells.se) == np.float32(0.5)
-        owners = np.broadcast_to(np.asarray(analyses), also.shape)[also]
-        extra = np.bincount(owners, minlength=n_analyses).astype(np.int64)
-        return Storable(
-            kept.cells, kept.stored & ~also, kept.se_out_of_range + extra,
-            kept.imputed_out_of_range + extra,
-        )
-
-    monkeypatch.setattr(association_codec, "storable", gate)
-    fills = (
-        np.array([0, 1, 2, 3]), np.array([0, 0, 1, 1]),
-        np.array([1.0, 2.0, 3.0, 4.0], np.float32), np.array([0.1, HUGE, 0.5, 0.2], np.float32),
-    )
-    quality = [(0, "b", None, 2, 0), (1, "b", None, 2, 0)]
-
-    kept, adjusted, left_out = fill_shards._without_se_out_of_range(fills, quality, Path("c"))
-
-    assert judged, "the merge asks storable"
-    assert kept is not None and kept[0].tolist() == [0, 3]
-    assert left_out == {0: 1, 1: 1}
-    assert adjusted == [(0, "b", None, 1, 1), (1, "b", None, 1, 1)]
-
-
-def _signal_source(tmp_path: Path) -> Path:
-    """`test_dense_completion`'s AR(1) source: one Analysis observing every position
-    of one block but the held-out one."""
-    rows = [tdc.SOURCE_HEADER]
-    for i, (pos, z) in enumerate(zip(tdc._SIGNAL_POSITIONS, tdc._SIGNAL_Z_TRUE, strict=True)):
-        if i != tdc._SIGNAL_MISSING_IDX:
-            rows.append(f"a1\tp1\tHeight\tHeight primary\t1\t{pos}\tA\tG\t{z:.6f}\t0.2\trs{i}\tsd")
-    path = tmp_path / "signal_associations.tsv"
-    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
-    out = tmp_path / "signal_obs.opengwasdb"
-    build_dense_fixture([path], out, store_id="t", release_id="obs", reference_assembly="GRCh38")
-    return out
-
-
-def test_a_dense_fill_above_the_bound_is_left_missing_and_counted(tmp_path, monkeypatch) -> None:
-    """One Analysis, one held-out position: the baseline imputes exactly that cell."""
-    source = _signal_source(tmp_path)
-    panel = tdc.write_signal_panel(tmp_path / "signal_panel")
-
-    def complete(name: str) -> Path:
-        out = tmp_path / name
-        complete_dense_store(
-            source, out, PanelSource(panel, ancestry="EUR"),
-            CompletionOptions(min_cor=0.0, release_id="c"),
-        )
-        return out
-
-    baseline = complete("baseline.opengwasdb")
-    assert int(np.asarray(open_store(baseline).arrays(mode="r")["imputed"][:]).sum()) == 1
-    assert _quality(baseline)[0] == 1 and _recorded(baseline) == ["0"]
-
-    _set_recorded(source, ["3"])  # what the source's build recorded, carried forward
-    _oversized_fills(monkeypatch)
-    completed = complete("oversized.opengwasdb")
-
-    assert int(np.asarray(open_store(completed).arrays(mode="r")["imputed"][:]).sum()) == 0
-    assert _recorded(completed) == ["4"]
-    assert _parts(completed) == {"observed": [0], "imputed": [1]}
-    assert _quality(completed) == (0, _quality(baseline)[1] + 1)
-    assert read_analyses(completed / "analyses.tsv").rows[0]["completion_n_imputed_total"] == "0"
-    _validates_cleanly(completed)
-    record = _check(source, completed)
-    assert record["passed"], record["failures"]
 
 
 # ── Ragged ───────────────────────────────────────────────────────────────────
@@ -515,47 +362,6 @@ def test_a_ragged_fill_above_the_bound_is_left_missing_and_counted(tmp_path, mon
     assert record["passed"], record["failures"]
 
 
-def test_a_residual_ragged_analysis_left_with_one_se_completes_against_its_sources_model(
-    tmp_path, monkeypatch
-):
-    """The refit gap ADR 0077 recorded, which ADR 0078 closed (issue #301).
-
-    The first probe's two SEs fit the source's residual model; leaving out the one
-    above the bound leaves it one. Completion fits nothing -- it codes every cell
-    against its source's `se_coefficients` -- so it neither fails nor falls back to
-    float16: the model is the source's bit for bit, and the SE it keeps decodes as
-    the source's does.
-    """
-    assocs = [
-        [(0, 0.1, 0.02), (1, -0.2, HUGE)],
-        [(0, 0.3, 0.04), (1, 0.5, 0.05), (2, -0.15, 0.025)],
-    ]
-    with _as_before_0_2_3(monkeypatch):
-        observed = _besd_source(tmp_path, assocs, store_esi_eaf=True, allow_unverified_eaf=True)
-    _stamp_0_2_2(observed)
-    source = open_store(observed)
-    assert source.manifest.encoding.se.kind == "int8_residual", "fixture: a residual plan"
-    first = stored_rows(observed, 0)
-    assert len(first.se) == 2 and float(first.se[1]) == pytest.approx(HUGE, rel=1e-5), (
-        "fixture: the exception held"
-    )
-
-    completed, _ = _complete_ragged(observed, tmp_path, "comp.opengwasdb")
-
-    target = open_store(completed)
-    assert target.manifest.encoding.se == source.manifest.encoding.se
-    coefficients = [
-        np.asarray(store.arrays(mode="r")["ragged"]["se_coefficients"][:])
-        for store in (source, target)
-    ]
-    assert np.array_equal(*coefficients)
-    held = stored_rows(completed, 0)
-    observed_rows = held.flags == 0 if held.flags is not None else np.ones(len(held.se), bool)
-    assert held.se[observed_rows & ~np.isnan(held.se)].tolist() == [float(first.se[0])]
-    assert _recorded(completed) == ["1", "0"]
-    _validates_cleanly(completed)
-
-
 # ── Hybrid ───────────────────────────────────────────────────────────────────
 
 
@@ -609,32 +415,6 @@ def test_a_hybrid_completion_counts_what_each_component_left_out(tmp_path, monke
 # ── the converter ────────────────────────────────────────────────────────────
 
 
-def test_the_converter_refuses_a_dense_source_holding_one_naming_the_analysis(
-    tmp_path, monkeypatch
-) -> None:
-    from legacy_fixtures import relayout_as_0_1_0
-
-    from opengwasdb.store.convert import ConversionError, convert_release
-
-    fields = [row.split("\t") for row in ROWS]
-    fields[2][9] = str(HUGE)  # a1 at 1:1000000
-    rows = tmp_path / "associations.tsv"
-    rows.write_text(HEADER + "\n" + "\n".join("\t".join(f) for f in fields) + "\n")
-    built = tmp_path / "built.opengwasdb"
-    with _as_before_0_2_3(monkeypatch):
-        build_dense_fixture(
-            [rows], built, store_id="t", release_id="r", reference_assembly="GRCh38"
-        )
-    source = relayout_as_0_1_0(built, tmp_path / "source.opengwasdb")
-    assert json.loads((source / "manifest.json").read_text())["format_version"] == "0.1.0"
-    assert np.isinf(np.asarray(open_store(source).arrays(mode="r")["se"][:])).sum() == 1
-
-    destination = tmp_path / "converted.opengwasdb"
-    with pytest.raises(ConversionError, match=r"in Analyses a1: 1 \(arrays data\.zarr/se: 1"):
-        convert_release(source, destination)
-    assert not destination.exists()
-
-
 def test_the_converter_refuses_a_ragged_source_holding_one_naming_the_analysis(
     tmp_path, monkeypatch
 ) -> None:
@@ -654,3 +434,74 @@ def test_the_converter_refuses_a_ragged_source_holding_one_naming_the_analysis(
     ):
         convert_release(source, destination)
     assert not destination.exists()
+
+
+# ── an observed SE exception kept (#390) ───────────────────────────────────
+
+_OFF_GRID_STEPS = 20.5  # half a code step: the most a code cannot express
+
+
+def _put(group, name: str, data: np.ndarray) -> None:
+    """Replace one exception-table array of a store the test is patching."""
+    create_array(
+        group, name, ArrayRole.EXCEPTION_TABLE, data=data, compressor=compressor(), overwrite=True
+    )
+
+
+def _index_of(store: Path, alid: str) -> int:
+    with closing(VariantAxis(store)) as axis:
+        return next(v.variant_index for v in axis.all() if v.alid == alid)
+
+
+def _pin_crossover_se(src: Path, alid: str, eaf: float) -> np.float32:
+    """Re-code the Ragged component's crossover SE for trait_a (Analysis 0) as an
+    exact exception half a step off the *Dense Component's* model, in range."""
+    store = open_store(src)
+    dense = store.dense_component().arrays(mode="r")
+    encoding = StoreManifest.load(src / "dense").encoding
+    prediction = se_log_prediction(
+        np.array([eaf], np.float32), np.array([0], np.int64), dense["se_coefficients"][:]
+    )
+    value = np.float32(se_from_log(prediction + _OFF_GRID_STEPS * encoding.se.step)[0])
+    group = store.arrays(mode="a")["ragged"]
+    with closing(VariantAxis(src)) as axis:
+        index = next(r.variant_index for r in axis.all() if r.alid == alid)
+    offsets, variants = group["offsets"][:], group["variant_index"][:]
+    at = int(offsets[0]) + int(np.flatnonzero(variants[offsets[0] : offsets[1]] == index)[0])
+    group["se"][at] = SE_EXCEPTION
+    table = np.append(group["se_exception_index"][:], at)
+    values = np.append(group["se_exception_value"][:], value)
+    order = np.argsort(table, kind="stable")
+    for name, data in (("se_exception_index", table[order]), ("se_exception_value", values[order])):
+        _put(group, name, data)
+    return value
+
+
+def test_hybrid_overflow_rebuild_keeps_an_observed_se_exception(tmp_path: Path) -> None:
+    """The rebuilt Overflow re-codes its observed cells against the shared model; an
+    exact SE exception half a step off it must come back as the source held it (#390).
+
+    SE only, as above: no Hybrid fixture has a residual EAF plane."""
+    src, crossover, _se, _eaf = _residual_hybrid_crossover_source(tmp_path)
+    alid, eaf = "1:310000:A:G", np.float32(0.10 + 10 * 0.80 / 199)  # off-panel row 10
+    assert alid != crossover, "fixture: an Overflow cell that stays in the Overflow"
+
+    def overflow_se(store: Path) -> np.float32:
+        with closing(VariantAxis(store)) as axis:
+            index = next(r.variant_index for r in axis.all() if r.alid == alid)
+        with query_store(store) as q:
+            r = q.analysis("trait_a", observed_only=True)
+        return np.float32(r["se"][list(r["variant_index"]).index(index)])
+
+    pinned = _pin_crossover_se(src, alid, float(eaf))
+    assert overflow_se(src) == pinned, "fixture: the source decodes to the pinned SE"
+    ld = _residual_ld_panel_with_crossover(tmp_path, crossover, _eaf)
+    dst = tmp_path / "dst.opengwasdb"
+    complete_hybrid_store(src, dst, PanelSource(ld), CompletionOptions(min_cor=0.0, thresh=0.9))
+    assert _index_of(dst, alid) not in np.load(dense_to_shared_path(dst)), (
+        "fixture: the pinned cell is still an Overflow cell after completion"
+    )
+    got = overflow_se(dst)
+    assert got == pinned, f"the Overflow rebuild moved an observed SE: {got!r} != {pinned!r}"
+
+

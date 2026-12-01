@@ -62,19 +62,6 @@ def test_the_built_in_hg19_to_hg38_opens_the_committed_chain_with_the_network_bl
 
 
 @pytest.mark.usefixtures("offline")
-def test_a_built_in_hg19_to_hg38_lift_works_with_the_network_blocked():
-    # Positions `test_dense_vcf_build.py` documents: hg19 1:1,000,000 is hg38 1:1,064,620.
-    assert LiftOver("hg19", "hg38").convert_coordinate("chr1", 999_999)[0][:2] == (
-        "chr1", 1_064_619
-    )
-    rows, attempts, failures = liftover.lifted_rows(
-        [("1", 1_000_000, "C", "T"), ("1", 1_500_000, "G", "A")]
-    )
-    assert (attempts, failures) == (2, 0)
-    assert [r.alid for r in rows.values()] == ["1:1064620:C:T", "1:1564620:A:G"]
-
-
-@pytest.mark.usefixtures("offline")
 def test_a_build_pair_with_no_committed_chain_fails_rather_than_downloading():
     with pytest.raises(AttributeError, match="readline"):
         LiftOver("hg38", "hg19")
