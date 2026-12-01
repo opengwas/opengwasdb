@@ -22,8 +22,10 @@ from typing import Final
 
 import numpy as np
 import numpy.typing as npt
+from ogquery.ld.format.geometry import stop_within
 
-from opengwasdb.ld.build.importing.matrix import IntArray
+from opengwasdb.ld.build.importing.donor import BOUND, FAR, NEAR, DonorChromosome
+from opengwasdb.ld.build.importing.matrix import FloatArray, IntArray, MatrixSource, correlation
 
 Block = tuple[int, int]
 
@@ -152,25 +154,26 @@ def _crossings(old: IntArray, new: IntArray, distances: tuple[int, int]) -> dict
 
     Only a pair with a shifted endpoint can change; its new distance is within the shifts'
     span of each boundary, so only those windows of the target order are visited."""
-    near_bp, _ = distances
     change = new - old
     shifted = change != 0
-    found: dict[str, list[IntArray]] = {name: [] for name in CROSSINGS}
-    if not shifted.any():
-        return {name: np.empty((0, 2), dtype=np.int64) for name in CROSSINGS}
+    found: dict[str, list[IntArray]] = {name: [np.empty((0, 2), np.int64)] for name in CROSSINGS}
+    if shifted.any():
+        span = _span(change, distances[0])
+        for row in np.flatnonzero(shifted):
+            for name, pairs in _row_crossings(old, new, shifted, int(row), span, distances).items():
+                found[name].append(pairs)
+    return {name: np.concatenate(parts) for name, parts in found.items()}
+
+
+def _span(change: IntArray, near_bp: int) -> int:
+    """How far shared rows move against each other; as wide as the Near Band is refused."""
     span = int(change.max() - change.min())
     if span >= near_bp:
         raise ValueError(
             f"shared rows shift by up to {span:,} bp against each other, as wide as the Near "
             f"Band ({near_bp:,} bp): the boundary windows cannot bound the pairs that cross"
         )
-    for row in np.flatnonzero(shifted):
-        for name, pairs in _row_crossings(old, new, shifted, int(row), span, distances).items():
-            found[name].append(pairs)
-    return {
-        name: np.concatenate(parts) if parts else np.empty((0, 2), dtype=np.int64)
-        for name, parts in found.items()
-    }
+    return span
 
 
 def _row_crossings(
@@ -223,3 +226,113 @@ def part_names(parts: dict[Block, str], blocks: Iterable[Block]) -> tuple[set[st
     wanted = {(min(a, b), max(a, b)) for a, b in blocks}
     unallocated = sorted(block for block in wanted if block not in parts)
     return {parts[block] for block in wanted if block in parts}, unallocated
+
+
+@dataclass(frozen=True)
+class Recoding:
+    """What one chromosome's r is made from: the target rows (positions and source rows, in
+    Store order), each one's donor row (−1 where the donor lacks it) and historical sign, the
+    donor, the source, and the shared pairs planned for the source (`planned`: target pairs
+    i < j entering far_bp, and Bounds entering the Near Band)."""
+
+    position: IntArray
+    source_row: IntArray
+    donor_row: IntArray
+    sign: IntArray
+    donor: DonorChromosome
+    matrix: MatrixSource
+    planned: IntArray
+    scale: int
+    far_bp: int
+
+
+class Recoder:
+    """A converted chromosome's r, block by block, as `StoreWriter.cut` takes it.
+
+    A shared pair's r is the donor's code re-signed for ALT (`code × s_i × s_j / scale`, so it
+    quantises back to exactly that code); a Bound that stays beyond near_bp is 0, which is below
+    the far code floor, so the cut stores nothing for it, as the donor did. Every pair with a
+    target-only row, and every planned pair, is the source's correlation for ALT. A shared pair
+    the donor did not measure and the plan did not name is refused: never filled."""
+
+    def __init__(self, recoding: Recoding) -> None:
+        self._at = recoding
+        self._far_stop = stop_within(recoding.position, recoding.far_bp)
+        self._only = np.flatnonzero(recoding.donor_row < 0)
+        width = len(recoding.position)
+        self._planned = np.sort(recoding.planned[:, 0] * width + recoding.planned[:, 1])
+        self._diagonal = np.full(width, np.nan)
+
+    def block(self, first: int, last: int, stop: int) -> FloatArray:
+        r = np.full((last - first, stop - first), np.nan)
+        rows, columns = self._shared_pairs(first, last)
+        self._from_donor(r, first, rows, columns)
+        for row in range(first, last):
+            self._from_source(r, first, row)
+        return r
+
+    def _shared_pairs(self, first: int, last: int) -> tuple[IntArray, IntArray]:
+        """Every pair of shared rows (i in the block, i < j within far_bp)."""
+        rows, columns = [], []
+        held = self._at.donor_row >= 0
+        for row in range(first, last):
+            if not held[row]:
+                continue
+            later = np.arange(row + 1, self._far_stop[row], dtype=np.int64)
+            later = later[held[later]]
+            rows.append(np.full(len(later), row, dtype=np.int64))
+            columns.append(later)
+        if not rows:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+        return np.concatenate(rows), np.concatenate(columns)
+
+    def _from_donor(self, r: FloatArray, first: int, rows: IntArray, columns: IntArray) -> None:
+        at = self._at
+        a, b = at.donor_row[rows], at.donor_row[columns]
+        answered = at.donor.codes(np.minimum(a, b), np.maximum(a, b))
+        stored = (answered.kind == NEAR) | (answered.kind == FAR)
+        signed = answered.code * at.sign[rows] * at.sign[columns]
+        r[rows[stored] - first, columns[stored] - first] = signed[stored] / at.scale
+        bound = answered.kind == BOUND
+        apart = at.position[columns] - at.position[rows]
+        below_floor = bound & (apart > at.donor.near_bp)
+        r[rows[below_floor] - first, columns[below_floor] - first] = 0.0
+        unmeasured = ~stored & ~below_floor
+        keys = rows[unmeasured] * len(at.position) + columns[unmeasured]
+        missing = ~np.isin(keys, self._planned)
+        if missing.any():
+            i, j = rows[unmeasured][missing][0], columns[unmeasured][missing][0]
+            raise ValueError(
+                f"chromosome {at.donor.name}: rows {i} and {j} are {apart[unmeasured][missing][0]}"
+                " bp apart and the donor holds no code for them, but the conversion plan does not "
+                "name them for the source: refused, never filled"
+            )
+
+    def _from_source(self, r: FloatArray, first: int, row: int) -> None:
+        columns = self._source_columns(row)
+        if not len(columns):
+            return
+        at = self._at
+        indices = at.source_row[np.r_[row, columns]]
+        raw = at.matrix.covariance(indices[:1], indices[1:])
+        diagonal = self._diagonals(np.r_[row, columns])
+        ones = np.ones(len(indices), dtype=np.int64)
+        normal = correlation(raw, diagonal[:1], diagonal[1:], ones[:1], ones[1:])
+        r[row - first, columns - first] = normal[0]
+
+    def _source_columns(self, row: int) -> IntArray:
+        """The later rows within far_bp whose pair with `row` comes from the source."""
+        stop = int(self._far_stop[row])
+        if self._at.donor_row[row] < 0:
+            return np.arange(row + 1, stop, dtype=np.int64)
+        only = self._only[np.searchsorted(self._only, row + 1) : np.searchsorted(self._only, stop)]
+        width = len(self._at.position)
+        lo, hi = np.searchsorted(self._planned, [row * width + row + 1, row * width + stop])
+        return np.union1d(only, self._planned[lo:hi] - row * width)
+
+    def _diagonals(self, rows: IntArray) -> FloatArray:
+        unknown = rows[np.isnan(self._diagonal[rows])]
+        if len(unknown):
+            self._diagonal[unknown] = self._at.matrix.diagonals(self._at.source_row[unknown])
+        values: FloatArray = self._diagonal[rows]
+        return values

@@ -46,7 +46,13 @@ from opengwasdb.ld.build.importing.lift import (
     lift_variants,
     variant_chromosomes,
 )
-from opengwasdb.ld.build.importing.matrix import IntArray, MatrixSource, correlation, diagonal_mask
+from opengwasdb.ld.build.importing.matrix import (
+    FloatArray,
+    IntArray,
+    MatrixSource,
+    correlation,
+    diagonal_mask,
+)
 from opengwasdb.ld.build.importing.policy import DISPLACED_CAP, FAR_TARGET_BP
 from opengwasdb.ld.build.record import sha256
 from opengwasdb.ld.format import (
@@ -333,11 +339,15 @@ def _plan(
 def _require_joinable(onto: JoinedOnto, digest: str) -> None:
     """Refuse an incompatible target before planning chromosomes or fetching matrix parts."""
     actual = stored_form(onto.record, since=LD_CPRA_SINCE, location=str(onto.path))
-    planned = stored_form({
-        "format_version": ".".join(map(str, LD_CPRA_SINCE)),
-        "reference_assembly": "GRCh38",
-        "cpra_normal_form": cpra_entry(digest),
-    }, since=LD_CPRA_SINCE, location="the import")
+    planned = stored_form(
+        {
+            "format_version": ".".join(map(str, LD_CPRA_SINCE)),
+            "reference_assembly": "GRCh38",
+            "cpra_normal_form": cpra_entry(digest),
+        },
+        since=LD_CPRA_SINCE,
+        location="the import",
+    )
     if actual != planned:
         raise ValueError(
             f"{onto.path}: it has the form {actual.describe()}, and the import has "
@@ -474,6 +484,35 @@ def _merged(theirs: dict[str, Any], mine: dict[str, Any], label: str) -> dict[st
     return merged
 
 
+def write_rows(
+    destination: Path,
+    table: Lifted,
+    far_bp: int,
+    threads: int,
+    block: Callable[[int, int, int], FloatArray],
+) -> StoreWriter:
+    """One chromosome's rows written through `StoreWriter` at Pan-UKB's encoding, Near Band,
+    n, k and Partner Threshold, and `far_bp`, 128 rows at a time: `block(first, last, stop)`
+    gives rows first…last − 1's r against rows first…stop − 1, `stop` being the last row's far
+    stop. The caller finishes the writer. An import and a conversion both write through it."""
+    writer = StoreWriter.create(
+        destination,
+        variants=table.variants,
+        encoding=REncoding(PANUKB_SCALE),
+        near_bp=NEAR_BP,
+        far_bp=far_bp,
+        n=PANUKB_N,
+        k=len(PANUKB_COVARIATES),
+        t_partner=PANUKB_T_PARTNER,
+        compress_workers=threads,
+    )
+    far_stops = stop_within(table.variants.position, writer.far_bp)
+    for first in range(0, len(table), 128):
+        last = min(first + 128, len(table))
+        writer.write(writer.cut(first, block(first, last, int(far_stops[last - 1]))))
+    return writer
+
+
 def _write(
     inputs: ImportInputs,
     name: str,
@@ -490,31 +529,18 @@ def _write(
     if not len(table):
         raise ValueError(f"chromosome {name}: no positive finite diagonals")
     _save(inputs.work / f"{name}.selected.npz", table)
-    writer = StoreWriter.create(
-        destination,
-        variants=table.variants,
-        encoding=REncoding(PANUKB_SCALE),
-        near_bp=NEAR_BP,
-        far_bp=plan["far_bp"],
-        n=PANUKB_N,
-        k=len(PANUKB_COVARIATES),
-        t_partner=PANUKB_T_PARTNER,
-        compress_workers=inputs.threads,
-    )
-    positions = table.variants.position
-    far_stops = stop_within(positions, writer.far_bp)
-    for first in range(0, len(table), 128):
-        last = min(first + 128, len(table))
-        stop = int(far_stops[last - 1])
+
+    def block(first: int, last: int, stop: int) -> FloatArray:
         raw = source.covariance(table.index[first:last], table.index[first:stop])
-        normal = correlation(
+        return correlation(
             raw,
             diagonal[first:last],
             diagonal[first:stop],
             table.sign[first:last],
             table.sign[first:stop],
         )
-        writer.write(writer.cut(first, normal))
+
+    writer = write_rows(destination, table, plan["far_bp"], inputs.threads, block)
     losses = {**plan["chromosomes"][name]["losses"], **diagonal_losses}
     return writer.finish(
         _sourced(inputs, plan, parts.hashes, losses, time.monotonic() - start),

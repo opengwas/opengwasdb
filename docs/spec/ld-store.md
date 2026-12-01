@@ -776,6 +776,32 @@ was not built from genotypes here, to name every covariate t_far's k counts, and
 distance it measured, which a lift to GRCh38 can shorten. These keys cost nothing now and would be
 a format change later.
 
+**A converted Store records its donor** (opengwas/opengwasdb#532; owner, 1 December 2026: Pan-UKB
+EUR is converted once, not reimported). `opengwasdb ld convert-legacy` writes a 0.3.0 Store from
+a legacy 0.2.0 import of the same source, read only, and its provenance is an import's (`source.kind`
+`ld_matrix`, the same panel, covariates, filters and losses), with three additions. Its rows are
+the importer's own lift of the same export, chain and Byte Genome, so it is a source import in
+identity; its `near_bp`, `far_bp` and scale are the donor's, which it must reach and refuses
+otherwise.
+
+- `source.description`, a JSON object for an import, gains `converted_from` — the donor's `path`,
+  `provenance_sha256` (its provenance as canonical JSON, as `adjustment.pc_check_from` records a
+  Store), `format_version` and `far_bp`, and `bindings_sha256`, the SHA-256 of each chromosome's
+  binding of donor rows to source rows and historical signs — and `conversion`, per chromosome:
+  `rows` (`target`, `shared`, `target_only`, `donor_only`, `a1_to_alt_flips`), `crossing_pairs`
+  (shared pairs by the band change of their distance, `convert.CROSSINGS`), `losses` (target-only
+  rows dropped on their source diagonal) and `parts` (every source part read). Its
+  `transformation` says how a code was made.
+- `source.sha256` gains `converted_from`, the donor's `provenance_sha256`, beside the import's input
+  pins and the SHA-256 of every part read.
+- How each code was made: a pair both Stores hold, whose donor code is a Near Band code or a Far
+  Pair, is that code × s_i × s_j, s = −1 where the donor's A1 was the source's REF (§3: negating
+  a code is exact); a donor Bound that stays beyond `near_bp` is a Bound; every other pair — one
+  with a row the donor lacks, one that entered `far_bp` from beyond it, and a Bound that entered
+  the Near Band — is the source's correlation for ALT. Each part read is verified against every
+  SHA-256 pin it has (the ledger's, the donor's own, a cache receipt) before any Store is written;
+  a missing or unpinned part is refused by name, never fetched and never filled.
+
 **PCs are supplied, and the builder chooses among them** (owner, 7 November 2026; ADR 0088).
 ogld's library runs no PCA. The PCs are our own, made outside it by a recipe script that follows
 gnomAD's subcontinental method with the Long-Range LD Regions ±2 Mb excluded, and a build reads

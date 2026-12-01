@@ -25,7 +25,7 @@ STORE = store_copies.TEST_STORE
 def test_ld_is_a_group_of_the_engine_cli() -> None:
     result = CliRunner().invoke(app, ["ld", "--help"])
     assert result.exit_code == 0
-    for command in ("build", "import", "validate", "info", "derive-partners"):
+    for command in ("build", "import", "convert-legacy", "validate", "info", "derive-partners"):
         assert command in result.output, f"`opengwasdb ld` lacks {command}"
 
 

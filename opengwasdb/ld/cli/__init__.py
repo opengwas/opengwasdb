@@ -279,6 +279,67 @@ def import_command(
     return 0
 
 
+@ld_app.command("convert-legacy")
+@_exits("convert-legacy")
+def convert_legacy_command(
+    out: Annotated[Path, typer.Argument(help="the CPRA Store to write; it must not exist")],
+    *,
+    donor: Annotated[
+        Path, typer.Option(help="the legacy A1-signed 0.2.0 Pan-UKB Store, read only")
+    ],
+    bindings: Annotated[
+        Path,
+        typer.Option(
+            help="directory of <chrom>.binding.npz: each donor row's source row, sign and position"
+        ),
+    ],
+    far_bp: Annotated[
+        int, typer.Option(help="the donor's radius, which the conversion keeps", min=NEAR_BP + 1)
+    ],
+    metadata: Annotated[Path, typer.Option()],
+    variants: Annotated[Path, typer.Option()],
+    chain: Annotated[Path, typer.Option()],
+    byte_genome: _ByteGenome,
+    work: Annotated[Path, typer.Option()],
+    ledger: Annotated[Path, typer.Option(help="part listing: the size of every part")],
+    parts: Annotated[
+        list[Path],
+        typer.Option(help="read-only directory of verified source parts; repeatable"),
+    ],
+    chromosomes: Annotated[
+        str | None, typer.Option(help="comma-separated donor chromosomes (default: all)")
+    ] = None,
+    threads: Annotated[int | None, typer.Option(**_THREADS)] = None,
+) -> int:
+    """Convert a legacy Pan-UKB LD Store to a CPRA Store once, re-signed for ALT (#532)."""
+    from opengwasdb.ld.build.importing.converting import ConvertInputs, convert_panukb
+    from opengwasdb.ld.build.importing.run import ImportInputs
+
+    importing = ImportInputs(
+        metadata=metadata,
+        variants=variants,
+        chain=chain,
+        byte_genome=byte_genome,
+        work=work,
+        ledger=ledger,
+        **_given(threads=threads),
+    )
+    inputs = ConvertInputs(
+        importing=importing,
+        donor=donor,
+        bindings=bindings,
+        parts=tuple(parts),
+        far_bp=far_bp,
+        chromosomes=tuple(chromosomes.split(",")) if chromosomes else None,
+    )
+    try:
+        made = convert_panukb(inputs, out)
+    except (ValueError, OSError) as problem:
+        raise InputError(str(problem)) from problem
+    print(json.dumps(made, indent=1))
+    return 0
+
+
 def report(findings: dict[str, list[Finding]]) -> int:
     """Print each rule's verdict and its findings; 1 when any rule failed, else 0."""
     for rule, found in findings.items():
