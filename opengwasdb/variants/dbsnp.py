@@ -8,10 +8,11 @@ build joins on, and reads it back:
   each CPRA formed by ogquery's `to_cpra` with dbSNP's REF declared (dbSNP's REF is
   GRCh38's). SNVs are checked in bulk through `ByteGenome.bases`, which gives the verdict
   `to_cpra` would; every other row goes through `to_cpra` itself, once per distinct
-  (position, REF, ALT). A CPRA dbSNP gives two current rsids is a **dispute**: it is
-  withheld from the table and listed. A row `to_cpra` does not return `ok` for is
-  counted by status and listed, and so is a row it respells: dbSNP's VCF is normalised,
-  so a respelling is a finding, not a repair.
+  (position, REF, ALT). A CPRA dbSNP gives two or more current rsids is a **dispute**:
+  the lowest rs number names it, the others are dropped there (not aliases), and it is
+  listed with the rsid chosen (ADR 0110 §1, as amended 1 Dec 2026). A row `to_cpra`
+  does not return `ok` for is counted by status and listed, and so is a row it
+  respells: dbSNP's VCF is normalised, so a respelling is a finding, not a repair.
 - **the merged → current rsid pairs**, from dbSNP's `refsnp-merged.json.bz2`, each merge
   chain followed to the rsid it ends at (`resolve_merges`).
 
@@ -27,7 +28,8 @@ position, REF, ALT bytewise):
   sorts before every base, so its bytes sort as (REF, ALT) does), strictly rising by
   (site, alleles), and ``other_rsid.npy``;
 - ``merged_rsid.npy`` (strictly rising) and ``merged_current_rsid.npy``;
-- ``disputes.tsv.gz``, ``not_formed.tsv.gz`` and ``respelt.tsv.gz``, every row listed;
+- ``disputes.tsv.gz`` (each disputed CPRA, its rsids and the one chosen),
+  ``not_formed.tsv.gz`` and ``respelt.tsv.gz``, every row listed;
 - ``provenance.json``: the dbSNP files' checksums (the VCF, its index and the merged
   history), the byte genome's sequence digest, every count (the records dropped on each
   contig that is not primary among them), each output file's SHA-256, and the
@@ -500,9 +502,12 @@ class _ContigReader:
         return keys, rsids
 
     def _dispute(self, cpra: str, names: list[int]) -> None:
-        line = f"{cpra}\t{','.join(f'rs{r}' for r in names)}"
+        """List a disputed CPRA with its rsids (sorted) and the one chosen, the lowest, and
+        count it resolved and the others dropped."""
+        line = f"{cpra}\t{','.join(f'rs{r}' for r in names)}\trs{names[0]}"
         self.disputes.append(line)
-        self.tally.add("disputes", line.split("\t"))
+        self.tally.add("disputes.resolved", line.split("\t"))
+        self.tally.add("disputes.rsids_dropped", n=len(names) - 1)
 
     def _collapse_others(
         self,
@@ -516,7 +521,6 @@ class _ContigReader:
             if len(names) > 1:
                 ref, alt = pair.decode("ascii").split(":")
                 self._dispute(format_cpra(self.label, pos, ref, alt), names)
-                continue
             positions.append(pos)
             alleles.append(pair)
             rsids.append(names[0])
@@ -532,8 +536,9 @@ def collapse(
     keys: npt.NDArray[np.uint64], rsids: npt.NDArray[np.uint32], tally: Tally
 ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32], list[tuple[int, list[int]]]]:
     """``keys`` sorted, one row per key: a key given one rsid more than once keeps one row
-    (counted `duplicates_collapsed`), and a key given two rsids is withheld and returned
-    with its rsids, sorted (a dispute)."""
+    (counted `duplicates_collapsed`), and a key given two or more rsids (a dispute) is
+    named by the lowest and returned with all its rsids, sorted (ADR 0110 §1). The rule is
+    per key: an rsid dropped at one key still names another it alone is given."""
     order = np.lexsort((rsids, keys))
     keys, rsids = keys[order], rsids[order]
     distinct = np.ones(len(keys), dtype=bool)
@@ -549,8 +554,8 @@ def collapse(
         for s, c in zip(starts, counts, strict=True)
         if c > 1
     ]
-    single = starts[counts == 1]
-    return keys[single], rsids[single], disputed
+    # Rows of one key are sorted by rsid, so each key's first row holds its lowest.
+    return keys[starts], rsids[starts], disputed
 
 
 def derive_contig(label: str, lines: Iterable[str], genome: ByteGenome) -> ContigTable:
@@ -782,7 +787,8 @@ def alias_index(
 class RsidLookup:
     """dbSNP's rsid for each CPRA asked: ``rsid[i]`` holds a name exactly where
     ``named[i]``; elsewhere it is 0, which names nothing. ``disputed[i]`` marks a CPRA
-    dbSNP gives two current rsids, which therefore has none."""
+    dbSNP gives several current rsids, named by the lowest of them (ADR 0110 §1): every
+    disputed CPRA is named."""
 
     rsid: npt.NDArray[np.uint32]
     named: npt.NDArray[np.bool_]
@@ -813,8 +819,22 @@ class DbsnpRsids:
         self.merged_current_rsid = self._load(MERGED_CURRENT_RSID)
         self._check_lengths()
         self._check_order()
-        with gzip.open(path / DISPUTES, "rt", encoding="ascii") as stream:
-            self.disputes = {line.split("\t", 1)[0] for line in stream}
+        self.disputes = self._read_disputes()
+
+    def _read_disputes(self) -> set[str]:
+        """The disputed CPRAs, each listed with its rsids and the one chosen; refused if a
+        line lacks the chosen rsid (a table derived before disputes were named)."""
+        disputes: set[str] = set()
+        with gzip.open(self.path / DISPUTES, "rt", encoding="ascii") as stream:
+            for line in stream:
+                fields = line.rstrip("\n").split("\t")
+                if len(fields) != 3 or fields[2] != fields[1].split(",")[0]:
+                    raise UnreadableDbsnpRsids(
+                        f"{self.path}: {DISPUTES} line {line.rstrip()!r} does not name the "
+                        "lowest of its rsids as the one chosen (ADR 0110 §1)"
+                    )
+                disputes.add(fields[0])
+        return disputes
 
     def _load(self, name: str) -> npt.NDArray[Any]:
         """``name``, refused unless it is a one-dimensional array of the table's dtype."""
@@ -880,6 +900,12 @@ class DbsnpRsids:
             named[which[hits]] = True
             rsid[which[hits]] = values
         disputed = np.array([c in self.disputes for c in cpras], dtype=bool)
+        unnamed = np.flatnonzero(disputed & ~named)
+        if len(unnamed):
+            raise UnreadableDbsnpRsids(
+                f"{self.path}: {cpras[int(unnamed[0])]} is listed disputed but the table "
+                "names it with no rsid: a disputed CPRA is named by its lowest (ADR 0110 §1)"
+            )
         return RsidLookup(rsid, named, disputed)
 
     def _find_snvs(
@@ -1336,6 +1362,10 @@ def _finish(
         for build, rsid in result["build_max_rsid"].items():
             build_max[build] = max(build_max[build], rsid)
     return {
+        "disputes": {
+            "resolved": tally.counts["disputes.resolved"],
+            "rsids_dropped": tally.counts["disputes.rsids_dropped"],
+        },
         "rows": {
             **rows,
             "merged_pairs": int(len(merged)),

@@ -104,13 +104,14 @@ def test_a_besd_build_stamps_0_4_0_and_uses_dbsnp_names(besd: Path, genome: Path
     assert not {n for n in names if "alid" in n}
     assert names.isdisjoint({"variant_rsid_bytes.npy", "variant_rsid_rows.npy"})
     assert manifest["provenance"]["dbsnp"]["variants"] == {
-        "named": 1, "absent": 1, "disputed": 1,
+        "named": 2, "absent": 1, "disputed": 0,
     }
     with open_release(besd).query() as query:
         current = query.variants(["rs14"])
         with pytest.warns(RsidAliasWarning, match="identifier=rs101 rsid=rs14"):
             assert query.variants(["rs101"]) == current
-        assert query.variants(["rs1", "rs2", "rs4", "rs12", "rs13"]) == {}
+        assert [r["rsid"] for r in query.variants(["rs12"]).values()] == ["rs12"]
+        assert query.variants(["rs1", "rs2", "rs4", "rs13"]) == {}
     assert [(row["cpra"], row["rsid"]) for row in current.values()] == [
         ("1:100013:C:T", "rs14"),
     ]

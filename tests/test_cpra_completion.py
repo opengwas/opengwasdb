@@ -234,7 +234,7 @@ def test_a_panel_indel_respelt_is_the_sources_variant_not_imputed_beside_it(
     assert [row[7] for row in rows if row[5] in _IMPUTED] == [".", "."]
     names = {row[5]: row[6] for row in rows}
     assert names["1:100003:T:C"] == "rs10"
-    assert names["1:100011:C:T"] == "."
+    assert names["1:100011:C:T"] == "rs12"  # rs12 and rs13: the lowest names it
     assert names["1:100016:A:G"] == "rs16"
     assert names["1:100021:A:G"] == "."
 
@@ -273,8 +273,8 @@ def test_the_completed_release_passes_full_validation_and_reads_new_alias(
     assert not result.failed(), result.errors
     assert "variant_table.rsid_dbsnp" not in result.skipped
     observed, finished = [_manifest(store)["provenance"]["dbsnp"] for store in (source, completed)]
-    assert observed["variants"] == {"named": 2, "absent": 3, "disputed": 1}
-    assert finished["variants"] == {"named": 3, "absent": 4, "disputed": 1}
+    assert observed["variants"] == {"named": 3, "absent": 3, "disputed": 0}
+    assert finished["variants"] == {"named": 4, "absent": 4, "disputed": 0}
     assert (observed["aliases"], finished["aliases"]) == (2, 3)
     with open_release(completed).query() as query:
         with pytest.warns(RsidAliasWarning, match="identifier=rs116 rsid=rs16"):

@@ -64,7 +64,8 @@ def inputs(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path, 
     panel = work / "panel.txt"
     panel.write_text(CPRA_MARKER + "\n".join(_CPRAS[:3]) + "\n", encoding="utf-8")
     found = DbsnpRsids(table).lookup(_CPRAS)
-    assert found.rsid.tolist() == [10, 10, 0, 0]
+    # 1:100011:C:T is given rs12 and rs13: the lowest names it (ADR 0110 §1).
+    assert found.rsid.tolist() == [10, 10, 0, 12]
     assert found.disputed.tolist() == [False, False, False, True]
     return genome, manifest, panel, table
 
@@ -105,10 +106,10 @@ def test_hybrid_writes_names_from_derived_dbsnp_on_shared_axis(
     with gzip.open(target / "variants.tsv.gz", "rt", encoding="utf-8") as stream:
         rows = [line.rstrip("\n").split("\t") for line in stream][1:]
     assert [row[5] for row in rows] == _CPRAS
-    assert [row[6] for row in rows] == ["rs10", "rs10", ".", "."]
+    assert [row[6] for row in rows] == ["rs10", "rs10", ".", "rs12"]
     sidecars = {
-        RSID_INDEX_FILES[0]: ("<u4", [10, 10]),
-        RSID_INDEX_FILES[1]: ("<i4", [0, 1]),
+        RSID_INDEX_FILES[0]: ("<u4", [10, 10, 12]),
+        RSID_INDEX_FILES[1]: ("<i4", [0, 1, 3]),
         RSID_ALIAS_FILES[0]: ("<u4", [100]),
         RSID_ALIAS_FILES[1]: ("<u4", [10]),
     }
@@ -121,7 +122,7 @@ def test_hybrid_writes_names_from_derived_dbsnp_on_shared_axis(
     recorded = metadata["provenance"]["dbsnp"]
     assert recorded["build"] == "157"
     assert recorded["reference"] == "GRCh38.p14"
-    assert recorded["variants"] == {"named": 2, "absent": 1, "disputed": 1}
+    assert recorded["variants"] == {"named": 3, "absent": 1, "disputed": 0}
     assert recorded["aliases"] == 1
     reference = metadata["cpra_normal_form"]["sequence"]
     assert recorded["table"]["sequence_digest"] == reference["digest"]
@@ -135,7 +136,10 @@ def test_hybrid_writes_names_from_derived_dbsnp_on_shared_axis(
         direct = query.variants(["rs10"])
         with pytest.warns(RsidAliasWarning, match="identifier=rs100 rsid=rs10"):
             alias = query.variants(["rs100"])
-        assert query.variants(["rs12", "rs13", "rs14", "rs101", "rs900", "rs902"]) == {}
+        disputed = query.variants(["rs12"])
+        # rs13, dropped at the CPRA rs12 names, is no name and no alias: it finds nothing.
+        assert query.variants(["rs13", "rs14", "rs101", "rs900", "rs902"]) == {}
+    assert [(row["cpra"], row["rsid"]) for row in disputed.values()] == [(_CPRAS[3], "rs12")]
     assert alias == direct
     assert [(row["cpra"], row["rsid"]) for row in direct.values()] == [
         (key, "rs10") for key in _CPRAS[:2]
@@ -246,7 +250,7 @@ def test_resuming_hybrid_checks_table_bytes_before_adopting_the_stage(
     result = CliRunner().invoke(app, [*args, "--resume"])
     assert result.exit_code == 0, (result.output, result.exception)
     named = _manifest(target)["provenance"]["dbsnp"]["variants"]
-    assert named == {"named": 2, "absent": 1, "disputed": 1}
+    assert named == {"named": 3, "absent": 1, "disputed": 0}
     assert not checkpoint.exists()
 
 

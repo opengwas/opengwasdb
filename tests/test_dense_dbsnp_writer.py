@@ -43,7 +43,7 @@ def test_dense_build_refuses_incompatible_dbsnp_before_reading_sources(
     assert list(dst.iterdir()) == [marker] and marker.read_bytes() == b"keep the original"
 
 
-def test_tsv_cli_writes_dbsnp_names_and_does_not_publish_disputes(tmp_path: Path) -> None:
+def test_tsv_cli_writes_dbsnp_names_and_names_a_dispute_by_its_lowest(tmp_path: Path) -> None:
     genome = primary_genome(tmp_path / "genome.bytes")
     table = study_dbsnp(genome)
     dst = tmp_path / "dense"
@@ -56,12 +56,13 @@ def test_tsv_cli_writes_dbsnp_names_and_does_not_publish_disputes(tmp_path: Path
     assert result.exit_code == 0, (result.output, result.exception)
     release = open_release(dst)
     assert release.manifest.provenance["dbsnp"]["variants"] == {
-        "named": 2, "absent": 2, "disputed": 1,
+        "named": 3, "absent": 2, "disputed": 0,
     }
     with release.query() as query:
         with pytest.warns(RsidAliasWarning, match="identifier=rs100 rsid=rs10"):
             assert list(query.variants(["rs100"]).values())[0]["cpra"] == "1:100003:T:C"
-        assert not query.variants(["rs12", "rs13"])
+        assert [r["rsid"] for r in query.variants(["rs12"]).values()] == ["rs12"]
+        assert not query.variants(["rs13"])
     verdict = validate_store(dst, byte_genome=genome, dbsnp=table)
     assert verdict.ok, verdict.errors
     assert "variant_table.rsid_dbsnp" not in verdict.skipped

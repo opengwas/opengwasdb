@@ -303,7 +303,7 @@ def test_catalogue_cli_builds_a_named_cpra_release(tmp_path: Path) -> None:
     release = open_release(out)
     assert release.manifest.format_version == "0.4.0"
     assert release.manifest.provenance["dbsnp"]["variants"] == {
-        "named": 1, "absent": 1, "disputed": 1,
+        "named": 2, "absent": 1, "disputed": 0,
     }
     with release.query() as query:
         assert {row["cpra"]: row["rsid"] for row in query.variants(["rs10"]).values()} == {

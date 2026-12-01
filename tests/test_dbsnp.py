@@ -43,13 +43,15 @@ RECORDS_1 = [
     (3, "rs10", "G", "A,C", "150"),  # multi-allelic SNV: two rows
     (3, "rs41", "GC", "G", "151"),  # an indel already in normal form
     (4, "rs11", "C", "T", "150"),
+    (4, "rs21", "C", "A", "156"),  # rs21 alone names 1:4:C:A, though dropped at 1:15:G:T
     (5, "rs60", "G", "T", "152"),  # the genome carries A: ref_mismatch
     (7, "rs40", "ACA", "A", "153"),  # CA deleted from CACACA, right-shifted: respelt
     (12, "rs61", "C", "T", "153"),  # the genome carries N: off_sequence
     (13, "rs50", "AC", "A,ACC", "154"),  # split: AC/ACC trims to A/AC
     (13, "rs51", "AC", "A", "155"),  # 1:13:AC:A given rs50 and rs51: a dispute
     (15, "rs20", "G", "T", "156"),
-    (15, "rs21", "G", "T", "156"),  # 1:15:G:T given rs20 and rs21: a dispute
+    (15, "rs25", "G", "T", "157"),
+    (15, "rs21", "G", "T", "156"),  # 1:15:G:T given rs20, rs21 and rs25: named rs20
     (16, "rs30", "T", "A", "157"),
     (16, "rs30", "T", "A", "157"),  # the same name twice: collapsed
     (17, "rs62", "A", ".", "."),  # no ALT
@@ -64,13 +66,19 @@ FORMED = {
     "1:3:G:C": 10,
     "1:3:GC:G": 41,
     "1:4:C:T": 11,
+    "1:4:C:A": 21,  # rs21's own CPRA, though rs21 is dropped at 1:15:G:T
     "1:3:GCA:G": 40,  # respelt from 1:7:ACA:A
     "1:13:A:AC": 50,  # respelt from 1:13:AC:ACC
     "1:16:T:A": 30,
     "1:19:A:T": 64,  # respelt from 1:19:AA:TA
     "2:2:C:G": 80,
+    "1:13:AC:A": 50,  # disputed: the lowest of rs50 and rs51
+    "1:15:G:T": 20,  # disputed: the lowest of rs20, rs21 and rs25
 }
-DISPUTED = {"1:15:G:T": "rs20,rs21", "1:13:AC:A": "rs50,rs51"}
+#: Each disputed CPRA's rsids, and the one that names it: the lowest (ADR 0110 §1).
+DISPUTED = {"1:15:G:T": ("rs20,rs21,rs25", "rs20"), "1:13:AC:A": ("rs50,rs51", "rs50")}
+#: Live rsids dropped at a disputed CPRA that name no CPRA of their own.
+DROPPED = {25, 51}
 
 
 @pytest.fixture
@@ -130,6 +138,7 @@ MERGES = [
     {"refsnp_id": "1000", "into": ["11"], "older": ["900", "1100"]},  # 1100 → 1000 → 11
     {"refsnp_id": "10", "into": ["11"]},  # 10 is live in the VCF: a name, not an alias
     {"refsnp_id": "1200", "into": ["99999"]},  # 99999 names no CPRA
+    {"refsnp_id": "1300", "into": ["20"]},  # into rs20, which names a disputed CPRA
 ]
 
 
@@ -193,14 +202,15 @@ def test_the_planted_rows_reach_the_derivation(genome: ByteGenome) -> None:
     assert genome.fetch("1", 11, 12) == "N"
     assert genome.fetch("1", 4, 5) == "A"  # rs60 declares G here
     assert to_cpra("1", 7, "ACA", "A", sequence=genome, declared_ref="a1").cpra == "1:3:GCA:G"
-    assert sum(len(r[3].split(",")) for r in RECORDS_1) == 17
+    assert sum(len(r[3].split(",")) for r in RECORDS_1) == 19
+    assert [r[1] for r in RECORDS_1 if r[0] == 15] == ["rs20", "rs25", "rs21"]
 
 
-def test_derive_contig_splits_drops_withholds_and_counts(genome: ByteGenome) -> None:
+def test_derive_contig_splits_drops_names_disputes_and_counts(genome: ByteGenome) -> None:
     table = dbsnp.derive_contig("1", [_line(r) for r in RECORDS_1], genome)
     counts = table.tally.counts
     assert counts["records"] == len(RECORDS_1)
-    assert counts["rows"] == 17
+    assert counts["rows"] == 19
     assert counts["not_formed.ref_mismatch"] == 1
     assert counts["not_formed.off_sequence"] == 1
     assert counts["not_formed.alt_missing"] == 1
@@ -208,11 +218,17 @@ def test_derive_contig_splits_drops_withholds_and_counts(genome: ByteGenome) -> 
     assert counts["respelt.shifted"] == 1
     assert counts["respelt.split_trimmed"] == 1
     assert counts["respelt.trimmed"] == 1
-    assert counts["disputes"] == 2
+    assert counts["disputes.resolved"] == 2
+    assert counts["disputes.rsids_dropped"] == 3
     assert counts["duplicates_collapsed"] == 1
-    assert {line.split("\t")[0]: line.split("\t")[1] for line in table.disputes} == DISPUTED
+    listed = {cpra: (names, chosen) for cpra, names, chosen in map(_fields, table.disputes)}
+    assert listed == DISPUTED
     assert any(line.startswith("shifted\t1:7:ACA:A\t1:3:GCA:G\trs40") for line in table.respelt)
     assert set(table.seen_rsids.tolist()) >= {10, 20, 21, 60, 61, 62, 63}
+
+
+def _fields(line: str) -> tuple[str, ...]:
+    return tuple(line.split("\t"))
 
 
 def test_the_snv_verdicts_are_to_cpras(genome: ByteGenome) -> None:
@@ -262,7 +278,7 @@ def test_an_alias_is_dropped_when_its_rsid_is_live_or_its_current_names_nothing(
     merged, current = resolve_merges(merged, target, tally)
     assert {10, 1200} <= set(merged.tolist())
     live = np.array(sorted({10, 11, 20, 21}), dtype=np.uint32)
-    named = np.array([10, 11], dtype=np.uint32)
+    named = np.array([10, 11, 20], dtype=np.uint32)
     merged, current = keep_resolvable_merges(merged, current, live=live, named=named, tally=tally)
     assert 10 not in merged.tolist() and 1200 not in merged.tolist()
     assert tally.counts["dropped.merged_rsid_live"] == 1
@@ -283,7 +299,7 @@ def test_the_derived_table_is_sorted_and_finds_each_planted_cpra(
     table = DbsnpRsids(output)
     assert np.all(np.diff(table.snv_key.astype(np.int64)) > 0)
     # 1:4:C:G and 1:3:GC:T share a site and REF with a row the table holds, not its ALT
-    asked = [*FORMED, *DISPUTED, "1:4:C:G", "1:3:GC:T", "1:3:GC:GT", "1:5:A:T", "1:7:ACA:A"]
+    asked = [*FORMED, "1:4:C:G", "1:3:GC:T", "1:3:GC:GT", "1:5:A:T", "1:7:ACA:A"]
     assert {"1:4:C:T", "1:3:GC:G"} <= set(FORMED)
     found = table.lookup(asked)
     for i, cpra in enumerate(asked):
@@ -293,6 +309,9 @@ def test_the_derived_table_is_sorted_and_finds_each_planted_cpra(
             assert int(found.rsid[i]) == expected, cpra
         assert bool(found.disputed[i]) == (cpra in DISPUTED), cpra
     assert 70 not in {int(r) for r in found.rsid}  # the unplaced contig's row
+    # A dropped rsid is no name and no alias: an rsid query finds nothing for it.
+    held = {*table.snv_rsid.tolist(), *table.other_rsid.tolist(), *table.merged_rsid.tolist()}
+    assert {20, 21, 50} <= held and not DROPPED & held
     provenance = table.provenance
     assert provenance["byte_genome"]["sequence_digest"] == ByteGenome.open(genome_path).digest()
     assert provenance["dbsnp"]["dbSNP_BUILD_ID"] == "157"
@@ -301,10 +320,14 @@ def test_the_derived_table_is_sorted_and_finds_each_planted_cpra(
     assert provenance["excluded_contigs"]["records_by_contig"] == {"NT_187361.1": 1}
     assert provenance["opengwasdb_commit"] == "abc123"
     assert provenance["rows"]["snv_rows"] + provenance["rows"]["other_rows"] == len(FORMED)
+    assert provenance["disputes"] == {"resolved": 2, "rsids_dropped": 3}
+    with gzip.open(output / dbsnp.DISPUTES, "rt") as stream:
+        assert {line.split("\t")[0]: tuple(line.rstrip("\n").split("\t")[1:])
+                for line in stream} == DISPUTED
     assert provenance["max_rsid_by_dbsnp_build"]["157"] == 80
     assert dict(
         zip(table.merged_rsid.tolist(), table.merged_current_rsid.tolist(), strict=True)
-    ) == {100: 11, 200: 11, 1000: 11, 1100: 11}
+    ) == {100: 11, 200: 11, 1000: 11, 1100: 11, 1300: 20}
     with gzip.open(output / dbsnp.NOT_FORMED, "rt") as stream:
         assert len(stream.readlines()) == 4
     with pytest.raises(FileExistsError):
@@ -331,13 +354,14 @@ def test_the_alias_index_keeps_pairs_whose_current_rsid_the_store_holds() -> Non
     assert kept_merged.tolist() == [5, 9] and kept_current.tolist() == [30, 30]
 
 
-def test_collapse_withholds_a_key_given_two_rsids() -> None:
-    keys = np.array([3, 1, 2, 1, 2], dtype=np.uint64)
-    rsids = np.array([7, 5, 6, 5, 8], dtype=np.uint32)
+def test_collapse_names_a_key_given_several_rsids_by_the_lowest() -> None:
+    """Key 2 is given rs9, rs6 and rs8: rs6 names it. rs8, dropped there, alone names key 4."""
+    keys = np.array([3, 1, 2, 1, 2, 2, 4], dtype=np.uint64)
+    rsids = np.array([7, 5, 9, 5, 6, 8, 8], dtype=np.uint32)
     tally = Tally()
     kept, names, disputed = dbsnp.collapse(keys, rsids, tally)
-    assert kept.tolist() == [1, 3] and names.tolist() == [5, 7]
-    assert disputed == [(2, [6, 8])]
+    assert kept.tolist() == [1, 2, 3, 4] and names.tolist() == [5, 6, 7, 8]
+    assert disputed == [(2, [6, 8, 9])]
     assert tally.counts["duplicates_collapsed"] == 1
 
 
@@ -362,7 +386,7 @@ def test_the_cli_derives_once_and_refuses_to_overwrite(
     first = CliRunner().invoke(app, args)
     assert first.exit_code == 0, first.output
     summary = json.loads(first.stdout)
-    assert summary["disputes"] == 2
+    assert summary["disputes"] == {"resolved": 2, "rsids_dropped": 3}
     assert summary["rows"]["snv_rows"] + summary["rows"]["other_rows"] == len(FORMED)
     provenance = DbsnpRsids(tmp_path / "out").provenance
     assert provenance["command"].startswith("opengwasdb derive-dbsnp-rsids ")
@@ -539,6 +563,38 @@ def test_a_table_its_lookup_would_misread_refuses_to_open(
         DbsnpRsids(path)
 
 
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        ("1:15:G:T\trs20,rs21,rs25", "does not name the lowest"),  # a v3 table's line
+        ("1:15:G:T\trs20,rs21,rs25\trs21", "does not name the lowest"),
+    ],
+    ids=["no-chosen-rsid", "not-the-lowest"],
+)
+def test_a_dispute_not_named_by_its_lowest_rsid_refuses_to_open(
+    tmp_path: Path, vcf: Path, genome_path: Path, line: str, message: str
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path)
+    with gzip.open(path / dbsnp.DISPUTES, "rt") as stream:
+        listed = stream.read().splitlines()
+    assert "1:15:G:T\trs20,rs21,rs25\trs20" in listed
+    with gzip.open(path / dbsnp.DISPUTES, "wt") as stream:
+        stream.write("".join(f"{x if not x.startswith('1:15:G:T') else line}\n" for x in listed))
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=message):
+        DbsnpRsids(path)
+
+
+def test_a_disputed_cpra_the_table_does_not_name_is_refused_at_lookup(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path)
+    assert not DbsnpRsids(path).lookup(["1:4:C:G"]).named[0]
+    with gzip.open(path / dbsnp.DISPUTES, "at") as stream:
+        stream.write("1:4:C:G\trs7,rs8\trs7\n")
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match="1:4:C:G is listed disputed"):
+        DbsnpRsids(path).lookup(["1:4:C:G"])
+
+
 def test_a_site_whose_alleles_are_out_of_order_refuses_to_open(
     tmp_path: Path, vcf: Path, genome_path: Path
 ) -> None:
@@ -672,7 +728,7 @@ def test_snvs_are_settled_by_to_cpra_snvs_in_bounded_calls(
     lines = [_line(r) for r in RECORDS_1]
     whole = dbsnp.derive_contig("1", lines, genome)
     snvs = [(r[2], a) for r in RECORDS_1 for a in r[3].split(",") if len(r[2]) == len(a) == 1]
-    assert sum(calls) == sum(1 for _ref, alt in snvs if alt != ".") == 9
+    assert sum(calls) == sum(1 for _ref, alt in snvs if alt != ".") == 11
     monkeypatch.setattr(dbsnp, "_SNV_CHUNK", 2)
     calls.clear()
     chunked = dbsnp.derive_contig("1", lines, genome)

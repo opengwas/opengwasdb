@@ -649,9 +649,17 @@ other. It replaces 0.3.0's harvest of the sources' names and its 24-byte string 
   takes its rsid; one it does not hold has **no rsid**. A source's name (a GWAS-VCF
   `ID`, a Column Map's `rsid`, FinnGen's `rsids`) and a Variant Reference's are never
   read for it: one rule, and no name that is not dbSNP's.
-- **A dispute.** A CPRA dbSNP gives two current rsids names no variant. The table
-  withholds it and lists it; the variant has no rsid, and the build counts it
-  (`provenance.dbsnp.variants.disputed`, below).
+- **A dispute.** A CPRA dbSNP gives two or more current rsids is named by the
+  **lowest** rs number (ADR 0110 §1, amended 1 Dec 2026). The others are dropped at
+  that CPRA: they are not aliases, and an rsid query finds nothing for them. The rule
+  is per CPRA, so an rsid dropped at one CPRA still names any other CPRA it alone
+  names. The table lists every dispute in `disputes.tsv.gz`, one line per CPRA: the
+  CPRA, its rsids sorted and comma-joined, and the one chosen; `provenance.json`
+  counts them (`disputes.resolved`, the CPRAs, and `disputes.rsids_dropped`). A table
+  whose list names no chosen rsid, or one other than the lowest, was derived under
+  the rule this one replaced (disputes withheld) and is refused when opened; so is a
+  lookup of a listed CPRA the table does not name. No variant is left unnamed by a
+  dispute, so `provenance.dbsnp.variants.disputed` (below) is 0.
 - **One dbSNP release per release.** Every build that writes 0.4.0, and every
   `complete-*`, MUST be given the table, and MUST refuse to run without it before
   reading a source, naming the option. Each MUST refuse a table whose provenance names
@@ -728,7 +736,7 @@ Genome (§2). An object of exactly seven keys, none `null`:
 | `vcf` | object: `name` (the file's name, `"GCF_000001405.40.gz"`), `bytes` (integer), `md5` and `sha256` (lower-case hex) |
 | `merged` | object: the same four keys for `refsnp-merged.json.bz2` |
 | `table` | object: `format` (`"opengwasdb-dbsnp-rsids"`), `format_version` (integer, `1`) and `sequence_digest`, equal to `cpra_normal_form.sequence.digest` |
-| `variants` | object: `named`, `absent` and `disputed`, integers of at least `0` summing to the release's variant count; `named` is the rsid index's length |
+| `variants` | object: `named`, `absent` and `disputed`, integers of at least `0` summing to the release's variant count; `named` is the rsid index's length, and `disputed` counts variants a dispute left unnamed, which naming a dispute by its lowest rsid makes 0 |
 | `aliases` | integer: the alias index's length |
 
 A Hybrid declares it in its root manifest; its Dense Component, which carries no
@@ -4088,7 +4096,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `variant_table.source_cpra` | release | fold | a release whose manifest records a lift has at least one row with a `source_cpra`, as `variant_table.source_alid` requires of 0.3.0; and a release whose manifest records no lift has no state-2 row, since a GRCh38 source's row names its own CPRA (§4.0). In place of `variant_table.source_alid` |
 | `variant_table.ref_alt` | release | check | runs only when `validate --byte-genome PATH` names a Byte Genome whose computed sequence digest is the release's `cpra_normal_form.sequence.digest`; one with another digest fails the rule, naming both; without one it is recorded as not run, which is not a pass. For a sample of rows drawn with the run's fidelity seed (`validate --fidelity-seed`; every row of a release of up to 1,000,000, else 1,000,000), each row's REF is the bases the sequence carries at its position. Witnesses `ref_mismatch`, `allele_not_reference`, `indel_reference_mismatch` and `lift_reference_mismatch` |
 | `variant_table.indel_left_aligned` | release | check | runs exactly when `variant_table.ref_alt` runs, after it. For a sample of indel rows drawn with the same seed (every indel row of a release of up to 100,000, else 100,000), `normalise_indel` returns each row's CPRA unchanged: no indel can shift further left |
-| `variant_table.rsid_dbsnp` | release | check | runs only when `validate --dbsnp PATH` names a derived table whose `vcf` and `merged` SHA-256s and sequence digest are `provenance.dbsnp`'s; another table fails the rule, naming both; without one it is recorded as not run, which is not a pass. For a sample of rows drawn with the run's fidelity seed (every row of a release of up to 1,000,000, else 1,000,000), each row's rsid is the table's for its CPRA, and none where the table holds none or withholds it; and the alias index is exactly the table's pairs whose current rsid is in the rsid index. Witnesses a name that is not dbSNP's |
+| `variant_table.rsid_dbsnp` | release | check | runs only when `validate --dbsnp PATH` names a derived table whose `vcf` and `merged` SHA-256s and sequence digest are `provenance.dbsnp`'s; another table fails the rule, naming both; without one it is recorded as not run, which is not a pass. For a sample of rows drawn with the run's fidelity seed (every row of a release of up to 1,000,000, else 1,000,000), each row's rsid is the table's for its CPRA (a disputed CPRA's lowest), and none where the table holds none; and the alias index is exactly the table's pairs whose current rsid is in the rsid index. Witnesses a name that is not dbSNP's |
 | `variant_table.collisions_recorded` | release | check | where `provenance.build_inputs.source_alid_collisions` is recorded (or a record file is held), the entry is counts and its files agree with it: `<u4`, strictly ascending rows of the axis, each collided row one the `source_alid` sidecar names none for; the known-rows file exactly where `kept_unknown`; read a bounded chunk of rows at a time (§2c) |
 | `sqlite.variant_aliases` | release | check | every alias names a variant the table holds; skipped where there is no alias table; not judged on a 0.3.0 release, which carries none |
 | `analyses.readable` | release | check | `analyses.tsv` parses |

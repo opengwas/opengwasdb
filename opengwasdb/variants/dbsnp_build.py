@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -93,6 +93,15 @@ def _require_source_identity(
             )
 
 
+class AxisNames(NamedTuple):
+    """dbSNP's rs number for each row of an axis (0 where the table names none), and how
+    many rows were named by the lowest of several rsids dbSNP gives their CPRA (ADR 0110
+    §1). The derived table withholds no CPRA, so no row is left unnamed by a dispute."""
+
+    rsids: npt.NDArray[np.uint32]
+    named_by_lowest: int
+
+
 @dataclass(frozen=True)
 class BuildDbsnp:
     """A derived dbSNP table already checked against the writer's Byte Genome."""
@@ -118,27 +127,23 @@ class BuildDbsnp:
             _require_source_identity(source_provenance, identity, resource)
         return cls(table, identity)
 
-    def lookup(self, cpras: Sequence[str]) -> tuple[npt.NDArray[np.uint32], int]:
-        """Row-ordered rs numbers (zero for unnamed rows) and the dispute count."""
+    def lookup(self, cpras: Sequence[str]) -> AxisNames:
+        """Row-ordered rs numbers (zero for unnamed rows) and how many rows the lowest of
+        several rsids named; the table refuses a disputed CPRA it does not name."""
         rsids = np.empty(len(cpras), dtype=dbsnp.RSID_DTYPE)
-        disputed = 0
+        named_by_lowest = 0
         for start in range(0, len(cpras), _LOOKUP_ROWS):
             stop = min(start + _LOOKUP_ROWS, len(cpras))
-            window = cpras[start:stop]
-            found = self.table.lookup(window)
-            conflicts = np.flatnonzero(found.named & found.disputed)
-            if len(conflicts):
-                raise dbsnp.DbsnpError(
-                    f"{self.table.path}: {window[int(conflicts[0])]} is both named and disputed"
-                )
+            found = self.table.lookup(cpras[start:stop])
             rsids[start:stop] = found.rsid
-            disputed += int(found.disputed.sum())
-        return rsids, disputed
+            named_by_lowest += int(found.disputed.sum())
+        return AxisNames(rsids, named_by_lowest)
 
-    def write_indexes(
-        self, store: Path, rsids: npt.NDArray[np.uint32], disputed: int
-    ) -> dict[str, Any]:
-        """Write the canonical and alias indexes and return manifest provenance."""
+    def write_indexes(self, store: Path, rsids: npt.NDArray[np.uint32]) -> dict[str, Any]:
+        """Write the canonical and alias indexes and return manifest provenance.
+
+        ``variants.disputed`` counts rows a dispute left unnamed (spec §4.0), which a table
+        that names every disputed CPRA by its lowest rsid never does: it is 0."""
         numbers, rows = dbsnp.rsid_index(rsids, rsids != 0)
         merged, current = dbsnp.alias_index(
             self.table.merged_rsid, self.table.merged_current_rsid, numbers
@@ -152,8 +157,7 @@ class BuildDbsnp:
         return {
             **self.identity,
             "variants": {
-                "named": len(numbers), "absent": len(rsids) - len(numbers) - disputed,
-                "disputed": disputed,
+                "named": len(numbers), "absent": len(rsids) - len(numbers), "disputed": 0,
             },
             "aliases": len(merged),
         }

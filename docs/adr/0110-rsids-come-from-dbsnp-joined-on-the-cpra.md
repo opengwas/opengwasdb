@@ -38,9 +38,28 @@ md5 `5d9c56c9b8c3412eb0195a63f12e1ebf`), downloaded with the owner's approval in
   is split, one row per ALT, and each ALT meets the CPRA it forms.
 - **A variant dbSNP does not name has no rsid.** A source's own name is never used:
   one rule, and no name that is not `rs` and dbSNP's.
-- **A dispute is withheld and counted.** A CPRA dbSNP gives two current rsids names no
-  variant: the derived table withholds it and lists it, and a build counts the
-  variants it leaves unnamed (`provenance.dbsnp.variants.disputed`).
+- **A dispute is named by its lowest rsid** (amended 1 Dec 2026; the owner's ruling on
+  [#367](https://github.com/opengwas/opengwasdb/issues/367) and
+  [#541](https://github.com/opengwas/opengwasdb/issues/541)). A CPRA dbSNP gives two or
+  more current rsids is named by the lowest rs number; the others are **dropped**,
+  are not aliases, and find nothing. The rule is per CPRA: an rsid dropped at one CPRA
+  still names any other CPRA it alone names. A merged rsid still resolves through the
+  alias index (§3). The derived table lists every dispute, with its rsids and the one
+  chosen, and counts the CPRAs resolved and the rsids dropped.
+
+  *Why.* As first accepted, a dispute was withheld: the table named no variant at the
+  CPRA, so in dbSNP 157 103,843 CPRAs (170,523 rsids) had no name, rs9630785
+  (`18:45983506:G:A`) and rs6603786 (`1:1252613:C:G`) among them. None of the 170,523
+  is in dbSNP's merge list (each is a live VCF record, and the derivation found
+  `dropped.merged_rsid_live: 0`), so §3's merge chains do not reach them. Most are a
+  long-established rsid beside duplicates dbSNP build 155 minted: 67,614 of the
+  103,843 have exactly one rsid below rs1,500,000,000. The lowest is that rsid.
+
+  *Consequence.* A table derived under the first rule (`cpra-rsids-v3`, whose
+  `disputes.tsv.gz` lines name no chosen rsid) refuses to open. The directory names
+  `-v3` and `-v4` are derivation labels, not format versions: both declare
+  `opengwasdb-dbsnp-rsids` format version 1 until the version a Store records for its
+  table can move (#541).
 - **The dbSNP release is a recorded build input**, like the Byte Genome: every 0.4.0
   build and Reference Completion is given one derived table (`--dbsnp PATH`), refuses
   to run without it, refuses one formed against another sequence, and each 0.4.0
