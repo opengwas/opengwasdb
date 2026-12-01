@@ -10,6 +10,7 @@ value is read back by plink2's own `--export A`, not by the engine's reader.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -148,6 +149,7 @@ def test_a_male_s_non_par_heterozygote_drops_its_site_and_is_recorded(tmp_path: 
             {"id": "X:3000000:A:G", "iids": ["M1"]},
             {"id": "X:3000200:A:G", "iids": ["M1", "M2"]},
         ],
+        "samples_sha256": hashlib.sha256(b"F1\nF2\nM1\nM2\n").hexdigest(),
     }
 
 

@@ -121,6 +121,22 @@ class Conversion(TypedDict):
     samples_sha256: str
 
 
+class XDrops(TypedDict):
+    """What an X fileset's conversion dropped (`ld.build.conversion.convert_x`; ld-store §7),
+    held in `Ploidy.conversions` beside the Y and MT `Conversion`s: the non-PAR X variants at
+    which a kept male is heterozygous are dropped, each recorded (ADR 0109, owner ruling of 1
+    December 2026). Counts and hashes only, never a sample identifier: the `dropped` count, the
+    SHA-256 of the dropped variants' IDs (`sites_sha256`, one per line in the record's order,
+    with a final newline) and the SHA-256 of the kept samples they were found among
+    (`samples_sha256`, as `panel.samples_sha256`)."""
+
+    chromosome: str
+    rule: str
+    dropped: int
+    sites_sha256: str
+    samples_sha256: str
+
+
 class PcCheckFrom(TypedDict):
     """`adjustment.pc_check_from`: the Store whose passed PC Check a build of Y or MT alone
     records in place of running one (ADR 0109, D5; owner ruling of 29 November 2026). Written only

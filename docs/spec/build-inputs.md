@@ -138,7 +138,10 @@ A male's heterozygote is set missing while the PARs are split off, so only one o
 P.x2), lists them in `P.x3.exclude`, and the last step is `--merge-par ... --exclude
 P.x3.exclude`: **a non-PAR X variant with a heterozygous male among the kept samples is dropped**
 (owner ruling 1 Dec 2026), every sample stays, and no call is filled. The sites and the males
-that caused them, with the count, are in the record beside the fileset (`conversion.x_male_het_record`; zero when there are none). A call
+that caused them, with the count, are in the record beside the fileset (`conversion.x_male_het_record`; zero when there are none),
+whose count and a hash of the sites reach the built Store's provenance
+(`variant_filters.ploidy.conversions`, ld-store §7); a build of an X fileset with no such record
+is refused, naming the file. A call
 missing in the source stays missing, and the build refuses it (§7). `--merge-par` puts the PARs
 back on `X` with their X positions, so the build never sees a `PAR1`/`PAR2` label (§2).
 

@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+from opengwasdb.ld.build.inputs import Samples, psam_iids
 from opengwasdb.ld.build.record import sha256
 
 #: plink2's shorthand for hg38's PARs (`--split-par`), the bounds `--merge-par` undoes: the
@@ -154,6 +155,7 @@ def convert_x(
             "rule": X_MALE_HET_RULE,
             "dropped": len(sites),
             "sites": [{"id": i, "iids": iids} for i, iids in sites.items()],
+            "samples_sha256": Samples(tuple(psam_iids(Path(f"{out}.psam"), out.name))).sha256(),
         }
         x_male_het_record(out).write_text(json.dumps(record, indent=1) + "\n")
         return record

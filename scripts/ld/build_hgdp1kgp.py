@@ -15,12 +15,17 @@ what each step dropped is in `<prefix>.conversion.json`.
 v2 holds X as three BCFs, PAR1, non-PAR and PAR2; they are concatenated in that order
 (`bcftools concat`) into one X fileset, since a build holds a chromosome in one fileset and keeps
 a PAR variant on X, and converted by `opengwasdb.ld.build.conversion.convert_x` (the PARs split
-off, a male's heterozygote outside them set missing, the PARs merged back onto X) with
+off, a male's heterozygote outside them set missing and its site dropped, the PARs merged back
+onto X) with
 `--update-sex` from `scripts/ld/make_sex_file.py`'s file (`$OPENGWASDB_LD_KEEP/sex.tsv`), since
 the build counts a male's one X copy. v2 has no Y or MT.
 An autosome's command is `opengwasdb.ld.build.conversion.conversion_args`, build-inputs §3's;
 X is converted in three plink2 steps (`conversion.x_steps`: `--split-par hg38`, then
-`--set-invalid-haploid-missing`, then `--merge-par`). Each runs with the panel's unrelated keep
+`--set-invalid-haploid-missing`, then `--merge-par --exclude` the sites `convert_x` found a male
+heterozygous at, between two `--missing` counts that find them): a non-PAR X variant with a
+heterozygous male among the kept samples is dropped, every sample stays, and each drop is recorded
+in `<prefix>.x-male-het.json` (ADR 0109, owner ruling 1 Dec 2026), which the build carries into the
+Store's provenance (`variant_filters.ploidy.conversions`). Each runs with the panel's unrelated keep
 file (§10, ADR 0088 decision 11); this script adds only plink2's threads and memory. A fileset
 is current only when its stamp (`<prefix>.stamp.json`, `conversion.stamp_matches`) records
 today's commands (every X step), source checksum, keep file hash and plink2 version. The stamp

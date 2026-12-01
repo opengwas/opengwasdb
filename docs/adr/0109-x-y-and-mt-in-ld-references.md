@@ -202,7 +202,10 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
      count, to `<fileset>.x-male-het.json`, and the last step carries `--exclude`, so an X
      fileset stamped before this rule is converted again. A male's PAR heterozygote is kept (the
      PARs are diploid), and a call missing in the source is neither dropped nor filled. The
-     record is beside the fileset; it is not yet in the build's provenance.
+     record is beside the fileset, and the build carries its `dropped` count, a hash of the sites
+     and the samples they were found among into the Store's `variant_filters.ploidy.conversions`
+     (the owner's ruling on the same day: a Store lacking sites without saying so is the silent
+     error). A build from an X fileset with no drop record is refused.
 
 4. **Sex** comes from the psam's `SEX` column (1 male, 2 female), read by the psam reader the
    build's IIDs come from (`ld/build/inputs.psam_column`). *Taken in implementation.* It is

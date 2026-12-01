@@ -63,7 +63,7 @@ from ogquery.ld.store.location import frame_source, open_group
 from zarr.core.sync import sync
 from zarr.storage import LocalStore
 
-from opengwasdb.ld.format import MISSING, Conversion, PcCheckFrom, Ploidy, lookup
+from opengwasdb.ld.format import MISSING, Conversion, PcCheckFrom, Ploidy, XDrops, lookup
 from opengwasdb.ld.format.encoding import FAR_BP, NEAR_BP, T_FAR_Q, REncoding, t_far
 from opengwasdb.ld.format.geometry import near_pair_of
 from opengwasdb.ld.format.provenance import VALIDATION_RULES
@@ -213,6 +213,7 @@ def _finding(rule: str, stopped: _Unchecked) -> Finding:
 #: guarded, so a fault in a rule itself still propagates.
 _READ_ERRORS: Final = (RuntimeError, ValueError, TypeError, IndexError, KeyError, OSError)
 
+
 def _is_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -271,7 +272,6 @@ class _Store:
     def index(self) -> layout.IndexNames:
         """Where the key index, its count and its companion are, by the same form."""
         return index_names_of(self.form)
-
 
     def value(self, key: str) -> Any:
         """The provenance value at dotted `key`, or `_Unchecked`."""
@@ -431,6 +431,7 @@ _FAR: Final = _Component("far", "far_partner", "far_code", "far_owner")
 _COMPONENTS: Final = (_FAR,)
 _PARTNERS: Final = _Component("partners", "partner", "code", "row")
 
+
 def _variant_dtypes(keys: KeyColumns) -> dict[str, str]:
     """The variant table's arrays and their dtypes (ld-store §2), named by the store's form."""
     return {
@@ -440,6 +441,7 @@ def _variant_dtypes(keys: KeyColumns) -> dict[str, str]:
         keys.second: "string",
         keys.frequency: "float32",
     }
+
 
 #: The ALID search index's two arrays (ld-store §1, §6; ADR 0096). The keys are bytes, not the
 #: variable-length strings `variants/alid` holds, so a search compares them as they lie.
@@ -933,9 +935,10 @@ _SEXED: Final = frozenset({"X", "Y"})
 
 
 def _conversions_typed(value: object) -> bool:
-    """`conversions`: each fileset's `Conversion`, with exactly its keys."""
+    """`conversions`: each fileset's `Conversion` (Y, MT) or `XDrops` (X), with exactly its keys."""
+    typed = (Conversion.__required_keys__, XDrops.__required_keys__)
     return isinstance(value, dict) and all(
-        isinstance(c, dict) and set(c) == Conversion.__required_keys__ for c in value.values()
+        isinstance(c, dict) and set(c) in typed for c in value.values()
     )
 
 
@@ -994,7 +997,10 @@ def _ploidy_types(ploidy: dict[str, Any], source: object, held: list[str]) -> _P
     if source != "ld_matrix" and _SEXED & set(held):
         yield from _sexes_counted(ploidy)
     if "conversions" in ploidy and not _conversions_typed(ploidy["conversions"]):
-        yield "variant_filters.ploidy.conversions", "not a Conversion per fileset (ld-store §7)"
+        yield (
+            "variant_filters.ploidy.conversions",
+            "not a Conversion or XDrops per fileset (ld-store §7)",
+        )
 
 
 def _sexes_counted(ploidy: dict[str, Any]) -> _Problems:

@@ -695,7 +695,13 @@ pgen's file name, what its conversion did (`opengwasdb.ld.format.Conversion`: th
 then in the rule's order the counts `records`, `not_passing`, `below_mac_across_all_samples`,
 `universe`, `site_cut`, `male_cut`, `uncovered` (MT's samples with no chrM call; null for Y),
 `incomplete` and `below_mac`, the fileset's `variants` and `samples`, and its effective keep's
-`keep_sha256` and `samples_sha256`); counts and hashes only, never a sample identifier. An
+`keep_sha256` and `samples_sha256`); counts and hashes only, never a sample identifier. A build
+from an X fileset records, by its pgen's name, what its conversion dropped
+(`opengwasdb.ld.format.XDrops`: the `chromosome` `"X"`, the `rule`, the `dropped` count of
+non-PAR variants at which a kept male is heterozygous, `sites_sha256`, the SHA-256 of their IDs
+one per line in the record's order, and `samples_sha256`, the kept samples they were found
+among); an X fileset with no drop record (converted before the rule) is refused, naming the
+file, not recorded as zero drops. An
 autosome store has no `ploidy`. A zero-variance variant is dropped with no setting to record, and counted in `variants_dropped`. Biallelic records are the conversion's job, so no filter sees a multi-allelic one. There is no call-rate filter: a build refuses an input with any missing call |
 | `variants_dropped` | object | count per reason a variant passing the filters was dropped: at least `zero_variance` (int); before 0.3.0 also `duplicate_reversed_indel` (`docs/spec/build-inputs.md` §6's rule, from the engine's ADR 0072), and from 0.3.0 a build's `ref_mismatch` and `off_sequence`, the records the Byte Genome refuses, or an import's lift losses by their names (ADR 0111) |
 | `n_variants` | int | rows of `variants/` |
