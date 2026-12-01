@@ -1,18 +1,7 @@
 """Hybrid builds whose Pass 2 and fold meet every case a Routing Key can, and their spills.
 
-`tests/golden/hybrid_pass2_spills.json` holds the spills these builds wrote at
-`0055dd6`, before the fold and the off-reference spill were pinned: Dense
-rows, Overflow rows, the off-reference keys a column spilled, and each column's
-Overflow once the fold had folded the off-reference keys into it. Running this
-module writes the file again:
-
-    pixi run -e dev python tests/hybrid_pass2_fixtures.py
-
-The sources are `pass2_fixtures`' two GWAS-VCF Analyses on GRCh38: until #479
-they were hg19 rows lifted by a two-strand chain, and a lift now refuses an indel
-(ADR 0108 §2). The golden was written again then, by `0055dd6`'s code, and lost
-only the off-reference keys of the two chr5 rows the chain had placed nowhere.
-Three builds route them:
+The sources are `pass2_fixtures`' two GWAS-VCF Analyses on GRCh38. Three builds
+route them:
 
 * ``two_pass`` -- a reference panel of the SNVs, so every indel is Overflow;
 * ``single_pass`` -- a Variant Reference extracted from the first Analysis, so
@@ -23,7 +12,6 @@ Three builds route them:
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -35,8 +23,6 @@ from extraction_fixtures import extract_from_manifest
 
 from opengwasdb.layouts.hybrid import build as hybrid_build
 from opengwasdb.variants.axis import VariantAxis
-
-GOLDEN = Path(__file__).parent / "golden" / "hybrid_pass2_spills.json"
 
 BUILDS = ("two_pass", "single_pass", "single_pass_panel")
 
@@ -127,31 +113,3 @@ def build(directory: Path, which: str) -> Path:
 
 def axis(store: Path) -> list[str]:
     return [variant.alid for variant in VariantAxis(store).all()]
-
-
-def _array(values: np.ndarray) -> dict[str, object]:
-    return {"dtype": str(values.dtype), "values": values.tolist()}
-
-
-def pinned(spills: Spills, alids: list[str]) -> dict[str, object]:
-    """What the golden file records of one build: its axis, and each stage's
-    arrays by column, with their dtypes."""
-    return {
-        "alids": alids,
-        **{
-            stage: {
-                str(col): {name: _array(array) for name, array in arrays.items()}
-                for col, arrays in sorted(columns.items())
-            }
-            for stage, columns in spills.items()
-        },
-    }
-
-
-def _write_golden() -> None:
-    base.write_golden(GOLDEN, BUILDS, build, captured_spills, axis, pinned)
-
-
-if __name__ == "__main__":
-    _write_golden()
-    sys.exit(0)
