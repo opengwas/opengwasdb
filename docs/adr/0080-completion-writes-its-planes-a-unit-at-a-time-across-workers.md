@@ -138,7 +138,7 @@ differ there.
   measured by #322's full-size rebuild.
 - Peak scratch disk falls by the `float32` SE plane and its `int8` copy. At
   every array write the staged planes hold no more than the release they
-  become (`tests/test_completion_band_write.py`). The tiers #200 targets, the
+  become. The tiers #200 targets, the
   block checkpoints and the fill shards, this decision does not change: on
   OGS-00003 the checkpoints are 77.3 bytes per imputed cell at base and 77.5
   at head (#361's checkpoints carry long ALIDs whole), and the fill shards

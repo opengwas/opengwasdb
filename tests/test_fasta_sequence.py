@@ -1,12 +1,16 @@
-"""The engine's FASTA reader, `FastaSequence` (issue #479, ADR 0108 §9; #517).
+"""The engine's FASTA reader, `FastaSequence` (issue #479, ADR 0108 §9; #517), and the
+byte genome derived from it (ADR 0108 §7, §9; ogquery ADR 0003).
 
 The normal form it is read for, `trim_alleles` and `normalise_indel`, moved to ogquery
 (`ogquery.cpra`, opengwas/ogquery#14) with its tests; what stays here is the reader the
-byte genome is derived from: what it holds, what it refuses, and its digest.
+byte genome is derived from: what it holds, what it refuses, and its digest. The engine
+reads the FASTA and ogquery writes the bytes (`write_byte_genome`); the derivation is
+trusted only when the digest computed from the written bytes is the FASTA's.
 """
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -14,7 +18,12 @@ from pathlib import Path
 import pysam
 import pytest
 from ogquery.cpra import ContigNotHeld, PositionOutsideContig
+from ogquery.genome import sidecar_path
+from typer.testing import CliRunner
 
+from opengwasdb.cli.main import app
+from opengwasdb.variants import byte_genome
+from opengwasdb.variants.byte_genome import DerivedDigestMismatch, derive_byte_genome
 from opengwasdb.variants.fasta_sequence import FastaSequence, UnindexedFasta
 
 #: Contig 1, by 1-based position:
@@ -76,21 +85,6 @@ def test_the_digest_is_defined_in_the_adr_in_the_docstrings_words() -> None:
     assert definition in _words(adr.replace("> ", ""))
 
 
-def test_the_digest_is_of_the_sequence_not_the_file(tmp_path: Path) -> None:
-    """The literal is `printf '1\\t8\\t<sha256 GATCAAAA>\\nMT\\t4\\t<sha256 ACGT>\\n' | sha256sum`,
-    computed by the shell: contigs by label in the variant order, each sequence upper-cased."""
-    ucsc = _fasta(
-        tmp_path / "ucsc.fa",
-        ">chr1\nGATC\naaaa\n>chrM\nacgt\n>chr1_KI270706v1_random\nNNNN\n",
-    )
-    renamed = _fasta(tmp_path / "renamed.fa", ">MT\nACGT\n>1\nGATCAAAA\n")
-    changed = _fasta(tmp_path / "changed.fa", ">1\nGATCAAAT\n>MT\nACGT\n")
-    expected = "9290091f6ee828a6013296a1b5c2bb577dcd7aae644c5cfec11677449b97b55f"
-    assert FastaSequence(ucsc).digest() == expected
-    assert FastaSequence(renamed).digest() == expected
-    assert FastaSequence(changed).digest() != expected
-
-
 def test_importing_the_reader_loads_no_htslib() -> None:
     """pysam is imported when a FASTA is opened, not when the module is: the identity
     owner's importers (`ogquery.cpra`, which has no pysam) load none (ADR 0108 §7)."""
@@ -102,3 +96,47 @@ def test_importing_the_reader_loads_no_htslib() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     )
     assert shown.stdout.strip() == "False", shown.stderr
+
+
+#: `printf '1\t8\t<sha256 GATCAAAA>\nMT\t4\t<sha256 ACGT>\n' | sha256sum`, computed by the
+#: shell: the FASTA below's sequence digest.
+DIGEST = "9290091f6ee828a6013296a1b5c2bb577dcd7aae644c5cfec11677449b97b55f"
+
+
+@pytest.fixture
+def fasta(tmp_path: Path) -> Path:
+    # UCSC names, soft-masked, wrapped, and an off-primary contig the genome must not hold.
+    path = tmp_path / "ref.fa"
+    path.write_text(">chr1\nGATC\naaaa\n>chrM\nacgt\n>chr1_KI270706v1_random\nNNNN\n")
+    pysam.faidx(str(path))
+    assert FastaSequence(path).contigs == ("1", "MT")
+    assert FastaSequence(path).digest() == DIGEST
+    return path
+
+
+def test_a_genome_whose_digest_is_not_the_fastas_is_not_published(
+    fasta: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "out" / "ref.bytes"
+    out.parent.mkdir()
+    monkeypatch.setattr(byte_genome.FastaSequence, "digest", lambda self: "0" * 64)
+    with pytest.raises(DerivedDigestMismatch, match=DIGEST):
+        derive_byte_genome(fasta, out, command="c")
+    assert list(out.parent.iterdir()) == []
+
+
+def test_the_command_derives_and_reports_the_digest(fasta: Path, tmp_path: Path) -> None:
+    out = tmp_path / "ref.bytes"
+    result = CliRunner().invoke(app, ["derive-byte-genome", str(fasta), str(out)])
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.stdout)
+    assert summary["sequence_digest"] == DIGEST
+    assert summary["path"] == str(out)
+    assert summary["contigs"] == 2 and summary["bases"] == 12
+    command = json.loads(sidecar_path(out).read_text())["provenance"]["derived_by"]["command"]
+    assert command.startswith("opengwasdb derive-byte-genome ")
+    again = CliRunner().invoke(app, ["derive-byte-genome", str(fasta), str(out)])
+    assert again.exit_code == 1
+    assert "never overwritten" in again.stderr
+
+
