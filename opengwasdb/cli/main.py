@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.completion.options import CompletionOptions
     from opengwasdb.layouts.hybrid.build import HybridBuildResult
+    from opengwasdb.store.open import OpenGWASDBStore
     from opengwasdb.variants.routing import UnionOptions, VariantReferenceExtraction
 
 #: The one logging layout a step's stderr is written in. A benchmark that parses
@@ -494,10 +495,17 @@ def _regions_line(regions: dict[str, Any]) -> str:
     )
 
 
+_INFO_FINGERPRINT_OPTION = typer.Option(
+    False, "--fingerprint",
+    help="With --format json, also print the release's content fingerprint (ADR 0112 §9).",
+)
+
+
 @app.command()
 def info(
     store_path: Path,
     output_format: ReportFormat = _REPORT_FORMAT_OPTION,
+    fingerprint: bool = _INFO_FINGERPRINT_OPTION,
 ) -> None:
     """Print basic manifest information for a local Store Release."""
 
@@ -516,6 +524,7 @@ def info(
             "encoding": manifest.encoding.to_manifest(),
             "opengwasdb_version": __version__,
             **({} if regions is None else {"regions": regions}),
+            **_info_provenance(store, fingerprint),
         }
         typer.echo(json.dumps(payload, sort_keys=True))
         return
@@ -550,6 +559,23 @@ def info(
     # checkout and a nightly one differ in (issue #333). Last, so the lines a
     # walkthrough quotes above it keep their order.
     typer.echo(f"opengwasdb_version: {__version__}")
+
+
+def _info_provenance(store: "OpenGWASDBStore", fingerprint: bool) -> dict[str, Any]:
+    """The manifest and parent identity the Registry verifies before publication."""
+    from opengwasdb.store.fingerprint import release_fingerprint
+    from opengwasdb.store_reader.format import carries_cpra
+
+    manifest = store.manifest
+    payload: dict[str, Any] = {
+        "provenance": manifest.provenance,
+        "n_analyses": len(read_analyses(store.analyses_path).rows),
+    }
+    if carries_cpra(manifest.format_version):
+        payload["cpra_normal_form"] = manifest.cpra_normal_form_entry
+    if fingerprint:
+        payload["fingerprint"] = release_fingerprint(store.path)
+    return payload
 
 
 # Issue #315: validation's band pass. A module-level singleton, as above, so it adds
@@ -654,7 +680,7 @@ def clump_command(
     ld_store_y: list[str] | None = _LD_STORE_Y_OPTION,
     ld_store_mt: list[str] | None = _LD_STORE_MT_OPTION,
 ) -> None:
-    """Clump a 0.3.0 Store Release's 5e-8 tier in place: the Clumps, n_loci_5e8 and
+    """Clump a 0.3.0, 0.3.1 or 0.4.0 Store Release's 5e-8 tier in place: the Clumps, n_loci_5e8 and
     n_unclumped_5e8 (spec §18.1, ADR 0106). Prints what it did as JSON."""
     from opengwasdb.clumps import ClumpRefusal, clump_store
 
@@ -693,13 +719,7 @@ def validate_command(
         # `findings` names the rule behind each record, and the skips beside the
         # failures and warnings: a rule that had nothing to judge is not a pass, and
         # the three keys that predate it cannot say so (spec §20.1, issue #378).
-        payload = {
-            "ok": result.ok,
-            "errors": result.errors,
-            "warnings": result.warnings,
-            "findings": [finding.as_dict() for finding in result.findings],
-        }
-        typer.echo(json.dumps(payload, sort_keys=True))
+        typer.echo(json.dumps(result.verdict(), sort_keys=True))
         if not result.ok:
             raise typer.Exit(1)
         return
@@ -1137,6 +1157,14 @@ def build_dense_vcf_command(
     })
 
 
+_INCREMENT_OF_OPTION = typer.Option(
+    None, "--increment-of", help="The Reference-Completed Hybrid this Increment is for.",
+)
+_INCREMENT_SOURCE_RECORD_OPTION = typer.Option(
+    None, "--source-record", help="The Registry's JSON attestation of the completed SOURCE.",
+)
+
+
 @app.command("build-hybrid")
 def build_hybrid_command(
     manifest_path: Path,
@@ -1162,40 +1190,55 @@ def build_hybrid_command(
     admission_record: Path = _ADMISSION_RECORD_OPTION,
     byte_genome: Path | None = _BYTE_GENOME_OPTION,
     dbsnp: _BUILD_DBSNP_OPTION = None,
+    increment_of: Path | None = _INCREMENT_OF_OPTION,
+    source_record: Path | None = _INCREMENT_SOURCE_RECORD_OPTION,
 ) -> None:
     """Build a Hybrid store (Dense Component + Ragged Overflow) from a VCF manifest.
 
     MANIFEST_PATH is a TSV with columns: trait_id, file_path, trait_name, n,
-    stored_effect_scale (issue #17), original_sd_method, and original_sd (issue #18).
-    On-panel variants fill the Dense Component; off-panel variants go to Ragged
-    Overflow. --variant-reference supplies a precomputed axis and source map (#186).
-    With --byte-genome, Pass 1 verifies its recorded routes under each source's REF
-    declarations. Give --reference-panel alone for a two-pass build. An off-panel
-    variant with no usable association is dropped from the axis (#257).
+    stored_effect_scale (#17), original_sd_method, and original_sd (#18). On-panel variants
+    fill the Dense Component; off-panel variants go to Ragged Overflow, and one with no usable
+    association is dropped from the axis (#257). --variant-reference supplies a precomputed
+    axis and source map (#186); with --byte-genome, Pass 1 verifies its recorded routes under
+    each source's REF declarations. Give --reference-panel alone for a two-pass build.
     --source-reader-capability and --source-assembly supply per-release defaults (#174).
-    --checkpoint keeps a resumable record of each
-    phase (#227), and --resume continues the build for OUTPUT_PATH from one.
-    --column-map reads opengwasdb.column-map rows through a Column Map (#281).
-    --on-rsid-conflict decides a variant its sources name differently (#306).
-    --association-coverage states what the release retains: a Hybrid release can
-    carry only `gwas`, its default (issue #298). --admission-record names where
-    Association Admission's record goes (#357).
+    --checkpoint keeps a resumable record of each phase (#227); --resume continues it.
+    --column-map reads opengwasdb.column-map rows (#281). --on-rsid-conflict decides a
+    variant its sources name differently (#306). A Hybrid release carries only `gwas`
+    coverage (#298). --admission-record names Association Admission's record (#357).
+    --increment-of builds an Increment for `splice-release --add`, pinned by --source-record
+    (ADR 0112 §3).
     """
-    from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
     if (byte_genome is None) != (dbsnp is None):
         raise typer.BadParameter("--dbsnp and --byte-genome must be supplied together")
-    res = build_hybrid_from_vcf_manifest(
+    res = _hybrid_build_or_refuse(
         manifest_path, output_path, reference_panel=reference_panel,
         variant_reference=variant_reference, association_coverage=association_coverage,
         store_id=store_id, release_id=release_id, overwrite=overwrite, n_workers=n_workers,
         chunk_shape=(chunk_variants, chunk_analyses), eaf_reference=eaf_reference,
         eaf_reference_ancestry=eaf_reference_ancestry, allow_unverified_eaf=allow_unverified_eaf,
-        source_reader_capability=capability, source_assembly=assembly,
-        checkpoint=checkpoint, resume=resume, column_map=column_map,
-        on_rsid_conflict=on_rsid_conflict, admission_record=admission_record,
-        byte_genome=byte_genome, dbsnp=dbsnp,
+        source_reader_capability=capability, source_assembly=assembly, checkpoint=checkpoint,
+        resume=resume, column_map=column_map, on_rsid_conflict=on_rsid_conflict,
+        admission_record=admission_record, byte_genome=byte_genome, dbsnp=dbsnp,
+        increment_of=increment_of,
+        source_record=None if source_record is None else json.loads(source_record.read_text()),
     )
     _echo_hybrid_result(res)
+
+
+def _hybrid_build_or_refuse(
+    manifest_path: Path, output_path: Path, **options: Any
+) -> "HybridBuildResult":
+    """`build_hybrid_from_vcf_manifest`, an unpinned Increment or a dbSNP input it refuses
+    reported as a bad parameter."""
+    from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
+    from opengwasdb.layouts.hybrid.increment import PinError
+    from opengwasdb.variants.dbsnp import DbsnpError
+
+    try:
+        return build_hybrid_from_vcf_manifest(manifest_path, output_path, **options)
+    except (PinError, DbsnpError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 def _echo_hybrid_result(res: "HybridBuildResult") -> None:
@@ -1824,9 +1867,11 @@ def complete_hybrid_command(
         Path | None,
         typer.Option("--dbsnp", help="The 0.4.0 source's derived dbSNP rsid table."),
     ] = None,
+    increment_of: Path | None = _INCREMENT_OF_OPTION,
 ) -> None:
     """Reference-complete a Hybrid store — impute only the Dense Component."""
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
+    from opengwasdb.layouts.hybrid.increment import PinError
     from opengwasdb.variants.dbsnp import DbsnpError
 
     try:
@@ -1836,7 +1881,10 @@ def complete_hybrid_command(
             _with_thresh(_completion_options(min_cor, release_id, n_workers, overwrite), thresh),
             byte_genome=byte_genome,
             dbsnp=dbsnp,
+            increment_of=increment_of,
         )
+    except PinError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--increment-of") from exc
     except DbsnpError as exc:
         raise typer.BadParameter(str(exc), param_hint="--dbsnp") from exc
     _echo_summary(
@@ -1863,6 +1911,31 @@ def _ragged_dbsnp_errors() -> Iterator[None]:
         yield
     except DbsnpError as exc:
         raise typer.BadParameter(str(exc), param_hint="--dbsnp") from exc
+
+
+@app.command("ld-panel-digest")
+def ld_panel_digest_command(
+    ld_panel: Annotated[
+        Path, typer.Argument(help="Root of LD panel (ld_dir/{ancestry}/{chr}/...)")
+    ],
+    ancestry: LdPanelAncestry = "EUR",
+) -> None:
+    """Print the digest a completion against this panel records as
+    `provenance.completion.ld_panel_digest`, by the function completion records it with
+    (ADR 0112 §12.6). The registry attests it in a splice's `--source-record`; it is
+    never a build-time record. A panel with no chromosome directories is refused."""
+    from opengwasdb.completion.ld_panel import (
+        LdPanelNotFoundError,
+        PanelIdentity,
+        check_panel_has_chromosomes,
+    )
+
+    try:
+        check_panel_has_chromosomes(ld_panel, ancestry)
+    except LdPanelNotFoundError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(PanelIdentity.read(_panel_source(str(ld_panel), ancestry, None)).digest)
 
 
 @app.command("build-ragged-besd")
@@ -2403,6 +2476,185 @@ def derive_dbsnp_rsids_command(
             "seconds": provenance["seconds"],
         }
     )
+
+
+# ADR 0112 §1: splice-release's inputs. Module-level singletons, so they add no B008.
+_SPLICE_DROP_OPTION = typer.Option(
+    None, "--drop", help="analysis_id(s) to remove, comma-separated or repeated."
+)
+_SPLICE_ADD_OPTION = typer.Option(
+    None, "--add",
+    help="An Increment to add (#522, ADR 0112 §3): built with build-hybrid --increment-of.",
+)
+_SPLICE_SOURCE_RECORD_OPTION = typer.Option(
+    None,
+    "--source-record",
+    help="JSON: the registry's attestation of facts SOURCE did not record (ADR 0112 §3).",
+)
+_SPLICE_LD_STORE_OPTION = typer.Option(
+    None,
+    "--ld-store",
+    help=_LD_STORE_HELP + " Required for each ancestry SOURCE's Clumps name, and no other.",
+)
+_SPLICE_LD_STORE_Y_OPTION = typer.Option(
+    None, "--ld-store-y",
+    help="ANCESTRY=PATH: the Y Store for each ancestry in SOURCE's ld_stores_y, and no other.",
+)
+_SPLICE_LD_STORE_MT_OPTION = typer.Option(
+    None, "--ld-store-mt",
+    help="ANCESTRY=PATH: the MT Store for each ancestry in SOURCE's ld_stores_mt, and no other.",
+)
+_SPLICE_SUBSET_OPTION = typer.Option(
+    None,
+    "--indexed-subset",
+    help=(
+        "NAME=PATH,POLICY: an Indexed Variant Subset SOURCE carries, its variant list (whose "
+        "sha256 must be the recorded input_sha256) and its --overflow-only policy; one each."
+    ),
+)
+_SPLICE_REASON_OPTION = typer.Option(
+    None, "--reason", help='Recorded in the lineage entry, e.g. "erratum: stores#532".'
+)
+_SPLICE_PLAN_OPTION = typer.Option(
+    False, "--plan", help="Check every refusal, print the maps and the work; write nothing."
+)
+_SPLICE_PROVE_ONLY_OPTION = typer.Option(
+    False,
+    "--prove-only",
+    help=(
+        "DESTINATION is a release this request already spliced: run its cell and answer "
+        "proofs and validate against SOURCE, with no surgery; write nothing."
+    ),
+)
+
+
+_SPLICE_BYTE_GENOME_OPTION = typer.Option(
+    None, "--byte-genome", help="SOURCE's verified Byte Genome, required to splice or prove 0.4.0.",
+)
+_SPLICE_DBSNP_OPTION = typer.Option(
+    None, "--dbsnp", help="SOURCE's derived dbSNP table, required to splice or prove 0.4.0.",
+)
+
+
+def _splice_ids(values: list[str] | None) -> list[str]:
+    return [part for value in values or [] for part in value.split(",") if part]
+
+
+def _splice_subsets(values: list[str] | None) -> dict[str, Any]:
+    """`--indexed-subset NAME=PATH,POLICY` values; a malformed or repeated one is refused."""
+    from opengwasdb.layouts.hybrid.splice import SubsetInput
+
+    subsets: dict[str, Any] = {}
+    for value in values or []:
+        name, path, policy = _splice_subset_parts(value)
+        if name in subsets:
+            raise typer.BadParameter(f"--indexed-subset names {name!r} twice")
+        subsets[name] = SubsetInput(Path(path), policy)
+    return subsets
+
+
+def _splice_subset_parts(value: str) -> tuple[str, str, str]:
+    name, _separator, rest = value.partition("=")
+    path, _comma, policy = rest.rpartition(",")
+    if not (name and path and policy):
+        raise typer.BadParameter(f"--indexed-subset {value!r} is not NAME=PATH,POLICY")
+    return name, path, policy
+
+
+@app.command("splice-release")
+def splice_release_command(
+    source: Path,
+    destination: Path,
+    drop: list[str] | None = _SPLICE_DROP_OPTION,
+    add: Path | None = _SPLICE_ADD_OPTION,
+    source_record: Path | None = _SPLICE_SOURCE_RECORD_OPTION,
+    ld_store: list[str] | None = _SPLICE_LD_STORE_OPTION,
+    ld_store_y: list[str] | None = _SPLICE_LD_STORE_Y_OPTION,
+    ld_store_mt: list[str] | None = _SPLICE_LD_STORE_MT_OPTION,
+    indexed_subset: list[str] | None = _SPLICE_SUBSET_OPTION,
+    reason: str | None = _SPLICE_REASON_OPTION,
+    plan: bool = _SPLICE_PLAN_OPTION,
+    prove_only: bool = _SPLICE_PROVE_ONLY_OPTION,
+    n_workers: int = _VALIDATE_WORKERS_OPTION,
+    byte_genome: Path | None = _SPLICE_BYTE_GENOME_OPTION,
+    dbsnp: Path | None = _SPLICE_DBSNP_OPTION,
+) -> None:
+    """Write a new Store Release of SOURCE's Store at DESTINATION less the --drop Analyses
+    and with the --add Increment's, renumbered and proven (ADR 0112). SOURCE is never
+    written and DESTINATION must not exist. Prints one JSON object to stdout: the plan
+    with --plan, else the splice's report, with the staged release's validate verdict and
+    its post-step counts.
+    With --prove-only, DESTINATION is a release this request already wrote, proven again.
+    A 0.4.0 write or proof requires --byte-genome and --dbsnp for SOURCE. A 0.4.0
+    add also requires the same --source-record used to build the Increment.
+    Progress, and each difference a proof finds, go to stderr."""
+    from opengwasdb.layouts.hybrid.splice import SpliceError, SpliceProofError
+
+    record = None if source_record is None else json.loads(source_record.read_text("utf-8"))
+    inputs: dict[str, Any] = {
+        "add": add, "drop": _splice_ids(drop), "source_record": record,
+        "ld_stores": _given_mapping(ld_store, "--ld-store"),
+        "ld_stores_y": _given_mapping(ld_store_y, "--ld-store-y"),
+        "ld_stores_mt": _given_mapping(ld_store_mt, "--ld-store-mt"),
+        "indexed_subsets": _splice_subsets(indexed_subset),
+        "byte_genome": byte_genome, "dbsnp": dbsnp,
+    }
+    _refuse_splice_modes(plan, prove_only, reason, source_record, adding=add is not None)
+    try:
+        report = _splice_report(source, destination, inputs, reason, plan, prove_only, n_workers)
+    except SpliceError as exc:
+        for difference in exc.differences if isinstance(exc, SpliceProofError) else []:
+            typer.echo(f"  differs: {difference}", err=True)
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(report, sort_keys=True))
+
+
+def _refuse_splice_modes(
+    plan: bool, prove_only: bool, reason: str | None, source_record: Path | None,
+    adding: bool = False,
+) -> None:
+    """Refuse an option the run would drop. Every other option takes part in --prove-only:
+    the request and its pins are what the release is proven against, and --n-workers is
+    validate's. An ordinary drop accepts --source-record unused (ADR 0112 §12); a drop's
+    proof uses none, while an add's plans its pins with it, so it is taken there."""
+    if plan and prove_only:
+        raise typer.BadParameter("--plan and --prove-only are two different runs; give one")
+    if prove_only and reason is not None:
+        raise typer.BadParameter(
+            f"--reason {reason!r}: --prove-only writes nothing, so it records no reason; a "
+            "reason is the splice's, in its lineage entry"
+        )
+    if prove_only and source_record is not None and not adding:
+        raise typer.BadParameter(
+            f"--source-record {source_record}: --prove-only uses no attestation and records "
+            "none, so it would be dropped"
+        )
+
+
+def _splice_report(
+    source: Path, destination: Path, inputs: dict[str, Any], reason: str | None,
+    plan: bool, prove_only: bool, n_workers: int,
+) -> dict[str, Any]:
+    """The one JSON object `splice-release` prints: the plan, a prove-only run's report,
+    or a splice's."""
+    from opengwasdb.layouts.hybrid.splice import (
+        SpliceRequest,
+        preflight,
+        prove_staged,
+        splice_release,
+    )
+
+    if plan:
+        planned, _post_inputs = preflight(source, destination, SpliceRequest(**inputs))
+        return planned.as_dict()
+    if prove_only:
+        return prove_staged(
+            source, destination, SpliceRequest(**inputs), n_workers=n_workers
+        ).report
+    return splice_release(
+        source, destination, **inputs, reason=reason, n_workers=n_workers
+    ).report
 
 
 @app.command("regenerate-overview")

@@ -187,7 +187,7 @@ def test_a_hybrid_stamped_0_2_1_without_a_region_table_is_refused(
     from opengwasdb.store_reader.format import UnsupportedFormatVersion
 
     src, _, _ = completed_hybrid
-    assert StoreManifest.load(src).format_version == "0.3.0"
+    assert StoreManifest.load(src).format_version == "0.3.1"
     edit_manifest(src, lambda manifest: {**manifest, "format_version": "0.2.1"})
     dst = tmp_path / "restamped-dst.opengwasdb"
 
@@ -197,6 +197,43 @@ def test_a_hybrid_stamped_0_2_1_without_a_region_table_is_refused(
             CompletionOptions(min_cor=0.0, thresh=0.9),
         )
     assert not dst.exists()
+
+
+@pytest.mark.parametrize("operation", ["validation", "completion", "independent rules"])
+def test_a_hybrid_with_legacy_dense_format_is_refused(
+    completed_hybrid: tuple[Path, Path, HybridCompletionResult], tmp_path: Path, operation: str,
+) -> None:
+    from format_0_2_3 import component_as_0_2_3
+    from region_tables import edit_manifest
+
+    from opengwasdb.store_reader.format import UnsupportedFormatVersion
+
+    source, _, _ = completed_hybrid
+    dense = component_as_0_2_3(source / "dense")
+    assert StoreManifest.load(source).format_version == "0.3.1"
+    assert StoreManifest.load(dense).format_version == "0.2.3"
+    assert (dense / "variants.tsv.gz").is_file()
+    if operation == "validation":
+        result = validate_store(source)
+        assert result.failed() == {"hybrid.component_format"}
+        assert any("requires a 0.3.0 Dense Component" in error for error in result.errors)
+    elif operation == "independent rules":
+        def change_scale(manifest):
+            manifest["encoding"]["z"]["scale"] *= 2
+            return manifest
+
+        edit_manifest(dense, change_scale)
+        mapping = dense / "dense_to_shared.npy"
+        np.save(mapping, np.load(mapping)[:-1])
+        rules = {"hybrid.plan", "hybrid.coverage"}
+        assert validate_store(source, rules=rules).failed() == rules
+    else:
+        destination = tmp_path / "mismatched.opengwasdb"
+        with pytest.raises(
+            UnsupportedFormatVersion, match="requires a 0.3.0 Dense Component"
+        ):
+            complete_hybrid_store(source, destination, PanelSource(_make_ld_panel(tmp_path)))
+        assert not destination.exists()
 
 
 def test_cli_complete_hybrid_reports_the_sources_coverage(tmp_path: Path) -> None:

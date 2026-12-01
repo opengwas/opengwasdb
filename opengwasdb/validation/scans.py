@@ -38,7 +38,7 @@ import numpy as np
 
 from opengwasdb.encoding.banding import BYTES_PER_CELL, band_limits, band_rows, window_cells
 from opengwasdb.encoding.codec import StoreCodec
-from opengwasdb.store.arrays import SE_COEFFICIENTS
+from opengwasdb.store.arrays import SE_COEFFICIENTS, SE_EXACT
 from opengwasdb.store_reader.arrays import array_length, inner_chunk_of
 from opengwasdb.store_reader.associations import Tally, non_canonical
 from opengwasdb.store_reader.encoding.codec import (
@@ -267,6 +267,9 @@ class Block:
     se_decoder: Callable[[np.ndarray], np.ndarray] | None = field(default=None, repr=False)
     #: Reads the block's `n` codes, when the component holds a sample-size plane.
     read_n: Callable[[], np.ndarray] | None = field(default=None, repr=False)
+    #: Reads the block's exact SEs, when the component carries `se_exact` (an
+    #: Increment's, spec §2c).
+    read_se_exact: Callable[[], np.ndarray] | None = field(default=None, repr=False)
     #: The EAF exception table's entries this block's cells can name -- its span of
     #: the sorted table, as the pass's one read of it handed it over -- and how many
     #: entries the pass had handed out once it did. None where the plan codes none.
@@ -326,6 +329,11 @@ class Block:
     def n_codes(self) -> np.ndarray | None:
         """The block's stored sample sizes, read on first use; None without a plane."""
         return None if self.read_n is None else self.read_n()
+
+    @cached_property
+    def se_exact(self) -> np.ndarray | None:
+        """The block's exact SEs, read on first use; None without `se_exact`."""
+        return None if self.read_se_exact is None else self.read_se_exact()
 
     @cached_property
     def tally(self) -> Tally:
@@ -470,6 +478,7 @@ class _Opened(NamedTuple):
     se: Any
     eaf: Any | None
     imputed: Any | None
+    se_exact: Any | None
     eaf_codec: StoreCodec
     se_codec: StoreCodec
     z_codec: StoreCodec
@@ -482,6 +491,7 @@ class _Opened(NamedTuple):
             group["se"],
             group["eaf"] if "eaf" in group else None,
             group["imputed"] if "imputed" in group else None,
+            group[SE_EXACT] if SE_EXACT in group else None,
             StoreCodec(encoding, eaf_exceptions=EafExceptionTable.open(group)),
             StoreCodec(encoding, se_exceptions=SeExceptionTable.open(group)),
             StoreCodec(encoding, z_overflow=ZOverflowTable.open(group)),
@@ -592,9 +602,16 @@ class _DenseGrid:
             on_panel=None if self.on_panel is None else self.on_panel[r0:r1],
             z_decoder=partial(self._z, r0, r1),
             se_decoder=partial(_dense_band_se, self, eaf=eaf, eaf_failure=failure, r0=r0, r1=r1),
+            read_se_exact=None if opened.se_exact is None else partial(self._se_exact, r0, r1),
             eaf_span=span,
             eaf_taken=band.taken,
         )
+
+    def _se_exact(self, r0: int, r1: int) -> np.ndarray:
+        """One band's exact SEs, read in this process."""
+        plane = self.opened.se_exact
+        assert plane is not None
+        return np.asarray(plane[r0:r1])
 
     def _z(self, r0: int, r1: int, codes: np.ndarray) -> np.ndarray:
         """One band's Z, decoded from the codes the band holds."""
@@ -893,6 +910,7 @@ class _Sequence:
         self.z, self.se_array, self.variant_index = group["z"], group["se"], group["variant_index"]
         self.imputed = _parallel(group, "imputed", self.n_cells)
         self.n_array = _parallel(group, "n", self.n_cells) if encoding.n is not None else None
+        self.se_exact = group[SE_EXACT] if SE_EXACT in group else None
         self.decodes_eaf = holds_frequencies(target)
         self.eaf_array = group["eaf"] if "eaf" in group else None
         self.missing = StoreCodec(encoding).missing_mask
@@ -949,6 +967,7 @@ class _Sequence:
                 _sequence_window_se, self, eaf=eaf, eaf_failure=failure, analysis=analysis, lo=lo
             ),
             read_n=None if self.n_array is None else partial(self._n, lo, hi),
+            read_se_exact=None if self.se_exact is None else partial(self._se_exact, lo, hi),
             eaf_span=span[0],
             eaf_taken=self._taken(),
         )
@@ -964,6 +983,10 @@ class _Sequence:
     def _n(self, lo: int, hi: int) -> np.ndarray:
         assert self.n_array is not None
         return np.asarray(self.n_array[lo:hi])
+
+    def _se_exact(self, lo: int, hi: int) -> np.ndarray:
+        assert self.se_exact is not None
+        return np.asarray(self.se_exact[lo:hi])
 
     def _eaf(
         self,

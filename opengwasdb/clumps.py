@@ -54,10 +54,20 @@ from opengwasdb.store.arrays import (
     open_group_for_write,
     refuse_under_consolidated_metadata,
 )
-from opengwasdb.store.open import OpenGWASDBStore, open_store, staged_named_group
+from opengwasdb.store.open import (
+    COLLISION_RECORD_FORMAT_VERSION,
+    OpenGWASDBStore,
+    check_release_format_stamp,
+    open_store,
+    staged_named_group,
+)
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
-from opengwasdb.store_reader.format import UnsupportedFormatVersion
+from opengwasdb.store_reader.format import (
+    ALID_SIDECAR_FORMAT_VERSION,
+    CPRA_FORMAT_VERSION,
+    UnsupportedFormatVersion,
+)
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.store_reader.release import StoreRelease
@@ -92,8 +102,12 @@ TIER: Final = threshold_key(THRESHOLD)
 #: The one stored Clumping Configuration's window: kb, and W in bp (ADR 0106 §2).
 KB: Final = 10_000
 WINDOW_BP: Final = KB * 1_000
-#: The formats a release carrying Clumps may be (ADR 0106 §9, §10).
-CLUMPS_FORMAT_VERSIONS: Final = ("0.3.0", "0.4.0")
+#: The formats a release carrying Clumps may be (ADR 0106 §10, ADR 0112 §9).
+CLUMPS_FORMAT_VERSIONS: Final = (
+    ALID_SIDECAR_FORMAT_VERSION,
+    COLLISION_RECORD_FORMAT_VERSION,
+    CPRA_FORMAT_VERSION,
+)
 
 #: The markers a negative `lead` holds (§18.1), decided in this order of precedence.
 NOT_CLUMPED: Final = -4
@@ -224,8 +238,8 @@ def _tier_component(
 
 
 def refuse_format(release: StoreRelease) -> None:
-    """Refuse a release of any format but 0.3.0 and 0.4.0, its Hybrid Dense Component's included,
-    naming its `format_version` (§18.1, *Refusals*; ADR 0106 §10)."""
+    """Check the release and its Hybrid Dense Component against the Clumps format contract
+    (§18.1, ADR 0106 §10). The 0.3.1 Hybrid must carry a collision record (ADR 0112 §9)."""
     for _label, each in component_releases(release):
         version = each.manifest.format_version
         if version not in CLUMPS_FORMAT_VERSIONS:
@@ -234,6 +248,11 @@ def refuse_format(release: StoreRelease) -> None:
                 f"format {', '.join(CLUMPS_FORMAT_VERSIONS)} alone (ADR 0106 §10). Rebuild "
                 "the Store at 0.4.0, then clump it"
             )
+        if version == COLLISION_RECORD_FORMAT_VERSION:
+            try:
+                check_release_format_stamp(each, source=f"release {each.path}")
+            except UnsupportedFormatVersion as exc:
+                raise ClumpRefusal(str(exc)) from exc
 
 
 # ── the LD Stores ────────────────────────────────────────────────────────────
@@ -1036,7 +1055,7 @@ def clump_store(
     y_stores: Mapping[str, str | Path] | None = None,
     mt_stores: Mapping[str, str | Path] | None = None,
 ) -> ClumpRun:
-    """Clump the 5e-8 tier of a 0.3.0 or 0.4.0 Store Release at `store_path` in place, each
+    """Clump the 5e-8 tier of a supported Store Release at `store_path` in place, each
     Analysis against its Assigned Ancestry's LD Store in `ld_stores` (ADR 0106, §18.1), its Y
     rows against its ancestry's Y Store in `y_stores` and its MT rows against its ancestry's MT
     Store in `mt_stores`, where it has one (ADR 0109). None maps no ancestry. Every mapped

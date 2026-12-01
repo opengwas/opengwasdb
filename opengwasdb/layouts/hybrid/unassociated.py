@@ -41,12 +41,17 @@ from opengwasdb.layouts.hybrid.overflow_spills import (
 
 __all__ = [
     "UNASSOCIATED",
+    "UNASSOCIATED_RULES",
     "UnassociatedDrop",
     "find_unassociated",
     "read_drop",
     "record_drop",
     "remap_overflow_spills",
 ]
+
+#: The drop's rule, recorded in every Hybrid build's `build_inputs` (ADR 0112 §3): it
+#: moves when what leaves the axis changes (#257).
+UNASSOCIATED_RULES = "unassociated_off_panel/1"
 
 #: The checkpoint's record of the drop: ``old_to_new`` over the pre-drop axis.
 UNASSOCIATED = "unassociated.npz"

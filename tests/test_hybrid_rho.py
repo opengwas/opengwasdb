@@ -10,7 +10,6 @@ answer NaN.
 
 from __future__ import annotations
 
-import json
 import shutil
 from contextlib import closing
 from pathlib import Path
@@ -18,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import zarr
+from completion_state import declare_reference_completed
 from format_0_2_3 import as_0_2_3
 from overflow_only_hybrid import (
     ANALYSES,
@@ -197,14 +197,7 @@ def test_the_cli_takes_the_hybrid_and_refuses_its_dense_component(hybrid: Path):
 def _complete_in_name(release: Path, imputed_columns: list[int] | None) -> None:
     """Declare the Dense Component Reference-Completed; with `imputed_columns`, give it
     an imputed mask flagging every observed cell of those Analyses imputed."""
-    manifest_path = release / "dense" / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["completion_state"] = "reference_completed"
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-    # The store records its state too, and a reader refuses the two disagreeing (ogquery#13).
-    store_arrays.open_group_for_write(release / "dense" / "data.zarr", "a").attrs[
-        "completion_state"
-    ] = "reference_completed"
+    declare_reference_completed(release / "dense")
     if imputed_columns is None:
         return
     component = open_store(release).dense_component()

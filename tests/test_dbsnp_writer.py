@@ -330,6 +330,7 @@ def test_resume_accepts_legacy_hybrid_checkpoint_without_dbsnp(
     path.write_text(json.dumps(params), encoding="utf-8")
     hybrid.resume_hybrid_build(checkpoint)
     release = _manifest(target)
-    assert release["format_version"] == "0.3.0"
+    # A 0.3-series Hybrid root carries its collision record: 0.3.1 (#522, spec §2c).
+    assert release["format_version"] == "0.3.1"
     assert "dbsnp" not in release["provenance"]
     assert not checkpoint.exists()

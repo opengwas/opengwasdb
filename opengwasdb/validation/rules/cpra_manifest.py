@@ -28,9 +28,15 @@ from ogquery.format import (
 )
 from ogquery.genome import FORMAT_NAME, FORMAT_VERSION, SHA256_HEX
 
+from opengwasdb.admission.membership import (
+    AdmissionMembershipError,
+    read_membership_counts,
+)
 from opengwasdb.admission.rules import Reason
+from opengwasdb.model.manifest import ADMISSION_COUNTS_SHA256
 from opengwasdb.store.open import RSID_ALIAS_FILES, RSID_INDEX_FILES
 from opengwasdb.store_reader import format as reader_format
+from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.format import (
     ABSENT,
     UnsupportedCpraNormalForm,
@@ -190,6 +196,20 @@ def _reason_faults(where: str, entry: Mapping[str, Any]) -> Iterator[str]:
         yield reasons
     elif isinstance(entry.get("dropped"), dict):
         yield from _dropped_faults(where, entry["dropped"], reasons)
+
+
+def cpra_admission_membership(target: Target) -> Iterator[str]:
+    """Check a CPRA Hybrid's shared counts against its manifests and Analysis IDs."""
+    if target.is_component:
+        return
+    if target.layout is not PrimaryStorageLayout.HYBRID:
+        if ADMISSION_COUNTS_SHA256 in _provenance(target):
+            yield "only a CPRA Hybrid declares a shared Admission digest"
+        return
+    try:
+        read_membership_counts(target.store, [row["analysis_id"] for row in target.analyses.rows])
+    except AdmissionMembershipError as exc:
+        yield str(exc)
 
 
 def _rule_set_reasons(where: str, rules: Any) -> frozenset[str] | str:
@@ -421,6 +441,13 @@ RULES: tuple[Rule, ...] = (
         when=is_0_4_0,
         after=(CPRA_NORMAL_FORM,),
         run=cpra_admission,
+    ),
+    Check(
+        name="manifest.cpra_admission_membership",
+        kinds=Kind.RELEASE,
+        when=is_0_4_0,
+        after=(REQUIRED, "manifest.cpra_admission"),
+        run=cpra_admission_membership,
     ),
     Check(
         name="manifest.dbsnp",

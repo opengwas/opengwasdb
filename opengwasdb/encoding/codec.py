@@ -803,9 +803,8 @@ class StoreCodec(StoreDecoder):
             raise EafBaselineError(
                 f"baseline shape {b.shape} does not match eaf values shape {v.shape}"
             )
-        with np.errstate(divide="ignore", invalid="ignore"):
-            residual = logit(v) - logit(b)
-            codes = np.rint(residual / self.encoding.eaf.step)
+        # The one quotient a code rounds, which the splice proof holds a code to too.
+        codes = np.rint(residual_quotients(v, b, self.encoding.eaf.step))
         codable = ~absent & np.isfinite(codes) & (codes >= EAF_CODE_MIN) & (codes <= EAF_CODE_MAX)
         keep_if_decodes(codable, exact, self._eaf_reader(codes, b), v)
         out = np.where(codable, codes, np.float64(EAF_EXCEPTION))
@@ -871,3 +870,160 @@ def write_exact_table(
             hint=EXACT_TABLE_CHUNK,
             overwrite=True,
         )
+
+
+# ── `eaf` in logit space, computed in float64 (ADR 0112 §5, #522) ────────────
+#
+# A residual-coded cell is `logit(baseline) + code * step`. Its decoded `float32`
+# frequency rounds that: near 0 and 1 one representable frequency spans several codes,
+# so a comparison of decoded frequencies both misses a wrong code and fails a right
+# one. A proof compares the logit itself, from the stored code and `float32` baseline,
+# and an exact `float32` value with its own rounding only.
+
+
+def residual_quotients(values: np.ndarray, baseline: np.ndarray, step: float) -> np.ndarray:
+    """`(logit(value) - logit(baseline)) / step` in float64: the number `encode_eaf`
+    rounds to a code, so a coded cell's code is within 0.5 of it, exactly."""
+    v = np.asarray(values, dtype=np.float64)
+    b = np.asarray(baseline, dtype=np.float32).astype(np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        quotient: np.ndarray = (logit(v) - logit(b)) / step
+    return quotient
+
+
+def coded_eaf_logits(codes: np.ndarray, baseline: np.ndarray, step: float) -> np.ndarray:
+    """Each residual-coded cell's logit, `logit(baseline) + code * step`, in float64
+    from the stored code and the variant's `float32` baseline: the decoder's operation
+    before it rounds to `float32`, and nothing more (no exception, no reference EAF);
+    NaN where the cell holds no residual code."""
+    c = np.asarray(codes).astype(np.int64)
+    b = np.asarray(baseline, dtype=np.float32).astype(np.float64)
+    coded = (c >= EAF_CODE_MIN) & (c <= EAF_CODE_MAX)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out: np.ndarray = np.where(coded, logit(b) + c * float(step), np.nan)
+    return out
+
+
+def exact_eaf_allowance(values: np.ndarray) -> np.ndarray:
+    """The most a `float32` frequency's own rounding moves it, in logit: half its local
+    spacing, `spacing(p) / 2 / (p (1 - p))`, at that value, never at 1.0. 0 at 0 and 1,
+    which compare equal or not at all, and at NaN."""
+    p32 = np.asarray(values, dtype=np.float32)
+    p = p32.astype(np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        allowance = np.spacing(p32).astype(np.float64) / 2.0 / (p * (1.0 - p))
+    out: np.ndarray = np.where(np.isfinite(allowance) & (p > 0) & (p < 1), allowance, 0.0)
+    return out
+
+
+def exact_eaf_logits(values: np.ndarray) -> np.ndarray:
+    """An exact `float32` frequency's logit in float64: -inf at 0, +inf at 1, NaN where
+    absent, so an endpoint agrees only with itself (`eaf_logits_agree`)."""
+    p = np.asarray(values, dtype=np.float32).astype(np.float64)
+    out = logit(p)
+    out[p == 0.0] = -np.inf
+    out[p == 1.0] = np.inf
+    return out
+
+
+def eaf_logits_agree(
+    logit_a: np.ndarray, allowance_a: np.ndarray, logit_b: np.ndarray, allowance_b: np.ndarray
+) -> np.ndarray:
+    """Each cell where two releases' `eaf`, as float64 logits with their allowances,
+    agree: both absent (NaN), the same endpoint (an infinite logit), or finite and
+    within `allowance_a + allowance_b`, exactly: a coded cell's allowance is its half
+    step, an exact one's its own rounding (`exact_eaf_allowance`)."""
+    a, b = np.asarray(logit_a, np.float64), np.asarray(logit_b, np.float64)
+    both_absent = np.isnan(a) & np.isnan(b)
+    same_end = np.isinf(a) & (a == b)
+    finite = np.isfinite(a) & np.isfinite(b)
+    with np.errstate(invalid="ignore"):
+        near = np.abs(a - b) <= np.asarray(allowance_a) + np.asarray(allowance_b)
+    out: np.ndarray = both_absent | same_end | (finite & near)
+    return out
+
+
+def stored_eaf_logits(
+    codes: np.ndarray, baseline: np.ndarray, step: float, exceptions: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """A residual plane's cells as float64 logits and allowances: a coded cell's from
+    its code (`coded_eaf_logits`), half a step; an exception's from its exact `float32`
+    value (`exceptions`, aligned with `codes`), with none: two builds hold one source
+    value as the same `float32`, so exceptions compare equal (ADR 0112 §8a); absent NaN."""
+    c = np.asarray(codes).astype(np.int64)
+    coded = coded_eaf_logits(c, baseline, step)
+    exact = np.asarray(exceptions, dtype=np.float32)
+    excepted = np.where(c == EAF_EXCEPTION, exact_eaf_logits(exact), np.nan)
+    logits = np.where(np.isfinite(coded), coded, excepted)
+    allowance = np.where(np.isfinite(coded), float(step) / 2.0, 0.0)
+    return logits, allowance
+
+
+def coded_cells_differ(
+    values: np.ndarray, codes: np.ndarray, baseline: np.ndarray, step: float,
+    exceptions: np.ndarray,
+) -> np.ndarray:
+    """Each cell of a residual plane that does not hold `values`, the exact frequencies
+    it was coded from: absent where the value is not, an exception other than the exact
+    `float32` value, or a code more than 0.5 from `residual_quotients`, the number the
+    coder rounds. Exact, with no rounding term (ADR 0112 §8b, #522)."""
+    v = np.asarray(values, dtype=np.float32)
+    c = np.asarray(codes).astype(np.int64)
+    bad = (c == EAF_ABSENT) != np.isnan(v)
+    excepted = c == EAF_EXCEPTION
+    bad |= excepted & ~(np.asarray(exceptions, dtype=np.float32) == v)
+    coded = (c >= EAF_CODE_MIN) & (c <= EAF_CODE_MAX)
+    with np.errstate(invalid="ignore"):
+        off = ~(np.abs(residual_quotients(v, baseline, step) - c) <= 0.5)
+    out: np.ndarray = bad | (coded & off)
+    return out
+
+
+def float16_se_spacing(held: np.ndarray) -> np.ndarray:
+    """The spacing at each nonnegative `float16` SE, widened to `float64`.
+
+    At the largest finite SE the spacing is the gap to its finite predecessor.
+    """
+    maximum = np.float16(SE_FLOAT16_MAX)
+    predecessor = np.nextafter(maximum, np.float16(0))
+    out: np.ndarray = np.spacing(np.where(held == maximum, predecessor, held)).astype(np.float64)
+    return out
+
+
+def decoded_se_allowance(decoded: np.ndarray, half_step: Any) -> np.ndarray:
+    """A decoded SE's allowance against the exact SE it was coded from, in log: the
+    residual plane's half step (`half_step`, 0 for an exact plane; per cell where an
+    array), the most the coder's rounding to a code moves it, plus the decoded `float32`'s
+    own spacing relative to it, the most the reader's rounding of `exp` moves it (ADR 0112
+    §5, ruling 10)."""
+    d = np.abs(np.asarray(decoded, dtype=np.float32))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        spacing = np.log1p(np.spacing(d).astype(np.float64) / d.astype(np.float64))
+    out: np.ndarray = np.asarray(half_step, dtype=np.float64) + np.where(
+        np.isfinite(spacing), spacing, 0.0)
+    return out
+
+
+def decoded_se_differs(exact: np.ndarray, decoded: np.ndarray, half_step: Any) -> np.ndarray:
+    """Each decoded SE that does not hold `exact`, the value it was coded from: absent
+    where the other is present, or, both present and unequal, further apart in log than
+    `decoded_se_allowance` (ADR 0112 §5, ruling 10)."""
+    e = np.asarray(exact, dtype=np.float64)
+    d = np.asarray(decoded, dtype=np.float32).astype(np.float64)
+    absent = np.isnan(e) | np.isnan(d)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        apart = ~(np.abs(np.log(d) - np.log(e)) <= decoded_se_allowance(d, half_step))
+    out: np.ndarray = np.where(absent, np.isnan(e) != np.isnan(d), (e != d) & apart)
+    return out
+
+
+def exception_values(index: np.ndarray, value: np.ndarray, keys: np.ndarray) -> np.ndarray:
+    """The exact value an exception table holds at each of `keys`, NaN where none."""
+    index = np.asarray(index, dtype=np.int64)
+    keys = np.asarray(keys, dtype=np.int64)
+    at = np.minimum(np.searchsorted(index, keys), max(len(index) - 1, 0))
+    out = np.full(keys.shape, np.nan, dtype=np.float32)
+    if len(index):
+        found = index[at] == keys
+        out[found] = np.asarray(value, dtype=np.float32)[at[found]]
+    return out

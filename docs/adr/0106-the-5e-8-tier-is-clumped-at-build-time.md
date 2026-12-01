@@ -256,6 +256,8 @@ ALIDs (ADR 0079) to the LD Store's sorted spelling at lookup, through
 `sorted_spelling`). The sign of r flips where A1 swaps, once for each of the row and its lead.
 A 0.3.0 Store keeps 0.2.2's reference-first indels (ADR 0105), and the step clumps only 0.3.0
 Stores (decision 10), so every indel ALID it reads is spelt reference first and is translated.
+The 0.3.1 Hybrid collision record (ADR 0112 §9, #522) retains those identities and
+extends the same clumping step and validation to 0.3.1 Hybrid roots.
 
 An insertion and a deletion of one sequence at one position share a sorted spelling: `T:TA`
 spells both `T>TA` and `TA>T`. A 0.3.0 Store may hold both, and both would look up one LD
@@ -400,8 +402,8 @@ all four, and first removes the `clumps` entry from every manifest of the releas
 rerun interrupted part-way then leaves an undeclared group, which `clumps.declared` fails,
 rather than a declaration of columns and arrays the new run has not finished writing.
 
-**Clumping needs a 0.3.0 Store** (#418). The step refuses a Store of any other format,
-naming its `format_version` and the one it supports. A 0.2 Store's tier stores `abs_z`, and its
+**Clumping needs a 0.3.0 or 0.3.1 Store** (#418, #522). The step preserves the Store's format
+stamp and names its `format_version` when it refuses an unsupported format. A 0.2 Store's tier stores `abs_z`, and its
 Hybrid Dense Component keeps its own Variant Axis. Clumping one would mean a second code path
 for Stores that are all being rebuilt (opengwas/opengwasdb-stores#498). A 0.1.0 Store is
 rebuilt like any other, not converted and then clumped. The step also needs a 5e-8 tier, and
@@ -488,8 +490,8 @@ and ADR 0102 has a banner pointing here.
 ## Consequences
 
 - **#418** writes the step (`opengwasdb clump`, component `clumps`), its validation rules, the
-  `clumps` manifest entry and the two columns. The step supports only 0.3.0 Stores and refuses
-  any other format by name (decision 10). It takes |z| from `z` (decision 5). It registers the
+  `clumps` manifest entry and the two columns. The step supports 0.3.0 and 0.3.1 Stores
+  and refuses unsupported formats by name (decision 10). It takes |z| from `z` (decision 5). It registers the
   two arrays with the tier's role and chunking (`ArrayRole.TOP_HIT_INDEX`,
   `TOP_HIT_CHUNK_SIZE`), so a clumped read touches the chunks the tier's read does.
   `_top_hit_tier_role` maps only `top_hits/<tier>/<leaf>` today, so #418 extends it to the two

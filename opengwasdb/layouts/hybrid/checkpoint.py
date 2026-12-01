@@ -165,6 +165,9 @@ AXIS_LIFT_COLLISIONS = "axis_lift_collisions.tsv"
 PROVENANCE_SOURCE = "provenance_source.tsv"
 PROVENANCE_RSID = "provenance_rsid.tsv"
 RSID_CONFLICTS = "rsid_conflicts.json"
+#: The variants the disputed keys reached (`RoutedNames.reached_by_dispute`), which a
+#: build records in `build_inputs` and a splice withholds a name at (ADR 0112 §7).
+RSID_DISPUTED = "rsid_disputed.json"
 SPILL_DIR = "spill"
 STAGED_DIR = "staged"
 FOLD_DIR = "fold"
@@ -274,10 +277,18 @@ def input_identity(path: str | Path) -> dict[str, Any]:
     }
 
 
-def input_identities(paths: Mapping[str, str | Path | None]) -> dict[str, Any]:
-    """`input_identity` for each named input that this build actually has."""
+def input_identities(
+    paths: Mapping[str, str | Path | None],
+    known: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """`input_identity` for each named input that this build actually has; one in
+    `known`, taken earlier in the same build from the same path, is reused rather than
+    hashed again."""
+    taken = known or {}
     return {
-        name: input_identity(path) for name, path in sorted(paths.items()) if path is not None
+        name: (dict(taken[name]) if name in taken and taken[name]["path"] == str(Path(path))
+               else input_identity(path))
+        for name, path in sorted(paths.items()) if path is not None
     }
 
 

@@ -38,16 +38,17 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
 from opengwasdb import top_hits
+from opengwasdb.admission.membership import read_membership_counts
 from opengwasdb.completion.genome import CompletionGenome, completion_genome
 from opengwasdb.completion.keys import source_records
-from opengwasdb.completion.ld_panel import PanelSource
+from opengwasdb.completion.ld_panel import PanelSource, panel_digest
 from opengwasdb.completion.manifest import PANEL_FIELDS, panel_fields
-from opengwasdb.completion.naming import completion_dbsnp
+from opengwasdb.completion.naming import completion_dbsnp, dbsnp_checkpoint_inputs
 from opengwasdb.completion.options import DEFAULT_OPTIONS, CompletionOptions
 from opengwasdb.completion.reference_eaf import eaf_scope_holding
 from opengwasdb.completion.se_exceptions import corrected_se_exception_record, report_se_exceptions
@@ -67,6 +68,12 @@ from opengwasdb.layouts.dense.build import write_analyses_tsv
 from opengwasdb.layouts.dense.complete import start_dense_completion
 from opengwasdb.layouts.dense.top_hits import build_top_hit_indexes as build_dense_top_hit_indexes
 from opengwasdb.layouts.hybrid.build import require_panel_mapped, write_variant_table
+from opengwasdb.layouts.hybrid.increment import (
+    INCREMENT_OF,
+    INCREMENT_SOURCE,
+    IncrementTarget,
+    PinError,
+)
 from opengwasdb.layouts.ragged.by_variant import build_variant_index, with_variant_index
 from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
@@ -76,14 +83,18 @@ from opengwasdb.model.analyses import (
     reset_top_hit_counts,
     with_se_out_of_range,
 )
-from opengwasdb.store import check_format_version_stamp
-from opengwasdb.store.arrays import open_group_for_write
+from opengwasdb.model.digests import compute_file_sha256
+from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
+from opengwasdb.store.arrays import SE_EXACT, open_group_for_write
+from opengwasdb.store.collisions import CollisionRecord, recorded
 from opengwasdb.store.open import (
+    COLLISION_RECORD_FORMAT_VERSION,
     OpenGWASDBStore,
     StagedRelease,
+    check_hybrid_component_format,
+    check_release_format_stamp,
     check_writable_format_version,
     completed_manifest_version,
-    declares_cpra_normal_form,
     envelope_at,
     open_store,
 )
@@ -92,7 +103,7 @@ from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
 from opengwasdb.store_reader.format import carries_cpra
 from opengwasdb.store_reader.hybrid import DENSE_SUBDIR, dense_component_path, dense_to_shared_path
-from opengwasdb.store_reader.manifest import StoreManifest
+from opengwasdb.store_reader.manifest import StoreManifest, release_spaces
 from opengwasdb.store_reader.release import release_arrays
 from opengwasdb.store_reader.stored import eaf_baseline, se_coefficients, sequence_arrays
 from opengwasdb.variants.axis import sorted_alids
@@ -174,18 +185,14 @@ class _SharedAxis:
     n_imputed: int
 
 
-def _open_observed_hybrid_source(source_path: Path) -> StoreManifest:
+def _open_observed_hybrid_source(source_path: Path) -> OpenGWASDBStore:
     """Open the source release and refuse anything but an Observed-Only
     Hybrid in a writable format, stamped as its features give -- before any
     work begins (ADR 0038 §4, spec §21.3)."""
-    src_manifest = open_store(source_path).manifest
-    where = f"source release {source_path}"
-    check_format_version_stamp(
-        check_writable_format_version(src_manifest.format_version, source=where),
-        carries_regions=src_manifest.regions is not None,
-        source=where,
-        carries_cpra_normal_form=declares_cpra_normal_form(src_manifest),
-    )
+    source = open_store(source_path)
+    src_manifest = source.manifest
+    check_writable_format_version(src_manifest.format_version, source=str(source_path))
+    check_release_format_stamp(source, source=str(source_path))
     if src_manifest.primary_layout is not PrimaryStorageLayout.HYBRID:
         raise ValueError(
             f"source store is not Hybrid (primary_layout={src_manifest.primary_layout})"
@@ -195,7 +202,10 @@ def _open_observed_hybrid_source(source_path: Path) -> StoreManifest:
             "source hybrid store is not Observed-Only "
             f"(completion_state={src_manifest.completion_state})"
         )
-    return src_manifest
+    dense = source.dense_component()
+    check_hybrid_component_format(source, dense, source=str(dense.manifest_path))
+    check_release_format_stamp(dense, source=str(dense.path))
+    return source
 
 
 def complete_hybrid_store(
@@ -206,6 +216,7 @@ def complete_hybrid_store(
     *,
     byte_genome: str | Path | None = None,
     dbsnp: str | Path | None = None,
+    increment_of: str | Path | None = None,
 ) -> HybridCompletionResult:
     """Produce a Reference-Completed Hybrid store from an Observed-Only
     Hybrid source (ADR 0026, issue #058). Format 0.4.0 requires its source's
@@ -214,10 +225,73 @@ def complete_hybrid_store(
     table. Both options are refused for an older source."""
     src = Path(source_path)
     dst = Path(dest_path)
-    src_manifest = _open_observed_hybrid_source(src)
+    source = _open_observed_hybrid_source(src)
+    src_manifest = source.manifest
     with completion_genome(src_manifest, byte_genome, source=f"source release {src}") as genome:
         naming = completion_dbsnp(src_manifest, genome, dbsnp, layout="Hybrid")
-        return _complete_hybrid(src, dst, src_manifest, panel, options, genome, naming)
+        _check_increment_completion(src_manifest, dst, panel, options, genome, naming, increment_of)
+        return _complete_hybrid(
+            src, dst, src_manifest, panel, options, genome, naming, recorded(source),
+        )
+
+
+def _check_increment_completion(
+    manifest: StoreManifest, destination: Path, panel: PanelSource, options: CompletionOptions,
+    genome: CompletionGenome | None, naming: BuildDbsnp | None,
+    increment_of: str | Path | None,
+) -> None:
+    if genome is None or INCREMENT_OF not in manifest.provenance:
+        if increment_of is not None:
+            raise PinError("--increment-of on complete-hybrid applies only to a CPRA Increment")
+        return
+    target = _increment_source(manifest, destination, increment_of)
+    _check_increment_inputs(manifest, panel, options, genome, naming, target)
+
+
+def _increment_source(
+    manifest: StoreManifest, destination: Path, increment_of: str | Path | None,
+) -> IncrementTarget:
+    """The completed SOURCE a CPRA Increment was built for: `--increment-of`, or the
+    path its build recorded, reopened against the build's pinned evidence."""
+    record = manifest.provenance.get(INCREMENT_SOURCE)
+    if not isinstance(record, Mapping):
+        raise PinError("a CPRA Increment Completion requires pinned build evidence")
+    base_path = increment_of or record.get("source_path")
+    if not base_path:
+        raise PinError("give --increment-of with the CPRA Increment's completed SOURCE")
+    target = IncrementTarget.open(base_path, record, cpra=True)
+    out = destination.resolve()
+    if out.is_relative_to(target.path) or target.path.is_relative_to(out):
+        raise PinError("Completion output must be outside the Increment's SOURCE")
+    return target
+
+
+def _check_increment_inputs(
+    manifest: StoreManifest, panel: PanelSource, options: CompletionOptions,
+    genome: CompletionGenome, naming: BuildDbsnp | None, target: IncrementTarget,
+) -> None:
+    """The Increment's completion reads SOURCE's references, panel and settings."""
+    if manifest.provenance[INCREMENT_OF] != target.as_record():
+        raise PinError("the Increment's provenance.increment_of differs from the completed SOURCE")
+    if manifest.cpra_normal_form_entry != target.pins.values["cpra_normal_form"]:
+        raise PinError("the Increment's CPRA normal form differs from SOURCE")
+    if compute_file_sha256(genome.path) != target.pins.values["byte_genome_sha256"]:
+        raise PinError("the Byte Genome SHA-256 differs from the Increment's SOURCE")
+    if dbsnp_checkpoint_inputs(naming).get("dbsnp_inputs") != target.pins.values["dbsnp_inputs"]:
+        raise PinError("the consumed dbSNP files differ from the Increment's source record")
+    _check_increment_panel(panel, options, target)
+
+
+def _check_increment_panel(
+    panel: PanelSource, options: CompletionOptions, target: IncrementTarget,
+) -> None:
+    """The Increment completes against SOURCE's LD panel, ancestry, min-cor and thresh."""
+    if (panel.ancestry != target.pins.values["ld_ancestry"]
+            or panel_digest(panel.path, panel.ancestry) != target.pins.values["ld_panel_digest"]):
+        raise PinError("the Completion LD panel or ancestry differs from the Increment's SOURCE")
+    dense = open_store(target.path / "dense").manifest.provenance["completion"]
+    if options.min_cor != dense.get("min_cor") or options.thresh != dense.get("pca_thresh"):
+        raise PinError("the Completion min-cor or thresh differs from the Increment's SOURCE")
 
 
 def _complete_hybrid(
@@ -228,8 +302,11 @@ def _complete_hybrid(
     options: CompletionOptions,
     genome: CompletionGenome | None,
     naming: BuildDbsnp | None,
+    collision_record: CollisionRecord | None,
 ) -> HybridCompletionResult:
     with OpenGWASDBStore.staging(dst, overwrite=options.overwrite) as staged:
+        if genome is not None:
+            _carry_admission_counts(src, staged.path)
         # Phase 1: complete the Dense Component via the dense pipeline.
         dense = _complete_dense_component(
             src,
@@ -247,7 +324,7 @@ def _complete_hybrid(
         # overflow CSR rebuilt on the remapped indices.
         analyses = _read_analyses(dense.dir)
         written = _write_shared_tables_and_overflow(
-            staged, src, src_manifest, dense, axis, overflow, naming
+            staged, src, src_manifest, dense, axis, overflow, naming, collision_record
         )
         # Phase 4: manifest, overflow top hits and the shared rollups.
         _finalize_completed_hybrid(
@@ -264,6 +341,14 @@ def _complete_hybrid(
         n_overflow=written.n_associations,
         n_imputed=axis.n_imputed,
     )
+
+
+def _carry_admission_counts(source: Path, staged: Path) -> None:
+    root = open_store(source)
+    ids = [row.analysis_id for row in read_analysis_records(root.analyses_path)]
+    counts = read_membership_counts(root, ids)
+    if counts.content is not None:
+        (staged / ADMISSION_COUNTS_FILE).write_bytes(counts.content)
 
 
 # ── Phase 1: Dense completion ───────────────────────────────────────────────
@@ -338,7 +423,23 @@ def _read_overflow_columns(
         variant_index[rows], z[rows], se[rows], eaf[rows] = (
             found.variant_index, found.z, found.se, found.eaf
         )
-    return reader.structure.offsets, variant_index, z, se, eaf
+    exact = _exact_overflow_se(src, se)
+    return reader.structure.offsets, variant_index, z, se if exact is None else exact, eaf
+
+
+def _exact_overflow_se(src: Path, se: np.ndarray) -> np.ndarray | None:
+    """The source Overflow's exact SEs (`ragged/se_exact`), which an Increment of a
+    release whose `se` is `int8_residual` carries (ADR 0112 §3, #522), in place of the
+    decoded `float16` ones, refused where they disagree with the plane on which cells
+    hold an SE; None for every other source."""
+    group = release_arrays(src)["ragged"]
+    if SE_EXACT not in group:
+        return None
+    exact = np.asarray(group[SE_EXACT][:], dtype=np.float32)
+    if exact.shape != se.shape or not np.array_equal(np.isnan(exact), np.isnan(se)):
+        raise HybridCompletionError(
+            f"{src}: ragged/{SE_EXACT} does not hold an SE exactly where ragged/se does")
+    return exact
 
 
 def _read_source_overflow(src: Path, *, cpras: bool) -> _SourceOverflow:
@@ -646,6 +747,25 @@ class _OverflowWrite:
     dbsnp: dict[str, Any] | None
 
 
+def _carry_collisions(
+    src: Path, staged: Path, axis: _SharedAxis, record: CollisionRecord | None,
+) -> None:
+    """The source's collision record (`store.collisions`) on the completed axis, carried
+    by ALID: completion adds panel rows, so a row's number moves and its variant does not.
+    A source that records none leaves none (spec §2c)."""
+    if record is None:
+        return
+    with closing(open_store(src).variant_axis(aliases=False)) as held:
+        space = release_spaces(src).variant
+
+        def moved(rows: np.ndarray) -> list[int]:
+            alids = held.alid_index.alids(rows, expect_space=space)
+            return [axis.index[str(alid)] for alid in alids]
+
+        known = None if record.known is None else moved(record.known)
+        CollisionRecord.of(moved(record.collided), known).write(staged)
+
+
 def _write_shared_tables_and_overflow(
     staged: StagedRelease,
     src: Path,
@@ -654,6 +774,7 @@ def _write_shared_tables_and_overflow(
     axis: _SharedAxis,
     overflow: _SourceOverflow,
     naming: BuildDbsnp | None,
+    collision_record: CollisionRecord | None,
 ) -> _OverflowWrite:
     """Write the shared variant table and dense_to_shared map on the
     completed axis, then rebuild the overflow CSR on its remapped shared
@@ -674,6 +795,7 @@ def _write_shared_tables_and_overflow(
     )
     if naming is not None and dbsnp_provenance is None:
         raise HybridCompletionError("the completed shared axis did not record dbSNP provenance")
+    _carry_collisions(src, staged.path, axis, collision_record)
     dense_to_shared = np.array([axis.index[a] for a in axis.dense_alids], dtype=np.int32)
     np.save(dense_to_shared_path(staged.path), dense_to_shared)
 
@@ -698,6 +820,7 @@ def _write_shared_tables_and_overflow(
         src_manifest.encoding,
         eaf_baseline=overflow_baseline,
         se_coefficients=_shared_se_coefficients(dense.dir, src_manifest.encoding),
+        exact_se=SE_EXACT in release_arrays(src)["ragged"],
     )
     build_variant_index(staged.path, n_axis=axis.n_shared)
     return _OverflowWrite(csr.n_associations, csr.se_out_of_range, dbsnp_provenance)
@@ -780,7 +903,13 @@ def _finalize_completed_hybrid(
     # The manifest precedes analyses.tsv: overview.html reads manifest.json
     # fresh from output_path for its header (ADR 0032).
     new_release = release_id or f"{src_manifest.release_id}-completed"
-    _write_completed_manifest(
+    dense_completion = _dense_completion_provenance(staged.path)
+    increment_source = src_manifest.provenance.get(INCREMENT_SOURCE)
+    if isinstance(increment_source, Mapping) and (
+        dense_completion.get("ld_panel_digest") != increment_source["ld_panel_digest"]
+    ):
+        raise PinError("the completed Dense Component's LD panel differs from the source record")
+    manifest = _write_completed_manifest(
         staged,
         src_manifest,
         new_release,
@@ -789,10 +918,7 @@ def _finalize_completed_hybrid(
         axis.n_panel,
         axis.n_off_panel,
         axis.n_imputed,
-        # Read back from the component that did the imputation rather than
-        # re-stamped from this function's arguments (issue #116: one panel
-        # per completed store, recorded in `manifest.json`).
-        dense_completion=_dense_completion_provenance(staged.path),
+        dense_completion=dense_completion,
         written=written,
     )
 
@@ -806,8 +932,7 @@ def _finalize_completed_hybrid(
     # root manifest was written above, so from here `shared_axis_root` reads the
     # component as one that shares the axis: the copies go next, and nothing between
     # opens it (the order `shared_axis_root` names).
-    version = completed_manifest_version(src_manifest.format_version, src_manifest)
-    _drop_dense_copies(staged.path, axis, version)
+    _drop_dense_copies(staged.path, axis, manifest.format_version)
 
     log.info(
         "Hybrid completion complete: %d shared variants (%d panel + %d off-panel), "
@@ -875,10 +1000,28 @@ def _fold_panel_crossovers(
         count=len(crossover_idx),
     )
     col_idx = assoc_ai[crossover_idx].astype(np.int64)
-    z_vals = src_z[crossover_idx].astype(np.float32)
-    se_vals = src_se[crossover_idx].astype(np.float32)
-    eaf_vals = src_eaf[crossover_idx].astype(np.float32)
+    values = _Crossed(*(src[crossover_idx].astype(np.float32) for src in (src_z, src_se, src_eaf)))
+    encoded_se = _write_crossover_cells(dense_dir, dense_encoding, row_idx, col_idx, values)
+    return _fold_se_counts(encoded_se, col_idx, n_analyses, dense_encoding)
 
+
+class _Crossed(NamedTuple):
+    """The crossover observations' values, one per cell, each `float32`."""
+
+    z: np.ndarray
+    se: np.ndarray
+    eaf: np.ndarray
+
+
+def _write_crossover_cells(
+    dense_dir: Path,
+    dense_encoding: StoreEncoding,
+    row_idx: np.ndarray,
+    col_idx: np.ndarray,
+    values: _Crossed,
+) -> np.ndarray:
+    """Encode the crossover observations at their Dense cells, write them and an
+    Increment's exact SEs with them, and return the SE codes."""
     root = open_group_for_write(dense_dir / "data.zarr", "a")
     # One encode under the Dense Component's own plan, and every side table
     # rewritten with its plane. The crossed-over cell's EAF moves with its z/se
@@ -888,9 +1031,9 @@ def _fold_panel_crossovers(
     # (`imputed=0`) and so the panel's frequency never stands in for it.
     encoded = AssociationCodec.of_component(root, dense_encoding).encode(
         CellValues(
-            z_vals,
-            se_vals,
-            eaf_vals if "eaf" in root else None,
+            values.z,
+            values.se,
+            values.eaf if "eaf" in root else None,
             imputed=np.zeros(len(row_idx), dtype=np.uint8),
         ),
         Placement.pairs(row_idx, col_idx, int(root["z"].shape[1])),
@@ -900,7 +1043,16 @@ def _fold_panel_crossovers(
     )
     _refuse_unjudged_crossovers(encoded.storable.se_out_of_range)
     write_dense_cells(root, dense_encoding, row_idx, col_idx, encoded)
-    return _fold_se_counts(encoded.se, col_idx, n_analyses, dense_encoding)
+    _fold_exact_se(root, row_idx, col_idx, values.se)
+    se_codes: np.ndarray = encoded.se
+    return se_codes
+
+
+def _fold_exact_se(root: Any, rows: np.ndarray, cols: np.ndarray, se: np.ndarray) -> None:
+    """An Increment's exact SEs (`se_exact`, #522) moved with the crossover observations
+    they belong to; nothing for a Dense Component that carries none."""
+    if SE_EXACT in root:
+        root[SE_EXACT].set_coordinate_selection((rows, cols), se)
 
 
 def _fold_se_counts(
@@ -986,7 +1138,7 @@ def _write_completed_manifest(
     n_imputed: int,
     dense_completion: Mapping[str, Any],
     written: _OverflowWrite,
-) -> None:
+) -> StoreManifest:
     manifest = StoreManifest(
         # Preserved with the format version below: a completed release is
         # written into its source's arrays, so it is in its source's encoding.
@@ -996,7 +1148,11 @@ def _write_completed_manifest(
         # The source's features -- see ADR 0038 §4 and the dense path, which
         # checked it writable before any work began -- and the count every
         # completion records: a 0.2.2 source completes to 0.2.3 (issue #338).
-        format_version=completed_manifest_version(src_manifest.format_version, src_manifest),
+        format_version=(
+            COLLISION_RECORD_FORMAT_VERSION
+            if src_manifest.format_version == COLLISION_RECORD_FORMAT_VERSION
+            else completed_manifest_version(src_manifest.format_version, src_manifest)
+        ),
         primary_layout=PrimaryStorageLayout.HYBRID,
         # Preserved, not re-decided: a completion fills the Dense Component's
         # missing cells, so it neither widens nor narrows what the release
@@ -1022,6 +1178,7 @@ def _write_completed_manifest(
         cpra_normal_form_entry=src_manifest.cpra_normal_form_entry,
     )
     staged.write_manifest(manifest)
+    return manifest
 
 
 def _completed_hybrid_provenance(
@@ -1116,9 +1273,24 @@ def _remapped_overflow_baseline(
     src_baseline = eaf_baseline(sequence_arrays(source_path))
     if src_baseline is None:
         return None
-    out = np.full(int(n_shared), np.nan, dtype=np.float32)
+    old_to_new = np.full(len(src_baseline), -1, dtype=np.int64)
     for src_index, key in vi_to_key.items():
         new_index = new_shared_index.get(key)
         if new_index is not None and 0 <= int(src_index) < len(src_baseline):
-            out[new_index] = src_baseline[int(src_index)]
+            old_to_new[int(src_index)] = new_index
+    return scatter_onto_axis(
+        np.asarray(src_baseline, dtype=np.float32), old_to_new, int(n_shared)
+    )
+
+
+def scatter_onto_axis(
+    values: np.ndarray, old_to_new: np.ndarray, n_after: int, fill: Any = np.nan
+) -> np.ndarray:
+    """A per-variant array moved onto a new axis: `values[i]` lands at `old_to_new[i]`,
+    an old row with no image (-1) leaves, and a new row no old one maps to holds `fill`.
+    Completion moves the Overflow's `eaf_baseline` onto the completed axis by it, and
+    splice moves every per-variant Overflow array onto the spliced one (#521)."""
+    out = np.full(int(n_after), fill, dtype=values.dtype)
+    kept = old_to_new >= 0
+    out[old_to_new[kept]] = values[kept]
     return out

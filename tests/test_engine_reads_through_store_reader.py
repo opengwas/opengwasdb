@@ -94,9 +94,9 @@ EXEMPT_MODULES = {
 #: Functions that write a release's index, or read back what their own module is
 #: writing before it is a release.
 WRITER_FUNCTIONS = {
-    ("opengwasdb/store/rewrite.py", "_write_provenance_index"): (
-        "writes the rewritten release's index.sqlite, holding the completion_quality it "
-        "copies from its source (#471)"
+    ("opengwasdb/store/rewrite.py", "write_completion_quality"): (
+        "creates completion_quality in the staged rewrite or splice index from rows "
+        "already read by the Store Reader, and inspects the schema it created (#471, #521)"
     ),
     ("opengwasdb/completion/fill_shards.py", "shard_checkpoint_fills"): (
         "writes the completion_quality rows of the release it is completing"
@@ -139,7 +139,7 @@ COMPLIANT_ARRAYS_CALLS = frozenset(
         ("opengwasdb/layouts/dense/complete.py", "_record_effective_dense_chunk_shape"),
         ("opengwasdb/layouts/dense/complete.py", "_run_completion"),
         ("opengwasdb/layouts/dense/complete.py", "_dense_shard_rows"),
-        ("opengwasdb/layouts/dense/rho.py", "build_dense_rho"),
+        ("opengwasdb/layouts/dense/rho.py", "_open_grid"),
         ("opengwasdb/layouts/hybrid/complete.py", "_Overwritten.read"),
         ("opengwasdb/store/legacy_conversion.py", "_grid"),
         ("opengwasdb/store/legacy_conversion.py", "_rounded_se"),
@@ -166,6 +166,10 @@ RAW_GROUP_READERS = {
     "opengwasdb/validation/rules/layout.py": "the arrays' chunking against its three recordings",
     "opengwasdb/validation/rules/csr.py": (
         "the CSR's structure: offsets, lengths, a mask's presence"
+    ),
+    "opengwasdb/validation/rules/se_exact.py": (
+        "an Increment's se_exact: its presence, dtype and shape against se's as stored; its "
+        "values come from the association scan's blocks"
     ),
     "opengwasdb/validation/rules/side_tables.py": (
         "the exception and overflow tables as stored, read through the Store Reader's tables"

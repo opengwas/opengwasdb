@@ -63,7 +63,8 @@ def test_a_clean_0_3_0_release_passes_the_threshold_rule_and_stores_no_p(
     digest_releases: dict[str, Path], name: str
 ):
     release = digest_releases[name]
-    assert json.loads((release / "manifest.json").read_text())["format_version"] == "0.3.0"
+    stamp = "0.3.1" if name.startswith("hybrid") else "0.3.0"
+    assert json.loads((release / "manifest.json").read_text())["format_version"] == stamp
     for data in TIERS[name]:
         root = store_arrays.open_group(release / data, "r")
         for key in root["top_hits"]:

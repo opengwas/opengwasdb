@@ -181,6 +181,7 @@ markers = [
   "acceptance: an opengwasdb.ld acceptance run on a whole panel, slower than the realdata tier; run by `pixi run -e dev ld-acceptance-clump`, `ld-acceptance-stores` and `ld-acceptance-genotypes`",
   "realdata: reads the HGDP+1kGP panels under /data/opengwasdb/reference/; IEU nodes only, run by `pixi run -e dev ld-test-realdata`",
   "assembly_gaps: reads the committed GRCh38 gap table; every other test reads one with no gaps (tests/conftest.py, #410)",
+  "trial_store: an ADR 0112 §8a case only the Trial Store has; a real-data equivalence run (SPLICE_EQUIVALENCE) selects `-m \"not trial_store\"` (#522)",
 ]
 
 [tool.ruff]

@@ -194,13 +194,22 @@ def _b_block_z() -> dict[str, float]:
     return {alid: float(CAUSAL_Z * r * s) for alid, r, s in zip(alids, column, sign, strict=True)}
 
 
-def completion_panel(root: Path) -> Path:
-    """An LD reference panel of one block over `COMPLETION_BLOCK` (`_block_ld`)."""
+def completion_panel(root: Path, *, extra: Row | None = None) -> Path:
+    """An LD block over `COMPLETION_BLOCK`, with an optional independent panel variant."""
     v = testdata.variants()
     alids, ld, _sign = _block_ld()
     block = root / "EUR" / "21"
     block.mkdir(parents=True)
     positions = [int(v.pos[i]) for i in COMPLETION_BLOCK]
+    if extra is not None:
+        positions.append(extra.pos)
+        alids.append(extra.alid)
+        order = np.argsort(positions)
+        expanded = np.eye(len(order))
+        expanded[:-1, :-1] = ld
+        ld = expanded[np.ix_(order, order)]
+        positions = [positions[i] for i in order]
+        alids = [alids[i] for i in order]
     name = f"{positions[0]}-{positions[-1]}"
     lines = ["CHR\tSNP\tOA\tEA\tEAF\tBP"]
     for alid, position in zip(alids, positions, strict=True):

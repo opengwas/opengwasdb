@@ -27,6 +27,7 @@ from ogquery.genome import FORMAT_NAME, FORMAT_VERSION, ByteGenome
 
 from opengwasdb.admission.record import ADMISSION_RULES
 from opengwasdb.admission.rules import AdmissionCounts, Reason
+from opengwasdb.model.manifest import ADMISSION_COUNTS_SHA256
 
 if TYPE_CHECKING:
     from opengwasdb.variants.dbsnp_build import BuildDbsnp
@@ -54,10 +55,16 @@ class CpraDeclarations:
     normal_form: dict[str, Any]
     reference_sequence: dict[str, Any]
     admission: dict[str, Any]
+    admission_counts_sha256: str | None = None
 
     def provenance(self) -> dict[str, Any]:
-        """The two entries a manifest's `provenance` holds."""
-        return {"reference_sequence": self.reference_sequence, "admission": self.admission}
+        """The provenances shared by CPRA Builds and the optional Hybrid summary digest."""
+        provenance: dict[str, Any] = {
+            "reference_sequence": self.reference_sequence, "admission": self.admission,
+        }
+        if self.admission_counts_sha256 is not None:
+            provenance[ADMISSION_COUNTS_SHA256] = self.admission_counts_sha256
+        return provenance
 
 
 @dataclass

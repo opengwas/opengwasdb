@@ -25,8 +25,16 @@ import numpy as np
 import zarr
 
 from opengwasdb.model.files import replace_durably
-from opengwasdb.model.manifest import normalise_coverage
+from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, normalise_coverage
 from opengwasdb.store.arrays import STORE_ZARR_FORMAT, open_group
+from opengwasdb.store.collisions import (
+    COLLISION_FILENAMES,
+    COLLISIONS,
+    CollisionRecordError,
+    check_record_files,
+    declares_record,
+    has_record,
+)
 from opengwasdb.store_reader import format as reader_format
 from opengwasdb.store_reader.alid_index import ALID_INDEX_FILENAMES, alid_index_kind
 from opengwasdb.store_reader.alid_sidecar import AlidSidecar
@@ -36,7 +44,6 @@ from opengwasdb.store_reader.format import (
     ALID_SIDECAR_FORMAT_VERSION,
     CPRA_FORMAT_VERSION,
     LAST_0_2_FORMAT_VERSION,
-    WRITTEN_FORMAT_VERSIONS,
     UnsupportedFormatVersion,
     carries_alid_sidecar,
     carries_cpra,
@@ -46,12 +53,13 @@ from opengwasdb.store_reader.format import (
     carries_variant_offsets,
     check_format_version,
     dense_component_shares_axis,
-    format_version_for,
     indels_reference_first,
     parse_format_version,
     split_format_version,
     zarr_format_for_version,
 )
+from opengwasdb.store_reader.format import WRITTEN_FORMAT_VERSIONS as _READER_WRITTEN_FORMATS
+from opengwasdb.store_reader.format import format_version_for as _base_format_version_for
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.panel_axis import AnyVariantAxis, PanelVariantAxis
@@ -89,6 +97,39 @@ _DBSNP_REFUSAL: type[UnsupportedFormatVersion] | None = getattr(
 _RSID_ENVELOPE_REFUSALS = (
     () if _DBSNP_REFUSAL is None else (_DBSNP_REFUSAL, MissingRsidIndex, MalformedRsidIndex)
 )
+
+
+#: A Hybrid's manifest-declared collision record along its shared Variant Axis (spec §2c).
+COLLISION_RECORD_FORMAT_VERSION = "0.3.1"
+WRITTEN_FORMAT_VERSIONS = tuple(sorted(
+    {*_READER_WRITTEN_FORMATS, COLLISION_RECORD_FORMAT_VERSION}, key=parse_format_version
+))
+
+
+def format_version_for(
+    *,
+    carries_regions: bool,
+    reference_first_indels: bool,
+    records_se_out_of_range: bool = True,
+    alid_sidecar: bool = True,
+    carries_collision_record: bool = False,
+    cpra_keys: bool = False,
+    signed_for_alt: bool = False,
+) -> str:
+    """The lowest format that represents the files and features a release carries."""
+    base = _base_format_version_for(
+        carries_regions=carries_regions,
+        reference_first_indels=reference_first_indels,
+        records_se_out_of_range=records_se_out_of_range,
+        alid_sidecar=alid_sidecar,
+        cpra_keys=cpra_keys,
+        signed_for_alt=signed_for_alt,
+    )
+    if not carries_collision_record:
+        return base
+    if base != ALID_SIDECAR_FORMAT_VERSION:
+        raise ValueError("a collision record needs 0.3.0's Variant Axis (spec §2c)")
+    return COLLISION_RECORD_FORMAT_VERSION
 
 
 #: The first `format_version` whose `analyses.tsv` must record
@@ -153,6 +194,7 @@ def check_format_version_stamp(
     carries_regions: bool,
     source: str = "release",
     carries_cpra_normal_form: bool = False,
+    carries_collision_record: bool = False,
 ) -> str:
     """Return `version` if it is the stamp a release with these features gets
     (`format_version_for`); raise otherwise.
@@ -184,6 +226,11 @@ def check_format_version_stamp(
         raise UnsupportedFormatVersion(
             f"{source} is stamped {version}, but it {what} (spec §2, §21.3)"
         )
+    if carries_collision_record and version != COLLISION_RECORD_FORMAT_VERSION:
+        raise UnsupportedFormatVersion(
+            f"{source} is stamped {version}, but {COLLISIONS} needs "
+            f"{COLLISION_RECORD_FORMAT_VERSION} (spec §21.3)"
+        )
     stamp = format_version_for(
         carries_regions=carries_regions,
         reference_first_indels=indels_reference_first(version),
@@ -191,14 +238,79 @@ def check_format_version_stamp(
         alid_sidecar=carries_alid_sidecar(version),
         cpra_keys=carries_cpra_normal_form,
         signed_for_alt=carries_cpra_normal_form,
+        carries_collision_record=carries_collision_record,
     )
     if version != stamp:
-        carried = "regions.tsv" if carries_regions else "no region table"
+        carried = _stamp_evidence(version, carries_regions, carries_collision_record)
         raise UnsupportedFormatVersion(
             f"{source} is stamped {version}, but a release carrying {carried} is {stamp} "
             "(spec §21.3)"
         )
     return version
+
+
+def _stamp_evidence(version: str, carries_regions: bool, carries_collision_record: bool) -> str:
+    if carries_collision_record:
+        return COLLISIONS
+    if version == COLLISION_RECORD_FORMAT_VERSION:
+        return f"no {COLLISIONS} record"
+    return "regions.tsv" if carries_regions else "no region table"
+
+
+def _check_collision_placement(release: StoreRelease, source: str) -> None:
+    for name in COLLISION_FILENAMES:
+        path = release.data_path / name
+        if path.exists() or path.is_symlink():
+            raise UnsupportedFormatVersion(
+                f"{source}: data.zarr/{name} belongs beside the Hybrid's Variant Table "
+                "(spec §2c)"
+            )
+    if release.manifest.primary_layout is not PrimaryStorageLayout.HYBRID and has_record(release):
+        raise UnsupportedFormatVersion(
+            f"{source}: {COLLISIONS} belongs to the shared Variant Axis of a Hybrid release "
+            "(spec §2c)"
+        )
+
+
+def check_release_format_stamp(
+    release: StoreRelease, *, source: str = "release", check_collision_files: bool = True,
+) -> str:
+    """Hold features to their stamp. Validation reports file-set faults in its collision rule."""
+    _check_collision_placement(release, source)
+    manifest = release.manifest
+    version = check_format_version_stamp(
+        manifest.format_version,
+        carries_regions=manifest.regions is not None,
+        carries_collision_record=declares_record(manifest.provenance),
+        carries_cpra_normal_form=declares_cpra_normal_form(manifest),
+        source=source,
+    )
+    if check_collision_files and manifest.primary_layout is PrimaryStorageLayout.HYBRID:
+        try:
+            check_record_files(release)
+        except CollisionRecordError as exc:
+            raise UnsupportedFormatVersion(f"{source}: {exc.diagnostic}") from exc
+    return version
+
+
+def check_hybrid_component_format(
+    hybrid: StoreRelease, dense: StoreRelease, *, source: str = "dense/manifest.json",
+) -> None:
+    """Match the Hybrid and Dense stamps before sharing their root Variant Axis."""
+    outer = hybrid.manifest.format_version
+    inner = dense.manifest.format_version
+    if carries_cpra(outer) and inner != outer:
+        raise UnsupportedFormatVersion(
+            f"{source}: Hybrid format {outer} requires a {outer} Dense Component, "
+            f"found {inner} (spec §2, §16)"
+        )
+    if outer in (ALID_SIDECAR_FORMAT_VERSION, COLLISION_RECORD_FORMAT_VERSION) and (
+        inner != ALID_SIDECAR_FORMAT_VERSION
+    ):
+        raise UnsupportedFormatVersion(
+            f"{source}: Hybrid format {outer} requires a {ALID_SIDECAR_FORMAT_VERSION} "
+            f"Dense Component, found {inner} (spec §2c, §16)"
+        )
 
 
 def newer_than_written(version: str) -> bool:
@@ -435,7 +547,18 @@ def envelope_at(
         | _source_alid_sidecar_at(format_version)
         | _variant_offsets_at(format_version)
         | ({INDEX_FILENAME} if ships else set())
+        | _hybrid_sidecar_files(layout, format_version)
     )
+
+
+def _hybrid_sidecar_files(layout: PrimaryStorageLayout, format_version: str) -> set[str]:
+    if layout is not PrimaryStorageLayout.HYBRID:
+        return set()
+    if carries_cpra(format_version):
+        return {ADMISSION_COUNTS_FILE}
+    if format_version == COLLISION_RECORD_FORMAT_VERSION:
+        return set(COLLISION_FILENAMES)
+    return set()
 
 
 def _variant_offsets_at(format_version: str) -> frozenset[str]:

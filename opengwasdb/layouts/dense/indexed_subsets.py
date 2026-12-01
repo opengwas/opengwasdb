@@ -113,7 +113,11 @@ from opengwasdb.store_reader.encoding.codec import (
 from opengwasdb.store_reader.encoding.plan import SE_MISSING, StoreEncoding
 from opengwasdb.store_reader.encoding.planes import DenseEafPlane, DenseSePlane, DenseZPlane
 from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
-from opengwasdb.store_reader.format import carries_cpra, zarr_format_for_version
+from opengwasdb.store_reader.format import (
+    ALID_SIDECAR_FORMAT_VERSION,
+    carries_cpra,
+    zarr_format_for_version,
+)
 from opengwasdb.store_reader.hybrid import dense_component_path
 from opengwasdb.store_reader.indexed import (
     _IMPUTED_MASK,
@@ -241,7 +245,7 @@ class IndexedSubsetValidationError(IndexedSubsetError):
 
 @dataclass(frozen=True)
 class VariantList:
-    """A parsed canonical-ALID list and the checksum of the bytes it came from."""
+    """A parsed variant key list and the checksum of the bytes it came from."""
 
     path: Path
     sha256: str
@@ -412,10 +416,16 @@ def _is_staging_name(name: str) -> bool:
     return name.startswith(".")
 
 
-def read_variant_list(path: str | Path) -> VariantList:
-    """Read a legacy list of canonical ALIDs, retaining the digest of its bytes."""
+def _variant_list_identity(format_version: str) -> str:
+    return "CPRA" if carries_cpra(format_version) else "ALID"
+
+
+def read_variant_list(
+    path: str | Path, *, format_version: str = ALID_SIDECAR_FORMAT_VERSION,
+) -> VariantList:
+    """Parse keys in the release's format and retain the digest of the list bytes."""
     list_path = Path(path)
-    sha256, lines = _read_variant_keys(list_path, "ALID")
+    sha256, lines = _read_variant_keys(list_path, _variant_list_identity(format_version))
     return VariantList(path=list_path, sha256=sha256, alids=tuple(lines))
 
 
@@ -560,6 +570,25 @@ def _analysis_tiles(
     return [(start, min(start + tile, n_analyses)) for start in range(0, n_analyses, tile)]
 
 
+def flat_row(key: np.ndarray, width: int) -> np.ndarray:
+    """The row of each flat key of a side table over a grid `width` columns wide: a
+    primary table's key is ``variant * n_analyses + analysis`` (spec §6a), a subset's
+    ``analysis * n_subset + slot``. The subset remap and splice's re-key read keys by
+    `flat_row`, `flat_column` and `flat_key` (#521)."""
+    return key // width
+
+
+def flat_column(key: np.ndarray, width: int) -> np.ndarray:
+    """The column of each flat key (`flat_row`)."""
+    return key % width
+
+
+def flat_key(row: np.ndarray, column: np.ndarray, width: int) -> np.ndarray:
+    """The flat key of cell `(row, column)` in a grid `width` columns wide (`flat_row`)."""
+    key: np.ndarray = row * width + column
+    return key
+
+
 def _remap_side_table(
     source_index: np.ndarray,
     source_value: np.ndarray,
@@ -579,7 +608,7 @@ def _remap_side_table(
     n_subset = len(subset)
     slots = _subset_slots(index, subset, n_analyses)
     hit = _subset_side_table_hits(index, slots, subset, n_analyses)
-    new_index = (index % n_analyses)[hit] * n_subset + slots[hit]
+    new_index = flat_key(flat_column(index, n_analyses)[hit], slots[hit], n_subset)
     new_value = value[hit]
     order = np.argsort(new_index, kind="stable")
     return new_index[order], new_value[order]
@@ -589,7 +618,7 @@ def _subset_slots(
     index: np.ndarray, subset: np.ndarray, n_analyses: int
 ) -> np.ndarray:
     """Where each primary cell's variant sits in the subset's Variant Index."""
-    slots: np.ndarray = np.searchsorted(subset, index // n_analyses)
+    slots: np.ndarray = np.searchsorted(subset, flat_row(index, n_analyses))
     return slots
 
 
@@ -605,7 +634,7 @@ def _subset_side_table_hits(
     in_bounds = slots < len(subset)
     slot = np.full(len(index), 0, dtype=np.int64)
     slot[in_bounds] = slots[in_bounds]
-    hit: np.ndarray = subset[slot] == index // n_analyses
+    hit: np.ndarray = subset[slot] == flat_row(index, n_analyses)
     hit[~in_bounds] = False
     return hit
 
@@ -1093,7 +1122,7 @@ def _resolve_inputs(
     observable; the skipped count is recorded beside it, never folded into it.
     """
     _check_assembly(manifest, reference_assembly)
-    identity = "CPRA" if carries_cpra(manifest.format_version) else "ALID"
+    identity = _variant_list_identity(manifest.format_version)
     list_path = Path(variant_list_path)
     sha256, lines = _read_variant_keys(list_path, identity)
     resolved, overflow = _resolve_on_axes(target_path, hybrid_root, list_path, lines)

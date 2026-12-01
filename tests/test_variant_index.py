@@ -445,6 +445,51 @@ def test_augment_adds_the_index_and_records_provenance(tmp_path: Path) -> None:
         add_variant_index(store)
 
 
+def test_augment_refuses_031_on_a_ragged_release_before_writing(tmp_path: Path) -> None:
+    store = _strip_variant_index(_build_ssf_store(tmp_path / "aug", store_id="aug"))
+    manifest_path = store / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["format_version"] == "0.3.0"
+    manifest["format_version"] = "0.3.1"
+    manifest_path.write_text(json.dumps(manifest))
+    assert not has_variant_index(store)
+    before = manifest_path.read_bytes()
+
+    with pytest.raises(VariantIndexError, match="stamped 0.3.1.*source_alid_collisions"):
+        add_variant_index(store)
+
+    assert not has_variant_index(store)
+    assert manifest_path.read_bytes() == before
+
+
+@pytest.mark.parametrize(("fault", "message"), [
+    ("orphan", "is not recorded"),
+    ("missing", "the collision record names it, and it is missing"),
+])
+def test_augment_refuses_an_inconsistent_collision_file_set_before_writing(
+    splice_seed: Path, tmp_path: Path, fault: str, message: str,
+) -> None:
+    from opengwasdb.store.collisions import COLLIDED_FILENAME, COLLISIONS
+
+    store = _strip_variant_index(Path(copytree(splice_seed, tmp_path / "hybrid")))
+    manifest_path = store / "manifest.json"
+    if fault == "orphan":
+        manifest = json.loads(manifest_path.read_text())
+        manifest["format_version"] = "0.3.0"
+        del manifest["provenance"]["build_inputs"][COLLISIONS]
+        manifest_path.write_text(json.dumps(manifest))
+    else:
+        (store / COLLIDED_FILENAME).unlink()
+    assert not has_variant_index(store)
+    before = manifest_path.read_bytes()
+
+    with pytest.raises(VariantIndexError, match=message):
+        add_variant_index(store)
+
+    assert not has_variant_index(store)
+    assert manifest_path.read_bytes() == before
+
+
 def test_augment_never_leaves_the_retired_coverage_spelling(tmp_path: Path) -> None:
     """The augment rewrites `manifest.json` as JSON to record the index, so the
     coverage it leaves behind is the source's spelling. Writing an in-place

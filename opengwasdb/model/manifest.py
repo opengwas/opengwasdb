@@ -14,6 +14,10 @@ from typing import Any
 from opengwasdb.store_reader.enums import AssociationCoverage
 from opengwasdb.store_reader.manifest import StoreManifest as StoreManifest
 
+#: The root CPRA Hybrid summary and its manifest provenance pointer (store format §2).
+ADMISSION_COUNTS_FILE = "admission-counts.json"
+ADMISSION_COUNTS_SHA256 = "admission_counts_sha256"
+
 
 def normalise_coverage(data: dict[str, Any]) -> dict[str, Any]:
     """Rewrite a raw manifest dict's `association_coverage` to the written value.
