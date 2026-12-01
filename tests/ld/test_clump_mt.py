@@ -22,9 +22,10 @@ import numpy as np
 import panel_genome
 import pytest
 import zarr
-from clump_stores import LD_STORE, Row, completion_panel, set_ancestry
+from clump_stores import set_ancestry
 from ogquery.ld.query.ldstore import open as open_ld_store
 from ogquery.ld.store import StoreReader
+from pass2_fixtures import write_vcf
 from splice_releases import copied
 from test_build_ploidy import (
     N,
@@ -38,7 +39,7 @@ from test_build_ploidy import (
 )
 from test_clump_y import ANCESTRY, ROWS, _rewritten, dense_of, slice_of
 from test_clumps import _slices
-from test_hybrid_build import make_manifest, make_vcf
+from test_cpra_hybrid import _HEADER, _VCF, _row
 from typer.testing import CliRunner, Result
 
 import opengwasdb.ld
@@ -55,10 +56,6 @@ from opengwasdb.clumps import (
     open_haploid_ld_stores,
     open_ld_stores,
 )
-from opengwasdb.completion.ld_panel import PanelSource
-from opengwasdb.completion.options import CompletionOptions
-from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
-from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
 from opengwasdb.layouts.hybrid.splice import SpliceError, splice_release
 from opengwasdb.ld.build import build_genotypes
 from opengwasdb.store.fingerprint import release_fingerprint
@@ -313,36 +310,100 @@ def test_clump_refuses_ld_store_mt_without_an_ld_store_for_its_ancestry(
 
 @pytest.fixture(scope="module")
 def haploid_source(stores: dict[str, Path], tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """The two Analyses each have one Y and one MT hit known to its chromosome's Store."""
+    """A Reference-Completed 0.4.0 Hybrid whose two EUR Analyses each have one X, one Y and
+    one MT hit its chromosome's CPRA Store holds, clumped against the X LD Store, the Y Store
+    and the MT Genotype Store. A 0.3 Hybrid cannot be: every LD Store a build writes is a
+    CPRA Store, which no 0.3 release joins (ADR 0108 §9, ADR 0112 §11)."""
     root = tmp_path_factory.mktemp("splice_haploid")
-    listing = root / "dense.txt"
-    listing.write_text("21:42800000:A:G\n")
-    rows = [Row("21", 42_800_000, "A", "G", 8.0)]
-    for key in ("y_store", "mt_store"):
-        chrom, pos, ref, alt = str(table(stores[key]).alid[0]).split(":")
-        rows.append(Row(chrom, int(pos), ref, alt, 8.0))
-    vcf = [f"{r.chrom}\t{r.pos}\t.\t{r.ref}\t{r.alt}\t.\tPASS\t.\tES:SE:AF\t{r.z}:1:0.3\n"
-           for r in rows]
-    manifest = make_manifest(root, [(a, make_vcf(root, a, vcf), a) for a in ("a", "b")])
-    observed = root / "observed"
-    source = root / "source"
-    build_hybrid_from_vcf_manifest(
-        manifest, observed, reference_panel=listing, store_id="haploid-clumps",
-        release_id="haploid-observed", source_assembly="GRCh38",
-    )
+    genome = stores["byte_genome"]
+    keys = [_first_key(stores["genome"], "X"), _first_key(stores["y_store"], "Y"),
+            _first_key(stores["mt_store"], "MT")]
+    dbsnp = _haploid_dbsnp(root / "dbsnp", genome, keys[0])
+    rows = [(*key.split(":")[:1], int(key.split(":")[1]), *key.split(":")[2:]) for key in keys]
+    manifest = root / "source.tsv"
+    manifest.write_text(_HEADER + "".join(
+        _row(name, write_vcf(root / f"{name}.vcf", [
+            (chrom, pos, ref, alt, 8.0, 1.0, 0.3 + 0.01 * k) for chrom, pos, ref, alt in rows
+        ]), _VCF)
+        for k, name in enumerate(("a", "b"))
+    ), encoding="utf-8")
+    references = ["--byte-genome", str(genome), "--dbsnp", str(dbsnp)]
+    axis = root / "axis.tsv.gz"
+    observed, source = root / "observed", root / "source"
+    _ok("extract-variant-reference", str(manifest), "--output-path", str(axis),
+        *references[:2])
+    _ok("build-hybrid", str(manifest), str(observed), *references, "--variant-reference",
+        str(axis), "--store-id", "haploid-clumps", "--release-id", "haploid-observed",
+        "--admission-record", str(root / "admission"))
     set_ancestry(observed, {"a": "EUR", "b": "EUR"})
-    complete_hybrid_store(
-        observed, source, PanelSource(completion_panel(root / "ld_panel"), ancestry="EUR"),
-        CompletionOptions(min_cor=0.0, release_id="haploid-completed"),
-    )
-    clump_store(source, {"EUR": LD_STORE}, {"EUR": stores["y_store"]},
+    _ok("complete-hybrid", str(observed), str(source), *references, "--ld-panel",
+        str(_x_panel(root / "ld_panel", rows[0])), "--min-cor", "0",
+        "--release-id", "haploid-completed")
+    clump_store(source, {"EUR": stores["genome"]}, {"EUR": stores["y_store"]},
                 {"EUR": stores["mt_genotypes"]})
     return source
 
 
-def _splice_args(source: Path, destination: Path) -> list[str]:
+def _ok(*args: str) -> None:
+    result = CliRunner().invoke(app, list(args))
+    assert result.exit_code == 0, (result.output, result.exception)
+
+
+def _first_key(store: Path, chrom: str) -> str:
+    return next(str(key) for key in table(store).keys.tolist() if key.startswith(f"{chrom}:"))
+
+
+def _haploid_dbsnp(directory: Path, genome: Path, named: str) -> Path:
+    """A derived dbSNP table on the stores' Byte Genome naming the X hit alone."""
+    import bz2
+
+    import pysam
+
+    from opengwasdb.variants.dbsnp import derive_dbsnp_rsids
+
+    directory.mkdir()
+    chrom, pos, ref, alt = named.split(":")
+    vcf = directory / "dbsnp.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n##dbSNP_BUILD_ID=157\n##reference=GRCh38.p14\n"
+        '##INFO=<ID=dbSNPBuildID,Number=1,Type=Integer,Description="First build">\n'
+        "##contig=<ID=NC_000023.11>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        f"NC_000023.11\t{pos}\trs1\t{ref}\t{alt}\t.\t.\tdbSNPBuildID=157\n",
+        encoding="utf-8",
+    )
+    zipped = Path(pysam.tabix_index(str(vcf), preset="vcf"))
+    merged = directory / "merged.json.bz2"
+    merged.write_bytes(bz2.compress(b""))
+    output = directory / "table"
+    derive_dbsnp_rsids(zipped, merged, genome, output, command="test", version="test",
+                       commit="test", workers=1)
+    return output
+
+
+def _x_panel(root: Path, row: tuple[Any, ...]) -> Path:
+    """A one-variant CPRA LD panel block on X holding the X hit, so completion runs."""
+    chrom, pos, ref, alt = row
+    block = root / "EUR" / chrom
+    block.mkdir(parents=True)
+    (block / f"{pos}-{pos}.tsv").write_text(
+        f"CHR\tSNP\tOA\tEA\tEAF\tBP\tREF\n{chrom}\t{chrom}:{pos}:{ref}:{alt}\t{ref}\t{alt}"
+        f"\t0.3\t{pos}\t{ref}\n", encoding="utf-8")
+    np.savez_compressed(block / f"{pos}-{pos}.ldeig", values=np.ones(1), vectors=np.ones((1, 1)))
+    return root
+
+
+def _splice_args(
+    source: Path, destination: Path, stores: dict[str, Path], built: Path | None = None,
+) -> list[str]:
+    """`--drop a` from `source`, with the references `built` (the fixture, by default
+    `source` itself) was built on."""
     return ["splice-release", str(source), str(destination), "--drop", "a",
-            "--ld-store", f"EUR={LD_STORE}"]
+            "--ld-store", f"EUR={stores['genome']}", *_references(stores, built or source)]
+
+
+def _references(stores: dict[str, Path], source: Path) -> list[str]:
+    return ["--byte-genome", str(stores["byte_genome"]),
+            "--dbsnp", str(source.parent / "dbsnp" / "table")]
 
 
 @pytest.mark.timeout(30)
@@ -355,7 +416,7 @@ def test_splice_plan_requires_each_recorded_haploid_store(
     haploid_source: Path, stores: dict[str, Path], tmp_path: Path,
     option: str, other: str | None, given: str | None,
 ) -> None:
-    args = [*_splice_args(haploid_source, tmp_path / "destination"), "--plan"]
+    args = [*_splice_args(haploid_source, tmp_path / "destination", stores), "--plan"]
     if other is not None and given is not None:
         args.extend((other, f"EUR={stores[given]}"))
     result = CliRunner().invoke(app, args)
@@ -376,8 +437,10 @@ def test_splice_refuses_an_unpinned_haploid_store(
         match = r"--ld-store-mt AFR.*mapped no MT Store"
     with pytest.raises(SpliceError, match=match):
         splice_release(
-            haploid_source, tmp_path / "destination", drop=["a"], ld_stores={"EUR": LD_STORE},
-            ld_stores_y={"EUR": stores["y_store"]}, ld_stores_mt=mt,
+            haploid_source, tmp_path / "destination", drop=["a"],
+            ld_stores={"EUR": stores["genome"]}, ld_stores_y={"EUR": stores["y_store"]},
+            ld_stores_mt=mt, byte_genome=stores["byte_genome"],
+            dbsnp=haploid_source.parent / "dbsnp" / "table",
         )
     assert not list(tmp_path.iterdir())
 
@@ -400,7 +463,7 @@ def test_splice_refuses_disagreement_between_components_clump_pins(
     attrs["clumps"] = clumps
     destination = tmp_path / "destination"
     args = [
-        *_splice_args(source, destination), "--plan",
+        *_splice_args(source, destination, stores, haploid_source), "--plan",
         "--ld-store-y", f"EUR={stores['y_store']}",
         "--ld-store-mt", f"EUR={stores['mt_genotypes']}",
     ]
@@ -419,7 +482,7 @@ def test_splice_retains_haploid_assignments_and_reclumps_in_both_verdicts(
 ) -> None:
     destination = tmp_path / "destination"
     args = [
-        *_splice_args(haploid_source, destination),
+        *_splice_args(haploid_source, destination, stores),
         "--ld-store-y", f"EUR={stores['y_store']}",
         "--ld-store-mt", f"EUR={stores['mt_genotypes']}",
     ]

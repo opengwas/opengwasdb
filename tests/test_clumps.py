@@ -89,14 +89,12 @@ def _slices(store: Path) -> dict[str, dict[str, np.ndarray]]:
         parts = [(c, int(c.tier.offsets[index]), int(c.tier.offsets[index + 1]))
                  for c in components]
         shared = np.concatenate([c.tier.shared[a:b] for c, a, b in parts])
+        identity = axis.identity_by_indices(shared, expect_space=axis.index_space)
+        # A 0.4.0 release names its rows by CPRA (spec §21.5); "alid" here is the row's key.
+        keys = identity["cpra"] if "cpra" in identity else identity["alid"]
         out[analysis_id] = {
             "shared": shared,
-            "alid": np.array(
-                [
-                    str(a)
-                    for a in axis.identity_by_indices(shared, expect_space=axis.index_space)["alid"]
-                ]
-            ),
+            "alid": np.array([str(a) for a in keys]),
             "z": np.concatenate([c.tier.rows.z[a:b] for c, a, b in parts]),
             "imputed": np.concatenate([c.tier.imputed[a:b] for c, a, b in parts]),
             "lead": np.concatenate([_held(c).lead[a:b] for c, a, b in parts]),
