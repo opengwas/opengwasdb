@@ -160,20 +160,30 @@ def conversions(
     drops were counted over them."""
     found: dict[str, Conversion] = {}
     for pgen in pgens:
-        path = conversion_record(pgen)
-        if not path.is_file():
-            _refuse_unconverted(pgen, path, converted, panel)
+        made = conversion_of(pgen, panel)
+        if made is None:
+            _refuse_unconverted(pgen, conversion_record(pgen), converted, panel)
             continue
-        made = json.loads(path.read_text()).get(CONVERSION_KEY)
-        if not isinstance(made, dict) or set(made) != Conversion.__required_keys__:
-            raise InputError(f"panel {panel}: {path.name} holds no conversion record")
         if made["samples_sha256"] != samples_sha256[pgen]:
             raise InputError(
                 f"panel {panel}: {pgen.name} was converted for {made['samples']} samples that are "
                 f"not the build's; build it with its effective keep, {pgen.stem}.keep (ADR 0109)"
             )
-        found[pgen.name] = cast(Conversion, made)
+        found[pgen.name] = made
     return found
+
+
+def conversion_of(pgen: Path, panel: str) -> Conversion | None:
+    """The conversion record beside `pgen` (its `provenance` key), or None where there is none;
+    one that is there but not a whole record is refused, naming it. The one reader of it: a
+    build's plan takes a Y or MT fileset's sample mask from it, and provenance its counts."""
+    path = conversion_record(pgen)
+    if not path.is_file():
+        return None
+    made = json.loads(path.read_text()).get(CONVERSION_KEY)
+    if not isinstance(made, dict) or set(made) != Conversion.__required_keys__:
+        raise InputError(f"panel {panel}: {path.name} holds no conversion record")
+    return cast(Conversion, made)
 
 
 def _refuse_unconverted(pgen: Path, path: Path, converted: set[Path], panel: str) -> None:

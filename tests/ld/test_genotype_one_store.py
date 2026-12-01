@@ -38,19 +38,11 @@ from store_copies import private_sidecar_copy
 
 import opengwasdb.ld
 from opengwasdb.ld.build import build_genotypes
-from opengwasdb.ld.build.inputs import Samples, read_keep
-
-#: The module builds five Stores once, two with a k = 10 PC Check: about 3.5 s alone, inside its
-#: first test, and past ogld's 5 s under a loaded node.
-pytestmark = pytest.mark.timeout(30)
+from opengwasdb.ld.build.haploid import _write_keep
+from opengwasdb.ld.build.inputs import Samples, psam_column, psam_iids, read_keep
+from opengwasdb.ld.format import NEAR_BP
 
 K = 10
-NEAR_BP = 3_000_000
-
-
-def _write_keep(path: Path, iids: list[str]) -> Path:
-    path.write_text("#IID\n" + "".join(f"{iid}\n" for iid in iids))
-    return path
 
 
 def mt_covered() -> list[str]:
@@ -71,25 +63,61 @@ def filesets(root: Path) -> dict[str, Path]:
     return {"y": y, "mt": mt}
 
 
+# Each Store is a fixture of its own, built when a test first needs it, so no one test's setup
+# carries every build (CONTRIBUTING.md, Test tiers: an LD test fits in 5 s).
+
+
 @pytest.fixture(scope="module")
-def stores(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+def made(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """The Y and MT filesets, and the directory every Store of the module is built in."""
     root = tmp_path_factory.mktemp("one-store")
-    made = filesets(root)
+    return {**filesets(root), "root": root}
+
+
+@pytest.fixture(scope="module")
+def genome(made: dict[str, Path]) -> Path:
+    """One Byte Genome for every build, as the real ones share GRCh38's: a Store Release joins
+    every store it is clumped against on one sequence digest."""
+    return panel_genome.genome_for((testdata.panel().pgen, made["y"], made["mt"]))
+
+
+@pytest.fixture(scope="module")
+def main(made: dict[str, Path], genome: Path) -> Path:
+    """The main Store: the Test Panel alone, at k = 10."""
+    out = made["root"] / "main"
+    build_genotypes(fx.inputs(testdata.panel().pgen, K, byte_genome=genome), out)
+    return out
+
+
+@pytest.fixture(scope="module")
+def one(made: dict[str, Path], genome: Path) -> Path:
+    """The one Store: the Test Panel, Y and MT, with the panel's keep."""
+    out = made["root"] / "one"
     pgens = (testdata.panel().pgen, made["y"], made["mt"])
-    # One Byte Genome for every build, as the real ones share GRCh38's: a Store Release joins
-    # every store it is clumped against on one sequence digest.
-    genome = panel_genome.genome_for(pgens)
-    main = root / "main"
-    build_genotypes(fx.inputs(testdata.panel().pgen, K, byte_genome=genome), main)
-    for name in ("y", "mt"):
-        build_genotypes(
-            fx.inputs(made[name], K, keep=root / f"{name}.keep", pc_check_from=main,
-                      byte_genome=genome),
-            root / f"{name}_store",
-        )
-    build_genotypes(fx.inputs(testdata.panel().pgen, K, pgen=pgens, byte_genome=genome),
-                    root / "one")
-    return {"main": main, "y": root / "y_store", "mt": root / "mt_store", "one": root / "one"}
+    build_genotypes(fx.inputs(testdata.panel().pgen, K, pgen=pgens, byte_genome=genome), out)
+    return out
+
+
+def _alone(made: dict[str, Path], genome: Path, main: Path, name: str) -> Path:
+    """`name`'s fileset built alone with its Effective Keep, borrowing the main Store's PC Check:
+    today's separate Y or MT Store (ADR 0109, D5)."""
+    out = made["root"] / f"{name}_store"
+    build_genotypes(
+        fx.inputs(made[name], K, keep=made["root"] / f"{name}.keep", pc_check_from=main,
+                  byte_genome=genome),
+        out,
+    )
+    return out
+
+
+@pytest.fixture(scope="module")
+def y_store(made: dict[str, Path], genome: Path, main: Path) -> Path:
+    return _alone(made, genome, main, "y")
+
+
+@pytest.fixture(scope="module")
+def mt_store(made: dict[str, Path], genome: Path, main: Path) -> Path:
+    return _alone(made, genome, main, "mt")
 
 
 def record(store: Path) -> dict[str, Any]:
@@ -111,60 +139,67 @@ def matrix(store: Path, alids: list[str]) -> np.ndarray[Any, Any]:
     return found
 
 
-def test_the_fixture_s_masks_are_not_the_whole_axis(stores: dict[str, Path]) -> None:
+def test_the_autosomes_of_the_one_store_equal_the_main_store_s(main: Path, one: Path) -> None:
+    """The autosomes keep every sample, so adding Y and MT changes none of their r."""
+    alids = keys(main, "22")[:300]
+    np.testing.assert_array_equal(matrix(one, alids), matrix(main, alids))
+
+
+def test_the_fixture_s_masks_are_not_the_whole_axis(
+    main: Path, y_store: Path, mt_store: Path
+) -> None:
     """Y and MT each hold fewer samples than the main Store, so their n, basis and t_far differ
     from the axis's, and Y holds pairs beyond near_bp, where only t_far keeps a pair."""
-    n = {name: record(stores[name])["panel"]["n"] for name in ("main", "y", "mt")}
+    held = {"main": main, "y": y_store, "mt": mt_store}
+    n = {name: record(store)["panel"]["n"] for name, store in held.items()}
     assert n == {"main": 771, "y": int(ploidy.MALES.sum()), "mt": len(mt_covered())}
-    assert len({record(stores[name])["t_far"] for name in ("main", "y", "mt")}) == 3
-    positions = [int(k.split(":")[1]) for k in keys(stores["y"], "Y")]
+    assert len({record(store)["t_far"] for store in held.values()}) == 3
+    positions = [int(k.split(":")[1]) for k in keys(y_store, "Y")]
     assert max(positions) - min(positions) > NEAR_BP
 
 
 @pytest.mark.parametrize("chrom", ["Y", "MT"])
 def test_ld_on_y_and_mt_from_the_one_store_equals_the_separate_store_s(
-    stores: dict[str, Path], chrom: str
+    one: Path, chrom: str, request: pytest.FixtureRequest
 ) -> None:
-    separate = stores[chrom.lower()]
+    separate: Path = request.getfixturevalue(f"{chrom.lower()}_store")
     alids = keys(separate, chrom)
     assert len(alids) > 100
-    assert keys(stores["one"], chrom) == alids, "the one Store keeps the same variants"
+    assert keys(one, chrom) == alids, "the one Store keeps the same variants"
     expected = matrix(separate, alids)
     assert (np.abs(expected[~np.isnan(expected)]) < 1).any(), "r is not all ±1"
     if chrom == "Y":  # MT spans 6 kb; Y's chr22 positions span 34 Mb, past near_bp
         assert np.isnan(expected).any(), "some far pairs on Y are below Y's t_far"
-    np.testing.assert_array_equal(matrix(stores["one"], alids), expected)
-
-
-def test_the_autosomes_of_the_one_store_equal_the_main_store_s(stores: dict[str, Path]) -> None:
-    """The autosomes keep every sample, so adding Y and MT changes none of their r."""
-    alids = keys(stores["main"], "22")[:300]
-    np.testing.assert_array_equal(matrix(stores["one"], alids), matrix(stores["main"], alids))
+    np.testing.assert_array_equal(matrix(one, alids), expected)
 
 
 # ── seam 2: a sample outside a chromosome's mask is never read as a genotype ────────────────
 
 
 def _psam_sexes(pgen: Path) -> list[str]:
-    return [line.split()[1] for line in pgen.with_suffix(".psam").read_text().splitlines()[1:]]
+    """The SEX of each of `pgen`'s psam samples, in its order, by the build's own psam readers."""
+    psam = pgen.with_suffix(".psam")
+    sexes = psam_column(psam, "SEX", fx.PANEL_ID)
+    assert sexes is not None
+    return [sexes[iid] for iid in psam_iids(psam, fx.PANEL_ID)]
 
 
-def test_the_y_fileset_holds_females_with_y_calls(stores: dict[str, Path]) -> None:
+def test_the_y_fileset_holds_females_with_y_calls(made: dict[str, Path]) -> None:
     """The planted rows: the Y pgen's psam lists the 385 females, and their Y calls are not all
     REF, so a female read as a genotype would move r (and a build would refuse her on Y)."""
-    pgen = stores["one"].parent / "y.pgen"
+    pgen = made["y"]
     females = np.flatnonzero(np.array(_psam_sexes(pgen)) == "2")
     assert len(females) == 385
     calls = ploidy.hemizygous(fx.hard_calls()[ploidy.chr22()], np.ones(ploidy.N, dtype=np.bool_))
     assert (calls[:, females] != 0).any()
 
 
-def test_y_is_read_for_its_males_alone(stores: dict[str, Path]) -> None:
+def test_y_is_read_for_its_males_alone(made: dict[str, Path], one: Path) -> None:
     """The one Store's Y fileset selects the 386 males of its psam, no female, and its mask is
     the males on the axis (seam 2)."""
-    held = record(stores["one"])
+    held = record(one)
     y = next(f for f in held["filesets"] if f["pgen"]["path"].endswith("y.pgen"))
-    sexes = _psam_sexes(stores["one"].parent / "y.pgen")
+    sexes = _psam_sexes(made["y"])
     assert len(y["subset"]) == 386
     assert {sexes[i] for i in y["subset"]} == {"1"}, "no female is selected on Y"
     mask = held["sample_masks"][y["mask"]]
@@ -173,13 +208,13 @@ def test_y_is_read_for_its_males_alone(stores: dict[str, Path]) -> None:
 
 @pytest.mark.parametrize("reader", ["validate", "open"])
 def test_a_y_selection_holding_a_female_is_refused(
-    stores: dict[str, Path], tmp_path: Path, reader: str
+    made: dict[str, Path], one: Path, tmp_path: Path, reader: str
 ) -> None:
     """The Y fileset's selection edited to read a female in place of a male, the count kept:
     validation names the fileset's mask, and ogquery refuses the Store at open (seam 2)."""
-    copy, root, held = private_sidecar_copy(stores["one"], tmp_path)
+    copy, root, held = private_sidecar_copy(one, tmp_path)
     y = next(f for f in held["filesets"] if f["pgen"]["path"].endswith("y.pgen"))
-    sexes = _psam_sexes(stores["one"].parent / "y.pgen")
+    sexes = _psam_sexes(made["y"])
     female = next(i for i, sex in enumerate(sexes) if sex == "2")
     y["subset"] = sorted([*y["subset"][1:], female])
     root.attrs["genotype_store"] = held
@@ -194,11 +229,11 @@ def test_a_y_selection_holding_a_female_is_refused(
 # ── seam 3: each chromosome's n and t_far, recorded and validated ──────────────────────────────
 
 
-def test_each_chromosome_records_its_n_and_t_far(stores: dict[str, Path]) -> None:
+def test_each_chromosome_records_its_n_and_t_far(one: Path) -> None:
     """Hand-worked: t_far = max(0.001, 20.84 / (n − k − 1)) at k = 10 (ld-store §3), so
     20.84 / 760 for the 771 samples of 21 and 22, 20.84 / 375 for Y's 386 males and
     20.84 / 605 for MT's 616 samples."""
-    held = record(stores["one"])
+    held = record(one)
     assert held["format_version"] == "0.3.0"
     found = {name: (c["n"], c["t_far"]) for name, c in held["chromosomes"].items()}
     assert found == {
@@ -208,14 +243,14 @@ def test_each_chromosome_records_its_n_and_t_far(stores: dict[str, Path]) -> Non
         "MT": (616, 20.84 / 605),
     }
     assert held["t_far"] == 20.84 / 760 and held["panel"]["n"] == 771
-    assert not any(opengwasdb.ld.validate(stores["one"]).values())
+    assert not any(opengwasdb.ld.validate(one).values())
 
 
 @pytest.mark.parametrize("field", ["n", "t_far"])
 def test_a_tampered_chromosome_n_or_t_far_fails_validation(
-    stores: dict[str, Path], tmp_path: Path, field: str
+    one: Path, tmp_path: Path, field: str
 ) -> None:
-    copy, root, held = private_sidecar_copy(stores["one"], tmp_path)
+    copy, root, held = private_sidecar_copy(one, tmp_path)
     held["chromosomes"]["Y"][field] += 1 if field == "n" else 0.01
     root.attrs["genotype_store"] = held
     findings = opengwasdb.ld.validate(copy)

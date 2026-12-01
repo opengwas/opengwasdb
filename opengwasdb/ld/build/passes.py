@@ -15,7 +15,6 @@ windows.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -150,13 +149,8 @@ def _converted_for(pgen: Path, kept: list[str], panel: str) -> list[str] | None:
     lists: its effective keep, `<stem>.keep` beside it (`haploid.convert`), which must hold the
     samples its record hashes and only kept ones. None for a fileset read for every kept sample:
     one with no conversion record, or one converted for exactly the keep file's samples."""
-    path = record.conversion_record(pgen)
-    if not path.is_file():
-        return None
-    made = json.loads(path.read_text()).get(record.CONVERSION_KEY)
-    if not isinstance(made, dict) or "samples_sha256" not in made:
-        raise InputError(f"panel {panel}: {path.name} holds no conversion record")
-    if made["samples_sha256"] == Samples(tuple(kept)).sha256():
+    made = record.conversion_of(pgen, panel)
+    if made is None or made["samples_sha256"] == Samples(tuple(kept)).sha256():
         return None
     effective = pgen.with_suffix(".keep")
     if not effective.is_file():
@@ -168,8 +162,9 @@ def _converted_for(pgen: Path, kept: list[str], panel: str) -> list[str] | None:
     mine = read_keep(effective, panel)
     if Samples(tuple(mine)).sha256() != made["samples_sha256"]:
         raise InputError(
-            f"panel {panel}: {effective.name} is not the samples {path.name} records its "
-            "conversion kept (their SHA-256 differs)"
+            f"panel {panel}: {effective.name} is not the samples "
+            f"{record.conversion_record(pgen).name} records its conversion kept (their SHA-256 "
+            "differs)"
         )
     outside = sorted(set(mine) - set(kept))
     if outside:

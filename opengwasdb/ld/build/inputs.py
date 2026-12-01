@@ -26,6 +26,7 @@ from typing import Final
 import numpy as np
 import numpy.typing as npt
 from ogquery.ld.format import InputError
+from ogquery.ld.genotypes import layout
 
 #: Records a build reads at a time: bounds the genotype block a pass holds.
 CHUNK_RECORDS: Final = 65_536
@@ -44,8 +45,9 @@ class Samples:
         return len(self.iids)
 
     def sha256(self) -> str:
-        """`panel.samples_sha256`: SHA-256 of the sorted IIDs, one per line (ld-store §7)."""
-        return hashlib.sha256(("\n".join(sorted(self.iids)) + "\n").encode()).hexdigest()
+        """`panel.samples_sha256`: SHA-256 of the sorted IIDs, one per line (ld-store §7), by its
+        one owner, ogquery's `samples_sha256`, which a sample mask's record is checked with."""
+        return layout.samples_sha256(self.iids)
 
 
 @dataclass(frozen=True)
@@ -122,10 +124,9 @@ def _iid_column(header: list[str], where: str, panel: str) -> int:
 
 
 def psam_iids(psam: Path, panel: str) -> list[str]:
-    """A psam's IIDs, in its order."""
-    lines = _lines(psam, panel)
-    column = _iid_column(lines[0].split(), psam.name, panel)
-    return [line.split()[column] for line in lines[1:] if line.strip()]
+    """A psam's IIDs, in its order, through their one owner, ogquery's
+    `ogquery.ld.genotypes.layout.psam_iids`, which a Genotype Store's read uses too (#538)."""
+    return layout.psam_iids(psam, panel=panel)
 
 
 def psam_column(psam: Path, name: str, panel: str) -> dict[str, str] | None:

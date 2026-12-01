@@ -50,14 +50,13 @@ from opengwasdb.ld.build import build_genotypes
 from opengwasdb.store import open_store
 from opengwasdb.validation import validate_store
 from opengwasdb.validation.rules.clumps import RULES
-
-#: The module builds four Stores and a Hybrid once, about 3.5 s, inside its first test.
-pytestmark = pytest.mark.timeout(30)
+from opengwasdb.variants.ploidy import X_PARS
 
 ANCESTRY = "EUR"
 HITS = 40
 PAR_RECORDS = 150
-X_PAR1_STOP = 2_781_479
+#: PAR1's last X position (GRCh38), the ploidy zones' owner's.
+X_PAR1_STOP = X_PARS[0][1]
 
 
 def x_positions() -> np.ndarray[Any, Any]:
@@ -67,8 +66,14 @@ def x_positions() -> np.ndarray[Any, Any]:
     return positions
 
 
+# Each Store is a fixture of its own, built when a test first needs it, so no one test's setup
+# carries every build (CONTRIBUTING.md, Test tiers: an LD test fits in 5 s).
+
+
 @pytest.fixture(scope="module")
-def stores(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+def made(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """The X, Y and MT filesets, the Byte Genome every build shares (a Store Release joins every
+    store it is clumped against on one sequence digest), and the directory they are built in."""
     root = tmp_path_factory.mktemp("clump_one_store")
     x = write(root / "x", "X", x_calls(), positions=x_positions())
     made = filesets(root)
@@ -77,33 +82,52 @@ def stores(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     primary = (*map(str, range(1, 23)), "X", "Y", "MT")
     other = [(chrom, 1, "A") for chrom in primary if chrom not in held]
     genome = panel_genome.write_genome(root / "genome.bytes", [*placed, *other])
-    build_genotypes(fx.inputs(x, byte_genome=genome), root / "main")
-    for name in ("y", "mt"):
-        build_genotypes(
-            fx.inputs(made[name], keep=root / f"{name}.keep", byte_genome=genome),
-            root / f"{name}_store",
-        )
-    build_genotypes(fx.inputs(x, pgen=(x, made["y"], made["mt"]), byte_genome=genome),
-                    root / "one")
-    return {"main": root / "main", "y": root / "y_store", "mt": root / "mt_store",
-            "one": root / "one", "byte_genome": genome}
+    return {**made, "x": x, "root": root, "byte_genome": genome}
 
 
-def _hits(stores: dict[str, Path]) -> list[tuple[str, int, str, str]]:
-    x = keys(stores["main"], "X")
+def _built(made: dict[str, Path], name: str, *pgens: Path, keep: Path | None = None) -> Path:
+    out = made["root"] / name
+    extra = {} if keep is None else {"keep": keep}
+    build_genotypes(fx.inputs(pgens[0], pgen=pgens, byte_genome=made["byte_genome"], **extra), out)
+    return out
+
+
+@pytest.fixture(scope="module")
+def one(made: dict[str, Path]) -> Path:
+    """The one Store of X, Y and MT, with the panel's keep."""
+    return _built(made, "one", made["x"], made["y"], made["mt"])
+
+
+@pytest.fixture(scope="module")
+def separate(made: dict[str, Path]) -> dict[str, Path]:
+    """Today's separate Stores: X alone (the main Store), Y alone and MT alone from their keeps."""
+    root = made["root"]
+    return {
+        "main": _built(made, "main", made["x"]),
+        "y": _built(made, "y_store", made["y"], keep=root / "y.keep"),
+        "mt": _built(made, "mt_store", made["mt"], keep=root / "mt.keep"),
+    }
+
+
+def _hits(one: Path) -> list[tuple[str, int, str, str]]:
+    """40 hits on PAR1, non-PAR X, Y and MT, from the one Store, whose variants on each are the
+    separate Stores' (`test_genotype_one_store`)."""
+    x = keys(one, "X")
     par = [k for k in x if int(k.split(":")[1]) <= X_PAR1_STOP][:HITS]
     non_par = [k for k in x if int(k.split(":")[1]) > X_PAR1_STOP][:HITS]
-    picked = [*par, *non_par, *keys(stores["y"], "Y")[:HITS], *keys(stores["mt"], "MT")[:HITS]]
+    picked = [*par, *non_par, *keys(one, "Y")[:HITS], *keys(one, "MT")[:HITS]]
     assert len(picked) == 4 * HITS, "the fixture holds 40 hits of each kind"
     return [(c, int(p), r, a) for c, p, r, a in (k.split(":") for k in picked)]
 
 
 @pytest.fixture(scope="module")
-def release(stores: dict[str, Path], tmp_path_factory: pytest.TempPathFactory) -> Path:
+def release(
+    made: dict[str, Path], one: Path, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
     """The Hybrid of the module docstring, Observed-Only, unclumped."""
     root = tmp_path_factory.mktemp("one_store_hybrid")
-    genome = stores["byte_genome"]
-    rows = _hits(stores)
+    genome = made["byte_genome"]
+    rows = _hits(one)
     dbsnp = _haploid_dbsnp(root / "dbsnp", genome, ":".join(map(str, rows[0])))
     manifest = root / "source.tsv"
     manifest.write_text(_HEADER + "".join(
@@ -148,53 +172,53 @@ def _same_clumps(one: list[Any], other: list[Any]) -> None:
         np.testing.assert_array_equal(mine.r, theirs.r)
 
 
-def test_the_hybrid_clumps_against_the_one_store_as_against_the_separate_stores(
-    stores: dict[str, Path], release: Path, tmp_path: Path
+def test_the_one_store_is_recorded_for_y_and_mt_at_their_own_n_and_t_far(
+    one: Path, release: Path, tmp_path: Path
 ) -> None:
-    separate = _clumped(release, tmp_path / "separate", {ANCESTRY: stores["main"]},
-                        {ANCESTRY: stores["y"]}, {ANCESTRY: stores["mt"]})
-    one = _clumped(release, tmp_path / "one", {ANCESTRY: stores["one"]})
+    copy = Path(shutil.copytree(release, tmp_path / "one"))
+    run = clump_store(copy, {ANCESTRY: one})
+    with open_ld_store(one) as ld:
+        held = ld.provenance["chromosomes"]
+    for key, name in (("ld_stores_y", "Y"), ("ld_stores_mt", "MT")):
+        entry = getattr(run, key)[ANCESTRY]
+        assert entry["location"] == str(one)
+        assert (entry["n"], entry["t_far"], entry["r2"]) == (
+            held[name]["n"], held[name]["t_far"], held[name]["t_far"])
+    assert run.ld_stores[ANCESTRY]["n"] == 771
+    result = validate_store(copy, rules=[rule.name for rule in RULES],
+                            ld_stores={ANCESTRY: one})
+    assert result.ok, [f.as_dict() for f in result.findings]
+    assert "clumps.reclump" not in result.skipped, "the re-clump ran, with the one Store alone"
+
+
+def test_the_hybrid_clumps_against_the_one_store_as_against_the_separate_stores(
+    one: Path, separate: dict[str, Path], release: Path, tmp_path: Path
+) -> None:
+    apart = _clumped(release, tmp_path / "separate", {ANCESTRY: separate["main"]},
+                     {ANCESTRY: separate["y"]}, {ANCESTRY: separate["mt"]})
+    together = _clumped(release, tmp_path / "one", {ANCESTRY: one})
     # Meaningful: every hit is clumped, and on each chromosome some hit is a member of another's
     # clump, its r not the +r_scale a lead's is (§18.1).
     chromosome = np.concatenate(_chromosomes(release))
-    lead = np.concatenate([c.lead for c in separate])
-    r = np.concatenate([c.r for c in separate])
+    lead = np.concatenate([c.lead for c in apart])
+    r = np.concatenate([c.r for c in apart])
     assert (lead >= 0).all(), "no hit is absent"
     for name in ("X", "Y", "MT"):
         on = chromosome == name
         assert on.sum() == (4 if name == "X" else 2) * HITS, f"both Analyses' {name} hits"
         assert (r[on] != fx.R_SCALE).any(), f"some {name} hit is a member, not a lead"
-    _same_clumps(one, separate)
-
-
-def test_the_one_store_is_recorded_for_y_and_mt_at_their_own_n_and_t_far(
-    stores: dict[str, Path], release: Path, tmp_path: Path
-) -> None:
-    copy = Path(shutil.copytree(release, tmp_path / "one"))
-    run = clump_store(copy, {ANCESTRY: stores["one"]})
-    with open_ld_store(stores["one"]) as ld:
-        held = ld.provenance["chromosomes"]
-    for key, name in (("ld_stores_y", "Y"), ("ld_stores_mt", "MT")):
-        entry = getattr(run, key)[ANCESTRY]
-        assert entry["location"] == str(stores["one"])
-        assert (entry["n"], entry["t_far"], entry["r2"]) == (
-            held[name]["n"], held[name]["t_far"], held[name]["t_far"])
-    assert run.ld_stores[ANCESTRY]["n"] == 771
-    result = validate_store(copy, rules=[rule.name for rule in RULES],
-                            ld_stores={ANCESTRY: stores["one"]})
-    assert result.ok, [f.as_dict() for f in result.findings]
-    assert "clumps.reclump" not in result.skipped, "the re-clump ran, with the one Store alone"
+    _same_clumps(together, apart)
 
 
 def test_another_y_store_beside_a_store_holding_y_is_refused(
-    stores: dict[str, Path], release: Path, tmp_path: Path
+    one: Path, separate: dict[str, Path], release: Path, tmp_path: Path
 ) -> None:
     copy = Path(shutil.copytree(release, tmp_path / "both"))
     with pytest.raises(ClumpRefusal, match="holds Y under its own sample mask"):
-        clump_store(copy, {ANCESTRY: stores["one"]}, {ANCESTRY: stores["y"]})
+        clump_store(copy, {ANCESTRY: one}, {ANCESTRY: separate["y"]})
     assert not (copy / "dense" / "data.zarr" / "top_hits" / "p_5e_08" / "clumps").exists()
     # The same Store given again, as a splice re-gives a recorded store, is the one it holds.
-    clump_store(copy, {ANCESTRY: stores["one"]}, {ANCESTRY: stores["one"]})
+    clump_store(copy, {ANCESTRY: one}, {ANCESTRY: one})
 
 
 # ── seam 5: Genotype Stores of 0.2.0, as the interim EUR main, Y and MT Stores are ──────────
@@ -215,8 +239,9 @@ def as_0_2_0(store: Path, to: Path) -> Path:
 
 
 def test_genotype_stores_of_0_2_0_still_read_validate_and_clump(
-    stores: dict[str, Path], release: Path, tmp_path: Path
+    separate: dict[str, Path], release: Path, tmp_path: Path
 ) -> None:
+    stores = separate
     old = {name: as_0_2_0(stores[name], tmp_path / name) for name in ("main", "y", "mt")}
     for name, store in old.items():
         assert json.loads((store / "zarr.json").read_text())["attributes"]["genotype_store"][

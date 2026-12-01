@@ -8,6 +8,9 @@ Accepted. Issue [#538](https://github.com/opengwas/opengwasdb/issues/538), under
   the same Store as the autosomes and X, one Store per ancestry. The masks (Y: males; MT: the
   samples with a chrM call; the autosomes and X: every sample) and the PCs staying autosomal are
   the owner's (ADR 0109, D5) and #538's.
+- **Ruled by the orchestrator** at #538's review round 1: decisions 2, 3 and 6 accepted; the remit
+  of `--ld-store-y` and `--ld-store-mt` (decision 7); and that a request is judged by its
+  chromosome's own t_far (decision 8).
 - **Taken in implementation** (#538), open to review: the format's keys, where a Y or MT mask comes
   from (the conversion's Effective Keep), the sample axis's order, the refusals, the validation
   rule, and how clumping routes Y and MT rows to the one Store.
@@ -75,8 +78,9 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
 5. **A sample outside a chromosome's mask is never read as a genotype.** The pgen is read for the
    mask's samples alone, and no value stands in for the others. ogquery's reader refuses, at
    open, a fileset read for more or fewer samples than its mask holds, or for other samples (the
-   SHA-256 of its psam's IIDs as it selects them), and, per request, rows whose fileset is read
-   for another mask than their chromosome's. It keeps a chromosome's pairs at that chromosome's
+   SHA-256 of its psam's IIDs as it selects them) or for them in another order or at other
+   positions than its mask's on the axis (the axis being the selection of a fileset of the whole
+   axis), and, per request, rows whose fileset is read for another mask than their chromosome's. It keeps a chromosome's pairs at that chromosome's
    floors. `genotypes.masks` validates the masks, the chromosomes' n, t_far and floors, Y's
    females (0), the fileset selections against the axis (IIDs and order), and each chromosome's
    rows against its mask.
@@ -91,10 +95,27 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    `ld_stores_mt` record it with the chromosome's n, `samples_sha256`, t_far and r2 and the
    Store's other identity keys, so `clumps.structure`, `clumps.greedy` and `clumps.reclump` hold
    it as they hold a Y or MT Store. A Y mask recording a female, or unknown sexes, is refused.
-   `--ld-store-y` or `--ld-store-mt` naming another store for such an ancestry is refused: the
-   rows would have two stores and the choice would go unrecorded. Naming the same path is
-   accepted, as that Store, so a splice that re-gives each recorded store works unchanged.
    Re-clumping in `validate` needs only `--ld-store`.
+
+   **The remit of `--ld-store-y` and `--ld-store-mt`** (*ruled by the orchestrator*, review round
+   1 of #538). They give an ancestry a store of Y or MT alone beside an LD Store that does not hold
+   that chromosome: an LD Store, a Genotype Store before 0.3.0, or a 0.3.0 Genotype Store of Y
+   alone or MT alone, judged as ADR 0109 decision 5 judges a Y or MT Store. This is what EUR
+   clumping needs: its LD Store is Pan-UKB's, with no Y or MT, and its Y and MT come from the
+   HGDP+1kGP EUR Genotype Store. Where the ancestry's LD Store already holds the chromosome under
+   its own mask, the flag naming another path is refused (the rows would have two stores and the
+   choice would go unrecorded), and naming the same path is accepted as that Store, so a splice
+   that re-gives each recorded store replays unchanged.
+
+8. **A request is judged, and its Bound published, by its chromosome's own t_far**
+   (*ruled by the orchestrator*, review round 1). ogquery's `proxies` and `clump` judge a request
+   on a masked chromosome against that chromosome's t_far as well as the Store's
+   (`Reader.t_far_of`), refusing what a Store of it alone would refuse
+   (`threshold_below_t_far`, naming the chromosome and its t_far). `Proxies.t_far` and
+   `LDMatrix.t_far` publish the largest t_far of their chromosomes, and a matrix over
+   chromosomes of different t_far labels each cell's Bound by its own chromosome's
+   (`LDMatrixByChromosome.t_far_by_chromosome`). On EUR, Y's t_far is 0.0792 and the Store's
+   0.0314: a Y proxies request at r² 0.05 is refused, as the Y Store refuses it.
 
 ## Considered options
 
@@ -122,11 +143,7 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
   (`tests/ld/test_clump_one_store.py`).
 - Genotype Stores of 0.1.0 and 0.2.0 read, validate and clump as before, each chromosome from the
   one axis. A package before this one refuses a 0.3.0 Genotype Store.
-- ogquery's `matrix`, `proxies` and `clump` judge a request against the Store's own t_far (the
-  whole axis's). On a masked chromosome, a request between that and the chromosome's t_far is
-  answered at the chromosome's floor: pairs beyond near_bp under the chromosome's t_far are
-  absent, as they are in a Y or MT Store, but the refusal a Y Store would give is not given.
-  Clumping asks at the chromosome's t_far and is unaffected. Judging per chromosome is ogquery's
-  query layer's to decide.
+- `LDStore.t_far` stays the Store's own (the whole axis's), which clumping uses for the
+  autosomes and X; `LDStore.t_far_of(chrom)` is a masked chromosome's.
 - A male heterozygous non-PAR X call is still set missing by the X conversion and refused by the
   build (36 in EUR, one sample); the owner's ruling on it is pending and this ADR makes no rule.

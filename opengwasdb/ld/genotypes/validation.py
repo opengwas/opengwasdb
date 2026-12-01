@@ -15,8 +15,9 @@ from ogquery.ld.genotypes.layout import (
     check_input,
     chromosome_samples,
     mapped_arrays,
-    psam_iids,
+    mask_selection_problem,
     samples_sha256,
+    selected_iids,
 )
 
 from opengwasdb.ld.format import VALIDATION_RULES, REncoding, t_far
@@ -235,11 +236,9 @@ def _mask_shapes(path: Path, masks: list[dict[str, Any]], n_axis: int, axis_sha:
 
 
 def _read_iids(path: Path, fileset: dict[str, Any]) -> list[str]:
-    """The IIDs a fileset is read for, in the order its columns are read (subset, then order)."""
-    iids = psam_iids(path / str(fileset["psam"]["path"]))
-    read = [iids[int(at)] for at in fileset["subset"]]
-    order = fileset["order"]
-    return read if order is None else [read[int(at)] for at in order]
+    """The IIDs a fileset is read for, in the order its columns are read (ogquery's
+    `selected_iids`, which the reader's open checks a mask with too)."""
+    return selected_iids(path / str(fileset["psam"]["path"]), fileset["subset"], fileset["order"])
 
 
 def _fileset_masks(path: Path, record: dict[str, Any], masks: list[dict[str, Any]]) -> None:
@@ -265,10 +264,11 @@ def _fileset_order(path: Path, record: dict[str, Any], masks: list[dict[str, Any
     axis = _read_iids(path, whole[0])
     for fileset in filesets:
         mask = masks[int(fileset["mask"])]
-        if _read_iids(path, fileset) != [axis[int(at)] for at in mask["samples"]]:
+        problem = mask_selection_problem(_read_iids(path, fileset), axis, mask["samples"])
+        if problem is not None:
             raise ValueError(
-                f"{path}: {Path(fileset['pgen']['path']).name} reads its samples in another "
-                f"order, or other samples, than the axis holds at sample mask {fileset['mask']}"
+                f"{path}: {Path(fileset['pgen']['path']).name}, sample mask {fileset['mask']}, "
+                f"{problem}"
             )
 
 

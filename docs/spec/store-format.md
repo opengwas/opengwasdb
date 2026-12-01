@@ -3566,10 +3566,13 @@ joins a lead at r̂² > r2 and d < W, plink2's edges.
   MT Store for each of those chromosomes it holds: its Y and MT rows go to it at r2 equal to that
   chromosome's `t_far`, and `ld_stores_y` and `ld_stores_mt` record it, the entry's `n`,
   `samples_sha256`, `t_far` and `r2` the chromosome's (its mask's), every other key the Store's.
-  A Y mask recording any female, or unknown sexes, is refused. `--ld-store-y` or `--ld-store-mt`
-  naming another store for such an ancestry is refused, naming both; naming the same path is
-  that Store (as a splice re-gives a recorded store). Re-clumping needs only `--ld-store`.
-  `--ld-store-y` and `--ld-store-mt` remain for LD Stores and for Genotype Stores before 0.3.0.
+  A Y mask recording any female, or unknown sexes, is refused. Re-clumping needs only
+  `--ld-store`. `--ld-store-y` and `--ld-store-mt` give a store of Y or MT alone beside an LD
+  Store that does not hold that chromosome: an LD Store, a Genotype Store before 0.3.0, or a 0.3.0
+  Genotype Store of that chromosome alone, as EUR's Y and MT come from HGDP+1kGP beside Pan-UKB's
+  LD Store (ADR 0113, decision 7). For an ancestry whose LD Store holds the chromosome under its
+  own mask, the flag naming another store is refused, naming both, and naming the same path is
+  that Store (as a splice re-gives a recorded store).
 
 - **A Y or MT row goes to that chromosome's store alone.** Without one, it is marked −1 and is
   never given to the ancestry's LD Store, so a group records a clumped Y or MT row only beside
