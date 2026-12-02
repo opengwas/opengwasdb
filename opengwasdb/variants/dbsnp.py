@@ -1086,8 +1086,9 @@ class DbsnpRsids:
     def merged_into(self, rsids: Iterable[int]) -> dict[int, int]:
         """Each of ``rsids`` dbSNP merged into another, with the current rsid it was merged
         into (the table's merged pairs, sorted by the merged rsid); an rsid never merged
-        has no entry."""
-        wanted = np.fromiter(set(rsids), dtype=np.int64)
+        has no entry. An rsid outside the table's `RSID_DTYPE` range was merged into
+        nothing: it is never narrowed onto another rsid."""
+        wanted = _in_rsid_range({int(rsid) for rsid in rsids}).astype(np.int64)
         merged = self.merged_rsid
         if not len(wanted) or not len(merged):
             return {}

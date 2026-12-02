@@ -1090,12 +1090,19 @@ def test_the_nearest_placement_follows_a_merge_and_says_where_none_is_on_the_con
     table = DbsnpRsids(
         _derive(vcf, _write_merged(tmp_path / "m.json.bz2"), genome_path, tmp_path / "d").path
     )
-    assert table.merged_into([100, 1200]) == {100: 11}
+    # An rsid past any table's range (one past int64's, one past uint64's, which wraps to
+    # rs100 if narrowed) merges into nothing and is placed nowhere: never an error.
+    wide = [2**63, 2**64 + 100]
+    assert table.merged_into([100, 1200, *wide]) == {100: 11}
+    assert table.placements(wide) == dict.fromkeys(wide, frozenset())
     asked = [(21, "1", 12), (21, "1", 4), (100, "1", 10), (80, "1", 2), (80, "2", 9),
-             (1200, "1", 4), (99999, "1", 4), (25, "1", 1), (11, "1", 4), (2**32 + 11, "1", 4)]
+             (1200, "1", 4), (99999, "1", 4), (25, "1", 1), (11, "1", 4), (2**32 + 11, "1", 4),
+             *((rsid, "1", 4) for rsid in wide)]
     near = table.nearest_placements(
         [r for r, _, _ in asked], [c for _, c, _ in asked], [p for _, _, p in asked]
     )
     # rs11 names 1:4:C:T; 2**32 + 11, which a uint32 would read as 11, is in no table.
-    assert near.held.tolist() == [True, True, True, True, True, False, False, True, True, False]
-    assert near.distance.tolist() == [3, 0, 6, -1, 7, -1, -1, 14, 0, -1]
+    assert near.held.tolist() == [
+        True, True, True, True, True, False, False, True, True, False, False, False,
+    ]
+    assert near.distance.tolist() == [3, 0, 6, -1, 7, -1, -1, 14, 0, -1, -1, -1]
