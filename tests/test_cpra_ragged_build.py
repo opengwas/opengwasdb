@@ -15,7 +15,6 @@ import gzip
 import json
 import re
 from collections.abc import Sequence
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -348,7 +347,8 @@ def test_a_lifted_esi_row_whose_rs_name_dbsnp_places_far_away_is_dropped(
 
     # A version-2 Variant Reference checks the lift only where it was extracted against
     # the build's own table: one naming another table, or none, is refused before a row
-    # is read, as Dense and Hybrid refuse it (#542, #543).
+    # is read, as Dense and Hybrid refuse it (#542, #543). `named_build` holds the check,
+    # and the Dense test builds through it from an artifact naming its own table.
     kept = sorted(values(store))
     assert len(kept) == len(LIFT_RSID_CASES) - 5  # the fixture keeps what it names
     rows = "".join(
@@ -357,33 +357,26 @@ def test_a_lifted_esi_row_whose_rs_name_dbsnp_places_far_away_is_dropped(
             kept, [case for case in LIFT_RSID_CASES if not case[2]], strict=True
         )
     )
-    other = dbsnp_writer_table(tmp_path / "other", genome)
-    artifacts = {}
-    for name, preamble in (("ours", cpra_artifact_preamble(genome, table)),
-                           ("other", cpra_artifact_preamble(genome, other))):
-        artifacts[name] = tmp_path / f"{name}.variant-ref.tsv.gz"
-        with gzip.open(artifacts[name], "wt", encoding="utf-8") as handle:
-            handle.write(preamble + rows)
-    marker, _named, *rest = cpra_artifact_preamble(genome, table).splitlines(keepends=True)
-    artifacts["none"] = tmp_path / "none.variant-ref.tsv.gz"
-    with gzip.open(artifacts["none"], "wt", encoding="utf-8") as handle:
-        handle.write(marker + "".join(rest) + rows)
+    marker, named, *rest = cpra_artifact_preamble(genome, table).splitlines(keepends=True)
+    label, identity = named.split("\t", 1)
+    assert label == "#dbsnp"  # the preamble names the build's table; another differs from it
+    other = json.dumps({**json.loads(identity), "vcf_sha256": "0" * 64}, sort_keys=True)
     prefix = tmp_path / "lifted" / "source" / "test"
-    for name, said in (("ours", None), ("other", "extracted against dbSNP table {"),
-                       ("none", "extracted against no dbSNP table")):
+    for name, preamble, said in (
+        ("other", [marker, f"{label}\t{other}\n", *rest], "extracted against dbSNP table {"),
+        ("none", [marker, *rest], "extracted against no dbSNP table"),
+    ):
+        artifact = tmp_path / f"{name}.variant-ref.tsv.gz"
+        with gzip.open(artifact, "wt", encoding="utf-8") as handle:
+            handle.write("".join(preamble) + rows)
         built = tmp_path / f"{name}.opengwasdb"
-        build = partial(
-            build_ragged_from_besd, prefix, built, store_id="cpra", release_id="r1",
-            association_coverage="cis", source_build="hg19", store_esi_eaf=True,
-            allow_unverified_eaf=True, chain_file=tmp_path / "lifted" / "two.chain",
-            variant_reference=artifacts[name], byte_genome=genome, dbsnp=table,
-        )
-        if said is None:
-            build()
-            assert sorted(values(built)) == kept
-            continue
         with pytest.raises(ValueError, match=re.escape(said)):
-            build()
+            build_ragged_from_besd(
+                prefix, built, store_id="cpra", release_id="r1", association_coverage="cis",
+                source_build="hg19", store_esi_eaf=True, allow_unverified_eaf=True,
+                chain_file=tmp_path / "lifted" / "two.chain", variant_reference=artifact,
+                byte_genome=genome, dbsnp=table,
+            )
         assert not built.exists()
 
 
