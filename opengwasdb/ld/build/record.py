@@ -17,7 +17,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final, cast
+from typing import Any, Final, cast
 
 import numpy as np
 import zarr
@@ -34,15 +34,29 @@ from ogquery.ld.format import (
 
 from opengwasdb.ld.build.alleles import Sexes
 from opengwasdb.ld.build.variant_set import PASSING_FILTERS
-from opengwasdb.ld.format import Conversion, CpraNormalFormEntry, PcCheckFrom, Ploidy, Sourced
+from opengwasdb.ld.format import (
+    Conversion,
+    CpraNormalFormEntry,
+    PcCheckFrom,
+    Ploidy,
+    Sourced,
+    XDrops,
+)
+from opengwasdb.ld.format.provenance import is_count, is_digest
 from opengwasdb.variants.ploidy import MALE_X_CODING, NON_AUTOSOMES, X_PARS
 from opengwasdb.version import __version__
 
 #: A Y or MT conversion's record beside its fileset (`haploid.convert`), and its key holding
 #: what the build's provenance records of it.
 CONVERSION_SUFFIX: Final = ".conversion.json"
+#: An X conversion's record of the non-PAR sites it dropped, beside its fileset
+#: (`conversion.convert_x`).
+X_DROPS_SUFFIX: Final = ".x-male-het.json"
 #: The chromosomes a fileset holds only as `haploid.convert` made it, by the owner's rule.
 CONVERTED: Final = ("Y", "MT")
+#: Those, and X, whose fileset must have its `convert_x` drop record: each is refused without
+#: its record.
+RECORDED: Final = ("X", *CONVERTED)
 CONVERSION_KEY: Final = "provenance"
 _STATUS: Final = Path("/proc/self/status")
 _CLEAR_REFS: Final = Path("/proc/self/clear_refs")
@@ -120,7 +134,7 @@ def ploidy_record(
     chromosomes: list[str],
     sexes: Sexes,
     mac_min_haploid: int,
-    conversions: dict[str, Conversion],
+    conversions: dict[str, Conversion | XDrops],
 ) -> Ploidy | None:
     """`variant_filters.ploidy` for a build whose Variant Set holds X, Y or MT, else None: the
     non-autosomes built, the sexes counted, the male X coding, the PARs, the haploid floor and
@@ -140,7 +154,8 @@ def ploidy_record(
         "mac_min_haploid": mac_min_haploid,
     }
     if conversions:
-        record["conversions"] = conversions
+        # ogquery types `Ploidy.conversions` as `dict[str, Conversion]`; X's `XDrops` is in it too.
+        record["conversions"] = cast("dict[str, Any]", conversions)
     return record
 
 
@@ -149,26 +164,42 @@ def conversion_record(pgen: Path) -> Path:
     return pgen.with_suffix(CONVERSION_SUFFIX)
 
 
+def x_drops_record(pgen: Path) -> Path:
+    """Where an X conversion records the sites it dropped beside its fileset (`convert_x`)."""
+    return pgen.with_suffix(X_DROPS_SUFFIX)
+
+
 def conversions(
-    pgens: list[Path], converted: set[Path], samples_sha256: Mapping[Path, str], panel: str
-) -> dict[str, Conversion]:
-    """Each fileset's conversion record (its `provenance` key), by the pgen's name, for those
-    that have one. A fileset in `converted` (it holds Y or MT) without one is refused: it was
-    made some other way than by the owner's rule, and its drops would reach no record. A
-    fileset converted for other samples than the build reads it for (`samples_sha256`, by pgen:
-    the build's keep, or the fileset's sample mask in a one-Store build, #538) is refused: its
-    drops were counted over them."""
-    found: dict[str, Conversion] = {}
+    pgens: list[Path],
+    held: dict[Path, frozenset[str]],
+    samples_sha256: Mapping[Path, str],
+    panel: str,
+) -> dict[str, Conversion | XDrops]:
+    """Each fileset's conversion record, by the pgen's name, for those that have one: a Y or MT
+    fileset's `Conversion` (its `provenance` key) or an X fileset's `XDrops`. `held` is the
+    chromosomes each supplied fileset holds, filtered out or not. One holding X, Y or MT without
+    its record is refused: it was made some other way than by the owner's rule (for X, before its
+    drops were recorded), and its drops would reach no record, not even as zero. One holding X
+    with Y or MT is refused, since one name could not carry both records. A fileset converted for
+    other samples than the build reads it for (`samples_sha256`, by pgen: the build's keep, or
+    the fileset's sample mask in a one-Store build, #538) is refused: its drops were counted over
+    them."""
+    found: dict[str, Conversion | XDrops] = {}
     for pgen in pgens:
+        mine = held.get(pgen, frozenset())
+        if "X" in mine and mine & set(CONVERTED):
+            raise InputError(
+                f"panel {panel}: {pgen.name} holds X with Y or MT; convert each to a fileset of "
+                "its own, so that each has its record (ADR 0109)"
+            )
+        if "X" in mine:
+            found[pgen.name] = _x_drops(pgen, samples_sha256[pgen], panel)
+            continue
         made = conversion_of(pgen, panel)
         if made is None:
-            _refuse_unconverted(pgen, conversion_record(pgen), converted, panel)
+            _refuse_unconverted(pgen, conversion_record(pgen), bool(mine & set(RECORDED)), panel)
             continue
-        if made["samples_sha256"] != samples_sha256[pgen]:
-            raise InputError(
-                f"panel {panel}: {pgen.name} was converted for {made['samples']} samples that are "
-                f"not the build's; build it with its effective keep, {pgen.stem}.keep (ADR 0109)"
-            )
+        _refuse_other_samples(pgen, cast(dict[str, object], made), samples_sha256[pgen], panel)
         found[pgen.name] = made
     return found
 
@@ -186,12 +217,82 @@ def conversion_of(pgen: Path, panel: str) -> Conversion | None:
     return cast(Conversion, made)
 
 
-def _refuse_unconverted(pgen: Path, path: Path, converted: set[Path], panel: str) -> None:
-    if pgen in converted:
+def _refuse_other_samples(
+    pgen: Path, made: dict[str, object], samples_sha256: str, panel: str
+) -> None:
+    if made["samples_sha256"] != samples_sha256:
+        counted = f"{made['samples']} " if "samples" in made else ""
         raise InputError(
-            f"panel {panel}: {pgen.name} holds {' or '.join(CONVERTED)} but has no {path.name}: "
-            f"make it with `opengwasdb ld convert`, which applies the owner's rule and records "
-            f"its drops (ADR 0109)"
+            f"panel {panel}: {pgen.name} was converted for {counted}samples that are not the "
+            f"build's; build it with its effective keep, {pgen.stem}.keep (ADR 0109)"
+        )
+
+
+def x_drops_whole(made: object) -> bool:
+    """An X drop record is whole: the X chromosome and a rule; `dropped` a count equal to the
+    sites', each naming its ID and at least one causing male; the kept samples' digest."""
+    if not isinstance(made, dict) or not isinstance(made.get("sites"), list):
+        return False
+    return (
+        _x_head(made)
+        and made["dropped"] == len(made["sites"])
+        and all(_whole_site(site) for site in made["sites"])
+    )
+
+
+def _x_head(made: dict[str, object]) -> bool:
+    return (
+        made.get("chromosome") == "X"
+        and isinstance(made.get("rule"), str)
+        and is_count(made.get("dropped"))
+        and is_digest(made.get("samples_sha256"))
+    )
+
+
+def _whole_site(site: object) -> bool:
+    if not isinstance(site, dict) or not isinstance(site.get("id"), str) or not site["id"]:
+        return False
+    iids = site.get("iids")
+    return isinstance(iids, list) and bool(iids) and all(isinstance(i, str) and i for i in iids)
+
+
+def x_drops_current(pgen: Path) -> bool:
+    """`pgen`'s X drop record is there and whole: what a cached X conversion needs beside its
+    stamp (`haploid.convert` likewise reads its record before reusing a fileset)."""
+    path = x_drops_record(pgen)
+    if not path.is_file():
+        return False
+    try:
+        return x_drops_whole(json.loads(path.read_text()))
+    except json.JSONDecodeError:
+        return False
+
+
+def _x_drops(pgen: Path, samples_sha256: str, panel: str) -> XDrops:
+    """`pgen`'s `XDrops` from its drop record; the record is refused unless it is whole."""
+    path = x_drops_record(pgen)
+    if not path.is_file():
+        _refuse_unconverted(pgen, path, True, panel)
+    made = json.loads(path.read_text())
+    if not x_drops_whole(made):
+        raise InputError(f"panel {panel}: {path.name} holds no X drop record")
+    _refuse_other_samples(pgen, made, samples_sha256, panel)
+    ids = "".join(f"{site['id']}\n" for site in made["sites"]) or "\n"
+    return {
+        "chromosome": "X",
+        "rule": made["rule"],
+        "dropped": len(made["sites"]),
+        "sites_sha256": hashlib.sha256(ids.encode()).hexdigest(),
+        "samples_sha256": made["samples_sha256"],
+    }
+
+
+def _refuse_unconverted(pgen: Path, path: Path, converted: bool, panel: str) -> None:
+    if converted:
+        raise InputError(
+            f"panel {panel}: {pgen.name} holds {' or '.join(RECORDED)} but has no {path.name}: "
+            f"make it with the owner's conversion, which applies the rule and records its drops "
+            f"(`opengwasdb ld convert` for Y and MT, `convert_x` for X; ADR 0109)"
         )
 
 

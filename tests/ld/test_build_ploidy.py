@@ -11,6 +11,7 @@ counts one ALT allele; Y and MT are haploid in everyone who has them.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 from collections.abc import Callable
@@ -76,6 +77,8 @@ def write(
     prefix.with_name(prefix.name + ".psam").write_text("\n".join(out) + "\n")
     if chrom in ("Y", "MT"):
         converted(pgen, default_samples(chrom), chrom)
+    if chrom == "X":
+        x_converted(pgen, default_samples(chrom), [])
     return pgen
 
 
@@ -86,6 +89,26 @@ def default_samples(chrom: str) -> str:
         iids = [line.split()[0] for line in testdata.panel().psam.read_text().splitlines()[1:]]
         return Samples(tuple(i for i, m in zip(iids, MALES, strict=True) if m)).sha256()
     return Samples(tuple(read_keep(testdata.panel().keep, fx.PANEL_ID))).sha256()
+
+
+#: The rule an X conversion records, as `conversion.convert_x` writes it.
+X_RULE = (
+    "a non-PAR X variant with a heterozygous male among the kept samples is dropped "
+    "(ADR 0109, owner ruling 1 Dec 2026)"
+)
+
+
+def x_converted(pgen: Path, samples_sha256: str, sites: list[tuple[str, list[str]]]) -> None:
+    """`pgen`'s X drop record, as `conversion.convert_x` writes it beside the fileset: each
+    dropped site (ID, the males heterozygous there)."""
+    record = {
+        "chromosome": "X",
+        "rule": X_RULE,
+        "dropped": len(sites),
+        "sites": [{"id": i, "iids": iids} for i, iids in sites],
+        "samples_sha256": samples_sha256,
+    }
+    pgen.with_suffix(".x-male-het.json").write_text(json.dumps(record))
 
 
 def x_calls() -> npt.NDArray[np.int8]:
@@ -357,6 +380,133 @@ def test_a_converted_fileset_s_drops_reach_the_store_s_provenance(tmp_path: Path
     ploidy = filters["ploidy"]
     assert ploidy["conversions"] == {"mt.pgen": record}
     assert ploidy["conversions"]["mt.pgen"]["uncovered"] == 151
+
+
+def test_an_x_build_records_the_sites_its_conversion_dropped(tmp_path: Path) -> None:
+    """The count and the identity of X's dropped sites (their IDs' SHA-256, one per line in the
+    record's order) reach `ploidy.conversions`, with no sample identifier (#526, ADR 0109)."""
+    pgen = write(tmp_path / "x", "X", x_calls())
+    kept = default_samples("X")
+    sites = [("X:3000000:A:G", ["M1"]), ("X:3000200:A:G", ["M1", "M2"])]
+    x_converted(pgen, kept, sites)
+    provenance = opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
+    filters: Any = provenance["variant_filters"]
+    expected_sites = hashlib.sha256(b"X:3000000:A:G\nX:3000200:A:G\n").hexdigest()
+    assert filters["ploidy"]["conversions"] == {
+        "x.pgen": {
+            "chromosome": "X",
+            "rule": X_RULE,
+            "dropped": 2,
+            "sites_sha256": expected_sites,
+            "samples_sha256": kept,
+        }
+    }
+    assert "M1" not in json.dumps(filters), "no sample identifier is recorded"
+
+
+def test_an_x_build_with_no_dropped_site_records_zero(tmp_path: Path) -> None:
+    pgen = write(tmp_path / "x", "X", x_calls())
+    provenance = opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
+    filters: Any = provenance["variant_filters"]
+    made = filters["ploidy"]["conversions"]["x.pgen"]
+    assert made["dropped"] == 0
+    assert made["sites_sha256"] == hashlib.sha256(b"\n").hexdigest()
+
+
+def test_an_x_fileset_converted_before_the_drop_record_is_refused_naming_it(
+    tmp_path: Path,
+) -> None:
+    """An X fileset with no drop record (made before the rule, or any other way) is refused,
+    not recorded as zero drops: a Store lacking sites without saying so is the silent error."""
+    pgen = write(tmp_path / "x", "X", x_calls())
+    pgen.with_suffix(".x-male-het.json").unlink()
+    with pytest.raises(
+        opengwasdb.ld.InputError, match=r"x\.pgen holds X .* no x\.x-male-het\.json"
+    ):
+        opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
+
+
+def test_every_x_fileset_needs_its_drop_record_even_if_none_of_its_rows_survive(
+    tmp_path: Path,
+) -> None:
+    """chr21 and 22 build, but an X fileset whose rows all fail FILTER and which has no record is
+    refused, naming it: a build never skips the check for an X it then filtered away."""
+    autosomes = fx.write_fileset(tmp_path / "auto")
+    pgen = write(tmp_path / "x", "X", x_calls())
+    pgen.with_suffix(".x-male-het.json").unlink()
+    pvar = pgen.with_suffix(".pvar")
+    lines = pvar.read_text().splitlines()
+    pvar.write_text("\n".join([lines[0], *(line[:-1] + "q10" for line in lines[1:])]) + "\n")
+    with pytest.raises(opengwasdb.ld.InputError, match=r"x\.pgen holds .* no x\.x-male-het\.json"):
+        opengwasdb.ld.build(fx.inputs(autosomes, pgen=(autosomes, pgen)), tmp_path / "store")
+
+
+def test_a_fileset_holding_x_and_y_is_refused_not_given_one_record(tmp_path: Path) -> None:
+    """One label must not overwrite another's requirement: X and Y in one fileset are refused."""
+    calls = x_calls()
+    pgen = write(tmp_path / "xy", "X", calls)
+    lines = pgen.with_suffix(".pvar").read_text().splitlines()
+    half = 1 + len(lines) // 2
+    lines[half:] = [line.replace("X", "Y", 1).replace("X:", "Y:", 1) for line in lines[half:]]
+    pgen.with_suffix(".pvar").write_text("\n".join(lines) + "\n")
+    converted(pgen, default_samples("Y"), "Y")
+    keep = males_keep(tmp_path)
+    with pytest.raises(opengwasdb.ld.InputError, match="X with Y or MT"):
+        opengwasdb.ld.build(fx.inputs(pgen, keep=keep), tmp_path / "store")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"sites": [{"id": "X:3000000:A:G", "iids": []}], "dropped": 1},
+        {"dropped": -1, "sites": []},
+        {"dropped": True, "sites": [{"id": "X:1:A:G", "iids": ["M1"]}]},
+        {"samples_sha256": ""},
+        {"samples_sha256": "xyz"},
+        {"chromosome": "Y"},
+    ],
+    ids=["no-male", "negative", "bool", "empty-hash", "not-hex", "wrong-chromosome"],
+)
+def test_an_x_drop_record_that_is_not_whole_is_refused(
+    tmp_path: Path, change: dict[str, Any]
+) -> None:
+    pgen = write(tmp_path / "x", "X", x_calls())
+    path = pgen.with_suffix(".x-male-het.json")
+    path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
+    with pytest.raises(opengwasdb.ld.InputError, match=r"x\.x-male-het\.json holds no X drop"):
+        opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"dropped": -1}, {"dropped": True}, {"sites_sha256": None}, {"samples_sha256": "ab"}],
+    ids=["negative", "bool", "null-hash", "short-hash"],
+)
+def test_a_store_s_x_drops_are_checked_for_their_types_not_only_their_keys(
+    change: dict[str, Any],
+) -> None:
+    """ld-store §7: `dropped` is a count and each hash a SHA-256; `xdrops_typed` (what validation
+    applies to a Store's `conversions`) refuses what has the keys but not the types."""
+    from opengwasdb.ld.format import xdrops_typed
+
+    whole = {
+        "chromosome": "X",
+        "rule": X_RULE,
+        "dropped": 2,
+        "sites_sha256": "a" * 64,
+        "samples_sha256": "b" * 64,
+    }
+    assert xdrops_typed(whole)
+    assert not xdrops_typed({**whole, **change})
+
+
+def test_an_x_fileset_converted_for_other_samples_than_the_build_s_is_refused(
+    tmp_path: Path,
+) -> None:
+    pgen = write(tmp_path / "x", "X", x_calls())
+    x_converted(pgen, "0" * 64, [])
+    with pytest.raises(opengwasdb.ld.InputError, match="not the build's"):
+        opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
 
 
 def test_a_fileset_converted_for_other_samples_than_the_build_s_is_refused(tmp_path: Path) -> None:

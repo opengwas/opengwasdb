@@ -165,10 +165,9 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
    - The MAC filter and `a1_frequency` count over copies.
 
    A one-copy sample holding any dosage but 0 or 2 is refused, naming the record and the sample.
-   A pgen made by `conversion.x_steps` (decision 3) has already set a male's non-PAR
-   heterozygote missing (`--set-invalid-haploid-missing`), so this refusal cannot fire for it:
-   the missing call meets build-inputs §7's refusal of any missing call instead. The one-copy
-   refusal stays for a pgen made by any other route.
+   A pgen made by `conversion.convert_x` (decision 3) holds no male non-PAR heterozygote: its
+   site was dropped (the 1 December 2026 clarification under decision 3), so this refusal cannot
+   fire for it. The one-copy refusal stays for a pgen made by any other route.
 
 2. **Ploidy zones** (`opengwasdb.variants.ploidy`, the one owner of the boundaries and of the
    non-autosome set). *Taken in implementation.* Each position is in one zone:
@@ -200,6 +199,25 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
      (21,246 records) holds no male heterozygote, so nothing was set missing (#519 round 8).
    - The three phased v2 X BCFs (PAR1, non-PAR, PAR2) are concatenated in that order into one X
      fileset before conversion.
+   - **Clarification, 1 December 2026 (owner ruling, #526 stage 1): a non-PAR X variant with any
+     male heterozygous call among the kept samples is dropped during conversion, and each drop is
+     recorded.** The first R2 EUR build refused 36 missing chrX genotypes: male HGDP01371 is
+     heterozygous (`0|1`) at 36 non-PAR sites, which `--set-invalid-haploid-missing` made missing
+     and build-inputs §7 refuses. Across the five unrelated keeps there are 143 such calls in 8
+     males, each at a different site (EUR 36, AFR 13, EAS 94, AMR 0, SAS 0). So, as for Y and
+     MT's complete-variant rule, the site goes and every sample stays on X; no genotype is
+     invented. `convert_x` writes the dropped sites and the males that caused them, with the
+     count, to `<fileset>.x-male-het.json`, and the last step carries `--exclude`, so an X
+     fileset stamped before this rule is converted again. A male's PAR heterozygote is kept (the
+     PARs are diploid), and a call missing in the source is neither dropped nor filled. The
+     record is beside the fileset, and the build carries its `dropped` count, a hash of the sites
+     and the samples they were found among into the Store's `variant_filters.ploidy.conversions`
+     (the owner's ruling on the same day: a Store lacking sites without saying so is the silent
+     error). A build from an X fileset with no drop record is refused.
+     Non-PAR is the engine's (`X_PARS`, as this ADR defines the PARs), not plink2's split: plink2
+     also treats X:1-10,000 and X:156,030,896 onward as PAR, so a male's heterozygote there is
+     found by position and dropped too. Records are compared by row, since IDs may repeat; a
+     dropped ID shared with a clean record stops the conversion.
 
 4. **Sex** comes from the psam's `SEX` column (1 male, 2 female), read by the psam reader the
    build's IIDs come from (`ld/build/inputs.psam_column`). *Taken in implementation.* It is

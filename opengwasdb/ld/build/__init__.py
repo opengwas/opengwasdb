@@ -287,7 +287,7 @@ def _build(inputs: BuildInputs, target: Path, threads: int, cost: record.Cost) -
     )
     return writer.finish(
         record.sourced(
-            _head(inputs, plan, chromosomes),
+            _head(inputs, plan, found, chromosomes),
             _adjustment(inputs, plan, chosen),
             made,
             cost.record(threads),
@@ -296,11 +296,13 @@ def _build(inputs: BuildInputs, target: Path, threads: int, cost: record.Cost) -
     )
 
 
-def _head(inputs: BuildInputs, plan: passes.Plan, chromosomes: list[Chromosome]) -> record.Head:
+def _head(
+    inputs: BuildInputs, plan: passes.Plan, found: Pass, chromosomes: list[Chromosome]
+) -> record.Head:
     pgens = [f.pgen for f in plan.filesets]
-    haploid = {plan.filesets[c.fileset].pgen for c in chromosomes if c.name in record.CONVERTED}
+    held = {plan.filesets[i].pgen: frozenset(names) for i, names in found.held.items()}
     masks = {f.pgen: m.sha256 for f, m in zip(plan.filesets, plan.masks, strict=True)}
-    converted = record.conversions(pgens, haploid, masks, inputs.panel_id)
+    converted = record.conversions(pgens, held, masks, inputs.panel_id)
     names = [c.name for c in chromosomes]
     ploidy = record.ploidy_record(names, plan.sexes, inputs.mac_min_haploid, converted)
     files = [path for f in plan.filesets for path in (f.pgen, f.pvar, f.psam)]
@@ -373,7 +375,7 @@ def build_genotypes(
                     )
                     writer.write(rows, chromosome.fileset, block)
         sourced = record.sourced(
-            _head(inputs, plan, chromosomes),
+            _head(inputs, plan, found, chromosomes),
             _adjustment(inputs, plan, chosen),
             record.Made(found.dropped, None, prepared.form),
             cost.record(threads),
