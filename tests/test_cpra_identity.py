@@ -319,8 +319,18 @@ def test_a_lifted_mismatch_carrying_an_allele_is_refused(genome: ByteGenome) -> 
 
     check([4, 9], b"GA", b"AT")  # neither: a clean drop
     check([], b"", b"")
-    with pytest.raises(LiftMismatchCarriesAllele, match=r"1:9, alleles T/g, GRCh38 G"):
+    with pytest.raises(LiftMismatchCarriesAllele, match=r"1:9, alleles T/g, GRCh38 G") as raised:
         check([4, 9], b"GT", b"Ag")  # 9's other allele is GRCh38's G
+    # The refusal carries the row it found, so a caller can name its site and Analysis.
+    assert raised.value.rows == (1,)
+    with pytest.raises(LiftMismatchCarriesAllele) as raised:
+        require_lift_mismatches_carry_neither(
+            "1", np.array([4, 9], dtype=np.int64), np.frombuffer(b"GT", dtype=np.uint8),
+            np.frombuffer(b"Ag", dtype=np.uint8), genome=genome, rows=np.array([7, 3]),
+        )
+    assert raised.value.rows == (3,)
+    named = raised.value.naming("Analysis 'x'", ["site"])
+    assert str(named).startswith("Analysis 'x': 1 lifted SNV") and named.sites == ("site",)
 
 
 def test_aliases_are_one_contig_and_each_position_is_gathered_once(genome: ByteGenome) -> None:

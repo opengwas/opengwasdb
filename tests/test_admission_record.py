@@ -124,6 +124,25 @@ def test_resume_keeps_the_parts_and_a_fresh_open_discards_them(tmp_path: Path):
         fresh.finish()
 
 
+def test_finish_refuses_a_part_written_before_lift_reference_changed_was_counted(
+    tmp_path: Path,
+):
+    """A part an `admission/17` build wrote has no `lift_reference_changed`; an
+    `admission/18` summary built from it would report a count nobody took (#540)."""
+    first = AdmissionRecord.open(tmp_path / "rec", ["A"], command="build-test")
+    _judge(first, "A", [0.3])
+    part = tmp_path / "rec" / "parts" / "0.json"
+    data = json.loads(part.read_text(encoding="utf-8"))
+    assert data["lift_reference_changed"] == 0, "fixture: the part records the count"
+    del data["lift_reference_changed"]
+    part.write_text(json.dumps(data), encoding="utf-8")
+
+    resumed = AdmissionRecord.open(tmp_path / "rec", ["A"], command="build-test", resume=True)
+    with pytest.raises(RecordIncomplete, match=r"'A'.*lift_reference_changed.*again"):
+        resumed.finish()
+    assert not (tmp_path / "rec" / "admission.json").exists()
+
+
 def test_a_part_written_for_another_manifest_is_refused(tmp_path: Path):
     first = AdmissionRecord.open(tmp_path / "rec", ["A"], command="build-test")
     _judge(first, "A", [0.3])

@@ -26,6 +26,7 @@ from opengwasdb.layouts.release_manifest import observed_only_release_manifest
 from opengwasdb.store.open import RSID_INTEGER_FILENAMES
 from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
+from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
 from tests.cpra_stores import (
     assert_values,
     dropped,
@@ -154,7 +155,7 @@ def test_a_0_4_0_manifest_declares_its_form_reference_and_admission(
         "source": source,
     }
     admission = manifest["provenance"]["admission"]
-    assert admission["rules"] == "admission/17"
+    assert admission["rules"] == "admission/18"
     # One key per reason of the rule set, and no other (the manifest sorts its keys).
     assert sorted(admission["dropped"]) == sorted(str(reason) for reason in Reason)
     assert all(type(count) is int for count in admission["dropped"].values())
@@ -315,7 +316,7 @@ def test_a_lifted_cpra_s_source_cpra_is_the_first_in_rank_then_site_order(
 
 
 def test_a_lifted_snv_whose_grch38_base_is_its_alt_is_kept_re_signed_and_counted(
-    genome: Path, tmp_path: Path
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#540, chr3 lifted by the identity chain (100011 is C, 100015 is C):
 
@@ -323,18 +324,39 @@ def test_a_lifted_snv_whose_grch38_base_is_its_alt_is_kept_re_signed_and_counted
       at 3:100011:C:T with REF taken from GRCh38. Its effect allele C is now REF, so it is
       signed for T: z = -(0.6 / 0.1) = -6, EAF = 1 - 0.25 = 0.75; counted
       `lift_reference_changed`, not dropped;
-    - 3:100015 A/G: GRCh38 carries neither allele, so `lift_reference_mismatch`."""
+    - 3:100015 A/G: GRCh38 carries neither allele, so `lift_reference_mismatch`.
+
+    A second Analysis, `twice`, reports 3:100011 T/C twice with different values: the count
+    is taken before duplicates resolve, so it counts two rows, and both are then dropped
+    as `duplicate_conflicting`, leaving it no stored cell (spec §4.1)."""
     lifted = write_vcf(tmp_path / "lifted.vcf", [
         ("3", 100_011, "T", "C", 0.6, 0.1, 0.25),
         ("3", 100_015, "A", "G", 0.7, 0.1, 0.5),
+    ])
+    twice = write_vcf(tmp_path / "twice.vcf", [
+        ("3", 100_011, "T", "C", 0.6, 0.1, 0.25),
+        ("3", 100_011, "T", "C", 0.9, 0.1, 0.25),
     ])
     manifest = tmp_path / "manifest.tsv"
     manifest.write_text(
         "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
         "\tsource_assembly\n"
-        f"lifted\t{lifted}\tLifted\t10000\tsd\tdeclared_standardised\thg19\n",
+        f"lifted\t{lifted}\tLifted\t10000\tsd\tdeclared_standardised\thg19\n"
+        f"twice\t{twice}\tTwice\t10000\tsd\tdeclared_standardised\thg19\n",
         encoding="utf-8",
     )
+    # A settlement that drops a site GRCh38 carries the ALT of is refused, naming the
+    # Analysis that read it and the site as its source spells it (CONTRIBUTING, #540).
+    (tmp_path / "refused").mkdir()
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            "opengwasdb.variants.cpra._change_lifted_references", lambda *_args: None
+        )
+        with pytest.raises(
+            LiftMismatchCarriesAllele,
+            match=r"^Analysis 'lifted': source site 3:100011:T:C: 1 lifted SNV",
+        ):
+            _build_lifted_dense(tmp_path / "refused", manifest, genome)
     store = _build_lifted_dense(tmp_path, manifest, genome)
     assert_values(values(store), {"3:100011:C:T": ("lifted", -6.0, 0.75)})
     axis = open_release(store).variant_axis(aliases=False)
@@ -342,9 +364,11 @@ def test_a_lifted_snv_whose_grch38_base_is_its_alt_is_kept_re_signed_and_counted
     assert axis.source_alids_by_indices(rows, expect_space=axis.index_space).tolist() == [
         "3:100011:C:T"
     ]
-    assert dropped(store) == {"lifted": {"lift_reference_mismatch": 1}}
+    assert dropped(store) == {
+        "lifted": {"lift_reference_mismatch": 1}, "twice": {"duplicate_conflicting": 2},
+    }
     record = json.loads((admission_record_for(store) / "admission.json").read_text("utf-8"))
-    assert [row["lift_reference_changed"] for row in record["analyses"]] == [1]
+    assert [row["lift_reference_changed"] for row in record["analyses"]] == [1, 2]
 
 
 def test_source_cpra_is_the_first_admitted_placement_by_its_own_declaration(

@@ -52,6 +52,7 @@ from opengwasdb.readers.orientation import routed_swap
 from opengwasdb.variants.cpra import (
     CpraDrop,
     CpraGenome,
+    LiftMismatchCarriesAllele,
     SnvSites,
     SnvVerdicts,
     SourceSite,
@@ -368,17 +369,21 @@ class _SnvColumns:
         """Settle every SNV into ``into``."""
         if not self.keys:
             return
-        verdicts = settle_snvs(
-            SnvSites(
-                np.asarray(self._chrom, dtype=object),
-                np.asarray(self._pos, dtype=np.int64),
-                np.frombuffer("".join(self._effect).encode("ascii"), dtype=np.uint8),
-                np.frombuffer("".join(self._other).encode("ascii"), dtype=np.uint8),
-                np.asarray(self._declared, dtype=np.uint8),
-                np.asarray(self._lifted, dtype=bool),
-            ),
-            genome=genome,
+        sites = SnvSites(
+            np.asarray(self._chrom, dtype=object),
+            np.asarray(self._pos, dtype=np.int64),
+            np.frombuffer("".join(self._effect).encode("ascii"), dtype=np.uint8),
+            np.frombuffer("".join(self._other).encode("ascii"), dtype=np.uint8),
+            np.asarray(self._declared, dtype=np.uint8),
+            np.asarray(self._lifted, dtype=bool),
         )
+        try:
+            verdicts = settle_snvs(sites, genome=genome)
+        except LiftMismatchCarriesAllele as exc:
+            refused = [self.keys[row] for row in exc.rows]
+            raise exc.naming(
+                f"source site {raw_site_key(refused[0])}", refused
+            ) from exc
         _collect_snvs(self.keys, self.declared, verdicts, into)
 
 
@@ -416,11 +421,9 @@ class SettledRows:
     #: GRCh38 (#540): what a build counts `lift_reference_changed`.
     reference_changed: np.ndarray
 
-    def count_reference_changed(self, rows: np.ndarray | None = None) -> int:
-        """How many of ``rows`` (a mask or positions; every row where None) are counted
-        `lift_reference_changed`."""
-        changed = self.reference_changed if rows is None else self.reference_changed[rows]
-        return int(np.count_nonzero(changed))
+    def count_reference_changed(self) -> int:
+        """How many rows are counted `lift_reference_changed`."""
+        return int(np.count_nonzero(self.reference_changed))
 
     def key(self, row: int) -> str:
         """Row ``row``'s routing key, as its drop is logged by (`routing_key`)."""

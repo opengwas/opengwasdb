@@ -64,7 +64,8 @@ names: `ref_mismatch`, `allele_not_reference`, `indel_reference_mismatch`,
 a lift's drops, by the site's Routing Key. A lifted SNV whose declared REF GRCh38 does
 not carry but whose other allele it does is not dropped: it is admitted with REF taken
 from GRCh38, its statistics signed for the resulting ALT, and its rows are counted
-(`lift_reference_changed`), not dropped (#540).
+(`lift_reference_changed`), not dropped: rule set `admission/18`, with the same reasons
+(#540). An `admission/17` record has no such count, and reads back as unrecorded.
 
 A row dropped by a declared filter, or collapsed into its first, is counted
 only; a row dropped for any other reason is also logged, by its source key,
@@ -302,6 +303,16 @@ class SourceRows:
         return len(self.eaf)
 
 
+def _either_unrecorded(a: int | None, b: int | None) -> int | None:
+    """A sum of two counts, unrecorded where either is."""
+    return None if a is None or b is None else a + b
+
+
+def _recorded(value: Any) -> int | None:
+    """A count a record may lack: an `admission/17` one has no `lift_reference_changed`."""
+    return None if value is None else int(value)
+
+
 @dataclass(frozen=True)
 class AdmissionCounts:
     """One Analysis's admission, over the rows it examined.
@@ -320,7 +331,9 @@ class AdmissionCounts:
     ``lift_reference_changed`` counts the rows admitted at a lifted SNV whose REF was
     taken from GRCh38, its source's other allele, re-signed (#540): rows of a source
     that declares its REF, routed to the site's CPRA, before duplicates are resolved,
-    which is the population `lift_reference_mismatch` counted them in before.
+    which is the population `lift_reference_mismatch` counted them in before. Two rows
+    that conflict at one such CPRA count two and leave no stored cell. It is None where
+    the count is unrecorded: an `admission/17` record has none, and is not read as 0.
     """
 
     examined: int = 0
@@ -330,7 +343,7 @@ class AdmissionCounts:
     maf_missing: int = 0
     eaf_made_absent: int = 0
     indel_rows_kept_by_hm_code: int = 0
-    lift_reference_changed: int = 0
+    lift_reference_changed: int | None = 0
 
     def __add__(self, other: AdmissionCounts) -> AdmissionCounts:
         dropped = {
@@ -348,7 +361,9 @@ class AdmissionCounts:
             indel_rows_kept_by_hm_code=(
                 self.indel_rows_kept_by_hm_code + other.indel_rows_kept_by_hm_code
             ),
-            lift_reference_changed=self.lift_reference_changed + other.lift_reference_changed,
+            lift_reference_changed=_either_unrecorded(
+                self.lift_reference_changed, other.lift_reference_changed
+            ),
         )
 
     @property
@@ -380,7 +395,7 @@ class AdmissionCounts:
             maf_missing=int(data["maf_missing"]),
             eaf_made_absent=int(data["eaf_made_absent"]),
             indel_rows_kept_by_hm_code=int(data["indel_rows_kept_by_hm_code"]),
-            lift_reference_changed=int(data["lift_reference_changed"]),
+            lift_reference_changed=_recorded(data.get("lift_reference_changed")),
         )
 
     def _ordered_drops(self) -> list[tuple[Reason, int]]:

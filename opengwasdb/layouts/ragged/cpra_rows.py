@@ -20,6 +20,7 @@ import numpy as np
 from opengwasdb import admission
 from opengwasdb.readers.orientation import swap
 from opengwasdb.readers.rows import ReaderBatch
+from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
 from opengwasdb.variants.normalise import CanonicalVariant
 from opengwasdb.variants.routing.cpra import HeldSettlement
 from opengwasdb.variants.routing.keys import SourceKey, split_raw_site_key
@@ -59,10 +60,13 @@ def on_cpras(
     dropped by ``gate`` under its reason, and each lifted SNV row whose REF was taken from
     GRCh38 is counted `lift_reference_changed` (#540). ``batch.alid`` is each row's ALID on GRCh38,
     ``declared`` each row's own declaration (`ReaderBatch.declarations`)."""
-    settled = settlement.rows(
-        held.sites, batch.alid.tolist(), declared.tolist(),
-        lifted=held.sites if held.lifted else (), reoriented=held.reoriented,
-    )
+    try:
+        settled = settlement.rows(
+            held.sites, batch.alid.tolist(), declared.tolist(),
+            lifted=held.sites if held.lifted else (), reoriented=held.reoriented,
+        )
+    except LiftMismatchCarriesAllele as exc:
+        raise exc.naming(f"Analysis {gate.rules.analysis_id!r}") from exc
     formed = np.array([cpra is not None for cpra in settled.cpra], dtype=bool)
     _drop_unformed(batch, settled.reason, formed, gate)
     gate.reference_changed(settled.count_reference_changed())

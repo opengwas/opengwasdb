@@ -276,6 +276,12 @@ def _rules_old(manifest: dict[str, Any]) -> None:
     manifest["provenance"]["admission"]["rules"] = "admission/16"
 
 
+def _rules_17(manifest: dict[str, Any]) -> None:
+    # A rule set the validator knows, but one that dropped lifted SNVs whose GRCh38 REF is
+    # the source's other allele (#540).
+    manifest["provenance"]["admission"]["rules"] = "admission/17"
+
+
 def _rules_unknown(manifest: dict[str, Any]) -> None:
     manifest["provenance"]["admission"]["rules"] = "admission/99"
 
@@ -337,6 +343,11 @@ MANIFEST_FAULTS = [
     ),
     ("manifest.cpra_admission", _rules_old, "a rule set before admission/17"),
     ("manifest.cpra_admission", _rules_unknown, "a rule set this validator does not know"),
+    (
+        "manifest.lift_reference_changed",
+        _rules_17,
+        "built before lifted SNVs whose GRCh38 REF is the source's other allele were kept",
+    ),
     ("manifest.dbsnp", _dbsnp_absent, "declares no provenance.dbsnp"),
     ("manifest.dbsnp", _dbsnp_sum, "names 5 variants"),
     ("manifest.dbsnp", _dbsnp_negative, "variants.named must be a JSON integer of at least 0"),

@@ -57,8 +57,12 @@ _DBSNP_COUNTS = getattr(reader_format, "dbsnp_counts", None)
 #: not know is refused, since it cannot say which reasons that set holds (spec §20.0a).
 ADMISSION_RULE_SETS: Final[Mapping[str, frozenset[str]]] = {
     "admission/17": frozenset(reason.value for reason in Reason),
+    "admission/18": frozenset(reason.value for reason in Reason),
 }
 _FIRST_RULE_SET: Final = 17
+#: The first rule set that keeps a lifted SNV whose GRCh38 REF is its source's other
+#: allele, re-signed, rather than dropping it as `lift_reference_mismatch` (#540).
+_KEEPS_CHANGED_REFERENCE: Final = 18
 
 
 def _is_count(value: object) -> bool:
@@ -196,6 +200,21 @@ def _reason_faults(where: str, entry: Mapping[str, Any]) -> Iterator[str]:
         yield reasons
     elif isinstance(entry.get("dropped"), dict):
         yield from _dropped_faults(where, entry["dropped"], reasons)
+
+
+def lift_reference_changed(target: Target) -> Iterator[str]:
+    """`provenance.admission.rules` is `admission/18` or later: a release built under an
+    earlier rule set dropped every lifted SNV whose GRCh38 REF is its source's other
+    allele (#540). Runs after `manifest.cpra_admission`, so `rules` is one it knows."""
+    rules = _provenance(target).get("admission", {}).get("rules")
+    found = _RULE_SET.fullmatch(rules) if isinstance(rules, str) else None
+    if found is not None and int(found["number"]) < _KEEPS_CHANGED_REFERENCE:
+        yield (
+            f"provenance.admission.rules is {rules!r}: this release was built before lifted "
+            "SNVs whose GRCh38 REF is the source's other allele were kept (#540, "
+            f"admission/{_KEEPS_CHANGED_REFERENCE}), so it dropped each as "
+            "lift_reference_mismatch; rebuild it (spec §4.0)"
+        )
 
 
 def cpra_admission_membership(target: Target) -> Iterator[str]:
@@ -441,6 +460,13 @@ RULES: tuple[Rule, ...] = (
         when=is_0_4_0,
         after=(CPRA_NORMAL_FORM,),
         run=cpra_admission,
+    ),
+    Check(
+        name="manifest.lift_reference_changed",
+        kinds=Kind.RELEASE,
+        when=is_0_4_0,
+        after=("manifest.cpra_admission",),
+        run=lift_reference_changed,
     ),
     Check(
         name="manifest.cpra_admission_membership",

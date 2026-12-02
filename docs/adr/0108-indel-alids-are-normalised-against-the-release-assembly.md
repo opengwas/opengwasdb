@@ -77,7 +77,10 @@ other allele GRCh38 does, is formed with REF taken from GRCh38. It goes through
 allele. Its effect allele's position (REF or ALT) signs its statistics for the
 resulting ALT, as for any row (spec §5). Its rows are admitted and counted
 `lift_reference_changed` in the Admission record, not dropped. The rule set's reasons
-are unchanged.
+are unchanged, but what it admits and counts changed, so it is `admission/18` (ADR
+0072's amendment of 2 Dec 2026), and `validate` fails a 0.4.0 release built under
+`admission/17` (`manifest.lift_reference_changed`). `to-cpra --assembly GRCh37` spells
+such a row as a Store keeps it.
 
 What stays dropped as `lift_reference_mismatch`:
 
@@ -97,7 +100,8 @@ The LD import's lift (`opengwasdb.ld.build.importing.lift._project_substitution`
   `sign` the matrix writer already multiplies by (`importing.matrix.correlation`) is the
   mechanism.
 - Why not here: it changes the LD Store's loss record (ld-store §2, ADR 0111), and #526
-  is rebuilding those LD Stores now. It is the follow-up #540 names.
+  is rebuilding those LD Stores now. It follows under #526 (the orchestrator's ruling of
+  2 Dec 2026).
 
 In this ADR, **ALID** names today's key, `chr:pos:A1:A2` (SNVs alphabetical, indels
 reference-first since 0.2.2), and **CPRA** the 0.4.0 key.

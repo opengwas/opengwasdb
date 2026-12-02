@@ -47,8 +47,10 @@ __all__ = [
 ]
 
 #: The rule set's version, recorded in every summary; each change to what a rule
-#: admits moves it.
-ADMISSION_RULES = "admission/17"
+#: admits, or to what the record counts, moves it (ADR 0072). `admission/18` (#540)
+#: holds `admission/17`'s reasons, but admits a lifted SNV whose GRCh38 REF is its
+#: source's other allele, and counts it `lift_reference_changed`.
+ADMISSION_RULES = "admission/18"
 
 SUMMARY = "admission.json"
 #: The Analyses whose Trait position a lifting build could not lift (#433); written
@@ -201,6 +203,7 @@ class AdmissionRecord:
             for i, part in parts.items()
             if part is not None
         }
+        _require_recorded(self.directory, counts)
         _write_json(self.directory / SUMMARY, self._summary(counts))
         return AdmissionSummary(counts=counts)
 
@@ -267,6 +270,21 @@ class AdmissionRecord:
                 f"{self.analyses[index]!r}: the record was written for another manifest"
             )
         return AdmissionCounts.from_dict(data)
+
+
+def _require_recorded(directory: Path, counts: Mapping[str, AdmissionCounts]) -> None:
+    """Refuse a part an `admission/17` build wrote: it has no `lift_reference_changed`,
+    and dropped the rows `admission/18` keeps, so no summary of this rule set can hold
+    it (#540)."""
+    unrecorded = [name for name, n in counts.items() if n.lift_reference_changed is None]
+    if unrecorded:
+        raise RecordIncomplete(
+            f"the Admission record at {directory} holds parts for {len(unrecorded)} "
+            f"Analysis/Analyses (first: {unrecorded[:5]}) with no lift_reference_changed "
+            f"count: an {ADMISSION_RULES} summary cannot be written from parts an earlier "
+            "rule set wrote, which dropped lifted SNVs it now keeps (#540). Start the build "
+            "again without resuming."
+        )
 
 
 def _with_held(rows: list[tuple[str, str, str]], path: Path) -> list[tuple[str, str, str]]:

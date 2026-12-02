@@ -241,7 +241,7 @@ def _assert_panel_and_manifests(store: Path, genome: Path) -> None:
     assert sequence["path"] == str(genome)
     assert sequence["digest"] == root["cpra_normal_form"]["sequence"]["digest"]
     assert root["provenance"]["admission"] == {
-        "rules": "admission/17",
+        "rules": "admission/18",
         "dropped": {str(reason): {"ref_mismatch": 2, "allele_not_reference": 1}.get(str(reason), 0)
                     for reason in Reason},
     }

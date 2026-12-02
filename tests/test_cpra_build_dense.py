@@ -223,7 +223,7 @@ def test_build_dense_stamps_0_4_0_and_writes_no_0_3_name(dense: Path) -> None:
     manifest = json.loads((dense / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["format_version"] == "0.4.0"
     assert manifest["cpra_normal_form"]["signed_for"] == "alt"
-    assert manifest["provenance"]["admission"]["rules"] == "admission/17"
+    assert manifest["provenance"]["admission"]["rules"] == "admission/18"
     names = {path.name for path in dense.iterdir()}
     assert {"variant_cpra_utf8.npy", "variant_source_cpra_state.npy"} <= names
     assert "variant_rsid_index.npy" in names

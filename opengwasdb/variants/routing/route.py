@@ -31,6 +31,7 @@ from opengwasdb.store_reader.identity import (
     is_primary_contig,
 )
 from opengwasdb.variants.axis import sorted_alids
+from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
 from opengwasdb.variants.reference import (
     UnsupportedReferenceVersion,
     VariantReference,
@@ -502,7 +503,7 @@ def _route_by_union(
     reference = authority.reference if isinstance(authority, FromReference) else None
     verdicts, lift_ranks = None, None
     if cpra is not None:
-        placed = _settled(placed, cpra)
+        placed = _settled_naming(placed, cpra, ranks, union_pass.sources)
         verdicts = declaration_verdicts(
             cpra.declarations, placed.blocked, placed.reference_changed
         )
@@ -530,6 +531,33 @@ def _route_by_union(
         verdicts=verdicts,
         lift_ranks=lift_ranks,
     )
+
+
+def _settled_naming(
+    placed: UnionPlacement,
+    cpra: CpraSettlement,
+    ranks: Mapping[tuple[SourceKey, bool], int],
+    sources: Sequence[SourceSpec],
+) -> UnionPlacement:
+    """`_settled`, whose refusal of a lifted mismatch names the Analysis that read it."""
+    try:
+        return _settled(placed, cpra)
+    except LiftMismatchCarriesAllele as exc:
+        raise exc.naming(_first_reader(exc.sites, ranks, sources)) from exc
+
+
+def _first_reader(
+    sites: Sequence[object],
+    ranks: Mapping[tuple[SourceKey, bool], int],
+    sources: Sequence[SourceSpec],
+) -> str:
+    """The Analysis whose source first read the first of ``sites`` under a declaration,
+    which a lifted mismatch always has: the one a refusal of that site names."""
+    site = sites[0] if sites else None
+    rank = ranks.get((site, True)) if isinstance(site, tuple) else None
+    if rank is None:
+        return "Analysis unknown (no source of this build is ranked as reading the site)"
+    return f"Analysis {sources[rank].analysis_id!r}"
 
 
 def _check_cpra_routes(reference: VariantReference, placed: UnionPlacement) -> None:

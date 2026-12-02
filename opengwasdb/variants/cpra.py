@@ -4,7 +4,8 @@ Spec §4.0, ADR 0108 §7. A CPRA is formed by ogquery's `to_cpra` and nowhere el
 module asks it, once per distinct source site, and turns its answer into what a build
 needs. A site that forms one gets its CPRA and whether the source's effect allele is ALT
 (`effect_is_alt`, which rides on the site's routing entry, spec §5). A site that forms
-none gets the Admission reason its rows are dropped and counted under (`admission/17`),
+none gets the Admission reason its rows are dropped and counted under (`admission/17`'s
+reasons, which `admission/18` keeps),
 by spec §4.0's table: `to_cpra`'s status, the site's shape, and whether it was lifted.
 
 A lifted SNV whose declared REF GRCh38 does not carry, but whose other allele GRCh38
@@ -15,7 +16,8 @@ GRCh38, as `to_cpra` forms one whose other allele is declared, so the site's
 and its verdict says so (``reference_changed``), for the build's
 `lift_reference_changed` count. A lifted SNV GRCh38 carries neither allele of is still
 `lift_reference_mismatch`, and a build refuses one GRCh38 carries the other allele of
-(`require_lift_mismatches_carry_neither`).
+(`require_lift_mismatches_carry_neither`), naming the Analysis and the source site, which
+its callers add (`LiftMismatchCarriesAllele.naming`).
 
 The genome is a required keyword (ADR 0108 §7), so a caller that forgets it fails at
 type-check and at run time. `settle_sites` is the bulk form a build calls on its union:
@@ -31,7 +33,7 @@ the panels and LD Stores are CPRA too (#517's later slices, #462).
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Hashable, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from itertools import batched
@@ -216,7 +218,7 @@ def _decided(site: SourceSite, label: str | None, sequence: ReferenceSequence) -
     effect, other = normalise_allele(site.effect), normalise_allele(site.other)
     declared = _DECLARED_REF[site.declared]
     result = to_cpra(label, site.position, effect, other, sequence=sequence, declared_ref=declared)
-    if declared is not None and _reference_changes(result.status, site.lifted, effect, other):
+    if declared is not None and _reference_changes(result.status, site):
         # GRCh38 carries the other allele: REF is taken from it (#540). Where it carries
         # neither, the site stays the lifted mismatch it was.
         again = to_cpra(
@@ -230,14 +232,13 @@ def _decided(site: SourceSite, label: str | None, sequence: ReferenceSequence) -
     return _dropped(_reason(result.status, site, indel=len(effect) != len(other)))
 
 
-def _reference_changes(status: CpraStatus, lifted: bool, *alleles: str) -> bool:
+def _reference_changes(status: CpraStatus, site: SourceSite) -> bool:
     """Whether a declared site is asked again with its other allele as REF (#540): a
-    lifted SNV whose declared REF GRCh38 does not carry. Only an SNV: the ruling names
-    no other shape, so a substitution or indel stays `lift_reference_mismatch`."""
-    return (
-        status is CpraStatus.REF_MISMATCH and lifted
-        and all(len(allele) == 1 for allele in alleles)
-    )
+    lifted SNV whose declared REF GRCh38 does not carry. Only an SNV (`_is_snv`, the
+    predicate that sends a site to the bulk path, which asks the same of every lifted
+    mismatch): the ruling names no other shape, so a substitution or indel stays
+    `lift_reference_mismatch`."""
+    return status is CpraStatus.REF_MISMATCH and site.lifted and _is_snv(site)
 
 
 def held_label(
@@ -401,7 +402,7 @@ def settle_snvs(sites: SnvSites, *, genome: CpraGenome) -> SnvVerdicts:
         mismatched = at[reason[at] == CpraDrop.LIFT_REFERENCE_MISMATCH]
         require_lift_mismatches_carry_neither(
             label, sites.position[mismatched], sites.effect[mismatched],
-            sites.other[mismatched], genome=genome,
+            sites.other[mismatched], genome=genome, rows=mismatched,
         )
     return SnvVerdicts(cpra, ref, alt, effect_is_alt, reason, changed)
 
@@ -443,7 +444,27 @@ def _change_lifted_references(
 
 class LiftMismatchCarriesAllele(ValueError):
     """A lifted SNV dropped as `lift_reference_mismatch` whose GRCh38 base is one of its
-    alleles: a site the build must have kept (#540), never a drop."""
+    alleles: a site the build must have kept (#540), never a drop.
+
+    ``rows`` are the offending rows' positions in what was settled, which knows no source
+    site and no Analysis; ``sites`` are their source sites, once a caller that knows them
+    says so. Each caller that knows more names it (`naming`), so a build's refusal says
+    which Analysis and which variant (CONTRIBUTING's fail-loud rule)."""
+
+    def __init__(
+        self, message: str, rows: Sequence[int], sites: Sequence[Hashable] = ()
+    ) -> None:
+        super().__init__(message)
+        self.rows = tuple(rows)
+        self.sites = tuple(sites)
+
+    def naming(
+        self, what: str, sites: Sequence[Hashable] | None = None
+    ) -> LiftMismatchCarriesAllele:
+        """This refusal, said of ``what`` first: an Analysis, a source site."""
+        return LiftMismatchCarriesAllele(
+            f"{what}: {self}", self.rows, self.sites if sites is None else sites
+        )
 
 
 def require_lift_mismatches_carry_neither(
@@ -453,24 +474,29 @@ def require_lift_mismatches_carry_neither(
     other: npt.NDArray[np.uint8],
     *,
     genome: CpraGenome,
+    rows: npt.NDArray[np.intp] | None = None,
 ) -> None:
     """Refuse a `lift_reference_mismatch` SNV whose GRCh38 base, read here from
     ``genome`` and not from the settlement's answer, is either of its alleles (one byte
     each, any case): its REF must have been taken from GRCh38 (#540). The check every
     build makes of its lifted drops, so a settlement that drops such a site again fails
-    the build rather than losing its rows in silence (spec §4.0)."""
+    the build rather than losing its rows in silence (spec §4.0). ``rows`` are the
+    positions of these SNVs in what was settled, which the refusal carries (each SNV's
+    own index where None)."""
     if not len(positions):
         return
     carried = genome.bases(label, positions) | 0x20
     held = (carried == (effect | 0x20)) | (carried == (other | 0x20))
     if held.any():
-        first = int(np.flatnonzero(held)[0])
+        offending = np.flatnonzero(held)
+        first = int(offending[0])
         raise LiftMismatchCarriesAllele(
             f"{int(held.sum())} lifted SNV(s) dropped as lift_reference_mismatch carry an "
             f"allele GRCh38 holds (first: {label}:{int(positions[first])}, alleles "
             f"{chr(int(effect[first]))}/{chr(int(other[first]))}, GRCh38 "
             f"{chr(int(carried[first]) & ~0x20)}); such a site is kept, its REF taken from "
-            "GRCh38 (spec §4.0, #540)"
+            "GRCh38 (spec §4.0, #540)",
+            (offending if rows is None else rows[offending]).tolist(),
         )
 
 

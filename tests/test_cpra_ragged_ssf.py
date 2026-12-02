@@ -167,7 +167,9 @@ def _reverse_genome(path: Path) -> Path:
     return primary_genome(path, chr2=bytes(bases))
 
 
-def test_a_reverse_strand_lift_is_signed_for_alt_once(tmp_path: Path) -> None:
+def test_a_reverse_strand_lift_is_signed_for_alt_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The lift re-signs a reverse-strand row for its GRCh38 A1 before the settlement's flip,
     which is for the row as its reader signed it: the two must not both apply.
 
@@ -192,6 +194,19 @@ def test_a_reverse_strand_lift_is_signed_for_alt_once(tmp_path: Path) -> None:
         ("2", 3_000, "C", "T", 0.5, 0.1, 0.2, "10"),
         ("2", 4_000, "C", "T", 0.7, 0.1, 0.5, "10"),
     ]
+    # A settlement that drops 2:3000 is refused, naming the Analysis and the site as its
+    # source spells it (CONTRIBUTING's fail-loud rule, #540).
+    (tmp_path / "refused").mkdir()
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            "opengwasdb.variants.cpra._change_lifted_references", lambda *_args: None
+        )
+        # `_build` runs the CLI, which reports the refusal it raised.
+        with pytest.raises(
+            AssertionError,
+            match=r"LiftMismatchCarriesAllele\(\"Analysis 'r': source site 2:3000:C:T: 1 ",
+        ):
+            _build(tmp_path / "refused", genome, {"r": ("hg19", rows)})
     store = _build(tmp_path, genome, {"r": ("hg19", rows)})
     assert_values(values(store), {
         "2:999001:T:C": ("r", 2.0, 0.2), "2:998001:A:G": ("r", -3.0, 0.6),
