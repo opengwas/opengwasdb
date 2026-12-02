@@ -15,11 +15,16 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, NamedTuple
 
-from opengwasdb.ld.build.record import sha256
+import numpy as np
+
+from opengwasdb.ld.build.inputs import Samples, psam_iids
+from opengwasdb.ld.build.record import sha256, x_drops_record
+from opengwasdb.variants.ploidy import Zone, zones
 
 #: plink2's shorthand for hg38's PARs (`--split-par`), the bounds `--merge-par` undoes: the
 #: engine's `X_PARS` (`opengwasdb.variants.ploidy`; `tests/ld/test_x_conversion.py`).
@@ -93,35 +98,204 @@ def conversion_args(
     ]
 
 
+#: What X's conversion does with a male's heterozygous call outside the PARs, recorded beside the
+#: fileset (`record.x_drops_record`): the site is dropped (ADR 0109, owner ruling 1 Dec 2026).
+X_MALE_HET_RULE: Final = (
+    "a non-PAR X variant with a heterozygous male among the kept samples is dropped "
+    "(ADR 0109, owner ruling 1 Dec 2026)"
+)
+
+
 def x_steps(source: str | Path, keep: Path, out: Path, sex: Path) -> list[list[str]]:
     """X's three plink2 steps (ADR 0109 D3; build-inputs §3): convert with the PARs split off
     (`--split-par hg38`, to `<out>.x1`); set a male's heterozygous call missing while they are
-    (`--set-invalid-haploid-missing`, to `<out>.x2`), so only one outside the PARs is; then merge
-    the PARs back onto X with their X positions (`--merge-par`, to `out`)."""
+    (`--set-invalid-haploid-missing`, to `<out>.x2`), so only one outside them is; then merge
+    the PARs back onto X with their X positions (`--merge-par`, to `out`), leaving out the sites
+    `convert_x` found a heterozygous male at (`x_exclude_path`). The exclusion is in the command,
+    so the stamp of an X conversion made before the rule is not today's."""
     split, haploid = _x_part(out, 1), _x_part(out, 2)
     repack = ["--make-pgen", "pvar-cols=filter", "--out"]
     return [
         conversion_args(source, keep, split, sex, split_par=True),
         ["--pfile", str(split), "--set-invalid-haploid-missing", *repack, str(haploid)],
-        ["--pfile", str(haploid), "--merge-par", *repack, str(out)],
+        [
+            *["--pfile", str(haploid), "--exclude", str(x_exclude_path(out)), "--merge-par"],
+            *repack,
+            str(out),
+        ],
     ]
+
+
+def x_exclude_path(out: Path) -> Path:
+    """The IDs `convert_x` leaves out of X's last step: the one owner of this path, for the
+    command (`x_steps`) and for the file written."""
+    return out.with_name(f"{out.name}.x3.exclude")
 
 
 def convert_x(plink2: Plink2, source: Path, keep: Path, out: Path, sex: Path, log: Path) -> None:
     """X to the fileset at `out` by `x_steps`, each step's log beside `log` (`.1`, `.2`, `.3`).
-    The intermediate filesets are removed, whether or not a step failed."""
+
+    A non-PAR variant at which a kept male is heterozygous is dropped, not filled. Non-PAR is the
+    engine's (`opengwasdb.variants.ploidy`), not plink2's split: the sites are those
+    `--set-invalid-haploid-missing` made newly missing, and the heterozygous males at the bases
+    plink2's split calls PAR but the engine does not (X:1-10,000 and from X:156,030,896). The
+    sites and the males that caused them are written to `record.x_drops_record` beside the
+    fileset. A call missing in the source stays missing. Only this conversion's own intermediate
+    files are removed, whether or not a step failed."""
     out.parent.mkdir(parents=True, exist_ok=True)
+    record_path = x_drops_record(Path(f"{out}.pgen"))
+    record_path.unlink(missing_ok=True)
+    first, second, third = x_steps(source, keep, out, sex)
     try:
-        for step, args in enumerate(x_steps(source, keep, out, sex), start=1):
-            plink2.run(args, log.with_name(f"{log.stem}.{step}{log.suffix}"))
+        plink2.run(first, _step_log(log, "1"))
+        plink2.run(second, _step_log(log, "2"))
+        sites = _male_het_sites(plink2, _x_part(out, 1), _x_part(out, 2), log)
+        x_exclude_path(out).write_text("".join(f"{i}\n" for i, _ in sites))
+        plink2.run(third, _step_log(log, "3"))
+        record = {
+            "chromosome": "X",
+            "rule": X_MALE_HET_RULE,
+            "dropped": len(sites),
+            "sites": [{"id": i, "iids": iids} for i, iids in sites],
+            "samples_sha256": Samples(tuple(psam_iids(Path(f"{out}.psam"), out.name))).sha256(),
+        }
+        record_path.write_text(json.dumps(record, indent=1) + "\n")
     finally:
-        for part in (_x_part(out, 1), _x_part(out, 2)):
-            for suffix in (".pgen", ".pvar", ".psam", ".log"):
-                Path(f"{part}{suffix}").unlink(missing_ok=True)
+        for leftover in _scratch(out):
+            leftover.unlink(missing_ok=True)
+
+
+def _step_log(log: Path, step: str) -> Path:
+    return log.with_name(f"{log.stem}.{step}{log.suffix}")
 
 
 def _x_part(out: Path, step: int) -> Path:
     return out.with_name(f"{out.name}.x{step}")
+
+
+def _scratch(out: Path) -> list[Path]:
+    """Every intermediate file `convert_x` makes, by name: the two filesets, their `--missing`
+    reports and logs, the heterozygote export and its lists, and the exclusion list."""
+    split, haploid = _x_part(out, 1), _x_part(out, 2)
+    suffixes = (".pgen", ".pvar", ".psam", ".log", ".miss.vmiss", ".miss.log")
+    named = [Path(f"{part}{suffix}") for part in (split, haploid) for suffix in suffixes]
+    named += [Path(f"{split}{suffix}") for suffix in (".sites", ".het.raw", ".het.log")]
+    return [*named, x_exclude_path(out)]
+
+
+class _Record(NamedTuple):
+    """One pvar record, by its row."""
+
+    chrom: str
+    pos: int
+    id: str
+
+
+def _pvar_records(pvar: Path) -> list[_Record]:
+    """The pvar's records in row order: a repeated ID is allowed (build-inputs §2), so a record
+    is its row, never its ID."""
+    rows = (line.split("\t") for line in pvar.read_text().splitlines() if not line.startswith("#"))
+    return [_Record(row[0], int(row[1]), row[2]) for row in rows]
+
+
+def _vmiss(plink2: Plink2, pfile: Path, log: Path, step: str) -> list[int]:
+    """Each record's missing-call count in `pfile`, in its row order, from plink2's `--missing`.
+    The report must cover the fileset's every record and name its IDs in its order: a header-only
+    or short report would read as no missing call at all."""
+    miss = pfile.with_name(f"{pfile.name}.miss")
+    plink2.run(
+        ["--pfile", str(pfile), "--missing", "variant-only", "--out", str(miss)],
+        _step_log(log, step),
+    )
+    lines = Path(f"{miss}.vmiss").read_text().splitlines()
+    header = lines[0].lstrip("#").split()
+    id_at, count_at = header.index("ID"), header.index("MISSING_CT")
+    rows = [line.split() for line in lines[1:]]
+    ids = [r.id for r in _pvar_records(Path(f"{pfile}.pvar"))]
+    if len(rows) != len(ids):
+        raise ToolFailed(f"{miss}.vmiss covers {len(rows)} of {len(ids)} variants of {pfile}")
+    if [row[id_at] for row in rows] != ids:
+        raise ToolFailed(f"{miss}.vmiss names other variants, or in another order, than {pfile}")
+    return [int(row[count_at]) for row in rows]
+
+
+def _male_het_sites(
+    plink2: Plink2, split: Path, haploid: Path, log: Path
+) -> list[tuple[str, list[str]]]:
+    """The records `convert_x` drops, in row order, each as (ID, the males heterozygous there in
+    `split`): those `--set-invalid-haploid-missing` newly made missing a call at (`haploid`
+    against `split`, which it was made from), and those outside the engine's PARs that plink2's
+    split holds in one (`_edge_records`) with a heterozygous male. A record the missing count
+    flags that no male is heterozygous at is a contradiction and stops; so does a dropped ID that
+    other records share, since the exclusion is by ID."""
+    records = _pvar_records(split.with_name(f"{split.name}.pvar"))
+    before = _vmiss(plink2, split, log, "2a")
+    after = _vmiss(plink2, haploid, log, "2b")
+    flagged = [i for i in range(len(records)) if after[i] > before[i]]
+    candidates = sorted({*flagged, *_edge_records(records)})
+    found = _males_at(plink2, split, records, candidates, log) if candidates else {}
+    _refuse_unexplained(records, flagged, found, haploid)
+    dropped = [i for i in candidates if found[i]]
+    _refuse_shared_ids(records, dropped, split)
+    return [(records[i].id, found[i]) for i in dropped]
+
+
+def _refuse_unexplained(
+    records: list[_Record], flagged: list[int], found: dict[int, list[str]], haploid: Path
+) -> None:
+    nobody = [records[i].id for i in flagged if not found[i]]
+    if nobody:
+        raise ToolFailed(f"{haploid}: no heterozygous male at {len(nobody)} dropped: {nobody[:5]}")
+
+
+def _edge_records(records: list[_Record]) -> list[int]:
+    """The rows plink2's `--split-par hg38` holds in a PAR but the engine's PAR bounds
+    (`opengwasdb.variants.ploidy.X_PARS`, ADR 0109) do not: X:1-10,000 and from X:156,030,896,
+    where a male's heterozygote is not set missing and so is not found by the missing count."""
+    labelled = [i for i, r in enumerate(records) if r.chrom != "X"]
+    zone = zones("X", np.array([records[i].pos for i in labelled], dtype=np.int64))
+    return [i for i, z in zip(labelled, zone, strict=True) if z == Zone.X_HEMIZYGOUS]
+
+
+def _refuse_shared_ids(records: list[_Record], dropped: list[int], split: Path) -> None:
+    """The last step leaves out IDs, so a dropped record whose ID another record also has, one
+    with no heterozygous male, would take that record with it: refused, naming the ID."""
+    total = Counter(r.id for r in records)
+    going = Counter(records[i].id for i in dropped)
+    shared = sorted(i for i, n in going.items() if n != total[i])
+    if shared:
+        raise ToolFailed(
+            f"{split}: {shared[0]} is the ID of {total[shared[0]]} records and only "
+            f"{going[shared[0]]} has a heterozygous male: a drop by ID would take a clean record "
+            f"with it ({len(shared)} such IDs)"
+        )
+
+
+def _males_at(
+    plink2: Plink2, split: Path, records: list[_Record], rows: list[int], log: Path
+) -> dict[int, list[str]]:
+    """The IIDs of the males heterozygous (plink2's `--export A` dosage 1) at each of `rows`.
+    The export holds every record with one of their IDs, in pvar order: its columns are matched
+    to rows by position, not by name."""
+    wanted = {records[i].id for i in rows}
+    listed, het = split.with_name(f"{split.name}.sites"), split.with_name(f"{split.name}.het")
+    listed.write_text("".join(f"{i}\n" for i in sorted(wanted)))
+    plink2.run(
+        ["--pfile", str(split), "--keep-males", "--extract", str(listed), "--export", "A"]
+        + ["--out", str(het)],
+        _step_log(log, "2c"),
+    )
+    held = [i for i, r in enumerate(records) if r.id in wanted]
+    return _het_iids(Path(f"{het}.raw"), held, rows)
+
+
+def _het_iids(raw: Path, held: list[int], rows: list[int]) -> dict[int, list[str]]:
+    """`--export A`'s heterozygous (dosage 1) IIDs at `rows`, whose columns are `held`'s."""
+    lines = [line.split() for line in raw.read_text().splitlines()]
+    if len(lines[0]) != 6 + len(held):
+        raise ToolFailed(f"{raw}: {len(lines[0]) - 6} variants, not the {len(held)} asked for")
+    column = {row: 6 + at for at, row in enumerate(held)}
+    return {i: [r[1] for r in lines[1:] if r[column[i]] == "1"] for i in rows}
 
 
 def run(cmd: list[str], log: Path) -> str:
