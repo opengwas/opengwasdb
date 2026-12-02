@@ -55,8 +55,8 @@ from opengwasdb.completion.ld_panel import (
     LDBlock,
     LdPanelNotFoundError,
     OpenedPanel,
+    bound_cpra_panel,
     check_panel_has_chromosomes,
-    open_cpra_panel,
 )
 from opengwasdb.completion.regions import (
     analysis_regions,
@@ -313,16 +313,15 @@ def _verified_cpra_panel(
     try:
         with completion_genome(source.manifest, path, source=str(source.path)) as genome:
             assert genome is not None
-            root = panel.path.resolve()
-            inputs = scan_panel_inputs(root, panel.ancestry)
-            with bound_panel_inputs(inputs):
-                opened = open_cpra_panel(root, panel.ancestry, genome.handle)
-                if opened.digest != completion.get("ld_panel_digest"):
-                    raise ObservedViewRefused(
-                        f"LD panel {panel.path} differs from the target's recorded panel digest"
-                    )
-                yield replace(panel, path=root, genome=genome.handle, opened=opened)
-                if scan_panel_inputs(root, panel.ancestry).version != inputs.version:
+            gated = bound_cpra_panel(panel.path, panel.ancestry, genome.handle)
+            root = gated.opened.root.parent
+            if gated.opened.digest != completion.get("ld_panel_digest"):
+                raise ObservedViewRefused(
+                    f"LD panel {panel.path} differs from the target's recorded panel digest"
+                )
+            with bound_panel_inputs(gated.inputs):
+                yield replace(panel, path=root, genome=genome.handle, opened=gated.opened)
+                if scan_panel_inputs(root, panel.ancestry).version != gated.inputs.version:
                     raise ObservedViewRefused(f"LD panel {panel.path} changed during the check")
     except (OSError, ValueError, KeyError, IndexError) as exc:
         if isinstance(exc, ObservedViewRefused):

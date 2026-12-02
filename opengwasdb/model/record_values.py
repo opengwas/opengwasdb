@@ -9,10 +9,7 @@ records one (#535's review).
 
 from __future__ import annotations
 
-import re
-from typing import Final
-
-_SHA256: Final = re.compile(r"[0-9a-f]{64}")
+from ogquery.genome import SHA256_HEX
 
 
 def is_count(value: object) -> bool:
@@ -22,4 +19,4 @@ def is_count(value: object) -> bool:
 
 def is_sha256(value: object) -> bool:
     """A SHA-256 digest as 64 lower-case hex digits."""
-    return isinstance(value, str) and _SHA256.fullmatch(value) is not None
+    return isinstance(value, str) and SHA256_HEX.fullmatch(value) is not None
