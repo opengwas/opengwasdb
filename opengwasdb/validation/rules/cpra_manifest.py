@@ -244,6 +244,11 @@ def _dropped_faults(
 _DBSNP_KEYS: Final = ("build", "reference", "vcf", "merged", "table", "variants", "aliases")
 _FILE_KEYS: Final = ("name", "bytes", "md5", "sha256")
 _VARIANT_KEYS: Final = ("named", "absent", "disputed")
+#: The dbSNP table versions a 0.4.0 release may record. The version selects what
+#: `variants.disputed` counts (spec §4.0): under 1 the variants a dispute left unnamed, so
+#: `named + absent + disputed` is every variant; under 2 the variants named by the lowest
+#: of several rsids, a subset of `named`, so `named + absent` is (ADR 0110 §1, #541).
+_TABLE_VERSIONS: Final = (1, 2)
 
 
 def dbsnp(target: Target) -> Iterator[str]:
@@ -344,9 +349,9 @@ def _table_faults(where: str, entry: Any) -> Iterator[str]:
         return
     if entry["format"] != "opengwasdb-dbsnp-rsids":
         yield f"{where}.format must be 'opengwasdb-dbsnp-rsids'; this one is {entry['format']!r}"
-    if not _is_count(entry["format_version"]) or entry["format_version"] != 1:
+    if not _is_count(entry["format_version"]) or entry["format_version"] not in _TABLE_VERSIONS:
         yield (
-            f"{where}.format_version must be the integer 1; this one is "
+            f"{where}.format_version must be the integer 1 or 2; this one is "
             f"{entry['format_version']!r}"
         )
     if not isinstance(entry["sequence_digest"], str):
@@ -402,12 +407,23 @@ def _npy_length(path: Path) -> int | None:
 
 def _dbsnp_agrees(target: Target, where: str, entry: Mapping[str, Any]) -> Iterator[str]:
     variants = entry["variants"]
-    total = sum(variants[key] for key in _VARIANT_KEYS)
     n_variants = target.variant_axis.n_variants
+    if entry["table"]["format_version"] == 1:
+        total = sum(variants[key] for key in _VARIANT_KEYS)
+        terms = f"named {variants['named']} + absent {variants['absent']} + disputed " + str(
+            variants["disputed"]
+        )
+    else:
+        total = variants["named"] + variants["absent"]
+        terms = f"named {variants['named']} + absent {variants['absent']}"
+        if variants["disputed"] > variants["named"]:
+            yield (
+                f"{where}.variants.disputed is {variants['disputed']}, more than named "
+                f"{variants['named']}: under table format_version 2 it counts named variants"
+            )
     if total != n_variants:
         yield (
-            f"{where}.variants names {total} variants (named {variants['named']} + absent "
-            f"{variants['absent']} + disputed {variants['disputed']}), but the release has "
+            f"{where}.variants names {total} variants ({terms}), but the release has "
             f"{n_variants}"
         )
     path = target.store.path
