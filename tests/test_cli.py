@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
+import sys
 
 import numpy as np
 import pytest
@@ -249,10 +251,20 @@ def test_a_0_3_0_stores_query_output_is_byte_for_byte_unchanged(
     assert result.stdout == _LEGACY_HEADER + rows
 
 
-def test_a_0_3_0_stores_json_output_is_byte_for_byte_unchanged(tmp_path, source_path):
+_FROM_ERFC = re.compile(r'("(?:pval|log10_p)": )([-+0-9.e]+)')
+
+
+def test_a_0_3_0_stores_json_output_is_unchanged(tmp_path, source_path):
+    """Byte for byte, except the last bits of `pval` and `log10_p`: they come from libm's
+    erfc, which differs by platform (ogquery.stats holds them to five ulps)."""
     store_path, _ = _fixture_store(tmp_path, source_path)
     result = CliRunner().invoke(app, ["query-phewas", str(store_path), "rs1", "--format", "json"])
-    assert (result.exit_code, result.stdout, result.stderr) == (0, _LEGACY_JSON, "")
+    assert (result.exit_code, result.stderr) == (0, "")
+    assert _FROM_ERFC.sub(r"\1~", result.stdout) == _FROM_ERFC.sub(r"\1~", _LEGACY_JSON)
+    got = [float(m[2]) for m in _FROM_ERFC.finditer(result.stdout)]
+    legacy = [float(m[2]) for m in _FROM_ERFC.finditer(_LEGACY_JSON)]
+    assert len(legacy) == 4
+    assert got == pytest.approx(legacy, rel=5 * sys.float_info.epsilon, abs=0)
 
 
 def test_cli_query_variant_info_adds_only_rsid(tmp_path, source_path):
