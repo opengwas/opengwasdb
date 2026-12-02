@@ -193,12 +193,17 @@ def _pvar_lines(pvar: Path) -> Iterator[tuple[int, str]]:
     return ((n, line) for n, line in enumerate(lines, 1) if not line.startswith("##"))
 
 
+def _pvar_records(pvar: Path, panel: str) -> tuple[dict[str, int], Iterator[tuple[int, str]]]:
+    """A pvar's header columns, by name, and its record lines after it, numbered."""
+    lines = _pvar_lines(pvar)
+    return _columns(next(lines, (1, ""))[1].split("\t"), pvar, panel), lines
+
+
 def pvar_chromosomes(pvar: Path, panel: str) -> list[tuple[str, str]]:
     """Each distinct CHROM label of the pvar's records, in the order first met, with the ID of
     the record it is first met on: a fileset's chromosomes, read from its pvar alone, before any
     genotype is decoded or any variant filtered (#538, ADR 0113 decision 3)."""
-    lines = _pvar_lines(pvar)
-    at = _columns(next(lines, (1, ""))[1].split("\t"), pvar, panel)
+    at, lines = _pvar_records(pvar, panel)
     chrom, ident = at["#CHROM"], at["ID"]
     seen: dict[str, str] = {}
     for number, line in lines:
@@ -215,8 +220,7 @@ def records(pvar: Path, panel: str, info: bool) -> Iterator[Records]:
     refuses a pvar without FILTER when it applies the filters, after it has judged the block's
     genotypes, so that a missing call is the refusal an input with both gets (build-inputs §7).
     """
-    lines = _pvar_lines(pvar)
-    at = _columns(next(lines, (1, ""))[1].split("\t"), pvar, panel)
+    at, lines = _pvar_records(pvar, panel)
     first = 0
     for batch in itertools.batched(lines, CHUNK_RECORDS):
         rows = [_fields(line, n, len(at), pvar, panel) for n, line in batch]
