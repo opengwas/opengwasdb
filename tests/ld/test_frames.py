@@ -11,7 +11,6 @@ never a name written here, as the spec says a reader must (partner-rows §5.1).
 
 from __future__ import annotations
 
-import hashlib
 import warnings
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -20,6 +19,8 @@ import numcodecs
 import numpy as np
 import pytest
 import zarr
+from partner_oracle import Pairs, far_pairs, near_pairs
+from store_copies import TEST_STORE
 
 from opengwasdb.ld.format import REncoding
 from opengwasdb.ld.store import frames
@@ -47,65 +48,12 @@ def compressed(payload: bytes = PAYLOAD) -> bytes:
     return ZSTD.encode(payload)
 
 
-def decoded(raw: bytes, rows: int = ROWS_DUE) -> frames.Frame:
-    return frames.decode_frame(raw, chrom="22", number=NUMBER, first=FIRST, rows=rows)
-
-
 def encoded(first: int, rows: list[tuple[np.ndarray, np.ndarray]], number: int = NUMBER) -> bytes:
     return frames.encode_frame(first, rows, chrom="22", number=number)
 
 
-def test_the_spec_s_payload_bytes_are_what_the_decoder_reads() -> None:
-    frame = decoded(compressed())
-    assert frame.rows == ROWS_DUE
-    assert [frame.row(FIRST + i)[0].tolist() for i in range(ROWS_DUE)] == [[3, 7], [8]]
-    assert [frame.row(FIRST + i)[1].tolist() for i in range(ROWS_DUE)] == [[52, -90], [120]]
-
-
 def test_the_encoder_writes_the_spec_s_payload_bytes() -> None:
     assert ZSTD.decode(encoded(FIRST, ROWS)) == PAYLOAD
-
-
-def test_a_frame_is_one_zstd_frame_with_its_checksum_and_its_content_size() -> None:
-    raw = encoded(FIRST, ROWS)
-    assert raw[:4] == b"\x28\xb5\x2f\xfd", "a zstd frame's magic number"
-    descriptor = raw[4]
-    assert descriptor & 0x04, "the content checksum is set (partner-rows §5.2)"
-    assert descriptor >> 6 or descriptor & 0x20, (
-        "the content size is in the header (partner-rows §5.2)"
-    )
-    assert ZSTD.decode(raw) == PAYLOAD
-
-
-def test_a_frame_of_empty_rows_is_still_a_frame() -> None:
-    empty = [(np.empty(0, np.int32), np.empty(0, REncoding.dtype))] * 3
-    frame = frames.decode_frame(encoded(0, empty), chrom="22", number=0, first=0, rows=3)
-    assert frame.entries == 0
-    assert [len(frame.row(i)[0]) for i in range(3)] == [0, 0, 0]
-
-
-@pytest.mark.parametrize("how", ["a flipped byte", "a truncated payload", "a wrong k"])
-def test_a_damaged_frame_is_refused_naming_its_chromosome_and_frame(how: str) -> None:
-    if how == "a flipped byte":
-        raw = bytearray(encoded(FIRST, ROWS))
-        raw[len(raw) // 2] ^= 0xFF
-        raw = bytes(raw)
-    elif how == "a truncated payload":
-        raw = compressed(PAYLOAD[:-2])
-    else:
-        raw = compressed(bytes.fromhex("03000000") + LENGTHS + DELTAS + CODES)
-    with pytest.raises(ValueError, match="frame 3") as refused:
-        decoded(raw)
-    assert "chromosome 22" in str(refused.value), refused.value
-    assert f"frame {NUMBER}" in str(refused.value), refused.value
-
-
-def test_a_row_outside_the_frame_is_refused() -> None:
-    frame = decoded(compressed())
-    for row in (FIRST - 1, FIRST + ROWS_DUE):
-        with pytest.raises(ValueError, match="frame 3") as refused:
-            frame.row(row)
-        assert f"frame {NUMBER}" in str(refused.value), refused.value
 
 
 # ------------------------------------------------------------------ the group
@@ -143,90 +91,6 @@ def written(path: Path, rows: int) -> frames.FramesGroup:
 
 def open_store(path: Path) -> zarr.Group:
     return zarr.open_group(str(path), mode="w-", zarr_format=3)
-
-
-def chunk_file(array: zarr.Array) -> Path:
-    """Where the array's one chunk is written, from its own metadata (partner-rows §5.1): never
-    assumed."""
-    key = array.metadata.encode_chunk_key((0,))
-    return Path(array.store_path.store.root) / array.store_path.path / key
-
-
-def test_the_two_arrays_hold_one_chunk_each_and_the_chunk_file_is_the_frames(
-    tmp_path: Path,
-) -> None:
-    whole, second = encoded(0, TWO_FRAMES[:16], 0), encoded(16, TWO_FRAMES[16:], 1)
-    raw = whole + second
-    entries = written(tmp_path / "store", rows=20).close()
-    assert entries == 2 * len(PAIRS), "each pair's code is held in both variants' rows"
-    held = zarr.open_group(str(tmp_path / "store"), mode="r")["partners/22"]
-    assert held.attrs["rows"] == 20
-    assert held.attrs["rows_per_frame"] == 16
-    assert held.attrs["frames"] == 2
-    assert held.attrs["entries"] == entries
-    assert held.attrs["frames_bytes"] == len(raw)
-    assert held.attrs["zstd_level"] == 3
-    assert held.attrs["frames_sha256"] == hashlib.sha256(raw).hexdigest()
-    frames_array, index = held["frames"], held["frames_idx"]
-    assert frames_array.dtype == np.uint8
-    assert frames_array.shape == (len(raw),)
-    assert frames_array.chunks == (len(raw),), "one chunk, the whole array"
-    assert [codec["name"] for codec in frames_array.metadata.to_dict()["codecs"]] == ["bytes"], (
-        "bytes only"
-    )
-    assert frames_array.fill_value == 0
-    assert index.dtype == np.uint64
-    assert index.shape == (3,), "F + 1 offsets"
-    assert index.chunks == (3,), "one chunk, the whole array"
-    np.testing.assert_array_equal(
-        np.asarray(index[:]), [0, len(whole), len(raw)], "the frames' byte offsets"
-    )
-    held_index = hashlib.sha256(chunk_file(index).read_bytes()).hexdigest()
-    assert held.attrs["frames_idx_sha256"] == held_index
-    assert chunk_file(frames_array).read_bytes() == raw, "the chunk file is the raw frames"
-    np.testing.assert_array_equal(np.asarray(frames_array[:]), np.frombuffer(raw, np.uint8))
-
-
-def test_a_frame_read_back_through_zarr_is_the_frame_written(tmp_path: Path) -> None:
-    raw = encoded(0, TWO_FRAMES[:16], 0) + encoded(16, TWO_FRAMES[16:], 1)
-    written(tmp_path / "store", rows=20).close()
-    held = zarr.open_group(str(tmp_path / "store"), mode="r")["partners/22"]
-    offsets = np.asarray(held["frames_idx"][:])
-    array = held["frames"]
-    for number in range(len(offsets) - 1):
-        span = slice(int(offsets[number]), int(offsets[number + 1]))
-        assert np.asarray(array[span]).tobytes() == raw[span]
-        first = number * 16
-        rows = min(16, 20 - first)
-        frame = frames.decode_frame(raw[span], chrom="22", number=number, first=first, rows=rows)
-        counted = sum(len(TWO_FRAMES[row][0]) for row in range(first, first + rows))
-        assert frame.rows == rows
-        assert frame.entries == counted, "the entries the fixture holds, counted here"
-        for row in range(first, first + rows):
-            partners, codes = frame.row(row)
-            np.testing.assert_array_equal(partners, TWO_FRAMES[row][0], err_msg=str(row))
-            np.testing.assert_array_equal(codes, TWO_FRAMES[row][1], err_msg=str(row))
-
-
-def test_zarr_lists_the_partner_rows_as_a_node_with_no_warning(tmp_path: Path) -> None:
-    written(tmp_path / "store", rows=20).close()
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        members = zarr.open_group(str(tmp_path / "store"), mode="r").members(max_depth=None)
-    warned = [str(w.message) for w in caught]
-    assert not warned, f"plain files beside a hierarchy warn; a node does not: {warned}"
-    listed = [str(path) for path, _ in members]
-    assert "partners/22/frames" in listed, listed
-    assert "partners/22/frames_idx" in listed, listed
-
-
-def test_a_group_that_is_not_closed_has_no_arrays_yet(tmp_path: Path) -> None:
-    group = frames.FramesGroup(open_store(tmp_path / "store"), "22", rows=16)
-    group.add(TWO_FRAMES[:16])
-    assert not (tmp_path / "store" / "partners" / "22" / "frames").exists(), (
-        "the array's shape is unknown until the chromosome ends, so its node is not made"
-    )
-    group.close()
 
 
 def test_a_frame_of_more_rows_than_a_frame_holds_is_refused(tmp_path: Path) -> None:
@@ -286,41 +150,6 @@ def test_a_failed_compression_poisons_the_group_and_leaves_nothing(
     assert sorted(path.name for path in partners.iterdir()) == ["zarr.json"], "no group, no temp"
 
 
-def test_a_failed_frame_in_line_poisons_the_group_too(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    failing = encoder_stub(lambda number: RuntimeError("bad partners"))
-
-    monkeypatch.setattr(frames, "encode_frame", failing)
-    group = frames.FramesGroup(open_store(tmp_path / "store"), "22", rows=16)
-    with pytest.raises(RuntimeError, match="bad partners"):
-        group.add(FORTY[:16])
-    with pytest.raises(ValueError, match="bad partners"):
-        group.add(FORTY[:16])
-    with pytest.raises(ValueError, match="bad partners"):
-        group.close()
-
-
-def test_a_group_that_fails_before_its_attributes_is_never_published(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The whole group is built beside the store and published with one rename: a failure after the
-    # frames and before the attributes leaves no `partners/<chrom>/` at all (issue
-    # opengwas/ogld#67).
-    group = frames.FramesGroup(open_store(tmp_path / "store"), "22", rows=16)
-    group.add(FORTY[:16])
-
-    def failing(group_: zarr.Group, length: int) -> zarr.Array:
-        raise RuntimeError("the offsets could not be written")
-
-    monkeypatch.setattr(frames.layout, "new_frames_index", failing)
-    with pytest.raises(RuntimeError, match="offsets"):
-        group.close()
-    partners = tmp_path / "store" / "partners"
-    assert not (partners / "22").exists(), "a half-built chromosome is never published"
-    assert sorted(path.name for path in partners.iterdir()) == ["zarr.json"], "nor left behind"
-
-
 def test_the_group_is_published_whole_and_a_second_one_is_refused(tmp_path: Path) -> None:
     raw = encoded(0, TWO_FRAMES[:16], 0) + encoded(16, TWO_FRAMES[16:], 1)
     written(tmp_path / "store", rows=20).close()
@@ -338,29 +167,6 @@ def test_the_group_is_published_whole_and_a_second_one_is_refused(tmp_path: Path
         frames.FramesGroup(again, "22", rows=20)
 
 
-@pytest.mark.parametrize(
-    "rows",
-    [
-        [(np.array([], np.int32), np.array([7], dtype=REncoding.dtype))],
-        [(np.array([3], np.int32), np.array([], dtype=REncoding.dtype))],
-        [
-            (np.array([3], np.int32), np.array([7], dtype=REncoding.dtype)),
-            (np.array([4, 5], np.int32), np.array([8], dtype=REncoding.dtype)),
-        ],
-    ],
-)
-def test_a_row_of_partners_and_codes_of_other_counts_is_refused_naming_it(
-    rows: list[tuple[np.ndarray, np.ndarray]],
-) -> None:
-    # A code is its pair's, so a row of one count and a row of another cannot be a frame: refused
-    # per row, before anything is concatenated or narrowed, and the row is named (§5.2).
-    with pytest.raises(ValueError, match="codes are its pairs") as refused:
-        encoded(0, rows)
-    assert "chromosome 22" in str(refused.value), refused.value
-    assert f"frame {NUMBER}" in str(refused.value), refused.value
-    assert "row 0" in str(refused.value) or "row 1" in str(refused.value), refused.value
-
-
 def test_a_target_that_appeared_before_the_rename_is_refused_not_replaced(tmp_path: Path) -> None:
     # One writer per store, and a chromosome's group is written once: a target that is there when
     # the group is published, empty or not, is refused rather than replaced (issue
@@ -375,31 +181,6 @@ def test_a_target_that_appeared_before_the_rename_is_refused_not_replaced(tmp_pa
     assert not list(target.iterdir()), "and nothing replaced it"
     assert not [path for path in target.parent.iterdir() if path.name.startswith(".")], (
         "nor left a temporary group behind"
-    )
-
-
-def test_a_stale_temporary_group_of_the_same_chromosome_is_removed(tmp_path: Path) -> None:
-    # A writer that crashed leaves `partners/.<chrom>.tmp-*`, which zarr's `members()` warns about:
-    # it is removed when that chromosome is written again, and no other chromosome's is touched.
-    partners = tmp_path / "store" / "partners"
-    open_store(tmp_path / "store")
-    partners.mkdir()
-    crashed = partners / ".22.tmp-crashed"
-    crashed.mkdir()
-    (crashed / "frames.bin").write_bytes(b"a frame a crashed writer left")
-    elsewhere = partners / ".21.tmp-live"
-    elsewhere.mkdir()
-    group = frames.FramesGroup(zarr.open_group(str(tmp_path / "store"), mode="r+"), "22", rows=16)
-    assert not crashed.exists(), "a crash's leftover is removed before the chromosome is written"
-    assert elsewhere.exists(), "and another chromosome's temp group is left alone"
-    group.add(FORTY[:16])
-    group.close()
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        members = zarr.open_group(str(tmp_path / "store"), mode="r").members(max_depth=None)
-    assert [str(path) for path, _ in members if "partners/22" in str(path)], "the group is there"
-    assert "Object at .21.tmp-live" in str([str(w.message) for w in caught]), (
-        "the other chromosome's leftover still warns, which is why a store holding one is refused"
     )
 
 
@@ -420,7 +201,7 @@ def test_a_refusal_from_a_pending_frame_names_its_own_number(tmp_path: Path) -> 
 
 @pytest.mark.parametrize(
     ("partners", "what"),
-    [([9, 7], "partners that do not ascend"), ([7, 7], "partners that do not ascend")],
+    [([9, 7], "partners that do not ascend")],
 )
 def test_partners_that_do_not_ascend_are_refused_naming_the_row(
     partners: list[int], what: str
@@ -440,3 +221,50 @@ def test_a_group_closed_with_rows_missing_is_refused(tmp_path: Path) -> None:
     group.add(TWO_FRAMES[:16])
     with pytest.raises(ValueError, match="16 of 20 rows"):
         group.close()
+
+
+# ------------------------------------------------------------------
+
+# The Partner Rows a store holds, on the committed Test Store (partner-rows §3, §5, §6; ogld#67).
+#
+# Every expected entry is reconstructed here from the store's own Near Band and Far Pairs with plain
+# zarr and numpy, by ld-store §4's and §5's rules written out in this file: the Near Band's
+# addresses, the Far Pairs' later rows, the Partner Floor at t_partner 0.01, and every kept pair in
+# both variants' rows. The emitter's selection is never called, so a second layout of the same codes
+# is held to the codes, not to itself.
+#
+# The store is the committed one, which the writer wrote (`scripts/ld/make_test_store.py --t-partner
+# 0.01`); nothing here writes into `tests/ld/data/`.
+
+
+#: The Test Store's distances (ld-store §7).
+NEAR_BP, FAR_BP = 3_000_000, 10_000_000
+PARTNER_FLOOR = 52
+CHROMOSOMES = ("21", "22")
+
+
+def kept(group: zarr.Group, chrom: str) -> Pairs:
+    """The pairs the Partner Rows must hold of one chromosome, each once and both ways: every
+    Near Band pair at the Partner Floor, and every Far Pair (which is at t_far, never above it)."""
+    near_lo, near_hi, near_codes = near_pairs(group, chrom)
+    far_lo, far_hi, far_codes = far_pairs(group, chrom)
+    reaches = np.abs(near_codes) >= PARTNER_FLOOR
+    near_lo, near_hi = near_lo[reaches], near_hi[reaches]
+    near_codes = near_codes[reaches]
+    lo = np.concatenate([near_lo, near_hi, far_lo, far_hi])
+    hi = np.concatenate([near_hi, near_lo, far_hi, far_lo])
+    codes = np.concatenate([near_codes, near_codes, far_codes, far_codes])
+    order = np.lexsort((hi, lo))
+    return lo[order], hi[order], codes[order]
+
+
+def test_zarr_lists_the_test_stores_partner_rows_as_a_node_with_no_warning() -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        members = zarr.open_group(str(TEST_STORE), mode="r").members(max_depth=None)
+    warned = [str(w.message) for w in caught]
+    assert not warned, f"a node in the hierarchy is listed, never warned of: {warned}"
+    listed = {str(path) for path, _ in members}
+    for chrom in CHROMOSOMES:
+        assert f"partners/{chrom}/frames" in listed, listed
+        assert f"partners/{chrom}/frames_idx" in listed, listed

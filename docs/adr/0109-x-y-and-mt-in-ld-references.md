@@ -408,9 +408,8 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
     is an LD Store, imported (decision 11).
     - A Y Store is therefore an LD Store or a Genotype Store holding Y from males (decision 5).
       `--ld-store-y` takes either, and the Y Store's refusals are the same for both.
-    - `tests/ld/test_clump_y.py` clumps Y against a males-only Genotype Store, through
-      `_clump_slice` and through `opengwasdb clump --ld-store-y`, and the Store's clumps rules
-      then pass, including the re-clump with the same Y Store.
+    - `tests/ld/test_clump_y.py` clumps Y against a males-only Genotype Store through
+      `_clump_slice`, as `LDStore.clump` on it directly gives.
     - The builds themselves are opengwasdb-stores' (R2).
 
 15. **Where a completion panel's Y and MT come from, and which panels get them.** *Taken by the

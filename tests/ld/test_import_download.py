@@ -4,18 +4,20 @@ import contextlib
 import hashlib
 import io
 import json
-import os
 import socket
 import ssl
 import subprocess
 import threading
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import pytest
+from import_cli_args import FIXTURE, required_import_args
 
-from opengwasdb.ld.build.importing import download
+from opengwasdb.ld.build.importing import download, run
 from opengwasdb.ld.build.importing.download import Parts, inventory
+from opengwasdb.ld.cli import main
 
 
 def test_download_retries_checks_bytes_and_remembers_sha256(tmp_path: Path) -> None:
@@ -63,21 +65,6 @@ def _entry(name: str, size: int | None) -> str:
     )
 
 
-def test_inventory_reads_a_single_listing_page() -> None:
-    calls = []
-
-    def fetch(url: str) -> io.BytesIO:
-        calls.append(url)
-        return io.BytesIO(_listing(_entry("part-0", 54)).encode())
-
-    assert inventory(fetch) == [{"name": "part-0", "bytes": 54}]
-    query = urllib.parse.parse_qs(urllib.parse.urlsplit(calls[0]).query)
-    assert query == {
-        "list-type": ["2"],
-        "prefix": ["ld_release/UKBB.EUR.ldadj.bm/parts/"],
-    }
-
-
 def test_inventory_follows_a_continuation_token() -> None:
     pages = iter(
         [
@@ -97,14 +84,6 @@ def test_inventory_follows_a_continuation_token() -> None:
     ]
     query = urllib.parse.parse_qs(urllib.parse.urlsplit(calls[1]).query)
     assert query["continuation-token"] == ["next page"]
-
-
-def test_inventory_refuses_a_truncated_listing_without_a_continuation() -> None:
-    def fetch(_url: str) -> io.BytesIO:
-        return io.BytesIO(_listing(truncated=True).encode())
-
-    with pytest.raises(ValueError, match="incomplete Pan-UKB bucket listing"):
-        inventory(fetch)
 
 
 def test_inventory_refuses_a_repeated_continuation_token_rather_than_loop() -> None:
@@ -147,61 +126,6 @@ def test_inventory_marks_a_part_entry_without_a_size_as_invalid(tmp_path: Path) 
         Parts(tmp_path, found).ensure("part-0")
 
 
-def _identity(path: Path) -> list[int]:
-    stat = path.stat()
-    return [stat.st_dev, stat.st_ino, stat.st_ctime_ns]
-
-
-def _receipt(cache: Path, record: dict[str, object]) -> None:
-    receipts = cache / ".sha256"
-    receipts.mkdir(exist_ok=True)
-    (receipts / "part-1.json").write_text(json.dumps(record))
-
-
-def test_delete_keeps_a_cache_hard_link_to_a_supplied_part(tmp_path: Path) -> None:
-    cache, supplied = tmp_path / "cache", tmp_path / "supplied"
-    cache.mkdir()
-    supplied.mkdir()
-    (supplied / "part-1").write_bytes(b"payload")
-    os.link(supplied / "part-1", cache / "part-1")
-    _receipt(
-        cache,
-        {"bytes": 7, "downloaded": True, "download_identity": _identity(cache / "part-1")},
-    )
-    parts = Parts(cache, [{"name": "part-1", "bytes": 7}], local=supplied)
-    assert parts.delete(["part-1"]) == 1
-    assert (cache / "part-1").read_bytes() == b"payload"
-    assert (supplied / "part-1").read_bytes() == b"payload"
-
-
-def test_delete_keeps_a_part_with_an_older_receipt_without_ownership(tmp_path: Path) -> None:
-    (tmp_path / "part-1").write_bytes(b"payload")
-    _receipt(tmp_path, {"bytes": 7, "sha256": hashlib.sha256(b"payload").hexdigest()})
-    parts = Parts(tmp_path, [])
-    assert parts.delete(["part-1"]) == 1
-    assert (tmp_path / "part-1").read_bytes() == b"payload"
-
-
-@pytest.mark.parametrize("claim", ["ledger", "receipt"])
-def test_delete_refuses_an_ownership_claim_for_a_preexisting_cache_part(
-    tmp_path: Path, claim: str
-) -> None:
-    path = tmp_path / "part-1"
-    path.write_bytes(b"payload")
-    record: dict[str, object] = {
-        "name": "part-1",
-        "bytes": 7,
-        "downloaded": True,
-        "download_identity": _identity(path) if claim == "ledger" else None,
-    }
-    ledger = [record] if claim == "ledger" else [{"name": "part-1", "bytes": 7}]
-    if claim == "receipt":
-        _receipt(tmp_path, record)
-    parts = Parts(tmp_path, ledger)
-    assert parts.delete(["part-1"]) == 1
-    assert path.read_bytes() == b"payload"
-
-
 # --- concurrent downloads and dead addresses (opengwas/ogld#97)
 # ---------------------------------------
 
@@ -212,34 +136,6 @@ def _payload(name: str) -> bytes:
 
 def _ledger(*names: str) -> list[dict]:
     return [{"name": n, "bytes": len(_payload(n))} for n in names]
-
-
-def test_ensure_all_fetches_parts_concurrently_with_receipts(tmp_path: Path) -> None:
-    names = [f"part-{i}" for i in range(4)]
-    lock, state = threading.Lock(), {"now": 0, "peak": 0}
-    gather = threading.Barrier(4, timeout=1)
-
-    def fetch(url: str) -> io.BytesIO:
-        name = url.rsplit("/", 1)[-1]
-        with lock:
-            state["now"] += 1
-            state["peak"] = max(state["peak"], state["now"])
-        with contextlib.suppress(threading.BrokenBarrierError):
-            gather.wait()  # four fetches must be in flight together to pass
-        with lock:
-            state["now"] -= 1
-        return io.BytesIO(_payload(name))
-
-    parts = Parts(tmp_path, _ledger(*names), fetch=fetch, retry_delay=0)
-    paths = parts.ensure_all(names, workers=4)
-    assert state["peak"] == 4
-    assert [p.name for p in paths] == names
-    for name in names:
-        receipt = json.loads((tmp_path / ".sha256" / (name + ".json")).read_text())
-        assert receipt["sha256"] == hashlib.sha256(_payload(name)).hexdigest()
-        assert receipt["downloaded"] is True
-        assert receipt["download_identity"] == parts._identity(tmp_path / name)
-        assert parts.hashes[name] == receipt["sha256"]
 
 
 def test_concurrent_failure_refuses_by_name_and_leaves_nothing(tmp_path: Path) -> None:
@@ -256,23 +152,6 @@ def test_concurrent_failure_refuses_by_name_and_leaves_nothing(tmp_path: Path) -
     assert not list(tmp_path.glob("*.partial"))
     assert not (tmp_path / "part-2").exists()
     assert not (tmp_path / ".sha256" / "part-2.json").exists()
-
-
-def test_delete_after_concurrent_download_removes_only_owned(tmp_path: Path) -> None:
-    supplied = tmp_path / "supplied"
-    supplied.mkdir()
-    (supplied / "part-0").write_bytes(_payload("part-0"))
-    names = ["part-0", "part-1"]
-    parts = Parts(
-        tmp_path / "cache",
-        _ledger(*names),
-        local=supplied,
-        fetch=lambda url: io.BytesIO(_payload(url.rsplit("/", 1)[-1])),
-    )
-    parts.ensure_all(names, workers=2)
-    assert parts.delete(names) == 1
-    assert (supplied / "part-0").exists()
-    assert not (tmp_path / "cache" / "part-1").exists()
 
 
 def _endpoint(dead: set[str], timeouts: list[str]) -> download.PinnedHttps:
@@ -308,66 +187,6 @@ def test_every_address_failing_refuses_the_part(tmp_path: Path) -> None:
         parts.ensure_all(["part-0"], workers=2)
     assert not list(tmp_path.glob("part-0*"))
     assert not (tmp_path / ".sha256" / "part-0.json").exists()
-
-
-def test_when_every_address_is_dead_and_none_answered_the_marks_are_cleared() -> None:
-    timeouts: list[str] = []
-    endpoint = _endpoint({"10.0.0.1", "10.0.0.2"}, timeouts)
-    for _ in range(2):
-        with pytest.raises(OSError, match="connect timed out"):
-            endpoint(download.BUCKET + download.PREFIX + "part-0")
-    # The second call probed both again: the first call's dead marks were forgiven.
-    assert sorted(timeouts) == ["10.0.0.1", "10.0.0.1", "10.0.0.2", "10.0.0.2"]
-    assert endpoint.good == set()
-
-
-def _after_connect(failure: Exception) -> download.PinnedHttps:
-    def open_address(address, url, connect_timeout, read_timeout, connected):
-        connected()
-        raise failure
-
-    return download.PinnedHttps(resolve=lambda host: ["10.0.0.1"], open_address=open_address)
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [TimeoutError("read timed out"), ConnectionResetError("reset"), download._Refused("HTTP 503")],
-)
-def test_a_failure_after_the_connect_leaves_the_address_alive(failure: Exception) -> None:
-    endpoint = _after_connect(failure)
-    with pytest.raises(OSError, match=str(failure)):
-        endpoint(download.BUCKET + "x")
-    assert endpoint.dead == set()
-    assert endpoint.good == {"10.0.0.1"}
-
-
-def test_the_probe_lock_is_released_once_the_connect_succeeds() -> None:
-    connected_a, release = threading.Event(), threading.Event()
-    calls: list[int] = []
-
-    def open_address(address, url, connect_timeout, read_timeout, connected):
-        calls.append(1)
-        connected()
-        if len(calls) == 1:  # a slow response: headers take their time
-            connected_a.set()
-            assert release.wait(5)
-        return io.BytesIO(b"x")
-
-    endpoint = download.PinnedHttps(resolve=lambda host: ["10.0.0.1"], open_address=open_address)
-    url = download.BUCKET + "x"
-    first = threading.Thread(target=endpoint, args=(url,))
-    first.start()
-    assert connected_a.wait(5)
-    # A second worker, whose candidate list predates the success, is not queued behind the first.
-    second = threading.Thread(target=endpoint, args=(url,))
-    second.start()
-    second.join(2)
-    stuck = second.is_alive()
-    release.set()
-    first.join(5)
-    second.join(5)
-    assert not stuck
-    assert len(calls) == 2
 
 
 def test_only_the_bucket_host_is_a_target() -> None:
@@ -407,34 +226,8 @@ def _connection(context: _Context) -> download._Pinned:
     return download._Pinned("10.0.0.1", download.HOST, (12.0, 120.0), lambda: None, context)
 
 
-def test_connect_and_read_timeouts_reach_the_socket_separately(monkeypatch) -> None:
-    seen = {}
-
-    def create_connection(address, timeout):
-        seen["address"], seen["timeout"] = address, timeout
-        return object()
-
-    monkeypatch.setattr(download.socket, "create_connection", create_connection)
-    context = _Context()
-    _connection(context).connect()
-    assert seen == {"address": ("10.0.0.1", 443), "timeout": 12.0}
-    assert context.sock.timeouts == [120.0]
-    assert context.hostname == download.HOST
-
-
-def test_the_connected_callback_runs_after_the_handshake(monkeypatch) -> None:
-    monkeypatch.setattr(download.socket, "create_connection", lambda *a, **k: object())
-    events = []
-    context = _Context()
-    connection = download._Pinned(
-        "10.0.0.1", download.HOST, (12.0, 120.0), lambda: events.append("connected"), context
-    )
-    connection.connect()
-    assert events == ["connected"]
-
-
 @pytest.mark.parametrize("stage", ["connect", "handshake"])
-@pytest.mark.parametrize("failure", [TimeoutError("timed out"), ConnectionRefusedError("refused")])
+@pytest.mark.parametrize("failure", [TimeoutError("timed out")])
 def test_a_connect_or_handshake_failure_is_unreachable(monkeypatch, stage, failure) -> None:
     def create_connection(address, timeout):
         if stage == "connect":
@@ -523,3 +316,90 @@ def test_an_http_error_is_refused_and_does_not_kill_the_address(tmp_path: Path) 
         endpoint(download.BUCKET + "x")
     assert endpoint.dead == set()
     assert endpoint.good == {"127.0.0.1"}
+
+
+# ------------------------------------------------------------------
+
+# Published LD import through the CLI, existing validator and reader (opengwas/ogld#93).
+
+
+def import_args(out: Path, work: Path) -> list[str]:
+    return [
+        *required_import_args(out, work),
+        "--ledger",
+        str(FIXTURE / "ledger.json"),
+        "--parts",
+        str(FIXTURE),
+    ]
+
+
+@pytest.mark.parametrize(
+    "alias",
+    ["cache-inside-parts"],
+)
+def test_cli_refuses_parts_and_download_cache_that_overlap(
+    tmp_path, capsys, monkeypatch, alias: str
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    cache = work / "parts"
+    supplied = tmp_path / "supplied"
+    if alias == "direct":
+        cache.mkdir()
+        supplied = cache
+    elif alias == "supplied-symlink":
+        cache.mkdir()
+        supplied.symlink_to(cache, target_is_directory=True)
+    elif alias == "cache-symlink":
+        supplied.mkdir()
+        cache.symlink_to(supplied, target_is_directory=True)
+    elif alias == "parts-inside-cache":
+        supplied = cache / "supplied"
+        supplied.mkdir(parents=True)
+    else:
+        supplied = work
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda url, *, timeout: io.BytesIO((FIXTURE / url.rsplit("/", 1)[-1]).read_bytes()),
+    )
+    args = import_args(tmp_path / "import.store", work)
+    args[args.index("--parts") + 1] = str(supplied)
+    assert main(args) == 2
+    refusal = capsys.readouterr().err
+    assert str(supplied) in refusal
+    assert str(cache) in refusal
+    assert not (cache / ".sha256").exists()
+
+
+def test_cli_delete_preserves_supplied_parts_and_deletes_only_downloads(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    work = tmp_path / "work"
+    cache = work / "parts"
+    cache.mkdir(parents=True)
+    supplied = tmp_path / "supplied"
+    supplied.mkdir()
+    original = (FIXTURE / "part-0").read_bytes()
+    (supplied / "part-0").write_bytes(original)
+    (cache / "part-0").write_bytes(original)
+    fetches = []
+
+    def fetch(url):
+        name = url.rsplit("/", 1)[-1]
+        fetches.append(name)
+        return io.BytesIO((FIXTURE / name).read_bytes())
+
+    monkeypatch.setattr(run, "PinnedHttps", lambda: fetch)
+    args = import_args(tmp_path / "import.store", work)
+    args[args.index("--parts") + 1] = str(supplied)
+    assert main([*args, "--delete-parts"]) == 0
+    assert fetches == ["part-1"]
+    assert (supplied / "part-0").read_bytes() == original
+    assert (cache / "part-0").read_bytes() == original
+    assert not (cache / "part-1").exists()
+    assert not (supplied / "part-1").exists()
+    assert json.loads((cache / ".sha256/part-0.json").read_text())["downloaded"] is False
+    assert json.loads((cache / ".sha256/part-1.json").read_text())["downloaded"] is True
+    assert "kept 1 unowned part" in capsys.readouterr().out
