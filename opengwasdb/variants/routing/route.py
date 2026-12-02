@@ -65,6 +65,7 @@ from opengwasdb.variants.routing.lift import (
     find_lift_collisions,
     place_union,
 )
+from opengwasdb.variants.routing.lift_rsid import LiftRsidCheck, SiteRsids
 from opengwasdb.variants.routing.names import (
     HARVEST_LABEL,
     NO_REFERENCE_NAMES,
@@ -524,7 +525,9 @@ def _route_by_union(
     reference = authority.reference if isinstance(authority, FromReference) else None
     verdicts, lift_ranks, unplaced = None, None, NO_UNPLACED_ROUTES
     if cpra is not None:
-        placed = _settled_naming(placed, cpra, ranks, union_pass.sources)
+        placed = _settled_naming(
+            placed, cpra, ranks, union_pass.sources, _site_rsids(cpra, rsid_by_site)
+        )
         if reference is not None:
             _check_cpra_routes(reference, placed)
         unplaced = _with_unplaced(placed, cpra, reference)
@@ -616,15 +619,25 @@ def _undeclared(site: SourceKey) -> tuple[bool, ...]:
     return (False,)
 
 
+def _site_rsids(cpra: CpraSettlement, names: SiteNames) -> SiteRsids | None:
+    """What settlement checks each lifted site's rsid with (#543): the build's dbSNP table,
+    and the rsid the site's hg19 sources first named it by (`SiteNames.lifted`, Pass 1's
+    one rsid a site); None for a build with no table, which checks none."""
+    if cpra.dbsnp is None:
+        return None
+    return SiteRsids(LiftRsidCheck(cpra.dbsnp), names.lifted)
+
+
 def _settled_naming(
     placed: UnionPlacement,
     cpra: CpraSettlement,
     ranks: Mapping[tuple[SourceKey, bool], int],
     sources: Sequence[SourceSpec],
+    site_rsids: SiteRsids | None = None,
 ) -> UnionPlacement:
     """`_settled`, whose refusal of a lifted mismatch names the Analysis that read it."""
     try:
-        return _settled(placed, cpra)
+        return _settled(placed, cpra, site_rsids)
     except LiftMismatchCarriesAllele as exc:
         # A lifted mismatch is a declared sighting, so its rank is under the declaration.
         site = exc.sites[0] if exc.sites else None
@@ -708,11 +721,16 @@ def _place_union_pass(
     return placed, rsid_by_site, supplied
 
 
-def _settled(placed: UnionPlacement, cpra: CpraSettlement) -> UnionPlacement:
+def _settled(
+    placed: UnionPlacement, cpra: CpraSettlement, site_rsids: SiteRsids | None = None
+) -> UnionPlacement:
     """``placed`` routed to CPRAs: its lookup settled, its flips composed for ALT, and the
-    routing key of each site that forms no CPRA added to its drops with the reason."""
+    routing key of each site that forms no CPRA added to its drops with the reason; with
+    ``site_rsids``, a lifted site whose rsid dbSNP places far from its CPRA is dropped so
+    too, as `lift_rsid_disagrees` (#543)."""
     settled = settle_placement(
-        placed.lookup, placed.reoriented, lifted=placed.lifted, settlement=cpra
+        placed.lookup, placed.reoriented, lifted=placed.lifted, settlement=cpra,
+        site_rsids=site_rsids,
     )
     log.info(
         "CPRA routing: %d placed sites -> %d CPRAs; %d sites form none; %d flipped for ALT; "

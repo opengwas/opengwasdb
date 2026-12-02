@@ -226,6 +226,20 @@ def site_keys(code: npt.ArrayLike, pos: npt.ArrayLike) -> npt.NDArray[np.uint64]
     return (c << np.uint64(POSITION_BITS)) | p
 
 
+def _snv_key_sites(
+    keys: npt.NDArray[np.uint64],
+) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
+    """The (contig code, position) each SNV key encodes (`snv_keys`)."""
+    return keys >> np.uint64(36), (keys >> np.uint64(4)) & np.uint64(0xFFFFFFFF)
+
+
+def _site_key_sites(
+    keys: npt.NDArray[np.uint64],
+) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
+    """The (contig code, position) each site key encodes (`site_keys`)."""
+    return keys >> np.uint64(POSITION_BITS), keys & np.uint64(0xFFFFFFFF)
+
+
 def alleles_key(ref: str, alt: str) -> bytes:
     """The ``REF:ALT`` bytes a CPRA that is not an SNV is keyed by at its site: the one
     encoder the derivation writes and the lookup searches with. ``:`` sorts before every
@@ -260,7 +274,7 @@ def _cpra_position(cpra: str, pos: str) -> int:
 
 def cpra_of_snv_key(key: int) -> str:
     """The CPRA an SNV key encodes, spelt by ogquery's `format_cpra`."""
-    code, pos = key >> 36, (key >> 4) & 0xFFFFFFFF
+    code, pos = (int(v[0]) for v in _snv_key_sites(np.array([key], dtype=np.uint64)))
     return format_cpra(LABEL_OF_CODE[code], pos, "ACGT"[(key >> 2) & 3], "ACGT"[key & 3])
 
 
@@ -271,11 +285,21 @@ def dbsnp_spelling(label: str, pos: int, ref: str, alt: str) -> str:
     return f"{label}:{pos}:{ref}:{alt}"
 
 
+#: More digits than any rsid has (an unsigned 64-bit integer's 20): an ``rsN`` with more
+#: is no rs identifier, and is never handed to `int`, which refuses past 4,300 digits.
+RS_DIGITS_MAX: Final = 20
+
+
 def parse_rsid(identifier: str) -> int:
     """The rs number of dbSNP's ``rsN``, refused (`MalformedDbsnpRecord`, `RsidTooWide`)
-    unless it is one rs identifier that `RSID_DTYPE` holds."""
+    unless it is one rs identifier that `RSID_DTYPE` holds. N is ASCII digits alone, at
+    most `RS_DIGITS_MAX` of them: `int` reads other scripts' digits too, so Arabic-Indic
+    one-two would be rs12."""
     digits = identifier[2:]
-    if not identifier.startswith("rs") or not digits.isdigit() or digits[0] == "0":
+    if (
+        not identifier.startswith("rs") or not (digits.isascii() and digits.isdigit())
+        or digits[0] == "0" or len(digits) > RS_DIGITS_MAX
+    ):
         raise MalformedDbsnpRecord(f"{identifier!r} is not one rs identifier, rsN")
     rsid = int(digits)
     if rsid > RSID_MAX:
@@ -896,6 +920,7 @@ class DbsnpRsids:
         if recheck or not self.verified:
             self._check_order()
         self.disputes, self._listed = self._read_disputes()
+        self._listed_by_rsid: dict[int, set[Placement]] | None = None
 
     def _check_format(self) -> None:
         """Refuse a table of another format, or of a version other than the integer
@@ -1061,8 +1086,9 @@ class DbsnpRsids:
     def merged_into(self, rsids: Iterable[int]) -> dict[int, int]:
         """Each of ``rsids`` dbSNP merged into another, with the current rsid it was merged
         into (the table's merged pairs, sorted by the merged rsid); an rsid never merged
-        has no entry."""
-        wanted = np.fromiter(set(rsids), dtype=np.int64)
+        has no entry. An rsid outside the table's `RSID_DTYPE` range was merged into
+        nothing: it is never narrowed onto another rsid."""
+        wanted = _in_rsid_range({int(rsid) for rsid in rsids}).astype(np.int64)
         merged = self.merged_rsid
         if not len(wanted) or not len(merged):
             return {}
@@ -1075,6 +1101,160 @@ class DbsnpRsids:
         """Every rsid `disputes.tsv.gz` lists at ``cpra``, the one chosen and those dropped
         there (ADR 0110 §1); none where dbSNP does not dispute it."""
         return self._listed.get(cpra, frozenset())
+
+    def placements(self, rsids: Iterable[int]) -> dict[int, frozenset[Placement]]:
+        """Where dbSNP places each of ``rsids``, as the (contig code, position) of each CPRA
+        the table names by it, and of each CPRA `disputes.tsv.gz` lists it at: a name dropped
+        at a disputed CPRA is still dbSNP's for it (ADR 0110 §1). An rsid the table places
+        nowhere has none. The table is keyed by CPRA, so this reads every rsid it holds
+        once (`_rows_naming`): ask for every rsid wanted in one call. An rsid outside the
+        table's `RSID_DTYPE` range is in no table, and has none: it is never narrowed onto
+        another rsid."""
+        asked = {int(rsid) for rsid in rsids}
+        found: dict[int, set[Placement]] = {rsid: set() for rsid in asked}
+        wanted = _in_rsid_range(asked)
+        if len(wanted):
+            self._add_placements_of(found, wanted)
+        return {rsid: frozenset(places) for rsid, places in found.items()}
+
+    def _add_placements_of(self, found: dict[int, set[Placement]], wanted: np.ndarray) -> None:
+        """Add to ``found`` each CPRA the table names by one of ``wanted`` (sorted, of
+        `RSID_DTYPE`), in one read of the SNV and of the other rsid column, and each CPRA
+        `disputes.tsv.gz` lists one of ``found``'s rsids at."""
+        rows = _rows_naming(self.snv_rsid, wanted)
+        _add_placements(
+            found, np.asarray(self.snv_rsid[rows]),
+            *_snv_key_sites(np.asarray(self.snv_key[rows], dtype=np.uint64)),
+        )
+        rows = _rows_naming(self.other_rsid, wanted)
+        _add_placements(
+            found, np.asarray(self.other_rsid[rows]),
+            *_site_key_sites(np.asarray(self.other_site[rows], dtype=np.uint64)),
+        )
+        for rsid, places in self._listed_places().items():
+            if rsid in found:
+                found[rsid] |= places
+
+    def nearest_placements(
+        self,
+        rsids: Sequence[int],
+        chromosomes: Sequence[str],
+        positions: Sequence[int],
+        *,
+        known: dict[int, frozenset[Placement]] | None = None,
+    ) -> NearestPlacements:
+        """For each ``rsids[i]``, whether dbSNP places it anywhere, and how far its nearest
+        placement on ``chromosomes[i]`` (a CPRA's contig label) is from ``positions[i]``
+        (`placements`). A merged-away rsid is followed to its current one, and placed where
+        either is. ``known`` holds placements already read, and is given those this call
+        reads, so a caller asking again reads the table only for rsids it has not asked."""
+        if not len(rsids) == len(chromosomes) == len(positions):
+            raise ValueError("each rsid needs its own chromosome and position")
+        numbers = [int(rsid) for rsid in rsids]
+        merged = self.merged_into(numbers)
+        read = self._placements_known({*numbers, *merged.values()}, known)
+        held = np.zeros(len(numbers), dtype=bool)
+        distance = np.full(len(numbers), -1, dtype=np.int64)
+        for i, (rsid, label, position) in enumerate(
+            zip(numbers, chromosomes, positions, strict=True)
+        ):
+            places = read[rsid] | read.get(merged.get(rsid, -1), frozenset())
+            held[i] = bool(places)
+            distance[i] = _nearest(places, _contig_code(label), int(position))
+        return NearestPlacements(held, distance)
+
+    def _placements_known(
+        self, rsids: set[int], known: dict[int, frozenset[Placement]] | None,
+    ) -> dict[int, frozenset[Placement]]:
+        """``known`` (or a new map) given the placements of each of ``rsids`` it lacks."""
+        read = {} if known is None else known
+        missing = rsids - read.keys()
+        if missing:
+            read.update(self.placements(missing))
+        return read
+
+    def _listed_places(self) -> dict[int, set[Placement]]:
+        """Each rsid `disputes.tsv.gz` lists, and the places of the CPRAs it lists it at."""
+        if self._listed_by_rsid is None:
+            by_rsid: dict[int, set[Placement]] = defaultdict(set)
+            for cpra, names in self._listed.items():
+                code, position, _ref, _alt = split_cpra(cpra)
+                for rsid in names:
+                    by_rsid[rsid].add((code, position))
+            self._listed_by_rsid = dict(by_rsid)
+        return self._listed_by_rsid
+
+
+#: Where dbSNP places an rsid: a CPRA's contig code (`CODE_OF_LABEL`) and position.
+Placement = tuple[int, int]
+
+
+def _contig_code(label: str) -> int:
+    """The contig code of a primary CPRA contig label; any other is refused."""
+    code = CODE_OF_LABEL.get(label)
+    if code is None:
+        raise DbsnpError(f"{label!r} is not a primary CPRA contig label")
+    return code
+
+
+def _nearest(places: frozenset[Placement], code: int, position: int) -> int:
+    """How far the nearest of ``places`` on contig ``code`` is from ``position``; -1 where
+    none is on it."""
+    return min((abs(at - position) for on, at in places if on == code), default=-1)
+
+#: How many of a table's rsids `_rows_naming` reads at a time: 64 MB of uint32.
+_SCAN_CHUNK: Final = 1 << 24
+#: The low bits of an rsid `_rows_naming` filters on first, through a table of 2**bits
+#: flags that fits a core's cache; a value whose flag is set is then searched for.
+_SCAN_BUCKET_BITS: Final = 22
+
+
+@dataclass(frozen=True)
+class NearestPlacements:
+    """`DbsnpRsids.nearest_placements`' answer: ``held[i]``, whether dbSNP places the i-th
+    rsid (or the rsid it was merged into) anywhere, and ``distance[i]``, in bases, from the
+    asked position to its nearest placement on the asked contig, -1 where none is on it."""
+
+    held: npt.NDArray[np.bool_]
+    distance: npt.NDArray[np.int64]
+
+
+def _rows_naming(
+    values: npt.NDArray[np.uint32], wanted: npt.NDArray[np.uint32]
+) -> npt.NDArray[np.intp]:
+    """The rows of ``values`` (a table's rsid column) holding any of ``wanted`` (sorted),
+    in row order: each chunk is filtered by its values' low bits, and only the values that
+    pass are searched for."""
+    mask = (1 << _SCAN_BUCKET_BITS) - 1
+    flags = np.zeros(1 << _SCAN_BUCKET_BITS, dtype=bool)
+    flags[wanted & mask] = True
+    hits: list[npt.NDArray[np.intp]] = []
+    for start in range(0, len(values), _SCAN_CHUNK):
+        chunk = np.asarray(values[start : start + _SCAN_CHUNK])
+        maybe = np.flatnonzero(flags[chunk & mask])
+        if len(maybe):
+            candidates = chunk[maybe]
+            at = np.minimum(np.searchsorted(wanted, candidates), len(wanted) - 1)
+            hits.append(start + maybe[wanted[at] == candidates])
+    return np.concatenate(hits) if hits else np.zeros(0, dtype=np.intp)
+
+
+def _in_rsid_range(rsids: Iterable[int]) -> npt.NDArray[np.uint32]:
+    """``rsids`` a table's `RSID_DTYPE` can hold, sorted and narrowed to it; any other is
+    in no table, and is never narrowed onto another rsid (#543)."""
+    return np.array(sorted(r for r in rsids if 0 < r <= RSID_MAX), dtype=RSID_DTYPE)
+
+
+def _add_placements(
+    found: dict[int, set[Placement]],
+    rsids: npt.NDArray[np.uint32],
+    codes: npt.NDArray[np.uint64],
+    positions: npt.NDArray[np.uint64],
+) -> None:
+    for rsid, code, position in zip(
+        rsids.tolist(), codes.tolist(), positions.tolist(), strict=True
+    ):
+        found[rsid].add((code, position))
 
 
 def _dispute_line(fields: list[str]) -> tuple[int, frozenset[int]] | None:

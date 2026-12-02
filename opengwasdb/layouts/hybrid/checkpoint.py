@@ -149,7 +149,13 @@ __all__ = [
 #: ``hm_unplaced_verified``. A format-10 checkpoint's axis and spills lack the rows it
 #: now keeps, and its Admission parts have no such count; it is refused and the build
 #: starts again.
-CHECKPOINT_FORMAT_VERSION = 11
+#:
+#: **12** (opengwasdb#543): a 0.4.0 build that names a dbSNP table drops a lifted site
+#: whose source rsid dbSNP places 100 kb or more from its CPRA, or only on another
+#: chromosome, as ``lift_rsid_disagrees``. A format-11 checkpoint's axis and spills hold
+#: those rows, and its Admission parts never counted the reason; it is refused and the
+#: build starts again.
+CHECKPOINT_FORMAT_VERSION = 12
 
 #: The function a refusal tells an operator to call.
 RESUME_FUNCTION = "resume_hybrid_build"

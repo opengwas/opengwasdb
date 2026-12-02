@@ -87,6 +87,17 @@
 > not check out is dropped as `hm_unplaced`, as before. A part written before #542 has no
 > such count and is refused as an `admission/17` part is. A Ragged build, which settles
 > no site, drops every such row still.
+>
+> **Amended 2 Dec 2026 (issue #543): `admission/18` also drops a lifted site whose
+> source rsid dbSNP places far away.** Before any `admission/18` release was published,
+> the owner ruled (2 Dec) that a lifted row whose source rsid dbSNP 157 places
+> 100,000 bp or more from its lifted GRCh38 position, or only on another chromosome, is
+> dropped (spec §4.0). The rule set stays `admission/18`, whose definition this extends:
+> its reasons are `admission/17`'s, in their positions, and `lift_rsid_disagrees`,
+> appended after `contig_not_primary` and logged by source key. An `admission/18`
+> declaration without that key was written before #543 and is refused by `validate`
+> (`manifest.cpra_admission`) and by a Hybrid's membership read; a Hybrid checkpoint of
+> format 11 is refused at resume (ADR 0053).
 
 Issue [#357](https://github.com/opengwas/opengwasdb/issues/357), part of epic
 #58. Records which of an Analysis's source rows a Store admits, where that is

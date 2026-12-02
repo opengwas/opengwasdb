@@ -257,7 +257,13 @@ def test_the_snv_verdicts_are_to_cpras(genome: ByteGenome) -> None:
 
 def test_a_malformed_identifier_and_a_wide_rs_number_are_refused() -> None:
     assert parse_rsid("rs3") == 3
-    for bad in ("rs", "rs0", "rs01", "ss12", "rs1;rs2", "12"):
+    # Digits other than ASCII's (a superscript two, Arabic-Indic one-two) are no rs
+    # number: `int` would read the second as 12, another rsid's (#543 review). Nor is
+    # one of more digits than any rsid has, 4,301 of which `int` refuses to read.
+    for bad in (
+        "rs", "rs0", "rs01", "ss12", "rs1;rs2", "12", "rs\u00b2", "rs\u0661\u0662",
+        "rs" + "9" * 21, "rs" + "1" * 4_301,
+    ):
         with pytest.raises(MalformedDbsnpRecord):
             parse_rsid(bad)
     with pytest.raises(RsidTooWide):
@@ -1036,3 +1042,67 @@ def test_a_dispute_is_spelt_by_format_cpra(
     table = dbsnp.derive_contig("1", [_line(r) for r in RECORDS_1], genome)
     assert {line.split("\t")[0] for line in table.disputes} == set(DISPUTED)
     assert {("1", 15, "G", "T"), ("1", 13, "AC", "A")} <= set(spelt)
+
+
+# --- where dbSNP places an rsid (#543) ----------------------------------------------------
+
+#: Where the fixture's table places each rsid, as (contig code, position), from the records
+#: above: the CPRAs it names by the rsid, and those a dispute lists it at (ADR 0110 §1).
+PLACED = {
+    10: {(1, 3)},  # 1:3:G:A and 1:3:G:C
+    41: {(1, 3)},  # an indel, in the table of other CPRAs
+    21: {(1, 4), (1, 15)},  # names 1:4:C:A; dropped at 1:15:G:T, which still places it
+    25: {(1, 15)},  # dropped at 1:15:G:T and named nowhere: placed by the dispute alone
+    51: {(1, 13), (1, 20)},  # loses 1:13:AC:A to rs50, wins 1:20:A:G
+    80: {(2, 2)},
+    70: set(),  # its record is on a contig that is not primary
+    99999: set(),  # never in the VCF
+    1200: set(),  # merged into rs99999, which names nothing, so the table keeps no merge
+    # Wider than the table's uint32 rsids: in no table, never read as the rs10 or rs0
+    # they would wrap to (#543 review).
+    2**32 + 10: set(),
+    2**33: set(),
+}
+
+
+@pytest.mark.parametrize("chunk, bucket_bits", [(1 << 24, 22), (2, 1)])
+def test_an_rsid_is_placed_at_every_cpra_the_table_names_by_it_or_lists_it_at(
+    tmp_path: Path, vcf: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch,
+    chunk: int, bucket_bits: int,
+) -> None:
+    """The second case scans two rsids at a time through a one-bit filter, so every value
+    passes the filter and chunks end mid-contig: the answer is the same."""
+    table = DbsnpRsids(
+        _derive(vcf, _write_merged(tmp_path / "m.json.bz2"), genome_path, tmp_path / "d").path
+    )
+    assert int(table.lookup(["1:15:G:T"]).rsid[0]) == 20 and 21 in table.listed_at("1:15:G:T")
+    monkeypatch.setattr(dbsnp, "_SCAN_CHUNK", chunk)
+    monkeypatch.setattr(dbsnp, "_SCAN_BUCKET_BITS", bucket_bits)
+    found = table.placements(PLACED)
+    assert {rsid: set(places) for rsid, places in found.items()} == PLACED
+
+
+def test_the_nearest_placement_follows_a_merge_and_says_where_none_is_on_the_contig(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    """rs100 was merged (through rs200) into rs11, which names 1:4:C:T; rs1200 into rs99999,
+    which names nothing, so the table holds no merge of it; rs80 is on chr2 alone."""
+    table = DbsnpRsids(
+        _derive(vcf, _write_merged(tmp_path / "m.json.bz2"), genome_path, tmp_path / "d").path
+    )
+    # An rsid past any table's range (one past int64's, one past uint64's, which wraps to
+    # rs100 if narrowed) merges into nothing and is placed nowhere: never an error.
+    wide = [2**63, 2**64 + 100]
+    assert table.merged_into([100, 1200, *wide]) == {100: 11}
+    assert table.placements(wide) == dict.fromkeys(wide, frozenset())
+    asked = [(21, "1", 12), (21, "1", 4), (100, "1", 10), (80, "1", 2), (80, "2", 9),
+             (1200, "1", 4), (99999, "1", 4), (25, "1", 1), (11, "1", 4), (2**32 + 11, "1", 4),
+             *((rsid, "1", 4) for rsid in wide)]
+    near = table.nearest_placements(
+        [r for r, _, _ in asked], [c for _, c, _ in asked], [p for _, _, p in asked]
+    )
+    # rs11 names 1:4:C:T; 2**32 + 11, which a uint32 would read as 11, is in no table.
+    assert near.held.tolist() == [
+        True, True, True, True, True, False, False, True, True, False, False, False,
+    ]
+    assert near.distance.tolist() == [3, 0, 6, -1, 7, -1, -1, 14, 0, -1, -1, -1]

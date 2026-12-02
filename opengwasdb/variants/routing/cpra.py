@@ -54,6 +54,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
+import numpy.typing as npt
 from ogquery.cpra import DECLARED_REF_CODES
 
 from opengwasdb.readers.orientation import routed_swap
@@ -69,6 +70,7 @@ from opengwasdb.variants.cpra import (
 )
 from opengwasdb.variants.normalise import ref_is_a1
 from opengwasdb.variants.routing.keys import SourceKey, raw_site_key, routing_key
+from opengwasdb.variants.routing.lift_rsid import LiftRsidCheck, SiteRsids, log_disagreeing
 from opengwasdb.variants.routing.union import UNPLACED
 from opengwasdb.variants.routing.unplaced import UnplacedRoutes, UnplacedSightings
 
@@ -239,6 +241,7 @@ def settle_placement(
     *,
     lifted: Collection[SourceKey],
     settlement: CpraSettlement,
+    site_rsids: SiteRsids | None = None,
 ) -> SettledSites:
     """``lookup`` (each placed site's 0.3 ALID on GRCh38) settled to CPRAs.
 
@@ -250,7 +253,11 @@ def settle_placement(
     declaration it was sighted under; the SNVs in bulk (`settle_snvs`), every other
     site one at a time (`settle_sites`); the two agree. A site the declarations name
     none for is refused (`UndeclaredSighting`): settled under none, it would be neither
-    routed nor dropped with a reason."""
+    routed nor dropped with a reason.
+
+    With ``site_rsids`` (a build that names a dbSNP table), a lifted site that forms a
+    CPRA but whose sources named it by an rsid dbSNP places far from that CPRA is dropped
+    under every declaration as `lift_rsid_disagrees` (#543, `lift_rsid`)."""
     verdicts = _Verdicts()
     snvs = _SnvColumns()
     others: dict[tuple[SourceKey, bool], SourceSite] = {}
@@ -277,6 +284,7 @@ def settle_placement(
             )
     snvs.settle(settlement.genome, verdicts)
     _settle_others(others, settlement.genome, verdicts)
+    verdicts.drop_disagreeing(lifted, site_rsids)
     return verdicts.settled()
 
 
@@ -311,6 +319,35 @@ class _Verdicts:
         if not isinstance(reason, CpraDrop):
             raise TypeError(f"{raw_site_key(key)}: {reason!r} is no CpraDrop")
         self.by_site.setdefault(key, {})[declared] = reason
+
+    def drop_disagreeing(
+        self, lifted: Collection[SourceKey], site_rsids: SiteRsids | None,
+    ) -> None:
+        """Drop each lifted site that formed a CPRA whose sources' rsid dbSNP places far
+        from it (`LiftRsidCheck`), under every declaration that formed it (#543). Without
+        ``site_rsids`` (no dbSNP table) nothing is asked."""
+        if site_rsids is None:
+            return
+        keys, cpras = self._formed_cpras(lifted)
+        far = site_rsids.check.disagreeing(cpras, [site_rsids.rsid_of(key) for key in keys])
+        for at in np.flatnonzero(far).tolist():
+            verdicts = self.by_site[keys[at]]
+            for declared, verdict in verdicts.items():
+                if not isinstance(verdict, CpraDrop):
+                    verdicts[declared] = CpraDrop.LIFT_RSID_DISAGREES
+            self.changed.discard(keys[at])
+        log_disagreeing("CPRA routing", int(np.count_nonzero(far)))
+
+    def _formed_cpras(self, sites: Collection[SourceKey]) -> tuple[list[SourceKey], list[str]]:
+        """Those of ``sites`` some declaration formed a CPRA for, each with that CPRA (two
+        declarations that form different ones are refused, `_admitted`)."""
+        keys, cpras = [], []
+        for key in sites:
+            formed = [v for v in self.by_site.get(key, {}).values() if not isinstance(v, CpraDrop)]
+            if formed:
+                keys.append(key)
+                cpras.append(formed[0][0])
+        return keys, cpras
 
     def settled(self) -> SettledSites:
         out = SettledSites({}, frozenset(), {}, {}, {})
@@ -474,6 +511,22 @@ class SettledRows:
         """How many rows are counted `lift_reference_changed`."""
         return int(np.count_nonzero(self.reference_changed))
 
+    def dropping_far(self, far: npt.NDArray[np.bool_]) -> SettledRows:
+        """These rows, each formed one ``far`` marks dropped as `lift_rsid_disagrees`
+        (#543): ``far[i]`` is whether row ``i``'s own rsid dbSNP places far from its CPRA
+        (`LiftRsidCheck.disagreeing`), judged by the builder that read it."""
+        if len(far) != len(self.cpra):
+            raise ValueError("each settled row needs its own lift_rsid_disagrees verdict")
+        dropped = [i for i in np.flatnonzero(far).tolist() if self.cpra[i] is not None]
+        if not dropped:
+            return self
+        cpra, reason, effect_is_alt = list(self.cpra), list(self.reason), list(self.effect_is_alt)
+        flip, changed = self.flip.copy(), self.reference_changed.copy()
+        for i in dropped:
+            cpra[i], reason[i], effect_is_alt[i] = None, CpraDrop.LIFT_RSID_DISAGREES, None
+        flip[dropped], changed[dropped] = False, False
+        return SettledRows(self.sites, cpra, flip, reason, effect_is_alt, changed)
+
     def key(self, row: int) -> str:
         """Row ``row``'s routing key, as its drop is logged by (`routing_key`)."""
         return routing_key(self.sites[row])
@@ -566,9 +619,13 @@ class HeldSettlement:
     build's admitted rows (spec §4.0, "Once per site"), and a row takes its own
     declaration's verdict only."""
 
-    def __init__(self, genome: CpraGenome) -> None:
+    def __init__(self, genome: CpraGenome, lift_rsids: LiftRsidCheck | None = None) -> None:
         self.genome = genome
         self._known: dict[_HeldKey, _RowVerdict] = {}
+        #: The build's check of a lifted row's own rsid against its dbSNP table (#543),
+        #: which its builder applies to the rows it settles (`SettledRows.dropping_far`);
+        #: None for a build with no table.
+        self.lift_rsids = lift_rsids
 
     def rows(
         self,

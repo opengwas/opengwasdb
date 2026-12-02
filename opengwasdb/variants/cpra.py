@@ -59,9 +59,11 @@ Declared = Literal["effect", "other"] | None
 
 class CpraDrop(StrEnum):
     """The Admission reason a site that forms no CPRA is dropped and counted under (spec
-    §4.0's table): the five `admission/17` adds, and the two older ones the table names.
-    Each value is `opengwasdb.admission.rules.Reason`'s own string, which this layer
-    cannot import; a test holds the two equal."""
+    §4.0's table): the five `admission/17` adds, and the two older ones the table names;
+    and `lift_rsid_disagrees`, a lifted site whose CPRA formed but whose source rsid dbSNP
+    places far from it, which the routing drops after settling (#543,
+    `routing.lift_rsid`). Each value is `opengwasdb.admission.rules.Reason`'s own string,
+    which this layer cannot import; a test holds the two equal."""
 
     REF_MISMATCH = "ref_mismatch"
     ALLELE_NOT_REFERENCE = "allele_not_reference"
@@ -70,6 +72,7 @@ class CpraDrop(StrEnum):
     CONTIG_NOT_PRIMARY = "contig_not_primary"
     INDEL_REFERENCE_UNDECLARED = UndeclaredReference.reason
     LIFT_OFF_PRIMARY = LiftedOffPrimary.reason
+    LIFT_RSID_DISAGREES = "lift_rsid_disagrees"
 
 
 REF_MISMATCH = CpraDrop.REF_MISMATCH
@@ -77,6 +80,7 @@ ALLELE_NOT_REFERENCE = CpraDrop.ALLELE_NOT_REFERENCE
 INDEL_REFERENCE_MISMATCH = CpraDrop.INDEL_REFERENCE_MISMATCH
 LIFT_REFERENCE_MISMATCH = CpraDrop.LIFT_REFERENCE_MISMATCH
 CONTIG_NOT_PRIMARY = CpraDrop.CONTIG_NOT_PRIMARY
+LIFT_RSID_DISAGREES = CpraDrop.LIFT_RSID_DISAGREES
 
 
 class CpraGenome(ReferenceSequence, Protocol):

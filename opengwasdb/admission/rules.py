@@ -70,7 +70,10 @@ from GRCh38, its statistics signed for the resulting ALT, and its rows are count
 14–16) where its raw position forms a CPRA dbSNP names, under the rsid it carries
 if it carries one, and counts it (`hm_unplaced_verified`, #542); the rest stay
 `hm_unplaced`. A record written before #542 has no such count, and reads back as
-unrecorded too.
+unrecorded too. `admission/18` adds one reason, `lift_rsid_disagrees` (#543): a lifted
+site whose source rsid dbSNP places 100 kb or more from where the lift put it, or only on
+another chromosome, is dropped once its CPRA is settled. An
+`admission/17` rule set holds every reason but that one.
 
 A row dropped by a declared filter, or collapsed into its first, is counted
 only; a row dropped for any other reason is also logged, by its source key,
@@ -196,6 +199,10 @@ class Reason(StrEnum):
     LIFT_REFERENCE_MISMATCH = cpra.LIFT_REFERENCE_MISMATCH
     #: A GRCh38 source's site on a contig off the 25 primary ones (`chrUn_…`, alt, random).
     CONTIG_NOT_PRIMARY = cpra.CONTIG_NOT_PRIMARY
+    #: A lifted site whose source rsid dbSNP places 100 kb or more from where the lift put
+    #: it, or only on another chromosome (#543, spec §4.0): `admission/18`'s one reason of
+    #: its own, appended, since a reason's code is its position.
+    LIFT_RSID_DISAGREES = cpra.LIFT_RSID_DISAGREES
 
 
 #: The reasons whose rows are logged by source key, not only counted. A declared
@@ -227,6 +234,7 @@ LOGGED: frozenset[Reason] = frozenset(
         Reason.INDEL_REFERENCE_MISMATCH,
         Reason.LIFT_REFERENCE_MISMATCH,
         Reason.CONTIG_NOT_PRIMARY,
+        Reason.LIFT_RSID_DISAGREES,
     }
 )
 

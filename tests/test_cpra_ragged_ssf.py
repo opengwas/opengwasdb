@@ -10,16 +10,21 @@ from __future__ import annotations
 
 import gzip
 import json
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 from ogquery.genome import ByteGenome
 from ogquery.release import open_release
 
 from opengwasdb.admission.record import admission_record_for
+from opengwasdb.variants.routing.lift_rsid import LiftRsidCheck
 from tests.cpra_stores import assert_values, dropped, manifest_drops, source_cpras, values
 from tests.dbsnp_writer_fixtures import (
+    LIFT_RSID_CASES,
     assert_named_axis_validates,
+    lift_rsid_dbsnp,
     primary_genome,
     run_ragged_writer,
 )
@@ -84,13 +89,16 @@ _SOURCE = {
 
 
 def _source(path: Path, rows: list[tuple[object, ...]]) -> None:
+    """A GWAS-SSF file of ``rows``, each in `_HEADER`'s order, and then, where one is
+    longer, the `rsid` it carries."""
+    header = _HEADER + ("\trsid" if any(len(r) > 8 for r in rows) else "")
     with gzip.open(path, "wt", encoding="utf-8") as fh:
-        fh.write(_HEADER + "\n" + "".join("\t".join(map(str, r)) + "\n" for r in rows))
+        fh.write(header + "\n" + "".join("\t".join(map(str, r)) + "\n" for r in rows))
 
 
 def _build(
     tmp: Path, genome: Path | None, analyses: dict[str, tuple[str, list]],
-    chain: Path | None = None,
+    chain: Path | None = None, *, dbsnp: Path | None = None,
 ) -> Path:
     source_dir = tmp / "source"
     source_dir.mkdir()
@@ -109,7 +117,7 @@ def _build(
         "--store-id", "cpra", "--release-id", "r1", "--association-coverage", "cis_and_signals",
         "--allow-unverified-eaf", "--chain-file", str(chain),
     ]
-    run_ragged_writer(args, genome, tmp / "dbsnp")
+    run_ragged_writer(args, genome, tmp / "dbsnp", dbsnp)
     return store
 
 
@@ -243,3 +251,43 @@ def test_a_reverse_strand_lift_is_signed_for_alt_once(
     assert dropped(store) == {"r": {"lift_reference_mismatch": 1}}
     summary = json.loads((admission_record_for(store) / "admission.json").read_text("utf-8"))
     assert [row["lift_reference_changed"] for row in summary["analyses"]] == [1]
+
+
+def test_a_lifted_row_whose_own_source_rsid_dbsnp_places_far_away_is_dropped(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#543: a Ragged SSF build judges each lifted row by the rsid it carries
+    (`LIFT_RSID_CASES`). Two Analyses report hg19 3:20001 T/C: `lifted` as rs9001, which
+    dbSNP places 150,000 bp away, so its row is dropped, and `other` as rs9002, placed
+    49,996 bp away, so its row is kept. A GRCh38 Analysis's rs9001 is never asked, and
+    each lifted row is judged once: one pass of the table for each lifted Analysis."""
+    judged: list[list[str]] = []
+    disagreeing = LiftRsidCheck.disagreeing
+
+    def counted(check: LiftRsidCheck, cpras: Sequence[str], rsids: Sequence[str]) -> Any:
+        judged.append(list(cpras))
+        return disagreeing(check, cpras, rsids)
+
+    monkeypatch.setattr(LiftRsidCheck, "disagreeing", counted)
+    table = lift_rsid_dbsnp(tmp_path / "dbsnp", genome)
+    # The fixture plants what it names (the cases' own placements are asserted by
+    # `test_a_lifted_site_whose_source_rsid_dbsnp_places_far_away_is_dropped`).
+    assert ByteGenome.open(genome).fetch("3", 20_000, 20_001) == "T"
+    lifted = [(
+        "3", p, "T", "C", 0.2, 0.1, 0.5, "10", rsid if rsid != "." else "",
+    ) for p, rsid, _ in LIFT_RSID_CASES]
+    other = [("3", 20_001, "T", "C", 0.4, 0.1, 0.5, "10", "rs9002")]
+    native = [("1", 20_045, "T", "C", 0.3, 0.1, 0.4, "10", "rs9001")]
+    store = _build(
+        tmp_path, genome,
+        {"lifted": ("hg19", lifted), "other": ("hg19", other), "native": ("hg38", native)},
+        dbsnp=table,
+    )
+    kept = {f"3:{p}:T:C": ("lifted", 2.0, 0.5) for p, _, far in LIFT_RSID_CASES if not far}
+    # One cell each: `lifted`'s row at 3:20001 is gone, `other`'s kept.
+    assert_values(values(store), {
+        **kept, "3:20001:T:C": ("other", 4.0, 0.5), "1:20045:T:C": ("native", 3.0, 0.4),
+    })
+    assert dropped(store) == {"lifted": {"lift_rsid_disagrees": 5}, "other": {}, "native": {}}
+    assert manifest_drops(store) == {"lift_rsid_disagrees": 5}
+    assert sorted(len(cpras) for cpras in judged) == [1, len(LIFT_RSID_CASES)]

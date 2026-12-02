@@ -3,7 +3,10 @@
 import gzip
 import hashlib
 import json
+import shutil
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from ogquery.release import open_release
@@ -25,7 +28,7 @@ from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.variants.rsid_files import RSID_ALIAS_FILES
 from tests.pass2_fixtures import write_vcf
 from tests.test_cpra_completion import write_panel
-from tests.test_cpra_hybrid import _build_hybrid
+from tests.test_cpra_hybrid import _build_hybrid, write_study
 from tests.test_cpra_hybrid import study as study
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
@@ -33,6 +36,17 @@ pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalF
 
 @pytest.fixture
 def completed_hybrid(study: tuple[Path, Path, Path, Path], tmp_path: Path) -> Path:
+    return _completed_hybrid(study, tmp_path)
+
+
+@pytest.fixture(scope="module")
+def built_completed_hybrid(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """One `completed_hybrid`, built once for tests that each change only a copy of it."""
+    tmp = tmp_path_factory.mktemp("completed")
+    return _completed_hybrid(write_study(tmp), tmp)
+
+
+def _completed_hybrid(study: tuple[Path, Path, Path, Path], tmp_path: Path) -> Path:
     write_vcf(tmp_path / "overflow.vcf", [
         ("1", 100_011, "C", "T", -0.2, 0.1, 0.7),
         ("1", 100_015, "C", "A", 0.3, 0.1, 0.45),
@@ -214,13 +228,35 @@ def test_info_exports_the_cpra_manifest_and_its_content_fingerprint(
     assert "fingerprint" not in json.loads(plain.stdout)
 
 
-@pytest.mark.parametrize(("record", "message"), [
-    (None, "requires a CPRA --source-record"),
-    ({"format_version": "0.3.1"}, "source-record format_version differs from SOURCE"),
-])
+def _rules_17(admission: dict[str, Any]) -> None:
+    admission["rules"] = "admission/17"
+    del admission["dropped"]["lift_rsid_disagrees"]
+
+
+def _lift_rsid_uncounted(admission: dict[str, Any]) -> None:
+    del admission["dropped"]["lift_rsid_disagrees"]
+
+
+@pytest.mark.parametrize(("record", "message", "declared"), [
+    (None, "requires a CPRA --source-record", None),
+    ({"format_version": "0.3.1"}, "source-record format_version differs from SOURCE", None),
+    # ADR 0112 §§3, 12: SOURCE's Admission rules are held to this writer's before ingest.
+    ({}, "CPRA Admission rules differ from this writer's rules", _rules_17),
+    # #543: an `admission/18` SOURCE built before lifted sites were checked against
+    # dbSNP's placements counts no `lift_rsid_disagrees`, and admitted rows this one drops.
+    ({}, r"admission/18 Admission declaration lacks lift_rsid_disagrees", _lift_rsid_uncounted),
+], ids=["no-record", "other-format", "admission-17", "admission-18-before-543"])
 def test_cpra_increment_target_requires_matching_attestation(
-    completed_hybrid: Path, record: dict[str, str] | None, message: str,
+    built_completed_hybrid: Path, tmp_path: Path, record: dict[str, str] | None, message: str,
+    declared: Callable[[dict[str, Any]], None] | None,
 ) -> None:
+    completed_hybrid = Path(shutil.copytree(built_completed_hybrid, tmp_path / "completed"))
+    if declared is not None:
+        for component in (completed_hybrid, completed_hybrid / "dense"):
+            path = component / "manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            declared(manifest["provenance"]["admission"])
+            path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(PinError, match=message):
         IncrementTarget.open(completed_hybrid, record)
 

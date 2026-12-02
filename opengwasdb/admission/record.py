@@ -33,7 +33,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from opengwasdb.admission.gate import Gate
 from opengwasdb.admission.rules import AdmissionCounts, AnalysisRules, Reason
@@ -41,10 +41,13 @@ from opengwasdb.admission.rules import AdmissionCounts, AnalysisRules, Reason
 __all__ = [
     "ADMISSION_RULES",
     "READABLE_ADMISSION_RULES",
+    "RULE_SET_REASONS",
+    "ReasonMismatch",
     "AdmissionRecord",
     "AdmissionSummary",
     "RecordIncomplete",
     "admission_record_for",
+    "reason_mismatch",
 ]
 
 #: The rule set's version, recorded in every summary; each change to what a rule
@@ -52,13 +55,45 @@ __all__ = [
 #: holds `admission/17`'s reasons, but admits a lifted SNV whose GRCh38 REF is its
 #: source's other allele, and counts it `lift_reference_changed`; and admits a GWAS-SSF
 #: row its harmoniser placed nowhere whose raw position checks out against dbSNP, and
-#: counts it `hm_unplaced_verified` (#542, before any release was built under it).
+#: counts it `hm_unplaced_verified` (#542); and drops a lifted site whose source rsid
+#: dbSNP places 100 kb or more away, as `lift_rsid_disagrees` (#543): an `admission/18`
+#: release built before #543 has no such reason, and is refused (`RULE_SET_REASONS`).
 ADMISSION_RULES = "admission/18"
 #: The rule sets whose reasons are this package's `Reason`s, in their positions, so a
 #: record or release under one of them reads as it was written. Only `ADMISSION_RULES` is
 #: written, and only a release under it is spliced or extended (ADR 0112); an
 #: `admission/17` release reads, and `validate` finds it must be rebuilt (#540).
 READABLE_ADMISSION_RULES = frozenset({"admission/17", ADMISSION_RULES})
+#: Each readable rule set's reasons, in their positions: `admission/18` appends
+#: `lift_rsid_disagrees` (#543), which `admission/17` never dropped a row for, so an
+#: `admission/17` record or release holds every reason but that one, and an `admission/18`
+#: one lacking it is refused (spec §20.0a).
+RULE_SET_REASONS: Mapping[str, tuple[Reason, ...]] = {
+    "admission/17": tuple(r for r in Reason if r is not Reason.LIFT_RSID_DISAGREES),
+    ADMISSION_RULES: tuple(Reason),
+}
+
+
+class ReasonMismatch(NamedTuple):
+    """How a declaration's reason keys differ from its rule set's reasons
+    (`reason_mismatch`): those it lacks and those it holds that the set does not, each
+    sorted. False where it holds exactly the set's reasons."""
+
+    missing: tuple[str, ...]
+    extra: tuple[str, ...]
+
+    def __bool__(self) -> bool:
+        return bool(self.missing or self.extra)
+
+
+def reason_mismatch(rules: str, held: Iterable[str]) -> ReasonMismatch:
+    """How ``held``, the reason keys a declaration under rule set ``rules`` counts, differs
+    from that set's reasons (`RULE_SET_REASONS`, which must name ``rules``): the one test of
+    "a declaration holds exactly its rule set's reasons", which each reader words as its
+    own error (spec §20.0a)."""
+    reasons = {reason.value for reason in RULE_SET_REASONS[rules]}
+    keys = set(held)
+    return ReasonMismatch(tuple(sorted(reasons - keys)), tuple(sorted(keys - reasons)))
 
 SUMMARY = "admission.json"
 #: The Analyses whose Trait position a lifting build could not lift (#433); written

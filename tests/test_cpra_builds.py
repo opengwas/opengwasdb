@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from ogquery.alid import RSID_WIDTH
 from ogquery.format import CpraNormalForm, CpraSequence
 from ogquery.genome import ByteGenome, ByteGenomeMismatch, write_byte_genome
 from ogquery.release import open_release
@@ -27,6 +28,7 @@ from opengwasdb.store.open import RSID_INTEGER_FILENAMES
 from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
 from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
+from opengwasdb.variants.dbsnp import DbsnpRsids
 from tests.cpra_stores import (
     assert_values,
     dropped,
@@ -34,7 +36,12 @@ from tests.cpra_stores import (
     unharmonised_ssf,
     values,
 )
-from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
+from tests.dbsnp_writer_fixtures import (
+    LIFT_RSID_CASES,
+    lift_rsid_dbsnp,
+    primary_genome,
+    study_dbsnp,
+)
 from tests.liftover_fixtures import write_two_strand_chain
 from tests.pass2_fixtures import write_vcf
 
@@ -369,6 +376,85 @@ def test_a_lifted_snv_whose_grch38_base_is_its_alt_is_kept_re_signed_and_counted
     }
     record = json.loads((admission_record_for(store) / "admission.json").read_text("utf-8"))
     assert [row["lift_reference_changed"] for row in record["analyses"]] == [1, 2]
+
+
+def _lift_rsid_study(
+    tmp: Path, genome: Path | None, table: Path | None,
+    cases: list[tuple[int, str, bool]] = LIFT_RSID_CASES,
+) -> Path:
+    """#543's study as a Dense VCF build: `lifted`, hg19 chr3's `LIFT_RSID_CASES`, each T/C
+    (z 2, EAF 0.5), and `native`, GRCh38 1:20045 T/C (z 3, EAF 0.4) named rs9001, which
+    dbSNP places 150,000 bp from `lifted`'s 3:20001 and on another chromosome."""
+    lifted = write_vcf(
+        tmp / "lifted.vcf",
+        [("3", p, "T", "C", 0.2, 0.1, 0.5) for p, _, _ in cases],
+        [rsid for _, rsid, _ in cases],
+    )
+    native = write_vcf(tmp / "native.vcf", [("1", 20_045, "T", "C", 0.3, 0.1, 0.4)], ["rs9001"])
+    manifest = tmp / "manifest.tsv"
+    manifest.write_text(
+        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+        "\tsource_assembly\n"
+        f"lifted\t{lifted}\tLifted\t10000\tsd\tdeclared_standardised\thg19\n"
+        f"native\t{native}\tNative\t10000\tsd\tdeclared_standardised\thg38\n",
+        encoding="utf-8",
+    )
+    store = tmp / "dense.opengwasdb"
+    build_dense_from_vcf_manifest(
+        manifest, store, store_id="cpra", release_id="r1", byte_genome=genome, dbsnp=table,
+        chain_file=write_two_strand_chain(tmp / "two_strand.chain"),
+    )
+    return store
+
+
+def test_a_lifted_site_whose_source_rsid_dbsnp_places_far_away_is_dropped(
+    genome: Path, tmp_path: Path
+) -> None:
+    """#543, the owner's ruling of 2 Dec 2026: a lifted site whose source rsid dbSNP places
+    100,000 bp or more from its lifted position, or only on another chromosome, is dropped
+    as `lift_rsid_disagrees`. A merged-away rsid is placed where its current rsid is, and a
+    name a dispute lists is placed at that CPRA. `LIFT_RSID_CASES` names each case. A GRCh38
+    source carrying the same far rsid is never asked."""
+    table = lift_rsid_dbsnp(tmp_path / "dbsnp", genome)
+    bases = ByteGenome.open(genome)
+    # The fixture plants what it names: each site is T on GRCh38, as is each placement but
+    # 3:120040's, an A, which makes rs9011's place 99,999 bp from its site.
+    sites = [position for position, _, _ in LIFT_RSID_CASES]
+    assert {bases.fetch("3", p - 1, p) for p in [*sites, 70_005, 120_037, 170_001]} == {"T"}
+    assert bases.fetch("3", 120_039, 120_040) == "A" and bases.fetch("1", 20_044, 20_045) == "T"
+    rsids = DbsnpRsids(table)
+    found = rsids.lookup(["3:170017:T:C", "3:20033:T:C", "3:20029:T:G", "3:120040:A:G"])
+    assert found.disputed.tolist() == [True, False, False, False]
+    assert found.rsid.tolist() == [9015, 9009, 9008, 9011]
+    assert rsids.listed_at("3:170017:T:C") == {9015, 9050}
+    assert rsids.merged_into([9004]) == {9004: 9014}
+    store = _lift_rsid_study(tmp_path, genome, table)
+    kept = {
+        f"3:{p}:T:C": ("lifted", 2.0, 0.5) for p, _, far in LIFT_RSID_CASES if not far
+    }
+    assert_values(values(store), {**kept, "1:20045:T:C": ("native", 3.0, 0.4)})
+    assert dropped(store) == {"lifted": {"lift_rsid_disagrees": 5}, "native": {}}
+    assert manifest_drops(store) == {"lift_rsid_disagrees": 5}
+
+
+def test_without_a_dbsnp_table_no_lifted_site_is_asked_where_dbsnp_places_its_rsid(
+    tmp_path: Path,
+) -> None:
+    """#543: a build with no dbSNP table (0.3.0, no `--byte-genome`) keeps every lifted
+    site as before, its far rsids with it."""
+    # A 0.3.0 axis stores rsids as ASCII of at most `RSID_WIDTH` bytes and refuses any
+    # other ID (`write_variant_axis`), so the cases naming none in other digits, and the
+    # one of 4,301 digits, are left out here.
+    cases = [
+        case for case in LIFT_RSID_CASES
+        if case[1].isascii() and len(case[1]) <= RSID_WIDTH
+    ]
+    assert len(cases) == len(LIFT_RSID_CASES) - 3
+    store = _lift_rsid_study(tmp_path, None, None, cases)
+    axis = open_release(store).variant_axis(aliases=False)
+    rows = np.arange(axis.n_variants, dtype=np.int64)
+    alids = set(axis.identity_by_indices(rows, expect_space=axis.index_space)["alid"])
+    assert alids == {f"3:{p}:C:T" for p, _, _ in cases} | {"1:20045:C:T"}
 
 
 def test_source_cpra_is_the_first_admitted_placement_by_its_own_declaration(
