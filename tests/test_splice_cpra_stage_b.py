@@ -3,6 +3,7 @@
 import gzip
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -25,28 +26,56 @@ from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.variants.rsid_files import RSID_ALIAS_FILES
 from tests.pass2_fixtures import write_vcf
 from tests.test_cpra_completion import write_panel
-from tests.test_cpra_hybrid import _build_hybrid
-from tests.test_cpra_hybrid import study as study
+from tests.test_cpra_hybrid import _build_hybrid, _study
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 
 
-@pytest.fixture
-def completed_hybrid(study: tuple[Path, Path, Path, Path], tmp_path: Path) -> Path:
-    write_vcf(tmp_path / "overflow.vcf", [
+#: Where `_seed` puts each input and release, relative to its directory.
+_STUDY = ("grch38.bytes", "build.tsv", "panel.variant-ref.tsv.gz", "extract.tsv")
+
+
+@pytest.fixture(scope="module")
+def _seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The study, its completed CPRA Hybrid (`completed`) and its legacy completed
+    Hybrid (`legacy-completed`), built once for the module; a test gets a copy."""
+    root = tmp_path_factory.mktemp("cpra-splice")
+    study = _study(root)
+    assert study == tuple(root / name for name in _STUDY)
+    write_vcf(root / "overflow.vcf", [
         ("1", 100_011, "C", "T", -0.2, 0.1, 0.7),
         ("1", 100_015, "C", "A", 0.3, 0.1, 0.45),
     ])
-    source = _build_hybrid(tmp_path, study)
-    panel = write_panel(tmp_path / "ld-panel")
-    completed = tmp_path / "completed"
-    result = CliRunner().invoke(app, [
-        "complete-hybrid", str(source), str(completed), "--ld-panel", str(panel),
-        "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table"),
-        "--release-id", "completed",
-    ])
+    source = _build_hybrid(root, study)
+    _cli("complete-hybrid", str(source), str(root / "completed"),
+         "--ld-panel", str(write_panel(root / "ld-panel")), "--byte-genome", str(study[0]),
+         "--dbsnp", str(root / "dbsnp" / "table"), "--release-id", "completed")
+    axis = root / "legacy-axis.txt"
+    axis.write_text("1:100003:C:T\n1:100011:C:T\n", encoding="utf-8")
+    _cli("build-hybrid", str(study[1]), str(root / "legacy-observed"),
+         "--reference-panel", str(axis), "--store-id", "s", "--release-id", "legacy-observed",
+         "--admission-record", str(root / "legacy-admission"))
+    _cli("complete-hybrid", str(root / "legacy-observed"), str(root / "legacy-completed"),
+         "--ld-panel", str(write_panel(root / "legacy-ld-panel")),
+         "--release-id", "legacy-completed")
+    return root
+
+
+def _cli(*args: str) -> None:
+    result = CliRunner().invoke(app, list(args))
     assert result.exit_code == 0, (result.output, result.exception)
-    return completed
+
+
+@pytest.fixture
+def study(_seed: Path, tmp_path: Path) -> tuple[Path, ...]:
+    """A private copy of `_seed`'s directory, at `tmp_path`: the study's inputs."""
+    shutil.copytree(_seed, tmp_path, dirs_exist_ok=True)
+    return tuple(tmp_path / name for name in _STUDY)
+
+
+@pytest.fixture
+def completed_hybrid(study: tuple[Path, ...], tmp_path: Path) -> Path:
+    return tmp_path / "completed"
 
 
 def test_remove_plan_prunes_the_cpra_owned_only_by_the_dropped_analysis(
@@ -77,24 +106,8 @@ def test_remove_plan_prunes_the_cpra_owned_only_by_the_dropped_analysis(
 
 
 @pytest.fixture
-def legacy_completed(study: tuple[Path, Path, Path, Path], tmp_path: Path) -> Path:
-    axis = tmp_path / "legacy-axis.txt"
-    axis.write_text("1:100003:C:T\n1:100011:C:T\n", encoding="utf-8")
-    source = tmp_path / "legacy-observed"
-    built = CliRunner().invoke(app, [
-        "build-hybrid", str(study[1]), str(source), "--reference-panel", str(axis),
-        "--store-id", "s", "--release-id", "legacy-observed",
-        "--admission-record", str(tmp_path / "legacy-admission"),
-    ])
-    assert built.exit_code == 0, (built.output, built.exception)
-    completed = tmp_path / "legacy-completed"
-    panel = write_panel(tmp_path / "legacy-ld-panel")
-    result = CliRunner().invoke(app, [
-        "complete-hybrid", str(source), str(completed), "--ld-panel", str(panel),
-        "--release-id", "legacy-completed",
-    ])
-    assert result.exit_code == 0, (result.output, result.exception)
-    return completed
+def legacy_completed(study: tuple[Path, ...], tmp_path: Path) -> Path:
+    return tmp_path / "legacy-completed"
 
 
 def test_legacy_remove_plan_keeps_the_existing_membership_mapping(legacy_completed: Path) -> None:
@@ -134,7 +147,7 @@ def test_cpra_remove_write_and_proof_require_both_reference_inputs(
 
 
 def test_native_cpra_remove_and_prove_through_cli(
-    completed_hybrid: Path, study: tuple[Path, Path, Path, Path], tmp_path: Path,
+    completed_hybrid: Path, study: tuple[Path, ...], tmp_path: Path,
 ) -> None:
     source = open_release(completed_hybrid)
     with source.query() as query:
@@ -182,7 +195,7 @@ def test_native_cpra_remove_and_prove_through_cli(
 
 
 def test_cpra_splice_refuses_changed_naming_bytes_before_staging(
-    completed_hybrid: Path, study: tuple[Path, Path, Path, Path], tmp_path: Path,
+    completed_hybrid: Path, study: tuple[Path, ...], tmp_path: Path,
 ) -> None:
     table = tmp_path / "dbsnp" / "table"
     disputes = table / "disputes.tsv.gz"
@@ -244,7 +257,7 @@ def test_cpra_remove_plan_refuses_a_newer_04_stamp(completed_hybrid: Path) -> No
 
 
 def test_cpra_preflight_uses_the_writer_subset_list_and_preserves_its_pin(
-    completed_hybrid: Path, study: tuple[Path, Path, Path, Path], tmp_path: Path,
+    completed_hybrid: Path, study: tuple[Path, ...], tmp_path: Path,
 ) -> None:
     listing = tmp_path / "hm3.cpra"
     keys = ("1:100003:T:C", "1:100011:C:T")

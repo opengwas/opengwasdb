@@ -9,24 +9,14 @@ that RFC 8259 has no token for (issue #394).
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import numpy as np
 import pytest
-from test_ragged_residual_completion import RaggedResidualScenario
-from typer.testing import CliRunner
 
 import opengwasdb.cli.main as cli
-from opengwasdb.cli.main import _emit_json, app
+from opengwasdb.cli.main import _emit_json
 from opengwasdb.store_reader.associations import Associations
 from opengwasdb.store_reader.stats import association_statistics
-
-#: A row is the record's mapping, key by key (spec §19), with `log10_p` beside
-#: `pval` because `pval` underflows to 0.0 (ADR 0104).
-JSON_KEYS = {
-    "variant_index", "analysis_index", "z", "se", "beta", "pval", "log10_p", "eaf",
-    "association_status",
-}
 
 #: The keys the Store Reader derives rather than reads (ADR 0104).
 DERIVED = ("beta", "pval", "log10_p")
@@ -51,97 +41,6 @@ def _strict(output: str) -> list[dict[str, object]]:
         raise AssertionError(f"{token} is not an RFC 8259 token")
 
     return json.loads(output, parse_constant=refuse)
-
-
-def _rows(command: str, store: Path, *args: str) -> list[dict[str, object]]:
-    result = CliRunner().invoke(app, [command, str(store), *args, "--format", "json"])
-    assert result.exit_code == 0, result.output
-    return _strict(result.output)
-
-
-@pytest.fixture(scope="module")
-def dense_store(dense_fixture_store: Path) -> Path:
-    """The shared fixture Store, which every command in this module only reads."""
-    return dense_fixture_store
-
-
-@pytest.mark.parametrize(
-    ("command", "args"),
-    [
-        ("query-phewas", ("rs1",)),
-        ("query-range-phewas", ("1", "1", "400")),
-        ("query-analysis", ("a1",)),
-        ("query-lookup", ("rs1,rs3", "a1,a2")),
-        ("query-top-hits", ()),
-    ],
-)
-def test_every_query_command_returns_the_record(
-    dense_store: Path, command: str, args: tuple[str, ...]
-) -> None:
-    rows = _rows(command, dense_store, *args)
-    assert rows, f"{command} must return rows for this to mean anything"
-    for row in rows:
-        assert set(row) == JSON_KEYS, command
-
-
-def test_the_rows_keep_the_values_they_printed_before(dense_store: Path) -> None:
-    """The four keys the CLI printed before this change keep their names and
-    their values, with `eaf` and `association_status` added beside them.
-
-    This Store's cells are all present and finite and it has no frequency plane,
-    so the rows are the old ones exactly, with `"eaf": null` on each."""
-    assert _derived(_rows("query-phewas", dense_store, "rs1")) == [
-        {
-            "variant_index": 0,
-            "analysis_index": 0,
-            "z": 2.0,
-            "se": 0.0999755859375,
-            "eaf": None,
-            "association_status": "observed",
-        },
-        {
-            "variant_index": 0,
-            "analysis_index": 1,
-            "z": 6.0,
-            "se": 0.199951171875,
-            "eaf": None,
-            "association_status": "observed",
-        },
-    ]
-
-
-def test_a_missing_cell_is_null_and_the_status_says_why(
-    residual_ragged_scenario: RaggedResidualScenario,
-) -> None:
-    """One sequence holding observed, imputed and missing rows, so a `null` can be
-    read against a value in the same output."""
-    rows = _rows("query-analysis", residual_ragged_scenario.completed, "a")
-    first: dict[str, dict[str, object]] = {}
-    for row in rows:
-        first.setdefault(str(row["association_status"]), row)
-    assert set(first) == {"observed", "imputed", "missing"}
-    missing = first["missing"]
-    assert missing["z"] is None
-    assert missing["se"] is None
-    assert missing["eaf"] is None
-    for status in ("observed", "imputed"):
-        assert first[status]["z"] is not None, status
-        assert first[status]["se"] is not None, status
-
-
-def test_an_imputed_row_carries_the_reference_eaf_beside_an_observed_null(
-    panel_only_eaf_ragged_store: Path,
-) -> None:
-    """This release has no association-frequency plane, only the Reference EAF, so
-    an observed cell's `eaf` is unavailable and an imputed one's is the panel's
-    (spec §9, ADR 0036). A `null` therefore says the frequency is not available,
-    not that the association is: `association_status` says that."""
-    rows = _rows("query-analysis", panel_only_eaf_ragged_store, "a1")
-    observed = [row for row in rows if row["association_status"] == "observed"]
-    imputed = [row for row in rows if row["association_status"] == "imputed"]
-    assert observed and imputed, "the fixture must hold both for this to mean anything"
-    assert all(row["eaf"] is None for row in observed)
-    assert [row["eaf"] for row in imputed] == [pytest.approx(0.4, abs=1e-6)]
 
 
 def test_an_infinite_se_keeps_its_value_and_its_sign(

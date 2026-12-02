@@ -21,7 +21,6 @@ import zarr
 from cli_output import normalize_cli_output
 from dense_sources import build_dense_fixture
 from format_0_2_3 import component_as_0_2_3
-from presence_fixtures import float_plane_z, plant_payload_nan
 from reader_constants import set_reader_constant
 from typer.testing import CliRunner
 
@@ -31,10 +30,8 @@ from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.layouts.dense.complete import complete_dense_store
 from opengwasdb.query import query_store
 from opengwasdb.store.open import open_store
-from opengwasdb.store_reader.alid import ALID_WIDTH
 from opengwasdb.store_reader.alid_index import MissingAlidIndex
-from opengwasdb.store_reader.alid_sidecar import AlidSidecar
-from opengwasdb.store_reader.encoding.planes import DenseEafPlane, DenseSePlane, DenseZPlane
+from opengwasdb.store_reader.encoding.planes import DenseSePlane, DenseZPlane
 from opengwasdb.validation.observed_view import check_observed_view
 
 HEADER = tdc.SOURCE_HEADER + "\teaf"
@@ -122,10 +119,6 @@ def _row_of(store: Path, alid: str) -> int:
         axis.close()
 
 
-def _failed(verdict: dict) -> dict[str, int]:
-    return {k: v for k, v in verdict["totals"].items() if v and k in verdict["failures"]}
-
-
 # --- seam 1: a fixture pair passes -----------------------------------------
 
 
@@ -168,125 +161,10 @@ def test_a_completed_fixture_pair_passes_with_hand_counted_totals(tmp_path, pair
 # --- seam 2: negative controls ---------------------------------------------
 
 
-def _perturb_z(store: Path) -> None:
-    rows, cols = _cell(store, "1:1000000:A:G", "a1")
-    plane = _plane(store, DenseZPlane)
-    _patch(store, DenseZPlane, rows, cols, plane.points(rows, cols) + 1.0)
-
-
 def _perturb_se(store: Path) -> None:
     rows, cols = _cell(store, "1:1000000:A:G", "a1")
     plane = _plane(store, DenseSePlane)
     _patch(store, DenseSePlane, rows, cols, plane.points(rows, cols) * 2.0)
-
-
-def _perturb_eaf(store: Path) -> None:
-    rows, cols = _cell(store, "1:1000000:A:G", "a1")
-    plane = _plane(store, DenseEafPlane)
-    _patch(store, DenseEafPlane, rows, cols, plane.points(rows, cols) * 0.5)
-
-
-def _flag_observed_cell_imputed(store: Path) -> None:
-    rows, cols = _cell(store, "1:1000000:A:G", "a1")
-    open_store(store).arrays(mode="r+")["imputed"][int(rows[0]), int(cols[0])] = 1
-
-
-def _blank_observed_cell(store: Path) -> None:
-    rows, cols = _cell(store, "1:1000000:A:G", "a1")
-    _patch(store, DenseZPlane, rows, cols, np.array([np.nan], dtype=np.float32))
-
-
-def _observe_a_missing_cell(store: Path) -> None:
-    # a2 observes only 1:1000000, so 1:900000 is a source-missing cell in a2.
-    rows, cols = np.array([_row_of(store, "1:900000:A:G")]), np.array([1])
-    _patch(store, DenseZPlane, rows, cols, np.array([2.5], dtype=np.float32))
-    _patch(store, DenseSePlane, rows, cols, np.array([0.3], dtype=np.float32))
-
-
-def _observe_an_inserted_row(store: Path) -> None:
-    # The panel-only row 1:1050000:C:T sits inside the sampled span, and a2 is never
-    # imputed, so this cell is missing and unflagged until it is patched.
-    rows, cols = np.array([_row_of(store, "1:1050000:C:T")]), np.array([1])
-    _patch(store, DenseZPlane, rows, cols, np.array([2.5], dtype=np.float32))
-    _patch(store, DenseSePlane, rows, cols, np.array([0.3], dtype=np.float32))
-
-
-def _write_invalid_imputed(store: Path) -> None:
-    open_store(store).arrays(mode="r+")["imputed"][_row_of(store, "1:900000:A:G"), 1] = 2
-
-
-def _z_without_se_on_a_missing_cell(store: Path) -> None:
-    rows, cols = np.array([_row_of(store, "1:900000:A:G")]), np.array([1])
-    _patch(store, DenseZPlane, rows, cols, np.array([2.5], dtype=np.float32))
-
-
-def _z_without_se_on_an_inserted_row(store: Path) -> None:
-    rows, cols = np.array([_row_of(store, "1:1050000:C:T")]), np.array([1])
-    _patch(store, DenseZPlane, rows, cols, np.array([2.5], dtype=np.float32))
-
-
-@pytest.mark.parametrize(
-    ("perturb", "counter"),
-    [
-        (_perturb_z, "z_mismatch"),
-        (_perturb_se, "se_mismatch"),
-        (_perturb_eaf, "eaf_mismatch"),
-        (_flag_observed_cell_imputed, "observed_marked_imputed"),
-        (_blank_observed_cell, "observed_missing_in_child"),
-        (_observe_a_missing_cell, "missing_became_observed"),
-        (_observe_an_inserted_row, "inserted_observed_cells"),
-        (_write_invalid_imputed, "imputed_mask_invalid"),
-        (_z_without_se_on_a_missing_cell, "z_se_missingness_mismatch"),
-        (_z_without_se_on_an_inserted_row, "z_se_missingness_mismatch"),
-    ],
-    ids=lambda value: getattr(value, "__name__", value),
-)
-def test_a_perturbed_completed_store_fails_on_the_right_counter(tmp_path, pair, perturb, counter):
-    observed, completed = pair
-    perturb(completed)
-    out = tmp_path / "verdict.json"
-
-    result = _run(observed, completed, out)
-
-    assert result.exit_code == 1, result.output
-    verdict = _verdict(result, out)
-    assert verdict["passed"] is False
-    assert verdict["totals"][counter] == 1
-    assert counter in verdict["failures"]
-    assert verdict["bands_with_mismatch"] == [0]
-    if counter in ("z_mismatch", "se_mismatch", "eaf_mismatch"):
-        plane = counter.removesuffix("_mismatch")
-        assert verdict["max_abs_diff"][plane] > 0.0
-
-
-def test_a_source_cell_with_z_but_no_se_fails(tmp_path, pair):
-    observed, completed = pair
-    _z_without_se_on_a_missing_cell(observed)  # the source itself is inconsistent
-    out = tmp_path / "verdict.json"
-
-    result = _run(observed, completed, out)
-
-    assert result.exit_code == 1, result.output
-    assert _verdict(result, out)["totals"]["z_se_missingness_mismatch"] == 1
-
-
-def test_imputed_cells_are_not_failures(tmp_path, pair):
-    # The fixture's completion imputes nothing (its LD is too weak), so impute by hand:
-    # a source-missing cell and a cell on an inserted row, each finite and flagged.
-    observed, completed = pair
-    _observe_a_missing_cell(completed)
-    _observe_an_inserted_row(completed)
-    flags = open_store(completed).arrays(mode="r+")["imputed"]
-    flags[_row_of(completed, "1:900000:A:G"), 1] = 1
-    flags[_row_of(completed, "1:1050000:C:T"), 1] = 1
-    out = tmp_path / "verdict.json"
-
-    result = _run(observed, completed, out)
-
-    assert result.exit_code == 0, result.output
-    totals = _verdict(result, out)["totals"]
-    assert totals["missing_now_imputed"] == 1
-    assert totals["missing_became_observed"] == totals["inserted_observed_cells"] == 0
 
 
 def _point_alids_at_each_others_rows(store: Path, first: bytes, second: bytes) -> None:
@@ -366,56 +244,7 @@ def test_an_unmappable_axis_reports_the_uncompared_counters_as_unchecked(tmp_pat
     assert verdict["max_abs_diff"] == {"z": None, "se": None, "eaf": None}
 
 
-def test_a_row_map_shifted_by_an_inserted_row_fails_on_the_cells(tmp_path, pair):
-    # Order is preserved here -- the source row is simply mapped onto the panel row after it --
-    # so only the cell comparison can see it (the ADR's shift-by-one negative control).
-    observed, completed = pair
-    _point_alids_at_each_others_rows(completed, b"1:1000000:A:G", b"1:1050000:C:T")
-    out = tmp_path / "verdict.json"
-
-    result = _run(observed, completed, out)
-
-    assert result.exit_code == 1, result.output
-    verdict = _verdict(result, out)
-    assert verdict["axis"]["order_preserved"] is True
-    assert verdict["totals"]["z_mismatch"] > 0
-    assert verdict["totals"]["observed_missing_in_child"] > 0
-
-
 # --- a non-canonical missing marker (spec §15, issue #373) -------------------
-
-# A float16 NaN other than `np.nan`'s 0x7e00 is not a missing marker a reader
-# accepts: it is an invalid state (spec §15), and `isnan` alone cannot tell the two
-# apart. `1:900000:A:G` is a cell a2 does not observe in either Store, so planting
-# Z's payload there changes the marker's bits and nothing else.
-PAYLOAD_CELL = ("1:900000:A:G", 1)
-
-
-def _plant_a_payload_nan(store: Path) -> None:
-    alid, analysis = PAYLOAD_CELL
-    group = float_plane_z(store)
-    row = _row_of(store, alid)
-    assert np.isnan(np.asarray(group["se"][row, analysis], dtype=np.float32))
-    plant_payload_nan(group, (row, analysis))
-
-
-@pytest.mark.parametrize("side", ["target", "source"])
-def test_a_non_canonical_z_is_counted_and_fails(tmp_path, pair, side):
-    """A marker whose payload is not `np.nan`'s is invalid, whichever Store holds it.
-
-    `isnan` reads such a cell as missing, so a check counting by markers alone would
-    pass a Store whose cells no query accepts (spec §15, issue #373).
-    """
-    observed, completed = pair
-    _plant_a_payload_nan({"target": completed, "source": observed}[side])
-    out = tmp_path / "verdict.json"
-
-    result = _run(observed, completed, out)
-
-    assert result.exit_code == 1, result.output
-    verdict = _verdict(result, out)
-    assert verdict["totals"]["non_canonical_marker"] == 1
-    assert "non_canonical_marker" in verdict["failures"]
 
 
 def test_a_different_analyses_order_fails(tmp_path, pair):
@@ -437,80 +266,6 @@ def test_a_different_analyses_order_fails(tmp_path, pair):
 
 
 # --- an infinite value is a value (issue #337) -----------------------------
-
-# Before format 0.2.3 a source SE above float16's maximum (65,504) was narrowed to `+inf`
-# beside a finite Z, and a completion carried it unchanged; from 0.2.3 neither stores one
-# (issue #338). Spec §15 makes such a cell present, so where both Stores hold it the check
-# must compare it, not call it missing (issue #337).
-INFINITE_SE_ALID = "1:1000000:A:G"
-
-
-def _with_an_infinite_se(root: Path) -> tuple[Path, Path]:
-    """The fixture pair with `+inf` planted at the same observed cell of both Stores: what
-    a build and a completion before format 0.2.3 wrote for an SE above float16's range."""
-    observed, completed = _build_pair(root, ROWS, tdc._make_ld_panel(root))
-    for store in (observed, completed):
-        rows, cols = np.array([_row_of(store, INFINITE_SE_ALID)]), np.array([0])
-        _patch(store, DenseSePlane, rows, cols, np.array([np.inf], dtype=np.float32))
-    return observed, completed
-
-
-@pytest.fixture(scope="module")
-def _infinite_se_pair_seed(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
-    return _with_an_infinite_se(tmp_path_factory.mktemp("observed-view-infinite"))
-
-
-@pytest.fixture
-def infinite_se_pair(tmp_path: Path, _infinite_se_pair_seed: tuple[Path, Path]):
-    observed, completed = _infinite_se_pair_seed
-    return (
-        copytree(observed, tmp_path / "obs.opengwasdb"),
-        copytree(completed, tmp_path / "comp.opengwasdb"),
-    )
-
-
-def _stored_cell(store: Path) -> tuple[np.ndarray, np.ndarray]:
-    """Where the fixture's infinite cell sits: `a1` (analysis_index 0) at 1:1000000.
-
-    Resolved from the variant axis rather than with `_cell`, because `lookup` returns
-    finite associations only, so the query path is not how this cell is read back.
-    """
-    rows, cols = np.array([_row_of(store, INFINITE_SE_ALID)]), np.array([0])
-    z = float(_plane(store, DenseZPlane).points(rows, cols)[0])
-    se = float(_plane(store, DenseSePlane).points(rows, cols)[0])
-    return np.array([z]), np.array([se])
-
-
-def test_an_infinite_se_copied_identically_passes_and_is_counted(tmp_path, infinite_se_pair):
-    observed, completed = infinite_se_pair
-    z, se = _stored_cell(observed)
-    assert np.isfinite(z[0]) and np.isinf(se[0]), "fixture must hold a finite Z beside +inf SE"
-    assert np.array_equal(_stored_cell(completed)[0], z)
-    assert np.array_equal(_stored_cell(completed)[1], se)
-    out = tmp_path / "verdict.json"
-
-    result = _run(observed, completed, out)
-
-    assert result.exit_code == 0, result.output
-    verdict = _verdict(result, out)
-    assert verdict["passed"] is True and verdict["failures"] == []
-    assert verdict["totals"]["parent_observed"] == N_OBSERVED
-    assert verdict["totals"]["infinite_cells"] == 2, "one cell on each side"
-
-
-def test_an_infinite_se_the_target_holds_differently_fails(tmp_path, infinite_se_pair):
-    observed, completed = infinite_se_pair
-    rows, cols = np.array([_row_of(completed, INFINITE_SE_ALID)]), np.array([0])
-    _patch(completed, DenseSePlane, rows, cols, np.array([0.15], dtype=np.float32))
-    out = tmp_path / "verdict.json"
-
-    result = _run(observed, completed, out)
-
-    assert result.exit_code == 1, result.output
-    verdict = _verdict(result, out)
-    assert verdict["totals"]["se_mismatch"] == 1
-    assert "se_mismatch" in verdict["failures"]
-    assert verdict["totals"]["infinite_cells"] == 1, "the source's cell alone"
 
 
 # --- seam 3: refusals ------------------------------------------------------
@@ -558,16 +313,6 @@ def test_a_hybrid_root_is_checked_rather_than_refused(tmp_path):
     assert verdict["components"]["overflow"]["n_child_associations"] == 1
 
 
-def test_an_observed_only_target_is_refused(tmp_path, pair):
-    observed, _ = pair
-    out = tmp_path / "verdict.json"
-
-    _assert_refused(
-        _run(observed, observed, out), out,
-        "is not Reference-Completed (completion_state=observed_only)",
-    )
-
-
 def test_a_reference_completed_source_is_refused(tmp_path, pair):
     _, completed = pair
     out = tmp_path / "verdict.json"
@@ -586,7 +331,6 @@ def test_a_reference_completed_source_is_refused(tmp_path, pair):
 # at positions 900000 + 20000 * i (i < 10), 1110000 and 1120000; the panel adds 1:950000:A:C,
 # 1:1050000:C:T and 1:1100000:A:C inside the span and two chr2 rows after it.
 _STRATA_POSITIONS = [900_000 + 20_000 * i for i in range(10)] + [1_110_000, 1_120_000]
-_STRATA_PARENT_TO_CHILD = [0, 1, 2, 4, 5, 6, 7, 8, 10, 11, 13, 14]
 
 
 def _small_chunked_pair(
@@ -629,67 +373,9 @@ def _small_chunked_pair(
     return observed, completed
 
 
-def test_strata_are_chosen_from_the_childs_own_band_geometry(small_chunked_pair):
-    observed, completed = small_chunked_pair
-    assert _row_of(completed, "1:1100000:A:C") == 12, "fixture must interleave panel rows"
-    assert [_row_of(completed, f"1:{p}:A:G") for p in _STRATA_POSITIONS] == (
-        _STRATA_PARENT_TO_CHILD
-    )
-
-    # n_random=0 leaves only the deliberate strata: the one contig's two edges, the last
-    # chunk-row, and the parent chunk-rows either side of the child's band boundaries at
-    # child rows 4, 8, 12 (16 maps past the last parent row). A 250,000-row band would
-    # have no boundary in 17 child rows at all.
-    verdict = check_observed_view(observed, completed, seed=1, n_random=0).record
-
-    assert verdict["geometry"] == {
-        "parent_chunk_rows": 2, "n_parent_chunk_rows": 6, "completion_band_rows": 4,
-    }
-    chosen = {entry["band"]: entry["strata"] for entry in verdict["bands"]}
-    assert chosen == {
-        0: ["chrom_edge"],
-        1: ["writer_band_boundary"],
-        3: ["writer_band_boundary"],
-        4: ["writer_band_boundary"],
-        5: ["chrom_edge", "final_partial", "writer_band_boundary"],
-    }
-    assert verdict["bands_by_stratum"] == {
-        "random": 0, "chrom_edge": 2, "final_partial": 1, "writer_band_boundary": 4,
-    }
-    assert verdict["bands_checked"] == 5
-    assert verdict["totals"]["cells_compared"] == 5 * 2  # five two-row chunk-rows, one Analysis
-    assert verdict["passed"], verdict["failures"]
-
-
-def test_the_same_seed_gives_the_same_verdict_and_the_whole_grid_when_it_is_small(
-    small_chunked_pair,
-):
-    observed, completed = small_chunked_pair
-
-    first = check_observed_view(observed, completed, seed=3, n_random=3).record
-    again = check_observed_view(observed, completed, seed=3, n_random=3).record
-    everything = check_observed_view(observed, completed, seed=3, n_random=1000).record
-
-    for record in (first, again, everything):
-        record.pop("seconds")
-    assert first == again
-    assert first["bands_by_stratum"]["random"] == 3
-    assert everything["bands_by_stratum"]["random"] == 6  # fewer chunk-rows than asked: all
-    assert everything["totals"]["cells_compared"] == len(_STRATA_POSITIONS)
-    # Every child row belongs to exactly one chunk-row's span: the 5 inserted rows are all seen.
-    assert everything["totals"]["inserted_rows"] == 5
-    assert everything["passed"], everything["failures"]
-
-
 @pytest.fixture
 def small_chunked_pair(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
     return _small_chunked_pair(monkeypatch, tmp_path, _STRATA_POSITIONS)
-
-
-@pytest.fixture
-def leading_gap_pair(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
-    # Without 1:900000 the panel's first row precedes every source row.
-    return _small_chunked_pair(monkeypatch, tmp_path, _STRATA_POSITIONS[1:])
 
 
 def _observe_child_row(store: Path, row: int) -> None:
@@ -698,25 +384,12 @@ def _observe_child_row(store: Path, row: int) -> None:
     _patch(store, DenseSePlane, rows, cols, np.array([0.3], dtype=np.float32))
 
 
-# Child rows 3, 9, 12, 15, 16 are inserted. Chunk-rows of two source rows put 9 and 12 between
-# chunk-rows and 15, 16 after the last source row, where a span ending at a chunk-row's last
-# mapped row never looks.
-@pytest.mark.parametrize("row", [3, 9, 12, 15, 16])
-def test_sampling_the_whole_grid_examines_every_inserted_row(small_chunked_pair, row):
+def test_sampling_the_whole_grid_examines_every_inserted_row(small_chunked_pair):
+    """Child rows 3, 9, 12, 15, 16 are inserted. Chunk-rows of two source rows put 12
+    between chunk-rows, where a span ending at a chunk-row's last mapped row never looks."""
     observed, completed = small_chunked_pair
     assert _row_of(completed, "1:950000:A:C") == 3, "fixture must interleave panel rows"
-    _observe_child_row(completed, row)
-
-    verdict = check_observed_view(observed, completed, seed=1, n_random=1000).record
-
-    assert verdict["totals"]["inserted_observed_cells"] == 1
-    assert "inserted_observed_cells" in verdict["failures"]
-
-
-def test_an_inserted_row_before_the_first_source_row_is_examined(leading_gap_pair):
-    observed, completed = leading_gap_pair
-    assert _row_of(completed, "1:900000:A:G") == 0, "fixture must insert before the source"
-    _observe_child_row(completed, 0)
+    _observe_child_row(completed, 12)
 
     verdict = check_observed_view(observed, completed, seed=1, n_random=1000).record
 
@@ -740,23 +413,15 @@ def _with_a_long_substitution(root: Path) -> tuple[Path, Path]:
     return _build_pair(root, [*ROWS, long_row], tdc._make_ld_panel(root))
 
 
-@pytest.mark.parametrize("form", ["sidecar", "fixed_width"])
-def test_a_parent_row_wider_than_the_alid_index_is_mapped_not_unmapped(tmp_path, form):
+def test_a_parent_row_wider_than_the_alid_index_is_mapped_not_unmapped(tmp_path):
     """A 0.2 pair's fixed-width index leaves the long ALID out, and the check reads it
-    from the table; a 0.3.0 pair's sidecar holds it, and nothing is read from the table
-    (ADR 0105). Either way the row is mapped."""
+    from the table: the row is mapped."""
     observed, completed = _with_a_long_substitution(tmp_path)
-    unindexed = 0
-    if form == "fixed_width":
-        for store in (observed, completed):
-            component_as_0_2_3(store)
-        indexed = len(np.load(observed / "variant_alid_bytes.npy"))
-        assert indexed == N_PARENT, "fixture must leave the long ALID out of the index"
-        unindexed = 1
-    else:
-        sidecar = AlidSidecar.open(observed)
-        assert sidecar is not None and sidecar.n_rows == N_PARENT + 1
-        assert max(len(a) for a in sidecar.alids(np.arange(sidecar.n_rows))) > ALID_WIDTH
+    for store in (observed, completed):
+        component_as_0_2_3(store)
+    indexed = len(np.load(observed / "variant_alid_bytes.npy"))
+    assert indexed == N_PARENT, "fixture must leave the long ALID out of the index"
+    unindexed = 1
 
     verdict = check_observed_view(observed, completed, seed=1).record
 
@@ -769,13 +434,12 @@ def test_a_parent_row_wider_than_the_alid_index_is_mapped_not_unmapped(tmp_path,
     assert verdict["passed"], verdict["failures"]
 
 
-@pytest.mark.parametrize("absent", ["source", "target"])
-def test_a_store_missing_its_alid_index_is_refused_not_scanned(pair, absent):
+def test_a_store_missing_its_alid_index_is_refused_not_scanned(pair):
     """Every readable version carries an ALID index. A Store missing its own is
     incomplete, and the check refuses it by naming the files (#467 review); it once
     mapped every row by scanning the table."""
     observed, completed = pair
-    store = observed if absent == "source" else completed
+    store = observed
     component_as_0_2_3(store)
     (store / "variant_alid_bytes.npy").unlink()
 

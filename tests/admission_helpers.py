@@ -16,8 +16,6 @@ import numpy as np
 import test_ragged_build_ssf as ssf_fixture
 
 from opengwasdb.admission import AnalysisRules, SourceRows, admission_record_for, counting_gate
-from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
-from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
 from opengwasdb.layouts.ragged import RaggedBuildResult
 from opengwasdb.readers.interface import ReaderAssociation
 from tests.ssf_builds import build_ragged_from_ssf
@@ -58,24 +56,6 @@ def ragged_ssf_store(
         association_coverage="signals_only",
     )
     return store, result
-
-
-def vcf_store(tmp_path: Path, manifest: Path, panel: list[str] | None = None) -> Path:
-    """A Dense VCF Store of ``manifest``'s hg38 sources, or a Hybrid one on a
-    Dense Component axis of ``panel``'s ALIDs."""
-    store = tmp_path / "store.opengwasdb"
-    if panel is None:
-        build_dense_from_vcf_manifest(
-            manifest, store, store_id="s", release_id="r", source_assembly="hg38"
-        )
-        return store
-    panel_path = tmp_path / "panel.txt"
-    panel_path.write_text("".join(f"{alid}\n" for alid in panel), encoding="utf-8")
-    build_hybrid_from_vcf_manifest(
-        manifest, store, reference_panel=panel_path, store_id="s", release_id="r",
-        source_assembly="hg38",
-    )
-    return store
 
 
 def record_analyses(store: Path) -> list[dict]:

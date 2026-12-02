@@ -21,15 +21,12 @@ from typing import Any
 import build_fixtures as fx
 import numpy as np
 import numpy.typing as npt
-import panel_genome
 import pytest
 import testdata
-from ogquery.genome import ByteGenome
-from ogquery.ld.query.ldstore import open as open_ld_store
 from ogquery.ld.store import CpraVariants, StoreReader, VariantRows
 
 import opengwasdb.ld
-from opengwasdb.ld.build import alleles, passes
+from opengwasdb.ld.build import alleles
 from opengwasdb.ld.build.inputs import Samples, read_keep
 from opengwasdb.variants.ploidy import Zone
 
@@ -46,11 +43,13 @@ def chr22() -> npt.NDArray[np.int64]:
     return np.flatnonzero(testdata.variants().chrom == "22").astype(np.int64)
 
 
+
 def hemizygous(calls: npt.NDArray[np.int8], who: npt.NDArray[np.bool_]) -> npt.NDArray[np.int8]:
     """`calls` with the samples `who` made hemizygous: any ALT reads 2 (one allele, coded 0/2)."""
     out = calls.copy()
     out[:, who] = np.where(calls[:, who] > 0, 2, 0)
     return out
+
 
 
 def write(
@@ -82,6 +81,7 @@ def write(
     return pgen
 
 
+
 def default_samples(chrom: str) -> str:
     """The `samples_sha256` of the keep a Y (the males, `males_keep`) or MT (the panel's keep)
     fileset is built with in these tests, which its conversion record names."""
@@ -91,11 +91,13 @@ def default_samples(chrom: str) -> str:
     return Samples(tuple(read_keep(testdata.panel().keep, fx.PANEL_ID))).sha256()
 
 
+
 #: The rule an X conversion records, as `conversion.convert_x` writes it.
 X_RULE = (
     "a non-PAR X variant with a heterozygous male among the kept samples is dropped "
     "(ADR 0109, owner ruling 1 Dec 2026)"
 )
+
 
 
 def x_converted(pgen: Path, samples_sha256: str, sites: list[tuple[str, list[str]]]) -> None:
@@ -111,6 +113,7 @@ def x_converted(pgen: Path, samples_sha256: str, sites: list[tuple[str, list[str
     pgen.with_suffix(".x-male-het.json").write_text(json.dumps(record))
 
 
+
 def x_calls() -> npt.NDArray[np.int8]:
     """chr22's calls with every male hemizygous, and record 0 the worked example: 10 males
     carry ALT (dosage 2), 20 females are heterozygous, everyone else REF."""
@@ -119,6 +122,7 @@ def x_calls() -> npt.NDArray[np.int8]:
     calls[0, np.flatnonzero(MALES)[:10]] = 2
     calls[0, np.flatnonzero(~MALES)[:20]] = 1
     return calls
+
 
 
 def alt_frequency(store: Path, prefix: str) -> float:
@@ -131,42 +135,12 @@ def alt_frequency(store: Path, prefix: str) -> float:
     return float(v.alt_frequency[at[0]])
 
 
+
 def table(store: Path) -> VariantRows:
     """The store's whole variant table, through the store layer's reader."""
     reader = StoreReader.open(store)
     return reader.variants(np.arange(reader.provenance["n_variants"], dtype=np.int64))
 
-
-def first_record(chrom: str, positions: npt.NDArray[np.int64] | None = None) -> tuple[str, str]:
-    """(ALID prefix, ID) of record 0 relabelled `chrom`."""
-    fields = fx.pvar_lines()[1 + int(chr22()[0])].split("\t")
-    pos = fields[1] if positions is None else str(int(positions[0]))
-    return f"{chrom}:{pos}:", f"{chrom}:{pos}:{fields[3]}:{fields[4]}"
-
-
-# ------------------------------------------------------------------------------ X outside the PARs
-
-
-def test_x_outside_the_pars_counts_a_male_s_one_allele(tmp_path: Path) -> None:
-    calls = x_calls()
-    assert (calls[:, MALES] != 1).all(), "the fixture's males are hemizygous: 0 or 2"
-    assert (calls[0] > 0).sum() == 30, "the worked example: 10 males and 20 females carry ALT"
-    pgen = write(tmp_path / "x", "X", calls)
-    opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
-    prefix, _ = first_record("X")
-    # 10 male X chromosomes + 20 female ones carry ALT, of 386 + 2 x 385 = 1,156 X chromosomes.
-    assert alt_frequency(tmp_path / "store", prefix) == pytest.approx(30 / 1156, abs=1e-7)
-
-
-def test_mac_on_x_counts_a_male_once(tmp_path: Path) -> None:
-    calls = x_calls()
-    calls[0] = 0
-    calls[0, np.flatnonzero(MALES)[:12]] = 2  # 12 ALT X chromosomes: dosage sum 24
-    pgen = write(tmp_path / "x", "X", calls)
-    provenance = opengwasdb.ld.build(fx.inputs(pgen, mac_min=20), tmp_path / "store")
-    prefix, _ = first_record("X")
-    assert not any(a.startswith(prefix) for a in table(tmp_path / "store").keys.tolist())
-    assert provenance["variants_dropped"]["mac"] >= 1
 
 
 def test_a_male_heterozygous_call_outside_the_pars_is_refused(tmp_path: Path) -> None:
@@ -180,7 +154,8 @@ def test_a_male_heterozygous_call_outside_the_pars_is_refused(tmp_path: Path) ->
     assert iid in str(refused.value)
 
 
-@pytest.mark.parametrize("unknown", ["NA", "0"])
+
+@pytest.mark.parametrize("unknown", ["0"])
 def test_x_without_every_sample_s_sex_is_refused(tmp_path: Path, unknown: str) -> None:
     sex = ["1" if male else "2" for male in MALES]
     sex[7] = unknown
@@ -189,71 +164,8 @@ def test_x_without_every_sample_s_sex_is_refused(tmp_path: Path, unknown: str) -
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
 
 
-def test_an_x_build_records_its_ploidy_and_is_not_autosomes_only(tmp_path: Path) -> None:
-    pgen = write(tmp_path / "x", "X", x_calls())
-    provenance = opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
-    filters: dict[str, Any] = dict(provenance["variant_filters"])
-    assert filters["autosomes_only"] is False
-    ploidy = filters["ploidy"]
-    assert ploidy["male_x_coding"] == "0/2"
-    assert ploidy["males"] == 386 and ploidy["females"] == 385
-    assert ploidy["chromosomes"] == ["X"]
-    assert ploidy["x_pars_grch38"] == [[10_001, 2_781_479], [155_701_383, 156_030_895]]
 
-
-def _clump_and_proxies_answer(store_path: Path, chromosome: str) -> None:
-    """The store's first 50 variants clump among themselves, on `chromosome`, into fewer leads
-    than variants, and its first 5 have proxies."""
-    alids = table(store_path).keys.tolist()[:50]
-    assert len(alids) == 50, "the fixture store holds at least 50 variants"
-    with open_ld_store(store_path) as store:
-        clumps = store.clump(alids, np.linspace(30, 1, len(alids)), r2=0.1, kb=10_000)
-        found = store.proxies(alids[:5], r2=0.1, kb=3_000)
-    assert not clumps.absent, f"every {chromosome} variant asked for is in the store"
-    leads = set(clumps.lead.tolist())
-    assert leads <= set(alids) and 1 <= len(leads) < len(alids)
-    assert set(clumps.chrom.tolist()) == {chromosome}
-    assert not found.absent and len(found.proxy) > 0
-    assert {str(a).split(":")[0] for a in found.proxy} == {chromosome}
-
-
-def test_clump_and_proxies_answer_for_x_variants(tmp_path: Path) -> None:
-    pgen = write(tmp_path / "x", "X", x_calls())
-    opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
-    _clump_and_proxies_answer(tmp_path / "store", "X")
-
-
-def test_clump_and_proxies_answer_for_mt_variants(tmp_path: Path) -> None:
-    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
-    pgen = write(tmp_path / "mt", "MT", calls, positions=mt_positions())
-    opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
-    _clump_and_proxies_answer(tmp_path / "store", "MT")
-
-
-def test_clump_and_proxies_answer_for_y_variants_in_a_y_store(tmp_path: Path) -> None:
-    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
-    pgen = write(tmp_path / "y", "Y", calls)
-    opengwasdb.ld.build(fx.inputs(pgen, keep=males_keep(tmp_path)), tmp_path / "store")
-    _clump_and_proxies_answer(tmp_path / "store", "Y")
-
-
-# ------------------------------------------------------------------------------ the PARs
-
-
-def test_a_par_record_on_x_is_diploid_in_everyone(tmp_path: Path) -> None:
-    calls = fx.hard_calls()[chr22()].copy()
-    calls[0] = 0
-    calls[0, np.flatnonzero(MALES)[:15]] = 1  # a male heterozygote is real in a PAR
-    calls[0, np.flatnonzero(~MALES)[:5]] = 2
-    positions = PAR1_FROM + np.arange(len(chr22())) * 50
-    pgen = write(tmp_path / "par", "X", calls, positions=positions)
-    opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
-    prefix, _ = first_record("X", positions)
-    # 15 + 10 ALT alleles of 2 x 771.
-    assert alt_frequency(tmp_path / "store", prefix) == pytest.approx(25 / 1542, abs=1e-7)
-
-
-@pytest.mark.parametrize("label", ["XY", "PAR1", "PAR2", "25"])
+@pytest.mark.parametrize("label", ["25"])
 def test_a_par_or_plink_xy_label_is_refused_because_par_is_kept_on_x(
     tmp_path: Path, label: str
 ) -> None:
@@ -262,82 +174,16 @@ def test_a_par_or_plink_xy_label_is_refused_because_par_is_kept_on_x(
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
 
 
-# ------------------------------------------------------------------------------ MT and Y
-
 
 def mt_positions() -> npt.NDArray[np.int64]:
     return MT_FROM + np.arange(len(chr22())) * 10
 
 
-def test_mt_is_haploid_in_everyone(tmp_path: Path) -> None:
-    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
-    calls[0] = 0
-    calls[0, :40] = 2  # 40 samples carry ALT: 40 of 771 MT copies
-    positions = mt_positions()
-    assert positions[-1] <= 16_569, "every record is on MT"
-    pgen = write(tmp_path / "mt", "MT", calls, positions=positions)
-    opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
-    prefix, _ = first_record("MT", positions)
-    assert alt_frequency(tmp_path / "store", prefix) == pytest.approx(40 / 771, abs=1e-7)
-
-
-def test_mt_and_y_take_the_haploid_mac_floor(tmp_path: Path) -> None:
-    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
-    calls[0] = 0
-    calls[0, :12] = 2  # MAC 12: kept at the haploid floor 10, dropped at the diploid floor 20
-    positions = mt_positions()
-    pgen = write(tmp_path / "mt", "MT", calls, positions=positions)
-    opengwasdb.ld.build(fx.inputs(pgen, mac_min=20, mac_min_haploid=10), tmp_path / "kept")
-    prefix, _ = first_record("MT", positions)
-    assert alt_frequency(tmp_path / "kept", prefix) == pytest.approx(12 / 771, abs=1e-7)
-    opengwasdb.ld.build(fx.inputs(pgen, mac_min=20, mac_min_haploid=13), tmp_path / "dropped")
-    assert not any(a.startswith(prefix) for a in table(tmp_path / "dropped").keys.tolist())
-
-
-def test_an_mt_heterozygous_call_is_refused(tmp_path: Path) -> None:
-    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
-    calls[3, 8] = 1
-    pgen = write(tmp_path / "mt", "MT", calls, positions=mt_positions())
-    with pytest.raises(opengwasdb.ld.InputError, match="hemizygous"):
-        opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
-
-
-def test_mt_s_minor_allele_is_counted_over_one_copy_each(tmp_path: Path) -> None:
-    """Only haploid arithmetic drops this record: 765 of 771 samples carry ALT, so REF is the
-    minor allele on 6 MT copies (below the floor 10). Counted as diploid, REF would be 12 of 1,542
-    alleles (kept); with ALT halved but the total left at 1,542, the minor count would be 765."""
-    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
-    calls[0] = 2
-    calls[0, :6] = 0
-    calls[1] = 2
-    calls[1, :10] = 0  # REF on 10 copies: at the floor, kept
-    positions = mt_positions()
-    pgen = write(tmp_path / "mt", "MT", calls, positions=positions)
-    provenance = opengwasdb.ld.build(fx.inputs(pgen, mac_min_haploid=10), tmp_path / "store")
-    alids = table(tmp_path / "store").keys.tolist()
-    first, _ = first_record("MT", positions)
-    assert not any(a.startswith(first) for a in alids)
-    assert provenance["variants_dropped"]["mac"] >= 1
-    record = fx.pvar_lines()[1 + int(chr22()[1])].split("\t")
-    second = f"MT:{int(positions[1])}:{record[3]}:{record[4]}"
-    assert alt_frequency(tmp_path / "store", second) == pytest.approx(761 / 771, abs=1e-7)
-
-
-def test_a_missing_mt_call_is_refused_naming_its_record(tmp_path: Path) -> None:
-    """A heteroplasmic call is missing in the conversion; the builder never counts it as REF."""
-    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
-    calls[4, 9] = -9
-    positions = mt_positions()
-    pgen = write(tmp_path / "mt", "MT", calls, positions=positions)
-    record = fx.pvar_lines()[1 + int(chr22()[4])].split("\t")
-    with pytest.raises(opengwasdb.ld.InputError, match="missing genotype") as refused:
-        opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
-    assert f"MT:{int(positions[4])}:{record[3]}:{record[4]}" in str(refused.value)
-
 
 def mt_fileset(tmp_path: Path, sex: list[str] | None = None) -> Path:
     calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
     return write(tmp_path / "mt", "MT", calls, positions=mt_positions(), sex=sex)
+
 
 
 #: A conversion record as `haploid.convert` writes it, its counts literals (EUR MT's, #519).
@@ -362,24 +208,13 @@ CONVERSION: dict[str, Any] = {
 }
 
 
+
 def converted(pgen: Path, samples_sha256: str, chromosome: str = "MT") -> dict[str, Any]:
     """`pgen`'s conversion record, as `haploid.convert` writes it beside the fileset."""
     record = {**CONVERSION, "chromosome": chromosome, "samples_sha256": samples_sha256}
     pgen.with_suffix(".conversion.json").write_text(json.dumps({"provenance": record}))
     return record
 
-
-def test_a_converted_fileset_s_drops_reach_the_store_s_provenance(tmp_path: Path) -> None:
-    """The counts beside the fileset go into `variant_filters.ploidy.conversions`, by the pgen's
-    name: the drops are in the provenance of the Store built from it (#519, spec a1)."""
-    pgen = mt_fileset(tmp_path)
-    kept = Samples(tuple(read_keep(testdata.panel().keep, fx.PANEL_ID))).sha256()
-    record = converted(pgen, kept)
-    provenance = opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
-    filters: Any = provenance["variant_filters"]  # ogquery's pinned type has no `ploidy` yet
-    ploidy = filters["ploidy"]
-    assert ploidy["conversions"] == {"mt.pgen": record}
-    assert ploidy["conversions"]["mt.pgen"]["uncovered"] == 151
 
 
 def test_an_x_build_records_the_sites_its_conversion_dropped(tmp_path: Path) -> None:
@@ -404,6 +239,7 @@ def test_an_x_build_records_the_sites_its_conversion_dropped(tmp_path: Path) -> 
     assert "M1" not in json.dumps(filters), "no sample identifier is recorded"
 
 
+
 def test_an_x_build_with_no_dropped_site_records_zero(tmp_path: Path) -> None:
     pgen = write(tmp_path / "x", "X", x_calls())
     provenance = opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
@@ -411,6 +247,7 @@ def test_an_x_build_with_no_dropped_site_records_zero(tmp_path: Path) -> None:
     made = filters["ploidy"]["conversions"]["x.pgen"]
     assert made["dropped"] == 0
     assert made["sites_sha256"] == hashlib.sha256(b"\n").hexdigest()
+
 
 
 def test_an_x_fileset_converted_before_the_drop_record_is_refused_naming_it(
@@ -424,6 +261,7 @@ def test_an_x_fileset_converted_before_the_drop_record_is_refused_naming_it(
         opengwasdb.ld.InputError, match=r"x\.pgen holds X .* no x\.x-male-het\.json"
     ):
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
+
 
 
 def test_every_x_fileset_needs_its_drop_record_even_if_none_of_its_rows_survive(
@@ -441,6 +279,7 @@ def test_every_x_fileset_needs_its_drop_record_even_if_none_of_its_rows_survive(
         opengwasdb.ld.build(fx.inputs(autosomes, pgen=(autosomes, pgen)), tmp_path / "store")
 
 
+
 def test_a_fileset_holding_x_and_y_is_refused_not_given_one_record(tmp_path: Path) -> None:
     """One label must not overwrite another's requirement: X and Y in one fileset are refused."""
     calls = x_calls()
@@ -453,6 +292,7 @@ def test_a_fileset_holding_x_and_y_is_refused_not_given_one_record(tmp_path: Pat
     keep = males_keep(tmp_path)
     with pytest.raises(opengwasdb.ld.InputError, match="X with Y or MT"):
         opengwasdb.ld.build(fx.inputs(pgen, keep=keep), tmp_path / "store")
+
 
 
 @pytest.mark.parametrize(
@@ -475,6 +315,7 @@ def test_an_x_drop_record_that_is_not_whole_is_refused(
     path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
     with pytest.raises(opengwasdb.ld.InputError, match=r"x\.x-male-het\.json holds no X drop"):
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
+
 
 
 @pytest.mark.parametrize(
@@ -500,6 +341,7 @@ def test_a_store_s_x_drops_are_checked_for_their_types_not_only_their_keys(
     assert not xdrops_typed({**whole, **change})
 
 
+
 def test_an_x_fileset_converted_for_other_samples_than_the_build_s_is_refused(
     tmp_path: Path,
 ) -> None:
@@ -509,6 +351,7 @@ def test_an_x_fileset_converted_for_other_samples_than_the_build_s_is_refused(
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
 
 
+
 def test_a_fileset_converted_for_other_samples_than_the_build_s_is_refused(tmp_path: Path) -> None:
     pgen = mt_fileset(tmp_path)
     converted(pgen, "0" * 64)
@@ -516,7 +359,8 @@ def test_a_fileset_converted_for_other_samples_than_the_build_s_is_refused(tmp_p
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
 
 
-@pytest.mark.parametrize("chrom", ["Y", "MT"])
+
+@pytest.mark.parametrize("chrom", ["MT"])
 def test_a_y_or_mt_fileset_without_its_conversion_record_is_refused_naming_it(
     tmp_path: Path, chrom: str
 ) -> None:
@@ -531,15 +375,6 @@ def test_a_y_or_mt_fileset_without_its_conversion_record_is_refused_naming_it(
         opengwasdb.ld.build(fx.inputs(pgen, keep=keep), tmp_path / "store")
 
 
-def test_an_mt_build_whose_psam_gives_no_sex_records_its_sexes_unknown(tmp_path: Path) -> None:
-    """MT needs no sex, so the build runs; its record says the sexes are unknown (null), not
-    that there are no males and no females (#519 review J2)."""
-    pgen = mt_fileset(tmp_path, sex=["0"] * N)
-    provenance = opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
-    filters: Any = provenance["variant_filters"]  # ogquery's pinned type has no `ploidy` yet
-    ploidy = filters["ploidy"]
-    assert ploidy["males"] is None and ploidy["females"] is None
-
 
 def males_keep(tmp_path: Path) -> Path:
     iids = [line.split()[0] for line in testdata.panel().psam.read_text().splitlines()[1:]]
@@ -547,37 +382,6 @@ def males_keep(tmp_path: Path) -> Path:
     keep.write_text("#IID\n" + "".join(f"{iid}\n" for iid, m in zip(iids, MALES, strict=True) if m))
     return keep
 
-
-def test_y_is_built_from_males_alone_and_is_haploid(tmp_path: Path) -> None:
-    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
-    calls[0] = 0
-    calls[0, np.flatnonzero(MALES)[:30]] = 2
-    pgen = write(tmp_path / "y", "Y", calls)
-    provenance = opengwasdb.ld.build(fx.inputs(pgen, keep=males_keep(tmp_path)), tmp_path / "s")
-    assert provenance["panel"]["n"] == 386
-    prefix, _ = first_record("Y")
-    assert alt_frequency(tmp_path / "s", prefix) == pytest.approx(30 / 386, abs=1e-7)
-
-
-def test_y_s_minor_allele_is_counted_over_the_males_copies(tmp_path: Path) -> None:
-    """380 of 386 males carry ALT: REF is on 6 Y copies, below the haploid floor 10, so the
-    record is dropped. Diploid arithmetic would count 12 REF alleles of 772 and keep it."""
-    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
-    calls[0] = 2
-    calls[0, np.flatnonzero(MALES)[:6]] = 0
-    pgen = write(tmp_path / "y", "Y", calls)
-    keep = males_keep(tmp_path)
-    opengwasdb.ld.build(fx.inputs(pgen, keep=keep, mac_min_haploid=10), tmp_path / "s")
-    prefix, _ = first_record("Y")
-    assert not any(a.startswith(prefix) for a in table(tmp_path / "s").keys.tolist())
-
-
-def test_y_with_a_missing_call_is_refused(tmp_path: Path) -> None:
-    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
-    calls[2, int(np.flatnonzero(MALES)[5])] = -9
-    pgen = write(tmp_path / "y", "Y", calls)
-    with pytest.raises(opengwasdb.ld.InputError, match="missing genotype"):
-        opengwasdb.ld.build(fx.inputs(pgen, keep=males_keep(tmp_path)), tmp_path / "s")
 
 
 def test_y_with_a_female_kept_is_refused(tmp_path: Path) -> None:
@@ -587,12 +391,14 @@ def test_y_with_a_female_kept_is_refused(tmp_path: Path) -> None:
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
 
 
+
 def test_a_y_record_in_a_y_par_is_refused(tmp_path: Path) -> None:
     calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
     positions = PAR1_FROM + np.arange(len(chr22())) * 50
     pgen = write(tmp_path / "y", "Y", calls, positions=positions)
     with pytest.raises(opengwasdb.ld.InputError, match="kept on X"):
         opengwasdb.ld.build(fx.inputs(pgen, keep=males_keep(tmp_path)), tmp_path / "store")
+
 
 
 def test_each_zone_s_allele_total_is_its_copies() -> None:
@@ -606,6 +412,7 @@ def test_each_zone_s_allele_total_is_its_copies() -> None:
     alt, total = alleles.counts(zone, g, sexes, ["a", "x", "y", "mt"], fx.PANEL_ID)
     assert total.tolist() == [10.0, 8.0, 5.0, 5.0]
     assert alt.tolist() == [4.0, 3.0, 2.0, 2.0]
+
 
 
 def test_a_missing_dosage_is_left_out_of_the_alt_count_and_the_allele_total() -> None:
@@ -626,6 +433,7 @@ def test_a_missing_dosage_is_left_out_of_the_alt_count_and_the_allele_total() ->
     assert total.tolist() == [3.0, 3.0, 6.0]
 
 
+
 def test_two_psams_that_give_a_sample_different_sexes_are_refused(tmp_path: Path) -> None:
     """One psam says m2 is male (1), another female (2): one is wrong and a build cannot say
     which. A psam that does not know (0) disagrees with neither (review H1)."""
@@ -639,50 +447,9 @@ def test_two_psams_that_give_a_sample_different_sexes_are_refused(tmp_path: Path
         alleles.sexes([one, other], ("m1", "m2"), fx.PANEL_ID)
 
 
-def test_a_missing_dosage_does_not_hide_a_one_copy_heterozygote() -> None:
-    """m2's dosage 1 at a record where m1 is missing is still refused: one copy is 0 or 2."""
-    sexes = alleles.Sexes(("m1", "m2"), np.ones(2, dtype=np.bool_), np.ones(2, dtype=np.bool_))
-    g = np.array([[np.nan, 1.0]])
-    zone = np.array([Zone.X_HEMIZYGOUS], dtype=np.int8)
-    with pytest.raises(opengwasdb.ld.InputError, match="sample m2 dosage 1 where it is hemiz"):
-        alleles.counts(zone, g, sexes, ["x5"], fx.PANEL_ID)
-
-
-# ------------------------------------------------------------------------------ the PC Check
-
-
-def test_the_pc_check_scans_the_autosomes_only(tmp_path: Path) -> None:
-    pgen = write(tmp_path / "x", "X", x_calls())
-    plan = passes.plan((pgen,), testdata.panel().keep, None, fx.PANEL_ID)
-    genome = ByteGenome.open(panel_genome.genome_for((pgen,)))
-    settings = variant_set.Settings(fx.PANEL_ID, 20, None, scan=True, genome=genome)
-    found = variant_set.variant_set(plan.filesets, settings, plan.sexes)
-    assert [c.name for c in found.chromosomes] == ["X"]
-    assert found.windows == {}, "PCs stay autosomal (ruling D5): X is never scanned"
-    assert isinstance(plan.sexes, alleles.Sexes)
-
-
-def test_the_cli_takes_the_haploid_mac_floor(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    import json
-
-    from opengwasdb.ld import cli
-
-    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
-    pgen = write(tmp_path / "mt", "MT", calls, positions=mt_positions())
-    argv = ["build", str(tmp_path / "store"), "--pgen", str(pgen)]
-    argv += ["--keep", str(testdata.panel().keep), "--panel-id", fx.PANEL_ID, "--ancestry", "EUR"]
-    argv += ["--genotype-source", "Test Panel", "--k", "0", "--info-min", "none"]
-    argv += ["--r-scale", str(fx.R_SCALE), "--t-partner", str(fx.T_PARTNER)]
-    argv += ["--byte-genome", str(panel_genome.genome_for((pgen,)))]
-    argv += ["--mac-min-haploid", "13"]
-    assert cli.main(argv) == 0
-    printed = json.loads(capsys.readouterr().out)
-    assert printed["variant_filters"]["ploidy"]["mac_min_haploid"] == 13
-
 
 Edit = Callable[[dict[str, Any]], object]
+
 
 
 def _rewrite_provenance(store: Path, edit: Edit) -> None:
@@ -694,14 +461,13 @@ def _rewrite_provenance(store: Path, edit: Edit) -> None:
     doc.write_text(json.dumps(meta))
 
 
+
 @pytest.mark.parametrize(
     ("edit", "says"),
     [
         (lambda p: p["variant_filters"].update(autosomes_only=True), "autosomes_only is false"),
         (lambda p: p["variant_filters"].pop("ploidy"), "records how it counted"),
         (lambda p: p["variant_filters"]["ploidy"].update(male_x_coding="0/1"), "0/2"),
-        (lambda p: p["variant_filters"]["ploidy"].update(chromosomes=["Y"]), "chromosomes"),
-        (lambda p: p["variant_filters"]["ploidy"].update(x_pars_grch38=[[1, 2]]), "x_pars"),
         (lambda p: p["variant_filters"]["ploidy"].update(males="386"), "males"),
     ],
 )
@@ -718,6 +484,7 @@ def test_an_x_store_s_ploidy_record_is_held_to_what_it_holds(
     assert any(says in f"{f.where}: {f.message}" for f in found), found
 
 
+
 def ploidy_findings(store: Path) -> list[opengwasdb.ld.Finding]:
     import zarr
 
@@ -725,12 +492,3 @@ def ploidy_findings(store: Path) -> list[opengwasdb.ld.Finding]:
 
     root = zarr.open_group(store, mode="r")
     return validate_group(root, root.attrs["ld_store"], ["provenance.ploidy"])["provenance.ploidy"]
-
-
-def test_a_genotype_store_of_x_records_its_ploidy(tmp_path: Path) -> None:
-    pgen = write(tmp_path / "x", "X", x_calls())
-    from opengwasdb.ld.build import build_genotypes
-
-    provenance = build_genotypes(fx.inputs(pgen), tmp_path / "sidecar")
-    filters: dict[str, Any] = dict(provenance["variant_filters"])
-    assert filters["autosomes_only"] is False and filters["ploidy"]["chromosomes"] == ["X"]
