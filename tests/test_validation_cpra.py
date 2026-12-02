@@ -99,7 +99,7 @@ def _dbsnp(digest: str, named: int = 0, aliases: int = 0) -> dict[str, Any]:
         "merged": file,
         "table": {
             "format": "opengwasdb-dbsnp-rsids",
-            "format_version": 1,
+            "format_version": 2,
             "sequence_digest": digest,
         },
         "variants": {"named": named, "absent": N_VARIANTS - named, "disputed": 0},
@@ -311,6 +311,18 @@ def _dbsnp_named(manifest: dict[str, Any]) -> None:
     }
 
 
+def _dbsnp_disputed_unnamed(manifest: dict[str, Any]) -> None:
+    # Under table version 2 `disputed` counts named variants; this release names none.
+    assert manifest["provenance"]["dbsnp"]["table"]["format_version"] == 2
+    manifest["provenance"]["dbsnp"]["variants"]["disputed"] = 1
+
+
+def _dbsnp_version_1_sum(manifest: dict[str, Any]) -> None:
+    # The same counts under table version 1, whose `disputed` is unnamed: they sum to 7.
+    _dbsnp_disputed_unnamed(manifest)
+    manifest["provenance"]["dbsnp"]["table"]["format_version"] = 1
+
+
 def _dbsnp_digest(manifest: dict[str, Any]) -> None:
     manifest["provenance"]["dbsnp"]["table"]["sequence_digest"] = "d" * 64
 
@@ -350,6 +362,8 @@ MANIFEST_FAULTS = [
     ),
     ("manifest.dbsnp", _dbsnp_absent, "declares no provenance.dbsnp"),
     ("manifest.dbsnp", _dbsnp_sum, "names 5 variants"),
+    ("manifest.dbsnp", _dbsnp_disputed_unnamed, "disputed is 1, more than named 0"),
+    ("manifest.dbsnp", _dbsnp_version_1_sum, "names 7 variants"),
     ("manifest.dbsnp", _dbsnp_negative, "variants.named must be a JSON integer of at least 0"),
     (
         "manifest.dbsnp",
@@ -915,8 +929,9 @@ def test_a_reference_sequence_fault_does_not_fail_manifest_dbsnp_with_its_messag
 @pytest.mark.parametrize(
     ("section", "field", "value", "message"),
     [
-        ("table", "format_version", 2, "format_version must be the integer 1"),
-        ("table", "format_version", True, "format_version must be the integer 1"),
+        ("table", "format_version", 3, "format_version must be the integer 1 or 2"),
+        ("table", "format_version", True, "format_version must be the integer 1 or 2"),
+        ("table", "format_version", 2.0, "format_version must be the integer 1 or 2"),
         ("table", "format", "other", "format must be 'opengwasdb-dbsnp-rsids'"),
         ("vcf", "bytes", -1, "vcf.bytes must be a JSON integer of at least 0"),
         ("merged", "bytes", -1, "merged.bytes must be a JSON integer of at least 0"),
@@ -1174,6 +1189,15 @@ def test_rsid_dbsnp_fails_a_missing_alias_and_another_dbsnp_release(
     other = _derived_table(tmp_path / "u", "f" * 64, {"1:100003:T:C": 5}, [])
     result = judge(release, genome, dbsnp=other)
     assert any("sequence digest" in m for m in messages(result, "variant_table.rsid_dbsnp"))
+    # A release named from a version-1 table (disputes withheld) is not this table's.
+    manifest = _read_manifest(release)
+    manifest["provenance"]["dbsnp"]["table"]["format_version"] = 1
+    _write_manifest(release, manifest)
+    result = judge(release, genome, dbsnp=table)
+    assert any(
+        "format_version is 2, but the release's provenance.dbsnp names 1" in m
+        for m in messages(result, "variant_table.rsid_dbsnp")
+    )
 
 
 def test_a_hybrids_declarations_are_equal_in_both_manifests(cpra_hybrid: Path) -> None:
