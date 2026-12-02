@@ -606,19 +606,28 @@ def test_a_standalone_y_or_mt_store_without_its_recorded_conversion_fails_valida
     assert any(pgen in f.message and "conversion" in f.message for f in findings), findings
 
 
+@pytest.fixture(scope="module")
+def xy_store(made: dict[str, Path]) -> Path:
+    """The Test Panel, an X fileset with its drop record (one site dropped) and the Y fileset, as
+    one Store."""
+    x = ploidy.write(made["root"] / "x", "X", ploidy.x_calls())
+    axis = Samples(tuple(read_keep(testdata.panel().keep, fx.PANEL_ID))).sha256()
+    ploidy.x_converted(x, axis, [("X:3000000:A:G", ["M1"])])
+    out = made["root"] / "xy_store"
+    pgens = (testdata.panel().pgen, x, made["y"])
+    build_genotypes(fx.inputs(testdata.panel().pgen, K, pgen=pgens), out)
+    return out
+
+
 def test_a_one_store_build_records_x_s_drops_and_y_s_conversion_each_over_its_own_samples(
-    made: dict[str, Path], tmp_path: Path
+    xy_store: Path,
 ) -> None:
     """#548's X drop record and this ticket's masks in one build: X is read from the whole axis,
     so its drop record is counted over the keep; Y from its males, so its conversion is counted
     over its Effective Keep. Each is held to its own fileset's samples, and both reach
     `ploidy.conversions`; the Store validates."""
-    x = ploidy.write(tmp_path / "x", "X", ploidy.x_calls())
     axis = Samples(tuple(read_keep(testdata.panel().keep, fx.PANEL_ID))).sha256()
-    ploidy.x_converted(x, axis, [("X:3000000:A:G", ["M1"])])
-    out = tmp_path / "store"
-    pgens = (testdata.panel().pgen, x, made["y"])
-    build_genotypes(fx.inputs(testdata.panel().pgen, K, pgen=pgens), out)
+    out = xy_store
     held = record(out)
     conversions = held["variant_filters"]["ploidy"]["conversions"]
     assert set(conversions) == {"x.pgen", "y.pgen"}, conversions
@@ -628,6 +637,23 @@ def test_a_one_store_build_records_x_s_drops_and_y_s_conversion_each_over_its_ow
     assert conversions["y.pgen"]["samples_sha256"] == y_mask["samples_sha256"] != axis
     assert held["chromosomes"]["X"]["n"] == 771 and held["chromosomes"]["Y"]["n"] == 386
     assert not any(opengwasdb.ld.validate(out).values())
+
+
+@pytest.mark.parametrize("pgen", ["x.pgen", "y.pgen"])
+def test_a_conversion_record_cut_to_its_chromosome_and_digest_fails_validation(
+    xy_store: Path, tmp_path: Path, pgen: str
+) -> None:
+    """A conversion record is validated whole (review 538c round 2): X's or Y's cut to its
+    chromosome and samples digest, its counts (and X's drop count and sites digest) gone, is not a
+    record of how the fileset was converted (`ld.format.conversion_typed`)."""
+    copy, root, held = private_sidecar_copy(xy_store, tmp_path)
+    conversions = held["variant_filters"]["ploidy"]["conversions"]
+    whole = conversions[pgen]
+    assert len(whole) > 2, whole
+    conversions[pgen] = {key: whole[key] for key in ("chromosome", "samples_sha256")}
+    root.attrs["genotype_store"] = held
+    findings = opengwasdb.ld.validate(copy)["genotypes.masks"]
+    assert any(pgen in f.message and "record" in f.message for f in findings), findings
 
 
 def _emptied_mt(tmp_path: Path) -> Path:

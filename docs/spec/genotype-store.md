@@ -129,7 +129,8 @@ mask's samples are distinct ascending positions of the axis, n of them, its basi
 the previous mask's, and one mask is the whole axis
 (`panel.samples_sha256`); every fileset holding X, Y or MT by its pinned pvar's CHROM labels
 (not by the rows the filters kept), one of the whole axis too, has a recorded conversion of
-that chromosome, and its mask digest is that conversion's `samples_sha256` (its Effective
+that chromosome, a whole `Conversion` (Y, MT) or `XDrops` (X) with exactly its keys
+(`ld.format.conversion_typed`, the check `provenance.ploidy` makes too), and its mask digest is that conversion's `samples_sha256` (its Effective
 Keep), and a masked fileset with none is refused; each chromosome's `males` and `females` are
 its mask's samples' counts by the psams' SEX, both null exactly when one of them has no known
 sex; the

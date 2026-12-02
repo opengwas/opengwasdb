@@ -28,7 +28,7 @@ from ogquery.ld.genotypes.layout import (
 )
 from ogquery.ld.genotypes.pgen import Genotypes
 
-from opengwasdb.ld.format import VALIDATION_RULES, REncoding, t_far
+from opengwasdb.ld.format import VALIDATION_RULES, REncoding, conversion_typed, t_far
 from opengwasdb.ld.genotypes.pvar import fileset_chromosomes
 from opengwasdb.ld.store import Finding, layout
 from opengwasdb.ld.store.validation import borrowed_problems, validate_group
@@ -340,6 +340,10 @@ def _effective_keep(
     if made is None:
         _unconverted(path, name, holds, index, masks[index]["n"], int(record["panel"]["n"]))
         return
+    if not conversion_typed(made):
+        raise ValueError(f"{path}: {name}'s recorded conversion {sorted(made)} is not a whole "
+                         "record: a Conversion (Y, MT) or XDrops (X) with exactly its keys "
+                         "(ld-store §7, ADR 0109)")
     if [made.get("chromosome")] != holds:
         raise ValueError(f"{path}: {name} holds {', '.join(holds) or 'no X, Y or MT'}, and "
                          f"its recorded conversion is chromosome {made.get('chromosome')!r}'s: "
