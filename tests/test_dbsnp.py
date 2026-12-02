@@ -257,7 +257,9 @@ def test_the_snv_verdicts_are_to_cpras(genome: ByteGenome) -> None:
 
 def test_a_malformed_identifier_and_a_wide_rs_number_are_refused() -> None:
     assert parse_rsid("rs3") == 3
-    for bad in ("rs", "rs0", "rs01", "ss12", "rs1;rs2", "12"):
+    # Digits other than ASCII's (a superscript two, Arabic-Indic one-two) are no rs
+    # number: `int` would read the second as 12, another rsid's (#543 review).
+    for bad in ("rs", "rs0", "rs01", "ss12", "rs1;rs2", "12", "rs\u00b2", "rs\u0661\u0662"):
         with pytest.raises(MalformedDbsnpRecord):
             parse_rsid(bad)
     with pytest.raises(RsidTooWide):

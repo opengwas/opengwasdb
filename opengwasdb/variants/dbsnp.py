@@ -273,9 +273,13 @@ def dbsnp_spelling(label: str, pos: int, ref: str, alt: str) -> str:
 
 def parse_rsid(identifier: str) -> int:
     """The rs number of dbSNP's ``rsN``, refused (`MalformedDbsnpRecord`, `RsidTooWide`)
-    unless it is one rs identifier that `RSID_DTYPE` holds."""
+    unless it is one rs identifier that `RSID_DTYPE` holds. N is ASCII digits alone:
+    `int` reads other scripts' digits too, so Arabic-Indic one-two would be rs12."""
     digits = identifier[2:]
-    if not identifier.startswith("rs") or not digits.isdigit() or digits[0] == "0":
+    if (
+        not identifier.startswith("rs") or not (digits.isascii() and digits.isdigit())
+        or digits[0] == "0"
+    ):
         raise MalformedDbsnpRecord(f"{identifier!r} is not one rs identifier, rsN")
     rsid = int(digits)
     if rsid > RSID_MAX:

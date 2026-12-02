@@ -377,14 +377,17 @@ def test_a_lifted_snv_whose_grch38_base_is_its_alt_is_kept_re_signed_and_counted
     assert [row["lift_reference_changed"] for row in record["analyses"]] == [1, 2]
 
 
-def _lift_rsid_study(tmp: Path, genome: Path | None, table: Path | None) -> Path:
+def _lift_rsid_study(
+    tmp: Path, genome: Path | None, table: Path | None,
+    cases: list[tuple[int, str, bool]] = LIFT_RSID_CASES,
+) -> Path:
     """#543's study as a Dense VCF build: `lifted`, hg19 chr3's `LIFT_RSID_CASES`, each T/C
     (z 2, EAF 0.5), and `native`, GRCh38 1:20045 T/C (z 3, EAF 0.4) named rs9001, which
     dbSNP places 150,000 bp from `lifted`'s 3:20001 and on another chromosome."""
     lifted = write_vcf(
         tmp / "lifted.vcf",
-        [("3", p, "T", "C", 0.2, 0.1, 0.5) for p, _, _ in LIFT_RSID_CASES],
-        [rsid for _, rsid, _ in LIFT_RSID_CASES],
+        [("3", p, "T", "C", 0.2, 0.1, 0.5) for p, _, _ in cases],
+        [rsid for _, rsid, _ in cases],
     )
     native = write_vcf(tmp / "native.vcf", [("1", 20_045, "T", "C", 0.3, 0.1, 0.4)], ["rs9001"])
     manifest = tmp / "manifest.tsv"
@@ -438,11 +441,15 @@ def test_without_a_dbsnp_table_no_lifted_site_is_asked_where_dbsnp_places_its_rs
 ) -> None:
     """#543: a build with no dbSNP table (0.3.0, no `--byte-genome`) keeps every lifted
     site as before, its far rsids with it."""
-    store = _lift_rsid_study(tmp_path, None, None)
+    # A 0.3.0 axis stores rsids as ASCII and refuses any other ID (`write_variant_axis`),
+    # so the cases naming none in other digits are left out here.
+    cases = [case for case in LIFT_RSID_CASES if case[1].isascii()]
+    assert len(cases) == len(LIFT_RSID_CASES) - 2
+    store = _lift_rsid_study(tmp_path, None, None, cases)
     axis = open_release(store).variant_axis(aliases=False)
     rows = np.arange(axis.n_variants, dtype=np.int64)
     alids = set(axis.identity_by_indices(rows, expect_space=axis.index_space)["alid"])
-    assert alids == {f"3:{p}:C:T" for p, _, _ in LIFT_RSID_CASES} | {"1:20045:C:T"}
+    assert alids == {f"3:{p}:C:T" for p, _, _ in cases} | {"1:20045:C:T"}
 
 
 def test_source_cpra_is_the_first_admitted_placement_by_its_own_declaration(

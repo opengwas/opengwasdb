@@ -124,6 +124,9 @@ LIFT_RSID_CASES = [
     (20_033, "rs9009", False),  # placed at its own CPRA
     (20_037, "rs9010", True),  # placed at 3:120037, exactly 100,000 bp away
     (20_041, "rs9011", False),  # placed at 3:120040, 99,999 bp away
+    (20_045, "rs\u00b2", False),  # names no rs identifier: `rs` and a superscript two
+    # rs9001 in Arabic-Indic digits: no rs identifier, so never read as the far rs9001
+    (20_049, "rs\u0669\u0660\u0660\u0661", False),
 ]
 #: dbSNP's records for them: ``(contig, position, rsid, REF, ALT)``, REF the genome's.
 _LIFT_RSID_RECORDS = [
