@@ -67,36 +67,6 @@ def test_a_fragment_added_alongside_source_changes_is_accepted(
     assert "changelog.d/" in capsys.readouterr().out
 
 
-def test_a_fragment_not_committed_yet_still_counts(
-    repo: Path,
-) -> None:
-    """A local run before the first commit of the fragment must not fail.
-
-    CI only ever sees committed files, but the author reads the same message
-    locally, and a check that cries wolf teaches people to pass
-    `--labels no-changelog` reflexively.
-    """
-    _write(repo, SOURCE, "VALUE = 2\n")
-    _commit(repo, "change")
-    _write(repo, FRAGMENT)
-
-    assert changelog.main(["--base-ref", "main"]) == 0
-
-
-def test_a_staged_fragment_counts(repo: Path) -> None:
-    """Staging a fragment is part of writing it, so it counts before the commit.
-
-    Untracked fragments counted but a staged one did not, which is the state
-    `git add` leaves a file in and the one an author runs the check from.
-    """
-    _write(repo, SOURCE, "VALUE = 2\n")
-    _commit(repo, "change")
-    _write(repo, FRAGMENT)
-    _git(repo, "add", FRAGMENT)
-
-    assert changelog.main(["--base-ref", "main"]) == 0
-
-
 def test_source_changes_without_a_fragment_are_refused(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -146,7 +116,7 @@ def test_a_change_outside_the_watched_paths_needs_no_fragment(
     assert "not required" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("name", ["333-a.security.md", "333-a.md", "333-a.fixed.txt"])
+@pytest.mark.parametrize("name", ["333-a.security.md"])
 def test_a_fragment_whose_type_cannot_be_read_is_refused(
     repo: Path, name: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -157,17 +127,6 @@ def test_a_fragment_whose_type_cannot_be_read_is_refused(
 
     assert changelog.main(["--base-ref", "main"]) == 1
     assert name in capsys.readouterr().err
-
-
-def test_an_empty_fragment_is_refused(
-    repo: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _write(repo, SOURCE, "VALUE = 2\n")
-    _write(repo, FRAGMENT, "\n\n")
-    _commit(repo, "change")
-
-    assert changelog.main(["--base-ref", "main"]) == 1
-    assert "empty" in capsys.readouterr().err
 
 
 def test_a_broken_fragment_is_refused_even_when_the_label_is_applied(

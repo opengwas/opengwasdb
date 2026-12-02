@@ -1,0 +1,371 @@
+"""The Ragged builders write format 0.4.0 given a Byte Genome (#517, spec §4.0, §5).
+
+`build-ragged-ssf` settles the sites of the rows it admitted, each under its own row's
+declaration (a harmonised file's `hm_code`), and lifts an hg19 source's indel by its span.
+A BESD `.esi`'s A1 (the effect allele) and A2 declare no reference, so each ESI row's REF
+is the genome's, and every probe's z and stored `.esi` frequency are signed for ALT
+through the one orientation rule (`flipped_for_alt`). Each value is worked by hand from
+`tests/cpra_genome.py` and the rows, and read back through ogquery's 0.4.0 reader: the
+builder <-> reader round trip of each Ragged builder at 0.4.0.
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+from ogquery.genome import ByteGenome
+
+from opengwasdb.admission.record import admission_record_for
+from opengwasdb.layouts.ragged.build_besd import build_ragged_from_besd
+from opengwasdb.variants.routing.lift_rsid import LiftRsidCheck
+from tests.admission_helpers import lift_collision_ledger
+from tests.besd_fixtures import write_besd_sparse_3f, write_epi, write_esi
+from tests.cpra_stores import assert_values, dropped, manifest_drops, source_cpras, values
+from tests.dbsnp_writer_fixtures import (
+    LIFT_RSID_CASES,
+    dbsnp_writer_table,
+    lift_rsid_dbsnp,
+    run_ragged_writer,
+)
+from tests.dbsnp_writer_fixtures import genome as genome
+from tests.liftover_fixtures import (
+    STRAND_CHAIN_SIZE,
+    write_collision_chain,
+    write_two_strand_chain,
+)
+from tests.ssf_builds import declare_scale
+
+pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
+
+# ── Ragged SSF ────────────────────────────────────────────────────────────────
+
+_HEADER = (
+    "chromosome\tbase_pair_location\tother_allele\teffect_allele\tbeta\tstandard_error"
+    "\teffect_allele_frequency\thm_code"
+)
+#: Analysis "a", on GRCh38: (chromosome, position, other, effect, beta, SE, EAF, hm_code).
+_A = [
+    # A second ALT at 1:100003, read first: 1:100003:T:G sorts after 1:100003:T:C, and the
+    # axis is written in spec §4.0's order (chromosome, position, REF, ALT). z = 1.
+    ("1", 100_003, "T", "G", 0.1, 0.1, 0.5, "12"),
+    # Code 10 declares C, the genome's: 1:100011:C:T, effect allele ALT. z = -2.
+    ("1", 100_011, "C", "T", -0.2, 0.1, 0.7, "10"),
+    # Code 12 declares nothing: T is the genome's, 1:100003:T:C, effect ALT. z = 5.
+    ("1", 100_003, "T", "C", 0.5, 0.1, 0.2, "12"),
+    # Code 12: G is the genome's and the effect allele, so the row is flipped to ALT A:
+    # z = -(0.3 / 0.1) = -3, EAF 1 - 0.4 = 0.6.
+    ("1", 100_009, "A", "G", 0.3, 0.1, 0.4, "12"),
+    # Code 11 declares CA, the genome's: trimmed to the SNV 1:100013:C:T. z = 2.
+    ("1", 100_013, "CA", "TA", 0.4, 0.2, 0.1, "11"),
+    # Code 10 declares AA: the deletion is left-aligned to 1:100004:CA:C. z = 2.
+    ("1", 100_007, "AA", "A", 0.1, 0.05, 0.3, "10"),
+    # Code 10 declares C at a genome G: ref_mismatch.
+    ("1", 100_017, "C", "T", 0.3, 0.1, 0.5, "10"),
+]
+#: Analysis "b", on hg19 chr3, lifted by the forward identity chain onto GRCh38 chr3.
+_B = [
+    # A lifted deletion: projected, re-anchored and left-aligned to 3:100004:CA:C. z = 2.
+    ("3", 100_007, "AA", "A", 0.2, 0.1, 0.6, "10"),
+    # A lifted SNV, effect allele ALT: 3:100009:G:A. z = 3.
+    ("3", 100_009, "G", "A", 0.3, 0.1, 0.5, "10"),
+    # A lifted SNV undeclared, its effect allele C the genome's: 3:100011:C:T, flipped:
+    # z = -3, EAF 0.6.
+    ("3", 100_011, "T", "C", 0.3, 0.1, 0.4, "12"),
+    # #540: code 10 declares T at a genome C, the effect allele: kept with REF taken from
+    # GRCh38, 3:100015:C:T, flipped: z = -(0.5 / 0.1) = -5, EAF 1 - 0.2 = 0.8, and counted
+    # `lift_reference_changed`.
+    ("3", 100_015, "T", "C", 0.5, 0.1, 0.2, "10"),
+    # Code 10 declares A at a genome C, neither allele: `lift_reference_mismatch`.
+    ("3", 100_013, "A", "G", 0.7, 0.1, 0.5, "10"),
+]
+_EXPECTED = {
+    "1:100003:T:G": ("a", 1.0, 0.5),
+    "1:100011:C:T": ("a", -2.0, 0.7),
+    "1:100003:T:C": ("a", 5.0, 0.2),
+    "1:100009:G:A": ("a", -3.0, 0.6),
+    "1:100013:C:T": ("a", 2.0, 0.1),
+    "1:100004:CA:C": ("a", 2.0, 0.3),
+    "3:100004:CA:C": ("b", 2.0, 0.6),
+    "3:100009:G:A": ("b", 3.0, 0.5),
+    "3:100011:C:T": ("b", -3.0, 0.6),
+    "3:100015:C:T": ("b", -5.0, 0.8),
+}
+#: A GRCh38 row's `source_cpra` is its own CPRA; a lifted row's its source locus, the
+#: allele whose projection is REF first.
+_SOURCE = {
+    **{cpra: cpra for cpra in _EXPECTED if cpra.startswith("1:")},
+    "3:100004:CA:C": "3:100007:AA:A",
+    "3:100009:G:A": "3:100009:G:A",
+    "3:100011:C:T": "3:100011:C:T",
+    "3:100015:C:T": "3:100015:C:T",
+}
+
+
+def _source(path: Path, rows: list[tuple[object, ...]]) -> None:
+    """A GWAS-SSF file of ``rows``, each in `_HEADER`'s order, and then, where one is
+    longer, the `rsid` it carries."""
+    header = _HEADER + ("\trsid" if any(len(r) > 8 for r in rows) else "")
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        fh.write(header + "\n" + "".join("\t".join(map(str, r)) + "\n" for r in rows))
+
+
+def _build(
+    tmp: Path, genome: Path | None, analyses: dict[str, tuple[str, list]],
+    chain: Path | None = None, *, dbsnp: Path | None = None,
+) -> Path:
+    source_dir = tmp / "source"
+    source_dir.mkdir()
+    lines = ["analysis_index\tanalysis_id\tfiltered_file\tsource_genome_build"]
+    for index, (analysis, (build, rows)) in enumerate(analyses.items()):
+        _source(source_dir / f"{analysis}.tsv.gz", rows)
+        lines.append(f"{index}\t{analysis}\t{analysis}.tsv.gz\t{build}")
+    manifest = tmp / "manifest.tsv"
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    store = tmp / "ragged.opengwasdb"
+    declare_scale(manifest)
+    chain = chain or write_two_strand_chain(tmp / "two_strand.chain")
+    args = [
+        "build-ragged-ssf", str(manifest), str(source_dir), str(store),
+        "--admission-record", str(admission_record_for(store)),
+        "--store-id", "cpra", "--release-id", "r1", "--association-coverage", "cis_and_signals",
+        "--allow-unverified-eaf", "--chain-file", str(chain),
+    ]
+    run_ragged_writer(args, genome, tmp / "dbsnp", dbsnp)
+    return store
+
+
+@pytest.fixture(scope="module")
+def ragged(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    tmp = tmp_path_factory.mktemp("ragged")
+    return _build(tmp, genome, {"a": ("hg38", _A), "b": ("hg19", _B)})
+
+
+def test_a_ragged_ssf_build_reads_back_as_cpras_signed_for_alt(
+    ragged: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The builder <-> reader round trip at format 0.4.0. A lifted SNV whose declared REF
+    GRCh38 does not carry, but whose other allele it does, is kept and counted (#540)."""
+    assert len(_A) == 7 and len(_B) == 5  # the fixture holds what it names
+    assert json.loads((ragged / "manifest.json").read_text())["format_version"] == "0.4.0"
+    assert_values(values(ragged), _EXPECTED)
+    assert dropped(ragged) == {"a": {"ref_mismatch": 1}, "b": {"lift_reference_mismatch": 1}}
+    summary = json.loads((admission_record_for(ragged) / "admission.json").read_text("utf-8"))
+    assert [row["lift_reference_changed"] for row in summary["analyses"]] == [0, 1]
+    # A settlement that drops 3:100015 is refused, naming the Analysis and the site as its
+    # source spells it (CONTRIBUTING's fail-loud rule, #540).
+    (tmp_path / "refused").mkdir()
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            "opengwasdb.variants.cpra._change_lifted_references", lambda *_args: None
+        )
+        # `_build` runs the CLI, which reports the refusal it raised.
+        with pytest.raises(
+            AssertionError,
+            match=r"LiftMismatchCarriesAllele\(\"Analysis 'b': source site 3:100015:T:C: 1 ",
+        ):
+            _build(tmp_path / "refused", genome, {"b": ("hg19", _B)})
+        # So is one of a lift collision's sites, which the collision's own settlement
+        # meets first: hg19 1:501 and 1:1001 T/C, code 10 declaring T, both lift to
+        # 1:100011, a C.
+        chain = write_two_strand_chain(tmp_path / "collided.chain")
+        with chain.open("a", encoding="utf-8") as handle:
+            for start, chain_id in ((500, 3), (1_000, 4)):
+                handle.write(
+                    f"chain 900 chr1 {STRAND_CHAIN_SIZE} + {start} {start + 1} "
+                    f"chr1 {STRAND_CHAIN_SIZE} + 100010 100011 {chain_id}\n1\n\n"
+                )
+        collided = [
+            ("1", 501, "T", "C", 0.5, 0.1, 0.2, "10"), ("1", 1_001, "T", "C", 0.5, 0.1, 0.2, "10"),
+        ]
+        (tmp_path / "collided").mkdir()
+        with pytest.raises(
+            AssertionError,
+            match=r"LiftMismatchCarriesAllele\(\"Analysis 'c': source site 1:501:T:C: 2 ",
+        ):
+            _build(tmp_path / "collided", genome, {"b": ("hg19", _B), "c": ("hg19", collided)},
+                   chain=chain)
+
+
+def test_a_ragged_ssf_build_records_each_source_cpra(ragged: Path) -> None:
+    assert source_cpras(ragged) == _SOURCE
+
+
+def test_a_lifted_row_whose_own_source_rsid_dbsnp_places_far_away_is_dropped(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#543: a Ragged SSF build judges each lifted row by the rsid it carries
+    (`LIFT_RSID_CASES`). Two Analyses report hg19 3:20001 T/C: `lifted` as rs9001, which
+    dbSNP places 150,000 bp away, so its row is dropped, and `other` as rs9002, placed
+    49,996 bp away, so its row is kept. A GRCh38 Analysis's rs9001 is never asked, and
+    each lifted row is judged once: one pass of the table for each lifted Analysis."""
+    judged: list[list[str]] = []
+    disagreeing = LiftRsidCheck.disagreeing
+
+    def counted(check: LiftRsidCheck, cpras: Sequence[str], rsids: Sequence[str]) -> Any:
+        judged.append(list(cpras))
+        return disagreeing(check, cpras, rsids)
+
+    monkeypatch.setattr(LiftRsidCheck, "disagreeing", counted)
+    table = lift_rsid_dbsnp(tmp_path / "dbsnp", genome)
+    # The fixture plants what it names (the cases' own placements are asserted by
+    # `test_a_lifted_site_whose_source_rsid_dbsnp_places_far_away_is_dropped`).
+    assert ByteGenome.open(genome).fetch("3", 20_000, 20_001) == "T"
+    lifted = [(
+        "3", p, "T", "C", 0.2, 0.1, 0.5, "10", rsid if rsid != "." else "",
+    ) for p, rsid, _ in LIFT_RSID_CASES]
+    other = [("3", 20_001, "T", "C", 0.4, 0.1, 0.5, "10", "rs9002")]
+    native = [("1", 20_045, "T", "C", 0.3, 0.1, 0.4, "10", "rs9001")]
+    store = _build(
+        tmp_path, genome,
+        {"lifted": ("hg19", lifted), "other": ("hg19", other), "native": ("hg38", native)},
+        dbsnp=table,
+    )
+    kept = {f"3:{p}:T:C": ("lifted", 2.0, 0.5) for p, _, far in LIFT_RSID_CASES if not far}
+    # One cell each: `lifted`'s row at 3:20001 is gone, `other`'s kept.
+    assert_values(values(store), {
+        **kept, "3:20001:T:C": ("other", 4.0, 0.5), "1:20045:T:C": ("native", 3.0, 0.4),
+    })
+    assert dropped(store) == {"lifted": {"lift_rsid_disagrees": 5}, "other": {}, "native": {}}
+    assert manifest_drops(store) == {"lift_rsid_disagrees": 5}
+    assert sorted(len(cpras) for cpras in judged) == [1, len(LIFT_RSID_CASES)]
+
+
+# ── Ragged BESD ──────────────────────────────────────────────────────────────
+
+#: (chromosome, bp, a1 = the effect allele, a2, `.esi` frequency of a1), with the probe's
+#: (beta, SE) at it.
+_GRCH38 = [
+    # 1:100011 is C: REF C, a1 T ALT. z = 0.2 / 0.1 = 2, EAF 0.7.
+    (("1", 100_011, "T", "C", "0.7"), (0.2, 0.1)),
+    # 1:100009 is G: a1 G is REF, so the row is flipped to ALT A: z = -3, EAF 0.6.
+    (("1", 100_009, "G", "A", "0.4"), (0.3, 0.1)),
+    # A/C at a genome T: neither is REF (allele_not_reference).
+    (("1", 100_003, "A", "C", "0.5"), (0.2, 0.1)),
+    # A substitution sharing its trailing base, at genome CA: the SNV 1:100013:C:T, a1 T
+    # ALT. z = 0.4 / 0.2 = 2, EAF 0.1.
+    (("1", 100_013, "TA", "CA", "0.1"), (0.4, 0.2)),
+]
+
+
+def _file_set(directory: Path, rows: list, ids: list[str] | None = None) -> Path:
+    """A BESD file set of one probe, ``p1``, at ``rows``: ESI row ``i`` named ``ids[i]``,
+    else ``rs{i + 1}``."""
+    directory.mkdir()
+    names = ids or [f"rs{i}" for i in range(1, len(rows) + 1)]
+    write_esi(directory / "test.esi", [
+        {"chr": c, "snp_id": name, "bp": bp, "a1": a1, "a2": a2, "freq": f}
+        for name, ((c, bp, a1, a2, f), _) in zip(names, rows, strict=True)
+    ])
+    # The probe sits on its rows' chromosome, so an hg19 probe's position lifts too.
+    write_epi(directory / "test.epi", [{"chr": rows[0][0][0], "probe_id": "p1", "bp": 100_000}])
+    write_besd_sparse_3f(
+        directory / "test.besd", 1, [[(i, b, s) for i, (_, (b, s)) in enumerate(rows)]]
+    )
+    return directory / "test"
+
+
+def _build_besd(
+    tmp: Path, genome: Path | None, rows: list, build: str = "hg38",
+    *, ids: list[str] | None = None, dbsnp: Path | None = None,
+) -> Path:
+    tmp.mkdir(exist_ok=True)
+    store = tmp / "besd.opengwasdb"
+    args = [
+        "build-ragged-besd", str(_file_set(tmp / "source", rows, ids)), str(store),
+        "--admission-record", str(admission_record_for(store)),
+        "--store-id", "cpra", "--release-id", "r1", "--association-coverage", "cis",
+        "--source-build", build, "--store-esi-eaf", "--allow-unverified-eaf",
+        "--chain-file", str(write_two_strand_chain(tmp / "two.chain")),
+    ]
+    run_ragged_writer(args, genome, tmp / "dbsnp", dbsnp)
+    return store
+
+
+@pytest.fixture(scope="module")
+def besd(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _build_besd(tmp_path_factory.mktemp("besd"), genome, _GRCH38)
+
+
+def test_a_besd_build_reads_back_as_cpras_signed_for_alt(besd: Path) -> None:
+    """The builder <-> reader round trip at format 0.4.0."""
+    assert len(_GRCH38) == 4  # the fixture holds what it names
+    assert json.loads((besd / "manifest.json").read_text())["format_version"] == "0.4.0"
+    assert_values(values(besd), {
+        "1:100009:G:A": ("p1", -3.0, 0.6),
+        "1:100011:C:T": ("p1", 2.0, 0.7),
+        "1:100013:C:T": ("p1", 2.0, 0.1),
+    })
+    assert source_cpras(besd) == {
+        cpra: cpra for cpra in ("1:100009:G:A", "1:100011:C:T", "1:100013:C:T")
+    }
+
+
+def test_a_lifted_esi_row_whose_rs_name_dbsnp_places_far_away_is_dropped(
+    genome: Path, tmp_path: Path
+) -> None:
+    """#543: a lifted `.esi` row is judged by its own SNP ID (`LIFT_RSID_CASES`), and a
+    dropped row is counted under its probe. A GRCh38 file set's far rs9001 is never asked."""
+    table = lift_rsid_dbsnp(tmp_path / "dbsnp", genome)
+    # The fixture plants what it names (`test_cpra_builds` asserts the table's placements).
+    assert ByteGenome.open(genome).fetch("3", 20_000, 20_001) == "T"
+    rows = [(("3", p, "C", "T", "0.5"), (0.2, 0.1)) for p, _, _ in LIFT_RSID_CASES]
+    store = _build_besd(
+        tmp_path / "lifted", genome, rows, build="hg19",
+        ids=[rsid for _, rsid, _ in LIFT_RSID_CASES], dbsnp=table,
+    )
+    assert_values(values(store), {
+        f"3:{p}:T:C": ("p1", 2.0, 0.5) for p, _, far in LIFT_RSID_CASES if not far
+    })
+    assert dropped(store) == {"p1": {"lift_rsid_disagrees": 5}}
+    assert manifest_drops(store) == {"lift_rsid_disagrees": 5}
+    native = _build_besd(
+        tmp_path / "native", genome, [(("1", 20_045, "C", "T", "0.4"), (0.3, 0.1))],
+        ids=["rs9001"], dbsnp=table,
+    )
+    assert_values(values(native), {"1:20045:T:C": ("p1", 3.0, 0.4)})
+    assert dropped(native) == {"p1": {}}
+    # Two lifted spellings of 3:20001 T/C claim one CPRA: every entry of the group drops
+    # (spec §4.1), the first's far rs9001 notwithstanding; the second, rs9006, is not
+    # in dbSNP, so it is never admitted in the first's place. 3:20005 (rs9002, near) is
+    # kept.
+    collided = _build_besd(
+        tmp_path / "collided", genome, [
+            (("3", 20_001, "C", "T", "0.5"), (0.2, 0.1)),
+            (("3", 20_001, "T", "C", "0.5"), (0.4, 0.1)),
+            (("3", 20_005, "C", "T", "0.5"), (0.2, 0.1)),
+        ], build="hg19", ids=["rs9001", "rs9006", "rs9002"], dbsnp=table,
+    )
+    assert_values(values(collided), {"3:20005:T:C": ("p1", 2.0, 0.5)})
+    assert dropped(collided) == {"p1": {"off_axis": 2}}
+
+
+def test_a_besd_collision_ledger_names_the_ref_second_target_as_cpra(
+    genome: Path, tmp_path: Path,
+) -> None:
+    # The chain puts 501 and 1001 at 5501, where the Byte Genome has T.
+    prefix = _file_set(tmp_path / "source", [
+        (("1", 501, "C", "T", "0.4"), (0.2, 0.1)),
+        (("1", 1_001, "C", "T", "0.6"), (0.2, 0.1)),
+        (("1", 1_501, "G", "T", "0.7"), (0.3, 0.1)),
+    ])
+    write_epi(prefix.with_suffix(".epi"), [{"chr": "1", "probe_id": "p1", "bp": 501}])
+    store = tmp_path / "besd.opengwasdb"
+    build_ragged_from_besd(
+        prefix, store, store_id="cpra", release_id="r1", association_coverage="cis",
+        source_build="hg19", chain_file=write_collision_chain(tmp_path / "collision.chain"),
+        byte_genome=genome, dbsnp=dbsnp_writer_table(tmp_path / "dbsnp", genome),
+    )
+    assert set(values(store)) == {"1:6001:T:G"}
+    assert dropped(store) == {"p1": {"lift_collision": 2}}
+    assert lift_collision_ledger(store) == [
+        "target_cpra\tsource_key\trsid",
+        "1:5501:T:C\t1:501:C:T\trs1",
+        "1:5501:T:C\t1:1001:C:T\trs2",
+    ]
+
+

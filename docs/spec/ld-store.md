@@ -695,7 +695,14 @@ pgen's file name, what its conversion did (`opengwasdb.ld.format.Conversion`: th
 then in the rule's order the counts `records`, `not_passing`, `below_mac_across_all_samples`,
 `universe`, `site_cut`, `male_cut`, `uncovered` (MT's samples with no chrM call; null for Y),
 `incomplete` and `below_mac`, the fileset's `variants` and `samples`, and its effective keep's
-`keep_sha256` and `samples_sha256`); counts and hashes only, never a sample identifier. An
+`keep_sha256` and `samples_sha256`); counts and hashes only, never a sample identifier. A build
+from an X fileset records, by its pgen's name, what its conversion dropped
+(`opengwasdb.ld.format.XDrops`: the `chromosome` `"X"`, the `rule`, the `dropped` count of
+non-PAR variants at which a kept male is heterozygous, `sites_sha256`, the SHA-256 of their IDs
+one per line in the record's order, and `samples_sha256`, the kept samples they were found
+among); an X fileset with no drop record (converted before the rule) is refused, naming the
+file, not recorded as zero drops; validation checks `dropped` is a count and each hash a SHA-256, not
+only the keys. An
 autosome store has no `ploidy`. A zero-variance variant is dropped with no setting to record, and counted in `variants_dropped`. Biallelic records are the conversion's job, so no filter sees a multi-allelic one. There is no call-rate filter: a build refuses an input with any missing call |
 | `variants_dropped` | object | count per reason a variant passing the filters was dropped: at least `zero_variance` (int); before 0.3.0 also `duplicate_reversed_indel` (`docs/spec/build-inputs.md` §6's rule, from the engine's ADR 0072), and from 0.3.0 a build's `ref_mismatch` and `off_sequence`, the records the Byte Genome refuses, or an import's lift losses by their names (ADR 0111) |
 | `n_variants` | int | rows of `variants/` |
@@ -1196,9 +1203,7 @@ ALIDs the count takes 1.6 ms, against 2.4 ms string by string. Fixed-width text 
 exactly, but one 2,000-character indel ALID would make its 16,384-row chunk 131 MB.
 
 One lock guards the cache, so threads sharing a reader keep one copy of a chunk, and the count
-stays the sum of what is kept. `tests/test_store_reads.py` measures what the cache holds each
-time it keeps a chunk or an index, while 16 threads fetch overlapping runs, and holds it to the
-budget. The bound is the cache's, and per opened store, so a process with the five HGDP+1kGP
+stays the sum of what is kept. The bound is the cache's, and per opened store, so a process with the five HGDP+1kGP
 stores open keeps up to 5 × `cache_bytes`. Beside it a reader holds:
 
 - each chromosome's positions and `indptr` arrays it has touched (above);
@@ -1252,7 +1257,7 @@ index and then for the chunks.
   Absent) and a frequency outside (0, 1). A `partner` filled with 0, zarr's default, would
   otherwise read a lost chunk as partner row 0.
 - **Measured on the Test Store, re-sharded** into 512-element inner chunks, 4 to a shard, which
-  reads exactly as the committed one (`tests/test_store_reads.py`). On the × 511 Test Store
+  reads exactly as the committed one. On the × 511 Test Store
   (ogld#16), a 3-variant matrix over HTTP fetched 759 of chr22's 97,699 Near Band bytes, in 2
   requests, a shard's index and then its chunk. In all, opening the store and the matrix took 36
   requests and 44,824 bytes, most of it metadata documents, before ogld#32 and after it alike:
@@ -1437,7 +1442,7 @@ arrays, and not one of the 30 reads a path under `index/`. It holds for a **0.2.
 derived its Partner Rows before opengwas/ogld#72 without `--drop-index` — the derivation removes nothing it is
 not asked to — and for a **0.1.0** store, whose format describes the component but whose rules went
 with it in opengwas/ogld#72. Such a store validates exactly as one without it, and a reader answers exactly as
-it does (`tests/ld/test_far_pairs.py`, `tests/ld/test_proxy_index_removed.py`); a 0.1.0 store with every
+it does; a 0.1.0 store with every
 index chunk lost still passes all 30 and still answers `matrix` and `region`. This is not silent
 damage: no query and no rule this package ships reads an index, so a reader or a validation has
 nothing to get wrong. Two paths do read one, both deliberately: `derive_far_pairs` (§11), for a

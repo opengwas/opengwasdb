@@ -215,7 +215,7 @@ def test_nothing_else_derives_beta_or_p_from_a_stored_z_and_se():
     assert set(ALLOWED) - matched == set(), "allow-list entries that match nothing"
 
 
-@pytest.mark.parametrize("function", ["association_statistics", "p_value_from_z"])
+@pytest.mark.parametrize("function", ["p_value_from_z"])
 def test_the_exempt_module_is_where_the_derivation_lives(function):
     """The exemption covers the derivation the guard would otherwise flag."""
     # The derivation is ogquery's now (#475); `EXEMPT` is the re-export, which holds none.

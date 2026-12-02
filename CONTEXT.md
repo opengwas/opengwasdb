@@ -345,11 +345,11 @@ How many copies of a position each sample carries, from the position alone: dipl
 _Avoid_: ploidy region, sex chromosome mode.
 
 **Ploidy Record**:
-An LD Store's or Genotype Store's `variant_filters.ploidy`: the non-autosomes it holds, its males and females (null when any kept sample's sex is unknown), the male X coding (`"0/2"`), the X PARs, the haploid MAC floor and, for a converted Y or MT fileset, its **Conversion Record**'s counts (`conversions`). An autosomal store has none. Its keys are the `Ploidy` TypedDict (`opengwasdb.ld.format`); `provenance.ploidy` holds it to the chromosomes the store holds, and a **Y Store** or **MT Store** is judged by it (ld-store §7, ADR 0109, decision 8).
+An LD Store's or Genotype Store's `variant_filters.ploidy`: the non-autosomes it holds, its males and females (null when any kept sample's sex is unknown), the male X coding (`"0/2"`), the X PARs, the haploid MAC floor and, for a converted Y or MT fileset, its **Conversion Record**'s counts, and for an X fileset its drop record's (`XDrops`: how many non-PAR sites a heterozygous male made the conversion drop, and hashes of them and of the samples; `conversions`). An autosomal store has none. Its keys are the `Ploidy` TypedDict (`opengwasdb.ld.format`); `provenance.ploidy` holds it to the chromosomes the store holds, and a **Y Store** or **MT Store** is judged by it (ld-store §7, ADR 0109, decision 8).
 _Avoid_: sex record, ploidy metadata.
 
 **Conversion Record**:
-What `opengwasdb ld convert` writes beside a Y or MT fileset, `<prefix>.conversion.json`: the owner's rule and its thresholds, every step's drops (records by count, variants by ID, samples by IID) and the **Effective Keep** with its SHA-256. A build of the fileset copies its counts and hashes, never an IID, into the **Ploidy Record**, and refuses a Y or MT fileset that has none, or one converted for other samples (ADR 0109, decision 13).
+What `opengwasdb ld convert` writes beside a Y or MT fileset, `<prefix>.conversion.json`: the owner's rule and its thresholds, every step's drops (records by count, variants by ID, samples by IID) and the **Effective Keep** with its SHA-256. A build of the fileset copies its counts and hashes, never an IID, into the **Ploidy Record**, and refuses a Y or MT fileset that has none, or one converted for other samples (ADR 0109, decision 13). An X fileset has its own, `<prefix>.x-male-het.json`: the sites dropped for a heterozygous male, each with the males that caused it.
 _Avoid_: conversion log — plink2's logs are not the record.
 
 **Effective Keep**:

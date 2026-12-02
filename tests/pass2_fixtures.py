@@ -1,21 +1,11 @@
 """Two Dense VCF builds whose Pass 2 meets every case a Routing Key can, and their spills.
 
-`tests/golden/pass2_spills.json` holds the spills these builds wrote at
-`39c74f2`, when Pass 2 found each association's row by a binary search over its
-Routing Key's bytes. Running this module writes the file again:
-
-    pixi run -e dev python tests/pass2_fixtures.py
-
-so a test comparing against it checks the integer key join against the search
-it replaced, never the join against itself.
-
 Both builds read the same two GWAS-VCF Analyses on GRCh38. Until #479 they were
 declared hg19 and lifted by a chain that mapped chr2 onto its reverse strand,
 chr3 onto itself and chr5 nowhere; a lift now refuses an indel (ADR 0108 §2),
 and these rows hold indels, so they are given as the GRCh38 rows that lift
 produced: chr2 mirrored and complemented, chr3 unchanged, chr5's unplaced rows
-left out. This golden, written again by `39c74f2`'s code then, is unchanged
-(`hybrid_pass2_fixtures`' lost the chr5 rows' off-reference keys). `two_pass` routes by the
+left out. `two_pass` routes by the
 sources' own union. `single_pass` routes by a
 Variant Reference extracted from the first Analysis alone, so the second
 Analysis's own sites are on no axis.
@@ -23,9 +13,6 @@ Analysis's own sites are on no axis.
 
 from __future__ import annotations
 
-import json
-import sys
-import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -36,8 +23,6 @@ from extraction_fixtures import extract_from_manifest
 
 from opengwasdb.layouts.dense import build_vcf
 from opengwasdb.variants.axis import VariantAxis
-
-GOLDEN = Path(__file__).parent / "golden" / "pass2_spills.json"
 
 #: 300 inserted bases: a Routing Key of more than 300 bytes.
 LONG = "ACGT" * 75
@@ -170,41 +155,3 @@ def build(directory: Path, which: str) -> Path:
 
 def axis(store: Path) -> list[str]:
     return [variant.alid for variant in VariantAxis(store).all()]
-
-
-def pinned(spills: Spills, alids: list[str]) -> dict[str, object]:
-    """What the golden file records of one build: its axis, and each column's
-    spill arrays with their dtypes."""
-    return {
-        "alids": alids,
-        "columns": {
-            str(col): {
-                name: {"dtype": str(array.dtype), "values": array.tolist()}
-                for name, array in arrays.items()
-            }
-            for col, arrays in sorted(spills.items())
-        },
-    }
-
-
-def write_golden(path: Path, builds: tuple[str, ...], build_one, capture, axis_of, pin) -> None:
-    """Build each of ``builds`` with ``build_one`` under ``capture``, and write
-    what ``pin`` records of its spills and axis to ``path``. Both golden files'
-    generators call this with their own build, capture and pin."""
-    golden = {}
-    with tempfile.TemporaryDirectory() as tmp, pytest.MonkeyPatch.context() as patch:
-        for which in builds:
-            with capture(patch) as spills:
-                store = build_one(Path(tmp) / which, which)
-            golden[which] = pin(spills, axis_of(store))
-    path.write_text(json.dumps(golden, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    print(f"wrote {path}")
-
-
-def _write_golden() -> None:
-    write_golden(GOLDEN, BUILDS, build, captured_spills, axis, pinned)
-
-
-if __name__ == "__main__":
-    _write_golden()
-    sys.exit(0)

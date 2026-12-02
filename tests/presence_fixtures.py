@@ -59,7 +59,6 @@ def csr_position(group: zarr.Group, variant: int, analysis: int) -> int:
 #: The `z` group of a Dense release (or a Hybrid's Dense Component), and of a
 #: Ragged one (or a Hybrid's Overflow), relative to that component's Store root.
 DENSE_Z_GROUP = "data.zarr"
-RAGGED_Z_GROUP = "data.zarr/ragged"
 
 
 def float_plane_z(store: Path, group_path: str = DENSE_Z_GROUP) -> zarr.Group:

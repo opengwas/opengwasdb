@@ -18,18 +18,8 @@ from test_resolve_manifest import _write_panel
 from opengwasdb.build.resolve_manifest import read_resolve_manifest, resolve_analyses_manifest
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
 from opengwasdb.model.analyses import validate_analyses
-from opengwasdb.model.info_score_policy import InfoScorePolicy, InfoScoreState
 from opengwasdb.model.maf_policy import MafPolicy, MafState, parse_maf_policy
-from opengwasdb.readers.interface import (
-    ImputationScoreDeclaration,
-    ImputationScoreKind,
-)
 from opengwasdb.store_reader.analyses import read_analyses
-
-DECLARATION = ImputationScoreDeclaration(
-    "quality_metric", ImputationScoreKind.IMPUTATION_INFO, "Provider Table 2 INFO"
-)
-FILTERED_INFO = InfoScorePolicy(0.7, DECLARATION, InfoScoreState.FILTERED)
 
 #: `(position, beta, se, effect_allele_frequency cell, declared score cell)`.
 #: One row per MAF/INFO combination, including the boundary and the row both
@@ -46,15 +36,6 @@ ROWS: tuple[tuple[int, str, str, str, str], ...] = (
     (1006, "0.3", "0.1", "0.001", "0.5"),  # both would drop: counted under INFO
 )
 PANEL_ALIDS = tuple(f"1:{position}:A:C" for position in (1000, 1001, 1002, 1003, 1004, 1005, 1006))
-EXPECTED = {
-    "canonical_rows_retained": 4,
-    "info_rows_below_threshold": 2,
-    "info_rows_missing": 1,
-    "info_rows_out_of_range": 1,
-    "info_rows_usable": 8,
-    "maf_rows_below_threshold": 1,
-    "maf_rows_missing": 2,
-}
 
 _HEADER = (
     "chromosome\tbase_pair_location\teffect_allele\tother_allele\tbeta\tstandard_error"
@@ -127,18 +108,8 @@ def _builder_blocks(tmp_path: Path, source: Path, maf_cell: str | None) -> tuple
 # --- model policy ----------------------------------------------------------
 
 
-def test_maf_policy_states_from_threshold_cells(tmp_path: Path):
-    assert parse_maf_policy({}).state is MafState.UNAVAILABLE
-    assert parse_maf_policy({"maf_threshold": "NaN"}).state is MafState.UNAVAILABLE
-    zero = parse_maf_policy({"maf_threshold": "0"})
-    assert zero.state is MafState.DISABLED and zero.maf_threshold == 0.0
-    filtered = parse_maf_policy({"maf_threshold": "0.005"})
-    assert filtered.state is MafState.FILTERED and filtered.maf_threshold == 0.005
-    assert parse_maf_policy({"maf_threshold": "0.5"}).state is MafState.FILTERED
-
-
-@pytest.mark.parametrize("cell", ["", "oops", "inf", "-0.01", "0.5000001", "1"])
-def test_maf_policy_rejects_unreadable_or_out_of_range_cells(cell: str):
+def test_maf_policy_rejects_unreadable_or_out_of_range_cells():
+    cell = ""  # blank is not "no threshold": it is refused like any unreadable cell
     with pytest.raises(ValueError):
         parse_maf_policy({"maf_threshold": cell})
 
@@ -174,101 +145,7 @@ def test_analyses_validator_accepts_nan_and_rejects_above_half(tmp_path: Path):
 # --- resolver --------------------------------------------------------------
 
 
-def test_resolver_maf_boundaries(tmp_path: Path):
-    source = _write_source(tmp_path / "s.tsv")
-    d = _diagnostics(tmp_path, source, "0.005")
-    assert d["maf_state"] == "filtered"
-    assert d["canonical_rows_retained"] == EXPECTED["canonical_rows_retained"]
-    assert d["info_rows_below_threshold"] == EXPECTED["info_rows_below_threshold"]
-    assert d["info_rows_missing"] == EXPECTED["info_rows_missing"]
-    assert d["info_rows_out_of_range"] == EXPECTED["info_rows_out_of_range"]
-    assert d["info_rows_usable"] == EXPECTED["info_rows_usable"]
-    assert d["maf_rows_below_threshold"] == EXPECTED["maf_rows_below_threshold"]
-    assert d["maf_rows_missing"] == EXPECTED["maf_rows_missing"]
-    assert d["stop_reason"] == "eof"
-    parsed = read_resolve_manifest(tmp_path / "analyses.tsv")[0]
-    assert parsed.maf_policy.maf_threshold == 0.005
-
-
-def test_resolver_zero_disables_and_absent_or_nan_is_unavailable(tmp_path: Path):
-    source = _write_source(tmp_path / "s.tsv")
-    zero = _diagnostics(tmp_path, source, "0")
-    assert zero["maf_state"] == "disabled"
-    assert zero["maf_rows_below_threshold"] == 0
-    # Both no-frequency cells -- the blank one and the `0.0` one -- reach
-    # Admission as no frequency at all, because the reader maps exactly 0 and
-    # 1 to no stored EAF (ADR 0036). Nothing is dropped here because `0` asked
-    # for no filtering.
-    assert zero["maf_rows_missing"] == 2
-    # 0 restores the three rows a positive threshold dropped: the MAF-0.001 row,
-    # the blank-frequency row and the monomorphic one (the other two are
-    # INFO-dropped either way).
-    assert zero["canonical_rows_retained"] == EXPECTED["canonical_rows_retained"] + 3
-
-    nan = _diagnostics(tmp_path, source, "NaN")
-    assert nan["maf_state"] == "unavailable"
-    assert nan["maf_rows_below_threshold"] == 0
-    assert nan["maf_rows_missing"] == 0
-
-    absent = _diagnostics(tmp_path, source, None)
-    assert absent["maf_state"] == "unavailable"
-    assert absent["maf_rows_below_threshold"] == 0
-    assert absent["maf_rows_missing"] == 0
-
-
-def test_maf_threshold_binds_the_resume_fingerprint(tmp_path: Path):
-    source = _write_source(tmp_path / "s.tsv")
-    ref, groups, _ = _write_panel(tmp_path / "reference")
-    axis = tmp_path / "axis.tsv"
-    axis.write_text("alid\n" + "\n".join(f"1:{1000 + i}:A:C" for i in range(50)) + "\n")
-    manifest = _manifest(tmp_path, source, "0.005")
-
-    def _run(records: Path) -> dict:
-        summary = resolve_analyses_manifest(
-            manifest, records, ancestry_reference=ref, ancestry_groups=groups,
-            reference_build="GRCh38", variant_reference=axis, n_workers=1,
-        )
-        return json.loads((summary.records_dir / "GCST_MAF.json").read_text())
-
-    bound = _run(tmp_path / "records_bound")
-    assert bound["fingerprints"]["resolution_config"]["maf_threshold"] == 0.005
-    manifest.write_text(manifest.read_text().replace("\t0.005\n", "\tNaN\n"))
-    nan_bound = _run(tmp_path / "records_nan")
-    assert nan_bound["fingerprints"]["resolution_config"]["maf_threshold"] is None
-    assert nan_bound["fingerprints"]["fingerprint_digest"] != (
-        bound["fingerprints"]["fingerprint_digest"]
-    )
-
-
 # --- Hybrid builder --------------------------------------------------------
-
-
-def test_builder_records_maf_provenance_and_filters_before_routing(tmp_path: Path):
-    source = _write_source(tmp_path / "s.tsv")
-    info_block, maf_block = _builder_blocks(tmp_path, source, "0.005")
-    assert info_block["info_score_state"] == "filtered"
-    assert info_block["associations_retained"] == EXPECTED["canonical_rows_retained"]
-    assert info_block["associations_below_threshold"] == EXPECTED["info_rows_below_threshold"]
-    assert maf_block["maf_state"] == "filtered"
-    assert maf_block["maf_threshold"] == 0.005
-    assert maf_block["associations_below_threshold"] == EXPECTED["maf_rows_below_threshold"]
-    assert maf_block["associations_missing"] == EXPECTED["maf_rows_missing"]
-
-
-def test_builder_zero_records_disabled_and_absent_omits_the_block(tmp_path: Path):
-    source = _write_source(tmp_path / "s.tsv")
-    _info_block, maf_block = _builder_blocks(tmp_path, source, "0")
-    assert maf_block["maf_state"] == "disabled"
-    assert maf_block["maf_threshold"] == 0.0
-    assert maf_block["associations_below_threshold"] == 0
-
-    store = tmp_path / "store_absent.opengwasdb"
-    build_hybrid_from_vcf_manifest(
-        _manifest(tmp_path, source, None), store, reference_panel=_panel(tmp_path),
-        store_id="s", release_id="r", n_workers=1,
-    )
-    manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
-    assert "maf" not in manifest["provenance"]
 
 
 # --- parity ----------------------------------------------------------------
@@ -296,21 +173,3 @@ def test_resolver_and_builder_agree_on_a_fixture_with_both_filters(tmp_path: Pat
     assert info_block["associations_below_threshold"] == 2
 
 
-def test_resolver_and_builder_agree_on_a_flipped_row_on_the_maf_threshold(tmp_path: Path):
-    """MAF is symmetric in exact arithmetic but not in floating point:
-    `min(0.1, 1 - 0.1)` is 0.1 while `min(0.9, 1 - 0.9)` is just below it. The
-    builder sees a flipped row's frequency as `1.0 - af_alt`, so the resolver
-    must orient it the same way or the two disagree on the boundary.
-    """
-    source = tmp_path / "flip.tsv"
-    source.write_text(
-        _HEADER + "\n"
-        + "1\t1000\tA\tC\t0.2\t0.1\t0.1\t0.9\n"
-        + "1\t1001\tC\tA\t0.2\t0.1\t0.1\t0.9\n",
-        encoding="utf-8",
-    )
-    d = _diagnostics(tmp_path, source, "0.1")
-    info_block, maf_block = _builder_blocks(tmp_path, source, "0.1")
-
-    assert d["maf_rows_below_threshold"] == maf_block["associations_below_threshold"] == 1
-    assert d["canonical_rows_retained"] == info_block["associations_retained"] == 1

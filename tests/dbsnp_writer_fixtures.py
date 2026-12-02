@@ -10,7 +10,6 @@ import pysam
 import pytest
 from ogquery.genome import write_byte_genome
 
-from opengwasdb.validation.validate import validate_store
 from opengwasdb.variants.dbsnp import derive_dbsnp_rsids
 from tests.cpra_genome import contig
 
@@ -74,18 +73,6 @@ def study_dbsnp(genome: Path) -> Path:
     if table.exists():
         return table
     return dbsnp_writer_table(directory, genome)
-
-
-def assert_named_axis_validates(store: Path, genome: Path, table: Path) -> None:
-    """Check the writer's exact relation and persisted indexes against both inputs."""
-    result = validate_store(
-        store, byte_genome=genome, dbsnp=table,
-        rules=[
-            "manifest.dbsnp", "variant_table.rsid_integer_index", "variant_table.rsid_alias_index",
-            "variant_table.rsid_dbsnp",
-        ],
-    )
-    assert result.ok and not result.skipped, result.findings
 
 
 def run_ragged_writer(

@@ -1,8 +1,9 @@
 """Ancestry-matched completion (issue 066).
 
 On a mixed store, only Analyses whose Assigned Ancestry matches the applied panel
-are imputed; the rest stay observed-only. On a homogeneous store every Analysis
-matches, so completion is unchanged (no regression).
+are imputed; the rest stay observed-only and declare none of the completion they did
+not get. `derive_impute_analysis_ids` (ADR 0028, issue #108) decides which Analyses a
+panel may impute: an ancestry label it cannot map matches nothing, never everything.
 
 Each trait observes six panel SNPs; the LD block adds a panel-only SNP
 (1:1264620:C:T, in no VCF) as a genuine imputation target — enough observed points
@@ -20,14 +21,18 @@ import io
 from pathlib import Path
 
 import numpy as np
+import pytest
 from test_hybrid_completion import build_over_panel
 
+from opengwasdb.completion.ancestry_filter import (
+    AncestryFilterError,
+    canonical_ancestry,
+    derive_impute_analysis_ids,
+)
 from opengwasdb.completion.ld_panel import PanelSource
 from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
-from opengwasdb.query import query_store
 from opengwasdb.store_reader.analyses import read_analyses
-from opengwasdb.validation import validate_store
 
 
 def _analyses_by_id(store: Path) -> dict[str, dict[str, str]]:
@@ -120,34 +125,6 @@ def _build_source(tmp_path: Path, ancestry: dict[str, str]) -> Path:
     return build_over_panel(tmp_path, manifest, PANEL_ALIDS)
 
 
-def _complete_and_validate(src, tmp_path):
-    dst = tmp_path / "dst.opengwasdb"
-    ld = _make_ld_panel(tmp_path)
-    options = CompletionOptions(min_cor=0.0, thresh=0.9)
-    complete_hybrid_store(src, dst, PanelSource(ld, ancestry="EUR"), options)
-    assert validate_store(dst).ok, validate_store(dst).errors
-    return dst
-
-
-def test_mixed_store_imputes_only_matching_ancestry(tmp_path):
-    src = _build_source(tmp_path, {"trait_eur": "EUR", "trait_eas": "EAS"})
-    dst = _complete_and_validate(src, tmp_path)
-
-    q = query_store(dst)
-    # EUR-assigned analysis gains an imputed cell at the panel target.
-    eur = q.analysis("trait_eur")
-    assert "imputed" in set(eur["association_status"].tolist())
-    # EAS-assigned analysis is untouched: observed-only, no imputed cells.
-    eas = q.analysis("trait_eas")
-    assert set(eas["association_status"].tolist()) == {"observed"}
-
-    # completed_against recorded per Analysis (panel ancestry, or empty), in analyses.tsv.
-    analyses = _analyses_by_id(dst)
-    assert analyses["trait_eur"]["completed_against"] == "EUR"
-    assert analyses["trait_eas"]["completed_against"] == ""
-    assert analyses["trait_eas"]["assigned_ancestry"] == "EAS"  # still recorded
-
-
 def test_an_excluded_analysis_declares_none_of_the_completion_it_did_not_get(tmp_path):
     """The metadata of an ancestry-excluded Analysis must describe its own cells.
 
@@ -181,35 +158,27 @@ def test_an_excluded_analysis_declares_none_of_the_completion_it_did_not_get(tmp
     )
 
 
-def test_homogeneous_eur_store_no_regression(tmp_path):
-    # Same store, both EUR: every analysis matches → both targets imputed.
-    src = _build_source(tmp_path, {"trait_eur": "EUR", "trait_eur2": "EUR"})
-    dst = _complete_and_validate(src, tmp_path)
-
-    q = query_store(dst)
-    for tid in ("trait_eur", "trait_eur2"):
-        assert "imputed" in set(q.analysis(tid)["association_status"].tolist())
-
-    analyses = _analyses_by_id(dst)
-    assert analyses["trait_eur"]["completed_against"] == "EUR"
-    assert analyses["trait_eur2"]["completed_against"] == "EUR"
+# ── which Analyses a panel may impute (ADR 0028, issue #108) ─────────────────
 
 
-def test_mixed_store_imputes_fewer_cells_than_homogeneous(tmp_path):
-    # The ancestry filter must reduce the imputed-cell count vs imputing all.
-    (tmp_path / "mixed").mkdir()
-    (tmp_path / "homo").mkdir()
-    mixed_src = _build_source(tmp_path / "mixed", {"trait_eur": "EUR", "trait_eas": "EAS"})
-    homo_src = _build_source(tmp_path / "homo", {"trait_eur": "EUR", "trait_eas": "EUR"})
-    ld = _make_ld_panel(tmp_path)
+def _ancestry_rows(*pairs: tuple[str, str]) -> list[dict[str, str]]:
+    return [{"analysis_id": aid, "assigned_ancestry": anc} for aid, anc in pairs]
 
-    mixed = complete_hybrid_store(
-        mixed_src, tmp_path / "mixed_dst.opengwasdb", PanelSource(ld, ancestry="EUR"),
-        CompletionOptions(min_cor=0.0, thresh=0.9),
-    )
-    homo = complete_hybrid_store(
-        homo_src, tmp_path / "homo_dst.opengwasdb", PanelSource(ld, ancestry="EUR"),
-        CompletionOptions(min_cor=0.0, thresh=0.9),
-    )
-    assert mixed.n_imputed < homo.n_imputed
-    assert mixed.n_imputed >= 1  # the matching EUR analysis still imputes
+
+def test_an_unmappable_ancestry_label_matches_nothing_rather_than_everything():
+    """"Mixed" is known-but-unroutable (ADR 0028): it is not EUR, and it must
+    not become EUR by failing to normalise."""
+    with pytest.raises(AncestryFilterError):
+        derive_impute_analysis_ids(_ancestry_rows(("a1", "Mixed"), ("a2", "admixed")), "EUR")
+
+
+def test_north_african_is_not_african():
+    """`ancestry.routing`'s substring matching answers AFR here, because
+    `african` precedes `north africa` in its ordered list. Guessing at a
+    cohort's free-text description that way is tolerable; deciding which
+    Analyses an LD panel may impute that way is not -- it would impute a NAF
+    store against the AFR panel and refuse it against its own."""
+    assert canonical_ancestry("North African") == "NAF"
+    assert canonical_ancestry("African") == "AFR"
+    with pytest.raises(AncestryFilterError):
+        derive_impute_analysis_ids(_ancestry_rows(("a1", "North African"),), "AFR")

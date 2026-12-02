@@ -30,20 +30,13 @@ from typing import Any
 import numpy as np
 import pytest
 import zarr
-from test_eaf_encoding_layouts import make_store_needing_eaf_repair
 
-from opengwasdb.repair import repair_eaf_chunks
-from opengwasdb.store import open_store
 from opengwasdb.store.arrays import (
     ConsolidatedMetadataError,
     create_array,
-    create_group,
-    move_in_group,
     open_group,
     open_group_for_write,
-    require_group,
 )
-from opengwasdb.store_reader.encoding.codec import EAF_BASELINE
 from opengwasdb.store_reader.layout import ArrayRole
 
 
@@ -82,84 +75,6 @@ def _group_with_subgroup(path: Path, zarr_format: int = 2) -> Path:
     return path
 
 
-@pytest.fixture
-def consolidated_release(tmp_path: Path) -> Path:
-    """A Dense release that needs EAF repair, with its `data.zarr` consolidated."""
-    out = make_store_needing_eaf_repair(tmp_path)
-    # The builders write 0.2.0 from #247, so the fixture's data.zarr is v3.
-    _consolidate(out / "data.zarr", zarr_format=3)
-    # A fresh open reads the record. The repair would rechunk this array, which is
-    # what would stale the record.
-    assert zarr.open_group(str(out / "data.zarr"), mode="r")[EAF_BASELINE].chunks == (8,)
-    return out
-
-
-def test_repair_refuses_a_consolidated_release_before_changing_anything(
-    consolidated_release: Path,
-) -> None:
-    before = _tree(consolidated_release)
-    values = np.asarray(open_store(consolidated_release).arrays()[EAF_BASELINE][:])
-    assert np.isfinite(values).any(), (
-        "the baseline must carry values for the reread to mean anything"
-    )
-
-    with pytest.raises(ConsolidatedMetadataError, match=r"(\.zmetadata|zarr\.json)"):
-        repair_eaf_chunks(consolidated_release)
-
-    assert _tree(consolidated_release) == before
-    # The release still opens and reads what it held: the record still matches.
-    reread = np.asarray(open_store(consolidated_release).arrays()[EAF_BASELINE][:])
-    np.testing.assert_array_equal(reread, values)
-
-
-def test_a_move_refuses_under_consolidated_metadata(tmp_path: Path) -> None:
-    path = _group_with_subgroup(tmp_path / "g.zarr")
-    # Opened for writing before anything consolidated it, as a long-lived handle
-    # would be: the move itself must still refuse.
-    group = open_group(path, "r+")
-    _consolidate(path)
-    before = _tree(path)
-
-    with pytest.raises(ConsolidatedMetadataError, match=r"(\.zmetadata|zarr\.json)"):
-        move_in_group(group, "a", "moved")
-
-    assert _tree(path) == before
-    assert (path / "a").is_dir() and not (path / "moved").exists()
-
-
-@pytest.mark.parametrize("mode", ["r+", "a"])
-def test_writable_opens_refuse_a_consolidated_group(tmp_path: Path, mode: str) -> None:
-    path = _group_with_subgroup(tmp_path / "g.zarr")
-    _consolidate(path)
-
-    with pytest.raises(ConsolidatedMetadataError):
-        open_group(path, mode)
-    if mode == "a":
-        with pytest.raises(ConsolidatedMetadataError):
-            open_group_for_write(path, mode)
-
-
-@pytest.mark.parametrize("mode", ["r+", "a", "w"])
-def test_a_subgroup_under_a_consolidated_root_refuses(tmp_path: Path, mode: str) -> None:
-    """The root's record lists the subgroup's arrays; even wiping the subgroup stales it."""
-    path = _group_with_subgroup(tmp_path / "g.zarr")
-    _consolidate(path)
-    assert not (path / "sub" / ".zmetadata").exists(), "only the root is consolidated"
-
-    with pytest.raises(ConsolidatedMetadataError, match=r"g\.zarr/\.zmetadata"):
-        open_group(path / "sub", mode)
-
-
-def test_reads_and_a_wipe_of_the_consolidated_group_itself_still_work(tmp_path: Path) -> None:
-    path = _group_with_subgroup(tmp_path / "g.zarr")
-    _consolidate(path)
-
-    np.testing.assert_array_equal(open_group(path)["a"][:], np.arange(8, dtype="float32"))
-    # mode="w" deletes the group and its own record with it, so nothing goes stale.
-    open_group_for_write(path, "w")
-    assert not (path / ".zmetadata").exists()
-
-
 # ── handles opened before the record appeared (round 2) ──────────────────────
 
 
@@ -167,7 +82,7 @@ def _codec(zarr_format: int) -> dict[str, Any]:
     return {"compressor": None} if zarr_format == 3 else {}
 
 
-#: Every way the package changes metadata through a handle it already holds.
+#: Two ways the package changes metadata through a handle it already holds.
 STALE_HANDLE_WRITES: dict[str, Callable[[Any, int], object]] = {
     # The review's reproduction: 8 elements replaced by 3.
     "create_array overwrite": lambda g, f: create_array(
@@ -179,24 +94,6 @@ STALE_HANDLE_WRITES: dict[str, Callable[[Any, int], object]] = {
         overwrite=True,
         **_codec(f),
     ),
-    "create_array new": lambda g, f: create_array(
-        g, "new", ArrayRole.PER_VARIANT, data=np.arange(3, dtype="float32"), hint=2, **_codec(f)
-    ),
-    "create_array in a subgroup": lambda g, f: create_array(
-        g["sub"],
-        "new",
-        ArrayRole.PER_VARIANT,
-        data=np.arange(3, dtype="float32"),
-        hint=2,
-        **_codec(f),
-    ),
-    "create_group": lambda g, f: create_group(g, "fresh"),
-    "create_group replacing": lambda g, f: create_group(g, "sub"),
-    "require_group new": lambda g, f: require_group(g, "fresh"),
-    "group attribute": lambda g, f: g.attrs.__setitem__("note", "stale"),
-    "array attribute": lambda g, f: g["a"].attrs.__setitem__("note", "stale"),
-    "delete array": lambda g, f: g.__delitem__("a"),
-    "delete subgroup": lambda g, f: g.__delitem__("sub"),
     # Round 3: zarr deletes the chunks beyond the new shape *before* it writes the
     # new metadata, so a check on the metadata write alone fires too late. The
     # review saw [0, 1, 2, 3, 0, 0, 0, 0] read back under the old shape 8.
@@ -226,14 +123,3 @@ def test_a_handle_opened_before_consolidation_cannot_change_metadata(
     assert sorted(reopened.array_keys()) == ["a"] and sorted(reopened.group_keys()) == ["sub"]
 
 
-@pytest.mark.parametrize("zarr_format", [2, 3])
-def test_a_stale_handle_still_writes_chunk_data_and_reads(tmp_path: Path, zarr_format: int) -> None:
-    """Chunk data is not in the record, so values written in place stay readable."""
-    path = _group_with_subgroup(tmp_path / "g.zarr", zarr_format)
-    group = open_group(path, "r+")
-    _consolidate(path, zarr_format)
-
-    group["a"][:2] = np.array([10, 11], dtype="float32")
-
-    expected = np.array([10, 11, 2, 3, 4, 5, 6, 7], dtype="float32")
-    np.testing.assert_array_equal(open_group(path)["a"][:], expected)

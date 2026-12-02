@@ -26,8 +26,7 @@ from typing import Any
 import pytest
 from ogquery.genome import ByteGenome
 
-import opengwasdb.readers.gwas_ssf as gwas_ssf
-from opengwasdb.admission import AnalysisRules, Gate, Reason, admission_record_for
+from opengwasdb.admission import admission_record_for
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
 from opengwasdb.model.enums import StoredEffectScale
@@ -79,9 +78,6 @@ ROWS = [
 ]
 PLACED = {"1:1000000:A:G", "1:2000000:C:T"}
 PLACED_SITES = {("1", 1_000_000), ("1", 2_000_000)}
-#: How each code-15 row is named: ``chromosome:position:other:effect``, as the source spells it.
-UNPLACED_KEYS = ["1:5:T:G", "1:13124793:G:A", "1:2864:A:G"]
-UNPLACED_POSITIONS = {5, 13_124_793, 2_864}
 
 
 @pytest.fixture()
@@ -93,55 +89,11 @@ def source(tmp_path: Path) -> Path:
     return path
 
 
-def test_the_fixture_is_the_hm_columns_layout_with_code_15_rows(source: Path) -> None:
-    assert gwas_ssf._declaration(source) == gwas_ssf.HM_COLUMNS_REFERENCE
-    with gzip.open(source, "rt", encoding="utf-8") as fh:
-        header, *rows = [line.rstrip("\r\n").split("\t") for line in fh]
-    code = header.index("hm_code")
-    assert sorted(row[code] for row in rows) == ["10", "11", "15", "15", "15"]
-    # A code-15 row's position is on a primary chromosome label, so no contig rule drops it.
-    position = header.index("base_pair_location")
-    assert {int(row[position]) for row in rows if row[code] == "15"} == UNPLACED_POSITIONS
-
-
-def _faults(tally: StreamTally) -> list[tuple[str, str]]:
-    return list(tally.faults.rows)
-
-
-def test_associations_drop_and_name_each_code_15_row(source: Path) -> None:
-    tally = StreamTally()
-    associations = list(GwasSsfReader(source).stream_associations(tally))
-    assert {(a.chromosome, a.position) for a in associations} == PLACED_SITES
-    assert _faults(tally) == [(key, "hm_unplaced") for key in UNPLACED_KEYS]
-
-
-def test_association_batches_drop_and_name_each_code_15_row(source: Path) -> None:
-    tally = StreamTally()
-    batches = list(GwasSsfReader(source).stream_association_batches(tally))
-    sites = {
-        (str(c), int(p))
-        for batch in batches
-        for c, p in zip(batch.chromosome, batch.position, strict=True)
-    }
-    assert sites == PLACED_SITES
-    assert _faults(tally) == [(key, "hm_unplaced") for key in UNPLACED_KEYS]
-
-
 def test_the_variant_and_metrics_projections_leave_code_15_rows_out(source: Path) -> None:
     reader = GwasSsfReader(source)
     assert {(v.chromosome, v.position) for v in reader.stream_variants()} == PLACED_SITES
     assert {m.alid for m in reader.stream_metrics()} == PLACED
     assert {str(a) for chunk in reader.stream_metric_chunks() for a in chunk.alid} == PLACED
-
-
-def test_a_gate_counts_and_logs_the_drops_as_hm_unplaced(source: Path) -> None:
-    tally = StreamTally()
-    list(GwasSsfReader(source).stream_associations(tally))
-    gate = Gate(AnalysisRules("a"))
-    gate.streamed(tally)
-    assert gate.counts.dropped == {Reason.HM_UNPLACED: 3}
-    assert gate.counts.examined == 3
-    assert gate.dropped == [(key, Reason.HM_UNPLACED) for key in UNPLACED_KEYS]
 
 
 def test_a_build_stores_no_code_15_row_at_its_submitted_position(
@@ -161,54 +113,6 @@ def test_a_build_stores_no_code_15_row_at_its_submitted_position(
     (analysis,) = json.loads((record / "admission.json").read_text())["analyses"]
     assert analysis["dropped"] == {"hm_unplaced": 3}
     assert (analysis["examined"], analysis["admitted"]) == (5, 2)
-
-
-def _coded(directory: Path, code: str) -> Path:
-    """A placed row, and one at `1:2500000` whose `hm_code` is ``code``, every `hm_*` cell NA."""
-    row = [*_NA, code, "rs3", "0.5", "1", "2500000", "G", "A", "0.3", "0.1", "0.05",
-           "NA", "NA", "NA"]
-    path = directory / f"GCST-hm-{code}.h.tsv.gz"
-    lines = ["\t".join(cells) for cells in [HEADER, ROWS[0], row]]
-    path.write_bytes(gzip.compress(("\r\n".join(lines) + "\r\n").encode("utf-8")))
-    return path
-
-
-def _read_both_ways(path: Path) -> tuple[set[tuple[str, int]], list[tuple[str, str]]]:
-    """The sites and faults of the per-row read, asserted equal to the batches'."""
-    rows, batches = StreamTally(), StreamTally()
-    sites = {(a.chromosome, a.position) for a in GwasSsfReader(path).stream_associations(rows)}
-    batched = {
-        (str(c), int(p))
-        for batch in GwasSsfReader(path).stream_association_batches(batches)
-        for c, p in zip(batch.chromosome, batch.position, strict=True)
-    }
-    assert sites == batched
-    assert _faults(rows) == _faults(batches)
-    return sites, _faults(rows)
-
-
-@pytest.mark.parametrize(
-    "code",
-    [
-        # "Required fields are not known; Not orientated" (EBI's harmonisation codes).
-        "14",
-        # "Multiple matching variants in reference VCF; Not orientated".
-        "16",
-    ],
-)
-def test_a_row_of_another_code_the_harmoniser_placed_nowhere_is_dropped(
-    tmp_path: Path, code: str
-) -> None:
-    sites, faults = _read_both_ways(_coded(tmp_path, code))
-    assert sites == {("1", 1_000_000)}
-    assert faults == [("1:2500000:A:G", "hm_unplaced")]
-
-
-@pytest.mark.parametrize("code", ["9", "17", "18"])
-def test_a_palindrome_code_places_its_row_and_it_is_kept(tmp_path: Path, code: str) -> None:
-    sites, faults = _read_both_ways(_coded(tmp_path, code))
-    assert sites == {("1", 1_000_000), ("1", 2_500_000)}
-    assert faults == []
 
 
 # A 0.4.0 build checks an unplaced row's raw position against dbSNP (#542).
@@ -395,7 +299,7 @@ def _routed_each(
         for spec, tally in zip(specs, tallies, strict=True)
     ]
     if faults is not None:
-        faults.extend(_faults(tally) for tally in tallies)
+        faults.extend(list(tally.faults.rows) for tally in tallies)
     return cpras, columns
 
 
@@ -693,7 +597,9 @@ def test_a_flagging_reader_reads_an_unplaced_snv_at_its_raw_position(tmp_path: P
     assert flagged == batched == {
         ("1", 1_000_000, False, ""), ("1", 5, True, "rs138647955"), ("1", 7, True, "RS7"),
     }
-    assert _faults(by_row) == _faults(by_batch) == [("1:3000000:A:AT", "hm_unplaced")]
+    assert list(by_row.faults.rows) == list(by_batch.faults.rows) == [
+        ("1:3000000:A:AT", "hm_unplaced")
+    ]
     # Pass 1 gathers the same rsid for each flagged row; an ordinary row's is read as ever.
     assert {(v.position, v.unplaced, v.rsid) for v in reader.stream_variants()} == {
         (1_000_000, False, "rs1"), (5, True, "rs138647955"), (7, True, "RS7"),

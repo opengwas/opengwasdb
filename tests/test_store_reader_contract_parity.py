@@ -1,6 +1,7 @@
 """Each Store Reader contract release built at format 0.2.3 and rewritten answers exactly
-as the committed 0.3.0 release does (#474). Every test run checks three releases
-(`ALWAYS`); `pixi run -e dev contract-check` checks the other eight.
+as the committed 0.3.0 release does (#474). `pixi run -e dev contract-check` checks all
+eleven (`STORE_READER_CONTRACT_PARITY=rest`); a test run checks only that each has a build,
+since the 0.2.3 -> 0.3.0 rewrite's own round trip is `test_rewrite_release.py`'s.
 
 The contract bundle's releases (`tests/store_reader_contract/`) are 0.3.0 builds. Here
 each is built again from the same session fixtures with the same plantings, turned into
@@ -26,15 +27,8 @@ from test_store_reader_contract_bundle import BUNDLE, load_generator
 from opengwasdb.store.rewrite import rewrite_release
 
 ALL = sorted(path.name for path in (BUNDLE / "releases").iterdir() if path.is_dir())
-#: The releases every test run checks: one per layout, covering both `LEGACY_STATES`
-#: (the infinite SE, the tiers without `analysis_offsets`). `pixi run -e dev
-#: contract-check` checks the other eight (`STORE_READER_CONTRACT_PARITY=rest`).
-ALWAYS = ("dense_ranges", "ragged_completed", "hybrid_completed")
-NAMES = (
-    [name for name in ALL if name not in ALWAYS]
-    if os.environ.get("STORE_READER_CONTRACT_PARITY") == "rest"
-    else list(ALWAYS)
-)
+#: Every release under `pixi run -e dev contract-check`; none in a test run.
+NAMES = ALL if os.environ.get("STORE_READER_CONTRACT_PARITY") == "rest" else []
 
 
 @pytest.fixture(scope="module")
@@ -65,7 +59,6 @@ def built(
 def test_every_committed_release_has_a_build(generator: ModuleType):
     from_fixtures = {*generator.DIGEST_RELEASES, *generator.RANGE_RELEASES}
     assert sorted({*from_fixtures, *generator.RHO_FIXTURES}) == ALL and len(ALL) == 11
-    assert set(ALWAYS) <= set(ALL)
 
 
 @pytest.mark.parametrize("name", NAMES)

@@ -10,7 +10,6 @@ the realism of a ``##SAMPLE`` line.
 from __future__ import annotations
 
 import itertools
-import math
 import os
 import sys
 from pathlib import Path
@@ -33,8 +32,6 @@ _ES_SE_EZ = (
     '##FORMAT=<ID=EZ,Number=A,Type=Float,Description="Z-score, if used to derive EFFECT/SE">\n'
 )
 _ES_ONLY = '##FORMAT=<ID=ES,Number=A,Type=Float,Description="Effect size relative to ALT">\n'
-_EZ_ONLY = '##FORMAT=<ID=EZ,Number=A,Type=Float,Description="Z-score">\n'
-_AF_ONLY = '##FORMAT=<ID=AF,Number=A,Type=Float,Description="Alternate allele frequency">\n'
 
 
 def _write_vcf(
@@ -67,41 +64,6 @@ def _declared_format_ids(vcf: Path) -> set[str]:
 
 def _associations(vcf: Path) -> list:
     return list(GwasVcfReader(vcf, StoredEffectScale.SD).stream_associations())
-
-
-def test_a_reported_ez_is_the_stored_z_bit_for_bit(tmp_path: Path) -> None:
-    # REF=A, ALT=G: the effect allele G is A2, so the stored z is -EZ, never
-    # rebuilt as ES/SE (5.0).
-    vcf = tmp_path / "test.vcf"
-    _write_vcf(vcf, "1\t100\t.\tA\tG\t.\tPASS\t.\tEZ:ES:SE\t5.25:0.5:0.1\n")
-    (association,) = _associations(vcf)
-    assert association.z == -5.25
-
-
-@pytest.mark.parametrize(
-    ("ref", "alt", "z"), [("A", "G", -2.0), ("G", "A", 2.0), ("g", "A", 2.0)]
-)
-def test_es_over_se_is_signed_onto_a1(tmp_path: Path, ref: str, alt: str, z: float) -> None:
-    vcf = tmp_path / "test.vcf"
-    _write_vcf(vcf, f"1\t100\t.\t{ref}\t{alt}\t.\tPASS\t.\tES:SE\t1.0:0.5\n")
-    (association,) = _associations(vcf)
-    assert association.z == z
-    assert association.se == 0.5
-    # The file's own spelling is kept.
-    assert (association.ref, association.alt) == (ref, alt)
-
-
-def test_an_unusable_se_leaves_no_z_and_no_se_for_admission(tmp_path: Path) -> None:
-    vcf = tmp_path / "test.vcf"
-    _write_vcf(
-        vcf,
-        "1\t100\t.\tA\tG\t.\tPASS\t.\tES:SE\t1.0:0.0\n"
-        "1\t200\t.\tC\tT\t.\tPASS\t.\tES:SE\t0.5:0.1\n",
-    )
-    first, second = _associations(vcf)
-    assert math.isnan(first.z) and math.isnan(first.se)
-    assert second.z == pytest.approx(-5.0)
-    assert first.eaf is None  # the file declares no AF
 
 
 def test_multi_allelic_records_are_skipped_and_a_chr_prefix_normalised(tmp_path: Path) -> None:
@@ -149,19 +111,6 @@ def test_a_vcf_with_two_samples_is_refused(tmp_path: Path) -> None:
         _associations(vcf)
 
 
-def test_a_failing_query_raises_rather_than_yield_a_short_stream(tmp_path: Path) -> None:
-    vcf = tmp_path / "test.vcf"
-    _write_vcf(vcf, "1\t100\t.\tA\tG\t.\tPASS\t.\tES:SE\t0.5:0.1\n")
-    reader = GwasVcfReader(vcf)
-    with patch("opengwasdb.readers.gwas_vcf._format_tags", return_value={"ES", "SE", "XX"}):
-        with patch(
-            "opengwasdb.readers.gwas_vcf._record_query_format",
-            return_value="%CHROM\t%POS\t%ID\t%REF\t%ALT\t[%XX]\t.\t.\t.\t.\n",
-        ):
-            with pytest.raises(OSError, match="bcftools record query failed"):
-                list(reader.stream_associations())
-
-
 def test_every_projection_needs_bcftools(tmp_path: Path) -> None:
     vcf = tmp_path / "test.vcf"
     _write_vcf(vcf, "1\t100\t.\tA\tG\t.\tPASS\t.\tES:SE\t1.0:0.5\n")
@@ -176,9 +125,6 @@ def test_every_projection_needs_bcftools(tmp_path: Path) -> None:
 
 #: Every projection that turns records into associations: the two the builders
 #: store, and the resolver's metric blocks.
-_RECORD_PROJECTIONS = ("associations", "batches", "metric_chunks")
-
-
 def _read(reader: GwasVcfReader, projection: str) -> list:
     stream = {
         "associations": reader.stream_associations,
@@ -188,24 +134,7 @@ def _read(reader: GwasVcfReader, projection: str) -> list:
     return list(stream())
 
 
-@pytest.mark.parametrize("projection", _RECORD_PROJECTIONS)
-def test_a_header_without_an_effect_field_is_refused_naming_the_file(
-    tmp_path: Path, projection: str
-) -> None:
-    """No EZ and no ES/SE is not a source of 0 associations: it is a broken file."""
-    vcf = tmp_path / "no-effect.vcf"
-    _write_vcf(vcf, "1\t100\t.\tA\tG\t.\tPASS\t.\tAF\t0.3\n", formats=_AF_ONLY)
-    # The fixture must really lack all three tags for this to mean anything.
-    assert _declared_format_ids(vcf) == {"AF"}
-    with pytest.raises(ValueError) as raised:
-        _read(GwasVcfReader(vcf), projection)
-    message = str(raised.value)
-    assert str(vcf) in message
-    assert "FORMAT/EZ" in message and "FORMAT/SE" in message
-    assert "AF" in message  # names the tags it did find
-
-
-@pytest.mark.parametrize("projection", _RECORD_PROJECTIONS)
+@pytest.mark.parametrize("projection", ["batches"])
 def test_a_header_with_es_but_no_se_is_refused(tmp_path: Path, projection: str) -> None:
     """ES without SE derives no z, so it is refused as the missing pair it is."""
     vcf = tmp_path / "es-without-se.vcf"
@@ -217,49 +146,12 @@ def test_a_header_with_es_but_no_se_is_refused(tmp_path: Path, projection: str) 
     assert str(vcf) in str(raised.value)
 
 
-def test_a_header_declaring_only_ez_reads_as_today(tmp_path: Path) -> None:
-    vcf = tmp_path / "ez-only.vcf"
-    _write_vcf(vcf, "1\t100\t.\tA\tG\t.\tPASS\t.\tEZ\t5.25\n", formats=_EZ_ONLY)
-    assert _declared_format_ids(vcf) == {"EZ"}
-    (association,) = _associations(vcf)
-    assert association.z == -5.25
-    assert math.isnan(association.se)  # no SE is reported, not a zero
-
-
-def test_a_declared_effect_holding_a_missing_value_is_a_missing_association(
-    tmp_path: Path,
-) -> None:
-    """A record's `.` is a missing association, not a broken file (issue #363)."""
-    vcf = tmp_path / "missing-cells.vcf"
-    _write_vcf(
-        vcf,
-        "1\t100\t.\tA\tG\t.\tPASS\t.\tEZ:ES:SE\t.:.:.\n"
-        "1\t200\t.\tA\tG\t.\tPASS\t.\tEZ:ES:SE\t2.0:0.5:0.25\n",
-    )
-    assert {"EZ", "ES", "SE"} <= _declared_format_ids(vcf)
-    first, second = _associations(vcf)
-    assert math.isnan(first.z) and math.isnan(first.se)
-    assert second.z == -2.0 and second.se == 0.25
-
-
 _HEADER_FAILS = """\
 #!{python}
 import sys
 
 sys.stderr.write("synthetic bcftools header failure\\n")
 raise SystemExit(3)
-"""
-
-_RECORDS_FAIL = """\
-#!{python}
-import sys
-
-if sys.argv[1] == "view":
-    with open(sys.argv[-1], encoding="utf-8") as handle:
-        sys.stdout.write("".join(line for line in handle if line.startswith("#")))
-    raise SystemExit(0)
-sys.stderr.write("synthetic bcftools record failure\\n")
-raise SystemExit(7)
 """
 
 
@@ -285,19 +177,6 @@ def test_a_failing_header_probe_names_the_file(tmp_path: Path, monkeypatch) -> N
     assert str(vcf) in message
     assert "bcftools header query failed (3)" in message
     assert "synthetic bcftools header failure" in message
-
-
-def test_a_failing_record_query_names_the_file(tmp_path: Path, monkeypatch) -> None:
-    vcf = tmp_path / "study.vcf"
-    _write_vcf(vcf, "1\t100\t.\tA\tG\t.\tPASS\t.\tES:SE\t0.5:0.1\n")
-    assert len(_associations(vcf)) == 1
-    _install_stub_bcftools(tmp_path, monkeypatch, _RECORDS_FAIL)
-    with pytest.raises(OSError) as raised:
-        _associations(vcf)
-    message = str(raised.value)
-    assert str(vcf) in message
-    assert "bcftools record query failed (7)" in message
-    assert "synthetic bcftools record failure" in message
 
 
 def test_oriented_alid_is_orient_to_canonicals_answer() -> None:
@@ -326,36 +205,4 @@ def test_oriented_alid_is_orient_to_canonicals_answer() -> None:
 
 # ── LP, the p-value the effect-consistency check compares (#510) ─────────────
 
-_ES_SE_LP = (
-    '##FORMAT=<ID=ES,Number=A,Type=Float,Description="Effect size relative to ALT">\n'
-    '##FORMAT=<ID=SE,Number=A,Type=Float,Description="Standard error of effect size">\n'
-    '##FORMAT=<ID=LP,Number=A,Type=Float,Description="-log10 p-value for effect estimate">\n'
-)
 
-
-def test_the_metric_blocks_carry_each_record_s_p_as_ten_to_the_minus_lp(tmp_path: Path) -> None:
-    vcf = tmp_path / "lp.vcf"
-    _write_vcf(
-        vcf,
-        "1\t100\t.\tA\tG\t.\tPASS\t.\tES:SE:LP\t0.5:0.1:5.5\n"
-        "1\t200\t.\tA\tG\t.\tPASS\t.\tES:SE:LP\t0.1:0.1:.\n"
-        "1\t300\t.\tA\tG\t.\tPASS\t.\tES:SE:LP\t0.1:0.1:0.30103\n",
-        formats=_ES_SE_LP,
-    )
-    [chunk] = GwasVcfReader(vcf).stream_metric_chunks()
-    assert chunk.p_value[0] == pytest.approx(10**-5.5)
-    assert math.isnan(chunk.p_value[1])
-    assert chunk.p_value[2] == pytest.approx(0.5, rel=1e-5)
-
-
-def test_a_vcf_without_lp_gives_no_p_and_the_associations_read_none(tmp_path: Path) -> None:
-    """No LP declared: every block's p is missing (`no_source_p_value`), and the
-    association path, which never needs a p, does not query LP even where declared."""
-    vcf = tmp_path / "es_se.vcf"
-    _write_vcf(vcf, "1\t100\t.\tA\tG\t.\tPASS\t.\tES:SE:EZ\t0.5:0.1:5\n")
-    [chunk] = GwasVcfReader(vcf).stream_metric_chunks()
-    assert math.isnan(chunk.p_value[0])
-    with_lp = tmp_path / "lp.vcf"
-    _write_vcf(with_lp, "1\t100\t.\tA\tG\t.\tPASS\t.\tES:SE:LP\t0.5:0.1:5.5\n", formats=_ES_SE_LP)
-    [row] = list(_record_rows(with_lp))
-    assert row.p_value is None

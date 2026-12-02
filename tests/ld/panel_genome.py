@@ -8,8 +8,9 @@ reach a base no record names is `off_sequence`, as it is at a gap in GRCh38. Whe
 disagree on a base, the shorter REF is written and the other record's REF is not the genome's,
 as it would not be on GRCh38.
 
-`genome_for` caches by the pvars' bytes, so the Test Panel's genome is written once a session and
-a test that rewrites a pvar gets its own. Its digest is not GRCh38's, which no test needs.
+`genome_for` caches by the records the pvars place, so the Test Panel's genome is written once a
+session, a test that rewrites a pvar's other columns shares the genome of the records it keeps,
+and one that moves or rewrites a REF gets its own. Its digest is not GRCh38's, which no test needs.
 `with_base` writes a copy with one base changed, for a record the genome must not carry.
 
 On the IEU node the Test Panel's CPRAs against the installed GRCh38 Byte Genome equal those
@@ -96,13 +97,12 @@ def write_genome(path: Path, placed: Sequence[tuple[str, int, str]]) -> Path:
 
 
 def genome_for(pgens: Sequence[Path]) -> Path:
-    """The Byte Genome the pvars of `pgens` imply, written once per distinct set of pvars."""
-    digest = hashlib.sha256()
-    for pgen in pgens:
-        digest.update(_pvar_of(pgen).read_bytes())
-    key = digest.hexdigest()
+    """The Byte Genome the pvars of `pgens` imply, written once per distinct set of records: a
+    genome is its records' REFs alone, so pvars that differ only in other columns share one."""
+    placed = records(pgens)
+    key = hashlib.sha256(repr(sorted(placed)).encode()).hexdigest()
     if key not in _MADE:
-        _MADE[key] = write_genome(_DIRECTORY / f"{key}.bytes", records(pgens))
+        _MADE[key] = write_genome(_DIRECTORY / f"{key}.bytes", placed)
     return _MADE[key]
 
 

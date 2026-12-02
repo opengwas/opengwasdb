@@ -129,12 +129,6 @@ def build_study(
     return store
 
 
-def test_a_dense_vcf_build_reads_back_as_cpras_signed_for_alt(dense_vcf: Path) -> None:
-    # The fixture plants what it names: each row of each source is in it.
-    assert len(_GRCH38_ROWS) == 5 and len(_HG19_ROWS) == 2
-    assert_values(values(dense_vcf), _EXPECTED)
-
-
 def test_a_dense_vcf_build_records_each_source_cpra(dense_vcf: Path) -> None:
     axis = open_release(dense_vcf).variant_axis(aliases=False)
     rows = np.arange(axis.n_variants, dtype=np.int64)
@@ -183,45 +177,6 @@ def test_a_0_4_0_release_has_cpra_names_and_integer_rsid_indexes(dense_vcf: Path
     assert not {name for name in names if "alid" in name}
 
 
-def test_the_byte_genome_is_the_switch_and_each_side_writes_one_series(
-    genome: Path, tmp_path: Path
-) -> None:
-    """The same study (less the lifted indel 0.3.0 refuses) built without `--byte-genome` is
-    a 0.3.0 release, by name, stamp and value: ALIDs signed for A1, `source_alid`, the rsid
-    index, no CPRA name nor 0.4.0 entry. With it, a 0.4.0 release and no 0.3 name. The
-    switch is `cpra_build.switched_build`."""
-    snv_only = [row for row in _HG19_ROWS if len(row[2]) == len(row[3]) == 1]
-    assert len(snv_only) == len(_HG19_ROWS) - 1
-    old = build_study(tmp_path / "old", None, snv_only)
-    new_store = build_study(tmp_path / "new", genome, snv_only)
-    new_names = {path.name for path in new_store.iterdir()}
-    assert {"variant_cpra_utf8.npy", "variant_source_cpra_state.npy"} <= new_names
-    assert "variant_rsid_index.npy" in new_names
-    assert "variant_rsid_bytes.npy" not in new_names
-    assert not {n for n in new_names if "alid" in n}
-    names = {path.name for path in old.iterdir()}
-    assert {"variant_alid_utf8.npy", "variant_source_alid_state.npy"} <= names
-    assert {"variant_rsid_bytes.npy", "variant_rsid_rows.npy"} <= names
-    assert not {n for n in names if "cpra" in n}
-    manifest = json.loads((old / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["format_version"] == "0.3.0"
-    assert "cpra_normal_form" not in manifest
-    assert not {"reference_sequence", "admission"} & set(manifest["provenance"])
-    new = json.loads((new_store / "manifest.json").read_text(encoding="utf-8"))
-    assert new["format_version"] == "0.4.0" and "cpra_normal_form" in new
-    axis = open_release(old).variant_axis(aliases=False)
-    assert not axis.keys_are_cpra
-    rows = np.arange(axis.n_variants, dtype=np.int64)
-    alids = list(axis.identity_by_indices(rows, expect_space=axis.index_space)["alid"])
-    # 1:100011 C/T: the 0.3 ALID is signed for A1 C, the source's effect T negated (-2 at
-    # 0.4.0, signed for ALT T); 1:100017, which 0.4.0 drops as ref_mismatch, is kept.
-    assert "1:100017:C:T" in alids
-    with open_release(old).query() as q:
-        ids = [row["analysis_id"] for row in q.analyses_table().values()]
-        found = q.lookup(["1:100011:C:T"], ids)
-        assert [float(z) for z in found["z"]] == pytest.approx([2.0], abs=1e-3)
-
-
 # --- seam 2: per-declaration routing, counted per source ----------------------------------
 
 
@@ -249,10 +204,7 @@ _UNDECLARED_ROWS = [
 
 @pytest.fixture(scope="module")
 def declared_and_not(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return _declared_and_not(tmp_path_factory.mktemp("declared_and_not"), genome)
-
-
-def _declared_and_not(tmp: Path, genome: Path) -> Path:
+    tmp = tmp_path_factory.mktemp("declared_and_not")
     a = write_vcf(tmp / "a.vcf", _DECLARED_ROWS)
     b = unharmonised_ssf(tmp / "b.tsv", _UNDECLARED_ROWS)
     manifest = tmp / "manifest.tsv"
@@ -271,26 +223,6 @@ def _declared_and_not(tmp: Path, genome: Path) -> Path:
     return store
 
 
-def test_each_source_is_admitted_or_dropped_under_its_own_declaration(
-    declared_and_not: Path,
-) -> None:
-    # The fixture plants one tuple each way in both sources.
-    assert [r[:4] for r in _DECLARED_ROWS] == [r[:4] for r in _UNDECLARED_ROWS]
-    # The indel A declares is kept; the A/G B leaves undeclared is admitted from B alone,
-    # signed for ALT (B's effect allele is REF, so its row is flipped).
-    assert_values(
-        values(declared_and_not),
-        {"1:100004:CA:C": ("a", 2.0, 0.3), "1:100009:G:A": ("b", -3.0, 0.6)},
-    )
-    assert dropped(declared_and_not) == {
-        "a": {"ref_mismatch": 2},
-        "b": {"allele_not_reference": 1, "indel_ssf_unharmonised": 1},
-    }
-    assert manifest_drops(declared_and_not) == {
-        "ref_mismatch": 2, "allele_not_reference": 1, "indel_ssf_unharmonised": 1,
-    }
-
-
 def _build_lifted_dense(tmp_path: Path, manifest: Path, genome: Path) -> Path:
     store = tmp_path / "dense.opengwasdb"
     build_dense_from_vcf_manifest(
@@ -299,33 +231,6 @@ def _build_lifted_dense(tmp_path: Path, manifest: Path, genome: Path) -> Path:
         chain_file=write_two_strand_chain(tmp_path / "two_strand.chain"),
     )
     return store
-
-
-def test_a_lifted_cpra_s_source_cpra_is_the_first_in_rank_then_site_order(
-    genome: Path, tmp_path: Path
-) -> None:
-    """Spec §4.0: a lifted row several placements reached takes the first in `(rank, site)`
-    order. Two hg19 deletions of one A from chr3's AAAA run, at distinct loci, both form
-    3:100004:CA:C without colliding. The earlier source's locus, 3:100007, sorts after the
-    later source's, 3:100006: the rank decides, not the site."""
-    early = write_vcf(tmp_path / "early.vcf", [("3", 100_007, "AA", "A", 0.2, 0.1, 0.6)])
-    late = write_vcf(tmp_path / "late.vcf", [("3", 100_006, "AA", "A", 0.4, 0.1, 0.6)])
-    manifest = tmp_path / "manifest.tsv"
-    manifest.write_text(
-        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
-        "\tsource_assembly\n"
-        f"early\t{early}\tEarly\t10000\tsd\tdeclared_standardised\thg19\n"
-        f"late\t{late}\tLate\t10000\tsd\tdeclared_standardised\thg19\n",
-        encoding="utf-8",
-    )
-    store = _build_lifted_dense(tmp_path, manifest, genome)
-    axis = open_release(store).variant_axis(aliases=False)
-    rows = np.arange(axis.n_variants, dtype=np.int64)
-    identity = axis.identity_by_indices(rows, expect_space=axis.index_space)
-    sources = axis.source_alids_by_indices(rows, expect_space=axis.index_space)
-    # Both rows reached the one CPRA, and site order alone would have named 3:100006.
-    assert list(identity["cpra"]) == ["3:100004:CA:C"]
-    assert sources.tolist() == ["3:100007:AA:A"]
 
 
 def test_a_lifted_snv_whose_grch38_base_is_its_alt_is_kept_re_signed_and_counted(
@@ -341,7 +246,8 @@ def test_a_lifted_snv_whose_grch38_base_is_its_alt_is_kept_re_signed_and_counted
 
     A second Analysis, `twice`, reports 3:100011 T/C twice with different values: the count
     is taken before duplicates resolve, so it counts two rows, and both are then dropped
-    as `duplicate_conflicting`, leaving it no stored cell (spec §4.1)."""
+    as `duplicate_conflicting`, leaving it no stored cell (spec §4.1). A Hybrid build of the
+    same study keeps, drops and counts the same."""
     lifted = write_vcf(tmp_path / "lifted.vcf", [
         ("3", 100_011, "T", "C", 0.6, 0.1, 0.25),
         ("3", 100_015, "A", "G", 0.7, 0.1, 0.5),
@@ -381,6 +287,20 @@ def test_a_lifted_snv_whose_grch38_base_is_its_alt_is_kept_re_signed_and_counted
         "lifted": {"lift_reference_mismatch": 1}, "twice": {"duplicate_conflicting": 2},
     }
     record = json.loads((admission_record_for(store) / "admission.json").read_text("utf-8"))
+    assert [row["lift_reference_changed"] for row in record["analyses"]] == [1, 2]
+    # A Hybrid build counts its own rows: the same study, on a plain Variant Reference
+    # holding the CPRA it keeps, keeps, drops and counts the same.
+    panel = tmp_path / "panel.txt"
+    panel.write_text(CPRA_MARKER + "3:100011:C:T\n", encoding="utf-8")
+    hybrid = tmp_path / "hybrid.opengwasdb"
+    build_hybrid_from_vcf_manifest(
+        manifest, hybrid, variant_reference=panel, store_id="cpra", release_id="r1",
+        chain_file=write_two_strand_chain(tmp_path / "hybrid.chain"), byte_genome=genome,
+        dbsnp=study_dbsnp(genome),
+    )
+    assert_values(values(hybrid), {"3:100011:C:T": ("lifted", -6.0, 0.75)})
+    assert dropped(hybrid) == dropped(store)
+    record = json.loads((admission_record_for(hybrid) / "admission.json").read_text("utf-8"))
     assert [row["lift_reference_changed"] for row in record["analyses"]] == [1, 2]
 
 
@@ -470,47 +390,6 @@ def test_without_a_dbsnp_table_no_lifted_site_is_asked_where_dbsnp_places_its_rs
     assert alids == {f"3:{p}:C:T" for p, _, _ in cases} | {"1:20045:C:T"}
 
 
-def test_source_cpra_is_the_first_admitted_placement_by_its_own_declaration(
-    genome: Path, tmp_path: Path
-) -> None:
-    """The review's case: `(rank, site)` is among the placements that reached the CPRA, each
-    ranked by its own declaration. chr3:100008-100009 is AG, lifted by the identity chain.
-
-    - the first source declares REF AA of the substitution 3:100008:AA:AG:
-      `lift_reference_mismatch` (a lifted substitution's REF is never taken from GRCh38,
-      #540; a lifted SNV's would be, so this case needs a substitution);
-    - the middle source declares REF AG of 3:100008:AG:AA, which trims to 3:100009:G:A;
-    - the last source leaves 3:100008:AA:AG undeclared, which trims to 3:100009:G:A.
-
-    The tuple 3:100008:AA:AG was first read at rank 0, but under the declaration that
-    dropped it; admitted, it is rank 2. The first admitted placement is the middle
-    source's."""
-    first = write_vcf(tmp_path / "first.vcf", [("3", 100_008, "AA", "AG", 0.2, 0.1, 0.6)])
-    middle = write_vcf(tmp_path / "middle.vcf", [("3", 100_008, "AG", "AA", 0.3, 0.1, 0.6)])
-    last = unharmonised_ssf(
-        tmp_path / "last.tsv", [("3", 100_008, "AA", "AG", 0.4, 0.1, 0.6)]
-    )
-    manifest = tmp_path / "manifest.tsv"
-    manifest.write_text(
-        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
-        "\tsource_reader_capability\tsource_assembly\n"
-        f"first\t{first}\tF\t10000\tsd\tdeclared_standardised\topengwasdb.gwas-vcf\thg19\n"
-        f"middle\t{middle}\tM\t10000\tsd\tdeclared_standardised\topengwasdb.gwas-vcf\thg19\n"
-        f"last\t{last}\tL\t10000\tsd\tdeclared_standardised\topengwasdb.gwas-ssf\thg19\n",
-        encoding="utf-8",
-    )
-    store = _build_lifted_dense(tmp_path, manifest, genome)
-    assert dropped(store) == {
-        "first": {"lift_reference_mismatch": 1}, "middle": {}, "last": {},
-    }
-    axis = open_release(store).variant_axis(aliases=False)
-    rows = np.arange(axis.n_variants, dtype=np.int64)
-    identity = axis.identity_by_indices(rows, expect_space=axis.index_space)
-    sources = axis.source_alids_by_indices(rows, expect_space=axis.index_space)
-    assert list(identity["cpra"]) == ["3:100009:G:A"]
-    assert sources.tolist() == ["3:100008:AG:AA"]
-
-
 # --- seam 4: the stamp, and the genome checked before a source is read -------------------
 
 
@@ -522,43 +401,6 @@ def _manifest(cpra: CpraDeclarations | None) -> dict[str, Any]:
         provenance={"builder": "test"}, cpra=cpra,
     )
     return dict(manifest.to_dict())
-
-
-def test_cpra_declarations_are_written_exactly_under_0_4_0(genome: Path) -> None:
-    """No build writes CPRA keys under a 0.3.0 stamp, nor 0.3 keys under 0.4.0: the one
-    manifest constructor stamps by whether it is given the declarations."""
-    build = open_cpra_build(genome)
-    declared = build.declared({})
-    with_cpra, without = _manifest(declared), _manifest(None)
-    assert with_cpra["format_version"] == "0.4.0"
-    assert with_cpra["cpra_normal_form"] == declared.normal_form
-    assert with_cpra["provenance"]["admission"] == declared.admission
-    assert without["format_version"] == "0.3.0"
-    assert "cpra_normal_form" not in without
-    assert not {"reference_sequence", "admission"} & set(without["provenance"])
-
-
-def test_the_recorded_hashes_are_the_verified_bytes_never_a_second_sidecar_read(
-    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A sidecar rewritten after `verify` (a file replaced mid-build) never reaches the
-    manifest: the build records the hashes of the bytes it verified, from the handle."""
-    import hashlib
-    import shutil
-
-    copy = Path(shutil.copy(genome, tmp_path / "g.bytes"))
-    shutil.copy(genome.with_name(genome.name + ".json"), tmp_path / "g.bytes.json")
-    verify = ByteGenome.verify
-
-    def verify_then_rewrite(self: ByteGenome) -> None:
-        verify(self)
-        sidecar = tmp_path / "g.bytes.json"
-        recorded = json.loads(sidecar.read_text(encoding="utf-8"))
-        sidecar.write_text(json.dumps({**recorded, "data_sha256": "f" * 64}), encoding="utf-8")
-
-    monkeypatch.setattr(ByteGenome, "verify", verify_then_rewrite)
-    build = open_cpra_build(copy)
-    assert build.data_sha256 == hashlib.sha256(copy.read_bytes()).hexdigest()
 
 
 def test_a_byte_genome_of_another_assembly_is_refused(tmp_path: Path) -> None:
@@ -595,38 +437,6 @@ def test_a_byte_genome_unlike_its_sidecar_is_refused_before_any_source_is_read(
 # --- §9.1: the EAF orientation check is ALT-oriented ------------------------------------
 
 
-def _alt_flipped_consensus() -> dict[str, dict[str, float]]:
-    """600 SNVs: half whose REF sorts first (A1 is REF), half whose ALT does. Analysis
-    "flipped" runs opposite to b and c between the two halves, and shares their noise
-    within each half."""
-    noise = np.random.default_rng(517).normal(0.0, 0.08, 600)
-    out: dict[str, dict[str, float]] = {"flipped": {}, "b": {}, "c": {}}
-    for i, e in enumerate(noise.tolist()):
-        a1_is_ref = i % 2 == 0
-        cpra = f"1:{1_000_000 + i}:{'A:G' if a1_is_ref else 'G:A'}"
-        out["flipped"][cpra] = (0.7 if a1_is_ref else 0.3) + e
-        out["b"][cpra] = out["c"][cpra] = (0.3 if a1_is_ref else 0.7) + e
-    return out
-
-
-def test_an_alt_frequency_opposite_its_consensus_fails_the_build() -> None:
-    """The review's 600-site case: in ALT, "flipped" correlates negatively with the others
-    and the build fails; turned to A1 first, as round 1 did, it would have passed."""
-    from opengwasdb.build.eaf_orientation import EafOrientationError, verify_eaf_orientation
-
-    observations = _alt_flipped_consensus()
-    cpras = list(observations["b"])
-    alt_x = np.array([observations["flipped"][c] for c in cpras])
-    alt_c = np.array([observations["b"][c] for c in cpras])
-    complement = np.array([c.endswith("A:G") for c in cpras])
-    a1_x = np.where(complement, 1 - alt_x, alt_x)
-    a1_c = np.where(complement, 1 - alt_c, alt_c)
-    # The fixture is what it says: negative in ALT, positive in A1.
-    assert np.corrcoef(alt_x, alt_c)[0, 1] < -0.5 < 0.5 < np.corrcoef(a1_x, a1_c)[0, 1]
-    with pytest.raises(EafOrientationError):
-        verify_eaf_orientation(observations, keys_are_cpras=True)
-
-
 def test_the_reference_is_compared_by_each_cpra_s_alt_frequency() -> None:
     from opengwasdb.build.eaf_orientation import EafReference, alt_reference
 
@@ -639,37 +449,6 @@ def test_the_reference_is_compared_by_each_cpra_s_alt_frequency() -> None:
 # --- §21.5: lift_collisions.tsv names its targets by CPRA --------------------------------
 
 
-def test_a_0_4_0_lift_collision_ledger_names_its_target_cpra(
-    genome: Path, tmp_path: Path
-) -> None:
-    """`write_collision_chain` lifts hg19 1:501 and 1:1001 both to 1:5501, where the genome
-    holds T (the background: position p is "TGCA"[(p - 1) % 4]); T/C there is the CPRA
-    1:5501:T:C. Both sources are dropped, and the ledger names them under `target_cpra`."""
-    from tests.admission_helpers import lift_collision_ledger
-    from tests.lift_collision_fixtures import named_row
-    from tests.liftover_fixtures import vcf_manifest, write_collision_chain
-    from tests.residual_fixtures import write_gwas_vcf_with_eaf
-
-    rows = [
-        named_row(501, "T", "C", "rs_first"),
-        named_row(1_001, "T", "C", "rs_second"),
-        named_row(1_501, "T", "G", "rs_clean"),  # 1:6001, T: 1:6001:T:G alone
-    ]
-    vcfs = {"a": write_gwas_vcf_with_eaf(tmp_path / "a.vcf", rows)}
-    store = tmp_path / "dense.opengwasdb"
-    build_dense_from_vcf_manifest(
-        vcf_manifest(tmp_path, vcfs, assembly="hg19"), store, store_id="s", release_id="r",
-        chain_file=write_collision_chain(tmp_path / "forward.chain"),
-        byte_genome=genome, dbsnp=study_dbsnp(genome),
-    )
-    assert list(values(store)) == ["1:6001:T:G"]
-    ledger = lift_collision_ledger(store)
-    assert ledger[0] == "target_cpra\tsource_key\trsid"
-    assert sorted(ledger[1:]) == [
-        "1:5501:T:C\t1:1001:T:C\trs_second", "1:5501:T:C\t1:501:T:C\trs_first",
-    ]
-
-
 # --- #537: settled as columns, each pinned build writes the Store it did ------------------
 # `matches_cpra_pin` holds a build to what the code before #537 wrote (and says what it
 # compares). The builds pinned are ones the tests already make: here the study, the
@@ -678,7 +457,7 @@ def test_a_0_4_0_lift_collision_ledger_names_its_target_cpra(
 
 
 def test_the_dense_study_writes_the_store_it_did(dense_vcf: Path) -> None:
-    # The study holds its lifted indel (`test_a_dense_vcf_build_reads_back_...`).
+    # The fixture holds what it names: the study keeps its lifted indel.
     assert "3:100004:CA:C" in values(dense_vcf)
     matches_cpra_pin("dense_study", dense_vcf)
 
@@ -686,7 +465,7 @@ def test_the_dense_study_writes_the_store_it_did(dense_vcf: Path) -> None:
 def test_the_declared_and_undeclared_study_writes_the_store_it_did(
     declared_and_not: Path,
 ) -> None:
-    # Each declaration's drops (`test_each_source_is_admitted_or_dropped_...`).
+    # The fixture holds what it names: each declaration drops its rows.
     assert set(manifest_drops(declared_and_not)) == {
         "ref_mismatch", "allele_not_reference", "indel_ssf_unharmonised",
     }

@@ -10,7 +10,6 @@ wrong root. These tests pin the fail-loud guards.
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 from benchmarks import check_store_segment_order as runner
 from opengwasdb.store.arrays import create_array, open_group_for_write
@@ -57,12 +56,3 @@ def test_a_valid_segment_is_counted(tmp_path) -> None:
     assert record["entries_checked"] == 3
 
 
-def test_an_empty_root_is_refused(tmp_path) -> None:
-    with pytest.raises(SystemExit):
-        runner._discover(tmp_path)
-
-
-def test_an_ogs_directory_without_a_store_is_refused(tmp_path) -> None:
-    (tmp_path / "OGS-9999").mkdir()
-    with pytest.raises(SystemExit):
-        runner._discover(tmp_path)

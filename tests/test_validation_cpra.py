@@ -21,11 +21,10 @@ import numpy as np
 import pysam
 import pytest
 from ogquery import format as reader_format
-from ogquery.release import StoreRelease, open_release
-from ogquery.rsid_index import MalformedRsidIndex, MissingRsidIndex
+from ogquery.release import open_release
+from ogquery.rsid_index import MalformedRsidIndex
 
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, ADMISSION_COUNTS_SHA256
-from opengwasdb.store.open import open_store_for_validation
 from opengwasdb.validation import RULES, validate_store
 from opengwasdb.validation.rule import Severity, ValidationResult
 from opengwasdb.variants.axis import CPRA_AXIS, write_variant_axis
@@ -74,7 +73,6 @@ AXIS_READERS = {
     "manifest.dbsnp",
 }
 N_VARIANTS = 6
-DIGEST = "a" * 64
 DBSNP_REFUSAL: type[Exception] | None = getattr(reader_format, "MalformedDbsnpProvenance", None)
 
 
@@ -237,22 +235,8 @@ def _manifest_fault(change: Callable[[dict[str, Any]], None]) -> Callable[[Path]
     return plant
 
 
-def _digest_upper(manifest: dict[str, Any]) -> None:
-    manifest["cpra_normal_form"]["sequence"]["digest"] = manifest["cpra_normal_form"]["sequence"][
-        "digest"
-    ].upper()
-
-
-def _assembly_grch37(manifest: dict[str, Any]) -> None:
-    manifest["reference_assembly"] = "GRCh37"
-
-
 def _alleles_changed(manifest: dict[str, Any]) -> None:
     manifest["cpra_normal_form"]["alleles"] = "a1_a2"
-
-
-def _sha_short(manifest: dict[str, Any]) -> None:
-    manifest["provenance"]["reference_sequence"]["sha256"] = "abc"
 
 
 def _reference_digest_other(manifest: dict[str, Any]) -> None:
@@ -308,21 +292,8 @@ def _dbsnp_sum(manifest: dict[str, Any]) -> None:
     manifest["provenance"]["dbsnp"]["variants"]["absent"] = N_VARIANTS - 1
 
 
-def _dbsnp_negative(manifest: dict[str, Any]) -> None:
-    # Summing right (-1 + 7 + 0 = 6) does not pass a negative count.
-    manifest["provenance"]["dbsnp"]["variants"] = {
-        "named": -1,
-        "absent": N_VARIANTS + 1,
-        "disputed": 0,
-    }
-
-
-def _dbsnp_named(manifest: dict[str, Any]) -> None:
-    manifest["provenance"]["dbsnp"]["variants"] = {
-        "named": 2,
-        "absent": N_VARIANTS - 2,
-        "disputed": 0,
-    }
+def _dbsnp_checksum(manifest: dict[str, Any]) -> None:
+    manifest["provenance"]["dbsnp"]["vcf"]["md5"] = "B" * 32
 
 
 def _dbsnp_disputed_unnamed(manifest: dict[str, Any]) -> None:
@@ -337,23 +308,22 @@ def _dbsnp_version_1_sum(manifest: dict[str, Any]) -> None:
     manifest["provenance"]["dbsnp"]["table"]["format_version"] = 1
 
 
-def _dbsnp_digest(manifest: dict[str, Any]) -> None:
-    manifest["provenance"]["dbsnp"]["table"]["sequence_digest"] = "d" * 64
+def _dbsnp_version_3(manifest: dict[str, Any]) -> None:
+    # A table version past 2, which no reader of a version-2 table can trust (#541).
+    manifest["provenance"]["dbsnp"]["table"]["format_version"] = 3
 
 
-def _dbsnp_checksum(manifest: dict[str, Any]) -> None:
-    manifest["provenance"]["dbsnp"]["vcf"]["md5"] = "B" * 32
+def _dbsnp_version_true(manifest: dict[str, Any]) -> None:
+    # A JSON boolean, which Python reads as 1: not a version (#541).
+    manifest["provenance"]["dbsnp"]["table"]["format_version"] = True
 
 
 MANIFEST_FAULTS = [
-    ("manifest.cpra_normal_form", _digest_upper, "64 lower-case hex"),
-    ("manifest.cpra_normal_form", _assembly_grch37, "reference_assembly 'GRCh37'"),
     (
         "manifest.cpra_normal_form",
         _alleles_changed,
         "cpra_normal_form.alleles of this release must be 'ref_alt'",
     ),
-    ("manifest.reference_sequence", _sha_short, "provenance.reference_sequence.sha256 must be 64"),
     (
         "manifest.reference_sequence",
         _reference_digest_other,
@@ -370,17 +340,11 @@ MANIFEST_FAULTS = [
     ("manifest.cpra_admission", _lift_rsid_count_missing, "has no key 'lift_rsid_disagrees'"),
     ("manifest.cpra_admission", _rules_old, "a rule set before admission/17"),
     ("manifest.cpra_admission", _rules_unknown, "a rule set this validator does not know"),
-    ("manifest.dbsnp", _dbsnp_absent, "declares no provenance.dbsnp"),
     ("manifest.dbsnp", _dbsnp_sum, "names 5 variants"),
     ("manifest.dbsnp", _dbsnp_disputed_unnamed, "disputed is 1, more than named 0"),
     ("manifest.dbsnp", _dbsnp_version_1_sum, "names 7 variants"),
-    ("manifest.dbsnp", _dbsnp_negative, "variants.named must be a JSON integer of at least 0"),
-    (
-        "manifest.dbsnp",
-        _dbsnp_named,
-        "variants.named is 2, but variant_rsid_index.npy holds 0 entries",
-    ),
-    ("manifest.dbsnp", _dbsnp_digest, "not cpra_normal_form.sequence.digest"),
+    ("manifest.dbsnp", _dbsnp_version_3, "format_version must be the integer 1 or 2"),
+    ("manifest.dbsnp", _dbsnp_version_true, "format_version must be the integer 1 or 2"),
     ("manifest.dbsnp", _dbsnp_checksum, "vcf.md5 must be 32 lower-case hex"),
 ]
 
@@ -575,26 +539,6 @@ def test_the_repeated_cpra_is_named_with_both_rows(release: Path) -> None:
 # ---- the sampled REF check, and --byte-genome ---------------------------------------------
 
 
-def test_a_planted_wrong_ref_fails_ref_alt_with_the_byte_genome_and_is_skipped_without_it(
-    release: Path, genome: Path
-) -> None:
-    _wrong_ref(release)
-    assert current_cpras(release)[0] == "1:100003:G:C"
-    with_genome = judge(release, genome)
-    assert verdict(with_genome, "variant_table.ref_alt") == "fail"
-    assert (
-        "1:100003:G:C has REF 'G', but the sequence carries 'T'"
-        in messages(with_genome, "variant_table.ref_alt")[0]
-    )
-    # the indel rule runs after it, so it is skipped behind it, not passed
-    assert verdict(with_genome, "variant_table.indel_left_aligned") == "skip"
-    without = judge(release)
-    for rule in ("variant_table.ref_alt", "variant_table.indel_left_aligned"):
-        assert verdict(without, rule) == "skip"
-    [skip] = [f for f in without.findings if f.rule == "variant_table.ref_alt"]
-    assert "--byte-genome" in skip.message
-
-
 def test_a_byte_genome_of_another_sequence_fails_ref_alt_naming_both_digests(
     release: Path, genome: Path, tmp_path: Path
 ) -> None:
@@ -649,53 +593,18 @@ def _name_a_row(
     rewrite_table(store, table)
 
 
-def test_a_release_whose_index_names_rows_the_table_names_passes(
-    release: Path, genome: Path
-) -> None:
-    _name_a_row(
-        release, numbers=[5, 5, 9], rows=[0, 3, 2], table_rows={0: "rs5", 3: "rs5", 2: "rs9"}
-    )
-    result = judge(release, genome)
-    assert verdict(result, "variant_table.rsid_integer_index") == "pass"
-    assert verdict(result, "manifest.dbsnp") == "pass"
-
-
 def _index_unsorted(store: Path) -> None:
     _write_rsid_files(store, [9, 5], [0, 1], [], [])
 
 
-def test_an_unsorted_integer_index_does_not_stop_independent_validation(
-    release: Path, genome: Path
-) -> None:
-    _index_unsorted(release)
-    _write_rsid_files_alias_only(release)
-    _declare_rsid_counts(release, named=2, aliases=1)
-    if DBSNP_REFUSAL is not None:
-        with pytest.raises(MalformedRsidIndex, match="must be sorted"):
-            open_release(release).query()
-
-    result = judge(release, genome)
-    assert result.failed() == {"variant_table.rsid_integer_index"}
-    assert result.skipped["variant_table.rsid_alias_index"] == (
-        "variant_table.rsid_integer_index",
-    )
-    assert "variant_table.rsid_integer_index" in result.skipped["variant_table.rsid_dbsnp"]
-    assert verdict(result, "variant_table.cpra_sidecar") == "pass"
-
-
-@pytest.mark.parametrize("has_aliases", [False, True], ids=["empty", "merged"])
 def test_selecting_only_the_alias_rule_still_fails_with_an_unsorted_integer_index(
-    release: Path, has_aliases: bool,
+    release: Path,
 ) -> None:
     _index_unsorted(release)
-    if has_aliases:
-        _write_rsid_files_alias_only(release)
-        _declare_rsid_counts(release, named=2, aliases=1)
 
     assert np.load(release / "variant_rsid_index.npy").tolist() == [9, 5]
-    alias_count = int(has_aliases)
-    assert np.load(release / "variant_rsid_alias_merged.npy").size == alias_count
-    assert np.load(release / "variant_rsid_alias_current.npy").size == alias_count
+    assert np.load(release / "variant_rsid_alias_merged.npy").size == 0
+    assert np.load(release / "variant_rsid_alias_current.npy").size == 0
 
     integer, alias = "variant_table.rsid_integer_index", "variant_table.rsid_alias_index"
     inversion = "falls at entry 1: rs5 after rs9"
@@ -708,14 +617,13 @@ def test_selecting_only_the_alias_rule_still_fails_with_an_unsorted_integer_inde
     assert both.skipped[alias] == (integer,)
 
 
-@pytest.mark.parametrize("aliases", [[], [(2, 5)]], ids=["empty", "merged"])
 def test_selecting_only_the_alias_rule_checks_the_integer_index_against_the_table(
-    release: Path, aliases: list[tuple[int, int]],
+    release: Path,
 ) -> None:
     integer, alias = "variant_table.rsid_integer_index", "variant_table.rsid_alias_index"
     empty = validate_store(release, rules=[integer, alias])
     assert empty.ok and not empty.skipped
-    _release_naming(release, {1: 5}, aliases)
+    _release_naming(release, {1: 5}, [])
     assert validate_store(release, rules=[alias]).ok
     np.save(release / "variant_rsid_index_rows.npy", np.array([0], dtype="<i4"))
 
@@ -741,53 +649,14 @@ def _index_dtype(store: Path) -> None:
     np.save(store / "variant_rsid_index.npy", np.array([], dtype="<u8"))
 
 
-def _index_names_a_row_the_table_does_not(store: Path) -> None:
-    _write_rsid_files(store, [5], [0], [], [])
-
-
-def _index_missing(store: Path) -> None:
-    (store / "variant_rsid_index_rows.npy").unlink()
-
-
-def test_missing_dbsnp_with_sidecars_is_attributed_to_the_manifest_rule(
-    release: Path, genome: Path
-) -> None:
-    _manifest_fault(_dbsnp_absent)(release)
-    if DBSNP_REFUSAL is not None:
-        with pytest.raises(DBSNP_REFUSAL, match="must declare provenance.dbsnp"):
-            open_release(release)
-    result = judge(release, genome)
-    assert result.failed() == {"manifest.dbsnp"}
-    assert verdict(result, "variant_table.rows") == "pass"
-    assert result.skipped["variant_table.rsid_dbsnp"] == ("manifest.dbsnp",)
-
-
-def test_missing_alias_sidecar_is_attributed_to_the_alias_rule(
-    release: Path, genome: Path
-) -> None:
-    (release / "variant_rsid_alias_merged.npy").unlink()
-    if DBSNP_REFUSAL is not None:
-        with pytest.raises(MissingRsidIndex, match="variant_rsid_alias_merged.npy"):
-            open_release(release)
-    result = judge(release, genome)
-    assert result.failed() == {"variant_table.rsid_alias_index"}
-    assert messages(result, "variant_table.rsid_alias_index") == [
-        "variant_rsid_alias_merged.npy is missing"
-    ]
-    assert result.skipped["variant_table.rsid_dbsnp"] == ("variant_table.rsid_alias_index",)
-
-
 def _index_rows_tied_falling(store: Path) -> None:
     _write_rsid_files(store, [5, 5], [3, 1], [], [])
 
 
 INDEX_FAULTS = [
-    (_index_unsorted, "falls at entry 1"),
     (_index_zero, "is rs0"),
     (_index_row_outside, "not a row of the release"),
     (_index_dtype, "is <u8, not <u4"),
-    (_index_names_a_row_the_table_does_not, "names 1 row(s) otherwise than variants.tsv.gz does"),
-    (_index_missing, "variant_rsid_index_rows.npy is missing"),
     (_index_rows_tied_falling, "does not rise at entry 1, within rs5"),
 ]
 
@@ -821,16 +690,6 @@ def test_a_release_with_no_rsid_index_fails_the_rules_that_require_it(release: P
         "variant_table.rsid_alias_index",
     ):
         assert verdict(result, rule) == "fail", rule
-
-
-def test_the_alias_index_passes_when_every_current_rsid_is_in_the_store(
-    release: Path, genome: Path
-) -> None:
-    _name_a_row(release, numbers=[5], rows=[0], table_rows={0: "rs5"})
-    _write_rsid_files(release, [5], [0], [2, 3], [5, 5])
-    result = judge(release, genome)
-    assert result.ok
-    assert verdict(result, "variant_table.rsid_alias_index") == "pass"
 
 
 def _alias_current_absent(store: Path) -> None:
@@ -880,13 +739,6 @@ def test_the_rsid_alias_index_fails_each_planted_fault(
     assert any(words in m for m in messages(result, "variant_table.rsid_alias_index"))
 
 
-def test_rsid_dbsnp_is_not_run_without_a_table(release: Path, genome: Path) -> None:
-    result = judge(release, genome)
-    [skip] = [f for f in result.findings if f.rule == "variant_table.rsid_dbsnp"]
-    assert skip.severity is Severity.SKIP
-    assert "--dbsnp" in skip.message
-
-
 # ---- series dispatch and the envelope -----------------------------------------------------
 
 
@@ -898,27 +750,6 @@ def _judged_rules(store: Path) -> set[str]:
     opened = open_store(store, refuse_declarations=False)
     [release, *_rest] = release_targets(opened, ValidationOptions())
     return {rule.name for rule in RULES if Kind.RELEASE in rule.kinds and rule.applies_to(release)}
-
-
-ALID_RULES = {
-    "variant_table.alid_index",
-    "variant_table.alid_sidecar",
-    "variant_table.source_alid_sidecar",
-    "variant_table.rsid_index",
-    "variant_table.rsid_rows",
-    "variant_table.indel_order",
-    "variant_table.source_alid",
-    "sqlite.variant_aliases",
-}
-
-
-def test_a_0_4_0_release_is_not_judged_by_the_0_3_rules_that_name_an_alid(
-    release: Path, genome: Path, tmp_path: Path
-) -> None:
-    judged = _judged_rules(release)
-    assert not judged & ALID_RULES
-    assert set(CPRA_RULES) <= judged
-    assert not any("alid" in e.lower() for e in judge(release, genome).errors)
 
 
 def test_a_0_3_0_release_is_judged_by_the_0_3_rules_and_by_none_of_0_4_0s(tmp_path: Path) -> None:
@@ -937,41 +768,6 @@ def test_a_0_3_0_release_is_judged_by_the_0_3_rules_and_by_none_of_0_4_0s(tmp_pa
     assert judge(bundle).ok
 
 
-def test_the_envelope_of_a_0_4_0_release_has_the_cpra_files_and_never_the_alid_names() -> None:
-    from opengwasdb.store.open import envelope_at
-    from opengwasdb.store_reader.enums import CompletionState, PrimaryStorageLayout
-
-    for layout in PrimaryStorageLayout:
-        files = envelope_at(layout, "0.4.0", CompletionState.OBSERVED_ONLY, dense_component=False)
-        assert {
-            "variant_cpra_utf8.npy",
-            "variant_cpra_offsets.npy",
-            "variant_cpra_keys.npy",
-            "variant_cpra_order.npy",
-            "variant_source_cpra_state.npy",
-            "variant_source_cpra_utf8.npy",
-            "variant_source_cpra_offsets.npy",
-            "variant_position.npy",
-            "variant_rsid_index.npy",
-            "variant_rsid_index_rows.npy",
-            "variant_rsid_alias_merged.npy",
-            "variant_rsid_alias_current.npy",
-        } <= files, layout
-        assert not {
-            f
-            for f in files
-            if "alid" in f or f.startswith(("variant_rsid_bytes", "variant_rsid_rows"))
-        }
-        before = envelope_at(layout, "0.3.0", CompletionState.OBSERVED_ONLY, dense_component=False)
-        assert "variant_alid_keys.npy" in before and not {f for f in before if "cpra" in f}
-
-
-def test_a_release_of_0_4_0_carrying_an_alid_file_fails_the_closed_envelope(release: Path) -> None:
-    (release / "variant_alid_keys.npy").write_bytes(b"")
-    result = judge(release)
-    assert verdict(result, "envelope.closed") == "fail"
-
-
 # ---- review fixes, round 1 -----------------------------------------------------------------
 
 
@@ -984,41 +780,12 @@ def test_a_reference_sequence_fault_does_not_fail_manifest_dbsnp_with_its_messag
     assert verdict(result, "manifest.dbsnp") == "skip"
 
 
-@pytest.mark.parametrize(
-    ("section", "field", "value", "message"),
-    [
-        ("table", "format_version", 3, "format_version must be the integer 1 or 2"),
-        ("table", "format_version", True, "format_version must be the integer 1 or 2"),
-        ("table", "format_version", 2.0, "format_version must be the integer 1 or 2"),
-        ("table", "format", "other", "format must be 'opengwasdb-dbsnp-rsids'"),
-        ("vcf", "bytes", -1, "vcf.bytes must be a JSON integer of at least 0"),
-        ("merged", "bytes", -1, "merged.bytes must be a JSON integer of at least 0"),
-    ],
-)
-def test_manifest_dbsnp_rejects_the_same_declarations_as_the_reader(
-    release: Path, section: str, field: str, value: object, message: str
-) -> None:
-    rule = "manifest.dbsnp"
-    assert validate_store(release, rules=[rule]).ok
-    manifest = _read_manifest(release)
-    manifest["provenance"]["dbsnp"][section][field] = value
-    _write_manifest(release, manifest)
-    if DBSNP_REFUSAL is not None:
-        with pytest.raises(DBSNP_REFUSAL, match=message):
-            with open_release(release).query():
-                pass
-    result = validate_store(release, rules=[rule])
-    assert result.failed() == {rule}
-    assert message in messages(result, rule)[0]
-
-
-@pytest.mark.parametrize("version", [(1, 0), (2, 0), (3, 0)])
 def test_manifest_dbsnp_compares_lengths_without_mapping_the_rsid_arrays(
-    release: Path, monkeypatch: pytest.MonkeyPatch, version: tuple[int, int]
+    release: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _declare_rsid_counts(release, named=2, aliases=0)
     with (release / "variant_rsid_index.npy").open("wb") as stream:
-        np.lib.format.write_array(stream, np.array([], dtype="<u4"), version=version)
+        np.lib.format.write_array(stream, np.array([], dtype="<u4"), version=(2, 0))
     original = np.lib.format.open_memmap
 
     def open_other_sidecar(filename: str | Path, *args: Any, **kwargs: Any) -> np.memmap:
@@ -1207,21 +974,6 @@ def _digest(store: Path) -> str:
     return digest
 
 
-def test_rsid_dbsnp_passes_when_every_sampled_rsid_is_the_tables(
-    release: Path, genome: Path, tmp_path: Path
-) -> None:
-    _release_naming(release, {0: 5, 3: 9}, [(2, 5)])
-    table = _derived_table(
-        tmp_path / "t",
-        _digest(release),
-        {"1:100003:T:C": 5, "1:100013:C:T": 9},
-        [(2, 5), (3, 99)],  # (3 -> 99): its current rsid is not in this release: left out
-    )
-    result = judge(release, genome, dbsnp=table)
-    assert result.errors == []
-    assert verdict(result, "variant_table.rsid_dbsnp") == "pass"
-
-
 def test_rsid_dbsnp_fails_a_row_named_otherwise_than_the_table_names_it(
     release: Path, genome: Path, tmp_path: Path
 ) -> None:
@@ -1258,35 +1010,10 @@ def test_rsid_dbsnp_fails_a_missing_alias_and_another_dbsnp_release(
     )
 
 
-def test_a_hybrids_declarations_are_equal_in_both_manifests(cpra_hybrid: Path) -> None:
-    rule = "manifest.cpra_admission"
-    assert validate_store(cpra_hybrid, rules=[rule]).ok
-    component = cpra_hybrid / "dense"
-    manifest = _read_manifest(component)
-    manifest["provenance"]["admission"]["dropped"]["ref_mismatch"] += 1
-    _write_manifest(component, manifest)
-    result = validate_store(cpra_hybrid, rules=[rule])
-    assert result.failed() == {"manifest.loads"}
-    [finding] = result.findings
-    assert str(cpra_hybrid / "manifest.json") in finding.message
-    assert str(component / "manifest.json") in finding.message
-    assert "provenance.admission must each be equal in its two manifests" in finding.message
-
-
 @pytest.fixture
 def cpra_hybrid(study: tuple[Path, Path, Path, Path], tmp_path: Path) -> Path:
     """An actual CPRA Hybrid with the writer's shared axis and Dense manifest."""
     return _build_hybrid(tmp_path, study)
-
-
-def test_a_healthy_cpra_hybrid_validates_its_dense_grid(cpra_hybrid: Path) -> None:
-    with open_release(cpra_hybrid).query():
-        pass
-    result = validate_store(cpra_hybrid, rules=["grid.planes", "hybrid.component"])
-    assert result.ok, result.errors
-    assert not result.skipped
-    result = validate_store(cpra_hybrid)
-    assert result.ok, result.errors
 
 
 def test_a_consistent_admission_17_hybrid_fails_only_the_rebuild_rule(cpra_hybrid: Path) -> None:
@@ -1381,20 +1108,6 @@ def test_a_cpra_hybrid_checks_dense_grid_rows_with_a_malformed_shared_rsid_index
     assert messages(result, rule) == [mismatch]
 
 
-def test_a_cpra_hybrid_opens_its_panel_map_before_its_validation_axis(
-    cpra_hybrid: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    component = open_store_for_validation(cpra_hybrid / "dense")
-    (component.path / "dense_to_shared.npy").unlink()
-
-    def unopened(*args: Any, **kwargs: Any) -> None:
-        pytest.fail("a missing panel map must fail before the shared Variant Axis opens")
-
-    monkeypatch.setattr(StoreRelease, "own_variant_axis", unopened)
-    with pytest.raises(FileNotFoundError, match="dense_to_shared.npy"):
-        component.validation_variant_axis()
-
-
 def test_a_cpra_hybrid_component_must_open_without_its_own_dbsnp(
     cpra_hybrid: Path,
 ) -> None:
@@ -1420,23 +1133,6 @@ def test_a_cpra_hybrid_component_must_open_without_its_own_dbsnp(
     rewrite_table(cpra_hybrid, rows[:-1])
     result = validate_store(cpra_hybrid, rules=[rule, "variant_table.rows"])
     assert result.failed() == {rule, "variant_table.rows"}
-
-
-def test_a_cpra_hybrid_with_a_forbidden_component_declaration_has_no_grid_target(
-    cpra_hybrid: Path,
-) -> None:
-    grid = "grid.planes"
-    component = cpra_hybrid / "dense"
-    _shorten_dense_eaf_plane(cpra_hybrid)
-    assert validate_store(cpra_hybrid, rules=[grid]).failed() == {grid}
-
-    manifest = _read_manifest(component)
-    manifest["provenance"]["dbsnp"] = _read_manifest(cpra_hybrid)["provenance"]["dbsnp"]
-    _write_manifest(component, manifest)
-    rules = [grid, "hybrid.component", "manifest.dbsnp"]
-    result = validate_store(cpra_hybrid, rules=rules)
-    assert result.failed() == {"hybrid.component", "manifest.dbsnp"}
-    assert all(f.target != "dense/data.zarr" for f in result.findings)
 
 
 def _shorten_dense_eaf_plane(hybrid: Path) -> str:

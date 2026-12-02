@@ -1,10 +1,7 @@
 """Counting the chunk reads one query makes at a Store Release's zarr store.
 
-`test_query_eaf_reads` counts chunk reads of `eaf`, `eaf_baseline` and
-`imputed` the way `test_query_metadata_reads` counts metadata reads: by
-wrapping zarr's store for the duration of one query. The instrument lives here
-so the counting logic is written once, and the metadata test is free to keep
-its own narrower key filter.
+It counts chunk reads by wrapping zarr's store for the duration of one query, the
+way `test_query_metadata_reads` counts metadata reads.
 """
 
 from __future__ import annotations
@@ -18,8 +15,6 @@ import numpy as np
 import pytest
 import zarr
 from zarr.storage import LocalStore
-
-from opengwasdb.store_reader.top_hits import TopHitTier
 
 #: Zarr keys that hold metadata, not chunk bytes; a metadata read is not a read
 #: of the array's data.
@@ -133,28 +128,6 @@ def largest_read(monkeypatch: pytest.MonkeyPatch) -> Iterator[Counter[str]]:
         monkeypatch.setattr(zarr.Array, method, wrapper)
     yield sizes
     monkeypatch.undo()
-
-
-@contextmanager
-def old_index_without_fields(
-    monkeypatch: pytest.MonkeyPatch, names: tuple[str, ...]
-) -> Iterator[None]:
-    """Make a top-hit reader look like an index built before it carried fields.
-
-    A current tier stores decoded `z`, `se`, `eaf` and `imputed`, so a top-hit
-    query reads no plane at all and a shared read is not exercised. The path
-    #253 is about is the fallback for an index that predates those fields, so
-    the reader is told it has none and the caller derives them from the planes.
-    """
-    original = TopHitTier.has
-
-    def has(self: TopHitTier, name: str) -> bool:
-        if name in names or name == "se":
-            return False
-        return original(self, name)
-
-    monkeypatch.setattr(TopHitTier, "has", has)
-    yield
 
 
 def duplicate_chunk_keys(reads: dict[str, list[str]]) -> dict[str, list[str]]:

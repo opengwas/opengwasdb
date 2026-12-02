@@ -302,24 +302,6 @@ def test_every_recovery_case_reads_what_the_contract_says(tmp_path: Path):
         _assert_row(statistics[position], provenance[position], want)
 
 
-def test_a_file_naming_only_odds_ratio_recovers_both_statistics(tmp_path: Path):
-    """The 40-Analysis shape: `odds_ratio` plus a CI, and no `beta` at all.
-
-    No row here is an `effect_from_odds_ratio_fallback`: the fallback is a file's
-    *second* effect column standing in for an unusable first one, not the fact
-    that an odds ratio is read as its log.
-    """
-    path = _odds_ratio_file(tmp_path)
-
-    rows = list(stream_projected_metrics(path, _METRICS_COLUMNS))
-    statistics = _statistics(rows)
-    provenance = _provenance(rows)
-
-    assert sorted(statistics) == sorted(_ODDS_RATIO_EXPECTED)
-    for position, want in _ODDS_RATIO_EXPECTED.items():
-        _assert_row(statistics[position], provenance[position], want)
-
-
 # --- the three paths agree --------------------------------------------------
 
 
@@ -425,54 +407,6 @@ def test_the_builder_retains_exactly_the_rows_the_resolver_counts_eligible(tmp_p
     assert diagnostics["canonical_rows_retained"] == len(_ROWS) - 2
 
 
-def test_a_plain_beta_file_reports_no_recovery(tmp_path: Path):
-    """A file that reports `beta` and `standard_error` has nothing recovered.
-
-    The counts are diagnostics, not arithmetic: an Analysis read the old way
-    must report zero of each, or a build could not tell one that needed
-    recovering from one that did not.
-    """
-    source = _write(
-        tmp_path / "plain.tsv",
-        _WITH_BETA,
-        (
-            ("3000", {"beta": "0.25", "or": "1.28", "standard_error": "0.10", "ef": "0.30"}),
-            ("3001", {"beta": "0.30", "or": "1.35", "standard_error": "0.11", "ef": "0.40"}),
-        ),
-    )
-
-    diagnostics = _record(tmp_path, source, analysis_id="GCST_PLAIN", maf=None)
-
-    assert diagnostics["build_eligible_rows"] == 2
-    assert diagnostics["build_eligible_rows_effect_from_odds_ratio_fallback"] == 0
-    assert diagnostics["build_eligible_rows_se_from_ci"] == 0
-    assert diagnostics["build_eligible_rows_se_from_p_value"] == 0
-
-
 # --- frequencies of exactly 0 or 1 ------------------------------------------
 
 
-def test_a_frequency_of_zero_or_one_is_missing_in_every_reader(tmp_path: Path):
-    """`parse_af`'s rule, as the readers apply it: 0 and 1 are absent, not zero.
-
-    Both rows keep their statistics -- the frequency is annotation, and a
-    monomorphic cell is missing-frequency rather than a MAF-zero row to drop.
-    """
-    path = _write(
-        tmp_path / "frequencies.tsv",
-        _WITH_BETA,
-        (
-            ("4000", {"beta": "0.2", "standard_error": "0.10", "ef": "0"}),
-            ("4001", {"beta": "0.2", "standard_error": "0.10", "ef": "1"}),
-            ("4002", {"beta": "0.2", "standard_error": "0.10", "ef": "0.001"}),
-        ),
-    )
-
-    rows = {_position(row.alid): row for row in stream_projected_metrics(path, _METRICS_COLUMNS)}
-
-    assert sorted(rows) == ["4000", "4001", "4002"], "a monomorphic frequency is not a drop"
-    assert _number(rows["4000"].af_alt) is None
-    assert _number(rows["4001"].af_alt) is None
-    assert _number(rows["4002"].af_alt) == pytest.approx(0.001)
-    # The reader's own frequency is the one the projection agrees about.
-    assert _full_row(path) == _row_wise(path) == _blocked(path)

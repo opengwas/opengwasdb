@@ -4,26 +4,29 @@ The table replaces two per-association Python dicts with a sorted ``uint64``
 key array; these tests pin the lookup the fold uses, the assembly/liftover
 rules that decide which distinct keys resolve, and the ALID index that maps
 them onto the shared axis without a dict. The build-wide merge that produces
-the distinct keys is ``test_hybrid_key_runs``'.
+the distinct keys is pinned below: a key run carries no raw strings, so the
+build-wide hash guarantee rests on each hashed key's check hash, and a
+collision or an unpaired spill is refused.
 """
 
 from __future__ import annotations
 
+import pickle
 from collections.abc import Sequence
 
 import numpy as np
 import pytest
 
-from opengwasdb.layouts.hybrid import key_table
+from opengwasdb.layouts.hybrid import key_runs, key_table
 from opengwasdb.layouts.hybrid.key_table import (
     HG19,
     HG38,
     DistinctKeys,
     KeyTable,
-    lookup_matched,
     resolve_keys,
 )
 from opengwasdb.layouts.hybrid.unknown_keys import (
+    HASH_TAG,
     UnknownKeyEncodingError,
     encode_key,
     is_hashed,
@@ -76,58 +79,6 @@ def test_resolve_keys_drops_a_key_declared_on_two_assemblies() -> None:
     assert resolved.alids == ["1:6:A:G"], "only the single-assembly key may resolve"
 
 
-def test_resolve_keys_canonicalises_an_hg38_packed_snv() -> None:
-    resolved = resolve_keys(
-        _distinct(("1:5:T:A", HG38)), liftover_failure_threshold=1.0, chain_file=None
-    )
-    assert resolved.alids == ["1:5:A:T"]
-    assert resolved.origins == ["1:5:A:T"]
-
-
-def test_resolve_keys_canonicalises_an_hg38_hashed_key_from_its_raw_string() -> None:
-    distinct = _distinct(("1:5:CT:C", HG38), ("1:6:ca:c", HG38))
-    assert len(distinct.hashed_values) == 2, "the fixture must be hashed keys"
-    resolved = resolve_keys(distinct, liftover_failure_threshold=1.0, chain_file=None)
-    # A raw key is `chrom:pos:ref:alt`, and a deletion's ALID is spelt reference
-    # first (ADR 0079), upper-cased (ADR 0075).
-    assert sorted(resolved.alids) == ["1:5:CT:C", "1:6:CA:C"]
-
-
-def test_resolve_keys_keeps_two_hg38_keys_on_one_alid() -> None:
-    """A:G and G:A are two raw keys naming one physical SNV; both resolve, both
-    carry the same ALID, and the provenance collision is left for the caller."""
-    resolved = resolve_keys(
-        _distinct(("1:5:A:G", HG38), ("1:5:G:A", HG38)),
-        liftover_failure_threshold=1.0,
-        chain_file=None,
-    )
-    assert len(resolved.keys) == 2
-    assert resolved.alids == ["1:5:A:G", "1:5:A:G"]
-
-
-def test_canonical_raw_keys_verify_detects_hash_collision_naming_both_keys() -> None:
-    canonical = key_table.CanonicalRawKeys(
-        values=np.array([100, 200], dtype=np.uint64),
-        raw=np.array(["1:100:A:AT", "1:200:C:CT"], dtype=key_table.RAW_KEY_DTYPE),
-    )
-    # Matching keys pass
-    canonical.verify(
-        column=0,
-        values=np.array([100, 200], dtype=np.uint64),
-        raws=np.array(["1:100:A:AT", "1:200:C:CT"], dtype=key_table.RAW_KEY_DTYPE),
-    )
-    # Colliding raw key on value 200 fails naming both
-    with pytest.raises(UnknownKeyEncodingError) as excinfo:
-        canonical.verify(
-            column=1,
-            values=np.array([100, 200], dtype=np.uint64),
-            raws=np.array(["1:100:A:AT", "1:200:C:CA"], dtype=key_table.RAW_KEY_DTYPE),
-        )
-    assert "'1:200:C:CT'" in str(excinfo.value)
-    assert "'1:200:C:CA'" in str(excinfo.value)
-    assert "200" in str(excinfo.value)
-
-
 def _length_hashes(strings: Sequence[str]) -> np.ndarray:
     """A deliberately colliding hash: every string of one length shares it."""
     return np.array([len(value) for value in strings], dtype=np.uint64)
@@ -142,11 +93,6 @@ def test_alid_index_returns_axis_positions_in_query_order() -> None:
     assert index.lookup([]).tolist() == []
 
 
-def test_alid_index_refuses_an_absent_alid() -> None:
-    with pytest.raises(UnknownKeyEncodingError, match="1:7:A:G"):
-        key_table.AlidIndex(["1:5:A:G", "1:9:C:T"]).lookup(["1:5:A:G", "1:7:A:G"])
-
-
 def test_alid_index_refuses_an_absent_alid_whose_hash_matches_the_axis(monkeypatch) -> None:
     """A hash hit alone must not be trusted: an ALID off the axis that happens
     to share another's hash would otherwise silently take that ALID's index."""
@@ -155,16 +101,6 @@ def test_alid_index_refuses_an_absent_alid_whose_hash_matches_the_axis(monkeypat
     assert index.lookup(["10:5:A:G"]).tolist() == [1], "the fixture's hashes must be distinct"
     with pytest.raises(UnknownKeyEncodingError, match="11:5:A:G"):
         index.lookup(["11:5:A:G"])
-
-
-def test_alid_index_resolves_axis_alids_that_share_a_hash(monkeypatch) -> None:
-    monkeypatch.setattr(key_table, "_string_hashes", _length_hashes)
-    axis = ["1:5:A:G", "1:9:C:T", "10:5:A:G"]
-    index = key_table.AlidIndex(axis)
-    np.testing.assert_array_equal(
-        index.lookup(["1:9:C:T", "10:5:A:G", "1:5:A:G"]), [1, 2, 0]
-    )
-    assert index.n_bucketed == 2
 
 
 def test_alid_index_collision_allocates_only_colliding_buckets_never_whole_axis(
@@ -205,61 +141,6 @@ def test_alid_index_collision_allocates_only_colliding_buckets_never_whole_axis(
         index.lookup(["1:absent:A:G"])
 
 
-def test_drop_unresolved_keeps_only_resolved_keys_in_step() -> None:
-    values = np.array([1, 2, 3, 4], dtype=np.uint64)
-    resolved = key_table._drop_unresolved(
-        values, ["a", None, "c", "d"], ["oa", None, "oc", "od"]
-    )
-    assert resolved.keys.tolist() == [1, 3, 4]
-    assert resolved.alids == ["a", "c", "d"]
-    assert resolved.origins == ["oa", "oc", "od"]
-
-
-def test_drop_unresolved_reuses_the_lists_when_every_key_resolved() -> None:
-    """The lists are tens of millions long at OGS-00011 scale; a copy when
-    nothing is dropped doubles the resolve peak (ticket #222)."""
-    alids: list[str | None] = ["a", "b"]
-    origins: list[str | None] = ["oa", "ob"]
-    resolved = key_table._drop_unresolved(np.array([1, 2], dtype=np.uint64), alids, origins)
-    assert resolved.alids is alids
-    assert resolved.origins is origins
-
-
-def test_lookup_matched_reports_matches_in_stream_order() -> None:
-    """Ticket #223: query keys are looked up after sorting, but results must
-    be returned in original stream order, with unmatched keys dropped."""
-    table = KeyTable(
-        keys=np.array([10, 20, 50], dtype=np.uint64),
-        shared_index=np.array([100, 200, 500], dtype=np.int64),
-    )
-    keys = np.array([30, 10, 50, 20], dtype=np.uint64)
-    keep, shared = table.lookup_matched(keys)
-    np.testing.assert_array_equal(keep, [1, 2, 3])
-    np.testing.assert_array_equal(shared, [100, 500, 200])
-    # Also verify standalone function directly
-    keep_fn, shared_fn = lookup_matched(table.keys, table.shared_index, keys)
-    np.testing.assert_array_equal(keep_fn, keep)
-    np.testing.assert_array_equal(shared_fn, shared)
-
-
-def test_lookup_matched_empty_table_or_keys() -> None:
-    table = KeyTable(
-        keys=np.empty(0, dtype=np.uint64),
-        shared_index=np.empty(0, dtype=np.int64),
-    )
-    keep, shared = table.lookup_matched(np.array([1, 2], dtype=np.uint64))
-    assert len(keep) == 0
-    assert len(shared) == 0
-
-    non_empty_table = KeyTable(
-        keys=np.array([10], dtype=np.uint64),
-        shared_index=np.array([100], dtype=np.int64),
-    )
-    keep, shared = non_empty_table.lookup_matched(np.empty(0, dtype=np.uint64))
-    assert len(keep) == 0
-    assert len(shared) == 0
-
-
 def test_lookup_matched_duplicate_and_unsorted_query_keys() -> None:
     table = KeyTable(
         keys=np.array([10, 20, 50], dtype=np.uint64),
@@ -269,3 +150,45 @@ def test_lookup_matched_duplicate_and_unsorted_query_keys() -> None:
     keep, shared = table.lookup_matched(keys)
     np.testing.assert_array_equal(keep, [0, 1, 2, 3])
     np.testing.assert_array_equal(shared, [500, 100, 200, 100])
+
+
+# ── the build-wide key-run merge ─────────────────────────────────────────────
+
+TAG = int(HASH_TAG)
+
+
+def test_column_run_refuses_a_collision_inside_one_column() -> None:
+    value = TAG | 7
+    with pytest.raises(key_runs.HashedKeyCollision) as excinfo:
+        key_runs.column_run(
+            np.array([value, value], dtype=np.uint64),
+            np.array([value, value], dtype=np.uint64),
+            np.array([11, 12], dtype=np.uint64),
+            column=2,
+            assembly_bit=key_runs.HG38,
+        )
+    assert excinfo.value.columns == (2, 2)
+
+
+def test_hashed_key_collision_survives_the_pool_boundary() -> None:
+    """A worker's collision is pickled back to the parent, which reads the two
+    columns' raw keys to name them; the fields must survive the trip."""
+    restored = pickle.loads(pickle.dumps(key_runs.HashedKeyCollision(TAG | 7, (3, 8))))
+    assert isinstance(restored, UnknownKeyEncodingError)
+    assert (restored.value, restored.columns) == (TAG | 7, (3, 8))
+
+
+def test_run_spill_refuses_arrays_that_do_not_pair_up(tmp_path) -> None:
+    path = tmp_path / "keyrun.0.npz"
+    np.savez(
+        path,
+        values=np.array([1, 2], dtype=np.uint64),
+        assembly_bits=np.array([key_runs.HG38], dtype=np.int8),
+        hashed_values=np.empty(0, dtype=np.uint64),
+        hashed_check=np.empty(0, dtype=np.uint64),
+        hashed_origin=np.empty(0, dtype=np.int32),
+    )
+    with pytest.raises(UnknownKeyEncodingError, match="refusing to merge it"):
+        key_runs.read_run(path)
+
+

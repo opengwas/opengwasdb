@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from opengwasdb.variants.dbsnp import PROVENANCE, DbsnpError
 from tests.cpra_stores import assert_values, source_cpras, values
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.test_cpra_completion import _project_on_the_first_eigenvector, _write_panel_block
-from tests.test_cpra_ragged_ssf import _A, _source
+from tests.test_cpra_ragged_build import _A, _source
 
 _LEFT = "1:100004:CAA:C"
 _NAMED = "1:100016:A:G"
@@ -39,16 +40,19 @@ class _Inputs:
     source: Path
     destination: Path
 
-    def complete_args(self) -> list[str]:
+    def complete_args(self, destination: Path | None = None) -> list[str]:
         return [
-            "complete-ragged", str(self.source), str(self.destination),
+            "complete-ragged", str(self.source), str(destination or self.destination),
             "--ld-panel", str(self.panel), "--byte-genome", str(self.genome),
             "--dbsnp", str(self.dbsnp), "--release-id", "completed",
         ]
 
 
-@pytest.fixture
-def inputs(tmp_path: Path) -> _Inputs:
+@pytest.fixture(scope="module")
+def inputs(tmp_path_factory: pytest.TempPathFactory) -> _Inputs:
+    """The observed 0.4.0 build and what completes it, made once. Its `destination`
+    is the completion `completed` makes; a test that writes copies what it writes to."""
+    tmp_path = tmp_path_factory.mktemp("cpra-ragged")
     genome = primary_genome(tmp_path / "genome.bytes")
     dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome)
     panel = tmp_path / "panel"
@@ -86,14 +90,22 @@ def inputs(tmp_path: Path) -> _Inputs:
     return _Inputs(genome, dbsnp, panel, source, tmp_path / "completed")
 
 
-def test_cli_preserves_observed_rows_and_adds_only_retained_cpras(
-    inputs: _Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _project_on_the_first_eigenvector(monkeypatch)
-    runner = CliRunner()
-    result = runner.invoke(app, inputs.complete_args())
+@pytest.fixture(scope="module")
+def completed(inputs: _Inputs) -> dict:
+    """`complete-ragged` of the observed build into `inputs.destination`, once: its
+    summary line. Never written to."""
+    with pytest.MonkeyPatch.context() as patch:
+        _project_on_the_first_eigenvector(patch)
+        result = CliRunner().invoke(app, inputs.complete_args())
     assert result.exit_code == 0, (result.output, result.exception)
-    summary = json.loads(result.output.splitlines()[-1])
+    return json.loads(result.output.splitlines()[-1])
+
+
+def test_cli_preserves_observed_rows_and_adds_only_retained_cpras(
+    inputs: _Inputs, completed: dict, tmp_path: Path,
+) -> None:
+    runner = CliRunner()
+    summary = completed
     assert summary["regions_without_block"] == []
     assert summary["association_coverage"] == "cis_and_signals"
 
@@ -140,11 +152,12 @@ def test_cli_preserves_observed_rows_and_adds_only_retained_cpras(
 
 
 def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
-    inputs: _Inputs, monkeypatch: pytest.MonkeyPatch,
+    inputs: _Inputs, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     _project_on_the_first_eigenvector(monkeypatch)
-    inputs.destination.mkdir()
-    previous = inputs.destination / "previous"
+    destination = tmp_path / "completed"
+    destination.mkdir()
+    previous = destination / "previous"
     previous.write_bytes(b"previous release")
 
     def interrupted(*args, **kwargs):
@@ -153,10 +166,10 @@ def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
     runner = CliRunner()
     with monkeypatch.context() as patched:
         patched.setattr(complete, "_write_completed_zarr", interrupted)
-        stopped = runner.invoke(app, [*inputs.complete_args(), "--overwrite"])
+        stopped = runner.invoke(app, [*inputs.complete_args(destination), "--overwrite"])
     assert isinstance(stopped.exception, RuntimeError)
     assert "stopped after block checkpoints" in str(stopped.exception)
-    checkpoint = checkpoint_dir_for(inputs.destination)
+    checkpoint = checkpoint_dir_for(destination)
     saved = (checkpoint / "build_params.json").read_bytes()
     assert json.loads(saved)["checkpoint_format"] == CPRA_CHECKPOINT_FORMAT
     blocks = {path: path.read_bytes() for path in (checkpoint / "blocks").glob("*.npz")}
@@ -180,19 +193,16 @@ def test_ragged_resume_keeps_cpra_blocks_and_refuses_changed_table(
     resumed = runner.invoke(app, ["complete-ragged-resume", str(checkpoint)])
     assert resumed.exit_code == 0, (resumed.output, resumed.exception)
     assert not checkpoint.exists()
-    assert set(values(inputs.destination)) - set(values(inputs.source)) == {_LEFT, _NAMED}
+    assert set(values(destination)) - set(values(inputs.source)) == {_LEFT, _NAMED}
 
 
-@pytest.mark.parametrize("changed", ["panel", "genome"])
 def test_ragged_observed_view_refuses_a_different_reference(
-    inputs: _Inputs, monkeypatch: pytest.MonkeyPatch, changed: str,
+    inputs: _Inputs, completed: dict, tmp_path: Path,
 ) -> None:
     from opengwasdb.validation.observed_view import check_observed_view
 
-    _project_on_the_first_eigenvector(monkeypatch)
-    result = CliRunner().invoke(app, inputs.complete_args())
-    assert result.exit_code == 0, (result.output, result.exception)
-    panel_table = inputs.panel / "EUR" / "1" / "100005-100022.tsv"
+    panel = Path(shutil.copytree(inputs.panel, tmp_path / "panel"))
+    panel_table = panel / "EUR" / "1" / "100005-100022.tsv"
     panel_table.write_bytes(panel_table.read_bytes() + b"\n")
     with pytest.raises(ObservedViewRefused, match="recorded panel digest"):
-        check_observed_view(inputs.source, inputs.destination, seed=2, ld_panel=inputs.panel)
+        check_observed_view(inputs.source, inputs.destination, seed=2, ld_panel=panel)

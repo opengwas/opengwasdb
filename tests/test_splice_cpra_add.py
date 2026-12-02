@@ -20,6 +20,7 @@ from tests.cli_output import normalize_cli_output
 from tests.cpra_genome import contig
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.pass2_fixtures import write_vcf
+from tests.splice_releases import answer_proof_stood_down
 from tests.test_cpra_completion import write_panel
 from tests.test_cpra_hybrid import _HEADER, _VCF, _row
 
@@ -52,10 +53,9 @@ def _source_record(source: Path, reference: Path, dbsnp: Path, output: Path) -> 
     return output
 
 
-@pytest.fixture
-def hashed_files(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Every path any hashing owner is asked to hash while a test runs (#536): the dbSNP
-    table's data files must never appear, only its provenance."""
+def _spy_hashing(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every path any hashing owner is asked to hash while ``monkeypatch`` holds (#536): the
+    dbSNP table's data files must never appear, only its provenance."""
     from opengwasdb.completion import naming
     from opengwasdb.layouts.hybrid import build as hybrid_build
     from opengwasdb.layouts.hybrid import checkpoint as hybrid_checkpoint
@@ -81,9 +81,41 @@ def hashed_files(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 @pytest.fixture
-def completed_pair(
-    tmp_path: Path, hashed_files: list[str],
-) -> tuple[Path, Path, Path, list[str]]:
+def hashed_files(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """What is hashed while a test runs (`_spy_hashing`); `_seed` records its own build's."""
+    return _spy_hashing(monkeypatch)
+
+
+#: Where `_seed` records what its builds hashed, relative to its directory where they can be.
+SEED_HASHED = "seed-hashed-files.json"
+
+
+@pytest.fixture
+def completed_pair(_seed: Path, tmp_path: Path) -> tuple[Path, Path, Path, list[str]]:
+    """A private copy, at `tmp_path`, of `_seed`'s directory: SOURCE, the Increment, the
+    attestation and the reference pair."""
+    shutil.copytree(_seed, tmp_path, dirs_exist_ok=True)
+    references = ["--byte-genome", str(tmp_path / "genome"),
+                  "--dbsnp", str(tmp_path / "dbsnp" / "table")]
+    return tmp_path / "source", tmp_path / "increment", tmp_path / "source.json", references
+
+
+@pytest.fixture(scope="module")
+def _seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A completed CPRA SOURCE of four Analyses and a completed Increment of one, built
+    once for the module through the Registry's commands."""
+    tmp_path = tmp_path_factory.mktemp("cpra-add")
+    with pytest.MonkeyPatch.context() as patched:
+        hashed = _spy_hashing(patched)
+        _build_seed(tmp_path)
+    (tmp_path / SEED_HASHED).write_text(json.dumps([
+        str(Path(p).relative_to(tmp_path)) if Path(p).is_relative_to(tmp_path) else p
+        for p in hashed
+    ]), encoding="utf-8")
+    return tmp_path
+
+
+def _build_seed(tmp_path: Path) -> None:
     genome = primary_genome(tmp_path / "genome")
     dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome)
     panel = write_panel(tmp_path / "ld-panel")
@@ -135,7 +167,8 @@ def completed_pair(
          "--source-record", str(record), "--checkpoint")
     _cli("complete-hybrid", str(observed_inc), str(increment), *complete,
          "--release-id", "inc-complete", "--increment-of", str(source))
-    return source, increment, record, reference
+    assert (record, reference) == (tmp_path / "source.json", [
+        "--byte-genome", str(genome), "--dbsnp", str(tmp_path / "dbsnp" / "table")])
 
 
 def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
@@ -164,12 +197,15 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
         assert receipt["validate"]["ok"]
     assert original == (release_fingerprint(source), release_fingerprint(increment))
     # #536: the Increment build, its checkpoint, both completions, the full splice and its
-    # proof read the table through the recorded receipt: no data file is ever hashed.
+    # proof read the table through the recorded receipt: no data file is ever hashed. The
+    # builds ran once for the module, and `_seed` recorded what they hashed.
     table = Path(references[3])
-    assert hashed_files, "the spies saw the Byte Genome and the other inputs hashed"
-    assert {Path(p).name for p in hashed_files if Path(p).is_relative_to(table)} <= {
+    seeded = json.loads((table.parents[1] / SEED_HASHED).read_text(encoding="utf-8"))
+    assert seeded and hashed_files, "the spies saw the Byte Genome and the other inputs hashed"
+    hashed = [*hashed_files, *(str(table.parents[1] / path) for path in seeded)]
+    assert {Path(p).name for p in hashed if Path(p).is_relative_to(table)} <= {
         "provenance.json"
-    }, hashed_files
+    }, hashed
     release = open_release(destination)
     source_dropped = open_release(source).manifest.provenance["admission"]["dropped"]
     increment_dropped = open_release(increment).manifest.provenance["admission"]["dropped"]
@@ -292,7 +328,18 @@ def test_native_cpra_destination_inside_the_increment_is_refused_before_anything
 def test_native_cpra_splice_restates_admission_for_current_membership(
     completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
 ) -> None:
+    """Each splice restates SOURCE's and the Increment's Admission counts for the
+    Analyses it holds, for a drop, a drop with an add, and a drop of that. The answer
+    proof is stood down: `test_native_cpra_add_writes_signed_overflow_and_proves_both_
+    inputs` proves it, through the write and `--prove-only`."""
     source, increment, record, references = completed_pair
+    with answer_proof_stood_down():
+        _restates_admission(source, increment, record, references, tmp_path)
+
+
+def _restates_admission(
+    source: Path, increment: Path, record: Path, references: list[str], tmp_path: Path,
+) -> None:
     original = release_fingerprint(source), release_fingerprint(increment)
     assert open_release(source).manifest.provenance["admission"]["dropped"]["ref_mismatch"] == 2
     assert open_release(increment).manifest.provenance["admission"]["dropped"]["ref_mismatch"] == 1
@@ -327,8 +374,6 @@ def test_native_cpra_splice_restates_admission_for_current_membership(
             **dict.fromkeys(("base-0", "base-2", "base-3"), {}),
             **({"added": {"ref_mismatch": 1}} if name == "mixed" else {}),
         }
-        proof = json.loads(_cli(*args, "--prove-only"))
-        assert proof["proof"]["answer_proof"]["differences"] == 0
     again = tmp_path / "successive-drop"
     _cli("splice-release", str(tmp_path / "mixed"), str(again), *references, "--drop", "added")
     assert open_release(again).manifest.provenance["admission"]["dropped"]["ref_mismatch"] == 0

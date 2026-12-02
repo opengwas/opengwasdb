@@ -1,5 +1,6 @@
 """Every answer carries `beta` and `pval` from the one function that derives them
-(ADR 0104), on the six `store_reader_digests` fixture releases.
+(ADR 0104), on two of the six `store_reader_digests` fixture releases, as the Store
+Reader contract bundle commits them (read only, so nothing is built).
 
 What those releases answer was pinned in `tests/golden/store_reader_digests.json` until
 #474; the Store Reader contract bundle (`tests/store_reader_contract/`) holds it now
@@ -19,16 +20,13 @@ from opengwasdb.store.query_digests import expects_refusal, query_shapes
 from opengwasdb.store_reader.stats import association_statistics
 from opengwasdb.store_reader.top_hits import UnstoredThresholdError
 
-RELEASES = [
-    f"{layout}_{state}"
-    for layout in ("dense", "hybrid", "ragged")
-    for state in ("completed", "observed")
-]
+#: A Hybrid release reads through both kinds of component; the Ragged Reference-Completed
+#: one is the fixture whose answers hold missing rows.
+RELEASES = ["hybrid_completed", "ragged_completed"]
 
 
-@pytest.fixture(scope="module")
-def releases(digest_releases: dict[str, Path]) -> dict[str, Path]:
-    return digest_releases
+#: The contract bundle's committed releases.
+BUNDLE = Path(__file__).parent / "store_reader_contract" / "releases"
 
 
 #: The arrays the Store Reader derives (ADR 0104), on every record and resolved row.
@@ -36,11 +34,9 @@ DERIVED = ("beta", "pval")
 
 
 @pytest.mark.parametrize("name", RELEASES)
-def test_every_answer_carries_beta_and_pval_from_the_one_function(
-    releases: dict[str, Path], name: str
-):
+def test_every_answer_carries_beta_and_pval_from_the_one_function(name: str):
     counts = {"rows": 0, "missing": 0, "resolved": 0}
-    with query_store(releases[name]) as q:
+    with query_store(BUNDLE / name) as q:
         for shape, ask in query_shapes(q).items():
             try:
                 result = ask()

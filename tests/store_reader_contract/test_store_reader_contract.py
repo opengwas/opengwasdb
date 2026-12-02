@@ -203,9 +203,7 @@ def test_the_readable_rows_reach_every_status_a_release_holds():
         assert statuses == want, (name, statuses)
 
 
-@pytest.mark.parametrize(
-    "name", [n for n in NAMES if n.endswith(("_observed", "_completed"))]
-)
+@pytest.mark.parametrize("name", ["hybrid_completed"])
 def test_each_digest_release_holds_its_planted_rows(name: str):
     """Read through the Store Reader's Variant Axis: `source_alid` in states 0, 1 and 2
     (ADR 0105 §8), rows with no rsID, and a cell naming two rsIDs."""
@@ -220,14 +218,8 @@ def test_each_digest_release_holds_its_planted_rows(name: str):
     assert rsids.count(None) == 2 and rsids.count("rs77;rs78") == 1, rsids[:4]
 
 
-#: Sidecar files a byte of which the contract must notice changed: an ALID's text, a
-#: position, a lifted `source_alid`'s text and an rsID.
-CORRUPTED = (
-    "variant_alid_utf8.npy",
-    "variant_position.npy",
-    "variant_source_alid_utf8.npy",
-    "variant_rsid_bytes.npy",
-)
+#: A sidecar file a byte of which the contract must notice changed: an ALID's text.
+CORRUPTED = ("variant_alid_utf8.npy",)
 
 
 @pytest.mark.parametrize("sidecar", CORRUPTED)

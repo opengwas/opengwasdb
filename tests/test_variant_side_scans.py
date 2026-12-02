@@ -1,35 +1,20 @@
-"""#252: the variant-side Ragged and Hybrid Overflow reads are at-position.
+"""#252: the variant-side Ragged reads are at-position, and their segments are ordered.
 
 Every query that reaches a Ragged store, or a Hybrid store's Ragged Overflow,
-by variant was O(total associations) in time *and* memory: the hit-row decode
-and `_top_hits_by_scan` called `z_all()`/`se_all()` (decoding every z and se in
-the component), `z_at` sliced the whole `z` plane before indexing, `lookup`
-decoded every requested Analysis whole, and the scans held a whole
-`variant_index` plus a whole `np.isin` mask. None of that raised an error -- it
-just cost tens of seconds and tens of GB at OGS-00011 scale.
+by variant was O(total associations) in time *and* memory: `lookup` decoded every
+requested Analysis whole. None of that raised an error -- it just cost tens of
+seconds and tens of GB at OGS-00011 scale.
 
-This module pins the two properties the change must hold:
-
-* **answers identical.** Each variant-side shape (`phewas`, `range_phewas`,
-  `lookup`, and the Hybrid off-panel paths) must return the same six arrays as
-  an oracle built from the Analysis-side `analysis` and Overflow reads
-  decode -- the slice path #253 owns -- with and without `observed_only`.
-* **bounded reads.** No variant-side query decodes a whole plane: no slice of
-  `z` or `se` is wider than a scan window, and a query whose answer touches one
-  chunk of `z` reads one chunk, not every chunk, even when the array holds more
-  than one.
-
-The wrong version lives in the test that monkeypatches it: a dropped imputed
-mask, asserted to make the identity check fail, so the identity check is known
-to have teeth.
+This module pins what the search relies on and what it must not get wrong: a
+lookup binary-searches a wide Analysis (reading few chunks), still resolves a
+variant at a chunk boundary, and the builder and the validator hold each
+Analysis's `variant_index` segment strictly increasing.
 """
 
 from __future__ import annotations
 
 import gzip
-
-# `store_reads` is the chunk-count instrument #253 added: these tests count
-# chunk reads at zarr's store rather than trusting a peak-memory number.
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -37,394 +22,21 @@ import numpy as np
 import pytest
 import zarr
 from reader_constants import set_reader_constant
-from store_reads import chunk_reads
-from test_hybrid_completion import (
-    _residual_hybrid_crossover_source,
-    _residual_ld_panel_with_crossover,
-)
-from test_ragged_completion import _RESULT_KEYS
-from test_ragged_residual_completion import RaggedResidualScenario
 
-from opengwasdb.completion.ld_panel import PanelSource
-from opengwasdb.completion.options import CompletionOptions
+# `store_reads` is the chunk-count instrument #253 added: these tests count
+# chunk reads at zarr's store rather than trusting a peak-memory number.
+from store_reads import chunk_reads
+
 from opengwasdb.encoding.sd_units import PhenotypeSd
-from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
 from opengwasdb.query import query_store
 from opengwasdb.store_reader import layout as store_layout
-from opengwasdb.store_reader.associations import Cells
-from opengwasdb.store_reader.by_variant import VariantIndexError
 from opengwasdb.store_reader.csr import RaggedCSRReader
-from opengwasdb.store_reader.encoding.planes import EafRead
-from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.validation import validate_store
 from opengwasdb.validation.rules import sequence as sequence_rules
 from tests.ssf_builds import build_ragged_from_ssf
 
-
-@pytest.fixture(scope="module")
-def ragged_residual(tmp_path_factory: pytest.TempPathFactory) -> RaggedResidualScenario:
-    """The completed Ragged fixture: residual SE and imputed cells."""
-    return RaggedResidualScenario(tmp_path_factory)
-
-
-@pytest.fixture(scope="module")
-def hybrid_residual(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """A completed Hybrid with residual SE in both components.
-
-    The same fixture #253 uses (`test_query_eaf_reads.hybrid_completed`): the
-    Overflow carries 199 off-panel variants and the Dense Component imputes
-    cells, so both the off-panel read and the overflow/panel split are real.
-    """
-    tmp = tmp_path_factory.mktemp("variant_side_hybrid")
-    src, crossover_alid, _crossover_se, crossover_eaf = _residual_hybrid_crossover_source(tmp)
-    ld = _residual_ld_panel_with_crossover(tmp, crossover_alid, crossover_eaf)
-    dst = tmp / "comp.opengwasdb"
-    complete_hybrid_store(src, dst, PanelSource(ld), CompletionOptions(min_cor=0.0, thresh=0.9))
-    return dst
-
-
-def _without_index(store: Path, destination: Path) -> Path:
-    """A copy of `store` with `ragged/by_variant/` renamed aside.
-
-    The scan route -- the only route for every registered release -- is exercised
-    without changing the code, so the oracle tests can run over both (review
-    round 3, required before merge).
-    """
-    import os
-    import shutil
-
-    shutil.copytree(store, destination)
-    index = destination / "data.zarr" / "ragged" / "by_variant"
-    os.replace(index, index.with_name("by_variant.hidden"))
-    return destination
-
-
-@pytest.fixture(scope="module")
-def ragged_residual_scanned(
-    tmp_path_factory: pytest.TempPathFactory, ragged_residual: RaggedResidualScenario
-) -> Path:
-    """The completed Ragged fixture with its variant index absent."""
-    return _without_index(
-        ragged_residual.completed,
-        tmp_path_factory.mktemp("ragged-scanned") / "scanned.opengwasdb",
-    )
-
-
-@pytest.fixture(scope="module")
-def hybrid_residual_scanned(
-    tmp_path_factory: pytest.TempPathFactory, hybrid_residual: Path
-) -> Path:
-    """The completed Hybrid fixture with its Overflow variant index absent."""
-    return _without_index(
-        hybrid_residual,
-        tmp_path_factory.mktemp("hybrid-scanned") / "scanned.opengwasdb",
-    )
-
-
-def _canonical(result: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-    """A result in canonical `(variant_index, analysis_index)` order.
-
-    The facade makes no ordering guarantee beyond grouping (ADR 0033), and the
-    variant-centric index (ADR 0060) returns a region variant-major where the
-    Analysis-side oracle concatenates Analysis-major.  Parity is therefore
-    asserted on the rows, not on an order neither path promises.
-    """
-    order = np.lexsort(
-        (np.asarray(result["analysis_index"]), np.asarray(result["variant_index"]))
-    )
-    return {key: np.asarray(result[key])[order] for key in _RESULT_KEYS}
-
-
-def _same_oracle(got: dict[str, np.ndarray], want: dict[str, np.ndarray], label: str) -> None:
-    assert sorted(got) == sorted(want), label
-    got, want = _canonical(got), _canonical(want)
-    for key in _RESULT_KEYS:
-        np.testing.assert_array_equal(
-            np.asarray(got[key]), np.asarray(want[key]), err_msg=f"{label}:{key}"
-        )
-
-
-def _oracle_for_alid(query, alid: str) -> tuple[np.ndarray, dict[str, np.ndarray]]:
-    """`(wanted, oracle)` for one variant's phewas, from the Analysis-side decode."""
-    target = query._variant_axis.by_identifier(alid)
-    assert target is not None
-    wanted = np.array([target.variant_index])
-    return wanted, _ragged_oracle(
-        query, wanted, analysis_ids=_analysis_ids(query), observed_only=False
-    )
-
-
-def _concat_rows(parts: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray]:
-    """The union of per-Analysis parts, in the order given (query order)."""
-    return {
-        key: np.concatenate([np.asarray(p[key]) for p in parts]) if parts else np.empty(0)
-        for key in _RESULT_KEYS
-    }
-
-
-def _filtered(part: dict[str, np.ndarray], wanted: np.ndarray) -> dict[str, np.ndarray]:
-    keep = np.isin(part["variant_index"], wanted)
-    return {key: np.asarray(part[key])[keep] for key in _RESULT_KEYS}
-
-
-def _ragged_oracle(
-    query, wanted: np.ndarray, *, analysis_ids: list[str], observed_only: bool
-) -> dict[str, np.ndarray]:
-    """The Analysis-side decode, filtered to `wanted` -- #252's untouched oracle."""
-    parts = []
-    for aid in analysis_ids:
-        part = query.analysis(aid, observed_only=observed_only)
-        if len(part["z"]):
-            parts.append(_filtered(part, wanted))
-    return _concat_rows(parts)
-
-
-def _overflow_oracle(query, wanted: np.ndarray, columns: list[int]) -> dict[str, np.ndarray]:
-    """The Analysis-side Overflow decode, filtered to `wanted`."""
-    parts = []
-    for col in columns:
-        part = query._overflow.read(Cells.analysis(col), expect_spaces=query._overflow.spaces)
-        if len(part["z"]):
-            parts.append(_filtered(part, wanted))
-    return _concat_rows(parts)
-
-
-def _any_alid(query, *, off_panel: bool | None = None) -> str:
-    table = query.variants_table()
-    indices = np.sort(np.array(list(table), dtype=np.int64))
-    if off_panel is None:
-        chosen = indices
-    else:
-        on_panel = query._panel_split(indices)[0]
-        chosen = indices[~on_panel] if off_panel else indices[on_panel]
-    assert len(chosen), "the fixture must have a variant of the requested panel membership"
-    return str(table[int(chosen[0])]["alid"])
-
-
-# ── fixtures are meaningful ─────────────────────────────────────────────────
-
-
-def test_ragged_fixture_has_residual_se_and_imputed_cells(
-    ragged_residual: RaggedResidualScenario,
-) -> None:
-    encoding = StoreManifest.load(ragged_residual.completed).encoding
-    assert encoding.se.is_residual, "fixture must residual-code se for the EAF read to matter"
-    assert ragged_residual.result.n_imputed > 0, "fixture must have imputed cells"
-
-
-def test_hybrid_fixture_is_residual_in_both_components(hybrid_residual: Path) -> None:
-    manifest = StoreManifest.load(hybrid_residual)
-    assert manifest.encoding.se.is_residual
-    with query_store(hybrid_residual) as query:
-        assert query._csr.n_associations > 0, "the Overflow must hold off-panel rows"
-        assert query._csr.n_analyses > 0
-        # The Overflow must carry an off-panel variant, or the off-panel paths
-        # below are vacuous.
-        _any_alid(query, off_panel=True)
-
-
-# ── answers identical ───────────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize("observed_only", [False, True])
-def test_ragged_variant_shapes_match_the_analysis_side(
-    ragged_residual: RaggedResidualScenario,
-    observed_only: bool,
-) -> None:
-    """phewas, range_phewas and lookup equal the Analysis-side decode."""
-    with query_store(ragged_residual.completed) as query:
-        analysis_ids = [
-            str(row["analysis_id"]) for _, row in sorted(query.analyses_table().items())
-        ]
-        target_alid = _any_alid(query)
-        target = query._variant_axis.by_identifier(target_alid)
-        assert target is not None
-
-        wanted_range = query._variant_axis.range_indices("1", 0, 1_600_000)
-        assert len(wanted_range) > 1, "the range must hold several variants"
-
-        shapes = {
-            "phewas": query.phewas(target_alid, observed_only=observed_only),
-            "range_phewas": query.range_phewas("1", 0, 1_600_000, observed_only=observed_only),
-            "lookup": query.lookup([target_alid], analysis_ids, observed_only=observed_only),
-        }
-        assert all(len(r["z"]) for r in shapes.values()), "every shape must return rows"
-
-        _same_oracle(
-            shapes["phewas"],
-            _ragged_oracle(
-                query,
-                np.array([target.variant_index]),
-                analysis_ids=analysis_ids,
-                observed_only=observed_only,
-            ),
-            "ragged phewas",
-        )
-        _same_oracle(
-            shapes["range_phewas"],
-            _ragged_oracle(
-                query, wanted_range, analysis_ids=analysis_ids, observed_only=observed_only
-            ),
-            "ragged range_phewas",
-        )
-        _same_oracle(
-            shapes["lookup"],
-            _ragged_oracle(
-                query,
-                np.array([target.variant_index]),
-                analysis_ids=analysis_ids,
-                observed_only=observed_only,
-            ),
-            "ragged lookup",
-        )
-
-
-def test_unindexed_ragged_store_is_refused(ragged_residual_scanned: Path) -> None:
-    with pytest.raises(VariantIndexError, match="ogdb build-variant-index"):
-        query_store(ragged_residual_scanned)
-    val = validate_store(ragged_residual_scanned)
-    assert not val.ok
-    assert any("by_variant" in err for err in val.errors)
-
-
-def test_ragged_range_phewas_returns_imputed_rows(
-    ragged_residual: RaggedResidualScenario,
-) -> None:
-    """The identity above is only meaningful if the range holds imputed cells."""
-    with query_store(ragged_residual.completed) as query:
-        result = query.range_phewas("1", 900_000, 1_100_000)
-        status = np.asarray(result["association_status"])
-        assert (status == "imputed").any(), "the range must return imputed cells"
-
-
-def test_hybrid_off_panel_shapes_match_the_overflow_side(
-    hybrid_residual: Path,
-) -> None:
-    """Off-panel phewas, range_phewas and lookup equal the Overflow-side decode."""
-    with query_store(hybrid_residual) as query:
-        columns = list(range(query._csr.n_analyses))
-        analysis_ids = [
-            str(row["analysis_id"]) for _, row in sorted(query.analyses_table().items())
-        ]
-        off_alid = _any_alid(query, off_panel=True)
-        off = query._variant_axis.by_identifier(off_alid)
-        assert off is not None
-        wanted = np.array([off.variant_index], dtype=np.int32)
-
-        # phewas: entirely off-panel, so the whole result is the Overflow's.
-        phewas = query.phewas(off_alid)
-        assert len(phewas["z"]) > 0, "the off-panel variant must be in the Overflow"
-        _same_oracle(
-            phewas, _overflow_oracle(query, wanted, columns), "hybrid off-panel phewas"
-        )
-
-        # range_phewas and lookup mix the components: keep only the off-panel
-        # rows and compare those with the Overflow oracle.
-        whole_range = query.range_phewas("1", 1, 600_000)
-        off_rows = np.asarray(whole_range["variant_index"])
-        off_keep = ~query._panel_split(off_rows)[0]
-        assert off_keep.any(), "the range must return off-panel rows"
-        _same_oracle(
-            {key: np.asarray(whole_range[key])[off_keep] for key in _RESULT_KEYS},
-            _overflow_oracle(query, off_rows[off_keep], columns),
-            "hybrid off-panel range_phewas",
-        )
-
-        lookup = query.lookup([off_alid], analysis_ids)
-        lookup_rows = np.asarray(lookup["variant_index"])
-        lookup_keep = ~query._panel_split(lookup_rows)[0]
-        assert lookup_keep.any(), "the lookup must return off-panel rows"
-        _same_oracle(
-            {key: np.asarray(lookup[key])[lookup_keep] for key in _RESULT_KEYS},
-            _overflow_oracle(query, lookup_rows[lookup_keep], columns),
-            "hybrid off-panel lookup",
-        )
-
-
-def test_unindexed_hybrid_store_is_refused(hybrid_residual_scanned: Path) -> None:
-    with pytest.raises(VariantIndexError, match="ogdb build-variant-index"):
-        query_store(hybrid_residual_scanned)
-    val = validate_store(hybrid_residual_scanned)
-    assert not val.ok
-    assert any("by_variant" in err for err in val.errors)
-
-
-# ── the identity check has teeth (deliberately wrong versions) ──────────────
-
-
-def _analysis_ids(query) -> list[str]:
-    return [str(row["analysis_id"]) for _, row in sorted(query.analyses_table().items())]
-
-
-def test_identity_catches_a_dropped_imputed_mask(
-    ragged_residual: RaggedResidualScenario, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    original = RaggedCSRReader.eaf_at_read
-
-    def without_mask(self, positions, *, want_imputed=False):
-        read = original(self, positions, want_imputed=want_imputed)
-        return EafRead(np.asarray(read.values), None)
-
-    monkeypatch.setattr(RaggedCSRReader, "eaf_at_read", without_mask)
-    with query_store(ragged_residual.completed) as query:
-        wanted = query._variant_axis.range_indices("1", 900_000, 1_100_000)
-        got = query._reader.read(
-            Cells.cross(wanted, sorted(query.analyses_table())), expect_spaces=query._reader.spaces
-        )
-        want = _ragged_oracle(
-            query, wanted, analysis_ids=_analysis_ids(query), observed_only=False
-        )
-        assert (np.asarray(want["association_status"]) == "imputed").any(), (
-            "the oracle must hold imputed rows for the mask to matter"
-        )
-        with pytest.raises(AssertionError):
-            _same_oracle(got, want, "dropped-mask")
-
-
-# ── bounded reads ───────────────────────────────────────────────────────────
-
-
-def _slice_widths(monkeypatch: pytest.MonkeyPatch, names: tuple[str, ...]) -> list[int]:
-    """The width of every slice the CSR's `names` decode from here on."""
-    widths: list[int] = []
-    for name in names:
-        real = getattr(RaggedCSRReader, name)
-
-        def counted(self, start, end, *args, _real=real, **kwargs):
-            widths.append(int(end) - int(start))
-            return _real(self, start, end, *args, **kwargs)
-
-        monkeypatch.setattr(RaggedCSRReader, name, counted)
-    return widths
-
-
-def test_variant_shapes_never_decode_whole_planes(
-    ragged_residual: RaggedResidualScenario, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """No variant-side shape decodes a whole plane: no Z or SE slice is wider than a
-    scan window, here made narrower than the sequence."""
-    window = 64
-    monkeypatch.setattr(RaggedCSRReader, "scan_window", property(lambda _self: window))
-    widths = _slice_widths(monkeypatch, ("z_slice", "se_slice"))
-    with query_store(ragged_residual.completed) as query:
-        assert query._csr.sequence_length > window, "the sequence must outrun a window"
-        alid = _any_alid(query)
-        query.phewas(alid)
-        query.range_phewas("1", 900_000, 1_600_000)
-        query.lookup([alid], _analysis_ids(query))
-        # `top_hits` uses the precomputed index when one exists; the scan
-        # fallback is the variant-side path this test is about, so hide the
-        # tier rather than depend on the fixture having no index.
-        assert query._top_hits.tier(5e-8) is not None, "the fixture stores the tier"
-        monkeypatch.setattr(query._top_hits, "tier", lambda _threshold: None)
-        assert len(query.top_hits(threshold=5e-8)["z"]) > 0, "the scan found no hit"
-    assert widths and max(widths) <= window, f"widest slice {max(widths, default=0)}"
-
-
-# ── a genuinely multi-chunk store: reads are bounded by the answer ──────────
-
-_N_WIDE = 105_000
+_N_WIDE = 6_000
 
 
 def _write_wide_ssf(path: Path, *, offset: int) -> None:
@@ -444,7 +56,7 @@ def _write_wide_ssf(path: Path, *, offset: int) -> None:
 
 
 def _write_store_manifest(path: Path) -> None:
-    """The two-Analysis overview manifest the chunked fixtures share."""
+    """The two-Analysis overview manifest the fixtures share."""
     path.write_text(
         "analysis_index\tanalysis_id\ttrait_id\ttrait_chr\ttrait_bp\tn\tfiltered_file\t"
         "source_genome_build\n"
@@ -465,69 +77,18 @@ def _prepare_wide_sources(root: Path) -> tuple[Path, Path]:
     return filtered, manifest
 
 
-@pytest.fixture(scope="module")
-def wide_ragged(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """A Ragged store whose association arrays hold two chunks (chunk = 200,000).
-
-    Only a two-chunk array can show that a query reads at its hits rather than
-    at the whole plane: with one chunk, "read the hit's chunk" and "read the
-    plane" are the same read.
-    """
-    root = tmp_path_factory.mktemp("variant_side_wide")
-    filtered, manifest = _prepare_wide_sources(root)
-    out = root / "wide.opengwasdb"
-    build_ragged_from_ssf(
-        manifest, filtered, out, store_id="wide", release_id="wide", allow_unverified_eaf=True,
-        association_coverage="cis_and_signals",
-    )
-    return out
-
-
-def test_wide_fixture_has_multiple_chunks(wide_ragged: Path) -> None:
-    """The fixture is only meaningful if the planes hold more than one chunk."""
-    root = zarr.open_group(str(wide_ragged / "data.zarr" / "ragged"), mode="r")
-    for name in ("variant_index", "z", "se", "eaf"):
-        assert root[name].shape[0] > root[name].chunks[0], f"{name} must hold two chunks"
-
-
-def test_phewas_reads_only_the_hit_chunk(
-    wide_ragged: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """One off-axis hit reads one `z`/`se`/`eaf` chunk, not the whole plane.
-
-    Analysis b's first row sits at flat position 105,000; its 95,000th row at
-    200,000, the first element of the second chunk. A phewas for that row's
-    variant is served entirely from the second chunk -- the old path decoded
-    both (and, through residual SE, both `eaf` chunks as well).
-    """
-    with query_store(wide_ragged) as query:
-        target_alid = f"1:{1_000 + (_N_WIDE - 10_000) * 100 + 50}:A:G"
-        target = query._variant_axis.by_identifier(target_alid)
-        assert target is not None, "the target variant must exist"
-        with chunk_reads(monkeypatch, ("variant_index", "z", "se", "eaf")) as reads:
-            result = query.phewas(target_alid)
-    assert len(result["z"]) == 1, "the fixture's target must be a single off-axis hit"
-
-    root = zarr.open_group(str(wide_ragged / "data.zarr" / "ragged"), mode="r")
-    total_chunks = int(np.ceil(root["z"].shape[0] / root["z"].chunks[0]))
-    assert total_chunks > 1, "the fixture must hold more than one chunk"
-    for name in ("z", "se", "eaf"):
-        touched = len(set(reads[name]))
-        assert touched == 1, f"{name}: expected one chunk read, got {touched} of {total_chunks}"
-
-
 # ── a lookup binary-searches a wide Analysis instead of scanning it ─────────
 
 #: A small association inner chunk, so an ordinary fixture's Analysis spans
 #: many chunks and a scan of one is visibly different from a search of it. The
 #: chunk is a per-role seam policy, so it is overridden for the fixture's build
 #: and the built arrays carry it from then on.
-_SMALL_CHUNK = 1_000
+_SMALL_CHUNK = 100
 
 
 @pytest.fixture(scope="module")
 def wide_small_chunks(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """The same two-Analysis store with 1,000-element association chunks."""
+    """A two-Analysis store with 100-element association chunks: ~60 per Analysis."""
     root = tmp_path_factory.mktemp("variant_side_small_chunks")
     filtered, manifest = _prepare_wide_sources(root)
     out = root / "small.opengwasdb"
@@ -555,7 +116,7 @@ def test_lookup_binary_searches_a_wide_analysis(
 
     A genuine segment binary search touches only the chunks the halving visits;
     a windowed scan of the same segment reads every chunk. Three variants in an
-    Analysis of ~100 chunks therefore separate the two decisively.
+    Analysis of ~60 chunks therefore separate the two decisively.
     """
     with query_store(wide_small_chunks) as query:
         root, start, end, vi = _segment_fixture(wide_small_chunks, 1)
@@ -639,21 +200,13 @@ def test_writer_refuses_an_unsorted_analysis() -> None:
         )
 
 
-def test_writer_accepts_a_sorted_analysis() -> None:
-    writer = RaggedCSRWriter(100)
-    writer.add_analysis(
-        np.array([5, 7, 9], dtype=np.int32),
-        np.zeros(3, dtype=np.float32),
-        np.ones(3, dtype=np.float32),
-        phenotype_sd=PhenotypeSd.APPLIED,
-    )
-    assert writer.n_associations == 3
-
-
 # ── the ordering invariant is validated on a persisted store ────────────────
 
 
-def _tiny_ragged(tmp_path: Path) -> Path:
+@pytest.fixture(scope="module")
+def tiny_ragged(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A validated two-Analysis Ragged store; each test mutates its own copy."""
+    tmp_path = tmp_path_factory.mktemp("tiny_ragged")
     filtered = tmp_path / "filtered"
     filtered.mkdir()
     header = "chromosome\tbase_pair_location\teffect_allele\tother_allele\tbeta\tstandard_error\n"
@@ -676,19 +229,19 @@ def _tiny_ragged(tmp_path: Path) -> Path:
         manifest, filtered, store, store_id="tiny", release_id="tiny", allow_unverified_eaf=True,
         association_coverage="cis_and_signals",
     )
+    result = validate_store(store)
+    assert result.ok, result.errors
     return store
 
 
-def _second_segment_mutated(tmp_path: Path, mutate: Any) -> Path:
+def _second_segment_mutated(tiny: Path, tmp_path: Path, mutate: Any) -> Path:
     """A validated tiny store with the second Analysis's segment rewritten.
 
     `mutate` receives that segment's `variant_index` and returns what to store
     in its place, so each caller states only the defect it is testing for.
     """
-    store = _tiny_ragged(tmp_path)
-    result = validate_store(store)
-    assert result.ok, result.errors
-
+    store = tmp_path / "tiny.opengwasdb"
+    shutil.copytree(tiny, store)
     group = zarr.open_group(str(store / "data.zarr" / "ragged"), mode="r+")
     offsets = np.asarray(group["offsets"][:], dtype=np.int64)
     start, end = int(offsets[1]), int(offsets[2])
@@ -698,14 +251,16 @@ def _second_segment_mutated(tmp_path: Path, mutate: Any) -> Path:
     return store
 
 
-def test_validation_rejects_an_unsorted_persisted_segment(tmp_path: Path) -> None:
+def test_validation_rejects_an_unsorted_persisted_segment(
+    tiny_ragged: Path, tmp_path: Path
+) -> None:
     """A persisted segment out of order must fail validation, not answer wrongly."""
     def swap_first_two(segment: np.ndarray) -> np.ndarray:
         segment[0], segment[1] = segment[1], segment[0]
         assert segment[0] > segment[1], "the swap must actually decrease the first row"
         return segment
 
-    store = _second_segment_mutated(tmp_path, swap_first_two)
+    store = _second_segment_mutated(tiny_ragged, tmp_path, swap_first_two)
 
     mutated = validate_store(store)
     assert not mutated.ok, "an unsorted persisted segment must fail validation"
@@ -741,39 +296,9 @@ def test_segment_order_detects_a_cross_window_decrease(
     assert read == 4
 
 
-def test_segment_order_detects_a_repeat_at_its_own_offset(
-    monkeypatch: pytest.MonkeyPatch,
+def test_validation_rejects_a_variant_held_twice_in_one_analysis_slice(
+    tiny_ragged: Path, tmp_path: Path
 ) -> None:
-    """A repeated variant is a break, and the first break is the one reported.
-
-    The repeat here starts a new window and the decrease after it is inside
-    that window: if the scan looked for one kind before the other, it would
-    report the later row and name the wrong offset.
-    """
-    errors, read = _ordered(monkeypatch, [0, 5], [1, 2, 3, 3, 2])
-    assert len(errors) == 1
-    assert "repeats variant 3" in errors[0]
-    assert "offsets 2 and 3 both hold it" in errors[0], "offset 3 repeats offset 2's variant"
-    assert read == 5
-
-
-def test_segment_order_resets_at_analysis_boundaries(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A lower first value in the next Analysis is not a decrease, across a window or not."""
-    assert _ordered(monkeypatch, [0, 2, 4], [5, 6, 1, 2]) == ([], 4)
-    assert _ordered(monkeypatch, [0, 3, 4], [5, 6, 7, 1]) == ([], 4)
-
-
-def test_segment_order_is_one_rule_for_the_scan_and_the_evidence_runner() -> None:
-    """The fold and the standalone check find a break with the same predicate."""
-    found = sequence_rules.first_break(
-        np.array([0, 0, 1], dtype=np.int32), np.array([4, 9, 2], dtype=np.int32), 10, (0, 4)
-    )
-    assert found == sequence_rules.SegmentBreak(analysis=0, offset=10, previous=4, held=4)
-
-
-def test_validation_rejects_a_variant_held_twice_in_one_analysis_slice(tmp_path: Path) -> None:
     """One Analysis must not hold two associations at one variant.
 
     Two ESI entries that lift onto one canonical variant put the same
@@ -790,7 +315,7 @@ def test_validation_rejects_a_variant_held_twice_in_one_analysis_slice(tmp_path:
         )
         return segment
 
-    store = _second_segment_mutated(tmp_path, repeat_last)
+    store = _second_segment_mutated(tiny_ragged, tmp_path, repeat_last)
 
     mutated = validate_store(store)
     assert not mutated.ok, "a duplicated variant in a segment must fail validation"

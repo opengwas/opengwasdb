@@ -15,12 +15,17 @@ what each step dropped is in `<prefix>.conversion.json`.
 v2 holds X as three BCFs, PAR1, non-PAR and PAR2; they are concatenated in that order
 (`bcftools concat`) into one X fileset, since a build holds a chromosome in one fileset and keeps
 a PAR variant on X, and converted by `opengwasdb.ld.build.conversion.convert_x` (the PARs split
-off, a male's heterozygote outside them set missing, the PARs merged back onto X) with
+off, a male's heterozygote outside them set missing and its site dropped, the PARs merged back
+onto X) with
 `--update-sex` from `scripts/ld/make_sex_file.py`'s file (`$OPENGWASDB_LD_KEEP/sex.tsv`), since
 the build counts a male's one X copy. v2 has no Y or MT.
 An autosome's command is `opengwasdb.ld.build.conversion.conversion_args`, build-inputs §3's;
 X is converted in three plink2 steps (`conversion.x_steps`: `--split-par hg38`, then
-`--set-invalid-haploid-missing`, then `--merge-par`). Each runs with the panel's unrelated keep
+`--set-invalid-haploid-missing`, then `--merge-par --exclude` the sites `convert_x` found a male
+heterozygous at, between two `--missing` counts that find them): a non-PAR X variant with a
+heterozygous male among the kept samples is dropped, every sample stays, and each drop is recorded
+in `<prefix>.x-male-het.json` (ADR 0109, owner ruling 1 Dec 2026), which the build carries into the
+Store's provenance (`variant_filters.ploidy.conversions`). Each runs with the panel's unrelated keep
 file (§10, ADR 0088 decision 11); this script adds only plink2's threads and memory. A fileset
 is current only when its stamp (`<prefix>.stamp.json`, `conversion.stamp_matches`) records
 today's commands (every X step), source checksum, keep file hash and plink2 version. The stamp
@@ -63,7 +68,7 @@ from opengwasdb.ld.build.conversion import (
     write_stamp,
     x_steps,
 )
-from opengwasdb.ld.build.record import sha256
+from opengwasdb.ld.build.record import sha256, x_drops_current
 
 #: AFR first: it has the most variants, so its chr6 is the memory to watch.
 PANELS = ("AFR", "EUR", "EAS", "SAS", "AMR")
@@ -229,6 +234,13 @@ def convert_haploid(plink2: Path, panel: str, chrom: str, threads: int, memory_m
     return f"{panel} chr{chrom}: {kept['samples']} samples, {kept['variants']} variants kept"
 
 
+def current(chrom: int | str, out: Path, inputs: dict[str, str]) -> bool:
+    """`out` is made and its stamp is today's; X's drop record must also be there and whole (the
+    record is part of what X's conversion makes: `haploid.convert` checks its own the same way)."""
+    made = stamp_matches(out, inputs) and all(p.exists() for p in fileset_files(out))
+    return made and (chrom != "X" or x_drops_current(Path(f"{out}.pgen")))
+
+
 def convert_one(plink2: Path, panel: str, chrom: int | str, threads: int, memory_mb: int) -> str:
     if chrom in HAPLOID:
         return convert_haploid(plink2, panel, str(chrom), threads, memory_mb)
@@ -238,7 +250,7 @@ def convert_one(plink2: Path, panel: str, chrom: int | str, threads: int, memory
     commands = steps(chrom, source, keep, out, sex)
     inputs = stamp_inputs(plink2, commands, bcfs, keep, sex)
     name = f"{panel} chr{chrom}"
-    if stamp_matches(out, inputs) and all(p.exists() for p in fileset_files(out)):
+    if current(chrom, out, inputs):
         return f"{name}: skipped, stamp matches"
     Path(f"{out}.stamp.json").unlink(missing_ok=True)
     out.parent.mkdir(parents=True, exist_ok=True)
