@@ -185,15 +185,26 @@ def test_a_gate_records_what_its_stream_left_out():
     tally.faults.record("1:200:N:G", InvalidAllele("N"))
     gate.streamed(tally)
     gate.streamed(StreamTally())
+    # #540: rows kept at a lifted SNV whose REF was taken from GRCh38 are counted, not
+    # dropped, and the count survives the record.
+    gate.reference_changed(2)
+    gate.reference_changed(0)
 
     counts = gate.counts
     assert (counts.examined, counts.admitted, counts.eaf_made_absent) == (4, 2, 1)
+    assert counts.lift_reference_changed == 2
     assert counts.dropped == {Reason.CHROMOSOME_MISSING: 1, Reason.ALLELE_INVALID: 1}
     assert gate.dropped == [
         ("NA:100:A:G", Reason.CHROMOSOME_MISSING),
         ("1:200:N:G", Reason.ALLELE_INVALID),
     ]
     assert AdmissionCounts.from_dict(counts.as_dict()) == counts
+    # An `admission/17` entry predates the count: it decodes as unrecorded, never as 0,
+    # and a sum with it stays unrecorded (#540).
+    older = {key: n for key, n in counts.as_dict().items() if key != "lift_reference_changed"}
+    assert AdmissionCounts.from_dict(older).lift_reference_changed is None
+    assert (AdmissionCounts.from_dict(older) + counts).lift_reference_changed is None
+    assert (counts + AdmissionCounts.from_dict(older)).lift_reference_changed is None
 
 
 def _with_se(af: list[float], se: list[float], scores: list[float]) -> SourceRows:
@@ -369,7 +380,9 @@ CPRA_REASONS = [
 
 def test_admission_17_appends_the_cpra_reasons_after_past_contig_end():
     """A reason's code is its position (#316), so the 0.4.0 reasons are appended, in
-    spec §4.0's order, each logged by source key, and the rule set is `admission/17`."""
+    spec §4.0's order, each logged by source key. The rule set is `admission/18`: the
+    same reasons as `admission/17`, but a lifted SNV whose GRCh38 REF is its other allele
+    is admitted and counted `lift_reference_changed` (#540, ADR 0072)."""
     from opengwasdb.admission import rules
     from opengwasdb.admission.record import ADMISSION_RULES
     from opengwasdb.variants import cpra
@@ -377,7 +390,7 @@ def test_admission_17_appends_the_cpra_reasons_after_past_contig_end():
     order = [reason.value for reason in Reason]
     assert order[-6:] == ["past_contig_end", *CPRA_REASONS]
     assert {Reason(value) for value in CPRA_REASONS} <= rules.LOGGED
-    assert ADMISSION_RULES == "admission/17"
+    assert ADMISSION_RULES == "admission/18"
     # The owner names the reasons by the same strings.
     assert [
         cpra.REF_MISMATCH, cpra.ALLELE_NOT_REFERENCE, cpra.INDEL_REFERENCE_MISMATCH,

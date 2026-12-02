@@ -19,6 +19,11 @@
   (manifest keys, the variant-table column and file names) say CPRA; code identifiers
   are renamed in #517's slices as each is touched. CPRA formation lives in **ogquery**,
   against a memory-mapped byte genome (§7).
+- **1 Dec, owner, on [#367](https://github.com/opengwas/opengwasdb/issues/367) (D1;
+  [#540](https://github.com/opengwas/opengwasdb/issues/540)).** A lifted SNV whose
+  GRCh38 base is the source's other allele is **kept**, with REF taken from GRCh38 and
+  its statistics re-signed. Ruling 2 is narrowed for SNVs only (the note after the list
+  below).
 
 *Clarification, 28 Nov 2026 (#517's contract slice); the decision is unchanged.* Where
 Implementation item 1 says spec "§9 (signed for ALT)", it means spec **§5**, Allele
@@ -47,7 +52,11 @@ differ, the spec holds.
 - **`lift_reference_mismatch` for lifted SNVs and substitutions.** Ruling 2 extends the
   lifted indel's REF check to them. A lifted SNV or substitution whose declared REF,
   projected, GRCh38 does not carry is dropped and counted as `lift_reference_mismatch`.
-  §3's `ref_mismatch` is for a native row.
+  §3's `ref_mismatch` is for a native row. *Narrowed 1 Dec 2026 for SNVs* (the note
+  below): a lifted SNV whose GRCh38 REF is the source's other allele is kept, with REF
+  taken from GRCh38 and its statistics re-signed. A lifted SNV whose projected REF
+  disagrees with GRCh38 and whose other allele does too is still dropped, and so is
+  every lifted substitution and indel whose projected REF disagrees.
 - **`contig_not_primary`** (owner, 28 Nov). A GRCh38 source row on a contig other than
   the 25 primary ones (`chrUn_…`, alt or random) is dropped and counted under this new
   Admission reason, logged as `allele_not_reference` is, because a CPRA exists only on
@@ -56,6 +65,48 @@ differ, the spec holds.
   Its whole declared REF is compared with GRCh38's span at its position, and only then
   trimmed. `CC`/`TC` with `CC` declared, at a genome `CA`, is `ref_mismatch`. An
   undeclared one is trimmed first (ruling 9).
+
+*Clarification, 1 Dec 2026 (the owner's ruling on #367, D1; implemented by #540).* The
+0.4.0 shakedown found that ruling 2's extension to SNVs dropped real variants. In
+ukb-b-10001, 12,068 of 12,109 `lift_reference_mismatch` drops have the GRCh38 base equal
+to the hg19 ALT. In ukb-b-10753 the figure is 12,999 of 13,058. That is about 0.23% of
+each hg19 Analysis: the reference base changed between assemblies, and the variant did
+not. HNF1B's observed z of 6.6 was imputed as 5.16, and 39 such drops at chr17 ~74.85 Mb
+pushed one LD block across the completion gate.
+
+So a lifted **SNV** whose declared REF, projected, GRCh38 does not carry, but whose
+other allele GRCh38 does, is formed with REF taken from GRCh38. It goes through
+`to_cpra` with the other allele declared, exactly as a native site that declares that
+allele. Its effect allele's position (REF or ALT) signs its statistics for the
+resulting ALT, as for any row (spec §5). Its rows are admitted and counted
+`lift_reference_changed` in the Admission record, not dropped. The rule set's reasons
+are unchanged, but what it admits and counts changed, so it is `admission/18` (ADR
+0072's amendment of 2 Dec 2026), and `validate` fails a 0.4.0 release built under
+`admission/17` (`manifest.lift_reference_changed`). `to-cpra --assembly GRCh37` spells
+such a row as a Store keeps it.
+
+What stays dropped as `lift_reference_mismatch`:
+
+- a lifted SNV GRCh38 carries neither allele of (about 41 an Analysis);
+- a lifted substitution or indel whose projected REF disagrees with GRCh38, even where
+  GRCh38 carries its other allele. The ruling names SNVs, and for an indel the other
+  allele as REF turns an insertion into a deletion. A lifted substitution or indel whose
+  projected REF agrees is formed as before.
+
+A build refuses a `lift_reference_mismatch` SNV whose GRCh38 base is either of its
+alleles (`LiftMismatchCarriesAllele`), so a settlement that drops one again fails.
+
+The LD import's lift (`opengwasdb.ld.build.importing.lift._project_substitution`)
+**should follow** but is **not changed here**:
+
+- Why it should follow: Pan-UKB's GRCh37 REF changes at the same sites. A CPRA a GWAS
+  Store now holds would otherwise be missing from the LD Store that completes it.
+- What the change is: its rows would take sign −1 and the complemented frequency. The
+  `sign` the matrix writer already multiplies by (`importing.matrix.correlation`) is the
+  mechanism.
+- Why not here: it changes the LD Store's loss record (ld-store §2, ADR 0111), and #526
+  is rebuilding those LD Stores now. It follows under #526 (the orchestrator's ruling of
+  2 Dec 2026).
 
 In this ADR, **ALID** names today's key, `chr:pos:A1:A2` (SNVs alphabetical, indels
 reference-first since 0.2.2), and **CPRA** the 0.4.0 key.

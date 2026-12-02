@@ -4,8 +4,20 @@ Spec §4.0, ADR 0108 §7. A CPRA is formed by ogquery's `to_cpra` and nowhere el
 module asks it, once per distinct source site, and turns its answer into what a build
 needs. A site that forms one gets its CPRA and whether the source's effect allele is ALT
 (`effect_is_alt`, which rides on the site's routing entry, spec §5). A site that forms
-none gets the Admission reason its rows are dropped and counted under (`admission/17`),
+none gets the Admission reason its rows are dropped and counted under (`admission/17`'s
+reasons, which `admission/18` keeps),
 by spec §4.0's table: `to_cpra`'s status, the site's shape, and whether it was lifted.
+
+A lifted SNV whose declared REF GRCh38 does not carry, but whose other allele GRCh38
+does, is kept (#540, the owner's ruling of 1 Dec 2026; ADR 0108 ruling 2's note): the
+assembly's reference changed between builds, not the variant. Its CPRA takes REF from
+GRCh38, as `to_cpra` forms one whose other allele is declared, so the site's
+``effect_is_alt`` signs its statistics for the resulting ALT as any native row's does,
+and its verdict says so (``reference_changed``), for the build's
+`lift_reference_changed` count. A lifted SNV GRCh38 carries neither allele of is still
+`lift_reference_mismatch`, and a build refuses one GRCh38 carries the other allele of
+(`require_lift_mismatches_carry_neither`), naming the Analysis and the source site, which
+its callers add (`LiftMismatchCarriesAllele.naming`).
 
 The genome is a required keyword (ADR 0108 §7), so a caller that forgets it fails at
 type-check and at run time. `settle_sites` is the bulk form a build calls on its union:
@@ -21,7 +33,7 @@ the panels and LD Stores are CPRA too (#517's later slices, #462).
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Hashable, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from itertools import batched
@@ -106,13 +118,15 @@ class CpraVerdict:
     """A site's CPRA and whether its effect allele is ALT, or the reason it has none.
 
     Exactly one of ``cpra`` and ``reason`` is set; ``ref``, ``alt`` and
-    ``effect_is_alt`` are set with ``cpra``."""
+    ``effect_is_alt`` are set with ``cpra``. ``reference_changed`` says a lifted SNV was
+    formed with REF taken from GRCh38, the source's other allele (#540)."""
 
     cpra: str | None
     ref: str | None
     alt: str | None
     effect_is_alt: bool | None
     reason: CpraDrop | None
+    reference_changed: bool = False
 
     @property
     def formed(self) -> bool:
@@ -124,6 +138,9 @@ class CpraVerdict:
 _DECLARED_REF: dict[Declared, Literal["a1", "a2"] | None] = {
     "effect": "a1", "other": "a2", None: None,
 }
+#: The allele a lifted SNV's REF is taken from where GRCh38 contradicts its declared one:
+#: the source's other allele (#540).
+_CHANGED_REF: dict[Literal["a1", "a2"], Literal["a1", "a2"]] = {"a1": "a2", "a2": "a1"}
 
 
 def _dropped(reason: CpraDrop) -> CpraVerdict:
@@ -199,14 +216,29 @@ def _decided(site: SourceSite, label: str | None, sequence: ReferenceSequence) -
     if label is None:
         return _dropped(CpraDrop.LIFT_OFF_PRIMARY if site.lifted else CONTIG_NOT_PRIMARY)
     effect, other = normalise_allele(site.effect), normalise_allele(site.other)
-    result = to_cpra(
-        label, site.position, effect, other,
-        sequence=sequence,
-        declared_ref=_DECLARED_REF[site.declared],
-    )
+    declared = _DECLARED_REF[site.declared]
+    result = to_cpra(label, site.position, effect, other, sequence=sequence, declared_ref=declared)
+    if declared is not None and _reference_changes(result.status, site):
+        # GRCh38 carries the other allele: REF is taken from it (#540). Where it carries
+        # neither, the site stays the lifted mismatch it was.
+        again = to_cpra(
+            label, site.position, effect, other,
+            sequence=sequence, declared_ref=_CHANGED_REF[declared],
+        )
+        if again.status is CpraStatus.OK:
+            return CpraVerdict(again.cpra, again.ref, again.alt, again.a1_is_alt, None, True)
     if result.status is CpraStatus.OK:
         return CpraVerdict(result.cpra, result.ref, result.alt, result.a1_is_alt, None)
     return _dropped(_reason(result.status, site, indel=len(effect) != len(other)))
+
+
+def _reference_changes(status: CpraStatus, site: SourceSite) -> bool:
+    """Whether a declared site is asked again with its other allele as REF (#540): a
+    lifted SNV whose declared REF GRCh38 does not carry. Only an SNV (`_is_snv`, the
+    predicate that sends a site to the bulk path, which asks the same of every lifted
+    mismatch): the ruling names no other shape, so a substitution or indel stays
+    `lift_reference_mismatch`."""
+    return status is CpraStatus.REF_MISMATCH and site.lifted and _is_snv(site)
 
 
 def held_label(
@@ -301,26 +333,29 @@ class SnvSites:
 class SnvVerdicts:
     """Each SNV's verdict: ``cpra`` (as ogquery spelt it; None where none is formed), its
     ``ref`` and ``alt`` as ogquery answered them (ASCII bytes; 0 where none is formed),
-    ``effect_is_alt`` (False where none is formed) and ``reason``, the `CpraDrop` of a
-    site that forms none (None where one is formed)."""
+    ``effect_is_alt`` (False where none is formed), ``reason``, the `CpraDrop` of a
+    site that forms none (None where one is formed), and ``reference_changed``, a lifted
+    SNV formed with REF taken from GRCh38, its source's other allele (#540)."""
 
     cpra: npt.NDArray[np.object_]
     ref: npt.NDArray[np.uint8]
     alt: npt.NDArray[np.uint8]
     effect_is_alt: npt.NDArray[np.bool_]
     reason: npt.NDArray[np.object_]
+    reference_changed: npt.NDArray[np.bool_]
 
     def verdicts(self) -> list[CpraVerdict]:
         """Each row as `canonical_cpra` gives it."""
         out = []
-        for cpra, ref, alt, is_alt, reason in zip(
+        for cpra, ref, alt, is_alt, reason, changed in zip(
             self.cpra.tolist(), self.ref.tolist(), self.alt.tolist(),
-            self.effect_is_alt.tolist(), self.reason.tolist(), strict=True,
+            self.effect_is_alt.tolist(), self.reason.tolist(),
+            self.reference_changed.tolist(), strict=True,
         ):
             if cpra is None:
                 out.append(_dropped(reason))
                 continue
-            out.append(CpraVerdict(cpra, chr(ref), chr(alt), is_alt, None))
+            out.append(CpraVerdict(cpra, chr(ref), chr(alt), is_alt, None, changed))
         return out
 
 
@@ -330,12 +365,16 @@ def settle_snvs(sites: SnvSites, *, genome: CpraGenome) -> SnvVerdicts:
     Each chromosome spelling is judged once (`held_label`), so `chr1` and `1` are one
     contig, and ogquery's `to_cpra_snvs` is asked once per primary contig: it reads each
     distinct position of the contig once and decides every row as `to_cpra` does. A
-    status is mapped to its Admission reason by `drop_reason`, as for any site."""
+    lifted SNV whose declared REF GRCh38 does not carry is asked again with its other
+    allele declared (#540), as `canonical_cpra` asks it. A status is mapped to its
+    Admission reason by `drop_reason`, as for any site, and every lifted mismatch left
+    is checked against the genome (`require_lift_mismatches_carry_neither`)."""
     n = len(sites.position)
     cpra = np.full(n, None, dtype=object)
     ref, alt = np.zeros(n, dtype=np.uint8), np.zeros(n, dtype=np.uint8)
     effect_is_alt = np.zeros(n, dtype=bool)
     reason = np.full(n, None, dtype=object)
+    changed = np.zeros(n, dtype=bool)
     held = frozenset(genome.contigs)
     spellings, spelling = np.unique(sites.chromosome.astype(str), return_inverse=True)
     labels = [held_label(str(spelt), genome, held) for spelt in spellings]
@@ -351,13 +390,131 @@ def settle_snvs(sites: SnvSites, *, genome: CpraGenome) -> SnvVerdicts:
         )
         cpra[at], ref[at], alt[at] = answer.cpra, answer.ref, answer.alt
         effect_is_alt[at] = answer.a1_is_alt
-        for status in set(answer.status.tolist()) - {CpraStatus.OK}:
-            dropped = answer.status == status
-            lifted = sites.lifted[at]
+        status = answer.status.copy()
+        formed = (cpra, ref, alt, effect_is_alt, changed)
+        _change_lifted_references(sites, label, at, status, genome, formed)
+        lifted = sites.lifted[at]
+        for each in set(status.tolist()) - {CpraStatus.OK}:
+            dropped = status == each
             for was_lifted in (False, True):
                 rows = at[dropped & (lifted == was_lifted)]
-                reason[rows] = drop_reason(status, lifted=was_lifted, indel=False)
-    return SnvVerdicts(cpra, ref, alt, effect_is_alt, reason)
+                reason[rows] = drop_reason(each, lifted=was_lifted, indel=False)
+        mismatched = at[reason[at] == CpraDrop.LIFT_REFERENCE_MISMATCH]
+        require_lift_mismatches_carry_neither(
+            label, sites.position[mismatched], sites.effect[mismatched],
+            sites.other[mismatched], genome=genome, rows=mismatched,
+        )
+    return SnvVerdicts(cpra, ref, alt, effect_is_alt, reason, changed)
+
+
+#: A `SnvVerdicts`' formed columns, filled in place: cpra, ref, alt, effect_is_alt and
+#: reference_changed.
+_Formed = tuple[
+    npt.NDArray[np.object_], npt.NDArray[np.uint8], npt.NDArray[np.uint8],
+    npt.NDArray[np.bool_], npt.NDArray[np.bool_],
+]
+
+
+def _change_lifted_references(
+    sites: SnvSites, label: str, at: npt.NDArray[np.intp], status: npt.NDArray[np.object_],
+    genome: CpraGenome, formed: _Formed,
+) -> None:
+    """Ask `to_cpra_snvs` again, with the other allele declared, for each lifted SNV of
+    ``at`` whose declared REF GRCh38 does not carry (#540): where GRCh38 carries that
+    allele the site is formed with it as REF, ``status`` set OK and its row of
+    ``formed`` filled; elsewhere it keeps its mismatch."""
+    which = np.flatnonzero((status == CpraStatus.REF_MISMATCH) & sites.lifted[at])
+    if not len(which):
+        return
+    rows = at[which]
+    other_declared = np.where(
+        sites.declared[rows] == DECLARED_REF_CODES["a1"],
+        DECLARED_REF_CODES["a2"], DECLARED_REF_CODES["a1"],
+    ).astype(np.uint8)
+    again = to_cpra_snvs(
+        label, sites.position[rows], sites.effect[rows], sites.other[rows], other_declared,
+        genome=genome,
+    )
+    ok = again.status == CpraStatus.OK
+    kept, cpra, ref, alt, effect_is_alt, changed = rows[ok], *formed
+    cpra[kept], ref[kept], alt[kept] = again.cpra[ok], again.ref[ok], again.alt[ok]
+    effect_is_alt[kept], changed[kept] = again.a1_is_alt[ok], True
+    status[which[ok]] = CpraStatus.OK
+
+
+class LiftMismatchCarriesAllele(ValueError):
+    """A lifted SNV dropped as `lift_reference_mismatch` whose GRCh38 base is one of its
+    alleles: a site the build must have kept (#540), never a drop.
+
+    ``rows`` are the offending rows' positions in what was settled, which knows no source
+    site and no Analysis; ``sites`` are their source sites, once a caller that knows them
+    says so. Each caller that knows more names it (`naming`), so a build's refusal says
+    which Analysis and which variant (CONTRIBUTING's fail-loud rule)."""
+
+    def __init__(
+        self, message: str, rows: Sequence[int], sites: Sequence[Hashable] = ()
+    ) -> None:
+        super().__init__(message)
+        self.rows = tuple(rows)
+        self.sites = tuple(sites)
+
+    def __reduce__(self) -> tuple[type[LiftMismatchCarriesAllele], tuple[str, tuple[int, ...],
+                                                                       tuple[Hashable, ...]]]:
+        """Rebuilt whole where it is unpickled: a process pool's worker sends it back to the
+        build, which must raise this refusal, not a broken pool (#540)."""
+        return type(self), (str(self), self.rows, self.sites)
+
+    def by_analysis(
+        self, analyses: Sequence[str], rank: int | None
+    ) -> LiftMismatchCarriesAllele:
+        """This refusal, said of the Analysis at ``rank`` in ``analyses`` (the manifest's
+        order): the one whose source first read the refused site."""
+        if rank is None or not 0 <= rank < len(analyses):
+            return self.naming(
+                "Analysis unknown (no source of this build is ranked as reading the site)"
+            )
+        return self.naming(f"Analysis {analyses[rank]!r}")
+
+    def naming(
+        self, what: str, sites: Sequence[Hashable] | None = None
+    ) -> LiftMismatchCarriesAllele:
+        """This refusal, said of ``what`` first: an Analysis, a source site."""
+        return LiftMismatchCarriesAllele(
+            f"{what}: {self}", self.rows, self.sites if sites is None else sites
+        )
+
+
+def require_lift_mismatches_carry_neither(
+    label: str,
+    positions: npt.NDArray[np.int64],
+    effect: npt.NDArray[np.uint8],
+    other: npt.NDArray[np.uint8],
+    *,
+    genome: CpraGenome,
+    rows: npt.NDArray[np.intp] | None = None,
+) -> None:
+    """Refuse a `lift_reference_mismatch` SNV whose GRCh38 base, read here from
+    ``genome`` and not from the settlement's answer, is either of its alleles (one byte
+    each, any case): its REF must have been taken from GRCh38 (#540). The check every
+    build makes of its lifted drops, so a settlement that drops such a site again fails
+    the build rather than losing its rows in silence (spec §4.0). ``rows`` are the
+    positions of these SNVs in what was settled, which the refusal carries (each SNV's
+    own index where None)."""
+    if not len(positions):
+        return
+    carried = genome.bases(label, positions) | 0x20
+    held = (carried == (effect | 0x20)) | (carried == (other | 0x20))
+    if held.any():
+        offending = np.flatnonzero(held)
+        first = int(offending[0])
+        raise LiftMismatchCarriesAllele(
+            f"{int(held.sum())} lifted SNV(s) dropped as lift_reference_mismatch carry an "
+            f"allele GRCh38 holds (first: {label}:{int(positions[first])}, alleles "
+            f"{chr(int(effect[first]))}/{chr(int(other[first]))}, GRCh38 "
+            f"{chr(int(carried[first]) & ~0x20)}); such a site is kept, its REF taken from "
+            "GRCh38 (spec §4.0, #540)",
+            (offending if rows is None else rows[offending]).tolist(),
+        )
 
 
 # -- A CPRA read against a 0.3-keyed panel ------------------------------------------------

@@ -63,6 +63,12 @@ def dropped(reason: str) -> CpraVerdict:
     return CpraVerdict(None, None, None, None, reason)
 
 
+def changed(cpra: str, effect_is_alt: bool) -> CpraVerdict:
+    """A lifted SNV kept with REF taken from GRCh38, its source's other allele (#540)."""
+    _chrom, _pos, ref, alt = cpra.split(":")
+    return CpraVerdict(cpra, ref, alt, effect_is_alt, None, reference_changed=True)
+
+
 #: (site, verdict): one row of spec §4.0's table each, or a case the brief names.
 CASES: list[tuple[SourceSite, CpraVerdict]] = [
     # Alleles of one length, none declared: the genome's base is REF. 9 is G.
@@ -92,8 +98,17 @@ CASES: list[tuple[SourceSite, CpraVerdict]] = [
     (_site("1", 4, "G", "GA", declared="other"), dropped("indel_reference_mismatch")),
     # An undeclared indel is not formed.
     (_site("1", 7, "A", "AA"), dropped("indel_reference_undeclared")),
-    # A lifted site whose declared REF GRCh38 contradicts, of any shape.
-    (_site("1", 4, "C", "A", declared="other", lifted=True),
+    # A lifted SNV whose declared REF (A) GRCh38 does not carry, but whose other allele
+    # (C, at 4) it does: kept at the GRCh38-REF CPRA, the effect allele now REF, so its
+    # statistics are flipped for ALT (#540). Declared the other way round, the same.
+    (_site("1", 4, "C", "A", declared="other", lifted=True), changed("1:4:C:A", False)),
+    (_site("1", 4, "A", "C", declared="effect", lifted=True), changed("1:4:C:A", True)),
+    # One GRCh38 carries neither allele of (C at 4, alleles G/A): still dropped.
+    (_site("1", 4, "G", "A", declared="other", lifted=True),
+     dropped("lift_reference_mismatch")),
+    # A lifted substitution or indel whose declared REF GRCh38 contradicts, even where it
+    # carries the other allele (CA at 4-5): the ruling keeps SNVs only (#540).
+    (_site("1", 4, "CA", "TA", declared="other", lifted=True),
      dropped("lift_reference_mismatch")),
     (_site("1", 4, "TC", "CC", declared="other", lifted=True),
      dropped("lift_reference_mismatch")),
@@ -257,8 +272,8 @@ def test_one_answer_is_placed_at_each_sites_own_position(
 
 
 def _planted_snvs() -> list[SourceSite]:
-    """Every pair of distinct bases, either case, declared or not, lifted or not, at a
-    base of each kind (A, C, G, T), at an `N`, past the contig's end, and off the
+    """Every pair of distinct bases, either case, undeclared or declared either way, lifted
+    or not, at a base of each kind (A, C, G, T), at an `N`, past the contig's end, and off the
     primary contigs."""
     places = [("1", 2), ("1", 4), ("1", 9), ("1", 3), ("2", 5), ("1", 29), ("chr1", 9),
               ("chrUn_KI270302v1", 5)]
@@ -267,7 +282,7 @@ def _planted_snvs() -> list[SourceSite]:
         _site(chrom, pos, e, o, declared=declared, lifted=lifted)
         for chrom, pos in places
         for e, o in pairs
-        for declared in (None, "other")
+        for declared in (None, "other", "effect")
         for lifted in (False, True)
     ]
 
@@ -284,7 +299,38 @@ def test_bulk_snv_settlement_agrees_with_the_per_site_one(genome: ByteGenome) ->
         "contig_not_primary", "lift_off_primary",
     }  # the planted set reaches every SNV outcome
     assert {v.effect_is_alt for v in expected if v.formed} == {True, False}
+    assert {v.effect_is_alt for v in expected if v.reference_changed} == {True, False}
     assert settle_snvs(SnvSites.of(sites), genome=genome).verdicts() == expected
+
+
+def test_a_lifted_mismatch_carrying_an_allele_is_refused(genome: ByteGenome) -> None:
+    """The check a build makes of every lifted SNV it drops as `lift_reference_mismatch`
+    (#540): GRCh38's base, read from the genome, is neither allele. 4 is C and 9 is G."""
+    from opengwasdb.variants.cpra import (
+        LiftMismatchCarriesAllele,
+        require_lift_mismatches_carry_neither,
+    )
+
+    def check(positions: list[int], effect: bytes, other: bytes) -> None:
+        require_lift_mismatches_carry_neither(
+            "1", np.array(positions, dtype=np.int64), np.frombuffer(effect, dtype=np.uint8),
+            np.frombuffer(other, dtype=np.uint8), genome=genome,
+        )
+
+    check([4, 9], b"GA", b"AT")  # neither: a clean drop
+    check([], b"", b"")
+    with pytest.raises(LiftMismatchCarriesAllele, match=r"1:9, alleles T/g, GRCh38 G") as raised:
+        check([4, 9], b"GT", b"Ag")  # 9's other allele is GRCh38's G
+    # The refusal carries the row it found, so a caller can name its site and Analysis.
+    assert raised.value.rows == (1,)
+    with pytest.raises(LiftMismatchCarriesAllele) as raised:
+        require_lift_mismatches_carry_neither(
+            "1", np.array([4, 9], dtype=np.int64), np.frombuffer(b"GT", dtype=np.uint8),
+            np.frombuffer(b"Ag", dtype=np.uint8), genome=genome, rows=np.array([7, 3]),
+        )
+    assert raised.value.rows == (3,)
+    named = raised.value.naming("Analysis 'x'", ["site"])
+    assert str(named).startswith("Analysis 'x': 1 lifted SNV") and named.sites == ("site",)
 
 
 def test_aliases_are_one_contig_and_each_position_is_gathered_once(genome: ByteGenome) -> None:

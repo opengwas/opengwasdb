@@ -553,7 +553,8 @@ alleles, and which one the source declares the reference, if it declares one): G
 `ref_alt_effect_is_alt` Column Map's `ref`. A source that names only an effect and an
 other allele declares none. Each site is settled once, as follows, and a site that names
 no CPRA is dropped: every row of it, in every Analysis, is dropped and counted under the
-one Admission reason the table gives (ADR 0072, rule set `admission/17`).
+one Admission reason the table gives (ADR 0072, rule set `admission/17`, and from #540
+`admission/18`, which keeps the lifted SNV the table's sixth row names).
 
 | site | what is done | dropped as |
 |---|---|---|
@@ -562,7 +563,8 @@ one Admission reason the table gives (ADR 0072, rule set `admission/17`).
 | alleles of one length, none declared | trimmed (2) first (ADR 0108 §2, ruling 9); the allele equal to GRCh38's span at the trimmed position is REF, the other ALT | `allele_not_reference`, where neither is |
 | an indel, REF declared | the declared REF is compared with GRCh38's span, then the indel is normalised (3) | `indel_reference_mismatch`, where they differ |
 | an indel, none declared | not formed: the genome alone orients 6–14% of them (ADR 0108 §5) | `indel_reference_undeclared`, or the GWAS-SSF layout's own reason (§4.1) |
-| a lifted site of any shape, SNV, substitution or indel, whose declared REF, projected, GRCh38 does not carry at the projected position | not formed (ADR 0108 §3, and ruling 2, which extends the indel's check to SNVs and substitutions) | `lift_reference_mismatch` |
+| a lifted SNV whose declared REF, projected, GRCh38 does not carry at the projected position, but whose other allele, projected, it does | formed with REF taken from GRCh38: the source's other allele is REF and its declared REF is ALT, exactly as for a site declaring the other allele, so its statistics are signed for that ALT as any native row's are (§5). Its rows are admitted and counted `lift_reference_changed` (§4.1), not dropped (ADR 0108 ruling 2's note: the owner's ruling of 1 Dec 2026, #540) | — |
+| a lifted site of any shape, SNV, substitution or indel, whose declared REF, projected, GRCh38 does not carry at the projected position, except the SNV above | not formed (ADR 0108 §3, and ruling 2, which extends the indel's check to SNVs and substitutions): an SNV GRCh38 carries neither allele of, and a substitution or indel even where GRCh38 carries its other allele | `lift_reference_mismatch` |
 | a span holding a base other than A, C, G or T, or leaving its contig | not formed | `allele_not_reference`, after the `in_assembly_gap` and `past_contig_end` rules (§4.1) have taken their rows |
 
 - **Never complemented** (ADR 0108 §4, ruling 8). A site whose alleles match GRCh38
@@ -582,6 +584,17 @@ one Admission reason the table gives (ADR 0072, rule set `admission/17`).
 - **A lifted site** is projected first (§4.1, ADR 0108 §3: a substitution or an indel by
   its span, its alleles reverse-complemented on a reverse-strand block, an indel
   re-anchored on GRCh38), and is then settled by the table at its projected position.
+- **A lifted SNV whose REF changed between assemblies** (#540, rule set `admission/18`:
+  `admission/17`'s reasons, in their positions, but it admits these rows and counts
+  them, so the version moved, ADR 0072) is kept. hg19 and GRCh38
+  disagree on the reference base at about 0.23% of a UK Biobank Analysis's sites; the
+  variant is the same, and dropping it lost observed signal (an observed z of 6.6 at
+  HNF1B imputed as 5.16). Its `source_cpra` follows the rule for any lifted row: the
+  source locus with the allele whose projection is REF first, here the source's declared
+  ALT. **A build refuses** a `lift_reference_mismatch` SNV whose GRCh38 base, read from
+  the Byte Genome, is either of its alleles (`LiftMismatchCarriesAllele`): such a site
+  is kept by this table, so a build that drops it is wrong, and fails rather than lose
+  its rows in silence.
 
 **Once per site, on the union.** A build settles REF once per distinct source site, on
 the union of sites it already forms (Pass 1's union, a Variant Reference's routing, a
@@ -915,7 +928,16 @@ tells from the header (ADR 0079):
 
 The Admission record counts, per Analysis, the indel rows a harmoniser code kept
 (`indel_rows_kept_by_hm_code`, rows read before duplicates are resolved) beside
-each reason's drops. An LD Reference Panel
+each reason's drops. A 0.4.0 build's record also counts, per Analysis, the rows it
+admitted at a lifted SNV whose REF it took from GRCh38 (`lift_reference_changed`, §4.0,
+#540): rows of a source that declares REF, routed to the site's CPRA, before
+duplicates are resolved, which is the population `lift_reference_mismatch` counted
+them in before. It counts rows, not stored cells: two rows of one Analysis that
+conflict at such a CPRA count two, and are then both dropped as `duplicate_conflicting`,
+leaving no cell. The count is the record's, not the manifest's: `provenance.admission`
+holds the rule set's drops only. An `admission/17` record has no such count, and reads
+back as unrecorded, never as 0; no `admission/18` summary is written from its parts,
+and a Hybrid checkpoint of format 9 holding them is refused at resume (ADR 0053). An LD Reference Panel
 places its indels by a `REF` column, or by an indel-reference table settled by
 GRCh38 evidence, and places none where it has neither (§13). An alt, random or
 unplaced contig is a chromosome, in a source already on the release's assembly.
@@ -4106,7 +4128,8 @@ change to this table, which the test suite holds to the registry, in its order.
 | `manifest.cpra_normal_form` | release | check | the manifest's `cpra_normal_form` (§2) is present, holds exactly `alleles` `ref_alt`, `signed_for` `alt` and `indels` `left_aligned`, and `sequence` with `assembly` equal to `reference_assembly` and `digest` 64 lower-case hex characters; a Hybrid's root and Dense Component declare equal values. After `manifest.format_stamp` |
 | `manifest.reference_sequence` | release | check | `provenance.reference_sequence` (§2) holds exactly §2's seven keys, each of §2's JSON type; its `assembly` and `digest` equal `cpra_normal_form.sequence`'s; its `sha256` is 64 lower-case hex characters; its `format` and `format_version` name a Byte Genome format ogquery reads. a Hybrid's root and Dense Component declare equal values (§2). After `manifest.cpra_normal_form` |
 | `manifest.cpra_admission` | release | check | `provenance.admission` (§2) is present, an object holding `rules` and `dropped` alone. `rules` is a string naming a rule set the validator implements, `admission/17` or later: a rule set before `admission/17` fails the rule, and so does one the validator does not know, since it cannot say which reasons that set holds; either failure names the rule set. `dropped` is an object with exactly one key for each reason of that rule set, the five §4.0 adds among them, and no other key, each value a JSON integer of at least `0`; a failure names each missing, extra or ill-typed key. a Hybrid's root and Dense Component declare equal values (§2). After `manifest.cpra_normal_form` |
-| `manifest.cpra_admission_membership` | release | check | A CPRA Hybrid's shared Admission counts file and both manifest digests agree. The file has each current Analysis once and its rule set and count sums agree with the manifests (§2). Earlier Hybrids may omit the file and both declarations. |
+| `manifest.lift_reference_changed` | release | check | `provenance.admission.rules` names `admission/18` or later. A 0.4.0 release whose rules are `admission/17` was built before lifted SNVs whose GRCh38 REF is the source's other allele were kept (§4.0, #540): it dropped each one as `lift_reference_mismatch`, 25,067 rows over OGS-00009's two UK Biobank Analyses, so it fails, naming the rule set, and is rebuilt. It reads the rule set itself, after `manifest.cpra_normal_form` alone, so a fault elsewhere in `provenance.admission` (which `manifest.cpra_admission` reports beside it) hides no rebuild finding; a rule set before `admission/17`, or one the validator does not know, is `manifest.cpra_admission`'s finding alone |
+| `manifest.cpra_admission_membership` | release | check | A CPRA Hybrid's shared Admission counts file and both manifest digests agree. The file has each current Analysis once and its rule set and count sums agree with the manifests (§2), judged against the rule set the manifests record, so a consistent `admission/17` Hybrid passes here and is `manifest.lift_reference_changed`'s finding (#540). Earlier Hybrids may omit the file and both declarations. |
 | `manifest.dbsnp` | release | check | `provenance.dbsnp` (§4.0) passes the Store Reader's declaration check. It holds exactly its seven keys with their required JSON types, non-negative file sizes and counts, and checksums of 32 (`md5`) and 64 (`sha256`) lower-case hex characters. The table declares `opengwasdb-dbsnp-rsids` format version `1` or `2` as a JSON integer, and `table.sequence_digest` equals `cpra_normal_form.sequence.digest`. Under version `1` the counts of named, absent and disputed variants sum to the release's variant count; under version `2` named and absent do, and disputed (named by the lowest of several rsids) is at most named. Where the sidecar lengths are readable, `named` equals `variant_rsid_index.npy`'s length and `aliases` equals `variant_rsid_alias_merged.npy`'s. On a Hybrid's Dense Component the entry's absence passes, and carrying it fails the rule. After `manifest.reference_sequence`, which judges the sequence its `table.sequence_digest` is compared with |
 | `manifest.converted_from` | release | check | a release converted by `--convert-legacy` (§21.4) lists in `provenance.converted_from.deviations` only rules a conversion records, each for the reason its record gives: `variant_table.indel_order` from a `source_format_version` before `0.2.2`, `variant_table.source_alid` where `lifted` is true, `side_tables.se_exceptions_rounded` with its counts `se_exceptions_rounded` and `se_exceptions`, `variant_table.lifted_contig` where `lifted` is true, `variant_table.source_alid` is listed and `lifted_contig_unjudged` is a positive count; any other entry fails, and is not lowered |
 | `manifest.lineage` | release | check | a spliced release's last `provenance.lineage` entry (§2b) records every key §2b names but the optional `se_fit`, its counts as integers and its `added` and `dropped` as lists of `analysis_id` strings (a malformed one is a finding that names it); its `n_analyses_after` equals the row count of `analyses.tsv`, and `n_analyses_before` less the number of `dropped` ids plus the number of `added` ones; every `added` id is a row, and no `dropped` id that is not also `added` is (ADR 0112 §9, #521) |
@@ -5212,12 +5235,12 @@ command is renamed.
 | `variant_table.source_alid_sidecar` | `variant_table.source_cpra_sidecar` | Validation Rule |
 | `variant_table.source_alid` | `variant_table.source_cpra` | Validation Rule |
 | `variant_table.indel_order` | `variant_table.cpra_shape` | Validation Rule |
-| — | `manifest.cpra_normal_form`, `manifest.reference_sequence`, `manifest.cpra_admission`, `variant_table.cpra_unique`, `variant_table.ref_alt`, `variant_table.indel_left_aligned` | new Validation Rules |
+| — | `manifest.cpra_normal_form`, `manifest.reference_sequence`, `manifest.cpra_admission`, `manifest.lift_reference_changed`, `variant_table.cpra_unique`, `variant_table.ref_alt`, `variant_table.indel_left_aligned` | new Validation Rules |
 | — | `cpra_normal_form`, `provenance.reference_sequence`, `provenance.admission` | new manifest entries (§2) |
 | `#opengwasdb-variant-reference<TAB>1`; columns `alid`, `a1`, `a2` | `#opengwasdb-variant-reference<TAB>2`; columns `cpra`, `ref`, `alt` | Variant Reference input (§4.0) |
 | `target_alid` | `target_cpra` | `lift_collisions.tsv` beside the Admission Record (§4.1) |
 | `dropped_alids` | `dropped_cpras` | `check-observed-view` JSON, a Hybrid's `components.overflow.axis` (§20.4) |
-| `admission/16` | `admission/17`, adding `ref_mismatch`, `allele_not_reference`, `indel_reference_mismatch`, `lift_reference_mismatch`, `contig_not_primary` | Admission rule set (§4.0) |
+| `admission/16` | `admission/17`, adding `ref_mismatch`, `allele_not_reference`, `indel_reference_mismatch`, `lift_reference_mismatch`, `contig_not_primary`; then `admission/18` (#540), the same reasons, keeping a lifted SNV whose GRCh38 REF is the source's other allele | Admission rule set (§4.0) |
 
 **Column order changes too.** A 0.3 `variants_table()` or resolved row gives `alid`,
 `chromosome`, `position`, `effect_allele`, `other_allele`, `rsid` (and `source_alid`); a

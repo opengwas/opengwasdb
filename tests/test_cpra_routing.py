@@ -147,8 +147,13 @@ def test_each_row_is_stored_signed_for_alt(genome: ByteGenome, tmp_path: Path) -
         _association("2", 2000, "T", "C", 2.0, 0.3),
     ]
     reverse_declared = [
-        # hg19 2:3000 declares C its REF, which reads G at 997,001, where GRCh38 has A.
-        _association("2", 3000, "C", "T", 1.0, 0.5),
+        # hg19 2:3000 declares C its REF, which reads G at 997,001, where GRCh38 has A:
+        # its other allele, T, which reads A. Kept with REF taken from GRCh38 (#540):
+        # effect T reads A, which is REF, so it is stored for G, negated and complemented.
+        _association("2", 3000, "C", "T", 1.0, 0.2),
+        # hg19 2:5000 declares A, which reads T at 995,001, where GRCh38 has C: neither
+        # allele (T/A), so still lift_reference_mismatch.
+        _association("2", 5000, "A", "T", 1.0, 0.4),
     ]
     sources = [
         _source("native", "hg38", native, declared=False),
@@ -165,16 +170,25 @@ def test_each_row_is_stored_signed_for_alt(genome: ByteGenome, tmp_path: Path) -
         readers=lambda spec: _SOURCES[spec.path],
         cpra=CpraSettlement(genome, declarations),
     )
-    assert routing.cpras == ["1:4:C:T", "1:9:G:A", "2:998001:A:G", "2:999001:A:G"]
+    assert routing.cpras == [
+        "1:4:C:T", "1:9:G:A", "2:997001:A:G", "2:998001:A:G", "2:999001:A:G",
+    ]
     assert routing.lifted_away == {
         "1:13:A:G": "allele_not_reference",
-        "2:3000:C:T": "lift_reference_mismatch",
+        "2:5000:A:T": "lift_reference_mismatch",
     }
     axis = routing.cpras
     table = routing.table([axis])
     assert _stored(axis, table, "native") == {"1:9:G:A": (-2.0, 0.7), "1:4:C:T": (1.5, 0.2)}
     assert _stored(axis, table, "reverse") == {"2:999001:A:G": (-2.0, 0.7)}
     assert _stored(axis, table, "reverse_alt") == {"2:998001:A:G": (2.0, 0.3)}
+    assert _stored(axis, table, "reverse_declared") == {"2:997001:A:G": (-1.0, 0.8)}
+    # Its row is counted lift_reference_changed; no undeclared row ever is.
+    changed = {
+        name: table.route_reader(_SOURCES[name], StreamTally()).lift_reference_changed
+        for name in ("native", "reverse", "reverse_alt", "reverse_declared")
+    }
+    assert changed == {"native": 0, "reverse": 0, "reverse_alt": 0, "reverse_declared": 1}
 
 
 def test_a_cpra_routing_refuses_a_version_1_variant_reference(genome: ByteGenome) -> None:

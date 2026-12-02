@@ -227,6 +227,17 @@ class Gate:
         if kept := tally.indel_rows_kept_by_hm_code:
             self._counts += AdmissionCounts(indel_rows_kept_by_hm_code=kept)
 
+    def reference_changed(self, n: int) -> None:
+        """``n`` admitted rows are at a lifted SNV whose REF was taken from GRCh38, its
+        source's other allele, and re-signed (#540): counted, not dropped."""
+        if n < 0:
+            raise ValueError(
+                f"Analysis {self.rules.analysis_id}: {n} rows cannot be counted "
+                "lift_reference_changed"
+            )
+        if n:
+            self._counts += AdmissionCounts(lift_reference_changed=n)
+
     def collapsed(self, n: int) -> None:
         """``n`` admitted rows agreed with an earlier row for their place."""
         if n:

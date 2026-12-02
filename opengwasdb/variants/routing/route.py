@@ -31,6 +31,7 @@ from opengwasdb.store_reader.identity import (
     is_primary_contig,
 )
 from opengwasdb.variants.axis import sorted_alids
+from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
 from opengwasdb.variants.reference import (
     UnsupportedReferenceVersion,
     VariantReference,
@@ -502,8 +503,10 @@ def _route_by_union(
     reference = authority.reference if isinstance(authority, FromReference) else None
     verdicts, lift_ranks = None, None
     if cpra is not None:
-        placed = _settled(placed, cpra)
-        verdicts = declaration_verdicts(cpra.declarations, placed.blocked)
+        placed = _settled_naming(placed, cpra, ranks, union_pass.sources)
+        verdicts = declaration_verdicts(
+            cpra.declarations, placed.blocked, placed.reference_changed
+        )
         lift_ranks = _admitted_ranks(placed.lifted, ranks, verdicts)
         if reference is not None:
             _check_cpra_routes(reference, placed)
@@ -528,6 +531,22 @@ def _route_by_union(
         verdicts=verdicts,
         lift_ranks=lift_ranks,
     )
+
+
+def _settled_naming(
+    placed: UnionPlacement,
+    cpra: CpraSettlement,
+    ranks: Mapping[tuple[SourceKey, bool], int],
+    sources: Sequence[SourceSpec],
+) -> UnionPlacement:
+    """`_settled`, whose refusal of a lifted mismatch names the Analysis that read it."""
+    try:
+        return _settled(placed, cpra)
+    except LiftMismatchCarriesAllele as exc:
+        # A lifted mismatch is a declared sighting, so its rank is under the declaration.
+        site = exc.sites[0] if exc.sites else None
+        rank = ranks.get((site, True)) if isinstance(site, tuple) else None
+        raise exc.by_analysis([s.analysis_id for s in sources], rank) from exc
 
 
 def _check_cpra_routes(reference: VariantReference, placed: UnionPlacement) -> None:
@@ -589,9 +608,10 @@ def _settled(placed: UnionPlacement, cpra: CpraSettlement) -> UnionPlacement:
         placed.lookup, placed.reoriented, lifted=placed.lifted, settlement=cpra
     )
     log.info(
-        "CPRA routing: %d placed sites -> %d CPRAs; %d sites form none; %d flipped for ALT",
+        "CPRA routing: %d placed sites -> %d CPRAs; %d sites form none; %d flipped for ALT; "
+        "%d lifted with REF taken from GRCh38",
         len(placed.lookup), len(set(settled.lookup.values())), len(settled.unformed),
-        len(settled.reoriented),
+        len(settled.reoriented), len(settled.reference_changed),
     )
     return placed._replace(
         lookup=settled.lookup,
@@ -602,6 +622,7 @@ def _settled(placed: UnionPlacement, cpra: CpraSettlement) -> UnionPlacement:
         drops_by_declaration=settled.drops_by_declaration,
         unformed=settled.unformed,
         blocked=settled.blocked,
+        reference_changed=settled.reference_changed,
         collisions=_collision_targets(placed, cpra),
     )
 

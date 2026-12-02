@@ -105,8 +105,19 @@ def test_a_lifted_snv_the_genome_does_not_carry_is_never_guessed(
 def test_a_lifted_declared_reference_the_genome_contradicts(
     genome: ByteGenome, chain: Path
 ) -> None:
-    assert _lift(genome, chain, "1", 1, "A", "G", "A") == _none("ref_mismatch")
-    assert _lift(genome, chain, "2", 22, "T", "C", "C") == _none("ref_mismatch")
+    """A lifted SNV whose declared REF GRCh38 does not carry, but whose other allele it
+    does, is spelt as a Store keeps it (#540): REF taken from GRCh38, the effect allele
+    signed for the resulting ALT. Where GRCh38 carries neither, and for a substitution
+    whatever it carries, the row is `ref_mismatch`, which a Store drops."""
+    # hg19 1:1 declares A; GRCh38 1:1 is G, the other allele: REF G, the effect allele A ALT.
+    assert _lift(genome, chain, "1", 1, "A", "G", "A") == ("ok", "1:1:G:A", "G", "A", True)
+    # hg19 2:22 declares C, projected G at 2:7, an A: REF A, the effect allele T (A) is REF.
+    assert _lift(genome, chain, "2", 22, "T", "C", "C") == ("ok", "2:7:A:G", "A", "G", False)
+    # GRCh38 1:1 is G: neither A nor C.
+    assert _lift(genome, chain, "1", 1, "A", "C", "A") == _none("ref_mismatch")
+    # hg19 2:21-22 GT/CT declaring GT projects to AC/AG at 2:7-8 (AG): its other allele is
+    # GRCh38's, but only an SNV is spelt again (#540's ruling), so the substitution is not.
+    assert _lift(genome, chain, "2", 21, "CT", "GT", "GT") == _none("ref_mismatch")
 
 
 def test_a_lifted_substitution_is_placed_by_its_span(genome: ByteGenome, chain: Path) -> None:
@@ -156,7 +167,7 @@ def test_the_statuses_ogquery_gives_before_a_lift_are_kept(genome: ByteGenome, c
 def test_a_table_of_every_status(genome: ByteGenome, chain: Path) -> None:
     rows = [
         ("1", 1, "A", "G", None),      # ok
-        ("1", 1, "A", "G", "A"),       # ref_mismatch
+        ("1", 1, "A", "C", "A"),       # ref_mismatch: GRCh38's G is neither allele
         ("1", 1, "C", "T", None),      # allele_not_reference
         ("1", 7, "AA", "A", None),     # indel_unresolved
         ("chrUn", 1, "A", "C", None),  # contig_not_primary

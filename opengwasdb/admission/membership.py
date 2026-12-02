@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from ogquery.format import UnsupportedFormatVersion, require_admission
 
-from opengwasdb.admission.record import ADMISSION_RULES
+from opengwasdb.admission.record import ADMISSION_RULES, READABLE_ADMISSION_RULES
 from opengwasdb.admission.rules import AdmissionCounts, Reason
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, ADMISSION_COUNTS_SHA256
 
@@ -77,7 +77,7 @@ def read_membership_counts(
     """Read a CPRA Hybrid's shared summary after checking its declaration, IDs and totals."""
     root = store.manifest.provenance
     dense = store.dense_component().manifest.provenance
-    totals = _verified_totals(store.path, root.get("admission"), dense.get("admission"))
+    rules, totals = _verified_totals(store.path, root.get("admission"), dense.get("admission"))
     path = store.path / ADMISSION_COUNTS_FILE
     if ADMISSION_COUNTS_SHA256 not in root and ADMISSION_COUNTS_SHA256 not in dense:
         if path.exists() or path.is_symlink():
@@ -88,20 +88,28 @@ def read_membership_counts(
         raise AdmissionMembershipError(f"{path}: invalid manifest Admission SHA-256")
     if digest != dense.get(ADMISSION_COUNTS_SHA256):
         raise AdmissionMembershipError(f"{path}: root and Dense Admission digests differ")
-    return _read_verified_counts(path, ids, totals, digest)
+    return _read_verified_counts(path, ids, totals, digest, rules)
 
 
-def _verified_totals(path: Path, root: Any, dense: Any) -> dict[str, int]:
+def _verified_totals(path: Path, root: Any, dense: Any) -> tuple[str, dict[str, int]]:
+    """The rule set the Hybrid records and its totals, judged against that rule set, not
+    the writer's: a consistent `admission/17` Hybrid reads (#540)."""
     try:
         require_admission(root)
     except UnsupportedFormatVersion as exc:
         raise AdmissionMembershipError(f"{path}: {exc}") from exc
-    if root != dense or root["rules"] != ADMISSION_RULES:
+    if root != dense:
         raise AdmissionMembershipError(f"{path}: root and Dense must agree on the Admission rules")
+    rules: str = root["rules"]
+    if rules not in READABLE_ADMISSION_RULES:
+        raise AdmissionMembershipError(
+            f"{path}: the Admission rules {rules!r} are not a rule set this package reads "
+            f"({', '.join(sorted(READABLE_ADMISSION_RULES))})"
+        )
     totals: dict[str, int] = root["dropped"]
     if set(totals) != set(_REASONS):
         raise AdmissionMembershipError(f"{path}: Admission totals do not cover the current reasons")
-    return totals
+    return rules, totals
 
 
 def _older_counts(
@@ -123,7 +131,7 @@ def _has_proven_membership(lineage: Any) -> bool:
 
 
 def _read_verified_counts(
-    path: Path, ids: Sequence[str], totals: dict[str, int], digest: str,
+    path: Path, ids: Sequence[str], totals: dict[str, int], digest: str, rules: str,
 ) -> MembershipAdmission:
     try:
         if path.is_symlink() or not path.is_file():
@@ -132,7 +140,7 @@ def _read_verified_counts(
         if hashlib.sha256(content).hexdigest() != digest:
             raise ValueError("SHA-256 differs from the manifest Admission digest")
         data = json.loads(content, object_pairs_hook=_unique_object)
-        rows = _summary_rows(data, ids)
+        rows = _summary_rows(data, ids, rules)
     except (OSError, UnicodeError, ValueError) as exc:
         raise AdmissionMembershipError(f"{path}: {exc}") from exc
     summary = _from_rows(rows, content)
@@ -148,10 +156,10 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return values
 
 
-def _summary_rows(data: Any, ids: Sequence[str]) -> dict[str, dict[str, int]]:
+def _summary_rows(data: Any, ids: Sequence[str], rules: str) -> dict[str, dict[str, int]]:
     if not isinstance(data, dict) or set(data) != {"rules", "analyses"}:
         raise ValueError("expected rules and analyses in the Admission counts")
-    if data["rules"] != ADMISSION_RULES:
+    if data["rules"] != rules:
         raise ValueError("the per-Analysis Admission rules differ from the manifest")
     rows = data["analyses"]
     if not isinstance(rows, dict) or rows.keys() != set(ids) or len(rows) != len(ids):

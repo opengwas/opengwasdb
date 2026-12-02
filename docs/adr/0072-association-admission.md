@@ -62,6 +62,20 @@
 > `duplicate_conflicting`), and a second count would break `examined = admitted +
 > dropped`. The variant's drop is the build's, recorded beside the counts as
 > `lift_collisions.tsv` is.
+>
+> **Amended 2 Dec 2026 (issue #540): `admission/18`, a lifted SNV's REF changed.** A
+> lifted SNV whose declared REF GRCh38 does not carry, but whose other allele it does,
+> is admitted with REF taken from GRCh38 and signed for the resulting ALT, where
+> `admission/17` dropped it as `lift_reference_mismatch` (ADR 0108's note). The
+> reasons are `admission/17`'s, in their positions, but what a rule admits and what the
+> record counts both changed, so the version moves (below): each Analysis counts the
+> rows it admitted so as `lift_reference_changed`, over the rows routed to the site's
+> CPRA and before duplicates resolve, outside `examined = admitted + dropped`'s
+> terms, so two conflicting rows there count two and leave no stored cell. An
+> `admission/17` record has no such count; its entries read back as unrecorded, never
+> as 0, an `admission/18` summary is refused from its parts, and a Hybrid checkpoint
+> holding them (format 9) is refused at resume. `validate` fails a 0.4.0 release built
+> under `admission/17` (`manifest.lift_reference_changed`, spec §20.0a).
 
 Issue [#357](https://github.com/opengwas/opengwasdb/issues/357), part of epic
 #58. Records which of an Analysis's source rows a Store admits, where that is

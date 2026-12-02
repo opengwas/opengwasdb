@@ -197,6 +197,9 @@ class UnionPlacement(NamedTuple):
     #: The collided sites (``collisions``) a reverse-strand lift re-oriented, which a CPRA
     #: routing settles to name each collision's target CPRA (#517, spec §21.5).
     collided_reoriented: frozenset[SourceKey] = frozenset()
+    #: On a CPRA routing, the lifted SNVs whose declared sighting was formed with REF
+    #: taken from GRCh38, the source's other allele (#540).
+    reference_changed: frozenset[SourceKey] = frozenset()
 
 
 @dataclass(frozen=True)

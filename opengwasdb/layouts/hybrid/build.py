@@ -387,6 +387,7 @@ def _resolve_column_hybrid(
         reader, tally, admit=gate.admit, imputation_scores=gate.reads_imputation_scores
     )
     gate.streamed(tally)
+    gate.reference_changed(routed.lift_reference_changed)
     dense, overflow = routed.placed
     for placed, alids in zip(routed.placed, axes, strict=True):
         record_duplicates(gate, placed, alids)

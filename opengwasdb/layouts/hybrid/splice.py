@@ -69,6 +69,7 @@ from opengwasdb.admission.membership import (
     retain_membership,
     write_membership_counts,
 )
+from opengwasdb.admission.record import ADMISSION_RULES
 from opengwasdb.clumps import (
     HAPLOID,
     HAPLOID_MT,
@@ -497,6 +498,9 @@ def _plan_admission(
 ) -> MembershipAdmission | None:
     if root.manifest.format_version != CPRA_FORMAT_VERSION:
         return None
+    _require_current_rules(root)
+    if side is not None:
+        _require_current_rules(open_store(side.path))
     drop_ids = set(dropped)
     try:
         before = read_membership_counts(root, ids)
@@ -507,6 +511,19 @@ def _plan_admission(
         return append_membership(kept, read_membership_counts(open_store(side.path), side.ids))
     except AdmissionMembershipError as exc:
         raise SpliceError(str(exc)) from exc
+
+
+def _require_current_rules(store: OpenGWASDBStore) -> None:
+    """A splice writes `ADMISSION_RULES`' record, so it reads only releases built under it:
+    an `admission/17` Hybrid reads and validates, but admitted different rows, and is never
+    spliced or mixed with an `admission/18` one (#540, ADR 0112)."""
+    admission = store.manifest.provenance.get("admission")
+    rules = admission.get("rules") if isinstance(admission, dict) else None
+    if rules != ADMISSION_RULES:
+        raise SpliceError(
+            f"{store.path} was built under Admission rules {rules!r}, not {ADMISSION_RULES!r}: "
+            "a splice writes the current rule set's record and never mixes two; rebuild it"
+        )
 
 
 def _added_se(plan: SplicePlan) -> AddedSe | None:

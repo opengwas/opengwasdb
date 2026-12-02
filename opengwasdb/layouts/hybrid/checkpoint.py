@@ -137,7 +137,13 @@ __all__ = [
 #: the recorded names are written without them. A checkpoint before it (format 8)
 #: past its fold records an axis that still holds them, and a resume would publish
 #: them; it is refused and the build starts again.
-CHECKPOINT_FORMAT_VERSION = 9
+#:
+#: **10** (opengwasdb#540): the Admission rule set is `admission/18`, which keeps a lifted
+#: SNV whose GRCh38 REF is its source's other allele and counts it
+#: (``lift_reference_changed``). A format-9 checkpoint's Admission parts have no such
+#: count, and its axis and spills lack the rows it now keeps; it is refused and the build
+#: starts again.
+CHECKPOINT_FORMAT_VERSION = 10
 
 #: The function a refusal tells an operator to call.
 RESUME_FUNCTION = "resume_hybrid_build"

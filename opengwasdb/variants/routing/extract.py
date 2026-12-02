@@ -59,7 +59,7 @@ from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.readers.orientation import flipped_for_alt
 from opengwasdb.readers.registry import SourceSpec, open_source
 from opengwasdb.variants.axis import alid_sort_key
-from opengwasdb.variants.cpra import CpraGenome
+from opengwasdb.variants.cpra import CpraGenome, LiftMismatchCarriesAllele
 from opengwasdb.variants.normalise import canonical_alid
 from opengwasdb.variants.reference import ARTIFACT_HEADER, CPRA_ARTIFACT_HEADER, artifact_line
 from opengwasdb.variants.routing.cpra import CpraSettlement, SiteDeclarations, settle_placement
@@ -314,7 +314,7 @@ class _Extraction:
                     output_path=staged, n_workers=self.n_workers,
                     window_size_mb=self.union.window_size_mb,
                     chain_file=chain_file, liftover_failure_threshold=failure_threshold,
-                    genome=genome,
+                    genome=genome, analyses=tuple(s.analysis_id for s in self.sources),
                 ), require_declarations=True)
             with suppress(FileNotFoundError):
                 staged.chmod(S_IMODE(out.stat().st_mode))
@@ -524,12 +524,13 @@ def _lifted_line(
     kind: _RecordKind = _RecordKind.NATIVE,
 ) -> str:
     """One intermediate record: rank, pre-lift site, post-lift ALID, whether the
-    lift re-oriented the site, its rsid, and its kind."""
+    lift re-oriented the site, its rsid, its kind, its declarations and the manifest
+    index of the first source that declared it."""
     chunk, spill = source.rank
     chrom, pos, ref, alt = pre_site
     return (
         f"{chunk}\t{spill}\t{chrom}\t{pos}\t{ref}\t{alt}\t{alid}\t{int(reoriented)}"
-        f"\t{source.rsid}\t{kind.value}\t{source.declarations}\n"
+        f"\t{source.rsid}\t{kind.value}\t{source.declarations}\t{source.declared_rank}\n"
     )
 
 
@@ -537,6 +538,9 @@ class _SourceRecord(NamedTuple):
     rank: tuple[int, int]
     rsid: str
     declarations: int
+    #: The manifest index of the first source that read the site declared (-1: none did):
+    #: the Analysis a refusal of the site names (#540).
+    declared_rank: int
 
 
 def _read_assembly_records(
@@ -552,8 +556,8 @@ def _read_assembly_records(
             target = hg19_records
         else:
             raise ValueError(f"unhandled source_assembly value {assembly!r} in window shards")
-        for site, rsid, bits, _ranks in iter_declared_shard(Path(path)):
-            target[site] = _SourceRecord((chunk, spill), rsid, bits)
+        for site, rsid, bits, ranks in iter_declared_shard(Path(path)):
+            target[site] = _SourceRecord((chunk, spill), rsid, bits, ranks[0])
     return hg38_records, hg19_records
 
 
@@ -709,6 +713,7 @@ class _LiftedRecord(NamedTuple):
     rsid: str
     kind: _RecordKind
     declarations: int
+    declared_rank: int
 
     @property
     def order(self) -> tuple[int, int, SourceKey]:
@@ -722,7 +727,7 @@ def _read_lifted_records(paths: Sequence[str]) -> list[_LiftedRecord]:
     for path in paths:
         with open(path, encoding="utf-8") as handle:
             for line in handle:
-                chunk, spill, chrom, pos, ref, alt, alid, reoriented, rsid, kind, bits = (
+                chunk, spill, chrom, pos, ref, alt, alid, reoriented, rsid, kind, bits, rank = (
                     line.rstrip("\n").split("\t")
                 )
                 records.append(
@@ -735,6 +740,7 @@ def _read_lifted_records(paths: Sequence[str]) -> list[_LiftedRecord]:
                         rsid,
                         _RecordKind(kind),
                         int(bits),
+                        int(rank),
                     )
                 )
     return records
@@ -809,9 +815,35 @@ def _split_lift_collisions(
     return kept, dropped, groups
 
 
-def _settle_window(genome: CpraGenome, task: _CpraStageTask) -> _SettledWindow:
-    """Judge collisions at their lifted placements, then regroup by the normalised key."""
+@dataclass(frozen=True)
+class _Settling:
+    """What every window's settlement shares: the genome, and the manifest's Analyses in
+    order, which a refusal names by a record's declared rank."""
+
+    genome: CpraGenome
+    analyses: tuple[str, ...]
+
+
+def _settle_window(shared: _Settling, task: _CpraStageTask) -> _SettledWindow:
+    """Judge collisions at their lifted placements, then regroup by the normalised key. A
+    lifted mismatch GRCh38 carries an allele of is refused, naming the Analysis whose
+    source first declared it (#540)."""
     kept, collided, groups = _split_lift_collisions(_read_lifted_records(task.sub_shards))
+    try:
+        return _settled_window(shared.genome, task, kept, collided, groups)
+    except LiftMismatchCarriesAllele as exc:
+        ranks: dict[object, int] = {
+            record.site: record.declared_rank for record in chain(kept, collided)
+        }
+        rank = ranks.get(exc.sites[0]) if exc.sites else None
+        raise exc.by_analysis(shared.analyses, rank) from exc
+
+
+def _settled_window(
+    genome: CpraGenome, task: _CpraStageTask, kept: Sequence[_LiftedRecord],
+    collided: Sequence[_LiftedRecord], groups: LiftCollisions,
+) -> _SettledWindow:
+    """`_settle_window`'s work on one window's records."""
     placements: dict[SourceKey, str] = {}
     lifted: set[SourceKey] = set()
     swapped: set[SourceKey] = set()
@@ -957,14 +989,14 @@ def _member_tasks(
 
 
 def _write_cpra_members(
-    staged: Sequence[_StagedWindow], genome: CpraGenome, n_workers: int,
+    staged: Sequence[_StagedWindow], shared: _Settling, n_workers: int,
     work_dir: str, size_bp: int,
 ) -> tuple[list[_WindowArtifact], tuple[DroppedSource, ...]]:
     tasks = [
         _CpraStageTask(tuple(paths), Path(work_dir) / f"{index:06d}.cpra", size_bp)
         for index, (_window, paths) in enumerate(sorted(_bucket_paths(staged).items()))
     ]
-    settled = list(ordered_map(_settle_window, tasks, min(n_workers, len(tasks)), shared=genome))
+    settled = list(ordered_map(_settle_window, tasks, min(n_workers, len(tasks)), shared=shared))
     log.info("CPRA settlement left %d sites without a CPRA", sum(s.unformed for s in settled))
     members = _member_tasks(_bucket_paths(settled), work_dir)
     drops = tuple(sorted(row for stage in settled for row in stage.dropped))
@@ -980,6 +1012,7 @@ def _write_lifted_streaming_artifact(
     chain_file: str | Path | None,
     liftover_failure_threshold: float,
     genome: CpraGenome | None = None,
+    analyses: Sequence[str] = (),
 ) -> _StreamedArtifact:
     """Lift, re-window and concatenate every pre-lift window's records.
 
@@ -1013,7 +1046,9 @@ def _write_lifted_streaming_artifact(
             artifacts = _merge_lifted_windows(staged, n_workers, work_dir)
             streamed = _finish_members(out, artifacts, write_start)
         else:
-            artifacts, dropped = _write_cpra_members(staged, genome, n_workers, work_dir, size_bp)
+            artifacts, dropped = _write_cpra_members(
+                staged, _Settling(genome, tuple(analyses)), n_workers, work_dir, size_bp,
+            )
             streamed = _finish_members(
                 out, artifacts, write_start, cpras=True, lift_collisions=dropped,
             )
