@@ -924,12 +924,15 @@ class _Cpra(NamedTuple):
 
 @dataclass(frozen=True)
 class _Settling:
-    """What every window's settlement shares: the genome, and the manifest's Analyses in
-    order, which a refusal names by a record's declared rank."""
+    """What every window's settlement shares: the genome, the manifest's Analyses in
+    order, which a refusal names by a record's declared rank, and #543's check. The check
+    reaches each forked worker by inheritance and lives as long as it does, so the
+    placements one window reads are not read again by the next: a placement depends on
+    the table alone (`LiftRsidCheck`)."""
 
     genome: CpraGenome
     analyses: tuple[str, ...]
-    dbsnp: DbsnpRsids
+    lift_rsids: LiftRsidCheck
 
 
 def _settle_window(shared: _Settling, task: _CpraStageTask) -> _SettledWindow:
@@ -968,7 +971,7 @@ def _settled_window(
     settled = settle_placement(
         placements, swapped, lifted=lifted,
         settlement=CpraSettlement(shared.genome, declarations),
-        site_rsids=_kept_lift_rsids(shared.dbsnp, kept),
+        site_rsids=_kept_lift_rsids(shared.lift_rsids, kept),
     )
     targets = {alid: target_cpra(alid, group, settled.lookup) for alid, group in groups.items()}
     dropped = tuple(
@@ -981,11 +984,12 @@ def _settled_window(
     return _SettledWindow(shards, dropped, len(settled.unformed))
 
 
-def _kept_lift_rsids(dbsnp: DbsnpRsids, kept: Sequence[_LiftedRecord]) -> SiteRsids:
-    """What settlement checks each kept lifted site's rsid with (#543): the table, and the
-    rsid its hg19 sources first named it by; any other site names none, so is not asked."""
+def _kept_lift_rsids(check: LiftRsidCheck, kept: Sequence[_LiftedRecord]) -> SiteRsids:
+    """What settlement checks each kept lifted site's rsid with (#543): the extraction's
+    check, and the rsid its hg19 sources first named it by; any other site names none, so
+    is not asked."""
     rsids = {record.site: record.rsid for record in kept if record.kind is _RecordKind.LIFTED}
-    return SiteRsids(LiftRsidCheck(dbsnp), lambda site: rsids.get(site, ""))
+    return SiteRsids(check, lambda site: rsids.get(site, ""))
 
 
 def _cpra_buckets(
@@ -1170,9 +1174,9 @@ def _write_lifted_streaming_artifact(
             artifacts = _merge_lifted_windows(staged, n_workers, work_dir)
             streamed = _finish_members(out, artifacts, write_start)
         else:
+            settling = _Settling(cpra.genome, tuple(analyses), LiftRsidCheck(cpra.naming.table))
             artifacts, dropped = _write_cpra_members(
-                staged, _Settling(cpra.genome, tuple(analyses), cpra.naming.table), n_workers,
-                work_dir, size_bp,
+                staged, settling, n_workers, work_dir, size_bp,
             )
             streamed = _finish_members(
                 out, artifacts, write_start, lift_collisions=dropped,
