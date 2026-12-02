@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from ogquery.cpra_query import RsidAliasWarning
+from ogquery.genome import ByteGenome
 from ogquery.release import open_release
 from typer.testing import CliRunner
 
@@ -19,8 +20,8 @@ from tests.cpra_genome import contig
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.pass2_fixtures import write_vcf
 from tests.splice_releases import answer_proof_stood_down
-from tests.test_cpra_completion import write_panel
 from tests.test_cpra_hybrid import _HEADER, _VCF, _row
+from tests.test_cpra_panel_completion import _digest, native_panel
 
 
 def _cli(*args: str) -> str:
@@ -64,11 +65,11 @@ def completed_pair(_seed: Path, tmp_path: Path) -> tuple[Path, Path, Path, list[
 @pytest.fixture(scope="module")
 def _seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A completed CPRA SOURCE of four Analyses and a completed Increment of one, built
-    once for the module through the Registry's commands."""
+    once for the module through the Registry's commands, against a CPRA-native panel."""
     tmp_path = tmp_path_factory.mktemp("cpra-add")
     genome = primary_genome(tmp_path / "genome")
     dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome)
-    panel = write_panel(tmp_path / "ld-panel")
+    panel = native_panel(tmp_path / "ld-panel", _digest(genome))
     sequence = contig()
     common = [("1", pos, sequence[pos - 1], "A" if sequence[pos - 1] != "A" else "C",
                0.38, 0.1, 0.1 + 0.02 * (pos % 35)) for pos in range(101_000, 101_520)]
@@ -218,44 +219,64 @@ def test_an_attested_axis_digest_is_held_to_sources_recorded_one(
     assert not output.exists()
 
 
+@pytest.mark.parametrize("linked", ["panel", "ancestry"])
 def test_an_increment_completes_against_the_panel_its_preflight_gated(
     completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, linked: str,
 ) -> None:
-    """SOURCE's panel is named through a link, which is pointed at another panel once the
-    Increment's preflight has checked it against SOURCE's digest. The Dense Component completes
-    against the panel the preflight gated, read once: each of its files hashed once, the other
-    panel's never, and the completion records SOURCE's digest."""
+    """SOURCE's native panel is named through a link, at the panel's root or at its ancestry,
+    which is pointed at another valid native panel on the same genome once the Increment's
+    preflight has gated the first against SOURCE's digest. The Dense Component reads only the
+    files of the panel the preflight gated: through the root's link, which the gate resolved, it
+    completes against them and records SOURCE's digest; through the ancestry's, where they are
+    gone, it is refused. No file of the other panel is opened either way."""
     from opengwasdb.completion import ld_panel
     from opengwasdb.layouts.hybrid import complete as hybrid
 
     source, _increment, _record, references = completed_pair
-    gated = tmp_path / "ld-panel"
-    other = Path(shutil.copytree(gated, tmp_path / "other-panel"))
-    table = next((other / "EUR").glob("*/*.tsv"))
-    table.write_bytes(table.read_bytes() + b"\n")
-    link = tmp_path / "linked-panel"
-    link.symlink_to(gated, target_is_directory=True)
-    hashed: list[Path] = []
-    real = ld_panel._sha256
-    monkeypatch.setattr(ld_panel, "_sha256", lambda path: hashed.append(path) or real(path))
+    gated, genome = tmp_path / "ld-panel", tmp_path / "genome"
+    other = native_panel(tmp_path / "other-panel", _digest(genome), shift=50_000)
+    with ByteGenome.open(genome) as handle:
+        assert ld_panel.panel_digest(other, "EUR", handle) != ld_panel.panel_digest(
+            gated, "EUR", handle
+        )
+    named, link = (
+        (tmp_path / "linked-panel", tmp_path / "linked-panel") if linked == "panel"
+        else (tmp_path / "linked-root", tmp_path / "linked-root" / "EUR")
+    )
+    link.parent.mkdir(exist_ok=True)
+    link.symlink_to(gated if linked == "panel" else gated / "EUR", target_is_directory=True)
+    opened = tmp_path / "opened.log"
+    real_opener = ld_panel.panel_file_opener
+
+    def logged(path: str, flags: int) -> int:
+        with opened.open("a") as log:  # a file, so a forked worker's opens are counted too
+            log.write(f"{Path(path).resolve()}\n")
+        return real_opener(path, flags)
+
+    monkeypatch.setattr(ld_panel, "panel_file_opener", logged)
     dense = hybrid._complete_dense_component
 
     def retargeted(*args: object, **kwargs: object) -> object:
         link.unlink()
-        link.symlink_to(other, target_is_directory=True)
+        link.symlink_to(other if linked == "panel" else other / "EUR", target_is_directory=True)
         return dense(*args, **kwargs)
 
     monkeypatch.setattr(hybrid, "_complete_dense_component", retargeted)
     out = tmp_path / "again"
     result = CliRunner().invoke(app, [
         "complete-hybrid", str(tmp_path / "increment.observed"), str(out), *references,
-        "--ld-panel", str(link), "--min-cor", "0", "--release-id", "inc-complete",
+        "--ld-panel", str(named), "--min-cor", "0", "--release-id", "inc-complete",
         "--increment-of", str(source),
     ])
+    paths = [Path(line) for line in opened.read_text().splitlines()]
+    assert [p for p in paths if p.is_relative_to(gated.resolve()) and p.suffix == ".tsv"]
+    assert not [p for p in paths if p.is_relative_to(other.resolve())]
+    if linked == "ancestry":
+        assert result.exit_code != 0 and not (out / "manifest.json").exists()
+        assert "LD panel changed" in str(result.exception), result.exception
+        return
     assert result.exit_code == 0, (result.output, result.exception)
-    assert hashed and len(hashed) == len(set(hashed)), "a panel file was hashed twice"
-    assert not [path for path in hashed if path.resolve().is_relative_to(other)]
     digests = [
         json.loads((path / "manifest.json").read_text())["provenance"]["completion"]
         ["ld_panel_digest"] for path in (source, out / "dense")
