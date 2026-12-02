@@ -1149,9 +1149,8 @@ def _completion_record(store: Path) -> dict:
 
 
 class TestLdPanelIdentity:
-    """A completion records the panel it read, not a constant (#327). The Ragged
-    completion runs every `panel_identity_checks` case; Dense keeps the one only it
-    reaches."""
+    """A completion records the panel it read, not a constant (#327), and a resume against
+    another panel, even one table of it edited, is refused by the panel's digest."""
 
     def test_a_resume_against_an_edited_table_with_no_matrix_refuses(
         self, tmp_path, observed_store, ld_panel, monkeypatch

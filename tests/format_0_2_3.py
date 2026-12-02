@@ -153,7 +153,7 @@ def _with_stored_p(data: Path) -> None:
     root = store_arrays.open_group_for_write(data, "a")
     tiers = root["top_hits"] if "top_hits" in root else {}
     if tiers and not any("abs_z" in tiers[key] for key in tiers):
-        # The package's 0.2 writer of the pair; `test_top_hit_tiers_0_3_0` holds what it
+        # The package's 0.2 writer of the pair; `test_what_0_3_0_drops` holds what it
         # writes to `_write_tier`'s formula before #471, `erfc(|z| / sqrt 2)`.
         top_hits.write_stored_p(root)
 

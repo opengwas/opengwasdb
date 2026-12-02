@@ -6,8 +6,6 @@ store whose fixture traverses both components under a residual shared plan,
 and asserts that an exact SE exception in the Dense Component is the source's
 `float32`, not its `float16` rounding (#355), through the stored table, the
 decoded plane, the public query, the top-hit index and validation.
-
-``test_query_eaf_reads`` builds its Hybrid fixtures with ``_build_hybrid``.
 """
 
 from __future__ import annotations

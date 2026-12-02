@@ -130,8 +130,3 @@ def add_a_table_with_no_matrix(panel: Path) -> Path:
     return orphan
 
 
-def assert_named_panel_record(record: dict, name: str) -> None:
-    """A completion's `provenance.completion` names the panel as the caller did."""
-    assert record["ld_panel_id"] == name
-    assert record["ld_panel_id_source"] == "caller"
-    assert len(record["ld_panel_digest"]) == 64

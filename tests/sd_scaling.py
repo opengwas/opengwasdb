@@ -20,9 +20,3 @@ def require_rescaling(method: OriginalSdMethod) -> None:
     )
 
 
-def require_not_rescaling(method: OriginalSdMethod) -> None:
-    """Fail unless the build leaves SEs alone under ``method``."""
-    assert method not in SD_RESCALING_METHODS, (
-        f"the fixture's original_sd_method {method.value!r} must not rescale, "
-        "or this test proves nothing"
-    )
