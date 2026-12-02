@@ -153,6 +153,8 @@ def test_indexed_subset_hybrid_classifies_requests_on_the_owning_axis(
 ) -> None:
     store = Path(shutil.copytree(built[1], tmp_path / "hybrid.opengwasdb"))
     assert_values(values(store), _PANEL | _OVERFLOW)
+    # The study's Hybrid, built on its Variant Reference, is what the code before #537 wrote.
+    matches_cpra_pin("hybrid_study", built[1])
     on_panel, overflow, absent = "1:100003:T:C", "1:100011:C:T", "1:100003:T:G"
     path = tmp_path / "panel.txt"
     path.write_text(f"{on_panel}\n", encoding="utf-8")
@@ -184,17 +186,6 @@ def test_indexed_subset_hybrid_classifies_requests_on_the_owning_axis(
     assert (skipped.requested_count, skipped.resolved_count, skipped.absent_count) == (3, 1, 1)
     assert skipped.n_overflow_only == 1
 
-
-
-def test_the_hybrid_study_writes_the_store_it_did(
-    built: tuple[tuple[Path, Path, Path, Path], Path],
-) -> None:
-    """#537: the study's Hybrid, built on its Variant Reference, is what the code before
-    #537 wrote (`matches_cpra_pin`)."""
-    store = built[1]
-    # The fixture holds what it names: every CPRA of the panel and the Overflow.
-    assert_values(values(store), _PANEL | _OVERFLOW)
-    matches_cpra_pin("hybrid_study", store)
 
 
 def test_an_rsid_indexed_at_the_root_but_off_the_dense_panel_is_answered_not_absent(
