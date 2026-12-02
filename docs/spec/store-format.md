@@ -3294,27 +3294,41 @@ A panel has no `EA`, no sorted id, no `REF` column and no indel-reference table.
 lies in one ploidy zone (§13), and each takes its LD from one source. `cpra_panel.json` is the
 panel's manifest: every block, and each of its files' size and SHA-256, the lines of the panel's
 digest (§12.1). A completion, Dense or Ragged, resolves the panel root once and passes it through
-one gate before it reads any block, whether or not any Analysis reaches one:
+one gate before it reads any block, whether or not any Analysis reaches one. The gate is the only
+place a panel's digest (§12.1) is computed, for a completion, a Hybrid Increment's preflight or
+`opengwasdb ld-panel-digest` (`--byte-genome` for a native panel) alike:
 
 - with no `cpra_panel.json`, the panel is keyed on read, and MUST be refused if any of its block
-  tables is in this format (its header `cpra`, `position`, `alt_frequency`);
-- it MUST refuse the panel when its `sequence_digest` is not the completion's Byte Genome's,
-  naming both, before any block file is read or hashed, and MUST refuse it to a 0.3 completion;
+  tables is in this format (its header `cpra`, `position`, `alt_frequency`), before any file is
+  hashed;
+- it MUST refuse the panel when its `ancestry` is not the one asked for, and when its
+  `sequence_digest` is not the completion's Byte Genome's, naming both, before any block file is
+  read or hashed, and MUST refuse it to a 0.3 completion;
 - it MUST refuse the panel when its input files (§12.1) are not exactly the files
   `cpra_panel.json` records, or one's size or SHA-256 is not the one recorded, naming the first
   that differs; the digest it records is computed from the same hashes;
+- it MUST refuse a block that is not the block `cpra_panel.json` declares, though its bytes hash
+  as recorded: a table of `n_variants` rows; a key sidecar equal to the one those rows' keys
+  encode to; `vectors` of `n_variants` × `components`; and `values` whose first `components`
+  hold the recorded `variance` of their mass, at least `rules.stored_variance` (each block's
+  `variance` and `rules.stored_variance` are required). A completion holds a block to the same
+  when it loads it, and refuses one whose requested truncation needs more components than it
+  stores (§13.1);
 - a block whose eigenvectors cannot be read when it is completed is refused, never skipped;
 - reads each row as written: its key is its CPRA, nothing is flipped or complemented, and every
   unplaced count in `provenance.completion.panel_indels` and `panel_snvs_unplaced` is 0, with
-  `reference_from` `cpra`;
+  `reference_from` `cpra`, though no block is read;
+- a resumed completion MUST refuse a checkpoint that records no lineage of a CPRA-native panel,
+  or another than the gate's;
 - joins a Store variant to a panel row by CPRA, as it does any 0.4.0 panel's; one the panel does
   not hold is off the panel.
 
 The generator reads a one-Store Genotype Store of format 0.3.0 or later (#538), and refuses an
 older one, naming its format. It drops a row below the MAC floor of its zone, or below the
 source's own floor where that is higher: 50 on the autosomes and X (a male's non-PAR X copy
-counted once), 10 on Y and MT. A row's MAC is counted from its decoded calls, as the build's own
-filter counts it, never from a rounded frequency: a dosage count of 49.75 is below 50. It builds
+counted once, its sex from every fileset's psam), 10 on Y and MT. A row's MAC is counted from its
+decoded calls, as the build's own filter counts it, never from a rounded frequency: a dosage count
+of 49.75 is below 50. It builds
 the panel in a staged directory of its own and publishes it whole.
 A block's LD is that of its standardised, PC-adjusted ALT dosages on its chromosome's samples,
 its eigensystem taken from their singular value decomposition: no r is rounded, masked or set to

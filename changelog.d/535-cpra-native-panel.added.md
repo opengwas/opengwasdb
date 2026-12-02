@@ -6,7 +6,8 @@
   dosages, read on its chromosome's sample mask through ogquery's
   `GenotypeReader.adjusted_dosages`, so no r is rounded, masked or set to zero. Rows below MAC 50
   (autosomes, X) or 10 (Y, MT) are dropped, the count taken from the decoded calls as the build
-  counts it (a dosage count of 49.75 misses 50), and no block may cross a PAR boundary. A panel is
+  counts it (a dosage count of 49.75 misses 50; X's sexes from every psam), and no block may
+  cross a PAR boundary. A panel is
   built in a staged directory of its own and published whole.
   `cpra_panel.json` records:
   - the Byte Genome's sequence digest;
@@ -17,11 +18,17 @@
   It is an input of the panel's #327 digest.
 
   A 0.4.0 Dense or Ragged completion passes such a panel through one gate, before reading any
-  block. It refuses a genome digest other than its own (naming both) before hashing anything,
-  then any file that is not exactly one the manifest records, with its size and SHA-256, naming
-  the first; a panel with no manifest is refused if any of its tables is in the native format. It
-  then reads rows as written, with no row flipped and none unplaced, and refuses, never skips, a
-  block whose eigenvectors cannot be read. It records `ld_panel_format`, `ld_panel_sequence_digest` and
+  block; the gate is the only place a panel's #327 digest is computed (a Hybrid Increment's
+  preflight and `opengwasdb ld-panel-digest`, which gains `--byte-genome` for a native panel,
+  included). It refuses another ancestry's panel, and a genome digest other than its own (naming
+  both), before hashing anything; then any file that is not exactly one the manifest records,
+  with its size and SHA-256; then a block that is not the block declared though its bytes hash as
+  recorded (its rows, key sidecar, eigenvector count and share of eigenvalue mass), naming the
+  first. A panel with no manifest is refused, before hashing, if any of its tables is in the
+  native format. Each block is held to the same when it is loaded; rows are read as written, with
+  no row flipped and none unplaced, and a block whose eigenvectors cannot be read, or cannot reach
+  the truncation asked for, is refused, never skipped. A resume whose checkpoint lost the panel's
+  lineage is refused. It records `ld_panel_format`, `ld_panel_sequence_digest` and
   `ld_panel_sources` in `provenance.completion`, and a Hybrid repeats them in its release record.
 
   `validate` gains `completion.ld_panel_genome`: a CPRA-native completion must record its five

@@ -1,6 +1,6 @@
 # CPRA-native completion panels: generated once from CPRA sources, checked by one genome digest
 
-**Status: Accepted (1 Dec 2026; revised in review, 2 Dec 2026, twice).** Issue
+**Status: Accepted (1 Dec 2026; revised in review, 2 Dec 2026, three times).** Issue
 [#535](https://github.com/opengwas/opengwasdb/issues/535), stage 4 of epic
 [#526](https://github.com/opengwas/opengwasdb/issues/526). It supersedes
 [ADR 0111](0111-ld-stores-take-the-cpra-identity.md) §6 ("Completion panels keep their files") for
@@ -38,22 +38,36 @@ panel is written (#526, Principles).
    rules below. It is the panel's **manifest**: every block and each file's #327 identity. It is
    itself an input of the panel's #327 digest, so the genome it names cannot change without the
    digest changing. The panel's #327 digest is what the generator reports and every completion
-   records; it cannot sit inside the files it hashes.
+   records; it cannot sit inside the files it hashes. Each block's `variance` is required, and
+   `rules.stored_variance`.
 2. **One gate, before any block is read; refuse, never skip.** Dense and Ragged completion
    resolve the panel root once and pass it through one gate (`ld_panel.open_cpra_panel`, run by
    `PanelIdentity.read` when the checkpoint is started or resumed), whether or not any Analysis
-   reaches a block. The gate refuses, naming the first fault: a panel with no `cpra_panel.json`
-   any of whose tables is in the native format; a recorded sequence digest that is not the
-   completion's Byte Genome's, naming both (`PanelGenomeMismatch`), checked before any block file
-   is read or hashed; a CPRA-native panel given to a 0.3 completion; and input files (spec §12.1)
-   that are not exactly the files the manifest records, or one whose size or SHA-256 is not the
-   recorded one. The panel's #327 digest is computed from the same hashes. A block is then read
-   as written: no flip, no complement, no `no_reference`; the loader checks nothing the gate
-   proved. A block whose eigenvectors cannot be read when it is completed is refused, never warned
-   of and skipped. *Revised (2 Dec 2026, second review):* the loader had refused malformed panels
+   reaches a block. The gate is the only place a panel's #327 digest is computed:
+   `panel_digest`, a Hybrid Increment's preflight, the observed-view check, the generator and
+   `opengwasdb ld-panel-digest` (which takes `--byte-genome` for a native panel) all go through
+   it. Before any block file is read or hashed it refuses: a panel with no `cpra_panel.json` any
+   of whose tables is in the native format (each table's header is read, nothing hashed); a
+   manifest of another ancestry than the one asked for; a recorded sequence digest that is not
+   the completion's Byte Genome's, naming both (`PanelGenomeMismatch`); and a CPRA-native panel
+   given to a 0.3 completion. It then refuses input files (spec §12.1) that are not exactly the
+   files the manifest records, or one whose size or SHA-256 is not the recorded one; and a block
+   that is not the block the manifest declares, though its bytes hash as recorded (a manifest can
+   be rewritten to match a broken archive): its table's rows, a key sidecar equal to the one its
+   keys encode to, `components` eigenvectors of its rows, and components holding the recorded
+   `variance` of the eigenvalue mass, at least `stored_variance`
+   (`cpra_panel.block_contract_problem`). The first fault is named. `load_block` loads a native
+   block only from a panel the gate has opened for its genome in this process (passing it through
+   the gate when it has not), and holds the block to the same contract again, as
+   `load_ld_eigenvectors` does its eigensystem; a block whose truncation needs more components
+   than it stores is refused. A block is read as written: no flip, no complement, no
+   `no_reference`. A block whose eigenvectors cannot be read when it is completed is refused,
+   never warned of and skipped. *Revised (2 Dec 2026, second review):* the loader had refused malformed panels
    case by case, and each review found a case it missed (a missing manifest with a missing archive
    skipped; a truncated archive or a replaced key sidecar accepted; Ragged reading nothing). One
-   digest check covers every byte.
+   digest check covers every byte. *Revised (2 Dec 2026, third review):* a digest check alone let
+   a manifest rewritten to hash a one-of-five-vector archive through, and three callers hashed a
+   panel before the gate ran.
 3. **The join.** Dense and Ragged completion's union and source reads were already keyed by CPRA
    (Dense's `_source_rows_by_cpra` searches the Store's sorted CPRA sidecar; Ragged's
    `_block_source_keys` looks CPRAs up by key), so they take the panel's keys unchanged
@@ -70,16 +84,18 @@ panel is written (#526, Principles).
    `variants`, `chromosome_samples`, and `dosages`, `chromosome_iids` and `adjusted_dosages`
    (added for this ticket), so a block is read on its chromosome's own sample mask with the
    store's own PC adjustment. It refuses an older store, naming its format, and ogquery's reads
-   refuse one too: before 0.3.0 rows are signed for A1 and every chromosome is read from one
-   sample axis. (The interim 0.2.0 EUR Store is not a source: the owner dropped it on 2 Dec 2026,
+   refuse one too: before 0.3.0 a store has no per-chromosome sample masks, so every chromosome is
+   read from one sample axis, and its reader cannot name a mask's IIDs, so the sexes a
+   chromosome's calls are counted on. (The interim 0.2.0 EUR Store is not a source: the owner dropped it on 2 Dec 2026,
    EUR being rebuilt as one Store under #538.) #539 adds an LD Store source beside it. For each
    block the generator:
    - refuses a block crossing a PAR boundary (ADR 0109 D4, `span_zone`);
    - drops rows below MAC 50 on the autosomes and X and below 10 on Y and MT (#428, #519), or
      below the source's own floor where that is higher; MAC is counted as the build counts it,
-     `alleles.counts` over the row's decoded calls (`GenotypeReader.dosages`) and the sexes the
-     store's psams give its chromosome's samples (`chromosome_iids`), so a dosage count of 49.75
-     misses a floor of 50, as in the build's own filter;
+     `alleles.counts` over the row's decoded calls (`GenotypeReader.dosages`) and the sexes every
+     fileset's psam gives, as the build reads them (`passes.plan`), selected to its chromosome's
+     samples (`chromosome_iids`), so a dosage count of 49.75 misses a floor of 50, as in the
+     build's own filter;
    - takes the eigensystem from the SVD of X / sqrt(n): the squared singular values are r's
      eigenvalues, the rank is at most n, and **no r is rounded, masked or set to zero**. A
      source's stored r (`pair_r`: quantised to its scale, NaN beyond its floors) is never read;
@@ -94,9 +110,12 @@ panel is written (#526, Principles).
    endpoint two blocks share is ceded to the block that starts there (ADR 0072), as now.
 5. **The record.** A completion against a CPRA-native panel adds to `provenance.completion`
    `ld_panel_format`, `ld_panel_sequence_digest` and `ld_panel_sources` (each source, with its
-   block count), from the manifest the gate verified, carried in the checkpoint: never read again
-   through the caller's path, which may since name another panel. `panel_indels.reference_from`
-   is `cpra`, with every unplaced count 0. A Hybrid copies the three into its release record with the five #327
+   block count), from the manifest the gate verified, carried in the checkpoint
+   (`ld_panel_lineage`): never read again through the caller's path, which may since name another
+   panel, and never defaulted. A resume whose checkpoint records no lineage, or another than the
+   gate's, is refused (an on-read panel's checkpoint written before the key records `{}`).
+   `panel_indels.reference_from` is `cpra`, with every unplaced count 0, though a Ragged run reads
+   no block. A Hybrid copies the three into its release record with the five #327
    fields.
 6. **The validate rule** `completion.ld_panel_genome`: a completed release that records a
    CPRA-native panel (any of the three fields, or `reference_from` `cpra`) records the five #327
@@ -121,6 +140,11 @@ panel is written (#526, Principles).
 - The generator needs ogquery's `GenotypeReader.adjusted_dosages`, `dosages`,
   `chromosome_iids` and `chromosome_samples`, from the reader that also carries #538's
   per-chromosome masks; a pre-0.3.0 Genotype Store cannot make a panel.
-- Opening a panel hashes every file once, as the #327 digest already did. A panel keyed on read
-  also has each table's first line read, to refuse a native table without its manifest.
+- Opening a panel hashes every file once, as the #327 digest already did, and reads each native
+  block's table, eigenvalues, key sidecar and the eigenvectors' header (not the vectors) to hold
+  it to its contract; a load reads them again. A panel keyed on read has each table's first line
+  read before any file is hashed, to refuse a native table without its manifest.
+- A block keyed on read whose stored eigenvectors cannot reach the requested truncation is still
+  warned of and completed with what it stores (`test_dense_completion`); a native block is
+  refused. Refusing the legacy case too (spec §13.1 says to surface it) is a separate decision.
 - `docs/spec/store-format.md` §12.1, §13 and §13.3 and the §20.0 rule table describe the format.

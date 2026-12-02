@@ -1206,7 +1206,9 @@ OGS-00011's increment is superseded when the Store is rebuilt at 0.4.0 (ruling 1
    as `provenance.completion.ld_panel_digest`, from the same function, so the two always
    agree. The registry puts it in `--source-record` as `ld_panel_digest` (§3). That is an
    attestation that the panel at the recorded path is the one completion read, which the
-   owner accepts. The command never makes it a build-time record.
+   owner accepts. The command never makes it a build-time record. *Amended by
+   [ADR 0114](0114-cpra-native-completion-panels.md) §2:* the function is the panel gate, so a
+   CPRA-native panel's digest is printed only given `--byte-genome`, on the genome it was made on.
 
 ### 13. What #521's drop settles in code *(#521)*
 
