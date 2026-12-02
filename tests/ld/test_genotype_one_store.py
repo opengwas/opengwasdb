@@ -263,14 +263,16 @@ def test_a_partial_x_fileset_is_refused_before_its_variants_are_filtered(
 def _read_for(record: dict[str, Any], stem: str, columns: list[int]) -> None:
     """`stem`'s fileset rewritten, consistently, to read the psam `columns` (ascending), which
     are the axis's positions too (every fileset here lists the Test Panel's samples in its
-    order): its subset, its mask's positions and its mask's digest all agree, so only the source
-    can tell what was read."""
+    order): its subset, its mask's positions, its mask's digest and its recorded conversion's
+    Effective Keep all agree, so only the source can tell what was read."""
     fileset = next(f for f in record["filesets"] if f["pgen"]["path"].endswith(f"{stem}.pgen"))
     iids = psam_iids(testdata.panel().psam, fx.PANEL_ID)
     mask = record["sample_masks"][fileset["mask"]]
     assert len(columns) == mask["n"] and fileset["order"] is None
     fileset["subset"], mask["samples"] = list(columns), list(columns)
     mask["samples_sha256"] = Samples(tuple(iids[i] for i in columns)).sha256()
+    conversions = record["variant_filters"]["ploidy"]["conversions"]
+    conversions[f"{stem}.pgen"]["samples_sha256"] = mask["samples_sha256"]
 
 
 def test_a_y_mask_consistently_rewritten_to_a_female_fails_validation(
@@ -356,6 +358,62 @@ def test_an_effective_keep_holding_a_sample_outside_its_chromosome_is_refused_at
             fx.inputs(testdata.panel().pgen, pgen=(testdata.panel().pgen, pgen)),
             tmp_path / "store",
         )
+
+
+def _mt_fileset(held: dict[str, Any]) -> dict[str, Any]:
+    return next(f for f in held["filesets"] if f["pgen"]["path"].endswith("mt.pgen"))
+
+
+@pytest.mark.parametrize("tampered", ["fileset", "fileset and chromosome", "chromosome n"])
+def test_a_mask_reference_or_count_that_is_not_a_whole_number_in_range_fails_validation(
+    one: Path, tmp_path: Path, tampered: str
+) -> None:
+    """MT's mask is the last, so a reference of −1, read by Python indexing, is MT's own and
+    agrees with everything; Y's n of 386.5, read by `int()`, is its mask's 386. Each is a
+    finding, by ogquery's one check of a mask index and a count (`mask_index`, `whole_number`)."""
+    copy, root, held = private_sidecar_copy(one, tmp_path)
+    assert _mt_fileset(held)["mask"] == len(held["sample_masks"]) - 1, "MT's mask is the last"
+    if tampered == "chromosome n":
+        held["chromosomes"]["Y"]["n"] += 0.5
+    else:
+        _mt_fileset(held)["mask"] = -1
+        if tampered != "fileset":
+            held["chromosomes"]["MT"]["mask"] = -1
+    root.attrs["genotype_store"] = held
+    findings = opengwasdb.ld.validate(copy)["genotypes.masks"]
+    assert any("not a whole number" in f.message for f in findings), findings
+
+
+def test_a_mask_that_is_not_its_recorded_conversion_s_effective_keep_fails_validation(
+    one: Path, tmp_path: Path
+) -> None:
+    """ADR 0113, decision 2: a Y or MT mask is its conversion's Effective Keep. The Store records
+    each conversion (`variant_filters.ploidy.conversions`); one whose samples are not the mask's
+    is a mask read for samples its conversion's rule was not counted over, and a finding."""
+    copy, root, held = private_sidecar_copy(one, tmp_path)
+    mask = held["sample_masks"][_mt_fileset(held)["mask"]]
+    recorded = held["variant_filters"]["ploidy"]["conversions"]["mt.pgen"]
+    assert recorded["samples_sha256"] == mask["samples_sha256"], "they agree as built"
+    recorded["samples_sha256"] = "0" * 64
+    root.attrs["genotype_store"] = held
+    findings = opengwasdb.ld.validate(copy)["genotypes.masks"]
+    assert any("Effective Keep" in f.message and "mt.pgen" in f.message for f in findings), (
+        findings
+    )
+
+
+def test_a_dropped_pc_whose_basis_column_is_not_zero_fails_validation(
+    one: Path, tmp_path: Path
+) -> None:
+    """A mask records the PCs dropped from its basis as dependent over its samples, and the k it
+    keeps; a PC recorded as dropped must have a zero column, and k must be k less the dropped."""
+    copy, root, held = private_sidecar_copy(one, tmp_path)
+    y = held["sample_masks"][1]
+    assert y["covariates_dropped"] == [] and y["k"] == K, "no PC is dependent on Y's males"
+    y["covariates_dropped"], y["k"] = [held["adjustment"]["covariates"][0]], K - 1
+    root.attrs["genotype_store"] = held
+    findings = opengwasdb.ld.validate(copy)["genotypes.masks"]
+    assert any("dropped" in f.message for f in findings), findings
 
 
 # ── seam 3: each chromosome's n and t_far, recorded and validated ──────────────────────────────

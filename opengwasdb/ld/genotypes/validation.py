@@ -18,10 +18,12 @@ from ogquery.ld.genotypes.layout import (
     chromosome_samples,
     known_sexes,
     mapped_arrays,
+    mask_index,
     mask_selection_problem,
     open_filesets,
     samples_sha256,
     selected_iids,
+    whole_number,
 )
 from ogquery.ld.genotypes.pgen import Genotypes
 
@@ -122,7 +124,7 @@ def _arrays(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:
             raise ValueError(f"{file}: shape does not match n, k and the Variant Set")
         if layout.file_sha256(file) != record["arrays"][name]["sha256"]:
             raise ValueError(f"{file}: SHA-256 changed")
-    _bases(path, arrays["basis"], blocks, k)
+    _bases(path, arrays["basis"], blocks, _dropped_columns(record), k)
     for first in range(0, count, 8192):
         block = {name: array[first : first + 8192] for name, array in arrays.items()}
         _values(path, block, len(record["filesets"]))
@@ -144,13 +146,40 @@ def _values(path: Path, block: dict[str, npt.NDArray[Any]], filesets: int) -> No
 
 
 def _bases(
-    path: Path, basis: npt.NDArray[Any], blocks: list[tuple[int, int]], k: int
+    path: Path,
+    basis: npt.NDArray[Any],
+    blocks: list[tuple[int, int]],
+    dropped: list[list[int]],
+    k: int,
 ) -> None:
-    """Each mask's block of `basis` is finite and orthonormal: (k + 1) columns, unit length."""
-    for start, stop in blocks:
-        q = basis[start:stop]
-        if not np.isfinite(q).all() or not np.allclose(q.T @ q, np.eye(k + 1), atol=1e-12):
+    """Each mask's block of `basis` is finite and orthonormal: (k + 1) columns, unit length, but
+    for the columns of the PCs dropped from it as dependent over its samples, which are zero and
+    judged by `genotypes.masks` (#538)."""
+    for (start, stop), gone in zip(blocks, dropped, strict=True):
+        kept = [c for c in range(k + 1) if c not in gone]
+        q = basis[start:stop][:, kept]
+        if not np.isfinite(q).all() or not np.allclose(q.T @ q, np.eye(len(kept)), atol=1e-12):
             raise ValueError(f"{path}: invalid covariate basis (rows {start} to {stop})")
+
+
+def _dropped_columns(record: dict[str, Any]) -> list[list[int]]:
+    """The basis columns of the PCs each mask dropped as dependent over its samples (#538), in
+    `_basis_blocks`' order: none before 0.3.0. A mask records them by name, in
+    `adjustment.covariates`' order, and the k its basis keeps, k less them."""
+    if chromosome_samples(record) is None:
+        return [[]]
+    names = list(record["adjustment"]["covariates"])
+    out = []
+    for index, mask in enumerate(record["sample_masks"]):
+        gone = list(mask["covariates_dropped"])
+        if gone != [name for name in names if name in gone]:
+            raise ValueError(f"sample mask {index}'s covariates_dropped {gone} are not PCs of "
+                             f"adjustment.covariates {names}, in their order")
+        if whole_number(mask["k"], f"sample mask {index}'s k") != len(names) - len(gone):
+            raise ValueError(f"sample mask {index}'s k is {mask['k']}, and it keeps "
+                             f"{len(names) - len(gone)} of the {len(names)} PCs")
+        out.append([1 + names.index(name) for name in gone])
+    return out
 
 
 def _basis_blocks(record: dict[str, Any]) -> list[tuple[int, int]]:
@@ -195,6 +224,8 @@ def _masks(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:
     _fileset_masks(path, record, masks)
     _fileset_order(path, record, masks)
     _row_masks(path, root, record, {name: c.mask for name, c in held.items()})
+    _effective_keeps(path, record, masks)
+    _dropped_zero(path, record)
     if "Y" in held:
         _y_males(path, record, held["Y"].mask)
     if "MT" in held:
@@ -236,8 +267,11 @@ def _positions(samples: npt.NDArray[np.int64], n_axis: int) -> bool:
 def _mask_shapes(path: Path, masks: list[dict[str, Any]], n_axis: int, axis_sha: str) -> None:
     at = 0
     for index, mask in enumerate(masks):
-        samples = np.asarray(mask["samples"], dtype=np.int64)
-        if len(samples) != mask["n"] or not _positions(samples, n_axis):
+        where = f"sample mask {index}'s"
+        samples = np.array(
+            [whole_number(at, f"{where} sample") for at in mask["samples"]], dtype=np.int64
+        )
+        if len(samples) != whole_number(mask["n"], f"{where} n") or not _positions(samples, n_axis):
             raise ValueError(f"{path}: sample mask {index}'s samples are not {mask['n']} distinct "
                              f"positions of the {n_axis}-sample axis, ascending")
         if list(mask["basis_rows"]) != [at, at + len(samples)]:
@@ -256,7 +290,7 @@ def _read_iids(path: Path, fileset: dict[str, Any]) -> list[str]:
 def _fileset_masks(path: Path, record: dict[str, Any], masks: list[dict[str, Any]]) -> None:
     """Each fileset is read for its mask's samples: as many, and the same IIDs."""
     for fileset in record["filesets"]:
-        mask = masks[int(fileset["mask"])]
+        mask = masks[_mask_of(fileset, masks)]
         read = _read_iids(path, fileset)
         if len(read) != mask["n"] or samples_sha256(read) != mask["samples_sha256"]:
             raise ValueError(
@@ -270,7 +304,7 @@ def _fileset_order(path: Path, record: dict[str, Any], masks: list[dict[str, Any
     """Each fileset reads its samples in the axis's order: the axis's at its mask's positions,
     the axis being the selection of a fileset of the whole mask."""
     filesets = record["filesets"]
-    whole = [f for f in filesets if masks[int(f["mask"])]["n"] == record["panel"]["n"]]
+    whole = [f for f in filesets if masks[_mask_of(f, masks)]["n"] == record["panel"]["n"]]
     if not whole:
         raise ValueError(f"{path}: no fileset is read for the whole sample axis")
     problem = axis_order_problem(whole[0]["subset"], whole[0]["order"])
@@ -281,7 +315,7 @@ def _fileset_order(path: Path, record: dict[str, Any], masks: list[dict[str, Any
         )
     axis = _read_iids(path, whole[0])
     for fileset in filesets:
-        mask = masks[int(fileset["mask"])]
+        mask = masks[_mask_of(fileset, masks)]
         problem = mask_selection_problem(_read_iids(path, fileset), axis, mask["samples"])
         if problem is not None:
             raise ValueError(
@@ -290,13 +324,54 @@ def _fileset_order(path: Path, record: dict[str, Any], masks: list[dict[str, Any
             )
 
 
+def _mask_of(fileset: dict[str, Any], masks: list[dict[str, Any]]) -> int:
+    """A fileset's mask index, by ogquery's one check (`mask_index`): a whole number naming a
+    recorded mask, never −1 read as the last."""
+    return mask_index(fileset["mask"], len(masks), f"{Path(fileset['pgen']['path']).name}'s mask")
+
+
+def _effective_keeps(path: Path, record: dict[str, Any], masks: list[dict[str, Any]]) -> None:
+    """Each fileset's mask is its recorded conversion's Effective Keep (ADR 0113, decision 2):
+    the samples the Store records the conversion kept (`variant_filters.ploidy.conversions`, by
+    pgen name). A fileset read for fewer than the axis with no recorded conversion is refused:
+    only a Y or MT conversion's keep is a mask."""
+    ploidy = record["variant_filters"].get("ploidy")
+    conversions = {} if ploidy is None else dict(ploidy.get("conversions", {}))
+    n = int(record["panel"]["n"])
+    for fileset in record["filesets"]:
+        name = Path(fileset["pgen"]["path"]).name
+        index = _mask_of(fileset, masks)
+        made = conversions.get(name)
+        if made is None:
+            if masks[index]["n"] != n:
+                raise ValueError(f"{path}: {name} is read for sample mask {index}, of "
+                                 f"{masks[index]['n']} samples, and the Store records no "
+                                 "conversion of it: a mask is a conversion's Effective Keep")
+        elif made["samples_sha256"] != masks[index]["samples_sha256"]:
+            raise ValueError(f"{path}: {name} is read for sample mask {index}, which is not its "
+                             "recorded conversion's Effective Keep (their samples_sha256 differ; "
+                             "ADR 0113, decision 2)")
+
+
+def _dropped_zero(path: Path, record: dict[str, Any]) -> None:
+    """A PC a mask records as dropped has a zero column in that mask's basis: it was dependent
+    over the mask's samples, and spans nothing (#538)."""
+    basis = mapped_arrays(path, record["arrays"])["basis"]
+    names = list(record["adjustment"]["covariates"])
+    for (start, stop), gone in zip(_basis_blocks(record), _dropped_columns(record), strict=True):
+        for column in gone:
+            if np.any(basis[start:stop, column] != 0):
+                raise ValueError(f"{path}: {names[column - 1]} is recorded as dropped from the "
+                                 f"basis of rows {start} to {stop}, and its column is not zero")
+
+
 def _y_males(path: Path, record: dict[str, Any], mask: int) -> None:
     """Y is read only for samples the store's psams give as male (`known_sexes`, the sexes the
     build read): a female has no Y, and the recorded `females` is the record's claim, not the
     source's (#538)."""
     sexes = known_sexes([path / str(f["psam"]["path"]) for f in record["filesets"]])
     for fileset in record["filesets"]:
-        if int(fileset["mask"]) != mask:
+        if _mask_of(fileset, record["sample_masks"]) != mask:
             continue
         others = [iid for iid in _read_iids(path, fileset) if sexes.get(iid) != MALE]
         if others:
@@ -339,7 +414,8 @@ def _row_masks(
     path: Path, root: zarr.Group, record: dict[str, Any], mask_of: dict[str, int]
 ) -> None:
     rows = mapped_arrays(path, record["arrays"])["fileset"]
-    of_fileset = np.array([int(f["mask"]) for f in record["filesets"]], dtype=np.int64)
+    masks = record["sample_masks"]
+    of_fileset = np.array([_mask_of(f, masks) for f in record["filesets"]], dtype=np.int64)
     for chromosome in root["variants"].attrs["chromosomes"]:
         used = np.unique(rows[chromosome["row_start"] : chromosome["row_stop"]])
         if ((used < 0) | (used >= len(of_fileset))).any():

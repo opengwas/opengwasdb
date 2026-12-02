@@ -59,12 +59,15 @@ class MaskedSamples:
 
     def record(self, basis_rows: tuple[int, int]) -> dict[str, Any]:
         """Its `sample_masks` entry (genotype-store spec): its samples' positions on the axis,
-        n, their `samples_sha256` and the rows of `basis.npy` its basis takes."""
+        n, their `samples_sha256`, the rows of `basis.npy` its basis takes, the PCs dropped from
+        its basis as dependent over its samples, and the k its basis keeps (#538)."""
         return {
             "n": self.mask.n,
             "samples": self.mask.samples.tolist(),
             "samples_sha256": self.mask.sha256,
             "basis_rows": list(basis_rows),
+            "covariates_dropped": list(self.covariates.dropped),
+            "k": self.covariates.k_kept,
         }
 
 
@@ -73,8 +76,9 @@ def masked_covariates(
 ) -> Covariates:
     """`chosen`'s covariates over `mask`'s samples: the intercept and the same PCs, their
     `values` (axis × k, in `chosen`'s order; None at k = 0) restricted to the mask's rows, with
-    an orthonormal basis of their own. A mask that is the whole axis gets `chosen` itself, so a
-    chromosome read from every sample is adjusted exactly as a Store of one axis adjusts it."""
+    an orthonormal basis of their own; a PC the restriction makes dependent is dropped from it, by
+    name (`covariates`). A mask that is the whole axis gets `chosen` itself, so a chromosome read
+    from every sample is adjusted exactly as a Store of one axis adjusts it."""
     if mask.covers(axis):
         return chosen
     restricted = None if values is None else values[mask.samples]
