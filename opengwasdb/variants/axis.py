@@ -13,6 +13,8 @@ import json
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import batched, repeat
+from operator import methodcaller
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -159,9 +161,61 @@ def sorted_alids(alids: Iterable[str]) -> list[str]:
     return [unique[i] for i in order]
 
 
+@dataclass(frozen=True)
+class AxisRows:
+    """An axis's rows as columns, in row order: each row's chromosome and position, its two
+    alleles as its key spells them (a 0.3 row's effect and other allele, a 0.4.0 row's REF
+    and ALT), and its key (`CanonicalVariant.alid`'s spelling: ``chrom:pos:first:second``).
+    `write_variant_axis` writes from these, so a build that holds its keys writes them as
+    held (`of_keys`), never as one object a row (#537)."""
+
+    chromosome: Sequence[str]
+    position: Sequence[int]
+    first: Sequence[str]
+    second: Sequence[str]
+    key: Sequence[str]
+
+    def __len__(self) -> int:
+        return len(self.key)
+
+    @classmethod
+    def of_variants(cls, variants: Sequence[CanonicalVariant]) -> AxisRows:
+        return cls(
+            [variant.chromosome for variant in variants],
+            [variant.position for variant in variants],
+            [variant.effect_allele for variant in variants],
+            [variant.other_allele for variant in variants],
+            [variant.alid for variant in variants],
+        )
+
+    @classmethod
+    def of_keys(cls, keys: Sequence[str]) -> AxisRows:
+        """The rows ``keys`` spell, each ``chrom:pos:first:second``, split once. A key that
+        is not four fields, or whose position is not spelt as the integer it reads as, is
+        refused: the table and sidecars would restate it otherwise than it is held."""
+        held = list(keys)
+        fields = np.fromiter(
+            map(methodcaller("count", ":"), held), dtype=np.int64, count=len(held)
+        )
+        if len(held) and not (fields == 3).all():
+            bad = held[int(np.flatnonzero(fields != 3)[0])]
+            raise ValueError(f"{bad!r} is not chrom:pos:a:b")
+        flat = ":".join(held).split(":") if held else []
+        return cls(flat[0::4], _positions(held, flat[1::4]), flat[2::4], flat[3::4], held)
+
+
+def _positions(keys: list[str], spelt: list[str]) -> list[int]:
+    """Each key's position, refused unless spelt as the integer it reads as."""
+    positions = list(map(int, spelt))
+    if list(map(str, positions)) != spelt:
+        at = next(i for i, p in enumerate(positions) if str(p) != spelt[i])
+        raise ValueError(f"{keys[at]!r}: position {spelt[at]!r} is not spelt as an integer")
+    return positions
+
+
 def write_variant_axis(
     store_path: str | Path,
-    variants: list[CanonicalVariant],
+    variants: list[CanonicalVariant] | AxisRows,
     rsid_by_alid: Mapping[str, str],
     source_alids: Sequence[str | None] | None = None,
     *,
@@ -179,6 +233,9 @@ def write_variant_axis(
     (`write_alid_sidecar`, `write_position_sidecar`, `write_source_alid_sidecar`),
     which this calls and the rewrite to 0.3.0 calls directly.
 
+    ``variants`` is the axis's rows: one `CanonicalVariant` each, or their columns
+    (`AxisRows`), which a build holding its keys gives so no row becomes an object.
+
     ``source_alids`` (optional, parallel to ``variants``) records the source-
     assembly canonical ALID that each row was lifted from — provenance back to
     the original dataset. Pass ``None`` (or per-row ``None``/``""``) for
@@ -193,34 +250,31 @@ def write_variant_axis(
     without that input writes an unnamed Variant Table without rsid sidecars.
     """
 
-    if source_alids is not None and len(source_alids) != len(variants):
+    rows = variants if isinstance(variants, AxisRows) else AxisRows.of_variants(variants)
+    if source_alids is not None and len(source_alids) != len(rows):
         raise ValueError(
-            f"source_alids has {len(source_alids)} entries but there are {len(variants)} variants"
+            f"source_alids has {len(source_alids)} entries but there are {len(rows)} variants"
         )
     store = Path(store_path)
-    keys = [variant.alid for variant in variants]
     # Before any file is written: a 0.3.0 Store Reader names a row's rsID from the rsID
     # index alone (#469), so an rsID the index cannot hold would be lost from every
     # answer while the table still showed it; a 0.4.0 axis holds no source's rsID at all.
-    _refuse_rsids(series, keys, variants, rsid_by_alid)
+    _refuse_rsids(series, rows, rsid_by_alid)
     if dbsnp is None:
-        _write_axis_files(store, variants, keys, rsid_by_alid, source_alids, series)
+        _write_axis_files(store, rows, rsid_by_alid, source_alids, series)
         if series.rsid_index:
-            _write_rsid_index(store, variants, rsid_by_alid)
+            _write_rsid_index(store, rows.key, rsid_by_alid)
         return None
     if series != CPRA_AXIS:
         raise ValueError("dbSNP rsids require a 0.4.0 Variant Axis")
-    names = dbsnp.lookup(keys)
-    _write_axis_files(
-        store, variants, keys, rsid_by_alid, source_alids, series, dbsnp_rsids=names.rsids
-    )
+    names = dbsnp.lookup(rows.key)
+    _write_axis_files(store, rows, rsid_by_alid, source_alids, series, dbsnp_rsids=names.rsids)
     return dbsnp.write_indexes(store, names)
 
 
 def _write_axis_files(
     store: Path,
-    variants: list[CanonicalVariant],
-    keys: list[str],
+    rows: AxisRows,
     rsid_by_alid: Mapping[str, str],
     source_alids: Sequence[str | None] | None,
     series: AxisSeries,
@@ -229,26 +283,23 @@ def _write_axis_files(
 ) -> None:
     """Write the table and key, source and position sidecars for either series."""
     sources: list[str | None] = (
-        list(source_alids) if source_alids is not None else [None] * len(variants)
+        list(source_alids) if source_alids is not None else [None] * len(rows)
     )
-    _write_key_sidecars(store, series, keys, sources, lambda: _write_table(
-        store, variants, rsid_by_alid, source_alids, series.header, dbsnp_rsids=dbsnp_rsids
+    _write_key_sidecars(store, series, rows.key, sources, lambda: _write_table(
+        store, rows, rsid_by_alid, source_alids, series.header, dbsnp_rsids=dbsnp_rsids
     ))
     # The position sidecar (format 0.3.0, #468, ADR 0105 §6): every row's position and
     # each chromosome's rows, which answer a range without tabix. It refuses rows out
     # of genomic order, as tabix does, and chromosomes out of the canonical order.
     write_position_sidecar(
-        store,
-        [variant.chromosome for variant in variants],
-        [variant.position for variant in variants],
-        chromosome_key=chromosome_sort_key,
+        store, rows.chromosome, rows.position, chromosome_key=chromosome_sort_key,
     )
 
 
 def _write_key_sidecars(
     store: Path,
     series: AxisSeries,
-    keys: list[str],
+    keys: Sequence[str],
     sources: list[str | None],
     write_table: Callable[[], None],
 ) -> None:
@@ -273,36 +324,53 @@ class UnsortedCpraAxis(ValueError):
 
 
 def _refuse_rsids(
-    series: AxisSeries,
-    keys: Sequence[str],
-    variants: list[CanonicalVariant],
-    rsid_by_alid: Mapping[str, str],
+    series: AxisSeries, rows: AxisRows, rsid_by_alid: Mapping[str, str]
 ) -> None:
     """The rsid policy of ``series``' axis, before any file is written: a 0.3 axis refuses
     an rsID its index cannot hold (`_refuse_unindexable_rsids`); a 0.4.0 axis, whose
     rsids are dbSNP's (#524), refuses any source's, and keys out of §4.0's order."""
     if series.rsid_index:
-        _refuse_unindexable_rsids(variants, rsid_by_alid)
+        _refuse_unindexable_rsids(rows.key, rsid_by_alid)
         return
     if any(rsid_by_alid.values()):
         raise ValueError(
             "a 0.4.0 Variant Table names no source's rsid: its rsids are dbSNP's, joined on "
             "the CPRA (#524, spec §4.0)"
         )
-    _refuse_unsorted(keys)
+    _refuse_unsorted(rows)
 
 
-def _refuse_unsorted(cpras: Sequence[str]) -> None:
+def _refuse_unsorted(rows: AxisRows) -> None:
     """Refuse CPRAs out of spec §4.0's row order or repeated: a sidecar written from them
-    would answer one row of a repeated CPRA and hide the other."""
-    keys = [alid_sort_key(cpra) for cpra in cpras]
-    for row, (before, after) in enumerate(zip(keys, keys[1:], strict=False), start=1):
-        if not before < after:
-            raise UnsortedCpraAxis(
-                f"row {row}'s CPRA {cpras[row]} does not follow row {row - 1}'s "
-                f"{cpras[row - 1]} in spec §4.0's order (chromosome, position, REF, ALT), "
-                "or repeats it"
-            )
+    would answer one row of a repeated CPRA and hide the other. The order is
+    `alid_sort_key`'s, compared as columns: each chromosome's rank among the axis's own
+    (by `chromosome_sort_key`), then position, and only at a repeated position the two
+    alleles."""
+    if len(rows) < 2:
+        return
+    label_key = {label: chromosome_sort_key(label) for label in dict.fromkeys(rows.chromosome)}
+    rank_of = {key: rank for rank, key in enumerate(sorted(set(label_key.values())))}
+    rank = np.fromiter(
+        (rank_of[label_key[label]] for label in rows.chromosome), np.int64, len(rows)
+    )
+    position = np.asarray(rows.position, dtype=np.int64)
+    same_rank = rank[1:] == rank[:-1]
+    rises = (rank[1:] > rank[:-1]) | (same_rank & (position[1:] > position[:-1]))
+    tied = np.flatnonzero(same_rank & (position[1:] == position[:-1]))
+    fallen = [
+        row for row in tied.tolist()
+        if not (rows.first[row], rows.second[row]) < (rows.first[row + 1], rows.second[row + 1])
+    ]
+    late = np.flatnonzero(~rises)
+    late = late[~np.isin(late, tied)]
+    bad = min([*fallen, *late[:1].tolist()], default=None)
+    if bad is not None:
+        row = bad + 1
+        raise UnsortedCpraAxis(
+            f"row {row}'s CPRA {rows.key[row]} does not follow row {row - 1}'s "
+            f"{rows.key[row - 1]} in spec §4.0's order (chromosome, position, REF, ALT), "
+            "or repeats it"
+        )
 
 
 def carried_source_alids(
@@ -321,7 +389,7 @@ def carried_source_alids(
 
 def _write_table(
     store: Path,
-    variants: list[CanonicalVariant],
+    rows: AxisRows,
     rsid_by_alid: Mapping[str, str],
     source_alids: Sequence[str | None] | None,
     header: str = VARIANT_HEADER,
@@ -335,20 +403,29 @@ def _write_table(
     sidecars, for tabix, bedtools and R (spec §1.1). The 0.2 series' `variant_offsets.npy`,
     each row's BGZF offset, is not written.
     """
-    def rsid_cell(i: int, variant: CanonicalVariant) -> str:
-        if dbsnp_rsids is None:
-            return rsid_by_alid.get(variant.alid) or "."
-        number = int(dbsnp_rsids[i])
-        return f"rs{number}" if number else "."
-
-    rows = (
-        f"{variant.chromosome}\t{variant.position}\t{variant_index}\t"
-        f"{variant.effect_allele}\t{variant.other_allele}\t{variant.alid}\t"
-        f"{rsid_cell(variant_index, variant)}\t"
-        f"{(source_alids[variant_index] if source_alids is not None else None) or '.'}\n"
-        for variant_index, variant in enumerate(variants)
+    sources: Iterable[str | None] = (
+        source_alids if source_alids is not None else repeat(None, len(rows))
     )
-    _write_bgzf_table(variant_table_path(store), header, rows)
+    lines = (
+        f"{chromosome}\t{position}\t{variant_index}\t{first}\t{second}\t{key}\t{rsid}\t"
+        f"{source or '.'}\n"
+        for variant_index, (chromosome, position, first, second, key, rsid, source) in enumerate(
+            zip(rows.chromosome, rows.position, rows.first, rows.second, rows.key,
+                _rsid_cells(rows, rsid_by_alid, dbsnp_rsids), sources, strict=True)
+        )
+    )
+    _write_bgzf_table(variant_table_path(store), header, lines)
+
+
+def _rsid_cells(
+    rows: AxisRows, rsid_by_alid: Mapping[str, str],
+    dbsnp_rsids: npt.NDArray[np.uint32] | None,
+) -> Iterable[str]:
+    """Each row's rsid cell: dbSNP's name for it where a table named the axis, otherwise
+    the one the build supplied, ``.`` for none."""
+    if dbsnp_rsids is None:
+        return (rsid_by_alid.get(key) or "." for key in rows.key)
+    return (f"rs{number}" if number else "." for number in dbsnp_rsids.tolist())
 
 
 def _write_bgzf_table(table_path: Path, header: str, rows: Iterable[str]) -> None:
@@ -357,9 +434,15 @@ def _write_bgzf_table(table_path: Path, header: str, rows: Iterable[str]) -> Non
 
     with pysam.BGZFile(str(table_path), "w") as handle:  # type: ignore[call-arg]
         handle.write(header.encode("utf-8"))
-        for line in rows:
-            handle.write(line.encode("utf-8"))
+        # BGZF fills each block from the bytes in order, however they are handed over, so
+        # the lines are written a batch at a time.
+        for batch in batched(rows, _TABLE_BATCH_LINES):
+            handle.write("".join(batch).encode("utf-8"))
     _index_table(table_path)
+
+
+#: The Variant Table lines `_write_bgzf_table` hands to htslib at a time.
+_TABLE_BATCH_LINES = 65_536
 
 
 def _index_table(table_path: Path) -> None:
@@ -412,9 +495,7 @@ class UnindexableRsidError(ValueError):
     """A variant's rsID is too wide for the rsID index, which names a 0.3.0 row's rsID."""
 
 
-def _refuse_unindexable_rsids(
-    variants: list[CanonicalVariant], rsid_by_alid: Mapping[str, str]
-) -> None:
+def _refuse_unindexable_rsids(keys: Sequence[str], rsid_by_alid: Mapping[str, str]) -> None:
     """Refuse a variant whose rsID the rsID index cannot hold (`is_indexable_rsid`).
 
     The 0.2 series left such an rsID out of the index and kept it in the table, so it
@@ -424,9 +505,9 @@ def _refuse_unindexable_rsids(
     (OGS-00003, -00004, -00007, -00025: 41,789,333 named rows, all `rs` and digits).
     """
     wide = [
-        (variant.alid, rsid)
-        for variant in variants
-        if (rsid := rsid_by_alid.get(variant.alid)) and not is_indexable_rsid(rsid)
+        (alid, rsid)
+        for alid in keys
+        if (rsid := rsid_by_alid.get(alid)) and not is_indexable_rsid(rsid)
     ]
     if wide:
         alid, rsid = wide[0]
@@ -438,7 +519,7 @@ def _refuse_unindexable_rsids(
 
 
 def _write_rsid_index(
-    store: Path, variants: list[CanonicalVariant], rsid_by_alid: Mapping[str, str]
+    store: Path, keys: Sequence[str], rsid_by_alid: Mapping[str, str]
 ) -> None:
     """Write the mmap'd rsid search index alongside the ALID one (issue #109).
 
@@ -462,8 +543,8 @@ def _write_rsid_index(
     """
     rows = [
         (rsid, index)
-        for index, variant in enumerate(variants)
-        if (rsid := rsid_by_alid.get(variant.alid))
+        for index, alid in enumerate(keys)
+        if (rsid := rsid_by_alid.get(alid))
     ]
     rsid_bytes = np.array([rsid for rsid, _ in rows], dtype=RSID_DTYPE)
     rsid_rows = np.array([index for _, index in rows], dtype="int32")
