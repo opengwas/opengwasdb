@@ -195,8 +195,11 @@ def _target(out: str | os.PathLike[str], *, threads: int) -> Path:
     return target
 
 
-def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
-    """The passes an LD Store and a Genotype Store build share, in their one order."""
+def _prepare(inputs: BuildInputs, threads: int, *, genotype_store: bool) -> _Prepared:
+    """The passes an LD Store and a Genotype Store build share, in their one order. A Genotype
+    Store build also refuses an X, Y or MT fileset whose conversion would reach no record
+    (`record.require_recorded`): it pins the fileset, and its validation asks for the record by
+    what the pvar holds. An LD Store pins none, and builds such inputs as before #538."""
     genome = open_genome(inputs.byte_genome)
     plan = passes.plan(inputs.pgen, inputs.keep, inputs.pcs if inputs.k else None, inputs.panel_id)
     lent = _borrowed(inputs, plan)
@@ -220,7 +223,8 @@ def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
     held = {plan.filesets[i].pgen: frozenset(names) for i, names in found.held.items()}
     masks = {f.pgen: m.sha256 for f, m in zip(plan.filesets, plan.masks, strict=True)}
     converted = record.conversions([f.pgen for f in plan.filesets], held, masks, plan.panel)
-    record.require_recorded(held, [c.name for c in chromosomes], plan.panel)
+    if genotype_store:
+        record.require_recorded(held, [c.name for c in chromosomes], plan.panel)
     form = cast(CpraNormalFormEntry, cpra_entry(genome.digest()))
     return _Prepared(plan, found, chosen, chromosomes, form, converted)
 
@@ -261,7 +265,7 @@ def build(inputs: BuildInputs, out: str | os.PathLike[str], *, threads: int = 1)
 
 def _build(inputs: BuildInputs, target: Path, threads: int, cost: record.Cost) -> Provenance:
     """`build`'s passes, within its thread bound."""
-    prepared = _prepare(inputs, threads)
+    prepared = _prepare(inputs, threads, genotype_store=False)
     plan, found, chosen = prepared.plan, prepared.found, prepared.chosen
     chromosomes = prepared.chromosomes
     masked = plan.masked_pgens()
@@ -354,7 +358,7 @@ def build_genotypes(
     target = _target(out, threads=threads)
     cost = record.Cost.start()
     with bounded(threads):
-        prepared = _prepare(inputs, threads)
+        prepared = _prepare(inputs, threads, genotype_store=True)
         plan, found, chosen = prepared.plan, prepared.found, prepared.chosen
         chromosomes = prepared.chromosomes
         by_fileset = passes.fileset_covariates(plan, chosen.covariates)

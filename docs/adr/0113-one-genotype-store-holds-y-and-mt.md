@@ -80,9 +80,10 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    labels (`genotypes.pvar.fileset_chromosomes`, the reader the build's up-front check uses),
    never from the rows the filters left of it, so an MT fileset whose every variant was
    filtered out still needs its conversion (review 538c). A Store with no X, Y or MT left
-   records no ploidy (ld-store §7), so a build reading an X, Y or MT fileset whose variants all
-   fail the filters, with no other X, Y or MT kept, is refused: its record would reach no
-   Store while the Store pinned the fileset.
+   records no ploidy (ld-store §7), so a Genotype Store build reading an X, Y or MT fileset
+   whose variants all fail the filters, with no other X, Y or MT kept, is refused: its record
+   would reach no Store while the Store pinned the fileset. An LD Store pins no fileset, and
+   builds such inputs as before #538 (review 538c round 2).
 
 3. **Only Y and MT are read from a mask.** A fileset read for fewer samples than the axis holding
    any other chromosome is refused, judged by every chromosome its pvar names before a call is

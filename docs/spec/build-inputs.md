@@ -87,9 +87,10 @@ A build reads PLINK 2 pgen filesets only (ADR 0088, decision 1).
   position is refused (the PAR is kept on X). The PCs stay autosomal: the PC Check scans the
   autosomes only (D5). Each X, Y or MT fileset's conversion record reaches the store's
   `variant_filters.ploidy.conversions` whether or not any of its variants pass the filters; a
-  store keeping no X, Y or MT variant records no ploidy (`ld-store.md` §7), so a build reading an
-  X, Y or MT fileset that keeps none, with no other X, Y or MT variant kept, is refused, naming
-  the fileset (#538, ADR 0113 decision 2).
+  store keeping no X, Y or MT variant records no ploidy (`ld-store.md` §7). So a Genotype Store
+  build, which pins the fileset and whose validation asks for its record, refuses an X, Y or MT
+  fileset that keeps none when no other X, Y or MT variant is kept, naming the fileset (#538, ADR
+  0113 decision 2); an LD Store build builds the autosomes, as before #538.
 - **Sex.** X outside the PARs and Y need every kept sample's sex, from a psam `SEX` column (`1`
   male, `2` female); a sample with none (`0`, `NA`), or two psams that disagree, is refused,
   naming it. Convert with plink2 `--update-sex` (§3).

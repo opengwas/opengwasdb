@@ -26,7 +26,7 @@ import testdata
 from ogquery.ld.store import CpraVariants, StoreReader, VariantRows
 
 import opengwasdb.ld
-from opengwasdb.ld.build import alleles
+from opengwasdb.ld.build import alleles, build_genotypes
 from opengwasdb.ld.build.inputs import Samples, read_keep
 from opengwasdb.variants.ploidy import Zone
 
@@ -494,3 +494,25 @@ def ploidy_findings(store: Path) -> list[opengwasdb.ld.Finding]:
 
     root = zarr.open_group(store, mode="r")
     return validate_group(root, root.attrs["ld_store"], ["provenance.ploidy"])["provenance.ploidy"]
+
+
+def test_an_x_fileset_filtered_away_beside_autosomes_builds_an_ld_store_not_a_genotype_store(
+    tmp_path: Path,
+) -> None:
+    """An X fileset with its drop record, every variant below the MAC floor, beside chr21 and 22:
+    an LD Store builds the autosomes as before #538 and records no ploidy, its X drops unrecorded
+    as they always were (review 538c round 2). A Genotype Store pins the fileset and validates its
+    conversion by what its pvar holds, so there the fileset is refused, naming it."""
+    autosomes = fx.write_fileset(tmp_path / "auto")
+    pgen = write(tmp_path / "x", "X", np.zeros_like(x_calls()))
+    inputs = fx.inputs(autosomes, pgen=(autosomes, pgen))
+    try:
+        made: dict[str, Any] | None = dict(opengwasdb.ld.build(inputs, tmp_path / "ld"))
+        refusal = None
+    except opengwasdb.ld.InputError as refused:
+        made, refusal = None, str(refused)
+    assert made is not None, f"the LD Store build was refused: {refusal}"
+    assert made["variant_filters"]["autosomes_only"] is True
+    assert not any(opengwasdb.ld.validate(tmp_path / "ld").values())
+    with pytest.raises(opengwasdb.ld.InputError, match=r"x\.pgen holds X, and no variant"):
+        build_genotypes(inputs, tmp_path / "genotypes")

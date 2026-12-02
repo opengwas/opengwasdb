@@ -160,10 +160,11 @@ def ploidy_record(
 
 
 def require_recorded(held: Mapping[Path, frozenset[str]], kept: list[str], panel: str) -> None:
-    """Refuse a build that reads an X, Y or MT fileset but keeps no X, Y or MT row: such a Store
-    records no ploidy (ld-store §7), so the fileset's conversion would reach no record while the
-    Store pinned the fileset, and validation could not tell it from one never converted (review
-    538c). `held` is each fileset's chromosomes, filtered out or not; `kept` those built."""
+    """Refuse a Genotype Store build that reads an X, Y or MT fileset but keeps no X, Y or MT row
+    (an LD Store build does not call it): such a Store records no ploidy (ld-store §7), so the
+    fileset's conversion would reach no record while the Store pinned the fileset, and validation
+    could not tell it from one never converted (review 538c). `held` is each fileset's chromosomes,
+    filtered out or not; `kept` those built."""
     if any(c in NON_AUTOSOMES for c in kept):
         return
     for pgen, names in held.items():

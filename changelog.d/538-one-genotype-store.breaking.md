@@ -25,9 +25,10 @@
   a recorded conversion of its own chromosome whose Effective Keep is its mask's digest, and
   each chromosome's males and females are its mask's by the psams' SEX (null exactly when one
   of its samples' sex is unknown); mask indexes, counts, a chromosome's males and females and
-  its floors must be whole numbers, indexes in range. A build reading an X, Y or MT fileset
-  whose variants all fail the filters, with no other X, Y or MT kept, is refused: such a Store
-  records no ploidy, so the fileset's conversion would reach no record. An LD Store build
+  its floors must be whole numbers, indexes in range. A Genotype Store build reading an X, Y or
+  MT fileset whose variants all fail the filters, with no other X, Y or MT kept, is refused: such
+  a Store records no ploidy, so the fileset's conversion would reach no record (an LD Store
+  build of the same inputs builds the autosomes, as before). An LD Store build
   refuses a
   fileset read for fewer samples than its keep. Genotype Stores of 0.1.0 and 0.2.0, the interim
   EUR main, Y and MT Stores included, still read, validate and clump. Needs ogquery's 0.3.0
