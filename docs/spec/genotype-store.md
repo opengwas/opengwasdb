@@ -69,8 +69,11 @@ refuses any mask but the whole axis (an LD Store keeps one sample axis and one n
 
 A chromosome is computed over its mask alone. Its covariates are the intercept and the Store's
 PCs (chosen by the PC Check on the autosomes; ADR 0109, D5) restricted to the mask's rows, with
-an orthonormal basis of their own; the whole-axis mask's is the Store's. Its n is the mask's
-count, and its t_far = t_far(n, k), with the far and Partner Floors from it. A sample outside a
+an orthonormal basis of their own; the whole-axis mask's is the Store's. Taking the PCs in
+order, one whose residual on the intercept and the PCs kept before it is flat over the mask (a
+PC constant on a small mask) is dropped: its basis column is zero, and the span regressed out is
+the other PCs' (ADR 0113, decision 4). Its n is the mask's count, and its t_far = t_far(n, k),
+k being the Store's, with the far and Partner Floors from it. A sample outside a
 chromosome's mask is never read as a genotype: its pgen is read for the mask's samples, and no
 value stands in for the others.
 
@@ -78,8 +81,10 @@ Provenance records, beside the Store's own n, t_far and floors (the whole axis's
 
 - `sample_masks`, a list, one per distinct mask, in the order a fileset first reads it: `n`,
   `samples` (the mask's positions on the axis, ascending), `samples_sha256` (as
-  `panel.samples_sha256` hashes a keep) and `basis_rows` ([start, stop) of `basis.npy`, which
-  stacks each mask's basis in this order);
+  `panel.samples_sha256` hashes a keep), `basis_rows` ([start, stop) of `basis.npy`, which
+  stacks each mask's basis in this order), `covariates_dropped` (the PCs dropped from its basis,
+  by name, in `adjustment.covariates`' order; usually empty) and `k` (the PCs kept: the Store's
+  k less those dropped);
 - `chromosomes`, by name, each chromosome the variant table holds: `mask` (its index in
   `sample_masks`), `n`, `males` and `females` of the mask (null when any of its samples' sex is
   unknown), `t_far`, `far_code_floor` and `partner_code_floor`;
@@ -117,15 +122,20 @@ canonical shared data. `genotypes.provenance` checks the genotype envelope,
 `genotypes.arrays` checks all array descriptors/hashes, dimensions against n/k/V,
 finite projections, positive finite norms, A1 signs, each mask's basis orthonormal and
 nonnegative row/in-range fileset mappings. From 0.3.0, `genotypes.masks` checks the sample
-masks: each mask's samples are distinct ascending positions of the axis, n of them, its basis
-rows follow the previous mask's, and one mask is the whole axis (`panel.samples_sha256`); the
+masks: every mask index, count and position is a whole number, and every index in range; each
+mask's samples are distinct ascending positions of the axis, n of them, its basis rows follow
+the previous mask's, its dropped PCs are named in order with `k` their complement, its basis is
+orthonormal on its kept columns and zero on its dropped ones, and one mask is the whole axis
+(`panel.samples_sha256`); each masked fileset's mask digest is its recorded conversion's
+`samples_sha256` (its Effective Keep); the
 store records exactly its variant table's chromosomes, each with its mask's n, t_far = t_far(n,
 k) and both floors from it; only Y and MT are read from fewer samples, Y from no female; the
 fileset that sets the axis reads its psam in its own order; each fileset's psam IIDs, as it
 selects and orders them, are the axis's at its mask's positions; every row of a chromosome is
 in a fileset of that chromosome's mask; and, against the sources rather than the record, Y's
 mask holds only samples the psams give as male (SEX 1) and MT's only samples with a call at
-every MT row the store holds. A missing prerequisite is a finding,
+every MT row the store holds. Validation, not the reader, holds masks and floors to their
+sources (ADR 0113, decision 5). A missing prerequisite is a finding,
 not a passed rule. Input/array content is immutable during reading; hashes are
 integrity pins, not producer authentication.
 

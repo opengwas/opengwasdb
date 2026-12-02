@@ -11,9 +11,12 @@ Accepted. Issue [#538](https://github.com/opengwas/opengwasdb/issues/538), under
 - **Ruled by the orchestrator** at #538's review round 1: decisions 2, 3 and 6 accepted; the remit
   of `--ld-store-y` and `--ld-store-mt` (decision 7); and that a request is judged by its
   chromosome's own t_far (decision 8).
+- **Ruled by the orchestrator** at #538b's review round 1: validation, not the reader, verifies
+  masks and floors against their sources (decision 5).
 - **Taken in implementation** (#538), open to review: the format's keys, where a Y or MT mask comes
   from (the conversion's Effective Keep), the sample axis's order, the refusals, the validation
-  rule, and how clumping routes Y and MT rows to the one Store.
+  rule, how clumping routes Y and MT rows to the one Store, and that a PC dependent on a mask
+  is dropped from its basis (decision 4).
 
 What this ADR changes in other documents:
 
@@ -66,11 +69,15 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    the Y mask is the males the Y rule kept (264 of EUR's 333), not every male: those are the
    samples its drops were counted over, and its complete-variant rule held. A Y or MT fileset
    converted for other samples and with no Effective Keep beside it is refused, naming it.
+   `genotypes.masks` holds each masked fileset's mask digest to its recorded conversion's
+   `samples_sha256` (`variant_filters.ploidy.conversions`).
 
 3. **Only Y and MT are read from a mask.** A fileset read for fewer samples than the axis holding
    any other chromosome is refused, judged by every chromosome its pvar names before a call is
-   decoded, so one whose variants the filters would all drop is refused rather than left out. The autosomes, whose windows the PC Check scans, and X keep
-   every sample. A fileset of every kept sample sets the axis, and a build with none is refused.
+   decoded, so one whose variants the filters would all drop is refused rather than left out. The
+   same up-front read refuses a fileset holding Y, masked or read for the whole axis, whose
+   samples are not all males by the psams' SEX. The autosomes, whose windows the PC Check scans,
+   and X keep every sample. A fileset of every kept sample sets the axis, and a build with none is refused.
 
 4. **Each mask has its own covariate basis.** The covariates are the Store's: the intercept and
    the PCs the PC Check chose on the autosomes (ADR 0109, D5), restricted to the mask's rows,
@@ -80,18 +87,36 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    basis per mask, in `sample_masks`' order. A borrowed PC Check stays for a Store of Y or MT
    alone (ADR 0109, D6); the one Store runs its own check, on the autosomes.
 
+   **A PC that the restriction makes dependent is dropped** (*taken in implementation*, review
+   538b). On a small mask a PC can be constant, or a combination of the intercept and the PCs
+   before it; QR would still return a unit column for it, a direction set by rounding, and
+   regressing it out moved r (0.57735 to 0.57296 in the review). Taking the PCs in order, a PC
+   whose residual on the intercept and the PCs kept before it is flat (relative norm² at most
+   `adjust.FLAT`) is dropped: its column of the basis is zero, so `basis.npy` still stacks k + 1
+   columns per mask, and the mask records `covariates_dropped` (by name) and `k` (the PCs
+   kept). Dropping rather than refusing follows ADR 0109's rule that the chosen PCs are
+   regressed out of every chromosome: the span regressed out is exactly theirs on the mask's
+   samples, and a full-rank mask's basis is numpy's QR unchanged. The chromosome's t_far stays
+   t_far(n, k) with the Store's k, which is larger than with fewer PCs, so its Bound still
+   holds.
+
 5. **A sample outside a chromosome's mask is never read as a genotype.** The pgen is read for the
    mask's samples alone, and no value stands in for the others. ogquery's reader refuses, at
    open, a fileset read for more or fewer samples than its mask holds, or for other samples (the
    SHA-256 of its psam's IIDs as it selects them) or for them in another order or at other
    positions than its mask's on the axis (the axis being the selection of a fileset of the whole
    axis), and, per request, rows whose fileset is read for another mask than their chromosome's. It keeps a chromosome's pairs at that chromosome's
-   floors. `genotypes.masks` validates the masks, the chromosomes' n, t_far and floors, Y's
+   floors. Every mask index and count, in reader and validation alike, is a whole number in
+   range (ogquery's `mask_index` and `whole_number`): a reference of −1 or an n of 264.5 is
+   refused, never read by Python's indexing or `int()`. `genotypes.masks` validates the masks, the chromosomes' n, t_far and floors, Y's
    females (0), the axis's fileset against its psam's own order, the fileset selections against
    the axis (IIDs and order), and each chromosome's rows against its mask; and, against the
    sources, Y's mask against the psams' males and MT's against its calls (a sample with no
    chrM call has none). The build refuses the same Y mask before decoding, and the same MT mask
-   as a missing call.
+   as a missing call. Validation, not the reader, verifies masks and floors against their
+   sources: the reader keeps its open checks of internal agreement, and every Store is
+   validated before it is registered or read in production (*ruled by the orchestrator*,
+   review round 1 of #538b).
 
 6. **An LD Store keeps one sample axis.** An LD Store build refuses a fileset read for fewer
    samples than its keep, naming it and pointing to a Genotype Store or to a build of the
@@ -128,7 +153,9 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    chromosomes of different t_far labels each cell's Bound by its own chromosome's
    (`LDMatrixByChromosome.t_far_by_chromosome`). A request names a chromosome whether or not
    its variants are present: an Absent key is judged by the chromosome it names (where the
-   Store holds it), and an empty region publishes its chromosome's t_far. On EUR, Y's t_far is
+   Store holds it), and an empty region publishes its chromosome's t_far. The chromosomes are
+   resolved before any threshold is judged, so at any r² the refusal names the chromosome: at
+   r² 0.02 an Absent Y key is refused at Y's 0.0792, not the Store's 0.0314. On EUR, Y's t_far is
    0.0792 and the Store's 0.0314: a Y proxies request at r² 0.05 is refused, its key present or
    Absent, as the Y Store refuses it.
 
