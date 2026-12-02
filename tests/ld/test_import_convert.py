@@ -242,6 +242,10 @@ def legacy_sourced(source: dict[str, Any]) -> Any:
     hashes = {row["name"]: row["sha256"] for row in source["ledger"]}
     sourced = run._sourced(inputs, plan, hashes, {"duplicate_reversed_indel": 0}, 0.0)
     del sourced["cpra_normal_form"]
+    # Nor any frequency basis (#539): a converted Store's is the importer's, not the donor's.
+    description = json.loads(sourced["source"]["description"])
+    description.pop("frequency", None)
+    sourced["source"]["description"] = json.dumps(description, sort_keys=True)
     return sourced
 
 
@@ -367,6 +371,69 @@ def test_the_provenance_names_the_donor_and_the_parts_read(
         f"part-{a}-{b}" for a, b in [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)]
     )
     assert set(chromosome["parts"]) <= set(record["source"]["sha256"])
+
+
+#: Pan-UKB's frequency basis (#539; owner, 2 December 2026): mean dosage / 2 over its n samples,
+#: a male's non-PAR X coded 0/2, so it counts twice.
+FREQUENCY = {
+    "basis": "dosage_mean_over_2n",
+    "n": 420_542,
+    "url": "https://github.com/atgu/ukbb_pan_ancestry/blob/"
+    "2dea609c1daf3db374f0fd95c7c99f0647a3df36/compute_ld_matrix.py#L217-L227",
+    "commit": "2dea609c1daf3db374f0fd95c7c99f0647a3df36",
+}
+
+
+def description_of(store: Path) -> dict[str, Any]:
+    return dict(json.loads(StoreReader.open(store).provenance["source"]["description"]))
+
+
+def test_both_routes_record_pan_ukbs_frequency_basis(
+    fixture: dict[str, Any], stores: tuple[Path, Path]
+) -> None:
+    assert "frequency" not in description_of(fixture["root"] / "donor.store"), "a legacy donor's"
+    for store in stores:
+        assert description_of(store)["frequency"] == FREQUENCY, store.name
+        assert StoreReader.open(store).provenance["panel"]["n"] == FREQUENCY["n"]
+
+
+def with_description(store: Path, out: Path, edit: Any) -> Path:
+    """A copy of `store` whose provenance's `source.description` is edited by `edit`."""
+    shutil.copytree(store, out)
+    meta = json.loads((out / "zarr.json").read_text())
+    record = meta["attributes"]["ld_store"]
+    description = json.loads(record["source"]["description"])
+    edit(description)
+    record["source"]["description"] = json.dumps(description, sort_keys=True)
+    (out / "zarr.json").write_text(json.dumps(meta))
+    return out
+
+
+#: Each way an ld_matrix Store's frequency basis is wrong, and what `provenance.complete` says.
+UNBASED: dict[str, tuple[Any, str]] = {
+    "none": (lambda d: d.pop("frequency", None), "records no frequency basis"),
+    "another n": (lambda d: d["frequency"].update(n=420_541), "not panel.n 420,542"),
+    "an unknown basis": (
+        lambda d: d["frequency"].update(basis="alt_count_over_2n"),
+        "'alt_count_over_2n' is not a frequency basis",
+    ),
+    "no commit": (lambda d: d["frequency"].update(commit="main"), "commit"),
+}
+
+
+@pytest.mark.parametrize("case", list(UNBASED))
+def test_validation_refuses_an_import_without_its_frequency_basis(
+    case: str, stores: tuple[Path, Path], tmp_path: Path
+) -> None:
+    from opengwasdb.ld import validate
+
+    converted, _ = stores
+    kept = validate(with_description(converted, tmp_path / "kept.store", lambda d: None))
+    assert not kept["provenance.complete"], kept["provenance.complete"]
+    edit, says = UNBASED[case]
+    found = validate(with_description(converted, tmp_path / "edited.store", edit))
+    messages = [f"{f.where}: {f.message}" for f in found["provenance.complete"]]
+    assert any(says in message for message in messages), messages
 
 
 def test_resigning_flips_exactly_the_rows_whose_a1_is_ref(
