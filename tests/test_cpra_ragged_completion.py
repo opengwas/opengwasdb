@@ -49,6 +49,11 @@ class _Inputs:
 
 @pytest.fixture
 def inputs(tmp_path: Path) -> _Inputs:
+    return make_inputs(tmp_path)
+
+
+def make_inputs(tmp_path: Path) -> _Inputs:
+    """The observed Ragged study, its genome, dbSNP table and on-read panel, under `tmp_path`."""
     genome = primary_genome(tmp_path / "genome.bytes")
     dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome)
     panel = tmp_path / "panel"

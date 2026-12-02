@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -51,13 +52,15 @@ from tests.test_cpra_completion import (
     source,
 )
 from tests.test_cpra_hybrid import _build_hybrid, study
-from tests.test_cpra_ragged_completion import _Inputs, inputs
+from tests.test_cpra_ragged_completion import _Inputs, make_inputs
 from tests.test_validation_cpra import messages
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 #: The study and its genome, `test_cpra_completion`'s module fixtures, registered here by import.
-#: So are the Ragged study (`inputs`) and the Hybrid one (`study`).
-STUDY_FIXTURES = (genome, source, inputs, study)
+#: So is the Hybrid one (`study`).
+STUDY_FIXTURES = (genome, source, study)
+#: The rule every refusal below is held to: `validate` runs it alone where a finding is expected.
+RULE = "completion.ld_panel_genome"
 
 ON_READ = [row for row in _PANEL if row[0] != "1:100022:A:G"]
 #: (CPRA, position, REF, ALT, ALT frequency), as tabled above.
@@ -141,6 +144,18 @@ def completed(
     return out[0], out[1]
 
 
+@pytest.fixture(scope="module")
+def ragged_study(tmp_path_factory: pytest.TempPathFactory) -> _Inputs:
+    """The Ragged study, its genome and dbSNP table, built once: each test that completes it
+    gives it a panel and a destination of its own (`inputs`)."""
+    return make_inputs(tmp_path_factory.mktemp("ragged"))
+
+
+@pytest.fixture
+def inputs(ragged_study: _Inputs, tmp_path: Path) -> _Inputs:
+    return replace(ragged_study, panel=tmp_path / "panel", destination=tmp_path / "completed")
+
+
 def test_the_fixture_r_is_a_correlation_matrix_with_both_signs() -> None:
     assert np.linalg.eigvalsh(R_ALT).min() > 0 and (R_ALT < 0).any()
     x = _Rows("0" * 64).adjusted(np.arange(5, dtype=np.int64))
@@ -183,7 +198,7 @@ def test_validate_fails_a_store_whose_panel_was_on_another_genome(
 ) -> None:
     other = "f" * 64
     store = _edited(completed[1], tmp_path, lambda c: c.update(ld_panel_sequence_digest=other))
-    [finding] = messages(validate_store(store), "completion.ld_panel_genome")
+    [finding] = messages(validate_store(store, rules=[RULE]), RULE)
     own = _manifest(store)["cpra_normal_form"]["sequence"]["digest"]
     assert other in finding and own in finding
 
@@ -193,7 +208,7 @@ def test_validate_fails_a_native_completion_that_records_no_lineage(
     completed: tuple[Path, Path], tmp_path: Path, field: str
 ) -> None:
     store = _edited(completed[1], tmp_path, lambda c: c.pop(field))
-    [finding] = messages(validate_store(store), "completion.ld_panel_genome")
+    [finding] = messages(validate_store(store, rules=[RULE]), RULE)
     assert field in finding
 
 
@@ -208,7 +223,7 @@ def test_validate_fails_a_native_completion_that_records_no_panel_identity(
             completion.pop(field)
 
     store = _edited(completed[1], tmp_path, strip)
-    [finding] = messages(validate_store(store), "completion.ld_panel_genome")
+    [finding] = messages(validate_store(store, rules=[RULE]), RULE)
     assert all(field in finding for field in PANEL_FIELDS_SINCE_327)
 
 
@@ -224,7 +239,7 @@ def test_validate_fails_a_native_completion_whose_source_records_no_digest(
             source["digest"] = digest
 
     store = _edited(completed[1], tmp_path, edit)
-    [finding] = messages(validate_store(store), "completion.ld_panel_genome")
+    [finding] = messages(validate_store(store, rules=[RULE]), RULE)
     assert "digest" in finding and "ld_panel_sources" in finding
 
 
@@ -246,7 +261,6 @@ def test_a_ragged_completion_that_reads_no_block_still_refuses_the_panel(
     block is read: the panel's genome is refused all the same, naming both."""
     made = inputs
     other = _digest(primary_genome(tmp_path / "other.bytes", changed=True))
-    shutil.rmtree(made.panel)
     native_panel(made.panel, other, shift=50_000)
     result = CliRunner().invoke(app, made.complete_args())
     assert isinstance(result.exception, PanelGenomeMismatch), (result.output, result.exception)
@@ -261,7 +275,6 @@ def test_a_ragged_completion_that_reads_no_block_refuses_a_native_table_with_no_
     finish having read no block. It is refused before any block is read, naming the table and
     the missing file."""
     made = inputs
-    shutil.rmtree(made.panel)
     native_panel(made.panel, _digest(made.genome), shift=50_000)
     (made.panel / "EUR" / fmt.PROVENANCE_FILE).unlink()
     (made.panel / "EUR" / "1").rename(made.panel / "EUR" / "2")
@@ -426,7 +439,6 @@ def test_a_ragged_completion_that_reads_no_block_records_the_native_panel(
     still names the panel's lineage and `reference_from` `cpra`, and `validate` fails it once
     the lineage is removed."""
     made = inputs
-    shutil.rmtree(made.panel)
     native_panel(made.panel, _digest(made.genome), shift=50_000)
     result = CliRunner().invoke(app, made.complete_args())
     assert result.exit_code == 0, (result.output, result.exception)
@@ -440,4 +452,4 @@ def test_a_ragged_completion_that_reads_no_block_records_the_native_panel(
             completion.pop(field)
 
     store = _edited(made.destination, tmp_path / "edited", strip)
-    assert messages(validate_store(store), "completion.ld_panel_genome")
+    assert messages(validate_store(store, rules=[RULE]), RULE)
