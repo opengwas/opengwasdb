@@ -103,7 +103,7 @@ from opengwasdb.variants import (
     write_variant_axis,
 )
 from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, alid_sort_key
-from opengwasdb.variants.cpra import CpraGenome, SourceSite, settle_sites
+from opengwasdb.variants.cpra import CpraDrop, CpraGenome, SourceSite, settle_sites
 from opengwasdb.variants.dbsnp_build import BuildDbsnp
 from opengwasdb.variants.normalise import allele_fault, chromosome_fault, undeclared_reference
 from opengwasdb.variants.routing import collapse_duplicates
@@ -118,7 +118,7 @@ from opengwasdb.variants.routing.lift import (
     drop_lift_collisions,
     split_lifted,
 )
-from opengwasdb.variants.routing.lift_rsid import lift_rsid_check
+from opengwasdb.variants.routing.lift_rsid import LiftRsidCheck, lift_rsid_check
 from opengwasdb.variants.routing.route import source_locus, target_cpra
 
 log = logging.getLogger(__name__)
@@ -984,15 +984,33 @@ def _canonical_variants(
     candidate = _axis_candidates(snps, lifted)
     settled = _settled_candidates(candidate, snps, settlement, lifted=lifted is not None)
     candidate = candidate if settled is None else settled.candidates
+    # Every entry that forms a CPRA claims it, a far rsid's too (#543): a contested group
+    # drops whole (spec §4.1) before any of its entries is judged on its rsid.
     contested, collisions = _contested_variants(candidate, lift)
-    survivors = [entry for entry in candidate if entry[2].alid not in contested]
+    far = _uncontested_far(settled, candidate, contested)
+    survivors = [
+        entry for entry in candidate if entry[2].alid not in contested and entry[1] not in far
+    ]
     return _CanonicalAxis(
         variants=[entry[2] for entry in survivors],
         rsid_by_alid={entry[2].alid: entry[4] for entry in survivors if entry[4]},
         esi_to_variant={entry[1]: (idx, entry[3]) for idx, entry in enumerate(survivors)},
         collisions=collisions,
         source_alid_by_alid=_origins(snps, survivors, lifted is not None, settled),
-        unformed=_unformed(settled),
+        unformed={**_unformed(settled), **dict.fromkeys(far, str(CpraDrop.LIFT_RSID_DISAGREES))},
+    )
+
+
+def _uncontested_far(
+    settled: _CpraCandidates | None, candidate: list[_Candidate], contested: set[str],
+) -> frozenset[int]:
+    """The ESI rows whose own SNP ID dbSNP places far from their CPRA (#543), but for those
+    in a contested group, which drop as its other entries do (`_contested_variants`)."""
+    if settled is None or not settled.far:
+        return frozenset()
+    return frozenset(
+        entry[1] for entry in candidate
+        if entry[1] in settled.far and entry[2].alid not in contested
     )
 
 
@@ -1029,6 +1047,9 @@ class _CpraCandidates(NamedTuple):
     candidates: list[_Candidate]
     unformed: dict[int, str]
     source_cpra: dict[int, str]
+    #: The ESI rows among ``candidates`` whose own SNP ID dbSNP places far from their
+    #: CPRA (#543), dropped as `lift_rsid_disagrees` unless their CPRA is contested.
+    far: frozenset[int] = frozenset()
 
 
 def _cpra_candidates(
@@ -1044,7 +1065,7 @@ def _cpra_candidates(
     statistics are for its `a1`, the effect allele, so its flip is `flipped_for_alt`, the
     one orientation rule; its `.esi` frequency follows it (`_axis_frequencies`). No
     source's rsid is kept (#524)."""
-    settled = _judged_entries(candidate, settlement, lifted=lifted)
+    settled = _settled_entries(candidate, settlement, lifted=lifted)
     from_site = _lifted_from(snps) if lifted else None
     out = _CpraCandidates([], {}, {})
     for entry, cpra, reason, is_alt in zip(
@@ -1055,21 +1076,22 @@ def _cpra_candidates(
         else:
             _keep_cpra(out, entry, cpra, is_alt, None if from_site is None else from_site[entry[1]])
     out.candidates.sort(key=lambda entry: alid_sort_key(entry[2].alid))
+    if lifted and settlement.lift_rsids is not None:
+        out = out._replace(far=_rows_placed_far(out.candidates, snps, settlement.lift_rsids))
     return out
 
 
-def _judged_entries(
-    candidate: list[_Candidate], settlement: HeldSettlement, *, lifted: bool,
-) -> SettledRows:
-    """``candidate`` settled (`_settled_entries`), and of a lifted file set each ESI row
-    whose own SNP ID dbSNP places far from its CPRA dropped; an ID that is no rsid names
-    none (#543)."""
-    settled = _settled_entries(candidate, settlement, lifted=lifted)
-    if lifted and settlement.lift_rsids is not None:
-        settled = settled.without_disagreeing(
-            settlement.lift_rsids, [entry[4] or "" for entry in candidate]
-        )
-    return settled
+def _rows_placed_far(
+    candidates: list[_Candidate], snps: list[SnpRecord], check: LiftRsidCheck,
+) -> frozenset[int]:
+    """The ESI rows of ``candidates`` (each formed a CPRA) whose own SNP ID dbSNP places
+    far from that CPRA (`LiftRsidCheck`); an ID that is no rsid names none (#543)."""
+    # The SNP ID `_axis_candidates` names an entry by: its rsid, or none.
+    snp_id = {snp.row_idx: snp.snp_id for snp in snps if snp.snp_id.startswith("rs")}
+    far = check.disagreeing(
+        [entry[2].alid for entry in candidates], [snp_id.get(entry[1], "") for entry in candidates],
+    )
+    return frozenset(candidates[k][1] for k in np.flatnonzero(far).tolist())
 
 
 def _settled_entries(

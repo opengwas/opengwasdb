@@ -158,6 +158,19 @@ def test_a_lifted_esi_row_whose_rs_name_dbsnp_places_far_away_is_dropped(
     )
     assert_values(values(native), {"1:20045:T:C": ("p1", 3.0, 0.4)})
     assert dropped(native) == {"p1": {}}
+    # Two lifted spellings of 3:20001 T/C claim one CPRA: every entry of the group drops
+    # (spec §4.1), the first's far rs9001 notwithstanding; the second, rs9006, is not
+    # in dbSNP, so it is never admitted in the first's place. 3:20005 (rs9002, near) is
+    # kept.
+    collided = _build(
+        tmp_path / "collided", genome, [
+            (("3", 20_001, "C", "T", "0.5"), (0.2, 0.1)),
+            (("3", 20_001, "T", "C", "0.5"), (0.4, 0.1)),
+            (("3", 20_005, "C", "T", "0.5"), (0.2, 0.1)),
+        ], build="hg19", ids=["rs9001", "rs9006", "rs9002"], dbsnp=table,
+    )
+    assert_values(values(collided), {"3:20005:T:C": ("p1", 2.0, 0.5)})
+    assert dropped(collided) == {"p1": {"off_axis": 2}}
 
 
 def test_a_besd_collision_ledger_names_the_ref_second_target_as_cpra(
