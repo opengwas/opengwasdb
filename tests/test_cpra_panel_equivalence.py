@@ -8,10 +8,14 @@ rows 5 and 17 are deletions and 9 is an insertion, which the on-read table decla
 
 Both panels hold one eigensystem: `generate_panel` takes the native one from the dosages, and
 the on-read block is that eigensystem with each flipped row's eigenvector row negated and its
-`EAF` the REF frequency, as a panel built for `EA` holds it. The production imputer (`run_block`)
-completes each against the same observed z, by CPRA; the eight unobserved rows include two flips
-and two indels. The two must agree within float tolerance: that shows the on-read path's keying
-and flips and the native panel's key join agree.
+`EAF` the REF frequency, as a panel built for `EA` holds it. A 0.4.0 Dense Store of one Analysis
+observes the other 22 rows (a GWAS-VCF build on the genome, so each is its CPRA as the Store
+keys it), and is completed against each panel by `complete_dense_store`, through each path's own
+join of the Store's CPRAs to the panel's rows. With `min_cor` 0 every one of the eight
+unobserved rows, two flips and two indels among them, must be imputed by both, and the two
+completed Stores must hold the same z, SE and ALT frequency at each, value for value as stored:
+so the on-read path's keying and flips and the native panel's rows agree, and a fill
+both paths omit fails it.
 """
 
 from __future__ import annotations
@@ -23,13 +27,17 @@ import numpy.typing as npt
 import pytest
 from ogquery.genome import ByteGenome
 
-from opengwasdb.completion.block import ObservedReader, run_block
-from opengwasdb.completion.ld_panel import LDBlock, load_block, open_cpra_panel
+from opengwasdb.completion.ld_panel import load_block
 from opengwasdb.completion.options import CompletionOptions
+from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.ld.build.cpra_panel import BlockSpan, SourceRows, generate_panel
 from opengwasdb.ld.format import cpra_panel as fmt
 from opengwasdb.variants.ploidy import Zone
-from tests.dbsnp_writer_fixtures import primary_genome
+from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
+from tests.pass2_fixtures import write_vcf
+from tests.test_cpra_completion import _cells, _complete
+
+pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 
 N, M = 400, 30
 POSITIONS = 150_001 + 7 * np.arange(M)
@@ -134,37 +142,58 @@ def panels(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     return stem.with_suffix(".tsv"), legacy / stem.with_suffix(".tsv").name
 
 
-def observed() -> dict[str, tuple[float, float]]:
-    """Each observed row's ALT-signed (z, SE), by CPRA: a causal signal at rows 4 and 21 seen
-    through the dosages' own r, with SE by the scalar-N model at N = 10,000."""
+def observed() -> dict[str, tuple[float, float, float]]:
+    """Each observed row's ALT-signed (z, SE, ALT frequency), by CPRA: a causal signal at rows 4
+    and 21 seen through the dosages' own r, with SE by the scalar-N model at N = 10,000."""
     g = dosages()
     r = np.corrcoef(g.T)
     z = 6.0 * r[:, 4] - 4.0 * r[:, 21]
     p = g.mean(axis=0) / 2
     se = 1 / np.sqrt(2 * p * (1 - p) * 10_000)
     return {
-        key: (float(z[row]), float(se[row]))
+        key: (float(z[row]), float(se[row]), float(p[row]))
         for row, key in enumerate(cpras()) if row not in UNOBSERVED
     }
 
 
-def _complete(block: LDBlock) -> dict[str, tuple[float, float]]:
-    seen = observed()
-
-    def reader(loaded: LDBlock, keys: list[str | None]) -> tuple[range, ObservedReader]:
-        z = np.array([seen.get(str(key), (np.nan, np.nan))[0] for key in keys])
-        se = np.array([seen.get(str(key), (np.nan, np.nan))[1] for key in keys])
-        return range(1), lambda _analysis: (z, se)
-
-    options = CompletionOptions()
-    result = run_block(
-        block.tsv_path, options.thresh, options.min_cor, None, reader, prepared=block
+@pytest.fixture(scope="module")
+def study(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A 0.4.0 Dense Store of Analysis `a`, observing the 22 rows `observed` names."""
+    tmp = tmp_path_factory.mktemp("study")
+    rows = [
+        ("1", int(key.split(":")[1]), *key.split(":")[2:], z * se, se, eaf)
+        for key, (z, se, eaf) in observed().items()
+    ]
+    vcf = write_vcf(tmp / "a.vcf", rows)
+    manifest = tmp / "manifest.tsv"
+    manifest.write_text(
+        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+        f"\tsource_assembly\na\t{vcf}\tA\t10000\tsd\tdeclared_standardised\thg38\n",
+        encoding="utf-8",
     )
-    assert result is not None
-    return {
-        str(block.alids[int(fill["local_index"])]): (float(fill["z"]), float(fill["se"]))
-        for fill in result.fills
-    }
+    store = tmp / "study.opengwasdb"
+    build_dense_from_vcf_manifest(
+        manifest, store, store_id="seam5", release_id="r1", byte_genome=genome,
+        dbsnp=study_dbsnp(genome),
+    )
+    return store
+
+
+@pytest.fixture(scope="module")
+def completed(
+    study: Path, panels: tuple[Path, Path], genome: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> dict[str, dict[str, tuple[str, float, float, float, int]]]:
+    """Every cell of the study completed against each panel, by CPRA."""
+    tmp = tmp_path_factory.mktemp("completed")
+    out = {}
+    for name, table in zip(("native", "on-read"), panels, strict=True):
+        dest = tmp / f"{name}.opengwasdb"
+        _complete(
+            study, dest, table.parents[2], genome, options=CompletionOptions(min_cor=0.0)
+        )
+        out[name] = _cells(dest)
+    return out
 
 
 def test_the_fixture_holds_flips_indels_and_several_components(
@@ -184,19 +213,24 @@ def test_the_fixture_holds_flips_indels_and_several_components(
     assert {cpras()[row] for row in UNOBSERVED} & indels
 
 
+def test_the_study_observes_every_row_but_the_eight(study: Path) -> None:
+    cells = _cells(study)
+    assert sorted(cells) == sorted(observed())
+    for key, (z, se, eaf) in observed().items():
+        # As the Store holds them, at its half-precision encoding of the effect and its SE.
+        assert cells[key][1:4] == pytest.approx((z, se, eaf), rel=2**-8, abs=1e-3), key
+
+
 def test_the_native_panel_and_the_on_read_path_impute_the_same_z(
-    panels: tuple[Path, Path], genome: Path
+    completed: dict[str, dict[str, tuple[str, float, float, float, int]]],
 ) -> None:
-    native_tsv, legacy_tsv = panels
-    with ByteGenome.open(genome) as opened:
-        assert open_cpra_panel(native_tsv.parents[2], "EUR", opened) is not None
-        native_block, legacy_block = (load_block(t, genome=opened) for t in panels)
-    assert native_block is not None and legacy_block is not None
-    native, legacy = _complete(native_block), _complete(legacy_block)
     unobserved = {cpras()[row] for row in UNOBSERVED}
-    assert set(native) == set(legacy) and len(native) >= 6
-    assert unobserved & {cpras()[row] for row in FLIPPED} <= set(native)
-    for key, (z, se) in legacy.items():
-        assert native[key][0] == pytest.approx(z, abs=1e-9), key
-        assert native[key][1] == pytest.approx(se, abs=1e-9), key
-    assert max(abs(z) for z, _se in native.values()) > 0.5
+    imputed = {
+        name: {key: cell for key, cell in cells.items() if cell[4]}
+        for name, cells in completed.items()
+    }
+    assert set(imputed["native"]) == unobserved
+    assert set(imputed["on-read"]) == unobserved
+    for key, cell in imputed["on-read"].items():
+        assert imputed["native"][key] == cell, key
+    assert max(abs(cell[1]) for cell in imputed["native"].values()) > 0.5
