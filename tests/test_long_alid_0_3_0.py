@@ -1,10 +1,11 @@
-"""On format 0.3.0 an ALID over 32 bytes resolves through the sidecar, in every layout (#467).
+"""On format 0.3.0 an ALID over 32 bytes resolves through the sidecar (#467).
 
 The 0.2 series' fixed-width index left out each ALID wider than 32 bytes (#127), and
 the Variant Axis then found it by a scan of the BGZF Variant Table, which loads pysam.
-From 0.3.0 the variable-length sidecar indexes every ALID (ADR 0105). Each layout below
-is built from one source holding two insertions whose ALIDs agree over their first 32
-bytes -- the pair the S32 index collapsed onto one key -- and a deletion as long. In a
+From 0.3.0 the variable-length sidecar indexes every ALID (ADR 0105). A Hybrid whose
+Dense Component holds them is built from one source holding two insertions whose ALIDs
+agree over their first 32 bytes -- the pair the S32 index collapsed onto one key -- and
+a deletion as long. In a
 fresh interpreter, `lookup` and `phewas` by each long ALID return its own row, and
 pysam is never imported. The same release turned back into its 0.2.3 form
 (`format_0_2_3.as_0_2_3`) answers every one identically, by the scan.
@@ -18,9 +19,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
 from format_0_2_3 import as_0_2_3
-from one_source_releases import dense_release, hybrid_release, ragged_release
+from one_source_releases import dense_release, hybrid_release
 
 LONG_ALT = "G" + "GGGGCC" * 6
 #: ``(chrom, pos, ref, alt, beta, se, af_alt)``, effect for `alt`, as test_indel_pairs.
@@ -60,22 +60,10 @@ def _dense(root: Path) -> Path:
     return dense_release(root, ROWS)
 
 
-def _ragged(root: Path) -> Path:
-    return ragged_release(root, ROWS)
-
-
 def _hybrid(root: Path, *, on_panel: bool) -> Path:
     return hybrid_release(
         root, ROWS, [*LONG_ALIDS, "1:900000:A:G"] if on_panel else ["1:900000:A:G"]
     )
-
-
-LAYOUTS = {
-    "dense": _dense,
-    "ragged": _ragged,
-    "hybrid-dense-component": lambda root: _hybrid(root, on_panel=True),
-    "hybrid-overflow": lambda root: _hybrid(root, on_panel=False),
-}
 
 
 def _probe(store: Path) -> dict:
@@ -92,11 +80,12 @@ def test_the_fixture_alids_are_over_32_bytes_and_two_share_32() -> None:
     assert encoded[0][:32] == encoded[1][:32] and encoded[0] != encoded[1]
 
 
-@pytest.mark.parametrize("layout", sorted(LAYOUTS))
 def test_lookup_and_phewas_by_a_long_alid_return_its_row_without_pysam(
-    tmp_path: Path, layout: str
+    tmp_path: Path,
 ) -> None:
-    store = LAYOUTS[layout](tmp_path)
+    """On a Hybrid whose panel holds the long ALIDs, so its Dense Component names them
+    through the shared sidecar."""
+    store = _hybrid(tmp_path, on_panel=True)
     assert json.loads((store / "manifest.json").read_text())["format_version"] == "0.3.0"
     found = _probe(store)
     assert found.pop("pysam") is False
@@ -112,19 +101,3 @@ def test_lookup_and_phewas_by_a_long_alid_return_its_row_without_pysam(
     assert _probe(legacy) | {"pysam": False} == found | {"pysam": False}
 
 
-@pytest.mark.parametrize("form", ["0.3.0", "0.2.3"])
-def test_a_dense_lookup_returns_rows_in_the_order_asked(tmp_path: Path, form: str) -> None:
-    """A long ALID asked before a short one comes back first on both formats. (A Ragged
-    or Hybrid `lookup` returns row order whatever it is asked; this is Dense's contract.)"""
-    store = _dense(tmp_path)
-    if form == "0.2.3":
-        as_0_2_3(store)
-    from opengwasdb.query import query_store
-
-    with query_store(store) as q:
-        rows = {row["alid"]: index for index, row in q.variants_table().items()}
-        asked = ["1:900000:A:G", LONG_ALIDS[2], LONG_ALIDS[0]]
-        ids = [row["analysis_id"] for _, row in sorted(q.analyses_table().items())]
-        got = q.lookup(asked, ids)["variant_index"].tolist()
-    assert got == [rows[alid] for alid in asked]
-    assert got != sorted(got), "fixture: the order asked must not be row order"

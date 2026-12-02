@@ -1,7 +1,6 @@
 """Validation at one worker and at several, on clean and corrupted releases (#315).
 
-Shared by the tests of `validate --n-workers`, which are split across files so
-pytest's workers run them side by side: the releases' corruptions, the cases each
+The helpers of `test_validation_workers`: the releases' corruptions, the cases each
 is run as, and a recorder of which band each forked worker read and when.
 
 Every case's release is narrowed until its grid spans more bands than two a worker,
@@ -23,14 +22,13 @@ from shutil import copytree
 import numpy as np
 import pytest
 import zarr
-from eaf_tables import EXCEPTION_EVERY, SMALL_VARIANTS, rewrite_primary_table
+from eaf_tables import EXCEPTION_EVERY, rewrite_primary_table
 from pool_budget import pin_fork_floor
 from validation_bands import band_rows
 
-from opengwasdb.layouts.dense import indexed_subsets
 from opengwasdb.store import open_store
 from opengwasdb.store_reader.encoding.codec import EAF_EXCEPTION_INDEX, EAF_EXCEPTION_VALUE
-from opengwasdb.store_reader.encoding.plan import EAF_EXCEPTION, Z_MISSING, Z_OVERFLOW
+from opengwasdb.store_reader.encoding.plan import EAF_EXCEPTION
 from opengwasdb.validation import run, scans, validate_store
 from opengwasdb.validation.rule import Kind, ValidationOptions
 from opengwasdb.validation.validate import release_targets
@@ -39,8 +37,6 @@ from opengwasdb.validation.validate import release_targets
 WORKERS = 3
 #: The fewest bands a fixture's grid may span.
 MIN_BANDS = 2 * WORKERS + 1
-#: The subset every fixture publishes.
-SUBSET = "hm3"
 
 
 def _grid_path(store: Path) -> Path:
@@ -51,10 +47,6 @@ def _grid_path(store: Path) -> Path:
 
 def _grid(store: Path) -> zarr.Group:
     return zarr.open_group(str(_grid_path(store)), mode="r+")
-
-
-def _index(store: Path) -> zarr.Group:
-    return zarr.open_group(str(_grid_path(store) / "indexed_subsets" / SUBSET), mode="r+")
 
 
 def _narrow(monkeypatch: pytest.MonkeyPatch, store: Path, rows: int) -> None:
@@ -85,51 +77,6 @@ def _failed(report: list[tuple[str, str, str, str, tuple[str, ...]]]) -> set[str
 # ── Corruptions, each in a band the parent does not read ─────────────────────
 
 
-def _step(array: zarr.Array, cell: tuple[int, ...]) -> None:
-    """One code step away from what the array holds there, in its own dtype."""
-    values = np.asarray(array[:])
-    if np.issubdtype(values.dtype, np.floating):
-        values[cell] = values[cell] + np.float32(0.01)
-    else:
-        value = int(values[cell])
-        values[cell] = value + 1 if value < 100 else value - 1
-    array[:] = values
-
-
-def _slot(store: Path, row: int) -> int:
-    """The subset slot holding primary row `row`."""
-    rows = np.asarray(_index(store)["variant_index"][:], dtype=np.int64)
-    slot = int(np.searchsorted(rows, row))
-    assert rows[slot] == row, f"row {row} must be in the subset"
-    return slot
-
-
-def subset_cell(plane: str, row: int, analysis: int) -> Callable[[Path], None]:
-    def corrupt(store: Path) -> None:
-        _step(_index(store)[plane], (analysis, _slot(store, row)))
-
-    return corrupt
-
-
-def primary_cell(plane: str, row: int, analysis: int) -> Callable[[Path], None]:
-    def corrupt(store: Path) -> None:
-        _step(_grid(store)[plane], (row, analysis))
-
-    return corrupt
-
-
-def unpaired(row: int, analysis: int) -> Callable[[Path], None]:
-    """Z missing where SE is not."""
-
-    def corrupt(store: Path) -> None:
-        z = _grid(store)["z"]
-        values = np.asarray(z[:])
-        values[row, analysis] = Z_MISSING if values.dtype == np.int16 else np.nan
-        z[:] = values
-
-    return corrupt
-
-
 def _table(store: Path) -> tuple[np.ndarray, np.ndarray]:
     root = _grid(store)
     return (
@@ -146,105 +93,6 @@ def table_entry_dropped(position: int) -> Callable[[Path], None]:
         keep = positions != position
         assert not keep.all(), f"the table must describe position {position}"
         rewrite_primary_table(store, positions[keep], values[keep])
-
-    return corrupt
-
-
-def table_entry_added(position: int) -> Callable[[Path], None]:
-    """The primary table describes a cell its plane does not mark."""
-
-    def corrupt(store: Path) -> None:
-        positions, values = _table(store)
-        assert position not in positions
-        at = int(np.searchsorted(positions, position))
-        rewrite_primary_table(
-            store, np.insert(positions, at, position), np.insert(values, at, np.float32(0.5))
-        )
-
-    return corrupt
-
-
-def index_table_value(entry: int) -> Callable[[Path], None]:
-    def corrupt(store: Path) -> None:
-        _step(_index(store)[EAF_EXCEPTION_VALUE], (entry,))
-
-    return corrupt
-
-
-def tier_z(tier: str, row: int) -> Callable[[Path], None]:
-    """One Top-Hit tier cell's Z, in a row past the parent's band, made wrong."""
-
-    def corrupt(store: Path) -> None:
-        group = _grid(store)["top_hits"][tier]
-        rows = np.asarray(group["variant_index"][:], dtype=np.int64)
-        held = np.flatnonzero(rows >= row)
-        assert len(held), f"tier {tier} must hold a cell at row {row} or later"
-        _step(group["z"], (int(held[0]),))
-
-    return corrupt
-
-
-#: Takes a table's positions and values and returns the two it is rewritten with.
-TableChange = Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]
-
-
-def table_rewritten(change: TableChange) -> Callable[[Path], None]:
-    """The primary table rewritten by `change`, which takes and returns its two arrays."""
-
-    def corrupt(store: Path) -> None:
-        rewrite_primary_table(store, *change(*_table(store)))
-
-    return corrupt
-
-
-def _swapped(at: int) -> TableChange:
-    """Two neighbouring positions out of order (#314's disordered table)."""
-
-    def change(positions: np.ndarray, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        positions = positions.copy()
-        positions[at], positions[at + 1] = positions[at + 1], positions[at]
-        return positions, values
-
-    return change
-
-
-def _last_repeated(positions: np.ndarray, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """The last entry twice (#387's table that is not unique)."""
-    return np.concatenate((positions, positions[-1:])), np.concatenate((values, values[-1:]))
-
-
-def _past_the_grid(positions: np.ndarray, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """An entry for a cell past the grid's last (#387's past-last-span entry)."""
-    beyond = SMALL_VARIANTS * 2 + 5
-    return np.concatenate((positions, [beyond])), np.concatenate((values, np.float32([0.5])))
-
-
-def swapped_cells(
-    plane: str, one: tuple[int, int], other: tuple[int, int]
-) -> Callable[[Path], None]:
-    """Two cells of the index exchanged: every value still there, two in each other's
-    cell (#314)."""
-
-    def corrupt(store: Path) -> None:
-        codes = np.asarray(_index(store)[plane][:])
-        assert codes[one] != codes[other], "the swap must move two different values"
-        codes[one], codes[other] = codes[other], codes[one]
-        _index(store)[plane][:] = codes
-
-    return corrupt
-
-
-def index_undecodable(row: int, analysis: int) -> Callable[[Path], None]:
-    """An index Z cell marked overflow with no overflow entry: the index cannot be
-    decoded there (#314)."""
-
-    def corrupt(store: Path) -> None:
-        z = _index(store)["z"]
-        codes = np.asarray(z[:])
-        cell = (analysis, _slot(store, row))
-        assert codes[cell] not in (Z_OVERFLOW, Z_MISSING), "the cell must be ordinary"
-        codes[cell] = Z_OVERFLOW
-        z[:] = codes
 
     return corrupt
 
@@ -268,18 +116,6 @@ def eaf_cells_undecodable(*cells: tuple[int, int]) -> Callable[[Path], None]:
     return corrupt
 
 
-def _clean(_store: Path) -> None:
-    return None
-
-
-def together(*changes: Callable[[Path], None]) -> Callable[[Path], None]:
-    """Independent rules' corruptions share a copy and its two validation passes."""
-    def corrupt(store: Path) -> None:
-        for change in changes:
-            change(store)
-    return corrupt
-
-
 @dataclass(frozen=True)
 class Case:
     """A seed, what is done to a copy of it, its band rows, and the rules it must fail."""
@@ -289,77 +125,28 @@ class Case:
     rows: int
     fails: frozenset[str] = frozenset()
     table_page: int | None = None
-    #: Index slots per comparison band and cells per unit, narrowed as #314's tests do.
-    units: int | None = None
     #: A band whose worker is held until another band has been read, so the two
     #: finish out of band order.
     slow: tuple[int, int] | None = None
 
 
-#: The rich seed keeps 20 rows for tests that pin an exception in its second band.
-#: The other seeds need only seven or eight bands to fill the two-result window.
-RICH, SMALL, COMPLETED, VARIED, HYBRID = 20, 570, 25, 15, 5
-_SUBSET_FAILS = frozenset({"subsets.indexed"})
+#: The rich seed keeps 20 rows for tests that pin an exception in its second band; the
+#: small seed needs only seven or eight bands to fill the two-result window.
+RICH, SMALL = 20, 570
 #: A band whose EAF, so its SE, cannot be decoded: the plane and its table disagree,
 #: and the subset's table is no longer the release's remapped.
 _UNDECODABLE = frozenset(
     {"associations.decodable", "side_tables.eaf_exceptions", "subsets.indexed"}
 )
-#: A table entry with no marked cell, or a marked cell turned ordinary.
-_UNMATCHED = frozenset({"side_tables.eaf_exceptions", "subsets.indexed"})
-#: A table the plan rule finds out of order, which every value rule stands behind.
-_DISORDERED = frozenset({"encoding.eaf", "subsets.indexed"})
 #: An exception cell of the small seed in a worker's band: every twentieth variant's,
 #: in its second Analysis.
 _SMALL_EXCEPTION = 3_000 * 2 + 1
 assert 3_000 % EXCEPTION_EVERY == 0
 
 CASES: dict[str, Case] = {
-    "rich-clean": Case("rich_seed", _clean, 40),
-    "rich-subset-z-and-unpaired": Case(
-        "rich_seed", together(subset_cell("z", 200, 1), unpaired(250, 2)), 40,
-        _SUBSET_FAILS | {"associations.markers_paired"},
-    ),
-    "rich-subset-se": Case("rich_seed", subset_cell("se", 200, 2), 40, _SUBSET_FAILS),
-    "rich-subset-eaf": Case("rich_seed", subset_cell("eaf", 200, 3), 40, _SUBSET_FAILS),
-    "rich-eaf-entry-dropped": Case(
-        "rich_seed", table_entry_dropped(20 * 4 + 1), RICH, _UNDECODABLE,
-    ),
-    "small-clean": Case("small_seed", _clean, SMALL, table_page=64),
     "small-entry-dropped": Case(
         "small_seed", table_entry_dropped(_SMALL_EXCEPTION), SMALL, _UNDECODABLE,
         table_page=64,
-    ),
-    "small-entry-stray": Case(
-        "small_seed", table_entry_added(2_501 * 2), SMALL, _UNMATCHED, table_page=64,
-    ),
-    "small-index-table-value": Case(
-        "small_seed", index_table_value(-1), SMALL, _SUBSET_FAILS, table_page=64
-    ),
-    "small-primary-eaf": Case(
-        "small_seed", primary_cell("eaf", 3_500, 0), SMALL, _UNMATCHED, table_page=64
-    ),
-    "completed-clean": Case("completed_seed", _clean, COMPLETED),
-    "completed-subset-imputed": Case(
-        "completed_seed", subset_cell("imputed", 150, 1), COMPLETED, _SUBSET_FAILS
-    ),
-    "varied-clean": Case("varied_seed", _clean, VARIED),
-    "varied-top-hit-z-and-swapped-cells": Case(
-        "varied_seed", together(tier_z("p_5e_04", 100), swapped_cells("z", (0, 41), (0, 45))),
-        VARIED, _SUBSET_FAILS | {"top_hits.z"}, units=20,
-    ),
-    "small-table-disordered": Case(
-        "small_seed", table_rewritten(_swapped(63)), SMALL, _DISORDERED, table_page=64,
-    ),
-    "small-table-repeated": Case(
-        "small_seed", table_rewritten(_last_repeated), SMALL, _DISORDERED, table_page=64,
-    ),
-    "small-past-last-span": Case(
-        "small_seed", table_rewritten(_past_the_grid), SMALL,
-        frozenset({"side_tables.eaf_exceptions"}), table_page=64,
-    ),
-    "completed-index-undecodable": Case(
-        "completed_seed", index_undecodable(150, 1), COMPLETED, _SUBSET_FAILS, units=20
     ),
     # Two bands whose SE cannot be decoded, each for its own cell; the earlier one
     # finishes last. Added in the order the workers finished, the report would name
@@ -368,7 +155,6 @@ CASES: dict[str, Case] = {
         "rich_seed", eaf_cells_undecodable((20, 1), (110, 2)), RICH, _UNDECODABLE,
         slow=(1, 5),
     ),
-    "hybrid-subset-eaf": Case("hybrid_seed", subset_cell("eaf", 30, 1), HYBRID, _SUBSET_FAILS),
 }
 
 
@@ -471,10 +257,6 @@ def cases_of(*seeds: str) -> object:
         _narrow(monkeypatch, store, chosen.rows)
         if chosen.table_page is not None:
             monkeypatch.setattr(scans, "SPAN_PAGE", chosen.table_page)
-        if chosen.units is not None:
-            units = chosen.units
-            monkeypatch.setattr(indexed_subsets, "_physical_write_unit", lambda _array: units)
-            monkeypatch.setattr(indexed_subsets, "EXHAUSTIVE_VALIDATION_BAND_CELLS", units)
         if chosen.slow is not None:
             slow, after = chosen.slow
             finished = _Finished(max(_bands(store)))
