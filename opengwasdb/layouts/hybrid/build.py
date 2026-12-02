@@ -239,7 +239,7 @@ from opengwasdb.store_reader.hybrid import (
 )
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
-from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, sorted_alids
+from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, AxisRows, sorted_alids
 from opengwasdb.variants.cpra import require_axis_cpras
 from opengwasdb.variants.dbsnp import DbsnpError, DbsnpRsids
 from opengwasdb.variants.dbsnp_build import (
@@ -4279,14 +4279,15 @@ def write_variant_table(
     Legacy builds pass their source's names. CPRA builds supply the prepared
     dbSNP input and write names on the root shared axis.
     """
-    canonical = [
+    # A CPRA axis is written from its keys as held, split once (#537).
+    rows = AxisRows(alids) if cpras else [
         CanonicalVariant(chromosome=chrom, position=int(pos), effect_allele=a1, other_allele=a2)
         for alid in alids
         for chrom, pos, a1, a2 in [alid.split(":")]
     ]
     source_alids = [hg38_to_source.get(alid) for alid in alids]
     return write_variant_axis(
-        store_path, canonical, rsid_by_alid, source_alids,
+        store_path, rows, rsid_by_alid, source_alids,
         series=CPRA_AXIS if cpras else ALID_AXIS, dbsnp=dbsnp,
     )
 

@@ -45,7 +45,13 @@ from opengwasdb.readers.interface import (
     said_declarations,
 )
 from opengwasdb.variants.routing import keys as routing_keys
-from opengwasdb.variants.routing.cpra import ADMITS, ADMITS_UNPLACED, CHANGED, DROPS
+from opengwasdb.variants.routing.cpra import (
+    ADMITS,
+    ADMITS_UNPLACED,
+    CHANGED,
+    DROPS,
+    verdict_column,
+)
 from opengwasdb.variants.routing.keys import (
     IntegerKeyCodec,
     IntegerKeys,
@@ -912,9 +918,7 @@ def _verdict_column(
     sites: Sequence[SourceKey], order: np.ndarray, verdicts: Callable[[SourceKey], int]
 ) -> np.ndarray:
     """Each table position's site's verdicts (`declaration_verdicts`), in key order."""
-    return np.fromiter(
-        (verdicts(sites[i]) for i in order.tolist()), dtype=np.uint8, count=len(order)
-    )
+    return verdict_column(verdicts, [sites[i] for i in order.tolist()])
 
 
 def _folded_verdicts(

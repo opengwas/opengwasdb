@@ -44,6 +44,7 @@ from opengwasdb.variants.routing.cpra import (
     SiteDeclarations,
     declaration_verdicts,
     settle_placement,
+    verdict_column,
 )
 from opengwasdb.variants.routing.keys import (
     SourceKey,
@@ -381,8 +382,8 @@ def _admitted_ranks(
     """Each lifted site's rank among the placements that reached its CPRA (spec §4.0): the
     first under a declaration that admits it, never under one that dropped it."""
     out: dict[SourceKey, int] = {}
-    for site in lifted:
-        verdict = verdicts(site)
+    sites = list(lifted)
+    for site, verdict in zip(sites, verdict_column(verdicts, sites).tolist(), strict=True):
         admitted = [
             ranks[(site, declared)] for declared in (True, False)
             if verdict & ADMITS[declared] and (site, declared) in ranks

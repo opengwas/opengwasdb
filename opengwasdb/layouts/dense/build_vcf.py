@@ -101,7 +101,7 @@ from opengwasdb.store_reader.stats import z_critical
 from opengwasdb.store_reader.top_hits import TOP_HIT_THRESHOLDS
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
-from opengwasdb.variants.axis import CPRA_AXIS
+from opengwasdb.variants.axis import CPRA_AXIS, AxisRows
 from opengwasdb.variants.cpra import require_axis_cpras
 from opengwasdb.variants.dbsnp import DbsnpRsids
 from opengwasdb.variants.dbsnp_build import BuildDbsnp
@@ -113,7 +113,7 @@ from opengwasdb.variants.routing import (
     route_variants,
 )
 from opengwasdb.variants.routing.cpra import CpraSettlement
-from opengwasdb.variants.routing.keys import routing_key, split_raw_site_key
+from opengwasdb.variants.routing.keys import routing_key
 from opengwasdb.variants.routing.lift import (
     NO_LIFTED_AWAY,
     LiftDrops,
@@ -398,9 +398,10 @@ def _write_cpra_axis(
         dict(zip(axis.alids, source_cpras, strict=True)), routing.supplied,
         where="build-dense-vcf",
     )
-    variants = [CanonicalVariant(*split_raw_site_key(cpra)) for cpra in axis.alids]
+    # Written from the CPRAs as held, split once: no object a row (#537).
     return write_variant_axis(
-        staged.path, variants, {}, source_cpras, series=CPRA_AXIS, dbsnp=dbsnp,
+        staged.path, AxisRows(axis.alids), {}, source_cpras, series=CPRA_AXIS,
+        dbsnp=dbsnp,
     )
 
 

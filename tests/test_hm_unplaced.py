@@ -40,7 +40,7 @@ from opengwasdb.variants.dbsnp import DISPUTES, DbsnpRsids
 from opengwasdb.variants.reference import CPRA_MARKER
 from opengwasdb.variants.routing import LiftedUnion, RoutedColumn, route_variants
 from opengwasdb.variants.routing.cpra import CpraSettlement
-from tests.cpra_stores import assert_values, manifest_drops, values
+from tests.cpra_stores import assert_values, manifest_drops, matches_cpra_pin, values
 from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
 
 pytestmark = pytest.mark.assembly_gaps
@@ -337,6 +337,8 @@ def test_a_0_4_0_build_keeps_an_unplaced_row_that_checks_out_against_dbsnp(
     assert {k: v for k, v in analysis["dropped"].items() if v} == {"hm_unplaced": 3}
     assert (analysis["examined"], analysis["admitted"]) == (8, 5)
     assert manifest_drops(store) == {"hm_unplaced": 3}
+    if code == "15":
+        matches_cpra_pin(f"{builder}_unplaced", store)
 
 
 def _route_checked(

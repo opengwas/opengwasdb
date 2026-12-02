@@ -23,16 +23,19 @@ from opengwasdb.admission.record import admission_record_for
 from opengwasdb.admission.rules import Reason
 from opengwasdb.build.cpra_build import ByteGenomeRefused, CpraDeclarations, open_cpra_build
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
+from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
 from opengwasdb.layouts.release_manifest import observed_only_release_manifest
 from opengwasdb.store.open import RSID_INTEGER_FILENAMES
 from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
 from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
 from opengwasdb.variants.dbsnp import DbsnpRsids
+from opengwasdb.variants.reference import CPRA_MARKER
 from tests.cpra_stores import (
     assert_values,
     dropped,
     manifest_drops,
+    matches_cpra_pin,
     unharmonised_ssf,
     values,
 )
@@ -246,7 +249,10 @@ _UNDECLARED_ROWS = [
 
 @pytest.fixture(scope="module")
 def declared_and_not(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    tmp = tmp_path_factory.mktemp("declared_and_not")
+    return _declared_and_not(tmp_path_factory.mktemp("declared_and_not"), genome)
+
+
+def _declared_and_not(tmp: Path, genome: Path) -> Path:
     a = write_vcf(tmp / "a.vcf", _DECLARED_ROWS)
     b = unharmonised_ssf(tmp / "b.tsv", _UNDECLARED_ROWS)
     manifest = tmp / "manifest.tsv"
@@ -382,9 +388,20 @@ def _lift_rsid_study(
     tmp: Path, genome: Path | None, table: Path | None,
     cases: list[tuple[int, str, bool]] = LIFT_RSID_CASES,
 ) -> Path:
-    """#543's study as a Dense VCF build: `lifted`, hg19 chr3's `LIFT_RSID_CASES`, each T/C
-    (z 2, EAF 0.5), and `native`, GRCh38 1:20045 T/C (z 3, EAF 0.4) named rs9001, which
-    dbSNP places 150,000 bp from `lifted`'s 3:20001 and on another chromosome."""
+    """#543's study (`_lift_rsid_manifest`) as a Dense VCF build."""
+    store = tmp / "dense.opengwasdb"
+    build_dense_from_vcf_manifest(
+        _lift_rsid_manifest(tmp, cases), store, store_id="cpra", release_id="r1",
+        byte_genome=genome, dbsnp=table,
+        chain_file=write_two_strand_chain(tmp / "two_strand.chain"),
+    )
+    return store
+
+
+def _lift_rsid_manifest(tmp: Path, cases: list[tuple[int, str, bool]]) -> Path:
+    """#543's study: `lifted`, hg19 chr3's `LIFT_RSID_CASES`, each T/C (z 2, EAF 0.5), and
+    `native`, GRCh38 1:20045 T/C (z 3, EAF 0.4) named rs9001, which dbSNP places 150,000 bp
+    from `lifted`'s 3:20001 and on another chromosome."""
     lifted = write_vcf(
         tmp / "lifted.vcf",
         [("3", p, "T", "C", 0.2, 0.1, 0.5) for p, _, _ in cases],
@@ -399,12 +416,7 @@ def _lift_rsid_study(
         f"native\t{native}\tNative\t10000\tsd\tdeclared_standardised\thg38\n",
         encoding="utf-8",
     )
-    store = tmp / "dense.opengwasdb"
-    build_dense_from_vcf_manifest(
-        manifest, store, store_id="cpra", release_id="r1", byte_genome=genome, dbsnp=table,
-        chain_file=write_two_strand_chain(tmp / "two_strand.chain"),
-    )
-    return store
+    return manifest
 
 
 def test_a_lifted_site_whose_source_rsid_dbsnp_places_far_away_is_dropped(
@@ -435,6 +447,7 @@ def test_a_lifted_site_whose_source_rsid_dbsnp_places_far_away_is_dropped(
     assert_values(values(store), {**kept, "1:20045:T:C": ("native", 3.0, 0.4)})
     assert dropped(store) == {"lifted": {"lift_rsid_disagrees": 5}, "native": {}}
     assert manifest_drops(store) == {"lift_rsid_disagrees": 5}
+    matches_cpra_pin("dense_lift_rsid", store)
 
 
 def test_without_a_dbsnp_table_no_lifted_site_is_asked_where_dbsnp_places_its_rsid(
@@ -655,3 +668,49 @@ def test_a_0_4_0_lift_collision_ledger_names_its_target_cpra(
     assert sorted(ledger[1:]) == [
         "1:5501:T:C\t1:1001:T:C\trs_second", "1:5501:T:C\t1:501:T:C\trs_first",
     ]
+
+
+# --- #537: settled as columns, each pinned build writes the Store it did ------------------
+# `matches_cpra_pin` holds a build to what the code before #537 wrote (and says what it
+# compares). The builds pinned are ones the tests already make: here the study, the
+# declared and undeclared sources and #543's study, in Dense and in Hybrid; in
+# `test_cpra_hybrid` its study; in `test_hm_unplaced` #542's rows, in both layouts.
+
+
+def test_the_dense_study_writes_the_store_it_did(dense_vcf: Path) -> None:
+    # The study holds its lifted indel (`test_a_dense_vcf_build_reads_back_...`).
+    assert "3:100004:CA:C" in values(dense_vcf)
+    matches_cpra_pin("dense_study", dense_vcf)
+
+
+def test_the_declared_and_undeclared_study_writes_the_store_it_did(
+    declared_and_not: Path,
+) -> None:
+    # Each declaration's drops (`test_each_source_is_admitted_or_dropped_...`).
+    assert set(manifest_drops(declared_and_not)) == {
+        "ref_mismatch", "allele_not_reference", "indel_ssf_unharmonised",
+    }
+    matches_cpra_pin("dense_declared_and_not", declared_and_not)
+
+
+def test_a_hybrid_build_drops_a_lifted_site_whose_source_rsid_dbsnp_places_far_away(
+    genome: Path, tmp_path: Path
+) -> None:
+    """#543 in a Hybrid build, on a plain Variant Reference holding the one lifted CPRA it
+    keeps; whatever else it admits goes to the Overflow. It drops what the Dense build
+    drops (`test_a_lifted_site_whose_source_rsid_dbsnp_places_far_away_is_dropped`)."""
+    panel = tmp_path / "panel.txt"
+    panel.write_text(CPRA_MARKER + "3:20005:T:C\n", encoding="utf-8")
+    store = tmp_path / "hybrid.opengwasdb"
+    build_hybrid_from_vcf_manifest(
+        _lift_rsid_manifest(tmp_path, LIFT_RSID_CASES), store, variant_reference=panel,
+        chain_file=write_two_strand_chain(tmp_path / "two_strand.chain"), store_id="cpra",
+        release_id="r1", byte_genome=genome,
+        dbsnp=lift_rsid_dbsnp(tmp_path / "dbsnp", genome),
+    )
+    kept = {
+        f"3:{p}:T:C": ("lifted", 2.0, 0.5) for p, _, far in LIFT_RSID_CASES if not far
+    }
+    assert_values(values(store), {**kept, "1:20045:T:C": ("native", 3.0, 0.4)})
+    assert dropped(store) == {"lifted": {"lift_rsid_disagrees": 5}, "native": {}}
+    matches_cpra_pin("hybrid_lift_rsid", store)

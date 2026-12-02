@@ -38,6 +38,7 @@ from tests.cpra_stores import (
     assert_values,
     dropped,
     harmonised_ssf,
+    matches_cpra_pin,
     source_cpras,
     unharmonised_ssf,
     values,
@@ -102,6 +103,10 @@ def write_study(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
         "--byte-genome", str(genome),
     ])
     assert result.exit_code == 0, (result.output, result.exception)
+    # Extraction's gzip header records the time it was written, so the digest a build's
+    # manifest records of this input would differ each run; without it, the pinned build
+    # (`matches_cpra_pin`) is the same each run.
+    reference.write_bytes(gzip.compress(gzip.decompress(reference.read_bytes()), mtime=0))
     return genome, manifest, reference, extraction_manifest
 
 
@@ -152,6 +157,8 @@ def test_hybrid_cli_writes_both_axes_from_the_same_cpras(
     assert dropped(store) == _DROPS
     assert source_cpras(store) == {cpra: cpra for cpra in _PANEL | _OVERFLOW}
     _assert_panel_and_manifests(store, study[0])
+    if axis_flag == "--variant-reference":
+        matches_cpra_pin("hybrid_study", store)
 
 
 def test_an_rsid_indexed_at_the_root_but_off_the_dense_panel_is_answered_not_absent(
