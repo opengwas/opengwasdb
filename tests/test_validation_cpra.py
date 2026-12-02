@@ -10,6 +10,7 @@ site outside the study axis so the real writer produces empty naming indexes (§
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import shutil
 from collections.abc import Callable
@@ -23,6 +24,7 @@ from ogquery import format as reader_format
 from ogquery.release import StoreRelease, open_release
 from ogquery.rsid_index import MalformedRsidIndex, MissingRsidIndex
 
+from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, ADMISSION_COUNTS_SHA256
 from opengwasdb.store.open import open_store_for_validation
 from opengwasdb.validation import RULES, validate_store
 from opengwasdb.validation.rule import Severity, ValidationResult
@@ -39,6 +41,7 @@ CPRA_RULES = (
     "manifest.cpra_normal_form",
     "manifest.reference_sequence",
     "manifest.cpra_admission",
+    "manifest.lift_reference_changed",
     "manifest.dbsnp",
     "variant_table.cpra_sidecar",
     "variant_table.source_cpra_sidecar",
@@ -355,11 +358,6 @@ MANIFEST_FAULTS = [
     ),
     ("manifest.cpra_admission", _rules_old, "a rule set before admission/17"),
     ("manifest.cpra_admission", _rules_unknown, "a rule set this validator does not know"),
-    (
-        "manifest.lift_reference_changed",
-        _rules_17,
-        "built before lifted SNVs whose GRCh38 REF is the source's other allele were kept",
-    ),
     ("manifest.dbsnp", _dbsnp_absent, "declares no provenance.dbsnp"),
     ("manifest.dbsnp", _dbsnp_sum, "names 5 variants"),
     ("manifest.dbsnp", _dbsnp_disputed_unnamed, "disputed is 1, more than named 0"),
@@ -392,6 +390,41 @@ def test_a_manifest_rule_fails_its_planted_fault(
     # the rules that read the Variant Axis it will not open.
     assert result.failed() - {rule} <= AXIS_READERS, result.failed()
     assert any(words in message for message in messages(result, rule)), messages(result, rule)
+
+
+def _rules_17_and_a_reason_missing(manifest: dict[str, Any]) -> None:
+    _rules_17(manifest)
+    _reason_missing(manifest)
+
+
+@pytest.mark.parametrize(
+    ("change", "failing"),
+    [
+        (_rules_17, {"manifest.lift_reference_changed"}),
+        # The rebuild finding stands on its own: a fault elsewhere in the Admission
+        # declaration fails its own rule beside it, and hides nothing.
+        (
+            _rules_17_and_a_reason_missing,
+            {"manifest.cpra_admission", "manifest.lift_reference_changed"},
+        ),
+    ],
+    ids=["alone", "beside-a-missing-reason"],
+)
+def test_a_release_built_under_admission_17_is_found_to_need_a_rebuild(
+    release: Path, genome: Path, change: Callable[[dict[str, Any]], None], failing: set[str]
+) -> None:
+    """#540: a 0.4.0 release whose rules are `admission/17` dropped every lifted SNV whose
+    GRCh38 REF is its source's other allele, so `manifest.lift_reference_changed` fails it,
+    and no other rule does."""
+    _manifest_fault(change)(release)
+    assert _read_manifest(release)["provenance"]["admission"]["rules"] == "admission/17"
+    result = judge(release, genome)
+    assert result.failed() == failing
+    [message] = messages(result, "manifest.lift_reference_changed")
+    assert message.startswith(
+        "provenance.admission.rules is 'admission/17': this release was built before lifted "
+        "SNVs whose GRCh38 REF is the source's other allele were kept"
+    )
 
 
 def test_a_stamp_of_0_4_0_without_cpra_normal_form_fails_the_stamp_rule(release: Path) -> None:
@@ -1229,6 +1262,25 @@ def test_a_healthy_cpra_hybrid_validates_its_dense_grid(cpra_hybrid: Path) -> No
     assert not result.skipped
     result = validate_store(cpra_hybrid)
     assert result.ok, result.errors
+
+
+def test_a_consistent_admission_17_hybrid_fails_only_the_rebuild_rule(cpra_hybrid: Path) -> None:
+    """A Hybrid built under `admission/17` whose two manifests, shared counts file and its
+    digest all agree is consistent: its membership is judged against the rule set it
+    records, and only `manifest.lift_reference_changed` reports it, to be rebuilt (#540)."""
+    counts = cpra_hybrid / ADMISSION_COUNTS_FILE
+    data = json.loads(counts.read_bytes())
+    assert data["rules"] == "admission/18", "fixture: the writer's own rule set"
+    data["rules"] = "admission/17"
+    content = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+    counts.write_bytes(content)
+    for path in (cpra_hybrid, cpra_hybrid / "dense"):
+        manifest = _read_manifest(path)
+        manifest["provenance"]["admission"]["rules"] = "admission/17"
+        manifest["provenance"][ADMISSION_COUNTS_SHA256] = hashlib.sha256(content).hexdigest()
+        _write_manifest(path, manifest)
+    result = validate_store(cpra_hybrid)
+    assert result.failed() == {"manifest.lift_reference_changed"}, result.errors
 
 
 def test_a_cpra_hybrid_checks_dense_grid_rows_with_a_malformed_shared_rsid_index(

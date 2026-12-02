@@ -543,21 +543,10 @@ def _settled_naming(
     try:
         return _settled(placed, cpra)
     except LiftMismatchCarriesAllele as exc:
-        raise exc.naming(_first_reader(exc.sites, ranks, sources)) from exc
-
-
-def _first_reader(
-    sites: Sequence[object],
-    ranks: Mapping[tuple[SourceKey, bool], int],
-    sources: Sequence[SourceSpec],
-) -> str:
-    """The Analysis whose source first read the first of ``sites`` under a declaration,
-    which a lifted mismatch always has: the one a refusal of that site names."""
-    site = sites[0] if sites else None
-    rank = ranks.get((site, True)) if isinstance(site, tuple) else None
-    if rank is None:
-        return "Analysis unknown (no source of this build is ranked as reading the site)"
-    return f"Analysis {sources[rank].analysis_id!r}"
+        # A lifted mismatch is a declared sighting, so its rank is under the declaration.
+        site = exc.sites[0] if exc.sites else None
+        rank = ranks.get((site, True)) if isinstance(site, tuple) else None
+        raise exc.by_analysis([s.analysis_id for s in sources], rank) from exc
 
 
 def _check_cpra_routes(reference: VariantReference, placed: UnionPlacement) -> None:

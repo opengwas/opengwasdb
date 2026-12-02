@@ -458,6 +458,23 @@ class LiftMismatchCarriesAllele(ValueError):
         self.rows = tuple(rows)
         self.sites = tuple(sites)
 
+    def __reduce__(self) -> tuple[type[LiftMismatchCarriesAllele], tuple[str, tuple[int, ...],
+                                                                       tuple[Hashable, ...]]]:
+        """Rebuilt whole where it is unpickled: a process pool's worker sends it back to the
+        build, which must raise this refusal, not a broken pool (#540)."""
+        return type(self), (str(self), self.rows, self.sites)
+
+    def by_analysis(
+        self, analyses: Sequence[str], rank: int | None
+    ) -> LiftMismatchCarriesAllele:
+        """This refusal, said of the Analysis at ``rank`` in ``analyses`` (the manifest's
+        order): the one whose source first read the refused site."""
+        if rank is None or not 0 <= rank < len(analyses):
+            return self.naming(
+                "Analysis unknown (no source of this build is ranked as reading the site)"
+            )
+        return self.naming(f"Analysis {analyses[rank]!r}")
+
     def naming(
         self, what: str, sites: Sequence[Hashable] | None = None
     ) -> LiftMismatchCarriesAllele:

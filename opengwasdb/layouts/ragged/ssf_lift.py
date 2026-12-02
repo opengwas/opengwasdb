@@ -37,7 +37,8 @@ import numpy as np
 
 from opengwasdb.readers.orientation import swap
 from opengwasdb.readers.rows import ReaderBatch
-from opengwasdb.variants.routing.cpra import HeldSettlement
+from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
+from opengwasdb.variants.routing.cpra import HeldSettlement, SettledRows
 from opengwasdb.variants.routing.keys import SourceKey, encode_routing_keys, routing_key
 from opengwasdb.variants.routing.lift import (
     LiftDrops,
@@ -214,11 +215,13 @@ def _away_and_span_drops(
 @dataclass(frozen=True)
 class CpraTargets:
     """What a 0.4.0 Ragged lift settles its collisions against: the build's settlement,
-    and each Analysis's reader's declaration of every row, parallel to the held sources
-    (`interface.reader_declaration`; None where its rows say their own, #517)."""
+    each Analysis's reader's declaration of every row, parallel to the held sources
+    (`interface.reader_declaration`; None where its rows say their own, #517), and the
+    Analyses themselves, which a refusal of a collided site names (#540)."""
 
     settlement: HeldSettlement
     every_row: Sequence[bool | None]
+    analyses: Sequence[str]
 
     def targets(
         self, placement: RoutedPlacement, held: Sequence[tuple[bool, Sequence[ReaderBatch]]]
@@ -227,32 +230,57 @@ class CpraTargets:
         `NO_TARGET_CPRA` where it forms none (spec §21.5), each collided site settled under
         the declarations its rows were read under (`HeldSettlement`)."""
         rows = self._collided_rows(collided_sites(placement.collisions), held)
-        at = {site: alid for alid, group in placement.collisions.items() for site in group}
         sites = [site for site, _ in rows]
-        settled = self.settlement.rows(
-            sites, [at[site] for site in sites], [declared for _, declared in rows],
-            lifted=sites, reoriented=placement.collided_reoriented,
-        )
-        formed = _formed(sites, settled.cpra)
+        formed = _formed(sites, self._settled(placement, rows).cpra)
         out: dict[str, tuple[SourceKey, ...]] = {}
         for alid, group in placement.collisions.items():
             target = target_cpra(alid, group, formed)
             out[target] = (*out.get(target, ()), *group)
         return out
 
+    def _settled(
+        self, placement: RoutedPlacement, rows: Mapping[tuple[SourceKey, bool], int]
+    ) -> SettledRows:
+        """The collided ``rows`` settled; a lifted mismatch GRCh38 carries an allele of is
+        refused, naming the first Analysis that read the site (#540)."""
+        at = _collided_alids(placement)
+        sites = [site for site, _ in rows]
+        try:
+            return self.settlement.rows(
+                sites, [at[site] for site in sites], [declared for _, declared in rows],
+                lifted=sites, reoriented=placement.collided_reoriented,
+            )
+        except LiftMismatchCarriesAllele as exc:
+            raise exc.by_analysis(self.analyses, _first_reader(rows, exc.sites)) from exc
+
     def _collided_rows(
         self, wanted: AbstractSet[SourceKey], held: Sequence[tuple[bool, Sequence[ReaderBatch]]]
-    ) -> list[tuple[SourceKey, bool]]:
-        """Each collided site under each declaration a lifted source's rows read it."""
-        rows: dict[tuple[SourceKey, bool], None] = {}
-        for (lifted, batches), every_row in zip(held, self.every_row, strict=True):
+    ) -> dict[tuple[SourceKey, bool], int]:
+        """Each collided site under each declaration a lifted source's rows read it, with
+        the index of the first Analysis that read it so."""
+        rows: dict[tuple[SourceKey, bool], int] = {}
+        for index, ((lifted, batches), every_row) in enumerate(
+            zip(held, self.every_row, strict=True)
+        ):
             for batch in batches if lifted else ():
                 said = batch.declarations(every_row, "a lifted source's reader").tolist()
-                rows.update(
-                    (pair, None)
-                    for pair in zip(source_sites(batch), said, strict=True) if pair[0] in wanted
-                )
-        return list(rows)
+                for pair in zip(source_sites(batch), said, strict=True):
+                    if pair[0] in wanted:
+                        rows.setdefault(pair, index)
+        return rows
+
+
+def _collided_alids(placement: RoutedPlacement) -> dict[SourceKey, str]:
+    """Each collided site's ALID."""
+    return {site: alid for alid, group in placement.collisions.items() for site in group}
+
+
+def _first_reader(
+    rows: Mapping[tuple[SourceKey, bool], int], sites: Sequence[object]
+) -> int | None:
+    """The index of the first Analysis that read the first of ``sites``, if any did."""
+    first = sites[0] if sites else None
+    return next((index for (site, _), index in rows.items() if site == first), None)
 
 
 def _formed(sites: Sequence[SourceKey], cpras: Sequence[str | None]) -> dict[SourceKey, str]:

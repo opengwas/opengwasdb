@@ -88,7 +88,10 @@ def _source(path: Path, rows: list[tuple[object, ...]]) -> None:
         fh.write(_HEADER + "\n" + "".join("\t".join(map(str, r)) + "\n" for r in rows))
 
 
-def _build(tmp: Path, genome: Path | None, analyses: dict[str, tuple[str, list]]) -> Path:
+def _build(
+    tmp: Path, genome: Path | None, analyses: dict[str, tuple[str, list]],
+    chain: Path | None = None,
+) -> Path:
     source_dir = tmp / "source"
     source_dir.mkdir()
     lines = ["analysis_index\tanalysis_id\tfiltered_file\tsource_genome_build"]
@@ -99,7 +102,7 @@ def _build(tmp: Path, genome: Path | None, analyses: dict[str, tuple[str, list]]
     manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
     store = tmp / "ragged.opengwasdb"
     declare_scale(manifest)
-    chain = write_two_strand_chain(tmp / "two_strand.chain")
+    chain = chain or write_two_strand_chain(tmp / "two_strand.chain")
     args = [
         "build-ragged-ssf", str(manifest), str(source_dir), str(store),
         "--admission-record", str(admission_record_for(store)),
@@ -208,6 +211,26 @@ def test_a_reverse_strand_lift_is_signed_for_alt_once(
             match=r"LiftMismatchCarriesAllele\(\"Analysis 'r': source site 2:3000:C:T: 1 ",
         ):
             _build(tmp_path / "refused", genome, {"r": ("hg19", rows)})
+        # So is one of a lift collision's sites, which the collision's own settlement
+        # meets first: hg19 1:501 and 1:1001 T/C, code 10 declaring T, both lift to
+        # 1:100011, a C.
+        chain = write_two_strand_chain(tmp_path / "collided.chain")
+        with chain.open("a", encoding="utf-8") as handle:
+            for start, chain_id in ((500, 3), (1_000, 4)):
+                handle.write(
+                    f"chain 900 chr1 {STRAND_CHAIN_SIZE} + {start} {start + 1} "
+                    f"chr1 {STRAND_CHAIN_SIZE} + 100010 100011 {chain_id}\n1\n\n"
+                )
+        collided = [
+            ("1", 501, "T", "C", 0.5, 0.1, 0.2, "10"), ("1", 1_001, "T", "C", 0.5, 0.1, 0.2, "10"),
+        ]
+        (tmp_path / "collided").mkdir()
+        with pytest.raises(
+            AssertionError,
+            match=r"LiftMismatchCarriesAllele\(\"Analysis 'c': source site 1:501:T:C: 2 ",
+        ):
+            _build(tmp_path / "collided", genome, {"r": ("hg19", rows), "c": ("hg19", collided)},
+                   chain=chain)
     store = _build(tmp_path, genome, {"r": ("hg19", rows)})
     assert_values(values(store), {
         "2:999001:T:C": ("r", 2.0, 0.2), "2:998001:A:G": ("r", -3.0, 0.6),

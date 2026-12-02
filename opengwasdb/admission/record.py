@@ -40,6 +40,7 @@ from opengwasdb.admission.rules import AdmissionCounts, AnalysisRules, Reason
 
 __all__ = [
     "ADMISSION_RULES",
+    "READABLE_ADMISSION_RULES",
     "AdmissionRecord",
     "AdmissionSummary",
     "RecordIncomplete",
@@ -51,6 +52,11 @@ __all__ = [
 #: holds `admission/17`'s reasons, but admits a lifted SNV whose GRCh38 REF is its
 #: source's other allele, and counts it `lift_reference_changed`.
 ADMISSION_RULES = "admission/18"
+#: The rule sets whose reasons are this package's `Reason`s, in their positions, so a
+#: record or release under one of them reads as it was written. Only `ADMISSION_RULES` is
+#: written, and only a release under it is spliced or extended (ADR 0112); an
+#: `admission/17` release reads, and `validate` finds it must be rebuilt (#540).
+READABLE_ADMISSION_RULES = frozenset({"admission/17", ADMISSION_RULES})
 
 SUMMARY = "admission.json"
 #: The Analyses whose Trait position a lifting build could not lift (#433); written

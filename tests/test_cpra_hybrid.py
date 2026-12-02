@@ -20,6 +20,7 @@ from opengwasdb.layouts.build_manifest import read_manifest
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid import build as hybrid
 from opengwasdb.model.digests import compute_file_sha256
+from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
 from opengwasdb.variants.reference import (
     CPRA_MARKER,
     REFERENCE_FIRST_MARKER,
@@ -429,6 +430,9 @@ def mixed_extraction(tmp_path: Path) -> tuple[Path, Path, Path]:
         ("1", 1_001, "T", "C", 0.2, 0.1, 0.6),
         ("3", 55, "AA", "A", 0.2, 0.1, 0.6),
         ("3", 57, "AA", "A", 0.2, 0.1, 0.6),
+        # #540: lifted to 3:100011, a C, the source's ALT: kept with REF C, and the effect
+        # allele C is REF, so the site is re-oriented for ALT T.
+        ("3", 61, "T", "C", 0.6, 0.1, 0.25),
     ])
     native = harmonised_ssf(tmp_path / "native.tsv", [
         (("1", 5_501, "T", "C", 0.2, 0.1, 0.6), "10"),
@@ -443,11 +447,33 @@ def mixed_extraction(tmp_path: Path) -> tuple[Path, Path, Path]:
     return genome, chain, manifest
 
 
+#: The refusal of a settlement that drops the lifted 3:61 T/C (#540), whichever process
+#: settles it: the Analysis that read it, and the site as its source spells it.
+_EXTRACTION_REFUSAL = (
+    "Analysis 'lifted': source site 3:61:T:C: 1 lifted SNV(s) dropped as "
+    "lift_reference_mismatch carry an allele GRCh38 holds (first: 3:100011, alleles C/T, "
+    "GRCh38 C); such a site is kept, its REF taken from GRCh38 (spec §4.0, #540)"
+)
+
+
 @pytest.mark.parametrize(("width", "workers"), [(1.0, 1), (0.000002, 2)])
 def test_mixed_v2_extraction_matches_builder_routing_across_target_windows(
     mixed_extraction: tuple[Path, Path, Path], width: float, workers: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     genome, chain, manifest = mixed_extraction
+    # A settlement that drops the lifted SNV GRCh38 carries the ALT of is refused, by the
+    # serial run and through `ordered_map`'s pool alike, with one message.
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            "opengwasdb.variants.cpra._change_lifted_references", lambda *_args: None
+        )
+        with pytest.raises(LiftMismatchCarriesAllele) as refused:
+            extract_from_manifest(
+                manifest, manifest.with_suffix(".refused.tsv.gz"), byte_genome=genome,
+                chain_file=chain, window_size_mb=width, n_workers=workers,
+            )
+    assert str(refused.value) == _EXTRACTION_REFUSAL
     output = manifest.with_suffix(".tsv.gz")
     result = extract_from_manifest(
         manifest, output, byte_genome=genome, chain_file=chain,
@@ -456,16 +482,17 @@ def test_mixed_v2_extraction_matches_builder_routing_across_target_windows(
     assert set(result.lift_collisions) == {
         ("1:5501:T:C", "1:501:T:C", ""), ("1:5501:T:C", "1:1001:T:C", ""),
     }
-    assert (result.n_variants, result.n_source_keys) == (3, 5)
+    assert (result.n_variants, result.n_source_keys) == (4, 6)
     frozen = read_variant_reference(output, cpras=True)
     assert frozen.source_lookup == {
         ("1", 5_501, "T", "C"): "1:5501:T:C",
         ("3", 55, "AA", "A"): "3:100004:CA:C",
         ("3", 57, "AA", "A"): "3:100004:CA:C",
+        ("3", 61, "T", "C"): "3:100011:C:T",
         ("3", 100_006, "AA", "A"): "3:100004:CA:C",
         ("3", 100_009, "A", "G"): "3:100009:G:A",
     }
-    assert set(frozen.reoriented) == {("3", 100_009, "A", "G")}
+    assert set(frozen.reoriented) == {("3", 100_009, "A", "G"), ("3", 61, "T", "C")}
 
     sources = [row.source for row in read_manifest(manifest)]
     cpra = open_cpra_build(genome)

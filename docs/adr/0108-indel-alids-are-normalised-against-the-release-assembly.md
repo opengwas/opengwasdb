@@ -53,7 +53,10 @@ differ, the spec holds.
   lifted indel's REF check to them. A lifted SNV or substitution whose declared REF,
   projected, GRCh38 does not carry is dropped and counted as `lift_reference_mismatch`.
   §3's `ref_mismatch` is for a native row. *Narrowed 1 Dec 2026 for SNVs* (the note
-  below).
+  below): a lifted SNV whose GRCh38 REF is the source's other allele is kept, with REF
+  taken from GRCh38 and its statistics re-signed. A lifted SNV whose projected REF
+  disagrees with GRCh38 and whose other allele does too is still dropped, and so is
+  every lifted substitution and indel whose projected REF disagrees.
 - **`contig_not_primary`** (owner, 28 Nov). A GRCh38 source row on a contig other than
   the 25 primary ones (`chrUn_…`, alt or random) is dropped and counted under this new
   Admission reason, logged as `allele_not_reference` is, because a CPRA exists only on
@@ -85,8 +88,10 @@ such a row as a Store keeps it.
 What stays dropped as `lift_reference_mismatch`:
 
 - a lifted SNV GRCh38 carries neither allele of (about 41 an Analysis);
-- a lifted substitution or indel, whatever GRCh38 carries. The ruling names SNVs, and
-  for an indel the other allele as REF turns an insertion into a deletion.
+- a lifted substitution or indel whose projected REF disagrees with GRCh38, even where
+  GRCh38 carries its other allele. The ruling names SNVs, and for an indel the other
+  allele as REF turns an insertion into a deletion. A lifted substitution or indel whose
+  projected REF agrees is formed as before.
 
 A build refuses a `lift_reference_mismatch` SNV whose GRCh38 base is either of its
 alleles (`LiftMismatchCarriesAllele`), so a settlement that drops one again fails.

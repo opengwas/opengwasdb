@@ -268,6 +268,31 @@ def test_native_cpra_splice_restates_admission_for_current_membership(
     corrupt = tmp_path / "corrupt"
     shutil.copytree(source, corrupt)
     _refuses_bad_membership_inputs(corrupt, references, tmp_path / "unwritten")
+    older = tmp_path / "older"
+    shutil.copytree(source, older)
+    _refuses_an_earlier_rule_set(older, references, tmp_path / "unwritten-older")
+
+
+def _refuses_an_earlier_rule_set(source: Path, references: list[str], destination: Path) -> None:
+    """A Hybrid consistently built under `admission/17` reads, and validates as one to
+    rebuild, but is never spliced: the splice writes `admission/18`'s record, and the two
+    rule sets admit different rows (#540, ADR 0112)."""
+    summary = source / "admission-counts.json"
+    payload = json.loads(summary.read_text())
+    assert payload["rules"] == "admission/18", "fixture: the writer's rule set"
+    payload["rules"] = "admission/17"
+    summary.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n")
+    for component in (source, source / "dense"):
+        manifest = component / "manifest.json"
+        raw = json.loads(manifest.read_text())
+        raw["provenance"]["admission"]["rules"] = "admission/17"
+        raw["provenance"]["admission_counts_sha256"] = compute_file_sha256(summary)
+        manifest.write_text(json.dumps(raw))
+    fault = CliRunner().invoke(app, ["splice-release", str(source), str(destination),
+                                     *references, "--drop", "base-1", "--plan"])
+    assert fault.exit_code == 1
+    assert "was built under Admission rules 'admission/17', not 'admission/18'" in fault.output
+    assert not destination.exists()
 
 
 def _refuses_bad_membership_inputs(source: Path, references: list[str], destination: Path) -> None:

@@ -725,7 +725,8 @@ def _ingest_lifted(
         held, every_row = _read_held(analytes, gates)
         lifted = [a.source_build != STORE_BUILD for a in analytes]
         placement = place_held_sources(
-            list(zip(lifted, held, strict=True)), options, _targets(settled, every_row)
+            list(zip(lifted, held, strict=True)), options,
+            _targets(settled, every_row, [a.analysis_id for a in analytes]),
         )
         harvest = _Harvest()
         per_analysis: list[list[_Assoc]] = []
@@ -756,9 +757,11 @@ def _read_held(
     return [batches for batches, _ in read], [said for _, said in read]
 
 
-def _targets(settled: _Settling | None, every_row: list[bool | None]) -> CpraTargets | None:
+def _targets(
+    settled: _Settling | None, every_row: list[bool | None], analyses: list[str]
+) -> CpraTargets | None:
     """What a 0.4.0 lift settles its collisions against; None for a 0.3.0 build."""
-    return None if settled is None else CpraTargets(settled.settlement, every_row)
+    return None if settled is None else CpraTargets(settled.settlement, every_row, analyses)
 
 
 def _harvest_for(

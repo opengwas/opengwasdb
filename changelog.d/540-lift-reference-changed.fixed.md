@@ -17,9 +17,14 @@
   `duplicate_conflicting`, so the count can exceed the cells stored. An `admission/17`
   record has no such count and reads back as unrecorded, never as 0; no `admission/18`
   summary is written from its parts, and a Hybrid checkpoint holding them (format 9) is
-  refused at resume (checkpoint format 10): start the build again.
+  refused at resume (checkpoint format 10): start the build again. An `admission/17`
+  Hybrid's shared counts are read against the rule set it records, so it is consistent,
+  but `splice-release` refuses it, as a source or an addition: a splice writes
+  `admission/18`'s record and never mixes the two.
 - **`validate` fails a 0.4.0 release built under `admission/17`**
   (`manifest.lift_reference_changed`, spec §20.0a): it dropped every such SNV, 25,067
   rows over OGS-00009's two UK Biobank Analyses. A build also refuses a
   `lift_reference_mismatch` SNV whose GRCh38 base is either allele
-  (`LiftMismatchCarriesAllele`), naming the Analysis and the site as its source spells it.
+  (`LiftMismatchCarriesAllele`), naming the Analysis and the site as its source spells it:
+  in Dense VCF, Hybrid and Ragged builds, a Ragged lift collision's settlement, and
+  `extract-variant-reference`, whose parallel workers return the refusal whole.

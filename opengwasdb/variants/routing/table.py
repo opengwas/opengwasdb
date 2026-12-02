@@ -669,8 +669,9 @@ class RouteTable:
         else:
             matched, place = self._keys.find(self._keys.codec.encode(chroms, poss, refs, alts))
             if self._verdicts is not None:
-                matched &= self._admitted(batch, matched, place)
-                collected.n_reference_changed += self._reference_changed(batch, matched, place)
+                admitted, changed = self._admitted(batch, matched, place)
+                matched &= admitted
+                collected.n_reference_changed += changed
             position = place[matched]
         z = batch.z.astype(np.float32)
         se = batch.se.astype(np.float32)
@@ -714,8 +715,10 @@ class RouteTable:
 
     def _admitted(
         self, batch: AssociationBatch, matched: np.ndarray, place: np.ndarray
-    ) -> np.ndarray:
-        """The matched rows whose own declaration admits the site their key routes (#517).
+    ) -> tuple[np.ndarray, int]:
+        """The matched rows whose own declaration admits the site their key routes (#517),
+        and how many of them are declared rows of a site whose REF was taken from GRCh38
+        (`CHANGED`, #540): the rows a build counts `lift_reference_changed`.
         A row its declaration drops is left unmatched, to be counted under its own
         reason; a row whose reader does not say its declaration, or whose declaration
         Pass 1 never read at its site, is refused: no row takes another's verdict."""
@@ -737,18 +740,8 @@ class RouteTable:
             )
         kept = matched.copy()
         kept[at[~admits]] = False
-        return kept
-
-    def _reference_changed(
-        self, batch: AssociationBatch, matched: np.ndarray, place: np.ndarray
-    ) -> int:
-        """How many admitted rows are declared rows of a site whose REF was taken from
-        GRCh38 (`CHANGED`, #540): the rows a build counts `lift_reference_changed`."""
-        if self._verdicts is None:
-            return 0
-        at = np.flatnonzero(matched)
-        declared = np.asarray(batch.declared, dtype=bool)[at]
-        return int(np.count_nonzero(declared & ((self._verdicts[place[at]] & CHANGED) != 0)))
+        changed = admits & (said == ADMITS[True]) & ((verdict & CHANGED) != 0)
+        return kept, int(np.count_nonzero(changed))
 
 
 def _verdict_column(
