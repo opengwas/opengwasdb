@@ -242,7 +242,11 @@ from opengwasdb.variants import CanonicalVariant, write_variant_axis
 from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, sorted_alids
 from opengwasdb.variants.cpra import require_axis_cpras
 from opengwasdb.variants.dbsnp import DbsnpError
-from opengwasdb.variants.dbsnp_build import BuildDbsnp, dbsnp_input_paths
+from opengwasdb.variants.dbsnp_build import (
+    BuildDbsnp,
+    dbsnp_input_digests,
+    dbsnp_input_identities,
+)
 from opengwasdb.variants.reference import iter_reference_alids, require_reference_version
 from opengwasdb.variants.routing import (
     FromReference,
@@ -3439,10 +3443,7 @@ def _checked_build_options(options: _BuildOptions) -> _BuildOptions:
             options.dbsnp, sequence_digest=cpra.digest,
             source_provenance=None if target is None else target.provenance,
         )
-        digests = {} if target is None else {
-            name: str(input_identity(path)["sha256"])
-            for name, path in dbsnp_input_paths(options.dbsnp).items()
-        }
+        digests = {} if target is None else dbsnp_input_digests(dbsnp_input.table)
     except BaseException:
         cpra.genome.close()
         raise
@@ -3989,8 +3990,13 @@ def _require_unchanged_inputs(params: Mapping[str, Any]) -> None:
     edited or a reference rewritten between the two runs would have the resumed
     phases finish a store the first run's measured values no longer describe.
     """
-    for name, identity in sorted(params.get("inputs", {}).items()):
-        if input_identity(identity["path"]) != identity:
+    recorded = params.get("inputs", {})
+    # The table's files are identified by its receipt, checked once (#536), not hashed.
+    table = (dbsnp_input_identities(params["dbsnp"])
+             if any(name.startswith("dbsnp/") for name in recorded) else {})
+    for name, identity in sorted(recorded.items()):
+        current = table.get(name) if name.startswith("dbsnp/") else input_identity(identity["path"])
+        if current != identity:
             raise ValueError(
                 f"The checkpoint at {params['output_path']} was built from a different "
                 f"{name} ({identity['path']}), which has changed since. Resume it only "
@@ -4070,7 +4076,11 @@ def _build_params(
         "source_assembly": defaults.source_assembly,
         "column_map": _column_map_param(defaults.column_map),
         **_increment_params(options.increment_of),
-        "inputs": input_identities(_input_paths(manifest_path, options), options.input_identity),
+        "inputs": {
+            **input_identities(_input_paths(manifest_path, options), options.input_identity),
+            # The table's files are identified by what derivation recorded (#536), not hashed.
+            **({} if options.dbsnp is None else dbsnp_input_identities(options.dbsnp)),
+        },
     }
 
 
@@ -4096,7 +4106,6 @@ def _input_paths(
         "byte_genome_sidecar": (
             None if options.byte_genome is None else sidecar_path(options.byte_genome)
         ),
-        **({} if options.dbsnp is None else dbsnp_input_paths(options.dbsnp)),
     }
 
 

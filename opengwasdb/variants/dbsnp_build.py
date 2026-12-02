@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +14,7 @@ from typing import Any, NamedTuple
 import numpy as np
 import numpy.typing as npt
 
+from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.variants import dbsnp
 from opengwasdb.variants.rsid_files import RSID_ALIAS_FILES, RSID_INDEX_FILES
 
@@ -22,6 +26,59 @@ def dbsnp_input_paths(path: str | Path) -> dict[str, Path]:
     root = Path(path)
     names = (dbsnp.PROVENANCE, *dbsnp.TABLE_DTYPES, dbsnp.DISPUTES)
     return {f"dbsnp/{name}": root / name for name in names}
+
+
+def dbsnp_input_identities(path: str | Path) -> dict[str, dict[str, Any]]:
+    """Each consumed file's identity (path, size, mtime in ns, SHA-256), the shape a
+    checkpoint records an input in. The one place that reads the table's receipt or
+    hashes a consumed file (#536); completion, Hybrid and Increment checkpoints, their
+    resume and a splice all come here.
+
+    The provenance is read once. A table with ``order_verified`` has every file's size and
+    mtime compared with that same receipt, refusing and naming the file and what differs on
+    the first difference, and only then are the receipt's SHA-256s returned: the 19 GB are
+    not read. ``provenance.json`` itself is hashed from the bytes read. A table without
+    ``order_verified`` is hashed in full, with a warning."""
+    root = Path(path)
+    raw = (root / dbsnp.PROVENANCE).read_bytes()
+    provenance_stat = (root / dbsnp.PROVENANCE).stat()
+    try:
+        provenance = json.loads(raw)
+    except ValueError as exc:
+        raise dbsnp.UnreadableDbsnpRsids(f"{root}: no readable {dbsnp.PROVENANCE}: {exc}") from exc
+    verified = isinstance(provenance, dict) and dbsnp.ORDER_VERIFIED in provenance
+    if verified:
+        # Each file is statted once, by the comparison, and the receipt's own values are
+        # what is returned: a file that changes after it matched is not seen again.
+        problems = dbsnp.receipt_problems(root, provenance, strict=True)
+        if problems:
+            raise dbsnp.receipt_refusal(root, problems)
+    else:
+        warnings.warn(
+            f"{root}: this dbSNP table records no order_verified, so every consumed file is "
+            "hashed in full. Derive it again with this engine (derive-dbsnp-rsids)",
+            stacklevel=2,
+        )
+    identities: dict[str, dict[str, Any]] = {}
+    for name, file in dbsnp_input_paths(root).items():
+        if file.name == dbsnp.PROVENANCE:
+            size, mtime_ns, sha256 = (provenance_stat.st_size, provenance_stat.st_mtime_ns,
+                                      hashlib.sha256(raw).hexdigest())
+        elif verified:
+            recorded = provenance["outputs"][file.name]
+            size, mtime_ns, sha256 = recorded["bytes"], recorded["mtime_ns"], recorded["sha256"]
+        else:
+            stat = file.stat()
+            size, mtime_ns, sha256 = stat.st_size, stat.st_mtime_ns, compute_file_sha256(file)
+        identities[name] = {"path": str(file), "size": size, "mtime_ns": mtime_ns,
+                            "sha256": sha256}
+    return identities
+
+
+def dbsnp_input_digests(table: dbsnp.DbsnpRsids) -> dict[str, str]:
+    """The SHA-256 of each file the writer joins, by `dbsnp_input_identities`."""
+    return {name: str(identity["sha256"])
+            for name, identity in dbsnp_input_identities(table.path).items()}
 
 
 def _object(value: Any, label: str, path: Path) -> Mapping[str, Any]:
