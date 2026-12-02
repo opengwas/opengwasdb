@@ -777,6 +777,25 @@ def test_a_dispute_is_spelt_by_format_cpra(
 
 # --- where dbSNP places an rsid (#543) ----------------------------------------------------
 
+
+def test_an_alias_of_a_name_a_dispute_dropped_is_dbsnps_only_to_the_rule_that_drops() -> None:
+    """`NamesAt.is_dbsnps`, which #542 keeps a row by and #543 drops one by. At the disputed
+    1:15:G:T (rs20 chosen, rs21 and rs25 dropped), with rs300 merged into rs21 and rs400 into
+    rs20: each rule takes the chosen rsid, a listed one and an alias of the chosen; only
+    #543's takes an alias of a dropped name, so each errs towards keeping its row."""
+    at = dbsnp.NamesAt(
+        ["1:15:G:T", "1:4:C:A"],
+        dbsnp.RsidLookup(np.array([20, 0], dtype=np.uint32), np.array([True, False]),
+                         np.array([True, False])),
+        {300: 21, 400: 20},
+        {"1:15:G:T": frozenset({20, 21, 25})},
+    )
+    for number, kept, dropped in ((20, True, True), (25, True, True), (400, True, True),
+                                  (300, False, True), (99, False, False)):
+        assert at.is_dbsnps(0, number, alias_of_listed=False) is kept, number
+        assert at.is_dbsnps(0, number, alias_of_listed=True) is dropped, number
+    assert not at.is_dbsnps(1, 20, alias_of_listed=True)  # a CPRA dbSNP does not name
+
 #: Where the fixture's table places each rsid, as (contig code, position), from the records
 #: above: the CPRAs it names by the rsid, and those a dispute lists it at (ADR 0110 §1).
 PLACED = {

@@ -59,7 +59,7 @@ import warnings
 import zlib
 from array import array
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -828,6 +828,35 @@ class RsidLookup:
     disputed: npt.NDArray[np.bool_]
 
 
+@dataclass(frozen=True)
+class NamesAt:
+    """`DbsnpRsids.names_at`'s answer: dbSNP's name for each CPRA asked (``found``), the
+    rsid each asked rsid was merged into (``merged``, none for one never merged), and the
+    rsids each disputed CPRA's dispute lists (``listed``)."""
+
+    cpras: Sequence[str]
+    found: RsidLookup
+    merged: Mapping[int, int]
+    listed: Mapping[str, frozenset[int]]
+
+    def current(self, number: int) -> int:
+        """``number``'s current rsid: the one it was merged into, else itself."""
+        return self.merged.get(number, number)
+
+    def is_dbsnps(self, i: int, number: int, *, alias_of_listed: bool) -> bool:
+        """Whether ``number`` is dbSNP's for the ``i``-th CPRA asked (ADR 0110 §1): the
+        rsid dbSNP names it by, one merged into that, or one its dispute lists there. With
+        ``alias_of_listed``, one merged into a listed rsid is too; a rule that keeps a row
+        only on dbSNP's word (#542) asks without it, one that drops a row only on it (#543)
+        with it."""
+        if not self.found.named[i]:
+            return False
+        if int(self.found.rsid[i]) in (number, self.current(number)):
+            return True
+        listed = self.listed.get(self.cpras[i], frozenset())
+        return number in listed or (alias_of_listed and self.current(number) in listed)
+
+
 #: Each key a verified table's receipt holds for every file, and its JSON type (#536).
 RECEIPT_KEYS: Final[tuple[tuple[str, type], ...]] = (("bytes", int), ("mtime_ns", int),
                                                      ("sha256", str))
@@ -1096,6 +1125,15 @@ class DbsnpRsids:
         hit = np.asarray(merged[at]).astype(np.int64) == wanted
         current = np.asarray(self.merged_current_rsid[at[hit]]).astype(np.int64)
         return dict(zip(wanted[hit].tolist(), current.tolist(), strict=True))
+
+    def names_at(self, cpras: Sequence[str], rsids: Iterable[int]) -> NamesAt:
+        """What dbSNP says of ``cpras`` and ``rsids`` at once (`NamesAt`): each CPRA looked
+        up exactly (`lookup`), each rsid's merge (`merged_into`), and each disputed CPRA's
+        listed rsids (`listed_at`)."""
+        found = self.lookup(cpras)
+        listed = {cpras[i]: self.listed_at(cpras[i])
+                  for i in np.flatnonzero(found.disputed).tolist()}
+        return NamesAt(cpras, found, self.merged_into(rsids), listed)
 
     def listed_at(self, cpra: str) -> frozenset[int]:
         """Every rsid `disputes.tsv.gz` lists at ``cpra``, the one chosen and those dropped
