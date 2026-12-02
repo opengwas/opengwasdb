@@ -791,6 +791,16 @@ class TestPanelArtifacts:
         np.testing.assert_array_equal(vectors, expected_vectors)
 
 
+    @pytest.mark.parametrize("table", [True, False], ids=["table", "no_table"])
+    def test_a_block_with_no_ld_file_is_no_block(self, tmp_path, table):
+        """Neither an eigendecomposition nor an LD matrix: a block keyed on read is None, as
+        before the native header probe, whether or not its table is there."""
+        tsv = self._block(tmp_path, "blk", write_matrix=False, write_npz=False)
+        assert tsv.exists() and [path.name for path in tsv.parent.iterdir()] == ["blk.tsv"]
+        if not table:
+            tsv.unlink()
+        assert load_block(tsv) is None
+
     def test_under_resolved_block_warns_and_returns_stored(self, tmp_path, caplog):
         """A stored component count too small for the requested variance must be
         surfaced — silently returning fewer components degrades imputation with no

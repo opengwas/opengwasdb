@@ -61,9 +61,14 @@ panel is written (#526, Principles).
    header-only archive) changes the panel digest, and the 0.4.0 recipes pin that digest
    (opengwas/opengwasdb-stores#576); completion refuses a panel whose digest is not the pinned
    one, so the gate does not re-derive an archive's content beyond the declared contract.
-   The gate returns the inventory it verified (`OpenedPanel`): the root, resolved once, the
-   ancestry asked for (a link to a directory of another name is still that ancestry's panel),
-   the directory it resolved to, the digest and the verified manifest. `load_block` loads a
+   The gate reads the manifest whole on every open, parses those bytes and records their hash in
+   the digest; nothing of it is cached. It compares the genome once per join, and returns the
+   inventory it verified (`OpenedPanel`), which carries that result: the root, resolved once,
+   the ancestry asked for (a link to a directory of another name is still that ancestry's
+   panel), the digest and the verified manifest. A native panel's chromosomes and blocks are
+   the ones that manifest declares (`panel_tables`, `panel_chromosomes`), never what the
+   directory holds by then, and are given only for the ancestry and root the gate opened; a
+   declared file missing when it loads is refused. `load_block` loads a
    native block only with that inventory, which every production caller passes (Dense's and
    Ragged's planners and workers, `cpra_blocks`, the observed-view check); a native table,
    known from its header or its panel's manifest before it is parsed, is refused to a caller
@@ -73,7 +78,9 @@ panel is written (#526, Principles).
    per-process cache of gate results. A block whose truncation needs more components than it
    stores is refused. A Hybrid Increment's preflight binds the panel's inputs and gates it once
    under them (`bound_cpra_panel`); its Dense Component reads under that same binding with that
-   inventory, so retargeting the caller's path between the two reads nothing else. A block is
+   inventory, so retargeting the caller's path between the two reads nothing else: a link at
+   the panel's root was resolved by the gate, and through one at its ancestry the files the
+   inventory names are gone, so the run is refused. A block is
    read as written: no flip, no complement, no
    `no_reference`. A block whose eigenvectors cannot be read when it is completed is refused,
    never warned of and skipped. *Revised (2 Dec 2026, second review):* the loader had refused malformed panels
@@ -85,7 +92,11 @@ panel is written (#526, Principles).
    cached per process by the manifest's stamp, so an archive swapped after the gate was read
    unchecked, and a direct load of a native table whose manifest and archive were both gone
    returned no block; the cache is gone, loads hash what they open, and a native load needs the
-   gate's inventory.
+   gate's inventory. *Revised (2 Dec 2026, 535c review):* the manifest itself was still cached by
+   its stamp, so a same-size edit with its mtime kept was read stale; blocks were listed from the
+   live directory, so a deleted table was passed over; another ancestry's inventory loaded its
+   blocks; and the genome was compared at every block load. The manifest is read per open, the
+   blocks are the manifest's, the ancestry is checked against the inventory, and the genome once.
 3. **The join.** Dense and Ragged completion's union and source reads were already keyed by CPRA
    (Dense's `_source_rows_by_cpra` searches the Store's sorted CPRA sidecar; Ragged's
    `_block_source_keys` looks CPRAs up by key), so they take the panel's keys unchanged

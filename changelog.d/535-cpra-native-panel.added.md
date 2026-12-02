@@ -28,8 +28,11 @@
   first. A panel with no manifest is refused, before hashing, if any of its tables is in the
   native format. A native block loads only with the inventory the gate verified, every production
   caller passing it; without it a native table, known from its header before it is parsed, is
-  refused, never skipped. Each file a load opens is hashed as it is read against the verified
-  manifest, so a file swapped after the gate is refused; a panel named through a linked ancestry
+  refused, never skipped. Its chromosomes and blocks are the ones the verified manifest declares,
+  so one deleted after the gate is refused when it loads, and they are given only for the
+  ancestry the gate opened. The manifest is read on every open, never cached, and the genome is
+  compared once per join, by the gate. Each file a load opens is hashed as it is read against the
+  verified manifest, so a file swapped after the gate is refused; a panel named through a linked ancestry
   directory, or by a relative path, is read as named. A Hybrid Increment's preflight gates the
   panel once under its bound inputs, and its Dense Component reads that same panel. Rows are read as written, with
   no row flipped and none unplaced, and a block whose eigenvectors cannot be read, or cannot reach
@@ -40,5 +43,6 @@
   `validate` gains `completion.ld_panel_genome`: a CPRA-native completion must record its five
   panel fields and all three, each source with its digest, with the release's own genome digest.
   ogquery's `GenotypeReader` gains `dosages` and `chromosome_iids`, and its `adjusted_dosages`
-  refuses a store before 0.3.0. Panels keyed on read (ADR 0111 §6) complete as
-  before.
+  refuses a store before 0.3.0: pinned by git, temporarily, to ogquery `14ea559`, on #538's
+  reader (`>=0.10.1.dev0,<0.11`), until it is released. Panels keyed on read (ADR 0111 §6)
+  complete as before.

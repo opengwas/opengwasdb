@@ -3303,7 +3303,9 @@ place a panel's digest (§12.1) is computed, for a completion, a Hybrid Incremen
   hashed;
 - it MUST refuse the panel when its `ancestry` is not the one asked for, and when its
   `sequence_digest` is not the completion's Byte Genome's, naming both, before any block file is
-  read or hashed, and MUST refuse it to a 0.3 completion;
+  read or hashed, and MUST refuse it to a 0.3 completion. It reads `cpra_panel.json` whole on
+  every open and parses and hashes those same bytes, never a cached copy; the genome is compared
+  once per join, here, and the inventory it returns carries the result;
 - it MUST refuse the panel when its input files (§12.1) are not exactly the files
   `cpra_panel.json` records, or one's size or SHA-256 is not the one recorded, naming the first
   that differs; the digest it records is computed from the same hashes;
@@ -3315,7 +3317,10 @@ place a panel's digest (§12.1) is computed, for a completion, a Hybrid Incremen
   contract and no further: it does not re-derive the archive's content (an eigenpair order, say),
   as the panel's digest, which a 0.4.0 recipe pins, changes with any rewrite of the manifest;
 - a block MUST be loaded only with the inventory the gate verified, its root resolved once and
-  its ancestry the one asked for, whatever a linked directory is named; a block table in this
+  its ancestry the one asked for, whatever a linked directory is named, and MUST be refused when
+  asked for as another ancestry's or under another root. The chromosomes and blocks read are
+  those the verified `cpra_panel.json` declares, never the directory's at the time, and a
+  declared file missing when it loads MUST be refused, never skipped; a block table in this
   format, known from its header or its panel's `cpra_panel.json` before it is parsed, MUST be
   refused, never skipped, to a reader that holds none. Each file a load opens MUST be hashed as
   it is read and refused unless its size and SHA-256 are the ones the verified manifest records,

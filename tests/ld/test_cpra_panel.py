@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -226,19 +227,46 @@ def test_the_generated_panel_loads_with_no_row_flipped_or_unplaced(
     assert block.eaf_for_a1() is block.oriented_eaf
 
 
+def _manifest_edited_in_place(root: Path, recorded: str) -> None:
+    """The reviewer's edit: the manifest's genome rewritten to ``recorded`` in place, of the same
+    size, its inode kept and its mtime put back, so its stat stamp is the one it had."""
+    path = root / "EUR" / "cpra_panel.json"
+    before = path.stat()
+    data = path.read_bytes()
+    held = json.loads(data)["cpra_panel"]["sequence_digest"]
+    assert data.count(held.encode()) == 1 and len(recorded) == len(held) != 0
+    path.write_bytes(data.replace(held.encode(), recorded.encode()))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = path.stat()
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_ino, before.st_size, before.st_mtime_ns
+    )
+
+
+@pytest.mark.parametrize("how", ["another_genome", "manifest_edited_in_place"])
 def test_a_panel_on_another_genome_is_refused_at_open_naming_both_digests(
-    generated: tuple[Path, GeneratedPanel], tmp_path: Path
+    generated: tuple[Path, GeneratedPanel], tmp_path: Path, how: str
 ) -> None:
+    """The gate is given another genome than the panel's (`another_genome`), or the panel's
+    own after the panel was opened once and its manifest's genome rewritten in place with its
+    stat stamp kept (`manifest_edited_in_place`): the gate reads the manifest as it is now,
+    never as it was when last opened, and refuses it."""
     from opengwasdb.completion.ld_panel import PanelGenomeMismatch
 
     root, made = generated
-    panel_digest = made.provenance["sequence_digest"]
+    recorded = made.provenance["sequence_digest"]
     other = panel_genome.with_base((testdata.panel().pgen,), "21", 1, "A", tmp_path / "g.bytes")
+    if how == "manifest_edited_in_place":
+        root, other = _copy(generated, tmp_path), panel_genome.genome_for((testdata.panel().pgen,))
+        with ByteGenome.open(other) as genome:
+            open_cpra_panel(root, "EUR", genome)
+        recorded = "f" * 64
+        _manifest_edited_in_place(root, recorded)
     with ByteGenome.open(other) as genome:
-        assert genome.digest() != panel_digest
+        assert genome.digest() != recorded
         with pytest.raises(PanelGenomeMismatch) as refused:
             open_cpra_panel(root, "EUR", genome)
-    assert panel_digest in str(refused.value) and genome.digest() in str(refused.value)
+    assert recorded in str(refused.value) and genome.digest() in str(refused.value)
 
 
 def test_a_cpra_native_panel_is_refused_to_a_0_3_completion(
@@ -434,14 +462,23 @@ def test_a_manifest_block_without_its_files_or_variance_is_refused(
         open_cpra_panel(root, "EUR", genome)
 
 
+@pytest.mark.parametrize("given", ["gate", "inventory"])
 def test_a_panel_is_refused_for_another_ancestry_than_its_own(
-    generated: tuple[Path, GeneratedPanel], tmp_path: Path
+    generated: tuple[Path, GeneratedPanel], tmp_path: Path, given: str
 ) -> None:
-    """EUR's panel, its directory renamed AFR, every file as its manifest records it."""
+    """EUR's panel read as AFR's: its directory renamed AFR, every file as its manifest records
+    it, given to the gate (`gate`); or AFR a link to EUR, and AFR's blocks asked for with the
+    inventory the gate verified for EUR (`inventory`, the reviewer's)."""
+    from opengwasdb.completion.ld_panel import list_all_blocks
+
     root = _copy(generated, tmp_path)
-    (root / "EUR").rename(root / "AFR")
     with panel_genome_handle() as genome, pytest.raises(CpraPanelError) as refused:
-        open_cpra_panel(root, "AFR", genome)
+        if given == "gate":
+            (root / "EUR").rename(root / "AFR")
+            open_cpra_panel(root, "AFR", genome)
+        (root / "AFR").symlink_to(root / "EUR", target_is_directory=True)
+        opened = open_cpra_panel(root, "EUR", genome)
+        list_all_blocks(root, "AFR", "22", genome=genome, panel=opened)
     assert "'EUR'" in str(refused.value) and "'AFR'" in str(refused.value)
 
 
@@ -451,11 +488,21 @@ def _zero_vectors(stem: Path) -> None:
     _rewrite_archive(stem, lambda a: a.update(vectors=np.zeros_like(a["vectors"])))
 
 
-#: Each archive broken in place after the gate, its manifest untouched.
+#: Each block file broken in place after the gate, its manifest untouched: the file the
+#: refusal names, and why.
 SWAPS = {
-    "one_vector": _one_vector,
-    "replaced_sidecar": lambda stem: _rewrite_archive(stem, _replace_sidecar),
-    "zeroed_vectors": _zero_vectors,
+    "one_vector": (_one_vector, ".ldeig.npz", "SHA-256"),
+    "replaced_sidecar": (
+        lambda stem: _rewrite_archive(stem, _replace_sidecar), ".ldeig.npz", "SHA-256"
+    ),
+    "zeroed_vectors": (_zero_vectors, ".ldeig.npz", "SHA-256"),
+    # The reviewer's: the panel's only table deleted, so the live directory holds no block.
+    "deleted_table": (lambda stem: stem.with_suffix(".tsv").unlink(), ".tsv", "missing"),
+    "deleted_archive": (
+        lambda stem: stem.with_suffix(".ldeig.npz").unlink(), ".ldeig.npz", "missing"
+    ),
+    # Its chromosome's directory deleted: the chromosomes read are the manifest's too.
+    "deleted_chromosome": (lambda stem: shutil.rmtree(stem.parent), ".tsv", "missing"),
 }
 
 
@@ -463,20 +510,27 @@ SWAPS = {
 def test_a_block_broken_after_the_gate_is_refused_when_it_is_loaded(
     generated: tuple[Path, GeneratedPanel], tmp_path: Path, fault: str
 ) -> None:
-    """The panel passes the gate, then its block's archive is replaced, the manifest untouched:
-    the load hashes the bytes it opens against the manifest the gate verified, and refuses them,
+    """The panel passes the gate, then a block file is replaced or deleted, the manifest
+    untouched: the blocks are the ones the manifest the gate verified declares, and the load
+    hashes the bytes it opens against it, refusing a file it lacks or one with other bytes,
     though a zeroed archive of the declared shape holds to the block's declared contract."""
-    from opengwasdb.completion.ld_panel import list_all_blocks, load_ld_eigenvectors
+    from opengwasdb.completion.ld_panel import (
+        list_all_blocks,
+        load_ld_eigenvectors,
+        panel_chromosomes,
+    )
 
     root = _copy(generated, tmp_path)
+    breaks, named, why = SWAPS[fault]
     with panel_genome_handle() as genome:
         opened = open_cpra_panel(root, "EUR", genome)
-        SWAPS[fault](_stem(root))
+        breaks(_stem(root))
         with pytest.raises(CpraPanelError) as refused:
-            (block,) = list_all_blocks(root, "EUR", "22", genome=genome, panel=opened)
-            load_ld_eigenvectors(block, 0.9)
-    assert "20000000-20061000.ldeig.npz" in str(refused.value)
-    assert "SHA-256" in str(refused.value)
+            for chrom in panel_chromosomes(root, "EUR", opened):
+                for block in list_all_blocks(root, "EUR", chrom, genome=genome, panel=opened):
+                    load_ld_eigenvectors(block, 0.9)
+    assert f"20000000-20061000{named}" in str(refused.value)
+    assert why in str(refused.value)
 
 
 @pytest.mark.parametrize("fault", ["intact", "no_provenance", "no_provenance_no_archive"])
@@ -503,20 +557,22 @@ def test_a_native_table_loads_only_with_the_inventory_the_gate_verified(
         ld_panel.load_block(_stem(root).with_suffix(".tsv"), genome=genome)
 
 
-def test_a_block_loaded_on_another_genome_than_its_inventory_s_is_refused(
-    generated: tuple[Path, GeneratedPanel], tmp_path: Path
+def test_a_join_compares_the_panel_s_genome_once(
+    generated: tuple[Path, GeneratedPanel],
 ) -> None:
-    """The inventory the gate verified on the panel's genome, a load keyed by another: the
-    genome is refused, naming both, as the gate refuses it."""
-    from opengwasdb.completion.ld_panel import PanelGenomeMismatch, load_block
+    """A completion's join: the identity it records (`PanelIdentity.read`, through the gate),
+    then every block loaded with the inventory the gate verified. The genome's digest is
+    compared once, by the gate; the inventory carries the result (#526: one check per join)."""
+    from opengwasdb.completion.ld_panel import PanelIdentity, PanelSource, list_all_blocks
 
-    root = _copy(generated, tmp_path)
-    with panel_genome_handle() as genome:
-        opened = open_cpra_panel(root, "EUR", genome)
-    other = panel_genome.with_base((testdata.panel().pgen,), "21", 1, "A", tmp_path / "g.bytes")
-    with ByteGenome.open(other) as genome, pytest.raises(PanelGenomeMismatch) as refused:
-        load_block(_stem(root).with_suffix(".tsv"), genome=genome, panel=opened)
-    assert genome.digest() in str(refused.value)
+    root, _made = generated
+    compared: list[str] = []
+    with panel_genome_handle() as handle:
+        genome: Any = SimpleNamespace(digest=lambda: compared.append("") or handle.digest())
+        identity = PanelIdentity.read(PanelSource(root, "EUR"), genome=genome)
+        blocks = list_all_blocks(root, "EUR", "22", genome=genome, panel=identity.opened)
+    assert len(blocks) == 1 and identity.opened is not None
+    assert len(compared) == 1
 
 
 def test_a_native_panel_without_its_manifest_is_refused_before_any_file_is_hashed(

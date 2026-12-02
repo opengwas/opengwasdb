@@ -80,6 +80,7 @@ from opengwasdb.completion.ld_panel import (
     check_panel_has_chromosomes,
     list_all_blocks,
     open_panel_indel_reference,
+    panel_chromosomes,
     panel_key_variant,
 )
 from opengwasdb.completion.manifest import (
@@ -140,7 +141,7 @@ from opengwasdb.model.analyses import (
     read_analysis_records,
     reset_top_hit_counts,
 )
-from opengwasdb.model.ld_panel_files import PanelInputs, bound_panel_inputs, list_chromosomes
+from opengwasdb.model.ld_panel_files import PanelInputs, bound_panel_inputs
 from opengwasdb.store.arrays import SE_EXACT, compressor, create_array
 from opengwasdb.store.open import (
     OpenGWASDBStore,
@@ -649,7 +650,7 @@ def _blocks_by_chromosome(
     ld_dir: Path, ancestry: str, prepared: _CpraPanel | None,
     indel_reference: PanelIndelReference | None, opened: OpenedPanel | None,
 ) -> Iterator[list[LDBlock]]:
-    for chrom in list_chromosomes(ld_dir, ancestry):
+    for chrom in panel_chromosomes(ld_dir, ancestry, opened):
         if prepared is None:
             yield list_all_blocks(ld_dir, ancestry, chrom, panel=opened)
         else:

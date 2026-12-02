@@ -45,10 +45,10 @@ from opengwasdb.completion.ld_panel import (
     PanelIndelReference,
     list_all_blocks,
     open_panel_indel_reference,
+    panel_chromosomes,
 )
 from opengwasdb.completion.prepared_panel import cpra_blocks
 from opengwasdb.model.analyses import Analysis
-from opengwasdb.model.ld_panel_files import list_chromosomes
 from opengwasdb.model.regions import (
     REGION_KINDS,
     REGIONS_FILE,
@@ -270,25 +270,27 @@ def region_blocks(
     A CPRA-native block loads from ``panel``, the inventory the gate verified (`load_block`).
     """
     if genome is None:
-        return _region_blocks(regions, ld_dir, ancestry, lambda chrom: list_all_blocks(
-            ld_dir, ancestry, chrom, panel=panel,
+        return _region_blocks(regions, panel_chromosomes(ld_dir, ancestry, panel), (
+            lambda chrom: list_all_blocks(ld_dir, ancestry, chrom, panel=panel)
         ))
     reference = (
         open_panel_indel_reference(Path(ld_dir) / ancestry)
         if indel_reference is None else nullcontext(indel_reference)
     )
     with reference as indels:
-        return _region_blocks(regions, ld_dir, ancestry, lambda chrom: cpra_blocks(
-            prepared_dir, Path(ld_dir), ancestry, chrom, genome, indel_reference=indels,
-            panel=panel,
+        return _region_blocks(regions, panel_chromosomes(ld_dir, ancestry, panel), (
+            lambda chrom: cpra_blocks(
+                prepared_dir, Path(ld_dir), ancestry, chrom, genome, indel_reference=indels,
+                panel=panel,
+            )
         ))
 
 
 def _region_blocks(
-    regions: Mapping[int, Sequence[Region]], ld_dir: str | Path, ancestry: str,
+    regions: Mapping[int, Sequence[Region]], chromosomes: list[str],
     read_blocks: Callable[[str], Iterable[LDBlock]],
 ) -> RegionBlocks:
-    directory = {normalise_chromosome(c): c for c in list_chromosomes(ld_dir, ancestry)}
+    directory = {normalise_chromosome(c): c for c in chromosomes}
     found: dict[int, list[LDBlock]] = defaultdict(list)
     uncovered: list[Region] = []
     for chromosome, by_analysis in _by_chromosome(regions):
