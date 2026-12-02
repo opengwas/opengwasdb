@@ -142,7 +142,10 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    floors. Every mask index and count, a chromosome's males and females (or null) and its far
    and partner code floors, in reader and validation alike, is a whole number, and an index in
    range (ogquery's `mask_index` and `whole_number`): a reference of −1, an n of 264.5, females
-   of `false` or a floor of 144.5 is refused, never read by Python's indexing or `int()`. `genotypes.masks` validates the masks, the chromosomes' n, t_far and floors, Y's
+   of `false` or a floor of 144.5 is refused, never read by Python's indexing or `int()`; so
+   is a fileset's subset index outside its psam's samples or an order that is no permutation
+   of its subset (ogquery's `fileset_indexes`, at open and in validation; review 538c round
+   2). `genotypes.masks` validates the masks, the chromosomes' n, t_far and floors, Y's
    females (0), the axis's fileset against its psam's own order, the fileset selections against
    the axis (IIDs and order), and each chromosome's rows against its mask; and, against the
    sources, Y's mask against the psams' males and MT's against its calls (a sample with no

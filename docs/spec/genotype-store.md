@@ -124,7 +124,10 @@ canonical shared data. `genotypes.provenance` checks the genotype envelope,
 finite projections, positive finite norms, A1 signs, each mask's basis orthonormal and
 nonnegative row/in-range fileset mappings. From 0.3.0, `genotypes.masks` checks the sample
 masks: every mask index, count and position, and each chromosome's males and females (or null)
-and code floors, is a whole number, and every index in range; each
+and code floors, is a whole number, and every index in range; each fileset's subset indexes
+are whole numbers below its psam's `samples`, ascending and distinct, and its order a
+permutation of the subset's positions, judged before any is used (ogquery's
+`fileset_indexes`, which the reader's open asks too); each
 mask's samples are distinct ascending positions of the axis, n of them, its basis rows follow
 the previous mask's, and one mask is the whole axis
 (`panel.samples_sha256`); every fileset holding X, Y or MT by its pinned pvar's CHROM labels

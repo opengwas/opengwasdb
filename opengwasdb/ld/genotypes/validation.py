@@ -17,6 +17,7 @@ from ogquery.ld.genotypes.layout import (
     axis_order_problem,
     check_input,
     chromosome_samples,
+    fileset_indexes,
     known_sexes,
     mapped_arrays,
     mask_index,
@@ -264,8 +265,11 @@ def _mask_shapes(path: Path, masks: list[dict[str, Any]], n_axis: int, axis_sha:
 
 def _read_iids(path: Path, fileset: dict[str, Any]) -> list[str]:
     """The IIDs a fileset is read for, in the order its columns are read (ogquery's
-    `selected_iids`, which the reader's open checks a mask with too)."""
-    return selected_iids(path / str(fileset["psam"]["path"]), fileset["subset"], fileset["order"])
+    `selected_iids`, which the reader's open checks a mask with too), its subset and order first
+    judged whole numbers within their ranges (`fileset_indexes`, the open's check): Python would
+    read a subset index of −771 as one counted from the end."""
+    subset, order = fileset_indexes(fileset)
+    return selected_iids(path / str(fileset["psam"]["path"]), subset, order)
 
 
 def _fileset_masks(path: Path, record: dict[str, Any], masks: list[dict[str, Any]]) -> None:

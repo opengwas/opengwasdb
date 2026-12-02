@@ -695,6 +695,32 @@ def test_a_converted_fileset_with_no_x_y_or_mt_left_is_refused(tmp_path: Path) -
         build_genotypes(inputs, tmp_path / "built")
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("subset", -771), ("subset", 771), ("subset", 0.0), ("order", [1, 0, 0]), ("order", [-1])],
+)
+def test_a_fileset_s_subset_or_order_index_outside_its_range_fails_validation_and_open(
+    one: Path, tmp_path: Path, field: str, value: Any
+) -> None:
+    """A fileset's subset and order are whole numbers within its psam's samples and its subset's
+    positions, judged before any is used (review 538c round 2): −771 read Python's last-but-771
+    IID in validation, and the reader's uint32 cast raised OverflowError. Validation and the
+    reader's open both refuse it, naming the fileset."""
+    copy, root, held = private_sidecar_copy(one, tmp_path)
+    y = next(f for f in held["filesets"] if f["pgen"]["path"].endswith("y.pgen"))
+    assert y["subset"][0] == 0 and y["samples"] == 771
+    if field == "subset":
+        y["subset"][0] = value
+    else:
+        y["order"] = [*value, *range(len(value), len(y["subset"]))]
+    root.attrs["genotype_store"] = held
+    findings = opengwasdb.ld.validate(copy)["genotypes.masks"]
+    assert any("y.pgen" in f.message and field in f.message for f in findings), findings
+    with pytest.raises(InputError, match=rf"y\.pgen.*{field}"):
+        with open_ld_store(copy):
+            pass
+
+
 @pytest.mark.parametrize("swap", ["relabelled MT", "an X drop record"])
 def test_a_y_conversion_for_another_chromosome_fails_validation(
     one: Path, tmp_path: Path, swap: str
