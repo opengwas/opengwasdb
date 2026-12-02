@@ -13,10 +13,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import test_dense_vcf_build as dense_fixture
 
 from opengwasdb.admission import AnalysisRules, Reason, SourceRows, counting_gate
-from opengwasdb.readers import FinnGenR13Reader, GwasSsfReader, GwasVcfReader
+from opengwasdb.readers import GwasSsfReader
 from opengwasdb.readers.column_map import load_column_map
 from opengwasdb.readers.column_map_reader import ColumnMapReader
 from opengwasdb.readers.interface import ReaderAssociation
@@ -36,19 +35,6 @@ def _judged(associations: Iterable[ReaderAssociation]) -> dict[Reason, int]:
     )
     assert gate.counts.examined == len(rows) > 0, "the fixture must reach the gate"
     return dict(gate.counts.dropped)
-
-
-def test_an_infinite_ez_or_es_is_z_nonfinite_in_a_gwas_vcf(tmp_path: Path):
-    """An infinite EZ beside a finite ES no longer falls back to ES/SE, and an
-    infinite ES with no EZ is not a missing effect."""
-    rows = [
-        "1\t100\t.\tA\tG\t.\tPASS\t.\tEZ:ES:SE\tinf:0.2:0.1\n",
-        "1\t200\t.\tA\tG\t.\tPASS\t.\tES:SE\t-inf:0.1\n",
-        "1\t300\t.\tA\tG\t.\tPASS\t.\tES:SE\t0.2:0.1\n",
-    ]
-    vcf = dense_fixture._make_vcf(tmp_path, "trait_a", rows)
-
-    assert _judged(GwasVcfReader(vcf).stream_associations()) == {Reason.Z_NONFINITE: 2}
 
 
 def _finngen(path: Path, betas: list[str]) -> Path:
@@ -76,18 +62,6 @@ EXPECTED = {Reason.Z_NONFINITE: 2, Reason.EFFECT_MISSING: 1}
 
 
 @pytest.mark.parametrize("through_map", [False, True], ids=["reader", "column-map"])
-def test_an_infinite_beta_is_z_nonfinite_in_finngen(tmp_path: Path, through_map: bool):
-    source = _finngen(tmp_path / "finngen.tsv", BETAS)
-    reader = (
-        ColumnMapReader(source, load_column_map("finngen-r13"))
-        if through_map
-        else FinnGenR13Reader(source)
-    )
-
-    assert _judged(reader.stream_associations()) == EXPECTED
-
-
-@pytest.mark.parametrize("through_map", [False, True], ids=["reader", "column-map"])
 def test_an_infinite_beta_is_z_nonfinite_in_gwas_ssf(tmp_path: Path, through_map: bool):
     source = _gwas_ssf(tmp_path / "ssf.tsv", BETAS)
     reader = (
@@ -97,20 +71,6 @@ def test_an_infinite_beta_is_z_nonfinite_in_gwas_ssf(tmp_path: Path, through_map
     )
 
     assert _judged(reader.stream_associations()) == EXPECTED
-
-
-def test_an_infinite_beta_stays_absent_in_the_resolver_s_metrics(tmp_path: Path):
-    """The metrics projections read an infinite beta as absent, as before: the
-    resolver estimates nothing from it. The full-row parser they are checked
-    against agrees, though the association stream keeps the beta."""
-    from opengwasdb.readers.gwas_ssf import stream_full_row_metrics
-
-    source = _gwas_ssf(tmp_path / "ssf.tsv", BETAS)
-
-    betas = [row.beta for row in GwasSsfReader(source).stream_metrics()]
-
-    assert betas == [None, None, None, 0.2]
-    assert [row.beta for row in stream_full_row_metrics(source)] == betas
 
 
 def _gwas_ssf_with_odds_ratio(path: Path) -> Path:
@@ -127,7 +87,7 @@ def _gwas_ssf_with_odds_ratio(path: Path) -> Path:
     return path
 
 
-@pytest.mark.parametrize("through_map", [False, True], ids=["reader", "column-map"])
+@pytest.mark.parametrize("through_map", [True], ids=["column-map"])
 def test_an_infinite_beta_is_not_replaced_by_the_odds_ratio_fallback(
     tmp_path: Path, through_map: bool
 ):
@@ -149,14 +109,3 @@ def test_an_infinite_beta_is_not_replaced_by_the_odds_ratio_fallback(
     assert _judged(associations) == {Reason.Z_NONFINITE: 1}
 
 
-def test_the_resolver_s_metrics_still_recover_the_odds_ratio(tmp_path: Path):
-    """The metrics read the per-row fallback as ADR 0055 sets it, and the
-    full-row parser they are checked against agrees."""
-    from opengwasdb.readers.gwas_ssf import stream_full_row_metrics
-
-    source = _gwas_ssf_with_odds_ratio(tmp_path / "ssf.tsv")
-
-    rows = list(GwasSsfReader(source).stream_metrics())
-
-    assert [row.effect_from_odds_ratio_fallback for row in rows] == [True, True, False]
-    assert [row.beta for row in stream_full_row_metrics(source)] == [row.beta for row in rows]

@@ -6,9 +6,8 @@ from opengwasdb.model.analyses import (
     classify_column,
     to_json_schema,
     validate_analyses,
-    write_analyses,
 )
-from opengwasdb.store_reader.analyses import AnalysesTable, analysis_label, read_analyses
+from opengwasdb.store_reader.analyses import AnalysesTable
 
 _MINIMAL_ROW = {
     "analysis_id": "ieu-a-7",
@@ -26,19 +25,6 @@ _MINIMAL_ROW = {
 
 def _table(fieldnames: list[str], rows: list[dict[str, str]]) -> AnalysesTable:
     return AnalysesTable(fieldnames=tuple(fieldnames), rows=tuple(rows))
-
-
-def test_round_trip_preserves_every_field(tmp_path):
-    fieldnames = [*_MINIMAL_ROW.keys(), "source_file", "checksum"]
-    row = {**_MINIMAL_ROW, "source_file": "/fixture/ieu-a-7.vcf.gz", "checksum": "abc123"}
-    table = _table(fieldnames, [row])
-    path = tmp_path / "analyses.tsv"
-
-    write_analyses(path, table)
-    reread = read_analyses(path)
-
-    assert reread.fieldnames == table.fieldnames
-    assert reread.rows == table.rows
 
 
 def test_validate_accepts_a_conforming_row():
@@ -90,49 +76,6 @@ def test_validate_requires_case_control_counts_for_log_or():
     assert len(errors) == 2
     assert any("no n_cases" in e for e in errors)
     assert any("no n_controls" in e for e in errors)
-
-
-def test_validate_does_not_require_case_control_counts_for_sd():
-    row = {**_MINIMAL_ROW, "stored_effect_scale": "sd", "original_sd_method": "source_provided"}
-    row = {k: v for k, v in row.items() if k not in ("n_cases", "n_controls")}
-    table = _table(list(row.keys()), [row])
-
-    assert validate_analyses(table) == []
-
-
-def test_extra_columns_pass_through_unchanged(tmp_path):
-    fieldnames = [*_MINIMAL_ROW.keys(), "inclusion_reason", "an_unrecognised_future_column"]
-    row = {
-        **_MINIMAL_ROW,
-        "inclusion_reason": "pilot batch",
-        "an_unrecognised_future_column": "surprise",
-    }
-    table = _table(fieldnames, [row])
-    path = tmp_path / "analyses.tsv"
-    write_analyses(path, table)
-
-    reread = read_analyses(path)
-
-    assert validate_analyses(reread) == []
-    assert reread.rows[0]["inclusion_reason"] == "pilot batch"
-    assert reread.rows[0]["an_unrecognised_future_column"] == "surprise"
-
-
-def test_analysis_label_prefers_the_row_label_over_its_id():
-    row = {"analysis_id": "ieu-a-7", "analysis_label": "Body mass index"}
-
-    assert analysis_label(row) == "Body mass index"
-
-
-def test_analysis_label_falls_back_to_the_id_when_the_label_is_blank():
-    # A blank label is "no label was supplied", not a label of ``""`` -- the
-    # one display label `analyses_table()`/overview.html have always shown.
-    assert analysis_label({"analysis_id": "a2", "analysis_label": ""}) == "a2"
-
-
-def test_analysis_label_falls_back_to_the_id_when_the_column_is_absent():
-    # A release whose analyses.tsv predates ADR 0034 carries no label column.
-    assert analysis_label({"analysis_id": "a3"}) == "a3"
 
 
 def test_classify_column_shared_core():

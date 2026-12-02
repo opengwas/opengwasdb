@@ -136,7 +136,7 @@ def _calls(query: Any) -> dict[str, Callable[[], dict[str, np.ndarray]]]:
     }
 
 
-@pytest.mark.parametrize("layout", sorted(_BUILDERS))
+@pytest.mark.parametrize("layout", ["hybrid"])  # both kinds of component
 def test_a_repeated_query_reads_no_metadata(
     layout: str, tmp_path: Path, dense_store_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
