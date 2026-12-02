@@ -189,22 +189,33 @@ def test_a_gate_records_what_its_stream_left_out():
     # dropped, and the count survives the record.
     gate.reference_changed(2)
     gate.reference_changed(0)
+    # #542: an hm 14-16 row whose raw position checked out against dbSNP is counted
+    # kept; one that did not is examined and dropped as hm_unplaced, and logged.
+    gate.unplaced_rows(["1:300:C:T"], 3)
+    gate.unplaced_rows([], 0)
 
     counts = gate.counts
-    assert (counts.examined, counts.admitted, counts.eaf_made_absent) == (4, 2, 1)
+    assert (counts.examined, counts.admitted, counts.eaf_made_absent) == (5, 2, 1)
     assert counts.lift_reference_changed == 2
-    assert counts.dropped == {Reason.CHROMOSOME_MISSING: 1, Reason.ALLELE_INVALID: 1}
+    assert counts.hm_unplaced_verified == 3
+    assert counts.dropped == {
+        Reason.CHROMOSOME_MISSING: 1, Reason.ALLELE_INVALID: 1, Reason.HM_UNPLACED: 1,
+    }
     assert gate.dropped == [
         ("NA:100:A:G", Reason.CHROMOSOME_MISSING),
         ("1:200:N:G", Reason.ALLELE_INVALID),
+        ("1:300:C:T", Reason.HM_UNPLACED),
     ]
     assert AdmissionCounts.from_dict(counts.as_dict()) == counts
-    # An `admission/17` entry predates the count: it decodes as unrecorded, never as 0,
-    # and a sum with it stays unrecorded (#540).
-    older = {key: n for key, n in counts.as_dict().items() if key != "lift_reference_changed"}
-    assert AdmissionCounts.from_dict(older).lift_reference_changed is None
-    assert (AdmissionCounts.from_dict(older) + counts).lift_reference_changed is None
-    assert (counts + AdmissionCounts.from_dict(older)).lift_reference_changed is None
+    # An earlier entry predates a kept count: it decodes as unrecorded, never as 0, and a
+    # sum with it stays unrecorded (#540, #542).
+    for kept in ("lift_reference_changed", "hm_unplaced_verified"):
+        older = AdmissionCounts.from_dict(
+            {key: n for key, n in counts.as_dict().items() if key != kept}
+        )
+        assert getattr(older, kept) is None
+        assert getattr(older + counts, kept) is None
+        assert getattr(counts + older, kept) is None
 
 
 def _with_se(af: list[float], se: list[float], scores: list[float]) -> SourceRows:

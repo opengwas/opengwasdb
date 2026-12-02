@@ -16,7 +16,7 @@ one, so no caller needs to know which reader class it was handed.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -98,6 +98,7 @@ def resolve_reader(
     column_map: ColumnMap | None = None,
     liftover: object | None = None,
     probe_id: str | None = None,
+    flag_unplaced: bool = False,
 ) -> SourceReader:
     """Return a SourceReader for `path`, given its Source Collection's
     `source_reader_capability` string.
@@ -116,6 +117,11 @@ def resolve_reader(
 
     `probe_id` is the `.epi` probe an `opengwasdb.besd` Analysis is: required
     there and refused elsewhere (`requires_probe_id`).
+
+    `flag_unplaced` asks a GWAS-SSF reader to yield the rows its harmoniser placed
+    nowhere (`hm_code` 14–16), flagged, rather than drop them (#542): what a build that
+    checks each against dbSNP at settlement reads. Every other format holds no such row,
+    so it has nothing to flag and is opened as it always is.
 
     Raises ValueError for an unknown capability, naming the ones this
     package knows about.
@@ -138,7 +144,12 @@ def resolve_reader(
             path, column_map, stored_effect_scale,
             imputation_score_declaration=imputation_score_declaration,
         )
-    return _registered_reader(capability, path, stored_effect_scale, imputation_score_declaration)
+    reader = _registered_reader(
+        capability, path, stored_effect_scale, imputation_score_declaration
+    )
+    if flag_unplaced and isinstance(reader, GwasSsfReader):
+        return replace(reader, flag_unplaced=True)
+    return reader
 
 
 def _refuse_unhonoured(
@@ -250,11 +261,13 @@ def open_source(
     *,
     imputation_score_declaration: ImputationScoreDeclaration | None = None,
     alignment: AssemblyPlan | None = None,
+    flag_unplaced: bool = False,
 ) -> SourceReader:
     """The `SourceReader` for one Analysis's source, as `resolve_reader` resolves it.
 
     ``alignment`` is the Analysis's `AssemblyPlan`: one that requires a lift
     opens the reader lifted by its chain, as `resolve_reader`'s ``liftover``.
+    ``flag_unplaced`` is `resolve_reader`'s (#542).
     """
     liftover = None
     if alignment is not None and alignment.requires_liftover:
@@ -269,7 +282,15 @@ def open_source(
         column_map=spec.column_map,
         liftover=liftover,
         probe_id=spec.probe_id,
+        flag_unplaced=flag_unplaced,
     )
+
+
+def open_source_flagging_unplaced(spec: SourceSpec) -> SourceReader:
+    """`open_source`, its rows a harmoniser placed nowhere flagged rather than dropped
+    (#542): the reader factory of a Pass 1 whose settlement checks them against dbSNP.
+    A module function, so a Pass 1 worker process can be handed it."""
+    return open_source(spec, flag_unplaced=True)
 
 
 #: The capabilities whose Source Format has no p-value column at all.

@@ -13,7 +13,7 @@ import gzip
 import math
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Protocol, cast, runtime_checkable
 
@@ -196,6 +196,15 @@ class DeclaredReference:
     #: The ``column`` cells of rows its harmoniser placed nowhere: such a row names
     #: no variant, whatever its main columns say, and is dropped (#410).
     unplaced: frozenset[bytes] = frozenset()
+    #: Whether such a row is yielded, flagged `unplaced`, at its raw position rather
+    #: than dropped (`flagged`): only for a build that keeps it where dbSNP names the
+    #: CPRA that position forms and drops it as `hm_unplaced` otherwise (#542).
+    flags_unplaced: bool = False
+
+    def flagged(self) -> DeclaredReference:
+        """This declaration, its unplaced rows yielded flagged rather than dropped
+        (`flags_unplaced`); itself where it names no unplaced row (#542)."""
+        return replace(self, flags_unplaced=True) if self.unplaced else self
 
     @property
     def by_row(self) -> bool:
@@ -539,7 +548,8 @@ def _projected_variant(
     row: list[bytes],
     projection: _ResolvedProjection,
 ) -> tuple[SourceVariant, ...]:
-    if projection.unplaced(row):
+    unplaced = projection.unplaced(row)
+    if unplaced and not projection.declaration.flags_unplaced:
         return ()
     try:
         rsid = _fallback_rsid(
@@ -555,7 +565,11 @@ def _projected_variant(
         rsid,
         other_is_reference=projection.declares(row),
     )
-    return () if variant is None else (variant,)
+    if variant is None:
+        return ()
+    if unplaced:
+        object.__setattr__(variant, "unplaced", True)
+    return (variant,)
 
 
 def stream_projected_variants(

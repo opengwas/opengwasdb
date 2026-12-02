@@ -200,6 +200,10 @@ class UnionPlacement(NamedTuple):
     #: On a CPRA routing, the lifted SNVs whose declared sighting was formed with REF
     #: taken from GRCh38, the source's other allele (#540).
     reference_changed: frozenset[SourceKey] = frozenset()
+    #: On a CPRA routing, the sites whose rows its harmoniser placed nowhere checked out
+    #: against dbSNP, and those whose did not (`SettledSites`, #542).
+    unplaced_verified: frozenset[SourceKey] = frozenset()
+    unplaced_dropped: frozenset[SourceKey] = frozenset()
 
 
 @dataclass(frozen=True)

@@ -544,12 +544,19 @@ class Columns:
     #: GWAS-SSF file's `hm_code`, #517), read from every row's cell, an undecided row's
     #: too; None for one whose reader says it of every row.
     declared: np.ndarray | None = None
+    #: Each row's `ReaderAssociation.unplaced` (#542), None while no row is one: only an
+    #: undecided row can be, since the columns decide no row its harmoniser placed nowhere.
+    unplaced: np.ndarray | None = None
 
     def place(self, rows: Iterable[tuple[int, ReaderAssociation | None]]) -> None:
         """Put each undecided row's association, where it has one, in its place."""
         for row, association in rows:
             if association is None:
                 continue
+            if association.unplaced:
+                if self.unplaced is None:
+                    self.unplaced = np.zeros(len(self.kept), dtype=bool)
+                self.unplaced[row] = True
             if association.position > INT64_MAX and self.position.dtype != object:
                 self.position = self.position.astype(object)
             self.chromosome[row] = association.chromosome
@@ -588,4 +595,5 @@ class Columns:
                 if self.imputation_status is None else self.imputation_status[kept]
             ),
             declared=None if self.declared is None else self.declared[kept],
+            unplaced=None if self.unplaced is None else self.unplaced[kept],
         )

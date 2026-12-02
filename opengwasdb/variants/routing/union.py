@@ -56,8 +56,18 @@ _Pass1Record = tuple[tuple[str, int, str, str], str]
 #: A shard record with the declarations its sightings were read under (`declaration_bits`)
 #: and, under each declaration, the manifest rank of the first source that read it so
 #: (spec §4.0's `(rank, site)`, among the placements that reach a CPRA): ``(declared,
-#: undeclared)``, -1 where no source read it under that one.
-_DeclaredRecord = tuple[tuple[str, int, str, str], str, int, tuple[int, int]]
+#: undeclared)``, -1 where no source read it under that one; and the rsids its unplaced
+#: sightings carried (`UNPLACED`, #542), which settlement checks against dbSNP.
+_DeclaredRecord = tuple[
+    tuple[str, int, str, str], str, int, tuple[int, int], frozenset[str]
+]
+
+#: The declaration bit of an unplaced sighting: a row its harmoniser placed nowhere
+#: (`SourceVariant.unplaced`, #542), read by a reader asked to flag it. Such a row is
+#: undeclared, but its sighting is held apart from the undeclared ones (2), since
+#: settlement keeps it only where dbSNP names its CPRA. Its rsid never names its site:
+#: it is held in the record's own set, never as the first-named rsid.
+UNPLACED = 4
 
 #: No source read a site under this declaration (`_DeclaredRecord`'s ranks).
 _UNRANKED = -1
@@ -126,12 +136,15 @@ def _record_map_stats(
     stats.n_reduced_windows = sum(1 for shards in groups.values() if len(shards) > 1)
 
 
-def declaration_bits(declared: bool | None) -> int:
+def declaration_bits(declared: bool | None, unplaced: bool = False) -> int:
     """A sighting's declaration as the bits a shard carries: 1 for a source that declares
     the site's `ref` the reference, 2 for one that declares neither allele, 0 for a reader
-    that did not say. A site's bits are the union of its sightings', so the order sources
-    are read in cannot change them; a 0.4.0 build refuses a site whose bits are 0
+    that did not say, and `UNPLACED` alone for a row its harmoniser placed nowhere (#542).
+    A site's bits are the union of its sightings', so the order sources are read in
+    cannot change them; a 0.4.0 build refuses a site whose bits are 0
     (`SiteDeclarations`), and a 0.3 build reads none."""
+    if unplaced:
+        return UNPLACED
     if declared is None:
         return 0
     return 1 if declared else 2
@@ -339,8 +352,9 @@ def _write_pass1_shard(
     """Write one worker's sorted, deduplicated variants for one window.
 
     One tab-separated record per variant (``chrom pos ref alt rsid bits declared
-    undeclared``: the bits its sightings' declarations, `declaration_bits`, and under each
-    declaration the manifest index of the first source that read it so, -1 for none); the
+    undeclared unplaced``: the bits its sightings' declarations, `declaration_bits`, under
+    each declaration the manifest index of the first source that read it so, -1 for none,
+    and its unplaced sightings' rsids, comma-separated, #542); the
     empty rsid means the worker's slice never named one, so a later shard can
     still supply it at merge time. Sorted here so a merge task streams its
     batch instead of holding it whole.
@@ -354,30 +368,41 @@ def _write_pass1_shard(
     records.sort(key=_pass1_record_site)
     path = shard_dir / f"{worker_idx:06d}.{shard_idx:06d}.pass1.variants.tsv"
     with open(path, "w", encoding="utf-8") as fh:
-        for site, rsid, bits, ranks in records:
-            fh.write(_record_line(site, rsid, bits, ranks))
+        for site, rsid, bits, ranks, unplaced in records:
+            fh.write(_record_line(site, rsid, bits, ranks, unplaced))
     return str(path)
 
 
 def iter_shard(path: Path) -> Iterator[_Pass1Record]:
     """Stream one shard's records back as ``(site, rsid)`` tuples."""
-    for site, rsid, _bits, _ranks in iter_declared_shard(path):
+    for site, rsid, _bits, _ranks, _unplaced in iter_declared_shard(path):
         yield site, rsid
 
 
 def iter_declared_shard(path: Path) -> Iterator[_DeclaredRecord]:
-    """Stream one shard's records back as ``(site, rsid, bits, ranks)`` tuples."""
+    """Stream one shard's records back as ``(site, rsid, bits, ranks, unplaced)`` tuples."""
     with open(path, encoding="utf-8") as fh:
         for line in fh:
-            chrom, pos, ref, alt, rsid, bits, declared, undeclared = line.rstrip("\n").split("\t")
-            yield (chrom, int(pos), ref, alt), rsid, int(bits), (int(declared), int(undeclared))
+            chrom, pos, ref, alt, rsid, bits, declared, undeclared, unplaced = (
+                line.rstrip("\n").split("\t")
+            )
+            yield (
+                (chrom, int(pos), ref, alt), rsid, int(bits), (int(declared), int(undeclared)),
+                frozenset(unplaced.split(",")) if unplaced else _NO_RSIDS,
+            )
+
+
+#: A record whose unplaced sightings carried no rsid, or that has none.
+_NO_RSIDS: frozenset[str] = frozenset()
 
 
 def _record_line(
-    site: tuple[str, int, str, str], rsid: str, bits: int, ranks: tuple[int, int]
+    site: tuple[str, int, str, str], rsid: str, bits: int, ranks: tuple[int, int],
+    unplaced: frozenset[str] | set[str] = _NO_RSIDS,
 ) -> str:
     chrom, pos, ref, alt = site
-    return f"{chrom}\t{pos}\t{ref}\t{alt}\t{rsid}\t{bits}\t{ranks[0]}\t{ranks[1]}\n"
+    held = ",".join(sorted(unplaced))
+    return f"{chrom}\t{pos}\t{ref}\t{alt}\t{rsid}\t{bits}\t{ranks[0]}\t{ranks[1]}\t{held}\n"
 
 
 def _first_rank(a: int, b: int) -> int:
@@ -387,16 +412,21 @@ def _first_rank(a: int, b: int) -> int:
     return min(a, b)
 
 
-def _first_named_rsid(group: Iterator[_DeclaredRecord]) -> tuple[str, int, tuple[int, int]]:
+def _first_named_rsid(
+    group: Iterator[_DeclaredRecord],
+) -> tuple[str, int, tuple[int, int], frozenset[str]]:
     """The first non-empty rsid in one shard-group, in merged (manifest) order, the
-    union of the group's declaration bits, and under each declaration the first rank."""
+    union of the group's declaration bits, under each declaration the first rank, and
+    the union of its unplaced sightings' rsids (#542)."""
     named, bits, declared, undeclared = "", 0, _UNRANKED, _UNRANKED
-    for _site, rsid, seen, (d, u) in group:
+    unplaced: frozenset[str] = _NO_RSIDS
+    for _site, rsid, seen, (d, u), held in group:
         bits |= seen
         declared, undeclared = _first_rank(declared, d), _first_rank(undeclared, u)
+        unplaced |= held
         if rsid and not named:
             named = rsid
-    return named, bits, (declared, undeclared)
+    return named, bits, (declared, undeclared), unplaced
 
 
 def _reduce_worker(task: tuple[str, tuple[str, ...]]) -> str:
@@ -508,7 +538,10 @@ def _flush_pass1_buffers(
     this chunk can never merge ahead of an earlier one (issue #194).
     """
     for (assembly, window), sites in sites_by_window.items():
-        records = [(site, rsid, bits, (d, u)) for site, (rsid, bits, d, u) in sites.items()]
+        records = [
+            (site, rsid, bits, (d, u), frozenset(held or ()))
+            for site, (rsid, bits, d, u, held) in sites.items()
+        ]
         path = _write_pass1_shard(shard_dir, worker_idx, shard_idx, records)
         shard_idx += 1
         specs.append(ShardSpec((worker_idx, spill_idx), assembly, window, Path(path)))
@@ -528,22 +561,32 @@ def _buffer_pass1_variant(
     clears it, matching the serial read; the site's declaration bits gather every
     sighting's (`declaration_bits`), and under the sighting's own declaration its rank is
     the first source's that read it so (its manifest index; a sighting of no declaration,
-    a 0.3 build's, ranks none). The bool lets ``_pass1_worker`` count distinct sites to
-    enforce its spill bound without a second lookup.
+    a 0.3 build's, ranks none). An unplaced sighting's rsid (#542) is gathered into the
+    site's own set (its fifth entry, None until one is), never made its first-named
+    rsid. The bool lets ``_pass1_worker`` count distinct sites to enforce its spill bound
+    without a second lookup.
     """
     existing = sites.get(variant.site)
+    new = existing is None
     if existing is None:
-        existing = sites[variant.site] = [variant.rsid or "", 0, _UNRANKED, _UNRANKED]
-        new = True
-    else:
-        new = False
-        if not existing[0] and variant.rsid:
-            existing[0] = variant.rsid
+        existing = sites[variant.site] = ["", 0, _UNRANKED, _UNRANKED, None]
+    if bits & UNPLACED:
+        _gather_unplaced(existing, variant.rsid)
+    elif not existing[0] and variant.rsid:
+        existing[0] = variant.rsid
     existing[1] |= bits
     for column, bit in ((2, 1), (3, 2)):  # `declaration_bits`: 1 declared, 2 undeclared
         if bits & bit:
             existing[column] = _first_rank(existing[column], rank)
     return new
+
+
+def _gather_unplaced(buffered: list[Any], rsid: str | None) -> None:
+    """Gather an unplaced sighting's ``rsid`` into its site's own set (#542)."""
+    if rsid:
+        if buffered[4] is None:
+            buffered[4] = set()
+        buffered[4].add(rsid)
 
 
 #: One map task: chunk rank, its sources, the shard directory, the window size,
@@ -562,7 +605,7 @@ def _sighting_bits(
     if said is None and required:
         chrom, pos, ref, alt = variant.site
         raise undeclared_rows(reader_label(reader), f"{chrom}:{pos}:{ref}:{alt}")
-    return declaration_bits(said)
+    return declaration_bits(said, variant.unplaced)
 
 
 def _pass1_worker(task: Pass1Task) -> list[ShardSpec]:
@@ -770,7 +813,9 @@ def _map_reduce_windows(run: _MapRun, workers: int) -> dict[tuple[str, WindowKey
 
 def materialize_site_union(
     window_shards: WindowShards,
-    declarations: Callable[[str, tuple[str, int, str, str], int, tuple[int, int]], None]
+    declarations: Callable[
+        [str, tuple[str, int, str, str], int, tuple[int, int], frozenset[str]], None
+    ]
     | None = None,
 ) -> tuple[dict[str, set[tuple[str, int, str, str]]], SiteNames]:
     """Read the final per-window shards into the in-memory site union.
@@ -780,16 +825,22 @@ def materialize_site_union(
     already sorted by site. Reading the shards here -- rather than letting the
     union set's hash order decide -- is what makes the rsid an ALID carries
     deterministic. ``declarations``, given (a 0.4.0 build's), is told each site with its
-    assembly, its declaration bits and its ranks under each declaration (`_DeclaredRecord`).
+    assembly, its declaration bits, its ranks under each declaration and its unplaced
+    sightings' rsids (`_DeclaredRecord`).
     """
     tuples_by_assembly: dict[str, set[tuple[str, int, str, str]]] = {}
     ranked: list[tuple[tuple[int, int], tuple[str, int, str, str], str, str]] = []
     for key in sorted(window_shards.shards):
         spec = window_shards.shards[key]
         sites = tuples_by_assembly.setdefault(key[0], set())
-        for site, rsid, bits, ranks in iter_declared_shard(spec.path):
+        for site, rsid, bits, ranks, unplaced in iter_declared_shard(spec.path):
             if declarations is not None:
-                declarations(key[0], site, bits, ranks)
+                declarations(key[0], site, bits, ranks, unplaced)
+            elif bits & UNPLACED:
+                raise ValueError(
+                    f"{spec.path}: {site} was read in a row its harmoniser placed nowhere, "
+                    "flagged, by a build that does not settle such rows against dbSNP (#542)"
+                )
             sites.add(site)
             if rsid:
                 ranked.append((spec.rank, site, rsid, key[0]))

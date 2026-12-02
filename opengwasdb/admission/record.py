@@ -50,7 +50,9 @@ __all__ = [
 #: The rule set's version, recorded in every summary; each change to what a rule
 #: admits, or to what the record counts, moves it (ADR 0072). `admission/18` (#540)
 #: holds `admission/17`'s reasons, but admits a lifted SNV whose GRCh38 REF is its
-#: source's other allele, and counts it `lift_reference_changed`.
+#: source's other allele, and counts it `lift_reference_changed`; and admits a GWAS-SSF
+#: row its harmoniser placed nowhere whose raw position checks out against dbSNP, and
+#: counts it `hm_unplaced_verified` (#542, before any release was built under it).
 ADMISSION_RULES = "admission/18"
 #: The rule sets whose reasons are this package's `Reason`s, in their positions, so a
 #: record or release under one of them reads as it was written. Only `ADMISSION_RULES` is
@@ -278,19 +280,34 @@ class AdmissionRecord:
         return AdmissionCounts.from_dict(data)
 
 
+#: The counts an `admission/18` part holds that an earlier build's lacks, each with
+#: the rows that build dropped and this rule set keeps.
+_KEPT_COUNTS = (
+    (
+        "lift_reference_changed",
+        "lifted SNVs whose GRCh38 REF is the source's other allele (#540)",
+    ),
+    (
+        "hm_unplaced_verified",
+        "hm_code 14-16 rows whose raw position checks out against dbSNP (#542)",
+    ),
+)
+
+
 def _require_recorded(directory: Path, counts: Mapping[str, AdmissionCounts]) -> None:
-    """Refuse a part an `admission/17` build wrote: it has no `lift_reference_changed`,
-    and dropped the rows `admission/18` keeps, so no summary of this rule set can hold
-    it (#540)."""
-    unrecorded = [name for name, n in counts.items() if n.lift_reference_changed is None]
-    if unrecorded:
-        raise RecordIncomplete(
-            f"the Admission record at {directory} holds parts for {len(unrecorded)} "
-            f"Analysis/Analyses (first: {unrecorded[:5]}) with no lift_reference_changed "
-            f"count: an {ADMISSION_RULES} summary cannot be written from parts an earlier "
-            "rule set wrote, which dropped lifted SNVs it now keeps (#540). Start the build "
-            "again without resuming."
-        )
+    """Refuse a part an earlier build wrote: an `admission/17` one has no
+    `lift_reference_changed`, and one written before #542 no `hm_unplaced_verified`;
+    each dropped rows `admission/18` keeps, so no summary of this rule set can hold it."""
+    for count, kept in _KEPT_COUNTS:
+        unrecorded = [name for name, n in counts.items() if getattr(n, count) is None]
+        if unrecorded:
+            raise RecordIncomplete(
+                f"the Admission record at {directory} holds parts for {len(unrecorded)} "
+                f"Analysis/Analyses (first: {unrecorded[:5]}) with no {count} count: an "
+                f"{ADMISSION_RULES} summary cannot be written from parts an earlier build "
+                f"wrote, which dropped the {kept} it now keeps. Start the build again "
+                "without resuming."
+            )
 
 
 def _with_held(rows: list[tuple[str, str, str]], path: Path) -> list[tuple[str, str, str]]:

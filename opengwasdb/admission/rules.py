@@ -66,6 +66,11 @@ not carry but whose other allele it does is not dropped: it is admitted with REF
 from GRCh38, its statistics signed for the resulting ALT, and its rows are counted
 (`lift_reference_changed`), not dropped: rule set `admission/18`, with the same reasons
 (#540). An `admission/17` record has no such count, and reads back as unrecorded.
+`admission/18` also keeps a GWAS Catalog row its harmoniser placed nowhere (`hm_code`
+14–16) where its raw position forms a CPRA dbSNP names, under the rsid it carries
+if it carries one, and counts it (`hm_unplaced_verified`, #542); the rest stay
+`hm_unplaced`. A record written before #542 has no such count, and reads back as
+unrecorded too.
 
 A row dropped by a declared filter, or collapsed into its first, is counted
 only; a row dropped for any other reason is also logged, by its source key,
@@ -309,7 +314,8 @@ def _either_unrecorded(a: int | None, b: int | None) -> int | None:
 
 
 def _recorded(value: Any) -> int | None:
-    """A count a record may lack: an `admission/17` one has no `lift_reference_changed`."""
+    """A count a record may lack: an `admission/17` one has no `lift_reference_changed`,
+    and none written before #542 has `hm_unplaced_verified`."""
     return None if value is None else int(value)
 
 
@@ -334,6 +340,11 @@ class AdmissionCounts:
     which is the population `lift_reference_mismatch` counted them in before. Two rows
     that conflict at one such CPRA count two and leave no stored cell. It is None where
     the count is unrecorded: an `admission/17` record has none, and is not read as 0.
+    ``hm_unplaced_verified`` counts the rows admitted that a GWAS-SSF harmoniser placed
+    nowhere (`hm_code` 14–16), whose raw position formed a CPRA dbSNP names under the
+    rsid the row carries, if any (#542): routed to that CPRA, before duplicates are
+    resolved, the population `hm_unplaced` counted them in before. It is None where the
+    record was written before #542, and is not read as 0.
     """
 
     examined: int = 0
@@ -344,6 +355,7 @@ class AdmissionCounts:
     eaf_made_absent: int = 0
     indel_rows_kept_by_hm_code: int = 0
     lift_reference_changed: int | None = 0
+    hm_unplaced_verified: int | None = 0
 
     def __add__(self, other: AdmissionCounts) -> AdmissionCounts:
         dropped = {
@@ -364,6 +376,9 @@ class AdmissionCounts:
             lift_reference_changed=_either_unrecorded(
                 self.lift_reference_changed, other.lift_reference_changed
             ),
+            hm_unplaced_verified=_either_unrecorded(
+                self.hm_unplaced_verified, other.hm_unplaced_verified
+            ),
         )
 
     @property
@@ -382,6 +397,7 @@ class AdmissionCounts:
             "eaf_made_absent": self.eaf_made_absent,
             "indel_rows_kept_by_hm_code": self.indel_rows_kept_by_hm_code,
             "lift_reference_changed": self.lift_reference_changed,
+            "hm_unplaced_verified": self.hm_unplaced_verified,
         }
 
     @classmethod
@@ -396,6 +412,7 @@ class AdmissionCounts:
             eaf_made_absent=int(data["eaf_made_absent"]),
             indel_rows_kept_by_hm_code=int(data["indel_rows_kept_by_hm_code"]),
             lift_reference_changed=_recorded(data.get("lift_reference_changed")),
+            hm_unplaced_verified=_recorded(data.get("hm_unplaced_verified")),
         )
 
     def _ordered_drops(self) -> list[tuple[Reason, int]]:

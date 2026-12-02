@@ -288,6 +288,9 @@ class SourceRow(TabularMetricsRow):
     #: so row by row (a harmonised GWAS-SSF row's `hm_code`, #517); None where the reader
     #: says it of every row (`interface.reader_declaration`) or not at all.
     declared: bool | None = None
+    #: A row its harmoniser placed nowhere (`hm_code` 14–16, #410), yielded at its raw
+    #: position only by a reader asked to flag such rows (#542); every other reader drops it.
+    unplaced: bool = False
 
 
 def _association_z(row: SourceRow) -> float:
@@ -339,6 +342,7 @@ def stream_associations(
                 "eaf": eaf,
                 "imputation_score": row.imputation_score,
                 "declared": row.declared,
+                "unplaced": row.unplaced,
             },
         )
         yield association
@@ -353,6 +357,7 @@ def stream_variants(rows: Iterable[SourceRow]) -> Iterator[SourceVariant]:
             ref=row.ref,
             alt=row.alt,
             rsid=row.rsid,
+            unplaced=row.unplaced,
         )
 
 

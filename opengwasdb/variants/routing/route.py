@@ -505,7 +505,8 @@ def _route_by_union(
     if cpra is not None:
         placed = _settled_naming(placed, cpra, ranks, union_pass.sources)
         verdicts = declaration_verdicts(
-            cpra.declarations, placed.blocked, placed.reference_changed
+            cpra.declarations, placed.blocked, placed.reference_changed,
+            (placed.unplaced_verified, placed.unplaced_dropped),
         )
         lift_ranks = _admitted_ranks(placed.lifted, ranks, verdicts)
         if reference is not None:
@@ -609,9 +610,12 @@ def _settled(placed: UnionPlacement, cpra: CpraSettlement) -> UnionPlacement:
     )
     log.info(
         "CPRA routing: %d placed sites -> %d CPRAs; %d sites form none; %d flipped for ALT; "
-        "%d lifted with REF taken from GRCh38",
+        "%d lifted with REF taken from GRCh38; of %d sites a row its harmoniser placed "
+        "nowhere reached, %d checked out against dbSNP",
         len(placed.lookup), len(set(settled.lookup.values())), len(settled.unformed),
         len(settled.reoriented), len(settled.reference_changed),
+        len(settled.unplaced_verified) + len(settled.unplaced_dropped),
+        len(settled.unplaced_verified),
     )
     return placed._replace(
         lookup=settled.lookup,
@@ -623,6 +627,8 @@ def _settled(placed: UnionPlacement, cpra: CpraSettlement) -> UnionPlacement:
         unformed=settled.unformed,
         blocked=settled.blocked,
         reference_changed=settled.reference_changed,
+        unplaced_verified=settled.unplaced_verified,
+        unplaced_dropped=settled.unplaced_dropped,
         collisions=_collision_targets(placed, cpra),
     )
 
@@ -699,9 +705,12 @@ class _UnionPass:
         site off GRCh38's rank under each declaration it was read under, the manifest
         index of the first source that read it so."""
 
-        def noted(assembly: str, site: SourceKey, bits: int, by: tuple[int, int]) -> None:
+        def noted(
+            assembly: str, site: SourceKey, bits: int, by: tuple[int, int],
+            unplaced: frozenset[str],
+        ) -> None:
             if declarations is not None:
-                declarations.note_bits(site, bits)
+                declarations.note_bits(site, bits, unplaced)
             if ranks is not None and assembly != "hg38":
                 for declared, rank in zip((True, False), by, strict=True):
                     if rank >= 0:

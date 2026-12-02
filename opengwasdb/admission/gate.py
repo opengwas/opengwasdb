@@ -238,6 +238,25 @@ class Gate:
         if n:
             self._counts += AdmissionCounts(lift_reference_changed=n)
 
+    def unplaced_rows(self, dropped: Sequence[str], verified: int) -> None:
+        """This Analysis's rows its harmoniser placed nowhere (`hm_code` 14–16) that a
+        0.4.0 build read flagged (#542): ``dropped``, the source keys of those whose site
+        did not check out against dbSNP, dropped as `hm_unplaced` as they always were;
+        and ``verified``, how many of the rest were admitted, counted
+        `hm_unplaced_verified`, not dropped. The dropped rows never reached `admit`, as
+        a reader's drops never do (`streamed`): each is examined, dropped and logged."""
+        if verified < 0:
+            raise ValueError(
+                f"Analysis {self.rules.analysis_id}: {verified} rows cannot be counted "
+                "hm_unplaced_verified"
+            )
+        if dropped:
+            reason = Reason.HM_UNPLACED
+            self._counts += AdmissionCounts(examined=len(dropped), dropped={reason: len(dropped)})
+            self._dropped.extend((key, reason) for key in dropped)
+        if verified:
+            self._counts += AdmissionCounts(hm_unplaced_verified=verified)
+
     def collapsed(self, n: int) -> None:
         """``n`` admitted rows agreed with an earlier row for their place."""
         if n:
