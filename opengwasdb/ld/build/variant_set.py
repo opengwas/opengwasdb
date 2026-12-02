@@ -165,6 +165,8 @@ class Pass:
     chromosomes: list[Chromosome] = field(default_factory=list)
     windows: dict[str, pc_check.Windows] = field(default_factory=dict)
     seen: set[str] = field(default_factory=set)
+    #: The chromosomes each fileset holds, by its index, whether or not a variant of one survives.
+    held: dict[int, set[str]] = field(default_factory=dict)
     pending: _Pending | None = None
     #: The fileset being read, open: the PC Check re-reads its windows' genotypes from it.
     reader: Genotypes | None = None
@@ -218,6 +220,7 @@ def _read_fileset(state: Pass, index: int, fileset: Fileset, genotypes: Genotype
         if _count_missing(state, block, g) or state.missing_calls:
             continue
         for start, stop, pending in _runs(state, block):
+            state.held.setdefault(index, set()).add(pending.name)
             _judge(state, index, block, g[start:stop], start, stop, pending)
     return read
 
@@ -522,9 +525,7 @@ def _scan(state: Pass, pending: _Pending, found: Chromosome, order: list[int]) -
     )
 
 
-def _chromosome_of(
-    pending: _Pending, oriented: list[CpraIdentity], order: list[int]
-) -> Chromosome:
+def _chromosome_of(pending: _Pending, oriented: list[CpraIdentity], order: list[int]) -> Chromosome:
     """The records `order` picks, in that order, as a chromosome's Variant Set; ALT's frequency
     is over the kept samples' allele copies (ADR 0109)."""
     frequency = np.concatenate(pending.alt_sum)[order] / np.concatenate(pending.total)[order]
