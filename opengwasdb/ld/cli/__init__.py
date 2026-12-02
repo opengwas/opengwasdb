@@ -46,7 +46,7 @@ from opengwasdb.ld.store.assembly import derive_partners
 from opengwasdb.store_reader.identity import VariantNormalisationError
 
 if TYPE_CHECKING:
-    from opengwasdb.ld.build.cpra_panel import BlockSpan, LdSource, Part
+    from opengwasdb.ld.build.cpra_panel import BlockSpan, GeneratedPanel, LdSource, Part
     from opengwasdb.ld.format.cpra_panel import RegionsRecord
 
 ld_app = typer.Typer(
@@ -538,7 +538,17 @@ def panel_command(
         list[str] | None,
         typer.Option("--chromosome", metavar="CHROM", help="only these; repeat; all by default"),
     ] = None,
-    threads: Annotated[int, typer.Option(help="BLAS threads for each block's SVD", min=1)] = 4,
+    threads: Annotated[
+        int, typer.Option(help="BLAS threads for each block's decomposition", min=1)
+    ] = 4,
+    jobs: Annotated[
+        int,
+        typer.Option(
+            help="blocks decomposed at once, each in a worker process of its own using "
+            "--threads; peak memory is the blocks in flight, each its r and its eigenvectors",
+            min=1,
+        ),
+    ] = 1,
 ) -> int:
     """Generate a CPRA-native completion panel (ADR 0114) from a one-Store Genotype Store of
     format 0.3.0 or later, a CPRA LD Store, or both as the EUR composite (#539).
@@ -547,22 +557,23 @@ def panel_command(
     counts."""
     from threadpoolctl import threadpool_limits
 
-    from opengwasdb.ld.build.cpra_panel import read_blocks
+    from opengwasdb.ld.build.cpra_panel import Jobs
 
-    spans = [
-        span for path in blocks for span in read_blocks(path, ancestry)
-        if not chromosomes or span.chrom in chromosomes
-    ]
-    regions: list[RegionsRecord] = [
-        {"path": str(path), "sha256": _sha256_of(path)} for path in blocks
-    ]
+    spans, regions = _panel_regions(blocks, ancestry, chromosomes)
+    workers = Jobs(jobs, threads) if jobs > 1 else None
     with _panel_parts(spans, genotypes, ld_store) as parts, threadpool_limits(limits=threads):
         from opengwasdb.ld.build.cpra_panel import generate_composite
 
-        made = generate_composite(parts, out, ancestry=ancestry, regions=regions)
+        made = generate_composite(parts, out, ancestry=ancestry, regions=regions, jobs=workers)
+    _print_panel(made, out / ancestry)
+    return 0
+
+
+def _print_panel(made: GeneratedPanel, panel: Path) -> None:
+    """What `panel` prints: the panel's path and digest, its genome, sources and counts."""
     record = made.provenance
     print(json.dumps({
-        "panel": str(out / ancestry),
+        "panel": str(panel),
         "panel_digest": made.digest,
         "sequence_digest": record["sequence_digest"],
         "sources": record["sources"],
@@ -570,7 +581,22 @@ def panel_command(
         "n_variants": sum(block["n_variants"] for block in record["blocks"].values()),
         "empty_blocks": record["empty_blocks"],
     }, indent=1))
-    return 0
+
+
+def _panel_regions(
+    blocks: list[Path], ancestry: str, chromosomes: list[str] | None
+) -> tuple[list[BlockSpan], list[RegionsRecord]]:
+    """Each regions file's blocks of `ancestry` on `chromosomes` (all where None), and its
+    record, the SHA-256 of the one read its blocks were parsed from (`read_regions`)."""
+    from opengwasdb.ld.build.cpra_panel import read_regions
+
+    spans: list[BlockSpan] = []
+    regions: list[RegionsRecord] = []
+    for path in blocks:
+        defined, read = read_regions(path, ancestry)
+        spans += [span for span in defined if not chromosomes or span.chrom in chromosomes]
+        regions.append(read)
+    return spans, regions
 
 
 @contextmanager
@@ -593,12 +619,6 @@ def _panel_parts(
             source: LdSource | None = gt or ld
             assert source is not None
             yield [Part(source, spans)]
-
-
-def _sha256_of(path: Path) -> str:
-    import hashlib
-
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

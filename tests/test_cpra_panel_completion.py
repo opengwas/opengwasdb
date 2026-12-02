@@ -87,6 +87,8 @@ RECORD: fmt.SourceRecord = {
 class _Rows(DosageSource):
     """An `LdSource` of the five rows on a genome of `sequence_digest`, at `positions`."""
 
+    ancestry = "EUR"
+
     def __init__(self, sequence_digest: str, shift: int = 0) -> None:
         self.sequence_digest = sequence_digest
         self.shift = shift

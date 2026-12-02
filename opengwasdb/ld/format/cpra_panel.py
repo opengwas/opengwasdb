@@ -23,6 +23,7 @@ without the digest.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any, Final, TypedDict, cast
 
@@ -97,12 +98,14 @@ class FileRecord(TypedDict):
 
 
 class QuantisationRecord(TypedDict):
-    """What an LD Store's quantisation did to a block's r (#539): the store's `scale` s, where
-    each stored r is within 1/(2s) of the r it was computed as (ld-store §3), and the count and
-    summed magnitude of the negative eigenvalues of the stored r that were set to 0. Each is at
-    most ‖E‖₂ ≤ m/(2s), E the quantisation's error over the block's m rows (Weyl)."""
+    """What an LD Store block's r is, beside the r it was computed as (#539, ADR 0115): the
+    store's `scale` s, each stored r within 1/(2s) of it (ld-store §3); the pairs beyond
+    `near_bp` the store holds no r for, each |r| below the far code floor, entered as 0
+    (`unstored_far_pairs`, owner ruling 2 Dec 2026); and the count and summed magnitude of the
+    negative eigenvalues set to 0, each within the bound that rounding and that fill allow."""
 
     scale: int
+    unstored_far_pairs: int
     negative_eigenvalues: int
     negative_mass: float
 
@@ -163,6 +166,7 @@ class CpraPanelError(ValueError):
 
 _REQUIRED: Final = tuple(PanelProvenance.__required_keys__)
 _SOURCE_KEYS: Final = tuple(SourceRecord.__required_keys__)
+_QUANTISATION_KEYS: Final = tuple(QuantisationRecord.__required_keys__)
 _BLOCK_COUNTS: Final = tuple(
     key for key in BlockRecord.__required_keys__ if key not in ("variance", "files")
 )
@@ -185,21 +189,22 @@ def parse_provenance(document: object, where: str) -> PanelProvenance:
     if not _is_share(record["rules"].get("stored_variance") if isinstance(
             record["rules"], Mapping) else None):
         raise CpraPanelError(f"{where}: rules records no stored_variance in (0, 1]")
-    _refuse_orphans(record["blocks"], len(sources), where)
+    _refuse_orphans(record["blocks"], [str(source["kind"]) for source in sources], where)
     return cast(PanelProvenance, dict(record))
 
 
-def _refuse_orphans(blocks: object, n_sources: int, where: str) -> None:
-    """Every block names one of the panel's sources, records each count and its two files."""
+def _refuse_orphans(blocks: object, kinds: list[str], where: str) -> None:
+    """Every block names one of the panel's sources, records each count and its two files, and
+    the lineage its source's kind owes (`_quantisation_problem`)."""
     if not isinstance(blocks, Mapping):
         raise CpraPanelError(f"{where}: blocks is not an object")
     for name, entry in blocks.items():
-        problem = _block_problem(name, entry, n_sources)
+        problem = _block_problem(name, entry, kinds)
         if problem is not None:
             raise CpraPanelError(f"{where}: block {name} {problem}")
 
 
-def _block_problem(name: str, entry: object, n_sources: int) -> str | None:
+def _block_problem(name: str, entry: object, kinds: list[str]) -> str | None:
     """Why a block's record is not one, or None: a count that is not a whole number, a source
     the panel does not list, or files other than its table and `.ldeig.npz`, each sized and
     hashed."""
@@ -210,27 +215,46 @@ def _block_problem(name: str, entry: object, n_sources: int) -> str | None:
         return f"records no whole-number {', '.join(bad)}"
     if not _is_share(entry.get("variance")):
         return "records no variance in (0, 1], the share of eigenvalue mass it stores"
-    if entry["source"] not in range(n_sources):
+    if entry["source"] not in range(len(kinds)):
         return "names no source the panel lists"
-    return _quantisation_problem(entry) or _files_problem(name, entry.get("files"))
+    kind = kinds[entry["source"]]
+    return _quantisation_problem(entry, kind) or _files_problem(name, entry.get("files"))
 
 
-def _quantisation_problem(entry: Mapping[str, Any]) -> str | None:
-    """Why a block's `quantisation`, where it records one (an LD Store's block), is not one."""
-    if "quantisation" in entry and not _is_quantisation(entry["quantisation"]):
-        return "records a quantisation without its scale, negative_eigenvalues and negative_mass"
+#: The kind of source whose blocks record a `QuantisationRecord`, and only they.
+QUANTISED_KIND: Final = "ld_store"
+
+
+def _quantisation_problem(entry: Mapping[str, Any], kind: str) -> str | None:
+    """Why a block's `quantisation` is not the one its source's kind owes: required, and whole,
+    of a block from an LD Store; absent from any other."""
+    held = "quantisation" in entry
+    if kind != QUANTISED_KIND:
+        return f"records a quantisation, though its source is a {kind}" if held else None
+    if not held or not _is_quantisation(entry["quantisation"]):
+        return (
+            "is from an LD Store and records no quantisation of its scale, whole-number "
+            "unstored_far_pairs and negative_eigenvalues, and finite non-negative negative_mass"
+        )
     return None
 
 
 def _is_quantisation(record: object) -> bool:
     """An LD Store block's `QuantisationRecord`: a scale the encoding admits (ld-store §3,
-    `REncoding.admits`), a count and a non-negative mass."""
-    if not isinstance(record, Mapping):
+    `REncoding.admits`), two counts and a finite non-negative mass."""
+    if not isinstance(record, Mapping) or set(record) != set(_QUANTISATION_KEYS):
         return False
-    mass = record.get("negative_mass")
     return (
-        REncoding.admits(record.get("scale")) and is_count(record.get("negative_eigenvalues"))
-        and isinstance(mass, int | float) and not isinstance(mass, bool) and mass >= 0.0
+        REncoding.admits(record["scale"]) and is_count(record["negative_eigenvalues"])
+        and is_count(record["unstored_far_pairs"]) and _is_mass(record["negative_mass"])
+    )
+
+
+def _is_mass(value: object) -> bool:
+    """A finite, non-negative number: never a bool, an infinity or NaN."""
+    return (
+        isinstance(value, int | float) and not isinstance(value, bool)
+        and math.isfinite(value) and value >= 0.0
     )
 
 

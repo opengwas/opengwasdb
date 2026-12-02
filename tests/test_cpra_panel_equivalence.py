@@ -79,6 +79,8 @@ def dosages() -> npt.NDArray[np.float64]:
 class _Dosages(DosageSource):
     """An `LdSource` of the 30 rows: their CPRAs, and their standardised ALT dosages."""
 
+    ancestry = "EUR"
+
     def __init__(self, genome: Path) -> None:
         with ByteGenome.open(genome) as opened:
             self.sequence_digest = opened.digest()
@@ -264,3 +266,155 @@ def test_the_native_panel_and_the_on_read_path_impute_the_same_z(
     assert set(imputed["native"]) == set(imputed["on-read"]) == unobserved
     for key, cell in imputed["on-read"].items():
         assert imputed["native"][key] == cell, key
+
+
+#: The composite's two blocks (#539 seam 3): rows 0-14 from an LD Store, rows 15-29 from dosages,
+#: each holding four of the eight unobserved rows.
+FIRST, SECOND = range(15), range(15, M)
+#: Pan-UKB EUR's scale (ld-store §3): the LD Store holds r rounded to 1/2047.
+SCALE = 2047
+
+
+def stored_r() -> npt.NDArray[np.float64]:
+    """The dosages' r, rounded to 1/2047 as an LD Store holds it (ld-store §3, `np.rint`)."""
+    return np.asarray(np.rint(np.corrcoef(dosages().T) * SCALE) / SCALE)
+
+
+class _StoredR:
+    """An LD Store's reader of the first block's rows (ogquery's `StoreReader`, as
+    `LdStoreSource` reads it): their CPRAs and ALT frequencies, and `stored_r`."""
+
+    def __init__(self, sequence_digest: str) -> None:
+        from types import SimpleNamespace
+
+        self.cpra_normal_form = SimpleNamespace(
+            sequence=SimpleNamespace(digest=sequence_digest), signed_for="alt"
+        )
+        self.encoding = SimpleNamespace(scale=SCALE)
+        self.provenance = {
+            "format_version": "0.3.0", "near_bp": 3_000_000, "far_bp": 8_032_456,
+            "far_code_floor": 65, "panel": {"id": "seam 3", "ancestry": "EUR", "n": N},
+            "variant_filters": {"mac_min": 20, "ploidy": {"mac_min_haploid": 10}},
+            "source": {"kind": "genotypes"},
+        }
+        self.r = stored_r()
+
+    def chromosome_range(self, chrom: str) -> tuple[int, int]:
+        if chrom != "1":
+            raise ValueError(f"chromosome {chrom!r} not in this store")
+        return FIRST.start, FIRST.stop
+
+    def rows_in(self, chrom: str, start: int, end: int) -> npt.NDArray[np.int64]:
+        held = POSITIONS[: FIRST.stop]
+        return np.flatnonzero((held >= start) & (held <= end)).astype(np.int64)
+
+    def variants(self, rows: npt.NDArray[np.int64]) -> Any:
+        from ogquery.ld.store.tables import CpraVariants
+
+        keys = np.array(cpras())[rows]
+        return CpraVariants(
+            chrom=np.full(len(rows), "1"), position=POSITIONS[rows].astype(np.int64),
+            cpra=keys, ref=np.array([alleles(int(row))[0] for row in rows]),
+            alt=np.array([alleles(int(row))[1] for row in rows]),
+            alt_frequency=dosages()[:, rows].mean(axis=0) / 2,
+        )
+
+    def loci_of(self, rows: npt.NDArray[np.int64]) -> tuple[Any, npt.NDArray[np.int64]]:
+        return np.full(len(rows), "1"), POSITIONS[rows].astype(np.int64)
+
+    def region_r(self, start: int, stop: int) -> npt.NDArray[np.float64]:
+        return self.r[start:stop, start:stop].copy()
+
+
+class _Second(_Dosages):
+    """The dosages' rows within a block's span: the second block's."""
+
+    def block_rows(self, span: BlockSpan, zone: Zone) -> SourceRows:
+        rows = super().block_rows(span, zone)
+        inside = (rows.position >= span.start) & (rows.position <= span.end)
+        return SourceRows(
+            rows=rows.rows[inside], cpra=rows.cpra[inside], position=rows.position[inside],
+            ref=rows.ref[inside], alt=rows.alt[inside],
+            alt_frequency=rows.alt_frequency[inside], mac=rows.mac[inside],
+            source_floor=rows.source_floor, n=rows.n,
+        )
+
+
+def _span(rows: range) -> BlockSpan:
+    return BlockSpan("1", int(POSITIONS[rows.start]), int(POSITIONS[rows.stop - 1]))
+
+
+def test_a_completion_against_a_composite_fills_each_block_from_its_own_source(
+    study: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A composite (#539 seam 3) of the first block from an LD Store, its r rounded to 1/2047,
+    and the second from the dosages, completed by the production imputer: each block's four
+    unobserved rows are filled from that block, on the eigenvalues of its own source's r
+    (worked with numpy alone: the rounded r's, clipped at 0, and the dosages' r's), and the
+    completion records each source with its one block, the panel each block's source and the
+    first's quantisation."""
+    from opengwasdb.completion import block as completion_block
+    from opengwasdb.layouts.dense import complete
+    from opengwasdb.ld.build.cpra_panel import Part, generate_composite
+    from opengwasdb.ld.build.ld_store_source import LdStoreSource
+    from tests.test_cpra_completion import _manifest
+
+    with ByteGenome.open(genome) as opened:
+        digest = opened.digest()
+    ld = LdStoreSource(_StoredR(digest), Path("seam-3.store"))
+    parts = [Part(ld, [_span(FIRST)]), Part(_Second(genome), [_span(SECOND)])]
+    made = generate_composite(parts, tmp_path / "panel", ancestry="EUR", stored_variance=1.0)
+
+    by_block: dict[str, set[str]] = {}
+    values: dict[str, npt.NDArray[np.float64]] = {}
+    run, load = complete.run_block, completion_block.load_ld_eigenvectors
+
+    def kept(*args: Any, **kwargs: Any) -> Any:
+        result = run(*args, **kwargs)
+        for fill in [] if result is None else result.fills.tolist():
+            by_block.setdefault(result.block_id, set()).add(result.alids[fill[0]])
+        return result
+
+    def loaded(block: Any, thresh: float) -> Any:
+        found = load(block, thresh)
+        values[block.block_id] = np.asarray(found[0])
+        return found
+
+    monkeypatch.setattr(complete, "run_block", kept)
+    monkeypatch.setattr(completion_block, "load_ld_eigenvectors", loaded)
+    dest = tmp_path / "completed.opengwasdb"
+    _complete(study, dest, tmp_path / "panel", genome,
+              options=CompletionOptions(min_cor=0.0, n_workers=1))
+
+    first, second = (f"1/{_span(rows).start}-{_span(rows).end}" for rows in (FIRST, SECOND))
+    keys = cpras()
+    assert by_block == {
+        first: {keys[row] for row in UNOBSERVED if row in FIRST},
+        second: {keys[row] for row in UNOBSERVED if row in SECOND},
+    }
+    assert all(len(filled) == 4 for filled in by_block.values())
+    imputed = {key for key, cell in _cells(dest).items() if cell[4]}
+    assert imputed == {keys[row] for row in UNOBSERVED}  # as the completed Store holds them
+
+    exact = np.corrcoef(dosages().T)
+    rounded = stored_r()[np.ix_(FIRST, FIRST)]
+    expected = {
+        first: np.clip(np.linalg.eigvalsh(rounded)[::-1], 0, None),
+        second: np.linalg.eigvalsh(exact[np.ix_(SECOND, SECOND)])[::-1],
+    }
+    unrounded = np.linalg.eigvalsh(exact[np.ix_(FIRST, FIRST)])[::-1]
+    assert np.abs(expected[first] - unrounded).max() > 1e-6  # the rounding shows
+    assert set(values) == {first, second}
+    for name, got in values.items():
+        assert len(got) >= 3, name
+        np.testing.assert_allclose(got, expected[name][: len(got)], rtol=0, atol=1e-10)
+
+    blocks = made.provenance["blocks"]
+    assert {name: block["source"] for name, block in blocks.items()} == {first: 0, second: 1}
+    assert blocks[first]["quantisation"]["scale"] == SCALE
+    assert "quantisation" not in blocks[second]
+    record = _manifest(dest)["provenance"]["completion"]
+    assert record["ld_panel_sources"] == [
+        {**ld.record, "n_blocks": 1},
+        {**_Second(genome).record, "n_blocks": 1},
+    ]

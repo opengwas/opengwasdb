@@ -28,12 +28,15 @@ invocation's own, published whole under the parent's lock, so two builds never s
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import io
 import json
+import multiprocessing
 import os
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -103,17 +106,33 @@ class BlockLd:
 
 
 class LdSource(Protocol):
-    """What the generator reads of a source: its record, its genome, a block's rows, and the
-    eigensystem of their r (#539: a source reads its r its own way, and says how, `ld_from`)."""
+    """What the generator reads of a source: its record, its genome, the ancestry its panel
+    records, a block's rows, and the eigensystem of their r (#539: a source reads its r its own
+    way, and says how, `ld_from`). `reopen` names how a worker process opens the same source
+    (`Reopen`), or is None for a source made from a reader of the caller's own, which only
+    generates in the calling process."""
 
     ld_from: str
+    reopen: Reopen | None
 
     @property
     def record(self) -> fmt.SourceRecord: ...
     @property
     def sequence_digest(self) -> str: ...
+    @property
+    def ancestry(self) -> str: ...
     def block_rows(self, span: BlockSpan, zone: Zone) -> SourceRows: ...
     def eigensystem(self, span: BlockSpan, rows: npt.NDArray[np.int64]) -> BlockLd: ...
+
+
+@dataclass(frozen=True)
+class Reopen:
+    """How a worker process opens a source again (`generate_composite`'s `jobs`): the class
+    whose `open(location)` opened it, and its location. The worker's source must record the
+    digest the caller's does, or the block is refused."""
+
+    opener: Any
+    location: str
 
 
 class DosageSource:
@@ -121,6 +140,7 @@ class DosageSource:
     SVD of X (`eigensystem`), so no r is rounded, masked or set to zero."""
 
     ld_from: str = fmt.LD_FROM_DOSAGES
+    reopen: Reopen | None = None
 
     def adjusted(self, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
         raise NotImplementedError
@@ -160,7 +180,9 @@ class GenotypeStoreSource(DosageSource):
 
         reader = GenotypeReader.open(location)
         try:
-            yield cls(reader, Path(location))
+            source = cls(reader, Path(location))
+            source.reopen = Reopen(cls, str(location))
+            yield source
         finally:
             reader.close()
 
@@ -178,6 +200,10 @@ class GenotypeStoreSource(DosageSource):
     @property
     def sequence_digest(self) -> str:
         return str(self._digest)
+
+    @property
+    def ancestry(self) -> str:
+        return str(self._provenance["panel"]["ancestry"])
 
     def block_rows(self, span: BlockSpan, zone: Zone) -> SourceRows:
         """The store's rows in `span`, in its own order (a 0.4.0 Variant Table's: position, REF,
@@ -269,10 +295,24 @@ class _SourceGenome:
         return self.sequence_digest
 
 
+def read_regions(path: Path, ancestry: str) -> tuple[list[BlockSpan], fmt.RegionsRecord]:
+    """The blocks a regions file defines for `ancestry` (`read_blocks`), and its record, its
+    path and the SHA-256 of the one read of its bytes the blocks were parsed from."""
+    data = path.read_bytes()
+    record: fmt.RegionsRecord = {"path": str(path), "sha256": hashlib.sha256(data).hexdigest()}
+    return parse_blocks(data, path, ancestry), record
+
+
 def read_blocks(path: Path, ancestry: str) -> list[BlockSpan]:
-    """The blocks a regions file defines for `ancestry`: tab-separated `chr start end`, with an
-    `ancestry` column where the file covers several (rows of other ancestries are skipped)."""
-    lines = [line.split("\t") for line in path.read_text().splitlines() if line.strip()]
+    """The blocks a regions file defines for `ancestry` (`parse_blocks`)."""
+    return parse_blocks(path.read_bytes(), path, ancestry)
+
+
+def parse_blocks(data: bytes, path: Path, ancestry: str) -> list[BlockSpan]:
+    """The blocks a regions file's bytes define for `ancestry`: tab-separated `chr start end`,
+    with an `ancestry` column where the file covers several (rows of other ancestries are
+    skipped)."""
+    lines = [line.split("\t") for line in data.decode().splitlines() if line.strip()]
     header = [name.strip() for name in lines[0]]
     if header[:3] != ["chr", "start", "end"]:
         raise InputError(f"{path}: a regions file starts `chr start end`, not {header[:3]}")
@@ -300,12 +340,13 @@ def generate_panel(
     ancestry: str,
     stored_variance: float = fmt.STORED_VARIANCE,
     regions: Sequence[fmt.RegionsRecord] = (),
+    jobs: Jobs | None = None,
 ) -> GeneratedPanel:
     """Write the panel for `ancestry` under `root` from `source`, one block per span: a
     composite of one part (`generate_composite`)."""
     return generate_composite(
         [Part(source, list(blocks))], root, ancestry=ancestry, stored_variance=stored_variance,
-        regions=regions,
+        regions=regions, jobs=jobs,
     )
 
 
@@ -316,19 +357,22 @@ def generate_composite(
     ancestry: str,
     stored_variance: float = fmt.STORED_VARIANCE,
     regions: Sequence[fmt.RegionsRecord] = (),
+    jobs: Jobs | None = None,
 ) -> GeneratedPanel:
     """Write the panel for `ancestry` under `root`, each part's blocks from its source, and
     return its provenance and digest. Before any block is read, the parts are refused unless
-    they are one composite (`check_composite`): every source on one Byte Genome, each given
-    once, no block across a pseudoautosomal boundary, and no two blocks overlapping by more
-    than the endpoint they share. `regions` names the regions files the blocks were read from,
-    each with its SHA-256, in the panel's rules.
+    they are one composite (`check_composite`): every source of `ancestry`'s panel and on one
+    Byte Genome, each given once, and, of several, no block across a pseudoautosomal boundary
+    and no two blocks overlapping by more than the endpoint they share. `regions` names the
+    regions files the blocks were read from, each with its SHA-256, in the panel's rules.
+    `jobs` generates blocks in that many worker processes at once (`Jobs`); by default, one
+    at a time in this one. The panel is the same either way: its records are in block order.
 
     `root/ancestry` must not exist: it is built in a staged group of this invocation's own,
     opened through the one gate there, as `ancestry`'s panel (`open_cpra_panel_at`), and
     published whole only once the gate passes it, or not at all (`staged_named_group`). Its
     digest is the gate's: every path in it is under the root."""
-    sequence_digest = check_composite(parts)
+    sequence_digest = check_composite(parts, ancestry)
     final = root / ancestry
     if final.exists():
         raise InputError(f"{final} exists: a panel is written once, never over another")
@@ -336,19 +380,21 @@ def generate_composite(
     genome = _SourceGenome(sequence_digest)
     try:
         with staged_named_group(final) as work:
-            provenance = _write_panel(parts, work, ancestry, stored_variance, regions)
+            provenance = _write_panel(parts, work, ancestry, stored_variance, regions, jobs)
             gated = open_cpra_panel_at(work.resolve(), ancestry, genome)
     except DestinationExistsError as taken:
         raise InputError(f"{final} exists: a panel is written once, never over another") from taken
     return GeneratedPanel(provenance, gated.digest)
 
 
-def check_composite(parts: Sequence[Part]) -> str:
-    """The one Byte Genome's sequence digest of `parts`, once they are one composite; refused
-    (`InputError`) where a source records another genome than the first's, naming both, where
-    one source is given twice, where a block crosses a pseudoautosomal boundary (ADR 0109 D4,
-    `span_zone`), or where two blocks, of one source or two, overlap by more than the endpoint
-    they share (each block's LD from one source: none mixes two)."""
+def check_composite(parts: Sequence[Part], ancestry: str) -> str:
+    """The one Byte Genome's sequence digest of `parts`, once they are one composite of
+    `ancestry`'s panel; refused (`InputError`) where a source records another ancestry, where a
+    source records another genome than the first's, naming both, or where one source is given
+    twice. Of several parts, it is also refused where a block crosses a pseudoautosomal
+    boundary (ADR 0109 D4, `span_zone`), or where two blocks, of one source or two, overlap by
+    more than the endpoint they share (each block's LD from one source: none mixes two). A
+    panel of one source keeps #535's blocks as its regions file gives them."""
     if not parts:
         raise InputError("a panel is generated from at least one source")
     first = parts[0].source
@@ -361,14 +407,26 @@ def check_composite(parts: Sequence[Part]) -> str:
                 "composite gives each source once, with all of its blocks"
             )
         seen.add(record["digest"])
-        if part.source.sequence_digest != first.sequence_digest:
-            raise InputError(
-                f"{_named(part.source)} records Byte Genome {part.source.sequence_digest}, and "
-                f"{_named(first)} records {first.sequence_digest}: a panel's sources share one "
-                "genome (#526)"
-            )
-    _refuse_overlaps([span for part in parts for span in part.blocks])
+        _refuse_another_panel(part.source, first, ancestry)
+    if len(parts) > 1:
+        _refuse_overlaps([span for part in parts for span in part.blocks])
     return first.sequence_digest
+
+
+def _refuse_another_panel(source: LdSource, first: LdSource, ancestry: str) -> None:
+    """Refuse `source` where it records another ancestry than `ancestry`, or another Byte
+    Genome than `first`, naming both."""
+    if source.ancestry != ancestry:
+        raise InputError(
+            f"{_named(source)} is a panel of {source.ancestry!r}: {ancestry!r}'s panel is "
+            "generated from its own ancestry's sources only"
+        )
+    if source.sequence_digest != first.sequence_digest:
+        raise InputError(
+            f"{_named(source)} records Byte Genome {source.sequence_digest}, and "
+            f"{_named(first)} records {first.sequence_digest}: a panel's sources share one "
+            "genome (#526)"
+        )
 
 
 def _named(source: LdSource) -> str:
@@ -420,25 +478,104 @@ def composite_parts(
     ]
 
 
+@dataclass(frozen=True)
+class Jobs:
+    """Blocks generated at once, each in a worker process of its own (`spawn`ed, so no reader
+    is shared across a fork), and the BLAS threads each block's decomposition uses. A
+    decomposition holds Python's lock (scipy's `eigh`), so blocks run side by side only in
+    processes. Peak memory is the blocks in flight: each holds its r and its eigenvectors."""
+
+    processes: int
+    threads: int = 1
+
+    def __post_init__(self) -> None:
+        if self.processes < 1 or self.threads < 1:
+            raise InputError(f"jobs of {self.processes} x {self.threads} threads: at least one")
+
+
 def _write_panel(
     parts: Sequence[Part], work: Path, ancestry: str, stored_variance: float,
-    regions: Sequence[fmt.RegionsRecord],
+    regions: Sequence[fmt.RegionsRecord], jobs: Jobs | None,
 ) -> fmt.PanelProvenance:
     """Every block's files and the provenance that records them, under `work`."""
     records: dict[str, fmt.BlockRecord] = {}
     empty: list[str] = []
-    for index, part in enumerate(parts):
-        for span in part.blocks:
-            made = _generate_block(part.source, index, span, work, stored_variance)
-            if made is None:
-                empty.append(span.name)
-            else:
-                records[span.name] = made
+    tasks = [(index, span) for index, part in enumerate(parts) for span in part.blocks]
+    made = _generate_blocks(parts, tasks, work, stored_variance, jobs)
+    for (_index, span), record in zip(tasks, made, strict=True):
+        if record is None:
+            empty.append(span.name)
+        else:
+            records[span.name] = record
     provenance = _provenance(parts, ancestry, records, empty, stored_variance, regions)
     (work / fmt.PROVENANCE_FILE).write_text(
         json.dumps({fmt.PROVENANCE_KEY: provenance}, indent=1, sort_keys=True) + "\n"
     )
     return provenance
+
+
+def _generate_blocks(
+    parts: Sequence[Part], tasks: list[tuple[int, BlockSpan]], out: Path,
+    stored_variance: float, jobs: Jobs | None,
+) -> list[fmt.BlockRecord | None]:
+    """Each task's block record, in task order: here, one at a time, or in `jobs`' worker
+    processes, each opening every source again (`Reopen`). The first block refused, in task
+    order, is the error raised; the blocks not yet started are cancelled."""
+    if jobs is None:
+        return [
+            _generate_block(parts[index].source, index, span, out, stored_variance)
+            for index, span in tasks
+        ]
+    reopen = [_reopen_of(part.source) for part in parts]
+    digests = [part.source.record["digest"] for part in parts]
+    spawn = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(jobs.processes, mp_context=spawn) as pool:
+        futures = [
+            pool.submit(_generate_in_worker, reopen, digests, jobs.threads, index, span, out,
+                        stored_variance)
+            for index, span in tasks
+        ]
+        try:
+            return [future.result() for future in futures]
+        except BaseException:
+            pool.shutdown(cancel_futures=True)
+            raise
+
+
+def _reopen_of(source: LdSource) -> Reopen:
+    if source.reopen is None:
+        raise InputError(
+            f"{_named(source)} was made from a reader of the caller's own: a source generates "
+            "in worker processes only where it was opened from its location (`open`)"
+        )
+    return source.reopen
+
+
+#: A worker process's sources, opened at its first block (`_generate_in_worker`).
+_WORKER_SOURCES: list[LdSource] = []
+
+
+def _generate_in_worker(
+    reopen: list[Reopen], digests: list[str], threads: int, index: int, span: BlockSpan,
+    out: Path, stored_variance: float,
+) -> fmt.BlockRecord | None:
+    """One block, in a worker process: its sources opened once, each refused unless it records
+    the digest the caller's did."""
+    from threadpoolctl import threadpool_limits
+
+    if not _WORKER_SOURCES:
+        stack = ExitStack()
+        atexit.register(stack.close)
+        for how, digest in zip(reopen, digests, strict=True):
+            source: LdSource = stack.enter_context(how.opener.open(how.location))
+            if source.record["digest"] != digest:
+                raise InputError(
+                    f"{how.location} records provenance {source.record['digest']} in a worker, "
+                    f"and {digest} where the panel was begun: it changed while it was read"
+                )
+            _WORKER_SOURCES.append(source)
+    with threadpool_limits(limits=threads):
+        return _generate_block(_WORKER_SOURCES[index], index, span, out, stored_variance)
 
 
 def _generate_block(
@@ -566,14 +703,18 @@ __all__ = [
     "DosageSource",
     "GeneratedPanel",
     "GenotypeStoreSource",
+    "Jobs",
     "LdSource",
     "Part",
+    "Reopen",
     "SourceRows",
     "check_composite",
     "composite_parts",
     "generate_composite",
     "generate_panel",
     "ld_store_holds",
+    "parse_blocks",
     "read_blocks",
+    "read_regions",
     "write_block",
 ]

@@ -17,6 +17,7 @@ The block is chr22:20,000,000-20,061,000, which holds 16 rows at MAC >= 50 (`tes
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -30,7 +31,15 @@ import test_build_ploidy as ploidy
 import testdata
 from ogquery.genome import ByteGenome
 from ogquery.ld.format import InputError
-from test_cpra_panel import BLOCK, kept_columns, panel_rows
+from test_cpra_panel import (
+    BLOCK,
+    _block_files,
+    _dosage_r,
+    block_rows,
+    hand_mac,
+    kept_columns,
+    store,
+)
 
 from opengwasdb.completion.ld_panel import (
     PanelIdentity,
@@ -58,8 +67,8 @@ from opengwasdb.variants.ploidy import Zone
 SCALE = 2047
 #: PAR1 positions of the relabelled chr22 records, 50 bp apart (`test_build_ploidy`).
 PAR_SPAN = BlockSpan("X", ploidy.PAR1_FROM, ploidy.PAR1_FROM + 50 * 600)
-
-pytestmark = pytest.mark.timeout(60)
+#: `test_cpra_panel`'s Genotype Store of the Test Panel on its own genome, registered by import.
+GENOTYPE_STORE_FIXTURES = (store,)
 
 
 @pytest.fixture(scope="module")
@@ -89,20 +98,9 @@ def _attributes(store: Path, key: str) -> dict[str, Any]:
     return attributes
 
 
-def _dosage_r(cpras: list[str]) -> npt.NDArray[np.float64]:
-    """`numpy.corrcoef` of the named rows' ALT dosages over the kept samples, in that order."""
-    by_cpra = dict(zip(fx.cpras(panel_rows()), panel_rows().tolist(), strict=True))
-    order = [by_cpra[key] for key in cpras]
-    return np.corrcoef(fx.hard_calls()[order][:, kept_columns()].astype(np.float64))
-
-
-def _block(root: Path, chrom: str = BLOCK[0], name: str = f"{BLOCK[1]}-{BLOCK[2]}") -> Any:
-    stem = root / "EUR" / chrom / name
-    lines = stem.with_suffix(".tsv").read_text().splitlines()
-    header = lines[0].split("\t")
-    table = [dict(zip(header, line.split("\t"), strict=True)) for line in lines[1:]]
-    with np.load(stem.with_suffix(".ldeig.npz")) as saved:
-        return table, saved["values"].copy(), saved["vectors"].copy()
+def _block(root: Path) -> tuple[list[dict[str, str]], Any, Any]:
+    table, arrays = _block_files(root)
+    return table, arrays["values"], arrays["vectors"]
 
 
 def _whole(source: Any, root: Path) -> GeneratedPanel:
@@ -154,7 +152,7 @@ def test_an_ld_store_block_and_a_genotype_store_block_of_the_same_samples_agree(
     for ld_row, gt_row in zip(ld_table, gt_table, strict=True):
         assert float(ld_row["alt_frequency"]) == pytest.approx(float(gt_row["alt_frequency"]),
                                                               abs=1e-7)
-    r = _dosage_r([row["cpra"] for row in gt_table])
+    r = _dosage_r(gt_table)
     quantised = np.rint(r * SCALE) / SCALE
     error = np.linalg.norm(quantised - r, 2)
     assert 0 < np.abs(quantised - r).max() <= 1 / (2 * SCALE)
@@ -201,10 +199,10 @@ def test_the_ld_store_block_records_its_source_and_its_quantisation(
     # The block's rank is 13 of 16 for exact duplicates, which round to one code: no eigenvalue
     # of its stored r is negative past float error (`test_quantisation_s_negative_...`).
     table, _values, _vectors = _block(both["ld"])
-    stored = np.linalg.eigvalsh(np.rint(_dosage_r([r["cpra"] for r in table]) * SCALE) / SCALE)
+    stored = np.linalg.eigvalsh(np.rint(_dosage_r(table) * SCALE) / SCALE)
     assert stored.min() > -1e-12 and block["rank"] == 13
     assert block["quantisation"] == {
-        "scale": SCALE, "negative_eigenvalues": 0, "negative_mass": 0.0
+        "scale": SCALE, "unstored_far_pairs": 0, "negative_eigenvalues": 0, "negative_mass": 0.0
     }
     assert record["rules"]["ld"] == {"ld_store": fmt.LD_FROM_STORED_R}
 
@@ -226,7 +224,7 @@ def test_quantisation_s_negative_eigenvalues_are_set_to_0_and_recorded() -> None
     np.testing.assert_allclose(made.values, np.clip(expected, 0, None), atol=1e-12)
     assert made.rank == int((expected > 1e-12).sum())
     assert made.quantisation == {
-        "scale": SCALE, "negative_eigenvalues": len(negative),
+        "scale": SCALE, "unstored_far_pairs": 0, "negative_eigenvalues": len(negative),
         "negative_mass": pytest.approx(float(-negative.sum()), abs=1e-12),
     }
     rebuilt = made.vectors @ np.diag(made.values[: made.rank]) @ made.vectors.T
@@ -272,13 +270,14 @@ def _not_a_correlation(r: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
 
 @pytest.mark.parametrize(
     ("edit", "named"),
-    [(_one_pair_unstored, "holds no r for 1 pair"), (_not_a_correlation, "not a correlation")],
+    [(_one_pair_unstored, "holds no r for .* within near_bp 3,000,000"),
+     (_not_a_correlation, "no rounding of a correlation")],
 )
 def test_an_ld_store_block_without_a_whole_correlation_is_refused(
     ld_reader: Any, built: dict[str, Path], tmp_path: Path, edit: Any, named: str
 ) -> None:
-    """A pair inside the block the store holds no r for (`pair_r`'s NaN) is refused, never set
-    to 0; so is an r no samples could give."""
+    """A pair within near_bp the store holds no r for (`region_r`'s NaN) is refused, never set
+    to 0, naming both rows; so is an r no samples could give."""
     source = LdStoreSource(_Reader(ld_reader, edit), built["ld_store"])
     with pytest.raises(InputError, match=named) as refused:
         generate_panel(source, [BlockSpan(*BLOCK)], tmp_path / "panel", ancestry="EUR")
@@ -286,20 +285,229 @@ def test_an_ld_store_block_without_a_whole_correlation_is_refused(
     assert not (tmp_path / "panel" / "EUR").exists()
 
 
-def test_an_ld_store_block_past_the_near_band_is_refused(
+def _first_chr22() -> int:
+    v = testdata.variants()
+    return int(v.pos[v.chrom == "22"].min())
+
+
+def test_an_unstored_pair_past_the_near_band_enters_as_0_and_is_counted(
     built: dict[str, Path], tmp_path: Path
 ) -> None:
-    """A block whose rows lie more than near_bp apart needs pairs the LD Store holds only as
-    Far Pairs or the Bound: refused before any r is read, naming the block and near_bp."""
-    v = testdata.variants()
-    first = int(v.pos[v.chrom == "22"].min())
-    span = BlockSpan("22", first, first + 3_500_000)
+    """A block whose rows lie more than near_bp but at most far_bp apart (owner ruling, 2 Dec
+    2026): a pair past near_bp is held only where its code reaches far_code_floor, so each the
+    store does not hold enters as 0 and is counted in the block's quantisation. Worked from the
+    hard calls: r rounded to 1/2047, a pair past near_bp whose code is below the floor set to 0,
+    and the block's eigenvalues those of that matrix, its negative ones clipped."""
+    span = BlockSpan("22", _first_chr22(), _first_chr22() + 3_500_000)
+    attributes = _attributes(built["ld_store"], "ld_store")
+    near, floor = attributes["near_bp"], attributes["far_code_floor"]
     with LdStoreSource.open(built["ld_store"]) as source:
+        made = generate_panel(source, [span], tmp_path / "panel", ancestry="EUR",
+                              stored_variance=1.0)
+    stem = tmp_path / "panel" / "EUR" / "22" / f"{span.start}-{span.end}"
+    table = [line.split("\t") for line in stem.with_suffix(".tsv").read_text().splitlines()[1:]]
+    keys, position = [row[0] for row in table], np.array([int(row[1]) for row in table])
+    every = fx.cpras(np.arange(len(testdata.variants().pos)))
+    by_cpra = {key: row for row, key in enumerate(every)}
+    rows = np.array([by_cpra[key] for key in keys])
+    assert (hand_mac(rows) >= 50).all()
+    code = np.rint(np.corrcoef(fx.hard_calls()[rows][:, kept_columns()].astype(float)) * SCALE)
+    past = np.abs(position[:, None] - position[None, :]) > near
+    unstored = past & (np.abs(code) < floor)
+    assert int(past.sum()) > 0 and position.max() - position.min() > near  # the fixture shows
+    expected = np.where(unstored, 0.0, code / SCALE)
+    (block,) = made.provenance["blocks"].values()
+    assert block["quantisation"]["unstored_far_pairs"] == int(unstored.sum()) // 2 > 0
+    with np.load(stem.with_suffix(".ldeig.npz")) as saved:
+        values = saved["values"]
+    truth = np.clip(np.linalg.eigvalsh(expected)[::-1], 0, None)
+    np.testing.assert_allclose(values, truth, atol=1e-10)
+
+
+class _Provenance:
+    """An LD Store's reader, its provenance's `edits` applied (each a dotted path and value),
+    and each named row's ALT frequency replaced (`frequency`)."""
+
+    def __init__(
+        self, reader: Any, edits: dict[str, Any], frequency: dict[int, float] | None = None
+    ) -> None:
+        import copy
+
+        self._reader, self._frequency = reader, frequency or {}
+        self.provenance = copy.deepcopy(reader.provenance)
+        for path, value in edits.items():
+            *parents, leaf = path.split(".")
+            node = self.provenance
+            for key in parents:
+                node = node[key]
+            node[leaf] = value
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._reader, name)
+
+    def variants(self, rows: npt.NDArray[np.int64]) -> Any:
+        from dataclasses import replace
+
+        found = self._reader.variants(rows)
+        frequency = np.asarray(found.alt_frequency, dtype=np.float64).copy()
+        for at, row in enumerate(np.asarray(rows).tolist()):
+            frequency[at] = self._frequency.get(row, frequency[at])
+        return replace(found, alt_frequency=frequency)
+
+
+def test_an_ld_store_block_past_far_bp_is_refused_naming_it(
+    built: dict[str, Path], tmp_path: Path
+) -> None:
+    """Rows more than far_bp apart need pairs the store never measured (Not Measured): the
+    block is refused before any r is read, naming it and far_bp, and never filled."""
+    from ogquery.ld.store.reader import StoreReader
+
+    far = _attributes(built["ld_store"], "ld_store")["far_bp"]
+    span = BlockSpan("22", _first_chr22(), _first_chr22() + far + 500_000)
+    reader = StoreReader.open(built["ld_store"])
+    try:
+        source = LdStoreSource(_Reader(reader, _never_read), built["ld_store"])
         held = source.block_rows(span, Zone.DIPLOID).position
-        assert held.max() - held.min() > 3_000_000
-        with pytest.raises(InputError, match="3,000,000") as refused:
+        assert held.max() - held.min() > far
+        with pytest.raises(InputError, match=f"far_bp {far:,}") as refused:
             generate_panel(source, [span], tmp_path / "panel", ancestry="EUR")
-    assert span.name in str(refused.value) and "Near Band" in str(refused.value)
+    finally:
+        reader.close()
+    assert span.name in str(refused.value)
+
+
+def _never_read(r: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    raise AssertionError("a block past far_bp read its r")
+
+
+#: The X LD Store's first two rows in the block: 40 and 50 heterozygous females, everyone else
+#: REF. A male's X is one copy (ADR 0109 D1), so their frequencies are over 2·females + males,
+#: and their MACs 40 and 50; over 2n they would be 53.4 and 66.7, both over the floor.
+X_HETEROZYGOUS = (40, 50)
+
+
+@pytest.fixture(scope="module")
+def x_ld_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """An LD Store of chr22's records relabelled non-PAR X, every male hemizygous
+    (`test_build_ploidy`), built from genotypes, so it records its sex split."""
+    import opengwasdb.ld
+
+    root = tmp_path_factory.mktemp("x-ld-store")
+    calls = ploidy.hemizygous(fx.hard_calls()[ploidy.chr22()], ploidy.MALES)
+    at = int(np.searchsorted(ploidy.chr22(), block_rows()[0]))
+    females = np.flatnonzero(~ploidy.MALES)
+    for offset, carriers in enumerate(X_HETEROZYGOUS):
+        calls[at + offset] = 0
+        calls[at + offset, females[:carriers]] = 1
+    pgen = ploidy.write(root / "x", "X", calls)
+    opengwasdb.ld.build(fx.inputs(pgen, 0, r_scale=SCALE), root / "store")
+    return root / "store"
+
+
+X_SPAN = BlockSpan("X", BLOCK[1], BLOCK[2])
+
+
+def test_x_mac_counts_a_male_s_one_copy_by_the_store_s_sex_split(
+    x_ld_store: Path, tmp_path: Path
+) -> None:
+    """The reviewer's case at the Test Panel's scale: 40 heterozygous females, true MAC 40, are
+    dropped at the floor of 50; 50 are kept. The store records the split it counted by."""
+    ploidy_record = _attributes(x_ld_store, "ld_store")["variant_filters"]["ploidy"]
+    assert (ploidy_record["males"], ploidy_record["females"]) == (386, 385)
+    with LdStoreSource.open(x_ld_store) as source:
+        found = source.block_rows(X_SPAN, Zone.X_HEMIZYGOUS)
+        generate_panel(source, [X_SPAN], tmp_path / "panel", ancestry="EUR")
+    assert found.mac[:2].tolist() == [40.0, 50.0]
+    table = (tmp_path / "panel" / "EUR" / "X" / f"{BLOCK[1]}-{BLOCK[2]}.tsv").read_text()
+    assert f"{found.cpra[0]}\t" not in table and f"{found.cpra[1]}\t" in table
+
+
+def test_x_mac_of_50_males_and_50_females_with_40_heterozygous_is_40(x_ld_store: Path) -> None:
+    """The reviewer's numbers: a store of 50 males and 50 females recording an ALT frequency of
+    40 copies, as float32 holds it, over 2·50 + 50: its MAC is 40, below the floor, never the
+    53.3 that frequency x 2n gives."""
+    from ogquery.ld.store.reader import StoreReader
+
+    reader = StoreReader.open(x_ld_store)
+    try:
+        first = int(reader.rows_in("X", BLOCK[1], BLOCK[2])[0])
+        edits = {"panel.n": 100, "variant_filters.ploidy.males": 50,
+                 "variant_filters.ploidy.females": 50}
+        frequency = {first: float(np.float32(40 / 150))}
+        source = LdStoreSource(_Provenance(reader, edits, frequency), x_ld_store)
+        found = source.block_rows(X_SPAN, Zone.X_HEMIZYGOUS)
+    finally:
+        reader.close()
+    assert found.mac[0] == 40.0
+
+
+@pytest.mark.parametrize(
+    ("edits", "named"),
+    [({"source.kind": "ld_matrix", "variant_filters.ploidy.males": None,
+       "variant_filters.ploidy.females": None}, "records no copy count for non-PAR X"),
+     ({"variant_filters.ploidy.males": None}, "records no copy count for non-PAR X"),
+     ({"variant_filters.ploidy.males": 385}, "385 males and 385 females of n 771")],
+)
+def test_x_is_refused_from_a_store_that_records_no_sex_split(
+    x_ld_store: Path, edits: dict[str, Any], named: str
+) -> None:
+    """Pan-UKB's import records its source as an ld_matrix and no sexes: its frequencies'
+    copies on non-PAR X are unknown, so its X is refused, never counted over 2n; so is a split
+    that is not the store's n."""
+    from ogquery.ld.store.reader import StoreReader
+
+    reader = StoreReader.open(x_ld_store)
+    try:
+        source = LdStoreSource(_Provenance(reader, edits), x_ld_store)
+        with pytest.raises(InputError, match=named):
+            source.block_rows(X_SPAN, Zone.X_HEMIZYGOUS)
+    finally:
+        reader.close()
+
+
+def test_a_float32_frequency_of_an_exact_mac_of_50_keeps_its_floor(
+    ld_reader: Any, built: dict[str, Path], tmp_path: Path
+) -> None:
+    """n = 665: an exact MAC of 50 is a frequency of 50/1330, which float32 stores as a value
+    whose product with 1330 is 49.9999975. Rounded to the stored frequency's precision it is 50,
+    and the row is kept."""
+    span = BlockSpan(*BLOCK)
+    first = int(ld_reader.rows_in(*BLOCK)[0])
+    frequency = float(np.float32(50 / 1330))
+    assert frequency * 1330 < 50
+    source = LdStoreSource(_Provenance(ld_reader, {"panel.n": 665}, {first: frequency}),
+                           built["ld_store"])
+    found = source.block_rows(span, Zone.DIPLOID)
+    made = generate_panel(source, [span], tmp_path / "panel", ancestry="EUR")
+    assert found.mac[0] == 50.0
+    (block,) = made.provenance["blocks"].values()
+    assert block["n"] == 665
+    table = (tmp_path / "panel" / "EUR" / "22" / f"{BLOCK[1]}-{BLOCK[2]}.tsv").read_text()
+    assert f"{found.cpra[0]}\t" in table
+
+
+def test_a_chromosome_the_store_does_not_hold_is_refused(
+    built: dict[str, Path], tmp_path: Path
+) -> None:
+    """The store holds chromosomes 21 and 22: a block on 1 is refused, naming it, never
+    generated as a block with no rows (`empty_blocks`)."""
+    span = BlockSpan("1", 1_000_000, 2_000_000)
+    with LdStoreSource.open(built["ld_store"]) as source, \
+            pytest.raises(InputError, match="1/1000000-2000000"):
+        generate_panel(source, [span], tmp_path / "panel", ancestry="EUR")
+    assert not (tmp_path / "panel" / "EUR").exists()
+
+
+@pytest.mark.parametrize("kind", ["ld_store", "genotypes"])
+def test_a_source_of_another_ancestry_is_refused(
+    built: dict[str, Path], tmp_path: Path, kind: str
+) -> None:
+    """The Test Panel's stores record EUR: a panel for AFR from either is refused, naming it."""
+    opener = LdStoreSource if kind == "ld_store" else GenotypeStoreSource
+    with opener.open(built[kind]) as source, pytest.raises(InputError, match="'EUR'") as refused:
+        generate_panel(source, [BlockSpan(*BLOCK)], tmp_path / "panel", ancestry="AFR")
+    assert str(built[kind]) in str(refused.value) and "'AFR'" in str(refused.value)
+    assert not (tmp_path / "panel").exists()
 
 
 @pytest.fixture(scope="module")
@@ -373,6 +581,7 @@ class _Unread:
     """A source that refuses to be read: the composite's checks run before any block."""
 
     ld_from = "nowhere: it is never read"
+    ancestry = "EUR"
 
     def __init__(self, kind: str) -> None:
         import hashlib
@@ -410,7 +619,8 @@ def test_the_eur_split_takes_par_y_and_mt_from_the_genotype_store() -> None:
     ("parts", "named"),
     [
         # A block across PAR1's end: two ploidy zones, refused (ADR 0109 D4).
-        ([("ld_store", [BlockSpan("X", 2_700_000, 2_800_000)])], "pseudoautosomal"),
+        ([("ld_store", [BlockSpan("X", 2_700_000, 2_800_000)]),
+          ("genotype_store", [BlockSpan(*BLOCK)])], "pseudoautosomal"),
         # One block from both sources.
         ([("ld_store", [BlockSpan(*BLOCK)]), ("genotype_store", [BlockSpan(*BLOCK)])],
          "22/20000000-20061000"),
@@ -449,9 +659,14 @@ def test_blocks_sharing_an_endpoint_are_one_composite(
     }
 
 
+@pytest.mark.timeout(60)  # --jobs 2 spawns two worker processes, each importing the package
 def test_the_cli_generates_the_composite_and_records_its_regions_files(
-    built: dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    built: dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """In two worker processes; the regions file is read once, and the blocks and the SHA-256
+    the panel records are both of that one read."""
+    import builtins
     import hashlib
 
     from opengwasdb.ld.cli import main
@@ -461,10 +676,24 @@ def test_the_cli_generates_the_composite_and_records_its_regions_files(
         "chr\tstart\tend\n"
         f"{BLOCK[0]}\t{BLOCK[1]}\t{BLOCK[2]}\n{PAR_SPAN.chrom}\t{PAR_SPAN.start}\t{PAR_SPAN.end}\n"
     )
+    reads: list[str] = []
+    real_bytes, real_text, real_open = Path.read_bytes, Path.read_text, builtins.open
+
+    def counted(real: Any) -> Any:
+        def read(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(path, str | os.PathLike) and Path(path) == regions:
+                reads.append(real.__name__)
+            return real(path, *args, **kwargs)
+        return read
+
+    monkeypatch.setattr(Path, "read_bytes", counted(real_bytes))
+    monkeypatch.setattr(Path, "read_text", counted(real_text))
+    monkeypatch.setattr(builtins, "open", counted(real_open))
     argv = ["panel", str(tmp_path / "panel"), "--ld-store", str(built["ld_store"]),
             "--genotypes", str(built["par_genotypes"]), "--blocks", str(regions),
-            "--ancestry", "EUR", "--threads", "1"]
+            "--ancestry", "EUR", "--threads", "1", "--jobs", "2"]
     assert main(argv) == 0
+    assert len(reads) == 1, reads
     printed = json.loads(capsys.readouterr().out)
     assert (printed["n_blocks"], printed["empty_blocks"]) == (2, [])
     assert [s["kind"] for s in printed["sources"]] == ["ld_store", "genotype_store"]
@@ -476,24 +705,173 @@ def test_the_cli_generates_the_composite_and_records_its_regions_files(
         assert printed["panel_digest"] == panel_digest(tmp_path / "panel", "EUR", genome)
 
 
+_VALID = {"scale": SCALE, "unstored_far_pairs": 0, "negative_eigenvalues": 0, "negative_mass": 0.0}
+
+
+def _gated(built: dict[str, Path], root: Path, edit: Any) -> None:
+    """The panel at `root` with `edit` applied to its manifest's blocks, opened at the gate."""
+    path = root / "EUR" / "cpra_panel.json"
+    document = json.loads(path.read_text())
+    edit(document["cpra_panel"]["blocks"])
+    path.write_text(json.dumps(document))
+    with ByteGenome.open(built["genome"]) as genome:
+        open_cpra_panel(root, "EUR", genome)
+
+
 @pytest.mark.parametrize(
     "quantisation",
-    [{"scale": 0, "negative_eigenvalues": 0, "negative_mass": 0.0},
-     {"scale": SCALE, "negative_eigenvalues": 0, "negative_mass": -1.0},
-     {"scale": SCALE, "negative_eigenvalues": 0}],
+    [{**_VALID, "scale": 0}, {**_VALID, "negative_mass": -1.0},
+     {**_VALID, "negative_mass": float("inf")}, {**_VALID, "negative_mass": float("nan")},
+     {**_VALID, "unstored_far_pairs": 1.5}, {**_VALID, "negative_eigenvalues": True},
+     {key: value for key, value in _VALID.items() if key != "unstored_far_pairs"},
+     {key: value for key, value in _VALID.items() if key != "negative_mass"},
+     None],
 )
-def test_a_block_s_malformed_quantisation_is_refused_at_the_gate(
-    built: dict[str, Path], both: dict[str, Path], tmp_path: Path, quantisation: dict[str, Any]
+def test_an_ld_store_block_s_quantisation_is_required_and_whole_at_the_gate(
+    built: dict[str, Path], both: dict[str, Path], tmp_path: Path,
+    quantisation: dict[str, Any] | None,
 ) -> None:
+    """An LD Store block's quantisation is required (None: removed), each count a whole number
+    and its mass finite and non-negative; anything else is refused at the one gate."""
     import shutil
 
     root = tmp_path / "panel"
     shutil.copytree(both["ld"], root)
-    path = root / "EUR" / "cpra_panel.json"
-    document = json.loads(path.read_text())
-    (block,) = document["cpra_panel"]["blocks"].values()
-    block["quantisation"] = quantisation
-    path.write_text(json.dumps(document))
-    with ByteGenome.open(built["genome"]) as genome:
-        with pytest.raises(CpraPanelError, match="quantisation"):
-            open_cpra_panel(root, "EUR", genome)
+
+    def edit(blocks: dict[str, Any]) -> None:
+        (block,) = blocks.values()
+        assert block["quantisation"] == {**_VALID, "negative_mass": 0.0}  # the fixture's own
+        if quantisation is None:
+            del block["quantisation"]
+        else:
+            block["quantisation"] = quantisation
+
+    with pytest.raises(CpraPanelError, match="quantisation"):
+        _gated(built, root, edit)
+
+
+def test_a_genotype_block_with_a_quantisation_is_refused_at_the_gate(
+    built: dict[str, Path], composite: tuple[Path, GeneratedPanel, list[Part]], tmp_path: Path
+) -> None:
+    """A block from a Genotype Store holds its dosages' r, never a quantised one: a manifest
+    that records a quantisation for it is refused, naming its source's kind."""
+    import shutil
+
+    root = tmp_path / "panel"
+    shutil.copytree(composite[0], root)
+    with pytest.raises(CpraPanelError, match="quantisation, though its source is a genotype"):
+        _gated(built, root, lambda blocks: blocks[PAR_SPAN.name].update(quantisation=_VALID))
+
+
+def test_a_panel_of_one_source_keeps_overlapping_blocks(
+    built: dict[str, Path], tmp_path: Path
+) -> None:
+    """#535's behaviour: the overlap refusal is the composite's. One source's blocks, two of
+    them overlapping, are generated as its regions file gives them."""
+    spans = [BlockSpan("22", BLOCK[1], 20_040_000), BlockSpan("22", 20_030_000, BLOCK[2])]
+    with GenotypeStoreSource.open(built["genotypes"]) as source:
+        made = generate_panel(source, spans, tmp_path / "panel", ancestry="EUR")
+    assert sorted(made.provenance["blocks"]) == sorted(span.name for span in spans)
+
+
+@pytest.mark.timeout(60)  # it spawns two worker processes, each importing the package
+def test_blocks_generated_in_worker_processes_make_the_same_panel(
+    built: dict[str, Path], tmp_path: Path
+) -> None:
+    """The composite generated by two worker processes, each opening both stores again and
+    using one BLAS thread: the same manifest, files and digest as generated here on one thread,
+    block by block in order. (A decomposition's last bits follow its BLAS threads, so a panel
+    is reproduced at the threads it was made with.)"""
+    from threadpoolctl import threadpool_limits
+
+    from opengwasdb.ld.build.cpra_panel import Jobs
+
+    made = {}
+    for name, jobs in (("here", None), ("workers", Jobs(2, threads=1))):
+        with LdStoreSource.open(built["ld_store"]) as ld, \
+                GenotypeStoreSource.open(built["par_genotypes"]) as genotypes, \
+                threadpool_limits(limits=1):
+            parts = composite_parts([BlockSpan(*BLOCK), PAR_SPAN], ld_store=ld,
+                                    genotypes=genotypes)
+            made[name] = generate_composite(parts, tmp_path / name, ancestry="EUR", jobs=jobs)
+    here, workers = made["here"], made["workers"]
+    assert len(here.provenance["blocks"]) == 2
+    assert workers.provenance == here.provenance and workers.digest == here.digest
+    for name in here.provenance["blocks"]:
+        for suffix in fmt.BLOCK_FILES:
+            path = Path("EUR") / f"{name}{suffix}"
+            workers_bytes = (tmp_path / "workers" / path).read_bytes()
+            assert workers_bytes == (tmp_path / "here" / path).read_bytes()
+
+
+def test_a_source_made_from_a_reader_of_the_caller_s_own_is_not_reopened(
+    ld_reader: Any, built: dict[str, Path], tmp_path: Path
+) -> None:
+    """A worker process would open the store again, without the caller's reader: refused."""
+    from opengwasdb.ld.build.cpra_panel import Jobs
+
+    source = LdStoreSource(_Reader(ld_reader, lambda r: r), built["ld_store"])
+    with pytest.raises(InputError, match="reader of the caller's own"):
+        generate_panel(source, [BlockSpan(*BLOCK)], tmp_path / "panel", ancestry="EUR",
+                       jobs=Jobs(2))
+
+
+def test_a_block_past_lapack_s_32_bit_indices_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LAPACK built with 32-bit integers addresses at most 2^31 - 1 elements: a block whose r
+    has more is refused, never decomposed. Shown at a limit of 3 rows."""
+    from opengwasdb.ld.build import ld_store_source
+
+    assert ld_store_source.LAPACK_ROWS**2 <= 2**31 - 1 < (ld_store_source.LAPACK_ROWS + 1) ** 2
+    monkeypatch.setattr(ld_store_source, "LAPACK_ROWS", 3)
+    with pytest.raises(InputError, match="4 rows, past the 3"):
+        ld_store_source.correlation_eigensystem(np.eye(4), SCALE, BlockSpan(*BLOCK))
+
+
+def _legacy_panel(root: Path, blocks: dict[str, list[str]]) -> Path:
+    """A legacy panel's directory: per chromosome, each named block's files, and a log."""
+    for chrom, names in blocks.items():
+        (root / chrom).mkdir(parents=True)
+        for name in names:
+            for suffix in (".tsv", ".ldeig.npz", ".ldeig.rds", ".afreq"):
+                (root / chrom / f"{name}{suffix}").write_bytes(b"")
+    (root / "full.log").write_text("not a block\n")
+    return root
+
+
+def test_the_regions_file_of_a_legacy_panel_is_its_blocks_by_name(tmp_path: Path) -> None:
+    """The UKB EUR panel's blocks, as the composite takes them (owner ruling, 2 Dec 2026): every
+    autosome in order, each block by start, the same bytes from the same directory."""
+    from opengwasdb.ld.build.cpra_panel import read_blocks
+    from opengwasdb.ld.build.panel_regions import AUTOSOMES, main
+
+    blocks = {chrom: [f"{10 * i + 1}-{10 * i + 11}" for i in range(2)] for chrom in AUTOSOMES}
+    blocks["2"] = ["100-200", "16103-1170341", "99-100"]  # by start, not by name
+    root = _legacy_panel(tmp_path / "ukb", blocks)
+    assert main([str(root), str(tmp_path / "regions.tsv")]) == 0
+    lines = (tmp_path / "regions.tsv").read_text().splitlines()
+    assert lines[:3] == ["chr\tstart\tend", "1\t1\t11", "1\t11\t21"]
+    assert lines[3:6] == ["2\t99\t100", "2\t100\t200", "2\t16103\t1170341"]
+    assert len(lines) == 1 + 2 * 22 + 1 and lines[-1] == "22\t11\t21"
+    spans = read_blocks(tmp_path / "regions.tsv", "EUR")
+    assert len(spans) == 45 and spans[2] == BlockSpan("2", 99, 100)
+    with pytest.raises(InputError, match="written once"):
+        main([str(root), str(tmp_path / "regions.tsv")])
+
+
+@pytest.mark.parametrize(
+    ("blocks", "named"),
+    [({"1": ["1-2"]}, "lacks"),
+     ({**{str(c): ["1-2"] for c in range(1, 23)}, "X": ["1-2"]}, "besides"),
+     ({**{str(c): ["1-2"] for c in range(1, 22)}, "22": ["5-3"]}, "start at most end"),
+     ({**{str(c): ["1-2"] for c in range(1, 22)}, "22": ["5-6x"]}, "<start>-<end>"),
+     ({**{str(c): ["1-2"] for c in range(1, 22)}, "22": []}, "no block")],
+)
+def test_a_legacy_panel_s_directory_out_of_form_is_refused(
+    tmp_path: Path, blocks: dict[str, list[str]], named: str
+) -> None:
+    from opengwasdb.ld.build.panel_regions import panel_regions
+
+    with pytest.raises(InputError, match=named):
+        panel_regions(_legacy_panel(tmp_path / "ukb", blocks))
