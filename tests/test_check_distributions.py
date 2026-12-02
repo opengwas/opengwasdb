@@ -235,12 +235,12 @@ def test_anything_but_one_sdist_and_one_wheel_is_refused(tmp_path: Path) -> None
         check_distributions.find_archives(dist)
 
 
-#: The marker of epic #525's temporary git pin of ogquery: the exact phrase, opening a
-#: comment line of the block above `[project]`'s ogquery requirement (pyproject.toml).
-_TEMPORARY_MARKER = re.compile(r"\s*#\s*TEMPORARY \(epic #525\)")
-#: What the temporary pin pins: ogquery's integration branch for the epic.
+#: The marker of an epic's temporary git pin of ogquery: the exact phrase, naming the epic,
+#: opening a comment line of the block above `[project]`'s ogquery requirement (pyproject.toml).
+#: Epic #525 used it first (e760b0da), and #526 for #538's reader.
+_TEMPORARY_MARKER = re.compile(r"\s*#\s*TEMPORARY \(epic #\d+\)")
+#: What a temporary pin pins: an ogquery commit, by its full hash (`rev`) or by a branch.
 _OGQUERY_GIT = "https://github.com/opengwas/ogquery"
-_OGQUERY_BRANCH = "orch/525-cpra"
 
 
 def _ogquery_pin(pyproject: str) -> tuple[str, frozenset[str]]:
@@ -271,12 +271,12 @@ def _ogquery_pin_problem(pyproject: str, lock: str) -> str | None:
     """What is wrong with how `pyproject.toml` and `pixi.lock` pin ogquery, or None.
 
     A release pin is the normal form: `[project]` requires ``>=M.m,<M.(m+1)``, and pixi
-    pins that same range, not a git source. Epic #525 pins ogquery by git until its
-    release at the epic's end, and a git build is versioned ``M.m.p.devN``; so while
-    the marker opens a line of the comment at the requirement, and only then, pixi must
-    pin ogquery's integration branch by git, the lock must hold a build of it, and the
-    floor must be that build's own ``M.m.p.dev0``, which no older build and no stale
-    release satisfies. Nothing else passes."""
+    pins that same range, not a git source. An epic may pin ogquery by git until its
+    release, and a git build is versioned ``M.m.p.devN``; so while the marker opens a line
+    of the comment at the requirement, and only then, pixi must pin an ogquery commit by
+    git -- by `rev`, its full hash, or by `branch` -- the lock must hold a build of exactly
+    that ref, and the floor must be that build's own ``M.m.p.dev0``, which no older build
+    and no stale release satisfies. Nothing else passes."""
     comment, specifiers = _ogquery_pin(pyproject)
     temporary = any(_TEMPORARY_MARKER.match(line) for line in comment.splitlines())
     pixi = tomllib.loads(pyproject)["tool"]["pixi"]["pypi-dependencies"]["ogquery"]
@@ -300,12 +300,16 @@ def _ogquery_pin_problem(pyproject: str, lock: str) -> str | None:
 def _temporary_pin_problem(floor: str, pixi: dict[str, object], lock: str) -> str | None:
     if str(pixi.get("git", "")).removesuffix(".git") != _OGQUERY_GIT:
         return f"the temporary pin {pixi} is not a git pin of {_OGQUERY_GIT}"
-    if pixi.get("branch") != _OGQUERY_BRANCH:
-        return f"the temporary pin is on branch {pixi.get('branch')!r}, not {_OGQUERY_BRANCH}"
+    refs = [(kind, str(pixi[kind])) for kind in ("rev", "branch") if kind in pixi]
+    if len(refs) != 1:
+        return f"the temporary pin {pixi} names neither one rev nor one branch"
+    kind, ref = refs[0]
+    if kind == "rev" and not re.fullmatch(r"[0-9a-f]{40}", ref):
+        return f"the temporary pin's rev {ref!r} is not a full commit hash"
     source, version = _locked_ogquery(lock)
-    branch = _OGQUERY_BRANCH.replace("/", "%2F")
-    if not source.startswith(f"git+{_OGQUERY_GIT}.git?branch={branch}#"):
-        return f"pixi.lock's ogquery is {source}, not a build of {_OGQUERY_BRANCH}"
+    built = f"git+{_OGQUERY_GIT}.git?{kind}={ref.replace('/', '%2F')}#"
+    if not source.startswith(built) or (kind == "rev" and not source.endswith(f"#{ref}")):
+        return f"pixi.lock's ogquery is {source}, not a build of {kind} {ref}"
     build = re.fullmatch(r"(\d+\.\d+\.\d+)\.dev\d+(\+[0-9a-z.]+)?", version)
     if build is None:
         return f"pixi.lock's ogquery {version} is not a git build's version"
@@ -337,6 +341,12 @@ _GIT_PIN = (
     'extras = ["genotype"] }'
 )
 _GIT_BUILD = "0.6.1.dev11+g945737c8f"
+_REV = "945737c8ffadc31d44984d9a4b6d4eb3c0f6a15b"
+_REV_PIN = (
+    f'{{ git = "https://github.com/opengwas/ogquery.git", rev = "{_REV}", '
+    'extras = ["genotype"] }'
+)
+_REV_SOURCE = f"git+https://github.com/opengwas/ogquery.git?rev={_REV}#{_REV}"
 _GIT_SOURCE = (
     "git+https://github.com/opengwas/ogquery.git?branch=orch%2F525-cpra#945737c8ffadc31d4498"
 )
@@ -372,7 +382,20 @@ _RELEASED = {"pixi": _release_pin(">=0.7,<0.8"), "version": "0.7.0",
         (_pin_files(_RELEASE_COMMENT, "ogquery>=0.6.1.dev0,<0.7"),
          "floor 0.6.1.dev0 is not M.m, a release's"),
         (_pin_files(_RELEASE_COMMENT, "ogquery>=0.7,<0.8"), "is pinned by git"),
-        (_pin_files(_TEMPORARY_COMMENT.replace("#525", "#999"), "ogquery>=0.6.1.dev0,<0.7"),
+        # Any epic's marker, and a pin by rev, the full commit hash its build was locked from.
+        (_pin_files(_TEMPORARY_COMMENT.replace("#525", "#526"), "ogquery>=0.6.1.dev0,<0.7"),
+         None),
+        (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.7", pixi=_REV_PIN,
+                    source=_REV_SOURCE), None),
+        (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.7", pixi=_REV_PIN),
+         f"not a build of rev {_REV}"),
+        (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.7",
+                    pixi=_REV_PIN.replace(_REV, _REV[:12]), source=_REV_SOURCE),
+         "is not a full commit hash"),
+        (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.7", pixi=_REV_PIN,
+                    source=_REV_SOURCE.replace(f"#{_REV}", "#" + "0" * 40)),
+         f"not a build of rev {_REV}"),
+        (_pin_files(_TEMPORARY_COMMENT.replace("#525", "#issue"), "ogquery>=0.6.1.dev0,<0.7"),
          "floor 0.6.1.dev0 is not M.m, a release's"),
         (_pin_files("  # Not TEMPORARY (epic #525) any more.\n", "ogquery>=0.6.1.dev0,<0.7"),
          "floor 0.6.1.dev0 is not M.m, a release's"),
@@ -390,7 +413,7 @@ _RELEASED = {"pixi": _release_pin(">=0.7,<0.8"), "version": "0.7.0",
         # The temporary pin somewhere else.
         (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.7",
                     pixi=_GIT_PIN.replace("orch/525-cpra", "main")),
-         "on branch 'main', not orch/525-cpra"),
+         "not a build of branch main"),
         (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.7",
                     pixi=_GIT_PIN.replace("opengwas/ogquery", "someone/ogquery")),
          "is not a git pin of https://github.com/opengwas/ogquery"),
@@ -399,7 +422,7 @@ _RELEASED = {"pixi": _release_pin(">=0.7,<0.8"), "version": "0.7.0",
          "is not a git pin of https://github.com/opengwas/ogquery"),
         (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.7",
                     source=_GIT_SOURCE.replace("orch%2F525-cpra", "main")),
-         "not a build of orch/525-cpra"),
+         "not a build of branch orch/525-cpra"),
         (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.7", version="0.6.1"),
          "0.6.1 is not a git build's version"),
         # Ranges that are no pin's.
@@ -413,11 +436,11 @@ _RELEASED = {"pixi": _release_pin(">=0.7,<0.8"), "version": "0.7.0",
                     _release_pin(">=0.6,<0.8")}), "pixi pins ogquery ['<0.8', '>=0.6']"),
     ],
 )
-def test_the_ogquery_pin_is_a_release_s_unless_marked_temporary_under_epic_525(
+def test_the_ogquery_pin_is_a_release_s_unless_marked_temporary_under_an_epic(
     files: tuple[str, str], problem: str | None
 ) -> None:
-    """The temporary git pin passes only beside the marker, on ogquery's integration
-    branch, with the locked build's floor; a release's range passes only without it,
+    """The temporary git pin passes only beside an epic's marker, on the commit or branch the
+    lock built, with the locked build's floor; a release's range passes only without it,
     pinned the same by pixi; nothing else passes."""
     pyproject, lock = files
     assert _locked_ogquery(lock)[1] in {_GIT_BUILD, "0.7.0", "0.6.1"}

@@ -44,7 +44,9 @@ dependencies = [
   # 0.6 the index-space guard (opengwas/ogquery#13): every index-taking read names the
   # space it was made in (`expect_space=`), and `digests.projected_arrays` (#521).
   # The 0.4.0 reader supplies CPRA, ALT orientation and integer dbSNP indexes (#525).
-  "ogquery>=0.10,<0.11",
+  # TEMPORARY (epic #526): pinned by git to ogquery's orch/526/538 commit, the Genotype Store
+  # 0.3.0 reader (#538), until ogquery releases it.
+  "ogquery>=0.10.1.dev0,<0.11",
   "numpy>=2.0,<2.5",
   "zarr>=3.4,<4",
   # 0.17 is the first numcodecs that locks Blosc's global context on decompress
@@ -71,7 +73,7 @@ dependencies = [
 # ogquery's reader. Both import pgenlib inside those paths only, so `import opengwasdb.ld` and
 # every LD Store read work without it; a build or a Genotype Store read without it raises
 # ogquery's `GenotypeExtraMissing`, naming `ogquery[genotype]`, which this extra installs.
-ld-build = ["ogquery[genotype]>=0.10,<0.11"]
+ld-build = ["ogquery[genotype]>=0.10.1.dev0,<0.11"]
 # Importing a producer's LD (Pan-UKB's LD matrices, opengwasdb.ld.build.importing).
 # ogld's extra also carried pyliftover, which is a dependency of the package
 # itself here (above), so the extra is lz4 alone.
@@ -94,7 +96,7 @@ dev = [
   "pyyaml>=6",
   "pytest-timeout>=2.3",
   "hypothesis>=6.100",
-  "ogquery[genotype]>=0.10,<0.11",
+  "ogquery[genotype]>=0.10.1.dev0,<0.11",
   "lz4>=4",
 ]
 
@@ -317,7 +319,9 @@ opengwasdb = { path = ".", editable = true }
 # naming it keeps the pin visible beside the conda dependencies (#475).
 # The `genotype` extra gives the dev and test environments pgenlib and threadpoolctl, which the
 # Test Panel's fixtures and every Genotype Store test need.
-ogquery = { version = ">=0.10,<0.11", extras = ["genotype"] }
+# TEMPORARY (epic #526): by rev, the #538 reader commit, until ogquery publishes it (#525's
+# precedent, e760b0da).
+ogquery = { git = "https://github.com/opengwas/ogquery.git", rev = "bb2331154f0157031beabb419d62de64b02cab0e", extras = ["genotype"] }
 
 [tool.pixi.dependencies]
 # zarr 3.4 requires python >=3.12 and numpy >=2 (#244); ogquery, the Store

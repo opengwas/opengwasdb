@@ -19,5 +19,9 @@
   Genotype Store holding them clumps its Y and MT rows at each chromosome's t_far, and
   `ld_stores_y` and `ld_stores_mt` record it with that chromosome's n and t_far
   (`clumps.held_haploid`). `--ld-store-y` and `--ld-store-mt` stay for LD Stores and Genotype
-  Stores before 0.3.0; another store given beside a 0.3.0 Store holding that chromosome is
-  refused. A CLI help change for opengwasdb-stores' documentation.
+  Stores before 0.3.0, and for a 0.3.0 Genotype Store of Y or MT alone beside an LD Store without
+  them (EUR's Y and MT beside Pan-UKB's LD Store); another store given beside a 0.3.0 Store holding
+  that chromosome is refused, the same path accepted. A CLI help change for opengwasdb-stores'
+  documentation. Requires ogquery's Genotype Store 0.3.0 reader, which also judges a request on a
+  masked chromosome by its own t_far: pinned by git, temporarily, to ogquery `bb23311`
+  (`>=0.10.1.dev0,<0.11`) until it is released.
