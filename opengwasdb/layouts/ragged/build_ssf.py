@@ -48,7 +48,12 @@ from opengwasdb.layouts.build_manifest import check_ragged_sd_scale, original_sd
 from opengwasdb.layouts.ragged import RAGGED_REFERENCE_ASSEMBLY, RaggedBuildResult, trait_positions
 from opengwasdb.layouts.ragged.analyses import molecular_analysis
 from opengwasdb.layouts.ragged.by_variant import build_variant_index
-from opengwasdb.layouts.ragged.cpra_rows import CpraHarvest, HeldRows, on_cpras
+from opengwasdb.layouts.ragged.cpra_rows import (
+    CpraHarvest,
+    HeldRows,
+    on_cpras,
+    settle_batches,
+)
 from opengwasdb.layouts.ragged.provenance import ragged_provenance
 from opengwasdb.layouts.ragged.ssf_lift import (
     STORE_BUILD,
@@ -98,6 +103,7 @@ from opengwasdb.variants.normalise import (
 from opengwasdb.variants.routing import SourceKey, collapse_duplicates, union_names
 from opengwasdb.variants.routing.cpra import HeldSettlement
 from opengwasdb.variants.routing.keys import note_origin
+from opengwasdb.variants.routing.lift_rsid import lift_rsid_check
 from opengwasdb.variants.rsid import RsidConflictPolicy
 
 _MISSING = {"", ".", "NA", "NaN", "nan", "None"}
@@ -643,7 +649,9 @@ def _ingest_ssf_sources(
     build with a source to lift holds every Analysis's admitted rows until the
     lift has placed their sites together (`_ingest_lifted`).
     """
-    settled = None if request.cpra is None else _Settling(HeldSettlement(request.cpra.genome))
+    settled = None if request.cpra is None else _Settling(
+        HeldSettlement(request.cpra.genome, lift_rsid_check(request.dbsnp))
+    )
     if any(a.source_build != STORE_BUILD for a in analytes):
         return _ingest_lifted(analytes, record, rules, request.lift, settled)
     per_analysis: list[list[_Assoc]] = []
@@ -688,14 +696,20 @@ class _Settling:
         ``gate``, the rest keyed by CPRA and signed for ALT. ``how`` says how they reached
         GRCh38, and ``sources`` holds a lifted batch's source ALIDs, its sites' own."""
         label = f"Analysis {gate.rules.analysis_id}'s reader"
+        held = [
+            replace(how, sites=source_sites(
+                batch if sources is None else replace(batch, alid=sources[at])
+            ))
+            for at, batch in enumerate(batches)
+        ]
+        declared = [batch.declarations(every_row, label) for batch in batches]
+        settled = settle_batches(
+            batches, held, declared, self.settlement, gate.rules.analysis_id
+        )
         out = []
-        for at, batch in enumerate(batches):
-            spelt = batch if sources is None else replace(batch, alid=sources[at])
-            held = replace(how, sites=source_sites(spelt))
-            rows = on_cpras(
-                batch, held, batch.declarations(every_row, label), gate, self.settlement
-            )
-            self.harvest.add(rows, held, rank)
+        for batch, one, rows_settled in zip(batches, held, settled, strict=True):
+            rows = on_cpras(batch, one, rows_settled, gate)
+            self.harvest.add(rows, one, rank)
             out.append(rows.batch)
         return out
 
@@ -725,7 +739,8 @@ def _ingest_lifted(
         held, every_row = _read_held(analytes, gates)
         lifted = [a.source_build != STORE_BUILD for a in analytes]
         placement = place_held_sources(
-            list(zip(lifted, held, strict=True)), options, _targets(settled, every_row)
+            list(zip(lifted, held, strict=True)), options,
+            _targets(settled, every_row, [a.analysis_id for a in analytes]),
         )
         harvest = _Harvest()
         per_analysis: list[list[_Assoc]] = []
@@ -756,9 +771,11 @@ def _read_held(
     return [batches for batches, _ in read], [said for _, said in read]
 
 
-def _targets(settled: _Settling | None, every_row: list[bool | None]) -> CpraTargets | None:
+def _targets(
+    settled: _Settling | None, every_row: list[bool | None], analyses: list[str]
+) -> CpraTargets | None:
     """What a 0.4.0 lift settles its collisions against; None for a 0.3.0 build."""
-    return None if settled is None else CpraTargets(settled.settlement, every_row)
+    return None if settled is None else CpraTargets(settled.settlement, every_row, analyses)
 
 
 def _harvest_for(

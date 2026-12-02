@@ -544,12 +544,20 @@ class Columns:
     #: GWAS-SSF file's `hm_code`, #517), read from every row's cell, an undecided row's
     #: too; None for one whose reader says it of every row.
     declared: np.ndarray | None = None
+    #: Each row's `ReaderAssociation.unplaced` (#542), None while no row is one: only an
+    #: undecided row can be, since the columns decide no row its harmoniser placed nowhere.
+    unplaced: np.ndarray | None = None
+    #: Each such row's own rsid (`ReaderAssociation.unplaced_rsid`), held where
+    #: ``unplaced`` is (#542).
+    unplaced_rsid: list[str] | None = None
 
     def place(self, rows: Iterable[tuple[int, ReaderAssociation | None]]) -> None:
         """Put each undecided row's association, where it has one, in its place."""
         for row, association in rows:
             if association is None:
                 continue
+            if association.unplaced:
+                self._place_unplaced(row, association.unplaced_rsid)
             if association.position > INT64_MAX and self.position.dtype != object:
                 self.position = self.position.astype(object)
             self.chromosome[row] = association.chromosome
@@ -560,6 +568,14 @@ class Columns:
             self._place_score(row, association)
             self.kept[row] = True
 
+
+    def _place_unplaced(self, row: int, rsid: str) -> None:
+        """Flag ``row`` one its harmoniser placed nowhere, carrying ``rsid`` (#542)."""
+        if self.unplaced is None or self.unplaced_rsid is None:
+            self.unplaced = np.zeros(len(self.kept), dtype=bool)
+            self.unplaced_rsid = [""] * len(self.kept)
+        self.unplaced[row] = True
+        self.unplaced_rsid[row] = rsid
     def _place_score(self, row: int, association: ReaderAssociation) -> None:
         """Put one undecided row's declared score, where the block declares one."""
         if self.imputation_score is None or self.imputation_status is None:
@@ -588,4 +604,9 @@ class Columns:
                 if self.imputation_status is None else self.imputation_status[kept]
             ),
             declared=None if self.declared is None else self.declared[kept],
+            unplaced=None if self.unplaced is None else self.unplaced[kept],
+            unplaced_rsid=(
+                None if self.unplaced_rsid is None
+                else [self.unplaced_rsid[i] for i in np.flatnonzero(kept).tolist()]
+            ),
         )

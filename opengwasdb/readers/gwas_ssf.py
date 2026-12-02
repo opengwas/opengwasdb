@@ -128,6 +128,7 @@ from opengwasdb.readers.tabular import (
     stream_projected_metrics,
     stream_projected_variants,
     stream_variants,
+    unplaced_rsid,
 )
 from opengwasdb.stats import FrequencyTally
 from opengwasdb.store_reader.identity import normalise_allele, normalise_chromosome
@@ -160,10 +161,13 @@ from opengwasdb.variants.rsid import normalise_rsid
 #: reference VCF", each "Not orientated". Its `hm_*` cells are `NA`, and its
 #: main-column position is the submitter's, a GRCh37 position or one on an alt or
 #: random scaffold on real files. It is dropped as `hm_unplaced`, never read at
-#: that position (#410, owner 27 Nov 2026). OGS-00011's 731 such files hold
-#: 4,360,634 code-14, 53,177,527 code-15 and 11,123 code-16 rows; the main-column
-#: layout held none in 30. The palindrome codes 9, 17 and 18 place their row and
-#: are kept.
+#: that position (#410, owner 27 Nov 2026), except by a reader asked to flag it
+#: (`flag_unplaced`): a 0.4.0 build that names a dbSNP table reads it at its raw
+#: position and keeps it only where dbSNP names the CPRA that position forms, and
+#: the rsid the row carries, if any, is dbSNP's for it (#542, owner 1 Dec 2026).
+#: OGS-00011's 731 such files hold 4,360,634 code-14, 53,177,527 code-15 and
+#: 11,123 code-16 rows; the main-column layout held none in 30. The palindrome
+#: codes 9, 17 and 18 place their row and are kept.
 MAIN_COLUMNS_REFERENCE = DeclaredReference(
     column=b"hm_code", codes=frozenset({b"10", b"11"}), fault=HmCodeIndel
 )
@@ -220,6 +224,13 @@ def _rsid(rsid: str | None, variant_id: str | None) -> str:
         if value:
             return value
     return ""
+
+
+def _row_rsid(row: Mapping[str, str | None], *, unplaced: bool) -> str:
+    """The rsid a row carries: an ordinary row's `_rsid`, and a row its harmoniser placed
+    nowhere its own cell even where that names no rs identifier (`unplaced_rsid`, #542)."""
+    cells = (row.get("rsid"), row.get("variant_id"))
+    return unplaced_rsid(cell or "" for cell in cells) if unplaced else _rsid(*cells)
 
 
 class _Cells(Protocol):
@@ -365,6 +376,7 @@ def _tabular_row(
     beta, from_fallback = statistics.beta, statistics.effect_from_odds_ratio_fallback
     if infinite_effects:
         beta, from_fallback = _reported_effect(row, source, beta, from_fallback)
+    unplaced = declaration.flags_unplaced and declaration.unplaced_row(row)
     return _built_row(
         ori,
         (other_allele, effect_allele),
@@ -372,14 +384,17 @@ def _tabular_row(
         beta,
         from_fallback,
         parse_af(row.get("effect_allele_frequency"), frequencies),
-        (
-            _UNDECLARED_SCORE
-            if score_column is None
-            else parse_imputation_score(row.get(score_column), declared=True)
-        ),
-        _rsid(row.get("rsid"), row.get("variant_id")),
-        p_value, declaration.said_by_row(row),
+        _score(row, score_column),
+        _row_rsid(row, unplaced=unplaced),
+        p_value, declaration.said_by_row(row), unplaced,
     )
+
+
+def _score(row: Mapping[str, str | None], score_column: str | None) -> ImputationScore:
+    """The row's imputation score where its Analysis declares the column, else none."""
+    if score_column is None:
+        return _UNDECLARED_SCORE
+    return parse_imputation_score(row.get(score_column), declared=True)
 
 
 def _built_row(
@@ -393,6 +408,7 @@ def _built_row(
     rsid: str,
     p_value: float | None,
     declared: bool | None,
+    unplaced: bool = False,
 ) -> SourceRow:
     """One parsed row's `SourceRow`, built without its frozen ``__init__``.
 
@@ -400,7 +416,8 @@ def _built_row(
     millions of these, so one dictionary update sets exactly the values the
     ``__init__`` would. ``alleles`` is the row's ``(other, effect)``, and
     ``declared`` whether the row declares its other allele the reference
-    (`DeclaredReference.said_by_row`, #517).
+    (`DeclaredReference.said_by_row`, #517), and ``unplaced`` whether it is a row its
+    harmoniser placed nowhere, flagged for settlement to check (#542).
     """
     variant = ori.variant
     built = object.__new__(SourceRow)
@@ -426,6 +443,7 @@ def _built_row(
             "z": None,
             "source_id": "",
             "declared": declared,
+            "unplaced": unplaced,
         },
     )
     return built
@@ -531,6 +549,7 @@ def _iter_rows(
     score_column: str | None = None,
     tally: StreamTally | None = None,
     infinite_effects: bool = False,
+    flag_unplaced: bool = False,
 ) -> Iterator[SourceRow]:
     """Parse each row of a filtered/harmonised GWAS-SSF file once.
 
@@ -539,6 +558,8 @@ def _iter_rows(
     what keeps `stream_full_row_metrics` a faithful reference for the
     projection's effect handling. ``infinite_effects`` keeps an effect a row
     reports as infinite, which only the association stream asks for.
+    ``flag_unplaced`` yields a row its harmoniser placed nowhere, flagged, rather
+    than drop it (`DeclaredReference.flagged`, #542).
     """
     with _open_text(path) as fh:
         reader = csv.DictReader(fh, delimiter="\t")
@@ -547,7 +568,8 @@ def _iter_rows(
         score_column = _validated_score_column(reader.fieldnames, score_column)
         yield from _parsed_rows(
             reader, source, sample_size_column, score_column, tally or StreamTally(),
-            infinite_effects, _declaration(path, reader.fieldnames),
+            infinite_effects,
+            _declaration(path, reader.fieldnames, flag_unplaced=flag_unplaced),
         )
 
 
@@ -579,16 +601,20 @@ def _kept_by_code(declaration: DeclaredReference, row: SourceRow) -> bool:
     return declaration.column is not None and len(row.ref.strip()) != len(row.alt.strip())
 
 
-def _declaration(path: SourcePath, header: Sequence[str] | None = None) -> DeclaredReference:
+def _declaration(
+    path: SourcePath, header: Sequence[str] | None = None, *, flag_unplaced: bool = False
+) -> DeclaredReference:
     """Which of ``path``'s rows declare their `other_allele` the reference.
 
     A Column Map's translation declares by its allele convention, of every row
     or none. A GWAS-SSF file declares by its layout (`_ssf_layout_reference`),
-    read from ``header`` or, when not given, from the file.
+    read from ``header`` or, when not given, from the file. ``flag_unplaced``
+    flags the rows its harmoniser placed nowhere rather than drop them (#542).
     """
     if isinstance(path, TabularSource):
         return declared_reference(path.reference)
-    return _ssf_layout_reference(_header(path) if header is None else header, path)
+    declaration = _ssf_layout_reference(_header(path) if header is None else header, path)
+    return declaration.flagged() if flag_unplaced else declaration
 
 
 def _ssf_layout_reference(header: Sequence[str], source: object) -> DeclaredReference:
@@ -616,9 +642,10 @@ def _ssf_layout_reference(header: Sequence[str], source: object) -> DeclaredRefe
     )
 
 
-def _iter_variants(path: SourcePath) -> Iterator[SourceVariant]:
+def _iter_variants(path: SourcePath, *, flag_unplaced: bool = False) -> Iterator[SourceVariant]:
     yield from stream_projected_variants(
-        path, replace(VARIANT_COLUMNS, reference=_declaration(path))
+        path,
+        replace(VARIANT_COLUMNS, reference=_declaration(path, flag_unplaced=flag_unplaced)),
     )
 
 
@@ -726,8 +753,11 @@ class _Plan:
         if missing:
             return f"its header names no {', '.join(missing)} column"
         read = (source.column_name, source.fallback_column_name, sample_size_column, score_column)
+        # A flagged row is judged on its own rsid (#542), so its columns are read too.
+        rsids = ("rsid", "variant_id") if declaration.flags_unplaced else ()
         wanted = (
             *_IDENTITY_COLUMNS, *_STATISTIC_NAMES.values(), *read, declaration.column_name,
+            *rsids,
         )
         return cls(names, {name: at[name] for name in dict.fromkeys(wanted) if name in at})
 
@@ -789,12 +819,13 @@ def _association_batches(
     score_column: str | None,
     tally: StreamTally,
     scale: StoredEffectScale,
+    flag_unplaced: bool = False,
 ) -> Iterator[AssociationBatch]:
     """``path``'s associations as batches, with the rules `_iter_rows` applies."""
     names = _header(path)
     sample_size_column = _sample_size_column(names, source)
     score_column = _validated_score_column(names, score_column)
-    declaration = _declaration(path, names)
+    declaration = _declaration(path, names, flag_unplaced=flag_unplaced)
 
     def start(header: list[str] | str) -> tuple[columnar.Format, str | None]:
         plan = None if isinstance(header, str) else _Plan.of(
@@ -1142,6 +1173,11 @@ class GwasSsfReader:
     stored_effect_scale: StoredEffectScale = StoredEffectScale.SD
     chunk_rows: int = DEFAULT_CHUNK_ROWS
     imputation_score_declaration: ImputationScoreDeclaration | None = None
+    #: Whether its variants and associations yield a row its harmoniser placed nowhere
+    #: (`hm_code` 14–16 in the `hm_*` layout), flagged `unplaced`, rather than drop it as
+    #: `hm_unplaced` (#542). Only a build that checks each such row against dbSNP at
+    #: settlement asks for it; every other projection still drops the row.
+    flag_unplaced: bool = False
 
     @property
     def _metrics_columns(self) -> MetricsProjectionColumns:
@@ -1187,6 +1223,7 @@ class GwasSsfReader:
             score_column=self.imputation_score_column,
             tally=tally,
             infinite_effects=True,
+            flag_unplaced=self.flag_unplaced,
         )
 
     def stream_associations(self, tally: StreamTally | None = None) -> Iterator[ReaderAssociation]:
@@ -1204,10 +1241,16 @@ class GwasSsfReader:
             return
         yield from _association_batches(
             self.path, source, self.imputation_score_column, tally or StreamTally(),
-            self.stored_effect_scale,
+            self.stored_effect_scale, self.flag_unplaced,
         )
 
     def stream_batches(self, tally: StreamTally | None = None) -> Iterator[ReaderBatch]:
+        if self.flag_unplaced:
+            # A `ReaderBatch` carries no flag, so a flagged row would be read as placed.
+            raise ValueError(
+                f"{self.path}: a Ragged build's batches cannot carry a row its harmoniser "
+                "placed nowhere; open the reader without flag_unplaced (#542)"
+            )
         yield from stream_batches(self._association_rows(tally), chunk_rows=self.chunk_rows)
 
     @property
@@ -1222,7 +1265,7 @@ class GwasSsfReader:
         return declaration.every_row
 
     def stream_variants(self) -> Iterator[SourceVariant]:
-        yield from _iter_variants(self.path)
+        yield from _iter_variants(self.path, flag_unplaced=self.flag_unplaced)
 
     def stream_metrics(self) -> Iterator[TabularMetricsRow]:
         """Yield each row's identity and statistics from one projected scan.

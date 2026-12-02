@@ -553,7 +553,9 @@ alleles, and which one the source declares the reference, if it declares one): G
 `ref_alt_effect_is_alt` Column Map's `ref`. A source that names only an effect and an
 other allele declares none. Each site is settled once, as follows, and a site that names
 no CPRA is dropped: every row of it, in every Analysis, is dropped and counted under the
-one Admission reason the table gives (ADR 0072, rule set `admission/17`).
+one Admission reason the table gives (ADR 0072, rule set `admission/17`, and from #540
+`admission/18`, which keeps the lifted SNV the table's sixth row names). The table's
+last row (#543) drops a lifted site that does name a CPRA, once that CPRA is settled.
 
 | site | what is done | dropped as |
 |---|---|---|
@@ -562,8 +564,10 @@ one Admission reason the table gives (ADR 0072, rule set `admission/17`).
 | alleles of one length, none declared | trimmed (2) first (ADR 0108 §2, ruling 9); the allele equal to GRCh38's span at the trimmed position is REF, the other ALT | `allele_not_reference`, where neither is |
 | an indel, REF declared | the declared REF is compared with GRCh38's span, then the indel is normalised (3) | `indel_reference_mismatch`, where they differ |
 | an indel, none declared | not formed: the genome alone orients 6–14% of them (ADR 0108 §5) | `indel_reference_undeclared`, or the GWAS-SSF layout's own reason (§4.1) |
-| a lifted site of any shape, SNV, substitution or indel, whose declared REF, projected, GRCh38 does not carry at the projected position | not formed (ADR 0108 §3, and ruling 2, which extends the indel's check to SNVs and substitutions) | `lift_reference_mismatch` |
+| a lifted SNV whose declared REF, projected, GRCh38 does not carry at the projected position, but whose other allele, projected, it does | formed with REF taken from GRCh38: the source's other allele is REF and its declared REF is ALT, exactly as for a site declaring the other allele, so its statistics are signed for that ALT as any native row's are (§5). Its rows are admitted and counted `lift_reference_changed` (§4.1), not dropped (ADR 0108 ruling 2's note: the owner's ruling of 1 Dec 2026, #540) | — |
+| a lifted site of any shape, SNV, substitution or indel, whose declared REF, projected, GRCh38 does not carry at the projected position, except the SNV above | not formed (ADR 0108 §3, and ruling 2, which extends the indel's check to SNVs and substitutions): an SNV GRCh38 carries neither allele of, and a substitution or indel even where GRCh38 carries its other allele | `lift_reference_mismatch` |
 | a span holding a base other than A, C, G or T, or leaving its contig | not formed | `allele_not_reference`, after the `in_assembly_gap` and `past_contig_end` rules (§4.1) have taken their rows |
+| a lifted site that forms a CPRA, whose source rsid dbSNP places `LIFT_RSID_DISAGREES_BP` (100,000) bases or more from that CPRA's position, or only on other chromosomes (below) | formed, then dropped: its statistics may sit at the wrong locus (#543, the owner's ruling of 2 Dec 2026) | `lift_rsid_disagrees` |
 
 - **Never complemented** (ADR 0108 §4, ruling 8). A site whose alleles match GRCh38
   only by complement, A/G at a genome T, is dropped as `allele_not_reference`: it may be
@@ -582,6 +586,70 @@ one Admission reason the table gives (ADR 0072, rule set `admission/17`).
 - **A lifted site** is projected first (§4.1, ADR 0108 §3: a substitution or an indel by
   its span, its alleles reverse-complemented on a reverse-strand block, an indel
   re-anchored on GRCh38), and is then settled by the table at its projected position.
+- **A lifted SNV whose REF changed between assemblies** (#540, rule set `admission/18`:
+  `admission/17`'s reasons, in their positions, but it admits these rows and counts
+  them, so the version moved, ADR 0072) is kept. hg19 and GRCh38
+  disagree on the reference base at about 0.23% of a UK Biobank Analysis's sites; the
+  variant is the same, and dropping it lost observed signal (an observed z of 6.6 at
+  HNF1B imputed as 5.16). Its `source_cpra` follows the rule for any lifted row: the
+  source locus with the allele whose projection is REF first, here the source's declared
+  ALT. **A build refuses** a `lift_reference_mismatch` SNV whose GRCh38 base, read from
+  the Byte Genome, is either of its alleles (`LiftMismatchCarriesAllele`): such a site
+  is kept by this table, so a build that drops it is wrong, and fails rather than lose
+  its rows in silence.
+- **A GWAS-SSF row its harmoniser placed nowhere** (#542, the owner's ruling of 1 Dec
+  2026, part of rule set `admission/18`): a row whose `hm_code` is 14, 15 or 16 (§4.1)
+  of a GRCh38 source is read at its main-column position, its *unplaced sighting*; a
+  source on any other assembly drops its own such rows as `hm_unplaced`, as before. Such
+  a row never changes another row's route, admission or value, nor whether the build
+  succeeds; where there is doubt, it is dropped. It takes no part in the site union, so
+  in no lift, lift collision or both-assembly drop, and it is settled only once ordinary
+  routing is final, against the Byte Genome and the build's dbSNP table (`--dbsnp`, §2)
+  alone. Its Routing Key routes it only where the CPRA its position forms (settled as an
+  undeclared sighting's) is one dbSNP names, and either no ordinary sighting reached the
+  key, or every ordinary declaration that did routes it, none dropping it, to that same
+  CPRA with the same flip, and the unplaced rows share that entry. A key of their own
+  that a version-2 Variant Reference freezes to another CPRA or flip routes none of
+  them, where an ordinary row's would refuse the build. A GRCh37 position that lands on
+  a GRCh38 base matching one allele is not enough, since a quarter or more of SNVs would
+  pass by chance. Each row is then judged on its own rsid, never another Analysis's: one
+  whose rsid cell is empty is kept; one whose cell names no rs identifier dbSNP could
+  hold (`RS16`, a bare `16`) is dropped; one that carries an rsid is kept only where it
+  is dbSNP's for that CPRA, which is the rsid dbSNP names it by, an rsid dbSNP merged
+  into that one, or one of the rsids `disputes.tsv.gz` lists at that CPRA (chosen or
+  dropped there; the check is per CPRA, as ADR 0110 §1's rule is). Within an Analysis, a
+  row at a CPRA where an ordinary row of that Analysis is placed is dropped before
+  duplicates resolve, so it is never that row's duplicate; between two such rows the
+  duplicate rule is the usual one. Each kept row is counted `hm_unplaced_verified`
+  (§4.1); every other is dropped as `hm_unplaced`, as before. A kept row is otherwise
+  any row: Association Admission judges it, and it is signed for ALT (§5). A Ragged
+  build still drops every such row: its SSF Stores have no source in this layout.
+- **A lifted site whose source rsid dbSNP places far away** (#543, the owner's ruling
+  of 2 Dec 2026, part of rule set `admission/18`, whose reasons it appends after
+  `contig_not_primary`) is dropped as `lift_rsid_disagrees`. The chain and dbSNP's own
+  remapping sometimes disagree: of a 78-row sample of such sites checked against NCBI,
+  half were a wrong lift and a tenth a segmental duplication. Once a lifted site's CPRA
+  is settled by the table above, the rsid its source carries is looked up in the build's
+  dbSNP table (`--dbsnp`, §2). dbSNP *places* that rsid at each CPRA the table names by
+  it, each CPRA `disputes.tsv.gz` lists it at (chosen or dropped there), and, for an
+  rsid merged away, each place of the rsid it was merged into. The nearest place
+  decides: the site is dropped where that place is on the site's chromosome and
+  `LIFT_RSID_DISAGREES_BP` = 100,000 bases or more from the CPRA's position, or where
+  every place is on another chromosome. Nothing else drops it: an rsid dbSNP places
+  nowhere (not held, or merged into one that names nothing); no rsid, or a cell naming
+  no rs identifier dbSNP could hold (`RS16`, a bare `16`); an rsid placed at the site's
+  own position, whatever its alleles there (the owner: such rows are this table's to
+  settle); and any place nearer than the threshold, which is local lift or position
+  noise. A source already on GRCh38 is never asked, and a build without a dbSNP table
+  (a 0.3.0 build) has no such rule. A Dense or Hybrid build settles each site once, on
+  the union (above), so it judges the site by one rsid, the one given by the
+  first-ranked hg19 source that names it (manifest order; Pass 1 keeps it for the site,
+  `SiteNames.lifted`), and every row of the site follows that verdict, whatever rsid a
+  later source gave; a Ragged SSF or BESD build asks with each row's own rsid
+  (or `.esi` SNP ID), so of two Analyses reporting one site with different rsids, one
+  row can be dropped and the other kept. Every row of a dropped site, or the dropped
+  row, is counted `lift_rsid_disagrees`, per Analysis or, in a BESD build, per probe.
+  The threshold is `opengwasdb.variants.routing.lift_rsid.LIFT_RSID_DISAGREES_BP`.
 
 **Once per site, on the union.** A build settles REF once per distinct source site, on
 the union of sites it already forms (Pass 1's union, a Variant Reference's routing, a
@@ -649,15 +717,57 @@ other. It replaces 0.3.0's harvest of the sources' names and its 24-byte string 
   takes its rsid; one it does not hold has **no rsid**. A source's name (a GWAS-VCF
   `ID`, a Column Map's `rsid`, FinnGen's `rsids`) and a Variant Reference's are never
   read for it: one rule, and no name that is not dbSNP's.
-- **A dispute.** A CPRA dbSNP gives two current rsids names no variant. The table
-  withholds it and lists it; the variant has no rsid, and the build counts it
-  (`provenance.dbsnp.variants.disputed`, below).
+- **A dispute.** A CPRA dbSNP gives two or more current rsids is named by the
+  **lowest** rs number (ADR 0110 §1, amended 1 Dec 2026). The others are dropped at
+  that CPRA: they are not aliases, and an rsid query finds nothing for them. The rule
+  is per CPRA, so an rsid dropped at one CPRA still names any other CPRA it alone
+  names. The table lists every dispute in `disputes.tsv.gz`, one line per CPRA: the
+  CPRA, its rsids sorted and comma-joined, and the one chosen; `provenance.json`
+  counts them (`disputes.resolved`, the CPRAs, and `disputes.rsids_dropped`, summed
+  per CPRA). Such a table declares `opengwasdb-dbsnp-rsids` **format version 2**; a
+  version-1 table (`cpra-rsids-v3` and before) withheld a dispute, naming no variant at
+  the CPRA. A reader refuses a version-2 table that lists a CPRA twice, or a dispute
+  with fewer than two distinct rsids, no chosen rsid, or one other than the numeric
+  least of those listed, and a lookup of a listed CPRA for which the table holds any
+  rsid but the chosen one. A merged rsid whose current rsid is a dropped duplicate
+  follows that rsid: it finds the CPRA the rsid alone names or wins in another
+  dispute, or nothing; it is never moved to the rsid that won (ADR 0110 §3).
+- **The table is verified once, at derivation (#536).** `derive-dbsnp-rsids` scans the
+  table's order once (keys rising strictly, offsets non-falling, no rs0), then records in
+  `provenance.json` each file's size, mtime in nanoseconds and SHA-256 (`outputs`) and
+  `order_verified`, naming the engine version that scanned it. These fields are additive:
+  the table stays format version 2. A table with `order_verified` MUST carry `bytes`,
+  `mtime_ns` and `sha256` for every file in `outputs`, and is refused, naming the file and
+  the missing key, if one lacks any. On each open a reader MUST compare every recorded
+  file's size and mtime with the file's, using one comparison shared by every path (the
+  open, a checkpoint, a resume, a splice and its proof, `validate-reference`), and MUST
+  refuse, naming the file, on any difference; it skips the order scan, and a checkpoint (a completion's, a Hybrid
+  build's) or a splice pins the recorded SHA-256s instead of hashing the files, still
+  hashing `provenance.json`, so a different table at the same path differs. A table
+  without `order_verified` (`cpra-rsids-v4`, derived before #536) opens, with a warning
+  to derive it again, after the full order scan, and its files are hashed as before. A
+  table without a readable `provenance.json` is refused. `opengwasdb validate-reference
+  --dbsnp DIR [--workers N]` re-hashes every file (`--workers` files at once, default 8),
+  compares size and mtime, and re-runs the order scan, writing nothing; a finding never
+  stops the others, and it exits 1 listing every one.
+  **Residual risk:** an edit that preserves a file's size and mtime goes undetected by an
+  open, a checkpoint or a splice until `validate-reference` runs, and a table copied
+  without its mtimes is refused (copy with `cp -p`). A splice's receipt check
+  (`_require_declared_outputs`) therefore confirms the declared file set and the recorded
+  size and mtime, not the bytes. Derived tables are kept read-only (`chmod -R a-w`), and
+  `validate-reference` is run after any copy. The Byte Genome's own check (~4 s) lives in
+  ogquery and is unchanged.
 - **One dbSNP release per release.** Every build that writes 0.4.0, and every
   `complete-*`, MUST be given the table, and MUST refuse to run without it before
   reading a source, naming the option. Each MUST refuse a table whose provenance names
   a sequence digest other than the Byte Genome's (§2), naming both. A Reference
   Completion MUST refuse a table whose dbSNP files' SHA-256s are not its source's
   `provenance.dbsnp`'s, so every row of a release is named from one dbSNP release.
+  Every build MUST refuse a table whose format version is not the integer 2, naming
+  the version found and the one required; a Reference Completion, a Hybrid Increment
+  and a splice MUST refuse a table whose format version is not the one their source's
+  `provenance.dbsnp.table.format_version` records, and a source that records none, so
+  no release is named by two rules (ADR 0110 §1, #541).
 
 **The rsid index** gives each named row by its rs number, as an integer (`rs1235` is
 1235). Two files, always both, one-dimensional arrays of one length, which MAY be zero:
@@ -703,8 +813,8 @@ decimal number with no leading zero, as dbSNP spells one; any other is refused a
    number, its current rs number is searched in the rsid index (which, by
    `variant_table.rsid_alias_index`, holds it) and the answer is that number's rows,
    **with the translation reported**.
-3. Otherwise there is no row and no diagnostic (an absent rsid, above). A number past
-   uint32's range is absent.
+3. Otherwise there is no row, and a `VariantMiss` of reason `rsid_absent` (below). A number
+   past uint32's range is absent.
 
 A translation is reported as an `RsidAlias` record of three fields: `identifier` (`str`,
 as asked), `rsid` (`str`, `rsM`, the current rsid answered) and `release_id` (`str`).
@@ -727,8 +837,8 @@ Genome (§2). An object of exactly seven keys, none `null`:
 | `reference` | string: its VCF header's `##reference` (`"GRCh38.p14"`) |
 | `vcf` | object: `name` (the file's name, `"GCF_000001405.40.gz"`), `bytes` (integer), `md5` and `sha256` (lower-case hex) |
 | `merged` | object: the same four keys for `refsnp-merged.json.bz2` |
-| `table` | object: `format` (`"opengwasdb-dbsnp-rsids"`), `format_version` (integer, `1`) and `sequence_digest`, equal to `cpra_normal_form.sequence.digest` |
-| `variants` | object: `named`, `absent` and `disputed`, integers of at least `0` summing to the release's variant count; `named` is the rsid index's length |
+| `table` | object: `format` (`"opengwasdb-dbsnp-rsids"`), `format_version` (integer, `1` or `2`: the table the release was named from) and `sequence_digest`, equal to `cpra_normal_form.sequence.digest` |
+| `variants` | object: `named`, `absent` and `disputed`, integers of at least `0`; `named` is the rsid index's length. **`table.format_version` selects what `disputed` counts.** Under `1`, the variants a dispute left unnamed, so `named + absent + disputed` is the release's variant count. Under `2`, the variants named by the lowest of several rsids dbSNP gives their CPRA, a subset of `named`, so `named + absent` is the variant count and `disputed` is at most `named` |
 | `aliases` | integer: the alias index's length |
 
 A Hybrid declares it in its root manifest; its Dense Component, which carries no
@@ -745,10 +855,41 @@ refuses a version-1 input and an undeclared one, SNV-only lists and Store Varian
 of earlier releases included, since their SNV keys are sorted, not REF:ALT; a 0.3
 build refuses version 2 as an unsupported version (§4.1).
 
-`extract-variant-reference --byte-genome PATH` writes a version-2 artifact from
-the manifest's sources. Extraction publishes the completed gzip file in one
-replacement after every member has closed. A failed extraction leaves any existing
-destination intact. Extraction and builds share the lift and CPRA settlement.
+`convert-variant-reference SOURCE OUTPUT --byte-genome PATH` converts a version-1
+(reference-first) list to a version-2 plain list: each key is spelt as a CPRA on
+the Byte Genome, declaring an indel's first allele REF as version 1 does and taking
+an equal-length key's REF from the genome, so a sorted SNV is respelt REF first and
+an indel left-aligned. Two keys onto one CPRA merge (a repeated key is a merge, reason `duplicate_key`; two
+spellings, `multiple_keys_one_cpra`) and a key the genome refuses, an off-primary contig
+included (`contig_not_held`), is refused; every row read is kept, merged or refused, and the
+converter checks that before it publishes. Each is listed, with its reason, in `OUTPUT.dispositions.tsv`, and none is
+dropped silently. `OUTPUT.json` records the input and Byte Genome identities, the
+counts (read, kept, respelt, merged, refused by status, per chromosome), the engine
+and ogquery versions, wall time and peak RSS. The list is published only after it
+reads back and passes the axis check below. The list, its `.json` and its dispositions
+are published together or not at all, and an existing file of the three is never
+replaced. The output name MUST end in `.gz`, as the readers open by suffix. An input whose
+rows are all refused fails, and the dispositions are still written beside the would-be
+output.
+It is not a way to recover an orientation a legacy sorted list lost: only a version-1
+file, which declares its indels reference-first, converts.
+
+`extract-variant-reference --byte-genome PATH --dbsnp PATH` writes a version-2 artifact
+from the manifest's sources; the two are required together. Extraction publishes the
+completed gzip file in one replacement after every member has closed. A failed
+extraction leaves any existing destination intact. Extraction and builds share the
+lift and CPRA settlement, and extraction keeps and drops what a build with that dbSNP
+table does: a lifted site whose source rsid dbSNP places far from its CPRA is left out
+(`lift_rsid_disagrees`, #543), and a key that only rows its harmoniser placed nowhere
+reached is routed to its own CPRA where that checks out against dbSNP (#542, §4.1),
+so the artifact's CPRAs are the axis such a build would store. The artifact names the
+table on the line after its marker: `#dbsnp`, a tab, and the table's naming identity
+(`build`, `reference`, `table`, `vcf_sha256`, `merged_sha256`, as a Hybrid's build
+inputs record it) as one JSON object. A 0.4.0 build given an artifact refuses it,
+before it reads a source, unless the artifact names exactly the build's own table:
+one extracted against another table, or against none (an artifact written before the
+line, or without it), would leave a CPRA on the axis with no association, or lose a
+row the build keeps. A plain list routes nothing and names no table.
 The source `reoriented_keys` records orientation before any reader's A1 transform.
 For `build-dense-vcf` and `build-hybrid`, Pass 1 settles the source sites under
 their own declarations and checks that admitted routes recorded by the artifact
@@ -770,9 +911,11 @@ align their own tables to CPRA first, with #518's tool. On a 0.4.0 release:
   as a malformed ALID is today (`MalformedIdentity`, `UnsupportedChromosome`).
 - **An identifier the release lacks gives no row**, as §19 states for every release: no
   placeholder row, no `None` value, no error.
-- **Two misses are never bare.** Each also gives a diagnostic, a `VariantMiss` record of
+- **No miss is bare.** Each also gives a diagnostic: the Store Reader records three
+  (`swapped_alleles`, `indel_absent`, `rsid_absent`) as a `VariantMiss`, and the CLI names a
+  fourth, `cpra_absent`, itself (§19). A `VariantMiss` record has
   six fields: `identifier` (`str`, as asked); `release_id` (`str`); `reason` (`str`, one
-  of the two below); `cpra` (`str` or `None`); `variant_index` (`int` or `None`); and
+  of the three the reader records, below; the CLI's `cpra_absent` is in the same shape); `cpra` (`str` or `None`); `variant_index` (`int` or `None`); and
   `cpra_normal_form` (the release's `CpraNormalForm`, §21.2).
   - `swapped_alleles`: an absent SNV or substitution CPRA `chrom:pos:A:B` where
     `chrom:pos:B:A` names a row. `cpra` is that row's CPRA and `variant_index` its index:
@@ -782,9 +925,15 @@ align their own tables to CPRA first, with #518's tool. On a 0.4.0 release:
     `cpra_normal_form` says which normal form the release spells indels in. An indel's
     swapped spelling is not looked up: it is the other indel (an insertion for a
     deletion), which can be real at a repeat (§4.1).
+  - `rsid_absent`: an rsID in neither the rsid index nor the alias index. It is dbSNP's
+    unknown rsid, one at a site the release does not hold (dropped, or moved by a lift), or
+    one the release withheld as disputed; the release cannot say which. `cpra` and
+    `variant_index` are `None`. An rsid the shared axis indexes but the Dense Component of a
+    Hybrid does not hold is answered at the root, so it is no miss.
 
-  An absent rsid, and an absent SNV or substitution CPRA whose swap names no row, give
-  none.
+  An absent SNV or substitution CPRA whose swap names no row has no `VariantMiss`: neither
+  `Associations.misses` nor `variants()` records it. The CLI reports it as `cpra_absent` (§19).
+
   An `Associations` answer carries its misses' diagnostics as `misses`, a tuple in the
   order asked, empty when there are none. `variants()` keeps its `dict` answer (§19) and
   issues each as a `VariantMissWarning`, a `UserWarning` subclass holding the record as
@@ -883,14 +1032,32 @@ tells from the header (ADR 0079):
 - where the study's alleles are the main columns and the harmonised ones are
   `hm_other_allele`/`hm_effect_allele`, every indel is dropped as
   `indel_ssf_hm_columns`, and so is every row whose `hm_code` is 14, 15 or 16,
-  as `hm_unplaced` (below);
+  as `hm_unplaced` (below), except one a 0.4.0 build finds checks out against
+  dbSNP (§4.0, #542);
 - where the file carries no harmoniser column, every indel is dropped as
   `indel_ssf_unharmonised`;
 - a file with any other mix of harmoniser columns is refused.
 
 The Admission record counts, per Analysis, the indel rows a harmoniser code kept
 (`indel_rows_kept_by_hm_code`, rows read before duplicates are resolved) beside
-each reason's drops. An LD Reference Panel
+each reason's drops. A 0.4.0 build's record also counts, per Analysis, the rows it
+admitted at a lifted SNV whose REF it took from GRCh38 (`lift_reference_changed`, §4.0,
+#540): rows of a source that declares REF, routed to the site's CPRA, before
+duplicates are resolved, which is the population `lift_reference_mismatch` counted
+them in before. It counts rows, not stored cells: two rows of one Analysis that
+conflict at such a CPRA count two, and are then both dropped as `duplicate_conflicting`,
+leaving no cell. The count is the record's, not the manifest's: `provenance.admission`
+holds the rule set's drops only. An `admission/17` record has no such count, and reads
+back as unrecorded, never as 0; no `admission/18` summary is written from its parts,
+and a Hybrid checkpoint of format 9 holding them is refused at resume (ADR 0053). So,
+likewise, does `hm_unplaced_verified` (#542): the rows a 0.4.0 Dense or Hybrid build
+admitted whose `hm_code` is 14, 15 or 16 because their raw position checked out against
+dbSNP (§4.0), counted the same way. A part written before #542 has none, and no
+`admission/18` summary is written from it. A lifted site dropped because dbSNP places
+its source rsid far away is a drop, counted under `lift_rsid_disagrees` (§4.0, #543)
+with every other reason, so `provenance.admission.dropped` holds it: an `admission/18`
+declaration without that key was written before #543 and is refused (§20.0a), and a
+Hybrid checkpoint of format 11 is refused at resume (ADR 0053). An LD Reference Panel
 places its indels by a `REF` column, or by an indel-reference table settled by
 GRCh38 evidence, and places none where it has neither (§13). An alt, random or
 unplaced contig is a chromosome, in a source already on the release's assembly.
@@ -1005,8 +1172,12 @@ VCF") or 16 ("Multiple matching variants in reference VCF") has `NA` in every
 GRCh37 position never lifted, or a position on an alt or random scaffold written
 under the primary chromosome's label (`1:5` was `chr4_GL000008v2_random:5`).
 Every reader drops such a row, whatever its alleles, and none reads it at the
-submitter's position. Only a Store builder counts it: its Admission record logs
-it as `hm_unplaced`. `resolve`, which builds no Store, reads the metrics
+submitter's position, except for a 0.4.0 Dense or Hybrid build: it reads the row there,
+flagged, and keeps it only where that position and the row's rsid check out against
+dbSNP (§4.0, #542, the owner's ruling of 1 Dec 2026); of OGS-00032's two such
+Analyses, genome-wide, 9,327 of 9,385 rows do. Only a Store builder counts such a
+row: its Admission record logs one it drops as `hm_unplaced`, and counts one it keeps
+as `hm_unplaced_verified`. `resolve`, which builds no Store, reads the metrics
 projection, which leaves such rows out uncounted, as it leaves out a malformed
 identity, so a resolved Analysis's totals do not include them.
 The palindrome codes 9, 17 and 18 place their row, which is kept as before.
@@ -3802,8 +3973,9 @@ or `"-Infinity"`, because an infinite value is a value (§15) and a `null`
 would be indistinguishable from the missing cell beside it (issue #394).
 
 **A 0.4.0 query's diagnostics in JSON** (issues #517, #524). `query --format json`
-prints the same stdout on a 0.4.0 release as on every other: the array above, one object
-per association, `[]` when there is none. A diagnostic is not an association, so it is
+prints, on a 0.4.0 release as on every other, the array above: one object per association,
+`[]` when there is none. A 0.3.0 release's bytes are unchanged; a 0.4.0 release's objects add
+`cpra` and `rsid` (below). A diagnostic is not an association, so it is
 never an element of that array, and the answer has no other top-level shape. Each
 `RsidAlias` and `VariantMiss` (§4.0) is printed to **stderr** as one line holding one
 JSON object, in the order the identifiers were asked, aliases and misses interleaved as
@@ -3812,12 +3984,27 @@ they arose:
 | `kind` | The other keys, in this order |
 |---|---|
 | `"rsid_alias"` | `identifier` (string, as asked), `rsid` (string, `rsM`), `release_id` (string) |
-| `"variant_miss"` | `identifier` (string), `release_id` (string), `reason` (string, `"swapped_alleles"` or `"indel_absent"`), `cpra` (string or `null`), `variant_index` (integer or `null`), `cpra_normal_form` (the release's `cpra_normal_form` object, §2) |
+| `"variant_miss"` | `identifier` (string), `release_id` (string), `reason` (string, `"swapped_alleles"`, `"indel_absent"`, `"cpra_absent"` or `"rsid_absent"`), `cpra` (string or `null`), `variant_index` (integer or `null`), `cpra_normal_form` (the release's `cpra_normal_form` object, §2) |
 
 Every key is present on every line; a `null` is a field §4.0 gives as `None`. A line that
 is not such an object is the log's, never a diagnostic. A query with no diagnostic
 prints none. The resolved TSV prints the same diagnostics to stderr as text (§4.0). A
 release of the 0.3 series or earlier gives neither diagnostic.
+
+**Every identifier asked is answered, aliased or named** (#544). A query that names
+identifiers (`query-phewas`, `query-lookup`) on a 0.4.0 release never leaves one silent:
+each gave rows, or an `rsid_alias` line (rows, for the current rsid), or a `variant_miss`
+line, in the order asked, aliases and misses interleaved, a repeated identifier reported each
+time. An empty answer for a variant the Store does not hold is a miss, never "no
+association". The three misses the Store Reader records come from its answer's `misses`
+(ogquery 0.11). `cpra_absent`, an absent SNV or substitution CPRA whose swap names no row, is
+the CLI's alone: it asks the query facade once for the CPRAs no record accounts for and names
+those it holds no row for. Of identifier misses, the command exits `1` only when **every**
+identifier asked is a miss, with the lines on stderr and `[]` (or the TSV header) on stdout; a
+partial miss exits `0`. Other refusals (an unknown Analysis, an unstored threshold) also exit
+`1`, with their own message. A variant the Store holds that has no association in the
+Analyses asked is not a miss: the answer is empty, the command exits `0` and prints no
+diagnostic.
 
 A `null` `eaf` therefore says the frequency is not available, not that the
 association is: `association_status` says the association is `missing`. An
@@ -3838,8 +4025,13 @@ tool joining two answers can call `require_joinable` (§21.2). A 0.4 reader answ
 release of the 0.3 series or earlier keeps that release's columns (`alid`,
 `effect_allele`, `other_allele`, `source_alid`), signed for A1, and its answer carries
 the form derived from its stamp. The CLI's resolved output prints the same columns
-(opengwasdb-stores' query walkthrough documents them). A miss is §4.0's: no row, and for
-the two misses that are never bare a `VariantMiss` diagnostic.
+(opengwasdb-stores' query walkthrough documents them): TSV `analysis_id`, `analysis_label`,
+`rsid`, `chromosome`, `position`, `cpra`, `ref`, `alt`, `z`, `se`, `beta`, `p`, `eaf`, `n`
+(where the release has it) and `association_status`, with `.` for an rsid the variant has
+none of, and `rsid` always present (`--variant-info` adds nothing); JSON rows add `cpra` and
+`rsid` (`null` for none) to the keys above. A release of the 0.3 series prints `alid`,
+`effect_allele` and `other_allele` as before. A miss is §4.0's: no row, and a
+`VariantMiss` diagnostic for the three the Store Reader records.
 
 Reference-Completed queries include imputed associations by default. Query APIs MUST provide an Observed-Only mode that excludes imputed associations.
 
@@ -4073,9 +4265,10 @@ change to this table, which the test suite holds to the registry, in its order.
 | `manifest.format_stamp` | release | check | a 0.2 release is stamped the lowest `format_version` its features use: 0.2.2 when its indels are spelt reference first, whether or not it declares `regions.tsv`; otherwise 0.2.1 when it declares `regions.tsv`, 0.2.0 when it does not (§21.3); a release newer than 0.2.2 is not judged, and the rule warns that the package must be upgraded (§21.2); a release stamped 0.4.0 fails without `cpra_normal_form`, and one of an earlier stamp fails with it (§2, §21.3); a 0.3-series Hybrid root is stamped 0.3.1 exactly where it declares a collision record (§2c), and a nested Dense Component or any other release refuses that entry and its files |
 | `manifest.cpra_normal_form` | release | check | the manifest's `cpra_normal_form` (§2) is present, holds exactly `alleles` `ref_alt`, `signed_for` `alt` and `indels` `left_aligned`, and `sequence` with `assembly` equal to `reference_assembly` and `digest` 64 lower-case hex characters; a Hybrid's root and Dense Component declare equal values. After `manifest.format_stamp` |
 | `manifest.reference_sequence` | release | check | `provenance.reference_sequence` (§2) holds exactly §2's seven keys, each of §2's JSON type; its `assembly` and `digest` equal `cpra_normal_form.sequence`'s; its `sha256` is 64 lower-case hex characters; its `format` and `format_version` name a Byte Genome format ogquery reads. a Hybrid's root and Dense Component declare equal values (§2). After `manifest.cpra_normal_form` |
-| `manifest.cpra_admission` | release | check | `provenance.admission` (§2) is present, an object holding `rules` and `dropped` alone. `rules` is a string naming a rule set the validator implements, `admission/17` or later: a rule set before `admission/17` fails the rule, and so does one the validator does not know, since it cannot say which reasons that set holds; either failure names the rule set. `dropped` is an object with exactly one key for each reason of that rule set, the five §4.0 adds among them, and no other key, each value a JSON integer of at least `0`; a failure names each missing, extra or ill-typed key. a Hybrid's root and Dense Component declare equal values (§2). After `manifest.cpra_normal_form` |
-| `manifest.cpra_admission_membership` | release | check | A CPRA Hybrid's shared Admission counts file and both manifest digests agree. The file has each current Analysis once and its rule set and count sums agree with the manifests (§2). Earlier Hybrids may omit the file and both declarations. |
-| `manifest.dbsnp` | release | check | `provenance.dbsnp` (§4.0) passes the Store Reader's declaration check. It holds exactly its seven keys with their required JSON types, non-negative file sizes and counts, and checksums of 32 (`md5`) and 64 (`sha256`) lower-case hex characters. The table declares `opengwasdb-dbsnp-rsids` format version `1` as a JSON integer, and `table.sequence_digest` equals `cpra_normal_form.sequence.digest`. The counts of named, absent and disputed variants sum to the release's variant count. Where the sidecar lengths are readable, `named` equals `variant_rsid_index.npy`'s length and `aliases` equals `variant_rsid_alias_merged.npy`'s. On a Hybrid's Dense Component the entry's absence passes, and carrying it fails the rule. After `manifest.reference_sequence`, which judges the sequence its `table.sequence_digest` is compared with |
+| `manifest.cpra_admission` | release | check | `provenance.admission` (§2) is present, an object holding `rules` and `dropped` alone. `rules` is a string naming a rule set the validator implements, `admission/17` or later: a rule set before `admission/17` fails the rule, and so does one the validator does not know, since it cannot say which reasons that set holds; either failure names the rule set. `dropped` is an object with exactly one key for each reason of that rule set, the five §4.0 adds among them, and no other key, each value a JSON integer of at least `0`; a failure names each missing, extra or ill-typed key. `admission/18` holds `lift_rsid_disagrees` (#543) and `admission/17` does not, so an `admission/18` declaration without it, written before #543, fails. a Hybrid's root and Dense Component declare equal values (§2). After `manifest.cpra_normal_form` |
+| `manifest.lift_reference_changed` | release | check | `provenance.admission.rules` names `admission/18` or later. A 0.4.0 release whose rules are `admission/17` was built before lifted SNVs whose GRCh38 REF is the source's other allele were kept (§4.0, #540): it dropped each one as `lift_reference_mismatch`, 25,067 rows over OGS-00009's two UK Biobank Analyses, so it fails, naming the rule set, and is rebuilt; it also dropped every GWAS-SSF row whose `hm_code` is 14, 15 or 16, which `admission/18` keeps where its raw position checks out against dbSNP (§4.0, #542), and the finding says so. It reads the rule set itself, after `manifest.cpra_normal_form` alone, so a fault elsewhere in `provenance.admission` (which `manifest.cpra_admission` reports beside it) hides no rebuild finding; a rule set before `admission/17`, or one the validator does not know, is `manifest.cpra_admission`'s finding alone |
+| `manifest.cpra_admission_membership` | release | check | A CPRA Hybrid's shared Admission counts file and both manifest digests agree. The file has each current Analysis once and its rule set and count sums agree with the manifests (§2), judged against the rule set the manifests record, so a consistent `admission/17` Hybrid passes here and is `manifest.lift_reference_changed`'s finding (#540). Earlier Hybrids may omit the file and both declarations. |
+| `manifest.dbsnp` | release | check | `provenance.dbsnp` (§4.0) passes the Store Reader's declaration check. It holds exactly its seven keys with their required JSON types, non-negative file sizes and counts, and checksums of 32 (`md5`) and 64 (`sha256`) lower-case hex characters. The table declares `opengwasdb-dbsnp-rsids` format version `1` or `2` as a JSON integer, and `table.sequence_digest` equals `cpra_normal_form.sequence.digest`. Under version `1` the counts of named, absent and disputed variants sum to the release's variant count; under version `2` named and absent do, and disputed (named by the lowest of several rsids) is at most named. Where the sidecar lengths are readable, `named` equals `variant_rsid_index.npy`'s length and `aliases` equals `variant_rsid_alias_merged.npy`'s. On a Hybrid's Dense Component the entry's absence passes, and carrying it fails the rule. After `manifest.reference_sequence`, which judges the sequence its `table.sequence_digest` is compared with |
 | `manifest.converted_from` | release | check | a release converted by `--convert-legacy` (§21.4) lists in `provenance.converted_from.deviations` only rules a conversion records, each for the reason its record gives: `variant_table.indel_order` from a `source_format_version` before `0.2.2`, `variant_table.source_alid` where `lifted` is true, `side_tables.se_exceptions_rounded` with its counts `se_exceptions_rounded` and `se_exceptions`, `variant_table.lifted_contig` where `lifted` is true, `variant_table.source_alid` is listed and `lifted_contig_unjudged` is a positive count; any other entry fails, and is not lowered |
 | `manifest.lineage` | release | check | a spliced release's last `provenance.lineage` entry (§2b) records every key §2b names but the optional `se_fit`, its counts as integers and its `added` and `dropped` as lists of `analysis_id` strings (a malformed one is a finding that names it); its `n_analyses_after` equals the row count of `analyses.tsv`, and `n_analyses_before` less the number of `dropped` ids plus the number of `added` ones; every `added` id is a row, and no `dropped` id that is not also `added` is (ADR 0112 §9, #521) |
 | `sqlite.analyses_table` | release | check | `index.sqlite` holds no `analyses` table; not judged on a release that carries no `index.sqlite` |
@@ -4102,7 +4295,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `variant_table.source_cpra` | release | fold | a release whose manifest records a lift has at least one row with a `source_cpra`, as `variant_table.source_alid` requires of 0.3.0; and a release whose manifest records no lift has no state-2 row, since a GRCh38 source's row names its own CPRA (§4.0). In place of `variant_table.source_alid` |
 | `variant_table.ref_alt` | release | check | runs only when `validate --byte-genome PATH` names a Byte Genome whose computed sequence digest is the release's `cpra_normal_form.sequence.digest`; one with another digest fails the rule, naming both; without one it is recorded as not run, which is not a pass. For a sample of rows drawn with the run's fidelity seed (`validate --fidelity-seed`; every row of a release of up to 1,000,000, else 1,000,000), each row's REF is the bases the sequence carries at its position. Witnesses `ref_mismatch`, `allele_not_reference`, `indel_reference_mismatch` and `lift_reference_mismatch` |
 | `variant_table.indel_left_aligned` | release | check | runs exactly when `variant_table.ref_alt` runs, after it. For a sample of indel rows drawn with the same seed (every indel row of a release of up to 100,000, else 100,000), `normalise_indel` returns each row's CPRA unchanged: no indel can shift further left |
-| `variant_table.rsid_dbsnp` | release | check | runs only when `validate --dbsnp PATH` names a derived table whose `vcf` and `merged` SHA-256s and sequence digest are `provenance.dbsnp`'s; another table fails the rule, naming both; without one it is recorded as not run, which is not a pass. For a sample of rows drawn with the run's fidelity seed (every row of a release of up to 1,000,000, else 1,000,000), each row's rsid is the table's for its CPRA, and none where the table holds none or withholds it; and the alias index is exactly the table's pairs whose current rsid is in the rsid index. Witnesses a name that is not dbSNP's |
+| `variant_table.rsid_dbsnp` | release | check | runs only when `validate --dbsnp PATH` names a derived table whose `vcf` and `merged` SHA-256s, sequence digest and format version are `provenance.dbsnp`'s; another table fails the rule, naming both; without one it is recorded as not run, which is not a pass. For a sample of rows drawn with the run's fidelity seed (every row of a release of up to 1,000,000, else 1,000,000), each row's rsid is the table's for its CPRA (a disputed CPRA's lowest), and none where the table holds none; and the alias index is exactly the table's pairs whose current rsid is in the rsid index. Witnesses a name that is not dbSNP's |
 | `variant_table.collisions_recorded` | release | check | where `provenance.build_inputs.source_alid_collisions` is recorded (or a record file is held), the entry is counts and its files agree with it: `<u4`, strictly ascending rows of the axis, each collided row one the `source_alid` sidecar names none for; the known-rows file exactly where `kept_unknown`; read a bounded chunk of rows at a time (§2c) |
 | `sqlite.variant_aliases` | release | check | every alias names a variant the table holds; skipped where there is no alias table; not judged on a 0.3.0 release, which carries none |
 | `analyses.readable` | release | check | `analyses.tsv` parses |
@@ -4168,6 +4361,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `completion.off_panel` | grid | fold | no off-panel row is imputed |
 | `completion.declaration` | grid, sequence | fold | each Analysis holds imputed cells exactly when it declares them |
 | `completion.imputed_total` | grid, sequence | fold | each Analysis's `completion_n_imputed_total` is exactly the cells its imputed mask marks (§12); a cell two blocks fill is one, and one they disagree on is none; every `analyses.tsv` that declares it is judged (a 0.2.3 Hybrid's root as well as its Dense Component's), and a value that is not a non-negative integer fails |
+| `completion.recorded_total` | grid, sequence | fold | an error from 0.4.0, a warning before it: when `records/complete.json` sits beside the Store, every imputed total it states is the cells the imputed mask marks (#545). The totals it states are the CLI's JSON summary `n_imputed` and the two legacy Dense lines (`Completion done: N imputed,` and `Reference completion complete: … (N imputed,`), read line by line and nothing else; a Dense pass's total counts cells an Overflow fold then replaces, so `complete-hybrid` states only the post-fold total (`CompletionOptions.report_totals`). A record with an empty stdout, no summary, or an `n_imputed` that is not a count is reported; no record beside the Store is a Skip, not a pass |
 | `completion.missing_total` | grid, sequence | fold | each Analysis's `completion_n_missing_total` against the cells the release holds no value at (§12): a Dense release's off-panel missing cells exactly, a Ragged release's missing rows as an upper bound; unreadable values fail, in every `analyses.tsv` that declares it |
 | `completion.quality_counts` | grid, sequence | fold | for Analyses with at most one quality row (its block's attempts, §12): a Dense row's counts equal the stored cells; a Hybrid Dense Component's equal them plus the attempts its crossover overwrote (`crossover_overwritten`); a Ragged row's imputed count is at least the imputed rows held and at most those plus the missing rows held, its imputed plus missing equal the rows held; ancestry exclusion qualifies missing-cell comparison |
 | `associations.eaf_range` | grid, sequence | fold | no decoded frequency falls outside `[0, 1]`; skipped on a component holding none, and behind `side_tables.eaf_exceptions` where the plane cannot be decoded |
@@ -4273,6 +4467,18 @@ They report an absent or unreadable integer index when aliases require it. When 
 alias rule runs on its own, it checks the integer index against the Variant Table
 even if the Alias Index is empty. The dbSNP sample requires both index rules and the
 declaration rule to pass.
+
+`manifest.lift_reference_changed` fails a 0.4.0 release built under `admission/17`,
+which dropped what `admission/18` keeps: lifted SNVs whose GRCh38 REF is the source's
+other allele (#540), and GWAS-SSF rows whose `hm_code` is 14, 15 or 16 whose raw
+position checks out against dbSNP (#542). Its finding names both.
+
+`manifest.cpra_admission` judges `dropped` against the reasons of the rule set it
+records. `admission/18`'s reasons are `admission/17`'s and `lift_rsid_disagrees` (§4.0,
+#543), so an `admission/18` release without that key, built before lifted sites were
+checked against dbSNP's placements of their source rsids, fails it, naming the key, and
+an `admission/17` release carrying it fails too. `manifest.cpra_admission_membership`,
+behind it, reads a Hybrid's shared counts against the same set.
 
 Two registered rules change what they judge from 0.4.0: `manifest.format_stamp` fails a
 release stamped 0.4.0 without `cpra_normal_form`, and one of an earlier stamp that
@@ -5179,12 +5385,12 @@ command is renamed.
 | `variant_table.source_alid_sidecar` | `variant_table.source_cpra_sidecar` | Validation Rule |
 | `variant_table.source_alid` | `variant_table.source_cpra` | Validation Rule |
 | `variant_table.indel_order` | `variant_table.cpra_shape` | Validation Rule |
-| — | `manifest.cpra_normal_form`, `manifest.reference_sequence`, `manifest.cpra_admission`, `variant_table.cpra_unique`, `variant_table.ref_alt`, `variant_table.indel_left_aligned` | new Validation Rules |
+| — | `manifest.cpra_normal_form`, `manifest.reference_sequence`, `manifest.cpra_admission`, `manifest.lift_reference_changed`, `variant_table.cpra_unique`, `variant_table.ref_alt`, `variant_table.indel_left_aligned` | new Validation Rules |
 | — | `cpra_normal_form`, `provenance.reference_sequence`, `provenance.admission` | new manifest entries (§2) |
 | `#opengwasdb-variant-reference<TAB>1`; columns `alid`, `a1`, `a2` | `#opengwasdb-variant-reference<TAB>2`; columns `cpra`, `ref`, `alt` | Variant Reference input (§4.0) |
 | `target_alid` | `target_cpra` | `lift_collisions.tsv` beside the Admission Record (§4.1) |
 | `dropped_alids` | `dropped_cpras` | `check-observed-view` JSON, a Hybrid's `components.overflow.axis` (§20.4) |
-| `admission/16` | `admission/17`, adding `ref_mismatch`, `allele_not_reference`, `indel_reference_mismatch`, `lift_reference_mismatch`, `contig_not_primary` | Admission rule set (§4.0) |
+| `admission/16` | `admission/17`, adding `ref_mismatch`, `allele_not_reference`, `indel_reference_mismatch`, `lift_reference_mismatch`, `contig_not_primary`; then `admission/18` (#540, #542, #543), keeping a lifted SNV whose GRCh38 REF is the source's other allele and a GWAS-SSF `hm_code` 14–16 row whose raw position checks out against dbSNP, and adding `lift_rsid_disagrees` | Admission rule set (§4.0) |
 
 **Column order changes too.** A 0.3 `variants_table()` or resolved row gives `alid`,
 `chromosome`, `position`, `effect_allele`, `other_allele`, `rsid` (and `source_alid`); a

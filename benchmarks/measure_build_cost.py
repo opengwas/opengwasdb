@@ -49,6 +49,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -354,7 +355,9 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--base-cmd", default="pixi run -e dev opengwasdb")
     parser.add_argument("--head-cmd", default="pixi run -e dev opengwasdb")
-    parser.add_argument("--base-cwd", type=Path, default=Path("/tmp/epic240/247/base-src"))
+    parser.add_argument(
+        "--base-cwd", type=Path, default=Path(tempfile.gettempdir()) / "epic240/247/base-src"
+    )
     parser.add_argument("--head-cwd", type=Path, default=Path.cwd())
     parser.add_argument("--work", type=Path, help="where each build's store and log go")
     parser.add_argument("--pilot", action="append", default=[])

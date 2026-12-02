@@ -332,6 +332,10 @@ def _complete_hybrid(
             _root_analyses(src, analyses, written.left_out), axis, overflow, written,
         )
 
+    print(
+        f"Hybrid completion done: {axis.n_imputed:,} imputed dense cells held after the "
+        f"Overflow fold, {written.n_associations:,} overflow associations"
+    )
     return HybridCompletionResult(
         output_path=dst,
         n_variants=axis.n_shared,
@@ -375,7 +379,9 @@ def _complete_dense_component(
         open_store(dense_component_path(src)),
         dense_dir,
         panel,
-        replace(options, overwrite=True),
+        # The Overflow fold replaces some of this pass's imputed cells, so the total is the
+        # Hybrid's to state, after it (#545).
+        replace(options, overwrite=True, report_totals=False),
         None,
         genome,
         naming=naming,

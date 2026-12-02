@@ -137,7 +137,25 @@ __all__ = [
 #: the recorded names are written without them. A checkpoint before it (format 8)
 #: past its fold records an axis that still holds them, and a resume would publish
 #: them; it is refused and the build starts again.
-CHECKPOINT_FORMAT_VERSION = 9
+#:
+#: **10** (opengwasdb#540): the Admission rule set is `admission/18`, which keeps a lifted
+#: SNV whose GRCh38 REF is its source's other allele and counts it
+#: (``lift_reference_changed``). A format-9 checkpoint's Admission parts have no such
+#: count, and its axis and spills lack the rows it now keeps; it is refused and the build
+#: starts again.
+#:
+#: **11** (opengwasdb#542): a 0.4.0 build reads a row its harmoniser placed nowhere
+#: (`hm_code` 14–16) at its raw position and keeps it where dbSNP confirms it, counted
+#: ``hm_unplaced_verified``. A format-10 checkpoint's axis and spills lack the rows it
+#: now keeps, and its Admission parts have no such count; it is refused and the build
+#: starts again.
+#:
+#: **12** (opengwasdb#543): a 0.4.0 build that names a dbSNP table drops a lifted site
+#: whose source rsid dbSNP places 100 kb or more from its CPRA, or only on another
+#: chromosome, as ``lift_rsid_disagrees``. A format-11 checkpoint's axis and spills hold
+#: those rows, and its Admission parts never counted the reason; it is refused and the
+#: build starts again.
+CHECKPOINT_FORMAT_VERSION = 12
 
 #: The function a refusal tells an operator to call.
 RESUME_FUNCTION = "resume_hybrid_build"

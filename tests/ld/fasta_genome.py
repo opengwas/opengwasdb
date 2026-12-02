@@ -8,8 +8,10 @@ bases its FASTA reader used to.
 
 from __future__ import annotations
 
+import atexit
 import gzip
 import hashlib
+import shutil
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -19,6 +21,8 @@ from ogquery.genome import write_byte_genome
 from ogquery.identity import normalise_chromosome
 
 _DIRECTORY: Final = Path(tempfile.mkdtemp(prefix="fasta-genome-"))
+# Every pytest worker imports this; a directory left behind is up to 1.6 GB.
+atexit.register(shutil.rmtree, _DIRECTORY, True)
 _MADE: dict[str, Path] = {}
 
 

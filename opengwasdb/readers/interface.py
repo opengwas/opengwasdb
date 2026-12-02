@@ -154,6 +154,12 @@ class ReaderAssociation:
     #: The row's own declaration (`SourceRow.declared`), which `batched` carries onto
     #: its batch; None where the reader says it of every row or not at all (#517).
     declared: bool | None = None
+    #: A row its harmoniser placed nowhere (`hm_code` 14–16, #410), read at its raw
+    #: position only for a build that checks it against dbSNP (`SourceRow.unplaced`, #542).
+    unplaced: bool = False
+    #: Such a row's own rsid (`SourceRow.rsid`), by which Pass 2 judges it; ``""`` where it
+    #: carries none, and for every row that is not one (#542).
+    unplaced_rsid: str = ""
 
     def __post_init__(self) -> None:
         # An unusable `se` (NaN, not positive, not finite) is the source's, as
@@ -188,6 +194,11 @@ class SourceVariant:
     #: declares neither allele, and None where the reader has not said: a 0.4.0 build
     #: refuses such a site rather than assume either (spec §4.0; #517).
     declared: bool | None = None
+    #: A row its harmoniser placed nowhere (`hm_code` 14–16, #410), which a reader yields
+    #: only when asked to flag such rows rather than drop them (`flag_unplaced`): Pass 1
+    #: notes it as its own sighting, outside the site union, settled once ordinary routing
+    #: is final (`routing.unplaced`, #542).
+    unplaced: bool = False
 
     @property
     def site(self) -> tuple[str, int, str, str]:
@@ -312,6 +323,13 @@ class AssociationBatch:
     #: `ref` the reference. None where the batch does not say, which a 0.4.0 build refuses
     #: for a row of a tuple routed per declaration (#517), and nothing else reads.
     declared: np.ndarray | None = None
+    #: Each row's `ReaderAssociation.unplaced` (#542): None where no row is one, which is
+    #: every batch of a reader not asked to flag them. Pass 2 keeps such a row only where
+    #: it checks out against dbSNP (`RouteTable`), and drops it as `hm_unplaced` otherwise.
+    unplaced: np.ndarray | None = None
+    #: Each row's `ReaderAssociation.unplaced_rsid`, held exactly where ``unplaced`` is:
+    #: Pass 2 judges each such row on its own rsid (#542).
+    unplaced_rsid: Sequence[str] | None = None
 
     def __post_init__(self) -> None:
         # One row filtered against another batch's mask either raises or, worse,
@@ -437,8 +455,12 @@ def batched(
     values: list[float | None] = []
     statuses: list[ImputationScoreStatus] = []
     said: list[bool | None] = []
+    unplaced: list[bool] = []
+    rsids: list[str] = []
     for assoc in associations:
         said.append(assoc.declared)
+        unplaced.append(assoc.unplaced)
+        rsids.append(assoc.unplaced_rsid)
         chroms.append(assoc.chromosome)
         poss.append(assoc.position)
         refs.append(assoc.ref)
@@ -451,12 +473,20 @@ def batched(
             statuses.append(assoc.imputation_score.status)
         if len(zs) >= rows:
             batch = _listed(chroms, poss, refs, alts, (zs, ses, eafs), values, statuses)
-            yield replace(batch, declared=row_declarations(said))
+            yield replace(batch, declared=row_declarations(said), **unplaced_rows(unplaced, rsids))
             chroms, poss, refs, alts, zs, ses, eafs = [], [], [], [], [], [], []
-            values, statuses, said = [], [], []
+            values, statuses, said, unplaced, rsids = [], [], [], [], []
     if zs:
         batch = _listed(chroms, poss, refs, alts, (zs, ses, eafs), values, statuses)
-        yield replace(batch, declared=row_declarations(said))
+        yield replace(batch, declared=row_declarations(said), **unplaced_rows(unplaced, rsids))
+
+
+def unplaced_rows(flags: Sequence[bool], rsids: Sequence[str]) -> dict[str, Any]:
+    """A batch's `AssociationBatch.unplaced` and ``unplaced_rsid`` from its rows' own:
+    None where no row is one, else one entry a row (#542)."""
+    if not any(flags):
+        return {"unplaced": None, "unplaced_rsid": None}
+    return {"unplaced": np.asarray(flags, dtype=bool), "unplaced_rsid": list(rsids)}
 
 
 def row_declarations(said: Sequence[bool | None]) -> np.ndarray | None:

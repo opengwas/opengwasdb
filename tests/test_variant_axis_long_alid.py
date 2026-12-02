@@ -11,6 +11,11 @@ by more than one variant, 342 variants answering to another's name.
 
 from __future__ import annotations
 
+import gzip
+import hashlib
+from dataclasses import FrozenInstanceError
+from typing import Any
+
 import pytest
 from bare_release import BARE
 from format_0_2_3 import as_0_2_3, with_fixed_width_alid_index
@@ -19,12 +24,18 @@ from ogquery.variant_axis import CpraVariantRecord, VariantRecord
 from opengwasdb.store_reader.alid import ALID_WIDTH
 from opengwasdb.store_reader.format import CURRENT_FORMAT_VERSION
 from opengwasdb.variants.axis import (
+    CPRA_AXIS,
+    AxisRows,
     NotAnAlidRecord,
     VariantAxis,
     alid_record,
     write_variant_axis,
 )
+from opengwasdb.variants.dbsnp import DbsnpRsids
+from opengwasdb.variants.dbsnp_build import BuildDbsnp
 from opengwasdb.variants.normalise import CanonicalVariant
+from opengwasdb.variants.routing.keys import split_raw_site_key
+from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
 
 
 def _variant(chrom: str, pos: int, a1: str, a2: str) -> CanonicalVariant:
@@ -141,3 +152,104 @@ def test_a_0_3_record_passes_and_a_0_4_record_is_refused() -> None:
     cpra = CpraVariantRecord(7, "1", 9, "G", "A", "1:9:G:A", None)
     with pytest.raises(NotAnAlidRecord, match="variant 7 is a CpraVariantRecord"):
         alid_record(cpra)
+
+
+#: A CPRA axis two of whose keys agree past any fixed-width key slot, a source CPRA that
+#: is the row's own, another, and none, and two rows dbSNP names (rs10, rs14).
+_CPRA_KEYS = [
+    "1:100003:T:C", "1:100004:CA:C", "1:100013:C:T",
+    *(f"10:{v.position}:{v.effect_allele}:{v.other_allele}" for v in _shared_prefix_pair()),
+    "X:5:A:G",
+]
+_SOURCE_CPRAS = ["1:100003:T:C", "1:100007:AA:A", None, _CPRA_KEYS[3], None, "X:5:G:A"]
+#: A hash of each file `write_variant_axis` wrote of that axis at 7e7c2f8, from one
+#: `CanonicalVariant` per row as `build-dense-vcf` then built it (#537): each `.npy`
+#: file's bytes, and `variants.tsv.gz`'s decompressed lines; not the tabix index.
+_CPRA_AXIS_DIGESTS = {
+    "variant_cpra_keys.npy": "2cc209b619565ec38c4473379ea94fa3b5ae8c8fa799cf2d6d221c8376c97a4a",
+    "variant_cpra_offsets.npy": "00476fffb14e190bb72c9a0a2ee7dba8f32b1702a5607f29b823fb11dd7bb790",
+    "variant_cpra_order.npy": "536cd353dc8ea2cde198be6ebfed9c75f9c0d3c7edf06519f7fb1d39dcdbe75b",
+    "variant_cpra_utf8.npy": "bbfd0481b0665694acae76d12b6fdcbc8e6e9d2866c2c0ac83875c691c40e9a0",
+    "variant_position.npy": "f66eb77326f2973016459b608f7ab2305068ed61c46f5cafef45071ac7d7eb7f",
+    "variant_position_chromosome_offsets.npy":
+        "0c067660e6ad03ea489b05ee0d0c9b73bd57934afef7b868c3fa4ba1a69ca261",
+    "variant_position_chromosomes.npy":
+        "1cdb8f5de789a4edb03309001fc06781f59dabd4a38d4d0d4460eb038cc7dac4",
+    "variant_rsid_alias_current.npy":
+        "6688cf7525a854413a9bd657ed9001ec891780c507be4d51ef0c1aad2bc09f9a",
+    "variant_rsid_alias_merged.npy":
+        "b14f740008e3ab3f89a5fef6894ecf2110be7efa3e2e76a159b299a3dd79747c",
+    "variant_rsid_index.npy": "6688cf7525a854413a9bd657ed9001ec891780c507be4d51ef0c1aad2bc09f9a",
+    "variant_rsid_index_rows.npy":
+        "7b6e41449d02117d77a1f78b18af2272441a926db06c1fd691de21271cf604ff",
+    "variant_source_cpra_offsets.npy":
+        "1816c754f056920bba8462710c31f172486843b4f9bb2fbabf9e549b0b142be2",
+    "variant_source_cpra_state.npy":
+        "911ada3a3135eb3abfb41fbf4f67c689423a08fdb0ece3636184cce4bb9cbbcd",
+    "variant_source_cpra_utf8.npy":
+        "4c5fac1fae8323cbb7ce521d2652bd49feeab3d7d54a6b3f9469727781090a88",
+    "variants.tsv.gz": "21d3f4c4c6a2e9883c45ef4b8448e3a80226fe05341fb69f0852838b5e4cb5af",
+}
+
+
+@pytest.mark.parametrize("given", ["rows", "variants"])
+def test_a_cpra_axis_written_from_its_keys_holds_what_the_per_row_writer_wrote(
+    tmp_path, given
+):
+    """#537: `build-dense-vcf` and `build-hybrid` give `write_variant_axis` their CPRAs as
+    `AxisRows`, split once, where they gave one `CanonicalVariant` per row. Either way each
+    sidecar (`.npy`) is the bytes the per-row writer wrote, and the Variant Table the same
+    lines (`_CPRA_AXIS_DIGESTS`). The table is compared decompressed, its BGZF bytes being
+    zlib's, and the tabix index not at all; OGS-00009's real-data comparison is of raw
+    bytes, those files included."""
+    long_keys = [key for key in _CPRA_KEYS if len(key.encode()) > ALID_WIDTH]
+    assert len(long_keys) == 2 and long_keys[0][:ALID_WIDTH] == long_keys[1][:ALID_WIDTH]
+    table = DbsnpRsids(study_dbsnp(primary_genome(tmp_path / "grch38.bytes")))
+    assert table.lookup(_CPRA_KEYS).rsid.tolist()[:3] == [10, 0, 14]
+    variants = (
+        AxisRows(_CPRA_KEYS) if given == "rows"
+        else [CanonicalVariant(*split_raw_site_key(key)) for key in _CPRA_KEYS]
+    )
+    store = tmp_path / "axis"
+    store.mkdir()
+    write_variant_axis(
+        store, variants, {}, _SOURCE_CPRAS, series=CPRA_AXIS, dbsnp=BuildDbsnp(table, {}),
+    )
+    written = {
+        path.name: hashlib.sha256(
+            gzip.decompress(path.read_bytes()) if path.suffix == ".gz" else path.read_bytes()
+        ).hexdigest()
+        for path in sorted(store.iterdir()) if path.suffix != ".tbi"
+    }
+    assert written == _CPRA_AXIS_DIGESTS
+
+
+def test_axis_rows_are_their_keys_and_cannot_be_given_columns_that_contradict_them(tmp_path):
+    """#537 review: an axis row given position 100 and alleles A/C beside the key
+    `1:200:G:T` wrote an axis whose CPRA and position indexes disagreed. A row is its key:
+    its columns are read from it, never given beside it, nor changed after."""
+    columns_and_key: list[list[Any]] = [["1"], [100], ["A"], ["C"], ["1:200:G:T"]]
+    with pytest.raises(TypeError):
+        AxisRows(*columns_and_key)
+    rows = AxisRows(["1:200:G:T"])
+    assert (rows.chromosome, rows.position, rows.first, rows.second) == (
+        ["1"], [200], ["G"], ["T"],
+    )
+    for column in ("key", "chromosome", "position", "first", "second"):
+        with pytest.raises(FrozenInstanceError):
+            setattr(rows, column, [100])
+
+
+@pytest.mark.parametrize(("key", "refusal"), [
+    ("1:200:G", r"^'1:200:G' is not chrom:pos:a:b$"),
+    ("1:200:G:T:A", r"^'1:200:G:T:A' is not chrom:pos:a:b$"),
+    ("1:0200:G:T", r"^'1:0200:G:T': position '0200' is not spelt as an integer$"),
+])
+def test_a_key_the_axis_cannot_restate_as_held_is_refused_before_any_file_is_written(
+    tmp_path, key, refusal
+):
+    """A key of other than four fields, or whose position is not spelt as the integer it
+    reads as, is refused: the table and sidecars would restate it otherwise."""
+    with pytest.raises(ValueError, match=refusal):
+        write_variant_axis(tmp_path, AxisRows(["1:100:A:C", key]), {}, series=CPRA_AXIS)
+    assert list(tmp_path.iterdir()) == []

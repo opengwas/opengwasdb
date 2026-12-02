@@ -324,6 +324,23 @@ class _FormatTarget:
 
 
 @pytest.mark.parametrize(
+    ("format_version", "severity"),
+    [("0.2.3", Severity.WARNING), ("0.3.0", Severity.WARNING), ("0.4.0", Severity.ERROR)],
+)
+def test_the_recorded_total_rule_is_an_error_from_0_4_0_and_a_warning_before(
+    format_version: str, severity: Severity
+) -> None:
+    """`completion.recorded_total` owes its error to 0.4.0 on, a later cutoff than the other
+    format-gated folds', because the published 0.3.0 records are stale (#545)."""
+    from opengwasdb.validation.rules import completion
+
+    rule = next(r for r in completion.RULES if r.name == "completion.recorded_total")
+    rule = replace(rule, judge=lambda _target, _total: ["found"])
+    (finding,) = rule.judged(_FormatTarget(format_version, {}), rule.zero)
+    assert finding.severity is severity
+
+
+@pytest.mark.parametrize(
     ("rule_name", "lowered"),
     [("associations.z_plausible", True), ("variant_table.assembly_gap", False)],
 )

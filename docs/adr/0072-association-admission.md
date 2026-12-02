@@ -62,6 +62,42 @@
 > `duplicate_conflicting`), and a second count would break `examined = admitted +
 > dropped`. The variant's drop is the build's, recorded beside the counts as
 > `lift_collisions.tsv` is.
+>
+> **Amended 2 Dec 2026 (issue #540): `admission/18`, a lifted SNV's REF changed.** A
+> lifted SNV whose declared REF GRCh38 does not carry, but whose other allele it does,
+> is admitted with REF taken from GRCh38 and signed for the resulting ALT, where
+> `admission/17` dropped it as `lift_reference_mismatch` (ADR 0108's note). The
+> reasons are `admission/17`'s, in their positions, but what a rule admits and what the
+> record counts both changed, so the version moves (below): each Analysis counts the
+> rows it admitted so as `lift_reference_changed`, over the rows routed to the site's
+> CPRA and before duplicates resolve, outside `examined = admitted + dropped`'s
+> terms, so two conflicting rows there count two and leave no stored cell. An
+> `admission/17` record has no such count; its entries read back as unrecorded, never
+> as 0, an `admission/18` summary is refused from its parts, and a Hybrid checkpoint
+> holding them (format 9) is refused at resume. `validate` fails a 0.4.0 release built
+> under `admission/17` (`manifest.lift_reference_changed`, spec §20.0a).
+>
+> **Amended 2 Dec 2026 (issue #542): `admission/18` also keeps an `hm_unplaced` row that
+> checks out.** Before any `admission/18` release was published, the owner ruled (1 Dec,
+> ADR 0108's note) that a 0.4.0 Dense or Hybrid build keeps a GWAS-SSF row whose
+> `hm_code` is 14, 15 or 16 where its raw position forms a CPRA dbSNP names and its rsid,
+> if any, is dbSNP's for it. The rule set stays `admission/18`, whose definition this
+> extends: such a row is admitted and counted `hm_unplaced_verified`, outside
+> `examined = admitted + dropped`'s terms as `lift_reference_changed` is; one that does
+> not check out is dropped as `hm_unplaced`, as before. A part written before #542 has no
+> such count and is refused as an `admission/17` part is. A Ragged build, which settles
+> no site, drops every such row still.
+>
+> **Amended 2 Dec 2026 (issue #543): `admission/18` also drops a lifted site whose
+> source rsid dbSNP places far away.** Before any `admission/18` release was published,
+> the owner ruled (2 Dec) that a lifted row whose source rsid dbSNP 157 places
+> 100,000 bp or more from its lifted GRCh38 position, or only on another chromosome, is
+> dropped (spec §4.0). The rule set stays `admission/18`, whose definition this extends:
+> its reasons are `admission/17`'s, in their positions, and `lift_rsid_disagrees`,
+> appended after `contig_not_primary` and logged by source key. An `admission/18`
+> declaration without that key was written before #543 and is refused by `validate`
+> (`manifest.cpra_admission`) and by a Hybrid's membership read; a Hybrid checkpoint of
+> format 11 is refused at resume (ADR 0053).
 
 Issue [#357](https://github.com/opengwas/opengwasdb/issues/357), part of epic
 #58. Records which of an Analysis's source rows a Store admits, where that is
@@ -166,7 +202,7 @@ name the decisions issue #357 took on the rules that differed.
 | `lift_unmapped` | its source is lifted onto the Store's assembly and the chain places its site nowhere | yes | #386 |
 | `lift_ambiguous` | its Routing Key is declared by a lifted source and by a source already on the Store's assembly: two loci sharing a string, so no row of it is placed | yes | #386 |
 | `lift_off_primary` | its source is lifted onto the Store's assembly and the chain places its site on an alt, random or unplaced contig, which a Store does not hold | yes | #376 |
-| `hm_unplaced` | in a GWAS-SSF file that keeps its harmonised alleles in `hm_*` columns, its `hm_code` is 14, 15 or 16: the harmoniser placed it nowhere, so its main-column position is the submitter's. The reader drops it before any other rule judges it | yes | #410 |
+| `hm_unplaced` | in a GWAS-SSF file that keeps its harmonised alleles in `hm_*` columns, its `hm_code` is 14, 15 or 16: the harmoniser placed it nowhere, so its main-column position is the submitter's. The reader drops it before any other rule judges it; a 0.4.0 Dense or Hybrid build instead reads it there and drops it at settlement unless that position and its rsid check out against dbSNP, keeping (and counting `hm_unplaced_verified`) one that does | yes | #410, #542 |
 | `in_assembly_gap` | its source is on the Store's assembly and its position is in an assembly gap, a run of two or more `N`. It is judged before its values | yes | #410 |
 | `past_contig_end` | the same, past its contig's last base | yes | #410 |
 

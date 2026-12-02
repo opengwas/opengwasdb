@@ -45,7 +45,6 @@ from opengwasdb.layouts.hybrid.increment import (
     INCREMENT_SOURCE,
     IncrementTarget,
     SourcePins,
-    cpra_dbsnp_identity,
     missing_inputs,
     pin_mismatches,
     source_pins,
@@ -63,6 +62,7 @@ from opengwasdb.store_reader.format import (
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.manifest import release_spaces
 from opengwasdb.store_reader.release import release_arrays
+from opengwasdb.variants.dbsnp_build import cpra_dbsnp_identity
 
 #: The completion's settings an Increment's must equal, beside its panel digest (§3).
 _COMPLETION_SETTINGS = ("ancestry", "method", "min_cor", "pca_thresh")

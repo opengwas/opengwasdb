@@ -19,8 +19,11 @@ reverse-strand block reverse-complements the alleles, which is the lift's projec
 not a guess at the user's strand. A row the lift drops (the chain places it nowhere, or
 on a contig that is not primary, or an indel it cannot re-anchor) is `LIFT_FAILED`. The
 lifted row is then aligned on GRCh38 like any other, so a lifted REF the genome
-contradicts is `ref_mismatch` and a lifted span on a gap is `off_sequence`. The effect
-allele stays the user's ``a1`` throughout: ``effect_is_alt`` says whether it is ALT.
+contradicts is `ref_mismatch` and a lifted span on a gap is `off_sequence`, with one
+exception a Store makes too (#540, spec §4.0): a lifted SNV whose declared REF GRCh38 does
+not carry, but whose other allele it does, is aligned again with that allele declared, so
+it is spelt with REF taken from GRCh38, as a Store keeps it, not `ref_mismatch`. The
+effect allele stays the user's ``a1`` throughout: ``effect_is_alt`` says whether it is ALT.
 """
 
 from __future__ import annotations
@@ -164,11 +167,59 @@ def _from_grch37(
     ]
     lifted_chrom = [row.chromosome for _, row in rows]
     lifted = _lifted_table(rows, sites)
-    answer = align(
-        genome, lifted_chrom, np.asarray([row.position for _, row in rows], dtype=np.int64),
-        lifted[0], lifted[1], lifted[2],
+    positions = np.asarray([row.position for _, row in rows], dtype=np.int64)
+    answer = align(genome, lifted_chrom, positions, lifted[0], lifted[1], lifted[2])
+    return _merged(n, settled, sites, rows, _reference_changed(genome, lifted_chrom, positions,
+                                                               lifted, answer))
+
+
+def _reference_changed(
+    genome: AlignGenome,
+    chrom: list[str],
+    pos: npt.NDArray[np.int64],
+    lifted: tuple[list[str], list[str], list[str | None]],
+    answer: Alignment,
+) -> Alignment:
+    """``answer``, with each lifted SNV whose declared REF GRCh38 does not carry aligned
+    again with its other allele declared: where GRCh38 carries that one, the row is spelt
+    as a Store keeps it (#540, spec §4.0); elsewhere it stays `ref_mismatch`."""
+    a1, a2, ref = lifted
+    again = _declared_snv_mismatches(answer, lifted)
+    if not again:
+        return answer
+    other = [a2[i] if ref[i] == a1[i] else a1[i] for i in again]
+    retried = align(
+        genome, [chrom[i] for i in again], pos[again], [a1[i] for i in again],
+        [a2[i] for i in again], other,
     )
-    return _merged(n, settled, sites, rows, answer)
+    ok = np.flatnonzero(retried.status == AlignStatus.OK)
+    return _replaced(answer, np.asarray(again, dtype=np.intp)[ok], retried, ok)
+
+
+def _declared_snv_mismatches(
+    answer: Alignment, lifted: tuple[list[str], list[str], list[str | None]]
+) -> list[int]:
+    """The rows of ``answer`` that are lifted SNVs whose declared REF GRCh38 does not
+    carry: the only shape a Store keeps with REF taken from GRCh38 (#540)."""
+    a1, a2, ref = lifted
+    return [
+        i for i, status in enumerate(answer.status.tolist())
+        if status is AlignStatus.REF_MISMATCH and len(a1[i]) == len(a2[i]) == 1
+        and ref[i] is not None
+    ]
+
+
+def _replaced(
+    answer: Alignment, at: npt.NDArray[np.intp], retried: Alignment, ok: npt.NDArray[np.intp]
+) -> Alignment:
+    """``answer`` with its rows ``at`` taken from ``retried``'s rows ``ok``."""
+    if not len(at):
+        return answer
+    names = ("cpra", "ref", "alt", "effect_is_alt", "status")
+    columns = {name: getattr(answer, name).copy() for name in names}
+    for name in names:
+        columns[name][at] = getattr(retried, name)[ok]
+    return Alignment(**columns)
 
 
 class _Site:

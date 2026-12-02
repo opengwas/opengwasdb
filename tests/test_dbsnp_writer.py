@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import shutil
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +12,11 @@ from ogquery.genome import ByteGenome
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
+from opengwasdb.completion.genome import CompletionGenome
+from opengwasdb.completion.naming import completion_dbsnp
 from opengwasdb.layouts.hybrid import build as hybrid
 from opengwasdb.layouts.hybrid.checkpoint import checkpoint_dir_for
+from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.variants.dbsnp import DbsnpError, DbsnpRsids
 from opengwasdb.variants.dbsnp_build import BuildDbsnp
 from opengwasdb.variants.reference import CPRA_MARKER
@@ -52,7 +55,8 @@ def inputs(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path, 
     panel = work / "panel.txt"
     panel.write_text(CPRA_MARKER + "\n".join(_CPRAS[:3]) + "\n", encoding="utf-8")
     found = DbsnpRsids(table).lookup(_CPRAS)
-    assert found.rsid.tolist() == [10, 10, 0, 0]
+    # 1:100011:C:T is given rs12 and rs13: the lowest names it (ADR 0110 §1).
+    assert found.rsid.tolist() == [10, 10, 0, 12]
     assert found.disputed.tolist() == [False, False, False, True]
     return genome, manifest, panel, table
 
@@ -119,21 +123,66 @@ def test_hybrid_refuses_a_table_derived_on_another_sequence_before_a_source(
 
 
 
+def _table_version(version: object) -> Any:
+    def edit(source: dict[str, Any]) -> None:
+        if version is None:
+            del source["dbsnp"]["table"]["format_version"]
+        else:
+            source["dbsnp"]["table"]["format_version"] = version
+
+    return edit
+
+
+def _dbsnp_build(build: str) -> Any:
+    def edit(source: dict[str, Any]) -> None:
+        source["dbsnp"]["build"] = build
+
+    return edit
+
+
+@pytest.mark.parametrize("entry", ["completion", "increment"])
+@pytest.mark.parametrize(
+    ("edit", "message"),
+    [
+        (_dbsnp_build("158"), "build is '157'.*names '158'"),
+        # A Store named from a version-1 table (`cpra-rsids-v3`, disputes withheld), or one
+        # recording no version, is not completed or extended with a version-2 table.
+        (_table_version(1), "format_version 2, but the source Store was named from "
+                            "format_version 1"),
+        (_table_version(None), "format_version 2, but the source Store was named from "
+                               "format_version none"),
+        # Equal to 2 in Python, and not a JSON integer: not a version.
+        (_table_version(2.0), "format_version 2, but the source Store was named from "
+                              "format_version 2.0"),
+    ],
+    ids=["build", "version-1", "no-version", "version-2.0"],
+)
 def test_completion_dbsnp_admission_refuses_changed_build_metadata(
-    tmp_path: Path, inputs: tuple[Path, Path, Path, Path], named_source: Path,
+    inputs: tuple[Path, Path, Path, Path], named_source: Path, entry: str, edit: Any,
+    message: str,
 ) -> None:
+    """Reference Completion (`completion_dbsnp`) and a Hybrid Increment (`BuildDbsnp.open`
+    with its target's provenance, as `build-hybrid --increment-of` opens it) both hold the
+    table to the identity the source Store recorded, its table version included."""
     _genome, _manifest_path, _panel, table = inputs
     source = _manifest(named_source)["provenance"]
     assert source["dbsnp"]["build"] == "157"
+    assert source["dbsnp"]["table"]["format_version"] == 2
+    digest = source["reference_sequence"]["digest"]
+    changed = json.loads(json.dumps(source))
+    edit(changed)
+    assert json.dumps(changed) != json.dumps(source)  # as JSON: 2.0 == 2 in Python
 
-    copied = tmp_path / "dbsnp-copy"
-    shutil.copytree(table, copied)
-    path = copied / "provenance.json"
-    metadata = json.loads(path.read_text(encoding="utf-8"))
-    metadata["dbsnp"]["dbSNP_BUILD_ID"] = "158"
-    path.write_text(json.dumps(metadata), encoding="utf-8")
-    with pytest.raises(DbsnpError, match="build is '158'.*names '157'"):
-        BuildDbsnp.open(
-            copied, sequence_digest=source["reference_sequence"]["digest"],
-            source_provenance=source,
-        )
+    recorded = StoreManifest.from_dict(_manifest(named_source))
+
+    def admit(provenance: dict[str, Any]) -> BuildDbsnp | None:
+        if entry == "completion":
+            with ByteGenome.open(_genome) as handle:
+                genome = CompletionGenome(handle, _genome, digest)
+                manifest = replace(recorded, provenance=provenance)
+                return completion_dbsnp(manifest, genome, table, layout="Hybrid")
+        return BuildDbsnp.open(table, sequence_digest=digest, source_provenance=provenance)
+
+    assert admit(source) is not None
+    with pytest.raises(DbsnpError, match=message):
+        admit(changed)

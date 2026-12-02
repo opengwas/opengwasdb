@@ -4,7 +4,9 @@ import gzip
 import hashlib
 import json
 import shutil
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from ogquery.release import open_release
@@ -200,9 +202,10 @@ def test_cpra_splice_refuses_changed_naming_bytes_before_staging(
     table = tmp_path / "dbsnp" / "table"
     disputes = table / "disputes.tsv.gz"
     with gzip.open(disputes, "ab") as stream:
-        stream.write(b"1:100004:CA:C\t10;12\n")
+        stream.write(b"1:100004:CA:C\trs10,rs12\trs10\n")
     destination = tmp_path / "unwritten"
-    with pytest.raises(SpliceError, match="SHA-256 differs from the dbSNP resource receipt"):
+    # #536: the table is held to the size and mtime derivation recorded, on open.
+    with pytest.raises(SpliceError, match=r"disputes\.tsv\.gz size is .*differs from the receipt"):
         splice_release(
             completed_hybrid, destination, drop=("extra",), byte_genome=study[0], dbsnp=table,
         )
@@ -226,13 +229,35 @@ def test_info_exports_the_cpra_manifest_and_its_content_fingerprint(
     assert "fingerprint" not in json.loads(plain.stdout)
 
 
-@pytest.mark.parametrize(("record", "message"), [
-    (None, "requires a CPRA --source-record"),
-    ({"format_version": "0.3.1"}, "source-record format_version differs from SOURCE"),
-])
+def _rules_17(admission: dict[str, Any]) -> None:
+    admission["rules"] = "admission/17"
+    del admission["dropped"]["lift_rsid_disagrees"]
+
+
+def _lift_rsid_uncounted(admission: dict[str, Any]) -> None:
+    del admission["dropped"]["lift_rsid_disagrees"]
+
+
+@pytest.mark.parametrize(("record", "message", "declared"), [
+    (None, "requires a CPRA --source-record", None),
+    ({"format_version": "0.3.1"}, "source-record format_version differs from SOURCE", None),
+    # ADR 0112 §§3, 12: SOURCE's Admission rules are held to this writer's before ingest.
+    ({}, "CPRA Admission rules differ from this writer's rules", _rules_17),
+    # #543: an `admission/18` SOURCE built before lifted sites were checked against
+    # dbSNP's placements counts no `lift_rsid_disagrees`, and admitted rows this one drops.
+    ({}, r"admission/18 Admission declaration lacks lift_rsid_disagrees", _lift_rsid_uncounted),
+], ids=["no-record", "other-format", "admission-17", "admission-18-before-543"])
 def test_cpra_increment_target_requires_matching_attestation(
     completed_hybrid: Path, record: dict[str, str] | None, message: str,
+    declared: Callable[[dict[str, Any]], None] | None,
 ) -> None:
+    # `completed_hybrid` is this test's own copy, so it is changed in place.
+    if declared is not None:
+        for component in (completed_hybrid, completed_hybrid / "dense"):
+            path = component / "manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            declared(manifest["provenance"]["admission"])
+            path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(PinError, match=message):
         IncrementTarget.open(completed_hybrid, record)
 

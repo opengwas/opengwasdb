@@ -92,7 +92,7 @@ def test_a_row_the_chain_puts_on_an_alt_contig_is_lift_failed(
 def test_a_table_of_every_status(genome: ByteGenome, chain: Path) -> None:
     rows = [
         ("1", 1, "A", "G", None),      # ok
-        ("1", 1, "A", "G", "A"),       # ref_mismatch
+        ("1", 1, "A", "C", "A"),       # ref_mismatch: GRCh38's G is neither allele
         ("1", 1, "C", "T", None),      # allele_not_reference
         ("1", 7, "AA", "A", None),     # indel_unresolved
         ("chrUn", 1, "A", "C", None),  # contig_not_primary
@@ -111,6 +111,20 @@ def test_a_table_of_every_status(genome: ByteGenome, chain: Path) -> None:
     assert list(counts) == list(STATUSES)
     assert all(counts[s] == 1 for s in STATUSES if s != "off_sequence")
     assert counts["off_sequence"] == 0
+
+    # A lifted SNV whose declared REF GRCh38 does not carry, but whose other allele it
+    # does, is spelt as a Store keeps it (#540): REF taken from GRCh38, the effect allele
+    # signed for the resulting ALT. Where GRCh38 carries neither, and for a substitution
+    # whatever it carries, the row is `ref_mismatch`, which a Store drops.
+    # hg19 1:1 declares A; GRCh38 1:1 is G, the other allele: REF G, the effect allele A ALT.
+    assert _lift(genome, chain, "1", 1, "A", "G", "A") == ("ok", "1:1:G:A", "G", "A", True)
+    # hg19 2:22 declares C, projected G at 2:7, an A: REF A, the effect allele T (A) is REF.
+    assert _lift(genome, chain, "2", 22, "T", "C", "C") == ("ok", "2:7:A:G", "A", "G", False)
+    # GRCh38 1:1 is G: neither A nor C.
+    assert _lift(genome, chain, "1", 1, "A", "C", "A") == _none("ref_mismatch")
+    # hg19 2:21-22 GT/CT declaring GT projects to AC/AG at 2:7-8 (AG): its other allele is
+    # GRCh38's, but only an SNV is spelt again (#540's ruling), so the substitution is not.
+    assert _lift(genome, chain, "2", 21, "CT", "GT", "GT") == _none("ref_mismatch")
 
 
 def test_assemblies(genome: ByteGenome, chain: Path) -> None:

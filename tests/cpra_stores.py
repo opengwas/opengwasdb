@@ -8,7 +8,7 @@ row's `source_cpra`, and `dropped` the Admission Record's counts by Analysis.
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -19,7 +19,72 @@ from ogquery.indexed import IndexedSubset, open_indexed_subset
 from ogquery.release import open_release, release_arrays
 
 from opengwasdb.admission import admission_record_for
+from opengwasdb.build.observed import build_dense_observed_from_manifest
 from opengwasdb.layouts.dense.indexed_subsets import validate_indexed_subsets
+from tests.dbsnp_writer_fixtures import study_dbsnp
+
+#: `build-dense --byte-genome`'s study (`test_cpra_build_dense`, whose values are worked
+#: by hand from these): (chromosome, position, effect allele, other allele, beta, SE,
+#: EAF) by Analysis.
+DENSE_STUDY_ROWS = {
+    "a": [
+        # 1:100011 is C: REF C, the effect allele T is ALT. z = -0.2 / 0.1 = -2.
+        ("1", 100_011, "T", "C", -0.2, 0.1, 0.7),
+        # 1:100003 is T: REF T, the effect allele C is ALT. z = 5.
+        ("1", 100_003, "C", "T", 0.5, 0.1, 0.2),
+        # 1:100009 is G: the effect allele G is REF, so the row is flipped to ALT A:
+        # z = -(0.3 / 0.1) = -3, EAF 1 - 0.4 = 0.6.
+        ("1", 100_009, "G", "A", 0.3, 0.1, 0.4),
+        # The same site spelt the other way, agreeing once both are signed for ALT A:
+        # z = -0.3 / 0.1 = -3, EAF 0.6. The two meet at one CPRA and collapse.
+        ("1", 100_009, "A", "G", -0.3, 0.1, 0.6),
+        # A substitution sharing its trailing base, at genome CA: trimmed to the SNV
+        # 1:100013:C:T, effect allele T ALT: z = 0.4 / 0.2 = 2.
+        ("1", 100_013, "TA", "CA", 0.4, 0.2, 0.1),
+        # A/C at a genome T: neither allele is REF (allele_not_reference).
+        ("1", 100_003, "A", "C", 0.2, 0.1, 0.5),
+    ],
+    "b": [
+        # 1:100015 is C: REF C, the effect allele A ALT. z = 0.4 / 0.2 = 2.
+        ("1", 100_015, "A", "C", 0.4, 0.2, 0.2),
+        # A deletion in the AAAA run: the format declares no REF, and an undeclared indel
+        # forms no CPRA (spec §4.0); the reader leaves it out, as at 0.3.0.
+        ("1", 100_007, "A", "AA", 0.1, 0.05, 0.3),
+    ],
+}
+
+def dense_study_manifest(
+    tmp: Path, rows_by_analysis: Mapping[str, Sequence[tuple[Any, ...]]] = DENSE_STUDY_ROWS,
+) -> Path:
+    """A manifest of association TSVs, one an Analysis of ``rows_by_analysis``."""
+    lines = [
+        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+        "\tsource_assembly"
+    ]
+    for analysis, rows in rows_by_analysis.items():
+        source = tmp / f"{analysis}.tsv"
+        source.write_text(
+            "chromosome\tposition\teffect_allele\tother_allele\tbeta\tse\teaf\n"
+            + "".join("\t".join(map(str, row)) + "\n" for row in rows),
+            encoding="utf-8",
+        )
+        lines.append(f"{analysis}\t{source}\t{analysis}\t10000\tsd\tdeclared_standardised\thg38")
+    manifest = tmp / "manifest.tsv"
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return manifest
+
+
+def dense_study(tmp: Path, genome: Path | None, assembly: str = "GRCh38") -> Path:
+    """`DENSE_STUDY_ROWS` built as a Dense Store: format 0.4.0 with ``genome`` (and its
+    `study_dbsnp` table), else 0.3.0."""
+    store = tmp / "dense.opengwasdb"
+    build_dense_observed_from_manifest(
+        dense_study_manifest(tmp), store, store_id="cpra", release_id="r1",
+        reference_assembly=assembly, byte_genome=genome,
+        dbsnp=None if genome is None else study_dbsnp(genome),
+    )
+    return store
+
 
 #: A GWAS-SSF row: (chromosome, position, other allele, effect allele, beta, SE, EAF).
 SsfRow = tuple[str, int, str, str, float, float, float]
@@ -29,14 +94,19 @@ _SSF_HEADER = (
 )
 
 
+def axis_cpras(store: Path) -> list[str]:
+    """The release's Variant Index, each row's CPRA, read through ogquery's 0.4.0 reader."""
+    axis = open_release(store).variant_axis(aliases=False)
+    assert axis.keys_are_cpra
+    rows = np.arange(axis.n_variants, dtype=np.int64)
+    return list(axis.identity_by_indices(rows, expect_space=axis.index_space)["cpra"])
+
+
 def values(store: Path) -> dict[str, tuple[str, float, float]]:
     """Every (CPRA, Analysis) cell the release holds, read through ogquery's 0.4.0 reader,
     as ``{cpra: (analysis, z, eaf)}``: each CPRA has one cell in these studies."""
     release = open_release(store)
-    axis = release.variant_axis(aliases=False)
-    assert axis.keys_are_cpra
-    rows = np.arange(axis.n_variants, dtype=np.int64)
-    cpras = list(axis.identity_by_indices(rows, expect_space=axis.index_space)["cpra"])
+    cpras = axis_cpras(store)
     out: dict[str, tuple[str, float, float]] = {}
     with release.query() as q:
         ids = [row["analysis_id"] for row in q.analyses_table().values()]
@@ -100,6 +170,54 @@ def dropped(store: Path) -> dict[str, dict[str, int]]:
         row["analysis_id"]: {k: v for k, v in row["dropped"].items() if v}
         for row in summary["analyses"]
     }
+
+
+def manifest_drops(store: Path) -> dict[str, int]:
+    """The non-zero reasons of the manifest's `provenance.admission`."""
+    manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+    return {k: v for k, v in manifest["provenance"]["admission"]["dropped"].items() if v}
+
+
+#: The pins `matches_cpra_pin` compares 0.4.0 fixture builds with (#537).
+CPRA_GOLDEN = Path(__file__).parent / "golden" / "cpra_stores.json"
+
+
+def matches_cpra_pin(name: str, store: Path) -> None:
+    """Assert a 0.4.0 fixture build wrote what pin ``name`` of `CPRA_GOLDEN` holds.
+
+    What is compared is `store_digest`'s reading, not the raw bytes: each Zarr array's
+    metadata and a hash of its decoded values (so not the compressor's bytes); every
+    other file of the Store Release by its bytes, but `variants.tsv.gz` decompressed, an
+    SQLite file as its dump, and the manifest without `created_at` and with each
+    absolute path reduced to its file name; each file of the Admission Record by the same
+    rules (`files_digest`); and each Analysis's non-zero drops by reason (`dropped`).
+
+    The pins were written by the code at 7e7c2f8, before #537 settled sites as columns
+    and wrote the CPRA axis from them; when its review moved them onto builds the tests
+    already make, they were re-derived by the recipe below, unchanged. ``hybrid_study``'s
+    was re-derived once its Variant Reference named its dbSNP table, and its
+    ``written_by`` says what moved. To re-derive them,
+    check out the code to compare against, bring the tests in from the commit that pins
+    (``git checkout <pinning commit> -- tests/``), and run the pinning tests from that
+    tree with `OPENGWASDB_WRITE_PINS` naming an empty directory::
+
+        OPENGWASDB_WRITE_PINS=/tmp/pins pixi run -e dev python -m pytest \\
+            tests/test_cpra_builds.py tests/test_cpra_hybrid.py tests/test_hm_unplaced.py
+
+    Each test then writes ``<name>.json`` there instead of comparing (`matches_pin`),
+    recording the package it ran in as ``written_by``; check that names the code meant.
+    The pins are those files merged into one object by name, each ``written_by`` set to
+    the commit::
+
+        pixi run -e dev python -c "import json, pathlib, sys; print(json.dumps({p.stem:
+            {**json.loads(p.read_text()), 'written_by': sys.argv[1]} for p in
+            sorted(pathlib.Path('/tmp/pins').glob('*.json'))}, indent=1, sort_keys=True))" \\
+            "7e7c2f8 (#537's base)" > tests/golden/cpra_stores.json
+    """
+    from tests.store_digest import files_digest, matches_pin
+
+    totals = {"admission": files_digest(admission_record_for(store)), "dropped": dropped(store)}
+    matches_pin(name, store, totals, CPRA_GOLDEN)
 
 
 def unharmonised_ssf(path: Path, rows: list[SsfRow]) -> Path:

@@ -20,9 +20,11 @@ import numpy as np
 from opengwasdb import admission
 from opengwasdb.readers.orientation import swap
 from opengwasdb.readers.rows import ReaderBatch
+from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
 from opengwasdb.variants.normalise import CanonicalVariant
-from opengwasdb.variants.routing.cpra import HeldSettlement
+from opengwasdb.variants.routing.cpra import HeldSettlement, SettledRows
 from opengwasdb.variants.routing.keys import SourceKey, split_raw_site_key
+from opengwasdb.variants.routing.lift_rsid import LiftRsidCheck
 from opengwasdb.variants.routing.route import source_locus
 
 
@@ -51,19 +53,17 @@ class HeldRows:
 def on_cpras(
     batch: ReaderBatch,
     held: HeldRows,
-    declared: np.ndarray,
+    settled: SettledRows,
     gate: admission.Gate,
-    settlement: HeldSettlement,
 ) -> CpraRows:
     """``batch``'s rows that form a CPRA, re-keyed and signed for ALT; each other row is
-    dropped by ``gate`` under its reason. ``batch.alid`` is each row's ALID on GRCh38,
-    ``declared`` each row's own declaration (`ReaderBatch.declarations`)."""
-    settled = settlement.rows(
-        held.sites, batch.alid.tolist(), declared.tolist(),
-        lifted=held.sites if held.lifted else (), reoriented=held.reoriented,
-    )
+    dropped by ``gate`` under its reason, and each lifted SNV row whose REF was taken from
+    GRCh38 is counted `lift_reference_changed` (#540). ``settled`` is the batch's rows
+    settled (`settle_batches`), a lifted row whose own rsid dbSNP places far from its CPRA
+    already dropped as `lift_rsid_disagrees` (#543)."""
     formed = np.array([cpra is not None for cpra in settled.cpra], dtype=bool)
     _drop_unformed(batch, settled.reason, formed, gate)
+    gate.reference_changed(settled.count_reference_changed())
     # The settlement's flip signs a row the reader signed for its source A1; a lifted
     # row's re-orientation is already applied, and is part of that flip (`routed_swap`).
     lift_swapped = np.array([site in held.reoriented for site in held.sites], dtype=bool)
@@ -77,6 +77,71 @@ def on_cpras(
     ]
     keyed = replace(batch, alid=np.array(settled.cpra, dtype=object), z=z, eaf=eaf)
     return CpraRows(keyed.take(formed), np.array(source, dtype=object)[formed], formed)
+
+
+def settle_batches(
+    batches: Sequence[ReaderBatch],
+    held: Sequence[HeldRows],
+    declared: Sequence[np.ndarray],
+    settlement: HeldSettlement,
+    analysis_id: str,
+) -> list[SettledRows]:
+    """One Analysis's ``batches`` settled (`HeldSettlement.rows`), ``declared`` each
+    batch's rows' own declarations (`ReaderBatch.declarations`): each lifted row whose own
+    rsid dbSNP places far from its CPRA dropped as `lift_rsid_disagrees`, where the build
+    names a dbSNP table (#543). The Analysis's lifted rows are judged together, so one
+    pass of the table, which is keyed by CPRA, answers all of them."""
+    settled = [
+        _settle(batch, how, said, settlement, analysis_id)
+        for batch, how, said in zip(batches, held, declared, strict=True)
+    ]
+    check = settlement.lift_rsids
+    return settled if check is None else _dropping_far(batches, held, settled, check)
+
+
+def _dropping_far(
+    batches: Sequence[ReaderBatch],
+    held: Sequence[HeldRows],
+    settled: list[SettledRows],
+    check: LiftRsidCheck,
+) -> list[SettledRows]:
+    """``settled``, each formed lifted row whose own rsid ``check`` finds far dropped
+    (`SettledRows.dropping_far`), every batch's rows judged in one call."""
+    judged = _lifted_formed(held, settled)
+    if not judged:
+        return settled
+    far = check.disagreeing(
+        [str(settled[k].cpra[i]) for k, i in judged],
+        [str(batches[k].rsid[i]) for k, i in judged],
+    )
+    marks = [np.zeros(len(rows.cpra), dtype=bool) for rows in settled]
+    for (k, i), is_far in zip(judged, far.tolist(), strict=True):
+        marks[k][i] = is_far
+    return [rows.dropping_far(mark) for rows, mark in zip(settled, marks, strict=True)]
+
+
+def _lifted_formed(
+    held: Sequence[HeldRows], settled: Sequence[SettledRows]
+) -> list[tuple[int, int]]:
+    """``(batch, row)`` of each row of a lifted batch that formed a CPRA."""
+    return [
+        (k, i) for k, (how, rows) in enumerate(zip(held, settled, strict=True)) if how.lifted
+        for i, cpra in enumerate(rows.cpra) if cpra is not None
+    ]
+
+
+def _settle(
+    batch: ReaderBatch, held: HeldRows, declared: np.ndarray, settlement: HeldSettlement,
+    analysis_id: str,
+) -> SettledRows:
+    """``batch``'s rows settled (`HeldSettlement.rows`); a refusal names the Analysis."""
+    try:
+        return settlement.rows(
+            held.sites, batch.alid.tolist(), declared.tolist(),
+            lifted=held.sites if held.lifted else (), reoriented=held.reoriented,
+        )
+    except LiftMismatchCarriesAllele as exc:
+        raise exc.naming(f"Analysis {analysis_id!r}") from exc
 
 
 def _kept_sites(sites: Sequence[SourceKey], rows: CpraRows) -> list[SourceKey]:

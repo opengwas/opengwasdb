@@ -57,6 +57,34 @@ def test_a_gate_that_raises_writes_no_part(tmp_path: Path):
         record.finish()
 
 
+@pytest.mark.parametrize(
+    "count",
+    [
+        # An `admission/17` part (#540).
+        "lift_reference_changed",
+        # A part written before #542 counted the hm 14-16 rows dbSNP checks.
+        "hm_unplaced_verified",
+    ],
+)
+def test_finish_refuses_a_part_written_before_a_kept_count_was_counted(
+    tmp_path: Path, count: str
+):
+    """A part an earlier build wrote lacks a count of rows `admission/18` keeps; an
+    `admission/18` summary built from it would report a count nobody took (#540, #542)."""
+    first = AdmissionRecord.open(tmp_path / "rec", ["A"], command="build-test")
+    _judge(first, "A", [0.3])
+    part = tmp_path / "rec" / "parts" / "0.json"
+    data = json.loads(part.read_text(encoding="utf-8"))
+    assert data[count] == 0, "fixture: the part records the count"
+    del data[count]
+    part.write_text(json.dumps(data), encoding="utf-8")
+
+    resumed = AdmissionRecord.open(tmp_path / "rec", ["A"], command="build-test", resume=True)
+    with pytest.raises(RecordIncomplete, match=rf"'A'.*{count}.*again"):
+        resumed.finish()
+    assert not (tmp_path / "rec" / "admission.json").exists()
+
+
 def test_a_part_written_for_another_manifest_is_refused(tmp_path: Path):
     first = AdmissionRecord.open(tmp_path / "rec", ["A"], command="build-test")
     _judge(first, "A", [0.3])
