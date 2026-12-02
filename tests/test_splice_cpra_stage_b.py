@@ -3,6 +3,7 @@
 import gzip
 import hashlib
 import json
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,7 @@ from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.variants.rsid_files import RSID_ALIAS_FILES
 from tests.pass2_fixtures import write_vcf
 from tests.test_cpra_completion import write_panel
-from tests.test_cpra_hybrid import _build_hybrid
+from tests.test_cpra_hybrid import _build_hybrid, write_study
 from tests.test_cpra_hybrid import study as study
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
@@ -35,6 +36,17 @@ pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalF
 
 @pytest.fixture
 def completed_hybrid(study: tuple[Path, Path, Path, Path], tmp_path: Path) -> Path:
+    return _completed_hybrid(study, tmp_path)
+
+
+@pytest.fixture(scope="module")
+def built_completed_hybrid(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """One `completed_hybrid`, built once for tests that each change only a copy of it."""
+    tmp = tmp_path_factory.mktemp("completed")
+    return _completed_hybrid(write_study(tmp), tmp)
+
+
+def _completed_hybrid(study: tuple[Path, Path, Path, Path], tmp_path: Path) -> Path:
     write_vcf(tmp_path / "overflow.vcf", [
         ("1", 100_011, "C", "T", -0.2, 0.1, 0.7),
         ("1", 100_015, "C", "A", 0.3, 0.1, 0.45),
@@ -235,9 +247,10 @@ def _lift_rsid_uncounted(admission: dict[str, Any]) -> None:
     ({}, r"admission/18 Admission declaration lacks lift_rsid_disagrees", _lift_rsid_uncounted),
 ], ids=["no-record", "other-format", "admission-17", "admission-18-before-543"])
 def test_cpra_increment_target_requires_matching_attestation(
-    completed_hybrid: Path, record: dict[str, str] | None, message: str,
+    built_completed_hybrid: Path, tmp_path: Path, record: dict[str, str] | None, message: str,
     declared: Callable[[dict[str, Any]], None] | None,
 ) -> None:
+    completed_hybrid = Path(shutil.copytree(built_completed_hybrid, tmp_path / "completed"))
     if declared is not None:
         for component in (completed_hybrid, completed_hybrid / "dense"):
             path = component / "manifest.json"

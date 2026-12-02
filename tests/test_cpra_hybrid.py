@@ -71,6 +71,12 @@ def _row(trait: str, path: Path, capability: str, assembly: str = "hg38") -> str
 
 @pytest.fixture
 def study(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    return write_study(tmp_path)
+
+
+def write_study(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    """The study's Byte Genome, build manifest, Variant Reference and extraction manifest,
+    written in ``tmp_path`` (`study`; a module-scoped fixture's own directory)."""
     genome = primary_genome(tmp_path / "grch38.bytes")
     vcf = write_vcf(tmp_path / "panel.vcf", [
         ("1", 100_003, "T", "C", 0.5, 0.1, 0.2),
