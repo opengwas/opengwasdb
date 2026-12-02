@@ -131,6 +131,8 @@ _V1_KEYS = (
     "1:100007:AA:A\n"  # the same deletion, spelt within the homopolymer: merges onto it
     "1:100009:A:T\n"  # neither allele is the genome's G at 100009
     "1:100003:G:GA\n"  # an insertion declaring REF G where the genome has T
+    "1:100002:A:G\n"  # a repeated row
+    "2:100002:A:G\n"  # a contig the genome does not hold
 )
 
 
@@ -148,8 +150,8 @@ def test_a_version_1_reference_converts_to_a_version_2_list_that_reads_back(
     reference = read_variant_reference(out, cpras=True)
     assert reference.version == 2
     assert reference.alids == ["1:100002:A:G", "1:100003:T:C", "1:100004:CA:C"]
-    assert (report.read, report.kept, report.respelt, report.merged) == (6, 3, 2, 1)
-    assert report.refused == {"allele_not_reference": 1, "ref_mismatch": 1}
+    assert (report.read, report.kept, report.respelt, report.merged) == (8, 3, 2, 2)
+    assert report.refused == {"allele_not_reference": 1, "contig_not_held": 1, "ref_mismatch": 1}
     assert report.per_chromosome == {"1": 3}
     assert source.read_text().startswith(REFERENCE_FIRST_MARKER)  # the input is untouched
 
@@ -159,9 +161,11 @@ def test_a_merge_and_each_refusal_is_listed_never_lost(tmp_path: Path) -> None:
     rows = (out.parent / (out.name + ".dispositions.tsv")).read_text().splitlines()
     assert rows[0] == "disposition\tkey\tcpra\treason\tother_key"
     assert sorted(rows[1:]) == [
+        "merged\t1:100002:A:G\t1:100002:A:G\tduplicate_key\t1:100002:A:G",
         "merged\t1:100007:AA:A\t1:100004:CA:C\tmultiple_keys_one_cpra\t1:100004:CA:C",
         "refused\t1:100003:G:GA\t\tref_mismatch\t",
         "refused\t1:100009:A:T\t\tallele_not_reference\t",
+        "refused\t2:100002:A:G\t\tcontig_not_held\t",
     ]
 
 
@@ -174,8 +178,8 @@ def test_the_conversion_records_its_inputs_and_counts(tmp_path: Path) -> None:
     assert len(provenance["input"]["sha256"]) == 64
     assert provenance["byte_genome"]["sequence_digest"] == sidecar["sequence_digest"]
     assert provenance["counts"] == {
-        "read": 6, "kept": 3, "respelt": 2, "merged": 1, "refused": 2,
-        "refused_by_reason": {"allele_not_reference": 1, "ref_mismatch": 1},
+        "read": 8, "kept": 3, "respelt": 2, "merged": 2, "refused": 3,
+        "refused_by_reason": {"allele_not_reference": 1, "contig_not_held": 1, "ref_mismatch": 1},
         "per_chromosome": {"1": 3},
     }
     assert {"opengwasdb", "ogquery"} <= set(provenance["versions"])
@@ -203,3 +207,42 @@ def test_the_convert_command_writes_the_list_and_its_sidecars(tmp_path: Path) ->
         app, ["convert-variant-reference", str(source), str(out), "--byte-genome", str(genome)]
     )
     assert again.exit_code == 1 and "exists" in again.output
+
+
+def test_an_input_whose_rows_are_all_refused_fails_but_keeps_its_ledger(tmp_path: Path) -> None:
+    genome = write_genome(tmp_path / "grch38.bytes")
+    source = _write(tmp_path / "v1.txt", REFERENCE_FIRST_MARKER + "1:100009:A:T\n2:100002:A:G\n")
+    out = tmp_path / "out.cpra.txt.gz"
+    with pytest.raises(ValueError, match="every row"):
+        convert_variant_reference(source, out, byte_genome=genome)
+    assert not out.exists() and not Path(str(out) + ".json").exists()
+    ledger = Path(str(out) + ".dispositions.tsv").read_text().splitlines()
+    assert sorted(ledger[1:]) == [
+        "refused\t1:100009:A:T\t\tallele_not_reference\t",
+        "refused\t2:100002:A:G\t\tcontig_not_held\t",
+    ]
+
+
+def test_a_failing_sidecar_publishes_nothing_and_an_existing_sidecar_blocks_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    genome = write_genome(tmp_path / "grch38.bytes")
+    source = _write(tmp_path / "v1.txt", REFERENCE_FIRST_MARKER + _V1_KEYS)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    out = out_dir / "v2.cpra.txt.gz"
+    from opengwasdb.variants import reference
+
+    def broken(*_args: object, **_kwargs: object) -> dict[str, object]:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(reference, "_conversion_record", broken)
+    with pytest.raises(OSError, match="disk full"):
+        convert_variant_reference(source, out, byte_genome=genome)
+    assert list(out_dir.iterdir()) == []  # no list, no sidecar, no temporary
+    monkeypatch.undo()
+    Path(str(out) + ".json").write_text("keep me")
+    with pytest.raises(FileExistsError):
+        convert_variant_reference(source, out, byte_genome=genome)
+    assert Path(str(out) + ".json").read_text() == "keep me"
+    assert sorted(p.name for p in out_dir.iterdir()) == ["v2.cpra.txt.gz.json"]
