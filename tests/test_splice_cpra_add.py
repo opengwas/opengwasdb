@@ -140,7 +140,7 @@ def completed_pair(
 
 def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
     completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
-    hashed_files: list[str],
+    hashed_files: list[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source, increment, record, references = completed_pair
     original = release_fingerprint(source), release_fingerprint(increment)
@@ -195,11 +195,30 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
     payload = table / "snv_rsid.npy"
     stat = payload.stat()
     os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    # These three are refused at the shared preflight; the next block moves the file after it.
     for mode in (["--plan"], ["--prove-only"], []):
         elsewhere = [*args[:2], str(tmp_path / "refused"), *args[3:]]
         refused = CliRunner().invoke(app, [*elsewhere, *mode])
         assert refused.exit_code == 1 and "snv_rsid.npy mtime_ns is" in refused.output, mode
     os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    # A consumed file changing after preflight, before the publication or proof check.
+    from opengwasdb.layouts.hybrid.splice_cpra import CpraSpliceReferences
+
+    check = CpraSpliceReferences.require_unchanged
+
+    def moved_then_checked(self: CpraSpliceReferences) -> None:
+        os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        check(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CpraSpliceReferences, "require_unchanged", moved_then_checked)
+        for mode in ([], ["--prove-only"]):
+            late = str(tmp_path / "late") if not mode else str(destination)
+            attempt = CliRunner().invoke(app, [*args[:2], late, *args[3:], *mode])
+            assert attempt.exit_code == 1 and "snv_rsid.npy" in attempt.output, (mode, attempt)
+            assert mode or not (tmp_path / "late").exists()
+            os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
     _prove_refuses_tampering(args, increment, destination)
 

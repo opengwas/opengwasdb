@@ -698,6 +698,23 @@ def test_a_derived_table_records_each_files_size_mtime_and_the_order_check(
     assert {dbsnp.SNV_KEY, dbsnp.DISPUTES} <= set(provenance["outputs"])
 
 
+def test_derivation_refuses_to_publish_a_table_whose_own_receipt_is_incomplete(
+    tmp_path: Path, vcf: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = dbsnp._output_checksums
+
+    def drops_a_key(pool: object, out: Path) -> dict:
+        outputs = real(pool, out)
+        del outputs[dbsnp.NOT_FORMED]["mtime_ns"]
+        return outputs
+
+    monkeypatch.setattr(dbsnp, "_output_checksums", drops_a_key)
+    merged_json = _write_merged(tmp_path / "refsnp-merged.json.bz2")
+    with pytest.raises(dbsnp.DbsnpError, match=rf"{dbsnp.NOT_FORMED} receipt lacks mtime_ns"):
+        _derive(vcf, merged_json, genome_path, tmp_path / "derived")
+    assert not (tmp_path / "derived").exists()
+
+
 @pytest.mark.parametrize("change", ["size", "mtime"])
 def test_opening_a_table_whose_file_size_or_mtime_changed_is_refused_naming_the_file(
     tmp_path: Path, vcf: Path, genome_path: Path, change: str
@@ -791,6 +808,19 @@ def test_validate_reference_reports_a_changed_mtime_and_an_order_fault_together(
     assert any(p.startswith(f"{dbsnp.SNV_KEY} mtime_ns is") for p in problems), problems
     assert any("does not rise strictly" in p for p in problems), problems
 
+    # A file the re-check cannot read costs it that file's findings, not the others'.
+    with gzip.open(path / dbsnp.DISPUTES, "rb") as stream:
+        whole = stream.read()
+    (path / dbsnp.DISPUTES).unlink()
+    gone = dbsnp.validate_reference(path)
+    assert any(p.startswith(f"{dbsnp.DISPUTES} is unreadable") for p in gone), gone
+    assert any(p.startswith(f"{dbsnp.SNV_KEY} mtime_ns is") for p in gone), gone
+    (path / dbsnp.DISPUTES).write_bytes(gzip.compress(whole)[:-12])  # a truncated gzip
+    cut = dbsnp.validate_reference(path)
+    assert any(p.startswith(f"{dbsnp.DISPUTES} is unreadable") for p in cut), cut
+    assert any(p.startswith(f"{dbsnp.SNV_KEY} mtime_ns is") for p in cut), cut
+    assert any("does not rise strictly" in p for p in cut), cut
+
 
 def test_the_digests_are_the_recorded_ones_only_while_the_receipt_the_files_are_held_to_agrees(
     tmp_path: Path, vcf: Path, genome_path: Path
@@ -811,6 +841,33 @@ def test_the_digests_are_the_recorded_ones_only_while_the_receipt_the_files_are_
         dbsnp_build.dbsnp_input_digests(table)
     with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=rf"{dbsnp.SNV_RSID} mtime_ns is"):
         dbsnp_build.dbsnp_input_identities(path)
+
+
+def test_the_identities_are_what_was_compared_not_a_second_look_at_the_file(
+    tmp_path: Path, vcf: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file that grows after its stat matched the receipt comes back as the receipt
+    records it, never with a new size beside the old SHA-256."""
+    path = _derived_table(tmp_path, vcf, genome_path)
+    recorded = json.loads((path / dbsnp.PROVENANCE).read_text())["outputs"][dbsnp.SNV_RSID]
+    target = path / dbsnp.SNV_RSID
+    real, stats = Path.stat, []
+
+    def stat_then_grow(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        found = real(self, *args, **kwargs)
+        if self == target:
+            stats.append(found.st_size)
+            if len(stats) == 1:
+                with self.open("ab") as stream:
+                    stream.write(b"\0")
+        return found
+
+    monkeypatch.setattr(Path, "stat", stat_then_grow)
+    identity = dbsnp_build.dbsnp_input_identities(path)[f"dbsnp/{dbsnp.SNV_RSID}"]
+    monkeypatch.undo()
+    assert stats and target.stat().st_size == recorded["bytes"] + 1  # it did grow
+    assert (identity["size"], identity["mtime_ns"], identity["sha256"]) == (
+        recorded["bytes"], recorded["mtime_ns"], recorded["sha256"])
 
 
 @pytest.mark.parametrize("key", ["bytes", "mtime_ns", "sha256"])

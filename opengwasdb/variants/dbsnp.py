@@ -56,6 +56,7 @@ import subprocess
 import tempfile
 import time
 import warnings
+import zlib
 from array import array
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Sequence
@@ -1402,7 +1403,7 @@ def derive_dbsnp_rsids(
         }
     )
     (partial / PROVENANCE).write_text(json.dumps(provenance, indent=1, sort_keys=True) + "\n")
-    DbsnpRsids(partial, recheck=True)  # the one order scan, before the table is published
+    _check_staged(partial, provenance)  # the one order scan, before publication
     os.rename(partial, output)
     return DerivedRsids(output, provenance)
 
@@ -1429,21 +1430,44 @@ def validate_reference(path: Path, *, workers: int = 8) -> list[str]:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             DbsnpRsids(path, recheck=True)
-    except (UnreadableDbsnpRsids, DbsnpError) as exc:
+    except (OSError, EOFError, ValueError, zlib.error) as exc:  # UnreadableDbsnpRsids included
         problems.append(f"open and order scan: {exc}")
-    return problems
+    return problems + _gzip_problems(path, outputs)
 
 
 def _hash_problems(path: Path, outputs: dict[str, Any], workers: int) -> list[str]:
-    """Each present file whose SHA-256 is not the one its receipt records."""
+    """Each present file whose SHA-256 is not the one its receipt records, or that cannot
+    be read to be hashed."""
     names = [n for n in sorted(outputs) if (path / n).is_file()]
     with ThreadPoolExecutor(max_workers=workers) as pool:  # hashlib releases the GIL
-        sums = list(pool.map(lambda n: _sha256(path / n), names))
+        sums = list(pool.map(lambda n: _sha256_or_error(path / n), names))
     found = []
-    for name, sha in zip(names, sums, strict=True):
+    for name, (sha, error) in zip(names, sums, strict=True):
         recorded = outputs[name].get("sha256") if isinstance(outputs[name], dict) else None
-        if sha != recorded:
+        if error is not None:
+            found.append(f"{name} is unreadable: {error}")
+        elif sha != recorded:
             found.append(f"{name}: SHA-256 {sha}, derivation recorded {recorded}")
+    return found
+
+
+def _sha256_or_error(file: Path) -> tuple[str | None, OSError | None]:
+    try:
+        return _sha256(file), None
+    except OSError as exc:
+        return None, exc
+
+
+def _gzip_problems(path: Path, outputs: dict[str, Any]) -> list[str]:
+    """Each recorded gzip file that does not decompress to its end."""
+    found = []
+    for name in sorted(n for n in outputs if n.endswith(".gz") and (path / n).is_file()):
+        try:
+            with gzip.open(path / name, "rb") as stream:
+                while stream.read(1 << 20):
+                    pass
+        except (OSError, EOFError, zlib.error) as exc:
+            found.append(f"{name} is unreadable: {exc}")
     return found
 
 
@@ -1453,6 +1477,16 @@ def _sha256(file: Path) -> str:
         while chunk := stream.read(1 << 24):
             sha.update(chunk)
     return sha.hexdigest()
+
+
+def _check_staged(partial: Path, provenance: dict[str, Any]) -> None:
+    """Refuse to publish a table whose receipt, held to its files as every open will, has
+    a finding (the receipt writer is checked, not trusted), or whose order is not sound
+    (the one scan, #536)."""
+    problems = receipt_problems(partial, provenance, strict=True)
+    if problems:
+        raise DbsnpError(f"{partial}: the derivation's own receipt is wrong: {problems[0]}")
+    DbsnpRsids(partial, recheck=True)
 
 
 def _genome_record(byte_genome: Path) -> dict[str, Any]:

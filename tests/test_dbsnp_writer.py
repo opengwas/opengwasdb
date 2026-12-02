@@ -225,7 +225,7 @@ def _interrupted_build(
     return checkpoint
 
 
-def test_resuming_hybrid_checks_table_bytes_before_adopting_the_stage(
+def test_resuming_hybrid_refuses_a_moved_mtime_and_a_replaced_table_before_adopting_the_stage(
     tmp_path: Path, inputs: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     genome, manifest, panel, table = inputs

@@ -48,6 +48,8 @@ def dbsnp_input_identities(path: str | Path) -> dict[str, dict[str, Any]]:
         raise dbsnp.UnreadableDbsnpRsids(f"{root}: no readable {dbsnp.PROVENANCE}: {exc}") from exc
     verified = isinstance(provenance, dict) and dbsnp.ORDER_VERIFIED in provenance
     if verified:
+        # Each file is statted once, by the comparison, and the receipt's own values are
+        # what is returned: a file that changes after it matched is not seen again.
         problems = dbsnp.receipt_problems(root, provenance, strict=True)
         if problems:
             raise dbsnp.receipt_refusal(root, problems)
@@ -60,13 +62,16 @@ def dbsnp_input_identities(path: str | Path) -> dict[str, dict[str, Any]]:
     identities: dict[str, dict[str, Any]] = {}
     for name, file in dbsnp_input_paths(root).items():
         if file.name == dbsnp.PROVENANCE:
-            stat, sha256 = provenance_stat, hashlib.sha256(raw).hexdigest()
+            size, mtime_ns, sha256 = (provenance_stat.st_size, provenance_stat.st_mtime_ns,
+                                      hashlib.sha256(raw).hexdigest())
+        elif verified:
+            recorded = provenance["outputs"][file.name]
+            size, mtime_ns, sha256 = recorded["bytes"], recorded["mtime_ns"], recorded["sha256"]
         else:
             stat = file.stat()
-            sha256 = (provenance["outputs"][file.name]["sha256"] if verified
-                      else compute_file_sha256(file))
-        identities[name] = {"path": str(file), "size": stat.st_size,
-                            "mtime_ns": stat.st_mtime_ns, "sha256": sha256}
+            size, mtime_ns, sha256 = stat.st_size, stat.st_mtime_ns, compute_file_sha256(file)
+        identities[name] = {"path": str(file), "size": size, "mtime_ns": mtime_ns,
+                            "sha256": sha256}
     return identities
 
 
