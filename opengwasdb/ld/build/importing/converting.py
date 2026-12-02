@@ -39,9 +39,10 @@ from opengwasdb.ld.build.importing.convert import (
     Axis,
     Recoder,
     Recoding,
-    _pair_blocks,
     compare_axes,
+    pair_blocks,
     part_names,
+    repair_pairs,
 )
 from opengwasdb.ld.build.importing.donor import (
     BOUND,
@@ -50,7 +51,7 @@ from opengwasdb.ld.build.importing.donor import (
     DonorChromosome,
     bind,
 )
-from opengwasdb.ld.build.importing.download import atomic_json
+from opengwasdb.ld.build.importing.download import atomic_json, verified_bytes
 from opengwasdb.ld.build.importing.lift import Lifted
 from opengwasdb.ld.build.importing.matrix import IntArray, MatrixSource, diagonal_mask
 from opengwasdb.ld.build.record import sha256
@@ -211,30 +212,31 @@ def verified_parts(
     naming it: a conversion never fetches a part and never reads one it cannot verify."""
     found: dict[str, tuple[Path, str]] = {}
     for name in sorted(names):
-        path = _local(name, folders, ledger)
-        found[name] = (path, _pinned(name, path, pins.get(name), ledger[name].get("sha256")))
+        path, row = _local(name, folders, ledger), ledger[name]
+        found[name] = (
+            path,
+            _pinned(name, path, int(row["bytes"]), pins.get(name), row.get("sha256")),
+        )
     return found
 
 
 def _local(name: str, folders: tuple[Path, ...], ledger: dict[str, dict[str, Any]]) -> Path:
-    """The first folder's copy of `name`, refused unless it is the ledger's size."""
+    """The first folder's copy of `name`, refused if no folder or no ledger row holds it."""
     path = next((folder / name for folder in folders if (folder / name).is_file()), None)
     if path is None:
         raise ValueError(f"{name}: not on local disk in {[str(f) for f in folders]}")
-    if name not in ledger or path.stat().st_size != int(ledger[name]["bytes"]):
-        raise ValueError(f"{name}: {path} is not the ledger's size")
+    if name not in ledger:
+        raise ValueError(f"{name}: {path} is not in the ledger")
     return path
 
 
-def _pinned(name: str, path: Path, *pins: str | None) -> str:
-    """`path`'s SHA-256, refused unless it is every pin's: the given ones and its receipt's."""
+def _pinned(name: str, path: Path, size: int, *pins: str | None) -> str:
+    """`path`'s SHA-256, refused unless it has a pin, is the ledger's `size` and is every pin's:
+    the given ones and its receipt's (`download.verified_bytes`, as `Parts` verifies a part)."""
     known = {pin for pin in (*pins, _receipt(path)) if pin}
     if not known:
         raise ValueError(f"{name}: no SHA-256 pin, so {path} cannot be verified")
-    digest = sha256(path)
-    if known != {digest}:
-        raise ValueError(f"{name}: {path} has SHA-256 {digest}, pinned {sorted(known)}")
-    return digest
+    return verified_bytes(path, size, known)
 
 
 def _receipt(path: Path) -> str | None:
@@ -280,12 +282,13 @@ def _conversion(
         "far_bp": inputs.far_bp,
     }
     path = importing.work / "conversion.json"
+    planning = _Planning(inputs, importing, donor, matrix, _ledger(importing), genome)
     if path.exists():
         saved = cast(dict[str, Any], json.loads(path.read_text()))
         if saved["identity"] != identity:
             raise ValueError("conversion work directory pins different inputs; use a new --work")
+        _require_saved(planning, saved)
         return saved
-    planning = _Planning(inputs, importing, donor, matrix, _ledger(importing), genome)
     chromosomes = {
         name: _planned(planning, name) for name in sorted(plan["chromosomes"], key=chromosome_rank)
     }
@@ -293,6 +296,24 @@ def _conversion(
     conversion = {"identity": identity, "chromosomes": chromosomes, "parts": parts}
     atomic_json(path, conversion)
     return conversion
+
+
+def _require_saved(planning: _Planning, saved: dict[str, Any]) -> None:
+    """A saved plan is reused only as it was made: each diagonal its QC read is verified again
+    and must be the bytes it read then, and each repair pair is a pair of its rows. A part
+    replaced since, its receipt with it, is refused by name, never re-read under the old plan."""
+    for name, chromosome in saved["chromosomes"].items():
+        read = chromosome["diagonal_sha256"]
+        now = _verify(
+            planning.inputs, planning.donor, planning.matrix, planning.ledger, sorted(read)
+        )
+        for part, digest in sorted(read.items()):
+            if now[part] != digest:
+                raise ValueError(
+                    f"{part}: SHA-256 {now[part]} is not the saved plan's {digest}, which "
+                    f"chromosome {name}'s diagonal QC read: use a new --work"
+                )
+        repair_pairs(name, chromosome["source_pairs"], chromosome["rows"]["target"])
 
 
 def _binding_path(inputs: ConvertInputs, name: str) -> Path:
@@ -332,8 +353,8 @@ def _planned(planning: _Planning, name: str) -> dict[str, Any]:
         far_bp=inputs.far_bp,
         block_size=matrix.size,
     )
-    planned = _source_pairs(chromosome, compared.crossings, donor_row)
-    blocks = compared.blocks["source_only"] | _pair_blocks(table.index // matrix.size, planned)
+    planned = source_pairs(chromosome, compared.crossings, donor_row)
+    blocks = compared.blocks["source_only"] | pair_blocks(table.index // matrix.size, planned)
     names, unallocated = part_names(matrix.parts, blocks)
     if unallocated:
         raise ValueError(f"chromosome {name}: needs unallocated source blocks {unallocated[:5]}")
@@ -348,32 +369,34 @@ def _planned(planning: _Planning, name: str) -> dict[str, Any]:
         "crossing_pairs": {key: len(pairs) for key, pairs in compared.crossings.items()},
         "source_pairs": planned.tolist(),
         "losses": losses,
-        "parts": sorted(names | diagonals),
+        "diagonal_sha256": diagonals,
+        "parts": sorted(names | set(diagonals)),
     }
 
 
 def _admitted(
     planning: _Planning, table: Lifted, donor_row: IntArray
-) -> tuple[np.ndarray, dict[str, int], set[str]]:
+) -> tuple[np.ndarray, dict[str, int], dict[str, str]]:
     """Shared rows passed the donor's own diagonal QC; a target-only row is admitted only on a
     positive finite source diagonal, read from a verified part, as an import admits it. Returns
-    the rows kept, the losses, and the parts read, whether or not their rows are kept."""
+    the rows kept, the losses, and each part read with its SHA-256, whether or not its rows
+    are kept: the plan records them, and a resume holds the parts to them (`_require_saved`)."""
     keep = np.ones(len(table), dtype=bool)
     only = np.flatnonzero(donor_row < 0)
     if not len(only):
-        return keep, {"nonfinite_diagonal": 0, "nonpositive_diagonal": 0}, set()
+        return keep, {"nonfinite_diagonal": 0, "nonpositive_diagonal": 0}, {}
     matrix = planning.matrix
     blocks = {(int(b), int(b)) for b in np.unique(table.index[only] // matrix.size)}
     names, unallocated = part_names(matrix.parts, blocks)
     if unallocated:
         raise ValueError(f"target-only rows need unallocated diagonal blocks {unallocated}")
-    _verify(planning.inputs, planning.donor, matrix, planning.ledger, sorted(names))
+    read = _verify(planning.inputs, planning.donor, matrix, planning.ledger, sorted(names))
     admitted, losses = diagonal_mask(matrix.diagonals(table.index[only]))
     keep[only] = admitted
-    return keep, losses, names
+    return keep, losses, read
 
 
-def _source_pairs(
+def source_pairs(
     chromosome: DonorChromosome, crossings: dict[str, IntArray], donor_row: IntArray
 ) -> IntArray:
     """The shared pairs the source must supply: every pair entering far_bp from outside it,
@@ -477,7 +500,7 @@ def _write(job: _Job) -> Provenance:
     table = run.load_lifted(importing.work / f"{name}.converted.npz")
     with np.load(importing.work / f"{name}.bound.npz") as bound:
         donor_row, sign = bound["donor_row"], bound["sign"]
-    planned = np.asarray(job.conversion["chromosomes"][name]["source_pairs"], dtype=np.int64)
+    planned = repair_pairs(name, job.conversion["chromosomes"][name]["source_pairs"], len(table))
     matrix = MatrixSource(
         Path("/nonexistent-parts"), json.loads(importing.metadata.read_text()), cache_blocks=8
     )
@@ -490,7 +513,7 @@ def _write(job: _Job) -> Provenance:
             sign,
             chromosome,
             matrix,
-            planned.reshape(-1, 2),
+            planned,
             run.PANUKB_SCALE,
             inputs.far_bp,
         )

@@ -797,8 +797,9 @@ otherwise.
   binding of donor rows to source rows and historical signs — and `conversion`, per chromosome:
   `rows` (`target`, `shared`, `target_only`, `donor_only`, `a1_to_alt_flips`), `crossing_pairs`
   (shared pairs by the band change of their distance, `convert.CROSSINGS`), `losses` (target-only
-  rows dropped on their source diagonal) and `parts` (every source part read, a diagonal read for
-  a row that QC then drops included). Its
+  rows dropped on their source diagonal), `diagonal_sha256` (each part that diagonal QC read, with
+  the SHA-256 it read) and `parts` (every source part read, a diagonal read for a row that QC then
+  drops included). Its
   `transformation` says how a code was made.
 - `source.sha256` gains `converted_from`, the donor's `provenance_sha256`, beside the import's input
   pins and the SHA-256 of every part read.
@@ -813,7 +814,8 @@ otherwise.
   SHA-256 pin it has (the ledger's, the donor's own, a cache receipt) before any Store is written;
   a missing or unpinned part is refused by name, never fetched and never filled. A chromosome
   closed by an earlier run is reused only if it records the same donor and every part's SHA-256
-  as verified now.
+  as verified now, and a saved plan only if each diagonal its QC read still has the SHA-256 it
+  recorded and each repair pair is a pair i < j of its rows.
 
 **PCs are supplied, and the builder chooses among them** (owner, 7 November 2026; ADR 0088).
 ogld's library runs no PCA. The PCs are our own, made outside it by a recipe script that follows

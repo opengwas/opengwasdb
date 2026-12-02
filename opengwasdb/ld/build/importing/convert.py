@@ -92,7 +92,7 @@ def compare_axes(
     only[target_at] = False
     target_only = np.flatnonzero(only)
     blocks = target.source_row // block_size
-    pairs, source_only = _source_only(target.position, blocks, target_only, far_bp)
+    pairs, source_only = source_only_blocks(target.position, blocks, target_only, far_bp)
     order = np.argsort(target_at)
     shared_rows = target_at[order]
     crossings = _crossings(
@@ -101,7 +101,7 @@ def compare_axes(
     crossings = {name: shared_rows[found] for name, found in crossings.items()}
     found = {"source_only": source_only, "diagonal_qc": _diagonals(blocks[target_only])}
     for name in ENTERING:
-        found[name] = _pair_blocks(blocks, crossings[name])
+        found[name] = pair_blocks(blocks, crossings[name])
     return Comparison(
         len(target_at),
         target_only,
@@ -116,11 +116,25 @@ def _diagonals(blocks: IntArray) -> set[Block]:
     return {(int(b), int(b)) for b in np.unique(blocks)}
 
 
-def _pair_blocks(blocks: IntArray, pairs: IntArray) -> set[Block]:
+def pair_blocks(blocks: IntArray, pairs: IntArray) -> set[Block]:
     """Each pair's block pair and both its endpoints' diagonal blocks."""
     found: set[Block] = set()
     for i, j in pairs:
         found |= _with_diagonals(int(blocks[i]), int(blocks[j]))
+    return found
+
+
+def repair_pairs(name: str, pairs: object, rows: int) -> IntArray:
+    """A plan's repair pairs as target row pairs (i, j), refused unless each is i < j within
+    the chromosome's `rows`: a reversed or out-of-range pair would be read past, never repaired
+    (`Recoder`'s lookup ranges over i < j)."""
+    found = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+    bad = (found[:, 0] < 0) | (found[:, 0] >= found[:, 1]) | (found[:, 1] >= rows)
+    if bad.any():
+        raise ValueError(
+            f"chromosome {name}: repair pair {found[bad][0].tolist()} is not a pair i < j of its "
+            f"{rows} rows, and {int(bad.sum()) - 1} more: the plan is refused"
+        )
     return found
 
 
@@ -130,7 +144,7 @@ def _with_diagonals(a: int, b: int) -> set[Block]:
     return {(min(a, b), max(a, b)), (a, a), (b, b)}
 
 
-def _source_only(
+def source_only_blocks(
     position: IntArray, blocks: IntArray, rows: IntArray, far_bp: int
 ) -> tuple[int, set[Block]]:
     """The pairs of target-only `rows` within far_bp, counted once each, and their blocks.

@@ -154,18 +154,24 @@ def bind(
     _same(donor.name, "position", binding.position, donor.position, np.arange(rows))
     if not np.all(np.isin(binding.sign, (-1, 1))):
         raise ValueError(f"chromosome {donor.name}: a binding sign is not ±1")
-    order = np.argsort(binding.source_row, kind="stable")
-    ordered = binding.source_row[order]
-    if np.any(np.diff(ordered) == 0):
+    if np.any(np.diff(np.sort(binding.source_row)) == 0):
         raise ValueError(f"chromosome {donor.name}: a source row is bound twice")
-    at = np.minimum(np.searchsorted(ordered, table.index), rows - 1)
-    donor_row = np.where(ordered[at] == table.index, order[at], -1)
+    donor_row = donor_rows(binding.source_row, table.index)
     sign = orientation(donor, table, donor_row, genome)
     shared = np.flatnonzero(donor_row >= 0)
     held = donor_row[shared]
     _same(donor.name, "sign", binding.sign[held], sign[shared], held)
     _held_to_donor(donor, table, donor_row, sign)
     return donor_row, sign
+
+
+def donor_rows(source_row: IntArray, index: IntArray) -> IntArray:
+    """Each target row's donor row, by its source row `index` (−1 where the donor lacks it),
+    from the donor's rows' source rows `source_row`, each bound once."""
+    order = np.argsort(source_row, kind="stable")
+    at = np.minimum(np.searchsorted(source_row[order], index), len(order) - 1)
+    rows: IntArray = np.where(source_row[order][at] == index, order[at], -1)
+    return rows
 
 
 def orientation(

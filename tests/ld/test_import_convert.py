@@ -40,6 +40,7 @@ from opengwasdb.ld.build.importing import run
 from opengwasdb.ld.build.importing.converting import (
     ConvertInputs,
     convert_panukb,
+    plan_conversion,
     verified_parts,
 )
 from opengwasdb.ld.build.importing.matrix import correlation
@@ -445,8 +446,10 @@ def test_a_part_without_a_pin_or_with_other_bytes_is_refused(tmp_path: Path) -> 
     ledger = {"part-a": {"name": "part-a", "bytes": 3}}
     with pytest.raises(ValueError, match="part-a: no SHA-256 pin"):
         verified_parts({"part-a"}, (tmp_path,), ledger, {})
-    with pytest.raises(ValueError, match="part-a: .* has SHA-256"):
+    with pytest.raises(ValueError, match="part-a: SHA-256 [0-9a-f]{64} differs from its pin"):
         verified_parts({"part-a"}, (tmp_path,), ledger, {"part-a": "0" * 64})
+    with pytest.raises(ValueError, match="part-a: byte count differs from listing"):
+        verified_parts({"part-a"}, (tmp_path,), {"part-a": {"bytes": 4}}, {"part-a": "0" * 64})
     good = hashlib.sha256(b"abc").hexdigest()
     assert verified_parts({"part-a"}, (tmp_path,), ledger, {"part-a": good}) == {
         "part-a": (tmp_path / "part-a", good)
@@ -543,14 +546,31 @@ def test_a_plan_only_run_names_the_parts_to_fetch_and_a_full_run_resumes_it(
     assert files(out) == files(stores[0])
 
 
-@pytest.mark.timeout(30)  # two spawned processes each import the engine before writing
-def test_chromosomes_written_on_worker_processes_are_the_import(tmp_path: Path) -> None:
+def test_chromosomes_written_on_worker_processes_hold_the_sources_r(tmp_path: Path) -> None:
     source = write_source(tmp_path / "source", chromosomes=("1", "2"))
     write_donor(source, tmp_path / "donor.store", tmp_path / "bindings")
-    converted, imported = converted_and_imported({"root": tmp_path, "source": source}, workers=2)
-    with StoreReader.open(converted) as reader:
-        assert reader.provenance["n_variants"] == 12
-    assert files(converted) == files(imported)
+    out = tmp_path / "out.store"
+    fixture = {"root": tmp_path, "source": source}
+    convert_panukb(convert_inputs(fixture, tmp_path / "work", workers=2), out)
+    # What an import stores, from R itself: each chromosome's rows in target order (s0 s2 s1
+    # s5 s3 s4), every pair within far_bp quantised, and a pair beyond near_bp kept only at
+    # the far code floor (s1-s4 and s5-s4, r −0.02, are not).
+    order = [0, 2, 1, 5, 3, 4]
+    position = np.array([10, 99, 100, 200, 3_000_010, 8_000_010])
+    with StoreReader.open(out) as reader:
+        record = reader.provenance
+        encoding = REncoding(record["encoding"]["r_scale"])
+        expected = encoding.quantise(R[np.ix_(order, order)]).astype(float)
+        beyond = np.abs(position[:, None] - position[None, :]) > NEAR_BP
+        expected[beyond & (np.abs(expected) < record["far_code_floor"])] = np.nan
+        assert np.isnan(expected).sum() == 4, "two pairs below the floor, both ways round"
+        for k, chrom in enumerate(("1", "2")):
+            rows = np.arange(6) + 6 * k
+            cpra = reader.variants(rows).cpra.tolist()
+            assert [c.split(":", 1)[0] for c in cpra] == [chrom] * 6
+            r = reader.pair_r(rows)
+            codes = np.where(np.isnan(r), np.nan, encoding.quantise(np.nan_to_num(r)))
+            np.testing.assert_array_equal(codes, expected)
 
 
 def test_a_flipped_sign_on_a_moved_indel_at_frequency_one_half_is_refused(tmp_path: Path) -> None:
@@ -639,13 +659,12 @@ def test_the_diagonal_part_of_a_row_qc_drops_is_recorded(tmp_path: Path) -> None
     assert "part-5-5" in made["source"]["sha256"]
 
 
-def test_a_closed_chromosome_from_replaced_part_bytes_is_refused_on_resume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def pinned_by_receipt(tmp_path: Path, part: str) -> tuple[dict[str, Any], Any]:
+    """The fixture with `part` pinned by its cache receipt alone (no ledger or donor pin), and
+    a function that replaces its bytes and receipt together, as a cache refresh would."""
     source = write_source(tmp_path / "source")
     write_donor(source, tmp_path / "donor.store", tmp_path / "bindings")
-    where, part = source["where"], "part-0-2"  # s0-s4 enters the radius: a repair
-    # Pinned by its cache receipt alone: no ledger or donor pin.
+    where = source["where"]
     ledger = json.loads((where / "ledger.json").read_text())
     for row in ledger:
         if row["name"] == part:
@@ -657,13 +676,27 @@ def test_a_closed_chromosome_from_replaced_part_bytes_is_refused_on_resume(
     donor.attrs["ld_store"] = record
 
     def receipt(data: bytes) -> None:
+        if (where / "parts" / part).exists():
+            assert len(data) == (where / "parts" / part).stat().st_size, "the ledger's size"
         (where / "parts" / part).write_bytes(data)
         (where / "parts" / ".sha256").mkdir(exist_ok=True)
         digest = hashlib.sha256(data).hexdigest()
         (where / "parts" / ".sha256" / f"{part}.json").write_text(json.dumps({"sha256": digest}))
 
     receipt((where / "parts" / part).read_bytes())
-    fixture = {"root": tmp_path, "source": source}
+    return {"root": tmp_path, "source": source}, receipt
+
+
+def scaled_part(rows: slice, columns: slice) -> bytes:
+    """A part of the fixture's covariance, every value doubled: other bytes, and the same size,
+    since doubling keeps each value's mantissa."""
+    return hail_part(2.0 * (R * np.sqrt(np.outer(VARIANCE, VARIANCE)))[rows, columns])
+
+
+def test_a_closed_chromosome_from_replaced_part_bytes_is_refused_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture, receipt = pinned_by_receipt(tmp_path, "part-0-2")  # s0-s4 enters the radius
     inputs, out = convert_inputs(fixture, tmp_path / "work"), tmp_path / "out.store"
 
     def interrupted(*args: Any, **kwargs: Any) -> Any:
@@ -674,10 +707,36 @@ def test_a_closed_chromosome_from_replaced_part_bytes_is_refused_on_resume(
         convert_panukb(inputs, out)
     monkeypatch.undo()
     assert run._closed(tmp_path / "work" / "1.converted.store") is not None
-    covariance = R * np.sqrt(np.outer(VARIANCE, VARIANCE))
-    replaced = hail_part(1.001 * covariance[0:2, 4:6])
-    assert len(replaced) == (where / "parts" / part).stat().st_size, "the ledger's size"
-    receipt(replaced)
+    receipt(scaled_part(slice(0, 2), slice(4, 6)))
     with pytest.raises(ValueError, match="part-0-2: SHA-256 differs from closed chromosome 1"):
         convert_panukb(inputs, out)
     assert not out.exists()
+
+
+def test_a_diagonal_replaced_between_planning_and_writing_is_refused_on_resume(
+    tmp_path: Path,
+) -> None:
+    # s5's diagonal (block 2) is read for its QC when the plan is made.
+    fixture, receipt = pinned_by_receipt(tmp_path, "part-2-2")
+    inputs, out = convert_inputs(fixture, tmp_path / "work"), tmp_path / "out.store"
+    plan_conversion(inputs, out)
+    saved = json.loads((tmp_path / "work" / "conversion.json").read_text())
+    assert saved["chromosomes"]["1"]["losses"]["nonpositive_diagonal"] == 0, "s5 admitted"
+    receipt(scaled_part(slice(4, 6), slice(4, 6)))
+    with pytest.raises(ValueError, match="part-2-2: SHA-256 [0-9a-f]{64} is not the saved plan's"):
+        convert_panukb(inputs, out)
+    assert not out.exists() and not list((tmp_path / "work").glob("*.store"))
+
+
+def test_a_saved_plan_with_a_reversed_repair_pair_is_refused(
+    fixture: dict[str, Any], tmp_path: Path
+) -> None:
+    inputs, out = convert_inputs(fixture, tmp_path / "work"), tmp_path / "out.store"
+    plan_conversion(inputs, out)
+    path = tmp_path / "work" / "conversion.json"
+    saved = json.loads(path.read_text())
+    saved["chromosomes"]["1"]["source_pairs"].append([5, 4])
+    path.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match=r"repair pair \[5, 4\]"):
+        convert_panukb(inputs, out)
+    assert not out.exists() and not list((tmp_path / "work").glob("*.store"))
