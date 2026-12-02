@@ -123,6 +123,12 @@ def dense_fixture_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture(scope="session")
+def cpra_dense_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """`shared_releases.cpra_dense_store`, built once per session: read it, never write it."""
+    return shared_releases.cpra_dense_store(tmp_path_factory.mktemp("cpra-dense"))
+
+
+@pytest.fixture(scope="session")
 def digest_releases(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     """The six `store_reader_digests` fixture releases -- Dense, Ragged and Hybrid, each
     Observed-Only and Reference-Completed -- built once per session and shared by every

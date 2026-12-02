@@ -119,25 +119,12 @@ def test_a_nan_that_escapes_the_row_mapping_stops_the_output(
 
 # --- a 0.4.0 Store: misses and aliases are reported, and rows name the CPRA (#544) ---------
 
-#: Hand-worked from `test_cpra_build_dense._ROWS` and `dbsnp_writer_table`: Analysis `a`
+#: Hand-worked from `cpra_stores.DENSE_STUDY_ROWS` and `dbsnp_writer_table`: Analysis `a`
 #: holds 1:100003:T:C (rs10), 1:100009:G:A (no rsid), 1:100011:C:T (rs12, rs13),
 #: 1:100013:C:T (rs14); `b` holds 1:100015:C:A. dbSNP merged rs101 into rs14.
 STORED_CPRAS = {
     "1:100003:T:C", "1:100009:G:A", "1:100011:C:T", "1:100013:C:T", "1:100015:C:A",
 }
-
-
-@pytest.fixture(scope="module")
-def cpra_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    from test_cpra_build_dense import _build
-
-    from tests.dbsnp_writer_fixtures import primary_genome
-
-    tmp = tmp_path_factory.mktemp("cpra-query")
-    store = _build(tmp, primary_genome(tmp / "grch38.bytes"))
-    manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["format_version"].startswith("0.4"), manifest["format_version"]
-    return store
 
 
 def _run(*args: str, **kwargs: object) -> Result:
@@ -159,9 +146,9 @@ def _diagnostics(stderr: str) -> list[dict[str, object]]:
     ],
 )
 def test_a_miss_is_named_on_stderr_and_the_command_fails(
-    cpra_store: Path, asked: str, reason: str, cpra: str | None
+    cpra_dense_store: Path, asked: str, reason: str, cpra: str | None
 ) -> None:
-    result = _run("query-phewas", str(cpra_store), asked, "--format", "json")
+    result = _run("query-phewas", str(cpra_dense_store), asked, "--format", "json")
     assert result.exit_code == 1, (result.stdout, result.stderr)
     assert result.stdout.strip() == "[]"
     [miss] = _diagnostics(result.stderr)
@@ -169,16 +156,16 @@ def test_a_miss_is_named_on_stderr_and_the_command_fails(
         "variant_miss", asked, reason, cpra,
     )
     assert miss["variant_index"] is None or reason == "swapped_alleles"
-    text = _run("query-phewas", str(cpra_store), asked)
+    text = _run("query-phewas", str(cpra_dense_store), asked)
     assert text.exit_code == 1
     assert asked in text.stderr and reason in text.stderr
 
 
-def test_a_partial_miss_answers_the_rest_and_exits_zero(cpra_store: Path) -> None:
-    result = _run("query-lookup", str(cpra_store), "rs10,rs16", "a", "--format", "json")
+def test_a_partial_miss_answers_the_rest_and_exits_zero(cpra_dense_store: Path) -> None:
+    result = _run("query-lookup", str(cpra_dense_store), "rs10,rs16", "a", "--format", "json")
     assert result.exit_code == 0, result.stderr
     assert [row["variant_index"] for row in _strict(result.stdout)] == [
-        _strict(_run("query-phewas", str(cpra_store), "rs10", "--format", "json").stdout)[0][
+        _strict(_run("query-phewas", str(cpra_dense_store), "rs10", "--format", "json").stdout)[0][
             "variant_index"
         ]
     ]
@@ -186,8 +173,8 @@ def test_a_partial_miss_answers_the_rest_and_exits_zero(cpra_store: Path) -> Non
     assert (miss["identifier"], miss["reason"]) == ("rs16", "rsid_absent")
 
 
-def test_a_merged_rsid_is_answered_and_reported_as_an_alias(cpra_store: Path) -> None:
-    result = _run("query-phewas", str(cpra_store), "rs101", "--format", "json")
+def test_a_merged_rsid_is_answered_and_reported_as_an_alias(cpra_dense_store: Path) -> None:
+    result = _run("query-phewas", str(cpra_dense_store), "rs101", "--format", "json")
     assert result.exit_code == 0, result.stderr
     rows = _strict(result.stdout)
     assert [(row["cpra"], row["rsid"]) for row in rows] == [("1:100013:C:T", "rs14")]
@@ -200,29 +187,29 @@ def test_a_merged_rsid_is_answered_and_reported_as_an_alias(cpra_store: Path) ->
 
 
 def test_a_non_canonical_spelling_of_a_stored_cpra_is_answered_not_absent(
-    cpra_store: Path,
+    cpra_dense_store: Path,
 ) -> None:
     """`chr`-prefixed and lower-case name 1:100003:T:C, as the reader resolves them (#544)."""
-    result = _run("query-phewas", str(cpra_store), "chr1:100003:t:c", "--format", "json")
+    result = _run("query-phewas", str(cpra_dense_store), "chr1:100003:t:c", "--format", "json")
     assert result.exit_code == 0 and result.stderr == "", (result.stdout, result.stderr)
     assert {row["cpra"] for row in _strict(result.stdout)} == {"1:100003:T:C"}
     # The spelling asked is kept in a diagnostic: a non-canonical spelling of an absent CPRA.
-    absent = _run("query-phewas", str(cpra_store), "chr1:100020:a:c", "--format", "json")
+    absent = _run("query-phewas", str(cpra_dense_store), "chr1:100020:a:c", "--format", "json")
     assert absent.exit_code == 1
     assert _diagnostics(absent.stderr)[0]["identifier"] == "chr1:100020:a:c"
 
 
-def test_a_found_variant_prints_no_diagnostic(cpra_store: Path) -> None:
-    result = _run("query-phewas", str(cpra_store), "1:100003:T:C", "--format", "json")
+def test_a_found_variant_prints_no_diagnostic(cpra_dense_store: Path) -> None:
+    result = _run("query-phewas", str(cpra_dense_store), "1:100003:T:C", "--format", "json")
     assert result.exit_code == 0 and result.stderr == ""
     assert {row["cpra"] for row in _strict(result.stdout)} == {"1:100003:T:C"}
 
 
 def test_diagnostics_follow_the_order_asked_and_repeats_are_each_reported(
-    cpra_store: Path,
+    cpra_dense_store: Path,
 ) -> None:
     asked = "rs101,rs16,rs101,1:100020:A:C,rs16"
-    result = _run("query-lookup", str(cpra_store), asked, "a", "--format", "json")
+    result = _run("query-lookup", str(cpra_dense_store), asked, "a", "--format", "json")
     assert result.exit_code == 0, result.stderr
     assert [(d["kind"], d["identifier"], d.get("reason", d.get("rsid"))) for d in
             _diagnostics(result.stderr)] == [
@@ -233,7 +220,7 @@ def test_diagnostics_follow_the_order_asked_and_repeats_are_each_reported(
         ("variant_miss", "rs16", "rsid_absent"),
     ]
     # The text form is the same lines, in the same order, in ogquery's `describe()` words.
-    text = _run("query-lookup", str(cpra_store), asked, "a").stderr.splitlines()
+    text = _run("query-lookup", str(cpra_dense_store), asked, "a").stderr.splitlines()
     assert [line.split(":")[0] for line in text] == [
         "rsid merged", "variant not found", "rsid merged", "variant not found",
         "variant not found",
@@ -258,9 +245,9 @@ COMMANDS_0_4_0 = [
 
 @pytest.mark.parametrize(("command", "args", "cpras"), COMMANDS_0_4_0)
 def test_0_4_0_tsv_names_the_cpra_and_the_rsid(
-    cpra_store: Path, command: str, args: tuple[str, ...], cpras: set[str]
+    cpra_dense_store: Path, command: str, args: tuple[str, ...], cpras: set[str]
 ) -> None:
-    result = _run(command, str(cpra_store), *args)
+    result = _run(command, str(cpra_dense_store), *args)
     assert result.exit_code == 0, result.stderr
     header, *rows = [line.split("\t") for line in result.stdout.strip("\n").split("\n")]
     assert header == TSV_HEADER_0_4_0
@@ -279,9 +266,9 @@ def test_0_4_0_tsv_names_the_cpra_and_the_rsid(
 
 @pytest.mark.parametrize(("command", "args", "cpras"), COMMANDS_0_4_0)
 def test_0_4_0_json_rows_carry_the_cpra_and_the_rsid(
-    cpra_store: Path, command: str, args: tuple[str, ...], cpras: set[str]
+    cpra_dense_store: Path, command: str, args: tuple[str, ...], cpras: set[str]
 ) -> None:
-    result = _run(command, str(cpra_store), *args, "--format", "json")
+    result = _run(command, str(cpra_dense_store), *args, "--format", "json")
     assert result.exit_code == 0, result.output
     rows = _strict(result.stdout)
     assert {row["cpra"] for row in rows} == cpras
