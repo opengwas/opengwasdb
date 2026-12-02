@@ -129,6 +129,13 @@ def test_a_0_4_0_build_refuses_a_version_1_reference_before_reading_a_source(
 
 
 # Conversion of a version-1 reference (stores#577): the window's bases are tests/cpra_genome.py's.
+COMMIT = "abc1234"
+
+
+def convert(source: Path, out: Path, genome: Path):
+    return convert_variant_reference(source, out, byte_genome=genome, engine_commit=COMMIT)
+
+
 _V1_KEYS = (
     "1:100002:A:G\n"  # SNV, REF (A) first and already sorted: kept as it is
     "1:100003:C:T\n"  # sorted SNV: the genome's base at 100003 is T, so REF is second
@@ -146,7 +153,7 @@ def _convert(tmp_path: Path):
     genome = write_genome(tmp_path / "grch38.bytes")
     source = _write(tmp_path / "v1.txt", REFERENCE_FIRST_MARKER + _V1_KEYS)
     out = tmp_path / "out" / "v2.cpra.txt.gz"
-    return source, out, genome, convert_variant_reference(source, out, byte_genome=genome)
+    return source, out, genome, convert(source, out, genome)
 
 
 def test_a_version_1_reference_converts_to_a_version_2_list_that_reads_back(
@@ -166,7 +173,7 @@ def test_a_version_1_reference_converts_to_a_version_2_list_that_reads_back(
     assert header[3] == 0 and header[4:8] == b"\0\0\0\0"  # no filename flag, mtime 0
     # The same keys give the same bytes under another name and directory: the gzip header
     # carries neither the file's name nor a time.
-    again = convert_variant_reference(source, tmp_path / "other" / "x.gz", byte_genome=_genome)
+    again = convert(source, tmp_path / "other" / "x.gz", _genome)
     assert again.output.read_bytes() == out.read_bytes()
     first, second = tmp_path / "a.gz", tmp_path / "b" / "c.gz"
     for target in (first, second):
@@ -203,9 +210,7 @@ def test_the_conversion_records_its_inputs_and_counts(tmp_path: Path) -> None:
         "per_chromosome": {"1": 3},
     }
     assert {"opengwasdb", "ogquery"} <= set(provenance["versions"])
-    from opengwasdb.build.resolve_manifest import _get_git_hash
-
-    assert provenance["engine_commit"] == _get_git_hash() != ""
+    assert provenance["engine_commit"] == COMMIT
     with gzip.open(out, "rb") as listing:
         assert provenance["output"]["content_sha256"] == hashlib.sha256(listing.read()).hexdigest()
 
@@ -214,7 +219,7 @@ def test_only_a_version_1_reference_converts(tmp_path: Path) -> None:
     genome = write_genome(tmp_path / "grch38.bytes")
     version_2 = _write(tmp_path / "v2.txt", CPRA_MARKER + "1:100003:T:C\n")
     with pytest.raises(UnsupportedReferenceVersion):
-        convert_variant_reference(version_2, tmp_path / "out.txt.gz", byte_genome=genome)
+        convert(version_2, tmp_path / "out.txt.gz", genome)
     assert not (tmp_path / "out.txt.gz").exists()
 
 
@@ -229,7 +234,11 @@ def test_the_convert_command_writes_the_list_and_its_sidecars(tmp_path: Path) ->
     assert read_variant_reference(out, cpras=True).alids[1] == "1:100003:T:C"
     summary = json.loads(result.output)
     assert Path(summary["dispositions"]).read_text().startswith("disposition\tkey\tcpra\t")
-    assert {"counts", "versions"} <= set(json.loads(Path(summary["provenance"]).read_text()))
+    from opengwasdb.build.resolve_manifest import _get_git_hash
+
+    record = json.loads(Path(summary["provenance"]).read_text())
+    assert {"counts", "versions"} <= set(record)
+    assert record["engine_commit"] == _get_git_hash() != ""
     again = CliRunner().invoke(
         app, ["convert-variant-reference", str(source), str(out), "--byte-genome", str(genome)]
     )
@@ -241,7 +250,7 @@ def test_an_input_whose_rows_are_all_refused_fails_but_keeps_its_ledger(tmp_path
     source = _write(tmp_path / "v1.txt", REFERENCE_FIRST_MARKER + "1:100009:A:T\n2:100002:A:G\n")
     out = tmp_path / "out.cpra.txt.gz"
     with pytest.raises(ValueError, match="every row"):
-        convert_variant_reference(source, out, byte_genome=genome)
+        convert(source, out, genome)
     assert not out.exists() and not Path(str(out) + ".json").exists()
     ledger = Path(str(out) + ".dispositions.tsv").read_text().splitlines()
     assert sorted(ledger[1:]) == [
@@ -265,7 +274,7 @@ def test_a_failing_sidecar_publishes_nothing_and_an_existing_sidecar_blocks_the_
 
     monkeypatch.setattr(reference, "_conversion_record", broken)
     with pytest.raises(OSError, match="disk full"):
-        convert_variant_reference(source, out, byte_genome=genome)
+        convert(source, out, genome)
     assert list(out_dir.iterdir()) == []  # no list, no sidecar, no temporary
     monkeypatch.undo()
     calls = iter(range(10))
@@ -278,11 +287,11 @@ def test_a_failing_sidecar_publishes_nothing_and_an_existing_sidecar_blocks_the_
 
     monkeypatch.setattr(reference.tempfile, "mkstemp", second_fails)
     with pytest.raises(OSError, match="no inodes"):
-        convert_variant_reference(source, out, byte_genome=genome)
+        convert(source, out, genome)
     assert list(out_dir.iterdir()) == []  # the first staged file did not leak
     monkeypatch.undo()
     Path(str(out) + ".json").write_text("keep me")
     with pytest.raises(FileExistsError):
-        convert_variant_reference(source, out, byte_genome=genome)
+        convert(source, out, genome)
     assert Path(str(out) + ".json").read_text() == "keep me"
     assert sorted(p.name for p in out_dir.iterdir()) == ["v2.cpra.txt.gz.json"]

@@ -53,7 +53,6 @@ from __future__ import annotations
 
 import gzip
 import hashlib
-import io
 import itertools
 import json
 import logging
@@ -484,9 +483,8 @@ def write_variant_reference(
     # No filename and mtime 0 in the gzip header: the same rows give the same bytes, whatever
     # the file is called, so its digest identifies it.
     with out.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
-        with io.TextIOWrapper(gz, encoding="utf-8", newline="") as handle:
-            handle.write(header)
-            handle.writelines(encode(alid) for alid in ordered)
+        gz.write(header.encode("utf-8"))
+        gz.write("".join(encode(alid) for alid in ordered).encode("utf-8"))
 
 
 def _require_writable(
@@ -539,7 +537,7 @@ class ConversionReport:
 
 
 def convert_variant_reference(
-    source: str | Path, output: str | Path, *, byte_genome: str | Path
+    source: str | Path, output: str | Path, *, byte_genome: str | Path, engine_commit: str
 ) -> ConversionReport:
     """Convert the version-1 Variant Reference ``source`` to a version-2 plain list (#577).
 
@@ -549,7 +547,9 @@ def convert_variant_reference(
     first. A key whose CPRA an earlier key gave is merged, and one the genome refuses is
     refused; each is written to ``<output>.dispositions.tsv`` with its reason, and none
     is dropped silently. ``<output>.json`` records the input's and the genome's identity,
-    the counts, the versions and the cost.
+    the counts, the versions, the cost and ``engine_commit``, which the caller supplies (the
+    CLI reads it from `opengwasdb.build.resolve_manifest`, ADR 0045; this layer cannot import
+    the build).
 
     The list holds `CPRA_MARKER`, then each CPRA in genomic order, and is checked before
     it is published: it reads back through `read_variant_reference` (``cpras=True``) with
@@ -575,7 +575,8 @@ def convert_variant_reference(
         counts = spelt.counts()
         staged = _Staged(out.parent)
         try:
-            _stage_and_publish(src, finals, spelt, counts, genome, genome_path, started, staged)
+            _stage_and_publish(src, finals, spelt, counts, genome, genome_path, started, staged,
+                               engine_commit)
         finally:
             staged.discard()
     return ConversionReport(
@@ -586,7 +587,7 @@ def convert_variant_reference(
 
 def _stage_and_publish(
     src: Path, finals: tuple[Path, Path, Path], spelt: _Spelt, counts: dict[str, Any],
-    genome: ByteGenome, genome_path: Path, started: float, staged: _Staged,
+    genome: ByteGenome, genome_path: Path, started: float, staged: _Staged, engine_commit: str,
 ) -> None:
     """Stage the three files, check the list, and publish them together (or none)."""
     from ogquery.genome import sidecar_path
@@ -611,7 +612,9 @@ def _stage_and_publish(
     )
     _check_staged_list(staged.listing, len(spelt.first_key), genome, out)
     digest = json.loads(sidecar_path(genome_path).read_text())["sequence_digest"]
-    record = _conversion_record(src, out, staged.listing, genome_path, digest, counts, started)
+    record = _conversion_record(
+        src, out, staged.listing, genome_path, digest, counts, started, engine_commit
+    )
     staged.provenance.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     # The list last: its presence means the set is complete.
     _publish_staged(
@@ -741,11 +744,9 @@ def _check_staged_list(staged: Path, kept: int, genome: ByteGenome, out: Path) -
 
 def _conversion_record(
     src: Path, out: Path, staged: Path, genome_path: Path, sequence_digest: str,
-    counts: dict[str, Any], started: float,
+    counts: dict[str, Any], started: float, engine_commit: str,
 ) -> dict[str, object]:
     from importlib.metadata import version as package_version
-
-    from opengwasdb.build.resolve_manifest import _get_git_hash  # private: ADR 0045's one owner
 
     return {
         "command": "convert-variant-reference",
@@ -754,7 +755,7 @@ def _conversion_record(
         "output": {"path": str(out), "bytes": staged.stat().st_size,
                    "sha256": compute_file_sha256(staged),
                    "content_sha256": _content_sha256(staged)},
-        "engine_commit": _get_git_hash(),
+        "engine_commit": engine_commit,
         "byte_genome": {"path": str(genome_path), "sequence_digest": sequence_digest},
         "counts": counts,
         "versions": {"opengwasdb": package_version("opengwasdb"),

@@ -963,10 +963,13 @@ def convert_variant_reference_command(
     input, the genome, the counts, the versions and the cost. The list is checked against the
     genome as a build checks an axis, and an existing output is never overwritten.
     """
+    from opengwasdb.build.resolve_manifest import _get_git_hash  # private: ADR 0045's one owner
     from opengwasdb.variants.reference import UnsupportedReferenceVersion, convert_variant_reference
 
     try:
-        report = convert_variant_reference(source, output, byte_genome=byte_genome)
+        report = convert_variant_reference(
+            source, output, byte_genome=byte_genome, engine_commit=_get_git_hash()
+        )
     except (FileExistsError, UnsupportedReferenceVersion, ValueError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
