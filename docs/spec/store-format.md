@@ -642,8 +642,10 @@ last row (#543) drops a lifted site that does name a CPRA, once that CPRA is set
   settle); and any place nearer than the threshold, which is local lift or position
   noise. A source already on GRCh38 is never asked, and a build without a dbSNP table
   (a 0.3.0 build) has no such rule. A Dense or Hybrid build settles each site once, on
-  the union (above), so it asks with the first rsid its sources name the site by, which
-  Pass 1 keeps for the site; a Ragged SSF or BESD build asks with each row's own rsid
+  the union (above), so it judges the site by one rsid, the one given by the
+  first-ranked hg19 source that names it (manifest order; Pass 1 keeps it for the site,
+  `SiteNames.lifted`), and every row of the site follows that verdict, whatever rsid a
+  later source gave; a Ragged SSF or BESD build asks with each row's own rsid
   (or `.esi` SNP ID), so of two Analyses reporting one site with different rsids, one
   row can be dropped and the other kept. Every row of a dropped site, or the dropped
   row, is counted `lift_rsid_disagrees`, per Analysis or, in a BESD build, per probe.
