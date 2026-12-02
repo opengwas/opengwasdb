@@ -984,8 +984,11 @@ def _canonical_variants(
     candidate = _axis_candidates(snps, lifted)
     settled = _settled_candidates(candidate, snps, settlement, lifted=lifted is not None)
     candidate = candidate if settled is None else settled.candidates
-    # Every entry that forms a CPRA claims it, a far rsid's too (#543): a contested group
-    # drops whole (spec §4.1) before any of its entries is judged on its rsid.
+    # Every entry that forms a CPRA claims it, a far rsid's too (#543), so a contested
+    # group drops whole (spec §4.1). Each lifted entry's rsid was already looked up when
+    # its CPRA was settled (`_cpra_candidates`, `_CpraCandidates.far`), contested ones
+    # included; a contested entry's verdict is ignored, and only an uncontested entry is
+    # dropped as `lift_rsid_disagrees` (`_uncontested_far`).
     contested, collisions = _contested_variants(candidate, lift)
     far = _uncontested_far(settled, candidate, contested)
     survivors = _survivors(candidate, contested, far)
