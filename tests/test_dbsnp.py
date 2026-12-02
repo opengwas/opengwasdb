@@ -503,6 +503,12 @@ def test_a_table_its_lookup_would_misread_refuses_to_open(
     # so it is refused here too, never read as placing rs7 at a CPRA the table lacks.
     with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=message):
         DbsnpRsids(path).placements([7, 8, 19, 20, 21, 25, 99])
+    # And asked directly what a dispute lists, as #542's check asks: never its rsids
+    # at a CPRA the table does not name by the chosen one.
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=message):
+        table = DbsnpRsids(path)
+        for cpra in ("1:15:G:T", "1:4:C:G"):
+            table.listed_at(cpra)
 
 
 # --- #536: verify once at derivation, check the recorded identity on each open ----------

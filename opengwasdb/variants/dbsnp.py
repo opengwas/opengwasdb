@@ -949,6 +949,7 @@ class DbsnpRsids:
         if recheck or not self.verified:
             self._check_order()
         self.disputes, self._listed = self._read_disputes()
+        self._listed_checked = False
         self._listed_by_rsid: dict[int, set[Placement]] | None = None
 
     def _check_format(self) -> None:
@@ -1137,8 +1138,9 @@ class DbsnpRsids:
 
     def listed_at(self, cpra: str) -> frozenset[int]:
         """Every rsid `disputes.tsv.gz` lists at ``cpra``, the one chosen and those dropped
-        there (ADR 0110 §1); none where dbSNP does not dispute it."""
-        return self._listed.get(cpra, frozenset())
+        there (ADR 0110 §1); none where dbSNP does not dispute it. A table that does not
+        name some disputed CPRA by its chosen rsid is refused (`_checked_listed`)."""
+        return self._checked_listed().get(cpra, frozenset())
 
     def placements(self, rsids: Iterable[int]) -> dict[int, frozenset[Placement]]:
         """Where dbSNP places each of ``rsids``, as the (contig code, position) of each CPRA
@@ -1211,16 +1213,23 @@ class DbsnpRsids:
             read.update(self.placements(missing))
         return read
 
-    def _listed_places(self) -> dict[int, set[Placement]]:
-        """Each rsid `disputes.tsv.gz` lists, and the places of the CPRAs it lists it at.
-        A dispute names an rsid at a CPRA the table names by it (ADR 0110 §1), so every
-        disputed CPRA is first looked up, as `lookup` checks one it is asked for: a table
-        that does not name one by its chosen rsid, or names it by none, is refused, never
-        read as placing a listed rsid where the table holds nothing (#543)."""
-        if self._listed_by_rsid is None:
+    def _checked_listed(self) -> dict[str, frozenset[int]]:
+        """Every disputed CPRA's listed rsids, once each disputed CPRA has been looked up,
+        as `lookup` checks one it is asked for. A dispute names an rsid at a CPRA the table
+        names by it (ADR 0110 §1): a table that does not name one by its chosen rsid, or
+        names it by none, is refused, never read as listing rsids, or placing them, where
+        the table holds nothing (#542, #543). Checked once per table opened."""
+        if not self._listed_checked:
             self.lookup(list(self._listed))
+            self._listed_checked = True
+        return self._listed
+
+    def _listed_places(self) -> dict[int, set[Placement]]:
+        """Each rsid `disputes.tsv.gz` lists, and the places of the CPRAs it lists it at
+        (`_checked_listed`)."""
+        if self._listed_by_rsid is None:
             by_rsid: dict[int, set[Placement]] = defaultdict(set)
-            for cpra, names in self._listed.items():
+            for cpra, names in self._checked_listed().items():
                 code, position, _ref, _alt = split_cpra(cpra)
                 for rsid in names:
                     by_rsid[rsid].add((code, position))
