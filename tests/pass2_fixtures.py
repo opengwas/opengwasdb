@@ -89,11 +89,16 @@ SPILL_ARRAYS = ("rows", "z", "se", "eaf")
 Spills = dict[int, dict[str, np.ndarray]]
 
 
-def write_vcf(path: Path, rows: list[Row]) -> Path:
-    """A GWAS-VCF of ``rows``, each ``(chrom, position, REF, ALT, ES, SE, AF)``."""
+def write_vcf(
+    path: Path, rows: list[Row], ids: list[str] | None = None
+) -> Path:
+    """A GWAS-VCF of ``rows``, each ``(chrom, position, REF, ALT, ES, SE, AF)``, each
+    record's ID ``ids[i]`` (``.``, none, where not given)."""
+    named = ["."] * len(rows) if ids is None else ids
+    assert len(named) == len(rows)
     body = "".join(
-        f"{chrom}\t{pos}\t.\t{ref}\t{alt}\t.\tPASS\t.\tES:SE:AF\t{es}:{se}:{af}\n"
-        for chrom, pos, ref, alt, es, se, af in rows
+        f"{chrom}\t{pos}\t{rsid}\t{ref}\t{alt}\t.\tPASS\t.\tES:SE:AF\t{es}:{se}:{af}\n"
+        for (chrom, pos, ref, alt, es, se, af), rsid in zip(rows, named, strict=True)
     )
     path.write_text(_HEADER + body, encoding="utf-8")
     return path

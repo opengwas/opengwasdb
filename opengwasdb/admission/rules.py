@@ -61,7 +61,19 @@ From `admission/17` (#517, spec §4.0) a build that forms CPRAs drops the rows o
 site that forms none, under the reason its CPRA owner (`opengwasdb.variants.cpra`)
 names: `ref_mismatch`, `allele_not_reference`, `indel_reference_mismatch`,
 `lift_reference_mismatch` or `contig_not_primary`. Routing counts them as it counts
-a lift's drops, by the site's Routing Key.
+a lift's drops, by the site's Routing Key. A lifted SNV whose declared REF GRCh38 does
+not carry but whose other allele it does is not dropped: it is admitted with REF taken
+from GRCh38, its statistics signed for the resulting ALT, and its rows are counted
+(`lift_reference_changed`), not dropped: rule set `admission/18`, with the same reasons
+(#540). An `admission/17` record has no such count, and reads back as unrecorded.
+`admission/18` also keeps a GWAS Catalog row its harmoniser placed nowhere (`hm_code`
+14–16) where its raw position forms a CPRA dbSNP names, under the rsid it carries
+if it carries one, and counts it (`hm_unplaced_verified`, #542); the rest stay
+`hm_unplaced`. A record written before #542 has no such count, and reads back as
+unrecorded too. `admission/18` adds one reason, `lift_rsid_disagrees` (#543): a lifted
+site whose source rsid dbSNP places 100 kb or more from where the lift put it, or only on
+another chromosome, is dropped once its CPRA is settled. An
+`admission/17` rule set holds every reason but that one.
 
 A row dropped by a declared filter, or collapsed into its first, is counted
 only; a row dropped for any other reason is also logged, by its source key,
@@ -187,6 +199,10 @@ class Reason(StrEnum):
     LIFT_REFERENCE_MISMATCH = cpra.LIFT_REFERENCE_MISMATCH
     #: A GRCh38 source's site on a contig off the 25 primary ones (`chrUn_…`, alt, random).
     CONTIG_NOT_PRIMARY = cpra.CONTIG_NOT_PRIMARY
+    #: A lifted site whose source rsid dbSNP places 100 kb or more from where the lift put
+    #: it, or only on another chromosome (#543, spec §4.0): `admission/18`'s one reason of
+    #: its own, appended, since a reason's code is its position.
+    LIFT_RSID_DISAGREES = cpra.LIFT_RSID_DISAGREES
 
 
 #: The reasons whose rows are logged by source key, not only counted. A declared
@@ -218,6 +234,7 @@ LOGGED: frozenset[Reason] = frozenset(
         Reason.INDEL_REFERENCE_MISMATCH,
         Reason.LIFT_REFERENCE_MISMATCH,
         Reason.CONTIG_NOT_PRIMARY,
+        Reason.LIFT_RSID_DISAGREES,
     }
 )
 
@@ -299,6 +316,17 @@ class SourceRows:
         return len(self.eaf)
 
 
+def _either_unrecorded(a: int | None, b: int | None) -> int | None:
+    """A sum of two counts, unrecorded where either is."""
+    return None if a is None or b is None else a + b
+
+
+def _recorded(value: Any) -> int | None:
+    """A count a record may lack: an `admission/17` one has no `lift_reference_changed`,
+    and none written before #542 has `hm_unplaced_verified`."""
+    return None if value is None else int(value)
+
+
 @dataclass(frozen=True)
 class AdmissionCounts:
     """One Analysis's admission, over the rows it examined.
@@ -314,6 +342,17 @@ class AdmissionCounts:
     the indel rows a GWAS-SSF harmoniser code of 10 or 11 placed, over every row
     read and before duplicates are resolved, beside the ``indel_ssf_*`` drops,
     so a record says what the rule took and what it left (#381).
+    ``lift_reference_changed`` counts the rows admitted at a lifted SNV whose REF was
+    taken from GRCh38, its source's other allele, re-signed (#540): rows of a source
+    that declares its REF, routed to the site's CPRA, before duplicates are resolved,
+    which is the population `lift_reference_mismatch` counted them in before. Two rows
+    that conflict at one such CPRA count two and leave no stored cell. It is None where
+    the count is unrecorded: an `admission/17` record has none, and is not read as 0.
+    ``hm_unplaced_verified`` counts the rows admitted that a GWAS-SSF harmoniser placed
+    nowhere (`hm_code` 14–16), whose raw position formed a CPRA dbSNP names under the
+    rsid the row carries, if any (#542): routed to that CPRA, before duplicates are
+    resolved, the population `hm_unplaced` counted them in before. It is None where the
+    record was written before #542, and is not read as 0.
     """
 
     examined: int = 0
@@ -323,6 +362,8 @@ class AdmissionCounts:
     maf_missing: int = 0
     eaf_made_absent: int = 0
     indel_rows_kept_by_hm_code: int = 0
+    lift_reference_changed: int | None = 0
+    hm_unplaced_verified: int | None = 0
 
     def __add__(self, other: AdmissionCounts) -> AdmissionCounts:
         dropped = {
@@ -339,6 +380,12 @@ class AdmissionCounts:
             eaf_made_absent=self.eaf_made_absent + other.eaf_made_absent,
             indel_rows_kept_by_hm_code=(
                 self.indel_rows_kept_by_hm_code + other.indel_rows_kept_by_hm_code
+            ),
+            lift_reference_changed=_either_unrecorded(
+                self.lift_reference_changed, other.lift_reference_changed
+            ),
+            hm_unplaced_verified=_either_unrecorded(
+                self.hm_unplaced_verified, other.hm_unplaced_verified
             ),
         )
 
@@ -357,6 +404,8 @@ class AdmissionCounts:
             "maf_missing": self.maf_missing,
             "eaf_made_absent": self.eaf_made_absent,
             "indel_rows_kept_by_hm_code": self.indel_rows_kept_by_hm_code,
+            "lift_reference_changed": self.lift_reference_changed,
+            "hm_unplaced_verified": self.hm_unplaced_verified,
         }
 
     @classmethod
@@ -370,6 +419,8 @@ class AdmissionCounts:
             maf_missing=int(data["maf_missing"]),
             eaf_made_absent=int(data["eaf_made_absent"]),
             indel_rows_kept_by_hm_code=int(data["indel_rows_kept_by_hm_code"]),
+            lift_reference_changed=_recorded(data.get("lift_reference_changed")),
+            hm_unplaced_verified=_recorded(data.get("hm_unplaced_verified")),
         )
 
     def _ordered_drops(self) -> list[tuple[Reason, int]]:

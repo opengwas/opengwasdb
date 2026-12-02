@@ -75,14 +75,17 @@ def study_dbsnp(genome: Path) -> Path:
     return dbsnp_writer_table(directory, genome)
 
 
-def run_ragged_writer(args: list[str], genome: Path | None, table_root: Path) -> None:
-    """Exercise the real CLI with the matching naming input when the fixture is CPRA."""
+def run_ragged_writer(
+    args: list[str], genome: Path | None, table_root: Path, table: Path | None = None,
+) -> None:
+    """Exercise the real CLI with the matching naming input when the fixture is CPRA: the
+    dbSNP table ``table``, else `dbsnp_writer_table`'s."""
     from typer.testing import CliRunner
 
     from opengwasdb.cli.main import app
 
     if genome is not None:
-        table = dbsnp_writer_table(table_root, genome)
+        table = table or dbsnp_writer_table(table_root, genome)
         args += ["--byte-genome", str(genome), "--dbsnp", str(table)]
     result = CliRunner().invoke(app, args)
     assert result.exit_code == 0, (result.output, result.exception)
@@ -91,3 +94,66 @@ def run_ragged_writer(args: list[str], genome: Path | None, table_root: Path) ->
 @pytest.fixture(scope="module")
 def genome(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return primary_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
+
+
+#: #543's cases: hg19 chr3 sites, each T/C at a GRCh38 `T` (the identity chain lifts chr3
+#: onto itself), with the rsid its source carries and where this table places that rsid.
+#: ``(hg19 position, source rsid, dropped as lift_rsid_disagrees)``.
+LIFT_RSID_CASES = [
+    (20_001, "rs9001", True),  # placed at 3:170001, 150,000 bp away
+    (20_005, "rs9002", False),  # placed at 3:70005, 50,000 bp away
+    (20_009, "rs9003", True),  # placed on chr1 alone
+    (20_013, "rs9004", True),  # merged into rs9014, placed at 3:170013
+    (20_017, "rs9050", True),  # listed, and dropped, at the dispute 3:170017:T:C alone
+    (20_021, "rs9006", False),  # not in dbSNP
+    (20_025, ".", False),  # no rsid
+    (20_029, "rs9008", False),  # placed at its own site, as T/G
+    (20_033, "rs9009", False),  # placed at its own CPRA
+    (20_037, "rs9010", True),  # placed at 3:120037, exactly 100,000 bp away
+    (20_041, "rs9011", False),  # placed at 3:120040, 99,999 bp away
+    (20_045, "rs\u00b2", False),  # names no rs identifier: `rs` and a superscript two
+    # rs9001 in Arabic-Indic digits: no rs identifier, so never read as the far rs9001
+    (20_049, "rs\u0669\u0660\u0660\u0661", False),
+    # More digits than any rsid has (4,301, past `int`'s string limit): no rs identifier
+    (20_053, "rs" + "9" * 4_301, False),
+]
+#: dbSNP's records for them: ``(contig, position, rsid, REF, ALT)``, REF the genome's.
+_LIFT_RSID_RECORDS = [
+    ("NC_000001.11", 20_009, "rs9003", "T", "C"),
+    ("NC_000003.12", 20_029, "rs9008", "T", "G"),
+    ("NC_000003.12", 20_033, "rs9009", "T", "C"),
+    ("NC_000003.12", 70_005, "rs9002", "T", "C"),
+    ("NC_000003.12", 120_037, "rs9010", "T", "C"),
+    ("NC_000003.12", 120_040, "rs9011", "A", "G"),
+    ("NC_000003.12", 170_001, "rs9001", "T", "C"),
+    ("NC_000003.12", 170_013, "rs9014", "T", "C"),
+    ("NC_000003.12", 170_017, "rs9015", "T", "C"),
+    ("NC_000003.12", 170_017, "rs9050", "T", "C"),
+]
+
+
+def lift_rsid_dbsnp(path: Path, genome: Path) -> Path:
+    """A dbSNP table placing #543's rsids as `LIFT_RSID_CASES` says (on `primary_genome`,
+    whose chr1 and chr3 read `T` at every position ``p`` with ``p - 1`` divisible by 4)."""
+    path.mkdir()
+    vcf = path / "dbsnp.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n##dbSNP_BUILD_ID=157\n##reference=GRCh38.p14\n"
+        '##INFO=<ID=dbSNPBuildID,Number=1,Type=Integer,Description="First build">\n'
+        "##contig=<ID=NC_000001.11>\n##contig=<ID=NC_000003.12>\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        + "".join(
+            f"{contig}\t{pos}\t{rsid}\t{ref}\t{alt}\t.\t.\tdbSNPBuildID=157\n"
+            for contig, pos, rsid, ref, alt in _LIFT_RSID_RECORDS
+        ),
+        encoding="utf-8",
+    )
+    zipped = Path(pysam.tabix_index(str(vcf), preset="vcf"))
+    merged = path / "merged.json.bz2"
+    link = {"refsnp_id": "9004", "merged_snapshot_data": {"merged_into": ["9014"]}}
+    merged.write_bytes(bz2.compress((json.dumps(link) + "\n").encode()))
+    output = path / "table"
+    derive_dbsnp_rsids(
+        zipped, merged, genome, output, command="test", version="test", commit="test", workers=1
+    )
+    return output

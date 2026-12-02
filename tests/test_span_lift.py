@@ -74,6 +74,9 @@ def _blocks(**by_chrom):
         (("6", 24, "TG", "T"), ("1", 3, "TC", "T", "-")),
         # The declared REF, projected, must be GRCh38's: 4-5 is CA, not GA.
         (("5", 4, "GA", "G"), "lift_reference_mismatch"),
+        # Even where GRCh38 carries the other allele (C at 4, for the declared CG>C): the
+        # owner's ruling keeps lifted SNVs with REF taken from GRCh38, not indels (#540).
+        (("5", 4, "CG", "C"), "lift_reference_mismatch"),
     ],
 )
 def test_an_indel_is_projected_by_its_span(grch38, site, expected) -> None:

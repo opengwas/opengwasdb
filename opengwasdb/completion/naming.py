@@ -7,10 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from opengwasdb.completion.genome import CompletionGenome
-from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.variants.dbsnp import DbsnpError
-from opengwasdb.variants.dbsnp_build import BuildDbsnp, dbsnp_input_paths
+from opengwasdb.variants.dbsnp_build import BuildDbsnp, dbsnp_input_digests
 
 
 def completion_dbsnp(
@@ -38,9 +37,7 @@ def dbsnp_checkpoint_inputs(naming: BuildDbsnp | None) -> dict[str, Any]:
     path = naming.table.path
     return {
         "dbsnp": str(path),
-        "dbsnp_inputs": {
-            name: compute_file_sha256(file) for name, file in dbsnp_input_paths(path).items()
-        },
+        "dbsnp_inputs": dbsnp_input_digests(naming.table),
     }
 
 

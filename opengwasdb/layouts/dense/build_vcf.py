@@ -86,7 +86,7 @@ from opengwasdb.model.analyses import Analysis, with_se_out_of_range
 from opengwasdb.model.enums import EafScope, coverage_for_layout
 from opengwasdb.readers.column_map import ColumnMap
 from opengwasdb.readers.interface import StreamTally
-from opengwasdb.readers.registry import SourceSpec, open_source
+from opengwasdb.readers.registry import SourceSpec, open_source, open_source_flagging_unplaced
 from opengwasdb.store.arrays import compressor, create_array
 from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
 from opengwasdb.store_reader.encoding.codec import EafExceptionTable, positions_row_band
@@ -101,9 +101,9 @@ from opengwasdb.store_reader.stats import z_critical
 from opengwasdb.store_reader.top_hits import TOP_HIT_THRESHOLDS
 from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
-from opengwasdb.variants.axis import CPRA_AXIS
+from opengwasdb.variants.axis import CPRA_AXIS, AxisRows
 from opengwasdb.variants.cpra import require_axis_cpras
-from opengwasdb.variants.dbsnp_build import BuildDbsnp
+from opengwasdb.variants.dbsnp_build import BuildDbsnp, cpra_dbsnp_identity
 from opengwasdb.variants.routing import (
     FromReference,
     RouteTable,
@@ -112,7 +112,7 @@ from opengwasdb.variants.routing import (
     route_variants,
 )
 from opengwasdb.variants.routing.cpra import CpraSettlement
-from opengwasdb.variants.routing.keys import routing_key, split_raw_site_key
+from opengwasdb.variants.routing.keys import routing_key
 from opengwasdb.variants.routing.lift import (
     NO_LIFTED_AWAY,
     LiftDrops,
@@ -397,9 +397,10 @@ def _write_cpra_axis(
         dict(zip(axis.alids, source_cpras, strict=True)), routing.supplied,
         where="build-dense-vcf",
     )
-    variants = [CanonicalVariant(*split_raw_site_key(cpra)) for cpra in axis.alids]
+    # Written from the CPRAs as held, split once: no object a row (#537).
     return write_variant_axis(
-        staged.path, variants, {}, source_cpras, series=CPRA_AXIS, dbsnp=dbsnp,
+        staged.path, AxisRows(axis.alids), {}, source_cpras, series=CPRA_AXIS,
+        dbsnp=dbsnp,
     )
 
 
@@ -461,6 +462,7 @@ def _prepare_axis(
     """
     routing = _route_axis(
         manifest_rows, chain_file, liftover_failure_threshold, n_workers, variant_reference, cpra,
+        dbsnp,
     )
     if routing.names.pending:
         # A Dense build drops the associations the reference does not route, so
@@ -499,16 +501,23 @@ def _route_axis(
     manifest_rows: Sequence[ManifestRow], chain_file: str | Path | None,
     failure_threshold: float, n_workers: int, variant_reference: str | Path | None,
     cpra: CpraBuild | None,
+    dbsnp: BuildDbsnp | None = None,
 ) -> VariantRouting:
     authority = routing_authority(
         variant_reference, chain_file, failure_threshold, cpras=cpra is not None,
+        dbsnp=None if dbsnp is None else cpra_dbsnp_identity(dbsnp.identity),
     )
     if cpra is not None and isinstance(authority, FromReference):
         assert variant_reference is not None
         require_axis_cpras(authority.reference.alids, genome=cpra.genome, path=variant_reference)
     return route_variants(
         [row.source for row in manifest_rows], authority, n_workers=n_workers,
-        cpra=None if cpra is None else CpraSettlement.noted(cpra.genome),
+        # A CPRA build reads each row a harmoniser placed nowhere at its raw position, for
+        # settlement to check against dbSNP (#542).
+        readers=open_source if cpra is None else open_source_flagging_unplaced,
+        cpra=None if cpra is None else CpraSettlement.noted(
+            cpra.genome, None if dbsnp is None else dbsnp.table
+        ),
     )
 
 
@@ -526,6 +535,9 @@ class _Pass2Context:
     unmatched_lift: UnmatchedLift | None = None
     lift_collided: frozenset[str] = frozenset()
     cpra_drops: Mapping[tuple[str, bool], str] = field(default_factory=dict)
+    #: Whether a reader flags the rows its harmoniser placed nowhere, as a CPRA build's
+    #: Pass 1 did, for the table to keep those settlement verified (#542).
+    flags_unplaced: bool = False
 
 
 @dataclass(frozen=True)
@@ -613,7 +625,8 @@ def _route_and_spill(
     col_idx, row = task
     rules = context.rules[row.trait_id].judging_positions_on(row.source_assembly)
     reader = open_source(
-        row.source, imputation_score_declaration=rules.info.imputation_score_declaration
+        row.source, imputation_score_declaration=rules.info.imputation_score_declaration,
+        flag_unplaced=context.flags_unplaced,
     )
     tally = StreamTally()
     with context.record.gate(rules) as gate:
@@ -621,6 +634,8 @@ def _route_and_spill(
             reader, tally, admit=gate.admit, imputation_scores=gate.reads_imputation_scores
         )
         gate.streamed(tally)
+        gate.reference_changed(routed.lift_reference_changed)
+        gate.unplaced_rows(routed.hm_unplaced, routed.hm_unplaced_verified)
         placed = routed.placed[0]
         record_duplicates(gate, placed, context.alids)
         gate.unplaced_unmatched(
@@ -690,7 +705,7 @@ def _spill_columns(
     context = _Pass2Context(
         prepared.table, spill_dir, record, prepared.axis.alids, prepared.rules,
         prepared.lifted_away, prepared.unmatched_lift, prepared.lift_drops.keys,
-        prepared.cpra_drops,
+        prepared.cpra_drops, flags_unplaced=prepared.cpra is not None,
     )
     left_out = np.zeros(len(prepared.axis.analyses), dtype=np.int64)
     columns = fork_each(_route_and_spill, context, tasks, n_workers)

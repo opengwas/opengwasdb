@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
+import os
 import shutil
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +23,9 @@ from opengwasdb.layouts.build_manifest import read_manifest
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid import build as hybrid
 from opengwasdb.model.digests import compute_file_sha256
+from opengwasdb.store.open import open_store
+from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
+from opengwasdb.variants.dbsnp import PROVENANCE, SNV_RSID, DbsnpError, DbsnpRsids
 from opengwasdb.variants.reference import (
     CPRA_MARKER,
     REFERENCE_FIRST_MARKER,
@@ -29,17 +35,17 @@ from opengwasdb.variants.reference import (
 from opengwasdb.variants.routing import route
 from opengwasdb.variants.routing.cpra import CpraSettlement
 from tests.cli_output import normalize_cli_output
-from tests.cpra_genome import write_genome
 from tests.cpra_stores import (
     assert_subset,
     assert_values,
     dropped,
     harmonised_ssf,
+    matches_cpra_pin,
     source_cpras,
     unharmonised_ssf,
     values,
 )
-from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
+from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome, study_dbsnp
 from tests.extraction_fixtures import extract_from_manifest
 from tests.liftover_fixtures import STRAND_CHAIN_SIZE, write_collision_chain
 from tests.pass2_fixtures import write_vcf
@@ -96,9 +102,13 @@ def _study(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     reference = tmp_path / "panel.variant-ref.tsv.gz"
     result = CliRunner().invoke(app, [
         "extract-variant-reference", str(extraction_manifest), "--output-path", str(reference),
-        "--byte-genome", str(genome),
+        "--byte-genome", str(genome), "--dbsnp", str(study_dbsnp(genome)),
     ])
     assert result.exit_code == 0, (result.output, result.exception)
+    # Extraction's gzip header records the time it was written, so the digest a build's
+    # manifest records of this input would differ each run; without it, the pinned build
+    # (`matches_cpra_pin`) is the same each run.
+    reference.write_bytes(gzip.compress(gzip.decompress(reference.read_bytes()), mtime=0))
     return genome, manifest, reference, extraction_manifest
 
 
@@ -142,6 +152,8 @@ def test_indexed_subset_hybrid_classifies_requests_on_the_owning_axis(
 ) -> None:
     store = Path(shutil.copytree(built[1], tmp_path / "hybrid.opengwasdb"))
     assert_values(values(store), _PANEL | _OVERFLOW)
+    # The study's Hybrid, built on its Variant Reference, is what the code before #537 wrote.
+    matches_cpra_pin("hybrid_study", built[1])
     on_panel, overflow, absent = "1:100003:T:C", "1:100011:C:T", "1:100003:T:G"
     path = tmp_path / "panel.txt"
     path.write_text(f"{on_panel}\n", encoding="utf-8")
@@ -175,6 +187,38 @@ def test_indexed_subset_hybrid_classifies_requests_on_the_owning_axis(
 
 
 
+def test_an_rsid_indexed_at_the_root_but_off_the_dense_panel_is_answered_not_absent(
+    tmp_path: Path, study: tuple[Path, Path, Path, Path],
+) -> None:
+    """#544: `rs16` is dbSNP's at 1:100016:A:G, which only the Overflow holds here. The
+    Hybrid root indexes it, so the query answers it and reports no `rsid_absent`; an rsid it
+    does not index still does."""
+    genome, manifest, reference, _ = study
+    extra = write_vcf(tmp_path / "off-panel.vcf", [("1", 100_016, "A", "G", 0.3, 0.1, 0.4)])
+    wider = tmp_path / "wider.tsv"
+    wider.write_text(
+        manifest.read_text(encoding="utf-8") + _row("off", extra, _VCF), encoding="utf-8"
+    )
+    store = _build_hybrid(tmp_path, (genome, wider, reference, manifest))
+    runner = CliRunner()
+    assert "1:100016:A:G" in values(store), dropped(store)
+    # Off the panel: the Dense Component holds neither the CPRA nor the rsid, and the root
+    # indexes both.
+    with closing(open_store(store / "dense").variant_axis(aliases=False)) as dense_axis:
+        assert not len(dense_axis.resolve_identifiers(["1:100016:A:G"]).indices)
+        assert not len(dense_axis.resolve_identifiers(["rs16"]).indices)
+    with closing(open_store(store).variant_axis(aliases=False)) as root_axis:
+        assert len(root_axis.resolve_identifiers(["rs16"]).indices) == 1
+    for asked_as in ("rs16", "chr1:100016:a:g"):
+        asked = runner.invoke(app, ["query-phewas", str(store), asked_as, "--format", "json"])
+        assert asked.exit_code == 0, (asked_as, asked.stdout, asked.stderr)
+        assert asked.stderr == ""
+        assert [row["cpra"] for row in json.loads(asked.stdout)] == ["1:100016:A:G"]
+    missing = runner.invoke(app, ["query-phewas", str(store), "rs99999", "--format", "json"])
+    assert missing.exit_code == 1
+    assert json.loads(missing.stderr)["reason"] == "rsid_absent"
+
+
 def _assert_panel_and_manifests(store: Path, genome: Path) -> None:
     shared = open_release(store).variant_axis(aliases=False)
     dense = open_release(store / "dense").variant_axis(aliases=False)
@@ -200,7 +244,7 @@ def _assert_panel_and_manifests(store: Path, genome: Path) -> None:
     assert sequence["path"] == str(genome)
     assert sequence["digest"] == root["cpra_normal_form"]["sequence"]["digest"]
     assert root["provenance"]["admission"] == {
-        "rules": "admission/17",
+        "rules": "admission/18",
         "dropped": {str(reason): {"ref_mismatch": 2, "allele_not_reference": 1}.get(str(reason), 0)
                     for reason in Reason},
     }
@@ -227,8 +271,10 @@ def test_dense_vcf_uses_the_same_v2_routes_but_only_the_reference_axis(
 
 
 @pytest.fixture
-def mixed_extraction(tmp_path: Path) -> tuple[Path, Path, Path]:
-    genome = write_genome(tmp_path / "grch38.bytes")
+def mixed_extraction(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    # Every primary contig, which a dbSNP table is derived against; chr1 and chr3 are
+    # `write_genome`'s.
+    genome = primary_genome(tmp_path / "grch38.bytes")
     chain = write_collision_chain(tmp_path / "mixed.chain")
     # The lifted deletions land at 100005 and 100007, on opposite sides of a
     # 2 bp target window boundary. Both delete the same A from the chr3 repeat.
@@ -242,6 +288,9 @@ def mixed_extraction(tmp_path: Path) -> tuple[Path, Path, Path]:
         ("1", 1_001, "T", "C", 0.2, 0.1, 0.6),
         ("3", 55, "AA", "A", 0.2, 0.1, 0.6),
         ("3", 57, "AA", "A", 0.2, 0.1, 0.6),
+        # #540: lifted to 3:100011, a C, the source's ALT: kept with REF C, and the effect
+        # allele C is REF, so the site is re-oriented for ALT T.
+        ("3", 61, "T", "C", 0.6, 0.1, 0.25),
     ])
     native = harmonised_ssf(tmp_path / "native.tsv", [
         (("1", 5_501, "T", "C", 0.2, 0.1, 0.6), "10"),
@@ -253,38 +302,65 @@ def mixed_extraction(tmp_path: Path) -> tuple[Path, Path, Path]:
         _HEADER + _row("lifted", lifted, _VCF, "hg19") + _row("native", native, _SSF),
         encoding="utf-8",
     )
-    return genome, chain, manifest
+    return genome, chain, manifest, dbsnp_writer_table(tmp_path / "dbsnp", genome)
 
+
+#: The refusal of a settlement that drops the lifted 3:61 T/C (#540), whichever process
+#: settles it: the Analysis that read it, and the site as its source spells it.
+_EXTRACTION_REFUSAL = (
+    "Analysis 'lifted': source site 3:61:T:C: 1 lifted SNV(s) dropped as "
+    "lift_reference_mismatch carry an allele GRCh38 holds (first: 3:100011, alleles C/T, "
+    "GRCh38 C); such a site is kept, its REF taken from GRCh38 (spec §4.0, #540)"
+)
 
 
 def test_mixed_v2_extraction_matches_builder_routing_across_target_windows(
-    mixed_extraction: tuple[Path, Path, Path],
+    mixed_extraction: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    genome, chain, manifest = mixed_extraction
+    genome, chain, manifest, table = mixed_extraction
+    # A version-2 extraction keeps and drops by the build's dbSNP table, so it needs one.
+    with pytest.raises(DbsnpError, match="--dbsnp and --byte-genome must be supplied together"):
+        extract_from_manifest(manifest, manifest.with_suffix(".unnamed.tsv.gz"),
+                              byte_genome=genome, chain_file=chain)
+    # A settlement that drops the lifted SNV GRCh38 carries the ALT of is refused, by the
+    # serial run and through `ordered_map`'s pool alike, with one message.
+    for width, workers in ((1.0, 1), (0.000002, 2)):
+        with monkeypatch.context() as patched:
+            patched.setattr(
+                "opengwasdb.variants.cpra._change_lifted_references", lambda *_args: None
+            )
+            with pytest.raises(LiftMismatchCarriesAllele) as refused:
+                extract_from_manifest(
+                    manifest, manifest.with_suffix(".refused.tsv.gz"), byte_genome=genome,
+                    dbsnp=table, chain_file=chain, window_size_mb=width, n_workers=workers,
+                )
+        assert str(refused.value) == _EXTRACTION_REFUSAL, (width, workers)
     output = manifest.with_suffix(".tsv.gz")
     result = extract_from_manifest(
-        manifest, output, byte_genome=genome, chain_file=chain,
+        manifest, output, byte_genome=genome, dbsnp=table, chain_file=chain,
         window_size_mb=1.0, n_workers=1,
     )
     assert set(result.lift_collisions) == {
         ("1:5501:T:C", "1:501:T:C", ""), ("1:5501:T:C", "1:1001:T:C", ""),
     }
-    assert (result.n_variants, result.n_source_keys) == (3, 5)
+    assert (result.n_variants, result.n_source_keys) == (4, 6)
     frozen = read_variant_reference(output, cpras=True)
     assert frozen.source_lookup == {
         ("1", 5_501, "T", "C"): "1:5501:T:C",
         ("3", 55, "AA", "A"): "3:100004:CA:C",
         ("3", 57, "AA", "A"): "3:100004:CA:C",
+        ("3", 61, "T", "C"): "3:100011:C:T",
         ("3", 100_006, "AA", "A"): "3:100004:CA:C",
         ("3", 100_009, "A", "G"): "3:100009:G:A",
     }
-    assert set(frozen.reoriented) == {("3", 100_009, "A", "G")}
+    assert set(frozen.reoriented) == {("3", 100_009, "A", "G"), ("3", 61, "T", "C")}
 
     sources = [row.source for row in read_manifest(manifest)]
     cpra = open_cpra_build(genome)
     try:
         routing = route.route_variants(
-            sources, route.LiftedUnion(chain), cpra=CpraSettlement.noted(cpra.genome),
+            sources, route.LiftedUnion(chain),
+            cpra=CpraSettlement.noted(cpra.genome, DbsnpRsids(table)),
             union=route.UnionOptions(window_size_mb=1.0), n_workers=1,
         )
     finally:
@@ -341,7 +417,33 @@ def test_cpra_hybrid_resume_reuses_the_recorded_axis_and_admission(
                 manifest, store, variant_reference=reference, byte_genome=genome,
                 store_id="s", release_id="r", checkpoint=True, dbsnp=table,
             )
-    hybrid.resume_hybrid_build(hybrid.checkpoint_dir_for(store))
+    checkpoint = hybrid.checkpoint_dir_for(store)
+    # #536: the table is identified by each file's size and mtime and the SHA-256 its
+    # derivation recorded, not re-hashed. A moved mtime is refused, naming the file, and so
+    # is a different table at the same path whose receipt agrees with it; neither adopts
+    # the stage.
+    payload, receipt = table / SNV_RSID, table / PROVENANCE
+    stats = {path: path.stat() for path in (payload, receipt)}
+    before, recorded = payload.read_bytes(), receipt.read_bytes()
+    os.utime(payload, ns=(stats[payload].st_atime_ns, stats[payload].st_mtime_ns + 10**9))
+    with pytest.raises(ValueError, match=rf"{SNV_RSID} mtime_ns is"):
+        hybrid.resume_hybrid_build(checkpoint)
+    assert checkpoint.is_dir() and not store.exists()
+    changed = bytearray(before)
+    changed[-1] ^= 1
+    payload.write_bytes(changed)
+    replaced = json.loads(recorded)
+    replaced["outputs"][SNV_RSID].update(
+        sha256=hashlib.sha256(changed).hexdigest(), mtime_ns=payload.stat().st_mtime_ns,
+    )
+    receipt.write_text(json.dumps(replaced))
+    with pytest.raises(ValueError, match=r"different dbsnp/(provenance\.json|snv_rsid\.npy) "):
+        hybrid.resume_hybrid_build(checkpoint)
+    assert checkpoint.is_dir() and not store.exists()
+    for path, content in ((payload, before), (receipt, recorded)):
+        path.write_bytes(content)
+        os.utime(path, ns=(stats[path].st_atime_ns, stats[path].st_mtime_ns))
+    hybrid.resume_hybrid_build(checkpoint)
     assert_values(values(store), _PANEL | _OVERFLOW)
     _assert_panel_and_manifests(store, genome)
     _assert_build_input_digests(store, reference, None)
@@ -502,7 +604,7 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
     assert RSID_INTEGER_FILENAMES <= {path.name for path in dest.iterdir()}
     assert "dbsnp" not in dense["provenance"]
     provenance = root["provenance"]["dbsnp"]
-    assert provenance["variants"] == {"named": 3, "disputed": 1, "absent": 4}
+    assert provenance["variants"] == {"named": 4, "disputed": 1, "absent": 4}
     assert provenance["aliases"] == 3
     with open_release(src).query() as source_query:
         assert source_query.variants(["rs16"]) == {}
@@ -510,7 +612,8 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
         with pytest.warns(RsidAliasWarning, match="identifier=rs116 rsid=rs16"):
             named = query.variants(["rs116"])
         assert [(v["cpra"], v["rsid"]) for v in named.values()] == [("1:100016:A:G", "rs16")]
-        assert query.variants(["rs12", "rs13"]) == {}
+        assert [r["rsid"] for r in query.variants(["rs12"]).values()] == ["rs12"]
+        assert query.variants(["rs13"]) == {}
 
 
 

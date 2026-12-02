@@ -136,10 +136,14 @@ def named_build(
     """Keep a verified 0.4.0 build reference pair open for the build (ADR 0110).
 
     Both inputs are required together. With neither supplied, retain the
-    transitional 0.3.0 path and its Variant Reference version check.
+    transitional 0.3.0 path and its Variant Reference version check. A 0.4.0 build's
+    ``variant_reference``, an artifact extracted against another dbSNP table or none, is
+    refused before any source is read (`require_extracted_with`), whatever the builder
+    reads it for.
     """
     from opengwasdb.variants.dbsnp import DbsnpError
-    from opengwasdb.variants.dbsnp_build import BuildDbsnp
+    from opengwasdb.variants.dbsnp_build import BuildDbsnp, cpra_dbsnp_identity
+    from opengwasdb.variants.reference import require_extracted_with
 
     if (byte_genome is None) != (dbsnp is None):
         raise DbsnpError("--dbsnp and --byte-genome must be supplied together")
@@ -148,7 +152,10 @@ def named_build(
         yield None, None
     else:
         with cpra.genome:
-            yield cpra, BuildDbsnp.open(dbsnp, sequence_digest=cpra.digest)
+            naming = BuildDbsnp.open(dbsnp, sequence_digest=cpra.digest)
+            if variant_reference is not None:
+                require_extracted_with(variant_reference, cpra_dbsnp_identity(naming.identity))
+            yield cpra, naming
 
 
 def open_cpra_build(path: str | Path) -> CpraBuild:

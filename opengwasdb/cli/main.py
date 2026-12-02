@@ -5,7 +5,7 @@ import json
 import logging
 import math
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
@@ -34,6 +34,7 @@ from opengwasdb.ld.cli import ld_app
 from opengwasdb.model.analyses import read_analysis_records
 from opengwasdb.model.enums import COVERAGES_BY_LAYOUT
 from opengwasdb.query import query_store
+from opengwasdb.query.diagnostics import report_on
 from opengwasdb.repair import repair_eaf_chunks
 from opengwasdb.store import open_store
 from opengwasdb.store.arrays import open_group_for_write
@@ -942,6 +943,51 @@ def derive_byte_genome_command(
     )
 
 
+@app.command("convert-variant-reference")
+def convert_variant_reference_command(
+    source: Annotated[Path, typer.Argument(help="A version-1 (reference-first) Variant Reference")],
+    output: Annotated[
+        Path,
+        typer.Argument(
+            help="The version-2 list; <output>.dispositions.tsv and <output>.json are beside it"
+        ),
+    ],
+    byte_genome: Annotated[
+        Path, typer.Option("--byte-genome", help="The GRCh38 byte genome the CPRAs are spelt on")
+    ],
+) -> None:
+    """Convert a version-1 Variant Reference to version 2 for a 0.4.0 build (stores#577).
+
+    Each key is spelt as a CPRA on the byte genome (ADR 0108): a sorted SNV is respelt REF
+    first and an indel left-aligned. Two keys onto one CPRA merge; a key the genome refuses
+    is refused. Both are listed in the dispositions sidecar, and the provenance records the
+    input, the genome, the counts, the versions and the cost. The list is checked against the
+    genome as a build checks an axis, and an existing output is never overwritten.
+    """
+    from opengwasdb.build.resolve_manifest import _get_git_hash  # private: ADR 0045's one owner
+    from opengwasdb.variants.reference import UnsupportedReferenceVersion, convert_variant_reference
+
+    try:
+        report = convert_variant_reference(
+            source, output, byte_genome=byte_genome, engine_commit=_get_git_hash()
+        )
+    except (FileExistsError, UnsupportedReferenceVersion, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    _echo_summary(
+        {
+            "output": str(report.output),
+            "dispositions": str(report.dispositions),
+            "provenance": str(report.provenance),
+            "read": report.read,
+            "kept": report.kept,
+            "respelt": report.respelt,
+            "merged": report.merged,
+            "refused": report.refused,
+        }
+    )
+
+
 @app.command("build-dense")
 def build_dense_command(
     output_path: Path,
@@ -1004,6 +1050,7 @@ def _extract_manifest_reference(
     n_workers: int,
     union: "UnionOptions",
     byte_genome: Path | None,
+    dbsnp: Path | None = None,
 ) -> "VariantReferenceExtraction":
     """Extract the Variant Reference of a manifest's sources, naming the manifest
     when there is none.
@@ -1025,10 +1072,17 @@ def _extract_manifest_reference(
         return extract_variant_reference(
             [row.source for row in rows], output_path, chain_file=chain_file,
             failure_threshold=failure_threshold, n_workers=n_workers, union=union,
-            byte_genome=byte_genome,
+            byte_genome=byte_genome, dbsnp=dbsnp,
         )
     except EmptyReferenceError as exc:
         raise ValueError(f"manifest {manifest_path} yielded no hg38 variants to reference") from exc
+
+
+_EXTRACTION_DBSNP_OPTION = Annotated[Path | None, typer.Option(
+    "--dbsnp",
+    help="The derived dbSNP rsid table a version-2 extraction keeps and drops by, as the "
+    "build that reads it will; required with --byte-genome",
+)]
 
 
 @app.command("extract-variant-reference")
@@ -1072,6 +1126,7 @@ def extract_variant_reference_command(
     byte_genome: Annotated[Path | None, typer.Option(
         help="Verify this GRCh38 Byte Genome and extract a version-2 CPRA Variant Reference."
     )] = None,
+    dbsnp: _EXTRACTION_DBSNP_OPTION = None,
 ) -> None:
     """Extract a manifest's variant axis as *.variant-ref.tsv.gz (#187)."""
     from opengwasdb.variants.routing import UnionOptions
@@ -1080,7 +1135,7 @@ def extract_variant_reference_command(
         defaults=(source_reader_capability, source_assembly, column_map),
         chain_file=chain_file, failure_threshold=liftover_failure_threshold, n_workers=n_workers,
         union=UnionOptions(window_size_mb, reduction_batch_size, map_spill_records),
-        byte_genome=byte_genome,
+        byte_genome=byte_genome, dbsnp=dbsnp,
     )
     _echo_summary(
         {
@@ -2472,10 +2527,35 @@ def derive_dbsnp_rsids_command(
         {
             "path": str(derived.path),
             "rows": provenance["rows"],
-            "disputes": provenance["derivation"]["counts"].get("disputes", 0),
+            "disputes": provenance["disputes"]["resolved"],
+            "rsids_dropped": provenance["disputes"]["rsids_dropped"],
             "seconds": provenance["seconds"],
         }
     )
+
+
+@app.command("validate-reference")
+def validate_reference_command(
+    dbsnp: Annotated[
+        Path, typer.Option("--dbsnp", help="A derived dbSNP table's directory (derive-dbsnp-rsids)")
+    ],
+    workers: Annotated[int, typer.Option(help="Files hashed at once")] = 8,
+) -> None:
+    """Re-check a derived dbSNP table against its provenance, writing nothing (#536).
+
+    A command opens the table trusting the size and mtime derivation recorded; this
+    re-hashes every file, re-compares size and mtime, and re-runs the order scan, for use
+    after a copy or when a reviewer asks. It finds an edit that kept a file's size and
+    mtime. Exits 1, naming each problem, if there is one.
+    """
+    from opengwasdb.variants.dbsnp import validate_reference
+
+    problems = validate_reference(dbsnp, workers=workers)
+    for problem in problems:
+        typer.echo(problem, err=True)
+    if problems:
+        raise typer.Exit(code=1)
+    _echo_summary({"path": str(dbsnp), "problems": 0})
 
 
 # ADR 0112 §1: splice-release's inputs. Module-level singletons, so they add no B008.
@@ -2784,7 +2864,10 @@ def query_phewas_command(
     """Extract one variant across all analyses (PheWAS)."""
 
     query = query_store(store_path)
-    _emit(query, query.phewas(identifier), output_format, include_variant_info)
+    _emit(
+        query, query.phewas(identifier), output_format, include_variant_info,
+        requested=[identifier],
+    )
 
 
 @app.command("query-range-phewas")
@@ -2837,15 +2920,13 @@ def query_lookup_command(
     """Query comma-separated variants against comma-separated analyses."""
 
     query = query_store(store_path)
+    asked = [item for item in identifiers.split(",") if item]
     try:
-        result = query.lookup(
-            [item for item in identifiers.split(",") if item],
-            [item for item in analysis_ids.split(",") if item],
-        )
+        result = query.lookup(asked, [item for item in analysis_ids.split(",") if item])
     except UnknownAnalysisError as refused:
         typer.echo(f"error: {refused}", err=True)
         raise typer.Exit(1) from refused
-    _emit(query, result, output_format, include_variant_info)
+    _emit(query, result, output_format, include_variant_info, requested=asked)
 
 
 @app.command("query-top-hits")
@@ -2875,11 +2956,35 @@ def _emit(
     result: dict[str, np.ndarray],
     output_format: OutputFormat,
     include_variant_info: bool,
+    *,
+    requested: Sequence[str] = (),
 ) -> None:
-    if output_format is OutputFormat.json:
-        _emit_json(result)
+    """Print the answer, then what the query has to say about the identifiers it was asked.
+
+    On a 0.4.0 release (spec §19) each miss and alias is one line on stderr (a JSON object
+    under `--format json`) and every row names its CPRA and rsid; the command exits 1 only
+    when every identifier asked missed. A release before 0.4.0 prints its `alid` rows and no
+    diagnostic, as before."""
+    report = report_on(query, result, requested)
+    as_json = output_format is OutputFormat.json
+    if as_json:
+        _emit_json(result, names=_cpra_names(query, result) if report.cpra_keyed else None)
     else:
-        _emit_tsv(query, result, include_variant_info)
+        _emit_tsv(query, result, include_variant_info, cpra_keyed=report.cpra_keyed)
+    for line in report.lines(as_json=as_json):
+        typer.echo(line, err=True)
+    if report.every_identifier_missed:
+        raise typer.Exit(1)
+
+
+def _cpra_names(
+    query: QueryFacade, result: dict[str, np.ndarray]
+) -> list[tuple[object, object]]:
+    """Each association's `cpra` and `rsid` (None where it has none), in the result's order."""
+    return [
+        (row["cpra"], None if row["rsid"] == "." else row["rsid"])
+        for row in query.resolve(result, include_variant_info=True)
+    ]
 
 
 def _json_cell(value: float) -> object:
@@ -2899,7 +3004,9 @@ def _json_cell(value: float) -> object:
     return float(value)
 
 
-def _emit_json(result: dict[str, np.ndarray]) -> None:
+def _emit_json(
+    result: dict[str, np.ndarray], names: Sequence[tuple[object, object]] | None = None
+) -> None:
     """The result as one JSON object per association, keyed by index (spec §19).
 
     `beta`, `pval` and `log10_p` are the record's own (`statistics_of`, ADR 0104);
@@ -2935,6 +3042,10 @@ def _emit_json(result: dict[str, np.ndarray]) -> None:
             strict=True,
         )
     ]
+    # A 0.4.0 release names each variant by its CPRA, with its rsid beside it (spec §19).
+    if names is not None:
+        for row, (cpra, rsid) in zip(rows, names, strict=True):
+            row["cpra"], row["rsid"] = cpra, rsid
     # Only from a release with a per-association sample-size plane (ADR 0067);
     # null where the build was given no N for the pair.
     if "n" in result:
@@ -2967,6 +3078,15 @@ _TSV_COLUMNS_WITH_VARIANT_INFO = (
 )
 
 
+# A 0.4.0 release's columns (spec §19): rsid always, then the CPRA with its two alleles.
+_TSV_COLUMNS_CPRA = (
+    "analysis_id", "analysis_label", "rsid", "chromosome", "position", "cpra", "ref", "alt",
+    "z", "se", "beta", "p", "eaf", "association_status",
+)
+_TSV_IDENTITY_ALID = ("chromosome", "position", "alid", "effect_allele", "other_allele")
+_TSV_IDENTITY_CPRA = ("chromosome", "position", "cpra", "ref", "alt")
+
+
 def _format_p(pval: float, log10_p: float) -> str:
     """The Store Reader's two-sided p as a compact display string (ADR 0104).
 
@@ -2996,8 +3116,31 @@ def _format_eaf(eaf: object) -> str:
     return "." if not math.isfinite(value) else f"{value:.6g}"
 
 
+def _tsv_header(
+    include_variant_info: bool, cpra_keyed: bool, *, with_n: bool
+) -> tuple[list[str], tuple[str, ...]]:
+    """The TSV's header and the identity columns its rows print.
+
+    A 0.4.0 release names each variant by its CPRA, REF and ALT, and the rsid is always a
+    column: every statistic is for ALT, so there is no effect allele to name (spec §19).
+    `n` is a column only for a release carrying per-association sample sizes, just before
+    association_status (ADR 0067); every other release's output is unchanged."""
+    if cpra_keyed:
+        header, identity = list(_TSV_COLUMNS_CPRA), _TSV_IDENTITY_CPRA
+    else:
+        header = list(_TSV_COLUMNS_WITH_VARIANT_INFO if include_variant_info else _TSV_COLUMNS)
+        identity = _TSV_IDENTITY_ALID
+    if with_n:
+        header.insert(len(header) - 1, "n")
+    return header, identity
+
+
 def _emit_tsv(
-    query: QueryFacade, result: dict[str, np.ndarray], include_variant_info: bool
+    query: QueryFacade,
+    result: dict[str, np.ndarray],
+    include_variant_info: bool,
+    *,
+    cpra_keyed: bool = False,
 ) -> None:
     # query.resolve() writes each output row lazily as this loop consumes it
     # rather than building a Python list/string of the whole formatted table
@@ -3009,23 +3152,15 @@ def _emit_tsv(
     # by contrast, came back in the query result itself, so it is always a
     # column now (issue #136) and never costs a new read.
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
-    header = list(_TSV_COLUMNS_WITH_VARIANT_INFO if include_variant_info else _TSV_COLUMNS)
-    # `n` is a column only for a release carrying per-association sample sizes,
-    # just before association_status (ADR 0067); every other release's output
-    # is unchanged.
+    header, identity = _tsv_header(include_variant_info, cpra_keyed, with_n="n" in result)
+    include_variant_info = include_variant_info or cpra_keyed
     with_n = "n" in result
-    if with_n:
-        header.insert(len(header) - 1, "n")
     writer.writerow(header)
     for row in query.resolve(result, include_variant_info=include_variant_info):
         fields: list[object] = [
             row["analysis_id"],
             row["analysis_label"],
-            row["chromosome"],
-            row["position"],
-            row["alid"],
-            row["effect_allele"],
-            row["other_allele"],
+            *(row[name] for name in identity),
             f"{row['z']:.6g}",
             f"{row['se']:.6g}",
             f"{row['beta']:.6g}",

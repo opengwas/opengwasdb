@@ -46,6 +46,23 @@ def dense_fixture_store(root: Path) -> Path:
     return store
 
 
+def cpra_dense_store(root: Path) -> Path:
+    """`cpra_stores.dense_study`, a format-0.4.0 Dense Store on `primary_genome`.
+
+    `test_cpra_build_dense` reads it back value by value, and `test_cli_query_json`
+    queries it for #544's diagnostics; neither writes to it.
+    """
+    import json
+
+    from tests.cpra_stores import dense_study
+    from tests.dbsnp_writer_fixtures import primary_genome
+
+    store = dense_study(root, primary_genome(root / "grch38.bytes"))
+    manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["format_version"].startswith("0.4"), manifest["format_version"]
+    return store
+
+
 def residual_ragged(tmp_path_factory: Any) -> RaggedResidualScenario:
     """The Reference-Completed Ragged release whose SE is residual-coded.
 

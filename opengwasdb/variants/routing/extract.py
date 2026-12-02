@@ -31,6 +31,14 @@ site of that ALID is left out and returned, by the rule `place_union` applies
 (`find_lift_collisions`), once the post-lift merge has brought the ALID's sites
 together; a lifted site the both-assemblies rule drops is carried that far as a
 partner only, since `place_union` finds a collision before that rule (#260).
+
+Version 2 is extracted against the build's dbSNP table as well as its genome, and its
+routes keep and drop what an inline 0.4.0 build's do, by the same owners: a lifted site
+whose source rsid dbSNP places far from its CPRA is left out (`settle_placement`'s
+`lift_rsid` check, #543), and a key only a row its harmoniser placed nowhere reached is
+routed to its own CPRA where that checks out against dbSNP (`settle_unplaced`, #542).
+The artifact names that table (`reference.DBSNP_LINE`), and a build with another
+refuses it.
 """
 
 from __future__ import annotations
@@ -43,7 +51,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from contextlib import closing, suppress
+from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
@@ -53,15 +61,17 @@ from stat import S_IMODE
 from types import MappingProxyType
 from typing import NamedTuple, TypeVar
 
-from opengwasdb.build.cpra_build import open_cpra_build
+from opengwasdb.build.cpra_build import CpraBuild, named_build
 from opengwasdb.build.liftover import LiftBatch, LiftoverFailureError, lift_batch, statistics_swap
 from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.readers.orientation import flipped_for_alt
-from opengwasdb.readers.registry import SourceSpec, open_source
+from opengwasdb.readers.registry import SourceSpec, open_source, open_source_flagging_unplaced
 from opengwasdb.variants.axis import alid_sort_key
-from opengwasdb.variants.cpra import CpraGenome
+from opengwasdb.variants.cpra import CpraGenome, LiftMismatchCarriesAllele
+from opengwasdb.variants.dbsnp import DbsnpRsids
+from opengwasdb.variants.dbsnp_build import BuildDbsnp, cpra_dbsnp_identity
 from opengwasdb.variants.normalise import canonical_alid
-from opengwasdb.variants.reference import ARTIFACT_HEADER, CPRA_ARTIFACT_HEADER, artifact_line
+from opengwasdb.variants.reference import ARTIFACT_HEADER, artifact_line, cpra_artifact_header
 from opengwasdb.variants.routing.cpra import CpraSettlement, SiteDeclarations, settle_placement
 from opengwasdb.variants.routing.keys import SourceKey, raw_site_key, routing_key
 from opengwasdb.variants.routing.lift import (
@@ -73,9 +83,11 @@ from opengwasdb.variants.routing.lift import (
     log_cross_assembly_drop,
     split_lifted,
 )
+from opengwasdb.variants.routing.lift_rsid import LiftRsidCheck, SiteRsids
 from opengwasdb.variants.routing.names import refuse_disputed_names
-from opengwasdb.variants.routing.route import target_cpra
+from opengwasdb.variants.routing.route import formed_unplaced, target_cpra
 from opengwasdb.variants.routing.union import (
+    UNPLACED,
     Pass1Stats,
     ReaderFactory,
     ShardSpec,
@@ -86,6 +98,7 @@ from opengwasdb.variants.routing.union import (
     iter_shard,
     off_sequence_sites,
 )
+from opengwasdb.variants.routing.unplaced import UnplacedRoute, UnplacedSightings, settle_unplaced
 from opengwasdb.variants.windows import WindowKey, window_key, window_size_bp
 
 log = logging.getLogger(__name__)
@@ -191,6 +204,9 @@ class _StagedWindow:
     collisions: int
     reoriented: int
     away: Counter[str] = field(default_factory=Counter)
+    #: Version 2's entries of the keys only unplaced rows reached (#542), already settled,
+    #: as `_cpra_buckets` lines by their CPRA's window.
+    unplaced: tuple[_LiftedBucket, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -240,15 +256,17 @@ def extract_variant_reference(
     failure_threshold: float = 0.01,
     n_workers: int = 1,
     union: UnionOptions | None = None,
-    readers: ReaderFactory = open_source,
+    readers: ReaderFactory | None = None,
     byte_genome: str | Path | None = None,
+    dbsnp: str | Path | None = None,
 ) -> VariantReferenceExtraction:
     """Freeze the sources' lifted union as a ``*.variant-ref.tsv.gz`` artifact.
 
-    The standalone form of Pass 1 (issue #187). With ``byte_genome``, use a
-    verified Byte Genome and group the settled union by CPRA for a version-2
-    artifact. Version 1 writes each window in a worker and concatenates the
-    members in genomic order (issues #196/#197).
+    The standalone form of Pass 1 (issue #187). With ``byte_genome`` and the build's
+    derived ``dbsnp`` table (both or neither, `named_build`), group the settled union by
+    CPRA for a version-2 artifact, keeping and dropping what a build with that table
+    does (module docstring). Version 1 writes each window in a worker and concatenates
+    the members in genomic order (issues #196/#197).
 
     ``union`` shapes the windowed tree-reduce and never changes the artifact
     (issues #188, #194); an unusable value fails before any source is read.
@@ -261,16 +279,17 @@ def extract_variant_reference(
     """
     if not sources:
         raise ValueError("no sources to extract a Variant Reference from")
-    run = _Extraction(
-        sources,
-        Path(output_path),
-        n_workers,
-        union if union is not None else UnionOptions(),
-        Pass1Stats(),
-        readers,
-    )
-    if byte_genome is not None:
-        return run.write_cpra(byte_genome, chain_file, failure_threshold)
+    with named_build(byte_genome, dbsnp) as (cpra, naming):
+        run = _Extraction(
+            sources,
+            Path(output_path),
+            n_workers,
+            union if union is not None else UnionOptions(),
+            Pass1Stats(),
+            _readers(readers, flagging=cpra is not None),
+        )
+        if cpra is not None and naming is not None:
+            return run.write_cpra(cpra, naming, chain_file, failure_threshold)
     if all(source.assembly == "hg38" for source in sources):
         # Already GRCh38: per-window compression, then ordered concatenation.
         return run.write(
@@ -289,6 +308,14 @@ def extract_variant_reference(
     )
 
 
+def _readers(readers: ReaderFactory | None, *, flagging: bool) -> ReaderFactory:
+    """``readers``, or by default the build's: version 2's flag each row its harmoniser
+    placed nowhere, for settlement to check against dbSNP (#542)."""
+    if readers is not None:
+        return readers
+    return open_source_flagging_unplaced if flagging else open_source
+
+
 @dataclass(frozen=True)
 class _Extraction:
     """One extraction: the sources, where the artifact goes, and how to run Pass 1."""
@@ -301,21 +328,22 @@ class _Extraction:
     readers: ReaderFactory
 
     def write_cpra(
-        self, byte_genome: str | Path, chain_file: str | Path | None, failure_threshold: float,
+        self, cpra: CpraBuild, naming: BuildDbsnp, chain_file: str | Path | None,
+        failure_threshold: float,
     ) -> VariantReferenceExtraction:
         # A prefix ending at a member boundary is a readable but incomplete reference.
         # A private directory on the destination filesystem keeps it out of view until rename.
         out = _streaming_output_path(self.output_path.resolve())
         with tempfile.TemporaryDirectory(dir=out.parent, prefix=".variantref.") as work:
             staged = Path(work) / out.name
-            with closing(open_cpra_build(byte_genome).genome) as genome:
-                result = self.write(partial(
-                    _write_lifted_streaming_artifact,
-                    output_path=staged, n_workers=self.n_workers,
-                    window_size_mb=self.union.window_size_mb,
-                    chain_file=chain_file, liftover_failure_threshold=failure_threshold,
-                    genome=genome,
-                ), require_declarations=True)
+            result = self.write(partial(
+                _write_lifted_streaming_artifact,
+                output_path=staged, n_workers=self.n_workers,
+                window_size_mb=self.union.window_size_mb,
+                chain_file=chain_file, liftover_failure_threshold=failure_threshold,
+                cpra=_Cpra(cpra.genome, naming),
+                analyses=tuple(s.analysis_id for s in self.sources),
+            ), require_declarations=True)
             with suppress(FileNotFoundError):
                 staged.chmod(S_IMODE(out.stat().st_mode))
             staged.replace(out)
@@ -445,7 +473,7 @@ def _streaming_output_path(output_path: str | Path) -> Path:
 
 def _finish_members(
     out: Path, artifacts: Sequence[_WindowArtifact], write_start: float,
-    *, cpras: bool = False, lift_collisions: tuple[DroppedSource, ...] = (),
+    *, header: str = ARTIFACT_HEADER, lift_collisions: tuple[DroppedSource, ...] = (),
 ) -> _StreamedArtifact:
     """Write the header member, append the window members, summarise the counts.
 
@@ -462,7 +490,7 @@ def _finish_members(
         dropped.extend(artifact.lift_collisions)
     if n_variants:
         with gzip.open(out, "wt", encoding="utf-8") as handle:
-            handle.write(CPRA_ARTIFACT_HEADER if cpras else ARTIFACT_HEADER)
+            handle.write(header)
         _concatenate_window_members(out, artifacts)
     return _StreamedArtifact(
         n_variants=n_variants,
@@ -524,12 +552,13 @@ def _lifted_line(
     kind: _RecordKind = _RecordKind.NATIVE,
 ) -> str:
     """One intermediate record: rank, pre-lift site, post-lift ALID, whether the
-    lift re-oriented the site, its rsid, and its kind."""
+    lift re-oriented the site, its rsid, its kind, its declarations and the manifest
+    index of the first source that declared it."""
     chunk, spill = source.rank
     chrom, pos, ref, alt = pre_site
     return (
         f"{chunk}\t{spill}\t{chrom}\t{pos}\t{ref}\t{alt}\t{alid}\t{int(reoriented)}"
-        f"\t{source.rsid}\t{kind.value}\t{source.declarations}\n"
+        f"\t{source.rsid}\t{kind.value}\t{source.declarations}\t{source.declared_rank}\n"
     )
 
 
@@ -537,12 +566,19 @@ class _SourceRecord(NamedTuple):
     rank: tuple[int, int]
     rsid: str
     declarations: int
+    #: The manifest index of the first source that read the site declared (-1: none did):
+    #: the Analysis a refusal of the site names (#540).
+    declared_rank: int
 
 
 def _read_assembly_records(
-    shards: Sequence[tuple[str, str, int, int]],
+    shards: Sequence[tuple[str, str, int, int]], unplaced: UnplacedSightings | None = None,
 ) -> tuple[dict[SourceKey, _SourceRecord], dict[SourceKey, _SourceRecord]]:
-    """Read one pre-lift window's final shards into per-assembly site records."""
+    """Read one pre-lift window's final shards into per-assembly site records. A sighting in
+    a row its harmoniser placed nowhere is noted in ``unplaced`` (#542), as a build's Pass 1
+    notes it, and a site only such sightings reached is no record; with no ``unplaced``,
+    the extraction's readers were never asked to flag one, and a flagged sighting is
+    refused."""
     hg38_records: dict[SourceKey, _SourceRecord] = {}
     hg19_records: dict[SourceKey, _SourceRecord] = {}
     for assembly, path, chunk, spill in shards:
@@ -552,8 +588,18 @@ def _read_assembly_records(
             target = hg19_records
         else:
             raise ValueError(f"unhandled source_assembly value {assembly!r} in window shards")
-        for site, rsid, bits, _ranks in iter_declared_shard(Path(path)):
-            target[site] = _SourceRecord((chunk, spill), rsid, bits)
+        for site, rsid, bits, ranks, rsids in iter_declared_shard(Path(path)):
+            if bits & UNPLACED:
+                if unplaced is None:
+                    raise ValueError(
+                        f"{path}: {raw_site_key(site)} was sighted in a row its harmoniser "
+                        "placed nowhere, which a version-1 extraction never reads, so its "
+                        "reader flagged it unasked"
+                    )
+                unplaced.note(assembly, site, rsids)
+                if bits == UNPLACED:
+                    continue
+            target[site] = _SourceRecord((chunk, spill), rsid, bits & ~UNPLACED, ranks[0])
     return hg38_records, hg19_records
 
 
@@ -647,7 +693,7 @@ def _colliding_sites(
     }
 
 
-def _stage_liftover_window(genome: CpraGenome | None, task: _LiftStageTask) -> _StagedWindow:
+def _stage_liftover_window(staging: _Staging, task: _LiftStageTask) -> _StagedWindow:
     """Lift one pre-lift window and re-bucket the survivors by post-lift window.
 
     Both assemblies' final shards are read once, the hg19 rows are lifted with a
@@ -655,9 +701,11 @@ def _stage_liftover_window(genome: CpraGenome | None, task: _LiftStageTask) -> _
     each survivor is written to the intermediate sub-shard of the post-lift
     window its hg38 locus falls in, under the ALID its projected alleles name
     and with whether the lift re-oriented it. Lift attempts and failures are
-    counted; only bucket paths and counts cross back (issues #197, #354).
+    counted; only bucket paths and counts cross back (issues #197, #354). On version 2,
+    the keys only unplaced sightings reached are settled here (`_unplaced_buckets`).
     """
-    hg38_records, hg19_records = _read_assembly_records(task.shards)
+    genome = staging.genome
+    hg38_records, hg19_records, unplaced = _read_window(staging, task)
     if genome is not None:
         for site in off_sequence_sites(hg38_records.keys()):
             del hg38_records[site]
@@ -679,8 +727,64 @@ def _stage_liftover_window(genome: CpraGenome | None, task: _LiftStageTask) -> _
         Path(path).unlink()
     return _StagedWindow(
         shards, batch.attempts, batch.failures, bucketed.collisions, bucketed.reoriented,
-        bucketed.away,
+        bucketed.away, unplaced,
     )
+
+
+@dataclass(frozen=True)
+class _Staging:
+    """What every step-A task shares: version 2's genome and dbSNP table (None on
+    version 1)."""
+
+    genome: CpraGenome | None = None
+    dbsnp: DbsnpRsids | None = None
+
+
+def _read_window(
+    staging: _Staging, task: _LiftStageTask,
+) -> tuple[dict[SourceKey, _SourceRecord], dict[SourceKey, _SourceRecord],
+           tuple[_LiftedBucket, ...]]:
+    """One pre-lift window's records by assembly (`_read_assembly_records`), and on
+    version 2 the entries of the keys only unplaced sightings reached
+    (`_unplaced_buckets`)."""
+    sightings = None if staging.genome is None else UnplacedSightings()
+    hg38_records, hg19_records = _read_assembly_records(task.shards, sightings)
+    if sightings is None or not len(sightings):
+        return hg38_records, hg19_records, ()
+    ordinary = hg38_records.keys() | hg19_records.keys()
+    return hg38_records, hg19_records, _unplaced_buckets(staging, sightings, ordinary, task)
+
+
+def _unplaced_buckets(
+    staging: _Staging, sightings: UnplacedSightings, ordinary: AbstractSet[SourceKey],
+    task: _LiftStageTask,
+) -> tuple[_LiftedBucket, ...]:
+    """The entries of the keys in ``sightings`` that only unplaced rows reached, settled as a
+    build settles them (`settle_unplaced`, #542), as `_cpra_buckets` lines by their CPRA's
+    window. ``ordinary`` is every site an ordinary sighting in the window reached: every
+    sighting of a key has its raw position, so the window holds them all.
+
+    A key an ordinary sighting also reached gets no entry of its own: its unplaced rows
+    share that sighting's entry, whose key the artifact routes already, or are dropped, so
+    the artifact needs nothing more for it, and its route is not asked."""
+    assert staging.genome is not None
+    routes = settle_unplaced(
+        sightings, partial(formed_unplaced, staging.genome), (ordinary, _route_not_asked),
+        staging.dbsnp,
+    )
+    buckets: dict[WindowKey, list[str]] = {}
+    for site, cpra in routes.lookup.items():
+        chrom, pos, _ref, _alt = cpra.split(":")
+        buckets.setdefault(window_key(chrom, int(pos), task.size_bp), []).append(
+            f"{cpra}\t{raw_site_key(site)}\t{int(flipped_for_alt(routes.effect_is_alt[site]))}\n"
+        )
+    return _write_bucket_shards(buckets, Path(task.members_dir) / f"{task.index:06d}.unplaced")
+
+
+def _route_not_asked(site: SourceKey) -> UnplacedRoute | None:
+    """`settle_unplaced`'s ``route_of`` in extraction, which records only the entries of
+    keys no ordinary sighting reached (`_unplaced_buckets`)."""
+    return None
 
 
 def _write_bucket_shards(
@@ -709,6 +813,7 @@ class _LiftedRecord(NamedTuple):
     rsid: str
     kind: _RecordKind
     declarations: int
+    declared_rank: int
 
     @property
     def order(self) -> tuple[int, int, SourceKey]:
@@ -722,7 +827,7 @@ def _read_lifted_records(paths: Sequence[str]) -> list[_LiftedRecord]:
     for path in paths:
         with open(path, encoding="utf-8") as handle:
             for line in handle:
-                chunk, spill, chrom, pos, ref, alt, alid, reoriented, rsid, kind, bits = (
+                chunk, spill, chrom, pos, ref, alt, alid, reoriented, rsid, kind, bits, rank = (
                     line.rstrip("\n").split("\t")
                 )
                 records.append(
@@ -735,6 +840,7 @@ def _read_lifted_records(paths: Sequence[str]) -> list[_LiftedRecord]:
                         rsid,
                         _RecordKind(kind),
                         int(bits),
+                        int(rank),
                     )
                 )
     return records
@@ -809,9 +915,48 @@ def _split_lift_collisions(
     return kept, dropped, groups
 
 
-def _settle_window(genome: CpraGenome, task: _CpraStageTask) -> _SettledWindow:
-    """Judge collisions at their lifted placements, then regroup by the normalised key."""
+class _Cpra(NamedTuple):
+    """Version 2's references: the verified genome, and the dbSNP table named with it."""
+
+    genome: CpraGenome
+    naming: BuildDbsnp
+
+
+@dataclass(frozen=True)
+class _Settling:
+    """What every window's settlement shares: the genome, the manifest's Analyses in
+    order, which a refusal names by a record's declared rank, and #543's check. The check
+    reaches each forked worker by inheritance and lives as long as it does, so the
+    placements one window reads are not read again by the next: a placement depends on
+    the table alone (`LiftRsidCheck`)."""
+
+    genome: CpraGenome
+    analyses: tuple[str, ...]
+    lift_rsids: LiftRsidCheck
+
+
+def _settle_window(shared: _Settling, task: _CpraStageTask) -> _SettledWindow:
+    """Judge collisions at their lifted placements, then regroup by the normalised key. A
+    lifted mismatch GRCh38 carries an allele of is refused, naming the Analysis whose
+    source first declared it (#540)."""
     kept, collided, groups = _split_lift_collisions(_read_lifted_records(task.sub_shards))
+    try:
+        return _settled_window(shared, task, kept, collided, groups)
+    except LiftMismatchCarriesAllele as exc:
+        ranks: dict[object, int] = {
+            record.site: record.declared_rank for record in chain(kept, collided)
+        }
+        rank = ranks.get(exc.sites[0]) if exc.sites else None
+        raise exc.by_analysis(shared.analyses, rank) from exc
+
+
+def _settled_window(
+    shared: _Settling, task: _CpraStageTask, kept: Sequence[_LiftedRecord],
+    collided: Sequence[_LiftedRecord], groups: LiftCollisions,
+) -> _SettledWindow:
+    """`_settle_window`'s work on one window's records. A kept lifted site whose source rsid
+    dbSNP places far from its CPRA is dropped, as a build drops it (#543); a collided one
+    is settled for its target alone, as a build settles it, and is not asked."""
     placements: dict[SourceKey, str] = {}
     lifted: set[SourceKey] = set()
     swapped: set[SourceKey] = set()
@@ -824,7 +969,9 @@ def _settle_window(genome: CpraGenome, task: _CpraStageTask) -> _SettledWindow:
         if record.reoriented:
             swapped.add(record.site)
     settled = settle_placement(
-        placements, swapped, lifted=lifted, settlement=CpraSettlement(genome, declarations),
+        placements, swapped, lifted=lifted,
+        settlement=CpraSettlement(shared.genome, declarations),
+        site_rsids=_kept_lift_rsids(shared.lift_rsids, kept),
     )
     targets = {alid: target_cpra(alid, group, settled.lookup) for alid, group in groups.items()}
     dropped = tuple(
@@ -835,6 +982,14 @@ def _settle_window(genome: CpraGenome, task: _CpraStageTask) -> _SettledWindow:
     for path in task.sub_shards:
         Path(path).unlink()
     return _SettledWindow(shards, dropped, len(settled.unformed))
+
+
+def _kept_lift_rsids(check: LiftRsidCheck, kept: Sequence[_LiftedRecord]) -> SiteRsids:
+    """What settlement checks each kept lifted site's rsid with (#543): the extraction's
+    check, and the rsid its hg19 sources first named it by; any other site names none, so
+    is not asked."""
+    rsids = {record.site: record.rsid for record in kept if record.kind is _RecordKind.LIFTED}
+    return SiteRsids(check, lambda site: rsids.get(site, ""))
 
 
 def _cpra_buckets(
@@ -880,7 +1035,7 @@ def _stage_all_windows(
     n_workers: int,
     chain_file: str | None,
     work_dir: str,
-    genome: CpraGenome | None,
+    staging: _Staging,
 ) -> list[_StagedWindow]:
     """Step A: one lift-and-rebucket task per pre-lift window, in parallel."""
     by_window: dict[WindowKey, list[tuple[str, str, int, int]]] = {}
@@ -900,7 +1055,7 @@ def _stage_all_windows(
         for index, (window, specs) in enumerate(sorted(by_window.items()))
     ]
     return list(ordered_map(
-        _stage_liftover_window, tasks, min(n_workers, len(tasks)), shared=genome,
+        _stage_liftover_window, tasks, min(n_workers, len(tasks)), shared=staging,
     ))
 
 
@@ -957,16 +1112,20 @@ def _member_tasks(
 
 
 def _write_cpra_members(
-    staged: Sequence[_StagedWindow], genome: CpraGenome, n_workers: int,
+    staged: Sequence[_StagedWindow], shared: _Settling, n_workers: int,
     work_dir: str, size_bp: int,
 ) -> tuple[list[_WindowArtifact], tuple[DroppedSource, ...]]:
     tasks = [
         _CpraStageTask(tuple(paths), Path(work_dir) / f"{index:06d}.cpra", size_bp)
         for index, (_window, paths) in enumerate(sorted(_bucket_paths(staged).items()))
     ]
-    settled = list(ordered_map(_settle_window, tasks, min(n_workers, len(tasks)), shared=genome))
+    settled = list(ordered_map(_settle_window, tasks, min(n_workers, len(tasks)), shared=shared))
     log.info("CPRA settlement left %d sites without a CPRA", sum(s.unformed for s in settled))
-    members = _member_tasks(_bucket_paths(settled), work_dir)
+    paths = _bucket_paths(settled)
+    for stage in staged:
+        for bucket in stage.unplaced:
+            paths.setdefault(bucket.post_window, []).append(str(bucket.path))
+    members = _member_tasks(paths, work_dir)
     drops = tuple(sorted(row for stage in settled for row in stage.dropped))
     return _run_pooled(members, _compress_cpra_window, n_workers), drops
 
@@ -979,7 +1138,8 @@ def _write_lifted_streaming_artifact(
     window_size_mb: float,
     chain_file: str | Path | None,
     liftover_failure_threshold: float,
-    genome: CpraGenome | None = None,
+    cpra: _Cpra | None = None,
+    analyses: Sequence[str] = (),
 ) -> _StreamedArtifact:
     """Lift, re-window and concatenate every pre-lift window's records.
 
@@ -1001,11 +1161,12 @@ def _write_lifted_streaming_artifact(
     out = _streaming_output_path(output_path)
     with tempfile.TemporaryDirectory(prefix=".variantreflift.") as work_dir:
         chain_file_str = str(chain_file) if chain_file is not None else None
-        staged = _stage_all_windows(shards, size_bp, n_workers, chain_file_str, work_dir, genome)
+        staging = _Staging() if cpra is None else _Staging(cpra.genome, cpra.naming.table)
+        staged = _stage_all_windows(shards, size_bp, n_workers, chain_file_str, work_dir, staging)
         log_cross_assembly_drop(sum(stage.collisions for stage in staged))
         _enforce_liftover_threshold(staged, liftover_failure_threshold)
         _log_lifted_away(sum((stage.away for stage in staged), Counter()))
-        if genome is None:
+        if cpra is None:
             log.info(
                 "Liftover re-oriented %d source key(s), recorded in reoriented_keys",
                 sum(stage.reoriented for stage in staged),
@@ -1013,9 +1174,13 @@ def _write_lifted_streaming_artifact(
             artifacts = _merge_lifted_windows(staged, n_workers, work_dir)
             streamed = _finish_members(out, artifacts, write_start)
         else:
-            artifacts, dropped = _write_cpra_members(staged, genome, n_workers, work_dir, size_bp)
+            settling = _Settling(cpra.genome, tuple(analyses), LiftRsidCheck(cpra.naming.table))
+            artifacts, dropped = _write_cpra_members(
+                staged, settling, n_workers, work_dir, size_bp,
+            )
             streamed = _finish_members(
-                out, artifacts, write_start, cpras=True, lift_collisions=dropped,
+                out, artifacts, write_start, lift_collisions=dropped,
+                header=cpra_artifact_header(cpra_dbsnp_identity(cpra.naming.identity)),
             )
     _log_lift_collisions(streamed.lift_collisions)
     return streamed
