@@ -149,7 +149,6 @@ from opengwasdb.layouts.hybrid.increment import (
     PinError,
     build_inputs_record,
     collided_rows,
-    cpra_dbsnp_identity,
 )
 from opengwasdb.layouts.hybrid.key_runs import (
     HG19,
@@ -244,6 +243,7 @@ from opengwasdb.variants.cpra import require_axis_cpras
 from opengwasdb.variants.dbsnp import DbsnpError, DbsnpRsids
 from opengwasdb.variants.dbsnp_build import (
     BuildDbsnp,
+    cpra_dbsnp_identity,
     dbsnp_input_digests,
     dbsnp_input_identities,
 )
@@ -1043,7 +1043,7 @@ def _route(
     cpra = options.cpra
     authority = routing_authority(
         options.variant_reference, options.chain_file, options.liftover_failure_threshold,
-        cpras=cpra is not None,
+        cpras=cpra is not None, dbsnp=_dbsnp_identity(options),
     )
     if isinstance(authority, FromReference):
         panel_alids, axis_path = _resolve_reference_panel(options, authority.reference)
@@ -1071,6 +1071,13 @@ def _route(
         # random or unplaced contig reaches (#376); the panel keeps none of them.
         panel_alids &= set(routing.alids)
     return routing, panel_alids
+
+
+def _dbsnp_identity(options: _BuildOptions) -> dict[str, Any] | None:
+    """The naming identity of the build's dbSNP table, which an extracted Variant Reference
+    must name (`require_extracted_with`)."""
+    named = options.dbsnp_input
+    return None if named is None else cpra_dbsnp_identity(named.identity)
 
 
 def _dbsnp_table(options: _BuildOptions) -> DbsnpRsids | None:

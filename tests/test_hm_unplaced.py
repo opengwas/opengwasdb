@@ -39,8 +39,15 @@ from opengwasdb.variants.dbsnp import DISPUTES, DbsnpRsids
 from opengwasdb.variants.reference import CPRA_MARKER
 from opengwasdb.variants.routing import LiftedUnion, RoutedColumn, route_variants
 from opengwasdb.variants.routing.cpra import CpraSettlement
-from tests.cpra_stores import assert_values, manifest_drops, matches_cpra_pin, values
+from tests.cpra_stores import (
+    assert_values,
+    axis_cpras,
+    manifest_drops,
+    matches_cpra_pin,
+    values,
+)
 from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
+from tests.extraction_fixtures import cpra_artifact_preamble, extract_from_manifest
 
 pytestmark = pytest.mark.assembly_gaps
 
@@ -218,6 +225,12 @@ def _build_checked(
     }
     if builder == "dense":
         build_dense_from_vcf_manifest(manifest, store, **options)
+    elif builder == "artifact":
+        # A Dense build on the Variant Reference extracted from the same sources and table,
+        # whose CPRAs are its axis: extraction keeps what the build keeps.
+        reference = directory / "study.variant-ref.tsv.gz"
+        extract_from_manifest(manifest, reference, byte_genome=genome, dbsnp=options["dbsnp"])
+        build_dense_from_vcf_manifest(manifest, store, variant_reference=reference, **options)
     else:
         if reference is None:
             reference = directory / "panel.txt"
@@ -227,13 +240,16 @@ def _build_checked(
 
 
 @pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
-@pytest.mark.parametrize("builder", ["dense", "hybrid"])
+@pytest.mark.parametrize("builder", ["dense", "hybrid", "artifact"])
 @pytest.mark.parametrize("code", ["14", "15", "16"])
 def test_a_0_4_0_build_keeps_an_unplaced_row_that_checks_out_against_dbsnp(
     tmp_path: Path, grch38: Path, builder: str, code: str
 ) -> None:
     store = _build_checked(builder, _checked_source(tmp_path, code), grch38, tmp_path)
     assert_values(values(store), _KEPT)
+    if builder != "hybrid":
+        # No CPRA on a Dense axis is without its association.
+        assert sorted(axis_cpras(store)) == sorted(_KEPT)
     (analysis,) = json.loads((admission_record_for(store) / "admission.json").read_text())[
         "analyses"
     ]
@@ -241,7 +257,7 @@ def test_a_0_4_0_build_keeps_an_unplaced_row_that_checks_out_against_dbsnp(
     assert {k: v for k, v in analysis["dropped"].items() if v} == {"hm_unplaced": 3}
     assert (analysis["examined"], analysis["admitted"]) == (8, 5)
     assert manifest_drops(store) == {"hm_unplaced": 3}
-    if code == "15":
+    if code == "15" and builder != "artifact":
         matches_cpra_pin(f"{builder}_unplaced", store)
 
 
@@ -527,8 +543,7 @@ def test_a_v2_reference_that_routes_an_unplaced_key_otherwise_drops_its_rows(
     reference = tmp_path / "panel.variant-ref.tsv.gz"
     with gzip.open(reference, "wt", encoding="utf-8") as handle:
         handle.write(
-            CPRA_MARKER
-            + "#cpra\tchromosome\tposition\tref\talt\trouted_source_keys\treoriented_keys\n"
+            cpra_artifact_preamble(grch38, study_dbsnp(grch38))
             + "1:100013:C:T\t1\t100013\tC\tT\t1:100013:C:T\t1:100013:C:T\n"
             + "1:100015:C:A\t1\t100015\tC\tA\t1:100015:C:A\t\n"
         )

@@ -874,10 +874,22 @@ output.
 It is not a way to recover an orientation a legacy sorted list lost: only a version-1
 file, which declares its indels reference-first, converts.
 
-`extract-variant-reference --byte-genome PATH` writes a version-2 artifact from
-the manifest's sources. Extraction publishes the completed gzip file in one
-replacement after every member has closed. A failed extraction leaves any existing
-destination intact. Extraction and builds share the lift and CPRA settlement.
+`extract-variant-reference --byte-genome PATH --dbsnp PATH` writes a version-2 artifact
+from the manifest's sources; the two are required together. Extraction publishes the
+completed gzip file in one replacement after every member has closed. A failed
+extraction leaves any existing destination intact. Extraction and builds share the
+lift and CPRA settlement, and extraction keeps and drops what a build with that dbSNP
+table does: a lifted site whose source rsid dbSNP places far from its CPRA is left out
+(`lift_rsid_disagrees`, #543), and a key that only rows its harmoniser placed nowhere
+reached is routed to its own CPRA where that checks out against dbSNP (#542, §4.1),
+so the artifact's CPRAs are the axis such a build would store. The artifact names the
+table on the line after its marker: `#dbsnp`, a tab, and the table's naming identity
+(`build`, `reference`, `table`, `vcf_sha256`, `merged_sha256`, as a Hybrid's build
+inputs record it) as one JSON object. A 0.4.0 build given an artifact refuses it,
+before it reads a source, unless the artifact names exactly the build's own table:
+one extracted against another table, or against none (an artifact written before the
+line, or without it), would leave a CPRA on the axis with no association, or lose a
+row the build keeps. A plain list routes nothing and names no table.
 The source `reoriented_keys` records orientation before any reader's A1 transform.
 For `build-dense-vcf` and `build-hybrid`, Pass 1 settles the source sites under
 their own declarations and checks that admitted routes recorded by the artifact

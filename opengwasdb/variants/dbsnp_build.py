@@ -173,6 +173,17 @@ def _same_table(recorded: Any, supplied: Mapping[str, Any]) -> bool:
     )
 
 
+def cpra_dbsnp_identity(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """The naming inputs, independent of release axis counts or paths (spec §4.0)."""
+    return {
+        "build": entry["build"],
+        "reference": entry["reference"],
+        "table": entry["table"],
+        "vcf_sha256": entry["vcf"]["sha256"],
+        "merged_sha256": entry["merged"]["sha256"],
+    }
+
+
 class AxisNames(NamedTuple):
     """dbSNP's rs number for each row of an axis (0 where the table names none), and how
     many rows were named by the lowest of several rsids dbSNP gives their CPRA (ADR 0110

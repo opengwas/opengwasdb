@@ -29,14 +29,19 @@ _SSF_HEADER = (
 )
 
 
+def axis_cpras(store: Path) -> list[str]:
+    """The release's Variant Index, each row's CPRA, read through ogquery's 0.4.0 reader."""
+    axis = open_release(store).variant_axis(aliases=False)
+    assert axis.keys_are_cpra
+    rows = np.arange(axis.n_variants, dtype=np.int64)
+    return list(axis.identity_by_indices(rows, expect_space=axis.index_space)["cpra"])
+
+
 def values(store: Path) -> dict[str, tuple[str, float, float]]:
     """Every (CPRA, Analysis) cell the release holds, read through ogquery's 0.4.0 reader,
     as ``{cpra: (analysis, z, eaf)}``: each CPRA has one cell in these studies."""
     release = open_release(store)
-    axis = release.variant_axis(aliases=False)
-    assert axis.keys_are_cpra
-    rows = np.arange(axis.n_variants, dtype=np.int64)
-    cpras = list(axis.identity_by_indices(rows, expect_space=axis.index_space)["cpra"])
+    cpras = axis_cpras(store)
     out: dict[str, tuple[str, float, float]] = {}
     with release.query() as q:
         ids = [row["analysis_id"] for row in q.analyses_table().values()]
@@ -124,7 +129,9 @@ def matches_cpra_pin(name: str, store: Path) -> None:
 
     The pins were written by the code at 7e7c2f8, before #537 settled sites as columns
     and wrote the CPRA axis from them; when its review moved them onto builds the tests
-    already make, they were re-derived by the recipe below, unchanged. To re-derive them,
+    already make, they were re-derived by the recipe below, unchanged. ``hybrid_study``'s
+    was re-derived once its Variant Reference named its dbSNP table, and its
+    ``written_by`` says what moved. To re-derive them,
     check out the code to compare against, bring the tests in from the commit that pins
     (``git checkout <pinning commit> -- tests/``), and run the pinning tests from that
     tree with `OPENGWASDB_WRITE_PINS` naming an empty directory::

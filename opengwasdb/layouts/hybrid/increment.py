@@ -61,7 +61,7 @@ from opengwasdb.store_reader.format import (
 )
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.release import StoreRelease, release_arrays
-from opengwasdb.variants.dbsnp_build import dbsnp_input_paths
+from opengwasdb.variants.dbsnp_build import cpra_dbsnp_identity, dbsnp_input_paths
 
 __all__ = [
     "ATTESTABLE",
@@ -316,17 +316,6 @@ def pin_mismatches(
         if normalise_build(str(item["source_assembly"])) != wanted
     )
     return found
-
-
-def cpra_dbsnp_identity(entry: Mapping[str, Any]) -> dict[str, Any]:
-    """The naming inputs, independent of release axis counts or paths (spec §4.0)."""
-    return {
-        "build": entry["build"],
-        "reference": entry["reference"],
-        "table": entry["table"],
-        "vcf_sha256": entry["vcf"]["sha256"],
-        "merged_sha256": entry["merged"]["sha256"],
-    }
 
 
 def _sha256_digest(value: Any) -> bool:

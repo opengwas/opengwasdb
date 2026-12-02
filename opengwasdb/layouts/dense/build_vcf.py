@@ -103,8 +103,7 @@ from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
 from opengwasdb.variants.axis import CPRA_AXIS, AxisRows
 from opengwasdb.variants.cpra import require_axis_cpras
-from opengwasdb.variants.dbsnp import DbsnpRsids
-from opengwasdb.variants.dbsnp_build import BuildDbsnp
+from opengwasdb.variants.dbsnp_build import BuildDbsnp, cpra_dbsnp_identity
 from opengwasdb.variants.routing import (
     FromReference,
     RouteTable,
@@ -463,7 +462,7 @@ def _prepare_axis(
     """
     routing = _route_axis(
         manifest_rows, chain_file, liftover_failure_threshold, n_workers, variant_reference, cpra,
-        None if dbsnp is None else dbsnp.table,
+        dbsnp,
     )
     if routing.names.pending:
         # A Dense build drops the associations the reference does not route, so
@@ -502,10 +501,11 @@ def _route_axis(
     manifest_rows: Sequence[ManifestRow], chain_file: str | Path | None,
     failure_threshold: float, n_workers: int, variant_reference: str | Path | None,
     cpra: CpraBuild | None,
-    dbsnp: DbsnpRsids | None = None,
+    dbsnp: BuildDbsnp | None = None,
 ) -> VariantRouting:
     authority = routing_authority(
         variant_reference, chain_file, failure_threshold, cpras=cpra is not None,
+        dbsnp=None if dbsnp is None else cpra_dbsnp_identity(dbsnp.identity),
     )
     if cpra is not None and isinstance(authority, FromReference):
         assert variant_reference is not None
@@ -515,7 +515,9 @@ def _route_axis(
         # A CPRA build reads each row a harmoniser placed nowhere at its raw position, for
         # settlement to check against dbSNP (#542).
         readers=open_source if cpra is None else open_source_flagging_unplaced,
-        cpra=None if cpra is None else CpraSettlement.noted(cpra.genome, dbsnp),
+        cpra=None if cpra is None else CpraSettlement.noted(
+            cpra.genome, None if dbsnp is None else dbsnp.table
+        ),
     )
 
 

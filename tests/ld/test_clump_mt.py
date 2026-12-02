@@ -290,7 +290,7 @@ def haploid_source(stores: dict[str, Path], tmp_path_factory: pytest.TempPathFac
     axis = root / "axis.tsv.gz"
     observed, source = root / "observed", root / "source"
     _ok("extract-variant-reference", str(manifest), "--output-path", str(axis),
-        *references[:2])
+        *references)
     _ok("build-hybrid", str(manifest), str(observed), *references, "--variant-reference",
         str(axis), "--store-id", "haploid-clumps", "--release-id", "haploid-observed",
         "--admission-record", str(root / "admission"))

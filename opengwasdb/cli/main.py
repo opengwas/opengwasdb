@@ -1050,6 +1050,7 @@ def _extract_manifest_reference(
     n_workers: int,
     union: "UnionOptions",
     byte_genome: Path | None,
+    dbsnp: Path | None = None,
 ) -> "VariantReferenceExtraction":
     """Extract the Variant Reference of a manifest's sources, naming the manifest
     when there is none.
@@ -1071,10 +1072,17 @@ def _extract_manifest_reference(
         return extract_variant_reference(
             [row.source for row in rows], output_path, chain_file=chain_file,
             failure_threshold=failure_threshold, n_workers=n_workers, union=union,
-            byte_genome=byte_genome,
+            byte_genome=byte_genome, dbsnp=dbsnp,
         )
     except EmptyReferenceError as exc:
         raise ValueError(f"manifest {manifest_path} yielded no hg38 variants to reference") from exc
+
+
+_EXTRACTION_DBSNP_OPTION = Annotated[Path | None, typer.Option(
+    "--dbsnp",
+    help="The derived dbSNP rsid table a version-2 extraction keeps and drops by, as the "
+    "build that reads it will; required with --byte-genome",
+)]
 
 
 @app.command("extract-variant-reference")
@@ -1118,6 +1126,7 @@ def extract_variant_reference_command(
     byte_genome: Annotated[Path | None, typer.Option(
         help="Verify this GRCh38 Byte Genome and extract a version-2 CPRA Variant Reference."
     )] = None,
+    dbsnp: _EXTRACTION_DBSNP_OPTION = None,
 ) -> None:
     """Extract a manifest's variant axis as *.variant-ref.tsv.gz (#187)."""
     from opengwasdb.variants.routing import UnionOptions
@@ -1126,7 +1135,7 @@ def extract_variant_reference_command(
         defaults=(source_reader_capability, source_assembly, column_map),
         chain_file=chain_file, failure_threshold=liftover_failure_threshold, n_workers=n_workers,
         union=UnionOptions(window_size_mb, reduction_batch_size, map_spill_records),
-        byte_genome=byte_genome,
+        byte_genome=byte_genome, dbsnp=dbsnp,
     )
     _echo_summary(
         {
