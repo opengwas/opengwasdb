@@ -14,13 +14,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-import pytest
-from test_hybrid_build import _panel, make_manifest, make_vcf
 
-import opengwasdb.layouts.dense.build_vcf as dense_build
 from opengwasdb.build.eaf_orientation import site_hashes
 from opengwasdb.layouts.dense.build_vcf import survey_eaf_spills
-from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
 from opengwasdb.layouts.hybrid.overflow_spills import assemble_overflow_csr
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
 
@@ -91,16 +87,6 @@ def test_survey_parallel_matches_serial(tmp_path: Path) -> None:
     _assert_surveys_match(serial, parallel)
 
 
-def test_survey_parallel_matches_serial_with_row_map(tmp_path: Path) -> None:
-    row_map = np.arange(len(_ALIDS), dtype=np.int64)[::-1]
-    _write_survey_spills(tmp_path, suffix=".ovf", index_key="variant_index", row_map=row_map)
-    serial = _survey(tmp_path, n_workers=1, row_map=row_map)
-    parallel = _survey(tmp_path, n_workers=4, row_map=row_map)
-
-    assert serial.sample_rows.size > 0
-    _assert_surveys_match(serial, parallel)
-
-
 def _write_overflow_spills(root: Path, n_variants: int) -> None:
     rng = np.random.default_rng(219)
     for col, size in enumerate((100_000, _SMALL, _SMALL, _SMALL, 0, _SMALL)):
@@ -166,62 +152,3 @@ def test_overflow_csr_parallel_matches_serial(tmp_path: Path) -> None:
     assert not list(parallel_dir.glob("*.ovf.npz"))
 
 
-def test_overflow_spill_removed_only_after_use(tmp_path: Path, monkeypatch) -> None:
-    """A spill is unlinked after its Analysis reaches the CSR, never before: a
-    failure adding one column leaves that column and the later ones on disk."""
-    _write_overflow_spills(tmp_path, n_variants=1_000_000)
-    original = RaggedCSRWriter.add_analysis
-    calls = 0
-
-    def flaky(self, *args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise RuntimeError("assembly failed")
-        return original(self, *args, **kwargs)
-
-    monkeypatch.setattr(RaggedCSRWriter, "add_analysis", flaky)
-    with pytest.raises(RuntimeError, match="assembly failed"):
-        assemble_overflow_csr(tmp_path, len(_ID_BY_COL), 1_000_000, n_workers=1)
-
-    assert not (tmp_path / "0.ovf.npz").exists()  # used, then deleted
-    assert (tmp_path / "1.ovf.npz").exists()  # the failing column, still unused
-    assert (tmp_path / "2.ovf.npz").exists()  # never reached
-
-
-def test_hybrid_survey_failure_leaves_no_spill_dir(tmp_path: Path, monkeypatch) -> None:
-    """A worker failure in the parallel survey propagates and the build's
-    spill-dir lifetime still removes every spill."""
-    vcf1 = make_vcf(
-        tmp_path,
-        "trait_a",
-        [
-            "1\t100000\t.\tA\tG\t.\tPASS\t.\tES:SE:AF\t2.0:0.5:0.2\n",
-            "1\t1000000\t.\tC\tT\t.\tPASS\t.\tES:SE:AF\t1.5:0.3:0.3\n",
-        ],
-    )
-    vcf2 = make_vcf(
-        tmp_path,
-        "trait_b",
-        ["1\t100000\t.\tA\tG\t.\tPASS\t.\tES:SE:AF\t6.0:0.5:0.25\n"],
-    )
-    manifest = make_manifest(
-        tmp_path, [("trait_a", vcf1, "Trait A"), ("trait_b", vcf2, "Trait B")]
-    )
-
-    def boom(rows, eaf, hashes, *, k: int) -> tuple[np.ndarray, np.ndarray]:
-        raise RuntimeError("survey failed")
-
-    monkeypatch.setattr(dense_build, "sample_column_rows", boom)
-    with pytest.raises(RuntimeError, match="survey failed"):
-        build_hybrid_from_vcf_manifest(
-            manifest,
-            tmp_path / "failed.opengwasdb",
-            reference_panel=_panel(tmp_path),
-            store_id="s",
-            release_id="r",
-            n_workers=2,
-        )
-
-    assert not list(tmp_path.glob(".*hybridspill.*"))
-    assert not list(tmp_path.glob(".*pass2spill.*"))

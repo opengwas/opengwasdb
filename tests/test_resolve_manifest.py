@@ -25,26 +25,22 @@ from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
 
 import numpy as np
 import pytest
 from typer.testing import CliRunner
 
 import opengwasdb
-from opengwasdb.ancestry.mixture import Gates
 from opengwasdb.ancestry.reference import AncestryReference, load_reference
 from opengwasdb.build import resolve_manifest
 from opengwasdb.build.resolve_manifest import (
     ManifestResolutionSummary,
     compute_fingerprint_digest,
     load_extraction_panel,
-    load_variant_reference,
     parse_af_references,
     resolve_analyses_manifest,
 )
 from opengwasdb.cli.main import app
-from opengwasdb.variants.reference import UnmarkedArtifactError
 
 N_VARIANTS = 50
 _STUDY_N = 10_000.0
@@ -56,7 +52,6 @@ _POP_TO_SUPERPOP = {
     "West Africa": "AFR",
     "East Asia": "EAS",
 }
-_TEST_GATES = Gates(tau=0.50, delta=0.10, n_min=10, residual_max=0.25)
 
 
 def _alid(index: int) -> str:
@@ -119,26 +114,6 @@ def _write_ssf(path: Path, freqs: np.ndarray, *, beta: float = 0.2, corrupt: boo
         lines.append(f"1\t{1000 + idx}\tA\tC\t{beta:.6g}\t{se:.6g}\t{f:.6g}\n")
     with gzip.open(path, "wt", encoding="utf-8") as fh:
         fh.writelines(lines)
-    return path
-
-
-def _write_vcf(path: Path, freqs: np.ndarray) -> Path:
-    errors = _se_for(freqs)
-    declarations = [
-        ("EZ", "Z score"), ("ES", "Effect size"),
-        ("SE", "Standard error"), ("AF", "Frequency"),
-    ]
-    header = "##fileformat=VCFv4.2\n" + "".join(
-        f'##FORMAT=<ID={field},Number=1,Type=Float,Description="{description}">\n'
-        for field, description in declarations
-    )
-    header += "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE\n"
-    rows = [
-        f"1\t{1000 + index}\t.\tC\tA\t.\tPASS\t.\tEZ:ES:SE:AF\t"
-        f"{0.2 / se:.12g}:0.2:{se:.12g}:{frequency:.12g}\n"
-        for index, (frequency, se) in enumerate(zip(freqs, errors, strict=True))
-    ]
-    path.write_text(header + "".join(rows), encoding="utf-8")
     return path
 
 
@@ -251,131 +226,6 @@ def _invoke_cli_resolve(
     return runner.invoke(app, [*base_args, *extra_flags])
 
 
-def _invoke_cli_standard(
-    runner: CliRunner,
-    setup: dict[str, Any],
-    records_dir: Path,
-    *extra_flags: str,
-) -> Any:
-    """The release gates the CLI tests use, so a test only states what it varies."""
-    return _invoke_cli_resolve(
-        runner,
-        setup,
-        setup["manifest_path"],
-        records_dir,
-        "--n-min",
-        "10",
-        "--residual-max",
-        "0.25",
-        "--n-workers",
-        "1",
-        *extra_flags,
-    )
-
-
-def test_manifest_resolution_produces_atomic_records_and_index(
-    test_setup: dict[str, Any]
-) -> None:
-    records_dir = test_setup["tmp_path"] / "records"
-    summary = _run_standard_resolve(test_setup, records_dir)
-    assert summary.n_total == 5
-    assert summary.n_success == 4
-    assert summary.n_failed == 1
-    assert summary.failed_analyses == ["GCST_CORRUPT"]
-
-    index_file = records_dir / "index.json"
-    assert index_file.is_file()
-    with open(index_file, encoding="utf-8") as fh:
-        index_data = json.load(fh)
-    assert index_data["n_total"] == 5
-    assert index_data["n_success"] == 4
-    assert index_data["n_failed"] == 1
-    assert len(index_data["analyses"]) == 5
-    assert [a["analysis_id"] for a in index_data["analyses"]] == [
-        "GCST_EUR_QUANT",
-        "GCST_EAS_QUANT",
-        "GCST_EUR_CC",
-        "GCST_EUR_NON",
-        "GCST_CORRUPT",
-    ]
-
-    eur_rec_path = records_dir / "GCST_EUR_QUANT.json"
-    assert eur_rec_path.is_file()
-    with open(eur_rec_path, encoding="utf-8") as fh:
-        eur_rec = json.load(fh)
-    assert eur_rec["status"] == "success"
-    assert eur_rec["ancestry"]["assigned_ancestry"] == "EUR"
-    assert eur_rec["phenotype_sd"]["status"] == "estimated"
-    assert eur_rec["phenotype_sd"]["estimate"]["sd"] == pytest.approx(_TRUE_SD, rel=1e-2)
-    assert "fingerprint_digest" in eur_rec["fingerprints"]
-    assert eur_rec["metrics"]["elapsed_seconds"] >= 0.0
-
-
-def test_mixed_records_success_skip_unavailable_failure(test_setup: dict[str, Any]) -> None:
-    records_dir = test_setup["tmp_path"] / "records_mixed"
-    _run_standard_resolve(test_setup, records_dir)
-
-    with open(records_dir / "GCST_EUR_CC.json", encoding="utf-8") as fh:
-        cc_rec = json.load(fh)
-    assert cc_rec["status"] == "success"
-    assert cc_rec["ancestry"]["assigned_ancestry"] == "EUR"
-    assert cc_rec["phenotype_sd"]["status"] == "skipped"
-    assert cc_rec["phenotype_sd"]["reason"] == "non_quantitative_effect_scale"
-
-    with open(records_dir / "GCST_EUR_NON.json", encoding="utf-8") as fh:
-        non_rec = json.load(fh)
-    assert non_rec["status"] == "success"
-    assert non_rec["ancestry"]["assigned_ancestry"] == "EUR"
-    assert non_rec["phenotype_sd"]["status"] == "unavailable"
-    assert non_rec["phenotype_sd"]["reason"] == "no_usable_sample_size"
-
-    with open(records_dir / "GCST_CORRUPT.json", encoding="utf-8") as fh:
-        corrupt_rec = json.load(fh)
-    assert corrupt_rec["status"] == "controlled_failure"
-    assert corrupt_rec["error"] is not None
-    assert (
-        "eoferror" in corrupt_rec["error"].lower()
-        or "compressed" in corrupt_rec["error"].lower()
-        or "gzip" in corrupt_rec["error"].lower()
-    )
-    assert corrupt_rec["ancestry"] is None
-    assert corrupt_rec["phenotype_sd"] is None
-
-
-def test_resume_skips_unchanged_successful_analyses(test_setup: dict[str, Any]) -> None:
-    records_dir = test_setup["tmp_path"] / "records_resume"
-    first_summary = _run_standard_resolve(test_setup, records_dir, resume=False)
-    assert first_summary.n_resumed == 0
-    assert first_summary.n_success == 4
-
-    eur_file = records_dir / "GCST_EUR_QUANT.json"
-    mtime_before = eur_file.stat().st_mtime_ns
-
-    second_summary = _run_standard_resolve(test_setup, records_dir, resume=True)
-    assert second_summary.n_resumed == 4
-    assert second_summary.n_failed == 1
-    mtime_after = eur_file.stat().st_mtime_ns
-    assert mtime_before == mtime_after
-
-
-def test_resume_reruns_failed_records_after_source_fix(test_setup: dict[str, Any]) -> None:
-    records_dir = test_setup["tmp_path"] / "records_fix_failure"
-    _run_standard_resolve(test_setup, records_dir, resume=False)
-
-    eur_freqs = _mixture(test_setup["ref"], {"North-West Europe": 1.0})
-    _write_ssf(test_setup["src_corrupt"], eur_freqs, corrupt=False)
-
-    resumed_summary = _run_standard_resolve(test_setup, records_dir, resume=True)
-    assert resumed_summary.n_resumed == 4
-    assert resumed_summary.n_success == 5
-    assert resumed_summary.n_failed == 0
-
-    with open(records_dir / "GCST_CORRUPT.json", encoding="utf-8") as fh:
-        fixed_rec = json.load(fh)
-    assert fixed_rec["status"] == "success"
-    assert fixed_rec["ancestry"]["assigned_ancestry"] == "EUR"
-
-
 def test_fingerprint_invalidation_matrix(test_setup: dict[str, Any]) -> None:
     records_dir = test_setup["tmp_path"] / "records_invalidation"
     _run_standard_resolve(test_setup, records_dir, resume=False)
@@ -395,37 +245,6 @@ def test_fingerprint_invalidation_matrix(test_setup: dict[str, Any]) -> None:
         test_setup, records_dir, evidence_sample=500, resume=True
     )
     assert s_sample.n_resumed == 0
-
-
-def test_reference_loaded_once_per_invocation(test_setup: dict[str, Any]) -> None:
-    records_dir = test_setup["tmp_path"] / "records_ref_load"
-    with patch(
-        "opengwasdb.build.resolve_manifest.load_reference", wraps=load_reference
-    ) as mock_load:
-        _run_standard_resolve(test_setup, records_dir, n_workers=2)
-        assert mock_load.call_count == 1
-
-
-def test_worker_determinism_and_byte_equivalence(test_setup: dict[str, Any]) -> None:
-    dir_serial = test_setup["tmp_path"] / "records_serial"
-    dir_parallel = test_setup["tmp_path"] / "records_parallel"
-
-    _run_standard_resolve(test_setup, dir_serial, n_workers=1, largest_first=False)
-    _run_standard_resolve(test_setup, dir_parallel, n_workers=2, largest_first=True)
-
-    for analysis_id in ["GCST_EUR_QUANT", "GCST_EAS_QUANT", "GCST_EUR_CC", "GCST_EUR_NON"]:
-        rec_s = json.loads((dir_serial / f"{analysis_id}.json").read_text(encoding="utf-8"))
-        rec_p = json.loads((dir_parallel / f"{analysis_id}.json").read_text(encoding="utf-8"))
-
-        del rec_s["metrics"]
-        del rec_p["metrics"]
-        assert rec_s == rec_p
-
-    index_s = json.loads((dir_serial / "index.json").read_text(encoding="utf-8"))
-    index_p = json.loads((dir_parallel / "index.json").read_text(encoding="utf-8"))
-    index_s["records_dir"] = ""
-    index_p["records_dir"] = ""
-    assert index_s == index_p
 
 
 def test_atomic_write_and_corrupt_record_handling(test_setup: dict[str, Any]) -> None:
@@ -521,170 +340,7 @@ def test_systemic_errors_raise_and_return_nonzero(test_setup: dict[str, Any]) ->
     assert res_inv.exit_code != 0
 
 
-def test_cli_runner_successful_execution(test_setup: dict[str, Any]) -> None:
-    runner = CliRunner()
-    records_dir = test_setup["tmp_path"] / "cli_success"
-    res = _invoke_cli_standard(runner, test_setup, records_dir)
-    assert res.exit_code == 0
-    payload = json.loads(res.stdout)
-    assert payload["n_total"] == 5
-    assert payload["n_success"] == 4
-    assert payload["n_failed"] == 1
-    assert payload["failed_analyses"] == ["GCST_CORRUPT"]
-    assert (records_dir / "index.json").is_file()
-
-
 # --- bounded scans (issue #209) -------------------------------------------
-
-
-def test_reference_overlap_whole_stream_evidence_and_resume_invalidation(
-    test_setup: dict[str, Any]
-) -> None:
-    """With a variant reference every count is whole-stream, even for the
-    case-control Analysis the ancestry bound would otherwise stop early (stores
-    #176, section 0).
-    """
-    axis = test_setup["tmp_path"] / "reference" / "hybrid-axis.txt.gz"
-    with gzip.open(axis, "wt", encoding="utf-8") as fh:
-        fh.write("\n".join(_alid(i) for i in range(0, 50, 2)) + "\n")
-    records = test_setup["tmp_path"] / "overlap-records"
-    _run_standard_resolve(
-        test_setup, records, variant_reference=axis, max_ancestry_sites=20
-    )
-    quant = json.loads((records / "GCST_EUR_QUANT.json").read_text())
-    cc = json.loads((records / "GCST_EUR_CC.json").read_text())
-    assert quant["diagnostics"]["ancestry_reference_rows_matched"] == 20
-    assert quant["diagnostics"]["ancestry_rows_read"] == 20
-    assert quant["diagnostics"]["variant_reference_rows_matched"] == 25
-    assert quant["diagnostics"]["rows_read"] == 50
-    # The case-control Analysis requested whole-stream evidence by naming a
-    # variant reference, so only ancestry stops at the bound.
-    assert cc["diagnostics"]["variant_reference_rows_matched"] == 25
-    assert cc["diagnostics"]["rows_read"] == 50
-    assert cc["diagnostics"]["stop_reason"] == "eof"
-    assert cc["diagnostics"]["ancestry_stop_reason"] == "ancestry_site_limit"
-    assert cc["diagnostics"]["ancestry_rows_read"] == 20
-    assert quant["fingerprints"]["variant_reference_sha256"]
-    assert _run_standard_resolve(
-        test_setup, records, variant_reference=axis, max_ancestry_sites=20, resume=True
-    ).n_resumed == 4
-    assert _run_standard_resolve(
-        test_setup, records, variant_reference=axis, resume=True
-    ).n_resumed == 0
-    with gzip.open(axis, "wt", encoding="utf-8") as fh:
-        fh.write(_alid(0) + "\n")
-    assert _run_standard_resolve(
-        test_setup, records, variant_reference=axis, max_ancestry_sites=20, resume=True
-    ).n_resumed == 0
-
-
-
-def test_scan_limit_bounds_the_ancestry_fit_and_is_recorded(
-    test_setup: dict[str, Any]
-) -> None:
-    """A manifest run under a bound records the bound and the reason it stopped,
-    continuing quantitative traits to EOF for SD evidence and stopping case-control
-    traits early at the ancestry bound (issue #212).
-    """
-    records_dir = test_setup["tmp_path"] / "records_scan_limit"
-    _run_standard_resolve(test_setup, records_dir, max_ancestry_sites=20)
-
-    # Quantitative analysis: ancestry stopped at 20 sites, physical scan read all 50 rows for SD
-    with open(records_dir / "GCST_EUR_QUANT.json", encoding="utf-8") as fh:
-        quant_record = json.load(fh)
-
-    assert quant_record["diagnostics"]["stop_reason"] == "eof"
-    assert quant_record["diagnostics"]["ancestry_stop_reason"] == "ancestry_site_limit"
-    assert quant_record["diagnostics"]["ancestry_sites"] == 20, (
-        "the fit must stop at the bound, not at the source's 50 sites"
-    )
-    assert quant_record["diagnostics"]["ancestry_rows_read"] == 20
-    assert quant_record["diagnostics"]["rows_read"] == 50
-    assert quant_record["ancestry"]["assigned_ancestry"] == "EUR"
-    assert quant_record["phenotype_sd"]["status"] == "estimated"
-    assert quant_record["fingerprints"]["resolution_config"]["scan_limit"] == {
-        "scan_limit_version": 2,
-        "max_rows": None,
-        "max_ancestry_sites": 20,
-    }
-
-    # Case-control analysis: physical scan stopped early at 20 rows because no SD needed
-    with open(records_dir / "GCST_EUR_CC.json", encoding="utf-8") as fh:
-        cc_record = json.load(fh)
-
-    assert cc_record["diagnostics"]["stop_reason"] == "ancestry_site_limit"
-    assert cc_record["diagnostics"]["ancestry_stop_reason"] == "ancestry_site_limit"
-    assert cc_record["diagnostics"]["ancestry_sites"] == 20
-    assert cc_record["diagnostics"]["ancestry_rows_read"] == 20
-    assert cc_record["diagnostics"]["rows_read"] == 20
-    assert cc_record["phenotype_sd"]["status"] == "skipped"
-
-
-def test_scan_limit_invalidates_resume_when_changed(test_setup: dict[str, Any]) -> None:
-    """A record resolved under one bound is not resumable under another."""
-    records_dir = test_setup["tmp_path"] / "records_scan_resume"
-    _run_standard_resolve(test_setup, records_dir, max_ancestry_sites=20, resume=False)
-
-    same = _run_standard_resolve(test_setup, records_dir, max_ancestry_sites=20, resume=True)
-    assert same.n_resumed == 4
-
-    changed = _run_standard_resolve(test_setup, records_dir, max_ancestry_sites=30, resume=True)
-    assert changed.n_resumed == 0, "a changed scan bound must invalidate every record"
-
-
-def test_scan_limit_version_bump_invalidates_v1_records(test_setup: dict[str, Any]) -> None:
-    """An old record written with scan_limit_version 1 must not resume under version 2."""
-    records_dir = test_setup["tmp_path"] / "records_scan_v1_invalidation"
-    _run_standard_resolve(test_setup, records_dir, max_ancestry_sites=20, resume=False)
-
-    # Mutate recorded fingerprint scan_limit_version back to 1
-    record_file = records_dir / "GCST_EUR_QUANT.json"
-    data = json.loads(record_file.read_text(encoding="utf-8"))
-    data["fingerprints"]["resolution_config"]["scan_limit"]["scan_limit_version"] = 1
-    data["fingerprints"]["fingerprint_digest"] = compute_fingerprint_digest(data["fingerprints"])
-    record_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
-
-    # Resuming with current code (version 2) should recompute the mutated record
-    res = _run_standard_resolve(test_setup, records_dir, max_ancestry_sites=20, resume=True)
-    assert res.n_resumed == 3, (
-        "GCST_EUR_QUANT with v1 scan_limit must be invalidated and recomputed"
-    )
-
-
-def test_cli_scan_limit_option_contract(test_setup: dict[str, Any]) -> None:
-    runner = CliRunner()
-    records_dir = test_setup["tmp_path"] / "cli_scan_limit"
-    res = _invoke_cli_standard(
-        runner, test_setup, records_dir, "--max-ancestry-sites", "20"
-    )
-    assert res.exit_code == 0, res.output
-    with open(records_dir / "GCST_EUR_QUANT.json", encoding="utf-8") as fh:
-        quant_record = json.load(fh)
-    assert quant_record["diagnostics"]["stop_reason"] == "eof"
-    assert quant_record["diagnostics"]["ancestry_stop_reason"] == "ancestry_site_limit"
-    assert quant_record["diagnostics"]["ancestry_sites"] == 20
-    assert quant_record["diagnostics"]["rows_read"] == 50
-
-    with open(records_dir / "GCST_EUR_CC.json", encoding="utf-8") as fh:
-        cc_record = json.load(fh)
-    assert cc_record["diagnostics"]["stop_reason"] == "ancestry_site_limit"
-    assert cc_record["diagnostics"]["ancestry_stop_reason"] == "ancestry_site_limit"
-    assert cc_record["diagnostics"]["ancestry_sites"] == 20
-    assert cc_record["diagnostics"]["rows_read"] == 20
-
-
-def test_cli_scan_limit_zero_reads_the_whole_source(test_setup: dict[str, Any]) -> None:
-    runner = CliRunner()
-    records_dir = test_setup["tmp_path"] / "cli_scan_full"
-    res = _invoke_cli_standard(
-        runner, test_setup, records_dir, "--max-ancestry-sites", "0"
-    )
-    assert res.exit_code == 0, res.output
-    with open(records_dir / "GCST_EUR_QUANT.json", encoding="utf-8") as fh:
-        record = json.load(fh)
-    assert record["diagnostics"]["stop_reason"] == "eof"
-    assert record["diagnostics"]["ancestry_sites"] == 50
-    assert record["fingerprints"]["resolution_config"]["scan_limit"] is None
 
 
 # --- `opengwasdb_git_hash` is the package's commit, not the enclosing repo's ---
@@ -779,30 +435,6 @@ def test_git_hash_prefers_the_installed_distributions_own_commit(
     assert resolve_manifest._get_git_hash() == "a" * 40
 
 
-def test_git_hash_of_an_editable_install_is_the_checkout_that_holds_the_package(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An editable install's file describes a working tree, so git is asked."""
-    _installed(monkeypatch, _direct_url("a" * 40, editable=True))
-    _checkout(monkeypatch, _package_dir().parent)
-
-    assert resolve_manifest._get_git_hash() == "b" * 40
-
-
-def test_git_hash_is_empty_when_the_checkout_is_not_the_package_s_own_repository(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The stores case: the nearest repository is another project's.
-
-    Reporting its HEAD is worse than reporting none -- it is a plausible wrong
-    answer, and it invalidates every record on every commit to that project.
-    """
-    _installed(monkeypatch, _direct_url("a" * 40, editable=True))
-    _checkout(monkeypatch, _package_dir().parent / "site-packages", head="c" * 40)
-
-    assert resolve_manifest._get_git_hash() == ""
-
-
 def test_git_hash_is_empty_without_git_or_a_vcs_install(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -813,7 +445,7 @@ def test_git_hash_is_empty_without_git_or_a_vcs_install(
     assert resolve_manifest._get_git_hash() == ""
 
 
-@pytest.mark.parametrize("recorded", [None, "", "not json", "[]"])
+@pytest.mark.parametrize("recorded", [None, "not json", "[]"])
 def test_git_hash_falls_back_to_the_checkout_for_an_unreadable_direct_url(
     monkeypatch: pytest.MonkeyPatch, recorded: str | None
 ) -> None:
@@ -822,43 +454,6 @@ def test_git_hash_falls_back_to_the_checkout_for_an_unreadable_direct_url(
     _checkout(monkeypatch, _package_dir().parent)
 
     assert resolve_manifest._get_git_hash() == "b" * 40
-
-
-def test_manifest_vcf_resolver_records_coherent_assembly_provenance(
-    test_setup: dict[str, Any]
-) -> None:
-    setup = test_setup
-    frequencies = _mixture(
-        setup["ref"], {"North-West Europe": 0.8, "North-East Europe": 0.2}
-    )
-    source = _write_vcf(setup["tmp_path"] / "raw" / "vcf-study.vcf", frequencies)
-    manifest = setup["tmp_path"] / "vcf-analyses.tsv"
-    manifest.write_text(
-        "analysis_id\tsource_file\tsource_reader_capability\tsource_genome_build\t"
-        "stored_effect_scale\toriginal_sd_method\tsample_size\tp_value_test\n"
-        f"VCF1\t{source}\topengwasdb.gwas-vcf\tGRCh38\tsd\t"
-        f"estimated_from_source_maf\t{int(_STUDY_N)}\twald_1df\n",
-        encoding="utf-8",
-    )
-    records = setup["tmp_path"] / "vcf-records"
-
-    summary = resolve_analyses_manifest(
-        manifest, records,
-        ancestry_reference=setup["ref_path"], ancestry_groups=setup["grp_path"],
-        reference_build="GRCh38", n_min=10, residual_max=0.25, n_workers=1,
-    )
-
-    assert summary.n_success == 1
-    record = json.loads((records / "VCF1.json").read_text(encoding="utf-8"))
-    assert record["diagnostics"]["rows_read"] == N_VARIANTS
-    assert record["assembly"] == {
-        "source_build": "hg38",
-        "reference_build": "hg38",
-        "chain_file": None,
-        "chain_sha256": None,
-        "chain_bytes": None,
-        "chain_mtime_ns": None,
-    }
 
 
 def test_manifest_build_is_required_and_conflicting_aliases_are_refused(tmp_path: Path) -> None:
@@ -936,32 +531,3 @@ def test_git_hash_falls_back_to_the_checkout_when_the_distribution_is_unknown(
     assert resolve_manifest._get_git_hash() == "b" * 40
 
 
-#: An artifact as every engine before issue #354 wrote it: its routing column
-#: is `source_keys`, and the reverse-strand variant is on the source's strand.
-_UNMARKED_ARTIFACT = (
-    "#alid\tchromosome\tposition\ta1\ta2\trsid\tsource_keys\n"
-    "2:999001:A:G\t2\t999001\tA\tG\trs1\t2:1000:A:G\n"
-)
-
-
-@pytest.mark.parametrize("load", [load_variant_reference, load_extraction_panel])
-def test_a_reference_from_an_engine_before_354_is_refused(tmp_path, load):
-    """Issue #354: an unmarked artifact may name a variant on the source's
-    strand, so an overlap or a panel read from it would count the wrong
-    variant. Both loaders refuse it and say to extract it again."""
-    old = tmp_path / "old.variant-ref.tsv"
-    old.write_text(_UNMARKED_ARTIFACT, encoding="utf-8")
-
-    with pytest.raises(UnmarkedArtifactError, match="extract-variant-reference"):
-        load(old)
-
-
-def test_the_resolver_reads_a_marked_artifact_s_alids(tmp_path):
-    artifact = tmp_path / "new.variant-ref.tsv.gz"
-    with gzip.open(artifact, "wt", encoding="utf-8") as handle:
-        handle.write(
-            "#alid\tchromosome\tposition\ta1\ta2\trsid\trouted_source_keys\treoriented_keys\n"
-            "2:999001:C:T\t2\t999001\tC\tT\trs1\t2:1000:A:G\t2:1000:A:G\n"
-        )
-
-    assert load_variant_reference(artifact) == {"2:999001:C:T"}

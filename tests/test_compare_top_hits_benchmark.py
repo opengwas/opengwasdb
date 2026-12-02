@@ -1,14 +1,14 @@
-"""The recovered #312 harness compares arrays, attributes and all three column bands."""
+"""The recovered #312 harness reports two top-hit indexes as different when one value differs.
+
+The full-size comparison is re-run, not unit-tested (owner ruling, 1 Dec 2026).
+"""
 
 from __future__ import annotations
 
-import hashlib
 import json
-from pathlib import Path
 from shutil import copytree
 
 import numpy as np
-import pytest
 import zarr
 from dense_sources import write_release_manifest
 
@@ -39,80 +39,17 @@ def _index_store(path):
     return path
 
 
-def _bytes(path):
-    return {
-        str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in path.rglob("*")
-        if p.is_file()
-    }
-
-
-def test_read_only_harness_reproduces_attributes_arrays_and_three_band_counts(tmp_path):
+def test_harness_fails_when_one_tier_value_differs(tmp_path):
+    """A harness that called two different indexes identical would publish a false proof."""
     inline = _index_store(tmp_path / "inline")
     standalone = copytree(inline, tmp_path / "standalone")
-    before = (_bytes(inline), _bytes(standalone))
     output = tmp_path / "proof.json"
-    args = [str(inline), str(standalone), "--output", str(output)]
+    assert main([str(inline), str(standalone), "--output", str(output)]) == 0
+    assert json.loads(output.read_text())["identical"]
 
-    assert main(args) == 0
-
-    report = json.loads(output.read_text())
-    assert report["identical"] and report["group_attrs_equal"]
-    assert report["n_arrays"] == {"inline": 24, "standalone": 24}
-    assert report["arrays_differing"] == []
-    assert report["generator"] == "benchmarks/compare_top_hits.py"
-    assert report["argv"] == args
-    assert len(report["tiers"]) == 3
-    for tier in report["tiers"].values():
-        assert tier["hits"] == 3
-        assert tier["hits_by_column_band"] == [1, 1, 1]
-        assert tier["attrs_equal"]
-    assert before == (_bytes(inline), _bytes(standalone))
-
-
-@pytest.mark.parametrize("change", ["array", "group", "tier", "extra_tier"])
-def test_harness_fails_for_each_kind_of_index_difference(tmp_path, change):
-    inline = _index_store(tmp_path / "inline")
-    standalone = copytree(inline, tmp_path / "standalone")
-    root = zarr.open_group(standalone / "data.zarr", mode="r+")
-    if change == "array":
-        root["top_hits/p_5e_04/z"][0] = 9.0
-    elif change == "group":
-        root["top_hits"].attrs["thresholds"] = [5e-8]
-    elif change == "tier":
-        root["top_hits/p_5e_04"].attrs["order"] = "variant_index,analysis_index"
-    else:
-        root["top_hits"].create_group("extra_empty_tier")
-    output = tmp_path / "proof.json"
+    zarr.open_group(standalone / "data.zarr", mode="r+")["top_hits/p_5e_04/z"][0] = 9.0
 
     assert main([str(inline), str(standalone), "--output", str(output)]) == 1
-    assert not json.loads(output.read_text())["identical"]
-
-
-def test_full_size_evidence_identifies_the_recovered_harness_and_exact_invocation():
-    repo = Path(__file__).resolve().parents[1]
-    evidence = repo / "docs/benchmark-output/epic307_322"
-    original = evidence / "top-hits-comparison.json"
-    provenance_path = evidence / "top-hits-comparison-provenance.json"
-    provenance = json.loads(provenance_path.read_text())
-    harness = repo / provenance["committed_harness"]["path"]
-    harness_sha = hashlib.sha256(harness.read_bytes()).hexdigest()
-    artifact_sha = hashlib.sha256(original.read_bytes()).hexdigest()
-    assert harness_sha == provenance["committed_harness"]["sha256"]
-    assert artifact_sha == provenance["original_artifact"]["sha256"]
-    report = json.loads(original.read_text())
-    args = provenance["reproduction_argv"]
-    assert args[:6] == [
-        "pixi", "run", "-e", "dev", "python", "benchmarks/compare_top_hits.py"
-    ]
-    assert args[6:8] == [report["inline"], report["standalone"]]
-    assert args[8] == "--output"
-    assert not any(Path(args[9]).is_relative_to(Path(report[side]))
-                   for side in ("inline", "standalone"))
-
-
-def test_a_comparison_report_cannot_be_written_inside_either_input_store(tmp_path):
-    inline = _index_store(tmp_path / "inline")
-    standalone = copytree(inline, tmp_path / "standalone")
-    with pytest.raises(SystemExit, match="outside both input Stores"):
-        main([str(inline), str(standalone), "--output", str(standalone / "proof.json")])
+    report = json.loads(output.read_text())
+    assert not report["identical"]
+    assert report["arrays_differing"]

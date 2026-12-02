@@ -53,9 +53,11 @@ def convert(tmp_path: Path, rows: list[tuple[int, list[str]]]) -> Path:
     return out
 
 
+
 def pvar(out: Path) -> list[list[str]]:
     lines = Path(f"{out}.pvar").read_text().splitlines()
     return [line.split("\t")[:3] for line in lines if not line.startswith("#")]
+
 
 
 def exported(out: Path, tmp_path: Path) -> dict[str, list[str]]:
@@ -84,8 +86,10 @@ def exported(out: Path, tmp_path: Path) -> dict[str, list[str]]:
     return {row.split("\t")[1]: row.split("\t")[6:] for row in rows}
 
 
+
 def drops(out: Path) -> dict[str, object]:
     return dict(json.loads(x_drops_record(Path(f"{out}.pgen")).read_text()))
+
 
 
 def test_x_drops_a_male_s_non_par_heterozygote_and_keeps_everything_else(tmp_path: Path) -> None:
@@ -135,6 +139,7 @@ def test_x_drops_a_male_s_non_par_heterozygote_and_keeps_everything_else(tmp_pat
     }
 
 
+
 def test_no_male_heterozygote_records_zero_and_only_its_own_files_are_removed(
     tmp_path: Path,
 ) -> None:
@@ -149,6 +154,7 @@ def test_no_male_heterozygote_records_zero_and_only_its_own_files_are_removed(
         "chrX.x-male-het.json",
         "chrX.x4.qc",
     ], "the conversion's intermediate files are removed"
+
 
 
 def test_repeated_ids_are_compared_by_record_and_an_ambiguous_drop_is_refused(

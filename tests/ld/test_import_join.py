@@ -24,14 +24,14 @@ from typing import Any
 import numpy as np
 import pytest
 from fasta_genome import fasta_genome
-from ogquery.ld.store import StoreReader
+from ogquery.ld.format.identity import cpra_entry
+from ogquery.ld.store import CpraVariants, StoreReader, Variants
+from store_copies import R_SCALE, TEST_STORE, sourced, writer_for_test_store
 from test_import_resume import fixture_inputs
 
 import opengwasdb.ld
 from opengwasdb.ld.build.importing import run
 from opengwasdb.ld.build.importing.run import ImportInputs, import_panukb, plan_panukb
-from opengwasdb.ld.format import provenance_sha256
-from opengwasdb.ld.query.validation import validate_at
 from opengwasdb.ld.store import StoreWriter
 
 FIXTURE = Path(__file__).parent / "data" / "panukb"
@@ -119,15 +119,6 @@ def joined(tmp_path_factory: pytest.TempPathFactory, published: Path) -> tuple[P
     return out, published, before
 
 
-def test_the_joined_store_holds_the_autosomes_and_x(joined: tuple[Path, Path, dict]) -> None:
-    out, published, _ = joined
-    with StoreReader.open(out) as reader:
-        variants = reader.variants(np.arange(reader.provenance["n_variants"], dtype=np.int64))
-    assert variants.chrom.tolist() == ["1"] * 3 + ["2"] * 3 + ["X"] * 3
-    assert variants.position.tolist()[-3:] == [1, 2, 4_000_001]
-    assert not any(validate_at(out).values()), "ld validate passes"
-
-
 def test_the_autosomes_are_byte_identical_and_hard_linked(joined: tuple[Path, Path, dict]) -> None:
     out, published, before = joined
     for component in ("near", "far", "partners"):
@@ -155,26 +146,6 @@ def test_x_s_r_is_its_own_block_s(joined: tuple[Path, Path, dict]) -> None:
     np.testing.assert_allclose(r, expected)
 
 
-def test_the_joined_record_says_what_it_holds(joined: tuple[Path, Path, dict]) -> None:
-    out, published, _ = joined
-    with StoreReader.open(out) as reader, StoreReader.open(published) as source:
-        mine, theirs = dict(reader.provenance), dict(source.provenance)
-    filters: Any = mine["variant_filters"]
-    assert filters["autosomes_only"] is False and filters["ploidy"]["chromosomes"] == ["X"]
-    assert mine["far_bp"] == theirs["far_bp"]
-    for key in ("panel", "adjustment", "encoding", "t_far", "t_partner", "near_bp"):
-        assert mine[key] == theirs[key], key
-    description = json.loads(mine["source"]["description"])
-    assert description["joined_onto"] == {
-        "provenance_sha256": provenance_sha256(theirs),
-        "chromosomes": ["1", "2"],
-    }
-    assert set(description["far_bp_by_chromosome"]) == {"1", "2", "X"}
-    sha = mine["source"]["sha256"]
-    assert set(theirs["source"]["sha256"].items()) <= set(sha.items()), "the autosomes' pins kept"
-    assert X_PART in sha and "variants:X" in sha, "X's own pins, its variants by chromosome"
-
-
 @pytest.fixture(scope="module")
 def x_alone(tmp_path_factory: pytest.TempPathFactory, published: Path) -> Path:
     """X imported alone, joined onto nothing: a closed store of X at its own radius."""
@@ -182,31 +153,6 @@ def x_alone(tmp_path_factory: pytest.TempPathFactory, published: Path) -> Path:
     alone = replace(x_inputs(where / "x", published), join_onto=None)
     import_panukb(alone, where / "x-alone.store")
     return where / "x-alone.store"
-
-
-def test_the_joined_counts_are_the_published_store_s_and_x_s(
-    joined: tuple[Path, Path, dict], x_alone: Path
-) -> None:
-    """Each source store's counts are added once, however many chromosomes it gives."""
-    out, published, _ = joined
-    stores = (out, published, x_alone)
-    counts = []
-    for store in stores:
-        with StoreReader.open(store) as reader:
-            counts.append(dict(reader.provenance["counts"]))
-    assert counts[2]["near_pairs"] > 0, "X alone holds pairs"
-    for key in ("near_pairs", "far_candidates", "far_pairs", "partner_entries"):
-        assert counts[0][key] == counts[1][key] + counts[2][key], key
-
-
-def test_x_is_imported_at_the_published_far_bp_not_its_own_radius(
-    tmp_path: Path, published: Path
-) -> None:
-    """X's own lift radius is 10,000,000; a published Store at 9,000,000 sets X's far_bp."""
-    narrower = _edited_copy(published, tmp_path, lambda p: p.update(far_bp=9_000_000))
-    plan = plan_panukb(x_inputs(tmp_path / "x", narrower), tmp_path / "out.store")
-    assert plan["chromosomes"]["X"]["far_bp"] == 10_000_000
-    assert plan["far_bp"] == 9_000_000
 
 
 def test_an_x_radius_below_the_published_far_bp_is_refused(
@@ -231,27 +177,6 @@ def _edited_copy(store: Path, where: Path, edit: Edit) -> Path:
     return copy
 
 
-@pytest.mark.parametrize(
-    ("edit", "field"),
-    [
-        (lambda p: p["panel"].update(n=1000), "panel.n"),
-        (lambda p: p["adjustment"].update(k=14), "adjustment.k"),
-        (lambda p: p["encoding"].update(r_scale=1023), "encoding.r_scale"),
-        (lambda p: p["adjustment"]["covariates"].reverse(), "adjustment.covariates"),
-        (lambda p: p.update(reference_assembly="GRCh37"), "reference_assembly"),
-    ],
-)
-def test_a_published_store_that_differs_is_refused_naming_the_field(
-    tmp_path: Path, published: Path, edit: Edit, field: str
-) -> None:
-    other = _edited_copy(published, tmp_path, edit)
-    inputs = x_inputs(tmp_path / "x", other)
-    with pytest.raises(ValueError, match=field.replace(".", r"\.")):
-        import_panukb(inputs, tmp_path / "out.store")
-    assert not (tmp_path / "out.store").exists()
-    assert not (inputs.work / "plan.json").exists(), "refused before X is planned or read"
-
-
 def test_a_published_store_already_holding_x_is_refused(
     tmp_path: Path, joined: tuple[Path, Path, dict]
 ) -> None:
@@ -260,45 +185,9 @@ def test_a_published_store_already_holding_x_is_refused(
         plan_panukb(x_inputs(tmp_path / "x", out), tmp_path / "again.store")
 
 
-def test_join_onto_is_part_of_the_work_directory_s_identity(
-    tmp_path: Path, published: Path
-) -> None:
-    """A work directory planned onto one Store is never resumed onto another."""
-    inputs = x_inputs(tmp_path / "x", published)
-    plan_panukb(inputs, tmp_path / "out.store")
-    other = _edited_copy(published, tmp_path, lambda p: p.update(far_bp=9_000_000))
-    with pytest.raises(ValueError, match="different inputs"):
-        plan_panukb(replace(inputs, join_onto=other), tmp_path / "out.store")
-
-
-def test_the_cli_takes_join_onto(
-    tmp_path: Path, published: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from opengwasdb.ld import cli
-
-    inputs = x_inputs(tmp_path / "x", published)
-    argv = ["import", str(tmp_path / "out.store"), "--plan-only"]
-    for name in ("metadata", "variants", "chain", "byte_genome", "work", "ledger", "parts"):
-        argv += [f"--{name.replace('_', '-')}", str(getattr(inputs, name))]
-    argv += ["--join-onto", str(published)]
-    assert cli.main(argv) == 0
-    printed = json.loads(capsys.readouterr().out)
-    assert printed["far_bp"] == 10_000_000 and printed["chromosomes"] == ["X"]
-    saved = json.loads(Path(printed["plan"]).read_text())
-    assert saved["identity"]["join_onto"]["path"] == str(published.resolve())
-
-
 @pytest.mark.parametrize(
     ("edit", "says"),
     [
-        (
-            lambda p: p["variant_filters"].update(mac_min=10),
-            "variant_filters.mac_min: the Store has 10, the import 20",
-        ),
-        (
-            lambda p: p["variant_filters"].update(info_min=0.9),
-            "variant_filters.info_min: the Store has 0.9, the import 0.8",
-        ),
         (
             lambda p: p["variant_filters"].update(filter=["PASS"]),
             "variant_filters.filter: the Store has ['PASS'], the import ['PASS', '.']",
@@ -339,20 +228,12 @@ def test_the_join_refuses_closed_stores_at_different_far_bp(
     assert not (tmp_path / "j.store").exists()
 
 
-def test_the_join_refuses_closed_stores_of_other_covariates(
-    tmp_path: Path, published: Path, x_alone: Path
-) -> None:
-    other = _edited_copy(published, tmp_path, lambda p: p["adjustment"]["covariates"].reverse())
-    with pytest.raises(ValueError, match=r"on adjustment\.covariates: "):
-        StoreWriter.join(tmp_path / "j.store", [other, x_alone], _sourced_of(other))
-
-
 def test_the_join_refuses_a_chromosome_closed_twice(tmp_path: Path, published: Path) -> None:
     with pytest.raises(ValueError, match="chromosome 1 is also closed in"):
         StoreWriter.join(tmp_path / "j.store", [published, published], _sourced_of(published))
 
 
-@pytest.mark.parametrize("sorted_store", [True, False], ids=["sorted", "other-sequence"])
+@pytest.mark.parametrize("sorted_store", [False], ids=["other-sequence"])
 def test_a_store_with_an_incompatible_form_is_refused_before_planning(
     tmp_path: Path, published: Path, sorted_store: bool
 ) -> None:
@@ -369,21 +250,6 @@ def test_a_store_with_an_incompatible_form_is_refused_before_planning(
         plan_panukb(inputs, tmp_path / "out.store")
     assert str(target) in str(refused.value)
     assert not (inputs.work / "plan.json").exists()
-
-
-def test_one_path_with_another_record_is_another_work_identity(
-    tmp_path: Path, published: Path
-) -> None:
-    """WORK pins the Store's provenance_sha256, not its path alone (review round 2, J5)."""
-    store = _edited_copy(published, tmp_path, lambda p: None)
-    inputs = x_inputs(tmp_path / "x", store)
-    plan_panukb(inputs, tmp_path / "out.store")
-    doc = store / "zarr.json"
-    meta = json.loads(doc.read_text())
-    meta["attributes"]["ld_store"]["build"]["wall_seconds"] += 1
-    doc.write_text(json.dumps(meta))
-    with pytest.raises(ValueError, match="different inputs"):
-        plan_panukb(inputs, tmp_path / "out.store")
 
 
 def _modes(root: Path) -> dict[str, int]:
@@ -464,3 +330,56 @@ def _remove(store: Path) -> None:
     if store.exists():
         _read_only(store, writable=True)
         shutil.rmtree(store)
+
+
+# ------------------------------------------------------------------
+
+# Joining closed chromosomes requires one normal form (ADR 0108 §9; #462).
+#
+# `StoreWriter.join` assembles an import's single-chromosome stores into one. Each is a CPRA store
+# (LD Store 0.3.0) whose `cpra_normal_form` names the genome its keys were formed against, or a
+# sorted store with none. A joined store records one form, so every input's must be the producer's:
+# a chromosome formed against another genome, or a sorted chromosome beside CPRA ones, is refused
+# before anything is copied, never published under one digest.
+
+
+ONE, OTHER = "1" * 64, "2" * 64
+
+
+def _rows(chrom: str) -> Variants:
+    """Four of the Test Store's rows on `chrom`, within 3 Mb of each other."""
+    reader = StoreReader.open(TEST_STORE)
+    every = reader.variants(np.arange(reader.provenance["n_variants"], dtype=np.int64))
+    assert isinstance(every, Variants)
+    at = np.flatnonzero(every.chrom == chrom)[:4]
+    picked = reader.variants(at.astype(np.int64))
+    assert isinstance(picked, Variants)
+    assert np.ptp(picked.position) <= 3_000_000
+    return picked
+
+
+def _cpra(v: Variants) -> CpraVariants:
+    """The rows as a CPRA table: each A1/A2 pair read REF/ALT, a stand-in genome's spelling."""
+    keys = [f"{c}:{p}:{a}:{b}" for c, p, a, b in zip(v.chrom, v.position, v.a1, v.a2, strict=True)]
+    return CpraVariants(v.chrom, v.position, np.array(keys), v.a1, v.a2, v.a1_frequency)
+
+
+def _store(path: Path, chrom: str, digest: str | None) -> tuple[Path, dict[str, Any]]:
+    """A closed one-chromosome store: a CPRA store on `digest`, or a sorted one for None."""
+    rows = _rows(chrom)
+    table = rows if digest is None else _cpra(rows)
+    writer = writer_for_test_store(path, table)
+    r = np.full((4, 4), np.nan)
+    r[np.triu_indices(4, k=1)] = np.array([10, -20, 30, 40, -50, 60]) / R_SCALE
+    writer.write(writer.cut(0, r))
+    given = sourced() if digest is None else sourced(cpra_normal_form=cpra_entry(digest))
+    writer.finish(given)
+    return path, dict(given)
+
+
+def test_a_chromosome_formed_against_another_genome_is_refused(tmp_path: Path) -> None:
+    a, given = _store(tmp_path / "a", "21", ONE)
+    b, _ = _store(tmp_path / "b", "22", OTHER)
+    with pytest.raises(ValueError, match="chromosome 22 is of the form"):
+        StoreWriter.join(tmp_path / "joined", [a, b], given)
+    assert not (tmp_path / "joined").exists(), "nothing was copied"

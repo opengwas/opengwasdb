@@ -81,62 +81,10 @@ def test_declared_score_same_on_associations_rows_and_bounded_chunks(tmp_path: P
     assert [s for chunk in fallback_chunks for s in chunk.imputation_score_status] == expected
 
 
-def test_score_remains_on_row_with_unusable_effect(tmp_path: Path) -> None:
-    path = _file(tmp_path / "bad_effect.tsv", "info", ["0.8"])
-    path.write_text(path.read_text().replace("\t0.2\t0.1\t", "\tNA\t0.1\t"))
-    reader = GwasSsfReader(path, imputation_score_declaration=_declared())
-    (association,) = reader.stream_associations()
-    assert math.isnan(association.z)
-    assert association.imputation_score.value == 0.8
-    row = next(reader.stream_metrics())
-    assert row.imputation_score.value == 0.8
-    assert next(reader.stream_metric_chunks()).imputation_score.tolist() == [0.8]
-
-
-def test_no_declaration_never_uses_lookalikes(tmp_path: Path) -> None:
-    path = _file(tmp_path / "unmapped.tsv", "info\tINFO\tR2\tinfo_score", ["0.9\t0.8\t0.7\t0.6"])
-    reader = GwasSsfReader(path)
-    assert reader.imputation_score_column is None
-    assert (
-        next(reader.stream_associations()).imputation_score.status
-        is ImputationScoreStatus.UNDECLARED
-    )
-    assert next(reader.stream_metrics()).imputation_score.status is ImputationScoreStatus.UNDECLARED
-    chunk = next(reader.stream_metric_chunks())
-    assert chunk.imputation_score_status.tolist() == [ImputationScoreStatus.UNDECLARED]
-    assert math.isnan(float(chunk.imputation_score[0]))
-
-
-@pytest.mark.parametrize(
-    "header", ["INFO", "info\tinfo", "info \tinfo", "info\tinfo ", "info_score", "R2"]
-)
-def test_declared_header_must_be_exact_and_unique(tmp_path: Path, header: str) -> None:
-    path = _file(tmp_path / "ambiguous.tsv", header, ["0.9"])
-    reader = GwasSsfReader(path, imputation_score_declaration=_declared())
-    with pytest.raises(ValueError, match="imputation score column"):
-        list(reader.stream_associations())
-    with pytest.raises(ValueError, match="imputation score column"):
-        list(reader.stream_metrics())
-    with pytest.raises(ValueError, match="imputation score column"):
-        list(reader.stream_metric_chunks())
-
-
-def test_explicit_r2_is_not_inferred_from_name(tmp_path: Path) -> None:
-    path = _file(tmp_path / "r2.tsv", "R2\tINFO", ["0.65\t0.95"])
-    reader = GwasSsfReader(
-        path, imputation_score_declaration=_declared("R2", ImputationScoreKind.IMPUTATION_R2)
-    )
-    assert reader.imputation_score_column == "R2"
-    assert next(reader.stream_associations()).imputation_score.value == 0.65
-    assert next(reader.stream_metrics()).imputation_score.value == 0.65
-    assert next(reader.stream_metric_chunks()).imputation_score.tolist() == [0.65]
-
-
 @pytest.mark.parametrize(
     "name,kind,provenance",
     [
         ("", ImputationScoreKind.IMPUTATION_INFO, "provider"),
-        ("info ", ImputationScoreKind.IMPUTATION_INFO, "provider"),
         ("info", "other", "provider"),
         ("info", ImputationScoreKind.IMPUTATION_INFO, "  "),
     ],

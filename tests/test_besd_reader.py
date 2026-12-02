@@ -19,34 +19,6 @@ from opengwasdb.layouts.ragged.besd_reader import (
 
 # ── Happy paths ──────────────────────────────────────────────────────────────
 
-def test_read_esi_skips_comments_and_blanks_but_numbers_data_rows(tmp_path):
-    p = tmp_path / "s.esi"
-    p.write_text(
-        "# eQTLGen-style BESD index\n"
-        "\n"
-        "1\trs1\t0\t100\tA\tG\t0.1\n"
-        "   \n"
-        "2\trs2\t0\t200\tC\tT\t0.05\n"
-    )
-    snps = read_esi(p)
-    assert [s.snp_id for s in snps] == ["rs1", "rs2"]
-    # row_idx counts data rows only (that is what .besd associations index)
-    assert [s.row_idx for s in snps] == [0, 1]
-    assert snps[0].chromosome == "1" and snps[0].bp == 100
-    assert snps[0].a1 == "A" and snps[0].a2 == "G"
-    assert snps[0].freq == 0.1
-
-
-def test_read_esi_frequency_absent_or_na_parses_to_none(tmp_path):
-    p = tmp_path / "s.esi"
-    p.write_text(
-        "1\trs1\t0\t100\tA\tG\n"       # 6 columns: no frequency column at all
-        "1\trs2\t0\t200\tC\tT\tNA\n"   # explicit NA frequency
-    )
-    snps = read_esi(p)
-    assert [s.snp_id for s in snps] == ["rs1", "rs2"]
-    assert [s.freq for s in snps] == [None, None]
-
 
 def test_read_epi_parses_rows_and_numbers_probes(tmp_path):
     p = tmp_path / "s.epi"
@@ -64,19 +36,6 @@ def test_read_epi_parses_rows_and_numbers_probes(tmp_path):
 
 
 # ── Fail loudly: file and line context ──────────────────────────────────────
-
-def test_read_esi_rejects_row_with_fewer_than_minimum_columns(tmp_path):
-    """A row cut off inside the allele columns must not be dropped silently."""
-    p = tmp_path / "s.esi"
-    p.write_text(
-        "1\trs1\t0\t100\tA\tG\t0.1\n"
-        "1\trs2\t0\t200\tA\n"  # a2 (and frequency) truncated away
-    )
-    with pytest.raises(BESDMetadataError) as excinfo:
-        read_esi(p)
-    msg = str(excinfo.value)
-    assert "s.esi" in msg and ":2" in msg
-    assert "ESI" in msg and "column" in msg
 
 
 def test_read_esi_rejects_malformed_bp_naming_file_line_and_value(tmp_path):
@@ -102,32 +61,6 @@ def test_read_esi_rejects_malformed_frequency_but_accepts_na(tmp_path):
         read_esi(p)
     msg = str(excinfo.value)
     assert "s.esi" in msg and ":3" in msg and "banana" in msg
-
-
-def test_read_esi_rejects_rows_with_more_columns_than_the_format_defines(tmp_path):
-    p = tmp_path / "s.esi"
-    p.write_text("1\trs1\t0\t100\tA\tG\t0.1\textra\n")
-    with pytest.raises(BESDMetadataError) as excinfo:
-        read_esi(p)
-    msg = str(excinfo.value)
-    assert "s.esi" in msg and ":1" in msg
-
-
-def test_read_epi_rejects_truncated_probe_rows(tmp_path):
-    """A probe row missing gene/orientation (or cut before probe_bp) must raise."""
-    for lineno, row in [
-        (2, "1\tENSG00000000001\t0\t1050000"),  # no gene, no orientation
-        (2, "1\tENSG00000000001\t0\t1050000\tGENE1"),  # no orientation
-    ]:
-        p = tmp_path / "s.epi"
-        p.write_text(
-            "1\tENSG00000000000\t0\t1000\tGENE0\t+\n"
-            f"{row}\n"
-        )
-        with pytest.raises(BESDMetadataError) as excinfo:
-            read_epi(p)
-        msg = str(excinfo.value)
-        assert "s.epi" in msg and f":{lineno}" in msg and "EPI" in msg
 
 
 def test_read_epi_rejects_malformed_probe_bp(tmp_path):

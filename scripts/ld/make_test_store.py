@@ -35,7 +35,7 @@ v0.20.0), from a `git archive` of that commit installed in its own pixi environm
         --r-scale=511 --t-partner=0.01 --k 0 tests/ld/data/test-panel/store-k0
 
 The files it read there, by git blob id (`tests/ld/test_store_k0_source.py` holds every one but
-this script, which has changed since, to the file committed here, and the store to the recipe):
+this script, which has changed since, to the file committed here):
 
     input e58c64996f866472d7b7dd718afff0bf5fcac047 scripts/ld/make_test_store.py
     input 758004ba3319ded3728c15ba9bba968683ef50cc tests/ld/testdata.py
@@ -49,8 +49,7 @@ this script, which has changed since, to the file committed here, and the store 
     input 3c48d7c0bb2583173b17cae4fe2e77a424e5c597 tests/ld/data/test-panel/reference/r.npz
     input 4a8b358bfeec4366f0fde52d6c25e6a0ba55acbb tests/ld/data/test-panel/gwas/z.tsv
 
-Run again, it writes the same arrays (`tests/ld/contract/test_walking_skeleton.py` holds that).
-Only the root's `build` record (when, how long, peak memory), `software.ogld` (the version that
+Run again, it writes the same arrays. Only the root's `build` record (when, how long, peak memory), `software.ogld` (the version that
 ran) and the ALID companion's generation, which hashes the root document, differ.
 """
 

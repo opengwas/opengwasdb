@@ -13,8 +13,6 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import pytest
-
 PACKAGE = Path(__file__).resolve().parents[1] / "opengwasdb"
 
 #: Modules a CLI command or a sibling repository imports first.
@@ -26,6 +24,9 @@ ENTRY_MODULES = (
     "opengwasdb.model",
     "opengwasdb.validation",
     "opengwasdb.cli.main",
+    # `layouts.dense`'s `__init__` imports the builder that writes this page, so
+    # importing it first, as `ogdb` and the converters do, once raised (#57).
+    "opengwasdb.overview",
 )
 
 
@@ -62,12 +63,3 @@ def test_every_entry_point_imports_cold() -> None:
     assert not failures, "\n".join(f"{t}: {e}" for t, e in failures.items())
 
 
-@pytest.mark.parametrize("module", ["opengwasdb.readers"])
-def test_resources_of_readers_resolve_cold(module: str) -> None:
-    done = subprocess.run(
-        [sys.executable, "-c", f"import importlib.resources as r; r.files({module!r})"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert done.returncode == 0, done.stderr

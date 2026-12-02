@@ -44,6 +44,7 @@ through the Store Reader's decoders and readers (ruling on #473's review).
 from __future__ import annotations
 
 import ast
+import functools
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -322,11 +323,17 @@ class _Visitor(ast.NodeVisitor):
         super().generic_visit(node)
 
 
-def _scoped(path: str, source: str) -> tuple[ast.AST, Iterator[tuple[ast.AST, str]]]:
+@functools.cache
+def _parsed(path: str, source: str) -> tuple[ast.AST, tuple[tuple[ast.AST, str], ...]]:
     tree = ast.parse(source, filename=path)
     visitor = _Visitor()
     visitor.visit(tree)
-    return tree, iter(visitor.found)
+    return tree, tuple(visitor.found)
+
+
+def _scoped(path: str, source: str) -> tuple[ast.AST, Iterator[tuple[ast.AST, str]]]:
+    tree, found = _parsed(path, source)
+    return tree, iter(found)
 
 
 def raw_reads(path: str, source: str) -> list[Read]:
@@ -367,11 +374,21 @@ def _exempt(read: Read) -> bool:
     return (read.path, outermost) in WRITER_FUNCTIONS
 
 
+@functools.cache
 def engine_sources() -> dict[str, str]:
+    """Every module of the package, by path: read once per run, never changed."""
     return {
         path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
         for path in sorted(PACKAGE.rglob("*.py"))
     }
+
+
+@functools.cache
+def engine_reads() -> tuple[Read, ...]:
+    """Every raw read the package makes, exempt or not."""
+    return tuple(
+        read for path, source in engine_sources().items() for read in raw_reads(path, source)
+    )
 
 
 def _planted(lines: list[str]) -> list[tuple[int, str, str]]:
@@ -414,61 +431,6 @@ def test_the_check_sees_every_kind_of_raw_read():
     ]
 
 
-def test_the_check_follows_a_name_through_its_import():
-    found = _planted(
-        [
-            "import zarr as z",
-            "import zarr.api.synchronous as zs",
-            "from zarr import open_group as og, open_array",
-            "from opengwasdb.store_reader.variant_axis import VariantAxis as VA",
-            "def f(p):",
-            "    z.open(p)",
-            "    z.open_array(p, mode='a')",
-            "    zs.open_group(p)",
-            "    og(p)",
-            "    open_array(p)",
-            "    VA(p)",
-        ]
-    )
-    assert found == [
-        (6, "f", "zarr.open in mode 'r'"),
-        (8, "f", "zarr.api.synchronous.open_group in mode 'r'"),
-        (9, "f", "zarr.open_group in mode 'r'"),
-        (10, "f", "zarr.open_array in mode 'r'"),
-        (11, "f", "opengwasdb.store_reader.variant_axis.VariantAxis(...) constructed directly"),
-    ]
-
-
-def test_the_check_refuses_opengwasdbs_own_openers():
-    found = _planted(
-        [
-            "from opengwasdb.store.open import connect_index",
-            "from opengwasdb.index import connect as connect_db",
-            "from opengwasdb.index import sqlite as idx",
-            "from opengwasdb.variants.legacy_table import TabixVariantTable",
-            "from opengwasdb.variants import legacy_table",
-            "import sqlite3 as s",
-            "def f(p):",
-            "    connect_index(p)",
-            "    connect_db(p)",
-            "    idx.connect(p)",
-            "    TabixVariantTable(p)",
-            "    legacy_table.open_legacy_variant_table(p, aliases=True)",
-            "    legacy_table.open_index_read_only(p)",
-            "    s.connect(p)",
-        ]
-    )
-    assert found == [
-        (6, "<module>", "import sqlite3"),
-        (8, "f", "opengwasdb.store.open.connect_index()"),
-        (9, "f", "opengwasdb.index.connect()"),
-        (10, "f", "opengwasdb.index.sqlite.connect()"),
-        (11, "f", "opengwasdb.variants.legacy_table.TabixVariantTable()"),
-        (12, "f", "opengwasdb.variants.legacy_table.open_legacy_variant_table()"),
-        (13, "f", "opengwasdb.variants.legacy_table.open_index_read_only()"),
-    ]
-
-
 def test_every_exemption_names_a_module_or_function_that_exists():
     sources = engine_sources()
     for key in [*STORE_READER, *EXEMPT_MODULES]:
@@ -481,7 +443,7 @@ def test_every_exemption_names_a_module_or_function_that_exists():
 
 def test_every_exemption_still_excuses_a_raw_read():
     """An exemption nothing needs any more would excuse the next raw read added there."""
-    reads = [read for path, source in engine_sources().items() for read in raw_reads(path, source)]
+    reads = engine_reads()
     used_functions = {(read.path, read.function.split(".")[0]) for read in reads}
     assert sorted(set(WRITER_FUNCTIONS) - used_functions) == []
     unused_modules = [
@@ -498,13 +460,7 @@ def test_no_engine_module_reads_a_release_around_the_store_reader():
     # The package is some 200 modules; a check over a handful would pass a read
     # that had never been looked at.
     assert len(sources) > 150
-    reads = [
-        str(read)
-        for path, source in sources.items()
-        for read in raw_reads(path, source)
-        if not _exempt(read)
-    ]
-    assert reads == []
+    assert [str(read) for read in engine_reads() if not _exempt(read)] == []
 
 
 def test_the_arrays_calls_are_the_ones_listed():

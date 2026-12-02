@@ -247,5 +247,4 @@ pixi run -e dev ld-bench-serving tables docs/benchmarks/ld/results/9/*.jsonl.gz 
 
 The memory and lag tables above are copied from it, one row a record. The clump, read and
 summary tables above gather those records, against ogld#8's and ogld#32's where they say so.
-`tests/test_bench_serving.py` holds `serving-tables.md` to the records, and this page's memory
-and lag tables to it.
+They are copied, not checked: since #534 a benchmark's tests only make its script fail loudly.

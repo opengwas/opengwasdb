@@ -149,8 +149,7 @@ is two edits in `encoding/`:
 
 A grid writer writes `storable`'s cells, so the cell is missing. A writer of
 rows keeps only the rows in `stored`, so the row is dropped. No writer
-changes: `tests/test_writers_hold_what_is_stored.py` injects such a gate into
-every writer.
+changes.
 
 *Done in ADR 0068:* the two edits above, as written, and the count persisted
 (`n_missing_se_out_of_range`, format 0.2.3). The Dense build, which measures its

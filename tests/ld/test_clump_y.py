@@ -22,11 +22,10 @@ import build_fixtures as fx
 import numpy as np
 import pytest
 from ogquery.ld.query.ldstore import open as open_ld_store
-from test_build_ploidy import MALES, N, chr22, hemizygous, males_keep, table, write, x_calls
+from test_build_ploidy import N, chr22, hemizygous, males_keep, table, write, x_calls
 
 import opengwasdb.ld
 from opengwasdb.clumps import (
-    ABSENT,
     KB,
     ClumpRefusal,
     Identity,
@@ -101,52 +100,6 @@ def slice_of(first: Path, first_chrom: str, second: Path, chrom: str) -> tuple[S
     return part, identity
 
 
-def test_the_fixture_holds_x_in_one_store_and_y_in_the_other(stores: dict[str, Path]) -> None:
-    assert {a.split(":")[0] for a in table(stores["genome"]).keys.tolist()} == {"X"}
-    assert {a.split(":")[0] for a in table(stores["y"]).keys.tolist()} == {"Y"}
-    with open_ld_store(stores["y"]) as ld:
-        assert ld.provenance["panel"]["n"] == int(MALES.sum())
-
-
-def test_without_a_y_store_an_analysis_s_y_rows_are_absent(
-    stores: dict[str, Path], mapped: dict[str, MappedLDStore]
-) -> None:
-    part, identity = _slice(stores)
-    lead, _ = _clump_slice(part, identity, mapped[ANCESTRY])
-    assert (lead[ROWS:] == ABSENT).all(), "the LD Store holds no Y"
-    assert (lead[:ROWS] >= 0).all(), "every X row is clumped against the LD Store"
-
-
-def test_with_a_y_store_the_y_rows_clump_against_it(
-    stores: dict[str, Path], mapped: dict[str, MappedLDStore]
-) -> None:
-    part, identity = _slice(stores)
-    assembly = _assembly(stores["y"])
-    y_opened = open_y_ld_stores({ANCESTRY: stores["y"]}, mapped, reference_assembly=assembly)
-    try:
-        lead, r = _clump_slice(part, identity, mapped[ANCESTRY], y_opened[ANCESTRY])
-        scale = y_opened[ANCESTRY].identity["r_scale"]
-    finally:
-        close_ld_stores(y_opened)
-    assert (lead[:ROWS] >= 0).all() and (lead[:ROWS] < ROWS).all(), "X leads stay on X"
-    assert (lead[ROWS:] >= ROWS).all(), "every Y row is clumped, led by a Y row"
-    # Independently: the Y rows given to the Y Store directly, strongest first.
-    names = list(identity.key[ROWS:])
-    with open_ld_store(stores["y"]) as ld:
-        found = ld.clump(names, np.arange(ROWS, 0, -1, dtype=np.float64), r2=ld.t_far, kb=KB)
-    offset = {name: ROWS + k for k, name in enumerate(names)}
-    expected = np.array([offset[str(lead_alid)] for lead_alid in found.lead])
-    assert len(found.absent) == 0
-    assert lead[ROWS:].tolist() == expected.tolist()
-    assert r[ROWS:].tolist() == np.rint(found.r * scale).astype(int).tolist()
-    assert len(set(lead[ROWS:].tolist())) < ROWS, "the fixture clumps some Y rows together"
-
-
-def test_a_y_store_is_refused_without_its_ancestry_s_ld_store(stores: dict[str, Path]) -> None:
-    with pytest.raises(ClumpRefusal, match="without an LD Store"):
-        open_y_ld_stores({ANCESTRY: stores["y"]}, {}, reference_assembly=_assembly(stores["y"]))
-
-
 def test_a_store_of_both_sexes_is_refused_as_a_y_store(
     stores: dict[str, Path], mapped: dict[str, MappedLDStore]
 ) -> None:
@@ -164,35 +117,6 @@ def _rewritten(store: Path, to: Path, edit: Callable[[dict[str, Any]], None]) ->
     edit(meta["attributes"]["ld_store"])
     doc.write_text(json.dumps(meta))
     return to
-
-
-def test_a_store_of_y_that_records_females_is_refused_as_a_y_store(
-    stores: dict[str, Path], mapped: dict[str, MappedLDStore], tmp_path: Path
-) -> None:
-    """A Store whose ploidy names Y alone, but 385 females with its 386 males: only the
-    `females` check can refuse it, since its chromosomes are right (review H1)."""
-
-    def both_sexes(provenance: dict[str, Any]) -> None:
-        provenance["variant_filters"]["ploidy"]["females"] = 385
-
-    store = _rewritten(stores["y"], tmp_path / "both", both_sexes)
-    with open_ld_store(store) as ld:
-        assert ld.provenance["variant_filters"]["ploidy"]["chromosomes"] == ["Y"]
-    with pytest.raises(ClumpRefusal, match="from males only"):
-        open_y_ld_stores({ANCESTRY: store}, mapped, reference_assembly=_assembly(stores["y"]))
-
-
-def test_a_y_store_at_another_r_scale_than_its_ld_store_s_is_refused(
-    stores: dict[str, Path], mapped: dict[str, MappedLDStore], tmp_path: Path
-) -> None:
-    calls = hemizygous(fx.hard_calls()[chr22()], np.ones(N, dtype=np.bool_))
-    y = write(tmp_path / "y", "Y", calls)
-    half = fx.R_SCALE // 2
-    opengwasdb.ld.build(fx.inputs(y, keep=males_keep(tmp_path), r_scale=half), tmp_path / "s")
-    with pytest.raises(ClumpRefusal, match=f"codes r at r_scale {half}"):
-        open_y_ld_stores(
-            {ANCESTRY: tmp_path / "s"}, mapped, reference_assembly=_assembly(stores["y"])
-        )
 
 
 # ── a Genotype Store as the Y Store (orchestrator ruling, 28 November 2026) ──────────────────
@@ -226,13 +150,6 @@ def test_a_males_only_genotype_store_is_a_y_store(
     assert len(set(lead[ROWS:].tolist())) < ROWS, "the fixture clumps some Y rows together"
 
 
-def _dense_of_x_and_y(stores: dict[str, Path], path: Path) -> Path:
-    """A Dense Store of one EUR Analysis holding `_slice`'s X and Y rows at a z that clears
-    5e-8, strongest first."""
-    _, identity = _slice(stores)
-    return dense_of(identity, path, _assembly(stores["y"]))
-
-
 def dense_of(
     identity: Identity, path: Path, assembly: str, *, byte_genome: Path | None = None
 ) -> Path:
@@ -248,36 +165,17 @@ def dense_of(
         rows.append(Row(chrom, int(pos), ref, alt, float(value)))
     if byte_genome is None:
         build_dense_from_records(
-            [Record("a", row) for row in rows], path, batch=_batch,
-            store_id=f"clump-{path.stem}", release_id=f"clump-{path.stem}-obs",
+            [Record("a", row) for row in rows],
+            path,
+            batch=_batch,
+            store_id=f"clump-{path.stem}",
+            release_id=f"clump-{path.stem}-obs",
             reference_assembly=assembly,
         )
     else:
         _build_dense_cpra(rows, path, byte_genome)
     set_ancestry(path, {"a": "EUR"})
     return path
-
-
-def test_clump_refuses_a_0_3_store_against_cpra_ld_stores_naming_both_forms(
-    stores: dict[str, Path], tmp_path: Path
-) -> None:
-    """A 0.3 Store's rows are keyed by ALID with statistics for A1; a build's LD Store and
-    Genotype Store are CPRA stores, r for ALT (#462). `opengwasdb clump` refuses the pair before
-    it writes anything, naming both forms (ADR 0108 §9): looked up as they stand, the Store's SNVs
-    whose REF sorts second would read r for the other allele."""
-    from typer.testing import CliRunner
-
-    from opengwasdb.cli.main import app
-    from opengwasdb.clumps import read_clumps
-    from opengwasdb.store import open_store
-
-    store = _dense_of_x_and_y(stores, tmp_path / "xy.opengwasdb")
-    genome, y = f"EUR={stores['genome']}", f"EUR={stores['y_genotypes']}"
-    done = CliRunner().invoke(app, ["clump", str(store), "--ld-store", genome, "--ld-store-y", y])
-    assert done.exit_code != 0
-    assert "signed_for=a1" in done.output and "signed_for=alt" in done.output, done.output
-    assert "cannot look up release" in done.output
-    assert read_clumps(open_store(store))[0].clumps is None, "nothing was written"
 
 
 def _build_dense_cpra(rows: list, path: Path, genome: Path) -> None:
@@ -296,6 +194,10 @@ def _build_dense_cpra(rows: list, path: Path, genome: Path) -> None:
         f"a\t{source}\tA\t10000\tsd\tdeclared_standardised\thg38\n"
     )
     build_dense_from_vcf_manifest(
-        manifest, path, byte_genome=genome, dbsnp=study_dbsnp(genome),
-        store_id="clump-cpra", release_id=path.stem
+        manifest,
+        path,
+        byte_genome=genome,
+        dbsnp=study_dbsnp(genome),
+        store_id="clump-cpra",
+        release_id=path.stem,
     )

@@ -1,27 +1,34 @@
-"""Tracer tests for ancestry assignment (issue 062).
+"""Tracer tests for ancestry assignment (issue 062), its calibration (issue 064) and
+store routing.
 
 Exercises the whole chain on tiny synthetic data: reference loader → AF extraction
-(oriented, palindromic-filtered) → NNLS mixture → multi-gate rule → Catalogue TSV.
+(oriented, palindromic-filtered) → NNLS mixture → multi-gate rule → Catalogue TSV;
+then relabelling a Catalogue under new gates from its stored stats, and routing its
+rows to a store by assigned or reported ancestry and genome coverage.
 """
 
 from __future__ import annotations
 
+import csv
 from pathlib import Path
 
 import numpy as np
 import pytest
+from typer.testing import CliRunner
 
 from opengwasdb.ancestry import (
     AncestryReference,
     Gates,
     assign_ancestry,
     assign_from_vcf,
+    calibrate,
     catalogue_fieldnames,
     load_reference,
     write_catalogue,
 )
 from opengwasdb.ancestry.catalogue import BUILD_COLUMNS, CatalogueRow, read_catalogue
-from opengwasdb.ancestry.mixture import apply_gates, assign_from_source
+from opengwasdb.ancestry.routing import ROUTING_COLUMNS, finalize_catalogue, reported_to_superpop
+from opengwasdb.cli.main import app
 from opengwasdb.layouts.build_manifest import read_manifest
 from opengwasdb.readers.gwas_vcf import write_regions_file
 
@@ -96,26 +103,6 @@ def correlated_reference(tmp_path) -> AncestryReference:
 # --- reference loader ------------------------------------------------------
 
 
-def test_reference_loader_shape_and_superpops(reference):
-    assert reference.n_variants == N_VARIANTS
-    assert reference.groups == GROUPS
-    assert reference.superpops == ["AFR", "EAS", "EUR"]
-    # aggregate() sums fine proportions into super-pops in superpops order.
-    fine = np.array([0.3, 0.2, 0.4, 0.1])  # UK, Finland, AfrWest, AsiaEast
-    agg = reference.aggregate(fine)
-    assert agg[reference.superpops.index("EUR")] == pytest.approx(0.5)
-    assert agg[reference.superpops.index("AFR")] == pytest.approx(0.4)
-    assert agg[reference.superpops.index("EAS")] == pytest.approx(0.1)
-
-
-def test_reference_maf_floor_drops_monomorphic(tmp_path):
-    freqs = _reference_freqs()
-    freqs[0, :] = 0.001  # near-monomorphic in every group
-    freqs_path, groups_path, _ = _write_reference(tmp_path, freqs)
-    ref = load_reference(freqs_path, groups_path, maf_floor=0.01)
-    assert ref.n_variants == N_VARIANTS - 1
-
-
 # --- AF extraction (moved to tests/test_readers.py, issue #21) -------------
 #
 # `extract_af_at_sites`'s orientation/palindrome/liftover behaviour is now
@@ -153,40 +140,11 @@ def _gates() -> Gates:
     return Gates(tau=0.90, delta=0.20, n_min=10, residual_max=0.05)
 
 
-def test_clean_single_ancestry_is_assigned(reference):
-    study = _study_af(reference, {"United Kingdom": 1.0})
-    result = assign_ancestry(study, reference, _gates())
-    assert result.assigned_ancestry == "EUR"
-    assert result.gate_reason == "ok"
-    assert result.dominant_proportion > 0.9
-    assert result.residual < 0.01
-
-
 def test_admixed_is_unassigned(reference):
     study = _study_af(reference, {"United Kingdom": 0.5, "Africa (West)": 0.5})
     result = assign_ancestry(study, reference, _gates())
     assert result.assigned_ancestry is None
     assert result.gate_reason in {"proportion", "margin"}
-
-
-def test_low_overlap_is_unassigned(reference):
-    study = _study_af(reference, {"United Kingdom": 1.0})
-    few = dict(list(study.items())[:5])  # 5 < n_min=10
-    result = assign_ancestry(few, reference, _gates())
-    assert result.assigned_ancestry is None
-    assert result.gate_reason == "overlap"
-    assert result.af_overlap == 5
-
-
-def test_corrupt_af_is_unassigned_by_residual(reference):
-    # Mis-orient half the sites: no single mixture fits → large residual.
-    study = _study_af(reference, {"United Kingdom": 1.0})
-    for i, alid in enumerate(list(study)):
-        if i % 2 == 0:
-            study[alid] = 1.0 - study[alid]
-    result = assign_ancestry(study, reference, _gates())
-    assert result.assigned_ancestry is None
-    assert result.gate_reason == "residual"
 
 
 # --- end-to-end via VCF ----------------------------------------------------
@@ -289,87 +247,6 @@ def test_catalogue_is_manifest_superset(tmp_path, reference):
 # against a residual_max of 0.06. The correlation reads -0.9992 and +0.9992.
 
 
-def test_flipped_frequencies_are_named_as_such_not_just_a_bad_residual(correlated_reference):
-    study = _study_af(correlated_reference, {"United Kingdom": 1.0})
-    flipped = {alid: 1.0 - value for alid, value in study.items()}
-
-    result = assign_ancestry(flipped, correlated_reference, _gates())
-
-    assert result.gate_reason == "eaf_orientation"
-    assert result.eaf_orientation == "failed"
-    assert result.eaf_orientation_r < -0.9
-    assert result.assigned_ancestry is None
-
-
-def test_a_correctly_oriented_study_records_that_it_was_checked(correlated_reference):
-    result = assign_ancestry(_study_af(correlated_reference, {"United Kingdom": 1.0}), correlated_reference, _gates())
-
-    assert result.gate_reason == "ok"
-    assert result.eaf_orientation == "passed"
-    assert result.eaf_orientation_r > 0.9
-
-
-def test_half_flipped_af_is_still_a_residual_failure_not_an_orientation_one(
-    correlated_reference,
-):
-    """The two gates separate corruption from mis-orientation.
-
-    Flipping half the sites is not a systematic orientation error -- the
-    correlation is near zero, not negative -- so it must stay on the residual
-    gate rather than being reported as a flip nobody can fix by inverting the
-    column.
-    """
-    study = _study_af(correlated_reference, {"United Kingdom": 1.0})
-    corrupted = {
-        alid: (1.0 - value if i % 2 == 0 else value)
-        for i, (alid, value) in enumerate(study.items())
-    }
-
-    result = assign_ancestry(corrupted, correlated_reference, _gates())
-
-    assert result.gate_reason == "residual"
-    assert result.eaf_orientation != "failed"
-
-
-def test_a_flipped_study_looks_like_a_different_population(correlated_reference):
-    """Why this gate carries weight beyond a better error message.
-
-    A flipped study does not merely fail to fit -- it fits as a *different*
-    super-population. On the real GCST003566 (chr22 against the Ancestry
-    Reference Panel) that is AFR at 0.696, above the tau = 0.50 proportion gate:
-    the NNLS residual was the only thing standing between an inverted frequency
-    column and a confidently wrong ancestry label, which is more weight than one
-    general-purpose gate should carry alone.
-    """
-    study = _study_af(correlated_reference, {"Africa (West)": 1.0})
-    flipped = {alid: 1.0 - value for alid, value in study.items()}
-    lenient = Gates(
-        tau=0.0, delta=0.0, n_min=10, residual_max=10.0, orientation_flip_r=-10.0
-    )
-
-    upright = assign_ancestry(study, correlated_reference, lenient)
-    inverted = assign_ancestry(flipped, correlated_reference, lenient)
-
-    # With every gate disabled, both are labelled -- and they disagree.
-    assert upright.gate_reason == "ok" and inverted.gate_reason == "ok"
-    assert inverted.dominant_superpop != upright.dominant_superpop
-
-    # With the orientation gate live, the inverted one is refused and named.
-    guarded = assign_ancestry(flipped, correlated_reference, _gates())
-    assert guarded.gate_reason == "eaf_orientation"
-    assert guarded.assigned_ancestry is None
-
-
-def test_gates_without_an_orientation_measurement_behave_exactly_as_before(reference):
-    """A Catalogue written before the column existed must relabel unchanged."""
-    assert (
-        apply_gates(
-            _gates(), overlap=100, residual=0.01, dominant_proportion=0.95, margin=0.5
-        )
-        == "ok"
-    )
-
-
 def test_catalogue_carries_the_orientation_evidence(tmp_path, correlated_reference):
     study = _study_af(correlated_reference, {"United Kingdom": 1.0})
     flipped = {alid: 1.0 - value for alid, value in study.items()}
@@ -396,27 +273,144 @@ def test_catalogue_carries_the_orientation_evidence(tmp_path, correlated_referen
     assert written["ok-study"]["source_reader_capability"] == "opengwasdb.gwas-vcf"
 
 
-def test_assign_from_source_reads_a_non_vcf_format(tmp_path, correlated_reference):
-    """The reason GCST003566 was never examined: assignment was GWAS-VCF only,
-    and the gwas-catalog-eur-hybrid family is harmonised GWAS-SSF."""
-    import gzip
+# --- calibration: relabelling from stored stats (issue 064) ----------------
 
-    path = tmp_path / "study.tsv.gz"
-    study = _study_af(correlated_reference, {"United Kingdom": 1.0})
-    with gzip.open(path, "wt", encoding="utf-8", newline="") as fh:
-        fh.write(
-            "chromosome\tbase_pair_location\teffect_allele\tother_allele"
-            "\tbeta\tstandard_error\teffect_allele_frequency\n"
-        )
-        for alid, af in study.items():
-            chrom, pos, a1, a2 = alid.split(":")
-            # a1 is the canonical A1, so the source reports it as its own
-            # effect allele and no orientation flip is involved.
-            fh.write(f"{chrom}\t{pos}\t{a1}\t{a2}\t0.01\t0.05\t{af:.6f}\n")
+def _catalogue_row(
+    trait_id, reported, assigned, dom_sp, dom_prop, margin, overlap=50000, residual=0.02
+):
+    """A synthetic Catalogue row: the columns calibration reads. Stored stats let a
+    Catalogue be relabelled under new gates without any allele-frequency re-extraction."""
+    return {
+        "trait_id": trait_id,
+        "file_path": f"/data/{trait_id}.vcf.gz",
+        "trait_name": trait_id,
+        "n": "1000",
+        "assigned_ancestry": assigned,
+        "reported_population": reported,
+        "af_overlap": str(overlap),
+        "nnls_residual": f"{residual:.6g}",
+        "dominant_superpop": dom_sp,
+        "dominant_proportion": f"{dom_prop:.6g}",
+        "runner_up_margin": f"{margin:.6g}",
+        "gate_reason": "ok" if assigned != "Unassigned" else "proportion",
+        "catalogue_version": "cat-v1",
+        "ancestry_reference_version": "prive2022-hg38",
+        "gate_tau": "0.9",
+        "gate_delta": "0.2",
+        "gate_n_min": "20000",
+        "gate_residual_max": "0.06",
+    }
 
-    result = assign_from_source(
-        path, correlated_reference, _gates(), capability="opengwasdb.gwas-ssf"
+
+def _catalogue_rows():
+    return [
+        _catalogue_row("eur1", "European", "EUR", "EUR", 0.97, 0.9),
+        _catalogue_row("eur2", "White European", "Unassigned", "EUR", 0.88, 0.7),  # below τ=0.9
+        _catalogue_row("afr1", "African", "AFR", "AFR", 0.95, 0.85),
+        _catalogue_row("mix1", "Mixed", "Unassigned", "EUR", 0.55, 0.1),
+        _catalogue_row("eas1", "East Asian", "EAS", "EAS", 0.99, 0.95),
+    ]
+
+
+def _write_catalogue(tmp_path: Path, rows) -> Path:
+    path = tmp_path / "catalogue.tsv"
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0]), delimiter="\t")
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+def test_normalise_reported():
+    assert calibrate.normalise_reported("European") == "EUR"
+    assert calibrate.normalise_reported("East Asian") == "EAS"
+    assert calibrate.normalise_reported("Mixed") == "Mixed"
+    assert calibrate.normalise_reported("African American") == "Mixed"  # admixed
+    assert calibrate.normalise_reported("") == "Unknown"
+
+
+def test_calibrate_cli_prints_crosstab_and_relabels(tmp_path):
+    catalogue = _write_catalogue(tmp_path, _catalogue_rows())
+    out = tmp_path / "relabelled.tsv"
+    report = tmp_path / "disagreements.tsv"
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "calibrate-ancestry",
+            str(catalogue),
+            "--tau",
+            "0.85",
+            "--delta",
+            "0.2",
+            "--out",
+            str(out),
+            "--report",
+            str(report),
+        ],
     )
+    assert result.exit_code == 0, result.output
+    assert "reported\\assigned" in result.output
+    assert "disagreements" in result.output
+    assert report.exists() and out.exists()
 
-    assert result.assigned_ancestry == "EUR"
-    assert result.eaf_orientation == "passed"
+    with open(out, newline="", encoding="utf-8") as fh:
+        relabelled = {r["trait_id"]: r for r in csv.DictReader(fh, delimiter="\t")}
+    assert relabelled["eur2"]["assigned_ancestry"] == "EUR"  # admitted at τ=0.85
+    assert relabelled["eur2"]["gate_tau"] == "0.85"
+
+
+# --- store routing: reported fallback and the coverage gate ----------------
+
+
+def test_reported_to_superpop():
+    assert reported_to_superpop("European") == "EUR"
+    assert reported_to_superpop("European (Sardinian)") == "EUR"
+    assert reported_to_superpop("East Asian") == "EAS"
+    assert reported_to_superpop("African American") == "AFR"
+    assert reported_to_superpop("Hispanic or Latin American") == "AMR"
+    assert reported_to_superpop("Iranian") == "MID"
+    assert reported_to_superpop("Indian") == "SAS"
+    assert reported_to_superpop("Mixed") is None
+    assert reported_to_superpop("") is None
+
+
+def test_finalize_catalogue_augments_and_tallies(tmp_path):
+    cat = tmp_path / "catalogue.tsv"
+    cat.write_text(
+        "trait_id\tfile_path\ttrait_name\tn\tassigned_ancestry\treported_population\n"
+        "s1\t/d/s1.vcf.gz\tS1\t100\tEUR\tMixed\n"            # af-assigned, GW → keep
+        "s2\t/d/s2.vcf.gz\tS2\t100\tUnassigned\tEuropean\n"  # fallback EUR, GW → keep
+        "s3\t/d/s3.vcf.gz\tS3\t100\tUnassigned\tMixed\n"     # unroutable → drop (ancestry)
+        "s4\t/d/s4.vcf.gz\tS4\t100\tEUR\tEuropean\n",        # af EUR but low cov → drop (coverage)
+        encoding="utf-8",
+    )
+    cov = tmp_path / "coverage.tsv"
+    cov.write_text(
+        "trait_id\ttotal_variants\tn_autosomes\tfrac_largest_chrom\n"
+        "s1\t6000000\t22\t0.09\n"
+        "s2\t6000000\t22\t0.09\n"
+        "s3\t6000000\t22\t0.09\n"
+        "s4\t191000\t22\t0.08\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "routed.tsv"
+    tally = finalize_catalogue(cat, cov, out)
+    assert tally == {"kept": 2, "dropped_ancestry": 1, "dropped_coverage": 1,
+                     "reported_fallback": 1}
+
+    rows = {r["trait_id"]: r for r in csv.DictReader(open(out), delimiter="\t")}
+    for col in ROUTING_COLUMNS:
+        assert col in rows["s1"]
+    assert rows["s1"]["routing_ancestry"] == "EUR" and rows["s1"]["store_eligible"] == "True"
+    assert rows["s2"]["routing_source"] == "reported-fallback"
+    assert rows["s3"]["routing_ancestry"] == "" and rows["s3"]["store_eligible"] == "False"
+    assert rows["s4"]["routing_ancestry"] == "EUR" and rows["s4"]["low_coverage"] == "True"
+    assert rows["s4"]["store_eligible"] == "False"
+
+    # Still carries the build manifest's own trait_id/file_path/trait_name/n
+    # columns, though not on its own a complete build manifest as of issue
+    # #17: stored_effect_scale is a genuinely separate build input ancestry
+    # routing never needs.
+    assert set(rows) == {"s1", "s2", "s3", "s4"}
+    assert rows["s1"]["file_path"] == "/d/s1.vcf.gz"

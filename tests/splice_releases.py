@@ -135,6 +135,21 @@ def residual_se() -> Iterator[None]:
         yield
 
 
+@contextmanager
+def answer_proof_stood_down() -> Iterator[None]:
+    """Splices inside skip the answer proof (`splice_proof._answer_proof`), which asks
+    every question of both releases and is most of a splice's cost. Only for a splice whose
+    test proves something else (a record, a name, a count): the names and cell proofs and
+    `validate` still run, and the answer proof is proven on each module's own splice."""
+    import pytest
+
+    from opengwasdb.layouts.hybrid import splice_proof
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(splice_proof, "_answer_proof", lambda *_args: ({}, []))
+        yield
+
+
 def build_observed(
     root: Path, ids: tuple[str, ...] | None = None,
     names: Mapping[tuple[str, str], str] | None = None, on_rsid_conflict: str = "refuse",

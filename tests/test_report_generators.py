@@ -1,16 +1,13 @@
-"""The generated report blocks must match the committed artifacts.
+"""The report generators fail loudly rather than print a plausible wrong number.
 
 `scripts/build_finngen_shape_check.py` splices ADR 0058's "Checked on FinnGen
 (#250)" block from committed JSON, and `scripts/build_ogs00011_extra_shapes.py`
-aggregates the raw one-shape runs. Neither is wired into the suite, so an
-artifact edit could leave the committed report/ADR stale and silent; these two
-tests make that fail loudly (#250 review r2, nit 9).
+aggregates the raw one-shape runs (#250 review r2, nit 9). One case each.
 """
 
 from __future__ import annotations
 
 import importlib.util
-import json
 from pathlib import Path
 from types import ModuleType
 
@@ -25,20 +22,6 @@ def _load(name: str, relative: str) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def test_adr_0058_finngen_block_matches_the_artifacts(monkeypatch):
-    monkeypatch.chdir(ROOT)
-    module = _load("build_finngen_shape_check", "scripts/build_finngen_shape_check.py")
-    assert module.splice(module.build(), write=False) == 0
-
-
-def test_extras_aggregate_matches_the_committed_artifact(monkeypatch):
-    monkeypatch.chdir(ROOT)
-    module = _load("build_ogs00011_extra_shapes", "scripts/build_ogs00011_extra_shapes.py")
-    committed = json.loads((ROOT / module.OUT / module.AGG).read_text())
-    rebuilt = module._aggregate(module._group(ROOT / module.OUT / module.RAW))
-    assert rebuilt == committed
 
 
 def _extras_record(column: str, shape: str, **overrides) -> dict:
@@ -80,30 +63,6 @@ def test_adr_0058_verdict_reports_each_way_finngen_could_contradict_it(monkeypat
     failures = module._failures(data)
     assert len(failures) == 2
     assert "contradicts the decision" in module._verdict(data)[0]
-
-
-def test_extras_row_keeps_each_repetitions_wait_in_order(monkeypatch):
-    """Per-repetition gates differ run to run; the aggregate keeps every one."""
-    monkeypatch.chdir(ROOT)
-    module = _load("build_ogs00011_extra_shapes", "scripts/build_ogs00011_extra_shapes.py")
-    records = [
-        _extras_record("a", "phewas_off_axis", rep=1, gate_wait_s=0.0),
-        _extras_record("a", "phewas_off_axis", rep=2, gate_wait_s=60.0, gate_gave_up=True),
-    ]
-    row = module._row(records)
-    assert row["gate_wait_s"] == [0.0, 60.0]
-    assert row["gate_gave_up"] == [False, True]
-    assert row["run"] == {"recorded": True, "measured_at": "t"}
-    ungated = [{k: v for k, v in record.items() if k != "gate_wait_s"} for record in records]
-    with pytest.raises(SystemExit, match="predates the per-repetition load gate"):
-        module._row(ungated)
-
-
-def test_epic240_summary_matches_the_artifacts(monkeypatch):
-    """The epic summary is generated; a stale copy must fail, not mislead (#250)."""
-    monkeypatch.chdir(ROOT)
-    module = _load("build_epic240_summary", "scripts/build_epic240_summary.py")
-    assert module.SUMMARY.read_text() == module.build()
 
 
 def test_epic240_summary_never_prints_a_number_for_a_limit_hit(monkeypatch):

@@ -29,7 +29,6 @@ import test_indel_pairs as pair
 from test_hybrid_completion import build_over_panel
 
 ANALYSES = ("trait_a", "trait_b", "trait_c", "trait_d")
-DENSE_ANALYSES = ("trait_a", "trait_b", "trait_d")
 OVERFLOW_ONLY = "trait_c"
 UNTHINNED_ONLY = "trait_d"
 CHROMOSOMES = ("1", "2")

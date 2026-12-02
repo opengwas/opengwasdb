@@ -73,9 +73,9 @@ bought 1.0-1.3x; pandas' C engine (parse only) bought 1.5-2.8x and R
 measure bytes-to-rows and not the projection that dominates the projected read.
 A compiled parser can therefore not deliver a material speedup without
 vectorizing the projection, which is a separate, higher-risk change with its own
-parity burden. The external-decompressor prototype is retained only as the
-parity-checked benchmark fixture in
-`tests/test_resolver_evidence_scan_parsers.py`.
+parity burden. The external-decompressor prototype was kept for a time as a
+parity-checked benchmark fixture; the test-suite cut of #534 removed it, as a
+benchmark figure is re-run, not unit-tested.
 
 ## Consequences
 

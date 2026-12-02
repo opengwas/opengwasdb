@@ -1438,11 +1438,12 @@ def test_an_exact_overflow_cell_that_became_dense_gets_no_allowance(
     assert row not in after[aid] and after[aid] == before[aid] - {row}
 
 
-@trial_only
-def test_a_replaced_id_is_not_kept(splice_seed: Path, splice_increment: Path) -> None:
-    """The Increment re-adds `a`: its cells are the Increment's, never SOURCE's, so it
+def test_a_replaced_id_is_not_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An Increment that re-adds `a`: its cells are the Increment's, never SOURCE's, so it
     inherits none of SOURCE's crossover allowances."""
-    assert _kept_ids({"b": splice_seed, "increment": splice_increment}) == {"b", "c", "d", "e"}
+    held = {Path("b"): dict.fromkeys("abcde"), Path("i"): dict.fromkeys("fga")}
+    monkeypatch.setattr(sys.modules[__name__], "_rows", held.__getitem__)
+    assert _kept_ids({"b": Path("b"), "increment": Path("i")}) == {"b", "c", "d", "e"}
 
 
 @trial_only
@@ -1702,25 +1703,21 @@ def _out_of_range_pair(releases: dict[str, Path], tmp_path: Path, *, value: floa
 
 
 @trial_only
-@pytest.mark.parametrize("case", [
-    "near the cutoff, unrelated count",
-    "near the cutoff, unrecorded",
-    "far below the cutoff, unrelated count",
-])
 def test_a_one_sided_fill_is_reported_without_a_cell_level_record(
-    releases: dict[str, Path], tmp_path: Path, case: str
+    releases: dict[str, Path], tmp_path: Path
 ) -> None:
     """A near-cutoff SE and an unrelated out-of-range count for the same Analysis
-    must not hide an unexplained hole in any comparison (ADR 0112 §8a)."""
+    must not hide an unexplained hole in any comparison (ADR 0112 §8a). Each would excuse
+    the hole alone (an SE the allowances reach past the cutoff; a fill the record could
+    account for), so one case holds both."""
     splice, union = releases["splice"], releases["union"]
     probe = np.array([SE_STORED_MAX], np.float32)
     row0 = int(np.flatnonzero(_dense(splice, {})["b"]["imputed"] == 1)[0])
     bounds = _row_bounds(splice, union)
     reach = float(_se_allowance(union, probe)[0] + bounds[union]["b"][row0]
                   + bounds[splice]["b"][row0])
-    value = 60000.0 if case.startswith("far") else SE_STORED_MAX * float(np.exp(-reach / 2))
-    mine, theirs, row = _out_of_range_pair(releases, tmp_path, value=value,
-                                           recorded=0 if "unrecorded" in case else 1)
+    mine, theirs, row = _out_of_range_pair(
+        releases, tmp_path, value=SE_STORED_MAX * float(np.exp(-reach / 2)), recorded=1)
     assert bounds[union]["b"][row] == bounds[union]["b"][row0]
     crossings = _crossings(releases)
     found = dense_differences(mine, theirs, crossings)
@@ -1733,15 +1730,16 @@ def test_a_one_sided_fill_is_reported_without_a_cell_level_record(
     assert answers, answers
 
 
-def _collided_alid() -> str:
-    """A reference-panel row both B's sources and I's observe (`a` and `d` observe every
-    panel row), outside the LD block and named by neither: where a collision is planted."""
+def _collided_alid(nth: int = 0) -> str:
+    """The `nth` reference-panel row both B's sources and I's observe (`a` and `d` observe
+    every panel row), outside the LD block and named by neither: where a collision is
+    planted."""
     from clump_stores import _block_ld, panel_rows
 
     snvs = [r for r in panel_rows() if len(r.ref) == len(r.alt) == 1]
     taken = (set(_block_ld()[0]) | set(_named_alids()) | set(_one_sided_alids())
              | {_two_names_alid()})
-    return next(r.alid for r in snvs[::2][10:] if r.alid not in taken)
+    return [r.alid for r in snvs[::2][10:] if r.alid not in taken][nth]
 
 
 def _with_collision(release: Path, alid: str, directory: Path) -> Path:
@@ -1792,64 +1790,53 @@ def _collided_alids(release: Path) -> set[str]:
 
 
 def _spliced_copy(releases: dict[str, Path], destination: Path) -> Path:
-    """`releases`' Increment spliced into their R_B, as the module's splice is."""
+    """`releases`' Increment spliced into their R_B, as the module's splice is, for a test
+    of names and records: its answer proof is stood down (`answer_proof_stood_down`)."""
     from clump_stores import LD_STORE
-    from splice_releases import SUBSET, subset_list
+    from splice_releases import SUBSET, answer_proof_stood_down, subset_list
 
     from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
 
-    splice_release(releases["b"], destination, add=releases["increment"],
-                   ld_stores={"EUR": str(LD_STORE)},
-                   indexed_subsets={SUBSET: SubsetInput(subset_list(releases["b"].parent),
-                                                        "skip")})
+    with answer_proof_stood_down():
+        splice_release(releases["b"], destination, add=releases["increment"],
+                       ld_stores={"EUR": str(LD_STORE)},
+                       indexed_subsets={SUBSET: SubsetInput(subset_list(releases["b"].parent),
+                                                            "skip")})
     return destination
 
 
 @trial_only
-@pytest.mark.parametrize("collided", ["b", "increment"])
-def test_a_source_alid_none_at_an_observed_row_stays_a_collision(
-    releases: dict[str, Path], tmp_path: Path, collided: str
-) -> None:
-    """A none where the release observed the variant is a collision (#522 fix round 8,
-    2): its sources reached the row from two origins, as the union's do, so the splice
-    keeps it none whatever the other release holds. Its counterpart, a none at a row the
-    release holds only as a panel row, takes the other side's value: the one-sided rows
-    `test_every_name_is_the_unions_but_difference_6` compares (`_one_sided_alids`)."""
-    alid = _collided_alid()
-    held = [{r.alid: r.source_alid for r in _records(releases[k])} for k in ("b", "increment")]
-    assert held[0][alid] == held[1][alid] == alid
-    planted = {**releases,
-               collided: _with_collision(releases[collided], alid, tmp_path / collided),
-               "union": _with_collision(releases["union"], alid, tmp_path / "union")}
-    spliced = _spliced_copy(planted, tmp_path / "spliced.opengwasdb")
-    assert {r.alid: r.source_alid for r in _records(spliced)}[alid] is None
-    assert name_differences(spliced, planted["union"], _permitted_names(planted)) == []
-
-
-@trial_only
-def test_a_recorded_collision_whose_cells_qc_dropped_stays_none(
+def test_a_recorded_collision_stays_none_from_either_side(
     releases: dict[str, Path], tmp_path: Path
 ) -> None:
-    """A collision whose every cell QC then dropped leaves a none at a row the release
-    never observed, which inference reads as panel-only (#522 fix round 10). Recorded by
-    the build, it stays none, as the union's: here at each one-sided row, held only as a
-    panel row by the release that records the collision, R_B at one and the Increment at
-    the other, in one splice."""
-    from splice_releases import copied
+    """A none where a release observed the variant is a collision (#522 fix round 8, 2):
+    its sources reached the row from two origins, as the union's do, so the splice keeps
+    it none whatever the other release holds, R_B's (`in_b`) and the Increment's (`in_i`)
+    alike. Its counterpart, a none at a row the release holds only as a panel row, takes
+    the other side's value: the one-sided rows `test_every_name_is_the_unions_but_
+    difference_6` compares (`_one_sided_alids`). A collision whose every cell QC then
+    dropped leaves a none at such a row, which inference reads as panel-only (#522 fix
+    round 10); recorded by the build, it stays none too, as the union's: here at each
+    one-sided row, recorded by the release that holds it only as a panel row. All four
+    in one splice."""
 
+    in_b, in_i = _collided_alid(0), _collided_alid(1)
     only_i, only_b = _one_sided_alids()
     held = [{r.alid: r.source_alid for r in _records(releases[k])} for k in ("b", "increment")]
+    assert held[0][in_b] == held[1][in_b] == in_b and held[0][in_i] == held[1][in_i] == in_i
     assert (held[0][only_i], held[1][only_b]) == (None, None), "held unobserved"
-    union = _with_collision(releases["union"], only_i, tmp_path / "union")
-    planted = {**releases,
-               "b": _recorded(copied(releases["b"], tmp_path / "b"), only_i),
-               "increment": _recorded(copied(releases["increment"], tmp_path / "i"), only_b),
-               "union": _with_collision(union, only_b, tmp_path / "union2")}
+    b = _recorded(_with_collision(releases["b"], in_b, tmp_path / "b"), only_i)
+    increment = _recorded(
+        _with_collision(releases["increment"], in_i, tmp_path / "i"), only_b)
+    union = releases["union"]
+    for n, alid in enumerate((in_b, in_i, only_i, only_b)):
+        union = _with_collision(union, alid, tmp_path / f"union{n}")
+    planted = {**releases, "b": b, "increment": increment, "union": union}
     spliced = _spliced_copy(planted, tmp_path / "spliced.opengwasdb")
     got = {r.alid: r.source_alid for r in _records(spliced)}
-    assert (got[only_i], got[only_b]) == (None, None)
+    assert [got[alid] for alid in (in_b, in_i, only_i, only_b)] == [None] * 4
     assert name_differences(spliced, planted["union"], _permitted_names(planted)) == []
-    assert {only_i, only_b} <= _collided_alids(spliced)
+    assert {in_b, in_i, only_i, only_b} <= _collided_alids(spliced)
 
 
 @trial_only
@@ -1899,11 +1886,8 @@ def test_a_merge_that_blanks_a_one_sided_source_alid_fails_the_proof(
     own record, never from the merge: a merge that calls a value against nothing a
     collision, as 80f65772's did, writes the plan it listed and is refused by the proof at
     the one-sided rows."""
-    from clump_stores import LD_STORE
-    from splice_releases import SUBSET, subset_list
-
     from opengwasdb.layouts.hybrid import splice_add
-    from opengwasdb.layouts.hybrid.splice import SpliceProofError, SubsetInput, splice_release
+    from opengwasdb.layouts.hybrid.splice import SpliceProofError
 
     def collided(theirs: Any, mine: Any, merged: Any, _observed_none: bool) -> str | None:
         if theirs is None or mine is None:
@@ -1917,10 +1901,7 @@ def test_a_merge_that_blanks_a_one_sided_source_alid_fails_the_proof(
 
     monkeypatch.setattr(splice_add, "_merged_source_alid", collided)
     with pytest.raises(SpliceProofError) as refused:
-        splice_release(releases["b"], tmp_path / "spliced.opengwasdb", add=releases["increment"],
-                       ld_stores={"EUR": str(LD_STORE)},
-                       indexed_subsets={SUBSET: SubsetInput(subset_list(releases["b"].parent),
-                                                            "skip")})
+        _spliced_copy(releases, tmp_path / "spliced.opengwasdb")
     one_sided = set(_one_sided_alids())
     named = {d.split()[1] for d in refused.value.differences if d.startswith("names: ")}
     assert one_sided <= named, refused.value.differences

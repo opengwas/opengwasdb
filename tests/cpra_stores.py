@@ -102,12 +102,6 @@ def dropped(store: Path) -> dict[str, dict[str, int]]:
     }
 
 
-def manifest_drops(store: Path) -> dict[str, int]:
-    """The non-zero reasons of the manifest's `provenance.admission`."""
-    manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
-    return {k: v for k, v in manifest["provenance"]["admission"]["dropped"].items() if v}
-
-
 def unharmonised_ssf(path: Path, rows: list[SsfRow]) -> Path:
     """A GWAS-SSF file with no harmoniser column: it declares no reference allele."""
     lines = [_SSF_HEADER]

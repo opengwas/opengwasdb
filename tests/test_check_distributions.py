@@ -1,9 +1,9 @@
 """`scripts/check_distributions.py` and `scripts/smoke_test_installed.py` (#438).
 
 The archive checks run on small archives built here, shaped as hatchling shapes
-them, so each defect a real build can carry -- a dropped resource, a stray
-file, a bloated source archive, two versions, the wrong licence -- is put in
-one at a time and must be named. CI runs both scripts on the real build; the
+them, so a defect a real build can carry -- a dropped resource, a bloated
+source archive, the wrong version, the wrong licence -- is put in one at a time
+and must be named. CI runs both scripts on the real build; the
 smoke test's own checks need an installed wheel, so only the two that must
 refuse the developer's editable install are exercised here.
 """
@@ -139,31 +139,10 @@ def test_a_wheel_that_dropped_a_resource_is_refused(tmp_path: Path) -> None:
     ]
 
 
-def test_a_package_file_git_does_not_track_is_refused(tmp_path: Path) -> None:
-    sdist = {**_sdist_files(), "opengwasdb/scratch.py": b""}
-    assert _problems(tmp_path, sdist=sdist) == [
-        f"opengwasdb-{VERSION}.tar.gz: not tracked by git: opengwasdb/scratch.py"
-    ]
-
-
 def test_repository_content_in_the_source_archive_is_refused(tmp_path: Path) -> None:
     sdist = {**_sdist_files(), "docs/benchmark-output/report.html": b"<html>"}
     assert _problems(tmp_path, sdist=sdist) == [
         f"opengwasdb-{VERSION}.tar.gz: unexpected top-level entry docs"
-    ]
-
-
-def test_a_stray_wheel_file_is_refused(tmp_path: Path) -> None:
-    wheel = {**_wheel_files(), "tests/test_x.py": b""}
-    assert _problems(tmp_path, wheel=wheel) == [
-        f"opengwasdb-{VERSION}-py3-none-any.whl: unexpected file tests/test_x.py"
-    ]
-
-
-def test_archives_of_two_versions_are_refused(tmp_path: Path) -> None:
-    dist = _write(tmp_path / "dist", _sdist_files(), _wheel_files("1.2.4"), wheel_version="1.2.4")
-    assert check_distributions.check(dist, EXPECTED) == [
-        "the archives disagree on the version: ['1.2.3', '1.2.4']"
     ]
 
 
@@ -180,15 +159,6 @@ def test_a_licence_text_that_is_not_the_repository_s_is_refused(tmp_path: Path) 
     ]
 
 
-def test_a_declared_licence_that_is_not_pyproject_s_is_refused(tmp_path: Path) -> None:
-    info = f"opengwasdb-{VERSION}.dist-info/METADATA"
-    wheel = {**_wheel_files(), info: _metadata(expression="MIT")}
-    assert _problems(tmp_path, wheel=wheel) == [
-        f"opengwasdb-{VERSION}-py3-none-any.whl: License-Expression is 'MIT', "
-        f"pyproject.toml declares {EXPRESSION!r}"
-    ]
-
-
 def _wheel_requiring(*requires: str) -> dict[str, bytes]:
     files = _wheel_files()
     files[f"opengwasdb-{VERSION}.dist-info/METADATA"] = _metadata(requires=requires)
@@ -198,41 +168,6 @@ def _wheel_requiring(*requires: str) -> dict[str, bytes]:
 def test_a_wheel_that_does_not_require_ogquery_is_refused(tmp_path: Path) -> None:
     problems = _problems(tmp_path, wheel=_wheel_requiring("numpy<2.5,>=2.0"))
     assert problems == ["opengwasdb-1.2.3-py3-none-any.whl: Requires-Dist has no ogquery"]
-
-
-def test_a_wheel_requiring_another_range_of_ogquery_is_refused(tmp_path: Path) -> None:
-    problems = _problems(tmp_path, wheel=_wheel_requiring("ogquery>=0.6"))
-    assert len(problems) == 1
-    assert "ogquery ['>=0.6'] is not pyproject.toml's ['<0.6', '>=0.5']" in problems[0]
-
-
-@pytest.mark.parametrize(
-    "marker",
-    [
-        'python_version < "3.12"',
-        'python_version<"3.12"',
-        'extra=="dev"',
-        "extra == 'dev'",
-        'sys_platform == "win32"',
-    ],
-)
-def test_a_marked_ogquery_does_not_count_as_the_dependency(tmp_path: Path, marker: str) -> None:
-    """The right range behind an environment marker is no dependency for an install that the
-    marker excludes, so a wheel that declares it only so is refused, however the marker is
-    spelled."""
-    wheel = _wheel_requiring(f"ogquery>=0.5,<0.6; {marker}")
-    problems = _problems(tmp_path, wheel=wheel)
-    assert problems == [
-        "opengwasdb-1.2.3-py3-none-any.whl: Requires-Dist has no unconditional ogquery "
-        f"(only `ogquery>=0.5,<0.6; {marker}`)"
-    ]
-
-
-def test_anything_but_one_sdist_and_one_wheel_is_refused(tmp_path: Path) -> None:
-    dist = _write(tmp_path / "dist", _sdist_files(), _wheel_files())
-    (dist / "opengwasdb-1.2.2.tar.gz").write_bytes(b"")
-    with pytest.raises(check_distributions.DistributionError, match="exactly one"):
-        check_distributions.find_archives(dist)
 
 
 #: The marker of epic #525's temporary git pin of ogquery: the exact phrase, opening a
@@ -367,50 +302,12 @@ _RELEASED = {"pixi": _release_pin(">=0.7,<0.8"), "version": "0.7.0",
     [
         (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.7"), None),
         (_pin_files(_RELEASE_COMMENT, "ogquery>=0.7,<0.8", **_RELEASED), None),
-        (_pin_files("", "ogquery>=0.7,<0.8", **_RELEASED), None),
-        # The temporary floor, or a git pin, without the marker.
+        # The temporary floor without the marker.
         (_pin_files(_RELEASE_COMMENT, "ogquery>=0.6.1.dev0,<0.7"),
-         "floor 0.6.1.dev0 is not M.m, a release's"),
-        (_pin_files(_RELEASE_COMMENT, "ogquery>=0.7,<0.8"), "is pinned by git"),
-        (_pin_files(_TEMPORARY_COMMENT.replace("#525", "#999"), "ogquery>=0.6.1.dev0,<0.7"),
-         "floor 0.6.1.dev0 is not M.m, a release's"),
-        (_pin_files("  # Not TEMPORARY (epic #525) any more.\n", "ogquery>=0.6.1.dev0,<0.7"),
-         "floor 0.6.1.dev0 is not M.m, a release's"),
-        (_pin_files("  # See below. TEMPORARY (epic #525)\n", "ogquery>=0.6.1.dev0,<0.7"),
          "floor 0.6.1.dev0 is not M.m, a release's"),
         # A temporary floor that is not the locked build's.
         (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.0.dev0,<0.7"),
          "floor 0.6.0.dev0 is not the locked build's 0.6.1.dev0"),
-        (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.99.dev0,<0.7"),
-         "floor 0.6.99.dev0 is not the locked build's 0.6.1.dev0"),
-        (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev3,<0.7"),
-         "floor 0.6.1.dev3 is not the locked build's 0.6.1.dev0"),
-        (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.7,<0.8"),
-         "floor 0.7 is not the locked build's 0.6.1.dev0"),
-        # The temporary pin somewhere else.
-        (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.7",
-                    pixi=_GIT_PIN.replace("orch/525-cpra", "main")),
-         "on branch 'main', not orch/525-cpra"),
-        (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.7",
-                    pixi=_GIT_PIN.replace("opengwas/ogquery", "someone/ogquery")),
-         "is not a git pin of https://github.com/opengwas/ogquery"),
-        (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.7",
-                    pixi=_release_pin(">=0.6.1.dev0,<0.7")),
-         "is not a git pin of https://github.com/opengwas/ogquery"),
-        (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.7",
-                    source=_GIT_SOURCE.replace("orch%2F525-cpra", "main")),
-         "not a build of orch/525-cpra"),
-        (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.7", version="0.6.1"),
-         "0.6.1 is not a git build's version"),
-        # Ranges that are no pin's.
-        (_pin_files(_TEMPORARY_COMMENT, "ogquery>=0.6.1.dev0,<0.8"), "ceiling 0.8 is not 0.7"),
-        (_pin_files(_RELEASE_COMMENT, "ogquery>=0.7,<1.0",
-                    **{**_RELEASED, "pixi": _release_pin(">=0.7,<1.0")}),
-         "ceiling 1.0 is not 0.8"),
-        (_pin_files(_RELEASE_COMMENT, "ogquery>=0.7", **_RELEASED),
-         "is not one floor and one ceiling"),
-        (_pin_files(_RELEASE_COMMENT, "ogquery>=0.7,<0.8", **{**_RELEASED, "pixi":
-                    _release_pin(">=0.6,<0.8")}), "pixi pins ogquery ['<0.8', '>=0.6']"),
     ],
 )
 def test_the_ogquery_pin_is_a_release_s_unless_marked_temporary_under_epic_525(

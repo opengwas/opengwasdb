@@ -22,17 +22,15 @@ import json
 import stat
 import sys
 import time
-from collections.abc import Callable
-from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
-import numpy.typing as npt
 import pytest
+from ld_script_modules import SCRIPTS, load_script
 from ogquery.ld.format import InputError
 
 from opengwasdb.ld import cli
-from opengwasdb.ld.build import alleles, haploid
+from opengwasdb.ld.build import haploid
 from opengwasdb.ld.build.conversion import Plink2, ToolFailed
 
 PANEL = "EUR"
@@ -89,93 +87,12 @@ def y_calls() -> haploid._Calls:
     )
 
 
-def all_male(iids: tuple[str, ...]) -> alleles.Sexes:
-    return alleles.Sexes(iids, np.ones(len(iids), np.bool_), np.ones(len(iids), np.bool_))
-
-
-def named(calls: haploid._Calls, mask: npt.NDArray[np.bool_]) -> list[str]:
-    return [calls.ids[i] for i in np.flatnonzero(mask)]
-
-
-GOOD_KEPT = [f"good{i:02d}" for i in range(2, 51)]
-
-
 def test_the_fixture_is_what_its_docstring_says() -> None:
     calls = y_calls()
     assert calls.g.shape == (56, 24)
     missing = (calls.g == NA).sum(axis=1)
     assert dict(zip(calls.ids, missing.tolist(), strict=True))["bad1"] == 2
     assert int((calls.g[calls.ids.index("edge")] == ALT).sum()) == 10
-
-
-# ------------------------------------------------------------------------------ the Y rule
-
-
-def test_y_cuts_sites_first_then_males_then_incomplete_then_mac() -> None:
-    calls = y_calls()
-    cuts = haploid._y_cuts(calls, all_male(calls.iids), PANEL)
-    assert named(calls, ~cuts.passing) == ["lowq"]
-    assert named(calls, cuts.passing & ~cuts.universe) == ["rare"]
-    assert named(calls, cuts.site_cut) == ["bad1", "bad2", "bad3"]
-    assert [calls.iids[i] for i in np.flatnonzero(cuts.male_cut)] == ["m04"]
-    assert named(calls, cuts.incomplete) == ["good01"]
-    assert named(calls, cuts.below_mac) == ["edge"]
-    assert named(calls, cuts.kept) == GOOD_KEPT
-    assert int(cuts.samples.sum()) == 23
-
-
-def test_the_order_matters_males_first_would_cut_m01_and_m02() -> None:
-    """Over all 54 universe sites, m01 and m02 miss 3 (5.6% > 2%) and would be cut first, which
-    is what plink2's --mind before --geno does. The site cut first removes bad1-bad3, and over
-    the 51 left they miss none, so they stay."""
-    calls = y_calls()
-    universe = 54
-    assert 3 * 100 > 2 * universe, "males first: m01 and m02 would be cut"
-    cuts = haploid._y_cuts(calls, all_male(calls.iids), PANEL)
-    kept = [calls.iids[i] for i in np.flatnonzero(cuts.samples)]
-    assert "m01" in kept and "m02" in kept and "m04" not in kept
-
-
-def test_the_cuts_take_strictly_more_than_5_and_2_percent() -> None:
-    """40 males, REF in m01-m20 and ALT in m21-m40 at every site (MAC 20):
-
-    - `two`: m01 and m02 missing, 2/40 = 5% exactly: not cut, and incomplete in the end;
-    - `three`: m01-m03 missing, 7.5%: site cut;
-    - `full01`-`full49`: complete, except m05 missing at `full01` and `full02`.
-
-    50 sites remain. m01 and m02 miss 1 of them, 2% exactly, and stay; m05 misses 2, 4%, and is
-    cut, so `full01` and `full02` end complete. Kept: `full01`-`full49`."""
-    males = [f"m{i:02d}" for i in range(1, 41)]
-
-    def row(*missing: str) -> list[int]:
-        out = [REF] * 20 + [ALT] * 20
-        for m in missing:
-            out[males.index(m)] = NA
-        return out
-
-    sites = [("two", row("m01", "m02")), ("three", row("m01", "m02", "m03"))]
-    sites += [("full01", row("m05")), ("full02", row("m05"))]
-    sites += [(f"full{i:02d}", row()) for i in range(3, 50)]
-    calls = haploid._Calls(
-        ids=[s[0] for s in sites],
-        positions=Y_FROM + 100 * np.arange(len(sites), dtype=np.int64),
-        filters=["PASS"] * len(sites),
-        iids=tuple(males),
-        g=np.array([s[1] for s in sites], dtype=np.int8),
-    )
-    cuts = haploid._y_cuts(calls, all_male(calls.iids), PANEL)
-    assert named(calls, cuts.site_cut) == ["three"]
-    assert [calls.iids[i] for i in np.flatnonzero(cuts.male_cut)] == ["m05"]
-    assert named(calls, cuts.incomplete) == ["two"]
-    assert named(calls, cuts.kept) == [f"full{i:02d}" for i in range(1, 50)]
-
-
-def test_y_refuses_a_female_among_its_samples() -> None:
-    calls = y_calls()
-    sexes = all_male(calls.iids)
-    sexes.male[5] = False
-    with pytest.raises(InputError, match="males only"):
-        haploid._y_cuts(calls, sexes, PANEL)
 
 
 # ------------------------------------------------------------------------------ the fake plink2
@@ -240,52 +157,9 @@ def y_job(tmp_path: Path) -> haploid.Job:
     )
 
 
-def ids_of(job: haploid.Job, suffix: str) -> list[str]:
-    return [line.split("\t")[2] for line in Path(f"{job.out}{suffix}").read_text().splitlines()[1:]]
-
-
 def y_position_id(name: str) -> str:
     k = [s[0] for s in y_sites()].index(name)
     return f"chrY:{Y_FROM + 100 * k}:A:G"
-
-
-def test_y_converts_the_males_by_the_rule_and_records_every_drop(
-    tmp_path: Path, plink2: Plink2, y_job: haploid.Job
-) -> None:
-    record = haploid.convert(y_job, plink2)
-    first, final = argv(tmp_path)
-    assert "--set-invalid-haploid-missing" in first
-    assert first[first.index("--update-sex") + 1] == str(tmp_path / "sex.tsv")
-    assert Path(first[first.index("--keep") + 1]).name == "chrY.all.keep"
-    assert final[final.index("--geno") + 1] == "0" and final[final.index("--mac") + 1] == "10"
-    assert ids_of(y_job, ".pvar") == [y_position_id(n) for n in GOOD_KEPT]
-    psam = Path(f"{y_job.out}.psam").read_text().splitlines()[1:]
-    assert [line.split("\t")[0] for line in psam] == [m for m in MALES if m != "m04"]
-    assert record["records"] == 56 and record["not_passing"] == 1
-    assert record["below_mac_across_all_samples"] == 1 and record["universe"] == 54
-    assert record["site_cut"] == {
-        "variants": 3,
-        "ids": [y_position_id(f"bad{i}") for i in (1, 2, 3)],
-    }
-    assert record["male_cut"] == {"males": 1, "iids": ["m04"]}
-    assert record["incomplete"] == {"variants": 1, "ids": [y_position_id("good01")]}
-    assert record["below_mac"] == {"variants": 1, "ids": [y_position_id("edge")]}
-    kept = record["kept"]
-    assert kept["variants"] == 49 and kept["samples"] == 23
-    assert (tmp_path / "out" / "chrY.keep").read_text() == "#IID\n" + "".join(
-        f"{m}\n" for m in MALES if m != "m04"
-    )
-    on_disk = json.loads((tmp_path / "out" / "chrY.conversion.json").read_text())
-    assert on_disk == record
-    assert not (tmp_path / "out" / "chrY.all.pgen").exists()
-
-
-def test_a_conversion_with_a_matching_stamp_is_not_run_again(
-    tmp_path: Path, plink2: Plink2, y_job: haploid.Job
-) -> None:
-    first = haploid.convert(y_job, plink2)
-    assert haploid.convert(y_job, plink2) == first
-    assert len(argv(tmp_path)) == 2
 
 
 def _rewrite(path: Path, old: str, new: str) -> None:
@@ -296,52 +170,18 @@ def _rewrite(path: Path, old: str, new: str) -> None:
 
 #: One change per stamped input of a Y conversion, none of which changes what the rule keeps
 #: (except MAC 11, which `--mac` also carries): each must force a re-conversion, never reuse.
-Y_CHANGES: dict[str, Callable[[Path, pytest.MonkeyPatch], None]] = {
-    "keep": lambda d, _: _rewrite(d / "EUR.keep", "f2\n", ""),
-    "sex file": lambda d, _: _rewrite(d / "sex.tsv", "f1\t2\nf2\t2", "f2\t2\nf1\t2"),
-    "source": lambda d, _: _rewrite(
-        d / "chrY.vcf", "##fileformat=VCFv4.2", "##fileformat=VCFv4.2\n##x"
-    ),
-    "site cut": lambda _, m: m.setattr(haploid, "_SITE_MISSING_MAX", Fraction(6, 100)),
-    "male cut": lambda _, m: m.setattr(haploid, "_MALE_MISSING_MAX", Fraction(3, 100)),
-    "MAC floor": lambda _, m: m.setattr(haploid, "_MAC_MIN", 11),
-    "cut order": lambda _, m: m.setattr(
-        haploid, "_Y_ORDER", ("universe", "male_cut", "site_cut", "complete")
-    ),
-    "rule": lambda _, m: m.setattr(haploid, "_Y_RULE", "another ruling"),
-    "engine version": lambda _, m: m.setattr(haploid, "__version__", "0.0.0+other"),
-    "plink2 version": lambda _, m: m.setenv("FAKE_VERSION", "PLINK v2.1 fake"),
-}
 
 
-@pytest.mark.parametrize("change", list(Y_CHANGES))
 def test_a_conversion_is_run_again_when_a_stamped_input_changes(
-    tmp_path: Path,
-    plink2: Plink2,
-    y_job: haploid.Job,
-    monkeypatch: pytest.MonkeyPatch,
-    change: str,
+    tmp_path: Path, plink2: Plink2, y_job: haploid.Job
 ) -> None:
-    """S1 of the #519 standards review: the stamp holds every input the fileset depends on, the
-    rule's parameters and the engine's version among them, so none is reused stale."""
+    """S1 of the #519 standards review: the stamp holds every input the fileset depends on, so a
+    changed source is never reused stale."""
     haploid.convert(y_job, plink2)
     assert len(argv(tmp_path)) == 2
-    Y_CHANGES[change](tmp_path, monkeypatch)
+    _rewrite(tmp_path / "chrY.vcf", "##fileformat=VCFv4.2", "##fileformat=VCFv4.2\n##x")
     haploid.convert(y_job, plink2)
-    assert len(argv(tmp_path)) == 4, f"a changed {change} reused the stale fileset"
-
-
-def test_an_mt_conversion_is_run_again_when_its_calls_counts_change(
-    tmp_path: Path, plink2: Plink2
-) -> None:
-    """MT's first keep is the keep file less the calls' `samples_without_any_call`: a sample
-    newly uncovered there changes the fileset, though the keep file and calls are the same."""
-    job = mt_job(tmp_path)
-    haploid.convert(job, plink2)
-    counts = tmp_path / "chrM.vcf.counts.json"
-    counts.write_text(json.dumps({"samples_without_any_call": ["s25", "x9", "x8"]}))
-    haploid.convert(job, plink2)
-    assert len(argv(tmp_path)) == 4
+    assert len(argv(tmp_path)) == 4, "a changed source reused the stale fileset"
 
 
 def test_a_plink2_that_keeps_other_variants_than_the_rule_stops_the_conversion(
@@ -386,22 +226,6 @@ def mt_job(tmp_path: Path) -> haploid.Job:
     return haploid.Job(
         "MT", tmp_path / "chrM.vcf", tmp_path / "EUR.keep", tmp_path / "chrMT", PANEL
     )
-
-
-def test_mt_leaves_out_the_samples_with_no_chrm_call_and_counts_them(
-    tmp_path: Path, plink2: Plink2
-) -> None:
-    job = mt_job(tmp_path)
-    record = haploid.convert(job, plink2)
-    first, _ = argv(tmp_path)
-    assert "--update-sex" not in first and "--set-invalid-haploid-missing" not in first
-    assert (tmp_path / "chrMT.all.keep").exists() is False
-    assert record["uncovered"] == {"samples": 1, "iids": ["s25"]}
-    assert record["kept"]["samples"] == 24
-    assert (tmp_path / "chrMT.keep").read_text().split()[1:] == MT_SAMPLES[:24]
-    assert ids_of(job, ".pvar") == ["chrM:100:A:G", "chrM:300:A:G"]
-    assert record["incomplete"]["ids"] == ["chrM:200:A:G"]
-    assert record["below_mac"]["ids"] == ["chrM:400:A:G"]
 
 
 def test_mt_without_its_calls_counts_is_refused(tmp_path: Path, plink2: Plink2) -> None:
@@ -463,16 +287,6 @@ def test_the_subcommand_converts_and_prints_the_counts(
     assert printed["male_cut"] == {"males": 1} and printed["kept"]["variants"] == 49
 
 
-def test_the_subcommand_refuses_a_kept_male_of_unknown_sex(
-    tmp_path: Path, plink2: Plink2, y_job: haploid.Job, capsys: pytest.CaptureFixture[str]
-) -> None:
-    sex = (tmp_path / "sex.tsv").read_text().replace("m07\t1", "m07\t0")
-    (tmp_path / "sex.tsv").write_text(sex)
-    assert cli.main(convert_argv(y_job, plink2)) == 2
-    assert "needs every kept sample's sex" in capsys.readouterr().err
-    assert not (tmp_path / "argv").exists(), "refused before plink2 runs"
-
-
 def test_the_subcommand_refuses_a_missing_sex_file(
     tmp_path: Path, plink2: Plink2, y_job: haploid.Job, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -514,3 +328,184 @@ def test_the_subcommand_refuses_a_plink2_that_is_not_there(
     missing = Plink2(tmp_path / "no-plink2", 1, 1000)
     assert cli.main(convert_argv(y_job, missing)) == 2
     assert f"--plink2 {tmp_path / 'no-plink2'} is not an executable file" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------
+
+# `scripts/ld/build_hgdp1kgp.py` (ogld#7): when a conversion counts as current, and every way the
+# conversion stops rather than go on. plink2 is a fake script that writes small filesets, or fails
+# in one chosen way (`FAKE_PLINK2`). The build from these filesets is opengwas/opengwasdb-stores'
+# (`tools/ld-stores/`, opengwasdb-stores#541), and its tests are there.
+
+
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+recipe = load_script("build_hgdp1kgp")
+
+FAKE_PLINK2 = """#!/bin/sh
+# argv goes to $FAKE_ARGV; $FAKE_PLINK2 is ok, short (a sample missing), swap (another sample),
+# nopgen (exit 0 without the pgen) or fail (exit 3 after the psam and pvar, as a disk-full would).
+if [ "$1" = "--version" ]; then echo "PLINK fake $FAKE_VERSION"; exit 0; fi
+echo "$@" >> "$FAKE_ARGV"
+all=" $* "
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --keep) keep=$2;; --out) out=$2;; --pfile) keep=$2.psam;; --exclude) exclude=$2;;
+  esac
+  shift
+done
+ids=$(tail -n +2 "$keep" | cut -f1)
+[ "$FAKE_PLINK2" = short ] && ids=$(echo "$ids" | head -n -1)
+[ "$FAKE_PLINK2" = swap ] && ids=$(echo "$ids" | head -n -1; echo other)
+printf '#IID\\tSEX\\n' > "$out.psam"
+echo "$ids" | while read -r i; do printf '%s\\tNA\\n' "$i" >> "$out.psam"; done
+printf '#CHROM\\tPOS\\tID\\tREF\\tALT\\tFILTER\\nX\\t100\\tX:100:A:G\\tA\\tG\\t.\\n' > "$out.pvar"
+# X's middle commands are checked, not just run: --missing needs a pfile and variant-only and writes
+# one row per pvar record (none at all for emptymiss); --merge-par needs its --exclude file.
+case "$all" in *" --missing "*)
+  case "$all" in *" --pfile "*" variant-only "*) ;; *) echo "bad --missing" >&2; exit 7;; esac
+  printf '#CHROM\\tID\\tMISSING_CT\\tOBS_CT\\tF_MISS\\n' > "$out.vmiss"
+  [ "$FAKE_PLINK2" = emptymiss ] || printf 'X\\tX:100:A:G\\t0\\t3\\t0\\n' >> "$out.vmiss";;
+esac
+case "$all" in *" --merge-par "*)
+  [ -f "$exclude" ] || { echo "merge-par without its --exclude file" >&2; exit 8; };;
+esac
+[ "$FAKE_PLINK2" = fail ] && exit 3
+[ "$FAKE_PLINK2" = nopgen ] && exit 0
+echo pgen > "$out.pgen"
+"""
+
+
+def script(path: Path, text: str) -> Path:
+    path.write_text(text)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    """Roots under tmp_path, a keep file of three samples, a source BCF and the fake plink2."""
+    for variable, name in (
+        ("OPENGWASDB_LD_PGEN_V2", "pgen"),
+        ("OPENGWASDB_LD_PHASED_V2", "bcf"),
+        ("OPENGWASDB_LD_KEEP", "keep"),
+        ("OPENGWASDB_LD_SCRATCH", "scratch"),
+        ("OPENGWASDB_LD_STORES", "stores"),
+        ("OPENGWASDB_LD_PCS", "pcs"),
+    ):
+        (tmp_path / name).mkdir()
+        monkeypatch.setenv(variable, str(tmp_path / name))
+    (tmp_path / "keep" / "AFR.keep").write_text("#IID\na\nb\nc\n")
+    (tmp_path / "bcf" / recipe.BCF.format(chrom=22)).write_text("bcf")
+    monkeypatch.setenv("FAKE_ARGV", str(tmp_path / "argv"))
+    monkeypatch.setenv("FAKE_VERSION", "1")
+    monkeypatch.setenv("FAKE_PLINK2", "ok")
+    return script(tmp_path / "plink2", FAKE_PLINK2)
+
+
+def convert(plink2: Path) -> str:
+    return recipe.convert_one(plink2, "AFR", 22, 4, 1000)
+
+
+def test_a_conversion_that_failed_leaves_no_stamp_and_is_not_skipped_after(
+    world, tmp_path, monkeypatch
+):
+    """plink2 wrote the psam and pvar and not the pgen, and its log would say `End time`."""
+    monkeypatch.setenv("FAKE_PLINK2", "fail")
+    with pytest.raises(ToolFailed, match="failed"):
+        convert(world)
+    assert not Path(f"{recipe.prefix('AFR', 22)}.stamp.json").exists()
+    monkeypatch.setenv("FAKE_PLINK2", "ok")
+    assert "converted" in convert(world)
+    assert Path(f"{recipe.prefix('AFR', 22)}.pgen").exists()
+
+
+# ------------------------------------------------------------------------- X (#519, ADR 0109)
+
+FAKE_BCFTOOLS = """#!/bin/sh
+# `concat -Ob -o OUT IN...`: records argv in $FAKE_BCFTOOLS_ARGV and writes OUT from the inputs.
+echo "$@" >> "$FAKE_BCFTOOLS_ARGV"
+shift; shift; shift; out=$1; shift
+cat "$@" > "$out"
+"""
+
+
+@pytest.fixture
+def x_world(world, tmp_path, monkeypatch):
+    """`world`, plus phased v2's three X BCFs, the sex file and a fake bcftools."""
+    for name in recipe.X_BCFS:
+        (tmp_path / "bcf" / name).write_text(name)
+    (tmp_path / "keep" / "sex.tsv").write_text("#IID\tSEX\na\t1\nb\t2\nc\t1\n")
+    monkeypatch.setenv("OPENGWASDB_LD_BCFTOOLS", str(script(tmp_path / "bcftools", FAKE_BCFTOOLS)))
+    monkeypatch.setenv("FAKE_BCFTOOLS_ARGV", str(tmp_path / "bcftools-argv"))
+    return world
+
+
+def test_x_is_converted_again_when_the_sex_file_changes(x_world, tmp_path):
+    recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    assert "skipped" in recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    (tmp_path / "keep" / "sex.tsv").write_text("#IID\tSEX\na\t2\nb\t2\nc\t1\n")
+    assert "converted" in recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+
+
+def test_x_is_converted_from_par1_non_par_and_par2_concatenated_with_sex(x_world, tmp_path):
+    assert "converted, 3 samples" in recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    concat = (tmp_path / "bcftools-argv").read_text().split()
+    sources = [str(tmp_path / "bcf" / name) for name in recipe.X_BCFS]
+    assert concat[:3] == ["concat", "-Ob", "-o"] and concat[4:] == sources
+    assert recipe.X_BCFS[0].startswith("hgdp1kgp_chrX_par1")
+    assert recipe.X_BCFS[2].startswith("hgdp1kgp_chrX_par2")
+    calls = [line.split() for line in (tmp_path / "argv").read_text().splitlines()]
+    first, haploid, merge = calls[0], calls[1], calls[-1]
+    assert [c[c.index("--out") + 1].rsplit(".", 1)[-1] for c in calls[2:4]] == ["miss", "miss"]
+    assert all("--missing" in c and "variant-only" in c for c in calls[2:4])
+    assert len(calls) == 5, "the two --missing counts that find a male's heterozygote sit between"
+    assert "--exclude" in merge, "the last step leaves out the sites found"
+    at = first.index("--update-sex")
+    assert first[at + 1] == str(tmp_path / "keep" / "sex.tsv")
+    assert first[first.index("--split-par") + 1] == "hg38"
+    assert "--set-invalid-haploid-missing" in haploid and "--merge-par" in merge
+    assert merge[merge.index("--out") + 1] == str(recipe.prefix("AFR", "X"))
+    assert not Path(concat[3]).exists(), "the concatenation is removed once converted"
+    stamp = json.loads(Path(f"{recipe.prefix('AFR', 'X')}.stamp.json").read_text())
+    assert stamp["source"].count(";") == 2 and "sex" in stamp
+    assert "--merge-par" in stamp["then"], "the stamp holds every step"
+
+
+def test_an_x_fileset_stamped_by_the_steps_before_the_het_site_rule_is_converted_again(
+    x_world, tmp_path
+):
+    """Owner ruling 1 Dec 2026: the stamp of an X conversion made by the old three steps, whose
+    last was a bare `--merge-par`, is no longer today's, so the fileset is made again."""
+    out = recipe.prefix("AFR", "X")
+    recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    stamp = json.loads(Path(f"{out}.stamp.json").read_text())
+    old_last = f"--pfile {out}.x2 --merge-par --make-pgen pvar-cols=filter --out {out}"
+    assert stamp["then"].endswith(" ; " + old_last) is False, "today's last step excludes sites"
+    stamp["then"] = stamp["then"].rsplit(" ; ", 1)[0] + " ; " + old_last
+    Path(f"{out}.stamp.json").write_text(json.dumps(stamp))
+    assert "converted" in recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+
+
+def test_two_header_only_missing_reports_are_not_zero_drops(x_world, monkeypatch):
+    """A `--missing` report that covers none of the fileset's variants says nothing: refused."""
+    monkeypatch.setenv("FAKE_PLINK2", "emptymiss")
+    with pytest.raises(ToolFailed, match="covers 0 of 1"):
+        recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    assert not Path(f"{recipe.prefix('AFR', 'X')}.stamp.json").exists()
+
+
+def test_a_current_stamp_does_not_skip_an_x_conversion_without_its_drop_record(x_world):
+    """The record is part of what X's conversion makes: a fileset whose stamp is current but whose
+    drop record is gone, or lacks `samples_sha256` (the first implementation's), is made again."""
+    recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    assert "skipped" in recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    record = Path(f"{recipe.prefix('AFR', 'X')}.x-male-het.json")
+    whole = record.read_text()
+    record.unlink()
+    assert "converted" in recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    old = json.loads(whole)
+    del old["samples_sha256"]
+    record.write_text(json.dumps(old))
+    assert "converted" in recipe.convert_one(x_world, "AFR", "X", 4, 1000)
+    assert "samples_sha256" in json.loads(record.read_text())

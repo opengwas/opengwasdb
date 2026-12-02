@@ -54,8 +54,9 @@ before the pool is created), so those dicts are never pickled per task.
 ## Consequences
 
 - `n_workers` is a pure runtime knob; results are independent of it. Verified by
-  `test_two_workers_matches_serial` (serial and 2-worker builds are bit-identical)
-  and by a full chr1×1000 build (6m23s end to end, Pass 2 in 29s, no deadlock).
+  a full chr1×1000 build (6m23s end to end, Pass 2 in 29s, no deadlock); a pool that
+  returns a column against another Analysis fails the build
+  (`TestParallelBandWrite::test_a_pool_that_yields_out_of_order_fails_loudly`).
 - Pass 1 is now the dominant wall-clock cost (~2.5h serial for ukb-b) since Pass 2
   drops from tens of hours to tens of minutes. Pass 1 is safely parallelisable
   later with the same disk-spill trick if that time matters, but the union-

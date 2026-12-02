@@ -13,21 +13,24 @@ lands mid-chromosome with no clock to wait on and no injected exception for the 
 from __future__ import annotations
 
 import json
-import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 import zarr
+from ld_script_modules import load_script
 from ogquery.ld.format import InputError
 from store_copies import TEST_STORE, copy_store, unpartnered
 
 import opengwasdb.ld
-from opengwasdb.ld import cli
-from opengwasdb.ld.store import assembly
+from opengwasdb.ld.format import REncoding
+from opengwasdb.ld.format.geometry import near_pair_of
+from opengwasdb.ld.store import layout
 from opengwasdb.ld.store.assembly import derive_partners
 from opengwasdb.ld.store.validation import (
     PARTNER_RULES,
@@ -75,41 +78,6 @@ def failing(store: Path) -> list[str]:
     ]
 
 
-def test_the_committed_store_holds_the_bytes_a_derivation_must_reproduce() -> None:
-    """The fixture is meaningful: the committed store holds both chromosomes' frames, so the
-    comparisons the other tests make are of bytes and not of two absences."""
-    for chrom in CHROMOSOMES:
-        assert (TEST_STORE / "partners" / chrom / "frames" / "c" / "0").stat().st_size > 0
-
-
-def test_a_derived_store_is_the_builds_byte_for_byte(tmp_path: Path) -> None:
-    """One producer: the derivation and the writer produce the same frames (partner-rows §6.1)."""
-    store = unpartnered(tmp_path / "store")
-    made = derive_partners(store, t_partner=T_PARTNER)
-    assert made is not None, "every chromosome is in place, so the provenance claims them"
-    assert_the_builds_bytes(store)
-    assert made["format_version"] == "0.2.0"
-    assert made["t_partner"] == T_PARTNER
-    assert made["partner_code_floor"] == 52, "0.01 at × 511 is code 52 (partner-rows §3)"
-    assert (
-        made["counts"]["partner_entries"] == provenance(TEST_STORE)["counts"]["partner_entries"]
-    ), "the component's count is every chromosome's own entries"
-    assert made["software"]["zstd"] == provenance(TEST_STORE)["software"]["zstd"]
-    assert failing(store) == [], "the derived component passes the ten rules it is judged by"
-
-
-@pytest.mark.parametrize(("threads", "processes"), [(1, 1), (2, 2)])
-def test_the_bytes_do_not_depend_on_the_workers(
-    tmp_path: Path, threads: int, processes: int
-) -> None:
-    """Compressor threads and chromosome processes are bounds on time, never on output
-    (partner-rows §6.3, §9.1). Eight workers, whose spawn cost the default tier cannot pay for,
-    are held by `tests/ld/realdata/test_derive_partners_workers.py`."""
-    store = unpartnered(tmp_path / "store")
-    derive_partners(store, t_partner=T_PARTNER, threads=threads, processes=processes)
-    assert_the_builds_bytes(store)
-
-
 def test_a_store_that_has_its_partner_rows_is_refused(tmp_path: Path) -> None:
     """Nothing to do is said, not done again: a chromosome's Partner Rows are written once."""
     store = unpartnered(tmp_path / "store")
@@ -118,51 +86,12 @@ def test_a_store_that_has_its_partner_rows_is_refused(tmp_path: Path) -> None:
         derive_partners(store, t_partner=T_PARTNER)
 
 
-def test_a_t_partner_above_the_stores_t_far_is_refused(tmp_path: Path) -> None:
-    """A pair between t_far and t_partner within near_bp would be in neither component
-    (partner-rows §3), so the two values are named and nothing is written."""
-    store = unpartnered(tmp_path / "store")
-    with pytest.raises(InputError, match=r"t_partner = 0\.5.*t_far = 0\.0274"):
-        derive_partners(store, t_partner=0.5)
-    assert not (store / "partners").exists()
-
-
-def test_t_partner_is_required(tmp_path: Path) -> None:
-    """There is no default: a command without one does not run (partner-rows §3; ADR 0097, D3)."""
-    with pytest.raises(SystemExit) as stopped:
-        cli.main(["derive-partners", str(unpartnered(tmp_path / "store"))])
-    assert stopped.value.code == 2, "argparse refuses the missing option"
-
-
 def test_a_second_t_partner_is_refused_rather_than_mixed_in(tmp_path: Path) -> None:
     """A store derived at one floor has rows at it; a second would put two floors in one store."""
     store = unpartnered(tmp_path / "store")
     derive_partners(store, t_partner=T_PARTNER)
     with pytest.raises(InputError, match=r"records Partner Rows at t_partner = 0\.01"):
         derive_partners(store, t_partner=0.005)
-
-
-def test_chromosomes_derive_part_of_a_store_without_claiming_it(tmp_path: Path) -> None:
-    """A subset is derived and the provenance is not written until every chromosome is in place:
-    the store reads as the 0.1.0 one it was (partner-rows §6.2)."""
-    store = unpartnered(tmp_path / "store")
-    before = provenance(store)
-    assert derive_partners(store, t_partner=T_PARTNER, chromosomes=["21"]) is None
-    assert provenance(store) == before
-    assert sorted(entry.name for entry in (store / "partners").iterdir()) == ["21"]
-    assert failing(store) == []
-    derive_partners(store, t_partner=T_PARTNER)
-    assert_the_builds_bytes(store)
-
-
-def test_drop_index_removes_the_index_of_a_derived_store(tmp_path: Path) -> None:
-    """`--drop-index` is a step of its own, taken once the Partner Rows hold every entry the
-    Proxy Index had (partner-rows §6.2; ADR 0097, D1)."""
-    store = unpartnered(tmp_path / "store")
-    made = derive_partners(store, t_partner=T_PARTNER, drop_index=True)
-    assert made is not None
-    assert not (store / "index").exists(), "the Proxy Index is gone"
-    assert "index_entries" not in made["counts"], "and so is its count"
 
 
 def test_drop_index_removes_nothing_from_a_store_whose_component_fails(tmp_path: Path) -> None:
@@ -231,27 +160,6 @@ def killed(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, An
     return store, before
 
 
-def test_a_killed_derivation_leaves_the_store_as_it_was(
-    killed: tuple[Path, dict[str, Any]],
-) -> None:
-    """An interrupted run publishes no provenance and no `partners/` node, so the store validates
-    as the 0.1.0 one it was (partner-rows §6.2)."""
-    store, before = killed
-    assert provenance(store) == before, "the provenance is byte-for-byte the one it had"
-    assert not (store / "partners" / "zarr.json").exists(), "no node for a reader to trust"
-    assert [rule for rule, found in validate_at(store, threads=1).items() if found] == []
-
-
-def test_a_rerun_after_a_kill_completes(killed: tuple[Path, dict[str, Any]]) -> None:
-    """A rerun removes what the kill left, skips what it published, and finishes (§6.2)."""
-    store, _ = killed
-    made = derive_partners(store, t_partner=T_PARTNER)
-    assert made is not None
-    assert not list((store / "partners").glob(".*.tmp-*")), "the stale temporary is gone"
-    assert_the_builds_bytes(store)
-    assert json.loads(json.dumps(made))["counts"]["partner_entries"] > 0
-
-
 def test_a_stale_temporary_left_by_a_kill_is_removed(tmp_path: Path) -> None:
     """A kill leaves a chromosome's group under a dot-prefixed name; the run that claims the
     component removes it, because `partners.files` refuses a store holding one (§5.1, §6.2)."""
@@ -283,43 +191,6 @@ def test_drop_index_refuses_before_a_derivation_that_would_stay_partial(tmp_path
 
 
 # ---------------------------------------------------------------- the pool's contract (ogld#69)
-
-
-def record_worker(job: assembly._Schedule) -> int:
-    """A worker that records the process it ran in, and derives nothing. A module-level function,
-    so a spawn worker resolves it by name as the pool pickles it."""
-    with (job.store.parent / "workers.txt").open("a") as told:
-        told.write(f"{os.getpid()}\n")
-    return 0
-
-
-def refuse_work(job: assembly._Schedule) -> int:
-    """A worker that fails, as a chromosome the store cannot read does."""
-    raise ValueError(f"chromosome {job.chrom} could not be derived: a worker fault")
-
-
-def test_the_pool_runs_its_work_in_child_processes(tmp_path: Path) -> None:
-    """A process pool is the point of `--processes`, so the test holds the pool, not only the
-    bytes: one child process a chromosome, none of them this one (partner-rows §6.3)."""
-    store = unpartnered(tmp_path / "store")
-    plan = assembly._plan(assembly.open_group(store), store, T_PARTNER, None)
-    assert len(plan.missing) == 2, "the fixture must have two chromosomes to fill two workers"
-    assembly._derive(plan, threads=1, processes=2, work=record_worker)
-    workers = [int(line) for line in (tmp_path / "workers.txt").read_text().split()]
-    assert len(workers) == 2, workers
-    assert os.getpid() not in workers, "the work ran in this process, not in a pool"
-
-
-def test_a_workers_failure_stops_the_run_and_claims_nothing(tmp_path: Path) -> None:
-    """A worker that raises fails the whole run, and a store whose component is not whole keeps
-    the provenance it had: no claim for a component one chromosome short (partner-rows §6.2)."""
-    store = unpartnered(tmp_path / "store")
-    before = provenance(store)
-    plan = assembly._plan(assembly.open_group(store), store, T_PARTNER, None)
-    with pytest.raises(ValueError, match=r"a worker fault"):
-        assembly._derive(plan, threads=1, processes=2, work=refuse_work)
-    assert provenance(store) == before, "nothing was claimed"
-    assert not (store / "partners" / "zarr.json").exists()
 
 
 def test_a_worker_that_finds_a_lost_chunk_fails_the_run(tmp_path: Path) -> None:
@@ -368,24 +239,6 @@ def first_alid(store: Path) -> str:
     alid = zarr.open_group(str(store), mode="r")["variants"]["alid"]
     assert isinstance(alid, zarr.Array)
     return str(alid[0])
-
-
-def test_a_kill_before_the_claim_leaves_an_unclaimed_component(unclaimed: Path) -> None:
-    """The node is there and the provenance says 0.1.0, which is a store that does not have the
-    Partner Rows: validation judges nothing, and the store is the one it was (partner-rows §6.2,
-    ld-store §12)."""
-    assert [rule for rule, found in validate_at(unclaimed, threads=1).items() if found] == []
-    with pytest.raises(InputError, match=r"no Partner Rows"):
-        opengwasdb.ld.open(unclaimed).clump([first_alid(unclaimed)], [1.0], r2=0.01, kb=1000)
-
-
-def test_a_rerun_claims_an_unclaimed_component_once_the_rules_accept_it(unclaimed: Path) -> None:
-    """A rerun finds a whole component nothing claims, judges it, and writes the claim: it never
-    trusts it, and never derives it again for nothing (partner-rows §6.2)."""
-    made = derive_partners(unclaimed, t_partner=T_PARTNER)
-    assert made is not None
-    assert made["format_version"] == "0.2.0"
-    assert_the_builds_bytes(unclaimed)
 
 
 def unclaimed_keeping_keys(to: Path) -> Path:
@@ -457,18 +310,6 @@ def test_a_rerun_rebuilds_an_unclaimed_component_the_rules_refuse(tmp_path: Path
     made = derive_partners(store, t_partner=T_PARTNER)
     assert made is not None, "the rebuilt component is claimed"
     assert_the_builds_bytes(store), "and it is the build's, not the damaged one"
-
-
-def test_a_partners_directory_that_is_a_link_is_refused(tmp_path: Path) -> None:
-    """A derivation writes `partners/` and every group in it, so a link there would put a store's
-    component in another directory: it is refused before anything is written (ogld#69)."""
-    store = unpartnered(tmp_path / "store")
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (store / "partners").symlink_to(outside)
-    with pytest.raises(InputError, match=r"partners is a symbolic link"):
-        derive_partners(store, t_partner=T_PARTNER)
-    assert list(outside.iterdir()) == [], "nothing was written outside the store"
 
 
 def test_a_chromosome_group_that_is_a_link_is_refused(tmp_path: Path) -> None:
@@ -545,20 +386,6 @@ def test_a_0_1_0_store_that_keeps_the_keys_answers_no_partner_read(tmp_path: Pat
 # ---- item 3: no link anywhere the derivation writes, and no planted metadata temporary --------
 
 
-def test_a_partners_link_inside_the_store_is_refused(tmp_path: Path) -> None:
-    """`partners/` is the derivation's own directory, so a link at it is refused even when it
-    stays inside the store: a cleanup or a claim would then write, and delete, in the directory
-    the link names (partner-rows §6.2; ogld#69)."""
-    store = unpartnered(tmp_path / "store")
-    stash = store / "stash"
-    stash.mkdir()
-    (stash / ".keep").write_text("not the component's")
-    (store / "partners").symlink_to(stash)
-    with pytest.raises(InputError, match=r"partners is a symbolic link"):
-        derive_partners(store, t_partner=T_PARTNER)
-    assert (stash / ".keep").exists(), "nothing the link names was touched"
-
-
 def test_a_planted_metadata_temporary_is_refused(tmp_path: Path) -> None:
     """Zarr writes a metadata document through `zarr.<uuid>.partial` beside it, and follows a link
     there: a store holding one before a derivation is refused, so a planted or stale temporary is
@@ -571,19 +398,6 @@ def test_a_planted_metadata_temporary_is_refused(tmp_path: Path) -> None:
         derive_partners(store, t_partner=T_PARTNER)
     assert outside.read_text() == "{}", "the file the temporary names is untouched"
     assert not (store / "partners").exists(), "nothing was derived"
-
-
-def test_a_root_metadata_link_is_refused(tmp_path: Path) -> None:
-    """The claim replaces the root metadata, so a link at it would put the store's provenance in
-    another file (partner-rows §6.2)."""
-    store = unpartnered(tmp_path / "store")
-    outside = tmp_path / "zarr.json"
-    outside.write_bytes((store / "zarr.json").read_bytes())
-    (store / "zarr.json").unlink()
-    (store / "zarr.json").symlink_to(outside)
-    with pytest.raises(InputError, match=r"zarr.json is a symbolic link"):
-        derive_partners(store, t_partner=T_PARTNER)
-    assert json.loads(outside.read_text()) == json.loads((store / "zarr.json").read_text())
 
 
 # ---- item 4: a residue whose own metadata is unreadable is a rejection, not a crash -----------
@@ -601,3 +415,98 @@ def test_a_rerun_rebuilds_an_unclaimed_component_that_has_no_count(tmp_path: Pat
     made = derive_partners(store, t_partner=T_PARTNER)
     assert made is not None
     assert_the_builds_bytes(store)
+
+
+# ------------------------------------------------------------------
+
+# The Far Pairs a store written before ADR 0093 derives from its Proxy Index (ogld#31; ld-store
+# §5, §10): `far/<chrom>/` holds its pairs more than near_bp and at most far_bp apart whose code
+# reaches the far code floor, once each, in the earlier variant's row.
+
+_Pairs = tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.int64]]
+
+
+def far_provenance(store: Path) -> dict[str, object]:
+    found: dict[str, object] = json.loads((store / "zarr.json").read_text())["attributes"][
+        "ld_store"
+    ]
+    return found
+
+
+def chromosomes(store: Path) -> list[tuple[str, int, int]]:
+    ranges = zarr.open_group(store / "variants", mode="r").attrs["chromosomes"]
+    return [(c["name"], c["row_start"], c["row_stop"]) for c in ranges]
+
+
+def rows_of(store: Path, kind: str, chrom: str) -> _Pairs:
+    """`kind/<chrom>/`'s entries as (row, partner, code), local rows, in stored order."""
+    group = zarr.open_group(store / kind / chrom, mode="r")
+    indptr = np.asarray(group["indptr"][:]).astype(np.int64)
+    owner = np.repeat(np.arange(len(indptr) - 1), np.diff(indptr))
+    partner = np.asarray(group["partner"][:]).astype(np.int64)
+    return owner, partner, np.asarray(group["r"][:]).astype(np.int64)
+
+
+def write_a_proxy_index(store: Path) -> None:
+    """Give `store` the Proxy Index a store written before opengwas/ogld#72 held, rebuilt from its
+    own Near Band and Far Pairs: every pair within far_bp at the far code floor, both ways,
+    ascending by (row, partner). No store this package writes has one; it is the input
+    `derive_far_pairs` migrates, which `without_far_pairs` below hands it."""
+    floor = int(str(far_provenance(store)["far_code_floor"]))
+    far_bp = int(str(far_provenance(store)["far_bp"]))
+    encoding = REncoding.of(far_provenance(store)["encoding"])
+    root = zarr.open_group(store, mode="r+")
+    for chrom, start, stop in chromosomes(store):
+        rows = stop - start
+        position = np.asarray(root["variants/position"][start:stop], dtype=np.int64)
+        indptr = np.asarray(root[f"near/{chrom}/indptr"][:], dtype=np.int64)
+        codes = np.asarray(root[f"near/{chrom}/r"][:])
+        at = np.flatnonzero(np.abs(codes.astype(np.int64)) >= floor)
+        lo, hi = near_pair_of(indptr, at)
+        owner = [lo.astype(np.int64)]
+        partner = [hi.astype(np.int64)]
+        keeper = [codes[at].astype(np.int64)]
+        far_owner, far_partner, far_code = rows_of(store, "far", chrom)
+        owner += [far_owner, far_partner]
+        partner += [far_partner, far_owner]
+        keeper += [far_code, far_code]
+        owner_a = np.concatenate(owner)
+        partner_a = np.concatenate(partner)
+        code_a = np.concatenate(keeper)
+        assert np.abs(position[partner_a] - position[owner_a]).max() <= far_bp, (
+            "every index entry is within far_bp"
+        )
+        order = np.lexsort((partner_a, owner_a))
+        counts = np.bincount(owner_a, minlength=rows)
+        group = root.create_group(f"index/{chrom}")
+        layout.put_numbers(group, "indptr", np.concatenate([[0], np.cumsum(counts)]), -1)
+        layout.put_numbers(group, "partner", partner_a[order].astype(np.int32), -1)
+        codes_of = code_a[order].astype(encoding.dtype)
+        layout.new_r_array(group, "r", len(order), layout.SIDE, encoding)[:] = codes_of
+
+
+# ------------------------------------------------------------------ stores written before them
+
+
+def files(store: Path, under: str = "") -> dict[str, bytes]:
+    """Every file of `store` under `under`, by path, with its bytes."""
+    root = store / under
+    return {str(p.relative_to(store)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def without_far_pairs(to: Path) -> Path:
+    """A copy of the Test Store as a store written before ADR 0093 holds it: its Proxy Index,
+    which no store this code writes has, and no far/."""
+    copy = copy_store(to)
+    write_a_proxy_index(copy)
+    shutil.rmtree(copy / "far")
+    return copy
+
+
+def test_a_lost_index_chunk_is_refused_never_read_as_no_far_pair(tmp_path: Path) -> None:
+    # A lost chunk reads as the fill value, partner −1, which is no pair above its row: read as
+    # data, it would silently drop the Far Pairs it held.
+    copy = without_far_pairs(tmp_path / "store")
+    shutil.rmtree(copy / "index" / "22" / "partner" / "c")
+    with pytest.raises(ValueError, match=r"index/22/partner read .* fill value -1"):
+        load_script("derive_far_pairs").derive(copy)

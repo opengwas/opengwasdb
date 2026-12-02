@@ -1203,9 +1203,7 @@ ALIDs the count takes 1.6 ms, against 2.4 ms string by string. Fixed-width text 
 exactly, but one 2,000-character indel ALID would make its 16,384-row chunk 131 MB.
 
 One lock guards the cache, so threads sharing a reader keep one copy of a chunk, and the count
-stays the sum of what is kept. `tests/test_store_reads.py` measures what the cache holds each
-time it keeps a chunk or an index, while 16 threads fetch overlapping runs, and holds it to the
-budget. The bound is the cache's, and per opened store, so a process with the five HGDP+1kGP
+stays the sum of what is kept. The bound is the cache's, and per opened store, so a process with the five HGDP+1kGP
 stores open keeps up to 5 × `cache_bytes`. Beside it a reader holds:
 
 - each chromosome's positions and `indptr` arrays it has touched (above);
@@ -1259,7 +1257,7 @@ index and then for the chunks.
   Absent) and a frequency outside (0, 1). A `partner` filled with 0, zarr's default, would
   otherwise read a lost chunk as partner row 0.
 - **Measured on the Test Store, re-sharded** into 512-element inner chunks, 4 to a shard, which
-  reads exactly as the committed one (`tests/test_store_reads.py`). On the × 511 Test Store
+  reads exactly as the committed one. On the × 511 Test Store
   (ogld#16), a 3-variant matrix over HTTP fetched 759 of chr22's 97,699 Near Band bytes, in 2
   requests, a shard's index and then its chunk. In all, opening the store and the matrix took 36
   requests and 44,824 bytes, most of it metadata documents, before ogld#32 and after it alike:
@@ -1444,7 +1442,7 @@ arrays, and not one of the 30 reads a path under `index/`. It holds for a **0.2.
 derived its Partner Rows before opengwas/ogld#72 without `--drop-index` — the derivation removes nothing it is
 not asked to — and for a **0.1.0** store, whose format describes the component but whose rules went
 with it in opengwas/ogld#72. Such a store validates exactly as one without it, and a reader answers exactly as
-it does (`tests/ld/test_far_pairs.py`, `tests/ld/test_proxy_index_removed.py`); a 0.1.0 store with every
+it does; a 0.1.0 store with every
 index chunk lost still passes all 30 and still answers `matrix` and `region`. This is not silent
 damage: no query and no rule this package ships reads an index, so a reader or a validation has
 nothing to get wrong. Two paths do read one, both deliberately: `derive_far_pairs` (§11), for a
