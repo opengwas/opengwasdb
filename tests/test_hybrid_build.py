@@ -161,7 +161,7 @@ def hybrid_store(tmp_path: Path, _hybrid_store_seed: Path) -> Path:
 
 
 def test_the_hybrid_release_round_trips(_hybrid_store_seed):
-    """The format-0.3.0 Hybrid build, read back: its envelope, the disjoint
+    """The 0.3-series Hybrid build (its root stamped 0.3.1, #522), read back: its envelope, the disjoint
     partition, each query shape across both components, the Top-Hit Counts and
     the analyses table, and a passing validation."""
     store = _hybrid_store_seed
