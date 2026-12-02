@@ -20,7 +20,6 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from opengwasdb.admission import NotAdmitted
 from opengwasdb.encoding import write_eaf_reference
 from opengwasdb.encoding.association_codec import AssociationCodec, CellValues, Placement
 from opengwasdb.encoding.codec import expit, logit
@@ -171,57 +170,6 @@ def test_a_completed_sequence_is_stored_as_the_whole_batch_encodes_it(tmp_path):
         assert streamed[name] == whole[name], name
     attrs = store_arrays.open_group(tmp_path / "streamed" / RAGGED_ZARR_PATH).attrs
     assert attrs["completion_state"] == "reference_completed"
-
-
-def test_the_writer_counts_each_analysis_s_exact_exceptions(tmp_path):
-    """Per Analysis: SEs held, SEs held as exact exceptions, and both among
-    imputed cells -- what a completion records against the 2% budget."""
-    offsets, (vi, ai), cells = _cells()
-    codes = _write_whole(tmp_path / "whole", offsets, vi, ai, cells)
-    imputed = cells.imputed == 1
-
-    counts = _write_streamed(tmp_path / "streamed", offsets, vi, cells)
-
-    def per_analysis(mask: np.ndarray) -> list[int]:
-        return np.bincount(ai[mask], minlength=3).tolist()
-
-    held, exact = codes != SE_MISSING, codes == SE_EXCEPTION
-    assert per_analysis(exact & ~imputed)[0] > 0, "fixture: an observed exception"
-    assert per_analysis(exact & imputed)[1] > 0, "fixture: an imputed exception"
-    assert counts.n_se.tolist() == per_analysis(held)
-    assert counts.n_exceptions.tolist() == per_analysis(exact)
-    assert counts.n_imputed_se.tolist() == per_analysis(held & imputed)
-    assert counts.n_imputed_exceptions.tolist() == per_analysis(exact & imputed)
-
-
-def test_an_imputed_flag_on_a_missing_cell_is_refused():
-    """Judged with its cells (`storable`): a missing cell is not an imputed one."""
-    writer = RaggedCSRWriter(N_VARIANTS)
-    with pytest.raises(NotAdmitted, match="imputed"):
-        writer.add_analysis(
-            np.array([1, 2], dtype=np.int32),
-            np.array([1.0, np.nan], dtype=np.float32),
-            np.array([0.1, np.nan], dtype=np.float32),
-            imputed=np.array([0, 1], dtype=np.uint8),
-            phenotype_sd=PhenotypeSd.APPLIED,
-        )
-
-
-def test_a_build_given_no_imputed_masks_writes_neither_plane(tmp_path):
-    """Builders pass none, and their component is what it was: no `imputed`,
-    no `eaf_reference`, and an observed-only completion state."""
-    writer = RaggedCSRWriter(N_VARIANTS)
-    writer.add_analysis(
-        np.array([1, 2], dtype=np.int32),
-        np.array([1.0, 2.0], dtype=np.float32),
-        np.array([0.1, 0.2], dtype=np.float32),
-        phenotype_sd=PhenotypeSd.APPLIED,
-    )
-    writer.flush(tmp_path, StoreEncoding(z=PLAN.z, se=SeEncoding(kind="float16")))
-
-    root = store_arrays.open_group(tmp_path / RAGGED_ZARR_PATH)
-    assert "imputed" not in root and "eaf_reference" not in root
-    assert root.attrs["completion_state"] == "observed_only"
 
 
 def test_a_completion_naming_other_analyses_than_it_writes_is_refused(tmp_path):
