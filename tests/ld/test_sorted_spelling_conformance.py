@@ -17,10 +17,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from ogquery.ld.store import StoreReader
+from store_copies import TEST_STORE
 
+import opengwasdb.ld
 from opengwasdb.store_reader.identity import VariantNormalisationError
 from opengwasdb.variants.sorted_spelling import (
     DuplicateRecord,
+    ReferenceFirstIndel,
     resolve_sorted_reversed_indels,
     sorted_alid_locus,
     sorted_identity,
@@ -81,3 +85,20 @@ def test_two_records_no_split_gives_are_refused(records: list[tuple[str, int, st
     with pytest.raises(DuplicateRecord) as fault:
         resolve_sorted_reversed_indels(records)
     assert fault.value.reason == "duplicate_record"
+
+
+def test_a_reference_first_deletion_is_refused_naming_the_row_that_holds_it() -> None:
+    """The Test Store is spelt sorted, so the engine's reference-first spelling of a deletion it
+    holds names no variant there: a lookup refuses it, naming the row that does hold it, rather
+    than reporting the variant Absent (#456, #462). The sorted spelling answers as before."""
+    reader = StoreReader.open(TEST_STORE)
+    held = "21:28100086:A:AAATTT"
+    assert reader.rows_of([held]).tolist() == [51], "the fixture holds the deletion, spelt sorted"
+    with pytest.raises(ReferenceFirstIndel, match=r"spells indels\s+sorted.*#462") as refused:
+        reader.rows_of(["22:16050075:A:G", "21:28100086:AAATTT:A"])
+    assert refused.value.reason == "indel_spelt_reference_first"
+    words = " ".join(str(refused.value).split())
+    assert f"would hold this variant as {held}" in words
+    assert "holds no ALID" not in words
+    with pytest.raises(ReferenceFirstIndel):
+        opengwasdb.ld.open(TEST_STORE).matrix(["1:827587:GGGGCC:G"])
