@@ -115,18 +115,22 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
 
    **The tolerance, and what it does not decide** (*ruled by the orchestrator*, review round 1
    of #538c). `RESOLVED` is 10⁻⁶, √FLAT. It refuses a PC that is constant on the mask (its
-   spread under `eps / RESOLVED` ≈ 2.2×10⁻¹⁰ of its size) and a PC that the others and the
-   intercept reproduce to within one part in 10⁶ of the scaled PCs' largest singular value:
-   both leave QR a column whose direction rounding sets. It accepts everything else, and so a
-   real PC whose relative spread on the mask is above about 10⁻⁶ is never refused. Between
-   those scales the rule can be pushed either way by constructed inputs: review 538c refused
-   none of a PC spread by 10⁻¹⁰–10⁻¹² around a constant, and accepted a duplicate PC drawn
-   in increments of 2⁻⁵⁰, whose centring rounding lifted the singular-value ratio to
+   spread under `eps / RESOLVED` ≈ 2.2×10⁻¹⁰ of its size), and a PC that the intercept and the
+   other PCs reproduce to within one part in 10⁶ (a smallest singular value of the centred,
+   column-scaled PCs at most 10⁻⁶ of the largest): both leave QR a column whose direction
+   rounding sets. It accepts everything else. A real PC whose relative spread on the mask is
+   above about 10⁻⁶ is never refused unless the others reproduce it to that one part in 10⁶:
+   centring rounds it by at most about 2×10⁻¹⁰ of its spread, far inside the tolerance. Below
+   that scale constructed inputs can push the rule either way, and the two reviews of 538c did:
+   one had refused a full-rank PC varying by 10⁻¹² around 0.25, and two PCs apart by an
+   independent 10⁻⁸ direction; the other had accepted `PC2 = PC1 + 1`, PC1 spread by about
+   5×10⁻¹⁰ in increments of 2⁻⁵⁰, whose centring rounding lifted the singular-value ratio to
    1.26×10⁻⁶. PCs computed from genotypes do not sit at that scale: EUR's ten, scaled as the
    rule scales them, have a smallest singular value 0.50 of the largest on Y's mask of 264 and
    0.25 on MT's of 514, and every one a relative spread above 0.9 (#538c fix round 1, the real
-   EUR one Store at k = 10). So the rule is kept as it is, not tuned to them. The SVD is the reduced one: no n × n matrix is formed, and a mask of no more samples
-   than live PCs leaves every live PC unresolved.
+   EUR one Store at k = 10). So the rule is kept as it is, not tuned to those inputs. Its SVD is
+   the reduced one, so no n × n matrix is formed; only with fewer samples than PCs, where U is
+   at most k × k, is it the full one, whose directions past the singular values are null.
 
 5. **A sample outside a chromosome's mask is never read as a genotype.** The pgen is read for the
    mask's samples alone, and no value stands in for the others. ogquery's reader refuses, at
