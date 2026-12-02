@@ -3286,7 +3286,7 @@ equivalently powered.
 
 | File | Holds |
 |---|---|
-| `<ancestry>/cpra_panel.json` | `{"cpra_panel": {...}}`: `format` (`cpra_native`), `format_version`, `ancestry`, `sequence_digest` (a SHA-256), `sources` (each `kind`, `id`, `location` and `digest`, the SHA-256 of the source's provenance as canonical JSON, ADR 0106 §4; none empty), `rules` (`mac_min` 50, `mac_min_haploid` 10, `stored_variance` 0.99, `block_bounds` `inclusive`, `ld`, `samples`), `blocks` (by `<chrom>/<start>-<end>`: `source`, an index into `sources`; `n_variants`; `n_dropped_mac`; `n`, the samples the chromosome is read from; `source_mac_floor`; `mac_floor`, the floor applied; `rank`; `components`; `variance`;, `files`, the block's table and `.ldeig.npz` by their paths under `<ancestry>`, each its `size` and `sha256`), `empty_blocks`, `software` |
+| `<ancestry>/cpra_panel.json` | `{"cpra_panel": {...}}`: `format` (`cpra_native`), `format_version`, `ancestry`, `sequence_digest` (a SHA-256), `sources` (each `kind`, `id`, `location` and `digest`, the SHA-256 of the source's provenance as canonical JSON, ADR 0106 §4; none empty), `rules` (`mac_min` 50, `mac_min_haploid` 10, `stored_variance` 0.99, `block_bounds` `inclusive`, `ld`, by each source's `kind`, how it gives a block's LD; `samples`; `regions`, each regions file the blocks were read from, its `path` and `sha256`), `blocks` (by `<chrom>/<start>-<end>`: `source`, an index into `sources`; `n_variants`; `n_dropped_mac`; `n`, the samples the chromosome is read from; `source_mac_floor`; `mac_floor`, the floor applied; `rank`; `components`; `variance`; `files`, the block's table and `.ldeig.npz` by their paths under `<ancestry>`, each its `size` and `sha256`; for a block from an LD Store, `quantisation`: its `r_scale`, and the `negative_eigenvalues` set to 0 and their `negative_mass`), `empty_blocks`, `software` |
 | `<ancestry>/<chrom>/<start>-<end>.tsv` | columns `cpra`, `position`, `alt_frequency`; one row per CPRA, in a 0.4.0 Variant Table's order (position, REF, ALT), each once |
 | `<ancestry>/<chrom>/<start>-<end>.ldeig.npz` | `values`, every eigenvalue of the block's ALT-signed LD, descending; `vectors`, rows × retained components, holding at least `stored_variance` of the eigenvalue mass; `cpra_utf8`, `cpra_offsets`, `cpra_keys`, `cpra_order`, the rows' CPRA key sidecar in a 0.4.0 Store's layout (§4.0) |
 
@@ -3347,6 +3347,21 @@ the gate's.
 A block's LD is that of its standardised, PC-adjusted ALT dosages on its chromosome's samples,
 its eigensystem taken from their singular value decomposition: no r is rounded, masked or set to
 zero. It refuses a block that crosses a pseudoautosomal boundary.
+
+*Added with #539 (ADR 0115).* A block MAY instead come from a CPRA LD Store (format 0.3.0;
+`--ld-store`), its LD the eigendecomposition of the stored r among the block's rows. The
+generator MUST refuse such a block when its rows lie more than the store's `near_bp` apart, and
+when any pair among them has no stored r, never setting one to 0. A negative eigenvalue of the
+stored r past float error is the quantisation's (each within m/(2s), m rows at scale s): it is
+set to 0 and the block's `quantisation` records it; one below −m/(2s) MUST be refused. A row's
+MAC is its stored ALT frequency over 2n copies (n the store's `panel.n`; a male's non-PAR X copy
+coded 0/2, otherwise refused), n on Y and MT. A panel MAY take its blocks from several sources,
+each block from one: the generator MUST refuse, before any block is read, sources that record
+different Byte Genomes (naming both), a source given twice, a block across a pseudoautosomal
+boundary, and two blocks overlapping past the endpoint they share. With `--genotypes` and
+`--ld-store` both, the autosomes and non-PAR X come from the LD Store and PAR1, PAR2, Y and MT
+from the Genotype Store (#526's EUR composite). The gate reads such a panel as any other: its
+manifest lists every source and each block's.
 
 ## 14. Reference completion method requirements
 

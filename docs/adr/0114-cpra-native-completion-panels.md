@@ -116,7 +116,8 @@ panel is written (#526, Principles).
    refuse one too: before 0.3.0 a store has no per-chromosome sample masks, so every chromosome is
    read from one sample axis, and its reader cannot name a mask's IIDs, so the sexes a
    chromosome's calls are counted on. (The interim 0.2.0 EUR Store is not a source: the owner dropped it on 2 Dec 2026,
-   EUR being rebuilt as one Store under #538.) #539 adds an LD Store source beside it. For each
+   EUR being rebuilt as one Store under #538.) #539 adds an LD Store source beside it, and panels
+   composed of several sources ([ADR 0115](0115-ld-store-panel-blocks-and-composite-panels.md)). For each
    block the generator:
    - refuses a block crossing a PAR boundary (ADR 0109 D4, `span_zone`);
    - drops rows below MAC 50 on the autosomes and X and below 10 on Y and MT (#428, #519), or
