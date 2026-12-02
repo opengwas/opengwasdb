@@ -19,7 +19,6 @@ too.
 # where the writer reads `Sourced.__optional_keys__`.
 import hashlib
 import json
-import re
 from collections.abc import Mapping
 from typing import Any, Final, NotRequired, TypedDict
 
@@ -92,6 +91,8 @@ from ogquery.ld.format.provenance import (
     release_of as release_of,
 )
 
+from opengwasdb.model.record_values import is_count, is_sha256
+
 
 class Conversion(TypedDict):
     """What a Y or MT fileset's conversion did (`opengwasdb.ld.build.haploid`; ld-store §7):
@@ -138,16 +139,6 @@ class XDrops(TypedDict):
     samples_sha256: str
 
 
-def is_digest(value: object) -> bool:
-    """A SHA-256 as a hexadecimal digest: 64 lower-case hex digits."""
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
-
-
-def is_count(value: object) -> bool:
-    """A count: an int (a bool is not one) that is not negative."""
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
-
-
 def xdrops_typed(value: object) -> bool:
     """`value` is an `XDrops` with exactly its keys and their types: chromosome `"X"`, a rule, a
     non-negative `dropped` count, and the two SHA-256 digests."""
@@ -157,8 +148,8 @@ def xdrops_typed(value: object) -> bool:
         and value["chromosome"] == "X"
         and isinstance(value["rule"], str)
         and is_count(value["dropped"])
-        and is_digest(value["sites_sha256"])
-        and is_digest(value["samples_sha256"])
+        and is_sha256(value["sites_sha256"])
+        and is_sha256(value["samples_sha256"])
     )
 
 

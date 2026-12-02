@@ -427,8 +427,14 @@ def _fail_two_resume_hash_opens(
     original_open = os.open
     chrom = archive.parent
     saved = replacement.with_name("original")
+    # The gate reads the table's header once, alone, before it hashes any file (ADR 0114 §2):
+    # that read is let through, and the hashes' two opens are the ones failed.
+    header_read: list[Path] = []
 
     def open_panel(path: Path, *args: Any, **kwargs: Any) -> int:
+        if path == table and not header_read:
+            header_read.append(path)
+            return original_open(path, *args, **kwargs)
         if path == table:
             attempts.append(path)
             first.append(threading.current_thread())
