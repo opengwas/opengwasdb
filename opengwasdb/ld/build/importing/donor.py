@@ -2,14 +2,18 @@
 
 The donor is a format 0.2.0 Store, read only. Its rows are bound to the source matrix by a
 Binding: each donor row's source row, its historical sign (+1 where its A1 is the source's ALT,
-−1 where it is the REF) and its GRCh38 position, which the historical import's own record or a
-replay of it supplies. A binding is held to the donor's positions and, for every row the target
-shares, to its stored A1 frequency (and, for an SNV at an unmoved position, its alleles) before
-any code is reused.
+−1 where it is the REF) and its GRCh38 position, which a replay of the historical import
+supplies. No sign is taken on trust (ADR 0111 decisions 1 and 5): every shared row's is
+established again from the donor's own alleles (`orientation`). A1 and A2 as the historical
+import stored them, at the position it stored, are normalised against the Byte Genome as the
+CPRA lift normalises its rows (`ogquery.cpra.to_cpra`), once with A2 as the reference and once
+with A1; exactly one of the two must be the target row's CPRA. So an indel, a substitution and a
+moved row are judged as an SNV is. A row neither orientation forms is refused, never signed by
+its frequency, and a binding whose sign differs from the alleles' is not this donor's.
 
-`Donor.codes` answers a batch of donor pairs from the Store as written: the Near Band's code, a
-Far Pair's code, a Bound (within far_bp, below the far code floor: no code), or unmeasured
-(beyond far_bp). It never turns an absent pair into a number."""
+`Donor.codes` answers a batch of donor pairs through the reader (`StoreReader.r_of_pairs`): the
+Near Band's code, a Far Pair's code, a Bound (within far_bp, below the far code floor: no code),
+or unmeasured (beyond far_bp). It never turns an absent pair into a number."""
 
 from __future__ import annotations
 
@@ -20,9 +24,13 @@ from typing import Any, Final
 import numpy as np
 import numpy.typing as npt
 import zarr
+from ogquery.cpra import DECLARED_REF_CODES, CpraStatus, to_cpra, to_cpra_snvs
+from ogquery.genome import ByteGenome
+from ogquery.ld.store import StoreReader
 
 from opengwasdb.ld.build.importing.lift import Lifted
 from opengwasdb.ld.build.importing.matrix import IntArray
+from opengwasdb.ld.format import REncoding
 from opengwasdb.ld.store.layout import chromosomes_listed
 
 #: What `Donor.codes` says of each pair.
@@ -30,6 +38,10 @@ NEAR: Final = 0
 FAR: Final = 1
 BOUND: Final = 2
 OUTSIDE: Final = 3
+
+#: The two orientations a donor row's alleles are tried in: the allele declared as the
+#: reference, and the sign the row takes when that one forms the target's CPRA.
+_ORIENTATIONS: Final = (("a2", 1), ("a1", -1))
 
 
 @dataclass(frozen=True)
@@ -60,18 +72,19 @@ class Codes:
 
 
 class DonorChromosome:
-    """One chromosome of the donor: its span, positions and LD arrays, read on demand."""
+    """One chromosome of the donor: its span, positions and variant columns, and its pairs
+    through the reader."""
 
-    def __init__(self, root: zarr.Group, name: str, span: tuple[int, int], record: Any) -> None:
+    def __init__(
+        self, reader: StoreReader, root: zarr.Group, name: str, span: tuple[int, int]
+    ) -> None:
+        record = reader.provenance
         self.name = name
         self.first, self.last = span
         self.near_bp, self.far_bp = int(record["near_bp"]), int(record["far_bp"])
         self.position = np.asarray(root["variants/position"][self.first : self.last], np.int64)
-        self._near_indptr = np.asarray(root[f"near/{name}/indptr"][:], np.int64)
-        self._near = root[f"near/{name}/r"]
-        self._far_indptr = np.asarray(root[f"far/{name}/indptr"][:], np.int64)
-        self._far_partner = root[f"far/{name}/partner"]
-        self._far = root[f"far/{name}/r"]
+        self._reader = reader
+        self._encoding = REncoding.of(record["encoding"])
         self._root = root
 
     def __len__(self) -> int:
@@ -88,48 +101,19 @@ class DonorChromosome:
         distance = self.position[hi] - self.position[lo]
         kind = np.full(len(lo), OUTSIDE, dtype=np.int8)
         code = np.zeros(len(lo), dtype=np.int64)
-        near = distance <= self.near_bp
-        far = ~near & (distance <= self.far_bp)
-        kind[near] = NEAR
-        code[near] = self._near_codes(lo[near], hi[near])
-        found, far_code = self._far_codes(lo[far], hi[far])
-        kind[np.flatnonzero(far)[found]] = FAR
-        kind[np.flatnonzero(far)[~found]] = BOUND
-        code[np.flatnonzero(far)[found]] = far_code[found]
+        asked = np.flatnonzero(distance <= self.far_bp)
+        r = self._reader.r_of_pairs(self.first + lo[asked], self.first + hi[asked])
+        held = ~np.isnan(r)
+        near = distance[asked] <= self.near_bp
+        if np.any(near & ~held):
+            at = int(asked[np.flatnonzero(near & ~held)[0]])
+            raise ValueError(
+                f"chromosome {self.name}: rows {int(lo[at])} and {int(hi[at])} are within the "
+                "Near Band and the donor holds no code for them: not an LD Store's Near Band"
+            )
+        kind[asked] = np.where(near, NEAR, np.where(held, FAR, BOUND))
+        code[asked[held]] = self._encoding.quantise(r[held])
         return Codes(kind, code)
-
-    def _near_codes(self, lo: IntArray, hi: IntArray) -> IntArray:
-        """Near Band codes, from one contiguous read of the rows they lie in (ld-store §4)."""
-        if not len(lo):
-            return np.empty(0, dtype=np.int64)
-        lengths = self._near_indptr[lo + 1] - self._near_indptr[lo]
-        if np.any(hi - lo - 1 >= lengths):
-            raise ValueError(f"chromosome {self.name}: a pair within near_bp is past its row")
-        start, stop = self._near_indptr[lo.min()], self._near_indptr[lo.max() + 1]
-        held = np.asarray(self._near[start:stop], dtype=np.int64)
-        codes: IntArray = held[self._near_indptr[lo] - start + hi - lo - 1]
-        return codes
-
-    def _far_codes(self, lo: IntArray, hi: IntArray) -> tuple[npt.NDArray[np.bool_], IntArray]:
-        """Which pairs are Far Pairs, and their codes, from one read of their rows (§5)."""
-        if not len(lo):
-            return np.empty(0, dtype=bool), np.empty(0, dtype=np.int64)
-        first, last = int(lo.min()), int(lo.max()) + 1
-        start, stop = self._far_indptr[first], self._far_indptr[last]
-        partner = np.asarray(self._far_partner[start:stop], dtype=np.int64)
-        held = np.asarray(self._far[start:stop], dtype=np.int64)
-        rows = np.repeat(
-            np.arange(first, last, dtype=np.int64), np.diff(self._far_indptr[first : last + 1])
-        )
-        if not len(partner):
-            return np.zeros(len(lo), dtype=bool), np.zeros(len(lo), dtype=np.int64)
-        # Rows ascend and partners ascend within a row, so the keys ascend (ld-store §5).
-        width = len(self.position) + 1
-        keys = rows * width + partner
-        wanted = lo * width + hi
-        at = np.minimum(np.searchsorted(keys, wanted), len(keys) - 1)
-        found = keys[at] == wanted
-        return found, np.where(found, held[at], 0)
 
 
 class Donor:
@@ -152,13 +136,16 @@ class Donor:
     def chromosome(self, name: str) -> DonorChromosome:
         if name not in self.spans:
             raise ValueError(f"{self.path} holds no chromosome {name}")
-        return DonorChromosome(self.root, name, self.spans[name], self.record)
+        return DonorChromosome(StoreReader.open(self.path), self.root, name, self.spans[name])
 
 
-def bind(donor: DonorChromosome, binding: Binding, table: Lifted) -> tuple[IntArray, IntArray]:
-    """Each target row's donor row (−1 where the donor lacks its source row) and historical
-    sign (0 there), once the binding is held to the donor: one row each, the donor's positions,
-    signs of ±1, and, on every shared row, the donor's A1 frequency and an SNV's alleles."""
+def bind(
+    donor: DonorChromosome, binding: Binding, table: Lifted, genome: ByteGenome
+) -> tuple[IntArray, IntArray]:
+    """Each target row's donor row (−1 where the donor lacks its source row) and its sign, from
+    the donor's alleles (`orientation`; 0 where unshared), once the binding is held to the
+    donor: one row each, the donor's positions, signs of ±1 that the alleles give, and, on every
+    shared row, the donor's A1 frequency."""
     rows = len(donor)
     if len(binding.source_row) != rows:
         raise ValueError(
@@ -172,30 +159,95 @@ def bind(donor: DonorChromosome, binding: Binding, table: Lifted) -> tuple[IntAr
     if np.any(np.diff(ordered) == 0):
         raise ValueError(f"chromosome {donor.name}: a source row is bound twice")
     at = np.minimum(np.searchsorted(ordered, table.index), rows - 1)
-    shared = ordered[at] == table.index
-    donor_row = np.where(shared, order[at], -1)
-    sign = np.where(shared, binding.sign[donor_row], 0)
+    donor_row = np.where(ordered[at] == table.index, order[at], -1)
+    sign = orientation(donor, table, donor_row, genome)
+    shared = np.flatnonzero(donor_row >= 0)
+    held = donor_row[shared]
+    _same(donor.name, "sign", binding.sign[held], sign[shared], held)
     _held_to_donor(donor, table, donor_row, sign)
     return donor_row, sign
+
+
+def orientation(
+    donor: DonorChromosome, table: Lifted, donor_row: IntArray, genome: ByteGenome
+) -> IntArray:
+    """Each target row's sign from the donor's alleles (module docstring): +1 where the donor's
+    A1 is the CPRA's ALT, −1 where it is the REF, 0 where the donor lacks the row. A shared row
+    that neither orientation, or both, forms into its CPRA is refused, naming it."""
+    target = np.flatnonzero(donor_row >= 0)
+    rows = donor_row[target]
+    a1, a2 = _text(donor.column("a1")[rows]), _text(donor.column("a2")[rows])
+    position, wanted = donor.position[rows], _text(table.variants.cpra[target])
+    snv = (np.char.str_len(a1) == 1) & (np.char.str_len(a2) == 1)
+    found = np.zeros(len(target), dtype=np.int64)
+    if snv.any():
+        found[snv] = _snv_signs(donor.name, position[snv], a1[snv], a2[snv], wanted[snv], genome)
+    for at in np.flatnonzero(~snv):
+        found[at] = _sign(donor.name, int(position[at]), a1[at], a2[at], wanted[at], genome)
+    unknown = np.flatnonzero(found == 0)
+    if len(unknown):
+        k = int(unknown[0])
+        raise ValueError(
+            f"chromosome {donor.name}: the donor's alleles at donor row {int(rows[k])} "
+            f"({int(position[k])} {a1[k]}/{a2[k]}) form the CPRA {wanted[k]} in neither "
+            f"orientation, or in both, and {len(unknown) - 1} more: their signs cannot be "
+            "established, so their codes are never reused"
+        )
+    sign = np.zeros(len(table), dtype=np.int64)
+    sign[target] = found
+    return sign
+
+
+def _text(values: npt.NDArray[Any]) -> npt.NDArray[np.str_]:
+    """Strings as fixed-width text, whichever string dtype the column holds."""
+    return np.asarray(values.astype(object), dtype=str)
+
+
+def _bytes(alleles: npt.NDArray[np.str_]) -> npt.NDArray[np.uint8]:
+    """One-base alleles as the ASCII bytes `to_cpra_snvs` reads."""
+    return alleles.astype("S1").view(np.uint8)
+
+
+def _snv_signs(
+    chrom: str,
+    position: IntArray,
+    a1: npt.NDArray[np.str_],
+    a2: npt.NDArray[np.str_],
+    wanted: npt.NDArray[np.str_],
+    genome: ByteGenome,
+) -> IntArray:
+    """`_sign` for many SNVs at once, through `to_cpra_snvs`."""
+    formed = {}
+    for declared, sign in _ORIENTATIONS:
+        codes = np.full(len(position), DECLARED_REF_CODES[declared])  # type: ignore[index]
+        made = to_cpra_snvs(chrom, position, _bytes(a1), _bytes(a2), codes, genome=genome)
+        formed[sign] = (made.status == CpraStatus.OK) & (made.cpra.astype(str) == wanted)
+    one = formed[1] ^ formed[-1]
+    signs: IntArray = np.where(one, np.where(formed[1], 1, -1), 0)
+    return signs
+
+
+def _sign(chrom: str, position: int, a1: str, a2: str, wanted: str, genome: ByteGenome) -> int:
+    """+1 where the alleles form `wanted` with A2 as the reference, −1 with A1, 0 otherwise."""
+    signs = []
+    for declared, sign in _ORIENTATIONS:
+        made = to_cpra(chrom, position, a1, a2, sequence=genome, declared_ref=declared)  # type: ignore[arg-type]
+        if made.status is CpraStatus.OK and made.cpra == wanted:
+            signs.append(sign)
+    return signs[0] if len(signs) == 1 else 0
 
 
 def _held_to_donor(
     donor: DonorChromosome, table: Lifted, donor_row: IntArray, sign: IntArray
 ) -> None:
-    """A shared row's donor A1 frequency is its source ALT frequency, complemented where the
-    sign says A1 was REF; an SNV at an unmoved position has A1 the ALT (or REF) itself."""
+    """A shared row's donor A1 frequency is its source ALT frequency, complemented where its
+    A1 is the REF."""
     target = np.flatnonzero(donor_row >= 0)
     rows, signs = donor_row[target], sign[target]
-    v = table.variants
-    alt_frequency = v.alt_frequency[target]
+    alt_frequency = table.variants.alt_frequency[target]
     expected = np.where(signs > 0, alt_frequency, 1.0 - alt_frequency).astype(np.float32)
     observed = donor.column("a1_frequency")[rows].astype(np.float32)
     _same(donor.name, "A1 frequency", expected, observed, rows)
-    ref, alt = v.ref[target], v.alt[target]
-    snv = (np.char.str_len(ref) == 1) & (np.char.str_len(alt) == 1)
-    snv &= donor.position[rows] == v.position[target]
-    a1 = np.where(signs > 0, alt, ref)
-    _same(donor.name, "SNV A1", a1[snv], donor.column("a1")[rows][snv], rows[snv])
 
 
 def _same(name: str, what: str, expected: Any, observed: Any, rows: IntArray) -> None:

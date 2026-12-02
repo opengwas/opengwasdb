@@ -1,17 +1,21 @@
-"""`opengwasdb ld convert`: a legacy Pan-UKB LD Store converted once to a CPRA Store (#532).
+"""`opengwasdb ld convert-legacy`: a legacy Pan-UKB LD Store converted once to a CPRA Store (#532).
 
 The rows are the importer's: `run._plan` lifts the same source export with the same chain and
-Byte Genome, at the donor's radius, so a converted Store is a source import in identity. Then,
-before any Store is written, each chromosome is planned (`_planned`): its donor binding is held
-to the donor (`donor.bind`); a target-only row is admitted only on a positive finite source
-diagonal (`matrix.diagonal_mask`, as an import admits it); the axes are compared
+Byte Genome, at the donor's radius, so a converted Store is a source import in identity; the
+Byte Genome must be the one the comparison pinned, by its sequence digest. Then, before any Store
+is written, each chromosome is planned (`_planned`): its donor binding is held to the donor and
+each shared row's sign is established from the donor's alleles (`donor.bind`); a target-only
+row is admitted only on a positive finite source diagonal (`matrix.diagonal_mask`, as an
+import admits it); the axes are compared
 (`convert.compare_axes`); and every pair the donor cannot answer is named for the source, with
 the parts it needs. Every such part must be on local disk with a SHA-256 pin it matches
 (`verified_parts`): a missing or unpinned part is refused by name, never fetched and never
 filled. Each chromosome is then written through `StoreWriter` from the donor's re-signed codes
 and the source's correlations (`convert.Recoder`), and the chromosomes are joined, as an import
 joins them. The donor is never written; its radius, Near Band and scale are kept, and the
-provenance records its digest, each binding's and the parts used (ld-store §7)."""
+provenance records its digest, each binding's and every part read, a diagonal read for a row
+QC then drops included (ld-store §7). A rerun reuses a closed chromosome only if the parts it
+records are the ones verified now, as an import's rerun does (`run._closed_chromosome`)."""
 
 from __future__ import annotations
 
@@ -26,17 +30,31 @@ from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
+from ogquery.genome import ByteGenome
 from ogquery.ld.format import Provenance
 
+from opengwasdb.ld.build import open_genome
 from opengwasdb.ld.build.importing import run
-from opengwasdb.ld.build.importing.convert import Axis, Recoder, Recoding, compare_axes, part_names
-from opengwasdb.ld.build.importing.donor import BOUND, Binding, Donor, DonorChromosome, bind
+from opengwasdb.ld.build.importing.convert import (
+    Axis,
+    Recoder,
+    Recoding,
+    _pair_blocks,
+    compare_axes,
+    part_names,
+)
+from opengwasdb.ld.build.importing.donor import (
+    BOUND,
+    Binding,
+    Donor,
+    DonorChromosome,
+    bind,
+)
 from opengwasdb.ld.build.importing.download import atomic_json
 from opengwasdb.ld.build.importing.lift import Lifted
 from opengwasdb.ld.build.importing.matrix import IntArray, MatrixSource, diagonal_mask
 from opengwasdb.ld.build.record import sha256
 from opengwasdb.ld.format import NEAR_BP, Sourced, provenance_sha256
-from opengwasdb.ld.store import StoreWriter
 from opengwasdb.ld.store.joining import shared_problem, source_problem
 from opengwasdb.variants.normalise import chromosome_rank
 
@@ -46,14 +64,16 @@ class ConvertInputs:
     """A conversion's inputs: the import's own (`importing`: metadata, variants, chain, Byte
     Genome, ledger, work, threads), the donor Store, a directory of `<chrom>.binding.npz`
     (`donor.Binding`), the read-only directories holding verified source parts, and the radius
-    the conversion keeps, which must be the donor's. `chromosomes` names the donor chromosomes
-    converted; None converts every one."""
+    the conversion keeps, which must be the donor's. `genome_digest` is the Byte Genome's
+    sequence digest the comparison pinned: another GRCh38 sequence is refused. `chromosomes`
+    names the donor chromosomes converted; None converts every one."""
 
     importing: run.ImportInputs
     donor: Path
     bindings: Path
     parts: tuple[Path, ...]
     far_bp: int
+    genome_digest: str
     chromosomes: tuple[str, ...] | None = None
     #: Chromosomes written at once, each in its own process; every chromosome is independent.
     workers: int = 1
@@ -67,16 +87,49 @@ def convert_panukb(inputs: ConvertInputs, out: Path) -> Provenance:
     importing = replace(inputs.importing, far_target_bp=inputs.far_bp)
     with run._owned_work(importing, out):
         donor = Donor(inputs.donor)
-        _require_donor(inputs, donor)
-        metadata = json.loads(importing.metadata.read_text())
+        plan, conversion, matrix = _planned_conversion(inputs, importing, out, donor)
+        hashes = _verify(inputs, donor, matrix, _ledger(importing), conversion["parts"])
+        paths, losses = _closed_chromosomes(inputs, importing, plan, conversion, matrix, hashes)
+        sourced = _sourced(
+            inputs, importing, plan, conversion, hashes, losses, time.monotonic() - start
+        )
+        return run.assembled(importing.work, out, paths, sourced, importing.threads)
+
+
+def plan_conversion(inputs: ConvertInputs, out: Path) -> dict[str, Any]:
+    """The conversion's plan alone: `work/conversion.json`, every refusal before it, and the
+    diagonal QC of target-only rows, whose parts must already be verified on local disk. It
+    names every part the conversion reads and those on no local folder (`missing`): what a
+    staged fetch fetches next. `out` is never created; the same command without it resumes
+    from the plan."""
+    importing = replace(inputs.importing, far_target_bp=inputs.far_bp)
+    with run._owned_work(importing, out):
+        _, conversion, _ = _planned_conversion(inputs, importing, out, Donor(inputs.donor))
+    missing = [
+        part
+        for part in conversion["parts"]
+        if not any((folder / part).is_file() for folder in inputs.parts)
+    ]
+    return {
+        "conversion": str(importing.work / "conversion.json"),
+        "parts": len(conversion["parts"]),
+        "missing": missing,
+    }
+
+
+def _planned_conversion(
+    inputs: ConvertInputs, importing: run.ImportInputs, out: Path, donor: Donor
+) -> tuple[dict[str, Any], dict[str, Any], MatrixSource]:
+    """The import's plan at the donor's radius and the conversion's, after every refusal that
+    precedes them, and the source they read."""
+    _require_donor(inputs, donor)
+    metadata = json.loads(importing.metadata.read_text())
+    matrix = MatrixSource(Path("/nonexistent-parts"), metadata, cache_blocks=8)
+    with open_genome(importing.byte_genome) as genome:
+        _require_genome(inputs, genome)
         plan = run._plan(importing, out, metadata)
         _require_chromosomes(inputs, donor, plan)
-        matrix = MatrixSource(Path("/nonexistent-parts"), metadata, cache_blocks=8)
-        ledger = _ledger(importing)
-        conversion = _conversion(inputs, importing, donor, plan, matrix, ledger)
-        hashes = _verify(inputs, donor, matrix, ledger, conversion["parts"])
-        paths, losses = _closed_chromosomes(inputs, importing, plan, conversion, matrix)
-        return _publish(inputs, importing, out, plan, conversion, hashes, paths, losses, start)
+        return plan, _conversion(inputs, importing, donor, plan, matrix, genome), matrix
 
 
 # --- refusals before any write -------------------------------------------------------------
@@ -110,6 +163,17 @@ def _require_donor(inputs: ConvertInputs, donor: Donor) -> None:
             raise ValueError(
                 f"{donor.path}: its source {name} is {pins.get(name)}, this conversion's {mine}"
             )
+
+
+def _require_genome(inputs: ConvertInputs, genome: ByteGenome) -> None:
+    """The Byte Genome is the sequence the comparison pinned (ADR 0108 §3): its assembly name
+    and sidecar alone do not make it so."""
+    digest = genome.digest()
+    if digest != inputs.genome_digest:
+        raise ValueError(
+            f"{inputs.importing.byte_genome}: Byte Genome sequence digest {digest}, not the "
+            f"pinned {inputs.genome_digest}"
+        )
 
 
 def _require_chromosomes(inputs: ConvertInputs, donor: Donor, plan: dict[str, Any]) -> None:
@@ -202,13 +266,16 @@ def _conversion(
     donor: Donor,
     plan: dict[str, Any],
     matrix: MatrixSource,
-    ledger: dict[str, dict[str, Any]],
+    genome: ByteGenome,
 ) -> dict[str, Any]:
     """Each chromosome's plan, saved as `work/conversion.json`, reused when its identity —
     the import's, the donor's and each binding's — is unchanged."""
     identity = {
         "import": plan["identity"],
-        "donor": {"path": str(donor.path.resolve()), "provenance_sha256": _donor_digest(donor)},
+        "donor": {
+            "path": str(donor.path.resolve()),
+            "provenance_sha256": provenance_sha256(donor.record),
+        },
         "bindings": {name: sha256(_binding_path(inputs, name)) for name in plan["chromosomes"]},
         "far_bp": inputs.far_bp,
     }
@@ -218,9 +285,9 @@ def _conversion(
         if saved["identity"] != identity:
             raise ValueError("conversion work directory pins different inputs; use a new --work")
         return saved
+    planning = _Planning(inputs, importing, donor, matrix, _ledger(importing), genome)
     chromosomes = {
-        name: _planned(inputs, importing, donor, name, matrix, ledger)
-        for name in sorted(plan["chromosomes"], key=chromosome_rank)
+        name: _planned(planning, name) for name in sorted(plan["chromosomes"], key=chromosome_rank)
     }
     parts = sorted({part for chrom in chromosomes.values() for part in chrom["parts"]})
     conversion = {"identity": identity, "chromosomes": chromosomes, "parts": parts}
@@ -228,32 +295,36 @@ def _conversion(
     return conversion
 
 
-def _donor_digest(donor: Donor) -> str:
-    return provenance_sha256(donor.record)
-
-
 def _binding_path(inputs: ConvertInputs, name: str) -> Path:
     return inputs.bindings / f"{name}.binding.npz"
 
 
-def _planned(
-    inputs: ConvertInputs,
-    importing: run.ImportInputs,
-    donor: Donor,
-    name: str,
-    matrix: MatrixSource,
-    ledger: dict[str, dict[str, Any]],
-) -> dict[str, Any]:
-    """One chromosome: admit target-only rows on their diagonals, compare the axes, resolve
-    each Far Pair entering the Near Band against the donor, and name the parts needed."""
-    chromosome = donor.chromosome(name)
+@dataclass(frozen=True)
+class _Planning:
+    """What planning a chromosome reads: the inputs, the donor, the source and its ledger, and
+    the Byte Genome every shared row's sign is established on."""
+
+    inputs: ConvertInputs
+    importing: run.ImportInputs
+    donor: Donor
+    matrix: MatrixSource
+    ledger: dict[str, dict[str, Any]]
+    genome: ByteGenome
+
+
+def _planned(planning: _Planning, name: str) -> dict[str, Any]:
+    """One chromosome: bind it and sign its shared rows, admit target-only rows on their
+    diagonals, compare the axes, resolve each Far Pair entering the Near Band against the donor,
+    and name every part read, the diagonals of rows QC drops included."""
+    inputs, work, matrix = planning.inputs, planning.importing.work, planning.matrix
+    chromosome = planning.donor.chromosome(name)
     binding = Binding.load(_binding_path(inputs, name))
-    table = run.load_lifted(importing.work / f"{name}.lifted.npz")
-    donor_row, _ = bind(chromosome, binding, table)
-    keep, losses = _admitted(inputs, donor, table, donor_row, matrix, ledger)
-    table = table.select(keep)
-    run._save(importing.work / f"{name}.converted.npz", table)
-    donor_row, sign = bind(chromosome, binding, table)
+    table = run.load_lifted(work / f"{name}.lifted.npz")
+    donor_row, sign = bind(chromosome, binding, table, planning.genome)
+    keep, losses, diagonals = _admitted(planning, table, donor_row)
+    table, donor_row, sign = table.select(keep), donor_row[keep], sign[keep]
+    run._save(work / f"{name}.converted.npz", table)
+    np.savez(work / f"{name}.bound.npz", donor_row=donor_row, sign=sign)
     compared = compare_axes(
         Axis(binding.source_row, binding.position),
         Axis(table.index, table.variants.position),
@@ -277,32 +348,29 @@ def _planned(
         "crossing_pairs": {key: len(pairs) for key, pairs in compared.crossings.items()},
         "source_pairs": planned.tolist(),
         "losses": losses,
-        "parts": sorted(names),
+        "parts": sorted(names | diagonals),
     }
 
 
 def _admitted(
-    inputs: ConvertInputs,
-    donor: Donor,
-    table: Lifted,
-    donor_row: IntArray,
-    matrix: MatrixSource,
-    ledger: dict[str, dict[str, Any]],
-) -> tuple[np.ndarray, dict[str, int]]:
+    planning: _Planning, table: Lifted, donor_row: IntArray
+) -> tuple[np.ndarray, dict[str, int], set[str]]:
     """Shared rows passed the donor's own diagonal QC; a target-only row is admitted only on a
-    positive finite source diagonal, read from a verified part, as an import admits it."""
+    positive finite source diagonal, read from a verified part, as an import admits it. Returns
+    the rows kept, the losses, and the parts read, whether or not their rows are kept."""
     keep = np.ones(len(table), dtype=bool)
     only = np.flatnonzero(donor_row < 0)
     if not len(only):
-        return keep, {"nonfinite_diagonal": 0, "nonpositive_diagonal": 0}
+        return keep, {"nonfinite_diagonal": 0, "nonpositive_diagonal": 0}, set()
+    matrix = planning.matrix
     blocks = {(int(b), int(b)) for b in np.unique(table.index[only] // matrix.size)}
     names, unallocated = part_names(matrix.parts, blocks)
     if unallocated:
         raise ValueError(f"target-only rows need unallocated diagonal blocks {unallocated}")
-    _verify(inputs, donor, matrix, ledger, sorted(names))
+    _verify(planning.inputs, planning.donor, matrix, planning.ledger, sorted(names))
     admitted, losses = diagonal_mask(matrix.diagonals(table.index[only]))
     keep[only] = admitted
-    return keep, losses
+    return keep, losses, names
 
 
 def _source_pairs(
@@ -321,21 +389,14 @@ def _source_pairs(
     return result
 
 
-def _pair_blocks(blocks: IntArray, pairs: IntArray) -> set[tuple[int, int]]:
-    found: set[tuple[int, int]] = set()
-    for i, j in pairs:
-        a, b = sorted((int(blocks[i]), int(blocks[j])))
-        found.update({(a, b), (a, a), (b, b)})
-    return found
-
-
 # --- writing -------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class _Job:
     """One chromosome to write, as a worker process receives it: plain values, so the donor
-    and the source are reopened there, the source's parts by their verified paths."""
+    and the source are reopened there, the source's parts by their verified paths, and the
+    chromosome's parts' digests, which its provenance records."""
 
     inputs: ConvertInputs
     importing: run.ImportInputs
@@ -343,6 +404,7 @@ class _Job:
     plan: dict[str, Any]
     conversion: dict[str, Any]
     paths: dict[str, Path]
+    hashes: dict[str, str]
     destination: Path
 
 
@@ -352,23 +414,49 @@ def _closed_chromosomes(
     plan: dict[str, Any],
     conversion: dict[str, Any],
     matrix: MatrixSource,
+    hashes: dict[str, str],
 ) -> tuple[list[Path], Counter[str]]:
     """Write each unclosed chromosome, on `inputs.workers` processes, and return every
-    chromosome's Store in rank order with the losses of all of them. A closed one is reused."""
+    chromosome's Store in rank order with the losses of all of them. A closed one is reused
+    only if it records the donor and the very parts verified now (`_require_closed`)."""
     names = sorted(plan["chromosomes"], key=chromosome_rank)
     paths = [importing.work / f"{name}.converted.store" for name in names]
     jobs = []
     for name, destination in zip(names, paths, strict=True):
-        if run._closed(destination) is None:
-            if destination.exists():
-                shutil.rmtree(destination)
-            jobs.append(_Job(inputs, importing, name, plan, conversion, matrix.paths, destination))
+        own = {part: hashes[part] for part in conversion["chromosomes"][name]["parts"]}
+        closed = run._closed(destination)
+        if closed is not None:
+            _require_closed(name, closed, own, conversion)
+            continue
+        if destination.exists():
+            shutil.rmtree(destination)
+        jobs.append(_Job(inputs, importing, name, plan, conversion, matrix.paths, own, destination))
     _run(jobs, inputs.workers)
     losses: Counter[str] = Counter()
     for name in names:
-        losses.update(plan["chromosomes"][name]["losses"])
-        losses.update(conversion["chromosomes"][name]["losses"])
+        losses.update(_losses(plan, conversion, name))
     return paths, losses
+
+
+def _require_closed(
+    name: str, closed: Provenance, hashes: dict[str, str], conversion: dict[str, Any]
+) -> None:
+    """A closed chromosome records the donor and every part's SHA-256 as verified now; one
+    written from other bytes is refused, never relabelled (`run._closed_chromosome`)."""
+    recorded = closed["source"]["sha256"]
+    donor = conversion["identity"]["donor"]["provenance_sha256"]
+    if recorded.get("converted_from") != donor:
+        raise ValueError(f"chromosome {name}: closed from another donor than {donor}")
+    for part, digest in hashes.items():
+        if recorded.get(part) != digest:
+            raise ValueError(f"{part}: SHA-256 differs from closed chromosome {name}")
+
+
+def _losses(plan: dict[str, Any], conversion: dict[str, Any], name: str) -> Counter[str]:
+    """One chromosome's losses, the lift's and diagonal QC's, zero counts kept."""
+    losses = Counter(plan["chromosomes"][name]["losses"])
+    losses.update(conversion["chromosomes"][name]["losses"])
+    return losses
 
 
 def _run(jobs: list[_Job], workers: int) -> None:
@@ -387,7 +475,8 @@ def _write(job: _Job) -> Provenance:
     inputs, importing, name = job.inputs, job.importing, job.name
     chromosome = Donor(inputs.donor).chromosome(name)
     table = run.load_lifted(importing.work / f"{name}.converted.npz")
-    donor_row, sign = bind(chromosome, Binding.load(_binding_path(inputs, name)), table)
+    with np.load(importing.work / f"{name}.bound.npz") as bound:
+        donor_row, sign = bound["donor_row"], bound["sign"]
     planned = np.asarray(job.conversion["chromosomes"][name]["source_pairs"], dtype=np.int64)
     matrix = MatrixSource(
         Path("/nonexistent-parts"), json.loads(importing.metadata.read_text()), cache_blocks=8
@@ -407,7 +496,8 @@ def _write(job: _Job) -> Provenance:
         )
     )
     writer = run.write_rows(job.destination, table, inputs.far_bp, importing.threads, recoder.block)
-    sourced = _sourced(inputs, importing, job.plan, job.conversion, {}, Counter(), 0.0)
+    losses = _losses(job.plan, job.conversion, name)
+    sourced = _sourced(inputs, importing, job.plan, job.conversion, job.hashes, losses, 0.0)
     return writer.finish(sourced, threads=importing.threads)
 
 
@@ -427,7 +517,8 @@ def _sourced(
     description = json.loads(sourced["source"]["description"])
     description["transformation"] += (
         "; converted from a legacy A1-signed Store: each shared pair's stored code multiplied "
-        "by s_i × s_j (s = −1 where A1 was REF), every other pair from the source"
+        "by s_i × s_j (s = −1 where A1 was REF, from the donor's alleles), every other pair "
+        "from the source"
     )
     description["converted_from"] = {
         "path": str(inputs.donor.resolve()),
@@ -446,26 +537,3 @@ def _sourced(
         "converted_from": conversion["identity"]["donor"]["provenance_sha256"],
     }
     return sourced
-
-
-def _publish(
-    inputs: ConvertInputs,
-    importing: run.ImportInputs,
-    out: Path,
-    plan: dict[str, Any],
-    conversion: dict[str, Any],
-    hashes: dict[str, str],
-    paths: list[Path],
-    losses: Counter[str],
-    start: float,
-) -> Provenance:
-    assembled = importing.work / "assembled.store"
-    if assembled.exists():
-        shutil.rmtree(assembled)
-    sourced = _sourced(
-        inputs, importing, plan, conversion, hashes, losses, time.monotonic() - start
-    )
-    made = StoreWriter.join(assembled, paths, sourced, threads=importing.threads)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    assembled.rename(out)
-    return made

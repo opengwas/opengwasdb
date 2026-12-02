@@ -33,7 +33,7 @@ import lz4.block
 import numpy as np
 import pytest
 import zarr
-from ogquery.genome import write_byte_genome
+from ogquery.genome import ByteGenome, write_byte_genome
 from ogquery.ld.store import StoreReader, Variants
 
 from opengwasdb.ld.build.importing import run
@@ -80,39 +80,43 @@ def hail_part(matrix: np.ndarray) -> bytes:
 
 
 def write_source(
-    where: Path, variance: np.ndarray = VARIANCE, chromosomes: tuple[str, ...] = ("1",)
+    where: Path,
+    variance: np.ndarray = VARIANCE,
+    chromosomes: tuple[str, ...] = ("1",),
+    rows: list[tuple[str, int, str, str, float]] = SOURCE,
+    block: int = BLOCK,
 ) -> dict[str, Any]:
     """The source BlockMatrix, ledger, export, chain and Byte Genome; their paths. Each
-    chromosome holds the six rows again, source rows 6c…6c + 5, blocks 3c…3c + 2; only blocks
-    within one chromosome are allocated, as Pan-UKB's are."""
+    chromosome holds the six rows again, source rows 6c…6c + 5, blocks 3c…3c + 2 (at blocks
+    of two); only blocks within one chromosome are allocated, as Pan-UKB's are."""
     where.mkdir(parents=True, exist_ok=True)
     parts = where / "parts"
     parts.mkdir()
     covariance = R * np.sqrt(np.outer(variance, variance))
-    each = (len(R) + BLOCK - 1) // BLOCK
+    each = (len(R) + block - 1) // block
     n = each * len(chromosomes)
     names, filtered, ledger = [], [], []
     for row in range(n):
         for col in range(row, (row // each + 1) * each):
             name = f"part-{row}-{col}"
             r, c = row % each, col % each
-            block = covariance[r * BLOCK : (r + 1) * BLOCK, c * BLOCK : (c + 1) * BLOCK]
-            (parts / name).write_bytes(hail_part(block))
+            cells = covariance[r * block : (r + 1) * block, c * block : (c + 1) * block]
+            (parts / name).write_bytes(hail_part(cells))
             data = (parts / name).read_bytes()
             names.append(name)
             filtered.append(row + col * n)
             ledger.append(
                 {"name": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
             )
-    rows = len(R) * len(chromosomes)
-    metadata = {"blockSize": BLOCK, "nRows": rows, "nCols": rows}
+    n_rows = len(R) * len(chromosomes)
+    metadata = {"blockSize": block, "nRows": n_rows, "nCols": n_rows}
     metadata.update({"maybeFiltered": filtered, "partFiles": names})
     (where / "metadata.json").write_text(json.dumps(metadata))
     (where / "ledger.json").write_text(json.dumps(ledger))
     lines = [
-        f'{chrom}:{p}\t["{ref}", "{alt}"]\t{af}\t{k * len(SOURCE) + i}'
+        f'{chrom}:{p}\t["{ref}", "{alt}"]\t{af}\t{k * len(rows) + i}'
         for k, chrom in enumerate(chromosomes)
-        for i, (_, p, ref, alt, af) in enumerate(SOURCE)
+        for i, (_, p, ref, alt, af) in enumerate(rows)
     ]
     (where / "variants.tsv").write_text("locus\talleles\tAF\tidx\n" + "\n".join(lines) + "\n")
     length = 8_000_013
@@ -123,24 +127,36 @@ def write_source(
             for k, c in enumerate(chromosomes)
         )
     )
+    genome = write_genome(where / "genome.bytes", chromosomes, fixture_bases(length))
+    with ByteGenome.open(genome) as opened:
+        digest = opened.digest()
+    return {
+        "where": where,
+        "genome": genome,
+        "digest": digest,
+        "ledger": ledger,
+        "variance": variance,
+        "chromosomes": chromosomes,
+    }
+
+
+def fixture_bases(length: int) -> bytearray:
+    """GRCh38 as the fixture's rows need it: G but where a row's REF lies."""
     bases = bytearray(b"G" * length)
     bases[9] = ord("C")
     bases[99:102] = b"AAA"
     bases[3_000_010] = ord("A")
     bases[8_000_010] = ord("A")
-    genome = write_byte_genome(
-        where / "genome.bytes",
+    return bases
+
+
+def write_genome(path: Path, chromosomes: tuple[str, ...], bases: bytearray) -> Path:
+    return write_byte_genome(
+        path,
         [(c, [bases.decode()]) for c in chromosomes],
         assembly="GRCh38",
         provenance={"test": "convert"},
     )
-    return {
-        "where": where,
-        "genome": genome,
-        "ledger": ledger,
-        "variance": variance,
-        "chromosomes": chromosomes,
-    }
 
 
 def import_inputs(source: dict[str, Any], work: Path) -> ImportInputs:
@@ -157,15 +173,20 @@ def import_inputs(source: dict[str, Any], work: Path) -> ImportInputs:
     )
 
 
-def write_donor(source: dict[str, Any], out: Path, bindings: Path) -> None:
+def write_donor(
+    source: dict[str, Any],
+    out: Path,
+    bindings: Path,
+    rows: list[tuple[str, int, str, str, float]] = SOURCE,
+) -> None:
     """The legacy import of the five rows of each chromosome: sorted ALIDs at GRCh37
     positions, r for A1."""
     chromosomes = source["chromosomes"]
     identities = [
-        sorted_identity(c, p, ref, alt) for c, p, ref, alt, _ in (SOURCE[i] for i in LEGACY)
+        sorted_identity(c, p, ref, alt) for c, p, ref, alt, _ in (rows[i] for i in LEGACY)
     ]
     sign = np.array([1 if row.a1_is_alt else -1 for row in identities])
-    af = np.array([SOURCE[i][4] for i in LEGACY])
+    af = np.array([rows[i][4] for i in LEGACY])
     each = len(LEGACY)
     variants = Variants(
         np.repeat(np.array(chromosomes), each),
@@ -243,6 +264,7 @@ def convert_inputs(fixture: dict[str, Any], work: Path, **changes: Any) -> Conve
         bindings=root / "bindings",
         parts=(fixture["source"]["where"] / "parts",),
         far_bp=RADIUS,
+        genome_digest=fixture["source"]["digest"],
     )
     return replace(inputs, **changes)
 
@@ -413,7 +435,7 @@ def test_a_binding_that_is_not_the_donors_is_refused(
     arrays["sign"][1] = -arrays["sign"][1]
     np.savez(bindings / "1.binding.npz", **arrays)
     work, out = tmp_path / "work", tmp_path / "out.store"
-    with pytest.raises(ValueError, match="A1 frequency differs from the donor's at donor row 1"):
+    with pytest.raises(ValueError, match="binding's sign differs from the donor's at donor row 1"):
         convert_panukb(convert_inputs(fixture, work, bindings=bindings), out)
     assert not out.exists() and not list(work.glob("*.store"))
 
@@ -445,13 +467,9 @@ def test_a_target_only_row_without_variance_is_dropped_as_an_import_drops_it(
     assert record["variants_dropped"]["nonpositive_diagonal"] == 1
 
 
-def test_the_command_line_converts_as_the_function_does(
-    fixture: dict[str, Any], stores: tuple[Path, Path], tmp_path: Path
-) -> None:
-    from opengwasdb.ld.cli import main
-
+def command(fixture: dict[str, Any], out: Path, work: Path, *parts: Path) -> list[str]:
+    """`opengwasdb ld convert-legacy` for the fixture, reading parts from `parts`."""
     where, root = fixture["source"]["where"], fixture["root"]
-    out = tmp_path / "cli.store"
     args = [
         "convert-legacy",
         str(out),
@@ -469,22 +487,63 @@ def test_the_command_line_converts_as_the_function_does(
         str(where / "identity.chain"),
         "--byte-genome",
         str(fixture["source"]["genome"]),
+        "--byte-genome-digest",
+        fixture["source"]["digest"],
         "--work",
-        str(tmp_path / "work"),
+        str(work),
         "--ledger",
         str(where / "ledger.json"),
-        "--parts",
-        str(tmp_path / "empty"),
-        "--parts",
-        str(where / "parts"),
         "--workers",
         "1",
     ]
+    for folder in parts:
+        args += ["--parts", str(folder)]
+    return args
+
+
+def exit_code(args: list[str]) -> int | str | None:
+    """`main`'s exit code, a usage error's included."""
+    from opengwasdb.ld.cli import main
+
+    try:
+        return main(args)
+    except SystemExit as stopped:
+        return stopped.code
+
+
+def test_the_command_line_converts_as_the_function_does(
+    fixture: dict[str, Any], stores: tuple[Path, Path], tmp_path: Path
+) -> None:
+    out = tmp_path / "cli.store"
     (tmp_path / "empty").mkdir()
-    assert main(args) == 0
+    parts = (tmp_path / "empty", fixture["source"]["where"] / "parts")
+    assert exit_code(command(fixture, out, tmp_path / "work", *parts)) == 0
     assert files(out) == files(stores[0])
 
 
+def test_a_plan_only_run_names_the_parts_to_fetch_and_a_full_run_resumes_it(
+    fixture: dict[str, Any],
+    stores: tuple[Path, Path],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    every = fixture["source"]["where"] / "parts"
+    # Stage 1 holds s5's diagonal, which QC reads: part-2-2. Its pairs' parts come later.
+    shutil.copy(every / "part-2-2", staged / "part-2-2")
+    out, work = tmp_path / "out.store", tmp_path / "work"
+    assert exit_code([*command(fixture, out, work, staged), "--plan-only"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    blocks = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2)]
+    assert printed["missing"] == [f"part-{a}-{b}" for a, b in blocks]
+    assert printed["parts"] == 6
+    assert not out.exists() and not list(work.glob("*.store"))
+    assert exit_code(command(fixture, out, work, staged, every)) == 0
+    assert files(out) == files(stores[0])
+
+
+@pytest.mark.timeout(30)  # two spawned processes each import the engine before writing
 def test_chromosomes_written_on_worker_processes_are_the_import(tmp_path: Path) -> None:
     source = write_source(tmp_path / "source", chromosomes=("1", "2"))
     write_donor(source, tmp_path / "donor.store", tmp_path / "bindings")
@@ -492,3 +551,133 @@ def test_chromosomes_written_on_worker_processes_are_the_import(tmp_path: Path) 
     with StoreReader.open(converted) as reader:
         assert reader.provenance["n_variants"] == 12
     assert files(converted) == files(imported)
+
+
+def test_a_flipped_sign_on_a_moved_indel_at_frequency_one_half_is_refused(tmp_path: Path) -> None:
+    rows = list(SOURCE)
+    rows[2] = ("1", 102, "A", "AA", 0.5)  # moves to 99:G:GA; its A1 frequency fits either sign
+    source = write_source(tmp_path / "source", rows=rows)
+    write_donor(source, tmp_path / "donor.store", tmp_path / "bindings", rows=rows)
+    binding = tmp_path / "bindings" / "1.binding.npz"
+    with np.load(binding) as saved:
+        arrays = dict(saved)
+    assert arrays["sign"][2] == -1, "the donor's A1 for s2 is its REF"
+    arrays["sign"][2] = 1
+    np.savez(binding, **arrays)
+    fixture = {"root": tmp_path, "source": source}
+    work, out = tmp_path / "work", tmp_path / "out.store"
+    with pytest.raises(ValueError, match="binding's sign differs from the donor's at donor row 2"):
+        convert_panukb(convert_inputs(fixture, work), out)
+    assert not out.exists() and not list(work.glob("*.store"))
+
+
+def test_a_row_whose_alleles_form_its_cpra_in_neither_orientation_is_refused(
+    tmp_path: Path,
+) -> None:
+    source = write_source(tmp_path / "source")
+    legacy = list(SOURCE)
+    legacy[3] = ("1", 3_000_011, "A", "AAA", 0.4)  # the donor holds another insertion there
+    write_donor(source, tmp_path / "donor.store", tmp_path / "bindings", rows=legacy)
+    fixture = {"root": tmp_path, "source": source}
+    work, out = tmp_path / "work", tmp_path / "out.store"
+    with pytest.raises(ValueError, match="form the CPRA 1:3000010:G:GA in neither orientation"):
+        convert_panukb(convert_inputs(fixture, work), out)
+    assert not out.exists() and not list(work.glob("*.store"))
+
+
+def test_a_byte_genome_of_another_sequence_is_refused_before_any_write(
+    fixture: dict[str, Any], tmp_path: Path
+) -> None:
+    bases = fixture_bases(8_000_013)
+    bases[5_000_000] = ord("T")  # no row's REF: the lift alone cannot tell
+    other = write_genome(tmp_path / "other.bytes", ("1",), bases)
+    work, out = tmp_path / "work", tmp_path / "out.store"
+    inputs = convert_inputs(fixture, work)
+    inputs = replace(inputs, importing=replace(inputs.importing, byte_genome=other))
+    with pytest.raises(ValueError, match="sequence digest [0-9a-f]{64}, not the pinned"):
+        convert_panukb(inputs, out)
+    assert not out.exists() and not (work / "plan.json").exists()
+
+
+def test_a_bound_that_stays_beyond_the_near_band_reaches_the_writer_as_a_bound(
+    fixture: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocks: list[Any] = []
+    write_rows = run.write_rows
+
+    def watched(destination: Path, table: Any, far_bp: int, threads: int, block: Any) -> Any:
+        def seen(first: int, last: int, stop: int) -> Any:
+            blocks.append(block(first, last, stop))
+            return blocks[-1]
+
+        return write_rows(destination, table, far_bp, threads, seen)
+
+    monkeypatch.setattr(run, "write_rows", watched)
+    convert_panukb(convert_inputs(fixture, tmp_path / "work"), tmp_path / "out.store")
+    [rows] = blocks
+    r = getattr(rows, "r", rows)
+    # s1 (target row 2) and s4 (row 5): a Bound 7,999,910 bp apart, measured as no code.
+    assert np.isnan(r[2, 5]), f"the Bound reached the writer as r = {r[2, 5]}"
+    bound = rows.bound
+    assert np.argwhere(bound).tolist() == [[2, 5]]
+    upper = np.triu(np.ones(r.shape, dtype=bool), 1) & ~bound
+    assert np.isfinite(r[upper]).all(), "every other pair is measured"
+
+
+def test_the_diagonal_part_of_a_row_qc_drops_is_recorded(tmp_path: Path) -> None:
+    variance = VARIANCE.copy()
+    variance[5] = 0.0
+    source = write_source(tmp_path / "source", variance, block=1)
+    write_donor(source, tmp_path / "donor.store", tmp_path / "bindings")
+    fixture = {"root": tmp_path, "source": source}
+    out = tmp_path / "out.store"
+    made = convert_panukb(convert_inputs(fixture, tmp_path / "work"), out)
+    assert made["variants_dropped"]["nonpositive_diagonal"] == 1
+    # s5 is block 5 alone: its diagonal is read only to drop it.
+    description = json.loads(made["source"]["description"])
+    assert "part-5-5" in description["conversion"]["1"]["parts"]
+    assert "part-5-5" in made["source"]["sha256"]
+
+
+def test_a_closed_chromosome_from_replaced_part_bytes_is_refused_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = write_source(tmp_path / "source")
+    write_donor(source, tmp_path / "donor.store", tmp_path / "bindings")
+    where, part = source["where"], "part-0-2"  # s0-s4 enters the radius: a repair
+    # Pinned by its cache receipt alone: no ledger or donor pin.
+    ledger = json.loads((where / "ledger.json").read_text())
+    for row in ledger:
+        if row["name"] == part:
+            del row["sha256"]
+    (where / "ledger.json").write_text(json.dumps(ledger))
+    donor = zarr.open_group(str(tmp_path / "donor.store"), mode="r+")
+    record = dict(donor.attrs["ld_store"])
+    del record["source"]["sha256"][part]
+    donor.attrs["ld_store"] = record
+
+    def receipt(data: bytes) -> None:
+        (where / "parts" / part).write_bytes(data)
+        (where / "parts" / ".sha256").mkdir(exist_ok=True)
+        digest = hashlib.sha256(data).hexdigest()
+        (where / "parts" / ".sha256" / f"{part}.json").write_text(json.dumps({"sha256": digest}))
+
+    receipt((where / "parts" / part).read_bytes())
+    fixture = {"root": tmp_path, "source": source}
+    inputs, out = convert_inputs(fixture, tmp_path / "work"), tmp_path / "out.store"
+
+    def interrupted(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("interrupted before the join")
+
+    monkeypatch.setattr(run.StoreWriter, "join", interrupted)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        convert_panukb(inputs, out)
+    monkeypatch.undo()
+    assert run._closed(tmp_path / "work" / "1.converted.store") is not None
+    covariance = R * np.sqrt(np.outer(VARIANCE, VARIANCE))
+    replaced = hail_part(1.001 * covariance[0:2, 4:6])
+    assert len(replaced) == (where / "parts" / part).stat().st_size, "the ledger's size"
+    receipt(replaced)
+    with pytest.raises(ValueError, match="part-0-2: SHA-256 differs from closed chromosome 1"):
+        convert_panukb(inputs, out)
+    assert not out.exists()

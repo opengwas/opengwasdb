@@ -298,6 +298,18 @@ _Chromosomes = Annotated[
 _Workers = Annotated[
     int | None, typer.Option(help="chromosomes written at once, one process each", **_THREADS)
 ]
+_ConvertPlanOnly = Annotated[
+    bool,
+    typer.Option(
+        "--plan-only",
+        help="write WORK/conversion.json, after target-only rows' diagonal QC, and print the "
+        "parts it reads and those on no --parts folder, then exit: OUT not created; the same "
+        "command without it resumes from the plan",
+    ),
+]
+_GenomeDigest = Annotated[
+    str, typer.Option(help="the Byte Genome's pinned sequence digest; another is refused")
+]
 
 
 @ld_app.command("convert-legacy")
@@ -312,15 +324,21 @@ def convert_legacy_command(
     variants: Annotated[Path, typer.Option()],
     chain: Annotated[Path, typer.Option()],
     byte_genome: _ByteGenome,
+    byte_genome_digest: _GenomeDigest,
     work: Annotated[Path, typer.Option()],
     ledger: Annotated[Path, typer.Option(help="part listing: the size of every part")],
     parts: _VerifiedParts,
     chromosomes: _Chromosomes = None,
     threads: Annotated[int | None, typer.Option(**_THREADS)] = None,
     workers: _Workers = None,
+    plan_only: _ConvertPlanOnly = False,
 ) -> int:
     """Convert a legacy Pan-UKB LD Store to a CPRA Store once, re-signed for ALT (#532)."""
-    from opengwasdb.ld.build.importing.converting import ConvertInputs, convert_panukb
+    from opengwasdb.ld.build.importing.converting import (
+        ConvertInputs,
+        convert_panukb,
+        plan_conversion,
+    )
     from opengwasdb.ld.build.importing.run import ImportInputs
 
     importing = ImportInputs(
@@ -338,11 +356,12 @@ def convert_legacy_command(
         bindings=bindings,
         parts=tuple(parts),
         far_bp=far_bp,
+        genome_digest=byte_genome_digest,
         chromosomes=tuple(chromosomes.split(",")) if chromosomes else None,
         **_given(workers=workers),
     )
     try:
-        made = convert_panukb(inputs, out)
+        made = plan_conversion(inputs, out) if plan_only else convert_panukb(inputs, out)
     except (ValueError, OSError) as problem:
         raise InputError(str(problem)) from problem
     print(json.dumps(made, indent=1))

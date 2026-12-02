@@ -797,17 +797,23 @@ otherwise.
   binding of donor rows to source rows and historical signs — and `conversion`, per chromosome:
   `rows` (`target`, `shared`, `target_only`, `donor_only`, `a1_to_alt_flips`), `crossing_pairs`
   (shared pairs by the band change of their distance, `convert.CROSSINGS`), `losses` (target-only
-  rows dropped on their source diagonal) and `parts` (every source part read). Its
+  rows dropped on their source diagonal) and `parts` (every source part read, a diagonal read for
+  a row that QC then drops included). Its
   `transformation` says how a code was made.
 - `source.sha256` gains `converted_from`, the donor's `provenance_sha256`, beside the import's input
   pins and the SHA-256 of every part read.
 - How each code was made: a pair both Stores hold, whose donor code is a Near Band code or a Far
   Pair, is that code × s_i × s_j, s = −1 where the donor's A1 was the source's REF (§3: negating
-  a code is exact); a donor Bound that stays beyond `near_bp` is a Bound; every other pair — one
+  a code is exact). s is established for every shared row from the donor's own A1 and A2 at its
+  stored position, normalised against the pinned Byte Genome with each allele in turn as the
+  reference: exactly one orientation must form the row's CPRA, or the conversion is refused; a
+  binding's recorded sign must agree. A donor Bound that stays beyond `near_bp` is a Bound; every other pair — one
   with a row the donor lacks, one that entered `far_bp` from beyond it, and a Bound that entered
   the Near Band — is the source's correlation for ALT. Each part read is verified against every
   SHA-256 pin it has (the ledger's, the donor's own, a cache receipt) before any Store is written;
-  a missing or unpinned part is refused by name, never fetched and never filled.
+  a missing or unpinned part is refused by name, never fetched and never filled. A chromosome
+  closed by an earlier run is reused only if it records the same donor and every part's SHA-256
+  as verified now.
 
 **PCs are supplied, and the builder chooses among them** (owner, 7 November 2026; ADR 0088).
 ogld's library runs no PCA. The PCs are our own, made outside it by a recipe script that follows

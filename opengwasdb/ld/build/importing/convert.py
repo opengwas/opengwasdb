@@ -26,6 +26,7 @@ from ogquery.ld.format.geometry import stop_within
 
 from opengwasdb.ld.build.importing.donor import BOUND, FAR, NEAR, DonorChromosome
 from opengwasdb.ld.build.importing.matrix import FloatArray, IntArray, MatrixSource, correlation
+from opengwasdb.ld.build.importing.run import Rows
 
 Block = tuple[int, int]
 
@@ -119,9 +120,14 @@ def _pair_blocks(blocks: IntArray, pairs: IntArray) -> set[Block]:
     """Each pair's block pair and both its endpoints' diagonal blocks."""
     found: set[Block] = set()
     for i, j in pairs:
-        a, b = sorted((int(blocks[i]), int(blocks[j])))
-        found.update({(a, b), (a, a), (b, b)})
+        found |= _with_diagonals(int(blocks[i]), int(blocks[j]))
     return found
+
+
+def _with_diagonals(a: int, b: int) -> set[Block]:
+    """Blocks a and b's block pair, lower block first, and both their diagonal blocks: what a
+    pair across them reads (its covariance and both its rows' variances)."""
+    return {(min(a, b), max(a, b)), (a, a), (b, b)}
 
 
 def _source_only(
@@ -140,8 +146,7 @@ def _source_only(
     for i, j, k in zip(rows, lo, hi, strict=True):
         a = int(blocks[i])
         for other in np.unique(run_blocks[j : k + 1]):
-            b = int(other)
-            found.update({(min(a, b), max(a, b)), (a, a), (b, b)})
+            found |= _with_diagonals(a, int(other))
     own = position[rows]
     both = np.searchsorted(own, own + far_bp, side="right")
     both -= np.searchsorted(own, own - far_bp, side="left")
@@ -250,10 +255,11 @@ class Recoder:
     """A converted chromosome's r, block by block, as `StoreWriter.cut` takes it.
 
     A shared pair's r is the donor's code re-signed for ALT (`code × s_i × s_j / scale`, so it
-    quantises back to exactly that code); a Bound that stays beyond near_bp is 0, which is below
-    the far code floor, so the cut stores nothing for it, as the donor did. Every pair with a
-    target-only row, and every planned pair, is the source's correlation for ALT. A shared pair
-    the donor did not measure and the plan did not name is refused: never filled."""
+    quantises back to exactly that code); a Bound that stays beyond near_bp stays a Bound
+    (`Rows.bound`, its r NaN), stored as nothing, as the donor stored it. Every pair with a
+    target-only row, and every planned pair, is the source's correlation for ALT, thresholded by
+    the writer as an import's is. A shared pair the donor did not measure and the plan did not
+    name is refused: never filled."""
 
     def __init__(self, recoding: Recoding) -> None:
         self._at = recoding
@@ -263,13 +269,14 @@ class Recoder:
         self._planned = np.sort(recoding.planned[:, 0] * width + recoding.planned[:, 1])
         self._diagonal = np.full(width, np.nan)
 
-    def block(self, first: int, last: int, stop: int) -> FloatArray:
+    def block(self, first: int, last: int, stop: int) -> Rows:
         r = np.full((last - first, stop - first), np.nan)
+        bound = np.zeros(r.shape, dtype=bool)
         rows, columns = self._shared_pairs(first, last)
-        self._from_donor(r, first, rows, columns)
+        self._from_donor(r, bound, first, rows, columns)
         for row in range(first, last):
             self._from_source(r, first, row)
-        return r
+        return Rows(r, bound)
 
     def _shared_pairs(self, first: int, last: int) -> tuple[IntArray, IntArray]:
         """Every pair of shared rows (i in the block, i < j within far_bp)."""
@@ -286,18 +293,24 @@ class Recoder:
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
         return np.concatenate(rows), np.concatenate(columns)
 
-    def _from_donor(self, r: FloatArray, first: int, rows: IntArray, columns: IntArray) -> None:
+    def _from_donor(
+        self,
+        r: FloatArray,
+        bound: npt.NDArray[np.bool_],
+        first: int,
+        rows: IntArray,
+        columns: IntArray,
+    ) -> None:
         at = self._at
         a, b = at.donor_row[rows], at.donor_row[columns]
         answered = at.donor.codes(np.minimum(a, b), np.maximum(a, b))
         stored = (answered.kind == NEAR) | (answered.kind == FAR)
         signed = answered.code * at.sign[rows] * at.sign[columns]
         r[rows[stored] - first, columns[stored] - first] = signed[stored] / at.scale
-        bound = answered.kind == BOUND
         apart = at.position[columns] - at.position[rows]
-        below_floor = bound & (apart > at.donor.near_bp)
-        r[rows[below_floor] - first, columns[below_floor] - first] = 0.0
-        unmeasured = ~stored & ~below_floor
+        stays = (answered.kind == BOUND) & (apart > at.donor.near_bp)
+        bound[rows[stays] - first, columns[stays] - first] = True
+        unmeasured = ~stored & ~stays
         keys = rows[unmeasured] * len(at.position) + columns[unmeasured]
         missing = ~np.isin(keys, self._planned)
         if missing.any():
