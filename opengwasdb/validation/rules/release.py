@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generic
@@ -71,11 +71,14 @@ def current_builders_wrote(target: Target) -> bool:
     return indels_reference_first(target.store.manifest.format_version)
 
 
-def severity_owed(target: Target, severity: Severity) -> Severity:
-    """``severity`` on a release `current_builders_wrote`; a warning on an earlier
-    one, which says what the release is without failing a Store nobody can fix in
-    place (#355, #376, #367)."""
-    return severity if current_builders_wrote(target) else Severity.WARNING
+def severity_owed(
+    target: Target, severity: Severity,
+    owed: Callable[[Target], bool] = current_builders_wrote,
+) -> Severity:
+    """``severity`` on a release `owed` it (by default, one `current_builders_wrote`); a
+    warning on an earlier one, which says what the release is without failing a Store
+    nobody can fix in place (#355, #376, #367)."""
+    return severity if owed(target) else Severity.WARNING
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -114,9 +117,12 @@ class FoldByFormat(Fold[B, M], Generic[B, M]):
     """
 
     deviation_lowers: bool
+    #: The formats that owe the rule's own severity; `current_builders_wrote` (0.2.2 on) unless
+    #: a rule names a later cutoff (`completion.recorded_total`: 0.4.0, #545).
+    owed_from: Callable[[Target], bool] = current_builders_wrote
 
     def judged(self, target: Target, total: M) -> Iterator[Finding]:
-        owed = severity_owed(target, self.severity)
+        owed = severity_owed(target, self.severity, self.owed_from)
         given = None if self.deviation_lowers and owed is self.severity else owed
         for message in self.judge(target, total):
             yield self.finding(target, message, given)

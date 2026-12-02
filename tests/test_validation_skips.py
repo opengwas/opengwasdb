@@ -29,6 +29,7 @@ RAISED = {
     ("validation/rules/associations.py", "_judge_eaf_range"): "associations.eaf_range",
     ("validation/rules/by_variant.py", "present"): "by_variant.present",
     ("validation/rules/clumps.py", "reclump"): "clumps.reclump",
+    ("validation/rules/completion.py", "_completion_record"): "completion.recorded_total",
     ("validation/rules/cpra_reference.py", "ref_alt"): "variant_table.ref_alt",
     ("validation/rules/cpra_reference.py", "indel_left_aligned"): (
         "variant_table.indel_left_aligned"
