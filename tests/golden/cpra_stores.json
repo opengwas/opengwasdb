@@ -5243,7 +5243,7 @@
      "admission_counts_sha256": "a03e78342301cccce5b5b93b8558c53a54b95afa76a916158b1e2be65a768ed0",
      "build_inputs": {
       "reference_panel_sha256": null,
-      "variant_reference_sha256": "6aac198dacd03ddf5c8f27f5f2d14a7dca6f4e98f02781060ba0ad94eea096b4"
+      "variant_reference_sha256": "aec9dc3ea12c5cb1283680a90abccebeab978a4a638e099b91689da7998e72e9"
      },
      "builder": "opengwasdb.v0.1_hybrid_single_pass",
      "chain_file": "pyliftover_builtin_hg19_hg38",
@@ -6769,7 +6769,7 @@
     }
    }
   },
-  "written_by": "7e7c2f8 (#537's base)"
+  "written_by": "re-derived at #546's final review, fix 1, which records the dbSNP table in the extracted Variant Reference: only provenance.build_inputs.variant_reference_sha256 differs from 7e7c2f8's"
  },
  "hybrid_unplaced": {
   "store": {

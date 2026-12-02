@@ -59,7 +59,7 @@ import warnings
 import zlib
 from array import array
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -828,6 +828,35 @@ class RsidLookup:
     disputed: npt.NDArray[np.bool_]
 
 
+@dataclass(frozen=True)
+class NamesAt:
+    """`DbsnpRsids.names_at`'s answer: dbSNP's name for each CPRA asked (``found``), the
+    rsid each asked rsid was merged into (``merged``, none for one never merged), and the
+    rsids each disputed CPRA's dispute lists (``listed``)."""
+
+    cpras: Sequence[str]
+    found: RsidLookup
+    merged: Mapping[int, int]
+    listed: Mapping[str, frozenset[int]]
+
+    def current(self, number: int) -> int:
+        """``number``'s current rsid: the one it was merged into, else itself."""
+        return self.merged.get(number, number)
+
+    def is_dbsnps(self, i: int, number: int, *, alias_of_listed: bool) -> bool:
+        """Whether ``number`` is dbSNP's for the ``i``-th CPRA asked (ADR 0110 §1): the
+        rsid dbSNP names it by, one merged into that, or one its dispute lists there. With
+        ``alias_of_listed``, one merged into a listed rsid is too; a rule that keeps a row
+        only on dbSNP's word (#542) asks without it, one that drops a row only on it (#543)
+        with it."""
+        if not self.found.named[i]:
+            return False
+        if int(self.found.rsid[i]) in (number, self.current(number)):
+            return True
+        listed = self.listed.get(self.cpras[i], frozenset())
+        return number in listed or (alias_of_listed and self.current(number) in listed)
+
+
 #: Each key a verified table's receipt holds for every file, and its JSON type (#536).
 RECEIPT_KEYS: Final[tuple[tuple[str, type], ...]] = (("bytes", int), ("mtime_ns", int),
                                                      ("sha256", str))
@@ -920,6 +949,7 @@ class DbsnpRsids:
         if recheck or not self.verified:
             self._check_order()
         self.disputes, self._listed = self._read_disputes()
+        self._listed_checked = False
         self._listed_by_rsid: dict[int, set[Placement]] | None = None
 
     def _check_format(self) -> None:
@@ -1097,10 +1127,20 @@ class DbsnpRsids:
         current = np.asarray(self.merged_current_rsid[at[hit]]).astype(np.int64)
         return dict(zip(wanted[hit].tolist(), current.tolist(), strict=True))
 
+    def names_at(self, cpras: Sequence[str], rsids: Iterable[int]) -> NamesAt:
+        """What dbSNP says of ``cpras`` and ``rsids`` at once (`NamesAt`): each CPRA looked
+        up exactly (`lookup`), each rsid's merge (`merged_into`), and each disputed CPRA's
+        listed rsids (`listed_at`)."""
+        found = self.lookup(cpras)
+        listed = {cpras[i]: self.listed_at(cpras[i])
+                  for i in np.flatnonzero(found.disputed).tolist()}
+        return NamesAt(cpras, found, self.merged_into(rsids), listed)
+
     def listed_at(self, cpra: str) -> frozenset[int]:
         """Every rsid `disputes.tsv.gz` lists at ``cpra``, the one chosen and those dropped
-        there (ADR 0110 §1); none where dbSNP does not dispute it."""
-        return self._listed.get(cpra, frozenset())
+        there (ADR 0110 §1); none where dbSNP does not dispute it. A table that does not
+        name some disputed CPRA by its chosen rsid is refused (`_checked_listed`)."""
+        return self._checked_listed().get(cpra, frozenset())
 
     def placements(self, rsids: Iterable[int]) -> dict[int, frozenset[Placement]]:
         """Where dbSNP places each of ``rsids``, as the (contig code, position) of each CPRA
@@ -1173,11 +1213,23 @@ class DbsnpRsids:
             read.update(self.placements(missing))
         return read
 
+    def _checked_listed(self) -> dict[str, frozenset[int]]:
+        """Every disputed CPRA's listed rsids, once each disputed CPRA has been looked up,
+        as `lookup` checks one it is asked for. A dispute names an rsid at a CPRA the table
+        names by it (ADR 0110 §1): a table that does not name one by its chosen rsid, or
+        names it by none, is refused, never read as listing rsids, or placing them, where
+        the table holds nothing (#542, #543). Checked once per table opened."""
+        if not self._listed_checked:
+            self.lookup(list(self._listed))
+            self._listed_checked = True
+        return self._listed
+
     def _listed_places(self) -> dict[int, set[Placement]]:
-        """Each rsid `disputes.tsv.gz` lists, and the places of the CPRAs it lists it at."""
+        """Each rsid `disputes.tsv.gz` lists, and the places of the CPRAs it lists it at
+        (`_checked_listed`)."""
         if self._listed_by_rsid is None:
             by_rsid: dict[int, set[Placement]] = defaultdict(set)
-            for cpra, names in self._listed.items():
+            for cpra, names in self._checked_listed().items():
                 code, position, _ref, _alt = split_cpra(cpra)
                 for rsid in names:
                     by_rsid[rsid].add((code, position))

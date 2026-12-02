@@ -94,19 +94,18 @@ class LiftRsidCheck:
     def _placed_at(self, cpras: list[str], numbers: list[int]) -> npt.NDArray[np.bool_]:
         """Whether dbSNP places each rsid at its own CPRA: names the CPRA by it, by the rsid
         it was merged into, or lists either there (ADR 0110 §1)."""
-        found = self.dbsnp.lookup(cpras)
-        merged = self.dbsnp.merged_into(numbers)
+        at = self.dbsnp.names_at(cpras, numbers)
         # An rs number past int64 is in no table (`_in_rsid_range`): it is never narrowed
         # onto another rsid, so it is compared as -1, which no table holds.
         ours = np.fromiter((n if n <= _INT64_MAX else -1 for n in numbers), np.int64,
                            len(numbers))
-        current = np.fromiter((merged.get(n, n) for n in ours.tolist()), np.int64, len(ours))
-        chosen = found.rsid.astype(np.int64)
-        out: npt.NDArray[np.bool_] = found.named & ((chosen == ours) | (chosen == current))
-        for i in np.flatnonzero(found.disputed & ~out).tolist():
-            # Only a disputed CPRA lists rsids (ADR 0110 §1).
-            out[i] = bool({numbers[i], merged.get(numbers[i], numbers[i])}
-                          & self.dbsnp.listed_at(cpras[i]))
+        current = np.fromiter(map(at.current, ours.tolist()), np.int64, len(ours))
+        chosen = at.found.rsid.astype(np.int64)
+        out: npt.NDArray[np.bool_] = at.found.named & ((chosen == ours) | (chosen == current))
+        for i in np.flatnonzero(at.found.disputed & ~out).tolist():
+            # Only a disputed CPRA lists rsids. The row is dropped only on dbSNP's word, so
+            # an alias of a listed name places its rsid here too (module docstring).
+            out[i] = at.is_dbsnps(i, numbers[i], alias_of_listed=True)
         return out
 
 

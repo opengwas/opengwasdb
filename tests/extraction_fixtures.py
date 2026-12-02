@@ -13,8 +13,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from opengwasdb.build.cpra_build import named_build
 from opengwasdb.layouts.build_manifest import read_manifest
-from opengwasdb.variants.reference import write_variant_reference
+from opengwasdb.variants.dbsnp_build import cpra_dbsnp_identity
+from opengwasdb.variants.reference import cpra_artifact_header, write_variant_reference
 from opengwasdb.variants.routing import (
     UnionOptions,
     VariantReferenceExtraction,
@@ -66,3 +68,11 @@ def write_hg38_artifact(
     }
     write_variant_reference(path, alids, source_lookup, rsid_by_alid, reoriented=())
     return path
+
+
+def cpra_artifact_preamble(genome: Path, dbsnp: Path) -> str:
+    """The preamble of a version-2 artifact extracted against ``genome`` and its derived
+    ``dbsnp`` table, for a test that writes an artifact's rows itself."""
+    with named_build(genome, dbsnp) as (_cpra, naming):
+        assert naming is not None
+        return cpra_artifact_header(cpra_dbsnp_identity(naming.identity))

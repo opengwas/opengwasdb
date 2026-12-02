@@ -21,6 +21,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from pathlib import Path
+from typing import Any
 
 from ogquery.cpra import ReferenceSequence
 
@@ -37,6 +38,7 @@ from opengwasdb.variants.reference import (
     UnsupportedReferenceVersion,
     VariantReference,
     read_variant_reference,
+    require_extracted_with,
 )
 from opengwasdb.variants.routing.cpra import (
     ADMITS,
@@ -137,10 +139,15 @@ def routing_authority(
     failure_threshold: float,
     *,
     cpras: bool,
+    dbsnp: Mapping[str, Any] | None = None,
 ) -> LiftedUnion | FromReference:
-    """Load the reference in the build's format, or route by the sources' union."""
+    """Load the reference in the build's format, or route by the sources' union. A 0.4.0
+    build names its dbSNP table by ``dbsnp`` (`dbsnp_build.cpra_dbsnp_identity`), and an
+    artifact extracted against another, or none, is refused (`require_extracted_with`)."""
     if path is None:
         return LiftedUnion(chain_file, failure_threshold)
+    if cpras:
+        require_extracted_with(path, dbsnp)
     reference = read_variant_reference(path, cpras=cpras)
     log.info(
         "Single-pass build: variant axis loaded from %s (%d variants)", path, len(reference.alids)
@@ -589,7 +596,7 @@ def _with_unplaced(
         return UnplacedRoute(formed, effect_is_alt[site], site in placed.reoriented)
 
     routes = settle_unplaced(
-        noted.unplaced, partial(_formed_unplaced, cpra.genome),
+        noted.unplaced, partial(formed_unplaced, cpra.genome),
         (noted.sighted(), route_of), cpra.dbsnp,
     )
     if reference is not None:
@@ -600,7 +607,7 @@ def _with_unplaced(
     return routes
 
 
-def _formed_unplaced(
+def formed_unplaced(
     genome: CpraGenome, sites: Collection[SourceKey]
 ) -> dict[SourceKey, UnplacedRoute]:
     """The route each of ``sites`` forms at its own GRCh38 position, settled as an

@@ -91,11 +91,14 @@ __all__ = [
     "UnmarkedArtifactError",
     "VariantReference",
     "convert_variant_reference",
+    "cpra_artifact_header",
     "expected_rsids_by_routed_key",
     "expected_rsids_by_routing",
     "iter_reference_alids",
     "read_variant_reference",
+    "reference_dbsnp",
     "refuse_unmarked_artifact",
+    "require_extracted_with",
     "require_reference_version",
     "require_rsids_match_expected",
     "require_written_rsids_match",
@@ -133,6 +136,20 @@ ARTIFACT_HEADER = (
 CPRA_ARTIFACT_HEADER = (
     CPRA_MARKER + "#cpra\tchromosome\tposition\tref\talt\trouted_source_keys\treoriented_keys\n"
 )
+#: The line a version-2 artifact names the dbSNP table it was extracted against by, after
+#: its marker: this, a tab, and the table's naming identity as one JSON object
+#: (`dbsnp_build.cpra_dbsnp_identity`). Its routes keep and drop what that table decides
+#: (#542, #543), so a build with another table, or one given an artifact without the
+#: line, refuses it (`require_extracted_with`). An engine before it refuses the line as
+#: a header naming no ``cpra`` column.
+DBSNP_LINE = "#dbsnp"
+
+
+def cpra_artifact_header(dbsnp: Mapping[str, Any]) -> str:
+    """A version-2 artifact's preamble, naming the dbSNP table it was extracted against
+    (`DBSNP_LINE`)."""
+    named = json.dumps(dict(dbsnp), sort_keys=True, separators=(",", ":"))
+    return CPRA_ARTIFACT_HEADER.replace(CPRA_MARKER, f"{CPRA_MARKER}{DBSNP_LINE}\t{named}\n", 1)
 
 
 class UnsupportedReferenceVersion(ValueError):
@@ -847,14 +864,17 @@ def _reference_input(
         version = _version(first, path, cpras=cpras)
         if version:
             first = handle.readline()
+        named = version == 2 and _dbsnp_line(first, path) is not None
+        first = handle.readline() if named else first
         if not first.strip():
             raise ValueError(f"variant reference {path} is empty")
         header = _cpra_header(first, path) if version == 2 else _reference_header(first, path)
+        _refuse_named_list(path, named, header)
         lines = (
             _tabular_reference_lines(handle, _artifact_header(header))
             if header is not None else itertools.chain([first], handle)
         )
-        start = 1 + int(version > 0) + int(header is not None)
+        start = 1 + int(version > 0) + int(named) + int(header is not None)
         yield version, header, _validated_reference_lines(path, header, lines, version, start)
 
 
@@ -867,6 +887,61 @@ def require_reference_version(path: str | Path, *, cpras: bool) -> int:
         raise ValueError(f"variant reference {reference_path} does not exist")
     with _open_text(reference_path) as handle:
         return _version(handle.readline(), reference_path, cpras=cpras)
+
+
+def reference_dbsnp(path: str | Path) -> dict[str, Any] | None:
+    """The dbSNP table a version-2 artifact at ``path`` names (`DBSNP_LINE`), from its
+    first lines alone, or None where it names none."""
+    with _open_text(Path(path)) as handle:
+        if _VERSIONS.get(handle.readline().rstrip("\r\n")) != 2:
+            return None
+        return _dbsnp_line(handle.readline(), Path(path))
+
+
+def require_extracted_with(path: str | Path, dbsnp: Mapping[str, Any] | None) -> None:
+    """Refuse a version-2 artifact at ``path`` a build cannot use with its dbSNP table
+    ``dbsnp`` (its naming identity, `dbsnp_build.cpra_dbsnp_identity`): one extracted
+    against another table, or against none. An artifact's routes already keep and drop what
+    its table decides, and its CPRAs are the axis: a lifted site the build's table would
+    drop, or an unplaced row's CPRA it would keep, would leave a CPRA on the axis with no
+    association, or lose a row (#542, #543). A plain list routes nothing, and is never
+    refused here. Read from the first lines alone, so a builder checks it before any
+    source, whatever it then reads the reference for."""
+    reference_path = Path(path)
+    with _reference_input(reference_path, cpras=True) as (_version, header, _lines):
+        if header is None or not _artifact_header(header):
+            return
+    recorded = reference_dbsnp(reference_path)
+    if recorded == (None if dbsnp is None else dict(dbsnp)):
+        return
+    said = "no dbSNP table" if recorded is None else f"dbSNP table {recorded}"
+    raise ValueError(
+        f"variant reference {path} was extracted against {said}, but this build names "
+        f"{'none' if dbsnp is None else dict(dbsnp)}: an artifact's routes keep and drop what "
+        "its table decides (#542, #543). Extract it again with this build's --dbsnp"
+    )
+
+
+def _refuse_named_list(path: Path, named: bool, header: Sequence[str] | None) -> None:
+    """Refuse a `DBSNP_LINE` above anything but an artifact's header."""
+    if named and (header is None or not _artifact_header(header)):
+        raise ValueError(
+            f"variant reference {path} names a dbSNP table ({DBSNP_LINE}) but is no "
+            "artifact: only an extraction's routes depend on one"
+        )
+
+
+def _dbsnp_line(line: str, path: Path) -> dict[str, Any] | None:
+    """The table a `DBSNP_LINE` names, or None where ``line`` is none."""
+    if not line.startswith(f"{DBSNP_LINE}\t"):
+        return None
+    try:
+        named = json.loads(line[len(DBSNP_LINE) + 1:])
+    except ValueError as exc:
+        raise ValueError(f"variant reference {path}: unreadable {DBSNP_LINE} line: {exc}") from exc
+    if not isinstance(named, dict) or not named:
+        raise ValueError(f"variant reference {path}: its {DBSNP_LINE} line names no table")
+    return named
 
 
 def _version(first: str, path: Path, *, cpras: bool) -> int:

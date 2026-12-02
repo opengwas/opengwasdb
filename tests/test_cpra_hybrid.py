@@ -25,7 +25,7 @@ from opengwasdb.layouts.hybrid import build as hybrid
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.store.open import open_store
 from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
-from opengwasdb.variants.dbsnp import PROVENANCE, SNV_RSID
+from opengwasdb.variants.dbsnp import PROVENANCE, SNV_RSID, DbsnpError, DbsnpRsids
 from opengwasdb.variants.reference import (
     CPRA_MARKER,
     REFERENCE_FIRST_MARKER,
@@ -35,7 +35,6 @@ from opengwasdb.variants.reference import (
 from opengwasdb.variants.routing import route
 from opengwasdb.variants.routing.cpra import CpraSettlement
 from tests.cli_output import normalize_cli_output
-from tests.cpra_genome import write_genome
 from tests.cpra_stores import (
     assert_subset,
     assert_values,
@@ -46,7 +45,7 @@ from tests.cpra_stores import (
     unharmonised_ssf,
     values,
 )
-from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
+from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome, study_dbsnp
 from tests.extraction_fixtures import extract_from_manifest
 from tests.liftover_fixtures import STRAND_CHAIN_SIZE, write_collision_chain
 from tests.pass2_fixtures import write_vcf
@@ -103,7 +102,7 @@ def _study(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     reference = tmp_path / "panel.variant-ref.tsv.gz"
     result = CliRunner().invoke(app, [
         "extract-variant-reference", str(extraction_manifest), "--output-path", str(reference),
-        "--byte-genome", str(genome),
+        "--byte-genome", str(genome), "--dbsnp", str(study_dbsnp(genome)),
     ])
     assert result.exit_code == 0, (result.output, result.exception)
     # Extraction's gzip header records the time it was written, so the digest a build's
@@ -272,8 +271,10 @@ def test_dense_vcf_uses_the_same_v2_routes_but_only_the_reference_axis(
 
 
 @pytest.fixture
-def mixed_extraction(tmp_path: Path) -> tuple[Path, Path, Path]:
-    genome = write_genome(tmp_path / "grch38.bytes")
+def mixed_extraction(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    # Every primary contig, which a dbSNP table is derived against; chr1 and chr3 are
+    # `write_genome`'s.
+    genome = primary_genome(tmp_path / "grch38.bytes")
     chain = write_collision_chain(tmp_path / "mixed.chain")
     # The lifted deletions land at 100005 and 100007, on opposite sides of a
     # 2 bp target window boundary. Both delete the same A from the chr3 repeat.
@@ -301,7 +302,7 @@ def mixed_extraction(tmp_path: Path) -> tuple[Path, Path, Path]:
         _HEADER + _row("lifted", lifted, _VCF, "hg19") + _row("native", native, _SSF),
         encoding="utf-8",
     )
-    return genome, chain, manifest
+    return genome, chain, manifest, dbsnp_writer_table(tmp_path / "dbsnp", genome)
 
 
 #: The refusal of a settlement that drops the lifted 3:61 T/C (#540), whichever process
@@ -314,9 +315,13 @@ _EXTRACTION_REFUSAL = (
 
 
 def test_mixed_v2_extraction_matches_builder_routing_across_target_windows(
-    mixed_extraction: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+    mixed_extraction: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    genome, chain, manifest = mixed_extraction
+    genome, chain, manifest, table = mixed_extraction
+    # A version-2 extraction keeps and drops by the build's dbSNP table, so it needs one.
+    with pytest.raises(DbsnpError, match="--dbsnp and --byte-genome must be supplied together"):
+        extract_from_manifest(manifest, manifest.with_suffix(".unnamed.tsv.gz"),
+                              byte_genome=genome, chain_file=chain)
     # A settlement that drops the lifted SNV GRCh38 carries the ALT of is refused, by the
     # serial run and through `ordered_map`'s pool alike, with one message.
     for width, workers in ((1.0, 1), (0.000002, 2)):
@@ -327,12 +332,12 @@ def test_mixed_v2_extraction_matches_builder_routing_across_target_windows(
             with pytest.raises(LiftMismatchCarriesAllele) as refused:
                 extract_from_manifest(
                     manifest, manifest.with_suffix(".refused.tsv.gz"), byte_genome=genome,
-                    chain_file=chain, window_size_mb=width, n_workers=workers,
+                    dbsnp=table, chain_file=chain, window_size_mb=width, n_workers=workers,
                 )
         assert str(refused.value) == _EXTRACTION_REFUSAL, (width, workers)
     output = manifest.with_suffix(".tsv.gz")
     result = extract_from_manifest(
-        manifest, output, byte_genome=genome, chain_file=chain,
+        manifest, output, byte_genome=genome, dbsnp=table, chain_file=chain,
         window_size_mb=1.0, n_workers=1,
     )
     assert set(result.lift_collisions) == {
@@ -354,7 +359,8 @@ def test_mixed_v2_extraction_matches_builder_routing_across_target_windows(
     cpra = open_cpra_build(genome)
     try:
         routing = route.route_variants(
-            sources, route.LiftedUnion(chain), cpra=CpraSettlement.noted(cpra.genome),
+            sources, route.LiftedUnion(chain),
+            cpra=CpraSettlement.noted(cpra.genome, DbsnpRsids(table)),
             union=route.UnionOptions(window_size_mb=1.0), n_workers=1,
         )
     finally:

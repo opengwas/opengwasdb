@@ -24,8 +24,11 @@ from opengwasdb.build.observed import build_dense_observed_from_manifest
 from opengwasdb.cli.main import app
 from tests.cpra_genome import BACKGROUND, contig
 from tests.cpra_stores import (
+    DENSE_STUDY_ROWS,
     assert_subset,
     assert_values,
+    dense_study,
+    dense_study_manifest,
     source_cpras,
     values,
 )
@@ -33,33 +36,6 @@ from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 
-#: (chromosome, position, effect allele, other allele, beta, SE, EAF) by Analysis.
-_ROWS = {
-    "a": [
-        # 1:100011 is C: REF C, the effect allele T is ALT. z = -0.2 / 0.1 = -2.
-        ("1", 100_011, "T", "C", -0.2, 0.1, 0.7),
-        # 1:100003 is T: REF T, the effect allele C is ALT. z = 5.
-        ("1", 100_003, "C", "T", 0.5, 0.1, 0.2),
-        # 1:100009 is G: the effect allele G is REF, so the row is flipped to ALT A:
-        # z = -(0.3 / 0.1) = -3, EAF 1 - 0.4 = 0.6.
-        ("1", 100_009, "G", "A", 0.3, 0.1, 0.4),
-        # The same site spelt the other way, agreeing once both are signed for ALT A:
-        # z = -0.3 / 0.1 = -3, EAF 0.6. The two meet at one CPRA and collapse.
-        ("1", 100_009, "A", "G", -0.3, 0.1, 0.6),
-        # A substitution sharing its trailing base, at genome CA: trimmed to the SNV
-        # 1:100013:C:T, effect allele T ALT: z = 0.4 / 0.2 = 2.
-        ("1", 100_013, "TA", "CA", 0.4, 0.2, 0.1),
-        # A/C at a genome T: neither allele is REF (allele_not_reference).
-        ("1", 100_003, "A", "C", 0.2, 0.1, 0.5),
-    ],
-    "b": [
-        # 1:100015 is C: REF C, the effect allele A ALT. z = 0.4 / 0.2 = 2.
-        ("1", 100_015, "A", "C", 0.4, 0.2, 0.2),
-        # A deletion in the AAAA run: the format declares no REF, and an undeclared indel
-        # forms no CPRA (spec §4.0); the reader leaves it out, as at 0.3.0.
-        ("1", 100_007, "A", "AA", 0.1, 0.05, 0.3),
-    ],
-}
 _EXPECTED = {
     "1:100011:C:T": ("a", -2.0, 0.7),
     "1:100003:T:C": ("a", 5.0, 0.2),
@@ -72,39 +48,6 @@ _EXPECTED = {
 @pytest.fixture(scope="module")
 def genome(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return primary_genome(tmp_path_factory.mktemp("genome") / "grch38.bytes")
-
-
-def _manifest(tmp: Path, rows_by_analysis=_ROWS) -> Path:
-    lines = [
-        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
-        "\tsource_assembly"
-    ]
-    for analysis, rows in rows_by_analysis.items():
-        source = tmp / f"{analysis}.tsv"
-        source.write_text(
-            "chromosome\tposition\teffect_allele\tother_allele\tbeta\tse\teaf\n"
-            + "".join("\t".join(map(str, row)) + "\n" for row in rows),
-            encoding="utf-8",
-        )
-        lines.append(f"{analysis}\t{source}\t{analysis}\t10000\tsd\tdeclared_standardised\thg38")
-    manifest = tmp / "manifest.tsv"
-    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return manifest
-
-
-def _build(tmp: Path, genome: Path | None, assembly: str = "GRCh38") -> Path:
-    store = tmp / "dense.opengwasdb"
-    build_dense_observed_from_manifest(
-        _manifest(tmp), store, store_id="cpra", release_id="r1",
-        reference_assembly=assembly, byte_genome=genome,
-        dbsnp=None if genome is None else study_dbsnp(genome),
-    )
-    return store
-
-
-@pytest.fixture(scope="module")
-def dense(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return _build(tmp_path_factory.mktemp("dense"), genome)
 
 
 _HM3 = ["X:16007829:G:A", "X:16021005:G:C", "X:16022568:G:C", "X:16029456:C:T"]
@@ -137,7 +80,7 @@ def hm3_dense(tmp_path_factory: pytest.TempPathFactory) -> Path:
     ]}
     store = tmp / "dense.opengwasdb"
     build_dense_observed_from_manifest(
-        _manifest(tmp, rows), store, store_id="cpra", release_id="hm3",
+        dense_study_manifest(tmp, rows), store, store_id="cpra", release_id="hm3",
         reference_assembly="GRCh38", byte_genome=genome, dbsnp=study_dbsnp(genome),
     )
     assert_values(values(store), {
@@ -194,22 +137,22 @@ def test_indexed_subset_invalid_cpra_list_fails_with_line(
     assert "bad" not in list_indexed_subsets(hm3_dense)
 
 
-def test_build_dense_reads_back_as_cpras_signed_for_alt(dense: Path) -> None:
-    assert sum(map(len, _ROWS.values())) == 8  # the fixture holds what it names
-    assert_values(values(dense), _EXPECTED)
+def test_build_dense_reads_back_as_cpras_signed_for_alt(cpra_dense_store: Path) -> None:
+    assert sum(map(len, DENSE_STUDY_ROWS.values())) == 8  # the fixture holds what it names
+    assert_values(values(cpra_dense_store), _EXPECTED)
 
 
-def test_build_dense_s_rows_are_their_own_source_cpras(dense: Path) -> None:
+def test_build_dense_s_rows_are_their_own_source_cpras(cpra_dense_store: Path) -> None:
     """build-dense lifts nothing: each row's `source_cpra` is its own CPRA (state 1)."""
-    assert source_cpras(dense) == {cpra: cpra for cpra in _EXPECTED}
+    assert source_cpras(cpra_dense_store) == {cpra: cpra for cpra in _EXPECTED}
 
 
-def test_build_dense_stamps_0_4_0_and_writes_no_0_3_name(dense: Path) -> None:
-    manifest = json.loads((dense / "manifest.json").read_text(encoding="utf-8"))
+def test_build_dense_stamps_0_4_0_and_writes_no_0_3_name(cpra_dense_store: Path) -> None:
+    manifest = json.loads((cpra_dense_store / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["format_version"] == "0.4.0"
     assert manifest["cpra_normal_form"]["signed_for"] == "alt"
     assert manifest["provenance"]["admission"]["rules"] == "admission/18"
-    names = {path.name for path in dense.iterdir()}
+    names = {path.name for path in cpra_dense_store.iterdir()}
     assert {"variant_cpra_utf8.npy", "variant_source_cpra_state.npy"} <= names
     assert "variant_rsid_index.npy" in names
     assert "variant_rsid_bytes.npy" not in names
@@ -218,7 +161,7 @@ def test_build_dense_stamps_0_4_0_and_writes_no_0_3_name(dense: Path) -> None:
 
 def test_build_dense_refuses_a_0_4_0_release_off_grch38(genome: Path, tmp_path: Path) -> None:
     with pytest.raises(ByteGenomeRefused, match="GRCh37"):
-        _build(tmp_path, genome, assembly="GRCh37")
+        dense_study(tmp_path, genome, assembly="GRCh37")
 
 
 def test_dense_eaf_consensus_checks_alt_oriented_columns(genome: Path, tmp_path: Path) -> None:
@@ -233,7 +176,7 @@ def test_dense_eaf_consensus_checks_alt_oriented_columns(genome: Path, tmp_path:
         rows["a"].append(("1", pos, alt, ref, 0.2, 0.1, eaf))
         rows["b"].append(("1", pos, ref, alt, -0.2, 0.1, 1 - eaf))
         rows["c"].append(("1", pos, alt, ref, 0.2, 0.1, 1 - eaf))
-    manifest = _manifest(tmp_path, rows)
+    manifest = dense_study_manifest(tmp_path, rows)
     store = tmp_path / "dense.opengwasdb"
     with pytest.raises(EafOrientationError, match="consensus.*c: r = -1.0000"):
         build_dense_observed_from_manifest(

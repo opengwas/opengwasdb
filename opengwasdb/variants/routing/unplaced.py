@@ -52,7 +52,7 @@ from opengwasdb.variants.dbsnp import DbsnpError, parse_rsid
 from opengwasdb.variants.routing.keys import SourceKey, folded_site, routing_key
 
 if TYPE_CHECKING:
-    from opengwasdb.variants.dbsnp import DbsnpRsids
+    from opengwasdb.variants.dbsnp import DbsnpRsids, NamesAt
 
 __all__ = [
     "NO_RSID",
@@ -228,18 +228,22 @@ def _named(
     """Each candidate key whose CPRA dbSNP names, with the rs numbers among its rows'
     rsids that are dbSNP's for that CPRA (module docstring)."""
     keys = list(candidates)
-    found = dbsnp.lookup([candidates[key].route.cpra for key in keys])
     numbers = _numbers(candidate.sighted.rsids for candidate in candidates.values())
-    merged = dbsnp.merged_into(numbers.values())
+    at = dbsnp.names_at([candidates[key].route.cpra for key in keys], numbers.values())
     out: dict[str, tuple[_Candidate, frozenset[int]]] = {}
-    columns = (found.named.tolist(), found.rsid.tolist(), found.disputed.tolist())
-    for key, is_named, chosen, disputed in zip(keys, *columns, strict=True):
-        if is_named:
+    for i, key in enumerate(keys):
+        if at.found.named[i]:
             candidate = candidates[key]
-            listed = dbsnp.listed_at(candidate.route.cpra) if disputed else frozenset()
             held = [numbers[rsid] for rsid in candidate.sighted.rsids if rsid in numbers]
-            out[key] = (candidate, _accepted(held, chosen, merged, listed))
+            out[key] = (candidate, _accepted(at, i, held))
     return out
+
+
+def _accepted(at: NamesAt, i: int, numbers: Iterable[int]) -> frozenset[int]:
+    """The ``numbers`` that are dbSNP's for the ``i``-th CPRA ``at`` asked of. A row is kept
+    only on dbSNP's word, and an alias of a name its dispute dropped is not that (module
+    docstring)."""
+    return frozenset(n for n in numbers if at.is_dbsnps(i, n, alias_of_listed=False))
 
 
 def _numbers(rsids: Iterable[Collection[str]]) -> dict[str, int]:
@@ -250,17 +254,6 @@ def _numbers(rsids: Iterable[Collection[str]]) -> dict[str, int]:
         for rsid in held
         if (number := rsid_number(rsid)) is not None
     }
-
-
-def _accepted(
-    numbers: Iterable[int], chosen: int, merged: Mapping[int, int], listed: frozenset[int]
-) -> frozenset[int]:
-    """The ``numbers`` that are dbSNP's for a CPRA it names ``chosen``: that rsid, one
-    merged into it, or one its dispute lists (``listed``)."""
-    return frozenset(
-        number for number in numbers
-        if number == chosen or merged.get(number) == chosen or number in listed
-    )
 
 
 @dataclass

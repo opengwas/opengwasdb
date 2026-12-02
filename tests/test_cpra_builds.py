@@ -8,7 +8,9 @@ is compared with literals, never with what the builder computed.
 
 from __future__ import annotations
 
+import gzip
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,7 @@ from opengwasdb.variants.dbsnp import DbsnpRsids
 from opengwasdb.variants.reference import CPRA_MARKER
 from tests.cpra_stores import (
     assert_values,
+    axis_cpras,
     dropped,
     manifest_drops,
     matches_cpra_pin,
@@ -45,6 +48,7 @@ from tests.dbsnp_writer_fixtures import (
     primary_genome,
     study_dbsnp,
 )
+from tests.extraction_fixtures import extract_from_manifest
 from tests.liftover_fixtures import write_two_strand_chain
 from tests.pass2_fixtures import write_vcf
 
@@ -368,6 +372,37 @@ def test_a_lifted_site_whose_source_rsid_dbsnp_places_far_away_is_dropped(
     assert dropped(store) == {"lifted": {"lift_rsid_disagrees": 5}, "native": {}}
     assert manifest_drops(store) == {"lift_rsid_disagrees": 5}
     matches_cpra_pin("dense_lift_rsid", store)
+
+    # Through a Variant Reference extracted against the same table, the build is the same:
+    # extraction drops each far lift too, so none is left on the axis with no association.
+    manifest, chain = tmp_path / "manifest.tsv", tmp_path / "two_strand.chain"
+    reference = tmp_path / "study.variant-ref.tsv.gz"
+    extract_from_manifest(manifest, reference, byte_genome=genome, dbsnp=table, chain_file=chain)
+    build = {"store_id": "cpra", "release_id": "r1", "byte_genome": genome, "chain_file": chain}
+    artifact = tmp_path / "artifact.opengwasdb"
+    build_dense_from_vcf_manifest(
+        manifest, artifact, variant_reference=reference, dbsnp=table, **build
+    )
+    assert axis_cpras(artifact) == axis_cpras(store)
+    assert_values(values(artifact), {**kept, "1:20045:T:C": ("native", 3.0, 0.4)})
+    assert dropped(artifact) == dropped(store)
+    # A build naming another table refuses the artifact, and so does one given an artifact
+    # that names none, as one extracted before it was recorded.
+    with gzip.open(reference, "rt", encoding="utf-8") as handle:
+        marker, named, *rest = handle.readlines()
+    unnamed = tmp_path / "unnamed.variant-ref.tsv.gz"
+    with gzip.open(unnamed, "wt", encoding="utf-8") as handle:
+        handle.writelines([marker, *rest])
+    for given, other, said in (
+        (reference, study_dbsnp(genome), "extracted against dbSNP table {"),
+        (unnamed, table, "extracted against no dbSNP table"),
+    ):
+        refused = tmp_path / "refused.opengwasdb"
+        with pytest.raises(ValueError, match=re.escape(said)):
+            build_dense_from_vcf_manifest(
+                manifest, refused, variant_reference=given, dbsnp=other, **build
+            )
+        assert not refused.exists()
 
 
 def test_without_a_dbsnp_table_no_lifted_site_is_asked_where_dbsnp_places_its_rsid(

@@ -12,10 +12,9 @@ from ogquery.release import open_release
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
-from opengwasdb.layouts.hybrid.increment import cpra_dbsnp_identity
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.store.fingerprint import release_fingerprint
-from opengwasdb.variants.dbsnp_build import dbsnp_input_paths
+from opengwasdb.variants.dbsnp_build import cpra_dbsnp_identity, dbsnp_input_paths
 from tests.cli_output import normalize_cli_output
 from tests.cpra_genome import contig
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
@@ -151,7 +150,7 @@ def _build_seed(tmp_path: Path) -> None:
     inc_input.write_text(_HEADER + _row("added", inc_vcf, _VCF), encoding="utf-8")
     axis = tmp_path / "axis.tsv.gz"
     reference = ["--byte-genome", str(genome), "--dbsnp", str(dbsnp)]
-    _cli("extract-variant-reference", str(source_input), "--output-path", str(axis), *reference[:2])
+    _cli("extract-variant-reference", str(source_input), "--output-path", str(axis), *reference)
     build = [*reference, "--variant-reference", str(axis), "--store-id", "fixture"]
     complete = [*reference, "--ld-panel", str(panel), "--min-cor", "0"]
     source = tmp_path / "source"

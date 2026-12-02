@@ -16,6 +16,16 @@ package release may move neither, one, or both numbers.
 | the release epic #525 merges as (#517 and #524) | `build-dense`, `build-dense-vcf`, `build-hybrid`, `build-ragged-ssf` and `build-ragged-besd` write 0.4.0 with both `--byte-genome` and `--dbsnp`. `complete-dense`, `complete-hybrid` and `complete-ragged` write 0.4.0 from a 0.4.0 source using its verified Byte Genome and derived dbSNP table (§21.4, ADRs 0110 and 0111). Dense and Ragged resume reopen their recorded inputs. The builders and completion of supported older sources still write 0.3.0 without reference flags, as does `ogdb rewrite-release`. The converter writes 0.2.0 | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0, 0.4.0 (through ogquery's 0.4.0 reader) |
 | the release epic #508 merges as (issues #522 and #508, ADR 0112) | 0.3.1 at a 0.3-series Hybrid root, which carries its collision record, from `build-hybrid`, `complete-hybrid` and `splice-release`; 0.3.0 for its nested Dense Component, for every other 0.3-series release and from `ogdb rewrite-release`; 0.4.0 as the release epic #525 writes it, a 0.4.0 Hybrid splice included; 0.2.0 from the converter | 0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0, 0.3.1, 0.4.0 |
 
+**A 0.4.0 Store records the dbSNP table it was named from** (`provenance.dbsnp.table`,
+spec §4.0), and that table's own `format_version` moves apart from the Store's. Since
+#541 (ADR 0110 §1) this engine opens a version-2 table alone: version 1
+(`cpra-rsids-v3`) withheld a disputed CPRA, and version 2 names it by its lowest rsid.
+
+| Store records `provenance.dbsnp.table.format_version` | read, query, `validate` | complete, splice, Increment | build |
+|---|---|---|---|
+| 1 (built before #541) | yes, through ogquery 0.11 (`DBSNP_TABLE_VERSIONS`) and the `manifest.dbsnp` rule | refused: each opens its `--dbsnp` table, version 2, and requires the source to record that same table; rebuild the source against it | — |
+| 2 | yes | yes, with the table the source records | every 0.4.0 builder writes it |
+
 The engine advertises 0.4.0 at `opengwasdb.store.open.CURRENT_FORMAT_VERSION`
 for the Stores runtime pin. The supported 0.4.0 workflow requires the paired
 Byte Genome and derived dbSNP inputs and an Observed-Only 0.4.0 completion

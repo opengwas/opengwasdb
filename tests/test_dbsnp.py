@@ -29,6 +29,13 @@ from opengwasdb.variants.dbsnp import (
     read_merge_links,
     resolve_merges,
 )
+from opengwasdb.variants.routing.lift_rsid import LiftRsidCheck
+from opengwasdb.variants.routing.unplaced import (
+    UnplacedRoute,
+    UnplacedRoutes,
+    UnplacedSightings,
+    settle_unplaced,
+)
 
 # 1-based:  1 T, 2 T, 3 G, 4 C, 5 A, 6 C, 7 A, 8 C, 9 A, 10 G,
 #          11 T, 12 N, 13 A, 14 C, 15 G, 16 T, 17 A, 18 A, 19 A, 20 A
@@ -491,6 +498,17 @@ def test_a_table_its_lookup_would_misread_refuses_to_open(
         np.save(path / name, spoiled)
     with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=message):
         DbsnpRsids(path).lookup(asked)
+    # Asked the other way, where dbSNP places an rsid, as #543's check asks: a dispute
+    # places its rsids at its CPRA only where the table names that CPRA by the chosen one,
+    # so it is refused here too, never read as placing rs7 at a CPRA the table lacks.
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=message):
+        DbsnpRsids(path).placements([7, 8, 19, 20, 21, 25, 99])
+    # And asked directly what a dispute lists, as #542's check asks: never its rsids
+    # at a CPRA the table does not name by the chosen one.
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=message):
+        table = DbsnpRsids(path)
+        for cpra in ("1:15:G:T", "1:4:C:G"):
+            table.listed_at(cpra)
 
 
 # --- #536: verify once at derivation, check the recorded identity on each open ----------
@@ -771,6 +789,53 @@ def test_a_dispute_is_spelt_by_format_cpra(
 
 
 # --- where dbSNP places an rsid (#543) ----------------------------------------------------
+
+
+def test_an_alias_of_a_name_a_dispute_dropped_is_dbsnps_only_to_the_rule_that_drops() -> None:
+    """`NamesAt.is_dbsnps`, which #542 keeps a row by and #543 drops one by. At the disputed
+    1:15:G:T (rs20 chosen, rs21 and rs25 dropped), with rs300 merged into rs21 and rs400 into
+    rs20: each rule takes the chosen rsid, a listed one and an alias of the chosen; only
+    #543's takes an alias of a dropped name, so each errs towards keeping its row."""
+    at = dbsnp.NamesAt(
+        ["1:15:G:T", "1:4:C:A"],
+        dbsnp.RsidLookup(np.array([20, 0], dtype=np.uint32), np.array([True, False]),
+                         np.array([True, False])),
+        {300: 21, 400: 20},
+        {"1:15:G:T": frozenset({20, 21, 25})},
+    )
+    for number, kept, dropped in ((20, True, True), (25, True, True), (400, True, True),
+                                  (300, False, True), (99, False, False)):
+        assert at.is_dbsnps(0, number, alias_of_listed=False) is kept, number
+        assert at.is_dbsnps(0, number, alias_of_listed=True) is dropped, number
+    assert not at.is_dbsnps(1, 20, alias_of_listed=True)  # a CPRA dbSNP does not name
+
+
+def test_each_rule_judges_an_alias_of_a_name_a_dispute_dropped_its_own_way(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    """The fixture's rs1500 is merged into rs21, which the dispute at 1:15:G:T dropped.
+    #542 keeps no unplaced row there on rs1500 alone, though it keeps one on rs21; #543
+    keeps a lift there carrying rs1500 (dbSNP places rs21 there). #543's keep holds
+    whichever way `NamesAt.is_dbsnps` answers it: `placements` lists rs21 at 1:15:G:T,
+    so its far search finds the row there too, and the answer only saves that search."""
+    table = DbsnpRsids(
+        _derive(vcf, _write_merged(tmp_path / "merged.json.bz2"), genome_path,
+                tmp_path / "derived").path
+    )
+    at = table.names_at(["1:15:G:T"], [1500])
+    assert at.found.disputed[0] and at.current(1500) == 21  # the fixture is meaningful
+    assert 21 in at.listed["1:15:G:T"] and at.found.rsid[0] == 20
+
+    def settled(rsid: str) -> UnplacedRoutes:
+        sightings = UnplacedSightings()
+        sightings.note("hg38", ("1", 15, "G", "T"), {rsid})
+        route = UnplacedRoute("1:15:G:T", effect_is_alt=True, flipped=False)
+        return settle_unplaced(sightings, lambda sites: dict.fromkeys(sites, route),
+                               ((), lambda _site: None), table)
+
+    assert settled("rs21").names == {"1:15:G:T": frozenset({21})}
+    assert not settled("rs1500").names and not settled("rs1500").lookup
+    assert not LiftRsidCheck(table).disagreeing(["1:15:G:T"], ["rs1500"])[0]
 
 #: Where the fixture's table places each rsid, as (contig code, position), from the records
 #: above: the CPRAs it names by the rsid, and those a dispute lists it at (ADR 0110 §1).
