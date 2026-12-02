@@ -211,9 +211,14 @@ def _block_problem(name: str, entry: object, n_sources: int) -> str | None:
         return "records no variance in (0, 1], the share of eigenvalue mass it stores"
     if entry["source"] not in range(n_sources):
         return "names no source the panel lists"
+    return _quantisation_problem(entry) or _files_problem(name, entry.get("files"))
+
+
+def _quantisation_problem(entry: Mapping[str, Any]) -> str | None:
+    """Why a block's `quantisation`, where it records one (an LD Store's block), is not one."""
     if "quantisation" in entry and not _is_quantisation(entry["quantisation"]):
         return "records a quantisation without its r_scale, negative_eigenvalues and negative_mass"
-    return _files_problem(name, entry.get("files"))
+    return None
 
 
 def _is_quantisation(record: object) -> bool:
