@@ -32,7 +32,7 @@ size the store records.
    - takes `eigh` of the stored r̂ = r + E, each |E_ij| ≤ 1/(2s). By Weyl each eigenvalue of r̂
      is within ‖E‖₂ ≤ m/(2s) of r's, which are non-negative; so a negative eigenvalue past float
      error is the quantisation's. It is set to 0 (r̂'s nearest positive semi-definite matrix) and
-     the block records `quantisation`: `r_scale`, `negative_eigenvalues`, `negative_mass`. An
+     the block records `quantisation`: `scale`, `negative_eigenvalues`, `negative_mass`. An
      eigenvalue below −m/(2s) is no quantisation: that r̂ is no correlation of any samples, and
      is refused;
    - counts a row's MAC as its stored ALT frequency over 2n copies (n = `panel.n`; on non-PAR X

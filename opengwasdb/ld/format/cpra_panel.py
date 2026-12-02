@@ -30,6 +30,7 @@ import numpy as np
 import numpy.typing as npt
 from ogquery.ld.format.identity import CPRA_COLUMNS
 
+from opengwasdb.ld.format.encoding import REncoding
 from opengwasdb.model.ld_panel_files import CPRA_PANEL_PROVENANCE
 from opengwasdb.model.record_values import is_count, is_sha256
 
@@ -96,12 +97,12 @@ class FileRecord(TypedDict):
 
 
 class QuantisationRecord(TypedDict):
-    """What an LD Store's quantisation did to a block's r (#539): the store's scale s, where
+    """What an LD Store's quantisation did to a block's r (#539): the store's `scale` s, where
     each stored r is within 1/(2s) of the r it was computed as (ld-store §3), and the count and
     summed magnitude of the negative eigenvalues of the stored r that were set to 0. Each is at
     most ‖E‖₂ ≤ m/(2s), E the quantisation's error over the block's m rows (Weyl)."""
 
-    r_scale: int
+    scale: int
     negative_eigenvalues: int
     negative_mass: float
 
@@ -217,19 +218,18 @@ def _block_problem(name: str, entry: object, n_sources: int) -> str | None:
 def _quantisation_problem(entry: Mapping[str, Any]) -> str | None:
     """Why a block's `quantisation`, where it records one (an LD Store's block), is not one."""
     if "quantisation" in entry and not _is_quantisation(entry["quantisation"]):
-        return "records a quantisation without its r_scale, negative_eigenvalues and negative_mass"
+        return "records a quantisation without its scale, negative_eigenvalues and negative_mass"
     return None
 
 
 def _is_quantisation(record: object) -> bool:
-    """An LD Store block's `QuantisationRecord`: a scale of 1 to 32767 (ld-store §3), a count and
-    a non-negative mass."""
+    """An LD Store block's `QuantisationRecord`: a scale the encoding admits (ld-store §3,
+    `REncoding.admits`), a count and a non-negative mass."""
     if not isinstance(record, Mapping):
         return False
-    scale, mass = record.get("r_scale"), record.get("negative_mass")
+    mass = record.get("negative_mass")
     return (
-        isinstance(scale, int) and not isinstance(scale, bool) and 1 <= scale <= 32767
-        and is_count(record.get("negative_eigenvalues"))
+        REncoding.admits(record.get("scale")) and is_count(record.get("negative_eigenvalues"))
         and isinstance(mass, int | float) and not isinstance(mass, bool) and mass >= 0.0
     )
 

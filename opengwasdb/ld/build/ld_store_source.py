@@ -7,7 +7,7 @@ before any r is read, and a pair the read returns no r for (`region_r`'s NaN) is
 set to 0 (CONTEXT.md: zero is not missing).
 
 The block's eigensystem is the eigendecomposition of that stored r̂ = r + E, each element of E
-at most 1/(2s) (4,094ths at Pan-UKB's 2047). Each eigenvalue of r̂ is within ‖E‖₂ ≤ m/(2s) of
+at most 1/(2s), half the store's step. Each eigenvalue of r̂ is within ‖E‖₂ ≤ m/(2s) of
 r's (Weyl), and r's are non-negative, so a negative eigenvalue of r̂ is quantisation: it is set
 to 0, which is r̂'s nearest positive semi-definite matrix, and the count and mass set are
 recorded (`fmt.QuantisationRecord`). A negative eigenvalue past m/(2s) is no quantisation: that
@@ -177,7 +177,7 @@ def correlation_eigensystem(
     tolerance = max(values.max(initial=0.0), 0.0) * m * np.finfo(np.float64).eps
     negative = values < -tolerance
     quantisation: fmt.QuantisationRecord = {
-        "r_scale": scale,
+        "scale": scale,
         "negative_eigenvalues": int(negative.sum()),
         "negative_mass": float(-values[negative].sum()),
     }

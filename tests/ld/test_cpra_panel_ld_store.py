@@ -204,7 +204,7 @@ def test_the_ld_store_block_records_its_source_and_its_quantisation(
     stored = np.linalg.eigvalsh(np.rint(_dosage_r([r["cpra"] for r in table]) * SCALE) / SCALE)
     assert stored.min() > -1e-12 and block["rank"] == 13
     assert block["quantisation"] == {
-        "r_scale": SCALE, "negative_eigenvalues": 0, "negative_mass": 0.0
+        "scale": SCALE, "negative_eigenvalues": 0, "negative_mass": 0.0
     }
     assert record["rules"]["ld"] == {"ld_store": fmt.LD_FROM_STORED_R}
 
@@ -226,7 +226,7 @@ def test_quantisation_s_negative_eigenvalues_are_set_to_0_and_recorded() -> None
     np.testing.assert_allclose(made.values, np.clip(expected, 0, None), atol=1e-12)
     assert made.rank == int((expected > 1e-12).sum())
     assert made.quantisation == {
-        "r_scale": SCALE, "negative_eigenvalues": len(negative),
+        "scale": SCALE, "negative_eigenvalues": len(negative),
         "negative_mass": pytest.approx(float(-negative.sum()), abs=1e-12),
     }
     rebuilt = made.vectors @ np.diag(made.values[: made.rank]) @ made.vectors.T
@@ -478,9 +478,9 @@ def test_the_cli_generates_the_composite_and_records_its_regions_files(
 
 @pytest.mark.parametrize(
     "quantisation",
-    [{"r_scale": 0, "negative_eigenvalues": 0, "negative_mass": 0.0},
-     {"r_scale": SCALE, "negative_eigenvalues": 0, "negative_mass": -1.0},
-     {"r_scale": SCALE, "negative_eigenvalues": 0}],
+    [{"scale": 0, "negative_eigenvalues": 0, "negative_mass": 0.0},
+     {"scale": SCALE, "negative_eigenvalues": 0, "negative_mass": -1.0},
+     {"scale": SCALE, "negative_eigenvalues": 0}],
 )
 def test_a_block_s_malformed_quantisation_is_refused_at_the_gate(
     built: dict[str, Path], both: dict[str, Path], tmp_path: Path, quantisation: dict[str, Any]
