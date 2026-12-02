@@ -219,6 +219,76 @@ def _make_ld_panel_with_crossover(tmp_path: Path) -> Path:
     return root
 
 
+def test_a_crossover_folds_its_observation_and_every_count_follows_it(tmp_path: Path) -> None:
+    """The LD panel extends the Dense Component over OFF_PANEL_ALID, which already holds
+    trait_a's real observation (ES:SE=1.2:0.3, ALT>REF, so z=-4.0). The fold carries the
+    observation into the Dense Component, not an imputed guess (#99); the rebuilt 5e-4 tier
+    holds it and every Top-Hit Count is the final tiers' (#509); and the result, the manifest
+    and the arrays report the same counts (#130). Each was a silent wrong answer."""
+    from opengwasdb.store_reader.csr import RaggedCSRReader
+    from opengwasdb.store_reader.release import release_arrays
+    from opengwasdb.store_reader.top_hits import index_group, threshold_key, tier_arrays
+    from opengwasdb.variants.axis import VariantAxis
+
+    dst = tmp_path / "dst.opengwasdb"
+    result = complete_hybrid_store(
+        _build_source(tmp_path), dst, PanelSource(_make_ld_panel_with_crossover(tmp_path)),
+        CompletionOptions(min_cor=0.0, thresh=0.9),
+    )
+    validation = validate_store(dst)
+    assert validation.ok, validation.errors
+
+    shared_axis = VariantAxis(dst)
+    shared_records = shared_axis.all()
+    shared_axis.close()
+    dense_axis = open_store(dst / "dense").variant_axis(aliases=False)
+    dense_records = dense_axis.all()
+    dense_axis.close()
+    dense_alids = {r.alid for r in dense_records}
+    assert OFF_PANEL_ALID in dense_alids, "the fixture's crossover is on the Dense axis"
+
+    # #99: the real observation, not an imputed one, and the Overflow no longer holds it.
+    alid_by_index = {r.variant_index: r.alid for r in shared_records}
+    r = query_store(dst).analysis("trait_a", observed_only=False)
+    by_alid = {
+        alid_by_index[int(vi)]: (z, status)
+        for vi, z, status in zip(r["variant_index"], r["z"], r["association_status"], strict=True)
+    }
+    z, status = by_alid[OFF_PANEL_ALID]
+    assert status == "observed" and z == pytest.approx(-4.0, rel=5e-3)
+    ragged = RaggedCSRReader(dst)
+    overflow_alids = {shared_records[int(v)].alid for v in np.unique(ragged._variant_index[:])}
+    assert OFF_PANEL_ALID not in overflow_alids and not (overflow_alids & dense_alids)
+
+    # #509: the rebuilt tier holds the hit, and the counts are the final tiers'.
+    rows = sorted(read_analyses(dst / "analyses.tsv").rows, key=lambda r: int(r["analysis_index"]))
+    trait_a = next(int(r["analysis_index"]) for r in rows if r["analysis_id"] == "trait_a")
+    tier = tier_arrays(index_group(release_arrays(dst / "dense"))[threshold_key(5e-4)])
+    assert np.isclose(tier["z_values"][tier["cols"] == trait_a], -4.0, rtol=5e-3).any()
+    dense_counts = read_top_hit_counts(dst / "dense", len(rows))
+    overflow_counts = read_top_hit_counts(dst, len(rows))
+    for column in dense_counts:
+        assert [int(r[column]) for r in rows] == [
+            d + o for d, o in zip(dense_counts[column], overflow_counts[column], strict=True)
+        ], column
+
+    # #130: result, manifest provenance and arrays agree.
+    prov = StoreManifest.load(dst).provenance
+    hybrid = prov["hybrid"]
+    assert result.n_variants == len(shared_records) == prov["n_variants"]
+    assert result.n_panel == len(dense_records) == hybrid["n_panel"]
+    assert result.n_off_panel == result.n_variants - result.n_panel == hybrid["n_off_panel"]
+    assert result.n_analyses == len(rows) == prov["n_analyses"]
+    assert result.n_overflow == ragged.n_associations == hybrid["n_overflow_associations"]
+    shared_by_alid = {r.alid: r.variant_index for r in shared_records}
+    assert np.array_equal(
+        np.load(dst / "dense" / "dense_to_shared.npy"),
+        np.array([shared_by_alid[r.alid] for r in dense_records], dtype=np.int32),
+    )
+    dense_arrays = open_store(dst).dense_component().arrays(mode="r")
+    assert result.n_imputed == int(dense_arrays["imputed"][:].sum())
+
+
 def _vcf_with_eaf(tmp_path: Path, name: str, rows: list[str]) -> Path:
     return write_gwas_vcf_with_eaf(tmp_path / f"{name}.vcf", rows)
 
