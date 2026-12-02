@@ -943,6 +943,51 @@ def derive_byte_genome_command(
     )
 
 
+@app.command("convert-variant-reference")
+def convert_variant_reference_command(
+    source: Annotated[Path, typer.Argument(help="A version-1 (reference-first) Variant Reference")],
+    output: Annotated[
+        Path,
+        typer.Argument(
+            help="The version-2 list; <output>.dispositions.tsv and <output>.json are beside it"
+        ),
+    ],
+    byte_genome: Annotated[
+        Path, typer.Option("--byte-genome", help="The GRCh38 byte genome the CPRAs are spelt on")
+    ],
+) -> None:
+    """Convert a version-1 Variant Reference to version 2 for a 0.4.0 build (stores#577).
+
+    Each key is spelt as a CPRA on the byte genome (ADR 0108): a sorted SNV is respelt REF
+    first and an indel left-aligned. Two keys onto one CPRA merge; a key the genome refuses
+    is refused. Both are listed in the dispositions sidecar, and the provenance records the
+    input, the genome, the counts, the versions and the cost. The list is checked against the
+    genome as a build checks an axis, and an existing output is never overwritten.
+    """
+    from opengwasdb.build.resolve_manifest import _get_git_hash  # private: ADR 0045's one owner
+    from opengwasdb.variants.reference import UnsupportedReferenceVersion, convert_variant_reference
+
+    try:
+        report = convert_variant_reference(
+            source, output, byte_genome=byte_genome, engine_commit=_get_git_hash()
+        )
+    except (FileExistsError, UnsupportedReferenceVersion, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    _echo_summary(
+        {
+            "output": str(report.output),
+            "dispositions": str(report.dispositions),
+            "provenance": str(report.provenance),
+            "read": report.read,
+            "kept": report.kept,
+            "respelt": report.respelt,
+            "merged": report.merged,
+            "refused": report.refused,
+        }
+    )
+
+
 @app.command("build-dense")
 def build_dense_command(
     output_path: Path,
