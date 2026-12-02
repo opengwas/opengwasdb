@@ -124,7 +124,7 @@ def _arrays(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:
             raise ValueError(f"{file}: shape does not match n, k and the Variant Set")
         if layout.file_sha256(file) != record["arrays"][name]["sha256"]:
             raise ValueError(f"{file}: SHA-256 changed")
-    _bases(path, arrays["basis"], blocks, _dropped_columns(record), k)
+    _bases(path, arrays["basis"], blocks, k)
     for first in range(0, count, 8192):
         block = {name: array[first : first + 8192] for name, array in arrays.items()}
         _values(path, block, len(record["filesets"]))
@@ -146,40 +146,13 @@ def _values(path: Path, block: dict[str, npt.NDArray[Any]], filesets: int) -> No
 
 
 def _bases(
-    path: Path,
-    basis: npt.NDArray[Any],
-    blocks: list[tuple[int, int]],
-    dropped: list[list[int]],
-    k: int,
+    path: Path, basis: npt.NDArray[Any], blocks: list[tuple[int, int]], k: int
 ) -> None:
-    """Each mask's block of `basis` is finite and orthonormal: (k + 1) columns, unit length, but
-    for the columns of the PCs dropped from it as dependent over its samples, which are zero and
-    judged by `genotypes.masks` (#538)."""
-    for (start, stop), gone in zip(blocks, dropped, strict=True):
-        kept = [c for c in range(k + 1) if c not in gone]
-        q = basis[start:stop][:, kept]
-        if not np.isfinite(q).all() or not np.allclose(q.T @ q, np.eye(len(kept)), atol=1e-12):
+    """Each mask's block of `basis` is finite and orthonormal: (k + 1) columns, unit length."""
+    for start, stop in blocks:
+        q = basis[start:stop]
+        if not np.isfinite(q).all() or not np.allclose(q.T @ q, np.eye(k + 1), atol=1e-12):
             raise ValueError(f"{path}: invalid covariate basis (rows {start} to {stop})")
-
-
-def _dropped_columns(record: dict[str, Any]) -> list[list[int]]:
-    """The basis columns of the PCs each mask dropped as dependent over its samples (#538), in
-    `_basis_blocks`' order: none before 0.3.0. A mask records them by name, in
-    `adjustment.covariates`' order, and the k its basis keeps, k less them."""
-    if chromosome_samples(record) is None:
-        return [[]]
-    names = list(record["adjustment"]["covariates"])
-    out = []
-    for index, mask in enumerate(record["sample_masks"]):
-        gone = list(mask["covariates_dropped"])
-        if gone != [name for name in names if name in gone]:
-            raise ValueError(f"sample mask {index}'s covariates_dropped {gone} are not PCs of "
-                             f"adjustment.covariates {names}, in their order")
-        if whole_number(mask["k"], f"sample mask {index}'s k") != len(names) - len(gone):
-            raise ValueError(f"sample mask {index}'s k is {mask['k']}, and it keeps "
-                             f"{len(names) - len(gone)} of the {len(names)} PCs")
-        out.append([1 + names.index(name) for name in gone])
-    return out
 
 
 def _basis_blocks(record: dict[str, Any]) -> list[tuple[int, int]]:
@@ -225,7 +198,6 @@ def _masks(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:
     _fileset_order(path, record, masks)
     _row_masks(path, root, record, {name: c.mask for name, c in held.items()})
     _effective_keeps(path, record, masks)
-    _dropped_zero(path, record)
     if "Y" in held:
         _y_males(path, record, held["Y"].mask)
     if "MT" in held:
@@ -357,18 +329,6 @@ def _effective_keeps(path: Path, record: dict[str, Any], masks: list[dict[str, A
             raise ValueError(f"{path}: {name} is read for sample mask {index}, which is not its "
                              "recorded conversion's Effective Keep (their samples_sha256 differ; "
                              "ADR 0113, decision 2)")
-
-
-def _dropped_zero(path: Path, record: dict[str, Any]) -> None:
-    """A PC a mask records as dropped has a zero column in that mask's basis: it was dependent
-    over the mask's samples, and spans nothing (#538)."""
-    basis = mapped_arrays(path, record["arrays"])["basis"]
-    names = list(record["adjustment"]["covariates"])
-    for (start, stop), gone in zip(_basis_blocks(record), _dropped_columns(record), strict=True):
-        for column in gone:
-            if np.any(basis[start:stop, column] != 0):
-                raise ValueError(f"{path}: {names[column - 1]} is recorded as dropped from the "
-                                 f"basis of rows {start} to {stop}, and its column is not zero")
 
 
 def _y_males(path: Path, record: dict[str, Any], mask: int) -> None:

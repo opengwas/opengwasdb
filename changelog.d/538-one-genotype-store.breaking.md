@@ -5,9 +5,11 @@
   axis is the keep; each chromosome is read from its own sample mask -- every kept sample for the
   autosomes and X, the Y and MT conversions' Effective Keeps for Y and MT -- with its own
   covariate basis (the Store's autosomal PCs restricted to the mask; ADR 0109, D5), n and t_far.
-  A PC that the restriction makes dependent on the intercept and the PCs before it (one constant
-  on a small mask) is dropped from that mask's basis, by name, never turned into a direction set
-  by rounding; each mask records `covariates_dropped` and `k`.
+  A restricted basis that is not of full rank over its mask's samples (a PC constant there, or
+  a combination of the others, judged on the centred, column-scaled PCs) refuses the build,
+  naming the fileset, its Effective Keep and the PCs; no PC is dropped. Every full-axis basis --
+  the autosomes', X's and every LD Store's -- is numpy's QR of the intercept and the PCs exactly
+  as before.
   Provenance records `sample_masks` and `chromosomes`, each fileset its `mask`, and `basis.npy`
   stacks one basis per mask. A new rule, `genotypes.masks`, holds them to the store. On the Test
   Panel fixture, LD on Y and MT from the one Store equals LD from today's separate Y and MT

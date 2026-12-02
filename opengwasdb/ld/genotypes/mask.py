@@ -26,7 +26,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
-from opengwasdb.ld.genotypes.adjust import Covariates, covariates
+from opengwasdb.ld.genotypes.adjust import Covariates, covariates, dependent_pcs
 
 
 @dataclass(frozen=True)
@@ -59,15 +59,12 @@ class MaskedSamples:
 
     def record(self, basis_rows: tuple[int, int]) -> dict[str, Any]:
         """Its `sample_masks` entry (genotype-store spec): its samples' positions on the axis,
-        n, their `samples_sha256`, the rows of `basis.npy` its basis takes, the PCs dropped from
-        its basis as dependent over its samples, and the k its basis keeps (#538)."""
+        n, their `samples_sha256` and the rows of `basis.npy` its basis takes (#538)."""
         return {
             "n": self.mask.n,
             "samples": self.mask.samples.tolist(),
             "samples_sha256": self.mask.sha256,
             "basis_rows": list(basis_rows),
-            "covariates_dropped": list(self.covariates.dropped),
-            "k": self.covariates.k_kept,
         }
 
 
@@ -76,12 +73,24 @@ def masked_covariates(
 ) -> Covariates:
     """`chosen`'s covariates over `mask`'s samples: the intercept and the same PCs, their
     `values` (axis × k, in `chosen`'s order; None at k = 0) restricted to the mask's rows, with
-    an orthonormal basis of their own; a PC the restriction makes dependent is dropped from it, by
-    name (`covariates`). A mask that is the whole axis gets `chosen` itself, so a chromosome read
-    from every sample is adjusted exactly as a Store of one axis adjusts it."""
+    an orthonormal basis of their own. A mask that is the whole axis gets `chosen` itself, so a
+    chromosome read from every sample is adjusted exactly as a Store of one axis adjusts it.
+
+    A restricted basis must be of full rank over the mask's samples (`adjust.dependent_pcs`): a
+    PC constant there, or a combination of the others, adds no direction, and QR would give it
+    one set by rounding, moving r. It is refused, naming the PCs, never dropped: the PCs regressed
+    out are the ones the PC Check chose (ADR 0109, D5; ADR 0113, decision 4)."""
     if mask.covers(axis):
         return chosen
-    restricted = None if values is None else values[mask.samples]
+    if values is None:
+        return covariates(chosen.names, None, mask.n)
+    restricted = values[mask.samples]
+    dependent = dependent_pcs(chosen.names, restricted)
+    if dependent:
+        raise ValueError(
+            f"the intercept and PCs {', '.join(chosen.names)} are not of full rank over the "
+            f"mask's {mask.n} samples: {', '.join(dependent)} add no direction of their own there"
+        )
     return covariates(chosen.names, restricted, mask.n)
 
 

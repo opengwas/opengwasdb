@@ -273,14 +273,26 @@ def _blocks(
 def fileset_covariates(the_plan: Plan, chosen: Covariates) -> list[Covariates]:
     """`chosen`'s covariates over each fileset's mask, in `filesets`' order: `chosen` itself for
     a fileset of every kept sample, and the same PCs restricted to the mask's samples for one of
-    fewer (`mask.masked_covariates`; the PCs stay autosomal, ADR 0109 D5)."""
+    fewer (`mask.masked_covariates`; the PCs stay autosomal, ADR 0109 D5). A restricted basis
+    that is not of full rank refuses the build, naming the fileset, its mask and the PCs."""
     values = None
     if chosen.k:
         assert the_plan.pcs is not None, "covariates beyond the intercept come from the PC File"
         columns = [the_plan.pcs.names.index(name) for name in chosen.names]
         values = the_plan.pcs.values[:, columns]
     n = the_plan.samples.n
-    return [masked_covariates(chosen, mask, n, values) for mask in the_plan.masks]
+    out = []
+    for read, mask in zip(the_plan.filesets, the_plan.masks, strict=True):
+        try:
+            out.append(masked_covariates(chosen, mask, n, values))
+        except ValueError as refused:
+            raise InputError(
+                f"panel {the_plan.panel}: {read.pgen.name} is read for its sample mask, its "
+                f"Effective Keep {read.pgen.stem}.keep, and {refused}; the PCs the PC Check chose "
+                "are regressed out of every chromosome, so the build is refused rather than any "
+                "of them dropped (ADR 0113, decision 4)"
+            ) from refused
+    return out
 
 
 def drop_flat(the_plan: Plan, found: Pass, chosen: Covariates) -> list[Chromosome]:

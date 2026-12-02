@@ -24,63 +24,57 @@ FLAT: Final = 1e-12
 @dataclass(frozen=True)
 class Covariates:
     """The covariates regressed out, by name, and an orthonormal basis of them with the
-    intercept, (samples, k + 1), in the sample order. `dropped` names the PCs that were linearly
-    dependent on the intercept and the PCs before them over these samples: their column of the
-    basis is zero, since they add no direction to the span regressed out (#538)."""
+    intercept, (samples, k + 1), in the sample order."""
 
     names: list[str]
     basis: npt.NDArray[np.float64]
-    dropped: tuple[str, ...] = ()
 
     @property
     def k(self) -> int:
         return len(self.names)
 
-    @property
-    def k_kept(self) -> int:
-        """The PCs that span a direction of their own over these samples: k less `dropped`."""
-        return self.k - len(self.dropped)
-
 
 def covariates(
     names: list[str], values: npt.NDArray[np.float64] | None, samples: int
 ) -> Covariates:
-    """The intercept and the named PCs' `values` (samples, k), or the intercept alone.
-
-    A PC whose column is dependent on the intercept and the PCs before it (`_independent`), as a
-    PC is that is constant over a mask's samples, spans nothing they do not: QR would still give
-    it a unit column, orthogonal to the others but otherwise whatever rounding made it, and
-    regressing that out would move r. It is dropped, by name, and its column of the basis left
-    zero, so the basis keeps k + 1 columns and its span is exactly the covariates' (#538). With
-    every PC independent the basis is numpy's QR of them, as before."""
+    """The intercept and the named PCs' `values` (samples, k), or the intercept alone."""
     columns = [np.ones(samples)]
     if values is not None:
         columns += [values[:, j] for j in range(values.shape[1])]
-    stacked = np.column_stack(columns)
-    keep = _independent(stacked)
-    if len(keep) == stacked.shape[1]:
-        basis, _ = np.linalg.qr(stacked)
-        return Covariates(list(names), basis)
-    kept, _ = np.linalg.qr(stacked[:, keep])
-    basis = np.zeros_like(stacked)
-    basis[:, keep] = kept
-    dropped = tuple(names[j - 1] for j in range(1, stacked.shape[1]) if j not in keep)
-    return Covariates(list(names), basis, dropped)
+    basis, _ = np.linalg.qr(np.column_stack(columns))
+    return Covariates(list(names), basis)
 
 
-def _independent(columns: npt.NDArray[np.float64]) -> list[int]:
-    """The columns, in order, that each leave more than `FLAT` of their squared length outside
-    the span of the columns kept before them: a deterministic rule, the intercept first."""
-    keep: list[int] = []
-    for j in range(columns.shape[1]):
-        column = columns[:, j]
-        left = column
-        if keep:
-            q, _ = np.linalg.qr(columns[:, keep])
-            left = column - q @ (q.T @ column)
-        if left @ left > FLAT * (column @ column):
-            keep.append(j)
-    return keep
+#: A restricted basis is of full rank when its centred, column-scaled PCs' smallest singular value
+#: is more than this share of their largest, and each PC's spread over the samples is more than
+#: float rounding of its size could make (`dependent_pcs`). sqrt(FLAT): a direction resolved to
+#: one part in a million, as FLAT judges a residual's squared length to one in 10¹².
+RESOLVED: Final = 1e-6
+
+
+def dependent_pcs(names: list[str], values: npt.NDArray[np.float64]) -> list[str]:
+    """The PCs `names` whose `values` (samples, k) leave the intercept and the PCs short of full
+    rank over these samples, or none (#538, ADR 0113 decision 4).
+
+    Judged on the PCs centred (the intercept's direction taken out) and each scaled to unit
+    length, so a PC is judged by its spread over the samples, not by its distance from zero: one
+    varying by 1e-7 around 0.25 is a direction of its own. A PC is dependent if its spread is
+    within rounding of a constant (at most `RESOLVED`⁻¹ ulps of its size), or if it lies in a
+    direction the scaled PCs' smallest singular values (at most `RESOLVED` of the largest) leave
+    unresolved; those PCs are named, in order."""
+    centred = values - values.mean(axis=0)
+    spread = np.sqrt(np.einsum("ij,ij->j", centred, centred))
+    size = np.sqrt(np.einsum("ij,ij->j", values, values))
+    flat = spread <= np.finfo(np.float64).eps / RESOLVED * size
+    found = set(np.flatnonzero(flat).tolist())
+    live = np.flatnonzero(~flat)
+    if len(live):
+        # Full V: with fewer samples than PCs, the directions past the singular values are null.
+        _, s, vt = np.linalg.svd(centred[:, live] / spread[live])
+        s = np.concatenate([s, np.zeros(len(live) - len(s))])
+        null = vt[s <= RESOLVED * s[0]]
+        found |= {int(live[j]) for j in np.flatnonzero((np.abs(null) > RESOLVED).any(axis=0))}
+    return [names[j] for j in sorted(found)]
 
 
 def residuals(

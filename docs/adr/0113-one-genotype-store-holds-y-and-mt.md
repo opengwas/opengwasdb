@@ -15,8 +15,11 @@ Accepted. Issue [#538](https://github.com/opengwas/opengwasdb/issues/538), under
   masks and floors against their sources (decision 5).
 - **Taken in implementation** (#538), open to review: the format's keys, where a Y or MT mask comes
   from (the conversion's Effective Keep), the sample axis's order, the refusals, the validation
-  rule, how clumping routes Y and MT rows to the one Store, and that a PC dependent on a mask
-  is dropped from its basis (decision 4).
+  rule, and how clumping routes Y and MT rows to the one Store.
+- **Ruled by the owner, 2 December 2026** (#538's narrow lane 538c): a restricted basis that is
+  not of full rank refuses the build, no PC is dropped, and every full-axis basis is the plain QR
+  it was (decision 4); resolving a request's chromosomes first applies only to a Store that reads
+  a chromosome from a mask of fewer samples (decision 8).
 
 What this ADR changes in other documents:
 
@@ -87,18 +90,19 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    basis per mask, in `sample_masks`' order. A borrowed PC Check stays for a Store of Y or MT
    alone (ADR 0109, D6); the one Store runs its own check, on the autosomes.
 
-   **A PC that the restriction makes dependent is dropped** (*taken in implementation*, review
-   538b). On a small mask a PC can be constant, or a combination of the intercept and the PCs
-   before it; QR would still return a unit column for it, a direction set by rounding, and
-   regressing it out moved r (0.57735 to 0.57296 in the review). Taking the PCs in order, a PC
-   whose residual on the intercept and the PCs kept before it is flat (relative norm² at most
-   `adjust.FLAT`) is dropped: its column of the basis is zero, so `basis.npy` still stacks k + 1
-   columns per mask, and the mask records `covariates_dropped` (by name) and `k` (the PCs
-   kept). Dropping rather than refusing follows ADR 0109's rule that the chosen PCs are
-   regressed out of every chromosome: the span regressed out is exactly theirs on the mask's
-   samples, and a full-rank mask's basis is numpy's QR unchanged. The chromosome's t_far stays
-   t_far(n, k) with the Store's k, which is larger than with fewer PCs, so its Bound still
-   holds.
+   **A restricted basis that is not of full rank is refused** (*ruled by the owner*, 2 December
+   2026, replacing review 538b's dropping rule). On a small mask a PC can be constant, or a
+   combination of the intercept and the other PCs; QR would still return a unit column for it,
+   a direction set by rounding, and regressing that out moves r. Dropping such a PC was tried and
+   withdrawn: judged by its residual against its uncentred column, it took a full-rank PC varying
+   by 1e-7 around its mean for constant (r .46358 became .82065), and it ran on the whole axis
+   too, changing LD Stores. The rank is judged only for a mask of fewer samples than the axis,
+   on the PCs centred and each scaled to unit length (`adjust.dependent_pcs`): a PC whose spread
+   is within rounding of a constant, or one in a direction the scaled PCs' smallest singular
+   values (at most 10⁻⁶ of the largest) leave unresolved, refuses the build, naming the
+   fileset, its Effective Keep and the PCs. The PCs regressed out are then always the ones the
+   PC Check chose (ADR 0109, D5). A full-axis basis is never judged: it is numpy's QR, bit for
+   bit, as in every build before #538.
 
 5. **A sample outside a chromosome's mask is never read as a genotype.** The pgen is read for the
    mask's samples alone, and no value stands in for the others. ogquery's reader refuses, at
@@ -153,9 +157,13 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    chromosomes of different t_far labels each cell's Bound by its own chromosome's
    (`LDMatrixByChromosome.t_far_by_chromosome`). A request names a chromosome whether or not
    its variants are present: an Absent key is judged by the chromosome it names (where the
-   Store holds it), and an empty region publishes its chromosome's t_far. The chromosomes are
-   resolved before any threshold is judged, so at any r² the refusal names the chromosome: at
-   r² 0.02 an Absent Y key is refused at Y's 0.0792, not the Store's 0.0314. On EUR, Y's t_far is
+   Store holds it), and an empty region publishes its chromosome's t_far. In a Store that reads
+   a chromosome from a mask of fewer samples, the chromosomes are resolved before any threshold
+   is judged, so at any r² the refusal names the chromosome: at r² 0.02 an Absent Y key is
+   refused at Y's 0.0792, not the Store's 0.0314. Every other store, every LD Store and every
+   Genotype Store before 0.3.0 or of one mask, is judged in its old order, before any key is
+   looked up (`requests.window_before_lookup`), so missing Partner Rows and a threshold refusal
+   are never preempted by a key the lookup refuses (ld-store §9; owner, 2 December 2026). On EUR, Y's t_far is
    0.0792 and the Store's 0.0314: a Y proxies request at r² 0.05 is refused, its key present or
    Absent, as the Y Store refuses it.
 

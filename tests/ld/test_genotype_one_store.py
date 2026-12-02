@@ -34,6 +34,7 @@ import panel_genome
 import pytest
 import test_build_ploidy as ploidy
 import testdata
+from ogquery.ld.format import InputError
 from ogquery.ld.query.kind import open_kind
 from ogquery.ld.query.ldstore import open as open_ld_store
 from store_copies import private_sidecar_copy
@@ -428,18 +429,40 @@ def test_a_mask_that_is_not_its_recorded_conversion_s_effective_keep_fails_valid
     )
 
 
-def test_a_dropped_pc_whose_basis_column_is_not_zero_fails_validation(
-    one: Path, tmp_path: Path
+def _constant_on_males(tmp_path: Path, column: int) -> Path:
+    """The Test Panel's PC File with PC `column` set to 0.5 for every male: constant on Y's mask,
+    varying over the whole axis through the females."""
+    males = {iid for iid, m in zip(psam_iids(testdata.panel().psam, fx.PANEL_ID), ploidy.MALES,
+                                   strict=True) if m}
+    lines = testdata.panel().pcs.read_text().splitlines()
+    out = [lines[0]]
+    for line in lines[1:]:
+        cells = line.split("\t")
+        if cells[0] in males:
+            cells[column] = "0.5"
+        out.append("\t".join(cells))
+    written = tmp_path / "pcs.eigenvec"
+    written.write_text("\n".join(out) + "\n")
+    return written
+
+
+def test_a_pc_constant_on_y_s_males_refuses_the_build_naming_the_mask_and_the_pc(
+    made: dict[str, Path], genome: Path, tmp_path: Path
 ) -> None:
-    """A mask records the PCs dropped from its basis as dependent over its samples, and the k it
-    keeps; a PC recorded as dropped must have a zero column, and k must be k less the dropped."""
-    copy, root, held = private_sidecar_copy(one, tmp_path)
-    y = held["sample_masks"][1]
-    assert y["covariates_dropped"] == [] and y["k"] == K, "no PC is dependent on Y's males"
-    y["covariates_dropped"], y["k"] = [held["adjustment"]["covariates"][0]], K - 1
-    root.attrs["genotype_store"] = held
-    findings = opengwasdb.ld.validate(copy)["genotypes.masks"]
-    assert any("dropped" in f.message for f in findings), findings
+    """ADR 0113, decision 4: the PCs the PC Check chose are regressed out of every chromosome,
+    over its mask. PC1 constant on Y's males leaves Y's basis short of full rank, so the build is
+    refused, naming y.pgen, its Effective Keep and PC1, never built with PC1 dropped from Y or
+    given a direction set by rounding."""
+    pcs = _constant_on_males(tmp_path, 1)
+    pgens = (testdata.panel().pgen, made["y"], made["mt"])
+    with pytest.raises(InputError) as refused:
+        build_genotypes(
+            fx.inputs(testdata.panel().pgen, K, pgen=pgens, pcs=pcs, byte_genome=genome),
+            tmp_path / "store",
+        )
+    message = str(refused.value)
+    assert "y.pgen" in message and "y.keep" in message, message
+    assert "not of full rank" in message and "PC1 add" in message, message
 
 
 # ── seam 3: each chromosome's n and t_far, recorded and validated ──────────────────────────────
