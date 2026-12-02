@@ -86,14 +86,15 @@ def require_known(sexes: Sexes, chromosome: str, panel: str) -> None:
         )
 
 
-def require_males(sexes: Sexes, panel: str) -> None:
+def require_males(sexes: Sexes, panel: str, keep: str = "the keep file") -> None:
     """Refuse Y unless every kept sample is male: a female has no Y, and an LD Store has one
-    sample axis, so Y is built from a males-only keep file (ADR 0109)."""
+    sample axis, so Y is built from a males-only keep file (ADR 0109). `keep` names the samples'
+    source in the refusal: a masked Y fileset's is its Effective Keep (#538)."""
     require_known(sexes, "Y", panel)
     females = [iid for iid, m in zip(sexes.iids, sexes.male, strict=True) if not m]
     if females:
         raise InputError(
-            f"panel {panel}: chromosome Y is built from males only, and the keep file holds "
+            f"panel {panel}: chromosome Y is built from males only, and {keep} holds "
             f"{len(females)} female(s), such as {', '.join(females[:3])}: build Y from a keep "
             "file of the panel's males (ADR 0109)"
         )

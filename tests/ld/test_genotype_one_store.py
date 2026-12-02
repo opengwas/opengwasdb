@@ -22,6 +22,7 @@ alone, with its own keep) is today's.
 
 from __future__ import annotations
 
+import importlib
 import shutil
 from pathlib import Path
 from typing import Any
@@ -342,7 +343,7 @@ def test_an_effective_keep_holding_a_sample_outside_its_chromosome_is_refused_at
     if chrom == "Y":
         sexes = _psam_sexes(made["y"])
         outside = next(iid for iid, sex in zip(iids, sexes, strict=True) if sex == "2")
-        refusal = r"y\.pgen holds chromosome Y.*1 of them not male.*y\.keep"
+        refusal = r"males only, and y\.pgen's Effective Keep, y\.keep, holds 1 female"
     else:
         outside = iids[int(uncovered()[1])]
         refusal = r"missing genotype"
@@ -354,6 +355,31 @@ def test_an_effective_keep_holding_a_sample_outside_its_chromosome_is_refused_at
     _write_keep(tmp_path / f"{stem}.keep", swapped)
     ploidy.converted(pgen, Samples(tuple(swapped)).sha256(), chrom)
     with pytest.raises(opengwasdb.ld.InputError, match=refusal):
+        build_genotypes(
+            fx.inputs(testdata.panel().pgen, pgen=(testdata.panel().pgen, pgen)),
+            tmp_path / "store",
+        )
+
+
+def test_a_full_axis_y_fileset_beside_females_is_refused_before_a_call_is_decoded(
+    made: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Y fileset converted for the panel's whole keep, males and females, is read for the
+    whole sample axis, no mask: the build judges its sexes by the psams' SEX before decoding,
+    as it does a masked one's, never first in the variant pass (#538, review 538b)."""
+    pgen = tmp_path / "y.pgen"
+    for ext in ("pgen", "pvar", "psam"):
+        shutil.copyfile(made["y"].with_suffix(f".{ext}"), pgen.with_suffix(f".{ext}"))
+    kept = read_keep(testdata.panel().keep, fx.PANEL_ID)
+    ploidy.converted(pgen, Samples(tuple(kept)).sha256(), "Y")
+    assert "2" in {_psam_sexes(pgen)[i] for i in range(len(kept))}, "the keep holds females"
+
+    def decoded(*_: object, **__: object) -> None:
+        raise AssertionError("a call was decoded before Y's sexes were judged")
+
+    build_module = importlib.import_module("opengwasdb.ld.build")
+    monkeypatch.setattr(build_module, "masked_variant_set", decoded)
+    with pytest.raises(opengwasdb.ld.InputError, match=r"Y is built from males only.*female"):
         build_genotypes(
             fx.inputs(testdata.panel().pgen, pgen=(testdata.panel().pgen, pgen)),
             tmp_path / "store",

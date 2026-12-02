@@ -103,44 +103,31 @@ def plan(pgens: tuple[Path, ...], keep: Path, pcs: Path | None, panel: str) -> P
     return Plan(panel, samples, sets, pc_file, sexes, masks)
 
 
-def require_masked_haploid(the_plan: Plan) -> None:
-    """A fileset read for fewer than every kept sample holds Y or MT alone (#538, ADR 0113
-    decision 3): the autosomes, whose windows choose the PCs, and X are read from the whole
-    sample axis. Judged by every chromosome its pvar names, before a call is decoded, so a partial
-    fileset whose every variant the filters would drop is refused all the same, never left out
-    of the Store in silence."""
+def require_fileset_chromosomes(the_plan: Plan) -> None:
+    """Every fileset judged by every chromosome its pvar names, before a call is decoded (#538,
+    ADR 0113 decision 3), so no refusal waits on the filters or the variant pass:
+
+    - a fileset read for fewer than every kept sample holds Y or MT alone: the autosomes, whose
+      windows choose the PCs, and X are read from the whole sample axis, and a partial fileset
+      whose every variant the filters would drop is refused all the same, never left out of the
+      Store in silence;
+    - a fileset holding Y is read for males alone by the psams' SEX (`alleles.require_males`),
+      masked or not."""
     n = the_plan.samples.n
     for index, (read, mask) in enumerate(zip(the_plan.filesets, the_plan.masks, strict=True)):
-        if mask.covers(n):
-            continue
         names = [chromosome_of(label, first, the_plan.panel)
                  for label, first in pvar_chromosomes(read.pvar, the_plan.panel)]
         others = [name for name in names if name not in record.CONVERTED]
-        if others:
+        if others and not mask.covers(n):
             raise InputError(
                 f"panel {the_plan.panel}: {read.pgen.name} is read for {mask.n} of the {n} "
                 f"kept samples and holds chromosome {', '.join(others)}; only Y and MT are read "
                 "from a mask of the sample axis (#538, ADR 0113)"
             )
         if "Y" in names:
-            _require_y_males(the_plan, index)
-
-
-def _require_y_males(the_plan: Plan, index: int) -> None:
-    """A Y fileset's mask, its conversion's Effective Keep, holds males alone by the psams' SEX
-    (#538): a female has no Y, and a keep that says otherwise is refused, naming it, before a
-    call is decoded."""
-    sexes = the_plan.sexes_of(index)
-    others = [iid for iid, male, known in zip(sexes.iids, sexes.male, sexes.known, strict=True)
-              if not (male and known)]
-    if others:
-        pgen = the_plan.filesets[index].pgen
-        raise InputError(
-            f"panel {the_plan.panel}: {pgen.name} holds chromosome Y and is read for "
-            f"{len(sexes.iids)} samples, {len(others)} of them not male by the psams' SEX, such "
-            f"as {', '.join(others[:3])}: its Effective Keep, {pgen.stem}.keep, must hold males "
-            "alone (#538, ADR 0113)"
-        )
+            keep = ("the keep file" if mask.covers(n) else
+                    f"{read.pgen.name}'s Effective Keep, {read.pgen.stem}.keep,")
+            alleles.require_males(the_plan.sexes_of(index), the_plan.panel, keep)
 
 
 def _masked_filesets(

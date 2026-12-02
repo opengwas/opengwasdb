@@ -206,7 +206,7 @@ def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
         mac_min_haploid=inputs.mac_min_haploid,
         genome=genome,
     )
-    passes.require_masked_haploid(plan)
+    passes.require_fileset_chromosomes(plan)
     masked = [plan.sexes_of(index) for index in range(len(plan.filesets))]
     found = masked_variant_set(plan.filesets, settings, plan.sexes, masked)
     if lent is None:

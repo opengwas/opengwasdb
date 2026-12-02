@@ -466,6 +466,15 @@ def malformed(tmp_path: Path, what: str) -> tuple[opengwasdb.ld.BuildInputs, str
         lines[3] = lines[3].rsplit("\t", 2)[0]
         pvar.write_text("\n".join(lines) + "\n")
         return fx.inputs(pgen), r"bad\.pvar line 4"
+    if what == "a pvar line cut before its ID":
+        # Review 538b: the up-front scan of a fileset's chromosomes (#538) read CHROM and ID by
+        # a split of its own, and the first record of a chromosome without an ID was an
+        # IndexError there.
+        pvar = pgen.with_suffix(".pvar")
+        lines = pvar.read_text().splitlines()
+        lines[1] = "\t".join(lines[1].split("\t")[:2])
+        pvar.write_text("\n".join(lines) + "\n")
+        return fx.inputs(pgen), r"bad\.pvar line 2 has 2 fields where its header has 6"
     if what == "a long pvar line":
         # The review's probe: a record with its REF written twice has one field too many, and
         # was cut to fit and filtered as FILTER, its REF read as the ALT.
@@ -499,6 +508,7 @@ def malformed(tmp_path: Path, what: str) -> tuple[opengwasdb.ld.BuildInputs, str
     [
         "a short pvar line",
         "a long pvar line",
+        "a pvar line cut before its ID",
         "a POS that is not an integer",
         "an empty PC File",
         "an empty psam",

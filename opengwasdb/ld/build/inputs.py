@@ -201,8 +201,8 @@ def pvar_chromosomes(pvar: Path, panel: str) -> list[tuple[str, str]]:
     at = _columns(next(lines, (1, ""))[1].split("\t"), pvar, panel)
     chrom, ident = at["#CHROM"], at["ID"]
     seen: dict[str, str] = {}
-    for _, line in lines:
-        fields = line.split("\t", max(chrom, ident) + 1)
+    for number, line in lines:
+        fields = _fields(line, number, len(at), pvar, panel)
         if fields[chrom] not in seen:
             seen[fields[chrom]] = fields[ident]
     return list(seen.items())
