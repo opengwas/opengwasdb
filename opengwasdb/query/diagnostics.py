@@ -18,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from ogquery.cpra_query import RsidAlias, VariantMiss, is_rsid
+from ogquery.cpra_query import RsidAlias, VariantMiss, is_rsid, parse_cpra
 from ogquery.format import carries_cpra
 
 CPRA_ABSENT = "cpra_absent"
@@ -115,7 +115,8 @@ def _absent_cpras(query: Any, requested: Sequence[str], recorded: Mapping[str, A
     bare = [i for i in dict.fromkeys(requested) if i not in recorded and not is_rsid(i)]
     # The facade warns and logs only for what it records, and these have no record.
     held = {row["cpra"] for row in query.variants(bare).values()} if bare else set()
-    return {i for i in bare if i not in held}
+    # The reader resolves `chr1:100003:t:c` as 1:100003:T:C, so compare the canonical key.
+    return {i for i in bare if parse_cpra(i).cpra not in held}
 
 
 def report_on(query: Any, answer: Any, requested: Sequence[str]) -> QueryReport:

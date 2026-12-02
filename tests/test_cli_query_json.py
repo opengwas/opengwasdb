@@ -298,6 +298,19 @@ def test_a_merged_rsid_is_answered_and_reported_as_an_alias(cpra_store: Path) ->
     assert alias["release_id"] == "r1"
 
 
+def test_a_non_canonical_spelling_of_a_stored_cpra_is_answered_not_absent(
+    cpra_store: Path,
+) -> None:
+    """`chr`-prefixed and lower-case name 1:100003:T:C, as the reader resolves them (#544)."""
+    result = _run("query-phewas", str(cpra_store), "chr1:100003:t:c", "--format", "json")
+    assert result.exit_code == 0 and result.stderr == "", (result.stdout, result.stderr)
+    assert {row["cpra"] for row in _strict(result.stdout)} == {"1:100003:T:C"}
+    # The spelling asked is kept in a diagnostic: a non-canonical spelling of an absent CPRA.
+    absent = _run("query-phewas", str(cpra_store), "chr1:100020:a:c", "--format", "json")
+    assert absent.exit_code == 1
+    assert _diagnostics(absent.stderr)[0]["identifier"] == "chr1:100020:a:c"
+
+
 def test_a_found_variant_prints_no_diagnostic(cpra_store: Path) -> None:
     result = _run("query-phewas", str(cpra_store), "1:100003:T:C", "--format", "json")
     assert result.exit_code == 0 and result.stderr == ""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
+from contextlib import closing
 from pathlib import Path
 from typing import BinaryIO
 
@@ -19,6 +20,7 @@ from opengwasdb.cli.main import app
 from opengwasdb.layouts.build_manifest import read_manifest
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid import build as hybrid
+from opengwasdb.store.open import open_store
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.variants.reference import (
     CPRA_MARKER,
@@ -160,15 +162,18 @@ def test_an_rsid_indexed_at_the_root_but_off_the_dense_panel_is_answered_not_abs
     store = _build_hybrid(tmp_path, (genome, wider, reference, manifest))
     runner = CliRunner()
     assert "1:100016:A:G" in values(store), dropped(store)
-    asked = runner.invoke(app, ["query-phewas", str(store), "rs16", "--format", "json"])
-    assert asked.exit_code == 0, (asked.stdout, asked.stderr)
-    assert asked.stderr == ""
-    rows = json.loads(asked.stdout)
-    assert [row["cpra"] for row in rows] == ["1:100016:A:G"]
-    # The Dense Component's panel holds neither 1:100016 nor any rsid it names.
-    panel = {cpra for cpra in values(store)}
-    print("VALUES", sorted(panel), dropped(store))
-    assert "1:100016:A:G" in panel
+    # Off the panel: the Dense Component holds neither the CPRA nor the rsid, and the root
+    # indexes both.
+    with closing(open_store(store / "dense").variant_axis(aliases=False)) as dense_axis:
+        assert not len(dense_axis.resolve_identifiers(["1:100016:A:G"]).indices)
+        assert not len(dense_axis.resolve_identifiers(["rs16"]).indices)
+    with closing(open_store(store).variant_axis(aliases=False)) as root_axis:
+        assert len(root_axis.resolve_identifiers(["rs16"]).indices) == 1
+    for asked_as in ("rs16", "chr1:100016:a:g"):
+        asked = runner.invoke(app, ["query-phewas", str(store), asked_as, "--format", "json"])
+        assert asked.exit_code == 0, (asked_as, asked.stdout, asked.stderr)
+        assert asked.stderr == ""
+        assert [row["cpra"] for row in json.loads(asked.stdout)] == ["1:100016:A:G"]
     missing = runner.invoke(app, ["query-phewas", str(store), "rs99999", "--format", "json"])
     assert missing.exit_code == 1
     assert json.loads(missing.stderr)["reason"] == "rsid_absent"

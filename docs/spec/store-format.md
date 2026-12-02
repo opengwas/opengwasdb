@@ -3813,8 +3813,9 @@ or `"-Infinity"`, because an infinite value is a value (§15) and a `null`
 would be indistinguishable from the missing cell beside it (issue #394).
 
 **A 0.4.0 query's diagnostics in JSON** (issues #517, #524). `query --format json`
-prints the same stdout on a 0.4.0 release as on every other: the array above, one object
-per association, `[]` when there is none. A diagnostic is not an association, so it is
+prints, on a 0.4.0 release as on every other, the array above: one object per association,
+`[]` when there is none. A 0.3.0 release's bytes are unchanged; a 0.4.0 release's objects add
+`cpra` and `rsid` (below). A diagnostic is not an association, so it is
 never an element of that array, and the answer has no other top-level shape. Each
 `RsidAlias` and `VariantMiss` (§4.0) is printed to **stderr** as one line holding one
 JSON object, in the order the identifiers were asked, aliases and misses interleaved as
@@ -3841,7 +3842,9 @@ the CLI's alone: it asks the query facade once for the CPRAs no record accounts 
 those it holds no row for. Of identifier misses, the command exits `1` only when **every**
 identifier asked is a miss, with the lines on stderr and `[]` (or the TSV header) on stdout; a
 partial miss exits `0`. Other refusals (an unknown Analysis, an unstored threshold) also exit
-`1`, with their own message.
+`1`, with their own message. A variant the Store holds that has no association in the
+Analyses asked is not a miss: the answer is empty, the command exits `0` and prints no
+diagnostic.
 
 A `null` `eaf` therefore says the frequency is not available, not that the
 association is: `association_status` says the association is `missing`. An
