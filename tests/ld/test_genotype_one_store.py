@@ -494,3 +494,43 @@ def test_a_tampered_chromosome_n_or_t_far_fails_validation(
     root.attrs["genotype_store"] = held
     findings = opengwasdb.ld.validate(copy)
     assert findings["genotypes.masks"], f"a Y {field} its mask does not give is refused"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("males", 385.5), ("females", False), ("far_code_floor", 0.5)],
+)
+def test_a_chromosome_s_sexes_and_floor_are_whole_numbers_at_validation(
+    one: Path, tmp_path: Path, field: str, value: Any
+) -> None:
+    """Y's 386 males as 385.5, its 0 females as false, its far floor 0.5 above its own: read by
+    `int()` or passed through, each agreed with the record (review 538b round 2). Each is a
+    finding, by ogquery's `whole_number`."""
+    copy, root, held = private_sidecar_copy(one, tmp_path)
+    y = held["chromosomes"]["Y"]
+    assert (y["males"], y["females"]) == (int(ploidy.MALES.sum()), 0)
+    y[field] = y[field] + value if field == "far_code_floor" else value
+    root.attrs["genotype_store"] = held
+    findings = opengwasdb.ld.validate(copy)["genotypes.masks"]
+    assert any("not a whole number" in f.message and field in f.message for f in findings), (
+        findings
+    )
+
+
+@pytest.mark.parametrize("chrom", ["Y", "MT"])
+def test_a_standalone_y_or_mt_store_without_its_recorded_conversion_fails_validation(
+    tmp_path: Path, chrom: str, request: pytest.FixtureRequest
+) -> None:
+    """ADR 0113, decision 2: every Y and MT fileset's samples are its conversion's Effective
+    Keep, so every one needs its recorded conversion, a Store of Y or MT alone (one mask, the
+    whole axis) too (review 538b round 2)."""
+    store: Path = request.getfixturevalue(f"{chrom.lower()}_store")
+    copy, root, held = private_sidecar_copy(store, tmp_path)
+    assert len(held["sample_masks"]) == 1, "the standalone Store's one mask is its whole axis"
+    conversions = held["variant_filters"]["ploidy"]["conversions"]
+    pgen = f"{chrom.lower()}.pgen"
+    assert pgen in conversions
+    del conversions[pgen]
+    root.attrs["genotype_store"] = held
+    findings = opengwasdb.ld.validate(copy)["genotypes.masks"]
+    assert any(pgen in f.message and "conversion" in f.message for f in findings), findings

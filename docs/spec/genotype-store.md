@@ -122,11 +122,13 @@ canonical shared data. `genotypes.provenance` checks the genotype envelope,
 `genotypes.arrays` checks all array descriptors/hashes, dimensions against n/k/V,
 finite projections, positive finite norms, A1 signs, each mask's basis orthonormal and
 nonnegative row/in-range fileset mappings. From 0.3.0, `genotypes.masks` checks the sample
-masks: every mask index, count and position is a whole number, and every index in range; each
+masks: every mask index, count and position, and each chromosome's males and females (or null)
+and code floors, is a whole number, and every index in range; each
 mask's samples are distinct ascending positions of the axis, n of them, its basis rows follow
 the previous mask's, and one mask is the whole axis
-(`panel.samples_sha256`); each masked fileset's mask digest is its recorded conversion's
-`samples_sha256` (its Effective Keep); the
+(`panel.samples_sha256`); every fileset holding Y or MT, one of the whole axis too, has a
+recorded conversion, and its mask digest is that conversion's `samples_sha256` (its Effective
+Keep), and a masked fileset with none is refused; the
 store records exactly its variant table's chromosomes, each with its mask's n, t_far = t_far(n,
 k) and both floors from it; only Y and MT are read from fewer samples, Y from no female; the
 fileset that sets the axis reads its psam in its own order; each fileset's psam IIDs, as it

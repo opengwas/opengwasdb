@@ -72,8 +72,9 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    the Y mask is the males the Y rule kept (264 of EUR's 333), not every male: those are the
    samples its drops were counted over, and its complete-variant rule held. A Y or MT fileset
    converted for other samples and with no Effective Keep beside it is refused, naming it.
-   `genotypes.masks` holds each masked fileset's mask digest to its recorded conversion's
-   `samples_sha256` (`variant_filters.ploidy.conversions`).
+   `genotypes.masks` requires a recorded conversion (`variant_filters.ploidy.conversions`) for
+   every fileset holding Y or MT, one of the whole axis included (a Store of Y or MT alone), and
+   holds each such fileset's mask digest to that conversion's `samples_sha256`.
 
 3. **Only Y and MT are read from a mask.** A fileset read for fewer samples than the axis holding
    any other chromosome is refused, judged by every chromosome its pvar names before a call is
@@ -110,9 +111,10 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    SHA-256 of its psam's IIDs as it selects them) or for them in another order or at other
    positions than its mask's on the axis (the axis being the selection of a fileset of the whole
    axis), and, per request, rows whose fileset is read for another mask than their chromosome's. It keeps a chromosome's pairs at that chromosome's
-   floors. Every mask index and count, in reader and validation alike, is a whole number in
-   range (ogquery's `mask_index` and `whole_number`): a reference of −1 or an n of 264.5 is
-   refused, never read by Python's indexing or `int()`. `genotypes.masks` validates the masks, the chromosomes' n, t_far and floors, Y's
+   floors. Every mask index and count, a chromosome's males and females (or null) and its far
+   and partner code floors, in reader and validation alike, is a whole number, and an index in
+   range (ogquery's `mask_index` and `whole_number`): a reference of −1, an n of 264.5, females
+   of `false` or a floor of 144.5 is refused, never read by Python's indexing or `int()`. `genotypes.masks` validates the masks, the chromosomes' n, t_far and floors, Y's
    females (0), the axis's fileset against its psam's own order, the fileset selections against
    the axis (IIDs and order), and each chromosome's rows against its mask; and, against the
    sources, Y's mask against the psams' males and MT's against its calls (a sample with no

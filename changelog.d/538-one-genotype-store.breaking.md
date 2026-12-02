@@ -20,8 +20,9 @@
   whose samples are not all males by the psams' SEX is refused there too, naming the keep.
   `genotypes.masks` also checks the masks against their sources, not the record alone: the
   fileset that sets the axis reads its psam in its own order, Y's mask holds only the psams'
-  males, MT's only samples with a call at every MT row, and each masked fileset's mask digest
-  is its recorded conversion's Effective Keep; mask indexes and counts must be whole numbers in
+  males, MT's only samples with a call at every MT row, every Y or MT fileset (a whole-axis one
+  too) has a recorded conversion whose Effective Keep is its mask's digest; mask indexes,
+  counts, a chromosome's males and females and its floors must be whole numbers, indexes in
   range. An LD Store build refuses a
   fileset read for fewer samples than its keep. Genotype Stores of 0.1.0 and 0.2.0, the interim
   EUR main, Y and MT Stores included, still read, validate and clump. Needs ogquery's 0.3.0
@@ -39,5 +40,5 @@
   them (EUR's Y and MT beside Pan-UKB's LD Store); another store given beside a 0.3.0 Store holding
   that chromosome is refused, the same path accepted. A CLI help change for opengwasdb-stores'
   documentation. Requires ogquery's Genotype Store 0.3.0 reader, which also judges a request on a
-  masked chromosome by its own t_far: pinned by git, temporarily, to ogquery `83442a0`
+  masked chromosome by its own t_far: pinned by git, temporarily, to ogquery `f4fdc0e`
   (`>=0.10.1.dev0,<0.11`) until it is released.
