@@ -61,7 +61,10 @@ From `admission/17` (#517, spec §4.0) a build that forms CPRAs drops the rows o
 site that forms none, under the reason its CPRA owner (`opengwasdb.variants.cpra`)
 names: `ref_mismatch`, `allele_not_reference`, `indel_reference_mismatch`,
 `lift_reference_mismatch` or `contig_not_primary`. Routing counts them as it counts
-a lift's drops, by the site's Routing Key.
+a lift's drops, by the site's Routing Key. A lifted SNV whose declared REF GRCh38 does
+not carry but whose other allele it does is not dropped: it is admitted with REF taken
+from GRCh38, its statistics signed for the resulting ALT, and its rows are counted
+(`lift_reference_changed`), not dropped (#540).
 
 A row dropped by a declared filter, or collapsed into its first, is counted
 only; a row dropped for any other reason is also logged, by its source key,
@@ -314,6 +317,10 @@ class AdmissionCounts:
     the indel rows a GWAS-SSF harmoniser code of 10 or 11 placed, over every row
     read and before duplicates are resolved, beside the ``indel_ssf_*`` drops,
     so a record says what the rule took and what it left (#381).
+    ``lift_reference_changed`` counts the rows admitted at a lifted SNV whose REF was
+    taken from GRCh38, its source's other allele, re-signed (#540): rows of a source
+    that declares its REF, routed to the site's CPRA, before duplicates are resolved,
+    which is the population `lift_reference_mismatch` counted them in before.
     """
 
     examined: int = 0
@@ -323,6 +330,7 @@ class AdmissionCounts:
     maf_missing: int = 0
     eaf_made_absent: int = 0
     indel_rows_kept_by_hm_code: int = 0
+    lift_reference_changed: int = 0
 
     def __add__(self, other: AdmissionCounts) -> AdmissionCounts:
         dropped = {
@@ -340,6 +348,7 @@ class AdmissionCounts:
             indel_rows_kept_by_hm_code=(
                 self.indel_rows_kept_by_hm_code + other.indel_rows_kept_by_hm_code
             ),
+            lift_reference_changed=self.lift_reference_changed + other.lift_reference_changed,
         )
 
     @property
@@ -357,6 +366,7 @@ class AdmissionCounts:
             "maf_missing": self.maf_missing,
             "eaf_made_absent": self.eaf_made_absent,
             "indel_rows_kept_by_hm_code": self.indel_rows_kept_by_hm_code,
+            "lift_reference_changed": self.lift_reference_changed,
         }
 
     @classmethod
@@ -370,6 +380,7 @@ class AdmissionCounts:
             maf_missing=int(data["maf_missing"]),
             eaf_made_absent=int(data["eaf_made_absent"]),
             indel_rows_kept_by_hm_code=int(data["indel_rows_kept_by_hm_code"]),
+            lift_reference_changed=int(data["lift_reference_changed"]),
         )
 
     def _ordered_drops(self) -> list[tuple[Reason, int]]:

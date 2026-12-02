@@ -510,16 +510,25 @@ def test_a_frozen_source_effect_orientation_must_agree_with_settlement(
 
 
 def test_a_v2_reference_keeps_a_lifted_indels_source_locus(tmp_path: Path) -> None:
+    """chr3 is lifted by the identity chain. Beside the indel, an SNV whose declared REF T
+    GRCh38 does not carry but whose ALT C it does (100011) is kept at 3:100011:C:T, signed
+    for T: z = -(0.6 / 0.1), EAF 1 - 0.25 (#540); one GRCh38 carries neither allele of (C
+    at 100015) is dropped as lift_reference_mismatch."""
     genome = primary_genome(tmp_path / "grch38.bytes")
     chain = write_two_strand_chain(tmp_path / "fixture.chain")
-    vcf = write_vcf(tmp_path / "lift.vcf", [("3", 100_007, "AA", "A", 0.2, 0.1, 0.6)])
+    vcf = write_vcf(tmp_path / "lift.vcf", [
+        ("3", 100_007, "AA", "A", 0.2, 0.1, 0.6),
+        ("3", 100_011, "T", "C", 0.6, 0.1, 0.25),
+        ("3", 100_015, "A", "G", 0.7, 0.1, 0.5),
+    ])
     manifest = tmp_path / "study.tsv"
     manifest.write_text(_HEADER + _row("lifted", vcf, _VCF, "hg19"), encoding="utf-8")
     reference = tmp_path / "lift.variant-ref.tsv.gz"
     result = extract_from_manifest(manifest, reference, byte_genome=genome, chain_file=chain)
-    assert result.n_variants == result.n_source_keys == 1
+    assert result.n_variants == result.n_source_keys == 2
     assert read_variant_reference(reference, cpras=True).source_lookup == {
         ("3", 100_007, "AA", "A"): "3:100004:CA:C",
+        ("3", 100_011, "T", "C"): "3:100011:C:T",
     }
     store = tmp_path / "lifted.opengwasdb"
     hybrid.build_hybrid_from_vcf_manifest(
@@ -527,8 +536,16 @@ def test_a_v2_reference_keeps_a_lifted_indels_source_locus(tmp_path: Path) -> No
         chain_file=chain, store_id="s", release_id="r",
         dbsnp=dbsnp_writer_table(tmp_path / "dbsnp", genome),
     )
-    assert_values(values(store), {"3:100004:CA:C": ("lifted", 2.0, 0.6)})
-    assert source_cpras(store) == {"3:100004:CA:C": "3:100007:AA:A"}
+    assert_values(
+        values(store),
+        {"3:100004:CA:C": ("lifted", 2.0, 0.6), "3:100011:C:T": ("lifted", -6.0, 0.75)},
+    )
+    assert source_cpras(store) == {
+        "3:100004:CA:C": "3:100007:AA:A", "3:100011:C:T": "3:100011:C:T",
+    }
+    assert dropped(store) == {"lifted": {"lift_reference_mismatch": 1}}
+    summary = json.loads((admission_record_for(store) / "admission.json").read_text("utf-8"))
+    assert [row["lift_reference_changed"] for row in summary["analyses"]] == [1]
 
 
 def test_cpra_hybrid_resume_reuses_the_recorded_axis_and_admission(

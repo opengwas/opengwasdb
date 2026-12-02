@@ -621,6 +621,7 @@ def _route_and_spill(
             reader, tally, admit=gate.admit, imputation_scores=gate.reads_imputation_scores
         )
         gate.streamed(tally)
+        gate.reference_changed(routed.lift_reference_changed)
         placed = routed.placed[0]
         record_duplicates(gate, placed, context.alids)
         gate.unplaced_unmatched(

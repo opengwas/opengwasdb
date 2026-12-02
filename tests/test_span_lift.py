@@ -164,6 +164,9 @@ def _blocks(**by_chrom):
         # The declared REF, projected, must be GRCh38's: 4-5 is CA, not GA.
         (("5", 4, "GA", "G"), "lift_reference_mismatch"),
         (("6", 24, "TC", "T"), "lift_reference_mismatch"),
+        # Even where GRCh38 carries the other allele (C at 4, for the declared CG>C): the
+        # owner's ruling keeps lifted SNVs with REF taken from GRCh38, not indels (#540).
+        (("5", 4, "CG", "C"), "lift_reference_mismatch"),
         # Off the sequence, off the chain, onto an alt contig, across two blocks.
         (("5", 28, "TA", "T"), "lift_unmapped"),
         (("9", 7, "AA", "A"), "lift_unmapped"),

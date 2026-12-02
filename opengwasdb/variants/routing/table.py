@@ -45,7 +45,7 @@ from opengwasdb.readers.interface import (
     said_declarations,
 )
 from opengwasdb.variants.routing import keys as routing_keys
-from opengwasdb.variants.routing.cpra import ADMITS, DROPS
+from opengwasdb.variants.routing.cpra import ADMITS, CHANGED, DROPS
 from opengwasdb.variants.routing.keys import (
     IntegerKeyCodec,
     IntegerKeys,
@@ -200,11 +200,14 @@ class Unmatched:
 
 @dataclass(frozen=True)
 class RoutedColumn:
-    """One Analysis routed: a `Placed` per axis, and what no axis holds."""
+    """One Analysis routed: a `Placed` per axis, and what no axis holds; and, on a CPRA
+    table, how many of its placed rows are declared rows of a lifted SNV whose REF was
+    taken from GRCh38 (``lift_reference_changed``, #540), before duplicates resolve."""
 
     placed: tuple[Placed, ...]
     unmatched: Unmatched
     n_unmatched: int
+    lift_reference_changed: int = 0
 
 
 @dataclass(frozen=True)
@@ -298,6 +301,7 @@ class _Collected:
         self.unmatched_rows: list[AssociationBatch] = []
         self.unmatched_parts: list[tuple[np.ndarray, ...]] = []
         self.n_unmatched = 0
+        self.n_reference_changed = 0
 
     def add_placed(self, axis: int, part: tuple[np.ndarray, ...]) -> None:
         if len(part[0]):
@@ -325,7 +329,10 @@ class _Collected:
             z, se, eaf, chromosome=chromosome, position=position, ref=ref, alt=alt,
             declared=declared,
         )
-        return RoutedColumn(placed=placed, unmatched=unmatched, n_unmatched=self.n_unmatched)
+        return RoutedColumn(
+            placed=placed, unmatched=unmatched, n_unmatched=self.n_unmatched,
+            lift_reference_changed=self.n_reference_changed,
+        )
 
 
 def _chained(parts: list[Any]) -> Any:
@@ -663,6 +670,7 @@ class RouteTable:
             matched, place = self._keys.find(self._keys.codec.encode(chroms, poss, refs, alts))
             if self._verdicts is not None:
                 matched &= self._admitted(batch, matched, place)
+                collected.n_reference_changed += self._reference_changed(batch, matched, place)
             position = place[matched]
         z = batch.z.astype(np.float32)
         se = batch.se.astype(np.float32)
@@ -730,6 +738,17 @@ class RouteTable:
         kept = matched.copy()
         kept[at[~admits]] = False
         return kept
+
+    def _reference_changed(
+        self, batch: AssociationBatch, matched: np.ndarray, place: np.ndarray
+    ) -> int:
+        """How many admitted rows are declared rows of a site whose REF was taken from
+        GRCh38 (`CHANGED`, #540): the rows a build counts `lift_reference_changed`."""
+        if self._verdicts is None:
+            return 0
+        at = np.flatnonzero(matched)
+        declared = np.asarray(batch.declared, dtype=bool)[at]
+        return int(np.count_nonzero(declared & ((self._verdicts[place[at]] & CHANGED) != 0)))
 
 
 def _verdict_column(

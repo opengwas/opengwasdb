@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 
 import pytest
+from ogquery.genome import ByteGenome
 from ogquery.release import open_release
 
 from opengwasdb.admission.record import admission_record_for
@@ -159,9 +160,10 @@ def test_without_a_byte_genome_a_ragged_ssf_build_writes_0_3_0(tmp_path: Path) -
 
 def _reverse_genome(path: Path) -> Path:
     """GRCh38 chr2 for the two-strand chain's reverse chain (hg19 p lifts to 1,000,001 - p,
-    complemented): `C` but for `T` at 999,001 (hg19 1,000) and `A` at 998,001 (hg19 2,000)."""
+    complemented): `C` but for `T` at 999,001 (hg19 1,000) and `A` at 998,001 (hg19 2,000)
+    and 997,001 (hg19 3,000)."""
     bases = bytearray(b"C" * STRAND_CHAIN_SIZE)
-    bases[999_000], bases[998_000] = ord("T"), ord("A")
+    bases[999_000], bases[998_000], bases[997_000] = ord("T"), ord("A"), ord("A")
     return primary_genome(path, chr2=bytes(bases))
 
 
@@ -173,14 +175,32 @@ def test_a_reverse_strand_lift_is_signed_for_alt_once(tmp_path: Path) -> None:
       the genome's, effect allele C ALT: 2:999001:T:C, z = 0.2 / 0.1 = 2, EAF 0.2.
     - hg19 2:2000 C/T, effect T, code 12: projected G/A at 2:998001, whose base is A, the
       effect allele, so the row is flipped to ALT G: z = -3, EAF 0.6; its `source_cpra` is
-      the hg19 locus, T (projecting to REF A) first."""
+      the hg19 locus, T (projecting to REF A) first.
+    - hg19 2:3000 C/T, effect T, code 10 declares C: projected G/A at 2:997001, whose base
+      is A, the projected effect allele, not the declared G. Kept with REF taken from
+      GRCh38 (#540), flipped to ALT G: z = -(0.5 / 0.1) = -5, EAF 1 - 0.2 = 0.8, and
+      counted `lift_reference_changed`; its `source_cpra` is 2:3000:T:C.
+    - hg19 2:4000 C/T, code 10: projected G/A at 2:996001, whose base is C, neither
+      allele: `lift_reference_mismatch`."""
     genome = _reverse_genome(tmp_path / "reverse.bytes")
+    with ByteGenome.open(genome) as held:  # the fixture holds the bases named above
+        bases = [held.fetch("2", p - 1, p) for p in (999_001, 998_001, 997_001, 996_001)]
+    assert bases == list("TAAC")
     rows = [
         ("2", 1_000, "A", "G", 0.2, 0.1, 0.2, "10"),
         ("2", 2_000, "C", "T", 0.3, 0.1, 0.4, "12"),
+        ("2", 3_000, "C", "T", 0.5, 0.1, 0.2, "10"),
+        ("2", 4_000, "C", "T", 0.7, 0.1, 0.5, "10"),
     ]
     store = _build(tmp_path, genome, {"r": ("hg19", rows)})
-    assert_values(
-        values(store), {"2:999001:T:C": ("r", 2.0, 0.2), "2:998001:A:G": ("r", -3.0, 0.6)}
-    )
-    assert source_cpras(store) == {"2:999001:T:C": "2:1000:A:G", "2:998001:A:G": "2:2000:T:C"}
+    assert_values(values(store), {
+        "2:999001:T:C": ("r", 2.0, 0.2), "2:998001:A:G": ("r", -3.0, 0.6),
+        "2:997001:A:G": ("r", -5.0, 0.8),
+    })
+    assert source_cpras(store) == {
+        "2:999001:T:C": "2:1000:A:G", "2:998001:A:G": "2:2000:T:C",
+        "2:997001:A:G": "2:3000:T:C",
+    }
+    assert dropped(store) == {"r": {"lift_reference_mismatch": 1}}
+    summary = json.loads((admission_record_for(store) / "admission.json").read_text("utf-8"))
+    assert [row["lift_reference_changed"] for row in summary["analyses"]] == [1]

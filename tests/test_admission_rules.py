@@ -185,9 +185,14 @@ def test_a_gate_records_what_its_stream_left_out():
     tally.faults.record("1:200:N:G", InvalidAllele("N"))
     gate.streamed(tally)
     gate.streamed(StreamTally())
+    # #540: rows kept at a lifted SNV whose REF was taken from GRCh38 are counted, not
+    # dropped, and the count survives the record.
+    gate.reference_changed(2)
+    gate.reference_changed(0)
 
     counts = gate.counts
     assert (counts.examined, counts.admitted, counts.eaf_made_absent) == (4, 2, 1)
+    assert counts.lift_reference_changed == 2
     assert counts.dropped == {Reason.CHROMOSOME_MISSING: 1, Reason.ALLELE_INVALID: 1}
     assert gate.dropped == [
         ("NA:100:A:G", Reason.CHROMOSOME_MISSING),

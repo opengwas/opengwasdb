@@ -18,6 +18,7 @@ from ogquery.format import CpraNormalForm, CpraSequence
 from ogquery.genome import ByteGenome, ByteGenomeMismatch, write_byte_genome
 from ogquery.release import open_release
 
+from opengwasdb.admission.record import admission_record_for
 from opengwasdb.admission.rules import Reason
 from opengwasdb.build.cpra_build import ByteGenomeRefused, CpraDeclarations, open_cpra_build
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
@@ -313,21 +314,59 @@ def test_a_lifted_cpra_s_source_cpra_is_the_first_in_rank_then_site_order(
     assert sources.tolist() == ["3:100007:AA:A"]
 
 
+def test_a_lifted_snv_whose_grch38_base_is_its_alt_is_kept_re_signed_and_counted(
+    genome: Path, tmp_path: Path
+) -> None:
+    """#540, chr3 lifted by the identity chain (100011 is C, 100015 is C):
+
+    - 3:100011 T/C declares REF T, which GRCh38 does not carry, but its ALT C it does: kept
+      at 3:100011:C:T with REF taken from GRCh38. Its effect allele C is now REF, so it is
+      signed for T: z = -(0.6 / 0.1) = -6, EAF = 1 - 0.25 = 0.75; counted
+      `lift_reference_changed`, not dropped;
+    - 3:100015 A/G: GRCh38 carries neither allele, so `lift_reference_mismatch`."""
+    lifted = write_vcf(tmp_path / "lifted.vcf", [
+        ("3", 100_011, "T", "C", 0.6, 0.1, 0.25),
+        ("3", 100_015, "A", "G", 0.7, 0.1, 0.5),
+    ])
+    manifest = tmp_path / "manifest.tsv"
+    manifest.write_text(
+        "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"
+        "\tsource_assembly\n"
+        f"lifted\t{lifted}\tLifted\t10000\tsd\tdeclared_standardised\thg19\n",
+        encoding="utf-8",
+    )
+    store = _build_lifted_dense(tmp_path, manifest, genome)
+    assert_values(values(store), {"3:100011:C:T": ("lifted", -6.0, 0.75)})
+    axis = open_release(store).variant_axis(aliases=False)
+    rows = np.arange(axis.n_variants, dtype=np.int64)
+    assert axis.source_alids_by_indices(rows, expect_space=axis.index_space).tolist() == [
+        "3:100011:C:T"
+    ]
+    assert dropped(store) == {"lifted": {"lift_reference_mismatch": 1}}
+    record = json.loads((admission_record_for(store) / "admission.json").read_text("utf-8"))
+    assert [row["lift_reference_changed"] for row in record["analyses"]] == [1]
+
+
 def test_source_cpra_is_the_first_admitted_placement_by_its_own_declaration(
     genome: Path, tmp_path: Path
 ) -> None:
     """The review's case: `(rank, site)` is among the placements that reached the CPRA, each
-    ranked by its own declaration. chr3:100009 is G, lifted by the identity chain.
+    ranked by its own declaration. chr3:100008-100009 is AG, lifted by the identity chain.
 
-    - the first source declares REF A of 3:100009:A:G: `lift_reference_mismatch`;
+    - the first source declares REF AA of the substitution 3:100008:AA:AG:
+      `lift_reference_mismatch` (a lifted substitution's REF is never taken from GRCh38,
+      #540; a lifted SNV's would be, so this case needs a substitution);
     - the middle source declares REF AG of 3:100008:AG:AA, which trims to 3:100009:G:A;
-    - the last source leaves 3:100009:A:G undeclared, which forms 3:100009:G:A.
+    - the last source leaves 3:100008:AA:AG undeclared, which trims to 3:100009:G:A.
 
-    The tuple 3:100009:A:G was first read at rank 0, but under the declaration that dropped
-    it; admitted, it is rank 2. The first admitted placement is the middle source's."""
-    first = write_vcf(tmp_path / "first.vcf", [("3", 100_009, "A", "G", 0.2, 0.1, 0.6)])
+    The tuple 3:100008:AA:AG was first read at rank 0, but under the declaration that
+    dropped it; admitted, it is rank 2. The first admitted placement is the middle
+    source's."""
+    first = write_vcf(tmp_path / "first.vcf", [("3", 100_008, "AA", "AG", 0.2, 0.1, 0.6)])
     middle = write_vcf(tmp_path / "middle.vcf", [("3", 100_008, "AG", "AA", 0.3, 0.1, 0.6)])
-    last = unharmonised_ssf(tmp_path / "last.tsv", [("3", 100_009, "A", "G", 0.4, 0.1, 0.6)])
+    last = unharmonised_ssf(
+        tmp_path / "last.tsv", [("3", 100_008, "AA", "AG", 0.4, 0.1, 0.6)]
+    )
     manifest = tmp_path / "manifest.tsv"
     manifest.write_text(
         "trait_id\tfile_path\ttrait_name\tn\tstored_effect_scale\toriginal_sd_method"

@@ -32,6 +32,12 @@ under their own sighting's verdict, which a Pass 2 row's declaration selects.
 
 A site that forms no CPRA leaves the routing, its routing key carrying the Admission
 reason Pass 2 counts its rows under, as a lift's drops do (`LiftedAway`).
+
+A lifted SNV whose declared sighting the CPRA owner formed with REF taken from GRCh38,
+its source's other allele (#540), is routed as any formed site is, its flip composed
+from its ``effect_is_alt``; it is named in ``reference_changed`` and carries the
+`CHANGED` bit among its verdicts, by which Pass 2 counts its declared rows as
+`lift_reference_changed`.
 """
 
 from __future__ import annotations
@@ -62,6 +68,10 @@ _DECLARED, _UNDECLARED = 1, 2
 #: it, as `SiteDeclarations` spells them, and those that drop it, two places up.
 ADMITS: dict[bool, int] = {True: _DECLARED, False: _UNDECLARED}
 DROPS: dict[bool, int] = {True: _DECLARED << 2, False: _UNDECLARED << 2}
+#: The verdict bit of a site whose declared sighting was admitted with REF taken from
+#: GRCh38, the source's other allele (#540): its declared rows are counted
+#: `lift_reference_changed`. Only a declared sighting can change its REF.
+CHANGED = 1 << 4
 
 
 class UndeclaredSighting(ValueError):
@@ -114,17 +124,22 @@ class SiteDeclarations:
 def declaration_verdicts(
     declarations: Callable[[SourceKey], tuple[bool, ...]],
     blocked: Collection[tuple[SourceKey, bool]],
+    reference_changed: Collection[SourceKey] = frozenset(),
 ) -> Callable[[SourceKey], int]:
     """Each routed site's verdict under each declaration it was sighted under, as bits: the
     declarations that admit it (`ADMITS`) and those that drop it (`DROPS`: ``blocked``,
     held off the entry another declaration admits). Pass 2 stores a row only where its
-    own declaration admits its site (#517)."""
+    own declaration admits its site (#517). A site of ``reference_changed`` whose declared
+    sighting admits it also carries `CHANGED` (#540)."""
     held = set(blocked)
+    changed = frozenset(reference_changed)
 
     def verdict(site: SourceKey) -> int:
         bits = 0
         for declared in declarations(site):
             bits |= DROPS[declared] if (site, declared) in held else ADMITS[declared]
+        if bits & ADMITS[True] and site in changed:
+            bits |= CHANGED
         return bits
 
     return verdict
@@ -163,6 +178,9 @@ class SettledSites:
     #: The sightings whose declaration drops a tuple another declaration admits: their
     #: rows are held off its routing entry, each counted under its own reason (#517).
     blocked: frozenset[tuple[SourceKey, bool]] = frozenset()
+    #: The routed sites whose declared sighting was formed with REF taken from GRCh38,
+    #: the source's other allele (#540): its rows are counted `lift_reference_changed`.
+    reference_changed: frozenset[SourceKey] = frozenset()
 
 
 def settle_placement(
@@ -176,7 +194,9 @@ def settle_placement(
 
     ``reoriented`` holds the sites whose lift swapped their A1 (#284), and ``lifted``
     the sites a lift placed: a lifted site whose declared REF GRCh38 contradicts is
-    `lift_reference_mismatch`, not `ref_mismatch`. Each site is settled once for each
+    `lift_reference_mismatch`, not `ref_mismatch`, unless it is an SNV GRCh38 carries
+    the other allele of, which is formed with that allele as REF and named in
+    ``reference_changed`` (#540). Each site is settled once for each
     declaration it was sighted under; the SNVs in bulk (`settle_snvs`), every other
     site one at a time (`settle_sites`); the two agree. A site the declarations name
     none for is refused (`UndeclaredSighting`): settled under none, it would be neither
@@ -222,9 +242,20 @@ class _Verdicts:
 
     reader_flipped: dict[SourceKey, bool] = field(default_factory=dict)
     by_site: dict[SourceKey, dict[bool, _Verdict]] = field(default_factory=dict)
+    #: The declared sightings formed with REF taken from GRCh38 (#540).
+    changed: set[SourceKey] = field(default_factory=set)
 
-    def formed(self, key: SourceKey, declared: bool, cpra: str, effect_is_alt: bool) -> None:
+    def formed(
+        self, key: SourceKey, declared: bool, cpra: str, effect_is_alt: bool,
+        reference_changed: bool = False,
+    ) -> None:
         self.by_site.setdefault(key, {})[declared] = (cpra, effect_is_alt)
+        if reference_changed:
+            if not declared:
+                raise ValueError(
+                    f"{raw_site_key(key)}: an undeclared sighting has no REF to change (#540)"
+                )
+            self.changed.add(key)
 
     def dropped(self, key: SourceKey, declared: bool, reason: CpraDrop) -> None:
         if not isinstance(reason, CpraDrop):
@@ -244,7 +275,10 @@ class _Verdicts:
             key for key, is_alt in out.effect_is_alt.items()
             if routed_swap(self.reader_flipped[key], is_alt)
         )
-        return replace(out, reoriented=flips, blocked=frozenset(blocked))
+        return replace(
+            out, reoriented=flips, blocked=frozenset(blocked),
+            reference_changed=frozenset(self.changed & out.lookup.keys()),
+        )
 
 
 def _record_drops(
@@ -294,7 +328,9 @@ def _settle_others(
     for (key, declared), site in others.items():
         verdict = verdicts[site]
         if verdict.cpra is not None and verdict.effect_is_alt is not None:
-            into.formed(key, declared, verdict.cpra, verdict.effect_is_alt)
+            into.formed(
+                key, declared, verdict.cpra, verdict.effect_is_alt, verdict.reference_changed
+            )
         elif verdict.reason is not None:
             into.dropped(key, declared, verdict.reason)
         else:
@@ -352,13 +388,13 @@ def _collect_snvs(
     """Write the SNVs' verdicts, each CPRA as ogquery spelt it, into ``into``."""
     rows = zip(
         keys, declared, verdicts.cpra.tolist(), verdicts.effect_is_alt.tolist(),
-        verdicts.reason.tolist(), strict=True,
+        verdicts.reason.tolist(), verdicts.reference_changed.tolist(), strict=True,
     )
-    for key, was_declared, cpra, is_alt, reason in rows:
+    for key, was_declared, cpra, is_alt, reason, changed in rows:
         if cpra is None:
             into.dropped(key, was_declared, reason)
             continue
-        into.formed(key, was_declared, cpra, is_alt)
+        into.formed(key, was_declared, cpra, is_alt, changed)
 
 
 @dataclass(frozen=True)
@@ -376,10 +412,35 @@ class SettledRows:
     #: Whether each formed row's effect allele is ALT (None where it forms no CPRA): which
     #: of a lifted row's alleles its `source_cpra` names first (spec §4.0).
     effect_is_alt: list[bool | None]
+    #: Whether each row is a declared row of a lifted SNV formed with REF taken from
+    #: GRCh38 (#540): what a build counts `lift_reference_changed`.
+    reference_changed: np.ndarray
+
+    def count_reference_changed(self, rows: np.ndarray | None = None) -> int:
+        """How many of ``rows`` (a mask or positions; every row where None) are counted
+        `lift_reference_changed`."""
+        changed = self.reference_changed if rows is None else self.reference_changed[rows]
+        return int(np.count_nonzero(changed))
 
     def key(self, row: int) -> str:
         """Row ``row``'s routing key, as its drop is logged by (`routing_key`)."""
         return routing_key(self.sites[row])
+
+    @classmethod
+    def of(cls, sites: Sequence[SourceKey], rows: Sequence[_RowVerdict]) -> SettledRows:
+        """``sites``' rows, each from its `_RowVerdict`."""
+        cpra, flip, reason, effect_is_alt, changed = (
+            list(column) for column in zip(*rows, strict=True)
+        ) if rows else ([], [], [], [], [])
+        return cls(
+            sites, cpra, np.array(flip, dtype=bool), reason, effect_is_alt,
+            np.array(changed, dtype=bool),
+        )
+
+
+#: One row settled: its CPRA, whether it is flipped, its reason, whether its effect allele
+#: is ALT, and whether it is counted `lift_reference_changed` (`SettledRows`' columns).
+_RowVerdict = tuple[str | None, bool, CpraDrop | None, bool | None, bool]
 
 
 def settle_rows(
@@ -406,19 +467,9 @@ def settle_rows(
     settled = settle_placement(
         lookup, reoriented, lifted=lifted, settlement=CpraSettlement(genome, noted)
     )
-    verdicts = [
-        _row_verdict(settled, site, said) for site, said in zip(sites, declared, strict=True)
-    ]
-    cpras = [cpra for cpra, _ in verdicts]
-    flip = np.fromiter(
-        (cpra is not None and site in settled.reoriented
-         for site, cpra in zip(sites, cpras, strict=True)),
-        dtype=bool, count=len(sites),
-    )
-    return SettledRows(
-        sites, cpras, flip, [reason for _, reason in verdicts],
-        [None if cpra is None else settled.effect_is_alt[site]
-         for site, cpra in zip(sites, cpras, strict=True)],
+    return SettledRows.of(
+        sites,
+        [_row_verdict(settled, site, said) for site, said in zip(sites, declared, strict=True)],
     )
 
 
@@ -437,14 +488,18 @@ def _held_sites(
     return lookup, noted
 
 
-def _row_verdict(
-    settled: SettledSites, site: SourceKey, declared: bool
-) -> tuple[str | None, CpraDrop | None]:
-    """One row's CPRA, or the reason its own declaration drops its site: never another
-    declaration's verdict (`SettledSites.blocked`, #517)."""
+def _row_verdict(settled: SettledSites, site: SourceKey, declared: bool) -> _RowVerdict:
+    """One row's CPRA, its flip, whether its effect allele is ALT and whether it is a
+    declared row of a site whose REF was taken from GRCh38 (#540); or the reason its own
+    declaration drops its site: never another declaration's verdict
+    (`SettledSites.blocked`, #517)."""
     if site in settled.lookup and (site, declared) not in settled.blocked:
-        return settled.lookup[site], None
-    return None, settled.drops_by_declaration[(routing_key(site), declared)]
+        changed = bool(declared) and site in settled.reference_changed
+        return (
+            settled.lookup[site], site in settled.reoriented, None,
+            settled.effect_is_alt[site], changed,
+        )
+    return None, False, settled.drops_by_declaration[(routing_key(site), declared)], None, False
 
 
 #: One held row's settlement key: its site, the ALID it reaches, its declaration, and
@@ -461,7 +516,7 @@ class HeldSettlement:
 
     def __init__(self, genome: CpraGenome) -> None:
         self.genome = genome
-        self._known: dict[_HeldKey, tuple[str | None, bool, CpraDrop | None, bool | None]] = {}
+        self._known: dict[_HeldKey, _RowVerdict] = {}
 
     def rows(
         self,
@@ -475,11 +530,7 @@ class HeldSettlement:
         """``sites``' rows settled (`settle_rows`'s arguments), each row key once."""
         keys = _held_keys(sites, alids, declared, frozenset(lifted), frozenset(reoriented))
         self._settle([key for key in dict.fromkeys(keys) if key not in self._known])
-        known = [self._known[key] for key in keys]
-        return SettledRows(
-            sites, [k[0] for k in known], np.array([k[1] for k in known], dtype=bool),
-            [k[2] for k in known], [k[3] for k in known],
-        )
+        return SettledRows.of(sites, [self._known[key] for key in keys])
 
     def _settle(self, keys: Sequence[_HeldKey]) -> None:
         if not keys:
@@ -491,7 +542,7 @@ class HeldSettlement:
         )
         verdicts = zip(
             settled.cpra, settled.flip.tolist(), settled.reason, settled.effect_is_alt,
-            strict=True,
+            settled.reference_changed.tolist(), strict=True,
         )
         self._known.update(zip(keys, verdicts, strict=True))
 

@@ -562,7 +562,8 @@ one Admission reason the table gives (ADR 0072, rule set `admission/17`).
 | alleles of one length, none declared | trimmed (2) first (ADR 0108 §2, ruling 9); the allele equal to GRCh38's span at the trimmed position is REF, the other ALT | `allele_not_reference`, where neither is |
 | an indel, REF declared | the declared REF is compared with GRCh38's span, then the indel is normalised (3) | `indel_reference_mismatch`, where they differ |
 | an indel, none declared | not formed: the genome alone orients 6–14% of them (ADR 0108 §5) | `indel_reference_undeclared`, or the GWAS-SSF layout's own reason (§4.1) |
-| a lifted site of any shape, SNV, substitution or indel, whose declared REF, projected, GRCh38 does not carry at the projected position | not formed (ADR 0108 §3, and ruling 2, which extends the indel's check to SNVs and substitutions) | `lift_reference_mismatch` |
+| a lifted SNV whose declared REF, projected, GRCh38 does not carry at the projected position, but whose other allele, projected, it does | formed with REF taken from GRCh38: the source's other allele is REF and its declared REF is ALT, exactly as for a site declaring the other allele, so its statistics are signed for that ALT as any native row's are (§5). Its rows are admitted and counted `lift_reference_changed` (§4.1), not dropped (ADR 0108 ruling 2's note: the owner's ruling of 1 Dec 2026, #540) | — |
+| a lifted site of any shape, SNV, substitution or indel, whose declared REF, projected, GRCh38 does not carry at the projected position, except the SNV above | not formed (ADR 0108 §3, and ruling 2, which extends the indel's check to SNVs and substitutions): an SNV GRCh38 carries neither allele of, and a substitution or indel whatever GRCh38 carries | `lift_reference_mismatch` |
 | a span holding a base other than A, C, G or T, or leaving its contig | not formed | `allele_not_reference`, after the `in_assembly_gap` and `past_contig_end` rules (§4.1) have taken their rows |
 
 - **Never complemented** (ADR 0108 §4, ruling 8). A site whose alleles match GRCh38
@@ -582,6 +583,15 @@ one Admission reason the table gives (ADR 0072, rule set `admission/17`).
 - **A lifted site** is projected first (§4.1, ADR 0108 §3: a substitution or an indel by
   its span, its alleles reverse-complemented on a reverse-strand block, an indel
   re-anchored on GRCh38), and is then settled by the table at its projected position.
+- **A lifted SNV whose REF changed between assemblies** (#540) is kept. hg19 and GRCh38
+  disagree on the reference base at about 0.23% of a UK Biobank Analysis's sites; the
+  variant is the same, and dropping it lost observed signal (an observed z of 6.6 at
+  HNF1B imputed as 5.16). Its `source_cpra` follows the rule for any lifted row: the
+  source locus with the allele whose projection is REF first, here the source's declared
+  ALT. **A build refuses** a `lift_reference_mismatch` SNV whose GRCh38 base, read from
+  the Byte Genome, is either of its alleles (`LiftMismatchCarriesAllele`): such a site
+  is kept by this table, so a build that drops it is wrong, and fails rather than lose
+  its rows in silence.
 
 **Once per site, on the union.** A build settles REF once per distinct source site, on
 the union of sites it already forms (Pass 1's union, a Variant Reference's routing, a
@@ -890,7 +900,12 @@ tells from the header (ADR 0079):
 
 The Admission record counts, per Analysis, the indel rows a harmoniser code kept
 (`indel_rows_kept_by_hm_code`, rows read before duplicates are resolved) beside
-each reason's drops. An LD Reference Panel
+each reason's drops. A 0.4.0 build's record also counts, per Analysis, the rows it
+admitted at a lifted SNV whose REF it took from GRCh38 (`lift_reference_changed`, §4.0,
+#540): rows of a source that declares REF, routed to the site's CPRA, before
+duplicates are resolved, which is the population `lift_reference_mismatch` counted
+them in before. The count is the record's, not the manifest's: `provenance.admission`
+holds the rule set's drops only. An LD Reference Panel
 places its indels by a `REF` column, or by an indel-reference table settled by
 GRCh38 evidence, and places none where it has neither (§13). An alt, random or
 unplaced contig is a chromosome, in a source already on the release's assembly.
