@@ -311,8 +311,8 @@ The six `store_reader_digests` fixtures that the rewrite tests use leave out fiv
 
 `tests/one_source_releases.LAYOUTS` builds a Dense, Ragged and Hybrid release over three
 chromosomes that poses all eleven questions. The `range_releases` session fixture builds them once.
-`test_rewrite_release.test_the_proof_asks_every_range_question_of_each_layout` sends the 0.2.3
-form of each one through `rewrite_release`. It asserts that the source and the staged release are
+`test_rewrite_release.test_the_proof_asks_every_range_question` sends the 0.2.3
+form of the Dense one through `rewrite_release`. It asserts that the source and the staged release are
 both asked all eleven questions and answer them identically. That test covers every question the
 digest fixtures leave out.
 
@@ -828,7 +828,7 @@ which from 0.3.0 is only the panel, the rows of its grid: one map entry for each
 0.3.0 the Dense side is still the component's Variant Table, whose representative rows' ALIDs
 are compared, as they were.
 
-**Evidence.** `tests/test_hybrid_shared_axis_0_3_0.py`. Both Hybrid digest releases,
+**Evidence.** `tests/test_what_0_3_0_drops.py`. Both Hybrid digest releases,
 Observed-Only and Reference-Completed, carry only the four entries above, validate clean,
 and refuse a stray copy (`envelope.closed`). Their Dense axis answers, row by row, what the
 shared axis answers at the mapped row. Each corruption of the map fails one rule by itself:
@@ -1036,7 +1036,7 @@ crosses many rows: 10,000 on OGS-00015 (241 Analyses), 994 on OGS-00009 (2,514).
 fixture release, and so the Store Reader contract bundle (#474), is asked the same range as
 before.
 
-**Evidence.** On the fixtures, `tests/test_convert_legacy.py` covers:
+**Evidence.** On the fixtures, `tests/test_rewrite_release.py` covers:
 - Dense Observed-Only and Reference-Completed, in the 0.2.0 shape of the hosted Stores
   (`tests/format_0_2_0.py`), with two SEs above 65,504, one of them a top hit;
 - a lifted conversion;

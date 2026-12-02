@@ -1,8 +1,8 @@
-"""On format 0.3.0 `range_phewas` is a binary search of the position sidecar in every layout (#468).
+"""On format 0.3.0 `range_phewas` is a binary search of the position sidecar (#468).
 
 A 0.2 release answers a range by a tabix fetch of its BGZF Variant Table, which loads
-pysam. From 0.3.0 the position sidecar answers it (ADR 0105 §6). Each layout is built
-once per session (`range_releases`, from `one_source_releases.ROWS`): three
+pysam. From 0.3.0 the position sidecar answers it (ADR 0105 §6). The Hybrid release is
+built once per session (`range_releases`, from `one_source_releases.ROWS`): three
 chromosomes, a position three variants share, and a chromosome-2 variant at a position
 below chromosome 1's last, so a range that leaks over a boundary shows. The Hybrid
 answers from its Dense Component and its Ragged Overflow both. Every range the
@@ -59,11 +59,12 @@ print(json.dumps(out))
 """
 
 
-@pytest.fixture(params=["dense", "ragged", "hybrid"])
-def release(request: pytest.FixtureRequest, range_releases: dict[str, Path]) -> Path:
-    """One layout's 0.3.0 release, from the session's `range_releases`. Never written
-    to: copy one to change it."""
-    return range_releases[request.param]
+@pytest.fixture
+def release(range_releases: dict[str, Path]) -> Path:
+    """The Hybrid 0.3.0 release, from the session's `range_releases`, which answers from
+    its Dense Component and its Ragged Overflow both (the rewrite's proof asks the Dense
+    release the same questions). Never written to: copy it to change it."""
+    return range_releases["hybrid"]
 
 
 def _questions(store: Path) -> dict[str, tuple[str, int, int]]:
@@ -95,12 +96,10 @@ def test_the_fixture_poses_every_range_question(release: Path) -> None:
     # A range from chromosome 1's last variant to its end must not reach chromosome 2's
     # first, whose position is lower: the case a boundary leak would answer wrongly.
     assert len(found["boundary/before"]) == 1
-    panel_file = release / "dense" / "dense_to_shared.npy"
-    if panel_file.exists():
-        on_panel = set(np.load(panel_file).tolist())
-        assert 0 < len(on_panel) < len(ROWS), "a Hybrid answers from both of its parts"
-        shared = set(found["shared"])
-        assert shared & on_panel and shared - on_panel, "the shared position spans both"
+    on_panel = set(np.load(release / "dense" / "dense_to_shared.npy").tolist())
+    assert 0 < len(on_panel) < len(ROWS), "a Hybrid answers from both of its parts"
+    shared = set(found["shared"])
+    assert shared & on_panel and shared - on_panel, "the shared position spans both"
 
 
 def test_the_hybrid_panel_splits_the_ranges_between_its_two_parts() -> None:
