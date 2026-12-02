@@ -15,9 +15,8 @@
   count is of rows routed to the site's CPRA, taken before duplicates are resolved: two
   rows of one Analysis that conflict there count two and are then both dropped as
   `duplicate_conflicting`, so the count can exceed the cells stored. An `admission/17`
-  record has no such count and reads back as unrecorded, never as 0; no `admission/18`
-  summary is written from its parts, and a Hybrid checkpoint holding them (format 9) is
-  refused at resume (checkpoint format 10): start the build again. An `admission/17`
+  record has no such count and reads back as unrecorded, never as 0, and no
+  `admission/18` summary is written from its parts. An `admission/17`
   Hybrid's shared counts are read against the rule set it records, so it is consistent,
   but `splice-release` refuses it, as a source or an addition: a splice writes
   `admission/18`'s record and never mixes the two.

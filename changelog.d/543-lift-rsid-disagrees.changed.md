@@ -16,5 +16,4 @@
   (`manifest.cpra_admission`), and an `admission/17` one carrying it; a Hybrid's
   membership read refuses both, and names the Analysis whose counts carry a reason its
   rule set lacks. An increment refuses, before
-  ingest, a SOURCE whose `admission/18` declaration lacks it. A Hybrid checkpoint of
-  format 11 is refused at resume (format 12).
+  ingest, a SOURCE whose `admission/18` declaration lacks it.

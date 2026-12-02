@@ -16,8 +16,7 @@
   its own such rows. Every other such row is still dropped as `hm_unplaced`. The
   Admission record counts kept rows per Analysis as `hm_unplaced_verified`, which is
   part of rule set `admission/18`. A record part written before this change has no such
-  count, and a summary is refused from it; a Hybrid checkpoint of format 10 is refused at
-  resume (checkpoint format 11): start the build again. `validate`'s
+  count, and a summary is refused from it. `validate`'s
   `manifest.lift_reference_changed` finding on an `admission/17` release now says that
   release also dropped every such row. A Ragged build, and any 0.3.0 build, still drops
   them all. OGS-00032 has two Analyses in this layout. Genome-wide, 9,327 of their 9,385
