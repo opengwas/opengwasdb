@@ -988,9 +988,7 @@ def _canonical_variants(
     # drops whole (spec §4.1) before any of its entries is judged on its rsid.
     contested, collisions = _contested_variants(candidate, lift)
     far = _uncontested_far(settled, candidate, contested)
-    survivors = [
-        entry for entry in candidate if entry[2].alid not in contested and entry[1] not in far
-    ]
+    survivors = _survivors(candidate, contested, far)
     return _CanonicalAxis(
         variants=[entry[2] for entry in survivors],
         rsid_by_alid={entry[2].alid: entry[4] for entry in survivors if entry[4]},
@@ -999,6 +997,16 @@ def _canonical_variants(
         source_alid_by_alid=_origins(snps, survivors, lifted is not None, settled),
         unformed={**_unformed(settled), **dict.fromkeys(far, str(CpraDrop.LIFT_RSID_DISAGREES))},
     )
+
+
+def _survivors(
+    candidate: list[_Candidate], contested: set[str], far: frozenset[int],
+) -> list[_Candidate]:
+    """The ``candidate`` entries kept on the axis: none whose CPRA is ``contested`` and
+    none whose ESI row is ``far`` (#543)."""
+    return [
+        entry for entry in candidate if entry[2].alid not in contested and entry[1] not in far
+    ]
 
 
 def _uncontested_far(

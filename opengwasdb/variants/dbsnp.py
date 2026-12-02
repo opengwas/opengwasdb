@@ -1105,11 +1105,15 @@ class DbsnpRsids:
         another rsid."""
         asked = {int(rsid) for rsid in rsids}
         found: dict[int, set[Placement]] = {rsid: set() for rsid in asked}
-        wanted = np.array(
-            sorted(rsid for rsid in asked if 0 < rsid <= RSID_MAX), dtype=RSID_DTYPE
-        )
-        if not len(wanted):
-            return {rsid: frozenset() for rsid in found}
+        wanted = _in_rsid_range(asked)
+        if len(wanted):
+            self._add_placements_of(found, wanted)
+        return {rsid: frozenset(places) for rsid, places in found.items()}
+
+    def _add_placements_of(self, found: dict[int, set[Placement]], wanted: np.ndarray) -> None:
+        """Add to ``found`` each CPRA the table names by one of ``wanted`` (sorted, of
+        `RSID_DTYPE`), in one read of the SNV and of the other rsid column, and each CPRA
+        `disputes.tsv.gz` lists one of ``found``'s rsids at."""
         rows = _rows_naming(self.snv_rsid, wanted)
         _add_placements(
             found, np.asarray(self.snv_rsid[rows]),
@@ -1123,7 +1127,6 @@ class DbsnpRsids:
         for rsid, places in self._listed_places().items():
             if rsid in found:
                 found[rsid] |= places
-        return {rsid: frozenset(places) for rsid, places in found.items()}
 
     def nearest_placements(
         self,
@@ -1227,6 +1230,12 @@ def _rows_naming(
             at = np.minimum(np.searchsorted(wanted, candidates), len(wanted) - 1)
             hits.append(start + maybe[wanted[at] == candidates])
     return np.concatenate(hits) if hits else np.zeros(0, dtype=np.intp)
+
+
+def _in_rsid_range(rsids: Iterable[int]) -> npt.NDArray[np.uint32]:
+    """``rsids`` a table's `RSID_DTYPE` can hold, sorted and narrowed to it; any other is
+    in no table, and is never narrowed onto another rsid (#543)."""
+    return np.array(sorted(r for r in rsids if 0 < r <= RSID_MAX), dtype=RSID_DTYPE)
 
 
 def _add_placements(

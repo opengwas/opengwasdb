@@ -24,6 +24,7 @@ from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
 from opengwasdb.variants.normalise import CanonicalVariant
 from opengwasdb.variants.routing.cpra import HeldSettlement, SettledRows
 from opengwasdb.variants.routing.keys import SourceKey, split_raw_site_key
+from opengwasdb.variants.routing.lift_rsid import LiftRsidCheck
 from opengwasdb.variants.routing.route import source_locus
 
 
@@ -95,12 +96,18 @@ def settle_batches(
         for batch, how, said in zip(batches, held, declared, strict=True)
     ]
     check = settlement.lift_rsids
-    if check is None:
-        return settled
-    judged = [
-        (k, i) for k, (how, rows) in enumerate(zip(held, settled, strict=True)) if how.lifted
-        for i, cpra in enumerate(rows.cpra) if cpra is not None
-    ]
+    return settled if check is None else _dropping_far(batches, held, settled, check)
+
+
+def _dropping_far(
+    batches: Sequence[ReaderBatch],
+    held: Sequence[HeldRows],
+    settled: list[SettledRows],
+    check: LiftRsidCheck,
+) -> list[SettledRows]:
+    """``settled``, each formed lifted row whose own rsid ``check`` finds far dropped
+    (`SettledRows.dropping`), every batch's rows judged in one call."""
+    judged = _lifted_formed(held, settled)
     if not judged:
         return settled
     far = check.disagreeing(
@@ -111,6 +118,16 @@ def settle_batches(
     for (k, i), is_far in zip(judged, far.tolist(), strict=True):
         marks[k][i] = is_far
     return [rows.dropping(mark) for rows, mark in zip(settled, marks, strict=True)]
+
+
+def _lifted_formed(
+    held: Sequence[HeldRows], settled: Sequence[SettledRows]
+) -> list[tuple[int, int]]:
+    """``(batch, row)`` of each row of a lifted batch that formed a CPRA."""
+    return [
+        (k, i) for k, (how, rows) in enumerate(zip(held, settled, strict=True)) if how.lifted
+        for i, cpra in enumerate(rows.cpra) if cpra is not None
+    ]
 
 
 def _settle(
