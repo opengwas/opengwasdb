@@ -10,7 +10,7 @@ reports come from one judgement and cannot disagree (stores #176).
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import Protocol
 
 import numpy as np
@@ -216,11 +216,7 @@ class Gate:
         examined, dropped and logged under its reason; each reported frequency
         it made absent is counted (D7).
         """
-        rows = tally.faults.rows
-        if rows:
-            reasons = [Reason(reason) for _, reason in rows]
-            self._counts += AdmissionCounts(examined=len(rows), dropped=Counter(reasons))
-            self._dropped.extend(zip((key for key, _ in rows), reasons, strict=True))
+        self._dropped_unjudged((key, Reason(reason)) for key, reason in tally.faults.rows)
         made_absent = tally.frequencies.made_absent
         if made_absent:
             self._counts += AdmissionCounts(eaf_made_absent=made_absent)
@@ -240,8 +236,8 @@ class Gate:
 
     def unplaced_rows(self, dropped: Sequence[str], verified: int) -> None:
         """This Analysis's rows its harmoniser placed nowhere (`hm_code` 14–16) that a
-        0.4.0 build read flagged (#542): ``dropped``, the source keys of those whose site
-        did not check out against dbSNP, dropped as `hm_unplaced` as they always were;
+        0.4.0 build read flagged (#542): ``dropped``, the source keys of those that did
+        not check out against dbSNP, dropped as `hm_unplaced` as they always were;
         and ``verified``, how many of the rest were admitted, counted
         `hm_unplaced_verified`, not dropped. The dropped rows never reached `admit`, as
         a reader's drops never do (`streamed`): each is examined, dropped and logged."""
@@ -250,12 +246,18 @@ class Gate:
                 f"Analysis {self.rules.analysis_id}: {verified} rows cannot be counted "
                 "hm_unplaced_verified"
             )
-        if dropped:
-            reason = Reason.HM_UNPLACED
-            self._counts += AdmissionCounts(examined=len(dropped), dropped={reason: len(dropped)})
-            self._dropped.extend((key, reason) for key in dropped)
+        self._dropped_unjudged((key, Reason.HM_UNPLACED) for key in dropped)
         if verified:
             self._counts += AdmissionCounts(hm_unplaced_verified=verified)
+
+    def _dropped_unjudged(self, rows: Iterable[tuple[str, Reason]]) -> None:
+        """Rows dropped before `admit` judged them, each by its source key and reason:
+        examined, dropped and logged (`streamed`, `unplaced_rows`)."""
+        held = list(rows)
+        if held:
+            reasons = Counter(reason for _, reason in held)
+            self._counts += AdmissionCounts(examined=len(held), dropped=reasons)
+            self._dropped.extend(held)
 
     def collapsed(self, n: int) -> None:
         """``n`` admitted rows agreed with an earlier row for their place."""
