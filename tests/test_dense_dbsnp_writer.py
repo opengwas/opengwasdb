@@ -56,7 +56,7 @@ def test_tsv_cli_writes_dbsnp_names_and_names_a_dispute_by_its_lowest(tmp_path: 
     assert result.exit_code == 0, (result.output, result.exception)
     release = open_release(dst)
     assert release.manifest.provenance["dbsnp"]["variants"] == {
-        "named": 3, "absent": 2, "disputed": 0,
+        "named": 3, "absent": 2, "disputed": 1,
     }
     with release.query() as query:
         with pytest.warns(RsidAliasWarning, match="identifier=rs100 rsid=rs10"):

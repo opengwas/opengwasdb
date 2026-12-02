@@ -38,14 +38,16 @@ md5 `5d9c56c9b8c3412eb0195a63f12e1ebf`), downloaded with the owner's approval in
   is split, one row per ALT, and each ALT meets the CPRA it forms.
 - **A variant dbSNP does not name has no rsid.** A source's own name is never used:
   one rule, and no name that is not `rs` and dbSNP's.
-- **A dispute is named by its lowest rsid** (amended 1 Dec 2026; the owner's ruling on
-  [#367](https://github.com/opengwas/opengwasdb/issues/367) and
-  [#541](https://github.com/opengwas/opengwasdb/issues/541)). A CPRA dbSNP gives two or
+- **A dispute is named by its lowest rsid** (amended 1 Dec 2026: the owner's
+  [ruling on #367](https://github.com/opengwas/opengwasdb/issues/367#issuecomment-7327950201),
+  carried out by [#541](https://github.com/opengwas/opengwasdb/issues/541), and the
+  [decision on #541](https://github.com/opengwas/opengwasdb/issues/541#issuecomment-7329159550)
+  that the table version selects the meaning of the counts). A CPRA dbSNP gives two or
   more current rsids is named by the lowest rs number; the others are **dropped**,
   are not aliases, and find nothing. The rule is per CPRA: an rsid dropped at one CPRA
   still names any other CPRA it alone names. A merged rsid still resolves through the
   alias index (§3). The derived table lists every dispute, with its rsids and the one
-  chosen, and counts the CPRAs resolved and the rsids dropped.
+  chosen, and counts the CPRAs resolved and the rsids dropped (counted per CPRA).
 
   *Why.* As first accepted, a dispute was withheld: the table named no variant at the
   CPRA, so in dbSNP 157 103,843 CPRAs (170,523 rsids) had no name, rs9630785
@@ -55,11 +57,19 @@ md5 `5d9c56c9b8c3412eb0195a63f12e1ebf`), downloaded with the owner's approval in
   long-established rsid beside duplicates dbSNP build 155 minted: 67,614 of the
   103,843 have exactly one rsid below rs1,500,000,000. The lowest is that rsid.
 
-  *Consequence.* A table derived under the first rule (`cpra-rsids-v3`, whose
-  `disputes.tsv.gz` lines name no chosen rsid) refuses to open. The directory names
-  `-v3` and `-v4` are derivation labels, not format versions: both declare
-  `opengwasdb-dbsnp-rsids` format version 1 until the version a Store records for its
-  table can move (#541).
+  *Consequence: table format version 2.* A table derived under this rule declares
+  `opengwasdb-dbsnp-rsids` format version **2**; one derived under the first rule
+  declares 1. The directory names `cpra-rsids-v3` and `-v4` are derivation labels, not
+  format versions: `-v3` declares 1, `-v4` declares 2. A build refuses any table that
+  is not the integer 2, naming the version found. A Store records the version it was
+  named from (`provenance.dbsnp.table.format_version`), and the version selects what
+  its `variants.disputed` counts: under 1, the variants a dispute left unnamed; under
+  2, the variants named by the lowest of several rsids, a subset of `named`. A
+  Reference Completion, a Hybrid Increment and a splice refuse a table whose version
+  differs from the one their source Store recorded (or a source that records none),
+  so no release is named by two rules. Readers (ogquery from 0.10.1's companion
+  change) accept both versions, each with its own invariant. The Store format stays
+  0.4.0: no 0.4.0 Store was published under version 1.
 - **The dbSNP release is a recorded build input**, like the Byte Genome: every 0.4.0
   build and Reference Completion is given one derived table (`--dbsnp PATH`), refuses
   to run without it, refuses one formed against another sequence, and each 0.4.0
@@ -113,6 +123,15 @@ each link is settled once its target's is, and the links left when a pass settle
 nothing are exactly those whose chains never end. The table also drops a pair whose
 merged rsid dbSNP's VCF still names live (it is a name, not an alias) and one whose
 current rsid names no CPRA in the table (it can find no variant).
+
+**A merge into a dropped duplicate follows it** (#541). Where a chain's current rsid is
+one §1 drops at a disputed CPRA, the alias goes where that rsid goes: to a CPRA it
+alone names, if it names one, and otherwise nowhere (the pair is dropped as
+`dropped.current_not_named`). It is never re-pointed to the rsid that won the dispute:
+dbSNP recorded the merge into the duplicate, not into the winner, and a re-pointed
+alias would be a merge dbSNP never made. In dbSNP 157, 192 of the 21,472,383 resolved
+pairs end at such a duplicate: 75 still find the CPRA their duplicate names alone, and
+117 find nothing.
 
 ### 4. The integer width: uint32
 

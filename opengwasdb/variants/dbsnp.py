@@ -114,7 +114,11 @@ RSID_DTYPE: Final = np.dtype("<u4")
 RSID_MAX: Final[int] = int(np.iinfo(RSID_DTYPE).max)
 
 FORMAT_NAME: Final = "opengwasdb-dbsnp-rsids"
-FORMAT_VERSION: Final = 1
+#: The table format this engine derives and reads. Version 1 (``cpra-rsids-v3`` and
+#: before) withheld a disputed CPRA; version 2 names it by its lowest rsid (ADR 0110 §1,
+#: #541). A Store records the version it was named from (``provenance.dbsnp.table``), and
+#: the version selects what its ``variants.disputed`` counts (spec §4.0).
+FORMAT_VERSION: Final = 2
 
 BASE_CODE: Final[dict[str, int]] = {"A": 0, "C": 1, "G": 2, "T": 3}
 _ASCII_BASES: Final = np.frombuffer(b"ACGT", dtype=np.uint8)
@@ -804,11 +808,7 @@ class DbsnpRsids:
             self.provenance: dict[str, Any] = json.loads((path / PROVENANCE).read_text())
         except (OSError, ValueError) as exc:
             raise UnreadableDbsnpRsids(f"{path}: no readable {PROVENANCE}: {exc}") from exc
-        if (self.provenance.get("format"), self.provenance.get("format_version")) != (
-            FORMAT_NAME,
-            FORMAT_VERSION,
-        ):
-            raise UnreadableDbsnpRsids(f"{path}: not {FORMAT_NAME} version {FORMAT_VERSION}")
+        self._check_format()
         self.snv_key = self._load(SNV_KEY)
         self.snv_rsid = self._load(SNV_RSID)
         self.other_site = self._load(OTHER_SITE)
@@ -821,19 +821,38 @@ class DbsnpRsids:
         self._check_order()
         self.disputes = self._read_disputes()
 
-    def _read_disputes(self) -> set[str]:
-        """The disputed CPRAs, each listed with its rsids and the one chosen; refused if a
-        line lacks the chosen rsid (a table derived before disputes were named)."""
-        disputes: set[str] = set()
+    def _check_format(self) -> None:
+        """Refuse a table of another format, or of a version other than the integer
+        `FORMAT_VERSION`, naming the version found: a version-1 table withheld disputes."""
+        kind = self.provenance.get("format")
+        if kind != FORMAT_NAME:
+            raise UnreadableDbsnpRsids(f"{self.path}: format {kind!r}, not {FORMAT_NAME!r}")
+        if "format_version" not in self.provenance:
+            raise UnreadableDbsnpRsids(
+                f"{self.path}: declares no format_version; this engine reads {FORMAT_VERSION}"
+            )
+        version = self.provenance["format_version"]
+        if type(version) is not int or version != FORMAT_VERSION:
+            raise UnreadableDbsnpRsids(
+                f"{self.path}: {FORMAT_NAME} format_version {version!r}; this engine reads "
+                f"{FORMAT_VERSION}. Version 1 withheld a disputed CPRA (ADR 0110 §1): derive "
+                "the table again with this engine"
+            )
+
+    def _read_disputes(self) -> dict[str, int]:
+        """Each disputed CPRA and the rsid chosen for it, refused unless every line lists
+        rsids and names their numeric least as the one chosen (ADR 0110 §1)."""
+        disputes: dict[str, int] = {}
         with gzip.open(self.path / DISPUTES, "rt", encoding="ascii") as stream:
             for line in stream:
                 fields = line.rstrip("\n").split("\t")
-                if len(fields) != 3 or fields[2] != fields[1].split(",")[0]:
+                chosen = _chosen_rsid(fields)
+                if chosen is None:
                     raise UnreadableDbsnpRsids(
-                        f"{self.path}: {DISPUTES} line {line.rstrip()!r} does not name the "
-                        "lowest of its rsids as the one chosen (ADR 0110 §1)"
+                        f"{self.path}: {DISPUTES} line {line.rstrip()!r}: the chosen rsid is "
+                        "missing or not the least of those listed (ADR 0110 §1)"
                     )
-                disputes.add(fields[0])
+                disputes[fields[0]] = chosen
         return disputes
 
     def _load(self, name: str) -> npt.NDArray[Any]:
@@ -899,14 +918,24 @@ class DbsnpRsids:
             hits, values = find([split[i] for i in which.tolist()])
             named[which[hits]] = True
             rsid[which[hits]] = values
-        disputed = np.array([c in self.disputes for c in cpras], dtype=bool)
-        unnamed = np.flatnonzero(disputed & ~named)
-        if len(unnamed):
+        return RsidLookup(rsid, named, self._disputed(cpras, rsid, named))
+
+    def _disputed(
+        self, cpras: Sequence[str], rsid: npt.NDArray[np.uint32], named: npt.NDArray[np.bool_]
+    ) -> npt.NDArray[np.bool_]:
+        """Which of ``cpras`` are disputed, refused unless the table holds each one's
+        chosen rsid for it, and no other (ADR 0110 §1)."""
+        chosen = np.array([self.disputes.get(c, 0) for c in cpras], dtype=np.int64)
+        disputed: npt.NDArray[np.bool_] = chosen != 0
+        wrong = np.flatnonzero(disputed & (rsid.astype(np.int64) != chosen))
+        if len(wrong):
+            at = int(wrong[0])
+            held = f"rs{int(rsid[at])}" if named[at] else "none"
             raise UnreadableDbsnpRsids(
-                f"{self.path}: {cpras[int(unnamed[0])]} is listed disputed but the table "
-                "names it with no rsid: a disputed CPRA is named by its lowest (ADR 0110 §1)"
+                f"{self.path}: {cpras[at]} is listed disputed, named rs{int(chosen[at])}, but "
+                f"the table holds {held} for it (ADR 0110 §1)"
             )
-        return RsidLookup(rsid, named, disputed)
+        return disputed
 
     def _find_snvs(
         self, rows: list[tuple[int, int, str, str]]
@@ -944,6 +973,19 @@ class DbsnpRsids:
 
     def _alleles(self, row: int) -> bytes:
         return alleles_at(self.other_alleles_utf8, self.other_alleles_offsets, row)
+
+
+def _chosen_rsid(fields: list[str]) -> int | None:
+    """The chosen rs number of a `disputes.tsv.gz` line (CPRA, rsids, chosen), or None
+    unless it has those three fields, two or more rsids, and the chosen is their least."""
+    if len(fields) != 3:
+        return None
+    try:
+        listed = [parse_rsid(name) for name in fields[1].split(",")]
+        chosen = parse_rsid(fields[2])
+    except DbsnpError:
+        return None
+    return chosen if len(listed) > 1 and chosen == min(listed) else None
 
 
 def alleles_at(utf8: npt.NDArray[np.uint8], offsets: npt.NDArray[np.uint64], row: int) -> bytes:

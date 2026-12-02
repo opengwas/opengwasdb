@@ -66,7 +66,7 @@ def _identity(table: dbsnp.DbsnpRsids, sequence_digest: str) -> dict[str, Any]:
         "merged": _file_identity(recorded.get("merged"), "merged", path),
         "table": {
             "format": dbsnp.FORMAT_NAME,
-            "format_version": dbsnp.FORMAT_VERSION,
+            "format_version": provenance["format_version"],
             "sequence_digest": sequence_digest,
         },
     }
@@ -85,6 +85,7 @@ def _require_source_identity(
                 f"but source provenance.dbsnp names {recorded!r}"
             )
 
+    _require_source_version(source, identity, path)
     for field in ("build", "reference", "table"):
         if source.get(field) != identity[field]:
             raise dbsnp.DbsnpError(
@@ -93,10 +94,27 @@ def _require_source_identity(
             )
 
 
+def _require_source_version(
+    source: Mapping[str, Any], identity: Mapping[str, Any], path: Path
+) -> None:
+    """Refuse a table of another format version than the one the source Store was named
+    from: version 1 withheld a disputed CPRA and version 2 names it, so a completion,
+    increment or splice across them would name one release by two rules (ADR 0110 §1)."""
+    table = source.get("table")
+    recorded = table.get("format_version", "none") if isinstance(table, Mapping) else "none"
+    supplied = identity["table"]["format_version"]
+    if type(recorded) is not int or recorded != supplied:
+        raise dbsnp.DbsnpError(
+            f"{path}: the dbSNP table is format_version {supplied}, but the source Store was "
+            f"named from format_version {recorded} (provenance.dbsnp.table). Rebuild the "
+            "source against this table, or name it with a table of its own version"
+        )
+
+
 class AxisNames(NamedTuple):
     """dbSNP's rs number for each row of an axis (0 where the table names none), and how
     many rows were named by the lowest of several rsids dbSNP gives their CPRA (ADR 0110
-    §1). The derived table withholds no CPRA, so no row is left unnamed by a dispute."""
+    §1), which a version-2 Store records as ``variants.disputed``."""
 
     rsids: npt.NDArray[np.uint32]
     named_by_lowest: int
@@ -139,11 +157,13 @@ class BuildDbsnp:
             named_by_lowest += int(found.disputed.sum())
         return AxisNames(rsids, named_by_lowest)
 
-    def write_indexes(self, store: Path, rsids: npt.NDArray[np.uint32]) -> dict[str, Any]:
+    def write_indexes(self, store: Path, names: AxisNames) -> dict[str, Any]:
         """Write the canonical and alias indexes and return manifest provenance.
 
-        ``variants.disputed`` counts rows a dispute left unnamed (spec §4.0), which a table
-        that names every disputed CPRA by its lowest rsid never does: it is 0."""
+        Under table format version 2 ``variants.disputed`` counts the rows named by the
+        lowest of several rsids, a subset of ``named``, so ``named + absent`` is every
+        row (spec §4.0)."""
+        rsids = names.rsids
         numbers, rows = dbsnp.rsid_index(rsids, rsids != 0)
         merged, current = dbsnp.alias_index(
             self.table.merged_rsid, self.table.merged_current_rsid, numbers
@@ -157,7 +177,8 @@ class BuildDbsnp:
         return {
             **self.identity,
             "variants": {
-                "named": len(numbers), "absent": len(rsids) - len(numbers), "disputed": 0,
+                "named": len(numbers), "absent": len(rsids) - len(numbers),
+                "disputed": names.named_by_lowest,
             },
             "aliases": len(merged),
         }

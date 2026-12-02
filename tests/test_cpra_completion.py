@@ -273,8 +273,8 @@ def test_the_completed_release_passes_full_validation_and_reads_new_alias(
     assert not result.failed(), result.errors
     assert "variant_table.rsid_dbsnp" not in result.skipped
     observed, finished = [_manifest(store)["provenance"]["dbsnp"] for store in (source, completed)]
-    assert observed["variants"] == {"named": 3, "absent": 3, "disputed": 0}
-    assert finished["variants"] == {"named": 4, "absent": 4, "disputed": 0}
+    assert observed["variants"] == {"named": 3, "absent": 3, "disputed": 1}
+    assert finished["variants"] == {"named": 4, "absent": 4, "disputed": 1}
     assert (observed["aliases"], finished["aliases"]) == (2, 3)
     with open_release(completed).query() as query:
         with pytest.warns(RsidAliasWarning, match="identifier=rs116 rsid=rs16"):

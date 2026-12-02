@@ -139,6 +139,8 @@ MERGES = [
     {"refsnp_id": "10", "into": ["11"]},  # 10 is live in the VCF: a name, not an alias
     {"refsnp_id": "1200", "into": ["99999"]},  # 99999 names no CPRA
     {"refsnp_id": "1300", "into": ["20"]},  # into rs20, which names a disputed CPRA
+    {"refsnp_id": "1400", "into": ["25"]},  # into rs25, dropped at 1:15:G:T, naming nothing
+    {"refsnp_id": "1500", "into": ["21"]},  # into rs21, dropped there, naming 1:4:C:A alone
 ]
 
 
@@ -278,11 +280,14 @@ def test_an_alias_is_dropped_when_its_rsid_is_live_or_its_current_names_nothing(
     merged, current = resolve_merges(merged, target, tally)
     assert {10, 1200} <= set(merged.tolist())
     live = np.array(sorted({10, 11, 20, 21}), dtype=np.uint32)
-    named = np.array([10, 11, 20], dtype=np.uint32)
+    named = np.array([10, 11, 20, 21], dtype=np.uint32)
     merged, current = keep_resolvable_merges(merged, current, live=live, named=named, tally=tally)
-    assert 10 not in merged.tolist() and 1200 not in merged.tolist()
+    assert not {10, 1200, 1400} & set(merged.tolist())
+    # A merge into a dropped duplicate follows it (ADR 0110 §3): it finds the CPRA the
+    # duplicate alone names (rs21), and nothing where the duplicate names none (rs25).
+    assert dict(zip(merged.tolist(), current.tolist(), strict=True))[1500] == 21
     assert tally.counts["dropped.merged_rsid_live"] == 1
-    assert tally.counts["dropped.current_not_named"] == 1
+    assert tally.counts["dropped.current_not_named"] == 2
 
 
 # --- seam 3: sorting, lookup and the derived table ------------------------------------
@@ -327,7 +332,7 @@ def test_the_derived_table_is_sorted_and_finds_each_planted_cpra(
     assert provenance["max_rsid_by_dbsnp_build"]["157"] == 80
     assert dict(
         zip(table.merged_rsid.tolist(), table.merged_current_rsid.tolist(), strict=True)
-    ) == {100: 11, 200: 11, 1000: 11, 1100: 11, 1300: 20}
+    ) == {100: 11, 200: 11, 1000: 11, 1100: 11, 1300: 20, 1500: 21}
     with gzip.open(output / dbsnp.NOT_FORMED, "rt") as stream:
         assert len(stream.readlines()) == 4
     with pytest.raises(FileExistsError):
@@ -536,6 +541,36 @@ def _derived_table(tmp_path: Path, vcf: Path, genome_path: Path) -> Path:
     return _derive(vcf, merged_json, genome_path, tmp_path / "derived").path
 
 
+def _spoil_lines(old: str, new: str):
+    """A spoiler of `disputes.tsv.gz` that replaces line ``old`` (which it asserts is there)
+    by ``new``, or appends ``new`` where ``old`` is empty."""
+
+    def spoil(lines: list[str]) -> list[str]:
+        if not old:
+            return [*lines, new]
+        assert old in lines
+        return [new if line == old else line for line in lines]
+
+    return spoil
+
+
+def _set_version(value: object):
+    def spoil(provenance: dict) -> dict:
+        assert provenance["format_version"] == dbsnp.FORMAT_VERSION == 2
+        if value is _ABSENT:
+            del provenance["format_version"]
+        else:
+            provenance["format_version"] = value
+        return provenance
+
+    return spoil
+
+
+_ABSENT = object()
+_NOT_LEAST = "not the least of those listed"
+_RS20 = "1:15:G:T\trs20,rs21,rs25\trs20"
+
+
 @pytest.mark.parametrize(
     ("name", "spoil", "message"),
     [
@@ -545,54 +580,45 @@ def _derived_table(tmp_path: Path, vcf: Path, genome_path: Path) -> Path:
         (dbsnp.SNV_KEY, lambda a: a.astype(np.int64), "not one-dimensional"),
         (dbsnp.SNV_RSID, lambda a: a.reshape(-1, 1), "not one-dimensional"),
         (dbsnp.SNV_RSID, lambda a: np.where(np.arange(len(a)) == 0, 0, a).astype(a.dtype), "rs0"),
+        # A table derived when a dispute was withheld (version 1, `cpra-rsids-v3`), or of
+        # no version, or one whose version is not the integer 2 (ADR 0110 §1, #541).
+        (dbsnp.PROVENANCE, _set_version(1), "format_version 1; this engine reads 2"),
+        (dbsnp.PROVENANCE, _set_version(True), "format_version True; this engine reads 2"),
+        (dbsnp.PROVENANCE, _set_version(2.0), "format_version 2.0; this engine reads 2"),
+        (dbsnp.PROVENANCE, _set_version(_ABSENT), "declares no format_version"),
+        # A dispute's chosen rsid is the numeric least of those listed, and the one held.
+        (dbsnp.DISPUTES, _spoil_lines(_RS20, "1:15:G:T\trs20,rs21,rs25"), _NOT_LEAST),
+        (dbsnp.DISPUTES, _spoil_lines(_RS20, "1:15:G:T\trs20,rs21,rs25\trs21"), _NOT_LEAST),
+        (dbsnp.DISPUTES, _spoil_lines(_RS20, "1:15:G:T\trs25,rs20,rs21\trs25"), _NOT_LEAST),
+        (dbsnp.DISPUTES, _spoil_lines(_RS20, "1:15:G:T\trs19,rs20\trs19"), "rs19, but .* rs20"),
+        (dbsnp.DISPUTES, _spoil_lines("", "1:4:C:G\trs7,rs8\trs7"), "1:4:C:G .*rs7, but .* none"),
     ],
 )
 def test_a_table_its_lookup_would_misread_refuses_to_open(
     tmp_path: Path, vcf: Path, genome_path: Path, name: str, spoil, message: str
 ) -> None:
     path = _derived_table(tmp_path, vcf, genome_path)
-    DbsnpRsids(path)  # it opens as derived
-    original = np.load(path / name)
-    spoiled = spoil(original)
-    assert len(original) > 1
-    assert (spoiled.dtype, spoiled.shape) != (original.dtype, original.shape) or not (
-        np.array_equal(spoiled, original)
-    )
-    np.save(path / name, spoiled)
+    asked = ["1:15:G:T", "1:13:AC:A", "1:4:C:G"]
+    found = DbsnpRsids(path).lookup(asked)  # it opens and reads as derived
+    assert found.rsid.tolist() == [20, 50, 0] and found.disputed.tolist() == [True, True, False]
+    if name == dbsnp.DISPUTES:
+        with gzip.open(path / name, "rt") as stream:
+            lines = stream.read().splitlines()
+        with gzip.open(path / name, "wt") as stream:
+            stream.write("".join(f"{line}\n" for line in spoil(lines)))
+    elif name == dbsnp.PROVENANCE:
+        spoilt = spoil(json.loads((path / name).read_text()))
+        (path / name).write_text(json.dumps(spoilt))
+    else:
+        original = np.load(path / name)
+        spoiled = spoil(original)
+        assert len(original) > 1
+        assert (spoiled.dtype, spoiled.shape) != (original.dtype, original.shape) or not (
+            np.array_equal(spoiled, original)
+        )
+        np.save(path / name, spoiled)
     with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=message):
-        DbsnpRsids(path)
-
-
-@pytest.mark.parametrize(
-    ("line", "message"),
-    [
-        ("1:15:G:T\trs20,rs21,rs25", "does not name the lowest"),  # a v3 table's line
-        ("1:15:G:T\trs20,rs21,rs25\trs21", "does not name the lowest"),
-    ],
-    ids=["no-chosen-rsid", "not-the-lowest"],
-)
-def test_a_dispute_not_named_by_its_lowest_rsid_refuses_to_open(
-    tmp_path: Path, vcf: Path, genome_path: Path, line: str, message: str
-) -> None:
-    path = _derived_table(tmp_path, vcf, genome_path)
-    with gzip.open(path / dbsnp.DISPUTES, "rt") as stream:
-        listed = stream.read().splitlines()
-    assert "1:15:G:T\trs20,rs21,rs25\trs20" in listed
-    with gzip.open(path / dbsnp.DISPUTES, "wt") as stream:
-        stream.write("".join(f"{x if not x.startswith('1:15:G:T') else line}\n" for x in listed))
-    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=message):
-        DbsnpRsids(path)
-
-
-def test_a_disputed_cpra_the_table_does_not_name_is_refused_at_lookup(
-    tmp_path: Path, vcf: Path, genome_path: Path
-) -> None:
-    path = _derived_table(tmp_path, vcf, genome_path)
-    assert not DbsnpRsids(path).lookup(["1:4:C:G"]).named[0]
-    with gzip.open(path / dbsnp.DISPUTES, "at") as stream:
-        stream.write("1:4:C:G\trs7,rs8\trs7\n")
-    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match="1:4:C:G is listed disputed"):
-        DbsnpRsids(path).lookup(["1:4:C:G"])
+        DbsnpRsids(path).lookup(asked)
 
 
 def test_a_site_whose_alleles_are_out_of_order_refuses_to_open(

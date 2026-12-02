@@ -705,7 +705,7 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
     assert RSID_INTEGER_FILENAMES <= {path.name for path in dest.iterdir()}
     assert "dbsnp" not in dense["provenance"]
     provenance = root["provenance"]["dbsnp"]
-    assert provenance["variants"] == {"named": 4, "disputed": 0, "absent": 4}
+    assert provenance["variants"] == {"named": 4, "disputed": 1, "absent": 4}
     assert provenance["aliases"] == 3
     with open_release(src).query() as source_query:
         assert source_query.variants(["rs16"]) == {}

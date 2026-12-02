@@ -138,7 +138,7 @@ def test_a_ragged_ssf_build_stamps_0_4_0_and_uses_dbsnp_names(ragged: Path, geno
     assert not {n for n in names if "alid" in n}
     assert names.isdisjoint({"variant_rsid_bytes.npy", "variant_rsid_rows.npy"})
     assert manifest["provenance"]["dbsnp"]["variants"] == {
-        "named": 4, "absent": 5, "disputed": 0,
+        "named": 4, "absent": 5, "disputed": 1,
     }
     with open_release(ragged).query() as query:
         names_by_cpra = {
