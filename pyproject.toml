@@ -321,7 +321,7 @@ opengwasdb = { path = ".", editable = true }
 # Test Panel's fixtures and every Genotype Store test need.
 # TEMPORARY (epic #526): by rev, the #538 reader commit, until ogquery publishes it (#525's
 # precedent, e760b0da).
-ogquery = { git = "https://github.com/opengwas/ogquery.git", rev = "bb2331154f0157031beabb419d62de64b02cab0e", extras = ["genotype"] }
+ogquery = { git = "https://github.com/opengwas/ogquery.git", rev = "1761c4fa00d272214a6f28b7305342f045495e4b", extras = ["genotype"] }
 
 [tool.pixi.dependencies]
 # zarr 3.4 requires python >=3.12 and numpy >=2 (#244); ogquery, the Store
