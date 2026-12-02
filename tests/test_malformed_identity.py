@@ -133,15 +133,3 @@ def test_a_besd_build_logs_each_probe_s_row_at_a_malformed_esi_row(tmp_path: Pat
     assert _alids(store) == ["1:1000:A:G"]
 
 
-def _truncated_ssf(tmp_path: Path) -> SourceReader:
-    path = tmp_path / "trait_a.tsv"
-    path.write_text(
-        "chromosome\tbase_pair_location\teffect_allele\tother_allele\tbeta\tstandard_error\n"
-        "1\t1000\tG\tA\t1.0\t0.5\n"
-        "1\t2000\tG\n"
-        "1\t3000\n",
-        encoding="utf-8",
-    )
-    return GwasSsfReader(path)
-
-

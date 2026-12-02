@@ -92,11 +92,6 @@ def sources(built: dict[str, Path], tmp_path_factory: pytest.TempPathFactory) ->
 
 
 
-def _version(directory: Path) -> str:
-    return json.loads((directory / "manifest.json").read_text(encoding="utf-8"))["format_version"]
-
-
-
 def _files(release: Path) -> dict[str, str]:
     """Every file under `release`, by its relative path, as a sha256 of its bytes."""
     return {

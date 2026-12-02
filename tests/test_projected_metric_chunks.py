@@ -122,20 +122,3 @@ def test_z_score_parity_without_a_sample_size_column(tmp_path: Path) -> None:
 # ── shared fixture rows: imported by `test_column_map_reader` ──────────────
 
 
-def _ordinary_rows() -> list[list[str]]:
-    """Normalisation, orientation, missing values and dropped rows, each with
-    its harmoniser code (`hm_code`)."""
-    return [
-        ["1", "100", "A", "G", "0.2", "0.1", "0.05", "10"],
-        ["chr2", "200", "C", "G", "0.3", "NA", "0.08", "10"],  # palindromic, se absent
-        ["3", "300", "a", "c", "0.4", "0.2", "0.03", "10"],  # lower case, flipped identity
-        ["4", "400", "AT", "A", "0.5", "0.3", "0.04", "11"],  # declared insertion
-        ["4", "450", "A", "AT", "0.5", "0.3", "0.04", "11"],  # declared deletion, ref first
-        ["4", "460", "AT", "A", "0.5", "0.3", "0.04", "12"],  # an undeclared indel: dropped
-        ["5", "500", "G", "G", ".", "", "inf", "10"],  # identical alleles: dropped
-        ["6", "0", "A", "C", "0.1", "0.1", "0.1", "10"],  # non-positive position: dropped
-        ["X", "600", "T", "A", "0.6", "0.1", "0.02", "10"],
-        ["7", "700", "N", "A", "0.1", "0.1", "0.1", "10"],  # invalid allele: dropped
-        ["8", "800", "A", "C", "nan", "0.1", "0.0", "10"],
-        ["8", "800", "A", "C", "0.25", "0.1", "0.0", "10"],  # duplicate ALID
-    ]
