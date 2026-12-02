@@ -52,6 +52,8 @@ build's (False) refuses version 2 (`UnsupportedReferenceVersion`). A
 from __future__ import annotations
 
 import gzip
+import hashlib
+import io
 import itertools
 import json
 import logging
@@ -469,53 +471,50 @@ def write_variant_reference(
     identities already formed from a declared reference; this is not a way to
     upgrade a legacy sorted list whose orientation has been lost.
     """
-    if plain_list:
-        _write_plain_list(Path(path), alids, source_lookup, reoriented, cpras, window_size_mb)
-        return
-    _require_routed(reoriented, source_lookup)
-    keys_by_alid = _source_keys_by_alid(source_lookup)
-    reoriented_by_alid = _source_keys_by_alid(
-        {key: source_lookup[key] for key in reoriented}
-    )
+    out = Path(path)
+    _require_writable(source_lookup, reoriented, cpras, plain_list)
     rsids = rsid_by_alid or {}
     # Ordered before the file is opened, so an ALID that cannot be placed in a
     # window leaves no partial artifact behind.
-    out = Path(path)
     if cpras:
         _require_cpra_artifact(out, alids, rsids)
     ordered = list(_in_windowed_order(alids, window_size_bp(window_size_mb)))
+    header, encode = _row_encoding(source_lookup, reoriented, rsids, cpras, plain_list)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(out, "wt", encoding="utf-8") as handle:
-        handle.write(CPRA_ARTIFACT_HEADER if cpras else ARTIFACT_HEADER)
-        for alid in ordered:
-            handle.write(
-                artifact_line(
-                    alid,
-                    keys_by_alid.get(alid, ()),
-                    rsids.get(alid, ""),
-                    reoriented_by_alid.get(alid, ()),
-                    cpras=cpras,
-                )
-            )
-
-
-def _write_plain_list(
-    out: Path, cpras_: Sequence[str], source_lookup: Mapping[SourceKey, str],
-    reoriented: Collection[SourceKey], cpras: bool, window_size_mb: float,
-) -> None:
-    """Version 2's plain list: `CPRA_MARKER`, then each CPRA in windowed genomic order."""
-    if not cpras:
-        raise ValueError("a plain list is version 2's form: pass cpras=True")
-    if source_lookup or reoriented:
-        raise ValueError("a plain list carries no routing: source_lookup and reoriented are empty")
-    _require_cpra_artifact(out, cpras_, {})
-    ordered = list(_in_windowed_order(cpras_, window_size_bp(window_size_mb)))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    # No filename and mtime 0 in the gzip header: the same keys give the same bytes, whatever
+    # No filename and mtime 0 in the gzip header: the same rows give the same bytes, whatever
     # the file is called, so its digest identifies it.
     with out.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
-        gz.write(CPRA_MARKER.encode("utf-8"))
-        gz.write("".join(f"{cpra}\n" for cpra in ordered).encode("utf-8"))
+        with io.TextIOWrapper(gz, encoding="utf-8", newline="") as handle:
+            handle.write(header)
+            handle.writelines(encode(alid) for alid in ordered)
+
+
+def _require_writable(
+    source_lookup: Mapping[SourceKey, str], reoriented: Collection[SourceKey],
+    cpras: bool, plain_list: bool,
+) -> None:
+    if not plain_list:
+        _require_routed(reoriented, source_lookup)
+    elif not cpras:
+        raise ValueError("a plain list is version 2's form: pass cpras=True")
+    elif source_lookup or reoriented:
+        raise ValueError("a plain list carries no routing: source_lookup and reoriented are empty")
+
+
+def _row_encoding(
+    source_lookup: Mapping[SourceKey, str], reoriented: Collection[SourceKey],
+    rsids: Mapping[str, str], cpras: bool, plain_list: bool,
+) -> tuple[str, Callable[[str], str]]:
+    """The preamble and the row of each ALID for a format: version 2's plain list (the key
+    alone), or the artifact of version 1 or 2."""
+    if plain_list:
+        return CPRA_MARKER, lambda alid: alid + "\n"
+    keys_by_alid = _source_keys_by_alid(source_lookup)
+    reoriented_by_alid = _source_keys_by_alid({key: source_lookup[key] for key in reoriented})
+    return (CPRA_ARTIFACT_HEADER if cpras else ARTIFACT_HEADER), lambda alid: artifact_line(
+        alid, keys_by_alid.get(alid, ()), rsids.get(alid, ""), reoriented_by_alid.get(alid, ()),
+        cpras=cpras,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -581,7 +580,7 @@ def convert_variant_reference(
             staged.discard()
     return ConversionReport(
         spelt.read, counts["kept"], spelt.respelt, spelt.merged, counts["refused_by_reason"],
-        counts["per_chromosome"], *finals,
+        counts["per_chromosome"], output=finals[0], dispositions=finals[2], provenance=finals[1],
     )
 
 
@@ -593,6 +592,9 @@ def _stage_and_publish(
     from ogquery.genome import sidecar_path
 
     out, record_path, ledger = finals
+    staged.listing = staged.stage(".gz")
+    staged.provenance = staged.stage(".json")
+    staged.dispositions = staged.stage(".tsv")
     staged.dispositions.write_text(
         "disposition\tkey\tcpra\treason\tother_key\n" + "".join(sorted(spelt.rows)),
         encoding="utf-8",
@@ -611,8 +613,9 @@ def _stage_and_publish(
     digest = json.loads(sidecar_path(genome_path).read_text())["sequence_digest"]
     record = _conversion_record(src, out, staged.listing, genome_path, digest, counts, started)
     staged.provenance.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    # The list last: its presence means the set is complete.
     _publish_staged(
-        [(staged.listing, out), (staged.provenance, record_path), (staged.dispositions, ledger)]
+        [(staged.provenance, record_path), (staged.dispositions, ledger), (staged.listing, out)]
     )
 
 
@@ -644,15 +647,19 @@ class _Spelt:
 
 
 class _Staged:
-    """The conversion's three files under unique temporary names beside the output."""
+    """The conversion's files under unique temporary names beside the output, each made
+    inside the caller's try so `discard` removes every one a later failure leaves."""
 
     def __init__(self, directory: Path) -> None:
-        self.paths = []
-        for suffix in (".gz", ".json", ".tsv"):
-            handle, name = tempfile.mkstemp(dir=directory, prefix=".convert-", suffix=suffix)
-            os.close(handle)
-            self.paths.append(Path(name))
-        self.listing, self.provenance, self.dispositions = self.paths
+        self.directory = directory
+        self.paths: list[Path] = []
+        self.listing = self.provenance = self.dispositions = directory
+
+    def stage(self, suffix: str) -> Path:
+        handle, name = tempfile.mkstemp(dir=self.directory, prefix=".convert-", suffix=suffix)
+        os.close(handle)
+        self.paths.append(Path(name))
+        return self.paths[-1]
 
     def discard(self) -> None:
         for path in self.paths:
@@ -693,6 +700,7 @@ def _spell_version_1_keys(source: Path, genome: ByteGenome) -> _Spelt:
     """Spell each key of ``source`` as a CPRA: the first key to give a CPRA keeps it, and a
     repeated key, or one that gives an earlier key's CPRA, is merged and listed."""
     spelt = _Spelt({}, Counter(), [])
+    merged_keys: set[str] = set()
     for key in iter_reference_alids(source):
         spelt.read += 1
         cpra, reason = _spell(key, genome)
@@ -706,9 +714,20 @@ def _spell_version_1_keys(source: Path, genome: ByteGenome) -> _Spelt:
             spelt.first_key[cpra] = key
             continue
         spelt.merged += 1
-        reason = "duplicate_key" if earlier == key else "multiple_keys_one_cpra"
+        repeated = earlier == key or key in merged_keys
+        merged_keys.add(key)
+        reason = "duplicate_key" if repeated else "multiple_keys_one_cpra"
         spelt.rows.append(f"merged\t{key}\t{cpra}\t{reason}\t{earlier}\n")
     return spelt
+
+
+def _content_sha256(path: Path) -> str:
+    """The SHA-256 of a gzip file's decompressed text, which its header does not touch."""
+    digest = hashlib.sha256()
+    with gzip.open(path, "rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _check_staged_list(staged: Path, kept: int, genome: ByteGenome, out: Path) -> None:
@@ -726,12 +745,16 @@ def _conversion_record(
 ) -> dict[str, object]:
     from importlib.metadata import version as package_version
 
+    from opengwasdb.build.resolve_manifest import _get_git_hash  # private: ADR 0045's one owner
+
     return {
         "command": "convert-variant-reference",
         "input": {"path": str(src), "bytes": src.stat().st_size,
                   "sha256": compute_file_sha256(src)},
         "output": {"path": str(out), "bytes": staged.stat().st_size,
-                   "sha256": compute_file_sha256(staged)},
+                   "sha256": compute_file_sha256(staged),
+                   "content_sha256": _content_sha256(staged)},
+        "engine_commit": _get_git_hash(),
         "byte_genome": {"path": str(genome_path), "sequence_digest": sequence_digest},
         "counts": counts,
         "versions": {"opengwasdb": package_version("opengwasdb"),

@@ -7,8 +7,12 @@ refused, naming its row.
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
@@ -134,6 +138,7 @@ _V1_KEYS = (
     "1:100003:G:GA\n"  # an insertion declaring REF G where the genome has T
     "1:100002:A:G\n"  # a repeated row
     "2:100002:A:G\n"  # a contig the genome does not hold
+    "1:100007:AA:A\n"  # a repeat of a spelling that already merged
 )
 
 
@@ -151,10 +156,14 @@ def test_a_version_1_reference_converts_to_a_version_2_list_that_reads_back(
     reference = read_variant_reference(out, cpras=True)
     assert reference.version == 2
     assert reference.alids == ["1:100002:A:G", "1:100003:T:C", "1:100004:CA:C"]
-    assert (report.read, report.kept, report.respelt, report.merged) == (8, 3, 2, 2)
+    assert (report.read, report.kept, report.respelt, report.merged) == (9, 3, 3, 3)
     assert report.refused == {"allele_not_reference": 1, "contig_not_held": 1, "ref_mismatch": 1}
     assert report.per_chromosome == {"1": 3}
     assert source.read_text().startswith(REFERENCE_FIRST_MARKER)  # the input is untouched
+    assert report.dispositions.read_text().startswith("disposition\tkey\t")
+    assert "peak_rss_kib" in json.loads(report.provenance.read_text())
+    header = out.read_bytes()[:10]
+    assert header[3] == 0 and header[4:8] == b"\0\0\0\0"  # no filename flag, mtime 0
     # The same keys give the same bytes under another name and directory: the gzip header
     # carries neither the file's name nor a time.
     again = convert_variant_reference(source, tmp_path / "other" / "x.gz", byte_genome=_genome)
@@ -172,6 +181,7 @@ def test_a_merge_and_each_refusal_is_listed_never_lost(tmp_path: Path) -> None:
     assert rows[0] == "disposition\tkey\tcpra\treason\tother_key"
     assert sorted(rows[1:]) == [
         "merged\t1:100002:A:G\t1:100002:A:G\tduplicate_key\t1:100002:A:G",
+        "merged\t1:100007:AA:A\t1:100004:CA:C\tduplicate_key\t1:100004:CA:C",
         "merged\t1:100007:AA:A\t1:100004:CA:C\tmultiple_keys_one_cpra\t1:100004:CA:C",
         "refused\t1:100003:G:GA\t\tref_mismatch\t",
         "refused\t1:100009:A:T\t\tallele_not_reference\t",
@@ -188,11 +198,16 @@ def test_the_conversion_records_its_inputs_and_counts(tmp_path: Path) -> None:
     assert len(provenance["input"]["sha256"]) == 64
     assert provenance["byte_genome"]["sequence_digest"] == sidecar["sequence_digest"]
     assert provenance["counts"] == {
-        "read": 8, "kept": 3, "respelt": 2, "merged": 2, "refused": 3,
+        "read": 9, "kept": 3, "respelt": 3, "merged": 3, "refused": 3,
         "refused_by_reason": {"allele_not_reference": 1, "contig_not_held": 1, "ref_mismatch": 1},
         "per_chromosome": {"1": 3},
     }
     assert {"opengwasdb", "ogquery"} <= set(provenance["versions"])
+    from opengwasdb.build.resolve_manifest import _get_git_hash
+
+    assert provenance["engine_commit"] == _get_git_hash() != ""
+    with gzip.open(out, "rb") as listing:
+        assert provenance["output"]["content_sha256"] == hashlib.sha256(listing.read()).hexdigest()
 
 
 def test_only_a_version_1_reference_converts(tmp_path: Path) -> None:
@@ -212,7 +227,9 @@ def test_the_convert_command_writes_the_list_and_its_sidecars(tmp_path: Path) ->
     )
     assert result.exit_code == 0, result.output
     assert read_variant_reference(out, cpras=True).alids[1] == "1:100003:T:C"
-    assert Path(str(out) + ".dispositions.tsv").is_file() and Path(str(out) + ".json").is_file()
+    summary = json.loads(result.output)
+    assert Path(summary["dispositions"]).read_text().startswith("disposition\tkey\tcpra\t")
+    assert {"counts", "versions"} <= set(json.loads(Path(summary["provenance"]).read_text()))
     again = CliRunner().invoke(
         app, ["convert-variant-reference", str(source), str(out), "--byte-genome", str(genome)]
     )
@@ -250,6 +267,19 @@ def test_a_failing_sidecar_publishes_nothing_and_an_existing_sidecar_blocks_the_
     with pytest.raises(OSError, match="disk full"):
         convert_variant_reference(source, out, byte_genome=genome)
     assert list(out_dir.iterdir()) == []  # no list, no sidecar, no temporary
+    monkeypatch.undo()
+    calls = iter(range(10))
+    real: Callable[..., tuple[int, str]] = reference.tempfile.mkstemp
+
+    def second_fails(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        if next(calls) == 1:
+            raise OSError("no inodes")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(reference.tempfile, "mkstemp", second_fails)
+    with pytest.raises(OSError, match="no inodes"):
+        convert_variant_reference(source, out, byte_genome=genome)
+    assert list(out_dir.iterdir()) == []  # the first staged file did not leak
     monkeypatch.undo()
     Path(str(out) + ".json").write_text("keep me")
     with pytest.raises(FileExistsError):
