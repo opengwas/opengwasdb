@@ -341,6 +341,7 @@ def _effective_keep(
     name, index = Path(fileset["pgen"]["path"]).name, _mask_of(fileset, masks)
     named = fileset_chromosomes(path / str(fileset["pvar"]["path"]), str(record["panel"]["id"]))
     holds: list[str] = [c for c in NON_AUTOSOMES if c in named]
+    _restricted(path, name, named, masks[index]["n"], int(record["panel"]["n"]))
     if made is None:
         _unconverted(path, name, holds, index, masks[index]["n"], int(record["panel"]["n"]))
         return
@@ -356,6 +357,17 @@ def _effective_keep(
         raise ValueError(f"{path}: {name} is read for sample mask {index}, which is not its "
                          "recorded conversion's Effective Keep (their samples_sha256 differ; "
                          "ADR 0113, decision 2)")
+
+
+def _restricted(path: Path, name: str, named: list[str], n: int, axis: int) -> None:
+    """A fileset read for fewer samples than the axis holds Y or MT alone, by every label its pvar
+    names, filtered out or not (ADR 0113, decision 3): an autosome or X read from a Y or MT
+    conversion's Effective Keep would be counted over the wrong samples (review 538c round 2)."""
+    other = sorted(set(named) - set(OWN_STORE))
+    if n != axis and other:
+        raise ValueError(f"{path}: {name} is read for {n} of the axis's {axis} samples and its "
+                         f"pvar names {', '.join(other)}: a restricted fileset holds Y or MT "
+                         "alone (ADR 0113, decision 3)")
 
 
 def _unconverted(path: Path, name: str, holds: list[str], index: int, n: int, axis: int) -> None:

@@ -22,7 +22,8 @@
   fileset that sets the axis reads its psam in its own order, Y's mask holds only the psams'
   males, MT's only samples with a call at every MT row, every X, Y or MT fileset by its pinned
   pvar's chromosomes (a whole-axis one, and one whose every variant was filtered out, too) has
-  a recorded conversion of its own chromosome whose Effective Keep is its mask's digest, and
+  a recorded conversion of its own chromosome whose Effective Keep is its mask's digest, a
+  masked fileset whose pinned pvar names any autosome or X is refused, and
   each chromosome's males and females are its mask's by the psams' SEX (null exactly when one
   of its samples' sex is unknown); mask indexes, counts, a chromosome's males and females and
   its floors must be whole numbers, indexes in range. A Genotype Store build reading an X, Y or

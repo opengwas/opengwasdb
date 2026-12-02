@@ -91,6 +91,9 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    same up-front read refuses a fileset holding Y, masked or read for the whole axis, whose
    samples are not all males by the psams' SEX. The autosomes, whose windows the PC Check scans,
    and X keep every sample. A fileset of every kept sample sets the axis, and a build with none is refused.
+   Validation holds a built Store to the same rule, by the labels of each fileset's pinned pvar:
+   a masked fileset naming any autosome or X is a `genotypes.masks` finding (review 538c
+   round 2).
 
 4. **Each mask has its own covariate basis.** The covariates are the Store's: the intercept and
    the PCs the PC Check chose on the autosomes (ADR 0109, D5), restricted to the mask's rows,

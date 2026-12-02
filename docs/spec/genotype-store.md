@@ -138,7 +138,9 @@ Keep), and a masked fileset with none is refused; each chromosome's `males` and 
 its mask's samples' counts by the psams' SEX, both null exactly when one of them has no known
 sex; the
 store records exactly its variant table's chromosomes, each with its mask's n, t_far = t_far(n,
-k) and both floors from it; only Y and MT are read from fewer samples, Y from no female; the
+k) and both floors from it; only Y and MT are read from fewer samples (a fileset read for
+fewer whose pinned pvar names an autosome or X is refused, filtered out or not), Y from no
+female; the
 fileset that sets the axis reads its psam in its own order; each fileset's psam IIDs, as it
 selects and orders them, are the axis's at its mask's positions; every row of a chromosome is
 in a fileset of that chromosome's mask; and, against the sources rather than the record, Y's

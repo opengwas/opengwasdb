@@ -25,6 +25,7 @@ build before #538 (review 538b).
 from __future__ import annotations
 
 import importlib
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -719,6 +720,29 @@ def test_a_fileset_s_subset_or_order_index_outside_its_range_fails_validation_an
     with pytest.raises(InputError, match=rf"y\.pgen.*{field}"):
         with open_ld_store(copy):
             pass
+
+
+@pytest.mark.parametrize("label", ["22", "X"])
+def test_a_restricted_fileset_holding_an_autosome_or_x_fails_validation(
+    one: Path, tmp_path: Path, label: str
+) -> None:
+    """A fileset read for fewer samples than the axis holds Y or MT alone, by every label its
+    pvar names, filtered out or not (ADR 0113 decision 3; review 538c round 2): Y's 386-sample
+    fileset with one record relabelled 22, or X, is refused by name. Its pvar is pinned, so the
+    edit also fails `genotypes.inputs`; this is `genotypes.masks`' own finding."""
+    copy, root, held = private_sidecar_copy(one, tmp_path)
+    y = next(f for f in held["filesets"] if f["pgen"]["path"].endswith("y.pgen"))
+    assert held["sample_masks"][y["mask"]]["n"] == 386 < held["panel"]["n"]
+    pvar = (copy / y["pvar"]["path"]).resolve()
+    lines = pvar.read_text().splitlines()
+    assert lines[1].startswith("Y\t")
+    lines[1] = label + lines[1][1:]
+    edited = tmp_path / "y.pvar"
+    edited.write_text("\n".join(lines) + "\n")
+    y["pvar"]["path"] = os.path.relpath(edited, copy)
+    root.attrs["genotype_store"] = held
+    findings = opengwasdb.ld.validate(copy)["genotypes.masks"]
+    assert any("y.pgen" in f.message and label in f.message for f in findings), findings
 
 
 @pytest.mark.parametrize("swap", ["relabelled MT", "an X drop record"])
