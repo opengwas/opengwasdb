@@ -491,6 +491,11 @@ def test_a_table_its_lookup_would_misread_refuses_to_open(
         np.save(path / name, spoiled)
     with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=message):
         DbsnpRsids(path).lookup(asked)
+    # Asked the other way, where dbSNP places an rsid, as #543's check asks: a dispute
+    # places its rsids at its CPRA only where the table names that CPRA by the chosen one,
+    # so it is refused here too, never read as placing rs7 at a CPRA the table lacks.
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=message):
+        DbsnpRsids(path).placements([7, 8, 19, 20, 21, 25, 99])
 
 
 # --- #536: verify once at derivation, check the recorded identity on each open ----------

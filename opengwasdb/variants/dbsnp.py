@@ -1174,8 +1174,13 @@ class DbsnpRsids:
         return read
 
     def _listed_places(self) -> dict[int, set[Placement]]:
-        """Each rsid `disputes.tsv.gz` lists, and the places of the CPRAs it lists it at."""
+        """Each rsid `disputes.tsv.gz` lists, and the places of the CPRAs it lists it at.
+        A dispute names an rsid at a CPRA the table names by it (ADR 0110 §1), so every
+        disputed CPRA is first looked up, as `lookup` checks one it is asked for: a table
+        that does not name one by its chosen rsid, or names it by none, is refused, never
+        read as placing a listed rsid where the table holds nothing (#543)."""
         if self._listed_by_rsid is None:
+            self.lookup(list(self._listed))
             by_rsid: dict[int, set[Placement]] = defaultdict(set)
             for cpra, names in self._listed.items():
                 code, position, _ref, _alt = split_cpra(cpra)
