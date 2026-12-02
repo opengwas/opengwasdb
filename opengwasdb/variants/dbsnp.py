@@ -896,6 +896,7 @@ class DbsnpRsids:
         if recheck or not self.verified:
             self._check_order()
         self.disputes, self._listed = self._read_disputes()
+        self._listed_by_rsid: dict[int, set[Placement]] | None = None
 
     def _check_format(self) -> None:
         """Refuse a table of another format, or of a version other than the integer
@@ -1075,6 +1076,132 @@ class DbsnpRsids:
         """Every rsid `disputes.tsv.gz` lists at ``cpra``, the one chosen and those dropped
         there (ADR 0110 §1); none where dbSNP does not dispute it."""
         return self._listed.get(cpra, frozenset())
+
+    def placements(self, rsids: Iterable[int]) -> dict[int, frozenset[Placement]]:
+        """Where dbSNP places each of ``rsids``, as the (contig code, position) of each CPRA
+        the table names by it, and of each CPRA `disputes.tsv.gz` lists it at: a name dropped
+        at a disputed CPRA is still dbSNP's for it (ADR 0110 §1). An rsid the table places
+        nowhere has none. The table is keyed by CPRA, so this reads every rsid it holds
+        once (`_rows_naming`): ask for every rsid wanted in one call."""
+        wanted = np.unique(np.fromiter(rsids, dtype=np.int64)).astype(RSID_DTYPE)
+        found: dict[int, set[Placement]] = {int(rsid): set() for rsid in wanted.tolist()}
+        if not len(wanted):
+            return {}
+        rows = _rows_naming(self.snv_rsid, wanted)
+        keys = np.asarray(self.snv_key[rows])
+        _add_placements(
+            found, np.asarray(self.snv_rsid[rows]), keys >> np.uint64(36),
+            (keys >> np.uint64(4)) & np.uint64(0xFFFFFFFF),
+        )
+        rows = _rows_naming(self.other_rsid, wanted)
+        sites = np.asarray(self.other_site[rows])
+        _add_placements(
+            found, np.asarray(self.other_rsid[rows]), sites >> np.uint64(POSITION_BITS),
+            sites & np.uint64(0xFFFFFFFF),
+        )
+        for rsid, places in self._listed_places().items():
+            if rsid in found:
+                found[rsid] |= places
+        return {rsid: frozenset(places) for rsid, places in found.items()}
+
+    def nearest_placements(
+        self,
+        rsids: Sequence[int],
+        chromosomes: Sequence[str],
+        positions: Sequence[int],
+        *,
+        known: dict[int, frozenset[Placement]] | None = None,
+    ) -> NearestPlacements:
+        """For each ``rsids[i]``, whether dbSNP places it anywhere, and how far its nearest
+        placement on ``chromosomes[i]`` (a CPRA's contig label) is from ``positions[i]``
+        (`placements`). A merged-away rsid is followed to its current one, and placed where
+        either is. ``known`` holds placements already read, and is given those this call
+        reads, so a caller asking again reads the table only for rsids it has not asked."""
+        if not len(rsids) == len(chromosomes) == len(positions):
+            raise ValueError("each rsid needs its own chromosome and position")
+        numbers = [int(rsid) for rsid in rsids]
+        merged = self.merged_into(numbers)
+        held_already = {} if known is None else known
+        missing = ({*numbers, *merged.values()}) - held_already.keys()
+        if missing:
+            held_already.update(self.placements(missing))
+        held = np.zeros(len(numbers), dtype=bool)
+        distance = np.full(len(numbers), -1, dtype=np.int64)
+        for i, (rsid, label, position) in enumerate(
+            zip(numbers, chromosomes, positions, strict=True)
+        ):
+            code = CODE_OF_LABEL.get(label)
+            if code is None:
+                raise DbsnpError(f"{label!r} is not a primary CPRA contig label")
+            places = held_already[rsid] | held_already.get(merged.get(rsid, -1), frozenset())
+            held[i] = bool(places)
+            on_contig = [abs(at - int(position)) for on, at in places if on == code]
+            if on_contig:
+                distance[i] = min(on_contig)
+        return NearestPlacements(held, distance)
+
+    def _listed_places(self) -> dict[int, set[Placement]]:
+        """Each rsid `disputes.tsv.gz` lists, and the places of the CPRAs it lists it at."""
+        if self._listed_by_rsid is None:
+            by_rsid: dict[int, set[Placement]] = defaultdict(set)
+            for cpra, names in self._listed.items():
+                code, position, _ref, _alt = split_cpra(cpra)
+                for rsid in names:
+                    by_rsid[rsid].add((code, position))
+            self._listed_by_rsid = dict(by_rsid)
+        return self._listed_by_rsid
+
+
+#: Where dbSNP places an rsid: a CPRA's contig code (`CODE_OF_LABEL`) and position.
+Placement = tuple[int, int]
+
+#: How many of a table's rsids `_rows_naming` reads at a time: 64 MB of uint32.
+_SCAN_CHUNK: Final = 1 << 24
+#: The low bits of an rsid `_rows_naming` filters on first, through a table of 2**bits
+#: flags that fits a core's cache; a value whose flag is set is then searched for.
+_SCAN_BUCKET_BITS: Final = 22
+
+
+@dataclass(frozen=True)
+class NearestPlacements:
+    """`DbsnpRsids.nearest_placements`' answer: ``held[i]``, whether dbSNP places the i-th
+    rsid (or the rsid it was merged into) anywhere, and ``distance[i]``, in bases, from the
+    asked position to its nearest placement on the asked contig, -1 where none is on it."""
+
+    held: npt.NDArray[np.bool_]
+    distance: npt.NDArray[np.int64]
+
+
+def _rows_naming(
+    values: npt.NDArray[np.uint32], wanted: npt.NDArray[np.uint32]
+) -> npt.NDArray[np.intp]:
+    """The rows of ``values`` (a table's rsid column) holding any of ``wanted`` (sorted),
+    in row order: each chunk is filtered by its values' low bits, and only the values that
+    pass are searched for."""
+    mask = (1 << _SCAN_BUCKET_BITS) - 1
+    flags = np.zeros(1 << _SCAN_BUCKET_BITS, dtype=bool)
+    flags[wanted & mask] = True
+    hits: list[npt.NDArray[np.intp]] = []
+    for start in range(0, len(values), _SCAN_CHUNK):
+        chunk = np.asarray(values[start : start + _SCAN_CHUNK])
+        maybe = np.flatnonzero(flags[chunk & mask])
+        if len(maybe):
+            candidates = chunk[maybe]
+            at = np.minimum(np.searchsorted(wanted, candidates), len(wanted) - 1)
+            hits.append(start + maybe[wanted[at] == candidates])
+    return np.concatenate(hits) if hits else np.zeros(0, dtype=np.intp)
+
+
+def _add_placements(
+    found: dict[int, set[Placement]],
+    rsids: npt.NDArray[np.uint32],
+    codes: npt.NDArray[np.uint64],
+    positions: npt.NDArray[np.uint64],
+) -> None:
+    for rsid, code, position in zip(
+        rsids.tolist(), codes.tolist(), positions.tolist(), strict=True
+    ):
+        found[rsid].add((code, position))
 
 
 def _dispute_line(fields: list[str]) -> tuple[int, frozenset[int]] | None:

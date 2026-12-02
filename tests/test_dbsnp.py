@@ -1036,3 +1036,55 @@ def test_a_dispute_is_spelt_by_format_cpra(
     table = dbsnp.derive_contig("1", [_line(r) for r in RECORDS_1], genome)
     assert {line.split("\t")[0] for line in table.disputes} == set(DISPUTED)
     assert {("1", 15, "G", "T"), ("1", 13, "AC", "A")} <= set(spelt)
+
+
+# --- where dbSNP places an rsid (#543) ----------------------------------------------------
+
+#: Where the fixture's table places each rsid, as (contig code, position), from the records
+#: above: the CPRAs it names by the rsid, and those a dispute lists it at (ADR 0110 §1).
+PLACED = {
+    10: {(1, 3)},  # 1:3:G:A and 1:3:G:C
+    41: {(1, 3)},  # an indel, in the table of other CPRAs
+    21: {(1, 4), (1, 15)},  # names 1:4:C:A; dropped at 1:15:G:T, which still places it
+    25: {(1, 15)},  # dropped at 1:15:G:T and named nowhere: placed by the dispute alone
+    51: {(1, 13), (1, 20)},  # loses 1:13:AC:A to rs50, wins 1:20:A:G
+    80: {(2, 2)},
+    70: set(),  # its record is on a contig that is not primary
+    99999: set(),  # never in the VCF
+    1200: set(),  # merged into rs99999, which names nothing, so the table keeps no merge
+}
+
+
+@pytest.mark.parametrize("chunk, bucket_bits", [(1 << 24, 22), (2, 1)])
+def test_an_rsid_is_placed_at_every_cpra_the_table_names_by_it_or_lists_it_at(
+    tmp_path: Path, vcf: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch,
+    chunk: int, bucket_bits: int,
+) -> None:
+    """The second case scans two rsids at a time through a one-bit filter, so every value
+    passes the filter and chunks end mid-contig: the answer is the same."""
+    table = DbsnpRsids(
+        _derive(vcf, _write_merged(tmp_path / "m.json.bz2"), genome_path, tmp_path / "d").path
+    )
+    assert int(table.lookup(["1:15:G:T"]).rsid[0]) == 20 and 21 in table.listed_at("1:15:G:T")
+    monkeypatch.setattr(dbsnp, "_SCAN_CHUNK", chunk)
+    monkeypatch.setattr(dbsnp, "_SCAN_BUCKET_BITS", bucket_bits)
+    found = table.placements(PLACED)
+    assert {rsid: set(places) for rsid, places in found.items()} == PLACED
+
+
+def test_the_nearest_placement_follows_a_merge_and_says_where_none_is_on_the_contig(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    """rs100 was merged (through rs200) into rs11, which names 1:4:C:T; rs1200 into rs99999,
+    which names nothing, so the table holds no merge of it; rs80 is on chr2 alone."""
+    table = DbsnpRsids(
+        _derive(vcf, _write_merged(tmp_path / "m.json.bz2"), genome_path, tmp_path / "d").path
+    )
+    assert table.merged_into([100, 1200]) == {100: 11}
+    asked = [(21, "1", 12), (21, "1", 4), (100, "1", 10), (80, "1", 2), (80, "2", 9),
+             (1200, "1", 4), (99999, "1", 4), (25, "1", 1)]
+    near = table.nearest_placements(
+        [r for r, _, _ in asked], [c for _, c, _ in asked], [p for _, _, p in asked]
+    )
+    assert near.held.tolist() == [True, True, True, True, True, False, False, True]
+    assert near.distance.tolist() == [3, 0, 6, -1, 7, -1, -1, 14]
