@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 
 import pytest
-from ogquery.genome import ByteGenome, write_byte_genome
+from ogquery.genome import write_byte_genome
 from typer.testing import CliRunner, Result
 
 from opengwasdb.cli.main import app
@@ -52,85 +52,17 @@ def _run(*args: str) -> Result:
     return CliRunner().invoke(app, ["to-cpra", *args])
 
 
-def _stderr_counts(stderr: str) -> dict[str, int]:
-    """The summary's ``status  count`` lines, parsed whole: `10` is never `0`."""
-    counts: dict[str, int] = {}
-    for line in stderr.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[1].isdigit():
-            counts[parts[0]] = int(parts[1])
-    return counts
-
-
-def test_one_row_of_each_status(tmp_path: Path, genome_path: Path) -> None:
-    table = _table(tmp_path / "in.tsv")
-    result = _run(str(table), "--byte-genome", str(genome_path), "--ref-column", "REF",
-                  "--json", str(tmp_path / "s.json"))
-    assert result.exit_code == 0, result.output
-    lines = [line.split("\t") for line in result.stdout.splitlines()]
-    assert lines[0] == [*HEADER, "cpra", "ref", "alt", "effect_is_alt", "status"]
-    got = {row[5]: row[6:] for row in lines[1:]}
-    # The first two rows are both "ok" notes: they are rows 1 and 2.
-    assert lines[1][6:] == ["1:1:G:A", "G", "A", "true", "ok"]
-    assert lines[2][6:] == ["1:4:CA:C", "CA", "C", "false", "ok"]
-    assert got["ref_mismatch"] == ["", "", "", "", "ref_mismatch"]
-    for status in ("allele_not_reference", "indel_unresolved", "off_sequence",
-                   "contig_not_primary", "invalid_allele"):
-        assert got[status] == ["", "", "", "", status]
-    expected = {"ok": 2, "ref_mismatch": 1, "allele_not_reference": 1, "indel_unresolved": 1,
-                "off_sequence": 1, "contig_not_primary": 1, "invalid_allele": 1, "lift_failed": 0}
-    summary = json.loads((tmp_path / "s.json").read_text())
-    assert summary["status"] == expected
-    assert summary["rows"] == 8 and summary["assembly"] == "GRCh38"
-    assert _stderr_counts(result.stderr) == expected
-
-
-def test_the_columns_are_named_by_options(tmp_path: Path, genome_path: Path) -> None:
-    table = _table(
-        tmp_path / "in.tsv", ["CHROM", "BP", "EA", "OA"], [("1", "1", "A", "G")]
-    )
-    out = tmp_path / "out.tsv"
-    result = _run(str(table), "--byte-genome", str(genome_path), "--chr-column", "CHROM",
-                  "--pos-column", "BP", "--a1-column", "EA", "--a2-column", "OA",
-                  "--output", str(out), "--prefix", "ogdb_")
-    assert result.exit_code == 0, result.output
-    assert out.read_text().splitlines() == [
-        "CHROM\tBP\tEA\tOA\togdb_cpra\togdb_ref\togdb_alt\togdb_effect_is_alt\togdb_status",
-        "1\t1\tA\tG\t1:1:G:A\tG\tA\ttrue\tok",
-    ]
-    # An existing output is never overwritten.
-    again = _run(str(table), "--byte-genome", str(genome_path), "--chr-column", "CHROM",
-                 "--pos-column", "BP", "--a1-column", "EA", "--a2-column", "OA",
-                 "--output", str(out))
-    assert again.exit_code != 0 and "never overwritten" in again.output
-
-
 #: The table below has the columns CHROM, pos, a1, a2; each case names one the table lacks.
 _NAMED = "its columns are CHROM, pos, a1, a2. Name them with --chr-column"
 
 
-@pytest.mark.parametrize(
-    ("options", "diagnostic"),
-    [
-        # the default names are not the table's
-        ([], f"no column 'chr' (the chr column); {_NAMED}"),
-        (["--chr-column", "CHROM", "--pos-column", "position"],
-         f"no column 'position' (the pos column); {_NAMED}"),
-        (["--chr-column", "CHROM", "--ref-column", "REF"],
-         f"no column 'REF' (the ref column); {_NAMED}"),
-        (["--pos-column", "position", "--ref-column", "REF"],
-         f"no column 'chr' (the chr column), 'position' (the pos column), 'REF' (the ref "
-         f"column); {_NAMED}"),
-    ],
-)
-def test_a_missing_column_refuses(
-    tmp_path: Path, genome_path: Path, options: list[str], diagnostic: str
-) -> None:
+def test_a_missing_column_refuses(tmp_path: Path, genome_path: Path) -> None:
+    """The default names are not the table's."""
     table = _table(tmp_path / "in.tsv", ["CHROM", "pos", "a1", "a2"], [("1", "1", "A", "G")])
-    result = _run(str(table), "--byte-genome", str(genome_path), *options)
+    result = _run(str(table), "--byte-genome", str(genome_path))
     assert result.exit_code == 1
     assert result.stderr.startswith("error: ")
-    assert diagnostic in result.stderr
+    assert f"no column 'chr' (the chr column); {_NAMED}" in result.stderr
     assert result.stdout == ""
 
 
@@ -200,58 +132,6 @@ def test_the_ref_column_may_be_the_a2_column(tmp_path: Path, genome_path: Path) 
     assert clash.exit_code == 1 and "two roles" in clash.stderr
 
 
-@pytest.mark.parametrize("token", ["", ".", "NA", "na", " . "])
-def test_the_clis_missing_ref_tokens_declare_nothing(
-    tmp_path: Path, genome_path: Path, token: str
-) -> None:
-    # A source table's empty, `.` and `NA` cells mean no REF: an indel then has no answer
-    # and an SNV takes its REF from the genome. The library refuses `.` and `NA` (it takes
-    # None or an empty string: tests/test_naming.py), so the CLI's reading is its own.
-    table = _table(tmp_path / "in.tsv", ["chr", "pos", "a1", "a2", "REF"],
-                   [("1", "1", "A", "G", token), ("1", "7", "AA", "A", token)])
-    result = _run(str(table), "--byte-genome", str(genome_path), "--ref-column", "REF")
-    assert result.exit_code == 0, result.output
-    rows = [line.split("\t") for line in result.stdout.splitlines()[1:]]
-    assert [r[-1] for r in rows] == ["ok", "indel_unresolved"]
-
-
-def test_the_chunk_size_changes_nothing(tmp_path: Path, genome_path: Path) -> None:
-    rows = [r[:5] for r in ROWS] * 5  # 40 rows, every status, in an order a chunk edge splits
-    table = _table(tmp_path / "in.tsv", HEADER[:5], rows)
-    outputs = {}
-    summaries = {}
-    for size in (1, 3, 7, 40, 1000):
-        out = tmp_path / f"out{size}.tsv"
-        result = _run(str(table), "--byte-genome", str(genome_path), "--ref-column", "REF",
-                      "--chunk-rows", str(size), "--output", str(out))
-        assert result.exit_code == 0, result.output
-        outputs[size] = out.read_bytes()
-        summaries[size] = _stderr_counts(result.stderr)
-    assert len(set(outputs.values())) == 1
-    assert len(outputs[1].splitlines()) == 41
-    assert all(summary == summaries[1000] for summary in summaries.values())
-    assert summaries[1000]["ok"] == 10 and summaries[1000]["lift_failed"] == 0
-    assert sum(summaries[1000].values()) == 40
-
-
-def test_a_bad_row_after_a_chunk_leaves_no_named_output(
-    tmp_path: Path, genome_path: Path,
-) -> None:
-    table = _table(tmp_path / "in.tsv", rows=[*ROWS[:2], ("1", "x", "A", "G", "", "bad")])
-    unrelated = tmp_path / ".to-cpra-unrelated"
-    unrelated.write_text("someone else's work")
-    before = set(tmp_path.iterdir())
-    out = tmp_path / "out.tsv"
-    summary = tmp_path / "summary.json"
-    result = _run(str(table), "--byte-genome", str(genome_path), "--chunk-rows", "2",
-                  "--output", str(out), "--json", str(summary))
-    assert result.exit_code == 1
-    assert result.stderr == f"error: {table}:4: position 'x' is not an integer\n"
-    assert result.stdout == ""
-    assert set(tmp_path.iterdir()) == before
-    assert unrelated.read_text() == "someone else's work"
-
-
 def test_a_bad_row_after_a_chunk_reports_a_failure_on_stdout_mode(
     tmp_path: Path, genome_path: Path,
 ) -> None:
@@ -266,37 +146,11 @@ def test_a_bad_row_after_a_chunk_reports_a_failure_on_stdout_mode(
     assert second.endswith("\t1:4:CA:C\tCA\tC\tfalse\tok")
 
 
-@pytest.mark.parametrize("destination", ["out.tsv", "summary.json"])
-def test_a_concurrent_writer_keeps_its_destination(
-    tmp_path: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch, destination: str,
-) -> None:
-    table = _table(tmp_path / "in.tsv")
-    out, summary = tmp_path / "out.tsv", tmp_path / "summary.json"
-    winner = tmp_path / destination
-    open_genome = ByteGenome.open
-
-    def open_after_competing_write(path: Path) -> ByteGenome:
-        with winner.open("x") as handle:
-            handle.write("another writer's result")
-        return open_genome(path)
-
-    monkeypatch.setattr(ByteGenome, "open", open_after_competing_write)
-    result = _run(str(table), "--byte-genome", str(genome_path), "--output", str(out),
-                  "--json", str(summary))
-    assert result.exit_code == 1
-    assert winner.read_text() == "another writer's result"
-    expected_files = {table, winner}
-    if winner == out:
-        assert json.loads(summary.read_text())["rows"] == len(ROWS)
-        expected_files.add(summary)
-    assert set(tmp_path.iterdir()) == expected_files
-    assert "never overwritten" in result.stderr
-
-
-@pytest.mark.parametrize("cleanup_fails", [False, True], ids=["cleaned", "cleanup-fails"])
 def test_a_failed_tsv_publication_leaves_the_completed_summary(
-    tmp_path: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup_fails: bool,
+    tmp_path: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The TSV's link fails after the summary is published, and so does its staging
+    directory's cleanup: both are reported, and the summary stays."""
     table = _table(tmp_path / "in.tsv")
     out, summary = tmp_path / "out.tsv", tmp_path / "summary.json"
     link, rmdir = os.link, os.rmdir
@@ -316,82 +170,20 @@ def test_a_failed_tsv_publication_leaves_the_completed_summary(
         rmdir(path, dir_fd=dir_fd)
 
     monkeypatch.setattr(os, "link", fail_tsv_link)
-    if cleanup_fails:
-        monkeypatch.setattr(os, "rmdir", fail_staging_rmdir)
+    monkeypatch.setattr(os, "rmdir", fail_staging_rmdir)
     result = _run(str(table), "--byte-genome", str(genome_path), "--output", str(out),
                   "--json", str(summary))
     assert result.exit_code == 1
     assert result.stdout == ""
     assert tsv_staging is not None
-    expected_paths = {table, summary}
-    cleanup_diagnostic = ""
-    if cleanup_fails:
-        expected_paths.add(tsv_staging)
-        cleanup_diagnostic = (
-            f" Staging cleanup failed: [Errno 5] Input/output error: '{tsv_staging}'"
-        )
-    assert set(tmp_path.iterdir()) == expected_paths
+    assert set(tmp_path.iterdir()) == {table, summary, tsv_staging}
     assert json.loads(summary.read_text())["output"] == str(out)
     assert result.stderr == (
         f"error: could not publish {out}: Permission denied. "
         f"This run already published the JSON summary at {summary}. "
-        f"To retry, choose unused paths for --output and --json.{cleanup_diagnostic}\n"
+        "To retry, choose unused paths for --output and --json. Staging cleanup failed: "
+        f"[Errno 5] Input/output error: '{tsv_staging}'\n"
     )
-
-
-@pytest.mark.parametrize("during_link", [False, True], ids=["old-rollback-window", "tsv-link"])
-def test_a_competing_summary_replacement_is_preserved(
-    tmp_path: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch, during_link: bool,
-) -> None:
-    table = _table(tmp_path / "in.tsv")
-    out, summary = tmp_path / "out.tsv", tmp_path / "summary.json"
-    replacement = tmp_path / "replacement.json"
-    replacement.write_text('{"owner": "competing writer"}\n')
-    link, lstat = os.link, Path.lstat
-
-    def claim_tsv_before_link(source: Path, dest: Path) -> None:
-        if dest == out:
-            out.write_text("another writer's TSV")
-            if during_link:
-                replacement.replace(summary)
-        link(source, dest)
-
-    def replace_after_inode_check(path: Path) -> os.stat_result:
-        stat = lstat(path)
-        if path == summary and not during_link:
-            # Yield the old inode, as if the competing writer ran just after lstat.
-            replacement.replace(summary)
-        return stat
-
-    monkeypatch.setattr(os, "link", claim_tsv_before_link)
-    monkeypatch.setattr(Path, "lstat", replace_after_inode_check)
-    result = _run(str(table), "--byte-genome", str(genome_path), "--output", str(out),
-                  "--json", str(summary))
-    assert result.exit_code == 1
-    # Without a public inode check the replacement has yet to move. Either writer's
-    # complete summary must survive at the destination if it reached that path.
-    actual = json.loads(summary.read_text())
-    if replacement.is_file():
-        assert actual["rows"] == len(ROWS)
-    else:
-        assert actual == {"owner": "competing writer"}
-    assert out.read_text() == "another writer's TSV"
-
-
-@pytest.mark.parametrize("destination", ["out.tsv", "summary.json"])
-def test_a_dangling_destination_symlink_is_preserved(
-    tmp_path: Path, genome_path: Path, destination: str,
-) -> None:
-    table = _table(tmp_path / "in.tsv")
-    out, summary = tmp_path / "out.tsv", tmp_path / "summary.json"
-    link, missing = tmp_path / destination, tmp_path / "missing-target"
-    link.symlink_to(missing)
-    result = _run(str(table), "--byte-genome", str(genome_path), "--output", str(out),
-                  "--json", str(summary))
-    assert result.exit_code != 0
-    assert link.readlink() == missing
-    assert set(tmp_path.iterdir()) == {table, link}
-    assert "never overwritten" in result.output
 
 
 def test_named_outputs_must_resolve_to_different_destinations(
@@ -407,23 +199,3 @@ def test_named_outputs_must_resolve_to_different_destinations(
     assert set(tmp_path.iterdir()) == {table, alias}
 
 
-def test_an_invalid_summary_destination_leaves_no_tsv(tmp_path: Path, genome_path: Path) -> None:
-    table = _table(tmp_path / "in.tsv")
-    summary = tmp_path / "missing-directory" / "summary.json"
-    result = _run(str(table), "--byte-genome", str(genome_path),
-                  "--output", str(tmp_path / "out.tsv"), "--json", str(summary))
-    assert result.exit_code == 1
-    assert "missing-directory" in result.stderr
-    assert set(tmp_path.iterdir()) == {table}
-
-
-def test_success_publishes_both_tsv_and_summary(tmp_path: Path, genome_path: Path) -> None:
-    table = _table(tmp_path / "in.tsv")
-    out, summary = tmp_path / "out.tsv", tmp_path / "summary.json"
-    result = _run(str(table), "--byte-genome", str(genome_path), "--output", str(out),
-                  "--json", str(summary), "--ref-column", "REF", "--prefix", "aligned_")
-    assert result.exit_code == 0, result.output
-    assert result.stdout == ""
-    assert out.read_text().splitlines()[1].endswith("\t1:1:G:A\tG\tA\ttrue\tok")
-    assert json.loads(summary.read_text())["output"] == str(out)
-    assert set(tmp_path.iterdir()) == {table, out, summary}

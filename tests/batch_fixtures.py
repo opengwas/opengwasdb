@@ -6,8 +6,7 @@ compared between them.
 from __future__ import annotations
 
 import json
-import logging
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -202,15 +201,6 @@ def extent(label: str, path: Path, row_by_row: int, blocks: int, undecided: int)
         f"{label} source {path}: {row_by_row} of {blocks} blocks read row by row, and "
         f"{undecided} rows of the others read from their own line"
     )
-
-
-def read_logging(
-    caplog: pytest.LogCaptureFixture, module: ModuleType, batches: Callable[[], Any]
-) -> list[str]:
-    """What ``batches()`` logs, at warning level, as it is read."""
-    with caplog.at_level(logging.WARNING, logger=module.__name__):
-        list(batches())
-    return fallbacks(caplog, module)
 
 
 def shadow_gwas_ssf(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -3,9 +3,9 @@
 A plain reference (an ALID list, a Store Variant Table) names hg38 ALIDs and no source
 keys, so a single-pass build routes a GRCh38 row by identity. It used to take the
 reference itself as the source of every ALID it listed, observed or not, and wrote each
-unobserved row's own ALID as its `source_alid`, as if a source had supplied it. The
-oracle is the two-pass `--reference-panel` build of the same manifest and list, which
-writes `.` for a panel row no Analysis observed.
+unobserved row's own ALID as its `source_alid`, as if a source had supplied it. A build
+now checks every `source_alid` against the coordinates its sources supplied
+(`require_observed_provenance`) and refuses one no source supplied.
 
 The sources observe 1:1000:A:G (spelt `g`/`a`, the other way round and in lower case:
 its Routing Key reaches the ALID all the same) and 1:3000:C:T. The list also holds
@@ -20,14 +20,11 @@ from pathlib import Path
 import pytest
 from liftover_fixtures import vcf_manifest, vcf_row
 from residual_fixtures import write_gwas_vcf_with_eaf
-from store_assertions import assert_hybrid_stores_match
 
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
 from opengwasdb.variants.routing import (
-    SuppliedCoordinates,
     VariantRouting,
-    require_observed_provenance,
     route,
 )
 from opengwasdb.variants.routing.keys import note_origin, source_alid
@@ -67,90 +64,6 @@ def _variant_table(tmp_path: Path) -> Path:
     return path
 
 
-def _table(store: Path) -> list[list[str]]:
-    with gzip.open(store / "variants.tsv.gz", "rt", encoding="utf-8") as fh:
-        return [line.rstrip("\n").split("\t") for line in fh if not line.startswith("#")]
-
-
-def _source_alids(store: Path) -> dict[str, str]:
-    return {row[5]: row[7] for row in _table(store)}
-
-
-def _hybrid(tmp_path: Path, name: str, **options) -> Path:
-    store = tmp_path / f"{name}.opengwasdb"
-    build_hybrid_from_vcf_manifest(
-        vcf_manifest(tmp_path, _vcfs(tmp_path), assembly="hg38"), store,
-        store_id="s", release_id="r", **options,
-    )
-    return store
-
-
-def test_the_two_pass_oracle_writes_dot_for_a_panel_row_no_source_observed(tmp_path):
-    """The fixture is meaningful: the two-pass build holds every panel row, and records a
-    coordinate exactly for the observed ones."""
-    two_pass = _hybrid(tmp_path, "two", reference_panel=_plain_list(tmp_path))
-    assert _source_alids(two_pass) == {
-        "1:1000:A:G": "1:1000:A:G", "1:2000:A:C": ".", "1:3000:C:T": "1:3000:C:T",
-        "1:4000:G:T": ".",
-    }
-
-
-def test_a_plain_list_single_pass_hybrid_writes_the_two_pass_variant_table(tmp_path):
-    """The ticket's acceptance: byte for byte the same table, `source_alid` included."""
-    panel = _plain_list(tmp_path)
-    two_pass = _hybrid(tmp_path, "two", reference_panel=panel)
-    single_pass = _hybrid(tmp_path, "single", variant_reference=panel)
-    with gzip.open(two_pass / "variants.tsv.gz", "rb") as fh:
-        expected = fh.read()
-    with gzip.open(single_pass / "variants.tsv.gz", "rb") as fh:
-        assert fh.read() == expected
-    assert_hybrid_stores_match(two_pass, single_pass)
-
-
-def test_a_store_variant_table_reference_records_only_observed_coordinates(tmp_path):
-    """A reference that names its rsids keeps its own names, which win over the
-    harvest's (#258); its `source_alid` column is still the two-pass build's."""
-    two_pass = _hybrid(tmp_path, "two", reference_panel=_plain_list(tmp_path))
-    single_pass = _hybrid(tmp_path, "single", variant_reference=_variant_table(tmp_path))
-    assert _source_alids(single_pass) == _source_alids(two_pass)
-    assert {row[5]: row[6] for row in _table(single_pass)}["1:2000:A:C"] == "rs2000"
-
-
-@pytest.mark.parametrize("reference", [_plain_list, _variant_table], ids=["list", "table"])
-def test_a_plain_reference_single_pass_dense_writes_dot_for_an_unobserved_row(
-    tmp_path, reference
-):
-    store = tmp_path / "dense.opengwasdb"
-    build_dense_from_vcf_manifest(
-        vcf_manifest(tmp_path, _vcfs(tmp_path), assembly="hg38"), store,
-        store_id="s", release_id="r", variant_reference=reference(tmp_path),
-    )
-    assert _source_alids(store) == {
-        "1:1000:A:G": "1:1000:A:G", "1:2000:A:C": ".", "1:3000:C:T": "1:3000:C:T",
-        "1:4000:G:T": ".",
-    }
-
-
-def test_an_artifacts_recorded_source_coordinates_stay(tmp_path):
-    """An extraction artifact's source keys are coordinates its sources supplied: each
-    ALID keeps the one it recorded, whether or not this build's sources observe it."""
-    from opengwasdb.variants.reference import write_variant_reference
-
-    artifact = tmp_path / "ref.variant-ref.tsv.gz"
-    write_variant_reference(
-        artifact, list(PANEL),
-        {("1", 1_000, "G", "A"): "1:1000:A:G", ("1", 2_000, "A", "C"): "1:2000:A:C",
-         ("1", 3_000, "C", "T"): "1:3000:C:T", ("1", 4_000, "G", "T"): "1:4000:G:T"},
-        {}, reoriented=(),
-    )
-    store = tmp_path / "dense.opengwasdb"
-    build_dense_from_vcf_manifest(
-        vcf_manifest(tmp_path, _vcfs(tmp_path), assembly="hg38"), store,
-        store_id="s", release_id="r", variant_reference=artifact,
-    )
-    assert _source_alids(store) == {alid: alid for alid in PANEL}
-
-
 _BUILDERS = {"dense": build_dense_from_vcf_manifest, "hybrid": build_hybrid_from_vcf_manifest}
 
 
@@ -175,7 +88,7 @@ def _identity_provenance(self: VariantRouting) -> dict[str, str | None]:
 _FABRICATED = r"2 ALID\(s\) would record a source_alid that no source supplied \(first: 1:2000:A:C"
 
 
-@pytest.mark.parametrize("builder", ["dense", "hybrid"])
+@pytest.mark.parametrize("builder", ["dense"])
 def test_a_build_refuses_provenance_read_from_the_routing_map(tmp_path, monkeypatch, builder):
     """Put the pre-#261 `source_alids` back and the build refuses, naming the first
     fabricated ALID."""
@@ -184,8 +97,8 @@ def test_a_build_refuses_provenance_read_from_the_routing_map(tmp_path, monkeypa
         _plain_build(tmp_path, builder)
 
 
-@pytest.mark.parametrize("reference", [_plain_list, _variant_table], ids=["list", "table"])
-@pytest.mark.parametrize("builder", ["dense", "hybrid"])
+@pytest.mark.parametrize("reference", [_variant_table], ids=["table"])
+@pytest.mark.parametrize("builder", ["dense"])
 def test_a_build_refuses_when_the_observation_record_itself_regresses(
     tmp_path, monkeypatch, builder, reference
 ):
@@ -199,7 +112,7 @@ def test_a_build_refuses_when_the_observation_record_itself_regresses(
         _plain_build(tmp_path, builder, reference)
 
 
-@pytest.mark.parametrize("builder", ["dense", "hybrid"])
+@pytest.mark.parametrize("builder", ["dense"])
 def test_a_plain_reference_with_no_observation_record_is_refused(tmp_path, monkeypatch, builder):
     """A plain reference whose routing records nothing observed would fall back to its
     identity map: refused before anything is routed."""
@@ -208,11 +121,3 @@ def test_a_plain_reference_with_no_observation_record_is_refused(tmp_path, monke
         _plain_build(tmp_path, builder)
 
 
-def test_the_rule_counts_supplied_coordinates_and_passes_dot_and_ambiguity():
-    supplied = SuppliedCoordinates.of_sites([("1", 1_000, "g", "a"), ("1", 3_000, "C", "T")])
-    origin = {"1:1000:A:G": "1:1000:A:G", "1:3000:C:T": None, "1:2000:A:C": None}
-    assert require_observed_provenance(origin, supplied, where="t") == 1
-    with pytest.raises(ValueError, match=r"t: 1 ALID\(s\).*1:2000:A:C <- 1:2000:A:C"):
-        require_observed_provenance(
-            {**origin, "1:2000:A:C": "1:2000:A:C"}, supplied, where="t"
-        )

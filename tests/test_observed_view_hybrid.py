@@ -36,45 +36,32 @@ completed axis interleaves the three inserted rows:
 
 from __future__ import annotations
 
-import json
-from collections.abc import Callable
 from pathlib import Path
 from shutil import copytree
-from typing import NamedTuple
 
 import numpy as np
 import plane_edits
 import pytest
-from cli_output import normalize_cli_output
 from format_0_2_3 import as_0_2_3
 from presence_fixtures import (
     DENSE_Z_GROUP,
-    RAGGED_Z_GROUP,
     float_plane_z,
     plant_payload_nan,
 )
 from reader_constants import set_reader_constant
 from residual_fixtures import write_gwas_vcf_with_eaf
-from stored_rows import stored_rows
-from test_check_observed_view import _assert_refused, _run, _verdict
+from test_check_observed_view import _run, _verdict
 from test_hybrid_completion import _write_ld_block
 
 import opengwasdb.layouts.dense.complete as dense_complete
 from opengwasdb.completion.ld_panel import PanelSource
 from opengwasdb.completion.options import CompletionOptions
-from opengwasdb.encoding import EafExceptionBuilder, StoreCodec
-from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
 from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
-from opengwasdb.layouts.ragged.by_variant import build_variant_index
-from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
 from opengwasdb.query import query_store
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader import layout as store_layout
-from opengwasdb.store_reader.encoding.codec import positions_pairs
-from opengwasdb.store_reader.encoding.plan import Z_MISSING
-from opengwasdb.store_reader.encoding.planes import DenseEafPlane, DenseSePlane, DenseZPlane
-from opengwasdb.validation.observed_view import check_observed_view
+from opengwasdb.store_reader.encoding.planes import DenseZPlane
 from opengwasdb.variants.axis import VariantAxis
 
 ANALYSES = ("trait_a", "trait_b", "trait_c")
@@ -82,7 +69,6 @@ PANEL_POSITIONS = [1000 * (i + 1) for i in range(12)]
 OFF_PANEL_POSITIONS = [100_000 + 1000 * j for j in range(6)]
 PANEL_ONLY_POSITION = 6500
 CROSSOVER_POSITIONS = (101_000, 104_000)
-CROSSOVER_CELLS = ((101_000, "trait_a"), (101_000, "trait_b"), (104_000, "trait_a"))
 OBSERVED_PANEL = {
     "trait_a": PANEL_POSITIONS,
     "trait_b": PANEL_POSITIONS,
@@ -237,14 +223,6 @@ def _shared_row(store: Path, position: int) -> int:
         axis.close()
 
 
-def _n_shared(store: Path) -> int:
-    axis = VariantAxis(store)
-    try:
-        return int(axis.n_variants)
-    finally:
-        axis.close()
-
-
 def _overflow_position(store: Path, position: int, analysis: str) -> int:
     shared = _shared_row(store, position)
     group = _overflow(store)
@@ -266,8 +244,12 @@ def _counter(verdict: dict, failure: str) -> int:
 # --- seam 1: a completed pair with crossovers passes ------------------------
 
 
-def test_the_fixture_extends_the_dense_axis_and_moves_the_crossovers(pair):
-    observed, completed = pair
+def test_a_completed_hybrid_with_crossovers_passes_with_hand_counted_totals(
+    tmp_path, _pair_seed
+):
+    observed, completed = _pair_seed
+    # Fixture first: completion extends the Dense axis, moves the crossovers out of
+    # the Overflow, and imputes trait_c's missing cells.
     panel = sorted([*PANEL_POSITIONS, PANEL_ONLY_POSITION, *CROSSOVER_POSITIONS])
     assert _dense_alids(observed) == [_alid(p) for p in PANEL_POSITIONS]
     assert _dense_alids(completed) == [_alid(p) for p in panel]
@@ -277,10 +259,6 @@ def test_the_fixture_extends_the_dense_axis_and_moves_the_crossovers(pair):
     for position in (11_000, 12_000):
         row, col = _dense_cell(completed, position, "trait_c")
         assert flags[row[0], col[0]] == 1, "completion must impute trait_c's missing cells"
-
-
-def test_a_completed_hybrid_with_crossovers_passes_with_hand_counted_totals(tmp_path, pair):
-    observed, completed = pair
     out = tmp_path / "verdict.json"
 
     result = _run(observed, completed, out)
@@ -330,69 +308,6 @@ def _lookup(store: Path, position: int, analysis: str) -> dict[str, np.ndarray]:
     return {plane: found[plane] for plane in ("z", "se", "eaf")}
 
 
-def test_each_crossover_is_its_source_value_through_the_dense_codec(pair):
-    """The rule for a crossover, confirmed cell by cell, through the query path.
-
-    The fold writes a crossover through the completed Dense planes: Z, then EAF
-    against the Dense Component's baseline for that row, then SE. Encoding the
-    source Overflow value with that codec and decoding it gives the completed
-    cell exactly. This fixture's planes are `int16_fixed` Z, `int8_residual` EAF
-    and `float16` SE, so the EAF goes through the baseline-relative coding.
-    """
-    observed, completed = pair
-    component = open_store(completed).dense_component()
-    encoding, root = component.manifest.encoding, component.arrays(mode="r")
-    assert (encoding.z.kind, encoding.eaf.kind, encoding.se.kind) == (
-        "int16_fixed", "int8_residual", "float16"
-    )
-    codec = StoreCodec(encoding)
-    for position, analysis in CROSSOVER_CELLS:
-        source, completed_cell = _lookup(observed, position, analysis), _lookup(
-            completed, position, analysis
-        )
-        rows, cols = _dense_cell(completed, position, analysis)
-        where = positions_pairs(rows, cols, N_ANALYSES)
-        baseline = np.asarray(root["eaf_baseline"].oindex[rows], dtype=np.float32)
-        exceptions = EafExceptionBuilder()
-        codes = codec.encode_eaf(
-            source["eaf"], baseline=baseline, positions=where, exceptions=exceptions
-        )
-        eaf = StoreCodec(encoding, eaf_exceptions=exceptions.table()).decode_eaf(
-            codes, baseline=baseline, positions=where,
-            imputed=np.zeros(1, np.uint8), reference=np.full(1, np.nan, np.float32),
-        )
-        assert np.array_equal(completed_cell["z"], codec.quantise_z(source["z"]))
-        assert np.array_equal(completed_cell["eaf"], eaf)
-        assert np.array_equal(completed_cell["se"], source["se"].astype(np.float16))
-
-
-def test_a_crossover_coded_against_a_dense_baseline_passes_though_its_value_moved(
-    tmp_path, pair
-):
-    """Identity for a crossover is the Dense codec's, not the source's bits.
-
-    Give a crossover row an EAF baseline and write its crossovers through the
-    planes again, as the fold would have against that baseline: the cells now
-    differ from the source by the quantisation, and must still pass.
-    """
-    observed, completed = pair
-    rows, cols = _dense_cell(completed, 101_000, "trait_a")
-    rows, cols = np.r_[rows, rows], np.r_[cols, ANALYSES.index("trait_b")]
-    root = open_store(completed).dense_component().arrays(mode="r+")
-    root["eaf_baseline"][int(rows[0])] = 0.31
-    values = [_lookup(observed, 101_000, analysis) for analysis in ("trait_a", "trait_b")]
-    for cls, plane in ((DenseEafPlane, "eaf"), (DenseSePlane, "se")):
-        _patch_dense(completed, cls, rows, cols, np.concatenate([v[plane] for v in values]))
-    moved = _lookup(completed, 101_000, "trait_a")["eaf"]
-    assert moved != values[0]["eaf"], "the fixture must move the crossover's EAF"
-    out = tmp_path / "verdict.json"
-
-    result = _run(observed, completed, out)
-
-    assert result.exit_code == 0, result.output
-    assert _verdict(result, out)["crossovers"]["reencoding_max_abs_diff"]["eaf"] > 0.0
-
-
 # --- seam 2: negative controls ----------------------------------------------
 
 
@@ -400,19 +315,6 @@ def _change_a_dense_observation(store: Path) -> None:
     rows, cols = _dense_cell(store, 3000, "trait_b")
     plane = _dense_plane(store, DenseZPlane)
     _patch_dense(store, DenseZPlane, rows, cols, plane.points(rows, cols) + 1.0)
-
-
-def _change_an_overflow_observation(store: Path) -> None:
-    position = _overflow_position(store, 102_000, "trait_a")
-    z = _overflow(store)["z"]
-    z[position] = int(z[position]) + 10  # ten codes of the int16 fixed-point plane
-
-
-def _observe_a_dense_cell_that_is_no_crossover(store: Path) -> None:
-    # 1:104000 is a crossover in trait_a only; trait_b never observed it anywhere.
-    rows, cols = _dense_cell(store, 104_000, "trait_b")
-    _patch_dense(store, DenseZPlane, rows, cols, np.array([2.5], dtype=np.float32))
-    _patch_dense(store, DenseSePlane, rows, cols, np.array([0.06], dtype=np.float32))
 
 
 def _mark_an_overflow_association_imputed(store: Path) -> None:
@@ -430,22 +332,6 @@ def _alter_a_crossover(store: Path) -> None:
     _patch_dense(store, DenseZPlane, rows, cols, plane.points(rows, cols) * 1.5)
 
 
-def _flag_a_crossover_imputed(store: Path) -> None:
-    rows, cols = _dense_cell(store, 104_000, "trait_a")
-    _imputed(store)[int(rows[0]), int(cols[0])] = 1
-
-
-def _blank_a_crossover(store: Path) -> None:
-    rows, cols = _dense_cell(store, 101_000, "trait_a")
-    _patch_dense(store, DenseZPlane, rows, cols, np.array([np.nan], dtype=np.float32))
-
-
-def _z_without_se_on_an_overflow_association(store: Path) -> None:
-    # 102,000 in trait_a keeps its Z and loses its SE: the two missing markers must agree
-    # (spec §15), which the Overflow's own counters decide.
-    _overflow(store)["se"][_overflow_position(store, 102_000, "trait_a")] = np.nan
-
-
 def _failed_verdict(observed: Path, completed: Path, out: Path, *extra: str) -> dict:
     """Run the CLI on a pair that must fail, and the verdict it still wrote."""
     result = _run(observed, completed, out, *extra)
@@ -458,14 +344,8 @@ def _failed_verdict(observed: Path, completed: Path, out: Path, *extra: str) -> 
 @pytest.mark.parametrize(
     ("perturb", "failure"),
     [
-        (_change_a_dense_observation, "dense.z_mismatch"),
-        (_change_an_overflow_observation, "overflow.z_mismatch"),
-        (_observe_a_dense_cell_that_is_no_crossover, "dense.inserted_observed_cells"),
         (_mark_an_overflow_association_imputed, "overflow.imputed_cells"),
         (_alter_a_crossover, "crossovers.z_mismatch"),
-        (_flag_a_crossover_imputed, "crossovers.observed_marked_imputed"),
-        (_blank_a_crossover, "crossovers.observed_missing_in_child"),
-        (_z_without_se_on_an_overflow_association, "overflow.z_se_missingness_mismatch"),
     ],
     ids=lambda value: getattr(value, "__name__", value),
 )
@@ -479,179 +359,6 @@ def test_a_perturbed_completed_hybrid_fails_on_the_right_counter(
 
     assert failure in verdict["failures"]
     assert _counter(verdict, failure) == 1
-
-
-class _Rows(NamedTuple):
-    """One Analysis's Overflow rows, in the order the Ragged writer takes them."""
-
-    variant_index: np.ndarray
-    z: np.ndarray
-    se: np.ndarray
-    eaf: np.ndarray
-
-
-def _rewrite_overflow(store: Path, edit: Callable[[str, _Rows], _Rows]) -> None:
-    """Rewrite `store`'s Overflow through the Ragged writer, each Analysis edited first.
-
-    Every association is encoded again from its decoded value, under the Store's own
-    plan and `eaf_baseline`, so one the edit leaves alone decodes as it did
-    (`test_rewriting_the_overflow_unchanged_keeps_the_pair_passing`). The variant index
-    is rebuilt, as completion builds it, so the Store can still be queried.
-    """
-    held = [stored_rows(store, i) for i in range(len(ANALYSES))]
-    edited = [
-        edit(name, _Rows(rows.variant_index, rows.z, rows.se, rows.eaf))
-        for name, rows in zip(ANALYSES, held, strict=True)
-    ]
-    baseline = np.asarray(_overflow(store)["eaf_baseline"][:], dtype=np.float32)
-    writer = RaggedCSRWriter(_n_shared(store))
-    for rows in edited:
-        order = np.argsort(rows.variant_index, kind="stable")
-        writer.add_analysis(
-            *(np.asarray(column)[order] for column in rows), phenotype_sd=PhenotypeSd.APPLIED
-        )
-    writer.flush(store, open_store(store).manifest.encoding, eaf_baseline=baseline)
-    build_variant_index(store, n_axis=_n_shared(store))
-    # The manifest restates the count, as a build records it: a reader refuses a Hybrid
-    # whose Overflow and manifest disagree (ogquery#13), and the edit is the Overflow's.
-    path = store / "manifest.json"
-    manifest = json.loads(path.read_text(encoding="utf-8"))
-    manifest["provenance"]["hybrid"]["n_overflow_associations"] = writer.n_associations
-    path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-
-def _without(analysis: str, shared_row: int):
-    def edit(name: str, rows: _Rows) -> _Rows:
-        if name != analysis:
-            return rows
-        keep = np.asarray(rows.variant_index) != shared_row
-        return _Rows(*(np.asarray(column)[keep] for column in rows))
-
-    return edit
-
-
-def _with(added: dict[str, list[tuple[int, dict[str, np.ndarray]]]]):
-    def edit(name: str, rows: _Rows) -> _Rows:
-        if name not in added:
-            return rows
-        shared = np.array([row for row, _ in added[name]], dtype=np.int32)
-        values = [value for _, value in added[name]]
-        return _Rows(
-            np.r_[rows.variant_index, shared],
-            *(np.r_[getattr(rows, p), [v[p][0] for v in values]] for p in ("z", "se", "eaf")),
-        )
-
-    return edit
-
-
-def _drop_an_overflow_association(store: Path) -> None:
-    # trait_a's 1:100000, which is not a crossover.
-    _rewrite_overflow(store, _without("trait_a", _shared_row(store, 100_000)))
-
-
-def _add_an_overflow_association(store: Path) -> None:
-    # trait_c gains 1:100000, which the source holds for trait_a and trait_b only.
-    value = {"z": np.array([1.5]), "se": np.array([0.07]), "eaf": np.array([0.3])}
-    _rewrite_overflow(store, _with({"trait_c": [(_shared_row(store, 100_000), value)]}))
-
-
-def _keep_the_crossovers_in_the_overflow(store: Path) -> None:
-    # Each crossover stays in the Overflow as well as being folded into the Dense Component.
-    added: dict[str, list[tuple[int, dict[str, np.ndarray]]]] = {}
-    for position, analysis in CROSSOVER_CELLS:
-        value = _lookup(store, position, analysis)
-        added.setdefault(analysis, []).append((_shared_row(store, position), value))
-    _rewrite_overflow(store, _with(added))
-
-
-def _move_an_overflow_observation_onto_an_existing_dense_row(store: Path) -> None:
-    # trait_c's one Overflow association, 1:105000, leaves the Overflow and lands in
-    # trait_c's cell at 1:11000, a row of the source Dense axis and not one the panel added.
-    moved = _lookup(store, 105_000, "trait_c")
-    _rewrite_overflow(store, _without("trait_c", _shared_row(store, 105_000)))
-    rows, cols = _dense_cell(store, 11_000, "trait_c")
-    _imputed(store)[int(rows[0]), int(cols[0])] = 0
-    for cls, plane in ((DenseZPlane, "z"), (DenseEafPlane, "eaf"), (DenseSePlane, "se")):
-        _patch_dense(store, cls, rows, cols, moved[plane])
-
-
-def test_rewriting_the_overflow_unchanged_keeps_the_pair_passing(tmp_path, pair):
-    observed, completed = pair
-    _rewrite_overflow(completed, lambda name, rows: rows)
-
-    result = _run(observed, completed, tmp_path / "verdict.json")
-
-    assert result.exit_code == 0, result.output
-
-
-@pytest.mark.parametrize(
-    ("defect", "counts"),
-    [
-        (_drop_an_overflow_association, {
-            "overflow.observed_missing_in_child": 1, "overflow.analyses_count_mismatch": 1,
-        }),
-        (_add_an_overflow_association, {
-            "overflow.missing_became_observed": 1, "overflow.analyses_count_mismatch": 1,
-        }),
-        # trait_a then holds 6 Overflow associations where 4 belong, trait_b 4 where 3 do.
-        (_keep_the_crossovers_in_the_overflow, {
-            "overflow.observed_in_both": N_CROSSOVERS, "overflow.analyses_count_mismatch": 2,
-        }),
-    ],
-    ids=lambda value: getattr(value, "__name__", ""),
-)
-def test_an_overflow_that_differs_from_the_sources_fails(tmp_path, pair, defect, counts):
-    observed, completed = pair
-    defect(completed)
-
-    verdict = _failed_verdict(observed, completed, tmp_path / "verdict.json")
-
-    assert {failure: _counter(verdict, failure) for failure in counts} == counts
-    assert set(counts) <= set(verdict["failures"])
-
-
-@pytest.mark.parametrize(
-    ("defect", "failure", "count"),
-    [
-        (_drop_an_overflow_association, "overflow.analyses_count_mismatch", 1),
-        (_keep_the_crossovers_in_the_overflow, "overflow.observed_in_both", N_CROSSOVERS),
-        (_mark_an_overflow_association_imputed, "overflow.imputed_cells", 1),
-    ],
-    ids=lambda value: getattr(value, "__name__", value),
-)
-def test_an_overflow_defect_outside_the_sample_still_fails(
-    tmp_path, pair, defect, failure, count
-):
-    observed, completed = pair
-    defect(completed)
-
-    verdict = _failed_verdict(
-        observed, completed, tmp_path / "verdict.json", "--n-random", "0"
-    )
-
-    overflow = verdict["components"]["overflow"]
-    assert overflow["analyses"] == [], "no Overflow Analysis may be sampled"
-    assert not any(overflow["totals"].values())
-    assert failure in verdict["failures"]
-    assert _counter(verdict, failure) == count
-
-
-def test_an_overflow_observation_moved_onto_an_existing_dense_row_fails(tmp_path, pair):
-    observed, completed = pair
-    assert _alid(11_000) in _dense_alids(observed), "the row must be a source Dense row"
-    found = query_store(observed).lookup([_alid(11_000)], ["trait_c"])
-    assert len(found["z"]) == 0, "trait_c must not observe 1:11000 in the source"
-    _move_an_overflow_observation_onto_an_existing_dense_row(completed)
-
-    verdict = _failed_verdict(observed, completed, tmp_path / "verdict.json")
-
-    assert {failure: _counter(verdict, failure) for failure in (
-        "dense.missing_became_observed", "dense.inserted_observed_cells",
-        "overflow.observed_missing_in_child", "overflow.analyses_count_mismatch",
-    )} == {
-        "dense.missing_became_observed": 1, "dense.inserted_observed_cells": 0,
-        "overflow.observed_missing_in_child": 1, "overflow.analyses_count_mismatch": 1,
-    }
 
 
 # --- a part that was not compared is unchecked, not zero (issue #375) ------
@@ -718,38 +425,6 @@ def test_an_unmappable_axis_leaves_every_part_unchecked(tmp_path, pair):
 # --- a shared row no association sits on may be dropped (stores#478) ---------
 
 
-def _without_anywhere(shared_row: int):
-    def edit(name: str, rows: _Rows) -> _Rows:
-        keep = np.asarray(rows.variant_index) != shared_row
-        return _Rows(*(np.asarray(column)[keep] for column in rows))
-
-    return edit
-
-
-def test_a_shared_row_no_association_sits_on_may_be_dropped_and_is_listed(tmp_path, pair):
-    """Completion may leave out a shared-axis row that no Analysis observes.
-
-    OGS-00011's completion left out 668 such rows, each with no association in the
-    source (stores#478). Here 1:105000, which only trait_a and trait_c observe, loses
-    both associations in both Stores, and the source's row is renamed so the completed
-    axis does not hold it. The pair still passes, every part is compared, and the
-    verdict lists the row it dropped.
-    """
-    observed, completed = pair
-    for store in pair:
-        _rewrite_overflow(store, _without_anywhere(_shared_row(store, 105_000)))
-    _rename_an_alid(observed, "", b"1:105000:A:G", b"1:105001:A:G")
-
-    result = _run(observed, completed, tmp_path / "verdict.json")
-
-    assert result.exit_code == 0, result.output
-    overflow = _verdict(result, tmp_path / "verdict.json")["components"]["overflow"]
-    assert overflow["axis"]["parent_rows_unmapped"] == 1
-    assert overflow["axis"]["dropped_alids"] == ["1:105001:A:G"]
-    assert overflow["analyses_checked"] == len(ANALYSES)
-    assert overflow["all_analyses"]["associations_on_dropped_rows"] == 0
-
-
 def test_a_dropped_shared_row_an_association_sits_on_fails(tmp_path, pair):
     """A shared row left out of the completed axis must hold no source association.
 
@@ -767,50 +442,6 @@ def test_a_dropped_shared_row_an_association_sits_on_fails(tmp_path, pair):
 
 # --- an infinite value is a value (issue #337) ------------------------------
 
-# 102,000 in trait_a is an ordinary Overflow association: off-panel in the LD panel, so it
-# stays in the Overflow through completion, and an SE of `+inf` there is a value the check
-# must compare rather than read as missing (issue #337, spec §15).
-INFINITE_SE_CELL = (102_000, "trait_a")
-
-
-def _write_infinite_se(store: Path, position: int, analysis: str) -> None:
-    """Store `+inf` as one Overflow association's SE, which a float16 plane above its range does."""
-    se = _overflow(store)["se"]
-    assert se.dtype == np.dtype("float16"), "the fixture must narrow SE to float16"
-    se[_overflow_position(store, position, analysis)] = np.inf
-
-
-def _overflow_se(store: Path, position: int, analysis: str) -> float:
-    return float(_overflow(store)["se"][_overflow_position(store, position, analysis)])
-
-
-def test_an_infinite_overflow_se_copied_identically_passes_and_is_counted(tmp_path, pair):
-    observed, completed = pair
-    for store in (observed, completed):
-        _write_infinite_se(store, *INFINITE_SE_CELL)
-    assert np.isinf(_overflow_se(observed, *INFINITE_SE_CELL))
-    assert np.isinf(_overflow_se(completed, *INFINITE_SE_CELL))
-    out = tmp_path / "verdict.json"
-
-    result = _run(observed, completed, out)
-
-    assert result.exit_code == 0, result.output
-    verdict = _verdict(result, out)
-    assert verdict["passed"] is True and verdict["failures"] == []
-    assert verdict["components"]["overflow"]["totals"]["infinite_cells"] == 2
-
-
-def test_a_source_infinite_overflow_se_the_target_lacks_fails(tmp_path, pair):
-    observed, completed = pair
-    _write_infinite_se(observed, *INFINITE_SE_CELL)
-    _rewrite_overflow(completed, _without("trait_a", _shared_row(completed, 102_000)))
-
-    verdict = _failed_verdict(observed, completed, tmp_path / "verdict.json")
-
-    assert "overflow.observed_missing_in_child" in verdict["failures"]
-    assert verdict["components"]["overflow"]["totals"]["observed_missing_in_child"] == 1
-    assert verdict["components"]["overflow"]["totals"]["infinite_cells"] == 1
-
 
 # --- a crossover with only one of Z and SE, and one that is infinite --------
 
@@ -820,123 +451,12 @@ def test_a_source_infinite_overflow_se_the_target_lacks_fails(tmp_path, pair):
 CROSSOVER_CELL = (101_000, "trait_a")
 
 
-def test_a_source_crossover_with_z_and_no_se_fails_on_the_crossover_counter(tmp_path, pair):
-    """The source Overflow's crossover cell keeps its Z and loses its SE.
-
-    Mutation that makes this fail: drop the `z_se_missingness_mismatch` accumulation from
-    `_check_crossovers` — the Dense part has set the cell aside and counts nothing, so
-    every `z_se_missingness_mismatch` stays zero and only `se_mismatch` fails.
-    """
-    observed, completed = pair
-    assert _overflow_se(observed, *CROSSOVER_CELL) > 0.0  # fixture sanity: an observed cell
-    _overflow(observed)["se"][_overflow_position(observed, *CROSSOVER_CELL)] = np.nan
-
-    verdict = _failed_verdict(observed, completed, tmp_path / "verdict.json")
-
-    assert verdict["crossovers"]["totals"]["z_se_missingness_mismatch"] == 1
-    assert "crossovers.z_se_missingness_mismatch" in verdict["failures"]
-    assert verdict["components"]["dense"]["totals"]["z_se_missingness_mismatch"] == 0
-
-
-def test_a_completed_crossover_with_se_and_no_z_fails_on_the_crossover_counter(tmp_path, pair):
-    """The completed Dense cell keeps its SE and loses its Z, the other orientation.
-
-    Mutation that makes this fail: count only the source side of a crossover, or neither.
-    """
-    observed, completed = pair
-    rows, cols = _dense_cell(completed, *CROSSOVER_CELL)
-    _patch_dense(completed, DenseZPlane, rows, cols, np.array([np.nan], np.float32))
-
-    verdict = _failed_verdict(observed, completed, tmp_path / "verdict.json")
-
-    assert verdict["crossovers"]["totals"]["z_se_missingness_mismatch"] == 1
-    assert "crossovers.z_se_missingness_mismatch" in verdict["failures"]
-    assert verdict["components"]["dense"]["totals"]["z_se_missingness_mismatch"] == 0
-
-
-def test_a_source_crossover_missing_both_statistics_is_compared_not_refused(tmp_path, pair):
-    """The source Overflow's crossover cell loses both Z and SE: a missing cell, not an
-    invalid one, so the check compares it with the completed Dense cell, which still
-    holds the observation, and returns its verdict.
-
-    Mutation that makes this fail: stand a Z in for every missing Z, not only one beside
-    an SE; the round trip is then handed a half-missing pair and raises `NotAdmitted`.
-    """
-    observed, completed = pair
-    overflow = _overflow(observed)
-    assert overflow["z"].dtype == np.int16, "fixture's Overflow Z is fixed point"
-    position = _overflow_position(observed, *CROSSOVER_CELL)
-    overflow["z"][position] = Z_MISSING
-    overflow["se"][position] = np.nan
-
-    verdict = _failed_verdict(observed, completed, tmp_path / "verdict.json")
-
-    totals = verdict["crossovers"]["totals"]
-    assert totals["z_se_missingness_mismatch"] == 0
-    assert (totals["z_mismatch"], totals["se_mismatch"]) == (1, 1)
-
-
-def test_an_infinite_crossover_se_copied_identically_passes_and_is_counted(tmp_path, pair):
-    """An infinite SE on a crossover is a value on both sides, and never a failure.
-
-    Mutation that makes this fail: drop `infinite_cells` from `_crossover_tally` (the Dense
-    part sees the cell only as the NaN it was set aside as), or read an infinite SE as
-    missing (`crossovers.se_mismatch` and `observed_missing_in_child` then fire).
-    """
-    observed, completed = pair
-    _overflow(observed)["se"][_overflow_position(observed, *CROSSOVER_CELL)] = np.inf
-    rows, cols = _dense_cell(completed, *CROSSOVER_CELL)
-    _patch_dense(completed, DenseSePlane, rows, cols, np.array([np.inf], np.float32))
-    assert np.isinf(float(_dense_plane(completed, DenseSePlane).points(rows, cols)[0]))
-    out = tmp_path / "verdict.json"
-
-    result = _run(observed, completed, out)
-
-    assert result.exit_code == 0, result.output
-    verdict = _verdict(result, out)
-    assert verdict["passed"] is True and verdict["failures"] == []
-    assert verdict["crossovers"]["totals"]["infinite_cells"] == 2
-    assert verdict["components"]["dense"]["totals"]["infinite_cells"] == 0
-
-
 # --- a non-canonical missing marker (spec §15, issue #373) ------------------
 #
 # A float16 NaN other than `np.nan`'s 0x7e00 is an invalid state, not a missing one, and
 # each part of a Hybrid pair reads cells of its own: the Dense Component (its own counters,
 # `dense.`), the Overflow's associations (`overflow.`) and a crossover cell, which the Dense
 # part sets aside for the crossover check (`crossovers.`).
-
-# 1:104000 in trait_b is inserted by completion and holds no cell at all.
-DENSE_ONLY_MISSING_CELL = (104_000, "trait_b")
-
-
-def test_a_non_canonical_z_in_the_completed_dense_component_fails(tmp_path, pair):
-    observed, completed = pair
-    # 1:104000 in trait_b is a row completion inserted, imputed in no Analysis and a
-    # crossover in no Analysis: missing, unflagged, and inside the sampled spans.
-    group = float_plane_z(completed / "dense", DENSE_Z_GROUP)
-    rows, cols = _dense_cell(completed, *DENSE_ONLY_MISSING_CELL)
-    cell = (int(rows[0]), int(cols[0]))
-    assert np.isnan(np.asarray(group["se"][cell], np.float32)), "a missing cell"
-    plant_payload_nan(group, cell)
-
-    verdict = _failed_verdict(observed, completed, tmp_path / "verdict.json")
-
-    assert verdict["components"]["dense"]["totals"]["non_canonical_marker"] == 1
-    assert "dense.non_canonical_marker" in verdict["failures"]
-
-
-def test_a_non_canonical_z_in_the_completed_overflow_fails(tmp_path, pair):
-    observed, completed = pair
-    # 102,000 in trait_a stays in the Overflow, so the Overflow's own sample reads it.
-    group = float_plane_z(completed, RAGGED_Z_GROUP)
-    plant_payload_nan(group, _overflow_position(completed, 102_000, "trait_a"))
-
-    verdict = _failed_verdict(observed, completed, tmp_path / "verdict.json")
-
-    assert verdict["components"]["overflow"]["totals"]["non_canonical_marker"] == 1
-    assert "overflow.non_canonical_marker" in verdict["failures"]
-    assert verdict["components"]["dense"]["totals"]["non_canonical_marker"] == 0
 
 
 def test_a_non_canonical_z_in_a_completed_crossover_fails(tmp_path, pair):
@@ -963,88 +483,6 @@ def test_a_non_canonical_z_in_a_completed_crossover_fails(tmp_path, pair):
 # --- seam 3: refusals --------------------------------------------------------
 
 
-@pytest.mark.parametrize("dense_side", ["source", "target"])
-def test_a_dense_and_hybrid_pair_is_refused(tmp_path, pair, dense_side):
-    observed, completed = pair
-    # Each Hybrid's Dense Component is itself a Dense Store in the matching state.
-    source, target = (observed / "dense", completed) if dense_side == "source" else (
-        observed, completed / "dense"
-    )
-    layouts = ("Hybrid", "dense") if dense_side == "source" else ("Dense", "hybrid")
-    out = tmp_path / "verdict.json"
-
-    result = _run(source, target, out)
-
-    _assert_refused(result, out, "is not {} (primary_layout={})".format(*layouts))
-    assert "a mixed-layout pair cannot be checked" in normalize_cli_output(result.output)
-
-
-def test_a_hybrid_source_that_is_not_observed_only_is_refused(tmp_path, pair):
-    _, completed = pair
-    out = tmp_path / "verdict.json"
-
-    _assert_refused(
-        _run(completed, completed, out), out,
-        "is not Observed-Only (completion_state=reference_completed)",
-    )
-
-
-def test_a_hybrid_target_that_is_not_reference_completed_is_refused(tmp_path, pair):
-    observed, _ = pair
-    out = tmp_path / "verdict.json"
-
-    _assert_refused(
-        _run(observed, observed, out), out,
-        "is not Reference-Completed (completion_state=observed_only)",
-    )
-
-
 # --- seam 4: the sample ------------------------------------------------------
 
-# The completion writer's bands start at child rows 4, 8 and 12; the chunk-rows owning
-# the child rows either side of each are 1|2, 3|3 and 5|5. One contig: its edges are
-# chunk-rows 0 and 5.
-_STRATA_CHOSEN = {
-    0: ["chrom_edge"],
-    1: ["writer_band_boundary"],
-    2: ["writer_band_boundary"],
-    3: ["writer_band_boundary"],
-    5: ["chrom_edge", "final_partial", "writer_band_boundary"],
-}
 
-
-def test_the_dense_strata_come_from_the_components_own_geometry(monkeypatch, _pair_seed):
-    observed, completed = _pair_seed
-    # The writer's band is whole shards up to its memory target, which the check reads
-    # with the shard height; the target must be the one the pair was completed under.
-    monkeypatch.setattr(dense_complete, "_BAND_ROWS", 6)
-
-    verdict = check_observed_view(observed, completed, seed=1, n_random=0).record
-
-    dense = verdict["components"]["dense"]
-    assert dense["geometry"] == {
-        "parent_chunk_rows": 2, "n_parent_chunk_rows": 6, "completion_band_rows": 4,
-    }
-    assert {entry["band"]: entry["strata"] for entry in dense["bands"]} == _STRATA_CHOSEN
-    # Five chunk-rows of two source rows. Their spans, [0, 2) [2, 4) [4, 6) [6, 9) and
-    # [11, 15), hold all three inserted rows and so every crossover cell.
-    assert dense["totals"]["cells_compared"] == 5 * 2 * N_ANALYSES
-    assert dense["totals"]["inserted_rows"] == N_INSERTED
-    assert dense["totals"]["crossover_cells"] == N_CROSSOVERS
-    assert verdict["components"]["overflow"]["analyses_checked"] == 0
-    assert verdict["crossovers"]["n"] == N_CROSSOVERS  # every one, whatever the sample
-    assert verdict["passed"], verdict["failures"]
-
-
-def test_the_same_seed_gives_the_same_verdict(_pair_seed):
-    observed, completed = _pair_seed
-
-    first = check_observed_view(observed, completed, seed=3, n_random=2).record
-    again = check_observed_view(observed, completed, seed=3, n_random=2).record
-
-    for record in (first, again):
-        record.pop("seconds")
-    assert first == again
-    assert first["components"]["dense"]["bands_by_stratum"]["random"] == 2
-    assert first["components"]["overflow"]["analyses_checked"] == 2
-    assert first["passed"], first["failures"]

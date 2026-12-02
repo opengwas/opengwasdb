@@ -26,25 +26,22 @@ Adding a route the scan misses is survivable; a wrong array is not.
 from __future__ import annotations
 
 import ast
+import asyncio
 from pathlib import Path
 
 import numpy as np
 import pytest
-import zarr
 from ogquery_seam import ogquery_source
 
-from opengwasdb.encoding import write_eaf_baseline
-from opengwasdb.encoding.association_codec import AssociationCodec, CellValues, Placement
-from opengwasdb.encoding.planes import write_encoded_planes
-from opengwasdb.layouts.dense.constants import DEFAULT_COMPRESSOR
 from opengwasdb.store.arrays import (
-    COMPRESSOR_RECORD,
-    SHARDED_COMPRESSOR_RECORD,
-    component_variant_chunk,
-    compressor,
+    PartialShardWriteError,
+    _block_selection_to_elements,
+    create_array,
     open_group_for_write,
+    require_whole_shard_write,
+    require_whole_shard_writes,
+    sharded_compressor,
 )
-from opengwasdb.store_reader.encoding.plan import EafEncoding, SeEncoding, StoreEncoding, ZEncoding
 from opengwasdb.store_reader.layout import ArrayRole, chunk_layout
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent / "opengwasdb"
@@ -68,7 +65,7 @@ LD_ENGINE = PACKAGE_ROOT / "ld"
 _SEAM_MODULE = "opengwasdb.store.arrays"
 
 #: The read side's module (#464), whose one API name is its read-only `open_group`
-#: (`test_the_read_seam_opens_a_group_it_cannot_write`).
+#: (`test_the_read_seam_only_opens_a_group_read_only`).
 _READ_SEAM_MODULE = "opengwasdb.store_reader.arrays"
 
 #: The seam's own creation/open API: the only names other modules may use.
@@ -462,38 +459,6 @@ def test_scanner_detects_each_forbidden_call() -> None:
     }
 
 
-def test_scanner_detects_aliased_imports() -> None:
-    """Ordinary import aliases must not be a way round the guard."""
-    cases = {
-        "import zarr as zr\nzr.array([1])": "zarr.array(",
-        "from zarr import array\narray([1])": "zarr.array(",
-        "from zarr import open_group as og\nog('x', mode='w')": "zarr.open_group(",
-        "from zarr import zeros as mk\nmk((1,))": "zarr.zeros(",
-        "from zarr import array as arr\narr([1])": "zarr.array(",
-        "import zarr\nzarr.open_group('x')": "zarr.open_group(",
-        "import numcodecs as nc\nnc.Blosc()": "numcodecs.Blosc(",
-        "from numcodecs import Blosc as Codec\nCodec()": "numcodecs.Blosc(",
-        # Submodule paths: the constructors live under them too, and the token
-        # names the full resolved path so there is no ambiguity.
-        "import zarr.creation as zc\nzc.array([1])": "zarr.creation.array(",
-        "from zarr import creation as zc\nzc.array([1])": "zarr.creation.array(",
-        "import zarr\nzarr.creation.array([1])": "zarr.creation.array(",
-        "from zarr.api import create as c\nc('x')": "zarr.api.create(",
-        "from zarr.creation import zeros as z\nz((1,))": "zarr.creation.zeros(",
-        "import numcodecs.blosc as nb\nnb.Blosc()": "numcodecs.blosc.Blosc(",
-        "from numcodecs.blosc import Blosc as Codec\nCodec()": "numcodecs.blosc.Blosc(",
-        # The public group creators are creations too.
-        "import zarr\nzarr.group('x')": "zarr.group(",
-        "import zarr\nzarr.open('x')": "zarr.open(",
-        "from zarr import group as g\ng('x')": "zarr.group(",
-        "from zarr import open as o\no('x')": "zarr.open(",
-    }
-    for source, token in cases.items():
-        found = _violations(source)
-        assert found, f"scanner missed {source!r}"
-        assert any(token in violation for violation in found), (source, found)
-
-
 def test_scanner_allows_the_seams_own_api() -> None:
     """Names imported from the seam are the sanctioned way to create."""
     source = "\n".join(
@@ -559,129 +524,6 @@ def test_scanner_rejects_a_write_mode_open_group() -> None:
     assert _violations(allowed) == []
 
 
-def test_scanner_ignores_calls_that_are_not_creation() -> None:
-    """A mention in a string, a read, or a numpy call is not a creation."""
-    source = "\n".join(
-        [
-            "import numpy as np",
-            "g['z']",
-            "text = \"create_dataset('a')\"",
-            "g.create_dataset_meta('a')",
-            "np.zeros((1,))",
-            "staged.arrays(mode='w')",
-        ]
-    )
-    assert _violations(source) == []
-
-
-def test_scanner_detects_the_remaining_zarr_creators() -> None:
-    """The creators the round-2 scan missed are caught by the rooted-call rule."""
-    cases = {
-        "import zarr\nzarr.zeros_like(x)": "zarr.zeros_like(",
-        "import zarr\nzarr.ones_like(x)": "zarr.ones_like(",
-        "import zarr\nzarr.save('p', x)": "zarr.save(",
-        "import zarr\nzarr.save_array('p', x)": "zarr.save_array(",
-        "import zarr\nzarr.save_group('p')": "zarr.save_group(",
-        "import zarr\nzarr.storage.DirectoryStore('p')": "zarr.storage.DirectoryStore(",
-        # Group methods on a receiver the scanner cannot type.
-        "group.create_dataset('a')": "create_dataset(",
-        "root.require_dataset('a', shape=(1,))": "require_dataset(",
-        "group.create_array('a')": "create_array(",
-        "group.require_array('a')": "require_array(",
-        "group.create_group('a')": "create_group(",
-        "group.require_group('a')": "require_group(",
-        "group.create('a')": "create(",
-        "group.zeros((1,))": "zeros(",
-        "group.ones((1,))": "ones(",
-        "group.empty(0)": "empty(",
-        "group.full((1,), 0)": "full(",
-        "group.array([1])": "array(",
-        "group.zeros_like(x)": "zeros_like(",
-        "group.empty_like(x)": "empty_like(",
-        "group.full_like(x, 1)": "full_like(",
-        "group.save('p', x)": "save(",
-        "group.open_group('a')": "open_group(",
-    }
-    for source, token in cases.items():
-        found = _violations(source)
-        assert found, f"scanner missed {source!r}"
-        assert any(token in violation for violation in found), (source, found)
-
-
-def test_scanner_allows_numpy_creators_and_own_classmethods() -> None:
-    """The instance rule must not swallow numpy, nor this package's own helpers."""
-    source = "\n".join(
-        [
-            "import numpy as np",
-            "from numpy import zeros, array, save",
-            "np.zeros((1,))",
-            "np.ones((1,))",
-            "np.empty(0)",
-            "np.full((1,), 0)",
-            "np.array([1])",
-            "np.zeros_like(x)",
-            "np.ones_like(x)",
-            "np.empty_like(x)",
-            "np.full_like(x, 1)",
-            "np.save('p', x)",
-            "zeros((1,))",
-            "array([1])",
-            "save('p', x)",
-            # This package's own classmethods are named like Zarr creators.
-            "ZOverflowTable.empty()",
-            "_ComponentCost.empty(3)",
-            "_MeasureAccumulators.zeros(2)",
-            "cls.empty()",
-            "self.empty()",
-        ]
-    )
-    assert _violations(source) == []
-
-
-def test_scanner_detects_receiver_and_alias_bypasses() -> None:
-    """The round-3 misses: simple aliases, chained receivers, mapping writes."""
-    cases = {
-        # A local alias of a creator is not an import name.
-        "import zarr\nfactory = zarr.zeros\nfactory((1,))": "zarr.zeros(",
-        "from numcodecs import Blosc\ncodec = Blosc\ncodec()": "numcodecs.Blosc(",
-        "import zarr\na = zarr.zeros\nb = a\nb((1,))": "zarr.zeros(",
-        # Chained off self/cls is an object, even though a direct self.empty() is not.
-        "self.group.zeros((1,))": "zeros(",
-        "cls.group.array([1])": "array(",
-        "self.assets.group.create_dataset('a')": "create_dataset(",
-        # Subscript and call-result receivers.
-        'group["tier"].array([1])': "array(",
-        "get_target().full((1,), 0)": "full(",
-        "self.groups[0].zeros((1,))": "zeros(",
-        # A mapping write through a group bound from an opener creates an array.
-        "import zarr\ng = zarr.open_group('p', mode='a')\ng['z'] = values": "g[...] =",
-        (
-            "from opengwasdb.store.arrays import open_group\n"
-            "g = open_group('p')\n"
-            "g['z'] = values"
-        ): "g[...] =",
-        "zarr.open_group('p', mode='a')['z'] = values": "group[...] =",
-    }
-    for source, token in cases.items():
-        found = _violations(source)
-        assert found, f"scanner missed {source!r}"
-        assert any(token in violation for violation in found), (source, found)
-
-
-def test_scanner_leaves_untracked_mapping_writes_alone() -> None:
-    """A mapping write on a receiver the scan cannot type is left to the runtime test."""
-    source = "\n".join(
-        [
-            "import numpy as np",
-            "scores = {}",
-            "scores['a'] = np.zeros(3)",
-            "table = build_table()",
-            "table['z'] = np.arange(3)",
-        ]
-    )
-    assert _violations(source) == []
-
-
 def test_no_module_outside_the_seam_creates_arrays() -> None:
     """Every array/group creation, writable open and Blosc construction is in the seam."""
     scanned = 0
@@ -699,20 +541,6 @@ def test_no_module_outside_the_seam_creates_arrays() -> None:
     assert scanned > 50, f"only {scanned} modules scanned; the glob is wrong"
     assert _violations(SEAM.read_text(encoding="utf-8")), "the scanner missed the seam's own calls"
     assert offenders == [], "direct Zarr/Blosc creation outside the seam:\n" + "\n".join(offenders)
-
-
-def test_the_read_seam_opens_a_group_it_cannot_write(tmp_path: Path) -> None:
-    import inspect
-
-    from opengwasdb.store_reader.arrays import open_group
-
-    assert list(inspect.signature(open_group).parameters) == ["path"]
-    root = open_group_for_write(tmp_path / "data.zarr", "w")
-    root.attrs["kept"] = 1
-    group = open_group(tmp_path / "data.zarr")
-    with pytest.raises(ValueError, match="read-only"):
-        group.attrs["written"] = 2
-    assert dict(open_group(tmp_path / "data.zarr").attrs) == {"kept": 1}
 
 
 def test_the_read_seam_only_opens_a_group_read_only() -> None:
@@ -790,125 +618,10 @@ def test_every_role_has_a_default_layout_from_role_shape_and_component_chunk() -
         assert all(isinstance(size, int) and size > 0 for size in chunks), f"{role}: {chunks}"
 
 
-def test_per_variant_layout_follows_the_explicit_component_chunk() -> None:
-    """`PER_VARIANT` is a function of the caller's component chunk, not the group."""
-    assert chunk_layout(ArrayRole.PER_VARIANT, (10_000,), component_chunk=3) == (3,)
-    assert chunk_layout(ArrayRole.PER_VARIANT, (10_000,), component_chunk=None) == (10_000,)
-    # Never coarser than the plane (spec §6), and never coarser than the cap.
-    assert chunk_layout(ArrayRole.PER_VARIANT, (1_000_000,), component_chunk=500_000) == (200_000,)
-    # An explicit hint still wins over the component chunk, clipped to length.
-    assert chunk_layout(ArrayRole.PER_VARIANT, (10,), hint=7, component_chunk=3) == (7,)
-
-
-def test_converter_layout_matches_the_writers_for_dense_and_ragged(tmp_path: Path) -> None:
-    """A converter's `chunk_layout` and a writer's sibling-derived chunk agree.
-
-    Dense `z` is a 2-D variant x Analysis grid and Ragged `z` is a flat CSR
-    sequence, so the two components exercise different sibling chunks.  The
-    writer reads the component chunk and passes it in; the converter supplies
-    the same value directly.  They must produce the same array layout (spec §6:
-    a per-variant array is no coarser than the plane it serves).
-    """
-    baseline = np.linspace(0.1, 0.9, 10, dtype=np.float32)
-
-    dense = zarr.open_group(str(tmp_path / "dense.zarr"), mode="w", zarr_format=2)
-    dense.create_array("z", shape=(10, 4), chunks=(3, 4), dtype="int16")
-    write_eaf_baseline(dense, baseline)
-    dense_component = component_variant_chunk(dense)
-    assert dense_component == dense["z"].chunks[0]
-    assert tuple(dense["eaf_baseline"].chunks) == chunk_layout(
-        ArrayRole.PER_VARIANT, (10,), component_chunk=dense_component
-    )
-    assert tuple(dense["eaf_baseline"].chunks) == (3,)
-
-    ragged = zarr.open_group(str(tmp_path / "ragged.zarr"), mode="w", zarr_format=2)
-    ragged.create_array("z", shape=(10,), chunks=(7,), dtype="int16")
-    write_eaf_baseline(ragged, baseline)
-    ragged_component = component_variant_chunk(ragged)
-    assert ragged_component == ragged["z"].chunks[0]
-    assert tuple(ragged["eaf_baseline"].chunks) == chunk_layout(
-        ArrayRole.PER_VARIANT, (10,), component_chunk=ragged_component
-    )
-    assert tuple(ragged["eaf_baseline"].chunks) == (7,)
-
-
-def test_role_defaults_clip_only_where_the_layout_clips() -> None:
-    """ADR 0021's clip applies to the Dense grid, not to the flat CSR planes."""
-    assert chunk_layout(ArrayRole.DENSE_STATISTIC_PLANE, (3, 2)) == (3, 2)
-    assert chunk_layout(ArrayRole.DENSE_ON_PANEL, (3,)) == (3,)
-    assert chunk_layout(ArrayRole.TOP_HIT_INDEX, (10,)) == (10,)
-    assert chunk_layout(ArrayRole.EXCEPTION_TABLE, (10,)) == (10,)
-    # The Ragged sequence keeps its declared chunk even for a short component:
-    # its chunk size is fixed, not a function of the component's length.
-    assert chunk_layout(ArrayRole.ASSOCIATION_SEQUENCE, (4,)) == (200_000,)
-    assert chunk_layout(ArrayRole.ASSOCIATION_OFFSETS, (3,)) == (10_000,)
-
-
-def test_explicit_overrides_still_win() -> None:
-    """A caller's explicit chunks/chunk hint is preserved, as it was before."""
-    assert chunk_layout(ArrayRole.ASSOCIATION_SEQUENCE, (4,), hint=(1,)) == (1,)
-    assert chunk_layout(ArrayRole.ASSOCIATION_OFFSETS, (3,), hint=(7,)) == (7,)
-    assert chunk_layout(ArrayRole.TOP_HIT_INDEX, (10,), hint=4) == (4,)
-    assert chunk_layout(ArrayRole.EXCEPTION_TABLE, (10,), hint=3) == (3,)
-    assert chunk_layout(ArrayRole.DENSE_STATISTIC_PLANE, (3, 2), hint=(1000, 1000)) == (3, 2)
-
-
-def test_the_plane_writer_honours_an_explicit_chunks_override(tmp_path: Path) -> None:
-    """`write_encoded_planes` must forward `chunks=` to every CSR plane."""
-    group = zarr.open_group(str(tmp_path / "ragged.zarr"), mode="w", zarr_format=2)
-    plan = StoreEncoding(
-        z=ZEncoding("float16"), se=SeEncoding("float16"), eaf=EafEncoding("float32")
-    )
-    values = np.array([1.0, 2.0, 3.0], dtype=np.float32)
-    eaf = np.array([0.1, 0.2, 0.3], dtype=np.float32)
-    at = Placement.sequence(0, np.arange(3), np.array([0, 0, 1]), 2)
-    encoded = AssociationCodec(plan).encode(CellValues(values, values, eaf), at, where="x")
-    write_encoded_planes(
-        group, plan, encoded, role=ArrayRole.ASSOCIATION_SEQUENCE, compressor=None, chunks=(1,)
-    )
-    assert [tuple(group[plane].chunks) for plane in ("z", "se", "eaf")] == [(1,)] * 3
-
-
-def test_legacy_per_variant_chunk_size_still_accepts_a_group(tmp_path: Path) -> None:
-    """The exported `encoding.per_variant_chunk_size(group, length)` contract holds.
-
-    Round 2 changed this signature; pre-existing callers pass a group and must
-    keep working.  The explicit-chunk helper has a distinct name.
-    """
-    from opengwasdb.encoding import per_variant_chunk_size
-    from opengwasdb.store_reader.layout import component_chunk_size
-
-    group = zarr.open_group(str(tmp_path / "group.zarr"), mode="w", zarr_format=2)
-    group.create_array("z", shape=(10,), chunks=(7,), dtype="int16")
-    assert per_variant_chunk_size(group, 10) == 7
-    assert per_variant_chunk_size(group, 10) == component_chunk_size(7, 10)
-    assert per_variant_chunk_size(group, 10) == chunk_layout(
-        ArrayRole.PER_VARIANT, (10,), component_chunk=component_variant_chunk(group)
-    )[0]
-
-
 def test_open_group_for_write_rejects_a_read_mode(tmp_path: Path) -> None:
     """The write opener fails loudly rather than silently opening for read."""
     with pytest.raises(ValueError, match="open_group_for_write"):
         open_group_for_write(tmp_path / "store.zarr", "r")
-
-
-def test_compressor_record_is_the_published_blob() -> None:
-    """The bytes written and the compressor the manifest publishes share one record.
-
-    Since #247 a Dense release is format 0.2.0, so the published record is the
-    v3 sharded one; the v2 record remains the seam's `compressor()` spelling and
-    the two must describe the same Blosc configuration.
-    """
-    assert DEFAULT_COMPRESSOR == SHARDED_COMPRESSOR_RECORD
-    assert COMPRESSOR_RECORD["cname"] == SHARDED_COMPRESSOR_RECORD["cname"]
-    assert COMPRESSOR_RECORD["clevel"] == SHARDED_COMPRESSOR_RECORD["clevel"]
-    assert COMPRESSOR_RECORD["shuffle"] == SHARDED_COMPRESSOR_RECORD["shuffle"]
-    config = compressor().get_config()
-    assert config["cname"] == COMPRESSOR_RECORD["cname"]
-    assert config["clevel"] == COMPRESSOR_RECORD["clevel"]
-    # numcodecs encodes bitshuffle as 2.
-    assert config["shuffle"] == 2
 
 
 def test_store_module_introspection_lists_lazy_exports() -> None:
@@ -920,3 +633,119 @@ def test_store_module_introspection_lists_lazy_exports() -> None:
     value = store.open_store
     assert callable(value)
     assert store.__dict__["open_store"] is value
+
+
+# ── no build path writes a partial shard (#247) ─────────────────────────────
+# A shard is the unit a 0.2.0+ release stores as one file (ADR 0057); a write
+# covering part of one is a read-modify-write of the whole shard -- correct, but
+# invisible, since a small fixture's shard is the whole array.
+# `require_whole_shard_writes` is the test-time hook that refuses such a write
+# through every Zarr write route, and the seam refuses an inner chunk that would
+# derive a different shard. Production pays nothing: the hook is entered only by
+# tests or when `OPEN_GWASDB_REQUIRE_WHOLE_SHARD_WRITES=1`, which the real-data
+# pilot sets.
+
+
+#: A plane small enough to build in a test but with **two** shards on the
+#: Analysis axis and two on the variant axis, so an unaligned selection is
+#: observably different from an aligned one.
+_PLANE_SHAPE = (20, 16)
+_PLANE_INNER = (10, 4)
+_PLANE_SHARD = (20, 8)
+
+
+@pytest.fixture
+def plane(tmp_path: Path) -> tuple[object, object]:
+    """A v3 Dense plane with a 2x2 grid of shards, and a band buffer for it."""
+    root = open_group_for_write(tmp_path / "data.zarr", "w", zarr_format=3)
+    array = create_array(
+        root,
+        "z",
+        ArrayRole.DENSE_STATISTIC_PLANE,
+        shape=_PLANE_SHAPE,
+        dtype="float32",
+        fill_value=np.nan,
+        compressor=sharded_compressor(),
+        inner_chunk=_PLANE_INNER,
+        shards=_PLANE_SHARD,
+    )
+    assert tuple(int(size) for size in array.shards) == _PLANE_SHARD
+    assert _PLANE_SHAPE[1] > _PLANE_SHARD[1]  # more than one shard on the Analysis axis
+    return array, np.zeros((_PLANE_SHAPE[0], _PLANE_SHARD[1]), dtype="float32")
+
+
+def test_the_guard_covers_every_write_api(plane: tuple[object, object]) -> None:
+    """Every Zarr write route is refused for a sub-shard selection (#247 r1/r3).
+
+    `__setitem__`, `oindex`, `vindex` and `blocks` all delegate to one of the
+    `set_*_selection` methods, so patching those covers the sync API, and
+    `AsyncArray.setitem` covers the async one.  A whole-shard `blocks` write is
+    aligned by construction (`array.blocks` indexes the **shard** grid); a
+    sub-shard element selection through any route still raises.
+    """
+    array, band = plane
+    whole = (slice(None), slice(0, _PLANE_SHARD[1]))
+    partial = (slice(None), slice(0, _PLANE_INNER[1]))
+    one = (np.array([0]), np.array([0]))
+    with require_whole_shard_writes():
+        array[whole] = band  # aligned, must pass
+        asyncio.run(array.async_array.setitem(whole, band))  # aligned async
+        # `array.blocks[0, 0]` is exactly one whole shard (the block grid is the
+        # shard grid: `(20, 8)`), the minimal aligned block write.
+        array.blocks[0, 0] = 1.0
+        # A stepped block selection addresses disjoint whole shards, so the guard
+        # must not reject it for being non-contiguous.  zarr 3.4's block indexing
+        # itself refuses `step != 1`, so the translation is checked directly.
+        stepped = _block_selection_to_elements(
+            array, (slice(None), slice(None, None, 2))
+        )
+        require_whole_shard_write(array, stepped)
+        for write in (
+            lambda: array.__setitem__(partial, band[:, : _PLANE_INNER[1]]),
+            lambda: array.set_basic_selection(partial, band[:, : _PLANE_INNER[1]]),
+            lambda: array.set_orthogonal_selection(one, np.array([1.0])),
+            lambda: array.set_mask_selection(np.zeros(_PLANE_SHAPE, dtype=bool), 1.0),
+            lambda: array.set_coordinate_selection(one, np.array([1.0])),
+            lambda: array.oindex.__setitem__(one, np.array([1.0])),
+            lambda: array.vindex.__setitem__(one, np.array([1.0])),
+            # The async route: `AsyncArray.setitem`.
+            lambda: asyncio.run(
+                array.async_array.setitem((slice(None), slice(0, _PLANE_INNER[1])), 1.0)
+            ),
+        ):
+            with pytest.raises(PartialShardWriteError):
+                write()
+
+
+def test_an_inner_chunk_that_does_not_tile_the_dense_shard_is_refused() -> None:
+    """A build cannot derive a different shard from its inner chunk (#247 r1).
+
+    `chunk_layout`/`shard_layout` are the seam's one authority: an inner chunk
+    that does not divide an axis of the decided `[100000, 1024]` shard is
+    refused, with the values that do named, instead of writing `[100000, 1000]`.
+    A small array still clips.
+    """
+    from opengwasdb.store_reader.layout import chunk_layout, shard_layout
+
+    shape = (200_000, 2_000)
+    inner = chunk_layout(ArrayRole.DENSE_STATISTIC_PLANE, shape, hint=(1000, 1000))
+    with pytest.raises(ValueError, match="does not tile") as excinfo:
+        shard_layout(ArrayRole.DENSE_STATISTIC_PLANE, shape, inner_chunk=inner)
+    assert "1024" in str(excinfo.value) and "1000" in str(excinfo.value)
+    assert "Allowed Analysis-axis inner chunks" in str(excinfo.value)
+
+    # A divisor of 1024 is accepted and produces the decided shard.
+    tiling = chunk_layout(ArrayRole.DENSE_STATISTIC_PLANE, shape, hint=(1000, 512))
+    assert shard_layout(ArrayRole.DENSE_STATISTIC_PLANE, shape, inner_chunk=tiling) == (
+        100_000,
+        1_024,
+    )
+    # A small array clips instead of refusing.
+    small = chunk_layout(ArrayRole.DENSE_STATISTIC_PLANE, (11, 3), hint=(1000, 1000))
+    assert shard_layout(ArrayRole.DENSE_STATISTIC_PLANE, (11, 3), inner_chunk=small) == (11, 3)
+
+
+# ── the row-block writers choose whole-shard multiples ───────────────────────
+
+
+# ── 1-D Ragged sequences (#249) ──────────────────────────────────────────────

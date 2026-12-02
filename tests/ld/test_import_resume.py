@@ -1,17 +1,18 @@
 """Chromosome restart and deletion at the public import seam (opengwas/ogld#93)."""
 
-import io
-import json
+import socket
 from dataclasses import replace
 from pathlib import Path
 
-import numpy as np
 import pytest
 import zarr
 from fasta_genome import fasta_genome
+from import_cli_args import required_import_args
 
 import opengwasdb.ld
+from opengwasdb.ld.build.importing import run
 from opengwasdb.ld.build.importing.run import ImportInputs, import_panukb
+from opengwasdb.ld.cli import main
 
 FIXTURE = Path(__file__).parent / "data" / "panukb"
 
@@ -35,42 +36,6 @@ def complete_import(tmp_path_factory):
     inputs = fixture_inputs(root / "work")
     import_panukb(inputs, root / "complete.store")
     return inputs, root / "complete.store"
-
-
-def test_restart_does_not_fetch_closed_deleted_chromosome(complete_import, tmp_path) -> None:
-    original, complete = complete_import
-    inputs = replace(original, parts=None, work=tmp_path / "work", delete_parts=True)
-    fetches = []
-
-    def fetch(url):
-        name = url.rsplit("/", 1)[-1]
-        fetches.append(name)
-        return io.BytesIO((FIXTURE / name).read_bytes())
-
-    def interrupt(name):
-        assert name == "1"
-        raise InterruptedError("after first close")
-
-    out = tmp_path / "resumed.store"
-    with pytest.raises(InterruptedError, match="after first close"):
-        import_panukb(inputs, out, fetch=fetch, on_chromosome=interrupt)
-    assert not out.exists()
-    assert fetches == ["part-0"]
-    assert not (inputs.work / "parts" / "part-0").exists()
-    import_panukb(inputs, out, fetch=fetch)
-    assert fetches == ["part-0", "part-1"]
-    assert not (inputs.work / "parts" / "part-1").exists()
-    alids = [
-        f"{chrom}:{position}:{alleles}"
-        for chrom in (1, 2)
-        for position, alleles in ((1, "A:C"), (2, "A:G"), (4000001, "A:G"))
-    ]
-    with opengwasdb.ld.open(out) as resumed, opengwasdb.ld.open(complete) as uninterrupted:
-        np.testing.assert_array_equal(resumed.matrix(alids).r, uninterrupted.matrix(alids).r)
-        assert resumed.provenance["counts"] == uninterrupted.provenance["counts"]
-        assert (
-            resumed.provenance["source"]["sha256"] == uninterrupted.provenance["source"]["sha256"]
-        )
 
 
 def test_restart_refuses_a_closed_chromosome_claiming_another_panel(
@@ -108,25 +73,67 @@ def test_restart_rebuilds_chromosome_interrupted_before_root_metadata(
         assert store.provenance["n_variants"] == 6
 
 
-def test_restart_refuses_changed_ledger_after_part_deletion(complete_import, tmp_path) -> None:
-    original, _ = complete_import
-    ledger = tmp_path / "ledger.json"
-    ledger.write_bytes(original.ledger.read_bytes())
-    inputs = replace(original, ledger=ledger, parts=None, work=tmp_path / "work", delete_parts=True)
+# ------------------------------------------------------------------
 
-    def fetch(url):
-        return io.BytesIO((FIXTURE / url.rsplit("/", 1)[-1]).read_bytes())
+# `opengwasdb ld import --plan-only`: the plan and lifted tables, with no network.
+#
+# opengwas/opengwasdb-stores#542.
+#
+# A plan-only run writes `WORK/plan.json` and each `<chr>.lifted.npz`, then exits. It lists no
+# bucket and downloads nothing, and it never creates OUT. Its plan is the plan a full import
+# makes: a full import of the same command resumes from it.
 
-    def interrupt(_name):
-        raise InterruptedError("after close")
 
-    out = tmp_path / "resumed.store"
-    with pytest.raises(InterruptedError, match="after close"):
-        import_panukb(inputs, out, fetch=fetch, on_chromosome=interrupt)
-    assert not (inputs.work / "parts" / "part-0").exists()
-    changed = json.loads(ledger.read_text())
-    changed[0]["sha256"] = "0" * 64
-    ledger.write_text(json.dumps(changed))
-    with pytest.raises(ValueError, match="different inputs"):
-        import_panukb(inputs, out, fetch=fetch)
-    assert not out.exists()
+def import_args(out: Path, work: Path, *extra: str) -> list[str]:
+    """The small import, with no ledger and no supplied parts: a full run lists the bucket."""
+    return [
+        *required_import_args(out, work),
+        *extra,
+    ]
+
+
+class NetworkTouched(AssertionError):
+    pass
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    """Every way the import reaches the bucket raises, and each attempt is counted.
+
+    Making the fetcher touches no network, so `PinnedHttps()` returns a fetch that raises
+    when called: a full import whose ledger and parts are all supplied never calls it.
+    """
+    touched: list[str] = []
+
+    def refuse(what):
+        def call(*args, **kwargs):
+            touched.append(what)
+            raise NetworkTouched(what)
+
+        return call
+
+    monkeypatch.setattr(run, "PinnedHttps", lambda: refuse("fetch"))
+    monkeypatch.setattr(run, "inventory", refuse("inventory"))
+    monkeypatch.setattr(socket, "create_connection", refuse("socket.create_connection"))
+    monkeypatch.setattr(socket, "getaddrinfo", refuse("socket.getaddrinfo"))
+    return touched
+
+
+def test_plan_only_refuses_a_work_directory_pinning_other_inputs(
+    tmp_path, capsys, no_network
+) -> None:
+    out, work = tmp_path / "import.store", tmp_path / "work"
+    assert main(import_args(out, work, "--plan-only")) == 0
+    capsys.readouterr()
+    assert main(import_args(out, work, "--plan-only", "--far-target-bp", "9000000")) == 2
+    assert "pins different inputs" in capsys.readouterr().err
+    assert no_network == []
+
+
+def test_plan_only_refuses_an_output_that_exists(tmp_path, capsys, no_network) -> None:
+    out, work = tmp_path / "import.store", tmp_path / "work"
+    out.mkdir()
+    assert main(import_args(out, work, "--plan-only")) == 2
+    assert "exists" in capsys.readouterr().err
+    assert not (work / "plan.json").exists()
+    assert no_network == []

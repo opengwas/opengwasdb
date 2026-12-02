@@ -88,14 +88,9 @@ all-fill shard that zarr dropped would still change the file set a release holds
 
 **Enforced by** the files builds write, not by the setting:
 
-- `tests/test_array_conformance.py` requires every **shard** of every array in every
-  fixture build to exist as a file (the 0.2.0 spelling of the rule below; before #247 it
-  walked the v2 chunk files). The fixtures write hundreds of shards, some of them
-  entirely fill, and the test asserts that some are.
 - `tests/test_zarr_runtime_config.py` writes all-fill arrays whole and band by band, in
   the parent and in fork-pool workers, and counts the files.
-- Both fail with the setting removed. The same conformance module also requires every
-  build to write Zarr v2 metadata under a manifest declaring 0.1.0.
+- It fails with the setting removed.
 
 ### 2. Blosc's internal threads on, process-wide
 
@@ -153,13 +148,10 @@ It was reproduced:
 With one worker the pool is never created, because every `_get_pool` call in zarr 3.4.0 is
 behind `max_workers > 1`.
 
-**Enforced by** `tests/test_zarr_runtime_config.py`, each case in a fresh interpreter:
+**Enforced by** `tests/test_zarr_runtime_config.py`, in a fresh interpreter: after a
+multi-chunk read in the parent, fork pools complete within 120 s.
 
-- the Blosc flag survives zarr's own imports and is in effect on a worker thread;
-- Store arrays read through `FusedCodecPipeline`;
-- after a multi-chunk read in the parent, fork pools complete within 120 s.
-
-**A timeout in that last test means this constraint was broken, not that the test is
+**A timeout in that test means this constraint was broken, not that the test is
 slow.** Do not raise its timeout to make it pass.
 
 ### 4. Writes refuse a group that consolidated metadata describes

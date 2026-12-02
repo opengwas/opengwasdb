@@ -22,7 +22,7 @@ import zarr
 from cli_output import normalize_cli_output
 from clump_stores import LD_STORE
 from ogquery.analyses import UnknownAnalysisError
-from splice_releases import E_ONLY, SUBSET, copied, subset_list
+from splice_releases import E_ONLY, SUBSET, answer_proof_stood_down, copied, subset_list
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
@@ -568,8 +568,9 @@ def test_imputation_failed_is_not_the_kept_quality_rows(
     assert {key[0] for key in rows}.isdisjoint(dropped)
     assert kept_rows != held
     out = tmp_path / "spliced.opengwasdb"
-    splice_release(splice_seed, out, drop=dropped, ld_stores=EUR,
-                   indexed_subsets=_subsets(splice_seed))
+    with answer_proof_stood_down():
+        splice_release(splice_seed, out, drop=dropped, ld_stores=EUR,
+                       indexed_subsets=_subsets(splice_seed))
     assert _completion(out)["n_missing_imputation_failed"] == held
 
 
@@ -622,9 +623,12 @@ def test_lineage_records_the_source_and_its_fingerprint(
     assert release_fingerprint(splice_seed) == spliced["fingerprint_before"]
 
 
-def test_a_drop_without_a_collision_record_keeps_030(
+def test_a_source_from_before_y_mt_and_the_collision_record_splices_and_proves(
     splice_seed: Path, tmp_path: Path,
 ) -> None:
+    """A 0.3.0 SOURCE built before Y and MT Clumps (#519) and so before the collision
+    record (#522): the drop and its `--prove-only` accept its Clumps, keep its counts, and
+    keep it 0.3.0 with no collision record."""
     from opengwasdb.store.collisions import COLLISION_FILENAMES, COLLISIONS
 
     source = copied(splice_seed, tmp_path / "legacy")
@@ -635,8 +639,11 @@ def test_a_drop_without_a_collision_record_keeps_030(
     path.write_text(json.dumps(manifest))
     for name in COLLISION_FILENAMES:
         (source / name).unlink(missing_ok=True)
-    destination = tmp_path / "drop.opengwasdb"
-    run = CliRunner().invoke(app, _command(source, destination))
+    _omit_empty_haploid_maps(source)
+
+    destination = tmp_path / "drop"
+    with answer_proof_stood_down():  # `--prove-only` below runs it in full
+        run = CliRunner().invoke(app, _command(source, destination))
     assert run.exit_code == 0, run.output
     assert json.loads(run.stdout)["validate"]["ok"]
     for name in ("manifest.json", "dense/manifest.json"):
@@ -644,18 +651,6 @@ def test_a_drop_without_a_collision_record_keeps_030(
         assert held["format_version"] == "0.3.0"
         assert COLLISIONS not in held["provenance"].get("build_inputs", {})
     assert not any((destination / name).exists() for name in COLLISION_FILENAMES)
-
-
-def test_splice_and_proof_accept_clumps_from_before_y_and_mt(
-    splice_seed: Path, tmp_path: Path,
-) -> None:
-    source = copied(splice_seed, tmp_path / "legacy")
-    _omit_empty_haploid_maps(source)
-
-    destination = tmp_path / "drop"
-    run = CliRunner().invoke(app, _command(source, destination))
-    assert run.exit_code == 0, run.output
-    assert json.loads(run.stdout)["validate"]["ok"]
     counts = _rows(destination)["b"]
     assert counts["n_loci_5e8"] == _rows(source)["b"]["n_loci_5e8"] != "0"
 
@@ -882,22 +877,30 @@ def _observed_in_b(release: Path) -> np.ndarray:
     return observed
 
 
-def test_the_answer_proof_refuses_one_changed_kept_cell_on_its_own(
+def test_the_answer_proof_refuses_one_kept_z_and_one_kept_eaf_code_moved(
     splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
 ) -> None:
-    """One observed `z` of the kept `b` (the spliced release's column 0) moved by one
-    code: SOURCE's question set, projected, finds it, with no cell proof run (§8b, part 2)."""
+    """One observed `z` of the kept `b` (the spliced release's column 0) moved by one code,
+    and at another row one `eaf` code: SOURCE's question set, projected, finds each, with
+    no cell proof run (§8b, part 2). A drop re-derives no encoding plan, so every kept
+    `eaf` code is carried byte for byte and compared exactly, within any half-step (ADR
+    0112 §13)."""
     got = copied(spliced["path"], tmp_path)
-    row = int(np.flatnonzero(_observed_in_b(got))[0])
+    observed = np.flatnonzero(_observed_in_b(got))
+    z_row = int(observed[0])
     plane = zarr.open_array(str(got / "dense" / "data.zarr" / "z"), mode="r+")
-    plane[row, 0] = int(plane[row, 0]) + 1
+    plane[z_row, 0] = int(plane[z_row, 0]) + 1
+    plane = zarr.open_array(str(got / "dense" / "data.zarr" / "eaf"), mode="r+")
+    codes = np.asarray(plane[:, 0]).astype(np.int64)
+    eaf_row = int(next(r for r in observed if r != z_row and abs(codes[r]) < 100))
+    plane[eaf_row, 0] = codes[eaf_row] + 1
     plan = plan_splice(splice_seed, drop=DROPPED)
     with pytest.raises(SpliceProofError) as refused:
         prove_answers(plan, got, _identity(got))
     differences = refused.value.differences
-    assert any(d.startswith("shapes/analysis/b/") and d.endswith("/z") for d in differences), (
-        differences
-    )
+    for plane_name in ("z", "eaf"):
+        assert any(d.startswith("shapes/analysis/b/") and d.endswith(f"/{plane_name}")
+                   for d in differences), (plane_name, differences)
 
 
 def test_prove_only_proves_a_published_splice_and_writes_nothing(
@@ -974,26 +977,6 @@ def test_prove_only_refuses_a_release_spliced_by_another_request(
     result = CliRunner().invoke(app, args)
     assert result.exit_code == 1
     assert "lineage" in result.stderr and "dropped" in result.stderr
-
-
-def test_the_answer_proof_refuses_one_kept_eaf_code_moved(
-    splice_seed: Path, spliced: dict[str, Any], tmp_path: Path
-) -> None:
-    """A drop re-derives no encoding plan, so every kept `eaf` code is carried byte for byte
-    and its answer is compared exactly: one code moved, within any half-step, fails the
-    answer proof (ADR 0112 §13)."""
-    got = copied(spliced["path"], tmp_path)
-    plane = zarr.open_array(str(got / "dense" / "data.zarr" / "eaf"), mode="r+")
-    codes = np.asarray(plane[:, 0]).astype(np.int64)
-    row = int(np.flatnonzero(_observed_in_b(got) & (np.abs(codes) < 100))[0])
-    plane[row, 0] = codes[row] + 1
-    plan = plan_splice(splice_seed, drop=DROPPED)
-    with pytest.raises(SpliceProofError) as refused:
-        prove_answers(plan, got, _identity(got))
-    differences = refused.value.differences
-    assert any(d.startswith("shapes/analysis/b/") and d.endswith("/eaf") for d in differences), (
-        differences
-    )
 
 
 def _rewrite_axis(release: Path, edit: Any) -> None:

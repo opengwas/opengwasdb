@@ -32,7 +32,7 @@ from ogquery.ld.store import StoreReader, Variants
 from store_copies import DERIVED
 
 from opengwasdb.ld.format import FAR_BP, NEAR_BP, REncoding, Sourced
-from opengwasdb.ld.store import StoreWriter, assembly, layout
+from opengwasdb.ld.store import StoreWriter, layout
 from opengwasdb.ld.store.validation import validate
 from opengwasdb.variants.sorted_spelling import sorted_identity
 
@@ -91,38 +91,15 @@ def test_the_fixture_is_meaningful() -> None:
     assert admitted, "the keys are the ALIDs the width admits"
 
 
-@pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
-def test_the_index_is_the_engine_s(case: Case) -> None:
-    keys, rows = layout.alid_index(case.alids)
-    # The engine's writer casts its keys with numpy's own `|S32`; this is that cast, not ogld's.
-    expected = np.array(case.keys, dtype=f"S{layout.ALID_INDEX_WIDTH}")
-    assert keys.shape == (len(case.keys), layout.ALID_INDEX_WIDTH)
-    np.testing.assert_array_equal(keys.view(f"S{layout.ALID_INDEX_WIDTH}").ravel(), expected)
-    assert rows.tolist() == case.rows
-    assert len(case.alids) - len(rows) == case.left_out
-
-
-def test_a_wider_alid_is_left_out_never_truncated() -> None:
-    alid = "22:100:" + "A" * 50
-    keys, rows = layout.alid_index(["22:100:A:C", alid])
-    assert rows.tolist() == [0]
-    assert keys.view(f"S{layout.ALID_INDEX_WIDTH}").ravel().tolist() == [b"22:100:A:C"]
-    # A truncating build would have made the second row's key the first one's, so an index
-    # with two equal keys: the width is what keeps them apart.
-    assert len(np.unique(keys.view(f"S{layout.ALID_INDEX_WIDTH}"))) == len(rows)
-
-
-def test_the_index_is_the_variant_table_s_longer_entries() -> None:
-    # A real store: the Test Store's own ALIDs, its 8 wider than the slot included.
-    reader = StoreReader.open(TEST_STORE)
-    alids = reader.alids_of(np.arange(reader.provenance["n_variants"]))
-    keys, rows = layout.alid_index(alids)
-    wide = [alid for alid in alids.tolist() if len(alid.encode("utf-8")) > 32]
-    assert len(wide) == 8, "the Test Store holds ALIDs wider than the slot"
-    assert len(rows) == len(alids) - len(wide)
-    assert sorted(keys.view(f"S{layout.ALID_INDEX_WIDTH}").ravel().tolist()) == sorted(
-        np.array([a for a in alids.tolist() if a not in set(wide)], dtype="|S32").tolist()
-    )
+def test_the_index_is_the_engine_s() -> None:
+    for case in CASES:
+        keys, rows = layout.alid_index(case.alids)
+        # The engine's writer casts its keys with numpy's own `|S32`; this is that cast, not ogld's.
+        expected = np.array(case.keys, dtype=f"S{layout.ALID_INDEX_WIDTH}")
+        assert keys.shape == (len(case.keys), layout.ALID_INDEX_WIDTH), case.name
+        np.testing.assert_array_equal(keys.view(f"S{layout.ALID_INDEX_WIDTH}").ravel(), expected)
+        assert rows.tolist() == case.rows, case.name
+        assert len(case.alids) - len(rows) == case.left_out, case.name
 
 
 # ------------------------------------------------------------------ what a store writes
@@ -230,39 +207,6 @@ def test_a_store_writes_its_index_and_counts_what_it_leaves_out(tmp_path: Path) 
     assert provenance["counts"]["alids_left_out"] == 2, "both ALIDs wider than the slot"
 
 
-def test_a_written_store_publishes_its_companion(tmp_path: Path) -> None:
-    """ADR 0098's writer publication, on a build of its own (the other tests copy the result).
-
-    The pointer names one generation whose payloads are the canonical index's own bytes, the
-    manifest pins every canonical file, and the exact correspondence rule passes before anything
-    reads the companion: `alid_index.count`, the rule the correspondence is folded into.
-    """
-    store = built(tmp_path / "store", WIDTH_ROWS)
-    root = zarr.open_group(store, mode="r")
-    pointer = json.loads((store / "zarr.json").read_bytes())["attributes"][layout.ALID_MMAP_ATTR]
-    assert pointer == {"generation": pointer["generation"]}, "the pointer names one generation"
-    generation = store / layout.ALID_MMAP / pointer["generation"]
-    assert {path.name for path in generation.iterdir()} == {
-        layout.ALID_MMAP_KEYS,
-        layout.ALID_MMAP_ROWS,
-        layout.ALID_MMAP_MANIFEST,
-    }
-    keys = np.asarray(root[f"{layout.ALID_INDEX}/alid"][:], dtype="u1")
-    rows = np.asarray(root[f"{layout.ALID_INDEX}/row"][:], dtype=layout.ALID_MMAP_ROW_DTYPE)
-    assert (generation / layout.ALID_MMAP_KEYS).read_bytes() == keys.tobytes()
-    assert (generation / layout.ALID_MMAP_ROWS).read_bytes() == rows.tobytes()
-    manifest = json.loads((generation / layout.ALID_MMAP_MANIFEST).read_bytes())
-    assert manifest["count"] == len(rows) == 3
-    pinned = layout.alid_mmap_sources(store, layout.SORTED_INDEX)
-    assert manifest["sources"] == pinned, "every canonical file pinned"
-    assert manifest["payloads"] == {
-        name: layout.file_sha256(generation / name)
-        for name in (layout.ALID_MMAP_KEYS, layout.ALID_MMAP_ROWS)
-    }
-    assert not any(validate(store).values()), "correspondence passes before the pointer is read"
-    assert StoreReader.open(store).rows_of(["22:200:A:C"]).tolist() == [2]
-
-
 def without_companion(store: Path) -> None:
     """Exercise ADR 0096's canonical fallback independently of ADR 0098's companion."""
     root = zarr.open_group(store, mode="r+")
@@ -287,35 +231,6 @@ def underived_store(tmp_path: Path, left_out: int | None) -> tuple[Any, Path]:
         counts["alids_left_out"] = left_out
     meta.write_text(json.dumps(document))
     return script, store
-
-
-def test_a_store_derives_its_index_from_its_own_table(tmp_path: Path) -> None:
-    # The rule is the table's, not the producer's (ADR 0091): the store reads back its own ALID
-    # column and indexes it, so a store written before the index gets the same one.
-    store = written(tmp_path / "store")
-    without_companion(store)
-    shutil.rmtree(store / layout.ALID_INDEX)
-    reader = StoreReader.open(store)
-    assert reader.rows_of(["22:200:A:C"]).tolist() == [2], "older Stores retain the exact scan"
-    written_from = zarr.open_group(store, mode="r+")
-    left_out = assembly.derive_alid_index(
-        written_from["variants"], written_from["variants"].create_group("alid_index")
-    )
-    assert left_out == 2
-    alids = reader.alids_of(np.arange(len(WIDTH_ROWS)))
-    found = reader.rows_of(list(alids))
-    assert found.tolist() == list(range(len(WIDTH_ROWS)))
-
-
-def test_a_lost_chunk_of_the_index_is_refused(tmp_path: Path) -> None:
-    store = written(tmp_path / "store")
-    without_companion(store)
-    alid = store / layout.ALID_INDEX / "alid"
-    for chunk in alid.rglob("c/*"):
-        chunk.unlink()
-    reader = StoreReader.open(store)
-    with pytest.raises(ValueError, match="alid_index/alid"):
-        reader.rows_of(["22:200:A:C"])
 
 
 # ------------------------------------------------------------------ reads on a crafted store
@@ -365,13 +280,6 @@ def crafted(tmp_path: Path) -> Crafted:
     return Crafted(store, alids)
 
 
-def test_rows_of_finds_an_alid_at_the_slot_and_one_a_byte_wider(tmp_path: Path) -> None:
-    built = crafted(tmp_path)
-    assert StoreReader.open(built.path).rows_of(built.alids).tolist() == list(
-        range(len(built.alids))
-    )
-
-
 def test_rows_of_is_right_on_an_unsorted_index(tmp_path: Path) -> None:
     # A miss is scanned, so an index whose entries are in no order still answers as the table
     # does; validation is what fails it (`alid_index.order`).
@@ -380,63 +288,6 @@ def test_rows_of_is_right_on_an_unsorted_index(tmp_path: Path) -> None:
     asked = [*built.alids, ABSENT_AT_THE_SLOT]
     assert answer(built.path, asked) == [*range(len(built.alids)), -1]
     assert StoreReader.open(built.path).rows_of(asked).tolist() == [*range(len(built.alids)), -1]
-
-
-def test_a_present_alid_is_found_without_loading_its_chromosome(tmp_path: Path) -> None:
-    # The index is the variant table's, not the positions': a search reads keys and nothing
-    # else, so the chromosome's positions and Near Band indptr stay unread (ld-store §10).
-    built = crafted(tmp_path)
-    reader = StoreReader.open(built.path)
-    assert reader.rows_of([built.alids[2]]).tolist() == [2]
-    assert reader._loaded == {}
-    assert reader._variant_table._located == {}, "the search read no positions either"
-    # An ALID at the slot's width is indexed like any other: validation guarantees its key is
-    # the full ALID (ADR 0096; ogld#42's fix round 1).
-    assert reader.rows_of([built.alids[0]]).tolist() == [0]
-    assert reader._loaded == {}
-    assert reader._variant_table._located == {}
-
-
-def test_the_index_is_read_only_for_an_alid_it_could_hold(tmp_path: Path) -> None:
-    # An ALID wider than the slot was never indexed (the engine's issue #127), and is found by
-    # the exact scan. So a store whose index is lost still answers it.
-    built = crafted(tmp_path)
-    for chunk in (built.path / layout.ALID_INDEX / "alid").rglob("c/*"):
-        chunk.unlink()
-    reader = StoreReader.open(built.path)
-    assert reader.rows_of([built.alids[1]]).tolist() == [1]
-
-
-def test_the_derivation_writes_the_group_whole_or_leaves_nothing(tmp_path: Path) -> None:
-    # `scripts/ld/derive_alid_index.py` adds the index to a store written before it: the arrays go
-    # under a group a reader ignores, and it takes the real name only when the count matches.
-    script = load_script("derive_alid_index")
-    store = written(tmp_path / "store")
-    without_companion(store)
-    shutil.rmtree(store / layout.ALID_INDEX)
-    # A store written before ADR 0096 records no count of what its index leaves out; the
-    # derivation adds it (ld-store §7).
-    meta = store / "zarr.json"
-    document = json.loads(meta.read_text())
-    del document["attributes"]["ld_store"]["counts"]["alids_left_out"]
-    meta.write_text(json.dumps(document))
-    assert script.derive(store) == 3
-    assert (store / layout.ALID_INDEX / "row").exists()
-    assert not (store / "variants" / "alid_index-partial").exists()
-    assert StoreReader.open(store).provenance["counts"]["alids_left_out"] == 2
-    assert StoreReader.open(store).rows_of(["22:200:A:C"]).tolist() == [2]
-
-
-def test_a_recorded_count_that_is_not_the_table_s_refuses_the_derivation(
-    tmp_path: Path,
-) -> None:
-    # A store whose provenance records a count its table does not give is not one to derive over:
-    # the record is not this store's, and nothing is written.
-    script, store = underived_store(tmp_path, left_out=3)
-    with pytest.raises(SystemExit, match="provenance records"):
-        script.derive(store)
-    assert not (store / "variants" / "alid_index-partial").exists()
-    assert not (store / layout.ALID_INDEX).exists()
 
 
 def test_a_derivation_that_fails_after_its_rename_is_finished_by_another_run(

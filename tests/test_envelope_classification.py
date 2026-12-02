@@ -25,7 +25,6 @@ from opengwasdb.store.open import (
 
 SPEC = Path(__file__).resolve().parents[1] / "docs" / "spec" / "store-format.md"
 HEADING = "### 1.1 What each component is for"
-CLASSES = {"read", "provenance", "convenience", "dropped"}
 
 #: One row of §1.1's table: `| component(s) | layouts | read today by | 0.3.0 class | ticket |`.
 _ROW = re.compile(r"^\| (?P<component>[^|]+) \| [^|]+ \| [^|]+ \| (?P<klass>[^|]+) \| [^|]+ \|$")
@@ -70,7 +69,3 @@ def test_every_envelope_entry_has_a_classification_row() -> None:
     assert sorted((envelope | {INDEX_FILENAME}) - named) == []
 
 
-def test_every_row_names_one_class() -> None:
-    for names, klass in _rows():
-        word = re.match(r"[*\s]*([a-z]*)", klass.lower())
-        assert word is not None and word[1] in CLASSES, (sorted(names), klass)

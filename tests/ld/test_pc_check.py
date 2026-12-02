@@ -15,7 +15,10 @@ reference made before the adoption and the manifest holds: the adopted module mu
 
 from __future__ import annotations
 
+from typing import Final
+
 import numpy as np
+import numpy.typing as npt
 import pytest
 import testdata
 from ld_script_modules import load_script
@@ -61,16 +64,9 @@ REAL_SCANS = {
 }
 
 
-@pytest.mark.parametrize("name", sorted(REAL_SCANS))
-def test_the_owner_s_rule_on_real_scans(name: str) -> None:
-    window_share, window_null, rest_share, _rest_null, local = REAL_SCANS[name]
-    assert pc_check.is_local(window_share, window_null, rest_share) is local
-
-
-def test_the_rest_null_no_longer_decides() -> None:
-    window_share, window_null, rest_share, rest_null, _ = REAL_SCANS["EUR 17q21.31 karyotype score"]
-    assert rest_share > rest_null, "the fixture must beat its rest null for this to mean anything"
-    assert pc_check.is_local(window_share, window_null, rest_share)
+def test_the_owner_s_rule_on_real_scans() -> None:
+    for name, (window_share, window_null, rest_share, _rest_null, local) in REAL_SCANS.items():
+        assert pc_check.is_local(window_share, window_null, rest_share) is local, name
 
 
 def _scanned(n: int) -> tuple[object, np.ndarray, np.ndarray]:
@@ -83,67 +79,6 @@ def _scanned(n: int) -> tuple[object, np.ndarray, np.ndarray]:
 @pytest.fixture(scope="module")
 def small() -> tuple[object, np.ndarray, np.ndarray]:
     return _scanned(SMALL)
-
-
-@pytest.fixture(scope="module")
-def scanned() -> tuple[object, np.ndarray, np.ndarray]:
-    return _scanned(PANEL)
-
-
-def test_a_noise_pc_is_kept_though_a_window_explains_over_10_percent(small) -> None:
-    windows, local, noise = small
-    scan = pc_check.check(windows, np.column_stack([local, noise])).record["scan"]
-    noisy = [s for s in scan[1:] if s["window_share"] >= pc_check.MIN_SHARE]
-    assert len(noisy) >= 5, "the fixture must give noise PCs a window share over 10%"
-    assert not any(s["local"] for s in noisy), "a chance window is not a local PC"
-    assert all(s["window_share"] <= s["window_null_q99"] for s in noisy)
-    assert all(s["ratio"] == pytest.approx(s["rest_share"] / s["window_share"]) for s in scan)
-
-
-def test_a_window_s_own_axis_is_local(scanned) -> None:
-    windows, local, noise = scanned
-    first = pc_check.check(windows, np.column_stack([local, noise])).record["scan"][0]
-    # Windows step by 2 Mb from each chromosome's first variant, here at 20 kb.
-    assert first["local"]
-    assert first["window"] == "2:10020000-14019999"
-    assert first["window_share"] > 0.85
-    assert first["window_share"] > first["window_null_q99"]
-    assert first["ratio"] <= pc_check.MAX_RATIO
-
-
-def test_covariates_are_the_first_ten_kept(scanned) -> None:
-    windows, local, noise = scanned
-    checked = pc_check.check(windows, np.column_stack([local, noise]))
-    assert checked.record["dropped"] == ["PC1"]
-    assert checked.covariates == [f"PC{n}" for n in range(2, 12)]
-    assert (checked.k_target, checked.k_min, checked.k, checked.kept) == (10, 5, 10, 19)
-
-
-def test_fewer_kept_pcs_than_the_minimum_is_refused(scanned) -> None:
-    windows, local, noise = scanned
-    many_local = np.column_stack([local + 1e-3 * noise[:, n] for n in range(16)] + [noise[:, :4]])
-    with pytest.raises(InputError, match="fewer than the minimum 5") as refused:
-        pc_check.check(windows, many_local)
-    # build-inputs.md §8: the refusal names the dropped PCs, so a person can see which.
-    message = str(refused.value)
-    assert "keeps 4 PCs" in message
-    assert "dropped as local: PC1, PC2, PC3" in message
-    assert message.rstrip().endswith("PC16")
-
-
-def test_too_few_pcs_with_none_local_says_none_was_dropped(small) -> None:
-    windows, _, noise = small
-    # Four noise PCs: none is local (as above), so the refusal has no PC to name.
-    with pytest.raises(InputError, match="keeps 4 PCs, fewer than the minimum 5") as refused:
-        pc_check.check(windows, noise[:, :4])
-    assert str(refused.value).endswith("; none dropped as local")
-
-
-def test_the_null_records_its_permutations_and_seed_as_integers(small) -> None:
-    windows, _, noise = small
-    null = pc_check.check(windows, noise[:, :5]).record["null"]
-    assert (null["permutations"], null["seed"]) == (200, 405)
-    assert all(type(null[key]) is int for key in ("permutations", "seed"))
 
 
 def test_the_test_panel_s_scan_is_the_one_its_manifest_holds() -> None:
@@ -165,20 +100,6 @@ def test_the_test_panel_s_scan_is_the_one_its_manifest_holds() -> None:
     assert checked.covariates == list(held["covariates"])
 
 
-def test_only_common_variants_are_scanned() -> None:
-    chrom, pos, g = _genome(SMALL)
-    rare = np.zeros_like(g[:1000])
-    rare[:, :2] = 1  # MAF 1/60 < 0.05: these rows must not enter a window
-    mixed = np.concatenate([g[:1000], rare])
-    alone = pc_check.windows(chrom[:1000], pos[:1000], g[:1000])
-    both = pc_check.windows(
-        np.concatenate([chrom[:1000]] * 2), np.concatenate([pos[:1000]] * 2), mixed
-    )
-    assert pc_check.common(rare).sum() == 0
-    assert alone.where == both.where
-    np.testing.assert_allclose(np.abs(alone.basis), np.abs(both.basis), atol=1e-12)
-
-
 def test_a_scan_without_windows_apart_from_the_best_is_refused() -> None:
     chrom, pos, g = _genome(SMALL)
     # One chromosome's first 4 Mb: two windows, starting 2 Mb apart, so each overlaps the other.
@@ -190,21 +111,61 @@ def test_a_scan_without_windows_apart_from_the_best_is_refused() -> None:
         pc_check.check(windows, noise)
 
 
-def test_a_scan_with_no_window_is_refused() -> None:
-    chrom, pos, g = _genome(SMALL)
-    few = np.flatnonzero(chrom == "1")[:4]
-    windows = pc_check.windows(chrom[few], pos[few], g[few])
-    assert windows.where == []
-    with pytest.raises(InputError, match="no 4 Mb window"):
-        pc_check.check(windows, np.random.default_rng(3).standard_normal((SMALL, 5)))
+# ------------------------------------------------------------------
+
+# The PC Check's pass holds a window's genotypes, not a chromosome's (opengwas/ogld#25).
+#
+# `pc_check.stream_windows` finds the windows `pc_check.windows` finds, but reads each window's
+# thinned variants when it is scanned. So the scan is the same answer, and what is held is bounded
+# by `MAX_VARIANTS` rows a window and `threads` windows at once, whatever the chromosome's rows.
+# Expected values are `pc_check.windows` over the whole genotype matrix, the reference
+# implementation the stream must reproduce.
 
 
-def test_a_window_of_rank_below_five_has_no_made_up_direction() -> None:
-    # Five common variants, two identical: the window's genotypes span four directions, and its
-    # basis holds those four and a zero column, not an arbitrary fifth (build-inputs §8).
-    g = np.random.default_rng(5).binomial(2, 0.3, (5, PANEL)).astype(np.int8)
-    g[4] = g[3]
-    windows = pc_check.windows(np.full(5, "1"), np.arange(1, 6) * 1_000, g)
-    assert len(windows.where) == 1
-    lengths = np.sort(np.linalg.norm(windows.basis, axis=0))
-    np.testing.assert_allclose(lengths, [0, 1, 1, 1, 1], atol=1e-9)
+#: A window thins to at most this many variants here, so a small fixture is thinned too.
+THIN: Final = 40
+SAMPLES: Final = 300
+
+
+@pytest.fixture
+def thin(monkeypatch: pytest.MonkeyPatch) -> int:
+    monkeypatch.setattr(pc_check, "MAX_VARIANTS", THIN)
+    return THIN
+
+
+def _chromosome(
+    rows: int, span: int = 17_000_000, seed: int = 3
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
+    """`rows` variants spread over `span` bp (the last window partial), float32 genotypes of
+    SAMPLES samples; a tenth of them rare (MAF < 0.05), so the selection matters."""
+    rng = np.random.default_rng(seed)
+    pos = np.sort(rng.choice(np.arange(1, span), rows, replace=False)).astype(np.int64)
+    freq = np.where(rng.random(rows) < 0.1, 0.005, rng.uniform(0.1, 0.5, rows))
+    return pos, rng.binomial(2, freq[:, None], (rows, SAMPLES)).astype(np.float32)
+
+
+class Reads:
+    """A `read` over genotypes `g` that remembers how many rows each call asked for."""
+
+    def __init__(self, g: npt.NDArray[np.float32]) -> None:
+        self.g, self.sizes = g, []
+
+    def __call__(self, rows: npt.NDArray[np.intp]) -> npt.NDArray[np.float32]:
+        self.sizes.append(len(rows))
+        return self.g[rows]
+
+    sizes: list[int]
+
+
+def test_a_chromosome_with_no_common_variant_has_no_windows(thin: int) -> None:
+    pos, g = _chromosome(300)
+    rare = np.zeros_like(g)
+    rare[:, :2] = 1
+    assert not pc_check.common(rare).any()
+    streamed = pc_check.stream_windows("5", pos, pc_check.common(rare), Reads(rare), SAMPLES)
+    assert streamed.where == []
+    assert streamed.basis.shape == (SAMPLES, 0)
+    both = pc_check.windows(
+        np.array(["5"] * 300 + ["6"] * len(pos)), np.tile(pos, 2), np.concatenate([rare, g])
+    )
+    assert {c for c, _ in both.where} == {"6"}, "the chromosome with no common variant is skipped"

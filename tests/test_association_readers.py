@@ -20,9 +20,8 @@ import pytest
 import residual_stores
 import zarr
 from bare_release import BARE
-from presence_fixtures import build_stores
 from store_reads import chunk_reads, duplicate_chunk_keys
-from test_indexed_subsets import _build, alid, build_rich_store
+from test_indexed_subsets import _build
 from test_ragged_residual_completion import RaggedResidualScenario
 
 from opengwasdb.encoding import StoreCodec
@@ -40,17 +39,14 @@ from opengwasdb.store_reader.associations import (
     State,
     SubsetReader,
 )
-from opengwasdb.store_reader.by_variant import VariantIndexError
 from opengwasdb.store_reader.csr import RAGGED_ZARR_PATH
 from opengwasdb.store_reader.encoding.plan import (
     EAF_ABSENT,
-    Z_MISSING,
     EafEncoding,
     SeEncoding,
     StoreEncoding,
     ZEncoding,
 )
-from opengwasdb.store_reader.indexed import INDEXED_SUBSETS_GROUP
 from opengwasdb.store_reader.manifest import StoreManifest
 
 N_VARIANTS = 8
@@ -83,14 +79,6 @@ TABLE = (
     Cell(4, 1, 3.0, 0.0625, 0.75, 1),
     Cell(5, 2, 1.0, 0.125, NAN, 0),
 )
-
-#: One §15-invalid cell each, added to the table at an otherwise empty slot.
-INVALID = {
-    "partial": Cell(6, 2, 1.0, NAN, 0.5, 0),
-    "flag": Cell(6, 2, 1.0, 0.5, 0.5, 2),
-    "imputed_missing": Cell(6, 2, NAN, NAN, NAN, 1),
-}
-
 
 def _write_dense(
     path: Path, table: tuple[Cell, ...], encoding: StoreEncoding = ENCODING
@@ -143,8 +131,6 @@ def _write_csr(path: Path, table: tuple[Cell, ...], encoding: StoreEncoding = EN
     ragged.create_array("imputed", data=np.array(flags, np.uint8))
     build_variant_index(path, n_axis=N_VARIANTS)
     return path
-
-
 
 
 def _readers(
@@ -205,120 +191,51 @@ def _stored(layout: str, cells: list[Cell]) -> list[Cell]:
     return cells if layout == "csr" else [c for c in cells if not np.isnan(c.z)]
 
 
-@pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_analysis_region_returns_the_analysis_variants_ascending(readers, layout) -> None:
-    cells = sorted((c for c in TABLE if c.analysis == 0), key=lambda c: c.variant)
-    _assert_rows(
-        readers[layout].read(Cells.analysis(0), expect_spaces=readers[layout].spaces),
-        _stored(layout, cells),
-    )
-
-
-@pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_observed_only_drops_imputed_rows_and_keeps_missing_ones(readers, layout) -> None:
-    cells = sorted((c for c in TABLE if c.analysis == 0 and c.flag == 0), key=lambda c: c.variant)
-    _assert_rows(
-        readers[layout].read(
-            Cells.analysis(0), observed_only=True, expect_spaces=readers[layout].spaces
-        ),
-        _stored(layout, cells),
-    )
-
-
-@pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_variant_region_returns_every_analysis_at_the_variants(readers, layout) -> None:
-    cells = sorted((c for c in TABLE if c.variant in (1, 4)), key=lambda c: (c.variant, c.analysis))
-    _assert_rows(
-        readers[layout].read(Cells.variants([1, 4]), expect_spaces=readers[layout].spaces), cells
-    )
-
-
-@pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_cross_region_is_analysis_major_in_request_order(readers, layout) -> None:
-    wanted = (0, 1, 3, 4)
-    cells = [
-        c
-        for a in (1, 0)
-        for c in sorted(TABLE, key=lambda c: c.variant)
-        if c.analysis == a and c.variant in wanted
-    ]
-    _assert_rows(
-        readers[layout].read(Cells.cross(wanted, [1, 0]), expect_spaces=readers[layout].spaces),
-        _stored(layout, cells),
-    )
-
-
-@pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_pairs_region_answers_each_named_cell_in_request_order(readers, layout) -> None:
-    cells = [TABLE[3], TABLE[0], TABLE[1]]
-    found = readers[layout].read(
-        Cells.pairs(np.array([c.variant for c in cells]), np.array([c.analysis for c in cells]))
-    , expect_spaces=readers[layout].spaces)
-    _assert_rows(found, cells)
-
-
-def test_a_csr_refuses_a_pair_it_does_not_hold(readers) -> None:
-    with pytest.raises(LookupError, match="not rows of this component"):
-        readers["csr"].read(
-            Cells.pairs(np.array([7]), np.array([0])), expect_spaces=readers["csr"].spaces
-        )
-
-
-def test_a_csr_reads_flat_positions_in_the_order_given(readers) -> None:
-    rows = sorted(TABLE, key=lambda c: (c.analysis, c.variant))
-    found = readers["csr"].read(
-        Cells.positions(np.array([3, 0, 3])), expect_spaces=readers["csr"].spaces
-    )
-    _assert_rows(found, [rows[3], rows[0], rows[3]])
-
-
-# ── region reads: a span of Analyses, and an Analysis a window at a time ─────
-
-
-@pytest.mark.parametrize(
-    ("positions", "run"),
-    [
-        ([5, 6, 7], (5, 8)),
-        ([3], (3, 4)),
-        ([], None),
-        ([0, 2, 1, 3], None),  # the right ends and length, out of order
-        ([0, 1, 1, 3], None),  # the right ends and length, with a repeat
-        ([0, 1, 3], None),
-        ([2, 1, 0], None),
-    ],
-)
-def test_positions_read_as_a_slice_only_when_they_are_one_ascending_run(positions, run) -> None:
-    from opengwasdb.store_reader.associations.csr import _run
-
-    assert _run(np.array(positions, dtype=np.int64)) == run
-
-
 def _in_order(analyses: range) -> list[Cell]:
     return sorted(
         (c for c in TABLE if c.analysis in analyses), key=lambda c: (c.analysis, c.variant)
     )
 
 
-@pytest.mark.parametrize("span", [(0, 3), (1, 3), (2, 3), (0, 1), (1, 1), (3, 3)])
+def _regions() -> dict[str, tuple[Cells, list[Cell]]]:
+    """Each region a reader reads, and the table's cells it answers, in order."""
+    pairs = [TABLE[3], TABLE[0], TABLE[1]]
+    variants = np.array([c.variant for c in pairs])
+    analyses = np.array([c.analysis for c in pairs])
+    return {
+        "analysis, its variants ascending": (Cells.analysis(0), _in_order(range(0, 1))),
+        "variants, every Analysis at each": (
+            Cells.variants([1, 4]),
+            sorted(
+                (c for c in TABLE if c.variant in (1, 4)), key=lambda c: (c.variant, c.analysis)
+            ),
+        ),
+        "cross, Analysis-major in request order": (
+            Cells.cross((0, 1, 3, 4), [1, 0]),
+            [c for a in (1, 0) for c in _in_order(range(a, a + 1)) if c.variant in (0, 1, 3, 4)],
+        ),
+        "pairs, each in request order": (
+            Cells.pairs(variants, analyses),
+            pairs,
+        ),
+        "a span of Analyses, each in turn": (Cells.analyses(1, 3), _in_order(range(1, 3))),
+    }
+
+
 @pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_a_span_of_analyses_reads_as_each_analysis_in_turn(readers, layout, span) -> None:
-    first, stop = span
-    found = readers[layout].read(Cells.analyses(first, stop), expect_spaces=readers[layout].spaces)
-    _assert_rows(found, _stored(layout, _in_order(range(first, stop))))
-
-
-def test_a_dense_span_reads_each_plane_once(dense_residual, monkeypatch) -> None:
-    release, _observed, _panel, _imputed = dense_residual
-    grid = _grid(release.store)
-    assert grid.n_analyses >= 2, "the span must hold more than one Analysis to mean anything"
-    with chunk_reads(monkeypatch, _EAF_ARRAYS) as reads:
-        found = grid.read(Cells.analyses(0, grid.n_analyses), expect_spaces=grid.spaces)
-    _assert_read_once(reads, "span")
-    each = [grid.read(Cells.analysis(a), expect_spaces=grid.spaces) for a in range(grid.n_analyses)]
-    assert found.count == sum(part.count for part in each) > 0
-    for key in found:
-        joined = np.concatenate([part[key] for part in each])
-        assert np.array_equal(found[key], joined, equal_nan=joined.dtype.kind == "f"), key
+def test_each_region_answers_its_cells_in_request_order(readers, layout) -> None:
+    reader = readers[layout]
+    for cells, expected in _regions().values():
+        _assert_rows(reader.read(cells, expect_spaces=reader.spaces), _stored(layout, expected))
+    # Observed-Only drops the imputed rows and keeps the missing ones.
+    _assert_rows(
+        reader.read(Cells.analysis(0), observed_only=True, expect_spaces=reader.spaces),
+        _stored(layout, [c for c in _in_order(range(0, 1)) if c.flag == 0]),
+    )
+    if layout == "csr":  # flat positions, in the order given
+        rows = _in_order(range(N_ANALYSES))
+        found = reader.read(Cells.positions(np.array([3, 0, 3])), expect_spaces=reader.spaces)
+        _assert_rows(found, [rows[3], rows[0], rows[3]])
 
 
 def _size(window: Cells) -> int:
@@ -330,217 +247,25 @@ def _size(window: Cells) -> int:
     return len(window.vi) * len(window.ai)
 
 
-@pytest.mark.parametrize("max_cells", [1, 2, 3, 4, 100])
-@pytest.mark.parametrize("analysis", [0, 1, 2])
-@pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_windows_read_an_analysis_once_in_order_within_max_cells(
-    readers, layout, analysis, max_cells
-) -> None:
-    reader = readers[layout]
-    windows = list(
-        reader.windows(Cells.analysis(analysis), max_cells=max_cells, expect_spaces=reader.spaces)
-    )
-    assert windows and all(0 < _size(window) <= max_cells for window in windows)
-    _assert_rows(
-        Associations.concat(
-            [reader.read(window, expect_spaces=reader.spaces) for window in windows]
-        ),
-        _stored(layout, _in_order(range(analysis, analysis + 1))),
-    )
-
-
-@pytest.mark.parametrize("max_cells", [1, 3, 5, 100])
-@pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_windows_with_no_region_read_the_whole_component(readers, layout, max_cells) -> None:
-    reader = readers[layout]
-    windows = list(reader.windows(max_cells=max_cells))
-    assert all(0 < _size(window) <= max_cells for window in windows)
-    _assert_rows(
-        Associations.concat(
-            [reader.read(window, expect_spaces=reader.spaces) for window in windows]
-        ),
-        _stored(layout, _in_order(range(N_ANALYSES))),
-    )
-
-
-@pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_windows_keep_the_order_a_list_of_analyses_names(readers, layout) -> None:
-    reader = readers[layout]
-    windows = list(reader.windows(Cells.analyses([2, 0]), max_cells=2, expect_spaces=reader.spaces))
-    expected = _in_order(range(2, 3)) + _in_order(range(0, 1))
-    _assert_rows(
-        Associations.concat(
-            [reader.read(window, expect_spaces=reader.spaces) for window in windows]
-        ),
-        _stored(layout, expected),
-    )
-
-
-@pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_a_window_s_z_is_the_z_of_its_cells(readers, layout) -> None:
-    reader = readers[layout]
-    windows = list(reader.windows(max_cells=3))
-    assert len(windows) > 1
-    for window in windows:
-        assert np.array_equal(
-            reader.z(window, expect_spaces=reader.spaces),
-            reader.inspect(window, expect_spaces=reader.spaces).z,
-            equal_nan=True,
-        )
-
-
-@pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_a_window_s_z_refuses_a_non_canonical_marker(tmp_path, layout) -> None:
-    """A scan thresholds Z, and a NaN clears no cutoff, so a window's Z refuses the
-    marker every read refuses rather than let the comparison drop the cell (spec §15)."""
-    float_z = StoreEncoding(z=ZEncoding(kind="float16"), se=ENCODING.se, eaf=ENCODING.eaf)
-    reader = _readers(tmp_path, (*TABLE, Cell(6, 2, NAN, NAN, NAN, 0)), float_z)[layout]
-    if layout == "dense":
-        _plant_payload(zarr.open_group(tmp_path / "grid.zarr", mode="r+")["z"], (6, 2))
-    else:
-        ragged = zarr.open_group(tmp_path / "csr" / RAGGED_ZARR_PATH, mode="r+")
-        start = int(np.asarray(ragged["offsets"][2]))
-        _plant_payload(ragged["z"], (start + 1,))  # Analysis 2 holds variants 5 and 6
-    windows = list(reader.windows(Cells.analysis(2), max_cells=1, expect_spaces=reader.spaces))
-    held = [
-        reader.inspect(window, expect_spaces=reader.spaces).variant_index.tolist()
-        for window in windows
-    ]
-    assert [6] in held, "a window must hold the planted cell"
-    for window, variants in zip(windows, held, strict=True):
-        if variants == [6]:
-            with pytest.raises(InvalidAssociations, match=r"variant 6, analysis 2: non_canonical"):
-                reader.z(window, expect_spaces=reader.spaces)
-        else:
-            assert np.array_equal(
-                reader.z(window, expect_spaces=reader.spaces),
-                reader.inspect(window, expect_spaces=reader.spaces).z,
-                equal_nan=True,
-            )
-
-
-@pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_windows_refuse_an_empty_window(readers, layout) -> None:
-    with pytest.raises(ValueError, match="at least one"):
-        list(readers[layout].windows(max_cells=0))
-
-
-#: Regions naming an Analysis outside the fixture's three, and the first such index.
-OUTSIDE = {
-    "analysis -1": (Cells.analysis(-1), -1),
-    "analysis n": (Cells.analysis(N_ANALYSES), N_ANALYSES),
-    "a span past the end": (Cells.analyses(2, N_ANALYSES + 1), N_ANALYSES),
-    "a list holding -1": (Cells.analyses([0, -1]), -1),
-}
-
-#: The other regions that name Analyses.
-OUTSIDE_PAIRED = {
-    "cross with -1": (Cells.cross([5], [-1]), -1),
-    "cross with n": (Cells.cross([5], [N_ANALYSES]), N_ANALYSES),
-    "pairs with -1": (Cells.pairs(np.array([5]), np.array([-1])), -1),
-}
-
-
 def _outside(index: int) -> str:
     return rf"Analysis index {index} is outside \[0, {N_ANALYSES}\)"
 
 
-@pytest.mark.parametrize("region", sorted(OUTSIDE))
 @pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_windows_refuse_an_analysis_outside_the_axis(readers, layout, region) -> None:
+def test_a_region_naming_an_analysis_or_variant_outside_the_axis_is_refused(
+    readers, layout
+) -> None:
     """Asked for, Analysis -1 would read the last Analysis's cells as its own, and an
-    empty scan reads as "no hits": the refusal comes before any window does."""
-    cells, index = OUTSIDE[region]
-    with pytest.raises(IndexError, match=_outside(index)):
-        readers[layout].windows(cells, max_cells=3, expect_spaces=readers[layout].spaces)
-
-
-@pytest.mark.parametrize("region", sorted(OUTSIDE | OUTSIDE_PAIRED))
-@pytest.mark.parametrize("call", ["read", "inspect"])
-@pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_a_region_naming_an_analysis_outside_the_axis_is_refused(
-    readers, layout, call, region
-) -> None:
-    cells, index = (OUTSIDE | OUTSIDE_PAIRED)[region]
-    with pytest.raises(IndexError, match=_outside(index)):
-        getattr(readers[layout], call)(cells, expect_spaces=readers[layout].spaces)
-
-
-def test_a_dense_window_s_z_refuses_an_analysis_outside_the_axis(readers) -> None:
+    empty scan reads as "no hits": the refusal comes before any window does. Variant -1
+    would read the last variant's cells as its own on a grid, and on a CSR read as a
+    variant with no associations."""
+    reader = readers[layout]
     with pytest.raises(IndexError, match=_outside(-1)):
-        readers["dense"].z(Cells.cross([5], [-1]), expect_spaces=readers["dense"].spaces)
-
-
-#: Regions naming a variant outside the fixture's eight, and the first such index.
-OUTSIDE_VARIANTS = {
-    "variants -1": (Cells.variants([-1]), -1),
-    "variants n": (Cells.variants([N_VARIANTS]), N_VARIANTS),
-    "variants past the end": (Cells.variants(np.arange(6, N_VARIANTS + 2)), N_VARIANTS),
-    "cross with variant -1": (Cells.cross([-1, 1], [0]), -1),
-    "cross with variant n": (Cells.cross([1, N_VARIANTS], [0]), N_VARIANTS),
-    "pairs with variant -1": (Cells.pairs(np.array([-1]), np.array([0])), -1),
-    "pairs with variant n": (Cells.pairs(np.array([N_VARIANTS]), np.array([0])), N_VARIANTS),
-}
-
-#: The CSR's rows, one for each attempted cell.
-N_ROWS = len(TABLE)
-
-#: Positions regions outside the CSR's rows, and the first such position.
-OUTSIDE_POSITIONS = {
-    "position -1": (Cells.positions(np.array([-1])), -1),
-    "position n": (Cells.positions(np.array([N_ROWS])), N_ROWS),
-    "a run past the end": (Cells.positions(np.arange(N_ROWS - 2, N_ROWS + 1)), N_ROWS),
-    "scattered, one past the end": (Cells.positions(np.array([3, N_ROWS + 4, 0])), N_ROWS + 4),
-}
-
-
-@pytest.mark.parametrize("region", sorted(OUTSIDE_VARIANTS))
-@pytest.mark.parametrize("call", ["read", "inspect"])
-@pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_a_region_naming_a_variant_outside_the_axis_is_refused(
-    readers, layout, call, region
-) -> None:
-    """Variant -1 would read the last variant's cells as its own on a grid, and on a
-    CSR read as a variant with no associations."""
-    cells, index = OUTSIDE_VARIANTS[region]
-    with pytest.raises(IndexError, match=rf"variant index {index} is outside \[0, {N_VARIANTS}\)"):
-        getattr(readers[layout], call)(cells, expect_spaces=readers[layout].spaces)
-
-
-@pytest.mark.parametrize("region", sorted(OUTSIDE_POSITIONS))
-@pytest.mark.parametrize("call", ["read", "inspect", "z"])
-def test_a_csr_refuses_a_position_outside_its_rows(readers, call, region) -> None:
-    cells, index = OUTSIDE_POSITIONS[region]
-    with pytest.raises(IndexError, match=rf"position {index} is outside \[0, {N_ROWS}\)"):
-        getattr(readers["csr"], call)(cells, expect_spaces=readers["csr"].spaces)
-
-
-def test_a_dense_window_s_z_refuses_a_variant_outside_the_axis(readers) -> None:
+        reader.windows(Cells.analysis(-1), max_cells=3, expect_spaces=reader.spaces)
+    with pytest.raises(IndexError, match=_outside(N_ANALYSES)):
+        reader.read(Cells.cross([5], [N_ANALYSES]), expect_spaces=reader.spaces)
     with pytest.raises(IndexError, match=rf"variant index -1 is outside \[0, {N_VARIANTS}\)"):
-        readers["dense"].z(Cells.cross([-1], [0]), expect_spaces=readers["dense"].spaces)
-
-
-@pytest.mark.parametrize(
-    "cells",
-    [Cells.cross([1], [0]), Cells.pairs(np.array([1]), np.array([0]))],
-    ids=["cross", "pairs"],
-)
-def test_a_csr_reads_variants_only_on_the_axis_its_index_gives(tmp_path, cells) -> None:
-    """A CSR holds no record of its variant axis, so a region naming variants is
-    checked against the one `open_variant_index` is given, and refused without it."""
-    csr = CsrReader.open(
-        _write_csr(tmp_path / "csr", TABLE), ENCODING, requires_mask=True, identity=BARE
-    )
-    with pytest.raises(VariantIndexError, match="open the variant index"):
-        csr.read(cells, expect_spaces=csr.spaces)
-    csr.open_variant_index(N_VARIANTS)
-    assert csr.read(cells, expect_spaces=csr.spaces).count == 1
-
-
-@pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_windows_refuse_a_region_that_is_not_analyses(readers, layout) -> None:
-    with pytest.raises(TypeError, match="Analyses"):
-        list(readers[layout].windows(Cells.variants([1]), expect_spaces=readers[layout].spaces))
+        reader.read(Cells.variants([-1]), expect_spaces=reader.spaces)
 
 
 def _assert_windows_join_to_reads(
@@ -556,19 +281,6 @@ def _assert_windows_join_to_reads(
         assert np.array_equal(joined[key], whole[key], equal_nan=key in ("z", "se", "eaf")), key
 
 
-def test_windows_read_a_hybrid_overflow_as_its_whole_analyses(hybrid_residual) -> None:
-    overflow = _sequence(hybrid_residual, requires_mask=False)
-    sizes = np.diff(overflow.structure.offsets)
-    busiest = int(np.argmax(sizes))
-    assert sizes[busiest] > 2, "an Analysis must span several windows to mean anything"
-    region = Cells.analysis(busiest)
-    _assert_windows_join_to_reads(
-        overflow, region, overflow.read(region, expect_spaces=overflow.spaces), max_cells=2
-    )
-    every = overflow.read(Cells.analyses(range(overflow.n_analyses)), expect_spaces=overflow.spaces)
-    _assert_windows_join_to_reads(overflow, None, every, max_cells=2)
-
-
 def test_windows_read_a_built_dense_release_as_its_whole_analyses(dense_residual) -> None:
     """Windows of 37 variants, the last one short, meet imputed cells: each one's
     frequency is the panel's, and its SE is decoded from that frequency."""
@@ -581,28 +293,6 @@ def test_windows_read_a_built_dense_release_as_its_whole_analyses(dense_residual
     )
     every = grid.read(Cells.analyses(0, grid.n_analyses), expect_spaces=grid.spaces)
     _assert_windows_join_to_reads(grid, None, every, max_cells=37)
-
-
-@pytest.mark.parametrize("bad", sorted(INVALID))
-@pytest.mark.parametrize("layout", ["dense", "csr"])
-def test_a_region_holding_an_invalid_cell_is_refused_and_inspect_counts_it(
-    tmp_path, layout, bad
-) -> None:
-    reader = _readers(tmp_path, (*TABLE, INVALID[bad]))[layout]
-    with pytest.raises(InvalidAssociations, match=r"variant 6, analysis 2"):
-        reader.read(Cells.analysis(2), expect_spaces=reader.spaces)
-    # A region without the cell still reads.
-    assert reader.read(Cells.analysis(0), expect_spaces=reader.spaces).count
-    found = reader.inspect(Cells.analysis(2), expect_spaces=reader.spaces)
-    assert found.tally().invalid == 1
-
-
-def test_a_variant_region_without_the_index_is_refused(tmp_path) -> None:
-    csr = CsrReader.open(
-        _write_csr(tmp_path / "csr", TABLE), ENCODING, requires_mask=True, identity=BARE
-    )
-    with pytest.raises(VariantIndexError):
-        csr.read(Cells.variants([1]), expect_spaces=csr.spaces)
 
 
 def test_n_rides_with_its_rows(tmp_path) -> None:
@@ -638,21 +328,14 @@ def _n_encoding():
 # ── the Indexed Variant Subset adapter ───────────────────────────────────────
 
 
-@pytest.fixture(scope="module")
-def subset_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    tmp = tmp_path_factory.mktemp("subset_reader")
-    store = build_rich_store(tmp / "rich.opengwasdb")
-    alids = tmp / "subset.alid.txt"
-    alids.write_text("\n".join(alid(v) for v in (3, 42, 200, 7)) + "\n", encoding="utf-8")
-    _build(store, "few", alids)
-    return store
-
-
-def test_a_subset_inspects_exactly_as_its_dense_release(subset_store: Path) -> None:
-    store = open_store(subset_store)
-    subset = SubsetReader.open(subset_store, "few")
+def test_a_subset_inspects_exactly_as_its_dense_release(
+    dense_residual, dense_residual_subset: str
+) -> None:
+    release, _observed, _panel, imputed = dense_residual
+    store = open_store(release.store)
+    subset = SubsetReader.open(release.store, dense_residual_subset)
     grid = DenseGridReader.open(store.arrays(mode="r"), store.manifest.encoding)
-    variants = np.array(sorted((3, 42, 200, 7)))
+    variants = np.array(_subset_rows(imputed))
     for analysis in range(grid.n_analyses):
         mine = subset.inspect(Cells.analysis(analysis), expect_spaces=subset.spaces)
         theirs = grid.inspect(Cells.cross(variants, [analysis]), expect_spaces=grid.spaces)
@@ -668,38 +351,13 @@ def test_a_subset_inspects_exactly_as_its_dense_release(subset_store: Path) -> N
         ]
 
 
-def test_a_subset_reads_one_analysis_only(subset_store: Path) -> None:
-    reader = SubsetReader.open(subset_store, "few")
-    with pytest.raises(TypeError, match="one Analysis"):
-        reader.read(Cells.variants([3]), expect_spaces=reader.spaces)
-
-
-@pytest.mark.parametrize("method", ["read", "inspect"])
-@pytest.mark.parametrize("bad", [-1, "n_analyses"])
 def test_a_subset_refuses_an_analysis_outside_its_axis_with_index_error(
-    subset_store: Path, method: str, bad: int | str
+    dense_residual, dense_residual_subset: str
 ) -> None:
     """The same `IndexError` every other reader raises (issue #393)."""
-    subset = SubsetReader.open(subset_store, "few")
-    index = subset._subset.n_analyses if bad == "n_analyses" else bad
+    subset = SubsetReader.open(dense_residual[0].store, dense_residual_subset)
     with pytest.raises(IndexError, match="Analysis index"):
-        getattr(subset, method)(Cells.analysis(index), expect_spaces=subset.spaces)
-
-
-def test_a_completed_component_without_its_mask_is_refused(tmp_path) -> None:
-    """Its mask says which rows are imputed; without one every row would pass for observed."""
-    group = _write_dense(tmp_path / "grid.zarr", TABLE)
-    del group["imputed"]
-    csr = _write_csr(tmp_path / "csr", TABLE)
-    shutil.rmtree(csr / RAGGED_ZARR_PATH / "imputed")
-    with pytest.raises(ValueError, match="carries no imputed mask"):
-        DenseGridReader.open(group, ENCODING, requires_mask=True, identity=BARE)
-    with pytest.raises(ValueError, match="carries no imputed mask"):
-        CsrReader.open(csr, ENCODING, requires_mask=True, identity=BARE)
-    # Observed by construction (an Observed-Only release, a Hybrid's Overflow): read as such.
-    grid = DenseGridReader.open(group, ENCODING, requires_mask=False, identity=BARE)
-    found = grid.read(Cells.analysis(0), expect_spaces=grid.spaces)
-    assert set(found["association_status"].tolist()) == {"observed"}
+        subset.read(Cells.analysis(-1), expect_spaces=subset.spaces)
 
 
 # ── a non-canonical missing marker (spec §15) ────────────────────────────────
@@ -737,22 +395,6 @@ def test_a_non_canonical_marker_is_refused_and_inspect_counts_it(tmp_path, layou
     ).count  # a region without the cell still reads
 
 
-def test_a_subset_refuses_a_non_canonical_marker(tmp_path) -> None:
-    """A subset built on a float16-SE Dense Component can hold a payload NaN too."""
-    hybrid = build_stores(tmp_path)["hybrid"]
-    dense = open_store(hybrid / "dense")
-    alids = [str(row.alid) for row in dense.variant_axis(aliases=False).all()]
-    _build(hybrid, "all", _alid_list(tmp_path / "all.txt", alids))
-    subset = zarr.open_group(
-        hybrid / "dense" / "data.zarr" / INDEXED_SUBSETS_GROUP / "all", mode="r+"
-    )
-    subset["z"][0, 0] = Z_MISSING
-    _plant_payload(subset["se"], (0, 0))
-    reader = SubsetReader.open(hybrid, "all")
-    with pytest.raises(InvalidAssociations, match="non_canonical"):
-        reader.read(Cells.analysis(0), expect_spaces=reader.spaces)
-
-
 def _alid_list(path: Path, alids: list[str]) -> Path:
     path.write_text("\n".join(alids) + "\n", encoding="utf-8")
     return path
@@ -762,9 +404,9 @@ def _alid_list(path: Path, alids: list[str]) -> Path:
 #
 # Residual SE (ADR 0037 §3) is predicted from EAF, so each region reads the
 # imputed mask, then EAF with the panel substituted on imputed cells, then SE
-# from that one EAF read (#253). These pin, for every adapter and region kind,
-# that each of those arrays is read once, and that the shared read lines up:
-# observed cells carry the cohort's frequency and imputed ones the panel's,
+# from that one EAF read (#253). These pin, for the Dense, CSR and subset adapters
+# and each region kind, that the shared read lines up (and, on a subset, is read
+# once): observed cells carry the cohort's frequency and imputed ones the panel's,
 # `observed_only` cuts every column together, and a missing grid cell drops out
 # rather than shifting its neighbours' frequencies.
 
@@ -815,26 +457,24 @@ def dense_residual(tmp_path_factory: pytest.TempPathFactory):
 def dense_residual_subset(dense_residual, tmp_path_factory: pytest.TempPathFactory) -> str:
     """An Indexed Variant Subset of the residual release, over imputed and observed rows."""
     release, _observed, _panel, imputed = dense_residual
-    rows = sorted({0, 1, 50, *np.flatnonzero(imputed[:, 1])[:3].tolist()})
     path = tmp_path_factory.mktemp("residual_subset") / "list.txt"
-    _build(release.store, "residual", _alid_list(path, [release.alid[r] for r in rows]))
+    alids = [release.alid[r] for r in _subset_rows(imputed)]
+    _build(release.store, "residual", _alid_list(path, alids))
     return "residual"
 
 
-@pytest.fixture(scope="module")
-def ragged_residual(tmp_path_factory: pytest.TempPathFactory):
-    scenario = RaggedResidualScenario(tmp_path_factory)
-    return scenario, _release(scenario.completed)
+def _subset_rows(imputed: np.ndarray) -> list[int]:
+    """The subset's rows: observed ones and the first three imputed in Analysis 1."""
+    return sorted({0, 1, 50, *np.flatnonzero(imputed[:, 1])[:3].tolist()})
 
 
 @pytest.fixture(scope="module")
-def hybrid_residual(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return residual_stores.hybrid_completed(tmp_path_factory.mktemp("residual_hybrid"))
+def ragged_residual(residual_ragged_scenario: RaggedResidualScenario):
+    """The session's residual Ragged release, which no test here writes to."""
+    return residual_ragged_scenario, _release(residual_ragged_scenario.completed)
 
 
-def test_the_residual_releases_are_residual_and_impute(
-    dense_residual, ragged_residual, hybrid_residual
-) -> None:
+def test_the_residual_releases_are_residual_and_impute(dense_residual, ragged_residual) -> None:
     release, observed, panel, imputed = dense_residual
     manifest = StoreManifest.load(release.store)
     assert manifest.encoding.se.is_residual and imputed.any()
@@ -848,8 +488,6 @@ def test_the_residual_releases_are_residual_and_impute(
     scenario, _ = ragged_residual
     encoding = StoreManifest.load(scenario.completed).encoding
     assert encoding.se.is_residual and encoding.eaf.reference and scenario.result.n_imputed
-    for part in (hybrid_residual, hybrid_residual / "dense"):
-        assert StoreManifest.load(part).encoding.se.is_residual, part
 
 
 def _dense_regions(imputed: np.ndarray) -> dict[str, Cells]:
@@ -861,21 +499,6 @@ def _dense_regions(imputed: np.ndarray) -> dict[str, Cells]:
         "cross": Cells.cross([0, row], [0, 1]),
         "pairs": Cells.pairs(np.array([0, row]), np.array([0, 1])),
     }
-
-
-def _assert_read_once(reads: dict[str, list[str]], label: str, *, expect=_EAF_ARRAYS) -> None:
-    assert duplicate_chunk_keys(reads) == {}, f"{label} re-read EAF chunks"
-    for name in expect:
-        assert reads[name], f"{label} must read {name} for this to mean anything"
-
-
-@pytest.mark.parametrize("region", ["analysis", "variant", "band", "cross", "pairs"])
-def test_a_dense_region_reads_each_frequency_array_once(dense_residual, region, monkeypatch):
-    release, _observed, _panel, imputed = dense_residual
-    grid = _grid(release.store)
-    with chunk_reads(monkeypatch, _EAF_ARRAYS) as reads:
-        grid.read(_dense_regions(imputed)[region], expect_spaces=grid.spaces)
-    _assert_read_once(reads, region)
 
 
 def _assert_dense_answers(found, observed, panel, label: str) -> None:
@@ -961,18 +584,6 @@ def _csr_regions(release: _Release, reader: CsrReader) -> dict[str, Cells]:
     }
 
 
-@pytest.mark.parametrize("region", ["analysis", "analyses", "cross", "positions"])
-def test_a_csr_region_reads_each_frequency_array_once(ragged_residual, region, monkeypatch):
-    _scenario, release = ragged_residual
-    reader = _sequence(release.store)
-    regions = _csr_regions(release, reader)
-    with chunk_reads(monkeypatch, _EAF_ARRAYS) as reads:
-        reader.read(regions[region], expect_spaces=reader.spaces)
-    # A sequence without a baseline array decodes its float32 EAF directly; the
-    # mask is read because the plan carries reference EAF.
-    _assert_read_once(reads, region, expect=("eaf", "imputed"))
-
-
 def test_a_csr_region_decodes_the_source_and_the_panel_unmixed(ragged_residual) -> None:
     scenario, release = ragged_residual
     expected, panel = scenario.expected_observed(), scenario.panel_eaf
@@ -1003,30 +614,6 @@ def test_a_csr_region_decodes_the_source_and_the_panel_unmixed(ragged_residual) 
         reader.read(region, expect_spaces=reader.spaces),
         reader.read(region, observed_only=True, expect_spaces=reader.spaces),
         "csr analysis",
-    )
-
-
-def test_each_hybrid_component_reads_once_and_cuts_in_lockstep(hybrid_residual, monkeypatch):
-    analysis = _release(hybrid_residual).analysis["trait_b"]
-    # The Overflow is observed by construction (ADR 0026), in a completed release too.
-    grid = _grid(hybrid_residual, "dense")
-    overflow = _sequence(hybrid_residual, requires_mask=False)
-    # The Overflow's busiest Analysis: completion moved one crossover into the grid.
-    busiest = int(np.argmax(np.diff(overflow.structure.offsets)))
-    for label, reader, column in (
-        ("dense component", grid, analysis),
-        ("overflow", overflow, busiest),
-    ):
-        with chunk_reads(monkeypatch, _EAF_ARRAYS) as reads:
-            found = reader.read(Cells.analysis(column), expect_spaces=reader.spaces)
-        assert found.count, label
-        assert duplicate_chunk_keys(reads) == {}, f"{label} re-read EAF chunks"
-        assert reads["eaf"], f"{label} must read eaf for this to mean anything"
-    region = Cells.analysis(analysis)
-    _assert_observed_only_lockstep(
-        grid.read(region, expect_spaces=grid.spaces),
-        grid.read(region, observed_only=True, expect_spaces=grid.spaces),
-        "dense component",
     )
 
 

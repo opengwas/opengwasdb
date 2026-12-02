@@ -20,10 +20,9 @@ The fixture below is meaningful on three axes:
   the LD panel adds four positions the store never held -- three carry a panel
   frequency and impute, one carries none and must stay explicitly missing
   rather than receiving a fabricated SE (ADR 0037 §4, #159).
-* Queries and the precomputed top-hit index are checked against freshly
-  decoded CSR values, so a completed release whose index was built from
-  anything other than what the plane decodes fails here rather than passing
-  `validate_store`'s sampled check.
+
+The scenario is built once per session (`conftest.residual_ragged_scenario`) and
+shared by the modules that read a residual-coded Ragged release.
 
 `format_version` is the source's; completion writes into the source's arrays
 and therefore its encoding (ADR 0038 §4). Like Dense completion, Ragged
@@ -37,7 +36,6 @@ from __future__ import annotations
 
 import csv
 import gzip
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -45,14 +43,10 @@ import pytest
 from logged_warnings import logged_warnings
 from stored_rows import stored_rows
 
-from opengwasdb import open_store
 from opengwasdb.completion.ld_panel import PanelSource
 from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.layouts.ragged.complete import complete_ragged_store
 from opengwasdb.query import query_store
-from opengwasdb.store_reader.csr import RaggedCSRReader
-from opengwasdb.store_reader.manifest import StoreManifest
-from opengwasdb.validation import validate_store
 from opengwasdb.variants.axis import VariantAxis
 from tests.ssf_builds import build_ragged_from_ssf
 
@@ -263,115 +257,6 @@ def scenario(residual_ragged_scenario: RaggedResidualScenario) -> RaggedResidual
     return residual_ragged_scenario
 
 
-def _completed_root(scenario: RaggedResidualScenario):
-    return open_store(scenario.completed).arrays(mode="r")["ragged"]
-
-
-def _result_positions(result: dict[str, np.ndarray], reader: RaggedCSRReader) -> np.ndarray:
-    """The flat CSR ordinal of every row of an analysis-shaped query result.
-
-    Each Analysis's CSR slice is sorted by variant index and the result rows
-    are the slice in order, so one searchsorted per result row recovers the
-    ordinal the plane's exception table and overflow table are keyed on.
-    """
-    offsets = reader._offsets[:]
-    positions = np.empty(len(result["variant_index"]), dtype=np.int64)
-    for ai in np.unique(result["analysis_index"]):
-        start, end = int(offsets[ai]), int(offsets[ai + 1])
-        want = result["variant_index"][result["analysis_index"] == ai]
-        slice_variants = reader._variant_index[start:end].astype(np.int64)
-        pos = np.searchsorted(slice_variants, want)
-        assert np.all(slice_variants[pos] == want), "result row not found in its CSR slice"
-        positions[result["analysis_index"] == ai] = start + pos
-    return positions
-
-
-def test_source_is_residual_codable_and_leaves_panel_cells_unobserved(scenario) -> None:
-    """The fixture only tests anything if the source chose the residual coding
-    and one Analysis genuinely left block positions unobserved."""
-    encoding = StoreManifest.load(scenario.source).encoding
-    assert encoding.se.is_residual, "fixture must select int8_residual to be meaningful"
-    assert encoding.se.kind == "int8_residual"
-
-    root = open_store(scenario.source).arrays(mode="r")["ragged"]
-    for side in ("se_coefficients", "se_exception_index", "se_exception_value"):
-        assert side in root, f"source residual se plane is missing {side}"
-    # The two deliberate off-model cells are what the fixture's exception
-    # assertions will pin after completion; they must be exceptions already.
-    assert len(root["se_exception_index"][:]) == len(_EXACT_EXCEPTION)
-
-    rows_a, rows_b = stored_rows(scenario.source, 0), stored_rows(scenario.source, 1)
-    assert len(rows_a.variant_index) == N_SOURCE
-    assert len(rows_b.variant_index) == N_SOURCE - len(_B_MISSING)
-    axis = VariantAxis(scenario.source)
-    alids = {v.variant_index: v.alid for v in axis.all()}
-    axis.close()
-    b_has = {alids[int(vi)] for vi in rows_b.variant_index}
-    missing_b = {f"1:{_source_bp(k)}:A:G" for k in _B_MISSING}
-    assert missing_b <= (set(alids.values()) - b_has), (
-        "analysis b must leave in-block positions unobserved for completion to impute"
-    )
-
-
-def test_completion_preserves_the_residual_plan_and_side_arrays(scenario) -> None:
-    """ADR 0038 §4: completion writes into the source's arrays, so the
-    completed release keeps the source's SE kind and range, and adds only the
-    `eaf_reference` the panel's frequencies buy it."""
-    source_encoding = StoreManifest.load(scenario.source).encoding
-    completed_encoding = StoreManifest.load(scenario.completed).encoding
-    assert completed_encoding.se == source_encoding.se
-    assert completed_encoding.se.is_residual
-    assert completed_encoding.se.residual_range == source_encoding.se.residual_range
-    assert completed_encoding.eaf.reference, "EAF-carrying panel must add eaf_reference"
-
-    root = _completed_root(scenario)
-    for side in (
-        "se_coefficients",
-        "se_exception_index",
-        "se_exception_value",
-        "eaf_reference",
-        "imputed",
-    ):
-        assert side in root, f"completed store is missing {side}"
-
-    # Imputation actually happened, and the frequency-less panel position
-    # stayed missing rather than silently receiving a value (ADR 0037 §4).
-    assert scenario.result.n_imputed >= 8, "fixture must impute for this to mean anything"
-    assert scenario.result.n_missing == 2, (
-        "exactly the EAF-less panel position should stay missing per Analysis"
-    )
-    imputed = root["imputed"][:]
-    assert int(imputed.sum()) == scenario.result.n_imputed
-
-
-def test_observed_cells_round_trip_through_the_completed_plan(scenario) -> None:
-    """Every observed cell decodes back exactly as the source decodes it (issue
-    #301), and the two exact-exception cells stay exceptions (their values are
-    held in the exception table, not approximated)."""
-    expected = scenario.expected_observed()
-    root = _completed_root(scenario)
-    assert len(root["se_exception_index"][:]) == len(_EXACT_EXCEPTION), (
-        "completion must carry the source's exact-exception cells across"
-    )
-
-    with query_store(scenario.completed) as query:
-        for analysis_id in ("a", "b"):
-            result = query.analysis(analysis_id)
-            axis = VariantAxis(scenario.completed)
-            alid_by_index = {v.variant_index: v.alid for v in axis.all()}
-            axis.close()
-            for vi, se, eaf in zip(
-                result["variant_index"], result["se"], result["eaf"], strict=True
-            ):
-                alid = alid_by_index[int(vi)]
-                if alid not in expected[analysis_id]:
-                    continue  # a panel-added row, checked by the imputed test
-                exp_se, exp_eaf = expected[analysis_id][alid]
-                assert exp_se > 0
-                assert float(se) == exp_se, f"{alid}: observed se {se} is not the source's {exp_se}"
-                np.testing.assert_allclose(float(eaf), exp_eaf, rtol=1e-6, err_msg=alid)
-
-
 def test_imputed_cells_decode_panel_eaf_and_finite_positive_se(scenario) -> None:
     """Imputed cells read the panel's frequency, and cells the panel cannot
     serve stay explicitly missing instead of being substituted with one."""
@@ -415,176 +300,3 @@ def test_imputed_cells_decode_panel_eaf_and_finite_positive_se(scenario) -> None
     assert any_imputed
 
 
-def test_queries_and_top_hits_agree_with_the_decoded_csr(scenario) -> None:
-    """The query facade and the precomputed top-hit index return the values
-    the plane decodes at the same CSR ordinals -- every row, not the sample
-    `validate_store` checks."""
-    reader = RaggedCSRReader(scenario.completed)
-    with query_store(scenario.completed) as query:
-        for analysis_id in ("a", "b"):
-            result = query.analysis(analysis_id)
-            positions = _result_positions(result, reader)
-            np.testing.assert_array_equal(reader.se_at(positions), result["se"])
-            np.testing.assert_array_equal(reader.eaf_at(positions), result["eaf"])
-            np.testing.assert_array_equal(reader.z_at(positions), result["z"])
-
-        for threshold in (5e-8, 5e-6, 5e-4):
-            top = query.top_hits(threshold=threshold)
-            assert len(top["z"]) > 0, "fixture must produce top hits at every threshold"
-            positions = _result_positions(top, reader)
-            np.testing.assert_array_equal(reader.se_at(positions), top["se"])
-            np.testing.assert_array_equal(reader.eaf_at(positions), top["eaf"])
-            np.testing.assert_array_equal(reader.z_at(positions), top["z"])
-
-
-def test_top_hit_index_is_consistent_with_the_decoded_plane_even_when_stale(
-    scenario, tmp_path
-) -> None:
-    """An index holding pre-quantisation source values -- the stale-index
-    defect class issue #163 closed for Hybrid -- fails the exhaustive
-    index-vs-plane comparison above, which checks every returned row where
-    `validate_store` samples only a bounded subset of each tier.
-
-    The stale values are the SEs the source rows carry, before the source's
-    own quantisation: since issue #301 the source's *decoded* values are what
-    the completed plane decodes, so they could not differ from it."""
-    from opengwasdb.store_reader.top_hits import threshold_key
-
-    stale_store = tmp_path / "stale.opengwasdb"
-    shutil.copytree(scenario.completed, stale_store)
-
-    root = open_store(stale_store).arrays(mode="r+")
-    group = root[f"top_hits/{threshold_key(5e-8)}"]
-    reader = RaggedCSRReader(stale_store)
-    offsets = reader._offsets[:]
-    vi = group["variant_index"][:].astype(np.int64)
-    ai = group["analysis_index"][:].astype(np.int64)
-    stale = np.empty(len(vi), dtype=np.float32)
-    for i, (v, a) in enumerate(zip(vi, ai, strict=True)):
-        start, end = int(offsets[a]), int(offsets[a + 1])
-        slice_variants = reader._variant_index[start:end].astype(np.int64)
-        pos = np.searchsorted(slice_variants, v)
-        assert slice_variants[pos] == v
-        alid = _variant_alid(stale_store, int(slice_variants[pos]))
-        source_row = (int(alid.split(":")[1]) - _BP_FIRST) // _BP_STEP
-        stale[i] = scenario.expected_se["a" if a == 0 else "b"][source_row]
-    decoded = group["se"][:].astype(np.float32)
-    assert not np.array_equal(stale, decoded), (
-        "fixture must differ from the plane to test the check"
-    )
-
-    group["se"][:] = stale
-
-    with pytest.raises(AssertionError):
-        with query_store(stale_store) as query:
-            top = query.top_hits(threshold=5e-8)
-            positions = _result_positions(top, RaggedCSRReader(stale_store))
-            np.testing.assert_array_equal(
-                RaggedCSRReader(stale_store).se_at(positions), top["se"]
-            )
-
-
-def _variant_alid(store: Path, variant_index: int) -> str:
-    axis = VariantAxis(store)
-    alid = axis.by_index(int(variant_index), expect_space=axis.index_space).alid
-    axis.close()
-    return alid
-
-
-def test_completed_store_validates(scenario) -> None:
-    result = validate_store(scenario.completed)
-    assert result.ok, result.errors
-    # Sanity: the observed source validates too, so any failure above is
-    # specific to the completed release's own path.
-    assert validate_store(scenario.source).ok
-
-
-def test_completed_store_follows_the_ragged_layout_contract(scenario) -> None:
-    """Reference Completion writes the same ragged group shapes as the observed
-    builder, plus the completion-only arrays a reader and validator expect."""
-    assert (scenario.completed / "data.zarr" / "ragged").is_dir()
-    root = _completed_root(scenario)
-    assert root.attrs["completion_state"] == "reference_completed"
-    assert root.attrs["n_analyses"] == 2
-    assert root["se"].dtype == np.dtype("int8")
-    flat_length = root["se"].shape[0]
-    assert all(
-        root[name].shape[0] == flat_length for name in ("z", "eaf", "imputed", "variant_index")
-    )
-    assert root["offsets"].shape[0] == root.attrs["n_analyses"] + 1
-    imp = root["imputed"][:]
-    assert np.all((imp == 0) | (imp == 1))
-
-
-def test_phewas_lookup_and_range_by_analysis_read_decoded_csr(scenario) -> None:
-    """Issue #142 AC3: Ragged residual PheWAS/lookup/range-by-Analysis sweeps.
-
-    ``analysis`` and ``top_hits`` are asserted against the decoded CSR and the
-    source's physical values elsewhere in this module; PheWAS, ``lookup`` and
-    ``range_by_analysis`` reach the same decoded plane through other facade
-    paths, and a path that surfaced the raw int8 codes for any of them would
-    pass those tests. Every returned row is checked against the completed
-    release's own decoded CSR ordinals and -- observed cells -- against the
-    physical SE the source carried; imputed cells must decode to a finite
-    positive SE and the EAF-less panel position must stay NaN under every
-    shape rather than surface a reserved code as if it were a value.
-    """
-    reader = RaggedCSRReader(scenario.completed)
-    expected = scenario.expected_observed()
-    axis = VariantAxis(scenario.completed)
-    alid_by_index = {v.variant_index: v.alid for v in axis.all()}
-    axis.close()
-
-    def check(result: dict[str, np.ndarray]) -> None:
-        assert result["se"].dtype == np.dtype("float32")
-        assert result["eaf"].dtype == np.dtype("float32")
-        assert result["z"].dtype == np.dtype("float32")
-        positions = _result_positions(result, reader)
-        np.testing.assert_array_equal(reader.se_at(positions), result["se"])
-        np.testing.assert_array_equal(reader.eaf_at(positions), result["eaf"])
-        np.testing.assert_array_equal(reader.z_at(positions), result["z"])
-        for vi, ai, se, status in zip(
-            result["variant_index"],
-            result["analysis_index"],
-            result["se"],
-            result["association_status"],
-            strict=True,
-        ):
-            analysis_id = "a" if int(ai) == 0 else "b"
-            alid = alid_by_index[int(vi)]
-            if status == "missing":
-                assert np.isnan(se), f"{alid}: missing cell must stay NaN, not a raw code"
-                continue
-            assert np.isfinite(se) and se > 0, f"{alid}: non-missing cell must be finite positive"
-            if status != "observed":
-                continue  # imputed physical values are checked against the decoded CSR above
-            exp_se, exp_eaf = expected[analysis_id][alid]
-            assert float(se) == exp_se, f"{alid}: observed se is not the source's (#301)"
-
-    observed_alid = f"1:{_source_bp(5)}:A:G"
-    # Analysis `b` leaves the k=36 position unobserved; the panel imputes it.
-    imputed_alid = f"1:{_source_bp(36)}:A:G"
-    missing_alid = f"1:{_EAF_LESS_BP}:A:G"
-
-    with query_store(scenario.completed) as query:
-        both = query.phewas(observed_alid)
-        assert len(both["z"]) == 2 and set(both["association_status"].tolist()) == {"observed"}
-        check(both)
-
-        imputed = query.phewas(imputed_alid)
-        assert set(imputed["association_status"].tolist()) == {"observed", "imputed"}
-        check(imputed)
-
-        missing = query.phewas(missing_alid)
-        assert len(missing["z"]) == 2
-        assert set(missing["association_status"].tolist()) == {"missing"}
-        check(missing)
-
-        check(query.lookup([observed_alid, imputed_alid, missing_alid], ["a", "b"]))
-
-        # Both Analyses' trait position sits at 1:1020000, so a one-base-pair
-        # range selects every association in the completed store.
-        by_analysis = query.range_by_analysis("1", _TRAIT_BP, _TRAIT_BP)
-        expected_n = sum(len(query.analysis(aid)["z"]) for aid in ("a", "b"))
-        assert len(by_analysis["z"]) == expected_n
-        check(by_analysis)

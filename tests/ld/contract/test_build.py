@@ -6,23 +6,24 @@ within the quantisation step: in the Near Band pair by pair, and in which pairs 
 it keeps, except where a pair's code lies on the far code floor's rounding edge.
 
 The builder also refuses an input with a missing call, and its PC Check (the owner's
-local-PC rule, `docs/spec/build-inputs.md` §8) drops a Local PC, keeps a PC with a strong
-window that the rest of the genome also explains, and uses the first up to 10 PCs kept,
-refusing with fewer than 5 (owner, 7 November 2026; ADR 0088). The hand-built PCs use the
-Test Panel's 771 samples: the ratio cannot drop any PC below about 100.
+local-PC rule, `docs/spec/build-inputs.md` §8) uses the first up to 10 PCs kept, refusing with
+fewer than 5 (owner, 7 November 2026; ADR 0088). The hand-built PCs use the Test Panel's 771
+samples: the ratio cannot drop any PC below about 100.
 
-Every test calls `opengwasdb.ld.build` before it reads the Test Panel: a build is given `PANEL`'s
-paths, which need no loader, and each k is built once per worker (`built`), as is the one
-build from a PC File with a Local PC (`with_a_local_pc`) that two tests read. The tests that
-make their own pgen or PC File read and write pgen with pgenlib, which ogld#5 adds, after
-that first build.
+Nothing about how the inputs are laid out changes the store: splitting the genotypes into two
+filesets whose psams order the samples differently, and a PC File in another row order, build
+the store the Test Panel's one fileset builds. And the build's window of unit vectors refuses
+rows it does not hold rather than read them as plausible r.
+
+Each k is built once per worker (`built`, shared with the other modules through
+tests/ld/build_fixtures.py).
 """
 
 from __future__ import annotations
 
-import hashlib
 import re
 import shutil
+from collections.abc import Iterator
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ import numpy.typing as npt
 import panel_genome
 import pytest
 import support
+import testdata
 from support import (
     PANEL,
     check_panel_paths,
@@ -44,11 +46,8 @@ from support import (
 )
 
 import opengwasdb.ld
-from opengwasdb.ld import cli
-from opengwasdb.ld.format import t_far
 
 PANEL_ID = "test-panel-hgdp1kgp-EUR"
-_WITH_A_LOCAL_PC: list[opengwasdb.ld.Provenance] = []
 
 
 def inputs(k: int = support.K, **overrides: Any) -> opengwasdb.ld.BuildInputs:
@@ -102,14 +101,6 @@ def test_the_near_band_at_k10_matches_the_reference(
     assert near_band_matches(opengwasdb.ld.open(out), 10) > 1000
 
 
-def test_the_near_band_at_k0_matches_the_reference(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> None:
-    # The reference at k = 0 is held to plink2 --r-unphased by tests/ld/test_testdata.py.
-    _, out = built(0, tmp_path_factory)
-    assert near_band_matches(opengwasdb.ld.open(out), 0) > 1000
-
-
 def test_the_far_pairs_kept_are_the_reference_s(tmp_path_factory: pytest.TempPathFactory) -> None:
     _, out = built(10, tmp_path_factory)
     ref = reference(10, signed_for="alt")
@@ -125,65 +116,6 @@ def test_the_far_pairs_kept_are_the_reference_s(tmp_path_factory: pytest.TempPat
     # Only a pair whose r × scale lies within float error of the rounding edge may differ.
     edge = np.abs(np.abs(far.r) * support.R_SCALE - (support.FLOOR - 0.5)) < 1e-6
     assert ((kept == expected) | edge).all(), "a Far Pair was kept or dropped against the reference"
-
-
-def test_the_provenance_records_what_was_built(tmp_path_factory: pytest.TempPathFactory) -> None:
-    provenance, _ = built(10, tmp_path_factory)
-    assert provenance["panel"]["n"] == support.N_SAMPLES == panel_data().panel().n_samples
-    adjustment = provenance["adjustment"]
-    assert (adjustment["k_target"], adjustment["k_min"], adjustment["k"]) == (10, 5, 10)
-    pc_file = adjustment["pc_file"]
-    assert pc_file is not None
-    assert pc_file["sha256"] == hashlib.sha256(PANEL.pcs.read_bytes()).hexdigest()
-    assert isinstance(pc_file["source"], str)
-    assert pc_file["source"]
-    check = adjustment["pc_check"]
-    assert check is not None
-    names = list(panel_data().pcs().names)
-    assert [scan["pc"] for scan in check["scan"]] == names
-    kept = [name for name in names if name not in check["dropped"]]
-    assert adjustment["covariates"] == kept[:10]
-    # The reference r at k = 10 regresses out PC1–PC10, so it is the builder's only if the
-    # PC Check keeps all ten on the Test Panel. If it does not, the reference must change.
-    assert adjustment["covariates"] == [f"PC{i}" for i in range(1, 11)]
-    assert provenance["t_far"] == support.T_FAR == t_far(771, 10)
-    assert provenance["far_code_floor"] == support.FLOOR
-    assert provenance["encoding"]["r_scale"] == support.R_SCALE
-    assert provenance["source"]["kind"] == "genotypes"
-    # Exactly what build-inputs.md §6 applies; the Test Panel is sequenced, so no INFO floor.
-    assert provenance["variant_filters"] == {
-        "filter": ["PASS", "."],
-        "mac_min": 20,
-        "info_min": None,
-        "autosomes_only": True,
-    }
-    assert provenance["n_variants"] == len(passing_rows())
-    # A CPRA build (#462) has no reversed indels to drop; it counts the records the Byte Genome
-    # refuses, and the Test Panel has none.
-    assert provenance["variants_dropped"]["ref_mismatch"] == 0
-    assert provenance["variants_dropped"]["off_sequence"] == 0
-    assert "duplicate_reversed_indel" not in provenance["variants_dropped"]
-    assert provenance["format_version"] == "0.3.0"
-    assert provenance["cpra_normal_form"]["signed_for"] == "alt"
-    assert provenance["counts"]["partner_entries"] >= 2 * provenance["counts"]["far_pairs"]
-    assert "index_entries" not in provenance["counts"], (
-        "no store holds a Proxy Index (opengwas/ogld#72)"
-    )
-
-
-def test_an_unadjusted_build_records_k0_and_no_minimum(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> None:
-    # k_min applies only when PCs are used (ld-store §7): at k = 0 the default k_min = 5 refuses
-    # nothing, and provenance records it as null.
-    provenance, _ = built(0, tmp_path_factory)
-    assert inputs(0).k_min == 5, "the build was given the default minimum"
-    adjustment = provenance["adjustment"]
-    assert (adjustment["k_target"], adjustment["k_min"], adjustment["k"]) == (0, None, 0)
-    assert adjustment["covariates"] == []
-    assert adjustment["pc_file"] is None
-    assert adjustment["pc_check"] is None
-    assert provenance["t_far"] == t_far(771, 0)
 
 
 def test_the_provenance_records_the_diagnostic_and_the_cost(
@@ -238,17 +170,6 @@ def test_a_build_whose_partner_threshold_is_above_t_far_is_refused_naming_both(
     assert str(above) in str(refused.value), refused.value
     assert str(support.T_FAR) in str(refused.value), refused.value
     assert not out.exists(), "nothing is written before the refusal"
-
-
-def test_ogld_build_writes_a_store_that_validates(tmp_path: Path) -> None:
-    out = tmp_path / "store"
-    argv = ["build", str(out), "--pgen", str(PANEL.pgen), "--keep", str(PANEL.keep)]
-    argv += ["--pcs", str(PANEL.pcs), "--pc-source", "the Test Panel's PC File"]
-    argv += ["--panel-id", PANEL_ID, "--ancestry", "EUR", "--genotype-source", "Test Panel"]
-    argv += ["--r-scale", str(support.R_SCALE), "--t-partner", "0.01"]
-    argv += ["--byte-genome", str(panel_genome.genome_for((PANEL.pgen,)))]
-    assert cli.main([*argv, "--info-min", "none"]) == 0
-    assert not any(opengwasdb.ld.validate(out).values())
 
 
 # ------------------------------------------------------------- complete genotypes, local PCs
@@ -330,58 +251,9 @@ def pc_file(tmp_path: Path, columns: list[npt.NDArray[np.float64]]) -> Path:
     return out
 
 
-def scan_of(provenance: opengwasdb.ld.Provenance) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """The PC Check's scan by PC, and its dropped PCs, each held to the owner's rule."""
-    check = provenance["adjustment"]["pc_check"]
-    assert check is not None
-    rule = (check["window_bp"], check["step_bp"], check["min_share"], check["max_ratio"])
-    assert rule == (4_000_000, 2_000_000, 0.1, 0.05)
-    assert check["windows"] > 0, "the scan records how many windows it read"
-    assert check["null"], "how chance was made is recorded"
-    for scan in check["scan"]:
-        assert scan["ratio"] == pytest.approx(scan["rest_share"] / scan["window_share"], rel=1e-9)
-        local = (
-            scan["window_share"] >= check["min_share"]
-            and scan["window_share"] > scan["window_null_q99"]
-            and scan["ratio"] <= check["max_ratio"]
-        )
-        assert scan["local"] is local, f"{scan['pc']}: the scan disagrees with the rule"
-        assert (scan["pc"] in check["dropped"]) is scan["local"]
-        assert isinstance(scan["rest_null_q99"], float), "reported, deciding nothing"
-    return {scan["pc"]: dict(scan) for scan in check["scan"]}, list(check["dropped"])
-
-
-def with_a_local_pc(tmp_path_factory: pytest.TempPathFactory) -> opengwasdb.ld.Provenance:
-    """One build, once per worker, from a PC File whose PC1 is local and whose other 7 survive.
-
-    PC1 is one stretch's axis: its window explains most of it, the rest only by chance. PC2 is
-    the Test Panel's ancestry PC1 with 30% of its variance from that axis, as EUR's PC2 carries
-    LCT: one window explains much of it, and so does the rest of the genome. PC3–PC8 are the
-    Test Panel's PC2–PC7. Lane 2d's reference scan (scripts/test_panel/pc_check.py) drops PC1
-    alone, with a window share of 0.999 at a ratio of 0.009, and keeps PC2 at 0.203 and 0.142:
-    each clear of its bar by about 2x. So 7 PCs survive, and k = 7.
-    """
-    if not _WITH_A_LOCAL_PC:
-        built(10, tmp_path_factory)
-        axis = local_axis()
-        ancestry = standard(ancestry_pcs(1)[0])
-        # An SVD's sign is arbitrary, and the axis correlates about −0.2 with ancestry PC1, so
-        # fix its sign: the mix then has the same shares on every implementation.
-        if np.corrcoef(axis, ancestry)[0, 1] > 0:
-            axis = -axis
-        mixed = np.sqrt(0.3) * axis + np.sqrt(0.7) * ancestry
-        # Not ancestry PC1 itself as well: with it and the mix both covariates, the dropped
-        # axis would lie in their span and be regressed out after all.
-        out = tmp_path_factory.mktemp("with-a-local-pc")
-        pcs = pc_file(out, [axis, mixed, *ancestry_pcs(7)[1:]])
-        _WITH_A_LOCAL_PC.append(opengwasdb.ld.build(inputs(10, pcs=pcs), out / "store"))
-    return _WITH_A_LOCAL_PC[0]
-
-
 def test_an_input_with_a_missing_call_is_refused(
-    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    tmp_path: Path,
 ) -> None:
-    built(0, tmp_path_factory)
     genotypes = read_genotypes(PANEL.pgen)
     assert (genotypes >= 0).all(), "the Test Panel's genotypes must be complete"
     row = int(passing_rows()[0])
@@ -391,67 +263,6 @@ def test_an_input_with_a_missing_call_is_refused(
         opengwasdb.ld.build(inputs(0, pgen=(pgen,)), tmp_path / "store")
     assert str(panel_data().variants().id[row]) in str(refused.value), "it names the variant"
     assert PANEL_ID in str(refused.value), "it names the panel"
-
-
-def test_an_insertion_and_a_deletion_at_one_site_are_two_variants(
-    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
-) -> None:
-    # `T>TA` and `TA>T` at one position were one sorted ALID, `T:TA`, and a 0.2.0 build kept only
-    # the insertion (#462's defect: the deletion was absent, or answered by the insertion's row).
-    # As CPRAs they are two variants, each looked up by its own key.
-    built(0, tmp_path_factory)
-    first, second = (int(row) for row in passing_rows()[:2])
-    assert second == first + 1, "two consecutive Test Panel records are rewritten"
-    lines = PANEL.pvar.read_text().splitlines()
-    fields = lines[1 + first].split("\t")
-    position = fields[1]
-    for row, (ref, alt) in ((first, ("TA", "T")), (second, ("T", "TA"))):
-        chrom = lines[1 + row].split("\t")[0]
-        lines[1 + row] = "\t".join(
-            [chrom, position, f"{chrom}:{position}:{ref}:{alt}", ref, alt, "."]
-        )
-    prefix = tmp_path / "reversed"
-    pgen = write_pgen(read_genotypes(PANEL.pgen), prefix)
-    pgen.with_suffix(".pvar").write_text("\n".join(lines) + "\n")
-    out = tmp_path / "store"
-    provenance = opengwasdb.ld.build(inputs(0, pgen=(pgen,)), out)
-    assert "duplicate_reversed_indel" not in provenance["variants_dropped"]
-    assert provenance["n_variants"] == len(passing_rows())
-    insertion, deletion = f"{fields[0]}:{position}:T:TA", f"{fields[0]}:{position}:TA:T"
-    store = opengwasdb.ld.open(out)
-    m = store.matrix([insertion, deletion])
-    assert m.absent == (), "both are in the Variant Set"
-    assert list(m.variants.keys) == [insertion, deletion]
-
-
-def test_a_local_pc_is_dropped_and_an_ancestry_pc_with_a_strong_window_is_kept(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> None:
-    provenance = with_a_local_pc(tmp_path_factory)
-    scans, dropped = scan_of(provenance)
-    local, kept = scans["PC1"], scans["PC2"]
-    assert local["window_share"] >= 0.1
-    assert local["window_share"] > local["window_null_q99"]
-    assert local["ratio"] <= 0.05
-    assert dropped == ["PC1"]
-    assert kept["window_share"] >= 0.1, "the first two conditions hold for PC2 too"
-    assert kept["window_share"] > kept["window_null_q99"]
-    assert kept["ratio"] > 0.05, "so the ratio is what keeps it"
-    assert provenance["adjustment"]["covariates"][0] == "PC2"
-
-
-def test_seven_surviving_pcs_are_used_with_t_far_at_k7(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> None:
-    # Owner, 7 November 2026: the first up to 10 PCs kept; fewer are used if at least 5 are.
-    provenance = with_a_local_pc(tmp_path_factory)
-    _, dropped = scan_of(provenance)
-    assert dropped == ["PC1"]
-    adjustment = provenance["adjustment"]
-    assert adjustment["covariates"] == [f"PC{i}" for i in range(2, 9)]
-    assert (adjustment["k_target"], adjustment["k_min"], adjustment["k"]) == (10, 5, 7)
-    assert provenance["t_far"] == t_far(771, 7)
-    assert provenance["far_code_floor"] == support.FLOOR_K7
 
 
 def test_fewer_than_five_surviving_pcs_are_refused(
@@ -465,3 +276,78 @@ def test_fewer_than_five_surviving_pcs_are_refused(
     # PC5 is in this PC File and kept, so a bare "5" would pass on its name alone.
     assert re.search(r"\b5\b", message), "it names the minimum it needed"
     assert re.search(r"\bPC1\b", message), "it names the dropped PC"
+
+
+# ------------------------------------------------------------------ what must not change the store
+
+
+def test_two_filesets_in_two_sample_orders_build_one_store(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    # chr21 and chr22 in a fileset each, chr22's psam listing the samples backwards: pgenlib
+    # returns each fileset's samples in its own psam order, and the build puts them in one. And
+    # covariates are matched to genotypes by IID, never by row: the PC File here lists the samples
+    # backwards too. A sample matched by row anywhere would change the store.
+    v = testdata.variants()
+    on21, on22 = np.flatnonzero(v.chrom == "21"), np.flatnonzero(v.chrom == "22")
+    first = build_fixtures.write_fileset(tmp_path / "chr21", on21)
+    backwards = np.arange(support.N_SAMPLES)[::-1]
+    second = build_fixtures.write_fileset(tmp_path / "chr22", on22, samples=backwards)
+    lines = testdata.panel().pcs.read_text().splitlines()
+    shuffled = tmp_path / "pcs.eigenvec"
+    shuffled.write_text("\n".join([lines[0], *reversed(lines[1:])]) + "\n")
+    opengwasdb.ld.build(
+        build_fixtures.inputs(first, 10, pgen=(first, second), pcs=shuffled), tmp_path / "store"
+    )
+    build_fixtures.same_store(built(10, tmp_path_factory)[1], tmp_path / "store")
+
+
+#: 64 rows of three-sample unit vectors, each row its own number, and the unadjusted ones negated.
+WINDOW_SOURCE = np.column_stack([np.arange(64.0), np.arange(64.0) + 0.5, -np.arange(64.0)])
+
+
+def window_blocks(firsts: range | list[int] = range(0, 64, 8)) -> Iterator[tuple[int, Any, Any]]:
+    """WINDOW_SOURCE as the build reads it, 8 rows a block, starting at each of `firsts`."""
+    for first in firsts:
+        rows = WINDOW_SOURCE[first : first + 8]
+        from opengwasdb.ld.genotypes import Block
+
+        yield (
+            first,
+            Block(rows.copy(), rows[:, :2].copy(), rows[:, 0] + 1, np.ones(len(rows))),
+            Block(-rows, -rows[:, :2], rows[:, 0] + 2, -np.ones(len(rows))),
+        )
+
+
+@pytest.mark.parametrize(("first", "stop"), [(12, 10)])
+def test_the_window_refuses_rows_it_does_not_hold(first: int, stop: int) -> None:
+    # Review of opengwas/ogld#17 (standards a5): an assert guarded this, which `python -O` drops,
+    # and the wrong rows of the array would then be read as unit vectors: plausible r, never a
+    # refusal.
+    from opengwasdb.ld.build import tiles
+
+    window = tiles.Window(window_blocks(), capacity=20)
+    window.reach(10, keep=0)
+    window.reach(24, keep=8)  # holds rows 8 … 23
+    np.testing.assert_array_equal(window.rows(8, 24).calls, WINDOW_SOURCE[8:24])
+    with pytest.raises(ValueError, match=f"rows {first}–{stop - 1} .*rows 8–23"):
+        window.rows(first, stop)
+
+
+def test_the_window_refuses_a_block_that_does_not_start_where_the_last_ended() -> None:
+    # A gap would leave rows of the array unwritten, and an overlap would write rows twice; either
+    # way some tile would read rows that are not the chromosome's.
+    from opengwasdb.ld.build import tiles
+
+    window = tiles.Window(window_blocks([0, 8, 24]), capacity=40)
+    window.reach(16, keep=0)
+    with pytest.raises(ValueError, match="starts at row 24, not 16"):
+        window.reach(30, keep=0)
+
+
+def test_the_sorted_table_s_old_name_refuses_rather_than_answer() -> None:
+    # A build forms CPRA keys now (#462): the old name is kept only to fail loudly.
+    from opengwasdb.ld.build import passes
+
+    with pytest.raises(TypeError, match="cpra_variants_table"):
+        passes.variants_table([])

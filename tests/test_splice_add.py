@@ -33,7 +33,7 @@ from splice_increments import (
     increment_rows,
 )
 from splice_increments import analysis_answer as _answer
-from splice_releases import SUBSET, copied, subset_list
+from splice_releases import SUBSET, answer_proof_stood_down, copied, subset_list
 from typer.testing import CliRunner
 
 from opengwasdb.build.eaf_orientation import EafOrientationError
@@ -379,12 +379,30 @@ def _replace_all_args(source: Path, destination: Path, increment: Path) -> list[
     ]
 
 
+#: The MAF evidence `maf_increment` declares for each added Analysis, which SOURCE never
+#: declared.
+DECLARED_MAF = [{"analysis_id": aid, "maf_state": "filtered", "maf_threshold": 0.01,
+                 "associations_below_threshold": 3, "associations_missing": 1}
+                for aid in ADDED]
+
+
+@pytest.fixture(scope="module")
+def maf_increment(splice_increment: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The Increment with MAF evidence declared for its Analyses (`DECLARED_MAF`)."""
+    def maf(manifest: dict[str, Any]) -> None:
+        manifest["provenance"]["maf"] = {"analyses": DECLARED_MAF}
+
+    return _edited_one(splice_increment, tmp_path_factory.mktemp("maf"), "manifest.json", maf)
+
+
 @pytest.fixture(scope="module")
 def replaced_all(
-    splice_seed: Path, splice_increment: Path, tmp_path_factory: pytest.TempPathFactory
+    splice_seed: Path, maf_increment: Path, tmp_path_factory: pytest.TempPathFactory
 ) -> Path:
+    """Every SOURCE Analysis dropped and `maf_increment`'s added, through the command
+    line, once for the module."""
     destination = tmp_path_factory.mktemp("replace_all") / "spliced.opengwasdb"
-    result = CliRunner().invoke(app, _replace_all_args(splice_seed, destination, splice_increment))
+    result = CliRunner().invoke(app, _replace_all_args(splice_seed, destination, maf_increment))
     assert result.exit_code == 0, result.output
     report = json.loads(result.stdout)
     assert report["proof"]["kept_analyses"] == 0
@@ -394,7 +412,7 @@ def replaced_all(
 
 @pytest.mark.parametrize("damaged", ["missing", "different list digest"])
 def test_prove_only_requires_the_rebuilt_subset_even_without_kept_analyses(
-    splice_seed: Path, splice_increment: Path, replaced_all: Path, tmp_path: Path, damaged: str,
+    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path, damaged: str,
 ) -> None:
     destination = copied(replaced_all, tmp_path)
     subsets = zarr.open_group(str(destination / "dense/data.zarr/indexed_subsets"), mode="r+")
@@ -406,7 +424,7 @@ def test_prove_only_requires_the_rebuilt_subset_even_without_kept_analyses(
         subsets[SUBSET].attrs["input_sha256"] = "0" * 64
 
     result = CliRunner().invoke(
-        app, [*_replace_all_args(splice_seed, destination, splice_increment), "--prove-only"]
+        app, [*_replace_all_args(splice_seed, destination, maf_increment), "--prove-only"]
     )
 
     assert result.exit_code == 1, result.output
@@ -416,7 +434,7 @@ def test_prove_only_requires_the_rebuilt_subset_even_without_kept_analyses(
 
 
 def test_prove_only_refuses_a_subset_rebuilt_from_different_alids(
-    splice_seed: Path, splice_increment: Path, replaced_all: Path, tmp_path: Path,
+    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path,
 ) -> None:
     from opengwasdb.layouts.dense.indexed_subsets import build_indexed_subset
 
@@ -440,7 +458,7 @@ def test_prove_only_refuses_a_subset_rebuilt_from_different_alids(
     rebuilt.attrs["input_sha256"] = expected_digest
 
     result = CliRunner().invoke(
-        app, [*_replace_all_args(splice_seed, destination, splice_increment), "--prove-only"]
+        app, [*_replace_all_args(splice_seed, destination, maf_increment), "--prove-only"]
     )
 
     assert result.exit_code == 1, result.output
@@ -449,7 +467,7 @@ def test_prove_only_refuses_a_subset_rebuilt_from_different_alids(
 
 
 def test_prove_only_refuses_a_differently_identified_increment_with_the_same_answers(
-    splice_seed: Path, splice_increment: Path, replaced_all: Path, tmp_path: Path,
+    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path,
 ) -> None:
     new_id = "same-answers-new-release"
 
@@ -457,12 +475,12 @@ def test_prove_only_refuses_a_differently_identified_increment_with_the_same_ans
         assert manifest["release_id"] != new_id
         manifest["release_id"] = new_id
 
-    other = _edited(splice_increment, tmp_path, restamp)
-    expected = _answer(splice_increment, "f")
+    other = _edited(maf_increment, tmp_path, restamp)
+    expected = _answer(maf_increment, "f")
     assert expected
     assert _answer(other, "f") == expected
     assert _manifest(replaced_all)["provenance"]["lineage"][-1]["increment_release_id"] == (
-        _manifest(splice_increment)["release_id"]
+        _manifest(maf_increment)["release_id"]
     )
 
     result = CliRunner().invoke(
@@ -475,7 +493,7 @@ def test_prove_only_refuses_a_differently_identified_increment_with_the_same_ans
 
 
 def test_prove_only_refuses_lineage_that_differs_between_destination_manifests(
-    splice_seed: Path, splice_increment: Path, replaced_all: Path, tmp_path: Path,
+    splice_seed: Path, maf_increment: Path, replaced_all: Path, tmp_path: Path,
 ) -> None:
     destination = copied(replaced_all, tmp_path)
     dense_path = destination / "dense/manifest.json"
@@ -486,7 +504,7 @@ def test_prove_only_refuses_lineage_that_differs_between_destination_manifests(
     dense_path.write_text(json.dumps(dense))
 
     result = CliRunner().invoke(
-        app, [*_replace_all_args(splice_seed, destination, splice_increment), "--prove-only"]
+        app, [*_replace_all_args(splice_seed, destination, maf_increment), "--prove-only"]
     )
 
     assert result.exit_code == 1, result.output
@@ -758,26 +776,17 @@ def test_added_orientation_evidence_carries_its_own_method_and_reference(
 
 
 def test_replacing_every_analysis_keeps_both_sides_evidence_and_validates(
-    splice_seed: Path, splice_increment: Path, tmp_path: Path
+    replaced_all: Path,
 ) -> None:
     """Every SOURCE Analysis dropped, the Increment's added, in one splice that passes full
     validation (the splice runs it): SOURCE's per-Analysis lists, emptied by the filter,
     still take the Increment's entries; and the Increment's MAF evidence, which SOURCE
     never declared, survives with the added records."""
-    declared = [{"analysis_id": aid, "maf_state": "filtered", "maf_threshold": 0.01,
-                 "associations_below_threshold": 3, "associations_missing": 1}
-                for aid in ADDED]
-
-    def maf(manifest: dict[str, Any]) -> None:
-        manifest["provenance"]["maf"] = {"analyses": declared}
-
-    increment = _edited_one(splice_increment, tmp_path, "manifest.json", maf)
-    spliced = _splice(splice_seed, increment, tmp_path / "out.opengwasdb", IDS)
-    provenance = _manifest(spliced)["provenance"]
+    provenance = _manifest(replaced_all)["provenance"]
     assert [r["analysis_id"] for r in provenance["eaf_orientation"]["analyses"]] == ADDED
     assert [r["analysis_id"] for r in provenance["build_inputs"]["source_assembly"]] == ADDED
     assert len(provenance["completion"]["se_out_of_range"]["imputed"]) == len(ADDED)
-    assert provenance["maf"]["analyses"] == declared
+    assert provenance["maf"]["analyses"] == DECLARED_MAF
 
 
 def test_increment_only_maf_evidence_is_rebuilt_for_the_kept() -> None:
@@ -920,10 +929,11 @@ def legacy(
 
     increment = _edited_one(splice_increment, root / "i", "manifest.json", dispute)
     destination = root / "spliced.opengwasdb"
-    run = splice_release(source, destination, add=increment, drop=["a"],
-                         source_record=attested, ld_stores=EUR,
-                         indexed_subsets={SUBSET: SubsetInput(subset_list(splice_seed.parent),
-                                                              "skip")})
+    with answer_proof_stood_down():  # proven again in full by a test below
+        run = splice_release(source, destination, add=increment, drop=["a"],
+                             source_record=attested, ld_stores=EUR,
+                             indexed_subsets={SUBSET: SubsetInput(
+                                 subset_list(splice_seed.parent), "skip")})
     return {"source": source, "path": destination, "record": attested, "report": run.report,
             "subset_list": subset_list(splice_seed.parent), "increment": increment,
             "disputed": disputed}
@@ -1029,19 +1039,26 @@ def chained(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict
         on_rsid_conflict="drop", source_record=attested)
     i1 = _planted_collisions(i1, root / "recorded-i1", {collision, pruned}, blank=known_blank)
     chain = root / "s1.opengwasdb"
-    splice_release(source, chain, add=i1, ld_stores=EUR,
-                   indexed_subsets=subsets, source_record=attested)
+    with answer_proof_stood_down():
+        splice_release(source, chain, add=i1, ld_stores=EUR,
+                       indexed_subsets=subsets, source_record=attested)
     i2 = build_increment(
         root / "i2", chain, {"m": rows["f"]}, ancestry={"m": "EUR"},
         names={("m", alid): name for alid, name in names.items()},
         on_rsid_conflict="drop", source_record=attested)
+    def splice(destination: Path) -> Any:
+        with answer_proof_stood_down():
+            return splice_release(chain, destination, add=i2, ld_stores=EUR,
+                                  indexed_subsets=subsets, source_record=attested)
+
+    def drop(destination: Path, ids: list[str]) -> Any:
+        with answer_proof_stood_down():
+            return splice_release(chain, destination, drop=ids, ld_stores=EUR,
+                                  indexed_subsets=subsets)
+
     return {"s1": chain, "i1": i1, "i2": i2, "blank": blank, "twice": twice,
             "known_blank": known_blank, "collision": collision, "pruned": pruned,
-            "splice": lambda destination: splice_release(
-                chain, destination, add=i2, ld_stores=EUR,
-                indexed_subsets=subsets, source_record=attested),
-            "drop": lambda destination, ids: splice_release(
-                chain, destination, drop=ids, ld_stores=EUR, indexed_subsets=subsets)}
+            "splice": splice, "drop": drop}
 
 
 def test_a_chained_splice_keeps_what_a_legacy_source_could_not_tell_apart(
@@ -1049,7 +1066,8 @@ def test_a_chained_splice_keeps_what_a_legacy_source_could_not_tell_apart(
 ) -> None:
     """The first splice's record says its kept rows' disputes are unknown and lists the
     row it withheld; the second keeps both blank against I2's names, and its record keeps
-    the first's variants and its flag (#522 fix round 9, 2)."""
+    the first's variants and its flag (#522 fix round 9, 2). Each of them keeps the
+    shared 0.3.1 root stamp over a 0.3.0 Dense Component."""
     from opengwasdb.store import open_store
 
     disputes = _manifest(chained["s1"])["provenance"]["build_inputs"]["rsid_disputes"]
@@ -1057,6 +1075,8 @@ def test_a_chained_splice_keeps_what_a_legacy_source_could_not_tell_apart(
     _check_chained_collision_inputs(chained)
     spliced = tmp_path / "s2.opengwasdb"
     chained["splice"](spliced)
+    for release in (chained["s1"], chained["i2"], spliced):
+        assert _format_stamps(release) == ("0.3.1", "0.3.0")
     with closing(open_store(spliced).variant_axis(aliases=False)) as axis:
         held = {record.alid: record.rsid for record in axis.records()}
     assert (held[chained["blank"]], held[chained["twice"]]) == (None, None)
@@ -1065,16 +1085,6 @@ def test_a_chained_splice_keeps_what_a_legacy_source_could_not_tell_apart(
     assert source_names[chained["known_blank"]] == chained["known_blank"]
     assert source_names[chained["collision"]] is None
     assert source_names[chained["pruned"]] is None
-
-
-def test_the_chained_increment_and_splice_keep_the_shared_format_stamp(
-    chained: dict[str, Any], tmp_path: Path,
-) -> None:
-    assert _format_stamps(chained["s1"]) == ("0.3.1", "0.3.0")
-    assert _format_stamps(chained["i2"]) == ("0.3.1", "0.3.0")
-    destination = tmp_path / "chain.opengwasdb"
-    chained["splice"](destination)
-    assert _format_stamps(destination) == ("0.3.1", "0.3.0")
 
 
 def _check_chained_collision_inputs(chained: dict[str, Any]) -> None:
@@ -1622,9 +1632,10 @@ def test_the_merge_records_the_collisions_it_makes(
     alid = panel_rows()[5].alid
     increment, _ = _rewritten_sources(splice_increment, tmp_path / "i", {alid: "21:1:A:C"})
     destination = tmp_path / "spliced.opengwasdb"
-    splice_release(splice_seed, destination, add=increment, drop=["a"], ld_stores=EUR,
-                   indexed_subsets={SUBSET: SubsetInput(subset_list(splice_seed.parent),
-                                                        "skip")})
+    with answer_proof_stood_down():
+        splice_release(splice_seed, destination, add=increment, drop=["a"], ld_stores=EUR,
+                       indexed_subsets={SUBSET: SubsetInput(subset_list(splice_seed.parent),
+                                                            "skip")})
     assert _record(splice_seed).collided.tolist() == _record(increment).collided.tolist() == []
     assert _record_alids(destination, _record(destination).collided) == {alid}
 
@@ -1639,9 +1650,10 @@ def test_a_drop_keeps_the_kept_rows_collisions(splice_seed: Path, tmp_path: Path
     kept, pruned = panel_rows()[40].alid, E_ONLY[0].alid
     source = _planted_collisions(splice_seed, tmp_path / "b", {kept, pruned})
     destination = tmp_path / "dropped.opengwasdb"
-    run = splice_release(source, destination, drop=["e"], ld_stores=EUR,
-                         indexed_subsets={SUBSET: SubsetInput(subset_list(splice_seed.parent),
-                                                              "skip")})
+    with answer_proof_stood_down():
+        run = splice_release(source, destination, drop=["e"], ld_stores=EUR,
+                             indexed_subsets={SUBSET: SubsetInput(
+                                 subset_list(splice_seed.parent), "skip")})
     assert pruned in run.report["variants_removed"]
     assert _record_alids(destination, _record(destination).collided) == {kept}
 
@@ -1751,7 +1763,8 @@ def test_the_proof_detects_a_well_formed_release_missing_its_collision_record(
     manifest = _manifest(staged)
     manifest["format_version"] = "0.3.0"
     (staged / "manifest.json").write_text(json.dumps(manifest))
-    with pytest.raises(SpliceProofError, match="source_alid_collisions"):
+    with answer_proof_stood_down(), pytest.raises(SpliceProofError,
+                                                  match="source_alid_collisions"):
         prove_splice(plan, staged, ReleaseIdentity(manifest["store_id"], manifest["release_id"]))
 
 

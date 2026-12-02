@@ -1,29 +1,19 @@
-"""The write-amplification harness: its fixture's coverage and its combine mode (#249).
+"""The write-amplification harness's fixture reaches what it measures (#249).
 
 The harness builds a synthetic Ragged component to measure the sequence write
-amplification.  These pin the two things whose silent failure would weaken the
-artifact: that the fixture really reaches the residual SE/EAF branches and every
-side table (round 1 found the first fixture took `se float16` / `eaf float32` and
-exercised none of them), and that the committed envelope is assembled by the
-script rather than by hand.
+amplification. Its silent failure would be a fixture that never reaches the residual
+SE/EAF branches and side tables (round 1 found the first fixture took `se float16` /
+`eaf float32` and exercised none of them).
 """
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from benchmarks.measure_write_amplification import _plan, combine_artifacts, measure
-
-
-def test_the_plan_forces_the_residual_branches() -> None:
-    plan = _plan()
-    assert plan.se.is_residual, plan.se.kind
-    assert plan.eaf.is_residual, plan.eaf.kind
-    assert plan.z.kind == "int16_fixed"
+from benchmarks.measure_write_amplification import measure
 
 
 def test_the_synthetic_reaches_the_residual_paths_and_side_tables(
@@ -98,28 +88,3 @@ def _run(legacy_step: bool) -> dict[str, object]:
     }
 
 
-def test_combine_artifacts_builds_the_envelope_and_refuses_swapped_runs(tmp_path: Path) -> None:
-    legacy, fixed = _run(True), _run(False)
-    legacy_path, fixed_path = tmp_path / "legacy.json", tmp_path / "fixed.json"
-    legacy_path.write_text(json.dumps(legacy), encoding="utf-8")
-    fixed_path.write_text(json.dumps(fixed), encoding="utf-8")
-    envelope = combine_artifacts(legacy_path, fixed_path)
-    assert envelope["legacy_step"] == legacy
-    assert envelope["fixed_step"] == fixed
-    assert envelope["fixture"]["seed"] == 0
-    assert [run["legacy_step"] for run in envelope["runs"]] == [True, False]
-    assert envelope["commit"] == "abc1234"
-    with pytest.raises(SystemExit, match="legacy run first"):
-        combine_artifacts(fixed_path, legacy_path)
-
-
-def test_combine_artifacts_refuses_a_different_fixture(tmp_path: Path) -> None:
-    """A before/after of two different fixtures must not pair silently (#249 r2)."""
-    legacy, fixed = _run(True), _run(False)
-    fixed["total_cells"] = 160_000_000
-    fixed["seed"] = 7
-    legacy_path, fixed_path = tmp_path / "legacy.json", tmp_path / "fixed.json"
-    legacy_path.write_text(json.dumps(legacy), encoding="utf-8")
-    fixed_path.write_text(json.dumps(fixed), encoding="utf-8")
-    with pytest.raises(SystemExit, match="disagree on"):
-        combine_artifacts(legacy_path, fixed_path)

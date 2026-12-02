@@ -18,14 +18,11 @@ The expected-value helpers are vectorised and cached, so the default tier stays 
 
 from __future__ import annotations
 
-import http.server
 import importlib
-import io
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from types import ModuleType
-from typing import BinaryIO
 
 import numpy as np
 import numpy.typing as npt
@@ -172,41 +169,3 @@ def reference_matrix(
     out[b[keep], a[keep]] = ref.r[keep]
     np.fill_diagonal(out, 1.0)
     return out
-
-
-class RangeHandler(http.server.SimpleHTTPRequestHandler):
-    """A static file server that honours one byte range, as Zarr over HTTP needs."""
-
-    def log_message(self, format: str, *args: object) -> None:
-        del format, args
-
-    def send_head(self) -> BinaryIO | io.BytesIO | None:
-        header = self.headers.get("Range")
-        if not header or not header.startswith("bytes="):
-            return super().send_head()
-        path = Path(self.translate_path(self.path))
-        if not path.is_file():
-            self.send_error(404)
-            return None
-        data = path.read_bytes()
-        start_text, _, stop_text = header[len("bytes=") :].partition("-")
-        if start_text:
-            start = int(start_text)
-            stop = int(stop_text) if stop_text else len(data) - 1
-        else:
-            start, stop = len(data) - int(stop_text), len(data) - 1
-        if start >= len(data):
-            # A range that begins past the file's end is unsatisfiable: 206 with an empty body is
-            # what a lenient server sends, and a real one answers 416 (RFC 9110 §15.5.17).
-            self.send_response(416)
-            self.send_header("Content-Range", f"bytes */{len(data)}")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return None
-        body = data[start : stop + 1]
-        self.send_response(206)
-        self.send_header("Content-Range", f"bytes {start}-{start + len(body) - 1}/{len(data)}")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-        return None
