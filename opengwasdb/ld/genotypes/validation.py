@@ -321,29 +321,46 @@ def _effective_keeps(path: Path, record: dict[str, Any], masks: list[dict[str, A
     keep is a mask."""
     ploidy = record["variant_filters"].get("ploidy")
     conversions = {} if ploidy is None else dict(ploidy.get("conversions", {}))
-    n, panel = int(record["panel"]["n"]), str(record["panel"]["id"])
     for fileset in record["filesets"]:
-        name = Path(fileset["pgen"]["path"]).name
-        index = _mask_of(fileset, masks)
-        named = fileset_chromosomes(path / str(fileset["pvar"]["path"]), panel)
-        holds = [c for c in NON_AUTOSOMES if c in named]
-        made = conversions.get(name)
-        if made is None:
-            if holds or masks[index]["n"] != n:
-                held = (f"holds {', '.join(holds)}" if holds else
-                        f"is read for sample mask {index}, of {masks[index]['n']} samples")
-                raise ValueError(f"{path}: {name} {held}, and the Store records no conversion "
-                                 "of it: an X, Y or MT fileset carries its conversion's record, "
-                                 "and only a Y or MT conversion's Effective Keep is a mask")
-            continue
-        if [made.get("chromosome")] != holds:
-            raise ValueError(f"{path}: {name} holds {', '.join(holds) or 'no X, Y or MT'}, and "
-                             f"its recorded conversion is chromosome {made.get('chromosome')!r}'s: "
-                             "a fileset's conversion is its own chromosome's record (ADR 0109)")
-        if made["samples_sha256"] != masks[index]["samples_sha256"]:
-            raise ValueError(f"{path}: {name} is read for sample mask {index}, which is not its "
-                             "recorded conversion's Effective Keep (their samples_sha256 differ; "
-                             "ADR 0113, decision 2)")
+        made = conversions.get(Path(fileset["pgen"]["path"]).name)
+        _effective_keep(path, record, fileset, masks, made)
+
+
+def _effective_keep(
+    path: Path,
+    record: dict[str, Any],
+    fileset: dict[str, Any],
+    masks: list[dict[str, Any]],
+    made: dict[str, Any] | None,
+) -> None:
+    """One fileset against its recorded conversion `made` (None when the Store records none)."""
+    name, index = Path(fileset["pgen"]["path"]).name, _mask_of(fileset, masks)
+    named = fileset_chromosomes(path / str(fileset["pvar"]["path"]), str(record["panel"]["id"]))
+    holds: list[str] = [c for c in NON_AUTOSOMES if c in named]
+    if made is None:
+        _unconverted(path, name, holds, index, masks[index]["n"], int(record["panel"]["n"]))
+        return
+    if [made.get("chromosome")] != holds:
+        raise ValueError(f"{path}: {name} holds {', '.join(holds) or 'no X, Y or MT'}, and "
+                         f"its recorded conversion is chromosome {made.get('chromosome')!r}'s: "
+                         "a fileset's conversion is its own chromosome's record (ADR 0109)")
+    if made["samples_sha256"] != masks[index]["samples_sha256"]:
+        raise ValueError(f"{path}: {name} is read for sample mask {index}, which is not its "
+                         "recorded conversion's Effective Keep (their samples_sha256 differ; "
+                         "ADR 0113, decision 2)")
+
+
+def _unconverted(path: Path, name: str, holds: list[str], index: int, n: int, axis: int) -> None:
+    """A fileset with no recorded conversion holds no X, Y or MT and is read for the whole axis."""
+    if holds:
+        held = f"holds {', '.join(holds)}"
+    elif n != axis:
+        held = f"is read for sample mask {index}, of {n} samples"
+    else:
+        return
+    raise ValueError(f"{path}: {name} {held}, and the Store records no conversion of it: an X, "
+                     "Y or MT fileset carries its conversion's record, and only a Y or MT "
+                     "conversion's Effective Keep is a mask")
 
 
 def _sex_counts(path: Path, record: dict[str, Any], held: dict[str, ChromosomeSamples]) -> None:

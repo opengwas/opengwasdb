@@ -27,9 +27,13 @@ import numpy.typing as npt
 from ogquery.ld.format import InputError
 from ogquery.ld.genotypes import layout
 
+from opengwasdb.ld.genotypes import pvar as pvar_reader
 from opengwasdb.ld.genotypes.pvar import fields, pvar_records
 
 #: Records a build reads at a time: bounds the genotype block a pass holds.
+#: The columns every pvar needs (build-inputs §2): `genotypes.pvar`'s, its one owner since #538,
+#: kept here under its old name.
+REQUIRED_COLUMNS: Final = pvar_reader.REQUIRED_COLUMNS
 CHUNK_RECORDS: Final = 65_536
 
 
