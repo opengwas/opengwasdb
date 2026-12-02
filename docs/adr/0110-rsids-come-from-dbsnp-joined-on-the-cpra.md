@@ -52,8 +52,9 @@ md5 `5d9c56c9b8c3412eb0195a63f12e1ebf`), downloaded with the owner's approval in
   *Why.* As first accepted, a dispute was withheld: the table named no variant at the
   CPRA, so in dbSNP 157 103,843 CPRAs (170,523 rsids) had no name, rs9630785
   (`18:45983506:G:A`) and rs6603786 (`1:1252613:C:G`) among them. None of the 170,523
-  is in dbSNP's merge list (each is a live VCF record, and the derivation found
-  `dropped.merged_rsid_live: 0`), so §3's merge chains do not reach them. Most are a
+  is a *merged* rsid in dbSNP's merge list (each is a live VCF record, and the
+  derivation found `dropped.merged_rsid_live: 0`), so none could be found as an alias instead;
+  some are the *target* of a merge, and §3 says where those merges go. Most are a
   long-established rsid beside duplicates dbSNP build 155 minted: 67,614 of the
   103,843 have exactly one rsid below rs1,500,000,000. The lowest is that rsid.
 
@@ -67,9 +68,9 @@ md5 `5d9c56c9b8c3412eb0195a63f12e1ebf`), downloaded with the owner's approval in
   2, the variants named by the lowest of several rsids, a subset of `named`. A
   Reference Completion, a Hybrid Increment and a splice refuse a table whose version
   differs from the one their source Store recorded (or a source that records none),
-  so no release is named by two rules. Readers (ogquery from 0.10.1's companion
-  change) accept both versions, each with its own invariant. The Store format stays
-  0.4.0: no 0.4.0 Store was published under version 1.
+  so no release is named by two rules. Readers (ogquery from 0.11.0) accept both
+  versions, each with its own invariant. The Store format stays 0.4.0: no 0.4.0 Store
+  was published under version 1.
 - **The dbSNP release is a recorded build input**, like the Byte Genome: every 0.4.0
   build and Reference Completion is given one derived table (`--dbsnp PATH`), refuses
   to run without it, refuses one formed against another sequence, and each 0.4.0
@@ -125,13 +126,18 @@ merged rsid dbSNP's VCF still names live (it is a name, not an alias) and one wh
 current rsid names no CPRA in the table (it can find no variant).
 
 **A merge into a dropped duplicate follows it** (#541). Where a chain's current rsid is
-one §1 drops at a disputed CPRA, the alias goes where that rsid goes: to a CPRA it
-alone names, if it names one, and otherwise nowhere (the pair is dropped as
-`dropped.current_not_named`). It is never re-pointed to the rsid that won the dispute:
-dbSNP recorded the merge into the duplicate, not into the winner, and a re-pointed
-alias would be a merge dbSNP never made. In dbSNP 157, 192 of the 21,472,383 resolved
-pairs end at such a duplicate: 75 still find the CPRA their duplicate names alone, and
-117 find nothing.
+one §1 drops at a disputed CPRA, the alias goes where that rsid goes: to every CPRA it
+still names, alone or as the winner of another dispute, and otherwise nowhere (the
+pair is dropped as `dropped.current_not_named`). It is never re-pointed to the rsid
+that won the dispute it lost: dbSNP recorded the merge into the duplicate, not into the
+winner, and a re-pointed alias would be a merge dbSNP never made. In dbSNP 157, 266 of
+the 21,472,383 resolved pairs end at an rsid dropped at some dispute:
+
+- 192 end at an rsid dropped at every dispute it is in: 75 find the CPRA it names
+  alone, and 117 find nothing;
+- 74 end at one of the 614 rsids that lose one dispute but win another, and find the
+  CPRA it wins: rs144345154 merges into rs111702243 and finds the CPRA rs111702243
+  names.
 
 ### 4. The integer width: uint32
 

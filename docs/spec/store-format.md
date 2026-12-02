@@ -658,11 +658,12 @@ other. It replaces 0.3.0's harvest of the sources' names and its 24-byte string 
   counts them (`disputes.resolved`, the CPRAs, and `disputes.rsids_dropped`, summed
   per CPRA). Such a table declares `opengwasdb-dbsnp-rsids` **format version 2**; a
   version-1 table (`cpra-rsids-v3` and before) withheld a dispute, naming no variant at
-  the CPRA. A reader refuses a version-2 table whose list names no chosen rsid, or one
-  other than the numeric least of those listed, and a lookup of a listed CPRA for
-  which the table holds any rsid but the chosen one. A merged rsid whose current rsid
-  is a dropped duplicate finds the CPRA that duplicate alone names, or nothing (ADR
-  0110 §3).
+  the CPRA. A reader refuses a version-2 table that lists a CPRA twice, or a dispute
+  with fewer than two distinct rsids, no chosen rsid, or one other than the numeric
+  least of those listed, and a lookup of a listed CPRA for which the table holds any
+  rsid but the chosen one. A merged rsid whose current rsid is a dropped duplicate
+  follows that rsid: it finds the CPRA the rsid alone names or wins in another
+  dispute, or nothing; it is never moved to the rsid that won (ADR 0110 §3).
 - **One dbSNP release per release.** Every build that writes 0.4.0, and every
   `complete-*`, MUST be given the table, and MUST refuse to run without it before
   reading a source, naming the option. Each MUST refuse a table whose provenance names
