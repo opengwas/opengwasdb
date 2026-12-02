@@ -189,7 +189,8 @@ def test_cpra_splice_refuses_changed_naming_bytes_before_staging(
     with gzip.open(disputes, "ab") as stream:
         stream.write(b"1:100004:CA:C\trs10,rs12\trs10\n")
     destination = tmp_path / "unwritten"
-    with pytest.raises(SpliceError, match="SHA-256 differs from the dbSNP resource receipt"):
+    # #536: the table is held to the size and mtime derivation recorded, on open.
+    with pytest.raises(SpliceError, match=r"disputes\.tsv\.gz size is .*differs from the receipt"):
         splice_release(
             completed_hybrid, destination, drop=("extra",), byte_genome=study[0], dbsnp=table,
         )

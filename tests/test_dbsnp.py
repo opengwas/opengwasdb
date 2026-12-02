@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +18,7 @@ import pytest
 from ogquery.cpra import to_cpra
 from ogquery.genome import ByteGenome, write_byte_genome
 
-from opengwasdb.variants import dbsnp
+from opengwasdb.variants import dbsnp, dbsnp_build
 from opengwasdb.variants.dbsnp import (
     DbsnpRsids,
     MalformedDbsnpRecord,
@@ -546,9 +547,17 @@ def test_a_failed_query_raises_with_its_diagnostic(
         list(dbsnp.contig_lines(tmp_path / "x.vcf.gz", "NC_000001.11"))
 
 
-def _derived_table(tmp_path: Path, vcf: Path, genome_path: Path) -> Path:
+def _derived_table(tmp_path: Path, vcf: Path, genome_path: Path, *, legacy: bool = False) -> Path:
+    """A derived table; ``legacy`` strips `order_verified` (as `cpra-rsids-v4` has none), so
+    opening it scans the order in full and trusts no recorded size or mtime (#536)."""
     merged_json = _write_merged(tmp_path / "refsnp-merged.json.bz2")
-    return _derive(vcf, merged_json, genome_path, tmp_path / "derived").path
+    path = _derive(vcf, merged_json, genome_path, tmp_path / "derived").path
+    if legacy:
+        provenance = json.loads((path / dbsnp.PROVENANCE).read_text())
+        assert dbsnp.ORDER_VERIFIED in provenance
+        del provenance[dbsnp.ORDER_VERIFIED]
+        (path / dbsnp.PROVENANCE).write_text(json.dumps(provenance))
+    return path
 
 
 def _spoil_lines(old: str, new: str):
@@ -609,7 +618,7 @@ _RS20 = "1:15:G:T\trs20,rs21,rs25\trs20"
 def test_a_table_its_lookup_would_misread_refuses_to_open(
     tmp_path: Path, vcf: Path, genome_path: Path, name: str, spoil, message: str
 ) -> None:
-    path = _derived_table(tmp_path, vcf, genome_path)
+    path = _derived_table(tmp_path, vcf, genome_path, legacy=True)
     asked = ["1:15:G:T", "1:13:AC:A", "1:4:C:G"]
     found = DbsnpRsids(path).lookup(asked)  # it opens and reads as derived
     assert found.rsid.tolist() == [20, 50, 0] and found.disputed.tolist() == [True, True, False]
@@ -637,7 +646,7 @@ def test_a_site_whose_alleles_are_out_of_order_refuses_to_open(
     tmp_path: Path, vcf: Path, genome_path: Path
 ) -> None:
     """Two rows of one site swapped: the sites still rise, the REF:ALT bytes do not."""
-    path = _derived_table(tmp_path, vcf, genome_path)
+    path = _derived_table(tmp_path, vcf, genome_path, legacy=True)
     table = DbsnpRsids(path)
     site, offsets = np.asarray(table.other_site), np.asarray(table.other_alleles_offsets)
     utf8 = np.asarray(table.other_alleles_utf8)
@@ -654,6 +663,240 @@ def test_a_site_whose_alleles_are_out_of_order_refuses_to_open(
     )
     with pytest.raises(dbsnp.UnreadableDbsnpRsids, match="REF:ALT order"):
         DbsnpRsids(path)
+
+
+# --- #536: verify once at derivation, check the recorded identity on each open ----------
+
+
+def _change_keeping_size_and_mtime(path: Path, name: str, edit) -> None:
+    """Rewrite array ``name`` through ``edit`` so its size and mtime are what they were."""
+    before = (path / name).stat()
+    np.save(path / name, edit(np.load(path / name)))
+    os.utime(path / name, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = (path / name).stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+
+
+def _record_sha256(path: Path, name: str) -> None:
+    """Make the provenance's receipt for ``name`` match the file, as a careful forger would."""
+    import hashlib
+
+    provenance = json.loads((path / dbsnp.PROVENANCE).read_text())
+    provenance["outputs"][name]["sha256"] = hashlib.sha256((path / name).read_bytes()).hexdigest()
+    (path / dbsnp.PROVENANCE).write_text(json.dumps(provenance))
+
+
+def test_a_derived_table_records_each_files_size_mtime_and_the_order_check(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path)
+    provenance = json.loads((path / dbsnp.PROVENANCE).read_text())
+    assert provenance[dbsnp.ORDER_VERIFIED] == {"engine_version": "test"}
+    for name, entry in provenance["outputs"].items():
+        stat = (path / name).stat()
+        assert (entry["bytes"], entry["mtime_ns"]) == (stat.st_size, stat.st_mtime_ns), name
+    assert {dbsnp.SNV_KEY, dbsnp.DISPUTES} <= set(provenance["outputs"])
+
+
+def test_derivation_refuses_to_publish_a_table_whose_own_receipt_is_incomplete(
+    tmp_path: Path, vcf: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = dbsnp._output_checksums
+
+    def drops_a_key(pool: object, out: Path) -> dict:
+        outputs = real(pool, out)
+        del outputs[dbsnp.NOT_FORMED]["mtime_ns"]
+        return outputs
+
+    monkeypatch.setattr(dbsnp, "_output_checksums", drops_a_key)
+    merged_json = _write_merged(tmp_path / "refsnp-merged.json.bz2")
+    with pytest.raises(dbsnp.DbsnpError, match=rf"{dbsnp.NOT_FORMED} receipt lacks mtime_ns"):
+        _derive(vcf, merged_json, genome_path, tmp_path / "derived")
+    assert not (tmp_path / "derived").exists()
+
+
+@pytest.mark.parametrize("change", ["size", "mtime"])
+def test_opening_a_table_whose_file_size_or_mtime_changed_is_refused_naming_the_file(
+    tmp_path: Path, vcf: Path, genome_path: Path, change: str
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path)
+    DbsnpRsids(path)  # opens as derived
+    target = path / dbsnp.OTHER_RSID
+    if change == "size":
+        np.save(target, np.concatenate([np.load(target), np.array([99], dtype=np.uint32)]))
+        # np.save rewrites the mtime too: only the size is the cause being tested
+        stat = target.stat()
+        recorded = json.loads((path / dbsnp.PROVENANCE).read_text())["outputs"][dbsnp.OTHER_RSID]
+        os.utime(target, ns=(stat.st_atime_ns, recorded["mtime_ns"]))
+    else:
+        stat = target.stat()
+        os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=rf"{dbsnp.OTHER_RSID} {change}"):
+        DbsnpRsids(path)
+
+
+def test_a_verified_table_opens_without_the_order_scan_or_a_warning(
+    tmp_path: Path, vcf: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import warnings
+
+    path = _derived_table(tmp_path, vcf, genome_path)
+
+    def scanned(*args: object) -> None:
+        raise AssertionError("the order scan ran on a table derivation verified")
+
+    monkeypatch.setattr(dbsnp, "table_order_problem", scanned)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert DbsnpRsids(path).verified
+
+
+def test_a_table_without_provenance_is_refused_and_one_without_the_new_fields_scans_in_full(
+    tmp_path: Path, vcf: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path, legacy=True)
+    scans = []
+    real = dbsnp.table_order_problem
+    monkeypatch.setattr(dbsnp, "table_order_problem", lambda *a: scans.append(1) or real(*a))
+    with pytest.warns(UserWarning, match="derive it again|Derive it again"):
+        table = DbsnpRsids(path)
+    assert scans and not table.verified
+    (path / dbsnp.PROVENANCE).unlink()
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match="no readable provenance.json"):
+        DbsnpRsids(path)
+
+
+def test_validate_reference_passes_a_clean_table_and_finds_what_an_open_cannot(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    clean = _derived_table(tmp_path, vcf, genome_path)
+    assert dbsnp.validate_reference(clean) == []
+    before = {p.name: p.read_bytes() for p in clean.iterdir()}
+    # An edit that kept size and mtime: the open trusts the record, the re-check does not.
+    _change_keeping_size_and_mtime(
+        clean, dbsnp.SNV_RSID, lambda a: np.where(np.arange(len(a)) == 0, a + 1000, a)
+    )
+    assert DbsnpRsids(clean).verified
+    problems = dbsnp.validate_reference(clean)
+    assert len(problems) == 1 and problems[0].startswith(f"{dbsnp.SNV_RSID}: SHA-256")
+    assert before.keys() == {p.name for p in clean.iterdir()}  # it wrote nothing
+    assert {p.name: p.read_bytes() for p in clean.iterdir() if p.name != dbsnp.SNV_RSID} == {
+        n: b for n, b in before.items() if n != dbsnp.SNV_RSID
+    }
+
+
+def test_validate_reference_finds_a_planted_order_fault_a_forged_receipt_hides(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path)
+    _change_keeping_size_and_mtime(path, dbsnp.SNV_KEY, lambda a: a[::-1].copy())
+    _record_sha256(path, dbsnp.SNV_KEY)  # the hash now agrees; only the scan can tell
+    DbsnpRsids(path)  # an open does not look: the scan was done at derivation
+    assert any("does not rise strictly" in p for p in dbsnp.validate_reference(path))
+
+
+def test_validate_reference_reports_a_changed_mtime_and_an_order_fault_together(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path)
+    target = path / dbsnp.SNV_KEY
+    np.save(target, np.load(target)[::-1].copy())  # same size; the mtime moves with the write
+    _record_sha256(path, dbsnp.SNV_KEY)
+    recorded = json.loads((path / dbsnp.PROVENANCE).read_text())["outputs"][dbsnp.SNV_KEY]
+    assert target.stat().st_mtime_ns != recorded["mtime_ns"]
+    problems = dbsnp.validate_reference(path)
+    assert any(p.startswith(f"{dbsnp.SNV_KEY} mtime_ns is") for p in problems), problems
+    assert any("does not rise strictly" in p for p in problems), problems
+
+    # A file the re-check cannot read costs it that file's findings, not the others'.
+    with gzip.open(path / dbsnp.DISPUTES, "rb") as stream:
+        whole = stream.read()
+    (path / dbsnp.DISPUTES).unlink()
+    gone = dbsnp.validate_reference(path)
+    assert any(p.startswith(f"{dbsnp.DISPUTES} is unreadable") for p in gone), gone
+    assert any(p.startswith(f"{dbsnp.SNV_KEY} mtime_ns is") for p in gone), gone
+    (path / dbsnp.DISPUTES).write_bytes(gzip.compress(whole)[:-12])  # a truncated gzip
+    cut = dbsnp.validate_reference(path)
+    assert any(p.startswith(f"{dbsnp.DISPUTES} is unreadable") for p in cut), cut
+    assert any(p.startswith(f"{dbsnp.SNV_KEY} mtime_ns is") for p in cut), cut
+    assert any("does not rise strictly" in p for p in cut), cut
+
+
+def test_the_digests_are_the_recorded_ones_only_while_the_receipt_the_files_are_held_to_agrees(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    """One check on every path: a receipt replaced after the open is read, and held to the
+    files, by the same call that returns its digests."""
+    path = _derived_table(tmp_path, vcf, genome_path)
+    table = DbsnpRsids(path)
+    digests = dbsnp_build.dbsnp_input_digests(table)
+    outputs = json.loads((path / dbsnp.PROVENANCE).read_text())["outputs"]
+    assert digests[f"dbsnp/{dbsnp.SNV_RSID}"] == outputs[dbsnp.SNV_RSID]["sha256"]
+    receipt = json.loads((path / dbsnp.PROVENANCE).read_text())
+    receipt["outputs"][dbsnp.SNV_RSID].update(
+        sha256="f" * 64, mtime_ns=receipt["outputs"][dbsnp.SNV_RSID]["mtime_ns"] + 1
+    )
+    (path / dbsnp.PROVENANCE).write_text(json.dumps(receipt))
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=rf"{dbsnp.SNV_RSID} mtime_ns is"):
+        dbsnp_build.dbsnp_input_digests(table)
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=rf"{dbsnp.SNV_RSID} mtime_ns is"):
+        dbsnp_build.dbsnp_input_identities(path)
+
+
+def test_the_identities_are_what_was_compared_not_a_second_look_at_the_file(
+    tmp_path: Path, vcf: Path, genome_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file that grows after its stat matched the receipt comes back as the receipt
+    records it, never with a new size beside the old SHA-256."""
+    path = _derived_table(tmp_path, vcf, genome_path)
+    recorded = json.loads((path / dbsnp.PROVENANCE).read_text())["outputs"][dbsnp.SNV_RSID]
+    target = path / dbsnp.SNV_RSID
+    real, stats = Path.stat, []
+
+    def stat_then_grow(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        found = real(self, *args, **kwargs)
+        if self == target:
+            stats.append(found.st_size)
+            if len(stats) == 1:
+                with self.open("ab") as stream:
+                    stream.write(b"\0")
+        return found
+
+    monkeypatch.setattr(Path, "stat", stat_then_grow)
+    identity = dbsnp_build.dbsnp_input_identities(path)[f"dbsnp/{dbsnp.SNV_RSID}"]
+    monkeypatch.undo()
+    assert stats and target.stat().st_size == recorded["bytes"] + 1  # it did grow
+    assert (identity["size"], identity["mtime_ns"], identity["sha256"]) == (
+        recorded["bytes"], recorded["mtime_ns"], recorded["sha256"])
+
+
+@pytest.mark.parametrize("key", ["bytes", "mtime_ns", "sha256"])
+@pytest.mark.parametrize("name", [dbsnp.NOT_FORMED, dbsnp.RESPELT, dbsnp.SNV_KEY])
+def test_a_verified_table_whose_receipt_lacks_a_key_for_any_file_is_refused(
+    tmp_path: Path, vcf: Path, genome_path: Path, name: str, key: str
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path)
+    receipt = json.loads((path / dbsnp.PROVENANCE).read_text())
+    assert {"bytes", "mtime_ns", "sha256"} <= set(receipt["outputs"][name])
+    del receipt["outputs"][name][key]
+    (path / dbsnp.PROVENANCE).write_text(json.dumps(receipt))
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=rf"{name} .*{key}"):
+        DbsnpRsids(path)
+
+
+def test_the_cli_validate_reference_exits_one_naming_the_problem(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+
+    path = _derived_table(tmp_path, vcf, genome_path)
+    clean = CliRunner().invoke(app, ["validate-reference", "--dbsnp", str(path)])
+    assert clean.exit_code == 0, clean.output
+    _change_keeping_size_and_mtime(path, dbsnp.MERGED_RSID, lambda a: a + 1)
+    bad = CliRunner().invoke(app, ["validate-reference", "--dbsnp", str(path)])
+    assert bad.exit_code == 1 and f"{dbsnp.MERGED_RSID}: SHA-256" in bad.output
 
 
 def test_a_long_shared_prefix_is_ordered_by_its_whole_bytes() -> None:
@@ -684,7 +927,10 @@ def test_one_input_derives_the_same_bytes_and_records_them(
         data = (first.path / name).read_bytes()
         assert data == (second.path / name).read_bytes(), name
         assert hashlib.sha256(data).hexdigest() == outputs[name]["sha256"], name
-    assert second.provenance["outputs"] == outputs
+    # the mtime is when each file was written, so it differs between derivations
+    assert {n: {k: v for k, v in e.items() if k != "mtime_ns"}
+            for n, e in second.provenance["outputs"].items()} == {
+        n: {k: v for k, v in e.items() if k != "mtime_ns"} for n, e in outputs.items()}
     for name in (dbsnp.DISPUTES, dbsnp.NOT_FORMED, dbsnp.RESPELT):
         header = (first.path / name).read_bytes()[:10]
         # Two derivations in one second share a timestamp, so the header is read

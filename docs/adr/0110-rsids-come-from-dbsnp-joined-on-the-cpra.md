@@ -102,6 +102,14 @@ derives the table once per dbSNP release. Its layout is the one the builders joi
   one-dimensional of their dtypes, whose keys do not rise as its binary search assumes,
   or which holds rs0: a disordered table would miss rows silently.
 
+  *Amended 2 Dec 2026 (#536).* The order scan, which reads all ~1.2 billion rows and
+  cost ~18 s on every open, now runs once, at derivation, and again in
+  `opengwasdb validate-reference --dbsnp DIR`. An ordinary open of a table that records
+  `order_verified` does not scan: it trusts that record after comparing every file's size
+  and mtime with the receipt derivation wrote, refusing on any difference. A table
+  without `order_verified` (`cpra-rsids-v4`) is still scanned on every open, with a
+  warning. The dtype, dimension and length checks above still run on every open.
+
 **dbSNP is normalised, and a respelling is a finding.** Every dbSNP row goes through
 `to_cpra`. The derivation counts a row it respells by why: a multi-allelic record's
 shared padding trimmed after the split (`split_trimmed`, expected of a split, as

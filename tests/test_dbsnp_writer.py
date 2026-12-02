@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 import shutil
@@ -224,7 +225,7 @@ def _interrupted_build(
     return checkpoint
 
 
-def test_resuming_hybrid_checks_table_bytes_before_adopting_the_stage(
+def test_resuming_hybrid_refuses_a_moved_mtime_and_a_replaced_table_before_adopting_the_stage(
     tmp_path: Path, inputs: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     genome, manifest, panel, table = inputs
@@ -239,16 +240,29 @@ def test_resuming_hybrid_checks_table_bytes_before_adopting_the_stage(
     payload = copied / SNV_RSID
     stat = payload.stat()
     before = payload.read_bytes()
-    changed = bytearray(before)
-    changed[-1] ^= 1
-    payload.write_bytes(changed)
-    os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    assert payload.stat().st_size == stat.st_size
-    assert payload.stat().st_mtime_ns == stat.st_mtime_ns
-    with pytest.raises(ValueError, match=f"dbsnp/{SNV_RSID}.*changed"):
+    # The file's mtime moved (#536: the table is identified by size and mtime, and the
+    # SHA-256 derivation recorded, not re-hashed).
+    os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    with pytest.raises((ValueError, DbsnpError), match=rf"{SNV_RSID} mtime_ns is"):
         hybrid.resume_hybrid_build(checkpoint)
     assert checkpoint.is_dir() and not target.exists()
 
+    # A different table at the same path, every receipt of it consistent: its recorded
+    # SHA-256 differs from the one the checkpoint pinned.
+    changed = bytearray(before)
+    changed[-1] ^= 1
+    payload.write_bytes(changed)
+    receipt = json.loads((copied / "provenance.json").read_text())
+    receipt["outputs"][SNV_RSID]["sha256"] = hashlib.sha256(changed).hexdigest()
+    receipt["outputs"][SNV_RSID]["mtime_ns"] = payload.stat().st_mtime_ns
+    (copied / "provenance.json").write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match=r"different dbsnp/(provenance\.json|snv_rsid\.npy) "):
+        hybrid.resume_hybrid_build(checkpoint)
+    assert checkpoint.is_dir() and not target.exists()
+
+    (copied / "provenance.json").write_bytes((table / "provenance.json").read_bytes())
+    original = (table / "provenance.json").stat()
+    os.utime(copied / "provenance.json", ns=(original.st_atime_ns, original.st_mtime_ns))
     payload.write_bytes(before)
     os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     result = CliRunner().invoke(app, [*args, "--resume"])

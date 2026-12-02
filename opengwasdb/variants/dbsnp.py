@@ -55,10 +55,12 @@ import shutil
 import subprocess
 import tempfile
 import time
+import warnings
+import zlib
 from array import array
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Sequence
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import groupby
@@ -146,6 +148,9 @@ DISPUTES = "disputes.tsv.gz"
 NOT_FORMED = "not_formed.tsv.gz"
 RESPELT = "respelt.tsv.gz"
 PROVENANCE = "provenance.json"
+#: The provenance field naming the engine version that scanned the table's order at
+#: derivation; a table that has it is opened without that scan (#536).
+ORDER_VERIFIED = "order_verified"
 
 #: Each array file's dtype; `DbsnpRsids` refuses any other.
 TABLE_DTYPES: Final[dict[str, np.dtype[Any]]] = {
@@ -799,16 +804,79 @@ class RsidLookup:
     disputed: npt.NDArray[np.bool_]
 
 
+#: Each key a verified table's receipt holds for every file, and its JSON type (#536).
+RECEIPT_KEYS: Final[tuple[tuple[str, type], ...]] = (("bytes", int), ("mtime_ns", int),
+                                                     ("sha256", str))
+
+
+def receipt_problems(root: Path, provenance: dict[str, Any], *, strict: bool) -> list[str]:
+    """How the files under ``root`` differ from the receipt in ``provenance["outputs"]``
+    (size and mtime in ns), the one comparison every path makes (#536).
+
+    ``strict`` (a table with ``order_verified``) also requires every file the reader
+    consumes to have a receipt, and every receipt to hold all of `RECEIPT_KEYS`; otherwise
+    a key a legacy receipt lacks is not compared. An edit that kept size and mtime is not
+    found here: `validate_reference` hashes."""
+    outputs = provenance.get("outputs")
+    if not isinstance(outputs, dict):
+        return [f"{PROVENANCE} records no outputs"]
+    names = {*outputs, *((*TABLE_DTYPES, DISPUTES) if strict else ())}
+    return [
+        problem for name in sorted(names)
+        for problem in _file_receipt_problems(root, name, outputs.get(name), strict)
+    ]
+
+
+def _file_receipt_problems(root: Path, name: str, entry: object, strict: bool) -> list[str]:
+    """How one file under ``root`` differs from its receipt ``entry``."""
+    if not isinstance(entry, dict):
+        return [f"{name} has no receipt"]
+    missing = [f"{name} receipt lacks {key}" for key, kind in RECEIPT_KEYS
+               if strict and type(entry.get(key)) is not kind]
+    return [*missing, *_stat_problems(root / name, name, entry)]
+
+
+def _stat_problems(file: Path, name: str, entry: dict[str, Any]) -> list[str]:
+    try:
+        stat = file.stat()
+    except OSError as exc:
+        return [f"{name} is unreadable: {exc}"]
+    return [
+        f"{name} {label} is {found}, derivation recorded {entry[key]}"
+        for label, key, found in (("size", "bytes", stat.st_size),
+                                  ("mtime_ns", "mtime_ns", stat.st_mtime_ns))
+        if key in entry and found != entry[key]
+    ]
+
+
+def receipt_refusal(root: Path, problems: list[str]) -> UnreadableDbsnpRsids:
+    """The refusal naming the first of ``problems`` from `receipt_problems`."""
+    return UnreadableDbsnpRsids(
+        f"{root}: {problems[0]}: the table differs from the receipt derivation recorded "
+        "(changed after derivation, copied without its mtimes, or an incomplete receipt). "
+        "Restore it, or derive the table again"
+    )
+
+
 class DbsnpRsids:
     """A derived CPRA → rsid table, memory-mapped read-only (`derive_dbsnp_rsids` writes it)."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, recheck: bool = False) -> None:
+        """Open the table. One derived with `order_verified` is trusted for its order once
+        every file's recorded size and mtime match; an older one is scanned in full, with a
+        warning. ``recheck`` scans in full whatever the provenance says, and leaves the
+        receipt to the caller (`validate_reference` reports it with every other finding)."""
         self.path = path
         try:
             self.provenance: dict[str, Any] = json.loads((path / PROVENANCE).read_text())
         except (OSError, ValueError) as exc:
             raise UnreadableDbsnpRsids(f"{path}: no readable {PROVENANCE}: {exc}") from exc
         self._check_format()
+        self.verified = ORDER_VERIFIED in self.provenance
+        if self.verified and not recheck:  # before any file is read
+            problems = receipt_problems(path, self.provenance, strict=True)
+            if problems:
+                raise receipt_refusal(path, problems)
         self.snv_key = self._load(SNV_KEY)
         self.snv_rsid = self._load(SNV_RSID)
         self.other_site = self._load(OTHER_SITE)
@@ -818,7 +886,15 @@ class DbsnpRsids:
         self.merged_rsid = self._load(MERGED_RSID)
         self.merged_current_rsid = self._load(MERGED_CURRENT_RSID)
         self._check_lengths()
-        self._check_order()
+        if not self.verified:
+            warnings.warn(
+                f"{path}: this dbSNP table records no order_verified, so its order is "
+                "scanned in full on every open (about 18 s) and its files hashed by every "
+                "checkpoint. Derive it again with this engine (derive-dbsnp-rsids)",
+                stacklevel=2,
+            )
+        if recheck or not self.verified:
+            self._check_order()
         self.disputes, self._listed = self._read_disputes()
 
     def _check_format(self) -> None:
@@ -848,7 +924,7 @@ class DbsnpRsids:
         with gzip.open(self.path / DISPUTES, "rt", encoding="ascii") as stream:
             for line in stream:
                 fields = line.rstrip("\n").split("\t")
-                dispute = _dispute(fields)
+                dispute = _dispute_line(fields)
                 if dispute is None:
                     raise UnreadableDbsnpRsids(
                         f"{self.path}: {DISPUTES} line {line.rstrip()!r}: a dispute must list "
@@ -1001,7 +1077,7 @@ class DbsnpRsids:
         return self._listed.get(cpra, frozenset())
 
 
-def _dispute(fields: list[str]) -> tuple[int, frozenset[int]] | None:
+def _dispute_line(fields: list[str]) -> tuple[int, frozenset[int]] | None:
     """The chosen rs number of a `disputes.tsv.gz` line (CPRA, rsids, chosen) and every
     rs number it lists, or None unless it has those three fields, two or more distinct
     rsids, and the chosen is their least."""
@@ -1338,6 +1414,7 @@ def derive_dbsnp_rsids(
             "excluded_contigs": _excluded_record(excluded_counts),
             "byte_genome": genome_record,
             "outputs": outputs,
+            ORDER_VERIFIED: {"engine_version": version},
             "command": command,
             "opengwasdb_version": version,
             "opengwasdb_commit": commit,
@@ -1345,9 +1422,90 @@ def derive_dbsnp_rsids(
         }
     )
     (partial / PROVENANCE).write_text(json.dumps(provenance, indent=1, sort_keys=True) + "\n")
-    DbsnpRsids(partial)  # the reader's own checks, before the table is published
+    _check_staged(partial, provenance)  # the one order scan, before publication
     os.rename(partial, output)
     return DerivedRsids(output, provenance)
+
+
+def validate_reference(path: Path, *, workers: int = 8) -> list[str]:
+    """Every problem found re-checking the table at ``path`` against its provenance (#536).
+
+    Re-hashes each recorded file, compares size and mtime with the open's own comparison,
+    and re-runs the order scan the open skips; it is what finds an edit that kept a file's
+    size and mtime. A finding never stops the others. It never writes. A table that
+    records no ``outputs`` is refused outright."""
+    try:
+        provenance = json.loads((path / PROVENANCE).read_text())
+    except (OSError, ValueError) as exc:
+        return [f"{path}: no readable {PROVENANCE}: {exc}"]
+    outputs = provenance.get("outputs")
+    if not isinstance(outputs, dict) or not outputs:
+        return [f"{path}: {PROVENANCE} records no outputs to check"]
+    problems = receipt_problems(path, provenance, strict=ORDER_VERIFIED in provenance)
+    problems += _hash_problems(path, outputs, workers)
+    if ORDER_VERIFIED not in provenance:
+        problems.append(f"{PROVENANCE}: records no {ORDER_VERIFIED}; derive the table again")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            DbsnpRsids(path, recheck=True)
+    except (OSError, EOFError, ValueError, zlib.error) as exc:  # UnreadableDbsnpRsids included
+        problems.append(f"open and order scan: {exc}")
+    return problems + _gzip_problems(path, outputs)
+
+
+def _hash_problems(path: Path, outputs: dict[str, Any], workers: int) -> list[str]:
+    """Each present file whose SHA-256 is not the one its receipt records, or that cannot
+    be read to be hashed."""
+    names = [n for n in sorted(outputs) if (path / n).is_file()]
+    with ThreadPoolExecutor(max_workers=workers) as pool:  # hashlib releases the GIL
+        sums = list(pool.map(lambda n: _sha256_or_error(path / n), names))
+    found = []
+    for name, (sha, error) in zip(names, sums, strict=True):
+        recorded = outputs[name].get("sha256") if isinstance(outputs[name], dict) else None
+        if error is not None:
+            found.append(f"{name} is unreadable: {error}")
+        elif sha != recorded:
+            found.append(f"{name}: SHA-256 {sha}, derivation recorded {recorded}")
+    return found
+
+
+def _sha256_or_error(file: Path) -> tuple[str | None, OSError | None]:
+    try:
+        return _sha256(file), None
+    except OSError as exc:
+        return None, exc
+
+
+def _gzip_problems(path: Path, outputs: dict[str, Any]) -> list[str]:
+    """Each recorded gzip file that does not decompress to its end."""
+    found = []
+    for name in sorted(n for n in outputs if n.endswith(".gz") and (path / n).is_file()):
+        try:
+            with gzip.open(path / name, "rb") as stream:
+                while stream.read(1 << 20):
+                    pass
+        except (OSError, EOFError, zlib.error) as exc:
+            found.append(f"{name} is unreadable: {exc}")
+    return found
+
+
+def _sha256(file: Path) -> str:
+    sha = hashlib.sha256()
+    with file.open("rb") as stream:
+        while chunk := stream.read(1 << 24):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def _check_staged(partial: Path, provenance: dict[str, Any]) -> None:
+    """Refuse to publish a table whose receipt, held to its files as every open will, has
+    a finding (the receipt writer is checked, not trusted), or whose order is not sound
+    (the one scan, #536)."""
+    problems = receipt_problems(partial, provenance, strict=True)
+    if problems:
+        raise DbsnpError(f"{partial}: the derivation's own receipt is wrong: {problems[0]}")
+    DbsnpRsids(partial, recheck=True)
 
 
 def _genome_record(byte_genome: Path) -> dict[str, Any]:
@@ -1385,7 +1543,10 @@ def _output_checksums(pool: ProcessPoolExecutor, out: Path) -> dict[str, dict[st
     """Each output file's size and SHA-256 (the provenance cannot name its own)."""
     names = sorted(p.name for p in out.iterdir() if p.name != PROVENANCE)
     sums = dict(zip(names, pool.map(file_checksums, [out / n for n in names]), strict=True))
-    return {n: {"bytes": c["bytes"], "sha256": c["sha256"]} for n, c in sums.items()}
+    return {
+        n: {"bytes": c["bytes"], "mtime_ns": (out / n).stat().st_mtime_ns, "sha256": c["sha256"]}
+        for n, c in sums.items()
+    }
 
 
 def _contig_jobs(vcf: Path, genome: Path, parts: Path) -> list[_ContigJob]:
