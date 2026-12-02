@@ -93,10 +93,11 @@ _READ_CASES = (
 
 
 def test_each_case_holds_what_it_is_named_for(tmp_path: Path) -> None:
-    for case in CASES:
-        if case.name in _READ_CASES:
-            (tmp_path / case.name).mkdir()
-            assert case.holds(_summary(case.write(tmp_path / case.name))), case.name
+    read = [case for case in CASES if case.name in _READ_CASES]
+    assert sorted(case.name for case in read) == sorted(_READ_CASES), "a case was renamed"
+    for case in read:
+        (tmp_path / case.name).mkdir()
+        assert case.holds(_summary(case.write(tmp_path / case.name))), case.name
 
 
 # ── every source: the batches are the associations ───────────────────────────
