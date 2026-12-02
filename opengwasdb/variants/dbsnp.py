@@ -226,6 +226,20 @@ def site_keys(code: npt.ArrayLike, pos: npt.ArrayLike) -> npt.NDArray[np.uint64]
     return (c << np.uint64(POSITION_BITS)) | p
 
 
+def snv_key_sites(
+    keys: npt.NDArray[np.uint64],
+) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
+    """The (contig code, position) each SNV key encodes (`snv_keys`)."""
+    return keys >> np.uint64(36), (keys >> np.uint64(4)) & np.uint64(0xFFFFFFFF)
+
+
+def site_key_sites(
+    keys: npt.NDArray[np.uint64],
+) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
+    """The (contig code, position) each site key encodes (`site_keys`)."""
+    return keys >> np.uint64(POSITION_BITS), keys & np.uint64(0xFFFFFFFF)
+
+
 def alleles_key(ref: str, alt: str) -> bytes:
     """The ``REF:ALT`` bytes a CPRA that is not an SNV is keyed by at its site: the one
     encoder the derivation writes and the lookup searches with. ``:`` sorts before every
@@ -260,7 +274,7 @@ def _cpra_position(cpra: str, pos: str) -> int:
 
 def cpra_of_snv_key(key: int) -> str:
     """The CPRA an SNV key encodes, spelt by ogquery's `format_cpra`."""
-    code, pos = key >> 36, (key >> 4) & 0xFFFFFFFF
+    code, pos = (int(v[0]) for v in snv_key_sites(np.array([key], dtype=np.uint64)))
     return format_cpra(LABEL_OF_CODE[code], pos, "ACGT"[(key >> 2) & 3], "ACGT"[key & 3])
 
 
@@ -1097,16 +1111,14 @@ class DbsnpRsids:
         if not len(wanted):
             return {rsid: frozenset() for rsid in found}
         rows = _rows_naming(self.snv_rsid, wanted)
-        keys = np.asarray(self.snv_key[rows])
         _add_placements(
-            found, np.asarray(self.snv_rsid[rows]), keys >> np.uint64(36),
-            (keys >> np.uint64(4)) & np.uint64(0xFFFFFFFF),
+            found, np.asarray(self.snv_rsid[rows]),
+            *snv_key_sites(np.asarray(self.snv_key[rows], dtype=np.uint64)),
         )
         rows = _rows_naming(self.other_rsid, wanted)
-        sites = np.asarray(self.other_site[rows])
         _add_placements(
-            found, np.asarray(self.other_rsid[rows]), sites >> np.uint64(POSITION_BITS),
-            sites & np.uint64(0xFFFFFFFF),
+            found, np.asarray(self.other_rsid[rows]),
+            *site_key_sites(np.asarray(self.other_site[rows], dtype=np.uint64)),
         )
         for rsid, places in self._listed_places().items():
             if rsid in found:
