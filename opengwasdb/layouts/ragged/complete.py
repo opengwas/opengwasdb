@@ -954,13 +954,14 @@ def _region_panel_alids(
 
 def _plan_blocks(
     state: _SourceState, ld_dir: Path, ancestry: str, regions: dict[int, tuple[Region, ...]],
-    genome: CompletionGenome | None, prepared_dir: Path | None, *, native: bool,
-    opened: OpenedPanel | None,
+    genome: CompletionGenome | None, prepared_dir: Path | None, opened: OpenedPanel | None,
 ) -> _BlockPlan:
     """Phase 1: the LD blocks each imputable Analysis's regions overlap
     (`completion.regions`, issue #430), and the plan Phase 2 runs and Phase 3
-    resolves. An Analysis with no region is carried Observed-Only. ``native``: the panel
-    the gate opened is CPRA-native, which its record says though no block is read."""
+    resolves. An Analysis with no region is carried Observed-Only. ``opened`` is the inventory
+    the gate verified: every block loads with it, and the record says the panel is CPRA-native
+    from it though no block is read."""
+    native = opened is not None and opened.provenance is not None
     source = _open_source_sequence(state.src)
     n_imputable = len(_imputable_analyses(state))
     kinds = [r.kind for held in regions.values() for r in held]
@@ -1791,10 +1792,7 @@ def _run_completion(
     )
     with OpenGWASDBStore.staging(dst, overwrite=True) as staged, guard:
         state = _read_source_state(src, impute_analysis_ids, cpra=cpra is not None)
-        native = bool(checkpoint.checkpointed_panel(checkpoint_dir).lineage)
-        plan = _plan_blocks(
-            state, ld_dir, ancestry, regions, genome, prepared, native=native, opened=opened,
-        )
+        plan = _plan_blocks(state, ld_dir, ancestry, regions, genome, prepared, opened)
         axis = _merged_axis(state, plan.new_alids)
         dbsnp = _write_variant_axis(staged.path, state, axis, None if cpra is None else cpra.naming)
         encode_plan = _encode_plan(src, ld_dir, ancestry, manifest, axis, state.n_analyses, plan)

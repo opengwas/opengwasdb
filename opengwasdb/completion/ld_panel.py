@@ -979,6 +979,15 @@ def load_block(
     if panel is not None and panel.provenance is not None:
         return _load_cpra_native(tsv_path, genome, panel)
     _refuse_native_table(tsv_path)
+    return _load_keyed_on_read(tsv_path, genome, indel_reference)
+
+
+def _load_keyed_on_read(
+    tsv_path: Path, genome: ReferenceSequence | None,
+    indel_reference: PanelIndelReference | None,
+) -> LDBlock | None:
+    """A block of a panel keyed on read (ADR 0111 §6), its rows keyed and flipped as
+    `load_block` says; None where it has no LD file or its table cannot be read."""
     matrices = block_matrix_files(tsv_path)
     if not matrices:
         return None

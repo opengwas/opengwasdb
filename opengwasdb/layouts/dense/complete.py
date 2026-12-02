@@ -408,21 +408,13 @@ def start_dense_completion(
     src = source.path
     checkpoint_dir = checkpoint_dir_for(dst)
     require_fresh_destination(dst, checkpoint_dir, options.overwrite, "resume_dense_completion")
-    if gated is None:
-        ld_dir, ancestry = Path(panel.path).resolve(), panel.ancestry
-    else:
-        ld_dir, ancestry = gated.opened.root.parent, gated.opened.ancestry
-    check_panel_has_chromosomes(ld_dir, ancestry)
+    ld_dir, ancestry, panel_version = _panel_to_read(checkpoint_dir, panel, gated)
 
     if impute_analysis_ids is None:
         impute_analysis_ids = derive_impute_analysis_ids(
             read_analyses(source.analyses_path).rows, ancestry
         )
 
-    panel_version = (
-        checked_panel_version(checkpoint_dir, ld_dir, ancestry) if gated is None
-        else gated.inputs
-    )
     (checkpoint_dir / "blocks").mkdir(parents=True)
     build_params = {
         "source_path": str(src.resolve()),
@@ -446,20 +438,26 @@ def start_dense_completion(
             gated=None if gated is None else gated.opened,
         )
         result = _run_completion(
-            src,
-            dst,
-            ld_dir,
-            ancestry=ancestry,
-            panel_version=panel_version,
-            opened=identity.opened,
-            options=options,
-            checkpoint_dir=checkpoint_dir,
-            impute_analysis_ids=impute_analysis_ids,
-            genome=genome,
-            naming=naming,
+            src, dst, ld_dir, ancestry=ancestry, panel_version=panel_version,
+            opened=identity.opened, options=options, checkpoint_dir=checkpoint_dir,
+            impute_analysis_ids=impute_analysis_ids, genome=genome, naming=naming,
         )
     shutil.rmtree(checkpoint_dir)
     return result
+
+
+def _panel_to_read(
+    checkpoint_dir: Path, panel: PanelSource, gated: BoundPanel | None
+) -> tuple[Path, str, PanelInputs]:
+    """The panel's root, resolved once, its ancestry, and the inputs the completion binds: those
+    a Hybrid Increment's preflight gated the panel under (``gated``), or captured now."""
+    if gated is not None:
+        ld_dir, ancestry = gated.opened.root.parent, gated.opened.ancestry
+        check_panel_has_chromosomes(ld_dir, ancestry)
+        return ld_dir, ancestry, gated.inputs
+    ld_dir, ancestry = Path(panel.path).resolve(), panel.ancestry
+    check_panel_has_chromosomes(ld_dir, ancestry)
+    return ld_dir, ancestry, checked_panel_version(checkpoint_dir, ld_dir, ancestry)
 
 
 def resume_dense_completion(
@@ -1299,14 +1297,8 @@ def _run_completion(
             n_workers,
         )
         _write_completed_manifest(
-            staged,
-            manifest,
-            source_format_version,
-            axis,
-            arrays,
-            options=options,
-            panel=checkpointed_panel(checkpoint_dir),
-            ancestry=ancestry,
+            staged, manifest, source_format_version, axis, arrays, options=options,
+            panel=checkpointed_panel(checkpoint_dir), ancestry=ancestry,
         )
         dst_analyses = _completed_analysis_rows(
             staged, axis, arrays, ancestry=ancestry, source=f"source release {src}",
