@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,7 @@ from tests.dbsnp_writer_fixtures import (
     run_ragged_writer,
 )
 from tests.dbsnp_writer_fixtures import genome as genome
+from tests.extraction_fixtures import cpra_artifact_preamble
 from tests.liftover_fixtures import (
     STRAND_CHAIN_SIZE,
     write_collision_chain,
@@ -342,6 +345,46 @@ def test_a_lifted_esi_row_whose_rs_name_dbsnp_places_far_away_is_dropped(
     )
     assert_values(values(collided), {"3:20005:T:C": ("p1", 2.0, 0.5)})
     assert dropped(collided) == {"p1": {"off_axis": 2}}
+
+    # A version-2 Variant Reference checks the lift only where it was extracted against
+    # the build's own table: one naming another table, or none, is refused before a row
+    # is read, as Dense and Hybrid refuse it (#542, #543).
+    kept = sorted(values(store))
+    assert len(kept) == len(LIFT_RSID_CASES) - 5  # the fixture keeps what it names
+    rows = "".join(
+        f"{cpra}\t3\t{cpra.split(':')[1]}\tT\tC\t3:{p}:C:T\t\n"
+        for cpra, (p, _, _) in zip(
+            kept, [case for case in LIFT_RSID_CASES if not case[2]], strict=True
+        )
+    )
+    other = dbsnp_writer_table(tmp_path / "other", genome)
+    artifacts = {}
+    for name, preamble in (("ours", cpra_artifact_preamble(genome, table)),
+                           ("other", cpra_artifact_preamble(genome, other))):
+        artifacts[name] = tmp_path / f"{name}.variant-ref.tsv.gz"
+        with gzip.open(artifacts[name], "wt", encoding="utf-8") as handle:
+            handle.write(preamble + rows)
+    marker, _named, *rest = cpra_artifact_preamble(genome, table).splitlines(keepends=True)
+    artifacts["none"] = tmp_path / "none.variant-ref.tsv.gz"
+    with gzip.open(artifacts["none"], "wt", encoding="utf-8") as handle:
+        handle.write(marker + "".join(rest) + rows)
+    prefix = tmp_path / "lifted" / "source" / "test"
+    for name, said in (("ours", None), ("other", "extracted against dbSNP table {"),
+                       ("none", "extracted against no dbSNP table")):
+        built = tmp_path / f"{name}.opengwasdb"
+        build = partial(
+            build_ragged_from_besd, prefix, built, store_id="cpra", release_id="r1",
+            association_coverage="cis", source_build="hg19", store_esi_eaf=True,
+            allow_unverified_eaf=True, chain_file=tmp_path / "lifted" / "two.chain",
+            variant_reference=artifacts[name], byte_genome=genome, dbsnp=table,
+        )
+        if said is None:
+            build()
+            assert sorted(values(built)) == kept
+            continue
+        with pytest.raises(ValueError, match=re.escape(said)):
+            build()
+        assert not built.exists()
 
 
 def test_a_besd_collision_ledger_names_the_ref_second_target_as_cpra(

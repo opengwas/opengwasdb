@@ -898,18 +898,20 @@ def reference_dbsnp(path: str | Path) -> dict[str, Any] | None:
         return _dbsnp_line(handle.readline(), Path(path))
 
 
-def require_extracted_with(
-    reference: VariantReference, path: str | Path, dbsnp: Mapping[str, Any] | None,
-) -> None:
-    """Refuse a version-2 artifact a build cannot use with its dbSNP table ``dbsnp`` (its
-    naming identity, `dbsnp_build.cpra_dbsnp_identity`): one extracted against another
-    table, or against none. An artifact's routes already keep and drop what its table
-    decides, and its CPRAs are the axis: a lifted site the build's table would drop, or an
-    unplaced row's CPRA it would keep, would leave a CPRA on the axis with no association,
-    or lose a row (#542, #543). A plain list routes nothing, and is never refused here."""
-    if reference.version != 2 or not reference.explicit_source_keys:
-        return
-    recorded = reference_dbsnp(path)
+def require_extracted_with(path: str | Path, dbsnp: Mapping[str, Any] | None) -> None:
+    """Refuse a version-2 artifact at ``path`` a build cannot use with its dbSNP table
+    ``dbsnp`` (its naming identity, `dbsnp_build.cpra_dbsnp_identity`): one extracted
+    against another table, or against none. An artifact's routes already keep and drop what
+    its table decides, and its CPRAs are the axis: a lifted site the build's table would
+    drop, or an unplaced row's CPRA it would keep, would leave a CPRA on the axis with no
+    association, or lose a row (#542, #543). A plain list routes nothing, and is never
+    refused here. Read from the first lines alone, so a builder checks it before any
+    source, whatever it then reads the reference for."""
+    reference_path = Path(path)
+    with _reference_input(reference_path, cpras=True) as (_version, header, _lines):
+        if header is None or not _artifact_header(header):
+            return
+    recorded = reference_dbsnp(reference_path)
     if recorded == (None if dbsnp is None else dict(dbsnp)):
         return
     said = "no dbSNP table" if recorded is None else f"dbSNP table {recorded}"

@@ -146,9 +146,9 @@ def routing_authority(
     artifact extracted against another, or none, is refused (`require_extracted_with`)."""
     if path is None:
         return LiftedUnion(chain_file, failure_threshold)
-    reference = read_variant_reference(path, cpras=cpras)
     if cpras:
-        require_extracted_with(reference, path, dbsnp)
+        require_extracted_with(path, dbsnp)
+    reference = read_variant_reference(path, cpras=cpras)
     log.info(
         "Single-pass build: variant axis loaded from %s (%d variants)", path, len(reference.alids)
     )
