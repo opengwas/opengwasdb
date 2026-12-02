@@ -106,7 +106,7 @@ def _dropping_far(
     check: LiftRsidCheck,
 ) -> list[SettledRows]:
     """``settled``, each formed lifted row whose own rsid ``check`` finds far dropped
-    (`SettledRows.dropping`), every batch's rows judged in one call."""
+    (`SettledRows.dropping_far`), every batch's rows judged in one call."""
     judged = _lifted_formed(held, settled)
     if not judged:
         return settled
@@ -117,7 +117,7 @@ def _dropping_far(
     marks = [np.zeros(len(rows.cpra), dtype=bool) for rows in settled]
     for (k, i), is_far in zip(judged, far.tolist(), strict=True):
         marks[k][i] = is_far
-    return [rows.dropping(mark) for rows, mark in zip(settled, marks, strict=True)]
+    return [rows.dropping_far(mark) for rows, mark in zip(settled, marks, strict=True)]
 
 
 def _lifted_formed(

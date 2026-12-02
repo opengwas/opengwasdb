@@ -226,14 +226,14 @@ def site_keys(code: npt.ArrayLike, pos: npt.ArrayLike) -> npt.NDArray[np.uint64]
     return (c << np.uint64(POSITION_BITS)) | p
 
 
-def snv_key_sites(
+def _snv_key_sites(
     keys: npt.NDArray[np.uint64],
 ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
     """The (contig code, position) each SNV key encodes (`snv_keys`)."""
     return keys >> np.uint64(36), (keys >> np.uint64(4)) & np.uint64(0xFFFFFFFF)
 
 
-def site_key_sites(
+def _site_key_sites(
     keys: npt.NDArray[np.uint64],
 ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
     """The (contig code, position) each site key encodes (`site_keys`)."""
@@ -274,7 +274,7 @@ def _cpra_position(cpra: str, pos: str) -> int:
 
 def cpra_of_snv_key(key: int) -> str:
     """The CPRA an SNV key encodes, spelt by ogquery's `format_cpra`."""
-    code, pos = (int(v[0]) for v in snv_key_sites(np.array([key], dtype=np.uint64)))
+    code, pos = (int(v[0]) for v in _snv_key_sites(np.array([key], dtype=np.uint64)))
     return format_cpra(LABEL_OF_CODE[code], pos, "ACGT"[(key >> 2) & 3], "ACGT"[key & 3])
 
 
@@ -1124,12 +1124,12 @@ class DbsnpRsids:
         rows = _rows_naming(self.snv_rsid, wanted)
         _add_placements(
             found, np.asarray(self.snv_rsid[rows]),
-            *snv_key_sites(np.asarray(self.snv_key[rows], dtype=np.uint64)),
+            *_snv_key_sites(np.asarray(self.snv_key[rows], dtype=np.uint64)),
         )
         rows = _rows_naming(self.other_rsid, wanted)
         _add_placements(
             found, np.asarray(self.other_rsid[rows]),
-            *site_key_sites(np.asarray(self.other_site[rows], dtype=np.uint64)),
+            *_site_key_sites(np.asarray(self.other_site[rows], dtype=np.uint64)),
         )
         for rsid, places in self._listed_places().items():
             if rsid in found:

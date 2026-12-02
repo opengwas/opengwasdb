@@ -511,7 +511,7 @@ class SettledRows:
         """How many rows are counted `lift_reference_changed`."""
         return int(np.count_nonzero(self.reference_changed))
 
-    def dropping(self, far: npt.NDArray[np.bool_]) -> SettledRows:
+    def dropping_far(self, far: npt.NDArray[np.bool_]) -> SettledRows:
         """These rows, each formed one ``far`` marks dropped as `lift_rsid_disagrees`
         (#543): ``far[i]`` is whether row ``i``'s own rsid dbSNP places far from its CPRA
         (`LiftRsidCheck.disagreeing`), judged by the builder that read it."""
@@ -623,7 +623,7 @@ class HeldSettlement:
         self.genome = genome
         self._known: dict[_HeldKey, _RowVerdict] = {}
         #: The build's check of a lifted row's own rsid against its dbSNP table (#543),
-        #: which its builder applies to the rows it settles (`SettledRows.dropping`);
+        #: which its builder applies to the rows it settles (`SettledRows.dropping_far`);
         #: None for a build with no table.
         self.lift_rsids = lift_rsids
 
