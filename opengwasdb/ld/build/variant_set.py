@@ -255,7 +255,7 @@ def _refuse_missing_calls(state: Pass) -> None:
         )
 
 
-def _chromosome(label: str, record: str, panel: str) -> str:
+def chromosome_of(label: str, record: str, panel: str) -> str:
     """The engine's label of a record's chromosome: an autosome, X, Y or MT (build-inputs §2;
     ADR 0109). A PAR label is refused before the label is normalised: plink's numeric `25` is XY,
     which ADR 0052's alias table would otherwise read as MT."""
@@ -284,7 +284,7 @@ def _runs(state: Pass, block: Records) -> Iterator[tuple[int, int, _Pending]]:
     start = 0
     for i in range(1, len(labels) + 1):
         if i == len(labels) or labels[i] != labels[start]:
-            name = _chromosome(labels[start], block.ids[start], state.panel)
+            name = chromosome_of(labels[start], block.ids[start], state.panel)
             yield start, i, _enter(state, name)
             start = i
 

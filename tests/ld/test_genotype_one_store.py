@@ -226,6 +226,24 @@ def test_a_y_selection_holding_a_female_is_refused(
             open_ld_store(copy)
 
 
+def test_a_partial_x_fileset_is_refused_before_its_variants_are_filtered(
+    tmp_path: Path,
+) -> None:
+    """ADR 0113, decision 3: X keeps every sample. An X fileset converted for MT's 616 of the 771
+    kept samples, whose every variant is monomorphic, so the MAC filter drops them all: judged
+    by the chromosomes that survive filtering, the build wrote a Store without X and no word of
+    it. Judged by the fileset's own chromosomes, before a call is decoded, it is refused."""
+    calls = np.zeros_like(fx.hard_calls()[ploidy.chr22()])
+    assert not calls.any(), "every X variant is monomorphic, so filtering drops it"
+    x = ploidy.write(tmp_path / "x", "X", calls)
+    covered = mt_covered()
+    _write_keep(tmp_path / "x.keep", covered)
+    ploidy.converted(x, Samples(tuple(covered)).sha256(), "X")
+    pgens = (testdata.panel().pgen, x)
+    with pytest.raises(opengwasdb.ld.InputError, match=r"x\.pgen is read for 616 of the 771.*X"):
+        build_genotypes(fx.inputs(testdata.panel().pgen, pgen=pgens), tmp_path / "store")
+
+
 # ── seam 3: each chromosome's n and t_far, recorded and validated ──────────────────────────────
 
 

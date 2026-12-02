@@ -111,8 +111,9 @@ def _text(path: Path, panel: str) -> str:
 
 
 def _names(header: list[str]) -> list[str]:
-    """A `#…` header's column names, the `#` dropped."""
-    return [header[0].lstrip("#"), *header[1:]]
+    """A `#…` header's column names, the `#` dropped, by their one owner, ogquery's
+    `ogquery.ld.genotypes.layout.header_names`, which a Genotype Store's psam read uses too."""
+    return layout.header_names(header)
 
 
 def _iid_column(header: list[str], where: str, panel: str) -> int:
@@ -199,6 +200,21 @@ def _pvar_lines(pvar: Path) -> Iterator[tuple[int, str]]:
     else:
         lines = (line.rstrip("\n") for line in pvar.open())
     return ((n, line) for n, line in enumerate(lines, 1) if not line.startswith("##"))
+
+
+def pvar_chromosomes(pvar: Path, panel: str) -> list[tuple[str, str]]:
+    """Each distinct CHROM label of the pvar's records, in the order first met, with the ID of
+    the record it is first met on: a fileset's chromosomes, read from its pvar alone, before any
+    genotype is decoded or any variant filtered (#538, ADR 0113 decision 3)."""
+    lines = _pvar_lines(pvar)
+    at = _columns(next(lines, (1, ""))[1].split("\t"), pvar, panel)
+    chrom, ident = at["#CHROM"], at["ID"]
+    seen: dict[str, str] = {}
+    for _, line in lines:
+        fields = line.split("\t", max(chrom, ident) + 1)
+        if fields[chrom] not in seen:
+            seen[fields[chrom]] = fields[ident]
+    return list(seen.items())
 
 
 def records(pvar: Path, panel: str, info: bool) -> Iterator[Records]:

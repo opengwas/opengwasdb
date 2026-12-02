@@ -44,10 +44,11 @@ from opengwasdb.ld.build.inputs import (
     Samples,
     fileset,
     psam_iids,
+    pvar_chromosomes,
     read_keep,
     read_pc_file,
 )
-from opengwasdb.ld.build.variant_set import Chromosome, CpraIdentity, Pass
+from opengwasdb.ld.build.variant_set import Chromosome, CpraIdentity, Pass, chromosome_of
 from opengwasdb.ld.format import PcCheckFrom
 from opengwasdb.ld.format.geometry import chromosome_ranges
 from opengwasdb.ld.genotypes import Covariates, Genotypes, covariates, prepare, r, residuals
@@ -102,6 +103,27 @@ def plan(pgens: tuple[Path, ...], keep: Path, pcs: Path | None, panel: str) -> P
     sexes = alleles.sexes([s.psam for s in sets], samples.iids, panel)
     pc_file = None if pcs is None else read_pc_file(pcs, samples, panel)
     return Plan(panel, samples, sets, pc_file, sexes, masks)
+
+
+def require_masked_haploid(the_plan: Plan) -> None:
+    """A fileset read for fewer than every kept sample holds Y or MT alone (#538, ADR 0113
+    decision 3): the autosomes, whose windows choose the PCs, and X are read from the whole
+    sample axis. Judged by every chromosome its pvar names, before a call is decoded, so a partial
+    fileset whose every variant the filters would drop is refused all the same, never left out
+    of the Store in silence."""
+    n = the_plan.samples.n
+    for read, mask in zip(the_plan.filesets, the_plan.masks, strict=True):
+        if mask.covers(n):
+            continue
+        names = [chromosome_of(label, first, the_plan.panel)
+                 for label, first in pvar_chromosomes(read.pvar, the_plan.panel)]
+        others = [name for name in names if name not in record.CONVERTED]
+        if others:
+            raise InputError(
+                f"panel {the_plan.panel}: {read.pgen.name} is read for {mask.n} of the {n} "
+                f"kept samples and holds chromosome {', '.join(others)}; only Y and MT are read "
+                "from a mask of the sample axis (#538, ADR 0113)"
+            )
 
 
 def _masked_filesets(

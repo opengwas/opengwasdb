@@ -8,7 +8,10 @@
   Provenance records `sample_masks` and `chromosomes`, each fileset its `mask`, and `basis.npy`
   stacks one basis per mask. A new rule, `genotypes.masks`, holds them to the store. On the Test
   Panel fixture, LD on Y and MT from the one Store equals LD from today's separate Y and MT
-  Stores code for code, and the autosomes' equals the main Store's. An LD Store build refuses a
+  Stores code for code, and the autosomes' equals the main Store's. A fileset read for fewer
+  samples than the keep that holds any chromosome but Y or MT is refused by its pvar's
+  chromosomes, before a call is decoded (`passes.require_masked_haploid`), so one whose variants
+  the filters would all drop is never left out in silence. An LD Store build refuses a
   fileset read for fewer samples than its keep. Genotype Stores of 0.1.0 and 0.2.0, the interim
   EUR main, Y and MT Stores included, still read, validate and clump. Needs ogquery's 0.3.0
   Genotype Store reader. **Breaking:** a package before this one refuses a 0.3.0 Genotype Store;

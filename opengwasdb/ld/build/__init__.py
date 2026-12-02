@@ -206,9 +206,9 @@ def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
         mac_min_haploid=inputs.mac_min_haploid,
         genome=genome,
     )
+    passes.require_masked_haploid(plan)
     masked = [plan.sexes_of(index) for index in range(len(plan.filesets))]
     found = masked_variant_set(plan.filesets, settings, plan.sexes, masked)
-    _require_masked_haploid(plan, found)
     if lent is None:
         chosen = passes.choose(plan, found, inputs.k, inputs.k_min)
     else:
@@ -216,21 +216,6 @@ def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
     chromosomes = passes.drop_flat(plan, found, chosen.covariates)
     form = cast(CpraNormalFormEntry, cpra_entry(genome.digest()))
     return _Prepared(plan, found, chosen, chromosomes, form)
-
-
-def _require_masked_haploid(plan: passes.Plan, found: Pass) -> None:
-    """A fileset read for fewer than every kept sample holds Y or MT alone (#538): the autosomes,
-    whose windows choose the PCs, and X are read from the whole sample axis."""
-    for chromosome in found.chromosomes:
-        if chromosome.name not in record.CONVERTED and not plan.masks[
-            chromosome.fileset
-        ].covers(plan.samples.n):
-            raise InputError(
-                f"panel {plan.panel}: {plan.filesets[chromosome.fileset].pgen.name} is read for "
-                f"{plan.masks[chromosome.fileset].n} of the {plan.samples.n} kept samples and "
-                f"holds chromosome {chromosome.name}; only Y and MT are read from a mask of the "
-                "sample axis (#538, ADR 0113)"
-            )
 
 
 def _borrowed(inputs: BuildInputs, plan: passes.Plan) -> borrowed.Borrowed | None:
