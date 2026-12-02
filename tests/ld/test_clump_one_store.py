@@ -140,7 +140,7 @@ def release(
     references = ["--byte-genome", str(genome), "--dbsnp", str(dbsnp)]
     axis = root / "axis.tsv.gz"
     observed = root / "observed"
-    _ok("extract-variant-reference", str(manifest), "--output-path", str(axis), *references[:2])
+    _ok("extract-variant-reference", str(manifest), "--output-path", str(axis), *references)
     _ok("build-hybrid", str(manifest), str(observed), *references, "--variant-reference",
         str(axis), "--store-id", "one-store-clumps", "--release-id", "one-store-observed",
         "--admission-record", str(root / "admission"))
