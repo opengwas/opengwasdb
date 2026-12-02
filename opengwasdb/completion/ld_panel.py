@@ -1128,8 +1128,9 @@ def bound_cpra_panel(
     ld_dir: str | Path, ancestry: str, genome: GenomeIdentity | None
 ) -> BoundPanel:
     """The panel at ``ld_dir``/``ancestry``, its inputs captured (`scan_panel_inputs`) and
-    gated once under them (`open_cpra_panel`)."""
+    gated once under them (`open_cpra_panel`), once it has chromosomes to read."""
     root = Path(ld_dir).resolve()
+    check_panel_has_chromosomes(root, ancestry)
     inputs = scan_panel_inputs(root, ancestry)
     with bound_panel_inputs(inputs):
         return BoundPanel(inputs, open_cpra_panel(root, ancestry, genome))
