@@ -161,9 +161,9 @@ def hybrid_store(tmp_path: Path, _hybrid_store_seed: Path) -> Path:
 
 
 def test_the_hybrid_release_round_trips(_hybrid_store_seed):
-    """The 0.3-series Hybrid build (its root stamped 0.3.1, #522), read back: its envelope, the disjoint
-    partition, each query shape across both components, the Top-Hit Counts and
-    the analyses table, and a passing validation."""
+    """The 0.3-series Hybrid build (its root stamped 0.3.1, #522), read back: its
+    envelope, the disjoint partition, each query shape across both components, the
+    Top-Hit Counts and the analyses table, and a passing validation."""
     store = _hybrid_store_seed
     manifest = StoreManifest.load(store)
     assert manifest.primary_layout.value == "hybrid"
