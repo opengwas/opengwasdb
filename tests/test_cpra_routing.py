@@ -9,7 +9,7 @@ allele is the CPRA's REF.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -32,15 +32,22 @@ from opengwasdb.readers.interface import (
 )
 from opengwasdb.readers.orientation import flipped_for_alt, routed_swap
 from opengwasdb.readers.registry import SourceSpec
+from opengwasdb.variants.cpra import CpraDrop, CpraVerdict, canonical_cpra
+from opengwasdb.variants.normalise import ref_is_a1
 from opengwasdb.variants.routing import LiftedUnion, route_variants
 from opengwasdb.variants.routing.cpra import (
     ADMITS,
     DROPS,
     CpraSettlement,
+    SettledSites,
     SiteDeclarations,
     UndeclaredSighting,
+    declaration_verdicts,
+    settle_placement,
     settle_rows,
 )
+from opengwasdb.variants.routing.keys import SourceKey, routing_key
+from opengwasdb.variants.routing.lift_rsid import SiteRsids
 from opengwasdb.variants.routing.table import RouteTable
 
 #: Contig 1 by 1-based position: 4 is C, 9 is G, 13 is C.
@@ -703,3 +710,170 @@ def test_held_rows_each_take_their_own_declaration_s_verdict(genome: ByteGenome)
     # REF: flipped to ALT T.
     assert settled.flip.tolist() == [False, False, False, True]
     assert settled.key(0) == "1:9:A:G"
+
+
+# -- Settlement as columns, against the per-site one (#537) --------------------------------
+
+#: Each fixed case `test_the_column_settlement_is_the_per_site_one` settles, as (source
+#: site, the ALID its placement reaches, lifted, swapped by the lift, declarations), on
+#: this module's genome (1:4 C, 1:9 G, 1:13 C; 3:10020-10022 AAC in a run of G).
+_EDGE_CASES: list[tuple[SourceKey, str, bool, bool, tuple[bool, ...]]] = [
+    # Multi-allelic: two ALTs at 1:9 (G), each declared and not.
+    (("1", 9, "G", "A"), "1:9:A:G", False, False, (True, False)),
+    (("1", 9, "G", "T"), "1:9:G:T", False, False, (True, False)),
+    # The declared REF is the other allele: ref_mismatch, held off the undeclared entry.
+    (("1", 4, "T", "C"), "1:4:C:T", False, False, (True, False)),
+    # REF in neither allele (1:13 is C): allele_not_reference.
+    (("1", 13, "a", "g"), "1:13:A:G", False, False, (False,)),
+    # Lifted SNVs whose GRCh38 REF is their other allele: kept, REF changed (#540).
+    (("1", 9, "A", "G"), "1:9:A:G", True, False, (True,)),
+    (("1", 4, "G", "C"), "1:4:C:G", True, False, (True,)),
+    # A lifted SNV GRCh38 carries neither allele of: lift_reference_mismatch.
+    (("1", 13, "A", "T"), "1:13:A:T", True, False, (True, False)),
+    # A lifted SNV its lift swapped (#284), sighted undeclared, in lower case.
+    (("1", 4, "t", "c"), "1:4:C:T", True, True, (False,)),
+    # An indel, declared (forms) and undeclared (indel_reference_undeclared).
+    (("3", 10_019, "GA", "G"), "3:10019:GA:G", False, False, (True, False)),
+    # A lifted indel whose declared REF GRCh38 contradicts: lift_reference_mismatch.
+    (("3", 10_019, "GC", "G"), "3:10019:GC:G", True, False, (True,)),
+    # A substitution: one site, not an SNV.
+    (("3", 10_020, "AA", "CC"), "3:10020:AA:CC", False, False, (True,)),
+    # Off the primary contigs: native, and lifted there.
+    (("1_KI270706v1_random", 5, "A", "G"), "1_KI270706v1_random:5:A:G", False, False, (True,)),
+    (("1", 7, "A", "G"), "chrUn_KI270302v1:5:A:G", True, False, (False,)),
+    # chr1 and 1 are one contig.
+    (("chr1", 4, "C", "G"), "chr1:4:C:G", False, False, (True, False)),
+]
+class _FarRsids:
+    """`LiftRsidCheck`'s answer for a fixture: rs N is placed far from a CPRA at position P
+    where N + P is a multiple of 3, so a CPRA asked with another site's rsid is answered
+    otherwise."""
+
+    def disagreeing(self, cpras: list[str], rsids: list[str]) -> np.ndarray:
+        assert len(cpras) == len(rsids)
+        return np.array(
+            [(int(rsid[2:]) + int(cpra.split(":")[1])) % 3 == 0 for cpra, rsid in zip(
+                cpras, rsids, strict=True)],
+            dtype=bool,
+        )
+
+
+def _random_cases(n: int, seed: int) -> list[tuple[SourceKey, str, bool, bool, tuple[bool, ...]]]:
+    """``n`` sites on contig 1 (every position) and 3 (around its AAC run): SNVs, either
+    case, and one-base indels; each lifted or not, swapped or not, sighted declared,
+    undeclared or both. The ALID holds the alleles sorted, as a placement does."""
+    rng = np.random.default_rng(seed)
+    cases: dict[SourceKey, tuple[SourceKey, str, bool, bool, tuple[bool, ...]]] = {}
+    while len(cases) < n:
+        chrom, pos = ("1", int(rng.integers(1, 29))) if rng.random() < 0.6 else (
+            "3", int(rng.integers(10_015, 10_026)))
+        ref, alt = (str(b) for b in rng.choice(list("ACGT"), size=2, replace=False))
+        if rng.random() < 0.15:
+            alt = ref + alt
+        if rng.random() < 0.2:
+            ref, alt = ref.lower(), alt.lower()
+        declarations = [(True,), (False,), (True, False), (False, True)][int(rng.integers(4))]
+        a1, a2 = sorted((ref.upper(), alt.upper())) if len(ref) == len(alt) else (
+            ref.upper(), alt.upper())
+        site = (chrom, pos, ref, alt)
+        cases[site] = (site, f"{chrom}:{pos}:{a1}:{a2}", bool(rng.random() < 0.5),
+                       bool(rng.random() < 0.2), declarations)
+    return list(cases.values())
+
+
+def _settled_one_by_one(
+    cases: list[tuple[SourceKey, str, bool, bool, tuple[bool, ...]]], genome: ByteGenome,
+    rsids: dict[SourceKey, str], declarations: Callable[[SourceKey], tuple[bool, ...]],
+) -> SettledSites:
+    """The per-site settlement the column one replaced (#517, #540, #543): each sighting by
+    the scalar `canonical_cpra`, each site held to one routing entry, its SNV sites first,
+    each in placement order, then the rest."""
+    sightings: list[tuple[SourceKey, bool, CpraVerdict]] = []
+    lifted = {site for site, _alid, was_lifted, _swapped, _said in cases if was_lifted}
+    for site, alid, was_lifted, swapped, _said in cases:
+        chrom, pos, a1, a2 = alid.split(":")
+        ref, alt = (a1, a2) if ref_is_a1(site[2], site[3]) != swapped else (a2, a1)
+        for declared in declarations(site):
+            verdict = canonical_cpra(
+                chrom, int(pos), alt, ref, genome=genome,
+                declared="other" if declared else None, lifted=was_lifted,
+            )
+            sightings.append((site, declared, verdict))
+    is_snv = {site: len(alid.split(":")[2]) == len(alid.split(":")[3]) == 1
+              for site, alid, *_ in cases}
+    sightings.sort(key=lambda sighting: not is_snv[sighting[0]])
+    by_site: dict[SourceKey, dict[bool, CpraVerdict]] = {}
+    for site, declared, verdict in sightings:
+        by_site.setdefault(site, {})[declared] = verdict
+    for site in lifted:
+        formed = [v for v in by_site[site].values() if v.formed]
+        if formed and _FarRsids().disagreeing([formed[0].cpra], [rsids.get(site, "")])[0]:
+            by_site[site] = {
+                d: CpraVerdict(None, None, None, None, CpraDrop.LIFT_RSID_DISAGREES)
+                if v.formed else v for d, v in by_site[site].items()
+            }
+    out = SettledSites({}, frozenset(), {}, {}, {})
+    flips, blocked, changed = set(), set(), set()
+    for site, verdicts in by_site.items():
+        admitted = {(v.cpra, v.effect_is_alt) for v in verdicts.values() if v.formed}
+        assert len(admitted) <= 1, site
+        drops = {d: v.reason for d, v in verdicts.items() if not v.formed}
+        for declared, reason in drops.items():
+            out.drops_by_declaration[(routing_key(site), declared)] = reason
+        if not admitted:
+            out.unformed[routing_key(site)] = drops[True] if True in drops else drops[False]
+            continue
+        (out.lookup[site], out.effect_is_alt[site]), = admitted
+        blocked |= {(site, declared) for declared in drops}
+        if routed_swap(ref_is_a1(site[2], site[3]), out.effect_is_alt[site]):
+            flips.add(site)
+        if any(v.formed and v.reference_changed for v in verdicts.values()):
+            changed.add(site)
+    return replace(out, reoriented=frozenset(flips), blocked=frozenset(blocked),
+                   reference_changed=frozenset(changed))
+
+
+@pytest.mark.parametrize("seed", [None, 1, 2], ids=["edge", "random-1", "random-2"])
+def test_the_column_settlement_is_the_per_site_one(genome: ByteGenome, seed: int | None) -> None:
+    """#537: `settle_placement` holds its sightings and verdicts as columns and settles the
+    SNVs in bulk (`to_cpra_snvs`); the settlement it replaced asked `to_cpra` site by site.
+    Each gives the same CPRA, sign and drop reason for every site, and the same maps, in the
+    same order, which the routing table and the axis are built from."""
+    cases = _EDGE_CASES if seed is None else _random_cases(300, seed)
+    lifted = {site for site, _alid, was_lifted, _swapped, _said in cases if was_lifted}
+    # Every other lifted site's rsid is far from its position (`_FarRsids`).
+    rsids = {
+        site: f"rs{3 * (i + 1) - site[1] % 3 + i % 2}" for i, site in enumerate(sorted(lifted))
+    }
+    noted = SiteDeclarations()
+    for site, _alid, _lifted, _swapped, said in cases:
+        for declared in said:
+            noted.note(site, declared=declared)
+    # Noted, every site is (True, False) where sighted both ways; said, either order.
+    said_of = {site: said for site, _alid, _lifted, _swapped, said in cases}
+    for given in (noted, said_of.__getitem__):
+        oracle = _settled_one_by_one(cases, genome, rsids, given)
+        # The cases reach every branch they name: each reason, both flips, a blocked
+        # sighting, a REF taken from GRCh38, and a far rsid's drop.
+        reasons = set(oracle.drops_by_declaration.values())
+        assert reasons >= {CpraDrop.REF_MISMATCH, CpraDrop.ALLELE_NOT_REFERENCE,
+                           CpraDrop.LIFT_REFERENCE_MISMATCH, CpraDrop.LIFT_RSID_DISAGREES}
+        if seed is None:
+            assert reasons >= {CpraDrop.CONTIG_NOT_PRIMARY, CpraDrop.LIFT_OFF_PRIMARY,
+                               CpraDrop.INDEL_REFERENCE_UNDECLARED}
+        assert oracle.blocked and oracle.reference_changed and oracle.unformed
+        assert 0 < len(oracle.reoriented) < len(oracle.lookup)
+        settled = settle_placement(
+            {site: alid for site, alid, *_ in cases},
+            {site for site, _alid, _lifted, swapped, _said in cases if swapped},
+            lifted=lifted, settlement=CpraSettlement(genome, given),
+            site_rsids=SiteRsids(_FarRsids(), lambda site: rsids.get(site, "")),
+        )
+        for field in ("lookup", "effect_is_alt", "unformed", "drops_by_declaration"):
+            assert list(getattr(settled, field).items()) == list(getattr(oracle, field).items())
+        assert settled.reoriented == oracle.reoriented
+        assert settled.blocked == oracle.blocked
+        assert settled.reference_changed == oracle.reference_changed
+        verdicts = declaration_verdicts(given, settled.blocked, settled.reference_changed)
+        sites = list(settled.lookup)
+        assert verdicts.column(sites).tolist() == [verdicts(site) for site in sites]

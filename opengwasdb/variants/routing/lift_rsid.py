@@ -47,6 +47,8 @@ log = logging.getLogger(__name__)
 #: same chromosome drops it (the owner's ruling of 2 Dec 2026, #543). Below it the
 #: measured differences look like local lift or position noise, and are kept.
 LIFT_RSID_DISAGREES_BP: Final = 100_000
+#: The largest rs number `_placed_at` compares as itself.
+_INT64_MAX: Final = int(np.iinfo(np.int64).max)
 
 
 class LiftRsidCheck:
@@ -94,14 +96,17 @@ class LiftRsidCheck:
         it was merged into, or lists either there (ADR 0110 §1)."""
         found = self.dbsnp.lookup(cpras)
         merged = self.dbsnp.merged_into(numbers)
-        out = np.zeros(len(cpras), dtype=bool)
-        columns = (found.named.tolist(), found.rsid.tolist(), found.disputed.tolist())
-        for i, (cpra, number, (named, chosen, disputed)) in enumerate(
-            zip(cpras, numbers, zip(*columns, strict=True), strict=True)
-        ):
-            ours = {number, merged.get(number, number)}
-            listed = self.dbsnp.listed_at(cpra) if disputed else frozenset()
-            out[i] = (bool(named) and chosen in ours) or bool(ours & listed)
+        # An rs number past int64 is in no table (`_in_rsid_range`): it is never narrowed
+        # onto another rsid, so it is compared as -1, which no table holds.
+        ours = np.fromiter((n if n <= _INT64_MAX else -1 for n in numbers), np.int64,
+                           len(numbers))
+        current = np.fromiter((merged.get(n, n) for n in ours.tolist()), np.int64, len(ours))
+        chosen = found.rsid.astype(np.int64)
+        out: npt.NDArray[np.bool_] = found.named & ((chosen == ours) | (chosen == current))
+        for i in np.flatnonzero(found.disputed & ~out).tolist():
+            # Only a disputed CPRA lists rsids (ADR 0110 §1).
+            out[i] = bool({numbers[i], merged.get(numbers[i], numbers[i])}
+                          & self.dbsnp.listed_at(cpras[i]))
         return out
 
 
