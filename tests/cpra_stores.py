@@ -108,6 +108,46 @@ def manifest_drops(store: Path) -> dict[str, int]:
     return {k: v for k, v in manifest["provenance"]["admission"]["dropped"].items() if v}
 
 
+#: The pins `matches_cpra_pin` compares 0.4.0 fixture builds with (#537).
+CPRA_GOLDEN = Path(__file__).parent / "golden" / "cpra_stores.json"
+
+
+def matches_cpra_pin(name: str, store: Path) -> None:
+    """Assert a 0.4.0 fixture build wrote what pin ``name`` of `CPRA_GOLDEN` holds.
+
+    What is compared is `store_digest`'s reading, not the raw bytes: each Zarr array's
+    metadata and a hash of its decoded values (so not the compressor's bytes); every
+    other file of the Store Release by its bytes, but `variants.tsv.gz` decompressed, an
+    SQLite file as its dump, and the manifest without `created_at` and with each
+    absolute path reduced to its file name; each file of the Admission Record by the same
+    rules (`files_digest`); and each Analysis's non-zero drops by reason (`dropped`).
+
+    The pins were written by the code at 7e7c2f8, before #537 settled sites as columns
+    and wrote the CPRA axis from them; when its review moved them onto builds the tests
+    already make, they were re-derived by the recipe below, unchanged. To re-derive them,
+    check out the code to compare against, bring the tests in from the commit that pins
+    (``git checkout <pinning commit> -- tests/``), and run the pinning tests from that
+    tree with `OPENGWASDB_WRITE_PINS` naming an empty directory::
+
+        OPENGWASDB_WRITE_PINS=/tmp/pins pixi run -e dev python -m pytest \\
+            tests/test_cpra_builds.py tests/test_cpra_hybrid.py tests/test_hm_unplaced.py
+
+    Each test then writes ``<name>.json`` there instead of comparing (`matches_pin`),
+    recording the package it ran in as ``written_by``; check that names the code meant.
+    The pins are those files merged into one object by name, each ``written_by`` set to
+    the commit::
+
+        pixi run -e dev python -c "import json, pathlib, sys; print(json.dumps({p.stem:
+            {**json.loads(p.read_text()), 'written_by': sys.argv[1]} for p in
+            sorted(pathlib.Path('/tmp/pins').glob('*.json'))}, indent=1, sort_keys=True))" \\
+            "7e7c2f8 (#537's base)" > tests/golden/cpra_stores.json
+    """
+    from tests.store_digest import files_digest, matches_pin
+
+    totals = {"admission": files_digest(admission_record_for(store)), "dropped": dropped(store)}
+    matches_pin(name, store, totals, CPRA_GOLDEN)
+
+
 def unharmonised_ssf(path: Path, rows: list[SsfRow]) -> Path:
     """A GWAS-SSF file with no harmoniser column: it declares no reference allele."""
     lines = [_SSF_HEADER]

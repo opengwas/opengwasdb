@@ -8,9 +8,7 @@ is compared with literals, never with what the builder computed.
 
 from __future__ import annotations
 
-import gzip
 import json
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +35,7 @@ from tests.cpra_stores import (
     assert_values,
     dropped,
     manifest_drops,
+    matches_cpra_pin,
     unharmonised_ssf,
     values,
 )
@@ -48,9 +47,6 @@ from tests.dbsnp_writer_fixtures import (
 )
 from tests.liftover_fixtures import write_two_strand_chain
 from tests.pass2_fixtures import write_vcf
-from tests.store_digest import files_digest, matches_pin
-from tests.test_cpra_hybrid import _build_hybrid, write_study
-from tests.test_hm_unplaced import _build_checked, _checked_source
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 
@@ -451,6 +447,7 @@ def test_a_lifted_site_whose_source_rsid_dbsnp_places_far_away_is_dropped(
     assert_values(values(store), {**kept, "1:20045:T:C": ("native", 3.0, 0.4)})
     assert dropped(store) == {"lifted": {"lift_rsid_disagrees": 5}, "native": {}}
     assert manifest_drops(store) == {"lift_rsid_disagrees": 5}
+    matches_cpra_pin("dense_lift_rsid", store)
 
 
 def test_without_a_dbsnp_table_no_lifted_site_is_asked_where_dbsnp_places_its_rsid(
@@ -673,81 +670,47 @@ def test_a_0_4_0_lift_collision_ledger_names_its_target_cpra(
     ]
 
 
-# --- #537: settled as columns, the fixture builds write the Stores they did ---------------
-
-#: The pins `test_each_0_4_0_fixture_build_writes_the_store_it_did` compares with: each
-#: build's Store Release (`store_digest`), Admission Record and drops, written by the code
-#: at 7e7c2f8, before #537 settled sites as columns and wrote the CPRA axis from them.
-_CPRA_GOLDEN = Path(__file__).parent / "golden" / "cpra_stores.json"
-
-
-def _hybrid_lift_rsid(tmp: Path, genome: Path) -> Path:
-    """#543's study as a Hybrid build, on a plain Variant Reference holding the one lifted
-    CPRA it keeps; the rest of what it admits goes to the Overflow."""
-    panel = tmp / "panel.txt"
-    panel.write_text(CPRA_MARKER + "3:20005:T:C\n", encoding="utf-8")
-    store = tmp / "hybrid.opengwasdb"
-    build_hybrid_from_vcf_manifest(
-        _lift_rsid_manifest(tmp, LIFT_RSID_CASES), store, variant_reference=panel,
-        chain_file=write_two_strand_chain(tmp / "two_strand.chain"), store_id="cpra",
-        release_id="r1", byte_genome=genome, dbsnp=lift_rsid_dbsnp(tmp / "dbsnp", genome),
-    )
-    return store
+# --- #537: settled as columns, each pinned build writes the Store it did ------------------
+# `matches_cpra_pin` holds a build to what the code before #537 wrote (and says what it
+# compares). The builds pinned are ones the tests already make: here the study, the
+# declared and undeclared sources and #543's study, in Dense and in Hybrid; in
+# `test_cpra_hybrid` its study; in `test_hm_unplaced` #542's rows, in both layouts.
 
 
-def _hybrid_study(tmp: Path, _genome: Path) -> Path:
-    """`test_cpra_hybrid`'s study as a Hybrid build, its extracted Variant Reference
-    re-written with no time in its gzip header, so the manifest's digest of that input
-    is the same bytes each run."""
-    study = write_study(tmp)
-    reference = study[2]
-    reference.write_bytes(gzip.compress(gzip.decompress(reference.read_bytes()), mtime=0))
-    return _build_hybrid(tmp, study)
+def test_the_dense_study_writes_the_store_it_did(dense_vcf: Path) -> None:
+    # The study holds its lifted indel (`test_a_dense_vcf_build_reads_back_...`).
+    assert "3:100004:CA:C" in values(dense_vcf)
+    matches_cpra_pin("dense_study", dense_vcf)
 
 
-#: Each pinned build, and the drops that show it reached what it is pinned for: a lifted
-#: indel and a REF mismatch; each declaration's drops; #543's `lift_rsid_disagrees`; #542's
-#: unplaced rows, kept (counted `hm_unplaced_verified`) and dropped.
-_PINNED_BUILDS: dict[str, tuple[Callable[[Path, Path], Path], set[str]]] = {
-    "dense_study": (build_study, {"ref_mismatch"}),
-    "dense_declared_and_not": (
-        _declared_and_not, {"ref_mismatch", "allele_not_reference", "indel_ssf_unharmonised"},
-    ),
-    "dense_lift_rsid": (
-        lambda tmp, genome: _lift_rsid_study(tmp, genome, lift_rsid_dbsnp(tmp / "db", genome)),
-        {"lift_rsid_disagrees"},
-    ),
-    "dense_unplaced": (
-        lambda tmp, genome: _build_checked("dense", _checked_source(tmp, "15"), genome, tmp),
-        {"hm_unplaced"},
-    ),
-    "hybrid_study": (_hybrid_study, {"ref_mismatch", "allele_not_reference"}),
-    "hybrid_lift_rsid": (_hybrid_lift_rsid, {"lift_rsid_disagrees"}),
-    "hybrid_unplaced": (
-        lambda tmp, genome: _build_checked("hybrid", _checked_source(tmp, "15"), genome, tmp),
-        {"hm_unplaced"},
-    ),
-}
-
-
-@pytest.mark.parametrize("name", list(_PINNED_BUILDS))
-def test_each_0_4_0_fixture_build_writes_the_store_it_did(
-    genome: Path, tmp_path: Path, name: str
+def test_the_declared_and_undeclared_study_writes_the_store_it_did(
+    declared_and_not: Path,
 ) -> None:
-    """#537: settling a placement's sites as columns, and writing the CPRA axis from them,
-    changes no byte of what a build writes: every array's values, every other file of the
-    Store Release and its Admission Record, and each Analysis's drops by reason, as the
-    code before it wrote them (`_CPRA_GOLDEN`)."""
-    build, reached = _PINNED_BUILDS[name]
-    store = build(tmp_path, genome)
-    record = json.loads((admission_record_for(store) / "admission.json").read_text("utf-8"))
-    # The fixture reaches what it is pinned for, and admits rows.
-    assert reached <= manifest_drops(store).keys()
-    assert all(row["admitted"] for row in record["analyses"])
-    if name.endswith("_unplaced"):
-        assert [row["hm_unplaced_verified"] for row in record["analyses"]] == [4]
-    if name.endswith("_lift_rsid"):
-        assert "3:20005:T:C" in values(store)
-    matches_pin(name, store, {
-        "admission": files_digest(admission_record_for(store)), "dropped": dropped(store),
-    }, _CPRA_GOLDEN)
+    # Each declaration's drops (`test_each_source_is_admitted_or_dropped_...`).
+    assert set(manifest_drops(declared_and_not)) == {
+        "ref_mismatch", "allele_not_reference", "indel_ssf_unharmonised",
+    }
+    matches_cpra_pin("dense_declared_and_not", declared_and_not)
+
+
+def test_a_hybrid_build_drops_a_lifted_site_whose_source_rsid_dbsnp_places_far_away(
+    genome: Path, tmp_path: Path
+) -> None:
+    """#543 in a Hybrid build, on a plain Variant Reference holding the one lifted CPRA it
+    keeps; whatever else it admits goes to the Overflow. It drops what the Dense build
+    drops (`test_a_lifted_site_whose_source_rsid_dbsnp_places_far_away_is_dropped`)."""
+    panel = tmp_path / "panel.txt"
+    panel.write_text(CPRA_MARKER + "3:20005:T:C\n", encoding="utf-8")
+    store = tmp_path / "hybrid.opengwasdb"
+    build_hybrid_from_vcf_manifest(
+        _lift_rsid_manifest(tmp_path, LIFT_RSID_CASES), store, variant_reference=panel,
+        chain_file=write_two_strand_chain(tmp_path / "two_strand.chain"), store_id="cpra",
+        release_id="r1", byte_genome=genome,
+        dbsnp=lift_rsid_dbsnp(tmp_path / "dbsnp", genome),
+    )
+    kept = {
+        f"3:{p}:T:C": ("lifted", 2.0, 0.5) for p, _, far in LIFT_RSID_CASES if not far
+    }
+    assert_values(values(store), {**kept, "1:20045:T:C": ("native", 3.0, 0.4)})
+    assert dropped(store) == {"lifted": {"lift_rsid_disagrees": 5}, "native": {}}
+    matches_cpra_pin("hybrid_lift_rsid", store)

@@ -283,8 +283,9 @@ _CPRA_KEYS = [
     "X:5:A:G",
 ]
 _SOURCE_CPRAS = ["1:100003:T:C", "1:100007:AA:A", None, _CPRA_KEYS[3], None, "X:5:G:A"]
-#: Each file `write_variant_axis` wrote of that axis at 7e7c2f8, from one `CanonicalVariant`
-#: per row as `build-dense-vcf` then built it (#537); `variants.tsv.gz` decompressed.
+#: A hash of each file `write_variant_axis` wrote of that axis at 7e7c2f8, from one
+#: `CanonicalVariant` per row as `build-dense-vcf` then built it (#537): each `.npy`
+#: file's bytes, and `variants.tsv.gz`'s decompressed lines; not the tabix index.
 _CPRA_AXIS_DIGESTS = {
     "variant_cpra_keys.npy": "2cc209b619565ec38c4473379ea94fa3b5ae8c8fa799cf2d6d221c8376c97a4a",
     "variant_cpra_offsets.npy": "00476fffb14e190bb72c9a0a2ee7dba8f32b1702a5607f29b823fb11dd7bb790",
@@ -313,10 +314,15 @@ _CPRA_AXIS_DIGESTS = {
 
 
 @pytest.mark.parametrize("given", ["rows", "variants"])
-def test_a_cpra_axis_written_from_its_keys_is_the_bytes_it_was(tmp_path, given):
+def test_a_cpra_axis_written_from_its_keys_holds_what_the_per_row_writer_wrote(
+    tmp_path, given
+):
     """#537: `build-dense-vcf` and `build-hybrid` give `write_variant_axis` their CPRAs as
-    `AxisRows`, split once, where they gave one `CanonicalVariant` per row. Either way the
-    files it writes are the bytes the per-row writer wrote (`_CPRA_AXIS_DIGESTS`)."""
+    `AxisRows`, split once, where they gave one `CanonicalVariant` per row. Either way each
+    sidecar (`.npy`) is the bytes the per-row writer wrote, and the Variant Table the same
+    lines (`_CPRA_AXIS_DIGESTS`). The table is compared decompressed, its BGZF bytes being
+    zlib's, and the tabix index not at all; OGS-00009's real-data comparison is of raw
+    bytes, those files included."""
     long_keys = [key for key in _CPRA_KEYS if len(key.encode()) > ALID_WIDTH]
     assert len(long_keys) == 2 and long_keys[0][:ALID_WIDTH] == long_keys[1][:ALID_WIDTH]
     table = DbsnpRsids(study_dbsnp(primary_genome(tmp_path / "grch38.bytes")))
