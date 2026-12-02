@@ -284,6 +284,95 @@ def import_command(
     return 0
 
 
+_Donor = Annotated[Path, typer.Option(help="the legacy A1-signed 0.2.0 Pan-UKB Store, read only")]
+_Bindings = Annotated[
+    Path,
+    typer.Option(
+        help="directory of <chrom>.binding.npz: each donor row's source row, sign, position"
+    ),
+]
+_KeptFar = Annotated[
+    int, typer.Option(help="the donor's radius, which the conversion keeps", min=NEAR_BP + 1)
+]
+_VerifiedParts = Annotated[
+    list[Path], typer.Option(help="read-only directory of verified source parts; repeatable")
+]
+_Chromosomes = Annotated[
+    str | None, typer.Option(help="comma-separated donor chromosomes (default: all)")
+]
+_Workers = Annotated[
+    int | None, typer.Option(help="chromosomes written at once, one process each", **_THREADS)
+]
+_ConvertPlanOnly = Annotated[
+    bool,
+    typer.Option(
+        "--plan-only",
+        help="write WORK/conversion.json, after target-only rows' diagonal QC, and print the "
+        "parts it reads and those on no --parts folder, then exit: OUT not created; the same "
+        "command without it resumes from the plan",
+    ),
+]
+_GenomeDigest = Annotated[
+    str, typer.Option(help="the Byte Genome's pinned sequence digest; another is refused")
+]
+
+
+@ld_app.command("convert-legacy")
+@_exits("convert-legacy")
+def convert_legacy_command(
+    out: Annotated[Path, typer.Argument(help="the CPRA Store to write; it must not exist")],
+    *,
+    donor: _Donor,
+    bindings: _Bindings,
+    far_bp: _KeptFar,
+    metadata: Annotated[Path, typer.Option()],
+    variants: Annotated[Path, typer.Option()],
+    chain: Annotated[Path, typer.Option()],
+    byte_genome: _ByteGenome,
+    byte_genome_digest: _GenomeDigest,
+    work: Annotated[Path, typer.Option()],
+    ledger: Annotated[Path, typer.Option(help="part listing: the size of every part")],
+    parts: _VerifiedParts,
+    chromosomes: _Chromosomes = None,
+    threads: Annotated[int | None, typer.Option(**_THREADS)] = None,
+    workers: _Workers = None,
+    plan_only: _ConvertPlanOnly = False,
+) -> int:
+    """Convert a legacy Pan-UKB LD Store to a CPRA Store once, re-signed for ALT (#532)."""
+    from opengwasdb.ld.build.importing.converting import (
+        ConvertInputs,
+        convert_panukb,
+        plan_conversion,
+    )
+    from opengwasdb.ld.build.importing.run import ImportInputs
+
+    importing = ImportInputs(
+        metadata=metadata,
+        variants=variants,
+        chain=chain,
+        byte_genome=byte_genome,
+        work=work,
+        ledger=ledger,
+        **_given(threads=threads),
+    )
+    inputs = ConvertInputs(
+        importing=importing,
+        donor=donor,
+        bindings=bindings,
+        parts=tuple(parts),
+        far_bp=far_bp,
+        genome_digest=byte_genome_digest,
+        chromosomes=tuple(chromosomes.split(",")) if chromosomes else None,
+        **_given(workers=workers),
+    )
+    try:
+        made = plan_conversion(inputs, out) if plan_only else convert_panukb(inputs, out)
+    except (ValueError, OSError) as problem:
+        raise InputError(str(problem)) from problem
+    print(json.dumps(made, indent=1))
+    return 0
+
+
 def report(findings: dict[str, list[Finding]]) -> int:
     """Print each rule's verdict and its findings; 1 when any rule failed, else 0."""
     for rule, found in findings.items():
