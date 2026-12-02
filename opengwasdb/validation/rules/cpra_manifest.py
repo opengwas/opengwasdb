@@ -32,7 +32,7 @@ from opengwasdb.admission.membership import (
     AdmissionMembershipError,
     read_membership_counts,
 )
-from opengwasdb.admission.record import RULE_SET_REASONS
+from opengwasdb.admission.record import RULE_SET_REASONS, ReasonMismatch, reason_mismatch
 from opengwasdb.model.manifest import ADMISSION_COUNTS_SHA256
 from opengwasdb.store.open import RSID_ALIAS_FILES, RSID_INDEX_FILES
 from opengwasdb.store_reader import format as reader_format
@@ -199,7 +199,7 @@ def _reason_faults(where: str, entry: Mapping[str, Any]) -> Iterator[str]:
     if isinstance(reasons, str):
         yield reasons
     elif isinstance(entry.get("dropped"), dict):
-        yield from _dropped_faults(where, entry["dropped"], reasons)
+        yield from _dropped_faults(where, reason_mismatch(entry["rules"], entry["dropped"]))
 
 
 def lift_reference_changed(target: Target) -> Iterator[str]:
@@ -261,12 +261,10 @@ def _rule_set_reasons(where: str, rules: Any) -> frozenset[str] | str:
     return known
 
 
-def _dropped_faults(
-    where: str, dropped: Mapping[str, Any], reasons: frozenset[str]
-) -> Iterator[str]:
-    for reason in sorted(reasons - set(dropped)):
+def _dropped_faults(where: str, mismatch: ReasonMismatch) -> Iterator[str]:
+    for reason in mismatch.missing:
         yield f"{where}.dropped has no key {reason!r}, which every reason of its rule set has"
-    for reason in sorted(set(dropped) - reasons):
+    for reason in mismatch.extra:
         yield f"{where}.dropped has the key {reason!r}, which no reason of its rule set is"
 
 

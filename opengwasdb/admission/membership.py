@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from ogquery.format import UnsupportedFormatVersion, require_admission
 
-from opengwasdb.admission.record import ADMISSION_RULES, RULE_SET_REASONS
+from opengwasdb.admission.record import ADMISSION_RULES, RULE_SET_REASONS, reason_mismatch
 from opengwasdb.admission.rules import AdmissionCounts, Reason
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, ADMISSION_COUNTS_SHA256
 
@@ -108,7 +108,7 @@ def _verified_totals(path: Path, root: Any, dense: Any) -> tuple[str, dict[str, 
             f"({', '.join(sorted(RULE_SET_REASONS))})"
         )
     totals: dict[str, int] = root["dropped"]
-    if set(totals) != set(_reasons(rules)):
+    if reason_mismatch(rules, totals):
         raise AdmissionMembershipError(
             f"{path}: Admission totals do not cover the reasons of {rules} (#543 added "
             "lift_rsid_disagrees to admission/18)"
@@ -184,7 +184,7 @@ def _require_reason_counts(analysis: str, counts: Any, rules: str) -> None:
     naming the Analysis and the reason."""
     if not isinstance(counts, dict):
         raise ValueError(f"{analysis}: the Admission counts must be an object of reasons")
-    unknown = sorted(set(counts) - set(_reasons(rules)))
+    unknown = reason_mismatch(rules, counts).extra
     if unknown:
         raise ValueError(f"{analysis}: {', '.join(unknown)} is not a reason of {rules}")
     if any(type(n) is not int or n <= 0 for n in counts.values()):

@@ -33,7 +33,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from opengwasdb.admission.gate import Gate
 from opengwasdb.admission.rules import AdmissionCounts, AnalysisRules, Reason
@@ -42,10 +42,12 @@ __all__ = [
     "ADMISSION_RULES",
     "READABLE_ADMISSION_RULES",
     "RULE_SET_REASONS",
+    "ReasonMismatch",
     "AdmissionRecord",
     "AdmissionSummary",
     "RecordIncomplete",
     "admission_record_for",
+    "reason_mismatch",
 ]
 
 #: The rule set's version, recorded in every summary; each change to what a rule
@@ -70,6 +72,28 @@ RULE_SET_REASONS: Mapping[str, tuple[Reason, ...]] = {
     "admission/17": tuple(r for r in Reason if r is not Reason.LIFT_RSID_DISAGREES),
     ADMISSION_RULES: tuple(Reason),
 }
+
+
+class ReasonMismatch(NamedTuple):
+    """How a declaration's reason keys differ from its rule set's reasons
+    (`reason_mismatch`): those it lacks and those it holds that the set does not, each
+    sorted. False where it holds exactly the set's reasons."""
+
+    missing: tuple[str, ...]
+    extra: tuple[str, ...]
+
+    def __bool__(self) -> bool:
+        return bool(self.missing or self.extra)
+
+
+def reason_mismatch(rules: str, held: Iterable[str]) -> ReasonMismatch:
+    """How ``held``, the reason keys a declaration under rule set ``rules`` counts, differs
+    from that set's reasons (`RULE_SET_REASONS`, which must name ``rules``): the one test of
+    "a declaration holds exactly its rule set's reasons", which each reader words as its
+    own error (spec §20.0a)."""
+    reasons = {reason.value for reason in RULE_SET_REASONS[rules]}
+    keys = set(held)
+    return ReasonMismatch(tuple(sorted(reasons - keys)), tuple(sorted(keys - reasons)))
 
 SUMMARY = "admission.json"
 #: The Analyses whose Trait position a lifting build could not lift (#433); written

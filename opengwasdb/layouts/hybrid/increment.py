@@ -40,7 +40,7 @@ from typing import Any
 
 import numpy as np
 
-from opengwasdb.admission.record import ADMISSION_RULES, RULE_SET_REASONS
+from opengwasdb.admission.record import ADMISSION_RULES, reason_mismatch
 from opengwasdb.build.eaf_orientation import EafReference
 from opengwasdb.build.effect_consistency import EFFECT_CONSISTENCY_RULES
 from opengwasdb.layouts.hybrid.unassociated import UNASSOCIATED_RULES
@@ -395,12 +395,13 @@ def _require_rule_set_reasons(dropped: object) -> None:
     """SOURCE's Admission declaration counts this writer's reasons exactly: an
     `admission/18` one written before #543 has no `lift_rsid_disagrees`, and admitted
     lifted rows this writer drops, so it is refused before ingest (ADR 0112 §§3, 12)."""
-    reasons = {reason.value for reason in RULE_SET_REASONS[ADMISSION_RULES]}
-    held = set(dropped) if isinstance(dropped, Mapping) else set()
-    if held != reasons:
+    mismatch = reason_mismatch(
+        ADMISSION_RULES, dropped if isinstance(dropped, Mapping) else ()
+    )
+    if mismatch:
         named = "; ".join(part for part in (
-            f"lacks {', '.join(sorted(reasons - held))}" if reasons - held else "",
-            f"has {', '.join(sorted(held - reasons))}" if held - reasons else "",
+            f"lacks {', '.join(mismatch.missing)}" if mismatch.missing else "",
+            f"has {', '.join(mismatch.extra)}" if mismatch.extra else "",
         ) if part)
         raise PinError(
             f"SOURCE's {ADMISSION_RULES} Admission declaration {named}: it was built under "
