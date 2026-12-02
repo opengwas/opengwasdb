@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import tempfile
 import time
 from pathlib import Path
 
@@ -35,7 +36,7 @@ from opengwasdb.validation import validate_store
 DEFAULT_MANIFEST = Path("/home/gh13047/repo/besdq/data/vcf-ukb-1000/manifest.tsv")
 DEFAULT_STORE_DIR = Path("/local-scratch/data/opengwas/opengwasdb")
 DEFAULT_OUTPUT_DIR = Path("/home/gh13047/repo/opengwasdb/docs/benchmark-output")
-MANIFEST_SCRATCH_DIR = Path("/tmp/opengwasdb-benchmark-manifests")
+MANIFEST_SCRATCH_DIR = Path(tempfile.gettempdir()) / "opengwasdb-benchmark-manifests"
 DEFAULT_ANALYSIS_COUNT = 1000
 SLOWDOWN_FLAG_THRESHOLD = 2.0
 
