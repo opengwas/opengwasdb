@@ -3299,8 +3299,8 @@ place a panel's digest (§12.1) is computed, for a completion, a Hybrid Incremen
 `opengwasdb ld-panel-digest` (`--byte-genome` for a native panel) alike:
 
 - with no `cpra_panel.json`, the panel is keyed on read, and MUST be refused if any of its block
-  tables is in this format (its header `cpra`, `position`, `alt_frequency`), before any file is
-  hashed;
+  tables is in this format (its header `cpra`, `position`, `alt_frequency`; a table naming
+  `cpra` or `alt_frequency`, in any order, is one), before any file is hashed;
 - it MUST refuse the panel when its `ancestry` is not the one asked for, and when its
   `sequence_digest` is not the completion's Byte Genome's, naming both, before any block file is
   read or hashed, and MUST refuse it to a 0.3 completion. It reads `cpra_panel.json` whole on
@@ -3318,8 +3318,9 @@ place a panel's digest (§12.1) is computed, for a completion, a Hybrid Incremen
   as the panel's digest, which a 0.4.0 recipe pins, changes with any rewrite of the manifest;
 - a block MUST be loaded only with the inventory the gate verified, its root resolved once and
   its ancestry the one asked for, whatever a linked directory is named, and MUST be refused when
-  asked for as another ancestry's or under another root. The chromosomes and blocks read are
-  those the verified `cpra_panel.json` declares, never the directory's at the time, and a
+  asked for as another ancestry's. The chromosomes and blocks read are those the verified
+  `cpra_panel.json` declares, under the root the gate resolved, never the directory's at the
+  time nor a root resolved again, and a
   declared file missing when it loads MUST be refused, never skipped; a block table in this
   format, known from its header or its panel's `cpra_panel.json` before it is parsed, MUST be
   refused, never skipped, to a reader that holds none. Each file a load opens MUST be hashed as

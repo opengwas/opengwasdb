@@ -25,7 +25,7 @@ from opengwasdb.completion.schema import COMPLETION_QUALITY_COLUMNS
 from opengwasdb.index.release_index import ReleaseIndex
 from opengwasdb.ld.format.cpra_panel import LINEAGE_FIELDS, REFERENCE_FROM, is_source_record
 from opengwasdb.model.analyses import NON_NEGATIVE_INTEGER_OR_BLANK
-from opengwasdb.model.record_values import is_sha256
+from opengwasdb.model.record_values import is_count, is_sha256
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.arrays import array_length
 from opengwasdb.store_reader.associations import Tally
@@ -525,7 +525,7 @@ def _lineage_problems(record: Mapping[str, Any], own: object) -> Iterator[str]:
 def _is_lineage_source(source: object) -> bool:
     """A source as a completion record repeats it: the panel's record of it, and its blocks."""
     blocks = source.get("n_blocks") if isinstance(source, dict) else None
-    return is_source_record(source) and isinstance(blocks, int) and blocks >= 0
+    return is_source_record(source) and is_count(blocks)
 
 
 def _read_a_native_panel(record: Mapping[str, Any]) -> bool:

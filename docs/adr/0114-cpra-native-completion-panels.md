@@ -67,8 +67,11 @@ panel is written (#526, Principles).
    the ancestry asked for (a link to a directory of another name is still that ancestry's
    panel), the digest and the verified manifest. A native panel's chromosomes and blocks are
    the ones that manifest declares (`panel_tables`, `panel_chromosomes`), never what the
-   directory holds by then, and are given only for the ancestry and root the gate opened; a
-   declared file missing when it loads is refused. `load_block` loads a
+   directory holds by then, read under the root the gate resolved, never resolved again (a
+   link that named it, retargeted since, still lists that inventory), and given only for the
+   ancestry the gate opened; a declared file missing when it loads is refused. A table is native
+   by its CPRA columns (`cpra`, `alt_frequency`) in any order, so a damaged one with them
+   reordered is still refused without its manifest. `load_block` loads a
    native block only with that inventory, which every production caller passes (Dense's and
    Ragged's planners and workers, `cpra_blocks`, the observed-view check); a native table,
    known from its header or its panel's manifest before it is parsed, is refused to a caller

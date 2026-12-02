@@ -557,31 +557,96 @@ def test_a_native_table_loads_only_with_the_inventory_the_gate_verified(
         ld_panel.load_block(_stem(root).with_suffix(".tsv"), genome=genome)
 
 
-def test_a_join_compares_the_panel_s_genome_once(
-    generated: tuple[Path, GeneratedPanel],
+def test_a_join_compares_the_panel_s_genome_and_resolves_its_root_once(
+    generated: tuple[Path, GeneratedPanel], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A completion's join: the identity it records (`PanelIdentity.read`, through the gate),
-    then every block loaded with the inventory the gate verified. The genome's digest is
-    compared once, by the gate; the inventory carries the result (#526: one check per join)."""
-    from opengwasdb.completion.ld_panel import PanelIdentity, PanelSource, list_all_blocks
+    """A completion's join: the panel bound and gated (`bound_cpra_panel`), the identity it
+    records from that inventory (`PanelIdentity.read`), then every block of every chromosome
+    loaded with it. The genome's digest is compared once and the panel root resolved once, by
+    the gate; the inventory carries both results (#526: one check per join; spec §13.3)."""
+    from opengwasdb.completion.ld_panel import (
+        PanelIdentity,
+        PanelSource,
+        bound_cpra_panel,
+        list_all_blocks,
+        panel_chromosomes,
+    )
+    from opengwasdb.model.ld_panel_files import bound_panel_inputs
 
     root, _made = generated
     compared: list[str] = []
+    resolved: list[Path] = []
+    real = Path.resolve
     with panel_genome_handle() as handle:
         genome: Any = SimpleNamespace(digest=lambda: compared.append("") or handle.digest())
-        identity = PanelIdentity.read(PanelSource(root, "EUR"), genome=genome)
-        blocks = list_all_blocks(root, "EUR", "22", genome=genome, panel=identity.opened)
-    assert len(blocks) == 1 and identity.opened is not None
+        monkeypatch.setattr(Path, "resolve", lambda path, *a, **k: resolved.append(path) or real(
+            path, *a, **k
+        ))
+        gated = bound_cpra_panel(root, "EUR", genome)
+        with bound_panel_inputs(gated.inputs):
+            identity = PanelIdentity.read(
+                PanelSource(root, "EUR"), genome=genome, gated=gated.opened
+            )
+            blocks = [
+                block for chrom in panel_chromosomes(root, "EUR", identity.opened)
+                for block in list_all_blocks(root, "EUR", chrom, genome=genome,
+                                             panel=identity.opened)
+            ]
+        monkeypatch.undo()
+    assert len(blocks) == 1 and identity.opened is gated.opened
     assert len(compared) == 1
+    assert len(resolved) == 1, resolved
 
 
-def test_a_native_panel_without_its_manifest_is_refused_before_any_file_is_hashed(
-    generated: tuple[Path, GeneratedPanel], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("link", ["unchanged", "retargeted"])
+def test_a_panel_gated_through_a_root_link_loads_through_that_name(
+    generated: tuple[Path, GeneratedPanel], tmp_path: Path, link: str
 ) -> None:
+    """The panel root is named through a link at the gate. A block loads through that same
+    name while the link is unchanged; once it is pointed elsewhere, the blocks listed through
+    the name are the verified inventory's, read from the root the gate resolved."""
+    from opengwasdb.completion.ld_panel import list_all_blocks, load_block
+
+    copied = _copy(generated, tmp_path)
+    named = tmp_path / "linked"
+    named.symlink_to(copied, target_is_directory=True)
+    with panel_genome_handle() as genome:
+        opened = open_cpra_panel(named, "EUR", genome)
+        if link == "unchanged":
+            block = load_block(_stem(named).with_suffix(".tsv"), genome=genome, panel=opened)
+            assert block is not None
+        else:
+            named.unlink()
+            named.symlink_to(tmp_path, target_is_directory=True)
+            (block,) = list_all_blocks(named, "EUR", "22", genome=genome, panel=opened)
+    assert block.block_id == "22/20000000-20061000" and block.n_ld_snps == 16
+    assert block.tsv_path.parent.parent == opened.root == copied.resolve() / "EUR"
+
+
+def _reordered(stem: Path) -> None:
+    """The reviewer's damage: the table's columns reordered, its archive gone."""
+    table = stem.with_suffix(".tsv")
+    rows = [line.split("\t") for line in table.read_text().splitlines()]
+    table.write_text("".join("\t".join(reversed(row)) + "\n" for row in rows))
+    stem.with_suffix(".ldeig.npz").unlink()
+
+
+@pytest.mark.parametrize("damage", ["none", "reordered_without_archive"])
+def test_a_native_panel_without_its_manifest_is_refused_before_any_file_is_hashed(
+    generated: tuple[Path, GeneratedPanel], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    damage: str,
+) -> None:
+    """The manifest gone, and the table whole (`none`) or its native columns reordered with its
+    archive gone (`reordered_without_archive`): its columns, in any order, say it is native, so
+    the panel is refused, never read as keyed on read and found to hold no block."""
     from opengwasdb.completion import ld_panel
 
     root = _copy(generated, tmp_path)
     (root / "EUR" / "cpra_panel.json").unlink()
+    if damage != "none":
+        _reordered(_stem(root))
+        header = _stem(root).with_suffix(".tsv").read_text().splitlines()[0].split("\t")
+        assert header == ["alt_frequency", "position", "cpra"]
     hashed: list[Path] = []
     real = ld_panel._sha256
     monkeypatch.setattr(ld_panel, "_sha256", lambda path: hashed.append(path) or real(path))

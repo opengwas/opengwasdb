@@ -40,7 +40,7 @@ from errno import EINVAL
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
-from typing import Any, BinaryIO, Literal, Protocol, TypeVar
+from typing import Any, BinaryIO, Final, Literal, Protocol, TypeVar
 from zipfile import BadZipFile
 
 import numpy as np
@@ -48,6 +48,7 @@ import pysam
 from numpy.lib.npyio import NpzFile
 from ogquery.alid_sidecar import encode_alids
 from ogquery.cpra import CpraStatus, ReferenceSequence, to_cpra
+from ogquery.ld.format.identity import CPRA_COLUMNS
 
 from opengwasdb.completion.impute import (
     components_for,
@@ -636,11 +637,17 @@ def _optional_column(rows: list[dict[str, str]], names: set[str], name: str) -> 
     return [row.get(name) or "" for row in rows]
 
 
+#: The columns that make a block table CPRA-native, in any order: its CPRA key and the ALT
+#: frequency it is signed for. No table keyed on read names either (its are `SNP`, `EA`, `EAF`).
+_NATIVE_KEY_COLUMNS: Final = frozenset({CPRA_COLUMNS.key, CPRA_COLUMNS.frequency})
+
+
 def _refuse_unprovenanced_native_table(tsv_path: Path, names: Sequence[str] | None) -> None:
-    """A table in the CPRA-native format, read where no `cpra_panel.json` says it is one, is
-    refused: read as a table keyed on read it would be skipped, and its panel completed without
-    it (ADR 0114 §2)."""
-    if tuple(names or ()) == TABLE_COLUMNS:
+    """A table in the CPRA-native format, known by its CPRA columns in any order (a damaged one
+    with them reordered still), read where no `cpra_panel.json` says it is one, is refused: read
+    as a table keyed on read it would be skipped, and its panel completed without it (ADR 0114
+    §2)."""
+    if _NATIVE_KEY_COLUMNS & set(names or ()):
         raise CpraPanelError(
             f"{tsv_path} is a CPRA-native block table, and {PROVENANCE_FILE} is not beside its "
             "chromosome directory: its genome and sources are unknown, so it is refused (ADR 0114)"
@@ -1126,12 +1133,13 @@ def bound_cpra_panel(
     ld_dir: str | Path, ancestry: str, genome: GenomeIdentity | None
 ) -> BoundPanel:
     """The panel at ``ld_dir``/``ancestry``, its inputs captured (`scan_panel_inputs`) and
-    gated once under them (`open_cpra_panel`), once it has chromosomes to read."""
+    gated once under them (`open_cpra_panel`), once it has chromosomes to read. Its root is
+    resolved once, here, and gated as resolved."""
     root = Path(ld_dir).resolve()
     check_panel_has_chromosomes(root, ancestry)
     inputs = scan_panel_inputs(root, ancestry)
     with bound_panel_inputs(inputs):
-        return BoundPanel(inputs, open_cpra_panel(root, ancestry, genome))
+        return BoundPanel(inputs, open_cpra_panel_at(root / ancestry, ancestry, genome))
 
 
 def open_cpra_panel(
@@ -1357,16 +1365,13 @@ def _load_cpra_native(tsv_path: Path, panel: OpenedPanel) -> LDBlock:
     likewise when it is read (`load_ld_eigenvectors`), so a file replaced or lost since the gate
     is refused, never read."""
     assert panel.provenance is not None
-    if tsv_path.parent.parent != panel.root:
-        raise CpraPanelError(
-            f"{tsv_path} is not a block of the panel the gate opened, {panel.ancestry!r}'s at "
-            f"{panel.root}: it is refused"
-        )
+    _require_ancestry(tsv_path.parent.parent, tsv_path.parent.parent.name, panel)
     chrom = tsv_path.parent.name
     name = f"{chrom}/{tsv_path.stem}"
     record = panel.provenance["blocks"].get(name)
     if record is None:
         raise CpraPanelError(f"{tsv_path} is no block {PROVENANCE_FILE} records")
+    tsv_path = panel.root / f"{name}.tsv"  # read under the root the gate resolved, not again
     text = _verified_bytes(tsv_path, record["files"][f"{name}.tsv"]).decode("utf-8")
     keys, positions, eaf = _read_cpra_table(tsv_path, chrom, text)
     start_bp, end_bp = int(positions.min()), int(positions.max())
@@ -1833,16 +1838,22 @@ def panel_chromosomes(ld_dir: str | Path, ancestry: str, panel: OpenedPanel | No
 
 
 def _declared_blocks(ld_dir: str | Path, ancestry: str, panel: OpenedPanel) -> Iterable[str]:
-    """The blocks ``panel``'s manifest declares, given only for the ancestry and the panel root
-    the gate opened: asked for as another's, its LD is another population's."""
+    """The blocks ``panel``'s manifest declares, under the root the gate resolved, never
+    resolved again: a name a link gave the root, retargeted since, still lists the inventory the
+    gate verified. They are given only for the ancestry the gate opened: asked for as another's,
+    their LD is another population's."""
     assert panel.provenance is not None
-    if (ancestry, Path(ld_dir).resolve() / ancestry) != (panel.ancestry, panel.root):
-        raise CpraPanelError(
-            f"{Path(ld_dir) / ancestry} is asked for as {ancestry!r}'s panel, with the inventory "
-            f"the gate verified for {panel.ancestry!r}'s at {panel.root}: its LD is another "
-            "panel's, so it is refused"
-        )
+    _require_ancestry(Path(ld_dir) / ancestry, ancestry, panel)
     return panel.provenance["blocks"]
+
+
+def _require_ancestry(named: Path, ancestry: str, panel: OpenedPanel) -> None:
+    if ancestry != panel.ancestry:
+        raise CpraPanelError(
+            f"{named} is asked for as {ancestry!r}'s panel, with the inventory the gate verified "
+            f"for {panel.ancestry!r}'s at {panel.root}: its LD is another panel's, so it is "
+            "refused"
+        )
 
 
 class _NpzIOError(Exception):
