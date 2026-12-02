@@ -1,27 +1,28 @@
-"""#535 / ADR 0114: completing a 0.4.0 Store against a CPRA-native panel.
+"""#535 / ADR 0114: completing a 0.4.0 Store against a CPRA-native panel: the record, `validate`,
+a Hybrid's record, and the one genome check, made before any block is read.
 
 The study and the on-read panel are `test_cpra_completion`'s, less the one row no CPRA names
-(`1:100022:A:G`), so both panels hold the same five rows. The CPRA-native panel is that block as
-`generate_panel` writes it from a source holding those rows already keyed and signed for ALT,
-each worked from `test_cpra_completion`'s docstring, never by the on-read loader:
+(`1:100022:A:G`). The CPRA-native panel holds the same five rows as `generate_panel` writes them
+from a source holding them already keyed and signed for ALT, each worked from
+`test_cpra_completion`'s docstring, never by the on-read loader:
 
-| on-read row (`EA`)      | CPRA            | ALT is EA | ALT frequency |
-|-------------------------|-----------------|-----------|---------------|
-| 1:100003:C:T (C)        | 1:100003:T:C    | yes       | 0.8           |
-| 1:100005:A:AA (A, REF AA) | 1:100004:CA:C | yes       | 0.2           |
-| 1:100011:C:T (C)        | 1:100011:C:T    | no        | 0.2           |
-| 1:100016:A:G (A)        | 1:100016:A:G    | no        | 0.8           |
-| 1:100021:A:G (G)        | 1:100021:A:G    | yes       | 0.2           |
+| on-read row (`EA`)        | CPRA            | ALT is EA | ALT frequency |
+|---------------------------|-----------------|-----------|---------------|
+| 1:100003:C:T (C)          | 1:100003:T:C    | yes       | 0.8           |
+| 1:100005:A:AA (A, REF AA) | 1:100004:CA:C   | yes       | 0.2           |
+| 1:100011:C:T (C)          | 1:100011:C:T    | no        | 0.2           |
+| 1:100016:A:G (A)          | 1:100016:A:G    | no        | 0.8           |
+| 1:100021:A:G (G)          | 1:100021:A:G    | yes       | 0.2           |
 
-The on-read block's LD is a correlation matrix `R` for each row's `EA`; the CPRA-native block's is
-`S R S`, `S` the diagonal of +1 where ALT is EA and -1 where not. The fit is
-`test_cpra_completion`'s projection on the first eigenvector, so the two completions agree only
-if the on-read path's flips and the CPRA-native panel's signs agree.
+Its LD is `R_ALT`, from dosages X with `XᵀX / n = R_ALT`. The native panel is completed through a
+link to its root, as a caller may name it. Whether the two paths impute the same z is
+`test_cpra_panel_equivalence`'s, with the production imputer on a larger block.
 """
 
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -29,170 +30,212 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 from ogquery.genome import ByteGenome
+from typer.testing import CliRunner
 
+from opengwasdb.cli.main import app
+from opengwasdb.completion.ld_panel import PanelGenomeMismatch
 from opengwasdb.ld.build.cpra_panel import BlockSpan, SourceRows, generate_panel
 from opengwasdb.ld.format import cpra_panel as fmt
 from opengwasdb.validation.validate import validate_store
 from opengwasdb.variants.ploidy import Zone
-from tests.dbsnp_writer_fixtures import study_dbsnp
+from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
 from tests.test_cpra_completion import (
     _BLOCK,
     _PANEL,
-    _cells,
     _complete,
     _manifest,
-    _project_on_the_first_eigenvector,
     _write_panel_block,
     genome,
     source,
 )
+from tests.test_cpra_hybrid import _build_hybrid, study
+from tests.test_cpra_ragged_completion import _Inputs, inputs
 from tests.test_validation_cpra import messages
 
 pytestmark = pytest.mark.filterwarnings("ignore::ogquery.format.MixedCpraNormalForms")
 #: The study and its genome, `test_cpra_completion`'s module fixtures, registered here by import.
-STUDY_FIXTURES = (genome, source)
+#: So are the Ragged study (`inputs`) and the Hybrid one (`study`).
+STUDY_FIXTURES = (genome, source, inputs, study)
 
 ON_READ = [row for row in _PANEL if row[0] != "1:100022:A:G"]
-#: (CPRA, position, REF, ALT, ALT frequency, ALT is the on-read row's EA), as tabled above.
+#: (CPRA, position, REF, ALT, ALT frequency), as tabled above.
 NATIVE = [
-    ("1:100003:T:C", 100_003, "T", "C", 0.8, True),
-    ("1:100004:CA:C", 100_004, "CA", "C", 0.2, True),
-    ("1:100011:C:T", 100_011, "C", "T", 0.2, False),
-    ("1:100016:A:G", 100_016, "A", "G", 0.8, False),
-    ("1:100021:A:G", 100_021, "A", "G", 0.2, True),
+    ("1:100003:T:C", 100_003, "T", "C", 0.8),
+    ("1:100004:CA:C", 100_004, "CA", "C", 0.2),
+    ("1:100011:C:T", 100_011, "C", "T", 0.2),
+    ("1:100016:A:G", 100_016, "A", "G", 0.8),
+    ("1:100021:A:G", 100_021, "A", "G", 0.2),
 ]
-#: The EA-signed LD of the five rows: a correlation matrix with both signs.
-R_EA = np.array([
-    [1.0, 0.6, -0.4, 0.3, 0.2],
-    [0.6, 1.0, -0.5, 0.25, 0.1],
-    [-0.4, -0.5, 1.0, -0.35, 0.15],
-    [0.3, 0.25, -0.35, 1.0, 0.45],
-    [0.2, 0.1, 0.15, 0.45, 1.0],
+R_ALT = np.array([
+    [1.0, 0.6, 0.4, -0.3, 0.2],
+    [0.6, 1.0, 0.5, -0.25, 0.1],
+    [0.4, 0.5, 1.0, -0.35, -0.15],
+    [-0.3, -0.25, -0.35, 1.0, -0.45],
+    [0.2, 0.1, -0.15, -0.45, 1.0],
 ])
-SIGNS = np.array([1.0 if alt_is_ea else -1.0 for *_, alt_is_ea in NATIVE])
-R_ALT = SIGNS[:, None] * R_EA * SIGNS[None, :]
+SAMPLES = 1000
+RECORD: fmt.SourceRecord = {
+    "kind": "test_rows", "id": "five rows", "digest": "0" * 64, "location": "here",
+}
 
 
 class _Rows:
-    """An `LdSource` holding the five rows, keyed and signed for ALT on the study's genome."""
+    """An `LdSource` of the five rows on a genome of `sequence_digest`, at `positions`."""
 
-    def __init__(self, genome: Path) -> None:
-        with ByteGenome.open(genome) as opened:
-            self.sequence_digest = opened.digest()
+    def __init__(self, sequence_digest: str, shift: int = 0) -> None:
+        self.sequence_digest = sequence_digest
+        self.shift = shift
 
     @property
     def record(self) -> fmt.SourceRecord:
-        return {"kind": "test_rows", "id": "five rows", "digest": "0" * 64, "location": "here"}
+        return RECORD
 
     def block_rows(self, span: BlockSpan, zone: Zone) -> SourceRows:
         assert zone is Zone.DIPLOID
+        frequency = np.array([row[4] for row in NATIVE])
         return SourceRows(
             rows=np.arange(len(NATIVE), dtype=np.int64),
-            cpra=np.array([row[0] for row in NATIVE]),
-            position=np.array([row[1] for row in NATIVE], dtype=np.int64),
+            cpra=np.array([f"1:{row[1] + self.shift}:{row[2]}:{row[3]}" for row in NATIVE]),
+            position=np.array([row[1] + self.shift for row in NATIVE], dtype=np.int64),
             ref=np.array([row[2] for row in NATIVE]),
             alt=np.array([row[3] for row in NATIVE]),
-            alt_frequency=np.array([row[4] for row in NATIVE]),
-            mac=None,
+            alt_frequency=frequency,
+            mac=np.minimum(frequency, 1 - frequency) * 2 * SAMPLES,
             source_floor=fmt.MAC_MIN,
+            n=SAMPLES,
         )
 
-    def r(self, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
-        return R_ALT[np.ix_(rows, rows)]
+    def adjusted(self, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
+        """X, n x 5, with `XᵀX / n = R_ALT`: the Cholesky factor, scaled, beside zero rows."""
+        x = np.zeros((SAMPLES, len(NATIVE)))
+        x[: len(NATIVE)] = np.sqrt(SAMPLES) * np.linalg.cholesky(R_ALT).T
+        return x[:, rows]
 
 
-def on_read_panel(root: Path) -> Path:
-    _write_panel_block(root, _BLOCK, ON_READ)
-    stem = root / "EUR" / "1" / _BLOCK
-    values, vectors = np.linalg.eigh(R_EA)
-    np.savez_compressed(stem.with_suffix(".ldeig"), values=values[::-1], vectors=vectors[:, ::-1])
+def _digest(path: Path) -> str:
+    with ByteGenome.open(path) as opened:
+        return opened.digest()
+
+
+def native_panel(root: Path, sequence_digest: str, shift: int = 0) -> Path:
+    span = BlockSpan("1", 100_003 + shift, 100_022 + shift)
+    generate_panel(_Rows(sequence_digest, shift), [span], root, ancestry="EUR")
     return root
 
 
-def native_panel(root: Path, genome: Path) -> Path:
-    generate_panel(_Rows(genome), [BlockSpan("1", 100_003, 100_022)], root, ancestry="EUR")
-    return root
-
-
-@pytest.fixture
-def both(
-    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.fixture(scope="module")
+def completed(
+    source: Path, genome: Path, tmp_path_factory: pytest.TempPathFactory
 ) -> tuple[Path, Path]:
-    _project_on_the_first_eigenvector(monkeypatch)
+    """The study completed on read and against the native panel, named through a link."""
+    tmp = tmp_path_factory.mktemp("completed")
+    _write_panel_block(tmp / "on-read", _BLOCK, ON_READ)
+    native_panel(tmp / "native-target", _digest(genome))
+    (tmp / "native").symlink_to(tmp / "native-target", target_is_directory=True)
     out = []
-    for name, panel in (
-        ("on-read", on_read_panel(tmp_path / "on-read")),
-        ("native", native_panel(tmp_path / "native", genome)),
-    ):
-        _complete(source, tmp_path / f"{name}.opengwasdb", panel, genome)
-        out.append(tmp_path / f"{name}.opengwasdb")
+    for name in ("on-read", "native"):
+        _complete(source, tmp / f"{name}.opengwasdb", tmp / name, genome)
+        out.append(tmp / f"{name}.opengwasdb")
     return out[0], out[1]
 
 
-def test_the_fixture_signs_what_it_names() -> None:
-    assert [row[0] for row in ON_READ] == [
-        "1:100003:C:T", "1:100005:A:AA", "1:100011:C:T", "1:100016:A:G", "1:100021:A:G"
-    ]
-    assert (SIGNS < 0).sum() == 2 and np.allclose(np.linalg.eigvalsh(R_EA).min() > 0, True)
-    # The flips change the first eigenvector's direction in more than its overall sign.
-    first = np.linalg.eigh(R_EA)[1][:, -1]
-    flipped = np.linalg.eigh(R_ALT)[1][:, -1]
-    assert not np.allclose(np.abs(first @ flipped), 1.0)
+def test_the_fixture_r_is_a_correlation_matrix_with_both_signs() -> None:
+    assert np.linalg.eigvalsh(R_ALT).min() > 0 and (R_ALT < 0).any()
+    x = _Rows("0" * 64).adjusted(np.arange(5, dtype=np.int64))
+    np.testing.assert_allclose(x.T @ x / SAMPLES, R_ALT, atol=1e-12)
 
 
-def test_the_native_panel_and_the_on_read_path_impute_the_same_z(
-    both: tuple[Path, Path],
+def test_the_completion_records_the_panel_s_genome_and_lineage_through_a_link(
+    completed: tuple[Path, Path], genome: Path
 ) -> None:
-    on_read, native = (_cells(store) for store in both)
-    imputed = sorted(cpra for cpra, cell in on_read.items() if cell[4] == 1)
-    assert imputed == ["1:100016:A:G", "1:100021:A:G"]
-    assert sorted(cpra for cpra, cell in native.items() if cell[4] == 1) == imputed
-    assert sorted(native) == sorted(on_read)
-    for cpra in imputed:
-        assert abs(on_read[cpra][1]) > 0.1, cpra
-        assert native[cpra][1] == pytest.approx(on_read[cpra][1], abs=1e-6), cpra
-        assert native[cpra][2] == pytest.approx(on_read[cpra][2], abs=1e-6), cpra
-        assert native[cpra][3] == pytest.approx(on_read[cpra][3], abs=1e-6), cpra
-
-
-def test_the_completion_records_the_panel_s_genome_and_lineage(
-    both: tuple[Path, Path], genome: Path
-) -> None:
-    on_read, native = (_manifest(store)["provenance"]["completion"] for store in both)
-    with ByteGenome.open(genome) as opened:
-        digest = opened.digest()
-    assert native["ld_panel_sequence_digest"] == digest
+    on_read, native = (_manifest(store)["provenance"]["completion"] for store in completed)
+    assert Path(native["ld_panel_path"]).is_symlink()
+    assert native["ld_panel_sequence_digest"] == _digest(genome)
     assert native["ld_panel_format"] == f"{fmt.FORMAT} {fmt.VERSION}"
-    assert native["ld_panel_sources"] == [
-        {"kind": "test_rows", "id": "five rows", "digest": "0" * 64, "location": "here",
-         "n_blocks": 1}
-    ]
+    assert native["ld_panel_sources"] == [{**RECORD, "n_blocks": 1}]
     assert native["panel_indels"]["unplaced"]["no_reference"] == 0
     assert native["panel_indels"]["reference_from"] == "cpra"
-    assert "ld_panel_sequence_digest" not in on_read
+    assert not set(fmt.LINEAGE_FIELDS) & set(on_read)
 
 
-def _set_panel_genome(store: Path, digest: str) -> None:
-    path = store / "manifest.json"
+def _edited(store: Path, tmp_path: Path, edit: Any) -> Path:
+    copy = tmp_path / store.name
+    shutil.copytree(store, copy)
+    path = copy / "manifest.json"
     manifest: dict[str, Any] = json.loads(path.read_text())
-    manifest["provenance"]["completion"]["ld_panel_sequence_digest"] = digest
+    edit(manifest["provenance"]["completion"])
     path.write_text(json.dumps(manifest, indent=2))
+    return copy
 
 
 def test_validate_passes_a_store_completed_against_its_own_genome(
-    both: tuple[Path, Path], genome: Path
+    completed: tuple[Path, Path], genome: Path
 ) -> None:
-    result = validate_store(both[1], byte_genome=genome, dbsnp=study_dbsnp(genome))
+    result = validate_store(completed[1], byte_genome=genome, dbsnp=study_dbsnp(genome))
     assert not messages(result, "completion.ld_panel_genome")
     assert "completion.ld_panel_genome" not in result.skipped
 
 
 def test_validate_fails_a_store_whose_panel_was_on_another_genome(
-    both: tuple[Path, Path],
+    completed: tuple[Path, Path], tmp_path: Path
 ) -> None:
     other = "f" * 64
-    _set_panel_genome(both[1], other)
-    [finding] = messages(validate_store(both[1]), "completion.ld_panel_genome")
-    assert other in finding
-    own = _manifest(both[1])["cpra_normal_form"]["sequence"]["digest"]
-    assert own in finding
+    store = _edited(completed[1], tmp_path, lambda c: c.update(ld_panel_sequence_digest=other))
+    [finding] = messages(validate_store(store), "completion.ld_panel_genome")
+    own = _manifest(store)["cpra_normal_form"]["sequence"]["digest"]
+    assert other in finding and own in finding
+
+
+@pytest.mark.parametrize("field", fmt.LINEAGE_FIELDS)
+def test_validate_fails_a_native_completion_that_records_no_lineage(
+    completed: tuple[Path, Path], tmp_path: Path, field: str
+) -> None:
+    store = _edited(completed[1], tmp_path, lambda c: c.pop(field))
+    [finding] = messages(validate_store(store), "completion.ld_panel_genome")
+    assert field in finding
+
+
+def test_a_dense_completion_refuses_a_panel_on_another_genome_naming_both(
+    source: Path, genome: Path, tmp_path: Path
+) -> None:
+    other = _digest(primary_genome(tmp_path / "other.bytes", changed=True))
+    panel = native_panel(tmp_path / "panel", other)
+    with pytest.raises(PanelGenomeMismatch) as refused:
+        _complete(source, tmp_path / "completed.opengwasdb", panel, genome)
+    assert other in str(refused.value) and _digest(genome) in str(refused.value)
+    assert not (tmp_path / "completed.opengwasdb").exists()
+
+
+def test_a_ragged_completion_that_reads_no_block_still_refuses_the_panel(
+    inputs: _Inputs, tmp_path: Path
+) -> None:
+    """The native block lies at chr1:150,003-150,022, where the Analysis has no region, so no
+    block is read: the panel's genome is refused all the same, naming both."""
+    made = inputs
+    other = _digest(primary_genome(tmp_path / "other.bytes", changed=True))
+    shutil.rmtree(made.panel)
+    native_panel(made.panel, other, shift=50_000)
+    result = CliRunner().invoke(app, made.complete_args())
+    assert isinstance(result.exception, PanelGenomeMismatch), (result.output, result.exception)
+    assert other in str(result.exception) and _digest(made.genome) in str(result.exception)
+
+
+def test_a_hybrid_records_its_dense_component_s_panel_lineage(
+    study: tuple[Path, Path, Path, Path], tmp_path: Path
+) -> None:
+    src = _build_hybrid(tmp_path, study)
+    panel = native_panel(tmp_path / "panel", _digest(study[0]))
+    dest = tmp_path / "completed"
+    result = CliRunner().invoke(app, [
+        "complete-hybrid", str(src), str(dest), "--ld-panel", str(panel),
+        "--byte-genome", str(study[0]), "--dbsnp", str(tmp_path / "dbsnp" / "table"),
+        "--release-id", "completed",
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    root, dense = (
+        json.loads((path / "manifest.json").read_text())["provenance"]["completion"]
+        for path in (dest, dest / "dense")
+    )
+    assert dense["ld_panel_sequence_digest"] == _digest(study[0])
+    for field in fmt.LINEAGE_FIELDS:
+        assert root[field] == dense[field], field

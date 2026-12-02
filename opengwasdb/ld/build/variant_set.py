@@ -54,7 +54,7 @@ from opengwasdb.store_reader.identity import (
 from opengwasdb.variants.axis import alid_sort_key
 from opengwasdb.variants.cpra import CpraGenome
 from opengwasdb.variants.normalise import chromosome_rank
-from opengwasdb.variants.ploidy import NON_AUTOSOMES, PloidyError, Zone, zones
+from opengwasdb.variants.ploidy import HAPLOID_ZONES, NON_AUTOSOMES, PloidyError, Zone, zones
 
 PASSING_FILTERS: Final = ("PASS", ".")
 #: Why a record forms no CPRA, by `to_cpra`'s status: its REF is not the genome's, or its span
@@ -70,7 +70,7 @@ BUILT: Final = frozenset((*AUTOSOMES, *NON_AUTOSOMES))
 #: Labels that name a pseudoautosomal region apart from X: plink's `XY` (numeric `25`) and
 #: plink2's `--split-par` `PAR1`/`PAR2`. A PAR variant is kept on X (ADR 0109, D3).
 _PAR_LABELS: Final = frozenset({"XY", "PAR1", "PAR2", "25", "chrXY", "chr25"})
-_HAPLOID: Final = (int(Zone.Y_MALE), int(Zone.MT))
+_HAPLOID: Final = tuple(int(zone) for zone in HAPLOID_ZONES)
 
 
 @dataclass(frozen=True)

@@ -23,6 +23,7 @@ from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.manifest import PANEL_FIELDS, PANEL_FIELDS_SINCE_327
 from opengwasdb.completion.schema import COMPLETION_QUALITY_COLUMNS
 from opengwasdb.index.release_index import ReleaseIndex
+from opengwasdb.ld.format.cpra_panel import LINEAGE_FIELDS, REFERENCE_FROM
 from opengwasdb.model.analyses import NON_NEGATIVE_INTEGER_OR_BLANK
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.arrays import array_length
@@ -482,23 +483,42 @@ def panel_consistent(target: Target) -> Iterator[str]:
 
 
 def panel_genome(target: Target) -> Iterator[str]:
-    """A completion against a CPRA-native panel records the Byte Genome the panel was generated
-    on, and it is the release's own (ADR 0114): a panel on another genome names other CPRAs and
-    signs, so every fill it made is suspect. A completion against a panel keyed on read records
+    """A completion against a CPRA-native panel records the panel's format, the Byte Genome it
+    was generated on and its sources, and that genome is the release's own (ADR 0114): a panel on
+    another genome names other CPRAs and signs, so every fill it made is suspect, and one that
+    records none of them cannot be checked. A completion against a panel keyed on read records
     none, and this holds nothing of it."""
     record = _panel_record(target)
-    if "ld_panel_sequence_digest" not in record:
+    if not _read_a_native_panel(record):
         return
-    recorded = record["ld_panel_sequence_digest"]
-    entry = target.store.manifest.cpra_normal_form_entry
-    sequence = entry.get("sequence") if isinstance(entry, dict) else None
-    own = sequence.get("digest") if isinstance(sequence, dict) else None
+    missing = [key for key in LINEAGE_FIELDS if not record.get(key)]
+    if missing:
+        yield (
+            f"provenance.completion records a CPRA-native panel but no {', '.join(missing)}: "
+            "its genome and sources are unknown (ADR 0114)"
+        )
+        return
+    recorded, own = record["ld_panel_sequence_digest"], _own_sequence_digest(target)
     if recorded != own:
         yield (
             f"provenance.completion.ld_panel_sequence_digest is {recorded!r}, but this release's "
             f"cpra_normal_form.sequence.digest is {own!r}: its panel was generated on another "
             "Byte Genome (ADR 0114)"
         )
+
+
+def _read_a_native_panel(record: Mapping[str, Any]) -> bool:
+    """Whether a completion record says it read a CPRA-native panel: it names any of the
+    panel's lineage fields, or its panel's rows were placed as their CPRAs."""
+    indels = record.get("panel_indels")
+    native = isinstance(indels, dict) and indels.get("reference_from") == REFERENCE_FROM
+    return native or any(key in record for key in LINEAGE_FIELDS)
+
+
+def _own_sequence_digest(target: Target) -> object:
+    entry = target.store.manifest.cpra_normal_form_entry
+    sequence = entry.get("sequence") if isinstance(entry, dict) else None
+    return sequence.get("digest") if isinstance(sequence, dict) else None
 
 
 CHECKS: tuple[Rule, ...] = (

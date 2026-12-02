@@ -62,6 +62,7 @@ from opengwasdb.completion.ld_panel import (
     PanelSource,
     SharedEndpoint,
     check_panel_has_chromosomes,
+    open_cpra_panel,
     open_panel_indel_reference,
     panel_key_variant,
     shared_endpoints,
@@ -947,7 +948,9 @@ def _plan_blocks(
 ) -> _BlockPlan:
     """Phase 1: the LD blocks each imputable Analysis's regions overlap
     (`completion.regions`, issue #430), and the plan Phase 2 runs and Phase 3
-    resolves. An Analysis with no region is carried Observed-Only."""
+    resolves. An Analysis with no region is carried Observed-Only. The panel's identity is
+    checked once, first, whether or not any region reaches a block (ADR 0114 §2)."""
+    open_cpra_panel(ld_dir, ancestry, None if genome is None else genome.handle)
     source = _open_source_sequence(state.src)
     n_imputable = len(_imputable_analyses(state))
     kinds = [r.kind for held in regions.values() for r in held]

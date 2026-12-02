@@ -1,16 +1,18 @@
 """Generate a CPRA-native completion panel from a CPRA source (#535, ADR 0114; spec §13.3).
 
 For each block, the generator reads the source's rows in the block, drops those below the panel's
-MAC floor, takes the block's ALT-signed r from the source, and eigendecomposes it with
-completion's own `ld_pca`, storing every eigenvalue and the eigenvectors that hold
-`STORED_VARIANCE` of their mass (`ld_panel.components_for`). It checks no allele: a source is
-CPRA-keyed and signed for ALT on its Byte Genome, so its rows are written as they are read.
+MAC floor, and takes the block's eigensystem from a singular value decomposition of its
+standardised, PC-adjusted ALT dosages, X (n samples x m rows, `XᵀX / n` the block's r): no r is
+rounded, none is masked, and the rank is at most n. It stores every eigenvalue and the
+eigenvectors that hold `STORED_VARIANCE` of their mass (`impute.components_for`, the one owner of
+that search). It checks no allele: a source is CPRA-keyed and signed for ALT on its Byte Genome,
+so its rows are written as they are read.
 
 A source is anything that meets `LdSource`. `GenotypeStoreSource` reads a CPRA Genotype Store
-through ogquery's public reader (`GenotypeReader.variants`, `pair_r`), so LD is computed from ALT
-dosages on the fly with the store's own adjustment and sample set. An LD Store source, and a
-panel whose blocks come from several sources, are #539's; the provenance already records each
-block's source.
+through ogquery's public reader (`GenotypeReader.variants`, `chromosome_samples` and
+`adjusted_dosages`), so a block is read on its chromosome's own sample mask with the store's own
+adjustment. An LD Store source, and a panel whose blocks come from several sources, are #539's;
+the provenance already records each block's source.
 """
 
 from __future__ import annotations
@@ -28,16 +30,14 @@ import numpy as np
 import numpy.typing as npt
 from ogquery.alid_sidecar import encode_alids
 from ogquery.ld.format import InputError
-from ogquery.ld.store.layout import file_sha256
 from ogquery.ld.store.tables import CpraVariants
 
-from opengwasdb.completion.impute import ld_pca
-from opengwasdb.completion.ld_panel import PanelIdentity, PanelSource, components_for
+from opengwasdb.completion.impute import components_for
+from opengwasdb.completion.ld_panel import PanelIdentity, PanelSource
+from opengwasdb.ld.build import alleles
 from opengwasdb.ld.format import cpra_panel as fmt
-from opengwasdb.variants.ploidy import Zone, span_zone
-
-#: The zones whose copies are one per sample that has them: their floor is `MAC_MIN_HAPLOID`.
-_HAPLOID = (Zone.Y_MALE, Zone.MT)
+from opengwasdb.ld.format.provenance import provenance_sha256
+from opengwasdb.variants.ploidy import HAPLOID_ZONES, Zone, span_zone
 
 
 @dataclass(frozen=True)
@@ -55,9 +55,9 @@ class BlockSpan:
 
 @dataclass(frozen=True)
 class SourceRows:
-    """A source's rows in one block, in its own row handles: their CPRAs, positions, REF, ALT and
-    ALT frequencies; each row's minor allele count, or None where the source does not count
-    copies of the block's zone; and the floor the source itself applied there."""
+    """A source's rows in one block, in its own row handles: their CPRAs, positions, REF, ALT,
+    ALT frequencies and minor allele counts over its called copies; the MAC floor the source
+    itself applied there; and n, the samples the block's chromosome is read from."""
 
     rows: npt.NDArray[np.int64]
     cpra: npt.NDArray[np.str_]
@@ -65,19 +65,21 @@ class SourceRows:
     ref: npt.NDArray[np.str_]
     alt: npt.NDArray[np.str_]
     alt_frequency: npt.NDArray[np.float64]
-    mac: npt.NDArray[np.float64] | None
+    mac: npt.NDArray[np.float64]
     source_floor: int
+    n: int
 
 
 class LdSource(Protocol):
-    """What the generator reads of a source: its record, its genome, a block's rows and their r."""
+    """What the generator reads of a source: its record, its genome, a block's rows, and their
+    standardised ALT dosages X (n x m, `XᵀX / n` their r)."""
 
     @property
     def record(self) -> fmt.SourceRecord: ...
     @property
     def sequence_digest(self) -> str: ...
     def block_rows(self, span: BlockSpan, zone: Zone) -> SourceRows: ...
-    def r(self, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]: ...
+    def adjusted(self, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]: ...
 
 
 class GenotypeStoreSource:
@@ -95,7 +97,7 @@ class GenotypeStoreSource:
             raise InputError(
                 f"{location} is a Genotype Store of format {provenance.get('format_version')!r}, "
                 "keyed by sorted spelling: a CPRA-native panel is generated from a CPRA store "
-                "(Genotype Store 0.2.0), whose rows are signed for ALT"
+                "(Genotype Store 0.2.0 or later), whose rows are signed for ALT"
             )
         self._digest = form.sequence.digest
 
@@ -112,10 +114,12 @@ class GenotypeStoreSource:
 
     @property
     def record(self) -> fmt.SourceRecord:
+        """The store's kind, its panel id, its provenance's canonical SHA-256 (ADR 0106 §4,
+        `provenance_sha256`, which every array's and input's own SHA-256 is part of), its path."""
         return {
             "kind": self.KIND,
             "id": str(self._provenance["panel"]["id"]),
-            "digest": file_sha256(self._location / "zarr.json"),
+            "digest": provenance_sha256(self._provenance),
             "location": str(self._location),
         }
 
@@ -128,8 +132,8 @@ class GenotypeStoreSource:
         found = self._reader.variants(rows)
         if not isinstance(found, CpraVariants):
             raise InputError(f"{self._location}: its variant table is not keyed by CPRA")
+        held = self._reader.chromosome_samples(span.chrom)
         filters = self._provenance["variant_filters"]
-        haploid = zone in _HAPLOID
         frequency = np.asarray(found.alt_frequency, dtype=np.float64)
         return SourceRows(
             rows=rows,
@@ -138,28 +142,46 @@ class GenotypeStoreSource:
             ref=np.asarray(found.ref, dtype=np.str_),
             alt=np.asarray(found.alt, dtype=np.str_),
             alt_frequency=frequency,
-            mac=None if haploid else self._mac(frequency, zone),
-            source_floor=int(filters["ploidy"]["mac_min_haploid"] if haploid
+            mac=self._mac(frequency, zone, held, span),
+            source_floor=int(filters["ploidy"]["mac_min_haploid"] if zone in HAPLOID_ZONES
                              else filters["mac_min"]),
+            n=int(held.n),
         )
 
-    def _mac(self, frequency: npt.NDArray[np.float64], zone: Zone) -> npt.NDArray[np.float64]:
-        """Each row's minor allele count over the store's allele total in `zone`: twice its
-        samples where they are diploid, a male's non-PAR X once (ADR 0109)."""
-        n = int(self._provenance["panel"]["n"])
-        total = float(2 * n)
-        if zone is Zone.X_HEMIZYGOUS:
-            ploidy = self._provenance["variant_filters"].get("ploidy") or {}
-            males, females = ploidy.get("males"), ploidy.get("females")
-            if males is None or females is None:
-                raise InputError(f"{self._location} records no sexes for non-PAR X")
-            total = float(2 * females + males)
-        return np.rint(np.minimum(frequency, 1.0 - frequency) * total)
+    def _mac(
+        self, frequency: npt.NDArray[np.float64], zone: Zone, held: Any, span: BlockSpan
+    ) -> npt.NDArray[np.float64]:
+        """Each row's minor allele count, as the build's own MAC filter counts it: the store
+        records ALT's frequency over the chromosome's called copies (its genotypes are complete,
+        build-inputs §7), and `alleles.counts`, the owner of copies by zone, counts those copies
+        over the n samples and sexes the reader records for the chromosome (opengwasdb#538)."""
+        total = _copies(zone, held, f"{self._location}, block {span.name}")
+        alt = np.rint(frequency * total)
+        mac: npt.NDArray[np.float64] = np.minimum(alt, total - alt)
+        return mac
 
-    def r(self, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
+    def adjusted(self, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
         with self._reader.request():
-            values: npt.NDArray[np.float64] = self._reader.pair_r(rows)
+            values: npt.NDArray[np.float64] = self._reader.adjusted_dosages(rows)
         return values
+
+
+def _copies(zone: Zone, held: Any, where: str) -> float:
+    """The allele copies `zone` holds over a chromosome's samples, from `alleles.counts` given
+    every copy ALT: twice n where diploid, a male's non-PAR X once, one per sample on Y and MT."""
+    n = int(held.n)
+    hemizygous = zone is Zone.X_HEMIZYGOUS
+    if hemizygous and (held.males is None or held.females is None):
+        raise InputError(f"{where}: the store records no sexes for non-PAR X, so no copies")
+    males = int(held.males) if hemizygous else 0
+    if hemizygous and males + int(held.females) != n:
+        raise InputError(f"{where}: its {n} samples are not its {males} males and its females")
+    sexes = alleles.Sexes(
+        tuple(f"s{i}" for i in range(n)), np.arange(n) < males, np.ones(n, dtype=np.bool_)
+    )
+    every = np.full((1, n), 2.0)
+    _alt, total = alleles.counts(np.array([zone], dtype=np.int8), every, sexes, ["copies"], where)
+    return float(total[0])
 
 
 @dataclass(frozen=True)
@@ -234,44 +256,45 @@ def _generate_block(
 ) -> fmt.BlockRecord | None:
     zone = span_zone(span.chrom, span.start, span.end)
     found = source.block_rows(span, zone)
-    floor = fmt.MAC_MIN_HAPLOID if zone in _HAPLOID else fmt.MAC_MIN
-    keep = np.ones(len(found.rows), dtype=bool)
-    if floor > found.source_floor:
-        if found.mac is None:
-            raise InputError(
-                f"block {span.name}: the source's floor is MAC >= {found.source_floor}, below the "
-                f"panel's {floor}, and it counts no copies there to apply it"
-            )
-        keep = found.mac >= floor
+    floor = max(fmt.MAC_MIN_HAPLOID if zone in HAPLOID_ZONES else fmt.MAC_MIN, found.source_floor)
+    keep = found.mac >= floor
     order = np.flatnonzero(keep)
     order = order[np.lexsort((found.alt[order], found.ref[order], found.position[order]))]
     if not len(order):
         return None
-    r = source.r(found.rows[order])
-    values, vectors = _eigen(np.where(np.isnan(r), 0.0, r))
+    values, vectors, rank = eigensystem(source.adjusted(found.rows[order]))
     k = min(components_for(values, stored_variance), vectors.shape[1])
     write_block(
         out, span, found.cpra[order], found.position[order], found.alt_frequency[order],
         values, vectors[:, :k],
     )
-    held = np.maximum(values, 0)
     return {
         "source": 0,
         "n_variants": len(order),
         "n_dropped_mac": int((~keep).sum()),
+        "n": found.n,
+        "source_mac_floor": found.source_floor,
+        "mac_floor": floor,
+        "rank": rank,
         "components": int(k),
-        "variance": float(held[:k].sum() / (held.sum() or 1.0)),
+        "variance": float(values[:k].sum() / (values.sum() or 1.0)),
     }
 
 
-def _eigen(r: npt.NDArray[np.float64]) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
-    """Every eigenvalue of `r`, descending, and their eigenvectors, from `ld_pca` asked for all of
-    the mass: one owner of the decomposition, its order and its clamping. Eigenvalues it leaves
-    out carry none, and are stored as the zeros they are."""
-    values, vectors = ld_pca(r, 1.0)
-    every = np.zeros(len(r), dtype=np.float64)
-    every[: len(values)] = values
-    return every, vectors
+def eigensystem(
+    adjusted: npt.NDArray[np.float64],
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], int]:
+    """The eigensystem of a block's r = `XᵀX / n`, X its standardised dosages (n x m): every
+    eigenvalue, descending (m of them, those past the rank exactly 0), the eigenvectors of the
+    nonzero ones (m x min(n, m)), and the rank. From the SVD of X / sqrt(n), whose squared
+    singular values are r's eigenvalues: no m x m matrix is formed, none of r is rounded."""
+    n, m = adjusted.shape
+    _, singular, vt = np.linalg.svd(adjusted / np.sqrt(n), full_matrices=False)
+    tolerance = singular.max(initial=0.0) * max(n, m) * np.finfo(np.float64).eps
+    rank = int((singular > tolerance).sum())
+    values = np.zeros(m, dtype=np.float64)
+    values[:rank] = singular[:rank] ** 2
+    return values, vt[:rank].T, rank
 
 
 def write_block(
@@ -324,10 +347,10 @@ def _provenance(
         "rules": {
             "mac_min": fmt.MAC_MIN,
             "mac_min_haploid": fmt.MAC_MIN_HAPLOID,
-            "samples": "the source's own sample set, per chromosome",
+            "samples": "the source's own sample set, per chromosome: each block records its n",
             "stored_variance": stored_variance,
             "block_bounds": fmt.BLOCK_BOUNDS,
-            "unstored_r": fmt.UNSTORED_R,
+            "ld": fmt.LD_FROM,
         },
         "blocks": blocks,
         "empty_blocks": empty,

@@ -31,7 +31,7 @@ import os
 import queue
 import threading
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass
@@ -39,17 +39,24 @@ from decimal import Context, Decimal, localcontext
 from errno import EINVAL
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, BinaryIO, Literal
+from typing import Any, BinaryIO, Literal, TypeVar
 from zipfile import BadZipFile
 
 import numpy as np
 import pysam
+from numpy.lib.npyio import NpzFile
 from ogquery.cpra import CpraStatus, ReferenceSequence, to_cpra
+from ogquery.cpra_sidecar import CpraSidecar
 
-from opengwasdb.completion.impute import ld_pca, min_observed_points
-from opengwasdb.completion.panel_join import join_by_cpra, panel_keys
+from opengwasdb.completion.impute import (
+    components_for,
+    cumulative_variance,
+    ld_pca,
+    min_observed_points,
+)
 from opengwasdb.ld.format.cpra_panel import (
     PROVENANCE_FILE,
+    REFERENCE_FROM,
     SIDECAR_ARRAYS,
     TABLE_COLUMNS,
     CpraPanelError,
@@ -84,6 +91,7 @@ from opengwasdb.variants import CanonicalVariant, orient_to_canonical
 from opengwasdb.variants.ploidy import NON_AUTOSOMES, PloidyError, span_zone
 
 log = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 @dataclass
@@ -615,12 +623,24 @@ def _optional_column(rows: list[dict[str, str]], names: set[str], name: str) -> 
     return [row.get(name) or "" for row in rows]
 
 
+def _refuse_unprovenanced_native_table(tsv_path: Path, names: Sequence[str] | None) -> None:
+    """A table in the CPRA-native format, read where no `cpra_panel.json` says it is one, is
+    refused: read as a table keyed on read it would be skipped, and its panel completed without
+    it (ADR 0114 §2)."""
+    if tuple(names or ()) == TABLE_COLUMNS:
+        raise CpraPanelError(
+            f"{tsv_path} is a CPRA-native block table, and {PROVENANCE_FILE} is not beside its "
+            "chromosome directory: its genome and sources are unknown, so it is refused (ADR 0114)"
+        )
+
+
 def _read_block_tsv(tsv_path: Path) -> _BlockTable:
     """Parse a block TSV."""
     with panel_input_io(tsv_path), open(tsv_path, opener=panel_file_opener) as fh:
         reader = csv.DictReader(fh, delimiter="\t")
         names = set(reader.fieldnames or ())
         rows = list(reader)
+    _refuse_unprovenanced_native_table(tsv_path, reader.fieldnames)
     bps = [_int_or_zero(row.get("BP")) for row in rows] or [0]
     eaf_text = [row.get("EAF") or "" for row in rows]
     return _BlockTable(
@@ -939,8 +959,8 @@ def load_block(
     ld_dir/{ancestry}/{chr}/{block_name}.tsv layout.
     """
     tsv_path = Path(tsv_path)
-    if (provenance := cpra_panel_provenance(tsv_path.parent.parent)) is not None:
-        return _load_cpra_native(tsv_path, provenance, genome)
+    if cpra_panel_provenance(tsv_path.parent.parent) is not None:
+        return _load_cpra_native(tsv_path, genome)
     matrices = block_matrix_files(tsv_path)
     if not matrices:
         return None
@@ -951,7 +971,7 @@ def load_block(
 
     try:
         table = _read_block_tsv(tsv_path)
-    except (PanelInputChanged, PanelInputUnavailable):
+    except (PanelInputChanged, PanelInputUnavailable, CpraPanelError):
         raise
     except Exception as exc:  # noqa: BLE001
         log.warning("Could not read %s: %s — skipping", tsv_path, exc)
@@ -983,7 +1003,7 @@ def load_block(
 
 
 #: `LDBlock.indel_reference` for a CPRA-native block: every row is its CPRA, as generated.
-CPRA_NATIVE = "cpra"
+CPRA_NATIVE = REFERENCE_FROM
 
 
 class PanelGenomeMismatch(ValueError):
@@ -1037,20 +1057,69 @@ def require_panel_genome(
         )
 
 
+def open_cpra_panel(
+    ld_dir: str | Path, ancestry: str, genome: ReferenceSequence | None
+) -> PanelProvenance | None:
+    """The one identity check a completion makes of its panel, before it reads any block
+    (ADR 0114 §2): for a CPRA-native panel, its genome is the completion's (`require_panel_genome`)
+    and the blocks its provenance declares are the blocks it holds, each a table and its
+    `.ldeig.npz`; its provenance is returned. None for a panel keyed on read (ADR 0111 §6)."""
+    root = Path(ld_dir) / ancestry
+    provenance = cpra_panel_provenance(root)
+    if provenance is None:
+        return None
+    require_panel_genome(provenance, genome, root)
+    _reconcile_blocks(provenance, ld_dir, ancestry)
+    return provenance
+
+
+def _reconcile_blocks(provenance: PanelProvenance, ld_dir: str | Path, ancestry: str) -> None:
+    """Refuse a panel whose files are not the blocks its provenance declares, naming the first
+    block either way: a declared block missing would be completed against no LD, and a block no
+    provenance declares has no source."""
+    held = {
+        f"{chrom}/{table.stem}": table
+        for chrom in list_chromosomes(ld_dir, ancestry)
+        for table in chromosome_tables(ld_dir, ancestry, chrom)
+    }
+    declared = set(provenance["blocks"])
+    root = Path(ld_dir) / ancestry
+    undeclared = sorted(set(held) - declared)
+    faults = [
+        *(f"declares block {name}, which it lacks" for name in sorted(declared - set(held))),
+        *(f"holds block {name}, which it does not declare" for name in undeclared),
+        *(
+            f"block {name} has no .ldeig.npz" for name, table in sorted(held.items())
+            if not panel_input_exists(table.with_suffix(".ldeig.npz"))
+        ),
+    ]
+    if faults:
+        raise CpraPanelError(f"{root}: {faults[0]} ({len(faults)} block fault(s))")
+
+
+#: The arrays a CPRA-native block's `.ldeig.npz` holds: its LD and its key sidecar.
+_NATIVE_ARRAYS = ("values", "vectors", *SIDECAR_ARRAYS)
+
+
 def _load_cpra_native(
-    tsv_path: Path, provenance: PanelProvenance, genome: ReferenceSequence | None
+    tsv_path: Path, genome: ReferenceSequence | None
 ) -> LDBlock:
     """One block of a CPRA-native panel, read as written: its CPRAs, ALT frequencies and
-    ALT-signed LD, with no row flipped and none unplaced. A block whose table and key sidecar
-    disagree, or whose LD is missing, is refused, never skipped."""
-    require_panel_genome(provenance, genome, tsv_path.parent.parent)
+    ALT-signed LD, with no row flipped and none unplaced. Its genome was checked once, when the
+    panel was opened (`open_cpra_panel`). A block whose table and key sidecar disagree, or whose
+    LD is missing, is refused, never skipped."""
+    if genome is None:
+        raise CpraPanelError(
+            f"{tsv_path} is a CPRA-native block: it completes a 0.4.0 source only (ADR 0114)"
+        )
     npz_path = tsv_path.with_suffix(".ldeig.npz")
     if not panel_input_exists(npz_path):
         raise CpraPanelError(f"{tsv_path} has no {npz_path.name}: the block holds no LD")
     chrom = tsv_path.parent.name
     keys, positions, eaf = _read_cpra_table(tsv_path, chrom)
-    joined = join_by_cpra(keys, panel_keys(_read_npz_arrays(npz_path, SIDECAR_ARRAYS)))
-    if not np.array_equal(joined.rows, np.arange(len(keys))):
+    utf8, offsets, sorted_keys, order = _native_sidecar(npz_path)
+    found = CpraSidecar(utf8, offsets, sorted_keys, order).search(keys)
+    if not np.array_equal(found, np.arange(len(keys))):
         raise CpraPanelError(
             f"{npz_path}'s key sidecar does not name {tsv_path.name}'s rows, row for row"
         )
@@ -1077,6 +1146,16 @@ def _load_cpra_native(
         unplaced_snvs=dict.fromkeys(CPRA_SNV_UNPLACED_REASONS, 0),
         oriented_eaf=eaf,
     )
+
+
+def _native_sidecar(npz_path: Path) -> list[np.ndarray]:
+    """A CPRA-native block's key sidecar, once its archive is found to hold every array the
+    format names, its LD's too: a block missing one is refused when it is loaded."""
+    names = _read_npz_names(npz_path)
+    missing = [name for name in _NATIVE_ARRAYS if name not in names]
+    if missing:
+        raise CpraPanelError(f"{npz_path} holds no {', '.join(missing)}")
+    return _read_npz_arrays(npz_path, SIDECAR_ARRAYS)
 
 
 def _read_cpra_table(tsv_path: Path, chrom: str) -> tuple[list[str], np.ndarray, np.ndarray]:
@@ -1392,8 +1471,11 @@ class PanelIdentity:
     def lineage(self) -> dict[str, Any]:
         """For a CPRA-native panel, what a completion record repeats of its provenance: its
         format, its genome's sequence digest and its sources (ADR 0114); nothing for a panel
-        keyed on read. Read from the files the panel's digest covers."""
-        provenance = cpra_panel_provenance(self.ancestry_dir)
+        keyed on read. Read from the files the panel's digest covers, under the resolved root,
+        as a completion reads and binds them: the root as the caller spelt it may be a link,
+        and the bound inventory names the files under its target."""
+        resolved = Path(self.path).resolve() / Path(self.ancestry_dir).name
+        provenance = cpra_panel_provenance(resolved)
         return {} if provenance is None else cpra_panel_lineage(provenance)
 
 
@@ -1496,6 +1578,15 @@ class _GuardedNpzReader:
 
 def _read_npz_arrays(path: Path, names: Sequence[str]) -> list[np.ndarray]:
     """The arrays ``names`` of the archive at ``path``, read through the panel's checked opener."""
+    return _from_npz(path, lambda data: [np.asarray(data[name]) for name in names])
+
+
+def _read_npz_names(path: Path) -> list[str]:
+    """The names of the arrays the archive at ``path`` holds, none of them read."""
+    return _from_npz(path, lambda data: list(data.files))
+
+
+def _from_npz(path: Path, read: Callable[[NpzFile], _T]) -> _T:
     try:
         with panel_input_io(path), open(path, "rb", opener=panel_file_opener) as handle:
             reader = (
@@ -1503,7 +1594,7 @@ def _read_npz_arrays(path: Path, names: Sequence[str]) -> list[np.ndarray]:
                 else _GuardedNpzReader(handle, panel_input_size(path))
             )
             with np.load(reader, allow_pickle=False) as data:
-                return [np.asarray(data[name]) for name in names]
+                return read(data)
     except _NpzIOError as exc:
         raise unavailable_panel_input(path, exc.error) from exc.error
 
@@ -1511,20 +1602,6 @@ def _read_npz_arrays(path: Path, names: Sequence[str]) -> list[np.ndarray]:
 def _read_ld_npz(path: Path) -> tuple[np.ndarray, np.ndarray]:
     values, vectors = _read_npz_arrays(path, ("values", "vectors"))
     return values.astype(np.float64), vectors.astype(np.float64)
-
-
-def _cumulative_variance(values: np.ndarray) -> np.ndarray:
-    clamped = np.maximum(values, 0)
-    total = float(clamped.sum()) or 1.0
-    cumulative: np.ndarray = np.cumsum(clamped) / total
-    return cumulative
-
-
-def components_for(values: np.ndarray, thresh: float) -> int:
-    """How many leading eigenvectors hold ``thresh`` of a block's eigenvalue mass, its every
-    eigenvalue ``values`` (descending, negatives as zero): what a completion keeps at read, and
-    what a CPRA-native panel's generator stores for its own, higher, share (spec §13.1)."""
-    return int(np.searchsorted(_cumulative_variance(values), thresh)) + 1
 
 
 def load_ld_eigenvectors(
@@ -1544,7 +1621,7 @@ def load_ld_eigenvectors(
     if (path := block.ldeig_npz_path) is not None:
         try:
             vals, vecs = _read_ld_npz(path)
-            cumvar = _cumulative_variance(vals)
+            cumvar = cumulative_variance(vals)
             k_wanted = components_for(vals, thresh)
             k = min(k_wanted, vecs.shape[1])
             if k_wanted > vecs.shape[1]:
@@ -1559,6 +1636,10 @@ def load_ld_eigenvectors(
         except (PanelInputChanged, PanelInputUnavailable):
             raise
         except Exception as exc:  # noqa: BLE001
+            if block.indel_reference == CPRA_NATIVE:
+                # A CPRA-native block has no matrix to fall back on, and is refused, never
+                # skipped (ADR 0114 §2).
+                raise CpraPanelError(f"{path}: its eigenvectors cannot be read: {exc}") from exc
             log.warning(
                 "Could not load %s: %s — falling back to LD matrix",
                 path, exc,

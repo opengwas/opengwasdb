@@ -3132,7 +3132,8 @@ A completion against a CPRA-native panel (§13.3) also records, from its `cpra_p
 `ld_panel_format` (`cpra_native` and its version), `ld_panel_sequence_digest` (the Byte Genome
 the panel was generated on, which is the release's own; `completion.ld_panel_genome`, §20.0) and
 `ld_panel_sources` (each source Store's `kind`, `id`, `digest` and `location`, and `n_blocks`,
-the blocks whose LD it gave). A completion against a panel keyed on read records none of them.
+the blocks whose LD it gave), read from the resolved panel root. A Hybrid repeats the three in its
+release record. A completion against a panel keyed on read records none of them.
 
 One changed byte of an input therefore changes the digest; a file under the
 directory that is not an input (a log, an `.rds`) does not. The digest is of
@@ -3284,26 +3285,33 @@ equivalently powered.
 
 | File | Holds |
 |---|---|
-| `<ancestry>/cpra_panel.json` | `{"cpra_panel": {...}}`: `format` (`cpra_native`), `format_version`, `ancestry`, `sequence_digest`, `sources` (each `kind`, `id`, `digest` = sha256 of the source's root `zarr.json`, `location`), `rules` (`mac_min` 50, `mac_min_haploid` 10, `stored_variance` 0.99, `block_bounds` `inclusive`, `unstored_r`, `samples`), `blocks` (by `<chrom>/<start>-<end>`: `source`, an index into `sources`; `n_variants`; `n_dropped_mac`; `components`; `variance`), `empty_blocks`, `software` |
+| `<ancestry>/cpra_panel.json` | `{"cpra_panel": {...}}`: `format` (`cpra_native`), `format_version`, `ancestry`, `sequence_digest` (a SHA-256), `sources` (each `kind`, `id`, `location` and `digest`, the SHA-256 of the source's provenance as canonical JSON, ADR 0106 §4; none empty), `rules` (`mac_min` 50, `mac_min_haploid` 10, `stored_variance` 0.99, `block_bounds` `inclusive`, `ld`, `samples`), `blocks` (by `<chrom>/<start>-<end>`: `source`, an index into `sources`; `n_variants`; `n_dropped_mac`; `n`, the samples the chromosome is read from; `source_mac_floor`; `mac_floor`, the floor applied; `rank`; `components`; `variance`), `empty_blocks`, `software` |
 | `<ancestry>/<chrom>/<start>-<end>.tsv` | columns `cpra`, `position`, `alt_frequency`; one row per CPRA, in a 0.4.0 Variant Table's order (position, REF, ALT), each once |
 | `<ancestry>/<chrom>/<start>-<end>.ldeig.npz` | `values`, every eigenvalue of the block's ALT-signed LD, descending; `vectors`, rows × retained components, holding at least `stored_variance` of the eigenvalue mass; `cpra_utf8`, `cpra_offsets`, `cpra_keys`, `cpra_order`, the rows' CPRA key sidecar in a 0.4.0 Store's layout (§4.0) |
 
 A panel has no `EA`, no sorted id, no `REF` column and no indel-reference table. Every block
-lies in one ploidy zone (§13), and each takes its LD from one source. A completion:
+lies in one ploidy zone (§13), and each takes its LD from one source. A completion opens the
+panel once, before it reads any block and whether or not any Analysis reaches one, and:
 
 - MUST refuse the panel when its `sequence_digest` is not the completion's Byte Genome's, naming
   both, and MUST refuse it to a 0.3 completion;
-- MUST refuse a block whose `.ldeig.npz` is missing, whose table breaks the shape above, or whose
-  key sidecar does not name the table's rows row for row, never skipping it;
+- MUST refuse the panel when its blocks are not the ones `cpra_panel.json` declares: a declared
+  block missing, a block undeclared, or a table without its `.ldeig.npz`;
+- MUST refuse a block table in this format with no `cpra_panel.json` beside it, a block whose
+  table breaks the shape above, whose key sidecar does not name the table's rows row for row, or
+  whose archive lacks an array above, and a block whose eigenvectors cannot be read when it is
+  completed, never skipping it;
 - reads each row as written: its key is its CPRA, nothing is flipped or complemented, and every
   unplaced count in `provenance.completion.panel_indels` and `panel_snvs_unplaced` is 0, with
   `reference_from` `cpra`;
-- joins a Store variant to a panel row by the block's sorted key sidecar; one it does not find is
-  off the panel, as for any panel.
+- joins a Store variant to a panel row by CPRA, as it does any 0.4.0 panel's; one the panel does
+  not hold is off the panel.
 
-The generator drops a row below the MAC floor of its zone, where the source's own floor is
-lower: 50 on the autosomes and X (a male's non-PAR X copy counted once), 10 on Y and MT. It takes
-an r its source does not store as 0, and refuses a block that crosses a pseudoautosomal boundary.
+The generator drops a row below the MAC floor of its zone, or below the source's own floor where
+that is higher: 50 on the autosomes and X (a male's non-PAR X copy counted once), 10 on Y and MT.
+A block's LD is that of its standardised, PC-adjusted ALT dosages on its chromosome's samples,
+its eigensystem taken from their singular value decomposition: no r is rounded, masked or set to
+zero. It refuses a block that crosses a pseudoautosomal boundary.
 
 ## 14. Reference completion method requirements
 
@@ -4171,7 +4179,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `grid.eaf_side_lengths` | grid | check | the per-variant `eaf` side arrays are the variant axis's length |
 | `completion.mask` | grid, sequence | check | a completed component carries a mask of its shape, and a grid binary panel flags |
 | `completion.ld_panel` | release | check | a completion that records any of the LD panel fields added at #327 (§12.1) records all five, the digest is a sha256, a `digest`-sourced `ld_panel_id` is the digest's `sha256:` prefix, and a Hybrid's root and Dense Component record the same panel; an error |
-| `completion.ld_panel_genome` | release | check | a completion that records `ld_panel_sequence_digest` (a CPRA-native panel, §13.3) records the release's own `cpra_normal_form.sequence.digest`; an error |
+| `completion.ld_panel_genome` | release | check | a completion that records a CPRA-native panel (§13.3: any of `ld_panel_format`, `ld_panel_sequence_digest`, `ld_panel_sources`, or `panel_indels.reference_from` `cpra`) records all three, and its `ld_panel_sequence_digest` is the release's own `cpra_normal_form.sequence.digest`; an error |
 | `completion.ld_panel_unrecorded` | release | check, warning | a completion records the LD panel fields added at #327; a **warning**, since an earlier completion records only `ld_panel_id` (the one name every completion carried) and its `format_version` is unchanged |
 | `se_exact.increment_only` | grid, sequence | check | `se_exact` appears only in an Increment, a release recording `provenance.increment_of` (§2c) |
 | `se_exact.shape` | grid, sequence | check | `se_exact` has `se`'s shape; a mismatch is reported, and the `se_exact` folds do not run (§2c) |

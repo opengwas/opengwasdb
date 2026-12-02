@@ -34,6 +34,7 @@ from opengwasdb.completion.ld_panel import (
     load_ld_eigenvectors,
 )
 from opengwasdb.completion.ld_panel import snp_position as _snp_position
+from opengwasdb.ld.format.cpra_panel import CpraPanelError
 from opengwasdb.model.ld_panel_files import PanelInputChanged, PanelInputUnavailable
 
 log = logging.getLogger(__name__)
@@ -234,7 +235,7 @@ def run_block(
 
     try:
         eigenvalues, eigenvectors = load_ld_eigenvectors(block, thresh)
-    except (PanelInputChanged, PanelInputUnavailable):
+    except (PanelInputChanged, PanelInputUnavailable, CpraPanelError):
         raise
     except Exception as exc:  # noqa: BLE001
         log.warning("Block %s: cannot load eigenvectors (%s) — skipping", block.block_id, exc)

@@ -21,6 +21,7 @@ from typing import Any
 
 from opengwasdb.completion.block import COMPLETION_METHOD
 from opengwasdb.completion.ld_panel import PanelIdentity
+from opengwasdb.ld.format.cpra_panel import LINEAGE_FIELDS
 from opengwasdb.store.open import completed_manifest_version
 from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.enums import CompletionState
@@ -51,8 +52,10 @@ def panel_provenance(panel: PanelIdentity) -> dict[str, Any]:
 
 def panel_fields(completion: Mapping[str, Any]) -> dict[str, Any]:
     """The panel fields of a completion record, as `build_completion_provenance`
-    wrote them; a Hybrid copies them up from its Dense Component."""
-    return {key: completion[key] for key in PANEL_FIELDS}
+    wrote them, with a CPRA-native panel's genome and lineage where it records them (ADR 0114);
+    a Hybrid copies them up from its Dense Component."""
+    lineage = {key: completion[key] for key in LINEAGE_FIELDS if key in completion}
+    return {**{key: completion[key] for key in PANEL_FIELDS}, **lineage}
 
 
 def build_completion_provenance(

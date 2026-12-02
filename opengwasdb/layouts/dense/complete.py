@@ -77,6 +77,7 @@ from opengwasdb.completion.ld_panel import (
     ceded_at_end,
     check_panel_has_chromosomes,
     list_all_blocks,
+    open_cpra_panel,
     open_panel_indel_reference,
     panel_key_variant,
 )
@@ -636,12 +637,19 @@ def _blocks_by_chromosome(
             ))
 
 
+def _panel_genome(prepared: _CpraPanel | None) -> ByteGenome | None:
+    """The Byte Genome a 0.4.0 completion keys its panel by; None for the 0.3 series."""
+    return None if prepared is None else prepared.genome.handle
+
+
 def _enumerate_panel(
     ld_dir: Path, ancestry: str, prepared: _CpraPanel | None = None
 ) -> _Panel:
     """Walk every LD block's TSV in chromosome order, collecting the block
     paths, the panel's keys and shared endpoints. 0.4.0 uses its prepared
-    CPRA blocks, so the workers consume these same rows."""
+    CPRA blocks, so the workers consume these same rows. The panel's identity is checked once,
+    first, before any block is read (ADR 0114 §2)."""
+    open_cpra_panel(ld_dir, ancestry, _panel_genome(prepared))
     print("Enumerating genome-wide LD blocks...")
     tsv_paths: list[Path] = []
     panel_alids: set[str] = set()

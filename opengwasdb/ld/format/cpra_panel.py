@@ -19,6 +19,7 @@ vectorised `searchsorted`. The provenance is an input of the panel's #327 digest
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any, Final, TypedDict, cast
 
@@ -50,13 +51,22 @@ MAC_MIN_HAPLOID: Final = 10
 
 #: A block's extent: both ends are its, as the regions files and every earlier panel cut them.
 BLOCK_BOUNDS: Final = "inclusive"
-#: What a pair of rows the source stores no r for contributes to a block's LD.
-UNSTORED_R: Final = "zero: the source stores no r below its far floor or beyond far_bp"
+#: Where a block's LD comes from (`ld.build.cpra_panel.eigensystem`): never a source's stored r.
+LD_FROM: Final = (
+    "the SVD of the block's standardised, PC-adjusted ALT dosages on its chromosome's samples; "
+    "no r rounded or masked"
+)
+#: `provenance.completion.panel_indels.reference_from` of a completion against a CPRA-native
+#: panel: every row is its CPRA, as generated (spec §13).
+REFERENCE_FROM: Final = "cpra"
+#: The fields a completion record repeats of a CPRA-native panel (`lineage`, spec §12.1).
+LINEAGE_FIELDS: Final = ("ld_panel_format", "ld_panel_sequence_digest", "ld_panel_sources")
 
 
 class SourceRecord(TypedDict):
-    """One source Store: its kind (`genotype_store`; #539 adds `ld_store`), its id, the sha256
-    of its root `zarr.json` (which records every array's and input's sha256), and its path."""
+    """One source Store: its kind (`genotype_store`; #539 adds `ld_store`), its id, the SHA-256
+    of its root provenance as canonical JSON (ADR 0106 §4, `ld.format.provenance_sha256`), which
+    records every array's and input's own SHA-256, and its path."""
 
     kind: str
     id: str
@@ -66,11 +76,17 @@ class SourceRecord(TypedDict):
 
 class BlockRecord(TypedDict):
     """One block: the source its LD came from (an index into `sources`), its rows, the rows the
-    MAC floor dropped, the eigenvectors it stores, and the share of eigenvalue mass they hold."""
+    MAC floor dropped, the samples n its chromosome is read from, the source's own MAC floor
+    there and the floor the panel applied, the rank of its LD, the eigenvectors it stores, and
+    the share of eigenvalue mass they hold."""
 
     source: int
     n_variants: int
     n_dropped_mac: int
+    n: int
+    source_mac_floor: int
+    mac_floor: int
+    rank: int
     components: int
     variance: float
 
@@ -106,14 +122,24 @@ def parse_provenance(document: object, where: str) -> PanelProvenance:
     record = _this_format(document, where)
     sources = record["sources"]
     if not isinstance(sources, list) or not sources or not all(map(_is_source, sources)):
-        raise CpraPanelError(f"{where}: sources must list each source's {list(_SOURCE_KEYS)}")
+        raise CpraPanelError(
+            f"{where}: sources must list each source's {list(_SOURCE_KEYS)}, none empty, its "
+            "digest a SHA-256"
+        )
+    if not _is_sha256(record["sequence_digest"]):
+        raise CpraPanelError(f"{where}: sequence_digest is not a SHA-256")
+    _refuse_orphans(record["blocks"], len(sources), where)
+    return cast(PanelProvenance, dict(record))
+
+
+def _refuse_orphans(blocks: Mapping[str, Any], n_sources: int, where: str) -> None:
+    """Every block names one of the panel's sources."""
     orphans = [
-        block for block, entry in record["blocks"].items()
-        if not (isinstance(entry, Mapping) and entry.get("source") in range(len(sources)))
+        block for block, entry in blocks.items()
+        if not (isinstance(entry, Mapping) and entry.get("source") in range(n_sources))
     ]
     if orphans:
         raise CpraPanelError(f"{where}: block {orphans[0]} names no source the panel lists")
-    return cast(PanelProvenance, dict(record))
 
 
 def _this_format(document: object, where: str) -> Mapping[str, Any]:
@@ -133,7 +159,16 @@ def _this_format(document: object, where: str) -> Mapping[str, Any]:
 
 
 def _is_source(source: object) -> bool:
-    return isinstance(source, Mapping) and all(isinstance(source.get(k), str) for k in _SOURCE_KEYS)
+    """A source names every field, none empty, and its digest is a SHA-256."""
+    return (
+        isinstance(source, Mapping)
+        and all(isinstance(source.get(k), str) and source[k] for k in _SOURCE_KEYS)
+        and _is_sha256(source["digest"])
+    )
+
+
+def _is_sha256(text: object) -> bool:
+    return isinstance(text, str) and re.fullmatch(r"[0-9a-f]{64}", text) is not None
 
 
 def lineage(provenance: PanelProvenance) -> dict[str, Any]:
