@@ -242,9 +242,9 @@ compare against the baseline rather than aiming for a clean run:
 
 | | enforced (`.baselines.json`) | measured 2 Dec 2026, #534's branch |
 |---|---|---|
-| `pixi run -e dev lint` | 48 errors | 47 |
+| `pixi run -e dev lint` | 42 errors | 42 |
 | `pixi run -e dev typecheck` | 28 errors | 28 |
-| `pixi run -e dev test` | — | 2280 passed, 2 skipped |
+| `pixi run -e dev test` | — | 2273 passed, 2 skipped |
 
 `.baselines.json` carries the enforced numbers and is the only place they are
 stated; this table repeats them so the two can be seen to agree. Both columns
