@@ -44,15 +44,15 @@ from opengwasdb.ld.build.inputs import (
     Samples,
     fileset,
     psam_iids,
-    pvar_chromosomes,
     read_keep,
     read_pc_file,
 )
-from opengwasdb.ld.build.variant_set import Chromosome, CpraIdentity, Pass, chromosome_of
+from opengwasdb.ld.build.variant_set import Chromosome, CpraIdentity, Pass
 from opengwasdb.ld.format import PcCheckFrom
 from opengwasdb.ld.format.geometry import chromosome_ranges
 from opengwasdb.ld.genotypes import Covariates, Genotypes, covariates, prepare, r, residuals
 from opengwasdb.ld.genotypes.mask import SampleMask, masked_covariates
+from opengwasdb.ld.genotypes.pvar import chromosome_of, pvar_chromosomes
 from opengwasdb.ld.store import StoreWriter
 from opengwasdb.variants.ploidy import OWN_STORE
 

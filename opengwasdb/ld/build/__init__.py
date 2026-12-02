@@ -28,7 +28,7 @@ from threadpoolctl import threadpool_limits
 
 from opengwasdb.ld.build import borrowed, diagnostic, passes, pc_check, record
 from opengwasdb.ld.build.variant_set import Chromosome, Pass, Settings, masked_variant_set
-from opengwasdb.ld.format import FAR_BP, NEAR_BP, CpraNormalFormEntry, REncoding
+from opengwasdb.ld.format import FAR_BP, NEAR_BP, Conversion, CpraNormalFormEntry, REncoding, XDrops
 from opengwasdb.ld.genotypes.adjust import Covariates
 from opengwasdb.ld.genotypes.mask import MaskedSamples
 from opengwasdb.ld.store import StoreWriter
@@ -180,6 +180,9 @@ class _Prepared:
     chromosomes: list[Chromosome]
     #: The `cpra_normal_form` the store records: the Byte Genome's sequence digest (ld-store §7).
     form: CpraNormalFormEntry
+    #: Each converted fileset's record, by pgen name (`record.conversions`), judged before any
+    #: LD is written.
+    converted: dict[str, Conversion | XDrops]
 
 
 def _target(out: str | os.PathLike[str], *, threads: int) -> Path:
@@ -214,8 +217,12 @@ def _prepare(inputs: BuildInputs, threads: int) -> _Prepared:
     else:
         chosen = passes.lend(plan, found, lent, inputs.k, inputs.k_min)
     chromosomes = passes.drop_flat(plan, found, chosen.covariates)
+    held = {plan.filesets[i].pgen: frozenset(names) for i, names in found.held.items()}
+    masks = {f.pgen: m.sha256 for f, m in zip(plan.filesets, plan.masks, strict=True)}
+    converted = record.conversions([f.pgen for f in plan.filesets], held, masks, plan.panel)
+    record.require_recorded(held, [c.name for c in chromosomes], plan.panel)
     form = cast(CpraNormalFormEntry, cpra_entry(genome.digest()))
-    return _Prepared(plan, found, chosen, chromosomes, form)
+    return _Prepared(plan, found, chosen, chromosomes, form, converted)
 
 
 def _borrowed(inputs: BuildInputs, plan: passes.Plan) -> borrowed.Borrowed | None:
@@ -287,7 +294,7 @@ def _build(inputs: BuildInputs, target: Path, threads: int, cost: record.Cost) -
     )
     return writer.finish(
         record.sourced(
-            _head(inputs, plan, found, chromosomes),
+            _head(inputs, plan, prepared.converted, chromosomes),
             _adjustment(inputs, plan, chosen),
             made,
             cost.record(threads),
@@ -297,12 +304,11 @@ def _build(inputs: BuildInputs, target: Path, threads: int, cost: record.Cost) -
 
 
 def _head(
-    inputs: BuildInputs, plan: passes.Plan, found: Pass, chromosomes: list[Chromosome]
+    inputs: BuildInputs,
+    plan: passes.Plan,
+    converted: dict[str, Conversion | XDrops],
+    chromosomes: list[Chromosome],
 ) -> record.Head:
-    pgens = [f.pgen for f in plan.filesets]
-    held = {plan.filesets[i].pgen: frozenset(names) for i, names in found.held.items()}
-    masks = {f.pgen: m.sha256 for f, m in zip(plan.filesets, plan.masks, strict=True)}
-    converted = record.conversions(pgens, held, masks, inputs.panel_id)
     names = [c.name for c in chromosomes]
     ploidy = record.ploidy_record(names, plan.sexes, inputs.mac_min_haploid, converted)
     files = [path for f in plan.filesets for path in (f.pgen, f.pvar, f.psam)]
@@ -375,7 +381,7 @@ def build_genotypes(
                     )
                     writer.write(rows, chromosome.fileset, block)
         sourced = record.sourced(
-            _head(inputs, plan, found, chromosomes),
+            _head(inputs, plan, prepared.converted, chromosomes),
             _adjustment(inputs, plan, chosen),
             record.Made(found.dropped, None, prepared.form),
             cost.record(threads),

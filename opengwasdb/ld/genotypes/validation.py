@@ -10,6 +10,7 @@ import numpy.typing as npt
 import zarr
 from ogquery.ld.genotypes.layout import (
     ARRAYS,
+    FEMALE,
     MALE,
     READABLE,
     ChromosomeSamples,
@@ -28,9 +29,10 @@ from ogquery.ld.genotypes.layout import (
 from ogquery.ld.genotypes.pgen import Genotypes
 
 from opengwasdb.ld.format import VALIDATION_RULES, REncoding, t_far
+from opengwasdb.ld.genotypes.pvar import fileset_chromosomes
 from opengwasdb.ld.store import Finding, layout
 from opengwasdb.ld.store.validation import borrowed_problems, validate_group
-from opengwasdb.variants.ploidy import OWN_STORE
+from opengwasdb.variants.ploidy import NON_AUTOSOMES, OWN_STORE
 
 _VARIANT_RULES = tuple(
     name
@@ -197,11 +199,12 @@ def _masks(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:
     _fileset_masks(path, record, masks)
     _fileset_order(path, record, masks)
     _row_masks(path, root, record, {name: c.mask for name, c in held.items()})
-    _effective_keeps(path, root, record, masks)
+    _effective_keeps(path, record, masks)
     if "Y" in held:
         _y_males(path, record, held["Y"].mask)
     if "MT" in held:
         _mt_calls(path, root, record)
+    _sex_counts(path, record, held)
 
 
 def _chromosome(
@@ -308,45 +311,62 @@ def _mask_of(fileset: dict[str, Any], masks: list[dict[str, Any]]) -> int:
     return mask_index(fileset["mask"], len(masks), f"{Path(fileset['pgen']['path']).name}'s mask")
 
 
-def _effective_keeps(
-    path: Path, root: zarr.Group, record: dict[str, Any], masks: list[dict[str, Any]]
-) -> None:
+def _effective_keeps(path: Path, record: dict[str, Any], masks: list[dict[str, Any]]) -> None:
     """Each fileset's mask is its recorded conversion's Effective Keep (ADR 0113, decision 2):
     the samples the Store records the conversion kept (`variant_filters.ploidy.conversions`, by
-    pgen name). Every fileset holding Y or MT needs its recorded conversion, a fileset of the
-    whole axis too (a Store of Y or MT alone); and a fileset read for fewer than the axis with
-    none is refused: only a Y or MT conversion's keep is a mask."""
+    pgen name). A fileset is judged by what its pvar holds (`fileset_chromosomes`), never by the
+    rows the filters left of it: every fileset holding X, Y or MT needs its record, of that
+    chromosome, a fileset of the whole axis or one every variant of which was filtered out too;
+    and a fileset read for fewer than the axis with none is refused: only a Y or MT conversion's
+    keep is a mask."""
     ploidy = record["variant_filters"].get("ploidy")
     conversions = {} if ploidy is None else dict(ploidy.get("conversions", {}))
-    haploid = _haploid_filesets(path, root, record)
-    n = int(record["panel"]["n"])
-    for at, fileset in enumerate(record["filesets"]):
+    n, panel = int(record["panel"]["n"]), str(record["panel"]["id"])
+    for fileset in record["filesets"]:
         name = Path(fileset["pgen"]["path"]).name
         index = _mask_of(fileset, masks)
+        named = fileset_chromosomes(path / str(fileset["pvar"]["path"]), panel)
+        holds = [c for c in NON_AUTOSOMES if c in named]
         made = conversions.get(name)
         if made is None:
-            if at in haploid or masks[index]["n"] != n:
-                held = (f"holds {haploid[at]}" if at in haploid else
+            if holds or masks[index]["n"] != n:
+                held = (f"holds {', '.join(holds)}" if holds else
                         f"is read for sample mask {index}, of {masks[index]['n']} samples")
                 raise ValueError(f"{path}: {name} {held}, and the Store records no conversion "
-                                 "of it: a Y or MT fileset is read for its conversion's "
-                                 "Effective Keep, and only such a keep is a mask")
-        elif made["samples_sha256"] != masks[index]["samples_sha256"]:
+                                 "of it: an X, Y or MT fileset carries its conversion's record, "
+                                 "and only a Y or MT conversion's Effective Keep is a mask")
+            continue
+        if [made.get("chromosome")] != holds:
+            raise ValueError(f"{path}: {name} holds {', '.join(holds) or 'no X, Y or MT'}, and "
+                             f"its recorded conversion is chromosome {made.get('chromosome')!r}'s: "
+                             "a fileset's conversion is its own chromosome's record (ADR 0109)")
+        if made["samples_sha256"] != masks[index]["samples_sha256"]:
             raise ValueError(f"{path}: {name} is read for sample mask {index}, which is not its "
                              "recorded conversion's Effective Keep (their samples_sha256 differ; "
                              "ADR 0113, decision 2)")
 
 
-def _haploid_filesets(path: Path, root: zarr.Group, record: dict[str, Any]) -> dict[int, str]:
-    """The filesets whose rows hold Y or MT, by index, each with those chromosomes named."""
-    rows = mapped_arrays(path, record["arrays"])["fileset"]
-    out: dict[int, list[str]] = {}
-    for chromosome in root["variants"].attrs["chromosomes"]:
-        if chromosome["name"] in OWN_STORE:
-            used = np.unique(rows[chromosome["row_start"] : chromosome["row_stop"]])
-            for at in used.tolist():
-                out.setdefault(int(at), []).append(chromosome["name"])
-    return {at: ", ".join(names) for at, names in out.items()}
+def _sex_counts(path: Path, record: dict[str, Any], held: dict[str, ChromosomeSamples]) -> None:
+    """Each chromosome's recorded `males` and `females` are its mask's, counted from the psams'
+    SEX (`known_sexes`, the sexes the build read): both null exactly when some sample of the mask
+    has no known sex, never a count the samples do not give (#538, ADR 0113)."""
+    sexes = known_sexes([path / str(f["psam"]["path"]) for f in record["filesets"]])
+    masks = record["sample_masks"]
+    read = {_mask_of(f, masks): f for f in reversed(record["filesets"])}
+    for name, chromosome in held.items():
+        if chromosome.mask not in read:
+            raise ValueError(f"{path}: chromosome {name}'s sample mask {chromosome.mask} is "
+                             "read by no fileset")
+        coded = [sexes.get(iid) for iid in _read_iids(path, read[chromosome.mask])]
+        counted: tuple[int | None, int | None] = (
+            (None, None) if None in coded else (coded.count(MALE), coded.count(FEMALE))
+        )
+        if (chromosome.males, chromosome.females) != counted:
+            raise ValueError(
+                f"{path}: chromosome {name}'s mask records males {chromosome.males} and females "
+                f"{chromosome.females}; its samples' psam SEX gives {counted[0]} and "
+                f"{counted[1]} (null when some sample's sex is unknown)"
+            )
 
 
 def _y_males(path: Path, record: dict[str, Any], mask: int) -> None:

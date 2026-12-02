@@ -16,6 +16,7 @@ QR under test.
 
 from __future__ import annotations
 
+import tracemalloc
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,7 @@ import testdata
 
 import opengwasdb.ld
 from opengwasdb.ld.build import passes
-from opengwasdb.ld.genotypes.adjust import covariates
+from opengwasdb.ld.genotypes.adjust import Covariates, covariates, dependent_pcs, residuals
 from opengwasdb.ld.genotypes.mask import SampleMask, masked_covariates
 
 AXIS = 40
@@ -51,7 +52,9 @@ def _plain_qr(values: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
 
 
 def _r_qr(dosages: npt.NDArray[np.float64], basis: npt.NDArray[np.float64]) -> float:
-    a, b = dosages - (dosages @ basis) @ basis.T
+    """r of the two rows with `basis` regressed out by the build's own `adjust.residuals`."""
+    names = [f"PC{j}" for j in range(1, basis.shape[1])]
+    (a, b), _ = residuals(dosages, Covariates(names, basis))
     return float(a @ b / np.sqrt((a @ a) * (b @ b)))
 
 
@@ -162,3 +165,19 @@ def test_an_ld_store_build_with_duplicate_pcs_regresses_out_plain_qr_s_basis(
     ((basis, values),) = used
     np.testing.assert_array_equal(values[:, 0], values[:, 1])
     np.testing.assert_array_equal(basis, _plain_qr(values))
+
+
+def test_the_rank_is_judged_without_an_n_by_n_matrix() -> None:
+    """The rank's SVD is the reduced one (review 538c): on 5,000 samples, ten PCs, the full SVD's
+    U alone is 5,000² doubles, 200 MB; the reduced one's is 5,000 × 10. The judgement is the
+    same: the PCs are full rank, and none is named."""
+    values = np.random.default_rng(538).normal(size=(5_000, 10))
+    names = [f"PC{j + 1}" for j in range(10)]
+    tracemalloc.start()
+    try:
+        named = dependent_pcs(names, values)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert named == []
+    assert peak < 20_000_000, f"the rank's SVD peaked at {peak:,} bytes"

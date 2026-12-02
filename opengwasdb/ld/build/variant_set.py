@@ -46,15 +46,12 @@ from ogquery.ld.format import InputError
 from opengwasdb.ld.build import alleles, pc_check
 from opengwasdb.ld.build.inputs import Fileset, Records, records
 from opengwasdb.ld.genotypes import Genotypes
-from opengwasdb.store_reader.identity import (
-    AUTOSOMES,
-    VariantNormalisationError,
-    normalise_chromosome,
-)
+from opengwasdb.ld.genotypes.pvar import chromosome_of
+from opengwasdb.store_reader.identity import AUTOSOMES
 from opengwasdb.variants.axis import alid_sort_key
 from opengwasdb.variants.cpra import CpraGenome
 from opengwasdb.variants.normalise import chromosome_rank
-from opengwasdb.variants.ploidy import NON_AUTOSOMES, PloidyError, Zone, zones
+from opengwasdb.variants.ploidy import PloidyError, Zone, zones
 
 PASSING_FILTERS: Final = ("PASS", ".")
 #: Why a record forms no CPRA, by `to_cpra`'s status: its REF is not the genome's, or its span
@@ -65,11 +62,6 @@ REASONS: Final = ("filter", "mac", "info", "zero_variance", *CPRA_REASONS)
 _ALLELE = re.compile(r"[ACGTacgt]+")
 _ALLELES = re.compile(r"[ACGTacgt]+(?:\t[ACGTacgt]+)*")
 _INFO_KEYS: Final = ("R2", "INFO")
-#: The chromosomes a build holds (ADR 0109): the autosomes, X, Y and MT.
-BUILT: Final = frozenset((*AUTOSOMES, *NON_AUTOSOMES))
-#: Labels that name a pseudoautosomal region apart from X: plink's `XY` (numeric `25`) and
-#: plink2's `--split-par` `PAR1`/`PAR2`. A PAR variant is kept on X (ADR 0109, D3).
-_PAR_LABELS: Final = frozenset({"XY", "PAR1", "PAR2", "25", "chrXY", "chr25"})
 _HAPLOID: Final = (int(Zone.Y_MALE), int(Zone.MT))
 
 
@@ -256,28 +248,6 @@ def _refuse_missing_calls(state: Pass) -> None:
             f"samples, the first in variant {state.first_missing}: a build refuses incomplete "
             "genotypes rather than impute them (build-inputs §7)"
         )
-
-
-def chromosome_of(label: str, record: str, panel: str) -> str:
-    """The engine's label of a record's chromosome: an autosome, X, Y or MT (build-inputs §2;
-    ADR 0109). A PAR label is refused before the label is normalised: plink's numeric `25` is XY,
-    which ADR 0052's alias table would otherwise read as MT."""
-    if label in _PAR_LABELS:
-        raise InputError(
-            f"panel {panel}: record {record} is on chromosome {label}, a pseudoautosomal label; "
-            "a PAR variant is kept on X with its X position (ADR 0109, D3): convert without "
-            "plink2's --split-par, and with chromosome names, not plink's numeric codes"
-        )
-    try:
-        name = normalise_chromosome(label)
-    except VariantNormalisationError as refused:
-        raise InputError(f"panel {panel}: record {record}: {refused}") from refused
-    if name not in BUILT:
-        raise InputError(
-            f"panel {panel}: record {record} is on chromosome {label}; a build holds the "
-            "autosomes, X, Y and MT only (build-inputs §2)"
-        )
-    return name
 
 
 def _runs(state: Pass, block: Records) -> Iterator[tuple[int, int, _Pending]]:

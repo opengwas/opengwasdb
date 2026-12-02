@@ -86,8 +86,9 @@ Provenance records, beside the Store's own n, t_far and floors (the whole axis's
   `panel.samples_sha256` hashes a keep), `basis_rows` ([start, stop) of `basis.npy`, which
   stacks each mask's basis in this order);
 - `chromosomes`, by name, each chromosome the variant table holds: `mask` (its index in
-  `sample_masks`), `n`, `males` and `females` of the mask (null when any of its samples' sex is
-  unknown), `t_far`, `far_code_floor` and `partner_code_floor`;
+  `sample_masks`), `n`, `males` and `females` of the mask by its psams' SEX (both null when any
+  of its samples' sex is unknown, and only then), `t_far`, `far_code_floor` and
+  `partner_code_floor`;
 - in each `filesets` entry, `mask`: the index of the mask it is read for.
 
 A reader reads a chromosome's r from its mask's samples and keeps its pairs at that chromosome's
@@ -126,9 +127,12 @@ masks: every mask index, count and position, and each chromosome's males and fem
 and code floors, is a whole number, and every index in range; each
 mask's samples are distinct ascending positions of the axis, n of them, its basis rows follow
 the previous mask's, and one mask is the whole axis
-(`panel.samples_sha256`); every fileset holding Y or MT, one of the whole axis too, has a
-recorded conversion, and its mask digest is that conversion's `samples_sha256` (its Effective
-Keep), and a masked fileset with none is refused; the
+(`panel.samples_sha256`); every fileset holding X, Y or MT by its pinned pvar's CHROM labels
+(not by the rows the filters kept), one of the whole axis too, has a recorded conversion of
+that chromosome, and its mask digest is that conversion's `samples_sha256` (its Effective
+Keep), and a masked fileset with none is refused; each chromosome's `males` and `females` are
+its mask's samples' counts by the psams' SEX, both null exactly when one of them has no known
+sex; the
 store records exactly its variant table's chromosomes, each with its mask's n, t_far = t_far(n,
 k) and both floors from it; only Y and MT are read from fewer samples, Y from no female; the
 fileset that sets the axis reads its psam in its own order; each fileset's psam IIDs, as it

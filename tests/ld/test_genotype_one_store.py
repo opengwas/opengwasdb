@@ -37,6 +37,7 @@ import panel_genome
 import pytest
 import test_build_ploidy as ploidy
 import testdata
+from ogquery.genome import ByteGenome
 from ogquery.ld.format import InputError
 from ogquery.ld.query.ldstore import open as open_ld_store
 from store_copies import private_sidecar_copy
@@ -46,7 +47,7 @@ import opengwasdb.ld
 from opengwasdb.ld.build import build_genotypes, haploid
 from opengwasdb.ld.build.haploid import _write_keep
 from opengwasdb.ld.build.inputs import Samples, psam_column, psam_iids, read_keep
-from opengwasdb.ld.format import FAR_BP, NEAR_BP, REncoding
+from opengwasdb.ld.format import FAR_BP, NEAR_BP, REncoding, t_far
 
 K = 10
 
@@ -171,23 +172,50 @@ def test_the_fixture_s_masks_are_not_the_whole_axis(
     assert max(positions) - min(positions) > NEAR_BP
 
 
+def _haploid(
+    chrom: str,
+) -> tuple[npt.NDArray[np.int8], npt.NDArray[np.bool_], npt.NDArray[np.int64]]:
+    """`chrom`'s fileset as `filesets` writes it, from the fixture alone: its calls (hemizygous,
+    coded 0/2), the psam columns of its Effective Keep (Y: the males; MT: the samples with a chrM
+    call) and its records' positions."""
+    calls = ploidy.hemizygous(fx.hard_calls()[ploidy.chr22()], np.ones(ploidy.N, dtype=np.bool_))
+    if chrom == "Y":
+        return calls, ploidy.MALES, testdata.variants().pos[ploidy.chr22()]
+    covered = set(mt_covered())
+    psam = psam_iids(testdata.panel().psam, fx.PANEL_ID)
+    return calls, np.array([iid in covered for iid in psam]), ploidy.mt_positions()
+
+
+def _expected_keys(chrom: str, genome: Path) -> list[str]:
+    """The keys the one Store must hold on `chrom`, from its fileset's pvar records and the
+    filters alone, never from the Store under test (review 538c): a record whose REF is the Byte
+    Genome's at its span, keyed as its pvar spells it, whose minor allele is carried by at least
+    `mac_min_haploid` of its Effective Keep's samples (one copy each)."""
+    calls, kept, positions = _haploid(chrom)
+    carriers = (calls[:, kept] > 0).sum(axis=1)
+    mac = np.minimum(carriers, int(kept.sum()) - carriers)
+    floor = fx.inputs(testdata.panel().pgen, K).mac_min_haploid
+    text = fx.pvar_lines()
+    found = []
+    with ByteGenome.open(genome) as bases:
+        for row, position, count in zip(ploidy.chr22(), positions, mac, strict=True):
+            ref, alt = text[1 + int(row)].split("\t")[3:5]
+            at = int(position) - 1
+            if count >= floor and bases.fetch(chrom, at, at + len(ref)) == ref:
+                found.append(f"{chrom}:{int(position)}:{ref}:{alt}")
+    return found
+
+
 def _oracle_codes(chrom: str, alids: list[str], covariates: list[str]) -> npt.NDArray[np.float64]:
     """The codes the one Store must give on `chrom`, by an independent path: the fileset's calls
     as `filesets` writes them, over its Effective Keep's samples (psam order, the axis's), with
     the intercept and the main Store's chosen PCs over those samples regressed out by
     `genotypes_base` (least squares on the design, the base branch's adjustment, no QR), r signed
     for ALT and quantised. A pair is NaN past far_bp, or past near_bp with a code below the far
-    floor of t_far(n, k) = 20.84 / (n − k − 1). Keys are matched to pvar records by position and
-    alleles, so no row map of the Store under test is read."""
-    calls = ploidy.hemizygous(fx.hard_calls()[ploidy.chr22()], np.ones(ploidy.N, dtype=np.bool_))
+    floor of t_far(n, k) (`ld.format.t_far`, the format's one definition). Keys are matched to
+    pvar records by position and alleles, so no row map of the Store under test is read."""
+    calls, kept, positions = _haploid(chrom)
     psam = psam_iids(testdata.panel().psam, fx.PANEL_ID)
-    if chrom == "Y":
-        kept = ploidy.MALES
-        positions = testdata.variants().pos[ploidy.chr22()]
-    else:
-        covered = set(mt_covered())
-        kept = np.array([iid in covered for iid in psam])
-        positions = ploidy.mt_positions()
     text = fx.pvar_lines()
     at = {
         (int(position), *text[1 + int(row)].split("\t")[3:5]): i
@@ -204,7 +232,7 @@ def _oracle_codes(chrom: str, alids: list[str], covariates: list[str]) -> npt.ND
     )
     enc = REncoding(fx.R_SCALE)
     codes = enc.quantise(np.clip(unit @ unit.T, -1, 1)).astype(np.float64)
-    floor = enc.far_code_floor(max(0.001, 20.84 / (int(kept.sum()) - len(covariates) - 1)))
+    floor = enc.far_code_floor(t_far(int(kept.sum()), len(covariates)))
     apart = np.abs(positions[rows][:, None] - positions[rows][None, :])
     codes[(apart > FAR_BP) | ((apart > NEAR_BP) & (np.abs(codes) < floor))] = np.nan
     return codes
@@ -212,13 +240,16 @@ def _oracle_codes(chrom: str, alids: list[str], covariates: list[str]) -> npt.ND
 
 @pytest.mark.parametrize("chrom", ["Y", "MT"])
 def test_ld_on_y_and_mt_from_the_one_store_equals_an_independent_oracle(
-    main: Path, one: Path, chrom: str
+    main: Path, one: Path, genome: Path, chrom: str
 ) -> None:
     """LD on Y and MT read from the one Store equals, code for code and NaN for NaN, LD computed
     without the code under test (`_oracle_codes`), so the one Store and a standalone Store built
-    by the same code cannot agree while both differ from a build before #538 (review 538b)."""
-    alids = keys(one, chrom)
-    assert len(alids) > 100
+    by the same code cannot agree while both differ from a build before #538 (review 538b). The
+    keys are the oracle's too (`_expected_keys`): a variant the Store dropped fails (review
+    538c)."""
+    alids = _expected_keys(chrom, genome)
+    assert len(alids) > 500, "most of the 593 records pass"
+    assert keys(one, chrom) == alids
     covariates = record(main)["adjustment"]["covariates"]
     assert len(covariates) == K, "the PCs are the main Store's chosen ten"
     expected = _oracle_codes(chrom, alids, covariates)
@@ -599,3 +630,84 @@ def test_a_one_store_build_records_x_s_drops_and_y_s_conversion_each_over_its_ow
     assert conversions["y.pgen"]["samples_sha256"] == y_mask["samples_sha256"] != axis
     assert held["chromosomes"]["X"]["n"] == 771 and held["chromosomes"]["Y"]["n"] == 386
     assert not any(opengwasdb.ld.validate(out).values())
+
+
+def _emptied_mt(tmp_path: Path) -> Path:
+    """An MT fileset read for every kept sample, converted for the panel's keep, whose every
+    variant is monomorphic and so falls below the haploid MAC floor."""
+    calls = np.zeros((len(ploidy.chr22()), ploidy.N), dtype=np.int8)
+    mt = ploidy.write(tmp_path / "mt", "MT", calls, positions=ploidy.mt_positions())
+    ploidy.converted(mt, Samples(tuple(read_keep(testdata.panel().keep, fx.PANEL_ID))).sha256())
+    return mt
+
+
+def test_a_full_axis_mt_fileset_whose_variants_all_filtered_out_still_needs_its_conversion(
+    made: dict[str, Path], genome: Path, tmp_path: Path
+) -> None:
+    """A fileset's conversion is required for what its pvar holds, not for the rows that survived
+    the filters (review 538c): beside Y, an MT fileset read for every kept sample whose every
+    variant is filtered out keeps no row, and deleting its conversion must still fail."""
+    mt = _emptied_mt(tmp_path)
+    out = tmp_path / "built"
+    pgens = (testdata.panel().pgen, made["y"], mt)
+    build_genotypes(fx.inputs(testdata.panel().pgen, 0, pgen=pgens, byte_genome=genome), out)
+    built = record(out)
+    assert "Y" in built["chromosomes"] and "MT" not in built["chromosomes"], built["chromosomes"]
+    assert "mt.pgen" in built["variant_filters"]["ploidy"]["conversions"]
+    assert opengwasdb.ld.validate(out)["genotypes.masks"] == []
+    copy, root, held = private_sidecar_copy(out, tmp_path)
+    del held["variant_filters"]["ploidy"]["conversions"]["mt.pgen"]
+    root.attrs["genotype_store"] = held
+    findings = opengwasdb.ld.validate(copy)["genotypes.masks"]
+    assert any("mt.pgen" in f.message and "conversion" in f.message for f in findings), findings
+
+
+def test_a_converted_fileset_with_no_x_y_or_mt_left_is_refused(tmp_path: Path) -> None:
+    """With no X, Y or MT left, a Store records no ploidy (ld-store §7), so an emptied MT
+    fileset's conversion would reach no record while the Store pinned the fileset: refused."""
+    mt = _emptied_mt(tmp_path)
+    inputs = fx.inputs(testdata.panel().pgen, 0, pgen=(testdata.panel().pgen, mt))
+    with pytest.raises(InputError, match=r"mt\.pgen holds MT.*no variant"):
+        build_genotypes(inputs, tmp_path / "built")
+
+
+@pytest.mark.parametrize("swap", ["relabelled MT", "an X drop record"])
+def test_a_y_conversion_for_another_chromosome_fails_validation(
+    one: Path, tmp_path: Path, swap: str
+) -> None:
+    """A Y fileset's conversion must be Y's: relabelled as MT's, or swapped for an X drop
+    record bearing the same digest, it is another chromosome's record (review 538c)."""
+    copy, root, held = private_sidecar_copy(one, tmp_path)
+    conversions = held["variant_filters"]["ploidy"]["conversions"]
+    made = conversions["y.pgen"]
+    assert made["chromosome"] == "Y"
+    if swap == "relabelled MT":
+        made["chromosome"] = "MT"
+    else:
+        conversions["y.pgen"] = {"chromosome": "X", "rule": "x", "dropped": 0,
+                                 "sites_sha256": "0" * 64,
+                                 "samples_sha256": made["samples_sha256"]}
+    root.attrs["genotype_store"] = held
+    findings = opengwasdb.ld.validate(copy)["genotypes.masks"]
+    assert any("y.pgen" in f.message and "chromosome" in f.message for f in findings), findings
+
+
+@pytest.mark.parametrize(
+    ("chrom", "field", "value"),
+    [("Y", "males", None), ("Y", "males", 1), ("MT", "females", None), ("MT", "males", 303)],
+)
+def test_a_mask_s_sex_counts_are_its_samples_by_the_psams(
+    one: Path, tmp_path: Path, chrom: str, field: str, value: Any
+) -> None:
+    """A chromosome's males and females are its mask's, by the psams' SEX (review 538c): Y's
+    386 known males recorded as null or 1, or MT's 302 males and 314 females as 303 or null,
+    fail; null is only for a mask holding a sample of unknown sex."""
+    copy, root, held = private_sidecar_copy(one, tmp_path)
+    counts = {c: (v["males"], v["females"]) for c, v in held["chromosomes"].items()}
+    assert counts["Y"] == (int(ploidy.MALES.sum()), 0)
+    assert counts["MT"] == (302, 314), "MT's mask: the samples with a chrM call, sexes known"
+    held["chromosomes"][chrom][field] = value
+    root.attrs["genotype_store"] = held
+    findings = opengwasdb.ld.validate(copy)["genotypes.masks"]
+    assert any("males" in f.message and f"chromosome {chrom}" in f.message
+               for f in findings), findings

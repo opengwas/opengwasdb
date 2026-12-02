@@ -159,6 +159,23 @@ def ploidy_record(
     return record
 
 
+def require_recorded(held: Mapping[Path, frozenset[str]], kept: list[str], panel: str) -> None:
+    """Refuse a build that reads an X, Y or MT fileset but keeps no X, Y or MT row: such a Store
+    records no ploidy (ld-store §7), so the fileset's conversion would reach no record while the
+    Store pinned the fileset, and validation could not tell it from one never converted (review
+    538c). `held` is each fileset's chromosomes, filtered out or not; `kept` those built."""
+    if any(c in NON_AUTOSOMES for c in kept):
+        return
+    for pgen, names in held.items():
+        mine = [c for c in NON_AUTOSOMES if c in names]
+        if mine:
+            raise InputError(
+                f"panel {panel}: {pgen.name} holds {', '.join(mine)}, and no variant of it "
+                "survived the filters, nor any other X, Y or MT: the Store would record no "
+                "ploidy, and so not the fileset's conversion; build without it"
+            )
+
+
 def conversion_record(pgen: Path) -> Path:
     """Where a Y or MT conversion records itself beside its fileset (`haploid.convert`)."""
     return pgen.with_suffix(CONVERSION_SUFFIX)

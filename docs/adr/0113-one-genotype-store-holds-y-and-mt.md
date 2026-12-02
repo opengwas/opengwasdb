@@ -73,8 +73,16 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    samples its drops were counted over, and its complete-variant rule held. A Y or MT fileset
    converted for other samples and with no Effective Keep beside it is refused, naming it.
    `genotypes.masks` requires a recorded conversion (`variant_filters.ploidy.conversions`) for
-   every fileset holding Y or MT, one of the whole axis included (a Store of Y or MT alone), and
-   holds each such fileset's mask digest to that conversion's `samples_sha256`.
+   every fileset holding X, Y or MT, one of the whole axis included (a Store of Y or MT alone),
+   holds that record to the fileset's own chromosome (a Y fileset's conversion relabelled MT, or
+   an X drop record in its place, is refused), and holds each such fileset's mask digest to
+   the record's `samples_sha256`. What a fileset holds is read from its pinned pvar's CHROM
+   labels (`genotypes.pvar.fileset_chromosomes`, the reader the build's up-front check uses),
+   never from the rows the filters left of it, so an MT fileset whose every variant was
+   filtered out still needs its conversion (review 538c). A Store with no X, Y or MT left
+   records no ploidy (ld-store §7), so a build reading an X, Y or MT fileset whose variants all
+   fail the filters, with no other X, Y or MT kept, is refused: its record would reach no
+   Store while the Store pinned the fileset.
 
 3. **Only Y and MT are read from a mask.** A fileset read for fewer samples than the axis holding
    any other chromosome is refused, judged by every chromosome its pvar names before a call is
@@ -104,6 +112,20 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    fileset, its Effective Keep and the PCs. The PCs regressed out are then always the ones the
    PC Check chose (ADR 0109, D5). A full-axis basis is never judged: it is numpy's QR, bit for
    bit, as in every build before #538.
+
+   **The tolerance, and what it does not decide** (*ruled by the orchestrator*, review round 1
+   of #538c). `RESOLVED` is 10⁻⁶, √FLAT. It refuses a PC that is constant on the mask (its
+   spread under `eps / RESOLVED` ≈ 2.2×10⁻¹⁰ of its size) and a PC that the others and the
+   intercept reproduce to within one part in 10⁶ of the scaled PCs' largest singular value:
+   both leave QR a column whose direction rounding sets. It accepts everything else, and so a
+   real PC whose relative spread on the mask is above about 10⁻⁶ is never refused. Between
+   those scales the rule can be pushed either way by constructed inputs: review 538c refused
+   none of a PC spread by 10⁻¹⁰–10⁻¹² around a constant, and accepted a duplicate PC drawn
+   in increments of 2⁻⁵⁰, whose centring rounding lifted the singular-value ratio to
+   1.26×10⁻⁶. PCs computed from genotypes do not sit at that scale (EUR's ten, on a Y mask of
+   264, are full rank by orders of magnitude), so the rule is kept as it is, not tuned to
+   them. The SVD is the reduced one: no n × n matrix is formed, and a mask of no more samples
+   than live PCs leaves every live PC unresolved.
 
 5. **A sample outside a chromosome's mask is never read as a genotype.** The pgen is read for the
    mask's samples alone, and no value stands in for the others. ogquery's reader refuses, at
@@ -197,5 +219,7 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
   one axis. A package before this one refuses a 0.3.0 Genotype Store.
 - `LDStore.t_far` stays the Store's own (the whole axis's), which clumping uses for the
   autosomes and X; `LDStore.t_far_of(chrom)` is a masked chromosome's.
-- A male heterozygous non-PAR X call is still set missing by the X conversion and refused by the
-  build (36 in EUR, one sample); the owner's ruling on it is pending and this ADR makes no rule.
+- A male heterozygous non-PAR X call is ruled on in ADR 0109 D3 (the owner's clarification of
+  1 December 2026, #548): the conversion drops the site and records it, and the Store carries
+  the record as X's `variant_filters.ploidy.conversions` entry. This ADR adds no rule to it;
+  `genotypes.masks` holds that record to the X fileset as it holds a Y or MT conversion.

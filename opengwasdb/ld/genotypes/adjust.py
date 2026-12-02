@@ -69,8 +69,10 @@ def dependent_pcs(names: list[str], values: npt.NDArray[np.float64]) -> list[str
     found = set(np.flatnonzero(flat).tolist())
     live = np.flatnonzero(~flat)
     if len(live):
-        # Full V: with fewer samples than PCs, the directions past the singular values are null.
-        _, s, vt = np.linalg.svd(centred[:, live] / spread[live])
+        # The reduced SVD, so no n × n U is formed; with fewer samples than PCs, the full one
+        # (its U at most k × k), whose directions past the singular values are null.
+        scaled = centred[:, live] / spread[live]
+        _, s, vt = np.linalg.svd(scaled, full_matrices=len(scaled) < len(live))
         s = np.concatenate([s, np.zeros(len(live) - len(s))])
         null = vt[s <= RESOLVED * s[0]]
         found |= {int(live[j]) for j in np.flatnonzero((np.abs(null) > RESOLVED).any(axis=0))}
