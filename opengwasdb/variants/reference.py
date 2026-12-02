@@ -52,17 +52,27 @@ build's (False) refuses version 2 (`UnsupportedReferenceVersion`). A
 from __future__ import annotations
 
 import gzip
+import hashlib
 import itertools
+import json
 import logging
+import os
+import resource
+import tempfile
+import time
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, TypeVar
+from typing import IO, Any, Literal, TypeVar
 
 from ogquery.cpra_query import parse_cpra
+from ogquery.genome import ByteGenome
 from ogquery.identity import VariantNormalisationError
 
+from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.store_reader.alid import parse_canonical_alid
 from opengwasdb.store_reader.variant_axis import variant_table_path
 from opengwasdb.variants.axis import alid_sort_key
@@ -74,11 +84,13 @@ from opengwasdb.variants.windows import DEFAULT_WINDOW_SIZE_MB, window_key, wind
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "ConversionReport",
     "CPRA_MARKER",
     "REFERENCE_FIRST_MARKER",
     "UnsupportedReferenceVersion",
     "UnmarkedArtifactError",
     "VariantReference",
+    "convert_variant_reference",
     "expected_rsids_by_routed_key",
     "expected_rsids_by_routing",
     "iter_reference_alids",
@@ -436,8 +448,12 @@ def write_variant_reference(
     reoriented: Collection[SourceKey],
     window_size_mb: float = DEFAULT_WINDOW_SIZE_MB,
     cpras: bool = False,
+    plain_list: bool = False,
 ) -> None:
     """Write the artifact the inline two-pass Pass 1 would otherwise recompute.
+
+    With ``cpras`` and ``plain_list`` it writes version 2's plain list instead: `CPRA_MARKER`
+    and one CPRA a line (``source_lookup`` and ``reoriented`` empty; the converter's form).
 
     ``source_lookup`` is exactly the ``(source coord) -> hg38 ALID`` map Pass
     1's lifted union routes by, and ``reoriented`` the source keys its lift
@@ -454,31 +470,306 @@ def write_variant_reference(
     identities already formed from a declared reference; this is not a way to
     upgrade a legacy sorted list whose orientation has been lost.
     """
-    _require_routed(reoriented, source_lookup)
-    keys_by_alid = _source_keys_by_alid(source_lookup)
-    reoriented_by_alid = _source_keys_by_alid(
-        {key: source_lookup[key] for key in reoriented}
-    )
+    out = Path(path)
+    _require_writable(source_lookup, reoriented, cpras, plain_list)
     rsids = rsid_by_alid or {}
     # Ordered before the file is opened, so an ALID that cannot be placed in a
     # window leaves no partial artifact behind.
-    out = Path(path)
     if cpras:
         _require_cpra_artifact(out, alids, rsids)
     ordered = list(_in_windowed_order(alids, window_size_bp(window_size_mb)))
+    header, encode = _row_encoding(source_lookup, reoriented, rsids, cpras, plain_list)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(out, "wt", encoding="utf-8") as handle:
-        handle.write(CPRA_ARTIFACT_HEADER if cpras else ARTIFACT_HEADER)
-        for alid in ordered:
-            handle.write(
-                artifact_line(
-                    alid,
-                    keys_by_alid.get(alid, ()),
-                    rsids.get(alid, ""),
-                    reoriented_by_alid.get(alid, ()),
-                    cpras=cpras,
-                )
+    # No filename and mtime 0 in the gzip header: the same rows give the same bytes, whatever
+    # the file is called, so its digest identifies it.
+    with out.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+        gz.write(header.encode("utf-8"))
+        for batch in itertools.batched(ordered, _ROW_BATCH):
+            gz.write("".join(map(encode, batch)).encode("utf-8"))
+
+
+#: Rows encoded and compressed at a time: a whole-genome axis is never one string.
+_ROW_BATCH = 100_000
+
+
+def _require_writable(
+    source_lookup: Mapping[SourceKey, str], reoriented: Collection[SourceKey],
+    cpras: bool, plain_list: bool,
+) -> None:
+    if not plain_list:
+        _require_routed(reoriented, source_lookup)
+    elif not cpras:
+        raise ValueError("a plain list is version 2's form: pass cpras=True")
+    elif source_lookup or reoriented:
+        raise ValueError("a plain list carries no routing: source_lookup and reoriented are empty")
+
+
+def _row_encoding(
+    source_lookup: Mapping[SourceKey, str], reoriented: Collection[SourceKey],
+    rsids: Mapping[str, str], cpras: bool, plain_list: bool,
+) -> tuple[str, Callable[[str], str]]:
+    """The preamble and the row of each ALID for a format: version 2's plain list (the key
+    alone), or the artifact of version 1 or 2."""
+    if plain_list:
+        return CPRA_MARKER, lambda alid: alid + "\n"
+    keys_by_alid = _source_keys_by_alid(source_lookup)
+    reoriented_by_alid = _source_keys_by_alid({key: source_lookup[key] for key in reoriented})
+    return (CPRA_ARTIFACT_HEADER if cpras else ARTIFACT_HEADER), lambda alid: artifact_line(
+        alid, keys_by_alid.get(alid, ()), rsids.get(alid, ""), reoriented_by_alid.get(alid, ()),
+        cpras=cpras,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ConversionReport:
+    """What `convert_variant_reference` did: every input key is kept, merged or refused.
+
+    ``kept`` counts the distinct CPRAs written; ``respelt`` the keys whose CPRA is spelt
+    otherwise than their version-1 key (REF second, or an indel moved), kept or merged;
+    ``merged`` the keys whose CPRA an earlier key already gave; ``refused`` the keys the
+    normaliser refused, by its status. ``read == kept + merged + sum(refused.values())``.
+    """
+
+    read: int
+    kept: int
+    respelt: int
+    merged: int
+    refused: dict[str, int]
+    per_chromosome: dict[str, int]
+    output: Path
+    dispositions: Path
+    provenance: Path
+
+
+def convert_variant_reference(
+    source: str | Path, output: str | Path, *, byte_genome: str | Path, engine_commit: str
+) -> ConversionReport:
+    """Convert the version-1 Variant Reference ``source`` to a version-2 plain list (#577).
+
+    Each key is spelt as a CPRA on ``byte_genome`` by ogquery's normaliser (`to_cpra`):
+    an indel declares its first allele REF, as version 1 does (`REFERENCE_FIRST_MARKER`),
+    an equal-length key's REF is the genome's base, so a sorted SNV is respelt REF
+    first. A key whose CPRA an earlier key gave is merged, and one the genome refuses is
+    refused; each is written to ``<output>.dispositions.tsv`` with its reason, and none
+    is dropped silently. ``<output>.json`` records the input's and the genome's identity,
+    the counts, the versions, the cost and ``engine_commit``, which the caller supplies (the
+    CLI reads it from `opengwasdb.build.resolve_manifest`, ADR 0045; this layer cannot import
+    the build).
+
+    The list holds `CPRA_MARKER`, then each CPRA in genomic order, and is checked before
+    it is published: it reads back through `read_variant_reference` (``cpras=True``) with
+    the kept count, and passes the build's own axis check (`require_axis_cpras`) against
+    the genome. An existing ``output`` is never overwritten, and a failure leaves none.
+    """
+    started = time.monotonic()
+    src, out, genome_path = Path(source), Path(output), Path(byte_genome)
+    if require_reference_version(src, cpras=False) != 1:
+        raise UnsupportedReferenceVersion(
+            f"variant reference {src} is not version 1: only a reference-first version-1 "
+            f"list ({REFERENCE_FIRST_MARKER.strip()!r} first) converts (#577)"
+        )
+    if not out.name.lower().endswith(".gz"):
+        raise ValueError(f"{out}: the list is gzip, so its name ends in .gz")
+    finals = (out, out.with_name(out.name + ".json"), out.with_name(out.name + ".dispositions.tsv"))
+    for target in finals:
+        if target.exists():
+            raise FileExistsError(f"{target} exists; a conversion never overwrites one")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with ByteGenome.open(genome_path) as genome:
+        spelt = _spell_version_1_keys(src, genome)
+        counts = spelt.counts()
+        staged = _Staged(out.parent)
+        try:
+            _stage_and_publish(src, finals, spelt, counts, genome, genome_path, started, staged,
+                               engine_commit)
+        finally:
+            staged.discard()
+    return ConversionReport(
+        spelt.read, counts["kept"], spelt.respelt, spelt.merged, counts["refused_by_reason"],
+        counts["per_chromosome"], output=finals[0], dispositions=finals[2], provenance=finals[1],
+    )
+
+
+def _stage_and_publish(
+    src: Path, finals: tuple[Path, Path, Path], spelt: _Spelt, counts: dict[str, Any],
+    genome: ByteGenome, genome_path: Path, started: float, staged: _Staged, engine_commit: str,
+) -> None:
+    """Stage the three files, check the list, and publish them together (or none)."""
+    from ogquery.genome import sidecar_path
+
+    out, record_path, ledger = finals
+    staged.listing = staged.stage(".gz")
+    staged.provenance = staged.stage(".json")
+    staged.dispositions = staged.stage(".tsv")
+    staged.dispositions.write_text(
+        "disposition\tkey\tcpra\treason\tother_key\n" + "".join(sorted(spelt.rows)),
+        encoding="utf-8",
+    )
+    if not spelt.first_key:
+        # The ledger is what survives: it says why every row was refused.
+        _publish_staged([(staged.dispositions, ledger)])
+        raise ValueError(
+            f"{src}: every row was refused (or repeated); nothing converts. The reasons are in "
+            f"{ledger}"
+        )
+    write_variant_reference(
+        staged.listing, list(spelt.first_key), {}, reoriented=(), cpras=True, plain_list=True
+    )
+    _check_staged_list(staged.listing, len(spelt.first_key), genome, out)
+    digest = json.loads(sidecar_path(genome_path).read_text())["sequence_digest"]
+    record = _conversion_record(
+        src, out, staged.listing, genome_path, digest, counts, started, engine_commit
+    )
+    staged.provenance.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    # The list last: its presence means the set is complete.
+    _publish_staged(
+        [(staged.provenance, record_path), (staged.dispositions, ledger), (staged.listing, out)]
+    )
+
+
+@dataclass(slots=True)
+class _Spelt:
+    """The keys of a version-1 list as the normaliser spelt them."""
+
+    first_key: dict[str, str]
+    refused: Counter[str]
+    rows: list[str]
+    read: int = 0
+    respelt: int = 0
+    merged: int = 0
+
+    def counts(self) -> dict[str, Any]:
+        """The counts, once, with the invariant that every row read is accounted for."""
+        refused = sum(self.refused.values())
+        if self.read != len(self.first_key) + self.merged + refused:
+            raise RuntimeError(
+                f"{self.read} rows read but {len(self.first_key)} kept + {self.merged} merged "
+                f"+ {refused} refused: a row is unaccounted for"
             )
+        return {
+            "read": self.read, "kept": len(self.first_key), "respelt": self.respelt,
+            "merged": self.merged, "refused": refused,
+            "refused_by_reason": dict(sorted(self.refused.items())),
+            "per_chromosome": dict(Counter(c.split(":", 1)[0] for c in self.first_key)),
+        }
+
+
+class _Staged:
+    """The conversion's files under unique temporary names beside the output, each made
+    inside the caller's try so `discard` removes every one a later failure leaves."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.paths: list[Path] = []
+        self.listing = self.provenance = self.dispositions = directory
+
+    def stage(self, suffix: str) -> Path:
+        handle, name = tempfile.mkstemp(dir=self.directory, prefix=".convert-", suffix=suffix)
+        os.close(handle)
+        self.paths.append(Path(name))
+        return self.paths[-1]
+
+    def discard(self) -> None:
+        for path in self.paths:
+            path.unlink(missing_ok=True)
+
+
+def _publish_staged(pairs: list[tuple[Path, Path]]) -> None:
+    """Link each staged file to its final name, which must not exist (`os.link` refuses a
+    target that appeared meanwhile); if any fails, the names already linked are removed."""
+    linked: list[Path] = []
+    try:
+        for staged, final in pairs:
+            os.link(staged, final)
+            linked.append(final)
+    except BaseException:
+        for final in linked:
+            final.unlink(missing_ok=True)
+        raise
+
+
+def _spell(key: str, genome: ByteGenome) -> tuple[str | None, str]:
+    """``key``'s CPRA on ``genome``, or None and the reason it has none."""
+    from ogquery.cpra import ContigNotHeld, CpraStatus, to_cpra
+
+    chrom, raw_position, first, second = key.split(":")
+    declared: Literal["a1"] | None = "a1" if len(first) != len(second) else None
+    try:
+        result = to_cpra(chrom, int(raw_position), first, second, sequence=genome,
+                         declared_ref=declared)
+    except ContigNotHeld:
+        return None, "contig_not_held"
+    if result.status is not CpraStatus.OK:
+        return None, result.status.value
+    return result.cpra, ""
+
+
+def _spell_version_1_keys(source: Path, genome: ByteGenome) -> _Spelt:
+    """Spell each key of ``source`` as a CPRA: the first key to give a CPRA keeps it, and a
+    repeated key, or one that gives an earlier key's CPRA, is merged and listed."""
+    spelt = _Spelt({}, Counter(), [])
+    merged_keys: set[str] = set()
+    for key in iter_reference_alids(source):
+        spelt.read += 1
+        cpra, reason = _spell(key, genome)
+        if cpra is None:
+            spelt.refused[reason] += 1
+            spelt.rows.append(f"refused\t{key}\t\t{reason}\t\n")
+            continue
+        spelt.respelt += cpra != key
+        earlier = spelt.first_key.get(cpra)
+        if earlier is None:
+            spelt.first_key[cpra] = key
+            continue
+        spelt.merged += 1
+        repeated = earlier == key or key in merged_keys
+        merged_keys.add(key)
+        reason = "duplicate_key" if repeated else "multiple_keys_one_cpra"
+        spelt.rows.append(f"merged\t{key}\t{cpra}\t{reason}\t{earlier}\n")
+    return spelt
+
+
+def _content_sha256(path: Path) -> str:
+    """The SHA-256 of a gzip file's decompressed text, which its header does not touch."""
+    digest = hashlib.sha256()
+    with gzip.open(path, "rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _check_staged_list(staged: Path, kept: int, genome: ByteGenome, out: Path) -> None:
+    """The staged list reads back with every CPRA and passes the build's axis check."""
+    from opengwasdb.variants.cpra import require_axis_cpras
+
+    if sum(1 for _ in iter_reference_alids(staged, cpras=True)) != kept:
+        raise ValueError(f"{out}: the list read back holds a different number of CPRAs")
+    require_axis_cpras(iter_reference_alids(staged, cpras=True), genome=genome, path=out)
+
+
+def _conversion_record(
+    src: Path, out: Path, staged: Path, genome_path: Path, sequence_digest: str,
+    counts: dict[str, Any], started: float, engine_commit: str,
+) -> dict[str, object]:
+    from importlib.metadata import version as package_version
+
+    return {
+        "command": "convert-variant-reference",
+        "input": {"path": str(src), "bytes": src.stat().st_size,
+                  "sha256": compute_file_sha256(src)},
+        "output": {"path": str(out), "bytes": staged.stat().st_size,
+                   "sha256": compute_file_sha256(staged),
+                   "content_sha256": _content_sha256(staged)},
+        "engine_commit": engine_commit,
+        "byte_genome": {"path": str(genome_path), "sequence_digest": sequence_digest},
+        "counts": counts,
+        "versions": {"opengwasdb": package_version("opengwasdb"),
+                     "ogquery": package_version("ogquery")},
+        "converted_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "wall_seconds": round(time.monotonic() - started, 1),
+        "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        "pid": os.getpid(),
+    }
 
 
 def _require_cpra_artifact(path: Path, cpras: Sequence[str], rsids: Mapping[str, str]) -> None:

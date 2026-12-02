@@ -775,6 +775,25 @@ refuses a version-1 input and an undeclared one, SNV-only lists and Store Varian
 of earlier releases included, since their SNV keys are sorted, not REF:ALT; a 0.3
 build refuses version 2 as an unsupported version (§4.1).
 
+`convert-variant-reference SOURCE OUTPUT --byte-genome PATH` converts a version-1
+(reference-first) list to a version-2 plain list: each key is spelt as a CPRA on
+the Byte Genome, declaring an indel's first allele REF as version 1 does and taking
+an equal-length key's REF from the genome, so a sorted SNV is respelt REF first and
+an indel left-aligned. Two keys onto one CPRA merge (a repeated key is a merge, reason `duplicate_key`; two
+spellings, `multiple_keys_one_cpra`) and a key the genome refuses, an off-primary contig
+included (`contig_not_held`), is refused; every row read is kept, merged or refused, and the
+converter checks that before it publishes. Each is listed, with its reason, in `OUTPUT.dispositions.tsv`, and none is
+dropped silently. `OUTPUT.json` records the input and Byte Genome identities, the
+counts (read, kept, respelt, merged, refused by status, per chromosome), the engine
+and ogquery versions, wall time and peak RSS. The list is published only after it
+reads back and passes the axis check below. The list, its `.json` and its dispositions
+are published together or not at all, and an existing file of the three is never
+replaced. The output name MUST end in `.gz`, as the readers open by suffix. An input whose
+rows are all refused fails, and the dispositions are still written beside the would-be
+output.
+It is not a way to recover an orientation a legacy sorted list lost: only a version-1
+file, which declares its indels reference-first, converts.
+
 `extract-variant-reference --byte-genome PATH` writes a version-2 artifact from
 the manifest's sources. Extraction publishes the completed gzip file in one
 replacement after every member has closed. A failed extraction leaves any existing
