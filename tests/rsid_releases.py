@@ -16,12 +16,6 @@ from pathlib import Path
 from opengwasdb.variants.axis import VariantAxis, write_variant_axis
 from opengwasdb.variants.normalise import CanonicalVariant
 
-RELEASE_NAMES = [
-    f"{layout}_{state}"
-    for layout in ("dense", "hybrid", "ragged")
-    for state in ("completed", "observed")
-]
-
 
 def rsid_names(alids: Sequence[str], planted: Sequence[str | None] = ()) -> dict[str, str]:
     """The rsID of each of `alids` (one per row, in row order): row `i` is `rs{1000 + i}`,

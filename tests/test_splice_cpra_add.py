@@ -18,6 +18,7 @@ from tests.cli_output import normalize_cli_output
 from tests.cpra_genome import contig
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
 from tests.pass2_fixtures import write_vcf
+from tests.splice_releases import answer_proof_stood_down
 from tests.test_cpra_completion import write_panel
 from tests.test_cpra_hybrid import _HEADER, _VCF, _row
 
@@ -51,7 +52,20 @@ def _source_record(source: Path, reference: Path, dbsnp: Path, output: Path) -> 
 
 
 @pytest.fixture
-def completed_pair(tmp_path: Path) -> tuple[Path, Path, Path, list[str]]:
+def completed_pair(_seed: Path, tmp_path: Path) -> tuple[Path, Path, Path, list[str]]:
+    """A private copy, at `tmp_path`, of `_seed`'s directory: SOURCE, the Increment, the
+    attestation and the reference pair."""
+    shutil.copytree(_seed, tmp_path, dirs_exist_ok=True)
+    references = ["--byte-genome", str(tmp_path / "genome"),
+                  "--dbsnp", str(tmp_path / "dbsnp" / "table")]
+    return tmp_path / "source", tmp_path / "increment", tmp_path / "source.json", references
+
+
+@pytest.fixture(scope="module")
+def _seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A completed CPRA SOURCE of four Analyses and a completed Increment of one, built
+    once for the module through the Registry's commands."""
+    tmp_path = tmp_path_factory.mktemp("cpra-add")
     genome = primary_genome(tmp_path / "genome")
     dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome)
     panel = write_panel(tmp_path / "ld-panel")
@@ -103,7 +117,9 @@ def completed_pair(tmp_path: Path) -> tuple[Path, Path, Path, list[str]]:
          "--source-record", str(record))
     _cli("complete-hybrid", str(observed_inc), str(increment), *complete,
          "--release-id", "inc-complete", "--increment-of", str(source))
-    return source, increment, record, reference
+    assert (record, reference) == (tmp_path / "source.json", [
+        "--byte-genome", str(genome), "--dbsnp", str(tmp_path / "dbsnp" / "table")])
+    return tmp_path
 
 
 def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
@@ -224,7 +240,18 @@ def test_native_cpra_destination_inside_the_increment_is_refused_before_anything
 def test_native_cpra_splice_restates_admission_for_current_membership(
     completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
 ) -> None:
+    """Each splice restates SOURCE's and the Increment's Admission counts for the
+    Analyses it holds, for a drop, a drop with an add, and a drop of that. The answer
+    proof is stood down: `test_native_cpra_add_writes_signed_overflow_and_proves_both_
+    inputs` proves it, through the write and `--prove-only`."""
     source, increment, record, references = completed_pair
+    with answer_proof_stood_down():
+        _restates_admission(source, increment, record, references, tmp_path)
+
+
+def _restates_admission(
+    source: Path, increment: Path, record: Path, references: list[str], tmp_path: Path,
+) -> None:
     original = release_fingerprint(source), release_fingerprint(increment)
     assert open_release(source).manifest.provenance["admission"]["dropped"]["ref_mismatch"] == 2
     assert open_release(increment).manifest.provenance["admission"]["dropped"]["ref_mismatch"] == 1
@@ -259,8 +286,6 @@ def test_native_cpra_splice_restates_admission_for_current_membership(
             **dict.fromkeys(("base-0", "base-2", "base-3"), {}),
             **({"added": {"ref_mismatch": 1}} if name == "mixed" else {}),
         }
-        proof = json.loads(_cli(*args, "--prove-only"))
-        assert proof["proof"]["answer_proof"]["differences"] == 0
     again = tmp_path / "successive-drop"
     _cli("splice-release", str(tmp_path / "mixed"), str(again), *references, "--drop", "added")
     assert open_release(again).manifest.provenance["admission"]["dropped"]["ref_mismatch"] == 0

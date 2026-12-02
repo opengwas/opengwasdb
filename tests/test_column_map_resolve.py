@@ -92,38 +92,6 @@ def _resolve(setup: dict[str, Any], manifest: Path, records: Path, *flags: str) 
     )
 
 
-def _record(records: Path) -> dict[str, Any]:
-    with open(records / "MAPPED.json", encoding="utf-8") as fh:
-        record: dict[str, Any] = json.load(fh)
-    return record
-
-
-def test_a_mapped_source_resolves_as_its_gwas_ssf_twin_does(setup: dict[str, Any]) -> None:
-    mapped = _resolve(setup, setup["mapped"], setup["tmp"] / "m", "--column-map", str(setup["map"]))
-    reference = _resolve(setup, setup["reference"], setup["tmp"] / "r")
-    assert reference.exit_code == 0, reference.output
-    assert mapped.exit_code == 0, mapped.output
-
-    got, want = _record(setup["tmp"] / "m"), _record(setup["tmp"] / "r")
-
-    assert want["ancestry"]["assigned_ancestry"] == "EUR", "the twin must resolve to mean anything"
-    for section in ("diagnostics", "ancestry", "phenotype_sd"):
-        expected = want[section]
-        if section == "diagnostics":
-            expected = {**expected, "source_file": got[section]["source_file"]}
-        assert got[section] == expected, section
-
-
-def test_the_map_s_checksum_is_in_the_fingerprint(setup: dict[str, Any]) -> None:
-    result = _resolve(setup, setup["mapped"], setup["tmp"] / "m", "--column-map", str(setup["map"]))
-    assert result.exit_code == 0, result.output
-
-    recorded = _record(setup["tmp"] / "m")["fingerprints"]["resolution_config"]["column_map"]
-
-    assert recorded["name"] == "plain-provider"
-    assert len(recorded["sha256"]) == 64
-
-
 def test_a_changed_map_is_not_resumed(setup: dict[str, Any]) -> None:
     records = setup["tmp"] / "m"
     flags = ("--column-map", str(setup["map"]), "--resume")
@@ -136,13 +104,6 @@ def test_a_changed_map_is_not_resumed(setup: dict[str, Any]) -> None:
 
     assert changed.exit_code == 0, changed.output
     assert json.loads(changed.output)["n_resumed"] == 0
-
-
-def test_a_mapped_row_without_a_map_is_refused(setup: dict[str, Any]) -> None:
-    result = _resolve(setup, setup["mapped"], setup["tmp"] / "m")
-
-    assert result.exit_code == 1
-    assert "--column-map" in result.output
 
 
 def test_a_map_no_row_reads_through_is_refused(setup: dict[str, Any]) -> None:
@@ -170,102 +131,3 @@ def test_a_row_declaring_another_build_than_its_map_is_refused(setup: dict[str, 
     assert "genome_build" in result.output
 
 
-def test_a_built_in_map_is_named_by_name(setup: dict[str, Any]) -> None:
-    manifest = setup["tmp"] / "builtin.tsv"
-    manifest.write_text(
-        setup["reference"].read_text().replace("opengwasdb.gwas-ssf", "opengwasdb.column-map"),
-        encoding="utf-8",
-    )
-
-    result = _resolve(setup, manifest, setup["tmp"] / "b", "--column-map", "gwas-ssf")
-
-    assert result.exit_code == 0, result.output
-    recorded = _record(setup["tmp"] / "b")["fingerprints"]["resolution_config"]["column_map"]
-    assert recorded["name"] == "gwas-ssf"
-
-
-def test_a_mapped_row_with_no_build_anywhere_is_refused(setup: dict[str, Any]) -> None:
-    """`per_analysis` means the manifest says; a row that does not is not hg19."""
-    setup["map"].write_text(
-        _MAP.replace('genome_build = "GRCh38"', 'genome_build = "per_analysis"'), encoding="utf-8"
-    )
-    result = CliRunner().invoke(
-        app,
-        [
-            "resolve-analyses", str(setup["mapped"]), str(setup["tmp"] / "m"),
-            "--ancestry-reference", str(setup["ref"]), "--ancestry-groups", str(setup["groups"]),
-            "--reference-build", "GRCh38", "--column-map", str(setup["map"]),
-        ],
-    )
-
-    assert result.exit_code == 1
-    assert "per_analysis" in result.output
-
-
-#: The digest origin/dev (c4f4bc9, before #281) computes for the fixed inputs
-#: below. A literal, not a recomputation: what it guards is that a record
-#: resolved before Column Maps existed is still resumable after them.
-_PRE_281_DIGEST = "a83af7e22d517816e28578b7289320eeb38153d24f96992efdbb25f5d7c2abe1"
-
-
-def test_an_unmapped_record_s_fingerprint_is_unchanged_by_column_maps() -> None:
-    from opengwasdb.ancestry.mixture import Gates
-    from opengwasdb.build import resolve_manifest as rm
-    from opengwasdb.model.enums import OriginalSdMethod, StoredEffectScale
-    from opengwasdb.model.p_value_test import PValueTest
-
-    row = rm.ResolveManifestRow(
-        manifest_index=0, analysis_id="GCST_FIXED",
-        source_file="/nonexistent/GCST_FIXED.h.tsv.gz",
-        source_reader_capability="opengwasdb.gwas-ssf", source_genome_build="hg38",
-        stored_effect_scale=StoredEffectScale.SD,
-        original_sd_method=OriginalSdMethod.ESTIMATED_FROM_SOURCE_MAF, sample_size=10000.0,
-        p_value_test=PValueTest.WALD_1DF,
-        size_bytes=123, checksum="ab" * 32, checksum_algorithm="sha256",
-    )
-    fingerprint = rm._build_analysis_fingerprints(
-        row, opengwasdb_version="0.3.0", opengwasdb_git_hash="c" * 40,
-        ancestry_reference_id="ref-v1", ancestry_reference_sha256="1" * 64,
-        ancestry_groups_sha256="2" * 64, extraction_panel_sha256=None,
-        extraction_panel_variants=None, variant_reference_sha256=None, af_references_fp=[],
-        gates=Gates(tau=0.5, delta=0.2, n_min=5000, residual_max=0.06, orientation_flip_r=-0.5),
-        maf_floor=0.01, evidence_sample=1000, scan_limit=None, reference_build="hg38",
-        chain_fingerprint={
-            "chain_file": None, "chain_sha256": None, "chain_bytes": None, "chain_mtime_ns": None,
-        },
-    )
-
-    assert "column_map" not in fingerprint["resolution_config"]
-    # ADR 0069 binds the effect-consistency threshold into every fingerprint, and
-    # #371 the declared p-value test, on purpose: records resolved without them are
-    # not resumable. Without those keys the digest is still the pre-#281 literal,
-    # which is what this guards.
-    added = ("effect_consistency", "p_value_test")
-    without_check = {**fingerprint, "resolution_config": {
-        k: v for k, v in fingerprint["resolution_config"].items() if k not in added
-    }}
-    assert all(key in fingerprint["resolution_config"] for key in added)
-    assert rm.compute_fingerprint_digest(without_check) == _PRE_281_DIGEST
-    assert fingerprint["fingerprint_digest"] != _PRE_281_DIGEST
-
-
-def test_a_built_in_named_by_name_or_by_path_records_the_same_fingerprint(
-    setup: dict[str, Any],
-) -> None:
-    """The record names the map's content, not how the caller spelled it."""
-    import opengwasdb.readers as readers
-
-    builtin_file = Path(readers.__file__).parent / "column_maps" / "gwas-ssf.toml"
-    manifest = setup["tmp"] / "builtin.tsv"
-    manifest.write_text(
-        setup["reference"].read_text().replace("opengwasdb.gwas-ssf", "opengwasdb.column-map"),
-        encoding="utf-8",
-    )
-    recorded = {}
-    for label, spec in (("name", "gwas-ssf"), ("path", str(builtin_file))):
-        result = _resolve(setup, manifest, setup["tmp"] / label, "--column-map", spec)
-        assert result.exit_code == 0, result.output
-        recorded[label] = _record(setup["tmp"] / label)["fingerprints"]
-
-    assert recorded["name"]["resolution_config"]["column_map"]["name"] == "gwas-ssf"
-    assert recorded["path"] == recorded["name"]

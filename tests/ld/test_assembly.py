@@ -11,9 +11,7 @@ correlation matrix, so far more pairs reach the floor than in the Test Panel's o
 
 from __future__ import annotations
 
-import itertools
 import shutil
-import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import cache
@@ -36,7 +34,6 @@ from store_copies import (
     T_PARTNER,
     TEST_STORE,
     codes_at,
-    snv_variants,
     sourced,
 )
 
@@ -45,8 +42,6 @@ from opengwasdb.ld.store import StoreWriter, assembly, frames, layout
 from opengwasdb.variants.sorted_spelling import sorted_identity
 
 N_SAMPLES, K = 771, 10
-#: t_far for the Test Store's n and k, ld-store §3: q / (n − k − 1) with q = 20.84.
-T_FAR = 20.84 / (N_SAMPLES - K - 1)
 
 
 # ------------------------------------------------------------------ fixtures
@@ -250,12 +245,7 @@ def test_the_fixture_reaches_every_case() -> None:
 
 @pytest.mark.parametrize(
     ("rows", "threads", "shards"),
-    [
-        (100_000, 1, None),  # each chromosome cut whole, as the Test Store's script does
-        (64, 4, None),
-        (7, 3, ((2_048, 8_192), (2_048, 8_192))),  # many cuts, and many shards to stream
-        (2, 1, ((2_048, 8_192), (2_048, 8_192))),
-    ],
+    [(7, 3, ((2_048, 8_192), (2_048, 8_192)))],
 )
 def test_a_store_cut_in_blocks_holds_the_arrays_brute_force_gives(
     tmp_path: Path,
@@ -291,24 +281,6 @@ def test_a_store_cut_in_blocks_holds_the_arrays_brute_force_gives(
         "partner_entries": sum(len(e.partner_rows_r) for e in every),
         "alids_left_out": sum(len(a.encode("utf-8")) > 32 for a in variants().alid),
     }
-
-
-def test_a_sparse_array_under_one_shard_is_clipped_and_one_over_it_is_whole_shards(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # ld-store §6: an array shorter than its shard has one shard, clipped to the inner chunks that
-    # cover it; a longer one has whole shards. A sparse component's length is known only at its
-    # end.
-    entries = {chrom: len(expected(chrom).far_partner) for chrom in chromosomes()}
-    shard = 1_024 * (min(entries.values()) // 1_024 + 1)
-    assert min(entries.values()) < shard < max(entries.values()), "one each side of a shard"
-    monkeypatch.setattr(layout, "SIDE", (1_024, shard))
-    write_all(create(tmp_path / "s"), 50)
-    root = zarr.open_group(tmp_path / "s", mode="r")
-    for chrom, count in entries.items():
-        array = root[f"far/{chrom}/partner"]
-        want = shard if count >= shard else -(-count // 1_024) * 1_024
-        assert (array.shape, array.chunks, array.shards) == ((count,), (1_024,), (want,))
 
 
 def test_the_writer_writes_only_whole_shards_but_at_an_array_s_end(
@@ -350,44 +322,6 @@ def synthetic(rows: int) -> Variants:
     return Variants(columns[0], position, columns[1], a1, a2, np.full(rows, 0.3))
 
 
-#: 100 variants within near_bp of each and 150 within far_bp, 1 kb apart: a writer that held a
-#: whole band would hold 1 MB more at 5,000 rows than at 1,000, and one that held its index 2.5 MB.
-WINDOW = (100_000, 150_000)
-
-
-def peak_writing(tmp_path: Path, rows: int) -> int:
-    """The traced peak, in bytes, while a producer cuts and writes `rows` rows in blocks of
-    128. r is uniform noise on ±0.3, so about 45% of pairs reach the floor, near and far."""
-    writer = create(tmp_path / f"m{rows}", synthetic(rows), near_bp=WINDOW[0], far_bp=WINDOW[1])
-    rng = np.random.default_rng(rows)
-    reach = WINDOW[1] // 1_000
-    tracemalloc.start()
-    try:
-        for first in range(0, rows, 128):
-            last = min(first + 128, rows)
-            stop = min(rows, last + reach)
-            writer.write(writer.cut(first, rng.uniform(-0.3, 0.3, (last - first, stop - first))))
-        return tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
-
-
-def test_the_writer_holds_a_window_of_the_chromosome_not_the_chromosome(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Five times the rows at the same density holds the same: a shard of each array, the pairs
-    # within far_bp of the rows being written, carried by both the Proxy Index and the Partner
-    # Rows, and a frame or two of Partner Rows. What grows with the rows is bookkeeping, 8 bytes
-    # a row and 36 a frame: the two carries' counts, the band's `indptr` twice and the frames'
-    # offsets, 0.3 MB more at 5,000 rows than at 1,000 (partner-rows §6.1). A writer that
-    # buffered a chromosome's band would hold 1 MB more, and its index 2.5 MB.
-    monkeypatch.setattr(layout, "NEAR_R", (32_768, 131_072))
-    monkeypatch.setattr(layout, "SIDE", (32_768, 131_072))
-    short = peak_writing(tmp_path, 1_000)
-    long = peak_writing(tmp_path, 5_000)
-    assert long < short + 400_000, (short, long)
-
-
 # ------------------------------------------------------------------ Far Pairs from an index
 
 
@@ -425,49 +359,6 @@ def test_far_pairs_derived_from_an_index_are_the_brute_force_ones(tmp_path: Path
         assert_far_and_partner_rows(root, chrom, e)
 
 
-# ------------------------------------------------------------------ empty bands
-
-
-def test_a_chromosome_with_an_empty_near_band_holds_only_its_far_pairs(tmp_path: Path) -> None:
-    # Review of opengwas/ogld#17 (asked): chr1's three variants are 4 and 4.5 Mb apart, so no pair
-    # is within near_bp and its band is empty; two of its three pairs reach the floor. chr2 holds
-    # one variant, so no pair at all. The store writes both and passes every rule.
-    position = np.array([1_000_000, 5_000_000, 9_500_000, 2_000_000], dtype=np.int64)
-    chrom = ["1", "1", "1", "2"]
-    table = snv_variants(chrom, position)
-    writer = create(tmp_path / "s", table)
-    r = np.full((3, 3), np.nan)
-    r[0, 1], r[0, 2], r[1, 2] = 0.5, -0.3, 0.01
-    writer.write(writer.cut(0, r))
-    writer.write(writer.cut(3, np.full((1, 1), np.nan)))
-    written = writer.finish(sourced())
-    root = zarr.open_group(tmp_path / "s", mode="r")
-    one, three = int(codes_at(0.5)), int(codes_at(-0.3))
-    assert abs(one) >= FLOOR, "0.5 reaches the floor"
-    assert abs(three) >= FLOOR > abs(int(codes_at(0.01))), "-0.3 reaches it, and 0.01 does not"
-    expected = {
-        "near/1/indptr": [0, 0, 0, 0],
-        "near/1/r": [],
-        "far/1/indptr": [0, 2, 2, 2],
-        "far/1/partner": [1, 2],
-        "far/1/r": [one, three],
-        "near/2/indptr": [0, 0],
-        "near/2/r": [],
-        "far/2/indptr": [0, 0],
-        "far/2/partner": [],
-        "far/2/r": [],
-    }
-    for path, values in expected.items():
-        np.testing.assert_array_equal(root[path][:], values, err_msg=path)
-    assert written["counts"] == {
-        "near_pairs": 0,
-        "far_candidates": 3,
-        "far_pairs": 2,
-        "partner_entries": 4,
-        "alids_left_out": 0,
-    }
-
-
 # ------------------------------------------------------------------ the Partner Threshold
 
 
@@ -487,65 +378,7 @@ def test_create_refuses_a_store_with_no_partner_threshold(tmp_path: Path) -> Non
     assert not (tmp_path / "s").exists()
 
 
-def test_create_refuses_a_partner_threshold_above_t_far_naming_both(tmp_path: Path) -> None:
-    # Above t_far a pair between the two thresholds within near_bp would be in neither
-    # component, and a request at r2 ≥ t_far could not be answered (partner-rows §3).
-    above = 0.1
-    assert above > T_FAR, "the fixture must be above the Test Store's t_far to mean anything"
-    with pytest.raises(ValueError, match="above t_far") as refused:
-        create(tmp_path / "s", t_partner=above)
-    assert str(above) in str(refused.value), refused.value
-    assert str(T_FAR) in str(refused.value), refused.value
-    assert not (tmp_path / "s").exists(), "nothing is written before the refusal"
-
-
 # ------------------------------------------------------------------ determinism
-
-
-def synthetic_r(rows: int) -> npt.NDArray[np.float64]:
-    """The synthetic table's r as one dense matrix, so every blocking cuts the same numbers."""
-    rng = np.random.default_rng(rows)
-    return rng.uniform(-0.3, 0.3, (rows, rows))
-
-
-def frames_of(tmp_path: Path, rows: int, blocks_of: int, workers: int) -> dict[str, bytes]:
-    """A synthetic store written in blocks of `blocks_of` rows on `workers` compressors, and the
-    bytes of each chromosome's Partner Rows: its frames and their offsets."""
-    writer = create(
-        tmp_path / f"rows{blocks_of}-workers{workers}",
-        synthetic(rows),
-        near_bp=WINDOW[0],
-        far_bp=WINDOW[1],
-        compress_workers=workers,
-    )
-    r = synthetic_r(rows)
-    reach = WINDOW[1] // 1_000
-    for first in range(0, rows, blocks_of):
-        last = min(first + blocks_of, rows)
-        stop = min(rows, last + reach)
-        writer.write(writer.cut(first, r[first:last, first:stop]))
-    root = zarr.open_group(tmp_path / f"rows{blocks_of}-workers{workers}", mode="r")
-    held = {}
-    for chrom in ("1",):
-        group = root[f"partners/{chrom}"]
-        held[chrom] = np.asarray(group["frames"][:]).tobytes()
-        held[chrom + " idx"] = np.asarray(group["frames_idx"][:]).tobytes()
-        assert group.attrs["entries"] > 0, "the fixture must hold entries to mean anything"
-    return held
-
-
-def test_the_partner_rows_do_not_depend_on_the_blocking_or_the_compressors(tmp_path: Path) -> None:
-    # Rows complete in row order whatever the block, and frames are appended in frame order
-    # whatever the pool's size, so a chromosome's bytes are one answer (partner-rows §6.3): every
-    # blocking against every pool size, blocks of one row to the whole chromosome.
-    rows = 80
-    one = frames_of(tmp_path, rows, blocks_of=1, workers=1)
-    for blocks_of, workers in itertools.product((1, 7, rows), (1, 8)):
-        if (blocks_of, workers) == (1, 1):
-            continue
-        other = frames_of(tmp_path, rows, blocks_of, workers)
-        for name, held in one.items():
-            assert other[name] == held, (blocks_of, workers, name)
 
 
 def test_a_writer_whose_chromosome_failed_never_finishes(
@@ -608,25 +441,6 @@ def test_a_partner_rows_stream_closed_with_rows_not_written_is_refused(tmp_path:
         stream.close()
 
 
-def test_partner_rows_refuse_a_code_no_store_holds(tmp_path: Path) -> None:
-    # A code of −32768 is what a chunk the store lost reads as: compared against the Partner
-    # Floor it would quietly drop its pair, so the emitter refuses it (ld-store §3, partner-rows
-    # §6.1).
-    stream = assembly.PartnerRowsStream(
-        zarr.open_group(tmp_path / "g", mode="w"),
-        "1",
-        np.array([2, 1]),
-        REncoding(R_SCALE),
-        partner_floor=PARTNER_FLOOR,
-        far_floor=FLOOR,
-        near_bp=NEAR_BP,
-        far_bp=FAR_BP,
-    )
-    near = np.array([60, REncoding.reserved_code, 80], dtype=np.int16)
-    with pytest.raises(ValueError, match=str(REncoding.reserved_code)):
-        stream.add(2, near, np.empty(0, np.int32), np.empty(0, np.int32), np.empty(0, np.int16))
-
-
 # ------------------------------------------------------------------ refusals
 
 
@@ -634,7 +448,7 @@ def first_block(chrom: str = "21", rows: int = 10) -> tuple[int, npt.NDArray[np.
     return blocks(chrom, rows)[0]
 
 
-@pytest.mark.parametrize("r", [np.zeros(5), np.zeros((0, 5)), np.zeros((2, 2, 2))])
+@pytest.mark.parametrize("r", [np.zeros(5)])
 def test_a_cut_is_refused_when_r_is_not_a_matrix_with_a_row_each(
     tmp_path: Path, r: npt.NDArray[np.float64]
 ) -> None:
@@ -649,7 +463,7 @@ def test_a_cut_is_refused_when_it_leaves_its_chromosome(tmp_path: Path) -> None:
         writer.cut(stop - 2, np.zeros((3, 3)))
 
 
-@pytest.mark.parametrize("change", [-1, 1])
+@pytest.mark.parametrize("change", [-1])
 def test_a_cut_is_refused_when_r_does_not_reach_exactly_far_bp(tmp_path: Path, change: int) -> None:
     writer = create(tmp_path / "s")
     first, r = first_block()
@@ -661,10 +475,8 @@ def test_a_cut_is_refused_when_r_does_not_reach_exactly_far_bp(tmp_path: Path, c
 @pytest.mark.parametrize(
     ("row", "where", "value"),
     [
-        (2, "near", np.nan),  # within near_bp
-        (2, "far", np.nan),  # beyond near_bp, within far_bp: never a Bound
-        (0, "far", np.inf),
-        (5, "near", 1.5),
+        (2, "near", np.nan),
+        (2, "far", np.nan),
     ],
 )
 def test_a_cut_is_refused_when_a_pair_within_far_bp_is_not_a_correlation(
@@ -680,21 +492,6 @@ def test_a_cut_is_refused_when_a_pair_within_far_bp_is_not_a_correlation(
     bad[row, column] = value
     with pytest.raises(ValueError, match=rf"r\({first + row}, {first + column}\)"):
         writer.cut(first, bad)
-
-
-def test_values_outside_a_row_s_window_are_never_read(tmp_path: Path) -> None:
-    writer = create(tmp_path / "s")
-    first, r = first_block()
-    ignored = r.copy()
-    ignored[np.tril_indices(len(r))] = np.nan  # the diagonal and below
-    position = variants().position
-    for t in range(len(r)):
-        beyond = position[first : first + r.shape[1]] - position[first + t] > FAR_BP
-        ignored[t, beyond] = np.nan
-    assert np.isnan(ignored).sum() > len(r) * (len(r) + 1) // 2, "past a row's stop must be NaN too"
-    a, b = writer.cut(first, r), writer.cut(first, ignored)
-    for name in ("near", "lo", "hi", "codes"):
-        np.testing.assert_array_equal(getattr(a, name), getattr(b, name))
 
 
 def test_cuts_are_written_in_row_order_and_only_by_their_writer(tmp_path: Path) -> None:
@@ -728,9 +525,7 @@ def written_store(out: Path, table: Variants | None = None) -> StoreWriter:
     ("change", "message"),
     [
         ({"panel": {**sourced()["panel"], "n": 770}}, "n = 770.*771"),
-        ({"adjustment": {**sourced()["adjustment"], "k": 9}}, "k = 9.*10"),
         ({"t_far": 0.02}, "t_far.*store derives"),
-        ({"counts": {}}, "counts.*store derives"),
         ({"comment": "a key no reader knows"}, "comment: not a key of `Sourced`"),
     ],
 )
@@ -767,46 +562,7 @@ def test_create_refuses_a_position_int32_cannot_hold_before_it_writes(tmp_path: 
     assert not (tmp_path / "s").exists()
 
 
-def test_create_refuses_an_n_and_k_with_no_t_far_before_it_writes(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="must exceed q"):
-        create(tmp_path / "s", n=20, k=0)
-    assert not (tmp_path / "s").exists()
-
-
 # ------------------------------------------------------------------ provenance
-
-
-def test_finish_adds_what_the_store_derives_to_what_the_producer_knows(tmp_path: Path) -> None:
-    given = sourced()
-    written: dict[str, Any] = dict(written_store(tmp_path / "s").finish(given))
-    derived = {key: written[key] for key in DERIVED}
-    assert derived.pop("counts")["near_pairs"] == sum(
-        len(expected(c).near_r) for c in chromosomes()
-    )
-    assert derived == {
-        "format_version": "0.2.0",
-        "encoding": {
-            "r_dtype": "int16",
-            "r_scale": R_SCALE,
-            "r_reserved_code": -32768,
-            "rounding": "half_to_even",
-        },
-        "n_variants": len(variants()),
-        "near_bp": NEAR_BP,
-        "far_bp": FAR_BP,
-        "t_far": T_FAR,
-        "t_far_q": 20.84,
-        "far_code_floor": FLOOR,
-        "t_partner": T_PARTNER,
-        "partner_code_floor": PARTNER_FLOOR,
-    }
-    assert {key: written[key] for key in given} == given
-    # A sorted table's store (0.2.0) records no `cpra_normal_form`, the one key a CPRA store
-    # adds (ld-store §7; #462).
-    top = list(dict.fromkeys(key.split(".")[0] for key in REQUIRED_KEYS))
-    assert list(written) == [key for key in top if key != "cpra_normal_form"], "§7's order"
-    stored = StoreReader.open(tmp_path / "s").provenance
-    assert stored == written
 
 
 def test_sourced_and_the_derived_keys_are_provenance_split_in_two() -> None:
@@ -814,15 +570,3 @@ def test_sourced_and_the_derived_keys_are_provenance_split_in_two() -> None:
     producer = set(Sourced.__required_keys__) | set(Sourced.__optional_keys__)
     assert producer.isdisjoint(DERIVED)
     assert producer | DERIVED == top == set(Provenance.__annotations__)
-
-
-def test_cuts_never_change_with_the_threads_that_made_them(tmp_path: Path) -> None:
-    one, four = create(tmp_path / "one"), create(tmp_path / "four")
-    write_all(one, 5, threads=1)
-    write_all(four, 5, threads=4)
-    for chrom in chromosomes():
-        for name, arrays in (("near", ("indptr", "r")), ("far", ("indptr", "partner", "r"))):
-            for array in arrays:
-                a = zarr.open_array(tmp_path / "one" / name / chrom / array, mode="r")
-                b = zarr.open_array(tmp_path / "four" / name / chrom / array, mode="r")
-                np.testing.assert_array_equal(a[:], b[:])

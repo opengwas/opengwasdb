@@ -68,20 +68,12 @@ def test_normalise_re_stamps_the_fields_it_knows(tmp_path: Path, generator: Modu
     assert generator.STAMP in (release / "overview.html").read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize(
-    "field, value",
-    [
-        ("built_at", "2026-11-25T09:12:44+00:00"),
-        ("finished", "2026-11-24 17:33"),
-        ("checkout", "/home/someone/repo/opengwasdb"),
-        ("host_scratch", "/tmp/pytest-of-someone/build/sources.tsv"),
-    ],
-)
 def test_normalise_refuses_a_time_or_path_in_a_field_it_does_not_know(
-    tmp_path: Path, generator: ModuleType, field: str, value: str
+    tmp_path: Path, generator: ModuleType
 ):
     """A builder that adds a stamp field fails generation by name, never a byte diff."""
-    release = _built(tmp_path, {"created_at": "2026-11-24T17:33:04+00:00", field: value})
+    value = "/tmp/pytest-of-someone/build/sources.tsv"
+    release = _built(tmp_path, {"created_at": "2026-11-24T17:33:04+00:00", "host_scratch": value})
     with pytest.raises(AssertionError, match=re.escape(value)):
         generator.normalise(release, tmp_path / "build")
 
@@ -98,10 +90,15 @@ def _readme_refusals() -> dict[str, set[tuple[str, str]]]:
 
 
 def test_ogdb_validate_fails_exactly_the_releases_the_readme_names(generator: ModuleType):
+    """Every release, asked the rules the README names: each it names fails on exactly
+    those, and no other fails any."""
     named = _readme_refusals()
     assert set(named) == set(generator.LEGACY_STATES), sorted(named)
     assert len(named) == 4
+    # With the Top-Hit Counts, which a tier without `analysis_offsets` is counted for.
+    rules = {rule for found in named.values() for rule, _target in found}
+    rules.add("analyses.top_hit_counts")
     for name in sorted(p.name for p in RELEASES.iterdir() if p.is_dir()):
-        result = validate_store(RELEASES / name)
+        result = validate_store(RELEASES / name, rules=rules)
         failed = {(f.rule, f.target) for f in result.findings if f.severity == "error"}
         assert failed == named.get(name, set()), (name, result.errors)

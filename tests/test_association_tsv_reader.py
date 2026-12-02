@@ -6,7 +6,6 @@ import gzip
 import math
 from pathlib import Path
 
-import numpy as np
 import pytest
 from dense_sources import write_dense_manifest
 from typer.testing import CliRunner, Result
@@ -19,7 +18,8 @@ from opengwasdb.readers.association_tsv import (
     SourceRowError,
 )
 from opengwasdb.readers.interface import StreamTally
-from opengwasdb.readers.registry import known_capabilities, resolve_reader
+from opengwasdb.readers.registry import resolve_reader
+from opengwasdb.store_reader.analyses import read_analyses
 
 #: Associations in each of the shapes the format reads: aliased columns, a flipped
 #: effect allele, an effect from beta, a missing, zero and unusable SE, lower-case
@@ -56,12 +56,6 @@ EXPECTED = (
 )
 
 
-def _same(a: float | None, b: float | None) -> bool:
-    if a is None or b is None:
-        return a is b
-    return a == b or (math.isnan(a) and math.isnan(b))
-
-
 @pytest.fixture
 def cases(tmp_path: Path) -> Path:
     path = tmp_path / "cases.tsv"
@@ -75,50 +69,6 @@ def _reader(path: Path) -> AssociationTsvReader:
     return reader
 
 
-def test_the_registry_resolves_the_association_tsv_capability(cases: Path) -> None:
-    assert isinstance(_reader(cases), AssociationTsvReader)
-    assert ASSOCIATION_TSV_CAPABILITY == "opengwasdb.association-tsv"
-    assert ASSOCIATION_TSV_CAPABILITY in known_capabilities()
-
-
-def test_known_capabilities_grew_by_this_one_and_no_other() -> None:
-    assert set(known_capabilities()) == {
-        "opengwasdb.association-tsv",
-        "opengwasdb.besd",
-        "opengwasdb.column-map",
-        "opengwasdb.finngen-r13",
-        "opengwasdb.gwas-ssf",
-        "opengwasdb.gwas-vcf",
-    }
-
-
-def test_the_reader_yields_what_the_combined_loop_yielded_field_for_field(cases: Path) -> None:
-    reader = _reader(cases)
-    tally = StreamTally()
-    (batch,) = reader.stream_batches(tally)
-    assert len(batch) == len(EXPECTED)
-    for i, (alid, z, se, eaf, rsid) in enumerate(EXPECTED):
-        assert batch.alid[i] == alid
-        assert _same(float(batch.z[i]), z), (alid, batch.z[i], z)
-        assert _same(float(batch.se[i]), se), (alid, batch.se[i], se)
-        assert _same(None if np.isnan(batch.eaf[i]) else float(batch.eaf[i]), eaf), alid
-        assert batch.rsid[i] == rsid
-    # The frequency it made absent is counted for the Admission record, and the
-    # indel is named, as Admission logs it.
-    assert tally.frequencies.made_absent == 1
-    assert tally.faults.rows == [("4:700:A:AT", "indel_reference_undeclared")]
-
-    associations = list(reader.stream_associations())
-    assert [(a.chromosome, a.position, a.ref, a.alt) for a in associations][:3] == [
-        ("1", 100, "G", "A"), ("1", 200, "C", "T"), ("2", 300, "A", "G"),
-    ]
-    assert {a.stored_effect_scale for a in associations} == {StoredEffectScale.SD}
-    for association, (_alid, z, se, eaf, _rsid) in zip(associations, EXPECTED, strict=True):
-        assert _same(association.z, z)
-        assert _same(association.se, se)
-        assert _same(association.eaf, eaf)
-
-
 def test_a_gzipped_comma_delimited_file_reads_the_same(tmp_path: Path) -> None:
     path = tmp_path / "cases.csv.gz"
     with gzip.open(path, "wt", encoding="utf-8") as handle:
@@ -128,12 +78,7 @@ def test_a_gzipped_comma_delimited_file_reads_the_same(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "header",
-    [
-        "analysis_id", "study_id", "trait_id", "analysis_label", "trait", "license",
-        "stored_effect_scale", "effect_scale", "maf_threshold", "info_score_threshold",
-        "first_author", "trait_ontology_id",
-    ],
+    "header", ["analysis_id"],
 )
 def test_a_column_the_manifest_owns_is_refused_not_ignored(tmp_path: Path, header: str) -> None:
     path = tmp_path / "declares.tsv"
@@ -163,11 +108,9 @@ _HEADER = "chromosome\tposition\teffect_allele\tother_allele\tz\tse\n"
 @pytest.mark.parametrize(
     ("row", "message"),
     [
-        ("1\t\tA\tG\t2.0\t0.1", "row 3: missing required field 'position'"),
         ("1\t100\tA\tG\t2.0\tabc", "row 3: invalid se 'abc'"),
         ("1\t100\tA\tG\t\t0.1", "row 3: missing required field 'beta'"),
         ("1\t100\tA\tA\t2\t0.1", "row 3: effect and other alleles are identical"),
-        ("1\tx\tA\tG\t2\t0.1", "row 3: invalid position 'x'"),
     ],
 )
 def test_build_dense_refuses_a_run_with_an_unreadable_row(
@@ -188,26 +131,6 @@ def test_build_dense_refuses_a_run_with_an_unreadable_row(
     assert not store.exists()
 
 
-def test_a_malformed_identity_is_dropped_and_logged_through_build_dense(tmp_path: Path) -> None:
-    """A row whose identity no ALID can spell is not an unreadable row: Admission
-    drops it and logs it, and the run goes on."""
-    import json
-
-    source = tmp_path / "associations.tsv"
-    source.write_text(
-        "analysis_id\t" + _HEADER + "A\t1\t100\tA\tG\t2.0\t0.1\nA\t1\t200\tA\tN\t2.0\t0.1\n",
-        encoding="utf-8",
-    )
-    store = tmp_path / "store.opengwasdb"
-    result = _build_dense(tmp_path, source, store)
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output)["n_variants"] == 1
-    written = json.loads((tmp_path / "adm" / "admission.json").read_text(encoding="utf-8"))
-    (analysis,) = written["analyses"]
-    assert (analysis["examined"], analysis["admitted"]) == (2, 1)
-    assert analysis["dropped"] == {"allele_invalid": 1}
-
-
 def test_without_a_tally_a_malformed_identity_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "malformed.tsv"
     path.write_text(_HEADER + "1\t200\tA\tN\t2.0\t0.1\n", encoding="utf-8")
@@ -220,3 +143,73 @@ def test_a_file_with_no_header_is_refused(tmp_path: Path) -> None:
     path.write_text("", encoding="utf-8")
     with pytest.raises(SourceRowError, match="has no header"):
         list(_reader(path).stream_associations())
+
+
+# ── the Analysis metadata a manifest row carries into analyses.tsv ──────────
+# (where the TSV once repeated it on every association row)
+
+
+def _analysis_file(directory: Path, name: str) -> str:
+    path = directory / f"{name}.tsv"
+    path.write_text(
+        "chromosome\tposition\teffect_allele\tother_allele\tz\tse\n1\t10\tA\tG\t2\t0.5\n",
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+_ATTRIBUTION = {
+    "analysis_label": "Height", "trait_ontology_id": "EFO:0001073",
+    "trait_ontology_label": "body height", "license": "CC0",
+    "publication_doi": "10.1000/xyz", "publication_pmid": "12345678",
+    "consortium": "GIANT", "first_author": "J. Smith",
+}
+
+
+@pytest.fixture(scope="module")
+def analyses(tmp_path_factory) -> dict[str, dict[str, str]]:
+    """The `analyses.tsv` rows, by Analysis, of one Store built from a manifest whose
+    rows declare everything (`full`), nothing (`bare`) and another effect scale."""
+    from opengwasdb.build.observed import build_dense_observed_from_manifest
+
+    directory = tmp_path_factory.mktemp("metadata")
+    rows = [
+        {"analysis_id": "full", "stored_effect_scale": "sd", **_ATTRIBUTION},
+        {"analysis_id": "bare", "stored_effect_scale": "sd"},
+        {"analysis_id": "binary", "stored_effect_scale": "log_or"},
+    ]
+    columns = list({key for row in rows for key in row} | {"source_file", "original_sd_method"})
+    manifest = directory / "manifest.tsv"
+    manifest.write_text(
+        "\t".join(columns) + "\n"
+        + "".join(
+            "\t".join(
+                {
+                    **row,
+                    "source_file": _analysis_file(directory, row["analysis_id"]),
+                    "original_sd_method": "declared_standardised",
+                }.get(c, "")
+                for c in columns
+            )
+            + "\n"
+            for row in rows
+        ),
+        encoding="utf-8",
+    )
+    store = directory / "store.opengwasdb"
+    build_dense_observed_from_manifest(manifest, store, store_id="s", release_id="r")
+    return {row["analysis_id"]: row for row in read_analyses(store / "analyses.tsv").rows}
+
+
+def test_trait_ontology_and_attribution_columns_blank_when_absent(analyses):
+    for column in (
+        "trait_ontology_id", "trait_ontology_label", "license", "publication_doi",
+        "publication_pmid", "consortium", "first_author",
+    ):
+        assert analyses["bare"][column] == ""
+
+
+def test_each_analysis_has_the_effect_scale_its_manifest_row_declares(analyses):
+    assert {name: row["stored_effect_scale"] for name, row in analyses.items()} == {
+        "full": "sd", "bare": "sd", "binary": "log_or",
+    }

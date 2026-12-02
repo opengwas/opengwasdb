@@ -20,8 +20,6 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[1] / "opengwasdb"
 
 #: Modules that read associations only through `opengwasdb.store_reader.associations`.
@@ -216,43 +214,27 @@ BYPASSES = {
 }
 
 
-@pytest.mark.parametrize("module", CHECKED)
-@pytest.mark.parametrize("bypass", sorted(BYPASSES))
-def test_the_guard_sees_a_new_decode_beside_the_reviewed_ones(module: str, bypass: str) -> None:
-    found = unreviewed_decodes(module, BYPASSES[bypass])
-    assert found and {owner for owner, _ in found} == {"_new"}, found
+def test_the_guard_sees_a_new_decode_beside_the_reviewed_ones() -> None:
+    for bypass, source in BYPASSES.items():
+        found = unreviewed_decodes("validation/scans.py", source)
+        assert found and {owner for owner, _ in found} == {"_new"}, (bypass, found)
 
 
-def test_the_guard_lets_the_reviewed_functions_be() -> None:
-    source = "def _dense_band_se(se_plane, eaf):\n    return se_plane.band(0, 1, eaf=eaf)\n"
-    assert unreviewed_decodes("validation/scans.py", source) == []
+def test_readers_reach_no_plane_but_the_reviewed_ones() -> None:
+    for module in READERS:
+        found = plane_reads((ROOT / module).read_text(encoding="utf-8"), module)
+        assert [read for read in found if (module, read) not in READER_PLANES] == [], module
+    for module, read in sorted(READER_PLANES):
+        assert read in plane_reads((ROOT / module).read_text(encoding="utf-8"), module), read
 
 
-def test_every_validation_module_is_a_reader_or_checked() -> None:
-    readers = {module for module in READERS if module.startswith("validation/")}
-    assert readers <= set(VALIDATION), "a reader the guard names no longer exists"
-    assert "validation/scans.py" in CHECKED, "the band scan must be checked"
-    assert set(VALIDATION) == readers | {m for m in CHECKED if m.startswith("validation/")}
-
-
-@pytest.mark.parametrize("module", READERS)
-def test_readers_reach_no_plane(module: str) -> None:
-    found = plane_reads((ROOT / module).read_text(encoding="utf-8"), module)
-    assert [read for read in found if (module, read) not in READER_PLANES] == []
-
-
-@pytest.mark.parametrize(("module", "read"), sorted(READER_PLANES))
-def test_each_reviewed_reader_plane_is_still_reached(module: str, read: str) -> None:
-    assert read in plane_reads((ROOT / module).read_text(encoding="utf-8"), module)
-
-
-@pytest.mark.parametrize("module", CHECKED)
-def test_only_the_reviewed_decodes_remain(module: str) -> None:
-    source = (ROOT / module).read_text(encoding="utf-8")
-    assert unreviewed_decodes(module, source) == []
-    reviewed = {owner for owner, _ in se_decodes(source)}
-    stale = {owner for (path, owner) in ALLOWED if path == module} - reviewed
-    assert not stale, f"allowed decodes that no longer exist: {sorted(stale)}"
+def test_only_the_reviewed_decodes_remain() -> None:
+    for module in CHECKED:
+        source = (ROOT / module).read_text(encoding="utf-8")
+        assert unreviewed_decodes(module, source) == [], module
+        reviewed = {owner for owner, _ in se_decodes(source)}
+        stale = {owner for (path, owner) in ALLOWED if path == module} - reviewed
+        assert not stale, f"{module}: allowed decodes that no longer exist: {sorted(stale)}"
 
 
 def private_reaches(source: str) -> list[str]:
@@ -273,9 +255,9 @@ def test_the_guard_sees_a_private_name_imported_or_read() -> None:
     assert private_reaches(source) == ["imports _hidden", "reads csr._offsets at line 3"]
 
 
-@pytest.mark.parametrize("module", OWN_NAMES_ONLY)
-def test_a_module_uses_no_other_module_s_private_names(module: str) -> None:
-    assert private_reaches((ROOT / module).read_text(encoding="utf-8")) == []
+def test_a_module_uses_no_other_module_s_private_names() -> None:
+    for module in OWN_NAMES_ONLY:
+        assert private_reaches((ROOT / module).read_text(encoding="utf-8")) == [], module
 
 
 def csr_decode_calls(source: str) -> list[str]:

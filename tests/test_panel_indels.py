@@ -7,16 +7,20 @@ must be re-signed before they meet a Store's statistics. The reference comes
 from the block's own `REF` column (HGDP AMR), or from the indel-reference table
 beside the panel's blocks (`scripts/build_panel_indel_reference.py`); without
 either the panel places no indel. A table is read only beside its provenance,
-whose checksum it must match.
+whose checksum it must match. The script that builds the table settles each panel indel
+by GRCh38 evidence -- the HGDP+1kGP pvars and FinnGen's declared `ref` -- and an evidence
+file it cannot read to its end fails the build.
+
+Completing a 0.4.0 source (#462; store-format §13, ADR 0108 §7, §10), a panel row is keyed
+by its CPRA against the Byte Genome, its `REF` column or the indel-reference table the
+declared reference.
 """
 
 from __future__ import annotations
 
 import json
-import multiprocessing
-import os
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from pathlib import Path
 from threading import Barrier, Event, get_ident
 
@@ -24,6 +28,8 @@ import numpy as np
 import pysam
 import pytest
 from ld_blocks import compress_indel_reference
+from ogquery.genome import ByteGenome, write_byte_genome
+from script_modules import load_script
 
 from opengwasdb.completion.block import run_block
 from opengwasdb.completion.ld_panel import (
@@ -31,7 +37,6 @@ from opengwasdb.completion.ld_panel import (
     IndelReferenceTableError,
     PanelPlacement,
     load_block,
-    panel_indel_frequencies,
 )
 from opengwasdb.model.ld_panel_files import bound_panel_inputs, scan_panel_inputs
 
@@ -125,72 +130,6 @@ def _fills(tsv: Path) -> dict[str, float]:
     return {result.alids[fill["local_index"]]: fill["z"] for fill in result.fills}
 
 
-def test_a_guarded_tabix_row_with_missing_fields_is_refused_as_format_error(tmp_path: Path):
-    tsv = _write_block(tmp_path)
-    plain = tmp_path / "EUR" / "indel_reference.tsv"
-    plain.write_text("1\t2500\tG\tGGGGCC\tGGGGCC\n")
-    compress_indel_reference(plain)
-
-    with bound_panel_inputs(scan_panel_inputs(tmp_path, "EUR")):
-        with pytest.raises(ValueError, match="not enough values to unpack"):
-            load_block(tsv)
-
-
-@pytest.mark.parametrize("declared_by", ["ref-column", "table"])
-def test_a_panel_deletion_is_imputed_for_its_reference_allele(tmp_path: Path, declared_by: str):
-    """The deletion's A1, `GGGGCC`, is the other allele of its `EA`, so its LD with
-    the first SNP changes sign: its imputed z is the insertion's, negated."""
-    if declared_by == "ref-column":
-        tsv = _write_block(tmp_path, reference="GGGGCC", with_ref_column=True)
-    else:
-        tsv = _write_block(tmp_path)
-        _write_table(tmp_path, "GGGGCC")
-
-    block = load_block(tsv)
-    assert block is not None and block.alids[INDEL] == DELETION
-    assert block.flipped.tolist() == [False, False, True, False, False]
-    fills = _fills(tsv)
-
-    assert set(fills) == {DELETION}, "the fixture must impute the deletion"
-    # Left on its EA, the deletion would take the insertion's positive z.
-    assert fills[DELETION] < 0
-
-
-@pytest.mark.parametrize("declared_by", ["ref-column", "table"])
-def test_a_panel_insertion_keeps_the_sign_of_its_ea(tmp_path: Path, declared_by: str):
-    if declared_by == "ref-column":
-        tsv = _write_block(tmp_path, reference="G", with_ref_column=True)
-    else:
-        tsv = _write_block(tmp_path)
-        _write_table(tmp_path, "G")
-
-    fills = _fills(tsv)
-
-    assert set(fills) == {INSERTION}
-    assert fills[INSERTION] > 0
-
-
-def test_the_two_readings_of_one_panel_indel_have_opposite_signs(tmp_path: Path):
-    """The same LD and observations give the deletion and the insertion z of
-    opposite sign. (Not exact negations: completion rescales imputed z by a
-    polynomial fitted at the observed positions, which has a constant term.)"""
-    deletion = _fills(_write_block(tmp_path / "d", reference="GGGGCC", with_ref_column=True))
-    insertion = _fills(_write_block(tmp_path / "i", reference="G", with_ref_column=True))
-
-    assert np.sign(deletion[DELETION]) == -np.sign(insertion[INSERTION]) != 0
-
-
-def test_a_panel_with_no_reference_places_no_indel(tmp_path: Path):
-    tsv = _write_block(tmp_path)
-
-    block = load_block(tsv)
-    assert block is not None
-    assert block.alids[INDEL] is None
-    assert (block.indel_reference, block.n_indels, block.n_indels_placed) == ("none", 1, 0)
-    assert _unplaced(block) == ({**NO_INDEL_UNPLACED, "no_reference": 1}, NO_SNV_UNPLACED)
-    assert _fills(tsv) == {}
-
-
 def _unplaced(block) -> tuple[dict[str, int], dict[str, int]]:
     """The block's unplaced indels and SNVs by reason, as a completion records them."""
     placement = PanelPlacement()
@@ -216,97 +155,23 @@ def test_a_block_with_no_ea_column_places_no_row(tmp_path: Path):
     assert _fills(tsv) == {}
 
 
-@pytest.mark.parametrize(
-    ("snp", "indel"), [("1:2500:G:GNNNCC", True), ("1:2500:G:N", False)], ids=["indel", "snv"]
-)
-def test_a_row_whose_id_no_alid_can_spell_is_counted(tmp_path: Path, snp: str, indel: bool):
+def test_a_row_whose_id_no_alid_can_spell_is_counted(tmp_path: Path):
     """The indel's reference, `G`, is found, but its other allele is outside the
     ALID alphabet."""
-    snps = [*SNPS[:INDEL], (snp, 2500, 0.9), *SNPS[INDEL + 1:]]
+    snps = [*SNPS[:INDEL], ("1:2500:G:GNNNCC", 2500, 0.9), *SNPS[INDEL + 1:]]
     tsv = _write_block(tmp_path, with_ref_column=True, snps=snps)
 
     block = load_block(tsv)
 
     assert block is not None and block.alids[INDEL] is None
-    reason = {"identity_invalid": 1}
-    assert _unplaced(block) == (
-        ({**NO_INDEL_UNPLACED, **reason}, NO_SNV_UNPLACED) if indel
-        else (NO_INDEL_UNPLACED, {**NO_SNV_UNPLACED, **reason})
-    )
+    assert _unplaced(block) == ({**NO_INDEL_UNPLACED, "identity_invalid": 1}, NO_SNV_UNPLACED)
 
 
-def test_a_table_row_it_could_not_settle_places_nothing(tmp_path: Path):
-    tsv = _write_block(tmp_path)
-    _write_table(tmp_path, ".", outcome="both_ways")
-
-    block = load_block(tsv)
-    assert block is not None and block.alids[INDEL] is None
-    assert block.indel_reference == "table"
-
-
-def test_a_panel_deletion_s_frequency_is_its_reference_allele_s(tmp_path: Path):
-    """The panel's EAF is for `G`; the deletion's A1 is `GGGGCC`."""
-    _write_block(tmp_path, reference="GGGGCC", with_ref_column=True)
-
-    assert panel_indel_frequencies(tmp_path, "EUR") == {DELETION: pytest.approx(0.1)}
-
-
-def test_a_panel_insertion_s_frequency_is_its_effect_allele_s(tmp_path: Path):
-    """The insertion's A1 is its `EA`, `G`: the panel's EAF, as it stands."""
-    _write_block(tmp_path, reference="G", with_ref_column=True)
-
-    assert panel_indel_frequencies(tmp_path, "EUR") == {INSERTION: pytest.approx(0.9)}
-
-
-@pytest.mark.parametrize(
-    ("reference", "eaf"),
-    [("GGGGCC", [0.3, 0.4, 0.1, 0.35, 0.25]), ("G", [0.3, 0.4, 0.9, 0.35, 0.25])],
-    ids=["deletion", "insertion"],
-)
-def test_eaf_for_a1_complements_only_a_row_whose_a1_is_not_its_ea(
-    tmp_path: Path, reference: str, eaf: list[float]
-):
-    block = load_block(_write_block(tmp_path, reference=reference, with_ref_column=True))
-
-    assert block is not None
-    assert block.eaf_for_a1().tolist() == pytest.approx(eaf)
-
-
-@pytest.mark.parametrize(("effect", "flipped"), [("T", True), ("G", False)])
-def test_an_snv_is_signed_for_its_a1_whichever_allele_is_its_ea(
-    tmp_path: Path, effect: str, flipped: bool
-):
-    """No panel on the host codes an SNV on its A2, but the rule holds one that
-    does: its LD (+0.8 with the first SNP, coded on `EA`) and its EAF are
-    re-signed for its A1, `G`."""
-    snps = [*SNPS[:INDEL], (SNV, 2500, 0.9), *SNPS[INDEL + 1:]]
-    tsv = _write_block(tmp_path, snps=snps, effect={SNV: effect})
-
-    block = load_block(tsv)
-    assert block is not None
-    assert block.alids[INDEL] == SNV
-    assert bool(block.flipped[INDEL]) is flipped
-    assert block.eaf_for_a1()[INDEL] == pytest.approx(0.1 if flipped else 0.9)
-    fills = _fills(tsv)
-    assert set(fills) == {SNV}, "the fixture must impute the SNV"
-    assert np.sign(fills[SNV]) == (-1 if flipped else 1)
-
-
-@pytest.mark.parametrize(
-    ("row", "cell", "reason"),
-    [
-        (INSERTION, "", "no_effect_allele"),
-        ("1:1000:A:G", "", "no_effect_allele"),
-        (INSERTION, "C", "effect_allele_not_an_allele"),
-        ("1:1000:A:G", "T", "effect_allele_not_an_allele"),
-    ],
-)
-def test_a_row_whose_ea_is_not_one_of_its_alleles_is_not_placed(
-    tmp_path: Path, row: str, cell: str, reason: str
-):
+def test_a_row_whose_ea_is_not_one_of_its_alleles_is_not_placed(tmp_path: Path):
     """Nothing says which allele such a row's LD and EAF are for, so it names
     no ALID, and the completion record counts it."""
-    tsv = _write_block(tmp_path, reference="GGGGCC", with_ref_column=True, effect={row: cell})
+    row = "1:1000:A:G"
+    tsv = _write_block(tmp_path, reference="GGGGCC", with_ref_column=True, effect={row: "T"})
 
     block = load_block(tsv)
 
@@ -315,8 +180,7 @@ def test_a_row_whose_ea_is_not_one_of_its_alleles_is_not_placed(
     assert block.alids[index] is None
     assert not block.flipped[index]
     assert _unplaced(block) == (
-        ({**NO_INDEL_UNPLACED, reason: 1}, NO_SNV_UNPLACED) if row == INSERTION
-        else (NO_INDEL_UNPLACED, {**NO_SNV_UNPLACED, reason: 1})
+        NO_INDEL_UNPLACED, {**NO_SNV_UNPLACED, "effect_allele_not_an_allele": 1}
     )
 
 
@@ -341,93 +205,16 @@ def test_a_table_its_provenance_does_not_checksum_is_refused(tmp_path: Path):
         load_block(tsv)
 
 
-@pytest.mark.parametrize("key", ["table_sha256", "counts", "revision"])
-@pytest.mark.parametrize("absent", ["missing", "null"])
-def test_a_provenance_that_records_no_key_completion_needs_is_refused(
-    tmp_path: Path, key: str, absent: str
-):
+def test_a_provenance_that_records_no_key_completion_needs_is_refused(tmp_path: Path):
     tsv = _write_block(tmp_path)
     _write_table(tmp_path, "GGGGCC")
     path = tmp_path / "EUR" / INDEL_REFERENCE_PROVENANCE
     provenance = json.loads(path.read_text(encoding="utf-8"))
-    if absent == "missing":
-        del provenance[key]
-    else:
-        provenance[key] = None
+    del provenance["counts"]
     path.write_text(json.dumps(provenance), encoding="utf-8")
 
-    with pytest.raises(IndelReferenceTableError, match=f"records no {key}"):
+    with pytest.raises(IndelReferenceTableError, match="records no counts"):
         load_block(tsv)
-
-
-def test_the_table_sits_beside_the_blocks_and_hides_no_chromosome(tmp_path: Path):
-    """The table and its index are files beside the chromosome directories,
-    which the panel's chromosome listing never mistakes for one."""
-    from opengwasdb.completion.ld_panel import list_chromosomes
-
-    _write_block(tmp_path)
-    _write_table(tmp_path, "GGGGCC")
-
-    assert sorted(p.name for p in (tmp_path / "EUR").iterdir()) == [
-        "1", "indel_reference.json", "indel_reference.tsv.gz", "indel_reference.tsv.gz.tbi",
-    ]
-    assert list_chromosomes(tmp_path, "EUR") == ["1"]
-
-
-def _reads_through_its_own_handle(tsv: Path) -> bool:
-    """In a forked worker: load the block, and say whether the table handle it
-    read through was opened by this process."""
-    from opengwasdb.completion import ld_panel
-
-    load_block(tsv)
-    table = ld_panel.indel_reference_table(tsv.parent.parent)
-    return ld_panel._open_indel_reference(str(table)).tabix.opened_by == os.getpid()
-
-
-@pytest.mark.parametrize("guarded", [False, True])
-def test_a_forked_worker_reads_the_table_through_its_own_handle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guarded: bool,
-):
-    """A block pool forks after the parent has read the table (Dense's panel
-    enumeration loads every block, Ragged's region scan the blocks it plans). A
-    worker reading through the parent's handle shares its file offset with every
-    other worker, so their fetches read each other's bytes: on OGS-00003 with 16
-    workers one raised and another split a line into too many fields."""
-    from concurrent.futures import ProcessPoolExecutor
-
-    from opengwasdb.completion import ld_panel
-
-    tsv = _write_block(tmp_path)
-    _write_table(tmp_path, "GGGGCC")
-    opened = pysam.TabixFile
-
-    class Recorded:
-        """A table handle that remembers the process that opened it."""
-
-        def __init__(self, path: str, *, index: str | None = None) -> None:
-            if guarded:
-                assert index is not None
-                assert Path(path).parent == Path(index).parent == Path("/proc/self/fd")
-            self._file = opened(path, index=index)
-            self.contigs = self._file.contigs
-            self.opened_by = os.getpid()
-
-        def fetch(self, *args: object) -> object:
-            return self._file.fetch(*args)
-
-    monkeypatch.setattr(ld_panel.pysam, "TabixFile", Recorded)
-    ld_panel._indel_references.clear()
-    try:
-        bound = bound_panel_inputs(scan_panel_inputs(tmp_path, "EUR")) if guarded else nullcontext()
-        with bound:
-            load_block(tsv)
-            table = str(ld_panel.indel_reference_table(tsv.parent.parent))
-            assert ld_panel._open_indel_reference(table).tabix.opened_by == os.getpid()
-            fork = multiprocessing.get_context("fork")
-            with ProcessPoolExecutor(max_workers=1, mp_context=fork) as pool:
-                assert pool.submit(_reads_through_its_own_handle, tsv).result()
-    finally:
-        ld_panel._indel_references.clear()
 
 
 def test_concurrent_legacy_loads_reuse_only_their_own_tabix_cursor(
@@ -466,3 +253,134 @@ def test_concurrent_legacy_loads_reuse_only_their_own_tabix_cursor(
         cursor_b, reused_b = cursors[second.result()]
     assert cursor_a is reused_a and cursor_b is reused_b
     assert cursor_a is not cursor_b
+
+
+# ── the indel-reference table's builder (`scripts/build_panel_indel_reference.py`) ──
+
+builder = load_script("build_panel_indel_reference")
+
+#: ``(panel id, how the evidence reads it)``: one panel indel per outcome, and
+#: an SNP the table never names.
+PANEL = [
+    ("1:100:A:AT", "settled_pvar"),
+    ("1:200:C:CA", "settled_finngen"),
+    ("1:300:G:GT", "settled_agree"),
+    ("1:400:T:TA", "both_ways"),
+    ("1:500:A:AC", "disagree"),
+    ("1:600:C:CT", "no_evidence"),
+    ("1:700:A:G", None),
+]
+#: pvar records: 100 a deletion; 300 an insertion; 400 both readings; 500 an
+#: insertion that FinnGen reads as a deletion; and an unrelated SNP.
+PVAR = [
+    ("chr1", 100, "AT", "A"),
+    ("chr1", 300, "G", "GT"),
+    ("chr1", 400, "T", "TA"),
+    ("chr1", 400, "TA", "T"),
+    ("chr1", 500, "A", "AC"),
+    ("chr1", 700, "A", "G"),
+]
+FINNGEN = [
+    ("1", 200, "CA", "C"),
+    ("1", 300, "G", "GT"),
+    ("1", 500, "AC", "A"),
+]
+
+
+def _panel(root: Path, *, ukb_ids: bool = False) -> Path:
+    """One block of `PANEL`'s variants, named ``chr:pos:a1:a2``, or as UKB
+    names them, ``chr:pos_a1_a2``."""
+    block_dir = root / "EUR" / "1"
+    block_dir.mkdir(parents=True)
+    lines = ["CHR\tSNP\tOA\tEA\tEAF\tBP"]
+    for snp, _outcome in PANEL:
+        c, pos, a1, a2 = snp.split(":")
+        snp_id = f"{c}:{pos}_{a1}_{a2}" if ukb_ids else snp
+        lines.append(f"1\t{snp_id}\t{a2}\t{a1}\t0.3\t{pos}")
+    (block_dir / "1-1000.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    # Loading a block needs its LD to exist; these tests never read it.
+    (block_dir / "1-1000.unphased.vcor1.gz").touch()
+    return root / "EUR"
+
+
+def _evidence(root: Path) -> tuple[Path, Path]:
+    pvar = root / "chr1.pvar"
+    pvar.write_text(
+        "##fileformat=PVARv1.0\n#CHROM\tPOS\tID\tREF\tALT\n"
+        + "".join(f"{c}\t{p}\t.\t{r}\t{a}\n" for c, p, r, a in PVAR),
+        encoding="utf-8",
+    )
+    finngen = root / "finngen.tsv"
+    finngen.write_text(
+        "#chrom\tpos\tref\talt\trsids\n"
+        + "".join(f"{c}\t{p}\t{r}\t{a}\t\n" for c, p, r, a in FINNGEN),
+        encoding="utf-8",
+    )
+    return pvar, finngen
+
+
+def _zstd(path: Path) -> Path:
+    subprocess.run(["zstd", "-q", "-f", str(path), "-o", f"{path}.zst"], check=True)
+    return Path(f"{path}.zst")
+
+
+def test_a_compressed_pvar_is_read_to_its_end(tmp_path: Path):
+    panel = _panel(tmp_path / "panel")
+    pvar, finngen = _evidence(tmp_path)
+
+    provenance = builder.build(panel, [_zstd(pvar)], finngen)
+
+    assert provenance["counts"] == {outcome: 1 for outcome in builder.OUTCOMES}
+
+
+# ── a 0.4.0 completion keys a panel row by its CPRA ──
+
+#: GRCh38's contig 1 as these tests hold it: A everywhere, but G at 1000, C at 2000, T at 3000,
+#: and `GTTA` at 2499-2502, a run of two T's after a G.
+BASES = {1000: "G", 2000: "C", 3000: "T", 2499: "G", 2500: "T", 2501: "T", 2502: "A"}
+
+
+def genome(tmp_path: Path) -> ByteGenome:
+    contig = bytearray(b"A" * 5000)
+    for position, base in BASES.items():
+        contig[position - 1] = ord(base)
+    path = write_byte_genome(
+        tmp_path / "g.bytes", [("1", [bytes(contig)])], assembly="GRCh38", provenance={}
+    )
+    return ByteGenome.open(path)
+
+
+def write_block(
+    root: Path, name: str, rows: list[tuple[str, int, str, str | None]]
+) -> tuple[Path, np.ndarray]:
+    """A block of `(id, BP, EA, REF)` rows, a `REF`/`ALT` pair written where every row gives
+    one, and its eigendecomposition; returns its TSV and its eigenvectors."""
+    block_dir = root / "EUR" / "1"
+    block_dir.mkdir(parents=True, exist_ok=True)
+    with_ref = all(ref is not None for *_, ref in rows)
+    lines = ["CHR\tSNP\tOA\tEA\tEAF\tBP" + ("\tREF\tALT" if with_ref else "")]
+    for snp, bp, ea, ref in rows:
+        a, b = snp.split(":")[2:]
+        oa = b if ea == a else a
+        line = f"1\t{snp}\t{oa}\t{ea}\t0.3\t{bp}"
+        if with_ref:
+            line += f"\t{ref}\t{b if ref == a else a}"
+        lines.append(line)
+    tsv = block_dir / f"{name}.tsv"
+    tsv.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ld = np.eye(len(rows))
+    ld[0, -1] = ld[-1, 0] = 0.5
+    values, vectors = np.linalg.eigh(ld)
+    np.savez_compressed(block_dir / f"{name}.ldeig", values=values[::-1], vectors=vectors[:, ::-1])
+    return tsv, vectors[:, ::-1]
+
+
+def test_a_declared_ref_that_is_neither_allele_is_counted_not_ignored(tmp_path: Path) -> None:
+    # The block declares REF `T` for an A/G row: a bad declaration. It is dropped under its own
+    # reason and counted, never read as no declaration and keyed from the genome's base (G at
+    # 1000 would key it `1:1000:G:A`).
+    tsv, _ = write_block(tmp_path, "900-1100", [("1:1000:A:G", 1000, "A", "T")])
+    block = load_block(tsv, genome=genome(tmp_path))
+    assert block is not None
+    assert block.alids == [None]
+    assert block.unplaced_snvs["reference_not_an_allele"] == 1

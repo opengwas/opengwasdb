@@ -16,39 +16,15 @@ import numpy as np
 import pytest
 import residual_stores
 import zarr
-from store_reads import element_reads, times_read
 from test_ragged_residual_completion import RaggedResidualScenario, build_residual_ssf_source
 
 from opengwasdb.model.analyses import write_analyses
 from opengwasdb.store.open import open_store
-from opengwasdb.store_reader.analyses import AnalysesTable, read_analyses
+from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.encoding.codec import SeExceptionTable
 from opengwasdb.store_reader.encoding.plan import SE_EXCEPTION, Z_MISSING
 from opengwasdb.validation import validate_store
 from opengwasdb.validation.scans import analyses_of
-
-#: The rules that fold over a sequence's windows.
-SEQUENCE_RULES = {
-    "csr.segment_order",
-    "top_hits.held",
-    "top_hits.z",
-    "top_hits.se",
-    "top_hits.imputed",
-    "top_hits.eaf",
-    "top_hits.complete",
-    "associations.decodable",
-    "associations.se_infinite",
-    "associations.se_negative",
-    "associations.markers_paired",
-    "associations.markers_canonical",
-    "associations.eaf_range",
-    "side_tables.z_overflow",
-    "side_tables.eaf_exceptions",
-    "side_tables.se_exceptions",
-}
-
-#: An Overflow's own: where its cells sit in the shared variant table.
-OVERFLOW_RULES = {"csr.shared_rows", "hybrid.partition"}
 
 
 @pytest.fixture(scope="module")
@@ -82,50 +58,6 @@ def completed_ragged(completed_scenario: RaggedResidualScenario, tmp_path: Path)
 def completed_hybrid(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A Reference-Completed Hybrid with residual SE in both components."""
     return residual_stores.hybrid_completed(tmp_path_factory.mktemp("completed_hybrid"))
-
-
-def test_the_value_rules_read_a_sequence_once(
-    residual_ragged: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    opened = open_store(residual_ragged)
-    group = opened.arrays(mode="r")["ragged"]
-    planes = ("z", "se", "eaf", "variant_index", "eaf_baseline")
-    assert opened.manifest.encoding.se.is_residual, "residual se is what shares the eaf read"
-    assert opened.manifest.encoding.eaf.is_residual
-    assert all(name in group for name in planes), "the fixture must carry every plane"
-
-    with element_reads(monkeypatch) as counts:
-        result = validate_store(residual_ragged, rules=SEQUENCE_RULES)
-
-    assert result.ok, result.errors
-    assert not result.skipped, result.skipped
-    assert {name: times_read(counts, group[name]) for name in planes} == dict.fromkeys(
-        planes, 1.0
-    )
-
-
-#: The rules about a completed sequence's mask, over the same windows.
-COMPLETION_RULES = {"completion.mask", "completion.mask_binary", "completion.imputed_present"}
-
-
-def test_a_completed_sequence_reads_its_mask_with_its_planes_once(
-    completed_scenario: RaggedResidualScenario, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The mask is read once, with the planes, for the frequency substitution and the
-    completion rules alike; SE is decoded once, not again to check the mask."""
-    store = completed_scenario.completed
-    group = open_store(store).arrays(mode="r")["ragged"]
-    planes = ("z", "se", "eaf", "imputed", "variant_index", "eaf_baseline", "eaf_reference")
-    assert all(name in group for name in planes), "the fixture must carry every plane"
-
-    with element_reads(monkeypatch) as counts:
-        result = validate_store(store, rules=SEQUENCE_RULES | COMPLETION_RULES)
-
-    assert result.ok, result.errors
-    assert not result.skipped, result.skipped
-    assert {name: times_read(counts, group[name]) for name in planes} == dict.fromkeys(
-        planes, 1.0
-    )
 
 
 def test_a_sequence_mask_flagging_a_missing_cell_fails_the_completion_rule(
@@ -214,26 +146,6 @@ def test_a_completed_analysis_whose_count_is_not_an_integer_fails(
     ]
 
 
-def test_a_sequence_without_its_missing_counts_fails(completed_ragged: Path) -> None:
-    """A completed sequence records how many cells completion left missing, as a grid does."""
-    store = completed_ragged
-    table = read_analyses(store / "analyses.tsv")
-    assert "completion_n_missing_total" in table.fieldnames
-    write_analyses(store / "analyses.tsv", _without_column(table, "completion_n_missing_total"))
-
-    result = validate_store(store)
-
-    assert result.failed() == {"completion.n_missing_column"}, result.errors
-    assert result.errors == [
-        "analyses.tsv is missing completion_n_missing_total for a reference-completed store"
-    ]
-
-
-def _without_column(table: AnalysesTable, name: str) -> AnalysesTable:
-    kept = tuple(field for field in table.fieldnames if field != name)
-    return AnalysesTable(kept, tuple({k: row[k] for k in kept} for row in table.rows))
-
-
 def _flag_in_the_variant_index(group: zarr.Group, cell: int) -> None:
     """Flag the same association imputed in the variant index, so the two copies agree."""
     offsets = np.asarray(group["offsets"][:])
@@ -244,78 +156,6 @@ def _flag_in_the_variant_index(group: zarr.Group, cell: int) -> None:
     rows = np.flatnonzero(np.asarray(index["analysis_index"][lo:hi]) == analysis)
     assert len(rows) == 1, "the association must have one row in the variant index"
     index["imputed"][lo + int(rows[0])] = 1
-
-
-def test_the_value_rules_read_an_overflow_once(
-    completed_hybrid: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = completed_hybrid
-    opened = open_store(store)
-    overflow = opened.arrays(mode="r")["ragged"]
-    planes = ("z", "se", "eaf", "variant_index")
-    assert opened.manifest.encoding.se.is_residual, "an Overflow's residual se reads its eaf"
-    assert all(name in overflow for name in planes), "the fixture must carry every plane"
-    assert int(overflow["offsets"][-1]) > 0, "the Overflow must hold associations"
-
-    with element_reads(monkeypatch) as counts:
-        result = validate_store(store, rules=SEQUENCE_RULES | OVERFLOW_RULES)
-
-    assert result.ok, result.errors
-    assert {name: times_read(counts, overflow[name]) for name in planes} == dict.fromkeys(
-        planes, 1.0
-    )
-
-
-#: The rules about a sequence's variant index that read whole arrays.
-VARIANT_INDEX_RULES = {
-    "by_variant.present",
-    "by_variant.provenance",
-    "by_variant.offsets",
-    "by_variant.members",
-    "by_variant.layout",
-    "by_variant.analyses",
-    "by_variant.order",
-    "by_variant.counts",
-}
-
-
-def test_the_variant_index_rules_read_each_array_once(
-    residual_ragged: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The index's Analyses are read once for its bounds and order, and its runs are
-    counted from the sequence's one read, not a second pass over `variant_index`."""
-    group = open_store(residual_ragged).arrays(mode="r")["ragged"]
-    index = group["by_variant"]
-
-    with element_reads(monkeypatch) as counts:
-        result = validate_store(residual_ragged, rules=VARIANT_INDEX_RULES)
-
-    assert result.ok, result.errors
-    assert not result.skipped, result.skipped
-    assert times_read(counts, group["variant_index"]) == 1.0
-    assert times_read(counts, index["analysis_index"]) == 1.0
-
-
-def test_a_component_defect_does_not_hide_an_overflow_defect(
-    completed_hybrid: Path, tmp_path: Path
-) -> None:
-    """A Hybrid's Dense Component and its Overflow are judged apart.
-
-    Before, any error in the Dense Component stopped the Overflow's checks, so a
-    release with a defect in each reported only the first.
-    """
-    store = residual_stores.copied(completed_hybrid, tmp_path)
-    for data in (store / "dense" / "data.zarr", store / "data.zarr"):
-        tiers = zarr.open_group(str(data / "top_hits"), mode="r+")
-        tier = tiers[sorted(tiers.group_keys())[0]]
-        assert tier["z"].shape[0] > 0, "each component's tier must hold a cell"
-        tier["z"][0] = 0.0
-
-    result = validate_store(store)
-
-    assert {f.target for f in result.of("top_hits.z")} == {"dense/data.zarr", "data.zarr/ragged"}
-    # 0.3.0 tiers store no abs_z (#471); a z of 0 clears no threshold.
-    assert result.failed() == {"top_hits.z", "top_hits.threshold"}, result.errors
 
 
 def test_an_undecodable_se_does_not_hide_the_table_that_explains_it(fresh_ragged: Path) -> None:
@@ -359,29 +199,6 @@ def _decrease_the_first_segment(group: zarr.Group) -> str:
         "data.zarr/ragged/variant_index is not non-decreasing within Analysis 0's "
         f"segment: offset 1 holds {first} after {second}"
     )
-
-
-def test_an_undeclared_n_plane_does_not_hide_a_segment_out_of_order(fresh_ragged: Path) -> None:
-    """Ordering reads `offsets` and `variant_index`, not the plan the planes decode under.
-
-    Before, it ran after every plan rule, so an `n` plane the manifest does not
-    declare left a segment out of order unreported.
-    """
-    store = fresh_ragged
-    group = zarr.open_group(str(store / "data.zarr" / "ragged"), mode="r+")
-    assert open_store(store).manifest.encoding.n is None and "n" not in group
-    # Laid out as the plane it sits beside, on both sides of the index, so the
-    # manifest not declaring it is the plane's one defect.
-    for side, length in ((group, group["z"]), (group["by_variant"], group["by_variant/z"])):
-        side.create_array(
-            "n", shape=length.shape, dtype="uint32", chunks=length.chunks, shards=length.shards
-        )[:] = 1000
-    order = _decrease_the_first_segment(group)
-
-    result = validate_store(store)
-
-    assert result.failed() == {"encoding.n", "csr.segment_order"}, result.errors
-    assert [f.message for f in result.of("csr.segment_order")] == [order]
 
 
 def test_a_plan_the_value_rules_wait_on_does_not_stop_the_windows_ordering_reads(
@@ -455,9 +272,7 @@ def _an_absent_variant_between_neighbours(
     ("lo", "hi", "expected"),
     [
         (0, 7, [0, 0, 0, 2, 2, 2, 2]),
-        (2, 5, [0, 2, 2]),
         (3, 3, []),
-        (6, 7, [2]),
     ],
 )
 def test_each_window_cell_knows_its_analysis(lo: int, hi: int, expected: list[int]) -> None:

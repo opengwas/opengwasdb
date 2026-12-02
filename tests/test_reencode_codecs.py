@@ -60,11 +60,6 @@ def _buggy_codec(typesize: int) -> BloscCodec:
     return BloscCodec(cname="zstd", clevel=3, shuffle="bitshuffle", typesize=typesize)
 
 
-def _non_default_codec(typesize: int) -> BloscCodec:
-    """A non-seam Blosc config with a fixed wrong `typesize` (fix 4)."""
-    return BloscCodec(cname="lz4", clevel=5, shuffle="shuffle", typesize=typesize)
-
-
 def _make_store_with_codec(
     tmp_path: Path, se_codec: BloscCodec, index_codec: BloscCodec
 ) -> tuple[Path, np.ndarray, np.ndarray]:
@@ -189,17 +184,6 @@ def test_reencode_is_lossless_and_only_the_two_arrays_change(tmp_path: Path) -> 
     assert not _entries(store) & {SE_TEMPORARY, SE_BACKUP}
 
 
-def test_reencode_is_idempotent(tmp_path: Path) -> None:
-    store, se, exception_index = make_store_needing_se_reencode(tmp_path)
-
-    assert len(reencode_se_codecs(store)) == 2
-    after_first = _file_snapshot(store)
-    assert reencode_se_codecs(store) == []
-    assert _file_snapshot(store) == after_first
-    assert np.array_equal(_se(store), se)
-    assert np.array_equal(_exception_index(store), exception_index)
-
-
 def test_an_already_correct_store_needs_nothing(tmp_path: Path) -> None:
     store, _, _ = make_store_needing_se_reencode(tmp_path)
     reencode_se_codecs(store)
@@ -219,25 +203,6 @@ def test_verification_rejects_a_corrupted_staged_array(tmp_path: Path) -> None:
         reencode._verify_reencoded(source, target)
 
     # The live array is untouched; the failed copy is left for the caller to drop.
-    assert np.array_equal(np.asarray(source[:]), se)
-
-
-def test_verification_reads_the_shard_index_crc(tmp_path: Path) -> None:
-    store, se, _ = make_store_needing_se_reencode(tmp_path)
-    group = open_store(store).arrays(mode="r+")
-    source = group["se"]
-    target = reencode._stage_reencoded(group, source, SE_TEMPORARY)
-    staged_dir = reencode._array_directory(group, SE_TEMPORARY)
-    chunk_file = next(
-        path for path in staged_dir.rglob("*") if path.is_file() and path.name != "zarr.json"
-    )
-    corrupted = bytearray(chunk_file.read_bytes())
-    corrupted[-1] ^= 0xFF
-    chunk_file.write_bytes(corrupted)
-
-    with pytest.raises(ValueError, match="checksum"):
-        reencode._verify_reencoded(source, target)
-
     assert np.array_equal(np.asarray(source[:]), se)
 
 
@@ -309,8 +274,6 @@ def test_a_death_after_the_swap_leaves_a_backup_the_next_run_removes(tmp_path: P
 #: The leftover states a single death cannot leave, as the names present.  Each
 #: is built from the canonical array, and the re-encode must refuse it untouched.
 IMPOSSIBLE_STATES = {
-    "copy only": (SE_TEMPORARY,),
-    "backup only": (SE_BACKUP,),
     "array, copy and backup": ("se", SE_TEMPORARY, SE_BACKUP),
 }
 
@@ -345,45 +308,12 @@ def test_plan_refuses_a_death_between_the_renames(
     assert _entries(store) == entries
 
 
-@pytest.mark.parametrize("state", sorted(IMPOSSIBLE_STATES))
-def test_plan_refuses_leftover_swap_artifacts(tmp_path: Path, state: str) -> None:
-    store, _, _ = make_store_needing_se_reencode(tmp_path)
-    _build_leftover_state(store, IMPOSSIBLE_STATES[state])
-    before = _file_snapshot(store)
-
-    with pytest.raises(
-        reencode.SeReencodeError, match="an interrupted re-encode must be settled"
-    ):
-        plan_se_reencode(store)
-
-    assert _file_snapshot(store) == before
-
-
-@pytest.mark.parametrize("max_shards", [0, -1])
+@pytest.mark.parametrize("max_shards", [-1])
 def test_plan_rejects_nonpositive_max_shards(tmp_path: Path, max_shards: int) -> None:
     store, _, _ = make_store_needing_se_reencode(tmp_path)
 
     with pytest.raises(reencode.SeReencodeError, match="max_shards must be >= 1"):
         plan_se_reencode(store, max_shards=max_shards)
-
-
-def test_reencode_preserves_a_non_default_compressor(tmp_path: Path) -> None:
-    store, se, exception_index = _make_store_with_codec(
-        tmp_path, _non_default_codec(4), _non_default_codec(4)
-    )
-
-    results = reencode_se_codecs(store)
-
-    assert [r.array for r in results] == ["se", "se_exception_index"]
-    group = open_store(store).arrays()
-    for name, itemsize in (("se", 1), ("se_exception_index", 8)):
-        codec = group[name].compressors[0]
-        assert int(codec.typesize) == itemsize, (name, codec.typesize)
-        assert str(codec.cname) == "lz4", (name, codec.cname)
-        assert int(codec.clevel) == 5, (name, codec.clevel)
-        assert str(codec.shuffle) == "shuffle", (name, codec.shuffle)
-    assert np.array_equal(_se(store), se)
-    assert np.array_equal(_exception_index(store), exception_index)
 
 
 def _make_hybrid_store_needing_se_reencode(

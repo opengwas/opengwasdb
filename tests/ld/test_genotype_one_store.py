@@ -16,7 +16,7 @@ The fixture is the interim layout and the one-Store layout of the same inputs, a
 - the **one Store**: the three filesets together, built with the panel's keep.
 
 LD on Y and MT read from the one Store must equal, code for code and NaN for NaN, LD computed
-without the code under test: `genotypes_base`'s least squares on the design (the base branch's
+without the code under test: `oracle_units`' least squares on the design (the base branch's
 adjustment) over each Effective Keep's samples. The separate Stores are built by the code under
 test, so they are not the control: they and the one Store could agree while both differed from a
 build before #538 (review 538b).
@@ -30,12 +30,12 @@ from pathlib import Path
 from typing import Any
 
 import build_fixtures as fx
-import genotypes_base as base
 import numpy as np
 import numpy.typing as npt
 import panel_genome
 import pytest
 import test_build_ploidy as ploidy
+import test_mask_covariates as oracle
 import testdata
 from ogquery.genome import ByteGenome
 from ogquery.ld.format import InputError
@@ -210,7 +210,7 @@ def _oracle_codes(chrom: str, alids: list[str], covariates: list[str]) -> npt.ND
     """The codes the one Store must give on `chrom`, by an independent path: the fileset's calls
     as `filesets` writes them, over its Effective Keep's samples (psam order, the axis's), with
     the intercept and the main Store's chosen PCs over those samples regressed out by
-    `genotypes_base` (least squares on the design, the base branch's adjustment, no QR), r signed
+    `test_mask_covariates.oracle_units` (least squares on the design, no QR), r signed
     for ALT and quantised. A pair is NaN past far_bp, or past near_bp with a code below the far
     floor of t_far(n, k) (`ld.format.t_far`, the format's one definition). Keys are matched to
     pvar records by position and alleles, so no row map of the Store under test is read."""
@@ -227,9 +227,7 @@ def _oracle_codes(chrom: str, alids: list[str], covariates: list[str]) -> npt.ND
     columns = [pcs.names.index(name) for name in covariates]
     values = pcs.values[[by_iid[iid] for iid in np.array(psam)[kept]]][:, columns]
     dosages = calls[rows][:, kept].astype(np.float64)
-    unit = base.unit_vectors(
-        dosages, base.covariates(covariates, values, int(kept.sum())), np.ones(len(rows), bool)
-    )
+    unit = oracle.oracle_units(dosages, values)
     enc = REncoding(fx.R_SCALE)
     codes = enc.quantise(np.clip(unit @ unit.T, -1, 1)).astype(np.float64)
     floor = enc.far_code_floor(t_far(int(kept.sum()), len(covariates)))

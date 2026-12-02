@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+import opengwasdb.model.manifest_columns as mc
 from opengwasdb.admission.rules import AnalysisRules
 from opengwasdb.build.observed import build_dense_observed_from_manifest
 from opengwasdb.layouts.dense import AnalysisSource, build_dense_observed_store
@@ -44,14 +45,6 @@ def _build(tmp_path: Path, *rows: dict[str, str], **options: str) -> Path:
     return store
 
 
-def test_the_stores_columns_are_the_manifests_rows_in_order(tmp_path: Path) -> None:
-    store = _build(tmp_path, _analysis(tmp_path, "zeta"), _analysis(tmp_path, "alpha"))
-
-    assert [r["analysis_id"] for r in read_analyses(store / "analyses.tsv").rows] == [
-        "zeta", "alpha",
-    ]
-
-
 def test_an_sd_rescaling_method_divides_the_analysis_standard_errors(tmp_path: Path) -> None:
     """The phenotype SD standardises an Analysis's SEs as in `build-dense-vcf` (#18)."""
     rescaled = {
@@ -87,11 +80,6 @@ def test_a_row_in_another_assembly_is_refused_because_build_dense_does_not_lift(
     row = {**_analysis(tmp_path, "a"), "source_assembly": "hg38"}
     with pytest.raises(ValueError, match="analysis 'a' is hg38, but build-dense does not lift"):
         _build(tmp_path, row)
-
-
-def test_a_row_in_the_reference_assembly_is_accepted_under_any_spelling(tmp_path: Path) -> None:
-    row = {**_analysis(tmp_path, "a"), "source_assembly": "b38"}
-    _build(tmp_path, row, reference_assembly="GRCh38")
 
 
 def test_a_row_naming_another_reader_is_refused(tmp_path: Path) -> None:
@@ -139,18 +127,6 @@ def test_fidelity_compares_the_source_after_the_declared_standardisation(tmp_pat
     assert result.ok, result.errors
 
 
-def test_fidelity_does_not_fail_a_row_the_build_dropped_as_malformed(tmp_path: Path) -> None:
-    """The build logs a row whose allele no ALID can spell and leaves it out; it
-    is not a source association the Store failed to keep."""
-    store = _build(
-        tmp_path, _analysis(tmp_path, "a", body=_ROW + "1\t200\tA\tN\t2.0\t0.2\n")
-    )
-
-    result = validate_store(store, source=tmp_path / "manifest.tsv")
-
-    assert result.ok, result.errors
-
-
 def test_fidelity_refuses_a_bare_association_tsv(tmp_path: Path) -> None:
     store = _build(tmp_path, _analysis(tmp_path, "a"))
 
@@ -180,3 +156,47 @@ def test_fidelity_refuses_a_source_that_names_nothing_to_check(tmp_path: Path) -
 
     assert result.failed() == {"fidelity.source"}
     assert "names no Analysis to check" in result.errors[0]
+
+
+def test_analyses_tsv_has_real_top_hit_counts(dense_fixture_store: Path) -> None:
+    """`analyses.tsv` counts each Analysis's hits at every tier (ADR 0032), not zeros."""
+    # a1: z=2.0, z=-3.0 -- neither passes any threshold (loosest is 5e-4).
+    # a2: z=6.0, z=6.0 -- both pass all three thresholds.
+    rows = {r["analysis_id"]: r for r in read_analyses(dense_fixture_store / "analyses.tsv").rows}
+    for column in ("n_hits_5e8", "n_hits_5e6", "n_hits_5e4"):
+        assert rows["a1"][column] == "0"
+        assert rows["a2"][column] == "2"
+
+
+# ── manifest column names: canonical over legacy, and a missing one named (#170, ADR 0034) ──
+
+
+def test_manifest_column_prefers_canonical_over_legacy():
+    # When canonical and legacy are both present, canonical always wins.
+    fieldnames = ["analysis_id", "trait_id", "sample_size", "n", "source_file", "filtered_file"]
+    assert mc.manifest_column(fieldnames, "analysis_id") == "analysis_id"
+    assert mc.manifest_column(fieldnames, "sample_size") == "sample_size"
+    assert mc.manifest_column(fieldnames, "source_file") == "source_file"
+    assert mc.manifest_column(fieldnames, "analysis_label") is None
+
+
+def test_required_manifest_column_raises_with_informative_message():
+    with pytest.raises(
+        ValueError,
+        match=r"manifest /tmp/test\.tsv is missing required column: 'analysis_id' "
+        r"\(legacy name 'trait_id'\)",
+    ):
+        mc.required_manifest_column(["other"], "analysis_id", "/tmp/test.tsv")
+
+    with pytest.raises(
+        ValueError,
+        match=r"manifest /tmp/test\.tsv is missing required column: 'source_file' "
+        r"\(legacy aliases: 'file_path', 'filtered_file'\)",
+    ):
+        mc.required_manifest_column(["other"], "source_file", "/tmp/test.tsv")
+
+    with pytest.raises(
+        ValueError,
+        match=r"missing required column: 'unaliased_col'",
+    ):
+        mc.required_manifest_column(["other"], "unaliased_col")

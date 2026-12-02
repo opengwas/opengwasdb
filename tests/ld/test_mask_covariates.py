@@ -10,8 +10,10 @@ uncentred column took a PC varying by 1e-7 around its mean, which is full rank, 
 rank is judged on the centred, column-scaled PCs instead, so only what the samples cannot tell
 apart from a constant, or from the other PCs, is refused.
 
-r is checked against `genotypes_base`, least squares on the design, which shares no code with the
-QR under test.
+r is checked against `oracle_units`, least squares on the design, which shares no code with the
+QR under test; `test_genotype_one_store` holds the one Store's Y and MT LD to it too. It is the
+base branch's oracle (`genotypes_base`, which #534 deleted on main when it lost its last test
+there), cut to what these tests call.
 """
 
 from __future__ import annotations
@@ -21,7 +23,6 @@ from pathlib import Path
 from typing import Any
 
 import build_fixtures as fx
-import genotypes_base as base
 import numpy as np
 import numpy.typing as npt
 import pytest
@@ -58,10 +59,27 @@ def _r_qr(dosages: npt.NDArray[np.float64], basis: npt.NDArray[np.float64]) -> f
     return float(a @ b / np.sqrt((a @ a) * (b @ b)))
 
 
+def oracle_units(
+    dosages: npt.NDArray[np.float64], values: npt.NDArray[np.float64]
+) -> npt.NDArray[np.float64]:
+    """Each row of `dosages` (variants × samples) with the intercept and the PCs `values`
+    (samples × k) regressed out, as a unit row vector: an independent oracle, least squares on
+    the design (`numpy.linalg.lstsq`), not the build's QR basis. A row left with no variance is
+    a fault of the caller's fixture, refused."""
+    design = np.column_stack([np.ones(len(values)), values])
+    fitted, *_ = np.linalg.lstsq(design, dosages.T, rcond=None)
+    residual = dosages - (design @ fitted).T
+    centred = dosages - dosages.mean(axis=1, keepdims=True)
+    left = (residual**2).sum(axis=1)
+    if (left <= 1e-12 * (centred**2).sum(axis=1)).any():
+        raise ValueError("a row has no residual variance")
+    unit: npt.NDArray[np.float64] = residual / np.sqrt(left)[:, None]
+    return unit
+
+
 def _r_oracle(dosages: npt.NDArray[np.float64], values: npt.NDArray[np.float64]) -> float:
-    """r of the two rows with the intercept and `values` regressed out, by `genotypes_base`."""
-    design = base.covariates([f"PC{j + 1}" for j in range(values.shape[1])], values, len(values))
-    unit = base.unit_vectors(dosages, design, np.ones(2, dtype=np.bool_))
+    """r of the two rows with the intercept and `values` regressed out, by `oracle_units`."""
+    unit = oracle_units(dosages, values)
     return float(unit[0] @ unit[1])
 
 

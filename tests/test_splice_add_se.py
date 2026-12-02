@@ -3,8 +3,10 @@ owner ruling 10, #522).
 
 The release is `splice_releases`' seed built with `residual_se()`, its SEs `varied_se`'s, so
 its `se` plane is `int8_residual` with a fit that has a slope; the Increment is
-`splice_increments`' `f`, `g` and a new `a`, the same SEs, its `se` exact (`float16`). One
-splice, run once for the module, replaces `a` and adds `f` and `g`.
+`splice_increments`' `f`, `g` and a new `a`, the same SEs but five times over on about one
+row in seventy (`_outlying_se`), its `se` exact (`float16`). One splice, run once for the
+module, replaces `a` and adds `f` and `g`; its outlying cells are exact exceptions, enough
+in each component for the #355 rule, its minimum lowered to `JUDGED`, to judge them.
 
 Expected values come from the seed, the Increment or the spliced release through the query
 surface and the stored arrays, or are literals: an added Analysis's expected coefficients are
@@ -23,7 +25,13 @@ import numpy as np
 import pytest
 from clump_stores import LD_STORE
 from splice_increments import analysis_answer, build_increment, increment_rows
-from splice_releases import SUBSET, build_published, subset_list, varied_se
+from splice_releases import (
+    SUBSET,
+    answer_proof_stood_down,
+    build_published,
+    subset_list,
+    varied_se,
+)
 
 from opengwasdb.encoding import SE_EXCEPTION_BUDGET
 from opengwasdb.layouts.hybrid.splice import SpliceError, SubsetInput, splice_release
@@ -52,7 +60,9 @@ def seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 @pytest.fixture(scope="module")
 def increment(seed: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    built = build_increment(tmp_path_factory.mktemp("residual-increment"), seed, se=varied_se)
+    """`f`, `g` and a new `a`, their SEs `_outlying_se`'s."""
+    built = build_increment(tmp_path_factory.mktemp("residual-increment"), seed,
+                            se=_outlying_se)
     assert _manifest(built)["encoding"]["se"] == {"kind": "float16"}
     return built
 
@@ -66,8 +76,14 @@ def _splice(source: Path, increment: Path, destination: Path, drop: list[str]) -
 @pytest.fixture(scope="module")
 def spliced(seed: Path, increment: Path, tmp_path_factory: pytest.TempPathFactory
             ) -> dict[str, Any]:
-    run = _splice(seed, increment, tmp_path_factory.mktemp("residual-added") / "out.opengwasdb",
-                  ["a"])
+    """The Increment spliced into the seed, replacing `a` (and so validated), with the #355
+    rule judging any table of `JUDGED` exceptions or more."""
+    from opengwasdb.validation.rules import side_tables
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(side_tables, "FLOAT16_EXACT_MINIMUM", JUDGED)
+        run = _splice(seed, increment,
+                      tmp_path_factory.mktemp("residual-added") / "out.opengwasdb", ["a"])
     return {"path": run.destination, "report": run.report}
 
 
@@ -338,7 +354,8 @@ def imputing(seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, 
     rows = [r for r in increment_rows()["f"] if r.alid not in left_out]
     root = tmp_path_factory.mktemp("residual-imputing")
     increment = build_increment(root / "i", seed, {"f": rows}, se=_shallow_se)
-    run = _splice(seed, increment, root / "out.opengwasdb", [])
+    with answer_proof_stood_down():
+        run = _splice(seed, increment, root / "out.opengwasdb", [])
     return {"increment": increment, "observed": root / "i" / "observed" / "observed.opengwasdb",
             "path": run.destination}
 
@@ -420,8 +437,9 @@ def test_a_drop_takes_over_budget_again_over_the_kept(seed: Path, tmp_path: Path
 
     source = _edited_record(seed, tmp_path, over)
     destination = tmp_path / "dropped.opengwasdb"
-    splice_release(source, destination, drop=["a"], ld_stores=EUR,
-                   indexed_subsets={SUBSET: SubsetInput(subset_list(seed.parent), "skip")})
+    with answer_proof_stood_down():
+        splice_release(source, destination, drop=["a"], ld_stores=EUR,
+                       indexed_subsets={SUBSET: SubsetInput(subset_list(seed.parent), "skip")})
     record = json.loads((destination / "dense" / "manifest.json").read_text())[
         "provenance"]["completion"]["se_exceptions"]
     assert [e["analysis_id"] for e in record["analyses"]] == ["b", "c", "d", "e"]
@@ -473,7 +491,8 @@ def _source_se(analysis_id: str) -> dict[str, np.float32]:
 
     out = {}
     for i, row in enumerate(increment_rows()[analysis_id]):
-        out[row.alid] = np.float32(float(_cell(analysis_id, i, row, varied_se).split(":")[1]))
+        values = _cell(analysis_id, i, row, _outlying_se)
+        out[row.alid] = np.float32(float(values.split(":")[1]))
     return out
 
 
@@ -519,21 +538,6 @@ def _outlying_se(analysis_id: str, eaf: float, row: Any) -> float:
 JUDGED = 5
 
 
-@pytest.fixture(scope="module")
-def outlying(seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    """The seed with `a` replaced and `f`, `g` added from an Increment of `_outlying_se`'s
-    SEs, spliced (and so validated) with the #355 rule judging any table of `JUDGED`
-    exceptions or more."""
-    from opengwasdb.validation.rules import side_tables
-
-    root = tmp_path_factory.mktemp("residual-outlying")
-    increment = build_increment(root / "i", seed, se=_outlying_se)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(side_tables, "FLOAT16_EXACT_MINIMUM", JUDGED)
-        run = _splice(seed, increment, root / "out.opengwasdb", ["a"])
-    return {"increment": increment, "path": run.destination, "report": run.report}
-
-
 def _added_exceptions(spliced: Path, increment: Path
                       ) -> dict[str, list[tuple[np.float32, np.float32]]]:
     """Per component, every SE exception the splice stored for an added cell, never a
@@ -560,31 +564,31 @@ def _added_exceptions(spliced: Path, increment: Path
 
 
 def test_an_added_exception_is_the_increments_exact_se_bit_for_bit(
-    outlying: dict[str, Path]
+    spliced: dict[str, Any], increment: Path
 ) -> None:
     """Every exception the splice stored for an added cell holds the Increment's exact SE,
     bit for bit, never its `float16` rounding (#355), in the Dense Component and in the
     Overflow, each of which the fixture reaches with enough added exceptions alone for the
     rule to judge; none is `float16`-exact."""
-    for component, pairs in _added_exceptions(outlying["path"], outlying["increment"]).items():
+    for component, pairs in _added_exceptions(spliced["path"], increment).items():
         assert len(pairs) >= JUDGED, component
         assert all(stored.tobytes() == exact.tobytes() for stored, exact in pairs), component
         assert not any(np.float16(stored).astype(np.float32) == stored for stored, _ in pairs)
 
 
 def test_a_residual_splice_whose_added_exceptions_are_exact_validates(
-    outlying: dict[str, Path]
+    spliced: dict[str, Any], increment: Path
 ) -> None:
     """The splice validated in full with the #355 rule judging its tables (the fixture
     lowers its minimum to `JUDGED`): no table of exceptions reads as rounded to float16."""
     from opengwasdb.store.open import open_store
     from opengwasdb.validation.rules.side_tables import rounded_se_exceptions
 
-    assert outlying["report"]["validate"]["ok"] is True
-    encoding = open_store(outlying["path"]).manifest.encoding
-    added = _added_exceptions(outlying["path"], outlying["increment"])
-    for component, group in (("dense", release_arrays(outlying["path"] / "dense")),
-                             ("ragged", release_arrays(outlying["path"])["ragged"])):
+    assert spliced["report"]["validate"]["ok"] is True
+    encoding = open_store(spliced["path"]).manifest.encoding
+    added = _added_exceptions(spliced["path"], increment)
+    for component, group in (("dense", release_arrays(spliced["path"] / "dense")),
+                             ("ragged", release_arrays(spliced["path"])["ragged"])):
         found = rounded_se_exceptions(group, encoding)
         assert len(added[component]) >= JUDGED, component  # judged on added cells alone
         assert found is not None and found.n_exact == 0, component
@@ -605,16 +609,6 @@ def test_an_increment_without_exact_se_is_refused_for_a_residual_release(
     shutil.rmtree(copy / component / "se_exact")
     with pytest.raises(SpliceError, match="se_exact: SOURCE's se is int8_residual"):
         plan_splice(seed, add=copy, drop=["a"])
-
-
-def _validation_errors(release: Path) -> list[str]:
-    import sys
-
-    from opengwasdb.store.convert import validation_verdict
-
-    errors: list[str] = validation_verdict(release, ld_stores=EUR, n_workers=1,
-                                           stream=sys.stderr)["errors"]
-    return errors
 
 
 def _failed(release: Path) -> frozenset[str]:

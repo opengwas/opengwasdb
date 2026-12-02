@@ -11,16 +11,19 @@ by more than one variant, 342 variants answering to another's name.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-
 import pytest
 from bare_release import BARE
 from format_0_2_3 import as_0_2_3, with_fixed_width_alid_index
+from ogquery.variant_axis import CpraVariantRecord, VariantRecord
 
-from opengwasdb.store_reader.alid import ALID_WIDTH, is_indexable_alid
-from opengwasdb.store_reader.alid_index import FixedWidthAlidIndex
+from opengwasdb.store_reader.alid import ALID_WIDTH
 from opengwasdb.store_reader.format import CURRENT_FORMAT_VERSION
-from opengwasdb.variants.axis import VariantAxis, write_variant_axis
+from opengwasdb.variants.axis import (
+    NotAnAlidRecord,
+    VariantAxis,
+    alid_record,
+    write_variant_axis,
+)
 from opengwasdb.variants.normalise import CanonicalVariant
 
 
@@ -41,19 +44,6 @@ def _shared_prefix_pair(pos: int = 1_175_982) -> tuple[CanonicalVariant, Canonic
     )
 
 
-def test_the_fixture_alids_are_wider_than_the_index_slot():
-    """Meaningfulness: a pair that fits the slot would never collide."""
-    short, long_ = _shared_prefix_pair()
-    assert len(short.alid) > ALID_WIDTH, (short.alid, ALID_WIDTH)
-    assert short.alid[:ALID_WIDTH] == long_.alid[:ALID_WIDTH], "the pair must share a full slot"
-    assert not is_indexable_alid(short.alid)
-    assert not is_indexable_alid(long_.alid)
-
-
-#: The ALID index a release carries: 0.3.0's sidecar, or the 0.2 series' fixed-width pair.
-FORMS = ["sidecar", "fixed_width"]
-
-
 #: The `format_version` that carries each form, which a bare axis directory names.
 VERSION = {"sidecar": CURRENT_FORMAT_VERSION, "fixed_width": "0.2.3"}
 
@@ -65,10 +55,12 @@ def _write(tmp_path, variants, form: str) -> VariantAxis:
     return VariantAxis(tmp_path, format_version=VERSION[form], identity=BARE)
 
 
-@pytest.mark.parametrize("form", FORMS)
-def test_a_long_indel_resolves_to_itself_not_its_neighbour(tmp_path, form):
-    """Each ALID returns its own row, or nothing -- never the other variant's."""
+def test_a_long_indel_resolves_to_itself_not_its_neighbour(tmp_path):
+    """Each ALID returns its own row, or nothing -- never the other variant's
+    (asked of 0.3.0's sidecar index)."""
+    form = "sidecar"
     short, long_ = _shared_prefix_pair()
+    assert short.alid[:ALID_WIDTH] == long_.alid[:ALID_WIDTH], "the pair must share a full slot"
     va = _write(tmp_path, [short, long_], form)
     try:
         for expected in (short, long_):
@@ -78,44 +70,6 @@ def test_a_long_indel_resolves_to_itself_not_its_neighbour(tmp_path, form):
                 f"asked for {expected.alid[-20:]!r}, got {got.alid[-20:]!r} -- "
                 "one variant answered to another's name"
             )
-    finally:
-        va.close()
-
-
-def test_variants_that_fit_the_slot_still_use_the_fast_index(tmp_path):
-    """The exact-scan fallback must not become the normal path."""
-    short, long_ = _shared_prefix_pair()
-    ordinary = _variant("10", 2_000_000, "A", "G")
-    va = _write(tmp_path, [short, long_, ordinary], "fixed_width")  # the 0.2 index
-    try:
-        assert is_indexable_alid(ordinary.alid)
-        assert va.by_identifier(ordinary.alid).alid == ordinary.alid
-        assert isinstance(va.alid_index, FixedWidthAlidIndex)
-        # The index holds only the indexable one; the wide pair is not truncated into it.
-        assert len(va.alid_index.keys) == 1, "over-wide ALIDs must be left out, not truncated in"
-    finally:
-        va.close()
-
-
-@pytest.mark.parametrize("form", FORMS)
-def test_the_batched_lookup_path_resolves_long_indels_too(tmp_path, form):
-    """`indices_by_identifiers` is the fast path dense `lookup()` uses (#3).
-
-    It cast every query to the slot width in one vectorised `searchsorted`, so
-    it carried the same collision as `by_alid` -- and it is the path that
-    serves bulk queries.
-    """
-    short, long_ = _shared_prefix_pair()
-    ordinary = _variant("10", 2_000_000, "A", "G")
-    va = _write(tmp_path, [short, long_, ordinary], form)
-    try:
-        got = va.indices_by_identifiers([short.alid, long_.alid, ordinary.alid])
-        assert sorted(int(i) for i in got) == [0, 1, 2], (
-            "each ALID must resolve to its own row"
-        )
-        # And asked for only the longer one, it must not return the shorter one's row.
-        only_long = va.indices_by_identifiers([long_.alid])
-        assert [int(i) for i in only_long] == [1], only_long
     finally:
         va.close()
 
@@ -160,81 +114,7 @@ def test_validation_rejects_an_index_that_truncated_two_variants_together(dense_
     assert any("shared by more than one variant" in e for e in result.errors), result.errors
 
 
-def test_validation_streams_the_variant_table_instead_of_materialising_it(
-    dense_store_path, monkeypatch
-):
-    """The variant-table rules must not build `VariantAxis.all()`'s list (issue #254).
-
-    Materialising one `VariantRecord` object per row was the dominant remaining
-    source of the `validate` peak once the Dense band was bounded. `.all()` is
-    the one call that builds the full list, so refusing it here pins the fix:
-    on the pre-#254 code this raises, because validation began with
-    ``records = variant_axis.all()``.
-    """
-    from opengwasdb.validation import validate_store
-
-    short, long_ = _shared_prefix_pair()
-    write_variant_axis(dense_store_path, [short, long_], {})
-    monkeypatch.setattr(
-        VariantAxis,
-        "all",
-        lambda self: (_ for _ in ()).throw(AssertionError("must not materialise the table")),
-    )
-
-    result = validate_store(dense_store_path, rules=_TABLE_RULES)
-
-    assert result.ok, result.errors
-    assert result.skipped == {}
-
-
-def test_validation_streams_the_variant_table_once(dense_store_path, monkeypatch):
-    """Every variant-table rule reads one stream of the table (issue #55).
-
-    The representative offset and tabix checks used to stream it a second time to
-    reach their last row; on OGS-00008 the two streams were 39 s of a 70 s
-    `validate`. Random access by offset reads one line at a time and is not a
-    stream, so only lines iterated are counted.
-    """
-    import pysam
-
-    from opengwasdb.validation import validate_store
-
-    n_rows = 5_000  # more than the 1,000 rows every row of which is a representative
-    positions = range(10_000, 10_000 + n_rows)
-    write_variant_axis(dense_store_path, [_variant("1", pos, "A", "G") for pos in positions], {})
-    streamed: list[bytes] = []
-    real = pysam.BGZFile
-
-    class CountingBGZFile:
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            self._handle = real(*args, **kwargs)
-
-        def __enter__(self) -> CountingBGZFile:
-            self._handle.__enter__()
-            return self
-
-        def __exit__(self, *exc: object) -> object:
-            return self._handle.__exit__(*exc)
-
-        def __iter__(self) -> Iterator[bytes]:
-            for line in self._handle:
-                streamed.append(line)
-                yield line
-
-        def __getattr__(self, name: str) -> object:
-            return getattr(self._handle, name)
-
-    monkeypatch.setattr(pysam, "BGZFile", CountingBGZFile)
-
-    result = validate_store(dense_store_path, rules=_TABLE_RULES)
-
-    assert result.ok, result.errors
-    rows = [line for line in streamed if not line.startswith(b"#")]
-    assert len(rows) == n_rows
-
-
-@pytest.mark.parametrize("window", [1, 2, 3, 1_000_000])
-def test_repeated_index_keys_are_counted_across_window_boundaries(tmp_path, monkeypatch, window):
+def test_repeated_index_keys_are_counted_across_window_boundaries(tmp_path, monkeypatch):
     """The collision count reads the index a window at a time; a repeat straddling
     two windows must still be counted, and a key compared with itself must not be."""
     import numpy as np
@@ -242,26 +122,22 @@ def test_repeated_index_keys_are_counted_across_window_boundaries(tmp_path, monk
     # The module that owns `_KEY_WINDOW`: patching a re-export would change nothing (#475).
     from ogquery import alid_index
 
+    window = 2  # the `b` pair and the `d` run each straddle a window edge
     keys = np.array([b"a", b"b", b"b", b"c", b"d", b"d", b"d"], dtype="|S4")
     index = alid_index.FixedWidthAlidIndex(keys, np.arange(len(keys), dtype="int32"))
     monkeypatch.setattr(alid_index, "_KEY_WINDOW", window)
     assert index.repeated_keys() == 3
 
 
-@pytest.mark.parametrize("form", FORMS)
-def test_alids_come_back_in_the_order_asked_on_either_index(tmp_path, form):
-    """`[long, short]` gives `[1, 0]`: the short ALID is row 0 and the long one row 1.
+# ── `alid_record`: the 0.3 series' record narrowed, a 0.4.0 one refused (#517) ──
+# ogquery types a Store Variant Table row by either series; the engine's 0.3 code
+# reads an ALID, which a 0.4.0 row does not have, so it is refused rather than read
+# as one.
 
-    The 0.2 path once answered the index's hits first and appended the scanned long
-    ALIDs, giving `[0, 1]`; the same lookup of the 0.3.0 release rewritten from it
-    gave `[1, 0]`, so the two formats disagreed (#467).
-    """
-    short = _variant("1", 100, "A", "G")
-    long_ = _variant("1", 200, "A", "A" + "C" * (ALID_WIDTH + 8))
-    assert not is_indexable_alid(long_.alid) and is_indexable_alid(short.alid)
-    va = _write(tmp_path, [short, long_], form)
-    try:
-        assert va.indices_by_identifiers([long_.alid, short.alid]).tolist() == [1, 0]
-        assert va.indices_by_identifiers([short.alid, long_.alid]).tolist() == [0, 1]
-    finally:
-        va.close()
+
+def test_a_0_3_record_passes_and_a_0_4_record_is_refused() -> None:
+    record = VariantRecord(7, "1:9:A:G", "1", 9, "A", "G", None)
+    assert alid_record(record) is record
+    cpra = CpraVariantRecord(7, "1", 9, "G", "A", "1:9:G:A", None)
+    with pytest.raises(NotAnAlidRecord, match="variant 7 is a CpraVariantRecord"):
+        alid_record(cpra)

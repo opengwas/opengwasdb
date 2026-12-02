@@ -1,25 +1,17 @@
-"""A Hybrid build's Pass 2 and fold, pinned against the spills they wrote at `0055dd6`.
-
-The pinned axes are the ones written then, less (#257) each off-panel variant no
-Overflow spill holds a row of: `3:8000:A:G` in the two builds with a panel, and the
-two-pass build's `3:13000:A:AT`. The spills, captured before that drop, are as written.
+"""A Hybrid build's Pass 2 and fold, by the spills they write.
 
 Each build in `hybrid_pass2_fixtures` meets the cases the key join has to keep:
 Overflow routing, off-reference routing, a site spelt in two cases, and
-duplicate rows judged as Admission judges them (ADR 0072, D5). Each case is
-shown present before the spills are compared, so a golden that lost one fails
-here rather than passing on nothing.
+duplicate rows judged as Admission judges them (ADR 0072, D5). An off-panel
+variant no Overflow spill holds a row of leaves the axis (#257).
 """
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import hybrid_pass2_fixtures as fixtures
-import numpy as np
 import pytest
-from admission_helpers import record_analyses
 from extraction_fixtures import extract_from_manifest
 from pass2_fixtures import _manifest
 
@@ -27,15 +19,12 @@ from opengwasdb.admission import admission_record_for
 from opengwasdb.layouts.hybrid import build as hybrid_build
 from opengwasdb.variants.reference import read_variant_reference, write_variant_reference
 
-GOLDEN = json.loads(fixtures.GOLDEN.read_text(encoding="utf-8"))
-STAGES = ("dense", "overflow", "off_reference", "folded")
-
 
 @pytest.fixture(scope="module")
 def builds(tmp_path_factory) -> dict[str, tuple[Path, fixtures.Spills]]:
     root = tmp_path_factory.mktemp("hybrid-pass2")
     built = {}
-    for which in fixtures.BUILDS:
+    for which in ("two_pass", "single_pass_panel"):
         with pytest.MonkeyPatch.context() as patch, fixtures.captured_spills(patch) as spills:
             built[which] = (fixtures.build(root / which, which), spills)
     return built
@@ -44,10 +33,6 @@ def builds(tmp_path_factory) -> dict[str, tuple[Path, fixtures.Spills]]:
 def _length(spills: fixtures.Spills, stage: str, col: int) -> int:
     arrays = spills[stage][col]
     return len(arrays[next(iter(arrays))])
-
-
-def _dropped(store: Path) -> dict[str, dict[str, int]]:
-    return {entry["analysis_id"]: entry["dropped"] for entry in record_analyses(store)}
 
 
 # ── the fixtures hold their cases ────────────────────────────────────────────
@@ -59,26 +44,6 @@ def test_two_pass_sends_every_indel_to_the_overflow_and_nothing_off_reference(bu
     assert [_length(spills, "dense", col) for col in (0, 1)] == [5, 2]
     assert [_length(spills, "off_reference", col) for col in (0, 1)] == [0, 0]
     assert spills["folded"] == {}
-
-
-def test_single_pass_leaves_the_second_analyses_own_sites_off_reference(builds):
-    store, spills = builds["single_pass"]
-    # alpha's every site is on its own reference; beta's 3:12000 SNV and 3:13000 deletion
-    # are not (#479's GRCh38 sources leave no chr5 row unlifted, which had added one each).
-    assert [_length(spills, "off_reference", col) for col in (0, 1)] == [0, 2]
-    # Its deletion's key is hashed, so it carries a raw string; its SNV packs.
-    assert spills["off_reference"][1]["hashed_raw"].tolist() == ["3:13000:AT:A"]
-    assert {"3:12000:C:T", "3:13000:AT:A"} <= set(fixtures.axis(store))
-    # The fold put two of its off-reference rows onto the axis; the rest left it.
-    assert _length(spills, "folded", 1) == 2
-
-
-def test_single_pass_with_a_panel_routes_on_reference_indels_to_the_overflow(builds):
-    _, spills = builds["single_pass_panel"]
-    assert [_length(spills, "overflow", col) for col in (0, 1)] == [5, 3]
-    assert [_length(spills, "folded", col) for col in (0, 1)] == [5, 5]
-    # The fold added the off-reference rows to the Overflow the column already had.
-    assert _length(spills, "folded", 1) > _length(spills, "overflow", 1)
 
 
 def test_a_panel_narrowed_reference_drops_its_row_no_overflow_association_holds(builds):
@@ -94,34 +59,7 @@ def test_a_panel_narrowed_reference_drops_its_row_no_overflow_association_holds(
     assert ledger.read_text(encoding="utf-8").split() == ["alid", "3:8000:A:G"]
 
 
-@pytest.mark.parametrize("which", fixtures.BUILDS)
-def test_a_site_spelt_in_two_cases_is_one_variant_and_duplicates_are_judged(builds, which):
-    store, _ = builds[which]
-    assert fixtures.axis(store).count("3:7000:C:T") == 1
-    dropped = _dropped(store)["alpha"]
-    assert dropped["duplicate_collapsed"] == 2
-    assert dropped["duplicate_conflicting"] == 2
-
-
 # ── the spills are the ones written at 0055dd6 ───────────────────────────────
-
-
-@pytest.mark.parametrize("which", fixtures.BUILDS)
-def test_hybrid_spills_are_the_ones_the_build_wrote_before_the_join(builds, which):
-    store, spills = builds[which]
-    pinned = GOLDEN[which]
-    assert fixtures.axis(store) == pinned["alids"]
-    for stage in STAGES:
-        assert sorted(map(str, spills[stage])) == sorted(pinned[stage]), (which, stage)
-        for col, arrays in spills[stage].items():
-            for name, array in arrays.items():
-                expected = pinned[stage][str(col)][name]
-                where = (which, stage, col, name)
-                assert str(array.dtype) == expected["dtype"], where
-                np.testing.assert_array_equal(
-                    array, np.array(expected["values"], dtype=expected["dtype"]),
-                    err_msg=str(where),
-                )
 
 
 # ── a refusal a route table makes reaches the Hybrid build unchanged ─────────

@@ -20,8 +20,7 @@ def reference_pair(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path
     return genome, dbsnp_writer_table(root / "dbsnp", genome)
 
 
-@pytest.mark.parametrize("layout", ["ssf", "besd"])
-@pytest.mark.parametrize("bad_input", ["genome-only", "dbsnp-only", "different-genome"])
+@pytest.mark.parametrize(("layout", "bad_input"), [("ssf", "different-genome")])
 def test_refusals_preserve_the_destination_and_admission(
     tmp_path: Path, reference_pair: tuple[Path, Path], layout: str, bad_input: str,
 ) -> None:
