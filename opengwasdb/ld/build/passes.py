@@ -82,9 +82,7 @@ class Plan:
 
     def sexes_of(self, index: int) -> alleles.Sexes:
         """The sexes of fileset `index`'s mask, in the sample order."""
-        at = self.masks[index].samples
-        s = self.sexes
-        return alleles.Sexes(tuple(s.iids[i] for i in at), s.male[at], s.known[at])
+        return self.sexes.subset(self.masks[index].samples)
 
 
 def plan(pgens: tuple[Path, ...], keep: Path, pcs: Path | None, panel: str) -> Plan:
@@ -112,7 +110,7 @@ def require_masked_haploid(the_plan: Plan) -> None:
     fileset whose every variant the filters would drop is refused all the same, never left out
     of the Store in silence."""
     n = the_plan.samples.n
-    for read, mask in zip(the_plan.filesets, the_plan.masks, strict=True):
+    for index, (read, mask) in enumerate(zip(the_plan.filesets, the_plan.masks, strict=True)):
         if mask.covers(n):
             continue
         names = [chromosome_of(label, first, the_plan.panel)
@@ -124,6 +122,25 @@ def require_masked_haploid(the_plan: Plan) -> None:
                 f"kept samples and holds chromosome {', '.join(others)}; only Y and MT are read "
                 "from a mask of the sample axis (#538, ADR 0113)"
             )
+        if "Y" in names:
+            _require_y_males(the_plan, index)
+
+
+def _require_y_males(the_plan: Plan, index: int) -> None:
+    """A Y fileset's mask, its conversion's Effective Keep, holds males alone by the psams' SEX
+    (#538): a female has no Y, and a keep that says otherwise is refused, naming it, before a
+    call is decoded."""
+    sexes = the_plan.sexes_of(index)
+    others = [iid for iid, male, known in zip(sexes.iids, sexes.male, sexes.known, strict=True)
+              if not (male and known)]
+    if others:
+        pgen = the_plan.filesets[index].pgen
+        raise InputError(
+            f"panel {the_plan.panel}: {pgen.name} holds chromosome Y and is read for "
+            f"{len(sexes.iids)} samples, {len(others)} of them not male by the psams' SEX, such "
+            f"as {', '.join(others[:3])}: its Effective Keep, {pgen.stem}.keep, must hold males "
+            "alone (#538, ADR 0113)"
+        )
 
 
 def _masked_filesets(

@@ -28,6 +28,7 @@ from typing import Any
 
 import build_fixtures as fx
 import numpy as np
+import numpy.typing as npt
 import panel_genome
 import pytest
 import test_build_ploidy as ploidy
@@ -43,6 +44,8 @@ from opengwasdb.ld.build.inputs import Samples, psam_column, psam_iids, read_kee
 from opengwasdb.ld.format import NEAR_BP
 
 K = 10
+#: A missing call, as a pgen holds it.
+MISSING = -9
 
 
 def mt_covered() -> list[str]:
@@ -51,12 +54,25 @@ def mt_covered() -> list[str]:
     return [iid for i, iid in enumerate(kept) if i % 5]
 
 
+def uncovered() -> npt.NDArray[np.int64]:
+    """The psam columns of the samples MT's conversion left out, every fifth: they have no chrM
+    call, so their MT calls are missing, as a sample's with no call at all are."""
+    covered = set(mt_covered())
+    return np.array(
+        [i for i, iid in enumerate(psam_iids(testdata.panel().psam, fx.PANEL_ID))
+         if iid not in covered],
+        dtype=np.int64,
+    )
+
+
 def filesets(root: Path) -> dict[str, Path]:
     """The Y and MT filesets of the module docstring, each with its effective keep beside it."""
     calls = ploidy.hemizygous(fx.hard_calls()[ploidy.chr22()], np.ones(ploidy.N, dtype=np.bool_))
     y = ploidy.write(root / "y", "Y", calls)
     shutil.copyfile(ploidy.males_keep(root), root / "y.keep")
-    mt = ploidy.write(root / "mt", "MT", calls, positions=ploidy.mt_positions())
+    mt_calls = calls.copy()
+    mt_calls[:, uncovered()] = MISSING
+    mt = ploidy.write(root / "mt", "MT", mt_calls, positions=ploidy.mt_positions())
     covered = mt_covered()
     _write_keep(root / "mt.keep", covered)
     ploidy.converted(mt, Samples(tuple(covered)).sha256())
@@ -242,6 +258,104 @@ def test_a_partial_x_fileset_is_refused_before_its_variants_are_filtered(
     pgens = (testdata.panel().pgen, x)
     with pytest.raises(opengwasdb.ld.InputError, match=r"x\.pgen is read for 616 of the 771.*X"):
         build_genotypes(fx.inputs(testdata.panel().pgen, pgen=pgens), tmp_path / "store")
+
+
+def _read_for(record: dict[str, Any], stem: str, columns: list[int]) -> None:
+    """`stem`'s fileset rewritten, consistently, to read the psam `columns` (ascending), which
+    are the axis's positions too (every fileset here lists the Test Panel's samples in its
+    order): its subset, its mask's positions and its mask's digest all agree, so only the source
+    can tell what was read."""
+    fileset = next(f for f in record["filesets"] if f["pgen"]["path"].endswith(f"{stem}.pgen"))
+    iids = psam_iids(testdata.panel().psam, fx.PANEL_ID)
+    mask = record["sample_masks"][fileset["mask"]]
+    assert len(columns) == mask["n"] and fileset["order"] is None
+    fileset["subset"], mask["samples"] = list(columns), list(columns)
+    mask["samples_sha256"] = Samples(tuple(iids[i] for i in columns)).sha256()
+
+
+def test_a_y_mask_consistently_rewritten_to_a_female_fails_validation(
+    made: dict[str, Path], one: Path, tmp_path: Path
+) -> None:
+    """The review's tampering: Y's subset, mask positions and digest rewritten together to read a
+    female in place of a male, Y's recorded females left at 0. Every record agrees with every
+    other, so validation holds Y's mask to the source psams' males: it names the female."""
+    copy, root, held = private_sidecar_copy(one, tmp_path)
+    sexes = _psam_sexes(made["y"])
+    female = next(i for i, sex in enumerate(sexes) if sex == "2")
+    y = next(f for f in held["filesets"] if f["pgen"]["path"].endswith("y.pgen"))
+    _read_for(held, "y", sorted([*y["subset"][1:], female]))
+    assert held["chromosomes"]["Y"]["females"] == 0, "the record still says no female"
+    root.attrs["genotype_store"] = held
+    findings = opengwasdb.ld.validate(copy)["genotypes.masks"]
+    named = psam_iids(testdata.panel().psam, fx.PANEL_ID)[female]
+    assert any("not give as male" in f.message and named in f.message for f in findings), findings
+
+
+def test_an_mt_mask_consistently_rewritten_to_a_sample_with_no_chrm_call_fails_validation(
+    one: Path, tmp_path: Path
+) -> None:
+    """MT's subset, mask positions and digest rewritten together to read a sample its conversion
+    left out (no chrM call) in place of one it kept: validation reads MT's calls for its mask and
+    names the sample with none."""
+    copy, root, held = private_sidecar_copy(one, tmp_path)
+    mt = next(f for f in held["filesets"] if f["pgen"]["path"].endswith("mt.pgen"))
+    left_out = int(uncovered()[1])
+    assert left_out not in mt["subset"]
+    _read_for(held, "mt", sorted([*mt["subset"][1:], left_out]))
+    root.attrs["genotype_store"] = held
+    findings = opengwasdb.ld.validate(copy)["genotypes.masks"]
+    assert any("no chrM call" in f.message for f in findings), findings
+
+
+def test_an_axis_permuted_by_the_fileset_that_sets_it_fails_validation(
+    one: Path, tmp_path: Path
+) -> None:
+    """The main fileset, which sets the axis, reads two samples swapped (both outside Y's and MT's
+    masks, so neither mask moves and every digest, a set's, agrees). Checked against itself the
+    axis passed; validation holds it to the psam's own order (ADR 0113, decision 1)."""
+    copy, root, held = private_sidecar_copy(one, tmp_path)
+    main = held["filesets"][0]
+    assert held["sample_masks"][main["mask"]]["n"] == held["panel"]["n"] and main["order"] is None
+    masked = {i for m in held["sample_masks"] if m["n"] < held["panel"]["n"] for i in m["samples"]}
+    a, b = [i for i in range(held["panel"]["n"]) if i not in masked][:2]
+    order = list(range(held["panel"]["n"]))
+    order[a], order[b] = b, a
+    main["order"] = order
+    root.attrs["genotype_store"] = held
+    findings = opengwasdb.ld.validate(copy)["genotypes.masks"]
+    assert any("psam's own order" in f.message for f in findings), findings
+
+
+@pytest.mark.parametrize("chrom", ["Y", "MT"])
+def test_an_effective_keep_holding_a_sample_outside_its_chromosome_is_refused_at_build(
+    made: dict[str, Path], tmp_path: Path, chrom: str
+) -> None:
+    """Y's Effective Keep given a female in place of a male, or MT's a sample with no chrM call
+    in place of one with calls, its conversion record rehashed to match: the build refuses it.
+    Y is judged by the psams' SEX before a call is decoded, naming the keep; MT by its calls,
+    since a sample with no chrM call has none (build-inputs §7)."""
+    stem = chrom.lower()
+    iids = psam_iids(testdata.panel().psam, fx.PANEL_ID)
+    kept = read_keep(made["root"] / f"{stem}.keep", fx.PANEL_ID)
+    if chrom == "Y":
+        sexes = _psam_sexes(made["y"])
+        outside = next(iid for iid, sex in zip(iids, sexes, strict=True) if sex == "2")
+        refusal = r"y\.pgen holds chromosome Y.*1 of them not male.*y\.keep"
+    else:
+        outside = iids[int(uncovered()[1])]
+        refusal = r"missing genotype"
+    assert outside not in kept
+    pgen = tmp_path / f"{stem}.pgen"
+    for ext in ("pgen", "pvar", "psam"):
+        shutil.copyfile(made[stem].with_suffix(f".{ext}"), pgen.with_suffix(f".{ext}"))
+    swapped = [outside, *kept[1:]]
+    _write_keep(tmp_path / f"{stem}.keep", swapped)
+    ploidy.converted(pgen, Samples(tuple(swapped)).sha256(), chrom)
+    with pytest.raises(opengwasdb.ld.InputError, match=refusal):
+        build_genotypes(
+            fx.inputs(testdata.panel().pgen, pgen=(testdata.panel().pgen, pgen)),
+            tmp_path / "store",
+        )
 
 
 # ── seam 3: each chromosome's n and t_far, recorded and validated ──────────────────────────────

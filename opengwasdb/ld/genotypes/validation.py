@@ -10,15 +10,20 @@ import numpy.typing as npt
 import zarr
 from ogquery.ld.genotypes.layout import (
     ARRAYS,
+    MALE,
     READABLE,
     ChromosomeSamples,
+    axis_order_problem,
     check_input,
     chromosome_samples,
+    known_sexes,
     mapped_arrays,
     mask_selection_problem,
+    open_filesets,
     samples_sha256,
     selected_iids,
 )
+from ogquery.ld.genotypes.pgen import Genotypes
 
 from opengwasdb.ld.format import VALIDATION_RULES, REncoding, t_far
 from opengwasdb.ld.store import Finding, layout
@@ -171,7 +176,10 @@ def _masks(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:
     - each fileset is read for its mask's samples, in the axis's order: its psam's IIDs, as it
       selects and orders them, are the axis's at the mask's positions (the axis being the
       selection of a fileset of the whole mask);
-    - every row on a chromosome is in a fileset of that chromosome's mask.
+    - every row on a chromosome is in a fileset of that chromosome's mask;
+    - against the sources, not the record alone: the axis is its fileset's psam's own order, Y's
+      mask holds only samples the psams give as male, and MT's only samples with a chrM call
+      (each read at every MT row the store holds).
     """
     held = chromosome_samples(record)
     if held is None:
@@ -187,6 +195,10 @@ def _masks(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:
     _fileset_masks(path, record, masks)
     _fileset_order(path, record, masks)
     _row_masks(path, root, record, {name: c.mask for name, c in held.items()})
+    if "Y" in held:
+        _y_males(path, record, held["Y"].mask)
+    if "MT" in held:
+        _mt_calls(path, root, record)
 
 
 def _chromosome(
@@ -261,6 +273,12 @@ def _fileset_order(path: Path, record: dict[str, Any], masks: list[dict[str, Any
     whole = [f for f in filesets if masks[int(f["mask"])]["n"] == record["panel"]["n"]]
     if not whole:
         raise ValueError(f"{path}: no fileset is read for the whole sample axis")
+    problem = axis_order_problem(whole[0]["subset"], whole[0]["order"])
+    if problem is not None:
+        raise ValueError(
+            f"{path}: {Path(whole[0]['pgen']['path']).name} sets the sample axis and {problem}; "
+            "the axis is the psam's own order (ADR 0113, decision 1)"
+        )
     axis = _read_iids(path, whole[0])
     for fileset in filesets:
         mask = masks[int(fileset["mask"])]
@@ -269,6 +287,51 @@ def _fileset_order(path: Path, record: dict[str, Any], masks: list[dict[str, Any
             raise ValueError(
                 f"{path}: {Path(fileset['pgen']['path']).name}, sample mask {fileset['mask']}, "
                 f"{problem}"
+            )
+
+
+def _y_males(path: Path, record: dict[str, Any], mask: int) -> None:
+    """Y is read only for samples the store's psams give as male (`known_sexes`, the sexes the
+    build read): a female has no Y, and the recorded `females` is the record's claim, not the
+    source's (#538)."""
+    sexes = known_sexes([path / str(f["psam"]["path"]) for f in record["filesets"]])
+    for fileset in record["filesets"]:
+        if int(fileset["mask"]) != mask:
+            continue
+        others = [iid for iid in _read_iids(path, fileset) if sexes.get(iid) != MALE]
+        if others:
+            raise ValueError(
+                f"{path}: chromosome Y's {Path(fileset['pgen']['path']).name} is read for "
+                f"{len(others)} sample(s) its psams do not give as male (SEX {MALE}), such as "
+                f"{', '.join(others[:3])}: Y is read from males alone (ADR 0113)"
+            )
+
+
+def _mt_calls(path: Path, root: zarr.Group, record: dict[str, Any]) -> None:
+    """MT is read only for samples with a chrM call: each MT row the store holds is read for its
+    mask's samples, and a sample with no call there is one the MT conversion leaves out (its
+    complete-variant rule, ADR 0109 decision 13), so a mask holding one is refused (#538)."""
+    (start, stop), = [
+        (c["row_start"], c["row_stop"])
+        for c in root["variants"].attrs["chromosomes"]
+        if c["name"] == "MT"
+    ]
+    arrays = mapped_arrays(path, record["arrays"])
+    files = np.asarray(arrays["fileset"][start:stop])
+    rows = np.asarray(arrays["pgen_row"][start:stop])
+    for index in np.unique(files).tolist():
+        described = record["filesets"][index]
+        (fileset,) = open_filesets(path, [described])
+        with Genotypes(fileset) as genotypes:
+            calls = genotypes.rows(rows[files == index])
+        uncalled = np.flatnonzero((calls < 0).any(axis=0))
+        if len(uncalled):
+            read = _read_iids(path, described)
+            raise ValueError(
+                f"{path}: chromosome MT's {fileset.pgen.name} is read for {len(uncalled)} "
+                f"sample(s) with no chrM call at some of its rows, such as "
+                f"{', '.join(read[int(i)] for i in uncalled[:3])}: MT is read from the samples "
+                "with a chrM call alone (ADR 0113)"
             )
 
 

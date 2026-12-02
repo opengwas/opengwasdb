@@ -24,15 +24,15 @@ from typing import Final
 import numpy as np
 import numpy.typing as npt
 from ogquery.ld.format import InputError
+from ogquery.ld.genotypes.layout import FEMALE, MALE, known_sexes
 
-from opengwasdb.ld.build.inputs import psam_column
 from opengwasdb.variants.ploidy import Zone
 
-#: plink's psam SEX codes, the one owner of them: what `scripts/ld/make_sex_file.py` writes and
-#: every reader here reads. Anything but MALE or FEMALE (0, NA, a blank) is unknown; UNKNOWN is
-#: the code a writer gives a sample whose sex it does not know.
-MALE: Final = "1"
-FEMALE: Final = "2"
+#: plink's psam SEX codes: MALE and FEMALE are ogquery's (`ogquery.ld.genotypes.layout`, their
+#: one owner, which a Genotype Store's validation reads too); what
+#: `scripts/ld/make_sex_file.py` writes and every reader here reads. Anything but MALE or FEMALE
+#: (0, NA, a blank) is unknown; UNKNOWN is the code a writer gives a sample whose sex it does not
+#: know.
 UNKNOWN: Final = "0"
 
 
@@ -53,28 +53,26 @@ class Sexes:
     def females(self) -> int:
         return int((~self.male & self.known).sum())
 
+    def subset(self, at: npt.NDArray[np.bool_] | npt.NDArray[np.int64]) -> Sexes:
+        """These sexes at `at`, a selection (booleans) or positions, in that order: the one way
+        a mask's or a rule's samples take their sexes (`passes.Plan.sexes_of`, `haploid`)."""
+        positions = np.flatnonzero(at) if at.dtype == np.bool_ else at
+        return Sexes(
+            tuple(self.iids[int(i)] for i in positions), self.male[positions], self.known[positions]
+        )
+
 
 def sexes(psams: list[Path], iids: tuple[str, ...], panel: str) -> Sexes:
-    """The kept samples' sex from every fileset's psam: a sample two psams give different known
-    sexes is refused, since one of them is wrong and a build cannot say which."""
-    found: dict[str, str] = {}
-    for psam in psams:
-        _merge_known(found, psam_column(psam, "SEX", panel) or {}, psam.name, panel)
+    """The kept samples' sex from every fileset's psam (`known_sexes`, ogquery's one owner): a
+    sample two psams give different known sexes is refused, since one of them is wrong and a build
+    cannot say which."""
+    found = known_sexes(psams, panel=panel)
     codes = [found.get(iid, "") for iid in iids]
     return Sexes(
         iids,
         np.array([c == MALE for c in codes], dtype=np.bool_),
         np.array([c in (MALE, FEMALE) for c in codes], dtype=np.bool_),
     )
-
-
-def _merge_known(found: dict[str, str], codes: dict[str, str], name: str, panel: str) -> None:
-    """Add one psam's known sexes to `found`, refusing a sample it disagrees on."""
-    for iid, code in codes.items():
-        if code in (MALE, FEMALE) and found.setdefault(iid, code) != code:
-            raise InputError(
-                f"panel {panel}: sample {iid} is SEX {found[iid]} in one psam and {code} in {name}"
-            )
 
 
 def require_known(sexes: Sexes, chromosome: str, panel: str) -> None:

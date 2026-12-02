@@ -132,18 +132,9 @@ def psam_iids(psam: Path, panel: str) -> list[str]:
 
 def psam_column(psam: Path, name: str, panel: str) -> dict[str, str] | None:
     """A psam column's values by IID (such as `SEX`), or None when its header has no such
-    column: the reader `psam_iids` is, with its refusals, and a row of the wrong width refused."""
-    lines = _lines(psam, panel)
-    header = lines[0].split()
-    iid = _iid_column(header, psam.name, panel)
-    if name not in _names(header):
-        return None
-    column = _names(header).index(name)
-    rows = [line.split() for line in lines[1:] if line.strip()]
-    for fields in rows:
-        if len(fields) != len(header):
-            raise InputError(f"panel {panel}: {psam.name} has a row of {len(fields)} fields")
-    return {fields[iid]: fields[column] for fields in rows}
+    column, through its one owner, ogquery's `ogquery.ld.genotypes.layout.psam_column`, with
+    `psam_iids`' refusals and a row of the wrong width refused (#538)."""
+    return layout.psam_column(psam, name, panel=panel)
 
 
 def _lines(path: Path, panel: str) -> list[str]:

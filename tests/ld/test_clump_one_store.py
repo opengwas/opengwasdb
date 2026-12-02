@@ -172,6 +172,30 @@ def _same_clumps(one: list[Any], other: list[Any]) -> None:
         np.testing.assert_array_equal(mine.r, theirs.r)
 
 
+# The fixtures are asserted meaningful first, one stage a test, so each stage's build is its own
+# test's setup and no one setup carries them all (CONTRIBUTING.md, Test tiers: 5 s).
+
+
+def test_the_fixture_s_filesets_hold_par1_and_non_par_x_beside_y_and_mt(
+    made: dict[str, Path],
+) -> None:
+    positions = x_positions()
+    assert (positions <= X_PAR1_STOP).sum() == PAR_RECORDS and (positions > X_PAR1_STOP).any()
+    assert {"x", "y", "mt", "byte_genome"} <= set(made)
+
+
+def test_the_one_store_holds_x_whole_and_y_and_mt_on_their_masks(one: Path) -> None:
+    with open_ld_store(one) as ld:
+        held = ld.provenance["chromosomes"]
+    assert {name: held[name]["n"] for name in held} == {"X": 771, "Y": 386, "MT": 616}
+
+
+def test_the_hybrid_is_two_analyses_of_the_one_store_s_ancestry(release: Path) -> None:
+    from opengwasdb.clumps import ancestries
+
+    assert ancestries(open_store(release)) == [ANCESTRY, ANCESTRY]
+
+
 def test_the_one_store_is_recorded_for_y_and_mt_at_their_own_n_and_t_far(
     one: Path, release: Path, tmp_path: Path
 ) -> None:

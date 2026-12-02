@@ -11,13 +11,19 @@
   Stores code for code, and the autosomes' equals the main Store's. A fileset read for fewer
   samples than the keep that holds any chromosome but Y or MT is refused by its pvar's
   chromosomes, before a call is decoded (`passes.require_masked_haploid`), so one whose variants
-  the filters would all drop is never left out in silence. An LD Store build refuses a
+  the filters would all drop is never left out in silence; a Y fileset whose Effective Keep
+  holds a sample the psams do not give as male is refused there too, naming the keep.
+  `genotypes.masks` also checks the masks against their sources, not the record alone: the
+  fileset that sets the axis reads its psam in its own order, Y's mask holds only the psams'
+  males, and MT's only samples with a call at every MT row. An LD Store build refuses a
   fileset read for fewer samples than its keep. Genotype Stores of 0.1.0 and 0.2.0, the interim
   EUR main, Y and MT Stores included, still read, validate and clump. Needs ogquery's 0.3.0
   Genotype Store reader. **Breaking:** a package before this one refuses a 0.3.0 Genotype Store;
   `record.conversions` takes each pgen's `samples_sha256`, and `SidecarWriter` takes `masks` and
   `chromosome_masks`. New: `opengwasdb.ld.genotypes.mask`, `variant_set.masked_variant_set`,
-  `passes.Plan.masks`, `sexes_of` and `masked_pgens`, and `passes.fileset_covariates`.
+  `passes.Plan.masks`, `sexes_of` and `masked_pgens`, `passes.fileset_covariates` and
+  `require_masked_haploid`, `inputs.pvar_chromosomes`, `variant_set.chromosome_of` and
+  `alleles.Sexes.subset`; `alleles.MALE` and `FEMALE`, and the psam SEX read, are ogquery's.
   Clumping reads Y and MT from the one Store: given as an ancestry's `--ld-store`, a 0.3.0
   Genotype Store holding them clumps its Y and MT rows at each chromosome's t_far, and
   `ld_stores_y` and `ld_stores_mt` record it with that chromosome's n and t_far
@@ -26,5 +32,5 @@
   them (EUR's Y and MT beside Pan-UKB's LD Store); another store given beside a 0.3.0 Store holding
   that chromosome is refused, the same path accepted. A CLI help change for opengwasdb-stores'
   documentation. Requires ogquery's Genotype Store 0.3.0 reader, which also judges a request on a
-  masked chromosome by its own t_far: pinned by git, temporarily, to ogquery `1761c4f`
+  masked chromosome by its own t_far: pinned by git, temporarily, to ogquery `624fe29`
   (`>=0.10.1.dev0,<0.11`) until it is released.

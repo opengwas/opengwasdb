@@ -20,7 +20,9 @@ What this ADR changes in other documents:
 - [ADR 0109](0109-x-y-and-mt-in-ld-references.md) decisions 5 and 14 are **superseded for Genotype
   Stores**. A Genotype Store no longer needs a Store of Y alone or of MT alone: its Y and MT sit
   beside the autosomes and X. Decision 5 stands for LD Stores, which keep one sample axis, and
-  `--ld-store-y` and `--ld-store-mt` stay for them and for Genotype Stores before 0.3.0. Its
+  `--ld-store-y` and `--ld-store-mt` stay for them, for Genotype Stores before 0.3.0, and for a
+  0.3.0 Genotype Store of Y alone or MT alone beside an LD Store that does not hold that
+  chromosome (decision 7). Its
   "Considered options" entry deferring "a per-chromosome sample axis" is taken here, for Genotype
   Stores. Decisions 6 (PCs stay autosomal, borrowed by Y and MT), 7 (`mac_min_haploid`) and 13 (Y
   and MT keep complete variants only) stand unchanged.
@@ -47,7 +49,9 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
 ## Decision
 
 1. **Genotype Store format 0.3.0.** One sample axis, the ancestry's keep (n = `panel.n`), in the
-   order of the first fileset holding every kept sample. Each fileset, and each chromosome it
+   order of the first fileset holding every kept sample: its psam's own order, which that
+   fileset reads unpermuted (a permutation there would move every mask onto other samples while
+   every digest, a set's, agreed). Each fileset, and each chromosome it
    holds, is read from a **sample mask** of the axis: every kept sample for the autosomes and X;
    the Effective Keep of the Y or MT conversion for Y and MT. Provenance records `sample_masks`
    (each mask's positions on the axis, n, `samples_sha256` and its rows of `basis.npy`) and
@@ -64,7 +68,8 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    converted for other samples and with no Effective Keep beside it is refused, naming it.
 
 3. **Only Y and MT are read from a mask.** A fileset read for fewer samples than the axis holding
-   any other chromosome is refused. The autosomes, whose windows the PC Check scans, and X keep
+   any other chromosome is refused, judged by every chromosome its pvar names before a call is
+   decoded, so one whose variants the filters would all drop is refused rather than left out. The autosomes, whose windows the PC Check scans, and X keep
    every sample. A fileset of every kept sample sets the axis, and a build with none is refused.
 
 4. **Each mask has its own covariate basis.** The covariates are the Store's: the intercept and
@@ -82,8 +87,11 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    positions than its mask's on the axis (the axis being the selection of a fileset of the whole
    axis), and, per request, rows whose fileset is read for another mask than their chromosome's. It keeps a chromosome's pairs at that chromosome's
    floors. `genotypes.masks` validates the masks, the chromosomes' n, t_far and floors, Y's
-   females (0), the fileset selections against the axis (IIDs and order), and each chromosome's
-   rows against its mask.
+   females (0), the axis's fileset against its psam's own order, the fileset selections against
+   the axis (IIDs and order), and each chromosome's rows against its mask; and, against the
+   sources, Y's mask against the psams' males and MT's against its calls (a sample with no
+   chrM call has none). The build refuses the same Y mask before decoding, and the same MT mask
+   as a missing call.
 
 6. **An LD Store keeps one sample axis.** An LD Store build refuses a fileset read for fewer
    samples than its keep, naming it and pointing to a Genotype Store or to a build of the
@@ -101,8 +109,12 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    1 of #538). They give an ancestry a store of Y or MT alone beside an LD Store that does not hold
    that chromosome: an LD Store, a Genotype Store before 0.3.0, or a 0.3.0 Genotype Store of Y
    alone or MT alone, judged as ADR 0109 decision 5 judges a Y or MT Store. This is what EUR
-   clumping needs: its LD Store is Pan-UKB's, with no Y or MT, and its Y and MT come from the
-   HGDP+1kGP EUR Genotype Store. Where the ancestry's LD Store already holds the chromosome under
+   clumping needs: its LD Store is Pan-UKB's, with no Y or MT, so **EUR's Y and MT come as two
+   standalone Stores beside the Pan-UKB primary**, a Genotype Store of HGDP+1kGP EUR's Y alone
+   and one of its MT alone, each given with its flag. The one HGDP+1kGP EUR Genotype Store
+   cannot stand in for them there: a flag refuses a Store that holds other chromosomes beside
+   Y or MT (`clumps._judge_haploid`), so EUR's Y and MT Stores are still built on their own.
+   Where the ancestry's LD Store already holds the chromosome under
    its own mask, the flag naming another path is refused (the rows would have two stores and the
    choice would go unrecorded), and naming the same path is accepted as that Store, so a splice
    that re-gives each recorded store replays unchanged.
@@ -114,8 +126,11 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    (`threshold_below_t_far`, naming the chromosome and its t_far). `Proxies.t_far` and
    `LDMatrix.t_far` publish the largest t_far of their chromosomes, and a matrix over
    chromosomes of different t_far labels each cell's Bound by its own chromosome's
-   (`LDMatrixByChromosome.t_far_by_chromosome`). On EUR, Y's t_far is 0.0792 and the Store's
-   0.0314: a Y proxies request at r² 0.05 is refused, as the Y Store refuses it.
+   (`LDMatrixByChromosome.t_far_by_chromosome`). A request names a chromosome whether or not
+   its variants are present: an Absent key is judged by the chromosome it names (where the
+   Store holds it), and an empty region publishes its chromosome's t_far. On EUR, Y's t_far is
+   0.0792 and the Store's 0.0314: a Y proxies request at r² 0.05 is refused, its key present or
+   Absent, as the Y Store refuses it.
 
 ## Considered options
 

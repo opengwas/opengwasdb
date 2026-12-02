@@ -47,7 +47,8 @@ each fileset, together with its original sample count and panel name.
 
 One Genotype Store per ancestry holds the autosomes, X (with its PARs), Y and MT (#538,
 ADR 0113). Its **sample axis** is the keep file's samples, n = `panel.n`, in the order of the
-first fileset that holds them all. Each fileset, and every chromosome it holds, is read from a
+first fileset that holds them all: that fileset's psam order, which it reads unpermuted and in
+ascending order. Each fileset, and every chromosome it holds, is read from a
 **sample mask** of that axis:
 
 | chromosome | mask |
@@ -59,7 +60,11 @@ first fileset that holds them all. Each fileset, and every chromosome it holds, 
 A Y or MT fileset whose Conversion Record's `samples_sha256` is not the keep file's is read for
 its Effective Keep, which must sit beside it, hash to that `samples_sha256` and hold only kept
 samples; without it the build is refused, naming it. Only Y and MT are read from fewer samples
-than the axis holds, a fileset of every kept sample must set the axis, and an LD Store build
+than the axis holds: a fileset read for fewer whose pvar names any other chromosome is refused
+by those chromosomes before a call is decoded, so one whose variants the filters would all drop
+is refused all the same. A Y fileset's mask must hold males alone by the psams' SEX, refused
+before a call is decoded; an MT fileset's, samples with a chrM call, refused as a missing call
+(build-inputs §7). A fileset of every kept sample must set the axis, and an LD Store build
 refuses any mask but the whole axis (an LD Store keeps one sample axis and one n).
 
 A chromosome is computed over its mask alone. Its covariates are the intercept and the Store's
@@ -115,9 +120,12 @@ nonnegative row/in-range fileset mappings. From 0.3.0, `genotypes.masks` checks 
 masks: each mask's samples are distinct ascending positions of the axis, n of them, its basis
 rows follow the previous mask's, and one mask is the whole axis (`panel.samples_sha256`); the
 store records exactly its variant table's chromosomes, each with its mask's n, t_far = t_far(n,
-k) and both floors from it; only Y and MT are read from fewer samples, Y from no female; each
-fileset's psam IIDs, as it selects and orders them, are the axis's at its mask's positions; and
-every row of a chromosome is in a fileset of that chromosome's mask. A missing prerequisite is a finding,
+k) and both floors from it; only Y and MT are read from fewer samples, Y from no female; the
+fileset that sets the axis reads its psam in its own order; each fileset's psam IIDs, as it
+selects and orders them, are the axis's at its mask's positions; every row of a chromosome is
+in a fileset of that chromosome's mask; and, against the sources rather than the record, Y's
+mask holds only samples the psams give as male (SEX 1) and MT's only samples with a call at
+every MT row the store holds. A missing prerequisite is a finding,
 not a passed rule. Input/array content is immutable during reading; hashes are
 integrity pins, not producer authentication.
 
