@@ -52,7 +52,7 @@ from opengwasdb.layouts.ragged.cpra_rows import (
     CpraHarvest,
     HeldRows,
     on_cpras,
-    read_lift_placements,
+    settle_batches,
 )
 from opengwasdb.layouts.ragged.provenance import ragged_provenance
 from opengwasdb.layouts.ragged.ssf_lift import (
@@ -703,13 +703,12 @@ class _Settling:
             for at, batch in enumerate(batches)
         ]
         declared = [batch.declarations(every_row, label) for batch in batches]
-        if how.lifted:
-            read_lift_placements(
-                batches, held, declared, self.settlement, gate.rules.analysis_id
-            )
+        settled = settle_batches(
+            batches, held, declared, self.settlement, gate.rules.analysis_id
+        )
         out = []
-        for batch, one, said in zip(batches, held, declared, strict=True):
-            rows = on_cpras(batch, one, said, gate, self.settlement)
+        for batch, one, rows_settled in zip(batches, held, settled, strict=True):
+            rows = on_cpras(batch, one, rows_settled, gate)
             self.harvest.add(rows, one, rank)
             out.append(rows.batch)
         return out

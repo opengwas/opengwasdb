@@ -54,6 +54,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
+import numpy.typing as npt
 from ogquery.cpra import DECLARED_REF_CODES
 
 from opengwasdb.readers.orientation import routed_swap
@@ -510,15 +511,13 @@ class SettledRows:
         """How many rows are counted `lift_reference_changed`."""
         return int(np.count_nonzero(self.reference_changed))
 
-    def without_disagreeing(self, check: LiftRsidCheck, rsids: Sequence[str]) -> SettledRows:
-        """These rows, each formed one whose own rsid (``rsids``, ``""`` for none) dbSNP
-        places far from its CPRA dropped as `lift_rsid_disagrees` (#543): for rows a lift
-        placed, each judged on the rsid it carries."""
-        formed = [i for i, cpra in enumerate(self.cpra) if cpra is not None]
-        far = check.disagreeing(
-            [str(self.cpra[i]) for i in formed], [rsids[i] for i in formed]
-        )
-        dropped = [formed[k] for k in np.flatnonzero(far).tolist()]
+    def dropping(self, far: npt.NDArray[np.bool_]) -> SettledRows:
+        """These rows, each formed one ``far`` marks dropped as `lift_rsid_disagrees`
+        (#543): ``far[i]`` is whether row ``i``'s own rsid dbSNP places far from its CPRA
+        (`LiftRsidCheck.disagreeing`), judged by the builder that read it."""
+        if len(far) != len(self.cpra):
+            raise ValueError("each settled row needs its own lift_rsid_disagrees verdict")
+        dropped = [i for i in np.flatnonzero(far).tolist() if self.cpra[i] is not None]
         if not dropped:
             return self
         cpra, reason, effect_is_alt = list(self.cpra), list(self.reason), list(self.effect_is_alt)
@@ -624,7 +623,7 @@ class HeldSettlement:
         self.genome = genome
         self._known: dict[_HeldKey, _RowVerdict] = {}
         #: The build's check of a lifted row's own rsid against its dbSNP table (#543),
-        #: which its builder applies to the rows it settles (`SettledRows.without_disagreeing`);
+        #: which its builder applies to the rows it settles (`SettledRows.dropping`);
         #: None for a build with no table.
         self.lift_rsids = lift_rsids
 

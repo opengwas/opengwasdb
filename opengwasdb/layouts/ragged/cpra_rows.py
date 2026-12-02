@@ -52,17 +52,14 @@ class HeldRows:
 def on_cpras(
     batch: ReaderBatch,
     held: HeldRows,
-    declared: np.ndarray,
+    settled: SettledRows,
     gate: admission.Gate,
-    settlement: HeldSettlement,
 ) -> CpraRows:
     """``batch``'s rows that form a CPRA, re-keyed and signed for ALT; each other row is
     dropped by ``gate`` under its reason, and each lifted SNV row whose REF was taken from
-    GRCh38 is counted `lift_reference_changed` (#540). A lifted row whose own rsid dbSNP
-    places far from its CPRA is dropped as `lift_rsid_disagrees`, where the build names a
-    dbSNP table (#543). ``batch.alid`` is each row's ALID on GRCh38,
-    ``declared`` each row's own declaration (`ReaderBatch.declarations`)."""
-    settled = _settled_rows(batch, held, declared, settlement, gate.rules.analysis_id)
+    GRCh38 is counted `lift_reference_changed` (#540). ``settled`` is the batch's rows
+    settled (`settle_batches`), a lifted row whose own rsid dbSNP places far from its CPRA
+    already dropped as `lift_rsid_disagrees` (#543)."""
     formed = np.array([cpra is not None for cpra in settled.cpra], dtype=bool)
     _drop_unformed(batch, settled.reason, formed, gate)
     gate.reference_changed(settled.count_reference_changed())
@@ -81,16 +78,39 @@ def on_cpras(
     return CpraRows(keyed.take(formed), np.array(source, dtype=object)[formed], formed)
 
 
-def _settled_rows(
-    batch: ReaderBatch, held: HeldRows, declared: np.ndarray, settlement: HeldSettlement,
+def settle_batches(
+    batches: Sequence[ReaderBatch],
+    held: Sequence[HeldRows],
+    declared: Sequence[np.ndarray],
+    settlement: HeldSettlement,
     analysis_id: str,
-) -> SettledRows:
-    """``batch``'s rows settled (`_settle`), each lifted row whose own rsid dbSNP places
-    far away dropped (#543)."""
-    settled = _settle(batch, held, declared, settlement, analysis_id)
-    if held.lifted and settlement.lift_rsids is not None:
-        settled = settled.without_disagreeing(settlement.lift_rsids, batch.rsid.tolist())
-    return settled
+) -> list[SettledRows]:
+    """One Analysis's ``batches`` settled (`HeldSettlement.rows`), ``declared`` each
+    batch's rows' own declarations (`ReaderBatch.declarations`): each lifted row whose own
+    rsid dbSNP places far from its CPRA dropped as `lift_rsid_disagrees`, where the build
+    names a dbSNP table (#543). The Analysis's lifted rows are judged together, so one
+    pass of the table, which is keyed by CPRA, answers all of them."""
+    settled = [
+        _settle(batch, how, said, settlement, analysis_id)
+        for batch, how, said in zip(batches, held, declared, strict=True)
+    ]
+    check = settlement.lift_rsids
+    if check is None:
+        return settled
+    judged = [
+        (k, i) for k, (how, rows) in enumerate(zip(held, settled, strict=True)) if how.lifted
+        for i, cpra in enumerate(rows.cpra) if cpra is not None
+    ]
+    if not judged:
+        return settled
+    far = check.disagreeing(
+        [str(settled[k].cpra[i]) for k, i in judged],
+        [str(batches[k].rsid[i]) for k, i in judged],
+    )
+    marks = [np.zeros(len(rows.cpra), dtype=bool) for rows in settled]
+    for (k, i), is_far in zip(judged, far.tolist(), strict=True):
+        marks[k][i] = is_far
+    return [rows.dropping(mark) for rows, mark in zip(settled, marks, strict=True)]
 
 
 def _settle(
@@ -105,33 +125,6 @@ def _settle(
         )
     except LiftMismatchCarriesAllele as exc:
         raise exc.naming(f"Analysis {analysis_id!r}") from exc
-
-
-def read_lift_placements(
-    batches: Sequence[ReaderBatch],
-    held: Sequence[HeldRows],
-    declared: Sequence[np.ndarray],
-    settlement: HeldSettlement,
-    analysis_id: str,
-) -> None:
-    """Read, in one pass of the build's dbSNP table, where it places each rsid one
-    Analysis's lifted rows carry (#543), before `on_cpras` asks batch by batch: the table
-    is keyed by CPRA, so each batch asking for itself would read all of it again. The
-    rows are settled as `on_cpras` settles them, which then finds them settled."""
-    check = settlement.lift_rsids
-    if check is None:
-        return
-    cpras: list[str] = []
-    rsids: list[str] = []
-    for batch, how, said in zip(batches, held, declared, strict=True):
-        if not how.lifted:
-            continue
-        settled = _settle(batch, how, said, settlement, analysis_id)
-        for cpra, rsid in zip(settled.cpra, batch.rsid.tolist(), strict=True):
-            if cpra is not None:
-                cpras.append(cpra)
-                rsids.append(rsid)
-    check.disagreeing(cpras, rsids)
 
 
 def _kept_sites(sites: Sequence[SourceKey], rows: CpraRows) -> list[SourceKey]:

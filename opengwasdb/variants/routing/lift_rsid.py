@@ -68,7 +68,7 @@ class LiftRsidCheck:
         if len(cpras) != len(rsids):
             raise ValueError("each lifted CPRA needs the rsid its source carries, or none")
         out = np.zeros(len(cpras), dtype=bool)
-        rows, numbers = _asked(rsids)
+        rows, numbers = _parsed_rsids(rsids)
         if not len(rows):
             return out
         away = ~self._placed_at([cpras[i] for i in rows.tolist()], numbers)
@@ -105,7 +105,7 @@ class LiftRsidCheck:
         return out
 
 
-def _asked(rsids: Sequence[str]) -> tuple[npt.NDArray[np.intp], list[int]]:
+def _parsed_rsids(rsids: Sequence[str]) -> tuple[npt.NDArray[np.intp], list[int]]:
     """The positions of the ``rsids`` that name an rs identifier dbSNP could hold, and
     each one's number; a cell naming none (empty, `RS16`, a bare `16`) is never asked."""
     asked = [(i, number) for i, rsid in enumerate(rsids)
