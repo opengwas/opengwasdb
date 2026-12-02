@@ -12,9 +12,8 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import batched, repeat
-from operator import methodcaller
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -54,7 +53,7 @@ from opengwasdb.store_reader.variant_axis import variant_alid_bytes_path as vari
 from opengwasdb.store_reader.variant_axis import variant_alid_rows_path as variant_alid_rows_path
 from opengwasdb.store_reader.variant_axis import variant_table_path as variant_table_path
 from opengwasdb.variants.legacy_table import TabixVariantTable, variant_table_lines
-from opengwasdb.variants.normalise import CanonicalVariant, chromosome_sort_key
+from opengwasdb.variants.normalise import CanonicalVariant, chromosome_sort_key, key_columns
 
 if TYPE_CHECKING:
     import sqlite3
@@ -163,48 +162,38 @@ def sorted_alids(alids: Iterable[str]) -> list[str]:
 
 @dataclass(frozen=True)
 class AxisRows:
-    """An axis's rows as columns, in row order: each row's chromosome and position, its two
-    alleles as its key spells them (a 0.3 row's effect and other allele, a 0.4.0 row's REF
-    and ALT), and its key (`CanonicalVariant.alid`'s spelling: ``chrom:pos:first:second``).
-    `write_variant_axis` writes from these, so a build that holds its keys writes them as
-    held (`of_keys`), never as one object a row (#537)."""
+    """An axis's rows, held as their keys (`CanonicalVariant.alid`'s spelling,
+    ``chrom:pos:first:second``: a 0.3 row's effect and other allele, a 0.4.0 row's REF and
+    ALT), in row order. Each row's chromosome, position and two alleles are read from its
+    key once (`key_columns`), never given beside it, so the table, the key index and the
+    position index restate the one key (#537). A key of other than four fields, or whose
+    position is not spelt as the integer it reads as, is refused, before
+    `write_variant_axis` writes any file. `write_variant_axis` writes from these, so a
+    build that holds its keys writes them as held, never as one object a row."""
 
-    chromosome: Sequence[str]
-    position: Sequence[int]
-    first: Sequence[str]
-    second: Sequence[str]
     key: Sequence[str]
+    chromosome: list[str] = field(init=False)
+    position: list[int] = field(init=False)
+    first: list[str] = field(init=False)
+    second: list[str] = field(init=False)
+
+    def __post_init__(self) -> None:
+        chromosome, spelt, first, second = key_columns(self.key)
+        for name, column in (
+            ("chromosome", chromosome), ("position", _positions(self.key, spelt)),
+            ("first", first), ("second", second),
+        ):
+            object.__setattr__(self, name, column)
 
     def __len__(self) -> int:
         return len(self.key)
 
     @classmethod
     def of_variants(cls, variants: Sequence[CanonicalVariant]) -> AxisRows:
-        return cls(
-            [variant.chromosome for variant in variants],
-            [variant.position for variant in variants],
-            [variant.effect_allele for variant in variants],
-            [variant.other_allele for variant in variants],
-            [variant.alid for variant in variants],
-        )
-
-    @classmethod
-    def of_keys(cls, keys: Sequence[str]) -> AxisRows:
-        """The rows ``keys`` spell, each ``chrom:pos:first:second``, split once. A key that
-        is not four fields, or whose position is not spelt as the integer it reads as, is
-        refused: the table and sidecars would restate it otherwise than it is held."""
-        held = list(keys)
-        fields = np.fromiter(
-            map(methodcaller("count", ":"), held), dtype=np.int64, count=len(held)
-        )
-        if len(held) and not (fields == 3).all():
-            bad = held[int(np.flatnonzero(fields != 3)[0])]
-            raise ValueError(f"{bad!r} is not chrom:pos:a:b")
-        flat = ":".join(held).split(":") if held else []
-        return cls(flat[0::4], _positions(held, flat[1::4]), flat[2::4], flat[3::4], held)
+        return cls([variant.alid for variant in variants])
 
 
-def _positions(keys: list[str], spelt: list[str]) -> list[int]:
+def _positions(keys: Sequence[str], spelt: list[str]) -> list[int]:
     """Each key's position, refused unless spelt as the integer it reads as."""
     positions = list(map(int, spelt))
     if list(map(str, positions)) != spelt:

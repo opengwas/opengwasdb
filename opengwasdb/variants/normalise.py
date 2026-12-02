@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from operator import methodcaller
 from typing import Protocol
 
 import numpy as np
@@ -127,6 +128,17 @@ class CanonicalVariant:
     @property
     def alid(self) -> str:
         return f"{self.chromosome}:{self.position}:{self.effect_allele}:{self.other_allele}"
+
+
+def key_columns(keys: Sequence[str]) -> tuple[list[str], list[str], list[str], list[str]]:
+    """``keys`` spelt ``chrom:pos:a:b`` (a `CanonicalVariant.alid`, an ALID, a CPRA) as
+    four columns, split once: each key's chromosome, position as spelt, and two alleles
+    in the key's order. A key of other than four fields is refused, naming the first."""
+    fields = np.fromiter(map(methodcaller("count", ":"), keys), dtype=np.int64, count=len(keys))
+    if len(keys) and not (fields == 3).all():
+        raise ValueError(f"{keys[int(np.flatnonzero(fields != 3)[0])]!r} is not chrom:pos:a:b")
+    flat = ":".join(keys).split(":") if len(keys) else []
+    return flat[0::4], flat[1::4], flat[2::4], flat[3::4]
 
 
 @dataclass(frozen=True)

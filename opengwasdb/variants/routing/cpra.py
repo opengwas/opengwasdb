@@ -52,7 +52,6 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import compress, repeat
-from operator import methodcaller
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -70,7 +69,7 @@ from opengwasdb.variants.cpra import (
     settle_sites,
     settle_snvs,
 )
-from opengwasdb.variants.normalise import ref_is_a1
+from opengwasdb.variants.normalise import key_columns, ref_is_a1
 from opengwasdb.variants.routing.keys import SourceKey, raw_site_key, routing_key
 from opengwasdb.variants.routing.lift_rsid import LiftRsidCheck, SiteRsids, log_disagreeing
 from opengwasdb.variants.routing.union import UNPLACED
@@ -414,15 +413,9 @@ class _Sightings:
 def _alid_columns(
     alids: list[str],
 ) -> tuple[list[str], npt.NDArray[np.int64], list[str], list[str]]:
-    """Each ALID's chromosome, position and two alleles, as columns; an ALID of other than
-    four fields is refused."""
-    fields = np.fromiter(map(methodcaller("count", ":"), alids), dtype=np.int64, count=len(alids))
-    if len(alids) and not (fields == 3).all():
-        bad = alids[int(np.flatnonzero(fields != 3)[0])]
-        raise ValueError(f"{bad!r} is not an ALID, chrom:pos:a1:a2")
-    flat = ":".join(alids).split(":") if alids else []
-    positions = np.fromiter(map(int, flat[1::4]), dtype=np.int64, count=len(alids))
-    return flat[0::4], positions, flat[2::4], flat[3::4]
+    """Each ALID's chromosome, position and two alleles, as columns (`key_columns`)."""
+    chromosomes, positions, a1, a2 = key_columns(alids)
+    return chromosomes, np.fromiter(map(int, positions), np.int64, len(alids)), a1, a2
 
 
 def _lengths(alleles: list[str]) -> npt.NDArray[np.int64]:

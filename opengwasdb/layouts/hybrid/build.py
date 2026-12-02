@@ -4280,7 +4280,7 @@ def write_variant_table(
     dbSNP input and write names on the root shared axis.
     """
     # A CPRA axis is written from its keys as held, split once (#537).
-    rows = AxisRows.of_keys(alids) if cpras else [
+    rows = AxisRows(alids) if cpras else [
         CanonicalVariant(chromosome=chrom, position=int(pos), effect_allele=a1, other_allele=a2)
         for alid in alids
         for chrom, pos, a1, a2 in [alid.split(":")]

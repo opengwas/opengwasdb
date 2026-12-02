@@ -400,7 +400,7 @@ def _write_cpra_axis(
     )
     # Written from the CPRAs as held, split once: no object a row (#537).
     return write_variant_axis(
-        staged.path, AxisRows.of_keys(axis.alids), {}, source_cpras, series=CPRA_AXIS,
+        staged.path, AxisRows(axis.alids), {}, source_cpras, series=CPRA_AXIS,
         dbsnp=dbsnp,
     )
 

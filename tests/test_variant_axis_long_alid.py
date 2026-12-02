@@ -14,6 +14,8 @@ from __future__ import annotations
 import gzip
 import hashlib
 from collections.abc import Iterator
+from dataclasses import FrozenInstanceError
+from typing import Any
 
 import pytest
 from bare_release import BARE
@@ -320,7 +322,7 @@ def test_a_cpra_axis_written_from_its_keys_is_the_bytes_it_was(tmp_path, given):
     table = DbsnpRsids(study_dbsnp(primary_genome(tmp_path / "grch38.bytes")))
     assert table.lookup(_CPRA_KEYS).rsid.tolist()[:3] == [10, 0, 14]
     variants = (
-        AxisRows.of_keys(_CPRA_KEYS) if given == "rows"
+        AxisRows(_CPRA_KEYS) if given == "rows"
         else [CanonicalVariant(*split_raw_site_key(key)) for key in _CPRA_KEYS]
     )
     store = tmp_path / "axis"
@@ -335,3 +337,34 @@ def test_a_cpra_axis_written_from_its_keys_is_the_bytes_it_was(tmp_path, given):
         for path in sorted(store.iterdir()) if path.suffix != ".tbi"
     }
     assert written == _CPRA_AXIS_DIGESTS
+
+
+def test_axis_rows_are_their_keys_and_cannot_be_given_columns_that_contradict_them(tmp_path):
+    """#537 review: an axis row given position 100 and alleles A/C beside the key
+    `1:200:G:T` wrote an axis whose CPRA and position indexes disagreed. A row is its key:
+    its columns are read from it, never given beside it, nor changed after."""
+    columns_and_key: list[list[Any]] = [["1"], [100], ["A"], ["C"], ["1:200:G:T"]]
+    with pytest.raises(TypeError):
+        AxisRows(*columns_and_key)
+    rows = AxisRows(["1:200:G:T"])
+    assert (rows.chromosome, rows.position, rows.first, rows.second) == (
+        ["1"], [200], ["G"], ["T"],
+    )
+    for column in ("key", "chromosome", "position", "first", "second"):
+        with pytest.raises(FrozenInstanceError):
+            setattr(rows, column, [100])
+
+
+@pytest.mark.parametrize(("key", "refusal"), [
+    ("1:200:G", r"^'1:200:G' is not chrom:pos:a:b$"),
+    ("1:200:G:T:A", r"^'1:200:G:T:A' is not chrom:pos:a:b$"),
+    ("1:0200:G:T", r"^'1:0200:G:T': position '0200' is not spelt as an integer$"),
+])
+def test_a_key_the_axis_cannot_restate_as_held_is_refused_before_any_file_is_written(
+    tmp_path, key, refusal
+):
+    """A key of other than four fields, or whose position is not spelt as the integer it
+    reads as, is refused: the table and sidecars would restate it otherwise."""
+    with pytest.raises(ValueError, match=refusal):
+        write_variant_axis(tmp_path, AxisRows(["1:100:A:C", key]), {}, series=CPRA_AXIS)
+    assert list(tmp_path.iterdir()) == []
