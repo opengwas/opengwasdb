@@ -240,11 +240,11 @@ from.
 Both carry pre-existing findings. **The rule is that a change adds none** —
 compare against the baseline rather than aiming for a clean run:
 
-| | enforced (`.baselines.json`) | measured 29 Oct 2026, head of `dev` |
+| | enforced (`.baselines.json`) | measured 2 Dec 2026, #534's branch |
 |---|---|---|
-| `pixi run -e dev lint` | 60 errors | 57 |
-| `pixi run -e dev typecheck` | 37 errors | 35 |
-| `pixi run -e dev test` | — | 2793 passed, 1 skipped |
+| `pixi run -e dev lint` | 42 errors | 42 |
+| `pixi run -e dev typecheck` | 28 errors | 28 |
+| `pixi run -e dev test` | — | 2273 passed, 2 skipped |
 
 `.baselines.json` carries the enforced numbers and is the only place they are
 stated; this table repeats them so the two can be seen to agree. Both columns
@@ -267,7 +267,8 @@ unreviewable. Clearing a baseline is welcome as a change of its own.
 
 ## Tests
 
-`pixi run -e dev test`. Every behavioural change comes with a test. Use the task rather
+`pixi run -e dev test`. Every behavioural change is held by a test, usually an existing
+one extended (*One test per error class* below). Use the task rather
 than invoking `pytest` directly: it isolates the Pixi environment from user-site packages and
 limits native numerical thread pools so fork-based integration fixtures do not inherit dozens
 of idle BLAS threads.
@@ -290,10 +291,10 @@ Each tier has a budget and a time to run it:
 
 | tier | what | runs | budget |
 |---|---|---|---|
-| default | every test without a tier mark, `tests/ld` included | everywhere, with `pixi run -e dev test` | `tests/ld` ≤ 30 s as a directory (27 s at #455) and 5 s a test, by `tests/ld/conftest.py` |
+| default | every test without a tier mark, `tests/ld` included | everywhere, with `pixi run -e dev test` | CI's `Tests` step under 4 minutes (#534); `tests/ld` ≤ 30 s as a directory (27 s at #455) and 5 s a test, by `tests/ld/conftest.py` |
 | `realdata` | `tests/ld/realdata/`: reads the HGDP+1kGP panels under `/data/opengwasdb/reference/` | IEU compute nodes only, before a change that reads a panel is claimed to work; CI has no panels | ≤ 5 minutes |
 | `acceptance` | `tests/ld/acceptance/`: a whole-panel comparison an epic needs | IEU compute nodes, on demand, before the ticket that owns it merges and when a change could alter its answer; the time and every difference go on the ticket | up to about an hour |
-| `contract-check` | the Store Reader contract bundle is current: `tests/store_reader_contract/generate.py` (it answers by running the installed ogquery, the Store Reader since #475) rewrites it byte for byte (`git diff --no-index`), and the eight format-parity cases `test` leaves out (`scripts/check_store_reader_contract.py`, #474) | `pixi run -e dev contract-check`, before a change to a builder, a planting, `query_digests` or the Store Reader's answers merges; a difference means regenerating the bundle and committing it with the change. It is meant to run as its own CI step; the owner adds it (`.github/workflows/` is the owner's) | about 2 minutes |
+| `contract-check` | the Store Reader contract bundle is current: `tests/store_reader_contract/generate.py` (it answers by running the installed ogquery, the Store Reader since #475) rewrites it byte for byte (`git diff --no-index`), and the eleven format-parity cases `test` leaves out (all of them, since #534) (`scripts/check_store_reader_contract.py`, #474) | `pixi run -e dev contract-check`, before a change to a builder, a planting, `query_digests` or the Store Reader's answers merges; a difference means regenerating the bundle and committing it with the change. It is meant to run as its own CI step; the owner adds it (`.github/workflows/` is the owner's) | about 2 minutes |
 
 ### A test that cannot fail is worse than no test
 
@@ -317,6 +318,32 @@ two empty collections passes and proves nothing.
 Prefer a test that reproduces the user-visible symptom over one that checks an
 internal detail. For a silent-wrong-answer bug, assert on the wrong answer:
 same variant, two names, one result.
+
+### One test per error class, not per ticket
+
+The suite grew 3.7× in two months, one ticket at a time, until CI's `Tests` step
+took 12 minutes and four tests in five ran only lines another test also ran
+(#534). Each ticket had added its own file, and nothing ever removed one. So:
+
+- **A fix extends the test that holds its class.** Find it — the rule's test,
+  the builder's round trip, the defect's regression test — and add the failing
+  case to its table or parametrization. A new file is for a new class.
+- **One representative case per behaviour, not a cross product.** Parametrize
+  over the inputs that reach different code (each layout, each format a builder
+  writes), not over every reader × fixture × property.
+- **Build a Store once and read it many times.** A test that only reads a Store
+  takes a module- or session-scoped one (`tests/conftest.py` has the shared
+  releases); a test that changes one copies it first.
+- **Delete what another test already holds.** A test whose covered lines and
+  assertions another test already has is maintenance and CI time for nothing.
+  `pytest --cov=opengwasdb --cov-context=test` shows which tests cover a line.
+- **Benchmark figures are re-run, not unit-tested.** A benchmark's own tests
+  stop at making its script fail loudly rather than report a wrong number.
+
+What a cut must never lose is the class: every `validate` rule keeps a test that
+fails when the rule is broken, every known silent defect keeps one regression
+test, and every builder keeps a builder-to-reader round trip for each format it
+writes.
 
 ### Verify against real data
 

@@ -415,14 +415,6 @@ def decided(rows: int = 6_000) -> bytes:
     return text(header, out).encode()
 
 
-#: Every status a declared score takes, in cells the columns decide.
-SCORES = ["0", "0.6", "1", "", "NA", "#NA", "None", ".", "NaN", "nan", "inf", "-inf", "-0.1",
-          "1.01", " 0.5", "1e-3", "-1e-400", "2"]
-#: Cells the columns cannot read as `float()` does, or read as text: the block
-#: they are in is left to the rows.
-MALFORMED_SCORES = ["bogus", " ", "NA ", "1_0", "0x1", "#na"]
-
-
 def scored(scores: list[str], *, newline: str = "\n") -> str:
     """A file declaring a score column, `info`, with one row per cell of ``scores``."""
     rows = [[*row(pos=str(100 + 10 * i), beta=str(0.1 + i / 100)), score]

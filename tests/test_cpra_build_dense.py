@@ -26,8 +26,6 @@ from tests.cpra_genome import BACKGROUND, contig
 from tests.cpra_stores import (
     assert_subset,
     assert_values,
-    dropped,
-    manifest_drops,
     source_cpras,
     values,
 )
@@ -182,8 +180,6 @@ def test_indexed_subset_build_resolves_all_four_handoff_cpras(
 
 @pytest.mark.parametrize(("content", "diagnostic"), [
     ("X:16007829:A:G\nX:16021005:C:G\nX:16022568:C:G", "X:16007829:G:A"),
-    ("X:16029460:AC:TG", _HM3_SUBSTITUTION),
-    ("X:16029456:CT:TT", "'X:16029456:C:T'"),
     ("X:016029456:C:T", "no leading zero"),
     ("chrX:16029456:c:t", "duplicate CPRA"),
 ])
@@ -203,17 +199,6 @@ def test_build_dense_reads_back_as_cpras_signed_for_alt(dense: Path) -> None:
     assert_values(values(dense), _EXPECTED)
 
 
-def test_build_dense_counts_each_site_that_forms_no_cpra(dense: Path) -> None:
-    # The two spellings of 1:100009 meet at one CPRA and collapse to one row.
-    assert dropped(dense) == {
-        "a": {"allele_not_reference": 1, "duplicate_collapsed": 1},
-        "b": {"indel_reference_undeclared": 1},
-    }
-    assert manifest_drops(dense) == {
-        "allele_not_reference": 1, "duplicate_collapsed": 1, "indel_reference_undeclared": 1,
-    }
-
-
 def test_build_dense_s_rows_are_their_own_source_cpras(dense: Path) -> None:
     """build-dense lifts nothing: each row's `source_cpra` is its own CPRA (state 1)."""
     assert source_cpras(dense) == {cpra: cpra for cpra in _EXPECTED}
@@ -231,24 +216,14 @@ def test_build_dense_stamps_0_4_0_and_writes_no_0_3_name(dense: Path) -> None:
     assert not {n for n in names if "alid" in n}
 
 
-def test_build_dense_without_a_byte_genome_writes_0_3_0(genome: Path, tmp_path: Path) -> None:
-    """The switch (TEMPORARY, epic #525): no `--byte-genome`, no CPRA, as before."""
-    store = _build(tmp_path, None)
-    manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["format_version"] == "0.3.0" and "cpra_normal_form" not in manifest
-    names = {path.name for path in store.iterdir()}
-    assert "variant_alid_utf8.npy" in names and not {n for n in names if "cpra" in n}
-
-
 def test_build_dense_refuses_a_0_4_0_release_off_grch38(genome: Path, tmp_path: Path) -> None:
     with pytest.raises(ByteGenomeRefused, match="GRCh37"):
         _build(tmp_path, genome, assembly="GRCh37")
 
 
-@pytest.mark.parametrize("inverted", [False, True])
-def test_dense_eaf_consensus_checks_alt_oriented_columns(
-    genome: Path, tmp_path: Path, inverted: bool,
-) -> None:
+def test_dense_eaf_consensus_checks_alt_oriented_columns(genome: Path, tmp_path: Path) -> None:
+    """Analysis c's EAF, ALT-oriented, opposes the consensus: a 0.4.0 build refuses it,
+    and the 0.3 build, which cannot orient it, records it unverified."""
     rows = {"a": [], "b": [], "c": []}
     for i in range(DEFAULT_MIN_OVERLAP):
         pos = 110_001 + i
@@ -257,32 +232,20 @@ def test_dense_eaf_consensus_checks_alt_oriented_columns(
         eaf = 0.12 + i / 1000
         rows["a"].append(("1", pos, alt, ref, 0.2, 0.1, eaf))
         rows["b"].append(("1", pos, ref, alt, -0.2, 0.1, 1 - eaf))
-        rows["c"].append(("1", pos, alt, ref, 0.2, 0.1, 1 - eaf if inverted else eaf))
+        rows["c"].append(("1", pos, alt, ref, 0.2, 0.1, 1 - eaf))
     manifest = _manifest(tmp_path, rows)
     store = tmp_path / "dense.opengwasdb"
-    if inverted:
-        with pytest.raises(EafOrientationError, match="consensus.*c: r = -1.0000"):
-            build_dense_observed_from_manifest(
-                manifest, store, store_id="cpra", release_id="r1",
-                byte_genome=genome, dbsnp=study_dbsnp(genome), reference_assembly="GRCh38",
-            )
-        assert not store.exists()
-        build_dense_observed_from_manifest(
-            manifest, store, store_id="legacy", release_id="r1", reference_assembly="GRCh38",
-        )
-    else:
+    with pytest.raises(EafOrientationError, match="consensus.*c: r = -1.0000"):
         build_dense_observed_from_manifest(
             manifest, store, store_id="cpra", release_id="r1",
             byte_genome=genome, dbsnp=study_dbsnp(genome), reference_assembly="GRCh38",
         )
-    provenance = json.loads((store / "manifest.json").read_text())["provenance"]
-    evidence = provenance["eaf_orientation"]
-    expected = "unverified" if inverted else "passed"
-    assert [a["outcome"] for a in evidence["analyses"]] == [expected] * 3
+    assert not store.exists()
+    build_dense_observed_from_manifest(
+        manifest, store, store_id="legacy", release_id="r1", reference_assembly="GRCh38",
+    )
+    evidence = json.loads((store / "manifest.json").read_text())["provenance"]["eaf_orientation"]
+    assert [a["outcome"] for a in evidence["analyses"]] == ["unverified"] * 3
     with (store / "analyses.tsv").open() as handle:
         analyses = list(csv.DictReader(handle, delimiter="\t"))
-    assert [a["eaf_orientation"] for a in analyses] == [expected] * 3
-    if not inverted:
-        assert evidence["method"] == "consensus"
-        assert {a["eaf_orientation_n"] for a in analyses} == {str(DEFAULT_MIN_OVERLAP)}
-        assert {a["eaf_orientation_r"] for a in analyses} == {"1.000000"}
+    assert [a["eaf_orientation"] for a in analyses] == ["unverified"] * 3

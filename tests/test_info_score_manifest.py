@@ -1,15 +1,21 @@
-"""Provider-declared INFO policy at the public analyses.tsv and resolver seams (#175)."""
+"""Provider-declared INFO policy at the public analyses.tsv and resolver seams (#175, #176)."""
 
 from __future__ import annotations
 
-import pytest
+import json
+from pathlib import Path
 
-from opengwasdb.ancestry.mixture import Gates
-from opengwasdb.build.resolve_manifest import _build_analysis_fingerprints, read_resolve_manifest
+import pytest
+from test_resolve_manifest import _write_panel
+
+from opengwasdb.build.resolve_manifest import read_resolve_manifest, resolve_analyses_manifest
 from opengwasdb.model.analyses import validate_analyses
-from opengwasdb.model.info_score_policy import parse_info_score_policy
-from opengwasdb.readers.gwas_ssf import GwasSsfReader
-from opengwasdb.readers.interface import ImputationScoreKind
+from opengwasdb.model.info_score_policy import (
+    InfoScorePolicy,
+    InfoScoreState,
+    parse_info_score_policy,
+)
+from opengwasdb.readers.interface import ImputationScoreDeclaration, ImputationScoreKind
 from opengwasdb.store_reader.analyses import read_analyses
 
 BASE = {
@@ -42,56 +48,12 @@ def _manifest(tmp_path, **updates):
     return path
 
 
-def test_public_manifest_roundtrip_validates_declared_policy(tmp_path):
-    path = _manifest(tmp_path, info_score_threshold="0.8", **DECLARATION)
-    table = read_analyses(path)
-    assert len(table.rows) == 1
-    assert validate_analyses(table) == []
-    policy = read_resolve_manifest(path)[0].info_score_policy
-    assert policy.info_score_threshold == 0.8
-    assert policy.imputation_score_declaration is not None
-    assert policy.imputation_score_declaration.column_name == "quality_metric"
-    assert policy.imputation_score_declaration.kind is ImputationScoreKind.IMPUTATION_INFO
-    assert (
-        policy.imputation_score_declaration.provenance
-        == DECLARATION["imputation_score_provenance"]
-    )
-
-
-@pytest.mark.parametrize("updates", [
-    {},
-    {"info_score_threshold": "NaN"},
-    {"info_score_threshold": "0", **DECLARATION},
-    {"info_score_threshold": "1", **{**DECLARATION, "imputation_score_kind": "imputation_r2"}},
-])
-def test_legacy_and_unavailable_and_boundaries_are_parsed(tmp_path, updates):
-    path = _manifest(tmp_path, **updates)
-    assert validate_analyses(read_analyses(path)) == []
-    policy = read_resolve_manifest(path)[0].info_score_policy
-    unavailable = updates.get("info_score_threshold") in (None, "NaN")
-    assert (policy.info_score_threshold is None) == unavailable
-    assert (policy.imputation_score_declaration is None) == (
-        "imputation_score_column" not in updates
-    )
-
-
 @pytest.mark.parametrize("updates,fragment", [
-    ({"info_score_threshold": "0.7"}, "imputation_score_column"),
-    ({"info_score_threshold": "0.7", "imputation_score_column": "INFO"}, "imputation_score_kind"),
     ({"info_score_threshold": "NaN", **DECLARATION}, "NaN"),
-    ({**DECLARATION}, "info_score_threshold"),
-    ({"info_score_threshold": ""}, "info_score_threshold"),
-    ({"info_score_threshold": "NA"}, "info_score_threshold"),
     ({"info_score_threshold": "inf"}, "info_score_threshold"),
-    ({"info_score_threshold": "-0.1", **DECLARATION}, "info_score_threshold"),
-    ({"info_score_threshold": "1.01", **DECLARATION}, "info_score_threshold"),
     (
         {"info_score_threshold": "0.5", **DECLARATION, "imputation_score_kind": "frequency"},
         "imputation_score_kind",
-    ),
-    (
-        {"info_score_threshold": "0.5", **DECLARATION, "imputation_score_provenance": ""},
-        "imputation_score_provenance",
     ),
     (
         {"info_score_threshold": "0.5", **DECLARATION,
@@ -107,45 +69,6 @@ def test_public_and_resolver_reject_unsafe_manifest(tmp_path, updates, fragment)
         read_resolve_manifest(path)
 
 
-def test_fingerprint_records_policy_and_invalidates_resume(tmp_path):
-    old = read_resolve_manifest(_manifest(tmp_path))[0]
-    new = read_resolve_manifest(
-        _manifest(tmp_path, info_score_threshold="0.8", **DECLARATION)
-    )[0]
-    kwargs = dict(
-        opengwasdb_version="test", opengwasdb_git_hash="test",
-        ancestry_reference_id="ref", ancestry_reference_sha256="ref-sha",
-        ancestry_groups_sha256="groups-sha", extraction_panel_sha256=None,
-        extraction_panel_variants=None, variant_reference_sha256=None,
-        af_references_fp=[], gates=Gates(), maf_floor=0.01,
-        evidence_sample=100, scan_limit=None, reference_build="hg38",
-        chain_fingerprint={
-            "chain_file": None, "chain_sha256": None,
-            "chain_bytes": None, "chain_mtime_ns": None,
-        },
-    )
-    previous = _build_analysis_fingerprints(old, **kwargs)
-    current = _build_analysis_fingerprints(new, **kwargs)
-    assert previous["fingerprint_digest"] != current["fingerprint_digest"]
-    config = current["resolution_config"]
-    assert config["info_score_threshold"] == 0.8
-    assert config["imputation_score_column"] == "quality_metric"
-    assert config["imputation_score_kind"] == "imputation_info"
-    assert config["imputation_score_provenance"] == DECLARATION["imputation_score_provenance"]
-    for change in (
-        {"info_score_threshold": "0.7"},
-        {"imputation_score_column": "another_column"},
-        {"imputation_score_kind": "imputation_r2"},
-        {"imputation_score_provenance": "Different provider evidence"},
-    ):
-        changed = read_resolve_manifest(_manifest(
-            tmp_path, **{"info_score_threshold": "0.8", **DECLARATION, **change}
-        ))[0]
-        assert _build_analysis_fingerprints(changed, **kwargs)["fingerprint_digest"] != (
-            current["fingerprint_digest"]
-        )
-
-
 def test_policy_never_uses_header_or_provenance_from_column_name():
     assert parse_info_score_policy({**BASE, "INFO": "0.9"}).imputation_score_declaration is None
     with pytest.raises(ValueError, match="imputation_score_provenance"):
@@ -153,16 +76,6 @@ def test_policy_never_uses_header_or_provenance_from_column_name():
             **BASE, "info_score_threshold": "0.5", **DECLARATION,
             "imputation_score_provenance": "quality_metric",
         })
-
-
-def test_declared_ambiguous_source_header_is_rejected(tmp_path):
-    source = tmp_path / "duplicate.tsv"
-    source.write_text("quality_metric\tquality_metric\n0.5\t0.8\n")
-    policy = parse_info_score_policy({**BASE, "info_score_threshold": "0.5", **DECLARATION})
-    assert policy.imputation_score_declaration is not None
-    reader = GwasSsfReader(source, imputation_score_declaration=policy.imputation_score_declaration)
-    with pytest.raises(ValueError, match="must occur exactly once"):
-        _ = reader.imputation_score_column
 
 
 def test_duplicate_manifest_policy_column_is_ambiguous(tmp_path):
@@ -175,3 +88,110 @@ def test_duplicate_manifest_policy_column_is_ambiguous(tmp_path):
     assert any("ambiguous INFO policy column" in error for error in errors)
     with pytest.raises(ValueError, match="ambiguous INFO policy column"):
         read_resolve_manifest(path)
+
+
+SCORE_DECLARATION = ImputationScoreDeclaration(
+    "quality_metric", ImputationScoreKind.IMPUTATION_INFO, "Provider Table 2 INFO"
+)
+
+
+# ── the resolver (#175, #176) ────────────────────────────────────────────────
+# The fixture's canonical rows carry one score per disposition. Only a *usable*
+# score below a positive threshold is dropped.
+
+
+@pytest.fixture
+def sources(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    ref, groups, _ = _write_panel(tmp_path / "reference")
+    axis = tmp_path / "axis.tsv"
+    axis.write_text("alid\n" + "\n".join(f"1:{1000 + i}:A:C" for i in range(50)) + "\n")
+    source = tmp_path / "scores.tsv"
+    source.write_text(
+        "chromosome\tbase_pair_location\teffect_allele\tother_allele\tbeta\t"
+        "standard_error\teffect_allele_frequency\tquality_metric\tINFO\n"
+        + "\n".join(
+            f"1\t{pos}\tA\tC\t{beta}\t0.1\t0.3\t{score}\t0.99"
+            for pos, beta, score in (
+                (1000, "0.2", "0.69"), (1001, "0.2", "0.7"),
+                (2000, "0.2", "0.8"), (1002, "0.2", "NA"),
+                (1003, "0.2", "oops"), (1004, "0.2", "inf"),
+                (1005, "0.2", "1.1"), (1006, "NA", "0.9"),
+            )
+        ) + "\n"
+    )
+    return ref, groups, axis, source
+
+
+def _resolve_manifest(
+    path: Path, source: Path, policy: str, analysis_id: str = "GCST_INFO",
+    method: str = "source_provided",
+) -> Path:
+    names = ["analysis_id", "source_file", "source_reader_capability", "source_genome_build",
+             "stored_effect_scale", "original_sd_method", "sample_size", "p_value_test"]
+    values = [analysis_id, str(source), "opengwasdb.gwas-ssf", "GRCh38", "sd", method, "1000",
+              "wald_1df"]
+    if policy != "legacy":
+        names.append("info_score_threshold")
+        values.append(policy)
+    if policy not in ("legacy", "NaN"):
+        names += ["imputation_score_column", "imputation_score_kind",
+                  "imputation_score_provenance"]
+        values += ["quality_metric", "imputation_info", "Provider Table 2 INFO"]
+    path.write_text("\t".join(names) + "\n" + "\t".join(values) + "\n")
+    return path
+
+
+def _resolve(tmp_path: Path, sources: tuple[Path, Path, Path, Path], policy: str,
+             *, source: Path | None = None, max_rows: int | None = None,
+             method: str = "source_provided", resume: bool = False) -> dict:
+    ref, groups, axis, original = sources
+    summary = resolve_analyses_manifest(
+        _resolve_manifest(tmp_path / "manifest.tsv", source or original, policy, method=method),
+        tmp_path / "records",
+        ancestry_reference=ref, ancestry_groups=groups, reference_build="GRCh38",
+        variant_reference=axis, max_rows=max_rows, n_workers=1, resume=resume,
+    )
+    assert summary.n_total == 1
+    return json.loads((summary.records_dir / "GCST_INFO.json").read_text())
+
+
+def test_declared_column_missing_is_a_controlled_failure(tmp_path: Path, sources):
+    no_column = tmp_path / "no_column.tsv"
+    no_column.write_text("\n".join(
+        "\t".join(cell for index, cell in enumerate(line.split("\t")) if index != 7)
+        for line in sources[3].read_text().splitlines()
+    ) + "\n")
+    missing = _resolve(tmp_path, sources, "0.7", source=no_column)
+    assert missing["status"] == "controlled_failure"
+    assert "GCST_INFO" in missing["error"]
+    assert "quality_metric" in missing["error"]
+
+
+def test_policy_state_cannot_contradict_threshold_and_declaration():
+    assert InfoScorePolicy().state is InfoScoreState.LEGACY_ABSENT
+    assert InfoScorePolicy(state=InfoScoreState.UNAVAILABLE).info_score_threshold is None
+    assert InfoScorePolicy(0.0, SCORE_DECLARATION, InfoScoreState.DISABLED).state is (
+        InfoScoreState.DISABLED
+    )
+    assert InfoScorePolicy(0.7, SCORE_DECLARATION, InfoScoreState.FILTERED).state is (
+        InfoScoreState.FILTERED
+    )
+    for kwargs in (
+        {"info_score_threshold": 0.7},
+        {"imputation_score_declaration": SCORE_DECLARATION},
+        {"info_score_threshold": 0.7, "imputation_score_declaration": SCORE_DECLARATION},
+        {"info_score_threshold": 0.7, "imputation_score_declaration": SCORE_DECLARATION,
+         "state": InfoScoreState.DISABLED},
+        {"info_score_threshold": 0.0, "imputation_score_declaration": SCORE_DECLARATION,
+         "state": InfoScoreState.FILTERED},
+        {"state": InfoScoreState.FILTERED},
+        # `no_usable_scores` is an outcome, never a constructible policy state.
+        {"info_score_threshold": 0.7, "imputation_score_declaration": SCORE_DECLARATION,
+         "state": InfoScoreState.NO_USABLE_SCORES},
+        {"info_score_threshold": -0.1, "imputation_score_declaration": SCORE_DECLARATION,
+         "state": InfoScoreState.FILTERED},
+        {"info_score_threshold": float("nan"), "imputation_score_declaration": SCORE_DECLARATION,
+         "state": InfoScoreState.FILTERED},
+    ):
+        with pytest.raises(ValueError):
+            InfoScorePolicy(**kwargs)

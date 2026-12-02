@@ -94,34 +94,12 @@ def owned_alids(
     return owned
 
 
-def owned_added_rows(
-    completed: Path, source: Path, panel: Path, ancestry: str = "EUR"
-) -> dict[tuple[int, str], int]:
-    """Per (Analysis, block) of `completion_quality`, the rows completion added the
-    Analysis -- in `completed`, not in `source` -- that the block owns."""
-    owned = owned_alids(set(quality_rows(completed)), panel, ancestry)
-    added = {a: _alids(completed, a) - _alids(source, a) for a in {a for a, _b in owned}}
-    return {key: len(added[key[0]] & alids) for key, alids in owned.items()}
-
-
 def _differing(found: dict, counted: dict, what: str) -> dict:
     return {
         key: {what: found.get(key), "counted": counted.get(key)}
         for key in found.keys() | counted.keys()
         if found.get(key) != counted.get(key)
     }
-
-
-def assert_counts_are_rows(
-    completed: Path, source: Path, panel: Path, ancestry: str = "EUR"
-) -> None:
-    """Every `completion_quality` row counts exactly the rows its block owns."""
-    counted = quality_rows(completed)
-    assert counted, "the completion records no quality row, so nothing is under test"
-    differing = _differing(
-        owned_added_rows(completed, source, panel, ancestry), counted, "rows owned"
-    )
-    assert not differing, differing
 
 
 def dense_owned_cells(

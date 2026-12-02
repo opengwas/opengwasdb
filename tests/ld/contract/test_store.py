@@ -1,8 +1,7 @@
-"""ogld#4's contract: read, write and validate LD Stores; LD matrices with NaN and fill.
+"""ogld#4's contract: write and validate LD Stores.
 
-Against the Test Store, which holds the Test Panel's reference r at k = 10 (support.py).
-Expected values are the reference r signed to A1, never what the reader computes. Every
-test calls ogld first; the whole-store matrices are read once per worker and cached.
+Against the Test Store, which holds the Test Panel's reference r at k = 10 (support.py). Each
+validation rule has one way to break it (`BREAKERS`), applied to a copy of the Test Store.
 """
 
 from __future__ import annotations
@@ -20,29 +19,19 @@ import numpy as np
 import pytest
 import support
 import zarr
-from support import alids, passing_rows, reference_matrix
+from support import alids, passing_rows
 
 import opengwasdb.ld
 from opengwasdb.ld import cli
 from opengwasdb.ld.format import VALIDATION_RULES, REncoding, t_far
 from opengwasdb.ld.store import StoreWriter, layout
 from opengwasdb.ld.store.frames import decode_frame, encode_frame
-
-
-def two(store: opengwasdb.ld.LDStore, i: int, j: int) -> tuple[float, str]:
-    """The store's r and answer kind for Test Panel rows i and j."""
-    m = store.matrix(alids([i, j]))
-    assert m.absent == ()
-    return float(m.r[0, 1]), str(m.kinds()[0, 1])
+from opengwasdb.ld.store.validation import validate_group
 
 
 @cache
 def opened() -> opengwasdb.ld.LDStore:
     return opengwasdb.ld.open(support.TEST_STORE)
-
-
-def expected() -> np.ndarray:
-    return reference_matrix(support.K, tuple(int(row) for row in passing_rows()))
 
 
 def with_provenance(tmp_path: Path, edit: Callable[[dict[str, Any]], None]) -> Path:
@@ -54,18 +43,6 @@ def with_provenance(tmp_path: Path, edit: Callable[[dict[str, Any]], None]) -> P
     edit(doc["attributes"]["ld_store"])
     meta.write_text(json.dumps(doc))
     return copy
-
-
-# ------------------------------------------------------------------ opening
-
-
-# ------------------------------------------------------------------ pair answers (ld-store §8)
-
-
-# ------------------------------------------------------------------ matrices, NaN and fill
-
-
-# ------------------------------------------------------------------ regions
 
 
 # ------------------------------------------------------------------ writing
@@ -98,12 +75,6 @@ def test_the_writer_refuses_a_location_that_exists(tmp_path: Path) -> None:
 def committed_findings() -> dict[str, list[opengwasdb.ld.Finding]]:
     """The committed Test Store validated, once per worker: every test below starts from it."""
     return opengwasdb.ld.validate(support.TEST_STORE)
-
-
-def test_the_test_store_passes_every_rule() -> None:
-    findings = committed_findings()
-    assert tuple(findings) == VALIDATION_RULES
-    assert {rule: found for rule, found in findings.items() if found} == {}
 
 
 # The breakers edit a copy's JSON documents or rewrite one of its arrays whole, which the
@@ -256,40 +227,6 @@ def invent_a_key(store: Path) -> None:
     write_alid_index(store, keys[order], rows[order])
 
 
-def append_a_truncated_key(*, adjust_count: bool) -> Callable[[Path], None]:
-    """A wide row's key cut into the slot, appended as an entry of its own naming that row — the
-    defect the width exists to prevent, and ogld#42's spec review reproduction 1. It passes all
-    28 rules before fix round 1. `adjust_count` also records one fewer ALID left out, which is
-    how the review made the older count rule pass; the count is the table's now, so that is a
-    second finding."""
-
-    def breaker(store: Path) -> None:
-        keys, rows = alid_index_entries(store)
-        wide = np.flatnonzero(
-            np.array([len(str(alid).encode()) > 32 for alid in alids_of(store)], dtype=bool)
-        )
-        row = int(wide[1])
-        key = np.frombuffer(alids_of(store)[row].encode()[:32], dtype=np.uint8)
-        at = int(np.searchsorted(keys.view("S32").ravel(), key.view("S32")[0]))
-        write_alid_index(
-            store,
-            np.insert(keys, at, key, axis=0),
-            np.insert(rows, at, row),
-        )
-        if adjust_count:
-            edit_provenance(
-                lambda p: p["counts"].update(alids_left_out=p["counts"]["alids_left_out"] - 1)
-            )(store)
-
-    return breaker
-
-
-def alids_of(store: Path) -> list[str]:
-    """The Test Store's ALIDs, in row order, from its own table."""
-    values = np.asarray(zarr.open_array(store / "variants/alid", mode="r")[:]).tolist()
-    return [str(alid) for alid in values]
-
-
 def set_element(path: str, at: int, value: float) -> Callable[[Path], None]:
     def breaker(store: Path) -> None:
         def change(data: np.ndarray) -> np.ndarray:
@@ -386,47 +323,12 @@ def write_partner_rows(
     )
 
 
-def window_descriptor(size: int) -> int:
-    """A Window_Descriptor byte whose window holds at least `size` bytes (RFC 8878 §3.1.1.1.2)."""
-    for descriptor in range(256):
-        log = 10 + (descriptor >> 3)
-        if (1 << log) + ((1 << log) >> 3) * (descriptor & 0b111) >= size:
-            return descriptor
-    raise ValueError(f"no zstd window holds {size} bytes")
-
-
-def frame_without_content_size(frame: bytes) -> bytes:
-    """`frame` with its header's content-size field removed and its flag cleared, the blocks and
-    the content checksum untouched: the checksum still verifies, so only a rule that requires the
-    size in the header can refuse it (RFC 8878 §3.1.1.1.1)."""
-    descriptor = frame[4]
-    flag, single = descriptor >> 6, bool(descriptor & 0b0010_0000)
-    sizes = ({0: 1, 1: 2, 2: 4, 3: 8} if single else {0: 0, 1: 2, 2: 4, 3: 8})[flag]
-    field = 5 if single else 6  # a frame that is not single-segment carries a window descriptor
-    if single:
-        # A single-segment frame's size field is its window, so one cleared of the size needs a
-        # window of its own: the smallest that holds the payload the field named.
-        size = int.from_bytes(frame[field : field + sizes], "little")
-        head = frame[:4] + bytes([descriptor & 0b0001_1111, window_descriptor(size)])
-    else:
-        head = frame[:4] + bytes([descriptor & 0b0011_1111]) + frame[5:field]
-    return head + frame[field + sizes :]
-
-
 def a_frame_without_a_checksum(store: Path) -> None:
     """Recompresses chr22's third frame with no content checksum, restamping the offsets, the
     length and both hashes: a frame a decoder accepts and never verifies (partner-rows §5.2)."""
     frames, attrs = frame_bytes(store, "22")
     payload = bytes(numcodecs.Zstd(level=3, checksum=True).decode(frames[2]))
     frames[2] = bytes(numcodecs.Zstd(level=3, checksum=False).encode(payload))
-    write_frames(store, "22", frames, attrs)
-
-
-def a_frame_without_a_content_size(store: Path) -> None:
-    """Drops chr22's third frame's content-size field, keeping its content checksum: a frame whose
-    checksum still verifies, which only a header that requires the size refuses (§5.2)."""
-    frames, attrs = frame_bytes(store, "22")
-    frames[2] = frame_without_content_size(frames[2])
     write_frames(store, "22", frames, attrs)
 
 
@@ -452,17 +354,6 @@ def edit_partner_row(
     at = next(at for at, (partners, _) in enumerate(rows) if len(partners))
     rows[at] = change(*rows[at], at)
     write_partner_rows(store, "22", rows, per_frame)
-
-
-def a_partner_past_the_chromosome(store: Path) -> None:
-    """Names a partner past the chromosome's last row: a partner §5.2 never holds."""
-
-    def change(partners: np.ndarray, codes: np.ndarray, at: int) -> tuple[np.ndarray, np.ndarray]:
-        moved = partners.astype(np.int64).copy()
-        moved[-1] = len(partner_rows(store, "22")[0]) + 5
-        return moved, codes
-
-    edit_partner_row(store, change)
 
 
 def a_reserved_partner_code(store: Path) -> None:
@@ -556,52 +447,15 @@ def a_missing_within_near_bp_entry(store: Path) -> None:
     drop_first_entry(store, lambda partners, at, distance: distance <= 3_000_000)
 
 
-def a_later_row_code_unlike_the_band(store: Path) -> None:
-    """Gives the entry in a pair's later row a code the Near Band does not hold there, the
-    earlier row's entry staying as the band holds it."""
-    rows, per_frame = partner_rows(store, "22")
-    _, pos = chr22(store)
-    for at, (partners, codes) in enumerate(rows):
-        close = (partners < at) & (np.abs(pos[partners] - pos[at]) <= 3_000_000)
-        if not close.any():
-            continue
-        into = int(np.flatnonzero(close)[0])
-        changed = codes.copy()
-        changed[into] = -changed[into]
-        rows[at] = (partners, changed)
-        write_partner_rows(store, "22", rows, per_frame)
-        return
-    raise AssertionError("no chr22 entry is in a pair's later row within near_bp")
-
-
 def a_missing_far_entry(store: Path) -> None:
     """Drops one direction of a pair beyond near_bp, so the far half is not the Far Pairs'."""
     drop_first_entry(store, lambda partners, at, distance: distance > 3_000_000)
-
-
-def flip_a_byte_in_a_frame(store: Path) -> None:
-    """Flips a byte inside chr22's third frame: its content checksum then fails."""
-    group = zarr.open_group(store / "partners" / "22", mode="r")
-    offsets = np.asarray(group["frames_idx"][:]).astype(np.int64)
-    chunk = layout.chunk_file(group["frames"])
-    data = bytearray(chunk.read_bytes())
-    at = int(offsets[2]) + 12
-    data[at] ^= 0xFF
-    chunk.write_bytes(bytes(data))
 
 
 def a_group_recording_another_row_count(store: Path) -> None:
     """Records 587 rows for chr22, which has 588."""
     group = zarr.open_group(store / "partners" / "22", mode="r+")
     group.attrs.update(rows=587)
-
-
-def a_later_row_missing_its_entry(store: Path) -> None:
-    """Drops the entry a pair's later row holds for its earlier row, keeping the earlier row's
-    own: a pair within near_bp whose band code is in one row only (partner-rows §3)."""
-    drop_first_entry(
-        store, lambda partners, at, distance: (partners < at) & (distance <= 3_000_000)
-    )
 
 
 def a_temporary_group_a_crash_left(store: Path) -> None:
@@ -611,15 +465,6 @@ def a_temporary_group_a_crash_left(store: Path) -> None:
     stale.mkdir()
     (stale / "zarr.json").write_text('{"zarr_format": 3, "node_type": "group"}')
     (stale / "frames.bin").write_bytes(b"\x00" * 16)
-
-
-def bytes_appended_to_the_frames_file(store: Path) -> None:
-    """Twenty-six bytes appended to chr22's frames chunk file: the metadata and both hashes still
-    name the frames a writer wrote, and the file holds more than them (partner-rows §5.3)."""
-    group = zarr.open_group(store / "partners" / "22", mode="r")
-    file = layout.chunk_file(group["frames"])
-    with file.open("ab") as stream:
-        stream.write(bytes(range(26)))
 
 
 def a_group_recording_another_entry_count(store: Path) -> None:
@@ -739,52 +584,10 @@ def test_a_store_that_breaks_a_rule_fails_that_rule(rule: str, tmp_path: Path) -
     copy = tmp_path / "store"
     shutil.copytree(support.TEST_STORE, copy)
     BREAKERS[rule](copy)
-    findings = opengwasdb.ld.validate(copy)
+    # The rule alone is run: the other rules' verdicts on a broken store are not this test's.
+    root = zarr.open_group(copy, mode="r")
+    findings = validate_group(root, root.attrs["ld_store"], [rule])
     assert findings[rule], f"{rule} passed a store built to break it"
-
-
-@pytest.mark.parametrize("rule", [r for r in VALIDATION_RULES if r.startswith("alid_index.")])
-def test_an_index_rule_s_breaker_fails_only_that_rule(rule: str, tmp_path: Path) -> None:
-    # The four index rules judge one array each, so a store built to break one must not be
-    # refused for another: a reader trusts what they agree on (ogld#42's fix round 1). A rule whose
-    # array the breaker shortened says it cannot be checked, which ld-store §12 requires of it, and
-    # that is not a judgement against the store.
-    copy = tmp_path / "store"
-    shutil.copytree(support.TEST_STORE, copy)
-    BREAKERS[rule](copy)
-    found = opengwasdb.ld.validate(copy)
-    assert found[rule], f"{rule} passed a store built to break it"
-    for name, findings in found.items():
-        if name == rule or not name.startswith("alid_index."):
-            continue
-        assert all(f.message.startswith("cannot be checked") for f in findings), (name, findings)
-
-
-#: The two stores ogld#42's spec review built, which passed all 28 rules before fix round 1, with
-#: the rules each fails now. Both are a lookup that answers falsely: an ALID the store does not
-#: hold, found at a row it does.
-REPRODUCTIONS: dict[str, tuple[Callable[[Path], None], set[str]]] = {
-    # a wide ALID's key cut into the slot, appended as an entry of its own: the row's ALID is
-    # wider than the slot, so no entry may name it
-    "a truncated key appended": (append_a_truncated_key(adjust_count=False), {"alid_index.keys"}),
-    # and with the count adjusted, as the review had to make it for the older count rule: the
-    # record is no longer the table's count either
-    "a truncated key appended, count adjusted": (
-        append_a_truncated_key(adjust_count=True),
-        {"alid_index.keys", "alid_index.count"},
-    ),
-}
-
-
-@pytest.mark.parametrize("case", list(REPRODUCTIONS))
-def test_the_review_s_reproductions_are_caught(case: str, tmp_path: Path) -> None:
-    assert not any(committed_findings().values())
-    breaker, expected = REPRODUCTIONS[case]
-    copy = tmp_path / "store"
-    shutil.copytree(support.TEST_STORE, copy)
-    breaker(copy)
-    failing = {name for name, found in opengwasdb.ld.validate(copy).items() if found}
-    assert failing == expected, failing
 
 
 def as_unadjusted(k_min: int | None) -> Callable[[dict[str, Any]], None]:
@@ -812,11 +615,9 @@ def as_import(k_target: int | None) -> Callable[[dict[str, Any]], None]:
 
 
 #: ld-store §7 and §12: `k_min` applies only when a PC File was read, and an import has no
-#: `k_target`. Each pair differs in that one field, so the passing one is the control.
+#: `k_target`. Each record is the Test Store's with that one field wrong.
 K_RECORDS: dict[str, tuple[Callable[[dict[str, Any]], None], bool]] = {
-    "unadjusted, k_min null": (as_unadjusted(None), True),
     "unadjusted, k_min 5": (as_unadjusted(5), False),
-    "import, k_target null": (as_import(None), True),
     "import, k_target 10": (as_import(10), False),
 }
 

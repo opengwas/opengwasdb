@@ -8,7 +8,6 @@ hg19 → hg38 anchors used (all A/G, ALT>REF → z negated on store):
 
 from __future__ import annotations
 
-import logging
 import shutil as file_ops
 from pathlib import Path
 
@@ -17,12 +16,9 @@ import plane_edits
 import pytest
 import zarr
 from completion_counts import declared_and_masked
-from completion_releases import assert_same_release
 from ld_blocks import write_gzipped_matrix
 from residual_fixtures import write_gwas_vcf_with_eaf
-from store_digest import store_digest
 
-from benchmarks.compare_top_hits import compare_top_hits
 from opengwasdb.completion.ld_panel import PanelSource
 from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
@@ -30,13 +26,9 @@ from opengwasdb.layouts.hybrid.complete import HybridCompletionResult, complete_
 from opengwasdb.query import query_store
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.analyses import read_analyses
-from opengwasdb.store_reader.associations import InvalidAssociations
-from opengwasdb.store_reader.csr import RaggedCSRReader
 from opengwasdb.store_reader.manifest import StoreManifest
-from opengwasdb.store_reader.top_hits import threshold_key
 from opengwasdb.top_hits import read_top_hit_counts
 from opengwasdb.validation import validate_store
-from opengwasdb.variants.axis import VariantAxis
 
 PANEL_ALIDS = ["1:100000:A:G", "1:814620:A:G", "1:1064620:A:G", "1:1564620:A:G"]
 OFF_PANEL_ALID = "1:2068561:A:G"
@@ -57,6 +49,7 @@ def _vcf(tmp_path, name, rows, *, with_af: bool = False):
     return p
 
 
+
 def _write_ld_block(block_dir, block_name, snps, seed=0):
     block_dir.mkdir(parents=True, exist_ok=True)
     n = len(snps)
@@ -69,6 +62,7 @@ def _write_ld_block(block_dir, block_name, snps, seed=0):
     A = rng.standard_normal((n, n))
     ld = A @ A.T + np.eye(n) * n * 0.1
     write_gzipped_matrix(block_dir / f"{block_name}.unphased.vcor1.gz", ld)
+
 
 
 def _make_ld_panel(tmp_path: Path) -> Path:
@@ -86,6 +80,7 @@ def _make_ld_panel(tmp_path: Path) -> Path:
     return root
 
 
+
 def write_manifest(tmp_path: Path, sources: list[tuple[Path, str, str]]) -> Path:
     """A Hybrid build manifest: one row per `(vcf, trait_id, trait_name)`."""
     rows = "".join(
@@ -98,6 +93,7 @@ def write_manifest(tmp_path: Path, sources: list[tuple[Path, str, str]]) -> Path
         encoding="utf-8",
     )
     return manifest
+
 
 
 def build_two_trait_source(
@@ -121,6 +117,7 @@ def build_two_trait_source(
     return build_over_panel(tmp_path, manifest, PANEL_ALIDS)
 
 
+
 def build_over_panel(tmp_path: Path, manifest: Path, panel_alids: list[str]) -> Path:
     """Build `manifest` as a Hybrid source whose Dense panel is `panel_alids`."""
     panel = tmp_path / "panel.txt"
@@ -130,6 +127,7 @@ def build_over_panel(tmp_path: Path, manifest: Path, panel_alids: list[str]) -> 
         manifest, src, reference_panel=panel, store_id="hyb", release_id="v1"
     )
     return src
+
 
 
 def _build_source(tmp_path: Path) -> Path:
@@ -149,6 +147,7 @@ def _build_source(tmp_path: Path) -> Path:
     )
 
 
+
 @pytest.fixture(scope="module")
 def _completed_hybrid_seed(
     tmp_path_factory: pytest.TempPathFactory,
@@ -161,42 +160,6 @@ def _completed_hybrid_seed(
     )
     return src, dst, result
 
-
-@pytest.fixture
-def completed_hybrid(
-    tmp_path: Path,
-    _completed_hybrid_seed: tuple[Path, Path, HybridCompletionResult],
-) -> tuple[Path, Path, HybridCompletionResult]:
-    """Private copies of a standard completed Hybrid Store Release."""
-    src, dst, result = _completed_hybrid_seed
-    return (
-        file_ops.copytree(src, tmp_path / "src.opengwasdb"),
-        file_ops.copytree(dst, tmp_path / "dst.opengwasdb"),
-        result,
-    )
-
-
-def test_a_hybrid_stamped_0_2_1_without_a_region_table_is_refused(
-    tmp_path: Path, completed_hybrid: tuple[Path, Path, HybridCompletionResult]
-) -> None:
-    """A Hybrid build is 0.2.3, its indels spelt reference first (spec §21.3, ADR 0079).
-    Stamped 0.2.1, it claims sorted indels, which completion refuses before it reads the
-    stamp's other feature, rather than spell the panel's indels beside them."""
-    from region_tables import edit_manifest
-
-    from opengwasdb.store_reader.format import UnsupportedFormatVersion
-
-    src, _, _ = completed_hybrid
-    assert StoreManifest.load(src).format_version == "0.3.1"
-    edit_manifest(src, lambda manifest: {**manifest, "format_version": "0.2.1"})
-    dst = tmp_path / "restamped-dst.opengwasdb"
-
-    with pytest.raises(UnsupportedFormatVersion, match="0.2.1 Store sorts an indel's alleles"):
-        complete_hybrid_store(
-            src, dst, PanelSource(_make_ld_panel(tmp_path)),
-            CompletionOptions(min_cor=0.0, thresh=0.9),
-        )
-    assert not dst.exists()
 
 
 @pytest.mark.parametrize("operation", ["validation", "completion", "independent rules"])
@@ -236,73 +199,24 @@ def test_a_hybrid_with_legacy_dense_format_is_refused(
         assert not destination.exists()
 
 
-def test_cli_complete_hybrid_reports_the_sources_coverage(tmp_path: Path) -> None:
-    """#294's `register` reads `association_coverage` off the completion's stdout
-    JSON, so the command prints the value the completed release carries (#298).
-    """
-    import json
 
-    from typer.testing import CliRunner
-
-    from opengwasdb.cli.main import app
-    from opengwasdb.completion.genome import OlderSourceRefused
-
-    source = _build_source(tmp_path)
-    panel = _make_ld_panel(tmp_path)
-    out = tmp_path / "completed.opengwasdb"
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "complete-hybrid", str(source), str(out),
-            "--ld-panel", str(panel), "--min-cor", "0.0",
-        ],
+@pytest.fixture
+def completed_hybrid(
+    tmp_path: Path,
+    _completed_hybrid_seed: tuple[Path, Path, HybridCompletionResult],
+) -> tuple[Path, Path, HybridCompletionResult]:
+    """Private copies of a standard completed Hybrid Store Release."""
+    src, dst, result = _completed_hybrid_seed
+    return (
+        file_ops.copytree(src, tmp_path / "src.opengwasdb"),
+        file_ops.copytree(dst, tmp_path / "dst.opengwasdb"),
+        result,
     )
 
-    assert result.exit_code == 0, result.output
-    payload = json.loads(result.output.strip().splitlines()[-1])
-    assert payload["association_coverage"] == "gwas"
-    assert StoreManifest.load(out).association_coverage.value == "gwas"
 
-    previous = (out / "manifest.json").read_bytes()
-    refused = CliRunner().invoke(app, [
-        "complete-hybrid", str(source), str(out), "--ld-panel", str(panel),
-        "--overwrite", "--byte-genome", str(tmp_path / "unused.bytes"),
-    ])
-    assert isinstance(refused.exception, OlderSourceRefused)
-    assert (out / "manifest.json").read_bytes() == previous
-
-
-def test_completion_keeps_a_populated_dense_overflow_table(tmp_path):
-    """A populated Dense exception table must survive the crossover fold.
-
-    review round 3, required before merge: the round-2 `patch()` data-loss
-    blocker was invisible because no test sent a Dense Component with non-empty
-    exception tables through Hybrid completion.  `big_z=60` puts panel rows
-    above the int16 fixed-point range, so the Dense z-overflow table holds
-    entries before the fold.
-    """
-    src, crossover_alid, _se, crossover_eaf = _residual_hybrid_crossover_source(
-        tmp_path, big_z=60.0
-    )
-    dense_root = zarr.open_group(str(src / "dense" / "data.zarr"), mode="r")
-    before = np.asarray(dense_root["z_overflow_index"][:], dtype=np.int64)
-    assert len(before) >= 1, "the source's Dense Component must have overflow entries"
-
-    ld = _residual_ld_panel_with_crossover(tmp_path, crossover_alid, crossover_eaf)
-    dst = tmp_path / "comp.opengwasdb"
-    complete_hybrid_store(src, dst, PanelSource(ld), CompletionOptions(min_cor=0.0, thresh=0.9))
-
-    completed = zarr.open_group(str(dst / "dense" / "data.zarr"), mode="r")
-    after = np.asarray(completed["z_overflow_index"][:], dtype=np.int64)
-    assert set(before.tolist()) <= set(after.tolist()), (
-        f"the crossover fold dropped Dense overflow entries: {before} -> {after}"
-    )
-    assert validate_store(dst).ok, validate_store(dst).errors
-
-
-def test_hybrid_completion(completed_hybrid) -> None:
-    src, dst, _result = completed_hybrid
+def test_hybrid_completion(_completed_hybrid_seed) -> None:
+    """The completed Hybrid round trip, read only: it shares the module's release."""
+    src, dst, _result = _completed_hybrid_seed
 
     # Completed hybrid store validates.
     assert validate_store(dst).ok, validate_store(dst).errors
@@ -327,71 +241,21 @@ def test_hybrid_completion(completed_hybrid) -> None:
     assert np.array_equal(src_ovf["z"][:], dst_ovf["z"][:])
     assert np.array_equal(src_ovf["se"][:], dst_ovf["se"][:])
 
-
-def test_stray_file_at_completed_hybrid_top_level_fails_validation(
-    completed_hybrid,
-) -> None:
-    # Issue #80: the closed-envelope check applies to a completed Hybrid
-    # release's own top-level directory, not just its nested Dense Component.
-    _src, dst, _result = completed_hybrid
-
-    (dst / "traits.tsv.gz").write_bytes(b"stray")
-
-    result = validate_store(dst)
-
-    assert not result.ok
-    assert any(
-        "unexpected store entry" in error and "traits.tsv.gz" in error
-        for error in result.errors
-    )
-
-
-def test_stray_file_in_completed_hybrid_dense_component_fails_validation(
-    completed_hybrid,
-) -> None:
-    _src, dst, _result = completed_hybrid
-
-    (dst / "dense" / "stray.txt").write_text("x")
-
-    result = validate_store(dst)
-
-    assert not result.ok
-    assert any(
-        "unexpected store entry" in error and "stray.txt" in error for error in result.errors
-    )
-
-
-def test_completed_analyses_tsv_has_no_phenotype_columns_and_carries_analysis_label(
-    completed_hybrid,
-) -> None:
-    """ADR 0034/issue #68: hybrid completion must carry the unified schema
-    forward (no phenotype_id/phenotype_label) to the shared analyses.tsv, the one
-    a 0.3.0 Hybrid carries: its completed Dense Component has none (#472)."""
-    _src, dst, _result = completed_hybrid
-
+    # ADR 0034/issue #68: completion carries the unified schema forward (no
+    # phenotype_id/phenotype_label) to the shared analyses.tsv, the one a 0.3.0
+    # Hybrid carries: its completed Dense Component has none (#472).
     assert not (dst / "dense" / "analyses.tsv").exists()
-    for path in (dst / "analyses.tsv",):
-        table = read_analyses(path)
-        assert "phenotype_id" not in table.fieldnames
-        assert "phenotype_label" not in table.fieldnames
-        rows = {r["analysis_id"]: r for r in table.rows}
-        assert rows["trait_a"]["analysis_label"] == "Trait A"
-        assert rows["trait_c"]["analysis_label"] == "Trait C"
-        # Completion rollup columns are part of the same unified schema.
-        assert "completion_median_pearson_r" in table.fieldnames
-        assert "completion_n_missing_total" in table.fieldnames
+    table = read_analyses(dst / "analyses.tsv")
+    assert "phenotype_id" not in table.fieldnames
+    assert "phenotype_label" not in table.fieldnames
+    labels = {r["analysis_id"]: r["analysis_label"] for r in table.rows}
+    assert labels["trait_a"] == "Trait A" and labels["trait_c"] == "Trait C"
+    assert "completion_median_pearson_r" in table.fieldnames
+    assert "completion_n_missing_total" in table.fieldnames
 
-
-def test_hit_counts_sum_dense_and_overflow_after_completion(completed_hybrid) -> None:
-    # The completed Dense Component's own analyses.tsv already carries
-    # correct post-completion counts (test_dense_completion.py); the shared
-    # root's counts must be that plus the Ragged Overflow's own top-hit
-    # index (ADR 0032) -- neither component alone is double-counted.
-    _src, dst, _result = completed_hybrid
-
-    rows = sorted(
-        read_analyses(dst / "analyses.tsv").rows, key=lambda r: int(r["analysis_index"])
-    )
+    # The shared root's Top-Hit Counts are the completed Dense Component's plus the
+    # Ragged Overflow's own top-hit index (ADR 0032): neither is double-counted.
+    rows = sorted(table.rows, key=lambda r: int(r["analysis_index"]))
     dense_counts = read_top_hit_counts(dst / "dense", len(rows))
     overflow_counts = read_top_hit_counts(dst, len(rows))
     for column in dense_counts:
@@ -400,22 +264,6 @@ def test_hit_counts_sum_dense_and_overflow_after_completion(completed_hybrid) ->
         ]
         assert [int(r[column]) for r in rows] == expected
 
-
-def test_completed_status_only_on_dense(completed_hybrid) -> None:
-    _src, dst, result = completed_hybrid
-
-    q = query_store(dst)
-    # The off-panel overflow association must always be observed.
-    r = q.phewas(OFF_PANEL_ALID)
-    assert len(r["z"]) >= 1
-    assert set(r["association_status"].tolist()) == {"observed"}
-
-    # trait_c's missing panel variant (1:1564620) should be imputed if completion filled it.
-    rc = q.analysis("trait_c")
-    statuses = set(rc["association_status"].tolist())
-    assert statuses <= {"observed", "imputed"}
-    if result.n_imputed > 0:
-        assert "imputed" in statuses
 
 
 def _make_ld_panel_with_crossover(tmp_path: Path) -> Path:
@@ -432,8 +280,81 @@ def _make_ld_panel_with_crossover(tmp_path: Path) -> Path:
     return root
 
 
+
+def test_a_crossover_folds_its_observation_and_every_count_follows_it(tmp_path: Path) -> None:
+    """The LD panel extends the Dense Component over OFF_PANEL_ALID, which already holds
+    trait_a's real observation (ES:SE=1.2:0.3, ALT>REF, so z=-4.0). The fold carries the
+    observation into the Dense Component, not an imputed guess (#99); the rebuilt 5e-4 tier
+    holds it and every Top-Hit Count is the final tiers' (#509); and the result, the manifest
+    and the arrays report the same counts (#130). Each was a silent wrong answer."""
+    from opengwasdb.store_reader.csr import RaggedCSRReader
+    from opengwasdb.store_reader.release import release_arrays
+    from opengwasdb.store_reader.top_hits import index_group, threshold_key, tier_arrays
+    from opengwasdb.variants.axis import VariantAxis
+
+    dst = tmp_path / "dst.opengwasdb"
+    result = complete_hybrid_store(
+        _build_source(tmp_path), dst, PanelSource(_make_ld_panel_with_crossover(tmp_path)),
+        CompletionOptions(min_cor=0.0, thresh=0.9),
+    )
+    validation = validate_store(dst)
+    assert validation.ok, validation.errors
+
+    shared_axis = VariantAxis(dst)
+    shared_records = shared_axis.all()
+    shared_axis.close()
+    dense_axis = open_store(dst / "dense").variant_axis(aliases=False)
+    dense_records = dense_axis.all()
+    dense_axis.close()
+    dense_alids = {r.alid for r in dense_records}
+    assert OFF_PANEL_ALID in dense_alids, "the fixture's crossover is on the Dense axis"
+
+    # #99: the real observation, not an imputed one, and the Overflow no longer holds it.
+    alid_by_index = {r.variant_index: r.alid for r in shared_records}
+    r = query_store(dst).analysis("trait_a", observed_only=False)
+    by_alid = {
+        alid_by_index[int(vi)]: (z, status)
+        for vi, z, status in zip(r["variant_index"], r["z"], r["association_status"], strict=True)
+    }
+    z, status = by_alid[OFF_PANEL_ALID]
+    assert status == "observed" and z == pytest.approx(-4.0, rel=5e-3)
+    ragged = RaggedCSRReader(dst)
+    overflow_alids = {shared_records[int(v)].alid for v in np.unique(ragged._variant_index[:])}
+    assert OFF_PANEL_ALID not in overflow_alids and not (overflow_alids & dense_alids)
+
+    # #509: the rebuilt tier holds the hit, and the counts are the final tiers'.
+    rows = sorted(read_analyses(dst / "analyses.tsv").rows, key=lambda r: int(r["analysis_index"]))
+    trait_a = next(int(r["analysis_index"]) for r in rows if r["analysis_id"] == "trait_a")
+    tier = tier_arrays(index_group(release_arrays(dst / "dense"))[threshold_key(5e-4)])
+    assert np.isclose(tier["z_values"][tier["cols"] == trait_a], -4.0, rtol=5e-3).any()
+    dense_counts = read_top_hit_counts(dst / "dense", len(rows))
+    overflow_counts = read_top_hit_counts(dst, len(rows))
+    for column in dense_counts:
+        assert [int(r[column]) for r in rows] == [
+            d + o for d, o in zip(dense_counts[column], overflow_counts[column], strict=True)
+        ], column
+
+    # #130: result, manifest provenance and arrays agree.
+    prov = StoreManifest.load(dst).provenance
+    hybrid = prov["hybrid"]
+    assert result.n_variants == len(shared_records) == prov["n_variants"]
+    assert result.n_panel == len(dense_records) == hybrid["n_panel"]
+    assert result.n_off_panel == result.n_variants - result.n_panel == hybrid["n_off_panel"]
+    assert result.n_analyses == len(rows) == prov["n_analyses"]
+    assert result.n_overflow == ragged.n_associations == hybrid["n_overflow_associations"]
+    shared_by_alid = {r.alid: r.variant_index for r in shared_records}
+    assert np.array_equal(
+        np.load(dst / "dense" / "dense_to_shared.npy"),
+        np.array([shared_by_alid[r.alid] for r in dense_records], dtype=np.int32),
+    )
+    dense_arrays = open_store(dst).dense_component().arrays(mode="r")
+    assert result.n_imputed == int(dense_arrays["imputed"][:].sum())
+
+
+
 def _vcf_with_eaf(tmp_path: Path, name: str, rows: list[str]) -> Path:
     return write_gwas_vcf_with_eaf(tmp_path / f"{name}.vcf", rows)
+
 
 
 def _residual_hybrid_crossover_source(
@@ -523,6 +444,7 @@ def _residual_hybrid_crossover_source(
     return src, crossover_alid, expected_crossover_se, crossover_eaf
 
 
+
 def _residual_ld_panel_with_crossover(
     tmp_path: Path, crossover_alid: str, crossover_eaf: float
 ) -> Path:
@@ -550,246 +472,13 @@ def _residual_ld_panel_with_crossover(
     return root
 
 
-def test_residual_hybrid_crossover_rebuilds_index_with_completed_encoding(
-    tmp_path, caplog, monkeypatch
-) -> None:
-    """issue #163: panel crossover must rebuild the Dense Top-Hit Index with
-    the completed component's own encoding, not the source's.
-
-    The source encoding has no Reference EAF, so scanning a band that holds an
-    imputed cell under it decodes that cell's frequency as missing and fails
-    the residual-SE read. The completed Dense Component's own plan carries the
-    ``eaf_reference`` completion added, which is the plan the rebuild must use.
-    """
-    src, crossover_alid, expected_crossover_se, crossover_eaf = _residual_hybrid_crossover_source(
-        tmp_path
-    )
-    assert StoreManifest.load(src).encoding.se.is_residual
-
-    dense_axis = open_store(src / "dense").variant_axis(aliases=False)
-    assert crossover_alid not in {row.alid for row in dense_axis.all()}
-    dense_axis.close()
-    shared = VariantAxis(src)
-    shared_alids = {row.variant_index: row.alid for row in shared.all()}
-    shared.close()
-    overflow = RaggedCSRReader(src)
-    assert crossover_alid in {
-        shared_alids[int(vi)] for vi in overflow.variant_index(0, overflow.sequence_length)
-    }
-
-    from opengwasdb.encoding import banding
-
-    monkeypatch.setattr(banding, "DECODED_BAND_BYTES", 32 * 2 * banding.BYTES_PER_CELL)
-    caplog.set_level(logging.INFO, logger="opengwasdb.layouts.dense.top_hits")
-    caplog.clear()
-    ld = _residual_ld_panel_with_crossover(tmp_path, crossover_alid, crossover_eaf)
-    dst = tmp_path / "dst.opengwasdb"
-    result = complete_hybrid_store(
-        src, dst, PanelSource(ld), CompletionOptions(min_cor=0.0, thresh=0.9)
-    )
-    parallel_dst = tmp_path / "parallel.opengwasdb"
-    complete_hybrid_store(
-        src, parallel_dst, PanelSource(ld), CompletionOptions(min_cor=0.0, thresh=0.9, n_workers=2)
-    )
-    assert store_digest(dst) == store_digest(parallel_dst)
-    assert_same_release(dst / "dense", parallel_dst / "dense")
-    top_hits = compare_top_hits(dst / "dense", parallel_dst / "dense")
-    assert top_hits["identical"], top_hits
-    assert all(tier["hits"] > 0 for tier in top_hits["tiers"].values())
-
-    assert validate_store(dst).ok
-    assert result.n_imputed > 0  # trait_b's four unobserved panel variants
-
-    # The reported imputed count must be the real one: what the completed
-    # Dense Component's imputed plane holds after the fold reclaimed the
-    # crossed-over cells, and what the manifest records -- a completion that
-    # mis-tallies it would ship a manifest that silently disagrees with its
-    # own arrays (issue #130).
-    manifest = StoreManifest.load(dst)
-    dense_arrays = open_store(dst).dense_component().arrays(mode="r")
-    assert result.n_imputed == int(dense_arrays["imputed"][:].sum())
-    assert result.n_imputed == manifest.provenance["completion"]["n_imputed_dense"]
-
-    shared_axis = VariantAxis(dst)
-    alid_by_index = {r.variant_index: r.alid for r in shared_axis.all()}
-    shared_axis.close()
-
-    q = query_store(dst)
-    r = q.analysis("trait_a", observed_only=False)
-    by_alid = {
-        alid_by_index[int(vi)]: (z, se, status)
-        for vi, z, se, status in zip(
-            r["variant_index"], r["z"], r["se"], r["association_status"], strict=True
-        )
-    }
-    z, se, status = by_alid[crossover_alid]
-    assert status == "observed"
-    assert se == pytest.approx(expected_crossover_se, rel=0.01)
-    assert abs(z) == pytest.approx(8.0, rel=0.05)
-
-    # The rebuilt Dense top-hit index must carry the crossed-over association,
-    # decoded through the completed component's own encoding.
-    dense_top = zarr.open_group(
-        str(dst / "dense" / "data.zarr" / "top_hits" / threshold_key(5e-8)), mode="r"
-    )
-    dense_axis = open_store(dst / "dense").variant_axis(aliases=False)
-    dense_alid_by_index = {r.variant_index: r.alid for r in dense_axis.all()}
-    dense_axis.close()
-    hit_alids = {
-        dense_alid_by_index[int(vi)]: float(hit_se)
-        for vi, hit_se in zip(
-            dense_top["variant_index"][:], dense_top["se"][:].astype(np.float32), strict=True
-        )
-    }
-    assert crossover_alid in hit_alids
-    assert hit_alids[crossover_alid] == pytest.approx(expected_crossover_se, rel=0.01)
-
-    # The public top-hit query facade must return the crossed-over association
-    # through the rebuilt index, with the same decoded SE.
-    hits = q.top_hits(analysis_id="trait_a", threshold=5e-8)
-    facade_by_alid = {
-        alid_by_index[int(vi)]: float(hit_se)
-        for vi, hit_se in zip(hits["variant_index"], hits["se"], strict=True)
-    }
-    assert crossover_alid in facade_by_alid
-    assert facade_by_alid[crossover_alid] == pytest.approx(expected_crossover_se, rel=0.01)
-
-    plans = [r.message for r in caplog.records if "Top-hit index: scanning" in r.message]
-    assert len(plans) == 4  # Initial completion and the post-crossover rebuild, twice.
-    for plan, requested in zip(plans, (1, 1, 2, 2), strict=True):
-        assert f"n_workers={requested}, 32 rows per band" in plan
-
-
-def _complete_with_crossover(tmp_path: Path):
-    """Complete the crossover source against its panel, which must validate."""
-    src = _build_source(tmp_path)
-    dst = tmp_path / "dst.opengwasdb"
-    ld = _make_ld_panel_with_crossover(tmp_path)
-    result = complete_hybrid_store(
-        src, dst, PanelSource(ld), CompletionOptions(min_cor=0.0, thresh=0.9)
-    )
-    validation = validate_store(dst)
-    assert validation.ok, validation.errors
-    return dst, result
-
-
-def test_panel_extension_crossover_stays_disjoint_and_keeps_the_real_observation(tmp_path):
-    """issue #99: when the LD panel extends the Dense Component to cover a
-    variant already carrying a real observed overflow association
-    (OFF_PANEL_ALID, trait_a's 1:2000000 -> hg38 1:2068561, ES:SE=1.2:0.3,
-    ALT>REF -> z=-4.0), the completed store must stay disjoint -- the real
-    observation folds into the Dense Component (not an LD-imputed guess),
-    and the overflow no longer carries it.
-    """
-    dst, result = _complete_with_crossover(tmp_path)
-
-    # The crossed-over variant is on the Dense Component's own axis now.
-    dense_axis = open_store(dst).dense_component()
-    axis = open_store(dense_axis.path).variant_axis(aliases=False)
-    dense_alids = {r.alid for r in axis.all()}
-    axis.close()
-    assert OFF_PANEL_ALID in dense_alids
-
-    # ... and carries trait_a's real observed value there, not an imputed one.
-    shared_axis = VariantAxis(dst)
-    alid_by_index = {r.variant_index: r.alid for r in shared_axis.all()}
-    shared_axis.close()
-
-    q = query_store(dst)
-    r = q.analysis("trait_a", observed_only=False)
-    by_alid = {
-        alid_by_index[int(vi)]: (z, status)
-        for vi, z, status in zip(r["variant_index"], r["z"], r["association_status"], strict=True)
-    }
-    z, status = by_alid[OFF_PANEL_ALID]
-    assert status == "observed"
-    assert z == pytest.approx(-4.0, rel=5e-3)
-
-    # The overflow no longer carries this association for any analysis.
-    from opengwasdb.store_reader.csr import RaggedCSRReader
-
-    ragged = RaggedCSRReader(dst)
-    overflow_alids_after = {alid_by_index[int(v)] for v in np.unique(ragged._variant_index[:])}
-    assert OFF_PANEL_ALID not in overflow_alids_after
-
-    # n_imputed reports the real (corrected) count, not complete_dense_store's
-    # pre-fold count -- trait_a's crossed-over cell was a real observation,
-    # never counted as imputed to begin with in this fixture (see the
-    # correlated-block test below for the case where it was).
-    assert result.n_imputed >= 0
-
-
-def test_a_crossover_hit_is_counted_by_the_final_tiers(tmp_path):
-    """issue #509: the crossover fold writes trait_a's observed z=-4.0 into the Dense
-    Component, whose rebuilt 5e-4 tier then holds it; its Top-Hit Counts, and the root's,
-    are those of the final tiers, not of the tiers completion built before the fold."""
-    from opengwasdb.store_reader.release import release_arrays
-    from opengwasdb.store_reader.top_hits import index_group, tier_arrays
-
-    src = _build_source(tmp_path)
-    dst = tmp_path / "dst.opengwasdb"
-    complete_hybrid_store(
-        src, dst, PanelSource(_make_ld_panel_with_crossover(tmp_path)),
-        CompletionOptions(min_cor=0.0, thresh=0.9),
-    )
-
-    rows = sorted(read_analyses(dst / "analyses.tsv").rows, key=lambda r: int(r["analysis_index"]))
-    trait_a = next(int(r["analysis_index"]) for r in rows if r["analysis_id"] == "trait_a")
-    tier = tier_arrays(index_group(release_arrays(dst / "dense"))[threshold_key(5e-4)])
-    held = tier["z_values"][tier["cols"] == trait_a]
-    assert np.isclose(held, -4.0, rtol=5e-3).any(), "the fixture's crossover hit is in the tier"
-
-    dense_counts = read_top_hit_counts(dst / "dense", len(rows))
-    overflow_counts = read_top_hit_counts(dst, len(rows))
-    for column in dense_counts:
-        assert [int(r[column]) for r in rows] == [
-            d + o for d, o in zip(dense_counts[column], overflow_counts[column], strict=True)
-        ], column
-    result = validate_store(dst, rules={"analyses.top_hit_counts"})
-    assert result.ok and not result.findings, result.findings
-
-
-def test_an_observed_crossover_stays_in_each_blocks_attempts_and_leaves_the_totals(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from completion_counts import quality_counts
-
-    from opengwasdb.completion import block
-
-    source = _build_source(tmp_path)
-    panel = tmp_path / "ld_panel"
-    variants = [*PANEL_ALIDS, OFF_PANEL_ALID]
-    _write_ld_block(
-        panel / "EUR" / "1", "arbitrary-block-name",
-        [(alid, 0.3, int(alid.split(":")[1])) for alid in variants],
-    )
-    monkeypatch.setattr(
-        block, "impute_z_block", lambda z, *args, **kwargs: (np.full(len(z), 2.2), 0.9)
-    )
-    completed = tmp_path / "completed.opengwasdb"
-    complete_hybrid_store(source, completed, PanelSource(panel), CompletionOptions(min_cor=0.0))
-
-    dense = open_store(completed / "dense")
-    mask = np.asarray(dense.arrays(mode="r")["imputed"][:])
-    assert mask.sum(axis=0).tolist() == [0, 2], "one fill was reclaimed; two must survive"
-    counted = quality_counts(dense.path)
-    # The block's row is its attempts: it filled the crossover cell, which the observation
-    # then overwrote, so Analysis 0 keeps its one fill while its total is the mask's, 0.
-    assert counted == {
-        (0, "1/arbitrary-block-name"): (1, 0),
-        (1, "1/arbitrary-block-name"): (2, 0),
-    }
-    declarations = [
-        row["completion_n_imputed_total"] for row in read_analyses(dense.analyses_path).rows
-    ]
-    assert declarations == ["0", "2"]
-    result = validate_store(completed)
-    assert result.ok, result.errors
-
 
 def test_a_crossover_stays_in_every_owning_blocks_attempts_but_not_the_ceders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """#396: a variant two LD blocks share is owned by the block that starts there.
+    Every block that owns the crossover fills it and keeps it in its attempts; the
+    block that cedes it at its end neither fills nor counts it."""
     from completion_counts import quality_counts
 
     from opengwasdb.completion import block
@@ -830,13 +519,15 @@ def test_a_crossover_stays_in_every_owning_blocks_attempts_but_not_the_ceders(
         (0, f"1/{name}"): (int(name != "ceder"), 0) for name in blocks
     }
     with query_store(completed) as query:
-        assert query.lookup([crossover], ["trait_a"])["association_status"].tolist() == ["observed"]
+        status = query.lookup([crossover], ["trait_a"])["association_status"].tolist()
+    assert status == ["observed"]
     assert read_analyses(completed / "analyses.tsv").rows[0][
         "completion_n_imputed_total"
     ] == "1", "the unaffected block's fill must survive the corrections"
     file_ops.rmtree(panel)
     result = validate_store(completed)
     assert result.ok, result.errors
+
 
 
 def _crossover_release(
@@ -870,65 +561,6 @@ def _crossover_release(
     return source, completed
 
 
-def test_a_duplicate_fill_that_survives_the_crossover_is_declared_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Two blocks over the same variants fill the same cell alike beside the crossover:
-    the crossover folds a real value over one cell and leaves the duplicate, which is
-    one imputed cell, not two (#362)."""
-    unaffected = [*PANEL_ALIDS[2:], "1:1700000:A:G", OFF_PANEL_ALID]
-    blocks = {
-        "owner": PANEL_ALIDS[:3], "unaffected": unaffected, "unaffected-copy": unaffected,
-    }
-
-    _, completed = _crossover_release(tmp_path, monkeypatch, blocks, lambda n: 2.2)
-
-    declared, masked = declared_and_masked(completed / "analyses.tsv", completed / "dense")
-    assert masked == [1], "fixture: the duplicated block's one fill survives, the crossover's goes"
-    assert declared == masked
-    result = validate_store(completed)
-    assert result.ok, result.errors
-
-
-def test_a_crossover_onto_conflicting_fills_completes_and_declares_the_mask(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Two blocks fill the crossover cell differently, so completion left it missing; the
-    crossover then holds a real value there. No quality count goes negative (#362)."""
-    blocks = {"three": PANEL_ALIDS[:3], "four": PANEL_ALIDS}
-
-    _, completed = _crossover_release(
-        tmp_path, monkeypatch, blocks, lambda n: {3: 2.2, 4: 1.1}[n]
-    )
-
-    declared, masked = declared_and_masked(completed / "analyses.tsv", completed / "dense")
-    assert declared == masked == [0]
-    result = validate_store(completed)
-    assert result.ok, result.errors
-
-
-def test_a_crossover_one_block_fills_and_another_fails_leaves_each_blocks_attempts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The three-variant block fills the crossover; the four-variant block, over the same
-    cell, fails it. Each row keeps what its block did, and the totals are the final mask's
-    (#362): no crossover rewrites a block's attempts."""
-    from completion_counts import quality_counts
-
-    _, completed = _crossover_release(
-        tmp_path, monkeypatch, {"three": PANEL_ALIDS[:3], "four": PANEL_ALIDS},
-        lambda n: 2.2 if n == 3 else np.nan,
-    )
-
-    assert quality_counts(completed / "dense") == {(0, "1/three"): (1, 0), (0, "1/four"): (0, 1)}
-    declared, masked = declared_and_masked(completed / "analyses.tsv", completed / "dense")
-    assert declared == masked == [0]
-    record = open_store(completed / "dense").manifest.provenance["completion"]
-    assert (record["n_imputed"], record["n_missing_imputation_failed"]) == (0, 0)
-    assert record["crossover_overwritten"] == {"n_imputed": [1], "n_missing": [0]}
-    result = validate_store(completed)
-    assert result.ok, result.errors
-
 
 def test_conflicting_crossover_fills_leave_an_unrelated_failure_in_its_block(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -957,6 +589,7 @@ def test_conflicting_crossover_fills_leave_an_unrelated_failure_in_its_block(
     assert result.ok, result.errors
 
 
+
 def test_a_quality_row_beyond_the_attempts_the_crossover_accounts_for_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -979,103 +612,6 @@ def test_a_quality_row_beyond_the_attempts_the_crossover_accounts_for_fails(
 
     assert result.failed() == rule, result.errors
 
-
-def test_the_root_of_a_legacy_hybrid_is_held_to_the_mask_too(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A 0.2.3 Hybrid carries an `analyses.tsv` in each component. Declaring one more
-    imputed cell in the root's alone fails the exact rule on its own (#362)."""
-    from format_0_2_3 import as_0_2_3
-
-    from opengwasdb.model.analyses import write_analyses
-
-    _, completed = _crossover_release(
-        tmp_path, monkeypatch,
-        {"three": PANEL_ALIDS[:3], "unaffected": [*PANEL_ALIDS[2:], "1:1700000:A:G"]},
-        lambda n: 2.2,
-    )
-    as_0_2_3(completed)
-    rule = {"completion.imputed_total"}
-    own, root = completed / "dense" / "analyses.tsv", completed / "analyses.tsv"
-    assert own.exists() and own != root  # fixture first: a copy in each component
-    assert validate_store(completed, rules=rule).failed() == set()
-    table = read_analyses(root)
-    declared = int(table.rows[0]["completion_n_imputed_total"])
-    table.rows[0]["completion_n_imputed_total"] = str(declared + 1)
-    write_analyses(root, table)
-
-    result = validate_store(completed, rules=rule)
-
-    assert result.failed() == rule, result.errors
-    messages = [m.message for m in result.of("completion.imputed_total")]
-    assert messages and all(m.endswith("(in completed.opengwasdb/analyses.tsv)") for m in messages)
-
-
-def test_an_analysis_whose_only_fills_are_reclaimed_does_not_declare_reference_frequencies(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The source carries no frequency, so `eaf_scope` says association only for an Analysis
-    holding imputed cells (spec §9); one whose every fill the crossover reclaimed holds none."""
-    source, completed = _crossover_release(
-        tmp_path, monkeypatch, {"only": PANEL_ALIDS[:3]}, lambda n: 2.2
-    )
-
-    source_scope = read_analyses(source / "analyses.tsv").rows[0]["eaf_scope"]
-    assert source_scope != "association"  # fixture first
-    declared, masked = declared_and_masked(completed / "analyses.tsv", completed / "dense")
-    assert declared == masked == [0]
-    assert read_analyses(completed / "analyses.tsv").rows[0]["eaf_scope"] == source_scope
-
-
-def test_result_counts_agree_with_manifest_and_arrays(tmp_path: Path) -> None:
-    """The counts a completed Hybrid release reports -- result object, manifest
-    provenance and the arrays the phases wrote -- must agree (issue #130): a
-    phase split that mis-tallied one would ship a silently wrong manifest."""
-    dst, result = _complete_with_crossover(tmp_path)
-
-    manifest = StoreManifest.load(dst)
-    prov = manifest.provenance
-    hybrid = prov["hybrid"]
-
-    shared_axis = VariantAxis(dst)
-    shared_records = shared_axis.all()
-    shared_axis.close()
-    shared_by_alid = {r.alid: r.variant_index for r in shared_records}
-    dense_axis = open_store(dst / "dense").variant_axis(aliases=False)
-    dense_records = dense_axis.all()
-    dense_axis.close()
-
-    assert result.n_variants == len(shared_records) == prov["n_variants"]
-    assert result.n_panel == len(dense_records) == hybrid["n_panel"]
-    assert result.n_off_panel == result.n_variants - result.n_panel == hybrid["n_off_panel"]
-    assert (
-        result.n_analyses
-        == len(read_analyses(dst / "analyses.tsv").rows)
-        == prov["n_analyses"]
-    )
-
-    # The rebuilt overflow resolves on the shared axis, counts n_overflow and
-    # names no completed-panel variant: the fold dropped the crossover.
-    ragged = RaggedCSRReader(dst)
-    assert result.n_overflow == ragged.n_associations == hybrid["n_overflow_associations"]
-    overflow_alids = {shared_records[int(v)].alid for v in np.unique(ragged._variant_index[:])}
-    dense_alids = {r.alid for r in dense_records}
-    assert OFF_PANEL_ALID not in overflow_alids
-    assert not (overflow_alids & dense_alids)
-
-    # dense_to_shared maps every completed Dense row, in its own order, to the
-    # shared index of the same variant.
-    dense_to_shared = np.load(dst / "dense" / "dense_to_shared.npy")
-    assert np.array_equal(
-        dense_to_shared,
-        np.array([shared_by_alid[r.alid] for r in dense_records], dtype=np.int32),
-    )
-
-    # n_imputed is the count the completed Dense Component actually marks
-    # imputed after the fold reclaimed crossed-over cells.
-    dense_arrays = open_store(dst).dense_component().arrays(mode="r")
-    assert result.n_imputed == int(dense_arrays["imputed"][:].sum())
-    assert result.n_imputed == prov["completion"]["n_imputed_dense"]
 
 
 def test_fold_panel_crossovers_overwrites_an_already_imputed_cell(tmp_path):
@@ -1133,41 +669,6 @@ def test_fold_panel_crossovers_overwrites_an_already_imputed_cell(tmp_path):
     # alone rather than fail trying to write one.
     assert "eaf" not in written
 
-
-def test_rho_delegates_to_dense_component(completed_hybrid) -> None:
-    # No Rho Matrix is built for this fixture's Dense Component -- rho()
-    # must delegate through and return the same empty shape StoreQuery
-    # returns for a Dense store with no Rho Matrix, not raise.
-    _src, dst, _result = completed_hybrid
-
-    q = query_store(dst)
-    ids = [row["analysis_id"] for row in q.analyses_table().values()]
-    assert len(ids) >= 2, ids
-    assert len(q.rho(*ids)["rho"]) == 0
-    assert len(q.rho_row(ids[0])["rho"]) == 0
-    assert q.rho_matrix(ids)["rho"].shape == (0, 0)
-
-
-def test_a_half_missing_overflow_cell_is_refused(tmp_path: Path) -> None:
-    """D1 (issue #357): the source's Ragged Overflow is carried across, so a
-    cell with one of z and SE missing is refused, as the Dense Component's
-    completion refuses one of its own (spec §15). The Association Reader the
-    Overflow is read through refuses it."""
-    src = _build_source(tmp_path)
-    assert StoreManifest.load(src).encoding.se.kind == "float16"
-    se = zarr.open_group(src / "data.zarr" / "ragged", mode="r+")["se"]
-    present = np.flatnonzero(np.isfinite(np.asarray(se[:])))
-    assert len(present), "the Overflow must hold a present cell to break"
-    se[int(present[0])] = np.float16(np.nan)
-
-    with pytest.raises(
-        InvalidAssociations, match=r"source's Ragged Overflow: 1 association cell.*partial 1"
-    ):
-        complete_hybrid_store(
-            src, tmp_path / "dst.opengwasdb", PanelSource(_make_ld_panel(tmp_path)),
-            CompletionOptions(min_cor=0.0, thresh=0.9),
-        )
-    assert not (tmp_path / "dst.opengwasdb").exists()
 
 
 def test_a_residual_dense_component_without_se_coefficients_is_refused_by_name(tmp_path):

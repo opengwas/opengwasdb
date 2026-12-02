@@ -780,7 +780,7 @@ whose own agree *(#522 fix round 6)*.
 is left out and counted (`n_missing_se_out_of_range`) by `storable`
 (`encoding/association_codec.py`), which every encoder's caller runs before any plan is
 applied, under `float16` and `int8_residual` alike (spec §15, #338;
-`tests/test_se_out_of_range.py`, `test_the_codec_stores_such_an_association_as_missing_under_every_plan`).
+`tests/test_dense_vcf_build.py`, `test_an_se_above_float16s_range_is_left_out_counted_and_not_failed_by_fidelity`).
 So the union, whatever its plan, holds no observed cell that the Increment leaves out, and
 an imputed median loses the same inputs in both. Fills are judged by the same rule after
 imputation, with any one-sided fill reported as above.

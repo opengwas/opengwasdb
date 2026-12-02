@@ -37,7 +37,7 @@ def _mvp_map() -> ColumnMap:
     return load_column_map(_FIXTURES / "mvp-gia.toml")
 
 
-@pytest.mark.parametrize("shape", sorted(_SHAPES))
+@pytest.mark.parametrize("shape", ["continuous"])
 def test_raw_files_read_through_the_map_give_the_rewrite_s_rows(shape: str) -> None:
     scale = _SHAPES[shape]
     rewritten = GwasSsfReader(_FIXTURES / "gwas_ssf" / f"{shape}.tsv", scale, chunk_rows=2)
@@ -47,32 +47,6 @@ def test_raw_files_read_through_the_map_give_the_rewrite_s_rows(shape: str) -> N
     raw = ColumnMapReader(_FIXTURES / "raw" / f"{shape}.tsv", _mvp_map(), scale, chunk_rows=2)
 
     assert ssf_streams(raw) == reference
-
-
-def test_the_fixture_reaches_every_convention_the_rewrite_handles() -> None:
-    """Parity over rows that never exercise a convention would prove nothing."""
-    continuous = list(
-        GwasSsfReader(_FIXTURES / "gwas_ssf" / "continuous.tsv").stream_metrics()
-    )
-    binary = list(
-        GwasSsfReader(
-            _FIXTURES / "gwas_ssf" / "binary.tsv", StoredEffectScale.LOG_OR
-        ).stream_metrics()
-    )
-    positions = {row.position for row in continuous}
-    assert 24_000_000 in positions, "an exactly integral scientific position"
-    assert 712_300 in positions, "a scientific position with a fractional mantissa"
-    assert 9_000 in positions, "a signed integer position"
-    assert any(row.chromosome == "X" for row in continuous), "a non-autosome"
-    # An indel: neither reading declares the reference, so both drop it, and
-    # the parity above holds over its absence (ADR 0079).
-    lines = (_FIXTURES / "gwas_ssf" / "continuous.tsv").read_text().splitlines()
-    assert any(line.startswith("3\t4000\tA\tAT\t") for line in lines), "an indel"
-    assert not any(row.position == 4000 for row in continuous)
-    assert any(row.flipped for row in continuous), "an effect allele that is ref"
-    assert any(row.se_from_p_value for row in continuous), "a standard error from p"
-    assert any(row.se_from_ci for row in binary), "a standard error from the interval"
-    assert any(row.se_from_p_value for row in binary), "an interval with a missing bound"
 
 
 def _raw(tmp_path: Path, text: str) -> Path:

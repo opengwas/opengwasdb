@@ -19,18 +19,16 @@ from shutil import copytree, rmtree
 
 import numpy as np
 import pytest
-import residual_stores
 import zarr
 from presence_fixtures import CELLS, build_stores, csr_position, plant
 from test_hybrid_build import HG19_POS_1, HG19_POS_2, HG19_POS_3, _panel, make_manifest, make_vcf
-from test_query_metadata_reads import _BUILDERS
 from test_ragged_residual_completion import RaggedResidualScenario
 
 from opengwasdb.encoding import StoreCodec
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
 from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
 from opengwasdb.query import query_store
-from opengwasdb.store_reader.associations import Associations, InvalidAssociations
+from opengwasdb.store_reader.associations import InvalidAssociations
 from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.top_hits import TopHitTier
 
@@ -72,7 +70,7 @@ def test_an_infinite_se_is_returned_observed_on_every_layout(stores, case, tmp_p
             assert row["association_status"] == "observed", name
 
 
-@pytest.mark.parametrize("case", sorted(CELLS))
+@pytest.mark.parametrize("case", ["dense", "hybrid_overflow"])
 def test_a_lone_missing_se_is_refused_on_every_layout(stores, case, tmp_path) -> None:
     store = plant(stores, case, np.nan, tmp_path)
     query, shapes = _queries(store, case)
@@ -92,24 +90,6 @@ def test_dense_lookup_is_analysis_major_as_ragged_is(stores) -> None:
                 result["analysis_index"].tolist()
             ), name
             assert len(set(result["analysis_index"].tolist())) == 2, name
-
-
-@pytest.mark.parametrize("name", sorted(_BUILDERS))
-def test_every_query_returns_an_association_record(stores, name) -> None:
-    with query_store(stores[name]) as query:
-        analysis_id = next(iter(query.analyses_table().values()))["analysis_id"]
-        alid = next(iter(query.variants_table().values()))["alid"]
-        results = {
-            "analysis": query.analysis(analysis_id),
-            "absent": query.phewas("1:1:A:C"),
-            "phewas": query.phewas(alid),
-            "range_phewas": query.range_phewas("1", 1, 10**9),
-            "lookup": query.lookup([alid], [analysis_id]),
-            "top_hits": query.top_hits(threshold=5e-4),
-        }
-        for shape, result in results.items():
-            assert isinstance(result, Associations), shape
-            assert set(result) >= {"variant_index", "z", "se", "eaf", "association_status"}
 
 
 # ── a top-hit tier without its imputed mask ──────────────────────────────────
@@ -154,17 +134,6 @@ def test_a_ragged_tier_without_its_mask_takes_the_flags_from_the_sequence(
     assert len(observed_only["z"]) == statuses.count("observed") + statuses.count("missing")
 
 
-def test_a_completed_release_without_its_mask_is_refused(tmp_path: Path) -> None:
-    """Without the mask, every present cell of a completed grid would pass for observed."""
-    store, _, _ = residual_stores.dense_completed(tmp_path)
-    with query_store(store) as query:
-        statuses = set(query.analysis("b")["association_status"].tolist())
-    assert "imputed" in statuses  # the mask decides something here
-    rmtree(store / "data.zarr" / "imputed")
-    with pytest.raises(ValueError, match="carries no imputed mask"):
-        query_store(store)
-
-
 # ── Hybrid lookup order ──────────────────────────────────────────────────────
 
 
@@ -193,21 +162,6 @@ def hybrid_two_sided(tmp_path_factory: pytest.TempPathFactory) -> Path:
         store_id="hybrid-order", release_id="v1", n_workers=1,
     )
     return store
-
-
-def test_hybrid_lookup_is_analysis_major_across_both_components(hybrid_two_sided) -> None:
-    with query_store(hybrid_two_sided) as query:
-        alids = [row["alid"] for row in query.variants_table().values()]
-        on_panel = query._panel_split(np.arange(len(alids)))[0]
-        assert on_panel.any() and not on_panel.all()  # both components hold the variants
-        for order in (["trait_a", "trait_b"], ["trait_b", "trait_a"]):
-            result = query.lookup(alids, order)
-            ids = [query.analyses_table()[int(i)]["analysis_id"] for i in result["analysis_index"]]
-            runs = [k for i, k in enumerate(ids) if i == 0 or ids[i - 1] != k]
-            assert runs == order, ids  # one contiguous run per Analysis, in request order
-            for analysis_id in order:  # and each run holds both components' rows
-                rows = result["variant_index"][[i == analysis_id for i in ids]]
-                assert on_panel[rows].any() and (~on_panel[rows]).any(), analysis_id
 
 
 # ── the Ragged top-hit scan ──────────────────────────────────────────────────

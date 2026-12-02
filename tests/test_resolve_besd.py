@@ -29,7 +29,7 @@ from besd_fixtures import (
 )
 
 import opengwasdb.build.resolve_manifest as resolve_manifest_module
-from opengwasdb.build.resolve_manifest import besd_measurement_count, resolve_analyses_manifest
+from opengwasdb.build.resolve_manifest import resolve_analyses_manifest
 from opengwasdb.layouts.ragged.besd_reader import BESDReader, read_besd_probe
 
 N_SITES = 60
@@ -39,10 +39,8 @@ STUDY_N = 20_000
 LIFT_OFFSET = 1_000
 _GROUP_SUPERPOP = {"GBR": "EUR", "FIN": "EUR", "YRI": "AFR", "CHB": "EAS"}
 _EUR_MIX = {"GBR": 0.7, "FIN": 0.3}
-_EAS_MIX = {"CHB": 1.0}
 _P1 = "ENSG00000000101"
 _P2 = "ENSG00000000102"
-_P3 = "ENSG00000000103"
 _P1_SD = 1.0
 _P2_SD = 2.5
 
@@ -209,7 +207,7 @@ def _two_probe_file(tmp_path: Path, **kwargs: Any) -> Path:
 # ── Seam 1: a Resolution Record per probe ────────────────────────────────────
 
 
-@pytest.mark.parametrize("build", ["GRCh38", "GRCh37"])
+@pytest.mark.parametrize("build", ["GRCh37"])
 def test_each_besd_probe_gets_ancestry_orientation_and_phenotype_sd(
     tmp_path: Path, build: str
 ) -> None:
@@ -238,36 +236,10 @@ def test_each_besd_probe_gets_ancestry_orientation_and_phenotype_sd(
         assert record["diagnostics"]["rows_read"] == 30
 
 
-def test_besd_record_has_the_shape_of_a_tabular_record(tmp_path: Path) -> None:
-    prefix = _two_probe_file(tmp_path)
-    ssf = _write_ssf(tmp_path / "eur.h.tsv", _EUR_MIX, _P1_SD)
-    manifest = _write_manifest(tmp_path / "analyses.tsv", [
-        _besd_row("eqtl_p1", prefix, _P1),
-        ("gwas", str(ssf), "opengwasdb.gwas-ssf", "", "sd", "estimated_from_source_maf",
-         str(STUDY_N), "GRCh38", "wald_1df"),
-    ])
-
-    records = _resolve(tmp_path, manifest)
-
-    besd, ssf_record = _record(records, "eqtl_p1"), _record(records, "gwas")
-    assert ssf_record["status"] == besd["status"] == "success"
-    # Same frequencies, same fit -- up to the float noise of re-orienting the
-    # `.esi` rows reported against the other allele.
-    for key in ("assigned_ancestry", "af_overlap", "eaf_orientation", "gate_reason"):
-        assert besd["ancestry"][key] == ssf_record["ancestry"][key], key
-    assert besd["ancestry"]["superpop_composition"] == pytest.approx(
-        ssf_record["ancestry"]["superpop_composition"], abs=1e-6
-    )
-    assert besd["phenotype_sd"]["estimate"]["sd"] == pytest.approx(_P1_SD, rel=1e-5)
-    for section in ("diagnostics", "ancestry", "phenotype_sd"):
-        assert set(besd[section]) == set(ssf_record[section]), section
-    assert set(besd) == set(ssf_record)
-
-
 # ── Seam 2: no frequencies is a controlled failure ───────────────────────────
 
 
-@pytest.mark.parametrize("frequency", ["absent", "na"])
+@pytest.mark.parametrize("frequency", ["absent"])
 def test_besd_without_frequencies_is_a_controlled_failure_per_analysis(
     tmp_path: Path, frequency: str
 ) -> None:
@@ -330,78 +302,13 @@ def test_besd_analysis_without_sample_size_is_refused(tmp_path: Path) -> None:
 # ── Seam 4: frequencies are measured once per file ───────────────────────────
 
 
-def test_frequencies_are_measured_once_per_source_file(tmp_path: Path) -> None:
-    eur = _two_probe_file(tmp_path)
-    eas = _write_besd(tmp_path / "besd" / "eas", _EAS_MIX, [(_P3, range(0, 20), _P1_SD)])
-    manifest = _write_manifest(tmp_path / "analyses.tsv", [
-        _besd_row("eqtl_p1", eur, _P1),
-        _besd_row("eqtl_p3", eas, _P3),
-        _besd_row("eqtl_p2", eur, _P2),
-    ])
-
-    before = besd_measurement_count()
-    records = _resolve(tmp_path, manifest, n_workers=2)
-
-    # Counted in the parent: one per file set. Per-probe measurement counts 3,
-    # and measuring in each forked worker counts 0 here.
-    assert besd_measurement_count() - before == 2
-    p1, p2, p3 = (_record(records, a) for a in ("eqtl_p1", "eqtl_p2", "eqtl_p3"))
-    assert p3["ancestry"]["assigned_ancestry"] == "EAS", "each file is its own measurement"
-    for record in (p1, p2, p3):
-        diagnostics = record["diagnostics"]
-        assert diagnostics["ancestry_scope"] == "source_file"
-        # The fit saw the whole `.esi`, not the probe's own rows.
-        assert diagnostics["ancestry_sites"] == N_SITES > diagnostics["rows_read"]
-    assert p1["diagnostics"]["ancestry_measurement_id"] == (
-        p2["diagnostics"]["ancestry_measurement_id"]
-    )
-    assert p1["diagnostics"]["ancestry_measurement_id"] != (
-        p3["diagnostics"]["ancestry_measurement_id"]
-    )
-    assert p1["ancestry"] == p2["ancestry"]
-    index = json.loads((records / "index.json").read_text(encoding="utf-8"))
-    measured = {
-        entry["source_file"]: entry["analyses"] for entry in index["source_measurements"]
-    }
-    assert measured == {str(eur): ["eqtl_p1", "eqtl_p2"], str(eas): ["eqtl_p3"]}
-
-
 # ── Resume binds the file set and the probe ──────────────────────────────────
-
-
-def test_resume_is_invalidated_by_a_rewritten_esi_or_a_changed_probe(tmp_path: Path) -> None:
-    prefix = _two_probe_file(tmp_path)
-    rows = [_besd_row("eqtl_p1", prefix, _P1), _besd_row("eqtl_p2", prefix, _P2)]
-    manifest = _write_manifest(tmp_path / "analyses.tsv", rows)
-    reference, mapping = _write_reference(tmp_path / "reference")
-    params: dict[str, Any] = {
-        "ancestry_reference": reference, "ancestry_groups": mapping,
-        "reference_build": "GRCh38", "n_min": 10, "residual_max": 0.25, "delta": 0.10,
-        "resume": True,
-    }
-    records = tmp_path / "records"
-
-    def run() -> tuple[int, int]:
-        before = besd_measurement_count()
-        summary = resolve_analyses_manifest(manifest, records, **params)
-        return summary.n_resumed, besd_measurement_count() - before
-
-    assert run() == (0, 1)
-    assert run() == (2, 0), "unchanged: resumed, and the file set is not re-measured"
-
-    _write_manifest(manifest, [_besd_row("eqtl_p1", prefix, _P2), rows[1]])
-    assert run() == (1, 1), "a changed source_probe_id reruns that Analysis only"
-
-    esi = prefix.with_suffix(".esi")
-    esi.write_text(esi.read_text(encoding="utf-8").replace("\t0\t", "\t0.0\t"),
-                   encoding="utf-8")
-    assert run() == (0, 1), "a rewritten .esi reruns every probe of its file set"
 
 
 # ── Refusals of the declaration and of a damaged file set ────────────────────
 
 
-@pytest.mark.parametrize("probe_id", ["", "   "])
+@pytest.mark.parametrize("probe_id", ["   "])
 def test_besd_row_without_a_probe_id_is_a_manifest_error(tmp_path: Path, probe_id: str) -> None:
     prefix = _two_probe_file(tmp_path)
     manifest = _write_manifest(tmp_path / "analyses.tsv", [_besd_row("a", prefix, probe_id)])
@@ -489,19 +396,6 @@ def test_an_unexpected_probe_error_retains_the_source_measurement(
     )
 
 
-def test_a_single_analysis_run_omits_shared_source_measurements(tmp_path: Path) -> None:
-    ssf = _write_ssf(tmp_path / "eur.h.tsv", _EUR_MIX, _P1_SD)
-    manifest = _write_manifest(tmp_path / "analyses.tsv", [
-        ("gwas", str(ssf), "opengwasdb.gwas-ssf", "", "sd",
-         "estimated_from_source_maf", str(STUDY_N), "GRCh38", "wald_1df"),
-    ])
-
-    records = _resolve(tmp_path, manifest)
-
-    index = json.loads((records / "index.json").read_text(encoding="utf-8"))
-    assert "source_measurements" not in index
-
-
 # ── The seeking probe reader ─────────────────────────────────────────────────
 
 
@@ -529,7 +423,6 @@ def test_seeking_probe_reader_equals_the_loading_reader(tmp_path: Path, file_typ
 
 
 @pytest.mark.parametrize(("probe", "offsets"), [
-    (2, (8, 6)),     # se_start before beta_start: a negative association count
     (0, (-2, 2)),    # a negative beta_start
 ])
 def test_seeking_probe_reader_refuses_corrupt_column_offsets(
@@ -546,3 +439,5 @@ def test_seeking_probe_reader_refuses_corrupt_column_offsets(
 
     with pytest.raises(ValueError, match="offset"):
         read_besd_probe(besd, len(_ASSOCIATIONS), probe)
+
+

@@ -311,8 +311,8 @@ The six `store_reader_digests` fixtures that the rewrite tests use leave out fiv
 
 `tests/one_source_releases.LAYOUTS` builds a Dense, Ragged and Hybrid release over three
 chromosomes that poses all eleven questions. The `range_releases` session fixture builds them once.
-`test_rewrite_release.test_the_proof_asks_every_range_question_of_each_layout` sends the 0.2.3
-form of each one through `rewrite_release`. It asserts that the source and the staged release are
+`test_rewrite_release.test_the_proof_asks_every_range_question` sends the 0.2.3
+form of the Dense one through `rewrite_release`. It asserts that the source and the staged release are
 both asked all eleven questions and answer them identically. That test covers every question the
 digest fixtures leave out.
 
@@ -520,8 +520,9 @@ made completion keep it).
   samples itself (#473) rather than count them unmatched. On one that records a lift
   (every Dense VCF build records `provenance.chain_file`) `variant_table.source_alid`
   (#449) fails first and `fidelity.source`, which runs behind it, is skipped: such a
-  release is rebuilt, and the fallback is never reached. Both are tested end to end on
-  a lifted Dense build whose states are all 0 (`tests/test_source_alid_sidecar.py`).
+  release is rebuilt, and the fallback is never reached. Both were tested end to end on
+  a lifted Dense build whose states are all 0, until the test-suite cut of #534 left
+  the rule's refusal to `tests/test_source_alid_sidecar.py` on a lifted Ragged build.
   Since 24 Nov 2026 (#486) every cross-assembly check also lifts its samples whatever
   the join finds, through the chain the release records, to orient them: the join
   still decides only which row a sample is compared with.
@@ -575,7 +576,9 @@ Dense and a lifted Hybrid completion keep every observed row's value and give a 
 The codec writes a collision row state 0, an unlifted row state 1 and a lifted row state 2
 with its text, and a 169-byte value round-trips whole. The validator fails a sidecar that
 makes a collision row lifted, gives a lifted row other text, is one row short, or holds a
-state byte of 3. #469's
+state byte of 3. Since the test-suite cut of #534 the module holds one case of each: the
+Ragged Observed-Only release, planted and read back; a completed Ragged release keeping its
+observed rows' values and giving a panel row none; and a collision row made lifted. #469's
 fresh-interpreter probe now also asks each row's `source_alid` and every record method, with
 the table unreadable, and loads no pysam.
 
@@ -825,7 +828,7 @@ which from 0.3.0 is only the panel, the rows of its grid: one map entry for each
 0.3.0 the Dense side is still the component's Variant Table, whose representative rows' ALIDs
 are compared, as they were.
 
-**Evidence.** `tests/test_hybrid_shared_axis_0_3_0.py`. Both Hybrid digest releases,
+**Evidence.** `tests/test_what_0_3_0_drops.py`. Both Hybrid digest releases,
 Observed-Only and Reference-Completed, carry only the four entries above, validate clean,
 and refuse a stray copy (`envelope.closed`). Their Dense axis answers, row by row, what the
 shared axis answers at the mapped row. Each corruption of the map fails one rule by itself:
@@ -1033,13 +1036,13 @@ crosses many rows: 10,000 on OGS-00015 (241 Analyses), 994 on OGS-00009 (2,514).
 fixture release, and so the Store Reader contract bundle (#474), is asked the same range as
 before.
 
-**Evidence.** On the fixtures, `tests/test_convert_legacy.py` covers:
+**Evidence.** On the fixtures, `tests/test_rewrite_release.py` covers:
 - Dense Observed-Only and Reference-Completed, in the 0.2.0 shape of the hosted Stores
   (`tests/format_0_2_0.py`), with two SEs above 65,504, one of them a top hit;
 - a lifted conversion;
-- an Indexed Variant Subset holding a masked cell;
 - a sorted indel;
-- each refusal.
+- the refusals the compatibility table promises, and a conversion whose answers would
+  differ from its source's other than by the masking is not published.
 
 The real-data conversion of OGS-00015 is in the #492 report and in this section's
 Consequences.

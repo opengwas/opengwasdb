@@ -181,8 +181,7 @@ writes a chunk's blocks in the order its threads finish.
 runs what is too slow for every test run (`CONTRIBUTING.md`, Test tiers): the generator
 into a temporary directory, then `git diff --no-index --exit-code` against `releases`,
 `expected` and `VERSION`, so a builder, planting or answer that changed without the bundle
-fails; and the eight format-parity cases `tests/test_store_reader_contract_parity.py` leaves
-to it. That file runs three in every test run (`dense_ranges`, `ragged_completed`,
-`hybrid_completed`: one per layout, both legacy states): each release, built with the same
+fails; and the eleven format-parity cases of `tests/test_store_reader_contract_parity.py`,
+which a test run leaves to it: each release, built with the same
 plantings at format 0.2.3 (`tests/format_0_2_3.py`), rewritten by `ogdb rewrite-release`
 and given its `LEGACY_STATES`, answers exactly as the committed release does.

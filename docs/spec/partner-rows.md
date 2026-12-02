@@ -134,7 +134,7 @@ EUR store (opengwas/ogld#65, zarr-python 3.4.2): `zarr.open_group`, `opengwasdb.
 rules are clean, but `members()` emits `ZarrUserWarning: Object at partners is not recognized as a
 component of a Zarr hierarchy.` The single-chunk form below removes that warning. The committed
 Test Store is that check since opengwas/ogld#67: `partners/` is a node of its hierarchy, `members()` lists it
-with no warning (`tests/ld/test_partner_rows.py`), and the reader and the ten rules resolve each
+with no warning (`tests/ld/test_frames.py`), and the reader and the ten rules resolve each
 chunk file from the array's own metadata (ogquery's [tests/ld/test_partner_row_reads.py](https://github.com/opengwas/ogquery/blob/v0.3.0/tests/ld/test_partner_row_reads.py), since
 opengwas/ogquery#2).
 

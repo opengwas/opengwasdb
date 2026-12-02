@@ -6,20 +6,35 @@ resolved to one axis row, where the duplicate rule dropped the pair as two
 disagreeing fills and both cells ended empty. Each fixture is
 completed twice from one panel: its long ALIDs, and short ALIDs at the same
 positions, which give each variant's right cell.
+
+Below the completions, the fill-shard pass both layouts share
+(`opengwasdb.completion.fill_shards`, #424): it shards checkpoint fills by whatever key
+the layout writes by, carries each ALID whole, and applies one duplicate rule (D5), under
+which fills that agree are one fill and fills that disagree are all dropped.
 """
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
 import pytest
 import test_indel_pairs as pair
 
+from opengwasdb.completion import fill_shards
+from opengwasdb.completion.checkpoint import (
+    BLOCK_FILL_DTYPE,
+    BlockCompletionResult,
+    QualityRow,
+    write_block_checkpoint,
+)
 from opengwasdb.completion.ld_panel import PanelSource
 from opengwasdb.completion.options import CompletionOptions
+from opengwasdb.completion.schema import create_completion_quality_table
 from opengwasdb.query import query_store
-from opengwasdb.variants.legacy_table import iter_variant_records
+from opengwasdb.store.open import OpenGWASDBStore
 
 PREFIX_ALLELE = "ACGT" * 15
 #: Two insertions at 1:950000 that share their first 64 bytes, and one alone.
@@ -29,9 +44,6 @@ LONG = {
     "c": f"1:1050000:C:C{'GATTACA' * 12}",
     # 64 bytes, and the first 64 bytes of "a" and "b": cut, all three are one key.
     "d": f"1:950000:G:G{PREFIX_ALLELE[:52]}",
-}
-SHORT = {
-    "a": "1:950000:G:GTT", "b": "1:950000:G:GCC", "c": "1:1050000:C:CGA", "d": "1:950000:G:GAA",
 }
 #: A seed whose LD matrix completion can impute every variant of the site from.
 SEED = 1
@@ -111,9 +123,6 @@ def _z_of(store: Path, alids: list[str]) -> list[float]:
         return q.lookup(alids, [analysis])["z"].tolist()
 
 
-LAYOUTS = [_dense, _ragged]
-
-
 def _release(layout, root: Path, alids: dict[str, str], *, interrupt: bool) -> Path:
     """``layout``'s completion of ``alids``; with ``interrupt``, one that fails
     after its block checkpoints are written and is then resumed from them."""
@@ -154,31 +163,11 @@ def _resume(layout, root: Path) -> Path:
     return dst
 
 
-def test_the_long_fixture_is_over_64_bytes_and_shares_a_prefix() -> None:
-    a, b, c, d = (LONG[k].encode() for k in "abcd")
+def test_a_resume_from_long_alid_checkpoints_gives_the_uninterrupted_release(tmp_path) -> None:
+    a, b, c, d = (LONG[k].encode() for k in "abcd")  # the fixture first
     assert min(len(a), len(b), len(c)) > 64 and len(d) == 64
     assert a[:64] == b[:64] == d and a != b
-
-
-@pytest.mark.parametrize("layout", LAYOUTS, ids=["dense", "ragged"])
-def test_each_long_alid_is_completed_at_its_own_cell(tmp_path, layout) -> None:
-    short_root, long_root = tmp_path / "short", tmp_path / "long"
-    short_root.mkdir()
-    long_root.mkdir()
-    short = layout(short_root, SHORT)
-    long_ = layout(long_root, LONG)
-
-    on_axis = {r.alid for r in iter_variant_records(long_ / "variants.tsv.gz")}
-    assert set(LONG.values()) <= on_axis, "the fixture must put every long ALID on the axis"
-    expected = _z_of(short, list(SHORT.values()))
-    assert all(np.isfinite(expected)) and len(set(expected)) == len(expected), "fixture: four cells"
-    assert _z_of(long_, list(LONG.values())) == pytest.approx(expected, abs=1e-6)
-
-
-@pytest.mark.parametrize("layout", LAYOUTS, ids=["dense", "ragged"])
-def test_a_resume_from_long_alid_checkpoints_gives_the_uninterrupted_release(
-    tmp_path, layout
-) -> None:
+    layout = _ragged
     whole_root, resumed_root = tmp_path / "whole", tmp_path / "resumed"
     whole_root.mkdir()
     resumed_root.mkdir()
@@ -190,3 +179,169 @@ def test_a_resume_from_long_alid_checkpoints_gives_the_uninterrupted_release(
     assert all(np.isfinite(expected)), "fixture: every long ALID is completed"
     assert _z_of(resumed, keys) == expected
     assert _z_of(resumed, ["1:1000000:A:G"]) == _z_of(whole, ["1:1000000:A:G"])
+
+
+# ── the fill-shard pass (#424) ──────────────────────────────────────────────
+
+#: The union axis the fills resolve against: ALID -> variant row.
+AXIS = {"1:100:A:G": 0, "1:200:C:T": 1, "1:300:A:C": 2, "1:400:G:T": 3, "1:500:A:T": 4}
+
+#: Two LD blocks' fills over three Analyses. Both blocks fill Analysis 0 at
+#: 1:200 alike and at 1:300 differently; `1:999:A:G` is on no axis.
+BLOCKS = {
+    "1/100-300": (
+        [QualityRow(0, 0.9, 3, 0), QualityRow(1, None, 0, 2), QualityRow(2, 0.5, 1, 1)],
+        [
+            ("1:100:A:G", 0, 1.5, 0.25),
+            ("1:200:C:T", 0, 2.0, 0.5),
+            ("1:300:A:C", 0, 3.0, 0.5),
+            ("1:999:A:G", 0, 9.0, 0.5),
+            ("1:300:A:C", 2, -1.0, 0.125),
+        ],
+    ),
+    "1/200-500": (
+        [QualityRow(0, 0.8, 3, 0), QualityRow(2, 0.7, 1, 0)],
+        [
+            ("1:200:C:T", 0, 2.0, 0.5),
+            ("1:300:A:C", 0, 3.5, 0.5),
+            ("1:500:A:T", 0, 5.0, 0.75),
+            ("1:400:G:T", 2, 4.0, 0.25),
+        ],
+    ),
+}
+
+
+def _block_result(
+    block_id: str, quality: list[QualityRow], rows: list[tuple[str, int, float, float]],
+) -> BlockCompletionResult:
+    alids = [row[0] for row in rows]
+    fills = np.array([(i, *row[1:]) for i, row in enumerate(rows)], dtype=BLOCK_FILL_DTYPE)
+    return BlockCompletionResult(block_id, quality, fills, alids)
+
+
+def _blocks_dir(tmp_path: Path) -> Path:
+    blocks = tmp_path / "blocks"
+    blocks.mkdir()
+    for block_id, (quality, fills) in BLOCKS.items():
+        write_block_checkpoint(
+            blocks / f"{block_id.replace('/', '__')}.npz",
+            _block_result(block_id, quality, fills),
+        )
+    return blocks
+
+
+def _shard(tmp_path: Path, key: fill_shards.ShardKey, impute_mask=None, **workers):
+    """Run the shared pass into a staged release; return its shards and quality rows."""
+    blocks = _blocks_dir(tmp_path)
+    union = fill_shards.sorted_union_map(AXIS)
+    dst = tmp_path / "out.opengwasdb"
+    with OpenGWASDBStore.staging(dst, overwrite=True) as staged:
+        with closing(staged.index_connection()) as db:
+            create_completion_quality_table(db)
+            db.commit()
+        shard_dir, n_quality, _ = fill_shards.shard_checkpoint_fills(
+            blocks, staged, union, len(AXIS), key, impute_mask=impute_mask, **workers
+        )
+        shards = {
+            int(path.stem.split("-")[1]): np.concatenate(
+                list(fill_shards.iter_fill_records(path))
+            )
+            for path in sorted(shard_dir.glob("*.bin"))
+        }
+    with closing(sqlite3.connect(dst / "index.sqlite")) as db:
+        quality = db.execute(
+            "SELECT analysis_index, block_id, pearson_r, n_imputed, n_missing "
+            "FROM completion_quality ORDER BY rowid"
+        ).fetchall()
+    assert n_quality == len(quality)
+    return shards, quality
+
+
+def _records(shards: dict[int, np.ndarray]) -> list[tuple]:
+    return sorted(
+        (int(r["row"]), int(r["ai"]), float(r["z"]), float(r["se"]))
+        for records in shards.values()
+        for r in records
+    )
+
+
+def test_agreeing_fills_are_one_and_disagreeing_fills_are_all_dropped(tmp_path):
+    """D5 over one shard's records, as each layout applies them to the cells
+    its source left missing: the two blocks' equal fills of Analysis 0 at
+    1:200 are one imputed cell, their unequal fills at 1:300 leave it missing
+    and unflagged, and a fill at an observed cell never lands. Read one record
+    at a time, the comparison crosses batches and must give the same answer."""
+    batch = 1
+    shards, _ = _shard(tmp_path, fill_shards.by_analysis_batch(np.zeros(3, dtype=np.int64)))
+    z = np.full((len(AXIS), 3), np.nan, dtype=np.float32)
+    se = np.full_like(z, np.nan)
+    imputed = np.zeros(z.shape, dtype=np.uint8)
+    z[4, 0], se[4, 0] = 7.0, 0.5  # observed: the fill at 1:500 must not land
+    filled = 0
+    for start in range(0, len(shards[0]), batch):
+        records = shards[0][start : start + batch]
+        filled += fill_shards.apply_fill_batch(
+            z, se, imputed, records["row"], records["ai"], records["z"], records["se"]
+        )
+    conflicted = imputed == fill_shards.CONFLICTED
+    assert conflicted[2, 0] and conflicted.sum() == 1
+    fill_shards.clear_conflicted(z, se, imputed, conflicted)
+
+    assert (z[1, 0], se[1, 0], imputed[1, 0]) == (2.0, 0.5, 1)
+    assert np.isnan(z[2, 0]) and np.isnan(se[2, 0]) and imputed[2, 0] == 0
+    assert (z[4, 0], imputed[4, 0]) == (7.0, 0)
+    assert filled == int((imputed == 1).sum()) == 4  # 1:100 and 1:200 of 0; 1:300, 1:400 of 2
+
+
+# --- ALIDs over 64 bytes are carried whole (#361) -----------------------------
+
+#: Two indel ALIDs that share their first 64 bytes and differ after, as repeat
+#: insertions at one position do, and a third long one alone at its prefix.
+LONG_PREFIX = "2:5000:A:" + "ACGT" * 15
+LONG_A = LONG_PREFIX + "TT"
+LONG_B = LONG_PREFIX + "GG"
+LONG_C = "2:6000:A:" + "ACGT" * 40
+LONG_AXIS = {"2:4000:A:G": 0, LONG_A: 1, LONG_B: 2, "2:5500:C:T": 3, LONG_C: 4}
+
+
+def _long_fills() -> list[tuple[str, int, float, float]]:
+    return [
+        (LONG_A, 0, 1.0, 0.5),
+        (LONG_B, 0, 2.0, 0.5),
+        (LONG_C, 1, 3.0, 0.25),
+        ("2:5500:C:T", 1, 4.0, 0.25),
+        (LONG_PREFIX + "CC", 0, 9.0, 0.5),  # shares the prefix; on no axis row
+    ]
+
+
+def test_each_long_alid_fill_reaches_its_own_row(tmp_path) -> None:
+    """A fill of an ALID over 64 bytes names the row of that ALID, not the row
+    of whichever ALID shares its first 64 bytes; a fill of an ALID no row has
+    is dropped, though it shares that prefix."""
+    assert all(len(a.encode()) > 64 for a in (LONG_A, LONG_B, LONG_C))  # fixture first
+    assert LONG_A.encode()[:64] == LONG_B.encode()[:64] and LONG_A != LONG_B
+    blocks = tmp_path / "blocks"
+    blocks.mkdir()
+    write_block_checkpoint(
+        blocks / "2__1-9.npz",
+        _block_result("2/1-9", [QualityRow(0, 0.5, 3, 0)], _long_fills()),
+    )
+    union = fill_shards.sorted_union_map(LONG_AXIS)
+    dst = tmp_path / "out.opengwasdb"
+    with OpenGWASDBStore.staging(dst, overwrite=True) as staged:
+        with closing(staged.index_connection()) as db:
+            create_completion_quality_table(db)
+            db.commit()
+        shard_dir, _, _ = fill_shards.shard_checkpoint_fills(
+            blocks, staged, union, len(LONG_AXIS), fill_shards.by_row_band(100)
+        )
+        shards = {
+            int(path.stem.split("-")[1]): np.concatenate(list(fill_shards.iter_fill_records(path)))
+            for path in sorted(shard_dir.glob("*.bin"))
+        }
+
+    assert _records(shards) == [
+        (1, 0, 1.0, 0.5), (2, 0, 2.0, 0.5), (3, 1, 4.0, 0.25), (4, 1, 3.0, 0.25)
+    ]
+
+

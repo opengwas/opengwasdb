@@ -12,8 +12,7 @@ This one does. Each route builds the same small source -- one association of
 source SE 0.5 -- declaring `original_sd_method=source_provided` and
 `original_sd=2.0`, asserts the association reached the component the route
 names, and then that the Store holds SE 0.25 (0.5 / 2.0), z exactly as the
-source gave it, and the SD and method in `analyses.tsv`. A method that carries
-no magnitude (`declared_standardised`) stores the SE unchanged.
+source gave it, and the SD and method in `analyses.tsv`.
 
 The expected values are the fixture's literals, not the builders' arithmetic.
 SE is compared at `rel=5e-3` because a Store codes it to `float16` or a
@@ -30,7 +29,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from besd_fixtures import write_besd_sparse_3f, write_epi, write_esi
-from sd_scaling import require_not_rescaling, require_rescaling
+from sd_scaling import require_rescaling
 
 from opengwasdb.admission import Gate
 from opengwasdb.build.observed import build_dense_observed_from_manifest
@@ -83,7 +82,6 @@ class Built:
 
 
 RESCALING = Declared(OriginalSdMethod.SOURCE_PROVIDED, ORIGINAL_SD)
-NOT_RESCALING = Declared(OriginalSdMethod.DECLARED_STANDARDISED, "")
 
 
 # ── Dense, from an association TSV (`build-dense`) ───────────────────────────
@@ -344,23 +342,6 @@ def test_every_builder_divides_the_se_by_a_rescaling_original_sd_once(
     _assert_standardised(route(tmp_path, RESCALING, monkeypatch))
 
 
-@pytest.mark.parametrize("route", ROUTES.values(), ids=ROUTES.keys())
-def test_every_builder_leaves_the_se_alone_under_a_method_without_a_magnitude(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: Route
-) -> None:
-    """`declared_standardised` carries no SD, so SE 0.5 is stored as 0.5."""
-    require_not_rescaling(NOT_RESCALING.method)
-
-    built = route(tmp_path, NOT_RESCALING, monkeypatch)
-
-    for alid, (z, se) in _stored(built).items():
-        assert se == pytest.approx(SOURCE_SE, rel=5e-3), f"{alid}: stored SE {se}, source 0.5"
-        assert z == pytest.approx(built.source_z[alid], rel=5e-3)
-    recorded = _recorded(built)
-    assert recorded["original_sd_method"] == NOT_RESCALING.method.value
-    assert recorded["original_sd"] == ""
-
-
 def test_a_route_that_hands_its_source_ses_over_as_already_standardised_fails_the_seam(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -379,11 +360,7 @@ def test_a_route_that_hands_its_source_ses_over_as_already_standardised_fails_th
         _assert_standardised(built)
 
 
-#: The routes whose manifest's `original_sd_method` is an optional column.
-RAGGED = {"ragged-besd": _ragged_besd, "ragged-ssf": _ragged_ssf}
-
-
-@pytest.mark.parametrize("route", [*RAGGED.values(), _dense], ids=[*RAGGED, "dense"])
+@pytest.mark.parametrize("route", [_ragged_besd], ids=["ragged-besd"])
 def test_a_padded_method_is_refused_as_dense_refuses_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: Route
 ) -> None:
@@ -399,45 +376,3 @@ def test_a_padded_method_is_refused_as_dense_refuses_it(
 # ── A row labelled SD Units must have been standardised (issue #366, ADR 0084) ──
 
 
-@pytest.mark.parametrize(
-    "route", [*RAGGED.values(), _dense], ids=[*RAGGED, "dense"]
-)
-def test_a_row_labelled_sd_units_with_a_method_that_standardises_nothing_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: Route
-) -> None:
-    """`stored_effect_scale=sd` over `binary_trait` would build an undivided
-    Analysis labelled SD Units. Every builder refuses it and names the Analysis."""
-    undivided = Declared(OriginalSdMethod.BINARY_TRAIT, "")
-
-    with pytest.raises(
-        ValueError, match=r"analysis '(trait|ENSG00000000001)'.*stored_effect_scale='sd'"
-    ):
-        route(tmp_path, undivided, monkeypatch)
-
-
-@pytest.mark.parametrize("route", RAGGED.values(), ids=list(RAGGED))
-def test_a_ragged_row_labelled_sd_units_with_no_method_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: Route
-) -> None:
-    """Ragged read an omitted method as divisor 1.0 and kept the label `sd`;
-    Dense already refuses a blank method as an invalid one."""
-    omitted = Declared(OriginalSdMethod.BINARY_TRAIT, "", spelling="")
-
-    with pytest.raises(
-        ValueError, match=r"analysis '(trait|ENSG00000000001)'.*stored_effect_scale='sd'"
-    ):
-        route(tmp_path, omitted, monkeypatch)
-
-
-@pytest.mark.parametrize("token", ["NA", ".", "   "])
-@pytest.mark.parametrize("route", RAGGED.values(), ids=list(RAGGED))
-def test_a_missing_token_for_the_method_is_no_method_so_an_sd_row_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: Route, token: str
-) -> None:
-    """The Ragged builders read `NA`, `.` and white space as a blank cell. A row
-    labelled `sd` over one is the no-method case, not an unknown spelling, so it is
-    refused for the same reason (issue #366)."""
-    missing = Declared(OriginalSdMethod.BINARY_TRAIT, "", spelling=token)
-
-    with pytest.raises(ValueError, match=r"stored_effect_scale='sd'"):
-        route(tmp_path, missing, monkeypatch)

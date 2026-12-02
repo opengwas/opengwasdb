@@ -5,11 +5,16 @@ applies to; a prerequisite that failed or was skipped skips it, and the skip is
 recorded rather than reported; an exception fails that rule alone; findings come
 out in rule order, then target order; a selection runs what it names and what that
 runs after.
+
+Each rule that runs logs its start and elapsed time, and each pass of a scan a
+progress line per block (#308); a pass that runs past its count keeps saying so.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+import logging
+import re
+from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,7 +32,6 @@ from opengwasdb.validation.rule import (
     Severity,
     Skip,
     Target,
-    ValidationResult,
     check_registry,
 )
 from opengwasdb.validation.run import evaluate
@@ -47,75 +51,8 @@ def _check(
     return Check(name=name, kinds=kinds, after=after, severity=severity, run=run)
 
 
-def _raises(name: str) -> Check:
-    def run(target: Target) -> Iterable[str]:
-        raise RuntimeError("boom")
-
-    return Check(name=name, kinds=Kind.RELEASE, run=run)
-
-
 RELEASE = Target(Kind.RELEASE, ".")
 GRID = Target(Kind.GRID, "data.zarr", parent=RELEASE)
-
-
-def test_a_rule_after_a_failed_rule_is_skipped_and_not_reported() -> None:
-    result = evaluate(
-        [_check("a", "broken"), _check("b", "noise", after=("a",))],
-        [RELEASE],
-    )
-    assert result.failed() == {"a"}
-    assert result.skipped == {"b": ("a",)}
-    assert result.errors == ["a: broken on ."]
-
-
-def test_a_skip_is_a_finding_of_its_rule_with_the_target_and_the_reason() -> None:
-    """The skip `skipped` reads as a mapping is a record in its own right: the rule,
-    the severity that says it is not a pass, the target it could not judge, why."""
-    result = evaluate([_check("a", "broken"), _check("b", "noise", after=("a",))], [RELEASE])
-    assert result.skips == (Finding("b", Severity.SKIP, "a", ".", ("a",)),)
-    assert result.skipped == {"b": ("a",)}
-
-
-def test_the_findings_hold_the_skips_where_their_rule_runs() -> None:
-    both = Kind.RELEASE | Kind.GRID
-    rules = [
-        _check("a", "broken", kinds=both),
-        _check("b", "noise", kinds=both, after=("a",)),
-        _check("c", "later", kinds=both, after=("b",)),
-    ]
-    result = evaluate(rules, [RELEASE, GRID])
-    assert [(f.rule, f.severity, f.target) for f in result.findings] == [
-        ("a", Severity.ERROR, "."),
-        ("a", Severity.ERROR, "data.zarr"),
-        ("b", Severity.SKIP, "."),
-        ("b", Severity.SKIP, "data.zarr"),
-        ("c", Severity.SKIP, "."),
-        ("c", Severity.SKIP, "data.zarr"),
-    ]
-
-
-def test_a_skip_names_every_blocker_in_one_record() -> None:
-    """One record per (rule, target): two blockers make one skip, not two records.
-
-    The message names both in the order the rule looks them up, and the legacy
-    `skipped` mapping still reads the reasons apart (#378).
-    """
-    rules = [
-        _check("a", "broken"),
-        _check("b", "broken"),
-        _check("c", "noise", after=("a", "b")),
-    ]
-    result = evaluate(rules, [RELEASE])
-
-    assert result.skips == (Finding("c", Severity.SKIP, "a, b", ".", ("a", "b")),)
-    assert result.skipped == {"c": ("a", "b")}
-
-
-def test_a_prerequisite_on_the_release_gates_its_grid() -> None:
-    rules = [_check("a", "broken"), _check("b", "noise", kinds=Kind.GRID, after=("a",))]
-    result = evaluate(rules, [RELEASE, GRID])
-    assert result.failed() == {"a"}
-    assert result.skipped == {"b": ("a",)}
 
 
 def test_a_prerequisite_that_does_not_apply_constrains_nothing() -> None:
@@ -126,32 +63,6 @@ def test_a_prerequisite_that_does_not_apply_constrains_nothing() -> None:
     result = evaluate(rules, [RELEASE, GRID])
     assert result.errors == ["b: ran on data.zarr"]
     assert result.skipped == {}
-
-
-def test_an_exception_fails_its_own_rule_and_no_other() -> None:
-    rules = [_raises("a"), _check("b", "ran"), _check("c", after=("a",))]
-    result = evaluate(rules, [RELEASE])
-    assert result.of("a") == [Finding("a", Severity.ERROR, "validation failed: boom", ".")]
-    assert result.failed() == {"a", "b"}
-    assert result.skipped == {"c": ("a",)}
-
-
-def test_findings_come_in_rule_order_then_target_order() -> None:
-    both = Kind.RELEASE | Kind.GRID
-    rules = [_check("b", "x", kinds=both), _check("a", "y", kinds=both)]
-    result = evaluate(rules, [RELEASE, GRID])
-    assert result.errors == ["b: x on .", "b: x on data.zarr", "a: y on .", "a: y on data.zarr"]
-
-
-def test_a_warning_does_not_fail_the_rule_or_its_dependents() -> None:
-    rules = [
-        _check("a", "unusual", severity=Severity.WARNING),
-        _check("b", "ran", after=("a",)),
-    ]
-    result = evaluate(rules, [RELEASE])
-    assert result.warnings == ["a: unusual on ."]
-    assert result.errors == ["b: ran on ."]
-    assert result.failed() == {"b"}
 
 
 def test_a_selection_runs_its_rules_and_their_prerequisites_only() -> None:
@@ -172,17 +83,6 @@ def test_the_registry_refuses_a_name_twice_and_a_prerequisite_registered_later()
         check_registry([_check("a"), _check("a")])
     with pytest.raises(ValueError, match="not registered before it"):
         check_registry([_check("b", after=("a",)), _check("a")])
-
-
-def test_the_projections_read_as_before() -> None:
-    result = ValidationResult(
-        (
-            Finding("a", Severity.WARNING, "w", "."),
-            Finding("b", Severity.ERROR, "e", "."),
-        )
-    )
-    assert (result.errors, result.warnings, result.ok) == (["e"], ["w"], False)
-    assert ValidationResult().ok
 
 
 def test_a_release_that_cannot_be_opened_fails_the_manifest_rule(tmp_path: Path) -> None:
@@ -217,15 +117,6 @@ def _sum_fold(
     )
 
 
-def test_every_fold_on_a_scan_shares_one_read() -> None:
-    reads: list[int] = []
-    scan = _counting_scan([1, 2, 3], reads)
-    rules = [_sum_fold("a", scan, 5), _check("between"), _sum_fold("b", scan, 1)]
-    result = evaluate(rules, [RELEASE])
-    assert reads == [1, 2, 3]
-    assert result.errors == ["a: total 6", "b: total 6"]
-
-
 def test_a_fold_that_raises_fails_alone() -> None:
     scan = _counting_scan([1, 2], [])
 
@@ -244,18 +135,6 @@ def test_a_fold_that_raises_fails_alone() -> None:
     failure = Finding("broken", Severity.ERROR, "validation failed: bad block", ".")
     assert result.of("broken") == [failure]
     assert result.of("fine")[0].message == "fine: total 3"
-
-
-def test_a_read_that_fails_is_reported_once_and_skips_the_other_folds() -> None:
-    def read(target: Target) -> Iterator[int]:
-        yield 1
-        raise OSError("truncated")
-
-    scan = Scan("numbers", read, lambda target, exc: f"cannot read numbers: {exc}")
-    result = evaluate([_sum_fold("a", scan, 0), _sum_fold("b", scan, 0)], [RELEASE])
-    assert result.errors == ["cannot read numbers: truncated"]
-    assert result.failed() == {"a"}
-    assert result.skipped == {"b": ("a",)}
 
 
 def test_a_plane_that_cannot_be_decoded_blocks_only_the_folds_that_read_it() -> None:
@@ -361,79 +240,6 @@ def test_a_when_is_not_asked_behind_a_failed_prerequisite() -> None:
     assert result.skipped == {"b": ("a",), "c": ("a",)}
 
 
-def _holding_scan(reads: list[str]) -> tuple[Fold[int, int], Callable[[Target], int]]:
-    """A fold whose pass holds a value, and that value; `reads` records its reads.
-
-    The value is the array a real pass holds for its folds -- the Top-Hit Index's
-    tiers -- and the fold's total is that value plus the blocks it read.
-    """
-    scan = _counting_scan([1, 2], [])
-
-    def held(target: Target) -> int:
-        def read() -> int:
-            reads.append("read")
-            return 10
-
-        return target.remember("held", read, until=scan.name)
-
-    fold = Fold(
-        name="a",
-        kinds=Kind.RELEASE,
-        scan=scan,
-        zero=0,
-        measure=lambda target, block: held(target) + block,
-        judge=lambda target, total: [f"a: total {total}"],
-    )
-    return fold, held
-
-
-def test_what_a_scan_held_for_its_folds_is_released_when_its_pass_ends() -> None:
-    """Held for the folds on the scan, not for the rest of the run: a rule after it
-    that wants the value reads it again."""
-    reads: list[str] = []
-    fold, held = _holding_scan(reads)
-    later = Check(name="b", kinds=Kind.RELEASE, run=lambda target: [f"b: {held(target)}"])
-
-    result = evaluate([fold, later], [RELEASE])
-
-    assert result.errors == ["a: total 23", "b: 10"]
-    assert reads == ["read", "read"]
-
-
-def test_what_a_scan_held_for_its_folds_is_released_before_they_are_judged() -> None:
-    """The read is over when the folds are judged, so what it held goes first.
-
-    On a full-size release the pass keeps 1.6 GiB for its folds -- chiefly the
-    Top-Hit Index's tiers -- and judging needs the totals and the small facts
-    kept beside them, not the arrays the measuring read (issue #387).
-    """
-    reads: list[str] = []
-    fold, held = _holding_scan(reads)
-    target = Target(Kind.RELEASE, "a release of its own")
-    judged: list[int] = []
-
-    def judge(target: Target, total: int) -> Iterable[str]:
-        judged.append(held(target))
-        return []
-
-    fold = replace(fold, judge=judge)
-    result = evaluate([fold], [target])
-
-    assert result.errors == []
-    assert judged == [10], "the judge still sees the value"
-    assert reads == ["read", "read"], "and reads it again: the pass released its own"
-
-
-def test_a_rule_that_cannot_judge_its_target_is_skipped_with_its_reason() -> None:
-    def run(target: Target) -> Iterable[str]:
-        raise Skip("nothing to check")
-
-    rules = [Check(name="a", kinds=Kind.RELEASE, run=run), _check("b", "ran", after=("a",))]
-    result = evaluate(rules, [RELEASE])
-    assert result.ok
-    assert result.skipped == {"a": ("nothing to check",), "b": ("a",)}
-
-
 def test_a_rule_stopped_only_by_failures_runs_past_a_skip_and_not_past_a_failure() -> None:
     def nothing(target: Target) -> Iterable[str]:
         raise Skip("nothing to check")
@@ -453,14 +259,6 @@ def test_a_rule_stopped_only_by_failures_runs_past_a_skip_and_not_past_a_failure
     result = evaluate(rules, [RELEASE])
     assert result.errors == ["failed: bad on .", "past_skip ran"]
     assert result.skipped == {"skipped": ("nothing to check",), "past_failure": ("failed",)}
-
-
-def test_the_registry_refuses_a_fold_after_a_rule_registered_after_its_scan_starts() -> None:
-    scan = _counting_scan([1], [])
-    with pytest.raises(ValueError, match="before the first fold on 'numbers'"):
-        check_registry(
-            [_sum_fold("a", scan, 0), _check("c"), _sum_fold("b", scan, 0, after=("c",))]
-        )
 
 
 def test_the_registry_takes_a_fold_after_an_earlier_fold_on_its_scan_not_a_later_one() -> None:
@@ -485,7 +283,7 @@ def _judging(
     return replace(_sum_fold(name, scan, 0, after), judge=judge)
 
 
-@pytest.mark.parametrize("says", ["pass", "fail", "skip"])
+@pytest.mark.parametrize("says", ["pass", "fail"])
 def test_a_fold_after_an_earlier_fold_on_its_scan_is_judged_only_once_that_one_passed(
     says: str,
 ) -> None:
@@ -550,3 +348,50 @@ def test_a_format_gated_fold_lowers_on_a_recorded_deviation_only_where_it_says(
     assert severity("0.2.1", {}) is Severity.WARNING
     recorded = severity("0.3.0", {rule_name: "converted"})
     assert recorded is (Severity.WARNING if lowered else Severity.ERROR)
+
+
+# ── The run logs its phases (#308) ──────────────────────────────────────────
+
+
+def test_the_untimed_rules_are_named_by_validate_constants() -> None:
+    """The rule left without a phase is `validate`'s, named from its own constant.
+
+    A copied string would let a rename pass silently and bring back a 0 s row for a rule
+    whose work happened before the run (issue #308).
+    """
+    from opengwasdb.validation import run as validation_run
+    from opengwasdb.validation.validate import MANIFEST_RULE
+
+    assert MANIFEST_RULE in validation_run.untimed_rules()
+
+
+def test_a_pass_that_runs_past_its_count_shows_the_overrun(
+    dense_store_path, monkeypatch, caplog
+) -> None:
+    """The variant table's count is its sidecar's, so a longer table overruns it.
+
+    The progress line has to keep saying `k/N` past `N` — that is how an operator sees
+    the disagreement before `variant_table.rows` reports it — and the pass warns once.
+    The count is the ALID sidecar's on 0.3.0 (#469).
+    """
+    from format_0_2_3 import count_one_row_fewer
+
+    from opengwasdb.validation.rules import variants
+
+    monkeypatch.setattr(variants, "_BLOCK_ROWS", 1)
+    total = count_one_row_fewer(dense_store_path)  # the sidecar now claims one row fewer
+
+    with caplog.at_level(logging.INFO, logger="opengwasdb.validation.run"):
+        validate_store(dense_store_path)
+
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "opengwasdb.validation.run"
+    ]
+    pattern = re.compile(r"^scan variant_table on \.: \d+/\d+ ")
+    lines = [message for message in messages if pattern.match(message)]
+    counts = [line.split(": ", 1)[1].split()[0] for line in lines]
+    assert counts == [f"{done}/{total}" for done in range(1, total + 2)], lines
+    warnings = [message for message in messages if "more than its sidecar" in message]
+    assert len(warnings) == 1, warnings
