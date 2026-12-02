@@ -45,7 +45,7 @@ from opengwasdb.readers.interface import (
     said_declarations,
 )
 from opengwasdb.variants.routing import keys as routing_keys
-from opengwasdb.variants.routing.cpra import ADMITS, CHANGED, DROPS
+from opengwasdb.variants.routing.cpra import ADMITS, ADMITS_UNPLACED, CHANGED, DROPS
 from opengwasdb.variants.routing.keys import (
     IntegerKeyCodec,
     IntegerKeys,
@@ -55,6 +55,7 @@ from opengwasdb.variants.routing.keys import (
     raw_site_key,
     routing_key,
 )
+from opengwasdb.variants.routing.unplaced import rsid_number
 
 log = logging.getLogger(__name__)
 
@@ -202,12 +203,20 @@ class Unmatched:
 class RoutedColumn:
     """One Analysis routed: a `Placed` per axis, and what no axis holds; and, on a CPRA
     table, how many of its placed rows are declared rows of a lifted SNV whose REF was
-    taken from GRCh38 (``lift_reference_changed``, #540), before duplicates resolve."""
+    taken from GRCh38 (``lift_reference_changed``, #540), before duplicates resolve.
+
+    ``hm_unplaced`` names, as the reader spelt each, the rows its harmoniser placed
+    nowhere that did not check out against dbSNP, or that reach a CPRA an ordinary row of
+    the column is placed at: dropped before Association Admission judged them, as every
+    such row was before (#542). ``hm_unplaced_verified`` counts the rest that admission
+    kept, placed, before duplicates resolve."""
 
     placed: tuple[Placed, ...]
     unmatched: Unmatched
     n_unmatched: int
     lift_reference_changed: int = 0
+    hm_unplaced: tuple[str, ...] = ()
+    hm_unplaced_verified: int = 0
 
 
 @dataclass(frozen=True)
@@ -302,10 +311,16 @@ class _Collected:
         self.unmatched_parts: list[tuple[np.ndarray, ...]] = []
         self.n_unmatched = 0
         self.n_reference_changed = 0
+        self.hm_unplaced: list[str] = []
+        self.n_unplaced_verified = 0
 
     def add_placed(self, axis: int, part: tuple[np.ndarray, ...]) -> None:
         if len(part[0]):
             self.parts[axis].append(part)
+
+    def occupied(self) -> list[np.ndarray]:
+        """Each axis's targets the rows placed so far reach, sorted and distinct."""
+        return [np.unique(_joined(parts, (_empty_index(),))[0]) for parts in self.parts]
 
     def add_unmatched(self, rows: AssociationBatch, part: tuple[np.ndarray, ...]) -> None:
         if len(part[0]):
@@ -332,6 +347,8 @@ class _Collected:
         return RoutedColumn(
             placed=placed, unmatched=unmatched, n_unmatched=self.n_unmatched,
             lift_reference_changed=self.n_reference_changed,
+            hm_unplaced=tuple(self.hm_unplaced),
+            hm_unplaced_verified=self.n_unplaced_verified,
         )
 
 
@@ -507,9 +524,11 @@ class RouteTable:
         keep_unmatched: bool,
         effect_is_alt: np.ndarray | None = None,
         verdicts: np.ndarray | None = None,
+        unplaced_names: Mapping[str, frozenset[int]] | None = None,
     ) -> None:
         self._keys = keys
         self._verdicts = verdicts
+        self._unplaced_names: Mapping[str, frozenset[int]] = unplaced_names or {}
         self._target = target
         self._axis = axis
         self._swaps = swaps
@@ -527,6 +546,7 @@ class RouteTable:
         keep_unmatched: bool,
         effect_is_alt: Mapping[SourceKey, bool] | None = None,
         verdicts: Callable[[SourceKey], int] | None = None,
+        unplaced_names: Mapping[str, frozenset[int]] | None = None,
     ) -> RouteTable:
         """Place every routed site on the first axis that holds its ALID.
 
@@ -538,6 +558,7 @@ class RouteTable:
 
         ``effect_is_alt``, on a CPRA routing (#517), says for each site whether its
         effect allele is its CPRA's ALT; each entry carries it beside its flip (spec §5).
+        ``unplaced_names`` is `unplaced.UnplacedRoutes.names` (#542, `_without_unverified`).
 
         A site whose ALID no axis holds is left out, so its associations are
         unmatched. Two sites one routing key spells -- one site written in two
@@ -565,6 +586,7 @@ class RouteTable:
             verdicts=None if verdicts is None else _folded_verdicts(
                 keys, _verdict_column(sites, order, verdicts), key_at
             ),
+            unplaced_names=unplaced_names,
         )
         hashed = int(hash_tagged(keys.values).sum())
         log.info(
@@ -651,27 +673,67 @@ class RouteTable:
         batch ends and the next begins.
         """
         collected = _Collected(self._n_axes, self._keep_unmatched)
+        held: list[AssociationBatch] = []
         for batch in batches:
             if self._verdicts is not None:  # a 0.4.0 table: each row says its own (#517)
                 batch = said_declarations(batch, "this batch's reader")
-            if admit is not None and len(batch):
-                batch = batch.take(_admitted(admit, batch))
-            if len(batch):
-                self._match(batch, collected)
+            batch, unplaced = _split_unplaced(self._without_unverified(batch, collected))
+            held.extend(unplaced)
+            self._admit_and_match(batch, admit, collected)
+        if held:
+            self._match_unplaced(held, admit, collected)
         return collected.column()
+
+    def _admit_and_match(
+        self, batch: AssociationBatch, admit: Admit | None, collected: _Collected
+    ) -> None:
+        """``admit``'s rows of ``batch``, matched into ``collected``."""
+        if admit is not None and len(batch):
+            batch = batch.take(_admitted(admit, batch))
+        if len(batch):
+            self._match(batch, collected)
+
+    def _match_unplaced(
+        self, held: list[AssociationBatch], admit: Admit | None, collected: _Collected
+    ) -> None:
+        """The rows its harmoniser placed nowhere that checked out (``held``), matched
+        once every ordinary row of the column is (#542). One whose CPRA holds an ordinary
+        row of the column is dropped as `hm_unplaced` before `admit` judges it: it never
+        meets that row in duplicate resolution, so it can neither replace its EAF nor take
+        it down as a conflict. Between such rows the duplicate rule is the usual one."""
+        occupied = collected.occupied()
+        for batch in held:
+            taken = self._beside(batch, occupied)
+            collected.hm_unplaced.extend(
+                _source_key(batch, row) for row in np.flatnonzero(taken).tolist()
+            )
+            self._admit_and_match(batch.take(~taken), admit, collected)
+
+    def _beside(self, batch: AssociationBatch, occupied: list[np.ndarray]) -> np.ndarray:
+        """Per row of ``batch``: whether its entry's target is one of ``occupied``'s, the
+        sorted targets of each axis an ordinary row of the column is placed at."""
+        matched, place = self._find(batch.chromosome, batch.position, batch.ref, batch.alt)
+        place = np.where(matched, place, 0)
+        target = self._target[place].astype(np.int64)
+        axis = np.zeros(len(batch), dtype=np.int64) if self._axis is None else self._axis[place]
+        taken = np.zeros(len(batch), dtype=bool)
+        for axis_id, targets in enumerate(occupied):
+            on = matched & (axis == axis_id)
+            taken[on] = np.isin(target[on], targets)
+        return taken
 
     def _match(self, batch: AssociationBatch, collected: _Collected) -> None:
         """Look one batch up and add its rows to ``collected``, order kept."""
-        chroms, poss, refs, alts = batch.chromosome, batch.position, batch.ref, batch.alt
         if len(self._keys) == 0:
             matched = np.zeros(len(batch), dtype=bool)
             position = _empty_index()
         else:
-            matched, place = self._keys.find(self._keys.codec.encode(chroms, poss, refs, alts))
+            matched, place = self._find(batch.chromosome, batch.position, batch.ref, batch.alt)
             if self._verdicts is not None:
-                admitted, changed = self._admitted(batch, matched, place)
+                admitted, changed, verified = self._admitted(batch, matched, place)
                 matched &= admitted
                 collected.n_reference_changed += changed
+                collected.n_unplaced_verified += verified
             position = place[matched]
         z = batch.z.astype(np.float32)
         se = batch.se.astype(np.float32)
@@ -713,21 +775,100 @@ class RouteTable:
             )
 
 
+    def _find(
+        self, chroms: Sequence[str], poss: Sequence[int], refs: Sequence[str],
+        alts: Sequence[str],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Whether each row's Routing Key has an entry, and where: the one lookup every
+        row is matched by, case-folded as the keys are."""
+        found: tuple[np.ndarray, np.ndarray] = self._keys.find(
+            self._keys.codec.encode(chroms, poss, refs, alts)
+        )
+        return found
+
+    def _without_unverified(
+        self, batch: AssociationBatch, collected: _Collected
+    ) -> AssociationBatch:
+        """``batch`` less its rows a harmoniser placed nowhere that do not check out, each
+        named in ``collected`` to be dropped as `hm_unplaced` before Association Admission
+        judges it, as every such row was before (#542). A row checks out where its key's
+        entry routes such rows (`ADMITS_UNPLACED`) and its own rsid is none, or one of the
+        rs numbers that keep a row of that key (`unplaced_names`): each row is judged on
+        its own. A table that settled no site against dbSNP (a 0.3 one) refuses such a
+        row: its reader flagged it unasked."""
+        if batch.unplaced is None or not batch.unplaced.any():
+            return batch
+        at = np.flatnonzero(batch.unplaced).tolist()
+        if self._verdicts is None:
+            raise ValueError(
+                f"{_source_key(batch, at[0])}: a row its harmoniser placed nowhere reached "
+                "a route table that settled no site against dbSNP (#542)"
+            )
+        dropped = self._not_checked_out(batch, at, self._verdicts)
+        collected.hm_unplaced.extend(_source_key(batch, row) for row in dropped)
+        keep = np.ones(len(batch), dtype=bool)
+        keep[dropped] = False
+        return batch.take(keep)
+
+    def _not_checked_out(
+        self, batch: AssociationBatch, at: list[int], verdicts: np.ndarray
+    ) -> list[int]:
+        """The rows ``at`` (each one a harmoniser placed nowhere) that do not check out
+        (`_without_unverified`)."""
+        rsids = batch.unplaced_rsid
+        if rsids is None:
+            raise ValueError(
+                f"{_source_key(batch, at[0])}: a batch flags rows a harmoniser placed nowhere "
+                "but carries no rsid for them, so none can be judged on its own (#542)"
+            )
+        sites = [_site(batch, row) for row in at]
+        checked = zip(at, sites, self._routes_unplaced(verdicts, sites), strict=True)
+        return [
+            row for row, site, routed in checked
+            if not (routed and self._names_row(site, rsids[row]))
+        ]
+
+    def _routes_unplaced(self, verdicts: np.ndarray, sites: list[SourceKey]) -> list[bool]:
+        """Whether each of ``sites``' entries routes the rows a harmoniser placed nowhere
+        (`ADMITS_UNPLACED`); a site with no entry routes none."""
+        routed = np.zeros(len(sites), dtype=bool)
+        if len(self._keys):
+            found, place = self._find(
+                [site[0] for site in sites], [site[1] for site in sites],
+                [site[2] for site in sites], [site[3] for site in sites],
+            )
+            routed[found] = (verdicts[place[found]] & ADMITS_UNPLACED) != 0
+        return routed.tolist()
+
+    def _names_row(self, site: SourceKey, rsid: str) -> bool:
+        """Whether a row of ``site`` its harmoniser placed nowhere, carrying ``rsid``,
+        checks out on its key's entry: it carries none, or one of the key's names."""
+        if not rsid:
+            return True
+        number = rsid_number(rsid)
+        return number is not None and number in self._unplaced_names.get(routing_key(site), ())
+
     def _admitted(
         self, batch: AssociationBatch, matched: np.ndarray, place: np.ndarray
-    ) -> tuple[np.ndarray, int]:
+    ) -> tuple[np.ndarray, int, int]:
         """The matched rows whose own declaration admits the site their key routes (#517),
-        and how many of them are declared rows of a site whose REF was taken from GRCh38
-        (`CHANGED`, #540): the rows a build counts `lift_reference_changed`.
+        how many of them are declared rows of a site whose REF was taken from GRCh38
+        (`CHANGED`, #540): the rows a build counts `lift_reference_changed`, and how many
+        are rows its harmoniser placed nowhere whose site checked out against dbSNP
+        (`ADMITS_UNPLACED`, #542): the rows it counts `hm_unplaced_verified`.
         A row its declaration drops is left unmatched, to be counted under its own
         reason; a row whose reader does not say its declaration, or whose declaration
-        Pass 1 never read at its site, is refused: no row takes another's verdict."""
+        Pass 1 never read at its site, is refused: no row takes another's verdict. An
+        unplaced row's declaration is its own (`AssociationBatch.unplaced`), never the
+        undeclared one its source states."""
         def key(row: int) -> str:
             chrom, pos = batch.chromosome[row], batch.position[row]
             return raw_site_key((chrom, pos, batch.ref[row], batch.alt[row]))
 
         at = np.flatnonzero(matched)
         said = np.where(np.asarray(batch.declared)[at], ADMITS[True], ADMITS[False])
+        if batch.unplaced is not None:
+            said = np.where(np.asarray(batch.unplaced)[at], ADMITS_UNPLACED, said)
         verdict = self._verdicts[place[at]] if self._verdicts is not None else said
         admits = (verdict & said) != 0
         unread = ~admits & ((verdict & (said << 2)) == 0)
@@ -741,7 +882,30 @@ class RouteTable:
         kept = matched.copy()
         kept[at[~admits]] = False
         changed = admits & (said == ADMITS[True]) & ((verdict & CHANGED) != 0)
-        return kept, int(np.count_nonzero(changed))
+        verified = admits & (said == ADMITS_UNPLACED)
+        return kept, int(np.count_nonzero(changed)), int(np.count_nonzero(verified))
+
+
+def _split_unplaced(
+    batch: AssociationBatch,
+) -> tuple[AssociationBatch, list[AssociationBatch]]:
+    """``batch``'s ordinary rows, and its rows a harmoniser placed nowhere, as a batch of
+    their own where it has any (`RouteTable._match_unplaced`)."""
+    if batch.unplaced is None or not batch.unplaced.any():
+        return batch, []
+    unplaced = np.asarray(batch.unplaced, dtype=bool)
+    return batch.take(~unplaced), [batch.take(unplaced)]
+
+
+def _site(batch: AssociationBatch, row: int) -> SourceKey:
+    """Row ``row`` of ``batch`` as its source spells it."""
+    return batch.chromosome[row], int(batch.position[row]), batch.ref[row], batch.alt[row]
+
+
+def _source_key(batch: AssociationBatch, row: int) -> str:
+    """Row ``row`` of ``batch`` as its source spells it, ``chrom:pos:ref:alt``: how a
+    dropped row is logged (`raw_site_key`)."""
+    return raw_site_key(_site(batch, row))
 
 
 def _verdict_column(

@@ -205,8 +205,10 @@ def _reason_faults(where: str, entry: Mapping[str, Any]) -> Iterator[str]:
 def lift_reference_changed(target: Target) -> Iterator[str]:
     """`provenance.admission.rules` is `admission/18` or later: a release built under an
     earlier rule set dropped every lifted SNV whose GRCh38 REF is its source's other
-    allele (#540). It reads the rule set itself and runs after nothing but
-    `manifest.cpra_normal_form`, so a fault elsewhere in the declaration, which
+    allele (#540), and every GWAS-SSF row whose `hm_code` is 14, 15 or 16, which
+    `admission/18` keeps where its raw position checks out against dbSNP (#542). It
+    reads the rule set itself and runs after nothing but `manifest.cpra_normal_form`, so
+    a fault elsewhere in the declaration, which
     `manifest.cpra_admission` reports, hides no rebuild finding. It judges only a rule set
     the validator reads (`ADMISSION_RULE_SETS`): one before `admission/17`, or unknown, is
     `manifest.cpra_admission`'s finding alone."""
@@ -219,7 +221,9 @@ def lift_reference_changed(target: Target) -> Iterator[str]:
             f"provenance.admission.rules is {rules!r}: this release was built before lifted "
             "SNVs whose GRCh38 REF is the source's other allele were kept (#540, "
             f"admission/{_KEEPS_CHANGED_REFERENCE}), so it dropped each as "
-            "lift_reference_mismatch; rebuild it (spec §4.0)"
+            "lift_reference_mismatch; it also dropped every GWAS-SSF row whose hm_code is "
+            "14, 15 or 16 as hm_unplaced, which that rule set keeps where the row's raw "
+            "position and rsid check out against dbSNP (#542); rebuild it (spec §4.0)"
         )
 
 

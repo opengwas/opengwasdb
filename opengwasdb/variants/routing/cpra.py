@@ -38,12 +38,20 @@ its source's other allele (#540), is routed as any formed site is, its flip comp
 from its ``effect_is_alt``; it is named in ``reference_changed`` and carries the
 `CHANGED` bit among its verdicts, by which Pass 2 counts its declared rows as
 `lift_reference_changed`.
+
+**An unplaced sighting** (#542) is a row its harmoniser placed nowhere (`hm_code`
+14–16), read at its raw position by a build that names a dbSNP table
+(`union.UNPLACED`). `SiteDeclarations` gathers it apart (`unplaced.UnplacedSightings`),
+and nothing here settles it: it is settled once ordinary routing is final
+(`unplaced.settle_unplaced`), so it never changes how another row is routed. An entry
+that routes its rows carries `ADMITS_UNPLACED`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 from ogquery.cpra import DECLARED_REF_CODES
@@ -61,6 +69,11 @@ from opengwasdb.variants.cpra import (
 )
 from opengwasdb.variants.normalise import ref_is_a1
 from opengwasdb.variants.routing.keys import SourceKey, raw_site_key, routing_key
+from opengwasdb.variants.routing.union import UNPLACED
+from opengwasdb.variants.routing.unplaced import UnplacedRoutes, UnplacedSightings
+
+if TYPE_CHECKING:
+    from opengwasdb.variants.dbsnp import DbsnpRsids
 
 #: Bits of `SiteDeclarations`: a sighting whose source declares its `ref` the
 #: reference, and one whose source declares neither allele.
@@ -73,6 +86,12 @@ DROPS: dict[bool, int] = {True: _DECLARED << 2, False: _UNDECLARED << 2}
 #: GRCh38, the source's other allele (#540): its declared rows are counted
 #: `lift_reference_changed`. Only a declared sighting can change its REF.
 CHANGED = 1 << 4
+#: The verdict bit of an entry that routes the unplaced rows of its key (#542,
+#: `unplaced.settle_unplaced`): Pass 2 places each such row whose own rsid checks out,
+#: counted `hm_unplaced_verified`, and drops every other as `hm_unplaced`.
+ADMITS_UNPLACED = 1 << 5
+#: The rsids of a site no unplaced sighting reached.
+_NO_RSIDS: frozenset[str] = frozenset()
 
 
 class UndeclaredSighting(ValueError):
@@ -92,22 +111,41 @@ class SiteDeclarations:
     A builder notes each sighting in Pass 1, as its reader declares it (GWAS-VCF's REF,
     FinnGen's `ref`, a harmonised GWAS-SSF row's `hm_code`; an undeclared source says
     ``declared=False``). The record is a union of flags, so the order sources are read in
-    cannot change what a site is settled as."""
+    cannot change what a site is settled as. An unplaced sighting (`UNPLACED`, #542) is
+    gathered apart (`unplaced`), never noted as a declaration of its site."""
 
     def __init__(self) -> None:
         self._seen: dict[SourceKey, int] = {}
+        self.unplaced = UnplacedSightings()
 
     def note(self, site: SourceKey, *, declared: bool) -> None:
         self._seen[site] = self._seen.get(site, 0) | (_DECLARED if declared else _UNDECLARED)
 
-    def note_bits(self, site: SourceKey, bits: int) -> None:
+    def note_bits(
+        self, site: SourceKey, bits: int, unplaced: frozenset[str] = _NO_RSIDS,
+        assembly: str = "hg38",
+    ) -> None:
         """Note ``site``'s sightings as Pass 1's shards carry them
-        (`union.declaration_bits`: 1 declared, 2 undeclared, 0 a reader that did not
-        say, which notes nothing, so the site is refused when it is settled)."""
-        if bits & ~(_DECLARED | _UNDECLARED):
+        (`union.declaration_bits`: 1 declared, 2 undeclared, `UNPLACED` a row its
+        harmoniser placed nowhere, 0 a reader that did not say, which notes nothing, so
+        the site is refused when it is settled), and ``unplaced``, the rsids its unplaced
+        sightings by sources of ``assembly`` carried, gathered apart (#542)."""
+        if bits & ~(_DECLARED | _UNDECLARED | UNPLACED):
             raise ValueError(f"{raw_site_key(site)}: declaration bits {bits} name no sighting")
-        if bits:
-            self._seen[site] = self._seen.get(site, 0) | bits
+        if unplaced and not bits & UNPLACED:
+            raise ValueError(
+                f"{raw_site_key(site)}: rsids {sorted(unplaced)} of an unplaced sighting, "
+                "but no unplaced sighting of the site (#542)"
+            )
+        if bits & ~UNPLACED:
+            self._seen[site] = self._seen.get(site, 0) | (bits & ~UNPLACED)
+        if bits & UNPLACED:
+            self.unplaced.note(assembly, site, unplaced)
+
+    def sighted(self) -> Collection[SourceKey]:
+        """Every site an ordinary sighting reached: what `unplaced.settle_unplaced`
+        compares an unplaced key with."""
+        return self._seen.keys()
 
     def __call__(self, site: SourceKey) -> tuple[bool, ...]:
         """The declarations ``site`` was sighted under: ``(True,)``, ``(False,)`` or
@@ -126,39 +164,50 @@ def declaration_verdicts(
     declarations: Callable[[SourceKey], tuple[bool, ...]],
     blocked: Collection[tuple[SourceKey, bool]],
     reference_changed: Collection[SourceKey] = frozenset(),
+    unplaced: UnplacedRoutes | None = None,
 ) -> Callable[[SourceKey], int]:
     """Each routed site's verdict under each declaration it was sighted under, as bits: the
     declarations that admit it (`ADMITS`) and those that drop it (`DROPS`: ``blocked``,
     held off the entry another declaration admits). Pass 2 stores a row only where its
     own declaration admits its site (#517). A site of ``reference_changed`` whose declared
-    sighting admits it also carries `CHANGED` (#540)."""
+    sighting admits it also carries `CHANGED` (#540). An entry ``unplaced`` routes the
+    unplaced rows of its key by carries `ADMITS_UNPLACED`; one of its own carries
+    nothing else, since no ordinary sighting reached its key (#542)."""
     held = set(blocked)
     changed = frozenset(reference_changed)
+    own = {} if unplaced is None else unplaced.lookup
+    shared = frozenset() if unplaced is None else unplaced.shared
 
     def verdict(site: SourceKey) -> int:
+        if site in own:
+            return ADMITS_UNPLACED
         bits = 0
         for declared in declarations(site):
             bits |= DROPS[declared] if (site, declared) in held else ADMITS[declared]
         if bits & ADMITS[True] and site in changed:
             bits |= CHANGED
-        return bits
+        return bits | ADMITS_UNPLACED if site in shared else bits
 
     return verdict
 
 
 @dataclass(frozen=True)
 class CpraSettlement:
-    """What a 0.4.0 routing settles its sites against: the genome, and how each site was
-    declared (`SiteDeclarations`, or any callable giving a site's declarations)."""
+    """What a 0.4.0 routing settles its sites against: the genome, how each site was
+    declared (`SiteDeclarations`, or any callable giving a site's declarations), and the
+    build's dbSNP table, which an unplaced sighting is checked against once ordinary
+    routing is final (#542). With no table, no unplaced row is routed."""
 
     genome: CpraGenome
     declarations: Callable[[SourceKey], tuple[bool, ...]]
+    dbsnp: DbsnpRsids | None = None
 
     @classmethod
-    def noted(cls, genome: CpraGenome) -> CpraSettlement:
-        """A build's settlement: ``genome``, and each site's declarations as the build's
-        readers note them in Pass 1 (`SiteDeclarations`, filled by `route_variants`)."""
-        return cls(genome, SiteDeclarations())
+    def noted(cls, genome: CpraGenome, dbsnp: DbsnpRsids | None = None) -> CpraSettlement:
+        """A build's settlement: ``genome``, each site's declarations as the build's
+        readers note them in Pass 1 (`SiteDeclarations`, filled by `route_variants`), and
+        its dbSNP table (#542)."""
+        return cls(genome, SiteDeclarations(), dbsnp)
 
 
 @dataclass(frozen=True)

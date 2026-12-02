@@ -215,7 +215,7 @@ from opengwasdb.model.maf_policy import MafPolicy, MafState
 from opengwasdb.model.p_value_test import PValueTest
 from opengwasdb.readers.column_map import ColumnMap, as_column_map, load_column_map
 from opengwasdb.readers.interface import StreamTally
-from opengwasdb.readers.registry import open_source
+from opengwasdb.readers.registry import open_source, open_source_flagging_unplaced
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, declares_record
 from opengwasdb.store.open import (
     COLLISION_RECORD_FORMAT_VERSION,
@@ -241,7 +241,7 @@ from opengwasdb.top_hits import add_hit_counts
 from opengwasdb.variants import CanonicalVariant, write_variant_axis
 from opengwasdb.variants.axis import ALID_AXIS, CPRA_AXIS, sorted_alids
 from opengwasdb.variants.cpra import require_axis_cpras
-from opengwasdb.variants.dbsnp import DbsnpError
+from opengwasdb.variants.dbsnp import DbsnpError, DbsnpRsids
 from opengwasdb.variants.dbsnp_build import (
     BuildDbsnp,
     dbsnp_input_digests,
@@ -250,6 +250,7 @@ from opengwasdb.variants.dbsnp_build import (
 from opengwasdb.variants.reference import iter_reference_alids, require_reference_version
 from opengwasdb.variants.routing import (
     FromReference,
+    RoutedColumn,
     RoutedNames,
     RouteTable,
     SuppliedCoordinates,
@@ -356,6 +357,32 @@ def _off_reference_spill(unmatched: Unmatched, gate: Gate) -> _OffReferenceSpill
     return keys, z, se, eaf, hashed_index, hashed_raw
 
 
+def _routed_column(
+    table: RouteTable, row: ManifestRow, gate: Gate, *, flags_unplaced: bool
+) -> RoutedColumn:
+    """Read one study once through ``table``, ``gate`` judging each batch before it is
+    matched and counting what the reader and the table left out.
+
+    ``flags_unplaced`` reads a GWAS-SSF row its harmoniser placed nowhere (hm 14–16) at
+    its raw position, as Pass 1 did, so the table keeps it where settlement found that
+    position checks out against dbSNP and drops it as `hm_unplaced` where not (#542,
+    spec §4.1)."""
+    reader = open_source(
+        row.source,
+        imputation_score_declaration=gate.rules.info.imputation_score_declaration,
+        flag_unplaced=flags_unplaced,
+    )
+    tally = StreamTally()
+    # The reader's own association batches where it offers them (#318).
+    routed = table.route_reader(
+        reader, tally, admit=gate.admit, imputation_scores=gate.reads_imputation_scores
+    )
+    gate.streamed(tally)
+    gate.reference_changed(routed.lift_reference_changed)
+    gate.unplaced_rows(routed.hm_unplaced, routed.hm_unplaced_verified)
+    return routed
+
+
 def _resolve_column_hybrid(
     table: RouteTable,
     row: ManifestRow,
@@ -366,6 +393,7 @@ def _resolve_column_hybrid(
     lift_collided: frozenset[str] = frozenset(),
     *,
     cpra_drops: Mapping[tuple[str, bool], str] | None = None,
+    flags_unplaced: bool = False,
 ) -> tuple[_Component, Overflow, _OffReferenceSpill]:
     """Stream one study once, routing each association to the dense fill
     (on-panel), the ragged overflow (off-panel), or -- when the route table does
@@ -381,17 +409,7 @@ def _resolve_column_hybrid(
     association batches where it offers them, else one association at a time
     (`RouteTable.route_reader`).
     """
-    reader = open_source(
-        row.source,
-        imputation_score_declaration=gate.rules.info.imputation_score_declaration,
-    )
-    tally = StreamTally()
-    # The reader's own association batches where it offers them (#318).
-    routed = table.route_reader(
-        reader, tally, admit=gate.admit, imputation_scores=gate.reads_imputation_scores
-    )
-    gate.streamed(tally)
-    gate.reference_changed(routed.lift_reference_changed)
+    routed = _routed_column(table, row, gate, flags_unplaced=flags_unplaced)
     dense, overflow = routed.placed
     for placed, alids in zip(routed.placed, axes, strict=True):
         record_duplicates(gate, placed, alids)
@@ -513,6 +531,8 @@ class _Pass2Context:
     lifted_away: LiftedAway = NO_LIFTED_AWAY
     lift_collided: frozenset[str] = frozenset()
     cpra_drops: Mapping[tuple[str, bool], str] = field(default_factory=dict)
+    #: Whether a reader flags the rows its harmoniser placed nowhere (`_SourceAxis`).
+    flags_unplaced: bool = False
 
 
 def _route_column(
@@ -545,6 +565,7 @@ def _route_and_spill_column(
         dense, overflow, off_reference = _resolve_column_hybrid(
             context.table, row, gate, context.axes, context.folds, context.lifted_away,
             context.lift_collided, cpra_drops=context.cpra_drops,
+            flags_unplaced=context.flags_unplaced,
         )
         parts, left_out = _stored_parts(
             row.trait_id, PhenotypeSd.dividing_by(row.se_divisor), dense, overflow, off_reference
@@ -705,6 +726,10 @@ class _SourceAxis:
     #: (`VariantRouting.supplied`): what the provenance written may name (#261).
     supplied: SuppliedCoordinates | None = None
     cpra_drops: Mapping[tuple[str, bool], str] = field(default_factory=dict)
+    #: Whether Pass 1 read the GWAS-SSF rows a harmoniser placed nowhere (hm 14–16)
+    #: at their raw positions, for settlement to check against dbSNP (#542): a CPRA
+    #: build's. Pass 2 then reads them the same way.
+    flags_unplaced: bool = False
 
 
 @dataclass(frozen=True)
@@ -747,6 +772,8 @@ class _PreparedBuild:
     #: checked before it was recorded.
     supplied: SuppliedCoordinates | None = None
     cpra_drops: Mapping[tuple[str, bool], str] = field(default_factory=dict)
+    #: `_SourceAxis.flags_unplaced`; False for a build resumed past the fold.
+    flags_unplaced: bool = False
 
 
 @dataclass(frozen=True)
@@ -1034,13 +1061,21 @@ def _route(
         on_rsid_conflict=options.on_rsid_conflict,
         n_workers=options.n_workers,
         label=label,
-        cpra=None if cpra is None else CpraSettlement.noted(cpra.genome),
+        # A CPRA build reads each row a harmoniser placed nowhere at its raw position, for
+        # settlement to check against dbSNP (#542).
+        readers=open_source if cpra is None else open_source_flagging_unplaced,
+        cpra=None if cpra is None else CpraSettlement.noted(cpra.genome, _dbsnp_table(options)),
     )
     if isinstance(authority, FromReference) and cpra is None:
         # The routing drops the reference's ALIDs that only a lift onto an alt,
         # random or unplaced contig reaches (#376); the panel keeps none of them.
         panel_alids &= set(routing.alids)
     return routing, panel_alids
+
+
+def _dbsnp_table(options: _BuildOptions) -> DbsnpRsids | None:
+    """The dbSNP table settlement checks an unplaced row's raw position against (#542)."""
+    return None if options.dbsnp_input is None else options.dbsnp_input.table
 
 
 def _lift_and_partition(
@@ -1089,6 +1124,7 @@ def _lift_and_partition(
         folds=not routing.placed_every_site,
         supplied=routing.supplied,
         cpra_drops=routing.drops_by_declaration,
+        flags_unplaced=options.cpra is not None,
     )
 
 
@@ -2299,6 +2335,7 @@ def _route_studies(
         lifted_away=prepared.lifted_away,
         lift_collided=prepared.lift_drops.keys,
         cpra_drops=prepared.cpra_drops,
+        flags_unplaced=prepared.flags_unplaced,
     )
     tasks = [(analysis_index[row.trait_id], row) for row in rows]
     left_out = _LeftOut.none(n_analyses)
@@ -2877,6 +2914,7 @@ def _prepare_build(
         folds=axis.folds,
         supplied=axis.supplied,
         cpra_drops=axis.cpra_drops,
+        flags_unplaced=axis.flags_unplaced,
     )
 
 

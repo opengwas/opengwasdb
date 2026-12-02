@@ -592,7 +592,7 @@ class TestRefusals:
         with pytest.raises(ValueError, match="records format version"):
             resume_hybrid_build(checkpoint_dir)
 
-    @pytest.mark.parametrize("older", [1, 2, 3, 4, 5, 6, 7, 8, 9])
+    @pytest.mark.parametrize("older", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
     def test_an_older_format_checkpoint_is_refused(self, tmp_path, monkeypatch, older):
         """An older record is refused, never reinterpreted.
 
@@ -607,7 +607,9 @@ class TestRefusals:
         reference that names rsids, record the names that reference left blank,
         unharvested, and null conflict counts (opengwasdb#258). Format 9's Admission
         parts have no `lift_reference_changed` count and dropped what `admission/18`
-        keeps (opengwasdb#540). A resume must refuse each outright.
+        keeps (opengwasdb#540). Format 10's spills lack the rows its harmoniser placed
+        nowhere that `admission/18` keeps where dbSNP confirms them, and its parts have no
+        `hm_unplaced_verified` count (opengwasdb#542). A resume must refuse each outright.
         """
         store = self._failed_build(tmp_path, monkeypatch)
         checkpoint_dir = checkpoint_dir_for(store)

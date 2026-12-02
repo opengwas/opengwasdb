@@ -143,7 +143,13 @@ __all__ = [
 #: (``lift_reference_changed``). A format-9 checkpoint's Admission parts have no such
 #: count, and its axis and spills lack the rows it now keeps; it is refused and the build
 #: starts again.
-CHECKPOINT_FORMAT_VERSION = 10
+#:
+#: **11** (opengwasdb#542): a 0.4.0 build reads a row its harmoniser placed nowhere
+#: (`hm_code` 14–16) at its raw position and keeps it where dbSNP confirms it, counted
+#: ``hm_unplaced_verified``. A format-10 checkpoint's axis and spills lack the rows it
+#: now keeps, and its Admission parts have no such count; it is refused and the build
+#: starts again.
+CHECKPOINT_FORMAT_VERSION = 11
 
 #: The function a refusal tells an operator to call.
 RESUME_FUNCTION = "resume_hybrid_build"

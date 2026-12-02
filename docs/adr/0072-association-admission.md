@@ -76,6 +76,17 @@
 > as 0, an `admission/18` summary is refused from its parts, and a Hybrid checkpoint
 > holding them (format 9) is refused at resume. `validate` fails a 0.4.0 release built
 > under `admission/17` (`manifest.lift_reference_changed`, spec §20.0a).
+>
+> **Amended 2 Dec 2026 (issue #542): `admission/18` also keeps an `hm_unplaced` row that
+> checks out.** Before any `admission/18` release was published, the owner ruled (1 Dec,
+> ADR 0108's note) that a 0.4.0 Dense or Hybrid build keeps a GWAS-SSF row whose
+> `hm_code` is 14, 15 or 16 where its raw position forms a CPRA dbSNP names and its rsid,
+> if any, is dbSNP's for it. The rule set stays `admission/18`, whose definition this
+> extends: such a row is admitted and counted `hm_unplaced_verified`, outside
+> `examined = admitted + dropped`'s terms as `lift_reference_changed` is; one that does
+> not check out is dropped as `hm_unplaced`, as before. A part written before #542 has no
+> such count and is refused as an `admission/17` part is. A Ragged build, which settles
+> no site, drops every such row still.
 
 Issue [#357](https://github.com/opengwas/opengwasdb/issues/357), part of epic
 #58. Records which of an Analysis's source rows a Store admits, where that is
@@ -180,7 +191,7 @@ name the decisions issue #357 took on the rules that differed.
 | `lift_unmapped` | its source is lifted onto the Store's assembly and the chain places its site nowhere | yes | #386 |
 | `lift_ambiguous` | its Routing Key is declared by a lifted source and by a source already on the Store's assembly: two loci sharing a string, so no row of it is placed | yes | #386 |
 | `lift_off_primary` | its source is lifted onto the Store's assembly and the chain places its site on an alt, random or unplaced contig, which a Store does not hold | yes | #376 |
-| `hm_unplaced` | in a GWAS-SSF file that keeps its harmonised alleles in `hm_*` columns, its `hm_code` is 14, 15 or 16: the harmoniser placed it nowhere, so its main-column position is the submitter's. The reader drops it before any other rule judges it | yes | #410 |
+| `hm_unplaced` | in a GWAS-SSF file that keeps its harmonised alleles in `hm_*` columns, its `hm_code` is 14, 15 or 16: the harmoniser placed it nowhere, so its main-column position is the submitter's. The reader drops it before any other rule judges it; a 0.4.0 Dense or Hybrid build instead reads it there and drops it at settlement unless that position and its rsid check out against dbSNP, keeping (and counting `hm_unplaced_verified`) one that does | yes | #410, #542 |
 | `in_assembly_gap` | its source is on the Store's assembly and its position is in an assembly gap, a run of two or more `N`. It is judged before its values | yes | #410 |
 | `past_contig_end` | the same, past its contig's last base | yes | #410 |
 

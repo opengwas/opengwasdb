@@ -76,6 +76,7 @@ from opengwasdb.variants.routing.lift import (
 from opengwasdb.variants.routing.names import refuse_disputed_names
 from opengwasdb.variants.routing.route import target_cpra
 from opengwasdb.variants.routing.union import (
+    UNPLACED,
     Pass1Stats,
     ReaderFactory,
     ShardSpec,
@@ -556,7 +557,13 @@ def _read_assembly_records(
             target = hg19_records
         else:
             raise ValueError(f"unhandled source_assembly value {assembly!r} in window shards")
-        for site, rsid, bits, ranks in iter_declared_shard(Path(path)):
+        for site, rsid, bits, ranks, _unplaced in iter_declared_shard(Path(path)):
+            if bits & UNPLACED:
+                # Extraction never asks its readers to flag such rows (#542).
+                raise ValueError(
+                    f"{path}: {raw_site_key(site)} was sighted in a row its harmoniser placed "
+                    "nowhere, which extraction never reads, so its reader flagged it unasked"
+                )
             target[site] = _SourceRecord((chunk, spill), rsid, bits, ranks[0])
     return hg38_records, hg19_records
 

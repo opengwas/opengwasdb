@@ -24,6 +24,10 @@
   GRCh38 base is the source's other allele is **kept**, with REF taken from GRCh38 and
   its statistics re-signed. Ruling 2 is narrowed for SNVs only (the note after the list
   below).
+- **1 Dec, owner, on [#367](https://github.com/opengwas/opengwasdb/issues/367) (D7;
+  [#542](https://github.com/opengwas/opengwasdb/issues/542)).** A GWAS-SSF row whose
+  `hm_code` is 14, 15 or 16 is **kept** where its raw GRCh38 position and rsid check
+  out against dbSNP (the note after the list below).
 
 *Clarification, 28 Nov 2026 (#517's contract slice); the decision is unchanged.* Where
 Implementation item 1 says spec "§9 (signed for ALT)", it means spec **§5**, Allele
@@ -107,6 +111,28 @@ The LD import's lift (`opengwasdb.ld.build.importing.lift._project_substitution`
 - Why not here: it changes the LD Store's loss record (ld-store §2, ADR 0111), and #526
   is rebuilding those LD Stores now. It follows under #526 (the orchestrator's ruling of
   2 Dec 2026).
+
+*Clarification, 1 Dec 2026 (the owner's ruling on #367, D7; implemented by #542).* A
+row of an older GWAS Catalog harmonised file whose `hm_code` is 14, 15 or 16 was dropped
+as `hm_unplaced` by every build (#410): its harmoniser placed it nowhere, and its
+main-column position may be GRCh37 or on a scaffold. Most of those positions are right:
+the 0.4.0 shakedown of OGS-00032 found 228 such rows on chr21–22, in two Analyses, every
+one carrying an rsid. A 0.4.0 Dense or Hybrid build now reads such a row at its raw
+position and, once ordinary routing is final, settles the CPRA it forms as an
+undeclared site's, with the Byte Genome this ADR's §7 names, so it never changes how
+another row is routed (round-1 ruling on #542, 2 Dec 2026), nor another row's admission
+or value, nor whether the build succeeds (round-2 ruling): where there is doubt, the row
+is dropped. It keeps the row only where its source is on GRCh38, dbSNP names that CPRA,
+every ordinary declaration of its Routing Key routes there unblocked (or none sighted
+it), no version-2 Variant Reference freezes the key otherwise, no ordinary row of its
+own Analysis is placed at that CPRA, and the row's own rsid cell is empty or names an
+rsid dbSNP's for that CPRA (the rsid it names it by, one merged into that one, or one
+its dispute lists, ADR 0110); each row is judged on its own. The check is dbSNP's, not
+the genome's alone, because a GRCh37 SNV position lands on a GRCh38 base matching one of its alleles
+by chance often enough to be no evidence. Kept rows are counted `hm_unplaced_verified`
+in the Admission record; this is part of `admission/18` (ADR 0072's amendment of 2 Dec
+2026), and `manifest.lift_reference_changed`'s finding on an `admission/17` release says
+so. A Ragged build, which settles no site, still drops them all. Spec §4.0, §4.1.
 
 In this ADR, **ALID** names today's key, `chr:pos:A1:A2` (SNVs alphabetical, indels
 reference-first since 0.2.2), and **CPRA** the 0.4.0 key.

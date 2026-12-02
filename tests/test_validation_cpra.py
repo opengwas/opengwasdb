@@ -414,8 +414,8 @@ def test_a_release_built_under_admission_17_is_found_to_need_a_rebuild(
     release: Path, genome: Path, change: Callable[[dict[str, Any]], None], failing: set[str]
 ) -> None:
     """#540: a 0.4.0 release whose rules are `admission/17` dropped every lifted SNV whose
-    GRCh38 REF is its source's other allele, so `manifest.lift_reference_changed` fails it,
-    and no other rule does."""
+    GRCh38 REF is its source's other allele, and (#542) every hm 14-16 row, so
+    `manifest.lift_reference_changed` fails it, and no other rule does."""
     _manifest_fault(change)(release)
     assert _read_manifest(release)["provenance"]["admission"]["rules"] == "admission/17"
     result = judge(release, genome)
@@ -425,6 +425,9 @@ def test_a_release_built_under_admission_17_is_found_to_need_a_rebuild(
         "provenance.admission.rules is 'admission/17': this release was built before lifted "
         "SNVs whose GRCh38 REF is the source's other allele were kept"
     )
+    # #542: it also dropped every hm 14-16 row, which admission/18 keeps where it checks
+    # out against dbSNP.
+    assert "every GWAS-SSF row whose hm_code is 14, 15 or 16 as hm_unplaced" in message
 
 
 def test_a_stamp_of_0_4_0_without_cpra_normal_form_fails_the_stamp_rule(release: Path) -> None:

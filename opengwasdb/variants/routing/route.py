@@ -31,7 +31,8 @@ from opengwasdb.store_reader.identity import (
     is_primary_contig,
 )
 from opengwasdb.variants.axis import sorted_alids
-from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
+from opengwasdb.variants.cpra import CpraGenome, LiftMismatchCarriesAllele
+from opengwasdb.variants.normalise import canonical_alid
 from opengwasdb.variants.reference import (
     UnsupportedReferenceVersion,
     VariantReference,
@@ -80,6 +81,12 @@ from opengwasdb.variants.routing.union import (
     UnionOptions,
     consume_shards,
     materialize_site_union,
+)
+from opengwasdb.variants.routing.unplaced import (
+    NO_UNPLACED_ROUTES,
+    UnplacedRoute,
+    UnplacedRoutes,
+    settle_unplaced,
 )
 from opengwasdb.variants.rsid import RsidConflictPolicy, RsidConflicts
 
@@ -193,6 +200,7 @@ class VariantRouting:
         unformed: Mapping[str, str] | None = None,
         verdicts: Callable[[SourceKey], int] | None = None,
         lift_ranks: Mapping[SourceKey, int] | None = None,
+        unplaced: UnplacedRoutes = NO_UNPLACED_ROUTES,
     ) -> None:
         if plain_reference and observed is None:
             raise ValueError(
@@ -220,6 +228,10 @@ class VariantRouting:
         self._verdicts = verdicts
         #: Each lifted site's rank, the manifest index of the first source that read it.
         self._lift_ranks: Mapping[SourceKey, int] = lift_ranks if lift_ranks is not None else {}
+        #: On a CPRA routing, the routes of the rows a harmoniser placed nowhere, settled
+        #: after ordinary routing (#542): the entries of their own, among the site map's,
+        #: and the rs numbers that keep each such row, which the table carries.
+        self._unplaced = unplaced
         self.drops_by_declaration: Mapping[tuple[str, bool], str] = (
             drops_by_declaration if drops_by_declaration is not None else {}
         )
@@ -323,11 +335,19 @@ class VariantRouting:
         is the CPRA's REF first. A CPRA no source observed has no entry (written ``.``).
         Computed afresh on each call."""
         self._kind(True, "source_cpras")
-        own, lifted = _observed_by_lift(self._observed_sites(), self._lifted, self._lift_ranks)
+        observed = self._observed_sites()
+        own_entries = self._unplaced.lookup
+        ordinary = (
+            {s: c for s, c in observed.items() if s not in own_entries} if own_entries
+            else observed
+        )
+        own, lifted = _observed_by_lift(ordinary, self._lifted, self._lift_ranks)
         out = {cpra: cpra for cpra in own}
         effect_is_alt = self._effect_is_alt or {}
         for cpra, site in lifted.items():
             out.setdefault(cpra, source_locus(site, effect_is_alt=effect_is_alt[site]))
+        for cpra in own_entries.values():  # never another row's provenance (#542)
+            out.setdefault(cpra, cpra)
         return out
 
     def table(
@@ -342,6 +362,7 @@ class VariantRouting:
         table = RouteTable.build(
             self._sites(), self._reoriented, axes, keep_unmatched=keep_unmatched,
             effect_is_alt=self._effect_is_alt, verdicts=self._verdicts,
+            unplaced_names=self._unplaced.names,
         )
         self._site_alid = None
         self._observed = None
@@ -501,15 +522,16 @@ def _route_by_union(
         ranks,
     )
     reference = authority.reference if isinstance(authority, FromReference) else None
-    verdicts, lift_ranks = None, None
+    verdicts, lift_ranks, unplaced = None, None, NO_UNPLACED_ROUTES
     if cpra is not None:
         placed = _settled_naming(placed, cpra, ranks, union_pass.sources)
-        verdicts = declaration_verdicts(
-            cpra.declarations, placed.blocked, placed.reference_changed
-        )
-        lift_ranks = _admitted_ranks(placed.lifted, ranks, verdicts)
         if reference is not None:
             _check_cpra_routes(reference, placed)
+        unplaced = _with_unplaced(placed, cpra, reference)
+        verdicts = declaration_verdicts(
+            cpra.declarations, placed.blocked, placed.reference_changed, unplaced
+        )
+        lift_ranks = _admitted_ranks(placed.lifted, ranks, verdicts)
         names = RoutedNames({}, RsidConflicts(policy, None))
     else:
         names = union_names(
@@ -530,7 +552,68 @@ def _route_by_union(
         unformed=placed.unformed,
         verdicts=verdicts,
         lift_ranks=lift_ranks,
+        unplaced=unplaced,
     )
+
+
+def _with_unplaced(
+    placed: UnionPlacement, cpra: CpraSettlement, reference: VariantReference | None = None
+) -> UnplacedRoutes:
+    """The routes of the rows a harmoniser placed nowhere (#542), settled now that
+    ordinary routing is final, so none of them changes how another row is routed
+    (`settle_unplaced`); the entries of their own are added to ``placed``'s settled
+    maps, in place. With declarations not noted from Pass 1 there are none.
+
+    An entry of their own that a version-2 ``reference`` routes otherwise is not added:
+    its rows are dropped as `hm_unplaced`, where an ordinary row's would refuse the build
+    (`_check_cpra_routes`), since such a row never decides whether a build succeeds."""
+    noted = cpra.declarations
+    if not isinstance(noted, SiteDeclarations) or not len(noted.unplaced):
+        return NO_UNPLACED_ROUTES
+    effect_is_alt = placed.effect_is_alt
+    if not isinstance(effect_is_alt, dict):
+        raise TypeError("a settled CPRA placement carries effect_is_alt as a dict")
+
+    blocked = {site for site, _declared in placed.blocked}
+
+    def route_of(site: SourceKey) -> UnplacedRoute | None:
+        """The route every ordinary declaration of ``site`` takes, or None where any of
+        them is dropped (spec §4.0: `SettledSites.blocked`)."""
+        formed = placed.lookup.get(site)
+        if formed is None or site in blocked:
+            return None
+        return UnplacedRoute(formed, effect_is_alt[site], site in placed.reoriented)
+
+    routes = settle_unplaced(
+        noted.unplaced, partial(_formed_unplaced, cpra.genome),
+        (noted.sighted(), route_of), cpra.dbsnp,
+    )
+    if reference is not None:
+        routes = routes.without(_frozen_otherwise(reference, routes))
+    placed.lookup.update(routes.lookup)
+    placed.reoriented.update(routes.flipped)
+    effect_is_alt.update(routes.effect_is_alt)
+    return routes
+
+
+def _formed_unplaced(
+    genome: CpraGenome, sites: Collection[SourceKey]
+) -> dict[SourceKey, UnplacedRoute]:
+    """The route each of ``sites`` forms at its own GRCh38 position, settled as an
+    undeclared GRCh38 sighting is (`settle_placement`); a site that forms none has none."""
+    settled = settle_placement(
+        {site: canonical_alid(*site) for site in sites}, set(), lifted=frozenset(),
+        settlement=CpraSettlement(genome, _undeclared),
+    )
+    return {
+        site: UnplacedRoute(formed, settled.effect_is_alt[site], site in settled.reoriented)
+        for site, formed in settled.lookup.items()
+    }
+
+
+def _undeclared(site: SourceKey) -> tuple[bool, ...]:
+    """An unplaced sighting's one declaration: undeclared (`union.UNPLACED`)."""
+    return (False,)
 
 
 def _settled_naming(
@@ -554,21 +637,45 @@ def _check_cpra_routes(reference: VariantReference, placed: UnionPlacement) -> N
     which declarations admit it. Compare the admitted routes before Pass 2 uses them.
     Sites the reference never saw still use the common settlement for Hybrid Overflow.
     """
-    if not reference.explicit_source_keys:
-        return
     effect_is_alt = placed.effect_is_alt or {}
     for site, cpra in placed.lookup.items():
-        key = folded_site(site)
-        frozen = reference.source_lookup.get(key)
-        if frozen is None:
-            continue
+        frozen = _frozen_route(reference, site)
         flip = flipped_for_alt(effect_is_alt[site])
-        if (frozen, key in reference.reoriented) != (cpra, flip):
+        if frozen is not None and frozen != (cpra, flip):
             raise ValueError(
-                f"version-2 Variant Reference route for {raw_site_key(key)} disagrees "
-                f"with CPRA settlement: reference {frozen} (flip={key in reference.reoriented}), "
+                f"version-2 Variant Reference route for {raw_site_key(folded_site(site))} "
+                f"disagrees with CPRA settlement: reference {frozen[0]} (flip={frozen[1]}), "
                 f"settled {cpra} (flip={flip})"
             )
+
+
+def _frozen_route(reference: VariantReference, site: SourceKey) -> tuple[str, bool] | None:
+    """The CPRA and flip a version-2 ``reference`` freezes ``site``'s key to, or None
+    where it freezes none."""
+    if not reference.explicit_source_keys:
+        return None
+    key = folded_site(site)
+    frozen = reference.source_lookup.get(key)
+    return None if frozen is None else (frozen, key in reference.reoriented)
+
+
+def _frozen_otherwise(
+    reference: VariantReference, routes: UnplacedRoutes
+) -> list[SourceKey]:
+    """The sites of ``routes``' own entries that ``reference`` freezes to another CPRA or
+    flip (`_with_unplaced`), each logged."""
+    otherwise = [
+        site for site, cpra in routes.lookup.items()
+        if (frozen := _frozen_route(reference, site)) is not None
+        and frozen != (cpra, flipped_for_alt(routes.effect_is_alt[site]))
+    ]
+    if otherwise:
+        log.info(
+            "%d Routing Key(s) of rows a harmoniser placed nowhere are routed otherwise by "
+            "the version-2 Variant Reference; their rows are dropped as hm_unplaced (#542)",
+            len(otherwise),
+        )
+    return otherwise
 
 
 def _place_union_pass(
@@ -699,9 +806,12 @@ class _UnionPass:
         site off GRCh38's rank under each declaration it was read under, the manifest
         index of the first source that read it so."""
 
-        def noted(assembly: str, site: SourceKey, bits: int, by: tuple[int, int]) -> None:
+        def noted(
+            assembly: str, site: SourceKey, bits: int, by: tuple[int, int],
+            unplaced: frozenset[str],
+        ) -> None:
             if declarations is not None:
-                declarations.note_bits(site, bits)
+                declarations.note_bits(site, bits, unplaced, assembly)
             if ranks is not None and assembly != "hg38":
                 for declared, rank in zip((True, False), by, strict=True):
                     if rank >= 0:

@@ -895,7 +895,7 @@ class DbsnpRsids:
             )
         if recheck or not self.verified:
             self._check_order()
-        self.disputes = self._read_disputes()
+        self.disputes, self._listed = self._read_disputes()
 
     def _check_format(self) -> None:
         """Refuse a table of another format, or of a version other than the integer
@@ -915,16 +915,17 @@ class DbsnpRsids:
                 "the table again with this engine"
             )
 
-    def _read_disputes(self) -> dict[str, int]:
-        """Each disputed CPRA and the rsid chosen for it, refused unless every line lists
-        two or more distinct rsids and names their numeric least as the one chosen, and
-        no CPRA is listed twice (ADR 0110 §1)."""
+    def _read_disputes(self) -> tuple[dict[str, int], dict[str, frozenset[int]]]:
+        """Each disputed CPRA and the rsid chosen for it, and every rsid its line lists,
+        refused unless every line lists two or more distinct rsids and names their numeric
+        least as the one chosen, and no CPRA is listed twice (ADR 0110 §1)."""
         disputes: dict[str, int] = {}
+        listed: dict[str, frozenset[int]] = {}
         with gzip.open(self.path / DISPUTES, "rt", encoding="ascii") as stream:
             for line in stream:
                 fields = line.rstrip("\n").split("\t")
-                chosen = _chosen_rsid(fields)
-                if chosen is None:
+                dispute = _dispute_line(fields)
+                if dispute is None:
                     raise UnreadableDbsnpRsids(
                         f"{self.path}: {DISPUTES} line {line.rstrip()!r}: a dispute must list "
                         "two or more distinct rsids and name their least as the one chosen "
@@ -935,8 +936,8 @@ class DbsnpRsids:
                         f"{self.path}: {DISPUTES}: {fields[0]} is listed twice, so which rsid "
                         "names it is not one answer"
                     )
-                disputes[fields[0]] = chosen
-        return disputes
+                disputes[fields[0]], listed[fields[0]] = dispute
+        return disputes, listed
 
     def _load(self, name: str) -> npt.NDArray[Any]:
         """``name``, refused unless it is a one-dimensional array of the table's dtype."""
@@ -1057,11 +1058,29 @@ class DbsnpRsids:
     def _alleles(self, row: int) -> bytes:
         return alleles_at(self.other_alleles_utf8, self.other_alleles_offsets, row)
 
+    def merged_into(self, rsids: Iterable[int]) -> dict[int, int]:
+        """Each of ``rsids`` dbSNP merged into another, with the current rsid it was merged
+        into (the table's merged pairs, sorted by the merged rsid); an rsid never merged
+        has no entry."""
+        wanted = np.fromiter(set(rsids), dtype=np.int64)
+        merged = self.merged_rsid
+        if not len(wanted) or not len(merged):
+            return {}
+        at = np.minimum(np.searchsorted(merged, wanted), len(merged) - 1)
+        hit = np.asarray(merged[at]).astype(np.int64) == wanted
+        current = np.asarray(self.merged_current_rsid[at[hit]]).astype(np.int64)
+        return dict(zip(wanted[hit].tolist(), current.tolist(), strict=True))
 
-def _chosen_rsid(fields: list[str]) -> int | None:
-    """The chosen rs number of a `disputes.tsv.gz` line (CPRA, rsids, chosen), or None
-    unless it has those three fields, two or more distinct rsids, and the chosen is their
-    least."""
+    def listed_at(self, cpra: str) -> frozenset[int]:
+        """Every rsid `disputes.tsv.gz` lists at ``cpra``, the one chosen and those dropped
+        there (ADR 0110 §1); none where dbSNP does not dispute it."""
+        return self._listed.get(cpra, frozenset())
+
+
+def _dispute_line(fields: list[str]) -> tuple[int, frozenset[int]] | None:
+    """The chosen rs number of a `disputes.tsv.gz` line (CPRA, rsids, chosen) and every
+    rs number it lists, or None unless it has those three fields, two or more distinct
+    rsids, and the chosen is their least."""
     if len(fields) != 3:
         return None
     try:
@@ -1069,7 +1088,7 @@ def _chosen_rsid(fields: list[str]) -> int | None:
         chosen = parse_rsid(fields[2])
     except DbsnpError:
         return None
-    return chosen if len(set(listed)) > 1 and chosen == min(listed) else None
+    return (chosen, frozenset(listed)) if len(set(listed)) > 1 and chosen == min(listed) else None
 
 
 def alleles_at(utf8: npt.NDArray[np.uint8], offsets: npt.NDArray[np.uint64], row: int) -> bytes:
