@@ -5,11 +5,14 @@
   decides: its own CPRAs, those a dispute lists it at, and its current rsid's where it
   was merged away. An rsid dbSNP does not hold, no rsid, an rsid placed at the site's
   own position with other alleles, anything nearer, and every row of a GRCh38 source are
-  kept. Dense VCF and Hybrid builds ask once per lifted site, with the first rsid its
-  sources name it by; Ragged GWAS-SSF and BESD builds ask per row (per `.esi` SNP ID).
+  kept, as is an rsid above the table's range or one spelt with non-ASCII digits. Dense
+  VCF and Hybrid builds ask once per lifted site, with the rsid of the first-ranked hg19
+  source that names it; Ragged GWAS-SSF and BESD builds ask per row (per `.esi` SNP ID).
+  Two BESD rows that form one CPRA still both drop as `off_axis`, whatever their rsids.
   `DbsnpRsids.placements` and `.nearest_placements` give an rsid's places in the table.
 - **`admission/18` gains the reason `lift_rsid_disagrees`, appended last.** `validate`
   refuses an `admission/18` release whose `provenance.admission.dropped` lacks it
   (`manifest.cpra_admission`), and an `admission/17` one carrying it; a Hybrid's
-  membership read refuses the first too. A Hybrid checkpoint of format 11 is refused at
-  resume (format 12).
+  membership read refuses both, naming the Analysis. An increment refuses, before
+  ingest, a SOURCE whose `admission/18` declaration lacks it. A Hybrid checkpoint of
+  format 11 is refused at resume (format 12).
