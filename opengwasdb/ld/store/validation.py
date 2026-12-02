@@ -63,7 +63,7 @@ from ogquery.ld.store.location import frame_source, open_group
 from zarr.core.sync import sync
 from zarr.storage import LocalStore
 
-from opengwasdb.ld.format import MISSING, Conversion, PcCheckFrom, Ploidy, XDrops, lookup
+from opengwasdb.ld.format import MISSING, Conversion, PcCheckFrom, Ploidy, lookup, xdrops_typed
 from opengwasdb.ld.format.encoding import FAR_BP, NEAR_BP, T_FAR_Q, REncoding, t_far
 from opengwasdb.ld.format.geometry import near_pair_of
 from opengwasdb.ld.format.provenance import VALIDATION_RULES
@@ -936,9 +936,11 @@ _SEXED: Final = frozenset({"X", "Y"})
 
 def _conversions_typed(value: object) -> bool:
     """`conversions`: each fileset's `Conversion` (Y, MT) or `XDrops` (X), with exactly its keys."""
-    typed = (Conversion.__required_keys__, XDrops.__required_keys__)
     return isinstance(value, dict) and all(
-        isinstance(c, dict) and set(c) in typed for c in value.values()
+        xdrops_typed(c)
+        if isinstance(c, dict) and c.get("chromosome") == "X"
+        else isinstance(c, dict) and set(c) == Conversion.__required_keys__
+        for c in value.values()
     )
 
 

@@ -65,6 +65,7 @@ from opengwasdb.ld.format.provenance import (
     XDrops,
     lookup,
     provenance_sha256,
+    xdrops_typed,
 )
 
 __all__ = [
@@ -102,6 +103,7 @@ __all__ = [
     "Sourced",
     "Conversion",
     "XDrops",
+    "xdrops_typed",
     "PcCheckFrom",
     "Ploidy",
     "VariantFilters",

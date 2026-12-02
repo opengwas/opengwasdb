@@ -426,6 +426,80 @@ def test_an_x_fileset_converted_before_the_drop_record_is_refused_naming_it(
         opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
 
 
+def test_every_x_fileset_needs_its_drop_record_even_if_none_of_its_rows_survive(
+    tmp_path: Path,
+) -> None:
+    """chr21 and 22 build, but an X fileset whose rows all fail FILTER and which has no record is
+    refused, naming it: a build never skips the check for an X it then filtered away."""
+    autosomes = fx.write_fileset(tmp_path / "auto")
+    pgen = write(tmp_path / "x", "X", x_calls())
+    pgen.with_suffix(".x-male-het.json").unlink()
+    pvar = pgen.with_suffix(".pvar")
+    lines = pvar.read_text().splitlines()
+    pvar.write_text("\n".join([lines[0], *(line[:-1] + "q10" for line in lines[1:])]) + "\n")
+    with pytest.raises(opengwasdb.ld.InputError, match=r"x\.pgen holds .* no x\.x-male-het\.json"):
+        opengwasdb.ld.build(fx.inputs(autosomes, pgen=(autosomes, pgen)), tmp_path / "store")
+
+
+def test_a_fileset_holding_x_and_y_is_refused_not_given_one_record(tmp_path: Path) -> None:
+    """One label must not overwrite another's requirement: X and Y in one fileset are refused."""
+    calls = x_calls()
+    pgen = write(tmp_path / "xy", "X", calls)
+    lines = pgen.with_suffix(".pvar").read_text().splitlines()
+    half = 1 + len(lines) // 2
+    lines[half:] = [line.replace("X", "Y", 1).replace("X:", "Y:", 1) for line in lines[half:]]
+    pgen.with_suffix(".pvar").write_text("\n".join(lines) + "\n")
+    converted(pgen, default_samples("Y"), "Y")
+    keep = males_keep(tmp_path)
+    with pytest.raises(opengwasdb.ld.InputError, match="X with Y or MT"):
+        opengwasdb.ld.build(fx.inputs(pgen, keep=keep), tmp_path / "store")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"sites": [{"id": "X:3000000:A:G", "iids": []}], "dropped": 1},
+        {"dropped": -1, "sites": []},
+        {"dropped": True, "sites": [{"id": "X:1:A:G", "iids": ["M1"]}]},
+        {"samples_sha256": ""},
+        {"samples_sha256": "xyz"},
+        {"chromosome": "Y"},
+    ],
+    ids=["no-male", "negative", "bool", "empty-hash", "not-hex", "wrong-chromosome"],
+)
+def test_an_x_drop_record_that_is_not_whole_is_refused(
+    tmp_path: Path, change: dict[str, Any]
+) -> None:
+    pgen = write(tmp_path / "x", "X", x_calls())
+    path = pgen.with_suffix(".x-male-het.json")
+    path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
+    with pytest.raises(opengwasdb.ld.InputError, match=r"x\.x-male-het\.json holds no X drop"):
+        opengwasdb.ld.build(fx.inputs(pgen), tmp_path / "store")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"dropped": -1}, {"dropped": True}, {"sites_sha256": None}, {"samples_sha256": "ab"}],
+    ids=["negative", "bool", "null-hash", "short-hash"],
+)
+def test_a_store_s_x_drops_are_checked_for_their_types_not_only_their_keys(
+    change: dict[str, Any],
+) -> None:
+    """ld-store §7: `dropped` is a count and each hash a SHA-256; `xdrops_typed` (what validation
+    applies to a Store's `conversions`) refuses what has the keys but not the types."""
+    from opengwasdb.ld.format import xdrops_typed
+
+    whole = {
+        "chromosome": "X",
+        "rule": X_RULE,
+        "dropped": 2,
+        "sites_sha256": "a" * 64,
+        "samples_sha256": "b" * 64,
+    }
+    assert xdrops_typed(whole)
+    assert not xdrops_typed({**whole, **change})
+
+
 def test_an_x_fileset_converted_for_other_samples_than_the_build_s_is_refused(
     tmp_path: Path,
 ) -> None:

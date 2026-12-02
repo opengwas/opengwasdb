@@ -206,6 +206,10 @@ The dense MatrixTable the first D2 ruling named was probed and not kept: its chr
      and the samples they were found among into the Store's `variant_filters.ploidy.conversions`
      (the owner's ruling on the same day: a Store lacking sites without saying so is the silent
      error). A build from an X fileset with no drop record is refused.
+     Non-PAR is the engine's (`X_PARS`, as this ADR defines the PARs), not plink2's split: plink2
+     also treats X:1-10,000 and X:156,030,896 onward as PAR, so a male's heterozygote there is
+     found by position and dropped too. Records are compared by row, since IDs may repeat; a
+     dropped ID shared with a clean record stops the conversion.
 
 4. **Sex** comes from the psam's `SEX` column (1 male, 2 female), read by the psam reader the
    build's IIDs come from (`ld/build/inputs.psam_column`). *Taken in implementation.* It is

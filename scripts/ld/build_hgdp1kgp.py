@@ -68,7 +68,7 @@ from opengwasdb.ld.build.conversion import (
     write_stamp,
     x_steps,
 )
-from opengwasdb.ld.build.record import sha256
+from opengwasdb.ld.build.record import sha256, x_drops_current
 
 #: AFR first: it has the most variants, so its chr6 is the memory to watch.
 PANELS = ("AFR", "EUR", "EAS", "SAS", "AMR")
@@ -234,6 +234,13 @@ def convert_haploid(plink2: Path, panel: str, chrom: str, threads: int, memory_m
     return f"{panel} chr{chrom}: {kept['samples']} samples, {kept['variants']} variants kept"
 
 
+def current(chrom: int | str, out: Path, inputs: dict[str, str]) -> bool:
+    """`out` is made and its stamp is today's; X's drop record must also be there and whole (the
+    record is part of what X's conversion makes: `haploid.convert` checks its own the same way)."""
+    made = stamp_matches(out, inputs) and all(p.exists() for p in fileset_files(out))
+    return made and (chrom != "X" or x_drops_current(Path(f"{out}.pgen")))
+
+
 def convert_one(plink2: Path, panel: str, chrom: int | str, threads: int, memory_mb: int) -> str:
     if chrom in HAPLOID:
         return convert_haploid(plink2, panel, str(chrom), threads, memory_mb)
@@ -243,7 +250,7 @@ def convert_one(plink2: Path, panel: str, chrom: int | str, threads: int, memory
     commands = steps(chrom, source, keep, out, sex)
     inputs = stamp_inputs(plink2, commands, bcfs, keep, sex)
     name = f"{panel} chr{chrom}"
-    if stamp_matches(out, inputs) and all(p.exists() for p in fileset_files(out)):
+    if current(chrom, out, inputs):
         return f"{name}: skipped, stamp matches"
     Path(f"{out}.stamp.json").unlink(missing_ok=True)
     out.parent.mkdir(parents=True, exist_ok=True)

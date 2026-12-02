@@ -130,20 +130,28 @@ plink2 --bcf chrX.bcf --keep K --update-sex sex.tsv --split-par hg38 \
        --max-alleles 2 --set-all-var-ids '@:#:$r:$a' --new-id-max-allele-len 1000 \
        --make-pgen pvar-cols=filter --out P.x1
 plink2 --pfile P.x1 --set-invalid-haploid-missing --make-pgen pvar-cols=filter --out P.x2
-plink2 --pfile P.x2 --merge-par --make-pgen pvar-cols=filter --out P
+# convert_x: --missing variant-only on P.x1 and P.x2, --keep-males --export A on P.x1 -> P.x3.exclude
+plink2 --pfile P.x2 --exclude P.x3.exclude --merge-par --make-pgen pvar-cols=filter --out P
 ```
 
 A male's heterozygote is set missing while the PARs are split off, so only one outside them is.
-`convert_x` finds the variants that call was newly missing at (plink2 `--missing` of P.x1 and
-P.x2), lists them in `P.x3.exclude`, and the last step is `--merge-par ... --exclude
-P.x3.exclude`: **a non-PAR X variant with a heterozygous male among the kept samples is dropped**
-(owner ruling 1 Dec 2026), every sample stays, and no call is filled. The sites and the males
-that caused them, with the count, are in the record beside the fileset (`conversion.x_male_het_record`; zero when there are none),
-whose count and a hash of the sites reach the built Store's provenance
-(`variant_filters.ploidy.conversions`, ld-store §7); a build of an X fileset with no such record
-is refused, naming the file. A call
-missing in the source stays missing, and the build refuses it (§7). `--merge-par` puts the PARs
-back on `X` with their X positions, so the build never sees a `PAR1`/`PAR2` label (§2).
+`convert_x` finds the records that call was newly missing at, by row (a repeated ID, which §2
+allows, is two records): plink2 `--missing` of P.x1 and P.x2, each report covering every variant
+or the conversion stops. plink2's split also calls X:1-10,000 and X:156,030,896 onward PAR, so a
+male heterozygote there is not set missing; ADR 0109's PARs are X:10,001-2,781,479 and
+X:155,701,383-156,030,895 (`opengwasdb.variants.ploidy.X_PARS`), so those records are found by
+position from the engine's zones, with their heterozygous males. The IDs go to `P.x3.exclude` and
+the last step leaves them out: **a non-PAR X variant with a heterozygous male among the kept
+samples is dropped** (owner ruling 1 Dec 2026), every sample stays, and no call is filled. A
+dropped ID that another record shares, one with no heterozygous male, stops the conversion,
+naming it. The sites and the males that caused them (at least one each), with the count, are in
+the record beside the fileset (`record.x_drops_record`; zero when there are none), whose count
+and a hash of the sites reach the built Store's provenance (`variant_filters.ploidy.conversions`,
+ld-store §7). A build refuses every X fileset it is given that has no whole record, naming the
+file, whether or not any of its rows survive the filters, and a cached conversion without one is
+made again. A call missing in the source stays missing, and the build refuses it (§7).
+`--merge-par` puts the PARs back on `X` with their X positions, so the build never sees a
+`PAR1`/`PAR2` label (§2).
 
 **Imputed VCF** (dosages): add `dosage=DS` (Minimac's DS; `dosage=HDS` for phased dosages) and
 keep INFO, `--make-pgen pvar-cols=filter,info`. plink2 regenerates hard calls from the dosages; the

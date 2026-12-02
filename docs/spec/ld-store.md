@@ -701,7 +701,8 @@ from an X fileset records, by its pgen's name, what its conversion dropped
 non-PAR variants at which a kept male is heterozygous, `sites_sha256`, the SHA-256 of their IDs
 one per line in the record's order, and `samples_sha256`, the kept samples they were found
 among); an X fileset with no drop record (converted before the rule) is refused, naming the
-file, not recorded as zero drops. An
+file, not recorded as zero drops; validation checks `dropped` is a count and each hash a SHA-256, not
+only the keys. An
 autosome store has no `ploidy`. A zero-variance variant is dropped with no setting to record, and counted in `variants_dropped`. Biallelic records are the conversion's job, so no filter sees a multi-allelic one. There is no call-rate filter: a build refuses an input with any missing call |
 | `variants_dropped` | object | count per reason a variant passing the filters was dropped: at least `zero_variance` (int); before 0.3.0 also `duplicate_reversed_indel` (`docs/spec/build-inputs.md` §6's rule, from the engine's ADR 0072), and from 0.3.0 a build's `ref_mismatch` and `off_sequence`, the records the Byte Genome refuses, or an import's lift losses by their names (ADR 0111) |
 | `n_variants` | int | rows of `variants/` |
