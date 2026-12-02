@@ -8,7 +8,8 @@
   (autosomes, X) or 10 (Y, MT) are dropped, the count taken from the decoded calls as the build
   counts it (a dosage count of 49.75 misses 50; X's sexes from every psam), and no block may
   cross a PAR boundary. A panel is
-  built in a staged directory of its own and published whole.
+  built in a staged directory of its own, passed through the completion gate there, and published
+  whole only once it passes: a refused panel is never left at the destination.
   `cpra_panel.json` records:
   - the Byte Genome's sequence digest;
   - each source Store's kind, id, path and canonical provenance digest;
@@ -25,7 +26,12 @@
   with its size and SHA-256; then a block that is not the block declared though its bytes hash as
   recorded (its rows, key sidecar, eigenvector count and share of eigenvalue mass), naming the
   first. A panel with no manifest is refused, before hashing, if any of its tables is in the
-  native format. Each block is held to the same when it is loaded; rows are read as written, with
+  native format. A native block loads only with the inventory the gate verified, every production
+  caller passing it; without it a native table, known from its header before it is parsed, is
+  refused, never skipped. Each file a load opens is hashed as it is read against the verified
+  manifest, so a file swapped after the gate is refused; a panel named through a linked ancestry
+  directory, or by a relative path, is read as named. A Hybrid Increment's preflight gates the
+  panel once under its bound inputs, and its Dense Component reads that same panel. Rows are read as written, with
   no row flipped and none unplaced, and a block whose eigenvectors cannot be read, or cannot reach
   the truncation asked for, is refused, never skipped. A resume whose checkpoint lost the panel's
   lineage is refused. It records `ld_panel_format`, `ld_panel_sequence_digest` and

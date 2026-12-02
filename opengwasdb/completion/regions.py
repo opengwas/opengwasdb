@@ -41,6 +41,7 @@ from ogquery.cpra import ReferenceSequence
 from opengwasdb.completion.block import panel_positions
 from opengwasdb.completion.ld_panel import (
     LDBlock,
+    OpenedPanel,
     PanelIndelReference,
     list_all_blocks,
     open_panel_indel_reference,
@@ -258,7 +259,7 @@ class RegionBlocks:
 def region_blocks(
     regions: Mapping[int, Sequence[Region]], ld_dir: str | Path, ancestry: str,
     *, genome: ReferenceSequence | None = None, prepared_dir: Path | None = None,
-    indel_reference: PanelIndelReference | None = None,
+    indel_reference: PanelIndelReference | None = None, panel: OpenedPanel | None = None,
 ) -> RegionBlocks:
     """Per Analysis, the LD blocks whose extent overlaps one of its regions, in panel order.
 
@@ -266,10 +267,11 @@ def region_blocks(
     region, and only the blocks some region overlaps are kept. A region no block
     overlaps, in a gap of the panel or on a chromosome it lacks, is completed nowhere:
     legitimately, so it is returned (`uncovered`) for the caller to report, not refused.
+    A CPRA-native block loads from ``panel``, the inventory the gate verified (`load_block`).
     """
     if genome is None:
         return _region_blocks(regions, ld_dir, ancestry, lambda chrom: list_all_blocks(
-            ld_dir, ancestry, chrom,
+            ld_dir, ancestry, chrom, panel=panel,
         ))
     reference = (
         open_panel_indel_reference(Path(ld_dir) / ancestry)
@@ -278,6 +280,7 @@ def region_blocks(
     with reference as indels:
         return _region_blocks(regions, ld_dir, ancestry, lambda chrom: cpra_blocks(
             prepared_dir, Path(ld_dir), ancestry, chrom, genome, indel_reference=indels,
+            panel=panel,
         ))
 
 

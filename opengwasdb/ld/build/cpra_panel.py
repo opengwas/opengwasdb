@@ -40,7 +40,7 @@ from ogquery.ld.genotypes.layout import MASKED_SINCE, READABLE
 from ogquery.ld.store.tables import CpraVariants
 
 from opengwasdb.completion.impute import components_for
-from opengwasdb.completion.ld_panel import panel_digest
+from opengwasdb.completion.ld_panel import open_cpra_panel_at
 from opengwasdb.ld.build import alleles
 from opengwasdb.ld.format import cpra_panel as fmt
 from opengwasdb.ld.format.provenance import provenance_sha256
@@ -255,18 +255,21 @@ def generate_panel(
 ) -> GeneratedPanel:
     """Write the panel for `ancestry` under `root` from `source`, one block per span, and return
     its provenance and digest. `root/ancestry` must not exist: it is built in a staged group of
-    this invocation's own and published whole, or not at all (`staged_named_group`)."""
+    this invocation's own, opened through the one gate there, as `ancestry`'s panel
+    (`open_cpra_panel_at`), and published whole only once the gate passes it, or not at all
+    (`staged_named_group`). Its digest is the gate's: every path in it is under the root."""
     final = root / ancestry
     if final.exists():
         raise InputError(f"{final} exists: a panel is written once, never over another")
     root.mkdir(parents=True, exist_ok=True)
+    genome = _SourceGenome(source.sequence_digest)
     try:
         with staged_named_group(final) as work:
             provenance = _write_panel(source, blocks, work, ancestry, stored_variance)
+            gated = open_cpra_panel_at(work.resolve(), ancestry, genome)
     except DestinationExistsError as taken:
         raise InputError(f"{final} exists: a panel is written once, never over another") from taken
-    genome = _SourceGenome(source.sequence_digest)
-    return GeneratedPanel(provenance, panel_digest(root, ancestry, genome))
+    return GeneratedPanel(provenance, gated.digest)
 
 
 def _write_panel(

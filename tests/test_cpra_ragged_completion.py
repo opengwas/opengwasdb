@@ -106,7 +106,7 @@ def completed(inputs: _Inputs) -> dict:
 
 
 def test_cli_preserves_observed_rows_and_adds_only_retained_cpras(
-    inputs: _Inputs, completed: dict, tmp_path: Path,
+    inputs: _Inputs, completed: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runner = CliRunner()
     summary = completed
@@ -134,6 +134,14 @@ def test_cli_preserves_observed_rows_and_adds_only_retained_cpras(
         "check-observed-view", str(inputs.source), str(inputs.destination), "--seed", "2",
         "--output", str(verdict_path), "--ld-panel", str(inputs.panel),
     ])
+    assert checked.exit_code == 0, (checked.output, checked.exception)
+    assert json.loads(verdict_path.read_text())["passed"]
+    with monkeypatch.context() as relative:  # the panel named relative to the working directory
+        relative.chdir(inputs.panel.parent)
+        checked = runner.invoke(app, [
+            "check-observed-view", str(inputs.source), str(inputs.destination), "--seed", "2",
+            "--output", str(verdict_path), "--ld-panel", inputs.panel.name,
+        ])
     assert checked.exit_code == 0, (checked.output, checked.exception)
     assert json.loads(verdict_path.read_text())["passed"]
     validation = validate_store(inputs.destination, byte_genome=inputs.genome, dbsnp=inputs.dbsnp)

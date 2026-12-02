@@ -30,6 +30,7 @@ from opengwasdb.completion.impute import impute_z_block, scalar_n_se
 from opengwasdb.completion.ld_panel import (
     BlockPlacement,
     LDBlock,
+    OpenedPanel,
     load_block,
     load_ld_eigenvectors,
 )
@@ -213,11 +214,13 @@ def run_block(
     outside: OutsideRegions | None = None,
     *,
     prepared: LDBlock | None = None,
+    panel: OpenedPanel | None = None,
 ) -> BlockCompletionResult | None:
     """Complete one LD block for every Analysis its caller assigns to it.
 
     Dense 0.4.0 completion supplies ``prepared``, the block the planner keyed
-    by CPRA. The legacy path reads and keys the block by ALID here.
+    by CPRA. The legacy path reads and keys the block by ALID here, with ``panel``, the
+    inventory the gate verified, which a CPRA-native block loads only with (`load_block`).
 
     Returns ``None`` when the block itself cannot be loaded (caller writes no
     checkpoint in that case -- there is nothing to record). When the block's
@@ -229,7 +232,7 @@ def run_block(
     there owns (ADR 0072); ``outside`` marks its rows outside its regions (#430). The
     block fits both but fills and counts neither, so a ceded cell is counted once.
     """
-    block = load_block(tsv_path) if prepared is None else prepared
+    block = load_block(tsv_path, panel=panel) if prepared is None else prepared
     if block is None:
         return None
 

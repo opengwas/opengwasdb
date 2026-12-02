@@ -218,6 +218,51 @@ def test_an_attested_axis_digest_is_held_to_sources_recorded_one(
     assert not output.exists()
 
 
+def test_an_increment_completes_against_the_panel_its_preflight_gated(
+    completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SOURCE's panel is named through a link, which is pointed at another panel once the
+    Increment's preflight has checked it against SOURCE's digest. The Dense Component completes
+    against the panel the preflight gated, read once: each of its files hashed once, the other
+    panel's never, and the completion records SOURCE's digest."""
+    from opengwasdb.completion import ld_panel
+    from opengwasdb.layouts.hybrid import complete as hybrid
+
+    source, _increment, _record, references = completed_pair
+    gated = tmp_path / "ld-panel"
+    other = Path(shutil.copytree(gated, tmp_path / "other-panel"))
+    table = next((other / "EUR").glob("*/*.tsv"))
+    table.write_bytes(table.read_bytes() + b"\n")
+    link = tmp_path / "linked-panel"
+    link.symlink_to(gated, target_is_directory=True)
+    hashed: list[Path] = []
+    real = ld_panel._sha256
+    monkeypatch.setattr(ld_panel, "_sha256", lambda path: hashed.append(path) or real(path))
+    dense = hybrid._complete_dense_component
+
+    def retargeted(*args: object, **kwargs: object) -> object:
+        link.unlink()
+        link.symlink_to(other, target_is_directory=True)
+        return dense(*args, **kwargs)
+
+    monkeypatch.setattr(hybrid, "_complete_dense_component", retargeted)
+    out = tmp_path / "again"
+    result = CliRunner().invoke(app, [
+        "complete-hybrid", str(tmp_path / "increment.observed"), str(out), *references,
+        "--ld-panel", str(link), "--min-cor", "0", "--release-id", "inc-complete",
+        "--increment-of", str(source),
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert hashed and len(hashed) == len(set(hashed)), "a panel file was hashed twice"
+    assert not [path for path in hashed if path.resolve().is_relative_to(other)]
+    digests = [
+        json.loads((path / "manifest.json").read_text())["provenance"]["completion"]
+        ["ld_panel_digest"] for path in (source, out / "dense")
+    ]
+    assert digests[0] == digests[1]
+
+
 @pytest.mark.parametrize("mode", [["--plan"], []], ids=["plan", "write"])
 def test_native_cpra_destination_inside_the_increment_is_refused_before_anything_is_made(
     completed_pair: tuple[Path, Path, Path, list[str]], mode: list[str],

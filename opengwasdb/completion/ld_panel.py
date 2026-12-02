@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from decimal import Context, Decimal, localcontext
 from errno import EINVAL
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, Protocol, TypeVar
 from zipfile import BadZipFile
@@ -61,6 +62,7 @@ from opengwasdb.ld.format.cpra_panel import (
     TABLE_COLUMNS,
     BlockRecord,
     CpraPanelError,
+    FileRecord,
     PanelProvenance,
     block_contract_problem,
     declared_files,
@@ -71,8 +73,10 @@ from opengwasdb.model.ld_panel_files import (
     INDEL_REFERENCE_PROVENANCE,
     INDEL_REFERENCE_TABLE,
     PanelInputChanged,
+    PanelInputs,
     PanelInputUnavailable,
     block_matrix_files,
+    bound_panel_inputs,
     bound_panel_version,
     chromosome_tables,
     indel_reference_index,
@@ -83,6 +87,7 @@ from opengwasdb.model.ld_panel_files import (
     panel_input_io,
     panel_input_path,
     panel_input_size,
+    scan_panel_inputs,
     unavailable_panel_input,
 )
 from opengwasdb.store_reader.identity import (
@@ -648,7 +653,6 @@ def _read_block_tsv(tsv_path: Path) -> _BlockTable:
         reader = csv.DictReader(fh, delimiter="\t")
         names = set(reader.fieldnames or ())
         rows = list(reader)
-    _refuse_unprovenanced_native_table(tsv_path, reader.fieldnames)
     bps = [_int_or_zero(row.get("BP")) for row in rows] or [0]
     eaf_text = [row.get("EAF") or "" for row in rows]
     return _BlockTable(
@@ -950,9 +954,14 @@ def panel_indel_frequencies(ld_dir: str | Path, ancestry: str) -> dict[str, floa
 
 def load_block(
     tsv_path: Path, *, genome: ReferenceSequence | None = None,
-    indel_reference: PanelIndelReference | None = None,
+    indel_reference: PanelIndelReference | None = None, panel: OpenedPanel | None = None,
 ) -> LDBlock | None:
     """Load one LD block from its TSV path. Returns None if unreadable/incomplete.
+
+    ``panel`` is the inventory the gate verified (`open_cpra_panel`). A CPRA-native block, known
+    from its table's header or its panel's manifest before the table is parsed, loads only with
+    one, from the bytes the manifest it verified records (`_load_cpra_native`); without one it
+    is refused, never returned as no block (ADR 0114 §2). A block keyed on read needs none.
 
     With a `genome` (the Byte Genome a 0.4.0 source names), each row is keyed by its CPRA and
     flipped where its `EA` is its REF (`cpra_block_alleles`); without one, by the 0.3 series'
@@ -967,8 +976,9 @@ def load_block(
     ld_dir/{ancestry}/{chr}/{block_name}.tsv layout.
     """
     tsv_path = Path(tsv_path)
-    if cpra_panel_provenance(tsv_path.parent.parent) is not None:
-        return _load_cpra_native(tsv_path, genome)
+    if panel is not None and panel.provenance is not None:
+        return _load_cpra_native(tsv_path, genome, panel)
+    _refuse_native_table(tsv_path)
     matrices = block_matrix_files(tsv_path)
     if not matrices:
         return None
@@ -1074,11 +1084,16 @@ def require_panel_genome(
 
 @dataclass(frozen=True)
 class OpenedPanel:
-    """A panel the one gate has opened (`open_cpra_panel`): its resolved ancestry directory, the
-    #327 digest of the files the gate hashed and, for a CPRA-native panel, the provenance it
-    verified every block against."""
+    """The inventory the one gate verified (`open_cpra_panel`): the panel's root, resolved once
+    (its directory resolved, then the ancestry asked for, so a link there keeps its name); the
+    ancestry asked for, never a linked directory's own name; the directory the root resolved to
+    then; the #327 digest of the files the gate hashed; and, for a CPRA-native panel, the
+    manifest it verified every file against. A native block loads only with one (`load_block`),
+    each of its files hashed again as it is opened, so a file replaced since is refused."""
 
     root: Path
+    ancestry: str
+    target: Path
     digest: str
     provenance: PanelProvenance | None = None
 
@@ -1090,11 +1105,25 @@ class OpenedPanel:
         return {} if self.provenance is None else cpra_panel_lineage(self.provenance)
 
 
-#: The CPRA-native panels this process has opened through the gate, by (resolved ancestry
-#: directory, Byte Genome digest): the provenance file's stamp then, and what the gate opened.
-#: A block is loaded only from a panel found here at the same stamp (`_gated`).
-_GATED: dict[tuple[Path, str], tuple[tuple[int, int, int], OpenedPanel]] = {}
-_GATED_LOCK = threading.Lock()
+@dataclass(frozen=True)
+class BoundPanel:
+    """A panel gated under the inventory of its inputs it is read through (`bound_cpra_panel`):
+    a later reader binds the same inputs and holds the same gated inventory, so the panel it
+    reads is the one that was checked, never one a path names by then."""
+
+    inputs: PanelInputs
+    opened: OpenedPanel
+
+
+def bound_cpra_panel(
+    ld_dir: str | Path, ancestry: str, genome: GenomeIdentity | None
+) -> BoundPanel:
+    """The panel at ``ld_dir``/``ancestry``, its inputs captured (`scan_panel_inputs`) and
+    gated once under them (`open_cpra_panel`)."""
+    root = Path(ld_dir).resolve()
+    inputs = scan_panel_inputs(root, ancestry)
+    with bound_panel_inputs(inputs):
+        return BoundPanel(inputs, open_cpra_panel(root, ancestry, genome))
 
 
 def open_cpra_panel(
@@ -1112,22 +1141,28 @@ def open_cpra_panel(
     (`block_contract_problem`). The first fault is refused, by name. A panel without one is keyed
     on read (ADR 0111 §6): it is refused if any table of it is in the native format, before any
     file is hashed."""
-    ld_dir = Path(ld_dir).resolve()
-    root = ld_dir / ancestry
+    return open_cpra_panel_at(Path(ld_dir).resolve() / ancestry, ancestry, genome)
+
+
+def open_cpra_panel_at(
+    root: Path, ancestry: str, genome: GenomeIdentity | None
+) -> OpenedPanel:
+    """`open_cpra_panel` of the directory ``root``, its directory already resolved, opened as
+    ``ancestry``'s panel whatever ``root`` is named: a link's target, or a generator's staged
+    directory, is never read as an ancestry of its own name."""
+    target = root.resolve()
     provenance = cpra_panel_provenance(root)
     if provenance is None:
-        _refuse_unprovenanced_native_tables(ld_dir, ancestry)
-        files = panel_input_files(ld_dir, ancestry)
-        return OpenedPanel(root, _digest_of(root, files, _sha256_each(files)))
+        _refuse_unprovenanced_native_tables(root.parent, root.name)
+        files = panel_input_files(root.parent, root.name)
+        return OpenedPanel(root, ancestry, target, _digest_of(root, files, _sha256_each(files)))
     if provenance["ancestry"] != ancestry:
         raise CpraPanelError(
             f"{root}: {PROVENANCE_FILE} records ancestry {provenance['ancestry']!r}, and the "
             f"completion asked for {ancestry!r}: its LD is another population's"
         )
     require_panel_genome(provenance, genome, root)
-    assert genome is not None  # refused above otherwise
-    stamp = _provenance_stamp(root)
-    files = panel_input_files(ld_dir, ancestry)
+    files = panel_input_files(root.parent, root.name)
     declared = declared_files(provenance)
     _require_declared(root, files, declared)
     digests = _sha256_each(files)
@@ -1140,27 +1175,7 @@ def open_cpra_panel(
             )
     for name in provenance["blocks"]:
         _require_contract(root, name, provenance)
-    opened = OpenedPanel(root, _digest_of(root, files, digests), provenance)
-    with _GATED_LOCK:
-        _GATED[(root, genome.digest())] = (stamp, opened)
-    return opened
-
-
-def _provenance_stamp(root: Path) -> tuple[int, int, int]:
-    stat = (root / PROVENANCE_FILE).stat()
-    return stat.st_ino, stat.st_size, stat.st_mtime_ns
-
-
-def _gated(ancestry_dir: Path, genome: GenomeIdentity | None) -> OpenedPanel:
-    """The CPRA-native panel at ``ancestry_dir`` as the gate opened it for ``genome``, passing it
-    through the gate now if this process has not, or its provenance has changed since."""
-    root = ancestry_dir.resolve()
-    if genome is not None:
-        with _GATED_LOCK:
-            found = _GATED.get((root, genome.digest()))
-        if found is not None and found[0] == _provenance_stamp(root):
-            return found[1]
-    return open_cpra_panel(root.parent, root.name, genome)
+    return OpenedPanel(root, ancestry, target, _digest_of(root, files, digests), provenance)
 
 
 def _require_declared(root: Path, files: list[Path], declared: Mapping[str, Any]) -> None:
@@ -1242,7 +1257,15 @@ def _sidecar_names(sidecar: list[np.ndarray], keys: list[str]) -> bool:
     )
 
 
-def _from_npz(path: Path, read: Callable[[NpzFile], _T]) -> _T:
+def _from_npz(
+    path: Path, read: Callable[[NpzFile], _T], declared: FileRecord | None = None
+) -> _T:
+    """``read`` of the archive at ``path``: where its manifest's record is ``declared``, of the
+    bytes hashed as they are read (`_verified_bytes`), else streamed through the guarded reader
+    that keeps a bound panel's I/O errors distinct from an unreadable archive."""
+    if declared is not None:
+        with np.load(BytesIO(_verified_bytes(path, declared)), allow_pickle=False) as data:
+            return read(data)
     try:
         with panel_input_io(path), open(path, "rb", opener=panel_file_opener) as handle:
             reader = (
@@ -1259,27 +1282,67 @@ def _refuse_unprovenanced_native_tables(ld_dir: Path, ancestry: str) -> None:
     """Refuse a panel with no `cpra_panel.json` any of whose tables is in the CPRA-native format:
     read as a panel keyed on read, its blocks would be skipped and completed against nothing."""
     for table in panel_input_files(ld_dir, ancestry):
-        if table.suffix != ".tsv":
-            continue
-        with panel_input_io(table), open(table, encoding="utf-8", opener=panel_file_opener) as fh:
-            header = fh.readline().rstrip("\r\n").split("\t")
-        _refuse_unprovenanced_native_table(table, header)
+        if table.suffix == ".tsv":
+            _refuse_unprovenanced_native_table(table, _table_header(table))
 
 
-def _load_cpra_native(tsv_path: Path, genome: ReferenceSequence | None) -> LDBlock:
+def _table_header(table: Path) -> list[str]:
+    """A block table's column names: its first line, and nothing more of it read."""
+    with panel_input_io(table), open(table, encoding="utf-8", opener=panel_file_opener) as fh:
+        return fh.readline().rstrip("\r\n").split("\t")
+
+
+def _refuse_native_table(tsv_path: Path) -> None:
+    """Refuse a CPRA-native block, known from its table's header or its panel's manifest before
+    the table is parsed, to a caller that holds no inventory the gate verified: loaded without
+    one it would be unchecked, and skipped where its archive is missing (ADR 0114 §2)."""
+    if panel_input_exists(tsv_path.parent.parent / PROVENANCE_FILE):
+        raise CpraPanelError(
+            f"{tsv_path} is a block of a CPRA-native panel, and it loads only with the inventory "
+            "the gate verified (open_cpra_panel), which this caller does not hold: refused, "
+            "never skipped (ADR 0114)"
+        )
+    _refuse_unprovenanced_native_table(tsv_path, _table_header(tsv_path))
+
+
+def _verified_bytes(path: Path, declared: FileRecord) -> bytes:
+    """The bytes of ``path``, read once, refused unless their size and SHA-256 are the ones the
+    manifest the gate verified records: what a load parses is what was checked, whatever has
+    happened to the file since (spec §13.3)."""
+    with panel_input_io(path), open(path, "rb", opener=panel_file_opener) as handle:
+        data = handle.read()
+    digest = hashlib.sha256(data).hexdigest()
+    if (len(data), digest) != (declared["size"], declared["sha256"]):
+        raise CpraPanelError(
+            f"{path} is {len(data)} bytes of SHA-256 {digest}, where the manifest the gate "
+            f"verified records {declared['size']} bytes of {declared['sha256']}: it is not the "
+            "file the gate verified, so it is refused"
+        )
+    return data
+
+
+def _load_cpra_native(
+    tsv_path: Path, genome: ReferenceSequence | None, panel: OpenedPanel
+) -> LDBlock:
     """One block of a CPRA-native panel, read as written: its CPRAs, ALT frequencies and
-    ALT-signed LD, with no row flipped and none unplaced. It is loaded only from a panel the gate
-    has opened for ``genome`` (`_gated`), and held to the block its manifest declares again, so a
-    file broken since the gate is refused, never read."""
-    opened = _gated(tsv_path.parent.parent, genome)
-    assert opened.provenance is not None
+    ALT-signed LD, with no row flipped and none unplaced. It is loaded only from the inventory the
+    gate verified for ``genome``, its table from bytes hashed as they are read (`_verified_bytes`)
+    and its archive likewise when it is read (`load_ld_eigenvectors`), so a file replaced since
+    the gate is refused, never read."""
+    assert panel.provenance is not None
+    require_panel_genome(panel.provenance, genome, panel.root)
+    if tsv_path.parent.parent.resolve() != panel.target:
+        raise CpraPanelError(
+            f"{tsv_path} is not a block of the panel the gate opened at {panel.root} "
+            f"({panel.target}): it is refused"
+        )
     chrom = tsv_path.parent.name
     name = f"{chrom}/{tsv_path.stem}"
-    record = opened.provenance["blocks"].get(name)
+    record = panel.provenance["blocks"].get(name)
     if record is None:
         raise CpraPanelError(f"{tsv_path} is no block {PROVENANCE_FILE} records")
-    _require_contract(opened.root, name, opened.provenance)
-    keys, positions, eaf = _read_cpra_table(tsv_path, chrom)
+    text = _verified_bytes(tsv_path, record["files"][f"{name}.tsv"]).decode("utf-8")
+    keys, positions, eaf = _read_cpra_table(tsv_path, chrom, text)
     start_bp, end_bp = int(positions.min()), int(positions.max())
     _one_ploidy_zone(tsv_path, chrom, start_bp, end_bp)
     variants = [panel_key_variant(key, cpra=True) for key in keys]
@@ -1303,14 +1366,17 @@ def _load_cpra_native(tsv_path: Path, genome: ReferenceSequence | None) -> LDBlo
         unplaced_indels=dict.fromkeys(CPRA_INDEL_UNPLACED_REASONS, 0),
         unplaced_snvs=dict.fromkeys(CPRA_SNV_UNPLACED_REASONS, 0),
         oriented_eaf=eaf,
-        declared=(record, float(opened.provenance["rules"]["stored_variance"])),
+        declared=(record, float(panel.provenance["rules"]["stored_variance"])),
     )
 
 
-def _read_cpra_table(tsv_path: Path, chrom: str) -> tuple[list[str], np.ndarray, np.ndarray]:
+def _read_cpra_table(
+    tsv_path: Path, chrom: str, text: str | None = None
+) -> tuple[list[str], np.ndarray, np.ndarray]:
     """A CPRA-native block table's keys, positions and ALT frequencies, each row checked: its
-    key on the block's chromosome at its position, its frequency in [0, 1]."""
-    rows = _cpra_table_rows(tsv_path)
+    key on the block's chromosome at its position, its frequency in [0, 1]. ``text`` is the
+    table as already read, where the caller has verified its bytes."""
+    rows = _cpra_table_rows(tsv_path, text)
     keys = [row[0] for row in rows]
     positions = np.array([int(row[1]) for row in rows], dtype=np.int64)
     eaf = np.array([float(row[2]) for row in rows], dtype=np.float64)
@@ -1334,10 +1400,12 @@ def _misplaced_key(keys: list[str], positions: np.ndarray, chrom: str) -> str | 
     return None
 
 
-def _cpra_table_rows(tsv_path: Path) -> list[list[str]]:
+def _cpra_table_rows(tsv_path: Path, text: str | None = None) -> list[list[str]]:
     """A CPRA-native block table's rows, once its header and every row's width are its own."""
-    with panel_input_io(tsv_path), open(tsv_path, opener=panel_file_opener) as handle:
-        lines = handle.read().splitlines()
+    if text is None:
+        with panel_input_io(tsv_path), open(tsv_path, opener=panel_file_opener) as handle:
+            text = handle.read()
+    lines = text.splitlines()
     if not lines or tuple(lines[0].split("\t")) != TABLE_COLUMNS:
         raise CpraPanelError(f"{tsv_path}: a CPRA-native block's columns are {TABLE_COLUMNS}")
     rows = [line.split("\t") for line in lines[1:]]
@@ -1614,19 +1682,31 @@ class PanelIdentity:
     ancestry_dir: str
     given_id: str | None
     lineage: Mapping[str, Any] = field(default_factory=dict)
+    #: The inventory the gate verified, which the completion loads its blocks with
+    #: (`load_block`); None for an identity read back from a checkpoint.
+    opened: OpenedPanel | None = field(default=None, compare=False, repr=False)
 
     @classmethod
     def read(
         cls, source: PanelSource, *, genome: ReferenceSequence | None,
-        read_from: str | Path | None = None,
+        read_from: str | Path | None = None, gated: OpenedPanel | None = None,
     ) -> PanelIdentity:
         """The panel ``source`` names, read from ``read_from`` where that is the resolved
         path of the same directory (a resumed run's), through the one gate (`open_cpra_panel`),
-        which checks it before it hashes any file and computes its digest. The caller has
-        checked it has chromosomes (`check_panel_has_chromosomes`)."""
-        opened = open_cpra_panel(read_from or source.path, source.ancestry, genome)
+        which checks it before it hashes any file and computes its digest; or, where a caller
+        has gated it already (``gated``, a Hybrid Increment's preflight), that inventory, never
+        a second read of a path that may since name another panel. The caller has checked it has
+        chromosomes (`check_panel_has_chromosomes`)."""
+        opened = gated or open_cpra_panel(read_from or source.path, source.ancestry, genome)
+        if opened.ancestry != source.ancestry:
+            raise CpraPanelError(
+                f"{opened.root} was gated as {opened.ancestry!r}'s panel, and this completion "
+                f"reads {source.ancestry!r}'s"
+            )
+        if opened.provenance is not None:
+            require_panel_genome(opened.provenance, genome, opened.root)
         named = str(Path(source.path) / source.ancestry)
-        return cls(str(source.path), opened.digest, named, source.name, opened.lineage)
+        return cls(str(source.path), opened.digest, named, source.name, opened.lineage, opened)
 
     @property
     def panel_id(self) -> str:
@@ -1670,10 +1750,12 @@ def check_panel_has_chromosomes(ld_dir: str | Path, ancestry: str) -> None:
 
 
 def list_all_blocks(
-    ld_dir: str | Path, ancestry: str, chrom: str, *, genome: ReferenceSequence | None = None
+    ld_dir: str | Path, ancestry: str, chrom: str, *, genome: ReferenceSequence | None = None,
+    panel: OpenedPanel | None = None,
 ) -> list[LDBlock]:
     """Return every LD block for one chromosome, genome-wide (no region filter), keyed by CPRA
-    against `genome` when one is given (`load_block`).
+    against `genome` when one is given, a CPRA-native block from the inventory the gate verified
+    (``panel``; `load_block`).
 
     Used for `gwas`-coverage Dense completion, where the block set is the
     reference panel's entire block list rather than a per-analysis cis window.
@@ -1684,7 +1766,7 @@ def list_all_blocks(
 
     blocks: list[LDBlock] = []
     for tsv_path in chromosome_tables(ld_dir, ancestry, chrom):
-        block = load_block(tsv_path, genome=genome)
+        block = load_block(tsv_path, genome=genome, panel=panel)
         if block is not None:
             blocks.append(block)
     return blocks
@@ -1731,19 +1813,17 @@ class _GuardedNpzReader:
             return self._handle.tell()
 
 
-def _read_ld_npz(path: Path) -> tuple[np.ndarray, np.ndarray]:
-    try:
-        with panel_input_io(path), open(path, "rb", opener=panel_file_opener) as handle:
-            reader = (
-                handle if bound_panel_version() is None
-                else _GuardedNpzReader(handle, panel_input_size(path))
-            )
-            with np.load(reader) as data:
-                values: np.ndarray = data["values"].astype(np.float64)
-                vectors: np.ndarray = data["vectors"].astype(np.float64)
-    except _NpzIOError as exc:
-        raise unavailable_panel_input(path, exc.error) from exc.error
-    return values, vectors
+def _read_ld_npz(
+    path: Path, declared: FileRecord | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """A block archive's eigenvalues and eigenvectors (`_from_npz`)."""
+
+    def read(data: NpzFile) -> tuple[np.ndarray, np.ndarray]:
+        values: np.ndarray = data["values"].astype(np.float64)
+        vectors: np.ndarray = data["vectors"].astype(np.float64)
+        return values, vectors
+
+    return _from_npz(path, read, declared)
 
 
 def load_ld_eigenvectors(
@@ -1762,7 +1842,7 @@ def load_ld_eigenvectors(
     """
     if (path := block.ldeig_npz_path) is not None:
         try:
-            vals, vecs = _read_ld_npz(path)
+            vals, vecs = _read_ld_npz(path, _declared_archive(block))
             if block.declared is not None:
                 _require_declared_eigensystem(block, vals, vecs, thresh)
             cumvar = cumulative_variance(vals)
@@ -1790,6 +1870,15 @@ def load_ld_eigenvectors(
             )
 
     return _load_from_ld_matrix(block, thresh)
+
+
+def _declared_archive(block: LDBlock) -> FileRecord | None:
+    """The manifest's record of a CPRA-native block's archive, which its read is hashed
+    against; None for a block keyed on read."""
+    if block.declared is None:
+        return None
+    record, _stored_variance = block.declared
+    return record["files"][f"{block.block_id}.ldeig.npz"]
 
 
 def _require_declared_eigensystem(

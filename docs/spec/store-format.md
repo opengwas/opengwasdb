@@ -3311,9 +3311,16 @@ place a panel's digest (§12.1) is computed, for a completion, a Hybrid Incremen
   as recorded: a table of `n_variants` rows; a key sidecar equal to the one those rows' keys
   encode to; `vectors` of `n_variants` × `components`; and `values` whose first `components`
   hold the recorded `variance` of their mass, at least `rules.stored_variance` (each block's
-  `variance` and `rules.stored_variance` are required). A completion holds a block to the same
-  when it loads it, and refuses one whose requested truncation needs more components than it
-  stores (§13.1);
+  `variance` and `rules.stored_variance` are required). The gate holds a block to this declared
+  contract and no further: it does not re-derive the archive's content (an eigenpair order, say),
+  as the panel's digest, which a 0.4.0 recipe pins, changes with any rewrite of the manifest;
+- a block MUST be loaded only with the inventory the gate verified, its root resolved once and
+  its ancestry the one asked for, whatever a linked directory is named; a block table in this
+  format, known from its header or its panel's `cpra_panel.json` before it is parsed, MUST be
+  refused, never skipped, to a reader that holds none. Each file a load opens MUST be hashed as
+  it is read and refused unless its size and SHA-256 are the ones the verified manifest records,
+  so a file replaced after the gate is never read. A completion refuses a block whose requested
+  truncation needs more components than it stores (§13.1);
 - a block whose eigenvectors cannot be read when it is completed is refused, never skipped;
 - reads each row as written: its key is its CPRA, nothing is flipped or complemented, and every
   unplaced count in `provenance.completion.panel_indels` and `panel_snvs_unplaced` is 0, with
@@ -3329,7 +3336,9 @@ source's own floor where that is higher: 50 on the autosomes and X (a male's non
 counted once, its sex from every fileset's psam), 10 on Y and MT. A row's MAC is counted from its
 decoded calls, as the build's own filter counts it, never from a rounded frequency: a dosage count
 of 49.75 is below 50. It builds
-the panel in a staged directory of its own and publishes it whole.
+the panel in a staged directory of its own, opens it there through the gate, as the ancestry it
+is generated for, and publishes it whole only once the gate passes it; the digest it reports is
+the gate's.
 A block's LD is that of its standardised, PC-adjusted ALT dosages on its chromosome's samples,
 its eigensystem taken from their singular value decomposition: no r is rounded, masked or set to
 zero. It refuses a block that crosses a pseudoautosomal boundary.

@@ -56,18 +56,36 @@ panel is written (#526, Principles).
    be rewritten to match a broken archive): its table's rows, a key sidecar equal to the one its
    keys encode to, `components` eigenvectors of its rows, and components holding the recorded
    `variance` of the eigenvalue mass, at least `stored_variance`
-   (`cpra_panel.block_contract_problem`). The first fault is named. `load_block` loads a native
-   block only from a panel the gate has opened for its genome in this process (passing it through
-   the gate when it has not), and holds the block to the same contract again, as
-   `load_ld_eigenvectors` does its eigensystem; a block whose truncation needs more components
-   than it stores is refused. A block is read as written: no flip, no complement, no
+   (`cpra_panel.block_contract_problem`). The first fault is named. *Ruling (#535 brief 535c, 2 Dec
+   2026):* a manifest rewritten consistently to match damaged files (reordered eigenpairs, a
+   header-only archive) changes the panel digest, and the 0.4.0 recipes pin that digest
+   (opengwas/opengwasdb-stores#576); completion refuses a panel whose digest is not the pinned
+   one, so the gate does not re-derive an archive's content beyond the declared contract.
+   The gate returns the inventory it verified (`OpenedPanel`): the root, resolved once, the
+   ancestry asked for (a link to a directory of another name is still that ancestry's panel),
+   the directory it resolved to, the digest and the verified manifest. `load_block` loads a
+   native block only with that inventory, which every production caller passes (Dense's and
+   Ragged's planners and workers, `cpra_blocks`, the observed-view check); a native table,
+   known from its header or its panel's manifest before it is parsed, is refused to a caller
+   without one, never returned as no block. Each file a load opens, the table in `load_block`
+   and the archive in `load_ld_eigenvectors`, is hashed as it is read against the verified
+   manifest, so a file replaced after the gate, its manifest untouched, is refused; there is no
+   per-process cache of gate results. A block whose truncation needs more components than it
+   stores is refused. A Hybrid Increment's preflight binds the panel's inputs and gates it once
+   under them (`bound_cpra_panel`); its Dense Component reads under that same binding with that
+   inventory, so retargeting the caller's path between the two reads nothing else. A block is
+   read as written: no flip, no complement, no
    `no_reference`. A block whose eigenvectors cannot be read when it is completed is refused,
    never warned of and skipped. *Revised (2 Dec 2026, second review):* the loader had refused malformed panels
    case by case, and each review found a case it missed (a missing manifest with a missing archive
    skipped; a truncated archive or a replaced key sidecar accepted; Ragged reading nothing). One
    digest check covers every byte. *Revised (2 Dec 2026, third review):* a digest check alone let
    a manifest rewritten to hash a one-of-five-vector archive through, and three callers hashed a
-   panel before the gate ran.
+   panel before the gate ran. *Revised (2 Dec 2026, final review):* the gate's results were
+   cached per process by the manifest's stamp, so an archive swapped after the gate was read
+   unchecked, and a direct load of a native table whose manifest and archive were both gone
+   returned no block; the cache is gone, loads hash what they open, and a native load needs the
+   gate's inventory.
 3. **The join.** Dense and Ragged completion's union and source reads were already keyed by CPRA
    (Dense's `_source_rows_by_cpra` searches the Store's sorted CPRA sidecar; Ragged's
    `_block_source_keys` looks CPRAs up by key), so they take the panel's keys unchanged
@@ -104,8 +122,10 @@ panel is written (#526, Principles).
 
    It keeps the source's row order (a 0.4.0 Variant Table's), checks no allele (its sources are
    CPRA-keyed and signed for ALT on the genome it records), and builds the panel in a staged
-   group of its own (`store.open.staged_named_group`), published whole, so concurrent builds never
-   share a directory.
+   group of its own (`store.open.staged_named_group`), so concurrent builds never share a
+   directory, opens it there through the gate as the ancestry it generates (`open_cpra_panel_at`),
+   and publishes it whole only once the gate passes it: a panel the gate refuses is never left
+   at the destination.
    Blocks are inclusive at both ends, as the regions files and every earlier panel cut them; an
    endpoint two blocks share is ceded to the block that starts there (ADR 0072), as now.
 5. **The record.** A completion against a CPRA-native panel adds to `provenance.completion`
@@ -142,7 +162,7 @@ panel is written (#526, Principles).
   per-chromosome masks; a pre-0.3.0 Genotype Store cannot make a panel.
 - Opening a panel hashes every file once, as the #327 digest already did, and reads each native
   block's table, eigenvalues, key sidecar and the eigenvectors' header (not the vectors) to hold
-  it to its contract; a load reads them again. A panel keyed on read has each table's first line
+  it to its contract; a load hashes each file it opens again, from the bytes it parses. A panel keyed on read has each table's first line
   read before any file is hashed, to refuse a native table without its manifest.
 - A block keyed on read whose stored eigenvectors cannot reach the requested truncation is still
   warned of and completed with what it stores (`test_dense_completion`); a native block is

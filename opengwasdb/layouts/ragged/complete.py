@@ -56,6 +56,7 @@ from opengwasdb.completion.keys import SourceVariant, axis_series, source_record
 from opengwasdb.completion.ld_panel import (
     BlockPlacement,
     LDBlock,
+    OpenedPanel,
     PanelIdentity,
     PanelIndelReference,
     PanelPlacement,
@@ -172,6 +173,9 @@ class _BlockTask:
     #: Per Analysis, the variants at this block's end the next block owns.
     ceded: dict[int, frozenset[str]] = field(default_factory=dict)
     prepared_path: Path | None = None
+    #: The inventory the gate verified, which a block read in the worker loads with; a
+    #: prepared block was keyed with it in the planner.
+    panel: OpenedPanel | None = None
 
 
 @dataclass(frozen=True)
@@ -341,7 +345,7 @@ def _run_block(task: _BlockTask) -> checkpoint.BlockCompletionResult | None:
         outside=lambda analysis, positions: _outside(
             task, analysis, positions if regional is None else regional
         ),
-        prepared=prepared,
+        prepared=prepared, panel=task.panel,
     )
     if result is None:
         return None
@@ -449,13 +453,13 @@ def _start_completion(
     cpra = _cpra_run(checkpoint_dir, ld_dir, ancestry, genome, naming)
     (checkpoint_dir / "blocks").mkdir(parents=True)
     with (nullcontext() if cpra is None else bound_panel_inputs(cpra.panel)):
-        checkpoint.start_checkpoint(
+        identity = checkpoint.start_checkpoint(
             checkpoint_dir, build_params, panel, genome=genome, read_from=ld_dir
         )
         result = _run_completion(
             src, dst, ld_dir, ancestry=ancestry, cis_window_bp=cis_window_bp, options=options,
             checkpoint_dir=checkpoint_dir, impute_analysis_ids=impute_analysis_ids,
-            region_cap_bp=region_cap_bp, regions=resolved, cpra=cpra,
+            region_cap_bp=region_cap_bp, regions=resolved, cpra=cpra, opened=identity.opened,
         )
     shutil.rmtree(checkpoint_dir)
     return result
@@ -505,7 +509,7 @@ def _resume_checked(
             resume=bool(params.get("ld_panel_digest")),
         )
         with (nullcontext() if cpra is None else bound_panel_inputs(cpra.panel)):
-            checkpoint.require_same_panel(checkpoint_dir, params, genome=genome)
+            identity = checkpoint.require_same_panel(checkpoint_dir, params, genome=genome)
             return _run_completion(
                 src, Path(params["dest_path"]), ld_dir,
                 ancestry=params["ancestry"], cis_window_bp=params["cis_window_bp"],
@@ -515,6 +519,7 @@ def _resume_checked(
                 ),
                 checkpoint_dir=checkpoint_dir, impute_analysis_ids=impute_ids,
                 region_cap_bp=params.get("region_cap_bp"), regions=regions, cpra=cpra,
+                opened=identity.opened,
             )
 
 
@@ -612,6 +617,8 @@ class _BlockPlan:
     #: Per planned block's TSV, how the plan's read placed its rows (`BlockPlacement`).
     block_placement: dict[Path, BlockPlacement] = field(default_factory=dict)
     prepared_dir: Path | None = None
+    #: The inventory the gate verified, which every block is loaded with.
+    panel: OpenedPanel | None = None
 
     def ceded(self, block_id: str) -> dict[int, frozenset[str]]:
         """Per Analysis, the variants at ``block_id``'s end the next block owns.
@@ -948,6 +955,7 @@ def _region_panel_alids(
 def _plan_blocks(
     state: _SourceState, ld_dir: Path, ancestry: str, regions: dict[int, tuple[Region, ...]],
     genome: CompletionGenome | None, prepared_dir: Path | None, *, native: bool,
+    opened: OpenedPanel | None,
 ) -> _BlockPlan:
     """Phase 1: the LD blocks each imputable Analysis's regions overlap
     (`completion.regions`, issue #430), and the plan Phase 2 runs and Phase 3
@@ -966,13 +974,14 @@ def _plan_blocks(
     with reference as indels:
         found = region_blocks(
             regions, ld_dir, ancestry, genome=None if genome is None else genome.handle,
-            prepared_dir=prepared_dir, indel_reference=indels,
+            prepared_dir=prepared_dir, indel_reference=indels, panel=opened,
         )
         plan = _scan_block_maps(
             state, source, regions, found.blocks, ld_dir, ancestry, indels, native=native
         )
     plan.uncovered = tuple(r.region_id for r in found.uncovered)
     plan.prepared_dir = prepared_dir
+    plan.panel = opened
     print(_uncovered_line(plan.uncovered))
     print(f"New LD panel variants: {len(plan.new_alids):,}")
     print(f"LD blocks touched: {len(plan.block_to_tsv):,}")
@@ -1086,6 +1095,7 @@ def _run_pending_blocks(
                     prepared_path=None if plan.prepared_dir is None else prepared_block_path(
                         plan.prepared_dir, tsv_path
                     ),
+                    panel=plan.panel if plan.prepared_dir is None else None,
                 )
             )
 
@@ -1766,6 +1776,7 @@ def _run_completion(
     region_cap_bp: int | None,
     regions: dict[int, tuple[Region, ...]],
     cpra: _CpraRun | None,
+    opened: OpenedPanel | None,
 ) -> CompletionResult:
     """The shared core: block discovery, checkpointed LD-block completion and
     CSR assembly, encoding, metadata and manifest, sequenced inside the
@@ -1781,7 +1792,9 @@ def _run_completion(
     with OpenGWASDBStore.staging(dst, overwrite=True) as staged, guard:
         state = _read_source_state(src, impute_analysis_ids, cpra=cpra is not None)
         native = bool(checkpoint.checkpointed_panel(checkpoint_dir).lineage)
-        plan = _plan_blocks(state, ld_dir, ancestry, regions, genome, prepared, native=native)
+        plan = _plan_blocks(
+            state, ld_dir, ancestry, regions, genome, prepared, native=native, opened=opened,
+        )
         axis = _merged_axis(state, plan.new_alids)
         dbsnp = _write_variant_axis(staged.path, state, axis, None if cpra is None else cpra.naming)
         encode_plan = _encode_plan(src, ld_dir, ancestry, manifest, axis, state.n_analyses, plan)

@@ -215,8 +215,8 @@ def test_the_generated_panel_loads_with_no_row_flipped_or_unplaced(
 
     root, _made = generated
     with panel_genome_handle() as genome:
-        assert open_cpra_panel(root, "EUR", genome) is not None
-        (block,) = list_all_blocks(root, "EUR", "22", genome=genome)
+        opened = open_cpra_panel(root, "EUR", genome)
+        (block,) = list_all_blocks(root, "EUR", "22", genome=genome, panel=opened)
     assert block.n_ld_snps == 16
     assert not block.flipped.any()
     assert all(alid is not None for alid in block.alids)
@@ -269,6 +269,25 @@ def test_a_native_block_without_its_provenance_is_refused_not_read_as_legacy(
     (root / "EUR" / "cpra_panel.json").unlink()
     with panel_genome_handle() as genome, pytest.raises(CpraPanelError, match="cpra_panel.json"):
         list_all_blocks(root, "EUR", "22", genome=genome)
+
+
+def test_a_panel_named_through_a_link_to_another_name_loads_as_the_ancestry_asked_for(
+    generated: tuple[Path, GeneratedPanel], tmp_path: Path
+) -> None:
+    """`EUR` is a link to a directory named otherwise: the gate opens it as EUR, and its block
+    loads from the inventory the gate verified, never re-read as the target's own name."""
+    from opengwasdb.completion.ld_panel import list_all_blocks
+
+    copied = _copy(generated, tmp_path)
+    (copied / "EUR").rename(copied / "eur-hgdp-v2")
+    root = tmp_path / "linked"
+    root.mkdir()
+    (root / "EUR").symlink_to(copied / "eur-hgdp-v2", target_is_directory=True)
+    with panel_genome_handle() as genome:
+        opened = open_cpra_panel(root, "EUR", genome)
+        (block,) = list_all_blocks(root, "EUR", "22", genome=genome, panel=opened)
+    assert block.block_id == "22/20000000-20061000" and block.n_ld_snps == 16
+    assert (opened.root, opened.ancestry) == (root.resolve() / "EUR", "EUR")
 
 
 def _rewrite_archive(stem: Path, edit: Any) -> None:
@@ -426,36 +445,77 @@ def test_a_panel_is_refused_for_another_ancestry_than_its_own(
     assert "'EUR'" in str(refused.value) and "'AFR'" in str(refused.value)
 
 
-@pytest.mark.parametrize("fault", ["one_vector", "replaced_sidecar"])
+def _zero_vectors(stem: Path) -> None:
+    """The reviewer's swap: every eigenvector zeroed, of the declared shape, the eigenvalues
+    kept, so the archive holds to its block's declared contract."""
+    _rewrite_archive(stem, lambda a: a.update(vectors=np.zeros_like(a["vectors"])))
+
+
+#: Each archive broken in place after the gate, its manifest untouched.
+SWAPS = {
+    "one_vector": _one_vector,
+    "replaced_sidecar": lambda stem: _rewrite_archive(stem, _replace_sidecar),
+    "zeroed_vectors": _zero_vectors,
+}
+
+
+@pytest.mark.parametrize("fault", SWAPS)
 def test_a_block_broken_after_the_gate_is_refused_when_it_is_loaded(
     generated: tuple[Path, GeneratedPanel], tmp_path: Path, fault: str
 ) -> None:
-    """The panel passes the gate, then its block's archive is broken in place: the load holds
-    the block to its manifest's declared contract again, and refuses it."""
+    """The panel passes the gate, then its block's archive is replaced, the manifest untouched:
+    the load hashes the bytes it opens against the manifest the gate verified, and refuses them,
+    though a zeroed archive of the declared shape holds to the block's declared contract."""
     from opengwasdb.completion.ld_panel import list_all_blocks, load_ld_eigenvectors
 
     root = _copy(generated, tmp_path)
-    breaks, _declared, named = CONTRACT_FAULTS[fault]
     with panel_genome_handle() as genome:
-        assert open_cpra_panel(root, "EUR", genome) is not None
-        breaks(_stem(root))
+        opened = open_cpra_panel(root, "EUR", genome)
+        SWAPS[fault](_stem(root))
         with pytest.raises(CpraPanelError) as refused:
-            (block,) = list_all_blocks(root, "EUR", "22", genome=genome)
+            (block,) = list_all_blocks(root, "EUR", "22", genome=genome, panel=opened)
             load_ld_eigenvectors(block, 0.9)
-    assert named in str(refused.value)
+    assert "20000000-20061000.ldeig.npz" in str(refused.value)
+    assert "SHA-256" in str(refused.value)
 
 
-def test_a_block_loaded_directly_passes_the_gate_first(
+@pytest.mark.parametrize("fault", ["intact", "no_provenance", "no_provenance_no_archive"])
+def test_a_native_table_loads_only_with_the_inventory_the_gate_verified(
+    generated: tuple[Path, GeneratedPanel], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    """`load_block` is given a native table and no inventory from the gate: it is refused,
+    never returned as no block, and known from its header before the table is parsed."""
+    from opengwasdb.completion import ld_panel
+
+    root = _copy(generated, tmp_path)
+    if fault != "intact":
+        (root / "EUR" / "cpra_panel.json").unlink()
+    if fault == "no_provenance_no_archive":
+        _stem(root).with_suffix(".ldeig.npz").unlink()
+
+    def parsed(path: Path) -> None:
+        raise AssertionError(f"{path} was parsed before its header was read")
+
+    monkeypatch.setattr(ld_panel, "_read_block_tsv", parsed)
+    named = "the gate" if fault == "intact" else "cpra_panel.json"
+    with panel_genome_handle() as genome, pytest.raises(CpraPanelError, match=named):
+        ld_panel.load_block(_stem(root).with_suffix(".tsv"), genome=genome)
+
+
+def test_a_block_loaded_on_another_genome_than_its_inventory_s_is_refused(
     generated: tuple[Path, GeneratedPanel], tmp_path: Path
 ) -> None:
-    """`load_block` named a native table never opened by the gate, with another genome: the
+    """The inventory the gate verified on the panel's genome, a load keyed by another: the
     genome is refused, naming both, as the gate refuses it."""
     from opengwasdb.completion.ld_panel import PanelGenomeMismatch, load_block
 
     root = _copy(generated, tmp_path)
+    with panel_genome_handle() as genome:
+        opened = open_cpra_panel(root, "EUR", genome)
     other = panel_genome.with_base((testdata.panel().pgen,), "21", 1, "A", tmp_path / "g.bytes")
     with ByteGenome.open(other) as genome, pytest.raises(PanelGenomeMismatch) as refused:
-        load_block(_stem(root).with_suffix(".tsv"), genome=genome)
+        load_block(_stem(root).with_suffix(".tsv"), genome=genome, panel=opened)
     assert genome.digest() in str(refused.value)
 
 
@@ -488,13 +548,14 @@ def test_a_block_whose_eigenvectors_go_missing_is_refused_not_skipped(
 
     root = _copy(generated, tmp_path)
     with panel_genome_handle() as genome:
-        (block,) = list_all_blocks(root, "EUR", "22", genome=genome)
+        opened = open_cpra_panel(root, "EUR", genome)
+        (block,) = list_all_blocks(root, "EUR", "22", genome=genome, panel=opened)
     _without_vectors(_stem(root))
 
     def no_reader(_block: LDBlock, _keys: list[str | None]) -> tuple[list[int], ObservedReader]:
         raise AssertionError("the block's LD is read before any Analysis")
 
-    with pytest.raises(CpraPanelError, match="vectors"):
+    with pytest.raises(CpraPanelError, match=r"ldeig\.npz"):
         run_block(block.tsv_path, 0.9, 0.0, None, no_reader, prepared=block)
 
 
@@ -531,6 +592,22 @@ def test_a_build_never_touches_another_build_s_work(store: Path, tmp_path: Path)
     assert sorted(p.name for p in (root / "EUR").iterdir()) == ["22", "cpra_panel.json"]
     assert list(made.provenance["blocks"]) == ["22/20000000-20061000"]
     assert not [p for p in root.iterdir() if p.name.startswith(".EUR.tmp")]
+
+
+def test_a_panel_the_gate_refuses_is_never_published(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The generator gates the panel it staged before it publishes it: a block the gate refuses
+    (here its variance) leaves nothing at the destination, staged work included."""
+    from opengwasdb.completion import ld_panel
+
+    monkeypatch.setattr(
+        ld_panel, "block_contract_problem", lambda *_a, **_k: "records a variance it does not hold"
+    )
+    root = tmp_path / "panel"
+    with pytest.raises(CpraPanelError, match="records a variance it does not hold"):
+        _generate(store, root)
+    assert list(root.iterdir()) == []
 
 
 def test_a_store_before_0_3_0_is_refused_naming_its_format(store: Path) -> None:
