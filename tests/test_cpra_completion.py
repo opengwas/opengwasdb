@@ -1474,7 +1474,8 @@ def test_dense_resume_pins_the_consumed_dbsnp_arrays(
     )
     receipt_path.write_text(json.dumps(receipt))
     before = _checkpoint_bytes(checkpoint)
-    with pytest.raises(DbsnpError, match=f"dbSNP files changed: dbsnp/({MERGED_RSID}|provenance)"):
+    changed = rf"dbSNP files changed: dbsnp/{MERGED_RSID}, dbsnp/provenance\.json"
+    with pytest.raises(DbsnpError, match=changed):
         resume_dense_completion(checkpoint)
     assert _checkpoint_bytes(checkpoint) == before and _checkpoint_bytes(dst) == previous
 

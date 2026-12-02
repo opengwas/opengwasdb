@@ -87,8 +87,13 @@ class CpraSpliceReferences:
     def require_unchanged(self) -> None:
         """Refuse a reference that changed while the release was staged or proven."""
         for name, path in self.files.items():
-            if compute_file_sha256(path) != self.digests[name]:
+            if not name.startswith("dbsnp/") and compute_file_sha256(path) != self.digests[name]:
                 raise dbsnp.DbsnpError(f"{path}: {name} changed during the splice")
+        # The table's files: the receipt is checked again, not the bytes (#536).
+        now = dbsnp_input_digests(self.naming.table)
+        for name, digest in now.items():
+            if digest != self.digests[name]:
+                raise dbsnp.DbsnpError(f"{self.files[name]}: {name} changed during the splice")
 
 
 def open_splice_references(

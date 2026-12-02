@@ -246,7 +246,6 @@ from opengwasdb.variants.dbsnp_build import (
     BuildDbsnp,
     dbsnp_input_digests,
     dbsnp_input_identities,
-    dbsnp_input_identity,
 )
 from opengwasdb.variants.reference import iter_reference_alids, require_reference_version
 from opengwasdb.variants.routing import (
@@ -3991,9 +3990,13 @@ def _require_unchanged_inputs(params: Mapping[str, Any]) -> None:
     edited or a reference rewritten between the two runs would have the resumed
     phases finish a store the first run's measured values no longer describe.
     """
-    for name, identity in sorted(params.get("inputs", {}).items()):
-        current = (dbsnp_input_identity if name.startswith("dbsnp/") else input_identity)
-        if current(identity["path"]) != identity:
+    recorded = params.get("inputs", {})
+    # The table's files are identified by its receipt, checked once (#536), not hashed.
+    table = (dbsnp_input_identities(params["dbsnp"])
+             if any(name.startswith("dbsnp/") for name in recorded) else {})
+    for name, identity in sorted(recorded.items()):
+        current = table.get(name) if name.startswith("dbsnp/") else input_identity(identity["path"])
+        if current != identity:
             raise ValueError(
                 f"The checkpoint at {params['output_path']} was built from a different "
                 f"{name} ({identity['path']}), which has changed since. Resume it only "

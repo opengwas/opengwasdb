@@ -1,8 +1,10 @@
 """CPRA splice through the same Build and Completion entry points as the Registry."""
 
 import json
+import os
 import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 from ogquery.cpra_query import RsidAliasWarning
@@ -51,7 +53,37 @@ def _source_record(source: Path, reference: Path, dbsnp: Path, output: Path) -> 
 
 
 @pytest.fixture
-def completed_pair(tmp_path: Path) -> tuple[Path, Path, Path, list[str]]:
+def hashed_files(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every path any hashing owner is asked to hash while a test runs (#536): the dbSNP
+    table's data files must never appear, only its provenance."""
+    from opengwasdb.completion import naming
+    from opengwasdb.layouts.hybrid import build as hybrid_build
+    from opengwasdb.layouts.hybrid import checkpoint as hybrid_checkpoint
+    from opengwasdb.layouts.hybrid import splice_cpra
+    from opengwasdb.variants import dbsnp_build
+
+    seen: list[str] = []
+    for owner, name in (
+        (dbsnp_build, "compute_file_sha256"), (splice_cpra, "compute_file_sha256"),
+        (naming, "compute_file_sha256"), (hybrid_build, "input_identity"),
+        (hybrid_checkpoint, "input_identity"),
+    ):
+        real = getattr(owner, name, None)
+        if real is None:  # the owner no longer hashes at all
+            continue
+
+        def wrapped(path: str | Path, *args: object, _real: Any = real) -> object:
+            seen.append(str(path))
+            return _real(path, *args)
+
+        monkeypatch.setattr(owner, name, wrapped)
+    return seen
+
+
+@pytest.fixture
+def completed_pair(
+    tmp_path: Path, hashed_files: list[str],
+) -> tuple[Path, Path, Path, list[str]]:
     genome = primary_genome(tmp_path / "genome")
     dbsnp = dbsnp_writer_table(tmp_path / "dbsnp", genome)
     panel = write_panel(tmp_path / "ld-panel")
@@ -100,7 +132,7 @@ def completed_pair(tmp_path: Path) -> tuple[Path, Path, Path, list[str]]:
     increment = tmp_path / "increment"
     _cli("build-hybrid", str(inc_input), str(observed_inc), *build, "--release-id", "inc-observed",
          "--admission-record", str(tmp_path / "inc-admission"), "--increment-of", str(source),
-         "--source-record", str(record))
+         "--source-record", str(record), "--checkpoint")
     _cli("complete-hybrid", str(observed_inc), str(increment), *complete,
          "--release-id", "inc-complete", "--increment-of", str(source))
     return source, increment, record, reference
@@ -108,6 +140,7 @@ def completed_pair(tmp_path: Path) -> tuple[Path, Path, Path, list[str]]:
 
 def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
     completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
+    hashed_files: list[str],
 ) -> None:
     source, increment, record, references = completed_pair
     original = release_fingerprint(source), release_fingerprint(increment)
@@ -130,6 +163,13 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
         assert proof["added"]["new_alids_asked"] == 1
         assert receipt["validate"]["ok"]
     assert original == (release_fingerprint(source), release_fingerprint(increment))
+    # #536: the Increment build, its checkpoint, both completions, the full splice and its
+    # proof read the table through the recorded receipt: no data file is ever hashed.
+    table = Path(references[3])
+    assert hashed_files, "the spies saw the Byte Genome and the other inputs hashed"
+    assert {Path(p).name for p in hashed_files if Path(p).is_relative_to(table)} <= {
+        "provenance.json"
+    }, hashed_files
     release = open_release(destination)
     source_dropped = open_release(source).manifest.provenance["admission"]["dropped"]
     increment_dropped = open_release(increment).manifest.provenance["admission"]["dropped"]
@@ -151,6 +191,15 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
         kept = query.lookup(["1:100003:T:C"], ["base-0"])
         assert kept["z"].tolist() == held["z"].tolist()
         assert kept["eaf"].tolist() == held["eaf"].tolist()
+
+    payload = table / "snv_rsid.npy"
+    stat = payload.stat()
+    os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    for mode in (["--plan"], ["--prove-only"], []):
+        elsewhere = [*args[:2], str(tmp_path / "refused"), *args[3:]]
+        refused = CliRunner().invoke(app, [*elsewhere, *mode])
+        assert refused.exit_code == 1 and "snv_rsid.npy mtime_ns is" in refused.output, mode
+    os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
     _prove_refuses_tampering(args, increment, destination)
 
@@ -324,51 +373,3 @@ def _refuses_bad_membership_inputs(source: Path, references: list[str], destinat
     assert fault.exit_code == 1
     assert "cannot establish Admission counts for the kept Analyses" in fault.output
     assert not destination.exists()
-
-
-def test_a_splice_and_an_increment_build_hash_no_dbsnp_data_file_and_refuse_a_changed_one(
-    completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A table derived with `order_verified` is identified by what derivation recorded
-    (#536): its 19 GB are not read again, and a size or mtime that moved is refused."""
-    import os
-
-    from opengwasdb.layouts.hybrid import build as hybrid_build
-    from opengwasdb.layouts.hybrid import checkpoint as hybrid_checkpoint
-    from opengwasdb.variants import dbsnp, dbsnp_build
-
-    source, increment, record, references = completed_pair
-    table = Path(references[3])
-    assert dbsnp.ORDER_VERIFIED in json.loads((table / dbsnp.PROVENANCE).read_text())
-    hashed: list[str] = []
-
-    def spy(owner: object, name: str) -> None:
-        real = getattr(owner, name)
-
-        def wrapped(path: str | Path, *args: object) -> object:
-            hashed.append(str(path))
-            return real(path, *args)
-
-        monkeypatch.setattr(owner, name, wrapped)
-
-    spy(dbsnp_build, "compute_file_sha256")
-    spy(hybrid_build, "input_identity")
-    spy(hybrid_checkpoint, "input_identity")
-    splice = ["splice-release", str(source), str(tmp_path / "spliced"), "--add", str(increment),
-              *references, "--source-record", str(record)]
-    _cli(*splice, "--plan")
-    observed = tmp_path / "again.observed"
-    _cli("build-hybrid", str(tmp_path / "increment.tsv"), str(observed), *references,
-         "--variant-reference", str(tmp_path / "axis.tsv.gz"), "--store-id", "fixture",
-         "--release-id", "again", "--admission-record", str(tmp_path / "again-admission"),
-         "--increment-of", str(source), "--source-record", str(record), "--checkpoint")
-    inside = [p for p in hashed if Path(p).is_relative_to(table)]
-    assert hashed, "the spies saw the Byte Genome and the other inputs hashed"
-    assert {Path(p).name for p in inside} <= {dbsnp.PROVENANCE}, inside
-
-    payload = table / dbsnp.SNV_RSID
-    stat = payload.stat()
-    os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
-    refused = CliRunner().invoke(app, [*splice, "--plan"])
-    assert refused.exit_code == 1 and dbsnp.SNV_RSID in refused.output, refused.output

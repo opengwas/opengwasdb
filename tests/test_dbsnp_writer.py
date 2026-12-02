@@ -243,7 +243,7 @@ def test_resuming_hybrid_checks_table_bytes_before_adopting_the_stage(
     # The file's mtime moved (#536: the table is identified by size and mtime, and the
     # SHA-256 derivation recorded, not re-hashed).
     os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
-    with pytest.raises((ValueError, DbsnpError), match=rf"{SNV_RSID}.*(changed|mtime)"):
+    with pytest.raises((ValueError, DbsnpError), match=rf"{SNV_RSID} mtime_ns is"):
         hybrid.resume_hybrid_build(checkpoint)
     assert checkpoint.is_dir() and not target.exists()
 
@@ -256,7 +256,7 @@ def test_resuming_hybrid_checks_table_bytes_before_adopting_the_stage(
     receipt["outputs"][SNV_RSID]["sha256"] = hashlib.sha256(changed).hexdigest()
     receipt["outputs"][SNV_RSID]["mtime_ns"] = payload.stat().st_mtime_ns
     (copied / "provenance.json").write_text(json.dumps(receipt))
-    with pytest.raises((ValueError, DbsnpError), match="changed|differ"):
+    with pytest.raises(ValueError, match=r"different dbsnp/(provenance\.json|snv_rsid\.npy) "):
         hybrid.resume_hybrid_build(checkpoint)
     assert checkpoint.is_dir() and not target.exists()
 

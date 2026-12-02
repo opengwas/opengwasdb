@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,55 +28,52 @@ def dbsnp_input_paths(path: str | Path) -> dict[str, Path]:
     return {f"dbsnp/{name}": root / name for name in names}
 
 
-def dbsnp_input_identity(file: str | Path) -> dict[str, Any]:
-    """One table file's identity (path, size, mtime in ns, SHA-256), the shape a
-    checkpoint records an input in.
-
-    The SHA-256 is the one derivation recorded in the table's provenance, trusted while
-    the size and mtime stand (#536): a file whose size or mtime differs from the record
-    returns its real size and mtime beside the recorded digest, so a comparison with an
-    earlier identity fails. The provenance itself, and a table that records no
-    ``order_verified``, are hashed. Nothing here refuses; `dbsnp_input_digests` does.
-    """
-    path = Path(file)
-    stat = path.stat()
-    sha256 = None
-    if path.name != dbsnp.PROVENANCE:
-        provenance: Any = {}
-        recorded = None
-        try:
-            provenance = json.loads((path.parent / dbsnp.PROVENANCE).read_text())
-            recorded = provenance["outputs"][path.name]["sha256"]
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-        if isinstance(provenance, dict) and dbsnp.ORDER_VERIFIED in provenance and isinstance(
-            recorded, str
-        ):
-            sha256 = recorded
-    if sha256 is None:
-        sha256 = compute_file_sha256(path)
-    return {"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
-            "sha256": sha256}
-
-
 def dbsnp_input_identities(path: str | Path) -> dict[str, dict[str, Any]]:
-    """`dbsnp_input_identity` of each file in `dbsnp_input_paths`."""
-    return {name: dbsnp_input_identity(file) for name, file in dbsnp_input_paths(path).items()}
+    """Each consumed file's identity (path, size, mtime in ns, SHA-256), the shape a
+    checkpoint records an input in. The one place that reads the table's receipt or
+    hashes a consumed file (#536); completion, Hybrid and Increment checkpoints, their
+    resume and a splice all come here.
+
+    The provenance is read once. A table with ``order_verified`` has every file's size and
+    mtime compared with that same receipt, refusing and naming the file and what differs on
+    the first difference, and only then are the receipt's SHA-256s returned: the 19 GB are
+    not read. ``provenance.json`` itself is hashed from the bytes read. A table without
+    ``order_verified`` is hashed in full, with a warning."""
+    root = Path(path)
+    raw = (root / dbsnp.PROVENANCE).read_bytes()
+    provenance_stat = (root / dbsnp.PROVENANCE).stat()
+    try:
+        provenance = json.loads(raw)
+    except ValueError as exc:
+        raise dbsnp.UnreadableDbsnpRsids(f"{root}: no readable {dbsnp.PROVENANCE}: {exc}") from exc
+    verified = isinstance(provenance, dict) and dbsnp.ORDER_VERIFIED in provenance
+    if verified:
+        problems = dbsnp.receipt_problems(root, provenance, strict=True)
+        if problems:
+            raise dbsnp.receipt_refusal(root, problems)
+    else:
+        warnings.warn(
+            f"{root}: this dbSNP table records no order_verified, so every consumed file is "
+            "hashed in full. Derive it again with this engine (derive-dbsnp-rsids)",
+            stacklevel=2,
+        )
+    identities: dict[str, dict[str, Any]] = {}
+    for name, file in dbsnp_input_paths(root).items():
+        if file.name == dbsnp.PROVENANCE:
+            stat, sha256 = provenance_stat, hashlib.sha256(raw).hexdigest()
+        else:
+            stat = file.stat()
+            sha256 = (provenance["outputs"][file.name]["sha256"] if verified
+                      else compute_file_sha256(file))
+        identities[name] = {"path": str(file), "size": stat.st_size,
+                            "mtime_ns": stat.st_mtime_ns, "sha256": sha256}
+    return identities
 
 
 def dbsnp_input_digests(table: dbsnp.DbsnpRsids) -> dict[str, str]:
-    """The SHA-256 of each file the writer joins: the single owner of whether a checkpoint
-    hashes the table or trusts what derivation recorded (#536).
-
-    A table with ``order_verified`` has every file's size and mtime checked against the
-    record, refusing and naming the file on any difference, and its recorded digests
-    are returned; the 19 GB are not read. An older table is hashed in full."""
-    if table.verified:
-        table.check_recorded_files()
-    return {
-        name: str(identity["sha256"])
-        for name, identity in dbsnp_input_identities(table.path).items()
-    }
+    """The SHA-256 of each file the writer joins, by `dbsnp_input_identities`."""
+    return {name: str(identity["sha256"])
+            for name, identity in dbsnp_input_identities(table.path).items()}
 
 
 def _object(value: Any, label: str, path: Path) -> Mapping[str, Any]:

@@ -681,16 +681,20 @@ other. It replaces 0.3.0's harvest of the sources' names and its 24-byte string 
   table's order once (keys rising strictly, offsets non-falling, no rs0), then records in
   `provenance.json` each file's size, mtime in nanoseconds and SHA-256 (`outputs`) and
   `order_verified`, naming the engine version that scanned it. These fields are additive:
-  the table stays format version 2. On each open a reader MUST compare every recorded
-  file's size and mtime with the file's, and MUST refuse, naming the file, on any
-  difference; it skips the order scan, and a checkpoint (a completion's, a Hybrid
+  the table stays format version 2. A table with `order_verified` MUST carry `bytes`,
+  `mtime_ns` and `sha256` for every file in `outputs`, and is refused, naming the file and
+  the missing key, if one lacks any. On each open a reader MUST compare every recorded
+  file's size and mtime with the file's, using one comparison shared by every path (the
+  open, a checkpoint, a resume, a splice and its proof, `validate-reference`), and MUST
+  refuse, naming the file, on any difference; it skips the order scan, and a checkpoint (a completion's, a Hybrid
   build's) or a splice pins the recorded SHA-256s instead of hashing the files, still
   hashing `provenance.json`, so a different table at the same path differs. A table
   without `order_verified` (`cpra-rsids-v4`, derived before #536) opens, with a warning
   to derive it again, after the full order scan, and its files are hashed as before. A
   table without a readable `provenance.json` is refused. `opengwasdb validate-reference
-  --dbsnp DIR` re-hashes every file, compares size and mtime, and re-runs the order scan,
-  writing nothing; it exits 1 naming each problem.
+  --dbsnp DIR [--workers N]` re-hashes every file (`--workers` files at once, default 8),
+  compares size and mtime, and re-runs the order scan, writing nothing; a finding never
+  stops the others, and it exits 1 listing every one.
   **Residual risk:** an edit that preserves a file's size and mtime goes undetected by an
   open, a checkpoint or a splice until `validate-reference` runs, and a table copied
   without its mtimes is refused (copy with `cp -p`). A splice's receipt check

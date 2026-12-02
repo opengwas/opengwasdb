@@ -190,7 +190,7 @@ def test_cpra_splice_refuses_changed_naming_bytes_before_staging(
         stream.write(b"1:100004:CA:C\trs10,rs12\trs10\n")
     destination = tmp_path / "unwritten"
     # #536: the table is held to the size and mtime derivation recorded, on open.
-    with pytest.raises(SpliceError, match=r"disputes\.tsv\.gz size is .*changed after derivation"):
+    with pytest.raises(SpliceError, match=r"disputes\.tsv\.gz size is .*differs from the receipt"):
         splice_release(
             completed_hybrid, destination, drop=("extra",), byte_genome=study[0], dbsnp=table,
         )

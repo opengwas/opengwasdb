@@ -18,7 +18,7 @@ import pytest
 from ogquery.cpra import to_cpra
 from ogquery.genome import ByteGenome, write_byte_genome
 
-from opengwasdb.variants import dbsnp
+from opengwasdb.variants import dbsnp, dbsnp_build
 from opengwasdb.variants.dbsnp import (
     DbsnpRsids,
     MalformedDbsnpRecord,
@@ -776,6 +776,55 @@ def test_validate_reference_finds_a_planted_order_fault_a_forged_receipt_hides(
     _record_sha256(path, dbsnp.SNV_KEY)  # the hash now agrees; only the scan can tell
     DbsnpRsids(path)  # an open does not look: the scan was done at derivation
     assert any("does not rise strictly" in p for p in dbsnp.validate_reference(path))
+
+
+def test_validate_reference_reports_a_changed_mtime_and_an_order_fault_together(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path)
+    target = path / dbsnp.SNV_KEY
+    np.save(target, np.load(target)[::-1].copy())  # same size; the mtime moves with the write
+    _record_sha256(path, dbsnp.SNV_KEY)
+    recorded = json.loads((path / dbsnp.PROVENANCE).read_text())["outputs"][dbsnp.SNV_KEY]
+    assert target.stat().st_mtime_ns != recorded["mtime_ns"]
+    problems = dbsnp.validate_reference(path)
+    assert any(p.startswith(f"{dbsnp.SNV_KEY} mtime_ns is") for p in problems), problems
+    assert any("does not rise strictly" in p for p in problems), problems
+
+
+def test_the_digests_are_the_recorded_ones_only_while_the_receipt_the_files_are_held_to_agrees(
+    tmp_path: Path, vcf: Path, genome_path: Path
+) -> None:
+    """One check on every path: a receipt replaced after the open is read, and held to the
+    files, by the same call that returns its digests."""
+    path = _derived_table(tmp_path, vcf, genome_path)
+    table = DbsnpRsids(path)
+    digests = dbsnp_build.dbsnp_input_digests(table)
+    outputs = json.loads((path / dbsnp.PROVENANCE).read_text())["outputs"]
+    assert digests[f"dbsnp/{dbsnp.SNV_RSID}"] == outputs[dbsnp.SNV_RSID]["sha256"]
+    receipt = json.loads((path / dbsnp.PROVENANCE).read_text())
+    receipt["outputs"][dbsnp.SNV_RSID].update(
+        sha256="f" * 64, mtime_ns=receipt["outputs"][dbsnp.SNV_RSID]["mtime_ns"] + 1
+    )
+    (path / dbsnp.PROVENANCE).write_text(json.dumps(receipt))
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=rf"{dbsnp.SNV_RSID} mtime_ns is"):
+        dbsnp_build.dbsnp_input_digests(table)
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=rf"{dbsnp.SNV_RSID} mtime_ns is"):
+        dbsnp_build.dbsnp_input_identities(path)
+
+
+@pytest.mark.parametrize("key", ["bytes", "mtime_ns", "sha256"])
+@pytest.mark.parametrize("name", [dbsnp.NOT_FORMED, dbsnp.RESPELT, dbsnp.SNV_KEY])
+def test_a_verified_table_whose_receipt_lacks_a_key_for_any_file_is_refused(
+    tmp_path: Path, vcf: Path, genome_path: Path, name: str, key: str
+) -> None:
+    path = _derived_table(tmp_path, vcf, genome_path)
+    receipt = json.loads((path / dbsnp.PROVENANCE).read_text())
+    assert {"bytes", "mtime_ns", "sha256"} <= set(receipt["outputs"][name])
+    del receipt["outputs"][name][key]
+    (path / dbsnp.PROVENANCE).write_text(json.dumps(receipt))
+    with pytest.raises(dbsnp.UnreadableDbsnpRsids, match=rf"{name} .*{key}"):
+        DbsnpRsids(path)
 
 
 def test_the_cli_validate_reference_exits_one_naming_the_problem(

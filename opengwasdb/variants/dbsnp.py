@@ -803,13 +803,68 @@ class RsidLookup:
     disputed: npt.NDArray[np.bool_]
 
 
+#: Each key a verified table's receipt holds for every file, and its JSON type (#536).
+RECEIPT_KEYS: Final[tuple[tuple[str, type], ...]] = (("bytes", int), ("mtime_ns", int),
+                                                     ("sha256", str))
+
+
+def receipt_problems(root: Path, provenance: dict[str, Any], *, strict: bool) -> list[str]:
+    """How the files under ``root`` differ from the receipt in ``provenance["outputs"]``
+    (size and mtime in ns), the one comparison every path makes (#536).
+
+    ``strict`` (a table with ``order_verified``) also requires every file the reader
+    consumes to have a receipt, and every receipt to hold all of `RECEIPT_KEYS`; otherwise
+    a key a legacy receipt lacks is not compared. An edit that kept size and mtime is not
+    found here: `validate_reference` hashes."""
+    outputs = provenance.get("outputs")
+    if not isinstance(outputs, dict):
+        return [f"{PROVENANCE} records no outputs"]
+    names = {*outputs, *((*TABLE_DTYPES, DISPUTES) if strict else ())}
+    return [
+        problem for name in sorted(names)
+        for problem in _file_receipt_problems(root, name, outputs.get(name), strict)
+    ]
+
+
+def _file_receipt_problems(root: Path, name: str, entry: object, strict: bool) -> list[str]:
+    """How one file under ``root`` differs from its receipt ``entry``."""
+    if not isinstance(entry, dict):
+        return [f"{name} has no receipt"]
+    missing = [f"{name} receipt lacks {key}" for key, kind in RECEIPT_KEYS
+               if strict and type(entry.get(key)) is not kind]
+    return [*missing, *_stat_problems(root / name, name, entry)]
+
+
+def _stat_problems(file: Path, name: str, entry: dict[str, Any]) -> list[str]:
+    try:
+        stat = file.stat()
+    except OSError as exc:
+        return [f"{name} is unreadable: {exc}"]
+    return [
+        f"{name} {label} is {found}, derivation recorded {entry[key]}"
+        for label, key, found in (("size", "bytes", stat.st_size),
+                                  ("mtime_ns", "mtime_ns", stat.st_mtime_ns))
+        if key in entry and found != entry[key]
+    ]
+
+
+def receipt_refusal(root: Path, problems: list[str]) -> UnreadableDbsnpRsids:
+    """The refusal naming the first of ``problems`` from `receipt_problems`."""
+    return UnreadableDbsnpRsids(
+        f"{root}: {problems[0]}: the table differs from the receipt derivation recorded "
+        "(changed after derivation, copied without its mtimes, or an incomplete receipt). "
+        "Restore it, or derive the table again"
+    )
+
+
 class DbsnpRsids:
     """A derived CPRA → rsid table, memory-mapped read-only (`derive_dbsnp_rsids` writes it)."""
 
     def __init__(self, path: Path, *, recheck: bool = False) -> None:
         """Open the table. One derived with `order_verified` is trusted for its order once
         every file's recorded size and mtime match; an older one is scanned in full, with a
-        warning. ``recheck`` scans in full whatever the provenance says."""
+        warning. ``recheck`` scans in full whatever the provenance says, and leaves the
+        receipt to the caller (`validate_reference` reports it with every other finding)."""
         self.path = path
         try:
             self.provenance: dict[str, Any] = json.loads((path / PROVENANCE).read_text())
@@ -817,8 +872,10 @@ class DbsnpRsids:
             raise UnreadableDbsnpRsids(f"{path}: no readable {PROVENANCE}: {exc}") from exc
         self._check_format()
         self.verified = ORDER_VERIFIED in self.provenance
-        if self.verified:
-            self.check_recorded_files()  # before any file is read
+        if self.verified and not recheck:  # before any file is read
+            problems = receipt_problems(path, self.provenance, strict=True)
+            if problems:
+                raise receipt_refusal(path, problems)
         self.snv_key = self._load(SNV_KEY)
         self.snv_rsid = self._load(SNV_RSID)
         self.other_site = self._load(OTHER_SITE)
@@ -838,44 +895,6 @@ class DbsnpRsids:
         if recheck or not self.verified:
             self._check_order()
         self.disputes = self._read_disputes()
-
-    def recorded_outputs(self) -> dict[str, dict[str, Any]]:
-        """The size, mtime (ns) and SHA-256 derivation recorded for each file, refused
-        unless every file the reader consumes has all three (#536)."""
-        outputs = self.provenance.get("outputs")
-        if not isinstance(outputs, dict):
-            raise UnreadableDbsnpRsids(f"{self.path}: {PROVENANCE} records no outputs")
-        for name in (*TABLE_DTYPES, DISPUTES):
-            entry = outputs.get(name)
-            if (
-                not isinstance(entry, dict)
-                or not all(type(entry.get(key)) is int for key in ("bytes", "mtime_ns"))
-                or not isinstance(entry.get("sha256"), str)
-            ):
-                raise UnreadableDbsnpRsids(
-                    f"{self.path}: {PROVENANCE} records no size, mtime and SHA-256 for {name}"
-                )
-        return outputs
-
-    def check_recorded_files(self) -> None:
-        """Refuse, naming the file, any recorded file whose size or mtime is not the one
-        derivation recorded. An edit that kept both is not seen here: `validate-reference`
-        re-hashes (#536)."""
-        for name, entry in sorted(self.recorded_outputs().items()):
-            try:
-                stat = (self.path / name).stat()
-            except OSError as exc:
-                raise UnreadableDbsnpRsids(f"{self.path}: {name} is unreadable: {exc}") from exc
-            for label, found, recorded in (
-                ("size", stat.st_size, entry.get("bytes")),
-                ("mtime_ns", stat.st_mtime_ns, entry.get("mtime_ns")),
-            ):
-                if found != recorded:
-                    raise UnreadableDbsnpRsids(
-                        f"{self.path}: {name} {label} is {found}, derivation recorded "
-                        f"{recorded}: the file changed after derivation (or was copied "
-                        "without its mtime). Restore it, or derive the table again"
-                    )
 
     def _check_format(self) -> None:
         """Refuse a table of another format, or of a version other than the integer
@@ -1391,9 +1410,10 @@ def derive_dbsnp_rsids(
 def validate_reference(path: Path, *, workers: int = 8) -> list[str]:
     """Every problem found re-checking the table at ``path`` against its provenance (#536).
 
-    Re-hashes each recorded file, compares size and mtime, and re-runs the order scan the
-    open skips; it is what finds an edit that kept a file's size and mtime. It never
-    writes. A table that records no ``outputs`` is refused outright."""
+    Re-hashes each recorded file, compares size and mtime with the open's own comparison,
+    and re-runs the order scan the open skips; it is what finds an edit that kept a file's
+    size and mtime. A finding never stops the others. It never writes. A table that
+    records no ``outputs`` is refused outright."""
     try:
         provenance = json.loads((path / PROVENANCE).read_text())
     except (OSError, ValueError) as exc:
@@ -1401,14 +1421,8 @@ def validate_reference(path: Path, *, workers: int = 8) -> list[str]:
     outputs = provenance.get("outputs")
     if not isinstance(outputs, dict) or not outputs:
         return [f"{path}: {PROVENANCE} records no outputs to check"]
-    names = sorted(outputs)
-    with ThreadPoolExecutor(max_workers=workers) as pool:  # hashlib releases the GIL
-        sums = list(pool.map(lambda n: _hash_if_present(path / n), names))
-    problems = [
-        problem
-        for name, sha in zip(names, sums, strict=True)
-        for problem in _file_problems(path / name, outputs[name], sha)
-    ]
+    problems = receipt_problems(path, provenance, strict=ORDER_VERIFIED in provenance)
+    problems += _hash_problems(path, outputs, workers)
     if ORDER_VERIFIED not in provenance:
         problems.append(f"{PROVENANCE}: records no {ORDER_VERIFIED}; derive the table again")
     try:
@@ -1420,25 +1434,20 @@ def validate_reference(path: Path, *, workers: int = 8) -> list[str]:
     return problems
 
 
-def _file_problems(file: Path, entry: dict[str, Any], sha: str | None) -> list[str]:
-    """How ``file`` (its SHA-256 ``sha``, None if absent) differs from its receipt."""
-    if sha is None:
-        return [f"{file.name}: missing"]
-    stat = file.stat()
-    found: list[tuple[str, object, object]] = [
-        ("SHA-256", sha, entry.get("sha256")), ("size", stat.st_size, entry.get("bytes")),
-    ]
-    if "mtime_ns" in entry:
-        found.append(("mtime_ns", stat.st_mtime_ns, entry["mtime_ns"]))
-    return [
-        f"{file.name}: {label} {value}, derivation recorded {recorded}"
-        for label, value, recorded in found if value != recorded
-    ]
+def _hash_problems(path: Path, outputs: dict[str, Any], workers: int) -> list[str]:
+    """Each present file whose SHA-256 is not the one its receipt records."""
+    names = [n for n in sorted(outputs) if (path / n).is_file()]
+    with ThreadPoolExecutor(max_workers=workers) as pool:  # hashlib releases the GIL
+        sums = list(pool.map(lambda n: _sha256(path / n), names))
+    found = []
+    for name, sha in zip(names, sums, strict=True):
+        recorded = outputs[name].get("sha256") if isinstance(outputs[name], dict) else None
+        if sha != recorded:
+            found.append(f"{name}: SHA-256 {sha}, derivation recorded {recorded}")
+    return found
 
 
-def _hash_if_present(file: Path) -> str | None:
-    if not file.exists():
-        return None
+def _sha256(file: Path) -> str:
     sha = hashlib.sha256()
     with file.open("rb") as stream:
         while chunk := stream.read(1 << 24):
