@@ -484,7 +484,12 @@ def write_variant_reference(
     # the file is called, so its digest identifies it.
     with out.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
         gz.write(header.encode("utf-8"))
-        gz.write("".join(encode(alid) for alid in ordered).encode("utf-8"))
+        for batch in itertools.batched(ordered, _ROW_BATCH):
+            gz.write("".join(map(encode, batch)).encode("utf-8"))
+
+
+#: Rows encoded and compressed at a time: a whole-genome axis is never one string.
+_ROW_BATCH = 100_000
 
 
 def _require_writable(
