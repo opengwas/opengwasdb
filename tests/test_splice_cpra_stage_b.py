@@ -187,7 +187,7 @@ def test_cpra_splice_refuses_changed_naming_bytes_before_staging(
     table = tmp_path / "dbsnp" / "table"
     disputes = table / "disputes.tsv.gz"
     with gzip.open(disputes, "ab") as stream:
-        stream.write(b"1:100004:CA:C\t10;12\n")
+        stream.write(b"1:100004:CA:C\trs10,rs12\trs10\n")
     destination = tmp_path / "unwritten"
     with pytest.raises(SpliceError, match="SHA-256 differs from the dbSNP resource receipt"):
         splice_release(

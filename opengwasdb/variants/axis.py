@@ -210,9 +210,11 @@ def write_variant_axis(
         return None
     if series != CPRA_AXIS:
         raise ValueError("dbSNP rsids require a 0.4.0 Variant Axis")
-    names, disputed = dbsnp.lookup(keys)
-    _write_axis_files(store, variants, keys, rsid_by_alid, source_alids, series, dbsnp_rsids=names)
-    return dbsnp.write_indexes(store, names, disputed)
+    names = dbsnp.lookup(keys)
+    _write_axis_files(
+        store, variants, keys, rsid_by_alid, source_alids, series, dbsnp_rsids=names.rsids
+    )
+    return dbsnp.write_indexes(store, names)
 
 
 def _write_axis_files(
