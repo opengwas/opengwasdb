@@ -85,30 +85,35 @@ def _require_source_identity(
                 f"but source provenance.dbsnp names {recorded!r}"
             )
 
-    _require_source_version(source, identity, path)
-    for field in ("build", "reference", "table"):
+    for field in ("build", "reference"):
         if source.get(field) != identity[field]:
             raise dbsnp.DbsnpError(
                 f"{path}: the dbSNP table's {field} is {identity[field]!r}, "
                 f"but source provenance.dbsnp names {source.get(field)!r}"
             )
-
-
-def _require_source_version(
-    source: Mapping[str, Any], identity: Mapping[str, Any], path: Path
-) -> None:
-    """Refuse a table of another format version than the one the source Store was named
-    from: version 1 withheld a disputed CPRA and version 2 names it, so a completion,
-    increment or splice across them would name one release by two rules (ADR 0110 §1)."""
     table = source.get("table")
-    recorded = table.get("format_version", "none") if isinstance(table, Mapping) else "none"
-    supplied = identity["table"]["format_version"]
-    if type(recorded) is not int or recorded != supplied:
+    if not _same_table(table, identity["table"]):
+        found = "none"
+        if isinstance(table, Mapping) and "format_version" in table:
+            found = repr(table["format_version"])
         raise dbsnp.DbsnpError(
-            f"{path}: the dbSNP table is format_version {supplied}, but the source Store was "
-            f"named from format_version {recorded} (provenance.dbsnp.table). Rebuild the "
-            "source against this table, or name it with a table of its own version"
+            f"{path}: the dbSNP table is format_version {identity['table']['format_version']}, "
+            f"but the source Store was named from format_version {found} "
+            f"(provenance.dbsnp.table {table!r}; this table {identity['table']!r}). Version 1 "
+            "withheld a disputed CPRA and version 2 names it (ADR 0110 §1): rebuild the "
+            "source against this table, or name it with a table of its own"
         )
+
+
+def _same_table(recorded: Any, supplied: Mapping[str, Any]) -> bool:
+    """Whether the source recorded exactly this table: its format, its sequence digest and
+    its format version, which must be a JSON integer (``true`` and ``2.0`` compare equal to
+    1 and 2 in Python, and are not versions)."""
+    return (
+        isinstance(recorded, Mapping)
+        and type(recorded.get("format_version")) is int
+        and dict(recorded) == dict(supplied)
+    )
 
 
 class AxisNames(NamedTuple):

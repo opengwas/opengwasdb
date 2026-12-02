@@ -286,8 +286,11 @@ def _dbsnp_build(build: str) -> Any:
                             "format_version 1"),
         (_table_version(None), "format_version 2, but the source Store was named from "
                                "format_version none"),
+        # Equal to 2 in Python, and not a JSON integer: not a version.
+        (_table_version(2.0), "format_version 2, but the source Store was named from "
+                              "format_version 2.0"),
     ],
-    ids=["build", "version-1", "no-version"],
+    ids=["build", "version-1", "no-version", "version-2.0"],
 )
 def test_completion_dbsnp_admission_refuses_changed_build_metadata(
     inputs: tuple[Path, Path, Path, Path], named_source: Path, entry: str, edit: Any,
@@ -303,7 +306,7 @@ def test_completion_dbsnp_admission_refuses_changed_build_metadata(
     digest = source["reference_sequence"]["digest"]
     changed = json.loads(json.dumps(source))
     edit(changed)
-    assert changed != source
+    assert json.dumps(changed) != json.dumps(source)  # as JSON: 2.0 == 2 in Python
 
     recorded = StoreManifest.from_dict(_manifest(named_source))
 
