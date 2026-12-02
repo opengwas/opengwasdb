@@ -22,6 +22,7 @@ from opengwasdb.variants.reference import (
     convert_variant_reference,
     iter_reference_alids,
     read_variant_reference,
+    write_variant_reference,
 )
 from tests.cpra_genome import write_genome
 
@@ -154,6 +155,15 @@ def test_a_version_1_reference_converts_to_a_version_2_list_that_reads_back(
     assert report.refused == {"allele_not_reference": 1, "contig_not_held": 1, "ref_mismatch": 1}
     assert report.per_chromosome == {"1": 3}
     assert source.read_text().startswith(REFERENCE_FIRST_MARKER)  # the input is untouched
+    # The same keys give the same bytes under another name and directory: the gzip header
+    # carries neither the file's name nor a time.
+    again = convert_variant_reference(source, tmp_path / "other" / "x.gz", byte_genome=_genome)
+    assert again.output.read_bytes() == out.read_bytes()
+    first, second = tmp_path / "a.gz", tmp_path / "b" / "c.gz"
+    for target in (first, second):
+        write_variant_reference(target, reference.alids, {}, reoriented=(), cpras=True,
+                                plain_list=True)
+    assert first.read_bytes() == second.read_bytes()
 
 
 def test_a_merge_and_each_refusal_is_listed_never_lost(tmp_path: Path) -> None:

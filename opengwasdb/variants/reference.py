@@ -511,9 +511,11 @@ def _write_plain_list(
     _require_cpra_artifact(out, cpras_, {})
     ordered = list(_in_windowed_order(cpras_, window_size_bp(window_size_mb)))
     out.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(out, "wt", encoding="utf-8") as handle:
-        handle.write(CPRA_MARKER)
-        handle.writelines(f"{cpra}\n" for cpra in ordered)
+    # No filename and mtime 0 in the gzip header: the same keys give the same bytes, whatever
+    # the file is called, so its digest identifies it.
+    with out.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+        gz.write(CPRA_MARKER.encode("utf-8"))
+        gz.write("".join(f"{cpra}\n" for cpra in ordered).encode("utf-8"))
 
 
 @dataclass(frozen=True, slots=True)
