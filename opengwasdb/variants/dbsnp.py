@@ -1086,11 +1086,16 @@ class DbsnpRsids:
         the table names by it, and of each CPRA `disputes.tsv.gz` lists it at: a name dropped
         at a disputed CPRA is still dbSNP's for it (ADR 0110 §1). An rsid the table places
         nowhere has none. The table is keyed by CPRA, so this reads every rsid it holds
-        once (`_rows_naming`): ask for every rsid wanted in one call."""
-        wanted = np.unique(np.fromiter(rsids, dtype=np.int64)).astype(RSID_DTYPE)
-        found: dict[int, set[Placement]] = {int(rsid): set() for rsid in wanted.tolist()}
+        once (`_rows_naming`): ask for every rsid wanted in one call. An rsid outside the
+        table's `RSID_DTYPE` range is in no table, and has none: it is never narrowed onto
+        another rsid."""
+        asked = {int(rsid) for rsid in rsids}
+        found: dict[int, set[Placement]] = {rsid: set() for rsid in asked}
+        wanted = np.array(
+            sorted(rsid for rsid in asked if 0 < rsid <= RSID_MAX), dtype=RSID_DTYPE
+        )
         if not len(wanted):
-            return {}
+            return {rsid: frozenset() for rsid in found}
         rows = _rows_naming(self.snv_rsid, wanted)
         keys = np.asarray(self.snv_key[rows])
         _add_placements(

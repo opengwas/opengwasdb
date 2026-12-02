@@ -1054,6 +1054,10 @@ PLACED = {
     70: set(),  # its record is on a contig that is not primary
     99999: set(),  # never in the VCF
     1200: set(),  # merged into rs99999, which names nothing, so the table keeps no merge
+    # Wider than the table's uint32 rsids: in no table, never read as the rs10 or rs0
+    # they would wrap to (#543 review).
+    2**32 + 10: set(),
+    2**33: set(),
 }
 
 
@@ -1084,9 +1088,10 @@ def test_the_nearest_placement_follows_a_merge_and_says_where_none_is_on_the_con
     )
     assert table.merged_into([100, 1200]) == {100: 11}
     asked = [(21, "1", 12), (21, "1", 4), (100, "1", 10), (80, "1", 2), (80, "2", 9),
-             (1200, "1", 4), (99999, "1", 4), (25, "1", 1)]
+             (1200, "1", 4), (99999, "1", 4), (25, "1", 1), (11, "1", 4), (2**32 + 11, "1", 4)]
     near = table.nearest_placements(
         [r for r, _, _ in asked], [c for _, c, _ in asked], [p for _, _, p in asked]
     )
-    assert near.held.tolist() == [True, True, True, True, True, False, False, True]
-    assert near.distance.tolist() == [3, 0, 6, -1, 7, -1, -1, 14]
+    # rs11 names 1:4:C:T; 2**32 + 11, which a uint32 would read as 11, is in no table.
+    assert near.held.tolist() == [True, True, True, True, True, False, False, True, True, False]
+    assert near.distance.tolist() == [3, 0, 6, -1, 7, -1, -1, 14, 0, -1]
