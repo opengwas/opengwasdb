@@ -494,5 +494,6 @@ def test_a_block_s_malformed_quantisation_is_refused_at_the_gate(
     (block,) = document["cpra_panel"]["blocks"].values()
     block["quantisation"] = quantisation
     path.write_text(json.dumps(document))
-    with ByteGenome.open(built["genome"]) as genome, pytest.raises(CpraPanelError, match="quantisation"):
-        open_cpra_panel(root, "EUR", genome)
+    with ByteGenome.open(built["genome"]) as genome:
+        with pytest.raises(CpraPanelError, match="quantisation"):
+            open_cpra_panel(root, "EUR", genome)
