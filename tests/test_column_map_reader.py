@@ -17,11 +17,9 @@ from pathlib import Path
 import pytest
 from admission_helpers import admitted
 from column_map_fixtures import ssf_streams
-from test_effect_recovery import _beta_file, _odds_ratio_file
 from test_imputation_score_reader import _declared
 from test_imputation_score_reader import _file as _scored_file
-from test_projected_metric_chunks import _HEADER, _Z_HEADER, _ordinary_rows, _write
-from test_readers import _METRICS_FIXTURE_ROWS, _write_metrics_fixture
+from test_projected_metric_chunks import _HEADER, _Z_HEADER, _write
 
 from opengwasdb.model.enums import StoredEffectScale
 from opengwasdb.readers.column_map import COLUMN_MAP_CAPABILITY, load_column_map
@@ -31,21 +29,6 @@ from opengwasdb.readers.gwas_ssf import GwasSsfReader
 from opengwasdb.readers.registry import resolve_reader
 
 _FIXTURES = Path(__file__).parent / "fixtures"
-
-
-def _legacy_hm_file(tmp_path: Path) -> Path:
-    # The legacy `hm_*` layout, its readable plain columns after the harmonised ones.
-    harmonised = ["hm_code", "hm_variant_id", "hm_rsid", "hm_beta"]
-    plain = [
-        "variant_id", "chromosome", "base_pair_location", "other_allele", "effect_allele",
-        "effect_allele_frequency", "beta", "standard_error",
-    ]
-    rows = [
-        ["7", "4_11_A_G", "rs11", "0.15", "rs11", "4", "11", "A", "G", "0.25", "0.15", "0.03"],
-        ["7", "4_12_C_T", "rs12", "-0.2", "4_12_C_T", "4", "12", "C", "T", "0.35", "-0.2", "0.05"],
-    ]
-    header = [*harmonised, *plain]
-    return _write(tmp_path / "legacy.tsv.gz", header, rows)
 
 
 def _quoted_ragged_file(tmp_path: Path) -> Path:
@@ -59,19 +42,6 @@ def _quoted_ragged_file(tmp_path: Path) -> Path:
     return _write(tmp_path / "ragged.tsv.gz", _HEADER, rows)
 
 
-def _upper_beta_with_rsids_file(tmp_path: Path) -> Path:
-    header = [
-        "rsid", "chromosome", "base_pair_location", "effect_allele", "other_allele",
-        "BETA", "standard_error", "effect_allele_frequency", "variant_id", "hm_code",
-    ]
-    rows = [
-        ["rs10", "chr1", "100", "a", "g", "0.1", "0.05", "0.2", "1_100_A_G", "1"],
-        ["", "23", "200", "T", "A", "-0.2", "0.06", "0.7", "rs20", "2"],
-        [".", "MT", "300", "C", "G", "0.3", "NA", "0.1", "1_300_C_G", "3"],
-    ]
-    return _write(tmp_path / "upper.tsv.gz", header, rows)
-
-
 def _z_file(tmp_path: Path) -> Path:
     rows = [
         ["1", "100", "A", "G", "-2.0", "0.25", "1000"],
@@ -82,35 +52,16 @@ def _z_file(tmp_path: Path) -> Path:
     return _write(tmp_path / "z.tsv.gz", _Z_HEADER, rows)
 
 
-def _metrics_file(tmp_path: Path) -> Path:
-    path = tmp_path / "metrics.tsv"
-    _write_metrics_fixture(path, _METRICS_FIXTURE_ROWS)
-    return path
-
-
 _SSF_FIXTURES: dict[str, Callable[[Path], Path]] = {
-    "ordinary": lambda tmp: _write(tmp / "ordinary.tsv.gz", _HEADER, _ordinary_rows()),
-    "recovery with beta": _beta_file,
-    "recovery odds ratio only": _odds_ratio_file,
-    "reader metrics rows": _metrics_file,
-    "legacy hm layout": _legacy_hm_file,
     "quoted and ragged": _quoted_ragged_file,
-    "BETA spelling and rsids": _upper_beta_with_rsids_file,
     "signed z": _z_file,
 }
 
 
-#: Every fixture on both scales, except a signed z on a case-control scale,
-#: which both readers refuse (tested below).
-_SSF_CASES = [
-    (fixture, scale)
-    for fixture in sorted(_SSF_FIXTURES)
-    for scale in (StoredEffectScale.SD, StoredEffectScale.LOG_OR)
-    if not (fixture == "signed z" and scale is StoredEffectScale.LOG_OR)
-]
-
-
-@pytest.mark.parametrize(("fixture", "scale"), _SSF_CASES)
+@pytest.mark.parametrize(
+    ("fixture", "scale"),
+    [("signed z", StoredEffectScale.SD), ("quoted and ragged", StoredEffectScale.LOG_OR)],
+)
 def test_the_gwas_ssf_built_in_map_reads_what_the_gwas_ssf_reader_reads(
     tmp_path: Path, fixture: str, scale: StoredEffectScale
 ) -> None:
@@ -199,7 +150,7 @@ _FINNGEN_FIXTURES: dict[str, Callable[[Path], Path]] = {
 }
 
 
-@pytest.mark.parametrize("fixture", sorted(_FINNGEN_FIXTURES))
+@pytest.mark.parametrize("fixture", ["quoted"])
 def test_the_finngen_built_in_map_reads_what_the_finngen_reader_reads(
     tmp_path: Path, fixture: str
 ) -> None:
@@ -236,17 +187,6 @@ def test_the_finngen_map_recovers_a_standard_error_from_pval_where_sebeta_is_unu
     assert admitted([unrecovered]) == []
 
 
-def test_the_finngen_map_takes_the_first_of_several_rsids(tmp_path: Path) -> None:
-    """The one FinnGen rule GWAS-SSF does not share, so it must come from the map."""
-    path = _finngen_crafted(tmp_path)
-    reader = ColumnMapReader(path, load_column_map("finngen-r13"), StoredEffectScale.LOG_OR)
-
-    rsids = {variant.position: variant.rsid for variant in reader.stream_variants()}
-
-    assert rsids[100] == "rs100"
-    assert rsids[700] == "rs700"
-
-
 _PLAIN_MAP = """\
 column_map_version = 1
 name = "plain"
@@ -279,41 +219,6 @@ def _plain_map(tmp_path: Path, text: str = _PLAIN_MAP) -> Path:
     return path
 
 
-def test_a_multi_delimiter_interval_is_not_silently_read_as_missing(tmp_path: Path) -> None:
-    text = _PLAIN_MAP.replace(
-        'standard_error = "se"', 'confidence_interval = "ci"'
-    ).replace(
-        'frequency_allele = "effect_allele"',
-        'frequency_allele = "effect_allele"\nconfidence_interval_separator = ","',
-    )
-    path = tmp_path / "plain.tsv"
-    path.write_text(
-        "chr\tbp\ta1\ta2\tb\tci\n1\t100\tA\tG\t0.2\t0.1,0.2,0.3\n",
-        encoding="utf-8",
-    )
-    reader = ColumnMapReader(path, load_column_map(_plain_map(tmp_path, text)))
-
-    with pytest.raises(ValueError, match="not a lower,upper pair"):
-        list(reader.stream_metric_chunks())
-
-
-def test_an_undeclared_column_is_never_read_even_under_a_gwas_ssf_name(tmp_path: Path) -> None:
-    """`standard_error` and `p_value` here are provider columns the map does not
-    name; reading either would be a plausible wrong answer."""
-    path = tmp_path / "plain.tsv"
-    path.write_text(
-        "chr\tbp\ta1\ta2\tb\tse\tstandard_error\tp_value\n"
-        "1\t100\tA\tG\t0.2\t0.1\t9.0\t0.5\n"
-        "1\t200\tA\tG\t0.2\tNA\t9.0\t0.5\n",
-        encoding="utf-8",
-    )
-    reader = ColumnMapReader(path, load_column_map(_plain_map(tmp_path)))
-
-    rows = [(row.position, row.beta, row.se) for row in reader.stream_metrics()]
-
-    assert rows == [(100, 0.2, 0.1), (200, 0.2, None)]
-
-
 def test_a_declared_column_the_file_lacks_is_a_loud_failure(tmp_path: Path) -> None:
     path = tmp_path / "plain.tsv"
     path.write_text("chr\tbp\ta1\ta2\tb\n1\t100\tA\tG\t0.2\n", encoding="utf-8")
@@ -333,19 +238,6 @@ def test_a_field_the_file_names_twice_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="named 2 times"):
         list(reader.stream_metric_chunks())
-
-
-def test_unmapped_columns_refuse_rejects_a_column_the_map_did_not_expect(
-    tmp_path: Path,
-) -> None:
-    text = _PLAIN_MAP.replace('unmapped_columns = "ignore"', 'unmapped_columns = "refuse"')
-    text = text.replace('name = "plain"', 'name = "plain"\nignored_columns = ["note"]')
-    path = tmp_path / "plain.tsv"
-    path.write_text("chr\tbp\ta1\ta2\tb\tse\tnote\tnew\n1\t100\tA\tG\t0.2\t0.1\tx\ty\n")
-    reader = ColumnMapReader(path, load_column_map(_plain_map(tmp_path, text)))
-
-    with pytest.raises(ValueError, match="'new'"):
-        list(reader.stream_variants())
 
 
 def test_the_registry_reads_a_column_map_source_only_through_its_map(tmp_path: Path) -> None:

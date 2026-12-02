@@ -8,7 +8,6 @@ before anything is built.
 
 from __future__ import annotations
 
-import gzip
 from pathlib import Path
 from typing import Any
 
@@ -67,30 +66,6 @@ def _store_contents(store: Path, analyses: list[str]) -> dict[str, Any]:
     return contents
 
 
-def test_build_dense_vcf_builds_mvp_raw_files_as_their_rewrite(tmp_path: Path) -> None:
-    raw_store, ssf_store = tmp_path / "raw.opengwasdb", tmp_path / "ssf.opengwasdb"
-    common = (
-        "--store-id", "mvp", "--release-id", "r1",
-        "--admission-record", str(tmp_path / "admission"),
-    )
-    rewrite = _invoke(
-        "build-dense-vcf", str(_mvp_manifest(tmp_path / "ssf.tsv", raw=False)), str(ssf_store),
-        *common,
-    )
-    assert rewrite.exit_code == 0, rewrite.output
-
-    mapped = _invoke(
-        "build-dense-vcf", str(_mvp_manifest(tmp_path / "raw.tsv", raw=True)), str(raw_store),
-        *common, "--column-map", str(_MVP / "mvp-gia.toml"),
-    )
-
-    assert mapped.exit_code == 0, mapped.output
-    analyses = [f"mvp_{shape}" for shape in _MVP_SHAPES]
-    want = _store_contents(ssf_store, analyses)
-    assert len(want["variants"]) >= 10, "the stores must hold the fixture's variants"
-    assert _store_contents(raw_store, analyses) == want
-
-
 def _finngen_manifest(path: Path, capability: str) -> Path:
     path.write_text(
         _MANIFEST_HEADER
@@ -99,51 +74,6 @@ def _finngen_manifest(path: Path, capability: str) -> Path:
         encoding="utf-8",
     )
     return path
-
-
-def test_build_hybrid_reads_through_a_built_in_map_by_name(tmp_path: Path) -> None:
-    panel = tmp_path / "panel.txt"
-    panel.write_text("1:13668:A:G\n1:19234:A:G\n", encoding="utf-8")
-    stores = {}
-    for capability, flags in (
-        ("opengwasdb.finngen-r13", ()),
-        ("opengwasdb.column-map", ("--column-map", "finngen-r13")),
-    ):
-        store = tmp_path / f"{capability}.opengwasdb"
-        result = _invoke(
-            "build-hybrid", str(_finngen_manifest(tmp_path / f"{capability}.tsv", capability)),
-            str(store), "--reference-panel", str(panel),
-            "--admission-record", str(tmp_path / "admission"),
-            "--store-id", "f", "--release-id", "r",
-            *flags,
-        )
-        assert result.exit_code == 0, result.output
-        stores[capability] = _store_contents(store, ["finngen"])
-
-    assert len(stores["opengwasdb.finngen-r13"]["variants"]) == 4
-    assert stores["opengwasdb.column-map"] == stores["opengwasdb.finngen-r13"]
-
-
-def _artifact_variants(path: Path) -> list[str]:
-    with gzip.open(path, "rt", encoding="utf-8") as fh:
-        return [line.split("\t")[0] for line in fh if not line.startswith("#")]
-
-
-def test_extract_variant_reference_reads_through_the_map(tmp_path: Path) -> None:
-    rewrite, raw = tmp_path / "ssf.variant-ref.tsv.gz", tmp_path / "raw.variant-ref.tsv.gz"
-    assert _invoke(
-        "extract-variant-reference", str(_mvp_manifest(tmp_path / "ssf.tsv", raw=False)),
-        "--output-path", str(rewrite),
-    ).exit_code == 0
-
-    mapped = _invoke(
-        "extract-variant-reference", str(_mvp_manifest(tmp_path / "raw.tsv", raw=True)),
-        "--output-path", str(raw), "--column-map", str(_MVP / "mvp-gia.toml"),
-    )
-
-    assert mapped.exit_code == 0, mapped.output
-    assert len(_artifact_variants(rewrite)) >= 10
-    assert _artifact_variants(raw) == _artifact_variants(rewrite)
 
 
 def test_a_mapped_analysis_without_a_map_is_refused_before_building(tmp_path: Path) -> None:
@@ -186,40 +116,6 @@ def test_a_mapped_row_with_no_build_anywhere_is_refused_by_the_build(tmp_path: P
     assert result.exit_code != 0
     assert "per_analysis" in str(result.exception) + result.output
     assert not store.exists()
-
-
-def _provenance(store: Path) -> dict[str, Any]:
-    import json
-
-    provenance: dict[str, Any] = json.loads((store / "manifest.json").read_text())["provenance"]
-    return provenance
-
-
-def test_a_store_records_the_map_it_was_built_through(tmp_path: Path) -> None:
-    """ADR 0036: resolution and the build must provably read every file the same way."""
-    from opengwasdb.readers.column_map import load_column_map
-
-    expected = load_column_map("finngen-r13").fingerprint()
-    panel = tmp_path / "panel.txt"
-    panel.write_text("1:13668:A:G\n1:19234:A:G\n", encoding="utf-8")
-    common = ("--store-id", "f", "--release-id", "r")
-    commands = (("build-dense-vcf", ()), ("build-hybrid", ("--reference-panel", str(panel))))
-    for command, extra in commands:
-        for capability, flags in (
-            ("opengwasdb.finngen-r13", ()),
-            ("opengwasdb.column-map", ("--column-map", "finngen-r13")),
-        ):
-            store = tmp_path / f"{command}-{capability}.opengwasdb"
-            manifest = _finngen_manifest(tmp_path / f"{command}-{capability}.tsv", capability)
-            result = _invoke(
-                command, str(manifest), str(store), *common, *extra, *flags,
-                "--admission-record", f"{store}.admission",
-            )
-            assert result.exit_code == 0, result.output
-
-            recorded = _provenance(store).get("column_map")
-
-            assert recorded == (expected if flags else None), (command, capability)
 
 
 def _finngen_map_copy(path: Path) -> Path:

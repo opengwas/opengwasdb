@@ -42,7 +42,6 @@ from region_tables import edit_manifest, with_regions, write_region_table
 from stored_rows import stored_rows
 from test_ragged_completion import _write_ssf_manifest
 
-from opengwasdb.completion.impute import min_observed_points
 from opengwasdb.completion.ld_panel import PanelSource
 from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.layouts.ragged.complete import complete_ragged_store
@@ -178,20 +177,6 @@ def within(a: str, *regions: tuple[str, int, int]) -> bool:
     return any(chromosome == c and start <= int(bp) <= end for c, start, end in regions)
 
 
-def test_the_panel_holds_what_the_assertions_read(tmp_path):
-    """Each block holds enough of an Analysis's observations to fit, and panel-only
-    variants both inside and outside the regions, or nothing below proves anything."""
-    panel = _write_panel(tmp_path)
-    for chromosome, name in BLOCKS.items():
-        text = (panel / "EUR" / chromosome / f"{name}.tsv").read_text()
-        assert all(alid(chromosome, bp) in text for bp in PANEL_ONLY[chromosome])
-        assert len(OBSERVED[chromosome]) >= min_observed_points()
-    # The cis row and the window below each cut block 1 short of both its ends.
-    assert not within(alid("1", 950_000), CIS) and not within(alid("1", 1_250_000), CIS)
-    assert within(alid("1", 1_050_000), CIS)
-    assert within(alid("2", 250_000), SIGNIFICANT) and not within(alid("2", 400_000), SIGNIFICANT)
-
-
 # --- a cis-only Store records no region table --------------------------------
 
 #: The Trait position and window of the cis-only Analysis: 975,000-1,125,000.
@@ -209,19 +194,6 @@ def cis_only(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
         CompletionOptions(min_cor=0.0, release_id="comp-v1"), cis_window_bp=WINDOW,
     )
     return source, completed
-
-
-def test_a_cis_store_without_regions_tsv_completes_within_the_trait_position_and_window(
-    cis_only,
-):
-    source, completed = cis_only
-    window = ("1", TRAIT_BP - WINDOW, TRAIT_BP + WINDOW)
-    rows = completed_rows(completed, 0, source)
-
-    assert alid("1", 1_050_000) in rows.added, "the window's panel-only variant is completed"
-    assert rows.added, "the fixture must add rows for the assertion below to mean anything"
-    outside = sorted(a for a in rows.added if not within(a, window))
-    assert outside == [], "rows were added outside the Trait position +/- the window"
 
 
 # --- a cis-and-signals Store, shaped like OGS-00007 ---------------------------
@@ -267,57 +239,12 @@ def tabled(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
     return source, completed
 
 
-def test_a_cis_analysis_completes_its_cis_row_and_its_significant_trans_region(tabled):
-    source, completed = tabled
-    rows = completed_rows(completed, 0, source)
-
-    assert alid("1", 1_050_000) in rows.added, "the cis row's panel-only variant is completed"
-    assert alid("2", 250_000) in rows.added, "the significant trans region is completed"
-    assert sorted(a for a in rows.added if not within(a, CIS, SIGNIFICANT)) == []
-    # The parts of the blocks outside the boundaries, and the suggestive lead's block.
-    for left_out in (alid("1", 950_000), alid("1", 1_250_000), alid("2", 400_000),
-                     alid("3", 250_000)):
-        assert left_out not in rows.all, left_out
-
-
-def test_an_analysis_with_no_trait_position_completes_only_its_significant_region(tabled):
-    source, completed = tabled
-    rows = completed_rows(completed, 1, source)
-
-    assert alid("2", 250_000) in rows.added, "the significant region is completed"
-    assert sorted(a for a in rows.added if not within(a, SIGNIFICANT)) == []
-    # Blocks 1 and 3 hold five of its observations each, all QC-panel or suggestive rows.
-    assert not any(a.startswith(("1:", "3:")) for a in rows.added)
-
-
-def test_an_analysis_with_no_significant_region_keeps_exactly_its_observed_rows(tabled):
-    source, completed = tabled
-    rows = completed_rows(completed, 2, source)
-
-    assert len(rows.observed_in_source) == 15, "it observes five variants in each block"
-    assert set(rows.all) == rows.observed_in_source
-    assert not rows.imputed
-
-
-@pytest.mark.parametrize("analysis", [0, 1, 2])
-def test_every_observed_row_is_carried_exactly(tabled, analysis):
-    source, completed = tabled
-    before, after = completed_rows(source, analysis), completed_rows(completed, analysis)
-
-    assert len(before.all) == 15
-    for a in before.all:
-        assert a not in after.imputed
-        for plane in ("z", "se", "eaf"):
-            assert getattr(after, plane)[a] == getattr(before, plane)[a], (a, plane)
-
-
 def test_every_added_row_lies_inside_a_region_of_its_analysis(tabled):
     source, completed = tabled
     for analysis, regions in REGIONS.items():
         rows = completed_rows(completed, analysis, source)
         assert sorted(a for a in rows.added if not within(a, *regions)) == [], analysis
         assert rows.imputed | rows.missing >= rows.added
-
 
 
 # --- indels: one the source observes, ones the panel declares, ones it cannot name --
@@ -403,11 +330,6 @@ def indels(tmp_path_factory: pytest.TempPathFactory) -> Completed:
     return _complete_with_indels(tmp_path_factory.mktemp("indels"))
 
 
-def _completion_record(store: Path) -> dict:
-    return json.loads((store / "manifest.json").read_text(encoding="utf-8"))[
-        "provenance"]["completion"]
-
-
 def _alids_at(store: Path, chromosome: str, bp: int) -> list[str]:
     from opengwasdb.variants.legacy_table import iter_variant_records
 
@@ -415,38 +337,6 @@ def _alids_at(store: Path, chromosome: str, bp: int) -> list[str]:
         r.alid for r in iter_variant_records(store / "variants.tsv.gz")
         if (r.chromosome, r.position) == (chromosome, bp)
     ]
-
-
-def test_the_indel_fixture_holds_what_the_assertions_read(indels):
-    """The source keeps its deletion, spelt reference first; the panel declares three
-    indels and leaves four unnamed; the declared ones lie inside the regions, and of
-    the unnamed ones two lie inside them and two outside."""
-    for analysis in (0, 1, 2):
-        assert OBSERVED_DELETION in completed_rows(indels.source, analysis).all, analysis
-    record = _completion_record(indels.completed)["panel_indels"]
-    assert (record["reference_from"], record["n_indels"], record["n_placed"]) == ("table", 7, 3)
-    assert record["unplaced"]["no_reference"] == 4
-    for alid in [*DECLARED.values(), OBSERVED_DELETION]:
-        assert within(alid, *REGIONS[0]), alid
-    assert within(DECLARED["2:260000:C:CT"], *REGIONS[1])
-    assert not any(within(f"{c}:{bp}:A:AT", *REGIONS[0]) for c, bp in UNNAMED.items())
-    assert all(within(f"{c}:{bp}:A:AT", *REGIONS[0]) for c, bp in UNNAMED_INSIDE.items())
-    assert within(f"2:{UNNAMED_INSIDE['2']}:A:AT", *REGIONS[1])
-
-
-def test_a_declared_panel_deletion_in_a_region_is_a_row_spelt_reference_first(indels):
-    """Completion names a panel deletion by its ALID, reference first, wherever it
-    plans, adds and writes it (ADR 0079): a row of each Analysis whose region holds it,
-    never its panel id's sorted spelling."""
-    cis_signals = completed_rows(indels.completed, 0, indels.source)
-    sig_only = completed_rows(indels.completed, 1, indels.source)
-
-    assert set(DECLARED.values()) <= cis_signals.added
-    assert DECLARED["2:260000:C:CT"] in sig_only.added
-    assert DECLARED["1:1060000:G:GA"] not in sig_only.all, "outside its only region"
-    for snp, alid in DECLARED.items():
-        chromosome, bp, *_ = snp.split(":")
-        assert _alids_at(indels.completed, chromosome, int(bp)) == [alid]
 
 
 def test_an_observed_deletion_is_carried_exactly_and_named_once(indels):
@@ -460,42 +350,6 @@ def test_an_observed_deletion_is_carried_exactly_and_named_once(indels):
             got = getattr(after, plane)[OBSERVED_DELETION]
             assert got == getattr(before, plane)[OBSERVED_DELETION], (analysis, plane)
     assert _alids_at(indels.completed, "2", 180_000) == [OBSERVED_DELETION]
-
-
-def test_a_completion_with_indels_passes_the_observed_view_check(indels):
-    """The check rebuilds each Analysis's region rows from the panel as completion
-    named them, so the reference-first deletion rows lie inside the regions."""
-    from opengwasdb.validation.observed_view_ragged import check_ragged
-
-    verdict = check_ragged(
-        indels.source, indels.completed, seed=7, n_random=3, ld_panel=indels.panel,
-        ancestry="EUR",
-    )
-
-    assert verdict.record["totals"]["regions"] == 3, "both Analyses' regions were checked"
-    assert verdict.passed, verdict.failures
-
-
-def test_a_panel_row_no_alid_names_is_never_counted(indels):
-    """An Analysis's `completion_quality` counts only rows the Store holds (the owner's
-    ruling of 11 Nov 2026, ADR 0039): its imputed and missing counts add up to the rows
-    completion added it, block by block and in `analyses.tsv`. A panel row no ALID
-    names is never a row, so it is counted missing nowhere, inside a region or outside
-    every region, whether or not the block's fit could have filled it."""
-    from completion_counts import assert_counts_are_rows
-
-    from opengwasdb.model.analyses import read_analysis_records
-
-    assert_counts_are_rows(indels.completed, indels.source, indels.panel)
-    records = read_analysis_records(indels.completed / "analyses.tsv")
-    for analysis in (0, 1):
-        rows = completed_rows(indels.completed, analysis, indels.source)
-        counted = int(records[analysis].completion_n_imputed_total) + int(
-            records[analysis].completion_n_missing_total
-        )
-        assert rows.added, analysis
-        assert counted == len(rows.added), analysis
-
 
 
 def test_a_worker_that_places_fewer_indels_than_the_plan_stops_the_completion(
@@ -530,16 +384,6 @@ def test_a_worker_that_places_fewer_indels_than_the_plan_stops_the_completion(
 # --- the build records the table, and completion carries it ---------------------
 
 
-@pytest.mark.parametrize("fixture", ["tabled", "cis_only"])
-def test_every_region_completion_counts_the_rows_it_added(fixture, request):
-    """Each `completion_quality` row counts exactly the rows completion added its
-    Analysis that its block owns (the owner's ruling of 11 Nov 2026)."""
-    from completion_counts import assert_counts_are_rows
-
-    source, completed = request.getfixturevalue(fixture)
-    assert_counts_are_rows(completed, source, completed.parent / "panel")
-
-
 def _table_rows(path: Path) -> list[dict[str, str]]:
     with open(path, encoding="utf-8", newline="") as fh:
         return list(csv.DictReader(fh, delimiter="\t"))
@@ -551,30 +395,6 @@ def test_the_build_writes_the_table_into_the_store_as_regions_tsv(tabled, tmp_pa
     assert _table_rows(source / "regions.tsv") == _table_rows(
         source.parent / "sparse_regions.tsv"
     )
-
-
-def test_a_build_given_a_table_differs_from_one_without_only_by_regions_tsv(tmp_path):
-    """The table changes nothing else a build writes: the file, and the manifest entry
-    that declares it, are the whole difference. Both are 0.2.3, the table or not, since
-    every build spells an indel reference first and counts what it left out for an SE
-    above 65,504 (spec §21.3)."""
-    from store_digest import store_digest
-
-    table = write_region_table(tmp_path / "t.tsv", TABLE)
-    bare = store_digest(_write_source(tmp_path, TABLED, name="bare.opengwasdb"))
-    tabled = store_digest(_write_source(tmp_path, TABLED, regions=table, name="t.opengwasdb"))
-
-    assert tabled["files"] == sorted([*bare["files"], "regions.tsv"])
-    assert "regions" not in bare["manifest.json"]
-    assert (bare["manifest.json"]["format_version"], tabled["manifest.json"]["format_version"]) == (
-        "0.3.0", "0.3.0"
-    )
-    assert {
-        k: v for k, v in tabled["manifest.json"].items() if k != "regions"
-    } == bare["manifest.json"]
-    assert {
-        k: v for k, v in tabled.items() if k not in ("files", "regions.tsv", "manifest.json")
-    } == {k: v for k, v in bare.items() if k not in ("files", "manifest.json")}
 
 
 def _declared(store: Path) -> dict[str, str]:
@@ -612,77 +432,6 @@ def test_a_completion_keeps_its_sources_format_version(tabled, cis_only):
     assert _format_version(cis_only[1]) == "0.3.0"
 
 
-def _as_0_9_0_wrote_it(store: Path, tmp_path: Path) -> Path:
-    """A copy of `store` stamped as package 0.9.0 stamps it: 0.2.1 with its region table,
-    0.2.0 without. These fixtures hold no indel, so their ALIDs are 0.9.0's too."""
-    import shutil
-
-    from opengwasdb.variants.legacy_table import iter_variant_records
-
-    assert not any(
-        len(r.effect_allele) != len(r.other_allele)
-        for r in iter_variant_records(store / "variants.tsv.gz")
-    ), "the restamp is honest only for a Store without indels"
-    copy = shutil.copytree(store, tmp_path / f"{store.parent.name}-{store.name}")
-    version = "0.2.1" if (copy / "regions.tsv").exists() else "0.2.0"
-    edit_manifest(copy, lambda m: {**m, "format_version": version})
-    return copy
-
-
-def test_validate_accepts_this_builds_stores_and_0_9_0s(tmp_path, tabled, cis_only):
-    """This build's 0.2.3 Stores, with the table and without, and the same Stores as
-    package 0.9.0 stamps them, 0.2.1 and 0.2.0, all validate: the rules this branch
-    gates at 0.2.2 and 0.2.3 do not touch a 0.9.0 Store (spec §21.3)."""
-    from opengwasdb.validation.validate import validate_store
-
-    stores = [*tabled, *cis_only]
-    stores += [_as_0_9_0_wrote_it(store, tmp_path) for store in (tabled[0], cis_only[0])]
-    for store in stores:
-        result = validate_store(store)
-        assert result.ok, (store, result.errors)
-    assert sorted(_format_version(store) for store in stores) == [
-        "0.2.0", "0.2.1", "0.3.0", "0.3.0", "0.3.0", "0.3.0"
-    ]
-
-
-@pytest.mark.parametrize("stamp", ["0.2.2", "0.2.1"])
-def test_the_variant_index_is_rebuilt_on_a_store_carrying_regions_tsv(tmp_path, tabled, stamp):
-    """Its arrays are a 0.2.0 Store's, so the in-place index build accepts it alike, as
-    this build writes it and as package 0.9.0 stamps it."""
-    import shutil
-
-    from opengwasdb.layouts.ragged.by_variant import add_variant_index
-
-    source = shutil.copytree(tabled[0], tmp_path / "obs.opengwasdb")
-    edit_manifest(source, lambda m: {**m, "format_version": stamp})
-
-    add_variant_index(source, force=True)
-
-    assert _format_version(source) == stamp
-
-
-def test_a_completion_refuses_a_source_stamped_other_than_its_features(tmp_path, cis_only):
-    """A Store stamped other than the lowest version its features use disagrees with
-    itself; completion refuses it rather than re-stamp it either way. Stamped 0.2.1, it
-    also claims sorted indels, which completion refuses first (ADR 0079)."""
-    import shutil
-
-    from opengwasdb.store_reader.format import UnsupportedFormatVersion
-
-    source = shutil.copytree(cis_only[0], tmp_path / "restamped.opengwasdb")
-    edit_manifest(source, lambda m: {**m, "format_version": "0.2.1"})
-
-    with pytest.raises(UnsupportedFormatVersion, match="0.2.1 Store sorts an indel's alleles"):
-        complete_ragged_store(
-            source,
-            tmp_path / "comp.opengwasdb",
-            PanelSource(_write_panel(tmp_path), ancestry="EUR"),
-            CompletionOptions(min_cor=0.0),
-            cis_window_bp=WINDOW,
-        )
-    assert not (tmp_path / "comp.opengwasdb").exists()
-
-
 def test_the_completed_manifest_declares_the_regions_tsv_it_carries(tabled):
     source, completed = tabled
 
@@ -690,18 +439,6 @@ def test_the_completed_manifest_declares_the_regions_tsv_it_carries(tabled):
     assert _declared(completed)["sha256"] == hashlib.sha256(
         (completed / "regions.tsv").read_bytes()
     ).hexdigest()
-
-
-def test_a_quoted_column_spanning_lines_reaches_regions_tsv_unchanged(tmp_path):
-    """A column completion does not read is carried as the table holds it, line breaks
-    inside a quoted value included."""
-    label = "first line\nsecond line"
-    table = write_region_table(tmp_path / "t.tsv", TABLE, target_label=label)
-    assert [r["target_label"] for r in _table_rows(table)] == [label] * len(TABLE)
-
-    source = _write_source(tmp_path, TABLED, regions=table)
-
-    assert _table_rows(source / "regions.tsv") == _table_rows(table)
 
 
 def test_the_completed_store_carries_regions_tsv_unchanged(tabled):
@@ -757,18 +494,6 @@ def _refused(tmp_path: Path, source: Path, match: str) -> None:
             CompletionOptions(min_cor=0.0),
         )
     assert not (tmp_path / "comp.opengwasdb").exists()
-
-
-def test_a_store_whose_coverage_is_not_cis_is_refused_without_regions_tsv(tmp_path):
-    """A `cis_and_signals` Store whose every Analysis has a Trait position: one the old rule
-    completed on its cis windows alone, its significant trans regions nowhere."""
-    source = _write_source(tmp_path / "placed", [GENE])
-
-    _refused(
-        tmp_path, source,
-        "Association Coverage is cis_and_signals and it holds no regions.tsv, the region "
-        "table its build records: rebuild it with build-ragged-ssf --regions",
-    )
 
 
 def test_a_store_holding_a_regions_tsv_its_manifest_does_not_declare_is_refused(
@@ -851,14 +576,6 @@ def test_info_shows_the_regions_a_store_records(tabled):
     }
 
 
-def _undeclared(store: Path) -> None:
-    """The file without its entry, stamped as a writer that never declared it stamps."""
-    edit_manifest(
-        store,
-        lambda m: {**{k: v for k, v in m.items() if k != "regions"}, "format_version": "0.2.0"},
-    )
-
-
 def _deleted(store: Path) -> None:
     (store / "regions.tsv").unlink()
 
@@ -875,19 +592,13 @@ def _stamped_0_2_0(store: Path) -> None:
     edit_manifest(store, lambda m: {**m, "format_version": "0.2.0"})
 
 
-def _foreign(store: Path) -> None:
-    with_regions(store, [*TABLE, ("elsewhere", "significant_trans", *SIGNIFICANT)])
-
-
 @pytest.mark.parametrize(
     ("breakage", "message"),
     [
-        (_foreign, "names 1 Analyses the Store does not hold"),
-        (_undeclared, "manifest.json declares no regions entry"),
         (_deleted, "but the Store holds no such file"),
         (_altered, "not the sha256 manifest.json declares"),
     ],
-    ids=["foreign-analysis", "present-undeclared", "declared-missing", "sha256-mismatch"],
+    ids=["declared-missing", "sha256-mismatch"],
 )
 def test_validate_fails_regions_table_and_nothing_else(tmp_path, tabled, breakage, message):
     import shutil

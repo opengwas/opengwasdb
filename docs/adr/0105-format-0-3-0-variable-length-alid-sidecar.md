@@ -520,8 +520,9 @@ made completion keep it).
   samples itself (#473) rather than count them unmatched. On one that records a lift
   (every Dense VCF build records `provenance.chain_file`) `variant_table.source_alid`
   (#449) fails first and `fidelity.source`, which runs behind it, is skipped: such a
-  release is rebuilt, and the fallback is never reached. Both are tested end to end on
-  a lifted Dense build whose states are all 0 (`tests/test_source_alid_sidecar.py`).
+  release is rebuilt, and the fallback is never reached. Both were tested end to end on
+  a lifted Dense build whose states are all 0, until the test-suite cut of #534 left
+  the rule's refusal to `tests/test_source_alid_sidecar.py` on a lifted Ragged build.
   Since 24 Nov 2026 (#486) every cross-assembly check also lifts its samples whatever
   the join finds, through the chain the release records, to orient them: the join
   still decides only which row a sample is compared with.
@@ -575,7 +576,9 @@ Dense and a lifted Hybrid completion keep every observed row's value and give a 
 The codec writes a collision row state 0, an unlifted row state 1 and a lifted row state 2
 with its text, and a 169-byte value round-trips whole. The validator fails a sidecar that
 makes a collision row lifted, gives a lifted row other text, is one row short, or holds a
-state byte of 3. #469's
+state byte of 3. Since the test-suite cut of #534 the module holds one case of each: the
+Ragged Observed-Only release, planted and read back; a completed Ragged release keeping its
+observed rows' values and giving a panel row none; and a collision row made lifted. #469's
 fresh-interpreter probe now also asks each row's `source_alid` and every record method, with
 the table unreadable, and loads no pysam.
 

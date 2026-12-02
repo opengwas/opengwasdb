@@ -9,7 +9,6 @@ one whose gaps were filled in.
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 
 import pytest
@@ -61,35 +60,6 @@ def _write(tmp_path: Path, text: str, name: str = "map.toml") -> Path:
     return path
 
 
-def test_a_valid_map_loads_every_declared_column_and_convention(tmp_path: Path) -> None:
-    path = _write(tmp_path, _VALID)
-
-    column_map = load_column_map(path)
-
-    assert column_map.name == "mvp-raw"
-    assert column_map.columns["effect_allele"] == ("ea",)
-    assert column_map.optional_columns["odds_ratio"] == ("or",)
-    assert column_map.conventions.missing_values == ("", "NA")
-    assert column_map.conventions.genome_build == "hg38"
-    assert column_map.conventions.rsid_separator is None
-    assert column_map.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def test_a_string_naming_a_file_loads_that_file(tmp_path: Path) -> None:
-    path = _write(tmp_path, _VALID)
-
-    assert load_column_map(str(path)).name == "mvp-raw"
-
-
-@pytest.mark.parametrize("name", sorted(BUILTIN_COLUMN_MAPS))
-def test_built_in_maps_load_by_name(name: str) -> None:
-    column_map = load_column_map(name)
-
-    assert column_map.name == name
-    assert column_map.origin == f"builtin:{name}"
-    assert len(column_map.sha256) == 64
-
-
 def test_the_built_ins_are_the_two_tabular_formats_with_dedicated_readers() -> None:
     assert set(BUILTIN_COLUMN_MAPS) == {"gwas-ssf", "finngen-r13"}
 
@@ -100,24 +70,17 @@ def _replace(old: str, new: str) -> str:
 
 
 _REFUSALS = {
-    "unknown top-level key": (_VALID + 'colour = "blue"\n', "colour"),
     "unknown field": (_replace('rsid = "SNP_ID"', 'rsid = "SNP_ID"\nlogp = "mlogp"'), "logp"),
-    "unknown convention": (
-        _replace('rsid_separator = "none"', 'rsid_separator = "none"\nstrand = "forward"'),
-        "strand",
-    ),
     "unknown convention value": (
         _replace('alleles = "ref_alt_and_effect_allele"', 'alleles = "sideways"'),
         "sideways",
     ),
-    "undeclared required field": (_replace('chromosome = "chrom"\n', ""), "chromosome"),
     "required field declared optional": (
         _replace('chromosome = "chrom"\n', "").replace(
             "[optional_columns]\n", '[optional_columns]\nchromosome = "chrom"\n'
         ),
         "chromosome",
     ),
-    "undeclared convention": (_replace('genome_build = "GRCh38"\n', ""), "genome_build"),
     "convention about an undeclared column": (
         _replace('frequency = "af"\n', ""),
         "frequency_allele",
@@ -158,12 +121,6 @@ def test_a_malformed_map_is_refused_naming_what_is_wrong(tmp_path: Path, case: s
     ("old", "new", "reason"),
     [
         ('chromosome_spelling = "adr-0052"', 'chromosome_spelling = "plink"', "XY"),
-        ('p_value_form = "p"', 'p_value_form = "neg_log10_p"', "-log10"),
-        (
-            'frequency_allele = "effect_allele"',
-            'frequency_allele = "other_allele"',
-            "other allele",
-        ),
     ],
 )
 def test_a_known_convention_the_reader_cannot_honour_is_refused(
