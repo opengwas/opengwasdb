@@ -40,7 +40,7 @@ from typing import Any
 
 import numpy as np
 
-from opengwasdb.admission.record import ADMISSION_RULES
+from opengwasdb.admission.record import ADMISSION_RULES, RULE_SET_REASONS
 from opengwasdb.build.eaf_orientation import EafReference
 from opengwasdb.build.effect_consistency import EFFECT_CONSISTENCY_RULES
 from opengwasdb.layouts.hybrid.unassociated import UNASSOCIATED_RULES
@@ -384,9 +384,28 @@ def _cpra_reference_pins(provenance: Mapping[str, Any]) -> str:
     byte_sha = provenance.get("reference_sequence", {}).get("sha256")
     if not _sha256_digest(byte_sha):
         raise PinError("SOURCE's Reference Sequence must pin its Byte Genome SHA-256")
-    if provenance.get("admission", {}).get("rules") != ADMISSION_RULES:
+    admission = provenance.get("admission", {})
+    if admission.get("rules") != ADMISSION_RULES:
         raise PinError("SOURCE's CPRA Admission rules differ from this writer's rules")
+    _require_rule_set_reasons(admission.get("dropped"))
     return str(byte_sha)
+
+
+def _require_rule_set_reasons(dropped: object) -> None:
+    """SOURCE's Admission declaration counts this writer's reasons exactly: an
+    `admission/18` one written before #543 has no `lift_rsid_disagrees`, and admitted
+    lifted rows this writer drops, so it is refused before ingest (ADR 0112 §§3, 12)."""
+    reasons = {reason.value for reason in RULE_SET_REASONS[ADMISSION_RULES]}
+    held = set(dropped) if isinstance(dropped, Mapping) else set()
+    if held != reasons:
+        named = "; ".join(part for part in (
+            f"lacks {', '.join(sorted(reasons - held))}" if reasons - held else "",
+            f"has {', '.join(sorted(held - reasons))}" if held - reasons else "",
+        ) if part)
+        raise PinError(
+            f"SOURCE's {ADMISSION_RULES} Admission declaration {named}: it was built under "
+            "other rules than this writer's; rebuild SOURCE"
+        )
 
 
 def _require_cpra_record_inputs(
