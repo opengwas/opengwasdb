@@ -822,6 +822,19 @@ otherwise.
   `transformation` says how a code was made.
 - `source.sha256` gains `converted_from`, the donor's `provenance_sha256`, beside the import's input
   pins and the SHA-256 of every part read.
+- **Donor rows only** (owner, 2 December 2026; for Pan-UKB EUR this supersedes keeping a source
+  import's coverage). With `--donor-rows-only`, a row that only the source holds is excluded. Its
+  diagonal and its pairs are never read, so the Store keeps the donor's rows less those that form
+  no CPRA, and adds none. The choice is explicit and recorded in four places:
+  - the plan's identity gains `donor_rows_only` (`{"ruling": "2026-12-02"}`), so a plan made
+    without it is refused for this work directory, and the reverse;
+  - each chromosome's `conversion` entry gains `source_only_excluded`: `rows` and `cpra_sha256`,
+    the SHA-256 of their CPRAs one per line, each ended by a newline;
+  - `source.description` gains `donor_rows_only`: `ruling`, `rows_excluded` and `cpra_sha256`
+    over every chromosome's excluded CPRAs in rank order;
+  - `variants_dropped` gains `source_only_excluded`.
+
+  Without the option nothing is recorded, and the Store holds a source import's rows.
 - How each code was made: a pair both Stores hold, whose donor code is a Near Band code or a Far
   Pair, is that code × s_i × s_j, s = −1 where the donor's A1 was the source's REF (§3: negating
   a code is exact). s is established for every shared row from the donor's own A1 and A2 at its

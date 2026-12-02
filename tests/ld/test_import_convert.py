@@ -436,6 +436,51 @@ def test_validation_refuses_an_import_without_its_frequency_basis(
     assert any(says in message for message in messages), messages
 
 
+#: The blocks a donor-rows-only conversion of the fixture reads: s0-s3's and s0-s4's, with
+#: their endpoints' diagonals. The admit-all conversion also reads (1, 2), for s5's pairs.
+DONOR_ROWS_BLOCKS = [(0, 0), (0, 1), (0, 2), (1, 1), (2, 2)]
+
+
+def test_donor_rows_only_excludes_the_source_only_row_and_records_it(
+    fixture: dict[str, Any], stores: tuple[Path, Path], tmp_path: Path
+) -> None:
+    out = tmp_path / "donor-rows.store"
+    made = convert_panukb(convert_inputs(fixture, tmp_path / "work", donor_rows_only=True), out)
+    kept = [0, 1, 2, 4, 5]  # the default conversion's rows but s5, 1:200:G:T
+    with StoreReader.open(out) as mine, StoreReader.open(stores[0]) as every:
+        assert mine.provenance["n_variants"] == 5
+        assert mine.variants(np.arange(5)).cpra.tolist() == (
+            every.variants(np.array(kept)).cpra.tolist()
+        )
+        assert "1:200:G:T" not in mine.variants(np.arange(5)).cpra.tolist()
+        np.testing.assert_array_equal(mine.pair_r(np.arange(5)), every.pair_r(np.array(kept)))
+    description = json.loads(made["source"]["description"])
+    assert description["donor_rows_only"] == {
+        "ruling": "2026-12-02",
+        "rows_excluded": 1,
+        "cpra_sha256": hashlib.sha256(b"1:200:G:T\n").hexdigest(),
+    }
+    chromosome = description["conversion"]["1"]
+    assert chromosome["source_only_excluded"] == {
+        "rows": 1,
+        "cpra_sha256": hashlib.sha256(b"1:200:G:T\n").hexdigest(),
+    }
+    assert chromosome["rows"]["target_only"] == 0
+    assert made["variants_dropped"]["source_only_excluded"] == 1
+    # Only s0-s3 and s0-s4 are repaired, each read with its endpoints' diagonals; s5's pair
+    # parts are not, and no diagonal QC runs (part-1-2 holds only s5's pairs, s2-s5 and s3-s5).
+    assert chromosome["parts"] == [f"part-{a}-{b}" for a, b in DONOR_ROWS_BLOCKS]
+    assert chromosome["diagonal_sha256"] == {}
+
+
+def test_without_donor_rows_only_nothing_records_the_choice(stores: tuple[Path, Path]) -> None:
+    record = StoreReader.open(stores[0]).provenance
+    description = json.loads(record["source"]["description"])
+    assert "donor_rows_only" not in description
+    assert "source_only_excluded" not in description["conversion"]["1"]
+    assert "source_only_excluded" not in record["variants_dropped"]
+
+
 def test_resigning_flips_exactly_the_rows_whose_a1_is_ref(
     fixture: dict[str, Any], stores: tuple[Path, Path]
 ) -> None:
@@ -611,6 +656,21 @@ def test_a_plan_only_run_names_the_parts_to_fetch_and_a_full_run_resumes_it(
     assert not out.exists() and not list(work.glob("*.store"))
     assert exit_code(command(fixture, out, work, staged, every)) == 0
     assert files(out) == files(stores[0])
+
+
+def test_a_donor_rows_only_plan_needs_no_diagonal_and_is_not_an_admit_all_plan(
+    fixture: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "empty").mkdir()
+    out, work = tmp_path / "out.store", tmp_path / "work"
+    chosen = [*command(fixture, out, work, tmp_path / "empty"), "--plan-only"]
+    assert exit_code([*chosen, "--donor-rows-only"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["missing"] == [f"part-{a}-{b}" for a, b in DONOR_ROWS_BLOCKS], "no part-1-2"
+    plan = json.loads((work / "conversion.json").read_text())
+    assert plan["identity"]["donor_rows_only"] == {"ruling": "2026-12-02"}
+    assert exit_code(chosen) == 2, "the same work planned without the choice is refused"
+    assert "pins different inputs" in capsys.readouterr().err
 
 
 def test_chromosomes_written_on_worker_processes_hold_the_sources_r(tmp_path: Path) -> None:
