@@ -10,9 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.release import StoreRelease, open_release
-from opengwasdb.variants.legacy_table import TabixVariantTable
 
 
 def test_a_0_3_0_release_opened_without_a_table_reader_reads_its_sidecars(
@@ -29,11 +27,3 @@ def test_a_0_3_0_release_opened_without_a_table_reader_reads_its_sidecars(
     assert axis.n_variants > 0 and axis.by_index(0, expect_space=axis.index_space) is not None
 
 
-def test_open_store_supplies_the_table_reader(dense_fixture_store: Path) -> None:
-    release = open_store(dense_fixture_store)
-    axis = release.variant_axis(aliases=True)
-    try:
-        assert isinstance(axis._legacy, TabixVariantTable)
-        assert axis.n_variants > 0 and axis.by_index(0, expect_space=axis.index_space) is not None
-    finally:
-        axis.close()

@@ -125,7 +125,7 @@ lines.
   *24 Nov 2026 (#474):* those pins are gone. The Store Reader contract bundle
   (`tests/store_reader_contract/`) replaced them: its expected answers carry `beta` and `pval`
   for every shape, and `tests/test_store_reader_digests.py` still checks both against
-  `association_statistics` on the six releases.
+  `association_statistics`, on a Hybrid and the Ragged Reference-Completed release since #534.
 - **The first read of `beta` or `pval` costs one evaluation per distinct |z|**, with the same
   method as `log10_p_two_sided`, twice: once for `pval` and once for `log10_p`. A caller that reads
   only z and SE pays nothing, because the record derives lazily.

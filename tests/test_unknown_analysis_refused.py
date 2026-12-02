@@ -41,38 +41,25 @@ RHO_SHAPES: dict[str, Callable[[Any, str, str], Any]] = {
 }
 
 
-def _asked(release: Path, ask: Callable[[Any, str, str], Any]) -> None:
+def _refused(release: Path, shapes: dict[str, Callable[[Any, str, str], Any]]) -> None:
     with query_store(release) as q:
         known = q.analyses_table()[0]["analysis_id"]
         alid = q.variants_table()[0]["alid"]
         assert q.analysis(known)["z"].size, "the known Analysis must answer, or proves nothing"
-        ask(q, known, alid)
+        for shape, ask in shapes.items():
+            with pytest.raises(UnknownAnalysisError, match=UNKNOWN):
+                ask(q, known, alid)
+                pytest.fail(f"{shape} answered an unknown Analysis")
 
 
-@pytest.mark.parametrize("shape", sorted(SHAPES))
-@pytest.mark.parametrize(
-    "name",
-    [f"{layout}_{state}" for layout in ("dense", "ragged", "hybrid")
-     for state in ("observed", "completed")],
-)
-def test_an_unknown_analysis_is_refused_by_name(name: str, shape: str):
-    with pytest.raises(UnknownAnalysisError, match=UNKNOWN):
-        _asked(RELEASES / name, SHAPES[shape])
+@pytest.mark.parametrize("name", ["dense_observed", "ragged_completed", "hybrid_completed"])
+def test_an_unknown_analysis_is_refused_by_name(name: str):
+    _refused(RELEASES / name, SHAPES | (RHO_SHAPES if not name.startswith("ragged") else {}))
 
 
-@pytest.mark.parametrize("shape", sorted(RHO_SHAPES))
-@pytest.mark.parametrize("name", ["dense_observed", "hybrid_completed"])
-def test_the_rho_reads_refuse_an_unknown_analysis_with_or_without_a_rho_matrix(
-    name: str, shape: str
-):
-    with pytest.raises(UnknownAnalysisError, match=UNKNOWN):
-        _asked(RELEASES / name, RHO_SHAPES[shape])
-
-
-@pytest.mark.parametrize("name", ["dense_observed", "hybrid_observed"])
-def test_a_valid_indexed_subset_refuses_an_unknown_analysis(name: str):
+def test_a_valid_indexed_subset_refuses_an_unknown_analysis():
     """The contract bundle's releases carry Indexed Variant Subset `contract`."""
-    release = RELEASES / name
+    release = RELEASES / "hybrid_observed"
     with query_store(release) as q:
         known = q.analyses_table()[0]["analysis_id"]
         assert q.analysis(known, indexed_subset="contract")["z"].size

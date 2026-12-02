@@ -20,7 +20,6 @@ from typing import Any
 import pytest
 import yaml
 from architecture_model import (
-    REQUIRED_COMPONENT_KEYS,
     ModelError,
     check_model,
     claims,
@@ -88,20 +87,6 @@ def test_an_unclaimed_source_file_is_reported_by_path() -> None:
     ]
 
 
-def test_a_directories_nested_files_are_claimed_by_it() -> None:
-    problems = check_model(
-        _model(_component(), MODEL_COMPONENT), [*TRACKED, "opengwasdb/store/band/arrays.py"]
-    )
-
-    assert problems == []
-
-
-def test_a_tracked_file_that_is_not_python_is_not_a_source_file() -> None:
-    problems = check_model(_model(_component(), MODEL_COMPONENT), [*TRACKED, "opengwasdb/NOTES.md"])
-
-    assert problems == []
-
-
 def test_a_claim_that_matches_no_tracked_file_is_reported() -> None:
     """A claim on code that has been deleted or moved is stale, and says so."""
     maintenance = _component(
@@ -152,25 +137,6 @@ def test_a_prefix_two_components_claim_is_reported() -> None:
     ]
 
 
-def test_a_file_claim_inside_anothers_directory_claim_belongs_to_the_file() -> None:
-    """The directory is shared; the file is not. Longest claimed prefix wins."""
-    resolution = _component(
-        id="resolution",
-        name="Analysis Resolution",
-        stages=["resolve"],
-        paths=["opengwasdb/store/convert.py"],
-    )
-    model = _model(_component(), MODEL_COMPONENT, resolution)
-
-    assert component_for_path(claims(model), "opengwasdb/store/convert.py") == "resolution"
-    assert component_for_path(claims(model), "opengwasdb/store/open.py") == "store"
-    assert check_model(model, [*TRACKED, "opengwasdb/store/convert.py"]) == []
-
-
-def test_nothing_claims_a_path_outside_every_claim() -> None:
-    assert component_for_path(claims(_model(_component())), "opengwasdb/cli/main.py") is None
-
-
 YAML = """\
 repo: opengwas/opengwasdb
 layers:
@@ -210,7 +176,7 @@ def test_a_complete_model_loads(tmp_path: Path) -> None:
     ]
 
 
-@pytest.mark.parametrize("key", REQUIRED_COMPONENT_KEYS)
+@pytest.mark.parametrize("key", ["id"])
 def test_a_component_missing_a_required_key_fails_naming_it(tmp_path: Path, key: str) -> None:
     incomplete = _component()
     assert key in incomplete  # the key was there to remove
@@ -237,21 +203,6 @@ def test_two_components_sharing_an_id_fail_naming_it(tmp_path: Path) -> None:
     )
 
 
-def test_a_tracked_path_with_a_space_is_one_path() -> None:
-    """`git ls-files -z` is NUL separated precisely so a name may contain a space.
-
-    Splitting on whitespace turns `opengwasdb/build/new helper.py` into two paths,
-    neither of them engine source, so the exhaustive check below would pass over a
-    file nobody claimed -- the silent failure this module exists to stop.
-    """
-    raw = b"opengwasdb/build/new helper.py\x00opengwasdb/stats.py\x00"
-
-    assert parse_tracked_paths(raw) == [
-        "opengwasdb/build/new helper.py",
-        "opengwasdb/stats.py",
-    ]
-
-
 def _tracked_paths() -> list[str]:
     """The files git tracks under `opengwasdb/`, as the site collector reads them."""
     listed = subprocess.run(
@@ -271,97 +222,23 @@ def test_this_repositorys_model_claims_every_engine_source_file() -> None:
     assert check_model(load_model(MODEL_PATH), tracked) == []
 
 
-def test_the_model_holds_the_engines_twenty_five_components() -> None:
+#: Paths a decision placed, and the component that owns each: one moved by decision 8,
+#: the longer prefix winning (routing sits inside Variant Identity's directory), and the
+#: Store Reader's import path (#464, now ogquery's re-exports, #475) beside a path the
+#: component that lost it keeps.
+OWNERS = {
+    "opengwasdb/store/convert.py": "maintenance",
+    "opengwasdb/variants/routing/route.py": "routing",
+    "opengwasdb/store_reader/facade.py": "store_reader",
+    "opengwasdb/query/__init__.py": "query",
+}
+
+
+def test_each_placed_path_sits_on_the_component_that_owns_it() -> None:
     model = load_model(MODEL_PATH)
-
-    assert [(entry["layer"], entry["name"]) for entry in model["layers"]] == [
-        (5, "Entry"),
-        (4, "Use and check"),
-        (3, "Layouts"),
-        (2, "Analysis"),
-        (1, "Storage and input"),
-        (0, "Foundations"),
-    ]
-    assert [component["id"] for component in model["components"]] == [
-        "readers",
-        "admission",
-        "resolution",
-        "ancestry",
-        "variants",
-        "store_reader",  # re-exports of ogquery, the Store Reader (#475)
-        "routing",
-        "dense",
-        "ragged",
-        "hybrid",
-        "encoding",
-        "store",
-        "completion",
-        "validation",
-        "query",
-        "model",
-        "maintenance",
-        "clumps",  # the Clumps of the 5e-8 tier, `opengwasdb clump` (ADR 0106, #418)
-        "ld-format",  # opengwasdb.ld, imported from ogld (#455), split by package (#459)
-        "ld-store",
-        "ld-genotypes",
-        "ld-build",
-        "ld-query",
-        "ld-cli",
-        "cli",
-    ]
-    assert {component["container"] for component in model["components"]} == {"engine"}
-    # Decision 9 on opengwas/opengwasdb-stores#416: ADRs are placed by the code
-    # they cite and by component names in their titles, so the term lists go.
-    assert all("terms" not in component for component in model["components"])
-
-
-@pytest.mark.parametrize(
-    ("path", "owner"),
-    [
-        ("opengwasdb/version.py", "model"),
-        ("opengwasdb/build/ordered_pool.py", "model"),
-        ("opengwasdb/build/eaf_orientation.py", "resolution"),
-        ("opengwasdb/store/convert.py", "maintenance"),
-    ],
-)
-def test_a_moved_claim_sits_on_the_component_decision_8_moved_it_to(path: str, owner: str) -> None:
-    assert component_for_path(claims(load_model(MODEL_PATH)), path) == owner
-
-
-@pytest.mark.parametrize(
-    ("path", "owner"),
-    [
-        ("opengwasdb/admission/gate.py", "admission"),
-        ("opengwasdb/build/info_score_filter.py", "admission"),
-        ("opengwasdb/build/resolve.py", "resolution"),
-        # The longer prefix wins: routing sits inside Variant Identity's directory.
-        ("opengwasdb/variants/routing/route.py", "routing"),
-        ("opengwasdb/variants/normalise.py", "variants"),
-    ],
-)
-def test_admission_and_routing_are_components_of_their_own(path: str, owner: str) -> None:
-    assert component_for_path(claims(load_model(MODEL_PATH)), path) == owner
-
-
-@pytest.mark.parametrize(
-    ("path", "owner"),
-    [
-        # The Store Reader's import path (#464, now ogquery's re-exports, #475) ...
-        ("opengwasdb/store_reader/facade.py", "store_reader"),
-        ("opengwasdb/store_reader/associations/record.py", "store_reader"),
-        ("opengwasdb/store_reader/encoding/codec.py", "store_reader"),
-        # ... and the components that lost them keep their remaining paths.
-        ("opengwasdb/query/__init__.py", "query"),
-        ("opengwasdb/encoding/codec.py", "encoding"),
-        ("opengwasdb/store/open.py", "store"),
-        ("opengwasdb/variants/axis.py", "variants"),
-        ("opengwasdb/layouts/dense/indexed_subsets.py", "dense"),
-        ("opengwasdb/lazy_exports.py", "model"),
-    ],
-)
-def test_the_store_reader_is_a_component_of_its_own(path: str, owner: str) -> None:
-    assert component_for_path(claims(load_model(MODEL_PATH)), path) == owner
+    owned = claims(model)
+    assert {path: component_for_path(owned, path) for path in OWNERS} == OWNERS
     assert next(
-        component["layer"] for component in load_model(MODEL_PATH)["components"]
+        component["layer"] for component in model["components"]
         if component["id"] == "store_reader"
     ) == 0

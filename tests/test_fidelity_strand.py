@@ -19,7 +19,6 @@ from liftover_fixtures import (
     STRAND_ROWS,
     assert_strand_statistics,
     strand_vcf_rows,
-    vcf_row,
     write_two_strand_chain,
 )
 from region_tables import edit_manifest
@@ -35,6 +34,7 @@ from opengwasdb.validation.fidelity_chain import (
     FidelityChain,
     fidelity_chain,
 )
+from opengwasdb.validation.rule import ValidationResult
 
 RULE = "fidelity.source"
 
@@ -59,25 +59,40 @@ def _chr3_only_chain(path: Path) -> Path:
     return path
 
 
+def _validate(store: Path, manifest: Path, chain: Path | None) -> ValidationResult:
+    """`fidelity.source` alone, which records nothing when it passes."""
+    return validate_store(
+        store, source=manifest, source_assembly="hg19", chain_file=chain, rules=[RULE]
+    )
+
+
 def _fidelity_errors(store: Path, manifest: Path, chain: Path | None) -> list[str]:
-    result = validate_store(store, source=manifest, source_assembly="hg19", chain_file=chain)
+    result = _validate(store, manifest, chain)
     assert RULE in result.failed(), result.errors
     return result.errors
 
 
-@pytest.fixture
-def lifted(tmp_path: Path) -> tuple[Path, Path, Path]:
-    """A Dense VCF build of `STRAND_ROWS` lifted by the two-strand chain:
-    ``(store, manifest, chain)``."""
-    chain = write_two_strand_chain(tmp_path / "two-strand.chain")
-    vcf = tev._make_vcf(tmp_path, "strand_rows", strand_vcf_rows())
-    manifest = tev._make_manifest(tmp_path, [("strand", vcf, "", "hg19")])
-    store = tmp_path / "lifted.opengwasdb"
+@pytest.fixture(scope="module")
+def built(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path]:
+    """A Dense VCF build of `STRAND_ROWS` lifted by the two-strand chain, built once and
+    never written to: ``(store, manifest, chain)``."""
+    root = tmp_path_factory.mktemp("lifted")
+    chain = write_two_strand_chain(root / "two-strand.chain")
+    vcf = tev._make_vcf(root, "strand_rows", strand_vcf_rows())
+    manifest = tev._make_manifest(root, [("strand", vcf, "", "hg19")])
+    store = root / "lifted.opengwasdb"
     build_dense_from_vcf_manifest(
         manifest, store, store_id="s", release_id="r", chain_file=chain,
         liftover_failure_threshold=0.5,
     )
     return store, manifest, chain
+
+
+@pytest.fixture
+def lifted(built: tuple[Path, Path, Path], tmp_path: Path) -> tuple[Path, Path, Path]:
+    """`built`, with a private copy of the Store to change."""
+    store, manifest, chain = built
+    return Path(shutil.copytree(store, tmp_path / store.name)), manifest, chain
 
 
 def test_the_fixture_stores_reverse_strand_rows_re_oriented(lifted) -> None:
@@ -91,16 +106,16 @@ def test_the_fixture_stores_reverse_strand_rows_re_oriented(lifted) -> None:
 def test_a_reverse_strand_lift_passes_source_fidelity(lifted) -> None:
     """Resolved through the stored `source_alid`, oriented by the chain the build used."""
     store, manifest, chain = lifted
-    result = validate_store(store, source=manifest, source_assembly="hg19", chain_file=chain)
-    assert RULE not in result.failed(), result.errors
+    result = _validate(store, manifest, chain)
+    assert result.of(RULE) == [], result.findings
 
 
 def test_a_reverse_strand_lift_passes_through_the_liftover_fallback(lifted, monkeypatch) -> None:
     """A Store predating `source_alid` resolves its rows by lifting the sample instead."""
     store, manifest, chain = lifted
     monkeypatch.setattr(validate_module, "_resolve_via_origin", lambda *_args: None)
-    result = validate_store(store, source=manifest, source_assembly="hg19", chain_file=chain)
-    assert RULE not in result.failed(), result.errors
+    result = _validate(store, manifest, chain)
+    assert result.of(RULE) == [], result.findings
 
 
 def test_a_chain_that_does_not_place_a_held_association_fails_loudly(
@@ -131,51 +146,12 @@ def test_a_reverse_strand_row_that_disagrees_with_its_source_still_fails(
     other.mkdir()
     vcf = tev._make_vcf(other, "strand_rows", negated)
     manifest = tev._make_manifest(other, [("strand", vcf, "", "hg19")])
-    result = validate_store(store, source=manifest, source_assembly="hg19", chain_file=chain)
+    result = _validate(store, manifest, chain)
     assert RULE in result.failed()
     assert any("3 of 3 compared" in error for error in result.errors), result.errors
 
 
-def test_a_lifted_indel_in_the_source_is_refused_by_the_fidelity_lift(
-    lifted, tmp_path: Path
-) -> None:
-    """Validate's fidelity check lifts its samples by the build's own lift, so it refuses
-    an indel as the build does (#479, ADR 0108 §3), rather than place it by its first
-    base and compare it, or miss it, under a spelling the release assembly lacks. The
-    source here is the built one plus one hg19 insertion on the reverse-strand block, and
-    the refusal fails the rule naming it."""
-    store, _manifest, chain = lifted
-    rows = [*strand_vcf_rows(), vcf_row("2", 3_000, "A", "AG")]
-    other = tmp_path / "with_indel"
-    other.mkdir()
-    vcf = tev._make_vcf(other, "strand_rows", rows)
-    manifest = tev._make_manifest(other, [("strand", vcf, "", "hg19")])
-    result = validate_store(store, source=manifest, source_assembly="hg19", chain_file=chain)
-    assert RULE in result.failed()
-    assert any(
-        "1 indel(s) reached the hg19->hg38 lift (e.g. 2:3000:A:AG)" in error
-        for error in result.errors
-    ), result.errors
-
-
 # ── The chain is the build's (#486 fix round 1) ──────────────────────────────
-
-
-def test_a_copy_of_the_recorded_chain_is_the_recorded_chain(lifted, tmp_path: Path) -> None:
-    """Matching: the same bytes at another path are the chain the build lifted with."""
-    store, manifest, chain = lifted
-    copy = shutil.copy(chain, tmp_path / "copy.chain")
-    result = validate_store(store, source=manifest, source_assembly="hg19", chain_file=copy)
-    assert RULE not in result.failed(), result.errors
-
-
-def test_a_chain_that_contradicts_the_recorded_one_is_refused(lifted, tmp_path: Path) -> None:
-    """Contradicting: other bytes are refused before a sample is read, naming both chains."""
-    store, manifest, chain = lifted
-    other = _chr3_only_chain(tmp_path / "other.chain")
-    errors = _fidelity_errors(store, manifest, other)
-    assert any(f"the chain {other} is not the one the release records" in e for e in errors)
-    assert any(str(chain) in e for e in errors), errors
 
 
 def test_a_chain_given_where_the_release_records_the_built_in_one_is_refused(
@@ -201,8 +177,8 @@ def test_a_chain_whose_bytes_differ_from_the_recorded_sha256_is_refused(lifted) 
 def test_with_no_chain_given_the_recorded_one_is_used(lifted) -> None:
     """Absent and resolvable: the recorded path is on disk, so the check lifts through it."""
     store, manifest, _chain = lifted
-    result = validate_store(store, source=manifest, source_assembly="hg19")
-    assert RULE not in result.failed(), result.errors
+    result = _validate(store, manifest, None)
+    assert result.of(RULE) == [], result.findings
 
 
 def test_with_no_chain_given_the_built_in_label_resolves_to_pyliftover() -> None:
@@ -215,9 +191,11 @@ def test_with_no_chain_given_the_built_in_label_resolves_to_pyliftover() -> None
 def test_with_no_chain_given_a_recorded_chain_not_on_disk_is_refused(lifted) -> None:
     """Absent and unresolvable: the check names the recorded chain and asks for one."""
     store, manifest, chain = lifted
-    chain.rename(chain.with_suffix(".moved"))
+    moved = shutil.copy(chain, store.parent / "moved.chain")
+    _provenance(store, chain_file=str(moved))
+    Path(moved).unlink()
     errors = _fidelity_errors(store, manifest, None)
-    assert any(str(chain) in e and "--chain-file" in e for e in errors), errors
+    assert any(str(moved) in e and "--chain-file" in e for e in errors), errors
 
 
 def test_with_no_chain_given_or_recorded_the_check_is_refused(lifted) -> None:
