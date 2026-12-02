@@ -174,13 +174,19 @@ def _summary_rows(data: Any, ids: Sequence[str], rules: str) -> dict[str, dict[s
     if not isinstance(rows, dict) or rows.keys() != set(ids) or len(rows) != len(ids):
         raise ValueError("the Admission counts must name each current Analysis once")
     for analysis, counts in rows.items():
-        _require_reason_counts(analysis, counts)
+        _require_reason_counts(analysis, counts, rules)
     return rows
 
 
-def _require_reason_counts(analysis: str, counts: Any) -> None:
-    if not isinstance(counts, dict) or not counts.keys() <= set(_REASONS):
-        raise ValueError(f"{analysis}: unknown reason in the Admission counts")
+def _require_reason_counts(analysis: str, counts: Any, rules: str) -> None:
+    """``counts`` holds positive counts of reasons of the recorded rule set ``rules`` alone
+    (spec §20.0a): an `admission/17` count of `lift_rsid_disagrees`, #543's, is refused,
+    naming the Analysis and the reason."""
+    if not isinstance(counts, dict):
+        raise ValueError(f"{analysis}: the Admission counts must be an object of reasons")
+    unknown = sorted(set(counts) - set(_reasons(rules)))
+    if unknown:
+        raise ValueError(f"{analysis}: {', '.join(unknown)} is not a reason of {rules}")
     if any(type(n) is not int or n <= 0 for n in counts.values()):
         raise ValueError(
             f"{analysis}: expect positive integer Admission counts for recorded reasons"

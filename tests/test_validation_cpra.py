@@ -1317,7 +1317,10 @@ def test_an_admission_18_hybrid_counting_no_lift_rsid_disagrees_is_refused(
 ) -> None:
     """#543: an `admission/18` Hybrid whose totals lack `lift_rsid_disagrees` was built
     before lifted sites were checked against dbSNP's placements: the membership read
-    refuses it, and the Admission rule names the missing count."""
+    refuses it, and the Admission rule names the missing count. An `admission/17`
+    Hybrid whose shared counts give an Analysis that reason is refused too, naming the
+    Analysis and the reason: per-Analysis counts are judged against the recorded rule
+    set's reasons, not the writer's (spec §20.0a)."""
     for path in (cpra_hybrid, cpra_hybrid / "dense"):
         manifest = _read_manifest(path)
         admission = manifest["provenance"]["admission"]
@@ -1337,6 +1340,24 @@ def test_an_admission_18_hybrid_counting_no_lift_rsid_disagrees_is_refused(
         "has no key 'lift_rsid_disagrees'" in message
         for message in messages(result, "manifest.cpra_admission")
     ), messages(result, "manifest.cpra_admission")
+
+    counts = cpra_hybrid / ADMISSION_COUNTS_FILE
+    data = json.loads(counts.read_bytes())
+    data["rules"] = "admission/17"
+    first = sorted(data["analyses"])[0]
+    data["analyses"][first]["lift_rsid_disagrees"] = 1
+    content = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+    counts.write_bytes(content)
+    for path in (cpra_hybrid, cpra_hybrid / "dense"):
+        manifest = _read_manifest(path)
+        manifest["provenance"]["admission"]["rules"] = "admission/17"
+        manifest["provenance"][ADMISSION_COUNTS_SHA256] = hashlib.sha256(content).hexdigest()
+        _write_manifest(path, manifest)
+    with pytest.raises(
+        AdmissionMembershipError,
+        match=rf"{first}: lift_rsid_disagrees is not a reason of admission/17",
+    ):
+        read_membership_counts(open_store(cpra_hybrid, refuse_declarations=False), ids)
 
 
 def test_a_cpra_hybrid_checks_dense_grid_rows_with_a_malformed_shared_rsid_index(
