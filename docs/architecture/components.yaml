@@ -161,7 +161,7 @@ components:
     container: engine
     layer: 4
     stages: [cross]
-    summary: Representation-only repairs, the SE re-encode of existing Store Releases, layout conversion, and the rewrite to format 0.3.0 with the query digests that prove it, and its conversion of a 0.2.0-0.2.2 Dense release (#492); the in-place recount of a release's Top-Hit Counts from its tiers, `opengwasdb recount-top-hits` (#509, ADR 0107).
+    summary: Representation-only repairs, the SE re-encode of existing Store Releases, layout conversion, and the rewrite to format 0.3.0 with the query digests that prove it, and its conversion of a 0.2.0-0.2.2 Dense release (#492); the in-place recount of a release's Top-Hit Counts from its tiers, `opengwasdb recount-top-hits` (#509, ADR 0107). Splice is its own component (`splice`).
     paths: [opengwasdb/repair.py, opengwasdb/reencode.py, opengwasdb/store/convert.py, opengwasdb/store/query_digests.py, opengwasdb/store/rewrite.py, opengwasdb/store/legacy_conversion.py, opengwasdb/store/legacy_expected.py, opengwasdb/store/legacy_masking.py, opengwasdb/store/legacy_quality.py, opengwasdb/store/top_hit_counts.py]
   - id: clumps
     name: Clumps
@@ -170,6 +170,18 @@ components:
     stages: [build, complete]
     summary: The Clumps of a Store Release's 5e-8 tier and n_loci_5e8, clumped against each Assigned Ancestry's LD Store and written in place by `opengwasdb clump` (ADR 0106); builders never call it.
     paths: [opengwasdb/clumps.py]
+  - id: splice
+    name: Hybrid Release Splice
+    container: engine
+    layer: 4
+    stages: [cross]
+    summary: Stages a replacement of a completed Hybrid Store Release, changes Analysis membership, rebuilds derived outputs and proves the retained and added answers, `opengwasdb splice-release` (#521, #522, #508, ADR 0112).
+    paths:
+      - opengwasdb/layouts/hybrid/splice.py
+      - opengwasdb/layouts/hybrid/splice_add.py
+      - opengwasdb/layouts/hybrid/splice_cpra.py
+      - opengwasdb/layouts/hybrid/splice_proof.py
+      - opengwasdb/layouts/hybrid/splice_se.py
   # opengwasdb.ld, imported from opengwas/ogld whole (#455), is six components
   # on the engine's layers (#459). Its own layering: format at the
   # bottom, then store, genotypes, build and query, cli on top. build and query

@@ -58,6 +58,7 @@ def _make_rho_source(tmp_path, seed: int = 0):
     return path
 
 
+
 @pytest.fixture
 def rho_store_path(tmp_path):
     source = _make_rho_source(tmp_path)
@@ -72,8 +73,6 @@ def rho_store_path(tmp_path):
     return store_path
 
 
-# ── Distance-thinned variant selection ───────────────────────────────────────
-
 
 def test_select_thinned_variants_keeps_first_per_window_per_chromosome():
     chromosomes = np.array(["1", "1", "1", "2", "2"])
@@ -84,10 +83,6 @@ def test_select_thinned_variants_keeps_first_per_window_per_chromosome():
     assert idx.tolist() == [0, 2, 3, 4]
     assert select_thinned_variants(np.array([]), np.array([]), window_bp=1000).tolist() == []
 
-
-# ── Estimator (ADR 0025 "Estimator") ─────────────────────────────────────────
-# No vendored pleiodb reference is available in this repo, so correctness is
-# validated against a known generative model rather than a golden fixture.
 
 
 def test_estimate_rho_cml_recovers_known_correlation_and_nan_below_min_nulls():
@@ -108,8 +103,6 @@ def test_estimate_rho_cml_recovers_known_correlation_and_nan_below_min_nulls():
     # Below min_nulls -> NaN, regardless of how good the data is.
     assert math.isnan(estimate_rho_cml(x[:10], y[:10], z_thresh=1.0, min_nulls=500))
 
-
-# ── Validation (issue #55) ────────────────────────────────────────────────────
 
 
 def test_two_rho_defects_are_both_reported(rho_store_path):
@@ -132,8 +125,6 @@ def test_two_rho_defects_are_both_reported(rho_store_path):
     ]
 
 
-# ── Parallel/serial parity (issue 050) ───────────────────────────────────────
-
 
 def test_parallel_build_matches_serial_build(rho_store_path, tmp_path):
     parallel_path = tmp_path / "rho-store-parallel.opengwasdb"
@@ -154,8 +145,6 @@ def test_parallel_build_matches_serial_build(rho_store_path, tmp_path):
         np.asarray(serial_group["n_null"][:]), np.asarray(parallel_group["n_null"][:])
     )
 
-
-# ── A residual Store: Rho is built from decoded Z (issue #142) ───────────────
 
 
 def _residual_rho_store(tmp_path):
@@ -198,6 +187,7 @@ def _residual_rho_store(tmp_path):
         chunk_shape=(100, 2),
     )
     return store_path
+
 
 
 def test_build_dense_rho_on_a_residual_store_reads_decoded_z(tmp_path):
@@ -252,5 +242,3 @@ def test_build_dense_rho_on_a_residual_store_reads_decoded_z(tmp_path):
     # The add-in-place Rho group leaves the residual se plane queryable and
     # still residual-coded -- nothing about building Rho rewrites se.
     assert StoreManifest.load(store_path).encoding.se.is_residual
-
-

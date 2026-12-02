@@ -23,7 +23,9 @@ from collections.abc import Iterator
 
 import numpy as np
 
+from opengwasdb.store.open import check_hybrid_component_format
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
+from opengwasdb.store_reader.format import UnsupportedFormatVersion
 from opengwasdb.store_reader.hybrid import (
     check_dense_to_shared,
     dense_to_shared_length_fault,
@@ -93,6 +95,15 @@ def plan(target: Target) -> Iterator[str]:
         )
 
 
+def component_format(target: Target) -> Iterator[str]:
+    """The Dense Component has the format its Hybrid root shares its Variant Axis with
+    (spec §16)."""
+    try:
+        check_hybrid_component_format(target.store, component(target).store)
+    except UnsupportedFormatVersion as exc:
+        yield str(exc)
+
+
 def coverage(target: Target) -> Iterator[str]:
     """The map names one shared row for each Dense Component row, and the shared row
     each maps to holds that row's variant.
@@ -142,6 +153,13 @@ def _alids(axis: AnyVariantAxis, rows: list[int]) -> list[str | None]:
 
 #: The rules about the Dense Component, once it has opened as one.
 COMPONENT_RULES: tuple[Rule, ...] = (
+    Check(
+        name="hybrid.component_format",
+        kinds=Kind.RELEASE,
+        when=is_hybrid,
+        after=(COMPONENT,),
+        run=component_format,
+    ),
     Check(name="hybrid.plan", kinds=Kind.RELEASE, when=is_hybrid, after=(COMPONENT,), run=plan),
     Check(
         name="hybrid.coverage",

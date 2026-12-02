@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 from store_assertions import assert_hybrid_stores_match
@@ -39,7 +40,13 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
     unknown until Pass 2, so the fold has real work to record.
     """
     manifest = _hybrid_manifest(tmp_path)
+    written = tmp_path / "panel-only.variant-ref.tsv.gz"
+    if written.exists():
+        # Written once: a second write differs in its gzip header, and a build records
+        # the digest of the reference it read (`build_inputs`, ADR 0112 §3).
+        return manifest, written
     return manifest, _write_reference_artifact(tmp_path, manifest, panel_only=True)
+
 
 
 def _build(manifest: Path, reference: Path, store: Path, **overrides: object):
@@ -47,6 +54,7 @@ def _build(manifest: Path, reference: Path, store: Path, **overrides: object):
     return build_hybrid_from_vcf_manifest(
         manifest, store, variant_reference=reference, store_id="s", release_id="r", **overrides
     )
+
 
 
 def _crashing_fit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -63,15 +71,17 @@ def _crashing_fit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hybrid_build, "_fit_joint_se", _explode)
 
 
+
 def _failed_checkpointed_build(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, name: str = "resumed.opengwasdb"
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, name: str = "resumed.opengwasdb",
+    inputs: tuple[Path, Path] | None = None,
 ) -> Path:
     """Build the fixture with --checkpoint until the joint SE fit fails.
 
     Returns the store path the failed run never published, with the injected
     failure undone so the caller can resume the real build.
     """
-    manifest, reference = _fixture(tmp_path)
+    manifest, reference = inputs if inputs is not None else _fixture(tmp_path)
     store = tmp_path / name
     _crashing_fit(monkeypatch)
     with pytest.raises(RuntimeError, match="simulated crash in the joint SE fit"):
@@ -80,12 +90,17 @@ def _failed_checkpointed_build(
     return store
 
 
+
 def _dir_bytes(path: Path) -> int:
     return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
 
 
-def _assert_manifests_match(before: Path, after: Path) -> None:
-    """Both manifests equal apart from `created_at`, as byte-identity defines.
+
+def _assert_manifests_match(
+    before: Path, after: Path, *, inputs: dict[str, tuple[Any, Any]] | None = None
+) -> None:
+    """Both manifests equal apart from `created_at`, as byte-identity defines, and
+    apart from the `build_inputs` keys `inputs` names, each as the two builds were given.
 
     `assert_hybrid_stores_match` covers every decoded array, the variant
     tables and `analyses.tsv` but deliberately skips the manifests, whose
@@ -97,7 +112,12 @@ def _assert_manifests_match(before: Path, after: Path) -> None:
         two = json.loads((after / name).read_text(encoding="utf-8"))
         one.pop("created_at", None)
         two.pop("created_at", None)
+        for key, (first, second) in (inputs or {}).items():
+            if "build_inputs" in one.get("provenance", {}):
+                assert (one["provenance"]["build_inputs"].pop(key),
+                        two["provenance"]["build_inputs"].pop(key)) == (first, second), key
         assert one == two, name
+
 
 
 @pytest.fixture(scope="module")
@@ -109,6 +129,7 @@ def plain_build(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, P
     plain = root / "plain.opengwasdb"
     _build(manifest, reference, plain)
     return manifest, reference, plain
+
 
 
 class TestCheckpointedBuild:
@@ -159,6 +180,7 @@ class TestCheckpointedBuild:
         assert validate_store(store).ok
         assert_hybrid_stores_match(plain, store)
         _assert_manifests_match(plain, store)
+
 
 
 class TestRefusals:
@@ -304,5 +326,3 @@ class TestRefusals:
 
         assert _build(manifest, reference, store, overwrite=True).n_overflow == 1
         assert not checkpoint_dir_for(store).exists()
-
-

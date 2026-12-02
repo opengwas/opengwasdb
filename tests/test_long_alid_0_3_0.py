@@ -60,10 +60,12 @@ def _dense(root: Path) -> Path:
     return dense_release(root, ROWS)
 
 
+
 def _hybrid(root: Path, *, on_panel: bool) -> Path:
     return hybrid_release(
         root, ROWS, [*LONG_ALIDS, "1:900000:A:G"] if on_panel else ["1:900000:A:G"]
     )
+
 
 
 def _probe(store: Path) -> dict:
@@ -74,10 +76,12 @@ def _probe(store: Path) -> dict:
     return json.loads(out.stdout)
 
 
+
 def test_the_fixture_alids_are_over_32_bytes_and_two_share_32() -> None:
     encoded = [alid.encode() for alid in LONG_ALIDS]
     assert all(len(alid) > 32 for alid in encoded)
     assert encoded[0][:32] == encoded[1][:32] and encoded[0] != encoded[1]
+
 
 
 def test_lookup_and_phewas_by_a_long_alid_return_its_row_without_pysam(
@@ -86,7 +90,7 @@ def test_lookup_and_phewas_by_a_long_alid_return_its_row_without_pysam(
     """On a Hybrid whose panel holds the long ALIDs, so its Dense Component names them
     through the shared sidecar."""
     store = _hybrid(tmp_path, on_panel=True)
-    assert json.loads((store / "manifest.json").read_text())["format_version"] == "0.3.0"
+    assert json.loads((store / "manifest.json").read_text())["format_version"] == "0.3.1"
     found = _probe(store)
     assert found.pop("pysam") is False
     rows = {alid: found[alid]["lookup"][0] for alid in LONG_ALIDS}
@@ -99,5 +103,3 @@ def test_lookup_and_phewas_by_a_long_alid_return_its_row_without_pysam(
     legacy = Path(shutil.copytree(store, tmp_path / "as-0.2.3"))
     as_0_2_3(legacy)
     assert _probe(legacy) | {"pysam": False} == found | {"pysam": False}
-
-

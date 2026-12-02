@@ -13,6 +13,7 @@ Off-panel (→ Ragged Overflow):
 from __future__ import annotations
 
 import gzip
+import json
 import shutil
 import weakref
 from pathlib import Path
@@ -68,10 +69,12 @@ def _vcf_header(study_type: str = "Continuous") -> str:
     )
 
 
+
 def make_vcf(tmp_path: Path, name: str, rows: list[str], study_type: str = "Continuous") -> Path:
     path = tmp_path / f"{name}.vcf"
     path.write_text(_vcf_header(study_type) + "".join(rows), encoding="utf-8")
     return path
+
 
 
 def make_manifest(
@@ -103,10 +106,12 @@ def make_manifest(
     return manifest
 
 
+
 def _panel(tmp_path: Path) -> Path:
     panel = tmp_path / "panel.txt"
     panel.write_text(f"{HG38_ALID_1}\n{HG38_ALID_3}\n", encoding="utf-8")
     return panel
+
 
 
 @pytest.fixture(scope="module")
@@ -145,12 +150,14 @@ def _hybrid_store_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return store_path
 
 
+
 @pytest.fixture
 def hybrid_store(tmp_path: Path, _hybrid_store_seed: Path) -> Path:
     """Give each test an isolated copy of an expensive, immutable seed store."""
     store_path = tmp_path / _hybrid_store_seed.name
     shutil.copytree(_hybrid_store_seed, store_path)
     return store_path
+
 
 
 def test_the_hybrid_release_round_trips(_hybrid_store_seed):
@@ -222,8 +229,6 @@ def test_the_hybrid_release_round_trips(_hybrid_store_seed):
     assert result.ok, result.errors
 
 
-# ── Validation (issue 059) ───────────────────────────────────────────────────
-
 
 def test_validate_catches_imputed_overflow(hybrid_store):
     """An imputed array on the overflow must fail — the overflow is never imputed."""
@@ -241,6 +246,7 @@ def test_validate_catches_imputed_overflow(hybrid_store):
     assert any("overflow" in e.lower() and "imputed" in e.lower() for e in result.errors)
 
 
+
 def test_validate_catches_disjoint_violation(hybrid_store):
     """Point an overflow entry at an on-panel variant → disjoint partition fails."""
     dense_to_shared = np.load(hybrid_store / "dense" / "dense_to_shared.npy")
@@ -255,6 +261,7 @@ def test_validate_catches_disjoint_violation(hybrid_store):
     assert any("disjoint" in e.lower() for e in result.errors)
 
 
+
 def test_validate_catches_overflow_top_hit_offsets(hybrid_store):
     root = open_store(hybrid_store).arrays(mode="r+")
     offsets = root["top_hits/p_5e_04/analysis_offsets"][:]
@@ -265,11 +272,6 @@ def test_validate_catches_overflow_top_hit_offsets(hybrid_store):
     assert not result.ok
     assert any("invalid analysis offsets" in error for error in result.errors)
 
-
-# --- GWAS-SSF source_reader_capability (issue #84) ---
-
-
-# --- source_assembly (issue #85): per-row declared source genome build ---
 
 
 def _manifest_with_source_assembly(
@@ -290,10 +292,161 @@ def _manifest_with_source_assembly(
     return manifest
 
 
-# --- Phase-split seam locks (issue #130) --------------------------------------
+
+def _two_assembly_collision(tmp_path: Path) -> tuple[Path, Path]:
+    """The manifest and panel of `test_two_assemblies_colliding_on_one_hg38_alid_...`:
+    an hg19 row lifting onto HG38_ALID_2, an hg38 row naming it directly, and an hg19
+    row lifting cleanly onto HG38_ALID_3, the one panel row."""
+    # trait_vcf (hg19): 1:1000000 lifts onto 1:1064620 (HG38_ALID_2).
+    # trait_ssf (hg38): a literal 1:1064620 row, no lift. The raw tuples
+    # differ (1000000 vs 1064620), so this is a post-liftover provenance
+    # collision -- NOT the cross-assembly ambiguous-tuple case _lift_manifest_
+    # variants drops outright, which is tested in the dense suite.
+    assert HG19_POS_2 != 1_064_620
+    vcf_hg19 = make_vcf(
+        tmp_path, "trait_vcf",
+        [f"1\t{HG19_POS_2}\t.\tC\tT\t.\tPASS\t.\tES:SE\t1.5:0.3\n"],
+    )
+    vcf_hg38 = make_vcf(
+        tmp_path, "trait_ssf",
+        ["1\t1064620\t.\tC\tT\t.\tPASS\t.\tES:SE\t2.0:0.4\n"],
+    )
+    # trait_clean (hg19) lifts to a *different* ALID (HG38_ALID_3), so the
+    # build also records a positive provenance row to compare the None against.
+    vcf_clean = make_vcf(
+        tmp_path, "trait_clean",
+        [f"1\t{HG19_POS_3}\t.\tG\tA\t.\tPASS\t.\tES:SE\t0.6:0.2\n"],
+    )
+    manifest = _manifest_with_source_assembly(
+        tmp_path,
+        [
+            ("trait_vcf", vcf_hg19, "Trait VCF", ""),
+            ("trait_ssf", vcf_hg38, "Trait SSF", "hg38"),
+            ("trait_clean", vcf_clean, "Trait Clean", ""),
+        ],
+    )
+    panel = tmp_path / "panel.txt"
+    panel.write_text(f"{HG38_ALID_3}\n", encoding="utf-8")
+
+    return manifest, panel
 
 
-# ── single-pass builds from a precomputed variant reference (issue #186) ─────
+
+def _collided_alids(store: Path) -> list[str]:
+    """The ALIDs of the rows the release's collision record holds."""
+    from opengwasdb.store.collisions import recorded
+
+    opened = open_store(store)
+    record = recorded(opened)
+    assert record is not None and record.known is None
+    return [r.alid for r in opened.variant_axis(aliases=False).records()
+            if r.variant_index in set(record.collided.tolist())]
+
+
+
+@pytest.fixture(scope="module")
+def collision_build(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The two-assembly collision build, once for the module's record checks."""
+    root = tmp_path_factory.mktemp("collision")
+    manifest, panel = _two_assembly_collision(root)
+    store = root / "store.opengwasdb"
+    build_hybrid_from_vcf_manifest(manifest, store, reference_panel=panel,
+                                   store_id="s", release_id="r")
+    assert validate_store(store).ok
+    return store
+
+
+
+def test_the_collision_build_stamps_its_shared_axis_only(collision_build: Path) -> None:
+    root = open_store(collision_build)
+    assert root.manifest.format_version == "0.3.1"
+    assert root.dense_component().manifest.format_version == "0.3.0"
+
+
+
+@pytest.mark.parametrize(("version", "missing", "rules"), [
+    ("0.3.0", "nothing", {"manifest.format_stamp", "envelope.closed"}),
+    ("0.3.1", "record", {"manifest.format_stamp"}),
+    ("0.3.1", "sidecar", {"variant_table.collisions_recorded"}),
+])
+def test_validate_refuses_a_hybrid_collision_stamp_mismatch(
+    collision_build: Path, tmp_path: Path, version: str, missing: str, rules: set[str],
+) -> None:
+    from opengwasdb.store.collisions import COLLIDED_FILENAME, COLLISIONS
+
+    store = Path(shutil.copytree(collision_build, tmp_path / collision_build.name))
+    path = store / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["format_version"] = version
+    if missing == "record":
+        del manifest["provenance"]["build_inputs"][COLLISIONS]
+    if missing != "nothing":
+        (store / COLLIDED_FILENAME).unlink()
+    path.write_text(json.dumps(manifest))
+    assert validate_store(store).failed() == rules
+
+
+
+def _row_of(store: Path, alid: str) -> int:
+    return next(r.variant_index for r in open_store(store).variant_axis(aliases=False).records()
+                if r.alid == alid)
+
+
+
+@pytest.mark.parametrize("case", ["names its source", "beyond the axis", "duplicate",
+                                  "entry null", "count wrong"])
+def test_a_collision_record_that_is_not_the_axis_s_is_refused(
+    collision_build: Path, tmp_path: Path, case: str
+) -> None:
+    """`variant_table.collisions_recorded`: the entry is counts, and the sidecar strictly
+    ascending rows of the axis, each written with no source_alid (#522)."""
+    from opengwasdb.store.collisions import COLLIDED_FILENAME, ROW_DTYPE
+
+    store = Path(shutil.copytree(collision_build, tmp_path / collision_build.name))
+    collided, named = _row_of(store, HG38_ALID_2), _row_of(store, HG38_ALID_3)
+    rows = {"names its source": [named], "beyond the axis": [collided, 10**6],
+            "duplicate": [collided, collided]}.get(case)
+    written = json.loads((store / "manifest.json").read_text())
+    entry = written["provenance"]["build_inputs"]
+    if rows is not None:
+        np.save(store / COLLIDED_FILENAME, np.asarray(rows, dtype=ROW_DTYPE))
+        entry["source_alid_collisions"]["n_rows"] = len(rows)
+    elif case == "entry null":
+        entry["source_alid_collisions"] = None
+    else:
+        entry["source_alid_collisions"]["n_rows"] = 2
+    (store / "manifest.json").write_text(json.dumps(written))
+    result = validate_store(store)
+    assert result.failed() == {"variant_table.collisions_recorded"}
+    (message,) = [f.message for f in result.findings
+                  if f.rule == "variant_table.collisions_recorded"]
+    assert message.startswith(("variant_source_alid_collisions.npy:",
+                               "provenance.build_inputs.source_alid_collisions "))
+    assert str(store) not in message
+
+
+
+def test_a_resumed_build_keeps_its_collision_record(tmp_path, monkeypatch):
+    """The collision record is the axis's, read from the provenance map the checkpoint
+    holds, so a build resumed after a crash records the same collided rows (#522)."""
+    from opengwasdb.layouts.hybrid.build import resume_hybrid_build
+    from opengwasdb.layouts.hybrid.checkpoint import checkpoint_dir_for
+
+    manifest, panel = _two_assembly_collision(tmp_path)
+    store = tmp_path / "resumed.opengwasdb"
+
+    def explode(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("simulated crash in the joint SE fit")
+
+    monkeypatch.setattr(hybrid_build, "_fit_joint_se", explode)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        build_hybrid_from_vcf_manifest(manifest, store, reference_panel=panel,
+                                       store_id="s", release_id="r", checkpoint=True)
+    monkeypatch.undo()
+    assert not store.exists() and checkpoint_dir_for(store).exists()
+    resume_hybrid_build(checkpoint_dir_for(store))
+    assert _collided_alids(store) == [HG38_ALID_2]
+
 
 
 def _hybrid_manifest(tmp_path: Path) -> Path:
@@ -318,6 +471,7 @@ def _hybrid_manifest(tmp_path: Path) -> Path:
     return make_manifest(
         tmp_path, [("trait_a", vcf1, "Trait A"), ("trait_b", vcf2, "Trait B")]
     )
+
 
 
 def _write_reference_artifact(
@@ -355,6 +509,7 @@ def _write_reference_artifact(
     return path
 
 
+
 def _assert_hybrid_build_fails_naming_keys(
     manifest: Path, store: Path, reference: Path, *keys: str
 ) -> None:
@@ -366,6 +521,7 @@ def _assert_hybrid_build_fails_naming_keys(
     message = str(excinfo.value)
     for key in keys:
         assert key in message
+
 
 
 def _cross_analysis_collision_fixture(tmp_path: Path) -> tuple[Path, Path]:
@@ -406,6 +562,7 @@ def _cross_analysis_collision_fixture(tmp_path: Path) -> tuple[Path, Path]:
         reoriented=(),
     )
     return manifest, reference
+
 
 
 class TestVariantReference:
@@ -637,14 +794,13 @@ class TestVariantReference:
         assert not (admission_record_for(store) / "dropped" / "0.fold.tsv.gz").exists()
 
 
-# ── Off-reference key resolution stays memory-bounded (ticket #222 review) ──
-
 
 def _hg38_key_run(positions: range, column: int = 0) -> KeyRun:
     """A column run of distinct packed hg38 SNV keys."""
     keys = np.array([encode_key(f"1:{position}:A:G") for position in positions], dtype=np.uint64)
     empty = np.empty(0, dtype=np.uint64)
     return column_run(keys, empty, empty, column=column, assembly_bit=HG38)
+
 
 
 class _LiveRuns:
@@ -663,13 +819,16 @@ class _LiveRuns:
         return run
 
 
+
 def _key_prepared(spill_dir: Path, n: int) -> SimpleNamespace:
     rows = [SimpleNamespace(source_assembly="hg38") for _ in range(n)]
     return SimpleNamespace(spill_dir=spill_dir, manifest_rows=rows)
 
 
+
 def _key_options(n_workers: int) -> SimpleNamespace:
     return SimpleNamespace(n_workers=n_workers, liftover_failure_threshold=1.0, chain_file=None)
+
 
 
 def test_off_reference_resolution_folds_worker_results_as_they_arrive(monkeypatch):
@@ -693,6 +852,7 @@ def test_off_reference_resolution_folds_worker_results_as_they_arrive(monkeypatc
     assert max(live.live_counts) <= 1, f"worker results retained: {live.live_counts}"
 
 
+
 def _write_unknown_spill(spill_dir: Path, col: int, raw_keys: list[str]) -> None:
     """A column's ``.unk`` spill and side file, as Pass 2 writes them."""
     encoded = encode_keys(raw_keys)
@@ -702,6 +862,7 @@ def _write_unknown_spill(spill_dir: Path, col: int, raw_keys: list[str]) -> None
         hashed_index=encoded.hashed_index,
     )
     hybrid_build._write_unknown_side_file(spill_dir, col, encoded.hashed_raw)
+
 
 
 def test_off_reference_resolution_reads_hashed_raw_keys_after_the_merge(tmp_path):
@@ -717,6 +878,7 @@ def test_off_reference_resolution_reads_hashed_raw_keys_after_the_merge(tmp_path
     assert not [path for path in tmp_path.iterdir() if "keyrun" in path.name]
 
 
+
 def test_hashed_raw_read_refuses_a_side_file_that_no_longer_matches(tmp_path):
     """The merge verified each hashed key by its check hash; reading the raw
     key back must re-verify it rather than trust whatever the file now says."""
@@ -728,22 +890,17 @@ def test_hashed_raw_read_refuses_a_side_file_that_no_longer_matches(tmp_path):
         hybrid_build._column_hashed_raw((tmp_path, 0, value, right + np.uint64(1)))
 
 
-# ── rsids for a single-pass variant-reference build (issue #255) ─────────────
-#
-# The single-pass path equals the two-pass path by construction: when the
-# reference names no rsids it runs Pass 1's own harvest -- the same
-# `stream_variants` superset, the same `(rank, site)` ordering -- so a row the
-# association stream never sees, or Hybrid admission rejects, still names its
-# variant.
 
 #: A fourth, off-panel site only one source observes.
 HG38_ALID_4 = "1:2000000:C:T"
+
 
 
 def _hybrid_axis_rsids(store: Path) -> dict[str, str]:
     with gzip.open(store / "variants.tsv.gz", "rt", encoding="utf-8") as handle:
         rows = [line.rstrip("\n").split("\t") for line in handle if not line.startswith("#")]
     return {row[5]: ("" if row[6] == "." else row[6]) for row in rows}
+
 
 
 class TestVariantReferenceRsids:
@@ -901,11 +1058,6 @@ class TestVariantReferenceRsids:
         assert "stored with no rsid" not in caplog.text
 
 
-# ── The lift's strand, and the statistics it re-orients (issue #284) ─────────
-#
-# As in test_dense_vcf_build.py: the fixture chain mirrors chr2 and leaves chr3
-# alone, and `liftover_fixtures.STRAND_ROWS` states what each row must store.
-
 
 def _components_by_alid(store_path: Path) -> dict[str, str]:
     """Which component each Store variant is stored in: `dense` or `overflow`.
@@ -924,6 +1076,7 @@ def _components_by_alid(store_path: Path) -> dict[str, str]:
         for index, alid in alid_by_shared.items()
         if index in dense_shared or index in overflow_shared
     }
+
 
 
 def test_single_pass_build_from_an_extracted_artifact_reorients_as_two_pass(tmp_path):
@@ -949,6 +1102,7 @@ def test_single_pass_build_from_an_extracted_artifact_reorients_as_two_pass(tmp_
     assert set(_components_by_alid(store_path).values()) == {"dense"}
     with query_store(store_path) as query:
         assert_strand_statistics(query, "trait")
+
 
 
 def test_single_pass_off_reference_lift_refuses_to_store_unoriented_statistics(tmp_path):
@@ -984,6 +1138,7 @@ def test_single_pass_off_reference_lift_refuses_to_store_unoriented_statistics(t
     assert not store_path.exists(), "a failed build must not leave a release behind"
 
 
+
 def test_a_two_pass_build_refuses_an_off_reference_spill(tmp_path, monkeypatch):
     """D6 (issue #357): a two-pass axis is the sources' whole union, so Pass 2
     drops and logs an unmatched row and nothing folds a `.unk` spill. One that
@@ -1003,5 +1158,3 @@ def test_a_two_pass_build_refuses_an_off_reference_spill(tmp_path, monkeypatch):
             _hybrid_manifest(tmp_path), tmp_path / "store.opengwasdb",
             reference_panel=_panel(tmp_path), store_id="s", release_id="r",
         )
-
-

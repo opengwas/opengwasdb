@@ -10,13 +10,13 @@ answer NaN.
 
 from __future__ import annotations
 
-import json
 import shutil
 from pathlib import Path
 
 import numpy as np
 import pytest
 import zarr
+from completion_state import declare_reference_completed
 from overflow_only_hybrid import (
     ANALYSES,
     OVERFLOW_ONLY,
@@ -49,9 +49,11 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return overflow_only_hybrid(tmp_path_factory.mktemp("overflow-only-hybrid"))
 
 
+
 @pytest.fixture
 def hybrid(built: Path, tmp_path: Path) -> Path:
     return Path(shutil.copytree(built, tmp_path / "hybrid.opengwasdb"))
+
 
 
 @pytest.fixture(scope="module")
@@ -62,17 +64,21 @@ def rho_built(built: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
     return release
 
 
+
 @pytest.fixture
 def with_rho(rho_built: Path, tmp_path: Path) -> Path:
     return Path(shutil.copytree(rho_built, tmp_path / "hybrid.opengwasdb"))
+
 
 
 def _rho_group(release: Path, mode: str = "r") -> zarr.Group:
     return zarr.open_group(release / "dense" / "data.zarr" / "rho", mode=mode)
 
 
+
 def _record(release: Path, overflow_only: list) -> None:
     _rho_group(release, "r+").attrs[OVERFLOW_ONLY_ATTR] = overflow_only
+
 
 
 def test_a_ragged_release_is_refused(range_releases: dict[str, Path], tmp_path: Path):
@@ -80,6 +86,7 @@ def test_a_ragged_release_is_refused(range_releases: dict[str, Path], tmp_path: 
     with pytest.raises(RhoBuildPathError, match="Ragged"):
         build_dense_rho(ragged)
     assert not (ragged / "data.zarr" / "rho").exists()
+
 
 
 def test_the_cli_takes_the_hybrid_and_refuses_its_dense_component(hybrid: Path):
@@ -99,17 +106,11 @@ def test_the_cli_takes_the_hybrid_and_refuses_its_dense_component(hybrid: Path):
     assert (hybrid / "dense" / "data.zarr" / "rho").is_dir()
 
 
+
 def _complete_in_name(release: Path, imputed_columns: list[int] | None) -> None:
     """Declare the Dense Component Reference-Completed; with `imputed_columns`, give it
     an imputed mask flagging every observed cell of those Analyses imputed."""
-    manifest_path = release / "dense" / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["completion_state"] = "reference_completed"
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-    # The store records its state too, and a reader refuses the two disagreeing (ogquery#13).
-    store_arrays.open_group_for_write(release / "dense" / "data.zarr", "a").attrs[
-        "completion_state"
-    ] = "reference_completed"
+    declare_reference_completed(release / "dense")
     if imputed_columns is None:
         return
     component = open_store(release).dense_component()
@@ -124,12 +125,14 @@ def _complete_in_name(release: Path, imputed_columns: list[int] | None) -> None:
     )
 
 
+
 def test_a_completed_component_without_its_mask_is_refused(hybrid: Path):
     """Read without its imputed mask, every imputed Z would pass for observed."""
     _complete_in_name(hybrid, None)
     with pytest.raises(ValueError, match="imputed mask"):
         build_dense_rho(hybrid, **RHO_OPTIONS)
     assert not (hybrid / "dense" / "data.zarr" / "rho").exists()
+
 
 
 def test_imputed_z_is_never_observed(hybrid: Path):
@@ -142,6 +145,7 @@ def test_imputed_z_is_never_observed(hybrid: Path):
     assert (group["n_null"][:] == 0).all()
 
 
+
 def test_validation_requires_exactly_the_overflow_only_analyses(with_rho: Path):
     """Membership is a fact of the Dense Component -- no observed association there --
     not of null support: `trait_d` has none and is Dense, so a record listing it
@@ -149,6 +153,7 @@ def test_validation_requires_exactly_the_overflow_only_analyses(with_rho: Path):
     NaN for it) would."""
     _record(with_rho, [OVERFLOW_ONLY_INDEX, UNTHINNED_ONLY_INDEX])
     assert validate_store(with_rho).failed() == {"rho.overflow_only"}
+
 
 
 def test_a_malformed_record_is_refused_not_coerced(with_rho: Path):
@@ -161,6 +166,7 @@ def test_a_malformed_record_is_refused_not_coerced(with_rho: Path):
     finally:
         query.close()
     assert "rho.overflow_only" in validate_store(with_rho).failed()
+
 
 
 def test_the_existing_rho_rules_judge_the_dense_components_matrix(with_rho: Path):
@@ -177,5 +183,3 @@ def test_the_existing_rho_rules_judge_the_dense_components_matrix(with_rho: Path
     report = validate_store(with_rho)
     assert report.failed() == {"rho.values"}, report.errors
     assert [f.target for f in report.of("rho.values")] == ["dense/data.zarr"], report.errors
-
-

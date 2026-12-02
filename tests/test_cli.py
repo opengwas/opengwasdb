@@ -24,6 +24,7 @@ def _build_dense(source_path, store_path, *options: str):
     )
 
 
+
 def _fixture_store(tmp_path, source_path):
     """The `cli-fixture` Store of the fixture source, built through the CLI."""
     store_path = tmp_path / "cli-store.opengwasdb"
@@ -34,6 +35,7 @@ def _fixture_store(tmp_path, source_path):
     return store_path, build
 
 
+
 def test_format_p_underflow_and_nan():
     # Ordinary p, e.g. p=0.05 -> log10(p) ~= -1.301.
     assert _format_p(0.05, math.log10(0.05)) == "0.05"
@@ -41,6 +43,7 @@ def test_format_p_underflow_and_nan():
     # |z|=47.8), an explicit sentinel replaces a silent 0.
     assert _format_p(0.0, -320.0) == "<1e-300"
     assert _format_p(math.nan, math.nan) == "NA"
+
 
 
 def test_cli_build_validate_info_and_query_workflow(tmp_path, source_path):
@@ -93,6 +96,7 @@ def test_cli_build_validate_info_and_query_workflow(tmp_path, source_path):
     _assert_info_and_validate_format_json(runner, store_path, tmp_path, build)
 
 
+
 def _assert_variant_info_adds_only_rsid(runner, store_path):
     without_it = runner.invoke(app, ["query-phewas", str(store_path), "rs1"])
     assert without_it.exit_code == 0, without_it.output
@@ -119,6 +123,7 @@ def _assert_variant_info_adds_only_rsid(runner, store_path):
         assert variant_row[:2] + variant_row[3:] == default_row
 
 
+
 def _assert_regenerate_overview_rewrites_from_persisted_data_only(runner, store_path):
     # A 0.3.0 Observed-Only release has no index.sqlite (#471); the command must not
     # make one.
@@ -141,6 +146,7 @@ def _assert_regenerate_overview_rewrites_from_persisted_data_only(runner, store_
     assert (store_path / "analyses.tsv").read_text(encoding="utf-8") == analyses_tsv_before
 
 
+
 def test_cli_build_dense_refuses_a_coverage_a_dense_matrix_cannot_hold(tmp_path, source_path):
     """Issue #298: `--association-coverage cis` is refused before any build runs,
     as a CLI error naming the option rather than a traceback out of the builder.
@@ -157,6 +163,7 @@ def test_cli_build_dense_refuses_a_coverage_a_dense_matrix_cannot_hold(tmp_path,
     assert build.exit_code != 0
     assert "can carry only gwas" in normalize_cli_output(build.output)
     assert not store_path.exists()
+
 
 
 def _assert_info_and_validate_format_json(runner, store_path, tmp_path, build):
@@ -178,8 +185,9 @@ def _assert_info_and_validate_format_json(runner, store_path, tmp_path, build):
     assert set(info_data) == {
         "store_id", "release_id", "format_version", "primary_layout",
         "association_coverage", "completion_state", "reference_assembly", "encoding",
-        "opengwasdb_version",
+        "opengwasdb_version", "provenance", "n_analyses",
     }
+    assert isinstance(info_data["provenance"], dict)
     assert info_data["store_id"] == "cli-fixture"
     assert info_data["release_id"] == "observed-v1"
     assert info_data["format_version"] == "0.3.0"
@@ -214,10 +222,12 @@ def _assert_info_and_validate_format_json(runner, store_path, tmp_path, build):
     assert isinstance(bad_data["warnings"], list)
 
 
+
 def _validate_json(store_path) -> tuple[int, dict, str]:
     """`validate --format json`'s exit code, payload and stderr."""
     out = CliRunner().invoke(app, ["validate", str(store_path), "--format", "json"])
     return out.exit_code, json.loads(out.output), out.stderr
+
 
 
 def test_validate_format_json_names_the_rule_behind_each_failure(dense_store_path):
@@ -240,6 +250,7 @@ def test_validate_format_json_names_the_rule_behind_each_failure(dense_store_pat
     ]
 
 
+
 _BUILDERS = (
     "build-dense",
     "build-dense-vcf",
@@ -248,6 +259,7 @@ _BUILDERS = (
     "build-ragged-ssf",
     "build-ragged-besd",
 )
+
 
 
 def test_every_builder_requires_its_admission_record_path():
@@ -260,5 +272,3 @@ def test_every_builder_requires_its_admission_record_path():
         params = {param.name: param for param in get_command(app).commands[command].params}
         assert params["admission_record"].opts == ["--admission-record"], command
         assert params["admission_record"].required, command
-
-

@@ -72,6 +72,7 @@ def _build_ssf_store(
     return store
 
 
+
 def _strip_variant_index(store: Path) -> Path:
     """Remove by_variant/ group and manifest provenance to simulate an unindexed store."""
     shutil.rmtree(store / "data.zarr" / "ragged" / BY_VARIANT_GROUP)
@@ -82,10 +83,12 @@ def _strip_variant_index(store: Path) -> Path:
     return store
 
 
+
 @pytest.fixture(scope="module")
 def observed_ssf(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A tiny observed Ragged store built by the SSF builder, index included."""
     return _build_ssf_store(tmp_path_factory.mktemp("variant_index_ssf"))
+
 
 
 @pytest.fixture(scope="module")
@@ -97,8 +100,6 @@ def residual(tmp_path_factory: pytest.TempPathFactory) -> RaggedResidualScenario
     """
     return RaggedResidualScenario(tmp_path_factory)
 
-
-# ── the strict path/role mapper (red before it existed) ─────────────────────
 
 
 def test_path_mapper_learns_the_index_leaves() -> None:
@@ -124,17 +125,13 @@ def test_path_mapper_learns_the_index_leaves() -> None:
     assert store_arrays.role_for_array_path("ragged/by_variant/deeper/leaf") is None
 
 
-# ── the builder writes the layout ADR 0060 decides ─────────────────────────
-
-
-# ── identity: indexed vs the step-3 scan, and the reader vs the CSR ─────────
-
 
 def _canonical(result: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     order = np.lexsort(
         (np.asarray(result["analysis_index"]), np.asarray(result["variant_index"]))
     )
     return {key: np.asarray(result[key])[order] for key in result}
+
 
 
 def _ragged_oracle(query, wanted: np.ndarray, *, analysis_ids: list[str]) -> dict[str, np.ndarray]:
@@ -149,6 +146,7 @@ def _ragged_oracle(query, wanted: np.ndarray, *, analysis_ids: list[str]) -> dic
         key: np.concatenate([np.asarray(p[key]) for p in parts]) if parts else np.empty(0)
         for key in _RESULT_KEYS
     }
+
 
 
 def test_variant_shapes_match_analysis_side_oracle(residual: RaggedResidualScenario) -> None:
@@ -195,6 +193,7 @@ def test_variant_shapes_match_analysis_side_oracle(residual: RaggedResidualScena
             )
 
 
+
 def test_the_reader_recovers_each_rows_variant_from_the_offsets(observed_ssf: Path) -> None:
     reader = ByVariantReader(observed_ssf)
     for variant in range(reader.n_axis):
@@ -207,8 +206,6 @@ def test_the_reader_recovers_each_rows_variant_from_the_offsets(observed_ssf: Pa
         assert np.all(np.diff(ordered) >= 0), "a variant's rows must be Analysis-ascending"
 
 
-# ── validation (red: a damaged index passed silently before) ────────────────
-
 
 def _copy_and_validate(source: Path, tmp_path: Path) -> Path:
     store = tmp_path / f"{source.name}.copy"
@@ -216,10 +213,12 @@ def _copy_and_validate(source: Path, tmp_path: Path) -> Path:
     return store
 
 
+
 def _damage(index: Path, name: str, values: np.ndarray) -> None:
     """Write `values` into a `by_variant/<name>` array, whole, in place."""
     root = store_arrays.open_group_for_write(index, "a")
     root[name][...] = values
+
 
 
 def test_a_wrong_code_is_named_as_the_sequence_holds_it(
@@ -251,6 +250,7 @@ def test_a_wrong_code_is_named_as_the_sequence_holds_it(
     ]
 
 
+
 def _swap_two_analyses_of_one_variant(store: Path) -> None:
     """Flip the first two rows of a variant that genuinely holds two Analyses.
 
@@ -265,6 +265,7 @@ def _swap_two_analyses_of_one_variant(store: Path) -> None:
     start = int(offsets[variant])
     analysis[start], analysis[start + 1] = analysis[start + 1], analysis[start]
     index["analysis_index"][...] = analysis.astype(index["analysis_index"].dtype)
+
 
 
 def test_rows_out_of_order_are_found_across_a_window_edge(
@@ -285,6 +286,7 @@ def test_rows_out_of_order_are_found_across_a_window_edge(
     ]
 
 
+
 def test_validation_rejects_a_broken_offsets(observed_ssf: Path, tmp_path: Path) -> None:
     store = _copy_and_validate(observed_ssf, tmp_path)
     index = store / "data.zarr" / "ragged" / BY_VARIANT_GROUP
@@ -295,8 +297,6 @@ def test_validation_rejects_a_broken_offsets(observed_ssf: Path, tmp_path: Path)
     assert not result.ok
     assert any("offsets" in error for error in result.errors), result.errors
 
-
-# ── the augment command ─────────────────────────────────────────────────────
 
 
 def test_augment_adds_the_index_and_records_provenance(observed_ssf: Path, tmp_path: Path) -> None:
@@ -312,6 +312,54 @@ def test_augment_adds_the_index_and_records_provenance(observed_ssf: Path, tmp_p
         add_variant_index(store)
 
 
+
+def test_augment_refuses_031_on_a_ragged_release_before_writing(tmp_path: Path) -> None:
+    store = _strip_variant_index(_build_ssf_store(tmp_path / "aug", store_id="aug"))
+    manifest_path = store / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["format_version"] == "0.3.0"
+    manifest["format_version"] = "0.3.1"
+    manifest_path.write_text(json.dumps(manifest))
+    assert not has_variant_index(store)
+    before = manifest_path.read_bytes()
+
+    with pytest.raises(VariantIndexError, match="stamped 0.3.1.*source_alid_collisions"):
+        add_variant_index(store)
+
+    assert not has_variant_index(store)
+    assert manifest_path.read_bytes() == before
+
+
+
+@pytest.mark.parametrize(("fault", "message"), [
+    ("orphan", "is not recorded"),
+    ("missing", "the collision record names it, and it is missing"),
+])
+def test_augment_refuses_an_inconsistent_collision_file_set_before_writing(
+    splice_seed: Path, tmp_path: Path, fault: str, message: str,
+) -> None:
+    from opengwasdb.store.collisions import COLLIDED_FILENAME, COLLISIONS
+
+    store = _strip_variant_index(Path(copytree(splice_seed, tmp_path / "hybrid")))
+    manifest_path = store / "manifest.json"
+    if fault == "orphan":
+        manifest = json.loads(manifest_path.read_text())
+        manifest["format_version"] = "0.3.0"
+        del manifest["provenance"]["build_inputs"][COLLISIONS]
+        manifest_path.write_text(json.dumps(manifest))
+    else:
+        (store / COLLIDED_FILENAME).unlink()
+    assert not has_variant_index(store)
+    before = manifest_path.read_bytes()
+
+    with pytest.raises(VariantIndexError, match=message):
+        add_variant_index(store)
+
+    assert not has_variant_index(store)
+    assert manifest_path.read_bytes() == before
+
+
+
 def test_validate_fails_when_variant_index_missing(
     observed_ssf: Path, tmp_path: Path
 ) -> None:
@@ -320,6 +368,7 @@ def test_validate_fails_when_variant_index_missing(
     result = validate_store(store)
     assert not result.ok
     assert any("by_variant" in err for err in result.errors)
+
 
 
 @pytest.fixture(scope="module")
@@ -335,9 +384,11 @@ def legacy_ssf(observed_ssf: Path, tmp_path_factory: pytest.TempPathFactory) -> 
     return legacy
 
 
+
 def _as_0_1_0(legacy: Path, tmp_path: Path) -> Path:
     """A private copy of the 0.1.0 fixture."""
     return Path(copytree(legacy, tmp_path / "legacy.opengwasdb"))
+
 
 
 def test_a_0_1_0_component_need_not_carry_the_variant_index(
@@ -360,6 +411,7 @@ def test_a_0_1_0_component_need_not_carry_the_variant_index(
     )
 
 
+
 def test_a_0_1_0_manifest_that_records_an_absent_index_still_fails(
     legacy_ssf: Path, tmp_path: Path
 ) -> None:
@@ -373,8 +425,10 @@ def test_a_0_1_0_manifest_that_records_an_absent_index_still_fails(
     assert "the index it describes is absent" in result.errors[0]
 
 
+
 def _ragged(store: Path) -> Path:
     return store / "data.zarr" / "ragged"
+
 
 
 def test_validation_rejects_a_wrong_index_inner_chunk(observed_ssf: Path, tmp_path: Path) -> None:
@@ -398,6 +452,7 @@ def test_validation_rejects_a_wrong_index_inner_chunk(observed_ssf: Path, tmp_pa
     assert any("inner chunk" in error for error in result.errors), result.errors
 
 
+
 def test_cli_build_variant_index_adds_it_and_refuses_0_1_0(
     observed_ssf: Path, legacy_ssf: Path, tmp_path: Path
 ) -> None:
@@ -415,6 +470,7 @@ def test_cli_build_variant_index_adds_it_and_refuses_0_1_0(
     refused = runner.invoke(app, ["build-variant-index", str(legacy)])
     assert refused.exit_code != 0
     assert "convert_store_to_0_2_0" in refused.output, refused.output
+
 
 
 def test_peak_rss_reports_a_high_water_mark_not_the_current_rss() -> None:
@@ -450,6 +506,7 @@ def test_peak_rss_reports_a_high_water_mark_not_the_current_rss() -> None:
     )
 
 
+
 def test_augment_recovers_a_leftover_building_group(observed_ssf: Path, tmp_path: Path) -> None:
     """A process killed during the build leaves `.building`, which is dropped."""
     store = _strip_variant_index(_copy_and_validate(observed_ssf, tmp_path))
@@ -459,6 +516,7 @@ def test_augment_recovers_a_leftover_building_group(observed_ssf: Path, tmp_path
     add_variant_index(store)
     assert has_variant_index(store)
     assert not building.exists()
+
 
 
 def test_augment_recovers_a_half_finished_swap(observed_ssf: Path, tmp_path: Path) -> None:
@@ -471,6 +529,7 @@ def test_augment_recovers_a_half_finished_swap(observed_ssf: Path, tmp_path: Pat
     assert has_variant_index(store)
     assert not old.exists()
     assert validate_store(store).ok, validate_store(store).errors
+
 
 
 def test_augment_restores_consolidated_metadata_on_failure(
@@ -499,6 +558,7 @@ def test_augment_restores_consolidated_metadata_on_failure(
     assert not (data_root / "ragged" / BY_VARIANT_GROUP).exists()
 
 
+
 def test_augment_refreshes_consolidated_metadata(observed_ssf: Path, tmp_path: Path) -> None:
     import zarr
 
@@ -517,5 +577,3 @@ def test_augment_refreshes_consolidated_metadata(observed_ssf: Path, tmp_path: P
     # The refreshed record describes the group: a fresh open sees the new array.
     group = zarr.open_group(str(data_root), mode="r")
     assert "by_variant" in group["ragged"]
-
-

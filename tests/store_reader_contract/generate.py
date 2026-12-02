@@ -54,7 +54,7 @@ for _path in (REPOSITORY / "tests", REPOSITORY, BUNDLE):
         sys.path.insert(0, str(_path))
 
 #: The bundle's own version: raised whenever a release or an expected answer changes.
-BUNDLE_VERSION = "4"
+BUNDLE_VERSION = "5"
 #: The `format_version` every release of the bundle is.
 FORMAT_VERSION = "0.3.0"
 #: What `normalise` stamps in place of each build's time, version and build root.
@@ -449,6 +449,7 @@ def write_bundle(built: dict[str, Path], build_root: Path, out: Path) -> None:
         (out / name).mkdir(parents=True)
     for name in sorted(PLANTINGS):
         release = Path(shutil.copytree(built[name], out / "releases" / name))
+        _contract_format(release)
         plant(name, release)
         give_legacy_states(name, release)
         normalise(release, build_root)
@@ -470,6 +471,28 @@ def write_bundle(built: dict[str, Path], build_root: Path, out: Path) -> None:
     (out / "VERSION").write_text(
         f"bundle {BUNDLE_VERSION}\nformat_version {FORMAT_VERSION}\n", encoding="utf-8"
     )
+
+
+def _contract_format(release: Path) -> None:
+    """Keep this query bundle on 0.3.0 when the builder adds a splice-only feature."""
+    from format_0_2_3 import remove_collision_record
+
+    from opengwasdb.overview import write_overview_html
+    from opengwasdb.store.collisions import COLLIDED_FILENAME
+    from opengwasdb.store.open import COLLISION_RECORD_FORMAT_VERSION
+    from opengwasdb.store_reader.analyses import read_analyses
+
+    path = release / "manifest.json"
+    if json.loads(path.read_text(encoding="utf-8"))["format_version"] == (
+        COLLISION_RECORD_FORMAT_VERSION
+    ):
+        remove_collision_record(release)
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["format_version"] = FORMAT_VERSION
+        path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        overview = release / "overview.html"
+        if overview.is_file() and COLLIDED_FILENAME in overview.read_text(encoding="utf-8"):
+            write_overview_html(release, read_analyses(release / "analyses.tsv"))
 
 
 def _require_contract_release(release: Path) -> None:

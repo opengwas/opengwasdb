@@ -19,8 +19,8 @@ from typing import Any, Generic
 from opengwasdb.index.release_index import ReleaseIndex
 from opengwasdb.model.enums import COVERAGES_BY_LAYOUT
 from opengwasdb.store.open import (
-    check_format_version_stamp,
-    declares_cpra_normal_form,
+    WRITTEN_FORMAT_VERSIONS,
+    check_release_format_stamp,
     envelope_at,
     newer_than_written,
     newer_than_written_text,
@@ -29,7 +29,6 @@ from opengwasdb.store.open import (
 from opengwasdb.store_reader.alid_index import alid_index_kind
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.format import (
-    WRITTEN_FORMAT_VERSIONS,
     UnsupportedFormatVersion,
     carries_cpra,
     carries_index_metadata,
@@ -539,19 +538,15 @@ def _provenance_only(target: Target) -> bool:
 
 
 def format_stamp(target: Target) -> list[str]:
-    """The release is stamped the lowest `format_version` its features use (spec §21.3):
-    0.2.2 when its indels are spelt reference first, which its stamp declares, the table
-    or not; otherwise 0.2.1 when its manifest declares `regions.tsv`, 0.2.0 when it does
-    not. One stamped otherwise disagrees with itself: an older reader takes a 0.2.0 one as
-    fully understood, and no writer stamps a 0.2.1 one without the table. A release
-    newer than this build writes is not judged here (`_FormatStamp`)."""
-    manifest = target.store.manifest
+    """Each release uses the lowest stamp for its own declared features (spec §21.3).
+
+    A Hybrid root's collision record needs 0.3.1; its Dense Component carries the
+    features of 0.3.0. A 0.4.0 release declares `cpra_normal_form`. The collision rule
+    (`variant_table.collisions_recorded`) reports the record's file-set faults. A newer
+    remainder receives an upgrade warning (`_FormatStamp`).
+    """
     try:
-        check_format_version_stamp(
-            manifest.format_version,
-            carries_regions=manifest.regions is not None,
-            carries_cpra_normal_form=declares_cpra_normal_form(manifest),
-        )
+        check_release_format_stamp(target.store, check_collision_files=False)
     except UnsupportedFormatVersion as exc:
         return [str(exc)]
     return []
@@ -591,6 +586,92 @@ def _converted(target: Target) -> bool:
     return isinstance(provenance, dict) and "converted_from" in provenance
 
 
+#: The keys every `provenance.lineage` entry carries (spec §2b).
+_LINEAGE_KEYS = (
+    "source_release_id", "source_fingerprint", "increment_release_id", "added", "dropped",
+    "n_analyses_before", "n_analyses_after", "source_record", "reason", "at", "tool",
+    "opengwasdb_version", "opengwasdb_git_hash",
+)
+
+
+def lineage(target: Target) -> list[str]:
+    """The last `provenance.lineage` entry holds to the release (spec §2b, ADR 0112 §9): its
+    `n_analyses_after` is `analyses.tsv`'s row count and `n_analyses_before − |dropped| +
+    |added|`, every added id is a row, and no dropped id that was not re-added is."""
+    from opengwasdb.store_reader.analyses import read_analyses
+
+    entries = target.store.manifest.provenance["lineage"]
+    if not isinstance(entries, list) or not entries or not isinstance(entries[-1], dict):
+        return ["provenance.lineage is not a list of entries, oldest first (spec §2b)"]
+    last = entries[-1]
+    malformed = _lineage_shape_faults(last)
+    if malformed:
+        return malformed
+    ids = {row["analysis_id"] for row in read_analyses(target.store.analyses_path).rows}
+    return _lineage_count_faults(last, len(ids)) + _lineage_id_faults(last, ids)
+
+
+def _lineage_shape_faults(entry: dict[str, Any]) -> list[str]:
+    """A missing key, then a malformed count or id list, each named."""
+    missing = [key for key in _LINEAGE_KEYS if key not in entry]
+    if missing:
+        return [f"provenance.lineage's last entry records no {', '.join(missing)} (spec §2b)"]
+    return _lineage_type_faults(entry)
+
+
+def _lineage_type_faults(entry: dict[str, Any]) -> list[str]:
+    """Each count that is not an integer, and each id list that is not a list of strings:
+    named, so the arithmetic after it never meets a value it cannot add."""
+    faults = [
+        f"provenance.lineage's last entry gives {key} {entry[key]!r}, which is not an "
+        "integer (spec §2b)"
+        for key in ("n_analyses_before", "n_analyses_after")
+        if type(entry[key]) is not int
+    ]
+    faults += [
+        f"provenance.lineage's last entry gives {key} {entry[key]!r:.80}, which is not a "
+        "list of analysis_id strings (spec §2b)"
+        for key in ("added", "dropped")
+        if not (isinstance(entry[key], list) and all(isinstance(a, str) for a in entry[key]))
+    ]
+    return faults
+
+
+def _lineage_count_faults(entry: dict[str, Any], n_rows: int) -> list[str]:
+    after = entry["n_analyses_after"]
+    implied = entry["n_analyses_before"] - len(entry["dropped"]) + len(entry["added"])
+    faults = []
+    if after != n_rows:
+        faults.append(
+            f"provenance.lineage's last entry says n_analyses_after {after}, but analyses.tsv "
+            f"holds {n_rows} Analyses"
+        )
+    if after != implied:
+        faults.append(
+            f"provenance.lineage's last entry says n_analyses_after {after}, but "
+            f"n_analyses_before − |dropped| + |added| is {implied}"
+        )
+    return faults
+
+
+def _lineage_id_faults(entry: dict[str, Any], ids: set[str]) -> list[str]:
+    absent = [aid for aid in entry["added"] if aid not in ids]
+    held = [aid for aid in entry["dropped"] if aid in ids and aid not in entry["added"]]
+    faults = []
+    if absent:
+        faults.append(f"provenance.lineage adds {', '.join(map(repr, absent))}, which "
+                      "analyses.tsv does not hold")
+    if held:
+        faults.append(f"provenance.lineage drops {', '.join(map(repr, held))}, which "
+                      "analyses.tsv still holds")
+    return faults
+
+
+def _spliced(target: Target) -> bool:
+    provenance = target.store.manifest.provenance
+    return isinstance(provenance, dict) and "lineage" in provenance
+
+
 def _written_series(target: Target) -> bool:
     """A release of the series this build writes; a 0.1.0 one predates the stamp rule."""
     series = {split_format_version(version)[0] for version in WRITTEN_FORMAT_VERSIONS}
@@ -610,6 +691,7 @@ RULES: tuple[Rule, ...] = (
         name="manifest.format_stamp", kinds=Kind.RELEASE, when=_written_series, run=format_stamp
     ),
     Check(name="manifest.converted_from", kinds=Kind.RELEASE, when=_converted, run=converted_from),
+    Check(name="manifest.lineage", kinds=Kind.RELEASE, when=_spliced, run=lineage),
     Check(
         name="sqlite.analyses_table",
         kinds=Kind.RELEASE,

@@ -81,6 +81,7 @@ def built(digest_releases: dict[str, Path]) -> dict[str, Path]:
     return digest_releases
 
 
+
 @pytest.fixture(scope="module")
 def sources(built: dict[str, Path], tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     """Each release as a 0.2.3 build wrote it. Never written to: copy one to change it."""
@@ -90,8 +91,10 @@ def sources(built: dict[str, Path], tmp_path_factory: pytest.TempPathFactory) ->
     }
 
 
+
 def _version(directory: Path) -> str:
     return json.loads((directory / "manifest.json").read_text(encoding="utf-8"))["format_version"]
+
 
 
 def _files(release: Path) -> dict[str, str]:
@@ -103,14 +106,18 @@ def _files(release: Path) -> dict[str, str]:
     }
 
 
+
 #: The release the round trip rewrites: both components, each with what 0.3.0 drops.
 ROUND_TRIP = "hybrid_completed"
+
+
 
 #: The range questions a digest release cannot pose: one chromosome, so no boundary,
 #: and no position two variants share. `test_the_proof_asks_every_range_question`
 #: asks these through the rewrite.
 NOT_POSED = ["boundary/before", "boundary/after", "shared", "shared/from_before",
              "shared/to_after"]
+
 
 
 def test_a_rewrite_answers_every_question_as_its_source_and_drops_what_0_3_0_does_not_carry(
@@ -172,6 +179,7 @@ def test_a_rewrite_answers_every_question_as_its_source_and_drops_what_0_3_0_doe
         assert not (destination / "dense" / sidecar).exists(), sidecar
 
 
+
 def _tier_arrays(directory: Path) -> set[str]:
     """Every `data.zarr/top_hits/<tier>/<array>` the component holds."""
     return {
@@ -180,15 +188,18 @@ def _tier_arrays(directory: Path) -> set[str]:
     }
 
 
+
 def _tables(index: Path) -> set[str]:
     with closing(sqlite3.connect(index)) as connection:
         listed = connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         return {row[0] for row in listed}
 
 
+
 def _quality_rows(index: Path) -> list[tuple]:
     with closing(sqlite3.connect(index)) as connection:
         return sorted(connection.execute("SELECT * FROM completion_quality").fetchall())
+
 
 
 def _assert_drops_exactly_what_0_3_0_does_not_carry(
@@ -212,7 +223,14 @@ def _assert_drops_exactly_what_0_3_0_does_not_carry(
             assert rows and rows == _quality_rows(directory / "index.sqlite")
     # What a 0.3.0 build writes, file for file: the rewrite and the builders agree on
     # what the format carries.
-    assert set(_files(destination)) == set(_files(build))
+    # A build's collision record (#522) is not carried: a 0.2.3 source's blank source_alid
+    # cannot say whether two origins collided there, so the rewrite records none and a
+    # later splice infers them (ADR 0112 §7).
+    from opengwasdb.store.collisions import COLLISION_FILENAMES
+
+    assert set(_files(destination)) == set(_files(build)) - set(COLLISION_FILENAMES)
+    assert not any((destination / f).exists() for f in COLLISION_FILENAMES)
+
 
 
 def test_the_proof_asks_every_range_question(
@@ -243,6 +261,7 @@ def test_the_proof_asks_every_range_question(
         assert manifest["provenance"]["format_rewrite"]["range_questions_not_posed"] == []
 
 
+
 def test_a_source_before_0_2_3_is_refused_and_told_to_rebuild(sources, tmp_path):
     source = Path(shutil.copytree(sources["ragged_observed"], tmp_path / "source"))
     manifest = source / "manifest.json"
@@ -254,6 +273,7 @@ def test_a_source_before_0_2_3_is_refused_and_told_to_rebuild(sources, tmp_path)
     assert not (tmp_path / "rewritten").exists()
 
 
+
 def test_a_hybrid_with_a_component_already_rewritten_is_refused(sources, tmp_path):
     source = Path(shutil.copytree(sources["hybrid_observed"], tmp_path / "source"))
     nested = source / "dense" / "manifest.json"
@@ -262,6 +282,7 @@ def test_a_hybrid_with_a_component_already_rewritten_is_refused(sources, tmp_pat
     )
     with pytest.raises(RewriteError, match="dense/manifest.json: format_version is already"):
         rewrite_release(source, tmp_path / "rewritten")
+
 
 
 def _swap_two_alids(context: rewrite.RewriteContext) -> None:
@@ -284,6 +305,7 @@ def _swap_two_alids(context: rewrite.RewriteContext) -> None:
     write_alid_sidecar(directory, alids)
 
 
+
 def test_a_rewrite_whose_answers_differ_is_not_published(sources, tmp_path):
     source = sources["dense_observed"]
     before = _files(source)
@@ -300,6 +322,7 @@ def test_a_rewrite_whose_answers_differ_is_not_published(sources, tmp_path):
     assert _files(source) == before
 
 
+
 @pytest.fixture(scope="module")
 def long_alid_source(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A 0.2.3 Dense release holding ALIDs over 32 bytes, two sharing their 24-byte key:
@@ -313,6 +336,7 @@ def long_alid_source(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return source
 
 
+
 def _variants(release: Path) -> dict[int, dict[str, str]]:
     from opengwasdb.query import query_store
 
@@ -320,11 +344,13 @@ def _variants(release: Path) -> dict[int, dict[str, str]]:
         return q.variants_table()
 
 
+
 def _plant_a_search_bug(monkeypatch: pytest.MonkeyPatch) -> None:
     """Answer every ALID that shares a key with the first ALID holding it."""
     monkeypatch.setattr(
         AlidSidecar, "_row_in_run", lambda self, lo, hi, query: int(self.order[lo])
     )
+
 
 
 def test_the_step_refuses_a_sidecar_whose_search_misses_a_row(
@@ -335,6 +361,7 @@ def test_the_step_refuses_a_sidecar_whose_search_misses_a_row(
         rewrite_release(long_alid_source, tmp_path / "rewritten")
     assert type(refused.value) is RewriteError, "the step, not the proof, must catch it"
     assert not (tmp_path / "rewritten").exists()
+
 
 
 def test_the_step_refuses_a_position_sidecar_that_misplaces_a_row(
@@ -354,8 +381,10 @@ def test_the_step_refuses_a_position_sidecar_that_misplaces_a_row(
     assert not (tmp_path / "rewritten").exists()
 
 
+
 def _source_copy(sources: dict[str, Path], tmp_path: Path, name: str) -> Path:
     return Path(shutil.copytree(sources[name], tmp_path / "source"))
+
 
 
 def _execute(index: Path, *statements: str) -> None:
@@ -363,6 +392,7 @@ def _execute(index: Path, *statements: str) -> None:
         for statement in statements:
             connection.execute(statement)
         connection.commit()
+
 
 
 def test_an_alias_the_rsid_index_lacks_is_refused_not_dropped(sources, tmp_path):
@@ -376,6 +406,7 @@ def test_an_alias_the_rsid_index_lacks_is_refused_not_dropped(sources, tmp_path)
     with pytest.raises(RewriteError, match=r"1 variant_aliases rsID\(s\) are not in the rsID"):
         rewrite_release(source, tmp_path / "rewritten")
     assert not (tmp_path / "rewritten").exists()
+
 
 
 def test_a_stored_p_value_that_disagrees_with_z_is_refused(sources, tmp_path):
@@ -392,13 +423,13 @@ def test_a_stored_p_value_that_disagrees_with_z_is_refused(sources, tmp_path):
         rewrite_release(source, tmp_path / "rewritten")
 
 
-# ── Indexed Variant Subsets (#472 fix round 1) ───────────────────────────────
-
-
-# ── --convert-legacy: a 0.2.0 Dense release (#492) ──────────────────────────
 
 UNLIFTED = LegacyConversion(lifted=False)
+
+
+
 LIFTED = LegacyConversion(lifted=True)
+
 
 
 def _quiet_cell(release: Path, avoid: tuple[int, int]) -> tuple[int, int]:
@@ -420,6 +451,7 @@ def _quiet_cell(release: Path, avoid: tuple[int, int]) -> tuple[int, int]:
     raise AssertionError("the fixture must hold an observed cell no tier holds")
 
 
+
 def _legacy(sources: dict[str, Path], tmp_path: Path, name: str) -> tuple[Path, list]:
     """`name` as a 0.2.0 release, with two SEs above 65,504 planted: one a top hit."""
     source = as_0_2_0(Path(shutil.copytree(sources[name], tmp_path / "source")))
@@ -428,6 +460,7 @@ def _legacy(sources: dict[str, Path], tmp_path: Path, name: str) -> tuple[Path, 
     plant_se(source, *hit, 1.0e5)
     plant_se(source, *quiet, 70_000.0)
     return source, [hit, quiet]
+
 
 
 def _states(release: Path, cells: list) -> list[int]:
@@ -441,11 +474,13 @@ def _states(release: Path, cells: list) -> list[int]:
     return [int(state) for state in found.state], found.se
 
 
+
 def _count(release: Path) -> dict[str, str]:
     return {
         row["analysis_index"]: row.get("n_missing_se_out_of_range", "<absent>")
         for row in read_analyses(release / "analyses.tsv").rows
     }
+
 
 
 def _missing_counted(release: Path) -> int:
@@ -454,6 +489,7 @@ def _missing_counted(release: Path) -> int:
 
     with ReleaseIndex(release) as index:
         return sum(int(row[3]) for row in index.completion_quality())
+
 
 
 def _hits(release: Path) -> set[tuple[int, int]]:
@@ -465,6 +501,7 @@ def _hits(release: Path) -> set[tuple[int, int]]:
         )
     finally:
         q.close()
+
 
 
 def test_an_unlifted_0_2_0_release_is_masked_counted_and_named(sources, tmp_path):
@@ -512,6 +549,7 @@ def test_an_unlifted_0_2_0_release_is_masked_counted_and_named(sources, tmp_path
     assert result.ok, result.errors
 
 
+
 @pytest.fixture(scope="module")
 def lifted(sources: dict[str, Path], tmp_path_factory: pytest.TempPathFactory) -> Path:
     """`dense_observed` as a 0.2.0 release, converted `--lifted` once for the module.
@@ -519,6 +557,7 @@ def lifted(sources: dict[str, Path], tmp_path_factory: pytest.TempPathFactory) -
     root = tmp_path_factory.mktemp("lifted")
     source, _cells = _legacy(sources, root, "dense_observed")
     return rewrite_release(source, root / "converted", legacy=LIFTED)
+
 
 
 def test_without_the_recorded_deviation_the_same_release_fails(lifted, tmp_path):
@@ -533,6 +572,7 @@ def test_without_the_recorded_deviation_the_same_release_fails(lifted, tmp_path)
     assert validate_store(destination).failed() == {"variant_table.source_alid"}
 
 
+
 def _skip_last_cell(monkeypatch: pytest.MonkeyPatch) -> None:
     from opengwasdb.store import legacy_masking
 
@@ -542,6 +582,7 @@ def _skip_last_cell(monkeypatch: pytest.MonkeyPatch) -> None:
         real(group, positions[:-1], *args)
 
     monkeypatch.setattr(legacy_masking, "mask_cells", all_but_last)
+
 
 
 def test_the_proof_refuses_a_conversion_that_masks_one_cell_too_few(
@@ -557,6 +598,7 @@ def test_the_proof_refuses_a_conversion_that_masks_one_cell_too_few(
     assert not (tmp_path / "converted").exists()
 
 
+
 def test_a_0_2_0_dense_release_is_refused_without_the_flag(sources, tmp_path):
     source, _cells = _legacy(sources, tmp_path, "dense_observed")
     with pytest.raises(RewriteError, match="--convert-legacy"):
@@ -564,9 +606,11 @@ def test_a_0_2_0_dense_release_is_refused_without_the_flag(sources, tmp_path):
     assert not (tmp_path / "converted").exists()
 
 
+
 def test_a_0_2_3_release_is_refused_with_the_flag(sources, tmp_path):
     with pytest.raises(RewriteError, match="without --convert-legacy"):
         rewrite_release(sources["dense_observed"], tmp_path / "converted", legacy=UNLIFTED)
+
 
 
 def test_a_legacy_release_not_dense_is_refused(sources, tmp_path):
@@ -577,6 +621,7 @@ def test_a_legacy_release_not_dense_is_refused(sources, tmp_path):
         )
     with pytest.raises(RewriteError, match="only a Dense release"):
         rewrite_release(source, tmp_path / "converted", legacy=UNLIFTED)
+
 
 
 def test_an_imputed_cell_above_the_bound_is_refused(sources, tmp_path):
@@ -595,6 +640,7 @@ def test_an_imputed_cell_above_the_bound_is_refused(sources, tmp_path):
         rewrite_release(source, tmp_path / "converted", legacy=UNLIFTED)
 
 
+
 def test_an_unlifted_conversion_of_a_table_naming_another_alid_is_refused(sources, tmp_path):
     from opengwasdb.variants.axis import rewrite_source_alid_column
 
@@ -607,6 +653,7 @@ def test_an_unlifted_conversion_of_a_table_naming_another_alid_is_refused(source
     assert not (tmp_path / "converted").exists()
 
 
+
 def test_the_cli_needs_a_lift_answer_and_only_with_the_flag(sources, tmp_path):
     """The flags are checked before the release is read: no conversion runs."""
     runner = CliRunner()
@@ -617,6 +664,7 @@ def test_the_cli_needs_a_lift_answer_and_only_with_the_flag(sources, tmp_path):
     stray = runner.invoke(app, [*args, "--lifted"])
     assert stray.exit_code == 2 and "for --convert-legacy only" in stray.output
     assert not (tmp_path / "converted").exists()
+
 
 
 def test_the_range_question_is_bounded_by_variants_and_by_cells():
@@ -632,7 +680,9 @@ def test_the_range_question_is_bounded_by_variants_and_by_cells():
     assert query_digests._range_last(records, 241)["position"] == 10_000, "OGS-00015's"
 
 
+
 ROUNDED = "side_tables.se_exceptions_rounded"
+
 
 
 @pytest.fixture(scope="module")
@@ -647,6 +697,7 @@ def rounded(sources: dict[str, Path], tmp_path_factory: pytest.TempPathFactory):
     plant_se(source, *hit, 1.0e5)
     plant_se(source, *_quiet_cell(source, hit), 70_000.0)
     return source, n_exceptions, rewrite_release(source, root / "converted", legacy=UNLIFTED)
+
 
 
 def test_a_rounded_se_exception_table_is_recorded_and_warns(rounded):
@@ -669,6 +720,7 @@ def test_a_rounded_se_exception_table_is_recorded_and_warns(rounded):
     assert "--convert-legacy" in finding.message and "rebuild the release" in finding.message
 
 
+
 def test_a_converted_release_not_listing_the_rounding_fails_it(rounded, tmp_path):
     _source, _n, converted = rounded
     destination = Path(shutil.copytree(converted, tmp_path / "converted"))
@@ -678,6 +730,7 @@ def test_a_converted_release_not_listing_the_rounding_fails_it(rounded, tmp_path
     path.write_text(json.dumps(manifest), encoding="utf-8")
 
     assert validate_store(destination).failed() == {ROUNDED}
+
 
 
 def test_the_downgrade_takes_only_the_conversions_rules(lifted, tmp_path):
@@ -702,6 +755,7 @@ def test_the_downgrade_takes_only_the_conversions_rules(lifted, tmp_path):
     assert any("which no conversion records" in e for e in result.errors)
 
 
+
 def test_a_completed_release_without_on_panel_is_refused_not_counted_off_panel(
     sources, tmp_path
 ):
@@ -713,7 +767,9 @@ def test_a_completed_release_without_on_panel_is_refused_not_counted_off_panel(
     assert not (tmp_path / "converted").exists()
 
 
+
 LIFTED_CONTIG = "variant_table.lifted_contig"
+
 
 
 def _edit_record(release: Path, tmp_path: Path, edit) -> Path:
@@ -723,6 +779,7 @@ def _edit_record(release: Path, tmp_path: Path, edit) -> Path:
     edit(manifest["provenance"]["converted_from"])
     path.write_text(json.dumps(manifest), encoding="utf-8")
     return destination
+
 
 
 def test_the_deviation_recorded_on_an_unlifted_release_is_refused(rounded, tmp_path):
@@ -737,5 +794,3 @@ def test_the_deviation_recorded_on_an_unlifted_release_is_refused(rounded, tmp_p
 
     assert result.failed() == {"manifest.converted_from"}
     assert any("does not say the release was lifted" in e for e in result.errors), result.errors
-
-

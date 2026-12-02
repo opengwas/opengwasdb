@@ -8,16 +8,13 @@ block and returns its checkpoint directory; ``resume(checkpoint_dir)`` resumes i
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from ld_blocks import add_a_table_with_no_matrix, change_a_block, regenerated_panel
+from ld_blocks import add_a_table_with_no_matrix
 
 from opengwasdb.completion.checkpoint import checkpoint_dir_for
-from opengwasdb.completion.ld_panel import panel_digest
-from opengwasdb.store.open import open_store
 
 
 def interrupting(complete: Callable[..., Path], layout, monkeypatch) -> Callable[..., Path]:

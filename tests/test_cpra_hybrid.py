@@ -19,6 +19,7 @@ from opengwasdb.cli.main import app
 from opengwasdb.layouts.build_manifest import read_manifest
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid import build as hybrid
+from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.variants.reference import (
     CPRA_MARKER,
     REFERENCE_FIRST_MARKER,
@@ -65,9 +66,11 @@ def _row(trait: str, path: Path, capability: str, assembly: str = "hg38") -> str
     return f"{trait}\t{path}\t{trait}\t10000\tsd\tdeclared_standardised\t{capability}\t{assembly}\n"
 
 
+
 @pytest.fixture
 def study(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     return _study(tmp_path)
+
 
 
 def _study(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
@@ -99,6 +102,7 @@ def _study(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     return genome, manifest, reference, extraction_manifest
 
 
+
 def _build_hybrid(
     tmp_path: Path, study: tuple[Path, Path, Path, Path], axis_flag: str = "--variant-reference",
 ) -> Path:
@@ -115,11 +119,13 @@ def _build_hybrid(
     return store
 
 
+
 def _build_subset(store: Path, name: str, path: Path, *flags: str) -> Result:
     return CliRunner().invoke(app, [
         "build-indexed-subset", str(store), name, "--variant-list", str(path),
         "--reference-assembly", "GRCh38", *flags,
     ])
+
 
 
 @pytest.fixture(scope="module")
@@ -128,6 +134,7 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> tuple[tuple[Path, Path, P
     root = tmp_path_factory.mktemp("cpra-hybrid")
     study = _study(root)
     return study, _build_hybrid(root, study)
+
 
 
 def test_indexed_subset_hybrid_classifies_requests_on_the_owning_axis(
@@ -167,6 +174,7 @@ def test_indexed_subset_hybrid_classifies_requests_on_the_owning_axis(
     assert skipped.n_overflow_only == 1
 
 
+
 def _assert_panel_and_manifests(store: Path, genome: Path) -> None:
     shared = open_release(store).variant_axis(aliases=False)
     dense = open_release(store / "dense").variant_axis(aliases=False)
@@ -202,6 +210,7 @@ def _assert_panel_and_manifests(store: Path, genome: Path) -> None:
     assert not (store / "dense" / "variant_cpra_utf8.npy").exists()
 
 
+
 def test_dense_vcf_uses_the_same_v2_routes_but_only_the_reference_axis(
     tmp_path: Path, study: tuple[Path, Path, Path, Path],
 ) -> None:
@@ -214,6 +223,7 @@ def test_dense_vcf_uses_the_same_v2_routes_but_only_the_reference_axis(
     )
     assert_values(values(store), _PANEL)
     assert dropped(store) == {**_DROPS, "extra": {"off_axis": 1}}
+
 
 
 @pytest.fixture
@@ -244,6 +254,7 @@ def mixed_extraction(tmp_path: Path) -> tuple[Path, Path, Path]:
         encoding="utf-8",
     )
     return genome, chain, manifest
+
 
 
 def test_mixed_v2_extraction_matches_builder_routing_across_target_windows(
@@ -292,6 +303,7 @@ def test_mixed_v2_extraction_matches_builder_routing_across_target_windows(
     assert table.entry(("1", 1_001, "T", "C")) is None
 
 
+
 def test_a_frozen_source_effect_orientation_must_agree_with_settlement(
     tmp_path: Path, study: tuple[Path, Path, Path, Path],
 ) -> None:
@@ -309,6 +321,7 @@ def test_a_frozen_source_effect_orientation_must_agree_with_settlement(
             store_id="s", release_id="r", dbsnp=dbsnp_writer_table(tmp_path / "dbsnp", genome),
         )
     assert not store.exists()
+
 
 
 def test_cpra_hybrid_resume_reuses_the_recorded_axis_and_admission(
@@ -331,6 +344,26 @@ def test_cpra_hybrid_resume_reuses_the_recorded_axis_and_admission(
     hybrid.resume_hybrid_build(hybrid.checkpoint_dir_for(store))
     assert_values(values(store), _PANEL | _OVERFLOW)
     _assert_panel_and_manifests(store, genome)
+    _assert_build_input_digests(store, reference, None)
+
+
+
+def _assert_build_input_digests(
+    store: Path, variant_reference: Path | None, reference_panel: Path | None,
+) -> None:
+    """Every fresh Hybrid build, an ordinary 0.4.0 one included, records the SHA-256 of
+    its Variant Reference and reference panel in `build_inputs` (ADR 0112 §3), which an
+    Increment's attestation is then held to."""
+    recorded = json.loads((store / "manifest.json").read_text())["provenance"]["build_inputs"]
+    assert recorded == {
+        "variant_reference_sha256": (
+            None if variant_reference is None else compute_file_sha256(variant_reference)
+        ),
+        "reference_panel_sha256": (
+            None if reference_panel is None else compute_file_sha256(reference_panel)
+        ),
+    }
+
 
 
 def test_cpra_hybrid_resume_refuses_an_unchecked_recorded_axis(
@@ -359,6 +392,7 @@ def test_cpra_hybrid_resume_refuses_an_unchecked_recorded_axis(
     assert not store.exists()
 
 
+
 def test_hybrid_refuses_incompatible_versions_before_reading_sources(tmp_path: Path) -> None:
     for version, axis in ((1, "variant_reference"), (2, "reference_panel")):
         genome = primary_genome(tmp_path / f"grch38-{version}.bytes") if version == 1 else None
@@ -377,6 +411,7 @@ def test_hybrid_refuses_incompatible_versions_before_reading_sources(tmp_path: P
             )
 
 
+
 def _completed_cells(store: Path, keys: list[str]) -> dict[tuple[int, int], tuple[float, ...]]:
     with open_release(store).query() as query:
         analyses = [a["analysis_id"] for a in query.analyses_table().values()]
@@ -387,6 +422,7 @@ def _completed_cells(store: Path, keys: list[str]) -> dict[tuple[int, int], tupl
         )
         for i in range(hits.count)
     }
+
 
 
 def test_hybrid_cli_completes_the_shared_cpra_axis(
@@ -475,6 +511,7 @@ def test_hybrid_cli_completes_the_shared_cpra_axis(
             named = query.variants(["rs116"])
         assert [(v["cpra"], v["rsid"]) for v in named.values()] == [("1:100016:A:G", "rs16")]
         assert query.variants(["rs12", "rs13"]) == {}
+
 
 
 def test_hybrid_completion_requires_the_sources_dbsnp_table(

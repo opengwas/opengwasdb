@@ -49,6 +49,7 @@ def _vcf(tmp_path, name, rows, *, with_af: bool = False):
     return p
 
 
+
 def _write_ld_block(block_dir, block_name, snps, seed=0):
     block_dir.mkdir(parents=True, exist_ok=True)
     n = len(snps)
@@ -61,6 +62,7 @@ def _write_ld_block(block_dir, block_name, snps, seed=0):
     A = rng.standard_normal((n, n))
     ld = A @ A.T + np.eye(n) * n * 0.1
     write_gzipped_matrix(block_dir / f"{block_name}.unphased.vcor1.gz", ld)
+
 
 
 def _make_ld_panel(tmp_path: Path) -> Path:
@@ -78,6 +80,7 @@ def _make_ld_panel(tmp_path: Path) -> Path:
     return root
 
 
+
 def write_manifest(tmp_path: Path, sources: list[tuple[Path, str, str]]) -> Path:
     """A Hybrid build manifest: one row per `(vcf, trait_id, trait_name)`."""
     rows = "".join(
@@ -90,6 +93,7 @@ def write_manifest(tmp_path: Path, sources: list[tuple[Path, str, str]]) -> Path
         encoding="utf-8",
     )
     return manifest
+
 
 
 def build_two_trait_source(
@@ -113,6 +117,7 @@ def build_two_trait_source(
     return build_over_panel(tmp_path, manifest, PANEL_ALIDS)
 
 
+
 def build_over_panel(tmp_path: Path, manifest: Path, panel_alids: list[str]) -> Path:
     """Build `manifest` as a Hybrid source whose Dense panel is `panel_alids`."""
     panel = tmp_path / "panel.txt"
@@ -122,6 +127,7 @@ def build_over_panel(tmp_path: Path, manifest: Path, panel_alids: list[str]) -> 
         manifest, src, reference_panel=panel, store_id="hyb", release_id="v1"
     )
     return src
+
 
 
 def _build_source(tmp_path: Path) -> Path:
@@ -141,6 +147,7 @@ def _build_source(tmp_path: Path) -> Path:
     )
 
 
+
 @pytest.fixture(scope="module")
 def _completed_hybrid_seed(
     tmp_path_factory: pytest.TempPathFactory,
@@ -152,6 +159,59 @@ def _completed_hybrid_seed(
         src, dst, PanelSource(_make_ld_panel(root)), CompletionOptions(min_cor=0.0, thresh=0.9)
     )
     return src, dst, result
+
+
+
+@pytest.mark.parametrize("operation", ["validation", "completion", "independent rules"])
+def test_a_hybrid_with_legacy_dense_format_is_refused(
+    completed_hybrid: tuple[Path, Path, HybridCompletionResult], tmp_path: Path, operation: str,
+) -> None:
+    from format_0_2_3 import component_as_0_2_3
+    from region_tables import edit_manifest
+
+    from opengwasdb.store_reader.format import UnsupportedFormatVersion
+
+    source, _, _ = completed_hybrid
+    dense = component_as_0_2_3(source / "dense")
+    assert StoreManifest.load(source).format_version == "0.3.1"
+    assert StoreManifest.load(dense).format_version == "0.2.3"
+    assert (dense / "variants.tsv.gz").is_file()
+    if operation == "validation":
+        result = validate_store(source)
+        assert result.failed() == {"hybrid.component_format"}
+        assert any("requires a 0.3.0 Dense Component" in error for error in result.errors)
+    elif operation == "independent rules":
+        def change_scale(manifest):
+            manifest["encoding"]["z"]["scale"] *= 2
+            return manifest
+
+        edit_manifest(dense, change_scale)
+        mapping = dense / "dense_to_shared.npy"
+        np.save(mapping, np.load(mapping)[:-1])
+        rules = {"hybrid.plan", "hybrid.coverage"}
+        assert validate_store(source, rules=rules).failed() == rules
+    else:
+        destination = tmp_path / "mismatched.opengwasdb"
+        with pytest.raises(
+            UnsupportedFormatVersion, match="requires a 0.3.0 Dense Component"
+        ):
+            complete_hybrid_store(source, destination, PanelSource(_make_ld_panel(tmp_path)))
+        assert not destination.exists()
+
+
+
+@pytest.fixture
+def completed_hybrid(
+    tmp_path: Path,
+    _completed_hybrid_seed: tuple[Path, Path, HybridCompletionResult],
+) -> tuple[Path, Path, HybridCompletionResult]:
+    """Private copies of a standard completed Hybrid Store Release."""
+    src, dst, result = _completed_hybrid_seed
+    return (
+        file_ops.copytree(src, tmp_path / "src.opengwasdb"),
+        file_ops.copytree(dst, tmp_path / "dst.opengwasdb"),
+        result,
+    )
 
 
 def test_hybrid_completion(_completed_hybrid_seed) -> None:
@@ -205,6 +265,7 @@ def test_hybrid_completion(_completed_hybrid_seed) -> None:
         assert [int(r[column]) for r in rows] == expected
 
 
+
 def _make_ld_panel_with_crossover(tmp_path: Path) -> Path:
     """Like `_make_ld_panel`, plus a second block covering OFF_PANEL_ALID --
     an LD panel wider than the build panel, extending the Dense Component to
@@ -217,6 +278,7 @@ def _make_ld_panel_with_crossover(tmp_path: Path) -> Path:
         seed=1,
     )
     return root
+
 
 
 def test_a_crossover_folds_its_observation_and_every_count_follows_it(tmp_path: Path) -> None:
@@ -289,8 +351,10 @@ def test_a_crossover_folds_its_observation_and_every_count_follows_it(tmp_path: 
     assert result.n_imputed == int(dense_arrays["imputed"][:].sum())
 
 
+
 def _vcf_with_eaf(tmp_path: Path, name: str, rows: list[str]) -> Path:
     return write_gwas_vcf_with_eaf(tmp_path / f"{name}.vcf", rows)
+
 
 
 def _residual_hybrid_crossover_source(
@@ -380,6 +444,7 @@ def _residual_hybrid_crossover_source(
     return src, crossover_alid, expected_crossover_se, crossover_eaf
 
 
+
 def _residual_ld_panel_with_crossover(
     tmp_path: Path, crossover_alid: str, crossover_eaf: float
 ) -> Path:
@@ -405,6 +470,7 @@ def _residual_ld_panel_with_crossover(
         seed=1,
     )
     return root
+
 
 
 def test_a_crossover_stays_in_every_owning_blocks_attempts_but_not_the_ceders(
@@ -463,6 +529,7 @@ def test_a_crossover_stays_in_every_owning_blocks_attempts_but_not_the_ceders(
     assert result.ok, result.errors
 
 
+
 def _crossover_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocks: dict[str, list[str]], fills,
 ) -> tuple[Path, Path]:
@@ -494,6 +561,7 @@ def _crossover_release(
     return source, completed
 
 
+
 def test_conflicting_crossover_fills_leave_an_unrelated_failure_in_its_block(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -521,6 +589,7 @@ def test_conflicting_crossover_fills_leave_an_unrelated_failure_in_its_block(
     assert result.ok, result.errors
 
 
+
 def test_a_quality_row_beyond_the_attempts_the_crossover_accounts_for_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -542,6 +611,7 @@ def test_a_quality_row_beyond_the_attempts_the_crossover_accounts_for_fails(
     result = validate_store(completed, rules=rule)
 
     assert result.failed() == rule, result.errors
+
 
 
 def test_fold_panel_crossovers_overwrites_an_already_imputed_cell(tmp_path):
@@ -598,6 +668,7 @@ def test_fold_panel_crossovers_overwrites_an_already_imputed_cell(tmp_path):
     # fixture's Dense Component has no eaf array, so the fold must leave it
     # alone rather than fail trying to write one.
     assert "eaf" not in written
+
 
 
 def test_a_residual_dense_component_without_se_coefficients_is_refused_by_name(tmp_path):

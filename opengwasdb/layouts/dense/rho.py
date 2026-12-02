@@ -174,16 +174,19 @@ def estimate_rho_cml(
 # ── Batched sufficient statistics over all pairs ─────────────────────────────
 
 
-def _grid_reader(release: OpenGWASDBStore, root: Any) -> DenseGridReader:
-    """The release's Dense grid, `root` (its `data.zarr`), through its Association
-    Reader: a Reference-Completed grid without its imputed mask is refused there, never
-    read as all-observed (spec §15)."""
-    return DenseGridReader.open(
+def _open_grid(release: OpenGWASDBStore) -> tuple[Any, DenseGridReader]:
+    """Open the Dense grid through the Store Reader and attach its Association Reader.
+
+    The Association Reader requires an imputed mask for Reference-Completed grids
+    (spec §15)."""
+    root = release.arrays()
+    reader = DenseGridReader.open(
         root,
         release.manifest.encoding,
         source=f"Dense grid of {release.path}",
         requires_mask=release.manifest.completion_state is CompletionState.REFERENCE_COMPLETED,
     )
+    return root, reader
 
 
 def _observed_z(reader: DenseGridReader, rows: np.ndarray) -> np.ndarray:
@@ -321,6 +324,21 @@ def _estimate_all_pairs(
 # ── Storage (PRD "Storage") ───────────────────────────────────────────────────
 
 
+def packed_pairs(n_analyses: int) -> tuple[np.ndarray, np.ndarray]:
+    """The pairs of the packed strict lower triangle, in stored order: pair `k` is
+    `(rows[k], cols[k])`, `rows[k] > cols[k]`, row-major (`np.tril_indices(n, k=-1)`)."""
+    rows, cols = np.tril_indices(n_analyses, k=-1)
+    return rows.astype(np.int64), cols.astype(np.int64)
+
+
+def packed_pair_index(i: np.ndarray, j: np.ndarray) -> np.ndarray:
+    """Where pair `(i, j)`, `i > j`, sits in the packed triangle (`packed_pairs`):
+    `i(i-1)/2 + j`. Splice carries the kept pairs by it (#521)."""
+    i, j = np.asarray(i, dtype=np.int64), np.asarray(j, dtype=np.int64)
+    position: np.ndarray = i * (i - 1) // 2 + j
+    return position
+
+
 def write_rho_group(
     store_path: str | Path,
     rho_packed: np.ndarray,
@@ -436,8 +454,7 @@ def build_dense_rho(
     through its own Variant Table on 0.2, and records its Overflow-only Analyses.
     """
     release, is_component = _rho_component(store_path)
-    root = release.arrays()
-    reader = _grid_reader(release, root)
+    root, reader = _open_grid(release)
     n_analyses = reader.n_analyses
 
     with closing(release.variant_axis(aliases=False)) as variant_axis:
@@ -446,21 +463,11 @@ def build_dense_rho(
     positions = np.array([r.position for r in records], dtype=np.int64)
     thinned_rows = select_thinned_variants(chromosomes, positions, window_bp)
 
-    z = _observed_z(reader, thinned_rows)
-    overflow_only = (
-        _overflow_only_analyses(
-            reader, np.isfinite(z).any(axis=0), inner_chunk_of(root["z"])[0]
-        )
-        if is_component
-        else None
+    rho_flat, n_flat, found = _estimated_pairs(
+        reader, root, thinned_rows, 0, z_thresh=z_thresh, min_nulls=min_nulls,
+        n_workers=n_workers, overflow_only=is_component,
     )
-    z_nulls_zeroed, mask = _null_matrices(z, z_thresh)
-    A, B, C, n = _pairwise_sufficient_statistics(z_nulls_zeroed, mask)
-
-    rows, cols = np.tril_indices(n_analyses, k=-1)
-    A_flat, B_flat, C_flat, n_flat = A[rows, cols], B[rows, cols], C[rows, cols], n[rows, cols]
-
-    rho_flat = _estimate_all_pairs(A_flat, B_flat, C_flat, n_flat, z_thresh, min_nulls, n_workers)
+    overflow_only = found if is_component else None
 
     write_rho_group(
         release.path,
@@ -473,6 +480,54 @@ def build_dense_rho(
         n_analyses=n_analyses,
         overflow_only=overflow_only,
     )
+
+
+def estimate_added_pairs(
+    store_path: str | Path,
+    thinned_rows: np.ndarray,
+    first_added: int,
+    *,
+    z_thresh: float,
+    min_nulls: int,
+    n_workers: int = 1,
+) -> tuple[np.ndarray, np.ndarray, list[int]]:
+    """Rho for every pair an Analysis from `first_added` on is in, in the packed
+    triangle's order after the pairs before it, estimated as `build_dense_rho` estimates
+    every pair, at the matrix's own `thinned_rows`; their `n_null`; and those of them that
+    are Overflow-only. A splice appends these to the kept pairs it carries byte for byte,
+    so no kept pair is re-estimated (ADR 0112 §4, #522)."""
+    release, _ = _rho_component(store_path)
+    root, reader = _open_grid(release)
+    return _estimated_pairs(
+        reader, root, np.asarray(thinned_rows, dtype=np.int64),
+        first_added, z_thresh=z_thresh, min_nulls=min_nulls, n_workers=n_workers,
+    )
+
+
+def _estimated_pairs(
+    reader: DenseGridReader, root: Any, thinned_rows: np.ndarray, first: int, *,
+    z_thresh: float, min_nulls: int, n_workers: int, overflow_only: bool = True,
+) -> tuple[np.ndarray, np.ndarray, list[int]]:
+    """The one estimation pipeline both `build_dense_rho` and a splice's added pairs run:
+    every Analysis's observed z at `thinned_rows`, the pairs from row `first` of the
+    packed triangle on estimated, their `n_null`, and the Overflow-only Analyses from
+    `first` on (those before it are not looked for; none, unless `overflow_only`)."""
+    z = _observed_z(reader, thinned_rows)
+    alone: list[int] = []
+    if overflow_only:
+        observed = np.isfinite(z).any(axis=0)
+        observed[:first] = True
+        alone = _overflow_only_analyses(reader, observed, inner_chunk_of(root["z"])[0])
+    z_nulls_zeroed, mask = _null_matrices(z, z_thresh)
+    A, B, C, n = _pairwise_sufficient_statistics(z_nulls_zeroed, mask)
+    rows, cols = packed_pairs(reader.n_analyses)
+    if first:
+        rows, cols = rows[rows >= first], cols[rows >= first]
+    n_null = n[rows, cols]
+    rho = _estimate_all_pairs(
+        A[rows, cols], B[rows, cols], C[rows, cols], n_null, z_thresh, min_nulls, n_workers
+    )
+    return rho, n_null, alone
 
 
 # ── Query reader (facade support, PRD "Query API") ──────────────────────────

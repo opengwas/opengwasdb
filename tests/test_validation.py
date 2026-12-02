@@ -9,7 +9,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 from dense_sources import build_dense_from_records
-from format_0_2_3 import as_0_2_3
+from format_0_2_3 import (
+    as_0_2_3,
+    remove_collision_record,
+)
 from residual_fixtures import model_se
 
 from opengwasdb.layouts.dense.build import NormalisedAssociation
@@ -43,6 +46,7 @@ def test_a_release_stamped_newer_than_this_build_writes_is_told_to_upgrade(
 
     store = dense_store_path
     assert validate_store(store).ok, "the fixture must validate before it is restamped"
+    remove_collision_record(store)
     edit_manifest(store, lambda manifest: {**manifest, "format_version": "0.2.4"})
 
     with caplog.at_level(logging.WARNING):
@@ -59,6 +63,7 @@ def test_a_release_stamped_newer_than_this_build_writes_is_told_to_upgrade(
         assert "but a release carrying" not in finding.message, finding
 
 
+
 def test_a_release_without_its_data_directory_reports_it_rather_than_raising(dense_store_path):
     """`top_hits.arrays` asks whether there is an index by opening `data.zarr`; that is
     not asked once the envelope rule has found `data.zarr` missing."""
@@ -68,6 +73,7 @@ def test_a_release_without_its_data_directory_reports_it_rather_than_raising(den
 
     assert result.failed() == {"envelope.required"}
     assert result.errors == ["missing data.zarr"]
+
 
 
 def test_validator_rejects_misshaped_z_plane(dense_store_path):
@@ -87,6 +93,7 @@ def test_validator_rejects_misshaped_z_plane(dense_store_path):
     ), result.errors
 
 
+
 def test_validator_rejects_inconsistent_top_hit_index(dense_store_path):
     root = open_store(dense_store_path).arrays(mode="a")
     root["top_hits"]["p_5e_08"]["z"][0] = 0.0
@@ -99,6 +106,7 @@ def test_validator_rejects_inconsistent_top_hit_index(dense_store_path):
         "top-hit index p_5e_08 contains z value inconsistent with z array",
         "top-hit index p_5e_08 holds 1 row(s) whose z does not clear its threshold",
     ]
+
 
 
 def test_a_bad_variant_offset_and_a_bad_top_hit_tier_are_both_reported(dense_store_path):
@@ -124,6 +132,7 @@ def test_a_bad_variant_offset_and_a_bad_top_hit_tier_are_both_reported(dense_sto
     }
 
 
+
 def test_validator_rejects_invalid_top_hit_offsets(dense_store_path):
     root = open_store(dense_store_path).arrays(mode="r+")
     offsets = root["top_hits/p_5e_08/analysis_offsets"][:]
@@ -134,6 +143,7 @@ def test_validator_rejects_invalid_top_hit_offsets(dense_store_path):
 
     assert result.failed() == {"top_hits.structure"}
     assert any("invalid analysis offsets" in error for error in result.errors)
+
 
 
 def test_the_zarr_format_rule_reports_nodes_in_name_order(
@@ -164,6 +174,7 @@ def test_the_zarr_format_rule_reports_nodes_in_name_order(
     ]
 
 
+
 def test_validator_rejects_bad_variant_offset(dense_store_path):
     as_0_2_3(dense_store_path)  # a 0.3.0 release has no offsets (#469)
     offsets_path = dense_store_path / "variant_offsets.npy"
@@ -175,6 +186,7 @@ def test_validator_rejects_bad_variant_offset(dense_store_path):
 
     assert result.failed() == {"variant_table.representatives"}
     assert any("variant offset for row 1" in error for error in result.errors)
+
 
 
 def test_validator_rejects_leftover_sqlite_analyses_table(dense_store_path):
@@ -196,6 +208,7 @@ def test_validator_rejects_leftover_sqlite_analyses_table(dense_store_path):
     assert result.failed() == {"sqlite.analyses_table"}
 
 
+
 def test_validator_rejects_missing_ragged_csr_array(ragged_store_path):
     # The Ragged validator's CSR-structure seam must not turn a missing
     # parallel array into a decode crash in a later seam.
@@ -211,6 +224,7 @@ def test_validator_rejects_missing_ragged_csr_array(ragged_store_path):
     assert "missing data.zarr/ragged/se" in result.errors
 
 
+
 def _replace_ragged_z(store_path: object, values: np.ndarray) -> None:
     """Rewrite a Ragged release's `z` sequence through the seam.
 
@@ -223,6 +237,7 @@ def _replace_ragged_z(store_path: object, values: np.ndarray) -> None:
     create_array(
         ragged, "z", ArrayRole.ASSOCIATION_SEQUENCE, data=values, compressor=compressor()
     )
+
 
 
 def test_validator_rejects_ragged_csr_array_length_mismatch(ragged_store_path):
@@ -244,6 +259,7 @@ def test_validator_rejects_ragged_csr_array_length_mismatch(ragged_store_path):
     )
 
 
+
 def test_validator_rejects_ragged_csr_array_outside_declared_plan(ragged_store_path):
     # The manifest's encoding is the contract (issue #119): an array whose
     # dtype disagrees with it must be reported as such, and later seams must
@@ -263,6 +279,7 @@ def test_validator_rejects_ragged_csr_array_outside_declared_plan(ragged_store_p
     )
 
 
+
 def test_validator_rejects_negative_ragged_se(ragged_store_path):
     # Same rule as the Dense band pass: a decoded negative finite se is a
     # wrong answer a query would serve unchanged, so it is a hard error.
@@ -277,8 +294,10 @@ def test_validator_rejects_negative_ragged_se(ragged_store_path):
     assert "se contains negative finite values" in result.errors
 
 
+
 def _infinite_se_warnings(result) -> list[str]:
     return [warning for warning in result.warnings if "infinite se" in warning]
+
 
 
 def test_a_0_2_3_release_holding_an_infinite_se_fails(dense_store_path):
@@ -297,6 +316,7 @@ def test_a_0_2_3_release_holding_an_infinite_se_fails(dense_store_path):
     assert _infinite_se_warnings(result) == []
     (message,) = result.errors
     assert "1 cell(s) of data.zarr/se hold an SE above 65,504" in message and "'a1'" in message
+
 
 
 def test_validator_rejects_ragged_analyses_row_count_mismatch(ragged_store_path):
@@ -319,6 +339,7 @@ def test_validator_rejects_ragged_analyses_row_count_mismatch(ragged_store_path)
     )
 
 
+
 def test_validator_rejects_duplicate_analysis_id(dense_store_path):
     # Issue #72: analysis_id uniqueness within analyses.tsv is enforced for
     # every layout, not just documented (store-format spec §7a).
@@ -331,6 +352,7 @@ def test_validator_rejects_duplicate_analysis_id(dense_store_path):
     result = validate_store(dense_store_path)
 
     assert result.failed() == {"analyses.analysis_id"}
+
 
 
 def test_validator_rejects_stray_file_in_dense_store(dense_store_path):
@@ -346,6 +368,7 @@ def test_validator_rejects_stray_file_in_dense_store(dense_store_path):
         "unexpected store entry" in error and "traits.tsv.gz" in error
         for error in result.errors
     )
+
 
 
 def test_validator_rejects_coverage_the_layout_cannot_carry(
@@ -373,6 +396,7 @@ def test_validator_rejects_coverage_the_layout_cannot_carry(
         ), result.errors
 
 
+
 def test_validator_rejects_retired_gene_id_column(dense_store_path):
     # Issue #81/ADR 0035: a built store's analyses.tsv carrying the retired
     # gene_id/gene_name columns (superseded by analysis_label/
@@ -391,6 +415,7 @@ def test_validator_rejects_retired_gene_id_column(dense_store_path):
     assert any("retired column" in error and "gene_id" in error for error in result.errors)
 
 
+
 def _give_every_analysis_an_invalid_effect_scale(store_path: Path) -> None:
     """An `analyses.tsv` defect no plane rule reads: the unrelated error beside another."""
     analyses_path = store_path / "analyses.tsv"
@@ -398,6 +423,7 @@ def _give_every_analysis_an_invalid_effect_scale(store_path: Path) -> None:
     for row in table.rows:
         row["stored_effect_scale"] = "kg"
     write_analyses(analyses_path, table)
+
 
 
 def test_a_stray_file_no_longer_hides_an_invalid_vocabulary(dense_store_path):
@@ -410,6 +436,7 @@ def test_a_stray_file_no_longer_hides_an_invalid_vocabulary(dense_store_path):
     result = validate_store(dense_store_path)
 
     assert result.failed() == {"envelope.closed", "analyses.vocabularies"}
+
 
 
 def test_a_z_overflow_table_defect_is_reported_beside_an_unrelated_error(dense_store_path):
@@ -436,6 +463,7 @@ def test_a_z_overflow_table_defect_is_reported_beside_an_unrelated_error(dense_s
     assert "data.zarr z overflow table contains non-finite values" in result.errors
 
 
+
 def test_validator_rejects_invalid_original_sd_method(dense_store_path):
     analyses_path = dense_store_path / "analyses.tsv"
     table = read_analyses(analyses_path)
@@ -448,6 +476,7 @@ def test_validator_rejects_invalid_original_sd_method(dense_store_path):
 
     assert result.failed() == {"analyses.vocabularies"}
     assert any("invalid original_sd_method" in error for error in result.errors)
+
 
 
 def _shaped_like_ogs_00006(store: Path, original_sd: str) -> str:
@@ -465,7 +494,9 @@ def _shaped_like_ogs_00006(store: Path, original_sd: str) -> str:
     return str(row["analysis_id"])
 
 
+
 _ORIGINAL_SD_RECORDED = "analyses.original_sd_recorded"
+
 
 
 def _names_it(result, analysis: str, original_sd: str) -> bool:
@@ -474,6 +505,7 @@ def _names_it(result, analysis: str, original_sd: str) -> bool:
         and f"original_sd {original_sd!r}" in e
         for e in result.errors
     )
+
 
 
 def test_a_release_shaped_like_ogs_00006_fails_only_for_its_blank_original_sd(
@@ -489,6 +521,7 @@ def test_a_release_shaped_like_ogs_00006_fails_only_for_its_blank_original_sd(
 
     assert result.failed() == {_ORIGINAL_SD_RECORDED}
     assert _names_it(result, analysis, ""), result.errors
+
 
 
 def test_validator_rejects_analyses_tsv_missing_referenced_analysis_index(dense_store_path):
@@ -512,14 +545,10 @@ def test_validator_rejects_analyses_tsv_missing_referenced_analysis_index(dense_
     )
 
 
-# ── Rho Matrix (issue 049) ────────────────────────────────────────────────────
-# window_bp=1 keeps every variant (100/200/300bp spacing); z_thresh=10.0 makes
-# every finite z "null" -- the fixture then has exactly one shared-null variant
-# (rs1, the only row both a1 and a2 have data for) for the single a1/a2 pair.
-
 
 def _build_fixture_rho(dense_store_path, min_nulls: int = 1) -> None:
     build_dense_rho(dense_store_path, window_bp=1, z_thresh=10.0, min_nulls=min_nulls, n_workers=1)
+
 
 
 def test_validator_rejects_rho_wrong_packed_length(dense_store_path):
@@ -540,6 +569,7 @@ def test_validator_rejects_rho_wrong_packed_length(dense_store_path):
     assert any("rho array has" in error for error in result.errors)
 
 
+
 def test_validator_rejects_rho_finite_with_insufficient_support(dense_store_path):
     _build_fixture_rho(dense_store_path)
     root = open_store(dense_store_path).arrays(mode="a")
@@ -549,6 +579,7 @@ def test_validator_rejects_rho_finite_with_insufficient_support(dense_store_path
 
     assert not result.ok
     assert any("rho finiteness is inconsistent" in error for error in result.errors)
+
 
 
 def test_validator_rejects_rho_missing_provenance_attr(dense_store_path):
@@ -562,12 +593,15 @@ def test_validator_rejects_rho_missing_provenance_attr(dense_store_path):
     assert any("missing provenance attrs" in error for error in result.errors)
 
 
-# -- the SE exception table's precision (issue #355) -------------------------
 
 #: A residual plan keeps at most 2% of an Analysis's cells as exceptions, so a
 #: table the precision rule judges needs at least 50,000 cells in the Analysis.
 ROUNDED_SE_VARIANTS = 60_000
+
+
+
 ROUNDED_SE_EXCEPTIONS = 1_100
+
 
 
 def _se_exception_records() -> list[NormalisedAssociation]:
@@ -595,6 +629,7 @@ def _se_exception_records() -> list[NormalisedAssociation]:
     return records
 
 
+
 def _exception_values(store: Path) -> np.ndarray:
     """The store's SE exception values, asserted to be enough for the rule to judge."""
     values = np.asarray(
@@ -605,6 +640,7 @@ def _exception_values(store: Path) -> np.ndarray:
         "or the precision rule has nothing to judge"
     )
     return values
+
 
 
 def test_the_precision_rule_passes_an_exact_se_exception_table_and_fails_its_rounding(
@@ -645,6 +681,7 @@ def test_the_precision_rule_passes_an_exact_se_exception_table_and_fails_its_rou
     assert "rebuild the release" in message
 
 
+
 @pytest.mark.parametrize(
     ("format_version", "severity"),
     [("0.2.2", "error"), ("0.3.0", "error"), ("0.2.1", "warning"), ("0.2.0", "warning")],
@@ -667,7 +704,6 @@ def test_the_rounded_se_rule_fails_only_a_release_its_builders_make(format_versi
     )
     (finding,) = rule.findings(target)
     assert finding.severity.value == severity
-
 
 
 

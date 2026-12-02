@@ -21,6 +21,7 @@ from functools import lru_cache
 import numpy as np
 
 from opengwasdb.index.release_index import ReleaseIndex
+from opengwasdb.store.collisions import CollisionRecordError, has_record, recorded
 from opengwasdb.store_reader.alid import RSID_WIDTH, is_indexable_alid, is_indexable_rsid
 from opengwasdb.store_reader.assembly import normalise_build
 from opengwasdb.store_reader.enums import PrimaryStorageLayout
@@ -902,6 +903,19 @@ def variant_aliases(target: Target) -> Iterator[str]:
             yield f"alias {alias!r} points to missing variant {variant_index}"
 
 
+def _records_collisions(target: Target) -> bool:
+    return (carries_source_alid_sidecar(target.store.manifest.format_version)
+            and has_record(target.store))
+
+
+def collisions_recorded(target: Target) -> Iterator[str]:
+    """The collision record is judged by the same codec as completion and splice."""
+    try:
+        recorded(target.store)
+    except CollisionRecordError as exc:
+        yield exc.diagnostic
+
+
 def _own_table_only(rule: Rule) -> Rule:
     """`rule`, judging only a release that carries its own Variant Table: never a 0.3.0
     Dense Component, whose rows the shared table names (#472); `hybrid.dense_to_shared`
@@ -1040,6 +1054,13 @@ _RULES: tuple[Rule, ...] = (
         zero=_SourceAlidRows(),
         measure=_source_alid_rows,
         judge=_judge_source_alid_rows,
+    ),
+    Check(
+        name="variant_table.collisions_recorded",
+        kinds=Kind.RELEASE,
+        when=_records_collisions,
+        after=(REQUIRED, "variant_table.alid_sidecar", "variant_table.source_alid_sidecar"),
+        run=collisions_recorded,
     ),
     Check(
         name="sqlite.variant_aliases",

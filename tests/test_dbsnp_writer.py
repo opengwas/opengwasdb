@@ -57,6 +57,7 @@ def inputs(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path, 
     return genome, manifest, panel, table
 
 
+
 def _build_args(target: Path, manifest: Path, panel: Path, genome: Path) -> list[str]:
     return [
         "build-hybrid", str(manifest), str(target), "--variant-reference", str(panel),
@@ -65,8 +66,10 @@ def _build_args(target: Path, manifest: Path, panel: Path, genome: Path) -> list
     ]
 
 
+
 def _manifest(path: Path) -> dict[str, Any]:
     return json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+
 
 
 @pytest.fixture(scope="module")
@@ -81,6 +84,7 @@ def named_source(
     return target
 
 
+
 def test_hybrid_cli_refuses_missing_dbsnp_before_reading_source(
     tmp_path: Path, inputs: tuple[Path, Path, Path, Path],
 ) -> None:
@@ -92,6 +96,7 @@ def test_hybrid_cli_refuses_missing_dbsnp_before_reading_source(
     message = normalize_cli_output(result.output)
     assert "--dbsnp" in message and "absent.tsv" not in message
     assert not list(tmp_path.iterdir())
+
 
 
 def test_hybrid_refuses_a_table_derived_on_another_sequence_before_a_source(
@@ -113,6 +118,7 @@ def test_hybrid_refuses_a_table_derived_on_another_sequence_before_a_source(
     assert not checkpoint_dir_for(target).exists()
 
 
+
 def test_completion_dbsnp_admission_refuses_changed_build_metadata(
     tmp_path: Path, inputs: tuple[Path, Path, Path, Path], named_source: Path,
 ) -> None:
@@ -131,5 +137,3 @@ def test_completion_dbsnp_admission_refuses_changed_build_metadata(
             copied, sequence_digest=source["reference_sequence"]["digest"],
             source_provenance=source,
         )
-
-

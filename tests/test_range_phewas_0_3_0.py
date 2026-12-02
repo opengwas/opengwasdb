@@ -82,7 +82,8 @@ def _probe(store: Path, questions: dict[str, tuple[str, int, int]]) -> dict:
 
 def test_the_fixture_poses_every_range_question(release: Path) -> None:
     manifest = json.loads((release / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["format_version"] == "0.3.0"
+    stamp = "0.3.1" if manifest["primary_layout"] == "hybrid" else "0.3.0"
+    assert manifest["format_version"] == stamp
     with query_store(release) as q:
         questions = range_questions(q.variants_table())
         assert set(questions) == QUESTIONS == set(RANGE_QUESTIONS)

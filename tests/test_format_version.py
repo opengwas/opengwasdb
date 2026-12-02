@@ -38,8 +38,6 @@ def _set_version(store: Path, version: str) -> None:
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
-# --- against a real store --------------------------------------------------
-
 
 def test_open_store_refuses_a_pre_reset_release(dense_store_path):
     """The headline of the reset: a store stamped with a pre-release format is
@@ -52,7 +50,17 @@ def test_open_store_refuses_a_pre_reset_release(dense_store_path):
         store_open.open_store(dense_store_path)
 
 
-# --- writing is narrower than reading (ADR 0041 §3) ------------------------
+
+def test_registry_writer_probe_distinguishes_the_default_from_supported_stamps() -> None:
+    from opengwasdb.store import WRITTEN_FORMAT_VERSIONS
+
+    # The Stores runtime probe is the source-build format (#525); 0.3.1 is written beside it.
+    assert store_open.CURRENT_FORMAT_VERSION == "0.4.0"
+    assert "0.3.1" in WRITTEN_FORMAT_VERSIONS
+    assert store_open.check_writable_format_version("0.3.1") == "0.3.1"
+    with pytest.raises(store_format.UnsupportedFormatVersion, match="reads but cannot write"):
+        store_open.check_writable_format_version("0.3.2")
+
 
 
 def test_a_readable_but_unwritable_version_is_refused():
@@ -62,6 +70,7 @@ def test_a_readable_but_unwritable_version_is_refused():
     store_format.check_format_version("0.2.4")  # still readable, logged as newer
     with pytest.raises(store_format.UnsupportedFormatVersion, match="reads but cannot write"):
         store_open.check_writable_format_version("0.2.4", source="source release X")
+
 
 
 def test_a_newer_stamp_is_not_judged_by_this_builds_rule():
@@ -74,6 +83,7 @@ def test_a_newer_stamp_is_not_judged_by_this_builds_rule():
     message = str(refused.value)
     assert "Upgrade opengwasdb" in message and "do not re-stamp" in message, message
     assert "but a release carrying" not in message, message
+
 
 
 def test_completion_refuses_a_source_that_sorts_its_indels(tmp_path, dense_store_path):
@@ -99,6 +109,7 @@ def test_completion_refuses_a_source_that_sorts_its_indels(tmp_path, dense_store
     assert not out.exists()
 
 
+
 def test_a_writer_reads_the_layout_from_the_series_not_the_current_version():
     """The layout a release is stored in is its series', not `CURRENT_FORMAT_VERSION`'s.
 
@@ -115,5 +126,3 @@ def test_a_writer_reads_the_layout_from_the_series_not_the_current_version():
         store_open.check_writable_zarr_layout("0.1.0", source="release at /tmp/x")
     with pytest.raises(store_format.UnsupportedFormatVersion, match="Zarr format 2"):
         store_open.check_writable_zarr_layout("0.1.7")
-
-

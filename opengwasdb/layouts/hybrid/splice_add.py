@@ -1,0 +1,1255 @@
+"""Splice's add direction: an Increment's Analyses enter a release (ADR 0112 §1-§5, §7, #522).
+
+`splice.py` owns the operation and its drop; this module is what an add brings to it:
+
+- **The refusals** an Increment meets before anything is staged (`plan_add`): the version
+  gate, the panel identity, the id rules, every pin of §3's table (`increment.pin_mismatches`
+  and the completion's, encoding's and axes' records), and the ancestry fallback.
+- **The union axis** (§2): SOURCE's kept shared axis and the Increment's, merged in
+  `variants.axis.sorted_alids` order, and each side's monotone map onto it, by `AlidIndex`.
+- **The names at the merge** (§7, `merged_names`), decided per ALID from each release's
+  final name and the Increment's record of the variants its disputes reached.
+- **The new cells**, coded under SOURCE's plan and against its EAF Baselines, never a
+  re-derived one (§5): `z` and `imputed` carried code for code (the plans are pinned
+  equal), `eaf` quantised once from the Increment's exact `float32`, and `se` carried from
+  the Increment's `float16` plane, or, into an `int8_residual` release, coded once from its
+  exact SEs (`se_exact`, #355) against the EAF the spliced release stores, with each added
+  Analysis's own fit (`splice_se`, ruling 10).
+
+A Dense row SOURCE leaves without an `eaf_baseline` keeps none: no record a release holds
+tells a reference row from one completion added, so an added cell there is held exactly,
+as an exception, which is what a union build holds on a panel-added row and within half a
+step of what it holds on a reference row (ADR 0112 §4, amended by #522). An Overflow row
+SOURCE leaves without one takes the median of the Increment's frequencies there, which is
+the union's (§4).
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import closing
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from opengwasdb.admission.record import ADMISSION_RULES
+from opengwasdb.completion.ancestry_filter import imputes_every_analysis
+from opengwasdb.layouts.hybrid.increment import (
+    BUILD_INPUTS,
+    CPRA_BUILD_PINS,
+    INCREMENT_OF,
+    INCREMENT_SOURCE,
+    IncrementTarget,
+    SourcePins,
+    cpra_dbsnp_identity,
+    missing_inputs,
+    pin_mismatches,
+    source_pins,
+)
+from opengwasdb.store.arrays import SE_EXACT
+from opengwasdb.store.collisions import CollisionRecord, CollisionRecordError, recorded
+from opengwasdb.store.fingerprint import release_fingerprint
+from opengwasdb.store.open import OpenGWASDBStore, open_store
+from opengwasdb.store_reader.analyses import AnalysesTable
+from opengwasdb.store_reader.arrays import inner_chunk_of
+from opengwasdb.store_reader.format import (
+    CPRA_FORMAT_VERSION,
+    require_joinable,
+)
+from opengwasdb.store_reader.hybrid import dense_to_shared_path
+from opengwasdb.store_reader.manifest import release_spaces
+from opengwasdb.store_reader.release import release_arrays
+
+#: The completion's settings an Increment's must equal, beside its panel digest (§3).
+_COMPLETION_SETTINGS = ("ancestry", "method", "min_cor", "pca_thresh")
+
+#: The orientation check's settings an Increment's must equal (§3).
+_ORIENTATION_SETTINGS = ("min_overlap", "min_variance", "allow_unverified")
+
+
+log = logging.getLogger(__name__)
+
+
+class AddRefused(ValueError):
+    """An Increment `plan_add` refuses; `splice.py` raises it as a `SpliceError`."""
+
+
+@dataclass(frozen=True)
+class AddSide:
+    """What an add brings to a splice (`plan_add`, `union_maps`)."""
+
+    path: Path
+    release_id: str
+    #: The Increment's `analysis_id`s, in its `analysis_index` order: they follow the kept.
+    ids: tuple[str, ...]
+    #: The added ids SOURCE holds and `--drop` names (§1).
+    replaced: tuple[str, ...]
+    pins: SourcePins
+    table: AnalysesTable
+    fingerprint: Mapping[str, Any] | None = None
+
+
+def plan_add(
+    source: OpenGWASDBStore,
+    source_rows: Sequence[Mapping[str, str]],
+    increment: OpenGWASDBStore,
+    increment_table: AnalysesTable,
+    drop: Sequence[str],
+    record: Mapping[str, Any] | None,
+) -> AddSide:
+    """The add's refusals (§1, §3), in the order a request meets them; the Increment
+    itself is already opened by `splice._refuse_increment` (the version gate, the scope,
+    the panel identity)."""
+    ids = tuple(row["analysis_id"] for row in increment_table.rows)
+    held = {row["analysis_id"] for row in source_rows}
+    _refuse_unnamed_replace(ids, held, drop)
+    is_cpra = source.manifest.format_version == CPRA_FORMAT_VERSION
+    pins, found = _input_pins(source, increment, record, source_rows, ids, is_cpra=is_cpra)
+    if not found:
+        found.extend(_pins(source, increment, pins, is_cpra=is_cpra))
+        found.extend(_planes(source, increment))
+    found.extend(_columns(source_rows, increment_table))
+    if found:
+        raise AddRefused(
+            f"{increment.path} is not an Increment of {source.path} (ADR 0112 §3): "
+            + "; ".join(found)
+        )
+    return AddSide(
+        path=increment.path, release_id=increment.manifest.release_id, ids=ids,
+        replaced=tuple(aid for aid in ids if aid in held), pins=pins, table=increment_table,
+        fingerprint=release_fingerprint(increment.path) if is_cpra else None,
+    )
+
+
+def _input_pins(
+    source: OpenGWASDBStore, increment: OpenGWASDBStore, record: Mapping[str, Any] | None,
+    source_rows: Sequence[Mapping[str, str]], ids: Sequence[str], *, is_cpra: bool,
+) -> tuple[SourcePins, list[str]]:
+    """Check the build evidence each format's writer actually records."""
+    if is_cpra:
+        pins = _cpra_pins(source, increment, record)
+        return pins, _recorded_cpra_inputs(increment, pins, ids, source.manifest.reference_assembly)
+    return _source_pins(source, record, source_rows), _recorded_inputs(increment, ids)
+
+
+def _recorded_inputs(increment: OpenGWASDBStore, ids: Sequence[str]) -> list[str]:
+    """Each fact the Increment's `build_inputs` must record and does not (§3)."""
+    inputs = increment.manifest.provenance.get(BUILD_INPUTS)
+    if not isinstance(inputs, Mapping):
+        return ["the Increment records no build_inputs: it was not built for a splice"]
+    return missing_inputs(inputs, ids)
+
+
+def _cpra_pins(
+    source: OpenGWASDBStore, increment: OpenGWASDBStore, record: Mapping[str, Any] | None,
+) -> SourcePins:
+    """Use the same source attestation as Build and Completion before joining any CPRAs."""
+    if increment.manifest.store_id != source.manifest.store_id:
+        raise AddRefused("the CPRA Increment's store_id differs from SOURCE")
+    try:
+        require_joinable(source, increment)
+        require_joinable(source.dense_component(), increment.dense_component())
+        return IncrementTarget.open(source.path, record, cpra=True).pins
+    except (KeyError, ValueError) as exc:
+        raise AddRefused(str(exc)) from exc
+
+
+def _recorded_cpra_inputs(
+    increment: OpenGWASDBStore, pins: SourcePins, ids: Sequence[str], assembly: str,
+) -> list[str]:
+    """The completed Increment's writer evidence for its source, references and Analyses."""
+    p = increment.manifest.provenance
+    inputs = p.get(BUILD_INPUTS)
+    if not isinstance(inputs, Mapping):
+        return ["the Increment records no build_inputs: it was not built for a splice"]
+    expected = p.get(INCREMENT_SOURCE)
+    if not isinstance(expected, Mapping):
+        return ["the Increment records no CPRA increment_source evidence"]
+    found = [f"increment_source.{key}: differs from the source record" for key, value in
+             pins.attested.items() if expected.get(key) != value]
+    build_faults = list(_cpra_build_faults(p, inputs, pins, ids))
+    build_faults.extend(
+        f"build_inputs records no {key}" for key in CPRA_BUILD_PINS if key not in inputs
+    )
+    if not build_faults:
+        found.extend(pin_mismatches(pins, inputs, reference_assembly=assembly,
+                                    keys=CPRA_BUILD_PINS))
+    return [*found, *build_faults]
+
+
+def _cpra_build_faults(
+    provenance: Mapping[str, Any], inputs: Mapping[str, Any],
+    pins: SourcePins, ids: Sequence[str],
+) -> Iterator[str]:
+    rows = inputs.get("source_assembly")
+    if not isinstance(rows, list) or not all(
+        isinstance(row, Mapping) and isinstance(row.get("source_assembly"), str) for row in rows
+    ):
+        yield "build_inputs records no source_assembly entries"
+    elif [row.get("analysis_id") for row in rows] != list(ids):
+        yield "build_inputs source_assembly must name each Increment Analysis in order"
+    expected = pins.values
+    completion = provenance.get("completion", {})
+    orientation = provenance.get("eaf_orientation", {})
+    yield from _equal("", {
+        "admission.rules": (provenance.get("admission", {}).get("rules"), ADMISSION_RULES),
+        "dbsnp": (_increment_dbsnp_identity(provenance), expected["dbsnp"]),
+        "reference_sequence.sha256": (provenance.get("reference_sequence", {}).get("sha256"),
+                                      expected["byte_genome_sha256"]),
+        "completion.ancestry": (completion.get("ancestry"), expected["ld_ancestry"]),
+        "eaf_orientation.reference_id": (orientation.get("reference_id"),
+                                         f"release:{expected['release_id']}"),
+        "eaf_orientation.method": (orientation.get("method"), "reference_panel"),
+    })
+
+
+def _increment_dbsnp_identity(provenance: Mapping[str, Any]) -> dict[str, Any] | None:
+    try:
+        return cpra_dbsnp_identity(provenance["dbsnp"])
+    except (KeyError, TypeError):
+        return None
+
+
+def _refuse_unnamed_replace(ids: Sequence[str], held: set[str], drop: Sequence[str]) -> None:
+    clashing = [aid for aid in ids if aid in held and aid not in drop]
+    if clashing:
+        raise AddRefused(
+            f"the source already holds {', '.join(map(repr, clashing))}: an added Analysis "
+            "whose analysis_id it holds is a replace, which --drop must name too (ADR 0112 §1)"
+        )
+
+
+def _source_pins(
+    source: OpenGWASDBStore, record: Mapping[str, Any] | None,
+    rows: Sequence[Mapping[str, str]],
+) -> SourcePins:
+    try:
+        return source_pins(source.manifest.provenance, record,
+                           ids=[row["analysis_id"] for row in rows])
+    except ValueError as exc:
+        raise AddRefused(str(exc)) from exc
+
+
+def _pins(
+    source: OpenGWASDBStore, increment: OpenGWASDBStore, pins: SourcePins, *, is_cpra: bool,
+) -> list[str]:
+    """§3's recorded pins: the build's (`pin_mismatches`), the panel's, the plan's and
+    the release the Increment names as its own."""
+    mine, theirs = increment.manifest, source.manifest
+    found = [] if is_cpra else pin_mismatches(pins, mine.provenance[BUILD_INPUTS],
+                                             reference_assembly=theirs.reference_assembly)
+    named = mine.provenance.get(INCREMENT_OF, {})
+    if named.get("release_id") != theirs.release_id:
+        found.append(
+            f"increment_of: the Increment was built for release {named.get('release_id')!r}, "
+            f"and SOURCE is {theirs.release_id!r}: its orientation was verified against "
+            "another release's baselines"
+        )
+    if named.get("store_id") != theirs.store_id:
+        found.append(f"increment_of: the Increment was built for store "
+                     f"{named.get('store_id')!r}, and SOURCE is {theirs.store_id!r}")
+    found.extend(_equal("", {
+        "reference_assembly": (mine.reference_assembly, theirs.reference_assembly),
+        "association_coverage": (mine.association_coverage, theirs.association_coverage),
+        "chain_file": (mine.provenance.get("chain_file"), theirs.provenance.get("chain_file")),
+        "ld_panel_digest": (mine.provenance.get("completion", {}).get("ld_panel_digest"),
+                            pins.values["ld_panel_digest"]),
+    }))
+    dense = (increment.dense_component().manifest.provenance,
+             source.dense_component().manifest.provenance)
+    found.extend(_equal("dense ", {"ld_panel_digest": (
+        dense[0].get("completion", {}).get("ld_panel_digest"),
+        dense[1].get("completion", {}).get("ld_panel_digest") or pins.values["ld_panel_digest"],
+    )}))
+    found.extend(_settings("completion", *dense, _COMPLETION_SETTINGS))
+    found.extend(_settings("eaf_orientation", mine.provenance, theirs.provenance,
+                           _ORIENTATION_SETTINGS))
+    return found
+
+
+def _equal(prefix: str, pairs: Mapping[str, tuple[Any, Any]]) -> Iterator[str]:
+    for key, (mine, theirs) in pairs.items():
+        if mine != theirs:
+            yield f"{prefix}{key}: the Increment's {mine!r}, SOURCE's {theirs!r}"
+
+
+def _settings(
+    block: str, mine: Mapping[str, Any], theirs: Mapping[str, Any], keys: Sequence[str]
+) -> Iterator[str]:
+    """`keys` of each release's `block`: the Dense manifest's completion settings."""
+    a, b = mine.get(block, {}), theirs.get(block, {})
+    yield from (f"{block}.{key}: recorded by neither release, so nothing says the two agree"
+                for key in keys if key not in a and key not in b)
+    yield from _equal(f"{block}.", {key: (a.get(key), b.get(key)) for key in keys
+                                    if key in a or key in b})
+
+
+def carries_exact_se(increment: Path) -> bool:
+    """Whether an Increment does carry `se_exact` in both its components (ADR 0112 §3);
+    whether it must is `IncrementTarget.owes_exact_se`."""
+    return SE_EXACT in release_arrays(increment / "dense") and SE_EXACT in release_arrays(
+        increment)["ragged"]
+
+
+def _planes(source: OpenGWASDBStore, increment: OpenGWASDBStore) -> list[str]:
+    """The plan (§3, §5): `z` SOURCE's, so its codes are carried; `eaf` exact in the
+    Increment (`float32`) and `se` `float16`, so each is coded once, under SOURCE's plan;
+    into an `int8_residual` `se`, from the Increment's exact SEs (`se_exact`, #355), with
+    each added Analysis's own fit (ruling 10); an absent `eaf` in SOURCE refused for an
+    add; and the Dense axes, `eaf_reference` and `on_panel` identical, the pinned inputs'
+    consistency check (§3)."""
+    mine, theirs = increment.manifest.encoding, source.manifest.encoding
+    found = list(_equal("encoding.", {"z": (mine.z.to_manifest(), theirs.z.to_manifest())}))
+    if mine.se.kind != "float16":
+        found.append(f"encoding.se: the Increment's is {mine.se.kind}, not float16")
+    if mine.eaf.kind not in ("float32", "absent"):
+        found.append(f"encoding.eaf: the Increment's is {mine.eaf.kind}, not exact (float32)")
+    if theirs.se.is_residual and not carries_exact_se(increment.path):
+        found.append(f"{SE_EXACT}: SOURCE's se is int8_residual, and the Increment carries "
+                     "no exact SEs beside its float16 plane, in both components, which the "
+                     "splice codes each added SE from (#355); build it again with this "
+                     "version's build-hybrid --increment-of")
+    if theirs.eaf.is_absent and not mine.eaf.is_absent:
+        found.append("encoding.eaf: SOURCE stores no eaf, and the Increment carries one, "
+                     "which would be dropped silently")
+    found.extend(_same_dense(source.path, increment.path))
+    return found
+
+
+def _same_dense(source: Path, increment: Path) -> Iterator[str]:
+    """The Dense axes ALID for ALID (through `dense_to_shared` and each shared ALID
+    sidecar), and `eaf_reference` and `on_panel` bitwise (§3)."""
+    alids = [_dense_alids(path) for path in (source, increment)]
+    if len(alids[0]) != len(alids[1]) or not np.array_equal(alids[0], alids[1]):
+        differs = np.flatnonzero(alids[0][: len(alids[1])] != alids[1][: len(alids[0])])
+        row = int(differs[0]) if differs.size else min(len(alids[0]), len(alids[1]))
+        yield (f"the Dense axes differ from row {row} (SOURCE {len(alids[0])} rows, the "
+               f"Increment {len(alids[1])}): they were not built from one Variant Reference "
+               "and reference panel, or completed against one panel")
+        return
+    held = [release_arrays(path / "dense") for path in (source, increment)]
+    for name in ("eaf_reference", "on_panel"):
+        found = _same_array(name, held[0], held[1])
+        if found:
+            yield found
+
+
+def _same_array(name: str, theirs: Any, mine: Any) -> str | None:
+    """Why the two Dense groups' per-variant `name` arrays differ, or None."""
+    if (name in theirs) != (name in mine):
+        return f"dense {name}: one release holds it and the other does not"
+    if name in theirs and np.asarray(theirs[name][:]).tobytes() != np.asarray(
+            mine[name][:]).tobytes():
+        return f"dense {name}: the Increment's is not SOURCE's, bit for bit"
+    return None
+
+
+def _dense_alids(path: Path) -> np.ndarray:
+    rows = np.load(dense_to_shared_path(path))
+    with closing(open_store(path).variant_axis(aliases=False)) as axis:
+        return np.asarray(
+            axis.alid_index.alids(rows, expect_space=release_spaces(path).variant), dtype=object
+        )
+
+
+def _columns(source_rows: Sequence[Mapping[str, str]], table: AnalysesTable) -> list[str]:
+    """An `analyses.tsv` column the Increment carries and SOURCE does not: a splice would
+    drop it, or carry a column no kept row fills."""
+    held = set(source_rows[0]) if source_rows else set()
+    extra = [name for name in table.fieldnames if name not in held]
+    return [f"analyses.tsv: the Increment carries {', '.join(extra)}, which SOURCE does not"] \
+        if extra else []
+
+
+def refuse_fallback(
+    source_rows: Sequence[Mapping[str, str]],
+    keep: np.ndarray,
+    added_rows: Sequence[Mapping[str, str]],
+) -> None:
+    """Refuse an add whose final membership changes whether completion imputes every
+    Analysis (§3): from SOURCE's, or from the Increment's, which its completion followed
+    alone. Where none switches, each added Analysis was imputed as a union build would."""
+    final = [row for row, kept in zip(source_rows, keep, strict=True) if kept] + list(added_rows)
+    every = {name: imputes_every_analysis(rows) for name, rows in (
+        ("SOURCE", source_rows), ("the Increment", added_rows), ("the spliced release", final)
+    )}
+    if len(set(every.values())) > 1:
+        detail = ", ".join(f"{name} {'imputes every Analysis' if on else 'filters by ancestry'}"
+                           for name, on in every.items())
+        raise AddRefused(
+            f"the splice switches the ancestry filter's fallback ({detail}): a union build "
+            "would impute a different set of Analyses than SOURCE's and the Increment's "
+            "completions did (ADR 0112 §3)"
+        )
+
+
+# ── the union axis (§2) ──────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class UnionAxis:
+    """The spliced shared axis after an add: SOURCE's kept rows and the Increment's,
+    merged in `sorted_alids` order (§2), with each side's monotone map onto it."""
+
+    source_map: np.ndarray
+    increment_map: np.ndarray
+    n_after: int
+    #: The ALIDs new to the release: rows only the Increment holds.
+    added_alids: tuple[str, ...]
+
+
+def held_alids(path: Path) -> np.ndarray:
+    """Every ALID of `path`'s shared axis, in axis order."""
+    with closing(open_store(path).variant_axis(aliases=False)) as axis:
+        n = int(axis.n_variants)
+        return np.asarray(
+            axis.alid_index.alids(np.arange(n), expect_space=release_spaces(path).variant),
+            dtype=object,
+        )
+
+
+def increment_holds(increment: Path, alids: Sequence[str]) -> np.ndarray:
+    """For each of `alids`, whether the Increment's shared axis holds it."""
+    with closing(open_store(increment).variant_axis(aliases=False)) as axis:
+        rows = axis.alid_index.search(list(alids)) if len(alids) else np.empty(0, np.int64)
+    return np.asarray(rows) >= 0
+
+
+def union_axis(source: Path, keep: np.ndarray, increment: Path) -> UnionAxis:
+    """The union of SOURCE's kept rows (`keep`, over its shared axis) and the Increment's
+    axis, ordered by `variants.axis.sorted_alids`, the axis's one order (§11), and each
+    side's rows mapped onto it by `AlidIndex`, which confirms every hit by its string."""
+    from opengwasdb.layouts.hybrid.key_table import AlidIndex
+    from opengwasdb.variants.axis import sorted_alids
+
+    kept = held_alids(source)[keep]
+    added_side = held_alids(increment)
+    merged = sorted_alids([*kept.tolist(), *added_side.tolist()])
+    index = AlidIndex(merged)
+    source_map = np.full(len(keep), -1, dtype=np.int64)
+    source_map[keep] = index.lookup(kept.tolist())
+    increment_map = index.lookup(added_side.tolist()).astype(np.int64)
+    new = np.ones(len(merged), dtype=bool)
+    new[source_map[keep]] = False
+    return UnionAxis(source_map, increment_map, len(merged),
+                     tuple(merged[int(i)] for i in np.flatnonzero(new)))
+
+
+# ── the names at the merge (§7) ──────────────────────────────────────────────
+
+
+@dataclass
+class MergedAxis:
+    """The spliced axis's rows, names and `source_alid`s, and every row whose name or
+    `source_alid` the merge changed from SOURCE's, or whose SOURCE blank it kept (§7)."""
+
+    variants: list[Any]
+    rsids: dict[str, str]
+    source_alids: list[str | None]
+    changes: list[dict[str, Any]]
+    kept_blanks: list[dict[str, Any]]
+    #: The rows the merge wrote none for a collision, by row of the spliced axis.
+    collided: list[int] = field(default_factory=list)
+
+
+def merge_axes(
+    source: Path, increment: Path, union: UnionAxis, *, disputed: frozenset[str],
+    source_disputed: frozenset[str] | None, refuse: bool,
+    collisions: tuple[CollisionRecord | None, CollisionRecord],
+) -> MergedAxis:
+    """Each row of the union axis, named as §7's table says: decided per ALID from each
+    release's final name and each build's record of the variants its disputes reached
+    (`disputed`, the Increment's; `source_disputed`, SOURCE's, None where SOURCE records
+    none), and its `source_alid` from each build's record of the variants two origins
+    collided onto (`collisions`: SOURCE's, None where it records none, then the
+    Increment's). Under `refuse`, two names for one variant are refused, as the union
+    build would refuse them."""
+    from opengwasdb.variants.normalise import CanonicalVariant
+
+    rows: list[list[Any]] = [[None, None] for _ in range(union.n_after)]
+    for side, (path, image) in enumerate(((source, union.source_map),
+                                          (increment, union.increment_map))):
+        with closing(open_store(path).variant_axis(aliases=False)) as axis:
+            for record in axis.records():
+                if image[record.variant_index] >= 0:
+                    rows[int(image[record.variant_index])][side] = record
+    merged = MergedAxis([], {}, [], [], [])
+    collided = _collided(rows, (source, increment), collisions)
+    for at, (theirs, mine) in enumerate(rows):
+        held = theirs if theirs is not None else mine
+        merged.variants.append(CanonicalVariant(held.chromosome, held.position,
+                                                held.effect_allele, held.other_allele))
+        name = _merged_name(theirs, mine, held.alid in disputed, refuse, merged,
+                            source_disputed)
+        if name:
+            merged.rsids[held.alid] = name
+        merged.source_alids.append(_merged_source_alid(theirs, mine, merged, at in collided))
+    return merged
+
+
+def _collided(rows: Sequence[Sequence[Any]], paths: tuple[Path, Path],
+              collisions: tuple[CollisionRecord | None, CollisionRecord]) -> set[int]:
+    """The union rows where one release holds a `source_alid` and the other none, and
+    that none is a collision: one its build recorded, or, for a SOURCE that records none
+    (built before the record), one at a row it observed (`observed_at`), the inference
+    whose limit ADR 0112 §7 names (§7)."""
+    found: set[int] = set()
+    for side, path in enumerate(paths):
+        at = [i for i, pair in enumerate(rows) if _alone_without(pair, side)]
+        found.update(_side_collided(rows, at, side, path, collisions[side]))
+    return found
+
+
+def _side_collided(rows: Sequence[Sequence[Any]], at: list[int], side: int, path: Path,
+                   record: CollisionRecord | None) -> list[int]:
+    """Of the rows `at`, those whose none on `side` is a collision (`_collided`): the
+    record's where it decides the row, else inferred from observation (a SOURCE without
+    a record, or the kept rows a partial record leaves unknown)."""
+    if not at:
+        return []
+    own = np.asarray([rows[i][side].variant_index for i in at], dtype=np.int64)
+    collided = np.zeros(len(at), dtype=bool) if record is None else record.collided_at(own)
+    unknown = np.ones(len(at), dtype=bool) if record is None else ~record.decides(own)
+    if unknown.any():
+        collided[unknown] = observed_at(path, own[unknown])
+    return [i for i, flag in zip(at, collided.tolist(), strict=True) if flag]
+
+
+def _alone_without(pair: Sequence[Any], side: int) -> bool:
+    """Whether both releases hold the row and only `side`'s `source_alid` is none."""
+    if pair[0] is None or pair[1] is None:
+        return False
+    return _source_alid(pair[side]) is None and _source_alid(pair[1 - side]) is not None
+
+
+def observed_at(path: Path, rows: np.ndarray) -> np.ndarray:
+    """For each of `rows` of `path`'s shared axis, whether the release observed the
+    variant (§7): an Overflow association there (its `by_variant` index), or a Dense cell
+    it holds and did not impute. An Overflow holds no imputed cell (spec §2c)."""
+    started = time.perf_counter()
+    rows = np.asarray(rows, dtype=np.int64)
+    offsets = release_arrays(path)["ragged"]["by_variant"]["offsets"]
+    starts = np.asarray(offsets.get_coordinate_selection(rows))
+    ends = np.asarray(offsets.get_coordinate_selection(rows + 1))
+    seen = np.asarray((ends > starts) | _dense_observes(path, rows), dtype=bool)
+    log.info("names: whether %s observed %d row(s), read in %.1f s (%d observed)",
+             path.name, len(rows), time.perf_counter() - started, int(seen.sum()))
+    return seen
+
+
+def _dense_observes(path: Path, rows: np.ndarray) -> np.ndarray:
+    """For each of `rows` (shared), whether a Dense cell there is held and not imputed:
+    read a band at a time under the decoded-band budget (`band_rows`), only the bands
+    that hold one, and of each only up to its last such row."""
+    from opengwasdb.encoding.banding import band_rows
+    from opengwasdb.encoding.codec import StoreCodec
+
+    dense = _dense_rows_of(np.load(dense_to_shared_path(path)), rows)
+    out = np.zeros(len(rows), dtype=bool)
+    order = np.flatnonzero(dense >= 0)
+    if not order.size:
+        return out
+    grid = release_arrays(path / "dense")
+    missing = StoreCodec(open_store(path / "dense").manifest.encoding).missing_mask
+    z, imputed = grid["z"], grid["imputed"] if "imputed" in grid else None
+    step = band_rows(int(z.shape[1]), inner_chunk_of(z)[0])
+    order = order[np.argsort(dense[order], kind="stable")]
+    bands = dense[order] // step
+    for group in np.split(order, np.flatnonzero(np.diff(bands)) + 1):
+        r0 = int(dense[group[0]] // step) * step
+        local = dense[group] - r0
+        r1 = r0 + int(local.max()) + 1
+        seen = ~missing(np.asarray(z[r0:r1])[local])
+        if imputed is not None:
+            seen &= np.asarray(imputed[r0:r1])[local] == 0
+        out[group] = seen.any(axis=1)
+    return out
+
+
+def _dense_rows_of(dense_to_shared: np.ndarray, rows: np.ndarray) -> np.ndarray:
+    """Each shared row's Dense row, or -1 where the Dense axis does not hold it."""
+    size = int(max(dense_to_shared.max(initial=-1), rows.max(initial=-1))) + 1
+    inverse = np.full(size, -1, dtype=np.int64)
+    inverse[dense_to_shared] = np.arange(len(dense_to_shared), dtype=np.int64)
+    return np.asarray(inverse[rows], dtype=np.int64)
+
+
+def _merged_name(theirs: Any, mine: Any, disputed: bool, refuse: bool, merged: MergedAxis,
+                 source_disputed: frozenset[str] | None) -> str:
+    """One row's name (§7's table); a change from SOURCE's, and a SOURCE blank kept
+    against an Increment name, are listed on `merged`."""
+    if theirs is None or mine is None:
+        return _name(_held(theirs, mine))
+    before, offered = _name(theirs), _name(mine)
+    if not before:
+        return _source_blank(theirs.alid, offered, source_disputed, merged)
+    if offered == before or not (offered or disputed):
+        return before
+    reason = _withheld(theirs.alid, before, offered, refuse)
+    merged.changes.append({"alid": theirs.alid, "field": "rsid", "before": before,
+                           "after": None, "increment": offered or None, "reason": reason})
+    return ""
+
+
+def _held(theirs: Any, mine: Any) -> Any:
+    """The one release's record, where only one holds the row."""
+    return theirs if theirs is not None else mine
+
+
+def _name(record: Any) -> str:
+    return str(record.rsid or "")
+
+
+def _source_blank(alid: str, offered: str, source_disputed: frozenset[str] | None,
+                  merged: MergedAxis) -> str:
+    """A SOURCE blank against the Increment's name (§7). A blank against a name is no
+    conflict: where SOURCE's build recorded no dispute reaching the variant, no SOURCE
+    source named it, and the Increment's name stands, as a union build's harvest takes it;
+    listed as a change. Where SOURCE recorded one, or records none at all (a release built
+    before #522, whose blanks cannot be told apart), the blank stays, and is listed."""
+    if not offered:
+        return ""
+    if source_disputed is None or alid in source_disputed:
+        merged.kept_blanks.append({"alid": alid, "increment": offered})
+        return ""
+    merged.changes.append({"alid": alid, "field": "rsid", "before": None, "after": offered,
+                           "increment": offered, "reason": "only the Increment's sources named it"})
+    return offered
+
+
+def _withheld(alid: str, before: str, offered: str, refuse: bool) -> str:
+    """Why SOURCE's name `before` is withheld at `alid`; two names under `refuse` are
+    refused, as the union build would refuse them."""
+    if not offered:
+        return "the Increment's build recorded a dispute reaching it"
+    if refuse:
+        raise AddRefused(
+            f"{alid} is {before} in SOURCE and {offered} in the Increment, both built "
+            "under --on-rsid-conflict refuse: a union build would refuse it (ADR 0112 §7)"
+        )
+    return "the Increment names it otherwise"
+
+
+def _merged_source_alid(theirs: Any, mine: Any, merged: MergedAxis,
+                        collided: bool) -> str | None:
+    """One row's `source_alid` (§7's second table). Two values that differ, or a value
+    against a none at a row that release observed (`collided`), are the sidecar's collided
+    state (ADR 0105 §8), as in the union. A value against a none at a row that release
+    holds only as a panel row is no collision: the release that observed the variant names
+    its source, as a union build does. A change from SOURCE's is listed."""
+    if theirs is None or mine is None:
+        return _source_alid(_held(theirs, mine))
+    before, offered = _source_alid(theirs), _source_alid(mine)
+    if before == offered:
+        return before
+    if collided or (before is not None and offered is not None):
+        _collision(theirs.alid, before, offered, merged)
+        return None
+    if before is None:
+        merged.changes.append({"alid": theirs.alid, "field": "source_alid", "before": None,
+                               "after": offered, "increment": offered,
+                               "reason": "only the Increment's sources observed it"})
+        return offered
+    return before
+
+
+def _collision(alid: str, before: str | None, offered: str | None,
+               merged: MergedAxis) -> None:
+    """A collided row's `source_alid`, none; a change from SOURCE's value is listed."""
+    merged.collided.append(len(merged.source_alids))
+    if before is not None:
+        merged.changes.append({"alid": alid, "field": "source_alid", "before": before,
+                               "after": None, "increment": offered,
+                               "reason": "two source variants collided onto one row"})
+
+
+def _source_alid(record: Any) -> str | None:
+    return record.source_alid or None
+
+
+#: A splice's dispute record names whether the release it built on recorded its own: where
+#: that one recorded none, the kept rows' disputes are unknown (spec §2c).
+KEPT_UNKNOWN = "kept_unknown"
+
+
+@dataclass(frozen=True)
+class SourceDisputes:
+    """What SOURCE's dispute record says (§7, spec §2c): the variants it lists, and
+    whether its kept rows' disputes are unknown (no record, or `kept_unknown`)."""
+
+    listed: frozenset[str]
+    unknown: bool
+
+    @classmethod
+    def of(cls, source: OpenGWASDBStore) -> SourceDisputes:
+        """SOURCE's record, read; a `kept_unknown` other than true or false is refused."""
+        disputes = source.manifest.provenance.get(BUILD_INPUTS, {}).get("rsid_disputes")
+        if not isinstance(disputes, Mapping) or not isinstance(disputes.get("alids"), list):
+            return cls(frozenset(), True)
+        unknown = disputes.get(KEPT_UNKNOWN, False)
+        if not isinstance(unknown, bool):
+            raise AddRefused(f"{source.path}: build_inputs.rsid_disputes.{KEPT_UNKNOWN} is "
+                             f"{unknown!r}, neither true nor false")
+        return cls(frozenset(disputes["alids"]), unknown)
+
+
+def source_disputes(source: OpenGWASDBStore) -> frozenset[str] | None:
+    """The variants SOURCE's builds recorded a dispute reaching (§7, spec §2c), or None
+    where its blanks cannot be told apart (a withheld dispute or a variant no source
+    named): a release built before #522, which records none, or one spliced onto such a
+    release, whose record says its kept rows' disputes are unknown."""
+    record = SourceDisputes.of(source)
+    return None if record.unknown else record.listed
+
+
+def spliced_disputes(
+    source: SourceDisputes, increment: frozenset[str], changes: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """The spliced release's dispute record (§7, spec §2c): every variant SOURCE's record
+    lists, whatever it says of its kept rows, every variant the Increment's build recorded
+    a dispute reaching, and every row this merge withheld a name at, so a later splice
+    withholds there too; and, where SOURCE's kept rows' disputes are unknown, that this
+    release's are too, so a later splice keeps their blanks as it keeps a legacy
+    SOURCE's. No key count spans two builds."""
+    withheld = {c["alid"] for c in changes if c["field"] == "rsid" and c["after"] is None}
+    return {"n_keys": None, "alids": sorted({*source.listed, *increment, *withheld}),
+            KEPT_UNKNOWN: source.unknown}
+
+
+def recorded_collisions(store: OpenGWASDBStore) -> CollisionRecord | None:
+    """`store`'s collision record (§7, spec §2c, `store.collisions`), or None where it
+    records none: a release built before the record, whose collisions the merge infers.
+    A present entry that is not one, `null` included, is refused, never read as absent."""
+    try:
+        return recorded(store)
+    except CollisionRecordError as exc:
+        raise AddRefused(str(exc)) from exc
+
+
+def spliced_record(
+    source: CollisionRecord | None, increment: CollisionRecord, source_map: np.ndarray,
+    increment_map: np.ndarray, merged: Sequence[int],
+) -> CollisionRecord:
+    """The spliced release's collision record (§7, spec §2c), on its axis: SOURCE's at
+    the rows it keeps, the Increment's, and every row the merge itself collided. Where
+    SOURCE's kept rows are unknown (it records none, or a partial record), so are they
+    here: the record decides only the rows only the Increment brought, those SOURCE's
+    partial record already decided, and every collision it holds."""
+    collided = [*_mapped(increment.collided, increment_map), *merged]
+    if source is not None:
+        collided += _mapped(source.collided, source_map)
+    if source is not None and source.known is None:
+        return CollisionRecord.of(collided)
+    brought = np.setdiff1d(increment_map[increment_map >= 0], source_map[source_map >= 0])
+    known = [*brought.tolist(), *([] if source is None or source.known is None
+                                  else _mapped(source.known, source_map))]
+    return CollisionRecord.of(collided, known)
+
+
+def kept_record(source: CollisionRecord, source_map: np.ndarray) -> CollisionRecord:
+    """A drop's collision record: SOURCE's at the rows it keeps, renumbered (§7)."""
+    known = None if source.known is None else _mapped(source.known, source_map)
+    return CollisionRecord.of(_mapped(source.collided, source_map), known)
+
+
+def _mapped(rows: np.ndarray, image: np.ndarray) -> list[int]:
+    """`rows` through `image` onto the spliced axis, the rows it drops left out."""
+    moved = image[np.asarray(rows, dtype=np.int64)]
+    return [int(row) for row in moved[moved >= 0]]
+
+
+def recorded_disputes(increment: OpenGWASDBStore) -> frozenset[str]:
+    """The variants the Increment's build recorded a dispute reaching (§7, §12.1); a
+    record that holds none is refused, never read as "no disputes" (`plan_add` refuses it
+    first)."""
+    disputes = increment.manifest.provenance.get(BUILD_INPUTS, {}).get("rsid_disputes")
+    if not isinstance(disputes, Mapping) or not isinstance(disputes.get("alids"), list):
+        raise AddRefused(f"{increment.path}: build_inputs records no rsid_disputes alids")
+    return frozenset(disputes["alids"])
+
+
+# ── the manifests: SOURCE's lists filtered, the Increment's appended (§4) ─────
+
+
+#: The per-Analysis lists keyed by `analysis_id`, by path, and the state an Analysis's
+#: record takes where its release wrote no block (`build.py`'s `_maf_provenance` and
+#: `_info_score_provenance` write none when every Analysis is `unavailable` or
+#: `legacy_absent`); None where an absent record cannot be reconstructed.
+KEYED_RECORDS: Mapping[tuple[str, ...], tuple[str, str] | None] = {
+    ("maf", "analyses"): ("maf_state", "unavailable"),
+    ("info_score", "analyses"): ("info_score_state", "legacy_absent"),
+    ("eaf_orientation", "analyses"): None,
+    (BUILD_INPUTS, "source_assembly"): None,
+    # A residual `se`'s Dense exceptions, which a `float16` Increment never records: the
+    # added Analyses' entries are the splice's own count (`splice_se`, ruling 10).
+    ("completion", "se_exceptions", "analyses"): None,
+}
+
+#: Each Analysis's effective assembly, which an attestation may give for SOURCE (§3).
+_ASSEMBLY = (BUILD_INPUTS, "source_assembly")
+
+#: The blocks whose lists are indexed by `analysis_index`, not keyed by id.
+INDEXED_RECORDS = (("completion", "se_out_of_range"), ("completion", "crossover_overwritten"))
+
+
+@dataclass(frozen=True)
+class Membership:
+    """The ids on each side of a splice's provenance: the kept and the added."""
+
+    kept: tuple[str, ...]
+    added: tuple[str, ...]
+
+
+def appended_provenance(
+    kept: dict[str, Any], increment: Mapping[str, Any], ids: Membership,
+    *, orientation: Mapping[str, Any] | None = None, attested_assembly: str | None = None,
+) -> dict[str, Any]:
+    """`kept` (SOURCE's provenance, its per-Analysis lists already filtered) with the
+    Increment's per-Analysis entries appended, by the known lists (`KEYED_RECORDS`,
+    `INDEXED_RECORDS`), from both sides: a list one side lacks is reconstructed where
+    its absence says what each record is, and refused by name where it does not; any
+    other per-Analysis list is refused by name. An added orientation record carries the
+    method and reference it was verified by (`orientation`, D1). Where SOURCE recorded no
+    assembly records and the registry attested one assembly for every row
+    (`attested_assembly`, §3), each kept Analysis's record is that, marked `attested`:
+    never SOURCE's own build record."""
+    import copy
+
+    out = copy.deepcopy(kept)
+    _refuse_unknown_records(out, ())
+    _refuse_unknown_records(increment, ())
+    for path, absent in KEYED_RECORDS.items():
+        joined = _joined_records(out, increment, path, absent, ids, attested_assembly)
+        if joined is None:
+            continue
+        theirs, mine = joined
+        if path[0] == "eaf_orientation" and orientation:
+            mine = [{**record, **orientation} for record in mine]
+        _put(out, path, [*theirs, *mine])
+    for path in INDEXED_RECORDS:
+        _join_indexed(out, increment, path)
+    return out
+
+
+def _joined_records(
+    out: Mapping[str, Any], increment: Mapping[str, Any], path: tuple[str, ...],
+    absent: tuple[str, str] | None, ids: Membership, attested_assembly: str | None,
+) -> tuple[list[Any], list[Any]] | None:
+    """Each side's records at `path`, a side's missing list rebuilt or refused
+    (`_reconstructed`); None where neither side holds one."""
+    theirs, mine = _at(out, path), _at(increment, path)
+    if theirs is None and mine is None:
+        return None
+    if theirs is None and path == _ASSEMBLY and attested_assembly is not None:
+        theirs = [{"analysis_id": aid, "source_assembly": attested_assembly, "attested": True}
+                  for aid in ids.kept]
+    theirs = _reconstructed(theirs, mine, ids.kept, absent, path, "SOURCE")
+    return theirs, _reconstructed(mine, theirs, ids.added, absent, path, "the Increment")
+
+
+def _at(value: Any, path: tuple[str, ...]) -> Any:
+    for key in path:
+        if not isinstance(value, Mapping) or key not in value:
+            return None
+        value = value[key]
+    return value
+
+
+def _put(value: dict[str, Any], path: tuple[str, ...], item: Any) -> None:
+    for key in path[:-1]:
+        value = value.setdefault(key, {})
+    value[path[-1]] = item
+
+
+def _reconstructed(
+    held: Any, other: Any, ids: Sequence[str], absent: tuple[str, str] | None,
+    path: tuple[str, ...], side: str,
+) -> list[Any]:
+    """`held`, a side's list; where the side wrote none, its records rebuilt from what
+    the absence means (each state `absent`, no threshold, counts unknown: None, never
+    0), with the other side's fields; refused by name where nothing says what they are."""
+    if isinstance(held, list):
+        return held
+    if absent is None or not ids:
+        if not ids:
+            return []
+        raise AddRefused(
+            f"provenance {'.'.join(path)} holds per-Analysis records in one release and "
+            f"none in {side}, and they cannot be reconstructed (ADR 0112 §4)"
+        )
+    template = other[0] if other else {"analysis_id": None}
+    state, value = absent
+    return [{**{key: None for key in template}, "analysis_id": aid, state: value} for aid in ids]
+
+
+def _join_indexed(out: dict[str, Any], increment: Mapping[str, Any], path: tuple[str, ...]) -> None:
+    theirs, mine = _at(out, path), _at(increment, path)
+    if theirs is None and mine is None:
+        return
+    if not isinstance(theirs, Mapping) or not isinstance(mine, Mapping) or set(theirs) != set(mine):
+        raise AddRefused(
+            f"provenance {'.'.join(path)}: SOURCE and the Increment do not hold the same "
+            "per-Analysis lists, so the added Analyses' entries cannot be appended (§4)"
+        )
+    _put(out, path, {key: [*theirs[key], *mine[key]] for key in theirs})
+
+
+#: `KEYED_RECORDS`' paths, as tuples of keys.
+_KNOWN = frozenset(KEYED_RECORDS)
+
+
+def follows_membership(value: Any) -> bool:
+    """Whether a provenance value is a list of records keyed by `analysis_id`, which a
+    splice filters to the kept and appends the added to: the one classifier both use."""
+    return isinstance(value, list) and bool(value) and all(
+        isinstance(item, Mapping) and "analysis_id" in item for item in value)
+
+
+def _refuse_unknown_records(value: Any, path: tuple[str, ...]) -> None:
+    """Refuse a list of `analysis_id`-keyed records at a path splice does not know. Paths
+    are tuples of keys, so a key that spells a dotted path is not that path."""
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            _refuse_unknown_records(item, (*path, str(key)))
+        return
+    if path not in _KNOWN and follows_membership(value):
+        raise AddRefused(
+            f"provenance {'/'.join(path)} holds per-Analysis records splice does not know "
+            "how to carry for an add; it is refused rather than left short (ADR 0112 §4)"
+        )
+
+
+# ── the new cells, coded under SOURCE's plan (§4, §5) ────────────────────────
+
+
+@dataclass
+class ExceptionShare:
+    """Each added Analysis's `eaf` cells and the exceptions among them (§5): reported
+    against ADR 0037's budget, never enforced, as completion does (ADR 0078)."""
+
+    cells: np.ndarray
+    exceptions: np.ndarray
+
+    @classmethod
+    def none(cls, n: int) -> ExceptionShare:
+        return cls(np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.int64))
+
+    def add(self, columns: np.ndarray, values: np.ndarray, codes: np.ndarray,
+            encoding: Any) -> None:
+        """Count the EAF-bearing cells of `columns` and those coded as exceptions."""
+        from opengwasdb.store_reader.encoding.plan import EAF_EXCEPTION
+
+        bearing = np.isfinite(np.asarray(values, dtype=np.float64))
+        exceptional = bearing & (np.asarray(codes) == EAF_EXCEPTION) if encoding.eaf.is_residual \
+            else np.zeros_like(bearing)
+        np.add.at(self.cells, columns[bearing], 1)
+        np.add.at(self.exceptions, columns[exceptional], 1)
+
+    def report(self, ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        return {
+            aid: {"eaf_cells": int(c), "eaf_exceptions": int(e),
+                  "eaf_exception_share": (round(int(e) / int(c), 6) if c else None)}
+            for aid, c, e in zip(ids, self.cells, self.exceptions, strict=True)
+        }
+
+
+def _made_tables(eaf: Any, se: Any, coefficients: np.ndarray | None) -> dict[str, Any]:
+    """The exact-value tables an add's coding makes: `eaf`'s exceptions, and `se`'s where
+    the release's `se` is residual (`coefficients` given)."""
+    return {"eaf_exception_index": eaf,
+            **({"se_exception_index": se} if coefficients is not None else {})}
+
+
+class AddedDense:
+    """The Increment's Dense columns, as the spliced planes take them: `z` and `imputed`
+    code for code (the plans are pinned equal), `eaf` coded once under SOURCE's plan
+    against its `eaf_baseline`, `se` carried, or coded with `se_coefficients` (each added
+    Analysis's row) against the EAF the spliced release stores, and the exact-value
+    entries of the new columns."""
+
+    def __init__(self, increment: Path, source: Any, encoding: Any, n_kept: int,
+                 n_after: int, share: ExceptionShare,
+                 se_coefficients: np.ndarray | None = None) -> None:
+        from opengwasdb.encoding.codec import EafExceptionBuilder, SeExceptionBuilder, StoreCodec
+
+        self.held = release_arrays(increment / "dense")
+        self.n_added = int(self.held["z"].shape[1])
+        self.n_kept, self.n_after, self.encoding = n_kept, n_after, encoding
+        self.codec = StoreCodec(encoding)
+        self.baseline, self.reference = (
+            np.asarray(source[name][:], dtype=np.float32) if name in source else None
+            for name in ("eaf_baseline", "eaf_reference"))
+        self.eaf_exceptions, self.se_exceptions = EafExceptionBuilder(), SeExceptionBuilder()
+        self.se_coefficients = se_coefficients
+        self.made = _made_tables(self.eaf_exceptions, self.se_exceptions, se_coefficients)
+        self.share = share
+
+    @property
+    def n_rows(self) -> int:
+        return int(self.held["z"].shape[0])
+
+    def bands(self) -> Iterator[tuple[int, int]]:
+        """The Increment's Dense rows, a stored shard (or chunk) of rows at a time."""
+        plane = self.held["z"]
+        step = int(plane.shards[0] if plane.shards else plane.chunks[0])
+        for r0 in range(0, self.n_rows, step):
+            yield r0, min(r0 + step, self.n_rows)
+
+    def append(self, name: str, target: Any, step: int) -> None:
+        """Write the Increment's columns of plane `name` after the kept, a band of `step`
+        rows at a time."""
+        n_rows = int(target.shape[0])
+        for r0 in range(0, n_rows, step):
+            r1 = min(r0 + step, n_rows)
+            target[r0:r1, self.n_kept:] = self._band(name, r0, r1)
+
+    def _band(self, name: str, r0: int, r1: int) -> np.ndarray:
+        if name == "se" and self.se_coefficients is not None:
+            return self._coded_se(r0, r1)
+        if name != "eaf":
+            return np.asarray(self.held[name][r0:r1])
+        values, codes = self._coded_eaf(r0, r1, self.eaf_exceptions)
+        self.share.add(self.columns(r0, r1).ravel(), values.ravel(), codes.ravel(),
+                       self.encoding)
+        return codes
+
+    def columns(self, r0: int, r1: int) -> np.ndarray:
+        """Each cell's added Analysis, by its index among the added."""
+        return np.broadcast_to(np.arange(self.n_added, dtype=np.int64)[None, :],
+                               (r1 - r0, self.n_added))
+
+    def _positions(self, r0: int, r1: int) -> np.ndarray:
+        """Each cell's flat position on the spliced grid."""
+        rows = np.arange(r0, r1, dtype=np.int64)[:, None]
+        positions: np.ndarray = rows * self.n_after + self.n_kept + self.columns(r0, r1)
+        return positions
+
+    def _baseline(self, r0: int, r1: int) -> np.ndarray | None:
+        return None if self.baseline is None else np.broadcast_to(
+            self.baseline[r0:r1, None], (r1 - r0, self.n_added))
+
+    def _coded_eaf(self, r0: int, r1: int, exceptions: Any) -> tuple[np.ndarray, np.ndarray]:
+        """Rows `[r0, r1)`'s exact frequencies and their codes, the exceptions going to
+        `exceptions`."""
+        values = (np.asarray(self.held["eaf"][r0:r1], dtype=np.float32) if "eaf" in self.held
+                  else np.full((r1 - r0, self.n_added), np.nan, dtype=np.float32))
+        codes = self.codec.encode_eaf(values, baseline=self._baseline(r0, r1),
+                                      exceptions=exceptions, positions=self._positions(r0, r1))
+        return values, codes
+
+    def decoded_eaf(self, r0: int, r1: int) -> np.ndarray:
+        """Rows `[r0, r1)`'s frequencies as a reader of the spliced release decodes them:
+        the codes `append` writes, through the Store Reader's decoder, an imputed cell
+        reading the panel's (`eaf_reference`). What a residual `se` is fitted, coded and
+        decoded against (ruling 10)."""
+        from opengwasdb.encoding.codec import EafExceptionBuilder
+        from opengwasdb.store_reader.encoding.codec import StoreDecoder
+
+        made = EafExceptionBuilder()
+        _, codes = self._coded_eaf(r0, r1, made)
+        panel = self.encoding.eaf.reference and self.reference is not None
+        return StoreDecoder(self.encoding, eaf_exceptions=made.table()).decode_eaf(
+            codes, baseline=self._baseline(r0, r1), positions=self._positions(r0, r1),
+            imputed=self.imputed(r0, r1) if panel else None,
+            reference=(np.broadcast_to(self.reference[r0:r1, None], codes.shape)
+                       if panel and self.reference is not None else None),
+        )
+
+    def imputed(self, r0: int, r1: int) -> np.ndarray:
+        """Rows `[r0, r1)`'s imputed mask, carried code for code."""
+        return np.asarray(self.held["imputed"][r0:r1])
+
+    def se_values(self, r0: int, r1: int) -> np.ndarray:
+        """Rows `[r0, r1)`'s SEs as the Increment carries them exactly: its `se_exact`,
+        where it carries one (into an `int8_residual` release, ADR 0112 §3), else its
+        `float16` plane, which a `float16` release stores as it is."""
+        name = SE_EXACT if SE_EXACT in self.held else "se"
+        return np.asarray(self.held[name][r0:r1], dtype=np.float64)
+
+    def _coded_se(self, r0: int, r1: int) -> np.ndarray:
+        """Rows `[r0, r1)`'s SEs coded into the residual plane, the exceptions kept."""
+        assert self.se_coefficients is not None
+        coded: np.ndarray = self.codec.encode_se(
+            self.se_values(r0, r1), eaf=self.decoded_eaf(r0, r1),
+            analysis_index=self.columns(r0, r1), coefficients=self.se_coefficients,
+            positions=self._positions(r0, r1), exceptions=self.se_exceptions,
+        )
+        return coded
+
+    def entries(self, index_name: str) -> tuple[np.ndarray, np.ndarray]:
+        """The new columns' entries of the exact-value table `index_name`, keyed on the
+        spliced grid: the Increment's own `z` entries re-keyed, and the `eaf` (and a
+        residual `se`'s) exceptions `append` made. A table the Increment holds entries in
+        that SOURCE's plan has no place for is refused."""
+        keys, values = _held_entries(self.held, index_name, self.made, "dense")
+        if index_name in self.made:
+            return keys, values
+        rows, columns = keys // self.n_added, keys % self.n_added
+        return rows * self.n_after + self.n_kept + columns, values
+
+
+def _held_entries(
+    held: Any, index_name: str, made: Mapping[str, Any], component: str
+) -> tuple[np.ndarray, np.ndarray]:
+    """The entries of exact-value table `index_name` an add brings: the exceptions its
+    coding made (`made`, by table), or the Increment's own `z` entries as it keyed them.
+    Any other table the Increment holds entries in has no place in SOURCE's plan:
+    refused."""
+    if index_name in made:
+        table = made[index_name].table()
+        return np.asarray(table.index, np.int64), np.asarray(table.value, np.float32)
+    if index_name not in held:
+        return np.empty(0, np.int64), np.empty(0, np.float32)
+    keys = np.asarray(held[index_name][:], dtype=np.int64)
+    if index_name != "z_overflow_index" and len(keys):
+        raise AddRefused(f"the Increment's {component} {index_name} holds entries SOURCE's "
+                         "plan has no place for")
+    return keys, np.asarray(held[index_name.replace("_index", "_value")][:], dtype=np.float32)
+
+
+#: Kept entries placed at a time by `merged_entries`: its scratch, whatever the table's size.
+_MERGE_CHUNK = 10_000_000
+
+
+def merged_entries(
+    kept: tuple[np.ndarray, np.ndarray], added: tuple[np.ndarray, np.ndarray]
+) -> tuple[np.ndarray, np.ndarray]:
+    """A Dense table's kept entries and the new columns', in key order: the two interleave
+    row by row. Either side empty, the other is the table, as given, never copied. Else
+    both arrive sorted and are merged into one output pair, each side placed a bounded
+    chunk at a time (`_place`), so the scratch is one chunk's, never a table-length mask
+    or position array (ADR 0112 §13's one-buffer re-key). The keys never tie: the two
+    sides hold different columns."""
+    if not len(added[0]):
+        return kept
+    if not len(kept[0]):
+        return added
+    n = len(kept[0]) + len(added[0])
+    keys, values = np.empty(n, np.int64), np.empty(n, np.float32)
+    for side, other in ((added, kept), (kept, added)):
+        _place(side, other[0], keys, values)
+    return keys, values
+
+
+def _place(
+    side: tuple[np.ndarray, np.ndarray], other: np.ndarray, keys: np.ndarray, values: np.ndarray
+) -> None:
+    """Write `side`'s sorted entries into the merged output where they fall among the
+    sorted `other` keys, a bounded chunk at a time: an entry's place is its own index plus
+    how many of the other side's keys precede it."""
+    for lo in range(0, len(side[0]), _MERGE_CHUNK):
+        chunk = side[0][lo : lo + _MERGE_CHUNK]
+        to = np.arange(lo, lo + len(chunk)) + np.searchsorted(other, chunk)
+        keys[to], values[to] = chunk, side[1][lo : lo + len(chunk)]
+
+
+class AddedOverflow:
+    """The Increment's Overflow segments, as the spliced CSR takes them, after the kept
+    (§4): `variant_index` through `increment_map`, `z` code for code, `eaf` coded once
+    under SOURCE's plan against the spliced per-variant baseline, and `se` carried, or
+    coded with `se_coefficients` against the EAF the spliced release stores."""
+
+    def __init__(self, increment: Path, encoding: Any, increment_map: np.ndarray,
+                 n_kept_analyses: int, share: ExceptionShare,
+                 se_coefficients: np.ndarray | None = None) -> None:
+        from opengwasdb.encoding.codec import EafExceptionBuilder, SeExceptionBuilder, StoreCodec
+
+        self.held = release_arrays(increment)["ragged"]
+        self.offsets = np.asarray(self.held["offsets"][:], dtype=np.int64)
+        self.variant_index = increment_map[np.asarray(self.held["variant_index"][:], np.int64)]
+        self.codec, self.encoding = StoreCodec(encoding), encoding
+        self.eaf_exceptions, self.se_exceptions = EafExceptionBuilder(), SeExceptionBuilder()
+        self.se_coefficients = se_coefficients
+        self.made = _made_tables(self.eaf_exceptions, self.se_exceptions, se_coefficients)
+        self.n_kept_analyses, self.share = n_kept_analyses, share
+
+    def segments(self) -> np.ndarray:
+        """Each association's added Analysis, by its index among the added."""
+        return np.searchsorted(self.offsets, np.arange(len(self.variant_index)),
+                               side="right") - 1
+
+    def offsets_after(self, kept: np.ndarray) -> np.ndarray:
+        """The spliced CSR offsets: the kept segments', then the Increment's."""
+        return np.concatenate([kept, kept[-1] + self.offsets[1:]]).astype(np.int64)
+
+    def eaf_values(self) -> np.ndarray:
+        return (np.asarray(self.held["eaf"][:], dtype=np.float32) if "eaf" in self.held
+                else np.full(len(self.variant_index), np.nan, dtype=np.float32))
+
+    def baseline(self, moved: np.ndarray, kept_rows: np.ndarray) -> np.ndarray:
+        """The spliced per-variant baseline: SOURCE's moved onto the new axis, NaN on a
+        row no kept association holds; where that leaves NaN, the median of the
+        Increment's frequencies there (a union build's); NaN on a row no association
+        holds (§4)."""
+        from opengwasdb.encoding.codec import eaf_baseline_from_pairs
+
+        out = np.asarray(moved, dtype=np.float32).copy()
+        held = np.zeros(len(out), dtype=bool)
+        held[kept_rows] = True
+        out[~held] = np.nan
+        fill = eaf_baseline_from_pairs(self.variant_index, self.eaf_values(), len(out))
+        out = np.where(np.isnan(out), fill, out).astype(np.float32)
+        held[self.variant_index] = True
+        out[~held] = np.nan
+        return out
+
+    def values(self, name: str, kept_total: int, baseline: np.ndarray | None) -> np.ndarray:
+        """The Increment's whole sequence `name`, as the spliced CSR stores it from
+        ordinal `kept_total` on."""
+        if name == "variant_index":
+            return self.variant_index
+        if name == "se" and self.se_coefficients is not None:
+            coded: np.ndarray = self.codec.encode_se(
+                self.se_values(), eaf=self.decoded_eaf(baseline),
+                analysis_index=self.segments(), coefficients=self.se_coefficients,
+                positions=self._positions(kept_total), exceptions=self.se_exceptions,
+            )
+            return coded
+        if name != "eaf":
+            return np.asarray(self.held[name][:])
+        values = self.eaf_values()
+        codes = self._coded_eaf(values, baseline, self.eaf_exceptions, kept_total)
+        self.share.add(self.segments(), values, codes, self.encoding)
+        return codes
+
+    def _positions(self, kept_total: int) -> np.ndarray:
+        return kept_total + np.arange(len(self.variant_index), dtype=np.int64)
+
+    def _coded_eaf(self, values: np.ndarray, baseline: np.ndarray | None, exceptions: Any,
+                   kept_total: int) -> np.ndarray:
+        codes: np.ndarray = self.codec.encode_eaf(
+            values, baseline=None if baseline is None else baseline[self.variant_index],
+            exceptions=exceptions, positions=self._positions(kept_total),
+        )
+        return codes
+
+    def decoded_eaf(self, baseline: np.ndarray | None) -> np.ndarray:
+        """Each added association's frequency as a reader of the spliced release decodes
+        it: the codes `values` writes against the spliced `baseline`, through the Store
+        Reader's decoder (ruling 10)."""
+        from opengwasdb.encoding.codec import EafExceptionBuilder
+        from opengwasdb.store_reader.encoding.codec import StoreDecoder
+
+        made = EafExceptionBuilder()
+        codes = self._coded_eaf(self.eaf_values(), baseline, made, 0)
+        return StoreDecoder(self.encoding, eaf_exceptions=made.table()).decode_eaf(
+            codes, baseline=None if baseline is None else baseline[self.variant_index],
+            positions=self._positions(0))
+
+    def se_values(self) -> np.ndarray:
+        """Each added association's SE as the Increment carries it exactly
+        (`AddedDense.se_values`)."""
+        name = SE_EXACT if SE_EXACT in self.held else "se"
+        return np.asarray(self.held[name][:], dtype=np.float64)
+
+    def entries(self, index_name: str, kept_total: int) -> tuple[np.ndarray, np.ndarray]:
+        """The new segments' entries of the exact-value table `index_name`, keyed by
+        spliced ordinal: they follow every kept entry, so the table stays sorted."""
+        keys, values = _held_entries(self.held, index_name, self.made, "Overflow")
+        if index_name in self.made:
+            return keys, values
+        return kept_total + keys, values
