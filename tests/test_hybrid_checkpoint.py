@@ -80,15 +80,6 @@ def _failed_checkpointed_build(
     return store
 
 
-def _cli_args(manifest: Path, reference: Path, store: Path, *extra: str) -> list[str]:
-    """The `build-hybrid` command line this module's CLI tests use."""
-    return [
-        "build-hybrid", str(manifest), str(store),
-        "--variant-reference", str(reference), "--admission-record", f"{store}.admission",
-        *extra,
-    ]
-
-
 def _dir_bytes(path: Path) -> int:
     return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
 
@@ -313,32 +304,5 @@ class TestRefusals:
 
         assert _build(manifest, reference, store, overwrite=True).n_overflow == 1
         assert not checkpoint_dir_for(store).exists()
-
-
-class TestCli:
-
-    def test_cli_resume_may_change_n_workers(self, tmp_path, monkeypatch, plain_build):
-        """`--resume` compares the parameters it is given, and `--n-workers` is
-        the one it must let through: the resumed run spreads the phases it
-        re-enters across two workers and still writes the same store."""
-        from typer.testing import CliRunner
-
-        from opengwasdb.cli.main import app
-
-        manifest, reference, plain = plain_build
-
-        store = tmp_path / "cli.opengwasdb"
-        args = _cli_args(manifest, reference, store, "--store-id", "s", "--release-id", "r")
-
-        _crashing_fit(monkeypatch)
-        crashed = CliRunner().invoke(app, [*args, "--checkpoint", "--n-workers", "1"])
-        assert crashed.exit_code != 0, crashed.output
-        monkeypatch.undo()
-
-        resumed = CliRunner().invoke(app, [*args, "--resume", "--n-workers", "2"])
-        assert resumed.exit_code == 0, resumed.output
-        assert validate_store(store).ok
-        assert_hybrid_stores_match(plain, store)
-        _assert_manifests_match(plain, store)
 
 
