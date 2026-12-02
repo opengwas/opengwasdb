@@ -220,13 +220,22 @@ def _prepare(inputs: BuildInputs, threads: int, *, genotype_store: bool) -> _Pre
     else:
         chosen = passes.lend(plan, found, lent, inputs.k, inputs.k_min)
     chromosomes = passes.drop_flat(plan, found, chosen.covariates)
+    converted = _converted(plan, found, chromosomes, genotype_store=genotype_store)
+    form = cast(CpraNormalFormEntry, cpra_entry(genome.digest()))
+    return _Prepared(plan, found, chosen, chromosomes, form, converted)
+
+
+def _converted(
+    plan: passes.Plan, found: Pass, chromosomes: list[Chromosome], *, genotype_store: bool
+) -> dict[str, Conversion | XDrops]:
+    """Each converted fileset's record (`record.conversions`), judged before any LD is written;
+    in a Genotype Store build, refused when it would reach no record (`record.require_recorded`)."""
     held = {plan.filesets[i].pgen: frozenset(names) for i, names in found.held.items()}
     masks = {f.pgen: m.sha256 for f, m in zip(plan.filesets, plan.masks, strict=True)}
     converted = record.conversions([f.pgen for f in plan.filesets], held, masks, plan.panel)
     if genotype_store:
         record.require_recorded(held, [c.name for c in chromosomes], plan.panel)
-    form = cast(CpraNormalFormEntry, cpra_entry(genome.digest()))
-    return _Prepared(plan, found, chosen, chromosomes, form, converted)
+    return converted
 
 
 def _borrowed(inputs: BuildInputs, plan: passes.Plan) -> borrowed.Borrowed | None:
