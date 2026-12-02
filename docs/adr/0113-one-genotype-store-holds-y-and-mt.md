@@ -122,9 +122,10 @@ the far and Partner Floors, and the pgen selection, so each can be made per chro
    those scales the rule can be pushed either way by constructed inputs: review 538c refused
    none of a PC spread by 10⁻¹⁰–10⁻¹² around a constant, and accepted a duplicate PC drawn
    in increments of 2⁻⁵⁰, whose centring rounding lifted the singular-value ratio to
-   1.26×10⁻⁶. PCs computed from genotypes do not sit at that scale (EUR's ten, on a Y mask of
-   264, are full rank by orders of magnitude), so the rule is kept as it is, not tuned to
-   them. The SVD is the reduced one: no n × n matrix is formed, and a mask of no more samples
+   1.26×10⁻⁶. PCs computed from genotypes do not sit at that scale: EUR's ten, scaled as the
+   rule scales them, have a smallest singular value 0.50 of the largest on Y's mask of 264 and
+   0.25 on MT's of 514, and every one a relative spread above 0.9 (#538c fix round 1, the real
+   EUR one Store at k = 10). So the rule is kept as it is, not tuned to them. The SVD is the reduced one: no n × n matrix is formed, and a mask of no more samples
    than live PCs leaves every live PC unresolved.
 
 5. **A sample outside a chromosome's mask is never read as a genotype.** The pgen is read for the
