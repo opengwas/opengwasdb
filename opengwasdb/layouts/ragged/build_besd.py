@@ -265,9 +265,7 @@ def _build_besd_release(
         variant_reference=request.variant_reference,
         keep_snp_ids=request.sample_size_table is not None,
         frequencies=load_besd_source(prefix) if request.store_esi_eaf else None,
-        settlement=None if request.cpra is None else HeldSettlement(
-            request.cpra.genome, lift_rsid_check(request.dbsnp)
-        ),
+        settlement=_settlement(request),
     )
     # Checked before anything is written: a build that is going to fail on a
     # flipped `.esi` fails before it spends the ingest (issue #115).
@@ -312,6 +310,14 @@ def _build_besd_release(
         dbsnp=dbsnp_provenance,
     )
     return axis, csr
+
+
+def _settlement(request: _BesdBuildRequest) -> HeldSettlement | None:
+    """A 0.4.0 build's settlement, with its dbSNP table's check of lifted rows' rsids
+    (#543); a 0.3.0 build has none."""
+    if request.cpra is None:
+        return None
+    return HeldSettlement(request.cpra.genome, lift_rsid_check(request.dbsnp))
 
 
 def _summarise(
@@ -1038,12 +1044,7 @@ def _cpra_candidates(
     statistics are for its `a1`, the effect allele, so its flip is `flipped_for_alt`, the
     one orientation rule; its `.esi` frequency follows it (`_axis_frequencies`). No
     source's rsid is kept (#524)."""
-    settled = _settled_entries(candidate, settlement, lifted=lifted)
-    if lifted and settlement.lift_rsids is not None:
-        # Each ESI row is judged on its own SNP ID, which names no rsid where it is none (#543).
-        settled = settled.without_disagreeing(
-            settlement.lift_rsids, [entry[4] or "" for entry in candidate]
-        )
+    settled = _judged_entries(candidate, settlement, lifted=lifted)
     from_site = _lifted_from(snps) if lifted else None
     out = _CpraCandidates([], {}, {})
     for entry, cpra, reason, is_alt in zip(
@@ -1055,6 +1056,20 @@ def _cpra_candidates(
             _keep_cpra(out, entry, cpra, is_alt, None if from_site is None else from_site[entry[1]])
     out.candidates.sort(key=lambda entry: alid_sort_key(entry[2].alid))
     return out
+
+
+def _judged_entries(
+    candidate: list[_Candidate], settlement: HeldSettlement, *, lifted: bool,
+) -> SettledRows:
+    """``candidate`` settled (`_settled_entries`), and of a lifted file set each ESI row
+    whose own SNP ID dbSNP places far from its CPRA dropped; an ID that is no rsid names
+    none (#543)."""
+    settled = _settled_entries(candidate, settlement, lifted=lifted)
+    if lifted and settlement.lift_rsids is not None:
+        settled = settled.without_disagreeing(
+            settlement.lift_rsids, [entry[4] or "" for entry in candidate]
+        )
+    return settled
 
 
 def _settled_entries(

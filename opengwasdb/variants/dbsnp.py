@@ -1121,24 +1121,26 @@ class DbsnpRsids:
             raise ValueError("each rsid needs its own chromosome and position")
         numbers = [int(rsid) for rsid in rsids]
         merged = self.merged_into(numbers)
-        held_already = {} if known is None else known
-        missing = ({*numbers, *merged.values()}) - held_already.keys()
-        if missing:
-            held_already.update(self.placements(missing))
+        read = self._placements_known({*numbers, *merged.values()}, known)
         held = np.zeros(len(numbers), dtype=bool)
         distance = np.full(len(numbers), -1, dtype=np.int64)
         for i, (rsid, label, position) in enumerate(
             zip(numbers, chromosomes, positions, strict=True)
         ):
-            code = CODE_OF_LABEL.get(label)
-            if code is None:
-                raise DbsnpError(f"{label!r} is not a primary CPRA contig label")
-            places = held_already[rsid] | held_already.get(merged.get(rsid, -1), frozenset())
+            places = read[rsid] | read.get(merged.get(rsid, -1), frozenset())
             held[i] = bool(places)
-            on_contig = [abs(at - int(position)) for on, at in places if on == code]
-            if on_contig:
-                distance[i] = min(on_contig)
+            distance[i] = _nearest(places, _contig_code(label), int(position))
         return NearestPlacements(held, distance)
+
+    def _placements_known(
+        self, rsids: set[int], known: dict[int, frozenset[Placement]] | None,
+    ) -> dict[int, frozenset[Placement]]:
+        """``known`` (or a new map) given the placements of each of ``rsids`` it lacks."""
+        read = {} if known is None else known
+        missing = rsids - read.keys()
+        if missing:
+            read.update(self.placements(missing))
+        return read
 
     def _listed_places(self) -> dict[int, set[Placement]]:
         """Each rsid `disputes.tsv.gz` lists, and the places of the CPRAs it lists it at."""
@@ -1154,6 +1156,20 @@ class DbsnpRsids:
 
 #: Where dbSNP places an rsid: a CPRA's contig code (`CODE_OF_LABEL`) and position.
 Placement = tuple[int, int]
+
+
+def _contig_code(label: str) -> int:
+    """The contig code of a primary CPRA contig label; any other is refused."""
+    code = CODE_OF_LABEL.get(label)
+    if code is None:
+        raise DbsnpError(f"{label!r} is not a primary CPRA contig label")
+    return code
+
+
+def _nearest(places: frozenset[Placement], code: int, position: int) -> int:
+    """How far the nearest of ``places`` on contig ``code`` is from ``position``; -1 where
+    none is on it."""
+    return min((abs(at - position) for on, at in places if on == code), default=-1)
 
 #: How many of a table's rsids `_rows_naming` reads at a time: 64 MB of uint32.
 _SCAN_CHUNK: Final = 1 << 24

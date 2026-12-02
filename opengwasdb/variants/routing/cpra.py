@@ -283,8 +283,7 @@ def settle_placement(
             )
     snvs.settle(settlement.genome, verdicts)
     _settle_others(others, settlement.genome, verdicts)
-    if site_rsids is not None:
-        verdicts.drop_disagreeing(lifted, site_rsids)
+    verdicts.drop_disagreeing(lifted, site_rsids)
     return verdicts.settled()
 
 
@@ -320,15 +319,15 @@ class _Verdicts:
             raise TypeError(f"{raw_site_key(key)}: {reason!r} is no CpraDrop")
         self.by_site.setdefault(key, {})[declared] = reason
 
-    def drop_disagreeing(self, lifted: Collection[SourceKey], site_rsids: SiteRsids) -> None:
+    def drop_disagreeing(
+        self, lifted: Collection[SourceKey], site_rsids: SiteRsids | None,
+    ) -> None:
         """Drop each lifted site that formed a CPRA whose sources' rsid dbSNP places far
-        from it (`LiftRsidCheck`), under every declaration that formed it (#543)."""
-        keys, cpras = [], []
-        for key in lifted:
-            formed = [v for v in self.by_site.get(key, {}).values() if not isinstance(v, CpraDrop)]
-            if formed:
-                keys.append(key)
-                cpras.append(formed[0][0])
+        from it (`LiftRsidCheck`), under every declaration that formed it (#543). Without
+        ``site_rsids`` (no dbSNP table) nothing is asked."""
+        if site_rsids is None:
+            return
+        keys, cpras = self._formed_cpras(lifted)
         far = site_rsids.check.disagreeing(cpras, [site_rsids.rsid_of(key) for key in keys])
         for at in np.flatnonzero(far).tolist():
             verdicts = self.by_site[keys[at]]
@@ -337,6 +336,17 @@ class _Verdicts:
                     verdicts[declared] = CpraDrop.LIFT_RSID_DISAGREES
             self.changed.discard(keys[at])
         log_disagreeing("CPRA routing", int(np.count_nonzero(far)))
+
+    def _formed_cpras(self, sites: Collection[SourceKey]) -> tuple[list[SourceKey], list[str]]:
+        """Those of ``sites`` some declaration formed a CPRA for, each with that CPRA (two
+        declarations that form different ones are refused, `_admitted`)."""
+        keys, cpras = [], []
+        for key in sites:
+            formed = [v for v in self.by_site.get(key, {}).values() if not isinstance(v, CpraDrop)]
+            if formed:
+                keys.append(key)
+                cpras.append(formed[0][0])
+        return keys, cpras
 
     def settled(self) -> SettledSites:
         out = SettledSites({}, frozenset(), {}, {}, {})

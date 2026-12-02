@@ -68,22 +68,26 @@ class LiftRsidCheck:
         if len(cpras) != len(rsids):
             raise ValueError("each lifted CPRA needs the rsid its source carries, or none")
         out = np.zeros(len(cpras), dtype=bool)
-        asked = [(i, number) for i, rsid in enumerate(rsids)
-                 if (number := rsid_number(rsid)) is not None]
-        if not asked:
+        rows, numbers = _asked(rsids)
+        if not len(rows):
             return out
-        rows = np.array([i for i, _ in asked], dtype=np.intp)
-        numbers = [number for _, number in asked]
         away = ~self._placed_at([cpras[i] for i in rows.tolist()], numbers)
-        far = rows[away]
-        if len(far):
-            labels, positions = zip(*(cpras[i].split(":")[:2] for i in far.tolist()), strict=True)
-            near = self.dbsnp.nearest_placements(
+        if away.any():
+            out[rows[away]] = self._far(
+                [cpras[i] for i in rows[away].tolist()],
                 [numbers[k] for k in np.flatnonzero(away).tolist()],
-                labels, [int(position) for position in positions], known=self._known,
             )
-            out[far] = near.held & ((near.distance < 0) | (near.distance >= LIFT_RSID_DISAGREES_BP))
         return out
+
+    def _far(self, cpras: list[str], numbers: list[int]) -> npt.NDArray[np.bool_]:
+        """Whether dbSNP's nearest place for each rsid ``numbers[i]``, which it does not
+        place at ``cpras[i]``, is `LIFT_RSID_DISAGREES_BP` or more away, or on no place of
+        that CPRA's chromosome; an rsid placed nowhere is not."""
+        labels, positions = zip(*(cpra.split(":")[:2] for cpra in cpras), strict=True)
+        near = self.dbsnp.nearest_placements(
+            numbers, labels, [int(position) for position in positions], known=self._known,
+        )
+        return near.held & ((near.distance < 0) | (near.distance >= LIFT_RSID_DISAGREES_BP))
 
     def _placed_at(self, cpras: list[str], numbers: list[int]) -> npt.NDArray[np.bool_]:
         """Whether dbSNP places each rsid at its own CPRA: names the CPRA by it, by the rsid
@@ -99,6 +103,15 @@ class LiftRsidCheck:
             listed = self.dbsnp.listed_at(cpra) if disputed else frozenset()
             out[i] = (bool(named) and chosen in ours) or bool(ours & listed)
         return out
+
+
+def _asked(rsids: Sequence[str]) -> tuple[npt.NDArray[np.intp], list[int]]:
+    """The positions of the ``rsids`` that name an rs identifier dbSNP could hold, and
+    each one's number; a cell naming none (empty, `RS16`, a bare `16`) is never asked."""
+    asked = [(i, number) for i, rsid in enumerate(rsids)
+             if (number := rsid_number(rsid)) is not None]
+    rows = np.array([i for i, _ in asked], dtype=np.intp)
+    return rows, [number for _, number in asked]
 
 
 def lift_rsid_check(dbsnp: BuildDbsnp | None) -> LiftRsidCheck | None:

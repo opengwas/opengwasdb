@@ -22,7 +22,7 @@ from opengwasdb.readers.orientation import swap
 from opengwasdb.readers.rows import ReaderBatch
 from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
 from opengwasdb.variants.normalise import CanonicalVariant
-from opengwasdb.variants.routing.cpra import HeldSettlement
+from opengwasdb.variants.routing.cpra import HeldSettlement, SettledRows
 from opengwasdb.variants.routing.keys import SourceKey, split_raw_site_key
 from opengwasdb.variants.routing.route import source_locus
 
@@ -62,15 +62,7 @@ def on_cpras(
     places far from its CPRA is dropped as `lift_rsid_disagrees`, where the build names a
     dbSNP table (#543). ``batch.alid`` is each row's ALID on GRCh38,
     ``declared`` each row's own declaration (`ReaderBatch.declarations`)."""
-    try:
-        settled = settlement.rows(
-            held.sites, batch.alid.tolist(), declared.tolist(),
-            lifted=held.sites if held.lifted else (), reoriented=held.reoriented,
-        )
-    except LiftMismatchCarriesAllele as exc:
-        raise exc.naming(f"Analysis {gate.rules.analysis_id!r}") from exc
-    if held.lifted and settlement.lift_rsids is not None:
-        settled = settled.without_disagreeing(settlement.lift_rsids, batch.rsid.tolist())
+    settled = _settled_rows(batch, held, declared, settlement, gate.rules.analysis_id)
     formed = np.array([cpra is not None for cpra in settled.cpra], dtype=bool)
     _drop_unformed(batch, settled.reason, formed, gate)
     gate.reference_changed(settled.count_reference_changed())
@@ -87,6 +79,32 @@ def on_cpras(
     ]
     keyed = replace(batch, alid=np.array(settled.cpra, dtype=object), z=z, eaf=eaf)
     return CpraRows(keyed.take(formed), np.array(source, dtype=object)[formed], formed)
+
+
+def _settled_rows(
+    batch: ReaderBatch, held: HeldRows, declared: np.ndarray, settlement: HeldSettlement,
+    analysis_id: str,
+) -> SettledRows:
+    """``batch``'s rows settled (`_settle`), each lifted row whose own rsid dbSNP places
+    far away dropped (#543)."""
+    settled = _settle(batch, held, declared, settlement, analysis_id)
+    if held.lifted and settlement.lift_rsids is not None:
+        settled = settled.without_disagreeing(settlement.lift_rsids, batch.rsid.tolist())
+    return settled
+
+
+def _settle(
+    batch: ReaderBatch, held: HeldRows, declared: np.ndarray, settlement: HeldSettlement,
+    analysis_id: str,
+) -> SettledRows:
+    """``batch``'s rows settled (`HeldSettlement.rows`); a refusal names the Analysis."""
+    try:
+        return settlement.rows(
+            held.sites, batch.alid.tolist(), declared.tolist(),
+            lifted=held.sites if held.lifted else (), reoriented=held.reoriented,
+        )
+    except LiftMismatchCarriesAllele as exc:
+        raise exc.naming(f"Analysis {analysis_id!r}") from exc
 
 
 def read_lift_placements(
@@ -108,13 +126,7 @@ def read_lift_placements(
     for batch, how, said in zip(batches, held, declared, strict=True):
         if not how.lifted:
             continue
-        try:
-            settled = settlement.rows(
-                how.sites, batch.alid.tolist(), said.tolist(), lifted=how.sites,
-                reoriented=how.reoriented,
-            )
-        except LiftMismatchCarriesAllele as exc:
-            raise exc.naming(f"Analysis {analysis_id!r}") from exc
+        settled = _settle(batch, how, said, settlement, analysis_id)
         for cpra, rsid in zip(settled.cpra, batch.rsid.tolist(), strict=True):
             if cpra is not None:
                 cpras.append(cpra)
