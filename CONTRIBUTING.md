@@ -240,11 +240,11 @@ from.
 Both carry pre-existing findings. **The rule is that a change adds none** —
 compare against the baseline rather than aiming for a clean run:
 
-| | enforced (`.baselines.json`) | measured 29 Oct 2026, head of `dev` |
+| | enforced (`.baselines.json`) | measured 2 Dec 2026, #534's branch |
 |---|---|---|
-| `pixi run -e dev lint` | 60 errors | 57 |
-| `pixi run -e dev typecheck` | 37 errors | 35 |
-| `pixi run -e dev test` | — | 2793 passed, 1 skipped |
+| `pixi run -e dev lint` | 48 errors | 47 |
+| `pixi run -e dev typecheck` | 28 errors | 28 |
+| `pixi run -e dev test` | — | 2280 passed, 2 skipped |
 
 `.baselines.json` carries the enforced numbers and is the only place they are
 stated; this table repeats them so the two can be seen to agree. Both columns
