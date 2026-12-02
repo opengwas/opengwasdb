@@ -11,7 +11,6 @@ import pytest
 from dense_sources import build_dense_from_records
 from format_0_2_3 import as_0_2_3
 from residual_fixtures import model_se
-from seeded_stores import seeded
 
 from opengwasdb.layouts.dense.build import NormalisedAssociation
 from opengwasdb.layouts.dense.rho import build_dense_rho
@@ -27,9 +26,6 @@ from opengwasdb.validation.rules.side_tables import (
     FLOAT16_EXACT_SHARE,
 )
 from opengwasdb.variants import CanonicalVariant
-
-_ragged_seed, _ragged_copy = seeded("ragged_store_path")
-_hybrid_seed, _hybrid_copy = seeded("hybrid_store_path")
 
 
 def test_a_release_stamped_newer_than_this_build_writes_is_told_to_upgrade(
