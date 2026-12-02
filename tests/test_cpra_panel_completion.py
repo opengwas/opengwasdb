@@ -33,7 +33,9 @@ from ogquery.genome import ByteGenome
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
+from opengwasdb.completion import ld_panel
 from opengwasdb.completion.ld_panel import PanelGenomeMismatch
+from opengwasdb.completion.manifest import PANEL_FIELDS_SINCE_327
 from opengwasdb.ld.build.cpra_panel import BlockSpan, SourceRows, generate_panel
 from opengwasdb.ld.format import cpra_panel as fmt
 from opengwasdb.validation.validate import validate_store
@@ -195,6 +197,37 @@ def test_validate_fails_a_native_completion_that_records_no_lineage(
     assert field in finding
 
 
+def test_validate_fails_a_native_completion_that_records_no_panel_identity(
+    completed: tuple[Path, Path], tmp_path: Path
+) -> None:
+    """The four fields #327 added, all gone: `completion.ld_panel` holds nothing of a record
+    that names none of them, so the native panel's own rule must."""
+
+    def strip(completion: dict[str, Any]) -> None:
+        for field in PANEL_FIELDS_SINCE_327:
+            completion.pop(field)
+
+    store = _edited(completed[1], tmp_path, strip)
+    [finding] = messages(validate_store(store), "completion.ld_panel_genome")
+    assert all(field in finding for field in PANEL_FIELDS_SINCE_327)
+
+
+@pytest.mark.parametrize("digest", [None, "", "abc"])
+def test_validate_fails_a_native_completion_whose_source_records_no_digest(
+    completed: tuple[Path, Path], tmp_path: Path, digest: str | None
+) -> None:
+    def edit(completion: dict[str, Any]) -> None:
+        source = completion["ld_panel_sources"][0]
+        if digest is None:
+            del source["digest"]
+        else:
+            source["digest"] = digest
+
+    store = _edited(completed[1], tmp_path, edit)
+    [finding] = messages(validate_store(store), "completion.ld_panel_genome")
+    assert "digest" in finding and "ld_panel_sources" in finding
+
+
 def test_a_dense_completion_refuses_a_panel_on_another_genome_naming_both(
     source: Path, genome: Path, tmp_path: Path
 ) -> None:
@@ -218,6 +251,71 @@ def test_a_ragged_completion_that_reads_no_block_still_refuses_the_panel(
     result = CliRunner().invoke(app, made.complete_args())
     assert isinstance(result.exception, PanelGenomeMismatch), (result.output, result.exception)
     assert other in str(result.exception) and _digest(made.genome) in str(result.exception)
+
+
+def test_a_ragged_completion_that_reads_no_block_refuses_a_native_table_with_no_manifest(
+    inputs: _Inputs,
+) -> None:
+    """A native block on chromosome 2, which no Analysis reaches, its `cpra_panel.json` gone:
+    read as a panel keyed on read, no table of an unreached chromosome is read, so the run would
+    finish having read no block. It is refused before any block is read, naming the table and
+    the missing file."""
+    made = inputs
+    shutil.rmtree(made.panel)
+    native_panel(made.panel, _digest(made.genome), shift=50_000)
+    (made.panel / "EUR" / fmt.PROVENANCE_FILE).unlink()
+    (made.panel / "EUR" / "1").rename(made.panel / "EUR" / "2")
+    result = CliRunner().invoke(app, made.complete_args())
+    assert isinstance(result.exception, fmt.CpraPanelError), (result.output, result.exception)
+    assert "2/150003-150022.tsv" in str(result.exception)
+    assert fmt.PROVENANCE_FILE in str(result.exception)
+
+
+def test_a_dense_completion_refuses_another_genome_before_it_hashes_any_file(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The genome check is the gate's first: no byte of a block is read, hashing included,
+    from a panel made on another genome."""
+    hashed: list[Path] = []
+    real = ld_panel._sha256
+
+    def counted(path: Path) -> str:
+        hashed.append(path)
+        return real(path)
+
+    other = _digest(primary_genome(tmp_path / "other.bytes", changed=True))
+    panel = native_panel(tmp_path / "panel", other)
+    monkeypatch.setattr(ld_panel, "_sha256", counted)
+    with pytest.raises(PanelGenomeMismatch):
+        _complete(source, tmp_path / "completed.opengwasdb", panel, genome)
+    assert hashed == []
+
+
+def test_the_lineage_is_the_panel_s_the_gate_verified_when_its_link_is_retargeted(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller names the native panel through a link, which is pointed at a panel keyed on
+    read once the completion has opened it. The completion reads the panel it opened, and
+    records that panel's lineage: never one read again through the link."""
+    from opengwasdb.layouts.dense import complete as dense
+
+    native_panel(tmp_path / "native", _digest(genome))
+    _write_panel_block(tmp_path / "on-read", _BLOCK, ON_READ)
+    link = tmp_path / "panel"
+    link.symlink_to(tmp_path / "native", target_is_directory=True)
+    run = dense._run_completion
+
+    def retargeted(*args: Any, **kwargs: Any) -> Any:
+        link.unlink()
+        link.symlink_to(tmp_path / "on-read", target_is_directory=True)
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(dense, "_run_completion", retargeted)
+    _complete(source, tmp_path / "completed.opengwasdb", link, genome)
+    assert link.resolve() == (tmp_path / "on-read").resolve()
+    record = _manifest(tmp_path / "completed.opengwasdb")["provenance"]["completion"]
+    assert record.get("ld_panel_sources") == [{**RECORD, "n_blocks": 1}]
+    assert record.get("ld_panel_sequence_digest") == _digest(genome)
 
 
 def test_a_hybrid_records_its_dense_component_s_panel_lineage(

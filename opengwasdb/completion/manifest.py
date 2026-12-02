@@ -46,7 +46,7 @@ def panel_provenance(panel: PanelIdentity) -> dict[str, Any]:
         "ld_panel_path": panel.path,
         "ld_panel_digest": panel.digest,
         "ld_panel_ancestry_dir": panel.ancestry_dir,
-        **panel.lineage(),
+        **panel.lineage,
     }
 
 

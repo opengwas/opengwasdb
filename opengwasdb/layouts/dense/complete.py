@@ -30,7 +30,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
-from ogquery.genome import ByteGenome
 
 from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
@@ -78,7 +77,6 @@ from opengwasdb.completion.ld_panel import (
     ceded_at_end,
     check_panel_has_chromosomes,
     list_all_blocks,
-    open_cpra_panel,
     open_panel_indel_reference,
     panel_key_variant,
 )
@@ -427,7 +425,7 @@ def start_dense_completion(
     }
     with bound_panel_inputs(panel_version):
         check_panel_has_chromosomes(ld_dir, ancestry)
-        start_checkpoint(checkpoint_dir, build_params, panel, read_from=ld_dir)
+        start_checkpoint(checkpoint_dir, build_params, panel, genome=genome, read_from=ld_dir)
         result = _run_completion(
             src,
             dst,
@@ -474,7 +472,7 @@ def resume_dense_completion(
             require_attestation=genome is not None and bool(params.get("ld_panel_digest")),
         )
         with bound_panel_inputs(panel_version):
-            require_same_panel(checkpoint_dir, params)
+            require_same_panel(checkpoint_dir, params, genome=genome)
             result = _resume_dense_completion(
                 checkpoint_dir, params, src, genome, n_workers, panel_version, naming,
             )
@@ -638,19 +636,12 @@ def _blocks_by_chromosome(
             ))
 
 
-def _panel_genome(prepared: _CpraPanel | None) -> ByteGenome | None:
-    """The Byte Genome a 0.4.0 completion keys its panel by; None for the 0.3 series."""
-    return None if prepared is None else prepared.genome.handle
-
-
 def _enumerate_panel(
     ld_dir: Path, ancestry: str, prepared: _CpraPanel | None = None
 ) -> _Panel:
     """Walk every LD block's TSV in chromosome order, collecting the block
     paths, the panel's keys and shared endpoints. 0.4.0 uses its prepared
-    CPRA blocks, so the workers consume these same rows. The panel's identity is checked once,
-    first, before any block is read (ADR 0114 §2)."""
-    open_cpra_panel(ld_dir, ancestry, _panel_genome(prepared))
+    CPRA blocks, so the workers consume these same rows."""
     print("Enumerating genome-wide LD blocks...")
     tsv_paths: list[Path] = []
     panel_alids: set[str] = set()

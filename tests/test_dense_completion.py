@@ -1187,6 +1187,7 @@ class TestResume:
                 "ancestry": "EUR", "min_cor": 0.0, "thresh": 0.9, "release_id": None,
             },
             PanelSource(ld_panel),
+            genome=None,
         )
         resumed = resume_dense_completion(checkpoint_dir)
 

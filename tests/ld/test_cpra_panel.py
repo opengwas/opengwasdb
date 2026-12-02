@@ -9,13 +9,20 @@ precision: the panel's LD is the dosages', never the store's rounded and masked 
 The block is chr22:20,000,000-20,061,000, which holds Test Panel rows 495-511. All pass the
 store's own filters (MAC >= 20); row 505 (MAC 33) is below the panel's floor of 50, so the panel
 drops it and holds 16 rows, two of them indels.
+
+A completion opens the panel through one gate (`open_cpra_panel`) before it reads any block: the
+panel's manifest (`cpra_panel.json`) records every block's files with their sizes and SHA-256s,
+and each way a panel was found broken in review is refused there, naming the file.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import build_fixtures as fx
 import numpy as np
@@ -24,9 +31,10 @@ import panel_genome
 import pytest
 import testdata
 from ogquery.genome import ByteGenome
+from ogquery.ld.format import InputError
 
-from opengwasdb.completion.ld_panel import open_cpra_panel
-from opengwasdb.ld.build.cpra_panel import GeneratedPanel
+from opengwasdb.completion.ld_panel import open_cpra_panel, panel_digest
+from opengwasdb.ld.build.cpra_panel import GeneratedPanel, GenotypeStoreSource
 from opengwasdb.ld.build.inputs import read_keep
 from opengwasdb.ld.format.cpra_panel import CpraPanelError
 
@@ -185,14 +193,18 @@ def test_its_provenance_names_the_genome_the_source_and_the_rules(
     (block,) = record["blocks"].values()
     centred = fx.hard_calls()[panel_rows()][:, kept_columns()].astype(np.float64)
     centred -= centred.mean(axis=1, keepdims=True)
+    stem = "22/20000000-20061000"
+    held = {s: (root / "EUR" / f"{stem}{s}").read_bytes() for s in (".tsv", ".ldeig.npz")}
     assert block == {
         "source": 0, "n_variants": 16, "n_dropped_mac": 1, "n": len(kept_columns()),
         "source_mac_floor": 20, "mac_floor": 50, "rank": int(np.linalg.matrix_rank(centred)),
         "components": block["components"], "variance": block["variance"],
+        "files": {
+            f"{stem}{suffix}": {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            for suffix, data in held.items()
+        },
     }
-    from opengwasdb.completion.ld_panel import PanelIdentity, PanelSource
-
-    assert made.digest == PanelIdentity.read(PanelSource(str(root), "EUR")).digest
+    assert made.digest == panel_digest(root, "EUR")
 
 
 def test_the_generated_panel_loads_with_no_row_flipped_or_unplaced(
@@ -258,21 +270,82 @@ def test_a_native_block_without_its_provenance_is_refused_not_read_as_legacy(
         list_all_blocks(root, "EUR", "22", genome=genome)
 
 
-@pytest.mark.parametrize("fault", ["undeclared", "missing", "no_npz"])
-def test_open_refuses_blocks_the_provenance_does_not_reconcile_with(
-    generated: tuple[Path, GeneratedPanel], tmp_path: Path, fault: str
-) -> None:
-    root = _copy(generated, tmp_path)
+def _rewrite_archive(stem: Path, edit: Any) -> None:
+    """The block's `.ldeig.npz` written again with `edit` applied to its arrays."""
+    path = stem.with_suffix(".ldeig.npz")
+    with np.load(path) as saved:
+        arrays = {name: saved[name] for name in saved.files}
+    edit(arrays)
+    with path.open("wb") as handle:
+        np.savez(handle, **arrays)
+
+
+def _replace_sidecar(arrays: dict[str, Any]) -> None:
+    """Every key's bytes replaced by another CPRA's of the same length: the sidecar names other
+    rows, its offsets and order unchanged."""
+    utf8 = arrays["cpra_utf8"].copy()
+    utf8[utf8 == ord("A")] = ord("T")
+    arrays["cpra_utf8"] = utf8
+
+
+def _break(root: Path, fault: str) -> str:
+    """Break the panel at `root` as `fault` names, and return the file the gate must name."""
     stem = _stem(root)
-    if fault == "undeclared":
+    name = stem.relative_to(root / "EUR").as_posix()
+    if fault == "no_provenance_no_archive":
+        (root / "EUR" / "cpra_panel.json").unlink()
+        stem.with_suffix(".ldeig.npz").unlink()
+        return "cpra_panel.json"
+    if fault == "truncated_archive":
+        _rewrite_archive(stem, lambda a: a.update(vectors=a["vectors"][:, :1]))
+    elif fault == "no_vectors":
+        _rewrite_archive(stem, lambda a: a.pop("vectors"))
+    elif fault == "replaced_sidecar":
+        _rewrite_archive(stem, _replace_sidecar)
+    elif fault == "edited_table":
+        table = stem.with_suffix(".tsv")
+        table.write_text(table.read_text().replace("\t0.", "\t1.", 1))
+        return f"{name}.tsv"
+    elif fault == "undeclared":
         for suffix in (".tsv", ".ldeig.npz"):
             shutil.copy(stem.with_suffix(suffix), stem.with_name("1-2").with_suffix(suffix))
+        return "22/1-2"
     elif fault == "missing":
         for suffix in (".tsv", ".ldeig.npz"):
             stem.with_suffix(suffix).unlink()
-    else:
+    elif fault == "no_npz":
         stem.with_suffix(".ldeig.npz").unlink()
-    with panel_genome_handle() as genome, pytest.raises(CpraPanelError, match="22/"):
+    return f"{name}.ldeig.npz"
+
+
+GATE_FAULTS = [
+    "no_provenance_no_archive", "truncated_archive", "no_vectors", "replaced_sidecar",
+    "edited_table", "undeclared", "missing", "no_npz",
+]
+
+
+@pytest.mark.parametrize("fault", GATE_FAULTS)
+def test_the_one_gate_refuses_each_broken_panel_naming_the_file(
+    generated: tuple[Path, GeneratedPanel], tmp_path: Path, fault: str
+) -> None:
+    root = _copy(generated, tmp_path)
+    with panel_genome_handle() as genome:
+        assert open_cpra_panel(root, "EUR", genome) is not None  # the copy passes, unbroken
+        named = _break(root, fault)
+        with pytest.raises(CpraPanelError, match=named.replace(".", r"\.")):
+            open_cpra_panel(root, "EUR", genome)
+
+
+def test_a_manifest_without_its_files_is_refused(
+    generated: tuple[Path, GeneratedPanel], tmp_path: Path
+) -> None:
+    root = _copy(generated, tmp_path)
+    path = root / "EUR" / "cpra_panel.json"
+    document = json.loads(path.read_text())
+    for block in document["cpra_panel"]["blocks"].values():
+        del block["files"]
+    path.write_text(json.dumps(document))
+    with panel_genome_handle() as genome, pytest.raises(CpraPanelError, match="files"):
         open_cpra_panel(root, "EUR", genome)
 
 
@@ -290,22 +363,7 @@ def test_a_source_without_a_sha256_digest_is_refused(
 
 
 def _without_vectors(stem: Path) -> None:
-    path = stem.with_suffix(".ldeig.npz")
-    with np.load(path) as saved:
-        kept = {name: saved[name] for name in saved.files if name != "vectors"}
-    with path.open("wb") as handle:
-        np.savez(handle, **kept)
-
-
-def test_a_block_without_its_eigenvectors_is_refused_at_load(
-    generated: tuple[Path, GeneratedPanel], tmp_path: Path
-) -> None:
-    from opengwasdb.completion.ld_panel import list_all_blocks
-
-    root = _copy(generated, tmp_path)
-    _without_vectors(_stem(root))
-    with panel_genome_handle() as genome, pytest.raises(CpraPanelError, match="vectors"):
-        list_all_blocks(root, "EUR", "22", genome=genome)
+    _rewrite_archive(stem, lambda a: a.pop("vectors"))
 
 
 def test_a_block_whose_eigenvectors_go_missing_is_refused_not_skipped(
@@ -343,9 +401,131 @@ def test_the_cli_generates_a_panel_from_a_regions_file(
     assert main(argv) == 0
     printed = json.loads(capsys.readouterr().out)
     assert (printed["n_blocks"], printed["n_variants"], printed["empty_blocks"]) == (1, 16, [])
-    from opengwasdb.completion.ld_panel import PanelIdentity, PanelSource
-
-    assert printed["panel_digest"] == PanelIdentity.read(
-        PanelSource(str(tmp_path / "panel"), "EUR")
-    ).digest
+    assert printed["panel_digest"] == panel_digest(tmp_path / "panel", "EUR")
     assert main(argv) == 2  # a panel is written once
+
+
+def test_a_build_never_touches_another_build_s_work(store: Path, tmp_path: Path) -> None:
+    """A concurrent build of the same panel works in a directory of its own: this build neither
+    deletes nor publishes it, and publishes only its own blocks."""
+    root = tmp_path / "panel"
+    other = root / ".EUR.partial" / "21"
+    other.mkdir(parents=True)
+    (other / "1-2.tsv").write_text("another build's block\n")
+    made = _generate(store, root)
+    assert (other / "1-2.tsv").exists(), "a concurrent build's work was deleted"
+    assert (other / "1-2.tsv").read_text() == "another build's block\n"
+    assert sorted(p.name for p in (root / "EUR").iterdir()) == ["22", "cpra_panel.json"]
+    assert list(made.provenance["blocks"]) == ["22/20000000-20061000"]
+    assert not [p for p in root.iterdir() if p.name.startswith(".EUR.tmp")]
+
+
+def test_a_store_before_0_3_0_is_refused_naming_its_format(store: Path) -> None:
+    from ogquery.ld.genotypes.reader import GenotypeReader
+
+    reader = GenotypeReader.open(store)
+    try:
+        assert reader.provenance["format_version"] == "0.3.0"  # the fixture's own is accepted
+        older = SimpleNamespace(
+            provenance={**reader.provenance, "format_version": "0.2.0"},
+            cpra_normal_form=reader.cpra_normal_form,
+        )
+        with pytest.raises(InputError, match="format '0.2.0'.*0.3.0"):
+            GenotypeStoreSource(older, store)
+    finally:
+        reader.close()
+
+
+class _Calls:
+    """The store's reader, with `calls` substituted for the decoded dosages of the rows they
+    name: a source whose stored ALT frequency rounds a fractional count up to the floor."""
+
+    def __init__(self, reader: Any, calls: dict[int, npt.NDArray[np.float64]]) -> None:
+        self._reader, self._calls = reader, calls
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._reader, name)
+
+    def dosages(self, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
+        out: npt.NDArray[np.float64] = self._reader.dosages(rows).copy()
+        for at, row in enumerate(rows.tolist()):
+            if row in self._calls:
+                out[at] = self._calls[row]
+        return out
+
+
+def test_mac_is_counted_from_the_calls_so_49_75_misses_a_floor_of_50(
+    store: Path, tmp_path: Path
+) -> None:
+    """Two of the block's kept rows given decoded dosages whose ALT count is 49.75 and 50: the
+    first is dropped and the second kept, as the build's filter compares a fractional count to
+    its floor directly. Their stored frequencies are their real calls' (MAC 60 or more), so
+    rounding a stored frequency x copies would keep both."""
+    from ogquery.ld.genotypes.reader import GenotypeReader
+
+    from opengwasdb.ld.build.cpra_panel import BlockSpan, generate_panel
+    from opengwasdb.variants.ploidy import Zone
+
+    span = BlockSpan(*BLOCK)
+    reader = GenotypeReader.open(store)
+    try:
+        n = reader.chromosome_samples("22").n
+        real = GenotypeStoreSource(reader, store).block_rows(span, Zone.DIPLOID)
+        first, second = (int(r) for r in real.rows[real.mac >= 60][:2])
+        quarter, fifty = np.zeros(n), np.zeros(n)
+        quarter[:24], quarter[24] = 2.0, 1.75  # 49.75 ALT copies
+        fifty[:25] = 2.0  # 50
+        source = GenotypeStoreSource(_Calls(reader, {first: quarter, second: fifty}), store)
+        found = source.block_rows(span, Zone.DIPLOID)
+        made = generate_panel(source, [span], tmp_path / "panel", ancestry="EUR")
+    finally:
+        reader.close()
+    mac = dict(zip(found.rows.tolist(), found.mac.tolist(), strict=True))
+    assert (mac[first], mac[second]) == (49.75, 50.0)
+    stored = dict(zip(real.rows.tolist(), real.alt_frequency.tolist(), strict=True))
+    for row in (first, second):
+        assert min(stored[row], 1 - stored[row]) * 2 * n >= 59.5
+    (block,) = made.provenance["blocks"].values()
+    assert (block["n_variants"], block["n_dropped_mac"]) == (15, 2)  # row 505 and the 49.75 row
+    table = (tmp_path / "panel" / "EUR" / "22" / "20000000-20061000.tsv").read_text()
+    cpra = dict(zip(real.rows.tolist(), real.cpra.tolist(), strict=True))
+    assert f"{cpra[first]}\t" not in table and f"{cpra[second]}\t" in table
+
+
+#: The non-PAR X block's first two rows: 26 and 50 males carry ALT (dosage 2, one copy each),
+#: everyone else REF. A male's copy counted twice would give 52 and 100, both over the floor.
+X_CARRIERS = (26, 50)
+
+
+@pytest.fixture(scope="module")
+def x_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A one-Store Genotype Store of chr22's records relabelled non-PAR X, every male
+    hemizygous (`test_build_ploidy`), the block's first two rows carried by `X_CARRIERS` males."""
+    import test_build_ploidy as ploidy
+
+    from opengwasdb.ld.build import build_genotypes
+
+    root = tmp_path_factory.mktemp("x-store")
+    calls = ploidy.hemizygous(fx.hard_calls()[ploidy.chr22()], ploidy.MALES)
+    at = int(np.searchsorted(ploidy.chr22(), block_rows()[0]))
+    males = np.flatnonzero(ploidy.MALES)
+    for offset, carriers in enumerate(X_CARRIERS):
+        calls[at + offset] = 0
+        calls[at + offset, males[:carriers]] = 2
+    build_genotypes(fx.inputs(ploidy.write(root / "x", "X", calls), 0), root / "store")
+    return root / "store"
+
+
+def test_mac_on_non_par_x_counts_a_male_s_one_copy(x_store: Path, tmp_path: Path) -> None:
+    from opengwasdb.ld.build.cpra_panel import BlockSpan, generate_panel
+    from opengwasdb.variants.ploidy import Zone
+
+    span = BlockSpan("X", BLOCK[1], BLOCK[2])
+    with GenotypeStoreSource.open(x_store) as source:
+        found = source.block_rows(span, Zone.X_HEMIZYGOUS)
+        made = generate_panel(source, [span], tmp_path / "panel", ancestry="EUR")
+    assert found.mac[:2].tolist() == [26.0, 50.0]
+    table = (tmp_path / "panel" / "EUR" / "X" / f"{BLOCK[1]}-{BLOCK[2]}.tsv").read_text()
+    assert f"{found.cpra[0]}\t" not in table and f"{found.cpra[1]}\t" in table
+    (block,) = made.provenance["blocks"].values()
+    assert block["mac_floor"] == 50 and block["n"] == 771

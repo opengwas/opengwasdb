@@ -140,10 +140,10 @@ def test_a_linked_chromosome_directory_is_read_as_the_loader_reads_it(tmp_path: 
 def test_the_path_is_kept_as_given_and_a_blank_name_is_refused(tmp_path: Path, monkeypatch):
     _tiny_panel(tmp_path / "panel")
     monkeypatch.chdir(tmp_path)
-    identity = PanelIdentity.read(PanelSource("panel"))
+    identity = PanelIdentity.read(PanelSource("panel"), genome=None)
     assert (identity.path, identity.ancestry_dir) == ("panel", str(Path("panel") / "EUR"))
     assert identity.panel_id == f"sha256:{TINY_PANEL_DIGEST[:16]}"
-    assert PanelIdentity.read(PanelSource("panel", name="mine")).panel_id == "mine"
+    assert PanelIdentity.read(PanelSource("panel", name="mine"), genome=None).panel_id == "mine"
     with pytest.raises(ValueError, match="empty"):
         PanelSource("panel", name="  ")
 

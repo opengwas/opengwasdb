@@ -62,7 +62,6 @@ from opengwasdb.completion.ld_panel import (
     PanelSource,
     SharedEndpoint,
     check_panel_has_chromosomes,
-    open_cpra_panel,
     open_panel_indel_reference,
     panel_key_variant,
     shared_endpoints,
@@ -450,7 +449,9 @@ def _start_completion(
     cpra = _cpra_run(checkpoint_dir, ld_dir, ancestry, genome, naming)
     (checkpoint_dir / "blocks").mkdir(parents=True)
     with (nullcontext() if cpra is None else bound_panel_inputs(cpra.panel)):
-        checkpoint.start_checkpoint(checkpoint_dir, build_params, panel, read_from=ld_dir)
+        checkpoint.start_checkpoint(
+            checkpoint_dir, build_params, panel, genome=genome, read_from=ld_dir
+        )
         result = _run_completion(
             src, dst, ld_dir, ancestry=ancestry, cis_window_bp=cis_window_bp, options=options,
             checkpoint_dir=checkpoint_dir, impute_analysis_ids=impute_analysis_ids,
@@ -504,7 +505,7 @@ def _resume_checked(
             resume=bool(params.get("ld_panel_digest")),
         )
         with (nullcontext() if cpra is None else bound_panel_inputs(cpra.panel)):
-            checkpoint.require_same_panel(checkpoint_dir, params)
+            checkpoint.require_same_panel(checkpoint_dir, params, genome=genome)
             return _run_completion(
                 src, Path(params["dest_path"]), ld_dir,
                 ancestry=params["ancestry"], cis_window_bp=params["cis_window_bp"],
@@ -948,9 +949,7 @@ def _plan_blocks(
 ) -> _BlockPlan:
     """Phase 1: the LD blocks each imputable Analysis's regions overlap
     (`completion.regions`, issue #430), and the plan Phase 2 runs and Phase 3
-    resolves. An Analysis with no region is carried Observed-Only. The panel's identity is
-    checked once, first, whether or not any region reaches a block (ADR 0114 §2)."""
-    open_cpra_panel(ld_dir, ancestry, None if genome is None else genome.handle)
+    resolves. An Analysis with no region is carried Observed-Only."""
     source = _open_source_sequence(state.src)
     n_imputable = len(_imputable_analyses(state))
     kinds = [r.kind for held in regions.values() for r in held]

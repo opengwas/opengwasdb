@@ -5,7 +5,8 @@ Genome, so a completion reads each row as it is written: no `EA`, no sorted id, 
 indel-reference table and no flip. The writer (`opengwasdb.ld.build.cpra_panel`) and the reader
 (`opengwasdb.completion.ld_panel`) take every name below from here, so neither spells one twice.
 
-    <root>/<ancestry>/cpra_panel.json                   the provenance, `PanelProvenance`
+    <root>/<ancestry>/cpra_panel.json                   the provenance, `PanelProvenance`: the
+                                                        manifest of every block and its files
     <root>/<ancestry>/<chrom>/<start>-<end>.tsv         the block's table, `TABLE_COLUMNS`
     <root>/<ancestry>/<chrom>/<start>-<end>.ldeig.npz   `values`, `vectors` and the key sidecar
 
@@ -13,8 +14,11 @@ A block's rows are its CPRAs in a 0.4.0 Variant Table's order (position, REF, AL
 `values` is every eigenvalue of the block's ALT-signed LD, descending; `vectors` the retained
 eigenvectors, one row per table row. The key sidecar is a 0.4.0 Store's CPRA sidecar
 (`ogquery.cpra_sidecar`), its four arrays under `SIDECAR_ARRAYS`, so a key finds its row by one
-vectorised `searchsorted`. The provenance is an input of the panel's #327 digest
-(`opengwasdb.model.ld_panel_files`), so the genome it names cannot change without the digest.
+vectorised `searchsorted`. The provenance is the panel's manifest: each block records its two
+files' sizes and SHA-256s, the lines of the panel's #327 digest, so a completion verifies every
+file before it reads any block (`opengwasdb.completion.ld_panel.open_cpra_panel`). It is itself an
+input of that digest (`opengwasdb.model.ld_panel_files`), so the genome it names cannot change
+without the digest.
 """
 
 from __future__ import annotations
@@ -74,11 +78,19 @@ class SourceRecord(TypedDict):
     location: str
 
 
+class FileRecord(TypedDict):
+    """One file of a block, as the panel's #327 digest takes it: its size and its SHA-256."""
+
+    size: int
+    sha256: str
+
+
 class BlockRecord(TypedDict):
     """One block: the source its LD came from (an index into `sources`), its rows, the rows the
     MAC floor dropped, the samples n its chromosome is read from, the source's own MAC floor
-    there and the floor the panel applied, the rank of its LD, the eigenvectors it stores, and
-    the share of eigenvalue mass they hold."""
+    there and the floor the panel applied, the rank of its LD, the eigenvectors it stores, the
+    share of eigenvalue mass they hold, and its files (`<chrom>/<start>-<end>.tsv` and
+    `.ldeig.npz`, under the ancestry directory), each its size and SHA-256."""
 
     source: int
     n_variants: int
@@ -89,6 +101,7 @@ class BlockRecord(TypedDict):
     rank: int
     components: int
     variance: float
+    files: dict[str, FileRecord]
 
 
 class PanelProvenance(TypedDict):
@@ -114,6 +127,11 @@ class CpraPanelError(ValueError):
 
 _REQUIRED: Final = tuple(PanelProvenance.__required_keys__)
 _SOURCE_KEYS: Final = tuple(SourceRecord.__required_keys__)
+_BLOCK_COUNTS: Final = tuple(
+    key for key in BlockRecord.__required_keys__ if key not in ("variance", "files")
+)
+#: The files a block holds, by suffix: its table and its `.ldeig.npz`.
+BLOCK_FILES: Final = (".tsv", ".ldeig.npz")
 
 
 def parse_provenance(document: object, where: str) -> PanelProvenance:
@@ -121,7 +139,7 @@ def parse_provenance(document: object, where: str) -> PanelProvenance:
     it is this format and version with every field, and every block names a source it lists."""
     record = _this_format(document, where)
     sources = record["sources"]
-    if not isinstance(sources, list) or not sources or not all(map(_is_source, sources)):
+    if not isinstance(sources, list) or not sources or not all(map(is_source_record, sources)):
         raise CpraPanelError(
             f"{where}: sources must list each source's {list(_SOURCE_KEYS)}, none empty, its "
             "digest a SHA-256"
@@ -132,14 +150,50 @@ def parse_provenance(document: object, where: str) -> PanelProvenance:
     return cast(PanelProvenance, dict(record))
 
 
-def _refuse_orphans(blocks: Mapping[str, Any], n_sources: int, where: str) -> None:
-    """Every block names one of the panel's sources."""
-    orphans = [
-        block for block, entry in blocks.items()
-        if not (isinstance(entry, Mapping) and entry.get("source") in range(n_sources))
-    ]
-    if orphans:
-        raise CpraPanelError(f"{where}: block {orphans[0]} names no source the panel lists")
+def _refuse_orphans(blocks: object, n_sources: int, where: str) -> None:
+    """Every block names one of the panel's sources, records each count and its two files."""
+    if not isinstance(blocks, Mapping):
+        raise CpraPanelError(f"{where}: blocks is not an object")
+    for name, entry in blocks.items():
+        problem = _block_problem(name, entry, n_sources)
+        if problem is not None:
+            raise CpraPanelError(f"{where}: block {name} {problem}")
+
+
+def _block_problem(name: str, entry: object, n_sources: int) -> str | None:
+    """Why a block's record is not one, or None: a count that is not a whole number, a source
+    the panel does not list, or files other than its table and `.ldeig.npz`, each sized and
+    hashed."""
+    if not isinstance(entry, Mapping):
+        return "is not an object"
+    bad = [key for key in _BLOCK_COUNTS if not _is_count(entry.get(key))]
+    if bad:
+        return f"records no whole-number {', '.join(bad)}"
+    if entry["source"] not in range(n_sources):
+        return "names no source the panel lists"
+    return _files_problem(name, entry.get("files"))
+
+
+def _files_problem(name: str, files: object) -> str | None:
+    """Why a block's `files` are not its table and `.ldeig.npz`, each sized and hashed."""
+    expected = {f"{name}{suffix}" for suffix in BLOCK_FILES}
+    if not isinstance(files, Mapping) or set(files) != expected:
+        found = sorted(files) if isinstance(files, Mapping) else files
+        return f"records files {found!r}, not {sorted(expected)}"
+    if not all(_is_file(record) for record in files.values()):
+        return "records a file without its size and SHA-256"
+    return None
+
+
+def _is_count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_file(record: object) -> bool:
+    return (
+        isinstance(record, Mapping) and _is_count(record.get("size"))
+        and _is_sha256(record.get("sha256"))
+    )
 
 
 def _this_format(document: object, where: str) -> Mapping[str, Any]:
@@ -158,7 +212,7 @@ def _this_format(document: object, where: str) -> Mapping[str, Any]:
     return record
 
 
-def _is_source(source: object) -> bool:
+def is_source_record(source: object) -> bool:
     """A source names every field, none empty, and its digest is a SHA-256."""
     return (
         isinstance(source, Mapping)
@@ -169,6 +223,15 @@ def _is_source(source: object) -> bool:
 
 def _is_sha256(text: object) -> bool:
     return isinstance(text, str) and re.fullmatch(r"[0-9a-f]{64}", text) is not None
+
+
+def declared_files(provenance: PanelProvenance) -> dict[str, FileRecord]:
+    """Every file the panel's blocks record, by its path under the ancestry directory."""
+    return {
+        path: record
+        for block in provenance["blocks"].values()
+        for path, record in block["files"].items()
+    }
 
 
 def lineage(provenance: PanelProvenance) -> dict[str, Any]:

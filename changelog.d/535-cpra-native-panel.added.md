@@ -1,24 +1,31 @@
 - **CPRA-native completion panels (#535, ADR 0114).** `opengwasdb ld panel OUT --genotypes STORE
-  --blocks REGIONS --ancestry ANC` generates a completion panel from a CPRA Genotype Store. Each
+  --blocks REGIONS --ancestry ANC` generates a completion panel from a one-Store Genotype Store of format 0.3.0 or later (#538); an
+  older store is refused, naming its format. Each
   block's rows are its CPRAs with ALT frequencies, and its key sidecar is in a 0.4.0 Store's
   layout. Its eigensystem is taken from the SVD of the block's standardised, PC-adjusted ALT
   dosages, read on its chromosome's sample mask through ogquery's
   `GenotypeReader.adjusted_dosages`, so no r is rounded, masked or set to zero. Rows below MAC 50
-  (autosomes, X) or 10 (Y, MT) are dropped, and no block may cross a PAR boundary.
+  (autosomes, X) or 10 (Y, MT) are dropped, the count taken from the decoded calls as the build
+  counts it (a dosage count of 49.75 misses 50), and no block may cross a PAR boundary. A panel is
+  built in a staged directory of its own and published whole.
   `cpra_panel.json` records:
   - the Byte Genome's sequence digest;
   - each source Store's kind, id, path and canonical provenance digest;
-  - for each block: its source, n, MAC floors, rank and stored components.
+  - for each block: its source, n, MAC floors, rank, stored components, and its two files' sizes
+    and SHA-256s.
 
   It is an input of the panel's #327 digest.
 
-  A 0.4.0 Dense or Ragged completion opens such a panel once, before reading any block. It
-  refuses a genome digest other than its own (naming both), and any block the provenance does not
-  declare or that lacks its files. It then reads rows as written, with no row flipped and none
-  unplaced, and refuses, never skips, a block whose table, key sidecar or eigenvectors are
-  missing or disagree. It records `ld_panel_format`, `ld_panel_sequence_digest` and
+  A 0.4.0 Dense or Ragged completion passes such a panel through one gate, before reading any
+  block. It refuses a genome digest other than its own (naming both) before hashing anything,
+  then any file that is not exactly one the manifest records, with its size and SHA-256, naming
+  the first; a panel with no manifest is refused if any of its tables is in the native format. It
+  then reads rows as written, with no row flipped and none unplaced, and refuses, never skips, a
+  block whose eigenvectors cannot be read. It records `ld_panel_format`, `ld_panel_sequence_digest` and
   `ld_panel_sources` in `provenance.completion`, and a Hybrid repeats them in its release record.
 
-  `validate` gains `completion.ld_panel_genome`: a CPRA-native completion must record all three
-  fields, with the release's own genome digest. Panels keyed on read (ADR 0111 §6) complete as
+  `validate` gains `completion.ld_panel_genome`: a CPRA-native completion must record its five
+  panel fields and all three, each source with its digest, with the release's own genome digest.
+  ogquery's `GenotypeReader` gains `dosages` and `chromosome_iids`, and its `adjusted_dosages`
+  refuses a store before 0.3.0. Panels keyed on read (ADR 0111 §6) complete as
   before.

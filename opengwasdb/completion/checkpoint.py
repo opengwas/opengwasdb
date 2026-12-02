@@ -40,6 +40,9 @@ from opengwasdb.store_reader.manifest import StoreManifest
 #: ADR 0079) is never cut to fit: it is held whole beside them (`split_alids`),
 #: because a width taken from the longest ALID would give every row of a
 #: Store's axis that width (OGS-00013's longest is 761 bytes, its median 15).
+#: The key of ``build_params.json`` that holds a CPRA-native panel's lineage, as the one gate
+#: verified it when the checkpoint was started (ADR 0114 §5).
+LINEAGE_KEY = "ld_panel_lineage"
 ALID_WIDTH = 64
 ALID_DTYPE = f"S{ALID_WIDTH}"
 
@@ -152,14 +155,15 @@ def _json_text(params: dict[str, Any]) -> str:
 
 def start_checkpoint(
     checkpoint_dir: Path, params: dict[str, Any], panel: PanelSource,
-    *, read_from: str | Path | None = None,
+    *, genome: CompletionGenome | None, read_from: str | Path | None = None,
 ) -> None:
     """Write a completion's ``build_params.json`` and the identity of its panel.
 
     The parameters go down first, whole, so a run interrupted while it reads the
     panel is already a checkpoint. The panel's digest is added atomically once it
-    has been read; ``ld_panel_path`` is the path as the caller gave it, ``ld_dir`` in
-    ``params`` the one resolved to read it from, and ``ancestry`` is the panel's.
+    has been read, through the one gate (`PanelIdentity.read`), with a CPRA-native panel's
+    lineage as the gate verified it; ``ld_panel_path`` is the path as the caller gave it,
+    ``ld_dir`` in ``params`` the one resolved to read it from, and ``ancestry`` is the panel's.
     """
     path = Path(checkpoint_dir) / "build_params.json"
     params = {
@@ -167,8 +171,11 @@ def start_checkpoint(
         "ld_panel_id": panel.name,
     }
     write_atomically(path, _json_text(params))
-    identity = PanelIdentity.read(panel, read_from=read_from)
-    write_atomically(path, _json_text({**params, "ld_panel_digest": identity.digest}))
+    identity = PanelIdentity.read(
+        panel, genome=None if genome is None else genome.handle, read_from=read_from
+    )
+    lineage = {LINEAGE_KEY: dict(identity.lineage)} if identity.lineage else {}
+    write_atomically(path, _json_text({**params, "ld_panel_digest": identity.digest, **lineage}))
 
 
 def checkpointed_panel(checkpoint_dir: Path) -> PanelIdentity:
@@ -176,11 +183,14 @@ def checkpointed_panel(checkpoint_dir: Path) -> PanelIdentity:
     params = json.loads((Path(checkpoint_dir) / "build_params.json").read_text(encoding="utf-8"))
     path = params["ld_panel_path"]
     return PanelIdentity(
-        path, params["ld_panel_digest"], str(Path(path) / params["ancestry"]), params["ld_panel_id"]
+        path, params["ld_panel_digest"], str(Path(path) / params["ancestry"]),
+        params["ld_panel_id"], params.get(LINEAGE_KEY, {}),
     )
 
 
-def require_same_panel(checkpoint_dir: Path, params: dict[str, Any]) -> None:
+def require_same_panel(
+    checkpoint_dir: Path, params: dict[str, Any], *, genome: CompletionGenome | None
+) -> None:
     """Verify the recorded panel or repair its digest if preparation has yet to start."""
     expected = params.get("ld_panel_digest")
     recorded = "ld_panel_path" in params  # a checkpoint before #327 names no panel but ld_dir
@@ -196,9 +206,11 @@ def require_same_panel(checkpoint_dir: Path, params: dict[str, Any]) -> None:
                 "snapshots or completed blocks, so it cannot be shown to "
                 "resume against the same panel. Restart the completion with --overwrite"
             )
-        start_checkpoint(checkpoint_dir, params, source, read_from=params["ld_dir"])
+        start_checkpoint(checkpoint_dir, params, source, genome=genome, read_from=params["ld_dir"])
         return
-    panel = PanelIdentity.read(source, read_from=params["ld_dir"])
+    panel = PanelIdentity.read(
+        source, genome=None if genome is None else genome.handle, read_from=params["ld_dir"]
+    )
     if panel.digest != expected:
         raise ValueError(
             f"the LD panel at {params['ld_dir']} has digest {panel.digest}, where this "

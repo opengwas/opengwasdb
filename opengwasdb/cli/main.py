@@ -1926,8 +1926,8 @@ def ld_panel_digest_command(
     never a build-time record. A panel with no chromosome directories is refused."""
     from opengwasdb.completion.ld_panel import (
         LdPanelNotFoundError,
-        PanelIdentity,
         check_panel_has_chromosomes,
+        panel_digest,
     )
 
     try:
@@ -1935,7 +1935,7 @@ def ld_panel_digest_command(
     except LdPanelNotFoundError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
-    typer.echo(PanelIdentity.read(_panel_source(str(ld_panel), ancestry, None)).digest)
+    typer.echo(panel_digest(ld_panel, ancestry))
 
 
 @app.command("build-ragged-besd")

@@ -420,7 +420,13 @@ def mt_calls_command(
 def panel_command(
     out: Annotated[Path, typer.Argument(help="the panel root; OUT/ANCESTRY must not exist")],
     *,
-    genotypes: Annotated[Path, typer.Option(help="the CPRA Genotype Store (format 0.2.0)")],
+    genotypes: Annotated[
+        Path,
+        typer.Option(
+            help="the ancestry's one Genotype Store, format 0.3.0 or later (#538); an older "
+            "store is refused, naming its format"
+        ),
+    ],
     blocks: Annotated[
         list[Path],
         typer.Option(help="a regions file (`chr start end`, optionally `ancestry`); repeat"),
@@ -430,9 +436,10 @@ def panel_command(
         list[str] | None,
         typer.Option("--chromosome", metavar="CHROM", help="only these; repeat; all by default"),
     ] = None,
-    threads: Annotated[int, typer.Option(help="BLAS threads for each block's eigh", min=1)] = 4,
+    threads: Annotated[int, typer.Option(help="BLAS threads for each block's SVD", min=1)] = 4,
 ) -> int:
-    """Generate a CPRA-native completion panel from a CPRA Genotype Store (ADR 0114).
+    """Generate a CPRA-native completion panel from a one-Store Genotype Store of format 0.3.0
+    or later (ADR 0114); an older store is refused, naming its format.
 
     Prints the panel's digest (#327), its genome's sequence digest and its block counts."""
     from threadpoolctl import threadpool_limits

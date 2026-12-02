@@ -8,18 +8,24 @@ eigenvectors that hold `STORED_VARIANCE` of their mass (`impute.components_for`,
 that search). It checks no allele: a source is CPRA-keyed and signed for ALT on its Byte Genome,
 so its rows are written as they are read.
 
-A source is anything that meets `LdSource`. `GenotypeStoreSource` reads a CPRA Genotype Store
-through ogquery's public reader (`GenotypeReader.variants`, `chromosome_samples` and
-`adjusted_dosages`), so a block is read on its chromosome's own sample mask with the store's own
-adjustment. An LD Store source, and a panel whose blocks come from several sources, are #539's;
-the provenance already records each block's source.
+A source is anything that meets `LdSource`. `GenotypeStoreSource` reads a one-Store Genotype
+Store of format 0.3.0 or later (#538) through ogquery's public reader (`GenotypeReader.variants`,
+`chromosome_samples`, `dosages`, `chromosome_iids` and `adjusted_dosages`), so a block is read on
+its chromosome's own sample mask with the store's own adjustment, and a row's minor allele count
+is counted from its decoded calls as the build's own filter counted it (`alleles.counts`). An LD
+Store source, and a panel whose blocks come from several sources, are #539's; the provenance
+already records each block's source.
+
+A panel is built into a staged group (`store.open.staged_named_group`): a directory of this
+invocation's own, published whole under the parent's lock, so two builds never share one.
 """
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
-import shutil
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -30,13 +36,15 @@ import numpy as np
 import numpy.typing as npt
 from ogquery.alid_sidecar import encode_alids
 from ogquery.ld.format import InputError
+from ogquery.ld.genotypes.layout import MASKED_SINCE, READABLE
 from ogquery.ld.store.tables import CpraVariants
 
 from opengwasdb.completion.impute import components_for
-from opengwasdb.completion.ld_panel import PanelIdentity, PanelSource
+from opengwasdb.completion.ld_panel import panel_digest
 from opengwasdb.ld.build import alleles
 from opengwasdb.ld.format import cpra_panel as fmt
 from opengwasdb.ld.format.provenance import provenance_sha256
+from opengwasdb.store.open import DestinationExistsError, staged_named_group
 from opengwasdb.variants.ploidy import HAPLOID_ZONES, Zone, span_zone
 
 
@@ -83,7 +91,7 @@ class LdSource(Protocol):
 
 
 class GenotypeStoreSource:
-    """A CPRA Genotype Store (format 0.2.0 or later), read through `GenotypeReader`."""
+    """A one-Store Genotype Store (format 0.3.0 or later, #538), read through `GenotypeReader`."""
 
     KIND = "genotype_store"
 
@@ -92,14 +100,19 @@ class GenotypeStoreSource:
         self._location = location
         provenance = reader.provenance
         self._provenance = provenance
+        version = provenance.get("format_version")
+        if version not in READABLE or READABLE.index(version) < READABLE.index(MASKED_SINCE):
+            raise InputError(
+                f"{location} is a Genotype Store of format {version!r}: a CPRA-native panel is "
+                f"generated from a one-Store Genotype Store of format {MASKED_SINCE} or later "
+                "(#538), keyed by CPRA and signed for ALT, each chromosome read from its own "
+                "sample mask; rebuild it"
+            )
         form = reader.cpra_normal_form
         if form.sequence is None or form.signed_for != "alt":
-            raise InputError(
-                f"{location} is a Genotype Store of format {provenance.get('format_version')!r}, "
-                "keyed by sorted spelling: a CPRA-native panel is generated from a CPRA store "
-                "(Genotype Store 0.2.0 or later), whose rows are signed for ALT"
-            )
+            raise InputError(f"{location}: its rows are not keyed by CPRA and signed for ALT")
         self._digest = form.sequence.digest
+        self._sexes: dict[str, alleles.Sexes] = {}
 
     @classmethod
     @contextmanager
@@ -128,60 +141,66 @@ class GenotypeStoreSource:
         return str(self._digest)
 
     def block_rows(self, span: BlockSpan, zone: Zone) -> SourceRows:
+        """The store's rows in `span`, in its own order (a 0.4.0 Variant Table's: position, REF,
+        ALT), each with its minor allele count over its decoded calls."""
         rows = self._reader.rows_in(span.chrom, span.start, span.end)
         found = self._reader.variants(rows)
         if not isinstance(found, CpraVariants):
             raise InputError(f"{self._location}: its variant table is not keyed by CPRA")
         held = self._reader.chromosome_samples(span.chrom)
         filters = self._provenance["variant_filters"]
-        frequency = np.asarray(found.alt_frequency, dtype=np.float64)
+        cpra = np.asarray(found.cpra, dtype=np.str_)
         return SourceRows(
             rows=rows,
-            cpra=np.asarray(found.cpra, dtype=np.str_),
+            cpra=cpra,
             position=np.asarray(found.position, dtype=np.int64),
             ref=np.asarray(found.ref, dtype=np.str_),
             alt=np.asarray(found.alt, dtype=np.str_),
-            alt_frequency=frequency,
-            mac=self._mac(frequency, zone, held, span),
+            alt_frequency=np.asarray(found.alt_frequency, dtype=np.float64),
+            mac=self._mac(rows, cpra, zone, span),
             source_floor=int(filters["ploidy"]["mac_min_haploid"] if zone in HAPLOID_ZONES
                              else filters["mac_min"]),
             n=int(held.n),
         )
 
     def _mac(
-        self, frequency: npt.NDArray[np.float64], zone: Zone, held: Any, span: BlockSpan
+        self, rows: npt.NDArray[np.int64], cpra: npt.NDArray[np.str_], zone: Zone, span: BlockSpan
     ) -> npt.NDArray[np.float64]:
-        """Each row's minor allele count, as the build's own MAC filter counts it: the store
-        records ALT's frequency over the chromosome's called copies (its genotypes are complete,
-        build-inputs §7), and `alleles.counts`, the owner of copies by zone, counts those copies
-        over the n samples and sexes the reader records for the chromosome (opengwasdb#538)."""
-        total = _copies(zone, held, f"{self._location}, block {span.name}")
-        alt = np.rint(frequency * total)
+        """Each row's minor allele count as the build's own MAC filter counted it
+        (`build.variant_set`): `alleles.counts` over the row's decoded calls on its chromosome's
+        samples, a one-copy sample's call counted once, with no frequency rounded to a count."""
+        if not len(rows):
+            return np.zeros(0, dtype=np.float64)
+        calls = self._reader.dosages(rows)
+        zones = np.full(len(rows), zone, dtype=np.int8)
+        alt, total = alleles.counts(
+            zones, calls, self._sexes_of(span.chrom, zone), cpra.tolist(),
+            f"{self._location}, block {span.name}",
+        )
         mac: npt.NDArray[np.float64] = np.minimum(alt, total - alt)
         return mac
+
+    def _sexes_of(self, chrom: str, zone: Zone) -> alleles.Sexes:
+        """The sexes of the samples `chrom` is read from, in its calls' order: the SEX the psams
+        of the filesets read for its mask give each of its IIDs (`alleles.sexes`), each needed
+        outside X's PARs, where a male holds one copy."""
+        if chrom not in self._sexes:
+            mask = self._reader.chromosome_samples(chrom).mask
+            psams = [
+                self._location / str(fileset["psam"]["path"])
+                for fileset in self._provenance["filesets"] if fileset.get("mask") == mask
+            ]
+            panel = str(self._provenance["panel"]["id"])
+            self._sexes[chrom] = alleles.sexes(psams, self._reader.chromosome_iids(chrom), panel)
+        sexes = self._sexes[chrom]
+        if zone is Zone.X_HEMIZYGOUS:
+            alleles.require_known(sexes, chrom, str(self._location))
+        return sexes
 
     def adjusted(self, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
         with self._reader.request():
             values: npt.NDArray[np.float64] = self._reader.adjusted_dosages(rows)
         return values
-
-
-def _copies(zone: Zone, held: Any, where: str) -> float:
-    """The allele copies `zone` holds over a chromosome's samples, from `alleles.counts` given
-    every copy ALT: twice n where diploid, a male's non-PAR X once, one per sample on Y and MT."""
-    n = int(held.n)
-    hemizygous = zone is Zone.X_HEMIZYGOUS
-    if hemizygous and (held.males is None or held.females is None):
-        raise InputError(f"{where}: the store records no sexes for non-PAR X, so no copies")
-    males = int(held.males) if hemizygous else 0
-    if hemizygous and males + int(held.females) != n:
-        raise InputError(f"{where}: its {n} samples are not its {males} males and its females")
-    sexes = alleles.Sexes(
-        tuple(f"s{i}" for i in range(n)), np.arange(n) < males, np.ones(n, dtype=np.bool_)
-    )
-    every = np.full((1, n), 2.0)
-    _alt, total = alleles.counts(np.array([zone], dtype=np.int8), every, sexes, ["copies"], where)
-    return float(total[0])
 
 
 @dataclass(frozen=True)
@@ -226,29 +245,38 @@ def generate_panel(
     stored_variance: float = fmt.STORED_VARIANCE,
 ) -> GeneratedPanel:
     """Write the panel for `ancestry` under `root` from `source`, one block per span, and return
-    its provenance and digest. `root/ancestry` must not exist; it appears whole or not at all."""
+    its provenance and digest. `root/ancestry` must not exist: it is built in a staged group of
+    this invocation's own and published whole, or not at all (`staged_named_group`)."""
     final = root / ancestry
     if final.exists():
         raise InputError(f"{final} exists: a panel is written once, never over another")
     root.mkdir(parents=True, exist_ok=True)
-    partial = root / f".{ancestry}.partial"
-    if partial.exists():
-        shutil.rmtree(partial)
+    try:
+        with staged_named_group(final) as work:
+            provenance = _write_panel(source, blocks, work, ancestry, stored_variance)
+    except DestinationExistsError as taken:
+        raise InputError(f"{final} exists: a panel is written once, never over another") from taken
+    return GeneratedPanel(root, ancestry, provenance, panel_digest(root, ancestry))
+
+
+def _write_panel(
+    source: LdSource, blocks: Iterable[BlockSpan], work: Path, ancestry: str,
+    stored_variance: float,
+) -> fmt.PanelProvenance:
+    """Every block's files and the provenance that records them, under `work`."""
     records: dict[str, fmt.BlockRecord] = {}
     empty: list[str] = []
     for span in blocks:
-        made = _generate_block(source, span, partial, stored_variance)
+        made = _generate_block(source, span, work, stored_variance)
         if made is None:
             empty.append(span.name)
         else:
             records[span.name] = made
     provenance = _provenance(source, ancestry, records, empty, stored_variance)
-    (partial / fmt.PROVENANCE_FILE).write_text(
+    (work / fmt.PROVENANCE_FILE).write_text(
         json.dumps({fmt.PROVENANCE_KEY: provenance}, indent=1, sort_keys=True) + "\n"
     )
-    os.replace(partial, final)
-    digest = PanelIdentity.read(PanelSource(str(root), ancestry)).digest
-    return GeneratedPanel(root, ancestry, provenance, digest)
+    return provenance
 
 
 def _generate_block(
@@ -258,13 +286,12 @@ def _generate_block(
     found = source.block_rows(span, zone)
     floor = max(fmt.MAC_MIN_HAPLOID if zone in HAPLOID_ZONES else fmt.MAC_MIN, found.source_floor)
     keep = found.mac >= floor
-    order = np.flatnonzero(keep)
-    order = order[np.lexsort((found.alt[order], found.ref[order], found.position[order]))]
+    order = np.flatnonzero(keep)  # the source's own order: a 0.4.0 Variant Table's
     if not len(order):
         return None
     values, vectors, rank = eigensystem(source.adjusted(found.rows[order]))
     k = min(components_for(values, stored_variance), vectors.shape[1])
-    write_block(
+    files = write_block(
         out, span, found.cpra[order], found.position[order], found.alt_frequency[order],
         values, vectors[:, :k],
     )
@@ -278,6 +305,7 @@ def _generate_block(
         "rank": rank,
         "components": int(k),
         "variance": float(values[:k].sum() / (values.sum() or 1.0)),
+        "files": files,
     }
 
 
@@ -305,28 +333,33 @@ def write_block(
     alt_frequency: npt.NDArray[np.float64],
     values: npt.NDArray[np.float64],
     vectors: npt.NDArray[np.float64],
-) -> None:
-    """One block's table and `.ldeig.npz` under `out/<chrom>/`, rows in the order given."""
+) -> dict[str, fmt.FileRecord]:
+    """One block's table and `.ldeig.npz` under `out/<chrom>/`, rows in the order given; and
+    each file's record, its size and SHA-256, by its path under `out`."""
     keys = [str(key) for key in cpra]
     if vectors.shape[0] != len(keys) or len(values) != len(keys):
         raise ValueError(f"block {span.name}: {len(keys)} rows but LD for {vectors.shape[0]}")
-    directory = out / span.chrom
-    directory.mkdir(parents=True, exist_ok=True)
-    stem = directory / f"{span.start}-{span.end}"
     lines = ["\t".join(fmt.TABLE_COLUMNS)]
     lines += [
         f"{key}\t{int(pos)}\t{float(eaf)!r}"
         for key, pos, eaf in zip(keys, position.tolist(), alt_frequency.tolist(), strict=True)
     ]
-    stem.with_suffix(".tsv").write_text("\n".join(lines) + "\n")
     sidecar = encode_alids(keys)
     arrays: dict[str, Any] = {"values": values, "vectors": vectors}
     arrays.update(zip(
         fmt.SIDECAR_ARRAYS, (sidecar.utf8, sidecar.offsets, sidecar.keys, sidecar.order),
         strict=True,
     ))
-    with stem.with_suffix(".ldeig.npz").open("wb") as handle:
-        np.savez(handle, **arrays)
+    archive = io.BytesIO()
+    np.savez(archive, **arrays)
+    (out / span.chrom).mkdir(parents=True, exist_ok=True)
+    contents = (("\n".join(lines) + "\n").encode(), archive.getvalue())
+    files: dict[str, fmt.FileRecord] = {}
+    for suffix, data in zip(fmt.BLOCK_FILES, contents, strict=True):
+        name = f"{span.name}{suffix}"
+        (out / name).write_bytes(data)
+        files[name] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    return files
 
 
 def _provenance(
