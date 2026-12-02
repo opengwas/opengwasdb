@@ -525,13 +525,13 @@ def _route_by_union(
     verdicts, lift_ranks, unplaced = None, None, NO_UNPLACED_ROUTES
     if cpra is not None:
         placed = _settled_naming(placed, cpra, ranks, union_pass.sources)
-        unplaced = _with_unplaced(placed, cpra)
+        if reference is not None:
+            _check_cpra_routes(reference, placed)
+        unplaced = _with_unplaced(placed, cpra, reference)
         verdicts = declaration_verdicts(
             cpra.declarations, placed.blocked, placed.reference_changed, unplaced
         )
         lift_ranks = _admitted_ranks(placed.lifted, ranks, verdicts)
-        if reference is not None:
-            _check_cpra_routes(reference, placed)
         names = RoutedNames({}, RsidConflicts(policy, None))
     else:
         names = union_names(
@@ -556,11 +556,17 @@ def _route_by_union(
     )
 
 
-def _with_unplaced(placed: UnionPlacement, cpra: CpraSettlement) -> UnplacedRoutes:
+def _with_unplaced(
+    placed: UnionPlacement, cpra: CpraSettlement, reference: VariantReference | None = None
+) -> UnplacedRoutes:
     """The routes of the rows a harmoniser placed nowhere (#542), settled now that
     ordinary routing is final, so none of them changes how another row is routed
     (`settle_unplaced`); the entries of their own are added to ``placed``'s settled
-    maps, in place. With declarations not noted from Pass 1 there are none."""
+    maps, in place. With declarations not noted from Pass 1 there are none.
+
+    An entry of their own that a version-2 ``reference`` routes otherwise is not added:
+    its rows are dropped as `hm_unplaced`, where an ordinary row's would refuse the build
+    (`_check_cpra_routes`), since such a row never decides whether a build succeeds."""
     noted = cpra.declarations
     if not isinstance(noted, SiteDeclarations) or not len(noted.unplaced):
         return NO_UNPLACED_ROUTES
@@ -568,9 +574,13 @@ def _with_unplaced(placed: UnionPlacement, cpra: CpraSettlement) -> UnplacedRout
     if not isinstance(effect_is_alt, dict):
         raise TypeError("a settled CPRA placement carries effect_is_alt as a dict")
 
+    blocked = {site for site, _declared in placed.blocked}
+
     def route_of(site: SourceKey) -> UnplacedRoute | None:
+        """The route every ordinary declaration of ``site`` takes, or None where any of
+        them is dropped (spec §4.0: `SettledSites.blocked`)."""
         formed = placed.lookup.get(site)
-        if formed is None:
+        if formed is None or site in blocked:
             return None
         return UnplacedRoute(formed, effect_is_alt[site], site in placed.reoriented)
 
@@ -578,6 +588,8 @@ def _with_unplaced(placed: UnionPlacement, cpra: CpraSettlement) -> UnplacedRout
         noted.unplaced, partial(_formed_unplaced, cpra.genome),
         (noted.sighted(), route_of), cpra.dbsnp,
     )
+    if reference is not None:
+        routes = routes.without(_frozen_otherwise(reference, routes))
     placed.lookup.update(routes.lookup)
     placed.reoriented.update(routes.flipped)
     effect_is_alt.update(routes.effect_is_alt)
@@ -625,21 +637,45 @@ def _check_cpra_routes(reference: VariantReference, placed: UnionPlacement) -> N
     which declarations admit it. Compare the admitted routes before Pass 2 uses them.
     Sites the reference never saw still use the common settlement for Hybrid Overflow.
     """
-    if not reference.explicit_source_keys:
-        return
     effect_is_alt = placed.effect_is_alt or {}
     for site, cpra in placed.lookup.items():
-        key = folded_site(site)
-        frozen = reference.source_lookup.get(key)
-        if frozen is None:
-            continue
+        frozen = _frozen_route(reference, site)
         flip = flipped_for_alt(effect_is_alt[site])
-        if (frozen, key in reference.reoriented) != (cpra, flip):
+        if frozen is not None and frozen != (cpra, flip):
             raise ValueError(
-                f"version-2 Variant Reference route for {raw_site_key(key)} disagrees "
-                f"with CPRA settlement: reference {frozen} (flip={key in reference.reoriented}), "
+                f"version-2 Variant Reference route for {raw_site_key(folded_site(site))} "
+                f"disagrees with CPRA settlement: reference {frozen[0]} (flip={frozen[1]}), "
                 f"settled {cpra} (flip={flip})"
             )
+
+
+def _frozen_route(reference: VariantReference, site: SourceKey) -> tuple[str, bool] | None:
+    """The CPRA and flip a version-2 ``reference`` freezes ``site``'s key to, or None
+    where it freezes none."""
+    if not reference.explicit_source_keys:
+        return None
+    key = folded_site(site)
+    frozen = reference.source_lookup.get(key)
+    return None if frozen is None else (frozen, key in reference.reoriented)
+
+
+def _frozen_otherwise(
+    reference: VariantReference, routes: UnplacedRoutes
+) -> list[SourceKey]:
+    """The sites of ``routes``' own entries that ``reference`` freezes to another CPRA or
+    flip (`_with_unplaced`), each logged."""
+    otherwise = [
+        site for site, cpra in routes.lookup.items()
+        if (frozen := _frozen_route(reference, site)) is not None
+        and frozen != (cpra, flipped_for_alt(routes.effect_is_alt[site]))
+    ]
+    if otherwise:
+        log.info(
+            "%d Routing Key(s) of rows a harmoniser placed nowhere are routed otherwise by "
+            "the version-2 Variant Reference; their rows are dropped as hm_unplaced (#542)",
+            len(otherwise),
+        )
+    return otherwise
 
 
 def _place_union_pass(

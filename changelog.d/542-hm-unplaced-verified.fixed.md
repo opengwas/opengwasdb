@@ -6,10 +6,14 @@
   `--dbsnp`) now reads such a row at that position and, once every other row is routed,
   forms its CPRA and keeps it where dbSNP names that CPRA and the row's own rsid, if it
   has one, is dbSNP's for it: the same rsid, one merged into it, or one its dispute
-  lists. Each row is judged on its own rsid, never another Analysis's, and such a row
-  never changes how any other row is routed: it takes no part in a lift, a lift
-  collision or the both-assembly drop, and it is dropped where another row's Routing
-  Key routes elsewhere. Every other such row is still dropped as `hm_unplaced`. The
+  lists. An rsid cell that names no rs identifier (`RS16`, a bare `16`) drops the row.
+  Each row is judged on its own rsid, never another Analysis's, and such a row never
+  changes another row's route, admission or value, nor whether the build succeeds: it
+  takes no part in a lift, a lift collision or the both-assembly drop; it is dropped
+  where an ordinary declaration of its Routing Key routes elsewhere or is dropped, where
+  a version-2 Variant Reference freezes its key otherwise, and where an ordinary row of
+  its own Analysis is placed at its CPRA. A source declared on another assembly drops
+  its own such rows. Every other such row is still dropped as `hm_unplaced`. The
   Admission record counts kept rows per Analysis as `hm_unplaced_verified`, which is
   part of rule set `admission/18`. A record part written before this change has no such
   count, and a summary is refused from it; a Hybrid checkpoint of format 10 is refused at

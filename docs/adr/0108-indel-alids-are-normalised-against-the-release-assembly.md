@@ -120,11 +120,15 @@ the 0.4.0 shakedown of OGS-00032 found 228 such rows on chr21–22, in two Analy
 one carrying an rsid. A 0.4.0 Dense or Hybrid build now reads such a row at its raw
 position and, once ordinary routing is final, settles the CPRA it forms as an
 undeclared site's, with the Byte Genome this ADR's §7 names, so it never changes how
-another row is routed (round-1 ruling on #542, 2 Dec 2026). It keeps the row only where
-dbSNP names that CPRA, no ordinary sighting of its Routing Key routes elsewhere, and the
-row's own rsid, if any, is dbSNP's for that CPRA (the rsid it names it by, one merged
-into that one, or one its dispute lists, ADR 0110); each row is judged on its own. The check is dbSNP's, not the genome's
-alone, because a GRCh37 SNV position lands on a GRCh38 base matching one of its alleles
+another row is routed (round-1 ruling on #542, 2 Dec 2026), nor another row's admission
+or value, nor whether the build succeeds (round-2 ruling): where there is doubt, the row
+is dropped. It keeps the row only where its source is on GRCh38, dbSNP names that CPRA,
+every ordinary declaration of its Routing Key routes there unblocked (or none sighted
+it), no version-2 Variant Reference freezes the key otherwise, no ordinary row of its
+own Analysis is placed at that CPRA, and the row's own rsid cell is empty or names an
+rsid dbSNP's for that CPRA (the rsid it names it by, one merged into that one, or one
+its dispute lists, ADR 0110); each row is judged on its own. The check is dbSNP's, not
+the genome's alone, because a GRCh37 SNV position lands on a GRCh38 base matching one of its alleles
 by chance often enough to be no evidence. Kept rows are counted `hm_unplaced_verified`
 in the Admission record; this is part of `admission/18` (ADR 0072's amendment of 2 Dec
 2026), and `manifest.lift_reference_changed`'s finding on an `admission/17` release says

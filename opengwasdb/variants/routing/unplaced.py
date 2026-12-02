@@ -11,27 +11,33 @@ build that names a dbSNP table reads such a row, flagged, at its raw position: a
 case-folded key Pass 2's route table finds every spelling of a row by, and never adds it
 to the site union: it takes no part in a lift, a lift collision, the both-assembly drop
 or settlement. Once those are final, `settle_unplaced` settles each key against the
-genome and dbSNP alone. A key routes its unplaced rows only where:
+genome and dbSNP alone. Only a GRCh38 source's such rows are read flagged: another's
+are dropped as `hm_unplaced` by its reader, each on its own, never vetoing another
+Analysis's row. A key routes its unplaced rows only where:
 
-- every unplaced sighting of it is a GRCh38 source's;
 - its raw position forms a CPRA, settled as an undeclared GRCh38 sighting is, and
   dbSNP names that CPRA; and
-- no ordinary sighting of the key is routed elsewhere or dropped. Where ordinary
-  sightings route it, to that CPRA with the same flip, the unplaced rows share their
-  entry; where none sighted it, the key gets an entry of its own, to that CPRA.
+- every ordinary declaration that sighted the key routes it, unblocked, to that CPRA
+  with the same flip, and the unplaced rows then share their entry; or none sighted it,
+  and the key gets an entry of its own, to that CPRA, unless a version-2 Variant
+  Reference freezes the key to another CPRA or flip (`route._with_unplaced`).
 
 A GRCh37 position that happens to fall on a GRCh38 base matching one allele is not
 enough on its own, since a quarter or more of SNVs would pass by chance; hence dbSNP.
 
 **Each row is judged on its own rsid** (`UnplacedRoutes.names`), never on another
 Analysis's, so what an Analysis keeps does not depend on the Analyses it is built with.
-A row that carries no rsid is kept. One that carries an rsid is kept only where it is
-dbSNP's for the key's CPRA: the rsid dbSNP names that CPRA by, an rsid dbSNP merged into
-that one, or one of the rsids `disputes.tsv.gz` lists at that CPRA, the one chosen there
-and those dropped there. The check is per CPRA, as ADR 0110 §1's rule is: whether a
-dropped rsid also names another CPRA is not asked. A key none of whose rows could be
-kept gets no entry, so no CPRA is added that would hold no row.
+A row that carries no rsid is kept. One whose rsid cell names no rs identifier dbSNP
+could hold (``RS16``, a bare ``16``) is dropped: such a cell is not an absent rsid. One
+that carries an rsid is kept only where it is dbSNP's for the key's CPRA: the rsid dbSNP
+names that CPRA by, an rsid dbSNP merged into that one, or one of the rsids
+`disputes.tsv.gz` lists at that CPRA, the one chosen there and those dropped there.
+The check is per CPRA, as ADR 0110 §1's rule is: whether a dropped rsid also names
+another CPRA is not asked. A key none of whose rows could be kept gets no entry, so no
+CPRA is added that would hold no row.
 
+Within an Analysis, a kept row at a CPRA where an ordinary row of that Analysis is
+placed is dropped too, before duplicates resolve (`table.RouteTable._match_unplaced`).
 A row that is not kept is dropped as `hm_unplaced`, as every such row was before.
 """
 
@@ -40,7 +46,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, TypeVar
 
 from opengwasdb.variants.dbsnp import DbsnpError, parse_rsid
 from opengwasdb.variants.routing.keys import SourceKey, folded_site, routing_key
@@ -60,6 +66,9 @@ __all__ = [
 
 log = logging.getLogger(__name__)
 
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+
 #: What an unplaced sighting that carried no rsid gathers (`union._gather_unplaced`).
 NO_RSID = ""
 
@@ -75,13 +84,11 @@ class UnplacedRoute(NamedTuple):
 
 @dataclass
 class _Sighted:
-    """One Routing Key's unplaced sightings: the key's folded spelling, the rsids they
-    carried (`NO_RSID` for one that carried none), and whether any was a source's not
-    on GRCh38."""
+    """One Routing Key's unplaced sightings: the key's folded spelling, and the rsids
+    they carried (`NO_RSID` for one that carried none)."""
 
     site: SourceKey
     rsids: set[str] = field(default_factory=set)
-    off_grch38: bool = False
 
 
 class UnplacedSightings:
@@ -92,13 +99,19 @@ class UnplacedSightings:
 
     def note(self, assembly: str, site: SourceKey, rsids: Collection[str]) -> None:
         """Note an unplaced sighting of ``site`` by a source of ``assembly``, and the rsids
-        its rows carried."""
+        its rows carried. Only a GRCh38 source's rows are read flagged
+        (`readers.registry.open_source`); another's are dropped as `hm_unplaced` by its
+        reader, each on its own, so a sighting from one is a reader's fault, refused."""
+        if assembly != "hg38":
+            raise ValueError(
+                f"{routing_key(site)}: a source declared {assembly!r} flagged a row its "
+                "harmoniser placed nowhere; only a GRCh38 source's are checked (#542)"
+            )
         key = routing_key(site)
         held = self._by_key.get(key)
         if held is None:
             held = self._by_key[key] = _Sighted(folded_site(site))
         held.rsids.update(rsids)
-        held.off_grch38 = held.off_grch38 or assembly != "hg38"
 
     def __len__(self) -> int:
         return len(self._by_key)
@@ -138,6 +151,25 @@ class UnplacedRoutes:
     def admits(self, site: SourceKey) -> bool:
         """Whether ``site``'s entry routes the unplaced rows of its key."""
         return site in self.lookup or site in self.shared
+
+    def without(self, sites: Collection[SourceKey]) -> UnplacedRoutes:
+        """These routes less the entries of their own at ``sites``, whose keys' rows are
+        then all dropped."""
+        if not sites:
+            return self
+        gone = set(sites)
+        return UnplacedRoutes(
+            lookup=_less(self.lookup, gone),
+            effect_is_alt=_less(self.effect_is_alt, gone),
+            flipped=self.flipped - gone,
+            shared=self.shared,
+            names=_less(self.names, {routing_key(site) for site in gone}),
+        )
+
+
+def _less(mapping: Mapping[_K, _V], gone: Collection[_K]) -> dict[_K, _V]:
+    """``mapping`` less the keys in ``gone``."""
+    return {key: value for key, value in mapping.items() if key not in gone}
 
 
 #: No unplaced row is routed: a routing with no unplaced sighting, or no dbSNP table.
@@ -180,13 +212,12 @@ def _formed(
     sightings: UnplacedSightings,
     form: Callable[[Collection[SourceKey]], Mapping[SourceKey, UnplacedRoute]],
 ) -> dict[str, _Candidate]:
-    """Each key every unplaced sighting of which is a GRCh38 source's, and whose folded
-    spelling forms a route."""
-    on_grch38 = {key: s for key, s in sightings.held().items() if not s.off_grch38}
-    formed = form([sighted.site for sighted in on_grch38.values()])
+    """Each key whose folded spelling forms a route."""
+    held = sightings.held()
+    formed = form([sighted.site for sighted in held.values()])
     return {
         key: _Candidate(sighted, formed[sighted.site])
-        for key, sighted in on_grch38.items()
+        for key, sighted in held.items()
         if sighted.site in formed
     }
 

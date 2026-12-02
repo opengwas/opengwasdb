@@ -267,7 +267,9 @@ def open_source(
 
     ``alignment`` is the Analysis's `AssemblyPlan`: one that requires a lift
     opens the reader lifted by its chain, as `resolve_reader`'s ``liftover``.
-    ``flag_unplaced`` is `resolve_reader`'s (#542).
+    ``flag_unplaced`` is `resolve_reader`'s (#542), for a GRCh38 source only: a
+    position its harmoniser could not place is checked against GRCh38, so another
+    source's such row is dropped as `hm_unplaced`, as it always was.
     """
     liftover = None
     if alignment is not None and alignment.requires_liftover:
@@ -282,7 +284,7 @@ def open_source(
         column_map=spec.column_map,
         liftover=liftover,
         probe_id=spec.probe_id,
-        flag_unplaced=flag_unplaced,
+        flag_unplaced=flag_unplaced and spec.assembly == "hg38",
     )
 
 

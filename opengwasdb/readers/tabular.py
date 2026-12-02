@@ -133,6 +133,7 @@ __all__ = [
     "stream_projected_variants",
     "stream_associations",
     "stream_variants",
+    "unplaced_rsid",
 ]
 
 
@@ -515,6 +516,22 @@ def _fallback_rsid(
     return ""
 
 
+def unplaced_rsid(cells: Iterable[str]) -> str:
+    """The rsid a row its harmoniser placed nowhere carries (#542): the first of its alias
+    ``cells`` that is not missing, normalised where it names an rs identifier
+    (`normalise_rsid`) and otherwise as written, or "" where every one is missing.
+
+    An ordinary row's cell that names no rs identifier names nothing (`_fallback_rsid`).
+    Such a row's cell is what it is judged on, so one that is there but cannot be read
+    (``RS16``, a bare ``16``) is kept, for Variant Routing to drop the row as
+    `hm_unplaced`, rather than read as absent."""
+    for cell in cells:
+        value = cell.strip()
+        if value not in MISSING_STATISTICS:
+            return normalise_rsid(value) or value
+    return ""
+
+
 def _header_cells(header_line: bytes) -> list[bytes]:
     """A header line's column names, unquoting a quoted header (issue #179)."""
     header = header_line.rstrip(b"\r\n").split(b"\t")
@@ -552,9 +569,16 @@ def _projected_variant(
     if unplaced and not projection.declaration.flags_unplaced:
         return ()
     try:
-        rsid = _fallback_rsid(
-            row, projection.first_alias, projection.second_alias, projection.alias_separator
-        )
+        if unplaced:
+            rsid = unplaced_rsid(
+                _alias_cell(row, index, projection.alias_separator)
+                for index in (projection.first_alias, projection.second_alias)
+            )
+        else:
+            rsid = _fallback_rsid(
+                row, projection.first_alias, projection.second_alias,
+                projection.alias_separator,
+            )
     except UnicodeDecodeError:
         return ()
     variant = project_source_variant(

@@ -597,24 +597,31 @@ one Admission reason the table gives (ADR 0072, rule set `admission/17`, and fro
   its rows in silence.
 - **A GWAS-SSF row its harmoniser placed nowhere** (#542, the owner's ruling of 1 Dec
   2026, part of rule set `admission/18`): a row whose `hm_code` is 14, 15 or 16 (§4.1)
-  is read at its main-column position, its *unplaced sighting*. It never changes how
-  another row is routed: it takes no part in the site union, so in no lift, lift
-  collision or both-assembly drop, and it is settled only once ordinary routing is
-  final, against the Byte Genome and the build's dbSNP table (`--dbsnp`, §2) alone. Its
-  Routing Key routes it only where every unplaced sighting of that key is a GRCh38
-  source's, the CPRA its position forms (settled as an undeclared sighting's) is one
-  dbSNP names, and no ordinary sighting of the key is routed elsewhere or dropped; where
-  ordinary sightings route the key to that same CPRA, with the same flip, the unplaced
-  rows share their entry. A GRCh37 position that lands on a GRCh38 base matching one
-  allele is not enough, since a quarter or more of SNVs would pass by chance. Each row
-  is then judged on its own rsid, never another Analysis's: one that carries none is
-  kept; one that carries an rsid is kept only where it is dbSNP's for that CPRA, which
-  is the rsid dbSNP names it by, an rsid dbSNP merged into that one, or one of the rsids
-  `disputes.tsv.gz` lists at that CPRA (chosen or dropped there; the check is per CPRA,
-  as ADR 0110 §1's rule is). Each kept row is counted `hm_unplaced_verified` (§4.1);
-  every other is dropped as `hm_unplaced`, as before. A kept row is otherwise any row:
-  Association Admission judges it, and it is signed for ALT (§5). A Ragged build still
-  drops every such row: its SSF Stores have no source in this layout.
+  of a GRCh38 source is read at its main-column position, its *unplaced sighting*; a
+  source on any other assembly drops its own such rows as `hm_unplaced`, as before. Such
+  a row never changes another row's route, admission or value, nor whether the build
+  succeeds; where there is doubt, it is dropped. It takes no part in the site union, so
+  in no lift, lift collision or both-assembly drop, and it is settled only once ordinary
+  routing is final, against the Byte Genome and the build's dbSNP table (`--dbsnp`, §2)
+  alone. Its Routing Key routes it only where the CPRA its position forms (settled as an
+  undeclared sighting's) is one dbSNP names, and either no ordinary sighting reached the
+  key, or every ordinary declaration that did routes it, none dropping it, to that same
+  CPRA with the same flip, and the unplaced rows share that entry. A key of their own
+  that a version-2 Variant Reference freezes to another CPRA or flip routes none of
+  them, where an ordinary row's would refuse the build. A GRCh37 position that lands on
+  a GRCh38 base matching one allele is not enough, since a quarter or more of SNVs would
+  pass by chance. Each row is then judged on its own rsid, never another Analysis's: one
+  whose rsid cell is empty is kept; one whose cell names no rs identifier dbSNP could
+  hold (`RS16`, a bare `16`) is dropped; one that carries an rsid is kept only where it
+  is dbSNP's for that CPRA, which is the rsid dbSNP names it by, an rsid dbSNP merged
+  into that one, or one of the rsids `disputes.tsv.gz` lists at that CPRA (chosen or
+  dropped there; the check is per CPRA, as ADR 0110 §1's rule is). Within an Analysis, a
+  row at a CPRA where an ordinary row of that Analysis is placed is dropped before
+  duplicates resolve, so it is never that row's duplicate; between two such rows the
+  duplicate rule is the usual one. Each kept row is counted `hm_unplaced_verified`
+  (§4.1); every other is dropped as `hm_unplaced`, as before. A kept row is otherwise
+  any row: Association Admission judges it, and it is signed for ALT (§5). A Ragged
+  build still drops every such row: its SSF Stores have no source in this layout.
 
 **Once per site, on the union.** A build settles REF once per distinct source site, on
 the union of sites it already forms (Pass 1's union, a Variant Reference's routing, a

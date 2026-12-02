@@ -128,6 +128,7 @@ from opengwasdb.readers.tabular import (
     stream_projected_metrics,
     stream_projected_variants,
     stream_variants,
+    unplaced_rsid,
 )
 from opengwasdb.stats import FrequencyTally
 from opengwasdb.store_reader.identity import normalise_allele, normalise_chromosome
@@ -223,6 +224,13 @@ def _rsid(rsid: str | None, variant_id: str | None) -> str:
         if value:
             return value
     return ""
+
+
+def _row_rsid(row: Mapping[str, str | None], *, unplaced: bool) -> str:
+    """The rsid a row carries: an ordinary row's `_rsid`, and a row its harmoniser placed
+    nowhere its own cell even where that names no rs identifier (`unplaced_rsid`, #542)."""
+    cells = (row.get("rsid"), row.get("variant_id"))
+    return unplaced_rsid(cell or "" for cell in cells) if unplaced else _rsid(*cells)
 
 
 class _Cells(Protocol):
@@ -368,6 +376,7 @@ def _tabular_row(
     beta, from_fallback = statistics.beta, statistics.effect_from_odds_ratio_fallback
     if infinite_effects:
         beta, from_fallback = _reported_effect(row, source, beta, from_fallback)
+    unplaced = declaration.flags_unplaced and declaration.unplaced_row(row)
     return _built_row(
         ori,
         (other_allele, effect_allele),
@@ -376,9 +385,8 @@ def _tabular_row(
         from_fallback,
         parse_af(row.get("effect_allele_frequency"), frequencies),
         _score(row, score_column),
-        _rsid(row.get("rsid"), row.get("variant_id")),
-        p_value, declaration.said_by_row(row),
-        declaration.flags_unplaced and declaration.unplaced_row(row),
+        _row_rsid(row, unplaced=unplaced),
+        p_value, declaration.said_by_row(row), unplaced,
     )
 
 
