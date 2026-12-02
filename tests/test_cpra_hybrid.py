@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
+from contextlib import closing
 from pathlib import Path
 from typing import BinaryIO
 
@@ -19,6 +20,7 @@ from opengwasdb.cli.main import app
 from opengwasdb.layouts.build_manifest import read_manifest
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid import build as hybrid
+from opengwasdb.store.open import open_store
 from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.variants.reference import (
     CPRA_MARKER,
@@ -143,6 +145,38 @@ def test_hybrid_cli_writes_both_axes_from_the_same_cpras(
     assert dropped(store) == _DROPS
     assert source_cpras(store) == {cpra: cpra for cpra in _PANEL | _OVERFLOW}
     _assert_panel_and_manifests(store, study[0])
+
+
+def test_an_rsid_indexed_at_the_root_but_off_the_dense_panel_is_answered_not_absent(
+    tmp_path: Path, study: tuple[Path, Path, Path, Path],
+) -> None:
+    """#544: `rs16` is dbSNP's at 1:100016:A:G, which only the Overflow holds here. The
+    Hybrid root indexes it, so the query answers it and reports no `rsid_absent`; an rsid it
+    does not index still does."""
+    genome, manifest, reference, _ = study
+    extra = write_vcf(tmp_path / "off-panel.vcf", [("1", 100_016, "A", "G", 0.3, 0.1, 0.4)])
+    wider = tmp_path / "wider.tsv"
+    wider.write_text(
+        manifest.read_text(encoding="utf-8") + _row("off", extra, _VCF), encoding="utf-8"
+    )
+    store = _build_hybrid(tmp_path, (genome, wider, reference, manifest))
+    runner = CliRunner()
+    assert "1:100016:A:G" in values(store), dropped(store)
+    # Off the panel: the Dense Component holds neither the CPRA nor the rsid, and the root
+    # indexes both.
+    with closing(open_store(store / "dense").variant_axis(aliases=False)) as dense_axis:
+        assert not len(dense_axis.resolve_identifiers(["1:100016:A:G"]).indices)
+        assert not len(dense_axis.resolve_identifiers(["rs16"]).indices)
+    with closing(open_store(store).variant_axis(aliases=False)) as root_axis:
+        assert len(root_axis.resolve_identifiers(["rs16"]).indices) == 1
+    for asked_as in ("rs16", "chr1:100016:a:g"):
+        asked = runner.invoke(app, ["query-phewas", str(store), asked_as, "--format", "json"])
+        assert asked.exit_code == 0, (asked_as, asked.stdout, asked.stderr)
+        assert asked.stderr == ""
+        assert [row["cpra"] for row in json.loads(asked.stdout)] == ["1:100016:A:G"]
+    missing = runner.invoke(app, ["query-phewas", str(store), "rs99999", "--format", "json"])
+    assert missing.exit_code == 1
+    assert json.loads(missing.stderr)["reason"] == "rsid_absent"
 
 
 def _build_subset(store: Path, name: str, path: Path, *flags: str) -> Result:
