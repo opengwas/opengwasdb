@@ -15,12 +15,14 @@ join of the Store's CPRAs to the panel's rows. With `min_cor` 0 every one of the
 unobserved rows, two flips and two indels among them, must be imputed by both, and the two
 completed Stores must hold the same z, SE and ALT frequency at each, value for value as stored:
 so the on-read path's keying and flips and the native panel's rows agree, and a fill
-both paths omit fails it.
+both paths omit fails it. The z and SE are also compared to 1e-9 as the imputer returns them, in
+float64, before the checkpoint encodes them: an encoding's rounding would hide a difference.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -179,20 +181,42 @@ def study(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
     return store
 
 
+Cells = dict[str, tuple[str, float, float, float, int]]
+#: Each fill's (z, SE) by CPRA, as the imputer returned them in float64, before the checkpoint
+#: encodes them.
+Fills = dict[str, tuple[float, float]]
+
+
 @pytest.fixture(scope="module")
 def completed(
     study: Path, panels: tuple[Path, Path], genome: Path,
     tmp_path_factory: pytest.TempPathFactory,
-) -> dict[str, dict[str, tuple[str, float, float, float, int]]]:
-    """Every cell of the study completed against each panel, by CPRA."""
+) -> dict[str, tuple[Cells, Fills]]:
+    """Every cell of the study completed against each panel, by CPRA, and every fill as the
+    imputer returned it (Dense's `run_block`, on one worker, so in this process)."""
+    from opengwasdb.layouts.dense import complete
+
     tmp = tmp_path_factory.mktemp("completed")
     out = {}
     for name, table in zip(("native", "on-read"), panels, strict=True):
+        fills: Fills = {}
+        run = complete.run_block
+
+        def kept(*args: Any, _fills: Fills = fills, _run: Any = run, **kwargs: Any) -> Any:
+            result = _run(*args, **kwargs)
+            for fill in [] if result is None else result.fills.tolist():
+                local, _analysis, z, se = fill
+                _fills[result.alids[local]] = (z, se)
+            return result
+
         dest = tmp / f"{name}.opengwasdb"
-        _complete(
-            study, dest, table.parents[2], genome, options=CompletionOptions(min_cor=0.0)
-        )
-        out[name] = _cells(dest)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(complete, "run_block", kept)
+            _complete(
+                study, dest, table.parents[2], genome,
+                options=CompletionOptions(min_cor=0.0, n_workers=1),
+            )
+        out[name] = (_cells(dest), fills)
     return out
 
 
@@ -222,15 +246,21 @@ def test_the_study_observes_every_row_but_the_eight(study: Path) -> None:
 
 
 def test_the_native_panel_and_the_on_read_path_impute_the_same_z(
-    completed: dict[str, dict[str, tuple[str, float, float, float, int]]],
+    completed: dict[str, tuple[Cells, Fills]],
 ) -> None:
+    """The same z and SE to 1e-9 as the imputer returns them, before the checkpoint encodes
+    them (ADR 0114), and the same value as each Store holds them."""
     unobserved = {cpras()[row] for row in UNOBSERVED}
+    for name, (_cells_of, fills) in completed.items():
+        assert set(fills) == unobserved, name
+    native, on_read = completed["native"][1], completed["on-read"][1]
+    for key, (z, se) in on_read.items():
+        assert native[key] == pytest.approx((z, se), rel=0, abs=1e-9), key
+    assert max(abs(z) for z, _se in native.values()) > 0.5
     imputed = {
         name: {key: cell for key, cell in cells.items() if cell[4]}
-        for name, cells in completed.items()
+        for name, (cells, _fills) in completed.items()
     }
-    assert set(imputed["native"]) == unobserved
-    assert set(imputed["on-read"]) == unobserved
+    assert set(imputed["native"]) == set(imputed["on-read"]) == unobserved
     for key, cell in imputed["on-read"].items():
         assert imputed["native"][key] == cell, key
-    assert max(abs(cell[1]) for cell in imputed["native"].values()) > 0.5
