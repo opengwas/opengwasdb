@@ -49,6 +49,7 @@ from opengwasdb.clumps import (
     close_haploid_ld_stores,
     close_ld_stores,
     compute_clumps,
+    held_haploid,
     open_all_haploid_ld_stores,
     open_ld_stores,
     read_clumps,
@@ -656,6 +657,12 @@ def _reclump_opened(
     haploid = _open_given_haploid(target, view, opened, problems)
     if haploid is None:
         return _Reclump(problems, None, [], seed)
+    # An LD Store holding Y or MT under its own mask lends it to every ancestry it is given for
+    # (#538); the re-clump uses it only where the Clumps record a store of that chromosome, as
+    # the step that wrote them did.
+    haploid = {name: {a: m for a, m in stores.items()
+                      if m.owns_store or a in view.haploid_entries[name]}
+               for name, stores in haploid.items()}
     try:
         problems += _provenance_problems(opened, view.entries)
         for h in HAPLOID:
@@ -715,8 +722,10 @@ def _haploid_given_problems(
     absent)."""
     option, key, noun = haploid.option, haploid.key, haploid.named
     unrecorded = [f"{option} {a} has no {key} entry to check" for a in given if a not in recorded]
+    # An LD Store holding the chromosome under its own mask is its own store of it (#538).
     ungiven = [f"{key} records {noun} for {a}, and no {option} {a} was given, so its Analyses "
-               "are not re-clumped" for a in opened if a in recorded and a not in given]
+               "are not re-clumped" for a, mapped in opened.items()
+               if a in recorded and a not in given and held_haploid(haploid, mapped) is None]
     return unrecorded + ungiven
 
 

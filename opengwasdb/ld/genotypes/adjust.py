@@ -45,6 +45,40 @@ def covariates(
     return Covariates(list(names), basis)
 
 
+#: A restricted basis is of full rank when its centred, column-scaled PCs' smallest singular value
+#: is more than this share of their largest, and each PC's spread over the samples is more than
+#: float rounding of its size could make (`dependent_pcs`). sqrt(FLAT): a direction resolved to
+#: one part in a million, as FLAT judges a residual's squared length to one in 10¹².
+RESOLVED: Final = 1e-6
+
+
+def dependent_pcs(names: list[str], values: npt.NDArray[np.float64]) -> list[str]:
+    """The PCs `names` whose `values` (samples, k) leave the intercept and the PCs short of full
+    rank over these samples, or none (#538, ADR 0113 decision 4).
+
+    Judged on the PCs centred (the intercept's direction taken out) and each scaled to unit
+    length, so a PC is judged by its spread over the samples, not by its distance from zero: one
+    varying by 1e-7 around 0.25 is a direction of its own. A PC is dependent if its spread is
+    within rounding of a constant (at most `RESOLVED`⁻¹ ulps of its size), or if it lies in a
+    direction the scaled PCs' smallest singular values (at most `RESOLVED` of the largest) leave
+    unresolved; those PCs are named, in order."""
+    centred = values - values.mean(axis=0)
+    spread = np.sqrt(np.einsum("ij,ij->j", centred, centred))
+    size = np.sqrt(np.einsum("ij,ij->j", values, values))
+    flat = spread <= np.finfo(np.float64).eps / RESOLVED * size
+    found = set(np.flatnonzero(flat).tolist())
+    live = np.flatnonzero(~flat)
+    if len(live):
+        # The reduced SVD, so no n × n U is formed; with fewer samples than PCs, the full one
+        # (its U at most k × k), whose directions past the singular values are null.
+        scaled = centred[:, live] / spread[live]
+        _, s, vt = np.linalg.svd(scaled, full_matrices=len(scaled) < len(live))
+        s = np.concatenate([s, np.zeros(len(live) - len(s))])
+        null = vt[s <= RESOLVED * s[0]]
+        found |= {int(live[j]) for j in np.flatnonzero((np.abs(null) > RESOLVED).any(axis=0))}
+    return [names[j] for j in sorted(found)]
+
+
 def residuals(
     dosages: npt.NDArray[np.float64], covariates: Covariates
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.bool_]]:

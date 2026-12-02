@@ -14,6 +14,7 @@ import importlib.metadata
 import json
 import resource
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, cast
@@ -158,6 +159,24 @@ def ploidy_record(
     return record
 
 
+def require_recorded(held: Mapping[Path, frozenset[str]], kept: list[str], panel: str) -> None:
+    """Refuse a Genotype Store build that reads an X, Y or MT fileset but keeps no X, Y or MT row
+    (an LD Store build does not call it): such a Store records no ploidy (ld-store §7), so the
+    fileset's conversion would reach no record while the Store pinned the fileset, and validation
+    could not tell it from one never converted (review 538c). `held` is each fileset's chromosomes,
+    filtered out or not; `kept` those built."""
+    if any(c in NON_AUTOSOMES for c in kept):
+        return
+    for pgen, names in held.items():
+        mine = [c for c in NON_AUTOSOMES if c in names]
+        if mine:
+            raise InputError(
+                f"panel {panel}: {pgen.name} holds {', '.join(mine)}, and no variant of it "
+                "survived the filters, nor any other X, Y or MT: the Store would record no "
+                "ploidy, and so not the fileset's conversion; build without it"
+            )
+
+
 def conversion_record(pgen: Path) -> Path:
     """Where a Y or MT conversion records itself beside its fileset (`haploid.convert`)."""
     return pgen.with_suffix(CONVERSION_SUFFIX)
@@ -171,7 +190,7 @@ def x_drops_record(pgen: Path) -> Path:
 def conversions(
     pgens: list[Path],
     held: dict[Path, frozenset[str]],
-    samples_sha256: str,
+    samples_sha256: Mapping[Path, str],
     panel: str,
 ) -> dict[str, Conversion | XDrops]:
     """Each fileset's conversion record, by the pgen's name, for those that have one: a Y or MT
@@ -180,7 +199,9 @@ def conversions(
     its record is refused: it was made some other way than by the owner's rule (for X, before its
     drops were recorded), and its drops would reach no record, not even as zero. One holding X
     with Y or MT is refused, since one name could not carry both records. A fileset converted for
-    other samples than the build keeps is refused: its drops were counted over them."""
+    other samples than the build reads it for (`samples_sha256`, by pgen: the build's keep, or
+    the fileset's sample mask in a one-Store build, #538) is refused: its drops were counted over
+    them."""
     found: dict[str, Conversion | XDrops] = {}
     for pgen in pgens:
         mine = held.get(pgen, frozenset())
@@ -190,18 +211,28 @@ def conversions(
                 "its own, so that each has its record (ADR 0109)"
             )
         if "X" in mine:
-            found[pgen.name] = _x_drops(pgen, samples_sha256, panel)
+            found[pgen.name] = _x_drops(pgen, samples_sha256[pgen], panel)
             continue
-        path = conversion_record(pgen)
-        if not path.is_file():
-            _refuse_unconverted(pgen, path, bool(mine & set(RECORDED)), panel)
+        made = conversion_of(pgen, panel)
+        if made is None:
+            _refuse_unconverted(pgen, conversion_record(pgen), bool(mine & set(RECORDED)), panel)
             continue
-        made = json.loads(path.read_text()).get(CONVERSION_KEY)
-        if not isinstance(made, dict) or set(made) != Conversion.__required_keys__:
-            raise InputError(f"panel {panel}: {path.name} holds no conversion record")
-        _refuse_other_samples(pgen, made, samples_sha256, panel)
-        found[pgen.name] = cast(Conversion, made)
+        _refuse_other_samples(pgen, cast(dict[str, object], made), samples_sha256[pgen], panel)
+        found[pgen.name] = made
     return found
+
+
+def conversion_of(pgen: Path, panel: str) -> Conversion | None:
+    """The conversion record beside `pgen` (its `provenance` key), or None where there is none;
+    one that is there but not a whole record is refused, naming it. The one reader of it: a
+    build's plan takes a Y or MT fileset's sample mask from it, and provenance its counts."""
+    path = conversion_record(pgen)
+    if not path.is_file():
+        return None
+    made = json.loads(path.read_text()).get(CONVERSION_KEY)
+    if not isinstance(made, dict) or set(made) != Conversion.__required_keys__:
+        raise InputError(f"panel {panel}: {path.name} holds no conversion record")
+    return cast(Conversion, made)
 
 
 def _refuse_other_samples(

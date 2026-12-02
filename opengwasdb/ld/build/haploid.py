@@ -171,11 +171,6 @@ def _within(rows: npt.NDArray[np.bool_], values: npt.NDArray[np.bool_]) -> npt.N
     return out
 
 
-def _subset(sexes: alleles.Sexes, keep: npt.NDArray[np.bool_]) -> alleles.Sexes:
-    iids = tuple(iid for iid, k in zip(sexes.iids, keep, strict=True) if k)
-    return alleles.Sexes(iids, sexes.male[keep], sexes.known[keep])
-
-
 def _complete(
     calls: _Calls, chromosome: str, sites: npt.NDArray[np.bool_], sexes: alleles.Sexes, panel: str
 ) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.bool_]]:
@@ -200,7 +195,7 @@ def _y_cuts(calls: _Calls, sexes: alleles.Sexes, panel: str) -> _Cuts:
     site_cut = _within(universe, cut)
     sites = universe & ~site_cut
     male_cut = _over(missing[~cut].sum(axis=0), int((~cut).sum()), _MALE_MISSING_MAX)
-    incomplete, below = _complete(calls, "Y", sites, _subset(sexes, ~male_cut), panel)
+    incomplete, below = _complete(calls, "Y", sites, sexes.subset(~male_cut), panel)
     return _Cuts(passing, universe, site_cut, male_cut, incomplete, below)
 
 
