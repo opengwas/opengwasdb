@@ -32,8 +32,7 @@ from opengwasdb.admission.membership import (
     AdmissionMembershipError,
     read_membership_counts,
 )
-from opengwasdb.admission.record import READABLE_ADMISSION_RULES
-from opengwasdb.admission.rules import Reason
+from opengwasdb.admission.record import RULE_SET_REASONS
 from opengwasdb.model.manifest import ADMISSION_COUNTS_SHA256
 from opengwasdb.store.open import RSID_ALIAS_FILES, RSID_INDEX_FILES
 from opengwasdb.store_reader import format as reader_format
@@ -57,7 +56,8 @@ _DBSNP_COUNTS = getattr(reader_format, "dbsnp_counts", None)
 #: The rule sets this validator implements, and the reasons each holds. A rule set it does
 #: not know is refused, since it cannot say which reasons that set holds (spec §20.0a).
 ADMISSION_RULE_SETS: Final[Mapping[str, frozenset[str]]] = {
-    rules: frozenset(reason.value for reason in Reason) for rules in READABLE_ADMISSION_RULES
+    rules: frozenset(reason.value for reason in reasons)
+    for rules, reasons in RULE_SET_REASONS.items()
 }
 _FIRST_RULE_SET: Final = 17
 #: The first rule set that keeps a lifted SNV whose GRCh38 REF is its source's other

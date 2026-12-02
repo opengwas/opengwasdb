@@ -281,7 +281,18 @@ def _rules_old(manifest: dict[str, Any]) -> None:
 
 def _rules_17(manifest: dict[str, Any]) -> None:
     # A rule set the validator knows, but one that dropped lifted SNVs whose GRCh38 REF is
-    # the source's other allele (#540).
+    # the source's other allele (#540). It never had #543's reason, so it counts none.
+    manifest["provenance"]["admission"]["rules"] = "admission/17"
+    del manifest["provenance"]["admission"]["dropped"]["lift_rsid_disagrees"]
+
+
+def _lift_rsid_count_missing(manifest: dict[str, Any]) -> None:
+    # An `admission/18` release built before #543 counted no lift_rsid_disagrees.
+    del manifest["provenance"]["admission"]["dropped"]["lift_rsid_disagrees"]
+
+
+def _rules_17_counting_lift_rsid(manifest: dict[str, Any]) -> None:
+    # `admission/17` has no lift_rsid_disagrees: a count of it is not that rule set's.
     manifest["provenance"]["admission"]["rules"] = "admission/17"
 
 
@@ -356,6 +367,7 @@ MANIFEST_FAULTS = [
         _reason_negative,
         "provenance.admission.dropped must be an object of reasons to JSON integers of at least 0",
     ),
+    ("manifest.cpra_admission", _lift_rsid_count_missing, "has no key 'lift_rsid_disagrees'"),
     ("manifest.cpra_admission", _rules_old, "a rule set before admission/17"),
     ("manifest.cpra_admission", _rules_unknown, "a rule set this validator does not know"),
     ("manifest.dbsnp", _dbsnp_absent, "declares no provenance.dbsnp"),
@@ -407,8 +419,13 @@ def _rules_17_and_a_reason_missing(manifest: dict[str, Any]) -> None:
             _rules_17_and_a_reason_missing,
             {"manifest.cpra_admission", "manifest.lift_reference_changed"},
         ),
+        # #543's count is not one admission/17 has.
+        (
+            _rules_17_counting_lift_rsid,
+            {"manifest.cpra_admission", "manifest.lift_reference_changed"},
+        ),
     ],
-    ids=["alone", "beside-a-missing-reason"],
+    ids=["alone", "beside-a-missing-reason", "counting-lift-rsid"],
 )
 def test_a_release_built_under_admission_17_is_found_to_need_a_rebuild(
     release: Path, genome: Path, change: Callable[[dict[str, Any]], None], failing: set[str]
@@ -420,6 +437,11 @@ def test_a_release_built_under_admission_17_is_found_to_need_a_rebuild(
     assert _read_manifest(release)["provenance"]["admission"]["rules"] == "admission/17"
     result = judge(release, genome)
     assert result.failed() == failing
+    if change is _rules_17_counting_lift_rsid:
+        assert any(
+            "has the key 'lift_rsid_disagrees'" in message
+            for message in messages(result, "manifest.cpra_admission")
+        ), messages(result, "manifest.cpra_admission")
     [message] = messages(result, "manifest.lift_reference_changed")
     assert message.startswith(
         "provenance.admission.rules is 'admission/17': this release was built before lifted "
@@ -1275,15 +1297,46 @@ def test_a_consistent_admission_17_hybrid_fails_only_the_rebuild_rule(cpra_hybri
     data = json.loads(counts.read_bytes())
     assert data["rules"] == "admission/18", "fixture: the writer's own rule set"
     data["rules"] = "admission/17"
+    # admission/17 never counted #543's reason: the writer leaves a zero count out of the
+    # rows, and the manifests' totals below drop its key.
+    assert all("lift_rsid_disagrees" not in row for row in data["analyses"].values())
     content = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
     counts.write_bytes(content)
     for path in (cpra_hybrid, cpra_hybrid / "dense"):
         manifest = _read_manifest(path)
         manifest["provenance"]["admission"]["rules"] = "admission/17"
+        del manifest["provenance"]["admission"]["dropped"]["lift_rsid_disagrees"]
         manifest["provenance"][ADMISSION_COUNTS_SHA256] = hashlib.sha256(content).hexdigest()
         _write_manifest(path, manifest)
     result = validate_store(cpra_hybrid)
     assert result.failed() == {"manifest.lift_reference_changed"}, result.errors
+
+
+def test_an_admission_18_hybrid_counting_no_lift_rsid_disagrees_is_refused(
+    cpra_hybrid: Path,
+) -> None:
+    """#543: an `admission/18` Hybrid whose totals lack `lift_rsid_disagrees` was built
+    before lifted sites were checked against dbSNP's placements: the membership read
+    refuses it, and the Admission rule names the missing count."""
+    for path in (cpra_hybrid, cpra_hybrid / "dense"):
+        manifest = _read_manifest(path)
+        admission = manifest["provenance"]["admission"]
+        assert admission["rules"] == "admission/18", "fixture: the writer's own rule set"
+        del admission["dropped"]["lift_rsid_disagrees"]
+        _write_manifest(path, manifest)
+    from opengwasdb.admission.membership import AdmissionMembershipError, read_membership_counts
+    from opengwasdb.store.open import open_store
+
+    ids = list(json.loads((cpra_hybrid / ADMISSION_COUNTS_FILE).read_bytes())["analyses"])
+    with pytest.raises(AdmissionMembershipError, match="do not cover the reasons of admission/18"):
+        read_membership_counts(open_store(cpra_hybrid, refuse_declarations=False), ids)
+    result = validate_store(cpra_hybrid)
+    # The membership rule runs behind the Admission rule, which names the missing count.
+    assert "manifest.cpra_admission" in result.failed(), result.errors
+    assert any(
+        "has no key 'lift_rsid_disagrees'" in message
+        for message in messages(result, "manifest.cpra_admission")
+    ), messages(result, "manifest.cpra_admission")
 
 
 def test_a_cpra_hybrid_checks_dense_grid_rows_with_a_malformed_shared_rsid_index(

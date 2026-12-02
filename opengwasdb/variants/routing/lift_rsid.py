@@ -1,0 +1,124 @@
+"""A lifted site whose source rsid dbSNP places far from where the lift put it (#543).
+
+Spec §4.0. The chain and dbSNP's own remapping sometimes disagree: a GRCh37 row lifted to
+GRCh38 lands at one place, while dbSNP 157 places the rsid its source carries somewhere
+else. Of a 78-row sample of such rows checked against NCBI, half were a wrong lift and a
+tenth a segmental duplication, so the lifted statistics may sit at the wrong locus. The
+owner's ruling of 2 Dec 2026: a lifted row whose source rsid dbSNP places
+`LIFT_RSID_DISAGREES_BP` or more from its lifted GRCh38 position, or only on another
+chromosome, is dropped and counted `lift_rsid_disagrees`.
+
+"Places" is `DbsnpRsids.placements`: the rsid's own CPRAs in the table, those a dispute
+lists it at, and, for a merged-away rsid, its current rsid's. The nearest placement
+decides. Nothing else drops a row:
+
+- an rsid dbSNP places nowhere (not held, or merged into one that names nothing);
+- no rsid, or a cell that names no rs identifier dbSNP could hold (`rsid_number`);
+- an rsid placed at the lifted position itself, with other alleles (the owner: leave
+  them; #540's settlement handles their alleles), or anywhere nearer than the threshold.
+
+Only a lifted site is asked: a GRCh38 source's row never is. A build with no dbSNP
+table has no check, and keeps every lifted row as before.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Final, NamedTuple
+
+import numpy as np
+import numpy.typing as npt
+
+from opengwasdb.variants.routing.unplaced import rsid_number
+
+if TYPE_CHECKING:
+    from opengwasdb.variants.dbsnp import DbsnpRsids, Placement
+    from opengwasdb.variants.dbsnp_build import BuildDbsnp
+    from opengwasdb.variants.routing.keys import SourceKey
+
+__all__ = [
+    "LIFT_RSID_DISAGREES_BP", "LiftRsidCheck", "SiteRsids", "lift_rsid_check", "log_disagreeing",
+]
+
+log = logging.getLogger(__name__)
+
+#: The distance, in bases, from which a lifted row's source rsid placed by dbSNP on the
+#: same chromosome drops it (the owner's ruling of 2 Dec 2026, #543). Below it the
+#: measured differences look like local lift or position noise, and are kept.
+LIFT_RSID_DISAGREES_BP: Final = 100_000
+
+
+class LiftRsidCheck:
+    """One build's check of its lifted sites' rsids against its dbSNP table. It remembers
+    each rsid's placements once read, so a build asking batch by batch reads the table
+    once for each rsid it has not asked about."""
+
+    def __init__(self, dbsnp: DbsnpRsids) -> None:
+        self.dbsnp = dbsnp
+        self._known: dict[int, frozenset[Placement]] = {}
+
+    def disagreeing(self, cpras: Sequence[str], rsids: Sequence[str]) -> npt.NDArray[np.bool_]:
+        """For each lifted site, its CPRA (``cpras[i]``, where the lift put it) and the rsid
+        its source carries (``rsids[i]``, ``""`` for none): whether dbSNP places that rsid
+        `LIFT_RSID_DISAGREES_BP` or more away, or only on another chromosome (module
+        docstring). An rsid dbSNP names that CPRA by, merged into that one, or lists there
+        is placed at it, so it is found by one join on the CPRA; only the rest are looked
+        for across the table."""
+        if len(cpras) != len(rsids):
+            raise ValueError("each lifted CPRA needs the rsid its source carries, or none")
+        out = np.zeros(len(cpras), dtype=bool)
+        asked = [(i, number) for i, rsid in enumerate(rsids)
+                 if (number := rsid_number(rsid)) is not None]
+        if not asked:
+            return out
+        rows = np.array([i for i, _ in asked], dtype=np.intp)
+        numbers = [number for _, number in asked]
+        away = ~self._placed_at([cpras[i] for i in rows.tolist()], numbers)
+        far = rows[away]
+        if len(far):
+            labels, positions = zip(*(cpras[i].split(":")[:2] for i in far.tolist()), strict=True)
+            near = self.dbsnp.nearest_placements(
+                [numbers[k] for k in np.flatnonzero(away).tolist()],
+                labels, [int(position) for position in positions], known=self._known,
+            )
+            out[far] = near.held & ((near.distance < 0) | (near.distance >= LIFT_RSID_DISAGREES_BP))
+        return out
+
+    def _placed_at(self, cpras: list[str], numbers: list[int]) -> npt.NDArray[np.bool_]:
+        """Whether dbSNP places each rsid at its own CPRA: names the CPRA by it, by the rsid
+        it was merged into, or lists either there (ADR 0110 §1)."""
+        found = self.dbsnp.lookup(cpras)
+        merged = self.dbsnp.merged_into(numbers)
+        out = np.zeros(len(cpras), dtype=bool)
+        columns = (found.named.tolist(), found.rsid.tolist(), found.disputed.tolist())
+        for i, (cpra, number, (named, chosen, disputed)) in enumerate(
+            zip(cpras, numbers, zip(*columns, strict=True), strict=True)
+        ):
+            ours = {number, merged.get(number, number)}
+            listed = self.dbsnp.listed_at(cpra) if disputed else frozenset()
+            out[i] = (bool(named) and chosen in ours) or bool(ours & listed)
+        return out
+
+
+def lift_rsid_check(dbsnp: BuildDbsnp | None) -> LiftRsidCheck | None:
+    """A Ragged build's check, from the dbSNP table it names; None where it names none."""
+    return None if dbsnp is None else LiftRsidCheck(dbsnp.table)
+
+
+class SiteRsids(NamedTuple):
+    """What a routing that settles sites, not rows, asks the check with: the check, and the
+    rsid each lifted site's sources named it by (``""`` where none did)."""
+
+    check: LiftRsidCheck
+    rsid_of: Callable[[SourceKey], str]
+
+
+def log_disagreeing(where: str, n_sites: int) -> None:
+    """Say how many lifted sites the check dropped, where any were."""
+    if n_sites:
+        log.info(
+            "%s: %d lifted site(s) carry a source rsid dbSNP places %d bp or more away, or "
+            "only on another chromosome: dropped as lift_rsid_disagrees (#543)",
+            where, n_sites, LIFT_RSID_DISAGREES_BP,
+        )

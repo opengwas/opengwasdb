@@ -118,6 +118,7 @@ from opengwasdb.variants.routing.lift import (
     drop_lift_collisions,
     split_lifted,
 )
+from opengwasdb.variants.routing.lift_rsid import lift_rsid_check
 from opengwasdb.variants.routing.route import source_locus, target_cpra
 
 log = logging.getLogger(__name__)
@@ -264,7 +265,9 @@ def _build_besd_release(
         variant_reference=request.variant_reference,
         keep_snp_ids=request.sample_size_table is not None,
         frequencies=load_besd_source(prefix) if request.store_esi_eaf else None,
-        settlement=None if request.cpra is None else HeldSettlement(request.cpra.genome),
+        settlement=None if request.cpra is None else HeldSettlement(
+            request.cpra.genome, lift_rsid_check(request.dbsnp)
+        ),
     )
     # Checked before anything is written: a build that is going to fail on a
     # flipped `.esi` fails before it spends the ingest (issue #115).
@@ -1036,6 +1039,11 @@ def _cpra_candidates(
     one orientation rule; its `.esi` frequency follows it (`_axis_frequencies`). No
     source's rsid is kept (#524)."""
     settled = _settled_entries(candidate, settlement, lifted=lifted)
+    if lifted and settlement.lift_rsids is not None:
+        # Each ESI row is judged on its own SNP ID, which names no rsid where it is none (#543).
+        settled = settled.without_disagreeing(
+            settlement.lift_rsids, [entry[4] or "" for entry in candidate]
+        )
     from_site = _lifted_from(snps) if lifted else None
     out = _CpraCandidates([], {}, {})
     for entry, cpra, reason, is_alt in zip(

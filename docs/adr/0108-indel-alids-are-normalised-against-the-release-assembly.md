@@ -134,6 +134,20 @@ in the Admission record; this is part of `admission/18` (ADR 0072's amendment of
 2026), and `manifest.lift_reference_changed`'s finding on an `admission/17` release says
 so. A Ragged build, which settles no site, still drops them all. Spec §4.0, §4.1.
 
+*Clarification, 2 Dec 2026 (the owner's ruling on #543, epic #367 D6).* A lifted site is
+projected by the chain alone, and the chain and dbSNP's own remapping sometimes
+disagree: of a 78-row sample of lifted rows whose source rsid dbSNP 157 places elsewhere,
+checked against NCBI, half were a wrong lift and a tenth a segmental duplication. So once
+a lifted site's CPRA is settled, a 0.4.0 build looks its source rsid up in its dbSNP
+table and drops the site as `lift_rsid_disagrees` where the nearest place dbSNP gives
+that rsid (its own CPRAs, those a dispute lists it at, and its current rsid's if it was
+merged away, ADR 0110) is 100,000 bp or more away, or only on another chromosome. An
+rsid dbSNP does not place, no rsid, an rsid placed at the site's own position with other
+alleles, and anything nearer are kept; a GRCh38 source is never asked. A Dense or Hybrid
+build asks once per site, with the first rsid its sources name it by; a Ragged build
+asks per row. This is part of `admission/18` (ADR 0072's amendment of 2 Dec 2026).
+Spec §4.0.
+
 In this ADR, **ALID** names today's key, `chr:pos:A1:A2` (SNVs alphabetical, indels
 reference-first since 0.2.2), and **CPRA** the 0.4.0 key.
 

@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from ogquery.cpra_query import RsidAliasWarning
+from ogquery.genome import ByteGenome
 from ogquery.release import open_release
 
 from opengwasdb.admission.record import admission_record_for
@@ -21,8 +22,10 @@ from tests.admission_helpers import lift_collision_ledger
 from tests.besd_fixtures import write_besd_sparse_3f, write_epi, write_esi
 from tests.cpra_stores import assert_values, dropped, manifest_drops, source_cpras, values
 from tests.dbsnp_writer_fixtures import (
+    LIFT_RSID_CASES,
     assert_named_axis_validates,
     dbsnp_writer_table,
+    lift_rsid_dbsnp,
     run_ragged_writer,
 )
 from tests.dbsnp_writer_fixtures import genome as genome
@@ -47,11 +50,14 @@ _GRCH38 = [
 _HG19 = [(("3", 100_009, "A", "G", "0.5"), (0.3, 0.1))]
 
 
-def _file_set(directory: Path, rows: list) -> Path:
+def _file_set(directory: Path, rows: list, ids: list[str] | None = None) -> Path:
+    """A BESD file set of one probe, ``p1``, at ``rows``: ESI row ``i`` named ``ids[i]``,
+    else ``rs{i + 1}``."""
     directory.mkdir()
+    names = ids or [f"rs{i}" for i in range(1, len(rows) + 1)]
     write_esi(directory / "test.esi", [
-        {"chr": c, "snp_id": f"rs{i}", "bp": bp, "a1": a1, "a2": a2, "freq": f}
-        for i, ((c, bp, a1, a2, f), _) in enumerate(rows, start=1)
+        {"chr": c, "snp_id": name, "bp": bp, "a1": a1, "a2": a2, "freq": f}
+        for name, ((c, bp, a1, a2, f), _) in zip(names, rows, strict=True)
     ])
     # The probe sits on its rows' chromosome, so an hg19 probe's position lifts too.
     write_epi(directory / "test.epi", [{"chr": rows[0][0][0], "probe_id": "p1", "bp": 100_000}])
@@ -61,16 +67,20 @@ def _file_set(directory: Path, rows: list) -> Path:
     return directory / "test"
 
 
-def _build(tmp: Path, genome: Path | None, rows: list, build: str = "hg38") -> Path:
+def _build(
+    tmp: Path, genome: Path | None, rows: list, build: str = "hg38",
+    *, ids: list[str] | None = None, dbsnp: Path | None = None,
+) -> Path:
+    tmp.mkdir(exist_ok=True)
     store = tmp / "besd.opengwasdb"
     args = [
-        "build-ragged-besd", str(_file_set(tmp / "source", rows)), str(store),
+        "build-ragged-besd", str(_file_set(tmp / "source", rows, ids)), str(store),
         "--admission-record", str(admission_record_for(store)),
         "--store-id", "cpra", "--release-id", "r1", "--association-coverage", "cis",
         "--source-build", build, "--store-esi-eaf", "--allow-unverified-eaf",
         "--chain-file", str(write_two_strand_chain(tmp / "two.chain")),
     ]
-    run_ragged_writer(args, genome, tmp / "dbsnp")
+    run_ragged_writer(args, genome, tmp / "dbsnp", dbsnp)
     return store
 
 
@@ -122,6 +132,32 @@ def test_a_lifted_besd_row_names_its_source_locus(genome: Path, tmp_path: Path) 
     store = _build(tmp_path, genome, _HG19, build="hg19")
     assert_values(values(store), {"3:100009:G:A": ("p1", 3.0, 0.5)})
     assert source_cpras(store) == {"3:100009:G:A": "3:100009:G:A"}
+
+
+def test_a_lifted_esi_row_whose_rs_name_dbsnp_places_far_away_is_dropped(
+    genome: Path, tmp_path: Path
+) -> None:
+    """#543: a lifted `.esi` row is judged by its own SNP ID (`LIFT_RSID_CASES`), and a
+    dropped row is counted under its probe. A GRCh38 file set's far rs9001 is never asked."""
+    table = lift_rsid_dbsnp(tmp_path / "dbsnp", genome)
+    # The fixture plants what it names (`test_cpra_builds` asserts the table's placements).
+    assert ByteGenome.open(genome).fetch("3", 20_000, 20_001) == "T"
+    rows = [(("3", p, "C", "T", "0.5"), (0.2, 0.1)) for p, _, _ in LIFT_RSID_CASES]
+    store = _build(
+        tmp_path / "lifted", genome, rows, build="hg19",
+        ids=[rsid for _, rsid, _ in LIFT_RSID_CASES], dbsnp=table,
+    )
+    assert_values(values(store), {
+        f"3:{p}:T:C": ("p1", 2.0, 0.5) for p, _, far in LIFT_RSID_CASES if not far
+    })
+    assert dropped(store) == {"p1": {"lift_rsid_disagrees": 5}}
+    assert manifest_drops(store) == {"lift_rsid_disagrees": 5}
+    native = _build(
+        tmp_path / "native", genome, [(("1", 20_045, "C", "T", "0.4"), (0.3, 0.1))],
+        ids=["rs9001"], dbsnp=table,
+    )
+    assert_values(values(native), {"1:20045:T:C": ("p1", 3.0, 0.4)})
+    assert dropped(native) == {"p1": {}}
 
 
 def test_a_besd_collision_ledger_names_the_ref_second_target_as_cpra(

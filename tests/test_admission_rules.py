@@ -399,7 +399,7 @@ def test_admission_17_appends_the_cpra_reasons_after_past_contig_end():
     from opengwasdb.variants import cpra
 
     order = [reason.value for reason in Reason]
-    assert order[-6:] == ["past_contig_end", *CPRA_REASONS]
+    assert order[-7:-1] == ["past_contig_end", *CPRA_REASONS]
     assert {Reason(value) for value in CPRA_REASONS} <= rules.LOGGED
     assert ADMISSION_RULES == "admission/18"
     # The owner names the reasons by the same strings.
@@ -407,6 +407,23 @@ def test_admission_17_appends_the_cpra_reasons_after_past_contig_end():
         cpra.REF_MISMATCH, cpra.ALLELE_NOT_REFERENCE, cpra.INDEL_REFERENCE_MISMATCH,
         cpra.LIFT_REFERENCE_MISMATCH, cpra.CONTIG_NOT_PRIMARY,
     ] == CPRA_REASONS
+
+
+def test_admission_18_appends_lift_rsid_disagrees_and_admission_17_lacks_it():
+    """#543: `lift_rsid_disagrees` is appended last (a reason's code is its position), logged
+    by source key, and named by `cpra` as the owner does. `admission/18` counts it;
+    `admission/17`, every reason but it, so a release of either is read by its own set."""
+    from opengwasdb.admission import rules
+    from opengwasdb.admission.record import RULE_SET_REASONS
+    from opengwasdb.variants import cpra
+
+    assert [reason.value for reason in Reason][-1] == "lift_rsid_disagrees"
+    assert cpra.LIFT_RSID_DISAGREES == "lift_rsid_disagrees"
+    assert Reason("lift_rsid_disagrees") in rules.LOGGED
+    assert {r.value for r in RULE_SET_REASONS["admission/18"]} == {r.value for r in Reason}
+    assert {r.value for r in RULE_SET_REASONS["admission/17"]} == (
+        {r.value for r in Reason} - {"lift_rsid_disagrees"}
+    )
 
 
 def test_each_cpra_reason_is_counted_and_logged_exactly():
