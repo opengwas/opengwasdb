@@ -85,6 +85,5 @@ Clipping at write time is simpler and achieves the same result.
   remain slower until rebuilt.  No migration is performed automatically.
 - The `chunk_shape` stored in zarr root attrs reflects the effective (clipped)
   value, not the original hint.
-- The test `test_dense_build_writes_standard_envelope_and_metadata` was updated
-  to assert `chunks == (3, 2)` for a 3-variant × 2-analysis fixture, confirming
-  the clip behaviour.
+- `tests/test_array_conformance.py` checks the clip on every fixture build: each
+  array's chunks must equal the seam's role layout for its shape, which clips.

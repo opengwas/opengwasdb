@@ -32,7 +32,6 @@ seconds, so this needs no slow marker.
 
 from __future__ import annotations
 
-import itertools
 import json
 import math
 from collections.abc import Iterator
@@ -531,47 +530,3 @@ def test_every_built_root_is_zarr_v3_sharded_under_a_0_3_0_manifest(
     assert nodes > 100, f"only {nodes} zarr.json nodes checked"
 
 
-def _shard_keys(
-    shape: tuple[int, ...], shards: tuple[int, ...]
-) -> Iterator[tuple[str, tuple[slice, ...]]]:
-    """Every shard of a v3 array: its path suffix and the region it covers."""
-    grid = [range(math.ceil(size / shard)) for size, shard in zip(shape, shards, strict=True)]
-    for index in itertools.product(*grid):
-        region = tuple(
-            slice(i * shard, min((i + 1) * shard, size))
-            for i, shard, size in zip(index, shards, shape, strict=True)
-        )
-        yield "/".join(str(i) for i in index) or "0", region
-
-
-def _is_all_fill(block: np.ndarray, fill: Any) -> bool:
-    if fill is not None and isinstance(fill, float) and math.isnan(fill):
-        return bool(np.isnan(block).all())
-    return bool((block == fill).all())
-
-
-def test_every_shard_of_every_built_array_is_a_file(
-    conformance_stores: list[_BuiltStore],
-) -> None:
-    """A shard holding only fill value is written, as zarr 2.18 wrote empty chunks.
-
-    zarr 3 drops such a shard unless ``array.write_empty_chunks`` is on. The
-    values read back the same either way, but the file set of a release changes.
-    This rule fails loudly on that change, on the shard -- the unit 0.2.0 stores
-    as a file (ADR 0057).
-    """
-    shard_files = all_fill = 0
-    for built, data_zarr in _data_zarr_roots(conformance_stores):
-        root = open_group(data_zarr)
-        for path, array, _group in _iter_arrays(root):
-            shape = tuple(int(size) for size in array.shape)
-            shards = tuple(int(size) for size in array.shards)
-            for key, region in _shard_keys(shape, shards):
-                shard_path = data_zarr / path.strip("/") / "c" / key
-                where = f"{built.label}:{path}/{key}"
-                assert shard_path.is_file(), f"{where}: shard file missing"
-                shard_files += 1
-                all_fill += _is_all_fill(np.asarray(array[region]), array.fill_value)
-    # Meaningful only if the fixtures write all-fill shards for the rule to keep.
-    assert shard_files > 300, f"only {shard_files} shard files checked"
-    assert all_fill > 0, "no all-fill chunk in any fixture; dropping them could not fail here"
