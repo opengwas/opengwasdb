@@ -1040,9 +1040,9 @@ before.
 - Dense Observed-Only and Reference-Completed, in the 0.2.0 shape of the hosted Stores
   (`tests/format_0_2_0.py`), with two SEs above 65,504, one of them a top hit;
 - a lifted conversion;
-- an Indexed Variant Subset holding a masked cell;
 - a sorted indel;
-- each refusal.
+- the refusals the compatibility table promises, and a conversion whose answers would
+  differ from its source's other than by the masking is not published.
 
 The real-data conversion of OGS-00015 is in the #492 report and in this section's
 Consequences.

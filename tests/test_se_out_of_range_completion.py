@@ -505,3 +505,42 @@ def test_hybrid_overflow_rebuild_keeps_an_observed_se_exception(tmp_path: Path) 
     assert got == pinned, f"the Overflow rebuild moved an observed SE: {got!r} != {pinned!r}"
 
 
+def test_a_residual_ragged_analysis_left_with_one_se_completes_against_its_sources_model(
+    tmp_path, monkeypatch
+):
+    """The refit gap ADR 0077 recorded, which ADR 0078 closed (issue #301).
+
+    The first probe's two SEs fit the source's residual model; leaving out the one
+    above the bound leaves it one. Completion fits nothing -- it codes every cell
+    against its source's `se_coefficients` -- so it neither fails nor falls back to
+    float16: the model is the source's bit for bit, and the SE it keeps decodes as
+    the source's does.
+    """
+    assocs = [
+        [(0, 0.1, 0.02), (1, -0.2, HUGE)],
+        [(0, 0.3, 0.04), (1, 0.5, 0.05), (2, -0.15, 0.025)],
+    ]
+    with _as_before_0_2_3(monkeypatch):
+        observed = _besd_source(tmp_path, assocs, store_esi_eaf=True, allow_unverified_eaf=True)
+    _stamp_0_2_2(observed)
+    source = open_store(observed)
+    assert source.manifest.encoding.se.kind == "int8_residual", "fixture: a residual plan"
+    first = stored_rows(observed, 0)
+    assert len(first.se) == 2 and float(first.se[1]) == pytest.approx(HUGE, rel=1e-5), (
+        "fixture: the exception held"
+    )
+
+    completed, _ = _complete_ragged(observed, tmp_path, "comp.opengwasdb")
+
+    target = open_store(completed)
+    assert target.manifest.encoding.se == source.manifest.encoding.se
+    coefficients = [
+        np.asarray(store.arrays(mode="r")["ragged"]["se_coefficients"][:])
+        for store in (source, target)
+    ]
+    assert np.array_equal(*coefficients)
+    held = stored_rows(completed, 0)
+    observed_rows = held.flags == 0 if held.flags is not None else np.ones(len(held.se), bool)
+    assert held.se[observed_rows & ~np.isnan(held.se)].tolist() == [float(first.se[0])]
+    assert _recorded(completed) == ["1", "0"]
+    _validates_cleanly(completed)

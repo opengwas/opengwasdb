@@ -151,7 +151,7 @@ behind `max_workers > 1`.
 **Enforced by** `tests/test_zarr_runtime_config.py`, in a fresh interpreter: after a
 multi-chunk read in the parent, fork pools complete within 120 s.
 
-**A timeout in that last test means this constraint was broken, not that the test is
+**A timeout in that test means this constraint was broken, not that the test is
 slow.** Do not raise its timeout to make it pass.
 
 ### 4. Writes refuse a group that consolidated metadata describes
