@@ -5,8 +5,10 @@
   version's, the manifest's `created_at` aside, at 0.4.0 and at 0.3.0. Settlement keeps
   its owners: ogquery's `to_cpra_snvs` for SNVs and the scalar `to_cpra` for every other
   site, now also the test oracle. #543's rsid check is still one bulk call, now asked
-  in genomic order. `write_variant_axis` also takes an axis's rows as `AxisRows`, which
-  `build-dense-vcf` and `build-hybrid` build from their CPRAs as held. Over two runs
+  by placement (contig, then position), near dbSNP's key order. `write_variant_axis`
+  also takes an axis's rows as `AxisRows`, which holds only their keys and reads each
+  row's columns from its key, so no row's columns can contradict it;
+  `build-dense-vcf` and `build-hybrid` build it from their CPRAs as held. Over two runs
   each (5 workers), that build took 656 s against 848 s, and 610 s at 0.3.0: its
   extra time over 0.3.0 fell from 238 s to 46 s. Its parent process's peak anonymous
   memory fell from 12.8–13.2 GiB to 9.6 GiB (about 1,420 to 1,050 bytes a site).

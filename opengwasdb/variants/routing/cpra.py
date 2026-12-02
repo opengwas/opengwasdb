@@ -589,7 +589,11 @@ class _RowVerdicts:
         formed = self.formed()
         asked = formed & sightings.lifted[sightings.site]
         sites, first = np.unique(sightings.site[asked], return_index=True)
-        # Asked in GRCh38's order, so dbSNP's sorted keys are read in order, not at random.
+        # Asked by placement: contig (in the order the placement first named each), then the
+        # placement's position. That is near dbSNP's key order, so its sorted keys are read
+        # mostly in order, not at random; it is not that order (contigs come first-seen, and
+        # a normalised CPRA, a left-aligned indel, can start before its placement). Nothing
+        # depends on it: each answer is read back by its site.
         order = np.lexsort((sightings.position[sites], sightings.contig[sites]))
         sites, rows = sites[order], np.flatnonzero(asked)[first][order]
         far = site_rsids.check.disagreeing(
