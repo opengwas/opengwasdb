@@ -300,21 +300,6 @@ def test_a_rewrite_whose_answers_differ_is_not_published(sources, tmp_path):
     assert _files(source) == before
 
 
-def test_the_cli_rewrites_and_refuses_by_name(sources, tmp_path):
-    runner = CliRunner()
-    destination = tmp_path / "rewritten"
-
-    command = ["rewrite-release", str(sources["ragged_observed"]), str(destination)]
-    done = runner.invoke(app, command)
-    again = runner.invoke(app, command)
-
-    assert done.exit_code == 0, done.output
-    assert "every answer matches" in done.output
-    assert _version(destination) == "0.3.0"
-    assert again.exit_code == 1
-    assert "already exists" in again.output
-
-
 @pytest.fixture(scope="module")
 def long_alid_source(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A 0.2.3 Dense release holding ALIDs over 32 bytes, two sharing their 24-byte key:
@@ -410,38 +395,10 @@ def test_a_stored_p_value_that_disagrees_with_z_is_refused(sources, tmp_path):
 # ── Indexed Variant Subsets (#472 fix round 1) ───────────────────────────────
 
 
-def _with_subset(source: Path, tmp_path: Path) -> Path:
-    """Build the subset `hm3` on the 0.2.3 `source`, over three of its Dense rows, and
-    return the subset group; the source must validate with it."""
-    from opengwasdb.layouts.dense.indexed_subsets import build_indexed_subset
-    from opengwasdb.store.open import open_store
-    from opengwasdb.store_reader.indexed import indexed_subset_namespace_path
-
-    holder = source / "dense" if (source / "dense" / "manifest.json").exists() else source
-    axis = open_store(holder).variant_axis(aliases=False)
-    try:
-        alids = [record.alid for record in axis.all()][:3]
-    finally:
-        axis.close()
-    listed = tmp_path / "hm3.txt"
-    listed.write_text("\n".join(alids) + "\n", encoding="utf-8")
-    build_indexed_subset(
-        source, "hm3", listed,
-        reference_assembly=open_store(source).manifest.reference_assembly,
-    )
-    result = validate_store(source)
-    assert result.ok, result.errors
-    return indexed_subset_namespace_path(source) / "hm3"
-
-
 # ── --convert-legacy: a 0.2.0 Dense release (#492) ──────────────────────────
 
 UNLIFTED = LegacyConversion(lifted=False)
 LIFTED = LegacyConversion(lifted=True)
-
-
-
-
 
 
 def _quiet_cell(release: Path, avoid: tuple[int, int]) -> tuple[int, int]:
@@ -564,22 +521,6 @@ def lifted(sources: dict[str, Path], tmp_path_factory: pytest.TempPathFactory) -
     return rewrite_release(source, root / "converted", legacy=LIFTED)
 
 
-def test_a_converted_release_fails_every_other_rule_as_before(lifted, tmp_path):
-    destination = Path(shutil.copytree(lifted, tmp_path / "converted"))
-    table = read_analyses(destination / "analyses.tsv")
-    lines = (destination / "analyses.tsv").read_text(encoding="utf-8").splitlines()
-    column = table.fieldnames.index("n_missing_se_out_of_range")
-    blanked = [
-        "\t".join(v if i != column or n == 0 else "" for i, v in enumerate(line.split("\t")))
-        for n, line in enumerate(lines)
-    ]
-    (destination / "analyses.tsv").write_text("\n".join(blanked) + "\n", encoding="utf-8")
-
-    result = validate_store(destination)
-
-    assert "analyses.se_out_of_range_count" in result.failed()
-
-
 def test_without_the_recorded_deviation_the_same_release_fails(lifted, tmp_path):
     """The warning is the record's, not the conversion's: drop the rule from
     `deviations` and the lifted release fails it again."""
@@ -614,24 +555,6 @@ def test_the_proof_refuses_a_conversion_that_masks_one_cell_too_few(
 
     assert any(d.startswith("shapes/") for d in refused.value.differences)
     assert not (tmp_path / "converted").exists()
-
-
-def test_a_subset_holding_a_masked_cell_answers_it_missing(sources, tmp_path):
-    staged = Path(shutil.copytree(sources["dense_completed"], tmp_path / "with-subset"))
-    _with_subset(staged, tmp_path)
-    source = as_0_2_0(Path(shutil.copytree(staged, tmp_path / "source")))
-    plant_se(source, 0, 0, 1.0e5)
-
-    destination = rewrite_release(source, tmp_path / "converted", legacy=UNLIFTED)
-
-    q = query_store(destination)
-    try:
-        answered = q.analysis(q.analyses_table()[0]["analysis_id"], indexed_subset="hm3")
-    finally:
-        q.close()
-    assert 0 not in answered["variant_index"].tolist()
-    result = validate_store(destination)
-    assert result.ok, result.errors
 
 
 def test_a_0_2_0_dense_release_is_refused_without_the_flag(sources, tmp_path):

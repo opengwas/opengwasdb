@@ -669,3 +669,19 @@ def test_the_rounded_se_rule_fails_only_a_release_its_builders_make(format_versi
     assert finding.severity.value == severity
 
 
+
+
+def test_a_hybrid_whose_outer_recording_disagrees_with_its_component_fails(hybrid_store_path):
+    """`hybrid.recordings`: the outer manifest's record of the Dense Component's layout must
+    agree with the component it nests. A stale `zarr_format` would describe arrays the
+    release does not hold."""
+    assert validate_store(hybrid_store_path).ok, "the fixture validates before the edit"
+    path = hybrid_store_path / "manifest.json"
+    data = json.loads(path.read_text())
+    assert "zarr_format" in data["provenance"]["hybrid"], "the fixture records the layout"
+    data["provenance"]["hybrid"]["zarr_format"] = 2
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    result = validate_store(hybrid_store_path)
+
+    assert result.failed() == {"hybrid.recordings"}, result.errors
