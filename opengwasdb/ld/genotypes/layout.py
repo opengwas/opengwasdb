@@ -30,6 +30,8 @@ def input_pin(path: Path, root: Path) -> dict[str, Any]:
 
 
 def fileset_record(fileset: PgenFileset, pvar: Path, root: Path) -> dict[str, Any]:
+    """A fileset's pins and sample selection; a 0.3.0 writer adds `mask`, the index of the
+    sample mask it is read for in the Store's `sample_masks` (#538)."""
     return {
         "pgen": input_pin(fileset.pgen, root),
         "psam": input_pin(fileset.psam, root),

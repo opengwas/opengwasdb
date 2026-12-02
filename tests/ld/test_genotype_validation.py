@@ -181,3 +181,30 @@ def test_codes_equal_the_independently_built_test_store_for_every_stored_pair() 
         )
     finally:
         reader.close()
+
+
+def test_a_genotype_store_s_r_is_signed_for_alt_as_the_independent_reference_is(
+    genotype_store: Path,
+) -> None:
+    """The Genotype Store writer's ALT sign (review 538c round 2, replacing #534's cut of the
+    committed-store rebuild): r between the first passing Test Panel row, the Store's first
+    autosomal variant, and its near partners has the sign and value of the Test Panel's
+    reference r (`scripts/ld/test_panel/reference.py`, ALT-signed, independent of opengwasdb.ld),
+    to the store's quantisation."""
+    from ogquery.ld.query.ldstore import open as open_ld_store
+
+    record = zarr.open_group(str(genotype_store), mode="r").attrs["genotype_store"]
+    v, k = testdata.variants(), int(record["adjustment"]["k"])
+    reference = testdata.reference_r(k)
+    first = int(np.flatnonzero(v.passes_filters)[0])
+    near = np.abs(v.pos[reference.row_j] - v.pos[first]) <= 3_000_000
+    pairs = (reference.row_i == first) & near & (np.abs(reference.r) > 0.02)
+    assert pairs.sum() >= 3 and (reference.r[pairs] < 0).any() and (reference.r[pairs] > 0).any()
+    rows = [first, *reference.row_j[pairs].tolist()]
+    keys = [f"{v.chrom[i]}:{v.pos[i]}:{v.ref[i]}:{v.alt[i]}" for i in rows]
+    with open_ld_store(genotype_store) as store:
+        assert store.variants_in("21", 0, 1 << 40).keys.tolist()[0] == keys[0], "the first row"
+        found = np.asarray(store.matrix(keys).r)[0, 1:]
+    expected = reference.r[pairs]
+    assert (np.sign(found) == np.sign(expected)).all(), list(zip(found, expected, strict=True))
+    np.testing.assert_allclose(found, expected, atol=1 / 511)

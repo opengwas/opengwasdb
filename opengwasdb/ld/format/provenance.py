@@ -153,6 +153,15 @@ def xdrops_typed(value: object) -> bool:
     )
 
 
+def conversion_typed(value: object) -> bool:
+    """`value` is one fileset's conversion record with exactly its keys: an X fileset's `XDrops`
+    (`xdrops_typed`), any other's `Conversion`. The one shape check: an LD Store's
+    `provenance.ploidy` rule and a Genotype Store's `genotypes.masks` both call it (#538)."""
+    if isinstance(value, dict) and value.get("chromosome") == "X":
+        return xdrops_typed(value)
+    return isinstance(value, dict) and set(value) == Conversion.__required_keys__
+
+
 class PcCheckFrom(TypedDict):
     """`adjustment.pc_check_from`: the Store whose passed PC Check a build of Y or MT alone
     records in place of running one (ADR 0109, D5; owner ruling of 29 November 2026). Written only

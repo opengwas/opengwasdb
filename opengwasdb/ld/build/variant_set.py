@@ -27,7 +27,7 @@ the dosages is r for ALT as it stands, and the frequency is ALT's: nothing is ne
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Final, cast
 
@@ -46,15 +46,12 @@ from ogquery.ld.format import InputError
 from opengwasdb.ld.build import alleles, pc_check
 from opengwasdb.ld.build.inputs import Fileset, Records, records
 from opengwasdb.ld.genotypes import Genotypes
-from opengwasdb.store_reader.identity import (
-    AUTOSOMES,
-    VariantNormalisationError,
-    normalise_chromosome,
-)
+from opengwasdb.ld.genotypes.pvar import chromosome_of
+from opengwasdb.store_reader.identity import AUTOSOMES
 from opengwasdb.variants.axis import alid_sort_key
 from opengwasdb.variants.cpra import CpraGenome
 from opengwasdb.variants.normalise import chromosome_rank
-from opengwasdb.variants.ploidy import HAPLOID_ZONES, NON_AUTOSOMES, PloidyError, Zone, zones
+from opengwasdb.variants.ploidy import HAPLOID_ZONES, PloidyError, Zone, zones
 
 PASSING_FILTERS: Final = ("PASS", ".")
 #: Why a record forms no CPRA, by `to_cpra`'s status: its REF is not the genome's, or its span
@@ -65,11 +62,6 @@ REASONS: Final = ("filter", "mac", "info", "zero_variance", *CPRA_REASONS)
 _ALLELE = re.compile(r"[ACGTacgt]+")
 _ALLELES = re.compile(r"[ACGTacgt]+(?:\t[ACGTacgt]+)*")
 _INFO_KEYS: Final = ("R2", "INFO")
-#: The chromosomes a build holds (ADR 0109): the autosomes, X, Y and MT.
-BUILT: Final = frozenset((*AUTOSOMES, *NON_AUTOSOMES))
-#: Labels that name a pseudoautosomal region apart from X: plink's `XY` (numeric `25`) and
-#: plink2's `--split-par` `PAR1`/`PAR2`. A PAR variant is kept on X (ADR 0109, D3).
-_PAR_LABELS: Final = frozenset({"XY", "PAR1", "PAR2", "25", "chrXY", "chr25"})
 _HAPLOID: Final = tuple(int(zone) for zone in HAPLOID_ZONES)
 
 
@@ -188,8 +180,21 @@ def variant_set(filesets: list[Fileset], settings: Settings, samples: alleles.Se
     in the engine's order, with the counts of what was dropped. `samples` are the kept samples
     by IID, in the sample order, with their sex: X outside the PARs and Y count copies by it,
     and a refusal names a sample by its IID. Refuses a missing call, after counting them all."""
+    return masked_variant_set(filesets, settings, samples, [samples] * len(filesets))
+
+
+def masked_variant_set(
+    filesets: list[Fileset],
+    settings: Settings,
+    samples: alleles.Sexes,
+    masked: Sequence[alleles.Sexes],
+) -> Pass:
+    """`variant_set`, each fileset's records judged over its own samples, `masked` in
+    `filesets`' order: a fileset read for a mask of the kept samples (`passes.Plan.masks`;
+    #538, ADR 0113) counts copies and refuses over that mask alone."""
     state = Pass(settings, sexes=samples)
     for index, fileset in enumerate(filesets):
+        state.sexes = masked[index]
         with Genotypes(fileset) as genotypes:
             state.reader = genotypes
             read = _read_fileset(state, index, fileset, genotypes)
@@ -245,28 +250,6 @@ def _refuse_missing_calls(state: Pass) -> None:
         )
 
 
-def _chromosome(label: str, record: str, panel: str) -> str:
-    """The engine's label of a record's chromosome: an autosome, X, Y or MT (build-inputs §2;
-    ADR 0109). A PAR label is refused before the label is normalised: plink's numeric `25` is XY,
-    which ADR 0052's alias table would otherwise read as MT."""
-    if label in _PAR_LABELS:
-        raise InputError(
-            f"panel {panel}: record {record} is on chromosome {label}, a pseudoautosomal label; "
-            "a PAR variant is kept on X with its X position (ADR 0109, D3): convert without "
-            "plink2's --split-par, and with chromosome names, not plink's numeric codes"
-        )
-    try:
-        name = normalise_chromosome(label)
-    except VariantNormalisationError as refused:
-        raise InputError(f"panel {panel}: record {record}: {refused}") from refused
-    if name not in BUILT:
-        raise InputError(
-            f"panel {panel}: record {record} is on chromosome {label}; a build holds the "
-            "autosomes, X, Y and MT only (build-inputs §2)"
-        )
-    return name
-
-
 def _runs(state: Pass, block: Records) -> Iterator[tuple[int, int, _Pending]]:
     """The block's runs of one chromosome: (start, stop, the chromosome's pending records),
     each an autosome that no earlier fileset or run has held."""
@@ -274,7 +257,7 @@ def _runs(state: Pass, block: Records) -> Iterator[tuple[int, int, _Pending]]:
     start = 0
     for i in range(1, len(labels) + 1):
         if i == len(labels) or labels[i] != labels[start]:
-            name = _chromosome(labels[start], block.ids[start], state.panel)
+            name = chromosome_of(labels[start], block.ids[start], state.panel)
             yield start, i, _enter(state, name)
             start = i
 

@@ -325,11 +325,15 @@ The published LD of one **Source Panel** on one **Reference Assembly**, after **
 _Avoid_: LD panel, LD Reference Panel — the engine's **LD Reference Panel** is the resource reference completion reads to impute, which an LD Store is not; LD matrix, which is one read of an LD Store.
 
 **Y Store**:
-An **LD Store** or a **Genotype Store** of chromosome Y alone, built from one ancestry's males, since only males carry Y and a store has one sample axis and one n (ADR 0109, decisions 5 and 14; HGDP+1kGP's ship as Genotype Stores). Clumping gives an Analysis's Y rows to its ancestry's Y Store and every other row to its ancestry's LD Store (`opengwasdb clump --ld-store-y`; store-format §18.1).
+An **LD Store** or a **Genotype Store** of chromosome Y alone, built from one ancestry's males, since only males carry Y and an LD Store has one sample axis and one n (ADR 0109, decisions 5 and 14). Clumping gives an Analysis's Y rows to its ancestry's Y Store and every other row to its ancestry's LD Store (`opengwasdb clump --ld-store-y`; store-format §18.1). From Genotype Store format 0.3.0 a Genotype Store holds Y beside the autosomes, X and MT, read from Y's **Sample Mask**, and is its own Y Store. A Y Store of either kind still clumps through `--ld-store-y` beside an LD Store without Y: EUR's LD Store is Pan-UKB's, with no Y or MT, so HGDP+1kGP EUR's Y and MT are built as standalone Stores beside it (ADR 0113, decision 7).
 _Avoid_: male LD Store, chrY panel.
 
 **MT Store**:
-An **LD Store** or a **Genotype Store** of chromosome MT alone, built from MT's own keep (one ancestry's unrelated keep less the samples with no chrM call), of either sex, since a store has one sample axis (ADR 0109, decision 5). Clumping gives an Analysis's MT rows to its ancestry's MT Store as it gives Y rows to a **Y Store** (`opengwasdb clump --ld-store-mt`; store-format §18.1); without one they are absent.
+An **LD Store** or a **Genotype Store** of chromosome MT alone, built from MT's own keep (one ancestry's unrelated keep less the samples with no chrM call), of either sex, since a store has one sample axis (ADR 0109, decision 5). Clumping gives an Analysis's MT rows to its ancestry's MT Store as it gives Y rows to a **Y Store** (`opengwasdb clump --ld-store-mt`; store-format §18.1); without one they are absent. A Genotype Store of format 0.3.0 holds MT beside the other chromosomes, read from MT's **Sample Mask**, and is its own MT Store; an MT Store still clumps through `--ld-store-mt` beside an LD Store without MT (ADR 0113).
+
+**Sample Mask**:
+The samples of a Genotype Store's one sample axis (its keep) that a chromosome is read from, with that chromosome's own n, covariate basis and t_far: every kept sample for the autosomes and X, the Y conversion's **Effective Keep** (its males) for Y, the MT conversion's (the samples with a chrM call) for MT. A sample outside a chromosome's mask is never read as a genotype. Recorded as `sample_masks` and `chromosomes` in a 0.3.0 Genotype Store's provenance (genotype-store spec; ADR 0113). An LD Store has none: one axis for every chromosome.
+_Avoid_: per-chromosome sample axis — there is one axis, and masks of it.
 _Avoid_: chrM panel, mitochondrial LD Store.
 
 **borrowed PC Check**:

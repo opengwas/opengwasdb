@@ -14,8 +14,10 @@ The mapping from Assigned Ancestry to LD Store is an input: the engine has no de
 of its own (`HaploidChromosome`; ADR 0109, decisions 5 and 14), which an ancestry may also map
 to: a **Y Store**, the males-only LD Store or Genotype Store its Analyses' chromosome Y rows are
 clumped against, and an **MT Store**, the LD Store or Genotype Store of MT's own keep (either
-sex) its MT rows are clumped against. A Y or MT row goes to that store alone: without one, it is
-marked absent, never given to the ancestry's LD Store. Each mapped store
+sex) its MT rows are clumped against. A Genotype Store of format 0.3.0 reads each chromosome
+from its own sample mask, with its own n and t_far, so given as an ancestry's LD Store it is
+also its Y and MT Store (`held_haploid`; #538, ADR 0113). A Y or MT row goes to that store
+alone: without one, it is marked absent, never given to the ancestry's LD Store. Each mapped store
 answers at r2 = its own t_far and kb = 10,000; one that refuses that, or whose reference
 assembly is not the release's, fails the step before anything is written, as does a release of
 any format but 0.3.0, one with no 5e-8 tier, and a Reference-Completed one whose tier has no
@@ -40,6 +42,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar, cast
 import numpy as np
 from ogquery.format import CpraNormalFormMismatch
 from ogquery.ld.format import InputError, Refusal, require_ld_joinable
+from ogquery.ld.genotypes.layout import ChromosomeSamples, chromosome_samples
 from ogquery.ld.query.kind import open_kind
 from ogquery.ld.query.ldstore import LDStore
 from ogquery.ld.query.ldstore import open as open_ld_store
@@ -267,6 +270,9 @@ class MappedLDStore:
     store: LDStore
     encoding: REncoding
     identity: dict[str, Any]
+    #: False for a haploid chromosome's view of its ancestry's own LD Store (`held_haploid`,
+    #: #538): the same opened store, which its owner closes, never the view.
+    owns_store: bool = True
 
     @property
     def r2(self) -> float:
@@ -319,12 +325,15 @@ def open_ld_stores(
 def _refuse_haploid_held(mapped: MappedLDStore) -> None:
     """An LD Store whose ploidy record names Y or MT is refused: those rows clump only against
     their own store (decision 5), so given as the LD Store they would all be marked absent, where
-    0.29.0 clumped them. Failing loudly beats a larger `rows_absent` (ADR 0109)."""
+    0.29.0 clumped them. Failing loudly beats a larger `rows_absent` (ADR 0109). A Genotype Store
+    of 0.3.0 or later is the exception: it reads each chromosome from its own sample mask, with
+    its own n and t_far, so its Y and MT rows clump against it (`held_haploid`; #538, ADR 0113)."""
     recorded = dict(mapped.store.provenance).get("variant_filters")
     ploidy = recorded.get("ploidy") if isinstance(recorded, Mapping) else None
     held = ploidy.get("chromosomes", []) if isinstance(ploidy, Mapping) else []
+    masked = _masked_chromosomes(mapped)
     for haploid in HAPLOID:
-        if haploid.chromosome in held:
+        if haploid.chromosome in held and haploid.chromosome not in masked:
             raise ClumpRefusal(
                 f"LD Store {mapped.location} (for {mapped.ancestry}) holds {haploid.chromosome}, "
                 f"whose rows clump only against {haploid.named}: give it with {haploid.option} "
@@ -390,7 +399,14 @@ def open_haploid_ld_stores(
     (§18.1, `r`)."""
     opened: dict[str, MappedLDStore] = {}
     try:
+        for ancestry, genome in ld_stores.items():
+            view = held_haploid(haploid, genome)
+            if view is not None:
+                _given_beside(haploid, view, locations.get(ancestry))
+                opened[ancestry] = view
         for ancestry, location in locations.items():
+            if ancestry in opened:
+                continue
             mapped = _open_mapped(ancestry, str(location), reference_assembly)
             opened[ancestry] = mapped
             _judge_haploid(haploid, mapped, ld_stores.get(ancestry))
@@ -400,6 +416,22 @@ def open_haploid_ld_stores(
         close_ld_stores(opened)
         raise
     return opened
+
+
+def _given_beside(
+    haploid: HaploidChromosome, view: MappedLDStore, given: str | Path | None
+) -> None:
+    """A store of `haploid`'s chromosome given for an ancestry whose LD Store holds it under its
+    own mask is refused unless it is that LD Store, by path: the rows have one store to clump
+    against, and two would leave the choice unrecorded (#538)."""
+    if given is None or Path(given).resolve() == Path(view.location).resolve():
+        return
+    raise ClumpRefusal(
+        f"{haploid.option} {view.ancestry}={given} is given for an ancestry whose LD Store "
+        f"{view.location} holds {haploid.chromosome} under its own sample mask, and clumps its "
+        f"{haploid.chromosome} rows (ADR 0113); give {haploid.option} only for an LD Store, or a "
+        "Genotype Store before 0.3.0, without that chromosome"
+    )
 
 
 # Kept for compatibility: released in v0.29.0; the step calls `open_haploid_ld_stores`.
@@ -441,6 +473,46 @@ def open_all_haploid_ld_stores(
 def close_haploid_ld_stores(opened: Mapping[str, Mapping[str, MappedLDStore]]) -> None:
     for stores in opened.values():
         close_ld_stores(stores)
+
+
+def _masked_chromosomes(mapped: MappedLDStore) -> dict[str, ChromosomeSamples]:
+    """The chromosomes a Genotype Store of 0.3.0 or later reads each from its own sample mask,
+    by name (ogquery's `chromosome_samples`); none for an LD Store or an earlier Genotype Store,
+    whose every chromosome shares one sample axis."""
+    if mapped.identity["kind"] != "genotype_store":
+        return {}
+    held = chromosome_samples(dict(mapped.store.provenance))
+    return {} if held is None else held
+
+
+def held_haploid(
+    haploid: HaploidChromosome, mapped: MappedLDStore
+) -> MappedLDStore | None:
+    """`haploid`'s chromosome as its ancestry's own LD Store holds it, when that is a Genotype
+    Store reading it from its own sample mask (#538, ADR 0113), else None: a view of the same
+    opened store whose identity is the chromosome's -- its mask's n and `samples_sha256`, its
+    t_far, and r2 = that t_far, as a store of its own would record (§18.1) -- and which the LD
+    Store's owner closes. A Y mask with any female, or whose sexes are unknown, is refused."""
+    held = _masked_chromosomes(mapped).get(haploid.chromosome)
+    if held is None:
+        return None
+    where = f"{haploid.chromosome} of LD Store {mapped.location} (for {mapped.ancestry})"
+    if haploid.males_only and held.females != 0:
+        raise ClumpRefusal(
+            f"{where} is read from a mask recording females {held.females!r}; Y is read from "
+            "males only (ADR 0109, ADR 0113)"
+        )
+    identity = {
+        **mapped.identity,
+        "samples_sha256": held.samples_sha256,
+        "n": held.n,
+        "t_far": held.t_far,
+        "r2": held.t_far,
+    }
+    return MappedLDStore(
+        mapped.ancestry, mapped.location, mapped.store, mapped.encoding, identity,
+        owns_store=False,
+    )
 
 
 def _holds_alone(haploid: HaploidChromosome, recorded: Any) -> bool:
@@ -564,8 +636,11 @@ def _recorded(record: Mapping[str, Any], where: str, *path: str, nullable: bool 
 
 
 def close_ld_stores(stores: Mapping[str, MappedLDStore]) -> None:
+    """Close each store opened for these mappings; a view of another mapping's store is that
+    mapping's to close (`held_haploid`)."""
     for mapped in stores.values():
-        mapped.store.close()
+        if mapped.owns_store:
+            mapped.store.close()
 
 
 # ── the compute path ─────────────────────────────────────────────────────────

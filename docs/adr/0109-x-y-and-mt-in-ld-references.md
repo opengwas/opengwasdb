@@ -1,5 +1,13 @@
 # X, Y and MT in every LD reference, with their ploidy
 
+> **Partly superseded by [ADR 0113](0113-one-genotype-store-holds-y-and-mt.md)**, for Genotype
+> Stores only: decisions 5 (Y, and MT, in a Store of their own) and 14 (HGDP+1kGP's Y and MT ship
+> as Genotype Stores of their own), and the deferred "per-chromosome sample axis" under
+> *Considered options*. A Genotype Store of format 0.3.0 holds the autosomes, X, Y and MT, each
+> chromosome read from its own sample mask with its own n and t_far. Both decisions stand for LD
+> Stores, which keep one sample axis, and `--ld-store-y` and `--ld-store-mt` stay. Decisions 6,
+> 7 and 13 stand unchanged.
+
 ## Status
 
 Accepted. Issue [#519](https://github.com/opengwas/opengwasdb/issues/519), under epic #526, in

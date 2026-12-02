@@ -3657,11 +3657,25 @@ joins a lead at r̂² > r2 and d < W, plink2's edges.
   ancestry with no LD Store, when its `variant_filters.ploidy` does not record chromosomes
   `["MT"]`, and when its `r_scale` is not its ancestry's LD Store's.
 
+- **One Genotype Store holding Y and MT (#538, ADR 0113).** A Genotype Store of format 0.3.0
+  reads each chromosome from its own sample mask, with its own n and t_far (genotype-store spec,
+  *Sample masks*), so an ancestry's one Store, given as its LD Store, is also its Y Store and its
+  MT Store for each of those chromosomes it holds: its Y and MT rows go to it at r2 equal to that
+  chromosome's `t_far`, and `ld_stores_y` and `ld_stores_mt` record it, the entry's `n`,
+  `samples_sha256`, `t_far` and `r2` the chromosome's (its mask's), every other key the Store's.
+  A Y mask recording any female, or unknown sexes, is refused. Re-clumping needs only
+  `--ld-store`. `--ld-store-y` and `--ld-store-mt` give a store of Y or MT alone beside an LD
+  Store that does not hold that chromosome: an LD Store, a Genotype Store before 0.3.0, or a 0.3.0
+  Genotype Store of that chromosome alone, as EUR's Y and MT come from HGDP+1kGP beside Pan-UKB's
+  LD Store (ADR 0113, decision 7). For an ancestry whose LD Store holds the chromosome under its
+  own mask, the flag naming another store is refused, naming both, and naming the same path is
+  that Store (as a splice re-gives a recorded store).
+
 - **A Y or MT row goes to that chromosome's store alone.** Without one, it is marked −1 and is
   never given to the ancestry's LD Store, so a group records a clumped Y or MT row only beside
   the store that clumped it (`clumps.greedy`). An LD Store whose `variant_filters.ploidy`
-  records Y or MT is refused as `--ld-store`, naming it, the chromosome and `--ld-store-y` or
-  `--ld-store-mt`: given as the LD Store, its Y or MT rows would all be marked −1, where 0.29.0
+  records Y or MT is refused as `--ld-store` (a Genotype Store of 0.3.0 apart, above), naming
+  it, the chromosome and `--ld-store-y` or `--ld-store-mt`: given as the LD Store, its Y or MT rows would all be marked −1, where 0.29.0
   clumped them against it. No result changes for this: no LD Store holds Y or MT: all six under `/data/opengwasdb/ld-stores/` (the five HGDP+1kGP v2 Genotype Stores and panukb-EUR-k15) record `autosomes_only` true and hold chromosomes 1–22 alone (verified 29 November 2026).
 
 - **Order.** |z| descending, ties by Store Variant Index ascending; never raw p, which
