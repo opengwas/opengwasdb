@@ -227,20 +227,27 @@ def test_validate_fails_a_native_completion_that_records_no_panel_identity(
     assert all(field in finding for field in PANEL_FIELDS_SINCE_327)
 
 
-@pytest.mark.parametrize("digest", [None, "", "abc"])
+@pytest.mark.parametrize(
+    ("field", "value", "named"),
+    [
+        ("digest", None, "digest"), ("digest", "", "digest"), ("digest", "abc", "digest"),
+        # JSON `true` is a Python int, and no count of blocks.
+        ("n_blocks", True, "block count"),
+    ],
+)
 def test_validate_fails_a_native_completion_whose_source_records_no_digest(
-    completed: tuple[Path, Path], tmp_path: Path, digest: str | None
+    completed: tuple[Path, Path], tmp_path: Path, field: str, value: object, named: str
 ) -> None:
     def edit(completion: dict[str, Any]) -> None:
         source = completion["ld_panel_sources"][0]
-        if digest is None:
-            del source["digest"]
+        if value is None:
+            del source[field]
         else:
-            source["digest"] = digest
+            source[field] = value
 
     store = _edited(completed[1], tmp_path, edit)
-    [finding] = messages(validate_store(store, rules=[RULE]), RULE)
-    assert "digest" in finding and "ld_panel_sources" in finding
+    found = messages(validate_store(store, rules=[RULE]), RULE)
+    assert len(found) == 1 and named in found[0] and "ld_panel_sources" in found[0], found
 
 
 def test_a_dense_completion_refuses_a_panel_on_another_genome_naming_both(
