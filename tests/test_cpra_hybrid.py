@@ -20,8 +20,8 @@ from opengwasdb.cli.main import app
 from opengwasdb.layouts.build_manifest import read_manifest
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid import build as hybrid
-from opengwasdb.store.open import open_store
 from opengwasdb.model.digests import compute_file_sha256
+from opengwasdb.store.open import open_store
 from opengwasdb.variants.cpra import LiftMismatchCarriesAllele
 from opengwasdb.variants.reference import (
     CPRA_MARKER,
