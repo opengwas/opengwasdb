@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from typing import Any, NamedTuple
 import numpy as np
 import numpy.typing as npt
 
+from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.variants import dbsnp
 from opengwasdb.variants.rsid_files import RSID_ALIAS_FILES, RSID_INDEX_FILES
 
@@ -22,6 +24,57 @@ def dbsnp_input_paths(path: str | Path) -> dict[str, Path]:
     root = Path(path)
     names = (dbsnp.PROVENANCE, *dbsnp.TABLE_DTYPES, dbsnp.DISPUTES)
     return {f"dbsnp/{name}": root / name for name in names}
+
+
+def dbsnp_input_identity(file: str | Path) -> dict[str, Any]:
+    """One table file's identity (path, size, mtime in ns, SHA-256), the shape a
+    checkpoint records an input in.
+
+    The SHA-256 is the one derivation recorded in the table's provenance, trusted while
+    the size and mtime stand (#536): a file whose size or mtime differs from the record
+    returns its real size and mtime beside the recorded digest, so a comparison with an
+    earlier identity fails. The provenance itself, and a table that records no
+    ``order_verified``, are hashed. Nothing here refuses; `dbsnp_input_digests` does.
+    """
+    path = Path(file)
+    stat = path.stat()
+    sha256 = None
+    if path.name != dbsnp.PROVENANCE:
+        provenance: Any = {}
+        recorded = None
+        try:
+            provenance = json.loads((path.parent / dbsnp.PROVENANCE).read_text())
+            recorded = provenance["outputs"][path.name]["sha256"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        if isinstance(provenance, dict) and dbsnp.ORDER_VERIFIED in provenance and isinstance(
+            recorded, str
+        ):
+            sha256 = recorded
+    if sha256 is None:
+        sha256 = compute_file_sha256(path)
+    return {"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
+            "sha256": sha256}
+
+
+def dbsnp_input_identities(path: str | Path) -> dict[str, dict[str, Any]]:
+    """`dbsnp_input_identity` of each file in `dbsnp_input_paths`."""
+    return {name: dbsnp_input_identity(file) for name, file in dbsnp_input_paths(path).items()}
+
+
+def dbsnp_input_digests(table: dbsnp.DbsnpRsids) -> dict[str, str]:
+    """The SHA-256 of each file the writer joins: the single owner of whether a checkpoint
+    hashes the table or trusts what derivation recorded (#536).
+
+    A table with ``order_verified`` has every file's size and mtime checked against the
+    record, refusing and naming the file on any difference, and its recorded digests
+    are returned; the 19 GB are not read. An older table is hashed in full."""
+    if table.verified:
+        table.check_recorded_files()
+    return {
+        name: str(identity["sha256"])
+        for name, identity in dbsnp_input_identities(table.path).items()
+    }
 
 
 def _object(value: Any, label: str, path: Path) -> Mapping[str, Any]:

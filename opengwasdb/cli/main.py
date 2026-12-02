@@ -2480,6 +2480,30 @@ def derive_dbsnp_rsids_command(
     )
 
 
+@app.command("validate-reference")
+def validate_reference_command(
+    dbsnp: Annotated[
+        Path, typer.Option("--dbsnp", help="A derived dbSNP table's directory (derive-dbsnp-rsids)")
+    ],
+    workers: Annotated[int, typer.Option(help="Files hashed at once")] = 8,
+) -> None:
+    """Re-check a derived dbSNP table against its provenance, writing nothing (#536).
+
+    A command opens the table trusting the size and mtime derivation recorded; this
+    re-hashes every file, re-compares size and mtime, and re-runs the order scan, for use
+    after a copy or when a reviewer asks. It finds an edit that kept a file's size and
+    mtime. Exits 1, naming each problem, if there is one.
+    """
+    from opengwasdb.variants.dbsnp import validate_reference
+
+    problems = validate_reference(dbsnp, workers=workers)
+    for problem in problems:
+        typer.echo(problem, err=True)
+    if problems:
+        raise typer.Exit(code=1)
+    _echo_summary({"path": str(dbsnp), "problems": 0})
+
+
 # ADR 0112 §1: splice-release's inputs. Module-level singletons, so they add no B008.
 _SPLICE_DROP_OPTION = typer.Option(
     None, "--drop", help="analysis_id(s) to remove, comma-separated or repeated."

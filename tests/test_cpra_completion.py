@@ -1445,20 +1445,43 @@ def test_dense_resume_pins_the_consumed_dbsnp_arrays(
     assert _checkpoint_bytes(checkpoint) == before and _checkpoint_bytes(dst) == previous
     params.write_bytes(current_params)
 
-    # Change a valid alias number without touching provenance or the byte count.
+    # #536: the table is identified by its size, mtime and the SHA-256 derivation recorded.
+    # A moved mtime is refused, naming the file.
     aliases = table / MERGED_RSID
     original = aliases.read_bytes()
+    stat = aliases.stat()
+    os.utime(aliases, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    before = _checkpoint_bytes(checkpoint)
+    with pytest.raises(DbsnpError, match=f"{MERGED_RSID} mtime_ns"):
+        resume_dense_completion(checkpoint)
+    assert _checkpoint_bytes(checkpoint) == before and _checkpoint_bytes(dst) == previous
+
+    # A different table at the same path, every receipt of it consistent (size, mtime and
+    # SHA-256 re-recorded): the checkpoint pinned the other table's SHA-256.
+    import hashlib
+
     altered = np.load(aliases)
     assert altered[-1] == 116
     altered[-1] += 1
     np.save(aliases, altered)
     assert len(aliases.read_bytes()) == len(original)
+    receipt_path = table / "provenance.json"
+    receipt_bytes, receipt_stat = receipt_path.read_bytes(), receipt_path.stat()
+    receipt = json.loads(receipt_bytes)
+    receipt["outputs"][MERGED_RSID].update(
+        sha256=hashlib.sha256(aliases.read_bytes()).hexdigest(),
+        mtime_ns=aliases.stat().st_mtime_ns,
+    )
+    receipt_path.write_text(json.dumps(receipt))
     before = _checkpoint_bytes(checkpoint)
-    with pytest.raises(DbsnpError, match=f"dbSNP files changed: dbsnp/{MERGED_RSID}"):
+    with pytest.raises(DbsnpError, match=f"dbSNP files changed: dbsnp/({MERGED_RSID}|provenance)"):
         resume_dense_completion(checkpoint)
     assert _checkpoint_bytes(checkpoint) == before and _checkpoint_bytes(dst) == previous
 
     aliases.write_bytes(original)
+    os.utime(aliases, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    receipt_path.write_bytes(receipt_bytes)
+    os.utime(receipt_path, ns=(receipt_stat.st_atime_ns, receipt_stat.st_mtime_ns))
     resume_dense_completion(checkpoint)
     assert not checkpoint.exists()
     assert validate_store(dst, byte_genome=genome, dbsnp=table).ok

@@ -18,7 +18,7 @@ from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.format import carries_cpra, cpra_normal_form
 from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.variants import dbsnp
-from opengwasdb.variants.dbsnp_build import BuildDbsnp, dbsnp_input_paths
+from opengwasdb.variants.dbsnp_build import BuildDbsnp, dbsnp_input_digests, dbsnp_input_paths
 
 
 @dataclass(frozen=True)
@@ -111,11 +111,23 @@ def open_splice_references(
     )
     files = {"byte_genome": genome_path, "byte_genome_sidecar": sidecar_path(genome_path),
              **dbsnp_input_paths(table.table.path)}
-    digests = {name: compute_file_sha256(path) for name, path in files.items()}
+    digests = _splice_digests(files, table)
     if digests["byte_genome"] != genome_sha256:
         raise dbsnp.DbsnpError(f"{genome_path}: Byte Genome changed after verification")
     _require_declared_outputs(table.table.provenance.get("outputs"), files, digests)
     return CpraSpliceReferences(genome_path, table, files, digests)
+
+
+def _splice_digests(files: Mapping[str, Path], table: BuildDbsnp) -> dict[str, str]:
+    """The Byte Genome and its sidecar are hashed; the table's files are not (#536): their
+    digests are the ones derivation recorded, trusted while every size and mtime stands,
+    so `_require_declared_outputs` confirms the declared file set and nothing more. An edit
+    that kept size and mtime is `validate-reference`'s to find (spec, residual risk)."""
+    return {
+        **{name: compute_file_sha256(path) for name, path in files.items()
+           if not name.startswith("dbsnp/")},
+        **dbsnp_input_digests(table.table),
+    }
 
 
 def _verified_genome(manifest: StoreManifest, path: Path) -> tuple[str, str]:

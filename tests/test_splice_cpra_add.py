@@ -324,3 +324,51 @@ def _refuses_bad_membership_inputs(source: Path, references: list[str], destinat
     assert fault.exit_code == 1
     assert "cannot establish Admission counts for the kept Analyses" in fault.output
     assert not destination.exists()
+
+
+def test_a_splice_and_an_increment_build_hash_no_dbsnp_data_file_and_refuse_a_changed_one(
+    completed_pair: tuple[Path, Path, Path, list[str]], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A table derived with `order_verified` is identified by what derivation recorded
+    (#536): its 19 GB are not read again, and a size or mtime that moved is refused."""
+    import os
+
+    from opengwasdb.layouts.hybrid import build as hybrid_build
+    from opengwasdb.layouts.hybrid import checkpoint as hybrid_checkpoint
+    from opengwasdb.variants import dbsnp, dbsnp_build
+
+    source, increment, record, references = completed_pair
+    table = Path(references[3])
+    assert dbsnp.ORDER_VERIFIED in json.loads((table / dbsnp.PROVENANCE).read_text())
+    hashed: list[str] = []
+
+    def spy(owner: object, name: str) -> None:
+        real = getattr(owner, name)
+
+        def wrapped(path: str | Path, *args: object) -> object:
+            hashed.append(str(path))
+            return real(path, *args)
+
+        monkeypatch.setattr(owner, name, wrapped)
+
+    spy(dbsnp_build, "compute_file_sha256")
+    spy(hybrid_build, "input_identity")
+    spy(hybrid_checkpoint, "input_identity")
+    splice = ["splice-release", str(source), str(tmp_path / "spliced"), "--add", str(increment),
+              *references, "--source-record", str(record)]
+    _cli(*splice, "--plan")
+    observed = tmp_path / "again.observed"
+    _cli("build-hybrid", str(tmp_path / "increment.tsv"), str(observed), *references,
+         "--variant-reference", str(tmp_path / "axis.tsv.gz"), "--store-id", "fixture",
+         "--release-id", "again", "--admission-record", str(tmp_path / "again-admission"),
+         "--increment-of", str(source), "--source-record", str(record), "--checkpoint")
+    inside = [p for p in hashed if Path(p).is_relative_to(table)]
+    assert hashed, "the spies saw the Byte Genome and the other inputs hashed"
+    assert {Path(p).name for p in inside} <= {dbsnp.PROVENANCE}, inside
+
+    payload = table / dbsnp.SNV_RSID
+    stat = payload.stat()
+    os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    refused = CliRunner().invoke(app, [*splice, "--plan"])
+    assert refused.exit_code == 1 and dbsnp.SNV_RSID in refused.output, refused.output

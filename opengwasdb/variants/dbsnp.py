@@ -55,10 +55,11 @@ import shutil
 import subprocess
 import tempfile
 import time
+import warnings
 from array import array
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Sequence
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import groupby
@@ -146,6 +147,9 @@ DISPUTES = "disputes.tsv.gz"
 NOT_FORMED = "not_formed.tsv.gz"
 RESPELT = "respelt.tsv.gz"
 PROVENANCE = "provenance.json"
+#: The provenance field naming the engine version that scanned the table's order at
+#: derivation; a table that has it is opened without that scan (#536).
+ORDER_VERIFIED = "order_verified"
 
 #: Each array file's dtype; `DbsnpRsids` refuses any other.
 TABLE_DTYPES: Final[dict[str, np.dtype[Any]]] = {
@@ -802,13 +806,19 @@ class RsidLookup:
 class DbsnpRsids:
     """A derived CPRA → rsid table, memory-mapped read-only (`derive_dbsnp_rsids` writes it)."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, recheck: bool = False) -> None:
+        """Open the table. One derived with `order_verified` is trusted for its order once
+        every file's recorded size and mtime match; an older one is scanned in full, with a
+        warning. ``recheck`` scans in full whatever the provenance says."""
         self.path = path
         try:
             self.provenance: dict[str, Any] = json.loads((path / PROVENANCE).read_text())
         except (OSError, ValueError) as exc:
             raise UnreadableDbsnpRsids(f"{path}: no readable {PROVENANCE}: {exc}") from exc
         self._check_format()
+        self.verified = ORDER_VERIFIED in self.provenance
+        if self.verified:
+            self.check_recorded_files()  # before any file is read
         self.snv_key = self._load(SNV_KEY)
         self.snv_rsid = self._load(SNV_RSID)
         self.other_site = self._load(OTHER_SITE)
@@ -818,8 +828,54 @@ class DbsnpRsids:
         self.merged_rsid = self._load(MERGED_RSID)
         self.merged_current_rsid = self._load(MERGED_CURRENT_RSID)
         self._check_lengths()
-        self._check_order()
+        if not self.verified:
+            warnings.warn(
+                f"{path}: this dbSNP table records no order_verified, so its order is "
+                "scanned in full on every open (about 18 s) and its files hashed by every "
+                "checkpoint. Derive it again with this engine (derive-dbsnp-rsids)",
+                stacklevel=2,
+            )
+        if recheck or not self.verified:
+            self._check_order()
         self.disputes = self._read_disputes()
+
+    def recorded_outputs(self) -> dict[str, dict[str, Any]]:
+        """The size, mtime (ns) and SHA-256 derivation recorded for each file, refused
+        unless every file the reader consumes has all three (#536)."""
+        outputs = self.provenance.get("outputs")
+        if not isinstance(outputs, dict):
+            raise UnreadableDbsnpRsids(f"{self.path}: {PROVENANCE} records no outputs")
+        for name in (*TABLE_DTYPES, DISPUTES):
+            entry = outputs.get(name)
+            if (
+                not isinstance(entry, dict)
+                or not all(type(entry.get(key)) is int for key in ("bytes", "mtime_ns"))
+                or not isinstance(entry.get("sha256"), str)
+            ):
+                raise UnreadableDbsnpRsids(
+                    f"{self.path}: {PROVENANCE} records no size, mtime and SHA-256 for {name}"
+                )
+        return outputs
+
+    def check_recorded_files(self) -> None:
+        """Refuse, naming the file, any recorded file whose size or mtime is not the one
+        derivation recorded. An edit that kept both is not seen here: `validate-reference`
+        re-hashes (#536)."""
+        for name, entry in sorted(self.recorded_outputs().items()):
+            try:
+                stat = (self.path / name).stat()
+            except OSError as exc:
+                raise UnreadableDbsnpRsids(f"{self.path}: {name} is unreadable: {exc}") from exc
+            for label, found, recorded in (
+                ("size", stat.st_size, entry.get("bytes")),
+                ("mtime_ns", stat.st_mtime_ns, entry.get("mtime_ns")),
+            ):
+                if found != recorded:
+                    raise UnreadableDbsnpRsids(
+                        f"{self.path}: {name} {label} is {found}, derivation recorded "
+                        f"{recorded}: the file changed after derivation (or was copied "
+                        "without its mtime). Restore it, or derive the table again"
+                    )
 
     def _check_format(self) -> None:
         """Refuse a table of another format, or of a version other than the integer
@@ -1319,6 +1375,7 @@ def derive_dbsnp_rsids(
             "excluded_contigs": _excluded_record(excluded_counts),
             "byte_genome": genome_record,
             "outputs": outputs,
+            ORDER_VERIFIED: {"engine_version": version},
             "command": command,
             "opengwasdb_version": version,
             "opengwasdb_commit": commit,
@@ -1326,9 +1383,67 @@ def derive_dbsnp_rsids(
         }
     )
     (partial / PROVENANCE).write_text(json.dumps(provenance, indent=1, sort_keys=True) + "\n")
-    DbsnpRsids(partial)  # the reader's own checks, before the table is published
+    DbsnpRsids(partial, recheck=True)  # the one order scan, before the table is published
     os.rename(partial, output)
     return DerivedRsids(output, provenance)
+
+
+def validate_reference(path: Path, *, workers: int = 8) -> list[str]:
+    """Every problem found re-checking the table at ``path`` against its provenance (#536).
+
+    Re-hashes each recorded file, compares size and mtime, and re-runs the order scan the
+    open skips; it is what finds an edit that kept a file's size and mtime. It never
+    writes. A table that records no ``outputs`` is refused outright."""
+    try:
+        provenance = json.loads((path / PROVENANCE).read_text())
+    except (OSError, ValueError) as exc:
+        return [f"{path}: no readable {PROVENANCE}: {exc}"]
+    outputs = provenance.get("outputs")
+    if not isinstance(outputs, dict) or not outputs:
+        return [f"{path}: {PROVENANCE} records no outputs to check"]
+    names = sorted(outputs)
+    with ThreadPoolExecutor(max_workers=workers) as pool:  # hashlib releases the GIL
+        sums = list(pool.map(lambda n: _hash_if_present(path / n), names))
+    problems = [
+        problem
+        for name, sha in zip(names, sums, strict=True)
+        for problem in _file_problems(path / name, outputs[name], sha)
+    ]
+    if ORDER_VERIFIED not in provenance:
+        problems.append(f"{PROVENANCE}: records no {ORDER_VERIFIED}; derive the table again")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            DbsnpRsids(path, recheck=True)
+    except (UnreadableDbsnpRsids, DbsnpError) as exc:
+        problems.append(f"open and order scan: {exc}")
+    return problems
+
+
+def _file_problems(file: Path, entry: dict[str, Any], sha: str | None) -> list[str]:
+    """How ``file`` (its SHA-256 ``sha``, None if absent) differs from its receipt."""
+    if sha is None:
+        return [f"{file.name}: missing"]
+    stat = file.stat()
+    found: list[tuple[str, object, object]] = [
+        ("SHA-256", sha, entry.get("sha256")), ("size", stat.st_size, entry.get("bytes")),
+    ]
+    if "mtime_ns" in entry:
+        found.append(("mtime_ns", stat.st_mtime_ns, entry["mtime_ns"]))
+    return [
+        f"{file.name}: {label} {value}, derivation recorded {recorded}"
+        for label, value, recorded in found if value != recorded
+    ]
+
+
+def _hash_if_present(file: Path) -> str | None:
+    if not file.exists():
+        return None
+    sha = hashlib.sha256()
+    with file.open("rb") as stream:
+        while chunk := stream.read(1 << 24):
+            sha.update(chunk)
+    return sha.hexdigest()
 
 
 def _genome_record(byte_genome: Path) -> dict[str, Any]:
@@ -1366,7 +1481,10 @@ def _output_checksums(pool: ProcessPoolExecutor, out: Path) -> dict[str, dict[st
     """Each output file's size and SHA-256 (the provenance cannot name its own)."""
     names = sorted(p.name for p in out.iterdir() if p.name != PROVENANCE)
     sums = dict(zip(names, pool.map(file_checksums, [out / n for n in names]), strict=True))
-    return {n: {"bytes": c["bytes"], "sha256": c["sha256"]} for n, c in sums.items()}
+    return {
+        n: {"bytes": c["bytes"], "mtime_ns": (out / n).stat().st_mtime_ns, "sha256": c["sha256"]}
+        for n, c in sums.items()
+    }
 
 
 def _contig_jobs(vcf: Path, genome: Path, parts: Path) -> list[_ContigJob]:
