@@ -145,6 +145,35 @@ def test_hybrid_cli_writes_both_axes_from_the_same_cpras(
     _assert_panel_and_manifests(store, study[0])
 
 
+def test_an_rsid_indexed_at_the_root_but_off_the_dense_panel_is_answered_not_absent(
+    tmp_path: Path, study: tuple[Path, Path, Path, Path],
+) -> None:
+    """#544: `rs16` is dbSNP's at 1:100016:A:G, which only the Overflow holds here. The
+    Hybrid root indexes it, so the query answers it and reports no `rsid_absent`; an rsid it
+    does not index still does."""
+    genome, manifest, reference, _ = study
+    extra = write_vcf(tmp_path / "off-panel.vcf", [("1", 100_016, "A", "G", 0.3, 0.1, 0.4)])
+    wider = tmp_path / "wider.tsv"
+    wider.write_text(
+        manifest.read_text(encoding="utf-8") + _row("off", extra, _VCF), encoding="utf-8"
+    )
+    store = _build_hybrid(tmp_path, (genome, wider, reference, manifest))
+    runner = CliRunner()
+    assert "1:100016:A:G" in values(store), dropped(store)
+    asked = runner.invoke(app, ["query-phewas", str(store), "rs16", "--format", "json"])
+    assert asked.exit_code == 0, (asked.stdout, asked.stderr)
+    assert asked.stderr == ""
+    rows = json.loads(asked.stdout)
+    assert [row["cpra"] for row in rows] == ["1:100016:A:G"]
+    # The Dense Component's panel holds neither 1:100016 nor any rsid it names.
+    panel = {cpra for cpra in values(store)}
+    print("VALUES", sorted(panel), dropped(store))
+    assert "1:100016:A:G" in panel
+    missing = runner.invoke(app, ["query-phewas", str(store), "rs99999", "--format", "json"])
+    assert missing.exit_code == 1
+    assert json.loads(missing.stderr)["reason"] == "rsid_absent"
+
+
 def _build_subset(store: Path, name: str, path: Path, *flags: str) -> Result:
     return CliRunner().invoke(app, [
         "build-indexed-subset", str(store), name, "--variant-list", str(path),

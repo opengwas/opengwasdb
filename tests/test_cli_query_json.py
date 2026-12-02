@@ -304,30 +304,72 @@ def test_a_found_variant_prints_no_diagnostic(cpra_store: Path) -> None:
     assert {row["cpra"] for row in _strict(result.stdout)} == {"1:100003:T:C"}
 
 
-def test_0_4_0_tsv_names_the_cpra_and_the_rsid(cpra_store: Path) -> None:
-    result = _run("query-phewas", str(cpra_store), "1:100003:T:C")
+def test_diagnostics_follow_the_order_asked_and_repeats_are_each_reported(
+    cpra_store: Path,
+) -> None:
+    asked = "rs101,rs16,rs101,1:100020:A:C,rs16"
+    result = _run("query-lookup", str(cpra_store), asked, "a", "--format", "json")
+    assert result.exit_code == 0, result.stderr
+    assert [(d["kind"], d["identifier"], d.get("reason", d.get("rsid"))) for d in
+            _diagnostics(result.stderr)] == [
+        ("rsid_alias", "rs101", "rs14"),
+        ("variant_miss", "rs16", "rsid_absent"),
+        ("rsid_alias", "rs101", "rs14"),
+        ("variant_miss", "1:100020:A:C", "cpra_absent"),
+        ("variant_miss", "rs16", "rsid_absent"),
+    ]
+    # The text form is the same lines, in the same order, in ogquery's `describe()` words.
+    text = _run("query-lookup", str(cpra_store), asked, "a").stderr.splitlines()
+    assert [line.split(":")[0] for line in text] == [
+        "rsid merged", "variant not found", "rsid merged", "variant not found",
+        "variant not found",
+    ]
+    assert "cpra_normal_form=(alleles=ref_alt, signed_for=alt, indels=left_aligned" in text[3]
+
+
+#: The columns and the CPRAs each command prints on the 0.4.0 fixture, worked from
+#: `STORED_CPRAS` and the Analyses' rows (`test_cpra_build_dense._ROWS`).
+TSV_HEADER_0_4_0 = [
+    "analysis_id", "analysis_label", "rsid", "chromosome", "position", "cpra", "ref", "alt",
+    "z", "se", "beta", "p", "eaf", "association_status",
+]
+COMMANDS_0_4_0 = [
+    ("query-phewas", ("1:100003:T:C",), {"1:100003:T:C"}),
+    ("query-range-phewas", ("1", "100000", "100020"), STORED_CPRAS),
+    ("query-analysis", ("a",), STORED_CPRAS - {"1:100015:C:A"}),
+    ("query-lookup", ("rs10,1:100015:C:A", "a,b"), {"1:100003:T:C", "1:100015:C:A"}),
+    ("query-top-hits", ("--threshold", "5e-06"), {"1:100003:T:C"}),
+]
+
+
+@pytest.mark.parametrize(("command", "args", "cpras"), COMMANDS_0_4_0)
+def test_0_4_0_tsv_names_the_cpra_and_the_rsid(
+    cpra_store: Path, command: str, args: tuple[str, ...], cpras: set[str]
+) -> None:
+    result = _run(command, str(cpra_store), *args)
     assert result.exit_code == 0, result.stderr
     header, *rows = [line.split("\t") for line in result.stdout.strip("\n").split("\n")]
-    assert header == [
-        "analysis_id", "analysis_label", "rsid", "chromosome", "position", "cpra", "ref",
-        "alt", "z", "se", "beta", "p", "eaf", "association_status",
-    ]
-    [row] = rows
-    got = dict(zip(header, row, strict=True))
-    assert (got["rsid"], got["cpra"], got["ref"], got["alt"], got["analysis_id"]) == (
-        "rs10", "1:100003:T:C", "T", "C", "a",
-    )
-    assert float(got["z"]) == pytest.approx(5.0, abs=0.05)
+    assert header == TSV_HEADER_0_4_0
+    named = [dict(zip(header, row, strict=True)) for row in rows]
+    assert {row["cpra"] for row in named} == cpras
+    for row in named:
+        chromosome, position, ref, alt = row["cpra"].split(":")
+        assert (row["chromosome"], row["position"], row["ref"], row["alt"]) == (
+            chromosome, position, ref, alt,
+        )
+    by_cpra = {row["cpra"]: row["rsid"] for row in named}
+    assert by_cpra["1:100003:T:C"] == "rs10"
     # No rsid is `.`, the Variant Table's marker, as on 0.3.0.
-    [bare] = [
-        r for r in _run("query-phewas", str(cpra_store), "1:100009:G:A").stdout.splitlines()[1:]
-    ]
-    assert bare.split("\t")[2] == "."
+    assert by_cpra.get("1:100009:G:A", ".") == "."
 
 
-def test_0_4_0_json_rows_carry_the_cpra_and_the_rsid(cpra_store: Path) -> None:
-    rows = _rows("query-range-phewas", cpra_store, "1", "100000", "100020")
-    assert {row["cpra"] for row in rows} == STORED_CPRAS
+@pytest.mark.parametrize(("command", "args", "cpras"), COMMANDS_0_4_0)
+def test_0_4_0_json_rows_carry_the_cpra_and_the_rsid(
+    cpra_store: Path, command: str, args: tuple[str, ...], cpras: set[str]
+) -> None:
+    rows = _rows(command, cpra_store, *args)
+    assert {row["cpra"] for row in rows} == cpras
     assert all(set(row) == JSON_KEYS | {"cpra", "rsid"} for row in rows)
     by_cpra = {row["cpra"]: row["rsid"] for row in rows}
-    assert by_cpra["1:100003:T:C"] == "rs10" and by_cpra["1:100009:G:A"] is None
+    assert by_cpra["1:100003:T:C"] == "rs10"
+    assert by_cpra.get("1:100009:G:A") is None

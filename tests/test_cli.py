@@ -200,6 +200,61 @@ def test_cli_default_tsv_shows_materialised_eaf(tmp_path):
     assert float(rows[0][header.index("eaf")]) == pytest.approx(0.75, abs=1e-6)
 
 
+# Literal bytes of a 0.3.0 Store's query output, so a change for 0.4.0 (#544) cannot move it:
+# the `alid` columns, no `cpra`, nothing on stderr, exit 0. Captured from `main` before #544.
+_LEGACY_HEADER = "\t".join([
+    "analysis_id", "analysis_label", "chromosome", "position", "alid", "effect_allele",
+    "other_allele", "z", "se", "beta", "p", "eaf", "association_status",
+]) + "\n"
+_LEGACY_ROWS = {
+    key: "\t".join(fields) + "\n"
+    for key, fields in {
+        "a1": ("a1", "Height primary", "1", "100", "1:100:A:G", "A", "G", "2", "0.0999756",
+               "0.199951", "0.0455", ".", "observed"),
+        "a2": ("a2", "Disease primary", "1", "100", "1:100:A:G", "A", "G", "6", "0.199951",
+               "1.19971", "1.97e-09", ".", "observed"),
+        "a2-300": ("a2", "Disease primary", "1", "300", "1:300:A:G", "A", "G", "6", "0.5",
+                   "3", "1.97e-09", ".", "observed"),
+        "a1-200": ("a1", "Height primary", "1", "200", "1:200:C:T", "C", "T", "-3",
+                   "0.199951", "-0.599854", "0.0027", ".", "observed"),
+    }.items()
+}
+_LEGACY_JSON = (
+    '[{"analysis_index": 0, "association_status": "observed", "beta": 0.199951171875, '
+    '"eaf": null, "log10_p": -1.341986084476956, "pval": 0.04550026389635844, '
+    '"se": 0.0999755859375, "variant_index": 0, "z": 2.0}, {"analysis_index": 1, '
+    '"association_status": "observed", "beta": 1.19970703125, "eaf": null, '
+    '"log10_p": -8.704834331812725, "pval": 1.9731752900754024e-09, '
+    '"se": 0.199951171875, "variant_index": 0, "z": 6.0}]\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("args", "keys"),
+    [
+        (["query-phewas", "rs1"], ["a1", "a2"]),
+        (["query-lookup", "rs1,rs3", "a1,a2"], ["a1", "a2", "a2-300"]),
+        (["query-range-phewas", "1", "1", "500"], ["a1", "a2", "a1-200", "a2-300"]),
+        (["query-top-hits"], ["a2", "a2-300"]),
+    ],
+)
+def test_a_0_3_0_stores_query_output_is_byte_for_byte_unchanged(
+    tmp_path, source_path, args, keys
+):
+    store_path, _ = _fixture_store(tmp_path, source_path)
+    result = CliRunner().invoke(app, [args[0], str(store_path), *args[1:]])
+    assert result.exit_code == 0
+    assert result.stderr == ""
+    rows = "".join(_LEGACY_ROWS[key] for key in keys)
+    assert result.stdout == _LEGACY_HEADER + rows
+
+
+def test_a_0_3_0_stores_json_output_is_byte_for_byte_unchanged(tmp_path, source_path):
+    store_path, _ = _fixture_store(tmp_path, source_path)
+    result = CliRunner().invoke(app, ["query-phewas", str(store_path), "rs1", "--format", "json"])
+    assert (result.exit_code, result.stdout, result.stderr) == (0, _LEGACY_JSON, "")
+
+
 def test_cli_query_variant_info_adds_only_rsid(tmp_path, source_path):
     runner = CliRunner()
     store_path, _ = _fixture_store(tmp_path, source_path)

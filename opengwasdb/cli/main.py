@@ -2785,8 +2785,10 @@ def query_phewas_command(
     """Extract one variant across all analyses (PheWAS)."""
 
     query = query_store(store_path)
-    _emit(query, query.phewas(identifier), output_format, include_variant_info,
-          store_path=store_path, requested=[identifier])
+    _emit(
+        query, query.phewas(identifier), output_format, include_variant_info,
+        requested=[identifier],
+    )
 
 
 @app.command("query-range-phewas")
@@ -2801,8 +2803,7 @@ def query_range_phewas_command(
     """Regional PheWAS: all variants in a genomic range across all analyses."""
 
     query = query_store(store_path)
-    _emit(query, query.range_phewas(chromosome, start, end), output_format, include_variant_info,
-          store_path=store_path)
+    _emit(query, query.range_phewas(chromosome, start, end), output_format, include_variant_info)
 
 
 @app.command("query-analysis")
@@ -2826,7 +2827,7 @@ def query_analysis_command(
         # matrix (issue #265): name the Store and subset and stop.
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
-    _emit(query, result, output_format, include_variant_info, store_path=store_path)
+    _emit(query, result, output_format, include_variant_info)
 
 
 @app.command("query-lookup")
@@ -2846,8 +2847,7 @@ def query_lookup_command(
     except UnknownAnalysisError as refused:
         typer.echo(f"error: {refused}", err=True)
         raise typer.Exit(1) from refused
-    _emit(query, result, output_format, include_variant_info,
-          store_path=store_path, requested=asked)
+    _emit(query, result, output_format, include_variant_info, requested=asked)
 
 
 @app.command("query-top-hits")
@@ -2866,7 +2866,7 @@ def query_top_hits_command(
     except UnstoredThresholdError as refused:
         typer.echo(str(refused), err=True)
         raise typer.Exit(code=1) from refused
-    _emit(query, result, output_format, include_variant_info, store_path=store_path)
+    _emit(query, result, output_format, include_variant_info)
 
 
 QueryFacade = StoreQuery | RaggedStoreQuery | HybridStoreQuery
@@ -2878,7 +2878,6 @@ def _emit(
     output_format: OutputFormat,
     include_variant_info: bool,
     *,
-    store_path: Path,
     requested: Sequence[str] = (),
 ) -> None:
     """Print the answer, then what the query has to say about the identifiers it was asked.
@@ -2887,7 +2886,7 @@ def _emit(
     under `--format json`) and every row names its CPRA and rsid; the command exits 1 only
     when every identifier asked missed. A release before 0.4.0 prints its `alid` rows and no
     diagnostic, as before."""
-    report = report_on(store_path, result, requested)
+    report = report_on(query, result, requested)
     as_json = output_format is OutputFormat.json
     if as_json:
         _emit_json(result, names=_cpra_names(query, result) if report.cpra_keyed else None)
