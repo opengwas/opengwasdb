@@ -15,9 +15,11 @@ The fixture is the interim layout and the one-Store layout of the same inputs, a
   effective keep and the main Store's borrowed PC Check (ADR 0109, D5);
 - the **one Store**: the three filesets together, built with the panel's keep.
 
-LD on Y and MT read from the one Store must equal LD read from the separate Stores, code for code
-and NaN for NaN. The separate Stores are the independent source: their path (a fileset built
-alone, with its own keep) is today's.
+LD on Y and MT read from the one Store must equal, code for code and NaN for NaN, LD computed
+without the code under test: `genotypes_base`'s least squares on the design (the base branch's
+adjustment) over each Effective Keep's samples. The separate Stores are built by the code under
+test, so they are not the control: they and the one Store could agree while both differed from a
+build before #538 (review 538b).
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import build_fixtures as fx
+import genotypes_base as base
 import numpy as np
 import numpy.typing as npt
 import panel_genome
@@ -35,19 +38,17 @@ import pytest
 import test_build_ploidy as ploidy
 import testdata
 from ogquery.ld.format import InputError
-from ogquery.ld.query.kind import open_kind
 from ogquery.ld.query.ldstore import open as open_ld_store
 from store_copies import private_sidecar_copy
+from test_build_borrowed_pc_check import record
 
 import opengwasdb.ld
-from opengwasdb.ld.build import build_genotypes
+from opengwasdb.ld.build import build_genotypes, haploid
 from opengwasdb.ld.build.haploid import _write_keep
 from opengwasdb.ld.build.inputs import Samples, psam_column, psam_iids, read_keep
-from opengwasdb.ld.format import NEAR_BP
+from opengwasdb.ld.format import FAR_BP, NEAR_BP, REncoding
 
 K = 10
-#: A missing call, as a pgen holds it.
-MISSING = -9
 
 
 def mt_covered() -> list[str]:
@@ -73,7 +74,7 @@ def filesets(root: Path) -> dict[str, Path]:
     y = ploidy.write(root / "y", "Y", calls)
     shutil.copyfile(ploidy.males_keep(root), root / "y.keep")
     mt_calls = calls.copy()
-    mt_calls[:, uncovered()] = MISSING
+    mt_calls[:, uncovered()] = haploid._MISSING
     mt = ploidy.write(root / "mt", "MT", mt_calls, positions=ploidy.mt_positions())
     covered = mt_covered()
     _write_keep(root / "mt.keep", covered)
@@ -138,12 +139,6 @@ def mt_store(made: dict[str, Path], genome: Path, main: Path) -> Path:
     return _alone(made, genome, main, "mt")
 
 
-def record(store: Path) -> dict[str, Any]:
-    found = open_kind(store).record()
-    assert isinstance(found, dict)
-    return found
-
-
 def keys(store: Path, chrom: str) -> list[str]:
     """The CPRAs `store` holds on `chrom`, in its order."""
     with open_ld_store(store) as ld:
@@ -176,19 +171,65 @@ def test_the_fixture_s_masks_are_not_the_whole_axis(
     assert max(positions) - min(positions) > NEAR_BP
 
 
+def _oracle_codes(chrom: str, alids: list[str], covariates: list[str]) -> npt.NDArray[np.float64]:
+    """The codes the one Store must give on `chrom`, by an independent path: the fileset's calls
+    as `filesets` writes them, over its Effective Keep's samples (psam order, the axis's), with
+    the intercept and the main Store's chosen PCs over those samples regressed out by
+    `genotypes_base` (least squares on the design, the base branch's adjustment, no QR), r signed
+    for ALT and quantised. A pair is NaN past far_bp, or past near_bp with a code below the far
+    floor of t_far(n, k) = 20.84 / (n − k − 1). Keys are matched to pvar records by position and
+    alleles, so no row map of the Store under test is read."""
+    calls = ploidy.hemizygous(fx.hard_calls()[ploidy.chr22()], np.ones(ploidy.N, dtype=np.bool_))
+    psam = psam_iids(testdata.panel().psam, fx.PANEL_ID)
+    if chrom == "Y":
+        kept = ploidy.MALES
+        positions = testdata.variants().pos[ploidy.chr22()]
+    else:
+        covered = set(mt_covered())
+        kept = np.array([iid in covered for iid in psam])
+        positions = ploidy.mt_positions()
+    text = fx.pvar_lines()
+    at = {
+        (int(position), *text[1 + int(row)].split("\t")[3:5]): i
+        for i, (row, position) in enumerate(zip(ploidy.chr22(), positions, strict=True))
+    }
+    rows = np.array([at[(int(p), r, a)] for _, p, r, a in (key.split(":") for key in alids)])
+    pcs = testdata.pcs()
+    by_iid = {iid: i for i, iid in enumerate(pcs.iids)}
+    columns = [pcs.names.index(name) for name in covariates]
+    values = pcs.values[[by_iid[iid] for iid in np.array(psam)[kept]]][:, columns]
+    dosages = calls[rows][:, kept].astype(np.float64)
+    unit = base.unit_vectors(
+        dosages, base.covariates(covariates, values, int(kept.sum())), np.ones(len(rows), bool)
+    )
+    enc = REncoding(fx.R_SCALE)
+    codes = enc.quantise(np.clip(unit @ unit.T, -1, 1)).astype(np.float64)
+    floor = enc.far_code_floor(max(0.001, 20.84 / (int(kept.sum()) - len(covariates) - 1)))
+    apart = np.abs(positions[rows][:, None] - positions[rows][None, :])
+    codes[(apart > FAR_BP) | ((apart > NEAR_BP) & (np.abs(codes) < floor))] = np.nan
+    return codes
+
+
 @pytest.mark.parametrize("chrom", ["Y", "MT"])
-def test_ld_on_y_and_mt_from_the_one_store_equals_the_separate_store_s(
-    one: Path, chrom: str, request: pytest.FixtureRequest
+def test_ld_on_y_and_mt_from_the_one_store_equals_an_independent_oracle(
+    main: Path, one: Path, chrom: str
 ) -> None:
-    separate: Path = request.getfixturevalue(f"{chrom.lower()}_store")
-    alids = keys(separate, chrom)
+    """LD on Y and MT read from the one Store equals, code for code and NaN for NaN, LD computed
+    without the code under test (`_oracle_codes`), so the one Store and a standalone Store built
+    by the same code cannot agree while both differ from a build before #538 (review 538b)."""
+    alids = keys(one, chrom)
     assert len(alids) > 100
-    assert keys(one, chrom) == alids, "the one Store keeps the same variants"
-    expected = matrix(separate, alids)
-    assert (np.abs(expected[~np.isnan(expected)]) < 1).any(), "r is not all ±1"
+    covariates = record(main)["adjustment"]["covariates"]
+    assert len(covariates) == K, "the PCs are the main Store's chosen ten"
+    expected = _oracle_codes(chrom, alids, covariates)
+    held = ~np.isnan(expected)
+    assert (np.abs(expected[held]) < fx.R_SCALE).any(), "r is not all ±1"
     if chrom == "Y":  # MT spans 6 kb; Y's chr22 positions span 34 Mb, past near_bp
-        assert np.isnan(expected).any(), "some far pairs on Y are below Y's t_far"
-    np.testing.assert_array_equal(matrix(one, alids), expected)
+        assert (~held).any(), "some far pairs on Y are below Y's t_far"
+    found = REncoding(fx.R_SCALE)
+    actual = matrix(one, alids)
+    np.testing.assert_array_equal(np.isnan(actual), ~held)
+    np.testing.assert_array_equal(found.quantise(actual[held]), expected[held])
 
 
 # ── seam 2: a sample outside a chromosome's mask is never read as a genotype ────────────────

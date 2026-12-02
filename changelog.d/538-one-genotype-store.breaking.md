@@ -30,7 +30,7 @@
   `record.conversions` takes each pgen's `samples_sha256`, and `SidecarWriter` takes `masks` and
   `chromosome_masks`. New: `opengwasdb.ld.genotypes.mask`, `variant_set.masked_variant_set`,
   `passes.Plan.masks`, `sexes_of` and `masked_pgens`, `passes.fileset_covariates` and
-  `require_fileset_chromosomes`, `adjust.Covariates.dropped` and `k_kept`, `inputs.pvar_chromosomes`, `variant_set.chromosome_of` and
+  `require_fileset_chromosomes`, `adjust.dependent_pcs` and `RESOLVED`, `inputs.pvar_chromosomes`, `variant_set.chromosome_of` and
   `alleles.Sexes.subset`, and `alleles.require_males`' `keep`; `alleles.MALE` and `FEMALE`, and the psam SEX read, are ogquery's.
   Clumping reads Y and MT from the one Store: given as an ancestry's `--ld-store`, a 0.3.0
   Genotype Store holding them clumps its Y and MT rows at each chromosome's t_far, and
