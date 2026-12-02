@@ -127,6 +127,8 @@ LIFT_RSID_CASES = [
     (20_045, "rs\u00b2", False),  # names no rs identifier: `rs` and a superscript two
     # rs9001 in Arabic-Indic digits: no rs identifier, so never read as the far rs9001
     (20_049, "rs\u0669\u0660\u0660\u0661", False),
+    # More digits than any rsid has (4,301, past `int`'s string limit): no rs identifier
+    (20_053, "rs" + "9" * 4_301, False),
 ]
 #: dbSNP's records for them: ``(contig, position, rsid, REF, ALT)``, REF the genome's.
 _LIFT_RSID_RECORDS = [

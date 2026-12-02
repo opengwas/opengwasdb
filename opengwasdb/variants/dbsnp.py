@@ -285,14 +285,20 @@ def dbsnp_spelling(label: str, pos: int, ref: str, alt: str) -> str:
     return f"{label}:{pos}:{ref}:{alt}"
 
 
+#: More digits than any rsid has (an unsigned 64-bit integer's 20): an ``rsN`` with more
+#: is no rs identifier, and is never handed to `int`, which refuses past 4,300 digits.
+RS_DIGITS_MAX: Final = 20
+
+
 def parse_rsid(identifier: str) -> int:
     """The rs number of dbSNP's ``rsN``, refused (`MalformedDbsnpRecord`, `RsidTooWide`)
-    unless it is one rs identifier that `RSID_DTYPE` holds. N is ASCII digits alone:
-    `int` reads other scripts' digits too, so Arabic-Indic one-two would be rs12."""
+    unless it is one rs identifier that `RSID_DTYPE` holds. N is ASCII digits alone, at
+    most `RS_DIGITS_MAX` of them: `int` reads other scripts' digits too, so Arabic-Indic
+    one-two would be rs12."""
     digits = identifier[2:]
     if (
         not identifier.startswith("rs") or not (digits.isascii() and digits.isdigit())
-        or digits[0] == "0"
+        or digits[0] == "0" or len(digits) > RS_DIGITS_MAX
     ):
         raise MalformedDbsnpRecord(f"{identifier!r} is not one rs identifier, rsN")
     rsid = int(digits)

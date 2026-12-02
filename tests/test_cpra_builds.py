@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from ogquery.alid import RSID_WIDTH
 from ogquery.format import CpraNormalForm, CpraSequence
 from ogquery.genome import ByteGenome, ByteGenomeMismatch, write_byte_genome
 from ogquery.release import open_release
@@ -441,10 +442,14 @@ def test_without_a_dbsnp_table_no_lifted_site_is_asked_where_dbsnp_places_its_rs
 ) -> None:
     """#543: a build with no dbSNP table (0.3.0, no `--byte-genome`) keeps every lifted
     site as before, its far rsids with it."""
-    # A 0.3.0 axis stores rsids as ASCII and refuses any other ID (`write_variant_axis`),
-    # so the cases naming none in other digits are left out here.
-    cases = [case for case in LIFT_RSID_CASES if case[1].isascii()]
-    assert len(cases) == len(LIFT_RSID_CASES) - 2
+    # A 0.3.0 axis stores rsids as ASCII of at most `RSID_WIDTH` bytes and refuses any
+    # other ID (`write_variant_axis`), so the cases naming none in other digits, and the
+    # one of 4,301 digits, are left out here.
+    cases = [
+        case for case in LIFT_RSID_CASES
+        if case[1].isascii() and len(case[1]) <= RSID_WIDTH
+    ]
+    assert len(cases) == len(LIFT_RSID_CASES) - 3
     store = _lift_rsid_study(tmp_path, None, None, cases)
     axis = open_release(store).variant_axis(aliases=False)
     rows = np.arange(axis.n_variants, dtype=np.int64)

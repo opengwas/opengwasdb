@@ -420,7 +420,7 @@ def _cpras_placed(routed: RoutedColumn, cpras: list[str]) -> list[str]:
         pytest.param(
             [("rs14", "T", "C", True), ("RS16", "T", "C", False), ("16", "T", "C", False),
              ("", "T", "C", True), ("rs\u00b2", "T", "C", False),
-             ("rs\u0661\u0664", "T", "C", False)],
+             ("rs\u0661\u0664", "T", "C", False), ("rs" + "1" * 4_301, "T", "C", False)],
             id="unreadable",
         ),
     ],
@@ -435,7 +435,8 @@ def test_each_unplaced_row_is_judged_on_its_own_rsid(
     alleles in lower case: the same Routing Key, the one Pass 2 matches every spelling by,
     so its rsid is judged against the same CPRA and it is still dropped. ``unreadable``:
     an rsid cell that names no rs identifier dbSNP could hold (``RS16``, a bare ``16``,
-    ``rs`` and a superscript two, or rs14 in Arabic-Indic digits, never read as rs14) is
+    ``rs`` and a superscript two, rs14 in Arabic-Indic digits, never read as rs14, or an
+    rs and 4,301 digits, more than any rsid has) is
     not an absent one, so its row is dropped; an empty cell is absent, and kept."""
     specs = [
         SourceSpec(
