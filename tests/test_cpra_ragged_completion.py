@@ -112,7 +112,8 @@ def test_cli_preserves_observed_rows_and_adds_only_retained_cpras(
         with pytest.warns(RsidAliasWarning, match="identifier=rs116 rsid=rs16"):
             rows = query.variants(["rs116"])
         assert [(row["cpra"], row["rsid"]) for row in rows.values()] == [(_NAMED, "rs16")]
-        assert query.variants(["rs12", "rs13"]) == {}
+        assert [r["rsid"] for r in query.variants(["rs12"]).values()] == ["rs12"]
+        assert query.variants(["rs13"]) == {}
     verdict_path = tmp_path / "observed-view.json"
     checked = runner.invoke(app, [
         "check-observed-view", str(inputs.source), str(inputs.destination), "--seed", "2",

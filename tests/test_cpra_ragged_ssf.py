@@ -138,7 +138,7 @@ def test_a_ragged_ssf_build_stamps_0_4_0_and_uses_dbsnp_names(ragged: Path, geno
     assert not {n for n in names if "alid" in n}
     assert names.isdisjoint({"variant_rsid_bytes.npy", "variant_rsid_rows.npy"})
     assert manifest["provenance"]["dbsnp"]["variants"] == {
-        "named": 3, "absent": 5, "disputed": 1,
+        "named": 4, "absent": 5, "disputed": 1,
     }
     with open_release(ragged).query() as query:
         names_by_cpra = {
@@ -146,6 +146,7 @@ def test_a_ragged_ssf_build_stamps_0_4_0_and_uses_dbsnp_names(ragged: Path, geno
         }
     assert names_by_cpra == dict.fromkeys(_EXPECTED) | {
         "1:100003:T:C": "rs10", "1:100003:T:G": "rs10", "1:100013:C:T": "rs14",
+        "1:100011:C:T": "rs12",  # given rs12 and rs13 by dbSNP: the lowest names it
     }
     assert_named_axis_validates(ragged, genome, ragged.parent / "dbsnp" / "table")
 

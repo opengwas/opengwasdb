@@ -2514,7 +2514,8 @@ def derive_dbsnp_rsids_command(
         {
             "path": str(derived.path),
             "rows": provenance["rows"],
-            "disputes": provenance["derivation"]["counts"].get("disputes", 0),
+            "disputes": provenance["disputes"]["resolved"],
+            "rsids_dropped": provenance["disputes"]["rsids_dropped"],
             "seconds": provenance["seconds"],
         }
     )

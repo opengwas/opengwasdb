@@ -299,12 +299,15 @@ def _table_identity_faults(target: Target, table: DbsnpRsids) -> Iterator[str]:
             table.provenance.get("byte_genome", {}).get("sequence_digest"),
             named["table"]["sequence_digest"],
         ),
+        # Version 1 withheld a disputed CPRA and version 2 names it (ADR 0110 §1).
+        ("format_version", table.provenance.get("format_version"),
+         named["table"].get("format_version")),
     )
     for what, held, wanted in pairs:
         if held != wanted:
             yield (
                 f"the dbSNP table's {what} is {held}, but the release's provenance.dbsnp "
-                f"names {wanted}: another dbSNP release"
+                f"names {wanted}: not the table it was named from"
             )
 
 
