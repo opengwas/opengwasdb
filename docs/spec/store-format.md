@@ -3286,7 +3286,7 @@ equivalently powered.
 
 | File | Holds |
 |---|---|
-| `<ancestry>/cpra_panel.json` | `{"cpra_panel": {...}}`: `format` (`cpra_native`), `format_version`, `ancestry`, `sequence_digest` (a SHA-256), `sources` (each `kind`, `id`, `location` and `digest`, the SHA-256 of the source's provenance as canonical JSON, ADR 0106 §4; none empty), `rules` (`mac_min` 50, `mac_min_haploid` 10, `stored_variance` 0.99, `block_bounds` `inclusive`, `ld`, by each source's `kind`, how it gives a block's LD; `samples`; `regions`, each regions file the blocks were read from, its `path` and `sha256`), `blocks` (by `<chrom>/<start>-<end>`: `source`, an index into `sources`; `n_variants`; `n_dropped_mac`; `n`, the samples the chromosome is read from; `source_mac_floor`; `mac_floor`, the floor applied; `rank`; `components`; `variance`; `files`, the block's table and `.ldeig.npz` by their paths under `<ancestry>`, each its `size` and `sha256`; for a block from an LD Store, and only such a block, `quantisation`, required: its `scale`, `unstored_far_pairs`, the pairs past `near_bp` it holds no r for, entered as 0, and the `negative_eigenvalues` set to 0 and their `negative_mass`, each count a whole number and the mass finite and non-negative), `empty_blocks`, `software` |
+| `<ancestry>/cpra_panel.json` | `{"cpra_panel": {...}}`: `format` (`cpra_native`), `format_version`, `ancestry`, `sequence_digest` (a SHA-256), `sources` (each `kind`, `id`, `location` and `digest`, the SHA-256 of the source's provenance as canonical JSON, ADR 0106 §4; none empty), `rules` (`mac_min` 50, `mac_min_haploid` 10, `stored_variance` 0.99, `block_bounds` `inclusive`, `ld`, by each source's `kind`, how it gives a block's LD; `samples`; `regions`, each regions file the blocks were read from, its `path` and `sha256`), `blocks` (by `<chrom>/<start>-<end>`: `source`, an index into `sources`; `n_variants`; `n_dropped_mac`; `n`, the samples the chromosome is read from; `source_mac_floor`; `mac_floor`, the floor applied; `rank`; `components`; `variance`; `files`, the block's table and `.ldeig.npz` by their paths under `<ancestry>`, each its `size` and `sha256`; for a block from an LD Store, and only such a block, `quantisation`, required: its `scale`, `unstored_far_pairs`, the pairs past `near_bp` and within `far_bp` it holds no r for, and `unmeasured_beyond_far_bp`, the pairs past `far_bp`, each entered as 0, and the `negative_eigenvalues` set to 0 and their `negative_mass`, each count a whole number and the mass finite and non-negative), `empty_blocks`, `software` |
 | `<ancestry>/<chrom>/<start>-<end>.tsv` | columns `cpra`, `position`, `alt_frequency`; one row per CPRA, in a 0.4.0 Variant Table's order (position, REF, ALT), each once |
 | `<ancestry>/<chrom>/<start>-<end>.ldeig.npz` | `values`, every eigenvalue of the block's ALT-signed LD, descending; `vectors`, rows × retained components, holding at least `stored_variance` of the eigenvalue mass; `cpra_utf8`, `cpra_offsets`, `cpra_keys`, `cpra_order`, the rows' CPRA key sidecar in a 0.4.0 Store's layout (§4.0) |
 
@@ -3351,17 +3351,23 @@ zero. It refuses a block that crosses a pseudoautosomal boundary.
 
 *Added with #539 (ADR 0115).* A block MAY instead come from a CPRA LD Store (format 0.3.0;
 `--ld-store`), its LD the eigendecomposition of the stored r among the block's rows. The
-generator MUST refuse such a block when the store does not hold its chromosome, when its rows lie
-more than the store's `far_bp` apart (nothing is measured there), and when a pair within
-`near_bp` has no stored r. A pair between `near_bp` and `far_bp` the store holds no r for has a
-code below `far_code_floor` and enters as 0, counted in the block's `unstored_far_pairs` (owner
-ruling, 2 Dec 2026). An eigenvalue below the bound that rounding to 1/s and that fill allow MUST
-be refused; a negative one within it is set to 0 and recorded in `quantisation`. The bound is
-necessary, not sufficient: it is accepted because the store's r was computed from genotypes. A
-row's MAC is its stored ALT frequency over the copies the store's provenance records: 2n, n on
-Y and MT, and on non-PAR X 2·females + males from a store built from genotypes, a store that
-records no sex split refused there; a count within float32 precision of a whole number is that
-number. A source MUST record the panel's ancestry. A panel MAY take its blocks from several
+generator MUST refuse such a block when the store does not hold its chromosome and when a pair
+within `near_bp` has no stored r. An unstored pair past `near_bp` enters as 0 (owner rulings, 2
+Dec 2026), each kind counted in the block's `quantisation`: one within `far_bp` has a code below
+`far_code_floor` (`unstored_far_pairs`, |r| < (floor − ½)/s); one past `far_bp` was never
+measured (`unmeasured_beyond_far_bp`, no measured bound). An eigenvalue below the bound that
+rounding to 1/s and that fill allow MUST be refused; a negative one within it is set to 0 and
+recorded in `quantisation`. The bound is necessary, not sufficient, and with unmeasured pairs
+all but vacuous: it is accepted because the store's r was computed from genotypes. A row's MAC is
+its stored ALT frequency over the copies the store's provenance records: 2n, n on Y and MT. On
+non-PAR X it is 2·females + males from a store built from genotypes; from a store recording
+Pan-UKB's frequency basis (`source.description`'s `frequency`, `dosage_mean_over_2n` over the
+store's n, a male coded 0/2), the lower bound min(f, 1 − f)·n of the true MAC; a store that
+records neither is refused there. A count within float32 precision of a whole number is that
+number. A source MUST record the panel's ancestry. Before any block's LD is read, the generator
+MUST check every block against every refusal its span, source and rows can meet (a ploidy
+boundary, a chromosome the source lacks, a copy count, more rows at the MAC floor than LAPACK's
+32-bit indices address) and name every block refused in one error. A panel MAY take its blocks from several
 sources, each block from one: the generator MUST refuse, before any block is read, sources that
 record different Byte Genomes (naming both) or another ancestry, a source given twice, a block
 across a pseudoautosomal boundary, and two blocks overlapping past the endpoint they share (the

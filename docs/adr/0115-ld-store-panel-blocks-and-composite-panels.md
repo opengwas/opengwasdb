@@ -35,28 +35,42 @@ size the store records.
      2026). The store holds a pair past `near_bp` only where its code reaches
      `far_code_floor` (ld-store §5): Pan-UKB EUR's 65 at scale 2047, its `t_far` r² ≥ 0.001, so
      a pair it holds has |r̂| ≥ 65/2047 = 0.0318 and one it does not has |code| ≤ 64, |r| below
-     64.5/2047 = 0.0315. The block counts the pairs so filled in its lineage, beside
-     `quantisation` (`unstored_far_pairs`);
-   - **a block whose rows lie more than `far_bp` apart is refused**, naming it, before any r is
-     read: past `far_bp` the store measured nothing (Not Measured), and nothing is filled;
+     64.5/2047 = 0.0315. The block counts the pairs so filled in its `quantisation`
+     (`unstored_far_pairs`);
+   - **past `far_bp`, an unstored pair enters as 0 too** (owner ruling, 2 Dec 2026, superseding
+     this ADR's first refusal of such a block): an unstored pair enters as 0 when nothing above
+     the threshold is stored for it, and past `far_bp` nothing was stored because nothing was
+     measured (Not Measured; Pan-UKB computed no r there). Its bound is not measured: only
+     |r| ≤ 1 holds, so its error |E_ij| is at most |r_ij|, which may be far above 0.0315. The
+     block counts these apart (`unmeasured_beyond_far_bp`), so a reader sees how much of its r̂
+     is assumed rather than bounded;
    - takes `eigh` of r̂ = r + E (scipy, `driver="evr"`, overwriting r̂: a block holds r̂ and its
      eigenvectors, about 2.3–2.75 × r at its peak, measured). Each stored |E_ij| ≤ 1/(2s); each
-     filled one < (floor − 1/2)/s. So ‖E‖₂ ≤ ‖E‖_F ≤ `error_bound`, and by Weyl each eigenvalue
-     of r̂ is within it of r's, which are non-negative. An eigenvalue below −`error_bound` is
-     refused: that r̂ is no rounding and filling of any correlation matrix. **The bound is
-     necessary, not sufficient**: codes inside it need not come from any correlation matrix.
+     filled far pair's < (floor − 1/2)/s; each unmeasured pair's ≤ 1. So ‖E‖₂ ≤ ‖E‖_F ≤
+     `error_bound`, and by Weyl each eigenvalue of r̂ is within it of r's, which are
+     non-negative. An eigenvalue below −`error_bound` is refused: that r̂ is no rounding and
+     filling of any correlation matrix. **The bound is necessary, not sufficient**: codes inside
+     it need not come from any correlation matrix; and with u unmeasured pairs it is at least
+     √(2u), so for the five blocks past `far_bp` it refuses nothing (chr1's is 6,680 against a
+     largest eigenvalue of 409).
      A negative eigenvalue within it is set to 0, r̂'s nearest positive semi-definite matrix,
      and counted (`negative_eigenvalues`, `negative_mass`). That clipping is accepted because
      the store's r was computed from genotypes (Pan-UKB's from its samples' dosages), so it
      was a correlation matrix before it was rounded and filled; the check guards against a
      store that is not, not the clipping's size;
    - **counts a row's MAC by the copies the store's frequencies are over, as its provenance
-     records them**: 2n on the autosomes and the PARs, n on Y and MT, and on non-PAR X, for a
-     store built from genotypes (`source.kind` `genotypes`) recording `males` and `females`,
-     2·females + males (a male's one copy counted once, ADR 0109 D1). A store that records no
-     sex split, as Pan-UKB's import does (`ld_matrix`, its frequencies dosage/2 averaged over
-     every sample, a male's X coded 0/2), has no X basis, and its non-PAR X blocks are refused.
-     A MAC within the stored float32 frequency's precision of a whole number is that number
+     records them**: 2n on the autosomes and the PARs, n on Y and MT. On non-PAR X, a store
+     built from genotypes (`source.kind` `genotypes`) records `males` and `females`, and the
+     MAC is exact over 2·females + males (a male's one copy counted once, ADR 0109 D1).
+     Pan-UKB's conversion records no sex split but its **frequency basis** (owner ruling, 2 Dec
+     2026; #532 writes it in `source.description` as `frequency`: `basis`
+     `dosage_mean_over_2n`, `n`, the producer's URL and commit): each frequency is mean dosage
+     / 2 over its n samples, a male's X coded 0/2. A minor count D = min(f, 1 − f)·2n then
+     counts each male's minor copy twice, so the true MAC lies in [D/2, D], and nothing
+     recorded narrows it. **The MAC is D/2, the lower bound**: a row kept reaches the floor
+     whoever carries its minor allele; a row whose minor copies are all females' is dropped
+     below a true MAC of 100. The basis must be `dosage_mean_over_2n` over the store's own n.
+     A store that records neither a sex split nor a basis is refused on non-PAR X. A MAC within the stored float32 frequency's precision of a whole number is that number
      (`minor_allele_counts`), so an exact MAC of 50 at n = 665, stored as 49.9999975 copies,
      keeps the floor;
    - is refused past 46,340 rows (`LAPACK_ROWS`): LAPACK built with 32-bit integers, as the
@@ -70,8 +84,9 @@ size the store records.
    and its regions file's blocks as given. Each block's `source` indexes `sources`, so the
    manifest is each block's lineage, and the one gate covers the composite (ADR 0114 §2),
    checking each block's lineage by its source's kind: an LD Store block MUST record
-   `quantisation` (`scale` the encoding admits, whole-number `unstored_far_pairs` and
-   `negative_eigenvalues`, finite non-negative `negative_mass`), and no other block may.
+   `quantisation` (`scale` the encoding admits, whole-number `unstored_far_pairs`,
+   `unmeasured_beyond_far_bp` and `negative_eigenvalues`, finite non-negative
+   `negative_mass`), and no other block may.
    `composite_parts` is the EUR split (`ld_store_holds`); `opengwasdb ld panel` takes
    `--ld-store`, alone or with `--genotypes` for the composite. `rules.regions` records each
    regions file, its SHA-256 from the same one read of its bytes its blocks are parsed from
@@ -100,30 +115,58 @@ size the store records.
    and digest for digest, at the `--threads` it was made with (tested: two workers at one
    thread give the in-process panel's digest).
 
+6. **A pre-pass checks every block before any is decomposed** (owner ruling, 2 Dec 2026;
+   `check_blocks`). After the composite's source checks, every block's span (one ploidy zone),
+   its source's rows there (`block_rows`: a chromosome the source holds, CPRA keys, a copy
+   count) and its rows at its MAC floor (no more than its source's `max_rows`, `LAPACK_ROWS`
+   for an LD Store) are checked, and every block refused is named in one error, before any
+   block's r is read. What only a block's r shows, a pair within `near_bp` with no r and an
+   eigenvalue past the bound, is refused when that block is decomposed, the first in block
+   order the error.
+
 ## Consequences
 
 - On the Test Panel's 771 samples at ×2047, a 16-row block from the LD Store and from the
   Genotype Store have eigenvalues within ‖E‖₂ = 0.0013 of each other, each its own r's to 1e-10
   (`tests/ld/test_cpra_panel_ld_store.py`).
-- **The EUR block set on real Pan-UKB EUR** (the 0.2.0 import, whose rows and positions #532's
-  CPRA Store keeps; `scratch/539/real_spans3.py`). Of the UKB panel's 1,357 autosomal blocks
-  (not the 1,022 first stated), 184 have MAC ≥ 50 rows spanning past `near_bp`: 179 within
-  `far_bp`, generated with far pairs filled, and **5 past `far_bp` (8,032,456), refused**:
-  1/119,585,475-148,441,356, 2/87,936,212-98,380,522, 5/42,858,112-52,881,116,
-  17/21,400,685-32,554,656 and 20/22,799,227-31,989,284. The other 1,352 hold a median 14,400
-  rows at MAC ≥ 50, at most 38,727 (2/186,097,359-192,116,616, its r read over 45,396 rows,
-  15.4 GiB). #519's 85 non-PAR X blocks (2 empty, 5 past `near_bp`, none past `far_bp`) are
-  refused as a whole: the import records no sex split.
+- **The EUR block set on real Pan-UKB EUR** (the 0.2.0 imports, whose rows, positions and
+  frequencies #532's CPRA Store keeps; `scratch/539/real_rulings2.py`). All 1,357 of the UKB
+  panel's autosomal blocks are generated (not the 1,022 first stated): 184 have MAC ≥ 50 rows
+  spanning past `near_bp`, 179 within `far_bp` and 5 past it, whose unmeasured pairs enter as 0:
+  1/119,585,475-148,441,356 (the centromere: 22,313,929 of its 53,142,895 pairs, 42.0%),
+  2/87,936,212-98,380,522 (21.5%), 5/42,858,112-52,881,116 (10.9%), 17/21,400,685-32,554,656
+  (10.0%) and 20/22,799,227-31,989,284 (4.8%). They hold a median 14,402 rows at MAC ≥ 50, at
+  most 45,467 (5/42,858,112-52,881,116, 873 under `LAPACK_ROWS`; its r read over 54,031 rows,
+  21.7 GiB). #519's 85 non-PAR X blocks are generated at the lower-bound MAC: 83 hold rows
+  (624,993 in all, at most 16,102), 2 are empty, 5 span past `near_bp` and none past `far_bp`;
+  61,837 rows whose bound is under 50 but whose count over 2n is not are dropped, rows the
+  upper bound would keep (686,830).
+- **Real decompositions past `far_bp`** (`scratch/539/real_far_fill.py`, the generator's own
+  fill and `correlation_eigensystem` from a frozen copy, 16 threads): chr1's centromere block
+  (10,310 rows) fills its 22,313,929 unmeasured pairs, none between `near_bp` and `far_bp`, and
+  clips 2,216 negative eigenvalues of mass 10.3 (of a trace of 10,310) in 33 s; its bound is
+  6,680, 2.5 without the unmeasured pairs. The largest block, 5/42,858,112-52,881,116 (45,467
+  rows, r read over 54,031, 21.7 GiB), fills 358,291,628 far pairs and 112,355,919 unmeasured
+  ones, 45.5% of its 1,033,601,311 pairs, and decomposes in 1,992 s at a sampled peak of
+  39.8 GiB over the process (under the schedule's 61 GiB); it clips 18,113 negative
+  eigenvalues of mass 3,733, 8.2% of its trace, inside its bound (15,014; 844 without the
+  unmeasured pairs), and keeps rank 26,823. **The clipped mass follows the far fill, not the
+  unmeasured pairs**: 0.14% of the trace with no fill (chr22:22,943,803-24,009,620, 8,848
+  rows), 0.2% with 4.4 million far pairs filled (9/37,684,756-43,269,938), 2.6% with 29.3
+  million (7/57,315,276-63,654,184, within `far_bp`), and 0.1% for chr1's centromere, whose
+  only fill is unmeasured pairs across it.
 - **Cost, measured on app-dc3-ogws-p0** (one real block, chr22:22,943,803-24,009,620, 10,252
   rows, `scratch/539/real_evr.py`): `eigh` (evr) takes 150.5, 62.0, 39.8 and 33.5 s at 1, 4, 8
   and 16 BLAS threads, its peak 2.7 × r over the process. A 19,664-row block takes 231.4 s at 8
   threads, 18% under m³ scaling from the first. Run side by side at 4 threads, 8 copies take a
   median 108 s each and 24 copies 234 s: the node's memory bandwidth, shared with its other
-  users, sets the pace. Scheduling the 1,352 blocks in file order on those contended times
-  (`scratch/539/schedule_estimate*.py`), `--jobs 24 --threads 4` takes about 19 hours, with a
-  simulated peak of 476 GiB (at most 696 GiB, were the 24 largest blocks in flight at once);
-  `--jobs 8 --threads 4`, about 25 hours and 195 GiB (at most 272). Uncontended, the first
-  would be 5 hours. The chr22 block has 2,402 negative eigenvalues, the least −0.051, inside
+  users, sets the pace. Scheduling the 1,440 blocks that hold rows in file order on those
+  contended times (`scratch/539/schedule_estimate2.py`), `--jobs 24 --threads 4` takes about
+  19.3 hours, with a simulated peak of 476 GiB (at most 765 GiB, were the 24 largest blocks in
+  flight at once); `--jobs 8 --threads 4`, about 24.7 hours and 198 GiB (at most 327). The
+  largest block alone takes about 2.6 hours at 8 × 4 and 5.7 at 24 × 4, at 61 GiB. The pre-pass
+  reads every block's rows once more, about 100 s over all 1,442 (measured on the 0.2.0
+  imports). The chr22 block has 2,402 negative eigenvalues, the least −0.051, inside
   its bound.
 - **Reproducibility.** A panel's bytes, and so its #327 digest, are reproduced at the `--threads`
   it was made with; at others its eigenvectors' last bits differ.

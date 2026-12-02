@@ -2,14 +2,17 @@
   panel OUT --ld-store STORE --blocks REGIONS --ancestry ANC` generates a CPRA-native panel from
   a CPRA LD Store (format 0.3.0): each block's eigensystem is that of its stored r. A pair within
   the store's Near Band (3 Mb) with no r is refused; one past it, up to `far_bp`, that the store
-  holds no r for enters as 0 and is counted (`unstored_far_pairs`); a block whose rows span past
-  `far_bp`, or on a chromosome the store lacks, is refused, naming it. Negative eigenvalues within
-  the bound rounding and that fill allow are set to 0 and recorded in the block's required
-  `quantisation` (`scale`, `unstored_far_pairs`, `negative_eigenvalues`, `negative_mass`); one past
-  it is refused. A row's MAC is over the copies the store records (on non-PAR X, 2·females +
-  males; a store that records no sex split is refused there). With `--genotypes` too, the panel is
-  the EUR composite: the autosomes and non-PAR X from the LD Store, PAR1, PAR2, Y and MT from the
-  Genotype Store. A panel is refused before any block is read when a source records another
+  holds no r for enters as 0 and is counted (`unstored_far_pairs`), and so does one past `far_bp`,
+  never measured, counted apart (`unmeasured_beyond_far_bp`); a block on a chromosome the store
+  lacks is refused, naming it. Negative eigenvalues within the bound rounding and that fill allow
+  are set to 0 and recorded in the block's required `quantisation` (`scale`, `unstored_far_pairs`,
+  `unmeasured_beyond_far_bp`, `negative_eigenvalues`, `negative_mass`); one past it is refused. A
+  row's MAC is over the copies the store records: on non-PAR X 2·females + males, or, from a
+  store recording Pan-UKB's frequency basis (#532), its lower bound min(f, 1 − f)·n; a store that
+  records neither is refused there. Every block is checked against every refusal its span,
+  source and rows can meet before any is decomposed, and every block refused is named at once.
+  With `--genotypes` too, the panel is the EUR composite: the autosomes and non-PAR X from the LD
+  Store, PAR1, PAR2, Y and MT from the Genotype Store. A panel is refused before any block is read when a source records another
   ancestry or Byte Genome (naming both) or is given twice; a composite also when a block crosses a
   PAR boundary or two blocks overlap past a shared endpoint. `--jobs N` decomposes N blocks at
   once in worker processes. `cpra_panel.json` lists every source with each block's, `rules.ld` by

@@ -99,13 +99,16 @@ class FileRecord(TypedDict):
 
 class QuantisationRecord(TypedDict):
     """What an LD Store block's r is, beside the r it was computed as (#539, ADR 0115): the
-    store's `scale` s, each stored r within 1/(2s) of it (ld-store §3); the pairs beyond
-    `near_bp` the store holds no r for, each |r| below the far code floor, entered as 0
-    (`unstored_far_pairs`, owner ruling 2 Dec 2026); and the count and summed magnitude of the
-    negative eigenvalues set to 0, each within the bound that rounding and that fill allow."""
+    store's `scale` s, each stored r within 1/(2s) of it (ld-store §3); the pairs past
+    `near_bp` and within `far_bp` the store holds no r for, each |r| below the far code floor,
+    entered as 0 (`unstored_far_pairs`); the pairs past `far_bp`, which it never measured,
+    entered as 0 with no measured bound (`unmeasured_beyond_far_bp`; owner rulings 2 Dec
+    2026); and the count and summed magnitude of the negative eigenvalues set to 0, each within
+    the bound that rounding and that fill allow."""
 
     scale: int
     unstored_far_pairs: int
+    unmeasured_beyond_far_bp: int
     negative_eigenvalues: int
     negative_mass: float
 
@@ -234,19 +237,21 @@ def _quantisation_problem(entry: Mapping[str, Any], kind: str) -> str | None:
     if not held or not _is_quantisation(entry["quantisation"]):
         return (
             "is from an LD Store and records no quantisation of its scale, whole-number "
-            "unstored_far_pairs and negative_eigenvalues, and finite non-negative negative_mass"
+            "unstored_far_pairs, unmeasured_beyond_far_bp and negative_eigenvalues, and finite "
+            "non-negative negative_mass"
         )
     return None
 
 
 def _is_quantisation(record: object) -> bool:
     """An LD Store block's `QuantisationRecord`: a scale the encoding admits (ld-store §3,
-    `REncoding.admits`), two counts and a finite non-negative mass."""
+    `REncoding.admits`), three counts and a finite non-negative mass."""
     if not isinstance(record, Mapping) or set(record) != set(_QUANTISATION_KEYS):
         return False
     return (
         REncoding.admits(record["scale"]) and is_count(record["negative_eigenvalues"])
         and is_count(record["unstored_far_pairs"]) and _is_mass(record["negative_mass"])
+        and is_count(record["unmeasured_beyond_far_bp"])
     )
 
 

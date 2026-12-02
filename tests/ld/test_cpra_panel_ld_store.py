@@ -49,6 +49,7 @@ from opengwasdb.completion.ld_panel import (
     panel_digest,
 )
 from opengwasdb.ld.build.cpra_panel import (
+    BlockLd,
     BlockSpan,
     GeneratedPanel,
     GenotypeStoreSource,
@@ -202,7 +203,8 @@ def test_the_ld_store_block_records_its_source_and_its_quantisation(
     stored = np.linalg.eigvalsh(np.rint(_dosage_r(table) * SCALE) / SCALE)
     assert stored.min() > -1e-12 and block["rank"] == 13
     assert block["quantisation"] == {
-        "scale": SCALE, "unstored_far_pairs": 0, "negative_eigenvalues": 0, "negative_mass": 0.0
+        "scale": SCALE, "unstored_far_pairs": 0, "unmeasured_beyond_far_bp": 0,
+        "negative_eigenvalues": 0, "negative_mass": 0.0,
     }
     assert record["rules"]["ld"] == {"ld_store": fmt.LD_FROM_STORED_R}
 
@@ -224,7 +226,8 @@ def test_quantisation_s_negative_eigenvalues_are_set_to_0_and_recorded() -> None
     np.testing.assert_allclose(made.values, np.clip(expected, 0, None), atol=1e-12)
     assert made.rank == int((expected > 1e-12).sum())
     assert made.quantisation == {
-        "scale": SCALE, "unstored_far_pairs": 0, "negative_eigenvalues": len(negative),
+        "scale": SCALE, "unstored_far_pairs": 0, "unmeasured_beyond_far_bp": 0,
+        "negative_eigenvalues": len(negative),
         "negative_mass": pytest.approx(float(-negative.sum()), abs=1e-12),
     }
     rebuilt = made.vectors @ np.diag(made.values[: made.rank]) @ made.vectors.T
@@ -290,17 +293,20 @@ def _first_chr22() -> int:
     return int(v.pos[v.chrom == "22"].min())
 
 
+@pytest.mark.parametrize("past_far_bp", [False, True])
 def test_an_unstored_pair_past_the_near_band_enters_as_0_and_is_counted(
-    built: dict[str, Path], tmp_path: Path
+    built: dict[str, Path], tmp_path: Path, past_far_bp: bool
 ) -> None:
-    """A block whose rows lie more than near_bp but at most far_bp apart (owner ruling, 2 Dec
-    2026): a pair past near_bp is held only where its code reaches far_code_floor, so each the
-    store does not hold enters as 0 and is counted in the block's quantisation. Worked from the
-    hard calls: r rounded to 1/2047, a pair past near_bp whose code is below the floor set to 0,
-    and the block's eigenvalues those of that matrix, its negative ones clipped."""
-    span = BlockSpan("22", _first_chr22(), _first_chr22() + 3_500_000)
+    """A block whose rows lie more than near_bp apart (owner rulings, 2 Dec 2026): a pair past
+    near_bp is held only where its code reaches far_code_floor, so each the store does not hold
+    enters as 0 and is counted in the block's quantisation; a pair past far_bp, which the store
+    never measured, enters as 0 too, counted apart. Worked from the hard calls: r rounded to
+    1/2047, a pair past near_bp whose code is below the floor set to 0, every pair past far_bp
+    set to 0, and the block's eigenvalues those of that matrix, its negative ones clipped."""
     attributes = _attributes(built["ld_store"], "ld_store")
-    near, floor = attributes["near_bp"], attributes["far_code_floor"]
+    near, far, floor = attributes["near_bp"], attributes["far_bp"], attributes["far_code_floor"]
+    width = far + 500_000 if past_far_bp else 3_500_000
+    span = BlockSpan("22", _first_chr22(), _first_chr22() + width)
     with LdStoreSource.open(built["ld_store"]) as source:
         made = generate_panel(source, [span], tmp_path / "panel", ancestry="EUR",
                               stored_variance=1.0)
@@ -312,12 +318,18 @@ def test_an_unstored_pair_past_the_near_band_enters_as_0_and_is_counted(
     rows = np.array([by_cpra[key] for key in keys])
     assert (hand_mac(rows) >= 50).all()
     code = np.rint(np.corrcoef(fx.hard_calls()[rows][:, kept_columns()].astype(float)) * SCALE)
-    past = np.abs(position[:, None] - position[None, :]) > near
-    unstored = past & (np.abs(code) < floor)
+    distance = np.abs(position[:, None] - position[None, :])
+    past = distance > near
+    unmeasured = distance > far
+    unstored = past & ~unmeasured & (np.abs(code) < floor)
     assert int(past.sum()) > 0 and position.max() - position.min() > near  # the fixture shows
-    expected = np.where(unstored, 0.0, code / SCALE)
+    assert unmeasured.any() == past_far_bp
+    assert (code[unmeasured] != 0).any() == past_far_bp  # an unmeasured pair the fill moves
+    expected = np.where(unstored | unmeasured, 0.0, code / SCALE)
     (block,) = made.provenance["blocks"].values()
-    assert block["quantisation"]["unstored_far_pairs"] == int(unstored.sum()) // 2 > 0
+    quantisation = block["quantisation"]
+    assert quantisation["unstored_far_pairs"] == int(unstored.sum()) // 2 > 0
+    assert quantisation["unmeasured_beyond_far_bp"] == int(unmeasured.sum()) // 2
     with np.load(stem.with_suffix(".ldeig.npz")) as saved:
         values = saved["values"]
     truth = np.clip(np.linalg.eigvalsh(expected)[::-1], 0, None)
@@ -353,31 +365,6 @@ class _Provenance:
         for at, row in enumerate(np.asarray(rows).tolist()):
             frequency[at] = self._frequency.get(row, frequency[at])
         return replace(found, alt_frequency=frequency)
-
-
-def test_an_ld_store_block_past_far_bp_is_refused_naming_it(
-    built: dict[str, Path], tmp_path: Path
-) -> None:
-    """Rows more than far_bp apart need pairs the store never measured (Not Measured): the
-    block is refused before any r is read, naming it and far_bp, and never filled."""
-    from ogquery.ld.store.reader import StoreReader
-
-    far = _attributes(built["ld_store"], "ld_store")["far_bp"]
-    span = BlockSpan("22", _first_chr22(), _first_chr22() + far + 500_000)
-    reader = StoreReader.open(built["ld_store"])
-    try:
-        source = LdStoreSource(_Reader(reader, _never_read), built["ld_store"])
-        held = source.block_rows(span, Zone.DIPLOID).position
-        assert held.max() - held.min() > far
-        with pytest.raises(InputError, match=f"far_bp {far:,}") as refused:
-            generate_panel(source, [span], tmp_path / "panel", ancestry="EUR")
-    finally:
-        reader.close()
-    assert span.name in str(refused.value)
-
-
-def _never_read(r: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-    raise AssertionError("a block past far_bp read its r")
 
 
 #: The X LD Store's first two rows in the block: 40 and 50 heterozygous females, everyone else
@@ -441,19 +428,73 @@ def test_x_mac_of_50_males_and_50_females_with_40_heterozygous_is_40(x_ld_store:
     assert found.mac[0] == 40.0
 
 
+#: Pan-UKB's frequency basis, as #532 records it in every converted Store's
+#: `source.description` (owner ruling, 2 Dec 2026): mean dosage / 2 over its n samples, a male's
+#: non-PAR X coded 0/2.
+PAN_UKB_FREQUENCY = {
+    "basis": "dosage_mean_over_2n",
+    "url": "https://github.com/atgu/ukbb_pan_ancestry/blob/"
+    "2dea609c1daf3db374f0fd95c7c99f0647a3df36/compute_ld_matrix.py#L217-L227",
+    "commit": "2dea609c1daf3db374f0fd95c7c99f0647a3df36",
+}
+
+
+def _pan_ukb(frequency: dict[str, Any] | None) -> dict[str, Any]:
+    """Provenance edits that make the X store read as Pan-UKB's conversion: an ld_matrix with
+    no sex split, its `source.description` recording `frequency` (none where None)."""
+    description: dict[str, Any] = {"panel": "Pan-UKB EUR"}
+    if frequency is not None:
+        description["frequency"] = frequency
+    return {"source.kind": "ld_matrix", "variant_filters.ploidy.males": None,
+            "variant_filters.ploidy.females": None,
+            "source.description": json.dumps(description, sort_keys=True)}
+
+
+def test_x_mac_on_pan_ukb_s_frequency_basis_is_its_lower_bound(
+    x_ld_store: Path, tmp_path: Path
+) -> None:
+    """Pan-UKB's frequency is mean dosage / 2 over its n samples, a male's X coded 0/2: a count
+    over 2n, D, counts each male's copy twice, so the true minor allele count lies between D/2
+    (every minor copy a male's) and D (every one a female's), and with no sex split recorded no
+    closer. The row's MAC is D/2, the lower bound, so a row kept reaches the floor whoever
+    carries it: 100 copies over 2n is 50, kept; 99 is 49.5, dropped."""
+    from ogquery.ld.store.reader import StoreReader
+
+    n = _attributes(x_ld_store, "ld_store")["panel"]["n"]
+    reader = StoreReader.open(x_ld_store)
+    try:
+        first = int(reader.rows_in("X", BLOCK[1], BLOCK[2])[0])
+        frequency = {first + at: float(np.float32(count / (2 * n)))
+                     for at, count in enumerate((100, 99))}
+        edits = _pan_ukb({**PAN_UKB_FREQUENCY, "n": n})
+        source = LdStoreSource(_Provenance(reader, edits, frequency), x_ld_store)
+        found = source.block_rows(X_SPAN, Zone.X_HEMIZYGOUS)
+        generate_panel(source, [X_SPAN], tmp_path / "panel", ancestry="EUR")
+    finally:
+        reader.close()
+    assert found.mac[:2].tolist() == [50.0, 49.5]
+    table = (tmp_path / "panel" / "EUR" / "X" / f"{BLOCK[1]}-{BLOCK[2]}.tsv").read_text()
+    assert f"{found.cpra[0]}\t" in table and f"{found.cpra[1]}\t" not in table
+
+
 @pytest.mark.parametrize(
     ("edits", "named"),
     [({"source.kind": "ld_matrix", "variant_filters.ploidy.males": None,
        "variant_filters.ploidy.females": None}, "records no copy count for non-PAR X"),
      ({"variant_filters.ploidy.males": None}, "records no copy count for non-PAR X"),
-     ({"variant_filters.ploidy.males": 385}, "385 males and 385 females of n 771")],
+     ({"variant_filters.ploidy.males": 385}, "385 males and 385 females of n 771"),
+     (_pan_ukb(None), "records no copy count for non-PAR X"),
+     (_pan_ukb({**PAN_UKB_FREQUENCY, "n": 770}), "frequency basis over n 770, not its n 771"),
+     (_pan_ukb({**PAN_UKB_FREQUENCY, "n": 771, "basis": "alt_count_over_2n"}),
+      "'alt_count_over_2n'")],
 )
 def test_x_is_refused_from_a_store_that_records_no_sex_split(
     x_ld_store: Path, edits: dict[str, Any], named: str
 ) -> None:
-    """Pan-UKB's import records its source as an ld_matrix and no sexes: its frequencies'
-    copies on non-PAR X are unknown, so its X is refused, never counted over 2n; so is a split
-    that is not the store's n."""
+    """A store that records neither a sex split nor a frequency basis (an ld_matrix import before
+    #532 recorded Pan-UKB's): its frequencies' copies on non-PAR X are unknown, so its X is
+    refused, never counted over 2n; so is a split or a basis that is not over the store's n,
+    and a basis this package does not know."""
     from ogquery.ld.store.reader import StoreReader
 
     reader = StoreReader.open(x_ld_store)
@@ -705,7 +746,8 @@ def test_the_cli_generates_the_composite_and_records_its_regions_files(
         assert printed["panel_digest"] == panel_digest(tmp_path / "panel", "EUR", genome)
 
 
-_VALID = {"scale": SCALE, "unstored_far_pairs": 0, "negative_eigenvalues": 0, "negative_mass": 0.0}
+_VALID = {"scale": SCALE, "unstored_far_pairs": 0, "unmeasured_beyond_far_bp": 0,
+          "negative_eigenvalues": 0, "negative_mass": 0.0}
 
 
 def _gated(built: dict[str, Path], root: Path, edit: Any) -> None:
@@ -723,7 +765,9 @@ def _gated(built: dict[str, Path], root: Path, edit: Any) -> None:
     [{**_VALID, "scale": 0}, {**_VALID, "negative_mass": -1.0},
      {**_VALID, "negative_mass": float("inf")}, {**_VALID, "negative_mass": float("nan")},
      {**_VALID, "unstored_far_pairs": 1.5}, {**_VALID, "negative_eigenvalues": True},
+     {**_VALID, "unmeasured_beyond_far_bp": -1},
      {key: value for key, value in _VALID.items() if key != "unstored_far_pairs"},
+     {key: value for key, value in _VALID.items() if key != "unmeasured_beyond_far_bp"},
      {key: value for key, value in _VALID.items() if key != "negative_mass"},
      None],
 )
@@ -827,6 +871,63 @@ def test_a_block_past_lapack_s_32_bit_indices_is_refused(
     monkeypatch.setattr(ld_store_source, "LAPACK_ROWS", 3)
     with pytest.raises(InputError, match="4 rows, past the 3"):
         ld_store_source.correlation_eigensystem(np.eye(4), SCALE, BlockSpan(*BLOCK))
+
+
+class _SummedTwice(GenotypeStoreSource):
+    """The Genotype Store's 16 rows in the block, with 13 eigenvalues and 3 zeros past them,
+    whose float64 sum (numpy's pairwise sum) is larger over the 13 alone than over all 16."""
+
+    VALUES = np.sort(np.random.default_rng(6).random(13) * 3)[::-1]
+
+    def eigensystem(self, span: BlockSpan, rows: npt.NDArray[np.int64]) -> BlockLd:
+        values = np.concatenate([self.VALUES, np.zeros(len(rows) - 13)])
+        vectors = np.linalg.qr(np.random.default_rng(6).normal(size=(len(rows), 13)))[0]
+        return BlockLd(values, vectors, 13)
+
+
+def test_a_block_storing_every_component_records_a_share_of_exactly_1(
+    built: dict[str, Path], tmp_path: Path
+) -> None:
+    """A block that stores every nonzero eigenvalue stores all of its mass: its variance is 1,
+    never 1 + 2^-52 from summing the zeros past its rank in another order, which the gate
+    refuses as past (0, 1] (the far_bp case met it at some BLAS thread counts)."""
+    padded = np.concatenate([_SummedTwice.VALUES, np.zeros(3)])
+    assert _SummedTwice.VALUES.sum() / padded.sum() > 1  # the fixture's rounding shows
+    with _SummedTwice.open(built["genotypes"]) as source:
+        made = generate_panel(source, [BlockSpan(*BLOCK)], tmp_path / "panel", ancestry="EUR",
+                              stored_variance=1.0)
+    (block,) = made.provenance["blocks"].values()
+    assert (block["n_variants"], block["components"], block["variance"]) == (16, 13, 1.0)
+
+
+def _never_read(r: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    raise AssertionError("a block's r was read before every block was checked")
+
+
+def test_every_refused_block_is_named_at_once_before_any_is_decomposed(
+    ld_reader: Any, built: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pre-pass (owner ruling, 2 Dec 2026): every block's span, source and row count are
+    checked before any r is read, and every block refused is named in the one error, not the
+    first alone when its turn comes. Shown at a LAPACK limit of 10 rows: the chr22 block holds
+    16 at its floor; the store holds no chr1; one X block crosses PAR1's end. A block that
+    passes is checked and named nowhere."""
+    from opengwasdb.ld.build import ld_store_source
+
+    monkeypatch.setattr(ld_store_source, "LAPACK_ROWS", 10)
+    source = LdStoreSource(_Reader(ld_reader, _never_read), built["ld_store"])
+    passing = BlockSpan("22", BLOCK[1], 20_010_000)
+    assert 0 < len(source.block_rows(passing, Zone.DIPLOID).rows) <= 10
+    refused_spans = [BlockSpan(*BLOCK), BlockSpan("1", 1_000_000, 2_000_000),
+                     BlockSpan("X", 2_700_000, 2_800_000)]
+    with pytest.raises(InputError) as refused:
+        generate_panel(source, [passing, *refused_spans], tmp_path / "panel", ancestry="EUR")
+    message = str(refused.value)
+    assert "3 of 4 blocks refused" in message
+    assert "16 rows at its MAC floor, past the 10" in message
+    assert "no chromosome 1 in" in message and "pseudoautosomal" in message
+    assert all(span.name in message for span in refused_spans) and passing.name not in message
+    assert not (tmp_path / "panel" / "EUR").exists()
 
 
 def _legacy_panel(root: Path, blocks: dict[str, list[str]]) -> Path:

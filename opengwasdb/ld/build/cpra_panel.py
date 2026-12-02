@@ -110,11 +110,14 @@ class LdSource(Protocol):
     records, a block's rows, and the eigensystem of their r (#539: a source reads its r its own
     way, and says how, `ld_from`). `reopen` names how a worker process opens the same source
     (`Reopen`), or is None for a source made from a reader of the caller's own, which only
-    generates in the calling process."""
+    generates in the calling process. `max_rows` is the most rows one block of it decomposes,
+    or None for no limit."""
 
     ld_from: str
     reopen: Reopen | None
 
+    @property
+    def max_rows(self) -> int | None: ...
     @property
     def record(self) -> fmt.SourceRecord: ...
     @property
@@ -141,6 +144,8 @@ class DosageSource:
 
     ld_from: str = fmt.LD_FROM_DOSAGES
     reopen: Reopen | None = None
+    #: An SVD of n x m dosages forms no m x m matrix: no block is too large for it.
+    max_rows: int | None = None
 
     def adjusted(self, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
         raise NotImplementedError
@@ -442,10 +447,7 @@ def _refuse_overlaps(spans: list[BlockSpan]) -> None:
     for span in spans:
         if span.end < span.start:
             raise InputError(f"block {span.name} ends before it starts")
-        try:
-            span_zone(span.chrom, span.start, span.end)
-        except PloidyError as crossing:
-            raise InputError(f"block {span.name}: {crossing}") from crossing
+        _zone(span)
         by_chrom.setdefault(span.chrom, []).append(span)
     for chrom_spans in by_chrom.values():
         ordered = sorted(chrom_spans, key=lambda span: (span.start, span.end))
@@ -497,10 +499,12 @@ def _write_panel(
     parts: Sequence[Part], work: Path, ancestry: str, stored_variance: float,
     regions: Sequence[fmt.RegionsRecord], jobs: Jobs | None,
 ) -> fmt.PanelProvenance:
-    """Every block's files and the provenance that records them, under `work`."""
+    """Every block's files and the provenance that records them, under `work`, once every
+    block has passed `check_blocks`."""
     records: dict[str, fmt.BlockRecord] = {}
     empty: list[str] = []
     tasks = [(index, span) for index, part in enumerate(parts) for span in part.blocks]
+    check_blocks(parts, tasks)
     made = _generate_blocks(parts, tasks, work, stored_variance, jobs)
     for (_index, span), record in zip(tasks, made, strict=True):
         if record is None:
@@ -542,6 +546,51 @@ def _generate_blocks(
             raise
 
 
+def check_blocks(parts: Sequence[Part], tasks: Sequence[tuple[int, BlockSpan]]) -> None:
+    """The pre-pass (owner ruling, 2 Dec 2026): every task's block checked against every refusal
+    its span, its source and its rows can meet before any block's LD is read: one ploidy zone
+    (`span_zone`), the rows its source reads there (`block_rows`: a chromosome the source holds,
+    CPRA keys, a copy count), and no more rows at its MAC floor than its source decomposes
+    (`max_rows`). Every block refused is named in the one error, in task order. What only a
+    block's LD shows (a pair within `near_bp` with no r, an eigenvalue past the bound) is
+    refused when that block is decomposed."""
+    refused: list[str] = []
+    for index, span in tasks:
+        try:
+            _check_block(parts[index].source, span)
+        except InputError as why:
+            refused.append(str(why))
+    if refused:
+        raise InputError(
+            f"{len(refused)} of {len(tasks)} blocks refused before any is decomposed:\n"
+            + "\n".join(f"- {why}" for why in refused)
+        )
+
+
+def _check_block(source: LdSource, span: BlockSpan) -> None:
+    found = source.block_rows(span, _zone(span))
+    kept = int((found.mac >= _floor(_zone(span), found)).sum())
+    limit = source.max_rows
+    if limit is not None and kept > limit:
+        raise InputError(
+            f"block {span.name}: {kept:,} rows at its MAC floor, past the {limit:,} "
+            f"{_named(source)} decomposes in one block (LAPACK's 32-bit indices): split the block"
+        )
+
+
+def _zone(span: BlockSpan) -> Zone:
+    """The span's one ploidy zone; refused, naming the block, across a boundary."""
+    try:
+        return span_zone(span.chrom, span.start, span.end)
+    except PloidyError as crossing:
+        raise InputError(f"block {span.name}: {crossing}") from crossing
+
+
+def _floor(zone: Zone, found: SourceRows) -> int:
+    """The MAC floor of a block in `zone`: the panel's, or its source's own where higher."""
+    return max(fmt.MAC_MIN_HAPLOID if zone in HAPLOID_ZONES else fmt.MAC_MIN, found.source_floor)
+
+
 def _reopen_of(source: LdSource) -> Reopen:
     if source.reopen is None:
         raise InputError(
@@ -581,9 +630,9 @@ def _generate_in_worker(
 def _generate_block(
     source: LdSource, index: int, span: BlockSpan, out: Path, stored_variance: float
 ) -> fmt.BlockRecord | None:
-    zone = span_zone(span.chrom, span.start, span.end)
+    zone = _zone(span)
     found = source.block_rows(span, zone)
-    floor = max(fmt.MAC_MIN_HAPLOID if zone in HAPLOID_ZONES else fmt.MAC_MIN, found.source_floor)
+    floor = _floor(zone, found)
     keep = found.mac >= floor
     order = np.flatnonzero(keep)  # the source's own order: a 0.4.0 Variant Table's
     if not len(order):
@@ -604,12 +653,19 @@ def _generate_block(
         "mac_floor": floor,
         "rank": ld.rank,
         "components": int(k),
-        "variance": float(values[:k].sum() / (values.sum() or 1.0)),
+        "variance": _stored_share(values, k, ld.rank),
         "files": files,
     }
     if ld.quantisation is not None:
         record["quantisation"] = ld.quantisation
     return record
+
+
+def _stored_share(values: npt.NDArray[np.float64], k: int, rank: int) -> float:
+    """The share of eigenvalue mass the first k of `values` hold. Every value past the rank is
+    0, so the whole is summed over the rank's: summed over the zeros too, numpy's pairwise sum
+    can round it below the k's own when k is the rank, a share of 1 + 2^-52 the gate refuses."""
+    return float(values[:k].sum() / (values[:rank].sum() or 1.0))
 
 
 def eigensystem(
@@ -708,6 +764,7 @@ __all__ = [
     "Part",
     "Reopen",
     "SourceRows",
+    "check_blocks",
     "check_composite",
     "composite_parts",
     "generate_composite",

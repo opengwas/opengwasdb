@@ -3,34 +3,39 @@
 An LD Store holds r, not genotypes (ld-store §3-§5): within `near_bp` every pair, quantised to
 the store's scale s; between `near_bp` and `far_bp` only the Far Pairs, those whose code reaches
 `far_code_floor`; beyond `far_bp` nothing was measured. So a block's r is read whole within
-`near_bp`, and a pair there the read returns no r for is refused. A pair between `near_bp` and
-`far_bp` the store holds no r for has |code| below `far_code_floor`, so |r| below
-(floor - 1/2)/s, and enters the block as 0 (owner ruling, 2 Dec 2026), counted in the block's
-`quantisation.unstored_far_pairs`. A block whose rows lie more than `far_bp` apart is refused:
-nothing was measured there.
+`near_bp`, and a pair there the read returns no r for is refused. An unstored pair past
+`near_bp` enters the block as 0 when nothing above the store's threshold is stored for it (owner
+rulings, 2 Dec 2026), each kind counted in the block's `quantisation`: one within `far_bp` has
+|code| below `far_code_floor`, so |r| below (floor - 1/2)/s (`unstored_far_pairs`); one past
+`far_bp` the store never measured, so nothing bounds its |r| but 1 (`unmeasured_beyond_far_bp`).
 
 The block's eigensystem is the eigendecomposition of that r̂ = r + E. Each stored element of E
-is at most 1/(2s), each filled one below (floor - 1/2)/s, so ‖E‖₂ ≤ ‖E‖_F, which those give
-(`error_bound`). By Weyl each eigenvalue of r̂ lies within ‖E‖₂ of r's, and r's are
-non-negative, so an eigenvalue below -‖E‖_F is refused: that r̂ is no rounding of a
-correlation matrix. The bound is necessary, not sufficient: codes inside it need not be the
-rounding of any correlation matrix. A negative eigenvalue within it is set to 0, r̂'s nearest
-positive semi-definite matrix, and counted (`negative_eigenvalues`, `negative_mass`); that is
-accepted because the store's r was computed from genotypes (Pan-UKB's from its samples'
+is at most 1/(2s), each filled far pair's below (floor - 1/2)/s, each unmeasured pair's at most
+1, so ‖E‖₂ ≤ ‖E‖_F, which those give (`error_bound`). By Weyl each eigenvalue of r̂ lies within
+‖E‖₂ of r's, and r's are non-negative, so an eigenvalue below -‖E‖_F is refused: that r̂ is no
+rounding of a correlation matrix. The bound is necessary, not sufficient: codes inside it need
+not be the rounding of any correlation matrix, and of a block with u unmeasured pairs it is at
+least sqrt(2u), so all but vacuous there. A negative eigenvalue within it is set to 0, r̂'s
+nearest positive semi-definite matrix, and counted (`negative_eigenvalues`, `negative_mass`);
+that is accepted because the store's r was computed from genotypes (Pan-UKB's from its samples'
 dosages), so it was a correlation matrix before it was rounded and filled.
 
 A row's minor allele count is its stored ALT frequency's share of the copies the store's
-frequencies are over, which its provenance records (`_copies`): 2n on the autosomes and PAR,
-n on Y and MT, and on non-PAR X, for a store built from genotypes, 2·females + males (a male's
-one copy counted once, ADR 0109 D1). A store that records no sex split (Pan-UKB's import) gives
-no X basis, and its non-PAR X is refused. A count within the stored frequency's float32
-precision of a whole number is that number, so an exact count rounded on storage keeps its
-floor.
+frequencies are over, which its provenance records (`_macs`): 2n on the autosomes and PAR, n on
+Y and MT. On non-PAR X a store built from genotypes records its sex split, and the copies are
+2·females + males (a male's one copy counted once, ADR 0109 D1): its MAC is exact. Pan-UKB's
+conversion records no sex split but its frequency basis (#532, `source.description`'s
+`frequency`): mean dosage / 2 over 2n, a male coded 0/2, so a count D over 2n counts each male's
+copy twice, and the true MAC lies between D/2 and D. Its MAC is D/2, the lower bound: a row kept
+reaches the floor whoever carries its minor allele. A store that records neither is refused on
+non-PAR X. A count within the stored frequency's float32 precision of a whole number is that
+number, so an exact count rounded on storage keeps its floor.
 """
 
 from __future__ import annotations
 
 import importlib
+import json
 import math
 import os
 from collections.abc import Iterator
@@ -66,6 +71,9 @@ _linalg = cast(_Linalg, importlib.import_module("scipy.linalg"))
 LAPACK_ROWS: int = math.isqrt(2**31 - 1)
 #: The precision of a stored ALT frequency (ld-store §2: `alt_frequency` is float32).
 _FREQUENCY_EPS: float = float(np.finfo(np.float32).eps)
+#: Pan-UKB's frequency basis, as #532 records it (`source.description`'s `frequency.basis`):
+#: mean dosage / 2 over its n samples, a male's non-PAR X coded 0/2.
+DOSAGE_MEAN_OVER_2N = "dosage_mean_over_2n"
 
 
 class LdStoreSource:
@@ -128,11 +136,15 @@ class LdStoreSource:
     def ancestry(self) -> str:
         return str(self._provenance["panel"]["ancestry"])
 
+    @property
+    def max_rows(self) -> int:
+        """The most rows a block decomposes (`LAPACK_ROWS`)."""
+        return LAPACK_ROWS
+
     def block_rows(self, span: BlockSpan, zone: Zone) -> SourceRows:
         """The store's rows in `span`, in its order (a 0.4.0 Variant Table's), each with its
         minor allele count over the store's copies (module docstring). A chromosome the store
         does not hold is refused, never read as a block with no rows."""
-        copies = self._copies(zone, span)
         try:
             self._reader.chromosome_range(span.chrom)
         except ValueError as absent:
@@ -150,74 +162,108 @@ class LdStoreSource:
             ref=np.asarray(found.ref, dtype=np.str_),
             alt=np.asarray(found.alt, dtype=np.str_),
             alt_frequency=frequency,
-            mac=minor_allele_counts(frequency, copies),
+            mac=self._macs(frequency, zone, span),
             source_floor=int(filters["ploidy"]["mac_min_haploid"] if zone in HAPLOID_ZONES
                              else filters["mac_min"]),
             n=self._n,
         )
 
-    def _copies(self, zone: Zone, span: BlockSpan) -> int:
-        """The copies the store's frequencies are a share of in `zone`, as its provenance
-        records them (module docstring); refused where it records none."""
+    def _macs(
+        self, frequency: npt.NDArray[np.float64], zone: Zone, span: BlockSpan
+    ) -> npt.NDArray[np.float64]:
+        """Each row's minor allele count over the copies the store's frequencies are a share of
+        in `zone`, as its provenance records them (module docstring): on non-PAR X exact from a
+        sex split, else the lower bound Pan-UKB's frequency basis gives; refused where it
+        records neither."""
         if zone in HAPLOID_ZONES:
-            return self._n
+            return minor_allele_counts(frequency, self._n)
         if zone is not Zone.X_HEMIZYGOUS:
-            return 2 * self._n
-        return self._x_copies(span)
+            return minor_allele_counts(frequency, 2 * self._n)
+        copies = self._x_copies()
+        if copies is not None:
+            return minor_allele_counts(frequency, copies)
+        self._require_basis(span)
+        lower: npt.NDArray[np.float64] = minor_allele_counts(frequency, 2 * self._n) / 2
+        return lower
 
-    def _x_copies(self, span: BlockSpan) -> int:
-        """2·females + males, as a store built from genotypes records them; refused where it
-        records no sex split, or one that is not its n."""
+    def _x_copies(self) -> int | None:
+        """2·females + males, as a store built from genotypes records them; None where it
+        records no sex split; refused where the split is not its n."""
         ploidy = self._provenance["variant_filters"].get("ploidy") or {}
         males, females = ploidy.get("males"), ploidy.get("females")
-        kind = (self._provenance.get("source") or {}).get("kind")
+        kind = self._source.get("kind")
         if kind != "genotypes" or not isinstance(males, int) or not isinstance(females, int):
-            raise InputError(
-                f"block {span.name}: {self._location} records no copy count for non-PAR X "
-                f"(source {kind!r}, males {males!r}, females {females!r}): a male's one X copy "
-                "is counted once (ADR 0109 D1), so a frequency's copies need the sex split a "
-                "build from genotypes records"
-            )
+            return None
         if males + females != self._n:
             raise InputError(
                 f"{self._location} records {males} males and {females} females of n {self._n}"
             )
         return 2 * females + males
 
+    def _require_basis(self, span: BlockSpan) -> None:
+        """Refuse unless the store records Pan-UKB's frequency basis over its own n."""
+        basis = self._frequency_basis()
+        if basis is None:
+            raise InputError(
+                f"block {span.name}: {self._location} records no copy count for non-PAR X "
+                f"(source {self._source.get('kind')!r}, no sex split and no frequency basis): a "
+                "male's one X copy is counted once (ADR 0109 D1), so a frequency's copies need "
+                "the sex split a build from genotypes records, or the basis a conversion of "
+                "Pan-UKB records (#532)"
+            )
+        if basis.get("basis") != DOSAGE_MEAN_OVER_2N:
+            raise InputError(
+                f"block {span.name}: {self._location} records frequency basis "
+                f"{basis.get('basis')!r}; non-PAR X is counted from {DOSAGE_MEAN_OVER_2N!r} only"
+            )
+        if basis.get("n") != self._n:
+            raise InputError(
+                f"block {span.name}: {self._location} records a frequency basis over n "
+                f"{basis.get('n')!r}, not its n {self._n}"
+            )
+
+    @property
+    def _source(self) -> dict[str, Any]:
+        return dict(self._provenance.get("source") or {})
+
+    def _frequency_basis(self) -> dict[str, Any] | None:
+        """`source.description`'s `frequency` (#532), or None where it records none."""
+        description = self._source.get("description")
+        if not isinstance(description, str):
+            return None
+        try:
+            parsed = json.loads(description)
+        except ValueError:
+            return None
+        basis = parsed.get("frequency") if isinstance(parsed, dict) else None
+        return dict(basis) if isinstance(basis, dict) else None
+
     def eigensystem(self, span: BlockSpan, rows: npt.NDArray[np.int64]) -> BlockLd:
-        """The eigensystem of the block's r among `rows` (module docstring): refused where the
-        rows lie more than `far_bp` apart, or where a pair within `near_bp` has no stored r; an
-        unstored pair between the two enters as 0, and is counted."""
-        position = self._positions(span, rows)
+        """The eigensystem of the block's r among `rows` (module docstring): refused where a
+        pair within `near_bp` has no stored r; an unstored pair past it enters as 0, counted by
+        whether it lies within `far_bp`."""
+        _chrom, position = self._reader.loci_of(rows)
+        position = np.asarray(position, dtype=np.int64)
         first = int(rows[0])
         r = self._reader.region_r(first, int(rows[-1]) + 1)
         r = compacted(r, np.asarray(rows, dtype=np.int64) - first)
-        filled = self._fill_unstored(span, rows, position, r)
+        far, unmeasured = self._fill_unstored(span, rows, position, r)
         return correlation_eigensystem(
-            r, self._scale, span, unstored_far_pairs=filled, far_code_floor=self._far_code_floor
+            r, self._scale, span, unstored_far_pairs=far, far_code_floor=self._far_code_floor,
+            unmeasured_beyond_far_bp=unmeasured,
         )
-
-    def _positions(self, span: BlockSpan, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.int64]:
-        _chrom, position = self._reader.loci_of(rows)
-        position = np.asarray(position, dtype=np.int64)
-        width = int(position[-1] - position[0]) if len(position) else 0
-        if width > self._far_bp:
-            raise InputError(
-                f"block {span.name}: its rows in {self._location} lie {width:,} bp apart, past "
-                f"the store's far_bp {self._far_bp:,}, beyond which it measured no pair (Not "
-                "Measured): an LD Store's block lies within far_bp"
-            )
-        return position
 
     def _fill_unstored(
         self, span: BlockSpan, rows: npt.NDArray[np.int64], position: npt.NDArray[np.int64],
         r: npt.NDArray[np.float64],
-    ) -> int:
+    ) -> tuple[int, int]:
         """Refuse a pair within `near_bp` with no stored r; set each pair beyond it with none
-        to 0, in place; return how many pairs were set."""
+        to 0, in place; return how many pairs were set within `far_bp`, and how many past it."""
         near_from = np.searchsorted(position, position - self._near_bp, side="left")
         near_to = np.searchsorted(position, position + self._near_bp, side="right")
-        filled = 0
+        far_from = np.searchsorted(position, position - self._far_bp, side="left")
+        far_to = np.searchsorted(position, position + self._far_bp, side="right")
+        filled = unmeasured = 0
         for i in range(len(r)):
             row = r[i]
             unstored = np.flatnonzero(np.isnan(row))
@@ -232,8 +278,10 @@ class LdStoreSource:
                     "a panel's r there is never set to 0"
                 )
             row[unstored] = 0.0
-            filled += len(unstored)
-        return filled // 2
+            past = int(((unstored < far_from[i]) | (unstored >= far_to[i])).sum())
+            unmeasured += past
+            filled += len(unstored) - past
+        return filled // 2, unmeasured // 2
 
 
 def minor_allele_counts(
@@ -262,19 +310,24 @@ def compacted(r: npt.NDArray[np.float64], at: npt.NDArray[np.int64]) -> npt.NDAr
     return flat[: k * k].reshape(k, k)
 
 
-def error_bound(m: int, scale: int, unstored_far_pairs: int, far_code_floor: int) -> float:
+def error_bound(
+    m: int, scale: int, unstored_far_pairs: int, far_code_floor: int,
+    unmeasured_beyond_far_bp: int = 0,
+) -> float:
     """‖E‖_F's largest value, E the difference of a block's r̂ from its r (module docstring):
-    each stored off-diagonal pair within 1/(2s), each filled one below (floor - 1/2)/s, the
-    diagonal exact."""
+    each stored off-diagonal pair within 1/(2s), each filled far pair below (floor - 1/2)/s,
+    each unmeasured pair at most 1 (|r| ≤ 1, no measured bound), the diagonal exact."""
     pairs = m * (m - 1) // 2
-    stored, filled = pairs - unstored_far_pairs, unstored_far_pairs
-    squared = stored * (0.5 / scale) ** 2 + filled * ((far_code_floor - 0.5) / scale) ** 2
+    filled, unmeasured = unstored_far_pairs, unmeasured_beyond_far_bp
+    stored = pairs - filled - unmeasured
+    squared = (stored * (0.5 / scale) ** 2 + filled * ((far_code_floor - 0.5) / scale) ** 2
+               + unmeasured)
     return math.sqrt(2 * squared)
 
 
 def correlation_eigensystem(
     r: npt.NDArray[np.float64], scale: int, span: BlockSpan, *,
-    unstored_far_pairs: int = 0, far_code_floor: int = 1,
+    unstored_far_pairs: int = 0, far_code_floor: int = 1, unmeasured_beyond_far_bp: int = 0,
 ) -> BlockLd:
     """The eigensystem of a block's r̂ (module docstring), which it consumes: every eigenvalue,
     descending, its negative ones set to 0 and counted; the eigenvectors of the nonzero ones;
@@ -291,12 +344,13 @@ def correlation_eigensystem(
     values, vectors = _linalg.eigh(r, overwrite_a=True, check_finite=False, driver="evr")
     del r
     values, vectors = values[::-1], vectors[:, ::-1]
-    bound = error_bound(m, scale, unstored_far_pairs, far_code_floor)
+    bound = error_bound(m, scale, unstored_far_pairs, far_code_floor, unmeasured_beyond_far_bp)
     if m and -values[-1] > bound:
         raise InputError(
             f"block {span.name}: its r is no rounding of a correlation matrix: an eigenvalue "
             f"of {values[-1]:.6g}, below the -{bound:.6g} that rounding {m} rows to 1/{scale} "
-            f"and setting {unstored_far_pairs} unstored far pair(s) to 0 can give"
+            f"and setting {unstored_far_pairs} unstored far pair(s) and "
+            f"{unmeasured_beyond_far_bp} unmeasured pair(s) to 0 can give"
         )
     # An eigenvalue within float error of 0 is 0, as the rank counts it; past it, a negative
     # one is set to 0 and counted.
@@ -305,6 +359,7 @@ def correlation_eigensystem(
     quantisation: fmt.QuantisationRecord = {
         "scale": scale,
         "unstored_far_pairs": unstored_far_pairs,
+        "unmeasured_beyond_far_bp": unmeasured_beyond_far_bp,
         "negative_eigenvalues": int(negative.sum()),
         "negative_mass": float(-values[negative].sum()),
     }
@@ -314,6 +369,6 @@ def correlation_eigensystem(
 
 
 __all__ = [
-    "LAPACK_ROWS", "LdStoreSource", "compacted", "correlation_eigensystem", "error_bound",
-    "minor_allele_counts",
+    "DOSAGE_MEAN_OVER_2N", "LAPACK_ROWS", "LdStoreSource", "compacted", "correlation_eigensystem",
+    "error_bound", "minor_allele_counts",
 ]
