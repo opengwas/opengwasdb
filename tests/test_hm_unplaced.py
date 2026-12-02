@@ -30,8 +30,9 @@ from opengwasdb.admission import AnalysisRules, Gate, Reason, admission_record_f
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
 from opengwasdb.model.enums import StoredEffectScale
+from opengwasdb.readers.fake import FakeReader
 from opengwasdb.readers.gwas_ssf import GWAS_SSF_CAPABILITY, GwasSsfReader
-from opengwasdb.readers.interface import StreamTally
+from opengwasdb.readers.interface import ReaderAssociation, StreamTally
 from opengwasdb.readers.registry import SourceSpec, open_source_flagging_unplaced
 from opengwasdb.variants.axis import VariantAxis
 from opengwasdb.variants.dbsnp import DISPUTES, DbsnpRsids
@@ -369,44 +370,115 @@ def test_settlement_with_no_dbsnp_table_drops_every_unplaced_row(
     assert routed.hm_unplaced_verified == 0
 
 
-@pytest.mark.parametrize(
-    "rsid,kept",
-    [("rs14", True), ("rs101", True), ("NA", True), ("rs16", False), ("rs99", False)],
-)
-def test_a_site_is_kept_only_if_every_rsid_its_unplaced_rows_carry_is_dbsnps(
-    tmp_path: Path, grch38: Path, rsid: str, kept: bool
-) -> None:
-    """Two sources' unplaced rows at 1:100013:C:T, one carrying dbSNP's rs14. The other's
-    rsid decides the site: rs101 (merged into rs14) or none keeps both; rs16 (dbSNP's
-    for 1:100016) or rs99 (dbSNP's for nothing) drops both, since nothing says which
-    source spelt the position right."""
-    first = _one_unplaced(tmp_path / "first.h.tsv.gz", "rs14")
-    second = _one_unplaced(tmp_path / "second.h.tsv.gz", rsid)
-    specs = [
-        SourceSpec(name, str(path), GWAS_SSF_CAPABILITY, "hg38", StoredEffectScale.SD)
-        for name, path in (("first", first), ("second", second))
-    ]
-    with ByteGenome.open(grch38) as opened:
+def _routed_each(
+    specs: list[SourceSpec], genome: Path, dbsnp: DbsnpRsids | None, chain: Path | None = None
+) -> tuple[list[str], list[RoutedColumn]]:
+    """Route ``specs`` as one 0.4.0 build does, flagging unplaced rows, and each one's rows."""
+    with ByteGenome.open(genome) as opened:
         routing = route_variants(
-            specs, LiftedUnion(), readers=open_source_flagging_unplaced,
-            cpra=CpraSettlement.noted(opened, DbsnpRsids(study_dbsnp(grch38))),
+            specs, LiftedUnion(chain_file=chain), readers=_flagging_reader,
+            cpra=CpraSettlement.noted(opened, dbsnp),
         )
         cpras = list(routing.cpras)
         table = routing.table([cpras], keep_unmatched=True)
-    assert cpras == (["1:100013:C:T", "1:100015:C:A"] if kept else ["1:100015:C:A"])
-    for spec in specs:
-        routed = table.route_reader(open_source_flagging_unplaced(spec), StreamTally())
-        assert (routed.hm_unplaced_verified, list(routed.hm_unplaced)) == (
-            (1, []) if kept else (0, ["1:100013:C:T"])
+    return cpras, [table.route_reader(_flagging_reader(spec), StreamTally()) for spec in specs]
+
+
+#: Fake sources by path, which `_flagging_reader` opens; a GWAS-SSF path is opened flagging.
+_FAKES: dict[str, FakeReader] = {}
+
+
+def _flagging_reader(spec: SourceSpec) -> Any:
+    return _FAKES[spec.path] if spec.path in _FAKES else open_source_flagging_unplaced(spec)
+
+
+def _cpras_placed(routed: RoutedColumn, cpras: list[str]) -> list[str]:
+    return sorted(cpras[i] for placed in routed.placed for i in placed.index.tolist())
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        pytest.param(
+            [("rs14", "T", "C", True), ("rs16", "T", "C", False), ("NA", "T", "C", True)],
+            id="per-row",
+        ),
+        pytest.param([("rs14", "T", "C", True), ("rs16", "t", "c", False)], id="case-folded"),
+    ],
+)
+def test_each_unplaced_row_is_judged_on_its_own_rsid(
+    tmp_path: Path, grch38: Path, rows: list[tuple[str, str, str, bool]]
+) -> None:
+    """Unplaced rows of several Analyses at 1:100013, whose CPRA 1:100013:C:T dbSNP names
+    rs14. Each row is judged on its own rsid: dbSNP's rs14 is kept, rs16 (dbSNP's for
+    1:100016) is dropped, and a row that carries none is kept, so what an Analysis keeps
+    never depends on the Analyses it is built with. ``case-folded`` spells the wrong row's
+    alleles in lower case: the same Routing Key, the one Pass 2 matches every spelling by,
+    so its rsid is judged against the same CPRA and it is still dropped."""
+    specs = [
+        SourceSpec(
+            f"a{i}", str(_one_unplaced(tmp_path / f"a{i}.h.tsv.gz", rsid, effect, other)),
+            GWAS_SSF_CAPABILITY, "hg38", StoredEffectScale.SD,
+        )
+        for i, (rsid, effect, other, _kept) in enumerate(rows)
+    ]
+    cpras, routed = _routed_each(specs, grch38, DbsnpRsids(study_dbsnp(grch38)))
+    assert cpras == ["1:100013:C:T", "1:100015:C:A"]
+    for column, (_rsid, effect, other, kept) in zip(routed, rows, strict=True):
+        assert (column.hm_unplaced_verified, list(column.hm_unplaced)) == (
+            (1, []) if kept else (0, [f"1:100013:{other}:{effect}"])
+        )
+        assert _cpras_placed(column, cpras) == (
+            ["1:100013:C:T", "1:100015:C:A"] if kept else ["1:100015:C:A"]
         )
 
 
-def _one_unplaced(path: Path, rsid: str) -> Path:
+def _one_unplaced(path: Path, rsid: str, effect: str = "T", other: str = "C") -> Path:
     rows = [_placed("1", 100_015, "C", "A", "10", "rs1"),
-            _unplaced_at("1", 100_013, "T", "C", rsid, "15", 0.1, 0.2)]
+            _unplaced_at("1", 100_013, effect, other, rsid, "15", 0.1, 0.2)]
     lines = ["\t".join(cells) for cells in [HEADER, *rows]]
     path.write_bytes(gzip.compress(("\r\n".join(lines) + "\r\n").encode("utf-8")))
     return path
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["dbsnp", "no-dbsnp"])
+def test_an_unplaced_row_never_takes_a_lifted_row_s_route(
+    tmp_path: Path, grch38: Path, named: bool
+) -> None:
+    """The lift/union collision the round-1 review reproduced, on this genome. A chain moves
+    hg19 1:100,001-100,100 up by 100, so hg19 1:100013:C:T lifts to 1:100113, where GRCh38
+    has T, and forms 1:100113:T:C by itself. An hg38 row its harmoniser placed nowhere
+    spells the same raw 1:100013:C:T, the Routing Key the lifted row is found by; alone it
+    would check out (dbSNP names 1:100013:C:T rs14). Were it in the lift union, the
+    both-assembly drop would take the lifted row's route. It is not: the lifted row keeps
+    its route, and the unplaced one, whose key routes elsewhere, is dropped, with or
+    without a dbSNP table at the settlement seam."""
+    chain = tmp_path / "shift.chain"
+    chain.write_text(
+        "chain 1000 chr1 200000 + 100000 100100 chr1 200000 + 100100 100200 1\n100\n\n",
+        encoding="utf-8",
+    )
+    _FAKES.clear()
+    _FAKES["lifted"] = FakeReader(
+        [ReaderAssociation("1", 100_013, "C", "T", 1.5, 0.1, StoredEffectScale.SD)],
+        reference_declared=False,
+    )
+    specs = [
+        SourceSpec("lifted", "lifted", "fake", "hg19", StoredEffectScale.SD),
+        SourceSpec(
+            "unplaced", str(_one_unplaced(tmp_path / "unplaced.h.tsv.gz", "rs14")),
+            GWAS_SSF_CAPABILITY, "hg38", StoredEffectScale.SD,
+        ),
+    ]
+    dbsnp = DbsnpRsids(study_dbsnp(grch38)) if named else None
+    try:
+        cpras, (lifted, unplaced) = _routed_each(specs, grch38, dbsnp, chain)
+    finally:
+        _FAKES.clear()
+    assert cpras == ["1:100015:C:A", "1:100113:T:C"]
+    assert _cpras_placed(lifted, cpras) == ["1:100113:T:C"]
+    assert (unplaced.hm_unplaced_verified, list(unplaced.hm_unplaced)) == (0, ["1:100013:C:T"])
+    assert _cpras_placed(unplaced, cpras) == ["1:100015:C:A"]
 
 
 def test_a_0_3_0_build_still_drops_every_unplaced_row(tmp_path: Path) -> None:
@@ -443,16 +515,22 @@ def test_a_flagging_reader_reads_an_unplaced_snv_at_its_raw_position(tmp_path: P
     path.write_bytes(gzip.compress(("\r\n".join(lines) + "\r\n").encode("utf-8")))
     reader = GwasSsfReader(path, flag_unplaced=True)
     by_row, by_batch = StreamTally(), StreamTally()
-    flagged = {(a.chromosome, a.position, a.unplaced) for a in reader.stream_associations(by_row)}
+    flagged = {
+        (a.chromosome, a.position, a.unplaced, a.unplaced_rsid)
+        for a in reader.stream_associations(by_row)
+    }
     batched = {
-        (str(c), int(p), bool(u))
+        (str(c), int(p), bool(u), r)
         for batch in reader.stream_association_batches(by_batch)
-        for c, p, u in zip(
+        for c, p, u, r in zip(
             batch.chromosome, batch.position,
-            [False] * len(batch) if batch.unplaced is None else batch.unplaced, strict=True,
+            [False] * len(batch) if batch.unplaced is None else batch.unplaced,
+            [""] * len(batch) if batch.unplaced_rsid is None else batch.unplaced_rsid,
+            strict=True,
         )
     }
-    assert flagged == batched == {("1", 1_000_000, False), ("1", 5, True)}
+    # Each flagged row carries its own rsid on both paths: Pass 2 judges it by that.
+    assert flagged == batched == {("1", 1_000_000, False, ""), ("1", 5, True, "rs138647955")}
     assert _faults(by_row) == _faults(by_batch) == [("1:3000000:A:AT", "hm_unplaced")]
     assert {(v.position, v.unplaced) for v in reader.stream_variants()} == {
         (1_000_000, False), (5, True),

@@ -37,6 +37,7 @@ from opengwasdb.readers.registry import SourceSpec, open_source
 from opengwasdb.variants.assembly_gaps import grch38
 from opengwasdb.variants.routing.keys import SourceKey
 from opengwasdb.variants.routing.names import SiteNames
+from opengwasdb.variants.routing.unplaced import NO_RSID
 from opengwasdb.variants.windows import (
     DEFAULT_MAP_SPILL_RECORDS,
     DEFAULT_REDUCTION_BATCH_SIZE,
@@ -57,16 +58,19 @@ _Pass1Record = tuple[tuple[str, int, str, str], str]
 #: and, under each declaration, the manifest rank of the first source that read it so
 #: (spec §4.0's `(rank, site)`, among the placements that reach a CPRA): ``(declared,
 #: undeclared)``, -1 where no source read it under that one; and the rsids its unplaced
-#: sightings carried (`UNPLACED`, #542), which settlement checks against dbSNP.
+#: sightings carried (`UNPLACED`, #542; `unplaced.NO_RSID` for one that carried none),
+#: which are checked against dbSNP once ordinary routing is final.
 _DeclaredRecord = tuple[
     tuple[str, int, str, str], str, int, tuple[int, int], frozenset[str]
 ]
 
 #: The declaration bit of an unplaced sighting: a row its harmoniser placed nowhere
 #: (`SourceVariant.unplaced`, #542), read by a reader asked to flag it. Such a row is
-#: undeclared, but its sighting is held apart from the undeclared ones (2), since
-#: settlement keeps it only where dbSNP names its CPRA. Its rsid never names its site:
-#: it is held in the record's own set, never as the first-named rsid.
+#: undeclared, but its sighting is held apart from the undeclared ones (2): a site only
+#: such sightings reached never joins the site union (`materialize_site_union`), so it
+#: changes no other row's routing, and it is settled after ordinary routing
+#: (`unplaced.settle_unplaced`). Its rsid never names its site: it is held in the
+#: record's own set, never as the first-named rsid.
 UNPLACED = 4
 
 #: No source read a site under this declaration (`_DeclaredRecord`'s ranks).
@@ -386,9 +390,10 @@ def iter_declared_shard(path: Path) -> Iterator[_DeclaredRecord]:
             chrom, pos, ref, alt, rsid, bits, declared, undeclared, unplaced = (
                 line.rstrip("\n").split("\t")
             )
+            seen = int(bits)
             yield (
-                (chrom, int(pos), ref, alt), rsid, int(bits), (int(declared), int(undeclared)),
-                frozenset(unplaced.split(",")) if unplaced else _NO_RSIDS,
+                (chrom, int(pos), ref, alt), rsid, seen, (int(declared), int(undeclared)),
+                frozenset(unplaced.split(",")) if seen & UNPLACED else _NO_RSIDS,
             )
 
 
@@ -582,11 +587,11 @@ def _buffer_pass1_variant(
 
 
 def _gather_unplaced(buffered: list[Any], rsid: str | None) -> None:
-    """Gather an unplaced sighting's ``rsid`` into its site's own set (#542)."""
-    if rsid:
-        if buffered[4] is None:
-            buffered[4] = set()
-        buffered[4].add(rsid)
+    """Gather an unplaced sighting's ``rsid`` into its site's own set, `NO_RSID` for one
+    that carried none, so a key's rows that carry none are known to be there (#542)."""
+    if buffered[4] is None:
+        buffered[4] = set()
+    buffered[4].add(rsid or NO_RSID)
 
 
 #: One map task: chunk rank, its sources, the shard directory, the window size,
@@ -826,7 +831,8 @@ def materialize_site_union(
     union set's hash order decide -- is what makes the rsid an ALID carries
     deterministic. ``declarations``, given (a 0.4.0 build's), is told each site with its
     assembly, its declaration bits, its ranks under each declaration and its unplaced
-    sightings' rsids (`_DeclaredRecord`).
+    sightings' rsids (`_DeclaredRecord`). A site only unplaced sightings reached is told
+    to ``declarations`` alone, and never joins the union (`UNPLACED`, #542).
     """
     tuples_by_assembly: dict[str, set[tuple[str, int, str, str]]] = {}
     ranked: list[tuple[tuple[int, int], tuple[str, int, str, str], str, str]] = []
@@ -841,6 +847,8 @@ def materialize_site_union(
                     f"{spec.path}: {site} was read in a row its harmoniser placed nowhere, "
                     "flagged, by a build that does not settle such rows against dbSNP (#542)"
                 )
+            if bits == UNPLACED:
+                continue
             sites.add(site)
             if rsid:
                 ranked.append((spec.rank, site, rsid, key[0]))

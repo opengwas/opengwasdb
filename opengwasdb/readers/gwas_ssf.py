@@ -745,8 +745,11 @@ class _Plan:
         if missing:
             return f"its header names no {', '.join(missing)} column"
         read = (source.column_name, source.fallback_column_name, sample_size_column, score_column)
+        # A flagged row is judged on its own rsid (#542), so its columns are read too.
+        rsids = ("rsid", "variant_id") if declaration.flags_unplaced else ()
         wanted = (
             *_IDENTITY_COLUMNS, *_STATISTIC_NAMES.values(), *read, declaration.column_name,
+            *rsids,
         )
         return cls(names, {name: at[name] for name in dict.fromkeys(wanted) if name in at})
 

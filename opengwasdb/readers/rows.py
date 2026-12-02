@@ -343,6 +343,7 @@ def stream_associations(
                 "imputation_score": row.imputation_score,
                 "declared": row.declared,
                 "unplaced": row.unplaced,
+                "unplaced_rsid": row.rsid if row.unplaced else "",
             },
         )
         yield association

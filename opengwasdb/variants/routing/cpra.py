@@ -41,12 +41,10 @@ from its ``effect_is_alt``; it is named in ``reference_changed`` and carries the
 
 **An unplaced sighting** (#542) is a row its harmoniser placed nowhere (`hm_code`
 14–16), read at its raw position by a build that names a dbSNP table
-(`union.UNPLACED`). It is settled as an undeclared sighting is, and kept only where
-its site checks out against dbSNP (`unplaced.verified_unplaced`); it is never lifted,
-and never lends its verdict to another declaration's rows, nor takes theirs. A site
-that keeps it is named in ``unplaced_verified`` and carries `ADMITS_UNPLACED`; one that
-does not, in ``unplaced_dropped``, carrying `DROPS_UNPLACED`, and Pass 2 drops its
-unplaced rows as `hm_unplaced`, as every such row was dropped before.
+(`union.UNPLACED`). `SiteDeclarations` gathers it apart (`unplaced.UnplacedSightings`),
+and nothing here settles it: it is settled once ordinary routing is final
+(`unplaced.settle_unplaced`), so it never changes how another row is routed. An entry
+that routes its rows carries `ADMITS_UNPLACED`.
 """
 
 from __future__ import annotations
@@ -72,7 +70,7 @@ from opengwasdb.variants.cpra import (
 from opengwasdb.variants.normalise import ref_is_a1
 from opengwasdb.variants.routing.keys import SourceKey, raw_site_key, routing_key
 from opengwasdb.variants.routing.union import UNPLACED
-from opengwasdb.variants.routing.unplaced import verified_unplaced
+from opengwasdb.variants.routing.unplaced import UnplacedRoutes, UnplacedSightings
 
 if TYPE_CHECKING:
     from opengwasdb.variants.dbsnp import DbsnpRsids
@@ -88,12 +86,11 @@ DROPS: dict[bool, int] = {True: _DECLARED << 2, False: _UNDECLARED << 2}
 #: GRCh38, the source's other allele (#540): its declared rows are counted
 #: `lift_reference_changed`. Only a declared sighting can change its REF.
 CHANGED = 1 << 4
-#: The verdict bits of a site an unplaced sighting reached (#542): its site checked out
-#: against dbSNP, and Pass 2 places its unplaced rows, counted `hm_unplaced_verified`;
-#: or it did not, and Pass 2 drops them as `hm_unplaced`.
+#: The verdict bit of an entry that routes the unplaced rows of its key (#542,
+#: `unplaced.settle_unplaced`): Pass 2 places each such row whose own rsid checks out,
+#: counted `hm_unplaced_verified`, and drops every other as `hm_unplaced`.
 ADMITS_UNPLACED = 1 << 5
-DROPS_UNPLACED = 1 << 6
-#: No rsid: what an unplaced sighting that carried none notes.
+#: The rsids of a site no unplaced sighting reached.
 _NO_RSIDS: frozenset[str] = frozenset()
 
 
@@ -115,23 +112,24 @@ class SiteDeclarations:
     FinnGen's `ref`, a harmonised GWAS-SSF row's `hm_code`; an undeclared source says
     ``declared=False``). The record is a union of flags, so the order sources are read in
     cannot change what a site is settled as. An unplaced sighting (`UNPLACED`, #542) is
-    noted apart, with the rsids such sightings carried (`unplaced`)."""
+    gathered apart (`unplaced`), never noted as a declaration of its site."""
 
     def __init__(self) -> None:
         self._seen: dict[SourceKey, int] = {}
-        self._unplaced: dict[SourceKey, frozenset[str]] = {}
+        self.unplaced = UnplacedSightings()
 
     def note(self, site: SourceKey, *, declared: bool) -> None:
         self._seen[site] = self._seen.get(site, 0) | (_DECLARED if declared else _UNDECLARED)
 
     def note_bits(
-        self, site: SourceKey, bits: int, unplaced: frozenset[str] = _NO_RSIDS
+        self, site: SourceKey, bits: int, unplaced: frozenset[str] = _NO_RSIDS,
+        assembly: str = "hg38",
     ) -> None:
         """Note ``site``'s sightings as Pass 1's shards carry them
         (`union.declaration_bits`: 1 declared, 2 undeclared, `UNPLACED` a row its
         harmoniser placed nowhere, 0 a reader that did not say, which notes nothing, so
         the site is refused when it is settled), and ``unplaced``, the rsids its unplaced
-        sightings carried (#542)."""
+        sightings by sources of ``assembly`` carried, gathered apart (#542)."""
         if bits & ~(_DECLARED | _UNDECLARED | UNPLACED):
             raise ValueError(f"{raw_site_key(site)}: declaration bits {bits} name no sighting")
         if unplaced and not bits & UNPLACED:
@@ -139,20 +137,19 @@ class SiteDeclarations:
                 f"{raw_site_key(site)}: rsids {sorted(unplaced)} of an unplaced sighting, "
                 "but no unplaced sighting of the site (#542)"
             )
-        if bits:
-            self._seen[site] = self._seen.get(site, 0) | bits
+        if bits & ~UNPLACED:
+            self._seen[site] = self._seen.get(site, 0) | (bits & ~UNPLACED)
         if bits & UNPLACED:
-            self._unplaced[site] = self._unplaced.get(site, _NO_RSIDS) | unplaced
+            self.unplaced.note(assembly, site, unplaced)
 
-    def unplaced(self, site: SourceKey) -> frozenset[str] | None:
-        """The rsids ``site``'s unplaced sightings carried, empty where none carried one;
-        None where no unplaced sighting reached it (#542)."""
-        return self._unplaced.get(site)
+    def sighted(self) -> Collection[SourceKey]:
+        """Every site an ordinary sighting reached: what `unplaced.settle_unplaced`
+        compares an unplaced key with."""
+        return self._seen.keys()
 
     def __call__(self, site: SourceKey) -> tuple[bool, ...]:
         """The declarations ``site`` was sighted under: ``(True,)``, ``(False,)`` or
-        ``(True, False)``, or ``()`` where only an unplaced sighting reached it (#542).
-        A site never noted is refused (`UndeclaredSighting`)."""
+        ``(True, False)``. A site never noted is refused (`UndeclaredSighting`)."""
         seen = self._seen.get(site, 0)
         if not seen:
             raise UndeclaredSighting(
@@ -167,31 +164,29 @@ def declaration_verdicts(
     declarations: Callable[[SourceKey], tuple[bool, ...]],
     blocked: Collection[tuple[SourceKey, bool]],
     reference_changed: Collection[SourceKey] = frozenset(),
-    unplaced: tuple[Collection[SourceKey], Collection[SourceKey]] = ((), ()),
+    unplaced: UnplacedRoutes | None = None,
 ) -> Callable[[SourceKey], int]:
     """Each routed site's verdict under each declaration it was sighted under, as bits: the
     declarations that admit it (`ADMITS`) and those that drop it (`DROPS`: ``blocked``,
     held off the entry another declaration admits). Pass 2 stores a row only where its
     own declaration admits its site (#517). A site of ``reference_changed`` whose declared
-    sighting admits it also carries `CHANGED` (#540). ``unplaced`` is the sites whose
-    unplaced sightings checked out against dbSNP and those whose did not
-    (`SettledSites.unplaced_verified`, ``unplaced_dropped``): they carry
-    `ADMITS_UNPLACED` and `DROPS_UNPLACED` (#542)."""
+    sighting admits it also carries `CHANGED` (#540). An entry ``unplaced`` routes the
+    unplaced rows of its key by carries `ADMITS_UNPLACED`; one of its own carries
+    nothing else, since no ordinary sighting reached its key (#542)."""
     held = set(blocked)
     changed = frozenset(reference_changed)
-    verified, dropped = (frozenset(sites) for sites in unplaced)
+    own = {} if unplaced is None else unplaced.lookup
+    shared = frozenset() if unplaced is None else unplaced.shared
 
     def verdict(site: SourceKey) -> int:
+        if site in own:
+            return ADMITS_UNPLACED
         bits = 0
         for declared in declarations(site):
             bits |= DROPS[declared] if (site, declared) in held else ADMITS[declared]
         if bits & ADMITS[True] and site in changed:
             bits |= CHANGED
-        if site in verified:
-            bits |= ADMITS_UNPLACED
-        elif site in dropped:
-            bits |= DROPS_UNPLACED
-        return bits
+        return bits | ADMITS_UNPLACED if site in shared else bits
 
     return verdict
 
@@ -200,8 +195,8 @@ def declaration_verdicts(
 class CpraSettlement:
     """What a 0.4.0 routing settles its sites against: the genome, how each site was
     declared (`SiteDeclarations`, or any callable giving a site's declarations), and the
-    build's dbSNP table, which an unplaced sighting is checked against (#542). With no
-    table, no unplaced sighting checks out."""
+    build's dbSNP table, which an unplaced sighting is checked against once ordinary
+    routing is final (#542). With no table, no unplaced row is routed."""
 
     genome: CpraGenome
     declarations: Callable[[SourceKey], tuple[bool, ...]]
@@ -213,12 +208,6 @@ class CpraSettlement:
         readers note them in Pass 1 (`SiteDeclarations`, filled by `route_variants`), and
         its dbSNP table (#542)."""
         return cls(genome, SiteDeclarations(), dbsnp)
-
-    def unplaced(self, site: SourceKey) -> frozenset[str] | None:
-        """`SiteDeclarations.unplaced` of ``site``; None where the declarations are not
-        noted from Pass 1, which reads no unplaced sighting then."""
-        noted = self.declarations
-        return noted.unplaced(site) if isinstance(noted, SiteDeclarations) else None
 
 
 @dataclass(frozen=True)
@@ -242,10 +231,6 @@ class SettledSites:
     #: The routed sites whose declared sighting was formed with REF taken from GRCh38,
     #: the source's other allele (#540): its rows are counted `lift_reference_changed`.
     reference_changed: frozenset[SourceKey] = frozenset()
-    #: The sites whose unplaced sightings checked out against dbSNP, which route their
-    #: unplaced rows, and those whose did not, which drop them as `hm_unplaced` (#542).
-    unplaced_verified: frozenset[SourceKey] = frozenset()
-    unplaced_dropped: frozenset[SourceKey] = frozenset()
 
 
 def settle_placement(
@@ -265,8 +250,7 @@ def settle_placement(
     declaration it was sighted under; the SNVs in bulk (`settle_snvs`), every other
     site one at a time (`settle_sites`); the two agree. A site the declarations name
     none for is refused (`UndeclaredSighting`): settled under none, it would be neither
-    routed nor dropped with a reason. A site an unplaced sighting reached is settled as
-    an undeclared one too, and checked against the settlement's dbSNP table (#542)."""
+    routed nor dropped with a reason."""
     verdicts = _Verdicts()
     snvs = _SnvColumns()
     others: dict[tuple[SourceKey, bool], SourceSite] = {}
@@ -277,7 +261,12 @@ def settle_placement(
         source_ref_is_a1 = ref_is_a1(key[2], key[3])
         ref, alt = (a1, a2) if source_ref_is_a1 != (key in reoriented) else (a2, a1)
         verdicts.reader_flipped[key] = source_ref_is_a1
-        declarations = _settled_under(key, settlement, verdicts, lifted=key in lifted)
+        declarations = settlement.declarations(key)
+        if not declarations:
+            raise UndeclaredSighting(
+                f"{raw_site_key(key)}: the declarations name no sighting of this site, so "
+                "it would be settled under none and leave the routing with no reason"
+            )
         for declared in declarations:
             if len(a1) == 1 and len(a2) == 1:
                 snvs.add(key, chrom, int(pos), alt, ref, declared, key in lifted)
@@ -288,43 +277,12 @@ def settle_placement(
             )
     snvs.settle(settlement.genome, verdicts)
     _settle_others(others, settlement.genome, verdicts)
-    verdicts.check_unplaced(settlement.dbsnp)
     return verdicts.settled()
-
-
-def _settled_under(
-    key: SourceKey, settlement: CpraSettlement, verdicts: _Verdicts, *, lifted: bool
-) -> tuple[bool, ...]:
-    """The declarations ``key`` is settled under: those it was sighted under, and, where
-    an unplaced sighting reached it, the undeclared one, which the unplaced sighting's
-    verdict is (#542; noted in ``verdicts``). A site neither names is refused."""
-    declarations = settlement.declarations(key)
-    unplaced = settlement.unplaced(key)
-    if unplaced is None:
-        if not declarations:
-            raise UndeclaredSighting(
-                f"{raw_site_key(key)}: the declarations name no sighting of this site, so "
-                "it would be settled under none and leave the routing with no reason"
-            )
-        return declarations
-    verdicts.unplaced[key] = _UnplacedSighting(unplaced, False not in declarations, lifted)
-    return declarations if False in declarations else (*declarations, False)
 
 
 #: A sighting's verdict: the CPRA it forms and whether its effect allele is ALT, or why
 #: it forms none.
 _Verdict = tuple[str, bool] | CpraDrop
-
-
-@dataclass(frozen=True)
-class _UnplacedSighting:
-    """A site's unplaced sightings (#542): the rsids they carried, whether the site was
-    settled under the undeclared declaration for them alone (``alone``: no undeclared
-    source read it), and whether a lift placed it, which no unplaced sighting may be."""
-
-    rsids: frozenset[str]
-    alone: bool
-    lifted: bool
 
 
 @dataclass
@@ -336,28 +294,6 @@ class _Verdicts:
     by_site: dict[SourceKey, dict[bool, _Verdict]] = field(default_factory=dict)
     #: The declared sightings formed with REF taken from GRCh38 (#540).
     changed: set[SourceKey] = field(default_factory=set)
-    #: The sites an unplaced sighting reached (#542), and, once checked
-    #: (`check_unplaced`), the entry of each that checked out and the rest.
-    unplaced: dict[SourceKey, _UnplacedSighting] = field(default_factory=dict)
-    unplaced_verified: dict[SourceKey, tuple[str, bool]] = field(default_factory=dict)
-    unplaced_dropped: set[SourceKey] = field(default_factory=set)
-
-    def check_unplaced(self, dbsnp: DbsnpRsids | None) -> None:
-        """Take each unplaced sighting's verdict, the undeclared one, off the sites it was
-        settled for alone, and keep the formed ones that check out against ``dbsnp``
-        (`verified_unplaced`); a lifted one never does."""
-        formed: dict[SourceKey, tuple[str, bool]] = {}
-        for key, sighting in self.unplaced.items():
-            site = self.by_site[key]
-            verdict = site.pop(False) if sighting.alone else site[False]
-            if not site:
-                del self.by_site[key]
-            if not isinstance(verdict, CpraDrop) and not sighting.lifted:
-                formed[key] = verdict
-        checked = {key: (cpra, self.unplaced[key].rsids) for key, (cpra, _) in formed.items()}
-        verified = verified_unplaced(checked, dbsnp)
-        self.unplaced_verified = {key: formed[key] for key in verified}
-        self.unplaced_dropped = set(self.unplaced) - verified
 
     def formed(
         self, key: SourceKey, declared: bool, cpra: str, effect_is_alt: bool,
@@ -379,11 +315,9 @@ class _Verdicts:
     def settled(self) -> SettledSites:
         out = SettledSites({}, frozenset(), {}, {}, {})
         blocked: set[tuple[SourceKey, bool]] = set()
-        for key in self.by_site.keys() | self.unplaced_verified.keys():
-            verdicts = self.by_site.get(key, {})
-            formed = _admitted(key, verdicts, self.unplaced_verified.get(key))
-            if verdicts:
-                _record_drops(out, routing_key(key), verdicts, routed=formed is not None)
+        for key, verdicts in self.by_site.items():
+            formed = _admitted(key, verdicts)
+            _record_drops(out, routing_key(key), verdicts, routed=formed is not None)
             if formed is not None:
                 out.lookup[key], out.effect_is_alt[key] = formed
                 blocked |= {(key, d) for d, v in verdicts.items() if isinstance(v, CpraDrop)}
@@ -394,8 +328,6 @@ class _Verdicts:
         return replace(
             out, reoriented=flips, blocked=frozenset(blocked),
             reference_changed=frozenset(self.changed & out.lookup.keys()),
-            unplaced_verified=frozenset(self.unplaced_verified),
-            unplaced_dropped=frozenset(self.unplaced_dropped),
         )
 
 
@@ -412,34 +344,23 @@ def _record_drops(
         out.unformed[at] = drops[True] if True in drops else drops[False]
 
 
-def _admitted(
-    key: SourceKey, verdicts: Mapping[bool, _Verdict], unplaced: tuple[str, bool] | None = None
-) -> tuple[str, bool] | None:
-    """The routing entry ``key``'s admitting sightings agree on, its ``unplaced``
-    sightings' among them where they checked out (#542), or None where every sighting
-    drops it; `AdmittedTwoWays` where two admit differently."""
+def _admitted(key: SourceKey, verdicts: Mapping[bool, _Verdict]) -> tuple[str, bool] | None:
+    """The routing entry ``key``'s admitting sightings agree on, or None where every
+    sighting drops it; `AdmittedTwoWays` where two admit differently."""
     admitted = {verdict for verdict in verdicts.values() if not isinstance(verdict, CpraDrop)}
-    if unplaced is not None:
-        admitted.add(unplaced)
     if not admitted:
         return None
     if len(admitted) > 1:
+        shown = "; ".join(
+            f"{'declared' if declared else 'undeclared'}: {_shown(verdict)}"
+            for declared, verdict in sorted(verdicts.items(), reverse=True)
+        )
         raise AdmittedTwoWays(
             f"{raw_site_key(key)} is admitted two ways by the sources that declare it and "
-            f"those that do not ({_shown_all(verdicts, unplaced)}); no routing entry can "
-            "carry both (spec §4.0)"
+            f"those that do not ({shown}); no routing entry can carry both (spec §4.0)"
         )
     (entry,) = admitted
     return entry
-
-
-def _shown_all(verdicts: Mapping[bool, _Verdict], unplaced: tuple[str, bool] | None) -> str:
-    """Each sighting's verdict at a site two admit differently, by declaration."""
-    shown = [
-        f"{'declared' if declared else 'undeclared'}: {_shown(verdict)}"
-        for declared, verdict in sorted(verdicts.items(), reverse=True)
-    ]
-    return "; ".join(shown + ([] if unplaced is None else [f"unplaced: {_shown(unplaced)}"]))
 
 
 def _shown(verdict: _Verdict) -> str:

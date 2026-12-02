@@ -118,10 +118,12 @@ as `hm_unplaced` by every build (#410): its harmoniser placed it nowhere, and it
 main-column position may be GRCh37 or on a scaffold. Most of those positions are right:
 the 0.4.0 shakedown of OGS-00032 found 228 such rows on chr21–22, in two Analyses, every
 one carrying an rsid. A 0.4.0 Dense or Hybrid build now reads such a row at its raw
-position and settles the CPRA it forms as an undeclared site's, with the Byte Genome
-this ADR's §7 names, and keeps it only where dbSNP names that CPRA and any rsid the
-site's such rows carry is dbSNP's for it (the rsid it names it by, one merged into
-that one, or one its dispute lists, ADR 0110). The check is dbSNP's, not the genome's
+position and, once ordinary routing is final, settles the CPRA it forms as an
+undeclared site's, with the Byte Genome this ADR's §7 names, so it never changes how
+another row is routed (round-1 ruling on #542, 2 Dec 2026). It keeps the row only where
+dbSNP names that CPRA, no ordinary sighting of its Routing Key routes elsewhere, and the
+row's own rsid, if any, is dbSNP's for that CPRA (the rsid it names it by, one merged
+into that one, or one its dispute lists, ADR 0110); each row is judged on its own. The check is dbSNP's, not the genome's
 alone, because a GRCh37 SNV position lands on a GRCh38 base matching one of its alleles
 by chance often enough to be no evidence. Kept rows are counted `hm_unplaced_verified`
 in the Admission record; this is part of `admission/18` (ADR 0072's amendment of 2 Dec

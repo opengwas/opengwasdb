@@ -597,20 +597,24 @@ one Admission reason the table gives (ADR 0072, rule set `admission/17`, and fro
   its rows in silence.
 - **A GWAS-SSF row its harmoniser placed nowhere** (#542, the owner's ruling of 1 Dec
   2026, part of rule set `admission/18`): a row whose `hm_code` is 14, 15 or 16 (§4.1)
-  is read at its main-column position and settled as an undeclared sighting of that
-  site, its *unplaced sighting*. It is kept only where its position checks out against
-  the build's dbSNP table (`--dbsnp`, §2): the CPRA it forms is one dbSNP names, and
-  every rsid the site's unplaced rows carry is dbSNP's for that CPRA, which is the rsid
-  dbSNP names it by, an rsid dbSNP merged into that one, or one of the rsids
-  `disputes.tsv.gz` lists at it (ADR 0110). A row that carries no rsid needs the CPRA
-  alone. A GRCh37 position that lands on a GRCh38 base matching one allele is not
-  enough, since a quarter or more of SNVs would pass by chance. A site's unplaced rows
-  are judged together, across every Analysis: one whose rsid dbSNP places elsewhere
-  drops them all, since nothing says which source spelt the position right. A lifted
-  unplaced row is never kept. Each kept row is counted `hm_unplaced_verified` (§4.1);
+  is read at its main-column position, its *unplaced sighting*. It never changes how
+  another row is routed: it takes no part in the site union, so in no lift, lift
+  collision or both-assembly drop, and it is settled only once ordinary routing is
+  final, against the Byte Genome and the build's dbSNP table (`--dbsnp`, §2) alone. Its
+  Routing Key routes it only where every unplaced sighting of that key is a GRCh38
+  source's, the CPRA its position forms (settled as an undeclared sighting's) is one
+  dbSNP names, and no ordinary sighting of the key is routed elsewhere or dropped; where
+  ordinary sightings route the key to that same CPRA, with the same flip, the unplaced
+  rows share their entry. A GRCh37 position that lands on a GRCh38 base matching one
+  allele is not enough, since a quarter or more of SNVs would pass by chance. Each row
+  is then judged on its own rsid, never another Analysis's: one that carries none is
+  kept; one that carries an rsid is kept only where it is dbSNP's for that CPRA, which
+  is the rsid dbSNP names it by, an rsid dbSNP merged into that one, or one of the rsids
+  `disputes.tsv.gz` lists at that CPRA (chosen or dropped there; the check is per CPRA,
+  as ADR 0110 §1's rule is). Each kept row is counted `hm_unplaced_verified` (§4.1);
   every other is dropped as `hm_unplaced`, as before. A kept row is otherwise any row:
-  Association Admission judges it, and it is signed for ALT (§5). A build that settles
-  no site (a Ragged build) still drops every such row.
+  Association Admission judges it, and it is signed for ALT (§5). A Ragged build still
+  drops every such row: its SSF Stores have no source in this layout.
 
 **Once per site, on the union.** A build settles REF once per distinct source site, on
 the union of sites it already forms (Pass 1's union, a Variant Reference's routing, a
