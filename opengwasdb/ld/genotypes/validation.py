@@ -264,16 +264,22 @@ def _positions(samples: npt.NDArray[np.int64], n_axis: int) -> bool:
     return ordered and samples.min() >= 0 and samples.max() < n_axis
 
 
+def _mask_samples(path: Path, index: int, mask: dict[str, Any], n_axis: int) -> list[int]:
+    """Mask `index`'s samples: its n of them, each a whole number, distinct positions of the
+    axis, ascending."""
+    where = f"sample mask {index}'s"
+    samples = [whole_number(position, f"{where} sample") for position in mask["samples"]]
+    n = whole_number(mask["n"], f"{where} n")
+    if len(samples) != n or not _positions(np.array(samples, dtype=np.int64), n_axis):
+        raise ValueError(f"{path}: {where} samples are not {n} distinct positions of the "
+                         f"{n_axis}-sample axis, ascending")
+    return samples
+
+
 def _mask_shapes(path: Path, masks: list[dict[str, Any]], n_axis: int, axis_sha: str) -> None:
     at = 0
     for index, mask in enumerate(masks):
-        where = f"sample mask {index}'s"
-        samples = np.array(
-            [whole_number(at, f"{where} sample") for at in mask["samples"]], dtype=np.int64
-        )
-        if len(samples) != whole_number(mask["n"], f"{where} n") or not _positions(samples, n_axis):
-            raise ValueError(f"{path}: sample mask {index}'s samples are not {mask['n']} distinct "
-                             f"positions of the {n_axis}-sample axis, ascending")
+        samples = _mask_samples(path, index, mask, n_axis)
         if list(mask["basis_rows"]) != [at, at + len(samples)]:
             raise ValueError(f"{path}: sample mask {index}'s basis rows do not follow the last's")
         at += len(samples)

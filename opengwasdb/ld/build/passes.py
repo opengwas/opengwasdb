@@ -117,17 +117,24 @@ def require_fileset_chromosomes(the_plan: Plan) -> None:
     for index, (read, mask) in enumerate(zip(the_plan.filesets, the_plan.masks, strict=True)):
         names = [chromosome_of(label, first, the_plan.panel)
                  for label, first in pvar_chromosomes(read.pvar, the_plan.panel)]
-        others = [name for name in names if name not in record.CONVERTED]
-        if others and not mask.covers(n):
-            raise InputError(
-                f"panel {the_plan.panel}: {read.pgen.name} is read for {mask.n} of the {n} "
-                f"kept samples and holds chromosome {', '.join(others)}; only Y and MT are read "
-                "from a mask of the sample axis (#538, ADR 0113)"
-            )
+        if not mask.covers(n):
+            _require_haploid_only(the_plan, index, names)
         if "Y" in names:
             keep = ("the keep file" if mask.covers(n) else
                     f"{read.pgen.name}'s Effective Keep, {read.pgen.stem}.keep,")
             alleles.require_males(the_plan.sexes_of(index), the_plan.panel, keep)
+
+
+def _require_haploid_only(the_plan: Plan, index: int, names: list[str]) -> None:
+    """Masked fileset `index`, holding chromosomes `names`, holds Y or MT alone."""
+    others = [name for name in names if name not in record.CONVERTED]
+    if others:
+        read, mask = the_plan.filesets[index], the_plan.masks[index]
+        raise InputError(
+            f"panel {the_plan.panel}: {read.pgen.name} is read for {mask.n} of the "
+            f"{the_plan.samples.n} kept samples and holds chromosome {', '.join(others)}; only Y "
+            "and MT are read from a mask of the sample axis (#538, ADR 0113)"
+        )
 
 
 def _masked_filesets(
