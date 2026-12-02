@@ -204,7 +204,8 @@ def test_its_provenance_names_the_genome_the_source_and_the_rules(
             for suffix, data in held.items()
         },
     }
-    assert made.digest == panel_digest(root, "EUR")
+    with panel_genome_handle() as genome:
+        assert made.digest == panel_digest(root, "EUR", genome)
 
 
 def test_the_generated_panel_loads_with_no_row_flipped_or_unplaced(
@@ -336,19 +337,6 @@ def test_the_one_gate_refuses_each_broken_panel_naming_the_file(
             open_cpra_panel(root, "EUR", genome)
 
 
-def test_a_manifest_without_its_files_is_refused(
-    generated: tuple[Path, GeneratedPanel], tmp_path: Path
-) -> None:
-    root = _copy(generated, tmp_path)
-    path = root / "EUR" / "cpra_panel.json"
-    document = json.loads(path.read_text())
-    for block in document["cpra_panel"]["blocks"].values():
-        del block["files"]
-    path.write_text(json.dumps(document))
-    with panel_genome_handle() as genome, pytest.raises(CpraPanelError, match="files"):
-        open_cpra_panel(root, "EUR", genome)
-
-
 @pytest.mark.parametrize("digest", ["", "abc"])
 def test_a_source_without_a_sha256_digest_is_refused(
     generated: tuple[Path, GeneratedPanel], tmp_path: Path, digest: str
@@ -360,6 +348,130 @@ def test_a_source_without_a_sha256_digest_is_refused(
     path.write_text(json.dumps(document))
     with panel_genome_handle() as genome, pytest.raises(CpraPanelError, match="digest"):
         open_cpra_panel(root, "EUR", genome)
+
+
+def _manifest(root: Path) -> tuple[Path, dict[str, Any]]:
+    path = root / "EUR" / "cpra_panel.json"
+    return path, json.loads(path.read_text())
+
+
+def _rehash(root: Path, **declared: float) -> None:
+    """The manifest rewritten to record each file's bytes as they now are, and `declared` set on
+    the block: a manifest that hides an edit from the digest check."""
+    path, document = _manifest(root)
+    (block,) = document["cpra_panel"]["blocks"].values()
+    block.update(declared)
+    for name, record in block["files"].items():
+        data = (root / "EUR" / name).read_bytes()
+        record.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+    path.write_text(json.dumps(document))
+
+
+def _one_vector(stem: Path) -> None:
+    _rewrite_archive(stem, lambda a: a.update(vectors=a["vectors"][:, :1]))
+
+
+def _first_share(stem: Path) -> float:
+    with np.load(stem.with_suffix(".ldeig.npz")) as saved:
+        return float(saved["values"][0] / saved["values"].sum())
+
+
+#: Each broken block, its manifest rewritten to hash as it now is, and what the refusal names.
+CONTRACT_FAULTS = {
+    # The reviewer's: one of the declared vectors kept, every hash rewritten to match.
+    "one_vector": (_one_vector, {}, "1 eigenvector"),
+    # The same, its manifest also declaring one component holding its true share of the mass.
+    "short_mass": (_one_vector, {"components": 1, "variance": "first"}, "0.99"),
+    "replaced_sidecar": (lambda stem: _rewrite_archive(stem, _replace_sidecar), {}, "sidecar"),
+}
+
+
+@pytest.mark.parametrize("fault", CONTRACT_FAULTS)
+def test_a_manifest_rewritten_to_match_a_broken_block_is_refused(
+    generated: tuple[Path, GeneratedPanel], tmp_path: Path, fault: str
+) -> None:
+    root = _copy(generated, tmp_path)
+    breaks, declared, named = CONTRACT_FAULTS[fault]
+    breaks(_stem(root))
+    if declared.get("variance") == "first":
+        declared = {**declared, "variance": _first_share(_stem(root))}
+    _rehash(root, **declared)
+    assert _first_share(_stem(root)) < 0.99  # one component holds less than the floor
+    with panel_genome_handle() as genome, pytest.raises(CpraPanelError) as refused:
+        open_cpra_panel(root, "EUR", genome)
+    assert named in str(refused.value) and "20000000-20061000" in str(refused.value)
+
+
+@pytest.mark.parametrize("field", ["files", "variance"])
+def test_a_manifest_block_without_its_files_or_variance_is_refused(
+    generated: tuple[Path, GeneratedPanel], tmp_path: Path, field: str
+) -> None:
+    root = _copy(generated, tmp_path)
+    path, document = _manifest(root)
+    for block in document["cpra_panel"]["blocks"].values():
+        del block[field]
+    path.write_text(json.dumps(document))
+    with panel_genome_handle() as genome, pytest.raises(CpraPanelError, match=field):
+        open_cpra_panel(root, "EUR", genome)
+
+
+def test_a_panel_is_refused_for_another_ancestry_than_its_own(
+    generated: tuple[Path, GeneratedPanel], tmp_path: Path
+) -> None:
+    """EUR's panel, its directory renamed AFR, every file as its manifest records it."""
+    root = _copy(generated, tmp_path)
+    (root / "EUR").rename(root / "AFR")
+    with panel_genome_handle() as genome, pytest.raises(CpraPanelError) as refused:
+        open_cpra_panel(root, "AFR", genome)
+    assert "'EUR'" in str(refused.value) and "'AFR'" in str(refused.value)
+
+
+@pytest.mark.parametrize("fault", ["one_vector", "replaced_sidecar"])
+def test_a_block_broken_after_the_gate_is_refused_when_it_is_loaded(
+    generated: tuple[Path, GeneratedPanel], tmp_path: Path, fault: str
+) -> None:
+    """The panel passes the gate, then its block's archive is broken in place: the load holds
+    the block to its manifest's declared contract again, and refuses it."""
+    from opengwasdb.completion.ld_panel import list_all_blocks, load_ld_eigenvectors
+
+    root = _copy(generated, tmp_path)
+    breaks, _declared, named = CONTRACT_FAULTS[fault]
+    with panel_genome_handle() as genome:
+        assert open_cpra_panel(root, "EUR", genome) is not None
+        breaks(_stem(root))
+        with pytest.raises(CpraPanelError) as refused:
+            (block,) = list_all_blocks(root, "EUR", "22", genome=genome)
+            load_ld_eigenvectors(block, 0.9)
+    assert named in str(refused.value)
+
+
+def test_a_block_loaded_directly_passes_the_gate_first(
+    generated: tuple[Path, GeneratedPanel], tmp_path: Path
+) -> None:
+    """`load_block` named a native table never opened by the gate, with another genome: the
+    genome is refused, naming both, as the gate refuses it."""
+    from opengwasdb.completion.ld_panel import PanelGenomeMismatch, load_block
+
+    root = _copy(generated, tmp_path)
+    other = panel_genome.with_base((testdata.panel().pgen,), "21", 1, "A", tmp_path / "g.bytes")
+    with ByteGenome.open(other) as genome, pytest.raises(PanelGenomeMismatch) as refused:
+        load_block(_stem(root).with_suffix(".tsv"), genome=genome)
+    assert genome.digest() in str(refused.value)
+
+
+def test_a_native_panel_without_its_manifest_is_refused_before_any_file_is_hashed(
+    generated: tuple[Path, GeneratedPanel], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from opengwasdb.completion import ld_panel
+
+    root = _copy(generated, tmp_path)
+    (root / "EUR" / "cpra_panel.json").unlink()
+    hashed: list[Path] = []
+    real = ld_panel._sha256
+    monkeypatch.setattr(ld_panel, "_sha256", lambda path: hashed.append(path) or real(path))
+    with panel_genome_handle() as genome, pytest.raises(CpraPanelError, match="cpra_panel.json"):
+        ld_panel.PanelIdentity.read(ld_panel.PanelSource(root, "EUR"), genome=genome)
+    assert hashed == []
 
 
 def _without_vectors(stem: Path) -> None:
@@ -401,7 +513,8 @@ def test_the_cli_generates_a_panel_from_a_regions_file(
     assert main(argv) == 0
     printed = json.loads(capsys.readouterr().out)
     assert (printed["n_blocks"], printed["n_variants"], printed["empty_blocks"]) == (1, 16, [])
-    assert printed["panel_digest"] == panel_digest(tmp_path / "panel", "EUR")
+    with panel_genome_handle() as genome:
+        assert printed["panel_digest"] == panel_digest(tmp_path / "panel", "EUR", genome)
     assert main(argv) == 2  # a panel is written once
 
 
@@ -529,3 +642,43 @@ def test_mac_on_non_par_x_counts_a_male_s_one_copy(x_store: Path, tmp_path: Path
     assert f"{found.cpra[0]}\t" not in table and f"{found.cpra[1]}\t" in table
     (block,) = made.provenance["blocks"].values()
     assert block["mac_floor"] == 50 and block["n"] == 771
+
+
+class _Provenance:
+    """The store's reader, its provenance's filesets replaced by `filesets`."""
+
+    def __init__(self, reader: Any, filesets: list[dict[str, Any]]) -> None:
+        self._reader = reader
+        self.provenance = {**reader.provenance, "filesets": filesets}
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._reader, name)
+
+
+def test_mac_on_non_par_x_takes_its_sexes_from_every_psam(x_store: Path, tmp_path: Path) -> None:
+    """X's fileset's psam gives no SEX; another fileset's, read for another mask, gives every
+    sample's, as the build reads sexes from every psam (`passes.plan`). The carriers' one copy
+    each is counted from those sexes, selected to X's own samples."""
+    from ogquery.ld.genotypes.reader import GenotypeReader
+
+    from opengwasdb.ld.build.cpra_panel import BlockSpan
+    from opengwasdb.variants.ploidy import Zone
+
+    reader = GenotypeReader.open(x_store)
+    try:
+        (fileset,) = reader.provenance["filesets"]
+        psam = x_store / str(fileset["psam"]["path"])
+        unsexed = tmp_path / "unsexed.psam"
+        lines = psam.read_text().splitlines()
+        unsexed.write_text("".join(f"{line.split()[0]}\n" for line in lines))
+        assert "SEX" in psam.read_text().splitlines()[0]
+        filesets = [
+            {**fileset, "psam": {**fileset["psam"], "path": str(unsexed)}},
+            {**fileset, "mask": int(fileset.get("mask", 0)) + 1,
+             "psam": {**fileset["psam"], "path": str(psam)}},
+        ]
+        source = GenotypeStoreSource(_Provenance(reader, filesets), x_store)
+        found = source.block_rows(BlockSpan("X", BLOCK[1], BLOCK[2]), Zone.X_HEMIZYGOUS)
+    finally:
+        reader.close()
+    assert found.mac[:2].tolist() == [26.0, 50.0]

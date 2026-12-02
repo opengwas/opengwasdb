@@ -279,15 +279,19 @@ def _check_increment_inputs(
         raise PinError("the Byte Genome SHA-256 differs from the Increment's SOURCE")
     if dbsnp_checkpoint_inputs(naming).get("dbsnp_inputs") != target.pins.values["dbsnp_inputs"]:
         raise PinError("the consumed dbSNP files differ from the Increment's source record")
-    _check_increment_panel(panel, options, target)
+    _check_increment_panel(panel, options, genome, target)
 
 
 def _check_increment_panel(
-    panel: PanelSource, options: CompletionOptions, target: IncrementTarget,
+    panel: PanelSource, options: CompletionOptions, genome: CompletionGenome,
+    target: IncrementTarget,
 ) -> None:
-    """The Increment completes against SOURCE's LD panel, ancestry, min-cor and thresh."""
+    """The Increment completes against SOURCE's LD panel, ancestry, min-cor and thresh. The
+    panel is opened through the one gate on the Increment's genome, so a CPRA-native panel made
+    on another is refused, naming both, before any of its files is hashed."""
     if (panel.ancestry != target.pins.values["ld_ancestry"]
-            or panel_digest(panel.path, panel.ancestry) != target.pins.values["ld_panel_digest"]):
+            or panel_digest(panel.path, panel.ancestry, genome.handle)
+            != target.pins.values["ld_panel_digest"]):
         raise PinError("the Completion LD panel or ancestry differs from the Increment's SOURCE")
     dense = open_store(target.path / "dense").manifest.provenance["completion"]
     if options.min_cor != dense.get("min_cor") or options.thresh != dense.get("pca_thresh"):

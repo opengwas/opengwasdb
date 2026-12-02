@@ -23,13 +23,15 @@ without the digest.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from typing import Any, Final, TypedDict, cast
 
+import numpy as np
+import numpy.typing as npt
 from ogquery.ld.format.identity import CPRA_COLUMNS
 
 from opengwasdb.model.ld_panel_files import CPRA_PANEL_PROVENANCE
+from opengwasdb.model.record_values import is_count, is_sha256
 
 #: The provenance's file, beside the chromosome directories: one of the panel's inputs.
 PROVENANCE_FILE: Final = CPRA_PANEL_PROVENANCE
@@ -122,7 +124,7 @@ class PanelProvenance(TypedDict):
 
 class CpraPanelError(ValueError):
     """A CPRA-native panel a completion cannot read as one: a provenance of another shape or
-    version, or a block whose table and key sidecar disagree."""
+    version, or a block that is not the block its provenance declares."""
 
 
 _REQUIRED: Final = tuple(PanelProvenance.__required_keys__)
@@ -144,8 +146,11 @@ def parse_provenance(document: object, where: str) -> PanelProvenance:
             f"{where}: sources must list each source's {list(_SOURCE_KEYS)}, none empty, its "
             "digest a SHA-256"
         )
-    if not _is_sha256(record["sequence_digest"]):
+    if not is_sha256(record["sequence_digest"]):
         raise CpraPanelError(f"{where}: sequence_digest is not a SHA-256")
+    if not _is_share(record["rules"].get("stored_variance") if isinstance(
+            record["rules"], Mapping) else None):
+        raise CpraPanelError(f"{where}: rules records no stored_variance in (0, 1]")
     _refuse_orphans(record["blocks"], len(sources), where)
     return cast(PanelProvenance, dict(record))
 
@@ -166,9 +171,11 @@ def _block_problem(name: str, entry: object, n_sources: int) -> str | None:
     hashed."""
     if not isinstance(entry, Mapping):
         return "is not an object"
-    bad = [key for key in _BLOCK_COUNTS if not _is_count(entry.get(key))]
+    bad = [key for key in _BLOCK_COUNTS if not is_count(entry.get(key))]
     if bad:
         return f"records no whole-number {', '.join(bad)}"
+    if not _is_share(entry.get("variance")):
+        return "records no variance in (0, 1], the share of eigenvalue mass it stores"
     if entry["source"] not in range(n_sources):
         return "names no source the panel lists"
     return _files_problem(name, entry.get("files"))
@@ -185,14 +192,16 @@ def _files_problem(name: str, files: object) -> str | None:
     return None
 
 
-def _is_count(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
-
-
 def _is_file(record: object) -> bool:
     return (
-        isinstance(record, Mapping) and _is_count(record.get("size"))
-        and _is_sha256(record.get("sha256"))
+        isinstance(record, Mapping) and is_count(record.get("size"))
+        and is_sha256(record.get("sha256"))
+    )
+
+
+def _is_share(value: object) -> bool:
+    return (
+        isinstance(value, int | float) and not isinstance(value, bool) and 0.0 < value <= 1.0
     )
 
 
@@ -217,12 +226,8 @@ def is_source_record(source: object) -> bool:
     return (
         isinstance(source, Mapping)
         and all(isinstance(source.get(k), str) and source[k] for k in _SOURCE_KEYS)
-        and _is_sha256(source["digest"])
+        and is_sha256(source["digest"])
     )
-
-
-def _is_sha256(text: object) -> bool:
-    return isinstance(text, str) and re.fullmatch(r"[0-9a-f]{64}", text) is not None
 
 
 def declared_files(provenance: PanelProvenance) -> dict[str, FileRecord]:
@@ -248,3 +253,66 @@ def lineage(provenance: PanelProvenance) -> dict[str, Any]:
             for i, source in enumerate(provenance["sources"])
         ],
     }
+
+
+#: How far a block's recorded share of eigenvalue mass may differ from the one its eigenvalues
+#: give, and fall below the panel's `stored_variance`: a sum's rounding, never a dropped vector.
+_SHARE_TOLERANCE: Final = 1e-9
+
+
+def block_contract_problem(
+    block: BlockRecord,
+    stored_variance: float,
+    *,
+    rows: int,
+    sidecar_names_rows: bool,
+    values: npt.NDArray[np.float64],
+    vectors_shape: tuple[int, ...],
+) -> str | None:
+    """Why a block's files are not the block its manifest declares, or None (spec §13.3): its
+    table holds `n_variants` rows, its key sidecar names them row for row, its archive holds
+    `components` eigenvectors of those rows and an eigenvalue for each row, and the components
+    hold the share of eigenvalue mass it records, at least the panel's `stored_variance`. A
+    completion checks it at the gate and again when it loads the block, so a manifest rewritten
+    to hash a broken archive is refused all the same."""
+    n = block["n_variants"]
+    if rows != n:
+        return f"holds {rows} rows, where {PROVENANCE_FILE} declares {n}"
+    if not sidecar_names_rows:
+        return "has a key sidecar that does not name its table's rows, row for row"
+    return _eigensystem_problem(block, stored_variance, values, vectors_shape)
+
+
+def _eigensystem_problem(
+    block: BlockRecord, stored_variance: float, values: npt.NDArray[np.float64],
+    vectors_shape: tuple[int, ...],
+) -> str | None:
+    """Why a block's eigensystem is not the one declared: `components` eigenvectors of its rows,
+    an eigenvalue for each row, holding the share recorded and at least `stored_variance`."""
+    n, k = block["n_variants"], block["components"]
+    if tuple(vectors_shape) != (n, k):
+        held = vectors_shape[1] if len(vectors_shape) == 2 else "no"
+        return (
+            f"holds {held} eigenvector(s) of shape {tuple(vectors_shape)}, where "
+            f"{PROVENANCE_FILE} declares {k} components of its {n} rows"
+        )
+    if values.shape != (n,) or not bool(np.isfinite(values).all() and (values >= 0).all()):
+        return f"holds eigenvalues of shape {values.shape}, not {n} finite non-negative ones"
+    return _mass_problem(block, stored_variance, values)
+
+
+def _mass_problem(
+    block: BlockRecord, stored_variance: float, values: npt.NDArray[np.float64]
+) -> str | None:
+    """Why a block's components do not hold the share of eigenvalue mass it records, or less
+    than the panel's `stored_variance`, or None."""
+    k = block["components"]
+    mass = float(values[:k].sum() / (values.sum() or 1.0))
+    if mass < stored_variance - _SHARE_TOLERANCE:
+        return (
+            f"stores {k} components holding {mass:.6f} of its eigenvalue mass, below the "
+            f"panel's stored_variance {stored_variance}"
+        )
+    if abs(mass - block["variance"]) > _SHARE_TOLERANCE:
+        return f"records variance {block['variance']}, where its eigenvalues give {mass}"
+    return None

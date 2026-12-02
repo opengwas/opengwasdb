@@ -174,17 +174,24 @@ def start_checkpoint(
     identity = PanelIdentity.read(
         panel, genome=None if genome is None else genome.handle, read_from=read_from
     )
-    lineage = {LINEAGE_KEY: dict(identity.lineage)} if identity.lineage else {}
-    write_atomically(path, _json_text({**params, "ld_panel_digest": identity.digest, **lineage}))
+    write_atomically(path, _json_text({
+        **params, "ld_panel_digest": identity.digest, LINEAGE_KEY: dict(identity.lineage),
+    }))
 
 
 def checkpointed_panel(checkpoint_dir: Path) -> PanelIdentity:
-    """The panel a checkpoint recorded, as `start_checkpoint` wrote it."""
+    """The panel a checkpoint recorded, as `start_checkpoint` wrote it and `require_same_panel`
+    held it to the panel the gate verified: its lineage is that panel's, never defaulted."""
     params = json.loads((Path(checkpoint_dir) / "build_params.json").read_text(encoding="utf-8"))
+    if LINEAGE_KEY not in params:
+        raise ValueError(
+            f"{checkpoint_dir}: this checkpoint records no {LINEAGE_KEY}, so the panel's "
+            "lineage it would publish is unknown. Restart the completion with --overwrite"
+        )
     path = params["ld_panel_path"]
     return PanelIdentity(
         path, params["ld_panel_digest"], str(Path(path) / params["ancestry"]),
-        params["ld_panel_id"], params.get(LINEAGE_KEY, {}),
+        params["ld_panel_id"], params[LINEAGE_KEY],
     )
 
 
@@ -217,6 +224,32 @@ def require_same_panel(
             f"checkpoint was started against {expected}: resuming would mix blocks completed "
             "under two panels. Restore the panel, or restart the completion with --overwrite"
         )
+    _require_same_lineage(checkpoint_dir, params, panel)
+
+
+def _require_same_lineage(
+    checkpoint_dir: Path, params: dict[str, Any], panel: PanelIdentity
+) -> None:
+    """Hold the checkpoint's lineage to the one the gate verified (ADR 0114 §5). A checkpoint
+    of a CPRA-native panel that records none, or another, is refused: it would publish a record
+    without the panel's lineage. One of a panel keyed on read, which has none, written before
+    the key was, records it now."""
+    if LINEAGE_KEY in params:
+        if params[LINEAGE_KEY] != dict(panel.lineage):
+            raise ValueError(
+                f"this checkpoint records {LINEAGE_KEY} {params[LINEAGE_KEY]!r}, where the panel "
+                f"the gate verified has {dict(panel.lineage)!r}. Restart the completion with "
+                "--overwrite"
+            )
+        return
+    if panel.lineage:
+        raise ValueError(
+            f"this checkpoint records no {LINEAGE_KEY} of its CPRA-native panel, so the "
+            "completion it would publish could not name the panel's genome and sources. "
+            "Restart the completion with --overwrite"
+        )
+    path = Path(checkpoint_dir) / "build_params.json"
+    write_atomically(path, _json_text({**params, LINEAGE_KEY: {}}))
 
 
 def _has_panel_artifacts(checkpoint_dir: Path) -> bool:

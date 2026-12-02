@@ -181,14 +181,14 @@ class GenotypeStoreSource:
         return mac
 
     def _sexes_of(self, chrom: str, zone: Zone) -> alleles.Sexes:
-        """The sexes of the samples `chrom` is read from, in its calls' order: the SEX the psams
-        of the filesets read for its mask give each of its IIDs (`alleles.sexes`), each needed
-        outside X's PARs, where a male holds one copy."""
+        """The sexes of the samples `chrom` is read from, in its calls' order: the SEX every
+        fileset's psam gives each sample, as the build reads them (`passes.plan`), selected to
+        the IIDs of its chromosome's mask (`alleles.sexes`), each needed outside X's PARs, where
+        a male holds one copy."""
         if chrom not in self._sexes:
-            mask = self._reader.chromosome_samples(chrom).mask
             psams = [
                 self._location / str(fileset["psam"]["path"])
-                for fileset in self._provenance["filesets"] if fileset.get("mask") == mask
+                for fileset in self._provenance["filesets"]
             ]
             panel = str(self._provenance["panel"]["id"])
             self._sexes[chrom] = alleles.sexes(psams, self._reader.chromosome_iids(chrom), panel)
@@ -207,10 +207,19 @@ class GenotypeStoreSource:
 class GeneratedPanel:
     """What a generation wrote: its provenance and the panel's #327 digest."""
 
-    root: Path
-    ancestry: str
     provenance: fmt.PanelProvenance
     digest: str
+
+
+@dataclass(frozen=True)
+class _SourceGenome:
+    """The Byte Genome a source records, by its sequence digest: the genome a panel just
+    generated from it is opened through the gate on (`ld_panel.GenomeIdentity`)."""
+
+    sequence_digest: str
+
+    def digest(self) -> str:
+        return self.sequence_digest
 
 
 def read_blocks(path: Path, ancestry: str) -> list[BlockSpan]:
@@ -256,7 +265,8 @@ def generate_panel(
             provenance = _write_panel(source, blocks, work, ancestry, stored_variance)
     except DestinationExistsError as taken:
         raise InputError(f"{final} exists: a panel is written once, never over another") from taken
-    return GeneratedPanel(root, ancestry, provenance, panel_digest(root, ancestry))
+    genome = _SourceGenome(source.sequence_digest)
+    return GeneratedPanel(provenance, panel_digest(root, ancestry, genome))
 
 
 def _write_panel(

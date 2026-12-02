@@ -311,7 +311,8 @@ def _verified_cpra_panel(
             assert genome is not None
             inputs = scan_panel_inputs(panel.path, panel.ancestry)
             with bound_panel_inputs(inputs):
-                if panel_digest(panel.path, panel.ancestry) != completion.get("ld_panel_digest"):
+                digest = panel_digest(panel.path, panel.ancestry, genome.handle)
+                if digest != completion.get("ld_panel_digest"):
                     raise ObservedViewRefused(
                         f"LD panel {panel.path} differs from the target's recorded panel digest"
                     )

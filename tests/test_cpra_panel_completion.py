@@ -337,3 +337,107 @@ def test_a_hybrid_records_its_dense_component_s_panel_lineage(
     assert dense["ld_panel_sequence_digest"] == _digest(study[0])
     for field in fmt.LINEAGE_FIELDS:
         assert root[field] == dense[field], field
+
+
+def test_a_hybrid_increment_s_panel_check_passes_the_gate_first(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An Increment's preflight is given SOURCE's genome and a native panel made on another: it
+    refuses the panel's genome, naming both digests, before any file of it is hashed, never as a
+    pin that differs."""
+    from types import SimpleNamespace
+
+    from opengwasdb.completion.options import CompletionOptions
+    from opengwasdb.layouts.hybrid.complete import _check_increment_inputs
+    from opengwasdb.layouts.hybrid.increment import INCREMENT_OF
+    from opengwasdb.model.digests import compute_file_sha256
+
+    other = _digest(primary_genome(tmp_path / "other.bytes", changed=True))
+    panel = native_panel(tmp_path / "panel", other)
+    record = {"path": "source"}
+    pins = SimpleNamespace(values={
+        "cpra_normal_form": {"form": "source's"},
+        "byte_genome_sha256": compute_file_sha256(genome),
+        "dbsnp_inputs": None, "ld_ancestry": "EUR", "ld_panel_digest": "0" * 64,
+    })
+    target = SimpleNamespace(as_record=lambda: record, pins=pins, path=tmp_path / "source")
+    manifest = SimpleNamespace(
+        provenance={INCREMENT_OF: record}, cpra_normal_form_entry={"form": "source's"}
+    )
+    hashed: list[Path] = []
+    real = ld_panel._sha256
+    monkeypatch.setattr(ld_panel, "_sha256", lambda path: hashed.append(path) or real(path))
+    with ByteGenome.open(genome) as handle, pytest.raises(Exception) as refused:
+        _check_increment_inputs(
+            manifest, ld_panel.PanelSource(str(panel), "EUR"), CompletionOptions(),
+            SimpleNamespace(path=genome, handle=handle), None, target,
+        )
+    assert isinstance(refused.value, PanelGenomeMismatch), refused.value
+    assert other in str(refused.value) and _digest(genome) in str(refused.value)
+    assert hashed == []
+
+
+def test_the_digest_command_opens_a_native_panel_through_the_gate(
+    genome: Path, tmp_path: Path
+) -> None:
+    panel = native_panel(tmp_path / "panel", _digest(genome))
+    refused = CliRunner().invoke(app, ["ld-panel-digest", str(panel)])
+    assert refused.exit_code == 1 and "--byte-genome" in refused.output, refused.output
+    printed = CliRunner().invoke(app, ["ld-panel-digest", str(panel), "--byte-genome", str(genome)])
+    assert printed.exit_code == 0, (printed.output, printed.exception)
+    with ByteGenome.open(genome) as handle:
+        opened = ld_panel.open_cpra_panel(panel, "EUR", handle)
+    assert printed.stdout.strip() == opened.digest
+
+
+def test_a_dense_resume_whose_checkpoint_lost_the_lineage_is_refused(
+    source: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stopped once its fills are written, its checkpoint's `ld_panel_lineage` then removed:
+    the resume refuses, where it would publish a native completion that records no lineage."""
+    from opengwasdb.completion.checkpoint import LINEAGE_KEY, checkpoint_dir_for
+    from opengwasdb.layouts.dense import complete
+    from opengwasdb.layouts.dense.complete import resume_dense_completion
+
+    panel = native_panel(tmp_path / "panel", _digest(genome))
+    dst = tmp_path / "completed.opengwasdb"
+
+    def stop(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("stopped after writing fills")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(complete, "_stream_completed_arrays", stop)
+        with pytest.raises(RuntimeError, match="stopped after writing fills"):
+            _complete(source, dst, panel, genome)
+    params_path = checkpoint_dir_for(dst) / "build_params.json"
+    params = json.loads(params_path.read_text())
+    assert params[LINEAGE_KEY]["ld_panel_sources"] == [{**RECORD, "n_blocks": 1}]
+    del params[LINEAGE_KEY]
+    params_path.write_text(json.dumps(params))
+    with pytest.raises(ValueError, match=LINEAGE_KEY):
+        resume_dense_completion(checkpoint_dir_for(dst))
+    assert not dst.exists()
+
+
+def test_a_ragged_completion_that_reads_no_block_records_the_native_panel(
+    inputs: _Inputs, tmp_path: Path
+) -> None:
+    """The native block lies where no Analysis has a region, so no block is read: the record
+    still names the panel's lineage and `reference_from` `cpra`, and `validate` fails it once
+    the lineage is removed."""
+    made = inputs
+    shutil.rmtree(made.panel)
+    native_panel(made.panel, _digest(made.genome), shift=50_000)
+    result = CliRunner().invoke(app, made.complete_args())
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert "LD blocks touched: 0" in result.output
+    record = _manifest(made.destination)["provenance"]["completion"]
+    assert record["panel_indels"]["reference_from"] == "cpra"
+    assert record.get("ld_panel_sources") == [{**RECORD, "n_blocks": 1}]
+
+    def strip(completion: dict[str, Any]) -> None:
+        for field in fmt.LINEAGE_FIELDS:
+            completion.pop(field)
+
+    store = _edited(made.destination, tmp_path / "edited", strip)
+    assert messages(validate_store(store), "completion.ld_panel_genome")

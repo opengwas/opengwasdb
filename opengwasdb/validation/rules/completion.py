@@ -25,6 +25,7 @@ from opengwasdb.completion.schema import COMPLETION_QUALITY_COLUMNS
 from opengwasdb.index.release_index import ReleaseIndex
 from opengwasdb.ld.format.cpra_panel import LINEAGE_FIELDS, REFERENCE_FROM, is_source_record
 from opengwasdb.model.analyses import NON_NEGATIVE_INTEGER_OR_BLANK
+from opengwasdb.model.record_values import is_sha256
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.arrays import array_length
 from opengwasdb.store_reader.associations import Tally
@@ -440,7 +441,7 @@ def panel_unrecorded(target: Target) -> Iterator[str]:
 
 def _digest_problems(record: Mapping[str, Any]) -> Iterator[str]:
     digest = record["ld_panel_digest"]
-    if not (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+    if not is_sha256(digest):
         yield f"provenance.completion.ld_panel_digest {digest!r} is not a sha256"
     elif (
         record["ld_panel_id_source"] == "digest"

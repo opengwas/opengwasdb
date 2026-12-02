@@ -861,6 +861,8 @@ def _scan_block_maps(
     ld_dir: Path,
     ancestry: str,
     indel_reference: PanelIndelReference | None,
+    *,
+    native: bool,
 ) -> _BlockPlan:
     """Map every imputable Analysis to the LD blocks its regions overlap and build
     the `_BlockPlan` Phase 2 runs and Phase 3 resolves: the block -> Analysis
@@ -875,7 +877,7 @@ def _scan_block_maps(
     block_positions: dict[str, np.ndarray] = {}
     analysis_to_blocks: dict[int, list[str]] = {}
     planned: list[LDBlock] = []
-    placement = PanelPlacement(cpra=state.cpra)
+    placement = PanelPlacement(cpra=state.cpra, native=native)
 
     for i, _a in _imputable_analyses(state):
         blocks = blocks_of.get(i, [])
@@ -945,11 +947,12 @@ def _region_panel_alids(
 
 def _plan_blocks(
     state: _SourceState, ld_dir: Path, ancestry: str, regions: dict[int, tuple[Region, ...]],
-    genome: CompletionGenome | None, prepared_dir: Path | None,
+    genome: CompletionGenome | None, prepared_dir: Path | None, *, native: bool,
 ) -> _BlockPlan:
     """Phase 1: the LD blocks each imputable Analysis's regions overlap
     (`completion.regions`, issue #430), and the plan Phase 2 runs and Phase 3
-    resolves. An Analysis with no region is carried Observed-Only."""
+    resolves. An Analysis with no region is carried Observed-Only. ``native``: the panel
+    the gate opened is CPRA-native, which its record says though no block is read."""
     source = _open_source_sequence(state.src)
     n_imputable = len(_imputable_analyses(state))
     kinds = [r.kind for held in regions.values() for r in held]
@@ -965,7 +968,9 @@ def _plan_blocks(
             regions, ld_dir, ancestry, genome=None if genome is None else genome.handle,
             prepared_dir=prepared_dir, indel_reference=indels,
         )
-        plan = _scan_block_maps(state, source, regions, found.blocks, ld_dir, ancestry, indels)
+        plan = _scan_block_maps(
+            state, source, regions, found.blocks, ld_dir, ancestry, indels, native=native
+        )
     plan.uncovered = tuple(r.region_id for r in found.uncovered)
     plan.prepared_dir = prepared_dir
     print(_uncovered_line(plan.uncovered))
@@ -1775,7 +1780,8 @@ def _run_completion(
     )
     with OpenGWASDBStore.staging(dst, overwrite=True) as staged, guard:
         state = _read_source_state(src, impute_analysis_ids, cpra=cpra is not None)
-        plan = _plan_blocks(state, ld_dir, ancestry, regions, genome, prepared)
+        native = bool(checkpoint.checkpointed_panel(checkpoint_dir).lineage)
+        plan = _plan_blocks(state, ld_dir, ancestry, regions, genome, prepared, native=native)
         axis = _merged_axis(state, plan.new_alids)
         dbsnp = _write_variant_axis(staged.path, state, axis, None if cpra is None else cpra.naming)
         encode_plan = _encode_plan(src, ld_dir, ancestry, manifest, axis, state.n_analyses, plan)
