@@ -28,7 +28,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import pytest
 import testdata
 
 import opengwasdb.ld
@@ -79,10 +78,9 @@ SURFACE: dict[str, tuple[Callable[..., Any], str]] = {
 }
 
 
-@pytest.mark.parametrize("name", sorted(SURFACE))
-def test_the_signature_is_the_recorded_one(name: str) -> None:
-    function, signature = SURFACE[name]
-    assert str(inspect.signature(function)) == signature
+def test_the_signature_is_the_recorded_one() -> None:
+    for name, (function, signature) in SURFACE.items():
+        assert str(inspect.signature(function)) == signature, name
 
 
 #: Pinned here though ogquery defines them: the public name is opengwasdb's, and callers rely on it.

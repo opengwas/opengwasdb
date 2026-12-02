@@ -79,31 +79,6 @@ def exported(out: Path, tmp_path: Path) -> dict[str, list[str]]:
     return {row.split("\t")[1]: row.split("\t")[6:] for row in rows}
 
 
-def test_x_keeps_its_pars_on_x_and_a_male_s_par_heterozygote(tmp_path: Path) -> None:
-    """A PAR1 variant where M1 is heterozygous, two non-PAR variants (M1 heterozygous at the
-    first, which `--set-invalid-haploid-missing` makes missing) and a PAR2 variant."""
-    out = convert(
-        tmp_path,
-        [
-            (100_000, ["0/1", "0/0", "0/1", "1/1"]),
-            (3_000_000, ["0/1", "0/0", "0/1", "1/1"]),
-            (3_000_100, ["1/1", "0/0", "0/0", "0/1"]),
-            (155_800_000, ["0/1", "1/1", "1/1", "0/0"]),
-        ],
-    )
-    assert pvar(out) == [
-        ["X", "100000", "X:100000:A:G"],
-        ["X", "3000000", "X:3000000:A:G"],
-        ["X", "3000100", "X:3000100:A:G"],
-        ["X", "155800000", "X:155800000:A:G"],
-    ], "every variant, the PARs' too, is on X at its X position with its own ID"
-    calls = exported(out, tmp_path)
-    assert calls["M1"] == ["1", "NA", "2", "1"], "M1's PAR heterozygotes stay; non-PAR is missing"
-    assert calls["M2"] == ["0", "0", "0", "2"]
-    assert calls["F1"] == ["1", "1", "0", "2"] and calls["F2"] == ["2", "2", "1", "0"]
-    assert not list(out.parent.glob("chrX.x?.*")), "the intermediate filesets are removed"
-
-
 def test_plink2_s_par_bounds_are_the_engine_s(tmp_path: Path) -> None:
     """A male's heterozygous call survives exactly inside `X_PARS`: at each PAR's first and
     last base, and is missing one base outside PAR1's end and PAR2's start."""

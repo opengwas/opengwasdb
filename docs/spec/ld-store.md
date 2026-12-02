@@ -1437,7 +1437,7 @@ arrays, and not one of the 30 reads a path under `index/`. It holds for a **0.2.
 derived its Partner Rows before opengwas/ogld#72 without `--drop-index` — the derivation removes nothing it is
 not asked to — and for a **0.1.0** store, whose format describes the component but whose rules went
 with it in opengwas/ogld#72. Such a store validates exactly as one without it, and a reader answers exactly as
-it does (`tests/ld/test_far_pairs.py`, `tests/ld/test_proxy_index_removed.py`); a 0.1.0 store with every
+it does; a 0.1.0 store with every
 index chunk lost still passes all 30 and still answers `matrix` and `region`. This is not silent
 damage: no query and no rule this package ships reads an index, so a reader or a validation has
 nothing to get wrong. Two paths do read one, both deliberately: `derive_far_pairs` (§11), for a

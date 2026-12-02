@@ -9,7 +9,6 @@ it from the Test Panel's own files in its `tmp_path`: the Test Panel holds none 
 from __future__ import annotations
 
 import functools
-import shutil
 from pathlib import Path
 from typing import Any, Final
 
@@ -20,7 +19,6 @@ import pytest
 import store_copies
 import testdata
 from contract import support
-from ogquery.ld.store import StoreReader
 
 import opengwasdb.ld
 
@@ -65,8 +63,8 @@ def test_panel_build(
     k: int, factory: pytest.TempPathFactory
 ) -> tuple[opengwasdb.ld.Provenance, Path]:
     """The Test Panel built at k, once per test process and shared by every module that reads
-    one: tests/ld/contract/test_build.py, test_builder.py, test_build_diagnostic.py and
-    test_walking_path.py. Each would otherwise build its own."""
+    one: tests/ld/contract/test_build.py, test_build_borrowed_pc_check.py and
+    test_companion_names.py. Each would otherwise build its own."""
     if k not in _BUILDS:
         out = factory.mktemp(f"test-panel-k{k}") / "store"
         _BUILDS[k] = (opengwasdb.ld.build(inputs(testdata.panel().pgen, k), out), out)
@@ -136,14 +134,6 @@ def _write_genotypes(
     writer.close()
 
 
-def copy_panel(prefix: Path) -> Path:
-    """The Test Panel's fileset copied to `prefix`; its .pgen's path."""
-    panel = testdata.panel()
-    for source in (panel.pgen, panel.pvar, panel.psam):
-        shutil.copyfile(source, prefix.with_name(prefix.name + source.suffix))
-    return prefix.with_name(prefix.name + ".pgen")
-
-
 def a1_signs() -> npt.NDArray[np.float64]:
     """+1 where a Test Panel row's A1 is its ALT, −1 where it is REF (ld-store §3): the test
     oracle's, `tests/ld/contract/support.py` (`docs/architecture/ownership.md`, "Test oracles")."""
@@ -158,24 +148,6 @@ def alids(rows: npt.ArrayLike) -> list[str]:
 def cpras(rows: npt.ArrayLike) -> list[str]:
     """The CPRAs of Test Panel `rows`, a build's keys, from the test oracle (`support.cpras`)."""
     return support.cpras(rows)
-
-
-def stored_r(store: Path, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
-    """The Stored r among Test Panel `rows` of a build (CPRA keys, r for ALT), through the store
-    layer's reader: NaN unstored."""
-    reader = StoreReader.open(store)
-    found = reader.rows_of(cpras(rows))
-    assert (found >= 0).all(), "every row asked for is in the Variant Set"
-    return reader.pair_r(found)
-
-
-def reference_pairs(
-    k: int,
-) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.float64]]:
-    """The Test Panel's independent reference r at k, signed for ALT as a build signs it:
-    (row_i, row_j, r), from the test oracle (`support.reference`)."""
-    ref = support.reference(k, signed_for="alt")
-    return ref.row_i, ref.row_j, ref.r
 
 
 def store_arrays(store: Path) -> dict[str, npt.NDArray[Any]]:
