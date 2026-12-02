@@ -61,7 +61,7 @@ ADMISSION_RULE_SETS: Final[Mapping[str, frozenset[str]]] = {
 _FIRST_RULE_SET: Final = 17
 
 
-def _is_count(value: object) -> bool:
+def is_count(value: object) -> bool:
     """A non-negative JSON integer. In Python, `bool` is also an `int`."""
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
@@ -300,7 +300,7 @@ def _dbsnp_shape(where: str, entry: Any) -> Iterator[str]:
         return
     yield from _dbsnp_values(where, entry)
     yield from _counts_faults(f"{where}.variants", entry["variants"], _VARIANT_KEYS)
-    if not _is_count(entry["aliases"]):
+    if not is_count(entry["aliases"]):
         yield (
             f"{where}.aliases must be a JSON integer of at least 0; this one is "
             f"{entry['aliases']!r}"
@@ -326,7 +326,7 @@ def _file_faults(where: str, entry: Any) -> Iterator[str]:
         return
     if not isinstance(entry["name"], str):
         yield f"{where}.name must be a string; this one is {entry['name']!r}"
-    if not _is_count(entry["bytes"]):
+    if not is_count(entry["bytes"]):
         yield f"{where}.bytes must be a JSON integer of at least 0; this one is {entry['bytes']!r}"
     for key, pattern, width in (("md5", _MD5, 32), ("sha256", SHA256_HEX, 64)):
         value = entry[key]
@@ -344,7 +344,7 @@ def _table_faults(where: str, entry: Any) -> Iterator[str]:
         return
     if entry["format"] != "opengwasdb-dbsnp-rsids":
         yield f"{where}.format must be 'opengwasdb-dbsnp-rsids'; this one is {entry['format']!r}"
-    if not _is_count(entry["format_version"]) or entry["format_version"] != 1:
+    if not is_count(entry["format_version"]) or entry["format_version"] != 1:
         yield (
             f"{where}.format_version must be the integer 1; this one is "
             f"{entry['format_version']!r}"
@@ -361,7 +361,7 @@ def _counts_faults(where: str, entry: Any, keys: tuple[str, ...]) -> Iterator[st
         )
         return
     for key in keys:
-        if not _is_count(entry[key]):
+        if not is_count(entry[key]):
             yield f"{where}.{key} must be a JSON integer of at least 0; this one is {entry[key]!r}"
 
 

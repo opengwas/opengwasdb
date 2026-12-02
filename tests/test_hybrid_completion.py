@@ -8,6 +8,7 @@ hg19 → hg38 anchors used (all A/G, ALT>REF → z negated on store):
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil as file_ops
 from pathlib import Path
@@ -32,10 +33,12 @@ from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.associations import InvalidAssociations
 from opengwasdb.store_reader.csr import RaggedCSRReader
+from opengwasdb.store_reader.format import carries_cpra
 from opengwasdb.store_reader.manifest import StoreManifest
 from opengwasdb.store_reader.top_hits import threshold_key
 from opengwasdb.top_hits import read_top_hit_counts
 from opengwasdb.validation import validate_store
+from opengwasdb.validation.rule import Finding, Severity, ValidationResult
 from opengwasdb.variants.axis import VariantAxis
 
 PANEL_ALIDS = ["1:100000:A:G", "1:814620:A:G", "1:1064620:A:G", "1:1564620:A:G"]
@@ -262,6 +265,9 @@ def test_cli_complete_hybrid_reports_the_sources_coverage(tmp_path: Path) -> Non
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output.strip().splitlines()[-1])
     assert payload["association_coverage"] == "gwas"
+    # The summary a pipeline records is the cells the Store holds after the fold (#545).
+    mask = np.asarray(open_store(out).dense_component().arrays(mode="r")["imputed"][:])
+    assert payload["n_imputed"] == int(mask.sum())  # (this source has nothing to impute)
     assert StoreManifest.load(out).association_coverage.value == "gwas"
 
     previous = (out / "manifest.json").read_bytes()
@@ -841,6 +847,7 @@ def test_a_crossover_stays_in_every_owning_blocks_attempts_but_not_the_ceders(
 
 def _crossover_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocks: dict[str, list[str]], fills,
+    output: list[str] | None = None,
 ) -> tuple[Path, Path]:
     """A Hybrid source whose Dense panel lacks `PANEL_ALIDS[1]` (an Overflow variant
     the completion's blocks then put on the panel: the crossover), completed against
@@ -866,7 +873,19 @@ def _crossover_release(
         lambda z, *args, **kwargs: (np.broadcast_to(fills(len(z)), (len(z),)).astype(float), 0.9),
     )
     completed = tmp_path / "completed.opengwasdb"
-    complete_hybrid_store(source, completed, PanelSource(panel), CompletionOptions(min_cor=0.0))
+    if output is None:
+        complete_hybrid_store(source, completed, PanelSource(panel), CompletionOptions(min_cor=0.0))
+        return source, completed
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+
+    run = CliRunner().invoke(app, [
+        "complete-hybrid", str(source), str(completed), "--ld-panel", str(panel),
+        "--min-cor", "0.0",
+    ])
+    assert run.exit_code == 0, run.output
+    output.append(run.output)
     return source, completed
 
 
@@ -875,19 +894,112 @@ def test_a_duplicate_fill_that_survives_the_crossover_is_declared_once(
 ) -> None:
     """Two blocks over the same variants fill the same cell alike beside the crossover:
     the crossover folds a real value over one cell and leaves the duplicate, which is
-    one imputed cell, not two (#362)."""
+    one imputed cell, not two (#362). The run states that one cell and no other total, and
+    a `records/complete.json` beside the Store is held to it (#545)."""
     unaffected = [*PANEL_ALIDS[2:], "1:1700000:A:G", OFF_PANEL_ALID]
     blocks = {
         "owner": PANEL_ALIDS[:3], "unaffected": unaffected, "unaffected-copy": unaffected,
     }
+    printed: list[str] = []
 
-    _, completed = _crossover_release(tmp_path, monkeypatch, blocks, lambda n: 2.2)
+    _, completed = _crossover_release(tmp_path, monkeypatch, blocks, lambda n: 2.2, printed)
 
     declared, masked = declared_and_masked(completed / "analyses.tsv", completed / "dense")
     assert masked == [1], "fixture: the duplicated block's one fill survives, the crossover's goes"
     assert declared == masked
     result = validate_store(completed)
     assert result.ok, result.errors
+    overwritten = open_store(completed / "dense").manifest.provenance["completion"]
+    assert overwritten["crossover_overwritten"]["n_imputed"] == [1], "fixture: the fold took one"
+    # The Dense pass's own total (two fills before the fold) is not printed: the Hybrid's is.
+    (output,) = printed
+    assert "imputed, " not in output
+    assert output.count("1 imputed dense cells held after the Overflow fold") == 1, output
+    assert json.loads(output.strip().splitlines()[-1])["n_imputed"] == 1  # the CLI's summary
+
+    _a_record_is_held_to_the_mask(completed, tmp_path / "published", 1, output)
+
+
+def _a_record_is_held_to_the_mask(
+    completed: Path, root: Path, held: int, cli_output: str,
+) -> None:
+    """`completed` copied beside a `records/complete.json` of each kind. `cli_output` is what
+    the `complete-hybrid` CLI printed, recorded as the pipeline records it, so what the CLI
+    prints is what the rule reads. Each case is judged against that clean record: it adds
+    exactly the findings named here (rule, severity and message), and no other."""
+    rule = "completion.recorded_total"
+    store = root / "store.opengwasdb"
+    file_ops.copytree(completed, store)
+    cpra = carries_cpra(StoreManifest.load(store).format_version)
+    owed = Severity.ERROR if cpra else Severity.WARNING
+    records = root / "records"
+    path = records / "complete.json"
+    summary = json.dumps({"n_imputed": held, "output_path": "/tmp/2 imputed/x"})
+    stale = f"records/complete.json states {held + 1:,} imputed cells but data.zarr/imputed marks"
+    states = f"{stale} {held:,}: 1 more than the release holds"
+
+    def judged(stdout: str | None, *, directory: bool = False) -> ValidationResult:
+        if path.is_dir():
+            path.rmdir()
+        path.unlink(missing_ok=True)
+        records.mkdir(exist_ok=True)
+        if directory:
+            path.mkdir()
+        elif stdout is not None:
+            path.write_text(json.dumps({"stdout": stdout}), "utf-8")
+        return validate_store(store)
+
+    def added(result: ValidationResult) -> list[Finding]:
+        assert all(f in result.findings for f in agreeing.findings), "a finding went missing"
+        return [f for f in result.findings if f not in agreeing.findings]
+
+    agreeing = judged(cli_output)
+    assert agreeing.ok and not agreeing.of(rule), agreeing.of(rule)
+    assert f'"n_imputed": {held}' in cli_output, "fixture: the CLI printed its summary"
+
+    # Nothing at the path is a recorded Skip, which fails nothing and is no pass.
+    (skip,) = added(judged(None))
+    assert (skip.rule, skip.severity) == (rule, Severity.SKIP)
+    assert skip.message.startswith("not run: no records/complete.json beside the Store")
+
+    # What is not a total adds nothing: a path holding "2 imputed", and near-misses of the
+    # two legacy Dense lines, each above the correct summary.
+    for label, stdout in {
+        "a path holding '2 imputed'": f"Building\n{summary}\n",
+        "a Ragged-style line": f"Completion done: 2 imputed, 0 missing\n{cli_output}",
+        "text inside a Dense line": (
+            f"Reference completion complete: helper note (2 imputed, ignored)\n{cli_output}"
+        ),
+    }.items():
+        assert added(judged(stdout)) == [], label
+
+    cases = {
+        "stale legacy prose beside a correct summary": (
+            "Completion done: 2 imputed, 0 imputation-failed, 0 off-panel missing\n"
+            f"{cli_output}",
+            states,
+        ),
+        "a summary one off the mask": (json.dumps({"n_imputed": held + 1}), states),
+        "empty stdout": (" \n", "records/complete.json has an empty stdout"),
+        "no summary": (
+            "Building\n", "records/complete.json has a stdout with no JSON summary carrying n_imp",
+        ),
+        "a summary that is not a count": (
+            json.dumps({"n_imputed": "one"}),
+            "records/complete.json has a summary whose n_imputed is 'one', not a count",
+        ),
+    }
+    for label, (stdout, message) in cases.items():
+        (finding,) = added(judged(stdout))
+        assert (finding.rule, finding.severity) == (rule, owed), label
+        assert finding.message.startswith(message), (label, finding.message)
+    # An error from 0.4.0 on, a warning before it; nothing else fails.
+    assert judged(" \n").failed() == (frozenset({rule}) if cpra else frozenset())
+
+    # A record that is there and cannot be read is reported, not skipped.
+    (finding,) = added(judged(None, directory=True))
+    assert (finding.rule, finding.severity) == (rule, owed)
+    assert finding.message.startswith("records/complete.json cannot be read as a completion record")
 
 
 def test_a_crossover_onto_conflicting_fills_completes_and_declares_the_mask(
