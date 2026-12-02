@@ -32,7 +32,7 @@ from ogquery.genome import ByteGenome
 from opengwasdb.completion.ld_panel import load_block
 from opengwasdb.completion.options import CompletionOptions
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
-from opengwasdb.ld.build.cpra_panel import BlockSpan, SourceRows, generate_panel
+from opengwasdb.ld.build.cpra_panel import BlockSpan, DosageSource, SourceRows, generate_panel
 from opengwasdb.ld.format import cpra_panel as fmt
 from opengwasdb.variants.ploidy import Zone
 from tests.dbsnp_writer_fixtures import primary_genome, study_dbsnp
@@ -76,7 +76,7 @@ def dosages() -> npt.NDArray[np.float64]:
     return np.digitize(liability, [-0.6, 0.6]).astype(np.float64)
 
 
-class _Dosages:
+class _Dosages(DosageSource):
     """An `LdSource` of the 30 rows: their CPRAs, and their standardised ALT dosages."""
 
     def __init__(self, genome: Path) -> None:

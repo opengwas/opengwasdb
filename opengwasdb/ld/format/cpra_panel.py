@@ -57,10 +57,18 @@ MAC_MIN_HAPLOID: Final = 10
 
 #: A block's extent: both ends are its, as the regions files and every earlier panel cut them.
 BLOCK_BOUNDS: Final = "inclusive"
-#: Where a block's LD comes from (`ld.build.cpra_panel.eigensystem`): never a source's stored r.
-LD_FROM: Final = (
+#: Where a block's LD comes from, as a source of each kind says (`rules.ld`, by
+#: `SourceRecord.kind`): from dosages (`ld.build.cpra_panel.DosageSource`), never a Genotype
+#: Store's stored r; or from an LD Store's stored r, whole within the block
+#: (`ld.build.ld_store_source`, #539).
+LD_FROM_DOSAGES: Final = (
     "the SVD of the block's standardised, PC-adjusted ALT dosages on its chromosome's samples; "
     "no r rounded or masked"
+)
+LD_FROM_STORED_R: Final = (
+    "the eigendecomposition of the block's stored r, every pair in the Near Band and none "
+    "missing, at the store's scale; negative eigenvalues, within what the quantisation can "
+    "move, set to 0 and recorded"
 )
 #: `provenance.completion.panel_indels.reference_from` of a completion against a CPRA-native
 #: panel: every row is its CPRA, as generated (spec §13).
@@ -70,7 +78,7 @@ LINEAGE_FIELDS: Final = ("ld_panel_format", "ld_panel_sequence_digest", "ld_pane
 
 
 class SourceRecord(TypedDict):
-    """One source Store: its kind (`genotype_store`; #539 adds `ld_store`), its id, the SHA-256
+    """One source Store: its kind (`genotype_store` or `ld_store`), its id, the SHA-256
     of its root provenance as canonical JSON (ADR 0106 §4, `ld.format.provenance_sha256`), which
     records every array's and input's own SHA-256, and its path."""
 
@@ -87,7 +95,25 @@ class FileRecord(TypedDict):
     sha256: str
 
 
-class BlockRecord(TypedDict):
+class QuantisationRecord(TypedDict):
+    """What an LD Store's quantisation did to a block's r (#539): the store's scale s, where
+    each stored r is within 1/(2s) of the r it was computed as (ld-store §3), and the count and
+    summed magnitude of the negative eigenvalues of the stored r that were set to 0. Each is at
+    most ‖E‖₂ ≤ m/(2s), E the quantisation's error over the block's m rows (Weyl)."""
+
+    r_scale: int
+    negative_eigenvalues: int
+    negative_mass: float
+
+
+class RegionsRecord(TypedDict):
+    """A regions file a panel's blocks were read from: its path and SHA-256."""
+
+    path: str
+    sha256: str
+
+
+class _BlockCounts(TypedDict):
     """One block: the source its LD came from (an index into `sources`), its rows, the rows the
     MAC floor dropped, the samples n its chromosome is read from, the source's own MAC floor
     there and the floor the panel applied, the rank of its LD, the eigenvectors it stores, the
@@ -104,6 +130,13 @@ class BlockRecord(TypedDict):
     components: int
     variance: float
     files: dict[str, FileRecord]
+
+
+class BlockRecord(_BlockCounts, total=False):
+    """A block's record (`_BlockCounts`), and, for a block from an LD Store only, what its
+    quantisation did (`QuantisationRecord`)."""
+
+    quantisation: QuantisationRecord
 
 
 class PanelProvenance(TypedDict):
@@ -178,7 +211,22 @@ def _block_problem(name: str, entry: object, n_sources: int) -> str | None:
         return "records no variance in (0, 1], the share of eigenvalue mass it stores"
     if entry["source"] not in range(n_sources):
         return "names no source the panel lists"
+    if "quantisation" in entry and not _is_quantisation(entry["quantisation"]):
+        return "records a quantisation without its r_scale, negative_eigenvalues and negative_mass"
     return _files_problem(name, entry.get("files"))
+
+
+def _is_quantisation(record: object) -> bool:
+    """An LD Store block's `QuantisationRecord`: a scale of 1 to 32767 (ld-store §3), a count and
+    a non-negative mass."""
+    if not isinstance(record, Mapping):
+        return False
+    scale, mass = record.get("r_scale"), record.get("negative_mass")
+    return (
+        isinstance(scale, int) and not isinstance(scale, bool) and 1 <= scale <= 32767
+        and is_count(record.get("negative_eigenvalues"))
+        and isinstance(mass, int | float) and not isinstance(mass, bool) and mass >= 0.0
+    )
 
 
 def _files_problem(name: str, files: object) -> str | None:

@@ -25,9 +25,10 @@ import json
 import os
 import shutil
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
 from ogquery.ld.format import InputError, Refusal
@@ -43,6 +44,10 @@ from opengwasdb.ld.query.validation import validate_at
 from opengwasdb.ld.store import Finding
 from opengwasdb.ld.store.assembly import derive_partners
 from opengwasdb.store_reader.identity import VariantNormalisationError
+
+if TYPE_CHECKING:
+    from opengwasdb.ld.build.cpra_panel import BlockSpan, LdSource, Part
+    from opengwasdb.ld.format.cpra_panel import RegionsRecord
 
 ld_app = typer.Typer(
     name="ld",
@@ -420,48 +425,91 @@ def mt_calls_command(
 def panel_command(
     out: Annotated[Path, typer.Argument(help="the panel root; OUT/ANCESTRY must not exist")],
     *,
-    genotypes: Annotated[
-        Path,
-        typer.Option(
-            help="the ancestry's one Genotype Store, format 0.3.0 or later (#538); an older "
-            "store is refused, naming its format"
-        ),
-    ],
     blocks: Annotated[
         list[Path],
         typer.Option(help="a regions file (`chr start end`, optionally `ancestry`); repeat"),
     ],
     ancestry: Annotated[str, typer.Option()],
+    genotypes: Annotated[
+        Path | None,
+        typer.Option(
+            help="the ancestry's one Genotype Store, format 0.3.0 or later (#538); an older "
+            "store is refused, naming its format"
+        ),
+    ] = None,
+    ld_store: Annotated[
+        Path | None,
+        typer.Option(
+            help="a CPRA LD Store (format 0.3.0), whose stored r gives a block's LD within the "
+            "Near Band; with --genotypes, the EUR composite: the autosomes and non-PAR X from "
+            "it, PAR1, PAR2, Y and MT from the Genotype Store (#539)"
+        ),
+    ] = None,
     chromosomes: Annotated[
         list[str] | None,
         typer.Option("--chromosome", metavar="CHROM", help="only these; repeat; all by default"),
     ] = None,
     threads: Annotated[int, typer.Option(help="BLAS threads for each block's SVD", min=1)] = 4,
 ) -> int:
-    """Generate a CPRA-native completion panel from a one-Store Genotype Store of format 0.3.0
-    or later (ADR 0114); an older store is refused, naming its format.
+    """Generate a CPRA-native completion panel (ADR 0114) from a one-Store Genotype Store of
+    format 0.3.0 or later, a CPRA LD Store, or both as the EUR composite (#539).
 
-    Prints the panel's digest (#327), its genome's sequence digest and its block counts."""
+    Prints the panel's digest (#327), its genome's sequence digest, its sources and its block
+    counts."""
     from threadpoolctl import threadpool_limits
 
-    from opengwasdb.ld.build.cpra_panel import GenotypeStoreSource, generate_panel, read_blocks
+    from opengwasdb.ld.build.cpra_panel import read_blocks
 
     spans = [
         span for path in blocks for span in read_blocks(path, ancestry)
         if not chromosomes or span.chrom in chromosomes
     ]
-    with GenotypeStoreSource.open(genotypes) as source, threadpool_limits(limits=threads):
-        made = generate_panel(source, spans, out, ancestry=ancestry)
+    regions: list[RegionsRecord] = [
+        {"path": str(path), "sha256": _sha256_of(path)} for path in blocks
+    ]
+    with _panel_parts(spans, genotypes, ld_store) as parts, threadpool_limits(limits=threads):
+        from opengwasdb.ld.build.cpra_panel import generate_composite
+
+        made = generate_composite(parts, out, ancestry=ancestry, regions=regions)
     record = made.provenance
     print(json.dumps({
         "panel": str(out / ancestry),
         "panel_digest": made.digest,
         "sequence_digest": record["sequence_digest"],
+        "sources": record["sources"],
         "n_blocks": len(record["blocks"]),
         "n_variants": sum(block["n_variants"] for block in record["blocks"].values()),
         "empty_blocks": record["empty_blocks"],
     }, indent=1))
     return 0
+
+
+@contextmanager
+def _panel_parts(
+    spans: list[BlockSpan], genotypes: Path | None, ld_store: Path | None
+) -> Iterator[list[Part]]:
+    """The panel's parts: every span from the one source given, or the EUR composite's split
+    (`composite_parts`) when both are."""
+    from opengwasdb.ld.build.cpra_panel import GenotypeStoreSource, Part, composite_parts
+    from opengwasdb.ld.build.ld_store_source import LdStoreSource
+
+    if genotypes is None and ld_store is None:
+        raise InputError("a panel needs a source: --genotypes, --ld-store, or both")
+    with ExitStack() as stack:
+        gt = stack.enter_context(GenotypeStoreSource.open(genotypes)) if genotypes else None
+        ld = stack.enter_context(LdStoreSource.open(ld_store)) if ld_store else None
+        if gt is not None and ld is not None:
+            yield composite_parts(spans, ld_store=ld, genotypes=gt)
+        else:
+            source: LdSource | None = gt or ld
+            assert source is not None
+            yield [Part(source, spans)]
+
+
+def _sha256_of(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

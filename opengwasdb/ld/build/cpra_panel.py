@@ -1,20 +1,26 @@
-"""Generate a CPRA-native completion panel from a CPRA source (#535, ADR 0114; spec §13.3).
+"""Generate a CPRA-native completion panel from CPRA sources (#535, #539, ADR 0114; spec §13.3).
 
-For each block, the generator reads the source's rows in the block, drops those below the panel's
-MAC floor, and takes the block's eigensystem from a singular value decomposition of its
-standardised, PC-adjusted ALT dosages, X (n samples x m rows, `XᵀX / n` the block's r): no r is
-rounded, none is masked, and the rank is at most n. It stores every eigenvalue and the
-eigenvectors that hold `STORED_VARIANCE` of their mass (`impute.components_for`, the one owner of
-that search). It checks no allele: a source is CPRA-keyed and signed for ALT on its Byte Genome,
-so its rows are written as they are read.
+For each block, the generator reads its source's rows in the block, drops those below the panel's
+MAC floor, and takes the block's eigensystem from its source (`LdSource.eigensystem`). It stores
+every eigenvalue and the eigenvectors that hold `STORED_VARIANCE` of their mass
+(`impute.components_for`, the one owner of that search). It checks no allele: a source is
+CPRA-keyed and signed for ALT on its Byte Genome, so its rows are written as they are read.
 
 A source is anything that meets `LdSource`. `GenotypeStoreSource` reads a one-Store Genotype
 Store of format 0.3.0 or later (#538) through ogquery's public reader (`GenotypeReader.variants`,
 `chromosome_samples`, `dosages`, `chromosome_iids` and `adjusted_dosages`), so a block is read on
 its chromosome's own sample mask with the store's own adjustment, and a row's minor allele count
-is counted from its decoded calls as the build's own filter counted it (`alleles.counts`). An LD
-Store source, and a panel whose blocks come from several sources, are #539's; the provenance
-already records each block's source.
+is counted from its decoded calls as the build's own filter counted it (`alleles.counts`). Its
+eigensystem is the SVD of the block's standardised ALT dosages (`DosageSource`): no r is rounded
+or masked. An LD Store is the other source (`ld_store_source.LdStoreSource`, #539): its stored r
+within the block, every pair in the Near Band.
+
+A panel may take its blocks from several sources (`generate_composite`, #539): each block from
+one, every source on the panel's one Byte Genome, no block crossing a pseudoautosomal boundary
+and no two blocks overlapping by more than the endpoint they share. Its manifest records each
+source and each block's, so the one gate covers the whole composite. `composite_parts` is the
+EUR composite's split (#526): the autosomes and non-PAR X from the LD Store, PAR1, PAR2, Y and
+MT from the Genotype Store.
 
 A panel is built into a staged group (`store.open.staged_named_group`): a directory of this
 invocation's own, published whole under the parent's lock, so two builds never share one.
@@ -45,7 +51,13 @@ from opengwasdb.ld.build import alleles
 from opengwasdb.ld.format import cpra_panel as fmt
 from opengwasdb.ld.format.provenance import provenance_sha256
 from opengwasdb.store.open import DestinationExistsError, staged_named_group
-from opengwasdb.variants.ploidy import HAPLOID_ZONES, Zone, span_zone
+from opengwasdb.variants.ploidy import (
+    HAPLOID_ZONES,
+    NON_AUTOSOMES,
+    PloidyError,
+    Zone,
+    span_zone,
+)
 
 
 @dataclass(frozen=True)
@@ -78,19 +90,46 @@ class SourceRows:
     n: int
 
 
+@dataclass(frozen=True)
+class BlockLd:
+    """A block's eigensystem, from its source: every eigenvalue of its ALT-signed r, descending
+    and non-negative; the eigenvectors of the nonzero ones (m x rank); the rank; and, for a
+    source whose r is quantised, what the quantisation did (`fmt.QuantisationRecord`)."""
+
+    values: npt.NDArray[np.float64]
+    vectors: npt.NDArray[np.float64]
+    rank: int
+    quantisation: fmt.QuantisationRecord | None = None
+
+
 class LdSource(Protocol):
-    """What the generator reads of a source: its record, its genome, a block's rows, and their
-    standardised ALT dosages X (n x m, `XᵀX / n` their r)."""
+    """What the generator reads of a source: its record, its genome, a block's rows, and the
+    eigensystem of their r (#539: a source reads its r its own way, and says how, `ld_from`)."""
+
+    ld_from: str
 
     @property
     def record(self) -> fmt.SourceRecord: ...
     @property
     def sequence_digest(self) -> str: ...
     def block_rows(self, span: BlockSpan, zone: Zone) -> SourceRows: ...
-    def adjusted(self, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]: ...
+    def eigensystem(self, span: BlockSpan, rows: npt.NDArray[np.int64]) -> BlockLd: ...
 
 
-class GenotypeStoreSource:
+class DosageSource:
+    """A source of standardised ALT dosages X (n x m, `XᵀX / n` their r): its eigensystem is the
+    SVD of X (`eigensystem`), so no r is rounded, masked or set to zero."""
+
+    ld_from: str = fmt.LD_FROM_DOSAGES
+
+    def adjusted(self, rows: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
+        raise NotImplementedError
+
+    def eigensystem(self, span: BlockSpan, rows: npt.NDArray[np.int64]) -> BlockLd:
+        return BlockLd(*eigensystem(self.adjusted(rows)))
+
+
+class GenotypeStoreSource(DosageSource):
     """A one-Store Genotype Store (format 0.3.0 or later, #538), read through `GenotypeReader`."""
 
     KIND = "genotype_store"
@@ -204,6 +243,14 @@ class GenotypeStoreSource:
 
 
 @dataclass(frozen=True)
+class Part:
+    """One source of a panel and the blocks it gives, each block's LD from it alone."""
+
+    source: LdSource
+    blocks: Sequence[BlockSpan]
+
+
+@dataclass(frozen=True)
 class GeneratedPanel:
     """What a generation wrote: its provenance and the panel's #327 digest."""
 
@@ -252,40 +299,142 @@ def generate_panel(
     *,
     ancestry: str,
     stored_variance: float = fmt.STORED_VARIANCE,
+    regions: Sequence[fmt.RegionsRecord] = (),
 ) -> GeneratedPanel:
-    """Write the panel for `ancestry` under `root` from `source`, one block per span, and return
-    its provenance and digest. `root/ancestry` must not exist: it is built in a staged group of
-    this invocation's own, opened through the one gate there, as `ancestry`'s panel
-    (`open_cpra_panel_at`), and published whole only once the gate passes it, or not at all
-    (`staged_named_group`). Its digest is the gate's: every path in it is under the root."""
+    """Write the panel for `ancestry` under `root` from `source`, one block per span: a
+    composite of one part (`generate_composite`)."""
+    return generate_composite(
+        [Part(source, list(blocks))], root, ancestry=ancestry, stored_variance=stored_variance,
+        regions=regions,
+    )
+
+
+def generate_composite(
+    parts: Sequence[Part],
+    root: Path,
+    *,
+    ancestry: str,
+    stored_variance: float = fmt.STORED_VARIANCE,
+    regions: Sequence[fmt.RegionsRecord] = (),
+) -> GeneratedPanel:
+    """Write the panel for `ancestry` under `root`, each part's blocks from its source, and
+    return its provenance and digest. Before any block is read, the parts are refused unless
+    they are one composite (`check_composite`): every source on one Byte Genome, each given
+    once, no block across a pseudoautosomal boundary, and no two blocks overlapping by more
+    than the endpoint they share. `regions` names the regions files the blocks were read from,
+    each with its SHA-256, in the panel's rules.
+
+    `root/ancestry` must not exist: it is built in a staged group of this invocation's own,
+    opened through the one gate there, as `ancestry`'s panel (`open_cpra_panel_at`), and
+    published whole only once the gate passes it, or not at all (`staged_named_group`). Its
+    digest is the gate's: every path in it is under the root."""
+    sequence_digest = check_composite(parts)
     final = root / ancestry
     if final.exists():
         raise InputError(f"{final} exists: a panel is written once, never over another")
     root.mkdir(parents=True, exist_ok=True)
-    genome = _SourceGenome(source.sequence_digest)
+    genome = _SourceGenome(sequence_digest)
     try:
         with staged_named_group(final) as work:
-            provenance = _write_panel(source, blocks, work, ancestry, stored_variance)
+            provenance = _write_panel(parts, work, ancestry, stored_variance, regions)
             gated = open_cpra_panel_at(work.resolve(), ancestry, genome)
     except DestinationExistsError as taken:
         raise InputError(f"{final} exists: a panel is written once, never over another") from taken
     return GeneratedPanel(provenance, gated.digest)
 
 
+def check_composite(parts: Sequence[Part]) -> str:
+    """The one Byte Genome's sequence digest of `parts`, once they are one composite; refused
+    (`InputError`) where a source records another genome than the first's, naming both, where
+    one source is given twice, where a block crosses a pseudoautosomal boundary (ADR 0109 D4,
+    `span_zone`), or where two blocks, of one source or two, overlap by more than the endpoint
+    they share (each block's LD from one source: none mixes two)."""
+    if not parts:
+        raise InputError("a panel is generated from at least one source")
+    first = parts[0].source
+    seen: set[str] = set()
+    for part in parts:
+        record = part.source.record
+        if record["digest"] in seen:
+            raise InputError(
+                f"{record['kind']} {record['id']} ({record['location']}) is given twice: a "
+                "composite gives each source once, with all of its blocks"
+            )
+        seen.add(record["digest"])
+        if part.source.sequence_digest != first.sequence_digest:
+            raise InputError(
+                f"{_named(part.source)} records Byte Genome {part.source.sequence_digest}, and "
+                f"{_named(first)} records {first.sequence_digest}: a panel's sources share one "
+                "genome (#526)"
+            )
+    _refuse_overlaps([span for part in parts for span in part.blocks])
+    return first.sequence_digest
+
+
+def _named(source: LdSource) -> str:
+    record = source.record
+    return f"{record['kind']} {record['id']} ({record['location']})"
+
+
+def _refuse_overlaps(spans: list[BlockSpan]) -> None:
+    """Every span in one ploidy zone (`span_zone` refuses one across a boundary), and no two on
+    one chromosome sharing more than an endpoint: blocks are inclusive at both ends, and the
+    endpoint two share is ceded to the block that starts there (ADR 0072)."""
+    by_chrom: dict[str, list[BlockSpan]] = {}
+    for span in spans:
+        if span.end < span.start:
+            raise InputError(f"block {span.name} ends before it starts")
+        try:
+            span_zone(span.chrom, span.start, span.end)
+        except PloidyError as crossing:
+            raise InputError(f"block {span.name}: {crossing}") from crossing
+        by_chrom.setdefault(span.chrom, []).append(span)
+    for chrom_spans in by_chrom.values():
+        ordered = sorted(chrom_spans, key=lambda span: (span.start, span.end))
+        for before, after in zip(ordered, ordered[1:], strict=False):
+            if after.start < before.end or after == before:
+                raise InputError(
+                    f"blocks {before.name} and {after.name} overlap: each row's LD comes from "
+                    "one block of one source, two blocks sharing at most an endpoint"
+                )
+
+
+def ld_store_holds(span: BlockSpan) -> bool:
+    """Whether the EUR composite takes `span` from its LD Store (#526): the autosomes and non-PAR
+    X (Pan-UKB EUR), not PAR1, PAR2, Y or MT (HGDP+1kGP EUR's Genotype Store; ADR 0109's split).
+    A span across a pseudoautosomal boundary is refused (`span_zone`)."""
+    zone = span_zone(span.chrom, span.start, span.end)
+    return span.chrom not in NON_AUTOSOMES or zone is Zone.X_HEMIZYGOUS
+
+
+def composite_parts(
+    blocks: Iterable[BlockSpan], *, ld_store: LdSource, genotypes: LdSource
+) -> list[Part]:
+    """The EUR composite's parts (#526, #539): each of `blocks`, in its order, from `ld_store`
+    where `ld_store_holds` it and from `genotypes` otherwise."""
+    spans = list(blocks)
+    held = [ld_store_holds(span) for span in spans]
+    return [
+        Part(ld_store, [span for span, ld in zip(spans, held, strict=True) if ld]),
+        Part(genotypes, [span for span, ld in zip(spans, held, strict=True) if not ld]),
+    ]
+
+
 def _write_panel(
-    source: LdSource, blocks: Iterable[BlockSpan], work: Path, ancestry: str,
-    stored_variance: float,
+    parts: Sequence[Part], work: Path, ancestry: str, stored_variance: float,
+    regions: Sequence[fmt.RegionsRecord],
 ) -> fmt.PanelProvenance:
     """Every block's files and the provenance that records them, under `work`."""
     records: dict[str, fmt.BlockRecord] = {}
     empty: list[str] = []
-    for span in blocks:
-        made = _generate_block(source, span, work, stored_variance)
-        if made is None:
-            empty.append(span.name)
-        else:
-            records[span.name] = made
-    provenance = _provenance(source, ancestry, records, empty, stored_variance)
+    for index, part in enumerate(parts):
+        for span in part.blocks:
+            made = _generate_block(part.source, index, span, work, stored_variance)
+            if made is None:
+                empty.append(span.name)
+            else:
+                records[span.name] = made
+    provenance = _provenance(parts, ancestry, records, empty, stored_variance, regions)
     (work / fmt.PROVENANCE_FILE).write_text(
         json.dumps({fmt.PROVENANCE_KEY: provenance}, indent=1, sort_keys=True) + "\n"
     )
@@ -293,7 +442,7 @@ def _write_panel(
 
 
 def _generate_block(
-    source: LdSource, span: BlockSpan, out: Path, stored_variance: float
+    source: LdSource, index: int, span: BlockSpan, out: Path, stored_variance: float
 ) -> fmt.BlockRecord | None:
     zone = span_zone(span.chrom, span.start, span.end)
     found = source.block_rows(span, zone)
@@ -302,24 +451,28 @@ def _generate_block(
     order = np.flatnonzero(keep)  # the source's own order: a 0.4.0 Variant Table's
     if not len(order):
         return None
-    values, vectors, rank = eigensystem(source.adjusted(found.rows[order]))
+    ld = source.eigensystem(span, found.rows[order])
+    values, vectors = ld.values, ld.vectors
     k = min(components_for(values, stored_variance), vectors.shape[1])
     files = write_block(
         out, span, found.cpra[order], found.position[order], found.alt_frequency[order],
         values, vectors[:, :k],
     )
-    return {
-        "source": 0,
+    record: fmt.BlockRecord = {
+        "source": index,
         "n_variants": len(order),
         "n_dropped_mac": int((~keep).sum()),
         "n": found.n,
         "source_mac_floor": found.source_floor,
         "mac_floor": floor,
-        "rank": rank,
+        "rank": ld.rank,
         "components": int(k),
         "variance": float(values[:k].sum() / (values.sum() or 1.0)),
         "files": files,
     }
+    if ld.quantisation is not None:
+        record["quantisation"] = ld.quantisation
+    return record
 
 
 def eigensystem(
@@ -376,27 +529,30 @@ def write_block(
 
 
 def _provenance(
-    source: LdSource,
+    parts: Sequence[Part],
     ancestry: str,
     blocks: dict[str, fmt.BlockRecord],
     empty: list[str],
     stored_variance: float,
+    regions: Sequence[fmt.RegionsRecord],
 ) -> fmt.PanelProvenance:
     from opengwasdb.version import __version__
 
+    sources = [part.source.record for part in parts]
     return {
         "format": fmt.FORMAT,
         "format_version": fmt.VERSION,
         "ancestry": ancestry,
-        "sequence_digest": source.sequence_digest,
-        "sources": [source.record],
+        "sequence_digest": parts[0].source.sequence_digest,
+        "sources": sources,
         "rules": {
             "mac_min": fmt.MAC_MIN,
             "mac_min_haploid": fmt.MAC_MIN_HAPLOID,
             "samples": "the source's own sample set, per chromosome: each block records its n",
             "stored_variance": stored_variance,
             "block_bounds": fmt.BLOCK_BOUNDS,
-            "ld": fmt.LD_FROM,
+            "ld": {part.source.record["kind"]: part.source.ld_from for part in parts},
+            "regions": [dict(region) for region in regions],
         },
         "blocks": blocks,
         "empty_blocks": empty,
@@ -405,12 +561,19 @@ def _provenance(
 
 
 __all__ = [
+    "BlockLd",
     "BlockSpan",
+    "DosageSource",
     "GeneratedPanel",
     "GenotypeStoreSource",
     "LdSource",
+    "Part",
     "SourceRows",
+    "check_composite",
+    "composite_parts",
+    "generate_composite",
     "generate_panel",
+    "ld_store_holds",
     "read_blocks",
     "write_block",
 ]

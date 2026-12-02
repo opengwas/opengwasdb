@@ -37,7 +37,7 @@ from opengwasdb.cli.main import app
 from opengwasdb.completion import ld_panel
 from opengwasdb.completion.ld_panel import PanelGenomeMismatch
 from opengwasdb.completion.manifest import PANEL_FIELDS_SINCE_327
-from opengwasdb.ld.build.cpra_panel import BlockSpan, SourceRows, generate_panel
+from opengwasdb.ld.build.cpra_panel import BlockSpan, DosageSource, SourceRows, generate_panel
 from opengwasdb.ld.format import cpra_panel as fmt
 from opengwasdb.validation.validate import validate_store
 from opengwasdb.variants.ploidy import Zone
@@ -84,7 +84,7 @@ RECORD: fmt.SourceRecord = {
 }
 
 
-class _Rows:
+class _Rows(DosageSource):
     """An `LdSource` of the five rows on a genome of `sequence_digest`, at `positions`."""
 
     def __init__(self, sequence_digest: str, shift: int = 0) -> None:
