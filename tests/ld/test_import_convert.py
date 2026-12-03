@@ -46,6 +46,7 @@ from opengwasdb.ld.build.importing.converting import (
 from opengwasdb.ld.build.importing.matrix import correlation
 from opengwasdb.ld.build.importing.run import ImportInputs, import_panukb, plan_panukb
 from opengwasdb.ld.format import NEAR_BP, REncoding
+from opengwasdb.ld.store.validation import ValidationFailed, validate
 from opengwasdb.variants.sorted_spelling import sorted_identity
 
 RADIUS = 8_000_000
@@ -717,6 +718,41 @@ def test_a_chromosome_failing_on_its_worker_is_named_and_the_others_close(tmp_pa
     assert "chromosome 1" not in told, told
     assert run._closed(tmp_path / "work" / "1.converted.store") is not None, "1 closed"
     assert not out.exists()
+
+
+@pytest.mark.parametrize("route", ["import", "convert"])
+def test_a_genome_with_x_closes_each_chromosome_with_its_own_ploidy_and_joins(
+    route: str, tmp_path: Path
+) -> None:
+    # The 3 December run's failure (#532): chromosome 4's own Store, an autosome, was finished
+    # with the whole genome's variant_filters (autosomes_only false, an X ploidy record), and
+    # `provenance.ploidy` refused it. Each chromosome's Store describes itself; the join, the
+    # genome (ADR 0109; #519 R3).
+    source = write_source(tmp_path / "source", chromosomes=("1", "X"))
+    out, work = tmp_path / "out.store", tmp_path / "work"
+    refused = None
+    try:
+        if route == "import":
+            import_panukb(import_inputs(source, work), out)
+        else:
+            write_donor(source, tmp_path / "donor.store", tmp_path / "bindings")
+            fixture = {"root": tmp_path, "source": source}
+            convert_panukb(convert_inputs(fixture, work, workers=2), out)
+    except ValidationFailed as failed:
+        refused = failed
+    assert refused is None, str(refused)
+    store = "store" if route == "import" else "converted.store"
+    autosome = run._closed(work / f"1.{store}")
+    x = run._closed(work / f"X.{store}")
+    assert autosome is not None and x is not None
+    assert autosome["variant_filters"]["autosomes_only"] is True
+    assert "ploidy" not in autosome["variant_filters"]
+    assert x["variant_filters"]["autosomes_only"] is False
+    assert x["variant_filters"]["ploidy"]["chromosomes"] == ["X"]
+    with StoreReader.open(out) as reader:
+        joined = reader.provenance["variant_filters"]
+    assert joined == run.import_variant_filters(["1", "X"])
+    assert not any(validate(out).values())
 
 
 class Unpicklable(Exception):

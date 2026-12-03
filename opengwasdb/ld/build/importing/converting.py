@@ -532,10 +532,16 @@ def _run(jobs: list[_Job], workers: int) -> None:
     with ProcessPoolExecutor(min(workers, len(jobs)), mp_context=spawn) as pool:
         running = {pool.submit(_write_crossing, job): job.name for job in jobs}
         failed = [error for error in _failures(running) if error is not None]
-    if failed:
-        for later in failed[1:]:
-            failed[0].add_note(f"and {later.__notes__[-1]}: {later}")
-        raise failed[0]
+    _raise_first(failed)
+
+
+def _raise_first(failed: list[Exception]) -> None:
+    """The first failure, noting every later one, if any chromosome failed."""
+    if not failed:
+        return
+    for later in failed[1:]:
+        failed[0].add_note(f"and {later.__notes__[-1]}: {later}")
+    raise failed[0]
 
 
 def _failures(running: dict[Future[Provenance], str]) -> Iterator[Exception | None]:
@@ -612,7 +618,7 @@ def _write(job: _Job) -> Provenance:
     writer = run.write_rows(job.destination, table, inputs.far_bp, importing.threads, recoder.block)
     losses = _losses(job.plan, job.conversion, name)
     sourced = _sourced(inputs, importing, job.plan, job.conversion, job.hashes, losses, 0.0)
-    return writer.finish(sourced, threads=importing.threads)
+    return writer.finish(run.chromosome_sourced(sourced, name), threads=importing.threads)
 
 
 def _sourced(
