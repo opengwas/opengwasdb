@@ -207,6 +207,14 @@ def test_the_ld_store_block_records_its_source_and_its_quantisation(
         "negative_eigenvalues": 0, "negative_mass": 0.0, "negative_mass_share": 0.0,
     }
     assert record["rules"]["ld"] == {"ld_store": fmt.LD_FROM_STORED_R}
+    # The method says what the block's r is (spec §13.3): both fills, the near refusal, the
+    # clipping, each as done, never "every pair in the Near Band and none missing".
+    method = record["rules"]["ld"]["ld_store"]
+    for done in ("a pair within near_bp with no stored r is refused",
+                 "a pair between near_bp and far_bp the store holds no r for enters as 0",
+                 "|r| < 0.0315", "a pair past far_bp, never measured, enters as 0",
+                 "no measured bound", "set to 0 and recorded per block"):
+        assert done in method, done
 
 
 def test_quantisation_s_negative_eigenvalues_are_set_to_0_and_recorded() -> None:
@@ -504,6 +512,9 @@ def test_x_mac_is_read_from_the_basis_a_conversion_by_532_writes(tmp_path: Path)
         ploidy = store._provenance["variant_filters"]["ploidy"]
         assert ploidy["males"] is None and ploidy["females"] is None, "no split to count by"
         found = store.block_rows(BlockSpan("X", 2_781_480, 8_000_013), Zone.X_HEMIZYGOUS)
+        # Its non-PAR X EAF is Pan-UKB's dosage mean, written as stored (owner ruling, 3 Dec
+        # 2026): the panel's record of the source says so (ADR 0115).
+        assert store.record.get("non_par_x_eaf_basis") == "dosage_mean_over_2n"
     assert found.position.tolist() == [3_000_010, 8_000_010]
     n = convert.run.PANUKB_N
     minor = np.minimum(found.alt_frequency, 1 - found.alt_frequency)
@@ -558,6 +569,46 @@ def test_a_float32_frequency_of_an_exact_mac_of_50_keeps_its_floor(
     assert block["n"] == 665
     table = (tmp_path / "panel" / "EUR" / "22" / f"{BLOCK[1]}-{BLOCK[2]}.tsv").read_text()
     assert f"{found.cpra[0]}\t" in table
+
+
+#: The copies a Pan-UKB EUR frequency is over: 2n, n = 420,542.
+_PAN_UKB_COPIES = 2 * 420_542
+
+
+@pytest.mark.parametrize(
+    ("frequency", "expected"),
+    [
+        # rs61746802 at 1:1327599, as Pan-UKB EUR stores it: 49.90235 copies, which one float32
+        # step of its frequency (3.1e-6 copies) cannot reach 50 from.
+        (np.float32(5.9331e-05), None),
+        # X:3784297:C:G (Pan-UKB AF 1.1888e-04, GRCh37 X:3702338): 99.988 copies over 2n, D/2
+        # 49.994 on non-PAR X, below the floor.
+        (np.float32(1.1888e-04), None),
+        # Exactly 50 copies, which float32 moves to 50.0000003: 50.
+        (np.float32(50 / _PAN_UKB_COPIES), 50.0),
+        # 50 minor copies, ALT the major allele: one float32 step near 1 is 0.05 copies, and the
+        # stored frequency gives 49.982: 50.
+        (np.float32(1 - 50 / _PAN_UKB_COPIES), 50.0),
+    ],
+    ids=["rs61746802", "X:3784297:C:G", "50 moved up", "50 as 1 - f"],
+)
+def test_a_count_is_rounded_to_a_whole_one_only_within_its_frequency_s_float32_step(
+    frequency: np.float32, expected: float | None
+) -> None:
+    """A stored float32 frequency is within half a float32 step of the value it was cast
+    from, so a count is that far from its own: a count within one step of the stored
+    frequency, in copies, of a whole number is that number, and no other is moved."""
+    from opengwasdb.ld.build.ld_store_source import minor_allele_counts
+
+    stored = float(frequency)
+    count = min(stored, 1 - stored) * _PAN_UKB_COPIES
+    (found,) = minor_allele_counts(np.array([stored]), _PAN_UKB_COPIES)
+    if expected is None:
+        assert abs(count - round(count)) > 0.01  # the fixture's count is not whole
+        assert found == count
+    else:
+        assert count != expected  # float32 moved the whole count
+        assert found == expected
 
 
 def test_a_chromosome_the_store_does_not_hold_is_refused(
@@ -692,9 +743,6 @@ def test_the_eur_split_takes_par_y_and_mt_from_the_genotype_store() -> None:
 @pytest.mark.parametrize(
     ("parts", "named"),
     [
-        # A block across PAR1's end: two ploidy zones, refused (ADR 0109 D4).
-        ([("ld_store", [BlockSpan("X", 2_700_000, 2_800_000)]),
-          ("genotype_store", [BlockSpan(*BLOCK)])], "pseudoautosomal"),
         # One block from both sources.
         ([("ld_store", [BlockSpan(*BLOCK)]), ("genotype_store", [BlockSpan(*BLOCK)])],
          "22/20000000-20061000"),
@@ -965,6 +1013,29 @@ def test_every_refused_block_is_named_at_once_before_any_is_decomposed(
     assert "16 rows at its MAC floor, past the 10" in message
     assert "no chromosome 1 in" in message and "pseudoautosomal" in message
     assert all(span.name in message for span in refused_spans) and passing.name not in message
+    assert not (tmp_path / "panel" / "EUR").exists()
+
+
+def test_the_composite_s_pre_pass_names_a_par_crossing_with_every_other_refusal(
+    ld_reader: Any, built: dict[str, Path], tmp_path: Path
+) -> None:
+    """Routed by `composite_parts` to both sources, as `ld panel --ld-store --genotypes` routes
+    a regions file: a block across PAR1's end (ADR 0109 D4) and one on a chromosome the LD
+    Store does not hold are named in the one pre-pass error, before any r is read; the block
+    that passes is named nowhere."""
+    crossing = BlockSpan("X", 2_700_000, 2_800_000)
+    absent = BlockSpan("1", 1_000_000, 2_000_000)
+    ld = LdStoreSource(_Reader(ld_reader, _never_read), built["ld_store"])
+    with GenotypeStoreSource.open(built["par_genotypes"]) as genotypes:
+        parts = composite_parts([crossing, BlockSpan(*BLOCK), absent], ld_store=ld,
+                                genotypes=genotypes)
+        with pytest.raises(ValueError) as refused:
+            generate_composite(parts, tmp_path / "panel", ancestry="EUR")
+    message = str(refused.value)
+    assert "2 of 3 blocks refused" in message
+    assert f"block {crossing.name}: " in message and "pseudoautosomal" in message
+    assert f"block {absent.name}: " in message and "no chromosome 1 in" in message
+    assert f"{BLOCK[0]}/{BLOCK[1]}-{BLOCK[2]}" not in message
     assert not (tmp_path / "panel" / "EUR").exists()
 
 

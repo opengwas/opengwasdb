@@ -13,11 +13,12 @@ its chromosome's own sample mask with the store's own adjustment, and a row's mi
 is counted from its decoded calls as the build's own filter counted it (`alleles.counts`). Its
 eigensystem is the SVD of the block's standardised ALT dosages (`DosageSource`): no r is rounded
 or masked. An LD Store is the other source (`ld_store_source.LdStoreSource`, #539): its stored r
-within the block, every pair in the Near Band.
+within the block, every pair in the Near Band, unstored pairs past it entered as 0.
 
 A panel may take its blocks from several sources (`generate_composite`, #539): each block from
 one, every source on the panel's one Byte Genome, no block crossing a pseudoautosomal boundary
-and no two blocks overlapping by more than the endpoint they share. Its manifest records each
+(refused by the pre-pass, `check_blocks`, with every other block refused) and no two blocks
+overlapping by more than the endpoint they share. Its manifest records each
 source and each block's, so the one gate covers the whole composite. `composite_parts` is the
 EUR composite's split (#526): the autosomes and non-PAR X from the LD Store, PAR1, PAR2, Y and
 MT from the Genotype Store.
@@ -367,8 +368,9 @@ def generate_composite(
     """Write the panel for `ancestry` under `root`, each part's blocks from its source, and
     return its provenance and digest. Before any block is read, the parts are refused unless
     they are one composite (`check_composite`): every source of `ancestry`'s panel and on one
-    Byte Genome, each given once, and, of several, no block across a pseudoautosomal boundary
-    and no two blocks overlapping by more than the endpoint they share. `regions` names the
+    Byte Genome, each given once, and, of several, no two blocks overlapping by more than the
+    endpoint they share; then every block is checked (`check_blocks`: one ploidy zone, its
+    source's rows, its row count), every block refused named in one error. `regions` names the
     regions files the blocks were read from, each with its SHA-256, in the panel's rules.
     `jobs` generates blocks in that many worker processes at once (`Jobs`); by default, one
     at a time in this one. The panel is the same either way: its records are in block order.
@@ -396,10 +398,11 @@ def check_composite(parts: Sequence[Part], ancestry: str) -> str:
     """The one Byte Genome's sequence digest of `parts`, once they are one composite of
     `ancestry`'s panel; refused (`InputError`) where a source records another ancestry, where a
     source records another genome than the first's, naming both, or where one source is given
-    twice. Of several parts, it is also refused where a block crosses a pseudoautosomal
-    boundary (ADR 0109 D4, `span_zone`), or where two blocks, of one source or two, overlap by
-    more than the endpoint they share (each block's LD from one source: none mixes two). A
-    panel of one source keeps #535's blocks as its regions file gives them."""
+    twice. Of several parts, it is also refused where two blocks, of one source or two, overlap
+    by more than the endpoint they share (each block's LD from one source: none mixes two). A
+    panel of one source keeps #535's blocks as its regions file gives them. A block across a
+    pseudoautosomal boundary (ADR 0109 D4, `span_zone`) is refused by the pre-pass
+    (`check_blocks`), named with every other block refused."""
     if not parts:
         raise InputError("a panel is generated from at least one source")
     first = parts[0].source
@@ -440,14 +443,13 @@ def _named(source: LdSource) -> str:
 
 
 def _refuse_overlaps(spans: list[BlockSpan]) -> None:
-    """Every span in one ploidy zone (`span_zone` refuses one across a boundary), and no two on
-    one chromosome sharing more than an endpoint: blocks are inclusive at both ends, and the
-    endpoint two share is ceded to the block that starts there (ADR 0072)."""
+    """No two spans on one chromosome sharing more than an endpoint: blocks are inclusive at
+    both ends, and the endpoint two share is ceded to the block that starts there (ADR 0072).
+    A span across a ploidy boundary is the pre-pass's to refuse (`check_blocks`)."""
     by_chrom: dict[str, list[BlockSpan]] = {}
     for span in spans:
         if span.end < span.start:
             raise InputError(f"block {span.name} ends before it starts")
-        _zone(span)
         by_chrom.setdefault(span.chrom, []).append(span)
     for chrom_spans in by_chrom.values():
         ordered = sorted(chrom_spans, key=lambda span: (span.start, span.end))
@@ -471,13 +473,23 @@ def composite_parts(
     blocks: Iterable[BlockSpan], *, ld_store: LdSource, genotypes: LdSource
 ) -> list[Part]:
     """The EUR composite's parts (#526, #539): each of `blocks`, in its order, from `ld_store`
-    where `ld_store_holds` it and from `genotypes` otherwise."""
+    where `ld_store_holds` it and from `genotypes` otherwise. A span across a pseudoautosomal
+    boundary has no source of its own: it goes to `genotypes`, so the pre-pass
+    (`check_blocks`) names it with every other block refused, before any is read."""
     spans = list(blocks)
-    held = [ld_store_holds(span) for span in spans]
+    held = [_routed_to_ld_store(span) for span in spans]
     return [
         Part(ld_store, [span for span, ld in zip(spans, held, strict=True) if ld]),
         Part(genotypes, [span for span, ld in zip(spans, held, strict=True) if not ld]),
     ]
+
+
+def _routed_to_ld_store(span: BlockSpan) -> bool:
+    """`ld_store_holds`, and False for a span across a boundary, which `check_blocks` refuses."""
+    try:
+        return ld_store_holds(span)
+    except PloidyError:
+        return False
 
 
 @dataclass(frozen=True)

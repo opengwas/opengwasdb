@@ -10,12 +10,16 @@
   the trace, `negative_mass_share`); one past it is refused. A
   row's MAC is over the copies the store records: on non-PAR X 2·females + males, or, from a
   store recording Pan-UKB's frequency basis (#532), its lower bound min(f, 1 − f)·n; a store that
-  records neither is refused there. Every block is checked against every refusal its span,
-  source and rows can meet before any is decomposed, and every block refused is named at once.
+  records neither is refused there, and its non-PAR X `EAF` is written as stored, the source's
+  record naming its basis (`non_par_x_eaf_basis`). A count is taken as a whole one only within
+  one float32 step of its stored frequency. `rules.ld` states the method as done: the near
+  refusal, both fills and the clipping. Every block, a composite's PAR crossings included, is
+  checked against every refusal its span, source and rows can meet before any is decomposed,
+  and every block refused is named at once.
   With `--genotypes` too, the panel is the EUR composite: the autosomes and non-PAR X from the LD
   Store, PAR1, PAR2, Y and MT from the Genotype Store. A panel is refused before any block is read when a source records another
-  ancestry or Byte Genome (naming both) or is given twice; a composite also when a block crosses a
-  PAR boundary or two blocks overlap past a shared endpoint. `--jobs N` decomposes N blocks at
+  ancestry or Byte Genome (naming both) or is given twice; a composite also when two blocks
+  overlap past a shared endpoint. `--jobs N` decomposes N blocks at
   once in worker processes. `cpra_panel.json` lists every source with each block's, `rules.ld` by
   source kind, and `rules.regions` (each regions file and the SHA-256 of the one read its blocks
   came from); the CLI prints the sources. The gate requires and checks an LD Store block's

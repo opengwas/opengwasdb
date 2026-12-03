@@ -32,6 +32,7 @@ import numpy.typing as npt
 from ogquery.ld.format.identity import CPRA_COLUMNS
 
 from opengwasdb.ld.format.encoding import REncoding
+from opengwasdb.ld.format.provenance import FREQUENCY_BASES
 from opengwasdb.model.ld_panel_files import CPRA_PANEL_PROVENANCE
 from opengwasdb.model.record_values import is_count, is_sha256
 
@@ -61,16 +62,21 @@ MAC_MIN_HAPLOID: Final = 10
 BLOCK_BOUNDS: Final = "inclusive"
 #: Where a block's LD comes from, as a source of each kind says (`rules.ld`, by
 #: `SourceRecord.kind`): from dosages (`ld.build.cpra_panel.DosageSource`), never a Genotype
-#: Store's stored r; or from an LD Store's stored r, whole within the block
-#: (`ld.build.ld_store_source`, #539).
+#: Store's stored r; or from an LD Store's stored r (`ld.build.ld_store_source`, #539), as
+#: what it does to that r says: the near refusal, both zero fills (owner rulings, 2 Dec 2026;
+#: Pan-UKB EUR's far code floor at its scale gives 0.0315, ADR 0115) and the clipping, each
+#: block's counts in its `quantisation`.
 LD_FROM_DOSAGES: Final = (
     "the SVD of the block's standardised, PC-adjusted ALT dosages on its chromosome's samples; "
     "no r rounded or masked"
 )
 LD_FROM_STORED_R: Final = (
-    "the eigendecomposition of the block's stored r, every pair in the Near Band and none "
-    "missing, at the store's scale; negative eigenvalues, within what the quantisation can "
-    "move, set to 0 and recorded"
+    "the eigendecomposition of the block's stored r, at the store's scale: a pair within "
+    "near_bp with no stored r is refused; a pair between near_bp and far_bp the store holds no "
+    "r for enters as 0, its |code| below the store's far_code_floor (Pan-UKB EUR: |r| < "
+    "0.0315); a pair past far_bp, never measured, enters as 0, with no measured bound; "
+    "negative eigenvalues within the bound that rounding and both fills allow are set to 0 and "
+    "recorded per block, with both fills' counts (quantisation)"
 )
 #: `provenance.completion.panel_indels.reference_from` of a completion against a CPRA-native
 #: panel: every row is its CPRA, as generated (spec §13).
@@ -88,6 +94,15 @@ class SourceRecord(TypedDict):
     id: str
     digest: str
     location: str
+
+
+class LdStoreSourceRecord(SourceRecord, total=False):
+    """An LD Store source's record, and, where the store records its producer's frequency basis
+    (#532), that basis, which its non-PAR X `EAF` is on (`non_par_x_eaf_basis`; owner ruling, 3
+    Dec 2026, ADR 0115): Pan-UKB's `dosage_mean_over_2n` is an allele-copy frequency wherever
+    male and female frequencies agree, and is written as stored."""
+
+    non_par_x_eaf_basis: str
 
 
 class FileRecord(TypedDict):
@@ -187,7 +202,8 @@ def parse_provenance(document: object, where: str) -> PanelProvenance:
     if not isinstance(sources, list) or not sources or not all(map(is_source_record, sources)):
         raise CpraPanelError(
             f"{where}: sources must list each source's {list(_SOURCE_KEYS)}, none empty, its "
-            "digest a SHA-256"
+            "digest a SHA-256, and any non_par_x_eaf_basis one of "
+            f"{list(FREQUENCY_BASES)}"
         )
     if not is_sha256(record["sequence_digest"]):
         raise CpraPanelError(f"{where}: sequence_digest is not a SHA-256")
@@ -307,11 +323,14 @@ def _this_format(document: object, where: str) -> Mapping[str, Any]:
 
 
 def is_source_record(source: object) -> bool:
-    """A source names every field, none empty, and its digest is a SHA-256."""
+    """A source names every field, none empty, its digest a SHA-256, and any non-PAR X EAF
+    basis it records one #532 names (`FREQUENCY_BASES`)."""
     return (
         isinstance(source, Mapping)
         and all(isinstance(source.get(k), str) and source[k] for k in _SOURCE_KEYS)
         and is_sha256(source["digest"])
+        and ("non_par_x_eaf_basis" not in source
+             or source["non_par_x_eaf_basis"] in FREQUENCY_BASES)
     )
 
 

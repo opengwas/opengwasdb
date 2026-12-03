@@ -80,24 +80,39 @@ size the store records.
      all females' is dropped below a true MAC of 100. On #519's non-PAR X blocks that drops
      61,837 rows the upper bound would keep, 9.0% of its 686,830 (Consequences). The basis
      must be `dosage_mean_over_2n` (#532's `FREQUENCY_BASES`) over the store's own n. A store
-     that records neither a sex split nor a basis is refused on non-PAR X. A MAC within the
-     stored float32 frequency's precision of a whole number is that number
-     (`minor_allele_counts`), so an exact MAC of 50 at n = 665, stored as 49.9999975 copies,
-     keeps the floor;
+     that records neither a sex split nor a basis is refused on non-PAR X. **Its non-PAR X
+     `EAF` is written as stored, on that basis, and recorded** (owner ruling, 3 Dec 2026): the
+     source's record carries `non_par_x_eaf_basis` (`dosage_mean_over_2n`), which a completion
+     repeats in its lineage. With F females at allele frequency p_F and M males at p_M, the
+     dosage mean is (F·p_F + M·p_M)/n, weighting each male as a female, and the allele-copy
+     frequency (ADR 0109 D4) is (2F·p_F + M·p_M)/(2F + M), weighting a male half; the two are
+     the same allele frequency wherever p_F = p_M, so the value stands, and differ, by
+     M·F·(p_M − p_F)/(n·(2F + M)), only where male and female frequencies differ. A count
+     within one float32 step of the stored frequency (`np.spacing`, in copies) of a whole
+     number is that number (`minor_allele_counts`): the cast to float32 moves a count by at
+     most half that step, so an exact MAC of 50 at n = 665, stored as 49.9999975 copies, keeps
+     the floor, and no count is moved further: rs61746802 (1:1,327,599, 49.90235 copies over
+     Pan-UKB EUR's 2n, one step 3.1e-6) and X:3784297:C:G (99.988 copies, D/2 49.994) stay
+     below it;
    - is refused past 46,340 rows (`LAPACK_ROWS`): LAPACK built with 32-bit integers, as the
      environment's is, addresses at most 2³¹ − 1 elements of one matrix.
 3. **A composite** (`generate_composite`, parts of a source and its blocks) is refused before any
    block is read unless every source records the requested ancestry (`panel.ancestry`; a
    panel for EUR is generated from EUR's sources only), every source records the first's Byte
    Genome (naming both), and each source is given once. Of several parts, it is also refused
-   unless every block lies in one ploidy zone and no two blocks, of one source or two, overlap
-   past the endpoint they share (ADR 0072); a panel of one source keeps ADR 0114's behaviour
-   and its regions file's blocks as given. Each block's `source` indexes `sources`, so the
+   unless no two blocks, of one source or two, overlap past the endpoint they share (ADR
+   0072); a panel of one source keeps ADR 0114's behaviour and its regions file's blocks as
+   given. A block across a ploidy boundary is the pre-pass's to refuse (6), named with every
+   other block refused: `composite_parts` routes it to the Genotype Store rather than refuse
+   it while routing. Each block's `source` indexes `sources`, so the
    manifest is each block's lineage, and the one gate covers the composite (ADR 0114 §2),
    checking each block's lineage by its source's kind: an LD Store block MUST record
    `quantisation` (`scale` the encoding admits, whole-number `unstored_far_pairs`,
    `unmeasured_beyond_far_bp` and `negative_eigenvalues`, finite non-negative
    `negative_mass` and `negative_mass_share`), and no other block may.
+   `rules.ld` states each kind's method as done: for an LD Store, the near refusal, both
+   zero fills with their bounds (|r| < 0.0315; none measured past `far_bp`) and the clipping
+   recorded per block (`LD_FROM_STORED_R`).
    `composite_parts` is the EUR split (`ld_store_holds`); `opengwasdb ld panel` takes
    `--ld-store`, alone or with `--genotypes` for the composite. `rules.regions` records each
    regions file, its SHA-256 from the same one read of its bytes its blocks are parsed from
@@ -127,7 +142,8 @@ size the store records.
    thread give the in-process panel's digest).
 
 6. **A pre-pass checks every block before any is decomposed** (owner ruling, 2 Dec 2026;
-   `check_blocks`). After the composite's source checks, every block's span (one ploidy zone),
+   `check_blocks`). After the composite's source checks, every block's span (one ploidy zone,
+   of a composite's blocks as of one source's),
    its source's rows there (`block_rows`: a chromosome the source holds, CPRA keys, a copy
    count) and its rows at its MAC floor (no more than its source's `max_rows`, `LAPACK_ROWS`
    for an LD Store) are checked, and every block refused is named in one error, before any

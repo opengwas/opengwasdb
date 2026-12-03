@@ -397,6 +397,25 @@ def test_a_source_without_a_sha256_digest_is_refused(
         open_cpra_panel(root, "EUR", genome)
 
 
+@pytest.mark.parametrize("basis", ["dosage_mean_over_2n", "alt_count_over_2n"])
+def test_a_source_s_non_par_x_eaf_basis_is_one_532_names(
+    generated: tuple[Path, GeneratedPanel], tmp_path: Path, basis: str
+) -> None:
+    """A source's `non_par_x_eaf_basis` (ADR 0115; owner ruling, 3 Dec 2026), where it records
+    one, is a basis #532 names (`FREQUENCY_BASES`): Pan-UKB's opens; any other is refused."""
+    root = _copy(generated, tmp_path)
+    path = root / "EUR" / "cpra_panel.json"
+    document = json.loads(path.read_text())
+    document["cpra_panel"]["sources"][0]["non_par_x_eaf_basis"] = basis
+    path.write_text(json.dumps(document))
+    with panel_genome_handle() as genome:
+        if basis == "dosage_mean_over_2n":
+            assert open_cpra_panel(root, "EUR", genome) is not None
+        else:
+            with pytest.raises(CpraPanelError, match="sources must list"):
+                open_cpra_panel(root, "EUR", genome)
+
+
 def _manifest(root: Path) -> tuple[Path, dict[str, Any]]:
     path = root / "EUR" / "cpra_panel.json"
     return path, json.loads(path.read_text())

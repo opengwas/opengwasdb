@@ -29,9 +29,12 @@ Y and MT. On non-PAR X a store built from genotypes records its sex split, and t
 conversion records no sex split but its frequency basis (#532, `source.description`'s
 `frequency`): mean dosage / 2 over 2n, a male coded 0/2, so a count D over 2n counts each male's
 copy twice, and the true MAC lies between D/2 and D. Its MAC is D/2, the lower bound: a row kept
-reaches the floor whoever carries its minor allele. A store that records neither is refused on
-non-PAR X. A count within the stored frequency's float32 precision of a whole number is that
-number, so an exact count rounded on storage keeps its floor.
+reaches the floor whoever carries its minor allele. Its frequency is written as stored, the
+panel's non-PAR X EAF on that basis, which the source's record names (`non_par_x_eaf_basis`;
+owner ruling, 3 Dec 2026): it is an allele-copy frequency wherever male and female frequencies
+agree (ADR 0115). A store that records neither is refused on non-PAR X. A count within one
+float32 step of its stored frequency (`minor_allele_counts`) of a whole number is that number,
+so an exact count rounded on storage keeps its floor, and no other count is moved.
 """
 
 from __future__ import annotations
@@ -72,8 +75,6 @@ _linalg = cast(_Linalg, importlib.import_module("scipy.linalg"))
 #: The most rows whose m x m r LAPACK (32-bit integers, as scipy's `has_ilp64: false` builds
 #: it) indexes: m^2 <= 2^31 - 1.
 LAPACK_ROWS: int = math.isqrt(2**31 - 1)
-#: The precision of a stored ALT frequency (ld-store §2: `alt_frequency` is float32).
-_FREQUENCY_EPS: float = float(np.finfo(np.float32).eps)
 #: Pan-UKB's frequency basis, as #532 records it (`source.description`'s `frequency.basis`):
 #: mean dosage / 2 over its n samples, a male's non-PAR X coded 0/2. Its name is #532's
 #: (`FREQUENCY_BASES`): were it renamed there, this import fails rather than refuse every store.
@@ -122,15 +123,21 @@ class LdStoreSource:
             reader.close()
 
     @property
-    def record(self) -> fmt.SourceRecord:
+    def record(self) -> fmt.LdStoreSourceRecord:
         """The store's kind, its panel id, its provenance's canonical SHA-256 (ADR 0106 §4,
-        `provenance_sha256`), and its path."""
-        return {
+        `provenance_sha256`), and its path; and where it records its producer's frequency basis
+        (#532), that basis, which its non-PAR X EAF is on (`non_par_x_eaf_basis`, owner ruling
+        3 Dec 2026): written as stored, never converted to allele copies (ADR 0115)."""
+        record: fmt.LdStoreSourceRecord = {
             "kind": self.KIND,
             "id": str(self._provenance["panel"]["id"]),
             "digest": provenance_sha256(self._provenance),
             "location": str(self._location),
         }
+        basis = self._frequency_basis()
+        if basis is not None:
+            record["non_par_x_eaf_basis"] = str(basis.get("basis"))
+        return record
 
     @property
     def sequence_digest(self) -> str:
@@ -292,12 +299,18 @@ def minor_allele_counts(
     frequency: npt.NDArray[np.float64], copies: int
 ) -> npt.NDArray[np.float64]:
     """Each row's minor allele count over `copies`, a count within the stored frequency's
-    float32 precision of a whole number taken as that number (module docstring)."""
+    float32 precision of a whole number taken as that number (module docstring).
+
+    The store holds each frequency as float32 (ld-store §2: `alt_frequency`), within half a
+    float32 step of the value it was cast from, so a count is within half a step times
+    `copies` of its own. The tolerance is one step of the stored frequency itself (np.spacing,
+    of f, not of min(f, 1 − f): the step of a frequency near 1 is the coarser), times
+    `copies`: twice that bound, room for the producer's own arithmetic before the cast, and
+    still 2⁻²³ of f or less, so a count is never moved further than float32 could have."""
     mac = np.minimum(frequency, 1 - frequency) * copies
     whole = np.rint(mac)
-    snapped: npt.NDArray[np.float64] = np.where(
-        np.abs(mac - whole) <= copies * _FREQUENCY_EPS, whole, mac
-    )
+    step = np.spacing(np.asarray(frequency, dtype=np.float32)).astype(np.float64) * copies
+    snapped: npt.NDArray[np.float64] = np.where(np.abs(mac - whole) <= step, whole, mac)
     return snapped
 
 
