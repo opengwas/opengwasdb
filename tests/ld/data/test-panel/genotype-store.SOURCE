@@ -4,11 +4,12 @@
 # (opengwas/ogquery#11, ogquery ADR 0002, amended): ogquery holds the same bytes at the same path
 # under `tests/ld/data/test-panel/genotype-store/`, listed in its `tests/ld/data/SOURCE`, whose
 # block below is copied here verbatim. Each `output` line is a file of the store: its git blob id
-# and its path. `tests/ld/test_genotype_store_source.py` holds the store to every line, holds each
-# `input` line to the file of that blob committed here, and builds the store again with this
-# repository's build, which is the same store but for the build record (when, how long, peak
-# memory), the `software` versions and the ALID companion's generation, which hashes the root
-# document and names its directory.
+# and its path. ogquery's `tests/ld/test_source.py` holds its copy of the store to every line.
+# This repository no longer rebuilds the store and compares it (#534 cut that test, which also
+# held its sign array); its Genotype Store build's ALT-signed r is held to the Test Panel's
+# independent reference r instead, by
+# `tests/ld/test_genotype_validation.py::test_a_genotype_store_s_r_is_signed_for_alt_as_the_independent_reference_is`
+# (#538).
 #
 # The store pins `../panel.pgen`, `../panel.psam` and `../panel.pvar` (the files beside it) by
 # size, mtime and SHA-256. Git keeps no mtime, so a test reads a copy whose inputs carry the

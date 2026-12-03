@@ -45,7 +45,9 @@ dependencies = [
   # space it was made in (`expect_space=`), and `digests.projected_arrays` (#521).
   # The 0.4.0 reader supplies CPRA, ALT orientation and integer dbSNP indexes (#525).
   # 0.11 reads dbSNP table version 2 and records an absent rsid as a miss (#541, #544).
-  "ogquery>=0.11,<0.12",
+  # 0.12 reads Genotype Store 0.3.0: one Store per ancestry, each chromosome from its own
+  # sample mask (#538, opengwas/ogquery#31).
+  "ogquery>=0.12,<0.13",
   "numpy>=2.0,<2.5",
   "zarr>=3.4,<4",
   # 0.17 is the first numcodecs that locks Blosc's global context on decompress
@@ -72,7 +74,7 @@ dependencies = [
 # ogquery's reader. Both import pgenlib inside those paths only, so `import opengwasdb.ld` and
 # every LD Store read work without it; a build or a Genotype Store read without it raises
 # ogquery's `GenotypeExtraMissing`, naming `ogquery[genotype]`, which this extra installs.
-ld-build = ["ogquery[genotype]>=0.11,<0.12"]
+ld-build = ["ogquery[genotype]>=0.12,<0.13"]
 # Importing a producer's LD (Pan-UKB's LD matrices, opengwasdb.ld.build.importing).
 # ogld's extra also carried pyliftover, which is a dependency of the package
 # itself here (above), so the extra is lz4 alone.
@@ -95,7 +97,7 @@ dev = [
   "pyyaml>=6",
   "pytest-timeout>=2.3",
   "hypothesis>=6.100",
-  "ogquery[genotype]>=0.11,<0.12",
+  "ogquery[genotype]>=0.12,<0.13",
   "lz4>=4",
 ]
 
@@ -318,7 +320,7 @@ opengwasdb = { path = ".", editable = true }
 # naming it keeps the pin visible beside the conda dependencies (#475).
 # The `genotype` extra gives the dev and test environments pgenlib and threadpoolctl, which the
 # Test Panel's fixtures and every Genotype Store test need.
-ogquery = { version = ">=0.11,<0.12", extras = ["genotype"] }
+ogquery = { version = ">=0.12,<0.13", extras = ["genotype"] }
 
 [tool.pixi.dependencies]
 # zarr 3.4 requires python >=3.12 and numpy >=2 (#244); ogquery, the Store

@@ -14,7 +14,6 @@ is one order and one place that builds it.
 from __future__ import annotations
 
 import hashlib
-import importlib
 import itertools
 import math
 from collections import Counter
@@ -26,11 +25,16 @@ from typing import Final
 import numpy as np
 import numpy.typing as npt
 from ogquery.ld.format import InputError
+from ogquery.ld.genotypes import layout
+
+from opengwasdb.ld.genotypes import pvar as pvar_reader
+from opengwasdb.ld.genotypes.pvar import fields, pvar_records
 
 #: Records a build reads at a time: bounds the genotype block a pass holds.
+#: The columns every pvar needs (build-inputs §2): `genotypes.pvar`'s, its one owner since #538,
+#: kept here under its old name.
+REQUIRED_COLUMNS: Final = pvar_reader.REQUIRED_COLUMNS
 CHUNK_RECORDS: Final = 65_536
-#: The columns a pvar must have, by name (build-inputs §2); INFO is read only with an INFO floor.
-REQUIRED_COLUMNS: Final = ("#CHROM", "POS", "ID", "REF", "ALT")
 
 
 @dataclass(frozen=True)
@@ -44,8 +48,9 @@ class Samples:
         return len(self.iids)
 
     def sha256(self) -> str:
-        """`panel.samples_sha256`: SHA-256 of the sorted IIDs, one per line (ld-store §7)."""
-        return hashlib.sha256(("\n".join(sorted(self.iids)) + "\n").encode()).hexdigest()
+        """`panel.samples_sha256`: SHA-256 of the sorted IIDs, one per line (ld-store §7), by its
+        one owner, ogquery's `samples_sha256`, which a sample mask's record is checked with."""
+        return layout.samples_sha256(self.iids)
 
 
 @dataclass(frozen=True)
@@ -109,8 +114,9 @@ def _text(path: Path, panel: str) -> str:
 
 
 def _names(header: list[str]) -> list[str]:
-    """A `#…` header's column names, the `#` dropped."""
-    return [header[0].lstrip("#"), *header[1:]]
+    """A `#…` header's column names, the `#` dropped, by their one owner, ogquery's
+    `ogquery.ld.genotypes.layout.header_names`, which a Genotype Store's psam read uses too."""
+    return layout.header_names(header)
 
 
 def _iid_column(header: list[str], where: str, panel: str) -> int:
@@ -122,26 +128,16 @@ def _iid_column(header: list[str], where: str, panel: str) -> int:
 
 
 def psam_iids(psam: Path, panel: str) -> list[str]:
-    """A psam's IIDs, in its order."""
-    lines = _lines(psam, panel)
-    column = _iid_column(lines[0].split(), psam.name, panel)
-    return [line.split()[column] for line in lines[1:] if line.strip()]
+    """A psam's IIDs, in its order, through their one owner, ogquery's
+    `ogquery.ld.genotypes.layout.psam_iids`, which a Genotype Store's read uses too (#538)."""
+    return layout.psam_iids(psam, panel=panel)
 
 
 def psam_column(psam: Path, name: str, panel: str) -> dict[str, str] | None:
     """A psam column's values by IID (such as `SEX`), or None when its header has no such
-    column: the reader `psam_iids` is, with its refusals, and a row of the wrong width refused."""
-    lines = _lines(psam, panel)
-    header = lines[0].split()
-    iid = _iid_column(header, psam.name, panel)
-    if name not in _names(header):
-        return None
-    column = _names(header).index(name)
-    rows = [line.split() for line in lines[1:] if line.strip()]
-    for fields in rows:
-        if len(fields) != len(header):
-            raise InputError(f"panel {panel}: {psam.name} has a row of {len(fields)} fields")
-    return {fields[iid]: fields[column] for fields in rows}
+    column, through its one owner, ogquery's `ogquery.ld.genotypes.layout.psam_column`, with
+    `psam_iids`' refusals and a row of the wrong width refused (#538)."""
+    return layout.psam_column(psam, name, panel=panel)
 
 
 def _lines(path: Path, panel: str) -> list[str]:
@@ -188,18 +184,6 @@ def fileset(pgen: Path, kept: list[str], sample_order: list[str] | None, panel: 
     return Fileset(pgen, pvar, psam, subset, order, len(iids), panel)
 
 
-def _pvar_lines(pvar: Path) -> Iterator[tuple[int, str]]:
-    """A pvar's lines with their 1-based line numbers, `##` meta lines dropped; a `.pvar.zst`
-    is decompressed whole."""
-    if pvar.suffix == ".zst":
-        # numcodecs, a dependency already, decodes plink2's .pvar.zst; it ships no type stubs.
-        zstd = importlib.import_module("numcodecs").Zstd()
-        lines: Iterator[str] = iter(bytes(zstd.decode(pvar.read_bytes())).decode().splitlines())
-    else:
-        lines = (line.rstrip("\n") for line in pvar.open())
-    return ((n, line) for n, line in enumerate(lines, 1) if not line.startswith("##"))
-
-
 def records(pvar: Path, panel: str, info: bool) -> Iterator[Records]:
     """The pvar's records in blocks of `CHUNK_RECORDS`, in pgen row order (build-inputs §2).
 
@@ -207,25 +191,12 @@ def records(pvar: Path, panel: str, info: bool) -> Iterator[Records]:
     refuses a pvar without FILTER when it applies the filters, after it has judged the block's
     genotypes, so that a missing call is the refusal an input with both gets (build-inputs §7).
     """
-    lines = _pvar_lines(pvar)
-    at = _columns(next(lines, (1, ""))[1].split("\t"), pvar, panel)
+    at, lines = pvar_records(pvar, panel)
     first = 0
     for batch in itertools.batched(lines, CHUNK_RECORDS):
-        rows = [_fields(line, n, len(at), pvar, panel) for n, line in batch]
+        rows = [fields(line, n, len(at), pvar, panel) for n, line in batch]
         yield _block(rows, first, at, info, _Where(pvar, panel, [n for n, _ in batch]))
         first += len(batch)
-
-
-def _fields(line: str, number: int, columns: int, pvar: Path, panel: str) -> list[str]:
-    """One record's fields; a record with more or fewer than its header's columns is refused,
-    since either could be a field moved into the wrong column (a REF read as an ALT)."""
-    fields = line.split("\t")
-    if len(fields) != columns:
-        raise InputError(
-            f"panel {panel}: {pvar.name} line {number} has {len(fields)} fields where its "
-            f"header has {columns}"
-        )
-    return fields
 
 
 @dataclass(frozen=True)
@@ -247,17 +218,6 @@ def _positions(values: tuple[str, ...], where: _Where) -> npt.NDArray[np.int64]:
             f"panel {where.panel}: {where.pvar.name} line {where.lines[bad]} has POS "
             f"{values[bad]!r}, which is not an integer (build-inputs §2)"
         ) from None
-
-
-def _columns(header: list[str], pvar: Path, panel: str) -> dict[str, int]:
-    """Each column's index; the columns every pvar needs must be there (build-inputs §2)."""
-    missing = [name for name in REQUIRED_COLUMNS if name not in header]
-    if missing:
-        raise InputError(
-            f"panel {panel}: {pvar.name} needs the columns {' '.join(REQUIRED_COLUMNS)} FILTER; "
-            f"it has no {', '.join(missing)} (build-inputs §2)"
-        )
-    return {name: header.index(name) for name in header}
 
 
 def _block(

@@ -329,12 +329,15 @@ actual stamp of each release.
 ## LD Stores and Genotype Stores
 
 An LD Store's `format_version` is its own series (`docs/spec/ld-store.md` §13), as is a Genotype
-Store's (`docs/spec/genotype-store.md`). Neither moves with a Store Release's.
+Store's (`docs/spec/genotype-store.md`). Neither moves with a Store Release's. The two series
+share the number 0.3.0 from #538 by coincidence: an LD Store of 0.3.0 and a Genotype Store of
+0.3.0 are different formats, told apart by their root key.
 
 | package | writes (LD Store / Genotype Store) | reads | joins a Store Release of |
 |---|---|---|---|
 | until epic #525's #462 | 0.2.0 / 0.1.0, keyed by sorted ALID, r for A1 | 0.1.0, 0.2.0 / 0.1.0 | 0.2.x to 0.3.x (0.2.2 on by translating indels, ADR 0106 §6) |
 | from epic #525's #462 (the release epic #525 merges as) | 0.3.0 / 0.2.0, keyed by CPRA, r for ALT, with `cpra_normal_form` (ADR 0111) | 0.1.0, 0.2.0, 0.3.0 / 0.1.0, 0.2.0 | a sorted store: 0.2.x to 0.3.x; a CPRA store: 0.4.0 on its sequence. Any other pair is refused (`require_ld_joinable`, ADR 0108 §9) |
+| from epic #526's #538 | 0.3.0 / 0.3.0: a Genotype Store of 0.3.0 holds the autosomes, X, Y and MT, each chromosome read from its own sample mask with its own n and t_far (ADR 0113). An LD Store is unchanged | 0.1.0, 0.2.0, 0.3.0 / 0.1.0, 0.2.0, 0.3.0 (through ogquery's 0.3.0 Genotype Store reader) | as above |
 
 A package from #462 on cannot clump a 0.3 Store Release against an LD Store it builds, nor a 0.4.0
 release against a published (sorted) one. Use a sorted LD Store with a 0.3 Store Release or a
