@@ -312,6 +312,14 @@ _ConvertPlanOnly = Annotated[
         "command without it resumes from the plan",
     ),
 ]
+_DonorRowsOnly = Annotated[
+    bool,
+    typer.Option(
+        "--donor-rows-only",
+        help="keep only the rows the donor holds: a row only the source holds is excluded and "
+        "recorded, never read (owner ruling, 2 December 2026); the plan's identity records it",
+    ),
+]
 _GenomeDigest = Annotated[
     str, typer.Option(help="the Byte Genome's pinned sequence digest; another is refused")
 ]
@@ -337,6 +345,7 @@ def convert_legacy_command(
     threads: Annotated[int | None, typer.Option(**_THREADS)] = None,
     workers: _Workers = None,
     plan_only: _ConvertPlanOnly = False,
+    donor_rows_only: _DonorRowsOnly = False,
 ) -> int:
     """Convert a legacy Pan-UKB LD Store to a CPRA Store once, re-signed for ALT (#532)."""
     from opengwasdb.ld.build.importing.converting import (
@@ -363,6 +372,7 @@ def convert_legacy_command(
         far_bp=far_bp,
         genome_digest=byte_genome_digest,
         chromosomes=tuple(chromosomes.split(",")) if chromosomes else None,
+        donor_rows_only=donor_rows_only,
         **_given(workers=workers),
     )
     try:

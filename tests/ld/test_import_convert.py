@@ -242,6 +242,10 @@ def legacy_sourced(source: dict[str, Any]) -> Any:
     hashes = {row["name"]: row["sha256"] for row in source["ledger"]}
     sourced = run._sourced(inputs, plan, hashes, {"duplicate_reversed_indel": 0}, 0.0)
     del sourced["cpra_normal_form"]
+    # Nor any frequency basis (#539): a converted Store's is the importer's, not the donor's.
+    description = json.loads(sourced["source"]["description"])
+    description.pop("frequency", None)
+    sourced["source"]["description"] = json.dumps(description, sort_keys=True)
     return sourced
 
 
@@ -367,6 +371,114 @@ def test_the_provenance_names_the_donor_and_the_parts_read(
         f"part-{a}-{b}" for a, b in [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)]
     )
     assert set(chromosome["parts"]) <= set(record["source"]["sha256"])
+
+
+#: Pan-UKB's frequency basis (#539; owner, 2 December 2026): mean dosage / 2 over its n samples,
+#: a male's non-PAR X coded 0/2, so it counts twice.
+FREQUENCY = {
+    "basis": "dosage_mean_over_2n",
+    "n": 420_542,
+    "url": "https://github.com/atgu/ukbb_pan_ancestry/blob/"
+    "2dea609c1daf3db374f0fd95c7c99f0647a3df36/compute_ld_matrix.py#L217-L227",
+    "commit": "2dea609c1daf3db374f0fd95c7c99f0647a3df36",
+}
+
+
+def description_of(store: Path) -> dict[str, Any]:
+    return dict(json.loads(StoreReader.open(store).provenance["source"]["description"]))
+
+
+def test_both_routes_record_pan_ukbs_frequency_basis(
+    fixture: dict[str, Any], stores: tuple[Path, Path]
+) -> None:
+    assert "frequency" not in description_of(fixture["root"] / "donor.store"), "a legacy donor's"
+    for store in stores:
+        assert description_of(store)["frequency"] == FREQUENCY, store.name
+        assert StoreReader.open(store).provenance["panel"]["n"] == FREQUENCY["n"]
+
+
+def with_description(store: Path, out: Path, edit: Any) -> Path:
+    """A copy of `store` whose provenance's `source.description` is edited by `edit`."""
+    shutil.copytree(store, out)
+    meta = json.loads((out / "zarr.json").read_text())
+    record = meta["attributes"]["ld_store"]
+    description = json.loads(record["source"]["description"])
+    edit(description)
+    record["source"]["description"] = json.dumps(description, sort_keys=True)
+    (out / "zarr.json").write_text(json.dumps(meta))
+    return out
+
+
+#: Each way an ld_matrix Store's frequency basis is wrong, and what `provenance.complete` says.
+UNBASED: dict[str, tuple[Any, str]] = {
+    "none": (lambda d: d.pop("frequency", None), "records no frequency basis"),
+    "another n": (lambda d: d["frequency"].update(n=420_541), "not panel.n 420,542"),
+    "an unknown basis": (
+        lambda d: d["frequency"].update(basis="alt_count_over_2n"),
+        "'alt_count_over_2n' is not a frequency basis",
+    ),
+    "no commit": (lambda d: d["frequency"].update(commit="main"), "commit"),
+}
+
+
+@pytest.mark.parametrize("case", list(UNBASED))
+def test_validation_refuses_an_import_without_its_frequency_basis(
+    case: str, stores: tuple[Path, Path], tmp_path: Path
+) -> None:
+    from opengwasdb.ld import validate
+
+    converted, _ = stores
+    kept = validate(with_description(converted, tmp_path / "kept.store", lambda d: None))
+    assert not kept["provenance.complete"], kept["provenance.complete"]
+    edit, says = UNBASED[case]
+    found = validate(with_description(converted, tmp_path / "edited.store", edit))
+    messages = [f"{f.where}: {f.message}" for f in found["provenance.complete"]]
+    assert any(says in message for message in messages), messages
+
+
+#: The blocks a donor-rows-only conversion of the fixture reads: s0-s3's and s0-s4's, with
+#: their endpoints' diagonals. The admit-all conversion also reads (1, 2), for s5's pairs.
+DONOR_ROWS_BLOCKS = [(0, 0), (0, 1), (0, 2), (1, 1), (2, 2)]
+
+
+def test_donor_rows_only_excludes_the_source_only_row_and_records_it(
+    fixture: dict[str, Any], stores: tuple[Path, Path], tmp_path: Path
+) -> None:
+    out = tmp_path / "donor-rows.store"
+    made = convert_panukb(convert_inputs(fixture, tmp_path / "work", donor_rows_only=True), out)
+    kept = [0, 1, 2, 4, 5]  # the default conversion's rows but s5, 1:200:G:T
+    with StoreReader.open(out) as mine, StoreReader.open(stores[0]) as every:
+        assert mine.provenance["n_variants"] == 5
+        assert mine.variants(np.arange(5)).cpra.tolist() == (
+            every.variants(np.array(kept)).cpra.tolist()
+        )
+        assert "1:200:G:T" not in mine.variants(np.arange(5)).cpra.tolist()
+        np.testing.assert_array_equal(mine.pair_r(np.arange(5)), every.pair_r(np.array(kept)))
+    description = json.loads(made["source"]["description"])
+    assert description["donor_rows_only"] == {
+        "ruling": "2026-12-02",
+        "rows_excluded": 1,
+        "cpra_sha256": hashlib.sha256(b"1:200:G:T\n").hexdigest(),
+    }
+    chromosome = description["conversion"]["1"]
+    assert chromosome["source_only_excluded"] == {
+        "rows": 1,
+        "cpra_sha256": hashlib.sha256(b"1:200:G:T\n").hexdigest(),
+    }
+    assert chromosome["rows"]["target_only"] == 0
+    assert made["variants_dropped"]["source_only_excluded"] == 1
+    # Only s0-s3 and s0-s4 are repaired, each read with its endpoints' diagonals; s5's pair
+    # parts are not, and no diagonal QC runs (part-1-2 holds only s5's pairs, s2-s5 and s3-s5).
+    assert chromosome["parts"] == [f"part-{a}-{b}" for a, b in DONOR_ROWS_BLOCKS]
+    assert chromosome["diagonal_sha256"] == {}
+
+
+def test_without_donor_rows_only_nothing_records_the_choice(stores: tuple[Path, Path]) -> None:
+    record = StoreReader.open(stores[0]).provenance
+    description = json.loads(record["source"]["description"])
+    assert "donor_rows_only" not in description
+    assert "source_only_excluded" not in description["conversion"]["1"]
+    assert "source_only_excluded" not in record["variants_dropped"]
 
 
 def test_resigning_flips_exactly_the_rows_whose_a1_is_ref(
@@ -544,6 +656,21 @@ def test_a_plan_only_run_names_the_parts_to_fetch_and_a_full_run_resumes_it(
     assert not out.exists() and not list(work.glob("*.store"))
     assert exit_code(command(fixture, out, work, staged, every)) == 0
     assert files(out) == files(stores[0])
+
+
+def test_a_donor_rows_only_plan_needs_no_diagonal_and_is_not_an_admit_all_plan(
+    fixture: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "empty").mkdir()
+    out, work = tmp_path / "out.store", tmp_path / "work"
+    chosen = [*command(fixture, out, work, tmp_path / "empty"), "--plan-only"]
+    assert exit_code([*chosen, "--donor-rows-only"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["missing"] == [f"part-{a}-{b}" for a, b in DONOR_ROWS_BLOCKS], "no part-1-2"
+    plan = json.loads((work / "conversion.json").read_text())
+    assert plan["identity"]["donor_rows_only"] == {"ruling": "2026-12-02"}
+    assert exit_code(chosen) == 2, "the same work planned without the choice is refused"
+    assert "pins different inputs" in capsys.readouterr().err
 
 
 def test_chromosomes_written_on_worker_processes_hold_the_sources_r(tmp_path: Path) -> None:

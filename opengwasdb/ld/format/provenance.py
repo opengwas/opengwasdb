@@ -139,6 +139,15 @@ class XDrops(TypedDict):
     samples_sha256: str
 
 
+#: The bases on which an imported matrix's producer computes a variant's frequency, as an
+#: `ld_matrix` Store's `source.description` names its own in `frequency.basis` (ld-store §7;
+#: #539; owner, 2 December 2026). `dosage_mean_over_2n` is mean dosage / 2 over the n samples,
+#: a male's non-PAR X coded 0/2, so it counts twice: Pan-UKB's.
+FREQUENCY_BASES: Final = ("dosage_mean_over_2n",)
+#: The format version from which an `ld_matrix` Store must record its frequency basis.
+FREQUENCY_BASIS_SINCE: Final = "0.3.0"
+
+
 def xdrops_typed(value: object) -> bool:
     """`value` is an `XDrops` with exactly its keys and their types: chromosome `"X"`, a rule, a
     non-negative `dropped` count, and the two SHA-256 digests."""

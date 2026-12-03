@@ -19,6 +19,7 @@ records are the ones verified now, as an import's rerun does (`run._closed_chrom
 
 from __future__ import annotations
 
+import hashlib
 import json
 import multiprocessing
 import shutil
@@ -27,7 +28,7 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import numpy as np
 from ogquery.genome import ByteGenome
@@ -59,6 +60,10 @@ from opengwasdb.ld.format import NEAR_BP, Sourced, provenance_sha256
 from opengwasdb.ld.store.joining import shared_problem, source_problem
 from opengwasdb.variants.normalise import chromosome_rank
 
+#: The owner's ruling that a conversion keeps the donor's rows alone (2 December 2026, #532):
+#: a row only the source holds is excluded, by `ConvertInputs.donor_rows_only`, and recorded.
+DONOR_ROWS_ONLY_RULING: Final = "2026-12-02"
+
 
 @dataclass(frozen=True)
 class ConvertInputs:
@@ -78,6 +83,9 @@ class ConvertInputs:
     chromosomes: tuple[str, ...] | None = None
     #: Chromosomes written at once, each in its own process; every chromosome is independent.
     workers: int = 1
+    #: Keep only the rows the donor holds: a row only the source holds is excluded, and
+    #: recorded, never read (owner ruling, 2 December 2026; `DONOR_ROWS_ONLY_RULING`).
+    donor_rows_only: bool = False
 
 
 def convert_panukb(inputs: ConvertInputs, out: Path) -> Provenance:
@@ -281,6 +289,8 @@ def _conversion(
         "bindings": {name: sha256(_binding_path(inputs, name)) for name in plan["chromosomes"]},
         "far_bp": inputs.far_bp,
     }
+    if inputs.donor_rows_only:
+        identity["donor_rows_only"] = {"ruling": DONOR_ROWS_ONLY_RULING}
     path = importing.work / "conversion.json"
     planning = _Planning(inputs, importing, donor, matrix, _ledger(importing), genome)
     if path.exists():
@@ -342,6 +352,11 @@ def _planned(planning: _Planning, name: str) -> dict[str, Any]:
     binding = Binding.load(_binding_path(inputs, name))
     table = run.load_lifted(work / f"{name}.lifted.npz")
     donor_row, sign = bind(chromosome, binding, table, planning.genome)
+    excluded = None
+    if inputs.donor_rows_only:
+        held = donor_row >= 0
+        excluded = table.variants.cpra[~held].tolist()
+        table, donor_row, sign = table.select(held), donor_row[held], sign[held]
     keep, losses, diagonals = _admitted(planning, table, donor_row)
     table, donor_row, sign = table.select(keep), donor_row[keep], sign[keep]
     run._save(work / f"{name}.converted.npz", table)
@@ -358,7 +373,7 @@ def _planned(planning: _Planning, name: str) -> dict[str, Any]:
     names, unallocated = part_names(matrix.parts, blocks)
     if unallocated:
         raise ValueError(f"chromosome {name}: needs unallocated source blocks {unallocated[:5]}")
-    return {
+    planned_chromosome = {
         "rows": {
             "target": len(table),
             "shared": compared.shared,
@@ -372,6 +387,24 @@ def _planned(planning: _Planning, name: str) -> dict[str, Any]:
         "diagonal_sha256": diagonals,
         "parts": sorted(names | set(diagonals)),
     }
+    if excluded is not None:
+        planned_chromosome.update(_excluded(excluded))
+        losses["source_only_excluded"] = len(excluded)
+    return planned_chromosome
+
+
+def _excluded(cpras: list[str]) -> dict[str, Any]:
+    """The rows only the source holds, excluded by `donor_rows_only`: their CPRAs, which the plan
+    keeps and the provenance does not, and their count and digest, which it records."""
+    return {
+        "source_only_cpras": cpras,
+        "source_only_excluded": {"rows": len(cpras), "cpra_sha256": _lines_sha256(cpras)},
+    }
+
+
+def _lines_sha256(lines: list[str]) -> str:
+    """The SHA-256 of `lines`, one per line, each ended by a newline."""
+    return hashlib.sha256("".join(f"{line}\n" for line in lines).encode()).hexdigest()
 
 
 def _admitted(
@@ -551,12 +584,31 @@ def _sourced(
         "bindings_sha256": conversion["identity"]["bindings"],
     }
     description["conversion"] = {
-        name: {k: v for k, v in chrom.items() if k != "source_pairs"}
+        name: {k: v for k, v in chrom.items() if k not in _PLAN_ONLY}
         for name, chrom in conversion["chromosomes"].items()
     }
+    if "donor_rows_only" in conversion["identity"]:
+        description["donor_rows_only"] = _donor_rows_only(conversion)
     sourced["source"]["description"] = json.dumps(description, sort_keys=True)
     sourced["source"]["sha256"] = {
         **sourced["source"]["sha256"],
         "converted_from": conversion["identity"]["donor"]["provenance_sha256"],
     }
     return sourced
+
+
+#: What a chromosome's plan holds and its provenance does not: the pairs repaired and the CPRAs
+#: of the rows excluded, which the provenance records by count and digest.
+_PLAN_ONLY: Final = ("source_pairs", "source_only_cpras")
+
+
+def _donor_rows_only(conversion: dict[str, Any]) -> dict[str, Any]:
+    """The choice to keep the donor's rows alone, as the provenance records it: the ruling, the
+    rows excluded and the SHA-256 of their CPRAs, one per line in chromosome rank order."""
+    chromosomes = sorted(conversion["chromosomes"], key=chromosome_rank)
+    cpras = [c for n in chromosomes for c in conversion["chromosomes"][n]["source_only_cpras"]]
+    return {
+        "ruling": conversion["identity"]["donor_rows_only"]["ruling"],
+        "rows_excluded": len(cpras),
+        "cpra_sha256": _lines_sha256(cpras),
+    }
