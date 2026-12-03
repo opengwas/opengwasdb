@@ -368,7 +368,9 @@ case "$all" in *" --missing "*)
   [ "$FAKE_PLINK2" = emptymiss ] || printf 'X\\tX:100:A:G\\t0\\t3\\t0\\n' >> "$out.vmiss";;
 esac
 # --rm-dup, as plink2 does it when no ID repeats: it says so and writes no list.
-case "$all" in *" --rm-dup exclude-mismatch list "*) echo "Note: Skipping --rm-dup since no duplicate IDs are present.";; esac
+case "$all" in *" --rm-dup exclude-mismatch list "*)
+  echo "Note: Skipping --rm-dup since no duplicate IDs are present.";;
+esac
 case "$all" in *" --merge-par "*)
   [ -f "$exclude" ] || { echo "merge-par without its --exclude file" >&2; exit 8; };;
 esac
