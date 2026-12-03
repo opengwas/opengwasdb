@@ -23,6 +23,7 @@ without the digest.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any, Final, TypedDict, cast
 
@@ -30,6 +31,8 @@ import numpy as np
 import numpy.typing as npt
 from ogquery.ld.format.identity import CPRA_COLUMNS
 
+from opengwasdb.ld.format.encoding import REncoding
+from opengwasdb.ld.format.provenance import FREQUENCY_BASES
 from opengwasdb.model.ld_panel_files import CPRA_PANEL_PROVENANCE
 from opengwasdb.model.record_values import is_count, is_sha256
 
@@ -57,10 +60,23 @@ MAC_MIN_HAPLOID: Final = 10
 
 #: A block's extent: both ends are its, as the regions files and every earlier panel cut them.
 BLOCK_BOUNDS: Final = "inclusive"
-#: Where a block's LD comes from (`ld.build.cpra_panel.eigensystem`): never a source's stored r.
-LD_FROM: Final = (
+#: Where a block's LD comes from, as a source of each kind says (`rules.ld`, by
+#: `SourceRecord.kind`): from dosages (`ld.build.cpra_panel.DosageSource`), never a Genotype
+#: Store's stored r; or from an LD Store's stored r (`ld.build.ld_store_source`, #539), as
+#: what it does to that r says: the near refusal, both zero fills (owner rulings, 2 Dec 2026;
+#: Pan-UKB EUR's far code floor at its scale gives 0.0315, ADR 0115) and the clipping, each
+#: block's counts in its `quantisation`.
+LD_FROM_DOSAGES: Final = (
     "the SVD of the block's standardised, PC-adjusted ALT dosages on its chromosome's samples; "
     "no r rounded or masked"
+)
+LD_FROM_STORED_R: Final = (
+    "the eigendecomposition of the block's stored r, at the store's scale: a pair within "
+    "near_bp with no stored r is refused; a pair between near_bp and far_bp the store holds no "
+    "r for enters as 0, its |code| below the store's far_code_floor (Pan-UKB EUR: |r| < "
+    "0.0315); a pair past far_bp, never measured, enters as 0, with no measured bound; "
+    "negative eigenvalues within the bound that rounding and both fills allow are set to 0 and "
+    "recorded per block, with both fills' counts (quantisation)"
 )
 #: `provenance.completion.panel_indels.reference_from` of a completion against a CPRA-native
 #: panel: every row is its CPRA, as generated (spec §13).
@@ -70,7 +86,7 @@ LINEAGE_FIELDS: Final = ("ld_panel_format", "ld_panel_sequence_digest", "ld_pane
 
 
 class SourceRecord(TypedDict):
-    """One source Store: its kind (`genotype_store`; #539 adds `ld_store`), its id, the SHA-256
+    """One source Store: its kind (`genotype_store` or `ld_store`), its id, the SHA-256
     of its root provenance as canonical JSON (ADR 0106 §4, `ld.format.provenance_sha256`), which
     records every array's and input's own SHA-256, and its path."""
 
@@ -80,6 +96,15 @@ class SourceRecord(TypedDict):
     location: str
 
 
+class LdStoreSourceRecord(SourceRecord, total=False):
+    """An LD Store source's record, and, where the store records its producer's frequency basis
+    (#532), that basis, which its non-PAR X `EAF` is on (`non_par_x_eaf_basis`; owner ruling, 3
+    Dec 2026, ADR 0115): Pan-UKB's `dosage_mean_over_2n` is an allele-copy frequency wherever
+    male and female frequencies agree, and is written as stored."""
+
+    non_par_x_eaf_basis: str
+
+
 class FileRecord(TypedDict):
     """One file of a block, as the panel's #327 digest takes it: its size and its SHA-256."""
 
@@ -87,7 +112,32 @@ class FileRecord(TypedDict):
     sha256: str
 
 
-class BlockRecord(TypedDict):
+class QuantisationRecord(TypedDict):
+    """What an LD Store block's r is, beside the r it was computed as (#539, ADR 0115): the
+    store's `scale` s, each stored r within 1/(2s) of it (ld-store §3); the pairs past
+    `near_bp` and within `far_bp` the store holds no r for, each |r| below the far code floor,
+    entered as 0 (`unstored_far_pairs`); the pairs past `far_bp`, which it never measured,
+    entered as 0 with no measured bound (`unmeasured_beyond_far_bp`; owner rulings 2 Dec
+    2026); and the count and summed magnitude of the negative eigenvalues set to 0, each within
+    the bound that rounding and that fill allow, and that magnitude's share of r̂'s trace
+    (`negative_mass_share`; owner ruling, 3 Dec 2026)."""
+
+    scale: int
+    unstored_far_pairs: int
+    unmeasured_beyond_far_bp: int
+    negative_eigenvalues: int
+    negative_mass: float
+    negative_mass_share: float
+
+
+class RegionsRecord(TypedDict):
+    """A regions file a panel's blocks were read from: its path and SHA-256."""
+
+    path: str
+    sha256: str
+
+
+class _BlockCounts(TypedDict):
     """One block: the source its LD came from (an index into `sources`), its rows, the rows the
     MAC floor dropped, the samples n its chromosome is read from, the source's own MAC floor
     there and the floor the panel applied, the rank of its LD, the eigenvectors it stores, the
@@ -104,6 +154,13 @@ class BlockRecord(TypedDict):
     components: int
     variance: float
     files: dict[str, FileRecord]
+
+
+class BlockRecord(_BlockCounts, total=False):
+    """A block's record (`_BlockCounts`), and, for a block from an LD Store only, what its
+    quantisation did (`QuantisationRecord`)."""
+
+    quantisation: QuantisationRecord
 
 
 class PanelProvenance(TypedDict):
@@ -129,6 +186,7 @@ class CpraPanelError(ValueError):
 
 _REQUIRED: Final = tuple(PanelProvenance.__required_keys__)
 _SOURCE_KEYS: Final = tuple(SourceRecord.__required_keys__)
+_QUANTISATION_KEYS: Final = tuple(QuantisationRecord.__required_keys__)
 _BLOCK_COUNTS: Final = tuple(
     key for key in BlockRecord.__required_keys__ if key not in ("variance", "files")
 )
@@ -144,28 +202,30 @@ def parse_provenance(document: object, where: str) -> PanelProvenance:
     if not isinstance(sources, list) or not sources or not all(map(is_source_record, sources)):
         raise CpraPanelError(
             f"{where}: sources must list each source's {list(_SOURCE_KEYS)}, none empty, its "
-            "digest a SHA-256"
+            "digest a SHA-256, and any non_par_x_eaf_basis one of "
+            f"{list(FREQUENCY_BASES)}"
         )
     if not is_sha256(record["sequence_digest"]):
         raise CpraPanelError(f"{where}: sequence_digest is not a SHA-256")
     if not _is_share(record["rules"].get("stored_variance") if isinstance(
             record["rules"], Mapping) else None):
         raise CpraPanelError(f"{where}: rules records no stored_variance in (0, 1]")
-    _refuse_orphans(record["blocks"], len(sources), where)
+    _refuse_orphans(record["blocks"], [str(source["kind"]) for source in sources], where)
     return cast(PanelProvenance, dict(record))
 
 
-def _refuse_orphans(blocks: object, n_sources: int, where: str) -> None:
-    """Every block names one of the panel's sources, records each count and its two files."""
+def _refuse_orphans(blocks: object, kinds: list[str], where: str) -> None:
+    """Every block names one of the panel's sources, records each count and its two files, and
+    the lineage its source's kind owes (`_quantisation_problem`)."""
     if not isinstance(blocks, Mapping):
         raise CpraPanelError(f"{where}: blocks is not an object")
     for name, entry in blocks.items():
-        problem = _block_problem(name, entry, n_sources)
+        problem = _block_problem(name, entry, kinds)
         if problem is not None:
             raise CpraPanelError(f"{where}: block {name} {problem}")
 
 
-def _block_problem(name: str, entry: object, n_sources: int) -> str | None:
+def _block_problem(name: str, entry: object, kinds: list[str]) -> str | None:
     """Why a block's record is not one, or None: a count that is not a whole number, a source
     the panel does not list, or files other than its table and `.ldeig.npz`, each sized and
     hashed."""
@@ -176,9 +236,50 @@ def _block_problem(name: str, entry: object, n_sources: int) -> str | None:
         return f"records no whole-number {', '.join(bad)}"
     if not _is_share(entry.get("variance")):
         return "records no variance in (0, 1], the share of eigenvalue mass it stores"
-    if entry["source"] not in range(n_sources):
+    if entry["source"] not in range(len(kinds)):
         return "names no source the panel lists"
-    return _files_problem(name, entry.get("files"))
+    kind = kinds[entry["source"]]
+    return _quantisation_problem(entry, kind) or _files_problem(name, entry.get("files"))
+
+
+#: The kind of source whose blocks record a `QuantisationRecord`, and only they.
+QUANTISED_KIND: Final = "ld_store"
+
+
+def _quantisation_problem(entry: Mapping[str, Any], kind: str) -> str | None:
+    """Why a block's `quantisation` is not the one its source's kind owes: required, and whole,
+    of a block from an LD Store; absent from any other."""
+    held = "quantisation" in entry
+    if kind != QUANTISED_KIND:
+        return f"records a quantisation, though its source is a {kind}" if held else None
+    if not held or not _is_quantisation(entry["quantisation"]):
+        return (
+            "is from an LD Store and records no quantisation of its scale, whole-number "
+            "unstored_far_pairs, unmeasured_beyond_far_bp and negative_eigenvalues, and finite "
+            "non-negative negative_mass and negative_mass_share"
+        )
+    return None
+
+
+def _is_quantisation(record: object) -> bool:
+    """An LD Store block's `QuantisationRecord`: a scale the encoding admits (ld-store §3,
+    `REncoding.admits`), three counts, and a finite non-negative mass and share of the trace."""
+    if not isinstance(record, Mapping) or set(record) != set(_QUANTISATION_KEYS):
+        return False
+    return (
+        REncoding.admits(record["scale"]) and is_count(record["negative_eigenvalues"])
+        and is_count(record["unstored_far_pairs"]) and _is_mass(record["negative_mass"])
+        and is_count(record["unmeasured_beyond_far_bp"])
+        and _is_mass(record["negative_mass_share"])
+    )
+
+
+def _is_mass(value: object) -> bool:
+    """A finite, non-negative number: never a bool, an infinity or NaN."""
+    return (
+        isinstance(value, int | float) and not isinstance(value, bool)
+        and math.isfinite(value) and value >= 0.0
+    )
 
 
 def _files_problem(name: str, files: object) -> str | None:
@@ -222,11 +323,14 @@ def _this_format(document: object, where: str) -> Mapping[str, Any]:
 
 
 def is_source_record(source: object) -> bool:
-    """A source names every field, none empty, and its digest is a SHA-256."""
+    """A source names every field, none empty, its digest a SHA-256, and any non-PAR X EAF
+    basis it records one #532 names (`FREQUENCY_BASES`)."""
     return (
         isinstance(source, Mapping)
         and all(isinstance(source.get(k), str) and source[k] for k in _SOURCE_KEYS)
         and is_sha256(source["digest"])
+        and ("non_par_x_eaf_basis" not in source
+             or source["non_par_x_eaf_basis"] in FREQUENCY_BASES)
     )
 
 
