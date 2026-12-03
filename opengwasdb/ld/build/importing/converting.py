@@ -22,10 +22,14 @@ from __future__ import annotations
 import hashlib
 import json
 import multiprocessing
+import pickle
 import shutil
+import sys
 import time
+import traceback
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, cast
@@ -517,14 +521,74 @@ def _losses(plan: dict[str, Any], conversion: dict[str, Any], name: str) -> Coun
 
 def _run(jobs: list[_Job], workers: int) -> None:
     """Each job in this process, or on up to `workers` spawned ones (never forked: a forked
-    zarr reader pool can hang)."""
-    if workers > 1 and len(jobs) > 1:
-        spawn = multiprocessing.get_context("spawn")
-        with ProcessPoolExecutor(min(workers, len(jobs)), mp_context=spawn) as pool:
-            list(pool.map(_write, jobs))
+    zarr reader pool can hang). A chromosome that fails is named, with its error whole
+    (`_crossable`). Once one fails no other is started; those running are let close, so a
+    resume reuses them, and the first failure is raised when they have."""
+    if workers <= 1 or len(jobs) <= 1:
+        for job in jobs:
+            _named(job.name, _write, job)
         return
-    for job in jobs:
-        _write(job)
+    spawn = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(min(workers, len(jobs)), mp_context=spawn) as pool:
+        running = {pool.submit(_write_crossing, job): job.name for job in jobs}
+        failed = [error for error in _failures(running) if error is not None]
+    _raise_first(failed)
+
+
+def _raise_first(failed: list[Exception]) -> None:
+    """The first failure, noting every later one, if any chromosome failed."""
+    if not failed:
+        return
+    for later in failed[1:]:
+        failed[0].add_note(f"and {later.__notes__[-1]}: {later}")
+    raise failed[0]
+
+
+def _failures(running: dict[Future[Provenance], str]) -> Iterator[Exception | None]:
+    """Each job's error as it ends, named, or None; at the first, every job not started is
+    cancelled, and it is told on stderr at once, as the others may run for hours."""
+    for done in as_completed(running):
+        error = None if done.cancelled() else done.exception()
+        if error is None:
+            yield None
+            continue
+        assert isinstance(error, Exception)
+        error.add_note(f"chromosome {running[done]} failed on its worker")
+        print(f"chromosome {running[done]} failed: {error}", file=sys.stderr, flush=True)
+        for future in running:
+            future.cancel()
+        yield error
+
+
+def _named(name: str, write: Callable[[_Job], Provenance], job: _Job) -> Provenance:
+    try:
+        return write(job)
+    except Exception as error:
+        error.add_note(f"chromosome {name} failed")
+        raise
+
+
+def _write_crossing(job: _Job) -> Provenance:
+    """`_write` on a worker, its error made to cross to the parent whole."""
+    try:
+        return _write(job)
+    except Exception as error:
+        raise _crossable(error) from None
+
+
+def _crossable(error: Exception) -> Exception:
+    """`error` if it survives a pickle round trip, as a worker's error must reach the parent;
+    otherwise a RuntimeError holding its type, message and traceback. An error that cannot be
+    rebuilt breaks the pool and is lost (`BrokenProcessPool`), as the 3 December run lost a
+    chromosome's `ValidationFailed` (#532)."""
+    try:
+        crossed = pickle.loads(pickle.dumps(error))
+    except Exception:  # any failure to rebuild is the one guarded
+        crossed = None
+    if type(crossed) is type(error) and str(crossed) == str(error):
+        return error
+    told = "".join(traceback.format_exception(error))
+    return RuntimeError(f"{type(error).__qualname__}: {error}\n{told}")
 
 
 def _write(job: _Job) -> Provenance:
@@ -554,7 +618,7 @@ def _write(job: _Job) -> Provenance:
     writer = run.write_rows(job.destination, table, inputs.far_bp, importing.threads, recoder.block)
     losses = _losses(job.plan, job.conversion, name)
     sourced = _sourced(inputs, importing, job.plan, job.conversion, job.hashes, losses, 0.0)
-    return writer.finish(sourced, threads=importing.threads)
+    return writer.finish(run.chromosome_sourced(sourced, name), threads=importing.threads)
 
 
 def _sourced(

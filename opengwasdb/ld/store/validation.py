@@ -131,6 +131,12 @@ class ValidationFailed(Exception):
         super().__init__(f"the LD Store breaks {len(failing)} rule(s) of ld-store §12: {named}")
         self.findings = findings
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        # Rebuilt from its findings, not its message, with its notes: a spawned worker's refusal
+        # crosses to the parent whole. Pickled by its message, it broke the pool and lost its
+        # rule (#532).
+        return type(self), (self.findings,), self.__dict__
+
 
 def validate(location: str | os.PathLike[str]) -> dict[str, list[Finding]]:
     """Every rule of `opengwasdb.ld.format.VALIDATION_RULES` against the store at `location`.

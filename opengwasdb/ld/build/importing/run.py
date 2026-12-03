@@ -392,6 +392,15 @@ _PANUKB_X_EVIDENCE: Final = (
 )
 
 
+def chromosome_sourced(sourced: Sourced, name: str) -> Sourced:
+    """`sourced` for chromosome `name`'s own Store, before a join: its `variant_filters` over
+    that chromosome alone, as `provenance.ploidy` holds it and the join expects
+    (`joining.source_problem`; ADR 0109; #519 R3). Over the whole plan, an autosome's Store of a
+    genome with X claims X's ploidy and is refused, as chromosome 4's was on 3 December (#532).
+    The joined Store records the genome's (`_sourced`)."""
+    return {**sourced, "variant_filters": import_variant_filters([name])}
+
+
 def import_variant_filters(chromosomes: list[str]) -> VariantFilters:
     """An import's `variant_filters`: Pan-UKB's own QC, and, when it holds X, the `ploidy`
     record `provenance.ploidy` holds it to (ld-store §7, ADR 0109). Pan-UKB publishes no sex
@@ -609,10 +618,8 @@ def _write(
 
     writer = write_rows(destination, table, plan["far_bp"], inputs.threads, block)
     losses = {**plan["chromosomes"][name]["losses"], **diagonal_losses}
-    return writer.finish(
-        _sourced(inputs, plan, parts.hashes, losses, time.monotonic() - start),
-        threads=inputs.threads,
-    )
+    sourced = _sourced(inputs, plan, parts.hashes, losses, time.monotonic() - start)
+    return writer.finish(chromosome_sourced(sourced, name), threads=inputs.threads)
 
 
 def _closed(path: Path) -> Provenance | None:
